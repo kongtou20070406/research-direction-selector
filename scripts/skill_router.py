@@ -48,7 +48,47 @@ BRIEF_COOLDOWN_SECS = 21600.0
 WAKEUP_DEDUP_SECS = 600.0
 SKILL_COOLDOWN_TURNS = 12
 SHORT_ACK_MAX_CHARS = 8
+BASE_OVERHEAD_TOKENS = 25000
+BYTES_PER_TOKEN = 3.8
+DEFAULT_COMPACT_WARN_TOKENS = 400000
+COMPACT_RENOTIFY_DELTA_TOKENS = 120000
+_TAIL_SCAN_BYTES = 4 * 1024 * 1024
+_CHECKPOINT_RE = re.compile(rb'"type"\s*:\s*"CHECKPOINT"')
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
+
+
+def estimate_active_context(transcript_path: str | Path | None) -> tuple[int, int] | None:
+    """Return (estimated_active_tokens, last_checkpoint_byte_offset) from transcript.jsonl in O(1) tail I/O."""
+    if not transcript_path:
+        return None
+    p = Path(transcript_path)
+    if not p.is_file():
+        return None
+    try:
+        with p.open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - _TAIL_SCAN_BYTES)
+            f.seek(start)
+            tail = f.read()
+    except OSError:
+        return None
+    last_m = None
+    for m in _CHECKPOINT_RE.finditer(tail):
+        last_m = m
+    if last_m is not None:
+        nl = tail.rfind(b"\n", 0, last_m.start())
+        cp_offset = start + (0 if nl == -1 else nl + 1)
+        active_bytes = max(0, size - cp_offset)
+    else:
+        cp_offset = 0
+        active_bytes = size
+    return BASE_OVERHEAD_TOKENS + int(active_bytes / BYTES_PER_TOKEN), cp_offset
+
+
+def should_auto_compact(transcript_path: str | Path | None, limit_tokens: int = DEFAULT_COMPACT_WARN_TOKENS) -> bool:
+    """Check whether active context since the last compaction checkpoint reached limit_tokens."""
+    est = estimate_active_context(transcript_path)
+    return bool(est is not None and limit_tokens > 0 and est[0] >= limit_tokens)
 def _is_dynamic_header(line: str) -> bool:
     decisions_label = rds_profile.profile_str("decisions_label", "研究者的决定")
     return line.startswith(("知识库（", "研究者的决定", "过往反馈", decisions_label)) or line.endswith("的决定")
@@ -271,6 +311,7 @@ def _turn_context_for_session(
     *,
     now: float | None = None,
     delta_header: str | None = None,
+    checkpoint_offset: int | None = None,
 ) -> str:
     if delta_header is None:
         delta_header = rds_profile.profile_str("delta_header", "[Context Delta]")
@@ -283,6 +324,17 @@ def _turn_context_for_session(
     state_file = _state_path()
     state = _load_state(state_file, cur_now)
     rec = dict(state.get(session_id) or {})
+
+    if checkpoint_offset is not None:
+        prev_cp = int(_safe_float(rec.get("checkpoint_offset"), -1))
+        if prev_cp >= 0 and checkpoint_offset != prev_cp:
+            rec["last_brief_at"] = 0.0
+            rec["brief_static_sha"] = ""
+            rec["skill_turns"] = {}
+            rec["seen_kb"] = []
+            rec["compact_warned_tokens"] = 0
+            rec["last_prompt_sha"] = ""
+        rec["checkpoint_offset"] = checkpoint_offset
 
     prompt_sha = hashlib.sha256((prompt or "").strip().encode("utf-8")).hexdigest()[:16]
     if prompt_sha == rec.get("last_prompt_sha") and (cur_now - _safe_float(rec.get("last_seen_at"), 0.0)) < WAKEUP_DEDUP_SECS:
@@ -322,12 +374,16 @@ def _turn_context_for_session(
         static_sha, kb_lines, conflict_lines = _extract_dynamic_lines(full_brief)
         last_brief_at = _safe_float(rec.get("last_brief_at"), 0.0)
         last_brief_turn = int(_safe_float(rec.get("last_brief_turn"), 0))
-        need_full = (
-            last_brief_at == 0.0
-            or (turn - last_brief_turn) >= BRIEF_COOLDOWN_TURNS
-            or (cur_now - last_brief_at) >= BRIEF_COOLDOWN_SECS
-            or static_sha != rec.get("brief_static_sha")
-        )
+        if checkpoint_offset is not None:
+            # Antigravity persists systemMessage in transcript.jsonl until the next /compact CHECKPOINT.
+            need_full = last_brief_at == 0.0 or static_sha != rec.get("brief_static_sha")
+        else:
+            need_full = (
+                last_brief_at == 0.0
+                or (turn - last_brief_turn) >= BRIEF_COOLDOWN_TURNS
+                or (cur_now - last_brief_at) >= BRIEF_COOLDOWN_SECS
+                or static_sha != rec.get("brief_static_sha")
+            )
         if need_full:
             brief_text = full_brief
             rec["last_brief_at"] = cur_now
@@ -355,6 +411,42 @@ def _turn_context_for_session(
     return "\n\n".join(filter(None, (skill_text, brief_text)))
 
 
+def _compact_watermark_notice(session_id: str, active_tokens: int, prompt: str) -> tuple[str, str]:
+    warn_limit = rds_profile.profile_int("compact_warn_tokens", DEFAULT_COMPACT_WARN_TOKENS)
+    if warn_limit <= 0 or active_tokens < warn_limit or AUTOMATED.search(prompt or ""):
+        return "", ""
+    cur_now = time.time()
+    state_file = _state_path()
+    state = _load_state(state_file, cur_now) if session_id else {}
+    rec = dict(state.get(session_id) or {}) if session_id else {}
+    warned = int(_safe_float(rec.get("compact_warned_tokens"), 0))
+    if warned > 0 and (active_tokens - warned) < COMPACT_RENOTIFY_DELTA_TOKENS:
+        return "", ""
+    if session_id:
+        rec["compact_warned_tokens"] = active_tokens
+        rec["last_seen_at"] = cur_now
+        state[session_id] = rec
+        _save_state(state_file, state, session_id=session_id, now=cur_now)
+    active_k = max(1, round(active_tokens / 1000))
+    limit_k = max(1, round(warn_limit / 1000))
+    default_banner = (
+        "> ⚡ **Context watermark (~{active_k}k tokens >= {limit_k}k)**: "
+        "Start your next message with `/compact <current focus & next step>` "
+        "to checkpoint history and continue in one turn (~75% lower per-step token burn)."
+    )
+    banner_tpl = rds_profile.profile_str("compact_user_banner", default_banner)
+    try:
+        user_md = banner_tpl.format(active_k=active_k, limit_k=limit_k)
+    except (KeyError, ValueError):
+        user_md = default_banner.format(active_k=active_k, limit_k=limit_k)
+    agent_hint = (
+        f"[Context Watermark ~{active_k}k >= {limit_k}k tokens] "
+        "Keep command outputs tight, offload multi-file exploration/builds (>4 tool calls) to a built-in subagent "
+        "so raw logs stay out of main history, and end your reply with a ready-to-copy `/compact <focus & next step>` command."
+    )
+    return agent_hint, user_md
+
+
 def claude_hook(payload: dict) -> dict:
     text = _turn_context_for_session(str(payload.get("prompt", "")), str(payload.get("cwd") or ""), None, _session_id(payload))
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}} if text else {}
@@ -371,8 +463,31 @@ def agy_hook(payload: dict) -> dict:
         read_root = AGY_ROOT if AGY_ROOT.is_dir() else None
     except OSError:
         read_root = None
-    text = _turn_context_for_session(str(payload.get("lastUserInput", "")), str(cwd or ""), read_root, _session_id(payload))
-    return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
+    sid = _session_id(payload)
+    prompt = str(payload.get("lastUserInput", ""))
+    est = estimate_active_context(payload.get("transcriptPath") or payload.get("transcript_path"))
+    cp_offset = est[1] if est is not None else None
+    text = _turn_context_for_session(prompt, str(cwd or ""), read_root, sid, checkpoint_offset=cp_offset)
+    agent_hint, user_md = _compact_watermark_notice(sid, est[0] if est is not None else 0, prompt)
+    combined = "\n\n".join(filter(None, (text, agent_hint)))
+    if not combined and not user_md:
+        return {}
+    step: dict[str, object] = {"systemMessage": combined}
+    if user_md:
+        step["metadata"] = {"user_markdown": user_md}
+    return {"injectSteps": [{"systemMessage": step}]}
+
+
+def _decode_payload(raw: bytes) -> dict:
+    """agy on Windows pipes hook stdin in the ANSI code page (GBK), Claude Code in UTF-8."""
+    if not raw.strip():
+        return {}
+    for enc in ("utf-8-sig", "gbk"):
+        try:
+            return json.loads(raw.decode(enc))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+    return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -396,8 +511,7 @@ def main(argv: list[str] | None = None) -> int:
         print(message(route(" ".join(argv[1:]), load_triggers(roots_from_env()))) or "(no skill matched)")
         return 0
     try:
-        raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
-        payload = json.loads(raw) if raw.strip() else {}
+        payload = _decode_payload(sys.stdin.buffer.read())
         out = claude_hook(payload) if mode == "claude" else agy_hook(payload)
     except Exception:  # a router failure must never block the agent
         out = {}

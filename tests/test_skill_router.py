@@ -140,3 +140,61 @@ def test_latex_typeset_routes_layout_and_skips_pure_prose():
 def test_read_root_marks_copy_as_read_only(tmp_path):
     msg = sr.message(sr.route("改一下摘要", TRIG), read_root=tmp_path)
     assert "read-only copy" in msg and "rds-v7/skills/" in msg
+
+
+def test_agy_gbk_stdin_decodes_so_chinese_prompts_still_route():
+    payload = {"lastUserInput": "帮我把论文摘要和导言改写一下", "invocationNum": 0}
+    for enc in ("utf-8", "gbk"):
+        got = sr._decode_payload(json.dumps(payload, ensure_ascii=False).encode(enc))
+        assert got["lastUserInput"] == payload["lastUserInput"], enc
+        assert "paper-write" in skills(got["lastUserInput"])
+    assert sr._decode_payload(b"  ") == {}
+
+
+def test_context_watermark_warns_at_400k_and_resets_after_compaction(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "state.json"))
+    tr = tmp_path / "transcript.jsonl"
+    # ~1.52 MB uncompacted transcript -> ~425k estimated active tokens (>= 400k default)
+    tr.write_bytes(b'{"type":"USER_INPUT","content":"' + (b"x" * 1_520_000) + b'"}\n')
+
+    out1 = sr.agy_hook(
+        {
+            "conversationId": "conv-400k",
+            "transcriptPath": str(tr),
+            "lastUserInput": "继续",
+            "invocationNum": "0",
+        }
+    )
+    step1 = out1["injectSteps"][0]["systemMessage"]
+    assert "Context Watermark" in step1["systemMessage"]
+    assert "/compact" in step1["metadata"]["user_markdown"]
+    assert sr.should_auto_compact(tr) is True
+
+    # Immediate next turn without +120k extra growth does not nag again
+    out2 = sr.agy_hook(
+        {
+            "conversationId": "conv-400k",
+            "transcriptPath": str(tr),
+            "lastUserInput": "好的",
+            "invocationNum": "0",
+        }
+    )
+    assert out2 == {}
+
+    # Appending a /compact CHECKPOINT drops active context back near base overhead (~25k)
+    with tr.open("ab") as f:
+        f.write(b'{"step_index":99,"source":"SYSTEM","type":"CHECKPOINT","content":"# Resuming from a compaction"}\n')
+    est = sr.estimate_active_context(tr)
+    assert est is not None and est[0] < 35000 and est[1] > 1_500_000
+    assert sr.should_auto_compact(tr) is False
+
+    # After compaction, previously cooled-down skills re-hydrate cleanly on demand
+    out3 = sr.agy_hook(
+        {
+            "conversationId": "conv-400k",
+            "transcriptPath": str(tr),
+            "lastUserInput": "改一下摘要",
+            "invocationNum": "0",
+        }
+    )
+    assert "paper-write" in out3["injectSteps"][0]["systemMessage"]["systemMessage"]

@@ -116,7 +116,7 @@ def run_case(case: dict, cfg: dict, model: str, timeout: int, keep: Path | None)
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cases", type=Path)
-    ap.add_argument("--model", default="lead-model")
+    ap.add_argument("--model", default="gemini-3.8-flash-low")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--only")
