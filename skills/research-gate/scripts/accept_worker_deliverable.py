@@ -27,6 +27,10 @@ import tokenize
 
 
 sys.dont_write_bytecode = True
+_RDS_SCRIPTS = str(Path(__file__).resolve().parents[3] / "scripts")
+if _RDS_SCRIPTS not in sys.path:
+    sys.path.insert(0, _RDS_SCRIPTS)
+import rds_profile  # noqa: E402
 
 CACHE_DIR_NAMES = ("__pycache__", ".hypothesis", ".pytest_cache")
 HYGIENE_IGNORED = {".git", "external"}
@@ -450,10 +454,11 @@ def main(argv: list[str] | None = None) -> int:
     checks["hygiene"] = check_hygiene(repo_root, **hygiene_options)  # catch caches left by the checks above
 
     verdict = "ACCEPTED" if all(c["ok"] for c in checks.values()) else "REJECTED"
+    resolved_model = rds_profile.role_model(args.model)
     result = {
         "date": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "task_id": args.task_id,
-        "model": args.model,
+        "model": resolved_model,
         "verdict": verdict,
         "worker_claim": args.worker_claim,
         "failure_modes": derive_failure_modes(checks, args.failure_mode, args.worker_claim, verdict),

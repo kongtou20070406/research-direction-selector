@@ -59,7 +59,7 @@ Register manuscript-wide aliases in `terms` and context-dependent expressions in
 
 ## Rebuttal
 
-Follow [rebuttal and revision](references/rebuttal.md): snapshot the submitted source, keep one ledger with a verbatim quote per reviewer comment, tag every reply paragraph with its comment id, bind every number and promise only what the ledger records. `scripts/check_rebuttal.py check` must print PASS before any reviewer reads the replies. The reviewer then gets `QA.json`, the ledger, the replies and the reviews, not the whole paper.
+Follow [rebuttal and revision](references/rebuttal.md) (including its full-column, premise-check, and blind read-only reviewer steps for hypothetical or real objections; for formal rebuttals with `>=2` reviewers, this skill explicitly instructs calling `swarm` per `research-gate/references/multi-agent-parallel-playbook.md` §8): snapshot the submitted source, keep one ledger with a verbatim quote per reviewer comment, tag every reply paragraph with its comment id, bind every number and promise only what the ledger records. `scripts/check_rebuttal.py check` must print PASS before any reviewer reads the replies. The reviewer then gets `QA.json`, the ledger, the replies and the reviews, not the whole paper.
 
 ## Read on demand
 

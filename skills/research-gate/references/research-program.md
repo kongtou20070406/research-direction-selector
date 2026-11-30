@@ -7,7 +7,7 @@ A research program is a long scientific question pursued for years. It produces 
 | Layer | Unit | Who changes it | Rule that keeps it honest |
 |---|---|---|---|
 | North star | Versioned statement (`S@1`, `S@2`, …) with its conditions | Only the researcher, recorded in DECISIONS | An amendment adds a version; nothing is deleted |
-| Proposition ladder | Weak propositions (W1–W7, lighthouse lines) | Main line, with the researcher's approval for new rungs | Each rung is a result on its own; `depends_on` stays acyclic; a supported rung needs a supported claim |
+| Proposition ladder | Intermediate propositions (P1–P7, milestone rungs) | Main line, with the researcher's approval for new rungs | Each rung is a result on its own; `depends_on` stays acyclic; a supported rung needs a supported claim |
 | Claims | One sentence + strength (observed, supported, proved) + evidence | Main line after the evidence exists | Supported needs evidence; proved needs a `.lean` proof; refuted claims stay with `refuted_by` |
 | Papers | A slice of claims for one venue | Main line writes; the researcher decides scope | One primary owner per claim among active papers; submit only supported primary claims; never lean on a refuted claim; a merge carries every primary claim |
 

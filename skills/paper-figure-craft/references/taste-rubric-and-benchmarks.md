@@ -27,10 +27,12 @@ Every generated figure passes an automated 9-dimension Taste & Anti-AI-Slop audi
 | *MoTA Table/Fig. 1* | LaTeX 2026 | **`90.9` ORAL** | `15.0` | `0.89` | `0.00` | `0` | Pure white paper typography |
 | *LeWorldModel Fig. 1* | Vector 2026 | **`90.2` ORAL** | `15.0` | `0.84` | `0.35` | `0` | Unrolled flow + single `SIGReg` zoom box, zero drop shadows |
 | *DreamerV3 Fig. 1* | Nature 2025 | **`89.0` ACCEPT** | `15.0` | `0.80` | `0.37` | `0` | Environment frames + discrete grid latents + serif math |
-| *Paper-A Fig. 1 (v1)* | Matplotlib boxes | `55.5` REJECT | — | — | `0.45` | `34` | Prose-box flowchart wall + ASCII math |
-| *Paper-A Fig. 1 (v2)* | HTML SaaS cards | `80.8` BORDERLINE | `8.2` | `0.52` | `0.24` | `0` | Gray `#F8FAFC` outer cards + Tailwind pills + KPI footer |
-| *Paper-A Fig. 1 (v3)* | Ti*k*Z (`helvet` + mint) | `90.7` ORAL | `15.0` | `0.82` | `0.16` | `0` | Flat-matte layout, but `helvet`+CM clash & monochrome mint |
-| *Paper-A Fig. 1 (v4)* | Ti*k*Z (`sourcesanspro` multi-hue) | `92.9` ORAL | `15.0` | `0.83` | `0.22` | `0` | Multi-hue borderless triad, yet low focal contrast & too many colors |
-| **`Paper-A Fig. 1 (v5)`** | **Ti*k*Z (`#000000` + 2-color)** | **`97.0` ORAL** | **`15.0`** | **`0.88`** | **`0.01`** | **`0`** | **Single-row 3-sec story: `#D55E00` residual arrow + `#007257` Ours + `same weights`** |
-| **`Paper-A Fig. 2 (v5)`** | **Matplotlib (pure `#000000`)** | **`89.1` ACCEPT** | **`15.0`** | **`0.88`** | **`0.11`** | **`0`** | **No grid, `0.55pt` axes, exact `T=8` arrow, equal-aspect Push-T** |
-| **`Paper-A Fig. 3 (v5)`** | **Matplotlib (Cleveland dots)** | **`96.7` ORAL** | **`15.0`** | **`0.95`** | **`0.15`** | **`0`** | **Unified color semantics (`Ours=#007257`) + log dumbbell chart** |
+| *Case-Study Fig. 1 (v1)* | Matplotlib boxes | `55.5` REJECT | — | — | `0.45` | `34` | Prose-box flowchart wall + ASCII math |
+| *Case-Study Fig. 1 (v2)* | HTML SaaS cards | `80.8` BORDERLINE | `8.2` | `0.52` | `0.24` | `0` | Gray `#F8FAFC` outer cards + Tailwind pills + KPI footer |
+| *Case-Study Fig. 1 (v3)* | Ti*k*Z (`helvet` + mint) | `90.7` ORAL | `15.0` | `0.82` | `0.16` | `0` | Flat-matte layout, but `helvet`+CM clash & monochrome mint |
+| *Case-Study Fig. 1 (v4)* | Ti*k*Z (`sourcesanspro` multi-hue) | `92.9` ORAL | `15.0` | `0.83` | `0.22` | `0` | Multi-hue borderless triad, yet low focal contrast & too many colors |
+| **`Case-Study Fig. 1 (v5)`** | **Ti*k*Z (`#000000` + 2-color)** | **`97.0` ORAL** | **`15.0`** | **`0.88`** | **`0.01`** | **`0`** | **Single-row 3-sec story: `#D55E00` residual arrow + `#007257` Ours + `same weights`** |
+| **`Case-Study Fig. 2 (v5)`** | **Matplotlib (pure `#000000`)** | **`89.1` ACCEPT** | **`15.0`** | **`0.88`** | **`0.11`** | **`0`** | **No grid, `0.55pt` axes, exact `T=8` arrow, equal-aspect Push-T** |
+| **`Case-Study Fig. 3 (v5)`** | **Matplotlib (Cleveland dots)** | **`96.7` ORAL** | **`15.0`** | **`0.95`** | **`0.15`** | **`0`** | **Unified color semantics (`Ours=#007257`) + log dumbbell chart** |
+
+If the router or skill bundle supplies an additional `exemplar_gallery/INDEX.md` reference, compare layout and anti-patterns against it before rendering.

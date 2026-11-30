@@ -159,9 +159,9 @@ def test_build_includes_ranked_sections(project):
 
 
 @pytest.mark.parametrize(("omitted", "trimmed", "preserved"), [
-    ((), "2026-01-01", ("a｜只凭正文命中", "c｜alpha 其次", "K-001", "X-001")),
-    (("decisions",), "c｜alpha 其次", ("a｜只凭正文命中", "K-001", "X-001")),
-    (("decisions", "memory_dir"), "X-001", ("K-001",)),
+    ((), "c｜alpha 其次", ("a｜只凭正文命中", "2026-01-01", "K-001", "X-001")),
+    (("memory_dir",), "2026-01-01", ("2026-01-04", "2026-01-03", "K-001", "X-001")),
+    (("memory_dir", "decisions"), "X-001", ("K-001",)),
 ])
 def test_length_and_trimming_order(project, omitted, trimmed, preserved):
     root, cwd, cfg = project

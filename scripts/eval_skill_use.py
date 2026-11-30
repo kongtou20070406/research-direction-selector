@@ -35,6 +35,13 @@ import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+if __package__:
+    from . import rds_profile
+else:
+    _SCRIPT_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPT_DIR)
+    import rds_profile
 
 
 def read_paths(events: list[dict]) -> list[str]:
@@ -116,7 +123,7 @@ def run_case(case: dict, cfg: dict, model: str, timeout: int, keep: Path | None)
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cases", type=Path)
-    ap.add_argument("--model", default="gemini-3.8-flash-low")
+    ap.add_argument("--model", default="lead-model")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--only")
@@ -124,14 +131,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--keep-traces", type=Path)
     a = ap.parse_args(argv)
+    resolved_model = rds_profile.role_model("lead" if a.model == "lead-model" else a.model)
     cfg = json.loads(a.cases.read_text(encoding="utf-8"))
     rows = []
     for case in cfg["cases"]:
         if a.only and case["id"] != a.only:
             continue
         for i in range(a.repeat):
-            res, _ = run_case(case, cfg, a.model, a.timeout, a.keep_traces)
-            row = {"label": a.label, "case": case["id"], "run": i, "model": a.model, **res}
+            res, _ = run_case(case, cfg, resolved_model, a.timeout, a.keep_traces)
+            row = {"label": a.label, "case": case["id"], "run": i, "model": resolved_model, **res}
             rows.append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
             if a.out:

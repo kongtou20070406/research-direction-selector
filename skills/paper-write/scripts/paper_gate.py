@@ -362,7 +362,7 @@ def table_rows(srcs, scope_filter):
                 vals = []
                 for c in cells[1:]:
                     c2 = re.sub(r"\\msd\{([^}]*)\}\{([^}]*)\}", r"\1 \2", c)
-                    vals += [float(x) for x in re.findall(r"(?<![\w.])\d+\.\d+", c2)]
+                    vals += [float(x) for x in re.findall(r"(?<![\w.])\d+(?:\.\d+)?", c2)]
                 if label and vals:
                     rows.append((label, vals, s.scope))
     return rows

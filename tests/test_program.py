@@ -19,7 +19,7 @@ spec.loader.exec_module(program)
 def _prog():
     return {
         "schema": "research-program/v1",
-        "program": "loop-agi",
+        "program": "demo-program",
         "north_star": {
             "current": "S@2",
             "versions": [
@@ -148,7 +148,7 @@ def test_report_and_cli(tmp_path):
     (tmp_path / "proofs" / "W3AntiReset.lean").write_text("theorem t : True := trivial", encoding="utf-8")
     path.write_text(json.dumps(_prog()), encoding="utf-8")
     assert program.main(["export", str(path), "--for", "kongtou", "--out", str(out)]) == 0
-    assert json.loads(out.read_text(encoding="utf-8"))["program"] == "loop-agi"
+    assert json.loads(out.read_text(encoding="utf-8"))["program"] == "demo-program"
 
 
 def test_propose_claim_never_guesses_across_projects(tmp_path):

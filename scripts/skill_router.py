@@ -56,6 +56,11 @@ PARALLEL_TAB_WINDOW_SECS = 900.0
 _TAIL_SCAN_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_RE = re.compile(rb'"type"\s*:\s*"CHECKPOINT"')
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
+_OBJECTION_RE = re.compile(
+    r"审稿人.{0,8}(?:说|质疑|认为|问|挑战)|如果审稿人|怎么回.{0,8}质疑|\brebuttal\b|"
+    r"reviewer.{0,14}(?:say|argue|object|question)|\bR\d-C\d\b",
+    re.I,
+)
 
 
 def _is_nonneg_int(val: object) -> bool:
@@ -201,7 +206,12 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
     lines = [header]
     for m in matches:
         base = (read_root / m["skill"]) if read_root else m["dir"]
-        files = sep.join(str(base / rel).replace("\\", "/") for rel in m["must_read"])
+        file_list = [str(base / rel).replace("\\", "/") for rel in m["must_read"]]
+        for extra in rds_profile.skill_extra_refs(m["skill"]):
+            es = extra.as_posix()
+            if es not in file_list:
+                file_list.append(es)
+        files = sep.join(file_list)
         copy_note = " (read-only copy; edit source in rds-v7/skills/ and run sync_skills.py)" if read_root else ""
         lines.append(f"- {m['skill']} — {verb}{files}.{copy_note} {m['then'] or ''}{hit_prefix}{hit_sep.join(m['hits'])}{hit_suffix}".rstrip())
     if footer:
@@ -461,6 +471,12 @@ def _turn_context_for_session(
         for m in fresh_matches:
             skill_turns[m["skill"]] = turn
         skill_text = message(fresh_matches, read_root) if fresh_matches else ""
+        if _OBJECTION_RE.search(prompt or "") and (turn - int(skill_turns.get("paper-write:objection", -100))) >= 3:
+            skill_turns["paper-write:objection"] = turn
+            pw_base = (read_root / "paper-write") if read_root else (SOURCE_ROOT / "paper-write")
+            reb_path = str(pw_base / "references" / "rebuttal.md").replace("\\", "/")
+            obj_line = f"- paper-write (objection) — {reb_path}#hypothetical-or-real-objection (list full table column incl. higher-scoring baselines, test the assumed yardstick, narrow/delete overclaims before adding text, and run a blind read-only reviewer check)."
+            skill_text = f"{skill_text}\n{obj_line}".strip() if skill_text else obj_line
 
         brief_text = ""
         if full_brief:
