@@ -150,6 +150,21 @@ def _dated_decisions(text: str):
         yield date, decision.replace(r"\|", "|"), " ".join(cell for i, cell in enumerate(cells) if i != date_col)
 
 
+def _clip_decision(text: str, limit: int = 160) -> str:
+    clean = text.strip()
+    if len(clean) <= limit:
+        return clean
+    window = clean[: limit - 1]
+    best = -1
+    for sep in ("；", "。", "！", "？", "; ", ". ", "，", ", ", " "):
+        pos = window.rfind(sep, limit // 2)
+        if pos > best:
+            best = pos + (len(sep) if sep.strip() else 0)
+    if best > 0:
+        return f"{window[:best].rstrip('，,；; ')}…"
+    return clean[:limit]
+
+
 def _decision_rows(cfg: dict, root: Path, query: set[str]) -> list[str]:
     if not cfg.get("file"):
         return []
@@ -165,7 +180,7 @@ def _decision_rows(cfg: dict, root: Path, query: set[str]) -> list[str]:
     recent = list(unique)[:max(0, cfg.get("recent", 0))]
     related = sorted((key for key, score in unique.items() if score and key not in recent),
                      key=unique.__getitem__, reverse=True)[:max(0, cfg.get("match", 0))]
-    return [f"- {date[:160]}｜{decision[:160]}" for date, decision in recent + related]
+    return [f"- {date[:160]}｜{_clip_decision(decision)}" for date, decision in recent + related]
 
 
 def _feedback_rows(directory: Path, query: set[str]) -> list[str]:
@@ -179,6 +194,8 @@ def _feedback_rows(directory: Path, query: set[str]) -> list[str]:
         fields = dict(re.findall(r"^ *([\w-]+):[^\S\n]*([^\n]+)", front[1], re.M))
         fields = {key: value.strip().strip("\"'") for key, value in fields.items()}
         if fields.get("type") != "feedback":
+            continue
+        if fields.get("superseded", "").lower() in {"true", "yes", "1"} or fields.get("status", "").lower() in {"superseded", "archived", "obsolete"}:
             continue
         name, description = fields.get("name"), fields.get("description")
         if name and description:
@@ -243,6 +260,15 @@ def _focus(cfg: dict, root: Path) -> str:
     if isinstance(focus, str):
         return focus.strip()
     if isinstance(focus, dict):
+        f_file = focus.get("file")
+        if isinstance(f_file, str) and f_file.strip():
+            f_path = Path(f_file) if Path(f_file).is_absolute() else root / f_file
+            prefix = str(focus.get("prefix") or "- 当前主攻：")
+            for ln in _read(f_path).splitlines():
+                stripped = ln.strip()
+                if stripped.startswith(prefix):
+                    return stripped[len(prefix):].strip()
+            return ""
         prog = focus.get("program")
         if isinstance(prog, str) and prog.strip():
             prog_path = Path(prog) if Path(prog).is_absolute() else root / prog
@@ -325,6 +351,13 @@ def check_config(cwd: str | Path | None) -> tuple[bool, list[str]]:
         if isinstance(focus, str):
             if not focus.strip():
                 issues.append("focus: empty string")
+        elif isinstance(focus, dict) and isinstance(focus.get("file"), str) and focus["file"].strip():
+            f_path = Path(focus["file"]) if Path(focus["file"]).is_absolute() else root / focus["file"]
+            prefix = str(focus.get("prefix") or "- 当前主攻：")
+            if not f_path.is_file():
+                issues.append(f"focus.file not found: {focus['file']}")
+            elif not any(ln.strip().startswith(prefix) for ln in _read(f_path).splitlines()):
+                issues.append(f"focus.prefix {prefix!r} not found in {focus['file']}")
         elif isinstance(focus, dict) and isinstance(focus.get("program"), str) and focus["program"].strip():
             prog_path = Path(focus["program"]) if Path(focus["program"]).is_absolute() else root / focus["program"]
             if not prog_path.is_file():
@@ -335,7 +368,7 @@ def check_config(cwd: str | Path | None) -> tuple[bool, list[str]]:
                 except (OSError, ValueError) as exc:
                     issues.append(f"focus.program invalid JSON ({focus['program']}): {exc}")
         else:
-            issues.append("focus: expected non-empty string or {'program': '<path>'}")
+            issues.append("focus: expected non-empty string, {'file': '<path>', 'prefix': '...'}, or {'program': '<path>'}")
     for section in ("status", "decisions"):
         settings = cfg.get(section, {})
         if not isinstance(settings, dict):

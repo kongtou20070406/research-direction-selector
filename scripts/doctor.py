@@ -249,6 +249,7 @@ def _skip(reason: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path)
+    parser.add_argument("--profile", type=Path, help="optional profile JSON path")
     parser.add_argument("--shared", type=Path)
     parser.add_argument("--vault", type=Path, help="check registered projects in this vault")
     parser.add_argument("--vault-data", type=Path)
@@ -256,33 +257,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retro", action="store_true", help="summarize workflow friction & <=3 delta proposals")
     parser.add_argument("--json", action="store_true", help="print machine-readable results")
     args = parser.parse_args(argv)
-    vault_data = args.vault / "知识库" / "_数据" if args.vault is not None else None
+    if args.profile is not None:
+        rds_profile.set_cli_profile(args.profile)
+    try:
+        vault_data = args.vault / "知识库" / "_数据" if args.vault is not None else None
 
-    checks = {
-        "skills": _run(_skills),
-        "routes": _run(_routes),
-        "brief": _run(_brief, args.project) if args.project else _skip("no project"),
-        "knowledge": _run(_knowledge, args.project, args.vault_data or vault_data),
-        "shared": _run(_shared, args.shared) if args.shared else _skip("no shared directory"),
-        "tasks": _skip("--no-tasks") if args.no_tasks else (
-            _run(_tasks) if os.name == "nt" else _skip("Windows only")
-        ),
-    }
-    if vault_data is not None:
-        checks["projects"] = _run(_projects, args.vault, vault_data)
-    if args.retro:
-        checks["retro"] = _run(_retro, args.project) if args.project else _skip("no project")
-    ok = all(check["status"] != "FAIL" for check in checks.values())
-    if args.json:
-        print(json.dumps({"ok": ok, "checks": checks}, ensure_ascii=False))
-    else:
-        print(f"{'CHECK':<10} {'STATUS':<6} DETAILS")
-        for name, check in checks.items():
-            first, *rest = check["details"] or [""]
-            print(f"{name:<10} {check['status']:<6} {first}")
-            for detail in rest:
-                print(f"{'':<18}{detail}")
-    return 0 if ok else 1
+        checks = {
+            "skills": _run(_skills),
+            "routes": _run(_routes),
+            "brief": _run(_brief, args.project) if args.project else _skip("no project"),
+            "knowledge": _run(_knowledge, args.project, args.vault_data or vault_data),
+            "shared": _run(_shared, args.shared) if args.shared else _skip("no shared directory"),
+            "tasks": _skip("--no-tasks") if args.no_tasks else (
+                _run(_tasks) if os.name == "nt" else _skip("Windows only")
+            ),
+        }
+        if vault_data is not None:
+            checks["projects"] = _run(_projects, args.vault, vault_data)
+        if args.retro:
+            checks["retro"] = _run(_retro, args.project) if args.project else _skip("no project")
+        ok = all(check["status"] != "FAIL" for check in checks.values())
+        if args.json:
+            print(json.dumps({"ok": ok, "checks": checks}, ensure_ascii=False))
+        else:
+            print(f"{'CHECK':<10} {'STATUS':<6} DETAILS")
+            for name, check in checks.items():
+                first, *rest = check["details"] or [""]
+                print(f"{name:<10} {check['status']:<6} {first}")
+                for detail in rest:
+                    print(f"{'':<18}{detail}")
+        return 0 if ok else 1
+    finally:
+        if args.profile is not None:
+            rds_profile.set_cli_profile(None)
 
 
 if __name__ == "__main__":
