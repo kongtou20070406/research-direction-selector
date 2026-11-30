@@ -165,3 +165,13 @@ def test_doctor_retro_reports_telemetry_and_delta_proposals(healthy_stack, capsy
     assert "redteam: 0/1 SUPPORTED" in joined
     assert "delta proposal:" in joined
     assert "never auto-rewrite SKILL.md" in joined
+
+
+def test_doctor_accepts_profile_flag_and_resets_after_run(healthy_stack, tmp_path, monkeypatch, capsys):
+    project, _, _ = healthy_stack
+    prof = tmp_path / "profile.json"
+    write_json(prof, {"id": "unit", "scheduled_tasks": []})
+    assert doctor.main(["--project", str(project), "--profile", str(prof), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"]
+    assert doctor.rds_profile.resolve_profile_path() is None

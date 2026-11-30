@@ -34,7 +34,7 @@ Dispatch parallel workers only when all three hold: (a) the pieces share no muta
 
 Every worker dispatch MUST define:
 1. Exact **disjoint write scope** (one file or one directory per worker).
-2. Explicit **deliverable contract & invariants** (exact symbols, zero cache artifacts, expected test pass).
+2. Explicit **deliverable contract & invariants** (exact symbols, zero cache artifacts, expected test pass, and at least one **active-branch / operator-execution assertion** in protected tests so a worker cannot pass by falling back to a naive or flat path).
 3. **Mandatory Automated Acceptance Gate** (never accept by reading prose summary alone; a worker's PASS is a claim, not an observation, E6): snapshot before dispatch with `scripts/accept_worker_deliverable.py --snapshot-out <scratch>/base.json --protect tests`, then accept with `--baseline <scratch>/base.json` (or project-level `scripts/accept_gpt_deliverable.py --record`). The gate verifies:
    - Scope: only paths changed since the snapshot count, so a dirty tree works; any change outside `--allow` rejects (strict by default; `--lenient-scope` only reports);
    - Protected paths: any add, edit or delete under `--protect`, including a new `conftest.py`, is `test_tampering` (E5);

@@ -332,3 +332,31 @@ def test_session_throttle_wakeup_dedup_and_delta_brief(project, tmp_path, monkey
     h1, _, _ = skill_router._extract_dynamic_lines("活跃并行会话（勿撞文件/GPU/Git）\n- a [lead] | scope: src | 4m ago | run")
     h2, _, _ = skill_router._extract_dynamic_lines("活跃并行会话（勿撞文件/GPU/Git）\n- a [lead] | scope: src | 5m ago | run")
     assert h1 == h2
+
+
+def test_status_file_focus_superseded_feedback_and_clause_clip(project):
+    root, cwd, _ = project
+    mem = root / "memory"
+    (root / "STATUS.md").write_text(
+        "- 当前主攻：FreshRes 模拟器在环反事实世界模型（卡片 069–070）\n<!-- START -->\n- 进行中：070\n<!-- END -->\n",
+        encoding="utf-8",
+    )
+    (mem / "superseded_gate.md").write_text(
+        "---\nname: old-gate\ndescription: alpha 旧门禁必须过关口 A\ntype: feedback\nsuperseded: true\n---\nalpha\n",
+        encoding="utf-8",
+    )
+    long_dec = "第一分句完整保留不会断在词中间；" * 16 + "最后一段尾巴"
+    (root / "DECISIONS.md").write_text(
+        f"| 日期 | 研究者原话 | 含义 |\n|---|---|---|\n| 2026-11-30 | alpha | {long_dec} |\n",
+        encoding="utf-8",
+    )
+    cfg = json.loads((root / ".agents/brief.json").read_text(encoding="utf-8"))
+    cfg["focus"] = {"file": "STATUS.md", "prefix": "- 当前主攻："}
+    (root / ".agents/brief.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    ok, issues = experience_brief.check_config(cwd)
+    assert ok, issues
+    brief = experience_brief.build("看看 alpha 路线", cwd)
+    assert "当前焦点：FreshRes 模拟器在环反事实世界模型（卡片 069–070）" in brief
+    assert "old-gate" not in brief
+    assert "；…" in brief or "第一分句完整保留不会断在词中间…" in brief
