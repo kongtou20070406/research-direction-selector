@@ -18,11 +18,16 @@ SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
 FALLBACK_SKILLS_DIR = Path.home() / ".gemini" / "config" / "skills"
 LAYOUT_AUDIT = SKILLS_DIR / "latex-typeset" / "scripts" / "layout_audit.py"
 SANDBOX_NOTE = (
-    "Inside the Windows Codex sandbox, do not run full pytest or git clone (ACLs block temp dirs and Git signal pipes).\n"
-    "Do not create temporary permission-probe directories inside the repo.\n"
-    "Only verify syntax with python -m py_compile on the files you edit.\n"
-    "The host dispatcher runs the full pytest suite outside the sandbox after you exit."
+    "Inside the Windows Codex sandbox, do not run pytest, py_compile, or git clone (ACLs block temp dirs/pipes and bytecode caches fail hygiene).\n"
+    "Do not create __pycache__, .pytest_cache, or temporary permission-probe directories inside the repo.\n"
+    "Stay strictly within allowed paths, never touch protected paths, and claim PASS/DONE only when requested edits are complete.\n"
+    "The host parses edited Python files and runs targeted verification outside the sandbox after you exit."
 )
+
+
+def build_sandbox_note(allow: list[str], protect: list[str]) -> str:
+    scope = f"Scope: allow=[{', '.join(allow)}]" + (f" | protect=[{', '.join(protect)}]" if protect else "")
+    return f"{SANDBOX_NOTE}\n{scope}"
 
 
 def codex_launcher() -> list[str]:
@@ -172,10 +177,7 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
         if skill_bundle:
             prompt = f"{skill_bundle}\n\n{prompt}"
         if write and not args.no_sandbox_note:
-            note = SANDBOX_NOTE
-            if "latex-typeset" in skill_names:
-                note = "\n".join(ln for ln in SANDBOX_NOTE.splitlines() if "py_compile" not in ln)
-            prompt = f"{note}\n\n{prompt}"
+            prompt = f"{build_sandbox_note(allow, protect)}\n\n{prompt}"
         options = {"capture_output": True, "encoding": "utf-8", "errors": "replace",
                    "env": dict(os.environ, PYTHONDONTWRITEBYTECODE="1")}
         tex_files = _tex_targets(repo, allow) if (write and "latex-typeset" in skill_names and LAYOUT_AUDIT.is_file()) else []

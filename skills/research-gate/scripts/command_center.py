@@ -5,11 +5,14 @@ from collections import Counter
 from datetime import date, datetime
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 
 
 PROJECTS = {
@@ -333,6 +336,109 @@ def render(vault, *, today, doctor_json=None):
     ]) + "\n"
 
 
+def _parse_task_xml(xml_text: str) -> ET.Element | None:
+    cleaned = re.sub(r'(<\?xml[^>]*encoding=["\'])UTF-16(["\'][^>]*\?>)', r'\1UTF-8\2', xml_text.lstrip("\ufeff"), count=1, flags=re.I)
+    try:
+        return ET.fromstring(cleaned)
+    except ET.ParseError:
+        return None
+
+
+def _is_verified_oneoff_task(root: ET.Element) -> bool:
+    tag_name = lambda el: el.tag.split("}")[-1]
+    triggers_el = next((el for el in root.iter() if tag_name(el) == "Triggers"), None)
+    if triggers_el is None:
+        return True
+    triggers = list(triggers_el)
+    if not triggers:
+        return True
+    for trig in triggers:
+        if tag_name(trig) != "TimeTrigger":
+            return False
+        for child in trig.iter():
+            if tag_name(child) == "Repetition":
+                if any(tag_name(sub) == "Interval" and (sub.text or "").strip() for sub in child):
+                    return False
+    return True
+
+
+def cleanup_oneoff_task(task_name, backup_dir, *, runner=subprocess.run):
+    if sys.platform != "win32" or not task_name:
+        return "skipped"
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_name).strip("_") or "task"
+    q = runner(["schtasks", "/Query", "/TN", task_name, "/XML"], capture_output=True, text=True,
+               encoding="utf-8", errors="replace", check=False)
+    if q.returncode != 0 or not (q.stdout or "").strip():
+        return "missing"
+    xml_text = q.stdout
+    root = _parse_task_xml(xml_text)
+    if root is None:
+        return "invalid_xml"
+    if not _is_verified_oneoff_task(root):
+        return "kept_recurring"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    xml_path = backup_dir / f"{safe}.xml"
+    idx = 1
+    while xml_path.exists():
+        xml_path = backup_dir / f"{safe}_{idx}.xml"
+        idx += 1
+    xml_path.write_text(xml_text, encoding="utf-8")
+    try:
+        saved_text = xml_path.read_text(encoding="utf-8")
+    except OSError:
+        return "backup_failed"
+    if not saved_text.strip() or _parse_task_xml(saved_text) is None:
+        return "backup_failed"
+    d = runner(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True, text=True,
+               encoding="utf-8", errors="replace", check=False)
+    return "deleted" if d.returncode == 0 else "delete_failed"
+
+
+def run_wrapped(vault, name, cmd, *, log_file=None, cleanup_task=None, task_backup_dir=None,
+                notify_user=True, today=None):
+    actual_today = today or date.today()
+    log_path = Path(log_file) if log_file else None
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    record_local_run(vault, name, "running", f"log: {log_path.name}" if log_path else "running",
+                     notify_user=False, today=actual_today)
+    t0 = time.monotonic()
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+    rc = 1
+    tail = ""
+    tmp_log = None
+    try:
+        if log_path is None:
+            fd, tmp_name = tempfile.mkstemp(prefix="rds_wrap_", suffix=".log")
+            os.close(fd)
+            tmp_log = Path(tmp_name)
+            target_log = tmp_log
+        else:
+            target_log = log_path
+        with target_log.open("wb") as lf:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
+            rc = proc.wait()
+        try:
+            with target_log.open("rb") as rf:
+                size = rf.seek(0, os.SEEK_END)
+                rf.seek(max(0, size - 4096))
+                tail_raw = rf.read().decode("utf-8", errors="replace")
+            tail = " ".join(tail_raw.split()[-25:])
+        except OSError:
+            tail = ""
+    finally:
+        if tmp_log is not None:
+            tmp_log.unlink(missing_ok=True)
+        summary = tail if rc == 0 else f"exit {rc}: {tail}".strip()
+        out = record_local_run(vault, name, "ok" if rc == 0 else "fail", summary,
+                               duration_s=time.monotonic() - t0, notify_user=notify_user, today=actual_today)
+        if cleanup_task:
+            bdir = (Path(task_backup_dir) if task_backup_dir else (vault / "99-归档" / "计划任务备份")) / str(actual_today)
+            cleanup_oneoff_task(cleanup_task, bdir)
+    print(out)
+    return rc
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", required=True, type=Path)
@@ -343,20 +449,19 @@ def main(argv=None):
     parser.add_argument("--run-status", choices=("ok", "fail", "running"), default="ok")
     parser.add_argument("--run-summary", default="")
     parser.add_argument("--no-toast", action="store_true")
-    parser.add_argument("--wrap", help="run a local command, record status/duration, notify, and refresh dashboard")
+    parser.add_argument("--wrap", help="run a local command, stream logs, record status/duration, notify, and refresh dashboard")
+    parser.add_argument("--log-file", type=Path, help="stream wrapped command stdout/stderr directly to this file")
+    parser.add_argument("--cleanup-task", help="export XML backup and unregister one-off Windows Scheduled Task on exit")
+    parser.add_argument("--task-backup-dir", type=Path, help="root folder for exported Scheduled Task XML backups")
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if args.wrap:
         cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
         if not cmd:
             parser.error("--wrap requires a command after it")
-        t0 = time.monotonic()
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-        tail = " ".join(((proc.stdout or "") + " " + (proc.stderr or "")).split()[-25:])
-        out = record_local_run(args.vault, args.wrap, "ok" if proc.returncode == 0 else "fail",
-                               tail, duration_s=time.monotonic() - t0, notify_user=not args.no_toast, today=args.today)
-        print(out)
-        return proc.returncode
+        return run_wrapped(args.vault, args.wrap, cmd, log_file=args.log_file,
+                           cleanup_task=args.cleanup_task, task_backup_dir=args.task_backup_dir,
+                           notify_user=not args.no_toast, today=args.today)
     if args.notify_run:
         out = record_local_run(args.vault, args.notify_run, args.run_status, args.run_summary,
                                notify_user=not args.no_toast, today=args.today)

@@ -78,6 +78,14 @@
     "\\brun\\s+(an?\\s+)?experiment",
     "\\bstart\\s+training\\b",
     "\\btrain\\s+(a|the|this)?\\s*model\\b",
+    "造数据",
+    "生成数据",
+    "新训练集",
+    "采样策略",
+    "动作采样",
+    "混杂",
+    "捷径",
+    "shortcut",
     "改工作流",
     "优化工作流",
     "瘦身工作流",
@@ -105,5 +113,5 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "以推进开放性科学难题与简洁优雅机制为目标（probe/paper/program）：先形成基于机理的独立判断，不盲从用户或子代理措辞，共创清晰假说与高信息量实验方案；清晰原生 PyTorch 留在 reference/ 一眼对应公式，先用 proofline / perf-ruler 测出理论时延下界与瓶颈，确有优化空间再由主模型在 engine/ 做按设备算子性能优化、交只读 independent reviewer 专职找碴并过数值等价（仅算子性能优化归主模型；其余封闭工程/管线/基线仍经 scripts/dispatch_gpt.py 交 engineering worker，可核验理论/反例/文献等半开放子问题并行交 2-3 个 independent reviewer）；开训走 scripts/card_gate.py 与 scripts/colab_run.sh；跨会话或压缩后善用 obelisk 找回原始证据；正文与视觉审美由主模型亲笔打磨（只读评价除外）；演化工作流前读 references/workflow-evolution-rules.md。"
+  "then": "参考实现置于 reference/（原生 PyTorch），按设备算子性能优化由主模型在 engine/ 实现、由独立审查者以只读方式检查实现并通过前反向数值等价测试；其余封闭工程经 scripts/dispatch_gpt.py 分发；修改工作流前查阅 references/workflow-evolution-rules.md。"
 }

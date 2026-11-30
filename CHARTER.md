@@ -39,6 +39,7 @@ python scripts/bootstrap.py --init-project <dir> --name <name> --mode paper --va
 python skills/research-gate/scripts/program.py check  path/to/program.json
 python skills/research-gate/scripts/program_board.py path/to/program.json --out board.md --knowledge <notes_dir>/data
 python skills/research-gate/scripts/prior_art_check.py cards/001_example.md
+python skills/research-gate/scripts/data_shortcut_probe.py --train train.npz --eval eval.npz
 python skills/research-gate/scripts/knowledge.py search <notes_dir>/data/*.jsonl -q "query"
 python skills/research-gate/scripts/polish_check.py ledger/experiments.jsonl
 

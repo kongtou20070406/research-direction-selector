@@ -125,3 +125,44 @@ def test_paper_debt_local_gpu_and_north_star_radar(tmp_path):
     assert "| extra | err 1 · sorry 2 · TBD 5 |" in text
     assert "北极星可往回合（extra）：P1" in text
     assert "北极星可切新论文/并入大稿（extra）：P1" in text
+
+
+def test_wrap_streams_log_file_and_guards_recurring_task_cleanup(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    log_file = tmp_path / "exp" / "task_run.log"
+    rc = center.main([
+        "--vault", str(vault), "--today", "2026-11-30", "--no-toast",
+        "--log-file", str(log_file), "--wrap", "card070_local", "--",
+        sys.executable, "-c", "import sys; print('epoch1 loss=0.12'); sys.exit(2)",
+    ])
+    assert rc == 2
+    assert "epoch1 loss=0.12" in log_file.read_text(encoding="utf-8")
+    text = (vault / center.PAGE).read_text(encoding="utf-8")
+    assert "本地 GPU card070_local fail" in text and "exit 2" in text
+
+    monkeypatch.setattr(center.sys, "platform", "win32")
+    calls = []
+
+    def fake_runner(cmd, **kwargs):
+        calls.append(cmd)
+        if "/Query" in cmd:
+            name = cmd[cmd.index("/TN") + 1]
+            if "Daemon" in name:
+                xml = '<?xml version="1.0" encoding="UTF-16"?><Task><Triggers><LogonTrigger/></Triggers></Task>'
+            elif "Every5Min" in name:
+                xml = '<?xml version="1.0" encoding="UTF-16"?><Task><Triggers><TimeTrigger><Repetition><Interval>PT5M</Interval></Repetition></TimeTrigger></Triggers></Task>'
+            else:
+                xml = '<?xml version="1.0" encoding="UTF-16"?><Task><Triggers><TimeTrigger/></Triggers></Task>'
+            return center.subprocess.CompletedProcess(cmd, 0, stdout=xml, stderr="")
+        return center.subprocess.CompletedProcess(cmd, 0, stdout="SUCCESS", stderr="")
+
+    backup_dir = tmp_path / "backups"
+    assert center.cleanup_oneoff_task("PaperGate_Daemon", backup_dir, runner=fake_runner) == "kept_recurring"
+    assert center.cleanup_oneoff_task("Monitor_Every5Min", backup_dir, runner=fake_runner) == "kept_recurring"
+    assert not any("/Delete" in c for c in calls)
+
+    assert center.cleanup_oneoff_task("LoopArc_Card070_Once", backup_dir, runner=fake_runner) == "deleted"
+    assert center.cleanup_oneoff_task("LoopArc/Card070/Once", backup_dir, runner=fake_runner) == "deleted"
+    assert (backup_dir / "LoopArc_Card070_Once.xml").is_file()
+    assert (backup_dir / "LoopArc_Card070_Once_1.xml").is_file()
+    assert any("/Delete" in c for c in calls)

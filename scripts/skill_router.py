@@ -52,13 +52,22 @@ BASE_OVERHEAD_TOKENS = 25000
 BYTES_PER_TOKEN = 3.8
 DEFAULT_COMPACT_WARN_TOKENS = 400000
 COMPACT_RENOTIFY_DELTA_TOKENS = 120000
+PARALLEL_TAB_WINDOW_SECS = 900.0
 _TAIL_SCAN_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_RE = re.compile(rb'"type"\s*:\s*"CHECKPOINT"')
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
 
 
-def estimate_active_context(transcript_path: str | Path | None) -> tuple[int, int] | None:
-    """Return (estimated_active_tokens, last_checkpoint_byte_offset) from transcript.jsonl in O(1) tail I/O."""
+def _is_nonneg_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def estimate_active_context(
+    transcript_path: str | Path | None,
+    *,
+    prev_checkpoint_offset: int = 0,
+) -> tuple[int, int] | None:
+    """Return (telemetry_backed_active_tokens, last_checkpoint_byte_offset) from transcript.jsonl in O(1) tail I/O."""
     if not transcript_path:
         return None
     p = Path(transcript_path)
@@ -72,16 +81,52 @@ def estimate_active_context(transcript_path: str | Path | None) -> tuple[int, in
             tail = f.read()
     except OSError:
         return None
+    records_start = 0
+    if start > 0:
+        first_nl = tail.find(b"\n")
+        records_start = len(tail) if first_nl == -1 else first_nl + 1
+    complete_tail = tail[records_start:]
     last_m = None
-    for m in _CHECKPOINT_RE.finditer(tail):
+    for m in _CHECKPOINT_RE.finditer(complete_tail):
         last_m = m
     if last_m is not None:
-        nl = tail.rfind(b"\n", 0, last_m.start())
-        cp_offset = start + (0 if nl == -1 else nl + 1)
+        nl = complete_tail.rfind(b"\n", 0, last_m.start())
+        cp_in_complete = 0 if nl == -1 else nl + 1
+        cp_offset = start + records_start + cp_in_complete
+        active_slice = complete_tail[cp_in_complete:]
+        active_bytes = max(0, size - cp_offset)
+    elif start > 0 and 0 < prev_checkpoint_offset <= size and prev_checkpoint_offset < start + records_start:
+        cp_offset = prev_checkpoint_offset
+        active_slice = complete_tail
         active_bytes = max(0, size - cp_offset)
     else:
         cp_offset = 0
+        active_slice = complete_tail
         active_bytes = size
+
+    pos = len(active_slice)
+    for raw_line in reversed(active_slice.splitlines(keepends=True)):
+        line_end = pos
+        pos -= len(raw_line)
+        if b'"PLANNER_RESPONSE"' not in raw_line or b'"input_tokens"' not in raw_line:
+            continue
+        try:
+            rec_obj = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(rec_obj, dict) or rec_obj.get("type") != "PLANNER_RESPONSE":
+            continue
+        if rec_obj.get("subagent_id") or rec_obj.get("parent_conversation_id"):
+            continue
+        inp = rec_obj.get("input_tokens")
+        if _is_nonneg_int(inp):
+            total = int(inp)  # type: ignore[arg-type]
+            for extra_key in ("cache_read_tokens", "output_tokens"):
+                val = rec_obj.get(extra_key)
+                if _is_nonneg_int(val):
+                    total += int(val)  # type: ignore[arg-type]
+            trailing_bytes = max(0, len(active_slice) - line_end)
+            return total + int(trailing_bytes / BYTES_PER_TOKEN), cp_offset
     return BASE_OVERHEAD_TOKENS + int(active_bytes / BYTES_PER_TOKEN), cp_offset
 
 
@@ -147,7 +192,7 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
     if not matches:
         return ""
     header = rds_profile.profile_str("skill_header", "[RDS Context Hint] Relevant workflow skill(s) for this turn (advisory):")
-    footer = rds_profile.profile_str("skill_footer", "Use what fits the current step; skip freely for quick questions.")
+    footer = rds_profile.profile_str("skill_footer", "Use what fits the current step; skip freely for quick questions.", allow_empty=True)
     verb = rds_profile.profile_str("skill_read_verb", "Suggested reference: ")
     sep = rds_profile.profile_str("skill_file_sep", "; ")
     hit_prefix = rds_profile.profile_str("skill_hit_prefix", " (matched: ")
@@ -159,7 +204,8 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
         files = sep.join(str(base / rel).replace("\\", "/") for rel in m["must_read"])
         copy_note = " (read-only copy; edit source in rds-v7/skills/ and run sync_skills.py)" if read_root else ""
         lines.append(f"- {m['skill']} — {verb}{files}.{copy_note} {m['then'] or ''}{hit_prefix}{hit_sep.join(m['hits'])}{hit_suffix}".rstrip())
-    lines.append(footer)
+    if footer:
+        lines.append(footer)
     return "\n".join(lines)
 
 
@@ -230,7 +276,51 @@ def _load_state(path: Path, now: float) -> dict[str, dict]:
     }
 
 
-def _save_state(path: Path, state: dict[str, dict], *, session_id: str = "", now: float | None = None) -> None:
+def _cwd_hash(cwd: str) -> str:
+    raw = (cwd or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = Path(raw).resolve()
+    except OSError:
+        p = Path(raw)
+    norm = p.as_posix().rstrip("/")
+    if os.name == "nt":
+        norm = norm.lower()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _peer_tag(session_id: str) -> str:
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
+
+
+def _active_workspace_peers(state: dict[str, dict], session_id: str, cwd_digest: str, now: float) -> list[str]:
+    if not cwd_digest or not session_id:
+        return []
+    peers: list[str] = []
+    for k, v in state.items():
+        if k == session_id or not isinstance(v, dict) or v.get("cwd_hash") != cwd_digest:
+            continue
+        age = now - _safe_float(v.get("human_active_at"), -1e9)
+        if 0.0 <= age <= PARALLEL_TAB_WINDOW_SECS:
+            peers.append(_peer_tag(k))
+    return sorted(set(peers))
+
+
+def _format_peer_notice(peer_count: int) -> str:
+    default_tpl = (
+        "[Parallel Tab Active] {n} other session(s) active in this workspace within 15m; "
+        "coordinate shared file edits or local GPU launches."
+    )
+    tpl = rds_profile.profile_str("parallel_tab_notice", default_tpl)
+    try:
+        return tpl.format(n=peer_count)
+    except (KeyError, ValueError):
+        return default_tpl.format(n=peer_count)
+
+
+def _with_state_lock(path: Path, now: float, mutator) -> tuple[bool, object]:
+    """Atomically load, mutate, and persist state under a single exclusive lock."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         lock = path.with_suffix(".lock")
@@ -244,26 +334,25 @@ def _save_state(path: Path, state: dict[str, dict], *, session_id: str = "", now
                 break
             except FileExistsError:
                 try:
-                    if time.time() - lock.stat().st_mtime > 15.0:
+                    if time.time() - lock.stat().st_mtime > 60.0:
                         lock.unlink(missing_ok=True)
                         continue
                 except OSError:
                     pass
                 if time.monotonic() >= deadline:
-                    break
+                    return False, None
                 time.sleep(0.01)
         try:
-            merged = _load_state(path, time.time() if now is None else now) if session_id else {}
-            if session_id and session_id in state:
-                merged[session_id] = state[session_id]
-            else:
-                merged = state
+            state = _load_state(path, now)
+            dirty, result = mutator(state)
+            if not dirty:
+                return True, result
             tmp = path.parent / f".router.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            tmp.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
             for attempt in range(4):
                 try:
                     os.replace(tmp, path)
-                    return
+                    return True, result
                 except PermissionError:
                     if attempt == 3:
                         break
@@ -275,6 +364,7 @@ def _save_state(path: Path, state: dict[str, dict], *, session_id: str = "", now
                 lock.unlink(missing_ok=True)
     except OSError:
         pass
+    return False, None
 
 
 def _extract_dynamic_lines(brief_text: str) -> tuple[str, list[str], list[str]]:
@@ -322,93 +412,107 @@ def _turn_context_for_session(
 
     cur_now = time.time() if now is None else now
     state_file = _state_path()
-    state = _load_state(state_file, cur_now)
-    rec = dict(state.get(session_id) or {})
-
-    if checkpoint_offset is not None:
-        prev_cp = int(_safe_float(rec.get("checkpoint_offset"), -1))
-        if prev_cp >= 0 and checkpoint_offset != prev_cp:
-            rec["last_brief_at"] = 0.0
-            rec["brief_static_sha"] = ""
-            rec["skill_turns"] = {}
-            rec["seen_kb"] = []
-            rec["compact_warned_tokens"] = 0
-            rec["last_prompt_sha"] = ""
-        rec["checkpoint_offset"] = checkpoint_offset
-
+    cwd_digest = _cwd_hash(cwd)
     prompt_sha = hashlib.sha256((prompt or "").strip().encode("utf-8")).hexdigest()[:16]
-    if prompt_sha == rec.get("last_prompt_sha") and (cur_now - _safe_float(rec.get("last_seen_at"), 0.0)) < WAKEUP_DEDUP_SECS:
-        try:
-            dedup_brief = _brief_builder()(prompt, cwd)
-        except Exception:
-            dedup_brief = ""
-        if dedup_brief:
-            _, _, dedup_conflicts = _extract_dynamic_lines(dedup_brief)
-            seen_conflicts = list(rec.get("seen_conflicts") or [])
-            new_conflicts = [ln for ln in dedup_conflicts if ln not in seen_conflicts]
-            if dedup_conflicts != seen_conflicts:
-                rec["seen_conflicts"] = list(dedup_conflicts)
-                state[session_id] = rec
-                _save_state(state_file, state, session_id=session_id, now=cur_now)
-            if new_conflicts:
-                return "\n".join([delta_header, *new_conflicts])
-        return ""
-
-    turn = int(rec.get("turn", 0)) + 1
-    skill_turns = dict(rec.get("skill_turns") or {})
     try:
         matches = route(prompt, load_triggers(roots_from_env()), cwd)
     except Exception:
         matches = []
-    fresh_matches = [m for m in matches if (turn - int(skill_turns.get(m["skill"], -100))) >= SKILL_COOLDOWN_TURNS]
-    for m in fresh_matches:
-        skill_turns[m["skill"]] = turn
-    skill_text = message(fresh_matches, read_root) if fresh_matches else ""
-
-    brief_text = ""
     try:
         full_brief = _brief_builder()(prompt, cwd)
     except Exception:
         full_brief = ""
-    if full_brief:
-        static_sha, kb_lines, conflict_lines = _extract_dynamic_lines(full_brief)
-        last_brief_at = _safe_float(rec.get("last_brief_at"), 0.0)
-        last_brief_turn = int(_safe_float(rec.get("last_brief_turn"), 0))
-        if checkpoint_offset is not None:
-            # Antigravity persists systemMessage in transcript.jsonl until the next /compact CHECKPOINT.
-            need_full = last_brief_at == 0.0 or static_sha != rec.get("brief_static_sha")
-        else:
-            need_full = (
-                last_brief_at == 0.0
-                or (turn - last_brief_turn) >= BRIEF_COOLDOWN_TURNS
-                or (cur_now - last_brief_at) >= BRIEF_COOLDOWN_SECS
-                or static_sha != rec.get("brief_static_sha")
-            )
-        if need_full:
-            brief_text = full_brief
-            rec["last_brief_at"] = cur_now
-            rec["last_brief_turn"] = turn
-            rec["brief_static_sha"] = static_sha
-            rec["seen_kb"] = list(kb_lines)
-            rec["seen_conflicts"] = list(conflict_lines)
-        else:
-            seen_kb = list(rec.get("seen_kb") or [])
-            seen_conflicts = list(rec.get("seen_conflicts") or [])
-            is_short_ack = len((prompt or "").strip()) < SHORT_ACK_MAX_CHARS and not fresh_matches
-            new_kb = [] if is_short_ack else [ln for ln in kb_lines if ln not in seen_kb]
-            new_conflicts = [ln for ln in conflict_lines if ln not in seen_conflicts]
-            if new_kb or new_conflicts:
-                brief_text = "\n".join([delta_header, *new_conflicts, *new_kb])
-                rec["seen_kb"] = seen_kb + new_kb
-            rec["seen_conflicts"] = list(conflict_lines)
+    static_sha, kb_lines, conflict_lines = _extract_dynamic_lines(full_brief) if full_brief else ("", [], [])
 
-    rec["turn"] = turn
-    rec["last_prompt_sha"] = prompt_sha
-    rec["last_seen_at"] = cur_now
-    rec["skill_turns"] = skill_turns
-    state[session_id] = rec
-    _save_state(state_file, state, session_id=session_id, now=cur_now)
-    return "\n\n".join(filter(None, (skill_text, brief_text)))
+    def _mutate_turn(state: dict[str, dict]) -> tuple[bool, tuple[str, int]]:
+        rec = dict(state.get(session_id) or {})
+        if checkpoint_offset is not None:
+            prev_cp = int(_safe_float(rec.get("checkpoint_offset"), -1))
+            if prev_cp >= 0 and checkpoint_offset != prev_cp:
+                rec["last_brief_at"] = 0.0
+                rec["brief_static_sha"] = ""
+                rec["skill_turns"] = {}
+                rec["seen_kb"] = []
+                rec["seen_peers"] = []
+                rec["compact_warned_tokens"] = 0
+                rec["last_prompt_sha"] = ""
+            rec["checkpoint_offset"] = checkpoint_offset
+
+        if prompt_sha == rec.get("last_prompt_sha") and (cur_now - _safe_float(rec.get("last_seen_at"), 0.0)) < WAKEUP_DEDUP_SECS:
+            seen_conflicts = list(rec.get("seen_conflicts") or [])
+            new_conflicts = [ln for ln in conflict_lines if ln not in seen_conflicts] if full_brief else []
+            active_peers = _active_workspace_peers(state, session_id, cwd_digest, cur_now)
+            prev_peers = list(rec.get("seen_peers") or [])
+            new_peers = [p for p in active_peers if p not in prev_peers]
+            dirty = (bool(full_brief) and conflict_lines != seen_conflicts) or active_peers != prev_peers
+            if dirty:
+                if full_brief:
+                    rec["seen_conflicts"] = list(conflict_lines)
+                rec["seen_peers"] = active_peers
+                state[session_id] = rec
+            notices = list(new_conflicts)
+            if new_peers and not conflict_lines:
+                notices.append(_format_peer_notice(len(new_peers)))
+            return dirty, ("\n".join([delta_header, *notices]) if notices else "", len(new_peers))
+
+        turn = int(rec.get("turn", 0)) + 1
+        skill_turns = dict(rec.get("skill_turns") or {})
+        fresh_matches = [m for m in matches if (turn - int(skill_turns.get(m["skill"], -100))) >= SKILL_COOLDOWN_TURNS]
+        for m in fresh_matches:
+            skill_turns[m["skill"]] = turn
+        skill_text = message(fresh_matches, read_root) if fresh_matches else ""
+
+        brief_text = ""
+        if full_brief:
+            last_brief_at = _safe_float(rec.get("last_brief_at"), 0.0)
+            last_brief_turn = int(_safe_float(rec.get("last_brief_turn"), 0))
+            if checkpoint_offset is not None:
+                need_full = last_brief_at == 0.0 or static_sha != rec.get("brief_static_sha")
+            else:
+                need_full = (
+                    last_brief_at == 0.0
+                    or (turn - last_brief_turn) >= BRIEF_COOLDOWN_TURNS
+                    or (cur_now - last_brief_at) >= BRIEF_COOLDOWN_SECS
+                    or static_sha != rec.get("brief_static_sha")
+                )
+            if need_full:
+                brief_text = full_brief
+                rec["last_brief_at"] = cur_now
+                rec["last_brief_turn"] = turn
+                rec["brief_static_sha"] = static_sha
+                rec["seen_kb"] = list(kb_lines)
+                rec["seen_conflicts"] = list(conflict_lines)
+            else:
+                seen_kb = list(rec.get("seen_kb") or [])
+                seen_conflicts = list(rec.get("seen_conflicts") or [])
+                is_short_ack = len((prompt or "").strip()) < SHORT_ACK_MAX_CHARS and not fresh_matches
+                new_kb = [] if is_short_ack else [ln for ln in kb_lines if ln not in seen_kb]
+                new_conflicts = [ln for ln in conflict_lines if ln not in seen_conflicts]
+                if new_kb or new_conflicts:
+                    brief_text = "\n".join([delta_header, *new_conflicts, *new_kb])
+                    rec["seen_kb"] = seen_kb + new_kb
+                rec["seen_conflicts"] = list(conflict_lines)
+
+        active_peers = _active_workspace_peers(state, session_id, cwd_digest, cur_now)
+        prev_peers = set(rec.get("seen_peers") or [])
+        new_peers = [p for p in active_peers if p not in prev_peers]
+
+        rec["turn"] = turn
+        rec["cwd_hash"] = cwd_digest
+        rec["human_active_at"] = cur_now
+        rec["seen_peers"] = active_peers
+        rec["last_prompt_sha"] = prompt_sha
+        rec["last_seen_at"] = cur_now
+        rec["skill_turns"] = skill_turns
+        state[session_id] = rec
+        return True, ("\n\n".join(filter(None, (skill_text, brief_text))), len(new_peers) if not conflict_lines else 0)
+
+    lock_ok, turn_res = _with_state_lock(state_file, cur_now, _mutate_turn)
+    if not lock_ok or turn_res is None:
+        return _turn_context(prompt, cwd, read_root)
+    base_text, new_peer_count = turn_res  # type: ignore[misc]
+    peer_text = _format_peer_notice(new_peer_count) if (new_peer_count > 0 and not base_text.startswith(delta_header)) else ""
+    return "\n\n".join(filter(None, (base_text, peer_text)))
 
 
 def _compact_watermark_notice(session_id: str, active_tokens: int, prompt: str) -> tuple[str, str]:
@@ -416,17 +520,20 @@ def _compact_watermark_notice(session_id: str, active_tokens: int, prompt: str) 
     if warn_limit <= 0 or active_tokens < warn_limit or AUTOMATED.search(prompt or ""):
         return "", ""
     cur_now = time.time()
-    state_file = _state_path()
-    state = _load_state(state_file, cur_now) if session_id else {}
-    rec = dict(state.get(session_id) or {}) if session_id else {}
-    warned = int(_safe_float(rec.get("compact_warned_tokens"), 0))
-    if warned > 0 and (active_tokens - warned) < COMPACT_RENOTIFY_DELTA_TOKENS:
-        return "", ""
     if session_id:
-        rec["compact_warned_tokens"] = active_tokens
-        rec["last_seen_at"] = cur_now
-        state[session_id] = rec
-        _save_state(state_file, state, session_id=session_id, now=cur_now)
+        def _mutate_warn(state: dict[str, dict]) -> tuple[bool, bool]:
+            rec = dict(state.get(session_id) or {})
+            warned = int(_safe_float(rec.get("compact_warned_tokens"), 0))
+            if warned > 0 and (active_tokens - warned) < COMPACT_RENOTIFY_DELTA_TOKENS:
+                return False, False
+            rec["compact_warned_tokens"] = active_tokens
+            rec["last_seen_at"] = cur_now
+            state[session_id] = rec
+            return True, True
+
+        lock_ok, should_emit = _with_state_lock(_state_path(), cur_now, _mutate_warn)
+        if lock_ok and not should_emit:
+            return "", ""
     active_k = max(1, round(active_tokens / 1000))
     limit_k = max(1, round(warn_limit / 1000))
     default_banner = (
@@ -465,7 +572,14 @@ def agy_hook(payload: dict) -> dict:
         read_root = None
     sid = _session_id(payload)
     prompt = str(payload.get("lastUserInput", ""))
-    est = estimate_active_context(payload.get("transcriptPath") or payload.get("transcript_path"))
+    prev_cp = 0
+    if sid:
+        prev_rec = _load_state(_state_path(), time.time()).get(sid) or {}
+        prev_cp = max(0, int(_safe_float(prev_rec.get("checkpoint_offset"), 0)))
+    est = estimate_active_context(
+        payload.get("transcriptPath") or payload.get("transcript_path"),
+        prev_checkpoint_offset=prev_cp,
+    )
     cp_offset = est[1] if est is not None else None
     text = _turn_context_for_session(prompt, str(cwd or ""), read_root, sid, checkpoint_offset=cp_offset)
     agent_hint, user_md = _compact_watermark_notice(sid, est[0] if est is not None else 0, prompt)

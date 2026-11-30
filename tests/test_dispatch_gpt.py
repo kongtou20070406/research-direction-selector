@@ -37,7 +37,9 @@ def test_workspace_write_snapshots_dispatches_accepts_and_publishes(workspace, c
     ledger = repo / "receipts/workers.jsonl"
 
     def runner(command, *, input, encoding, timeout, env, **kwargs):
-        assert input == f"{dispatch_gpt.SANDBOX_NOTE}\n\n{prompt.read_text(encoding='utf-8')}"
+        expected_note = dispatch_gpt.build_sandbox_note(["worker.py"], ["protected.py"])
+        assert "python -m py_compile" not in dispatch_gpt.SANDBOX_NOTE
+        assert input == f"{expected_note}\n\n{prompt.read_text(encoding='utf-8')}"
         assert encoding == "utf-8" and timeout == 900
         assert env["PYTHONDONTWRITEBYTECODE"] == "1"
         assert "--ephemeral" not in command
@@ -90,7 +92,7 @@ def test_sandbox_note_only_changes_worker_input(tmp_path, monkeypatch, extra, wi
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(result))
 
     def runner(command, *, input, **kwargs):
-        prefix = f"{dispatch_gpt.SANDBOX_NOTE}\n\n" if with_note else ""
+        prefix = f"{dispatch_gpt.build_sandbox_note(['worker.py'], [])}\n\n" if with_note else ""
         assert input == prefix + "Review the method.\n"
         Path(command[command.index("-o") + 1]).write_text("PASS\n", encoding="utf-8")
         return subprocess.CompletedProcess(command, 0)
@@ -224,3 +226,20 @@ def test_unknown_skill_fails_before_runner(workspace, capsys):
     rc = dispatch_gpt.main(arguments(repo, prompt, "--skill", "nonexistent-skill"), runner=fail)
     assert rc == 1
     assert "unknown skill: nonexistent-skill" in capsys.readouterr().err
+
+
+def test_directory_allowance_ast_checks_changed_python_descendants(tmp_path):
+    import importlib.util
+
+    gate_path = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/accept_worker_deliverable.py"
+    spec = importlib.util.spec_from_file_location("accept_worker_deliverable", gate_path)
+    awd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(awd)
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    bad = pkg / "broken.py"
+    bad.write_text("def broken(:\n    pass\n", encoding="utf-8")
+    res = awd.check_targets(tmp_path, ["pkg"], ["pkg/broken.py"])
+    assert res["ok"] is False
+    assert any("pkg/broken.py" in e for e in res["syntax_errors"])
