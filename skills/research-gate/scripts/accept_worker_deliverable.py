@@ -23,6 +23,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tokenize
 
 
 sys.dont_write_bytecode = True
@@ -152,19 +153,30 @@ def check_protected(changed: list[str], protected: list[str], baseline_known: bo
     return {"ok": not touched, "protected": protected, "touched": touched[:50], "baseline": baseline_known}
 
 
-def check_targets(repo_root: Path, allowed: list[str]) -> dict:
+def check_targets(repo_root: Path, allowed: list[str], changed: list[str] | None = None) -> dict:
     missing = []
     syntax_errors = []
+    py_to_check: list[str] = []
     for rel in allowed:
         target = repo_root / rel
         if not target.exists():
             missing.append(rel)
             continue
         if target.is_file() and target.suffix == ".py":
-            try:
-                ast.parse(target.read_text(encoding="utf-8-sig"), filename=str(target))
-            except SyntaxError as exc:
-                syntax_errors.append(f"{rel}:{exc.lineno}:{exc.msg}")
+            py_to_check.append(rel)
+    for rel in changed or []:
+        if rel.endswith(".py") and _under(rel, allowed) and rel not in py_to_check and (repo_root / rel).is_file():
+            py_to_check.append(rel)
+    for rel in py_to_check:
+        target = repo_root / rel
+        try:
+            with tokenize.open(target) as f:
+                source = f.read()
+            ast.parse(source, filename=str(target))
+        except SyntaxError as exc:
+            syntax_errors.append(f"{rel}:{exc.lineno}:{exc.msg}")
+        except (UnicodeError, OSError) as exc:
+            syntax_errors.append(f"{rel}:0:{exc}")
     return {"ok": not missing and not syntax_errors, "missing": missing, "syntax_errors": syntax_errors}
 
 
@@ -428,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
     checks = {
         "scope": check_scope(changed, allowed, strict=not args.lenient_scope, mode=mode, exclude=exclude),
         "protected": check_protected(changed, protected, baseline_known=args.baseline is not None, exclude=exclude),
-        "targets": check_targets(repo_root, allowed),
+        "targets": check_targets(repo_root, allowed, changed),
         "pytest": {"ok": True, "skipped": True}
         if args.skip_pytest
         else run_pytest(repo_root, args.python, args.pytest_target),

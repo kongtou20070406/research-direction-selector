@@ -61,9 +61,11 @@ def profile_id() -> str:
     return sha
 
 
-def profile_str(key: str, default: str) -> str:
+def profile_str(key: str, default: str, *, allow_empty: bool = False) -> str:
     val = load_profile().get(key)
-    return val if isinstance(val, str) and val != "" else default
+    if isinstance(val, str) and (allow_empty or val != ""):
+        return val
+    return default
 
 
 def profile_int(key: str, default: int) -> int:

@@ -88,7 +88,7 @@ def test_reference_engine_fused_kernel_auto_triggers():
         assert "research-gate" in skills(prompt), prompt
     msg = sr.message(sr.route("帮我跑个实验试试这个想法", TRIG))
     assert "reference/" in msg and "engine/" in msg and "数值等价" in msg
-    assert "主模型" in msg and "算子性能优化" in msg and "找碴" in msg
+    assert "主模型" in msg and "算子性能优化" in msg and "独立审查" in msg
     assert "research-gate" not in skills("只估一下这个模型的理论最低时延")
 
 
@@ -198,3 +198,75 @@ def test_context_watermark_warns_at_400k_and_resets_after_compaction(tmp_path, m
         }
     )
     assert "paper-write" in out3["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_telemetry_backed_context_estimate_and_4mib_checkpoint_preservation(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "state.json"))
+    tr = tmp_path / "transcript.jsonl"
+    tr.write_bytes(
+        b'{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":19858,"cache_read_tokens":70038,"output_tokens":1458}\n'
+        b'{"step_index":2,"type":"PLANNER_RESPONSE","subagent_id":"sub-1","input_tokens":999999,"cache_read_tokens":0,"output_tokens":0}\n'
+        b'{"step_index":3,"type":"GENERIC","content":"' + (b"a" * 380) + b'"}\n'
+    )
+    est = sr.estimate_active_context(tr)
+    assert est is not None
+    trailing = len(
+        b'{"step_index":2,"type":"PLANNER_RESPONSE","subagent_id":"sub-1","input_tokens":999999,"cache_read_tokens":0,"output_tokens":0}\n'
+        b'{"step_index":3,"type":"GENERIC","content":"' + (b"a" * 380) + b'"}\n'
+    )
+    assert est[0] == (19858 + 70038 + 1458) + int(trailing / sr.BYTES_PER_TOKEN)
+    assert est[1] == 0
+
+    # Append a CHECKPOINT, record state via agy_hook, then append >4 MiB so CHECKPOINT leaves tail window
+    with tr.open("ab") as f:
+        f.write(b'{"step_index":4,"source":"SYSTEM","type":"CHECKPOINT","content":"compacted"}\n')
+    cp_after = sr.estimate_active_context(tr)
+    assert cp_after is not None and cp_after[1] > 0
+    sr.agy_hook({"conversationId": "conv-4m", "transcriptPath": str(tr), "lastUserInput": "改一下摘要", "invocationNum": "0"})
+
+    with tr.open("ab") as f:
+        f.write(b'{"step_index":5,"type":"GENERIC","content":"' + (b"z" * (sr._TAIL_SCAN_BYTES + 200_000)) + b'"}\n')
+        f.write(b'{"step_index":6,"type":"PLANNER_RESPONSE","input_tokens":10000,"cache_read_tokens":410000,"output_tokens":500}\n')
+
+    preserved = sr.estimate_active_context(tr, prev_checkpoint_offset=cp_after[1])
+    assert preserved is not None
+    assert preserved[1] == cp_after[1]
+    assert preserved[0] == 420500
+
+    # Because cp_offset is preserved via state, agy_hook warns at 421k without falsely resetting skill cooldown
+    hook_out = sr.agy_hook({"conversationId": "conv-4m", "transcriptPath": str(tr), "lastUserInput": "改一下摘要", "invocationNum": "0"})
+    sys_msg = hook_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Context Watermark" in sys_msg
+    assert "paper-write" not in sys_msg
+
+
+def test_passive_parallel_tab_radar_warns_once_rearms_and_drops_prompt_text(tmp_path, monkeypatch):
+    state_file = tmp_path / "router_state.json"
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(state_file))
+    ws = tmp_path / "shared_repo"
+    ws.mkdir()
+
+    # Session A starts with a sensitive prompt
+    secret_a = "SECRET_PROMPT_ALPHA_DO_NOT_PERSIST"
+    out_a1 = sr._turn_context_for_session(secret_a, str(ws), None, "sess-alpha-1111", now=1000.0)
+    assert "Parallel Tab" not in out_a1 and "并行窗口" not in out_a1
+
+    # Session B enters the same workspace 30s later -> fires parallel-tab notice ONCE (session count only, no peer ID leak)
+    secret_b = "SECRET_PROMPT_BETA_DO_NOT_PERSIST"
+    out_b1 = sr._turn_context_for_session(secret_b, str(ws), None, "sess-beta-2222", now=1030.0)
+    assert ("Parallel Tab Active" in out_b1 or "并行会话" in out_b1) and "sess-alp" not in out_b1
+
+    # Raw state on disk never stores user prompt snippets OR raw workspace path
+    raw_state = state_file.read_text(encoding="utf-8")
+    assert secret_a not in raw_state and secret_b not in raw_state
+    assert "shared_repo" not in raw_state
+
+    # Next turn in Session B does NOT nag again for the same peer
+    out_b2 = sr._turn_context_for_session("another turn", str(ws), None, "sess-beta-2222", now=1060.0)
+    assert "Parallel Tab Active" not in out_b2 and "并行会话" not in out_b2
+
+    # After 15m inactivity window expires (e.g. B works alone at t=2100, then A returns at t=2150), it rearms
+    sr._turn_context_for_session("solo turn", str(ws), None, "sess-beta-2222", now=2100.0)
+    sr._turn_context_for_session("alpha back", str(ws), None, "sess-alpha-1111", now=2150.0)
+    out_b3 = sr._turn_context_for_session("beta sees alpha back", str(ws), None, "sess-beta-2222", now=2180.0)
+    assert "Parallel Tab Active" in out_b3 or "并行会话" in out_b3

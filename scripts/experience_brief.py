@@ -216,7 +216,7 @@ def _fit(
 ) -> str:
     max_chars = rds_profile.profile_int("max_chars", MAX_CHARS)
     title = rds_profile.profile_str("title", TITLE)
-    reminder = rds_profile.profile_str("reminder", REMINDER)
+    reminder = rds_profile.profile_str("reminder", REMINDER, allow_empty=True)
     decisions_label = rds_profile.profile_str("decisions_label", "研究者的决定")
     conflict_lines = [ln for ln in sessions if "⚠ CONFLICT:" in ln]
     normal_sessions = [ln for ln in sessions if "⚠ CONFLICT:" not in ln]
