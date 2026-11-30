@@ -236,7 +236,7 @@ def _fit(
         return "\n\n".join(filter(None, [*sections, reminder]))
 
     result = render()
-    for lines in (decisions, feedback, knowledge, normal_sessions):
+    for lines in (feedback, decisions, knowledge, normal_sessions):
         while len(result) > max_chars and lines:
             lines.pop()
             result = render()

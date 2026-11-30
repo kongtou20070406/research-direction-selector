@@ -270,3 +270,12 @@ def test_passive_parallel_tab_radar_warns_once_rearms_and_drops_prompt_text(tmp_
     sr._turn_context_for_session("alpha back", str(ws), None, "sess-alpha-1111", now=2150.0)
     out_b3 = sr._turn_context_for_session("beta sees alpha back", str(ws), None, "sess-beta-2222", now=2180.0)
     assert "Parallel Tab Active" in out_b3 or "并行会话" in out_b3
+
+
+def test_objection_subroute_fires_even_when_paper_write_is_in_cooldown(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_state.json"))
+    t1 = sr._turn_context_for_session("帮我改一下论文引言", "", None, "sess-obj", now=100.0)
+    assert "paper-write" in t1
+    # Turn 2: paper-write is inside 12-turn cooldown, yet a reviewer objection prompt still surfaces rebuttal.md
+    t2 = sr._turn_context_for_session("审稿人质疑我们不是真正的全局感受野怎么办", "", None, "sess-obj", now=120.0)
+    assert "rebuttal.md#hypothetical-or-real-objection" in t2

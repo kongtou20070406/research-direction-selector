@@ -260,12 +260,26 @@ def record_local_run(vault, name, status, summary="", *, duration_s=None, notify
     return out
 
 
+def _discover_library_doc(vault, projects, ordered, rel_stem, fallback_stem):
+    for name in ordered:
+        cfg = projects.get(name, {})
+        lib = cfg.get("library") if isinstance(cfg, dict) else None
+        if isinstance(lib, str) and lib.strip():
+            cand = f"{lib.strip()}/{rel_stem}"
+            if (vault / (cand + ".md")).is_file():
+                return cand
+    return fallback_stem
+
+
 def render(vault, *, today, doctor_json=None):
     data = vault / "知识库" / "_数据"
     projects = read_json(data / "项目.json")
+    ordered = list(projects) if projects else list(PROJECTS)
     counts = active_knowledge(data)
-    nightly = read_text(vault / (NIGHTLY + ".md"))
-    contrib = read_text(vault / (CONTRIB + ".md"))
+    nightly_stem = _discover_library_doc(vault, projects, ordered, "90-自动生成/夜间任务状态", NIGHTLY)
+    contrib_stem = _discover_library_doc(vault, projects, ordered, "90-自动生成/外部投稿合并建议", CONTRIB)
+    nightly = read_text(vault / (nightly_stem + ".md"))
+    contrib = read_text(vault / (contrib_stem + ".md"))
     doctor = read_json(doctor_json) if doctor_json else {}
     doctor_checks = doctor.get("checks", {})
     if not isinstance(doctor_checks, dict):
@@ -286,9 +300,8 @@ def render(vault, *, today, doctor_json=None):
     if sync == "通过" and isinstance(skills, dict) and skills.get("status") == "WARN":
         sync = "待确认"
     if nightly:
-        sync += " " + link(NIGHTLY, "夜间状态")
+        sync += " " + link(nightly_stem, "夜间状态")
 
-    ordered = list(PROJECTS) + sorted(k for k in projects if k not in PROJECTS)
     rows, boards, jumps, paper_errs = [], [], [], []
     for name in ordered:
         config = projects.get(name, {})
@@ -311,7 +324,7 @@ def render(vault, *, today, doctor_json=None):
     actions = []
     pending = re.search(r"共\s*(\d+)\s*份待处理", contrib)
     if pending and int(pending[1]):
-        actions.append(f"审核 {pending[1]} 份待处理协作投稿（PR），见 {link(CONTRIB, '合并建议')}")
+        actions.append(f"审核 {pending[1]} 份待处理协作投稿（PR），见 {link(contrib_stem, '合并建议')}")
     if jumps:
         actions.append("；".join(jumps))
     if paper_errs:
@@ -319,7 +332,7 @@ def render(vault, *, today, doctor_json=None):
     actions.extend(north_star_actions(vault, projects, today))
     if failures:
         failed = "、".join(dict.fromkeys(failures))
-        actions.append(f"复核失败检查（{failed}）" + (f"，见 {link(NIGHTLY, '夜间状态')}" if nightly else ""))
+        actions.append(f"复核失败检查（{failed}）" + (f"，见 {link(nightly_stem, '夜间状态')}" if nightly else ""))
     breakdown = "、".join(f"{name} {count}" for name, count in sorted(counts.items()))
     knowledge = f"知识库 {sum(counts.values())} 条有效记录" + (f"（{breakdown}）" if breakdown else "")
     gpu_line = local_gpu_banner(data)

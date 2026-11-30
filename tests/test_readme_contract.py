@@ -2,25 +2,34 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+", re.M)
-FORBIDDEN = (
-    "C" + ":/Users/",
-    "C" + ":\\Users\\",
-    "D" + ":/Myfile",
-    "D" + ":\\Myfile",
-    "E" + ":/ALL IN AI",
-    "\u7a7a\u6295",
-    "Paper-" + "AB",
-    "loop-" + "arc",
-    "OrthoLoop" + "WM",
-    "gpt-6.2" + "-",
-    "Gemini 4 " + "Hydrogen",
-)
+LOCAL_PATH_RE = re.compile(r"[A-Za-z]:[/\\](?:Users|Myfile|ALL IN AI)")
+TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
+CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+# SHA-256[:24] digests of private tokens (no plaintext private tokens stored in repo).
+FORBIDDEN_TOKEN_SHA24 = frozenset({
+    "91bea8b4a534bbf3ef307084",
+    "67b2bba4a14dd2e922c1d046",
+    "13bcd8434aad314be7342211",
+    "5d07983a4b0c21b82d535a21",
+    "97007f76ef1d1b70c90c180e",
+    "b7b88b0c808ffb92f58d527a",
+    "495a09eb2ce44f44be5a5c21",
+    "f12816529a075aac580db293",
+    "d0aec73887634666f212d3f2",
+})
+
+
+def _sha24(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:24]
 
 
 def _check_links(path: Path) -> None:
@@ -56,8 +65,23 @@ def test_bilingual_readme_links_and_parity():
     assert en_headings == zh_headings, f"Heading mismatch: {en_headings} vs {zh_headings}"
 
 
-def test_public_docs_free_of_personal_leaks():
-    for rel in ("README.md", "README.zh-CN.md", "CHARTER.md", "DEPLOY.md", "CONTRIBUTING.md", "AGENTS.md"):
-        text = (ROOT / rel).read_text(encoding="utf-8")
-        for token in FORBIDDEN:
-            assert token not in text, f"{rel} contains private/personal token: {token}"
+def test_tracked_files_free_of_personal_leaks():
+    tracked = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-files"], text=True, encoding="utf-8"
+    ).splitlines()
+    for rel in tracked:
+        path = ROOT / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        assert not LOCAL_PATH_RE.search(text), f"{rel} leaks a local filesystem path"
+        low = text.lower()
+        for tok in set(TOKEN_RE.findall(low)):
+            assert _sha24(tok) not in FORBIDDEN_TOKEN_SHA24, f"{rel} contains private token {tok!r}"
+        for run in CJK_RUN_RE.findall(text):
+            for i in range(len(run) - 1):
+                bg = run[i : i + 2]
+                assert _sha24(bg) not in FORBIDDEN_TOKEN_SHA24, f"{rel} contains private CJK token"

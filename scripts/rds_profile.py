@@ -1,15 +1,18 @@
-"""Load optional user/workspace profile JSON from --profile or RDS_PROFILE."""
+"""Load optional user/workspace profile JSON from --profile, RDS_PROFILE, or ~/.config/rds/profile_path."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 _CLI_PROFILE: str | None = None
+POINTER_FILE = Path.home() / ".config" / "rds" / "profile_path"
 
 
 def set_cli_profile(path: str | Path | None) -> None:
@@ -20,6 +23,12 @@ def set_cli_profile(path: str | Path | None) -> None:
 
 def resolve_profile_path() -> Path | None:
     raw = _CLI_PROFILE or os.environ.get("RDS_PROFILE", "").strip()
+    if not raw and "PYTEST_CURRENT_TEST" not in os.environ and "pytest" not in sys.modules:
+        try:
+            if POINTER_FILE.is_file():
+                raw = POINTER_FILE.read_text(encoding="utf-8-sig").strip()
+        except OSError:
+            raw = ""
     if not raw:
         return None
     p = Path(raw).expanduser()
@@ -70,16 +79,70 @@ def profile_str(key: str, default: str, *, allow_empty: bool = False) -> str:
 
 def profile_int(key: str, default: int) -> int:
     val = load_profile().get(key)
-    return int(val) if isinstance(val, int) and not isinstance(val, bool) else default
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
 
 
-def profile_bool(key: str, default: bool) -> bool:
-    val = load_profile().get(key)
-    return val if isinstance(val, bool) else default
+def role_model(role_or_model: str, *, skill: str = "") -> str:
+    raw = (role_or_model or "").strip()
+    if not raw:
+        return raw
+    prof = load_profile()
+    skill_models = prof.get("skill_models")
+    target = raw
+    if skill and raw == "engineering-worker" and isinstance(skill_models, dict):
+        mapped_role = skill_models.get(skill)
+        if isinstance(mapped_role, str) and mapped_role.strip():
+            target = mapped_role.strip()
+    env_key = "RDS_MODEL_" + "".join(c if c.isalnum() else "_" for c in target.upper())
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        return env_val
+    models = prof.get("models")
+    if isinstance(models, dict):
+        for _ in range(2):
+            nxt = models.get(target)
+            if isinstance(nxt, str) and nxt.strip() and nxt.strip() != target:
+                target = nxt.strip()
+            else:
+                break
+    return target
 
 
-def profile_list(key: str, default: list[str]) -> list[str]:
-    val = load_profile().get(key)
-    if isinstance(val, list) and all(isinstance(x, str) for x in val):
-        return list(val)
-    return list(default)
+def skill_extra_refs(skill: str) -> list[Path]:
+    p_path = resolve_profile_path()
+    if p_path is None or not skill:
+        return []
+    prof = load_profile()
+    extra = prof.get("skill_extra_refs")
+    if not isinstance(extra, dict):
+        return []
+    rels = extra.get(skill)
+    if not isinstance(rels, list):
+        return []
+    base = p_path.resolve().parent
+    out: list[Path] = []
+    for rel in rels:
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        cand = Path(rel) if Path(rel).is_absolute() else (base / rel)
+        if cand.is_file():
+            out.append(cand.resolve())
+    return out
+
+
+def codex_executable() -> list[str]:
+    exe = shutil.which("codex") or "codex"
+    if os.name == "nt" and Path(exe).suffix.lower() in {"", ".cmd", ".bat"}:
+        entry = Path(exe).parent / "node_modules/@openai/codex/bin/codex.js"
+        if entry.is_file():
+            local_node = entry.parents[4] / "node.exe"
+            node = str(local_node) if local_node.is_file() else shutil.which("node") or "node"
+            return [node, str(entry)]
+    return [exe]

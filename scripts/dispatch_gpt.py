@@ -12,6 +12,14 @@ import sys
 import tempfile
 from uuid import uuid4
 
+if __package__:
+    from . import rds_profile
+else:
+    _SCRIPT_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPT_DIR)
+    import rds_profile
+
 
 GATE = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/accept_worker_deliverable.py"
 SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
@@ -31,15 +39,7 @@ def build_sandbox_note(allow: list[str], protect: list[str]) -> str:
 
 
 def codex_launcher() -> list[str]:
-    exe = shutil.which("codex") or "codex"
-    if os.name == "nt" and Path(exe).suffix.lower() in {"", ".cmd", ".bat"}:
-        # Run the npm entry point directly so cmd.exe cannot reinterpret arguments.
-        entry = Path(exe).parent / "node_modules/@openai/codex/bin/codex.js"
-        if entry.is_file():
-            local_node = entry.parents[4] / "node.exe"
-            node = str(local_node) if local_node.is_file() else shutil.which("node") or "node"
-            return [node, str(entry)]
-    return [exe]
+    return rds_profile.codex_executable()
 
 
 def scratch_parent(repo: Path) -> Path:
@@ -79,6 +79,9 @@ def resolve_skill_files(skill_names: list[str]) -> list[tuple[str, list[Path]]]:
             except (OSError, ValueError):
                 pass
         files = [sdir / rel for rel in rels if (sdir / rel).is_file()]
+        for extra in rds_profile.skill_extra_refs(name):
+            if extra not in files:
+                files.append(extra)
         resolved.append((name, files))
     return resolved
 
@@ -131,6 +134,8 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
     allow, protect = repo_relative(repo, args.allow), repo_relative(repo, args.protect)
     write = args.sandbox == "workspace-write"
     skill_names = [s.strip() for s in (getattr(args, "skill", None) or []) if isinstance(s, str) and s.strip()]
+    primary_skill = skill_names[0] if skill_names else ""
+    resolved_model = rds_profile.role_model(args.model, skill=primary_skill)
     skill_bundle = build_skill_bundle(skill_names)
     verify_cmd = getattr(args, "verify_cmd", None)
     venue = getattr(args, "venue", "arxiv")
@@ -156,12 +161,12 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
         codex = [*codex_launcher(), "exec"]
         if not write:
             codex.append("--ephemeral")
-        codex += ["--skip-git-repo-check", "-C", str(repo), "-m", args.model,
+        codex += ["--skip-git-repo-check", "-C", str(repo), "-m", resolved_model,
                   "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{args.effort}"',
                   "-s", args.sandbox, "-o", str(staged_report), "-"]
         gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
         snapshot = gate + ["--snapshot-out", str(baseline), "--protect", *protect]
-        acceptance = gate + ["--baseline", str(baseline), "--task-id", args.task_id, "--model", args.model,
+        acceptance = gate + ["--baseline", str(baseline), "--task-id", args.task_id, "--model", resolved_model,
                              "--allow", *allow, "--pytest-target", args.pytest_target, "--evidence", str(report)]
         if args.skip_pytest:
             acceptance += ["--skip-pytest"]

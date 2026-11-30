@@ -559,8 +559,17 @@ def verify_freeze_audit(
         return ["Freeze audit payload must be a JSON object"]
 
     errors: list[str] = []
-    if not data.get("auditor"):
+    auditor_val = str(data.get("auditor") or "").strip()
+    if not auditor_val:
         errors.append("Freeze audit must specify a non-empty 'auditor'")
+    else:
+        _rds_dir = str(Path(__file__).resolve().parents[3] / "scripts")
+        if _rds_dir not in sys.path:
+            sys.path.insert(0, _rds_dir)
+        import rds_profile as _rp
+        lead_id = _rp.role_model("lead")
+        if lead_id and lead_id != "lead" and auditor_val == lead_id:
+            errors.append(f"Freeze audit auditor must differ from lead writer model ({lead_id!r})")
     if data.get("manuscript_sha256") != expected_digest:
         errors.append(
             f"Freeze audit digest mismatch: audit={data.get('manuscript_sha256')!r} != staged={expected_digest!r}"

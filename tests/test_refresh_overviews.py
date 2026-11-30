@@ -50,13 +50,20 @@ def test_refresh_ok_and_skips(tmp_path):
 
 def test_violations_restore_the_backup(tmp_path):
     for bad, extra, needle in (("# P\n" + "用 ImageNet-100 做对照。" * 30, None, "ImageNet"),
-                               ("# P\n" + "完美的结果。" * 40, None, "禁用词"),
                                ("# P\n" + "正常。" * 80, "keep.md", "总览以外"),
                                ("短", None, "过短")):
         v = vault(tmp_path / needle)
         r = ro.refresh(v, only="A", runner=writer(bad, extra), today="2026-11-30")[0]
         assert r["state"] == "restored" and any(needle in p for p in r["problems"]), (needle, r)
         assert (v / "A成果库" / ro.OVERVIEW).read_text(encoding="utf-8") == OLD
+
+    # Concurrent PaperGate_Watch PDF delivery under 论文草稿/*.pdf must not roll back a valid overview
+    v_pdf = vault(tmp_path / "pdf_race")
+    (v_pdf / "A成果库" / "论文草稿").mkdir(parents=True)
+    ok_text = "# P\n" + "正常更新内容。" * 60
+    r_pdf = ro.refresh(v_pdf, only="A", runner=writer(ok_text, "论文草稿/Draft.pdf"), today="2026-11-30")[0]
+    assert r_pdf["state"] == "refreshed"
+    assert (v_pdf / "A成果库" / ro.OVERVIEW).read_text(encoding="utf-8") == ok_text
 
 
 def test_forbidden_terms_parsing():

@@ -243,3 +243,37 @@ def test_directory_allowance_ast_checks_changed_python_descendants(tmp_path):
     res = awd.check_targets(tmp_path, ["pkg"], ["pkg/broken.py"])
     assert res["ok"] is False
     assert any("pkg/broken.py" in e for e in res["syntax_errors"])
+
+
+def test_profile_resolves_skill_model_and_extra_refs(workspace, tmp_path, monkeypatch):
+    repo, prompt = workspace
+    extra_ref = tmp_path / "extra_gallery.md"
+    extra_ref.write_text("# Private Gallery Index\n", encoding="utf-8")
+    prof_file = tmp_path / "profile.json"
+    prof_file.write_text(
+        json.dumps({
+            "models": {"engineering-worker": "custom-sol-v1", "typeset-worker": "custom-astra-v1"},
+            "skill_models": {"latex-typeset": "typeset-worker"},
+            "skill_extra_refs": {"latex-typeset": [str(extra_ref)]},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RDS_PROFILE", str(prof_file))
+    dispatch_gpt.rds_profile._load_cached.cache_clear()
+
+    seen = {}
+
+    def runner(command, *, input, **kwargs):
+        seen["model"] = command[command.index("-m") + 1]
+        seen["input"] = input
+        (repo / "worker.py").write_text("VALUE = 3\n", encoding="utf-8")
+        Path(command[command.index("-o") + 1]).write_text("Verdict: PASS\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    rc = dispatch_gpt.main(
+        arguments(repo, prompt, "--skill", "latex-typeset", "--skip-pytest", "--out-report", str(tmp_path / "r.md")),
+        runner=runner,
+    )
+    assert rc == 0
+    assert seen["model"] == "custom-astra-v1"
+    assert "# Private Gallery Index" in seen["input"]

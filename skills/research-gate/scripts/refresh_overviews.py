@@ -32,9 +32,12 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_RDS_SCRIPTS = str(Path(__file__).resolve().parents[3] / "scripts")
+if _RDS_SCRIPTS not in sys.path:
+    sys.path.insert(0, _RDS_SCRIPTS)
+import rds_profile  # noqa: E402
 
 OVERVIEW = "00-总览（先看这页）.md"
-BANNED = ("彻底", "完美", "根治", "严丝合缝", "实锤", "打穿", "焊死", "全通了", "一针见血")
 MODEL = "editorial-worker"
 FORBID = re.compile(r"不(?:提|写)\s*([^（(，,；;]+?)(?:\s*(?:或|与|和)\s*([^（(，,；;]+?))?(?:实验|内容)?(?:[（(，,；;]|$)")
 
@@ -56,7 +59,6 @@ def contract(name: str, info: dict, library: Path, model: str = MODEL) -> str:
 - 每个数字都必须能在你写明的出处文件里原样找到；找不到的数字不写。未测的写“待测”，不写预期数字。
 - 保留现有页面里仍然成立的内容，只改过时的部分；不确定的不改。
 - 文末加一行：`> 最近一次自动刷新：{_dt.date.today().isoformat()}，{model} 依据上述素材。`
-- 禁用词：{"、".join(BANNED)}。
 
 ## 本项目的约束
 {cons}
@@ -87,21 +89,25 @@ def check(library: Path, before: dict, info: dict) -> list[str]:
     after = tree_hashes(library)
     changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
     backup_dir = "99-归档/总览备份/"
-    stray = sorted(k for k in changed if k != OVERVIEW and not k.startswith(backup_dir))
+    stray = sorted(
+        k for k in changed
+        if k != OVERVIEW
+        and not k.startswith(backup_dir)
+        and not (k.startswith("论文草稿/") and k.lower().endswith(".pdf"))
+    )
     if stray:
         probs.append("改动了总览以外的文件：" + "、".join(stray[:5]))
     page = library / OVERVIEW
     text = page.read_text(encoding="utf-8") if page.is_file() else ""
     if len(text) < 200:
         probs.append("总览缺失或过短")
-    probs += [f"出现禁用词：{w}" for w in BANNED if w in text]
     probs += [f"违反约束，出现：{t}" for t in forbidden_terms(info.get("constraints", [])) if t in text]
     return probs
 
 
 def codex_runner(prompt: str, cwd: Path, report: Path, timeout: int, model: str = MODEL) -> int:
-    exe = shutil.which("codex") or "codex"  # npm installs codex.cmd on Windows; resolve it for CreateProcess
-    cmd = [exe, "exec", "-m", model, "-c", 'model_provider="magpie"', "-c", 'model_reasoning_effort="high"',
+    resolved = rds_profile.role_model(model)
+    cmd = [*rds_profile.codex_executable(), "exec", "-m", resolved, "-c", 'model_provider="magpie"', "-c", 'model_reasoning_effort="high"',
            "-s", "workspace-write", "-C", str(cwd), "--skip-git-repo-check", "-o", str(report), "-"]
     try:
         p = subprocess.run(cmd, input=prompt, text=True, encoding="utf-8", errors="replace", capture_output=True,
@@ -173,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vault", type=Path, required=True)
     ap.add_argument("--only")
-    ap.add_argument("--model", default=os.environ.get("RDS_EDITORIAL_MODEL") or MODEL)
+    ap.add_argument("--model", default=os.environ.get("RDS_EDITORIAL_MODEL") or rds_profile.role_model(MODEL))
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--timeout", type=int, default=2400)
     a = ap.parse_args(argv)

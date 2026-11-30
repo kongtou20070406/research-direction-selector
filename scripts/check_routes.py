@@ -26,6 +26,7 @@ RETIRED_SKILL_NAMES = (
     "paper-framing-editor",
     "academic-research-suite",
     "research-utility-taste-gate",
+    "research-direction-selector",
 )
 RETIRED_REPO_DIRS = (Path(".agents") / "skills" / "frontier-arch-taste",)
 RETIRED_COUNT = len(RETIRED_SKILL_NAMES) + len(RETIRED_REPO_DIRS)
@@ -48,8 +49,7 @@ def _line_budgets(skills_root: Path, repo_root: Path) -> list[tuple[Path, int]]:
 # side to name the other in its negative clause (confusability drives selection errors, arXiv:2601.04748).
 NEIGHBOR_CLUSTERS: tuple[tuple[str, ...], ...] = (
     ("paper_search", "deep-research"),
-    ("research-gate", "research-direction-selector"),
-    ("research-direction-selector", "math-research-solve", "obelisk"),
+    ("math-research-solve", "obelisk"),
     ("paper-figure-craft", "nn-svg-diagram"),
     ("paper-write", "latex-typeset"),
     ("paper-figure-craft", "latex-typeset"),

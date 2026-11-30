@@ -11,7 +11,7 @@
    two reviews must stay independent.
 3. Stamps what this script itself sent (``manuscript_sha256``, ``section_sha256``, ``auditor``) into
    each report, so the hash binding does not depend on a model copying a hash correctly.
-4. Runs ``verify_freeze_audit`` on the astra audit and the finding rules on the editorial report.
+4. Runs ``verify_freeze_audit`` on the math/claim audit and the finding rules on the editorial report.
 
 Prints ``FREEZE_REVIEW PASS`` and exits 0 only when both reviews pass; otherwise prints every
 problem and exits 1. ``--dry-run`` writes the prompts and stops, without calling a model.
@@ -35,6 +35,10 @@ from typing import Callable
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
+_RDS_SCRIPTS = str(HERE.parents[2] / "scripts")
+if _RDS_SCRIPTS not in sys.path:
+    sys.path.insert(0, _RDS_SCRIPTS)
+import rds_profile  # noqa: E402
 
 AUDITOR = "independent-reviewer"
 EDITOR = "editorial-reviewer"
@@ -49,7 +53,7 @@ BASE_FINDING_SCHEMA = """Each finding: {"id": "F1", "severity": "critical|major|
 An open critical or major finding forbids verdict PASS."""
 
 FINDING_SCHEMA = BASE_FINDING_SCHEMA + """
-For each Astra finding, include a separate "category" field. Only a concrete math_counterexample,
+For each audit finding, include a separate "category" field. Only a concrete math_counterexample,
 number_mismatch, missing_control, or lean_mismatch (manuscript prose stronger than the Lean proof)
 may be critical or major. Cite the specific counterexample, number, control, or proof mismatch.
 A scope_caveat or a preference for more conservative wording must be minor and advisory.
@@ -111,8 +115,8 @@ def parse_json_reply(raw: str) -> dict | None:
 
 def codex_runner(prompt: str, model: str, cwd: Path, out: Path, effort: str, timeout: int) -> str:
     """One read-only ``codex exec`` call; returns the final message ('' on failure)."""
-    exe = shutil.which("codex") or "codex"
-    cmd = [exe, "exec", "--ephemeral", "--skip-git-repo-check", "-C", str(cwd), "-m", model,
+    resolved = rds_profile.role_model(model)
+    cmd = [*rds_profile.codex_executable(), "exec", "--ephemeral", "--skip-git-repo-check", "-C", str(cwd), "-m", resolved,
            "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{effort}"',
            "-s", "read-only", "-o", str(out), "-"]
     try:
@@ -145,7 +149,7 @@ def _ask(runner: Runner, prompt: str, model: str, cwd: Path, raw: Path, effort: 
 def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = None,
         bindings: Path | None = None, attach: list[Path] | None = None, runner: Runner = codex_runner,
         timeout: int = 1800, retry_delay: int = 120, dry_run: bool = False,
-        fmt: str | None = None) -> list[str]:
+        fmt: str | None = None, auditor: str = AUDITOR, editor: str = EDITOR) -> list[str]:
     """Returns the blocking problems (empty list means both reviews passed)."""
     formal, brief_mod = _load("verify_manuscript_formal"), _load("build_review_brief")
     fmt = formal.draft_format(draft_dir, fmt)
@@ -200,9 +204,11 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
         print(f"DRY RUN: prompts in {out_dir} (brief {stats})")
         return []
 
+    resolved_auditor = rds_profile.role_model(auditor)
+    resolved_editor = rds_profile.role_model(editor)
     with cf.ThreadPoolExecutor(max_workers=2) as pool:
-        fa = pool.submit(_ask, runner, audit_prompt, AUDITOR, draft_dir, out_dir / "audit_raw.md", "high", timeout, retry_delay)
-        fe = pool.submit(_ask, runner, edit_prompt, EDITOR, draft_dir, out_dir / "editorial_raw.md", "high", timeout, retry_delay)
+        fa = pool.submit(_ask, runner, audit_prompt, resolved_auditor, draft_dir, out_dir / "audit_raw.md", "high", timeout, retry_delay)
+        fe = pool.submit(_ask, runner, edit_prompt, resolved_editor, draft_dir, out_dir / "editorial_raw.md", "high", timeout, retry_delay)
         audit, editorial = fa.result(), fe.result()
 
     problems: list[str] = []
@@ -210,17 +216,17 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
     if prior:
         stamp["prior_manuscript_sha256"] = prior.get("manuscript_sha256")
     if audit is None:
-        problems.append(f"{AUDITOR} gave no parseable JSON after a retry (see {out_dir / 'audit_raw.md'})")
+        problems.append(f"{resolved_auditor} gave no parseable JSON after a retry (see {out_dir / 'audit_raw.md'})")
     else:
-        audit.update(stamp, auditor=AUDITOR)
+        audit.update(stamp, auditor=resolved_auditor, auditor_role=auditor)
         (out_dir / "audit.json").write_text(json.dumps(audit, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         problems += [f"audit: {e}" for e in formal.verify_freeze_audit(
             out_dir / "audit.json", digest, prior_audit, draft_dir, fmt=fmt
         )]
     if editorial is None:
-        problems.append(f"{EDITOR} gave no parseable JSON after a retry (see {out_dir / 'editorial_raw.md'})")
+        problems.append(f"{resolved_editor} gave no parseable JSON after a retry (see {out_dir / 'editorial_raw.md'})")
     else:
-        editorial.update(stamp, reviewer=EDITOR)
+        editorial.update(stamp, reviewer=resolved_editor, reviewer_role=editor)
         (out_dir / "editorial.json").write_text(json.dumps(editorial, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if editorial.get("verdict") != "PASS":
             problems.append(f"editorial: verdict is {editorial.get('verdict')!r}, not PASS")
@@ -241,12 +247,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prior-audit", type=Path)
     ap.add_argument("--bindings", type=Path)
     ap.add_argument("--attach", type=Path, nargs="*", default=[])
+    ap.add_argument("--auditor", default=AUDITOR)
+    ap.add_argument("--editor", default=EDITOR)
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--markdown", action="store_true", help="Read legacy Markdown sections")
     a = ap.parse_args(argv)
     problems = run(a.draft_dir, a.digest, a.out_dir, a.prior_audit, a.bindings, a.attach,
-                   timeout=a.timeout, dry_run=a.dry_run, fmt="md" if a.markdown else None)
+                   timeout=a.timeout, dry_run=a.dry_run, fmt="md" if a.markdown else None,
+                   auditor=a.auditor, editor=a.editor)
     for p in problems:
         print(f"  - {p}")
     print("FREEZE_REVIEW " + ("DRY-RUN" if a.dry_run else "BLOCKED" if problems else "PASS") + f" -> {a.out_dir}")
