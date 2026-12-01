@@ -209,6 +209,38 @@ def _feedback_rows(directory: Path, query: set[str]) -> list[str]:
     return [line for _, line in hits[:3]]
 
 
+def _notebook_rows(cfg: dict, root: Path) -> list[str]:
+    nb = cfg.get("notebook")
+    if nb is False:
+        return []
+    max_nb_chars = 650
+    if isinstance(nb, dict):
+        rel = str(nb.get("file") or "NOTEBOOK.md").strip()
+        if isinstance(nb.get("max_chars"), int) and nb["max_chars"] > 0:
+            max_nb_chars = nb["max_chars"]
+    elif isinstance(nb, str) and nb.strip():
+        rel = nb.strip()
+    else:
+        rel = "NOTEBOOK.md"
+    source = Path(rel) if Path(rel).is_absolute() else root / rel
+    if not source.is_file():
+        return []
+    raw = re.sub(r"<!--.*?-->", "", _read(source), flags=re.S)
+    out: list[str] = []
+    used = 0
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or (s.startswith("# ") and not s.startswith("## ")):
+            continue
+        if s.startswith("## "):
+            s = f"[{s[3:].strip()}]"
+        if used + len(s) + 1 > max_nb_chars:
+            break
+        out.append(s)
+        used += len(s) + 1
+    return out
+
+
 def _fit(
     checklist: str,
     status: str,
@@ -216,6 +248,7 @@ def _fit(
     decisions: list[str],
     feedback: list[str],
     sessions: list[str] | tuple[str, ...] = (),
+    notebook: list[str] | tuple[str, ...] = (),
 ) -> str:
     max_chars = rds_profile.profile_int("max_chars", MAX_CHARS)
     title = rds_profile.profile_str("title", TITLE)
@@ -225,8 +258,13 @@ def _fit(
         allow_empty=True,
     )
     decisions_label = rds_profile.profile_str("decisions_label", "研究者的决定")
+    notebook_label = rds_profile.profile_str(
+        "notebook_label",
+        "Project Notebook (NOTEBOOK.md — reuse before coding; update in place)",
+    )
     conflict_lines = [ln for ln in sessions if "⚠ CONFLICT:" in ln]
     normal_sessions = [ln for ln in sessions if "⚠ CONFLICT:" not in ln]
+    notebook_lines = list(notebook)
 
     def render() -> str:
         sections = [title, checklist]
@@ -234,7 +272,8 @@ def _fit(
         for label, lines in (
             ("STATUS 自动区", status.splitlines()),
             ("活跃并行会话（勿撞文件/GPU/Git）", session_lines),
-            ("知识库（与本轮相关的禁区不要重复）", knowledge),
+            (notebook_label, notebook_lines),
+            ("知识库（已有原语优先复用，与本轮相关的禁区不要重复）", knowledge),
             (decisions_label, decisions),
             ("过往反馈", feedback),
         ):
@@ -243,7 +282,7 @@ def _fit(
         return "\n\n".join(filter(None, [*sections, reminder]))
 
     result = render()
-    for lines in (feedback, decisions, knowledge, normal_sessions):
+    for lines in (feedback, decisions, knowledge, notebook_lines, normal_sessions):
         while len(result) > max_chars and lines:
             lines.pop()
             result = render()
@@ -330,6 +369,7 @@ def build(prompt: str, cwd: str | Path | None) -> str:
         _decision_rows(cfg.get("decisions", {}), root, query),
         _feedback_rows(root / memory_dir, query) if memory_dir else [],
         _session_rows(root),
+        _notebook_rows(cfg, root),
     )
 
 
@@ -416,6 +456,19 @@ def check_config(cwd: str | Path | None) -> tuple[bool, list[str]]:
                 issues.extend(f"{source}: {issue}" for issue in knowledge.check(knowledge.load(source)))
             except (OSError, UnicodeError, SystemExit) as error:
                 issues.append(str(error))
+
+    if "notebook" in cfg and cfg["notebook"] is not False:
+        nb = cfg["notebook"]
+        if isinstance(nb, str) and nb.strip():
+            nb_path = Path(nb.strip()) if Path(nb.strip()).is_absolute() else root / nb.strip()
+            if not nb_path.is_file():
+                issues.append(f"notebook file not found: {nb}")
+        elif isinstance(nb, dict) and isinstance(nb.get("file"), str) and nb["file"].strip():
+            nb_path = Path(nb["file"].strip()) if Path(nb["file"].strip()).is_absolute() else root / nb["file"].strip()
+            if not nb_path.is_file():
+                issues.append(f"notebook file not found: {nb['file']}")
+        else:
+            issues.append("notebook: expected non-empty path string, {'file': '<path>'}, or false")
 
     if "memory_dir" in cfg:
         directory = cfg["memory_dir"]
