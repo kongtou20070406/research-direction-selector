@@ -137,6 +137,38 @@ def skill_extra_refs(skill: str) -> list[Path]:
     return out
 
 
+_LINEAGE_PREFIXES = (
+    (("gpt-", "o1", "o3", "o4", "codex", "chatgpt"), "openai-gpt"),
+    (("gemini-", "gemma-"), "google-gemini"),
+    (("claude-",), "anthropic-claude"),
+    (("deepseek-",), "deepseek"),
+    (("qwen",), "alibaba-qwen"),
+    (("glm-",), "zhipu-glm"),
+    (("kimi", "moonshot"), "moonshot-kimi"),
+    (("llama",), "meta-llama"),
+    (("mistral", "codestral"), "mistral"),
+)
+
+
+def model_lineage(role_or_model: str, *, skill: str = "") -> str:
+    """Return canonical vendor base-model lineage (e.g. 'openai-gpt', 'google-gemini') or '' if unknown."""
+    raw = (role_or_model or "").strip()
+    if not raw:
+        return ""
+    concrete = role_model(raw, skill=skill)
+    lineages = load_profile().get("lineages")
+    if isinstance(lineages, dict):
+        for key in (concrete, raw):
+            mapped = lineages.get(key)
+            if isinstance(mapped, str) and mapped.strip():
+                return mapped.strip().lower()
+    bare = concrete.split("/")[-1].split(":")[0].strip().lower()
+    for prefixes, lineage in _LINEAGE_PREFIXES:
+        if bare.startswith(prefixes):
+            return lineage
+    return ""
+
+
 def codex_executable() -> list[str]:
     exe = shutil.which("codex") or "codex"
     if os.name == "nt" and Path(exe).suffix.lower() in {"", ".cmd", ".bat"}:

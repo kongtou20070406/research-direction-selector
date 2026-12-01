@@ -150,7 +150,9 @@ def _ask(runner: Runner, prompt: str, model: str, cwd: Path, raw: Path, effort: 
 def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = None,
         bindings: Path | None = None, attach: list[Path] | None = None, runner: Runner = codex_runner,
         timeout: int = 1800, retry_delay: int = 120, dry_run: bool = False,
-        fmt: str | None = None, auditor: str = AUDITOR, editor: str = EDITOR) -> list[str]:
+        fmt: str | None = None, auditor: str = AUDITOR, editor: str = EDITOR,
+        *, require_cross_lineage: bool = False, single_lineage_fallback: bool = False,
+        allow_lineage_change: bool = False) -> list[str]:
     """Returns the blocking problems (empty list means both reviews passed)."""
     formal, brief_mod = _load("verify_manuscript_formal"), _load("build_review_brief")
     fmt = formal.draft_format(draft_dir, fmt)
@@ -159,6 +161,24 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
     sections = formal.section_digests(draft_dir, fmt)
     out_dir.mkdir(parents=True, exist_ok=True)
     prior = json.loads(prior_audit.read_text(encoding="utf-8-sig")) if prior_audit else None
+    lead_lineage = rds_profile.model_lineage("lead")
+    auditor_lineage = rds_profile.model_lineage(auditor)
+    editor_lineage = rds_profile.model_lineage(editor)
+    if prior and not allow_lineage_change:
+        prior_lin = str(prior.get("auditor_lineage") or "").strip()
+        if prior_lin and auditor_lineage and auditor_lineage != prior_lin:
+            return [
+                f"Reviewer lineage changed across re-review ({prior_lin} -> {auditor_lineage}); "
+                "keep the registered lineage or pass --allow-lineage-change"
+            ]
+    if require_cross_lineage and not single_lineage_fallback:
+        if not auditor_lineage:
+            return [f"Auditor {auditor!r} has unknown model lineage; configure profile 'lineages' or pass --single-lineage-fallback"]
+        if lead_lineage and auditor_lineage == lead_lineage:
+            return [
+                f"Auditor {auditor!r} shares vendor lineage {auditor_lineage!r} with lead; "
+                "use a distinct model lineage or pass --single-lineage-fallback"
+            ]
     bind_rows = json.loads(bindings.read_text(encoding="utf-8-sig")) if bindings else None
     if isinstance(bind_rows, dict):
         bind_rows = bind_rows.get("bindings", list(bind_rows.values()))
@@ -213,13 +233,23 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
         audit, editorial = fa.result(), fe.result()
 
     problems: list[str] = []
-    stamp = {"manuscript_sha256": digest, "section_sha256": sections}
+    independence = (
+        "cross-lineage"
+        if (auditor_lineage and lead_lineage and auditor_lineage != lead_lineage)
+        else ("single-lineage-fallback" if single_lineage_fallback else "context-only")
+    )
+    stamp = {
+        "manuscript_sha256": digest,
+        "section_sha256": sections,
+        "lead_lineage": lead_lineage,
+        "independence_level": independence,
+    }
     if prior:
         stamp["prior_manuscript_sha256"] = prior.get("manuscript_sha256")
     if audit is None:
         problems.append(f"{resolved_auditor} gave no parseable JSON after a retry (see {out_dir / 'audit_raw.md'})")
     else:
-        audit.update(stamp, auditor=resolved_auditor, auditor_role=auditor)
+        audit.update(stamp, auditor=resolved_auditor, auditor_role=auditor, auditor_lineage=auditor_lineage)
         (out_dir / "audit.json").write_text(json.dumps(audit, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         problems += [f"audit: {e}" for e in formal.verify_freeze_audit(
             out_dir / "audit.json", digest, prior_audit, draft_dir, fmt=fmt
@@ -227,7 +257,7 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
     if editorial is None:
         problems.append(f"{resolved_editor} gave no parseable JSON after a retry (see {out_dir / 'editorial_raw.md'})")
     else:
-        editorial.update(stamp, reviewer=resolved_editor, reviewer_role=editor)
+        editorial.update(stamp, reviewer=resolved_editor, reviewer_role=editor, reviewer_lineage=editor_lineage)
         (out_dir / "editorial.json").write_text(json.dumps(editorial, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if editorial.get("verdict") != "PASS":
             problems.append(f"editorial: verdict is {editorial.get('verdict')!r}, not PASS")
@@ -253,10 +283,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--markdown", action="store_true", help="Read legacy Markdown sections")
+    ap.add_argument("--require-cross-lineage", action="store_true", help="Require auditor lineage to differ from lead lineage")
+    ap.add_argument("--single-lineage-fallback", action="store_true", help="Allow context-only review when one vendor lineage is available")
+    ap.add_argument("--allow-lineage-change", action="store_true", help="Allow changing auditor lineage on a re-review")
     a = ap.parse_args(argv)
     problems = run(a.draft_dir, a.digest, a.out_dir, a.prior_audit, a.bindings, a.attach,
                    timeout=a.timeout, dry_run=a.dry_run, fmt="md" if a.markdown else None,
-                   auditor=a.auditor, editor=a.editor)
+                   auditor=a.auditor, editor=a.editor,
+                   require_cross_lineage=a.require_cross_lineage,
+                   single_lineage_fallback=a.single_lineage_fallback,
+                   allow_lineage_change=a.allow_lineage_change)
     for p in problems:
         print(f"  - {p}")
     print("FREEZE_REVIEW " + ("DRY-RUN" if a.dry_run else "BLOCKED" if problems else "PASS") + f" -> {a.out_dir}")

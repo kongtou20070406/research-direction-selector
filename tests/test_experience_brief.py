@@ -414,3 +414,30 @@ def test_project_notebook_injection_and_live_refresh(project, tmp_path, monkeypa
     configure(root, {**cfg, "notebook": "MISSING_NB.md"})
     ok, issues = experience_brief.check_config(cwd)
     assert not ok and any("notebook file not found" in i for i in issues)
+
+
+def test_cross_project_hook_suppresses_self_echo_and_filler_noise_but_recalls_on_intent(project, tmp_path):
+    root, cwd, cfg = project
+    cross_file = tmp_path / "跨项目.jsonl"
+    rows = [
+        {"id": "X-010", "kind": "asset", "statement": "自家项目已沉淀的均匀深度采样", "scope": "project：内部范围",
+         "status": "active", "evidence": ["card/010"], "source": "project/card010", "date": "2026-11-26"},
+        {"id": "X-011", "kind": "asset", "statement": "可微单调铰链 softplus 辅助损失", "scope": "BioProj；project 卡片 047 拟吸纳",
+         "status": "active", "evidence": ["notes.md"], "source": "BioProj", "date": "2026-11-24"},
+    ]
+    write(cross_file, "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
+    configure(root, {**cfg, "knowledge": ["knowledge.jsonl", str(cross_file)]})
+
+    # 1. Generic meta words ("吸纳一下", "贡献", "把新实验补进论文正文") must NOT trigger stale scope notes or random assets
+    b_meta = experience_brief.build("1234来吧 吸纳一下 贡献的话提pr吧", cwd)
+    assert "X-011" not in b_meta and "X-010" not in b_meta
+    b_paper = experience_brief.build("把新实验补进论文正文", cwd)
+    assert "X-011" not in b_paper and "X-010" not in b_paper
+
+    # 2. Explicit cross-project query recalls external BioProj asset (X-011) while suppressing self-echo (X-010 from project/*)
+    b_cross = experience_brief.build("看看跨项目资产里有什么能迁移过来的", cwd)
+    assert "X-011" in b_cross and "X-010" not in b_cross
+
+    # 3. Genuine technical term ("单调铰链" / "softplus") recalls X-011 directly
+    b_tech = experience_brief.build("想试试单调铰链 softplus 约束", cwd)
+    assert "X-011" in b_tech and "X-010" not in b_tech

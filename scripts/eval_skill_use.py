@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -83,7 +84,54 @@ def score(case: dict, cfg: dict, events: list[dict]) -> dict:
             "answer_chars": len(answer), "files_opened": len(paths)}
 
 
-def run_case(case: dict, cfg: dict, model: str, timeout: int, keep: Path | None) -> tuple[dict, list[dict]]:
+def export_skills_from_ref(repo_root: Path, git_ref: str, dest_dir: Path) -> Path:
+    """Export skills/ from a git ref via git archive into dest_dir/skills for clean A/B comparison."""
+    import io
+    import tarfile
+
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "archive", "--format=tar", git_ref, "skills"],
+        capture_output=True,
+        check=True,
+    )
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk() or ".." in member.name.split("/"):
+                raise ValueError(f"unsafe archive member in {git_ref}: {member.name}")
+        tf.extractall(dest_dir, filter="data")
+    return dest_dir / "skills"
+
+
+def case_passed(row: dict) -> bool:
+    return bool(row.get("skill_md") and row.get("all_refs") and not row.get("forbid_hits") and row.get("require_ok") and row.get("all_groups"))
+
+
+def compare_runs(baseline_rows: list[dict], candidate_rows: list[dict], cases: list[dict]) -> dict:
+    """Compare baseline vs candidate pass rates; any drop on a protected integrity case blocks."""
+    protected_ids = {c["id"] for c in cases if c.get("protected")}
+    by_case_b: dict[str, list[bool]] = {}
+    by_case_c: dict[str, list[bool]] = {}
+    for r in baseline_rows:
+        by_case_b.setdefault(r["case"], []).append(case_passed(r))
+    for r in candidate_rows:
+        by_case_c.setdefault(r["case"], []).append(case_passed(r))
+    regressions = []
+    for cid in sorted(set(by_case_b) | set(by_case_c)):
+        rb = sum(by_case_b.get(cid, [])) / max(1, len(by_case_b.get(cid, [])))
+        rc = sum(by_case_c.get(cid, [])) / max(1, len(by_case_c.get(cid, [])))
+        if cid in protected_ids and rc < rb:
+            regressions.append(f"protected_regression:{cid} ({rb:.2f} -> {rc:.2f})")
+    mean_b = sum(case_passed(r) for r in baseline_rows) / max(1, len(baseline_rows))
+    mean_c = sum(case_passed(r) for r in candidate_rows) / max(1, len(candidate_rows))
+    return {
+        "ok": not regressions and mean_c >= mean_b,
+        "baseline_pass_rate": round(mean_b, 4),
+        "candidate_pass_rate": round(mean_c, 4),
+        "regressions": regressions,
+    }
+
+
+def run_case(case: dict, cfg: dict, model: str, timeout: int, keep: Path | None, *, extra_env: dict[str, str] | None = None) -> tuple[dict, list[dict]]:
     real = case.get("cwd")  # run inside an existing project (use agy_args such as --mode plan to stay read-only)
     work = Path(real) if real else Path(tempfile.mkdtemp(prefix=f"skilleval_{case['id']}_"))
     copy = case.get("copy_from") or cfg.get("copy_from")
@@ -100,8 +148,9 @@ def run_case(case: dict, cfg: dict, model: str, timeout: int, keep: Path | None)
         (work / rel).write_text(text, encoding="utf-8")
     cmd = [shutil.which("agy") or "agy", "-p", case["prompt"], "--model", model,
            "--output-format", "stream-json", "--print-timeout", f"{timeout}s"] + list(cfg.get("agy_args", []))
+    env = dict(os.environ, **(extra_env or {}))
     try:
-        p = subprocess.run(cmd, cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        p = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=timeout + 60)
         out = p.stdout
     except subprocess.TimeoutExpired as exc:
@@ -130,16 +179,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--label", default="")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--keep-traces", type=Path)
+    ap.add_argument("--compare-ref", default=None, help="Git ref to export as baseline skills/ for A/B non-regression check")
     a = ap.parse_args(argv)
     resolved_model = rds_profile.role_model("lead" if a.model == "lead-model" else a.model)
     cfg = json.loads(a.cases.read_text(encoding="utf-8"))
+    selected_cases = [c for c in cfg["cases"] if not a.only or c["id"] == a.only]
     rows = []
-    for case in cfg["cases"]:
-        if a.only and case["id"] != a.only:
-            continue
+    for case in selected_cases:
         for i in range(a.repeat):
             res, _ = run_case(case, cfg, resolved_model, a.timeout, a.keep_traces)
-            row = {"label": a.label, "case": case["id"], "run": i, "model": resolved_model, **res}
+            row = {"label": a.label or "worktree", "case": case["id"], "run": i, "model": resolved_model, **res}
             rows.append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
             if a.out:
@@ -149,6 +198,19 @@ def main(argv: list[str] | None = None) -> int:
     print(f"SKILL_USE {a.label} n={len(rows)} skill_md={sum(r['skill_md'] for r in rows)}/{n} "
           f"all_refs={sum(r['all_refs'] for r in rows)}/{n} clean_output={sum(not r['forbid_hits'] for r in rows)}/{n} "
           f"all_groups={sum(r['all_groups'] for r in rows)}/{n}")
+    if a.compare_ref:
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="skilleval_base_") as base_tmp:
+            base_skills = export_skills_from_ref(repo_root, a.compare_ref, Path(base_tmp))
+            base_rows = []
+            for case in selected_cases:
+                for i in range(a.repeat):
+                    res, _ = run_case(case, cfg, resolved_model, a.timeout, a.keep_traces,
+                                      extra_env={"SKILL_ROUTER_ROOTS": str(base_skills)})
+                    base_rows.append({"label": a.compare_ref, "case": case["id"], "run": i, "model": resolved_model, **res})
+            cmp_res = compare_runs(base_rows, rows, selected_cases)
+            print("SKILL_COMPARE " + json.dumps(cmp_res, ensure_ascii=False))
+            return 0 if cmp_res["ok"] else 1
     return 0
 
 

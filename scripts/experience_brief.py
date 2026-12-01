@@ -33,9 +33,14 @@ MODES = {
     "paper": "专题成文（paper）｜把一个清晰发现写成可复现的论文",
     "program": "长期科学探索（program）｜围绕一个开放难题持续做理论与实验",
 }
-FILLER = frozenset(
-    "的 是 了 我 你 他 我们 你们 自己 这个 那个 一些 如何 怎么 可以 一下 问题 工作 提升 做吧 看看 希望 还有 需要".split()
-)
+FILLER = frozenset((
+    "的 是 了 我 你 他 我们 你们 自己 这个 那个 一些 如何 怎么 可以 一下 问题 工作 提升 做吧 看看 希望 还有 需要 "
+    "吸纳 贡献 整理 合并 补丁 修改 规则 路由 脚本 提示 提示词 论文 摘要 引言 正文 附录 审稿 润色 改稿 初稿 定稿 "
+    "模型 实验 结果 方法 方案 对比 基线 数据 代码 训练 评测 测试 不能 不要 没有 已经 正在 准备 然后 继续 "
+    "项目 卡片 阶段 主线 分支 提交 仓库 目录 文件 工作流"
+).split())
+_CROSS_PROJECT_INTENT_RE = re.compile(r"跨项目|他山之石|别的项目|其他项目|可迁移资产|cross[- ]project", re.I)
+_PLAN_NOTE_RE = re.compile(r"[；;][^；;]*(?:拟吸纳|待验证|计划).*$")
 
 
 @cache
@@ -111,19 +116,54 @@ def _status(cfg: dict, root: Path) -> str:
     return "\n".join(line for line in block.splitlines()[1:] if line.startswith("- "))
 
 
-def _knowledge_rows(paths: list[str], root: Path, prompt: str) -> list[str]:
+def _is_self_source(source: str, project_name: str) -> bool:
+    src = (source or "").strip().lower()
+    proj = (project_name or "").strip().lower()
+    if not src or not proj:
+        return False
+    return src == proj or src.startswith((f"{proj}/", f"{proj}_"))
+
+
+def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: str = "") -> list[str]:
     knowledge = _knowledge()
-    entries = []
+    pnorm = (project_name or root.name).strip()
+    resolved_root = root.resolve()
+    entries: list[dict] = []
+    cross_entries: list[dict] = []
     for path in paths:
+        reg_path = Path(path) if Path(path).is_absolute() else (root / path)
         try:
-            entries.extend(knowledge.load(root / path))
+            loaded = knowledge.load(reg_path)
+            is_shared = reg_path.stem == "跨项目" or not reg_path.resolve().is_relative_to(resolved_root)
         except (OSError, UnicodeError, SystemExit):
             continue  # The registry CLI raises SystemExit on malformed JSONL.
+        for item in loaded:
+            is_cross = is_shared or item.get("kind") == "asset"
+            if is_cross and _is_self_source(str(item.get("source", "")), pnorm):
+                continue
+            cleaned = dict(item)
+            if isinstance(cleaned.get("scope"), str):
+                cleaned["_match_scope"] = _PLAN_NOTE_RE.sub("", cleaned["scope"])
+            entries.append(cleaned)
+            if is_cross and item.get("status") == "active":
+                cross_entries.append(cleaned)
+
     # A whole Chinese run can reintroduce a discarded bigram when search tokenizes it.
     filtered = " ".join(token for token in sorted(knowledge._tokens(prompt))
                         if not (len(token) == 1 and token.isdigit())
                         and knowledge._tokens(token).isdisjoint(FILLER))
-    hits = knowledge.search(entries, filtered, limit=6)
+    search_pool = [
+        {**e, "scope": e.get("_match_scope", e.get("scope", ""))} for e in entries
+    ]
+    by_id = {e["id"]: e for e in entries if "id" in e}
+    hits = [(sc, by_id.get(e["id"], e)) for sc, e in knowledge.search(search_pool, filtered, limit=6)]
+    if _CROSS_PROJECT_INTENT_RE.search(prompt or ""):
+        seen_ids = {e["id"] for _, e in hits}
+        for ce in cross_entries[:4]:
+            if ce["id"] not in seen_ids:
+                hits.append((1, ce))
+                seen_ids.add(ce["id"])
+    hits = hits[:6]
     hits.sort(key=lambda hit: hit[1]["kind"] != "dead_end")
     return [f"- {entry['id']}［{TYPES[entry['kind']]}］{entry['statement']}（{entry['scope']}）"
             for _, entry in hits]
@@ -362,10 +402,11 @@ def build(prompt: str, cwd: str | Path | None) -> str:
     if header_lines:
         header = "\n".join(header_lines)
         checklist = f"{header}\n{checklist}".strip()
+    proj_name = str(cfg.get("project") or root.name).strip()
     return _fit(
         checklist,
         _status(cfg.get("status", {}), root),
-        _knowledge_rows(cfg.get("knowledge", []), root, prompt),
+        _knowledge_rows(cfg.get("knowledge", []), root, prompt, project_name=proj_name),
         _decision_rows(cfg.get("decisions", {}), root, query),
         _feedback_rows(root / memory_dir, query) if memory_dir else [],
         _session_rows(root),

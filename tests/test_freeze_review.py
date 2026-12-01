@@ -87,3 +87,40 @@ def test_dry_run_calls_no_model(tmp_path):
     ed_prompt = (tmp_path / "out/prompt_editorial.md").read_text(encoding="utf-8")
     for phrase in ("audit-scar buildup", "locally archived", "asymmetric cost disclosure"):
         assert phrase in ed_prompt
+
+
+def test_lineage_independence_check_and_rereview_lock(tmp_path, monkeypatch):
+    prof = tmp_path / "prof.json"
+    prof.write_text(json.dumps({"models": {"lead": "gemini-2.5-pro"}}), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof))
+    fr.rds_profile._load_cached.cache_clear()
+
+    # Same-lineage auditor blocked when --require-cross-lineage is set without fallback
+    same_probs = fr.run(
+        _draft(tmp_path), "d" * 64, tmp_path / "out_same",
+        auditor="gemini-2.5-flash", editor="gpt-4.1",
+        require_cross_lineage=True, dry_run=True,
+    )
+    assert any("shares vendor lineage" in p for p in same_probs)
+
+    # Distinct lineage passes and stamps cross-lineage onto audit.json
+    calls = []
+    d2 = _draft(tmp_path / "d2")
+    ok_probs = fr.run(
+        d2, "e" * 64, tmp_path / "out_cross",
+        auditor="gpt-4.1", editor="gpt-4.1-mini",
+        require_cross_lineage=True,
+        runner=_runner({"gpt-4.1": AUDIT_OK, "gpt-4.1-mini": EDIT_OK}, calls),
+        retry_delay=0,
+    )
+    assert ok_probs == []
+    stamped = json.loads((tmp_path / "out_cross/audit.json").read_text(encoding="utf-8"))
+    assert stamped["auditor_lineage"] == "openai-gpt" and stamped["independence_level"] == "cross-lineage"
+
+    # Re-review attempting to switch auditor lineage from openai-gpt -> anthropic-claude is blocked (anti-shopping)
+    shop_probs = fr.run(
+        d2, "e" * 64, tmp_path / "out_shop",
+        prior_audit=tmp_path / "out_cross/audit.json",
+        auditor="claude-sonnet-4-5", editor="gpt-4.1-mini", dry_run=True,
+    )
+    assert any("Reviewer lineage changed across re-review" in p for p in shop_probs)

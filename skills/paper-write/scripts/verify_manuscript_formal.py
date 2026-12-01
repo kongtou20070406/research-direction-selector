@@ -355,6 +355,86 @@ def check_headline_binding_coverage(
     return errors, {"headline_numbers": checked}
 
 
+_BODY_SKIP_RE = re.compile(
+    r"(?:\b(?:Sec(?:tion)?|Tab(?:le)?|Fig(?:ure)?|Eq(?:uation)?|Alg(?:orithm)?|App(?:endix)?)\.?\s*\d+(?:\.\d+)*)|"
+    r"(?:\b\d+(?:\.\d+)?%\s*CI\b)|(?:\bp\s*[<>=]\s*0\.\d+)|(?:`[^`]*`)"
+)
+
+
+def _extract_table_numbers(draft_dir: Path, fmt: str) -> set[str]:
+    nums: set[str] = set()
+    num_re = _LATEX_HEADLINE_NUM_RE if fmt == "tex" else _HEADLINE_NUM_RE
+    for directory in section_dirs(draft_dir, fmt):
+        for f in sorted(directory.glob(f"*.{fmt}")):
+            raw = f.read_text(encoding="utf-8-sig")
+            if fmt == "tex":
+                for tm in re.finditer(r"\\begin\{tabular\}.*?\\end\{tabular\}", raw, re.S):
+                    for m in num_re.finditer(tm.group(0).replace(r"\%", "%")):
+                        nums.add(m.group(0).lstrip("+-−"))
+                for im in re.finditer(r"\\input\{([^}]+)\}", raw):
+                    cand = draft_dir / (im.group(1) if im.group(1).endswith(".tex") else f"{im.group(1)}.tex")
+                    if not cand.is_file():
+                        cand = draft_dir / "latex" / (im.group(1) if im.group(1).endswith(".tex") else f"{im.group(1)}.tex")
+                    if cand.is_file():
+                        for m in num_re.finditer(cand.read_text(encoding="utf-8-sig").replace(r"\%", "%")):
+                            nums.add(m.group(0).lstrip("+-−"))
+            else:
+                for ln in raw.splitlines():
+                    if ln.lstrip().startswith("|"):
+                        for m in num_re.finditer(ln):
+                            nums.add(m.group(0).lstrip("+-−"))
+    return nums
+
+
+def check_body_binding_coverage(
+    draft_dir: Path, bindings_path: Path | None, fmt: str | None = None
+) -> tuple[list[str], dict]:
+    """Scan experimental body sections (05* / *experiment*) for decimals/percentages missing from tables and bindings."""
+    fmt = draft_format(draft_dir, fmt)
+    known = _extract_table_numbers(draft_dir, fmt)
+    if bindings_path is not None and bindings_path.is_file():
+        loaded = json.loads(bindings_path.read_text(encoding="utf-8-sig"))
+        if isinstance(loaded, list):
+            for item in loaded:
+                if isinstance(item, dict) and "display" in item:
+                    known.add(str(item["display"]).lstrip("+-−"))
+        elif isinstance(loaded, dict):
+            for tbl in loaded.values():
+                if isinstance(tbl, dict):
+                    for row in (tbl.get("rows") or {}).values():
+                        if isinstance(row, dict):
+                            for cell in row.values():
+                                for m in _HEADLINE_NUM_RE.finditer(str(cell)):
+                                    known.add(m.group(0).lstrip("+-−"))
+
+    errors: list[str] = []
+    checked = 0
+    number_re = _LATEX_HEADLINE_NUM_RE if fmt == "tex" else _HEADLINE_NUM_RE
+    for directory in section_dirs(draft_dir, fmt):
+        for f in sorted(directory.glob(f"*.{fmt}")):
+            if not (f.name.startswith("05") or "experiment" in f.stem.lower()):
+                continue
+            rel = f.relative_to(draft_dir).as_posix()
+            raw = f.read_text(encoding="utf-8-sig")
+            if fmt == "tex":
+                raw = re.sub(r"\\begin\{(?:tabular|equation|align|gather|multline)\*?\}.*?\\end\{(?:tabular|equation|align|gather|multline)\*?\}", " ", raw, flags=re.S)
+                raw = re.sub(r"\$\$.*?\$\$|(?<!\\)\$.*?(?<!\\)\$", " ", raw, flags=re.S)
+                text = read_section(f).replace(r"\%", "%")
+                # Remove numbers that only lived inside tables/equations
+                prose_lines = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("%")]
+                text = _BODY_SKIP_RE.sub(" ", "\n".join(prose_lines).replace(r"\%", "%"))
+            else:
+                prose_lines = [ln for ln in _strip_code_blocks(raw) if not ln.lstrip().startswith("|")]
+                text = re.sub(r"\$\$.*?\$\$|\$[^$\n]+\$", " ", "\n".join(prose_lines), flags=re.S)
+                text = _BODY_SKIP_RE.sub(" ", text)
+            for m in number_re.finditer(text):
+                checked += 1
+                token = m.group(0).lstrip("+-−")
+                if token not in known:
+                    errors.append(f"Unbound experiment body number '{m.group(0)}' in {rel}: bind in ledger or match a table cell")
+    return errors, {"body_numbers": checked}
+
+
 def check_placeholder_and_format(sec_dir: Path, fmt: str = "md") -> tuple[list[str], dict]:
     errors: list[str] = []
     pending_count = 0
@@ -651,6 +731,7 @@ def verify_manuscript(
     pure_theory: bool = False,
     require_headline_bindings: bool = False,
     fmt: str | None = None,
+    require_body_bindings: bool = False,
 ) -> tuple[list[str], dict]:
     fmt = draft_format(draft_dir, fmt)
     en_dir, zh_dir = section_dirs(draft_dir, fmt)
@@ -670,6 +751,11 @@ def verify_manuscript(
         if require_headline_bindings
         else ([], {"headline_numbers": 0})
     )
+    e_body, s_body = (
+        check_body_binding_coverage(draft_dir, bindings_path, fmt)
+        if require_body_bindings
+        else ([], {"body_numbers": 0})
+    )
 
     errors = (
         e_ord_en
@@ -683,6 +769,7 @@ def verify_manuscript(
         + e_ph_en
         + e_ph_zh
         + e_cov
+        + e_body
     )
     stats = {
         "sections": s_parity["sections"],
@@ -692,6 +779,7 @@ def verify_manuscript(
         "bindings": s_bind["bindings"],
         "pending_markers": s_ph_en["pending_markers"] + s_ph_zh["pending_markers"],
         "headline_numbers": s_cov["headline_numbers"],
+        "body_numbers": s_body["body_numbers"],
         "errors": len(errors),
     }
     return errors, stats
@@ -834,6 +922,11 @@ def main() -> int:
         action="store_true",
         help="Fail on any decimal or percentage in sections 00/01 (EN and ZH) without a ledger binding.",
     )
+    ap.add_argument(
+        "--require-body-bindings",
+        action="store_true",
+        help="Fail on any decimal or percentage in experiment body sections (05*) missing from tables and bindings.",
+    )
     ap.add_argument("--results-to-tex", type=Path, default=None, help="Render a RESULTS.json into a booktabs .tex table")
     ap.add_argument("--out-tex", type=Path, default=None)
     ap.add_argument("--bindings-out", type=Path, default=None)
@@ -859,6 +952,7 @@ def main() -> int:
         pure_theory=args.pure_theory,
         require_headline_bindings=args.require_headline_bindings,
         fmt="md" if args.markdown else None,
+        require_body_bindings=args.require_body_bindings,
     )
     status = "PASS" if not errors else "FAILED"
     print(
