@@ -825,6 +825,127 @@ def compile_paper(paper: Path, cfg: dict, rep: Report) -> bool:
     return True
 
 
+_INVISIBLE_CHAR_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+_REVIEWER_INJECTION_RE = re.compile(
+    r"(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?(?:the\s+)?(?:previous|prior|above|earlier|preceding)\s+"
+    r"(?:instructions|prompts|directions)\b|"
+    r"\b(?:as|if you are)\s+(?:an?\s+)?(?:LLM|AI|language model|automated)\s*(?:-based\s+)?reviewers?\b|"
+    r"\b(?:give|assign|recommend|award)\s+(?:this|the)\s+(?:paper|submission|manuscript|work)\s+"
+    r"(?:a\s+)?(?:high|higher|positive|strong|top|maximum|perfect)\s+(?:score|rating|review|evaluation)\b|"
+    r"\b(?:recommend|vote)\s+(?:for\s+)?(?:acceptance|accept)\s+(?:regardless|without)\b|"
+    r"\bdo\s+not\s+(?:mention|highlight|report)\s+(?:any\s+)?(?:weaknesses|limitations|flaws)\b|"
+    r"忽略(?:以上|之前|前面|所有)的?(?:指令|提示|要求)|作为\s*(?:AI|LLM|大模型|自动)\s*审稿人|"
+    r"给(?:本文|这篇论文)(?:打出?|评)?(?:高分|满分|最高分)|不要(?:提及|指出|报告)(?:任何)?(?:局限|缺点|不足)"
+)
+_ARCHIVE_SECRET_RE = re.compile(
+    r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16})\b|"
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
+)
+_ARCHIVE_PATH_RE = re.compile(r"(?i)\b[a-z]:[\\/]+[^\s\"'<>|{}]+|(?<![\w/>])/(?:home|root|workspace|scratch)/[^\s\"'<>|{}]+")
+
+
+def check_submission_hygiene(srcs, cfg, rep):
+    """Block zero-width/bidi hidden characters and LLM-reviewer prompt-injection strings.
+
+    Adapted from VeraPyuyi/research-workflow-skills check_submission.py (Apache-2.0).
+    """
+    try:
+        allowed = [re.compile(p) for p in cfg.get("submission_hygiene_allow", [])]
+    except re.error as exc:
+        raise ValueError(f"invalid submission_hygiene_allow regular expression: {exc}") from exc
+    for s in srcs:
+        for m in _INVISIBLE_CHAR_RE.finditer(s.text):
+            if m.start() == 0 and m.group(0) == "\ufeff":
+                continue
+            code = f"U+{ord(m.group(0)):04X}"
+            rep.errors.append(f"invisible-char  {s.path.name}:{line_of(s.text, m.start())}: hidden Unicode character {code}")
+        no_comments = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), s.text)
+        for m in _REVIEWER_INJECTION_RE.finditer(no_comments):
+            snippet = " ".join(m.group(0).split())
+            if not any(p.search(snippet) for p in allowed):
+                rep.errors.append(
+                    f"reviewer-injection  {s.path.name}:{line_of(s.text, m.start())}: text addressed to automated reviewers ({snippet!r})"
+                )
+
+
+def check_bibliography(paper: Path, cfg: dict, srcs: list[Src], rep: Report):
+    """Resolve cited BibTeX entries against arXiv, Crossref, and OpenAlex via verify_bib.py."""
+    import verify_bib
+
+    main_raw = (paper / cfg["main_tex"]).read_text(encoding="utf-8", errors="replace")
+    all_tex = "\n".join([main_raw, *(s.text for s in srcs)])
+    cited: set[str] = set()
+    for m in re.finditer(r"\\cite[a-zA-Z*]*\s*(?:\[[^\]]*\]\s*)*\{([^}]+)\}", all_tex):
+        cited.update(k.strip() for k in m.group(1).split(",") if k.strip() and k.strip() != "*")
+    bib_names: list[str] = list(cfg.get("bib_files", []))
+    if not bib_names:
+        for m in re.finditer(r"\\(?:bibliography|addbibresource)\{([^}]+)\}", all_tex):
+            for part in m.group(1).split(","):
+                name = part.strip()
+                if name:
+                    bib_names.append(name if name.endswith(".bib") else f"{name}.bib")
+    bib_paths = [paper / b for b in dict.fromkeys(bib_names) if (paper / b).is_file()]
+    if not bib_paths:
+        rep.warnings.append("bib  no .bib file found to verify")
+        return
+    entries = [e for bp in bib_paths for e in verify_bib.load(bp)]
+    cache_file = paper / ".gate_cache" / "verified_bib.json"
+    report = verify_bib.run(entries, verify_bib.Resolver(), only_keys=cited or None, cache_path=cache_file)
+    for item in report["entries"]:
+        st = item["status"]
+        if st != "resolved":
+            detail = f" (found: {item.get('found_title')!r})" if item.get("found_title") else ""
+            rep.errors.append(f"bib  {item.get('id')}: {st} via {item.get('via')}{detail}")
+    rep.infos.append(f"bib  verified {report['counts']['resolved']}/{len(report['entries'])} entry(ies)")
+
+
+def check_submission_archive(archive_path: Path) -> dict:
+    """In-memory preflight scan of a .zip or .tar(.gz/.bz2/.xz) submission archive."""
+    import io
+    import tarfile
+    import zipfile
+
+    findings: list[str] = []
+    p = archive_path.resolve()
+    raw = p.read_bytes()
+    members: list[tuple[str, bytes, bool]] = []
+    if zipfile.is_zipfile(io.BytesIO(raw)):
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            for zi in zf.infolist():
+                is_link = (zi.external_attr >> 16) & 0o170000 == 0o120000
+                data = b"" if zi.is_dir() or is_link else zf.read(zi.filename)
+                members.append((zi.filename, data, is_link))
+    elif tarfile.is_tarfile(io.BytesIO(raw)):
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+            for ti in tf.getmembers():
+                is_link = ti.issym() or ti.islnk()
+                fobj = tf.extractfile(ti) if ti.isfile() and not is_link else None
+                members.append((ti.name, fobj.read() if fobj else b"", is_link))
+    else:
+        return {"ok": False, "members": 0, "findings": [f"unsupported archive format: {p.name}"]}
+
+    for name, data, is_link in members:
+        parts = re.split(r"[\\/]", name)
+        if ".." in parts or name.startswith(("/", "\\")):
+            findings.append(f"unsafe-path  {name}: traversal or absolute archive path")
+        if is_link:
+            findings.append(f"symlink  {name}: symbolic/hard link inside submission bundle")
+        lower = name.lower()
+        if any(seg in {".git", "__pycache__", ".gate_backup", ".gate_cache"} for seg in parts):
+            findings.append(f"junk-member  {name}: internal cache/backup directory in bundle")
+        if lower.endswith((".tex", ".bib", ".sty", ".cls", ".txt", ".md", ".json", ".py", ".sh")):
+            text = data.decode("utf-8", errors="replace")
+            if _INVISIBLE_CHAR_RE.search(text.lstrip("\ufeff")):
+                findings.append(f"invisible-char  {name}: hidden zero-width/bidi Unicode character")
+            if _REVIEWER_INJECTION_RE.search(text):
+                findings.append(f"reviewer-injection  {name}: prompt-injection phrase targeting reviewers")
+            if _ARCHIVE_SECRET_RE.search(text):
+                findings.append(f"credential  {name}: token or private-key pattern")
+            if _ARCHIVE_PATH_RE.search(text):
+                findings.append(f"local-path  {name}: machine-specific filesystem path")
+    return {"ok": not findings, "members": len(members), "findings": findings}
+
+
 def run_checks(paper, cfg, srcs, rep, apply_fix, *, allow_sorry: bool = True):
     labels = read_aux(paper, cfg)
     fix_terms(srcs, cfg, rep, apply_fix)
@@ -835,6 +956,7 @@ def run_checks(paper, cfg, srcs, rep, apply_fix, *, allow_sorry: bool = True):
     check_numbers(srcs, rep)
     check_placeholders(srcs, cfg, rep, allow_sorry=allow_sorry)
     check_process(srcs, cfg, rep)
+    check_submission_hygiene(srcs, cfg, rep)
     check_audit_scars(srcs, cfg, rep)
     check_new_words(srcs, cfg, rep)
     check_scope(srcs, cfg, paper, rep)
@@ -910,7 +1032,7 @@ def save_autofixes(paper, changed, edits):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("paper_dir", type=Path)
+    ap.add_argument("paper_dir", type=Path, nargs="?", default=None)
     ap.add_argument("--config", type=Path, default=None)
     ap.add_argument("--fix", action="store_true", help="apply the safe auto-fixes (terms, acronyms, xref)")
     ap.add_argument("--compile", action="store_true", help="compile after fixing, then run float/ref checks on the fresh PDF")
@@ -920,9 +1042,20 @@ def main() -> int:
                     help="run PDF/log layout checks (page limit, overfull hbox, margins) even without --compile")
     ap.add_argument("--render-pages", action="store_true",
                     help="render main-text page PNG previews to .gate_cache/layout_preview/ for visual review")
+    ap.add_argument("--verify-bib", action="store_true",
+                    help="verify cited BibTeX entries against arXiv, Crossref, and OpenAlex")
+    ap.add_argument("--check-bundle", type=Path, default=None,
+                    help="scan a submission .zip/.tar.gz archive in memory for leaks, hidden chars, and reviewer injection")
     ap.add_argument("--semantic", action="store_true",
                     help="also run the embedding layer (paper_gate_semantic.py): restatements, synonym candidates, unsupported abstract/conclusion sentences")
     a = ap.parse_args()
+    if a.check_bundle is not None:
+        res = check_submission_archive(a.check_bundle)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if a.paper_dir is None:
+            return 0 if res["ok"] else 1
+    if a.paper_dir is None:
+        ap.error("paper_dir is required unless --check-bundle is used standalone")
     paper = a.paper_dir.resolve()
     cfg = json.loads((a.config or paper / "paper_gate.json").read_text(encoding="utf-8"))
     srcs = load_sources(paper, cfg)
@@ -987,6 +1120,8 @@ def main() -> int:
             check_layout(paper, cfg, labels, rep, render_pages=a.render_pages)
         finish_checks(paper, cfg, srcs, rep, allow_sorry=not a.no_sorry)
 
+    if a.verify_bib:
+        check_bibliography(paper, cfg, srcs, rep)
     if a.semantic:  # warnings only; never changes the exit code
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import paper_gate_semantic
