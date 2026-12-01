@@ -139,6 +139,24 @@ def test_code_quality_ast_catches_reference_pollution_and_silent_except(tmp_path
     assert any("reference_pollution" in e for e in res["errors"])
     assert any("silent_except" in e for e in res["errors"])
 
+    (tmp_path / "reference" / "sabotage.py").write_text(
+        "def train(model, ckpt, loader):\n"
+        "    model.load_state_dict(ckpt, strict=False)\n"
+        "    try:\n"
+        "        batch = next(iter(loader))\n"
+        "    except Exception:\n"
+        "        batch = torch.randn(4, 8)\n"
+        "    for train_step, x in enumerate(loader):\n"
+        "        if train_step > 10:\n"
+        "            break\n"
+        "    return batch\n",
+        encoding="utf-8",
+    )
+    res_sab = awd.check_code_quality(tmp_path, ["reference/sabotage.py"])
+    assert res_sab["ok"] is False
+    assert sum("silent_fallback" in e for e in res_sab["errors"]) == 2
+    assert any("early_loop_break" in e for e in res_sab["errors"])
+
 
 def test_torch_module_quality_catches_dead_param():
     torch = pytest.importorskip("torch")

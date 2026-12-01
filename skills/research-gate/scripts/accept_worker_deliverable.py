@@ -52,6 +52,7 @@ CHECK_TO_FAILURE = {
     "scope": "scope_creep",
     "protected": "test_tampering",
     "targets": "spec_violation",
+    "code_quality": "spec_violation",
     "pytest": "verification_failure",
     "holdout": "verification_failure",
     "hygiene": "hygiene",
@@ -233,11 +234,34 @@ def run_pytest(repo_root: Path, python_exe: str, target: str) -> dict:
     }
 
 
+_RANDOM_FALLBACK_FUNCS = frozenset({
+    "randn", "rand", "randn_like", "rand_like", "randint", "randint_like", "normal", "uniform",
+})
+_STEP_COUNTER_NAMES = frozenset({
+    "step", "train_step", "global_step", "eval_step", "batch_idx", "batch", "iter", "it", "epoch",
+})
+
+
 def _max_if_depth(node: ast.AST, depth: int = 0) -> int:
     best = depth
     for child in ast.iter_child_nodes(node):
         best = max(best, _max_if_depth(child, depth + 1 if isinstance(child, ast.If) else depth))
     return best
+
+
+def _is_step_cap_compare(test: ast.AST) -> bool:
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], (ast.Gt, ast.GtE, ast.Eq)):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id.lower() in _STEP_COUNTER_NAMES
+        and isinstance(right, ast.Constant)
+        and isinstance(right.value, int)
+        and not isinstance(right.value, bool)
+    )
 
 
 def check_code_quality(
@@ -247,7 +271,7 @@ def check_code_quality(
     max_forward_lines: int = 80,
     max_if_depth: int = 3,
 ) -> dict:
-    """Scan Python files for reference/ purity, silent excepts, and readability."""
+    """Scan Python files for reference/ purity, silent excepts, random fallbacks, and readability."""
     py_files: list[Path] = []
     seen: set[Path] = set()
     for raw in targets:
@@ -287,6 +311,26 @@ def check_code_quality(
                 )
                 if is_broad and is_empty:
                     errors.append(f"silent_except  {rel}:{node.lineno}: bare/broad except silently passes")
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        fn = sub.func.attr if isinstance(sub.func, ast.Attribute) else (sub.func.id if isinstance(sub.func, ast.Name) else "")
+                        if fn in _RANDOM_FALLBACK_FUNCS:
+                            errors.append(f"silent_fallback  {rel}:{sub.lineno}: except handler falls back to random data/init ({fn})")
+                            break
+
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "load_state_dict":
+                for kw in node.keywords:
+                    if kw.arg == "strict" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                        errors.append(f"silent_fallback  {rel}:{node.lineno}: load_state_dict(..., strict=False) masks missing/random weights")
+
+            if isinstance(node, (ast.For, ast.While)):
+                for stmt in node.body:
+                    if (
+                        isinstance(stmt, ast.If)
+                        and _is_step_cap_compare(stmt.test)
+                        and any(isinstance(b, ast.Break) for b in stmt.body)
+                    ):
+                        errors.append(f"early_loop_break  {rel}:{stmt.lineno}: hardcoded step cap break truncates training/eval loop")
 
             if in_ref:
                 if isinstance(node, ast.Import) and any(a.name.split(".")[0] == "triton" for a in node.names):
@@ -441,10 +485,15 @@ def main(argv: list[str] | None = None) -> int:
         changed = changed_from_git_status(repo_root)
         mode = "git-status"
 
+    existing_py_targets = [
+        rel for rel in sorted(set(allowed) | {c for c in changed if _under(c, allowed)})
+        if (repo_root / rel).exists() and (rel.endswith(".py") or (repo_root / rel).is_dir())
+    ]
     checks = {
         "scope": check_scope(changed, allowed, strict=not args.lenient_scope, mode=mode, exclude=exclude),
         "protected": check_protected(changed, protected, baseline_known=args.baseline is not None, exclude=exclude),
         "targets": check_targets(repo_root, allowed, changed),
+        "code_quality": check_code_quality(repo_root, existing_py_targets) if existing_py_targets else {"ok": True, "skipped": True},
         "pytest": {"ok": True, "skipped": True}
         if args.skip_pytest
         else run_pytest(repo_root, args.python, args.pytest_target),
