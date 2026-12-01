@@ -113,5 +113,5 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "参考实现置于 reference/（原生 PyTorch），按设备算子性能优化由主模型在 engine/ 实现、由独立审查者以只读方式检查实现并通过前反向数值等价测试；其余封闭工程经 scripts/dispatch_gpt.py 分发；修改工作流前查阅 references/workflow-evolution-rules.md。"
+  "then": "参考实现放在 reference/（简明原生 PyTorch，核心算式能少则少），按设备算子性能优化由主模型在 engine/ 实现，并经独立审查者只读检查与前反向数值等价测试；其余明确范围的工程任务经 scripts/dispatch_gpt.py 分发；修改工作流前查阅 references/workflow-evolution-rules.md。"
 }

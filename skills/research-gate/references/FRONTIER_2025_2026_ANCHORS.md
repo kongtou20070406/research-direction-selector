@@ -1,12 +1,12 @@
-# 2025–2026 Frontier Anchors & Obelisk Evidence Ledger
+# 2025–2026 Literature Notes and Failure Post-Mortems
 
 Companion reference for [SKILL.md](../SKILL.md). Every rule in `SKILL.md` is grounded in (1) current 2025–2026 deep learning literature and (2) verified experimental evidence recovered via `Obelisk` and project logs.
 
 ---
 
-## 1. Latest 2025–2026 Literature Anchors
+## 1. Recent Literature Notes
 
-| Research Line | Earlier Heuristic | 2025–2026 Frontier Consensus | Concrete Minimalist Consequence |
+| Research Line | Earlier Heuristic | 2025–2026 Literature Findings | Design Takeaway |
 |---|---|---|---|
 | **Recurrent Latent Reasoning** | Deep equilibrium fixed-point solvers, dual-frequency brain metaphors (`HRM`), unnormalized recurrent MLPs | **`TRM`** (*Less is More*, Oct 2025; audit `arXiv:2512.11847v2`): single tiny 2-layer Pre-LN network recursing with input injection.<br>**`Huginn`** (2025): `Prelude -> Shared Pre-LN Recurrent Block -> Coda`. | Keep one standard **Pre-LN Transformer** core with input injection. Avoid nested multiplicative gates without Pre-LN and avoid hand-coded stability clamps. |
 | **Tokenizer-Free Abstraction** | Fixed pixel patches, BPE vocabularies, or brittle hard keep/drop thresholding (`p > 0.5` + STE) | **`H-Net`** (Hwang et al., Jul 2025) motivated raw-atom operation without fixed tokenizers; **`Perceiver IO` / Slot Attention / Cross-Attention Bottlenecks** achieve smooth variable-length $L \leftrightarrow K$ abstraction with zero discontinuous step functions. | Start from raw atoms `(value, coords)` so no domain tokenizer is needed, but compress via **smooth `softmax` Cross-Attention ($L \to K \to L$)** instead of brittle hard threshold routing. |
@@ -16,9 +16,9 @@ Companion reference for [SKILL.md](../SKILL.md). Every rule in `SKILL.md` is gro
 
 ---
 
-## 2. Anonymized Empirical Post-Mortems (Do Not Repeat)
+## 2. Recorded Failure Modes
 
-| Pattern | Verified Failure Mode | Permanent Design Rule Derived |
+| Pattern | Verified Failure Mode | Design Takeaway |
 |---|---|---|
 | **Teacher-Forced Rollout Training** | Training with noisy ground-truth states while test-time rollout feeds back self-generated predictions causes compounding carry collapse. | Train recurrent loops on their **own self-generated carry states** (`k` no-grad self-steps + gradient step). |
 | **Hard Binary Keep-Mask Routing** | Hard threshold keep-mask routing can over-select padding/noise tokens over real content tokens. | Reject brittle binary routing masks; use smooth differentiable `softmax` Cross-Attention slot pooling. |
@@ -29,13 +29,13 @@ Companion reference for [SKILL.md](../SKILL.md). Every rule in `SKILL.md` is gro
 
 ---
 
-## 3. Minimalist 4-Equation Cross-Domain Architecture Blueprint
+## 3. Shared Cross-Domain Model Pattern
 
-When training **one single shared model with one shared hyperparameter set** simultaneously on **2D Compositional-ARC** + **Non-Grid Multi-Step Task** (`50/50` mixed batches, zero task-specific layers inside the core):
+Write only the equations the model actually uses: if one or two equations express the forward update and loss cleanly, do not split adapters, norms, or readouts into extra numbered equations to reach four, and do not attach coined parenthetical titles to ordinary steps. When training one shared model with one hyperparameter set across heterogeneous tasks (`50/50` mixed batches, zero task-specific layers inside the core):
 
-1. **Thin Domain Atom Adapter (`Prelude`)**: map raw domain elements into unified tokens `(x_ctx, y_ctx, x_q)` of shape `[B, L, d_model]`, preserving continuous/discrete values + normalized coordinates/roles only (zero task ID tokens, zero hand-crafted summary statistics, zero fixed patching).
-2. **Smooth Abstraction (`L -> K` Cross-Attention Slots)**: $K$ learned query slots cross-attend smoothly over support transition tokens to form episode context representation $S = \operatorname{XAttn}(Q_{\text{slot}}, K_{\text{sup}}, V_{\text{sup}})$ with `0` routing thresholds or STE.
-3. **Shared Pre-LN Recurrent Transition Core (`Huginn / TRM` Style)**: initialize $h_0 = E_\theta(x_q)$; for $t = 0 \dots T-1$,
-   $$h_{t+1} = h_t + \operatorname{Block}_\theta\bigl(\operatorname{RMSNorm}(h_t),\; \text{context}=[E_\theta(x_q), S]\bigr)$$
-   using `k`-step warmup + 1-step grad during training ($k \sim \{0..3\}$ self-rollout + 1 grad step) to match inference dynamics.
-4. **Thin Shared Readout (`Coda`) + Minimal Objective**: decode $\hat{y}_T = C_\theta(h_T)$ on both $x_q$ and held-out in-episode support transitions $(x_m \to y_m)$ using the primary observable task loss (plus optional `LeWM` `||F(E(x_m)) - E(y_m)||^2 + SIGReg` only as a 1-scalar controlled ablation against `lambda_world = 0`).
+- **Input adapter**: map raw domain elements into tokens `(x_ctx, y_ctx, x_q)` of shape `[B, L, d_model]` carrying values and normalized coordinates/roles only (no task ID tokens, hand-crafted summary statistics, or fixed patching).
+- **Context pooling (`L -> K` cross-attention)**: $K$ learned query slots attend smoothly over support transition tokens to form episode context $S = \operatorname{XAttn}(Q_{\text{slot}}, K_{\text{sup}}, V_{\text{sup}})$ without hard thresholds or STE.
+- **Shared Pre-LN recurrent update**: initialize $h_0 = E_\theta(x_q)$; for $t = 0 \dots T-1$,
+  $$h_{t+1} = h_t + \operatorname{Block}_\theta\bigl(\operatorname{RMSNorm}(h_t),\; [E_\theta(x_q), S]\bigr)$$
+  trained with $k \sim \{0..3\}$ no-grad rollout steps followed by 1 gradient step to match test-time rollout.
+- **Readout and loss**: decode $\hat{y}_T = C_\theta(h_T)$ on both $x_q$ and held-out in-episode support transitions $(x_m \to y_m)$ with the primary task loss (adding `LeWM` latent transition + `SIGReg` only when validated by a controlled ablation against `lambda_world = 0`).

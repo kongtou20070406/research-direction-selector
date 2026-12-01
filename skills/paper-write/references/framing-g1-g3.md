@@ -14,7 +14,7 @@ Work on the supplied or requested sections. When a full manuscript is supplied a
 
 ## G.1 — Claim and Novelty Stance
 
-**Positive direction: more assertive, confident, and decisive.**
+**Positive direction: more direct and foregrounded.**
 
 Strengthen existing claims, novelty statements, positioning, and contribution statements wherever the original evidence supports stronger wording. Make the change coherent across the abstract, introduction, method motivation, experimental interpretation, and conclusion. Remove unnecessary hedging without removing warranted uncertainty.
 

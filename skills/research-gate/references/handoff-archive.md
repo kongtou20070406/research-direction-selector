@@ -11,7 +11,7 @@ Use this when work changes hands (another agent, machine or collaborator), when 
 5. **Failed approaches carry a reason.** One sentence on why it failed, plus evidence when there is any.
 6. **Running jobs carry a status file and a stop condition**, so the recipient can tell a live job from a dead one without guessing.
 7. **Verification is a readback, not a replay.** `verify` proves the bundle holds the declared bytes. Rerunning the experiments is a separate, authorized step.
-8. **Machine-checked bundle, human-first handoff.** Keep JSON, hashes, and logs for receiving agents; when handing off to the human researcher, open with 2–3 warm, plain partner sentences covering where things stand, what succeeded, and what needs a decision. Keep internal task IDs, raw CLI flags, exit codes, and log dumps out of the top screen, avoid bureaucratic bullet-dumps or lecturing tone, and offer at most 1–2 concrete recommendations.
+8. **Readable summary for the researcher.** Keep JSON, hashes, and logs for receiving agents; when handing off to the researcher, open with 2–3 plain sentences covering current status, verified results, and any decision needed. Keep internal task IDs, raw CLI flags, exit codes, and log dumps out of the opening paragraph, and give at most 1–2 concrete recommendations.
    - *Bad*: `Task WF-2 COMPLETED; exit=0; sha=ac3ec89; --pytest-target passed 228; check logs.`
    - *Good*: `这两项已经做完并推上远端，测试全绿。接下来只剩一个小决定需要你拍板……`
 

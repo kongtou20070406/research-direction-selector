@@ -360,3 +360,21 @@ def test_status_file_focus_superseded_feedback_and_clause_clip(project):
     assert "当前焦点：FreshRes 模拟器在环反事实世界模型（卡片 069–070）" in brief
     assert "old-gate" not in brief
     assert "；…" in brief or "第一分句完整保留不会断在词中间…" in brief
+
+
+def test_brief_reminder_plain_anchor_and_profile_override(project, tmp_path, monkeypatch):
+    _, cwd, _ = project
+    assert experience_brief.REMINDER.isascii()
+    assert len(experience_brief.REMINDER.split()) <= 25
+    assert "without coined names or hype" in experience_brief.REMINDER
+
+    prof_custom = tmp_path / "profile_custom.json"
+    prof_custom.write_text(json.dumps({"brief_reminder": "Custom plain brief anchor."}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof_custom))
+    assert experience_brief.build(PROMPT, cwd).endswith("Custom plain brief anchor.")
+
+    prof_empty = tmp_path / "profile_empty.json"
+    prof_empty.write_text(json.dumps({"brief_reminder": ""}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof_empty))
+    assert "Custom plain brief anchor." not in experience_brief.build(PROMPT, cwd)
+    assert experience_brief.REMINDER not in experience_brief.build(PROMPT, cwd)
