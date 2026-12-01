@@ -195,3 +195,27 @@ def test_acceptance_gate_rejects_worker_silent_fallback_and_early_break(repo, tm
     assert res["checks"]["code_quality"]["ok"] is False
     assert any("early_loop_break" in e for e in res["checks"]["code_quality"]["errors"])
     assert {"spec_violation", "false_claim"} <= set(res["failure_modes"])
+
+    code_skip, res_skip = _run(
+        capsys, "--repo-root", str(repo), "--baseline", str(base), "--task-id", "t_waived",
+        "--allow", "src/mod.py", "--worker-claim", "PASS", "--skip-pytest", "--skip-code-quality",
+    )
+    assert code_skip == 0
+    assert res_skip["checks"]["code_quality"]["skipped"] is True
+
+
+def test_directory_allow_ignores_untouched_legacy_files(repo, tmp_path, capsys):
+    (repo / "src" / "legacy.py").write_text(
+        "def old():\n    try:\n        return 1\n    except Exception:\n        pass\n",
+        encoding="utf-8",
+    )
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "add", "src/legacy.py")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "legacy")
+    base = _snapshot(repo, tmp_path, capsys, "tests")
+    (repo / "src" / "mod.py").write_text("def f(x):\n    return x + 2\n", encoding="utf-8")
+    code, res = _run(
+        capsys, "--repo-root", str(repo), "--baseline", str(base), "--task-id", "t_dir_allow",
+        "--allow", "src", "--worker-claim", "PASS", "--skip-pytest",
+    )
+    assert code == 0, res
+    assert res["checks"]["code_quality"]["files"] == 1

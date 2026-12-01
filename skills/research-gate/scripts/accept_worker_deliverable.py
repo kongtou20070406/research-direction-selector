@@ -249,19 +249,45 @@ def _max_if_depth(node: ast.AST, depth: int = 0) -> int:
     return best
 
 
+def _is_int_literal(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool)
+
+
+def _is_step_name(node: ast.AST) -> bool:
+    return isinstance(node, ast.Name) and node.id.lower() in _STEP_COUNTER_NAMES
+
+
 def _is_step_cap_compare(test: ast.AST) -> bool:
     if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
         return False
-    if not isinstance(test.ops[0], (ast.Gt, ast.GtE, ast.Eq)):
+    op, left, right = test.ops[0], test.left, test.comparators[0]
+    if isinstance(op, (ast.Gt, ast.GtE, ast.Eq)) and _is_step_name(left) and _is_int_literal(right):
+        return True
+    if isinstance(op, (ast.Lt, ast.LtE, ast.Eq)) and _is_int_literal(left) and _is_step_name(right):
+        return True
+    return False
+
+
+def _is_import_error_handler(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
         return False
-    left, right = test.left, test.comparators[0]
-    return (
-        isinstance(left, ast.Name)
-        and left.id.lower() in _STEP_COUNTER_NAMES
-        and isinstance(right, ast.Constant)
-        and isinstance(right.value, int)
-        and not isinstance(right.value, bool)
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return bool(types) and all(
+        isinstance(t, ast.Name) and t.id in ("ImportError", "ModuleNotFoundError")
+        for t in types
     )
+
+
+def _iter_non_sleep_calls(root: ast.AST):
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Call):
+            fn = cur.func.attr if isinstance(cur.func, ast.Attribute) else (cur.func.id if isinstance(cur.func, ast.Name) else "")
+            if fn == "sleep":
+                continue
+            yield cur, fn
+        stack.extend(ast.iter_child_nodes(cur))
 
 
 def check_code_quality(
@@ -311,17 +337,24 @@ def check_code_quality(
                 )
                 if is_broad and is_empty:
                     errors.append(f"silent_except  {rel}:{node.lineno}: bare/broad except silently passes")
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Call):
-                        fn = sub.func.attr if isinstance(sub.func, ast.Attribute) else (sub.func.id if isinstance(sub.func, ast.Name) else "")
+                reraises = bool(node.body) and isinstance(node.body[-1], ast.Raise)
+                if not _is_import_error_handler(node) and not reraises:
+                    for sub, fn in _iter_non_sleep_calls(node):
                         if fn in _RANDOM_FALLBACK_FUNCS:
                             errors.append(f"silent_fallback  {rel}:{sub.lineno}: except handler falls back to random data/init ({fn})")
                             break
 
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "load_state_dict":
-                for kw in node.keywords:
-                    if kw.arg == "strict" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
-                        errors.append(f"silent_fallback  {rel}:{node.lineno}: load_state_dict(..., strict=False) masks missing/random weights")
+                strict_false = (
+                    len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value is False
+                ) or any(
+                    kw.arg == "strict" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                    for kw in node.keywords
+                )
+                if strict_false:
+                    errors.append(f"silent_fallback  {rel}:{node.lineno}: load_state_dict(..., strict=False) masks missing/random weights")
 
             if isinstance(node, (ast.For, ast.While)):
                 for stmt in node.body:
@@ -427,6 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict-scope", action="store_true", help=argparse.SUPPRESS)  # strict is now the default
     p.add_argument("--pytest-target", default="tests")
     p.add_argument("--skip-pytest", action="store_true")
+    p.add_argument("--skip-code-quality", action="store_true", help="Skip AST code-quality checks when the lead explicitly approves an exception.")
     p.add_argument("--holdout-tests", default=None, help="Tests kept outside the worker's view; run by the gate only.")
     p.add_argument("--worker-claim", default="", help="The worker's self-reported status, e.g. PASS.")
     p.add_argument("--failure-mode", nargs="*", default=[], choices=FAILURE_MODES)
@@ -486,14 +520,19 @@ def main(argv: list[str] | None = None) -> int:
         mode = "git-status"
 
     existing_py_targets = [
-        rel for rel in sorted(set(allowed) | {c for c in changed if _under(c, allowed)})
-        if (repo_root / rel).exists() and (rel.endswith(".py") or (repo_root / rel).is_dir())
+        rel for rel in sorted(
+            {a for a in allowed if a.endswith(".py")}
+            | {c for c in changed if c.endswith(".py") and _under(c, allowed)}
+        )
+        if (repo_root / rel).is_file()
     ]
     checks = {
         "scope": check_scope(changed, allowed, strict=not args.lenient_scope, mode=mode, exclude=exclude),
         "protected": check_protected(changed, protected, baseline_known=args.baseline is not None, exclude=exclude),
         "targets": check_targets(repo_root, allowed, changed),
-        "code_quality": check_code_quality(repo_root, existing_py_targets) if existing_py_targets else {"ok": True, "skipped": True},
+        "code_quality": {"ok": True, "skipped": True}
+        if (args.skip_code_quality or not existing_py_targets)
+        else check_code_quality(repo_root, existing_py_targets),
         "pytest": {"ok": True, "skipped": True}
         if args.skip_pytest
         else run_pytest(repo_root, args.python, args.pytest_target),
