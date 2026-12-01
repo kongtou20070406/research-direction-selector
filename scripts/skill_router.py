@@ -57,8 +57,19 @@ PLAIN_STYLE_NOTE = (
     "Style: state tensor ops, files, and numbers directly; "
     "skip coined names, parenthetical formula titles, flattery, and hype."
 )
+DEFAULT_MIDRUN_USER_NOTICE = (
+    "[Mid-Run User Message] The user sent a new message while work was in progress. "
+    "Reply directly to the user in this turn: if background tasks or swarm workers need updated instructions, "
+    "forward them with at most one quick send_message/post_message and end the turn immediately—do not call "
+    "swarm_wait, run long blocking commands, or kill active swarm workers until the overall job is finished."
+)
 _TAIL_SCAN_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_RE = re.compile(rb'"type"\s*:\s*"CHECKPOINT"')
+_SWARM_EVENT_RE = re.compile(
+    rb'\\?"status\\?"\s*:\s*\\?"(added|killed)\\?"\s*,\s*\\?"name\\?"\s*:\s*\\?"([a-z0-9_-]+)\\?"'
+)
+_BG_START_RE = re.compile(rb'Tool is running as a background task with task id:\s*([^\s\\"]+)')
+_BG_DONE_RE = re.compile(rb'(?:Task id \\?"([^\\"\s]+)\\?" finished|Killed task\s+([^\s\\"]+))')
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
 _OBJECTION_RE = re.compile(
     r"审稿人.{0,8}(?:说|质疑|认为|问|挑战)|如果审稿人|怎么回.{0,8}质疑|\brebuttal\b|"
@@ -71,12 +82,12 @@ def _is_nonneg_int(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
-def estimate_active_context(
+def _read_active_transcript_slice(
     transcript_path: str | Path | None,
     *,
     prev_checkpoint_offset: int = 0,
-) -> tuple[int, int] | None:
-    """Return (telemetry_backed_active_tokens, last_checkpoint_byte_offset) from transcript.jsonl in O(1) tail I/O."""
+) -> tuple[bytes, int, int] | None:
+    """Return (active_slice_bytes, active_total_bytes, last_checkpoint_byte_offset) in O(1) tail I/O."""
     if not transcript_path:
         return None
     p = Path(transcript_path)
@@ -112,7 +123,10 @@ def estimate_active_context(
         cp_offset = 0
         active_slice = complete_tail
         active_bytes = size
+    return active_slice, active_bytes, cp_offset
 
+
+def _estimate_tokens_from_slice(active_slice: bytes, active_bytes: int, cp_offset: int) -> tuple[int, int]:
     pos = len(active_slice)
     for raw_line in reversed(active_slice.splitlines(keepends=True)):
         line_end = pos
@@ -137,6 +151,124 @@ def estimate_active_context(
             trailing_bytes = max(0, len(active_slice) - line_end)
             return total + int(trailing_bytes / BYTES_PER_TOKEN), cp_offset
     return BASE_OVERHEAD_TOKENS + int(active_bytes / BYTES_PER_TOKEN), cp_offset
+
+
+def estimate_active_context(
+    transcript_path: str | Path | None,
+    *,
+    prev_checkpoint_offset: int = 0,
+) -> tuple[int, int] | None:
+    """Return (telemetry_backed_active_tokens, last_checkpoint_byte_offset) from transcript.jsonl in O(1) tail I/O."""
+    sliced = _read_active_transcript_slice(transcript_path, prev_checkpoint_offset=prev_checkpoint_offset)
+    if sliced is None:
+        return None
+    return _estimate_tokens_from_slice(*sliced)
+
+
+def _detect_midrun_from_slice(
+    active_slice: bytes,
+    prompt: str = "",
+    *,
+    is_new_prompt: bool = False,
+) -> bool:
+    """Return True when an explicit user message arrived while swarm/background/tool work was still in flight."""
+    if not active_slice or AUTOMATED.search(prompt or ""):
+        return False
+    lines = active_slice.splitlines()
+    curr_user_idx: int | None = None
+    for idx in range(len(lines) - 1, -1, -1):
+        raw_line = lines[idx]
+        if b'"USER_INPUT"' not in raw_line and b'"PLANNER_RESPONSE"' not in raw_line:
+            continue
+        try:
+            rec = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rtype = rec.get("type")
+        if rtype == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
+            curr_user_idx = idx
+            break
+        if rtype == "PLANNER_RESPONSE" and not rec.get("subagent_id") and not rec.get("parent_conversation_id"):
+            break
+
+    if curr_user_idx is not None:
+        before_end = curr_user_idx
+    elif is_new_prompt:
+        before_end = len(lines)
+    else:
+        return False
+
+    prior_lines = lines[:before_end]
+    if not prior_lines:
+        return False
+
+    live_workers: set[bytes] = set()
+    for raw_line in prior_lines:
+        if b"status" not in raw_line:
+            continue
+        for m in _SWARM_EVENT_RE.finditer(raw_line):
+            op, wname = m.group(1), m.group(2)
+            if op == b"added":
+                live_workers.add(wname)
+            else:
+                live_workers.discard(wname)
+    if live_workers:
+        return True
+
+    prev_user_idx = 0
+    checked_last_planner = False
+    for idx in range(len(prior_lines) - 1, -1, -1):
+        raw_line = prior_lines[idx]
+        if not checked_last_planner and b'"PLANNER_RESPONSE"' in raw_line:
+            try:
+                rec = json.loads(raw_line)
+            except ValueError:
+                rec = None
+            if (
+                isinstance(rec, dict)
+                and rec.get("type") == "PLANNER_RESPONSE"
+                and not rec.get("subagent_id")
+                and not rec.get("parent_conversation_id")
+            ):
+                checked_last_planner = True
+                if rec.get("tool_calls"):
+                    return True
+        if b'"USER_INPUT"' in raw_line:
+            try:
+                urec = json.loads(raw_line)
+            except ValueError:
+                urec = None
+            if isinstance(urec, dict) and urec.get("type") == "USER_INPUT" and urec.get("source") == "USER_EXPLICIT":
+                prev_user_idx = idx
+                break
+
+    started_tasks: set[bytes] = set()
+    finished_tasks: set[bytes] = set()
+    for raw_line in prior_lines[prev_user_idx:]:
+        if b"background task" in raw_line:
+            for m in _BG_START_RE.finditer(raw_line):
+                started_tasks.add(m.group(1))
+        if b"finished" in raw_line or b"Killed task" in raw_line:
+            for m in _BG_DONE_RE.finditer(raw_line):
+                tid = m.group(1) or m.group(2)
+                if tid:
+                    finished_tasks.add(tid)
+    return bool(started_tasks - finished_tasks)
+
+
+def detect_midrun_user_turn(
+    transcript_path: str | Path | None,
+    prompt: str = "",
+    *,
+    prev_checkpoint_offset: int = 0,
+    is_new_prompt: bool = False,
+) -> bool:
+    sliced = _read_active_transcript_slice(transcript_path, prev_checkpoint_offset=prev_checkpoint_offset)
+    if sliced is None:
+        return False
+    return _detect_midrun_from_slice(sliced[0], prompt, is_new_prompt=is_new_prompt)
 
 
 def should_auto_compact(transcript_path: str | Path | None, limit_tokens: int = DEFAULT_COMPACT_WARN_TOKENS) -> bool:
@@ -596,17 +728,23 @@ def agy_hook(payload: dict) -> dict:
     sid = _session_id(payload)
     prompt = str(payload.get("lastUserInput", ""))
     prev_cp = 0
+    prev_prompt_sha = ""
     if sid:
         prev_rec = _load_state(_state_path(), time.time()).get(sid) or {}
         prev_cp = max(0, int(_safe_float(prev_rec.get("checkpoint_offset"), 0)))
-    est = estimate_active_context(
-        payload.get("transcriptPath") or payload.get("transcript_path"),
-        prev_checkpoint_offset=prev_cp,
-    )
+        prev_prompt_sha = str(prev_rec.get("last_prompt_sha") or "")
+    prompt_sha = hashlib.sha256(prompt.strip().encode("utf-8")).hexdigest()[:16] if prompt.strip() else ""
+    is_new_prompt = bool(prev_prompt_sha and prompt_sha and prompt_sha != prev_prompt_sha)
+    tpath = payload.get("transcriptPath") or payload.get("transcript_path")
+    sliced = _read_active_transcript_slice(tpath, prev_checkpoint_offset=prev_cp)
+    est = _estimate_tokens_from_slice(*sliced) if sliced is not None else None
+    midrun_notice = ""
+    if sliced is not None and _detect_midrun_from_slice(sliced[0], prompt, is_new_prompt=is_new_prompt):
+        midrun_notice = rds_profile.profile_str("midrun_user_notice", DEFAULT_MIDRUN_USER_NOTICE, allow_empty=True)
     cp_offset = est[1] if est is not None else None
     text = _turn_context_for_session(prompt, str(cwd or ""), read_root, sid, checkpoint_offset=cp_offset)
     agent_hint, user_md = _compact_watermark_notice(sid, est[0] if est is not None else 0, prompt)
-    combined = "\n\n".join(filter(None, (text, agent_hint)))
+    combined = "\n\n".join(filter(None, (midrun_notice, text, agent_hint)))
     if not combined and not user_md:
         return {}
     step: dict[str, object] = {"systemMessage": combined}
