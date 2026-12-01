@@ -298,3 +298,63 @@ def test_plain_style_note_default_and_profile_override(tmp_path, monkeypatch):
     monkeypatch.setenv("RDS_PROFILE", str(prof_empty))
     suppressed = sr.message(sr.route("改一下摘要", TRIG))
     assert "Custom plain style line." not in suppressed and sr.PLAIN_STYLE_NOTE not in suppressed
+
+
+def test_midrun_user_turn_detection_and_agy_hook(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_state.json"))
+    tfile = tmp_path / "transcript.jsonl"
+
+    def write_records(recs: list[dict]) -> None:
+        tfile.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+    # 1. Normal idle follow-up after a completed tool-free assistant reply -> no mid-run notice
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>hello</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 1200, "output_tokens": 80, "content": "Done."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>next question</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "next question") is False
+    idle_hook = sr.agy_hook({"conversationId": "conv-mid", "lastUserInput": "next question", "transcriptPath": str(tfile)})
+    assert "[Mid-Run User Message]" not in json.dumps(idle_hook, ensure_ascii=False)
+
+    # 2. Reactive wakeup from swarm/background task (SYSTEM_MESSAGE after PLANNER_RESPONSE, no new USER_INPUT) -> False
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2000, "tool_calls": [{"name": "swarm"}]},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2200, "tool_calls": [{"name": "swarm_wait"}]},
+        {"type": "SYSTEM_MESSAGE", "content": "[swarm] new board message #2"},
+    ])
+    sr.agy_hook({"conversationId": "conv-swarm", "lastUserInput": "/swarm go", "transcriptPath": str(tfile)})
+    wakeup_hook = sr.agy_hook({"conversationId": "conv-swarm", "lastUserInput": "/swarm go", "transcriptPath": str(tfile)})
+    assert "[Mid-Run User Message]" not in json.dumps(wakeup_hook, ensure_ascii=False)
+
+    # 3. Genuine user message injected while swarm worker is still alive -> True!
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2000, "tool_calls": [{"name": "swarm"}]},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2200, "tool_calls": [{"name": "swarm_wait"}]},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>check paper 2611.21596</USER_REQUEST>"},
+    ])
+    mid_swarm = sr.agy_hook({"conversationId": "conv-swarm", "lastUserInput": "check paper 2611.21596", "transcriptPath": str(tfile)})
+    assert "[Mid-Run User Message]" in json.dumps(mid_swarm, ensure_ascii=False)
+
+    # 4. Once all swarm workers are killed and turn ended cleanly, next user message -> False
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "GENERIC", "content": '{"status":"killed","name":"worker-a"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2500, "content": "All done."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>thanks</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "thanks") is False
+
+    # 5. User message injected while a background task from the preceding turn is still running -> True!
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>run check</USER_REQUEST>"},
+        {"type": "GENERIC", "content": "Tool is running as a background task with task id: conv-bg/task-77"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 1800, "content": "Running in background."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>wait also check X</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "wait also check X") is True
