@@ -1,4 +1,4 @@
-"""Quantified Publication Figure Taste & Anti-AI-Slop Auditor (0-100 composite score).
+"""Publication Figure Layout and Styling Check (0-100 composite score).
 
 Evaluates ANY figure (PNG/JPG + optional TeX/SVG/HTML/Python source) across 9
 computable visual design, typography, and human-editorial craft dimensions
@@ -8,7 +8,7 @@ calibrated against published Nature / ICLR / Mila / arXiv figures:
   2. math_typo_score      (15 pts) : Zero ASCII-math violations (no raw `R^2`, `z_hat`, `->`, `<=`)
   3. whitespace_score     (12 pts) : Ink density [0.08..0.36], breathing whitespace, margin balance
   4. color_harmony_score  (12 pts) : Pastel fill saturation cap (<= 0.28), hue restraint (<= 5)
-  5. editorial_craft_score(15 pts) : Anti-AI-slop craft (open #FFFFFF paper >= 65-75%, flat matte fills,
+  5. editorial_craft_score(15 pts) : Clean canvas and vector styling (open #FFFFFF paper >= 65-75%, flat matte fills,
                                      NO drop shadows, NO glossy gradients, NO SaaS gray dashboard cards,
                                      NO Tailwind neon-mint defaults)
   6. accessibility_score  ( 9 pts) : Local WCAG contrast & Deuteranopia + Grayscale separation
@@ -397,7 +397,7 @@ def audit_figure(
         color_score -= 1.5
     color_score = max(0.0, round(color_score, 2))
 
-    # 5. Human Editorial Craft & Anti-AI-Slop (15 pts)
+    # 5. Clean Canvas and Vector Styling (15 pts)
     # Real papers use flat matte pastel vector fills on open white paper (#FFFFFF >= 65-75%),
     # ZERO drop shadows, ZERO glossy gradients, ZERO SaaS gray cards, ZERO Tailwind defaults.
     editorial_score = 15.0
@@ -513,7 +513,7 @@ def audit_figure(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Quantified top-venue figure taste & anti-AI-slop auditor.")
+    p = argparse.ArgumentParser(description="Score publication figure layout, typography, and styling.")
     p.add_argument("images", nargs="+", help="PNG/JPG image path(s)")
     p.add_argument("--source", default=None, help="Optional TeX/SVG/HTML/Py source for text, math & craft AST audit")
     p.add_argument("--kind", choices=("auto", "diagram", "plot", "reference"), default="auto")

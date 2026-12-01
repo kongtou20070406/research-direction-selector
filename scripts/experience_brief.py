@@ -22,7 +22,10 @@ else:
 
 MAX_CHARS = 1200
 TITLE = "[Project Context Brief]"
-REMINDER = "Use this project context to build on prior evidence; if a better path calls for revising an earlier constraint, explain the tradeoff candidly."
+REMINDER = (
+    "Build on prior evidence and state tradeoffs candidly; "
+    "report tensor ops, files, and metrics plainly without coined names or hype."
+)
 KNOWLEDGE_SCRIPT = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/knowledge.py"
 TYPES = {"dead_end": "禁区", "primitive": "原语", "asset": "跨项目资产", "practice": "最佳实践"}
 MODES = {
@@ -216,7 +219,11 @@ def _fit(
 ) -> str:
     max_chars = rds_profile.profile_int("max_chars", MAX_CHARS)
     title = rds_profile.profile_str("title", TITLE)
-    reminder = rds_profile.profile_str("reminder", REMINDER, allow_empty=True)
+    reminder = rds_profile.profile_str(
+        "brief_reminder",
+        rds_profile.profile_str("reminder", REMINDER, allow_empty=True),
+        allow_empty=True,
+    )
     decisions_label = rds_profile.profile_str("decisions_label", "研究者的决定")
     conflict_lines = [ln for ln in sessions if "⚠ CONFLICT:" in ln]
     normal_sessions = [ln for ln in sessions if "⚠ CONFLICT:" not in ln]

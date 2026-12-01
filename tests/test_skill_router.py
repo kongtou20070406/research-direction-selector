@@ -279,3 +279,20 @@ def test_objection_subroute_fires_even_when_paper_write_is_in_cooldown(tmp_path,
     # Turn 2: paper-write is inside 12-turn cooldown, yet a reviewer objection prompt still surfaces rebuttal.md
     t2 = sr._turn_context_for_session("审稿人质疑我们不是真正的全局感受野怎么办", "", None, "sess-obj", now=120.0)
     assert "rebuttal.md#hypothetical-or-real-objection" in t2
+
+
+def test_plain_style_note_default_and_profile_override(tmp_path, monkeypatch):
+    assert sr.PLAIN_STYLE_NOTE.isascii()
+    assert len(sr.PLAIN_STYLE_NOTE.split()) <= 25
+    assert sr.message([]) == ""
+    default_msg = sr.message(sr.route("改一下摘要", TRIG))
+    assert default_msg.splitlines()[-1] == sr.PLAIN_STYLE_NOTE
+
+    prof = tmp_path / "profile.json"
+    prof.write_text(json.dumps({"plain_style_note": "Custom plain style line."}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof))
+    assert sr.message(sr.route("改一下摘要", TRIG)).splitlines()[-1] == "Custom plain style line."
+
+    prof.write_text(json.dumps({"plain_style_note": ""}, ensure_ascii=False), encoding="utf-8")
+    suppressed = sr.message(sr.route("改一下摘要", TRIG))
+    assert "Custom plain style line." not in suppressed and sr.PLAIN_STYLE_NOTE not in suppressed

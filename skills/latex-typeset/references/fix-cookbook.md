@@ -1,4 +1,4 @@
-# Surgical LaTeX Fix Cookbook
+# LaTeX Layout Fix Examples
 
 Copy-ready, clean fixes for the most common `layout_audit.py` findings.
 

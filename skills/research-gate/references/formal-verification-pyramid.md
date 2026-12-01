@@ -1,6 +1,6 @@
-# Four-Layer Formal Verification Pyramid
+# Verification Levels
 
-Use the cheapest formal tool that can kill a broken hypothesis *before* burning theorem-proving hours or GPU budget.
+Start with the fastest check that can falsify a broken assumption before spending Lean or GPU time.
 
 | Layer | Tooling | Runtime | What It Catches Best | When Required |
 |---|---|---|---|---|

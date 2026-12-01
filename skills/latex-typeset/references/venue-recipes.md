@@ -1,6 +1,6 @@
 # Venue Recipes & XeLaTeX CJK Checklist
 
-Quick reference for clean conference/preprint layout rules without desk-reject hacks.
+Quick reference for clean conference/preprint layout rules following standard style files.
 
 ## 1. Venue Page Limits & Column Geometry
 

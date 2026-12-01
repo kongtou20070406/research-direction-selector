@@ -53,6 +53,10 @@ BYTES_PER_TOKEN = 3.8
 DEFAULT_COMPACT_WARN_TOKENS = 400000
 COMPACT_RENOTIFY_DELTA_TOKENS = 120000
 PARALLEL_TAB_WINDOW_SECS = 900.0
+PLAIN_STYLE_NOTE = (
+    "Style: state tensor ops, files, and numbers directly; "
+    "skip coined names, parenthetical formula titles, flattery, and hype."
+)
 _TAIL_SCAN_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_RE = re.compile(rb'"type"\s*:\s*"CHECKPOINT"')
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
@@ -214,8 +218,11 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
         files = sep.join(file_list)
         copy_note = " (read-only copy; edit source in rds-v7/skills/ and run sync_skills.py)" if read_root else ""
         lines.append(f"- {m['skill']} — {verb}{files}.{copy_note} {m['then'] or ''}{hit_prefix}{hit_sep.join(m['hits'])}{hit_suffix}".rstrip())
+    style_note = rds_profile.profile_str("plain_style_note", PLAIN_STYLE_NOTE, allow_empty=True)
     if footer:
         lines.append(footer)
+    if style_note:
+        lines.append(style_note)
     return "\n".join(lines)
 
 

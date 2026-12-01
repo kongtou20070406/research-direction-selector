@@ -5,47 +5,47 @@ description: Draft, revise, frame, review, or finalize top-venue ML/AI papers (I
 
 # Manuscript writing
 
-The lead agent writes and translates all manuscript prose. Use the lead model as the default writer. Keep pre-code checklists out of drafting.
+The lead model writes and translates all manuscript prose. Keep pre-code checklists out of drafting.
 
-**Draft vs. Freeze (Anti-Amnesia).** Do not let style or formatting rules stall early drafting: during everyday compilation, record known gaps with `% gate-sorry: <check> — <reason>` or `TBD` so the PDF still delivers while every deferred item stays counted and listed. Before submission or `--freeze`, run with `--no-sorry` and `--require-headline-bindings` so every deferred debt turns back into a hard check and nothing is forgotten.
+**Drafting vs. submission freeze.** Do not let formatting checks stall early drafting: during everyday compilation, mark known gaps with `% gate-sorry: <check> — <reason>` or `TBD` so the PDF still builds while every deferred item stays counted and listed. Before submission or `--freeze`, run with `--no-sorry` and `--require-headline-bindings` so every deferred marker is checked and resolved.
 
 **Before writing anything, read** (long files in slices of at most 200 lines):
 1. Read [top-venue-writing-rules.md](references/top-venue-writing-rules.md) in full.
-2. For an abstract, introduction or theorem narrative, read [exemplars/index.md](references/exemplars/index.md), then one matching card and its original passage.
-3. **Pre-Draft 3-Question Positioning Gate (hard gate before drafting Abstract/Intro/Method):** Run a read-only `independent-reviewer` (Domain Skeptic + Devil's Advocate) check against the locked Fact Ledger and eval code, answering three questions (if evidence is missing, narrow the claim instead of spinning):
+2. For an abstract, introduction, or theorem narrative, read [exemplars/index.md](references/exemplars/index.md), then one matching card and its original passage.
+3. **Positioning check before drafting Abstract, Introduction, or Method:** Run a read-only `independent-reviewer` check against the fact ledger and evaluation code to answer three questions (where evidence is missing, narrow the claim instead of overstating):
    - *Equal-budget ablation*: If shared components are split at matched capacity and compute, what joint capability is actually lost? (No evidence → do not claim "unification".)
    - *Premise-to-code binding*: Which exact update line in code and independent measurement supports each theorem hypothesis, and does any lower bound cover the actual baseline algorithm in code?
    - *Comparability & wall-clock symmetry*: After adding same-supervision amortized baselines, end-to-end wall-clock latency (`ms`), and real-environment zero-action / trivial baselines, which headline claim still holds?
-4. After writing, run the clarity check and `paper_gate.py`. Passing `paper_gate.py` means deliverable build/format parity, **not** scientific positioning or empirical validity.
+4. After writing, run the clarity check and `paper_gate.py`. Passing `paper_gate.py` means build and formatting consistency, **not** scientific positioning or empirical validity.
 
 ## Draft
 
-- Write independent `latex/sections_en/00..08.tex` and `latex/sections_zh/00..08.tex` modules. Include them from `latex/main_en.tex` and `latex/main_zh.tex`. **Single-source multi-wrapper rule**: never clone `sections_*` into separate `arxiv_en/` or `arxiv_zh/` folders; put all target wrappers (`main_arxiv_en.tex`, `main_arxiv_zh.tex`, venue wrappers) and their `paper_gate*.json` configs inside `latex/` so every PDF builds from identical source bytes. Use `--markdown` when assembling a legacy Markdown draft.
-- Default layout during research is clean single-column arXiv preprint (`"venue": "arxiv"` in `paper_gate.json`). When switching to a target conference/journal wrapper (`main_<venue>.tex` + `"venue"` / `"page_limit"`), run `paper_gate.py --compile --layout-check --render-pages` to check page limits, overfull boxes and margins automatically and visually inspect the rendered PNG pages with the Main Model.
+- Write independent `latex/sections_en/00..08.tex` and `latex/sections_zh/00..08.tex` modules. Include them from `latex/main_en.tex` and `latex/main_zh.tex`. Keep one shared `sections_*` source tree: never clone `sections_*` into separate `arxiv_en/` or `arxiv_zh/` folders; put all target wrappers (`main_arxiv_en.tex`, `main_arxiv_zh.tex`, venue wrappers) and their `paper_gate*.json` configs inside `latex/` so every PDF builds from identical source bytes. Use `--markdown` when assembling a legacy Markdown draft.
+- Default layout during research is single-column arXiv preprint (`"venue": "arxiv"` in `paper_gate.json`). When switching to a target conference/journal wrapper (`main_<venue>.tex` + `"venue"` / `"page_limit"`), run `paper_gate.py --compile --layout-check --render-pages` to check page limits, overfull boxes, and margins automatically and visually inspect the rendered PNG pages with the lead model.
 - Generate `\input{tables/auto_*.tex}` directly from experiment `RESULTS.json` via `verify_manuscript_formal.py --results-to-tex` instead of hand-copying numbers.
 - Use Abstract → Introduction → Setup → Method → [Optional Theoretical Justification] → Experiments → Related Work → Discussion & Limitations → Appendix. Swap Method and Theory only for pure theory; omit Theory and extra table slots cleanly when empirical evidence carries the paper instead of padding weak claims into a fixed template.
-- Open the abstract and introduction with a concrete problem, why it matters and where current methods fail. Name the method and its capability by abstract sentence 3.
-- State only supported claims. Cut lab tags, repo paths, workflow slogans, coined shorthand, proxy-metric padding and speculative side claims. Keep protocols, speedups and unit tests out of the headline.
-- Describe completed results and protocols in the present or past tense, keep plans, reruns, internal stages and submission schedules out of the prose, and mark pending numbers as TBD in tables. Sentence clarity in submission mode and the paper gate both flag internal workflow wording.
-- Match prose and figures to code. Give each metric its direction (↑/↓), denominator, seed count and precision. Separate three-seed main tables from single-seed appendix tables. Use plain type for numbers, hyperparameters and model names.
+- Open the abstract and introduction with a concrete problem, why it matters, and where current methods fail. Name the method and its capability by abstract sentence 3.
+- State only supported claims. Cut lab tags, repo paths, workflow slogans, coined shorthand, proxy-metric padding, and speculative side claims. Keep protocols, speedups, and unit tests out of the headline.
+- Describe completed results and protocols in the present or past tense, keep plans, reruns, internal stages, and submission schedules out of the prose, and mark pending numbers as TBD in tables. Sentence clarity in submission mode and the paper gate both flag internal workflow wording.
+- Match prose and figures to code. Give each metric its direction (↑/↓), denominator, seed count, and precision. Separate three-seed main tables from single-seed appendix tables. Use plain type for numbers, hyperparameters, and model names.
 - Write one idea per sentence and connect sentences through cause and consequence. Sentence-length numbers are p90 diagnostics reported by `check_sentence_clarity.py`, not drafting targets: it flags English sentences above 25 words (maximum 35) or Chinese sentences above 42 Han characters (maximum 60), and comma-plus-semicolon counts above EN 3 / ZH 2 (hard EN 4 / ZH 3). Fix a flagged sentence by untangling its logic, not by chopping it into fragments. Avoid ≥3 的 and nested 在…中通过…以… chains.
-- Give each main-text theorem 1–2 intuition sentences, a statement with ≤5 active symbols and a proof sketch of ≤5 steps. Move algebra, auxiliary constants and edge cases to the appendix.
+- Write only the numbered equations Method actually needs—1–2 clear equations are better than 4 (`theory_gate` caps Method at 4 as an upper ceiling, never a target quota to fill), and do not attach coined parenthetical titles to equations. Give each main-text theorem 1–2 intuition sentences, a statement with ≤5 active symbols, and a proof sketch of ≤5 steps. Move algebra, auxiliary constants, and edge cases to the appendix.
 
-### De-AI hard rules
+### Prose and translation habits
 
-1. Keep the Abstract free of internal module checklists. Name the method and its capability there. Introduce individual modules in Method.
+1. Keep the Abstract free of internal module lists. Name the method and its capability there, and introduce individual modules in Method.
 2. Connect sentences through cause and consequence. Read paragraphs aloud and revise runs of similarly short sentences with parallel openings.
 3. Draft Chinese independently from the claims and evidence. Explain the argument aloud in natural Chinese before writing, then check EN/ZH claim parity. Cut calques such as `记分反事实查询`, `对称排版`, `零点归零门控`, and `学得X`.
 
-**Narrative Planning Rule.** Before drafting, map the problem, evidence of the bottleneck, proposed mechanism and supported result. Give each paragraph a job in that sequence and identify the evidence supporting its claim.
+**Paragraph planning.** Before drafting, map the problem, evidence of the bottleneck, proposed mechanism, and supported result. Give each paragraph a clear role in that sequence and identify the evidence supporting its claim.
 
-**Pre-Compile De-AI Pass.** Run `check_sentence_clarity.py --submission-mode --strict-deai --draft-dir <paper-dir>` on both languages and review the flagged passages in context before compiling. See the [six mechanical checks](references/top-venue-writing-rules.md#bilingual-mechanical-checklist).
+**Clarity check before compiling.** Run `check_sentence_clarity.py --submission-mode --strict-deai --draft-dir <paper-dir>` on both languages and review the flagged passages in context before compiling. See the [bilingual mechanical checklist](references/top-venue-writing-rules.md#bilingual-mechanical-checklist).
 
-**Anti-Autoresearch Style DNA & Content-Lock Rewrite.** Before drafting or rewriting any Abstract, Introduction, Theory narrative, or Conclusion, read [style-dna-anti-autoresearch.md](references/style-dna-anti-autoresearch.md) for advisory word/decimal budgets, Information Layering, and the Two-Stage Content-Lock Protocol (`FACT_LEDGER.md` → clean-room fresh rewrite → ledger back-check). Style DNA improves readability only; scientific positioning is governed by the Pre-Draft 3-Question Positioning Gate above.
+**Readability and fact-checked rewriting.** Before drafting or rewriting any Abstract, Introduction, Theory narrative, or Conclusion, read [style-dna-anti-autoresearch.md](references/style-dna-anti-autoresearch.md) for advisory word/decimal budgets, section-by-section detail placement, and rewriting from a locked fact list (`FACT_LEDGER.md` → fresh draft → ledger check). Readability edits do not substitute for the positioning check above.
 
-### Lead–GPT Complementarity & Clean-Room Voice Charter
+### Division of work between lead writer and workers
 
-The Lead owns the thesis, framing, core manuscript voice, and final visual PNG sign-off. Anchor that voice to a relevant card in [exemplars/](references/exemplars/index.md) and its original passage. Offload mechanical TeX/BibTeX/table/ref/acronym fixes, layout/page-limit loops, and EN↔ZH numeric/label parity checks to workers via `scripts/dispatch_gpt.py --skill latex-typeset` (automatically enforcing `--verify-prose`), alongside counterexamples, Lean↔LaTeX checks, and read-only evaluations. The Lead drafts from manuscript evidence and `lead_action_brief.md`. Keep raw worker commentary outside the Lead's writing context. Apply scope caveats to §7 Limitations and state the supported claims directly in the Abstract, Introduction and Method.
+The lead model writes the argument, framing, and manuscript prose, and inspects final rendered PNG pages. Ground prose style in a matching card in [exemplars/](references/exemplars/index.md) and its original passage. Offload mechanical TeX/BibTeX/table/ref/acronym fixes, layout/page-limit passes, and EN↔ZH numeric/label parity checks to workers via `scripts/dispatch_gpt.py --skill latex-typeset` (automatically enforcing `--verify-prose`), alongside counterexamples, Lean↔LaTeX checks, and read-only evaluations. The lead model drafts from manuscript evidence and `lead_action_brief.md`. Keep raw worker commentary outside the writing context. Put scope caveats in §7 Limitations and state supported claims directly in the Abstract, Introduction, and Method.
 
 ## Assemble and freeze
 

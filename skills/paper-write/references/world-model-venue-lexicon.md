@@ -1,4 +1,4 @@
-# World-Model Top-Venue Vocabulary & Writing Reference
+# World-Model Terminology Reference
 
 Before writing any paper section, check 2–3 accepted papers in your exact target venue and sub-field (*DreamerV3* Nature 2025, *TD-MPC2* ICLR Spotlight, *DINO-WM* ICLR 2025, *LeWorldModel* 2026, *Counterfactual World Models* 2026, *ReDU-IR* ICLR 2027 3/3/3).
 
@@ -20,20 +20,20 @@ Use the community's own clean words. Do not invent private jargon.
 | MPC / CEM action search | *action sequence optimization* / *closed-loop planning* | 动作序列优化 / 闭环规划 | 下游规划决策测试 |
 | `T` update steps | *inference iterations* / *recurrent depth* | 推理迭代轮数 | 思考时间步 |
 
-## 2. Accepted Venue Rhythm (Easy 10-Minute Read)
+## 2. Concise Structure
 
-1. **Four-beat abstract**: Problem (2 short sentences) -> Why prior methods break (1–2 sentences) -> Our simple fix (2 short sentences) -> Headline proof + honest limit (2–3 sentences).
+1. **Abstract sequence**: Problem (1–2 sentences) -> Why prior methods break (1–2 sentences) -> Proposed method (1–2 sentences) -> Main empirical result and scope (2 sentences).
 2. **Simple, modest claims (*ReDU-IR* lesson)**: Claim only what Table 1 and Table 2 show right on the first page. Put small component gains and mechanism probes in later ablation tables.
 3. **One idea per sentence**: Active voice, subject first, `<= 22` EN words or `<= 28` ZH chars on average.
 
-## 3. Authentic Top-Venue Framing & Phrase Bank (From Primary arXiv Sources)
+## 3. Common Phrasing in Published Papers
 
 Verified directly against primary text of *LeWorldModel* (`arXiv:2603.19312`), *LoopWM* (`arXiv:2606.18208`), *Huginn* (`arXiv:2502.05171`), and *Counterfactual World Models* (`external/counterfactual-WM`):
 
-1. **Cohesive Theory-Method Voice (Zero Self-Undermining Meta-Talk)**: Never introduce a named method (`RecurrentWM`) and then apologize that its components are "merely replaceable realizations to test theory". State cleanly what theoretical bottleneck prevents prior world models from succeeding, derive the geometric conditions, and present `RecurrentWM` as the unified architecture realizing them.
+1. **Direct method description (avoid self-undermining meta-commentary)**: Do not introduce a method (`RecurrentWM`) and then apologize that its components are "merely replaceable realizations to test theory". State what bottleneck limits prior world models, give the conditions needed to address it, and show how `RecurrentWM` implements them.
 2. **Authentic Motivation & Problem Phrasing**:
    - *How world models act*: *"World models learn to predict how an environment evolves in accordance with actions..."* (`LoopWM`); *"infer hidden environment dynamics from sparse observations and optimize action sequences online"*
    - *Why prior methods fail*: *"highly prone to collapse"* / *"degrade rapidly over extended horizons across rollout steps"* (`LeWM` / `LoopWM`); *"one-step teacher forcing loses parameter gradients across missing frames"*
    - *Recurrent computation*: *"iterative refinement mechanism"*, *"unrolling to arbitrary depth at test time"*, *"reusing parameters across depth"*, *"scaling test-time compute"* (`LoopWM` / `Huginn`)
    - *Planning*: *"plan via online optimization"*, *"amortized / search-free trajectory planning"*, *"dimension scaling cost of sampling search"*
-3. **Banned Telegraphic Chinese Abbreviations (Never Clip Words to Beat 42-Char Limit)**: Never invent compressed pseudo-terms in Chinese manuscripts (`抑漂`, `单步教学`, `保住`, `算残差`, `长程不崩`, `越算越深`, `越算越准且长程不崩`, `打破采样维度代价`, `解出物理与动作`, `打通这两件事`, `算崩`). Always write full standard terms (*单步教师强制*, *零空间漂移抑制*, *测试期迭代推理*, *长程展开稳定性*, *采样搜索的维数代价*, *隐藏物理反演*, *闭环动作规划*) in naturally split short sentences.
+3. **Avoid clipped Chinese shorthand**: Never invent compressed pseudo-terms in Chinese manuscripts (`抑漂`, `单步教学`, `保住`, `算残差`, `长程不崩`, `越算越深`, `越算越准且长程不崩`, `打破采样维度代价`, `解出物理与动作`, `打通这两件事`, `算崩`). Always write full standard terms (*单步教师强制*, *零空间漂移抑制*, *测试期迭代推理*, *长程展开稳定性*, *采样搜索的维数代价*, *隐藏物理反演*, *闭环动作规划*) in naturally split short sentences.

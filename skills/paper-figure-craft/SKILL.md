@@ -5,14 +5,14 @@ description: Design, render, and quantitatively audit publication-grade scientif
 
 # Publication figures
 
-- **Art Director vs. Graphics Worker**: The lead (main) model acts as Art Director—owning visual narrative, panel hierarchy, palette, exact symbols, and **final visual PNG sign-off** (stepping in directly for bespoke Fig. 1 design whenever needed). Offload Matplotlib/TikZ/SVG coding, `RESULTS.json` binding, and coordinate/overlap iteration to a graphics worker via `scripts/dispatch_gpt.py --skill paper-figure-craft --verify-cmd "python skills/paper-figure-craft/scripts/audit_figure_taste.py ..."` so the worker passes the taste gate before returning rendered PNGs.
+- **Layout ownership and script delegation**: The lead model sets the figure layout, panel order, palette, exact symbols, and **final visual PNG review** (and drafts bespoke Fig. 1 layouts directly when needed). Delegate Matplotlib/TikZ/SVG coding, `RESULTS.json` binding, and coordinate/spacing adjustments to a worker via `scripts/dispatch_gpt.py --skill paper-figure-craft --verify-cmd "python skills/paper-figure-craft/scripts/audit_figure_taste.py ..."` so the script passes `audit_figure_taste.py` before returning rendered PNGs.
 - Render architecture diagrams with `scripts/render_tikz.py` (`sourcesanspro`, `newtxmath`). Export SVG and 360 DPI PNG. Use `#000000` structural ink and ≤2 accents.
 - Give Fig. 1 one focal point visible in three seconds. Highlight the core feedback loop with one `#D55E00` arrow. Use ≤12 labels, ≤1 short equation and a `same weights` callout for shared predictors.
 
-## Multi-panel anti-clutter
+## Multi-panel layout
 
 - Give each panel one job. Use clean, equal-sized blocks in the overview. Move nested sub-blocks and equations to the corresponding zoomed panels.
-- Enlarge core primitives until readable at final print size. Remove micro-text, bottom formula lines, domain superscripts and qualifiers such as `\in C^{m\times g}` and `(zero-DC)`.
+- Enlarge core primitives until readable at final print size. Remove micro-text, bottom equation lines, domain superscripts and qualifiers such as `\in C^{m\times g}` and `(zero-DC)`.
 - Delete redundant gray wire labels (`input injection`, `output scaling`, `parallel from f`) and repetitive step or shape tags (`(k=1)`, `C/2 pairs`, vertical `Conv 1x1`).
 - Match symbols one-to-one across figure, caption and main text. Check whether each depicted operator is `\phi_{1,1}` or `\phi_{\beta,\gamma}` and use its exact form in all three places.
 
