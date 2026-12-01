@@ -353,14 +353,35 @@ def test_midrun_user_turn_detection_and_agy_hook(tmp_path, monkeypatch):
     # 5. User message injected while a background task from the preceding turn is still running -> True!
     write_records([
         {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>run check</USER_REQUEST>"},
-        {"type": "GENERIC", "content": "Tool is running as a background task with task id: conv-bg/task-77"},
+        {"type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv-bg/task-77"},
         {"type": "PLANNER_RESPONSE", "input_tokens": 1800, "content": "Running in background."},
         {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>wait also check X</USER_REQUEST>"},
     ])
     assert sr.detect_midrun_user_turn(tfile, "wait also check X") is True
+
+    # Once task-77 logs completion (even followed by a read_file excerpt quoting an older background task), next turn -> False
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>run check</USER_REQUEST>"},
+        {"type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv-bg/task-77"},
+        {"type": "SYSTEM_MESSAGE", "content": 'Task id "conv-bg/task-77" finished with result:\nCommand exited with code 0.'},
+        {"type": "GENERIC", "status": "DONE", "content": "Partial read (lines 1-20):\nTool is running as a background task with task id: old/task-9"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2100, "content": "All finished."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>next turn</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "next turn") is False
 
     # 6. Host background-task / swarm [Message] timestamp=... payload in lastUserInput is treated as AUTOMATED -> False
     msg_wakeup = "[Message] timestamp=2026-12-01T02:11:28Z sender=conv-bg/task-77 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running"
     auto_hook = sr.agy_hook({"conversationId": "conv-bg", "lastUserInput": msg_wakeup, "transcriptPath": str(tfile)})
     assert "[Mid-Run User Message]" not in json.dumps(auto_hook, ensure_ascii=False)
     assert sr.route(msg_wakeup, TRIG) == []
+
+
+def test_handoff_and_whitebox_subroute_fires_inside_research_gate_cooldown(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_state.json"))
+    t1 = sr._turn_context_for_session("设计实验跑一轮消融基线", "", None, "sess-ho", now=100.0)
+    assert "research-gate" in t1
+    # Even while research-gate is in its 12-turn cooldown, asking for full white-box walkthrough + handoff prompt fires!
+    prompt = "你现在完全是在微调一个对我不透明的黑箱 我需要你把整个方法 从模型架构和训练架构以及推理架构完整的给我展示（借助图和文字） 然后给我一个handoff提示词"
+    t2 = sr._turn_context_for_session(prompt, "", None, "sess-ho", now=120.0)
+    assert "handoff-archive.md#session-handoff-and-white-box-walkthrough" in t2
