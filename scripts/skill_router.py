@@ -308,7 +308,10 @@ def _hits(patterns: list[str], text: str) -> list[str]:
     return hits
 
 
-AUTOMATED = re.compile(r"<task-notification>|SYSTEM NOTIFICATION|<side-sessions-event>|<ci-monitor-event>")
+AUTOMATED = re.compile(
+    r"<task-notification>|SYSTEM NOTIFICATION|<side-sessions-event>|<ci-monitor-event>|"
+    r"\[Message\]\s+timestamp=|\[board\]\s+the latest message|^Error:\s+model output error:"
+)
 
 
 def route(prompt: str, triggers: dict[str, dict], cwd: str = "") -> list[dict]:
