@@ -80,10 +80,15 @@ DIRECT_CUES = {
             r"\b(?:Each subsection first identifies.*then explains|In this section we first.*then explain)\b",
             re.I,
         ),
+        "audit_scar": re.compile(
+            r"\b(?:locally\s+archived|archived\s+(?:endpoints?|runs?)|internal\s+audit|audit\s+verdict)\b",
+            re.I,
+        ),
     },
     "zh": {
         "harness_split": re.compile(r"不同训练脚本|两套训练脚本|混用.*脚本"),
         "meta_outline": re.compile(r"本小节首先指出.*随后说明"),
+        "audit_scar": re.compile(r"本地留档|留档(?:端点|实验|运行)|内部审计|审计裁决"),
     },
 }
 FUTURE_PLAN = {

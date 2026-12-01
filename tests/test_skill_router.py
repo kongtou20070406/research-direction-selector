@@ -385,3 +385,30 @@ def test_handoff_and_whitebox_subroute_fires_inside_research_gate_cooldown(tmp_p
     prompt = "你现在完全是在微调一个对我不透明的黑箱 我需要你把整个方法 从模型架构和训练架构以及推理架构完整的给我展示（借助图和文字） 然后给我一个handoff提示词"
     t2 = sr._turn_context_for_session(prompt, "", None, "sess-ho", now=120.0)
     assert "handoff-archive.md#session-handoff-and-white-box-walkthrough" in t2
+
+
+def test_revise_subroute_fires_on_populated_draft_state_and_spoken_cues(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_state.json"))
+
+    # 1. Empty / skeleton workspace (0 -> 1 drafting): plain writing prompt does NOT attach 1->N revision tag
+    empty_ws = tmp_path / "proj_new"
+    (empty_ws / "latex" / "sections_en").mkdir(parents=True)
+    (empty_ws / "latex" / "sections_en" / "00_abstract.tex").write_text("TBD\n", encoding="utf-8")
+    assert sr.detect_populated_manuscript(str(empty_ws)) is False
+    t_new = sr._turn_context_for_session("写一下论文引言第一段", str(empty_ws), None, "sess-new", now=100.0)
+    assert "paper-write" in t_new and "revision-and-descarring.md" not in t_new
+
+    # 2. Populated manuscript workspace (1 -> N revision): ordinary edit prompt auto-attaches populated draft 1->N rule
+    pop_ws = tmp_path / "proj_pop"
+    sec_en = pop_ws / "latex" / "sections_en"
+    sec_en.mkdir(parents=True)
+    for idx in range(4):
+        (sec_en / f"0{idx}_sec.tex").write_text(("This section states concrete measured claims. " * 25) + "\n", encoding="utf-8")
+    assert sr.detect_populated_manuscript(str(pop_ws)) is True
+    t_pop = sr._turn_context_for_session("把新实验补进论文正文", str(pop_ws), None, "sess-pop", now=100.0)
+    assert "populated draft 1->N" in t_pop and "revision-and-descarring.md" in t_pop
+
+    # 3. Inside paper-write's 12-turn cooldown, explicit polish / de-scar / --no-sorry cues still fire after 3 turns
+    for step, txt in ((1, "ok"), (2, "ok"), (3, "帮我通读顺一下看看有没有补丁感，准备切 --no-sorry 挂 arXiv")):
+        out = sr._turn_context_for_session(txt, str(empty_ws), None, "sess-new", now=100.0 + step * 10)
+    assert "revise & de-scar" in out and "revision-and-descarring.md" in out
