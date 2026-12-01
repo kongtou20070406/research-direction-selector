@@ -76,6 +76,12 @@ _OBJECTION_RE = re.compile(
     r"reviewer.{0,14}(?:say|argue|object|question)|\bR\d-C\d\b",
     re.I,
 )
+_HANDOFF_WHITEBOX_RE = re.compile(
+    r"\bhandoff\b|交接提示词|接力提示词|对我不透明|黑箱|"
+    r"(?:模型架构|模型结构).{0,24}(?:训练架构|训练流程|推理架构|推理流程)|"
+    r"完整.{0,10}展示.{0,16}(?:方法|架构|流程)",
+    re.I,
+)
 
 
 def _is_nonneg_int(val: object) -> bool:
@@ -206,7 +212,7 @@ def _detect_midrun_from_slice(
 
     live_workers: set[bytes] = set()
     for raw_line in prior_lines:
-        if b"status" not in raw_line:
+        if len(raw_line) > 4096 or b"status" not in raw_line or b"Showing lines " in raw_line or b"Partial read (" in raw_line:
             continue
         for m in _SWARM_EVENT_RE.finditer(raw_line):
             op, wname = m.group(1), m.group(2)
@@ -244,17 +250,29 @@ def _detect_midrun_from_slice(
                 prev_user_idx = idx
                 break
 
-    started_tasks: set[bytes] = set()
-    finished_tasks: set[bytes] = set()
+    started_tasks: set[str] = set()
+    finished_tasks: set[str] = set()
     for raw_line in prior_lines[prev_user_idx:]:
-        if b"background task" in raw_line:
-            for m in _BG_START_RE.finditer(raw_line):
-                started_tasks.add(m.group(1))
+        if b"background task" in raw_line and b'"RUNNING"' in raw_line:
+            try:
+                grec = json.loads(raw_line)
+            except ValueError:
+                grec = None
+            if isinstance(grec, dict) and grec.get("type") == "GENERIC" and grec.get("status") == "RUNNING":
+                gcontent = str(grec.get("content") or "")
+                for sm in re.finditer(r'Tool is running as a background task with task id:\s*([^\s"]+)', gcontent):
+                    started_tasks.add(sm.group(1))
         if b"finished" in raw_line or b"Killed task" in raw_line:
-            for m in _BG_DONE_RE.finditer(raw_line):
-                tid = m.group(1) or m.group(2)
-                if tid:
-                    finished_tasks.add(tid)
+            try:
+                drec = json.loads(raw_line)
+            except ValueError:
+                drec = None
+            if isinstance(drec, dict) and drec.get("type") in ("SYSTEM_MESSAGE", "GENERIC"):
+                dcontent = str(drec.get("content") or "")
+                for dm in re.finditer(r'(?:Task id "?([^"\s]+)"? finished|Killed task\s+([^\s"]+))', dcontent):
+                    tid = dm.group(1) or dm.group(2)
+                    if tid:
+                        finished_tasks.add(tid)
     return bool(started_tasks - finished_tasks)
 
 
@@ -619,6 +637,12 @@ def _turn_context_for_session(
             reb_path = str(pw_base / "references" / "rebuttal.md").replace("\\", "/")
             obj_line = f"- paper-write (objection) — {reb_path}#hypothetical-or-real-objection (list full table column incl. higher-scoring baselines, test the assumed yardstick, narrow/delete overclaims before adding text, and run a blind read-only reviewer check)."
             skill_text = f"{skill_text}\n{obj_line}".strip() if skill_text else obj_line
+        if _HANDOFF_WHITEBOX_RE.search(prompt or "") and (turn - int(skill_turns.get("research-gate:handoff", -100))) >= 3:
+            skill_turns["research-gate:handoff"] = turn
+            rg_base = (read_root / "research-gate") if read_root else (SOURCE_ROOT / "research-gate")
+            ho_path = str(rg_base / "references" / "handoff-archive.md").replace("\\", "/")
+            ho_line = f"- research-gate (white-box & handoff) — {ho_path}#session-handoff-and-white-box-walkthrough (present full Model + Training + Inference Mermaid diagram with tensor shapes/grad boundaries + plain walkthrough instead of incremental diffs alone, and emit a self-contained 5-part copy-paste handoff prompt)."
+            skill_text = f"{skill_text}\n{ho_line}".strip() if skill_text else ho_line
 
         brief_text = ""
         if full_brief:

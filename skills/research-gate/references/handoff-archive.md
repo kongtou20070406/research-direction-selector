@@ -1,8 +1,25 @@
 # Handoff and archive
 
-Use this when work changes hands (another agent, machine or collaborator), when a stage ends, and before a long pause. The design follows math-research-solve's planned export: declare the handoff in a plan, freeze the plan with byte hashes, pack exactly that plan, and let the recipient verify the bundle. [handoff.py](../scripts/handoff.py) does all four steps with zero LLM tokens, so a receiving agent reads one compact plan instead of re-deriving the project.
+Two distinct workflows live here: **(1) Session handoff & white-box walkthrough** (continuing work in a fresh conversation window and keeping the full method transparent to the researcher) and **(2) Verifiable archive bundles** (`handoff.py` byte-hashed ZIP packages when moving artifacts across machines, collaborators, or stage milestones).
 
-## Rules
+## Session handoff and white-box walkthrough
+
+Incremental patch reports ("swapped module X, tuned term Y") quickly turn an evolving codebase into an opaque black box. Whenever you change model/training/inference structure, accumulate `>=2` iterative code tweaks before launching a run, or are asked to explain the current method or generate a `handoff` prompt:
+
+1. **Show the complete system (diagram + plain prose, never diffs alone)**: Pair a clean Mermaid `flowchart` (marking exact input/output tensor shapes, shared weights, and frozen/`stopgrad` boundaries) with plain `file:line`-linked prose across all three stages:
+   - **Model architecture**: input tensors and shapes, exact forward operations step by step, parameter count, and output tensors.
+   - **Training architecture**: sampled trajectory/window format, rollout depth, which steps carry gradients vs. `detach`, and every active loss term with its weight.
+   - **Inference architecture**: test-time visible observations, latent/state initialization, iteration update and stopping rule, prediction/planning readout, and every difference from training.
+2. **Emit a copy-pasteable Session Handoff Prompt** (do **not** run `handoff.py` ZIP packing when the researcher only asks for a fresh-window handoff prompt): Output one self-contained fenced `markdown` block written in plain technical-documentation prose (zero buzzwords or chatty filler) covering five items:
+   - **Goal & current baseline**: problem statement, evaluation split/denominator, primary metric (`↑`/`↓`), and best verified numbers vs. baselines.
+   - **Current full method (Model / Training / Inference)**: current end-to-end formulation and exact source `file:line` locations (state how the code works *now*, not chronological patch history).
+   - **Ruled-out dead ends & hard constraints**: tested ideas that failed (with numbers) and active project constraints not to violate.
+   - **In-flight jobs & artifacts**: any running local/cloud jobs, task names, log paths, and latest result JSON/checkpoint paths.
+   - **Next concrete action**: the single highest-priority step to execute or discuss first in the new session.
+
+## Archive bundle rules (`handoff.py`)
+
+Use [handoff.py](../scripts/handoff.py) when archiving a completed stage or transferring files across machines/collaborators: declare the handoff in a plan, freeze the plan with byte hashes, pack exactly that plan, and let the recipient verify the bundle with zero LLM tokens.
 
 1. **The plan is the index; the bytes are the evidence.** A summary, chat log or status note is never evidence. Every claim names the files that support it, and those files are in the plan with their hashes.
 2. **Complete or partial, never implied.** A partial handoff states `partial_reason`. A complete handoff leaves no job running.
