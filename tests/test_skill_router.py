@@ -288,11 +288,13 @@ def test_plain_style_note_default_and_profile_override(tmp_path, monkeypatch):
     default_msg = sr.message(sr.route("改一下摘要", TRIG))
     assert default_msg.splitlines()[-1] == sr.PLAIN_STYLE_NOTE
 
-    prof = tmp_path / "profile.json"
-    prof.write_text(json.dumps({"plain_style_note": "Custom plain style line."}, ensure_ascii=False), encoding="utf-8")
-    monkeypatch.setenv("RDS_PROFILE", str(prof))
+    prof_custom = tmp_path / "profile_custom.json"
+    prof_custom.write_text(json.dumps({"plain_style_note": "Custom plain style line."}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof_custom))
     assert sr.message(sr.route("改一下摘要", TRIG)).splitlines()[-1] == "Custom plain style line."
 
-    prof.write_text(json.dumps({"plain_style_note": ""}, ensure_ascii=False), encoding="utf-8")
+    prof_empty = tmp_path / "profile_empty.json"
+    prof_empty.write_text(json.dumps({"plain_style_note": ""}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof_empty))
     suppressed = sr.message(sr.route("改一下摘要", TRIG))
     assert "Custom plain style line." not in suppressed and sr.PLAIN_STYLE_NOTE not in suppressed
