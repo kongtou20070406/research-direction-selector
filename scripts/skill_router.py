@@ -548,7 +548,7 @@ def _extract_dynamic_lines(brief_text: str) -> tuple[str, list[str], list[str]]:
         if _is_dynamic_header(lines[0]):
             if lines[0].startswith("知识库（"):
                 for ln in lines[1:]:
-                    if _KB_LINE_RE.match(ln) and "［禁区］" in ln:
+                    if _KB_LINE_RE.match(ln):
                         kb_lines.append(ln)
             continue
         kept = []

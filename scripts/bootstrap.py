@@ -122,10 +122,24 @@ def init_project(
         "paper": "- 专题成文：正文与视觉由主模型负责；日常 arXiv 出 PDF，用 % gate-sorry/TBD 记清待补数，定稿前清零。",
         "program": "- 长期科学探索：开训前定好可证伪假说、干净基线和判错线；探索与修错免卡，发现沉淀入知识库。",
     }
+    nb_path = proj / "NOTEBOOK.md"
+    if not nb_path.exists():
+        nb_path.write_text(
+            "# Project Notebook\n\n"
+            "<!-- Keep <=40 lines; update in place rather than appending logs. -->\n\n"
+            "## Verified Core Mechanisms\n"
+            "- (Record ablation-verified mechanisms and what breaks when removed.)\n\n"
+            "## Reusable Code & Eval Entrypoints\n"
+            "- (List canonical reference/, engine/, and eval/ paths; grep and reuse before writing new scripts.)\n\n"
+            "## Recent Probe Findings & Pitfalls\n"
+            "- (Jot down uncarded probe numbers and ruled-out pitfalls immediately.)\n",
+            encoding="utf-8",
+        )
+
     brief_path = proj / ".agents" / "brief.json"
     if not brief_path.is_file() or not brief_path.read_text(encoding="utf-8").strip():
         brief_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg = {"mode": mode, "knowledge": k_paths, "checklist": checklists[mode]}
+        cfg = {"mode": mode, "notebook": "NOTEBOOK.md", "knowledge": k_paths, "checklist": checklists[mode]}
         if memory_dir is not None:
             cfg["memory_dir"] = memory_dir.resolve().as_posix()
         brief_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

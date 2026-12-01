@@ -314,7 +314,7 @@ def test_session_throttle_wakeup_dedup_and_delta_brief(project, tmp_path, monkey
     r4 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "看看 alpha 旧路线", "invocationNum": "0", "cwd": str(cwd)})
     assert skill_router.agy_hook({"conversationId": sid, "lastUserInput": "1 改进吧", "invocationNum": "0", "cwd": str(cwd)}) == {}
     m4 = r4["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "[Context Delta]" in m4 and "K-001" in m4 and experience_brief.TITLE not in m4
+    assert "[Context Delta]" in m4 and "K-001" in m4 and "X-001" in m4 and experience_brief.TITLE not in m4
     assert "2026-01-01" not in m4 and "a｜只凭正文命中" not in m4
 
     (root / "STATUS.md").write_text("<!-- START -->\n- 新状态\n<!-- END -->\n", encoding="utf-8")
@@ -378,3 +378,39 @@ def test_brief_reminder_plain_anchor_and_profile_override(project, tmp_path, mon
     monkeypatch.setenv("RDS_PROFILE", str(prof_empty))
     assert "Custom plain brief anchor." not in experience_brief.build(PROMPT, cwd)
     assert experience_brief.REMINDER not in experience_brief.build(PROMPT, cwd)
+
+
+def test_project_notebook_injection_and_live_refresh(project, tmp_path, monkeypatch):
+    root, cwd, cfg = project
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_state.json"))
+    (root / "NOTEBOOK.md").write_text(
+        "# Project Notebook\n<!-- hidden comment -->\n"
+        "## Verified Core Mechanisms\n"
+        "- Orthogonal subspace projection U: prevents T=64 drift (+0.12 over unprojected)\n"
+        "## Reusable Code & Eval Entrypoints\n"
+        "- Eval runner: src/eval_runner.py\n",
+        encoding="utf-8",
+    )
+    configure(root, {**cfg, "notebook": "NOTEBOOK.md"})
+    assert experience_brief.check_config(cwd) == (True, [])
+
+    # Even when the prompt contains zero technical keywords ("下一步怎么精简"), NOTEBOOK.md is surfaced!
+    r1 = skill_router.agy_hook({"conversationId": "conv-nb", "lastUserInput": "下一步怎么精简", "invocationNum": "0", "cwd": str(cwd)})
+    m1 = r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Orthogonal subspace projection U" in m1
+    assert "src/eval_runner.py" in m1
+    assert "hidden comment" not in m1
+
+    # Updating NOTEBOOK.md mid-session invalidates static_sha and re-injects the updated notebook on the very next turn
+    (root / "NOTEBOOK.md").write_text(
+        "# Project Notebook\n## Verified Core Mechanisms\n- Zero-residual cancellation g(c, e) - g(c, 0)\n",
+        encoding="utf-8",
+    )
+    r2 = skill_router.agy_hook({"conversationId": "conv-nb", "lastUserInput": "继续看", "invocationNum": "0", "cwd": str(cwd)})
+    m2 = r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Zero-residual cancellation" in m2
+
+    # Missing configured notebook fails check_config cleanly
+    configure(root, {**cfg, "notebook": "MISSING_NB.md"})
+    ok, issues = experience_brief.check_config(cwd)
+    assert not ok and any("notebook file not found" in i for i in issues)
