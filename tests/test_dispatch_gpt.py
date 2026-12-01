@@ -1,6 +1,8 @@
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 import pytest
@@ -39,9 +41,12 @@ def test_workspace_write_snapshots_dispatches_accepts_and_publishes(workspace, c
     def runner(command, *, input, encoding, timeout, env, **kwargs):
         expected_note = dispatch_gpt.build_sandbox_note(["worker.py"], ["protected.py"])
         assert "python -m py_compile" not in dispatch_gpt.SANDBOX_NOTE
+        assert "python -E -s -X utf8 -B -c" in dispatch_gpt.SANDBOX_NOTE
+        assert "Verdict: BLOCKED" in dispatch_gpt.SANDBOX_NOTE
         assert input == f"{expected_note}\n\n{prompt.read_text(encoding='utf-8')}"
         assert encoding == "utf-8" and timeout == 900
         assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert env["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).resolve().parent)
         assert "--ephemeral" not in command
         assert 'model_provider="magpie"' in command
         assert 'model_reasoning_effort="high"' in command

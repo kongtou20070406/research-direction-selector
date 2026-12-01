@@ -26,10 +26,11 @@ SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
 FALLBACK_SKILLS_DIR = Path.home() / ".gemini" / "config" / "skills"
 LAYOUT_AUDIT = SKILLS_DIR / "latex-typeset" / "scripts" / "layout_audit.py"
 SANDBOX_NOTE = (
-    "Inside the Windows Codex sandbox, do not run pytest, py_compile, or git clone (ACLs block temp dirs/pipes and bytecode caches fail hygiene).\n"
-    "Do not create __pycache__, .pytest_cache, or temporary permission-probe directories inside the repo.\n"
-    "Stay strictly within allowed paths, never touch protected paths, and claim PASS/DONE only when requested edits are complete.\n"
-    "The host parses edited Python files and runs targeted verification outside the sandbox after you exit."
+    "Inside the Windows Codex sandbox, do not run pytest, py_compile, or git clone (ACLs block temp dirs/pipes and disk caches fail hygiene).\n"
+    "For self-verification before finishing, run zero-disk in-memory checks via `python -E -s -X utf8 -B -c \"import ast, pathlib; ...\"` (syntax parse + small in-memory function/tensor shape smoke checks; write zero files, caches, or __pycache__).\n"
+    "Never mask errors with silent `except` fallbacks, `load_state_dict(..., strict=False)`, or hardcoded early loop `break`s—the host AST gate rejects them automatically.\n"
+    "Stay strictly within allowed paths, never touch protected paths, claim PASS/DONE only when edits and in-memory checks succeed, or report `Verdict: BLOCKED` with the exact blocker.\n"
+    "The host runs full acceptance, AST quality checks, and pytest outside the sandbox after you exit."
 )
 
 
@@ -183,8 +184,14 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
             prompt = f"{skill_bundle}\n\n{prompt}"
         if write and not args.no_sandbox_note:
             prompt = f"{build_sandbox_note(allow, protect)}\n\n{prompt}"
-        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace",
-                   "env": dict(os.environ, PYTHONDONTWRITEBYTECODE="1")}
+        py_dir = str(Path(sys.executable).resolve().parent)
+        cur_path = os.environ.get("PATH", "")
+        worker_env = dict(
+            os.environ,
+            PYTHONDONTWRITEBYTECODE="1",
+            PATH=f"{py_dir}{os.pathsep}{cur_path}" if cur_path else py_dir,
+        )
+        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": worker_env}
         tex_files = _tex_targets(repo, allow) if (write and "latex-typeset" in skill_names and LAYOUT_AUDIT.is_file()) else []
         if write:
             saved = subprocess.run(snapshot, **options)
