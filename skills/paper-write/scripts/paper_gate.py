@@ -519,6 +519,116 @@ def check_process(srcs, cfg, rep):
                 rep.errors.append(f"process  {src.path.name}:{hit['line']}: [{hit['kind']}] {sentence}")
 
 
+_DISPLAY_EQ_START_RE = re.compile(r"\\begin\{(?:equation|align|gather|multline|eqnarray)\*?\}|\\\[|\$\$")
+_EQ_CITE_RE = re.compile(r"\bEqs?\.|\bEquations?\b|\\eqref\{|\\cref\{eq:|式\s*[(\（\\]")
+_REPEATED_PROTOCOL_SPECS = (
+    (
+        re.compile(
+            r"\b(?:pure|strict)\s+IEEE\s+FP32\b|\bFP32\s+forward\s+evaluation\b|(?:纯|严格)\s*IEEE\s*FP32|FP32\s*前向评测",
+            re.I,
+        ),
+        "IEEE FP32 / FP32 forward evaluation",
+        3,
+    ),
+    (re.compile(r"\bcomplete[- ]model\b", re.I), "complete-model", 4),
+    (
+        re.compile(r"\b\d+\s+(?:\w+[- ]+){0,2}parameter\s+keys\b|\d+\s*个[^，。；\n]{0,8}参数键", re.I),
+        "parameter-key count",
+        2,
+    ),
+)
+
+
+def _paren_eq_disclaimers(text: str):
+    """Yield (start_offset, span) for outer parentheticals containing an equation disclaimer."""
+    openers = {"(", "（"}
+    closers = {")", "）"}
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] in openers:
+            depth = 1
+            j = i + 1
+            limit = min(n, i + 320)
+            while j < limit and depth > 0:
+                if text[j] in openers:
+                    depth += 1
+                elif text[j] in closers:
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                span = text[i:j]
+                inner = span[1:-1].strip()
+                has_prose = len(inner.split()) >= 4 or len(re.findall(r"[\u4e00-\u9fff]", inner)) >= 5
+                if has_prose and _EQ_CITE_RE.search(inner):
+                    yield i, span
+                    i = j
+                    continue
+        i += 1
+
+
+def _caption_spans(text: str, stop_at: int):
+    for m in re.finditer(r"\\caption(?:\[[^\]]*\])?\{", text[:stop_at]):
+        depth = 1
+        i = m.end()
+        end = min(len(text), stop_at)
+        while i < end and depth > 0:
+            ch = text[i]
+            if ch == "\\" and i + 1 < end:
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            yield m.end(), text[m.end() : i - 1]
+
+
+def check_audit_scars(srcs, cfg, rep):
+    """Advisory warnings when multi-round defensive patching accumulates in prose or early captions."""
+    try:
+        allowed = [re.compile(pattern) for pattern in cfg.get("audit_scar_allow", [])]
+    except re.error as exc:
+        raise ValueError(f"invalid audit_scar_allow regular expression: {exc}") from exc
+
+    joined = "\n".join(masked(s.text, TERM_MASK_RES) for s in srcs if s.scope in ("abstract", "body"))
+    for rx, label, threshold in _REPEATED_PROTOCOL_SPECS:
+        hits = list(rx.finditer(joined))
+        if len(hits) >= threshold and not any(p.search(label) for p in allowed):
+            rep.warnings.append(
+                f"audit-scar  repeated protocol qualifier '{label}' ({len(hits)}x in abstract/body); "
+                "state once in Experimental Setup — see references/revision-and-descarring.md"
+            )
+
+    seen_eq = False
+    for s in srcs:
+        if s.scope not in ("abstract", "body") or seen_eq:
+            continue
+        no_comments = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), s.text)
+        eq_m = _DISPLAY_EQ_START_RE.search(no_comments)
+        cutoff = eq_m.start() if eq_m else len(no_comments)
+        if s.scope == "abstract":
+            for off, span in _paren_eq_disclaimers(no_comments[:cutoff]):
+                if not any(p.search(span) for p in allowed):
+                    rep.warnings.append(
+                        f"audit-scar  {s.path.name}:{line_of(s.text, off)}: parenthetical equation disclaimer "
+                        "before equations are defined; defer notation to Method — see references/revision-and-descarring.md"
+                    )
+        else:
+            for cap_start, cap_body in _caption_spans(no_comments, cutoff):
+                for off, span in _paren_eq_disclaimers(cap_body):
+                    if not any(p.search(span) for p in allowed):
+                        rep.warnings.append(
+                            f"audit-scar  {s.path.name}:{line_of(s.text, cap_start + off)}: parenthetical equation "
+                            "disclaimer in pre-Method caption; explain geometrically and defer notation to Method — see "
+                            "references/revision-and-descarring.md"
+                        )
+        if eq_m:
+            seen_eq = True
+
+
 STOP_WORDS = set("""introduce introduced propose proposed present presented achieve achieves achieving reach reaches
 reaching complete completing completed replace replaces replaced conclusion conclude evaluation evaluations design
 designs capture capturing strong stronger progress retain retains remain remains show shows shown demonstrate
@@ -725,6 +835,7 @@ def run_checks(paper, cfg, srcs, rep, apply_fix, *, allow_sorry: bool = True):
     check_numbers(srcs, rep)
     check_placeholders(srcs, cfg, rep, allow_sorry=allow_sorry)
     check_process(srcs, cfg, rep)
+    check_audit_scars(srcs, cfg, rep)
     check_new_words(srcs, cfg, rep)
     check_scope(srcs, cfg, paper, rep)
     check_figures(srcs, cfg, paper, rep)

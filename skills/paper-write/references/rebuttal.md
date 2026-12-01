@@ -32,7 +32,7 @@ Ledger entry: `id` (`R1-C2`, `AC-C1`), `source`, verbatim `quote`, `concern`, `s
 When a reviewer or the researcher raises a methodological or positioning objection (e.g., questioning global receptive field, baseline class, or model category), verify raw evidence before drafting any defense:
 1. List the complete metric column from the manuscript's tables, including every baseline that scores higher on that metric.
 2. Check whether the evaluation yardstick assumed by the objection holds for this task, citing measured evidence on both sides.
-3. Locate the manuscript sentence that invited the objection and narrow or delete it by default; add explanatory text only when the claim holds across the full column in step 1. Before replying, run one read-only `scripts/dispatch_gpt.py -m independent-reviewer -s read-only` check on the question, sections, and tables without passing the Lead's draft.
+3. Locate the manuscript sentence that invited the objection and narrow or delete it by default; add explanatory text only when the claim holds across the full column in step 1. Place protocol specs in Experimental Setup, per-clip extremes in Appendix tables, and scope limits in §7 instead of stapling internal audit words (`locally archived`, parameter-key counts) or early-caption disclaimer brackets onto main prose (see [revision-and-descarring.md](revision-and-descarring.md)). Before replying, run one read-only `scripts/dispatch_gpt.py -m independent-reviewer -s read-only` check on the question, sections, and tables without passing the Lead's draft.
 
 ## Writing rules
 

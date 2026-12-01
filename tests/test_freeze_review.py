@@ -84,3 +84,6 @@ def test_dry_run_calls_no_model(tmp_path):
                   "missing_control", "lean_mismatch", "scope_caveat", "must be minor and advisory",
                   "never block PASS or request apologetic disclaimers in the Abstract or Introduction"):
         assert field in prompt
+    ed_prompt = (tmp_path / "out/prompt_editorial.md").read_text(encoding="utf-8")
+    for phrase in ("audit-scar buildup", "locally archived", "asymmetric cost disclosure"):
+        assert phrase in ed_prompt

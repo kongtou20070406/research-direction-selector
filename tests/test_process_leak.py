@@ -135,3 +135,38 @@ def test_paper_gate_checks_tex_prose_and_captions_with_source_lines(tmp_path):
     no_sorry = run_script("paper_gate.py", tmp_path, "--no-sorry")
     assert no_sorry.returncode == 1, no_sorry.stdout + no_sorry.stderr
     assert "errors 2 | sorry 0" in no_sorry.stdout
+
+
+def test_audit_scars_blocked_and_paper_gate_warns_on_patch_buildup(tmp_path):
+    en_hit, = find_process_leaks("Table 2 summarizes all 8 locally archived endpoints.", "en")
+    zh_hit, = find_process_leaks("表 2 汇总了全部 8 个本地留档端点。", "zh")
+    assert en_hit["kind"] == "audit_scar" and zh_hit["kind"] == "audit_scar"
+    assert find_process_leaks("Dashes indicate no corresponding result is reported.", "en") == []
+
+    (tmp_path / "main.tex").write_text(
+        "\\begin{abstract}\n\\input{abs}\n\\end{abstract}\n\\input{intro}\n\\input{method}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "abs.tex").write_text("We evaluate models in pure IEEE FP32.\n", encoding="utf-8")
+    (tmp_path / "intro.tex").write_text(
+        "\\section{Introduction}\n"
+        "We keep 166 non-mixer parameter keys fixed under pure IEEE FP32.\n"
+        "\\begin{figure}\\caption{Overview (under Eq. (1) with $h_0=0$, step 1 injects drive).}\\end{figure}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "method.tex").write_text(
+        "\\section{Method}\n"
+        "\\begin{equation} y = x \\end{equation}\n"
+        "\\begin{figure}\\caption{Post-definition reference (see Eq. (1)) is fine under pure IEEE FP32 "
+        "with 166 non-mixer parameter keys and locally archived endpoints.}\\end{figure}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "paper_gate.json").write_text(json.dumps({"main_tex": "main.tex"}), encoding="utf-8")
+
+    res = run_script("paper_gate.py", tmp_path)
+    assert res.returncode == 1
+    assert "[audit_scar]" in res.stdout and "locally archived" in res.stdout
+    assert "repeated protocol qualifier 'IEEE FP32 / FP32 forward evaluation' (3x" in res.stdout
+    assert "repeated protocol qualifier 'parameter-key count' (2x" in res.stdout
+    assert "intro.tex:3: parenthetical equation disclaimer in pre-Method caption" in res.stdout
+    assert not any("method.tex" in ln for ln in res.stdout.splitlines() if "audit-scar" in ln and "caption" in ln)

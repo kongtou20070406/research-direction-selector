@@ -1,10 +1,12 @@
 {
   "why": "Routes manuscript work to this skill without the user naming it (scripts/skill_router.py).",
   "keywords": [
-    "论文", "摘要", "引言", "正文", "草稿", "定稿", "冻结", "审稿", "审稿意见", "回复审稿", "rebuttal", "润色",
+    "论文", "摘要", "引言", "正文", "草稿", "改稿", "定稿", "封板", "冻结", "审稿", "审稿意见", "回复审稿", "rebuttal",
+    "润色", "顺一下", "顺平", "通读", "打磨", "补丁感", "去补丁", "过度防御", "审计腔", "挂\\s*arxiv",
     "相关工作", "结论", "讨论与局限", "局限性", "定理叙述", "投稿", "camera[- ]ready", "顶会",
     "\\babstract\\b", "\\bintroduction\\b", "\\bmanuscript\\b", "paper draft", "\\bthe paper\\b", "related work",
-    "\\bconclusion\\b", "\\blimitations?\\b", "revise (the|this) (section|paragraph|sentence)", "reviewer comments?"
+    "\\bconclusion\\b", "\\blimitations?\\b", "revise (the|this) (section|paragraph|sentence)", "reviewer comments?",
+    "\\b(?:polish|tighten|de-?scar)\\b"
   ],
   "paths": ["\\.tex\\b", "sections_(en|zh)", "main_(en|zh)", "paper_gate", "论文草稿"],
   "exclude": ["只画图", "only (draw|plot)"],

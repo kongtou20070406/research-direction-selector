@@ -76,6 +76,12 @@ _OBJECTION_RE = re.compile(
     r"reviewer.{0,14}(?:say|argue|object|question)|\bR\d-C\d\b",
     re.I,
 )
+_REVISE_DESCAR_RE = re.compile(
+    r"改稿|润色|顺一下|顺一遍|顺平|通读|打磨|定稿|封板|去补丁|补丁感|过度防御|审计腔|心虚|"
+    r"挂\s*arxiv|投\s*arxiv|投稿前|准备提交|--no-sorry|freeze_review|"
+    r"\b(?:polish|tighten|de-?scar|over-?defen\w*|camera[- ]ready|final\s+pass|read[- ]through)\b",
+    re.I,
+)
 _HANDOFF_WHITEBOX_RE = re.compile(
     r"\bhandoff\b|交接提示词|接力提示词|对我不透明|黑箱|"
     r"(?:模型架构|模型结构).{0,24}(?:训练架构|训练流程|推理架构|推理流程)|"
@@ -394,9 +400,53 @@ def _brief_builder():
     return runpy.run_path(str(Path(__file__).with_name("experience_brief.py")))["build"]
 
 
+def detect_populated_manuscript(cwd: str) -> bool:
+    """Return True when cwd (or cwd/latex) already holds a drafted multi-section manuscript (1 -> N state)."""
+    raw = (cwd or "").strip()
+    if not raw:
+        return False
+    try:
+        base = Path(raw)
+    except OSError:
+        return False
+    for cand in (base / "latex", base):
+        sec_dir = cand / "sections_en"
+        if not sec_dir.is_dir():
+            continue
+        try:
+            files = [p for p in sec_dir.iterdir() if p.is_file() and p.suffix in {".tex", ".md"}]
+            total_bytes = sum(p.stat().st_size for p in files)
+        except OSError:
+            continue
+        has_gate_history = any(
+            (cand / marker).exists() for marker in (".gate_backup", "paper_gate_report.md", "audit.json")
+        )
+        if (len(files) >= 4 and total_bytes >= 3200) or (len(files) >= 2 and total_bytes >= 1200 and has_gate_history):
+            return True
+    return False
+
+
+def _revise_subroute_line(read_root: Path | None, *, from_state: bool = False) -> str:
+    pw_base = (read_root / "paper-write") if read_root else (SOURCE_ROOT / "paper-write")
+    rev_path = str(pw_base / "references" / "revision-and-descarring.md").replace("\\", "/")
+    tag = "populated draft 1->N" if from_state else "revise & de-scar"
+    return (
+        f"- paper-write ({tag}) — {rev_path} "
+        "(edit claims in place or consolidate protocol specs in Setup, extremes in Appendix, and limits in §7 "
+        "instead of stapling disclaimer brackets; before full polish or --no-sorry freeze, run "
+        "independent-reviewer + cold-reader research subagent cross-audit)."
+    )
+
+
 def _turn_context(prompt: str, cwd: str, read_root: Path | None = None) -> str:
     try:
-        skill_text = message(route(prompt, load_triggers(roots_from_env()), cwd), read_root)
+        matches = route(prompt, load_triggers(roots_from_env()), cwd)
+        skill_text = message(matches, read_root)
+        explicit_revise = bool(_REVISE_DESCAR_RE.search(prompt or ""))
+        state_revise = any(m["skill"] == "paper-write" for m in matches) and detect_populated_manuscript(cwd)
+        if explicit_revise or state_revise:
+            rev_line = _revise_subroute_line(read_root, from_state=state_revise and not explicit_revise)
+            skill_text = f"{skill_text}\n{rev_line}".strip() if skill_text else rev_line
     except Exception:
         skill_text = ""
     try:
@@ -637,6 +687,12 @@ def _turn_context_for_session(
             reb_path = str(pw_base / "references" / "rebuttal.md").replace("\\", "/")
             obj_line = f"- paper-write (objection) — {reb_path}#hypothetical-or-real-objection (list full table column incl. higher-scoring baselines, test the assumed yardstick, narrow/delete overclaims before adding text, and run a blind read-only reviewer check)."
             skill_text = f"{skill_text}\n{obj_line}".strip() if skill_text else obj_line
+        explicit_revise = bool(_REVISE_DESCAR_RE.search(prompt or ""))
+        state_revise = any(m["skill"] == "paper-write" for m in fresh_matches) and detect_populated_manuscript(cwd)
+        if (explicit_revise or state_revise) and (turn - int(skill_turns.get("paper-write:revise", -100))) >= 3:
+            skill_turns["paper-write:revise"] = turn
+            rev_line = _revise_subroute_line(read_root, from_state=state_revise and not explicit_revise)
+            skill_text = f"{skill_text}\n{rev_line}".strip() if skill_text else rev_line
         if _HANDOFF_WHITEBOX_RE.search(prompt or "") and (turn - int(skill_turns.get("research-gate:handoff", -100))) >= 3:
             skill_turns["research-gate:handoff"] = turn
             rg_base = (read_root / "research-gate") if read_root else (SOURCE_ROOT / "research-gate")
