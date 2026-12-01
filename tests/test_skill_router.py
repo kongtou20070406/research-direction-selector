@@ -358,3 +358,9 @@ def test_midrun_user_turn_detection_and_agy_hook(tmp_path, monkeypatch):
         {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>wait also check X</USER_REQUEST>"},
     ])
     assert sr.detect_midrun_user_turn(tfile, "wait also check X") is True
+
+    # 6. Host background-task / swarm [Message] timestamp=... payload in lastUserInput is treated as AUTOMATED -> False
+    msg_wakeup = "[Message] timestamp=2026-12-01T02:11:28Z sender=conv-bg/task-77 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running"
+    auto_hook = sr.agy_hook({"conversationId": "conv-bg", "lastUserInput": msg_wakeup, "transcriptPath": str(tfile)})
+    assert "[Mid-Run User Message]" not in json.dumps(auto_hook, ensure_ascii=False)
+    assert sr.route(msg_wakeup, TRIG) == []
