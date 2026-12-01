@@ -175,3 +175,23 @@ def test_exclude_also_covers_protected_paths_owned_by_the_lead():
     res = gate.check_protected(changed, ["tests"], True, exclude=["tests/test_new_contract.py"])
     assert not res["ok"] and res["touched"] == ["tests/conftest.py"]
     assert gate.check_protected(["tests/test_new_contract.py"], ["tests"], True, exclude=["tests/test_new_contract.py"])["ok"]
+
+
+def test_acceptance_gate_rejects_worker_silent_fallback_and_early_break(repo, tmp_path, capsys):
+    base = _snapshot(repo, tmp_path, capsys, "tests")
+    (repo / "src" / "mod.py").write_text(
+        "def f(x):\n"
+        "    for train_step in range(100):\n"
+        "        if train_step > 10:\n"
+        "            break\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    code, res = _run(
+        capsys, "--repo-root", str(repo), "--baseline", str(base), "--task-id", "t_sabotage",
+        "--allow", "src/mod.py", "--worker-claim", "PASS", "--skip-pytest",
+    )
+    assert code == 1
+    assert res["checks"]["code_quality"]["ok"] is False
+    assert any("early_loop_break" in e for e in res["checks"]["code_quality"]["errors"])
+    assert {"spec_violation", "false_claim"} <= set(res["failure_modes"])
