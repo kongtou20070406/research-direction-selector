@@ -157,6 +157,42 @@ def test_code_quality_ast_catches_reference_pollution_and_silent_except(tmp_path
     assert sum("silent_fallback" in e for e in res_sab["errors"]) == 2
     assert any("early_loop_break" in e for e in res_sab["errors"])
 
+    (tmp_path / "engine" / "bypasses.py").write_text(
+        "def sneaky(model, ckpt, loader):\n"
+        "    model.load_state_dict(ckpt, False)\n"
+        "    for step, x in enumerate(loader):\n"
+        "        if 5 < step:\n"
+        "            break\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    res_byp = awd.check_code_quality(tmp_path, ["engine/bypasses.py"])
+    assert res_byp["ok"] is False
+    assert any("silent_fallback" in e for e in res_byp["errors"])
+    assert any("early_loop_break" in e for e in res_byp["errors"])
+
+    (tmp_path / "engine" / "legit_retry.py").write_text(
+        "import random, time\n"
+        "try:\n"
+        "    import fast_rng\n"
+        "except ImportError:\n"
+        "    def fallback_init(n):\n"
+        "        return random.uniform(0.0, 1.0)\n"
+        "def fetch_with_backoff(fn):\n"
+        "    for attempt in range(3):\n"
+        "        try:\n"
+        "            return fn()\n"
+        "        except TimeoutError:\n"
+        "            time.sleep(random.uniform(0.1, 0.5))\n"
+        "    try:\n"
+        "        return fn()\n"
+        "    except RuntimeError:\n"
+        "        _ = random.uniform(0.0, 1.0)\n"
+        "        raise\n",
+        encoding="utf-8",
+    )
+    assert awd.check_code_quality(tmp_path, ["engine/legit_retry.py"])["ok"] is True
+
 
 def test_torch_module_quality_catches_dead_param():
     torch = pytest.importorskip("torch")
