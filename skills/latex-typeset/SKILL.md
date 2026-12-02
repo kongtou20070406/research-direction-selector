@@ -1,6 +1,6 @@
 ---
 name: latex-typeset
-description: Audit and polish LaTeX manuscript layout, tables, multi-line equations, float placement, venue page limits (ICML, NeurIPS, ICLR, arXiv), and XeLaTeX CJK typography via closed-loop PDF diagnosis, worker-delegated mechanical fixes with prose-preservation verification, and final visual PNG review. 论文 LaTeX 排版与版面视觉审计（溢出定位、三线表、双栏公式折行、浮动体排布、顶会压页与中文 XeLaTeX 排版）。Do NOT use for drafting or rewriting paper prose (-> paper-write) or designing/drawing standalone figures (-> paper-figure-craft).
+description: Audit and polish LaTeX manuscript layout, tables, multi-line equations, float placement, venue page limits (ICML, NeurIPS, ICLR, arXiv), and XeLaTeX CJK typography via closed-loop PDF diagnosis, prose-preservation verification, and final visual PNG review. 论文 LaTeX 排版与版面视觉审计（溢出定位、三线表、双栏公式折行、浮动体排布、顶会压页与中文 XeLaTeX 排版）。Do NOT use for drafting or rewriting paper prose (-> paper-write) or designing/drawing standalone figures (-> paper-figure-craft).
 ---
 
 # LaTeX Typesetting and Layout Checks
@@ -9,9 +9,9 @@ Fix layout overflows, tables, floats, and page budgets without changing manuscri
 
 ## 1. Workflow and Prose Preservation
 
-1. **Dispatch with skill checks**: Run `scripts/dispatch_gpt.py --skill latex-typeset` on the target `.tex` paths. It inlines these typesetting rules and references for the worker, snapshots prose tokens (`--snapshot-prose`), and runs `--verify-prose` on return so wording and numbers stay unchanged.
-2. **Compile and audit**: The worker runs edit → compile → `layout_audit.py` until `errors == 0`, writes logs to disk, and returns a short summary (`<=15` lines).
-3. **Visual page review**: Inspect `.gate_cache/typeset_preview/page_*.png` (`--render-annotated`) visually. If meeting a venue page limit requires cutting sentences or resizing figures, the worker stops and reports the exact overflow height so the lead model tightens prose (`paper-write`) or adjusts figures (`paper-figure-craft`).
+1. **Lead-direct layout fixes with prose lock**: The lead model edits `.tex` layout directly (never delegating `.tex` edits to coding workers). Before pure formatting or page-limit passes, snapshot prose tokens with `layout_audit.py --snapshot-prose` and run `--verify-prose` afterward so wording and numbers stay unchanged.
+2. **Compile and audit**: Run edit → compile → `layout_audit.py` until `errors == 0`.
+3. **Visual page review**: Inspect `.gate_cache/typeset_preview/page_*.png` (`--render-annotated`) visually. If meeting a venue page limit requires cutting sentences or resizing figures, tighten prose via `paper-write` or adjust figures via `paper-figure-craft`.
 
 ## 2. Disallowed Formatting Shortcuts
 
