@@ -6,9 +6,12 @@ import argparse
 import datetime as dt
 import importlib.util
 import json
+import os
 import re
 import runpy
 import sys
+import tempfile
+import uuid
 from functools import cache
 from pathlib import Path
 
@@ -41,6 +44,9 @@ FILLER = frozenset((
 ).split())
 _CROSS_PROJECT_INTENT_RE = re.compile(r"跨项目|他山之石|别的项目|其他项目|可迁移资产|cross[- ]project", re.I)
 _PLAN_NOTE_RE = re.compile(r"[；;][^；;]*(?:拟吸纳|待验证|计划).*$")
+SECTION_AGE_RE = re.compile(r"\|\s*(?:just now|\d+[mh] ago)\s*\|")
+_KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
+_STATE_SECTION_KEYS = ("checklist", "status", "sessions", "notebook")
 
 
 @cache
@@ -424,6 +430,259 @@ def build(prompt: str, cwd: str | Path | None) -> str:
     )
 
 
+def parse_sections(brief_text: str) -> dict[str, object]:
+    """Parse a rendered brief into state-driven sections and query-driven item lists."""
+    title = rds_profile.profile_str("title", TITLE)
+    reminder = rds_profile.profile_str(
+        "brief_reminder",
+        rds_profile.profile_str("reminder", REMINDER, allow_empty=True),
+        allow_empty=True,
+    )
+    decisions_label = rds_profile.profile_str("decisions_label", "研究者的决定")
+    notebook_label = rds_profile.profile_str(
+        "notebook_label",
+        "Project Notebook (NOTEBOOK.md — reuse before coding; update in place)",
+    )
+    sections: dict[str, list[str]] = {k: [] for k in _STATE_SECTION_KEYS}
+    labels: dict[str, str] = {
+        "checklist": "",
+        "status": "STATUS 自动区",
+        "sessions": "活跃并行会话（勿撞文件/GPU/Git）",
+        "notebook": notebook_label,
+        "decisions": decisions_label,
+        "feedback": "过往反馈",
+    }
+    kb: list[str] = []
+    decisions: list[str] = []
+    feedback: list[str] = []
+    conflicts: list[str] = []
+
+    if not brief_text.strip():
+        return {
+            "sections": sections,
+            "labels": labels,
+            "kb": kb,
+            "decisions": decisions,
+            "feedback": feedback,
+            "conflicts": conflicts,
+        }
+
+    blocks = [b for b in brief_text.split("\n\n") if b.strip()]
+    for idx, block in enumerate(blocks):
+        lines = block.splitlines()
+        if not lines:
+            continue
+        first = lines[0]
+        if idx == 0 and (first == title or first == TITLE):
+            continue
+        if idx == len(blocks) - 1 and reminder and block.strip() == reminder.strip():
+            continue
+        if first == "STATUS 自动区":
+            sections["status"] = lines[1:]
+        elif first == "活跃并行会话（勿撞文件/GPU/Git）":
+            normal = []
+            for ln in lines[1:]:
+                if "⚠ CONFLICT:" in ln:
+                    conflicts.append(ln)
+                else:
+                    normal.append(SECTION_AGE_RE.sub("| <age> |", ln))
+            sections["sessions"] = normal
+        elif first == notebook_label or first.startswith(("Project Notebook", "AI 记事本")):
+            labels["notebook"] = first
+            sections["notebook"] = lines[1:]
+        elif first.startswith("知识库（"):
+            kb.extend(ln for ln in lines[1:] if _KB_LINE_RE.match(ln))
+        elif first in (decisions_label, "研究者的决定", "相关历史决定"):
+            labels["decisions"] = first
+            decisions.extend(lines[1:])
+        elif first == "过往反馈":
+            feedback.extend(lines[1:])
+        else:
+            sections["checklist"].extend(lines)
+
+    return {
+        "sections": sections,
+        "labels": labels,
+        "kb": kb,
+        "decisions": decisions,
+        "feedback": feedback,
+        "conflicts": conflicts,
+    }
+
+
+def _notebook_diff_lines(prev_lines: list[str], curr_lines: list[str]) -> list[str]:
+    prev_set = set(prev_lines)
+    out: list[str] = []
+    current_head = ""
+    emitted_head = ""
+    for ln in curr_lines:
+        if ln.startswith("[") and ln.endswith("]"):
+            current_head = ln
+            continue
+        if ln not in prev_set:
+            if current_head and current_head != emitted_head:
+                out.append(current_head)
+                emitted_head = current_head
+            out.append(ln)
+    return out
+
+
+def diff_sections(
+    prev: dict[str, list[str]],
+    curr: dict[str, list[str]],
+    *,
+    labels: dict[str, str],
+) -> list[str]:
+    """Return compact per-section line diffs for state-driven sections only."""
+    blocks: list[str] = []
+    for key in _STATE_SECTION_KEYS:
+        prev_lines = list(prev.get(key) or [])
+        curr_lines = list(curr.get(key) or [])
+        if prev_lines == curr_lines:
+            continue
+        prev_set = set(prev_lines)
+        curr_set = set(curr_lines)
+        if key == "notebook":
+            added = _notebook_diff_lines(prev_lines, curr_lines)
+        else:
+            added = [ln for ln in curr_lines if ln not in prev_set]
+        if added:
+            changed = added
+        else:
+            removed = [ln for ln in prev_lines if ln not in curr_set and not (key == "notebook" and ln.startswith("[") and ln.endswith("]"))]
+            changed = [f"- [已移除] {ln.lstrip('- ').strip()}" for ln in removed[:4]]
+        if not changed:
+            continue
+        label = labels.get(key, "")
+        blocks.append("\n".join([label, *changed]) if label else "\n".join(changed))
+    return blocks
+
+
+def render_delta(
+    prev_state: dict[str, object],
+    curr_parsed: dict[str, object],
+    *,
+    delta_header: str | None = None,
+    is_short_ack: bool = False,
+    max_chars: int | None = None,
+) -> tuple[str, dict[str, object]]:
+    """Compute a compaction-cycle structural delta and updated tracking state."""
+    hdr = delta_header if delta_header is not None else rds_profile.profile_str("delta_header", "[Context Delta]")
+    budget = max_chars if max_chars is not None else rds_profile.profile_int("max_chars", MAX_CHARS)
+
+    prev_sections = prev_state.get("sections") if isinstance(prev_state.get("sections"), dict) else {}
+    curr_sections = curr_parsed["sections"]  # type: ignore[index]
+    labels = curr_parsed["labels"]  # type: ignore[index]
+    kb_lines = list(curr_parsed["kb"])  # type: ignore[arg-type]
+    decisions = list(curr_parsed["decisions"])  # type: ignore[arg-type]
+    conflicts = list(curr_parsed["conflicts"])  # type: ignore[arg-type]
+
+    seen_kb = list(prev_state.get("seen_kb") or [])
+    seen_decisions = list(prev_state.get("seen_decisions") or [])
+    seen_conflicts = list(prev_state.get("seen_conflicts") or [])
+
+    def _dec_date(line: str) -> str:
+        m = re.match(r"^- (\d{4}-\d{2}-\d{2})\b", line)
+        return m.group(1) if m else ""
+
+    max_seen_date = max((_dec_date(ln) for ln in seen_decisions), default="")
+    section_blocks = diff_sections(prev_sections, curr_sections, labels=labels)  # type: ignore[arg-type]
+    new_decisions = [
+        ln for ln in decisions
+        if ln not in seen_decisions and (not max_seen_date or _dec_date(ln) >= max_seen_date)
+    ]
+    new_conflicts = [ln for ln in conflicts if ln not in seen_conflicts]
+    new_kb = [] if is_short_ack else [ln for ln in kb_lines if ln not in seen_kb]
+
+    next_state: dict[str, object] = {
+        "sections": {k: list(curr_sections.get(k) or []) for k in _STATE_SECTION_KEYS},
+        "seen_kb": seen_kb + new_kb,
+        "seen_decisions": seen_decisions + new_decisions,
+        "seen_feedback": list(prev_state.get("seen_feedback") or []),
+        "seen_conflicts": conflicts,
+    }
+
+    if not (section_blocks or new_decisions or new_conflicts or new_kb):
+        return "", next_state
+
+    if not (section_blocks or new_decisions):
+        text = "\n".join([hdr, *new_conflicts, *new_kb])
+    else:
+        parts = [hdr, *section_blocks]
+        if new_decisions:
+            parts.append("\n".join([labels.get("decisions", "研究者的决定"), *new_decisions]))
+        if new_conflicts:
+            parts.append("\n".join(new_conflicts))
+        if new_kb:
+            parts.append("\n".join(new_kb))
+        text = "\n\n".join(parts)
+
+    if budget > 0 and len(text) > budget:
+        text = text[: max(0, budget - 1)].rstrip() + "…"
+    return text, next_state
+
+
+def _default_delta_state_path() -> Path:
+    pid = rds_profile.profile_id()
+    suffix = "" if pid == "public" else f"_{pid}"
+    return Path(tempfile.gettempdir()) / f"rds_experience_brief_state{suffix}.json"
+
+
+def build_delta(
+    prompt: str,
+    cwd: str | Path | None,
+    *,
+    session: str = "default",
+    cycle: str = "",
+    state_file: Path | None = None,
+    delta_header: str | None = None,
+) -> str:
+    """Emit full brief on first call or new compaction cycle, else only structural deltas."""
+    full = build(prompt, cwd)
+    if not full:
+        return ""
+    path = state_file or _default_delta_state_path()
+    try:
+        store = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+        if not isinstance(store, dict):
+            store = {}
+    except (OSError, ValueError):
+        store = {}
+
+    parsed = parse_sections(full)
+    rec = store.get(session)
+    need_full = (
+        not isinstance(rec, dict)
+        or not isinstance(rec.get("sections"), dict)
+        or (bool(cycle) and rec.get("cycle") != cycle)
+    )
+    if need_full:
+        out = full
+        next_rec: dict[str, object] = {
+            "cycle": cycle,
+            "sections": parsed["sections"],
+            "seen_kb": list(parsed["kb"]),  # type: ignore[arg-type]
+            "seen_decisions": list(parsed["decisions"]),  # type: ignore[arg-type]
+            "seen_feedback": list(parsed["feedback"]),  # type: ignore[arg-type]
+            "seen_conflicts": list(parsed["conflicts"]),  # type: ignore[arg-type]
+        }
+    else:
+        out, next_state = render_delta(rec, parsed, delta_header=delta_header)
+        if out and len(out) >= len(full):
+            out = full
+        next_rec = {"cycle": cycle or str(rec.get("cycle") or ""), **next_state}
+
+    store[session] = next_rec
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".brief.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return out
+
+
 def check_config(cwd: str | Path | None) -> tuple[bool, list[str]]:
     """Validate the inputs configured for a project's brief."""
     path = find_config(cwd if cwd is not None else Path.cwd())
@@ -530,17 +789,38 @@ def check_config(cwd: str | Path | None) -> tuple[bool, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", required=True, help="validate the project's brief inputs")
-    parser.add_argument("cwd", nargs="?", type=Path, default=Path.cwd())
+    parser.add_argument("--check", action="store_true", help="validate the project's brief inputs")
+    parser.add_argument("--cwd", dest="cwd_opt", type=Path, help="project directory to inspect or emit a brief for")
+    parser.add_argument("--prompt", default="", help="current user prompt for knowledge/decision matching")
+    parser.add_argument("--delta", action="store_true", help="emit only changes since the last call in the same cycle")
+    parser.add_argument("--session", default="default", help="session key for --delta state tracking")
+    parser.add_argument("--cycle", default="", help="compaction cycle identifier; changing it emits a fresh full brief")
+    parser.add_argument("--state-file", type=Path, help="override state file path for --delta")
+    parser.add_argument("cwd", nargs="?", type=Path, default=None)
     args = parser.parse_args(argv)
-    ok, issues = check_config(args.cwd)
-    if ok:
-        print(f"BRIEF CHECK OK ({find_config(args.cwd)})")
+    target_cwd = args.cwd_opt or args.cwd or Path.cwd()
+    if args.check:
+        ok, issues = check_config(target_cwd)
+        if ok:
+            print(f"BRIEF CHECK OK ({find_config(target_cwd)})")
+        else:
+            print("BRIEF CHECK FAIL")
+            for issue in issues:
+                print(f"  - {issue}")
+        return 0 if ok else 1
+    if args.delta:
+        out = build_delta(
+            args.prompt,
+            target_cwd,
+            session=args.session,
+            cycle=args.cycle,
+            state_file=args.state_file,
+        )
     else:
-        print("BRIEF CHECK FAIL")
-        for issue in issues:
-            print(f"  - {issue}")
-    return 0 if ok else 1
+        out = build(args.prompt, target_cwd)
+    if out:
+        print(out)
+    return 0
 
 
 if __name__ == "__main__":
