@@ -301,3 +301,67 @@ def test_colab_runner_keep_session_and_remote_dir_isolation(tmp_path):
     assert sibling.read_text(encoding="utf-8") == "other job"
     events = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
     assert "stop" not in events and "new" not in events
+
+
+def test_local_gpu_safety_admission_exclusive_lock_and_execution(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    repo = tmp_path / "repo"
+    out_dir = tmp_path / "out"
+    repo.mkdir()
+    marker = out_dir / "ran.txt"
+    (repo / "local_job.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    local_json = tmp_path / "local_gpu.json"
+    monkeypatch.setenv("COLAB_HUB_LOCAL_GPU_JSON_FILE", str(local_json))
+
+    def _sub(name):
+        return hub["main"]([
+            "--hub-dir", str(hub_dir), "submit", "--repo-root", str(repo),
+            "--script", "local_job.py", "--out-dir", str(out_dir), "--name", name,
+            "--gpus", "LOCAL", "--no-smoke", "--no-dispatch", "--no-daemon",
+        ])
+
+    # 1. External busy process blocks admission
+    local_json.write_text(json.dumps({
+        "name": "RTX 5090", "gpu_util": 84.0, "mem_util": 60.0,
+        "mem_used_mib": 19000.0, "free_mib": 13000.0, "mem_total_mib": 32607.0, "temp_c": 68.0,
+    }), encoding="utf-8")
+    assert _sub("loc1") == 0
+    hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    j1 = jobs_by_name(tmp_path)["loc1"]
+    assert j1["status"] == "queued" and "busy" in j1["last_note"]
+
+    # 2. Thermal cap (>=80C) blocks admission even when idle
+    local_json.write_text(json.dumps({
+        "name": "RTX 5090", "gpu_util": 2.0, "mem_util": 3.0,
+        "mem_used_mib": 1200.0, "free_mib": 31000.0, "mem_total_mib": 32607.0, "temp_c": 82.0,
+    }), encoding="utf-8")
+    hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    j1 = jobs_by_name(tmp_path)["loc1"]
+    assert j1["status"] == "queued" and "82C" in j1["last_note"]
+
+    # 3. Idle & cool admits first job, exclusive lock blocks second job
+    local_json.write_text(json.dumps({
+        "name": "RTX 5090", "gpu_util": 3.0, "mem_util": 4.0,
+        "mem_used_mib": 1200.0, "free_mib": 31000.0, "mem_total_mib": 32607.0, "temp_c": 52.0,
+    }), encoding="utf-8")
+    assert _sub("loc2") == 0
+    hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    jobs = jobs_by_name(tmp_path)
+    assert jobs["loc1"]["status"] == "running" and jobs["loc1"]["allocated_gpu"] == "LOCAL"
+    assert jobs["loc2"]["status"] == "queued" and "exclusive lock" in jobs["loc2"]["last_note"]
+
+    # 4. Opt-in co-packing admission works only when both jobs allow share_local
+    ok_share, _ = hub["evaluate_local_admission"](
+        [{"vram_gb": 4.0, "share_local": True, "exclusive": False}],
+        {"vram_gb": 4.0, "share_local": True, "exclusive": False},
+        {"gpu_util": 20.0, "mem_util": 25.0, "mem_used_mib": 5000.0, "free_mib": 25000.0, "temp_c": 60.0},
+    )
+    assert ok_share is True
+
+    # 5. Running local job executes locally without WSL and marks done
+    assert hub["_run_job"](hub_dir, None, jobs["loc1"]["id"]) == 0
+    assert marker.read_text(encoding="utf-8") == "ok"
+    assert jobs_by_name(tmp_path)["loc1"]["status"] == "done"

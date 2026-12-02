@@ -25,6 +25,7 @@ sys.dont_write_bytecode = True
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 EXEMPLARS = SKILL_ROOT / "references" / "exemplars"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "rds" / "exemplar-papers"
 USER_AGENT = "paper-write-exemplar-fetch/1.0"
 _WORD = re.compile(r"[a-z0-9]+")
 _LIGATURES = {"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl"}
@@ -139,7 +140,8 @@ def fetch_all(entries: list[dict], papers_dir: Path, timeout: int = 180, min_sco
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manifest", type=Path, default=EXEMPLARS / "papers.json")
-    ap.add_argument("--papers-dir", type=Path, default=EXEMPLARS / "papers")
+    ap.add_argument("--papers-dir", type=Path, default=DEFAULT_CACHE_DIR,
+                    help="destination cache directory (kept outside skills/ to avoid bloating skill sync)")
     ap.add_argument("--only", nargs="*", help="ids to fetch (default: all)")
     ap.add_argument("--timeout", type=int, default=180)
     args = ap.parse_args(argv)

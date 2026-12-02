@@ -30,7 +30,13 @@ import rds_profile  # noqa: E402
 BOARD = "00-Colab任务调度台.md"
 STRATEGIES = ("primary-first", "balanced")
 HUB_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error)
-GPUS = {"H100", "A100", "L4", "T4"}
+GPUS = {"H100", "A100", "L4", "T4", "LOCAL"}
+LOCAL_ACCOUNT = "local"
+LOCAL_SESSION = "local_gpu"
+LOCAL_MAX_TEMP_C = 80
+LOCAL_IDLE_MAX_UTIL = 15.0
+LOCAL_IDLE_MAX_MEM_MIB = 4096.0
+LOCAL_VRAM_RESERVE_MIB = 6144.0
 RETAIN_TIERS = {"H100", "A100"}
 DEFAULT_IDLE_LEASE_SEC = 7200
 HEARTBEAT_INTERVAL_SEC = 480
@@ -161,6 +167,7 @@ def _load_proofline():
 def build_workload_profile(args):
     workload = {key: getattr(args, key) for key in
                 ("vram_gb", "compute_pct", "bw_pct", "max_slowdown", "pack_high_gpu")}
+    workload["share_local"] = bool(getattr(args, "share_local", False))
     if (not all(math.isfinite(v) for k, v in workload.items() if k != "pack_high_gpu")
             or args.vram_gb <= 0 or not 0 <= args.compute_pct <= 100 or not 0 <= args.bw_pct <= 100
             or args.max_slowdown < 1 or args.idle_lease_sec < 0):
@@ -258,6 +265,70 @@ def _keepalive_session(session):
     print(f"Colab keepalive {session} exited {result.returncode}: {result.stderr}", file=sys.stderr)
     return None
 
+def probe_local_gpu():
+    """Query live local NVIDIA GPU metrics to guard against OOM/overheat/untracked jobs."""
+    if fixture := os.environ.get("COLAB_HUB_LOCAL_GPU_JSON_FILE"):
+        raw = Path(fixture).read_text(encoding="utf-8-sig").strip()
+        return json.loads(raw) if raw and raw != "null" else None
+    query = [
+        "nvidia-smi",
+        "--query-gpu=name,utilization.gpu,utilization.memory,memory.used,memory.free,memory.total,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        res = subprocess.run(query, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+    if len(parts) < 7:
+        return None
+    try:
+        return {
+            "name": parts[0],
+            "gpu_util": float(parts[1]),
+            "mem_util": float(parts[2]),
+            "mem_used_mib": float(parts[3]),
+            "free_mib": float(parts[4]),
+            "mem_total_mib": float(parts[5]),
+            "temp_c": float(parts[6]),
+        }
+    except ValueError:
+        return None
+
+
+def evaluate_local_admission(existing_workloads, candidate_workload, live_metrics, *,
+                             max_temp_c=LOCAL_MAX_TEMP_C, max_idle_util=LOCAL_IDLE_MAX_UTIL,
+                             max_idle_mem_mib=LOCAL_IDLE_MAX_MEM_MIB, vram_reserve_mib=LOCAL_VRAM_RESERVE_MIB):
+    """Hard safety gate for local GPU scheduling (default exclusive; blocks external busy GPU & thermal risk)."""
+    if live_metrics is None:
+        return False, "local GPU unavailable"
+    temp_c = float(live_metrics.get("temp_c", 0.0))
+    if temp_c >= max_temp_c:
+        return False, f"local GPU temp {temp_c:.0f}C >= {max_temp_c}C safety cap"
+    need_mib = _workload_vram(candidate_workload) * 1024.0
+    free_mib = float(live_metrics.get("free_mib", 0.0))
+    gpu_util = float(live_metrics.get("gpu_util", 0.0))
+    mem_util = float(live_metrics.get("mem_util", 0.0))
+    mem_used_mib = float(live_metrics.get("mem_used_mib", 0.0))
+    if not existing_workloads:
+        if gpu_util > max_idle_util or mem_used_mib > max_idle_mem_mib:
+            return False, f"local GPU busy (util={gpu_util:.0f}%, mem={mem_used_mib:.0f}MiB)"
+        if free_mib < need_mib + vram_reserve_mib:
+            return False, f"insufficient local VRAM ({free_mib:.0f}MiB free, need {need_mib + vram_reserve_mib:.0f}MiB)"
+        return True, "allocated local GPU (exclusive)"
+    # Default exclusive on local GPU; co-packing requires explicit opt-in from every local job and generous headroom.
+    all_w = [*existing_workloads, candidate_workload]
+    if any(w.get("exclusive") or not w.get("share_local") for w in all_w):
+        return False, "local GPU exclusive lock held"
+    if temp_c >= max_temp_c - 2:
+        return False, f"local GPU temp {temp_c:.0f}C too warm for co-packing"
+    if max(gpu_util, mem_util) > 65.0 or free_mib < need_mib + vram_reserve_mib:
+        return False, "insufficient local GPU headroom for co-packing"
+    return True, "co-packed on local GPU (--share-local)"
+
+
 def probe_remote_gpu(session):
     query = ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,memory.free",
              "--format=csv,noheader,nounits"]
@@ -345,9 +416,12 @@ def _reconcile(db):
                 db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
 
 def _allocate(job, candidates, session):
+    colab_tiers = [t for t in job["gpus"].split(",") if t != "LOCAL"]
+    if not colab_tiers:
+        return None, None, "waiting for local GPU"
     if not candidates:
         return None, None, "all accounts at capacity or below CU threshold"
-    for tier in job["gpus"].split(","):
+    for tier in colab_tiers:
         for account in candidates:
             args = ["new", session, "--if-missing", "--cached", "--account", account,
                     "--allow-other-account", "--", "--gpu", tier]
@@ -365,7 +439,7 @@ def _allocate(job, candidates, session):
             if result.returncode != 69:
                 detail = result.stderr.strip() or f"exit {result.returncode}"
                 return None, None, f"allocation {tier} on {account}: {detail}"
-    return None, None, f"waiting for {job['gpus']} across {len(candidates)} account(s)"
+    return None, None, f"waiting for {','.join(colab_tiers)} across {len(candidates)} account(s)"
 
 def _spawn(hub_dir, vault, *args):
     cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()), "--hub-dir", str(hub_dir)]
@@ -403,7 +477,8 @@ def _active_by_session(db):
 
 def _vm_counts(db):
     return Counter(account for _, account in db.execute("""SELECT COALESCE(session, id), account
-        FROM jobs WHERE status='running' UNION SELECT session, account FROM leases"""))
+        FROM jobs WHERE status='running' AND account != ?
+        UNION SELECT session, account FROM leases""", (LOCAL_ACCOUNT,)))
 
 def _maintain_leases(db, *, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
@@ -472,7 +547,16 @@ def _mark_lease_idle(db, session):
                   WHERE session=? AND (idle_since IS NULL OR idle_since>=0)""", (now, session, now, session))
 
 def _keep_gpu(job, gpu):
+    if gpu == "LOCAL":
+        return False
     return job["keep_session"] == 1 or (job["keep_session"] == -1 and gpu in RETAIN_TIERS)
+
+
+def _try_local_allocation(db, job, live_local):
+    existing = [dict(json.loads(row["workload_json"]), exclusive=bool(row["exclusive"]))
+                for row in db.execute("SELECT workload_json, exclusive FROM jobs WHERE allocated_gpu='LOCAL' AND status='running'")]
+    candidate = dict(json.loads(job["workload_json"]), exclusive=bool(job["exclusive"]))
+    return evaluate_local_admission(existing, candidate, live_local)
 
 def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers, *, reuse=False):
     with db:
@@ -511,12 +595,22 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
             return _summary(db, fetch_pool_state(hub_dir, force_live_usage=force_refresh), vault)
         _reconcile(db)
         released = _maintain_leases(db)
-        pool = fetch_pool_state(hub_dir, force_live_usage=force_refresh or released)
+        queued_jobs = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, created_at, id").fetchall()
+        needs_colab = any(any(t != "LOCAL" for t in j["gpus"].split(",")) for j in queued_jobs) or bool(
+            db.execute("SELECT 1 FROM jobs WHERE status='running' AND allocated_gpu!='LOCAL' UNION ALL SELECT 1 FROM leases LIMIT 1").fetchone()
+        )
+        try:
+            pool = fetch_pool_state(hub_dir, force_live_usage=force_refresh or released)
+        except HUB_ERRORS:
+            if needs_colab:
+                raise
+            pool = {"accounts": [], "limits": {"max_per_account": 5, "max_sessions": 16}, "total": {"assignments": 0}}
         running = _vm_counts(db)
         cap = int((pool.get("limits") or {}).get("max_sessions") or 16)
         accounts = {a["name"]: a for a in pool.get("accounts") or []}
         total = _total_vms(pool, running)
-        for job in db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, created_at, id").fetchall():
+        local_metrics = probe_local_gpu() if any("LOCAL" in j["gpus"].split(",") for j in queued_jobs) else None
+        for job in queued_jobs:
             wait = job["max_wait_sec"]
             age = (datetime.now() - datetime.fromisoformat(job["created_at"])).total_seconds()
             if 0 < wait < age:
@@ -524,22 +618,50 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                     db.execute("UPDATE jobs SET status='failed', finished_at=?, last_note=? WHERE id=? AND status='queued'",
                                (_now(), f"exceeded max_wait_sec ({wait}s)", job["id"]))
                 continue
-            lease, note = _find_lease(db, job, accounts)
-            if lease and _activate(db, hub_dir, vault, job, lease["session"], lease["account"], lease["gpu"],
-                                   note, spawn_workers, reuse=True):
-                continue
-            if total < cap:
-                candidates = rank_accounts(pool, hub_running_counts=running, strategy=job["strategy"])
-                name = re.sub(r"[^A-Za-z0-9_]+", "_", job["name"])[:16]
-                session = job["session"] or f"hub_{name}_{job['id'][-6:]}"
-                account, gpu, note = _allocate(job, candidates, session)
-                if not account:
+            tiers = job["gpus"].split(",")
+            wants_local = "LOCAL" in tiers
+            colab_tiers = [t for t in tiers if t != "LOCAL"]
+            # Local-first when LOCAL is explicitly first in --gpus (or local-only).
+            if wants_local and tiers[0] == "LOCAL":
+                admits, lnote = _try_local_allocation(db, job, local_metrics)
+                if admits and _activate(db, hub_dir, vault, job, LOCAL_SESSION, LOCAL_ACCOUNT, "LOCAL",
+                                        lnote, spawn_workers):
+                    local_metrics = probe_local_gpu()
+                    continue
+                if not colab_tiers:
                     with db:
                         db.execute("UPDATE jobs SET attempts=attempts+1, last_note=? WHERE id=? AND status='queued'",
-                                   (note, job["id"]))
-                elif _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers):
-                    running[account] = _vm_count(accounts[account], running) + 1
-                    total += 1
+                                   (lnote, job["id"]))
+                    continue
+            if colab_tiers:
+                lease, note = _find_lease(db, job, accounts)
+                if lease and _activate(db, hub_dir, vault, job, lease["session"], lease["account"], lease["gpu"],
+                                       note, spawn_workers, reuse=True):
+                    continue
+                if total < cap:
+                    candidates = rank_accounts(pool, hub_running_counts=running, strategy=job["strategy"])
+                    name = re.sub(r"[^A-Za-z0-9_]+", "_", job["name"])[:16]
+                    session = job["session"] or f"hub_{name}_{job['id'][-6:]}"
+                    account, gpu, note = _allocate(job, candidates, session)
+                    if account and _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers):
+                        running[account] = _vm_count(accounts[account], running) + 1
+                        total += 1
+                        continue
+                else:
+                    note = f"global session cap {cap} reached"
+            else:
+                note = "waiting for local GPU"
+            # Fallback to local GPU if LOCAL was listed after Colab tiers (e.g. H100,A100,LOCAL).
+            if wants_local and tiers[0] != "LOCAL":
+                admits, lnote = _try_local_allocation(db, job, local_metrics)
+                if admits and _activate(db, hub_dir, vault, job, LOCAL_SESSION, LOCAL_ACCOUNT, "LOCAL",
+                                        lnote, spawn_workers):
+                    local_metrics = probe_local_gpu()
+                    continue
+                note = f"{note}; {lnote}"
+            with db:
+                db.execute("UPDATE jobs SET attempts=attempts+1, last_note=? WHERE id=? AND status='queued'",
+                           (note, job["id"]))
         return _summary(db, pool, vault, running=running, total=total)
 
 def _total_vms(pool, running):
@@ -625,9 +747,27 @@ def render_board(vault, state, running):
             lines.append("- 暂无")
 
     vault_path = Path(vault)
+    local_live = probe_local_gpu()
+    local_running = [j for j in state["jobs"] if j["status"] == "running" and j.get("allocated_gpu") == "LOCAL"]
+    local_queued = [j for j in state["jobs"] if j["status"] == "queued" and "LOCAL" in str(j.get("gpus", "")).split(",")]
+    local_gpu_state = None
+    if local_live or local_running or local_queued:
+        util = float((local_live or {}).get("gpu_util", 0.0))
+        used = float((local_live or {}).get("mem_used_mib", 0.0))
+        lstatus = "running" if local_running else ("busy" if (util > LOCAL_IDLE_MAX_UTIL or used > LOCAL_IDLE_MAX_MEM_MIB) else "idle")
+        local_gpu_state = {
+            "name": (local_live or {}).get("name", "Local GPU"),
+            "status": lstatus,
+            "util_pct": util,
+            "mem_used_mib": used,
+            "mem_total_mib": float((local_live or {}).get("mem_total_mib", 0.0)),
+            "temp_c": float((local_live or {}).get("temp_c", 0.0)),
+            "active_job": f"{local_running[0]['project']}/{local_running[0]['name']}" if local_running else "",
+            "queued": len(local_queued),
+        }
     state_json = {
         "updated": now_str, "total_cu": total_cu, "active_vms": state["active"], "queued": state["queued"],
-        "cap": cap, "accounts": acc_rows, "leases": lease_rows, "jobs": job_rows,
+        "cap": cap, "local_gpu": local_gpu_state, "accounts": acc_rows, "leases": lease_rows, "jobs": job_rows,
     }
     html_mode = (rds_profile.profile_str("dashboard_format", "").lower() == "html"
                  or ((vault_path / "00-科研指挥台.html").is_file() and not (vault_path / BOARD).is_file()))
@@ -657,6 +797,8 @@ def _run_job(hub_dir, vault, job_id):
         job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         leased = _keep_gpu(job, job["allocated_gpu"]) or bool(
             db.execute("SELECT 1 FROM leases WHERE session=?", (job["session"],)).fetchone())
+    if job["allocated_gpu"] == "LOCAL":
+        return _run_local_job(hub_dir, vault, job)
     args = ["bash", _shell_path(HERE / "colab_runner.sh"), "--repo-root", _shell_path(Path(job["repo_root"])),
             "--script", job["script"], "--pack", job["pack"], "--out-dir", _shell_path(Path(job["out_dir"])),
             "--session", job["session"], "--account", job["account"], "--gpu", job["allocated_gpu"],
@@ -697,6 +839,44 @@ def _run_job(hub_dir, vault, job_id):
         dispatch_tick(hub_dir, vault=vault, force_refresh=True)
     except HUB_ERRORS as exc:
         print(f"Colab backfill failed: {exc}", file=sys.stderr)
+    return rc
+
+
+def _run_local_job(hub_dir, vault, job):
+    repo_root = Path(job["repo_root"])
+    out_dir = Path(job["out_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(repo_root / job["script"])]
+    if job["script_args"]:
+        cmd.extend(shlex.split(job["script_args"]))
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1", RDS_OUT_DIR=str(out_dir))
+    log = hub_dir / "logs" / f"{job['id']}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("ab") as stream:
+        try:
+            proc = subprocess.Popen(cmd, cwd=repo_root, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=stream, stderr=subprocess.STDOUT)
+            previous = signal.signal(signal.SIGTERM, lambda *_: proc.terminate()) if os.name != "nt" else None
+            try:
+                rc = proc.wait(timeout=job["timeout_sec"] or None)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                rc = 124
+            finally:
+                if previous is not None:
+                    signal.signal(signal.SIGTERM, previous)
+            note = f"local exited {rc}"
+        except OSError as exc:
+            rc, note = 1, f"cannot launch local job: {exc}"
+            stream.write((note + "\n").encode("utf-8"))
+    with _db(hub_dir) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _finish(db, job, rc, 0, note)
+    try:
+        dispatch_tick(hub_dir, vault=vault)
+    except HUB_ERRORS as exc:
+        print(f"Local hub backfill failed: {exc}", file=sys.stderr)
     return rc
 
 def _resolve_vault(vault):
@@ -869,6 +1049,8 @@ def _parser():
     for flag, default in (("--vram-gb", 6.0), ("--compute-pct", 30.0), ("--bw-pct", 30.0), ("--max-slowdown", 1.20)):
         submit.add_argument(flag, type=float, default=default)
     submit.add_argument("--exclusive", action="store_true")
+    submit.add_argument("--share-local", action="store_true",
+                        help="opt-in to share local GPU with another --share-local job when VRAM/temp headroom allows")
     submit.add_argument("--pack-high-gpu", action=argparse.BooleanOptionalAction, default=True)
     submit.add_argument("--keep-gpu", action=argparse.BooleanOptionalAction, default=None)
     submit.add_argument("--idle-lease-sec", type=int, default=DEFAULT_IDLE_LEASE_SEC)

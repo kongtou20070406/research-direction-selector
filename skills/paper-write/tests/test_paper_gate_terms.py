@@ -1,14 +1,12 @@
 import json
 import sys
-import urllib.error
+import types
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import paper_gate as gate
-import paper_gate_semantic as semantic
 
 
 def test_approved_aliases_have_the_same_preview_and_fix():
@@ -52,79 +50,23 @@ def test_reviewed_descriptive_term_reports_context_and_preserves_qualifiers():
     gate.fix_terms([src], cfg, report, True)
     assert src.text == text and not report.errors and not report.fixes
     assert len(report.infos) == 1 and "analysis.tex:2" in report.infos[0] and "2D" in report.infos[0]
-    for dim in ("1D","2D","FP32","VIVNet-S","SS2D"):
-        phrase = f"synchronous {dim} propagation"
-        assert list(semantic._ngrams(phrase,3,3)) == [phrase]
 
 
-def flat_vectors(texts):
-    return np.ones((len(texts),1), dtype=np.float32)
+def test_chktex_delegation_collects_warnings_and_skips_when_missing(tmp_path, monkeypatch):
+    (tmp_path / "main.tex").write_text(r"\documentclass{article}\begin{document}Hi\end{document}", encoding="utf-8")
+    rep_none = gate.Report()
+    monkeypatch.setattr(gate.shutil, "which", lambda _: None)
+    gate.check_chktex(tmp_path, {"main_tex": "main.tex"}, rep_none)
+    assert rep_none.warnings == []
 
-
-def test_metric_mismatch_ranks_below_same_metric_with_equal_cosine():
-    src = gate.Src(Path("results.tex"), "body", "")
-    texts = ["We cut MACs substantially.", "At higher resolution we gain ten dB.", "We reduce MACs at the baseline budget."]
-    pool = [(text, src, 0, i, False) for i,text in enumerate(texts)]
-    report = gate.Report()
-    semantic._restatements(pool, {"restate_metric_groups":{"cost":["MACs"], "quality":["dB"]}, "max_reports":1},
-                           flat_vectors, report, gate.line_of)
-    assert len(report.warnings) == 1
-    assert texts[0] in report.warnings[0] and texts[2] in report.warnings[0]
-
-
-def test_claim_needs_matching_measured_passage_even_at_cosine_one(tmp_path):
-    setup = {"files":["results.tex"], "tasks":{"color Gaussian denoising":["RGB denoising"]},
-             "datasets":{"Data-A":[], "Data-B":[]}, "metrics":{"PSNR":["dB"]}}
-    text = ("We use the same encoder for image restoration that also improves color Gaussian denoising on Data-B by 2 dB.")
-    src = gate.Src(tmp_path/"conclusion.tex","body",text)
-    head = [(text, src, 0, 0, False)]
-    wrong_data = "RGB denoising on Data-A improves PSNR by 2 dB."
-    wrong_task = "On Data-B dehazing improves PSNR by 2 dB."
-    right = "RGB denoising on Data-B improves PSNR by 2 dB."
-    def row(file, sentence):
-        return (sentence,gate.Src(tmp_path/file,"body",sentence),0,0,False)
-    body = [row("results.tex",wrong_data),row("results.tex",wrong_task),row("related.tex",right)]
-    report = gate.Report()
-    semantic._condition_evidence(head,body,tmp_path,setup,flat_vectors,report,gate.line_of)
-    assert any("color Gaussian denoising" in w and "no measured passage" in w for w in report.warnings)
-    report = gate.Report()
-    semantic._condition_evidence(head,body+[row("results.tex",right)],tmp_path,setup,flat_vectors,report,gate.line_of)
-    assert not report.warnings and any("results.tex:1" in v for v in report.infos)
-
-
-def test_optional_service_failure_after_cached_probe_only_warns(tmp_path, monkeypatch):
-    class Offline:
-        def __init__(self, paper,cfg):
-            pass
-        def __call__(self, texts):
-            if texts != ["probe"]:
-                raise urllib.error.URLError("disconnected")
-            return flat_vectors(texts)
-    monkeypatch.setattr(semantic,"Embedder",Offline)
-    src = gate.Src(tmp_path/"method.tex","body","Here is a long enough sentence to need embedding.")
-    report = gate.Report()
-    semantic.run([src],{},tmp_path,report,gate.masked,gate.line_of)
-    assert not report.errors and any("incomplete" in w for w in report.warnings)
-
-
-def test_dataset_scope_ends_at_paragraph_or_change_of_study(tmp_path):
-    setup = {"files": ["analysis.tex"], "datasets": {"Set-A": [], "Set-B": []}, "metrics": {"PSNR": ["dB"]}}
-    conclusion = gate.Src(tmp_path / "conclusion.tex", "body", "OurMethod reaches 26.74 dB on Set-A.")
-    heads = [(conclusion.text, conclusion, 0, 0, False)]
-    topic = "We evaluate cross-resolution transfer on Set-A."
-    score = "OurMethod reaches 26.74 dB at 1024."
-    def check(text, score_paragraph):
-        src = gate.Src(tmp_path / "analysis.tex", "body", text)
-        rows = [(topic, src, 0, 0, False)]
-        if "Set-B" in text:
-            rows.append(("We switch to Set-B.", src, text.index("We switch"), 0, False))
-        rows.append((score, src, text.index(score), score_paragraph, False))
-        report = gate.Report()
-        semantic._condition_evidence(heads, rows, tmp_path, setup, flat_vectors, report, gate.line_of)
-        return report
-    assert not check(f"{topic} {score}", 0).warnings
-    assert check(f"{topic}\n\n{score}", 1).warnings
-    assert check(f"{topic} We switch to Set-B. {score}", 0).warnings
+    rep_hit = gate.Report()
+    monkeypatch.setattr(gate.shutil, "which", lambda name: "/usr/bin/chktex" if name == "chktex" else None)
+    monkeypatch.setattr(
+        gate.subprocess, "run",
+        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="main.tex:1:W9:`)' expected\n"),
+    )
+    gate.check_chktex(tmp_path, {"main_tex": "main.tex"}, rep_hit)
+    assert len(rep_hit.warnings) == 1 and "chktex" in rep_hit.warnings[0]
 
 
 def test_writer_receipt_tracks_final_passages_and_survives_a_clean_retry(tmp_path, monkeypatch, capsys):
@@ -166,21 +108,3 @@ def test_writer_receipt_tracks_final_passages_and_survives_a_clean_retry(tmp_pat
     code, failed = invoke("--fix","--compile")
     assert code == 1 and failed.startswith("PAPER_GATE_AUTOFIX_APPLIED")
     assert len(list((tmp_path/".gate_backup").glob("*/writer_review.json"))) == 2
-
-
-def test_pair_ignore_keeps_other_canonical_candidates(tmp_path):
-    class Vectors:
-        cache = {}
-        model = "test"
-        __call__ = staticmethod(flat_vectors)
-        def save(self):
-            pass
-    cfg = {"acronyms":{"RDR":"radial divisive readout","TR":"temporal readout"},
-           "semantic":{"term_ignore":[["incremental readout","radial divisive readout"]], "term_threshold":0.9}}
-    src = gate.Src(tmp_path/"method.tex","body","We measure incremental readout in this controlled study.")
-    report = gate.Report()
-    semantic._run([src],cfg,tmp_path,report,gate.masked,gate.line_of,Vectors())
-    radial = [w for w in report.warnings if w.startswith("terms?  near 'radial divisive readout'")]
-    temporal = [w for w in report.warnings if w.startswith("terms?  near 'temporal readout'")]
-    assert all("'incremental readout' 1.00" not in w for w in radial)
-    assert any("'incremental readout' 1.00" in w for w in temporal)

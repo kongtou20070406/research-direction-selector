@@ -38,11 +38,63 @@ FAILED = {"fail", "failed", "error", "失败"}
 INACTIVE_STATUSES = {"paused", "archived"}
 
 
-def _load_vault_html():
-    spec = importlib.util.spec_from_file_location("vault_html", Path(__file__).with_name("vault_html.py"))
+def _load_sibling(name):
+    path = Path(__file__).with_name(f"{name}.py")
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(f"cc_{name}", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_vault_html():
+    return _load_sibling("vault_html")
+
+
+def _polish_alert(name, root):
+    if root is None:
+        return ""
+    ledger = root / "ledger" / "experiments.jsonl"
+    if not ledger.is_file():
+        return ""
+    mod = _load_sibling("polish_check")
+    if mod is None:
+        return ""
+    try:
+        rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        res = mod.check(rows)
+    except Exception:
+        return ""
+    if not res.get("flagged"):
+        return ""
+    run = res.get("run") or []
+    span = f"{run[0]}–{run[-1]}" if len(run) >= 2 else (run[0] if run else "")
+    return f"连续调参提醒（{name}）：近 {len(run)} 次（{span}）集中于 {res.get('family', '同方法')}，建议对照核心问题复盘"
+
+
+def _project_retro(name, root):
+    if root is None or not root.is_dir():
+        return None
+    if not any((root / p).exists() for p in ("ledger/gpt_experience.jsonl", "ledger/experiments.jsonl", "scripts")):
+        return None
+    doc_path = ROOT_SCRIPTS / "doctor.py"
+    if not doc_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("cc_doctor", doc_path)
+        doc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(doc)
+        status, details = doc._retro(root)
+    except Exception:
+        return None
+    workers = next((d.split(": ", 1)[1] for d in details if d.startswith("workers: ")), "")
+    exps = next((d.split(": ", 1)[1] for d in details if d.startswith("experiments: ")), "")
+    glue = next((d.split(": ", 1)[1] for d in details if d.startswith("project glue scripts: ")), "")
+    proposals = [d.split(": ", 1)[1] for d in details if d.startswith("delta proposal: ")]
+    if not any((workers, exps, glue, proposals)):
+        return None
+    return {"project": name, "status": status, "workers": workers, "experiments": exps, "glue": glue, "proposals": proposals}
 
 
 def read_text(path):
@@ -470,6 +522,7 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
             f"{library}/{OVERVIEW}" if library and (vault / library).is_dir() else ""
         )
         panel_rel = f"{library}/90-自动生成/进展面板.html" if library and (vault / library / "90-自动生成/进展面板.html").is_file() else ""
+        tree_rel = f"{library}/90-自动生成/研究树看板.html" if library and (vault / library / "90-自动生成/研究树看板.html").is_file() else ""
         desc = str(config.get("description") or "").strip()
 
         if role == "tool":
@@ -528,6 +581,7 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
             "library": library,
             "overview_rel": overview_rel,
             "panel_rel": panel_rel,
+            "tree_rel": tree_rel,
             "root": str(raw_root or ""),
             "root_uri": root_uri,
             "kb_count": counts.get(name, 0),
@@ -550,6 +604,17 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
     for ns in north_star_actions(vault, projects, today):
         actions_md.append(ns)
         actions_html.append({"level": "warn", "text": ns})
+    rsi_retro = []
+    for item in research_items:
+        if item["status"] in INACTIVE_STATUSES:
+            continue
+        p_root = (vault / item["root"]) if item["root"] else None
+        p_alert = _polish_alert(item["name"], p_root)
+        if p_alert:
+            actions_html.append({"level": "warn", "text": p_alert})
+        retro = _project_retro(item["name"], p_root)
+        if retro:
+            rsi_retro.append(retro)
     if failures:
         failed = "、".join(dict.fromkeys(failures))
         actions_md.append(f"复核失败检查（{failed}）" + (f"，见 {link(nightly_stem, '夜间状态')}" if nightly else ""))
@@ -562,6 +627,17 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
     gpu_line = local_gpu_banner(data)
     hub_board = read_text(vault / (COLAB_HUB_BOARD + ".md"))
     colab_snap = _load_colab_snapshot(vault, boards, hub_board)
+    if isinstance(colab_snap.get("local_gpu"), dict):
+        lg = colab_snap["local_gpu"]
+        merged_gpu = dict(gpu_info)
+        for k in ("util_pct", "mem_used_mib", "mem_total_mib", "temp_c", "active_job", "queued"):
+            if lg.get(k) is not None:
+                merged_gpu[k] = lg[k]
+        if lg.get("name") and not merged_gpu.get("name"):
+            merged_gpu["name"] = lg["name"]
+        if lg.get("status"):
+            merged_gpu["status"] = lg["status"]
+        gpu_info = merged_gpu
     colab_line = colab_status(boards, hub_board=hub_board)
     if colab_line.endswith("— · 活跃实例 —") and colab_snap.get("total_cu") is not None:
         colab_line = f"Colab 剩余 {float(colab_snap['total_cu']):.2f} CU · 活跃实例 {colab_snap.get('active_vms', 0)} · 排队 {colab_snap.get('queued', 0)}"
@@ -603,6 +679,7 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
             "research_projects": research_items,
             "tool_projects": tool_items,
             "reference_projects": ref_items,
+            "rsi_retro": rsi_retro,
             "quick_links": quick_links,
         },
     }

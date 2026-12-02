@@ -234,3 +234,53 @@ def test_theory_gate_code_symbol_binding(tmp_path):
                              "code_ref": "ref.py", "code_symbols": ["missing_sym"]}]}
     errs = tg.check_paper(tmp_path, bad_cfg)["errors"]
     assert any("missing_sym" in e for e in errs)
+
+
+def test_program_board_html_nightly_vault_and_watchexec(tmp_path, monkeypatch):
+    pb = _load("pb_html", "skills/research-gate/scripts/program_board.py")
+    nv = _load("nv_mod", "skills/research-gate/scripts/nightly_vault.py")
+    pgw = _load("pgw_we", "skills/paper-write/scripts/paper_gate_watch.py")
+
+    vault = tmp_path / "vault"
+    (vault / ".obsidian").mkdir(parents=True)
+    data = vault / "知识库/_数据"
+    data.mkdir(parents=True)
+    proj = tmp_path / "study"
+    proj.mkdir()
+    (proj / "ev.md").write_text("ok\n", encoding="utf-8")
+    (proj / "program.json").write_text(json.dumps({
+        "schema": "research-program/v1",
+        "program": "demo",
+        "focus": {"since": "2026-12-01", "active": ["P1"], "note": "focus P1"},
+        "north_star": {"current": "N@1", "versions": [{"id": "N@1", "date": "2026-12-01", "source": "GOAL", "statement": "main star"}]},
+        "propositions": [
+            {"id": "P1", "statement": "world model", "anchored_to": "N@1", "status": "partial", "claims": ["C1"]},
+            {"id": "P1.1", "statement": "leaf", "parent": "P1", "route": "R1", "anchored_to": "N@1", "status": "supported", "claims": ["C1"], "tractable": True},
+        ],
+        "claims": [{"id": "C1", "statement": "stable", "propositions": ["P1.1"], "route": "R1", "status": "supported", "strength": "observed", "evidence": ["ev.md"]}],
+        "routes": [{"id": "R1", "question": "q", "targets": ["P1"], "status": "active", "kill": {"falsifier": "f"}}],
+        "papers": [],
+        "contributors": [],
+    }, ensure_ascii=False), encoding="utf-8")
+    (data / "项目.json").write_text(json.dumps({
+        "demo": {"role": "research", "status": "active", "mode": "program", "root": str(proj), "library": "demo成果库"},
+    }, ensure_ascii=False), encoding="utf-8")
+    (data / "跨项目.jsonl").write_text(
+        json.dumps({"id": "X-001", "kind": "asset", "statement": "world model asset", "scope": "all",
+                    "status": "active", "evidence": ["ev.md"], "source": "demo", "date": "2026-12-02"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    html = pb.build_html(proj / "program.json", today="2026-12-02", knowledge_dir=data, vault_name="vault")
+    assert "pg-data" in html and "main star" in html and "P1.1" in html
+
+    res = nv.run_nightly(vault, today="2026-12-02", skip_colab=True, html_only=True)
+    assert res["errors"] == []
+    assert (vault / "demo成果库/90-自动生成/研究树看板.html").is_file()
+    assert (vault / "知识库/00-知识库浏览器.html").is_file()
+    assert (vault / "00-科研指挥台.html").is_file()
+    assert not (vault / "知识库/00-知识库总览.md").exists()
+
+    monkeypatch.setattr(pgw.shutil, "which", lambda name: "/usr/bin/watchexec" if name == "watchexec" else None)
+    cmd = pgw.watchexec_command([proj], quiet=15, fix=True, vault=vault)
+    assert cmd is not None and cmd[0] == "/usr/bin/watchexec" and "--debounce" in cmd and "--once" in cmd

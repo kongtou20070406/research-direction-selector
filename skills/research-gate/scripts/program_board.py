@@ -305,14 +305,148 @@ def build(program_path: Path, today: str | None = None, knowledge_dir: Path | No
     return render_board(prog, mod.review(prog, today=today), today, kb_entries=kb_entries)
 
 
+def build_html_payload(program_path: Path, today: str | None = None, knowledge_dir: Path | None = None,
+                       *, vault_name: str = "", dashboard_rel: str = "00-科研指挥台.html") -> dict:
+    mod = _program()
+    prog = mod.load(program_path)
+    today = today or _dt.date.today().isoformat()
+    agenda = mod.review(prog, today=today)
+    props = {p["id"]: p for p in prog.get("propositions", [])}
+    claims = {c["id"]: c for c in prog.get("claims", [])}
+    routes = {r["id"]: r for r in prog.get("routes", [])}
+    in_focus = focus_set(prog)
+
+    ns = prog.get("north_star") or {}
+    ns_id = ns.get("current", "")
+    ns_stmt = ns.get("statement", "")
+    for ver in ns.get("versions", []):
+        if ver.get("id") == ns_id:
+            ns_stmt = ver.get("statement", ns_stmt)
+            break
+
+    agenda_items, parked = [], []
+    for key, title, hint in AGENDA_ZH:
+        ids = agenda.get(key) or []
+        if in_focus is not None and key != "reanchor":
+            keep = [i for i in ids if _touches_focus(i, props, routes, in_focus)]
+            parked += [i for i in ids if i not in keep and i not in parked]
+            ids = keep
+        if ids:
+            agenda_items.append({
+                "key": key, "title": title, "hint": hint,
+                "items": [{"id": i, "statement": props.get(i, {}).get("statement", ""), "in_focus": in_focus is None or i in in_focus}
+                          for i in ids],
+            })
+
+    prop_rows = []
+    for p in prog.get("propositions", []):
+        p_claims = [
+            {"id": cid, "statement": claims.get(cid, {}).get("statement", ""),
+             "status": claims.get(cid, {}).get("status", "unknown"),
+             "strength": claims.get(cid, {}).get("strength", "")}
+            for cid in p.get("claims", [])
+        ]
+        prop_rows.append({
+            "id": p["id"], "parent": p.get("parent") or "", "route": p.get("route") or "",
+            "statement": p.get("statement", ""), "status": p.get("status", "open"),
+            "tractable": bool(p.get("tractable")), "in_focus": in_focus is None or p["id"] in in_focus,
+            "claims": p_claims,
+        })
+
+    route_rows = []
+    for r in prog.get("routes", []):
+        kill = r.get("kill", {})
+        budget = " / ".join(x for x in (f"{kill['budget_gpu_hours']} GPU·h" if "budget_gpu_hours" in kill else "",
+                                        kill.get("deadline", "")) if x)
+        route_rows.append({
+            "id": r["id"], "status": r.get("status", ""), "targets": list(r.get("targets", [])),
+            "falsifier": kill.get("falsifier", ""), "budget": budget, "cards": list(r.get("cards", [])),
+        })
+
+    paper_rows = []
+    for paper in prog.get("papers", []):
+        if paper.get("status") in ("merged", "abandoned"):
+            continue
+        missing = [
+            {"id": c, "statement": claims.get(c, {}).get("statement", ""), "status": claims.get(c, {}).get("status", "未登记")}
+            for c in paper.get("primary_claims", []) if claims.get(c, {}).get("status") != "supported"
+        ]
+        paper_rows.append({
+            "id": paper["id"], "owner": paper.get("owner", "未定"),
+            "status": paper.get("status", ""), "missing_claims": missing,
+        })
+
+    kb_radar = {"counts": {"primitive": 0, "asset": 0, "dead_end": 0}, "items": []}
+    if knowledge_dir is not None:
+        kb_all, kb_cross = _load_kb(knowledge_dir)
+        if kb_all:
+            kn = _knowledge()
+            prims = [e for e in kb_all if e.get("kind") == "primitive"]
+            dead_ends = [e for e in kb_all if e.get("kind") == "dead_end"]
+            transfers = [e for e in (kb_cross or kb_all) if e.get("kind") in ("asset", "primitive")]
+            kb_radar["counts"] = {
+                "primitive": len(prims),
+                "asset": sum(e.get("kind") == "asset" for e in kb_all),
+                "dead_end": len(dead_ends),
+            }
+            for p in prog.get("propositions", []):
+                if p.get("status") not in ("open", "partial") or (in_focus is not None and p["id"] not in in_focus):
+                    continue
+                q = p.get("statement", "")
+                for _, e in kn.search(transfers, q, limit=2):
+                    kb_radar["items"].append({"node": p["id"], "kind": "asset", "text": f"{e['id']} {_label(e['statement'], 56)}"})
+                for _, e in kn.search(dead_ends, q, limit=1):
+                    kb_radar["items"].append({"node": p["id"], "kind": "dead_end", "text": f"{e['id']} {_label(e['statement'], 56)}"})
+
+    focus = prog.get("focus") or {}
+    return {
+        "program": prog.get("program", ""),
+        "today": today,
+        "vault_name": vault_name,
+        "dashboard_rel": dashboard_rel,
+        "north_star": {"id": ns_id, "statement": ns_stmt, "review_due": bool(agenda.get("north_star_review_due"))},
+        "focus": {"since": focus.get("since", ""), "active": list(focus.get("active") or []), "note": focus.get("note", "")},
+        "agenda": agenda_items,
+        "parked": sorted(parked),
+        "propositions": prop_rows,
+        "routes": route_rows,
+        "papers": paper_rows,
+        "kb_radar": kb_radar,
+    }
+
+
+def build_html(program_path: Path, today: str | None = None, knowledge_dir: Path | None = None,
+               *, vault_name: str = "", dashboard_rel: str = "00-科研指挥台.html") -> str:
+    payload = build_html_payload(program_path, today=today, knowledge_dir=knowledge_dir,
+                                 vault_name=vault_name, dashboard_rel=dashboard_rel)
+    vh_path = Path(__file__).with_name("vault_html.py")
+    spec = importlib.util.spec_from_file_location("program_vault_html", vh_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.render_program_html(payload)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("program", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--today")
     ap.add_argument("--knowledge", type=Path, default=None, help="Obsidian 知识库/_数据 directory for North Star <-> KB radar")
+    ap.add_argument("--html", action="store_true", help="render interactive single-file HTML proposition tree")
+    ap.add_argument("--vault-name", default="", help="Obsidian vault name for obsidian://open links")
     args = ap.parse_args(argv)
-    text = build(args.program, args.today, knowledge_dir=args.knowledge)
+    want_html = args.html or args.out.suffix.lower() == ".html"
+    if want_html:
+        vname = args.vault_name
+        if not vname:
+            for parent in args.out.resolve().parents:
+                if (parent / ".obsidian").is_dir():
+                    vname = parent.name
+                    break
+        text = build_html(args.program, args.today, knowledge_dir=args.knowledge, vault_name=vname)
+    else:
+        text = build(args.program, args.today, knowledge_dir=args.knowledge)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text, encoding="utf-8", newline="\n")
     print(f"BOARD_OK chars={len(text)} output={args.out}")
     return 0

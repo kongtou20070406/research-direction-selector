@@ -24,8 +24,13 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-ASSETS = HERE.parent / "assets" / "shared-repo"
+CORE_SCRIPTS = HERE.parents[1] / "skills" / "research-gate" / "scripts"
+ASSETS = HERE.parents[1] / "skills" / "research-gate" / "assets" / "shared-repo"
 TOOLS = ("program.py", "program_board.py", "share.py")
+
+
+def _tool_path(name: str) -> Path:
+    return (HERE / name) if (HERE / name).is_file() else (CORE_SCRIPTS / name)
 HTTP_SCHEME = re.compile(r"https?://", re.IGNORECASE)
 HTTP_URL = re.compile(r"""https?://[^\s<>"'|，、。（）()\[\]]+""", re.IGNORECASE)
 LOCAL_EVIDENCE = re.compile(r"(?i)^(?:[a-z]:[/\\]|file:[/\\]|~?[/\\])")
@@ -177,7 +182,7 @@ def _knowledge_changes(before: dict, after: dict) -> list[str]:
 
 def _prepare_knowledge(paths: list[Path], previous: dict[str, Path], share, today: str,
                        project_root: Path) -> tuple[dict[str, str], list[str]]:
-    vault = _load(HERE / "knowledge_vault.py", "knowledge_vault")
+    vault = _load(_tool_path("knowledge_vault.py"), "knowledge_vault")
     registries, contents = {}, {}
     names: set[str] = set()
     for path in paths:
@@ -276,7 +281,7 @@ def publish(program: Path, root: Path, shared: Path, today: str,
             (shared / rel).write_text(text, encoding="utf-8", newline="\n")
     _update_changelog(changes_path, previous_log, knowledge_changes)
 
-    extra: dict[str, Path] = {f"tools/{t}": HERE / t for t in TOOLS}
+    extra: dict[str, Path] = {f"tools/{t}": _tool_path(t) for t in TOOLS}
     for src in ASSETS.rglob("*"):
         if src.is_file():
             extra[src.relative_to(ASSETS).as_posix()] = src
@@ -284,7 +289,7 @@ def publish(program: Path, root: Path, shared: Path, today: str,
         dst = shared / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
-    board = _load(HERE / "program_board.py", "program_board")
+    board = _load(_tool_path("program_board.py"), "program_board")
     (shared / "BOARD.md").write_text(board.build(shared / "program.json", today), encoding="utf-8", newline="\n")
     (shared / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8", newline="\n")
     manifest["files"].update(retained_files)
