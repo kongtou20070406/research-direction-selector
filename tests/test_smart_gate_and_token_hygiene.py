@@ -15,16 +15,18 @@ FIG_AUDIT = ROOT / "skills" / "paper-figure-craft" / "scripts" / "audit_figure_t
 
 
 def test_paper_gate_autofixes_invisible_chars_and_float_h_spec(tmp_path: Path) -> None:
-    (tmp_path / "main.tex").write_text("\\documentclass{article}\n\\begin{document}\n\\input{intro}\n\\end{document}\n", encoding="utf-8")
-    intro = tmp_path / "intro.tex"
+    paper = tmp_path / "paper"
+    paper.mkdir()
+    (paper / "main.tex").write_text("\\documentclass{article}\n\\begin{document}\n\\input{intro}\n\\end{document}\n", encoding="utf-8")
+    intro = paper / "intro.tex"
     intro.write_text("Clean\u200b word.\n\\begin{table}[H]\n\\caption{Demo}\n\\end{table}\n", encoding="utf-8")
-    (tmp_path / "paper_gate.json").write_text(
+    (paper / "paper_gate.json").write_text(
         json.dumps({"main_tex": "main.tex", "sections": [{"path": "intro.tex", "scope": "body"}]}),
         encoding="utf-8",
     )
 
     proc = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(PAPER_GATE), str(tmp_path), "--fix"],
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(PAPER_GATE), str(paper), "--fix"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -38,22 +40,24 @@ def test_paper_gate_autofixes_invisible_chars_and_float_h_spec(tmp_path: Path) -
 
 
 def test_paper_gate_overfull_hbox_reports_exact_tex_file_and_line(tmp_path: Path) -> None:
-    (tmp_path / "main.tex").write_text("\\documentclass{article}\n\\begin{document}\n\\input{04_experiments}\n\\end{document}\n", encoding="utf-8")
-    (tmp_path / "04_experiments.tex").write_text("Wide table text.\n", encoding="utf-8")
-    (tmp_path / "main.log").write_text(
+    paper = tmp_path / "paper"
+    paper.mkdir()
+    (paper / "main.tex").write_text("\\documentclass{article}\n\\begin{document}\n\\input{04_experiments}\n\\end{document}\n", encoding="utf-8")
+    (paper / "04_experiments.tex").write_text("Wide table text.\n", encoding="utf-8")
+    (paper / "main.log").write_text(
         "(./main.tex (./sections_en/04_experiments.tex\n"
         "Overfull \\hbox (14.2pt too wide) in paragraph at lines 42--45\n"
         "[]\\OT1/cmr/m/n/10 wide ...\n"
         "))\n",
         encoding="utf-8",
     )
-    (tmp_path / "paper_gate.json").write_text(
+    (paper / "paper_gate.json").write_text(
         json.dumps({"main_tex": "main.tex", "venue": "icml", "sections": [{"path": "04_experiments.tex", "scope": "body"}]}),
         encoding="utf-8",
     )
 
     proc = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(PAPER_GATE), str(tmp_path), "--layout-check"],
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(PAPER_GATE), str(paper), "--layout-check"],
         capture_output=True,
         text=True,
         encoding="utf-8",
