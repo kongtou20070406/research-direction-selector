@@ -595,15 +595,18 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
             return _summary(db, fetch_pool_state(hub_dir, force_live_usage=force_refresh), vault)
         _reconcile(db)
         released = _maintain_leases(db)
-        queued_jobs = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, created_at, id").fetchall()
+        queued_jobs = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, created_at, rowid").fetchall()
         needs_colab = any(any(t != "LOCAL" for t in j["gpus"].split(",")) for j in queued_jobs) or bool(
             db.execute("SELECT 1 FROM jobs WHERE status='running' AND allocated_gpu!='LOCAL' UNION ALL SELECT 1 FROM leases LIMIT 1").fetchone()
         )
-        try:
-            pool = fetch_pool_state(hub_dir, force_live_usage=force_refresh or released)
-        except HUB_ERRORS:
-            if needs_colab:
-                raise
+        if needs_colab or vault is not None:
+            try:
+                pool = fetch_pool_state(hub_dir, force_live_usage=force_refresh or released)
+            except HUB_ERRORS:
+                if needs_colab:
+                    raise
+                pool = {"accounts": [], "limits": {"max_per_account": 5, "max_sessions": 16}, "total": {"assignments": 0}}
+        else:
             pool = {"accounts": [], "limits": {"max_per_account": 5, "max_sessions": 16}, "total": {"assignments": 0}}
         running = _vm_counts(db)
         cap = int((pool.get("limits") or {}).get("max_sessions") or 16)
@@ -674,7 +677,7 @@ def _summary(db, pool, vault, *, running=None, total=0):
     jobs = [dict(j) for j in db.execute(
         """SELECT * FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
            CASE WHEN status='queued' THEN priority END DESC,
-           CASE WHEN status='queued' THEN created_at END, finished_at DESC, id""")]
+           CASE WHEN status='queued' THEN created_at END, finished_at DESC, rowid""")]
     counts = Counter(j["status"] for j in jobs)
     if running is None:
         running = _vm_counts(db)
