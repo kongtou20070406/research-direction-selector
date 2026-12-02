@@ -7,8 +7,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw
-
 from scripts import experience_brief, skill_router
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,13 +110,6 @@ def test_audit_figure_taste_catches_svg_label_overlap_and_clipping(tmp_path: Pat
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    img_path = tmp_path / "fig1_method.png"
-    im = Image.new("RGB", (800, 300), (255, 255, 255))
-    draw = ImageDraw.Draw(im)
-    draw.rectangle([40, 40, 760, 260], outline=(0, 0, 0), width=3)
-    draw.line([60, 150, 740, 150], fill=(213, 94, 0), width=4)
-    im.save(img_path)
-
     svg_path = tmp_path / "fig1_method.svg"
     svg_path.write_text(
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200">'
@@ -133,12 +124,28 @@ def test_audit_figure_taste_catches_svg_label_overlap_and_clipping(tmp_path: Pat
         encoding="utf-8",
     )
 
+    nodes, svg_stats = mod._extract_source_text_nodes(svg_path)
+    direct_issues = mod._detect_svg_geometry_issues(nodes, svg_stats)
+    assert len(direct_issues) == 2, direct_issues
+    assert any(s.startswith("overlap:") and "Residual Encoder" in s for s in direct_issues)
+    assert any(s.startswith("clip:") and "ClippedRightLabel" in s for s in direct_issues)
+    assert not any("LeftPanel" in s or "RightPanel" in s for s in direct_issues)
+
+    try:
+        from PIL import Image, ImageDraw
+        import numpy  # noqa: F401
+    except ImportError:
+        return
+
+    img_path = tmp_path / "fig1_method.png"
+    im = Image.new("RGB", (800, 300), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle([40, 40, 760, 260], outline=(0, 0, 0), width=3)
+    draw.line([60, 150, 740, 150], fill=(213, 94, 0), width=4)
+    im.save(img_path)
+
     res = mod.audit_figure(img_path, source_path=svg_path, figure_kind="diagram")
-    samples = res["metrics"]["geometry_issue_samples"]
-    assert res["metrics"]["geometry_issues"] == 2, samples
-    assert any(s.startswith("overlap:") and "Residual Encoder" in s for s in samples)
-    assert any(s.startswith("clip:") and "ClippedRightLabel" in s for s in samples)
-    assert not any("LeftPanel" in s or "RightPanel" in s for s in samples)
+    assert res["metrics"]["geometry_issues"] == 2
 
 
 def test_experience_brief_strips_file_paths_and_skips_superseded_decisions(tmp_path: Path) -> None:

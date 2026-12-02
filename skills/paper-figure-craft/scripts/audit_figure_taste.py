@@ -26,8 +26,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError:  # allow stdlib-only source/geometry AST checks when Pillow/numpy are absent
+    np = None  # type: ignore[assignment]
+    Image = None  # type: ignore[assignment]
 
 
 _RAW_ASCII_PATTERNS = [
