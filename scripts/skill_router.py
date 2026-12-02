@@ -43,6 +43,7 @@ sys.dont_write_bytecode = True
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "skills"
 AGY_ROOT = Path.home() / ".gemini" / "config" / "skills"
+SHARED_AGENTS_ROOT = Path.home() / ".agents" / "skills"
 BRIEF_COOLDOWN_TURNS = 25
 BRIEF_COOLDOWN_SECS = 21600.0
 WAKEUP_DEDUP_SECS = 600.0
@@ -368,7 +369,8 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
     hit_sep = rds_profile.profile_str("skill_hit_sep", ", ")
     lines = [header]
     for m in matches:
-        base = (read_root / m["skill"]) if read_root else m["dir"]
+        use_shared = bool(read_root and not (read_root / m["skill"]).is_dir() and m["dir"].is_dir() and m["dir"].parent == SHARED_AGENTS_ROOT)
+        base = m["dir"] if use_shared else ((read_root / m["skill"]) if read_root else m["dir"])
         file_list = [str(base / rel).replace("\\", "/") for rel in m["must_read"]]
         for extra in rds_profile.skill_extra_refs(m["skill"]):
             es = extra.as_posix()
@@ -388,7 +390,7 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
 def roots_from_env() -> list[Path]:
     env = os.environ.get("SKILL_ROUTER_ROOTS", "")
     roots = [Path(p) for p in env.split(";") if p.strip()]
-    return roots or [p for p in (SOURCE_ROOT, AGY_ROOT) if p.is_dir()]
+    return roots or [p for p in (SOURCE_ROOT, AGY_ROOT, SHARED_AGENTS_ROOT) if p.is_dir()]
 
 
 @cache
