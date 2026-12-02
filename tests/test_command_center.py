@@ -203,6 +203,7 @@ def test_html_command_center_roles_focus_filter_and_colab_state(tmp_path):
     put(data / "colab_hub_state.json", json.dumps({
         "updated": "2026-12-02 21:00", "total_cu": 4686.5, "active_vms": 8, "queued": 1, "cap": 5,
         "accounts": [{"name": "acc1", "primary": True, "vms": 3, "balance": 2200.0, "rate": 11.5, "hours": "191.3h"}],
+        "cooldowns": [{"account": "acc1", "gpu": "L4", "remaining_sec": 480, "reason": "http_503"}],
         "leases": [], "jobs": [],
     }, ensure_ascii=False))
 
@@ -212,6 +213,8 @@ def test_html_command_center_roles_focus_filter_and_colab_state(tmp_path):
     assert not (vault / center.PAGE).exists()
     html_text = html_file.read_text(encoding="utf-8")
     assert "4686.5" in html_text and "my_tool" in html_text and "ext_ref" in html_text
+    assert "openTarget" in html_text and "getAbstractFileByPath" in html_text
+    assert "http_503" in html_text and "档位熔断冷却" in html_text
     # Shelved W1 must be filtered out by focus.active=["L1"], while active L1 stays surfaced.
     assert "北极星可切新论文/并入大稿（active_proj）：L1" in html_text
     assert "W1" not in html_text.split('"actions":')[1].split('"research_projects":')[0]
