@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 SKILLS_ROOT = Path.home() / ".gemini" / "config" / "skills"
+SHARED_SKILLS_ROOT = Path.home() / ".agents" / "skills"
 # Project root that holds AGENTS.md: $RDS_ROOT, else the repo this script lives in.
 REPO_ROOT = Path(os.environ.get("RDS_ROOT") or Path(__file__).resolve().parents[1])
 
@@ -160,13 +161,21 @@ def _route_prompt(prompt: str, skill_descs: dict[str, str]) -> str:
     return best_skill if len(tied) == 1 else f"TIE:{','.join(sorted(tied))}"
 
 
+def _resolve_skill_dir(name: str, skills_root: Path) -> Path:
+    cand = skills_root / name
+    if cand.is_dir() or skills_root != SKILLS_ROOT:
+        return cand
+    shared = SHARED_SKILLS_ROOT / name
+    return shared if shared.is_dir() else cand
+
+
 def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
     skill_descs: dict[str, str] = {}
 
     # 1. Active L1 skills exist + frontmatter + negative trigger checks
     for name in ACTIVE_L1_SKILLS:
-        sdir = skills_root / name
+        sdir = _resolve_skill_dir(name, skills_root)
         sfile = sdir / "SKILL.md"
         if not sfile.is_file():
             errors.append(f"Missing active L1 skill file: {sfile}")
@@ -233,9 +242,16 @@ def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> 
 def load_installed_descriptions(skills_root: Path) -> dict[str, str]:
     """Every installed skill the live router can see, not only the active L1 set."""
     descs: dict[str, str] = {}
-    for sdir in sorted(p for p in skills_root.iterdir() if (p / "SKILL.md").is_file()):
-        meta, _ = _parse_frontmatter(sdir / "SKILL.md")
-        descs[sdir.name] = meta.get("description", "")
+    roots = [skills_root]
+    if skills_root == SKILLS_ROOT and SHARED_SKILLS_ROOT.is_dir():
+        roots.append(SHARED_SKILLS_ROOT)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for sdir in sorted(p for p in root.iterdir() if (p / "SKILL.md").is_file()):
+            if sdir.name not in descs:
+                meta, _ = _parse_frontmatter(sdir / "SKILL.md")
+                descs[sdir.name] = meta.get("description", "")
     return descs
 
 
