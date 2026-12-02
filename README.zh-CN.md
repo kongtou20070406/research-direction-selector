@@ -30,12 +30,11 @@ RDS 的核心技能与校验脚本都可以独立运行；后台路由与简报�
 git clone https://github.com/kongtou20070406/research-direction-selector.git
 cd research-direction-selector
 
-# 在本地运行全套测试与仓库链接检查
-python -m pytest -q tests skills/paper-write/tests
-python scripts/check_routes.py --repo-only
+# 1. 一键首次初始化（自动探测本机环境、链接技能、生成本地配置并自检）
+python scripts/bootstrap.py setup
 
-# 一键初始化新项目（probe / paper / program）
-python scripts/bootstrap.py --init-project path/to/your-project --name my_study --mode program --vault path/to/notes
+# 2. 初始化第一个项目（probe / paper / program；--vault 笔记库为可选）
+python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 ```
 
 日常科研中，你只需用自然语言和主模型对话，后台校验会在对应环节自动把关：
@@ -76,7 +75,8 @@ RDS v7 专注于研究方向、工作流与确定性门禁，推荐与以下两�
 完整环境前提、可选钩子接入、后台监听、协作者上车与常见排障见 [DEPLOY.md](DEPLOY.md)：
 
 ```bash
-python scripts/bootstrap.py --apply   # 可选：将技能链接到本地代理目录并安装仓库 git hook
+python scripts/bootstrap.py setup --yes   # 非交互默认初始化（可用 --preset minimal 仅链接技能）
+python scripts/doctor.py                  # 随时运行 0-token 环境与项目体检
 ```
 
 ## 从 v6 升级说明

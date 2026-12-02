@@ -95,3 +95,21 @@ def test_links_are_vault_rooted(tmp_path):
     proj = (out / "按项目" / "proj-a.md").read_text(encoding="utf-8")
     assert "[[知识库/条目/proj-a/K-001\\|K-001]]" in proj
     assert "[[proj-a成果库/00-总览（先看这页）|proj-a成果库]]" in proj
+
+
+def test_html_only_mode_builds_browser_and_removes_static_tables(tmp_path):
+    cfg, out, _ = setup(tmp_path)
+    (tmp_path / "vault" / ".obsidian").mkdir()
+    # First create legacy MD tables, then rebuild in html_only mode.
+    kv.build(cfg, out, "2026-12-01", html_only=False)
+    assert (out / "00-知识库总览.md").is_file() and (out / "按项目" / "proj-a.md").is_file()
+
+    res = kv.build(cfg, out, "2026-12-02", html_only=True)
+    assert res["problems"] == [] and res["entries"] == 3
+    assert (out / kv.HTML_PAGE).is_file()
+    assert (out / "条目" / "proj-a" / "K-001.md").is_file()
+    assert not (out / "00-知识库总览.md").exists()
+    assert not (out / "按项目").exists()
+    assert not (out / "按类型").exists()
+    html_text = (out / kv.HTML_PAGE).read_text(encoding="utf-8")
+    assert "single scalar | gain" in html_text and "K-001" in html_text and "obsidian://open" in html_text

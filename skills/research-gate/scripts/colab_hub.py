@@ -570,9 +570,14 @@ def render_board(vault, state, running):
     accounts = pool.get("accounts") or []
     cap = int((pool.get("limits") or {}).get("max_per_account") or 5)
     balances = [float(a["balance"]) for a in accounts if a.get("balance") is not None]
-    quota = f"`{sum(balances):.2f} CU`" if balances else "—"
+    total_cu = round(sum(balances), 2) if balances else None
+    quota = f"`{total_cu:.2f} CU`" if total_cu is not None else "—"
+    now_str = _now()
+    now = time.time()
+
+    acc_rows, lease_rows, job_rows = [], [], []
     lines = ["# Colab 任务调度台", "",
-             f"> 更新 {_now()} · 策略 主号优先自动溢出 · 剩余 {quota} · 活跃实例 `{state['active']}` · 排队 `{state['queued']}`",
+             f"> 更新 {now_str} · 策略 主号优先自动溢出 · 剩余 {quota} · 活跃实例 `{state['active']}` · 排队 `{state['queued']}`",
              "", "| 账号 | 角色 | 在跑实例 | 剩余额度 | 消耗速率 | 预计可用 |", "|---|---|---:|---:|---:|---:|"]
     for a in accounts:
         balance = a.get("balance")
@@ -580,10 +585,15 @@ def render_board(vault, state, running):
         credit = f"{float(balance):.2f} CU" if balance is not None else "—"
         burn = f"{float(rate):.2f}/hr" if rate is not None else "—"
         hours = "—" if balance is None or rate is None else "∞" if not float(rate) else f"{float(balance) / float(rate):.1f}h"
-        lines.append(f"| {a['name']} | {'★主号' if a.get('primary') else '备号'} | {_vm_count(a, running)}/{cap} | {credit} | {burn} | {hours} |")
+        vms = _vm_count(a, running)
+        lines.append(f"| {a['name']} | {'★主号' if a.get('primary') else '备号'} | {vms}/{cap} | {credit} | {burn} | {hours} |")
+        acc_rows.append({
+            "name": a["name"], "primary": bool(a.get("primary")), "vms": vms,
+            "balance": float(balance) if balance is not None else None,
+            "rate": float(rate) if rate is not None else None, "hours": hours,
+        })
     if state["leases"]:
         lines.extend(("", "## GPU 保留实例", ""))
-        now = time.time()
         for lease in state["leases"]:
             n = lease["active_jobs"]
             minutes = int(max(0, now - (lease["idle_since"] if lease["idle_since"] is not None else now)) / 60)
@@ -594,17 +604,48 @@ def render_board(vault, state, running):
             else:
                 label = f"packed ({n} 任务合租)" if n > 1 else "running (1 任务)"
             lines.append(f"- `{lease['session']}` · {lease['account']} · {lease['gpu']} · {label}")
+            lease_rows.append({
+                "session": lease["session"], "account": lease["account"], "gpu": lease["gpu"],
+                "label": label, "active_jobs": n,
+            })
     for title, ongoing, limit in (("正在运行 / 排队抢卡", True, 20), ("近期结束", False, 10)):
         rows = [j for j in state["jobs"] if (j["status"] in {"running", "queued"}) == ongoing]
         lines.extend(("", f"## {title}", ""))
         for j in rows[:limit]:
             label = " ".join(f"{j['project']} / {j['name']}".split())
             lines.append(f"- `{j['id']}` {label} · {j['status']} · {j['allocated_gpu'] or j['gpus']} · {j['account'] or '—'}")
+            job_rows.append({
+                "id": j["id"], "project": j["project"], "name": j["name"], "status": j["status"],
+                "gpu": j["allocated_gpu"] or j["gpus"], "account": j["account"] or "—",
+                "note": j.get("last_note") or "",
+            })
         if len(rows) > limit:
             lines.append(f"- 另有 {len(rows) - limit} 项")
         if not rows:
             lines.append("- 暂无")
-    _write_atomic(Path(vault) / BOARD, "\n".join(lines) + "\n")
+
+    vault_path = Path(vault)
+    state_json = {
+        "updated": now_str, "total_cu": total_cu, "active_vms": state["active"], "queued": state["queued"],
+        "cap": cap, "accounts": acc_rows, "leases": lease_rows, "jobs": job_rows,
+    }
+    html_mode = (rds_profile.profile_str("dashboard_format", "").lower() == "html"
+                 or ((vault_path / "00-科研指挥台.html").is_file() and not (vault_path / BOARD).is_file()))
+    data_dir = vault_path / "知识库" / "_数据"
+    if html_mode or data_dir.is_dir():
+        _write_atomic(data_dir / "colab_hub_state.json",
+                      json.dumps(state_json, ensure_ascii=False, indent=2) + "\n")
+    if html_mode:
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("cc_refresh", HERE / "command_center.py")
+            cc = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cc)
+            cc.write_dashboard(vault_path, html_only=True)
+        except Exception:
+            pass
+    else:
+        _write_atomic(vault_path / BOARD, "\n".join(lines) + "\n")
 
 def _run_job(hub_dir, vault, job_id):
     with _db(hub_dir) as db:

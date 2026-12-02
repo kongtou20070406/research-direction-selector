@@ -27,12 +27,22 @@ PROJECTS = {
     "proj-gamma": "proj-gamma成果库",
 }
 PAGE = "00-今日科研指挥台.md"
+PAGE_HTML = "00-科研指挥台.html"
 COLAB_HUB_BOARD = "00-Colab任务调度台"
+COLAB_STATE_FILE = "colab_hub_state.json"
 OVERVIEW = "00-总览（先看这页）"
 NIGHTLY = "proj-alpha成果库/90-自动生成/夜间任务状态"
 CONTRIB = "proj-alpha成果库/90-自动生成/外部投稿合并建议"
 LOCAL_GPU_FILE = "local_gpu_status.json"
 FAILED = {"fail", "failed", "error", "失败"}
+INACTIVE_STATUSES = {"paused", "archived"}
+
+
+def _load_vault_html():
+    spec = importlib.util.spec_from_file_location("vault_html", Path(__file__).with_name("vault_html.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def read_text(path):
@@ -69,9 +79,11 @@ def link(path, label, *, table=False):
     return "[[" + path + (r"\|" if table else "|") + label + "]]"
 
 
-def latest_pdfs(vault, library):
+def latest_pdfs_items(vault, library):
     latest = {}
     drafts = vault / library / "论文草稿"
+    if not drafts.is_dir():
+        return []
     for pdf in drafts.rglob("*.pdf"):
         relative = pdf.relative_to(drafts)
         if not pdf.is_file() or any(part in {"_已并入大稿", "99-归档"} for part in relative.parts[:-1]):
@@ -85,8 +97,61 @@ def latest_pdfs(vault, library):
         candidate = modified, -len(relative.parts), relative.as_posix()
         if language not in latest or candidate > latest[language]:
             latest[language] = candidate
-    return " · ".join(link(f"{library}/论文草稿/{name}", Path(name).stem, table=True)
-                      for _, _, name in sorted(latest.values(), key=lambda entry: entry[2])) or "—"
+    return [(Path(name).stem, f"{library}/论文草稿/{name}")
+            for _, _, name in sorted(latest.values(), key=lambda entry: entry[2])]
+
+
+def latest_pdfs(vault, library):
+    return " · ".join(link(rel, label, table=True) for label, rel in latest_pdfs_items(vault, library)) or "—"
+
+
+def _project_role(config):
+    role = str((config or {}).get("role") or "research").strip().lower()
+    return role if role in {"research", "tool", "reference"} else "research"
+
+
+def _project_status(config):
+    return str((config or {}).get("status") or "active").strip().lower()
+
+
+def _tool_status(root):
+    if root is None or not root.is_dir():
+        return "—"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "log", "-1", "--format=%h %cs %s"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            line = " ".join(proc.stdout.strip().splitlines()[0].split())
+            return line[:64] + ("…" if len(line) > 64 else "")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "local"
+
+
+def _focus_scope(prog):
+    focus = prog.get("focus") if isinstance(prog, dict) else None
+    active = focus.get("active") if isinstance(focus, dict) else None
+    if not isinstance(active, list):
+        return None
+    seeds = {str(x).strip() for x in active if isinstance(x, str) and x.strip()}
+    if not seeds:
+        return None
+    props = prog.get("propositions") or []
+    children = {}
+    for node in props:
+        if isinstance(node, dict) and node.get("parent") and node.get("id"):
+            children.setdefault(str(node["parent"]), []).append(str(node["id"]))
+    scope = set(seeds)
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        for child in children.get(cur, ()):
+            if child not in scope:
+                scope.add(child)
+                stack.append(child)
+    return scope
 
 
 def table_rows(text):
@@ -189,17 +254,23 @@ def north_star_actions(vault, projects, today):
     for name, config in projects.items():
         if not isinstance(config, dict) or not isinstance(config.get("root"), str) or not config["root"].strip():
             continue
+        if _project_role(config) != "research" or _project_status(config) in INACTIVE_STATUSES:
+            continue
         prog_path = vault / config["root"] / "program.json"
         if not prog_path.is_file():
             continue
         try:
-            agenda = mod.review(mod.load(prog_path), today=str(today))
+            prog = mod.load(prog_path)
+            agenda = mod.review(prog, today=str(today))
         except Exception:
             continue
-        if agenda.get("ready_to_compose"):
-            actions.append(f"北极星可往回合（{name}）：" + "、".join(agenda["ready_to_compose"]))
-        if agenda.get("paper_candidates"):
-            actions.append(f"北极星可切新论文/并入大稿（{name}）：" + "、".join(agenda["paper_candidates"]))
+        scope = _focus_scope(prog)
+        ready = [nid for nid in agenda.get("ready_to_compose", []) if scope is None or nid in scope]
+        cands = [nid for nid in agenda.get("paper_candidates", []) if scope is None or nid in scope]
+        if ready:
+            actions.append(f"北极星可往回合（{name}）：" + "、".join(ready))
+        if cands:
+            actions.append(f"北极星可切新论文/并入大稿（{name}）：" + "、".join(cands))
     return actions
 
 
@@ -308,11 +379,8 @@ def record_local_run(vault, name, status, summary="", *, duration_s=None, notify
     (data / LOCAL_GPU_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if notify_user:
         dur = f" ({payload['duration_s']}s)" if payload["duration_s"] is not None else ""
-        notify_windows(f"本地任务 {status.upper()}：{name}{dur}", payload["summary"] or "已刷新今日科研指挥台")
-    out = vault / PAGE
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render(vault, today=today or date.today()), encoding="utf-8", newline="\n")
-    return out
+        notify_windows(f"本地任务 {status.upper()}：{name}{dur}", payload["summary"] or "已刷新科研指挥台")
+    return write_dashboard(vault, today=today or date.today())
 
 
 def _discover_library_doc(vault, projects, ordered, rel_stem, fallback_stem):
@@ -326,7 +394,37 @@ def _discover_library_doc(vault, projects, ordered, rel_stem, fallback_stem):
     return fallback_stem
 
 
-def render(vault, *, today, doctor_json=None):
+def _resolve_vault_name(vault):
+    try:
+        resolved = vault.resolve()
+        return resolved.name if (resolved / ".obsidian").is_dir() else resolved.name
+    except OSError:
+        return vault.name
+
+
+def _load_colab_snapshot(vault, boards, hub_board):
+    data = vault / "知识库" / "_数据"
+    state = read_json(data / COLAB_STATE_FILE)
+    if state and any(k in state for k in ("accounts", "jobs", "leases", "total_cu")):
+        return state
+    banner = colab_status(boards, hub_board=hub_board)
+    cu_m = re.search(r"剩余\s+([\d,.]+\s+CU|—)", banner)
+    act_m = re.search(r"活跃实例\s+(\d+|—)", banner)
+    q_m = re.search(r"排队\s+(\d+)", banner)
+    return {
+        "updated": "",
+        "total_cu": None,
+        "banner_cu": cu_m[1] if cu_m else "—",
+        "active_vms": act_m[1] if act_m else "—",
+        "queued": int(q_m[1]) if q_m else 0,
+        "cap": 5,
+        "accounts": [],
+        "leases": [],
+        "jobs": [],
+    }
+
+
+def _collect_dashboard(vault, *, today, doctor_json=None):
     data = vault / "知识库" / "_数据"
     projects = read_json(data / "项目.json")
     ordered = list(projects) if projects else list(PROJECTS)
@@ -350,59 +448,219 @@ def render(vault, *, today, doctor_json=None):
     if any(status.strip() != "通过" for status in re.findall(r"(?m)^-\s*检查[：:](.+)$", contrib)):
         failures.append("外部投稿检查")
 
-    sync = "有失败" if failures else "通过" if "全部通过" in nightly or doctor.get("ok") is True else "未记录"
+    sync_label = "有失败" if failures else "通过" if "全部通过" in nightly or doctor.get("ok") is True else "未记录"
     skills = doctor_checks.get("skills", {})
-    if sync == "通过" and isinstance(skills, dict) and skills.get("status") == "WARN":
-        sync = "待确认"
-    if nightly:
-        sync += " " + link(nightly_stem, "夜间状态")
+    if sync_label == "通过" and isinstance(skills, dict) and skills.get("status") == "WARN":
+        sync_label = "待确认"
+    sync_md = sync_label + (" " + link(nightly_stem, "夜间状态") if nightly else "")
 
     rows, boards, jumps, paper_errs = [], [], [], []
+    research_items, tool_items, ref_items = [], [], []
     for name in ordered:
         config = projects.get(name, {})
         if not isinstance(config, dict):
             config = {}
-        library = config.get("library") or PROJECTS.get(name, f"{name}成果库")
-        root = vault / config["root"] if config.get("root") else None
+        role = _project_role(config)
+        p_status = _project_status(config)
+        library = config.get("library") or (PROJECTS.get(name, f"{name}成果库") if role == "research" else "")
+        raw_root = config.get("root")
+        root = (vault / raw_root) if isinstance(raw_root, str) and raw_root.strip() else None
+        root_uri = f"file:///{root.resolve().as_posix()}" if root is not None and root.exists() else ""
+        overview_rel = f"{library}/{OVERVIEW}.md" if library and (vault / library / f"{OVERVIEW}.md").is_file() else (
+            f"{library}/{OVERVIEW}" if library and (vault / library).is_dir() else ""
+        )
+        panel_rel = f"{library}/90-自动生成/进展面板.html" if library and (vault / library / "90-自动生成/进展面板.html").is_file() else ""
+        desc = str(config.get("description") or "").strip()
+
+        if role == "tool":
+            tool_items.append({
+                "name": name,
+                "description": desc,
+                "status": p_status,
+                "mode": config.get("mode", "tool"),
+                "progress": _tool_status(root),
+                "root": str(raw_root or ""),
+                "root_uri": root_uri,
+                "library": library,
+                "overview_rel": overview_rel,
+                "kb_count": counts.get(name, 0),
+            })
+            continue
+        if role == "reference":
+            ref_items.append({
+                "name": name,
+                "description": desc or "外部参考资料",
+                "status": p_status,
+                "library": library,
+                "overview_rel": overview_rel,
+                "root": str(raw_root or ""),
+                "root_uri": root_uri,
+                "kb_count": counts.get(name, 0),
+            })
+            continue
+
         status, jump, board = project_status(root)
-        debt_badge, err_count = paper_debt(vault, config, library)
+        debt_badge, err_count = paper_debt(vault, config, library) if library or root else ("", 0)
         if debt_badge:
             status = debt_badge if status == "—" else f"{status} · {debt_badge}"
-        if err_count:
+        if err_count and p_status not in INACTIVE_STATUSES:
             paper_errs.append(f"{name}：{debt_badge}")
-        home = link(f"{library}/{OVERVIEW}", library, table=True) if (vault / library).is_dir() else "—"
-        rows.append(f"| {name} | {status.replace('|', '/')} | {latest_pdfs(vault, library)} | {home} |")
+        pdfs = latest_pdfs_items(vault, library) if library else []
+        home = link(f"{library}/{OVERVIEW}", library, table=True) if library and (vault / library).is_dir() else "—"
+        pdfs_md = " · ".join(link(rel, label, table=True) for label, rel in pdfs) or "—"
+        rows.append(f"| {name} | {status.replace('|', '/')} | {pdfs_md} | {home} |")
         boards.append(board)
-        if jump:
+        if jump and p_status not in INACTIVE_STATUSES:
             jumps.append(f"{name} {jump}")
+        html_progress = status
+        if html_progress == "—" and root is not None and (root / ".git").exists():
+            html_progress = _tool_status(root)
+        research_items.append({
+            "name": name,
+            "description": desc,
+            "mode": str(config.get("mode") or "research"),
+            "status": p_status,
+            "deadline": str(config.get("deadline") or ""),
+            "progress": html_progress,
+            "err_count": err_count,
+            "has_alert": bool(jump or err_count),
+            "pdfs": [{"label": lbl, "rel": rel} for lbl, rel in pdfs],
+            "library": library,
+            "overview_rel": overview_rel,
+            "panel_rel": panel_rel,
+            "root": str(raw_root or ""),
+            "root_uri": root_uri,
+            "kb_count": counts.get(name, 0),
+        })
 
-    actions = []
+    actions_md, actions_html = [], []
     pending = re.search(r"共\s*(\d+)\s*份待处理", contrib)
     if pending and int(pending[1]):
-        actions.append(f"审核 {pending[1]} 份待处理协作投稿（PR），见 {link(contrib_stem, '合并建议')}")
+        actions_md.append(f"审核 {pending[1]} 份待处理协作投稿（PR），见 {link(contrib_stem, '合并建议')}")
+        actions_html.append({"level": "warn", "text": f"审核 {pending[1]} 份待处理协作投稿（PR）",
+                             "link_rel": contrib_stem + ".md", "link_label": "合并建议"})
     if jumps:
-        actions.append("；".join(jumps))
+        text = "；".join(jumps)
+        actions_md.append(text)
+        actions_html.append({"level": "warn", "text": text})
     if paper_errs:
-        actions.append("处理论文门禁报错：" + "；".join(paper_errs))
-    actions.extend(north_star_actions(vault, projects, today))
+        text = "处理论文门禁报错：" + "；".join(paper_errs)
+        actions_md.append(text)
+        actions_html.append({"level": "err", "text": text})
+    for ns in north_star_actions(vault, projects, today):
+        actions_md.append(ns)
+        actions_html.append({"level": "warn", "text": ns})
     if failures:
         failed = "、".join(dict.fromkeys(failures))
-        actions.append(f"复核失败检查（{failed}）" + (f"，见 {link(nightly_stem, '夜间状态')}" if nightly else ""))
+        actions_md.append(f"复核失败检查（{failed}）" + (f"，见 {link(nightly_stem, '夜间状态')}" if nightly else ""))
+        actions_html.append({"level": "err", "text": f"复核失败检查（{failed}）",
+                             "link_rel": (nightly_stem + ".md") if nightly else "", "link_label": "夜间状态"})
+
     breakdown = "、".join(f"{name} {count}" for name, count in sorted(counts.items()))
     knowledge = f"知识库 {sum(counts.values())} 条有效记录" + (f"（{breakdown}）" if breakdown else "")
+    gpu_info = read_json(data / LOCAL_GPU_FILE)
     gpu_line = local_gpu_banner(data)
     hub_board = read_text(vault / (COLAB_HUB_BOARD + ".md"))
-    header_parts = [f"更新 {today}", f"同步 {sync}", knowledge, colab_status(boards, hub_board=hub_board)]
-    if gpu_line:
-        header_parts.append(gpu_line)
+    colab_snap = _load_colab_snapshot(vault, boards, hub_board)
+    colab_line = colab_status(boards, hub_board=hub_board)
+    if colab_line.endswith("— · 活跃实例 —") and colab_snap.get("total_cu") is not None:
+        colab_line = f"Colab 剩余 {float(colab_snap['total_cu']):.2f} CU · 活跃实例 {colab_snap.get('active_vms', 0)} · 排队 {colab_snap.get('queued', 0)}"
+
+    quick_links = []
+    kb_html = "知识库/00-知识库浏览器.html"
+    if (vault / kb_html).is_file() or (data.is_dir()):
+        quick_links.append({"label": "知识库浏览器 (HTML)", "rel": kb_html})
+    for cand, lbl in (("01-研究纲领/00-核心问题.md", "核心研究问题"), ("00-核心问题.md", "核心研究问题")):
+        if (vault / cand).is_file():
+            quick_links.append({"label": lbl, "rel": cand})
+            break
+    if nightly:
+        quick_links.append({"label": "夜间同步状态", "rel": nightly_stem + ".md"})
+
+    return {
+        "md_context": {
+            "today": today,
+            "sync_md": sync_md,
+            "knowledge": knowledge,
+            "colab_line": colab_line,
+            "gpu_line": gpu_line,
+            "rows": rows,
+            "actions_md": actions_md,
+        },
+        "html_snapshot": {
+            "title": "科研指挥台",
+            "vault_name": _resolve_vault_name(vault),
+            "today": str(today),
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "sync": sync_label,
+            "sync_link": (nightly_stem + ".md") if nightly else "",
+            "knowledge_total": sum(counts.values()),
+            "knowledge_breakdown": breakdown,
+            "knowledge_browser_rel": kb_html,
+            "gpu": gpu_info,
+            "colab": colab_snap,
+            "actions": actions_html,
+            "research_projects": research_items,
+            "tool_projects": tool_items,
+            "reference_projects": ref_items,
+            "quick_links": quick_links,
+        },
+    }
+
+
+def render(vault, *, today, doctor_json=None):
+    ctx = _collect_dashboard(vault, today=today, doctor_json=doctor_json)["md_context"]
+    header_parts = [f"更新 {ctx['today']}", f"同步 {ctx['sync_md']}", ctx["knowledge"], ctx["colab_line"]]
+    if ctx["gpu_line"]:
+        header_parts.append(ctx["gpu_line"])
     return "\n".join([
         "# 今日科研指挥台", "",
         "> " + " · ".join(header_parts), "",
         "| 项目 | 进展 | 最新 PDF | 成果库 |",
         "|---|---|---|---|",
-        *rows, "", "## 今日待拍板", "",
-        *[f"- {action}" for action in (actions or ["暂无已记录的待拍板事项。"])],
+        *ctx["rows"], "", "## 今日待拍板", "",
+        *[f"- {action}" for action in (ctx["actions_md"] or ["暂无已记录的待拍板事项。"])],
     ]) + "\n"
+
+
+def render_html(vault, *, today=None, doctor_json=None):
+    snap = _collect_dashboard(vault, today=today or date.today(), doctor_json=doctor_json)["html_snapshot"]
+    return _load_vault_html().render_command_center_html(snap)
+
+
+def write_dashboard(vault, *, today=None, doctor_json=None, out=None, html_only=None):
+    actual_today = today or date.today()
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        content = (render_html(vault, today=actual_today, doctor_json=doctor_json)
+                   if out.suffix.lower() == ".html"
+                   else render(vault, today=actual_today, doctor_json=doctor_json))
+        out.write_text(content, encoding="utf-8", newline="\n")
+        return out
+    if html_only is None:
+        html_only = rds_profile.profile_str("dashboard_format", "").lower() == "html"
+    collected = _collect_dashboard(vault, today=actual_today, doctor_json=doctor_json)
+    html_out = vault / PAGE_HTML
+    html_out.parent.mkdir(parents=True, exist_ok=True)
+    html_out.write_text(_load_vault_html().render_command_center_html(collected["html_snapshot"]),
+                        encoding="utf-8", newline="\n")
+    if html_only:
+        return html_out
+    ctx = collected["md_context"]
+    header_parts = [f"更新 {ctx['today']}", f"同步 {ctx['sync_md']}", ctx["knowledge"], ctx["colab_line"]]
+    if ctx["gpu_line"]:
+        header_parts.append(ctx["gpu_line"])
+    md_text = "\n".join([
+        "# 今日科研指挥台", "",
+        "> " + " · ".join(header_parts), "",
+        "| 项目 | 进展 | 最新 PDF | 成果库 |",
+        "|---|---|---|---|",
+        *ctx["rows"], "", "## 今日待拍板", "",
+        *[f"- {action}" for action in (ctx["actions_md"] or ["暂无已记录的待拍板事项。"])],
+    ]) + "\n"
+    md_out = vault / PAGE
+    md_out.write_text(md_text, encoding="utf-8", newline="\n")
+    return md_out
 
 
 def _parse_task_xml(xml_text: str) -> ET.Element | None:
@@ -542,6 +800,7 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--html-only", action="store_true", help="write only 00-科研指挥台.html (skip Markdown dashboard)")
     parser.add_argument("--doctor-json", type=Path)
     parser.add_argument("--today", type=date.fromisoformat, default=date.today())
     parser.add_argument("--notify-run", help="record a local GPU run result and refresh the command center")
@@ -592,9 +851,8 @@ def main(argv=None):
                                notify_user=not args.no_toast, today=args.today)
         print(out)
         return 0
-    out = args.out or vault / PAGE
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render(vault, today=args.today, doctor_json=args.doctor_json), encoding="utf-8", newline="\n")
+    out = write_dashboard(vault, today=args.today, doctor_json=args.doctor_json,
+                          out=args.out, html_only=True if args.html_only else None)
     print(out)
     return 0
 
