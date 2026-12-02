@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+COLAB="${COLAB:-$HOME/.local/bin/colab}"
+COLAB_POOL="${COLAB_POOL:-$HOME/.local/bin/colab-pool}"
+COLAB_ACCOUNT_CLI="${COLAB_ACCOUNT_CLI:-$HOME/.local/bin/colab-account}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if [[ ! -x "$COLAB" ]] && command -v colab >/dev/null 2>&1; then COLAB=$(command -v colab); fi
+if [[ ! -x "$COLAB_POOL" ]] && command -v colab-pool >/dev/null 2>&1; then COLAB_POOL=$(command -v colab-pool); fi
+if [[ ! -x "$COLAB_ACCOUNT_CLI" ]] && command -v colab-account >/dev/null 2>&1; then
+  COLAB_ACCOUNT_CLI=$(command -v colab-account)
+fi
+if [[ "$PYTHON_BIN" == python3 ]] && ! command -v python3 >/dev/null 2>&1; then PYTHON_BIN=python; fi
+
+REPO_ROOT=$PWD SCRIPT_REL="" SCRIPT_ARGS="" PACK_SPEC="" DATA_FILES="" PIP_PACKAGES="" OUT_DIR=""
+GPU=L4 SNIPE_GPUS="" SNIPE_WAIT=0 SNIPE_INTERVAL=45 STRICT_GPU=0
+DO_SMOKE=1 SMOKE_ARGS=--smoke EXPECT_CKPT=0 EXPECT_JSON=0 TIMEOUT=14400 POLL_SEC=45
+SESSION="colab_run_$(date +%H%M%S)_$$" TARGET_ACCOUNT="" USE_POOL=auto NOTIFY_LABEL="" NO_NOTIFY=0
+
+usage() {
+  cat <<'USAGE'
+Usage: colab_runner.sh --script <relative.py> --out-dir <dir> [options]
+  --repo-root <dir> --script-args "<args>" --pack <csv> --data-files <csv> --pip "<packages>"
+  --gpu <H100|A100|L4|T4> --strict-gpu --snipe-gpus <csv>
+  --snipe-wait-sec <sec> --snipe-interval-sec <sec>
+  --smoke | --no-smoke   --smoke-args "<args>" --expect-ckpt --expect-json
+  --timeout <sec> --poll-sec <sec> --session <name>
+  --account <alias> --use-pool | --no-pool   --notify-label <label> --no-notify
+USAGE
+}
+
+fail() { printf '[colab_runner] %s\n' "$*" >&2; exit 1; }
+
+while (( $# )); do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --strict-gpu) STRICT_GPU=1 ;;
+    --smoke) DO_SMOKE=1 ;;
+    --no-smoke) DO_SMOKE=0 ;;
+    --expect-ckpt) EXPECT_CKPT=1 ;;
+    --expect-json) EXPECT_JSON=1 ;;
+    --use-pool) USE_POOL=1 ;;
+    --no-pool) USE_POOL=0 ;;
+    --no-notify) NO_NOTIFY=1 ;;
+    *)
+      (( $# >= 2 )) || fail "missing value for $1"
+      case "$1" in
+        --repo-root) REPO_ROOT=$2 ;;
+        --script) SCRIPT_REL=$2 ;;
+        --script-args) SCRIPT_ARGS=$2 ;;
+        --pack) PACK_SPEC=$2 ;;
+        --data-files) DATA_FILES=$2 ;;
+        --pip) PIP_PACKAGES=$2 ;;
+        --out-dir) OUT_DIR=$2 ;;
+        --gpu) GPU=$2 ;;
+        --snipe-gpus) SNIPE_GPUS=$2 ;;
+        --snipe-wait-sec) SNIPE_WAIT=$2 ;;
+        --snipe-interval-sec) SNIPE_INTERVAL=$2 ;;
+        --smoke-args) SMOKE_ARGS=$2 ;;
+        --timeout) TIMEOUT=$2 ;;
+        --poll-sec) POLL_SEC=$2 ;;
+        --session) SESSION=$2 ;;
+        --account) TARGET_ACCOUNT=$2 ;;
+        --notify-label) NOTIFY_LABEL=$2 ;;
+        *) fail "unknown argument: $1" ;;
+      esac
+      shift ;;
+  esac
+  shift
+done
+
+[[ -n "$SCRIPT_REL" && -n "$OUT_DIR" ]] || { usage >&2; exit 2; }
+[[ "$SESSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "invalid session name: $SESSION"
+for number in "$SNIPE_WAIT" "$SNIPE_INTERVAL" "$TIMEOUT" "$POLL_SEC"; do
+  [[ "$number" =~ ^(0|[1-9][0-9]*)$ ]] || fail "seconds must be non-negative integers: $number"
+done
+(( POLL_SEC > 0 && SNIPE_INTERVAL > 0 )) || fail "poll and snipe intervals must be positive"
+if [[ "$USE_POOL" == auto ]]; then
+  USE_POOL=0
+  if command -v "$COLAB_POOL" >/dev/null 2>&1; then USE_POOL=1; fi
+fi
+[[ -z "$TARGET_ACCOUNT" || "$USE_POOL" == 1 ]] || fail "--account requires colab-pool"
+REPO_ROOT=$(cd -- "$REPO_ROOT" && pwd -P)
+mkdir -p -- "$OUT_DIR"
+OUT_ABS=$(cd -- "$OUT_DIR" && pwd -P)
+TMP_WORK=$(mktemp -d)
+STAGE="$TMP_WORK/stage"
+TAR_PATH="$TMP_WORK/bundle.tar.gz"
+PACK_SPEC="${PACK_SPEC:-$SCRIPT_REL}"
+REMOTE="/content/$SESSION"
+SESSION_ALLOCATED=0 SESSION_STOPPED=0 RESULTS_FETCHED=0 SALVAGE_DONE=0
+
+run_session_cmd() {
+  local action=$1 rc retries=3
+  shift
+  if [[ "$USE_POOL" == 0 ]]; then
+    "$COLAB" "$action" -s "$SESSION" "$@"
+    return
+  fi
+  while true; do
+    if "$COLAB_POOL" --colab-command "$COLAB" "$action" "$SESSION" "$@"; then
+      return 0
+    else
+      rc=$?
+    fi
+    if [[ "$rc" != 75 || "$retries" == 0 ]]; then return "$rc"; fi
+    printf '[colab_runner] Pool lock busy during %s, retrying in 5s\n' "$action" >&2
+    sleep 5
+    retries=$((retries - 1))
+  done
+}
+
+export COLAB COLAB_POOL USE_POOL SESSION
+export -f run_session_cmd
+run_session_with_timeout() {
+  local seconds=$1
+  shift
+  timeout "$seconds" bash -c 'run_session_cmd "$@"' bash "$@" </dev/null
+}
+
+remote_control() {
+  local limit=$1 action=$2 offset=${3:-0}
+  cat > "$TMP_WORK/control.py" <<PY
+import pathlib, runpy
+root = pathlib.Path("$REMOTE")
+module = runpy.run_path(str(root / "_worker_wrapper.py"))
+module["control"]("$action", $offset)
+PY
+  run_session_with_timeout "$limit" exec --timeout "$limit" -f "$TMP_WORK/control.py"
+}
+
+salvage_before_stop() {
+  [[ "$SESSION_ALLOCATED" == 1 && "$RESULTS_FETCHED" == 0 && "$SALVAGE_DONE" == 0 ]] || return 0
+  SALVAGE_DONE=1
+  local archive="$TMP_WORK/salvage.tar.gz" rel_file
+  mkdir -p "$OUT_ABS/_salvaged" || return 1
+  if ! run_session_with_timeout 180 download "${REMOTE}_salvage.tar.gz" "$archive" || [[ ! -s "$archive" ]]; then
+    # On timeout or a dead wrapper, the terminal archive may not exist yet.
+    remote_control 180 snapshot || return 1
+    run_session_with_timeout 180 download "${REMOTE}_snapshot.tar.gz" "$archive" || return 1
+  fi
+  [[ -s "$archive" ]] || return 1
+  tar -xzf "$archive" -C "$OUT_ABS/_salvaged" || return 1
+  while IFS= read -r -d '' rel_file; do
+    printf '[SALVAGED] %s\n' "$OUT_ABS/_salvaged/${rel_file#./}"
+  done < <(cd -- "$OUT_ABS/_salvaged" && find . -type f -size +0c -print0)
+}
+
+stop_session_quiet() { run_session_with_timeout 60 stop >/dev/null; }
+
+cleanup() {
+  local rc=$? status=fail
+  trap - EXIT
+  if [[ "$SESSION_ALLOCATED" == 1 && "$RESULTS_FETCHED" == 0 ]]; then
+    salvage_before_stop || printf '[colab_runner] Artifact recovery failed for %s\n' "$SESSION" >&2
+  fi
+  if [[ "$SESSION_ALLOCATED" == 1 && "$SESSION_STOPPED" == 0 ]]; then
+    if ! stop_session_quiet; then
+      printf '[colab_runner] Stop failed for %s\n' "$SESSION" >&2
+      if [[ "$rc" == 0 ]]; then rc=1; fi
+    fi
+    SESSION_STOPPED=1
+  fi
+  if [[ "$NO_NOTIFY" != 1 && -f "$SCRIPT_DIR/command_center.py" ]]; then
+    if [[ "$rc" == 0 ]]; then status=ok; fi
+    "$PYTHON_BIN" -E -s -X utf8 -B "$SCRIPT_DIR/command_center.py" --notify-run "${NOTIFY_LABEL:-$SESSION}" \
+      --run-status "$status" --run-summary "colab_runner exit $rc ($OUT_DIR)" >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "$TMP_WORK"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -- "$STAGE"
+"$PYTHON_BIN" -E -s -X utf8 -B - "$SCRIPT_DIR/torch_guard.py" "$REPO_ROOT" "$STAGE" "$PACK_SPEC" "$DATA_FILES" "$SCRIPT_REL" <<'PY'
+from pathlib import Path
+import runpy
+import shutil
+import sys
+
+guard, repo, stage, pack, data, script = sys.argv[1:]
+repo, stage = Path(repo).resolve(), Path(stage).resolve()
+runpy.run_path(guard)["_copy_pack"](repo, stage, [pack])
+entry = Path(script)
+if entry.anchor or ".." in entry.parts or not (stage / entry).is_file():
+    raise SystemExit(f"entry script not in packed stage: {script}")
+reserved = {"_worker_wrapper.py", "_runner_config.json", "_artifact_baseline.json", "_artifact_baseline.tmp",
+            "_checkpoint_state", "worker.pid", "run.log", "run.rc", "run.rc.tmp"}
+if conflict := reserved.intersection(path.name for path in stage.iterdir()):
+    raise SystemExit("packed paths conflict with runner files: " + ", ".join(sorted(conflict)))
+if data:
+    (stage / "data").mkdir(exist_ok=True)
+    for item in data.split(","):
+        rel = Path(item.strip())
+        src = (repo / rel).resolve()
+        if rel.anchor or ".." in rel.parts or not src.is_relative_to(repo) or not src.is_file():
+            raise SystemExit(f"data file must be a repo-relative file: {item}")
+        dst = stage / "data" / rel.name
+        if dst.exists() and rel != Path("data") / rel.name:
+            raise SystemExit(f"duplicate packed data basename: {rel.name}")
+        shutil.copy2(src, dst)
+PY
+tar -czf "$TAR_PATH" -C "$STAGE" .
+if [[ "$DO_SMOKE" == 1 ]]; then
+  SMOKE_STAGE="$TMP_WORK/smoke_stage"
+  SMOKE_OUT="$TMP_WORK/smoke_out"
+  mkdir -- "$SMOKE_STAGE" "$SMOKE_OUT"
+  tar -xzf "$TAR_PATH" -C "$SMOKE_STAGE"
+  CUDA_VISIBLE_DEVICES="" "$PYTHON_BIN" -E -s -X utf8 -B - "$SCRIPT_DIR/torch_guard.py" "$SMOKE_STAGE" "$SMOKE_OUT" \
+    "$SCRIPT_REL" "$SMOKE_ARGS" "$EXPECT_CKPT" "$EXPECT_JSON" <<'PY'
+import json
+from pathlib import Path
+import runpy
+import shlex
+import sys
+
+guard, stage, out, script, args, ckpt, report = sys.argv[1:]
+stage = Path(stage).resolve()
+try:
+    smoke = runpy.run_path(guard)["_run_smoke"]
+    result = smoke(stage / script, stage, Path(out).resolve(), isolated=True,
+                   smoke_args=shlex.split(args), expect_ckpt=ckpt == "1",
+                   expect_json=report == "1", python_exe=sys.executable, timeout=300)
+except (RuntimeError, OSError, ValueError) as exc:
+    raise SystemExit(str(exc)) from exc
+print(json.dumps(result))
+PY
+fi
+
+select_overflow_accounts() {
+  "$PYTHON_BIN" -E -s -X utf8 -B - "$1" <<'PY'
+import json
+import sys
+
+pool = json.loads(sys.argv[1])
+threshold = float(pool.get("threshold", 5))
+candidates = []
+for account in pool.get("accounts") or []:
+    if account.get("primary") or account.get("disabled") or account.get("stored") is False:
+        continue
+    balance = account.get("balance")
+    assignments = int(account.get("assignments") or 0)
+    count = max(assignments, int(account.get("pool_sessions") or 0))
+    if balance is not None and float(balance) >= threshold and count < 5:
+        candidates.append((-float(balance), assignments, account["name"]))
+for _, _, name in sorted(candidates):
+    print(name)
+PY
+}
+
+alloc_gpu_tier() {
+  local tier=$1 rc pool_json accounts acct
+  if [[ "$USE_POOL" == 0 ]]; then
+    run_session_cmd new --gpu "$tier" </dev/null
+    return
+  fi
+  if [[ -n "$TARGET_ACCOUNT" ]]; then
+    run_session_cmd new --if-missing --account "$TARGET_ACCOUNT" --allow-other-account -- --gpu "$tier" </dev/null
+    return
+  fi
+  if run_session_cmd new --if-missing -- --gpu "$tier" </dev/null; then return 0; else rc=$?; fi
+  if [[ "$rc" != 69 ]]; then return "$rc"; fi
+  if command -v "$COLAB_ACCOUNT_CLI" >/dev/null 2>&1; then
+    timeout 30 "$COLAB_ACCOUNT_CLI" list --usage </dev/null >/dev/null || true
+  fi
+  pool_json=$(timeout 30 "$COLAB_POOL" --colab-command "$COLAB" list --cached --json </dev/null) || return 69
+  accounts=$(select_overflow_accounts "$pool_json") || return 69
+  while IFS= read -r acct; do
+    [[ -n "$acct" ]] || continue
+    if run_session_cmd new --if-missing --account "$acct" --allow-other-account -- --gpu "$tier" </dev/null; then
+      return 0
+    fi
+  done <<< "$accounts"
+  return 69
+}
+
+case "$GPU" in
+  H100) tiers=(H100 A100 L4 T4) ;;
+  A100) tiers=(A100 L4 T4) ;;
+  L4) tiers=(L4 T4) ;;
+  T4) tiers=(T4) ;;
+  *) fail "invalid GPU tier: $GPU" ;;
+esac
+if [[ -n "$SNIPE_GPUS" ]]; then
+  IFS=, read -r -a tiers <<< "$SNIPE_GPUS"
+elif [[ "$STRICT_GPU" == 1 ]]; then
+  tiers=("$GPU")
+fi
+(( ${#tiers[@]} )) || fail "no GPU tiers specified"
+for tier in "${tiers[@]}"; do
+  case "$tier" in H100|A100|L4|T4) ;; *) fail "invalid GPU tier: $tier" ;; esac
+done
+if [[ "$USE_POOL" == 1 ]]; then command -v "$COLAB_POOL" >/dev/null || fail "colab-pool not found"
+else command -v "$COLAB" >/dev/null || fail "colab not found"; fi
+
+cat > "$TMP_WORK/worker.py" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import traceback
+
+root = Path(__file__).resolve().parent
+runs = root / "runs"
+log_path = root / "run.log"
+rc_path = root / "run.rc"
+baseline_path = root / "_artifact_baseline.json"
+checkpoint_exts = {".pth", ".pt", ".safetensors", ".ckpt", ".npz"}
+artifact_exts = checkpoint_exts | {".json", ".csv"}
+
+
+def nonempty_files(folder):
+    for path in sorted(folder.rglob("*")):
+        if path.is_file() and not path.is_symlink() and path.stat().st_size:
+            yield path
+
+
+def outside_artifacts():
+    return {path.relative_to(root).as_posix(): path for path in nonempty_files(root)
+            if not path.is_relative_to(runs) and path.suffix.lower() in artifact_exts
+            and path != baseline_path}
+
+
+def signature(path):
+    info = path.stat()
+    return [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def archive(kind, entries, *, verify=None):
+    dest = root.with_name(f"{root.name}_{kind}.tar.gz")
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+    try:
+        with tarfile.open(tmp, "w:gz", compresslevel=1) as bundle:
+            for path, name in entries:
+                bundle.add(path, arcname=name, recursive=False)
+                if verify is not None and signature(path) != verify[name]:
+                    raise RuntimeError(f"checkpoint changed during sync: {name}")
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dest
+
+
+def run_entries(*, include_empty=False):
+    files = (p for p in sorted(runs.rglob("*")) if p.is_file() and not p.is_symlink()) if include_empty else nonempty_files(runs)
+    for path in files:
+        rel = path.relative_to(runs).as_posix()
+        yield path, "_work/runs/run.log" if rel == "run.log" else rel
+    if log_path.is_file() and log_path.stat().st_size:
+        yield log_path, "run.log"
+
+
+def recovery_entries():
+    yield from run_entries()
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path.is_file() else {}
+    for rel, path in outside_artifacts().items():
+        if baseline.get(rel) != signature(path):
+            yield path, "_work/" + rel
+
+
+def run():
+    rc = 1
+    try:
+        runs.mkdir(parents=True, exist_ok=True)
+        baseline = baseline_path.with_suffix(".tmp")
+        baseline.write_text(json.dumps({rel: signature(p) for rel, p in outside_artifacts().items()}),
+                            encoding="utf-8")
+        baseline.replace(baseline_path)
+        script, extra, packages = json.loads((root / "_runner_config.json").read_text(encoding="utf-8"))
+        with log_path.open("ab", buffering=0) as log:
+            env = dict(os.environ, COLAB_OUT_DIR=str(runs), COLAB_DATA_DIR=str(root / "data"),
+                       PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
+            if packages:
+                subprocess.run([sys.executable, "-m", "pip", "install", *packages], cwd=root, env=env,
+                               stdout=log, stderr=subprocess.STDOUT, check=True)
+            output_args = [] if any(a == "--out-dir" or a.startswith("--out-dir=") for a in extra) else ["--out-dir", str(runs)]
+            rc = subprocess.run([sys.executable, "-u", "-B", str(root / script), *output_args, *extra],
+                                cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+    except (OSError, subprocess.SubprocessError, ValueError):
+        with log_path.open("a", encoding="utf-8") as log:
+            traceback.print_exc(file=log)
+    finally:
+        archive("salvage", recovery_entries())
+        if rc == 0:
+            archive("runs_out", run_entries(include_empty=True))
+        rc_tmp = rc_path.with_suffix(".rc.tmp")
+        rc_tmp.write_text(str(rc), encoding="utf-8")
+        rc_tmp.replace(rc_path)
+
+
+def control(action, offset):
+    if action == "snapshot":
+        archive("snapshot", recovery_entries())
+        return
+    if log_path.is_file():
+        with log_path.open("rb") as log:
+            log.seek(offset)
+            chunk = log.read(131072)
+            offset = log.tell()
+        for line in chunk.decode("utf-8", errors="replace").splitlines():
+            print("[worker] " + line)
+    if rc_path.is_file():
+        print(f"__COLAB_STATE__:{offset}:EXIT:{rc_path.read_text(encoding='utf-8').strip()}")
+        return
+    pid_path = root / "worker.pid"
+    if Path("/proc").is_dir() and pid_path.is_file():
+        proc = Path("/proc") / pid_path.read_text(encoding="utf-8").strip() / "stat"
+        if not proc.is_file() or ") Z " in proc.read_text(encoding="utf-8"):
+            if rc_path.is_file():
+                print(f"__COLAB_STATE__:{offset}:EXIT:{rc_path.read_text(encoding='utf-8').strip()}")
+            else:
+                print(f"__COLAB_STATE__:{offset}:DIED")
+            return
+    print(f"__COLAB_STATE__:{offset}:RUNNING", flush=True)
+    checkpoints = {rel: p for p, rel in recovery_entries() if p.suffix.lower() in checkpoint_exts}
+    if checkpoints:
+        state = root / "_checkpoint_state"
+        signatures = {name: signature(p) for name, p in checkpoints.items()}
+        fingerprint = json.dumps(signatures, sort_keys=True)
+        if not state.is_file() or state.read_text(encoding="utf-8") != fingerprint:
+            archive("checkpoints", ((p, name) for name, p in checkpoints.items()), verify=signatures)
+            state.write_text(fingerprint, encoding="utf-8")
+        print(f"__COLAB_SYNC__:{state.stat().st_mtime_ns}")
+
+
+if __name__ == "__main__":
+    run()
+PY
+
+"$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$SESSION" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" > "$TMP_WORK/start.py" <<'PY'
+import json
+from pathlib import Path
+import shlex
+import sys
+
+worker, session, script, extra, packages = sys.argv[1:]
+print(f"session = {session!r}")
+print(f"worker_source = {Path(worker).read_text(encoding='utf-8')!r}")
+print(f"config = {json.dumps([script, shlex.split(extra), shlex.split(packages)])!r}")
+PY
+cat >> "$TMP_WORK/start.py" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+
+content = Path("/content")
+root = content / session
+root.mkdir()
+with tarfile.open(content / f"{session}_bundle.tar.gz") as bundle:
+    bundle.extractall(root, filter="data")
+worker = root / "_worker_wrapper.py"
+worker.write_text(worker_source, encoding="utf-8")
+(root / "_runner_config.json").write_text(config, encoding="utf-8")
+with (root / "run.log").open("ab") as log:
+    proc = subprocess.Popen([sys.executable, "-u", "-B", str(worker)], stdin=subprocess.DEVNULL,
+                            stdout=log, stderr=subprocess.STDOUT, cwd=root, start_new_session=True)
+(root / "worker.pid").write_text(str(proc.pid), encoding="utf-8")
+print(f"Started worker {proc.pid}", flush=True)
+PY
+
+alloc_start=$SECONDS
+while [[ "$SESSION_ALLOCATED" == 0 ]]; do
+  for tier in "${tiers[@]}"; do
+    if alloc_gpu_tier "$tier"; then
+      SESSION_ALLOCATED=1
+      printf '[colab_runner] Allocated %s on %s\n' "$tier" "$SESSION"
+      break
+    fi
+  done
+  [[ "$SESSION_ALLOCATED" == 0 ]] || break
+  remaining=$((SNIPE_WAIT - (SECONDS - alloc_start)))
+  [[ -n "$SNIPE_GPUS" && "$remaining" -gt 0 ]] || fail "allocation failed for: ${tiers[*]}"
+  sleep "$((remaining < SNIPE_INTERVAL ? remaining : SNIPE_INTERVAL))"
+  (( SECONDS - alloc_start < SNIPE_WAIT )) || fail "GPU snipe wait expired for: ${tiers[*]}"
+done
+
+run_session_with_timeout 180 upload "$TAR_PATH" "${REMOTE}_bundle.tar.gz"
+run_session_with_timeout 120 exec --timeout 90 -f "$TMP_WORK/start.py"
+
+offset=0 last_sync="" poll_failures=0 started=$SECONDS
+while true; do
+  limit=90
+  if (( TIMEOUT > 0 )); then
+    remaining=$((TIMEOUT - (SECONDS - started)))
+    (( remaining > 0 )) || fail "worker timed out after ${TIMEOUT}s"
+    if (( remaining < limit )); then limit=$remaining; fi
+  fi
+  state="" sync=""
+  output=$(remote_control "$limit" poll "$offset" 2>&1) || printf '[colab_runner] Poll command failed\n' >&2
+  while IFS= read -r line; do
+    case "$line" in
+      __COLAB_STATE__:*) IFS=: read -r _ offset state status <<< "$line" ;;
+      __COLAB_SYNC__:*) sync=${line#*:} ;;
+      "") ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done <<< "${output//$'\r'/}"
+  case "$state" in
+    EXIT) [[ "$status" == 0 ]] || fail "remote worker exited $status"; break ;;
+    DIED) fail "remote worker stopped before publishing run.rc" ;;
+    RUNNING) poll_failures=0 ;;
+    *) poll_failures=$((poll_failures + 1)) ;;
+  esac
+  (( poll_failures < 3 )) || fail "worker status unavailable after $poll_failures attempts"
+  if [[ -n "$sync" && "$sync" != "$last_sync" ]]; then
+    mkdir -p "$OUT_ABS/_checkpoints"
+    if run_session_with_timeout 180 download "${REMOTE}_checkpoints.tar.gz" "$TMP_WORK/checkpoints.tar.gz" &&
+      tar -xzf "$TMP_WORK/checkpoints.tar.gz" -C "$OUT_ABS/_checkpoints"; then
+      last_sync=$sync
+    else
+      printf '[colab_runner] Checkpoint sync failed, will retry\n' >&2
+    fi
+  fi
+  delay=$POLL_SEC
+  if (( TIMEOUT > 0 )); then
+    remaining=$((TIMEOUT - (SECONDS - started)))
+    (( remaining > 0 )) || fail "worker timed out after ${TIMEOUT}s"
+    if (( remaining < delay )); then delay=$remaining; fi
+  fi
+  sleep "$delay"
+done
+
+run_session_with_timeout 180 download "${REMOTE}_runs_out.tar.gz" "$TMP_WORK/runs_out.tar.gz"
+tar -xzf "$TMP_WORK/runs_out.tar.gz" -C "$OUT_ABS"
+RESULTS_FETCHED=1

@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -290,6 +291,43 @@ def _iter_non_sleep_calls(root: ast.AST):
         stack.extend(ast.iter_child_nodes(cur))
 
 
+def _function_return_kinds(tree):
+    non_object_return_fns, explicit_object_return_fns = set(), set()
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    for fn in ast.walk(tree):
+        if not isinstance(fn, scopes[:2]) or not (fn.args.posonlyargs or fn.args.args):
+            continue
+        body = fn.body
+        if ast.get_docstring(fn, clean=False) is not None:
+            body = body[1:]
+        if not body:
+            continue
+        if len(body) == 1:
+            stmt = body[0]
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+                continue
+            if isinstance(stmt, ast.Raise):
+                exc = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
+                if isinstance(exc, ast.Name) and exc.id == "NotImplementedError":
+                    continue
+        pending = list(body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, scopes):
+                continue
+            if isinstance(node, ast.Return):
+                value = node.value
+                if value is not None and not isinstance(value, ast.Dict) and not (
+                    isinstance(value, ast.Constant) and value.value is None
+                ):
+                    explicit_object_return_fns.add(fn.name)
+                    break
+            pending.extend(ast.iter_child_nodes(node))
+        else:
+            non_object_return_fns.add(fn.name)
+    return non_object_return_fns, explicit_object_return_fns
+
+
 def check_code_quality(
     repo_root: Path,
     targets: list[str],
@@ -297,7 +335,7 @@ def check_code_quality(
     max_forward_lines: int = 80,
     max_if_depth: int = 3,
 ) -> dict:
-    """Scan Python files for reference/ purity, silent excepts, random fallbacks, and readability."""
+    """Scan Python files for reference purity, masked failures, and object clobbering."""
     py_files: list[Path] = []
     seen: set[Path] = set()
     for raw in targets:
@@ -328,7 +366,17 @@ def check_code_quality(
             errors.append(f"syntax  {rel}:{exc.lineno}:{exc.msg}")
             continue
 
+        non_object_return_fns, explicit_object_return_fns = _function_return_kinds(tree)
         for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                var, call = node.targets[0].id, node.value
+                if isinstance(call, ast.Call) and call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == var:
+                    name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
+                    if name in non_object_return_fns or (
+                        re.fullmatch(r"prepare_.*_inference", name) and name not in explicit_object_return_fns
+                    ):
+                        errors.append(f"inplace_overwrite  {rel}:{node.lineno}: '{var} = {name}({var}, ...)' overwrites '{var}' with dict/None return")
+
             if isinstance(node, ast.ExceptHandler):
                 is_broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
                 is_empty = len(node.body) == 1 and (
