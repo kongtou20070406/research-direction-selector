@@ -85,11 +85,22 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
             if root is not None:
                 vb = root.attrib.get("viewBox", "")
                 vb_nums = [float(x) for x in re.findall(r"[-+]?\d*\.?\d+", vb)]
+                vb_x = vb_nums[0] if len(vb_nums) >= 4 else 0.0
+                vb_y = vb_nums[1] if len(vb_nums) >= 4 else 0.0
                 canvas_w = vb_nums[2] if len(vb_nums) >= 4 else _parse_float_attr(root.attrib.get("width"), 1350.0)
                 canvas_h = vb_nums[3] if len(vb_nums) >= 4 else _parse_float_attr(root.attrib.get("height"), 450.0)
                 canvas_area = max(1.0, canvas_w * canvas_h)
+                stats["canvas_x"] = vb_x
+                stats["canvas_y"] = vb_y
+                stats["canvas_w"] = canvas_w
+                stats["canvas_h"] = canvas_h
 
-                for el in root.iter():
+                def _walk_svg(el, tx: float = 0.0, ty: float = 0.0, complex_tf: bool = False) -> None:
+                    tf = el.attrib.get("transform", "")
+                    cur_complex = complex_tf or bool(re.search(r"\b(?:matrix|rotate|scale|skew[XY])\s*\(", tf))
+                    for m_tr in re.finditer(r"translate\(\s*([-+]?\d*\.?\d+)(?:[\s,]+([-+]?\d*\.?\d+))?\s*\)", tf):
+                        tx += float(m_tr.group(1))
+                        ty += float(m_tr.group(2) or 0.0)
                     tag = el.tag.split("}")[-1].lower()
                     if tag in ("filter", "fedropshadow"):
                         stats["shadow_filters"] += 1
@@ -135,14 +146,23 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
                             fs_raw = el.attrib.get("font-size", "10")
                             m_fs = re.search(r"[\d.]+", fs_raw)
                             fs = float(m_fs.group(0)) if m_fs else 10.0
+                            lx = _parse_float_attr(el.attrib.get("x"), 0.0) + tx
+                            ly = _parse_float_attr(el.attrib.get("y"), 0.0) + ty
                             nodes.append({
                                 "text": txt,
                                 "font_size": fs,
                                 "font_family": el.attrib.get("font-family", ""),
-                                "x": el.attrib.get("x", "0"),
-                                "y": el.attrib.get("y", "0"),
+                                "x": lx,
+                                "y": ly,
+                                "anchor": el.attrib.get("text-anchor", "start").strip().lower(),
+                                "complex_tf": cur_complex,
                                 "words": len(txt.split()),
                             })
+                        return  # avoid double-counting child <tspan>
+                    for child in el:
+                        _walk_svg(child, tx, ty, cur_complex)
+
+                _walk_svg(root)
         if not nodes:
             for m in re.finditer(r"<text[^>]*>([\s\S]*?)</text>", text):
                 plain = re.sub(r"<[^>]+>", "", m.group(1)).strip()
@@ -209,6 +229,53 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
             continue
         nodes.append({"text": s, "font_size": 9.5, "words": len(s.split())})
     return nodes, stats
+
+
+def _detect_svg_geometry_issues(nodes: list[dict[str, Any]], stats: dict[str, Any]) -> list[str]:
+    """Detect SVG <text> label overlaps and out-of-viewBox clipping deterministically (0 LLM tokens)."""
+    cw = stats.get("canvas_w")
+    ch = stats.get("canvas_h")
+    if not cw or not ch or not nodes:
+        return []
+    cx0 = float(stats.get("canvas_x", 0.0))
+    cy0 = float(stats.get("canvas_y", 0.0))
+    cx1 = cx0 + float(cw)
+    cy1 = cy0 + float(ch)
+    issues: list[str] = []
+    boxes: list[tuple[float, float, float, float, str]] = []
+    for n in nodes:
+        if n.get("complex_tf") or not isinstance(n.get("x"), (int, float)):
+            continue
+        txt = str(n.get("text") or "").strip()
+        if not txt:
+            continue
+        fs = float(n.get("font_size") or 10.0)
+        cjk = sum(1 for c in txt if "\u4e00" <= c <= "\u9fff")
+        est_w = max(fs * 0.6, (len(txt) - cjk) * fs * 0.52 + cjk * fs * 0.95)
+        est_h = fs * 0.85
+        x = float(n["x"])
+        y = float(n["y"])
+        anchor = n.get("anchor", "start")
+        if anchor == "middle":
+            x0, x1 = x - 0.5 * est_w, x + 0.5 * est_w
+        elif anchor == "end":
+            x0, x1 = x - est_w, x
+        else:
+            x0, x1 = x, x + est_w
+        y0, y1 = y - est_h, y + 0.18 * fs
+        if x0 < cx0 - 4.0 or x1 > cx1 + 4.0 or y0 < cy0 - 4.0 or y1 > cy1 + 4.0:
+            issues.append(f"clip: '{txt[:28]}' bbox ({x0:.0f},{y0:.0f})-({x1:.0f},{y1:.0f}) exceeds viewBox ({cx0:.0f},{cy0:.0f})-({cx1:.0f},{cy1:.0f})")
+        boxes.append((x0, y0, x1, y1, txt))
+
+    for i in range(len(boxes)):
+        ax0, ay0, ax1, ay1, atxt = boxes[i]
+        for j in range(i + 1, len(boxes)):
+            bx0, by0, bx1, by1, btxt = boxes[j]
+            ix = min(ax1, bx1) - max(ax0, bx0)
+            iy = min(ay1, by1) - max(ay0, by0)
+            if ix > 3.0 and iy > 3.0:
+                issues.append(f"overlap: '{atxt[:24]}' <-> '{btxt[:24]}' at ({0.5*(max(ax0,bx0)+min(ax1,bx1)):.0f}, {0.5*(max(ay0,by0)+min(ay1,by1)):.0f})")
+    return issues
 
 
 def _detect_ascii_math(nodes: list[dict[str, Any]], src_path: Path | None) -> list[dict[str, str]]:
@@ -337,6 +404,7 @@ def audit_figure(
 
     nodes, svg_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes, src_p)
+    geom_issues = _detect_svg_geometry_issues(nodes, svg_stats) if src_p and src_p.suffix.lower() in (".svg", ".html", ".htm") else []
 
     if figure_kind == "auto":
         name_l = img_p.name.lower()
@@ -456,6 +524,8 @@ def audit_figure(
         align_score -= 1.0
     if px["rim_ink_max"] > 0.08:
         align_score -= 1.2
+    if geom_issues:
+        align_score -= min(4.5, len(geom_issues) * 1.5)
     if src_p and src_p.suffix.lower() == ".py" and "errorbar" in src_p.read_text(encoding="utf-8", errors="ignore"):
         if figure_kind == "plot":
             align_score -= 1.0
@@ -508,6 +578,8 @@ def audit_figure(
             "svg_visual_primitives": svg_stats.get("visual_primitives", -1),
             "ascii_math_violations": len(ascii_hits),
             "ascii_math_samples": ascii_hits[:8],
+            "geometry_issues": len(geom_issues),
+            "geometry_issue_samples": geom_issues[:8],
         },
     }
 
@@ -530,8 +602,10 @@ def main() -> None:
             f"[{r['grade']:10s} {r['total_score']:5.1f}/100] {Path(r['image']).name:32s} | "
             f"prose={d['prose_box_12']:.1f} math={d['math_typo_15']:.1f} ws={d['whitespace_12']:.1f} "
             f"col={d['color_harmony_12']:.1f} edit={d['editorial_craft_15']:.1f} | "
-            f"white={m['pure_white_ratio']:.2f} sat95={m['surface_fill_sat_p95']:.2f} ascii={m['ascii_math_violations']}"
+            f"white={m['pure_white_ratio']:.2f} sat95={m['surface_fill_sat_p95']:.2f} ascii={m['ascii_math_violations']} geom={m['geometry_issues']}"
         )
+        for gi in m.get("geometry_issue_samples", []):
+            print(f"  - [GEOM] {gi}")
     if any(r["grade"] == "REJECT" for r in results):
         raise SystemExit(1)
 

@@ -10,8 +10,8 @@ Fix layout overflows, tables, floats, and page budgets without changing manuscri
 ## 1. Workflow and Prose Preservation
 
 1. **Lead-direct layout fixes with prose lock**: The lead model edits `.tex` layout directly (never delegating `.tex` edits to coding workers). Before pure formatting or page-limit passes, snapshot prose tokens with `layout_audit.py --snapshot-prose` and run `--verify-prose` afterward so wording and numbers stay unchanged.
-2. **Compile and audit**: Run edit → compile → `layout_audit.py` until `errors == 0`.
-3. **Visual page review**: Inspect `.gate_cache/typeset_preview/page_*.png` (`--render-annotated`) visually. If meeting a venue page limit requires cutting sentences or resizing figures, tighten prose via `paper-write` or adjust figures via `paper-figure-craft`.
+2. **Single-pass batch compile and audit**: Run `python skills/latex-typeset/scripts/layout_audit.py MAIN_TEX --log LOG --pdf PDF --json` (or `paper_gate.py PAPER_ROOT --fix --layout-check`) once to collect all bilingual overflows with exact `.tex:line` locations, deduplicate by file and line, fix all items in one batched `apply_edits` call, and recompile + `--verify-prose` once (never fix one `Overfull` box at a time in a compile loop).
+3. **Visual page review**: Render and inspect `.gate_cache/typeset_preview/page_*.png` (`--render-annotated`) only on venue-wrapper switches, tight page limits, or final delivery; when main session context exceeds 150k tokens, offload intermediate page-image checks to a clean-context built-in subagent returning text-only coordinates. If meeting a venue page limit requires cutting sentences or resizing figures, tighten prose via `paper-write` or adjust figures via `paper-figure-craft`.
 
 ## 2. Disallowed Formatting Shortcuts
 
