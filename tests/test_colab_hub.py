@@ -1,0 +1,303 @@
+import json
+from contextlib import closing
+import shlex
+import sqlite3
+import subprocess
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
+
+import pytest
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts"
+hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))["main"].__globals__
+center = runpy.run_path(str(SCRIPTS / "command_center.py"))
+
+
+def pool_state(primary_vms=3):
+    return {
+        "threshold": 5.0,
+        "limits": {"max_per_account": 5, "max_sessions": 16},
+        "total": {"assignments": primary_vms},
+        "accounts": [
+            {"name": "xujj0406", "primary": True, "assignments": primary_vms, "balance": 2241.03, "rate": 21.13},
+            {"name": "katiiii2027", "assignments": 0, "balance": 2500.0, "rate": 0},
+        ],
+    }
+
+
+def submit(tmp_path, name, *options, smoke=False):
+    return hub["main"]([
+        "--hub-dir", str(tmp_path / "hub"), "submit", "--repo-root", str(tmp_path),
+        "--script", "train.py", "--name", name, "--out-dir", str(tmp_path / name),
+        "--no-dispatch", *(["--no-smoke"] if not smoke else []), *options,
+    ])
+
+
+def jobs_by_name(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "hub/hub.db")) as db:
+        db.row_factory = sqlite3.Row
+        return {row["name"]: dict(row) for row in db.execute("SELECT * FROM jobs")}
+
+
+def test_rank_accounts_primary_first_and_balanced():
+    rank = hub["rank_accounts"]
+    pool = pool_state()
+    assert rank(pool) == ["xujj0406", "katiiii2027"]
+    assert rank(pool, strategy="balanced") == ["katiiii2027", "xujj0406"]
+    for count in ({"xujj0406": 5}, {"xujj0406": 6}):
+        assert rank(pool, hub_running_counts=count) == ["katiiii2027"]
+    pool["accounts"][0]["assignments"] = 5
+    assert rank(pool) == ["katiiii2027"]
+    pool["accounts"][1:] = [
+        {"name": "b1", "assignments": 2, "balance": 2500},
+        {"name": "b2", "assignments": 0, "balance": 1800},
+        {"name": "disabled", "disabled": True, "balance": 3000},
+        {"name": "unstored", "stored": False, "balance": 3000},
+        {"name": "low", "balance": 4.99},
+        {"name": "full", "pool_sessions": 5, "balance": 3000},
+    ]
+    assert rank(pool) == ["b2", "b1"]
+
+
+def test_submit_blocks_broken_smoke_before_entering_queue(tmp_path, capsys):
+    train = tmp_path / "train.py"
+    train.write_text("import sys\nassert '--smoke' in sys.argv\nraise SystemExit(9)\n", encoding="utf-8")
+    assert submit(tmp_path, "broken", smoke=True) == 2
+    assert "rc=9" in capsys.readouterr().err
+    assert not (tmp_path / "hub/hub.db").exists()
+    with hub["_db"](tmp_path / "hub") as db:
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+    train.write_text("import sys\nassert '--smoke' in sys.argv\n", encoding="utf-8")
+    assert submit(tmp_path, "missing_json", "--expect-json", smoke=True) == 2
+    assert "zero valid non-empty .json" in capsys.readouterr().err
+    assert jobs_by_name(tmp_path) == {}
+
+
+def test_head_of_line_nonblocking_snipe_and_primary_to_backup_overflow(tmp_path, monkeypatch, capsys):
+    calls = []
+    mock_pool = tmp_path / "pool.json"
+    mock_pool.write_text(json.dumps(pool_state(4)), encoding="utf-8")
+    monkeypatch.setenv("COLAB_HUB_POOL_JSON_FILE", str(mock_pool))
+
+    def allocate(command):
+        args = shlex.split(command)
+        session = args[args.index("new") + 1]
+        account = args[args.index("--account") + 1]
+        gpu = args[args.index("--gpu") + 1]
+        calls.append((session.split("_")[1], account, gpu))
+        succeeds = (account, gpu) in {("katiiii2027", "A100"), ("xujj0406", "L4")}
+        return subprocess.CompletedProcess(args, 0 if succeeds else 69, stdout="", stderr="")
+
+    monkeypatch.setitem(hub, "_pool_command", allocate)
+    assert submit(tmp_path, "A", "--gpus", "H100,A100", "--priority", "3") == 0
+    assert submit(tmp_path, "B", "--gpus", "H100", "--priority", "2", "--no-pack-high-gpu") == 0
+    assert submit(tmp_path, "C", "--gpus", "L4", "--priority", "1", "--no-pack-high-gpu") == 0
+    assert submit(tmp_path, "D", "--gpus", "L4", "--priority", "0", "--no-pack-high-gpu") == 0
+    capsys.readouterr()
+    assert hub["main"](["tick", "--hub-dir", str(tmp_path / "hub"), "--no-spawn", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["active"] == 6
+    jobs = jobs_by_name(tmp_path)
+    assert (jobs["A"]["status"], jobs["A"]["account"], jobs["A"]["allocated_gpu"]) == ("running", "katiiii2027", "A100")
+    assert jobs["B"]["status"] == "queued" and jobs["B"]["attempts"] == 1
+    assert (jobs["C"]["status"], jobs["C"]["account"], jobs["C"]["allocated_gpu"]) == ("running", "xujj0406", "L4")
+    assert jobs["D"]["status"] == "queued"
+    assert calls == [
+        ("A", "xujj0406", "H100"), ("A", "katiiii2027", "H100"),
+        ("A", "xujj0406", "A100"), ("A", "katiiii2027", "A100"),
+        ("B", "xujj0406", "H100"), ("B", "katiiii2027", "H100"),
+        ("C", "xujj0406", "L4"), ("D", pool_state()["accounts"][1]["name"], "L4"),
+    ]
+
+
+def test_obsidian_board_and_command_center_banner(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    monkeypatch.setattr(hub["rds_profile"], "profile_str", lambda key, default: default)
+    mock_pool = tmp_path / "pool.json"
+    mock_pool.write_text(json.dumps(pool_state(5)), encoding="utf-8")
+    monkeypatch.setenv("COLAB_HUB_POOL_JSON_FILE", str(mock_pool))
+    monkeypatch.setitem(hub, "_now", lambda: "2026-12-02 19:50:00")
+    assert submit(tmp_path, "pending") == 0
+    assert submit(tmp_path, "active") == 0
+    with hub["_db"](tmp_path / "hub") as db:
+        db.execute("UPDATE jobs SET status='running', account='xujj0406', allocated_gpu='T4' WHERE name='active'")
+    assert hub["main"](["--hub-dir", str(tmp_path / "hub"), "status", "--vault", str(vault)]) == 0
+    board = (vault / hub["BOARD"]).read_text(encoding="utf-8")
+    assert len(board.splitlines()) < 45
+    assert "| xujj0406 | ★主号 | 5/5 | 2241.03 CU | 21.13/hr | 106.1h |" in board
+    assert "| katiiii2027 | 备号 | 0/5 | 2500.00 CU | 0.00/hr | ∞ |" in board
+    assert "active · running · T4" in board and "pending · queued · L4,T4" in board
+
+    project = tmp_path / "project"
+    data = vault / "知识库/_数据"
+    data.mkdir(parents=True)
+    (data / "项目.json").write_text(json.dumps({"test": {"root": str(project)}}), encoding="utf-8")
+    legacy = project / "ledger/COLAB_LIVE_BOARD.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("Updated: `2026-12-01 19:50:00`\n剩余 `100.00 CU` · 活跃实例 `1`\n", encoding="utf-8")
+    assert center["main"](["--vault", str(vault)]) == 0
+    daily = (vault / center["PAGE"]).read_text(encoding="utf-8")
+    assert "Colab 剩余 4741.03 CU · 活跃实例 5 · 排队 1 [[00-Colab任务调度台|调度台]]" in daily
+    legacy.write_text("Updated: `2026-12-03 19:50:00`\n剩余 `100.00 CU` · 活跃实例 `1`\n", encoding="utf-8")
+    assert center["main"](["--vault", str(vault)]) == 0
+    daily = (vault / center["PAGE"]).read_text(encoding="utf-8")
+    assert "Colab 剩余 100.00 CU · 活跃实例 1" in daily
+    assert "00-Colab任务调度台" not in daily
+
+
+def test_sniping_job_steers_back_to_primary_when_xujj0406_frees_slot(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    primary_vms = 5
+    refreshes, candidates = [], []
+
+    def fetch(_, *, force_live_usage=False):
+        refreshes.append(force_live_usage)
+        return pool_state(primary_vms)
+
+    def allocate(command):
+        args = shlex.split(command)
+        candidates.append(args[args.index("--account") + 1])
+        assert args[args.index("--gpu") + 1] == "A100"
+        return subprocess.CompletedProcess(args, 69 if primary_vms == 5 else 0, "", "")
+
+    monkeypatch.setitem(hub, "fetch_pool_state", fetch)
+    monkeypatch.setitem(hub, "_pool_command", allocate)
+    assert submit(tmp_path, "snipe_job", "--gpus", "A100") == 0
+    hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    assert candidates == [pool_state()["accounts"][1]["name"]]
+    assert jobs_by_name(tmp_path)["snipe_job"]["status"] == "queued"
+
+    primary_vms = 4
+    candidates.clear()
+    hub["dispatch_tick"](hub_dir, spawn_workers=False, force_refresh=True)
+    assert refreshes == [False, True]
+    assert candidates == ["xujj0406"]
+    job = jobs_by_name(tmp_path)["snipe_job"]
+    assert (job["status"], job["account"], job["allocated_gpu"]) == ("running", "xujj0406", "A100")
+
+
+def test_warm_a100_lease_reuse_keepalive_and_2h_idle_release(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    now = 10000.0
+    calls, runner_args, refreshes = [], [], []
+
+    def command(command):
+        args = shlex.split(command)
+        action = next(action for action in ("new", "exec", "stop") if action in args)
+        calls.append((action, args[args.index(action) + 1]))
+        if action == "exec":
+            assert "KEEPALIVE" in command
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def fetch(_, *, force_live_usage=False):
+        refreshes.append(force_live_usage)
+        return pool_state(0)
+
+    monkeypatch.setattr(hub["time"], "time", lambda: now)
+    monkeypatch.setitem(hub, "fetch_pool_state", fetch)
+    monkeypatch.setitem(hub, "_pool_command", command)
+    monkeypatch.setitem(hub, "_bash", shlex.split)
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **_: runner_args.append(args) or SimpleNamespace(wait=lambda: 0))
+    assert submit(tmp_path, "one", "--gpus", "A100") == 0
+    state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    session = state["leases"][0]["session"]
+    assert calls == [("new", session)]
+    active_release = ["release", session, "--hub-dir", str(hub_dir)]
+    assert hub["main"](active_release) == 1
+    assert calls == [("new", session)]
+    first = jobs_by_name(tmp_path)["one"]
+    assert hub["_run_job"](hub_dir, None, first["id"]) == 0
+    assert refreshes[-1] is True
+    assert {"--keep-session", "--adopt-session", f"/content/{session}/jobs/{first['id']}"} <= set(runner_args[-1])
+    with hub["_db"](hub_dir) as db:
+        assert db.execute("SELECT idle_since FROM leases").fetchone()[0] == now
+    assert calls == [("new", session)]
+
+    now += 500
+    state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    assert calls == [("new", session), ("exec", session)]
+    assert state["leases"][0]["last_heartbeat"] == now
+    assert submit(tmp_path, "two", "--gpus", "H100,A100") == 0
+    state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    second = jobs_by_name(tmp_path)["two"]
+    assert second["session"] == session and second["status"] == "running"
+    assert calls == [("new", session), ("exec", session)]
+    assert state["leases"][0]["idle_since"] is None
+    assert hub["_run_job"](hub_dir, None, second["id"]) == 0
+    now += 7201
+    state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    assert calls == [("new", session), ("exec", session), ("stop", session)]
+    assert state["leases"] == [] and state["active"] == 0
+
+
+def test_proofline_and_nvidia_smi_copacking_on_active_a100(tmp_path, monkeypatch):
+    hub_dir, vault = tmp_path / "hub", tmp_path / "vault"
+    allocations, probes = [], []
+    live = {"gpu_util": 28.0, "mem_util": 22.0, "free_mib": 31000.0}
+
+    def allocate(command):
+        args = shlex.split(command)
+        allocations.append(args[args.index("new") + 1])
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setitem(hub, "fetch_pool_state", lambda *args, **kwargs: pool_state(0))
+    monkeypatch.setitem(hub, "_pool_command", allocate)
+    monkeypatch.setitem(hub, "probe_remote_gpu", lambda session: probes.append(session) or live)
+    light = ("--vram-gb", "6.0", "--compute-pct", "25", "--bw-pct", "20")
+    assert submit(tmp_path, "one", "--gpus", "A100", *light) == 0
+    hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    session = allocations[0]
+    assert submit(tmp_path, "two", "--gpus", "L4,T4", *light) == 0
+    packed = hub["dispatch_tick"](hub_dir, vault=vault, spawn_workers=False)
+    assert allocations == [session] and probes == [session]
+    assert packed["active"] == 1 and packed["running"] == 2
+    assert {job["session"] for job in packed["jobs"]} == {session}
+    assert "packed (2 任务合租)" in (vault / hub["BOARD"]).read_text(encoding="utf-8")
+
+    assert submit(tmp_path, "three", "--gpus", "A100", "--vram-gb", "32", "--compute-pct", "85") == 0
+    state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    assert state["active"] == 2 and state["running"] == 3
+    assert allocations[1] != session and jobs_by_name(tmp_path)["three"]["session"] == allocations[1]
+    assert probes == [session]  # Static VRAM rejection avoids a second live query.
+    evaluate = hub["evaluate_lease_packing"]
+    assert not evaluate("A100", [{}], {}, live_metrics=dict(live, free_mib=10000))[0]
+    assert not evaluate("A100", [{}], {}, live_metrics=dict(live, mem_util=76))[0]
+
+
+def test_colab_runner_keep_session_and_remote_dir_isolation(tmp_path):
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+
+    assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
+    bash = _bash_command()
+    if not bash:
+        pytest.skip("Bash with Python and coreutils is required")
+    shim = _mock_pool(tmp_path)
+    mock = shim.with_name("pool.py")
+    source = mock.read_text(encoding="utf-8").replace('content / Path(remote).name',
+                                                       'content / remote.removeprefix("/content/")')
+    _write(mock, source)
+    sibling = _write(tmp_path / "remote_content/shared_vm/jobs/j2/keep.txt", "other job")
+    _write(tmp_path / "train.py", """
+        import argparse
+        from pathlib import Path
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--out-dir', type=Path, required=True)
+        parser.add_argument('--fail', action='store_true')
+        args = parser.parse_args()
+        (args.out_dir / 'weights.pth').write_bytes(b'weights')
+        if args.fail:
+            raise SystemExit(7)
+    """)
+    options = ("--session", "shared_vm", "--keep-session", "--adopt-session",
+               "--remote-dir", "/content/shared_vm/jobs/j1", "--no-smoke")
+    result = _run_colab(bash, tmp_path, shim, "train.py", *options)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "out/weights.pth").read_bytes() == b"weights"
+    result = _run_colab(bash, tmp_path, shim, "train.py", *options, "--script-args", "--fail")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert (tmp_path / "out/_salvaged/weights.pth").read_bytes() == b"weights"
+    assert not list(sibling.parent.parent.glob("j1*"))
+    assert sibling.read_text(encoding="utf-8") == "other job"
+    events = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
+    assert "stop" not in events and "new" not in events

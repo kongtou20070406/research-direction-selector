@@ -27,6 +27,7 @@ PROJECTS = {
     "proj-gamma": "proj-gamma成果库",
 }
 PAGE = "00-今日科研指挥台.md"
+COLAB_HUB_BOARD = "00-Colab任务调度台"
 OVERVIEW = "00-总览（先看这页）"
 NIGHTLY = "proj-alpha成果库/90-自动生成/夜间任务状态"
 CONTRIB = "proj-alpha成果库/90-自动生成/外部投稿合并建议"
@@ -202,18 +203,30 @@ def north_star_actions(vault, projects, today):
     return actions
 
 
-def colab_status(boards):
+def colab_status(boards, *, hub_board=""):
     candidates = []
     for board in boards:
         cu = re.search(r"(?im)^(?:Colab.*?[：:]\s*)?(?:剩余\s*)?`?(\d[\d,]*(?:\.\d+)?)\s*CU\b", board)
         active = re.search(r"(?i)(?:活跃实例\s*[：:]?\s*|Active:\s*)`?(\d+)", board)
         updated = re.search(r"(?im)^Updated:\s*`?(\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", board)
         if cu or active:
-            candidates.append((updated[1].replace("T", " ") if updated else "",
+            candidates.append((updated[1].replace("T", " ") if updated else "", False,
                                cu[1] if cu else "—", active[1] if active else "—"))
-    _, cu, active = max(candidates, default=("", "—", "—"))
+    summary = re.search(r"(?m)^> 更新 (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)[^\n]*", hub_board)
+    if summary:
+        cu = re.search(r"剩余\s+`?([\d,.]+)\s+CU", summary[0])
+        active = re.search(r"活跃实例\s+`?(\d+)", summary[0])
+        if cu or active:
+            candidates.append((summary[1], True, cu[1] if cu else "—", active[1] if active else "—"))
+    _, is_hub, cu, active = max(candidates, default=("", False, "—", "—"))
     quota = f"{cu} CU" if cu != "—" else "—"
-    return f"Colab 剩余 {quota} · 活跃实例 {active}"
+    banner = f"Colab 剩余 {quota} · 活跃实例 {active}"
+    if is_hub:
+        queued = re.search(r"排队\s+`?(\d+)", summary[0])
+        if queued:
+            banner += f" · 排队 {queued[1]}"
+        banner += " " + link(COLAB_HUB_BOARD, "调度台")
+    return banner
 
 
 def notify_windows(title, body):
@@ -378,7 +391,8 @@ def render(vault, *, today, doctor_json=None):
     breakdown = "、".join(f"{name} {count}" for name, count in sorted(counts.items()))
     knowledge = f"知识库 {sum(counts.values())} 条有效记录" + (f"（{breakdown}）" if breakdown else "")
     gpu_line = local_gpu_banner(data)
-    header_parts = [f"更新 {today}", f"同步 {sync}", knowledge, colab_status(boards)]
+    hub_board = read_text(vault / (COLAB_HUB_BOARD + ".md"))
+    header_parts = [f"更新 {today}", f"同步 {sync}", knowledge, colab_status(boards, hub_board=hub_board)]
     if gpu_line:
         header_parts.append(gpu_line)
     return "\n".join([

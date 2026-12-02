@@ -17,6 +17,7 @@ REPO_ROOT=$PWD SCRIPT_REL="" SCRIPT_ARGS="" PACK_SPEC="" DATA_FILES="" PIP_PACKA
 GPU=L4 SNIPE_GPUS="" SNIPE_WAIT=0 SNIPE_INTERVAL=45 STRICT_GPU=0
 DO_SMOKE=1 SMOKE_ARGS=--smoke EXPECT_CKPT=0 EXPECT_JSON=0 TIMEOUT=14400 POLL_SEC=45
 SESSION="colab_run_$(date +%H%M%S)_$$" TARGET_ACCOUNT="" USE_POOL=auto NOTIFY_LABEL="" NO_NOTIFY=0
+KEEP_SESSION=0 REMOTE_DIR="" ADOPT_SESSION=0
 
 usage() {
   cat <<'USAGE'
@@ -26,6 +27,7 @@ Usage: colab_runner.sh --script <relative.py> --out-dir <dir> [options]
   --snipe-wait-sec <sec> --snipe-interval-sec <sec>
   --smoke | --no-smoke   --smoke-args "<args>" --expect-ckpt --expect-json
   --timeout <sec> --poll-sec <sec> --session <name>
+  --keep-session --remote-dir <absolute /content path> --adopt-session
   --account <alias> --use-pool | --no-pool   --notify-label <label> --no-notify
 USAGE
 }
@@ -43,6 +45,8 @@ while (( $# )); do
     --use-pool) USE_POOL=1 ;;
     --no-pool) USE_POOL=0 ;;
     --no-notify) NO_NOTIFY=1 ;;
+    --keep-session) KEEP_SESSION=1 ;;
+    --adopt-session) ADOPT_SESSION=1 ;;
     *)
       (( $# >= 2 )) || fail "missing value for $1"
       case "$1" in
@@ -61,6 +65,7 @@ while (( $# )); do
         --timeout) TIMEOUT=$2 ;;
         --poll-sec) POLL_SEC=$2 ;;
         --session) SESSION=$2 ;;
+        --remote-dir) REMOTE_DIR=$2 ;;
         --account) TARGET_ACCOUNT=$2 ;;
         --notify-label) NOTIFY_LABEL=$2 ;;
         *) fail "unknown argument: $1" ;;
@@ -72,6 +77,11 @@ done
 
 [[ -n "$SCRIPT_REL" && -n "$OUT_DIR" ]] || { usage >&2; exit 2; }
 [[ "$SESSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "invalid session name: $SESSION"
+if [[ -n "$REMOTE_DIR" ]]; then
+  [[ "$REMOTE_DIR" =~ ^/content/[-A-Za-z0-9_.]+(/[-A-Za-z0-9_.]+)*$ &&
+     "$REMOTE_DIR" != *..* && "$REMOTE_DIR/" != */./* ]] || fail "invalid --remote-dir: $REMOTE_DIR"
+fi
+[[ "$ADOPT_SESSION" == 0 || "$KEEP_SESSION" == 1 ]] || fail "--adopt-session requires --keep-session"
 for number in "$SNIPE_WAIT" "$SNIPE_INTERVAL" "$TIMEOUT" "$POLL_SEC"; do
   [[ "$number" =~ ^(0|[1-9][0-9]*)$ ]] || fail "seconds must be non-negative integers: $number"
 done
@@ -88,7 +98,7 @@ TMP_WORK=$(mktemp -d)
 STAGE="$TMP_WORK/stage"
 TAR_PATH="$TMP_WORK/bundle.tar.gz"
 PACK_SPEC="${PACK_SPEC:-$SCRIPT_REL}"
-REMOTE="/content/$SESSION"
+REMOTE="${REMOTE_DIR:-/content/$SESSION}"
 SESSION_ALLOCATED=0 SESSION_STOPPED=0 RESULTS_FETCHED=0 SALVAGE_DONE=0
 
 run_session_cmd() {
@@ -149,6 +159,35 @@ salvage_before_stop() {
 
 stop_session_quiet() { run_session_with_timeout 60 stop >/dev/null; }
 
+cleanup_remote_workdir() {
+  cat > "$TMP_WORK/clean_remote.py" <<PY
+import os
+from pathlib import Path
+import shutil
+import signal
+
+root = Path("$REMOTE")
+pid_path = root / "worker.pid"
+if pid_path.is_file() and not (root / "run.rc").is_file():
+    pid = int(pid_path.read_text(encoding="utf-8"))
+    if pid <= 1:
+        raise ValueError(f"invalid worker PID: {pid}")
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        print(f"Worker group {pid} already exited")
+shutil.rmtree(root, ignore_errors=True)
+if root.exists() or root.is_symlink():
+    raise RuntimeError(f"remote workdir could not be removed: {root}")
+for kind in ("bundle", "salvage", "runs_out", "checkpoints", "snapshot"):
+    archive = root.with_name(f"{root.name}_{kind}.tar.gz")
+    archive.unlink(missing_ok=True)
+    for partial in root.parent.glob(f"{archive.name}.*.tmp"):
+        partial.unlink(missing_ok=True)
+PY
+  run_session_with_timeout 60 exec --timeout 45 -f "$TMP_WORK/clean_remote.py"
+}
+
 cleanup() {
   local rc=$? status=fail
   trap - EXIT
@@ -156,7 +195,12 @@ cleanup() {
     salvage_before_stop || printf '[colab_runner] Artifact recovery failed for %s\n' "$SESSION" >&2
   fi
   if [[ "$SESSION_ALLOCATED" == 1 && "$SESSION_STOPPED" == 0 ]]; then
-    if ! stop_session_quiet; then
+    if [[ "$KEEP_SESSION" == 1 ]]; then
+      if ! cleanup_remote_workdir; then
+        printf '[colab_runner] Remote cleanup failed for %s\n' "$REMOTE" >&2
+        if (( rc < 125 )); then rc=125; fi
+      fi
+    elif ! stop_session_quiet; then
       printf '[colab_runner] Stop failed for %s\n' "$SESSION" >&2
       if [[ "$rc" == 0 ]]; then rc=1; fi
     fi
@@ -432,14 +476,14 @@ if __name__ == "__main__":
     run()
 PY
 
-"$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$SESSION" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" > "$TMP_WORK/start.py" <<'PY'
+"$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" > "$TMP_WORK/start.py" <<'PY'
 import json
 from pathlib import Path
 import shlex
 import sys
 
-worker, session, script, extra, packages = sys.argv[1:]
-print(f"session = {session!r}")
+worker, remote, script, extra, packages = sys.argv[1:]
+print(f"remote = {remote!r}")
 print(f"worker_source = {Path(worker).read_text(encoding='utf-8')!r}")
 print(f"config = {json.dumps([script, shlex.split(extra), shlex.split(packages)])!r}")
 PY
@@ -449,10 +493,9 @@ import subprocess
 import sys
 import tarfile
 
-content = Path("/content")
-root = content / session
-root.mkdir()
-with tarfile.open(content / f"{session}_bundle.tar.gz") as bundle:
+root = Path(remote)
+root.mkdir(parents=True, exist_ok=True)
+with tarfile.open(root.with_name(f"{root.name}_bundle.tar.gz")) as bundle:
     bundle.extractall(root, filter="data")
 worker = root / "_worker_wrapper.py"
 worker.write_text(worker_source, encoding="utf-8")
@@ -465,6 +508,7 @@ print(f"Started worker {proc.pid}", flush=True)
 PY
 
 alloc_start=$SECONDS
+if [[ "$ADOPT_SESSION" == 1 ]]; then SESSION_ALLOCATED=1; fi
 while [[ "$SESSION_ALLOCATED" == 0 ]]; do
   for tier in "${tiers[@]}"; do
     if alloc_gpu_tier "$tier"; then
@@ -480,6 +524,13 @@ while [[ "$SESSION_ALLOCATED" == 0 ]]; do
   (( SECONDS - alloc_start < SNIPE_WAIT )) || fail "GPU snipe wait expired for: ${tiers[*]}"
 done
 
+if [[ -n "$REMOTE_DIR" ]]; then
+  cat > "$TMP_WORK/prepare.py" <<PY
+from pathlib import Path
+Path("$REMOTE").parent.mkdir(parents=True, exist_ok=True)
+PY
+  run_session_with_timeout 60 exec --timeout 45 -f "$TMP_WORK/prepare.py"
+fi
 run_session_with_timeout 180 upload "$TAR_PATH" "${REMOTE}_bundle.tar.gz"
 run_session_with_timeout 120 exec --timeout 90 -f "$TMP_WORK/start.py"
 
