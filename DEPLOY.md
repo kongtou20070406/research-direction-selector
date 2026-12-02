@@ -15,30 +15,29 @@ RDS v7 works standalone out of the box with zero mandatory background hooks. Use
 
 ---
 
-## 2. Quick Setup (New Machine)
+## 2. First-Time Setup (One Command)
 
 ```bash
 git clone https://github.com/kongtou20070406/research-direction-selector.git <path/to/rds>
 cd <path/to/rds>
-python -m pytest -q tests skills/paper-write/tests
-python scripts/check_routes.py --repo-only
+python scripts/bootstrap.py setup
 ```
 
-To link skills into existing local agent directories and install repo git hooks:
-
-```bash
-python scripts/bootstrap.py --apply
-```
-
-*(Run without `--apply` first for a read-only dry run.)*
+`bootstrap.py setup` inspects your machine (Python, Git, agent skill folders, optional XeLaTeX / Proofline / WSL), asks at most three questions (`minimal` / `standard` / `full` preset, optional notes vault, optional worker model), writes `~/.config/rds/profile.json` + `~/.config/rds/profile_path` without overwriting an existing profile, links skills, and runs repo checks. Pass `--yes` for non-interactive defaults or run `python scripts/doctor.py` anytime to verify your stack.
 
 ---
 
 ## 3. Onboarding a Research Project
 
 ```bash
+# Standalone local project (no Obsidian vault required)
+python <path/to/rds>/scripts/bootstrap.py --init-project <path/to/project> --mode probe
+
+# Full project attached to a notes vault (generates offline HTML command center + knowledge browser)
 python <path/to/rds>/scripts/bootstrap.py --init-project <path/to/project> --name my_study --mode program --vault <path/to/notes>
 ```
+
+Static prose and atomic knowledge entries stay in Markdown; dynamic tables and live status panels render as offline single-file HTML (`00-科研指挥台.html` and `知识库/00-知识库浏览器.html`) compatible with any browser or Obsidian's `html-viewer` plugin. Set `"dashboard_format": "html"` in `~/.config/rds/profile.json` (or pass `--html-only`) to skip legacy Markdown summary tables.
 
 Edit `<path/to/project>/.agents/brief.json` to set:
 - `"mode"`: `"probe"`, `"paper"`, or `"program"`.
@@ -48,6 +47,7 @@ Validate anytime with:
 
 ```bash
 python <path/to/rds>/scripts/experience_brief.py --check <path/to/project>
+python -m pytest -q tests skills/paper-write/tests
 ```
 
 ---

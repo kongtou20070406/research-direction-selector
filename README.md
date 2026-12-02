@@ -30,12 +30,11 @@ RDS works out of the box with plain CLI checks and standard agent skills—backg
 git clone https://github.com/kongtou20070406/research-direction-selector.git
 cd research-direction-selector
 
-# Verify the repository and all deterministic gates locally
-python -m pytest -q tests skills/paper-write/tests
-python scripts/check_routes.py --repo-only
+# 1. Guided first-time setup (detects installed tools, links skills, creates local profile, self-checks)
+python scripts/bootstrap.py setup
 
-# Initialize a new project (probe / paper / program)
-python scripts/bootstrap.py --init-project path/to/your-project --name my_study --mode program --vault path/to/notes
+# 2. Initialize a project (probe / paper / program; --vault is optional)
+python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 ```
 
 In day-to-day conversation, you talk to your Lead model in plain language while deterministic checks run behind the scenes:
@@ -76,7 +75,8 @@ RDS v7 focuses on research direction, workflows, and verification gates, and pai
 Full prerequisites, optional hook wiring, background watchers, collaborator onboarding, and troubleshooting live in [DEPLOY.md](DEPLOY.md):
 
 ```bash
-python scripts/bootstrap.py --apply   # optional: links skills into local agent folders and installs repo hooks
+python scripts/bootstrap.py setup --yes   # non-interactive defaults (use --preset minimal to link skills only)
+python scripts/doctor.py                  # verify skills, routes, and configured projects anytime
 ```
 
 ## Upgrading from v6

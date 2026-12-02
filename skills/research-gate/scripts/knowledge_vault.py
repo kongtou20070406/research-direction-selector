@@ -42,7 +42,24 @@ _spec.loader.exec_module(kn)
 KIND_LABEL = kn.KIND_LABEL
 KIND_SHORT = {"primitive": "原语", "dead_end": "禁区", "asset": "跨项目资产", "practice": "外部实践"}
 GENERATED = ("按项目", "按类型", "条目")
+HTML_PAGE = "00-知识库浏览器.html"
+STATIC_MD_OVERVIEW = "00-知识库总览.md"
 HEADER = "> 本页由 `knowledge_vault.py` 自动生成（{today}），手改会被覆盖。改内容请改登记文件或用 `knowledge.py add`。\n"
+
+
+def _load_vault_html():
+    spec = importlib.util.spec_from_file_location("vault_html", Path(__file__).with_name("vault_html.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_profile():
+    scripts_dir = Path(__file__).resolve().parents[3] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import rds_profile
+    return rds_profile
 
 
 def project_of(entry: dict) -> str:
@@ -57,9 +74,9 @@ def _cell(text: str) -> str:
     return " ".join(str(text).split()).replace("|", "\\|")
 
 
-def evidence_link(ev: str, root: Path | None) -> str:
+def _evidence_target(ev: str, root: Path | None) -> tuple[str, str]:
     if re.match(r"https?://", ev):
-        return f"[{ev}]({ev})"
+        return ev, ev
     target = None
     m = re.fullmatch(r"card/(\d{3})", ev)
     if m and root:
@@ -70,8 +87,17 @@ def evidence_link(ev: str, root: Path | None) -> str:
     elif Path(ev).is_absolute() and Path(ev).exists():
         target = Path(ev)
     if target is None:
-        return f"`{ev}`"
-    return f"[{ev}](<file:///{target.resolve().as_posix()}>)"
+        return ev, ""
+    return ev, f"file:///{target.resolve().as_posix()}"
+
+
+def evidence_link(ev: str, root: Path | None) -> str:
+    label, href = _evidence_target(ev, root)
+    if not href:
+        return f"`{label}`"
+    if href.startswith("file:///"):
+        return f"[{label}](<{href}>)"
+    return f"[{label}]({href})"
 
 
 def note_link(e: dict, label: str | None = None) -> str:
@@ -188,7 +214,7 @@ def render(entries: list[dict], projects: dict, today: str) -> dict[str, str]:
     return pages
 
 
-def write(pages: dict[str, str], out: Path) -> dict:
+def write(pages: dict[str, str], out: Path, *, remove_overview_md: bool = False) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     written = changed = 0
     for rel, text in pages.items():
@@ -202,24 +228,40 @@ def write(pages: dict[str, str], out: Path) -> dict:
     keep = {(out / rel).resolve() for rel in pages}
     removed = 0
     for sub in GENERATED:
-        for p in sorted((out / sub).rglob("*.md")) if (out / sub).is_dir() else []:
+        subdir = out / sub
+        for p in sorted(subdir.rglob("*.md")) if subdir.is_dir() else []:
             if p.resolve() not in keep:
                 p.unlink()
                 removed += 1
+        if subdir.is_dir() and not any(subdir.rglob("*")):
+            try:
+                subdir.rmdir()
+            except OSError:
+                pass
+    if remove_overview_md:
+        ov = out / STATIC_MD_OVERVIEW
+        if ov.is_file() and ov.resolve() not in keep:
+            ov.unlink()
+            removed += 1
     return {"pages": written, "changed": changed, "removed": removed}
 
 
-def vault_prefix(out: Path) -> str:
-    """Path of ``out`` inside its Obsidian vault (the nearest parent with .obsidian), so links resolve from the root."""
+def vault_info(out: Path) -> tuple[str, str]:
+    """Return (vault_prefix_inside_vault, vault_name) for Obsidian links."""
     out = out.resolve()
     for parent in [out, *out.parents]:
         if (parent / ".obsidian").is_dir():
             rel = out.relative_to(parent).as_posix()
-            return "" if rel == "." else rel + "/"
-    return ""
+            return ("" if rel == "." else rel + "/"), parent.name
+    return "", (out.parent.name if out.name == "知识库" else out.name)
 
 
-def build(data: Path, out: Path, today: str | None = None) -> dict:
+def vault_prefix(out: Path) -> str:
+    """Path of ``out`` inside its Obsidian vault (the nearest parent with .obsidian), so links resolve from the root."""
+    return vault_info(out)[0]
+
+
+def build(data: Path, out: Path, today: str | None = None, *, html_only: bool = False) -> dict:
     if not data.is_dir():
         return {"pages": 0, "changed": 0, "removed": 0, "problems": [f"data directory not found: {data}"]}
     try:
@@ -243,13 +285,34 @@ def build(data: Path, out: Path, today: str | None = None) -> dict:
     if problems:
         return {"pages": 0, "changed": 0, "removed": 0, "problems": problems}
 
-    pages = render(entries, projects, today or _dt.date.today().isoformat())
-    prefix = vault_prefix(out)
+    date_str = today or _dt.date.today().isoformat()
+    all_pages = render(entries, projects, date_str)
+    prefix, vname = vault_info(out)
+    if html_only:
+        pages = {rel: text for rel, text in all_pages.items() if rel.startswith("条目/")}
+    else:
+        pages = all_pages
     if prefix:
         for rel in pages:
             for sub in GENERATED:
                 pages[rel] = pages[rel].replace(f"[[{sub}/", f"[[{prefix}{sub}/")
-    res = write(pages, out)
+
+    enriched = []
+    for e in entries:
+        proj = project_of(e)
+        root = Path(projects[proj]["root"]) if projects.get(proj, {}).get("root") else None
+        ev_links = [{"label": lbl, "href": href} for lbl, href in (_evidence_target(ev, root) for ev in e["evidence"])]
+        enriched.append(dict(
+            e,
+            _project=proj,
+            _note_rel=f"{prefix}条目/{safe(proj)}/{safe(e['id'])}.md",
+            _evidence_links=ev_links,
+        ))
+    pages[HTML_PAGE] = _load_vault_html().render_knowledge_html(
+        enriched, projects, vault_name=vname, today=date_str, dashboard_rel="00-科研指挥台.html",
+    )
+
+    res = write(pages, out, remove_overview_md=html_only)
     res["entries"] = len(entries)
     res["problems"] = []
     return res
@@ -259,8 +322,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--html-only", action="store_true",
+                    help="keep atomic entry .md notes and render 00-知识库浏览器.html without static summary tables")
     a = ap.parse_args(argv)
-    res = build(a.data, a.out)
+    html_only = a.html_only or (_load_profile().profile_str("dashboard_format", "").lower() == "html")
+    res = build(a.data, a.out, html_only=html_only)
     print("KNOWLEDGE_VAULT " + json.dumps(res, ensure_ascii=False))
     return 1 if res["problems"] else 0
 

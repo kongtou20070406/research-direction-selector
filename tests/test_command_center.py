@@ -166,3 +166,52 @@ def test_wrap_streams_log_file_and_guards_recurring_task_cleanup(tmp_path, monke
     assert (backup_dir / "LoopArc_Card070_Once.xml").is_file()
     assert (backup_dir / "LoopArc_Card070_Once_1.xml").is_file()
     assert any("/Delete" in c for c in calls)
+
+
+def test_html_command_center_roles_focus_filter_and_colab_state(tmp_path):
+    vault = tmp_path / "vault"
+    (vault / ".obsidian").mkdir(parents=True)
+    data = vault / "知识库/_数据"
+    repo_active = tmp_path / "active_proj"
+    repo_tool = tmp_path / "tool_proj"
+    repo_tool.mkdir()
+    put(repo_active / "program.json", json.dumps({
+        "schema": "research-program/v1",
+        "program": "active_proj",
+        "focus": {"active": ["L1"]},
+        "north_star": {"current": "N@1", "versions": [{"id": "N@1", "date": "2026-12-01", "source": "GOAL", "statement": "s"}]},
+        "propositions": [
+            {"id": "W1", "statement": "shelved", "anchored_to": "N@1", "status": "open", "claims": ["C1"]},
+            {"id": "W1.1", "statement": "shelved leaf", "parent": "W1", "route": "R1", "anchored_to": "N@1", "status": "supported", "claims": ["C1"], "tractable": True},
+            {"id": "L1", "statement": "active focus", "anchored_to": "N@1", "status": "open", "claims": ["C2"]},
+            {"id": "L1.1", "statement": "active leaf", "parent": "L1", "route": "R1", "anchored_to": "N@1", "status": "supported", "claims": ["C2"], "tractable": True},
+        ],
+        "claims": [
+            {"id": "C1", "statement": "c1", "propositions": ["W1.1"], "route": "R1", "status": "supported", "strength": "observed", "evidence": ["x.md"]},
+            {"id": "C2", "statement": "c2", "propositions": ["L1.1"], "route": "R1", "status": "supported", "strength": "observed", "evidence": ["x.md"]},
+        ],
+        "routes": [{"id": "R1", "question": "q", "targets": ["L1"], "status": "active", "kill": {"falsifier": "f"}}],
+        "papers": [],
+        "contributors": [],
+    }, ensure_ascii=False))
+    put(repo_active / "x.md", "ok\n")
+    put(data / "项目.json", json.dumps({
+        "active_proj": {"role": "research", "status": "active", "mode": "program", "root": str(repo_active), "library": "active成果库"},
+        "my_tool": {"role": "tool", "status": "active", "mode": "tool", "root": str(repo_tool), "description": "profiler"},
+        "ext_ref": {"role": "reference", "status": "archived", "library": "02-外部参考/ext_ref", "description": "partner notes"},
+    }, ensure_ascii=False))
+    put(data / "colab_hub_state.json", json.dumps({
+        "updated": "2026-12-02 21:00", "total_cu": 4686.5, "active_vms": 8, "queued": 1, "cap": 5,
+        "accounts": [{"name": "acc1", "primary": True, "vms": 3, "balance": 2200.0, "rate": 11.5, "hours": "191.3h"}],
+        "leases": [], "jobs": [],
+    }, ensure_ascii=False))
+
+    assert center.main(["--vault", str(vault), "--today", "2026-12-02", "--html-only"]) == 0
+    html_file = vault / center.PAGE_HTML
+    assert html_file.is_file()
+    assert not (vault / center.PAGE).exists()
+    html_text = html_file.read_text(encoding="utf-8")
+    assert "4686.5" in html_text and "my_tool" in html_text and "ext_ref" in html_text
+    # Shelved W1 must be filtered out by focus.active=["L1"], while active L1 stays surfaced.
+    assert "北极星可切新论文/并入大稿（active_proj）：L1" in html_text
+    assert "W1" not in html_text.split('"actions":')[1].split('"research_projects":')[0]
