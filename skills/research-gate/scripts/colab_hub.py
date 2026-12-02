@@ -1,0 +1,902 @@
+"""Queue Colab jobs across projects and allocate pooled GPUs in priority order."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, deque
+from contextlib import closing, contextmanager
+from dataclasses import asdict
+from datetime import datetime
+import errno
+import json
+import math
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[2] / "scripts"))
+import rds_profile  # noqa: E402
+
+BOARD = "00-Colab任务调度台.md"
+STRATEGIES = ("primary-first", "balanced")
+HUB_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error)
+GPUS = {"H100", "A100", "L4", "T4"}
+RETAIN_TIERS = {"H100", "A100"}
+DEFAULT_IDLE_LEASE_SEC = 7200
+HEARTBEAT_INTERVAL_SEC = 480
+RETIRING_LEASE = -1.0  # idle_since sentinel while a failed session is awaiting stop
+CANCEL_REQUESTED = "cancellation requested"
+# Capacity in GiB, BF16 FLOP/s, and memory bandwidth in bytes/s.
+GPU_LIMITS = {"H100": (80.0, 989e12, 3.35e12), "A100": (40.0, 312e12, 1.555e12),
+              "L4": (22.5, 121e12, 300e9), "T4": (15.0, 65e12, 300e9)}
+PROOFLINE_FIELDS = {"W_tc_flops", "W_alu_flops", "W_sfu_flops", "Q_hbm_cold_bytes",
+                    "Q_l2_reused_bytes", "l2_working_set_bytes", "peak_vram_bytes",
+                    "T_crit_solo_s", "n_kernels"}
+POOL = '"$COLAB_POOL" --colab-command "$COLAB"'
+SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, project TEXT NOT NULL, repo_root TEXT NOT NULL,
+    script TEXT NOT NULL, pack TEXT NOT NULL, data_files TEXT NOT NULL, pip_packages TEXT NOT NULL,
+    script_args TEXT NOT NULL, out_dir TEXT NOT NULL, gpus TEXT NOT NULL, strategy TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0, timeout_sec INTEGER NOT NULL DEFAULT 14400,
+    max_wait_sec INTEGER NOT NULL DEFAULT 28800, status TEXT NOT NULL, session TEXT, account TEXT,
+    allocated_gpu TEXT, runner_pid INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+    last_note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,
+    exit_code INTEGER, salvaged_count INTEGER NOT NULL DEFAULT 0,
+    keep_session INTEGER NOT NULL DEFAULT -1, idle_lease_sec INTEGER NOT NULL DEFAULT 7200,
+    exclusive INTEGER NOT NULL DEFAULT 0, workload_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS leases (
+    session TEXT PRIMARY KEY, account TEXT NOT NULL, gpu TEXT NOT NULL,
+    idle_lease_sec INTEGER NOT NULL DEFAULT 7200, created_at TEXT NOT NULL,
+    idle_since REAL, last_heartbeat REAL NOT NULL
+)"""
+
+def _now():
+    return datetime.now().isoformat(sep=" ", timespec="seconds")
+
+@contextmanager
+def _db(hub_dir):
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(hub_dir / "hub.db")) as db, db:
+        db.row_factory = sqlite3.Row
+        db.executescript("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; " + SCHEMA)
+        yield db
+
+@contextmanager
+def _lock(path, *, wait=False):
+    """Hold an OS lock until close, including after process death."""
+    with path.open("a+b") as file:
+        acquired = False
+        while not acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(file, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                    raise
+                if not wait:
+                    yield False
+                    return
+                time.sleep(0.2)
+        yield True
+
+def _vm_count(account, running):
+    return max(int(account.get("assignments") or 0), int(account.get("pool_sessions") or 0),
+               running.get(account["name"], 0))
+
+def rank_accounts(pool_data: dict, *, hub_running_counts: dict[str, int] | None = None,
+                  strategy: str = "primary-first", max_per_account: int | None = None) -> list[str]:
+    if strategy not in STRATEGIES:
+        raise ValueError(f"unknown scheduling strategy: {strategy}")
+    threshold = float(pool_data.get("threshold") or 5.0)
+    cap = max_per_account or int((pool_data.get("limits") or {}).get("max_per_account") or 5)
+    keys = []
+    for account in pool_data.get("accounts") or []:
+        balance = account.get("balance")
+        if account.get("disabled") or account.get("stored", True) is False:
+            continue
+        vms = _vm_count(account, hub_running_counts or {})
+        if vms >= cap or (balance is not None and float(balance) < threshold):
+            continue
+        role = 0 if account.get("primary") else 1
+        load = (vms, -float(balance or 0))
+        keys.append((role, *load, account["name"]) if strategy == "primary-first"
+                    else (*load, role, account["name"]))
+    return [key[-1] for key in sorted(keys)]
+
+def _to_wsl_path(path: Path) -> str:
+    value = path.as_posix()
+    return f"/mnt/{value[0].lower()}/{value[3:]}" if re.match(r"^[A-Za-z]:/", value) else value
+
+def _shell_path(path):
+    return _to_wsl_path(path) if os.name == "nt" and not os.environ.get("COLAB_HUB_BASH") else path.as_posix()
+
+def _bash(command):
+    prefix = ['export PATH="$HOME/.local/bin:$PATH"']
+    for var, executable in (("COLAB", "colab"), ("COLAB_POOL", "colab-pool"), ("COLAB_ACCOUNT_CLI", "colab-account")):
+        prefix.append(f'export {var}="${{{var}:-$HOME/.local/bin/{executable}}}"')
+    proxy = os.environ.get("COLAB_PROXY") or rds_profile.profile_str("http_proxy", "")
+    for key in ("HTTP_PROXY", "HTTPS_PROXY"):
+        if value := os.environ.get(key) or proxy:
+            prefix.append(f"export {key}={shlex.quote(value)}")
+    bash = ["bash"] if os.name != "nt" else (
+        [os.environ["COLAB_HUB_BASH"]] if os.environ.get("COLAB_HUB_BASH")
+        else ["wsl", "-d", "Ubuntu", "--", "bash"])
+    return [*bash, "-c", "; ".join([*prefix, command])]
+
+def _pool_command(command):
+    return subprocess.run(_bash(command), stdin=subprocess.DEVNULL, capture_output=True,
+                          encoding="utf-8", errors="replace", timeout=90, check=False)
+
+def _load_proofline():
+    root = os.environ.get("PROOFLINE_ROOT") or rds_profile.profile_str("proofline_root", "")
+    if root:
+        root = str(Path(root).expanduser())
+        if root not in sys.path:
+            sys.path.insert(0, root)
+    try:
+        import proofline
+    except ImportError as exc:
+        print(f"Using Colab workload estimates: {exc}", file=sys.stderr)
+        return None
+    return proofline
+
+def build_workload_profile(args):
+    workload = {key: getattr(args, key) for key in
+                ("vram_gb", "compute_pct", "bw_pct", "max_slowdown", "pack_high_gpu")}
+    if (not all(math.isfinite(v) for k, v in workload.items() if k != "pack_high_gpu")
+            or args.vram_gb <= 0 or not 0 <= args.compute_pct <= 100 or not 0 <= args.bw_pct <= 100
+            or args.max_slowdown < 1 or args.idle_lease_sec < 0):
+        raise ValueError("invalid workload estimates or idle lease duration")
+    if not (args.model_spec or args.input_shape):
+        return workload
+    model_path, sep, factory = args.model_spec.rpartition(":")
+    if not sep or not model_path or not factory.isidentifier() or not args.input_shape:
+        raise ValueError("provide --model-spec path.py:fn and --input-shape together")
+    shape = tuple(int(dim) for dim in args.input_shape.split(","))
+    if any(dim <= 0 for dim in shape):
+        raise ValueError("--input-shape dimensions must be positive")
+    proofline = _load_proofline()
+    if proofline is not None:
+        path = args.repo_root.expanduser() / model_path
+        constructor = runpy.run_path(str(path)).get(factory)
+        if not callable(constructor):
+            raise ValueError(f"model factory {factory!r} is missing or not callable in {path}")
+        model = constructor()
+        spec = proofline.workload_from_module(model, shape, gpu=proofline.GPU_PRESETS["a100"], dtype=args.dtype)
+        workload.update(asdict(spec))
+    return workload
+
+def _workload_vram(workload):
+    return max(workload.get("vram_gb", 6.0), workload.get("peak_vram_bytes", 0) / 1024**3)
+
+def evaluate_lease_packing(gpu_tier, existing_workloads, candidate_workload, *, live_metrics=None):
+    capacity, _, _ = GPU_LIMITS[gpu_tier]
+    candidate_vram = _workload_vram(candidate_workload)
+    if not existing_workloads:
+        return ((True, "reused warm idle lease") if candidate_vram + 2 <= capacity
+                else (False, "insufficient VRAM for warm lease"))
+    workloads = [*existing_workloads, candidate_workload]
+    if gpu_tier not in RETAIN_TIERS or any(w.get("exclusive") for w in workloads):
+        return False, "lease cannot be shared with an exclusive job or on this GPU tier"
+    max_slowdown = candidate_workload.get("max_slowdown", 1.20)
+    proofline = _load_proofline() if all(PROOFLINE_FIELDS <= w.keys() for w in workloads) else None
+    if proofline is not None:
+        specs = [proofline.ConcurrentWorkloadSpec(**{k: v for k, v in w.items()
+                 if k in proofline.ConcurrentWorkloadSpec.__dataclass_fields__}) for w in workloads]
+        report = proofline.analyze_concurrent_workloads(
+            specs, gpu=proofline.GPU_PRESETS[gpu_tier.lower()], mode="multiprocess", vram_reserve_gib=4.0)
+        if report["vram_spill_cliff_triggered"]:
+            return False, "proofline predicts VRAM spill"
+        roofs = report["unit_roofs_us"]
+        shared_gpu_us = max(roofs["tensor_core"], roofs["fp32_alu"], roofs["sfu"],
+                            roofs["hbm_bandwidth"], roofs["pcie_and_vram_spill"])
+        solo_steps_us = [max(s.T_eager_solo_s * 1e6, s.T_crit_solo_s * 1e6,
+                             roofs["pcie_and_vram_spill"] / len(specs)) for s in specs]
+        conc_step_us = max(max(solo_steps_us), shared_gpu_us)
+        serial_sum_us = sum(solo_steps_us)
+        if conc_step_us > max(solo_steps_us) * max_slowdown or serial_sum_us / max(conc_step_us, 1e-9) < 1.05:
+            return False, "proofline predicts excessive GPU contention slowdown"
+    else:
+        total_vram = sum(_workload_vram(w) for w in workloads) + 0.3 * (len(workloads) - 1)
+        if total_vram > capacity - 4:
+            return False, "insufficient VRAM reserve"
+        compute = sum(w.get("compute_pct", 30.0) for w in workloads) / 100
+        bandwidth = sum(w.get("bw_pct", 30.0) for w in workloads) / 100
+        slowdown = max(1.0, compute, bandwidth)
+        if slowdown > max_slowdown or len(workloads) / slowdown < 1.05:
+            return False, "estimated compute or bandwidth slowdown"
+    return _live_packing_headroom(candidate_workload, live_metrics)
+
+def _live_packing_headroom(workload, metrics):
+    if metrics is not None:
+        if metrics["free_mib"] < _workload_vram(workload) * 1024 + 4096:
+            return False, "insufficient live VRAM headroom"
+        if max(metrics["gpu_util"], metrics["mem_util"]) > 75.0:
+            return False, "live GPU or memory utilization exceeds 75%"
+    return True, "co-packed on active lease"
+
+def _remote_python(session, source):
+    return _pool_command('script=$(mktemp) || exit; trap \'rm -f -- "$script"\' EXIT; '
+                         f'printf %s {shlex.quote(source)} > "$script" && '
+                         f'{POOL} exec {shlex.quote(session)} --timeout 30 -f "$script"')
+
+def _session_missing(result):
+    message = f"{result.stderr or ''}\n{result.stdout or ''}"
+    return bool(result.returncode and re.search(
+        r"(?:session|runtime|assignment)[^\n]*(?:not found|does not exist|no longer exists|vanished|unknown|expired)"
+        r"|(?:unknown|no such|no active) (?:colab )?(?:session|runtime|assignment)", message, re.I))
+
+def _keepalive_session(session):
+    """Return False for a missing session and None for a retryable failure."""
+    try:
+        result = _remote_python(session, 'print("KEEPALIVE")\n')
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Colab keepalive {session} failed: {exc}", file=sys.stderr)
+        return None
+    if result.returncode == 0:
+        return True
+    if _session_missing(result):
+        return False
+    print(f"Colab keepalive {session} exited {result.returncode}: {result.stderr}", file=sys.stderr)
+    return None
+
+def probe_remote_gpu(session):
+    query = ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,memory.free",
+             "--format=csv,noheader,nounits"]
+    try:
+        result = _remote_python(session, f"import subprocess\nsubprocess.run({query!r}, check=True)\n")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Colab GPU probe {session} failed: {exc}", file=sys.stderr)
+        return None
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            if match := re.fullmatch(r"\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?)\s*", line):
+                return dict(zip(("gpu_util", "mem_util", "free_mib"), map(float, match.groups())))
+    print(f"Colab GPU probe {session} returned no metrics (exit {result.returncode}): {result.stderr}", file=sys.stderr)
+    return None
+
+def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
+    if fixture := os.environ.get("COLAB_HUB_POOL_JSON_FILE"):
+        return json.loads(Path(fixture).read_text(encoding="utf-8-sig"))
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    stamp, cache = hub_dir / "usage_stamp.txt", hub_dir / "pool_cache.json"
+    refresh = ""
+    with _lock(hub_dir / "usage.lock", wait=force_live_usage) as acquired:
+        if acquired and (force_live_usage or not stamp.exists() or time.time() - stamp.stat().st_mtime >= 120):
+            stamp.touch()
+            refresh = 'timeout 12 "$COLAB_ACCOUNT_CLI" list --usage >/dev/null 2>&1 || true; '
+    try:
+        result = _pool_command(refresh + f"{POOL} list --cached --json")
+        if result.returncode:
+            raise RuntimeError(f"pool list exited {result.returncode}: {result.stderr.strip()}")
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict) or not isinstance(data.get("accounts") or [], list):
+            raise ValueError("invalid Colab pool JSON")
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        if not cache.is_file():
+            raise RuntimeError(f"cannot read Colab pool state: {exc}") from exc
+        print(f"Using cached Colab pool state: {exc}", file=sys.stderr)
+        return json.loads(cache.read_text(encoding="utf-8"))
+    _write_atomic(cache, result.stdout)
+    return data
+
+def _write_atomic(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_suffix(f".{uuid4().hex}.tmp")
+    try:
+        staged.write_text(content, encoding="utf-8")
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+def _pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        cmd = ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]
+        result = subprocess.run(cmd, capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        return f'","{pid}","'.encode("ascii") in result.stdout
+    try:
+        child, _ = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        child = 0  # Another process launched this worker.
+    if child:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+def _salvaged(job):
+    return sum(p.is_file() and p.stat().st_size > 0 for p in (Path(job["out_dir"]) / "_salvaged").rglob("*"))
+
+def _finish(db, job, rc, count, note):
+    status = "done" if rc == 0 else "salvaged" if count else "failed"
+    db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
+                  exit_code=?, salvaged_count=?, finished_at=?, last_note=?
+                  WHERE id=? AND status='running'""", (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"]))
+
+def _reconcile(db):
+    for job in db.execute("SELECT * FROM jobs WHERE status='running' AND runner_pid IS NOT NULL").fetchall():
+        if not _pid_alive(job["runner_pid"]):
+            with db:
+                _finish(db, job, None, _salvaged(job), "runner exited unexpectedly")
+                db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+
+def _allocate(job, candidates, session):
+    if not candidates:
+        return None, None, "all accounts at capacity or below CU threshold"
+    for tier in job["gpus"].split(","):
+        for account in candidates:
+            args = ["new", session, "--if-missing", "--cached", "--account", account,
+                    "--allow-other-account", "--", "--gpu", tier]
+            command = f"{POOL} {shlex.join(args)}"
+            try:
+                result = _pool_command(command)
+                for _ in range(2):
+                    if result.returncode == 75:
+                        time.sleep(3)
+                        result = _pool_command(command)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, None, f"allocation {tier} on {account}: {exc}"
+            if result.returncode == 0:
+                return account, tier, f"allocated {tier} on {account}"
+            if result.returncode != 69:
+                detail = result.stderr.strip() or f"exit {result.returncode}"
+                return None, None, f"allocation {tier} on {account}: {detail}"
+    return None, None, f"waiting for {job['gpus']} across {len(candidates)} account(s)"
+
+def _spawn(hub_dir, vault, *args):
+    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()), "--hub-dir", str(hub_dir)]
+    if vault:
+        cmd.extend(["--vault", str(vault)])
+    flags = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+             if os.name == "nt" else {"start_new_session": True})
+    log = hub_dir / "logs" / f"{args[-1]}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("ab") as stream:
+        return subprocess.Popen([*cmd, *args], stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, **flags)
+
+def _stop_session(session):
+    try:
+        result = _pool_command(f"{POOL} stop {shlex.quote(session)}")
+        if result.returncode == 0 or _session_missing(result):
+            return True
+        print(f"Colab stop {session} exited {result.returncode}: {result.stderr.strip()}", file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Colab stop {session} failed: {exc}", file=sys.stderr)
+    return False
+
+def _retire_lease(db, session):
+    """Remove a failed lease from admission, retrying stop on later ticks if needed."""
+    stopped = _stop_session(session)
+    with db:
+        if stopped:
+            db.execute("DELETE FROM leases WHERE session=?", (session,))
+        else:
+            db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, session))
+    return stopped
+
+def _active_by_session(db):
+    return dict(db.execute("SELECT session, count(*) FROM jobs WHERE status='running' GROUP BY session"))
+
+def _vm_counts(db):
+    return Counter(account for _, account in db.execute("""SELECT COALESCE(session, id), account
+        FROM jobs WHERE status='running' UNION SELECT session, account FROM leases"""))
+
+def _maintain_leases(db, *, now_ts=None):
+    now_ts = time.time() if now_ts is None else now_ts
+    active = _active_by_session(db)
+    released = False
+    for lease in db.execute("SELECT * FROM leases").fetchall():
+        session = lease["session"]
+        if lease["idle_since"] == RETIRING_LEASE:
+            released = _retire_lease(db, session) or released
+            continue
+        if active.get(session):
+            db.execute("""UPDATE leases SET idle_since=NULL WHERE session=? AND idle_since>=0
+                          AND EXISTS (SELECT 1 FROM jobs WHERE session=? AND status='running')""", (session, session))
+            db.commit()
+            continue
+        idle_start = lease["idle_since"]
+        if idle_start is None:
+            db.execute("UPDATE leases SET idle_since=? WHERE session=? AND idle_since IS NULL", (now_ts, session))
+            idle_start = now_ts
+            db.commit()
+        if now_ts - idle_start >= lease["idle_lease_sec"]:
+            if _stop_session(session):
+                db.execute("DELETE FROM leases WHERE session=?", (session,))
+                released = True
+        elif now_ts - lease["last_heartbeat"] >= HEARTBEAT_INTERVAL_SEC:
+            alive = _keepalive_session(session)
+            if alive is False:
+                db.execute("DELETE FROM leases WHERE session=?", (session,))
+                released = True
+            elif alive:
+                db.execute("UPDATE leases SET last_heartbeat=? WHERE session=?", (now_ts, session))
+        db.commit()
+    return released
+
+def _find_lease(db, job, accounts):
+    if job["keep_session"] == 0:
+        return None, ""
+    active = _active_by_session(db)
+    leases = db.execute("SELECT * FROM leases").fetchall()
+    leases.sort(key=lambda row: (not accounts.get(row["account"], {}).get("primary"),
+                                bool(active.get(row["session"])), row["gpu"] != "H100",
+                                active.get(row["session"], 0), row["session"]))
+    candidate = dict(json.loads(job["workload_json"]), exclusive=bool(job["exclusive"]))
+    tiers = job["gpus"].split(",")
+    for lease in leases:
+        gpu, session = lease["gpu"], lease["session"]
+        if gpu not in tiers and not (gpu in RETAIN_TIERS and candidate.get("pack_high_gpu", True)):
+            continue
+        idle = lease["idle_since"]
+        if idle is not None and (idle == RETIRING_LEASE or time.time() - idle >= lease["idle_lease_sec"]):
+            continue
+        existing = [dict(json.loads(row["workload_json"]), exclusive=bool(row["exclusive"]))
+                    for row in db.execute("SELECT workload_json, exclusive FROM jobs WHERE session=? AND status='running'",
+                                          (session,))]
+        admits, note = evaluate_lease_packing(gpu, existing, candidate)
+        if admits and existing:
+            admits, note = _live_packing_headroom(candidate, probe_remote_gpu(session))
+        if admits:
+            return lease, note
+    return None, ""
+
+def _mark_lease_idle(db, session):
+    now = time.time()
+    db.execute("""UPDATE leases SET last_heartbeat=?, idle_since=CASE WHEN EXISTS
+                  (SELECT 1 FROM jobs WHERE session=? AND status='running') THEN NULL ELSE ? END
+                  WHERE session=? AND (idle_since IS NULL OR idle_since>=0)""", (now, session, now, session))
+
+def _keep_gpu(job, gpu):
+    return job["keep_session"] == 1 or (job["keep_session"] == -1 and gpu in RETAIN_TIERS)
+
+def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers, *, reuse=False):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if reuse and not db.execute("SELECT 1 FROM leases WHERE session=? AND (idle_since IS NULL OR idle_since>=0)",
+                                    (session,)).fetchone():
+            return False
+        changed = db.execute("""UPDATE jobs SET status='running', session=?, account=?, allocated_gpu=?,
+                                started_at=?, attempts=attempts+1, last_note=? WHERE id=? AND status='queued'""",
+                             (session, account, gpu, _now(), note, job["id"])).rowcount
+        keep = reuse or _keep_gpu(job, gpu)
+        if changed and keep:
+            db.execute("""INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, last_heartbeat)
+                          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session) DO UPDATE SET idle_since=NULL,
+                          idle_lease_sec=excluded.idle_lease_sec, last_heartbeat=excluded.last_heartbeat""",
+                       (session, account, gpu, job["idle_lease_sec"], _now(), time.time()))
+        if changed and spawn_workers:
+            try:
+                pid = _spawn(hub_dir, vault, "_run-job", job["id"]).pid
+            except OSError as exc:
+                _finish(db, job, None, 0, f"cannot start runner: {exc}")
+                if keep:
+                    _mark_lease_idle(db, session)
+                else:
+                    changed = 0
+            else:
+                db.execute("UPDATE jobs SET runner_pid=? WHERE id=?", (pid, job["id"]))
+    if not changed and not reuse:
+        _stop_session(session)
+    return bool(changed)
+
+def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=False):
+    hub_dir, vault = Path(hub_dir), _resolve_vault(vault)
+    with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock", wait=force_refresh) as acquired:
+        if not acquired:
+            return _summary(db, fetch_pool_state(hub_dir, force_live_usage=force_refresh), vault)
+        _reconcile(db)
+        released = _maintain_leases(db)
+        pool = fetch_pool_state(hub_dir, force_live_usage=force_refresh or released)
+        running = _vm_counts(db)
+        cap = int((pool.get("limits") or {}).get("max_sessions") or 16)
+        accounts = {a["name"]: a for a in pool.get("accounts") or []}
+        total = _total_vms(pool, running)
+        for job in db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, created_at, id").fetchall():
+            wait = job["max_wait_sec"]
+            age = (datetime.now() - datetime.fromisoformat(job["created_at"])).total_seconds()
+            if 0 < wait < age:
+                with db:
+                    db.execute("UPDATE jobs SET status='failed', finished_at=?, last_note=? WHERE id=? AND status='queued'",
+                               (_now(), f"exceeded max_wait_sec ({wait}s)", job["id"]))
+                continue
+            lease, note = _find_lease(db, job, accounts)
+            if lease and _activate(db, hub_dir, vault, job, lease["session"], lease["account"], lease["gpu"],
+                                   note, spawn_workers, reuse=True):
+                continue
+            if total < cap:
+                candidates = rank_accounts(pool, hub_running_counts=running, strategy=job["strategy"])
+                name = re.sub(r"[^A-Za-z0-9_]+", "_", job["name"])[:16]
+                session = job["session"] or f"hub_{name}_{job['id'][-6:]}"
+                account, gpu, note = _allocate(job, candidates, session)
+                if not account:
+                    with db:
+                        db.execute("UPDATE jobs SET attempts=attempts+1, last_note=? WHERE id=? AND status='queued'",
+                                   (note, job["id"]))
+                elif _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers):
+                    running[account] = _vm_count(accounts[account], running) + 1
+                    total += 1
+        return _summary(db, pool, vault, running=running, total=total)
+
+def _total_vms(pool, running):
+    accounts = {a["name"]: a for a in pool.get("accounts") or []}
+    known = sum(_vm_count(a, running) for a in accounts.values())
+    other = sum(count for account, count in running.items() if account not in accounts)
+    return max(int((pool.get("total") or {}).get("assignments") or 0), known + other)
+
+def _summary(db, pool, vault, *, running=None, total=0):
+    jobs = [dict(j) for j in db.execute(
+        """SELECT * FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+           CASE WHEN status='queued' THEN priority END DESC,
+           CASE WHEN status='queued' THEN created_at END, finished_at DESC, id""")]
+    counts = Counter(j["status"] for j in jobs)
+    if running is None:
+        running = _vm_counts(db)
+    active = max(total, _total_vms(pool, running))
+    active_jobs = Counter(j["session"] for j in jobs if j["status"] == "running")
+    leases = [dict(row, active_jobs=active_jobs[row["session"]])
+              for row in db.execute("SELECT * FROM leases ORDER BY account, session")]
+    state = dict(pool=pool, jobs=jobs, queued=counts["queued"], running=counts["running"], active=active, leases=leases)
+    if vault:
+        render_board(vault, state, running)
+    return state
+
+def render_board(vault, state, running):
+    pool = state["pool"]
+    accounts = pool.get("accounts") or []
+    cap = int((pool.get("limits") or {}).get("max_per_account") or 5)
+    balances = [float(a["balance"]) for a in accounts if a.get("balance") is not None]
+    quota = f"`{sum(balances):.2f} CU`" if balances else "—"
+    lines = ["# Colab 任务调度台", "",
+             f"> 更新 {_now()} · 策略 主号优先自动溢出 · 剩余 {quota} · 活跃实例 `{state['active']}` · 排队 `{state['queued']}`",
+             "", "| 账号 | 角色 | 在跑实例 | 剩余额度 | 消耗速率 | 预计可用 |", "|---|---|---:|---:|---:|---:|"]
+    for a in accounts:
+        balance = a.get("balance")
+        rate = a.get("rate", a.get("cu_per_hour", a.get("consumption_rate", a.get("burn_rate"))))
+        credit = f"{float(balance):.2f} CU" if balance is not None else "—"
+        burn = f"{float(rate):.2f}/hr" if rate is not None else "—"
+        hours = "—" if balance is None or rate is None else "∞" if not float(rate) else f"{float(balance) / float(rate):.1f}h"
+        lines.append(f"| {a['name']} | {'★主号' if a.get('primary') else '备号'} | {_vm_count(a, running)}/{cap} | {credit} | {burn} | {hours} |")
+    if state["leases"]:
+        lines.extend(("", "## GPU 保留实例", ""))
+        now = time.time()
+        for lease in state["leases"]:
+            n = lease["active_jobs"]
+            minutes = int(max(0, now - (lease["idle_since"] if lease["idle_since"] is not None else now)) / 60)
+            if lease["idle_since"] == RETIRING_LEASE:
+                label = "等待释放"
+            elif n == 0:
+                label = f"warm (空闲保活 {minutes}m)"
+            else:
+                label = f"packed ({n} 任务合租)" if n > 1 else "running (1 任务)"
+            lines.append(f"- `{lease['session']}` · {lease['account']} · {lease['gpu']} · {label}")
+    for title, ongoing, limit in (("正在运行 / 排队抢卡", True, 20), ("近期结束", False, 10)):
+        rows = [j for j in state["jobs"] if (j["status"] in {"running", "queued"}) == ongoing]
+        lines.extend(("", f"## {title}", ""))
+        for j in rows[:limit]:
+            label = " ".join(f"{j['project']} / {j['name']}".split())
+            lines.append(f"- `{j['id']}` {label} · {j['status']} · {j['allocated_gpu'] or j['gpus']} · {j['account'] or '—'}")
+        if len(rows) > limit:
+            lines.append(f"- 另有 {len(rows) - limit} 项")
+        if not rows:
+            lines.append("- 暂无")
+    _write_atomic(Path(vault) / BOARD, "\n".join(lines) + "\n")
+
+def _run_job(hub_dir, vault, job_id):
+    with _db(hub_dir) as db:
+        claimed = db.execute("""UPDATE jobs SET runner_pid=? WHERE id=? AND status='running'
+                               AND (runner_pid IS NULL OR runner_pid=?)""",
+                             (os.getpid(), job_id, os.getpid())).rowcount
+        if not claimed:
+            return 0
+        job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        leased = _keep_gpu(job, job["allocated_gpu"]) or bool(
+            db.execute("SELECT 1 FROM leases WHERE session=?", (job["session"],)).fetchone())
+    args = ["bash", _shell_path(HERE / "colab_runner.sh"), "--repo-root", _shell_path(Path(job["repo_root"])),
+            "--script", job["script"], "--pack", job["pack"], "--out-dir", _shell_path(Path(job["out_dir"])),
+            "--session", job["session"], "--account", job["account"], "--gpu", job["allocated_gpu"],
+            "--strict-gpu", "--no-smoke", "--timeout", str(job["timeout_sec"]), "--notify-label", job["name"]]
+    if leased:
+        args.extend(["--keep-session", "--adopt-session", "--remote-dir", f"/content/{job['session']}/jobs/{job_id}"])
+    for flag, key in (("--data-files", "data_files"), ("--pip", "pip_packages"), ("--script-args", "script_args")):
+        if job[key]:
+            args.extend([flag, job[key]])
+    log = hub_dir / "logs" / f"{job_id}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("ab") as stream:
+        try:
+            proc = subprocess.Popen(_bash("exec " + shlex.join(args)), stdin=subprocess.DEVNULL,
+                                    stdout=stream, stderr=subprocess.STDOUT)
+            previous = signal.signal(signal.SIGTERM, lambda *_: proc.terminate()) if os.name != "nt" else None
+            try:
+                rc = proc.wait()
+            finally:
+                if previous is not None:
+                    signal.signal(signal.SIGTERM, previous)
+            note = f"runner exited {rc}"
+        except OSError as exc:
+            rc, note = 1, f"cannot launch Colab runner: {exc}"
+            stream.write((note + "\n").encode("utf-8"))
+    if rc and not leased:
+        _stop_session(job["session"])  # Also release VMs when the runner aborts before adopting them.
+    fatal_lease = leased and (rc < 0 or rc >= 125)
+    with _db(hub_dir) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _finish(db, job, rc, _salvaged(job), note)
+            if fatal_lease:
+                db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+            elif leased:
+                _mark_lease_idle(db, job["session"])
+    try:
+        dispatch_tick(hub_dir, vault=vault, force_refresh=True)
+    except HUB_ERRORS as exc:
+        print(f"Colab backfill failed: {exc}", file=sys.stderr)
+    return rc
+
+def _resolve_vault(vault):
+    raw = vault or rds_profile.profile_str("vault", "")
+    return Path(raw).expanduser().resolve() if raw else None
+
+def _status(hub_dir, vault, *, refresh=False):
+    with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock") as acquired:
+        if acquired:
+            _reconcile(db)
+        pool = fetch_pool_state(hub_dir, force_live_usage=True) if refresh else fetch_pool_state(hub_dir)
+        return _summary(db, pool, vault)
+
+def _daemon_alive(pid_file):
+    try:
+        return _pid_alive(int(pid_file.read_text(encoding="ascii")))
+    except FileNotFoundError:
+        return False
+    except ValueError as exc:
+        print(f"Invalid daemon PID file: {exc}", file=sys.stderr)
+        return False
+
+def _daemon(hub_dir, vault, tick_sec, idle_exit):
+    if tick_sec <= 0 or idle_exit < 0:
+        raise ValueError("--tick-sec must be positive and --idle-exit nonnegative")
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = hub_dir / "daemon.pid"
+    with _lock(hub_dir / "daemon.lock") as acquired:
+        if not acquired or _daemon_alive(pid_file):
+            return 0
+        _write_atomic(pid_file, str(os.getpid()))
+        idle_since = None
+        try:
+            while True:
+                try:
+                    state = dispatch_tick(hub_dir, vault=vault)
+                    now = time.monotonic()
+                    if state["queued"] or state["running"] or state["leases"]:
+                        idle_since = None
+                    else:
+                        idle_since = now if idle_since is None else idle_since
+                        if now - idle_since >= idle_exit:
+                            return 0
+                except HUB_ERRORS as exc:
+                    print(f"Colab hub tick failed: {exc}", file=sys.stderr)
+                    idle_since = None
+                time.sleep(tick_sec)
+        finally:
+            pid_file.unlink(missing_ok=True)
+
+def _cancel(hub_dir, vault, job_id):
+    with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock", wait=True):
+        db.execute("BEGIN IMMEDIATE")
+        job = db.execute("SELECT status, runner_pid, session FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not job or job["status"] not in {"queued", "running"}:
+            raise ValueError(f"job is not queued or running: {job_id}")
+        leased = bool(db.execute("SELECT 1 FROM leases WHERE session=?", (job["session"],)).fetchone())
+        alive = _pid_alive(job["runner_pid"])
+        if alive:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(job["runner_pid"]), "/T", "/F"], check=True)
+            else:
+                os.kill(job["runner_pid"], signal.SIGTERM)
+        if leased and alive and os.name != "nt":
+            db.execute("UPDATE jobs SET last_note=? WHERE id=?", (CANCEL_REQUESTED, job_id))
+        else:
+            db.execute("UPDATE jobs SET status='cancelled', finished_at=?, last_note='cancelled by user' WHERE id=?",
+                       (_now(), job_id))
+            if leased and not job["runner_pid"]:
+                _mark_lease_idle(db, job["session"])
+            db.commit()
+            if leased and job["runner_pid"]:
+                _retire_lease(db, job["session"])
+            elif job["status"] == "running" and (not alive or os.name == "nt"):
+                _stop_session(job["session"])
+    if vault:
+        _status(hub_dir, vault)
+    return 0
+
+def _release(hub_dir, vault, session, *, force):
+    with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock") as acquired:
+        if not acquired:
+            raise RuntimeError("Colab dispatch is busy; retry release")
+        _reconcile(db)
+        active = _active_by_session(db)
+        leases = db.execute("SELECT session FROM leases WHERE ? IS NULL OR session=? ORDER BY session",
+                            (session, session)).fetchall()
+        if session is not None and not leases:
+            raise ValueError(f"unknown lease: {session}")
+        rc = 0
+        for (name,) in leases:
+            if active.get(name) and not force:
+                print(f"Lease {name} has running jobs; use --force to release it", file=sys.stderr)
+                rc = 1
+            elif _stop_session(name):
+                with db:
+                    db.execute("DELETE FROM leases WHERE session=?", (name,))
+                    if force:
+                        db.execute("""UPDATE jobs SET status='failed', finished_at=?, last_note=?
+                                      WHERE session=? AND status='running'""",
+                                   (_now(), "lease forcibly released", name))
+                print(f"Released {name}")
+            else:
+                rc = 1
+    if vault:
+        _status(hub_dir, vault, refresh=True)
+    return rc
+
+def _submit(args, hub_dir, vault):
+    repo = args.repo_root.expanduser().resolve()
+    script = args.script.as_posix()
+    pack = args.pack or script
+    if os.name == "nt":
+        pack, args.data_files = pack.replace("\\", "/"), args.data_files.replace("\\", "/")
+    tiers = [tier.strip() for tier in args.gpus.split(",")]
+    if any(tier not in GPUS for tier in tiers) or args.timeout < 0:
+        raise ValueError("invalid --gpus or --timeout")
+    if args.script.anchor or ".." in args.script.parts:
+        raise ValueError("--script must be relative to --repo-root")
+    if args.smoke:
+        try:
+            smoke = runpy.run_path(str(HERE / "torch_guard.py"))["run_isolated_smoke"]
+            smoke(script, repo_root=repo, pack_paths=[pack], smoke_args=shlex.split(args.smoke_args),
+                  expect_ckpt=args.expect_ckpt, expect_json=args.expect_json)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"smoke failed: {exc}", file=sys.stderr)
+            return 2
+    workload = build_workload_profile(args)
+    keep_session = -1 if args.keep_gpu is None else int(args.keep_gpu)
+    job_id = f"job_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
+    with _db(hub_dir) as db:
+        db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+                      script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status, created_at,
+                      keep_session, idle_lease_sec, exclusive, workload_json)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                   (job_id, args.name or args.script.stem, args.project or repo.name, str(repo), script, pack,
+                    args.data_files, args.pip, args.script_args, str(args.out_dir.expanduser().resolve()),
+                    ",".join(tiers), args.strategy, args.priority, args.timeout, args.max_wait_sec, _now(),
+                    keep_session, args.idle_lease_sec, int(args.exclusive), json.dumps(workload)))
+    if not args.no_dispatch:
+        try:
+            dispatch_tick(hub_dir, vault=vault)
+        except HUB_ERRORS as exc:
+            print(f"Queued {job_id}; initial dispatch failed: {exc}", file=sys.stderr)
+        with _db(hub_dir) as db:
+            pending = db.execute("SELECT 1 FROM jobs WHERE status='queued' UNION ALL SELECT 1 FROM leases LIMIT 1").fetchone()
+        if pending and not args.no_daemon and not _daemon_alive(hub_dir / "daemon.pid"):
+            _spawn(hub_dir, vault, "daemon")
+    with _db(hub_dir) as db:
+        job = dict(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+    print(json.dumps(job, ensure_ascii=False) if args.json else
+          f"SUBMITTED {job_id} status={job['status']} account={job['account'] or '-'} gpu={job['allocated_gpu'] or job['gpus']}")
+    return 0
+
+def _parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    names = ("submit", "status", "tick", "daemon", "logs", "cancel", "release", "_run-job")
+    sub = {name: commands.add_parser(name) for name in names}
+    for p in (parser, *sub.values()):
+        p.add_argument("--hub-dir", type=Path, default=argparse.SUPPRESS)
+        p.add_argument("--vault", type=Path, default=argparse.SUPPRESS)
+    submit = sub["submit"]
+    for flag in ("--script", "--out-dir"):
+        submit.add_argument(flag, type=Path, required=True)
+    submit.add_argument("--repo-root", type=Path, default=Path.cwd())
+    for flag in ("--project", "--name", "--pack", "--data-files", "--pip", "--script-args"):
+        submit.add_argument(flag, default="")
+    submit.add_argument("--gpus", default="L4,T4")
+    for flag, default in (("--vram-gb", 6.0), ("--compute-pct", 30.0), ("--bw-pct", 30.0), ("--max-slowdown", 1.20)):
+        submit.add_argument(flag, type=float, default=default)
+    submit.add_argument("--exclusive", action="store_true")
+    submit.add_argument("--pack-high-gpu", action=argparse.BooleanOptionalAction, default=True)
+    submit.add_argument("--keep-gpu", action=argparse.BooleanOptionalAction, default=None)
+    submit.add_argument("--idle-lease-sec", type=int, default=DEFAULT_IDLE_LEASE_SEC)
+    submit.add_argument("--model-spec", default="")
+    submit.add_argument("--input-shape", default="")
+    submit.add_argument("--dtype", default="bf16")
+    submit.add_argument("--strategy", choices=STRATEGIES, default=STRATEGIES[0])
+    submit.add_argument("--smoke", action=argparse.BooleanOptionalAction, default=True)
+    submit.add_argument("--smoke-args", default="--smoke")
+    for flag in ("--expect-ckpt", "--expect-json", "--no-dispatch", "--no-daemon"):
+        submit.add_argument(flag, action="store_true")
+    for name in ("submit", "status", "tick"):
+        sub[name].add_argument("--json", action="store_true")
+    for name, flags in (
+        ("submit", {"--priority": 0, "--timeout": 14400, "--max-wait-sec": 28800}),
+        ("status", {"--limit": 15}), ("logs", {"--tail": 80}),
+        ("daemon", {"--tick-sec": 30.0, "--idle-exit": 600.0}),
+    ):
+        for flag, default in flags.items():
+            sub[name].add_argument(flag, type=type(default), default=default)
+    sub["status"].add_argument("--project")
+    sub["status"].add_argument("--refresh-usage", action="store_true")
+    sub["tick"].add_argument("--no-spawn", action="store_true")
+    release = sub["release"].add_mutually_exclusive_group(required=True)
+    release.add_argument("session", nargs="?")
+    release.add_argument("--all", action="store_true")
+    sub["release"].add_argument("--force", action="store_true")
+    for name in ("logs", "cancel", "_run-job"):
+        sub[name].add_argument("job_id")
+    return parser
+
+def main(argv=None):
+    args = _parser().parse_args(argv)
+    root = (getattr(args, "hub_dir", None) or os.environ.get("COLAB_HUB_DIR")
+            or rds_profile.profile_str("colab_hub_dir", "") or Path.home() / ".colab-hub")
+    hub_dir = Path(root).expanduser().resolve()
+    vault = _resolve_vault(getattr(args, "vault", None))
+    try:
+        if args.command == "submit":
+            return _submit(args, hub_dir, vault)
+        if args.command == "daemon":
+            return _daemon(hub_dir, vault, args.tick_sec, args.idle_exit)
+        if args.command == "release":
+            return _release(hub_dir, vault, args.session, force=args.force)
+        if args.command in {"logs", "cancel", "_run-job"}:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", args.job_id):
+                raise ValueError("invalid job id")
+            if args.command == "cancel":
+                return _cancel(hub_dir, vault, args.job_id)
+            if args.command == "_run-job":
+                return _run_job(hub_dir, vault, args.job_id)
+            with (hub_dir / "logs" / f"{args.job_id}.log").open(encoding="utf-8", errors="replace") as log:
+                print("".join(deque(log, maxlen=max(0, args.tail))), end="")
+            return 0
+        if args.command == "tick":
+            state = dispatch_tick(hub_dir, vault=vault, spawn_workers=not args.no_spawn)
+        else:
+            state = _status(hub_dir, vault, refresh=args.refresh_usage)
+            state["jobs"] = [j for j in state["jobs"] if not args.project or j["project"] == args.project][:max(0, args.limit)]
+        if args.json:
+            print(json.dumps(state, ensure_ascii=False))
+        else:
+            print(f"Colab active={state['active']} running={state['running']} queued={state['queued']}")
+            for a in state["pool"].get("accounts") or []:
+                print(f"{a['name']}  {a.get('balance')} CU")
+            for job in state["jobs"]:
+                print(f"{job['id']}  {job['project']}/{job['name']}  {job['status']}  {job['last_note']}")
+        return 0
+    except HUB_ERRORS as exc:
+        print(f"Colab hub: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

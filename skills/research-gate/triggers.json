@@ -76,6 +76,9 @@
     "挂卡",
     "colab_run",
     "colab_runner",
+    "colab_hub",
+    "任务挂载",
+    "调度台",
     "torch_guard",
     "salvage",
     "\\brun\\s+(an?\\s+)?experiment",
@@ -110,6 +113,7 @@
     "parity",
     "colab_run",
     "colab_runner",
+    "colab_hub",
     "train.*\\.py",
     "workflow-evolution-rules"
   ],
