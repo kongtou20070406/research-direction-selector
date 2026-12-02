@@ -10,5 +10,5 @@
     "SKILL.md",
     "references/taste-rubric-and-benchmarks.md"
   ],
-  "then": "主模型确定构图、配色并检查最终导出的 PNG，绘图代码经 scripts/dispatch_gpt.py --skill paper-figure-craft 编写并通过 audit_figure_taste.py 检查。"
+  "then": "由主模型直接设计构图、配色并编写绘图代码，运行 audit_figure_taste.py 校验并检查最终导出的 PNG（不派给工程 Worker 代写）。"
 }

@@ -412,3 +412,12 @@ def test_revise_subroute_fires_on_populated_draft_state_and_spoken_cues(tmp_path
     for step, txt in ((1, "ok"), (2, "ok"), (3, "帮我通读顺一下看看有没有补丁感，准备切 --no-sorry 挂 arXiv")):
         out = sr._turn_context_for_session(txt, str(empty_ws), None, "sess-new", now=100.0 + step * 10)
     assert "revise & de-scar" in out and "revision-and-descarring.md" in out
+
+
+def test_delegation_boundaries_route_worker_coding_and_keep_figures_typeset_lead_owned():
+    rg_msg = sr.message(sr.route("帮我加一个同配方消融 baseline 并改一下训练脚本", TRIG))
+    assert "dispatch_gpt.py" in rg_msg and "codexhost delegate" in rg_msg and "scratch/" in rg_msg
+    fig_msg = sr.message(sr.route("给方法部分画一张架构图", TRIG))
+    assert "dispatch_gpt.py" not in fig_msg and "主模型直接" in fig_msg
+    typ_msg = sr.message(sr.route("帮我修一下双栏公式溢出和三线表排版", TRIG))
+    assert "dispatch_gpt.py" not in typ_msg and "Lead model edits LaTeX layout directly" in typ_msg

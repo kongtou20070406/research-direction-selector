@@ -21,5 +21,5 @@
     "references/venue-recipes.md",
     "references/fix-cookbook.md"
   ],
-  "then": "Run mechanical layout fixes via scripts/dispatch_gpt.py --skill latex-typeset (verifying unchanged prose tokens and passing layout_audit.py), then inspect the rendered PDF/PNG pages directly."
+  "then": "Lead model edits LaTeX layout directly (do not delegate .tex edits to workers): guard pure layout passes with layout_audit.py --snapshot-prose / --verify-prose, pass layout_audit.py, and visually inspect the rendered PDF/PNG pages."
 }
