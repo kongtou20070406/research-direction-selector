@@ -75,6 +75,9 @@
     "上卡",
     "挂卡",
     "colab_run",
+    "colab_runner",
+    "torch_guard",
+    "salvage",
     "\\brun\\s+(an?\\s+)?experiment",
     "\\bstart\\s+training\\b",
     "\\btrain\\s+(a|the|this)?\\s*model\\b",
@@ -106,6 +109,7 @@
     "triton",
     "parity",
     "colab_run",
+    "colab_runner",
     "train.*\\.py",
     "workflow-evolution-rules"
   ],

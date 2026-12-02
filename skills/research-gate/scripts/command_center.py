@@ -15,6 +15,12 @@ import time
 import xml.etree.ElementTree as ET
 
 
+ROOT_SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+if str(ROOT_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(ROOT_SCRIPTS))
+import rds_profile  # noqa: E402
+
+
 PROJECTS = {
     "proj-alpha": "proj-alpha成果库",
     "proj-beta": "proj-beta成果库",
@@ -239,7 +245,43 @@ def query_gpu_brief():
     return ""
 
 
+def query_gpu_metrics(*, runner=subprocess.run) -> list[tuple[int, int]] | None:
+    try:
+        result = runner(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode or not result.stdout.strip():
+        return None
+    return [(int(util), int(mem)) for util, mem in
+            (line.split(",") for line in result.stdout.splitlines() if line.strip())]
+
+
+def wait_for_gpu_idle(*, max_util: int = 15, max_mem_mib: int = 4096, poll_sec: float = 30.0,
+                      timeout_sec: float = 0.0, runner=subprocess.run, sleeper=time.sleep,
+                      clock=time.monotonic) -> bool:
+    start = clock()
+    while True:
+        metrics = query_gpu_metrics(runner=runner)
+        if metrics is None or all(util <= max_util and mem <= max_mem_mib for util, mem in metrics):
+            return True
+        if timeout_sec > 0:
+            remaining = timeout_sec - (clock() - start)
+            if remaining <= 0:
+                return False
+            sleeper(min(poll_sec, remaining))
+        else:
+            sleeper(poll_sec)
+
+
 def record_local_run(vault, name, status, summary="", *, duration_s=None, notify_user=True, today=None):
+    if vault is None:
+        if notify_user:
+            dur = f" ({round(duration_s, 1)}s)" if duration_s is not None else ""
+            notify_windows(f"本地任务 {status.upper()}：{name}{dur}", " ".join((summary or "").split())[:240])
+        return None
     data = vault / "知识库" / "_数据"
     data.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -408,7 +450,11 @@ def cleanup_oneoff_task(task_name, backup_dir, *, runner=subprocess.run):
 
 
 def run_wrapped(vault, name, cmd, *, log_file=None, cleanup_task=None, task_backup_dir=None,
-                notify_user=True, today=None):
+                notify_user=True, today=None, smoke_script=None, repo_root=None, pack=None,
+                expect_ckpt=False, expect_json=False, wait_gpu_idle=False, gpu_poll_sec=30.0,
+                wait_timeout=0.0, gpu_max_util=15, gpu_max_mem_mib=4096):
+    if cleanup_task and vault is None and task_backup_dir is None:
+        raise ValueError("--cleanup-task requires --task-backup-dir when no vault is configured")
     actual_today = today or date.today()
     log_path = Path(log_file) if log_file else None
     if log_path is not None:
@@ -416,6 +462,31 @@ def run_wrapped(vault, name, cmd, *, log_file=None, cleanup_task=None, task_back
     record_local_run(vault, name, "running", f"log: {log_path.name}" if log_path else "running",
                      notify_user=False, today=actual_today)
     t0 = time.monotonic()
+
+    def gate_failed(summary, code):
+        print(summary, file=sys.stderr)
+        if log_path is not None:
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(summary + "\n")
+        record_local_run(vault, name, "fail", summary, duration_s=time.monotonic() - t0,
+                         notify_user=notify_user, today=actual_today)
+        return code
+
+    if smoke_script is not None:
+        try:
+            spec = importlib.util.spec_from_file_location("torch_guard", Path(__file__).with_name("torch_guard.py"))
+            guard = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(guard)
+            guard.run_isolated_smoke(smoke_script, repo_root=repo_root, pack_paths=pack,
+                                     expect_ckpt=expect_ckpt, expect_json=expect_json)
+        except Exception as exc:
+            return gate_failed(f"smoke failed: {exc}", 2)
+    if wait_gpu_idle and not wait_for_gpu_idle(
+        max_util=gpu_max_util, max_mem_mib=gpu_max_mem_mib, poll_sec=gpu_poll_sec,
+        timeout_sec=wait_timeout, runner=subprocess.run,
+    ):
+        return gate_failed("wait-gpu-idle timeout", 3)
+
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
     rc = 1
     tail = ""
@@ -448,13 +519,14 @@ def run_wrapped(vault, name, cmd, *, log_file=None, cleanup_task=None, task_back
         if cleanup_task:
             bdir = (Path(task_backup_dir) if task_backup_dir else (vault / "99-归档" / "计划任务备份")) / str(actual_today)
             cleanup_oneoff_task(cleanup_task, bdir)
-    print(out)
+    if out is not None:
+        print(out)
     return rc
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vault", required=True, type=Path)
+    parser.add_argument("--vault", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--doctor-json", type=Path)
     parser.add_argument("--today", type=date.fromisoformat, default=date.today())
@@ -466,23 +538,49 @@ def main(argv=None):
     parser.add_argument("--log-file", type=Path, help="stream wrapped command stdout/stderr directly to this file")
     parser.add_argument("--cleanup-task", help="export XML backup and unregister one-off Windows Scheduled Task on exit")
     parser.add_argument("--task-backup-dir", type=Path, help="root folder for exported Scheduled Task XML backups")
+    parser.add_argument("--wait-gpu-idle", action="store_true")
+    parser.add_argument("--gpu-poll-sec", type=float, default=30.0)
+    parser.add_argument("--wait-timeout", type=float, default=0.0)
+    parser.add_argument("--gpu-max-util", type=int, default=15)
+    parser.add_argument("--gpu-max-mem-mib", type=int, default=4096)
+    parser.add_argument("--smoke-script", type=Path)
+    parser.add_argument("--repo-root", type=Path)
+    parser.add_argument("--pack", nargs="*")
+    parser.add_argument("--expect-ckpt", action="store_true")
+    parser.add_argument("--expect-json", action="store_true")
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
+    vault = args.vault
+    if vault is None and (configured := rds_profile.profile_str("vault", "").strip()):
+        vault = Path(configured).expanduser()
+    if vault is None and not args.wrap:
+        parser.error("--vault is required when no profile vault is configured")
     if args.wrap:
         cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
         if not cmd:
             parser.error("--wrap requires a command after it")
-        return run_wrapped(args.vault, args.wrap, cmd, log_file=args.log_file,
+        if args.cleanup_task and vault is None and args.task_backup_dir is None:
+            parser.error("--cleanup-task requires --task-backup-dir when no vault is configured")
+        return run_wrapped(vault, args.wrap, cmd, log_file=args.log_file,
                            cleanup_task=args.cleanup_task, task_backup_dir=args.task_backup_dir,
-                           notify_user=not args.no_toast, today=args.today)
+                           notify_user=not args.no_toast, today=args.today, smoke_script=args.smoke_script,
+                           repo_root=args.repo_root, pack=args.pack, expect_ckpt=args.expect_ckpt,
+                           expect_json=args.expect_json, wait_gpu_idle=args.wait_gpu_idle,
+                           gpu_poll_sec=args.gpu_poll_sec, wait_timeout=args.wait_timeout,
+                           gpu_max_util=args.gpu_max_util, gpu_max_mem_mib=args.gpu_max_mem_mib)
     if args.notify_run:
-        out = record_local_run(args.vault, args.notify_run, args.run_status, args.run_summary,
+        out = record_local_run(vault, args.notify_run, args.run_status, args.run_summary,
                                notify_user=not args.no_toast, today=args.today)
         print(out)
         return 0
-    out = args.out or args.vault / PAGE
+    out = args.out or vault / PAGE
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render(args.vault, today=args.today, doctor_json=args.doctor_json), encoding="utf-8", newline="\n")
+    out.write_text(render(vault, today=args.today, doctor_json=args.doctor_json), encoding="utf-8", newline="\n")
     print(out)
     return 0
 
