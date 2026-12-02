@@ -402,6 +402,16 @@ def _brief_builder():
     return runpy.run_path(str(Path(__file__).with_name("experience_brief.py")))["build"]
 
 
+@cache
+def _brief_delta_helpers():
+    if __package__:
+        from .experience_brief import parse_sections, render_delta
+
+        return parse_sections, render_delta
+    mod = runpy.run_path(str(Path(__file__).with_name("experience_brief.py")))
+    return mod["parse_sections"], mod["render_delta"]
+
+
 def detect_populated_manuscript(cwd: str) -> bool:
     """Return True when cwd (or cwd/latex) already holds a drafted multi-section manuscript (1 -> N state)."""
     raw = (cwd or "").strip()
@@ -645,6 +655,8 @@ def _turn_context_for_session(
     except Exception:
         full_brief = ""
     static_sha, kb_lines, conflict_lines = _extract_dynamic_lines(full_brief) if full_brief else ("", [], [])
+    parse_sections, render_delta = _brief_delta_helpers()
+    parsed_brief = parse_sections(full_brief) if full_brief else None
 
     def _mutate_turn(state: dict[str, dict]) -> tuple[bool, tuple[str, int]]:
         rec = dict(state.get(session_id) or {})
@@ -653,8 +665,12 @@ def _turn_context_for_session(
             if prev_cp >= 0 and checkpoint_offset != prev_cp:
                 rec["last_brief_at"] = 0.0
                 rec["brief_static_sha"] = ""
+                rec["brief_sections"] = {}
                 rec["skill_turns"] = {}
                 rec["seen_kb"] = []
+                rec["seen_decisions"] = []
+                rec["seen_feedback"] = []
+                rec["seen_conflicts"] = []
                 rec["seen_peers"] = []
                 rec["compact_warned_tokens"] = 0
                 rec["last_prompt_sha"] = ""
@@ -703,35 +719,52 @@ def _turn_context_for_session(
             skill_text = f"{skill_text}\n{ho_line}".strip() if skill_text else ho_line
 
         brief_text = ""
-        if full_brief:
+        if full_brief and parsed_brief is not None:
             last_brief_at = _safe_float(rec.get("last_brief_at"), 0.0)
             last_brief_turn = int(_safe_float(rec.get("last_brief_turn"), 0))
+            has_sections = isinstance(rec.get("brief_sections"), dict) and bool(rec.get("brief_sections"))
             if checkpoint_offset is not None:
-                need_full = last_brief_at == 0.0 or static_sha != rec.get("brief_static_sha")
+                need_full = last_brief_at == 0.0 or not has_sections
             else:
                 need_full = (
                     last_brief_at == 0.0
+                    or not has_sections
                     or (turn - last_brief_turn) >= BRIEF_COOLDOWN_TURNS
                     or (cur_now - last_brief_at) >= BRIEF_COOLDOWN_SECS
-                    or static_sha != rec.get("brief_static_sha")
                 )
             if need_full:
                 brief_text = full_brief
                 rec["last_brief_at"] = cur_now
                 rec["last_brief_turn"] = turn
                 rec["brief_static_sha"] = static_sha
-                rec["seen_kb"] = list(kb_lines)
-                rec["seen_conflicts"] = list(conflict_lines)
+                rec["brief_sections"] = parsed_brief["sections"]
+                rec["seen_kb"] = list(parsed_brief["kb"])
+                rec["seen_decisions"] = list(parsed_brief["decisions"])
+                rec["seen_feedback"] = list(parsed_brief["feedback"])
+                rec["seen_conflicts"] = list(parsed_brief["conflicts"])
             else:
-                seen_kb = list(rec.get("seen_kb") or [])
-                seen_conflicts = list(rec.get("seen_conflicts") or [])
                 is_short_ack = len((prompt or "").strip()) < SHORT_ACK_MAX_CHARS and not fresh_matches
-                new_kb = [] if is_short_ack else [ln for ln in kb_lines if ln not in seen_kb]
-                new_conflicts = [ln for ln in conflict_lines if ln not in seen_conflicts]
-                if new_kb or new_conflicts:
-                    brief_text = "\n".join([delta_header, *new_conflicts, *new_kb])
-                    rec["seen_kb"] = seen_kb + new_kb
-                rec["seen_conflicts"] = list(conflict_lines)
+                prev_delta_state = {
+                    "sections": rec.get("brief_sections") or {},
+                    "seen_kb": list(rec.get("seen_kb") or []),
+                    "seen_decisions": list(rec.get("seen_decisions") or []),
+                    "seen_feedback": list(rec.get("seen_feedback") or []),
+                    "seen_conflicts": list(rec.get("seen_conflicts") or []),
+                }
+                brief_text, next_delta = render_delta(
+                    prev_delta_state,
+                    parsed_brief,
+                    delta_header=delta_header,
+                    is_short_ack=is_short_ack,
+                )
+                if brief_text and len(brief_text) >= len(full_brief):
+                    brief_text = full_brief
+                rec["brief_static_sha"] = static_sha
+                rec["brief_sections"] = next_delta["sections"]
+                rec["seen_kb"] = next_delta["seen_kb"]
+                rec["seen_decisions"] = next_delta["seen_decisions"]
+                rec["seen_feedback"] = next_delta["seen_feedback"]
+                rec["seen_conflicts"] = next_delta["seen_conflicts"]
 
         active_peers = _active_workspace_peers(state, session_id, cwd_digest, cur_now)
         prev_peers = set(rec.get("seen_peers") or [])

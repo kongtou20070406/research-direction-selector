@@ -320,7 +320,8 @@ def test_session_throttle_wakeup_dedup_and_delta_brief(project, tmp_path, monkey
     (root / "STATUS.md").write_text("<!-- START -->\n- 新状态\n<!-- END -->\n", encoding="utf-8")
     r5 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "看看", "invocationNum": "0", "cwd": str(cwd)})
     m5 = r5["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert experience_brief.TITLE in m5 and "- 新状态" in m5
+    assert "[Context Delta]" in m5 and "- 新状态" in m5 and experience_brief.TITLE not in m5
+    assert len(m5) < len(m1)
 
     s1 = skill_router.agy_hook({"conversationId": "conv-skill-cd", "lastUserInput": "改一下摘要", "invocationNum": "0", "cwd": str(cwd)})
     assert "[RDS Context Hint]" in s1["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -401,14 +402,21 @@ def test_project_notebook_injection_and_live_refresh(project, tmp_path, monkeypa
     assert "src/eval_runner.py" in m1
     assert "hidden comment" not in m1
 
-    # Updating NOTEBOOK.md mid-session invalidates static_sha and re-injects the updated notebook on the very next turn
+    # Updating NOTEBOOK.md mid-session emits ONLY the changed notebook delta instead of re-sending the full brief
     (root / "NOTEBOOK.md").write_text(
-        "# Project Notebook\n## Verified Core Mechanisms\n- Zero-residual cancellation g(c, e) - g(c, 0)\n",
+        "# Project Notebook\n## Verified Core Mechanisms\n"
+        "- Orthogonal subspace projection U: prevents T=64 drift (+0.12 over unprojected)\n"
+        "- Zero-residual cancellation g(c, e) - g(c, 0)\n"
+        "## Reusable Code & Eval Entrypoints\n"
+        "- Eval runner: src/eval_runner.py\n",
         encoding="utf-8",
     )
     r2 = skill_router.agy_hook({"conversationId": "conv-nb", "lastUserInput": "继续看", "invocationNum": "0", "cwd": str(cwd)})
     m2 = r2["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "Zero-residual cancellation" in m2
+    assert "[Context Delta]" in m2 and experience_brief.TITLE not in m2
+    assert "[Verified Core Mechanisms]" in m2 and "Zero-residual cancellation" in m2
+    assert "src/eval_runner.py" not in m2 and "STATUS 自动区" not in m2
+    assert len(m2) < len(m1)
 
     # Missing configured notebook fails check_config cleanly
     configure(root, {**cfg, "notebook": "MISSING_NB.md"})
@@ -441,3 +449,58 @@ def test_cross_project_hook_suppresses_self_echo_and_filler_noise_but_recalls_on
     # 3. Genuine technical term ("单调铰链" / "softplus") recalls X-011 directly
     b_tech = experience_brief.build("想试试单调铰链 softplus 约束", cwd)
     assert "X-011" in b_tech and "X-010" not in b_tech
+
+
+def test_compaction_cycle_section_delta_and_cli_delta_mode(project, tmp_path, monkeypatch, capsys):
+    root, cwd, _ = project
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_state.json"))
+    tr = tmp_path / "transcript.jsonl"
+    tr.write_text('{"type":"USER_INPUT","text":"init"}\n', encoding="utf-8")
+    sid = "conv-compact-delta"
+
+    # Turn 1: full brief emitted on first turn of cycle 0.
+    r1 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "检查项目状态", "invocationNum": "0", "cwd": str(cwd), "transcriptPath": str(tr)})
+    m1 = r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert experience_brief.TITLE in m1 and "STATUS 自动区" in m1
+
+    # Turn 2: appending a decision emits only that new decision line, not the full brief.
+    with (root / "DECISIONS.md").open("a", encoding="utf-8") as fh:
+        fh.write("\n| 2026-12-03 | 保留主线验证 | 备注 |\n")
+    r2 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "看看进展", "invocationNum": "0", "cwd": str(cwd), "transcriptPath": str(tr)})
+    m2 = r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[Context Delta]" in m2 and "2026-12-03｜保留主线验证" in m2
+    assert experience_brief.TITLE not in m2 and "STATUS 自动区" not in m2
+
+    # Turn 3: removing a line from STATUS emits a concise removal marker.
+    (root / "STATUS.md").write_text("<!-- START -->\n<!-- END -->\n", encoding="utf-8")
+    r3 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "再查一次", "invocationNum": "0", "cwd": str(cwd), "transcriptPath": str(tr)})
+    m3 = r3["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[Context Delta]" in m3 and "[已移除]" in m3 and experience_brief.TITLE not in m3
+
+    # Turn 4: compaction checkpoint arrives -> full brief is re-emitted once to restore grounding.
+    with tr.open("a", encoding="utf-8") as fh:
+        fh.write('{"type":"CHECKPOINT","summary":"compacted"}\n')
+    r4 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "压缩后继续", "invocationNum": "0", "cwd": str(cwd), "transcriptPath": str(tr)})
+    m4 = r4["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert experience_brief.TITLE in m4 and "2026-12-03｜保留主线验证" in m4
+
+    # Turn 5: same new compaction cycle, no changes -> 0 bytes emitted.
+    assert skill_router.agy_hook({"conversationId": sid, "lastUserInput": "好", "invocationNum": "0", "cwd": str(cwd), "transcriptPath": str(tr)}) == {}
+
+    # Standalone CLI --cwd --delta --session --cycle behaves consistently outside agy hooks.
+    state_file = tmp_path / "brief_cli_state.json"
+    assert experience_brief.main(["--cwd", str(cwd), "--delta", "--session", "cli1", "--cycle", "c1", "--state-file", str(state_file)]) == 0
+    out1 = capsys.readouterr().out
+    assert experience_brief.TITLE in out1
+
+    assert experience_brief.main(["--cwd", str(cwd), "--delta", "--session", "cli1", "--cycle", "c1", "--state-file", str(state_file)]) == 0
+    assert capsys.readouterr().out == ""
+
+    (root / "STATUS.md").write_text("<!-- START -->\n- 卡片 072 启动\n<!-- END -->\n", encoding="utf-8")
+    assert experience_brief.main(["--cwd", str(cwd), "--delta", "--session", "cli1", "--cycle", "c1", "--state-file", str(state_file)]) == 0
+    out3 = capsys.readouterr().out
+    assert "[Context Delta]" in out3 and "卡片 072 启动" in out3 and experience_brief.TITLE not in out3
+
+    assert experience_brief.main(["--cwd", str(cwd), "--delta", "--session", "cli1", "--cycle", "c2", "--state-file", str(state_file)]) == 0
+    out4 = capsys.readouterr().out
+    assert experience_brief.TITLE in out4 and "卡片 072 启动" in out4
