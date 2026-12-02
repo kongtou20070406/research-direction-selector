@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter, deque
 from contextlib import closing, contextmanager
 from dataclasses import asdict
@@ -133,10 +134,12 @@ def _bash(command):
     for key in ("HTTP_PROXY", "HTTPS_PROXY"):
         if value := os.environ.get(key) or proxy:
             prefix.append(f"export {key}={shlex.quote(value)}")
-    bash = ["bash"] if os.name != "nt" else (
-        [os.environ["COLAB_HUB_BASH"]] if os.environ.get("COLAB_HUB_BASH")
-        else ["wsl", "-d", "Ubuntu", "--", "bash"])
-    return [*bash, "-c", "; ".join([*prefix, command])]
+    script = "; ".join([*prefix, command])
+    if os.name == "nt" and not os.environ.get("COLAB_HUB_BASH"):
+        encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        return ["wsl", "-d", "Ubuntu", "--", "bash", "-c", f"printf %s {encoded} | base64 -d | bash"]
+    bash = ["bash"] if os.name != "nt" else [os.environ["COLAB_HUB_BASH"]]
+    return [*bash, "-c", script]
 
 def _pool_command(command):
     return subprocess.run(_bash(command), stdin=subprocess.DEVNULL, capture_output=True,
@@ -282,7 +285,7 @@ def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
             refresh = 'timeout 12 "$COLAB_ACCOUNT_CLI" list --usage >/dev/null 2>&1 || true; '
     try:
         result = _pool_command(refresh + f"{POOL} list --cached --json")
-        if result.returncode:
+        if result.returncode not in {0, 1} or not result.stdout.lstrip().startswith("{"):
             raise RuntimeError(f"pool list exited {result.returncode}: {result.stderr.strip()}")
         data = json.loads(result.stdout)
         if not isinstance(data, dict) or not isinstance(data.get("accounts") or [], list):
@@ -573,7 +576,7 @@ def render_board(vault, state, running):
              "", "| 账号 | 角色 | 在跑实例 | 剩余额度 | 消耗速率 | 预计可用 |", "|---|---|---:|---:|---:|---:|"]
     for a in accounts:
         balance = a.get("balance")
-        rate = a.get("rate", a.get("cu_per_hour", a.get("consumption_rate", a.get("burn_rate"))))
+        rate = a.get("hourly_rate", a.get("rate", a.get("cu_per_hour", a.get("consumption_rate", a.get("burn_rate")))))
         credit = f"{float(balance):.2f} CU" if balance is not None else "—"
         burn = f"{float(rate):.2f}/hr" if rate is not None else "—"
         hours = "—" if balance is None or rate is None else "∞" if not float(rate) else f"{float(balance) / float(rate):.1f}h"
