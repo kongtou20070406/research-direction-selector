@@ -1,8 +1,10 @@
 import json
 from contextlib import closing
+import os
 import shlex
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
@@ -365,3 +367,119 @@ def test_local_gpu_safety_admission_exclusive_lock_and_execution(tmp_path, monke
     assert hub["_run_job"](hub_dir, None, jobs["loc1"]["id"]) == 0
     assert marker.read_text(encoding="utf-8") == "ok"
     assert jobs_by_name(tmp_path)["loc1"]["status"] == "done"
+
+
+def test_503_cooldown_bypasses_broken_l4_tier_and_exposes_state(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    vault = tmp_path / "vault"
+    (vault / "知识库/_数据").mkdir(parents=True)
+    calls = []
+
+    def allocate(command):
+        args = shlex.split(command)
+        acc = args[args.index("--account") + 1]
+        gpu = args[args.index("--gpu") + 1]
+        calls.append((acc, gpu))
+        if gpu == "L4":
+            return subprocess.CompletedProcess(args, 1, "", "HTTP 503 Service Unavailable for L4")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setitem(hub, "fetch_pool_state", lambda *_, **__: pool_state(0))
+    monkeypatch.setitem(hub, "_pool_command", allocate)
+    assert submit(tmp_path, "j1", "--gpus", "L4,T4") == 0
+    assert submit(tmp_path, "j2", "--gpus", "L4,T4") == 0
+    state = hub["dispatch_tick"](hub_dir, vault=vault, spawn_workers=False)
+    jobs = jobs_by_name(tmp_path)
+    assert jobs["j1"]["status"] == "running" and jobs["j1"]["allocated_gpu"] == "T4"
+    assert jobs["j2"]["status"] == "running" and jobs["j2"]["allocated_gpu"] == "T4"
+    # L4 failed 503 once per account on j1, then j2 skipped L4 completely without hitting it again!
+    assert calls.count(("xujj0406", "L4")) == 1 and calls.count(("katiiii2027", "L4")) == 1
+    assert len(state["cooldowns"]) == 2
+    saved = json.loads((vault / "知识库/_数据/colab_hub_state.json").read_text(encoding="utf-8"))
+    assert any(c["gpu"] == "L4" and c["reason"] == "503" for c in saved["cooldowns"])
+
+
+def test_reconcile_auto_reattaches_live_remote_session_and_attach_cli(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    out_dir = tmp_path / "attached_out"
+    spawned = []
+    monkeypatch.setitem(hub, "fetch_pool_state", lambda *_, **__: pool_state(1))
+    monkeypatch.setitem(hub, "_pid_alive", lambda pid: False)
+    monkeypatch.setitem(hub, "probe_session_alive", lambda sess, rdir="": True)
+    monkeypatch.setitem(hub, "_spawn", lambda hd, v, *a: spawned.append(a) or SimpleNamespace(pid=99999))
+
+    assert hub["main"]([
+        "--hub-dir", str(hub_dir), "attach",
+        "--session", "colab_plan_demo", "--account", "xujj0406", "--gpu", "T4",
+        "--out-dir", str(out_dir), "--project", "demo_proj", "--name", "demo_plan", "--no-spawn",
+    ]) == 0
+    with hub["_db"](hub_dir) as db:
+        db.execute("UPDATE jobs SET runner_pid=12345 WHERE session='colab_plan_demo'")
+    hub["dispatch_tick"](hub_dir, spawn_workers=True)
+    jobs = jobs_by_name(tmp_path)
+    assert jobs["demo_plan"]["status"] == "running"
+    assert jobs["demo_plan"]["runner_pid"] == 99999
+    assert any("--reattach" in call for call in spawned)
+
+
+def test_colab_runner_signal_detach_preserves_vm_and_reattach_fetches_output(tmp_path):
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+
+    assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
+    bash = _bash_command()
+    if not bash:
+        pytest.skip("Bash with Python and coreutils is required")
+
+    def shell_path(path):
+        if len(bash) == 1:
+            return path.as_posix()
+        return subprocess.check_output(
+            [bash[0], "--exec", "wslpath", "-a", path.as_posix()], text=True, timeout=10
+        ).strip()
+
+    shim = _mock_pool(tmp_path)
+    _write(tmp_path / "slow.py", """
+        import argparse, time
+        from pathlib import Path
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--out-dir', type=Path, required=True)
+        args = parser.parse_args()
+        flag = Path(__file__).resolve().parent / 'proceed.flag'
+        for _ in range(150):
+            if flag.is_file():
+                break
+            time.sleep(0.1)
+        (args.out_dir / 'final.pth').write_bytes(b'survived-restart')
+    """)
+    python = Path(sys.executable).as_posix() if len(bash) == 1 else "python3"
+    pid_path = tmp_path / "remote_content/survive_vm/worker.pid"
+    wrapper = (
+        'export PATH="/usr/bin:/bin:$PATH" COLAB_POOL="$1" MOCK_POOL="$2" PYTHON_BIN="$3" '
+        'MSYS2_ARG_CONV_EXCL="/content/"; '
+        'runner="$4"; repo="$5"; out="$6"; pidfile="$7"; '
+        'bash "$runner" --repo-root "$repo" --script slow.py --pack slow.py '
+        '--out-dir "$out" --session survive_vm --use-pool --no-smoke --no-notify '
+        '--poll-sec 1 --timeout 20 &\n'
+        'rpid=$!\n'
+        'for _ in $(seq 1 100); do [ -f "$pidfile" ] && break; sleep 0.1; done\n'
+        'kill -TERM "$rpid" 2>/dev/null || true\n'
+        'wait "$rpid" || true\n'
+    )
+    proc = subprocess.run(
+        [*bash, "-c", wrapper, "bash", shell_path(shim), shell_path(shim.with_name("pool.py")),
+         python, shell_path(SCRIPTS / "colab_runner.sh"), shell_path(tmp_path),
+         shell_path(tmp_path / "out"), shell_path(pid_path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+    )
+    assert pid_path.is_file(), proc.stdout + proc.stderr
+    assert not (tmp_path / "remote_content/survive_vm/run.rc").is_file()
+    events = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
+    assert "stop" not in events, f"SIGTERM must not stop live remote VM: {events} {proc.stderr}"
+
+    # Unblock the surviving worker, then reattach and verify outputs + clean stop.
+    (tmp_path / "remote_content/survive_vm/proceed.flag").write_text("go", encoding="utf-8")
+    re = _run_colab(bash, tmp_path, shim, "slow.py", "--session", "survive_vm", "--reattach", "--no-smoke")
+    assert re.returncode == 0, re.stdout + re.stderr
+    assert (tmp_path / "out/final.pth").read_bytes() == b"survived-restart"
+    events_after = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
+    assert "stop" in events_after

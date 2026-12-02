@@ -17,7 +17,7 @@ REPO_ROOT=$PWD SCRIPT_REL="" SCRIPT_ARGS="" PACK_SPEC="" DATA_FILES="" PIP_PACKA
 GPU=L4 SNIPE_GPUS="" SNIPE_WAIT=0 SNIPE_INTERVAL=45 STRICT_GPU=0
 DO_SMOKE=1 SMOKE_ARGS=--smoke EXPECT_CKPT=0 EXPECT_JSON=0 TIMEOUT=14400 POLL_SEC=45
 SESSION="colab_run_$(date +%H%M%S)_$$" TARGET_ACCOUNT="" USE_POOL=auto NOTIFY_LABEL="" NO_NOTIFY=0
-KEEP_SESSION=0 REMOTE_DIR="" ADOPT_SESSION=0
+KEEP_SESSION=0 REMOTE_DIR="" ADOPT_SESSION=0 REATTACH=0 STOP_ON_SIGNAL=0
 
 usage() {
   cat <<'USAGE'
@@ -28,6 +28,7 @@ Usage: colab_runner.sh --script <relative.py> --out-dir <dir> [options]
   --smoke | --no-smoke   --smoke-args "<args>" --expect-ckpt --expect-json
   --timeout <sec> --poll-sec <sec> --session <name>
   --keep-session --remote-dir <absolute /content path> --adopt-session
+  --reattach --stop-on-signal
   --account <alias> --use-pool | --no-pool   --notify-label <label> --no-notify
 USAGE
 }
@@ -47,6 +48,8 @@ while (( $# )); do
     --no-notify) NO_NOTIFY=1 ;;
     --keep-session) KEEP_SESSION=1 ;;
     --adopt-session) ADOPT_SESSION=1 ;;
+    --reattach) REATTACH=1 ;;
+    --stop-on-signal) STOP_ON_SIGNAL=1 ;;
     *)
       (( $# >= 2 )) || fail "missing value for $1"
       case "$1" in
@@ -75,7 +78,11 @@ while (( $# )); do
   shift
 done
 
-[[ -n "$SCRIPT_REL" && -n "$OUT_DIR" ]] || { usage >&2; exit 2; }
+if [[ "$REATTACH" == 1 ]]; then
+  [[ -n "$OUT_DIR" ]] || { usage >&2; exit 2; }
+else
+  [[ -n "$SCRIPT_REL" && -n "$OUT_DIR" ]] || { usage >&2; exit 2; }
+fi
 [[ "$SESSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "invalid session name: $SESSION"
 if [[ -n "$REMOTE_DIR" ]]; then
   [[ "$REMOTE_DIR" =~ ^/content/[-A-Za-z0-9_.]+(/[-A-Za-z0-9_.]+)*$ &&
@@ -99,7 +106,7 @@ STAGE="$TMP_WORK/stage"
 TAR_PATH="$TMP_WORK/bundle.tar.gz"
 PACK_SPEC="${PACK_SPEC:-$SCRIPT_REL}"
 REMOTE="${REMOTE_DIR:-/content/$SESSION}"
-SESSION_ALLOCATED=0 SESSION_STOPPED=0 RESULTS_FETCHED=0 SALVAGE_DONE=0
+SESSION_ALLOCATED=0 SESSION_STOPPED=0 RESULTS_FETCHED=0 SALVAGE_DONE=0 DETACHED_BY_SIGNAL=0
 
 run_session_cmd() {
   local action=$1 rc retries=3
@@ -191,6 +198,11 @@ PY
 cleanup() {
   local rc=$? status=fail
   trap - EXIT
+  if [[ "$DETACHED_BY_SIGNAL" == 1 && "$STOP_ON_SIGNAL" == 0 ]]; then
+    printf '[colab_runner] Detached by local signal (%d); leaving remote session %s running for --reattach\n' "$rc" "$SESSION" >&2
+    rm -rf -- "$TMP_WORK"
+    exit "$rc"
+  fi
   if [[ "$SESSION_ALLOCATED" == 1 && "$RESULTS_FETCHED" == 0 ]]; then
     salvage_before_stop || printf '[colab_runner] Artifact recovery failed for %s\n' "$SESSION" >&2
   fi
@@ -214,10 +226,16 @@ cleanup() {
   rm -rf -- "$TMP_WORK"
   exit "$rc"
 }
+on_signal() {
+  DETACHED_BY_SIGNAL=1
+  exit "$1"
+}
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
+if [[ "$REATTACH" == 0 ]]; then
 mkdir -- "$STAGE"
 "$PYTHON_BIN" -E -s -X utf8 -B - "$SCRIPT_DIR/torch_guard.py" "$REPO_ROOT" "$STAGE" "$PACK_SPEC" "$DATA_FILES" "$SCRIPT_REL" <<'PY'
 from pathlib import Path
@@ -298,14 +316,14 @@ PY
 alloc_gpu_tier() {
   local tier=$1 rc pool_json accounts acct
   if [[ "$USE_POOL" == 0 ]]; then
-    run_session_cmd new --gpu "$tier" </dev/null
+    run_session_with_timeout 60 new --gpu "$tier"
     return
   fi
   if [[ -n "$TARGET_ACCOUNT" ]]; then
-    run_session_cmd new --if-missing --account "$TARGET_ACCOUNT" --allow-other-account -- --gpu "$tier" </dev/null
+    run_session_with_timeout 60 new --if-missing --account "$TARGET_ACCOUNT" --allow-other-account -- --gpu "$tier"
     return
   fi
-  if run_session_cmd new --if-missing -- --gpu "$tier" </dev/null; then return 0; else rc=$?; fi
+  if run_session_with_timeout 60 new --if-missing -- --gpu "$tier"; then return 0; else rc=$?; fi
   if [[ "$rc" != 69 ]]; then return "$rc"; fi
   if command -v "$COLAB_ACCOUNT_CLI" >/dev/null 2>&1; then
     timeout 30 "$COLAB_ACCOUNT_CLI" list --usage </dev/null >/dev/null || true
@@ -314,7 +332,7 @@ alloc_gpu_tier() {
   accounts=$(select_overflow_accounts "$pool_json") || return 69
   while IFS= read -r acct; do
     [[ -n "$acct" ]] || continue
-    if run_session_cmd new --if-missing --account "$acct" --allow-other-account -- --gpu "$tier" </dev/null; then
+    if run_session_with_timeout 60 new --if-missing --account "$acct" --allow-other-account -- --gpu "$tier"; then
       return 0
     fi
   done <<< "$accounts"
@@ -533,6 +551,12 @@ PY
 fi
 run_session_with_timeout 180 upload "$TAR_PATH" "${REMOTE}_bundle.tar.gz"
 run_session_with_timeout 120 exec --timeout 90 -f "$TMP_WORK/start.py"
+else
+  if [[ "$USE_POOL" == 1 ]]; then command -v "$COLAB_POOL" >/dev/null || fail "colab-pool not found"
+  else command -v "$COLAB" >/dev/null || fail "colab not found"; fi
+  SESSION_ALLOCATED=1
+  printf '[colab_runner] Reattaching to %s (%s)\n' "$SESSION" "$REMOTE"
+fi
 
 offset=0 last_sync="" poll_failures=0 started=$SECONDS
 while true; do

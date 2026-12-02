@@ -424,6 +424,75 @@ const obsUrl = rel => {
   if (D.vault_name) return "obsidian://open?vault=" + encodeURIComponent(D.vault_name) + "&file=" + encodeURIComponent(clean);
   return encodeURI(clean);
 };
+const openTarget = (href, newTab) => {
+  if (!href) return false;
+  let pWin = null;
+  try { pWin = (window.parent && window.parent !== window) ? window.parent : null; } catch (e) { pWin = null; }
+  const pApp = pWin && pWin.app;
+  const openLocal = local => {
+    if (!pWin || typeof pWin.require !== "function") return false;
+    const norm = /^[A-Za-z]:\//.test(local) ? local.replace(/\//g, "\\") : local;
+    const elec = pWin.require("electron");
+    if (elec && elec.shell && typeof elec.shell.openPath === "function") {
+      elec.shell.openPath(norm);
+      return true;
+    }
+    return false;
+  };
+  if (/^obsidian:\/\/open\?/i.test(href) && pApp && pApp.workspace) {
+    try {
+      const qs = new URLSearchParams(href.split("?")[1] || "");
+      const rel = (qs.get("file") || "").split("#")[0].replace(/\\/g, "/").replace(/^\/+/, "");
+      if (rel) {
+        const af = pApp.vault && (pApp.vault.getAbstractFileByPath(rel) || pApp.vault.getAbstractFileByPath(rel + ".md"));
+        if (af && Array.isArray(af.children)) {
+          const fe = pApp.internalPlugins && pApp.internalPlugins.getEnabledPluginById && pApp.internalPlugins.getEnabledPluginById("file-explorer");
+          if (fe && fe.instance && typeof fe.instance.revealInFolder === "function") {
+            fe.instance.revealInFolder(af);
+            return true;
+          }
+          if (pApp.vault.adapter && typeof pApp.vault.adapter.getFullPath === "function" && openLocal(pApp.vault.adapter.getFullPath(af.path))) {
+            return true;
+          }
+        }
+        if (af) pApp.workspace.getLeaf(!!newTab).openFile(af);
+        else pApp.workspace.openLinkText(rel, "", !!newTab);
+        return true;
+      }
+    } catch (e) { /* fall through */ }
+  }
+  if (/^file:\/\//i.test(href) && pWin && typeof pWin.require === "function") {
+    try {
+      let local = decodeURIComponent(href.replace(/^file:\/\//i, ""));
+      if (/^\/[A-Za-z]:\//.test(local)) local = local.slice(1);
+      if (openLocal(local)) return true;
+    } catch (e) { /* fall through */ }
+  }
+  if (/^https?:\/\//i.test(href) && pWin) {
+    try {
+      if (typeof pWin.require === "function") {
+        const elec = pWin.require("electron");
+        if (elec && elec.shell && typeof elec.shell.openExternal === "function") {
+          elec.shell.openExternal(href);
+          return true;
+        }
+      }
+      pWin.open(href, "_blank", "noopener");
+      return true;
+    } catch (e) { /* fall through */ }
+  }
+  return false;
+};
+document.addEventListener("click", e => {
+  const a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+  if (!a) return;
+  const href = a.getAttribute("href") || "";
+  if (!href || href === "#" || href.startsWith("#")) return;
+  if (openTarget(href, e.ctrlKey || e.metaKey || e.shiftKey)) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, true);
 const link = (rel, label, cls) => rel ? `<a class="btn ${cls || ""}" href="${esc(obsUrl(rel))}">${esc(label)}</a>` : "";
 const reEsc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const terms = q => String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -768,7 +837,10 @@ $$("#kpis .kpi.click").forEach(el => el.addEventListener("click", () => {
   if (k.tab) {
     switchTab(k.tab);
     if (k.target) { const t = document.getElementById(k.target); if (t) t.scrollIntoView({behavior: "smooth", block: "start"}); }
-  } else if (k.href) window.location.href = obsUrl(k.href);
+  } else if (k.href) {
+    const u = obsUrl(k.href);
+    if (!openTarget(u, false)) window.location.href = u;
+  }
 }));
 
 /* tabs */
@@ -932,7 +1004,7 @@ if (!accounts.length && C.total_cu == null) {
         <div class="num mono">${a.rate != null ? fmt(a.rate, 2) + "/h" : "—"}</div>
         <div class="num mono">${esc(a.hours || "—")}</div>
       </div>`;
-    }).join("")}`;
+    }).join("")}${(C.cooldowns && C.cooldowns.length) ? `<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="faint" style="font-size:11.5px">档位熔断冷却：</span>${C.cooldowns.map(cd => badge(`${cd.account}/${cd.gpu} 剩 ${Math.max(1, Math.ceil((num(cd.remaining_sec) || 0) / 60))}m (${cd.reason || "503"})`, "warn")).join("")}</div>` : ""}`;
 }
 
 /* leases */
