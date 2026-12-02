@@ -21,5 +21,5 @@
     "references/venue-recipes.md",
     "references/fix-cookbook.md"
   ],
-  "then": "Lead model edits LaTeX layout directly (do not delegate .tex edits to workers): guard pure layout passes with layout_audit.py --snapshot-prose / --verify-prose, pass layout_audit.py, and visually inspect the rendered PDF/PNG pages."
+  "then": "Lead model edits LaTeX layout directly in one batched pass (do not delegate .tex edits to workers or loop box-by-box): snapshot prose via python skills/latex-typeset/scripts/layout_audit.py MAIN_TEX --snapshot-prose SNAP.json, collect all .tex:line overflows from log/PDF at once, apply all layout fixes in one batch, verify prose, and delegate intermediate PNG checks to a subagent if context >=150k."
 }

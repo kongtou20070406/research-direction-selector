@@ -749,6 +749,41 @@ def check_floats(paper, cfg, srcs, labels, rep):
             rep.errors.append(f"float  {kind} {num} sits on p{page}, after the Conclusion (p{concl_page})")
 
 
+_LOG_TEX_FILE_RE = re.compile(r"\((?:\./|\.\\)?([A-Za-z0-9_./\\-]+\.(?:tex|bbl|sty|cls))\b")
+_LOG_OVERFULL_HBOX_RE = re.compile(
+    r"Overfull \\hbox \(([0-9.]+)pt too wide\)(?:.*?(?:lines (\d+)--(\d+)|at line (\d+)))?"
+)
+
+
+def _parse_overfull_hboxes(log_text: str, main_tex: str) -> list[tuple[float, str, str]]:
+    """Return [(pts, tex_basename, line_tag)] by tracking TeX's paren file stack."""
+    out: list[tuple[float, str, str]] = []
+    stack: list[str] = []
+    fallback = Path(main_tex).name
+    for line in log_text.splitlines():
+        pos = 0
+        while pos < len(line):
+            ch = line[pos]
+            if ch == "(":
+                m_f = _LOG_TEX_FILE_RE.match(line, pos)
+                stack.append(Path(m_f.group(1)).name if m_f else "<group>")
+            elif ch == ")" and stack:
+                stack.pop()
+            pos += 1
+        m = _LOG_OVERFULL_HBOX_RE.search(line)
+        if m:
+            pts = float(m.group(1))
+            cur_file = next((f for f in reversed(stack) if f != "<group>"), fallback)
+            if m.group(2) and m.group(3):
+                loc = f"L{m.group(2)}" if m.group(2) == m.group(3) else f"L{m.group(2)}-{m.group(3)}"
+            elif m.group(4):
+                loc = f"L{m.group(4)}"
+            else:
+                loc = ""
+            out.append((pts, cur_file, loc))
+    return out
+
+
 def check_layout(paper: Path, cfg: dict, labels: dict, rep: Report, *, render_pages: bool = False):
     """Check overfull hbox, venue page limit, margins, sparse final page, and optional PNG page previews."""
     venue = str(cfg.get("venue", "arxiv")).lower()
@@ -758,11 +793,11 @@ def check_layout(paper: Path, cfg: dict, labels: dict, rep: Report, *, render_pa
     log_path = paper / f"{stem}.log"
     if log_path.is_file():
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
-        for m in re.finditer(r"Overfull \\hbox \(([0-9.]+)pt too wide\)", log_text):
-            pts = float(m.group(1))
+        for pts, tex_name, loc in _parse_overfull_hboxes(log_text, cfg["main_tex"]):
             if pts < overfull_pt:
                 continue
-            msg = f"layout  {log_path.name}: Overfull \\hbox ({pts:.1f}pt too wide)"
+            where = f"{tex_name}:{loc}" if loc else tex_name
+            msg = f"layout  {where} ({log_path.name}): Overfull \\hbox ({pts:.1f}pt too wide)"
             if venue != "arxiv" and pts >= 12.0:
                 rep.errors.append(msg)
             else:
@@ -842,6 +877,32 @@ _ARCHIVE_SECRET_RE = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
 )
 _ARCHIVE_PATH_RE = re.compile(r"(?i)\b[a-z]:[\\/]+[^\s\"'<>|{}]+|(?<![\w/>])/(?:home|root|workspace|scratch)/[^\s\"'<>|{}]+")
+
+
+_FLOAT_SPEC_H_RE = re.compile(r"(\\begin\{(?:figure|table)\*?\})\s*\[(?:!?\s*H|H\s*!)\]")
+
+
+def fix_tex_mechanics(srcs, rep, apply):
+    """Programmatically heal hidden Unicode chars and [H]/[!H] float specifiers (--fix, 0 LLM tokens)."""
+    for s in srcs:
+        edits = []
+        for m in _INVISIBLE_CHAR_RE.finditer(s.text):
+            if m.start() == 0 and m.group(0) == "\ufeff":
+                continue
+            code = f"U+{ord(m.group(0)):04X}"
+            rep.fixes.append(f"invisible-char  {s.path.name}:{line_of(s.text, m.start())}  strip {code}")
+            if apply:
+                edits.append((m.start(), m.end(), "", "invisible-char"))
+        no_comments = re.sub(r"(?<!\\)%[^\n]*", lambda mc: " " * len(mc.group(0)), s.text)
+        for m in _FLOAT_SPEC_H_RE.finditer(no_comments):
+            orig = s.text[m.start():m.end()]
+            new = f"{m.group(1)}[tp]"
+            rep.fixes.append(f"float-spec  {s.path.name}:{line_of(s.text, m.start())}  '{orig}' -> '{new}'")
+            if apply:
+                edits.append((m.start(), m.end(), new, "float-spec"))
+        if apply and edits:
+            for start, end, new, kind in sorted(edits, key=lambda e: e[0], reverse=True):
+                rep.replace(s, start, end, new, kind)
 
 
 def check_submission_hygiene(srcs, cfg, rep):
@@ -948,6 +1009,7 @@ def check_submission_archive(archive_path: Path) -> dict:
 
 def run_checks(paper, cfg, srcs, rep, apply_fix, *, allow_sorry: bool = True):
     labels = read_aux(paper, cfg)
+    fix_tex_mechanics(srcs, rep, apply_fix)
     fix_terms(srcs, cfg, rep, apply_fix)
     fix_acronyms(srcs, cfg, rep, apply_fix)
     fix_xref(srcs, labels, rep, apply_fix)
@@ -1030,12 +1092,94 @@ def save_autofixes(paper, changed, edits):
     return receipt.relative_to(paper).as_posix(), records
 
 
+def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
+    """Single-command milestone pipeline: auto-fix + bilingual compile + clarity + formal checks."""
+    import os
+
+    resolved = target.resolve()
+    if (resolved / "paper_gate.json").is_file():
+        latex_dir = resolved
+        draft_root = resolved.parent if resolved.name == "latex" else resolved
+    elif (resolved / "latex" / "paper_gate.json").is_file():
+        latex_dir = resolved / "latex"
+        draft_root = resolved
+    else:
+        print(f"MILESTONE ERROR: no paper_gate.json found in {resolved} or {resolved / 'latex'}", file=sys.stderr)
+        return 2
+
+    scripts_dir = Path(__file__).resolve().parent
+    self_py = scripts_dir / "paper_gate.py"
+    clarity_py = scripts_dir / "check_sentence_clarity.py"
+    formal_py = scripts_dir / "verify_manuscript_formal.py"
+    py_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B"]
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+
+    cfgs = sorted(latex_dir.glob("paper_gate*.json"), key=lambda p: (p.name != "paper_gate.json", p.name))
+    step_results: list[tuple[str, int, str]] = []
+
+    # 1. Run paper_gate (--fix if enabled, plus --compile unless --no-compile) across all configs first
+    for cfg_p in cfgs:
+        cmd = [*py_cmd, str(self_py), str(latex_dir), "--config", str(cfg_p)]
+        if a.fix:
+            cmd.append("--fix")
+        if not a.no_compile:
+            cmd.append("--compile")
+        elif a.layout_check:
+            cmd.append("--layout-check")
+        if a.no_sorry:
+            cmd.append("--no-sorry")
+        if a.render_pages:
+            cmd.append("--render-pages")
+        if a.verify_bib:
+            cmd.append("--verify-bib")
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        step_results.append((f"paper_gate({cfg_p.name})", proc.returncode, (proc.stdout + proc.stderr).strip()))
+
+    # 2. Run sentence clarity & formal checks on post-fix files
+    bilingual = (
+        ((latex_dir / "sections_en").is_dir() and (latex_dir / "sections_zh").is_dir())
+        or ((draft_root / "sections_en").is_dir() and (draft_root / "sections_zh").is_dir())
+    )
+    if clarity_py.is_file():
+        if bilingual:
+            c_cmd = [*py_cmd, str(clarity_py), "--draft-dir", str(draft_root), "--submission-mode", "--strict-deai"]
+        else:
+            primary_cfg = json.loads(cfgs[0].read_text(encoding="utf-8"))
+            sec_files = [str(s.path) for s in load_sources(latex_dir, primary_cfg) if s.scope != "back"]
+            c_cmd = [*py_cmd, str(clarity_py), *sec_files, "--submission-mode", "--strict-deai"] if sec_files else []
+        if c_cmd:
+            proc = subprocess.run(c_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+            step_results.append(("sentence_clarity", proc.returncode, (proc.stdout + proc.stderr).strip()))
+
+    if bilingual and formal_py.is_file():
+        f_cmd = [*py_cmd, str(formal_py), "--draft-dir", str(draft_root)]
+        if a.no_sorry:
+            f_cmd += ["--require-headline-bindings", "--require-body-bindings"]
+        proc = subprocess.run(f_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        step_results.append(("formal_verifier", proc.returncode, (proc.stdout + proc.stderr).strip()))
+
+    failed = [name for name, rc, _ in step_results if rc != 0]
+    header = "MILESTONE PASS" if not failed else f"MILESTONE FAILED ({', '.join(failed)})"
+    print(f"# {header}  target={draft_root.name}")
+    for name, rc, output in step_results:
+        tag = "OK" if rc == 0 else f"FAIL(exit={rc})"
+        first_line = output.splitlines()[0] if output else "(no output)"
+        print(f"[{tag}] {name}: {first_line}")
+        if rc != 0:
+            for ln in output.splitlines()[1:40]:
+                print(f"  {ln}")
+    return 1 if failed else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paper_dir", type=Path, nargs="?", default=None)
     ap.add_argument("--config", type=Path, default=None)
-    ap.add_argument("--fix", action="store_true", help="apply the safe auto-fixes (terms, acronyms, xref)")
+    ap.add_argument("--fix", action="store_true", help="apply the safe auto-fixes (mechanics, terms, acronyms, xref)")
     ap.add_argument("--compile", action="store_true", help="compile after fixing, then run float/ref checks on the fresh PDF")
+    ap.add_argument("--milestone", action="store_true",
+                    help="run full milestone check in one call (paper_gate EN/ZH + clarity + formal)")
+    ap.add_argument("--no-compile", action="store_true", help="skip LaTeX compilation inside --milestone (dry-run/CI)")
     ap.add_argument("--no-sorry", action="store_true",
                     help="treat every '%% gate-sorry' marker as an error (use for the submission build)")
     ap.add_argument("--layout-check", action="store_true",
@@ -1056,6 +1200,8 @@ def main() -> int:
             return 0 if res["ok"] else 1
     if a.paper_dir is None:
         ap.error("paper_dir is required unless --check-bundle is used standalone")
+    if a.milestone:
+        return run_milestone_gate(a.paper_dir, a)
     paper = a.paper_dir.resolve()
     cfg = json.loads((a.config or paper / "paper_gate.json").read_text(encoding="utf-8"))
     srcs = load_sources(paper, cfg)

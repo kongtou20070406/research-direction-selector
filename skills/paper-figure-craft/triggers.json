@@ -10,5 +10,5 @@
     "SKILL.md",
     "references/taste-rubric-and-benchmarks.md"
   ],
-  "then": "由主模型直接设计构图、配色并编写绘图代码，运行 audit_figure_taste.py 校验并检查最终导出的 PNG（不派给工程 Worker 代写）。"
+  "then": "由主模型直接按最终印刷栏宽一次算准坐标与字号并编写绘图代码（不派给工程 Worker 代写）；先跑 python skills/paper-figure-craft/scripts/audit_figure_taste.py <PNG> --source <源码> 排除重叠、越界与伪数学符号后，再做单次终版 PNG 目检（主会话 >=150k 时中间轮看图交轻量内置子代理回传文字坐标）。"
 }

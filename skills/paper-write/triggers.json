@@ -15,5 +15,5 @@
     "references/top-venue-writing-rules.md",
     "references/exemplars/index.md"
   ],
-  "then": "写作前按 exemplars/index.md 查阅对应范例；中英文正文由主模型撰写（核心算式能少则少，不加口号式小标题），修改后运行 paper_gate.py --fix --compile --layout-check --render-pages 检查编译与版面。"
+  "then": "写作前按 exemplars/index.md 查阅对应范例，先锁好事实数值、表列宽度与长公式断点，一次性成批写完计划章节（同步更新 sections_en/、sections_zh/ 与 paper_gate.json 术语）；整轮收口时运行一次 python skills/paper-write/scripts/paper_gate.py <论文目录> --milestone --fix（不在每改一节后反复编译或渲染页面）。"
 }

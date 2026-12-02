@@ -169,6 +169,12 @@ def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: 
             for _, entry in hits]
 
 
+_DECISION_PATH_NOISE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])/[A-Za-z]:/[^\s\"”'）)|]+|\b[A-Za-z]:[\\/][^\s\"”'）)|]+)"
+)
+_DECISION_SUPERSEDED_RE = re.compile(r"\[(?:已取代|已废止|superseded)\]", re.I)
+
+
 def _dated_decisions(text: str):
     date_col, decision_col = 0, 1
     for line in text.splitlines():
@@ -186,11 +192,15 @@ def _dated_decisions(text: str):
         date, decision = cells[date_col], cells[decision_col]
         if not re.match(r"\d{4}-\d{2}-\d{2}\b", date) or not decision:
             continue
+        if _DECISION_SUPERSEDED_RE.search(line):
+            continue
         try:
             dt.date.fromisoformat(date[:10])
         except ValueError:
             continue
-        yield date, decision.replace(r"\|", "|"), " ".join(cell for i, cell in enumerate(cells) if i != date_col)
+        raw_search = " ".join(cell for i, cell in enumerate(cells) if i != date_col)
+        clean_search = _DECISION_PATH_NOISE_RE.sub(" ", raw_search)
+        yield date, decision.replace(r"\|", "|"), clean_search
 
 
 def _clip_decision(text: str, limit: int = 160) -> str:

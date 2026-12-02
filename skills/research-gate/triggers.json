@@ -113,5 +113,5 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "参考实现放在 reference/（简明原生 PyTorch），按设备算子性能优化由主模型在 engine/ 实现并经独立审查与前反向数值等价测试（复杂新模块可让工程 Worker 在 scratch/ 独立双写对拍）；对照基线、消融变体、数据/训练管线（engine/、scripts/）及通用工具与单测默认派工程 Worker（一轮可完走 scripts/dispatch_gpt.py，多轮联调走 codexhost delegate 并过 accept_worker_deliverable.py 门禁）；论文正文、绘图代码与 LaTeX 排版由主模型亲写；修改工作流前查阅 references/workflow-evolution-rules.md。"
+  "then": "参考实现放在 reference/（简明原生 PyTorch），按设备算子性能优化由主模型在 engine/ 实现并经独立审查与前反向数值等价测试（复杂新模块可让工程 Worker 在 scratch/ 独立双写对拍）；对照基线、消融变体、数据/训练管线（engine/、scripts/）及通用工具与单测默认派工程 Worker（一轮可完走 scripts/dispatch_gpt.py，多轮联调走 codexhost delegate 并过 accept_worker_deliverable.py 门禁，上卡开跑前在 apply_edits(verify=...) 内用真实启动参数与 1 步合成张量跑通前反向冒烟，不在大上下文主会话反复排错）；论文正文、绘图代码与 LaTeX 排版由主模型亲写；修改工作流前查阅 references/workflow-evolution-rules.md。"
 }
