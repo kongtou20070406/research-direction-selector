@@ -261,7 +261,9 @@ def vault_prefix(out: Path) -> str:
     return vault_info(out)[0]
 
 
-def build(data: Path, out: Path, today: str | None = None, *, html_only: bool = False) -> dict:
+def build(data: Path, out: Path, today: str | None = None, *, html_only: bool | None = None) -> dict:
+    if html_only is None:
+        html_only = _load_profile().profile_str("dashboard_format", "").lower() == "html"
     if not data.is_dir():
         return {"pages": 0, "changed": 0, "removed": 0, "problems": [f"data directory not found: {data}"]}
     try:

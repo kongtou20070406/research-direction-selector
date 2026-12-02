@@ -13,10 +13,10 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("share", ROOT / "skills/research-gate/scripts/share.py")
+spec = importlib.util.spec_from_file_location("share", ROOT / "extras/collab/share.py")
 share = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(share)
-publish_spec = importlib.util.spec_from_file_location("publish_shared", ROOT / "skills/research-gate/scripts/publish_shared.py")
+publish_spec = importlib.util.spec_from_file_location("publish_shared", ROOT / "extras/collab/publish_shared.py")
 publisher = importlib.util.module_from_spec(publish_spec)
 publish_spec.loader.exec_module(publisher)
 

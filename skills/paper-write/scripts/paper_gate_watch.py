@@ -17,6 +17,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -229,6 +230,28 @@ class Watcher:
         return results
 
 
+def watchexec_command(papers: list[Path], *, quiet: float, fix: bool, vault: Path | None = None) -> list[str] | None:
+    """Build an event-driven watchexec command when watchexec is installed (replaces polling)."""
+    exe = shutil.which("watchexec")
+    if not exe or not papers:
+        return None
+    py = sys.executable.replace("pythonw.exe", "python.exe")
+    cmd = [
+        exe, "--postpone", "--debounce", f"{max(1, int(quiet))}s",
+        "-e", "tex,bib,sty,cls,json,png,svg,jpg",
+    ]
+    for p in papers:
+        cmd.extend(["-w", str(p)])
+    inner = [py, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()), "--once"]
+    if fix:
+        inner.append("--fix")
+    if vault is not None:
+        inner.extend(["--vault", str(vault)])
+    else:
+        inner.extend(str(p) for p in papers)
+    return [*cmd, "--", *inner]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("papers", type=Path, nargs="*")
@@ -238,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval", type=float, default=5)
     ap.add_argument("--fix", action="store_true")
     ap.add_argument("--once", action="store_true", help="run the gate on every paper once and exit")
+    ap.add_argument("--poll", action="store_true", help="force built-in polling loop even when watchexec is installed")
     a = ap.parse_args(argv)
     papers = discover_papers(a.vault, a.papers)
     if a.list:
@@ -252,7 +276,16 @@ def main(argv: list[str] | None = None) -> int:
             ok, head = run_gate(p, a.fix)
             print(p.name, ok, head)
             all_ok &= ok
+        if a.vault is not None and CENTER.is_file():
+            py = sys.executable.replace("pythonw.exe", "python.exe")
+            subprocess.run([py, "-E", "-s", "-X", "utf8", "-B", str(CENTER), "--vault", str(a.vault)],
+                           capture_output=True, text=True, check=False,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return 0 if all_ok else 1
+    if not a.poll:
+        we_cmd = watchexec_command(papers, quiet=a.quiet, fix=a.fix, vault=a.vault)
+        if we_cmd is not None:
+            return subprocess.run(we_cmd, check=False).returncode
     try:
         fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:

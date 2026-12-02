@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-_RDS_SCRIPTS = str(Path(__file__).resolve().parents[3] / "scripts")
+_RDS_SCRIPTS = str(Path(__file__).resolve().parents[2] / "scripts")
 if _RDS_SCRIPTS not in sys.path:
     sys.path.insert(0, _RDS_SCRIPTS)
 import rds_profile  # noqa: E402

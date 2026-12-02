@@ -6,9 +6,9 @@ This charter captures the design philosophy behind **Research Direction Selector
 
 ## 1. Workflow Design Charter (One-Person Fleet)
 
-1. **One-Person Research Fleet:** One researcher directs a Lead model (planning, synthesis, prose, visual design, `reference/`, per-device operator optimization, and the `eval/` entry points plus hands-on probes of raw failure samples), parallel engineering workers (closed pipeline/baseline/plumbing tasks, taken only after evaluation semantics and test SHAs are locked), parallel independent reviewers (closed proofs and counterexamples at any time, literature, operator fault-finding, and open-context full-repo red-team passes at project start and before numbers enter a main table or freeze—decoupled from routine card closure), and deterministic 0-token verification scripts. For key positioning decisions and major-draft consultations, the Lead may bring in a cross-family model (e.g., Claude Opus) through `/swarm`.
-2. **Zero-Command Conversation:** The researcher focuses on four irreplaceable tasks: setting the north star, contributing scientific intuition, owning final aesthetic taste, and making key tradeoffs. Scripts, flags, and verification details stay behind the scenes.
-3. **Explore Freely, Verify Strictly:** Exploration and bug fixes run without cards or gates. Only numbers that will be cited in the ledger or a paper need a falsifiable hypothesis, baseline, and kill threshold sealed before launch; during drafting, track pending numbers with `% gate-sorry` / `TBD` and clear them at `--no-sorry` freeze. Accept deliverables only via real runs, compilers, SHA-256 digests, numerical parity, and counterexamples.
+1. **One-Person Research Fleet (50/50 Theory & Verification Split):** Devote roughly 50% of effort to mechanism analysis, formal/deterministic checks (`pytest`, semantic invariants, Proofline, SymPy/Z3/Lean 4, independent read-only audits) and 50% to clean native-PyTorch implementation and controlled runs. One researcher directs a Lead model (planning, synthesis, prose, visual design, `reference/`, per-device operator optimization, and the `eval/` entry points plus hands-on probes of raw failure samples), parallel engineering workers (closed pipeline/baseline/plumbing tasks, taken only after evaluation semantics and test SHAs are locked), parallel independent reviewers (closed proofs and counterexamples at any time, literature, operator fault-finding, and open-context full-repo red-team passes at project start and before numbers enter a main table or freeze—decoupled from routine card closure), and deterministic 0-token verification scripts. For key positioning decisions, visual redesigns, and major-draft consultations, the Lead may bring in a cross-family model (e.g., Claude Opus) through `/swarm`.
+2. **Three Human Decisions Only (Zero-Command Conversation):** Reversible engineering, tests, dependencies, and tool plumbing stay behind the scenes. Only three classes of decisions escalate to the researcher: (a) strategic research direction, (b) goal/hard-constraint/compute-budget boundary changes, and (c) qualitative sign-off on whether a milestone finding holds. Whenever the researcher sends a mid-run message during background work or `/swarm`, reply directly in that turn without blocking or killing live jobs unless redirected.
+3. **Explore Freely, Verify Strictly (Four-Step Formalization):** Exploration, numerical stabilization, and bug fixes run without cards or gates and are reported plainly as engineering adjustments rather than scientific claims. Formal findings follow four steps: (1) lock core question and `<=3` falsifiable external claims with minimal assumptions, (2) run an open-context read-only full-repo audit before locking main-table metrics and baselines, (3) screen mechanisms on 1 deterministic seed against standard baselines (never mixing into main tables), and (4) produce matched 3-seed pure IEEE FP32 main tables once stabilized. Before any local GPU latency calibration or training launch, check `nvidia-smi` idle status via unified local+Colab queueing (`colab_hub.py --gpus LOCAL,...`).
 4. **Three Exploration Modes (`probe` / `paper` / `program`):**
    - `probe` (Idea Probe): zero-config, fast native PyTorch falsification in `reference/`.
    - `paper` (Focused Paper): single-manuscript `.agents/brief.json` + `paper_gate.json`, zero glue scripts.
@@ -31,16 +31,18 @@ This charter captures the design philosophy behind **Research Direction Selector
 ## 3. CLI Reference (For Maintainers & CI)
 
 ```bash
-# 1. Initialize skills or scaffold a new project
-python scripts/bootstrap.py --apply
-python scripts/bootstrap.py --init-project <dir> --name <name> --mode paper --vault <notes_dir>
+# 1. Guided first-time setup or standalone/vault project onboarding
+python scripts/bootstrap.py setup
+python scripts/bootstrap.py --init-project <dir> --name <name> --mode paper [--vault <notes_dir>]
 
-# 2. Proposition tree, prior-art gate, knowledge base & polish check
+# 2. Proposition tree (HTML/MD), prior-art gate, knowledge base, unified GPU hub & nightly sync
 python skills/research-gate/scripts/program.py check  path/to/program.json
-python skills/research-gate/scripts/program_board.py path/to/program.json --out board.md --knowledge <notes_dir>/data
+python skills/research-gate/scripts/program_board.py path/to/program.json --out board.html --knowledge <notes_dir>/知识库/_数据
+python skills/research-gate/scripts/colab_hub.py submit --gpus LOCAL,H100,A100 --script train.py --out-dir runs/exp1
+python skills/research-gate/scripts/nightly_vault.py --vault <notes_dir>
 python skills/research-gate/scripts/prior_art_check.py cards/001_example.md
 python skills/research-gate/scripts/data_shortcut_probe.py --train train.npz --eval eval.npz
-python skills/research-gate/scripts/knowledge.py search <notes_dir>/data/*.jsonl -q "query"
+python skills/research-gate/scripts/knowledge.py search <notes_dir>/知识库/_数据/*.jsonl -q "query"
 python skills/research-gate/scripts/polish_check.py ledger/experiments.jsonl
 
 # 3. Worker dispatch, AST purity check & handoff bundle

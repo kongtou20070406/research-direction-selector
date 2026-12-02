@@ -26,12 +26,16 @@ else:
     import sync_skills
 
 GATE_SCRIPTS = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts"
+EXTRAS_COLLAB = Path(__file__).resolve().parents[1] / "extras/collab"
 TASKS: tuple[str, ...] = ()
 
 
 @cache
 def _gate_module(name: str):
-    spec = importlib.util.spec_from_file_location(f"doctor_{name}", GATE_SCRIPTS / f"{name}.py")
+    path = GATE_SCRIPTS / f"{name}.py"
+    if not path.is_file():
+        path = EXTRAS_COLLAB / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"doctor_{name}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

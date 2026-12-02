@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("contrib_proposal", ROOT / "skills/research-gate/scripts/contrib_proposal.py")
+spec = importlib.util.spec_from_file_location("contrib_proposal", ROOT / "extras/collab/contrib_proposal.py")
 cp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cp)
 

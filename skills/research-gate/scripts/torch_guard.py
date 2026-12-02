@@ -218,6 +218,17 @@ def run_isolated_smoke(script: str | Path, *, repo_root: str | Path | None = Non
                           python_exe=python_exe, timeout=timeout)
 
 
+def check_data_shortcuts(train_npz: str | Path, eval_npz: str | Path, **kwargs) -> dict:
+    """Delegate closed-loop action-state shortcut probing to data_shortcut_probe.py."""
+    import importlib.util
+
+    probe_path = Path(__file__).with_name("data_shortcut_probe.py")
+    spec = importlib.util.spec_from_file_location("tg_shortcut_probe", probe_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.run_probe(Path(train_npz), Path(eval_npz), **kwargs)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-script", required=True)

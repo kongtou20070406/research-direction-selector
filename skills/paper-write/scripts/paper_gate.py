@@ -929,6 +929,26 @@ def check_submission_hygiene(srcs, cfg, rep):
                 )
 
 
+def check_chktex(paper: Path, cfg: dict, rep: Report):
+    """Delegate low-level LaTeX syntax/bracket/spacing checks to TeX Live's chktex when installed."""
+    exe = shutil.which("chktex")
+    main_tex = cfg.get("main_tex")
+    if not exe or not main_tex or not (paper / main_tex).is_file():
+        return
+    # Suppress low-signal stylistic rules; keep high-signal syntax/delimiter/reference checks.
+    cmd = [exe, "-q", "-n1", "-n2", "-n3", "-n8", "-n12", "-n13", "-n18", "-n24", "-n36", "-n44",
+           "-f", "%f:%l:W%n:%m\n", str(main_tex)]
+    try:
+        proc = subprocess.run(cmd, cwd=paper, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    hits = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    for hit in hits[:15]:
+        rep.warnings.append(f"chktex  {hit}")
+    if len(hits) > 15:
+        rep.infos.append(f"chktex  {len(hits) - 15} additional warnings omitted")
+
+
 def check_bibliography(paper: Path, cfg: dict, srcs: list[Src], rep: Report):
     """Resolve cited BibTeX entries against arXiv, Crossref, and OpenAlex via verify_bib.py."""
     import verify_bib
@@ -1130,7 +1150,10 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
             cmd.append("--no-sorry")
         if a.render_pages:
             cmd.append("--render-pages")
-        if a.verify_bib:
+        if a.no_chktex:
+            cmd.append("--no-chktex")
+        auto_bib = (not a.no_compile) and (not a.no_verify_bib) and any(latex_dir.rglob("*.bib"))
+        if a.verify_bib or auto_bib:
             cmd.append("--verify-bib")
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
         step_results.append((f"paper_gate({cfg_p.name})", proc.returncode, (proc.stdout + proc.stderr).strip()))
@@ -1188,10 +1211,14 @@ def main() -> int:
                     help="render main-text page PNG previews to .gate_cache/layout_preview/ for visual review")
     ap.add_argument("--verify-bib", action="store_true",
                     help="verify cited BibTeX entries against arXiv, Crossref, and OpenAlex")
+    ap.add_argument("--no-verify-bib", action="store_true",
+                    help="skip automatic BibTeX verification during --milestone")
+    ap.add_argument("--no-chktex", action="store_true",
+                    help="skip optional TeX Live chktex syntax warnings during --compile")
     ap.add_argument("--check-bundle", type=Path, default=None,
                     help="scan a submission .zip/.tar.gz archive in memory for leaks, hidden chars, and reviewer injection")
     ap.add_argument("--semantic", action="store_true",
-                    help="also run the embedding layer (paper_gate_semantic.py): restatements, synonym candidates, unsupported abstract/conclusion sentences")
+                    help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.check_bundle is not None:
         res = check_submission_archive(a.check_bundle)
@@ -1233,6 +1260,8 @@ def main() -> int:
             labels = run_checks(paper, cfg, srcs, post, False, allow_sorry=not a.no_sorry)
             check_floats(paper, cfg, srcs, labels, post)
             check_layout(paper, cfg, labels, post, render_pages=a.render_pages)
+            if not a.no_chktex:
+                check_chktex(paper, cfg, post)
             rep.errors = [e for e in rep.errors if e.startswith("compile")] + post.errors
             rep.warnings = post.warnings
             rep.infos = [i for i in rep.infos if not i.startswith(("placeholder", "term-context"))] + post.infos
@@ -1268,10 +1297,8 @@ def main() -> int:
 
     if a.verify_bib:
         check_bibliography(paper, cfg, srcs, rep)
-    if a.semantic:  # warnings only; never changes the exit code
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import paper_gate_semantic
-        paper_gate_semantic.run(load_sources(paper, cfg), cfg, paper, rep, masked, line_of)
+    if a.semantic:
+        rep.infos.append("semantic  retired: use an independent read-only reviewer for semantic manuscript checks")
 
     lines =[f"# paper_gate  {paper.name}  {dt.datetime.now():%Y-%m-%d %H:%M}",
              f"errors {len(rep.errors)} | sorry {len(rep.sorries)} | warnings {len(rep.warnings)} | auto-fixes {len(rep.fixes) if a.fix else 0}"]

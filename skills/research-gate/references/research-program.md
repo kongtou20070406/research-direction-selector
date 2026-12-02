@@ -39,8 +39,8 @@ Every active route carries a falsifier and a GPU budget or deadline, so no line 
 Collaborators and machines align through a small git repository that holds only knowledge worth exchanging, never raw runs:
 
 ```bash
-python scripts/share.py export --program program.json --root . --to <shared-repo>   # regenerate the mirror
-python scripts/share.py check <shared-repo>                                         # hashes, no strays
+python extras/collab/share.py export --program program.json --root . --to <shared-repo>   # regenerate the mirror
+python extras/collab/share.py check <shared-repo>                                         # hashes, no strays
 git -C <shared-repo> add -A && git -C <shared-repo> commit -m "sync <date>" && git -C <shared-repo> push
 ```
 
@@ -65,7 +65,7 @@ The ladder is what makes the north star replaceable. Every rung is a standalone 
 ## Working with others
 
 - **Results written back.** `program.py claim-propose program.json --id C-card043 --statement … --proposition W3 --evidence … --source card/043` adds a `status: proposed` claim for a person to confirm. If the named proposition is not in this program, it uses the focus only when exactly one node is active (and records `proposition_inferred_from: focus`); otherwise it writes nothing and says why. It refuses anything `program.py check` rejects, so every project gets the same rules.
-- **Incoming contributions.** Collaborators add `contrib/<leaf>-<name>/CLAIM.json` in a pull request. `scripts/contrib_proposal.py --shared <repo> --program program.json --out PAGE.md --fetch` finds them in the working tree, branches and pull requests, checks each one, and writes a ready-to-paste claim with `status: proposed` and `source: contrib/<folder>`. It merges nothing. Once a claim with that `source` is in the project, the folder stops being listed.
+- **Incoming contributions.** Collaborators add `contrib/<leaf>-<name>/CLAIM.json` in a pull request. `extras/collab/contrib_proposal.py --shared <repo> --program program.json --out PAGE.md --fetch` finds them in the working tree, branches and pull requests, checks each one, and writes a ready-to-paste claim with `status: proposed` and `source: contrib/<folder>`. It merges nothing. Once a claim with that `source` is in the project, the folder stops being listed.
 - **Handing work over** uses [handoff and archive](handoff-archive.md): the plan names the claim ids it supports, so the recipient can tie the bundle back to the program.
 - Authorship and contributor roles are not tracked here. `program.py` still accepts an optional `contributors` list if a scoped export for an outside collaborator is ever needed (`program.py export --for <id>`).
 

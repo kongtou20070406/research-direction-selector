@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "research-gate" / "scripts" / "refresh_overviews.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "extras" / "collab" / "refresh_overviews.py"
 spec = importlib.util.spec_from_file_location("refresh_overviews", SCRIPT)
 ro = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ro)
