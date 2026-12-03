@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import importlib.util
 import io
 import json
@@ -187,29 +188,51 @@ foreach ($name in @({names})) {{
     return ("FAIL", issues) if issues else ("OK", [f"{len(tasks)} scheduled tasks checked"])
 
 
-def _retro(project: Path) -> tuple[str, list[str]]:
+def _retro(project: Path, *, retro_days: int = 14, today: dt.date | None = None) -> tuple[str, list[str]]:
     """0-token workflow self-optimization telemetry: never auto-edits SKILL.md without human sign-off."""
     def load_jsonl(path: Path) -> list[dict]:
         if not path.is_file():
             return []
         return [json.loads(ln) for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
 
+    ref_today = today or dt.date.today()
+    cutoff = (ref_today - dt.timedelta(days=retro_days)) if retro_days > 0 else None
+
+    def in_window(row: dict) -> bool:
+        if cutoff is None:
+            return True
+        raw = str(row.get("date") or "").strip()[:10]
+        if not raw:
+            return True
+        try:
+            return dt.date.fromisoformat(raw) >= cutoff
+        except ValueError:
+            return True
+
     details, proposals = [], []
     gpt_rows = load_jsonl(project / "ledger" / "gpt_experience.jsonl")
-    workers = [r for r in gpt_rows if r.get("role", "worker") == "worker"]
-    redteam = [r for r in gpt_rows if r.get("role") == "redteam"]
+    all_workers = [r for r in gpt_rows if r.get("role", "worker") == "worker"]
+    all_redteam = [r for r in gpt_rows if r.get("role") == "redteam"]
+    workers = [r for r in all_workers if in_window(r)]
+    redteam = [r for r in all_redteam if in_window(r)]
+    win_tag = f" [last {retro_days}d]" if cutoff is not None and len(workers) < len(all_workers) else ""
     if workers:
         acc = sum(1 for r in workers if r.get("verdict") == "ACCEPTED")
         fmodes = Counter(m for r in workers for m in r.get("failure_modes", []))
         top_fm = ", ".join(f"{k}={v}" for k, v in fmodes.most_common(3)) or "none"
-        details.append(f"workers: {acc}/{len(workers)} ACCEPTED (top failures: {top_fm})")
+        details.append(f"workers: {acc}/{len(workers)} ACCEPTED (top failures: {top_fm}){win_tag}")
         if acc * 10 < len(workers) * 7:
             proposals.append(f"calibrate worker dispatch/acceptance ({acc}/{len(workers)} accepted; top: {top_fm})")
+    elif all_workers:
+        details.append(f"workers: 0 in last {retro_days}d ({len(all_workers)} older)")
+    rt_tag = f" [last {retro_days}d]" if cutoff is not None and len(redteam) < len(all_redteam) else ""
     if redteam:
         sup = sum(1 for r in redteam if r.get("verdict") == "SUPPORTED")
-        details.append(f"redteam: {sup}/{len(redteam)} SUPPORTED")
+        details.append(f"redteam: {sup}/{len(redteam)} SUPPORTED{rt_tag}")
         if sup * 5 < len(redteam):
             proposals.append(f"keep redteam off exploratory single-arm runs ({sup}/{len(redteam)} SUPPORTED)")
+    elif all_redteam:
+        details.append(f"redteam: 0 in last {retro_days}d ({len(all_redteam)} older)")
 
     exp_rows = load_jsonl(project / "ledger" / "experiments.jsonl")
     if exp_rows:
@@ -238,9 +261,9 @@ def _retro(project: Path) -> tuple[str, list[str]]:
     return ("WARN" if proposals else "OK"), details
 
 
-def _run(check, *args) -> dict:
+def _run(check, *args, **kwargs) -> dict:
     try:
-        status, details = check(*args)
+        status, details = check(*args, **kwargs)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, SystemExit) as error:
         status, details = "FAIL", [str(error)]
     return {"status": status, "details": details}
@@ -259,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault-data", type=Path)
     parser.add_argument("--no-tasks", action="store_true")
     parser.add_argument("--retro", action="store_true", help="summarize workflow friction & <=3 delta proposals")
+    parser.add_argument("--retro-days", type=int, default=14, help="window in days for --retro telemetry (0 = all history)")
     parser.add_argument("--json", action="store_true", help="print machine-readable results")
     args = parser.parse_args(argv)
     if args.profile is not None:
@@ -279,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         if vault_data is not None:
             checks["projects"] = _run(_projects, args.vault, vault_data)
         if args.retro:
-            checks["retro"] = _run(_retro, args.project) if args.project else _skip("no project")
+            checks["retro"] = _run(_retro, args.project, retro_days=args.retro_days) if args.project else _skip("no project")
         ok = all(check["status"] != "FAIL" for check in checks.values())
         if args.json:
             print(json.dumps({"ok": ok, "checks": checks}, ensure_ascii=False))

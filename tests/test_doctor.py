@@ -166,6 +166,20 @@ def test_doctor_retro_reports_telemetry_and_delta_proposals(healthy_stack, capsy
     assert "delta proposal:" in joined
     assert "never auto-rewrite SKILL.md" in joined
 
+    # Entries older than the 14-day window do not raise stale calibration proposals, while --retro-days 0 includes all.
+    (ledger / "gpt_experience.jsonl").write_text(
+        "\n".join([
+            json.dumps({"date": "2026-01-01 10:00:00", "role": "worker", "verdict": "REJECTED", "failure_modes": ["hygiene"]}),
+            json.dumps({"date": "2026-01-02 10:00:00", "role": "redteam", "verdict": "UNDERPOWERED"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    status_win, details_win = doctor._retro(project, retro_days=14)
+    assert status_win == "OK"
+    assert any("0 in last 14d (1 older)" in d for d in details_win)
+    status_all, details_all = doctor._retro(project, retro_days=0)
+    assert status_all == "WARN" and any("delta proposal:" in d for d in details_all)
+
 
 def test_doctor_accepts_profile_flag_and_resets_after_run(healthy_stack, tmp_path, monkeypatch, capsys):
     project, _, _ = healthy_stack
