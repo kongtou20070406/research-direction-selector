@@ -4,6 +4,46 @@ This charter captures the design philosophy behind **Research Direction Selector
 
 ---
 
+## Epigraphs
+
+> “In dealing with mathematical problems, specialization plays, as I believe, a still more important part than generalization. Perhaps in most cases where we unsuccessfully seek the answer to a question, the cause of the failure lies in the fact that problems simpler and easier than the one in hand have been either not at all or incompletely solved. Everything depends, then, on finding those easier problems and on solving them by means of devices as perfect as possible and of concepts capable of generalization.”
+>
+> “An old French mathematician said: ‘A mathematical theory is not to be considered complete until you have made it so clear that you can explain it to the first man whom you meet on the street.’ This clearness and ease of comprehension, here insisted on for a mathematical theory, I should still more demand for a mathematical problem if it is to be perfect; for what is clear and easily comprehended attracts, the complicated repels us.”
+>
+> “Besides, it is an error to believe that rigor in the proof is the enemy of simplicity. On the contrary, we find it confirmed by numerous examples that the rigorous method is at the same time the simpler and the more easily comprehended. The very effort for rigor forces us to find out simpler methods of proof.”
+>
+> “...every definite mathematical problem must necessarily be susceptible of an exact settlement, either in the form of an actual answer to the question asked, or by the proof of the impossibility of its solution and therewith the necessary failure of all attempts...”
+> — **David Hilbert**, *“Mathematical Problems”*, ICM Paris (1900)
+
+> “Alles, was überhaupt Gegenstand des wissenschaftlichen Denkens sein kann, verfällt, sobald es reif ist zur Bildung einer Theorie, der axiomatischen Methode und damit mittelbar der Mathematik.”
+> *(“Anything at all that can be the object of scientific thought becomes dependent on the axiomatic method, and thereby indirectly on mathematics, as soon as it is ripe for the formation of a theory.”)*
+> — **David Hilbert**, *“Axiomatisches Denken”*, Zürich / *Mathematische Annalen* (1918)
+
+> „Wir dürfen nicht denen glauben, die heute mit philosophischer Miene und überlegenem Tone den Kulturuntergang prophezeien und sich in dem Ignorabimus gefallen. Für uns gibt es kein Ignorabimus, und meiner Meinung nach auch für die Naturwissenschaft überhaupt nicht. Statt des törichten Ignorabimus heiße im Gegenteil unsere Losung: Wir müssen wissen. Wir werden wissen.“
+> *(“We must not believe those who today, with philosophical bearing and deliberative tone, prophesy the fall of culture and accept the ignorabimus. For us there is no ignorabimus, and in my opinion none whatever in natural science. In opposition to the foolish ignorabimus our slogan shall be: We must know. We will know.”)*
+> — **David Hilbert**, *“Naturerkennen und Logik”*, Königsberg (1930)
+
+> “The first principle is that you must not fool yourself—and you are the easiest person to fool. So you have to be very careful about that. After you’ve not fooled yourself, it’s easy not to fool other scientists. You just have to be honest in a conventional way after that.”
+> — **Richard P. Feynman**, *“Cargo Cult Science”*, Caltech Commencement Address (1974)
+>
+> “What I cannot create, I do not understand.”
+> — **Richard P. Feynman**, Caltech Blackboard (1988)
+
+> “Strong inference consists of applying the following steps to every problem in science, formally and explicitly and regularly:
+> 1) Devising alternative hypotheses;
+> 2) Devising a crucial experiment (or several of them), with alternative possible outcomes, each of which will, as nearly as possible, exclude one or more of the hypotheses;
+> 3) Carrying out the experiment so as to get a clean result;
+> 1′) Recycling the procedure, making subhypotheses or sequential hypotheses to refine the possibilities that remain; and so on.”
+> — **John R. Platt**, *“Strong Inference”*, *Science* 146(3642): 347–353 (1964)
+>
+> “The moment one has offered an original explanation for a phenomenon which seems satisfactory, that moment affection for his intellectual child springs into existence ... so that, while he holds it seemingly tentative, it is still lovingly tentative, and not impartially tentative.”
+> — **T. C. Chamberlin**, *“The Method of Multiple Working Hypotheses”*, *Science* 15: 92–96 (1890)
+
+> “The purpose of computing is insight, not numbers. ... The choice of the particular formula, or algorithm, influences not only the computing but also how we are to understand the results when they are obtained.”
+> — **Richard W. Hamming**, *Numerical Methods for Scientists and Engineers*, McGraw-Hill (1962)
+
+---
+
 ## 1. Workflow Design Charter (One-Person Fleet)
 
 1. **One-Person Research Fleet (50/50 Theory & Verification Split):** Devote roughly 50% of effort to mechanism analysis, formal/deterministic checks (`pytest`, semantic invariants, Proofline, SymPy/Z3/Lean 4, independent read-only audits) and 50% to clean native-PyTorch implementation and controlled runs. One researcher directs a Lead model (planning, synthesis, prose, visual design, `reference/`, per-device operator optimization, and the `eval/` entry points plus hands-on probes of raw failure samples), parallel engineering workers (closed pipeline/baseline/plumbing tasks, taken only after evaluation semantics and test SHAs are locked), parallel independent reviewers (closed proofs and counterexamples at any time, literature, operator fault-finding, and open-context full-repo red-team passes at project start and before numbers enter a main table or freeze—decoupled from routine card closure), and deterministic 0-token verification scripts. For key positioning decisions, visual redesigns, and major-draft consultations, the Lead may bring in a cross-family model (e.g., Claude Opus) through `/swarm`.

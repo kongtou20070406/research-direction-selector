@@ -23,9 +23,17 @@ except ModuleNotFoundError:
     pass
 
 import pytest
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ModuleNotFoundError:  # pragma: no cover - bare non-torch environments
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+_ModuleBase = nn.Module if nn is not None else object
 
 ROOT = Path(__file__).resolve().parents[1]
 RG_SCRIPTS = ROOT / "skills" / "research-gate" / "scripts"
@@ -49,19 +57,19 @@ vmf = _load("vmf_formal", PW_SCRIPTS / "verify_manuscript_formal.py")
 # ---------------------------------------------------------------------------
 
 
-class ValidCausalRollout(nn.Module):
+class ValidCausalRollout(_ModuleBase):
     def forward(self, s: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
         return 0.5 * s[:, :, : a.shape[-1]] + a.cumsum(dim=1)
 
 
-class LeakyGradCausalRollout(nn.Module):
+class LeakyGradCausalRollout(_ModuleBase):
     def forward(self, a: torch.Tensor) -> torch.Tensor:
         out = a.clone()
         out[:, :-1, :] = out[:, :-1, :] + 0.05 * a[:, 1:, :]
         return out
 
 
-class NonDiffPeekCausalRollout(nn.Module):
+class NonDiffPeekCausalRollout(_ModuleBase):
     def forward(self, a: torch.Tensor) -> torch.Tensor:
         out = a.cumsum(dim=1)
         # Detach + threshold hides from autograd Jacobian while leaking future actions!
@@ -70,7 +78,7 @@ class NonDiffPeekCausalRollout(nn.Module):
         return out
 
 
-class CancelledZeroResidual(nn.Module):
+class CancelledZeroResidual(_ModuleBase):
     def __init__(self) -> None:
         super().__init__()
         self.net = nn.Linear(8, 4)
@@ -81,12 +89,13 @@ class CancelledZeroResidual(nn.Module):
         return self.net(torch.cat([c, e], dim=-1)) - self.net(torch.cat([c, torch.zeros_like(e)], dim=-1))
 
 
-class UncancelledBiasedResidual(nn.Module):
+class UncancelledBiasedResidual(_ModuleBase):
     def forward(self, c: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
         return 0.05 + (1.0 + 0.25 * torch.tanh(c)) * e
 
 
 def test_layer1_causal_blindness_positive_and_negative_counterexamples():
+    pytest.importorskip("torch")
     ok_res = fc.check_causal_blindness(ValidCausalRollout(), max_examples=20)
     assert ok_res["ok"] is True
 
@@ -103,6 +112,7 @@ def test_layer1_causal_blindness_positive_and_negative_counterexamples():
 
 
 def test_layer1_zero_residual_fixpoint_and_anti_tautology():
+    pytest.importorskip("torch")
     ok_res = fc.check_zero_residual_fixpoint(CancelledZeroResidual(), max_examples=20)
     assert ok_res["ok"] is True
 
@@ -116,6 +126,7 @@ def test_layer1_zero_residual_fixpoint_and_anti_tautology():
 
 
 def test_layer1_forward_backward_parity_catches_wrong_custom_backward():
+    pytest.importorskip("torch")
     ref_fn = lambda x: torch.sin(x) + 0.5 * x * x
     good_cand = lambda x: torch.sin(x) + 0.5 * (x ** 2)
     assert fc.check_forward_backward_parity(ref_fn, good_cand, max_examples=15)["ok"] is True
@@ -128,6 +139,7 @@ def test_layer1_forward_backward_parity_catches_wrong_custom_backward():
 
 
 def test_layer1_fp_near_zero_stability_minimum_vs_root_and_ast_hazard_lint(tmp_path):
+    pytest.importorskip("torch")
     # 1. Stable Bregman generator phi(x) = x - log1p(x) passes across all deltas (with 1e-7 below resolution).
     res_stable = fc.check_fp_near_zero_stability(lambda x: x - torch.log1p(x), kind="minimum")
     assert res_stable["ok"] is True
@@ -188,30 +200,31 @@ def test_layer2_z3_contraction_lipschitz_vacuous_guard_and_ast_constant_binding(
     assert bad_ball["ok"] is False and "e_next" in bad_ball["counterexample"]
 
     # Derive contraction factor from reference AST AND falsify live step(z) via Hypothesis (#23.4)!
-    ref_py = tmp_path / "reference_step.py"
-    ref_py.write_text(
-        "DAMPING_GAMMA = 0.25\n"
-        "UNSTABLE_GAMMA = 1.05\n"
-        "def step_contract(z):\n"
-        "    return DAMPING_GAMMA * z\n",
-        encoding="utf-8",
-    )
-    res_contract = fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="DAMPING_GAMMA")
-    assert res_contract["ok"] is True and res_contract["scope"] == "empirically_tested_and_z3_ball_invariant"
-    assert fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="UNSTABLE_GAMMA")["ok"] is False
+    if torch is not None:
+        ref_py = tmp_path / "reference_step.py"
+        ref_py.write_text(
+            "DAMPING_GAMMA = 0.25\n"
+            "UNSTABLE_GAMMA = 1.05\n"
+            "def step_contract(z):\n"
+            "    return DAMPING_GAMMA * z\n",
+            encoding="utf-8",
+        )
+        res_contract = fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="DAMPING_GAMMA")
+        assert res_contract["ok"] is True and res_contract["scope"] == "empirically_tested_and_z3_ball_invariant"
+        assert fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="UNSTABLE_GAMMA")["ok"] is False
 
-    # Expansive step `z + gamma * (4 * z) == 2z` with `gamma = 0.25` MUST FAIL empirical contraction!
-    expansive_py = tmp_path / "expansive_damping.py"
-    expansive_py.write_text(
-        "gamma = 0.25\n"
-        "def step(z):\n"
-        "    return z + gamma * (4.0 * z)\n",
-        encoding="utf-8",
-    )
-    res_expansive = fc.check_contraction_ball(code_ref=expansive_py, gamma_symbol="gamma")
-    assert res_expansive["ok"] is False
-    assert res_expansive["scope"] == "empirical_contraction_falsified"
-    assert res_expansive["counterexample"]["empirical_lipschitz"] > 1.5
+        # Expansive step `z + gamma * (4 * z) == 2z` with `gamma = 0.25` MUST FAIL empirical contraction!
+        expansive_py = tmp_path / "expansive_damping.py"
+        expansive_py.write_text(
+            "gamma = 0.25\n"
+            "def step(z):\n"
+            "    return z + gamma * (4.0 * z)\n",
+            encoding="utf-8",
+        )
+        res_expansive = fc.check_contraction_ball(code_ref=expansive_py, gamma_symbol="gamma")
+        assert res_expansive["ok"] is False
+        assert res_expansive["scope"] == "empirical_contraction_falsified"
+        assert res_expansive["counterexample"]["empirical_lipschitz"] > 1.5
 
     # Lipschitz margin positive & negative
     assert fc.check_lipschitz_margin(step_lipschitz=0.8, damping=0.5, max_lipschitz=0.9)["ok"] is True
@@ -343,6 +356,7 @@ def test_layer3_lean_solve_vs_paper_bypass_tokens_and_ast_code_ref(tmp_path):
 
 
 def test_layer4_proofline_headroom_and_cli_end_to_end(tmp_path):
+    pytest.importorskip("torch")
     model = nn.Sequential(nn.Linear(64, 64), nn.GELU(), nn.Linear(64, 64))
     pl_res = fc.check_proofline_headroom(model, (4, 64))
     assert pl_res["ok"] is True
