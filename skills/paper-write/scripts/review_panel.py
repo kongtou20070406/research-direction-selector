@@ -511,10 +511,14 @@ def render_summary_md(summary: dict) -> str:
 
 
 def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
-    personas = [p.strip().lower() for p in args.personas.split(",") if p.strip()]
+    boost = rds_profile.active_gpt_boost()
+    default_personas = "friendly,fair,hostile" if boost.get("full_review_panel") else ",".join(DEFAULT_PERSONAS)
+    raw_personas = args.personas if args.personas is not None else default_personas
+    effective_effort = args.effort or boost.get("effort", "high")
+    personas = [p.strip().lower() for p in raw_personas.split(",") if p.strip()]
     bad = [p for p in personas if p not in PERSONAS]
     if not personas or bad:
-        raise ValueError(f"invalid --personas: {bad or args.personas} (expected subset of {list(PERSONAS)})")
+        raise ValueError(f"invalid --personas: {bad or raw_personas} (expected subset of {list(PERSONAS)})")
     target = args.target.expanduser().resolve(strict=True)
     repo = (args.repo.expanduser().resolve(strict=True) if args.repo
             else (target.parent if target.is_file() else target))
@@ -537,7 +541,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
     if args.dry_run:
         print(json.dumps({
             "target": str(target), "repo": str(repo), "files": files, "manuscript_sha": sha,
-            "model": resolved_model, "venue": args.venue, "personas": personas,
+            "model": resolved_model, "venue": args.venue, "personas": personas, "effort": effective_effort,
             "out_dir": str(out_dir), "prior_panel": str(prior_path) if prior_path else None,
             "prompt_chars": {k: len(v) for k, v in prompts.items()},
         }, ensure_ascii=False, indent=2))
@@ -548,7 +552,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
     with ThreadPoolExecutor(max_workers=min(3, len(personas))) as pool:
         futs = [
             pool.submit(
-                _run_persona, p, prompts[p], repo=repo, model=resolved_model, effort=args.effort,
+                _run_persona, p, prompts[p], repo=repo, model=resolved_model, effort=effective_effort,
                 out_file=out_dir / f"review_{p}.json", timeout=args.timeout, runner=runner,
                 manuscript_sha=sha,
             )
@@ -626,10 +630,10 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     ap.add_argument("target", type=Path, help="LaTeX paper directory or manuscript .tex/.md file")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--repo", type=Path, default=None, help="working repository passed to read-only reviewer")
-    ap.add_argument("--personas", default=",".join(DEFAULT_PERSONAS), help="comma-separated subset of friendly,fair,hostile")
+    ap.add_argument("--personas", default=None, help="comma-separated subset of friendly,fair,hostile")
     ap.add_argument("--venue", default="ICML", help="target venue name (e.g. ICML, NeurIPS, ICLR, ICME)")
     ap.add_argument("--model", default="independent-reviewer")
-    ap.add_argument("--effort", default="high")
+    ap.add_argument("--effort", default=None)
     ap.add_argument("--focus", default="", help="optional specific question to check alongside full review")
     ap.add_argument("--prior-panel", type=Path, default=None, help="prior panel_summary.json for score-ratchet regression check (auto-discovered if omitted)")
     ap.add_argument("--no-ratchet", action="store_true", help="skip automatic score-ratchet comparison against prior panels")

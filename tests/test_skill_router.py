@@ -655,5 +655,29 @@ def test_paper_figure_craft_narrative_and_show_workflow_contract():
 
     pal_text = palette_md.read_text(encoding="utf-8")
     assert "STIXGeneral" in pal_text and "FancyBboxPatch" in pal_text and "DejaVu Sans" in pal_text
+    for epigraph in ("Edward R. Tufte", "Massimo Vignelli", "Dieter Rams", "Josef Müller-Brockmann", "Nicolas P. Rougier", "Four Universal Axioms"):
+        assert epigraph in wf_text, f"Missing design axiom/epigraph: {epigraph}"
+
+    import importlib.util
+
+    tpl_path = fig_dir / "templates" / "mpl_nature_style.py"
+    spec = importlib.util.spec_from_file_location("mpl_nature_style", tpl_path)
+    mpl_style = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mpl_style)
+    expected_cards = {
+        "science_steel",
+        "nature_npg",
+        "icml_sage",
+        "siggraph_pareto",
+        "neurips_mechanism",
+        "iclr_glacier_field",
+        "nature_crameri",
+        "depth_progression",
+    }
+    assert expected_cards.issubset(mpl_style.COLOR_CARDS.keys())
+    for card_name in expected_cards:
+        card = mpl_style.get_color_card(card_name)
+        assert card.get("ink") == "#000000" and card.get("role")
+
 
 

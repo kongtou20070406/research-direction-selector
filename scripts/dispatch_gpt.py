@@ -2,8 +2,10 @@
 
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -260,16 +262,22 @@ def _tex_targets(repo: Path, allow: list[str]) -> list[Path]:
     return list(dict.fromkeys(found))
 
 
-def print_verdict(verdict: str, changed: int | None, checks: dict, report: Path) -> None:
+def _verdict_text(verdict: str, changed: int | None, checks: dict, report: Path) -> str:
     def status(name: str) -> str:
         check = checks.get(name, {})
         return "skipped" if check.get("skipped") else {True: "ok", False: "failed"}.get(check.get("ok"), "not run")
 
-    print(f"Verdict: {verdict}")
-    print(f"Changed: {changed if changed is not None else 'not measured'}")
-    print(f"Pytest: {status('pytest')}")
-    print(f"Hygiene: {status('hygiene')}")
-    print(f"Report: {report}")
+    return "\n".join((
+        f"Verdict: {verdict}",
+        f"Changed: {changed if changed is not None else 'not measured'}",
+        f"Pytest: {status('pytest')}",
+        f"Hygiene: {status('hygiene')}",
+        f"Report: {report}",
+    ))
+
+
+def print_verdict(verdict: str, changed: int | None, checks: dict, report: Path) -> None:
+    print(_verdict_text(verdict, changed, checks, report))
 
 
 def _worker_env() -> dict[str, str]:
@@ -516,11 +524,49 @@ def session_abort(args: argparse.Namespace) -> int:
     return 0
 
 
-def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
+def _append_ledger(ledger: Path, rows: str) -> None:
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(rows)
+
+
+def _retry_feedback(round_number: int, max_rounds: int, failures: str, checks: dict) -> str:
+    details = []
+    for name in ("pytest", "verify_cmd", "code_quality", "skill_gate", "targets", "hygiene", "wrappers"):
+        check = checks.get(name, {})
+        if check.get("ok") is False:
+            detail = check.get("summary_tail") or check.get("output") or json.dumps(check, ensure_ascii=False)
+            details.append(f"{name}: {detail}")
+    limit = 2400 // max(1, len(details))
+    diagnostics = "\n".join(detail[:limit - 1] for detail in details)[:2400]
+    return (
+        f"\n\n[HOST VERIFICATION FAILED — ROUND {round_number}/{max_rounds}; FIX IN PLACE WITHIN ALLOWED SCOPE]\n"
+        f"Failure modes: {failures}\nDiagnostics:\n{diagnostics}"
+    )
+
+
+def _check_output(result: subprocess.CompletedProcess) -> dict:
+    output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part)
+    return {"ok": result.returncode == 0, "returncode": result.returncode, "output": output[-2400:]}
+
+
+def dispatch(
+    args: argparse.Namespace, runner=subprocess.run, *,
+    stdout: StringIO | None = None, artifacts: Path | None = None,
+) -> int:
     """Run the real acceptance gate. ``runner`` replaces only the Codex subprocess."""
     repo = args.repo.resolve(strict=True)
     allow, protect = repo_relative(repo, args.allow), repo_relative(repo, args.protect)
     write = args.sandbox == "workspace-write"
+    boost = rds_profile.active_gpt_boost()
+    effective_effort = args.effort or boost.get("effort", "high")
+    max_rounds = getattr(args, "max_rounds", None)
+    if max_rounds is None:
+        max_rounds = boost.get("max_rounds", 1) if write else 1
+    if max_rounds < 1:
+        raise ValueError("--max-rounds must be at least 1")
+    exclude = repo_relative(repo, getattr(args, "exclude", []))
+    shared_baseline = getattr(args, "shared_baseline", None)
     skill_names = [s.strip() for s in (getattr(args, "skill", None) or []) if isinstance(s, str) and s.strip()]
     primary_skill = skill_names[0] if skill_names else ""
     resolved_model = rds_profile.role_model(args.model, skill=primary_skill)
@@ -532,13 +578,19 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
                    else tempfile.TemporaryDirectory(prefix="dispatch-gpt-", dir=parent))
     with scratch_dir as tmp:
         scratch = Path(tmp)
-        baseline = scratch / "baseline.json"
+        baseline = shared_baseline.resolve() if shared_baseline is not None else scratch / "baseline.json"
+        if write and not args.dry_run and shared_baseline is not None and not baseline.is_file():
+            raise ValueError(f"--shared-baseline does not exist: {baseline}")
         prose_snap = scratch / "prose_snap.json"
         staged_report = scratch / "report.md"
         report = args.out_report.resolve() if args.out_report else scratch.with_suffix(".md")
         ledger = args.ledger.resolve() if args.ledger else None
+        ledger_target = artifacts / "ledger.jsonl" if artifacts is not None and ledger else ledger
+        report_target = artifacts / "report.md" if artifacts is not None else report
         if report in (args.prompt_file.resolve(), ledger):
             raise ValueError("--out-report must differ from --prompt-file and --ledger")
+        if shared_baseline is not None and baseline in (report, ledger):
+            raise ValueError("--shared-baseline must differ from --out-report and --ledger")
         protected_paths = {(repo / p).resolve() for p in protect}
         if any(
             report == pp or report.is_relative_to(pp) or (report.exists() and pp.exists() and os.path.samefile(report, pp))
@@ -550,7 +602,7 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
         if not write:
             codex.append("--ephemeral")
         codex += ["--skip-git-repo-check", "-C", str(repo), "-m", resolved_model,
-                  "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{args.effort}"',
+                  "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{effective_effort}"',
                   "-s", args.sandbox, "-o", str(staged_report), "-"]
         gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
         snapshot = gate + ["--snapshot-out", str(baseline), "--protect", *protect]
@@ -558,12 +610,15 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
                              "--allow", *allow, "--pytest-target", args.pytest_target, "--evidence", str(report)]
         if args.skip_pytest:
             acceptance += ["--skip-pytest"]
-        if ledger:
-            acceptance += ["--ledger", str(ledger)]
+        if exclude:
+            acceptance += ["--exclude", *exclude]
+        if shared_baseline is not None and protect:
+            acceptance += ["--protect", *protect]
+        ledger_args = ["--ledger", str(ledger_target)] if ledger_target else []
         if args.dry_run:
-            print(json.dumps({"codex": codex, "acceptance": acceptance if write else None,
-                              "report": str(report), "skills": skill_names, "verify_cmd": verify_cmd},
-                             ensure_ascii=False, indent=2))
+            print(json.dumps({"codex": codex, "acceptance": acceptance + ledger_args if write else None,
+                              "report": str(report), "skills": skill_names, "verify_cmd": verify_cmd,
+                              "max_rounds": max_rounds}, ensure_ascii=False, indent=2), file=stdout)
             return 0
 
         prompt = args.prompt_file.read_text(encoding="utf-8-sig")
@@ -579,14 +634,7 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
                 prompt = f"{contract}\n\n{prompt}"
         if write and not args.no_sandbox_note:
             prompt = f"{build_sandbox_note(allow, protect)}\n\n{prompt}"
-        py_dir = str(Path(sys.executable).resolve().parent)
-        cur_path = os.environ.get("PATH", "")
-        worker_env = dict(
-            os.environ,
-            PYTHONDONTWRITEBYTECODE="1",
-            PATH=f"{py_dir}{os.pathsep}{cur_path}" if cur_path else py_dir,
-        )
-        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": worker_env, **_WIN_KW}
+        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
         tex_files = _tex_targets(repo, allow) if (write and "latex-typeset" in skill_names and LAYOUT_AUDIT.is_file()) else []
         worker_ok = False
         publish_ok = False
@@ -595,86 +643,257 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
             if write:
                 _claim_worker_scope(repo, args.task_id, allow)
                 claimed = True
-                saved = subprocess.run(snapshot, **options)
-                if saved.returncode:
-                    raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "snapshot failed")
+                if shared_baseline is None:
+                    saved = subprocess.run(snapshot, **options)
+                    if saved.returncode:
+                        raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "snapshot failed")
                 if tex_files:
                     snap_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
                                 str(repo), "--tex", *[str(p) for p in tex_files], "--snapshot-prose", str(prose_snap)]
                     snapped = subprocess.run(snap_cmd, **options)
                     if snapped.returncode:
                         raise RuntimeError(snapped.stderr.strip() or snapped.stdout.strip() or "prose snapshot failed")
-            worker = runner(codex, input=prompt, timeout=args.timeout, **options)
-            report_text = staged_report.read_text(encoding="utf-8-sig") if staged_report.is_file() else None
-            if worker.returncode or report_text is None:
-                detail = (worker.stderr or "").strip().splitlines()
-                raise RuntimeError(f"Codex exit {worker.returncode}. " +
-                                   (detail[-1] if detail else "No usable worker report"))
-            worker_ok = True
-            if not write:
+            feedback = ""
+            for round_number in range(1, max_rounds + 1):
+                staged_report.unlink(missing_ok=True)
+                worker = runner(codex, input=prompt + feedback, timeout=args.timeout, **options)
+                report_text = staged_report.read_text(encoding="utf-8-sig") if staged_report.is_file() else None
+                if worker.returncode or report_text is None:
+                    detail = (worker.stderr or "").strip().splitlines()
+                    raise RuntimeError(f"Codex exit {worker.returncode}. " +
+                                       (detail[-1] if detail else "No usable worker report"))
+                worker_ok = True
+                extra_checks = {}
+                post_tex_files = (sorted(set(tex_files) | set(_tex_targets(repo, allow)))
+                                  if write and "latex-typeset" in skill_names else [])
+                if post_tex_files and LAYOUT_AUDIT.is_file():
+                    audit_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
+                                 str(repo), "--tex", *[str(p) for p in post_tex_files], "--venue", venue]
+                    if prose_snap.is_file():
+                        audit_cmd += ["--verify-prose", str(prose_snap)]
+                    audited = subprocess.run(audit_cmd, timeout=args.timeout, **options)
+                    extra_checks["skill_gate"] = _check_output(audited)
                 if verify_cmd:
                     verified = subprocess.run(verify_cmd, shell=True, cwd=repo, timeout=args.timeout, **options)
-                    if verified.returncode:
-                        print(f"Report: {report}")
-                        print("VerifyCmd: failed")
-                        return 1
-                publish_ok = True
-                print(f"Report: {report}")
-                print("Summary: " + " ".join(report_text.split())[:240])
-                return 0
+                    extra_checks["verify_cmd"] = _check_output(verified)
+                failed_checks = [name for name, check in extra_checks.items() if not check["ok"]]
+                if not write:
+                    publish_ok = not failed_checks
+                    print(f"Report: {report}", file=stdout)
+                    print("Summary: " + " ".join(report_text.split())[:240] if publish_ok else "VerifyCmd: failed",
+                          file=stdout)
+                    return 0 if publish_ok else 1
 
-            skill_gate_ok = True
-            post_tex_files = sorted(set(tex_files) | set(_tex_targets(repo, allow))) if "latex-typeset" in skill_names else []
-            if post_tex_files and LAYOUT_AUDIT.is_file():
-                audit_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
-                             str(repo), "--tex", *[str(p) for p in post_tex_files], "--venue", venue]
-                if prose_snap.is_file():
-                    audit_cmd += ["--verify-prose", str(prose_snap)]
-                audited = subprocess.run(audit_cmd, timeout=args.timeout, **options)
-                if audited.returncode:
-                    skill_gate_ok = False
-            verify_cmd_ok = True
-            if verify_cmd:
-                verified = subprocess.run(verify_cmd, shell=True, cwd=repo, timeout=args.timeout, **options)
-                if verified.returncode:
-                    verify_cmd_ok = False
-
-            if not (skill_gate_ok and verify_cmd_ok) and "--ledger" in acceptance:
-                idx = acceptance.index("--ledger")
-                acceptance = acceptance[:idx] + acceptance[idx + 2:]
-
-            claim = re.search(r"^\s*(?:(?:worker[- ]claim|verdict|status)\s*:\s*)?(PASS|DONE|SUPPORTED|FIXED|OK)\s*$",
-                              report_text, re.IGNORECASE | re.MULTILINE)
-            if claim:
-                acceptance += ["--worker-claim", claim[1]]
-            accepted = subprocess.run(acceptance, timeout=args.timeout, **options)
-            try:
-                result = json.loads(accepted.stdout)
-            except ValueError as exc:
-                raise RuntimeError(accepted.stderr.strip() or "acceptance returned no verdict") from exc
-            checks = result["checks"]
-            failure_modes = list(result["failure_modes"])
-            if not skill_gate_ok:
-                failure_modes.append("skill_gate_failed")
-            if not verify_cmd_ok:
-                failure_modes.append("verify_cmd_failed")
-            overall_verdict = result["verdict"] if (skill_gate_ok and verify_cmd_ok) else "REJECTED"
-            publish_ok = overall_verdict == "ACCEPTED"
-            failures = ", ".join(dict.fromkeys(failure_modes))
-            verdict = overall_verdict + (f" ({failures})" if failures else "")
-            print_verdict(verdict, len(checks["scope"]["changed"]), checks, report)
-            if not skill_gate_ok:
-                print("SkillGate: failed")
-            if not verify_cmd_ok:
-                print("VerifyCmd: failed")
-            return 0 if accepted.returncode == 0 and overall_verdict == "ACCEPTED" else 1
+                final_round = round_number == max_rounds
+                gate_ledger = ledger_args if final_round and not failed_checks else []
+                command = acceptance + gate_ledger
+                claim = re.search(r"^\s*(?:(?:worker[- ]claim|verdict|status)\s*:\s*)?(PASS|DONE|SUPPORTED|FIXED|OK)\s*$",
+                                  report_text, re.IGNORECASE | re.MULTILINE)
+                if claim:
+                    command += ["--worker-claim", claim[1]]
+                accepted = subprocess.run(command, timeout=args.timeout, **options)
+                try:
+                    result = json.loads(accepted.stdout)
+                except ValueError as exc:
+                    raise RuntimeError(accepted.stderr.strip() or "acceptance returned no verdict") from exc
+                checks = {**result["checks"], **extra_checks}
+                failure_modes = list(dict.fromkeys([*result["failure_modes"], *(f"{n}_failed" for n in failed_checks)]))
+                overall_verdict = "REJECTED" if failed_checks else result["verdict"]
+                publish_ok = accepted.returncode == 0 and overall_verdict == "ACCEPTED"
+                failures = ", ".join(failure_modes)
+                unsafe = {"scope_creep", "test_tampering"}.intersection(failure_modes)
+                if not final_round and overall_verdict == "REJECTED" and not unsafe:
+                    feedback = _retry_feedback(round_number, max_rounds, failures, checks)
+                    continue
+                if ledger_target and not gate_ledger and max_rounds > 1:
+                    row = {**result, "verdict": overall_verdict, "failure_modes": failure_modes, "checks": checks}
+                    _append_ledger(ledger_target, json.dumps(row, ensure_ascii=False) + "\n")
+                verdict = overall_verdict + (f" ({failures})" if failures else "")
+                changed = len(checks["scope"]["changed"])
+                if stdout is None:
+                    print_verdict(verdict, changed, checks, report)
+                else:
+                    print(_verdict_text(verdict, changed, checks, report), file=stdout)
+                if "skill_gate" in failed_checks:
+                    print("SkillGate: failed", file=stdout)
+                if "verify_cmd" in failed_checks:
+                    print("VerifyCmd: failed", file=stdout)
+                return 0 if publish_ok else 1
+            raise RuntimeError("worker attempts exhausted without a verdict")
         finally:
             if write and claimed:
                 _release_worker_scope(repo, args.task_id)
             # Publish only after acceptance, keeping dispatcher writes outside the diff, and never clobber an existing report on failure/rejection.
             if staged_report.is_file() and ((worker_ok and publish_ok) or not report.exists()):
-                report.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(staged_report, report)
+                report_target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(staged_report, report_target)
+
+
+def _parallel_jobs(args: argparse.Namespace) -> list[argparse.Namespace]:
+    manifest = Path(args.parallel).resolve()
+    document = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    defaults = document if isinstance(document, dict) else {}
+    raw_jobs = defaults.get("jobs") if isinstance(document, dict) else document
+    if not isinstance(raw_jobs, list):
+        raise ValueError("--parallel expects a list of jobs or an object with a jobs list")
+
+    jobs = []
+    inherited = ("effort", "max_rounds", "model", "timeout", "pytest_target", "skip_pytest",
+                 "skill", "verify_cmd", "venue", "no_contract", "no_sandbox_note")
+    for index, raw in enumerate(raw_jobs, 1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"parallel job {index} must be an object")
+        task_id = raw.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError(f"parallel job {index} requires task_id")
+        repo_path = raw.get("repo") or defaults.get("repo")
+        prompt_file = raw.get("prompt_file")
+        ledger = raw.get("ledger", defaults.get("ledger"))
+        report = raw.get("out_report")
+        for key, value in (("repo", repo_path), ("prompt_file", prompt_file), ("ledger", ledger), ("out_report", report)):
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"parallel job {task_id} {key} must be a path string")
+        if repo_path:
+            repo = (manifest.parent / Path(repo_path).expanduser()).resolve(strict=True)
+        elif args.repo:
+            repo = args.repo.resolve(strict=True)
+        else:
+            raise ValueError(f"parallel job {task_id} requires a repo")
+        if not repo.is_dir():
+            raise ValueError(f"parallel job {task_id} repo must be a directory")
+
+        paths = {}
+        path_defaults = {"allow": [], "protect": args.protect, "exclude": args.exclude}
+        for key, default in path_defaults.items():
+            values = raw.get(key, defaults.get(key, default) if key != "allow" else default)
+            if not isinstance(values, list) or any(not isinstance(p, str) or not p.strip() for p in values):
+                raise ValueError(f"parallel job {task_id} {key} must be a list of paths")
+            paths[key] = repo_relative(repo, values)
+        sandbox = raw.get("sandbox", "workspace-write" if paths["allow"] else "read-only")
+        if sandbox not in ("workspace-write", "read-only") or (sandbox == "workspace-write" and not paths["allow"]):
+            raise ValueError(f"parallel job {task_id} requires a valid sandbox and allow paths for workspace-write")
+
+        inline_prompt = raw.get("prompt")
+        if not prompt_file and not isinstance(inline_prompt, str):
+            raise ValueError(f"parallel job {task_id} requires prompt_file or an inline prompt string")
+        prompt_path = (manifest.parent / Path(prompt_file).expanduser()).resolve(strict=True) if prompt_file else None
+        if prompt_path is not None and not prompt_path.is_file():
+            raise ValueError(f"parallel job {task_id} prompt_file must be a file")
+
+        ledger_path = (manifest.parent / Path(ledger).expanduser()).resolve() if ledger else None
+        if "ledger" not in raw and "ledger" not in defaults:
+            ledger_path = args.ledger.resolve() if args.ledger else None
+        report_path = ((manifest.parent / Path(report).expanduser()).resolve() if report
+                       else scratch_parent(repo) / f"dispatch-gpt-{uuid4().hex}.md")
+        settings = {key: raw.get(key, defaults.get(key, getattr(args, key))) for key in inherited}
+        rounds = settings["max_rounds"]
+        if rounds is not None and (type(rounds) is not int or rounds < 1):
+            raise ValueError(f"parallel job {task_id} max_rounds must be an integer of at least 1")
+        jobs.append(argparse.Namespace(
+            repo=repo, task_id=task_id, sandbox=sandbox, prompt_file=prompt_path, inline_prompt=inline_prompt,
+            ledger=ledger_path, out_report=report_path, dry_run=args.dry_run, **paths, **settings,
+        ))
+    return jobs
+
+
+def _parallel_write_groups(jobs: list[argparse.Namespace]) -> dict[Path, list[argparse.Namespace]]:
+    writers = {}
+    scopes = {}
+    task_ids = set()
+    reports = set()
+    ledgers = {job.ledger for job in jobs}
+    for job in jobs:
+        key = (job.repo, job.task_id)
+        if key in task_ids:
+            raise ValueError(f"duplicate parallel task_id on the same repo: {job.task_id}")
+        task_ids.add(key)
+        if job.out_report in reports or job.out_report in ledgers:
+            raise ValueError(f"parallel out_report must be unique and differ from ledgers: {job.out_report}")
+        reports.add(job.out_report)
+        if job.sandbox != "workspace-write":
+            continue
+        repo_scopes = scopes.setdefault(job.repo, [])
+        job_scopes = [os.path.normcase(path).replace("\\", "/") for path in job.allow]
+        for path in job_scopes:
+            for other_path, other_id in repo_scopes:
+                if path == other_path or path.startswith(other_path + "/") or other_path.startswith(path + "/"):
+                    raise ValueError(f"overlapping parallel write scopes on {job.repo}: "
+                                     f"{other_id} ({other_path}) and {job.task_id} ({path})")
+        repo_scopes.extend((path, job.task_id) for path in job_scopes)
+        writers.setdefault(job.repo, []).append(job)
+    return writers
+
+
+def dispatch_parallel(args, runner=subprocess.run) -> int:
+    jobs = _parallel_jobs(args)
+    writers = _parallel_write_groups(jobs)
+    max_parallel = args.max_parallel or rds_profile.active_gpt_boost().get("max_parallel", 4)
+    if max_parallel < 1:
+        raise ValueError("--max-parallel must be at least 1")
+    repos = {job.repo for job in jobs} or {Path.cwd()}
+    parents = (scratch_parent(repo) for repo in sorted(repos))
+    parent = next((p for p in parents if all(not p.is_relative_to(repo) for repo in repos)), None)
+    if parent is None:
+        raise ValueError("no temporary directory outside parallel repositories")
+    scratch_dir = (nullcontext(parent / f"dispatch-batch-{uuid4().hex}") if args.dry_run
+                   else tempfile.TemporaryDirectory(prefix="dispatch-batch-", dir=parent))
+    with scratch_dir as tmp:
+        scratch = Path(tmp)
+        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
+        for index, (repo, group) in enumerate(writers.items()):
+            baseline = scratch / f"baseline-{index}.json"
+            protect = list(dict.fromkeys(path for job in group for path in job.protect))
+            if not args.dry_run:
+                snapshot = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE),
+                            "--repo-root", str(repo), "--snapshot-out", str(baseline), "--protect", *protect]
+                saved = subprocess.run(snapshot, **options)
+                if saved.returncode:
+                    raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "parallel snapshot failed")
+            for job in group:
+                job.shared_baseline = baseline
+                job.protect = protect
+                siblings = [path for other in group if other is not job for path in other.allow]
+                job.exclude = list(dict.fromkeys([*job.exclude, *siblings]))
+
+        for index, job in enumerate(jobs):
+            if job.prompt_file is None:
+                job.prompt_file = scratch / f"prompt-{index}.md"
+                if not args.dry_run:
+                    job.prompt_file.write_text(job.inline_prompt, encoding="utf-8")
+
+        def run_job(item: tuple[int, argparse.Namespace]) -> dict:
+            index, job = item
+            stdout = StringIO()
+            stderr = ""
+            try:
+                rc = dispatch(job, runner, stdout=stdout, artifacts=scratch / str(index))
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                rc = 1
+                stderr = f"dispatch_gpt: {exc}\n"
+            return {"task_id": job.task_id, "returncode": rc, "ok": rc == 0,
+                    "stdout": stdout.getvalue(), "stderr": stderr}
+
+        with ThreadPoolExecutor(max_workers=min(max_parallel, max(1, len(jobs)))) as pool:
+            results = list(pool.map(run_job, enumerate(jobs)))
+
+        # Publish after every gate finishes so dispatcher-generated files do not affect sibling checks.
+        for index, (job, result) in enumerate(zip(jobs, results)):
+            artifacts = scratch / str(index)
+            staged_report, staged_ledger = artifacts / "report.md", artifacts / "ledger.jsonl"
+            try:
+                if staged_report.is_file():
+                    job.out_report.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(staged_report, job.out_report)
+                if staged_ledger.is_file():
+                    _append_ledger(job.ledger, staged_ledger.read_text(encoding="utf-8"))
+            except OSError as exc:
+                result.update(returncode=1, ok=False, stderr=result["stderr"] + f"dispatch_gpt: {exc}\n")
+
+    passed = sum(result["ok"] for result in results)
+    all_ok = passed == len(jobs)
+    print(json.dumps({"ok": all_ok, "total": len(jobs), "passed": passed,
+                      "failed": len(jobs) - passed, "results": results}, ensure_ascii=False, allow_nan=False))
+    return 0 if all_ok else 1
 
 
 def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
@@ -686,13 +905,19 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
                       help="verify and accept edits against an active --session-begin snapshot")
     mode.add_argument("--session-list", action="store_true", help="list active multi-turn delegate sessions")
     mode.add_argument("--session-abort", action="store_true", help="discard an active multi-turn delegate session")
+    mode.add_argument("--parallel", type=Path, default=None, help="dispatch jobs from a JSON manifest concurrently")
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--task-id")
     parser.add_argument("--allow", nargs="+")
     parser.add_argument("--protect", nargs="*", default=[])
     parser.add_argument("--prompt-file", type=Path)
     parser.add_argument("--model", default="engineering-worker")
-    parser.add_argument("--effort", default="high")
+    parser.add_argument("--effort", default=None)
+    parser.add_argument("--max-rounds", type=int, default=None,
+                        help="max worker attempts on host verification failure (default 1, or gpt_boost.max_rounds)")
+    parser.add_argument("--max-parallel", type=int, default=None, help="maximum concurrent parallel jobs")
+    parser.add_argument("--exclude", nargs="*", default=[], help="paths ignored by scope/protected checks during parallel runs")
+    parser.add_argument("--shared-baseline", type=Path, default=None, help="optional pre-captured baseline snapshot JSON")
     parser.add_argument("--sandbox", choices=("workspace-write", "read-only"), default="workspace-write")
     parser.add_argument("--no-sandbox-note", action="store_true", help="omit the Windows sandbox preamble")
     parser.add_argument("--no-contract", action="store_true", help="omit the 0-token AST interface contract summary")
@@ -712,6 +937,8 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     parser.add_argument("--force", action="store_true", help="overwrite an existing active session on --session-begin")
     args = parser.parse_args(argv)
     try:
+        if args.parallel is not None:
+            return dispatch_parallel(args, runner)
         if args.session_list:
             return session_list(args)
         if args.session_abort:
