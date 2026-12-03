@@ -1083,6 +1083,97 @@ def prove_unsat(
     }
 
 
+def check_empirical_contraction(
+    target: Any,
+    gamma: float,
+    *,
+    dim: int = 4,
+    max_examples: int = 40,
+    atol: float = 1e-6,
+    name: str = "empirical_contraction",
+) -> dict[str, Any]:
+    """Falsify `||f(x) - f(y)||_2 <= gamma * ||x - y||_2` on live Python/PyTorch code via Hypothesis."""
+    _, given, settings, st, HealthCheck, _ = _load_hypothesis()
+    g_bound = float(gamma)
+
+    with torch_guard.ieee_fp32_guard() as torch:
+        if torch is None:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "empirical_contraction",
+                "name": name,
+                "error": "PyTorch is required for check_empirical_contraction",
+            }
+        target = _instantiate_if_class(target)
+        if hasattr(target, "eval") and callable(target.eval):
+            target.eval()
+        if hasattr(target, "float") and callable(target.float):
+            target = target.float()
+        req_args, _ = _callable_arity(target)
+        two_arg = req_args >= 2
+
+        witness_box: dict[str, Any] = {}
+        f32 = st.floats(min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False, width=32)
+        nz = st.floats(min_value=0.125, max_value=2.0, allow_nan=False, allow_infinity=False, width=32)
+
+        @settings(
+            database=None,
+            max_examples=max_examples,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow, HealthCheck.differing_executors],
+        )
+        @given(
+            x_vals=st.lists(f32, min_size=dim, max_size=dim),
+            d_vals=st.lists(nz, min_size=dim, max_size=dim),
+            c_vals=st.lists(f32, min_size=dim, max_size=dim),
+        )
+        def _prop(x_vals: list[float], d_vals: list[float], c_vals: list[float]) -> None:
+            x = torch.tensor(x_vals, dtype=torch.float32)
+            y = x + torch.tensor(d_vals, dtype=torch.float32)
+            c = torch.tensor(c_vals, dtype=torch.float32)
+            with torch.no_grad():
+                fx = _extract_primary_tensor(target(c, x) if two_arg else target(x))
+                fy = _extract_primary_tensor(target(c, y) if two_arg else target(y))
+                fx = torch.as_tensor(fx, dtype=torch.float32)
+                fy = torch.as_tensor(fy, dtype=torch.float32)
+                in_dist = float((x - y).norm().item())
+                out_dist = float((fx - fy).norm().item())
+                lip = out_dist / max(in_dist, 1e-12)
+                if out_dist > g_bound * in_dist + atol:
+                    witness_box.clear()
+                    witness_box.update(
+                        x=_to_rounded_list(x, 5),
+                        y=_to_rounded_list(y, 5),
+                        empirical_lipschitz=round(lip, 6),
+                        claimed_gamma=g_bound,
+                    )
+                    raise AssertionError(
+                        f"empirical Lipschitz {lip:.4f} > claimed contraction modulus gamma={g_bound:.4f}"
+                    )
+
+        try:
+            _prop()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "empirical_contraction",
+                "name": name,
+                "counterexample": dict(witness_box) if witness_box else {"exception": str(exc)},
+                "error": f"{name}: {exc}",
+            }
+
+    return {
+        "ok": True,
+        "layer": 1,
+        "check": "empirical_contraction",
+        "name": name,
+        "claimed_gamma": g_bound,
+        "examples": max_examples,
+    }
+
+
 def check_contraction_ball(
     gamma: float | str | None = None,
     *,
@@ -1091,12 +1182,16 @@ def check_contraction_ball(
     gamma_max: float | str = "0.999",
     code_ref: str | Path | None = None,
     gamma_symbol: str | None = None,
+    step_fn: Any = None,
+    step_symbol: str | None = None,
     name: str = "contraction_ball",
 ) -> dict[str, Any]:
-    """Prove contraction invariance `e_{t+1} <= gamma * e_t + eps => e_{t+1} <= B` with `0 <= gamma < 1`.
+    """Prove contraction ball invariance `e_{t+1} <= gamma * e_t + eps => e_{t+1} <= B` (`0 <= gamma < 1`).
 
-    When `code_ref` + `gamma_symbol` are supplied, `gamma` is extracted directly from the Python AST
-    of `code_ref` so the Z3 proof checks the real code constant rather than a restated assumption.
+    Anti-theater pairing: when `step_fn` or `code_ref` defines a runnable step operator (`step_symbol`
+    or a single `step*` function in `code_ref`), Hypothesis first tests `||step(x) - step(y)|| <= gamma * ||x - y||`
+    on the live operator so an expansive damping formula like `z + gamma * (4 * z)` cannot pass!
+    When no step operator is supplied, `scope` explicitly records conditional invariance given `Lip(f) <= gamma`.
     """
     import z3
 
@@ -1111,6 +1206,44 @@ def check_contraction_ball(
                 "error": f"{name}: constant {gamma_symbol!r} not found in AST of {code_ref}",
             }
         gamma = ast_consts[gamma_symbol]
+
+    discovered_step = step_fn
+    if discovered_step is None and code_ref is not None and Path(code_ref).is_file():
+        try:
+            ref_mod = _load_python_file(Path(code_ref), "formal_cref")
+            if step_symbol:
+                if not hasattr(ref_mod, step_symbol):
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "contraction_ball",
+                        "name": name,
+                        "error": f"{name}: step_symbol {step_symbol!r} not found in {code_ref}",
+                    }
+                discovered_step = getattr(ref_mod, step_symbol)
+            else:
+                step_cands = [
+                    obj
+                    for k, obj in sorted(vars(ref_mod).items())
+                    if callable(obj)
+                    and not inspect.isclass(obj)
+                    and getattr(obj, "__module__", None) == ref_mod.__name__
+                    and (k == "step" or k.startswith("step_"))
+                    and _callable_arity(obj)[0] in (1, 2)
+                ]
+                if len(step_cands) == 1:
+                    discovered_step = step_cands[0]
+        except Exception:
+            discovered_step = None
+
+    if discovered_step is not None and gamma is not None and 0.0 <= float(gamma) < 1.0:
+        emp_res = check_empirical_contraction(
+            discovered_step, float(gamma), name=f"{name}:empirical_step"
+        )
+        if not emp_res["ok"]:
+            emp_res["check"] = "contraction_ball"
+            emp_res["scope"] = "empirical_contraction_falsified"
+            return emp_res
 
     g_var, eps_var, e_t, e_next, ball = z3.Reals("gamma eps e_t e_next B")
     premises = [e_t >= 0, e_t <= ball, e_next >= 0]
@@ -1147,9 +1280,17 @@ def check_contraction_ball(
     )
     res = prove_unsat(premises, negated, name=name)
     res["check"] = "contraction_ball"
+    res["scope"] = (
+        "empirically_tested_and_z3_ball_invariant"
+        if discovered_step is not None
+        else "conditional_ball_invariance_given_contraction_modulus"
+    )
     if gamma is not None:
         res["verified_gamma"] = float(gamma)
     return res
+
+
+check_ball_invariance_given_contraction = check_contraction_ball
 
 
 def check_lipschitz_margin(
@@ -1221,6 +1362,9 @@ _LEAN_BYPASS_RE = re.compile(
     r"|\b(unsafe)\s+(?:def|theorem|lemma|abbrev)\b"
 )
 _LEAN_AXIOMS_LINE_RE = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
+_LEAN_TRIVIAL_TRUE_RE = re.compile(
+    r"\b(?:theorem|lemma)\s+([A-Za-z_][\w'.]*)(?:(?!:=).)*:\s*True\s*:=", re.S
+)
 _LEAN_CODE_SYM_RE = re.compile(r"@code_symbol:\s*([A-Za-z_][\w.]*)")
 _LEAN_CODE_CONST_RE = re.compile(r"@code_const:\s*([A-Za-z_][\w.]*)\s*=\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
 
@@ -1469,6 +1613,7 @@ def check_lean(
     code_ref: str | Path | None = None,
     code_symbols: Sequence[str] = (),
     code_constants: dict[str, float] | None = None,
+    expected_types: dict[str, str] | None = None,
     run_compiler: bool = True,
     require_lean_bin: bool = False,
     timeout: int = 90,
@@ -1558,9 +1703,18 @@ def check_lean(
             else:
                 warnings.append(f"[solve-deferred] {entry}")
 
+        for m in _LEAN_TRIVIAL_TRUE_RE.finditer(cleaned):
+            ln = cleaned.count("\n", 0, m.start()) + 1
+            tmsg = f"{lf.name}:{ln}: theorem '{m.group(1)}' proves trivial placeholder ': True'"
+            if mode == "paper":
+                errors.append(tmsg)
+            else:
+                warnings.append(f"[solve-placeholder] {tmsg}")
+
     lean_bin = shutil.which("lean")
     lake_bin = shutil.which("lake")
     verification_status = "machine_checked"
+    exp_types = dict(expected_types or {})
     if run_compiler and lean_bin:
         win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         for lf in lean_files:
@@ -1569,11 +1723,13 @@ def check_lean(
             raw_src, q_thms = file_theorems[lf]
             lake_root = _find_lake_root(lf) if lake_bin else None
             flags = ["-DwarningAsError=true"] if mode == "paper" else []
-            # In paper mode, append `#print axioms` checks via `--stdin` so zero temp files pollute the repo
-            # while verifying every theorem uses only `{propext, Classical.choice, Quot.sound}`.
-            use_stdin = mode == "paper" and bool(q_thms)
+            use_stdin = (mode == "paper" and bool(q_thms)) or bool(exp_types)
             if use_stdin:
-                stdin_payload = raw_src + "\n" + "\n".join(f"#print axioms {t}" for t in q_thms) + "\n"
+                extra_cmds = [f"#print axioms {t}" for t in q_thms]
+                for t_key in exp_types:
+                    if t_key in q_thms or any(qt.endswith(f".{t_key}") for qt in q_thms):
+                        extra_cmds.append(f"#check @{t_key}")
+                stdin_payload = raw_src + "\n" + "\n".join(extra_cmds) + "\n"
                 target_args = ["--stdin"]
             else:
                 stdin_payload = None
@@ -1612,6 +1768,14 @@ def check_lean(
                         errors.append(
                             f"{lf.name}: theorem '{thm_name}' depends on non-standard axiom(s): {', '.join(non_std)}"
                         )
+                norm_out = " ".join(combined_out.split())
+                for t_key, exp_sig in exp_types.items():
+                    if t_key in q_thms or any(qt.endswith(f".{t_key}") for qt in q_thms):
+                        norm_exp = " ".join(exp_sig.split())
+                        if norm_exp not in norm_out:
+                            errors.append(
+                                f"{lf.name}: `#check @{t_key}` type mismatch: expected {norm_exp!r} in {norm_out!r}"
+                            )
         infos.append(f"lean_compiler: verified {len(lean_files)} file(s) via {Path(lean_bin).name}")
     else:
         verification_status = "unverified_no_lean_binary" if not lean_bin else "structural_only"

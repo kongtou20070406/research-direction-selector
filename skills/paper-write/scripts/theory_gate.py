@@ -876,13 +876,20 @@ def check_bindings(paper, sources, bindings, error, warn=None, *, cfg=None, no_s
             has_thm = bool(name and re.search(r"\b(?:theorem|lemma)\s+" + re.escape(name) + r"(?![\w'.])", code))
             if not has_thm:
                 problems.append(f"theorem or lemma {name!r} is missing from {lean}")
+            elif re.search(r"\b(?:theorem|lemma)\s+" + re.escape(name) + r"(?![\w'.])(?:(?!:=).)*:\s*True\s*:=", code, re.S):
+                t_msg = f"{lean}:{name} proves trivial placeholder proposition 'True'"
+                if no_sorry:
+                    problems.append(t_msg)
+                else:
+                    warn("lean_bindings", path, line, t_msg)
             gap_tokens = set(re.findall(r"\b(?:sorryAx|sorry|admit|native_decide|axiom)\b", code))
             gap_tokens.update(re.findall(r"@\[\s*(implemented_by|extern)\b", code))
             gap_tokens.update(re.findall(r"\b(unsafe)\s+(?:def|theorem|lemma|abbrev)\b", code))
             gaps = sorted(gap_tokens)
+            lean_type = str(binding.get("lean_type") or "").strip()
             if gaps:
                 problems.append(f"{lean} contains " + " and ".join(gaps))
-            elif verify_kernel and has_thm:
+            elif (verify_kernel or bool(lean_type)) and has_thm:
                 if lean_bin:
                     lake_root = _find_lake_root(lean_path) if lake_bin else None
                     cmd = (
@@ -892,11 +899,12 @@ def check_bindings(paper, sources, bindings, error, warn=None, *, cfg=None, no_s
                     )
                     cwd = str(lake_root or lean_path.resolve().parent)
                     win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+                    extra_lean = f"\n#print axioms {name}\n" + (f"#check @{name}\n" if lean_type else "")
                     try:
                         proc = subprocess.run(
                             cmd,
                             cwd=cwd,
-                            input=raw_lean + f"\n#print axioms {name}\n",
+                            input=raw_lean + extra_lean,
                             capture_output=True,
                             text=True,
                             encoding="utf-8",
@@ -916,6 +924,8 @@ def check_bindings(paper, sources, bindings, error, warn=None, *, cfg=None, no_s
                                 problems.append(
                                     f"{lean}:{thm_n} depends on non-standard axiom(s): {', '.join(non_std)}"
                                 )
+                        if lean_type and " ".join(lean_type.split()) not in " ".join(out_txt.split()):
+                            problems.append(f"{lean}:{name} `#check @{name}` type does not match {lean_type!r}")
                     except subprocess.TimeoutExpired:
                         problems.append(f"{lean} timed out during Lean kernel check")
                 else:

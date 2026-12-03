@@ -187,11 +187,31 @@ def test_layer2_z3_contraction_lipschitz_vacuous_guard_and_ast_constant_binding(
     bad_ball = fc.check_contraction_ball(gamma=0.75, eps=1.0, radius=2.0)
     assert bad_ball["ok"] is False and "e_next" in bad_ball["counterexample"]
 
-    # Derive contraction factor directly from reference AST instead of restated assumption.
+    # Derive contraction factor from reference AST AND falsify live step(z) via Hypothesis (#23.4)!
     ref_py = tmp_path / "reference_step.py"
-    ref_py.write_text("DAMPING_GAMMA = 0.25\nUNSTABLE_GAMMA = 1.05\n", encoding="utf-8")
-    assert fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="DAMPING_GAMMA")["ok"] is True
+    ref_py.write_text(
+        "DAMPING_GAMMA = 0.25\n"
+        "UNSTABLE_GAMMA = 1.05\n"
+        "def step_contract(z):\n"
+        "    return DAMPING_GAMMA * z\n",
+        encoding="utf-8",
+    )
+    res_contract = fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="DAMPING_GAMMA")
+    assert res_contract["ok"] is True and res_contract["scope"] == "empirically_tested_and_z3_ball_invariant"
     assert fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="UNSTABLE_GAMMA")["ok"] is False
+
+    # Expansive step `z + gamma * (4 * z) == 2z` with `gamma = 0.25` MUST FAIL empirical contraction!
+    expansive_py = tmp_path / "expansive_damping.py"
+    expansive_py.write_text(
+        "gamma = 0.25\n"
+        "def step(z):\n"
+        "    return z + gamma * (4.0 * z)\n",
+        encoding="utf-8",
+    )
+    res_expansive = fc.check_contraction_ball(code_ref=expansive_py, gamma_symbol="gamma")
+    assert res_expansive["ok"] is False
+    assert res_expansive["scope"] == "empirical_contraction_falsified"
+    assert res_expansive["counterexample"]["empirical_lipschitz"] > 1.5
 
     # Lipschitz margin positive & negative
     assert fc.check_lipschitz_margin(step_lipschitz=0.8, damping=0.5, max_lipschitz=0.9)["ok"] is True
@@ -274,7 +294,14 @@ def test_layer3_lean_solve_vs_paper_bypass_tokens_and_ast_code_ref(tmp_path):
     bad_const = fc.check_code_ref_ast(ref_py, code_constants={"GAMMA": 0.5})
     assert bad_const["ok"] is False and "GAMMA" in bad_const["error"]
 
-    # Clean Lean proof + matching AST symbol & constant passes in paper mode!
+    # Trivial placeholder `: True` theorem is rejected in paper mode (#23.5) and `#check @thm` verifies type!
+    trivial_true = tmp_path / "TrivialTrue.lean"
+    trivial_true.write_text("theorem main_bound : True := trivial\n", encoding="utf-8")
+    assert fc.check_lean(trivial_true, mode="solve", run_compiler=False)["ok"] is True
+    triv_paper = fc.check_lean(trivial_true, mode="paper", run_compiler=False)
+    assert triv_paper["ok"] is False and any("trivial placeholder ': True'" in e for e in triv_paper["errors"])
+
+    # Clean Lean proof + matching AST symbol, constant, and `#check` signature passes in paper mode!
     clean_lean = tmp_path / "Clean.lean"
     clean_lean.write_text("theorem step_id (n : Nat) : n + 0 = n := by simp\n", encoding="utf-8")
     clean_res = fc.check_lean(
@@ -283,8 +310,12 @@ def test_layer3_lean_solve_vs_paper_bypass_tokens_and_ast_code_ref(tmp_path):
         code_ref=ref_py,
         code_symbols=["step_contraction"],
         code_constants={"GAMMA": 0.25},
+        expected_types={"step_id": "Nat"},
     )
     assert clean_res["ok"] is True, clean_res
+    if shutil.which("lean"):
+        wrong_sig = fc.check_lean(clean_lean, mode="paper", expected_types={"step_id": "String -> Bool"})
+        assert wrong_sig["ok"] is False and any("type mismatch" in e for e in wrong_sig["errors"])
 
     # theory_gate check_bindings also rejects sorryAx and commented-out code_symbols via AST!
     (tmp_path / "sec.tex").write_text(

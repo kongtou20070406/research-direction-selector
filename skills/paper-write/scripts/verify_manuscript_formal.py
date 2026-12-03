@@ -62,7 +62,8 @@ def _load_project_banned_jargon(base_dir: Path | None) -> list[re.Pattern]:
 
 
 _ALGEBRAIC_BINDING_KEYS = frozenset({
-    "claim", "quote", "sentence",
+    "claim", "quote", "sentence", "claim_verdict", "verdict", "polarity",
+    "ci_of", "diff", "diff_order",
     "ci_low", "ci_high", "ci", "ci95", "ci_95", "ci_low_key", "ci_high_key", "ci_key",
     "baseline_value", "our_value", "baseline_key", "our_key", "claim_kind",
 })
@@ -934,17 +935,36 @@ def check_review_coverage(data: dict, prior: dict | None, draft_dir: Path, fmt: 
 
 
 _ALG_ABBREV_RE = re.compile(r"\b(?:et\s+al|e\.g|i\.e|vs|Figs?|Tabs?|Eqs?|Secs?|App|Refs?)\.", re.I)
-_SUPERIORITY_EN_RE = re.compile(
-    r"\b(?:statistically\s+significant(?:ly)?|"
-    r"significantly\s+(?:outperforms?|improves?|surpasses?|beats?|exceeds?|reduces?|lowers?|cuts?|better|higher|lower|faster)|"
-    r"(?:clearly|consistently|substantially|markedly|strictly)\s+(?:outperforms?|surpasses?|beats?|improves?|reduces?)|"
-    r"outperforms?|surpasses?|beats?)\b",
+_COMP_PRED_EN_RE = re.compile(
+    r"\b(?:"
+    r"statistically\s+significant(?:ly)?|"
+    r"(?:(?:significantly|clearly|consistently|substantially|markedly|strictly)\s+)?"
+    r"(?:outperforms?|surpasses?|beats?|dominates?|exceeds?)|"
+    r"significantly\s+(?:improves?|reduces?|lowers?|cuts?)|"
+    r"(?:is|are)\s+(?:(?:significantly|substantially|clearly|strictly)\s+)?"
+    r"(?:better|stronger|faster|more\s+accurate|lower[- ]error)\s+than"
+    r")\b",
     re.I,
 )
-_SUPERIORITY_ZH_RE = re.compile(
-    r"(?:显著(?:优于|提升|超过|领先|降低|减少|改善)|全面(?:领先|优于|超越)|"
-    r"明显(?:优于|超过|领先|降低)|稳定(?:优于|领先|超越)|优于|超越)"
+_COMP_PRED_ZH_RE = re.compile(
+    r"(?:显著|明显|全面|稳定)?(?:优于|超越|领先|胜过)|"
+    r"(?:显著(?:提升|超过|降低|减少|改善))"
 )
+_SELF_OBJ_EN_RE = re.compile(
+    r"^\s*(?:over\s+|against\s+|than\s+)?(?:our\b|ours\b|us\b|this\s+(?:model|method|approach|paper|work|estimator|system)\b)",
+    re.I,
+)
+_RIVAL_SUBJ_EN_RE = re.compile(
+    r"\b(?:baseline|rival|competitor|prior\s+(?:work|method|model)|existing\s+(?:method|model))s?\b",
+    re.I,
+)
+_SELF_SUBJ_EN_RE = re.compile(
+    r"\b(?:our|ours|we|this\s+(?:model|method|approach|paper|work|estimator|system))\b",
+    re.I,
+)
+_SELF_OBJ_ZH_RE = re.compile(r"^\s*(?:本文|本方法|本模型|我们)")
+_RIVAL_SUBJ_ZH_RE = re.compile(r"(?:基线|现有方法|已有方法|对手|对比方法)")
+_SELF_SUBJ_ZH_RE = re.compile(r"(?:本文|本方法|本模型|我们)")
 _NEG_PREFIX_EN_RE = re.compile(
     r"\b(?:not|never|neither|no|nor|without|cannot|can't|fails?\s+to|failed\s+to|did\s+not|does\s+not|do\s+not)\b\s*"
     r"(?:[A-Za-z\-]+\s+){0,3}$",
@@ -956,6 +976,7 @@ _NULL_CI_RE = re.compile(
     r"置信区间(?:包含零|跨零|含零)",
     re.I,
 )
+_TYPED_VERDICTS = frozenset({"superior", "null", "inferior"})
 
 _SAVING_PCT_PATTERNS = (
     re.compile(r"\b(?:saves?|reduces?|cuts?|lowers?|decreases?|drops?)\b[^.!?;%\n]{0,40}?([+\-]?\d+(?:\.\d+)?)%", re.I),
@@ -994,16 +1015,36 @@ def _split_claim_sentences(text: str) -> list[str]:
     return out
 
 
-def _find_superiority_claim(sentence: str) -> str | None:
-    for rx, neg_rx in ((_SUPERIORITY_EN_RE, _NEG_PREFIX_EN_RE), (_SUPERIORITY_ZH_RE, _NEG_PREFIX_ZH_RE)):
-        for m in rx.finditer(sentence):
-            prefix = sentence[max(0, m.start() - 48) : m.start()]
-            # Restrict negation lookback to the current clause.
-            clause = re.split(r"[,;，；:：]", prefix)[-1]
-            if neg_rx.search(clause):
-                continue
-            return m.group(0)
-    return None
+def _classify_prose_polarity(sentence: str) -> tuple[str | None, str]:
+    """Return `(polarity, matched_phrase)` where polarity is `'superior'`, `'inferior'`, `'null'`, or `None`."""
+    for m in _COMP_PRED_EN_RE.finditer(sentence):
+        prefix = sentence[max(0, m.start() - 64) : m.start()]
+        clause = re.split(r"[,;，；:：]", prefix)[-1]
+        if _NEG_PREFIX_EN_RE.search(clause):
+            continue
+        suffix = sentence[m.end() : m.end() + 48]
+        if _SELF_OBJ_EN_RE.search(suffix) or (
+            _RIVAL_SUBJ_EN_RE.search(clause) and not _SELF_SUBJ_EN_RE.search(clause)
+        ):
+            return "inferior", m.group(0)
+        return "superior", m.group(0)
+
+    for m in _COMP_PRED_ZH_RE.finditer(sentence):
+        prefix = sentence[max(0, m.start() - 32) : m.start()]
+        clause = re.split(r"[,;，；:：]", prefix)[-1]
+        if _NEG_PREFIX_ZH_RE.search(clause):
+            continue
+        suffix = sentence[m.end() : m.end() + 24]
+        if _SELF_OBJ_ZH_RE.search(suffix) or (
+            _RIVAL_SUBJ_ZH_RE.search(clause) and not _SELF_SUBJ_ZH_RE.search(clause)
+        ):
+            return "inferior", m.group(0)
+        return "superior", m.group(0)
+
+    m_null = _NULL_CI_RE.search(sentence)
+    if m_null:
+        return "null", m_null.group(0)
+    return None, ""
 
 
 def _extract_ci_from_obj(obj: object) -> tuple[float, float] | None:
@@ -1063,6 +1104,43 @@ def _is_lower_better(item: dict, parent: dict | None) -> bool:
     return False
 
 
+def _extract_ci_semantics(item: dict, parent: dict | None) -> tuple[str | None, str | None]:
+    """Return `(ci_of, diff_order)` where `ci_of` in `{'diff','absolute',None}` and `diff_order` in `{'ours_minus_base','base_minus_ours',None}`."""
+    ci_of: str | None = None
+    diff_order: str | None = None
+    for src in (item, parent or {}):
+        raw_of = str(src.get("ci_of") or "").strip().lower()
+        if raw_of in {"diff", "paired_diff", "difference"}:
+            ci_of = "diff"
+            break
+        if raw_of in {"absolute", "metric", "point"}:
+            ci_of = "absolute"
+            break
+    for src in (item, parent or {}):
+        d_cand = src.get("diff") if isinstance(src.get("diff"), str) else src.get("diff_order")
+        raw_d = str(d_cand or "").strip().lower()
+        if raw_d in {"ours_minus_base", "ours-base", "ours_minus_baseline"}:
+            diff_order = "ours_minus_base"
+            ci_of = ci_of or "diff"
+            break
+        if raw_d in {"base_minus_ours", "base-ours", "baseline_minus_ours"}:
+            diff_order = "base_minus_ours"
+            ci_of = ci_of or "diff"
+            break
+    return ci_of, diff_order
+
+
+def _declared_claim_verdict(item: dict) -> str | None:
+    for k in ("claim_verdict", "verdict", "polarity"):
+        v = str(item.get(k) or "").strip().lower()
+        if v in _TYPED_VERDICTS:
+            return v
+    raw_claim = str(item.get("claim") or "").strip().lower()
+    if raw_claim in _TYPED_VERDICTS:
+        return raw_claim
+    return None
+
+
 def _verify_ci_against_sentences(
     rel_file: str,
     sentences: list[str],
@@ -1070,17 +1148,61 @@ def _verify_ci_against_sentences(
     ci_high: float,
     *,
     lower_better: bool,
+    ci_of: str | None = None,
+    diff_order: str | None = None,
+    declared_verdict: str | None = None,
 ) -> list[str]:
     errs: list[str] = []
     if ci_low > ci_high:
         return [f"Algebraic CI error in {rel_file}: inverted 95% CI [{ci_low}, {ci_high}] (ci_low > ci_high)"]
+    if ci_of == "absolute" and declared_verdict is None:
+        return []
+
     crosses_zero = ci_low <= 0.0 <= ci_high
+    flip = (diff_order == "ours_minus_base" and lower_better) or (
+        diff_order == "base_minus_ours" and not lower_better
+    )
+    eff_low, eff_high = (-ci_high, -ci_low) if flip else (ci_low, ci_high)
+    has_diff_sign = (ci_of == "diff") and (diff_order in {"ours_minus_base", "base_minus_ours"})
+
+    if declared_verdict is not None:
+        if declared_verdict == "superior":
+            if crosses_zero:
+                errs.append(
+                    f"Algebraic CI contradiction in {rel_file}: declared 'superior' claim contradicts "
+                    f"95% CI [{ci_low}, {ci_high}] crossing zero"
+                )
+            elif has_diff_sign and eff_high < 0.0:
+                errs.append(
+                    f"Algebraic CI sign contradiction in {rel_file}: declared 'superior' claim contradicts "
+                    f"paired diff 95% CI [{ci_low}, {ci_high}] (diff={diff_order}, "
+                    f"direction={'lower' if lower_better else 'higher'} => ours is worse than baseline)"
+                )
+        elif declared_verdict == "null":
+            if not crosses_zero:
+                errs.append(
+                    f"Algebraic CI contradiction in {rel_file}: declared 'null' claim contradicts "
+                    f"95% CI [{ci_low}, {ci_high}] excluding zero"
+                )
+        elif declared_verdict == "inferior":
+            if crosses_zero:
+                errs.append(
+                    f"Algebraic CI contradiction in {rel_file}: declared 'inferior' claim contradicts "
+                    f"95% CI [{ci_low}, {ci_high}] crossing zero"
+                )
+            elif has_diff_sign and eff_low > 0.0:
+                errs.append(
+                    f"Algebraic CI sign contradiction in {rel_file}: declared 'inferior' claim contradicts "
+                    f"paired diff 95% CI [{ci_low}, {ci_high}] (ours is better than baseline)"
+                )
+        return errs
+
     for sent in sentences:
-        sup_hit = _find_superiority_claim(sent)
+        polarity, hit = _classify_prose_polarity(sent)
         claims_zero_ci = bool(_NULL_CI_RE.search(sent))
-        if crosses_zero and sup_hit is not None:
+        if crosses_zero and polarity == "superior":
             errs.append(
-                f"Algebraic CI contradiction in {rel_file}: sentence claims directional superiority ({sup_hit!r}) "
+                f"Algebraic CI contradiction in {rel_file}: sentence claims directional superiority ({hit!r}) "
                 f"while bound 95% CI [{ci_low}, {ci_high}] crosses zero"
             )
         elif not crosses_zero and claims_zero_ci:
@@ -1088,16 +1210,17 @@ def _verify_ci_against_sentences(
                 f"Algebraic CI contradiction in {rel_file}: sentence states CI includes zero while bound 95% CI "
                 f"[{ci_low}, {ci_high}] excludes zero"
             )
-        elif sup_hit is not None and not crosses_zero:
-            if lower_better and ci_low > 0.0:
+        elif not crosses_zero and has_diff_sign:
+            if polarity == "superior" and eff_high < 0.0:
                 errs.append(
-                    f"Algebraic CI sign contradiction in {rel_file}: superiority claim ({sup_hit!r}) contradicts "
-                    f"lower-is-better diff 95% CI [{ci_low}, {ci_high}] > 0 (ours is worse than baseline)"
+                    f"Algebraic CI sign contradiction in {rel_file}: superiority claim ({hit!r}) contradicts "
+                    f"{'lower' if lower_better else 'higher'}-is-better diff ({diff_order}) 95% CI "
+                    f"[{ci_low}, {ci_high}] (ours is worse than baseline)"
                 )
-            elif not lower_better and ci_high < 0.0:
+            elif polarity == "inferior" and eff_low > 0.0:
                 errs.append(
-                    f"Algebraic CI sign contradiction in {rel_file}: superiority claim ({sup_hit!r}) contradicts "
-                    f"higher-is-better diff 95% CI [{ci_low}, {ci_high}] < 0 (ours is worse than baseline)"
+                    f"Algebraic CI sign contradiction in {rel_file}: inferiority claim ({hit!r}) contradicts "
+                    f"paired diff 95% CI [{ci_low}, {ci_high}] (ours is better than baseline)"
                 )
     return errs
 
@@ -1237,9 +1360,15 @@ def check_algebraic_claims(
         doc_text = read_section(target_file).replace(r"\%", "%") if fmt == "tex" else read_section(target_file)
         all_sents = _split_claim_sentences(doc_text)
 
-        explicit_claim = item.get("claim") or item.get("quote") or item.get("sentence")
-        if isinstance(explicit_claim, str) and explicit_claim.strip():
-            claim_q = explicit_claim.strip()
+        declared_verdict = _declared_claim_verdict(item)
+        raw_claim_field = item.get("claim")
+        explicit_quote = item.get("quote") or item.get("sentence") or (
+            raw_claim_field
+            if isinstance(raw_claim_field, str) and raw_claim_field.strip().lower() not in _TYPED_VERDICTS
+            else None
+        )
+        if isinstance(explicit_quote, str) and explicit_quote.strip():
+            claim_q = explicit_quote.strip()
             if claim_q not in doc_text:
                 errors.append(f"Binding #{idx}: bound claim {claim_q!r} not found in {rel_file}")
                 continue
@@ -1253,7 +1382,7 @@ def check_algebraic_claims(
         lobj = _load_ledger(str(item["ledger"])) if "ledger" in item else None
         key_str = str(item.get("key") or "")
         parent_dict = _resolve_parent_dict(lobj, key_str) if lobj is not None else None
-        lower_better = _is_lower_better(item, parent_dict)
+        ci_meta_dict = parent_dict
 
         # 1. Extract CI if bound directly, via key, or on parent object (skip raw ci_low/ci_high leaf rows handled in pairs).
         leaf = key_str.rsplit(".", 1)[-1] if key_str else ""
@@ -1265,6 +1394,7 @@ def check_algebraic_claims(
                         float(_resolve_json_key(lobj, str(item["ci_low_key"]))),
                         float(_resolve_json_key(lobj, str(item["ci_high_key"]))),
                     )
+                    ci_meta_dict = _resolve_parent_dict(lobj, str(item["ci_low_key"]))
                 except (KeyError, TypeError, ValueError) as exc:
                     errors.append(f"Binding #{idx}: failed resolving CI keys: {exc}")
             elif "ci_key" in item:
@@ -1272,18 +1402,31 @@ def check_algebraic_claims(
                     cobj = _resolve_json_key(lobj, str(item["ci_key"]))
                     if isinstance(cobj, (list, tuple)) and len(cobj) == 2:
                         ci_pair = (float(cobj[0]), float(cobj[1]))
+                        ci_meta_dict = _resolve_parent_dict(lobj, str(item["ci_key"]))
                     else:
                         ci_pair = _extract_ci_from_obj(cobj)
+                        if isinstance(cobj, dict):
+                            ci_meta_dict = cobj
                 except (KeyError, TypeError, ValueError) as exc:
                     errors.append(f"Binding #{idx}: failed resolving ci_key: {exc}")
             elif leaf not in {"ci_low", "ci_high", "ci95_low", "ci95_high"} and parent_dict is not None:
                 ci_pair = _extract_ci_from_obj(parent_dict)
 
-        if ci_pair is not None and target_sents:
+        lower_better = _is_lower_better(item, ci_meta_dict)
+        ci_of, diff_order = _extract_ci_semantics(item, ci_meta_dict)
+
+        if ci_pair is not None and (target_sents or declared_verdict is not None):
             checked += 1
             errors.extend(
                 _verify_ci_against_sentences(
-                    rel_file, target_sents, ci_pair[0], ci_pair[1], lower_better=lower_better
+                    rel_file,
+                    target_sents,
+                    ci_pair[0],
+                    ci_pair[1],
+                    lower_better=lower_better,
+                    ci_of=ci_of,
+                    diff_order=diff_order,
+                    declared_verdict=declared_verdict,
                 )
             )
 
@@ -1304,8 +1447,8 @@ def check_algebraic_claims(
         if b_val is not None and o_val is not None and (target_sents or "claim_kind" in item):
             checked += 1
             ratio_scopes = (
-                [explicit_claim.strip()]
-                if isinstance(explicit_claim, str) and explicit_claim.strip()
+                [explicit_quote.strip()]
+                if isinstance(explicit_quote, str) and explicit_quote.strip()
                 else target_sents
             )
             errors.extend(
@@ -1324,6 +1467,9 @@ def check_algebraic_claims(
             all_sents = _split_claim_sentences(doc_text)
             disps = list(grp.get("displays") or [])
             sents = [s for s in all_sents if any(d in s for d in disps)] if disps else all_sents
+            grp_item = grp.get("item") if isinstance(grp.get("item"), dict) else {}
+            grp_parent = grp.get("parent") if isinstance(grp.get("parent"), dict) else None
+            ci_of, diff_order = _extract_ci_semantics(grp_item, grp_parent)
             if sents:
                 checked += 1
                 errors.extend(
@@ -1332,7 +1478,10 @@ def check_algebraic_claims(
                         sents,
                         float(grp["low"]),
                         float(grp["high"]),
-                        lower_better=_is_lower_better(grp.get("item") or {}, grp.get("parent")),
+                        lower_better=_is_lower_better(grp_item, grp_parent),
+                        ci_of=ci_of,
+                        diff_order=diff_order,
+                        declared_verdict=_declared_claim_verdict(grp_item),
                     )
                 )
 
@@ -1347,7 +1496,9 @@ def check_algebraic_claims(
             continue
         top_ci = _extract_ci_from_obj(payload)
         if top_ci is not None:
-            lower_b = _is_lower_better(tbl, payload if isinstance(payload, dict) else None)
+            pdict = payload if isinstance(payload, dict) else None
+            lower_b = _is_lower_better(tbl, pdict)
+            ci_of, diff_order = _extract_ci_semantics(tbl, pdict)
             for directory in section_dirs(draft_dir, fmt):
                 for sec_f in sorted(directory.glob(f"*.{fmt}")):
                     rel = sec_f.relative_to(draft_dir).as_posix()
@@ -1355,7 +1506,13 @@ def check_algebraic_claims(
                     checked += 1
                     errors.extend(
                         _verify_ci_against_sentences(
-                            rel, _split_claim_sentences(txt), top_ci[0], top_ci[1], lower_better=lower_b
+                            rel,
+                            _split_claim_sentences(txt),
+                            top_ci[0],
+                            top_ci[1],
+                            lower_better=lower_b,
+                            ci_of=ci_of,
+                            diff_order=diff_order,
                         )
                     )
 
