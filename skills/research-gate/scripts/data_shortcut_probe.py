@@ -217,8 +217,9 @@ def check_stage2_oof_leak(
     rel_gap = 0.0 if abs(gap) <= 1e-9 or scale <= 1e-12 else (gap / scale)
     if scale > 1.0:
         raw_ok = rel_gap <= max_rel_gap
-    elif not higher_is_better and gap <= max_gap:
-        # Small-scale loss (e.g. MSE 0.02 vs 0.03): allow ordinary <=2x val gap, catch >2x memorization collapse.
+    elif scale <= max_gap and gap <= max_gap:
+        # Direction-symmetric near-zero regime (e.g. MSE 0.02 vs 0.03 or rare-event AP 0.03 vs 0.02):
+        # allow ordinary <=2x validation gap while catching >2x memorization collapse (e.g. 0.001 vs 0.04).
         raw_ok = rel_gap <= max(max_rel_gap, 0.50)
     else:
         raw_ok = (gap <= max_gap) and (rel_gap <= max_rel_gap)
@@ -297,12 +298,15 @@ def check_tuning_stall(
     window: int = 2,
     higher_is_better: bool = True,
     mode: str | None = None,
+    stage: str | None = None,
     program_path: str | Path | None = None,
     prop_id: str | None = None,
     decompose_out_dir: str | Path | None = None,
 ) -> dict:
     """Detect >=window consecutive low-gain mainline attempts and emit a solve-mode decomposition prescription."""
-    epistemic_mode = "paper" if (mode or "").strip().lower() == "paper" else "solve"
+    mode_norm = (mode or "").strip().lower()
+    stage_norm = (stage or "").strip().lower()
+    epistemic_mode = "paper" if (mode_norm == "paper" or stage_norm in {"stage2", "paper"}) else "solve"
     win = max(1, int(window))
     if len(scores) < win + 1:
         res: dict[str, Any] = {
@@ -388,6 +392,7 @@ _PROTOCOL_RE = re.compile(
     re.I,
 )
 _VALID_DIRECTIONS = frozenset({"min", "max", "lower", "higher", "up", "down", "↑", "↓", "lower_is_better", "higher_is_better"})
+_STAGE2_PRECISIONS = frozenset({"fp32", "ieee_fp32", "float32"})
 
 
 def _check_typed_table_dict(spec: dict) -> list[str]:
@@ -414,8 +419,17 @@ def _check_typed_table_dict(spec: dict) -> list[str]:
         n_seeds = item.get("n_seeds")
         seeds_list = item.get("seeds")
         seed_count = n_seeds if isinstance(n_seeds, int) else (len(seeds_list) if isinstance(seeds_list, list) else 0)
-        precision = str(item.get("precision") or item.get("dtype") or "").strip()
-        if seed_count < 1 or not precision:
+        precision = str(item.get("precision") or item.get("dtype") or "").strip().lower()
+        override = str(
+            item.get("protocol_override_reason")
+            or item.get("single_seed_justification")
+            or spec.get("protocol_override_reason")
+            or ""
+        ).strip()
+        if override:
+            if seed_count < 1 or not precision:
+                missing.append("seed_or_compute_protocol")
+        elif seed_count < 3 or precision not in _STAGE2_PRECISIONS:
             missing.append("seed_or_compute_protocol")
     return sorted(set(missing))
 
@@ -426,6 +440,7 @@ def check_stage2_table_plan(
     stage: str = "stage2",
     mode: str | None = None,
     repo_root: Path | None = None,
+    require_json: bool = False,
 ) -> dict:
     """Require Stage-2/paper runs to lock main-table mapping, baselines, metric direction, and seed/compute protocol."""
     exempt, epistemic_mode, effective_stage = _is_solve_exempt(stage, mode)
@@ -442,7 +457,10 @@ def check_stage2_table_plan(
     resolved = Path(plan_path) if plan_path is not None else None
     if resolved is None and repo_root is not None:
         root = Path(repo_root)
-        for rel in ("TABLE_PLAN.json", "docs/table_plan.json", "TABLE_PLAN.md", "docs/table_plan.md"):
+        cands = ("TABLE_PLAN.json", "docs/table_plan.json") if require_json else (
+            "TABLE_PLAN.json", "docs/table_plan.json", "TABLE_PLAN.md", "docs/table_plan.md"
+        )
+        for rel in cands:
             cand = root / rel
             if cand.is_file():
                 resolved = cand
@@ -456,11 +474,22 @@ def check_stage2_table_plan(
             "plan_path": str(resolved) if resolved else "",
             "missing": ["table_plan_file"],
             "action": (
-                "Create TABLE_PLAN.json / TABLE_PLAN.md or pass --table-plan <file> locking Table 1..N mapping, "
-                "matched baselines, metric direction (↑/↓ or min/max), and seed/compute protocol before Stage-2 paper runs"
+                "Create TABLE_PLAN.json (recommended) or TABLE_PLAN.md locking Table 1..N mapping, "
+                "matched baselines, metric direction (min/max or ↑/↓), n_seeds>=3, and precision='fp32' before Stage-2 paper runs"
             ),
         }
+    if require_json and resolved.suffix.lower() != ".json":
+        return {
+            "ok": False,
+            "mode": "stage2_table_plan",
+            "epistemic_mode": "paper",
+            "stage": "stage2",
+            "plan_path": str(resolved),
+            "missing": ["typed_json_plan_required"],
+            "action": "Convert legacy Markdown table plan to typed TABLE_PLAN.json (metric, direction, methods, n_seeds>=3, precision='fp32')",
+        }
     text = resolved.read_text(encoding="utf-8-sig", errors="replace")
+    advisory_warning: str | None = None
     if resolved.suffix.lower() == ".json":
         try:
             spec = json.loads(text)
@@ -469,6 +498,10 @@ def check_stage2_table_plan(
         else:
             missing = _check_typed_table_dict(spec) if isinstance(spec, dict) else ["invalid_table_plan_schema"]
     else:
+        advisory_warning = (
+            "Legacy Markdown table plan accepted; prefer typed TABLE_PLAN.json "
+            "(metric, direction, methods, n_seeds>=3, precision='fp32') for algebraic Stage-2 verification"
+        )
         missing = []
         non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         if not _TABLE_REF_RE.search(text):
@@ -488,7 +521,7 @@ def check_stage2_table_plan(
             missing.append("metric_direction")
         if not _PROTOCOL_RE.search(text):
             missing.append("seed_or_compute_protocol")
-    return {
+    out_rep: dict[str, Any] = {
         "ok": not missing,
         "mode": "stage2_table_plan",
         "epistemic_mode": "paper",
@@ -497,6 +530,9 @@ def check_stage2_table_plan(
         "missing": missing,
         "action": "OK" if not missing else f"Lock Stage-2 main-table skeleton before multi-seed GPU runs (missing: {', '.join(missing)})",
     }
+    if advisory_warning:
+        out_rep["advisory_warning"] = advisory_warning
+    return out_rep
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -529,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prop-id", default=None, help="Target proposition id in --program for stall decomposition")
     ap.add_argument("--decompose-out-dir", type=Path, default=None, help="Optional directory to write 3-angle attack briefs on stall")
     ap.add_argument("--check-table-plan", type=Path, default=None, help="Verify Stage-2 main-table skeleton / JSON plan")
+    ap.add_argument("--require-json-plan", action="store_true", help="Require typed TABLE_PLAN.json rather than legacy Markdown")
     ap.add_argument("--stage", choices=("explore", "solve", "stage1", "stage2", "paper"), default=None)
     args = ap.parse_args(argv)
 
@@ -543,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
                 stage=effective_stage,
                 mode=args.mode,
                 repo_root=Path.cwd(),
+                require_json=args.require_json_plan,
             )
         )
     if args.check_oof_gap:
@@ -578,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
             window=args.window,
             higher_is_better=not args.lower_is_better,
             mode=args.mode,
+            stage=args.stage,
             program_path=args.program,
             prop_id=args.prop_id,
             decompose_out_dir=args.decompose_out_dir,

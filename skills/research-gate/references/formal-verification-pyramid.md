@@ -12,13 +12,15 @@ Start with the fastest decidable check that can falsify a broken assumption befo
 
 ## Pattern A: Hypothesis Property Tests for PyTorch (Zero Disk Residue)
 
-Set `HYPOTHESIS_STORAGE_DIRECTORY` to a temporary folder *before* importing `hypothesis` and pass `@settings(database=None, max_examples=40, deadline=None)` in pure IEEE FP32 when asserting exact `0.0` causal blindness or zero-residual fixpoints:
+Call `set_hypothesis_home_dir(...)` on an ephemeral temp directory (`pytest` loads the Hypothesis plugin before module body `os.environ` assignments) and pass `@settings(database=None, max_examples=40, deadline=None)` in pure IEEE FP32 when asserting exact `0.0` causal blindness or zero-residual fixpoints:
 
 ```python
-import os, tempfile
-os.environ.setdefault("HYPOTHESIS_STORAGE_DIRECTORY", tempfile.mkdtemp(prefix="rds_hyp_"))
+import tempfile
 from hypothesis import given, settings, strategies as st
+from hypothesis.configuration import set_hypothesis_home_dir
 import torch
+
+set_hypothesis_home_dir(tempfile.mkdtemp(prefix="rds_hyp_"))
 
 @settings(database=None, max_examples=40, deadline=None)
 @given(vals=st.lists(st.floats(-20.0, 20.0, allow_nan=False, allow_infinity=False), min_size=12, max_size=12))

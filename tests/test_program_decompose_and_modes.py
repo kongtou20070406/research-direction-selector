@@ -139,13 +139,36 @@ def test_program_decompose_generates_valid_3_angle_pack_and_dispatch_dry_runs(tm
         assert "--ephemeral" in dry["codex"]
         assert "read-only" in dry["codex"]
 
-    # Verify --apply wrote valid route + composable children (W3.1, W3.2) tracked by check() and review()
+    # Verify default --apply (without authored --child statements) lands draft=true, tractable=false
+    # so invented placeholder text never masquerades as ready_leaves!
     updated = program.load(prog_path)
-    errors, _ = program.check(updated)
+    errors, warnings = program.check(updated)
     assert errors == []
-    agenda = program.review(updated, today="2026-12-03")
-    assert "W3.1" in agenda["ready_leaves"]
-    assert "W3" not in agenda["too_big"]
+    assert any("draft proposition W3.1" in w for w in warnings)
+    agenda_draft = program.review(updated, today="2026-12-03")
+    assert "W3.1" not in agenda_draft["ready_leaves"]
+    assert "W3" not in agenda_draft["too_big"]
+
+    # Once Lead/reviewer-authored --child statements are supplied, W3.1 lands tractable=true and enters ready_leaves
+    authored_path = tmp_path / "authored_program.json"
+    authored_path.write_text(json.dumps(_sample_program(), ensure_ascii=False), encoding="utf-8")
+    assert program.main([
+        "decompose",
+        str(authored_path),
+        "--id",
+        "W3",
+        "--child",
+        "W3.1=1-step contraction holds under zero contact noise",
+        "--child",
+        "W3.2=Contraction composes across H=64 steps under bounded disturbance",
+        "--apply",
+        "--json",
+    ]) == 0
+    capsys.readouterr()
+    authored_prog = program.load(authored_path)
+    errs_auth, warns_auth = program.check(authored_prog)
+    assert errs_auth == [] and not any("draft proposition" in w for w in warns_auth)
+    assert "W3.1" in program.review(authored_prog, today="2026-12-03")["ready_leaves"]
 
     # Demoting a previously tractable leaf when --apply splits it also passes check()
     leaf_prog = _sample_program()
@@ -184,6 +207,46 @@ def test_program_anti_theater_lean_sorry_anchor_refuted_and_split_contradiction(
     (proofs / "RealProof.lean").write_text("theorem real_bound : 1 + 1 = 2 := rfl\n", encoding="utf-8")
     p_lean["claims"][0]["evidence"] = ["proofs/RealProof.lean"]
     assert program.check(p_lean, root=tmp_path)[0] == []
+
+    # String-literal "--" before sorry and modifier-prefixed `private axiom` MUST be caught;
+    # nested Lean 4 block comments `/- a /- b -/ sorry -/` MUST pass without false positives!
+    (proofs / "StringDashSorry.lean").write_text(
+        'theorem t : ("--" : String) = "--" := by sorry\n',
+        encoding="utf-8",
+    )
+    p_lean["claims"][0]["evidence"] = ["proofs/StringDashSorry.lean"]
+    assert any("sorry" in e for e in program.check(p_lean, root=tmp_path)[0])
+
+    (proofs / "PrivateAxiom.lean").write_text(
+        "private axiom cheat : 1 = 2\ntheorem bad_ax : 1 = 2 := cheat\n",
+        encoding="utf-8",
+    )
+    p_lean["claims"][0]["evidence"] = ["proofs/PrivateAxiom.lean"]
+    assert any("cheat" in e or "axiom" in e for e in program.check(p_lean, root=tmp_path)[0])
+
+    (proofs / "NestedComment.lean").write_text(
+        "/- outer /- inner -/ sorry -/\ntheorem nested_ok : True := trivial\n",
+        encoding="utf-8",
+    )
+    p_lean["claims"][0]["evidence"] = ["proofs/NestedComment.lean"]
+    assert program.check(p_lean, root=tmp_path)[0] == []
+
+    # Released papers (submitted/accepted/published) reject solve-grade or ungraded empirical primary claims
+    p_grade = _sample_program()
+    p_grade["claims"][0]["evidence_grade"] = "solve"
+    p_grade["papers"].append({
+        "id": "P-Sub",
+        "title": "Submitted Paper",
+        "status": "submitted",
+        "anchored_to": "S@1",
+        "propositions": ["W1"],
+        "primary_claims": ["C1"],
+        "background_claims": [],
+        "contributors": [{"who": "lead", "roles": ["writing"]}],
+    })
+    assert any("evidence_grade='paper'" in e for e in program.check(p_grade)[0])
+    p_grade["claims"][0]["evidence_grade"] = "paper"
+    assert program.check(p_grade)[0] == []
 
     # 3. Supported parent with a refuted child on its active split route (and no supported split route) fails
     p_split = program.apply_decomposition(_sample_program(), program.decompose(_sample_program(), "W3"))
@@ -261,14 +324,30 @@ def test_solve_vs_paper_modes_typed_table_plan_mse_gap_and_stall_decomposition(t
     ]) == 1
     capsys.readouterr()
 
-    # 2. Ordinary small-MSE generalization gap (0.02 vs 0.03) passes in paper mode
+    # 2. Direction-symmetric near-zero generalization gap (MSE 0.02/0.03 and rare-AP 0.03/0.02) passes in paper mode
     mse_ok = probe.check_stage2_oof_leak(0.02, 0.03, higher_is_better=False, mode="paper")
-    assert mse_ok["ok"] is True
+    ap_ok = probe.check_stage2_oof_leak(0.03, 0.02, higher_is_better=True, mode="paper")
+    assert mse_ok["ok"] is True and ap_ok["ok"] is True
 
-    # 3. Typed JSON table plan passes; 1-line keyword stub ("Table 1 baseline ↑ seed") fails
+    # 3. Typed JSON table plan requires n_seeds>=3 and precision='fp32'; 1-seed bf16 and 1-line stubs fail
     one_line_stub = tmp_path / "keyword_stub.md"
     one_line_stub.write_text("Table 1 baseline ↑ seed\n", encoding="utf-8")
     assert probe.check_stage2_table_plan(one_line_stub, stage="stage2")["ok"] is False
+
+    bf16_plan = tmp_path / "bf16_1seed.json"
+    bf16_plan.write_text(
+        json.dumps({
+            "id": "Table 1",
+            "metric": "rmse",
+            "direction": "min",
+            "methods": ["ZeroAction", "MLP", "Ours"],
+            "n_seeds": 1,
+            "precision": "bf16",
+        }),
+        encoding="utf-8",
+    )
+    bf16_rep = probe.check_stage2_table_plan(bf16_plan, stage="stage2")
+    assert bf16_rep["ok"] is False and "seed_or_compute_protocol" in bf16_rep["missing"]
 
     typed_plan = tmp_path / "TABLE_PLAN.json"
     typed_plan.write_text(
