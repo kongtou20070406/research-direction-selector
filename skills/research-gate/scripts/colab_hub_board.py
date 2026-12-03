@@ -232,6 +232,12 @@ def _parser():
     submit.add_argument("--repo-root", type=Path, default=Path.cwd())
     for flag in ("--project", "--name", "--pack", "--extra-pack", "--data-files", "--pip", "--setup-cmd", "--script-args", "--after"):
         submit.add_argument(flag, default="")
+    submit.add_argument("--then-eval", type=Path, default=None,
+                        help="follow-up eval script auto-chained via --after onto the same warm GPU lease")
+    submit.add_argument("--then-eval-args", default="", help="CLI args passed to --then-eval script")
+    submit.add_argument("--then-eval-name", default="", help="optional job name for chained --then-eval job")
+    submit.add_argument("--then-eval-out-dir", type=Path, default=None,
+                        help="optional output dir for chained --then-eval job (defaults to <out-dir>/eval)")
     submit.add_argument("--gpus", default="L4,T4")
     for flag, default in (("--vram-gb", 6.0), ("--compute-pct", 30.0), ("--bw-pct", 30.0), ("--max-slowdown", 1.20)):
         submit.add_argument(flag, type=float, default=default)

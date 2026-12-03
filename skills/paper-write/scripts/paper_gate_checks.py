@@ -111,7 +111,44 @@ _REPEATED_PROTOCOL_SPECS = (
         "parameter-key count",
         2,
     ),
+    (
+        re.compile(r"\bnot\s+an?\s+(?:end-to-end|global|tight|full)\b|\bnot\s+a\s+\w+\s+bound\b|并非端到端|不是端到端", re.I),
+        "not-an-end-to-end/bound disclaimer",
+        2,
+    ),
 )
+_HIGH_SALIENCE_CAVEAT_RE = re.compile(
+    r"\b(?:CI\s+crosses\s+zero|closes\s+most\s+of\s+the\b[^.\n]{0,40}\bgap|"
+    r"falls\s+short|plateaus\s+near|not\s+an?\s+end-to-end|outperformed\s+by|"
+    r"lags\s+behind|still\s+trails|only\s+marginally)\b|"
+    r"置信区间跨零|并非端到端|落后于|仅微弱",
+    re.I,
+)
+_NEG_CHECKLIST_RE = re.compile(
+    r"(?:\bzero\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\s*/\s*){2,}zero\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\b|"
+    r"\bno\s+[A-Za-z][A-Za-z0-9\- ]{1,22},\s*no\s+[A-Za-z][A-Za-z0-9\- ]{1,22},\s*(?:and|or)?\s*no\s+[A-Za-z][A-Za-z0-9\- ]{1,22}\b",
+    re.I,
+)
+
+
+def _split_prose_sentences(text: str) -> list[tuple[int, str]]:
+    """Split LaTeX prose into (char_offset, sentence) pairs after stripping comments and section headers."""
+    clean = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), text)
+    clean = re.sub(r"\\(?:section|subsection|subsubsection|paragraph|label)\*?\{[^}]*\}", lambda m: " " * len(m.group(0)), clean)
+    clean = re.sub(r"\\(?:begin|end)\{abstract\}", lambda m: " " * len(m.group(0)), clean)
+    out: list[tuple[int, str]] = []
+    start = 0
+    for m in re.finditer(r"(?<=[.!?。！？])\s+|\n\s*\n", clean):
+        seg = clean[start : m.start()].strip()
+        if seg:
+            off = clean.find(seg, start)
+            out.append((off if off >= 0 else start, seg))
+        start = m.end()
+    tail = clean[start:].strip()
+    if tail:
+        off = clean.find(tail, start)
+        out.append((off if off >= 0 else start, tail))
+    return out
 
 
 def _paren_eq_disclaimers(text: str):
@@ -202,6 +239,37 @@ def check_audit_scars(srcs, cfg, rep):
                         )
         if eq_m:
             seen_eq = True
+
+    concl_name = str(cfg.get("conclusion_file") or "conclusion.tex").lower()
+    for s in srcs:
+        if s.scope not in ("abstract", "body"):
+            continue
+        no_comments = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), s.text)
+        for m in _NEG_CHECKLIST_RE.finditer(no_comments):
+            if not any(p.search(m.group(0)) for p in allowed):
+                rep.warnings.append(
+                    f"audit-scar  {s.path.name}:{line_of(s.text, m.start())}: piled non-feature checklist "
+                    f"('{m.group(0)[:60]}'); replace with one positive design sentence or move to Limitations — "
+                    "see references/revision-and-descarring.md"
+                )
+        is_abs = s.scope == "abstract"
+        is_concl = (s.path.name.lower() == concl_name) or ("conclusion" in s.path.stem.lower())
+        if not (is_abs or is_concl):
+            continue
+        sents = _split_prose_sentences(s.text)
+        if not sents:
+            continue
+        checked = [("abstract ending", sents[-2:])] if is_abs else [("conclusion opening", sents[:2])]
+        for slot_label, segs in checked:
+            for off, seg in segs:
+                hm = _HIGH_SALIENCE_CAVEAT_RE.search(seg)
+                if hm and not any(p.search(seg) for p in allowed):
+                    rep.warnings.append(
+                        f"audit-scar  {s.path.name}:{line_of(s.text, off)}: high-salience {slot_label} "
+                        f"anchors on caveat/rival stat ('{hm.group(0)}'); move trade-off to Experiments/Limitations "
+                        "and anchor on core contribution — see references/revision-and-descarring.md"
+                    )
+                    break
 
 
 STOP_WORDS = set("""introduce introduced propose proposed present presented achieve achieves achieving reach reaches

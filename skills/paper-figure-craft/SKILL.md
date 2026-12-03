@@ -6,6 +6,7 @@ description: Design, render, and quantitatively audit publication-grade scientif
 # Publication figures
 
 - **Lead-direct figure authoring and visual review**: The lead model directly designs and writes the TikZ, HTML+SVG, or Matplotlib figure code, binds numbers from `RESULTS.json`, runs `scripts/audit_figure_taste.py`, and performs the **final visual PNG review**—do not delegate figure scripts to coding workers.
+- **3-line pre-draw mechanism contract (prevent blind redraws)**: Before coding any architecture/mechanism diagram or Fig. 1, lock in 3 lines: (a) the 2–3 physical or tensor causal links the reader must grasp in 3 seconds, (b) every mandatory flow arrow and coupling edge that cannot be omitted, and (c) metric direction tags (`↑`/`↓`) for any plotted numbers. Verify the final rendered PNG directly against those 3 lines.
 - Render architecture diagrams with `scripts/render_tikz.py` (`sourcesanspro`, `newtxmath`). Export SVG and 360 DPI PNG. Use `#000000` structural ink and ≤2 accents.
 - Give Fig. 1 one focal point visible in three seconds. Highlight the core feedback loop with one `#D55E00` arrow. Use ≤12 labels, ≤1 short equation and a `same weights` callout for shared predictors.
 
