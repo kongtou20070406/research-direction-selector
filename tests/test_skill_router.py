@@ -613,3 +613,47 @@ def test_workflow_updates_en_zh_dedup_and_marks_only_emitted_ids_seen(tmp_path, 
     t4 = sr._turn_context_for_session("好", "", None, "sess-dedup", now=160.0)
     assert "[Workflow Update]" not in t4
 
+
+def test_paper_figure_craft_narrative_and_show_workflow_contract():
+    fig_dir = ROOT / "skills" / "paper-figure-craft"
+    skill_md = fig_dir / "SKILL.md"
+    workflow_md = fig_dir / "references" / "narrative-and-show-workflow.md"
+    palette_md = fig_dir / "references" / "palettes-and-typography.md"
+
+    assert skill_md.is_file() and workflow_md.is_file() and palette_md.is_file()
+    skill_lines = skill_md.read_text(encoding="utf-8").splitlines()
+    assert len(skill_lines) <= 80, f"SKILL.md exceeded 80-line RSI cap: {len(skill_lines)}"
+
+    for prompt in (
+        "给方法部分画一张对象优先的机理示意图 Figure 1",
+        "用 Matplotlib 画一张连续概率密度与向量场图",
+        "先写一份 FIGURE_STORYBOARD 锁死各图立意与统一配色",
+    ):
+        routed = sr.route(prompt, TRIG)
+        assert "paper-figure-craft" in [m["skill"] for m in routed], prompt
+        msg = sr.message(routed)
+        assert "narrative-and-show-workflow.md" in msg
+        assert "palettes-and-typography.md" in msg
+        assert "Box-to-Object <=25%" in msg and "v2->v3" in msg
+
+    wf_text = workflow_md.read_text(encoding="utf-8")
+    for anchor in (
+        "FIGURE_STORYBOARD.md",
+        "Compact Strip",
+        "<= 2.6 in",
+        "<= 25%",
+        "scout_math.py",
+        "scout_data.py",
+        "FancyBboxPatch",
+        "DejaVu Sans",
+        "#000000",
+        "#B0B0B0",
+        "audit_figure_taste.py",
+        "v2 -> v3",
+    ):
+        assert anchor in wf_text, f"Missing workflow anchor: {anchor}"
+
+    pal_text = palette_md.read_text(encoding="utf-8")
+    assert "STIXGeneral" in pal_text and "FancyBboxPatch" in pal_text and "DejaVu Sans" in pal_text
+
+
