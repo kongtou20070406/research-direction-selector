@@ -1,6 +1,7 @@
 """Dispatch one Codex worker and independently accept workspace edits."""
 
 import argparse
+import ast
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
@@ -67,6 +68,110 @@ SANDBOX_NOTE = (
 def build_sandbox_note(allow: list[str], protect: list[str]) -> str:
     scope = f"Scope: allow=[{', '.join(allow)}]" + (f" | protect=[{', '.join(protect)}]" if protect else "")
     return f"{SANDBOX_NOTE}\n{scope}"
+
+
+def _format_fn_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    args = node.args
+    parts: list[str] = [a.arg for a in args.posonlyargs]
+    if args.posonlyargs:
+        parts.append("/")
+    parts.extend(a.arg for a in args.args)
+    if args.vararg:
+        parts.append(f"*{args.vararg.arg}")
+    elif args.kwonlyargs:
+        parts.append("*")
+    parts.extend(a.arg for a in args.kwonlyargs)
+    if args.kwarg:
+        parts.append(f"**{args.kwarg.arg}")
+    ret = f" -> {ast.unparse(node.returns)}" if node.returns is not None and hasattr(ast, "unparse") else ""
+    prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+    return f"{prefix}{node.name}({', '.join(parts)}){ret}"
+
+
+def build_interface_contract(
+    repo: Path,
+    allow: list[str],
+    *,
+    pytest_target: str = "",
+    verify_cmd: str = "",
+    max_chars: int = 2400,
+) -> str:
+    """Extract 0-token AST signatures from allowed Python targets + test names to raise one-shot accuracy."""
+    py_files: list[Path] = []
+    seen: set[Path] = set()
+    for rel in allow:
+        cand = (repo / rel).resolve()
+        if cand.is_file() and cand.suffix == ".py" and cand not in seen:
+            seen.add(cand)
+            py_files.append(cand)
+        elif cand.is_dir():
+            for p in sorted(cand.rglob("*.py")):
+                if p not in seen and "__pycache__" not in p.parts:
+                    seen.add(p)
+                    py_files.append(p)
+                    if len(py_files) >= 8:
+                        break
+        if len(py_files) >= 8:
+            break
+
+    sig_lines: list[str] = []
+    for p in py_files:
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8-sig", errors="replace"))
+        except (OSError, SyntaxError):
+            continue
+        file_sigs: list[str] = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                methods = [
+                    _format_fn_sig(sub)
+                    for sub in node.body
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and not sub.name.startswith("__")
+                ][:6]
+                tail = f"  [{'; '.join(methods)}]" if methods else ""
+                file_sigs.append(f"  class {node.name}{tail}")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                file_sigs.append(f"  {_format_fn_sig(node)}")
+            if len(file_sigs) >= 12:
+                break
+        if file_sigs:
+            try:
+                rel_name = p.relative_to(repo).as_posix()
+            except ValueError:
+                rel_name = p.name
+            sig_lines.append(f"- {rel_name}:")
+            sig_lines.extend(file_sigs)
+
+    if not sig_lines and not (verify_cmd or "").strip():
+        return ""
+
+    test_names: list[str] = []
+    if pytest_target:
+        tpath = (repo / pytest_target).resolve()
+        tfiles = [tpath] if tpath.is_file() and tpath.suffix == ".py" else (
+            sorted(p for p in tpath.rglob("test_*.py") if "__pycache__" not in p.parts)[:4] if tpath.is_dir() else []
+        )
+        for tf in tfiles:
+            try:
+                ttree = ast.parse(tf.read_text(encoding="utf-8-sig", errors="replace"))
+            except (OSError, SyntaxError):
+                continue
+            for node in ttree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                    test_names.append(node.name)
+                    if len(test_names) >= 20:
+                        break
+            if len(test_names) >= 20:
+                break
+
+    lines = ["[TARGET INTERFACE CONTRACT (0-token AST — preserve signatures unless task says otherwise)]"]
+    lines.extend(sig_lines[:40])
+    if test_names:
+        lines.append(f"- Existing tests ({pytest_target}): {', '.join(test_names)}")
+    if (verify_cmd or "").strip():
+        lines.append(f"- Host verify command: {verify_cmd.strip()}")
+    text = "\n".join(lines)
+    return (text[: max_chars - 1].rstrip() + "…") if len(text) > max_chars else text
 
 
 def codex_launcher() -> list[str]:
@@ -221,6 +326,14 @@ def session_begin(args: argparse.Namespace) -> int:
     parts: list[str] = []
     if not args.no_sandbox_note:
         parts.append(build_sandbox_note(allow, protect))
+    if not getattr(args, "no_contract", False):
+        contract = build_interface_contract(
+            repo, allow,
+            pytest_target="" if args.skip_pytest else args.pytest_target,
+            verify_cmd=getattr(args, "verify_cmd", None) or "",
+        )
+        if contract:
+            parts.append(contract)
     if skill_bundle:
         parts.append(skill_bundle)
     if args.prompt_file:
@@ -429,6 +542,14 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
         prompt = args.prompt_file.read_text(encoding="utf-8-sig")
         if skill_bundle:
             prompt = f"{skill_bundle}\n\n{prompt}"
+        if write and not getattr(args, "no_contract", False):
+            contract = build_interface_contract(
+                repo, allow,
+                pytest_target="" if args.skip_pytest else args.pytest_target,
+                verify_cmd=verify_cmd or "",
+            )
+            if contract:
+                prompt = f"{contract}\n\n{prompt}"
         if write and not args.no_sandbox_note:
             prompt = f"{build_sandbox_note(allow, protect)}\n\n{prompt}"
         py_dir = str(Path(sys.executable).resolve().parent)
@@ -545,6 +666,7 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     parser.add_argument("--effort", default="high")
     parser.add_argument("--sandbox", choices=("workspace-write", "read-only"), default="workspace-write")
     parser.add_argument("--no-sandbox-note", action="store_true", help="omit the Windows sandbox preamble")
+    parser.add_argument("--no-contract", action="store_true", help="omit the 0-token AST interface contract summary")
     parser.add_argument("--pytest-target", default="tests")
     parser.add_argument("--skip-pytest", action="store_true")
     parser.add_argument("--ledger", type=Path)

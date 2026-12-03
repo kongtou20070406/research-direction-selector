@@ -1103,7 +1103,23 @@ def _submit(args, hub_dir, vault):
                 if not db.execute("SELECT 1 FROM jobs WHERE id=?", (dep_id,)).fetchone():
                     raise ValueError(f"--after dependency job not found: {dep_id}")
     keep_session = -1 if args.keep_gpu is None else int(args.keep_gpu)
+    eval_script = ""
+    if getattr(args, "then_eval", None) is not None:
+        raw_eval = args.then_eval
+        if ".." in raw_eval.parts:
+            raise ValueError("--then-eval must be relative to --repo-root")
+        if raw_eval.is_absolute() or raw_eval.anchor:
+            resolved_eval = raw_eval.expanduser().resolve()
+            if not resolved_eval.is_relative_to(repo):
+                raise ValueError("--then-eval must be relative to --repo-root")
+            eval_script = resolved_eval.relative_to(repo).as_posix()
+        else:
+            eval_script = raw_eval.as_posix()
+        # Keep the training VM warm until the chained eval runs unless user explicitly disabled --keep-gpu.
+        if args.keep_gpu is None:
+            keep_session = 1
     job_id = f"job_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
+    eval_job_id = ""
     with _db(hub_dir) as db:
         db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
                       script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status, created_at,
@@ -1114,6 +1130,26 @@ def _submit(args, hub_dir, vault):
                     ",".join(tiers), args.strategy, args.priority, args.timeout, args.max_wait_sec, _now(),
                     keep_session, args.idle_lease_sec, int(args.exclusive), json.dumps(workload), int(bool(args.high_mem)),
                     extra_pack_serialized, args.setup_cmd, depends_on))
+        if eval_script:
+            eval_job_id = f"job_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
+            eval_pack_items = [p.strip() for p in pack.split(",") if p.strip()]
+            if eval_script not in eval_pack_items:
+                eval_pack_items.append(eval_script)
+            eval_out = (args.then_eval_out_dir.expanduser().resolve()
+                        if getattr(args, "then_eval_out_dir", None) is not None
+                        else (args.out_dir.expanduser().resolve() / "eval"))
+            eval_name = (getattr(args, "then_eval_name", "") or f"{args.name or args.script.stem}_eval")
+            eval_keep = -1 if args.keep_gpu is None else int(args.keep_gpu)
+            eval_workload = dict(workload, vram_gb=min(float(workload.get("vram_gb", 6.0)), 4.0), pack_high_gpu=True)
+            db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+                          script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status, created_at,
+                          keep_session, idle_lease_sec, exclusive, workload_json, high_mem, extra_pack, setup_cmd, depends_on)
+                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (eval_job_id, eval_name, args.project or repo.name, str(repo), eval_script, ",".join(eval_pack_items),
+                        args.data_files, args.pip, getattr(args, "then_eval_args", ""), str(eval_out),
+                        ",".join(tiers), args.strategy, args.priority, args.timeout, args.max_wait_sec, _now(),
+                        eval_keep, args.idle_lease_sec, 0, json.dumps(eval_workload), int(bool(args.high_mem)),
+                        extra_pack_serialized, args.setup_cmd, job_id))
     if not args.no_dispatch:
         try:
             dispatch_tick(hub_dir, vault=vault)
@@ -1125,8 +1161,11 @@ def _submit(args, hub_dir, vault):
             _spawn(hub_dir, vault, "daemon")
     with _db(hub_dir) as db:
         job = dict(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+    if eval_job_id:
+        job["chained_eval_id"] = eval_job_id
+    chain_note = f" + CHAINED_EVAL {eval_job_id} after={job_id}" if eval_job_id else ""
     print(json.dumps(job, ensure_ascii=False) if args.json else
-          f"SUBMITTED {job_id} status={job['status']} account={job['account'] or '-'} gpu={job['allocated_gpu'] or job['gpus']}")
+          f"SUBMITTED {job_id} status={job['status']} account={job['account'] or '-'} gpu={job['allocated_gpu'] or job['gpus']}{chain_note}")
     return 0
 
 def _warm(args, hub_dir, vault):

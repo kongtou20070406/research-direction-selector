@@ -693,5 +693,31 @@ def test_colab_runner_g4_extra_pack_and_setup_cmd(tmp_path):
     assert out_json == {"magic": 99, "cache": "ok"}
 
 
+def test_submit_then_eval_chains_warm_eval_job(tmp_path, capsys):
+    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "train.py").write_text("print('train')\n", encoding="utf-8")
+    (repo / "eval.py").write_text("print('eval')\n", encoding="utf-8")
+    hub_dir = tmp_path / "hub"
+
+    rc = hub["main"]([
+        "submit", "--hub-dir", str(hub_dir),
+        "--repo-root", str(repo), "--script", "train.py", "--out-dir", str(tmp_path / "out"),
+        "--gpus", "L4,T4", "--then-eval", "eval.py", "--then-eval-args", "--split val",
+        "--no-smoke", "--no-dispatch", "--json",
+    ])
+    assert rc == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["keep_session"] == 1
+    eval_id = row["chained_eval_id"]
+    with hub["_db"](hub_dir) as db:
+        ev = dict(db.execute("SELECT * FROM jobs WHERE id=?", (eval_id,)).fetchone())
+    assert ev["depends_on"] == row["id"]
+    assert ev["script"] == "eval.py" and ev["script_args"] == "--split val"
+    assert ev["exclusive"] == 0 and ev["gpus"] == "L4,T4"
+    assert "eval.py" in ev["pack"]
+
+
 
 

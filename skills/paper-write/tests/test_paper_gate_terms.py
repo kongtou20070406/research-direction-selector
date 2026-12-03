@@ -108,3 +108,67 @@ def test_writer_receipt_tracks_final_passages_and_survives_a_clean_retry(tmp_pat
     code, failed = invoke("--fix","--compile")
     assert code == 1 and failed.startswith("PAPER_GATE_AUTOFIX_APPLIED")
     assert len(list((tmp_path/".gate_backup").glob("*/writer_review.json"))) == 2
+
+
+def test_audit_scars_flags_high_salience_self_sabotage_and_neg_checklists(tmp_path):
+    abs_p = tmp_path / "00_abstract.tex"
+    abs_p.write_text(
+        "We introduce an 8x8 sparse-block inference method for 1500x1500 segmentation. "
+        "However, the CI crosses zero on one benchmark and the rival is faster.\n",
+        encoding="utf-8",
+    )
+    method_p = tmp_path / "03_method.tex"
+    method_p.write_text(
+        "Our model uses zero EMA / zero halting head / zero step clock. "
+        "This is not an end-to-end guarantee. Again, it is not an end-to-end bound.\n",
+        encoding="utf-8",
+    )
+    concl_p = tmp_path / "06_conclusion.tex"
+    concl_p.write_text(
+        "\\section{Conclusion}\n"
+        "Uniform damping already closes most of the schedule gap over BaselineA. "
+        "Our sparse block inference runs 5.4x faster on A100.\n",
+        encoding="utf-8",
+    )
+    srcs = [
+        gate.Src(abs_p, "abstract", abs_p.read_text(encoding="utf-8")),
+        gate.Src(method_p, "body", method_p.read_text(encoding="utf-8")),
+        gate.Src(concl_p, "body", concl_p.read_text(encoding="utf-8")),
+    ]
+    rep = gate.Report()
+    gate.check_audit_scars(srcs, {"conclusion_file": "06_conclusion.tex"}, rep)
+    joined = "\n".join(rep.warnings)
+    assert "high-salience abstract ending" in joined
+    assert "high-salience conclusion opening" in joined
+    assert "piled non-feature checklist" in joined
+    assert "not-an-end-to-end/bound disclaimer" in joined
+
+    # Clean narrative with trade-off kept in Experiments produces zero warnings.
+    clean_abs = tmp_path / "clean_abs.tex"
+    clean_abs.write_text(
+        "We introduce an 8x8 sparse-block inference method for 1500x1500 images, "
+        "reaching 5.46x speedup on A100 and +1.19 pp seam F1.\n",
+        encoding="utf-8",
+    )
+    clean_exp = tmp_path / "04_exp.tex"
+    clean_exp.write_text(
+        "On local roads, fixed-window attention saves 10% latency while smooth decay avoids radius tuning.\n",
+        encoding="utf-8",
+    )
+    clean_concl = tmp_path / "clean_conclusion.tex"
+    clean_concl.write_text(
+        "\\section{Conclusion}\n"
+        "Distance-sparse 8x8 tiling enables full-frame inference without stitching.\n",
+        encoding="utf-8",
+    )
+    rep_clean = gate.Report()
+    gate.check_audit_scars(
+        [
+            gate.Src(clean_abs, "abstract", clean_abs.read_text(encoding="utf-8")),
+            gate.Src(clean_exp, "body", clean_exp.read_text(encoding="utf-8")),
+            gate.Src(clean_concl, "body", clean_concl.read_text(encoding="utf-8")),
+        ],
+        {"conclusion_file": "clean_conclusion.tex"},
+        rep_clean,
+    )
+    assert rep_clean.warnings == []

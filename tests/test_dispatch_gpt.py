@@ -359,3 +359,43 @@ def test_session_begin_claims_and_accept_releases_sessions_board(workspace, tmp_
     assert dispatch_gpt.main(["--session-accept", "--session-dir", str(sdir), "--task-id", "scoped-1"]) == 0
     assert all(s["id"] != "worker:scoped-1" for s in dispatch_gpt.sessions.load_active(repo))
 
+
+def test_interface_contract_extracts_ast_signatures_and_tests(workspace, tmp_path, capsys):
+    repo, prompt = workspace
+    (repo / "worker.py").write_text(
+        "class Engine:\n    def step(self, x, gamma=0.25) -> float:\n        return float(x) * gamma\n\n"
+        "def compute_score(a, b, *, norm=True) -> float:\n    return float(a + b)\n",
+        encoding="utf-8",
+    )
+    contract = dispatch_gpt.build_interface_contract(
+        repo, ["worker.py"], pytest_target="test_worker.py", verify_cmd="python -c 'assert True'"
+    )
+    assert "[TARGET INTERFACE CONTRACT" in contract
+    assert "class Engine  [def step(self, x, gamma) -> float]" in contract
+    assert "def compute_score(a, b, *, norm) -> float" in contract
+    assert "test_smoke" in contract
+    assert "Host verify command: python -c 'assert True'" in contract
+
+    seen = {}
+
+    def runner(command, *, input, **kwargs):
+        seen["input"] = input
+        Path(command[command.index("-o") + 1]).write_text("Verdict: PASS\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    rc = dispatch_gpt.main(
+        arguments(repo, prompt, "--pytest-target", "test_worker.py", "--out-report", str(tmp_path / "r.md")),
+        runner=runner,
+    )
+    assert rc == 0
+    assert "[TARGET INTERFACE CONTRACT" in seen["input"]
+    assert "def compute_score(a, b, *, norm) -> float" in seen["input"]
+
+    seen.clear()
+    rc2 = dispatch_gpt.main(
+        arguments(repo, prompt, "--no-contract", "--pytest-target", "test_worker.py", "--out-report", str(tmp_path / "r2.md")),
+        runner=runner,
+    )
+    assert rc2 == 0
+    assert "[TARGET INTERFACE CONTRACT" not in seen["input"]
+

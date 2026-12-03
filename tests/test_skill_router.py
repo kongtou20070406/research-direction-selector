@@ -503,3 +503,35 @@ def test_workflow_updates_project_scoping_and_state_self_pruning(tmp_path, monke
     assert "old-0" not in pruned and "old-29" in pruned
     assert "brief_sections" not in pruned["old-29"] and "seen_decisions" not in pruned["old-29"]
 
+
+def test_warm_short_ack_fast_path_skips_brief_builder_until_file_changes(tmp_path, monkeypatch):
+    state_file = tmp_path / "router_fast.json"
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(state_file))
+    proj = tmp_path / "fast_proj"
+    (proj / ".agents").mkdir(parents=True)
+    nb = proj / "NOTEBOOK.md"
+    nb.write_text("# Note\n- baseline 0.10\n", encoding="utf-8")
+    (proj / ".agents" / "brief.json").write_text(json.dumps({"project": "FastProj", "notebook": "NOTEBOOK.md"}), encoding="utf-8")
+
+    calls = []
+    real_build = sr._brief_builder()
+
+    def counting_build(prompt, cwd):
+        calls.append(prompt)
+        return real_build(prompt, cwd)
+
+    monkeypatch.setattr(sr, "_brief_builder", lambda: counting_build)
+
+    # Turn 1 seeds baseline brief + mtime_sig
+    t1 = sr._turn_context_for_session("继续看实验", str(proj), None, "sess-fast", now=5000.0)
+    assert len(calls) == 1 and "baseline 0.10" in t1
+
+    # Turn 2 short ack with unchanged files -> skips _brief_builder completely!
+    t2 = sr._turn_context_for_session("好的", str(proj), None, "sess-fast", now=5030.0)
+    assert len(calls) == 1 and t2 == ""
+
+    # Edit NOTEBOOK.md -> mtime/size changes -> next short ack rebuilds brief and emits delta!
+    nb.write_text("# Note\n- baseline 0.10\n- new mechanism 0.18\n", encoding="utf-8")
+    t3 = sr._turn_context_for_session("做吧", str(proj), None, "sess-fast", now=5060.0)
+    assert len(calls) == 2 and "new mechanism 0.18" in t3
+

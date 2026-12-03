@@ -23,12 +23,8 @@ import hashlib
 import json
 import os
 import re
-import runpy
 import sys
-import tempfile
 import time
-import uuid
-from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
 
@@ -61,8 +57,8 @@ DEFAULT_COMPACT_WARN_TOKENS = 250000
 COMPACT_RENOTIFY_DELTA_TOKENS = 80000
 PARALLEL_TAB_WINDOW_SECS = 900.0
 PLAIN_STYLE_NOTE = (
-    "Style: state tensor ops, files, and numbers directly; "
-    "skip coined names, parenthetical formula titles, flattery, and hype."
+    "Style: state tensor ops, files, and metrics (with direction) directly and gloss jargon; "
+    "skip coined names, formula titles, flattery, and hype."
 )
 DEFAULT_MIDRUN_USER_NOTICE = (
     "[Mid-Run User Message] The user sent a new message while work was in progress. "
@@ -206,22 +202,83 @@ def roots_from_env() -> list[Path]:
 
 
 @cache
-def _brief_builder():
+def _brief_module():
     if __package__:
-        from .experience_brief import build
+        from . import experience_brief
 
-        return build
-    return runpy.run_path(str(Path(__file__).with_name("experience_brief.py")))["build"]
+        return experience_brief
+    import experience_brief
+
+    return experience_brief
+
+
+@cache
+def _brief_builder():
+    return _brief_module().build
 
 
 @cache
 def _brief_delta_helpers():
-    if __package__:
-        from .experience_brief import parse_sections, render_delta
+    mod = _brief_module()
+    return mod.parse_sections, mod.render_delta
 
-        return parse_sections, render_delta
-    mod = runpy.run_path(str(Path(__file__).with_name("experience_brief.py")))
-    return mod["parse_sections"], mod["render_delta"]
+
+def _brief_source_mtime_sig(cwd: str) -> str:
+    """Fast (~0.3 ms) mtime/size fingerprint of a project's brief inputs without importing experience_brief."""
+    raw = (cwd or "").strip()
+    if not raw:
+        return ""
+    try:
+        directory = Path(raw).resolve()
+    except OSError:
+        return ""
+    cfg_path: Path | None = None
+    for parent in (directory, *directory.parents):
+        cand = parent / ".agents" / "brief.json"
+        if cand.is_file():
+            cfg_path = cand
+            break
+    if cfg_path is None:
+        return ""
+    root = cfg_path.parent.parent
+    watched: list[Path] = [cfg_path, root / ".agents" / "sessions.json"]
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        cfg = {}
+    if isinstance(cfg, dict):
+        for key in ("status", "decisions", "focus"):
+            sec = cfg.get(key)
+            if isinstance(sec, dict):
+                for subk in ("file", "program"):
+                    val = sec.get(subk)
+                    if isinstance(val, str) and val.strip():
+                        p = Path(val.strip())
+                        watched.append(p if p.is_absolute() else root / p)
+        nb = cfg.get("notebook")
+        if isinstance(nb, str) and nb.strip():
+            p = Path(nb.strip())
+            watched.append(p if p.is_absolute() else root / p)
+        elif isinstance(nb, dict) and isinstance(nb.get("file"), str) and nb["file"].strip():
+            p = Path(nb["file"].strip())
+            watched.append(p if p.is_absolute() else root / p)
+        elif nb is not False and (root / "NOTEBOOK.md").is_file():
+            watched.append(root / "NOTEBOOK.md")
+        for kp in cfg.get("knowledge") or []:
+            if isinstance(kp, str) and kp.strip():
+                p = Path(kp.strip())
+                watched.append(p if p.is_absolute() else root / p)
+        mdir = cfg.get("memory_dir")
+        if isinstance(mdir, str) and mdir.strip():
+            watched.append(root / mdir.strip())
+    h = hashlib.sha256()
+    for p in watched:
+        try:
+            st = p.stat()
+            h.update(f"{p.as_posix()}|{st.st_mtime_ns}|{st.st_size}\n".encode("utf-8", errors="ignore"))
+        except OSError:
+            h.update(f"{p.as_posix()}|-\n".encode("utf-8", errors="ignore"))
+    return h.hexdigest()[:12]
 
 
 def detect_populated_manuscript(cwd: str) -> bool:
@@ -286,7 +343,11 @@ def _state_path() -> Path:
         return Path(override)
     pid = rds_profile.profile_id()
     suffix = "" if pid == "public" else f"_{pid}"
-    return Path(tempfile.gettempdir()) / f"rds_skill_router_state{suffix}.json"
+    tmp_root = os.environ.get("TEMP") or os.environ.get("TMP") or os.environ.get("TMPDIR")
+    if not tmp_root:
+        import tempfile
+        tmp_root = tempfile.gettempdir()
+    return Path(tmp_root) / f"rds_skill_router_state{suffix}.json"
 
 
 def _session_id(payload: dict) -> str:
@@ -410,7 +471,7 @@ def _with_state_lock(path: Path, now: float, mutator) -> tuple[bool, object]:
             if not dirty:
                 return True, result
             pruned = _prune_state(state, now)
-            tmp = path.parent / f".router.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp = path.parent / f".router.{os.getpid()}.{time.time_ns()}.tmp"
             tmp.write_text(json.dumps(pruned, ensure_ascii=False), encoding="utf-8")
             for attempt in range(4):
                 try:
@@ -533,6 +594,7 @@ def _current_skill_shas(read_root: Path | None) -> dict[str, str]:
 def _is_recent_update(date_str: str, now_ts: float, lookback_days: int = WORKFLOW_HOT_LOOKBACK_DAYS) -> bool:
     if not date_str:
         return True
+    from datetime import datetime, timezone
     try:
         dt = datetime.strptime(date_str[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
         now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
@@ -634,6 +696,7 @@ def _turn_context_for_session(
     now: float | None = None,
     delta_header: str | None = None,
     checkpoint_offset: int | None = None,
+    _preloaded_rec: dict | None = None,
 ) -> str:
     if delta_header is None:
         delta_header = rds_profile.profile_str("delta_header", "[Context Delta]")
@@ -650,13 +713,55 @@ def _turn_context_for_session(
         matches = route(prompt, load_triggers(roots_from_env()), cwd)
     except Exception:
         matches = []
-    try:
-        full_brief = _brief_builder()(prompt, cwd)
-    except Exception:
+
+    prev_rec = _preloaded_rec if _preloaded_rec is not None else (_load_state(state_file, cur_now).get(session_id) or {})
+    is_short_ack_hint = len((prompt or "").strip()) < SHORT_ACK_MAX_CHARS and not matches
+    is_dup_wakeup_hint = (
+        prompt_sha == prev_rec.get("last_prompt_sha")
+        and (cur_now - _safe_float(prev_rec.get("last_seen_at"), 0.0)) < WAKEUP_DEDUP_SECS
+    )
+    prev_cp_hint = int(_safe_float(prev_rec.get("checkpoint_offset"), -1))
+    will_compact = checkpoint_offset is not None and prev_cp_hint >= 0 and checkpoint_offset != prev_cp_hint
+    prev_last_brief_at = _safe_float(prev_rec.get("last_brief_at"), 0.0)
+    prev_last_brief_turn = int(_safe_float(prev_rec.get("last_brief_turn"), 0))
+    prev_has_sections = isinstance(prev_rec.get("brief_sections"), dict) and bool(prev_rec.get("brief_sections"))
+    need_full_hint = (
+        will_compact
+        or prev_last_brief_at == 0.0
+        or not prev_has_sections
+        or (
+            checkpoint_offset is None
+            and (
+                (int(prev_rec.get("turn", 0)) + 1 - prev_last_brief_turn) >= BRIEF_COOLDOWN_TURNS
+                or (cur_now - prev_last_brief_at) >= BRIEF_COOLDOWN_SECS
+            )
+        )
+    )
+    cur_brief_sig = _brief_source_mtime_sig(cwd)
+    skip_brief_build = bool(
+        not need_full_hint
+        and cur_brief_sig
+        and cur_brief_sig == prev_rec.get("brief_mtime_sig")
+        and (is_short_ack_hint or is_dup_wakeup_hint)
+    )
+
+    if skip_brief_build:
         full_brief = ""
-    static_sha, kb_lines, conflict_lines = _extract_dynamic_lines(full_brief) if full_brief else ("", [], [])
-    parse_sections, render_delta = _brief_delta_helpers()
-    parsed_brief = parse_sections(full_brief) if full_brief else None
+        static_sha, kb_lines, conflict_lines = "", [], []
+        parsed_brief = None
+        render_delta = None
+    else:
+        try:
+            full_brief = _brief_builder()(prompt, cwd)
+        except Exception:
+            full_brief = ""
+        static_sha, kb_lines, conflict_lines = _extract_dynamic_lines(full_brief) if full_brief else ("", [], [])
+        if full_brief:
+            parse_sections, render_delta = _brief_delta_helpers()
+            parsed_brief = parse_sections(full_brief)
+        else:
+            parsed_brief = None
+            render_delta = None
 
     def _mutate_turn(state: dict[str, dict]) -> tuple[bool, tuple[str, int]]:
         rec = dict(state.get(session_id) or {})
@@ -789,6 +894,8 @@ def _turn_context_for_session(
         rec["last_prompt_sha"] = prompt_sha
         rec["last_seen_at"] = cur_now
         rec["skill_turns"] = skill_turns
+        if cur_brief_sig:
+            rec["brief_mtime_sig"] = cur_brief_sig
         state[session_id] = rec
         return True, ("\n\n".join(filter(None, (skill_text, brief_text, hot_update_text))), len(new_peers) if not conflict_lines else 0)
 
@@ -859,6 +966,7 @@ def agy_hook(payload: dict) -> dict:
     prompt = str(payload.get("lastUserInput", ""))
     prev_cp = 0
     prev_prompt_sha = ""
+    prev_rec: dict | None = None
     if sid:
         prev_rec = _load_state(_state_path(), time.time()).get(sid) or {}
         prev_cp = max(0, int(_safe_float(prev_rec.get("checkpoint_offset"), 0)))
@@ -872,7 +980,9 @@ def agy_hook(payload: dict) -> dict:
     if sliced is not None and _detect_midrun_from_slice(sliced[0], prompt, is_new_prompt=is_new_prompt):
         midrun_notice = rds_profile.profile_str("midrun_user_notice", DEFAULT_MIDRUN_USER_NOTICE, allow_empty=True)
     cp_offset = est[1] if est is not None else None
-    text = _turn_context_for_session(prompt, str(cwd or ""), read_root, sid, checkpoint_offset=cp_offset)
+    text = _turn_context_for_session(
+        prompt, str(cwd or ""), read_root, sid, checkpoint_offset=cp_offset, _preloaded_rec=prev_rec
+    )
     agent_hint, user_md = _compact_watermark_notice(sid, est[0] if est is not None else 0, prompt)
     combined = "\n\n".join(filter(None, (midrun_notice, text, agent_hint)))
     if not combined and not user_md:
