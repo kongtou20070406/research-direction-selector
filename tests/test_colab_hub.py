@@ -686,7 +686,7 @@ def test_colab_runner_g4_extra_pack_and_setup_cmd(tmp_path):
         bash, tmp_path, shim, "train.py",
         "--gpu", "G4", "--high-mem", "--no-smoke",
         "--extra-pack", f"{shell_path(ext_dir)}::ext_pkg",
-        "--setup-cmd", 'echo ok > "$COLAB_CACHE_DIR/ready.txt"',
+        "--setup-cmd", 'python -c "import os, pathlib; pathlib.Path(os.environ[\'COLAB_CACHE_DIR\'], \'ready.txt\').write_text(\'ok\')"',
     )
     assert res.returncode == 0, res.stdout + res.stderr
     out_json = json.loads((tmp_path / "out" / "res.json").read_text(encoding="utf-8"))

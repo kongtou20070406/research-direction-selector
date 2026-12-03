@@ -481,8 +481,12 @@ def run():
                 subprocess.run([sys.executable, "-m", "pip", "install", *packages], cwd=root, env=env,
                                stdout=log, stderr=subprocess.STDOUT, check=True)
             if setup_cmd:
-                subprocess.run(["bash", "-lc", setup_cmd], cwd=root, env=env,
-                               stdout=log, stderr=subprocess.STDOUT, check=True)
+                if os.name == "nt":
+                    subprocess.run(setup_cmd, shell=True, cwd=root, env=env,
+                                   stdout=log, stderr=subprocess.STDOUT, check=True)
+                else:
+                    subprocess.run(["bash", "-lc", setup_cmd], cwd=root, env=env,
+                                   stdout=log, stderr=subprocess.STDOUT, check=True)
             output_args = [] if any(a == "--out-dir" or a.startswith("--out-dir=") for a in extra) else ["--out-dir", str(runs)]
             rc = subprocess.run([sys.executable, "-u", "-B", str(root / script), *output_args, *extra],
                                 cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
