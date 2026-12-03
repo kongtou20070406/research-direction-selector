@@ -125,6 +125,11 @@ def build_prompt(persona: str, manuscript: str, *, venue: str, sha: str, focus: 
         '  "decision": "Strong Accept|Accept|Weak Accept|Borderline|Weak Reject|Reject",\n'
         '  "confidence_5": 4,\n'
         '  "one_line_summary": "...",\n'
+        '  "contribution_balance": {\n'
+        '    "overclaim_risk": "none|low|high",\n'
+        '    "overdefense_risk": "none|low|high",\n'
+        '    "motivation_impact": "1 sentence: does overclaiming OR over-defense weaken motivation, novelty, or academic contribution?"\n'
+        '  },\n'
         '  "strengths": ["..."],\n'
         '  "objections": [\n'
         '    {"severity": "fatal|major|minor", "issue": "...", "location": "section/table/eq", '
@@ -200,9 +205,63 @@ def _run_persona(
     return parsed
 
 
+_HIGH_SALIENCE_LOC_RE = re.compile(r"\b(?:abstract|00_abstract|conclusion|06_conclusion|summary)\b|摘要|结论", re.I)
+_CAVEAT_PRESCRIPTION_RE = re.compile(
+    r"\b(?:CI\b|crosses\s+zero|baseline|hard[- ]window|limitation|caveat|gap|not\s+an?\s+end-to-end|"
+    r"slower|trails|worse|underperform|qualify|temper|tone\s+down|report\s+the\s+null)\b|局限|置信区间|对手|更慢",
+    re.I,
+)
+
+
+def _apply_landing_zone_isolation(ob: dict) -> dict:
+    """Reroute hostile caveat prescriptions away from Abstract/Conclusion to stop over-defense drift."""
+    out = dict(ob)
+    loc = str(out.get("location") or "")
+    fix = str(out.get("defense_or_exp") or "")
+    issue = str(out.get("issue") or "")
+    if (
+        str(out.get("persona") or "") == "hostile"
+        and (_HIGH_SALIENCE_LOC_RE.search(loc) or _HIGH_SALIENCE_LOC_RE.search(fix))
+        and _CAVEAT_PRESCRIPTION_RE.search(f"{issue} {fix}")
+    ):
+        out["landing_zone"] = "Experiments / Limitations (rerouted: keep Abstract/Conclusion anchored on core contribution)"
+        out["rerouted_from_high_salience"] = True
+    else:
+        out["landing_zone"] = loc or "Target section"
+        out["rerouted_from_high_salience"] = False
+    return out
+
+
+def _evaluate_score_ratchet(reviews: list[dict], prior_path: Path | None) -> dict | None:
+    if prior_path is None:
+        return None
+    prior_data = json.loads(prior_path.read_text(encoding="utf-8-sig"))
+    prior_scores = {
+        str(r.get("persona")): float(r["score_10"])
+        for r in (prior_data.get("reviews") or [])
+        if isinstance(r, dict) and r.get("ok") and r.get("score_10") is not None
+    }
+    curr_scores = {
+        str(r.get("persona")): float(r["score_10"])
+        for r in reviews
+        if isinstance(r, dict) and r.get("ok") and r.get("score_10") is not None
+    }
+    regressions = []
+    for key in ("fair", "friendly"):
+        if key in prior_scores and key in curr_scores and curr_scores[key] < prior_scores[key]:
+            regressions.append(f"{key}: {prior_scores[key]:g}/10 -> {curr_scores[key]:g}/10")
+    return {
+        "prior_file": str(prior_path),
+        "prior_scores": prior_scores,
+        "current_scores": curr_scores,
+        "regressions": regressions,
+        "ok": not regressions,
+    }
+
+
 def render_summary_md(summary: dict) -> str:
     lines = [
-        f"# Multi-Persona Review Panel ({summary['venue']})",
+        f"# Review Panel ({summary['venue']})",
         "",
         f"- Target: `{summary['target']}` (`sha256:{summary['manuscript_sha']}`, {len(summary['files'])} files)",
         f"- Model: `{summary['model']}` · Generated: `{summary['created_at']}`",
@@ -220,16 +279,44 @@ def render_summary_md(summary: dict) -> str:
                 f"| {r['persona']} | {r.get('score_10', '—')}/10 | {r.get('decision', '—')} | "
                 f"{r.get('confidence_5', '—')}/5 | {str(r.get('one_line_summary', '')).replace('|', '/')} |"
             )
-    lines.extend(["", "## Prioritized Defense Action List (Fatal → Major → Minor)", ""])
+    ratchet = summary.get("score_ratchet")
+    if isinstance(ratchet, dict):
+        lines.extend(["", "## Score Ratchet (vs Prior Panel)", ""])
+        if ratchet.get("ok"):
+            lines.append(f"- PASS: no `fair`/`friendly` score drop (`{ratchet.get('current_scores')}` vs `{ratchet.get('prior_scores')}`).")
+        else:
+            lines.append(f"- **REGRESSION ALERT**: {', '.join(ratchet.get('regressions') or [])} — revert inline caveat patches and relocate trade-offs to Experiments/Limitations.")
+    balances = [
+        (r["persona"], r.get("contribution_balance"))
+        for r in summary["reviews"]
+        if r.get("ok") and isinstance(r.get("contribution_balance"), dict)
+    ]
+    if balances:
+        lines.extend(["", "## Contribution & Balance Audit (Overclaim vs. Over-Defense)", ""])
+        for pname, cb in balances:
+            lines.append(
+                f"- **{pname}**: overclaim=`{cb.get('overclaim_risk', '?')}` · over-defense=`{cb.get('overdefense_risk', '?')}` — "
+                f"{cb.get('motivation_impact', '')}"
+            )
+    lines.extend([
+        "",
+        "## Prioritized Defense Action List (Fatal → Major → Minor)",
+        "",
+        "> **Writer Isolation Rule**: Do not copy raw `hostile` caveats into Abstract ending or Conclusion opening; follow each item's `Landing zone`.",
+        "",
+    ])
     actions = summary["prioritized_objections"]
     if not actions:
         lines.append("- No objections parsed.")
     else:
         for idx, item in enumerate(actions, 1):
             loc = f" (`{item['location']}`)" if item.get("location") else ""
+            lz = item.get("landing_zone") or item.get("location") or "Target section"
+            reroute_tag = " **[REROUTED]**" if item.get("rerouted_from_high_salience") else ""
             lines.append(
                 f"{idx}. **[{str(item.get('severity', 'major')).upper()} · {item['persona']}]** "
-                f"{item.get('issue', '')}{loc}  \n"
+                f"{item.get('issue', '')}{loc}{reroute_tag}  \n"
+                f"   - Landing zone: {lz}  \n"
                 f"   - Defense / experiment: {item.get('defense_or_exp', '—')}"
             )
     return "\n".join(lines) + "\n"
@@ -275,11 +362,12 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
             continue
         for ob in r.get("objections") or []:
             if isinstance(ob, dict):
-                objections.append(dict(ob, persona=r["persona"]))
+                objections.append(_apply_landing_zone_isolation(dict(ob, persona=r["persona"])))
     objections.sort(key=lambda o: (
         sev_rank.get(str(o.get("severity", "major")).lower(), 1),
         persona_rank.get(str(o.get("persona", "fair")), 1),
     ))
+    ratchet = _evaluate_score_ratchet(reviews, getattr(args, "prior_panel", None))
     summary = {
         "target": str(target),
         "files": files,
@@ -288,6 +376,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
         "model": resolved_model,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "reviews": reviews,
+        "score_ratchet": ratchet,
         "prioritized_objections": objections,
     }
     summary_json = out_dir / "panel_summary.json"
@@ -301,6 +390,9 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
             print(f"  {r['persona']:8s}  {r.get('score_10', '?')}/10  {r.get('decision', '?')}")
         else:
             print(f"  {r['persona']:8s}  ERROR: {r.get('error', '?')}")
+    if ratchet and not ratchet["ok"] and not getattr(args, "allow_regression", False):
+        print("SCORE RATCHET FAILED: " + ", ".join(ratchet["regressions"]), file=sys.stderr)
+        return 2
     return 0 if ok_all else 1
 
 
@@ -314,6 +406,8 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     ap.add_argument("--model", default="independent-reviewer")
     ap.add_argument("--effort", default="high")
     ap.add_argument("--focus", default="", help="optional specific question to check alongside full review")
+    ap.add_argument("--prior-panel", type=Path, default=None, help="prior panel_summary.json for score-ratchet regression check")
+    ap.add_argument("--allow-regression", action="store_true", help="do not return exit code 2 when fair/friendly score drops")
     ap.add_argument("--max-chars", type=int, default=MAX_BUNDLE_CHARS)
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--dry-run", action="store_true")

@@ -122,15 +122,91 @@ def probe_arrays(
     }
 
 
+def check_stage2_oof_leak(
+    train_score: float,
+    val_score: float,
+    *,
+    max_gap: float = 0.10,
+    higher_is_better: bool = True,
+) -> dict:
+    """Detect Stage-1->Stage-2 in-sample memorization leaks before training Stage-2 heads."""
+    gap = (train_score - val_score) if higher_is_better else (val_score - train_score)
+    ok = gap <= max_gap
+    return {
+        "ok": ok,
+        "mode": "stage2_oof_leak",
+        "train_score": round(float(train_score), 4),
+        "val_score": round(float(val_score), 4),
+        "gap": round(float(gap), 4),
+        "max_gap": max_gap,
+        "action": "OK" if ok else "rebuild Stage-2 cache with K-fold OOF predictions before training",
+    }
+
+
+def check_tuning_stall(
+    scores: list[float],
+    *,
+    min_delta: float = 0.005,
+    window: int = 2,
+    higher_is_better: bool = True,
+) -> dict:
+    """Block blind micro-tuning when the last `window` consecutive runs fail to beat `min_delta`."""
+    if len(scores) < window + 1:
+        return {"ok": True, "mode": "tuning_stall", "runs": len(scores), "stalled_steps": 0, "action": "OK"}
+    tail = scores[-(window + 1):]
+    deltas = [(tail[i + 1] - tail[i]) if higher_is_better else (tail[i] - tail[i + 1]) for i in range(window)]
+    stalled = all(d < min_delta for d in deltas)
+    return {
+        "ok": not stalled,
+        "mode": "tuning_stall",
+        "runs": len(scores),
+        "recent_deltas": [round(float(d), 4) for d in deltas],
+        "min_delta": min_delta,
+        "action": "OK" if not stalled else "stop micro-tuning; run worst-sample error-slice and oracle ceiling attribution",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--train", type=Path, required=True, help="Training .npz trajectory file")
-    ap.add_argument("--eval", type=Path, required=True, help="Counterfactual / evaluation .npz trajectory file")
+    ap.add_argument("--train", type=Path, default=None, help="Training .npz trajectory file")
+    ap.add_argument("--eval", type=Path, default=None, help="Counterfactual / evaluation .npz trajectory file")
     ap.add_argument("--state-key", default=None)
     ap.add_argument("--action-key", default=None)
     ap.add_argument("--max-r2-gap", type=float, default=0.15)
     ap.add_argument("--max-corr-gap", type=float, default=0.25)
+    ap.add_argument("--check-oof-gap", action="store_true", help="check Stage-1 train vs val gap before Stage-2 training")
+    ap.add_argument("--train-score", type=float, default=None)
+    ap.add_argument("--val-score", type=float, default=None)
+    ap.add_argument("--max-oof-gap", type=float, default=0.10)
+    ap.add_argument("--check-stall-history", type=Path, default=None, help="JSONL run history to check consecutive low-gain stall")
+    ap.add_argument("--metric-key", default="val_score")
+    ap.add_argument("--min-delta", type=float, default=0.005)
+    ap.add_argument("--window", type=int, default=2)
+    ap.add_argument("--lower-is-better", action="store_true")
     args = ap.parse_args(argv)
+    if args.check_oof_gap:
+        if args.train_score is None or args.val_score is None:
+            ap.error("--check-oof-gap requires --train-score and --val-score")
+        rep = check_stage2_oof_leak(
+            args.train_score, args.val_score, max_gap=args.max_oof_gap, higher_is_better=not args.lower_is_better
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
+    if args.check_stall_history is not None:
+        scores = []
+        for ln in args.check_stall_history.read_text(encoding="utf-8-sig").splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            if args.metric_key in row and row[args.metric_key] is not None:
+                scores.append(float(row[args.metric_key]))
+        rep = check_tuning_stall(
+            scores, min_delta=args.min_delta, window=args.window, higher_is_better=not args.lower_is_better
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
+    if args.train is None or args.eval is None:
+        ap.error("--train and --eval are required unless using --check-oof-gap or --check-stall-history")
     with np.load(args.train) as tr, np.load(args.eval) as ev:
         sk_tr, s_tr = _pick_array(tr, args.state_key, STATE_CANDIDATES, "state")
         ak_tr, a_tr = _pick_array(tr, args.action_key, ACTION_CANDIDATES, "action")
