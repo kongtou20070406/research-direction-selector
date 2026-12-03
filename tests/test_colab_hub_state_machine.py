@@ -17,9 +17,13 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-# Configure Hypothesis storage in an ephemeral temp dir BEFORE importing hypothesis so zero .hypothesis touches disk.
+# Configure Hypothesis storage in an ephemeral temp dir BEFORE using hypothesis (and override pytest's preloaded
+# hypothesis entry-point plugin home dir via set_hypothesis_home_dir) so zero .hypothesis touches disk.
 _HYP_STORAGE_DIR = tempfile.mkdtemp(prefix="rds_hyp_colab_hub_")
 os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = _HYP_STORAGE_DIR
+import hypothesis.configuration as _hc  # noqa: E402
+
+_hc.set_hypothesis_home_dir(_HYP_STORAGE_DIR)
 atexit.register(shutil.rmtree, _HYP_STORAGE_DIR, ignore_errors=True)
 
 from hypothesis import settings, strategies as st  # noqa: E402
