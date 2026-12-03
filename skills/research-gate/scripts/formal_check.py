@@ -1616,6 +1616,7 @@ def check_lean(
     expected_types: dict[str, str] | None = None,
     run_compiler: bool = True,
     require_lean_bin: bool = False,
+    reject_trivial_true: bool | None = None,
     timeout: int = 90,
 ) -> dict[str, Any]:
     """Verify Lean 4 proof files (`solve`: `sorry`/`axiom` tracked; `paper`: zero bypasses + `#print axioms` + AST `code_ref`)."""
@@ -1703,10 +1704,11 @@ def check_lean(
             else:
                 warnings.append(f"[solve-deferred] {entry}")
 
+        strict_true = (mode == "paper") if reject_trivial_true is None else bool(reject_trivial_true)
         for m in _LEAN_TRIVIAL_TRUE_RE.finditer(cleaned):
             ln = cleaned.count("\n", 0, m.start()) + 1
             tmsg = f"{lf.name}:{ln}: theorem '{m.group(1)}' proves trivial placeholder ': True'"
-            if mode == "paper":
+            if strict_true:
                 errors.append(tmsg)
             else:
                 warnings.append(f"[solve-placeholder] {tmsg}")

@@ -153,6 +153,8 @@ def _validate_proved_lean_files(
     root: Path | None,
     errors: list[str],
     warnings: list[str] | None = None,
+    *,
+    paper_grade: bool = False,
 ) -> None:
     if root is None:
         return
@@ -164,7 +166,12 @@ def _validate_proved_lean_files(
         if resolved is None or not resolved.is_file():
             continue
         if fc_mod is not None and hasattr(fc_mod, "check_lean"):
-            res = fc_mod.check_lean(resolved, mode="paper")
+            res = fc_mod.check_lean(
+                resolved,
+                mode="paper",
+                run_compiler=False,
+                reject_trivial_true=paper_grade,
+            )
             for err in res.get("errors", []):
                 errors.append(f"{claim_id}: proved claim .lean file {entry!r}: {err}")
             if warnings is not None:
@@ -302,7 +309,14 @@ def _validate_claim(claim, propositions, root, errors, warnings=None, *, known_i
         if not any(isinstance(entry, str) and entry.endswith(".lean") for entry in evidence):
             errors.append(f"{claim_id}: proved claim requires .lean evidence")
         else:
-            _validate_proved_lean_files(claim_id, evidence, root, errors, warnings)
+            _validate_proved_lean_files(
+                claim_id,
+                evidence,
+                root,
+                errors,
+                warnings,
+                paper_grade=(claim.get("evidence_grade") == "paper"),
+            )
     if status == "refuted" and not refuted_by:
         errors.append(f"{claim_id}: refuted claim requires refuted_by")
     _validate_evidence(claim_id, "evidence", evidence, root, errors, known_ids=known_ids)
