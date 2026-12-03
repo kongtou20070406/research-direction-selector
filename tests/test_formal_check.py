@@ -1,0 +1,354 @@
+"""Positive and negative formal verification tests across all 4 layers + algebraic manuscript gates."""
+
+from __future__ import annotations
+
+import atexit
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+_TEST_HYP_TMP = tempfile.TemporaryDirectory(prefix="rds_test_hyp_")
+atexit.register(_TEST_HYP_TMP.cleanup)
+os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = _TEST_HYP_TMP.name
+try:
+    import hypothesis.configuration as _hc
+
+    _hc.set_hypothesis_home_dir(Path(_TEST_HYP_TMP.name))
+except ModuleNotFoundError:
+    pass
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+RG_SCRIPTS = ROOT / "skills" / "research-gate" / "scripts"
+PW_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fc = _load("formal_check", RG_SCRIPTS / "formal_check.py")
+tg_theory = _load("theory_gate_formal", PW_SCRIPTS / "theory_gate.py")
+vmf = _load("vmf_formal", PW_SCRIPTS / "verify_manuscript_formal.py")
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Hypothesis Causal Blindness, Zero-Residual, Parity, & FP Near-Zero
+# ---------------------------------------------------------------------------
+
+
+class ValidCausalRollout(nn.Module):
+    def forward(self, s: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+        return 0.5 * s[:, :, : a.shape[-1]] + a.cumsum(dim=1)
+
+
+class LeakyGradCausalRollout(nn.Module):
+    def forward(self, a: torch.Tensor) -> torch.Tensor:
+        out = a.clone()
+        out[:, :-1, :] = out[:, :-1, :] + 0.05 * a[:, 1:, :]
+        return out
+
+
+class NonDiffPeekCausalRollout(nn.Module):
+    def forward(self, a: torch.Tensor) -> torch.Tensor:
+        out = a.cumsum(dim=1)
+        # Detach + threshold hides from autograd Jacobian while leaking future actions!
+        future_flag = (a[:, 1:, :1].detach() > 0.0).to(a.dtype)
+        out[:, :-1, :1] = out[:, :-1, :1] + 0.2 * future_flag
+        return out
+
+
+class CancelledZeroResidual(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.net = nn.Linear(8, 4)
+        with torch.no_grad():
+            self.net.bias.fill_(0.25)
+
+    def forward(self, c: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat([c, e], dim=-1)) - self.net(torch.cat([c, torch.zeros_like(e)], dim=-1))
+
+
+class UncancelledBiasedResidual(nn.Module):
+    def forward(self, c: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        return 0.05 + (1.0 + 0.25 * torch.tanh(c)) * e
+
+
+def test_layer1_causal_blindness_positive_and_negative_counterexamples():
+    ok_res = fc.check_causal_blindness(ValidCausalRollout(), max_examples=20)
+    assert ok_res["ok"] is True
+
+    grad_bad = fc.check_causal_blindness(LeakyGradCausalRollout(), max_examples=20)
+    assert grad_bad["ok"] is False
+    assert grad_bad["counterexample"]["mechanism"] == "jacobian_future_leak"
+    assert grad_bad["counterexample"]["max_grad_leak"] > 0.0
+
+    peek_bad = fc.check_causal_blindness(NonDiffPeekCausalRollout(), max_examples=20)
+    assert peek_bad["ok"] is False
+    assert peek_bad["counterexample"]["mechanism"] == "future_perturbation_leak"
+    assert peek_bad["counterexample"]["max_perturbation_diff"] > 0.0
+    assert not (ROOT / ".hypothesis").exists()
+
+
+def test_layer1_zero_residual_fixpoint_and_anti_tautology():
+    ok_res = fc.check_zero_residual_fixpoint(CancelledZeroResidual(), max_examples=20)
+    assert ok_res["ok"] is True
+
+    bad_bias = fc.check_zero_residual_fixpoint(UncancelledBiasedResidual(), max_examples=20)
+    assert bad_bias["ok"] is False
+    assert abs(bad_bias["counterexample"]["max_abs"] - 0.05) < 1e-5
+
+    dead_stub = fc.check_zero_residual_fixpoint(lambda c, e: torch.zeros_like(e), max_examples=10)
+    assert dead_stub["ok"] is False
+    assert "identically-zero" in dead_stub["error"]
+
+
+def test_layer1_forward_backward_parity_catches_wrong_custom_backward():
+    ref_fn = lambda x: torch.sin(x) + 0.5 * x * x
+    good_cand = lambda x: torch.sin(x) + 0.5 * (x ** 2)
+    assert fc.check_forward_backward_parity(ref_fn, good_cand, max_examples=15)["ok"] is True
+
+    # Forward matches closely at x, but detached quadratic term corrupts backward gradient!
+    bad_bwd = lambda x: torch.sin(x) + 0.5 * (x.detach() ** 2)
+    res_bad = fc.check_forward_backward_parity(ref_fn, bad_bwd, max_examples=15)
+    assert res_bad["ok"] is False
+    assert "gradient parity failed" in res_bad["error"]
+
+
+def test_layer1_fp_near_zero_stability_minimum_vs_root_and_ast_hazard_lint(tmp_path):
+    # 1. Stable Bregman generator phi(x) = x - log1p(x) passes across all deltas (with 1e-7 below resolution).
+    res_stable = fc.check_fp_near_zero_stability(lambda x: x - torch.log1p(x), kind="minimum")
+    assert res_stable["ok"] is True
+    assert any("below FP32 resolution" in n for n in res_stable["resolution_notes"])
+
+    # 2. Naive O(1)-cancelled formulas & clamp(min=0) fail at delta <= 3.5e-4 in FP32.
+    res_naive_ratio = fc.check_fp_near_zero_stability(
+        lambda x: (1.0 + x) - torch.log(1.0 + x) - 1.0, kind="minimum"
+    )
+    assert res_naive_ratio["ok"] is False
+
+    res_naive_exp = fc.check_fp_near_zero_stability(lambda x: torch.exp(x) - 1.0 - x, kind="minimum")
+    assert res_naive_exp["ok"] is False
+
+    res_clamped_kl = fc.check_fp_near_zero_stability(
+        lambda p, q: F.kl_div(F.log_softmax(q, -1), F.softmax(p, -1), reduction="none").sum(-1).clamp(min=0.0),
+        kind="minimum",
+    )
+    assert res_clamped_kl["ok"] is False
+
+    # 3. Root equilibrium (`kind="root"`): zero-residual cancellation has f(c, 0)==0 AND df/de != 0 (passes),
+    #    whereas quadratic e^2 has vanishing gradient at e=0 (rejected!).
+    assert fc.check_fp_near_zero_stability(CancelledZeroResidual(), kind="root")["ok"] is True
+    res_vanish = fc.check_fp_near_zero_stability(lambda c, e: e * e, kind="root")
+    assert res_vanish["ok"] is False
+    assert res_vanish["counterexample"]["reason"] == "vanishing_root_jacobian"
+
+    # 4. Advisory AST lint emits warnings without failing CLI exit code in either mode.
+    haz_py = tmp_path / "hazard.py"
+    haz_py.write_text(
+        "import torch.nn.functional as F\n"
+        "def loss_fn(s, t):\n"
+        "    return F.kl_div(F.log_softmax(s, -1), F.softmax(t, -1)).clamp(min=0)\n",
+        encoding="utf-8",
+    )
+    rc = fc.main(["--mode", "paper", "--fp-lint", str(haz_py), "--json"])
+    assert rc == 0
+    warns = fc.lint_fp_hazards_ast(haz_py)
+    assert len(warns) >= 2 and all("fp-hazard-lint" in w for w in warns)
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: Z3 / SymPy Counterexample Search & Non-Vacuous Premise Guards
+# ---------------------------------------------------------------------------
+
+
+def test_layer2_z3_contraction_lipschitz_vacuous_guard_and_ast_constant_binding(tmp_path):
+    import sympy as sp
+    import z3
+
+    assert fc.check_contraction_ball(gamma=0.25)["ok"] is True
+    bad_gamma = fc.check_contraction_ball(gamma=1.05)
+    assert bad_gamma["ok"] is False
+    assert bad_gamma["status"] == "sat"
+    assert "gamma" in bad_gamma["counterexample"]
+
+    bad_ball = fc.check_contraction_ball(gamma=0.75, eps=1.0, radius=2.0)
+    assert bad_ball["ok"] is False and "e_next" in bad_ball["counterexample"]
+
+    # Derive contraction factor directly from reference AST instead of restated assumption.
+    ref_py = tmp_path / "reference_step.py"
+    ref_py.write_text("DAMPING_GAMMA = 0.25\nUNSTABLE_GAMMA = 1.05\n", encoding="utf-8")
+    assert fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="DAMPING_GAMMA")["ok"] is True
+    assert fc.check_contraction_ball(code_ref=ref_py, gamma_symbol="UNSTABLE_GAMMA")["ok"] is False
+
+    # Lipschitz margin positive & negative
+    assert fc.check_lipschitz_margin(step_lipschitz=0.8, damping=0.5, max_lipschitz=0.9)["ok"] is True
+    bad_lip = fc.check_lipschitz_margin(step_lipschitz=1.4, damping=0.5, max_lipschitz=1.0)
+    assert bad_lip["ok"] is False and "diff_next" in bad_lip["counterexample"]
+
+    # Anti-formal-theater: contradictory premises must NOT pass vacuously!
+    x = z3.Real("x")
+    vacuous = fc.prove_unsat([x > 5, x < 2], x > 100)
+    assert vacuous["ok"] is False and vacuous["status"] == "vacuous_premises"
+
+    empty_neg = fc.prove_unsat([x > 0], [])
+    assert empty_neg["ok"] is False and empty_neg["status"] == "empty_negation"
+
+    # SymPy bridge
+    a, b = sp.symbols("a b")
+    assert fc.check_sympy_identity((a + b) ** 2, a**2 + 2 * a * b + b**2)["ok"] is True
+    bad_sym = fc.check_sympy_identity((a + b) ** 2, a**2 + b**2)
+    assert bad_sym["ok"] is False and bad_sym["counterexample"]
+
+
+# ---------------------------------------------------------------------------
+# Layer 3 & 4: Lean 4 (`solve` vs `paper` + `sorryAx`/`admit`) & Proofline
+# ---------------------------------------------------------------------------
+
+
+def test_layer3_lean_solve_vs_paper_bypass_tokens_and_ast_code_ref(tmp_path):
+    ref_py = tmp_path / "reference_mod.py"
+    ref_py.write_text(
+        "# def commented_out_symbol(x): pass\n"
+        "GAMMA = 0.25\n"
+        "def step_contraction(z, gamma: float = 0.25):\n"
+        "    return (1.0 - gamma) * z\n",
+        encoding="utf-8",
+    )
+    deferred_lean = tmp_path / "Deferred.lean"
+    deferred_lean.write_text(
+        "-- @code_symbol: step_contraction\n"
+        "-- @code_const: GAMMA=0.25\n"
+        "theorem step_bound : True := by\n"
+        "  sorry\n",
+        encoding="utf-8",
+    )
+
+    # Solve mode allows deferred `sorry` while still checking AST code_ref!
+    solve_res = fc.check_lean(deferred_lean, mode="solve", code_ref=ref_py)
+    assert solve_res["ok"] is True
+    assert len(solve_res["sorries"]) == 1
+
+    # Paper mode hard-fails on `sorry`!
+    paper_res = fc.check_lean(deferred_lean, mode="paper", code_ref=ref_py)
+    assert paper_res["ok"] is False
+    assert any("sorry" in e for e in paper_res["errors"])
+
+    # Bypass attempts (`sorryAx`, `admit`, `private axiom`, `"--"` string + `sorry`) are caught in paper mode!
+    for idx, snippet in enumerate((
+        "theorem t1 : 1 = 2 := sorryAx (1 = 2) false\n",
+        "theorem t1 : True := by admit\n",
+        "private axiom magic : False\ntheorem t1 : 1 = 2 := False.elim magic\n",
+        'theorem t1 : ("--" : String) = "--" := by sorry\n',
+    )):
+        sneaky = tmp_path / f"Sneaky{idx}.lean"
+        sneaky.write_text(snippet, encoding="utf-8")
+        res = fc.check_lean(sneaky, mode="paper", run_compiler=bool(shutil.which("lean")))
+        assert res["ok"] is False, snippet
+
+    # Nested Lean 4 block comments `/- a /- b -/ sorry -/` must NOT false-positive!
+    nested_ok = tmp_path / "NestedComment.lean"
+    nested_ok.write_text(
+        "/- outer /- inner -/ sorry axiom admit sorryAx -/\n"
+        "theorem nested_clean (n : Nat) : n = n := rfl\n",
+        encoding="utf-8",
+    )
+    assert fc.check_lean(nested_ok, mode="paper")["ok"] is True
+
+    # Commented-out Python symbol or drifted numeric constant in reference.py MUST FAIL AST check!
+    bad_sym = fc.check_code_ref_ast(ref_py, code_symbols=["commented_out_symbol"])
+    assert bad_sym["ok"] is False and "commented_out_symbol" in bad_sym["error"]
+
+    bad_const = fc.check_code_ref_ast(ref_py, code_constants={"GAMMA": 0.5})
+    assert bad_const["ok"] is False and "GAMMA" in bad_const["error"]
+
+    # Clean Lean proof + matching AST symbol & constant passes in paper mode!
+    clean_lean = tmp_path / "Clean.lean"
+    clean_lean.write_text("theorem step_id (n : Nat) : n + 0 = n := by simp\n", encoding="utf-8")
+    clean_res = fc.check_lean(
+        clean_lean,
+        mode="paper",
+        code_ref=ref_py,
+        code_symbols=["step_contraction"],
+        code_constants={"GAMMA": 0.25},
+    )
+    assert clean_res["ok"] is True, clean_res
+
+    # theory_gate check_bindings also rejects sorryAx and commented-out code_symbols via AST!
+    (tmp_path / "sec.tex").write_text(
+        "Each step contracts error.\n\n\\begin{theorem}\\label{thm:c}\n$x = 0$.\n\\end{theorem}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Bypass.lean").write_text("theorem thm_c : 1 = 2 := sorryAx (1 = 2) false\n", encoding="utf-8")
+    tg_rep = tg_theory.check_paper(
+        tmp_path,
+        {
+            "sources": ["sec.tex"],
+            "theorems": [{
+                "tex_label": "thm:c",
+                "lean_file": "Bypass.lean",
+                "lean_theorem": "thm_c",
+                "method_eq": "eq:1",
+                "probe_evidence": "probe.json",
+                "code_ref": "reference_mod.py",
+                "code_symbols": ["commented_out_symbol"],
+            }],
+        },
+        no_sorry=True,
+    )
+    assert any("sorryAx" in e and "commented_out_symbol" in e for e in tg_rep["errors"])
+
+
+def test_layer4_proofline_headroom_and_cli_end_to_end(tmp_path):
+    model = nn.Sequential(nn.Linear(64, 64), nn.GELU(), nn.Linear(64, 64))
+    pl_res = fc.check_proofline_headroom(model, (4, 64))
+    assert pl_res["ok"] is True
+    if pl_res.get("status") != "skipped":
+        floor_us = pl_res["t_stage_fwd_us"]
+        # Measured latency only 1.02x above floor -> rejected (< 1.15x headroom)!
+        low_hr = fc.check_proofline_headroom(model, (4, 64), measured_us=floor_us * 1.02, min_headroom=1.15)
+        assert low_hr["ok"] is False and "insufficient Roofline headroom" in low_hr["error"]
+        # Measured latency 2.5x above floor -> accepted!
+        high_hr = fc.check_proofline_headroom(model, (4, 64), measured_us=floor_us * 2.5, min_headroom=1.15)
+        assert high_hr["ok"] is True
+
+    # CLI subprocess end-to-end check: zero .hypothesis or __pycache__ created!
+    probe_py = tmp_path / "probe_mod.py"
+    probe_py.write_text(
+        "import torch\n"
+        "CAUSAL_MODULE = lambda a: a[:, 1:, :].repeat(1, 2, 1)[:, :a.shape[1], :]\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B",
+            str(RG_SCRIPTS / "formal_check.py"),
+            "--py-module", str(probe_py),
+            "--z3-contraction", "gamma=1.05",
+            "--json",
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False and len(payload["errors"]) == 2
+    assert not (tmp_path / ".hypothesis").exists()
+    assert not (ROOT / ".hypothesis").exists()

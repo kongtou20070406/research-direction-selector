@@ -1,0 +1,2177 @@
+"""Executable 4-layer formal verification gate and library (`solve` vs `paper` modes).
+
+Layers:
+  1. Property-Based & Floating-Point Falsification (`Hypothesis` + IEEE FP32/FP64 PyTorch):
+     - Causal blindness (`dy_t / da_{>t} == 0` + future-action perturbation invariance)
+     - Zero-residual fixpoint (`f(c, 0) == 0` + non-degeneracy check)
+     - Multi-scale FP near-zero stability (`check_fp_near_zero_stability`, `kind="minimum"|"root"`,
+       catching `O(delta^2)` KL/Bregman cancellation, reversed gradients, and `clamp(min=0)` dead gradients)
+     - Advisory AST numerical-hazard lint (`lint_fp_hazards_ast`)
+     - Forward + backward numerical parity (`torch_guard.assert_module_forward_backward_parity`)
+  2. Symbolic & SMT Counterexample Search (`Z3` + `SymPy`):
+     - Non-vacuous negation obligations (`premises` satisfiable AND `premises & ~goal == unsat`)
+     - Concrete counterexample witness extraction (`s.model()`) when `sat`
+     - Built-in verifiers (`prove_unsat`, `check_contraction_ball` w/ AST `code_ref`, `check_lipschitz_margin`)
+  3. Machine-Checked Proofs & Code Binding (`Lean 4` + Python `ast`):
+     - Comment-safe scanner for `sorry`, `sorryAx`, `admit`, `native_decide`, `implemented_by`,
+       `extern`, `unsafe`, and user `axiom` declarations (`solve`: advisory; `paper`: hard fail)
+     - `lake env lean` / `lean` compiler check (`-DwarningAsError=true` + `#print axioms` whitelist in `paper` mode)
+     - Python `ast` symbol and numeric-constant parity against `reference/*.py`
+  4. Hardware Floor & Kernel Headroom (`Proofline`, optional 0-GPU Roofline):
+     - Bottleneck classification (`compute` / `memory` / `serial`) and `>= 1.15x` headroom check
+"""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import ast
+import atexit
+import importlib.util
+import inspect
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from typing import Any, Sequence
+
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+# Isolate Hypothesis storage in an ephemeral temp folder BEFORE importing hypothesis
+# so zero `.hypothesis/` directory is ever created in any repository or working tree.
+_HYPOTHESIS_TMP = tempfile.TemporaryDirectory(prefix="rds_formal_hyp_")
+atexit.register(_HYPOTHESIS_TMP.cleanup)
+os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = _HYPOTHESIS_TMP.name
+try:
+    import hypothesis.configuration as _hyp_cfg
+
+    _hyp_cfg.set_hypothesis_home_dir(Path(_HYPOTHESIS_TMP.name))
+except ModuleNotFoundError:
+    pass
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import torch_guard  # noqa: E402
+
+STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+
+def _load_hypothesis():
+    import hypothesis
+    from hypothesis import HealthCheck, Phase, given, settings, strategies as st
+    from hypothesis.configuration import set_hypothesis_home_dir
+
+    set_hypothesis_home_dir(Path(_HYPOTHESIS_TMP.name))
+    return hypothesis, given, settings, st, HealthCheck, Phase
+
+
+def _callable_arity(fn: Any) -> tuple[int, bool]:
+    """Return `(required_positional_count, has_varargs)` for a function or `nn.Module`."""
+    target = fn.forward if hasattr(fn, "forward") and callable(fn.forward) else fn
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return 1, True
+    req = 0
+    has_varargs = False
+    for name, param in sig.parameters.items():
+        if name == "self":
+            continue
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            has_varargs = True
+        elif param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            if param.default is inspect.Parameter.empty:
+                req += 1
+    return req, has_varargs
+
+
+def _extract_primary_tensor(out: Any):
+    if hasattr(out, "shape"):
+        return out
+    if isinstance(out, (tuple, list)):
+        for item in out:
+            if hasattr(item, "shape"):
+                return item
+    if isinstance(out, dict):
+        for item in out.values():
+            if hasattr(item, "shape"):
+                return item
+    raise TypeError(f"Expected tensor/array output, got {type(out).__name__}")
+
+
+def _to_rounded_list(val: Any, digits: int = 6) -> Any:
+    if hasattr(val, "detach"):
+        val = val.detach().cpu().tolist()
+    elif hasattr(val, "tolist"):
+        val = val.tolist()
+    if isinstance(val, list):
+        return [_to_rounded_list(v, digits) for v in val]
+    if isinstance(val, float):
+        return round(val, digits)
+    return val
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Hypothesis Property-Based & Floating-Point Falsification
+# ---------------------------------------------------------------------------
+
+
+def check_causal_blindness(
+    target: Any,
+    *,
+    batch_size: int = 2,
+    seq_len: int = 5,
+    state_dim: int = 4,
+    action_dim: int = 3,
+    time_dim: int = 1,
+    max_examples: int = 40,
+    atol: float = 0.0,
+    name: str = "causal_blindness",
+) -> dict[str, Any]:
+    """Verify causal blindness (`dy_t / da_{>t} == 0` and future perturbation invariance) in IEEE FP32."""
+    if seq_len < 2:
+        raise ValueError("seq_len must be >= 2 to test future-action blindness")
+    _, given, settings, st, HealthCheck, _ = _load_hypothesis()
+
+    with torch_guard.ieee_fp32_guard() as torch:
+        if torch is None:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "causal_blindness",
+                "name": name,
+                "error": "PyTorch is required for check_causal_blindness",
+            }
+        if hasattr(target, "eval") and callable(target.eval):
+            target.eval()
+        if hasattr(target, "float") and callable(target.float):
+            target = target.float()
+
+        req_args, _ = _callable_arity(target)
+        use_state = req_args >= 2
+        state_rank: list[int] = [3]
+
+        def _invoke(s_seq, a_seq):
+            if not use_state:
+                return _extract_primary_tensor(target(a_seq))
+            if state_rank[0] == 3:
+                try:
+                    return _extract_primary_tensor(target(s_seq, a_seq))
+                except (RuntimeError, ValueError):
+                    state_rank[0] = 2
+            return _extract_primary_tensor(target(s_seq[:, 0, :], a_seq))
+
+        n_a = batch_size * seq_len * action_dim
+        n_s = batch_size * seq_len * state_dim
+        witness_box: dict[str, Any] = {}
+
+        # Use dyadic float bounds so Hypothesis `width=32` represents every bound exactly in IEEE binary32.
+        f32 = st.floats(min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False, width=32)
+        nz_delta = st.floats(min_value=0.25, max_value=4.0, allow_nan=False, allow_infinity=False, width=32)
+        proj_f32 = st.floats(min_value=0.25, max_value=1.75, allow_nan=False, allow_infinity=False, width=32)
+
+        @settings(
+            database=None,
+            max_examples=max_examples,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow, HealthCheck.differing_executors],
+        )
+        @given(
+            a_vals=st.lists(f32, min_size=n_a, max_size=n_a),
+            s_vals=st.lists(f32, min_size=n_s if use_state else 1, max_size=n_s if use_state else 1),
+            d_vals=st.lists(nz_delta, min_size=n_a, max_size=n_a),
+            proj_seed=proj_f32,
+        )
+        def _prop(a_vals: list[float], s_vals: list[float], d_vals: list[float], proj_seed: float) -> None:
+            a = torch.tensor(a_vals, dtype=torch.float32).reshape(batch_size, seq_len, action_dim)
+            a.requires_grad_(True)
+            s = (
+                torch.tensor(s_vals, dtype=torch.float32).reshape(batch_size, seq_len, state_dim)
+                if use_state
+                else None
+            )
+            y = _invoke(s, a)
+            if not isinstance(y, torch.Tensor):
+                y = torch.as_tensor(y, dtype=torch.float32)
+            if y.ndim < 2 or y.shape[time_dim] != seq_len:
+                witness_box.clear()
+                witness_box.update(
+                    reason=f"expected output shape[{time_dim}] == {seq_len}, got {tuple(y.shape)}"
+                )
+                raise AssertionError(witness_box["reason"])
+            if not torch.isfinite(y).all():
+                witness_box.clear()
+                witness_box.update(reason="non-finite values in model forward output")
+                raise AssertionError(witness_box["reason"])
+
+            if y.requires_grad:
+                for t in range(seq_len - 1):
+                    y_t = y.select(time_dim, t)
+                    w_t = torch.linspace(
+                        proj_seed, proj_seed + 1.125, y_t.numel(), dtype=torch.float32, device=y_t.device
+                    ).reshape_as(y_t)
+                    grad_a = torch.autograd.grad(
+                        (y_t * w_t).sum(), a, retain_graph=True, allow_unused=True
+                    )[0]
+                    if grad_a is not None:
+                        future_grad = grad_a[:, t + 1 :, :].abs()
+                        max_leak = float(future_grad.max().item())
+                        if max_leak > atol:
+                            flat_idx = int(future_grad.argmax().item())
+                            fut_step = (t + 1) + (flat_idx // action_dim) % (seq_len - t - 1)
+                            witness_box.clear()
+                            witness_box.update(
+                                mechanism="jacobian_future_leak",
+                                step_t=t,
+                                future_step=fut_step,
+                                max_grad_leak=max_leak,
+                                atol=atol,
+                                action_witness=_to_rounded_list(a[0], 4),
+                            )
+                            raise AssertionError(
+                                f"causal blindness violated at t={t}: |dy_{t}/da_{fut_step}|={max_leak:.3e} > {atol:.1e}"
+                            )
+
+            delta = torch.tensor(d_vals, dtype=torch.float32).reshape(batch_size, seq_len, action_dim)
+            with torch.no_grad():
+                y_base = y.detach()
+                for t in range(seq_len - 1):
+                    a_pert = a.detach().clone()
+                    a_pert[:, t + 1 :, :] = a_pert[:, t + 1 :, :] + delta[:, t + 1 :, :]
+                    y_pert = _invoke(s.detach() if s is not None else None, a_pert)
+                    if not isinstance(y_pert, torch.Tensor):
+                        y_pert = torch.as_tensor(y_pert, dtype=torch.float32)
+                    idx = [slice(None)] * y_base.ndim
+                    idx[time_dim] = slice(0, t + 1)
+                    diff = (y_base[tuple(idx)] - y_pert[tuple(idx)]).abs()
+                    max_diff = float(diff.max().item())
+                    if max_diff > atol:
+                        witness_box.clear()
+                        witness_box.update(
+                            mechanism="future_perturbation_leak",
+                            step_t=t,
+                            future_step=t + 1,
+                            max_perturbation_diff=max_diff,
+                            atol=atol,
+                            action_witness=_to_rounded_list(a[0], 4),
+                            perturbed_action_witness=_to_rounded_list(a_pert[0], 4),
+                        )
+                        raise AssertionError(
+                            f"causal blindness violated at t={t}: perturbing a_{{>{t}}} changed y_{{<={t}}} by {max_diff:.3e}"
+                        )
+
+        try:
+            _prop()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "causal_blindness",
+                "name": name,
+                "counterexample": dict(witness_box) if witness_box else {"exception": str(exc)},
+                "error": f"{name}: {exc}",
+            }
+
+    return {
+        "ok": True,
+        "layer": 1,
+        "check": "causal_blindness",
+        "name": name,
+        "examples": max_examples,
+    }
+
+
+def check_zero_residual_fixpoint(
+    target: Any,
+    *,
+    batch_size: int = 2,
+    cond_dim: int = 4,
+    err_dim: int = 4,
+    max_examples: int = 40,
+    atol: float = 1e-7,
+    check_non_trivial: bool = True,
+    name: str = "zero_residual_fixpoint",
+) -> dict[str, Any]:
+    """Verify exact zero-residual equilibrium `f(c, 0) == 0` across random conditioning `c`."""
+    _, given, settings, st, HealthCheck, _ = _load_hypothesis()
+
+    with torch_guard.ieee_fp32_guard() as torch:
+        if torch is None:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "zero_residual_fixpoint",
+                "name": name,
+                "error": "PyTorch is required for check_zero_residual_fixpoint",
+            }
+        if hasattr(target, "eval") and callable(target.eval):
+            target.eval()
+        if hasattr(target, "float") and callable(target.float):
+            target = target.float()
+
+        req_args, _ = _callable_arity(target)
+        two_arg = req_args >= 2
+        n_c = batch_size * cond_dim
+        witness_box: dict[str, Any] = {}
+        f32 = st.floats(min_value=-16.0, max_value=16.0, allow_nan=False, allow_infinity=False, width=32)
+
+        @settings(
+            database=None,
+            max_examples=max_examples,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow, HealthCheck.differing_executors],
+        )
+        @given(c_vals=st.lists(f32, min_size=n_c, max_size=n_c))
+        def _prop(c_vals: list[float]) -> None:
+            c = torch.tensor(c_vals, dtype=torch.float32).reshape(batch_size, cond_dim)
+            zeros_e = torch.zeros(batch_size, err_dim, dtype=torch.float32)
+            with torch.no_grad():
+                out = _extract_primary_tensor(target(c, zeros_e) if two_arg else target(zeros_e))
+                if not isinstance(out, torch.Tensor):
+                    out = torch.as_tensor(out, dtype=torch.float32)
+                if not torch.isfinite(out).all():
+                    witness_box.clear()
+                    witness_box.update(c=_to_rounded_list(c[0], 4), reason="non-finite output at e=0")
+                    raise AssertionError("non-finite output at e=0")
+                max_abs = float(out.abs().max().item())
+                if max_abs > atol:
+                    witness_box.clear()
+                    witness_box.update(
+                        c=_to_rounded_list(c[0], 4),
+                        f_at_zero=_to_rounded_list(out[0], 6),
+                        max_abs=max_abs,
+                        atol=atol,
+                    )
+                    raise AssertionError(
+                        f"zero-residual fixpoint violated: max(|f(c, 0)|)={max_abs:.6g} > atol={atol:.1e}"
+                    )
+
+        try:
+            _prop()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "zero_residual_fixpoint",
+                "name": name,
+                "counterexample": dict(witness_box) if witness_box else {"exception": str(exc)},
+                "error": f"{name}: {exc}",
+            }
+
+        if check_non_trivial:
+            with torch.no_grad():
+                max_signal = 0.0
+                for scale in (0.5, -1.25, 3.0):
+                    c_probe = torch.linspace(-1.0, 1.0, n_c, dtype=torch.float32).reshape(batch_size, cond_dim)
+                    e_probe = torch.full((batch_size, err_dim), scale, dtype=torch.float32)
+                    out_nz = _extract_primary_tensor(target(c_probe, e_probe) if two_arg else target(e_probe))
+                    if not isinstance(out_nz, torch.Tensor):
+                        out_nz = torch.as_tensor(out_nz, dtype=torch.float32)
+                    max_signal = max(max_signal, float(out_nz.abs().max().item()))
+                if max_signal <= 1e-12:
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "zero_residual_fixpoint",
+                        "name": name,
+                        "counterexample": {"max_nonzero_response": max_signal},
+                        "error": f"{name}: degenerate identically-zero operator (f(c, e) == 0 for all e != 0)",
+                    }
+
+    return {
+        "ok": True,
+        "layer": 1,
+        "check": "zero_residual_fixpoint",
+        "name": name,
+        "examples": max_examples,
+    }
+
+
+def check_fp_near_zero_stability(
+    target: Any,
+    *,
+    kind: str = "minimum",
+    deltas: Sequence[float] = (0.0, 1e-7, 1e-5, 1e-4, 3e-4, 1e-3, 1e-1),
+    dim: int = 4,
+    k_eps: float = 8.0,
+    atol_zero: float = 1e-7,
+    atol_grad_zero: float = 1e-6,
+    min_root_grad: float = 1e-5,
+    value_rel_tol: float = 0.25,
+    min_cosine: float = 0.95,
+    name: str = "fp_near_zero_stability",
+) -> dict[str, Any]:
+    """Probe multi-scale IEEE-754 stability near equilibrium (`delta in {0, 1e-7, ..., 1e-1}`) vs FP64 reference.
+
+    Args:
+        kind:
+          - `"minimum"`: Divergence/Bregman loss at its minimum (`L(0) == 0`, `grad(0) == 0`,
+            `L(delta) >= 0`, no `O(1)` cancellation or `clamp(min=0)` dead-gradient masking).
+          - `"root"`: Zero-residual / unbiased affine operator at root (`f(c, 0) == 0` AND
+            non-zero Jacobian `df/de != 0` at `e == 0`, preserving first-step learning signal).
+    """
+    if kind not in {"minimum", "root"}:
+        raise ValueError(f"kind must be 'minimum' or 'root', got {kind!r}")
+
+    import copy
+
+    with torch_guard.ieee_fp32_guard() as torch:
+        if torch is None:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "fp_near_zero_stability",
+                "name": name,
+                "error": "PyTorch is required for check_fp_near_zero_stability",
+            }
+        eps32 = float(torch.finfo(torch.float32).eps)
+        req_args, _ = _callable_arity(target)
+        two_arg = req_args >= 2
+
+        target_32 = copy.deepcopy(target).float().eval() if isinstance(target, torch.nn.Module) else target
+        target_64 = copy.deepcopy(target).double().eval() if isinstance(target, torch.nn.Module) else target
+
+        base_pattern = [1.0, -0.75, 0.5, -0.25]
+        dir_vals = [base_pattern[i % len(base_pattern)] for i in range(dim)]
+        anchor_vals = [1.75 - 0.85 * i for i in range(dim)]
+
+        def _eval_at(fn_obj, dtype, signed_delta: float):
+            direction = torch.tensor(dir_vals, dtype=dtype)
+            if two_arg:
+                anchor = torch.tensor([anchor_vals], dtype=dtype)
+                if kind == "minimum":
+                    arg = (anchor + signed_delta * direction.unsqueeze(0)).detach().requires_grad_(True)
+                    val = _extract_primary_tensor(fn_obj(anchor, arg))
+                    in_scale = max(1.0, float(anchor.abs().max().item()), float(arg.abs().max().item()))
+                else:
+                    arg = (signed_delta * direction.unsqueeze(0)).detach().requires_grad_(True)
+                    val = _extract_primary_tensor(fn_obj(anchor, arg))
+                    in_scale = max(1.0, float(anchor.abs().max().item()))
+            else:
+                arg = (signed_delta * direction).detach().requires_grad_(True)
+                val = _extract_primary_tensor(fn_obj(arg))
+                in_scale = 1.0
+            if kind == "minimum":
+                loss = val.sum()
+            else:
+                proj = torch.linspace(0.5, 1.5, val.numel(), dtype=dtype, device=val.device).reshape_as(val)
+                loss = (val * proj).sum()
+            grad = torch.autograd.grad(loss, arg, allow_unused=True)[0]
+            if grad is None:
+                grad = torch.zeros_like(arg)
+            return val.detach(), grad.detach(), in_scale
+
+        resolution_notes: list[str] = []
+        for raw_d in deltas:
+            d = float(raw_d)
+            if d == 0.0:
+                v32, g32, _ = _eval_at(target_32, torch.float32, 0.0)
+                if not (torch.isfinite(v32).all() and torch.isfinite(g32).all()):
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "fp_near_zero_stability",
+                        "name": name,
+                        "kind": kind,
+                        "counterexample": {"delta": 0.0, "reason": "non_finite_at_zero"},
+                        "error": f"{name}: non-finite value or gradient at delta=0",
+                    }
+                v32_max = float(v32.abs().max().item())
+                g32_max = float(g32.abs().max().item())
+                if v32_max > atol_zero:
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "fp_near_zero_stability",
+                        "name": name,
+                        "kind": kind,
+                        "counterexample": {"delta": 0.0, "reason": "nonzero_value_at_equilibrium", "max_abs_val": v32_max},
+                        "error": f"{name}: value at delta=0 is {v32_max:.3e} > {atol_zero:.1e}",
+                    }
+                if kind == "minimum" and g32_max > atol_grad_zero:
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "fp_near_zero_stability",
+                        "name": name,
+                        "kind": kind,
+                        "counterexample": {"delta": 0.0, "reason": "nonzero_gradient_at_minimum", "max_abs_grad": g32_max},
+                        "error": f"{name}: minimum operator has non-zero gradient {g32_max:.3e} at delta=0 (causes fixpoint drift)",
+                    }
+                if kind == "root" and g32_max <= min_root_grad:
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "fp_near_zero_stability",
+                        "name": name,
+                        "kind": kind,
+                        "counterexample": {"delta": 0.0, "reason": "vanishing_root_jacobian", "max_abs_grad": g32_max},
+                        "error": f"{name}: root operator has dead gradient {g32_max:.3e} <= {min_root_grad:.1e} at delta=0",
+                    }
+                continue
+
+            for signed_d in (d, -d):
+                v32, g32, in_scale = _eval_at(target_32, torch.float32, signed_d)
+                v64, g64, _ = _eval_at(target_64, torch.float64, signed_d)
+                if not (torch.isfinite(v32).all() and torch.isfinite(g32).all()):
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "fp_near_zero_stability",
+                        "name": name,
+                        "kind": kind,
+                        "counterexample": {"delta": signed_d, "reason": "non_finite"},
+                        "error": f"{name}: non-finite FP32 value/gradient at delta={signed_d:+.1e}",
+                    }
+
+                if kind == "minimum":
+                    min_v32 = float(v32.min().item())
+                    if min_v32 < -1e-12:
+                        return {
+                            "ok": False,
+                            "layer": 1,
+                            "check": "fp_near_zero_stability",
+                            "name": name,
+                            "kind": kind,
+                            "counterexample": {
+                                "delta": signed_d,
+                                "reason": "negative_divergence_cancellation",
+                                "min_v32": min_v32,
+                                "v64": _to_rounded_list(v64, 12),
+                            },
+                            "error": (
+                                f"{name}: FP32 catastrophic cancellation produced negative divergence "
+                                f"{min_v32:.3e} at delta={signed_d:+.1e}"
+                            ),
+                        }
+                    # O(delta)-ULP floor separates stable O(delta)-subtracted forms (like x - log1p(x))
+                    # from O(1)-cancelled forms (like r - log(r) - 1 or clamped kl_div).
+                    val_floor = k_eps * eps32 * max(abs(signed_d), 1e-12) * in_scale
+                    v64_sum = float(v64.sum().item())
+                    v32_sum = float(v32.double().sum().item())
+                    if v64_sum > val_floor:
+                        rel_err = abs(v32_sum - v64_sum) / max(abs(v64_sum), 1e-30)
+                        if rel_err > value_rel_tol:
+                            return {
+                                "ok": False,
+                                "layer": 1,
+                                "check": "fp_near_zero_stability",
+                                "name": name,
+                                "kind": kind,
+                                "counterexample": {
+                                    "delta": signed_d,
+                                    "reason": "catastrophic_value_cancellation",
+                                    "v32_sum": v32_sum,
+                                    "v64_sum": v64_sum,
+                                    "rel_err": round(rel_err, 6),
+                                },
+                                "error": (
+                                    f"{name}: FP32 value relative error {rel_err:.2%} > {value_rel_tol:.0%} "
+                                    f"at delta={signed_d:+.1e} (v32={v32_sum:.3e}, v64={v64_sum:.3e})"
+                                ),
+                            }
+
+                grad_floor = k_eps * eps32 * in_scale
+                g64_flat = g64.reshape(-1)
+                g32_flat = g32.double().reshape(-1)
+                g64_max = float(g64_flat.abs().max().item())
+                g32_max = float(g32_flat.abs().max().item())
+
+                if g64_max <= grad_floor:
+                    resolution_notes.append(
+                        f"delta={signed_d:+.1e}: below FP32 resolution (|g64|={g64_max:.2e} <= {grad_floor:.2e})"
+                    )
+                    continue
+
+                if g32_max <= 0.05 * g64_max:
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "fp_near_zero_stability",
+                        "name": name,
+                        "kind": kind,
+                        "counterexample": {
+                            "delta": signed_d,
+                            "reason": "dead_or_masked_gradient",
+                            "g32_max": g32_max,
+                            "g64_max": g64_max,
+                        },
+                        "error": (
+                            f"{name}: dead/masked FP32 gradient at delta={signed_d:+.1e} "
+                            f"(|g32|={g32_max:.3e} vs |g64|={g64_max:.3e}; check clamp(min=0) masking)"
+                        ),
+                    }
+
+                active = g64_flat.abs() > grad_floor
+                if bool(active.any().item()) and bool(((g32_flat[active] * g64_flat[active]) <= 0).any().item()):
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "fp_near_zero_stability",
+                        "name": name,
+                        "kind": kind,
+                        "counterexample": {
+                            "delta": signed_d,
+                            "reason": "gradient_sign_reversal",
+                            "g32": _to_rounded_list(g32_flat, 8),
+                            "g64": _to_rounded_list(g64_flat, 8),
+                        },
+                        "error": f"{name}: FP32 gradient sign reversal vs FP64 at delta={signed_d:+.1e}",
+                    }
+
+                denom = float(g32_flat.norm().item() * g64_flat.norm().item())
+                cos = float(torch.dot(g32_flat, g64_flat).item()) / max(denom, 1e-30)
+                if cos < min_cosine:
+                    return {
+                        "ok": False,
+                        "layer": 1,
+                        "check": "fp_near_zero_stability",
+                        "name": name,
+                        "kind": kind,
+                        "counterexample": {
+                            "delta": signed_d,
+                            "reason": "gradient_cosine_collapse",
+                            "cosine": round(cos, 6),
+                            "min_cosine": min_cosine,
+                        },
+                        "error": f"{name}: FP32 gradient cosine {cos:.4f} < {min_cosine:.2f} at delta={signed_d:+.1e}",
+                    }
+
+    return {
+        "ok": True,
+        "layer": 1,
+        "check": "fp_near_zero_stability",
+        "name": name,
+        "kind": kind,
+        "resolution_notes": resolution_notes,
+    }
+
+
+def lint_fp_hazards_ast(py_target: str | Path) -> list[str]:
+    """Advisory AST lint flagging raw `kl_div(log_softmax(...))` and `clamp(min=0)` divergence masking."""
+    target = Path(py_target)
+    files: list[Path] = []
+    if target.is_file() and target.suffix == ".py":
+        files.append(target)
+    elif target.is_dir():
+        for root, dirs, names in os.walk(target):
+            dirs[:] = [d for d in dirs if d not in {"__pycache__", ".git", ".hypothesis", ".pytest_cache"}]
+            for fn in sorted(names):
+                if fn.endswith(".py"):
+                    files.append(Path(root) / fn)
+
+    warnings: list[str] = []
+
+    def _call_name(node: ast.Call) -> str:
+        if isinstance(node.func, ast.Name):
+            return node.func.id
+        if isinstance(node.func, ast.Attribute):
+            return node.func.attr
+        return ""
+
+    for fpath in files:
+        try:
+            src = fpath.read_text(encoding="utf-8-sig")
+            tree = ast.parse(src, filename=str(fpath))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            cname = _call_name(node)
+            if cname in {"kl_div", "kl_divergence"}:
+                inner_calls = {_call_name(sub) for sub in ast.walk(node) if isinstance(sub, ast.Call) and sub is not node}
+                if "log_softmax" in inner_calls or cname == "kl_div":
+                    warnings.append(
+                        f"[fp-hazard-lint] {fpath.name}:{node.lineno}: `{cname}` on probabilities/log_softmax suffers "
+                        "FP32 O(1) cancellation near P≈Q; prefer `phi(x) = x - log1p(x)` or direct-from-logits KL "
+                        "and verify with `check_fp_near_zero_stability(..., kind='minimum')`"
+                    )
+            elif cname in {"clamp", "clamp_min"}:
+                min_zero = False
+                if cname == "clamp_min" and node.args:
+                    v = _ast_numeric_value(node.args[0])
+                    min_zero = v == 0.0
+                for kw in node.keywords:
+                    if kw.arg == "min" and _ast_numeric_value(kw.value) == 0.0:
+                        min_zero = True
+                if min_zero and isinstance(node.func, ast.Attribute):
+                    recv_calls = {_call_name(sub) for sub in ast.walk(node.func.value) if isinstance(sub, ast.Call)}
+                    has_sub = any(isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Sub) for sub in ast.walk(node.func.value))
+                    if recv_calls & {"kl_div", "kl_divergence", "log", "exp"} or has_sub:
+                        warnings.append(
+                            f"[fp-hazard-lint] {fpath.name}:{node.lineno}: `{cname}(min=0)` on subtracted/log expression "
+                            "masks negative cancellation while leaving zero/reversed gradients; use `x - log1p(x)` instead"
+                        )
+    return warnings
+
+
+def check_forward_backward_parity(
+    ref_fn: Any,
+    cand_fn: Any,
+    *,
+    input_shapes: Sequence[Sequence[int]] = ((2, 4),),
+    max_examples: int = 30,
+    atol: float = 1e-4,
+    rtol: float = 1e-3,
+    min_signal: float = 1e-3,
+    name: str = "forward_backward_parity",
+) -> dict[str, Any]:
+    """Verify forward and backward numerical parity between `ref_fn` and `cand_fn` via Hypothesis."""
+    _, given, settings, st, HealthCheck, _ = _load_hypothesis()
+
+    with torch_guard.ieee_fp32_guard() as torch:
+        if torch is None:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "forward_backward_parity",
+                "name": name,
+                "error": "PyTorch is required for check_forward_backward_parity",
+            }
+        shapes = [tuple(int(d) for d in shp) for shp in input_shapes]
+        counts = [math.prod(shp) for shp in shapes]
+        total = sum(counts)
+        witness_box: dict[str, Any] = {}
+        f32 = st.floats(min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False, width=32)
+
+        @settings(
+            database=None,
+            max_examples=max_examples,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow, HealthCheck.differing_executors],
+        )
+        @given(vals=st.lists(f32, min_size=total, max_size=total))
+        def _prop(vals: list[float]) -> None:
+            if max(abs(v) for v in vals) < 0.25:
+                vals = [v + (0.5 if idx % 2 == 0 else -0.375) for idx, v in enumerate(vals)]
+            tensors = []
+            offset = 0
+            for shp, cnt in zip(shapes, counts):
+                tensors.append(torch.tensor(vals[offset : offset + cnt], dtype=torch.float32).reshape(shp))
+                offset += cnt
+            try:
+                torch_guard.assert_module_forward_backward_parity(
+                    ref_fn, cand_fn, tensors, atol=atol, rtol=rtol, min_signal=min_signal
+                )
+            except AssertionError as exc:
+                witness_box.clear()
+                witness_box.update(
+                    inputs=[_to_rounded_list(t, 5) for t in tensors],
+                    failure=str(exc),
+                )
+                raise
+
+        try:
+            _prop()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "layer": 1,
+                "check": "forward_backward_parity",
+                "name": name,
+                "counterexample": dict(witness_box) if witness_box else {"exception": str(exc)},
+                "error": f"{name}: {exc}",
+            }
+
+    return {
+        "ok": True,
+        "layer": 1,
+        "check": "forward_backward_parity",
+        "name": name,
+        "examples": max_examples,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Layer 4 (Optional): Proofline 0-GPU Hardware Floor & >=1.15x Headroom Gate
+# ---------------------------------------------------------------------------
+
+
+def check_proofline_headroom(
+    model: Any,
+    input_shape: Any,
+    *,
+    measured_us: float | None = None,
+    candidate_us: float | None = None,
+    min_headroom: float = 1.15,
+    device: str = "rtx5090_measured",
+    dtype: str = "bf16",
+    require_proofline: bool = False,
+    require_eager_headroom: bool = False,
+    name: str = "proofline_headroom",
+) -> dict[str, Any]:
+    """Run 0-GPU Proofline Roofline diagnosis and verify >=1.15x kernel headroom when applicable."""
+    pl = torch_guard.load_proofline()
+    if pl is None:
+        if require_proofline:
+            return {
+                "ok": False,
+                "layer": 4,
+                "check": "proofline_headroom",
+                "name": name,
+                "error": f"{name}: proofline is not installed",
+            }
+        return {
+            "ok": True,
+            "status": "skipped",
+            "layer": 4,
+            "check": "proofline_headroom",
+            "name": name,
+            "info": "proofline not importable; 0-GPU Roofline check skipped",
+        }
+
+    gpu = pl.GPU_PRESETS.get(device) if hasattr(pl, "GPU_PRESETS") else None
+    if gpu is None:
+        gpu = pl.parse_device_spec(device)
+    rep = pl.analyze(model, input_shape, gpu, quiet=True, dtype=dtype)
+    if not rep.get("ok", True):
+        return {
+            "ok": False,
+            "layer": 4,
+            "check": "proofline_headroom",
+            "name": name,
+            "error": f"{name}: Proofline trace failed: {rep.get('error')}",
+        }
+
+    bottleneck = str(rep.get("binding", "unknown"))
+    t_stage_us = float(rep["T_stage_fwd_us"])
+    t_floor_us = float(rep["T_abs_floor_fwd_us"])
+    t_eager_us = float(rep["T_eager_us"])
+    eager_headroom_x = t_eager_us / max(t_stage_us, 1e-9)
+
+    summary: dict[str, Any] = {
+        "ok": True,
+        "layer": 4,
+        "check": "proofline_headroom",
+        "name": name,
+        "device": getattr(gpu, "name", str(device)),
+        "dtype": dtype,
+        "bottleneck": bottleneck,
+        "t_stage_fwd_us": round(t_stage_us, 3),
+        "t_abs_floor_fwd_us": round(t_floor_us, 3),
+        "t_eager_us": round(t_eager_us, 3),
+        "eager_vs_stage_headroom_x": round(eager_headroom_x, 3),
+    }
+
+    if candidate_us is not None and float(candidate_us) < 0.98 * t_floor_us:
+        summary["ok"] = False
+        summary["counterexample"] = {
+            "candidate_us": float(candidate_us),
+            "t_abs_floor_fwd_us": round(t_floor_us, 3),
+        }
+        summary["error"] = (
+            f"{name}: candidate latency {float(candidate_us):.3f}us violates hardware floor "
+            f"{t_floor_us:.3f}us (check missing torch.cuda.synchronize() or shape mismatch)"
+        )
+        return summary
+
+    if measured_us is not None:
+        headroom_x = float(measured_us) / max(t_stage_us, 1e-9)
+        summary["measured_us"] = float(measured_us)
+        summary["headroom_x"] = round(headroom_x, 3)
+        if headroom_x < min_headroom:
+            summary["ok"] = False
+            summary["counterexample"] = {
+                "measured_us": float(measured_us),
+                "t_stage_fwd_us": round(t_stage_us, 3),
+                "headroom_x": round(headroom_x, 3),
+                "min_headroom": min_headroom,
+                "bottleneck": bottleneck,
+            }
+            summary["error"] = (
+                f"{name}: insufficient Roofline headroom {headroom_x:.2f}x < {min_headroom:.2f}x "
+                f"(measured={float(measured_us):.2f}us vs stage_floor={t_stage_us:.2f}us, bottleneck={bottleneck})"
+            )
+            return summary
+    elif require_eager_headroom and eager_headroom_x < min_headroom:
+        summary["ok"] = False
+        summary["counterexample"] = {
+            "t_eager_us": round(t_eager_us, 3),
+            "t_stage_fwd_us": round(t_stage_us, 3),
+            "eager_vs_stage_headroom_x": round(eager_headroom_x, 3),
+            "min_headroom": min_headroom,
+            "bottleneck": bottleneck,
+        }
+        summary["error"] = (
+            f"{name}: eager-vs-stage headroom {eager_headroom_x:.2f}x < {min_headroom:.2f}x "
+            f"(bottleneck={bottleneck})"
+        )
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: Z3 / SymPy Symbolic Counterexample Search
+# ---------------------------------------------------------------------------
+
+
+def _sympy_to_z3(expr: Any, z3_mod: Any, sym_cache: dict[str, Any]):
+    import sympy as sp
+
+    if isinstance(expr, bool):
+        return z3_mod.BoolVal(expr)
+    if isinstance(expr, (int, float)):
+        return z3_mod.RealVal(str(expr))
+    if isinstance(expr, sp.Rational):
+        return z3_mod.RealVal(f"{int(expr.p)}/{int(expr.q)}")
+    if isinstance(expr, sp.Number):
+        return z3_mod.RealVal(str(float(expr)))
+    if isinstance(expr, sp.Symbol):
+        if expr.name not in sym_cache:
+            sym_cache[expr.name] = z3_mod.Real(expr.name)
+        return sym_cache[expr.name]
+    if isinstance(expr, sp.Add):
+        terms = [_sympy_to_z3(a, z3_mod, sym_cache) for a in expr.args]
+        acc = terms[0]
+        for t in terms[1:]:
+            acc = acc + t
+        return acc
+    if isinstance(expr, sp.Mul):
+        factors = [_sympy_to_z3(a, z3_mod, sym_cache) for a in expr.args]
+        acc = factors[0]
+        for f in factors[1:]:
+            acc = acc * f
+        return acc
+    if isinstance(expr, sp.Pow):
+        base = _sympy_to_z3(expr.args[0], z3_mod, sym_cache)
+        exp = expr.args[1]
+        if isinstance(exp, sp.Integer) and int(exp) >= 0:
+            n = int(exp)
+            if n == 0:
+                return z3_mod.RealVal("1")
+            acc = base
+            for _ in range(n - 1):
+                acc = acc * base
+            return acc
+        return base ** _sympy_to_z3(exp, z3_mod, sym_cache)
+    if isinstance(expr, sp.Abs):
+        inner = _sympy_to_z3(expr.args[0], z3_mod, sym_cache)
+        return z3_mod.If(inner >= 0, inner, -inner)
+    rel_map = {
+        sp.StrictGreaterThan: lambda a, b: a > b,
+        sp.GreaterThan: lambda a, b: a >= b,
+        sp.StrictLessThan: lambda a, b: a < b,
+        sp.LessThan: lambda a, b: a <= b,
+        sp.Equality: lambda a, b: a == b,
+        sp.Unequality: lambda a, b: a != b,
+    }
+    for cls, op in rel_map.items():
+        if isinstance(expr, cls):
+            return op(_sympy_to_z3(expr.args[0], z3_mod, sym_cache), _sympy_to_z3(expr.args[1], z3_mod, sym_cache))
+    if isinstance(expr, sp.And):
+        return z3_mod.And(*[_sympy_to_z3(a, z3_mod, sym_cache) for a in expr.args])
+    if isinstance(expr, sp.Or):
+        return z3_mod.Or(*[_sympy_to_z3(a, z3_mod, sym_cache) for a in expr.args])
+    if isinstance(expr, sp.Not):
+        return z3_mod.Not(_sympy_to_z3(expr.args[0], z3_mod, sym_cache))
+    raise TypeError(f"Unsupported expression in Z3 bridge: {type(expr).__name__} ({expr!r})")
+
+
+def _coerce_z3_bools(items: Any, z3_mod: Any, sym_cache: dict[str, Any]) -> list[Any]:
+    if items is None:
+        return []
+    if not isinstance(items, (list, tuple, set)):
+        items = [items]
+    out = []
+    for item in items:
+        if z3_mod.is_expr(item):
+            out.append(item)
+        else:
+            out.append(_sympy_to_z3(item, z3_mod, sym_cache))
+    return out
+
+
+def _format_z3_value(val: Any, z3_mod: Any) -> str:
+    if z3_mod.is_rational_value(val):
+        num = val.numerator_as_long()
+        den = val.denominator_as_long()
+        return str(num) if den == 1 else f"{num}/{den} ({num / den:.6g})"
+    if z3_mod.is_algebraic_value(val):
+        approx = val.approx(10)
+        return f"{val} (~{_format_z3_value(approx, z3_mod)})"
+    return str(val)
+
+
+def _format_z3_model(model: Any, z3_mod: Any) -> dict[str, str]:
+    witness: dict[str, str] = {}
+    for decl in sorted(model.decls(), key=lambda d: d.name()):
+        if decl.arity() == 0:
+            witness[decl.name()] = _format_z3_value(model[decl], z3_mod)
+    return witness
+
+
+def prove_unsat(
+    premises: Any,
+    negated_conclusion: Any,
+    *,
+    name: str = "z3_obligation",
+    timeout_ms: int = 5000,
+    check_non_vacuous: bool = True,
+) -> dict[str, Any]:
+    """Prove a universal bound by checking satisfiability of `premises` and `unsat` of `premises & negated_conclusion`."""
+    import z3
+
+    sym_cache: dict[str, Any] = {}
+    prem_list = _coerce_z3_bools(premises, z3, sym_cache)
+    neg_list = _coerce_z3_bools(negated_conclusion, z3, sym_cache)
+    if not neg_list:
+        return {
+            "ok": False,
+            "layer": 2,
+            "check": "prove_unsat",
+            "name": name,
+            "status": "empty_negation",
+            "error": f"{name}: negated_conclusion must be non-empty (refusing tautological check)",
+        }
+
+    if check_non_vacuous and prem_list:
+        s_prem = z3.Solver()
+        s_prem.set("timeout", timeout_ms)
+        s_prem.add(*prem_list)
+        prem_res = s_prem.check()
+        if prem_res == z3.unsat:
+            return {
+                "ok": False,
+                "layer": 2,
+                "check": "prove_unsat",
+                "name": name,
+                "status": "vacuous_premises",
+                "error": f"{name}: premises alone are unsat (vacuous truth from contradictory assumptions)",
+            }
+
+    solver = z3.Solver()
+    solver.set("timeout", timeout_ms)
+    solver.add(*prem_list)
+    solver.add(z3.And(*neg_list) if len(neg_list) > 1 else neg_list[0])
+    verdict = solver.check()
+    if verdict == z3.unsat:
+        return {
+            "ok": True,
+            "layer": 2,
+            "check": "prove_unsat",
+            "name": name,
+            "status": "unsat",
+        }
+    if verdict == z3.sat:
+        witness = _format_z3_model(solver.model(), z3)
+        return {
+            "ok": False,
+            "layer": 2,
+            "check": "prove_unsat",
+            "name": name,
+            "status": "sat",
+            "counterexample": witness,
+            "error": f"{name}: counterexample found (sat): {witness}",
+        }
+    reason = solver.reason_unknown()
+    return {
+        "ok": False,
+        "layer": 2,
+        "check": "prove_unsat",
+        "name": name,
+        "status": "unknown",
+        "error": f"{name}: Z3 returned unknown ({reason})",
+    }
+
+
+def check_contraction_ball(
+    gamma: float | str | None = None,
+    *,
+    eps: float | str | None = None,
+    radius: float | str | None = None,
+    gamma_max: float | str = "0.999",
+    code_ref: str | Path | None = None,
+    gamma_symbol: str | None = None,
+    name: str = "contraction_ball",
+) -> dict[str, Any]:
+    """Prove contraction invariance `e_{t+1} <= gamma * e_t + eps => e_{t+1} <= B` with `0 <= gamma < 1`.
+
+    When `code_ref` + `gamma_symbol` are supplied, `gamma` is extracted directly from the Python AST
+    of `code_ref` so the Z3 proof checks the real code constant rather than a restated assumption.
+    """
+    import z3
+
+    if code_ref is not None and gamma_symbol is not None:
+        _, ast_consts = extract_python_ast_index(Path(code_ref))
+        if gamma_symbol not in ast_consts:
+            return {
+                "ok": False,
+                "layer": 2,
+                "check": "contraction_ball",
+                "name": name,
+                "error": f"{name}: constant {gamma_symbol!r} not found in AST of {code_ref}",
+            }
+        gamma = ast_consts[gamma_symbol]
+
+    g_var, eps_var, e_t, e_next, ball = z3.Reals("gamma eps e_t e_next B")
+    premises = [e_t >= 0, e_t <= ball, e_next >= 0]
+
+    if gamma is None:
+        premises.extend([g_var >= 0, g_var <= z3.RealVal(str(gamma_max))])
+    else:
+        premises.append(g_var == z3.RealVal(str(gamma)))
+
+    if eps is None:
+        premises.extend([eps_var >= 0, eps_var <= 10])
+    else:
+        premises.append(eps_var == z3.RealVal(str(eps)))
+
+    if radius is not None:
+        premises.extend([ball == z3.RealVal(str(radius)), ball > 0])
+    else:
+        if gamma is not None and not (0.0 <= float(gamma) < 1.0):
+            premises.append(ball == z3.If(eps_var > 1, eps_var, z3.RealVal("1")))
+        else:
+            premises.extend([ball > 0, ball * (1 - g_var) >= eps_var])
+
+    premises.append(e_next <= g_var * e_t + eps_var)
+    if gamma is not None and float(gamma) < 0:
+        premises.remove(e_next >= 0)
+        premises.remove(e_next <= g_var * e_t + eps_var)
+        premises.append(e_next == g_var * e_t + eps_var)
+
+    negated = z3.Or(
+        g_var < 0,
+        g_var >= 1,
+        e_next > ball,
+        z3.And(eps_var == 0, e_t > 0, g_var * e_t >= e_t),
+    )
+    res = prove_unsat(premises, negated, name=name)
+    res["check"] = "contraction_ball"
+    if gamma is not None:
+        res["verified_gamma"] = float(gamma)
+    return res
+
+
+def check_lipschitz_margin(
+    step_lipschitz: float | str,
+    *,
+    damping: float | str = 1.0,
+    max_lipschitz: float | str = 1.0,
+    strict: bool = False,
+    name: str = "lipschitz_margin",
+) -> dict[str, Any]:
+    """Prove damped operator `(1 - alpha) I + alpha G` with `Lip(G) <= L` has Lipschitz constant `<= max_lipschitz`."""
+    import z3
+
+    d, diff_g, diff_next, alpha, lip_g, lip_cap = z3.Reals("d diff_g diff_next alpha lip_g lip_cap")
+    abs_1_minus_a = z3.If(1 - alpha >= 0, 1 - alpha, -(1 - alpha))
+    abs_a = z3.If(alpha >= 0, alpha, -alpha)
+
+    lip_val = float(step_lipschitz)
+    premises = [
+        d > 0,
+        d <= 10,
+        alpha == z3.RealVal(str(damping)),
+        lip_g == z3.RealVal(str(step_lipschitz)),
+        lip_cap == z3.RealVal(str(max_lipschitz)),
+        diff_g >= 0,
+        diff_g <= lip_g * d,
+        diff_next >= 0,
+        diff_next <= abs_1_minus_a * d + abs_a * diff_g,
+    ]
+    negated = (diff_next >= lip_cap * d) if strict else (diff_next > lip_cap * d)
+    if lip_val < 0:
+        premises = [d == 1, lip_g == z3.RealVal(str(step_lipschitz))]
+        negated = lip_g < 0
+    res = prove_unsat(premises, z3.Or(lip_g < 0, negated), name=name)
+    res["check"] = "lipschitz_margin"
+    return res
+
+
+def check_sympy_identity(
+    lhs: Any,
+    rhs: Any = 0,
+    *,
+    assumptions: Sequence[Any] = (),
+    name: str = "sympy_identity",
+) -> dict[str, Any]:
+    """Verify symbolic algebraic identity `lhs == rhs` via SymPy simplification + Z3 counterexample fallback."""
+    import sympy as sp
+
+    diff = sp.simplify(sp.sympify(lhs) - sp.sympify(rhs))
+    if diff == 0:
+        return {"ok": True, "layer": 2, "check": "sympy_identity", "name": name, "status": "symbolic_zero"}
+    res = prove_unsat(list(assumptions), sp.Ne(sp.sympify(lhs), sp.sympify(rhs)), name=name)
+    res["check"] = "sympy_identity"
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Layer 3: Lean 4 Machine-Checked Proofs + Python AST `code_ref` Binding
+# ---------------------------------------------------------------------------
+
+_LEAN_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|--[^\n]*|/-')
+_LEAN_COMMENT_RE = re.compile(r"/-|-/")
+_LEAN_DECL_RE = re.compile(r"\b(?:theorem|lemma|def|example)\s+([A-Za-z_][\w'.]*)")
+_LEAN_THM_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][\w'.]*)")
+_LEAN_AXIOM_RE = re.compile(r"\baxiom\s+([A-Za-z_][\w'.]*)")
+_LEAN_BYPASS_RE = re.compile(
+    r"\b(sorry|sorryAx|admit|native_decide)\b"
+    r"|@\[\s*(implemented_by|extern)\b[^\]]*\]"
+    r"|\b(unsafe)\s+(?:def|theorem|lemma|abbrev)\b"
+)
+_LEAN_AXIOMS_LINE_RE = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
+_LEAN_CODE_SYM_RE = re.compile(r"@code_symbol:\s*([A-Za-z_][\w.]*)")
+_LEAN_CODE_CONST_RE = re.compile(r"@code_const:\s*([A-Za-z_][\w.]*)\s*=\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
+
+
+def strip_lean_comments_and_strings(raw: str) -> tuple[str, int]:
+    """Replace Lean comments/strings with spaces while preserving exact newlines; return `(cleaned, unclosed_depth)`."""
+    depth = 0
+    cursor = 0
+    parts: list[str] = []
+    while match := (_LEAN_COMMENT_RE if depth else _LEAN_TOKEN_RE).search(raw, cursor):
+        segment = raw[cursor : match.start()]
+        parts.append(re.sub(r"[^\n]", " ", segment) if depth else segment)
+        tok = match.group(0)
+        if tok == "/-":
+            depth += 1
+            parts.append("  ")
+        elif tok == "-/" and depth:
+            depth -= 1
+            parts.append("  ")
+        else:
+            parts.append(re.sub(r"[^\n]", " ", tok))
+        cursor = match.end()
+    tail = raw[cursor:]
+    parts.append(re.sub(r"[^\n]", " ", tail) if depth else tail)
+    return "".join(parts), depth
+
+
+def _qualified_lean_theorems(cleaned: str) -> list[str]:
+    """Extract theorem/lemma names qualified by enclosing `namespace` blocks."""
+    ns_stack: list[tuple[str, bool]] = []  # (name, is_namespace)
+    theorems: list[str] = []
+    token_re = re.compile(
+        r"\b(namespace|section|end)\s+([A-Za-z_][\w'.]*)"
+        r"|\b(section|end)\b"
+        r"|\b(?:theorem|lemma)\s+([A-Za-z_][\w'.]*)"
+    )
+    for m in token_re.finditer(cleaned):
+        if m.group(1):
+            kw, ident = m.group(1), m.group(2)
+            if kw == "namespace":
+                for part in ident.split("."):
+                    ns_stack.append((part, True))
+            elif kw == "section":
+                ns_stack.append((ident, False))
+            elif kw == "end":
+                parts = ident.split(".")
+                for _ in parts:
+                    if ns_stack:
+                        ns_stack.pop()
+        elif m.group(3):
+            kw = m.group(3)
+            if kw == "section":
+                ns_stack.append(("", False))
+            elif kw == "end" and ns_stack:
+                ns_stack.pop()
+        elif m.group(4):
+            thm = m.group(4)
+            prefix = ".".join(n for n, is_ns in ns_stack if is_ns and n)
+            theorems.append(f"{prefix}.{thm}" if prefix else thm)
+    return theorems
+
+
+def _ast_numeric_value(node: ast.AST | None) -> float | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _ast_numeric_value(node.operand)
+        if inner is not None:
+            return -inner if isinstance(node.op, ast.USub) else inner
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        left = _ast_numeric_value(node.left)
+        right = _ast_numeric_value(node.right)
+        if left is not None and right is not None:
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if right != 0.0:
+                return left / right
+    return None
+
+
+def extract_python_ast_index(code_path: Path) -> tuple[set[str], dict[str, float]]:
+    """Extract defined symbol names and numeric constants/default arguments from Python file(s) via `ast`."""
+    files: list[Path] = []
+    if code_path.is_file():
+        files.append(code_path)
+    elif code_path.is_dir():
+        for root, dirs, names in os.walk(code_path):
+            dirs[:] = [d for d in dirs if d not in {"__pycache__", ".git", ".hypothesis", ".pytest_cache"}]
+            for fn in sorted(names):
+                if fn.endswith(".py"):
+                    files.append(Path(root) / fn)
+
+    symbols: set[str] = set()
+    constants: dict[str, float] = {}
+
+    def _record_assign(target: ast.AST, value: ast.AST | None, prefix: str = "") -> None:
+        num = _ast_numeric_value(value)
+        if isinstance(target, ast.Name):
+            symbols.add(target.id)
+            if prefix:
+                symbols.add(f"{prefix}.{target.id}")
+            if num is not None:
+                constants.setdefault(target.id, num)
+                if prefix:
+                    constants[f"{prefix}.{target.id}"] = num
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+            symbols.add(target.attr)
+            if prefix:
+                symbols.add(f"{prefix}.{target.attr}")
+            if num is not None:
+                constants.setdefault(target.attr, num)
+                if prefix:
+                    constants[f"{prefix}.{target.attr}"] = num
+
+    def _visit_fn(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, prefix: str = "") -> None:
+        qual = f"{prefix}.{fn_node.name}" if prefix else fn_node.name
+        symbols.add(fn_node.name)
+        symbols.add(qual)
+        pos_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+        n_def = len(fn_node.args.defaults)
+        for arg, d_node in zip(pos_args[-n_def:] if n_def else [], fn_node.args.defaults):
+            num = _ast_numeric_value(d_node)
+            if num is not None:
+                constants.setdefault(arg.arg, num)
+                constants[f"{qual}.{arg.arg}"] = num
+                constants[f"{fn_node.name}.{arg.arg}"] = num
+        for arg, d_node in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults):
+            num = _ast_numeric_value(d_node)
+            if num is not None:
+                constants.setdefault(arg.arg, num)
+                constants[f"{qual}.{arg.arg}"] = num
+                constants[f"{fn_node.name}.{arg.arg}"] = num
+        for stmt in ast.walk(fn_node):
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    _record_assign(tgt, stmt.value, prefix)
+            elif isinstance(stmt, ast.AnnAssign):
+                _record_assign(stmt.target, stmt.value, prefix)
+
+    for py_file in files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _visit_fn(node)
+            elif isinstance(node, ast.ClassDef):
+                symbols.add(node.name)
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _visit_fn(item, prefix=node.name)
+                    elif isinstance(item, ast.Assign):
+                        for tgt in item.targets:
+                            _record_assign(tgt, item.value, prefix=node.name)
+                    elif isinstance(item, ast.AnnAssign):
+                        _record_assign(item.target, item.value, prefix=node.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    _record_assign(tgt, node.value)
+            elif isinstance(node, ast.AnnAssign):
+                _record_assign(node.target, node.value)
+
+    return symbols, constants
+
+
+def check_code_ref_ast(
+    code_ref: str | Path,
+    *,
+    code_symbols: Sequence[str] = (),
+    code_constants: dict[str, float] | None = None,
+    name: str = "code_ref_ast",
+) -> dict[str, Any]:
+    """Verify via Python `ast` that `code_symbols` and `code_constants` match real definitions in `code_ref`."""
+    path = Path(code_ref)
+    if not path.exists():
+        return {
+            "ok": False,
+            "layer": 3,
+            "check": "code_ref_ast",
+            "name": name,
+            "error": f"{name}: code_ref path does not exist: {path}",
+        }
+    try:
+        symbols, constants = extract_python_ast_index(path)
+    except SyntaxError as exc:
+        return {
+            "ok": False,
+            "layer": 3,
+            "check": "code_ref_ast",
+            "name": name,
+            "error": f"{name}: syntax error in {path}: {exc}",
+        }
+
+    missing_syms = [s for s in code_symbols if s and s not in symbols]
+    const_mismatches: list[str] = []
+    for k, expected in (code_constants or {}).items():
+        if k not in constants:
+            const_mismatches.append(f"constant {k!r} not found in AST of {path.name}")
+        elif abs(constants[k] - float(expected)) > 1e-9:
+            const_mismatches.append(
+                f"constant {k!r}={constants[k]!r} in {path.name} != proof value {float(expected)!r}"
+            )
+
+    problems = []
+    if missing_syms:
+        problems.append(f"missing AST symbol(s): {', '.join(missing_syms)}")
+    problems.extend(const_mismatches)
+    if problems:
+        return {
+            "ok": False,
+            "layer": 3,
+            "check": "code_ref_ast",
+            "name": name,
+            "counterexample": {"missing_symbols": missing_syms, "constant_mismatches": const_mismatches},
+            "error": f"{name}: {'; '.join(problems)}",
+        }
+    return {
+        "ok": True,
+        "layer": 3,
+        "check": "code_ref_ast",
+        "name": name,
+        "verified_symbols": list(code_symbols),
+        "verified_constants": dict(code_constants or {}),
+    }
+
+
+def _find_lake_root(lean_file: Path) -> Path | None:
+    cur = lean_file.resolve().parent
+    for _ in range(5):
+        if (cur / "lakefile.lean").is_file() or (cur / "lakefile.toml").is_file():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def check_lean(
+    lean_target: str | Path,
+    *,
+    mode: str = "solve",
+    code_ref: str | Path | None = None,
+    code_symbols: Sequence[str] = (),
+    code_constants: dict[str, float] | None = None,
+    run_compiler: bool = True,
+    require_lean_bin: bool = False,
+    timeout: int = 90,
+) -> dict[str, Any]:
+    """Verify Lean 4 proof files (`solve`: `sorry`/`axiom` tracked; `paper`: zero bypasses + `#print axioms` + AST `code_ref`)."""
+    if mode not in {"solve", "paper"}:
+        raise ValueError(f"mode must be 'solve' or 'paper', got {mode!r}")
+    target = Path(lean_target)
+    if not target.exists():
+        return {
+            "ok": False,
+            "layer": 3,
+            "check": "lean4",
+            "mode": mode,
+            "errors": [f"Lean target does not exist: {target}"],
+            "warnings": [],
+            "sorries": [],
+            "infos": [],
+        }
+
+    lean_files: list[Path] = []
+    if target.is_file():
+        lean_files.append(target)
+    else:
+        for root, dirs, names in os.walk(target):
+            dirs[:] = [d for d in dirs if d not in {".lake", ".git", "build"}]
+            for fn in sorted(names):
+                if fn.endswith(".lean"):
+                    lean_files.append(Path(root) / fn)
+
+    if not lean_files:
+        return {
+            "ok": False,
+            "layer": 3,
+            "check": "lean4",
+            "mode": mode,
+            "errors": [f"No .lean files found under {target}"],
+            "warnings": [],
+            "sorries": [],
+            "infos": [],
+        }
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    sorries: list[str] = []
+    infos: list[str] = []
+    discovered_syms = list(code_symbols)
+    discovered_consts = dict(code_constants or {})
+    total_decls = 0
+    file_theorems: dict[Path, tuple[str, list[str]]] = {}
+
+    for lf in lean_files:
+        raw = lf.read_text(encoding="utf-8-sig")
+        for sym in _LEAN_CODE_SYM_RE.findall(raw):
+            if sym not in discovered_syms:
+                discovered_syms.append(sym)
+        for cname, cval in _LEAN_CODE_CONST_RE.findall(raw):
+            discovered_consts.setdefault(cname, float(cval))
+
+        cleaned, unclosed = strip_lean_comments_and_strings(raw)
+        if unclosed:
+            errors.append(f"{lf.name}: unclosed block comment '/-'")
+            continue
+        decls = _LEAN_DECL_RE.findall(cleaned)
+        total_decls += len(decls)
+        file_theorems[lf] = (raw, _qualified_lean_theorems(cleaned))
+        if not decls:
+            msg = f"{lf.name}: contains zero theorem/lemma/def/example declarations"
+            (errors if mode == "paper" else warnings).append(msg)
+
+        for m in _LEAN_BYPASS_RE.finditer(cleaned):
+            ln = cleaned.count("\n", 0, m.start()) + 1
+            tok = m.group(1) or m.group(2) or m.group(3) or m.group(0)
+            entry = f"{lf.name}:{ln}: proof contains bypass '{tok}'"
+            sorries.append(entry)
+            if mode == "paper":
+                errors.append(entry)
+            else:
+                warnings.append(f"[solve-deferred] {entry}")
+
+        for m in _LEAN_AXIOM_RE.finditer(cleaned):
+            ln = cleaned.count("\n", 0, m.start()) + 1
+            entry = f"{lf.name}:{ln}: user axiom declaration '{m.group(1)}'"
+            sorries.append(entry)
+            if mode == "paper":
+                errors.append(entry)
+            else:
+                warnings.append(f"[solve-deferred] {entry}")
+
+    lean_bin = shutil.which("lean")
+    lake_bin = shutil.which("lake")
+    verification_status = "machine_checked"
+    if run_compiler and lean_bin:
+        win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        for lf in lean_files:
+            if lf not in file_theorems:
+                continue
+            raw_src, q_thms = file_theorems[lf]
+            lake_root = _find_lake_root(lf) if lake_bin else None
+            flags = ["-DwarningAsError=true"] if mode == "paper" else []
+            # In paper mode, append `#print axioms` checks via `--stdin` so zero temp files pollute the repo
+            # while verifying every theorem uses only `{propext, Classical.choice, Quot.sound}`.
+            use_stdin = mode == "paper" and bool(q_thms)
+            if use_stdin:
+                stdin_payload = raw_src + "\n" + "\n".join(f"#print axioms {t}" for t in q_thms) + "\n"
+                target_args = ["--stdin"]
+            else:
+                stdin_payload = None
+                target_args = [str(lf.resolve())]
+            if lake_root is not None and lake_bin is not None:
+                cmd = [lake_bin, "env", "lean", *flags, *target_args]
+                cwd = str(lake_root)
+            else:
+                cmd = [lean_bin, *flags, *target_args]
+                cwd = str(lf.resolve().parent)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=cwd,
+                    input=stdin_payload,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                    **win_kw,
+                )
+            except subprocess.TimeoutExpired:
+                errors.append(f"{lf.name}: Lean compiler timed out after {timeout}s")
+                continue
+            combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            if proc.returncode != 0:
+                first_lines = " | ".join(ln.strip() for ln in combined_out.splitlines()[:4] if ln.strip())
+                errors.append(f"{lf.name}: Lean check failed (rc={proc.returncode}): {first_lines}")
+            if use_stdin:
+                for thm_name, ax_csv in _LEAN_AXIOMS_LINE_RE.findall(combined_out):
+                    used = [a.strip() for a in ax_csv.split(",") if a.strip()]
+                    non_std = [a for a in used if a not in STANDARD_LEAN_AXIOMS]
+                    if non_std:
+                        errors.append(
+                            f"{lf.name}: theorem '{thm_name}' depends on non-standard axiom(s): {', '.join(non_std)}"
+                        )
+        infos.append(f"lean_compiler: verified {len(lean_files)} file(s) via {Path(lean_bin).name}")
+    else:
+        verification_status = "unverified_no_lean_binary" if not lean_bin else "structural_only"
+        if mode == "paper" and not lean_bin:
+            msg = "unverified: lean binary not on PATH; ran comment-safe bypass/axiom scan without kernel typecheck"
+            if require_lean_bin:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
+        infos.append(f"lean_compiler: {verification_status}")
+
+    if code_ref is not None:
+        ast_res = check_code_ref_ast(
+            code_ref, code_symbols=discovered_syms, code_constants=discovered_consts
+        )
+        if not ast_res["ok"]:
+            errors.append(ast_res["error"])
+        else:
+            infos.append(
+                f"code_ref_ast: verified {len(discovered_syms)} symbol(s) and {len(discovered_consts)} constant(s)"
+            )
+    elif mode == "paper" and (discovered_syms or discovered_consts):
+        errors.append("paper mode specifies code_symbols/code_constants but --code-ref was not provided")
+
+    return {
+        "ok": len(errors) == 0,
+        "layer": 3,
+        "check": "lean4",
+        "mode": mode,
+        "verification_status": verification_status,
+        "declarations": total_decls,
+        "errors": errors,
+        "warnings": warnings,
+        "sorries": sorries,
+        "infos": infos,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Module Discovery for `--py-module` and `--z3-check`
+# ---------------------------------------------------------------------------
+
+
+def _load_python_file(path: Path, prefix: str):
+    if not path.is_file():
+        raise FileNotFoundError(f"Module file not found: {path}")
+    mod_name = f"_{prefix}_{path.stem}_{abs(hash(str(path.resolve()))) % 100000}"
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load Python module from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    parent = str(path.resolve().parent)
+    added = False
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+        added = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if added and parent in sys.path:
+            sys.path.remove(parent)
+    return mod
+
+
+def _instantiate_if_class(obj: Any) -> Any:
+    return obj() if inspect.isclass(obj) else obj
+
+
+def run_py_module_checks(
+    py_path: str | Path,
+    *,
+    causal_target: str | None = None,
+    zero_residual_target: str | None = None,
+    fp_stability_target: str | None = None,
+    fp_stability_kind: str = "minimum",
+    parity_targets: str | None = None,
+    proofline_target: str | None = None,
+    input_shape: Sequence[int] | None = None,
+    measured_us: float | None = None,
+    min_headroom: float = 1.15,
+    device: str = "rtx5090_measured",
+    max_examples: int = 40,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Load `py_path`, run formal checks + advisory AST hazard lint; return `(results, warnings)`."""
+    path = Path(py_path)
+    lint_warnings = lint_fp_hazards_ast(path)
+    mod = _load_python_file(path, "formal_py")
+    results: list[dict[str, Any]] = []
+
+    if causal_target:
+        if not hasattr(mod, causal_target):
+            return ([{"ok": False, "layer": 1, "check": "causal_blindness", "name": causal_target,
+                      "error": f"{path.name} has no attribute {causal_target!r}"}], lint_warnings)
+        results.append(
+            check_causal_blindness(
+                _instantiate_if_class(getattr(mod, causal_target)),
+                max_examples=max_examples,
+                name=f"{path.name}:{causal_target}",
+            )
+        )
+
+    if zero_residual_target:
+        if not hasattr(mod, zero_residual_target):
+            return ([{"ok": False, "layer": 1, "check": "zero_residual_fixpoint", "name": zero_residual_target,
+                      "error": f"{path.name} has no attribute {zero_residual_target!r}"}], lint_warnings)
+        results.append(
+            check_zero_residual_fixpoint(
+                _instantiate_if_class(getattr(mod, zero_residual_target)),
+                max_examples=max_examples,
+                name=f"{path.name}:{zero_residual_target}",
+            )
+        )
+
+    if fp_stability_target:
+        if not hasattr(mod, fp_stability_target):
+            return ([{"ok": False, "layer": 1, "check": "fp_near_zero_stability", "name": fp_stability_target,
+                      "error": f"{path.name} has no attribute {fp_stability_target!r}"}], lint_warnings)
+        results.append(
+            check_fp_near_zero_stability(
+                _instantiate_if_class(getattr(mod, fp_stability_target)),
+                kind=fp_stability_kind,
+                name=f"{path.name}:{fp_stability_target}",
+            )
+        )
+
+    if parity_targets:
+        ref_name, _, cand_name = parity_targets.partition(":")
+        if not (ref_name and cand_name and hasattr(mod, ref_name) and hasattr(mod, cand_name)):
+            return ([{"ok": False, "layer": 1, "check": "forward_backward_parity", "name": parity_targets,
+                      "error": f"Expected Ref:Cand attributes in {path.name}, got {parity_targets!r}"}], lint_warnings)
+        shapes = [tuple(input_shape)] if input_shape else getattr(mod, "PARITY_SHAPES", ((2, 4),))
+        results.append(
+            check_forward_backward_parity(
+                _instantiate_if_class(getattr(mod, ref_name)),
+                _instantiate_if_class(getattr(mod, cand_name)),
+                input_shapes=shapes,
+                max_examples=max_examples,
+                name=f"{path.name}:{parity_targets}",
+            )
+        )
+
+    if proofline_target:
+        if not hasattr(mod, proofline_target):
+            return ([{"ok": False, "layer": 4, "check": "proofline_headroom", "name": proofline_target,
+                      "error": f"{path.name} has no attribute {proofline_target!r}"}], lint_warnings)
+        shp = tuple(input_shape) if input_shape else getattr(mod, "INPUT_SHAPE", (1, 4))
+        results.append(
+            check_proofline_headroom(
+                _instantiate_if_class(getattr(mod, proofline_target)),
+                shp,
+                measured_us=measured_us,
+                min_headroom=min_headroom,
+                device=device,
+                name=f"{path.name}:{proofline_target}",
+            )
+        )
+
+    if results:
+        return results, lint_warnings
+
+    for idx, spec in enumerate(getattr(mod, "FORMAL_CHECKS", None) or (), start=1):
+        if not isinstance(spec, dict):
+            continue
+        kind = spec.get("kind")
+        label = spec.get("name") or f"{path.name}#{idx}:{kind}"
+        kw = {k: v for k, v in spec.items() if k not in {"kind", "target", "ref", "cand", "model", "name"}}
+        if kind == "causal_blindness":
+            kw.setdefault("max_examples", max_examples)
+            results.append(check_causal_blindness(_instantiate_if_class(spec["target"]), name=label, **kw))
+        elif kind in {"zero_residual", "zero_residual_fixpoint"}:
+            kw.setdefault("max_examples", max_examples)
+            results.append(check_zero_residual_fixpoint(_instantiate_if_class(spec["target"]), name=label, **kw))
+        elif kind in {"fp_near_zero", "fp_near_zero_stability"}:
+            op_kind = kw.pop("op_kind", kw.pop("stability_kind", "minimum"))
+            results.append(
+                check_fp_near_zero_stability(_instantiate_if_class(spec["target"]), kind=op_kind, name=label, **kw)
+            )
+        elif kind in {"parity", "forward_backward_parity"}:
+            kw.setdefault("max_examples", max_examples)
+            results.append(
+                check_forward_backward_parity(
+                    _instantiate_if_class(spec["ref"]),
+                    _instantiate_if_class(spec["cand"]),
+                    name=label,
+                    **kw,
+                )
+            )
+        elif kind in {"proofline", "proofline_headroom"}:
+            results.append(
+                check_proofline_headroom(
+                    _instantiate_if_class(spec["model"]),
+                    spec["input_shape"],
+                    name=label,
+                    **kw,
+                )
+            )
+        else:
+            results.append({"ok": False, "layer": 1, "check": str(kind), "name": label,
+                            "error": f"Unknown FORMAL_CHECKS kind: {kind!r}"})
+
+    for attr in ("CAUSAL_MODULE", "CAUSAL_TARGET"):
+        if hasattr(mod, attr):
+            kw = dict(getattr(mod, "CAUSAL_KWARGS", {}))
+            kw.setdefault("max_examples", max_examples)
+            results.append(
+                check_causal_blindness(_instantiate_if_class(getattr(mod, attr)), name=f"{path.name}:{attr}", **kw)
+            )
+    for attr in ("ZERO_RESIDUAL_MODULE", "ZERO_RESIDUAL_TARGET"):
+        if hasattr(mod, attr):
+            kw = dict(getattr(mod, "ZERO_RESIDUAL_KWARGS", {}))
+            kw.setdefault("max_examples", max_examples)
+            results.append(
+                check_zero_residual_fixpoint(
+                    _instantiate_if_class(getattr(mod, attr)), name=f"{path.name}:{attr}", **kw
+                )
+            )
+    if hasattr(mod, "FP_STABILITY_SPEC"):
+        fspec = dict(getattr(mod, "FP_STABILITY_SPEC"))
+        tgt = _instantiate_if_class(fspec.pop("target"))
+        results.append(check_fp_near_zero_stability(tgt, name=f"{path.name}:FP_STABILITY_SPEC", **fspec))
+    if hasattr(mod, "PARITY_PAIR"):
+        ref_obj, cand_obj = getattr(mod, "PARITY_PAIR")
+        shapes = getattr(mod, "PARITY_SHAPES", ((2, 4),))
+        results.append(
+            check_forward_backward_parity(
+                _instantiate_if_class(ref_obj),
+                _instantiate_if_class(cand_obj),
+                input_shapes=shapes,
+                max_examples=max_examples,
+                name=f"{path.name}:PARITY_PAIR",
+            )
+        )
+    if hasattr(mod, "PROOFLINE_SPEC"):
+        pspec = dict(getattr(mod, "PROOFLINE_SPEC"))
+        mdl = _instantiate_if_class(pspec.pop("model"))
+        shp = pspec.pop("input_shape")
+        results.append(check_proofline_headroom(mdl, shp, name=f"{path.name}:PROOFLINE_SPEC", **pspec))
+
+    for attr_name, obj in sorted(vars(mod).items()):
+        if not callable(obj) or inspect.isclass(obj):
+            continue
+        if getattr(obj, "__module__", None) != mod.__name__:
+            continue
+        if not attr_name.startswith(("property_", "check_", "test_")):
+            continue
+        req, _ = _callable_arity(obj)
+        if req != 0 and not hasattr(obj, "hypothesis"):
+            continue
+        label = f"{path.name}:{attr_name}"
+        try:
+            ret = obj()
+            if isinstance(ret, dict) and "ok" in ret:
+                results.append(ret)
+            else:
+                results.append({"ok": True, "layer": 1, "check": "callable_property", "name": label})
+        except Exception as exc:
+            results.append({
+                "ok": False,
+                "layer": 1,
+                "check": "callable_property",
+                "name": label,
+                "counterexample": {"exception": str(exc)},
+                "error": f"{label}: {exc}",
+            })
+
+    if not results:
+        results.append({
+            "ok": False,
+            "layer": 1,
+            "check": "discovery",
+            "name": path.name,
+            "error": (
+                f"No formal checks discovered in {path.name} "
+                "(define FORMAL_CHECKS, CAUSAL_MODULE, ZERO_RESIDUAL_MODULE, FP_STABILITY_SPEC, PARITY_PAIR, "
+                "or property_*/check_*/test_* callables, or pass --causal-target/--zero-residual-target)"
+            ),
+        })
+    return results, lint_warnings
+
+
+def run_z3_file_checks(z3_path: str | Path) -> list[dict[str, Any]]:
+    """Load `z3_path` and execute declarative or callable Z3/SymPy negation obligations."""
+    import z3
+
+    path = Path(z3_path)
+    mod = _load_python_file(path, "formal_z3")
+    results: list[dict[str, Any]] = []
+
+    for idx, spec in enumerate(getattr(mod, "Z3_CHECKS", None) or (), start=1):
+        if not isinstance(spec, dict):
+            continue
+        kind = spec.get("kind", "prove_unsat")
+        label = spec.get("name") or f"{path.name}#{idx}:{kind}"
+        kw = {k: v for k, v in spec.items() if k not in {"kind", "name"}}
+        if kind == "contraction_ball":
+            results.append(check_contraction_ball(name=label, **kw))
+        elif kind == "lipschitz_margin":
+            results.append(check_lipschitz_margin(name=label, **kw))
+        elif kind == "sympy_identity":
+            results.append(check_sympy_identity(name=label, **kw))
+        elif kind == "prove_unsat":
+            results.append(prove_unsat(kw.pop("premises", ()), kw.pop("negated_conclusion"), name=label, **kw))
+        else:
+            results.append({"ok": False, "layer": 2, "check": str(kind), "name": label,
+                            "error": f"Unknown Z3_CHECKS kind: {kind!r}"})
+
+    if hasattr(mod, "CONTRACTION_SPEC"):
+        cspec = dict(getattr(mod, "CONTRACTION_SPEC"))
+        results.append(check_contraction_ball(name=f"{path.name}:CONTRACTION_SPEC", **cspec))
+    if hasattr(mod, "LIPSCHITZ_SPEC"):
+        lspec = dict(getattr(mod, "LIPSCHITZ_SPEC"))
+        results.append(check_lipschitz_margin(name=f"{path.name}:LIPSCHITZ_SPEC", **lspec))
+
+    for attr_name, obj in sorted(vars(mod).items()):
+        if not callable(obj) or inspect.isclass(obj):
+            continue
+        if getattr(obj, "__module__", None) != mod.__name__:
+            continue
+        if not attr_name.startswith(("z3_", "prove_", "check_", "test_")):
+            continue
+        req, _ = _callable_arity(obj)
+        if req != 0:
+            continue
+        label = f"{path.name}:{attr_name}"
+        try:
+            ret = obj()
+            if isinstance(ret, dict) and "ok" in ret:
+                results.append(ret)
+            elif isinstance(ret, z3.Solver):
+                verdict = ret.check()
+                if verdict == z3.unsat:
+                    results.append({"ok": True, "layer": 2, "check": "solver_unsat", "name": label, "status": "unsat"})
+                elif verdict == z3.sat:
+                    witness = _format_z3_model(ret.model(), z3)
+                    results.append({
+                        "ok": False,
+                        "layer": 2,
+                        "check": "solver_unsat",
+                        "name": label,
+                        "status": "sat",
+                        "counterexample": witness,
+                        "error": f"{label}: counterexample found (sat): {witness}",
+                    })
+                else:
+                    results.append({
+                        "ok": False,
+                        "layer": 2,
+                        "check": "solver_unsat",
+                        "name": label,
+                        "status": "unknown",
+                        "error": f"{label}: Z3 returned unknown ({ret.reason_unknown()})",
+                    })
+            elif isinstance(ret, tuple) and len(ret) == 2:
+                results.append(prove_unsat(ret[0], ret[1], name=label))
+            else:
+                results.append({"ok": True, "layer": 2, "check": "callable_z3", "name": label})
+        except Exception as exc:
+            results.append({
+                "ok": False,
+                "layer": 2,
+                "check": "callable_z3",
+                "name": label,
+                "counterexample": {"exception": str(exc)},
+                "error": f"{label}: {exc}",
+            })
+
+    if not results:
+        results.append({
+            "ok": False,
+            "layer": 2,
+            "check": "discovery",
+            "name": path.name,
+            "error": (
+                f"No Z3 obligations discovered in {path.name} "
+                "(define Z3_CHECKS, CONTRACTION_SPEC, LIPSCHITZ_SPEC, or z3_*/prove_*/check_*/test_* callables)"
+            ),
+        })
+    return results
+
+
+def _parse_kv_spec(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"Expected key=value in {raw!r}, got {part!r}")
+        k, v = part.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--mode", choices=("solve", "paper"), default="solve",
+                        help="solve: internal discovery (Lean sorry allowed); paper: external proof (zero sorry + AST code_ref)")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON report")
+    parser.add_argument("--py-module", action="append", default=[], help="Python module for Layer 1 Hypothesis checks")
+    parser.add_argument("--causal-target", help="Attribute in --py-module to test for causal blindness")
+    parser.add_argument("--zero-residual-target", help="Attribute in --py-module to test for f(c, 0) == 0")
+    parser.add_argument("--fp-stability-target", help="Attribute in --py-module for multi-scale FP near-zero check")
+    parser.add_argument("--fp-stability-kind", choices=("minimum", "root"), default="minimum",
+                        help="Equilibrium type for --fp-stability-target (minimum: grad(0)==0; root: grad(0)!=0)")
+    parser.add_argument("--fp-lint", action="append", default=[],
+                        help="Python file/directory for advisory AST numerical-hazard lint")
+    parser.add_argument("--parity-targets", help="RefAttr:CandAttr in --py-module for forward+backward parity")
+    parser.add_argument("--proofline-target", help="Attribute in --py-module for 0-GPU Proofline Roofline check")
+    parser.add_argument("--input-shape", help="Comma-separated tensor shape (e.g. 2,8,16) for parity/Proofline")
+    parser.add_argument("--measured-us", type=float, help="Measured baseline latency (us) for >=1.15x headroom check")
+    parser.add_argument("--min-headroom", type=float, default=1.15, help="Minimum Roofline headroom ratio (default 1.15)")
+    parser.add_argument("--device", default="rtx5090_measured", help="Proofline GPU preset name")
+    parser.add_argument("--max-examples", type=int, default=40, help="Hypothesis max_examples per property (default 40)")
+    parser.add_argument("--z3-check", action="append", default=[], help="Python file defining Layer 2 Z3/SymPy checks")
+    parser.add_argument("--z3-contraction", action="append", default=[],
+                        help="Inline Z3 contraction check, e.g. gamma=0.25 or gamma_symbol=GAMMA with --code-ref")
+    parser.add_argument("--z3-lipschitz", action="append", default=[],
+                        help="Inline Z3 Lipschitz check, e.g. step_lipschitz=0.8,damping=0.5,max_lipschitz=1.0")
+    parser.add_argument("--lean", action="append", default=[], help="Lean 4 file or directory for Layer 3 verification")
+    parser.add_argument("--no-lean-compiler", action="store_true", help="Run structural/sorry scan without invoking lean")
+    parser.add_argument("--require-lean-bin", action="store_true", help="Fail in paper mode if lean binary is absent")
+    parser.add_argument("--code-ref", help="Reference Python file/directory for AST symbol and constant parity")
+    parser.add_argument("--code-symbol", action="append", default=[], help="Symbol name required in --code-ref AST")
+    parser.add_argument("--code-constant", action="append", default=[], help="Constant name=value required in --code-ref AST")
+
+    args = parser.parse_args(argv)
+
+    has_any = any((
+        args.py_module, args.fp_lint, args.z3_check, args.z3_contraction, args.z3_lipschitz, args.lean,
+        args.code_ref and (args.code_symbol or args.code_constant),
+    ))
+    if not has_any:
+        parser.error("Specify at least one formal check (--py-module, --fp-lint, --z3-check, --z3-contraction, --z3-lipschitz, --lean, or --code-ref)")
+
+    parsed_shape = [int(x.strip()) for x in args.input_shape.split(",") if x.strip()] if args.input_shape else None
+    code_syms = [s.strip() for group in args.code_symbol for s in group.split(",") if s.strip()]
+    code_consts: dict[str, float] = {}
+    for group in args.code_constant:
+        for k, v in _parse_kv_spec(group).items():
+            code_consts[k] = float(v)
+
+    checks: list[dict[str, Any]] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    sorries: list[str] = []
+
+    for lint_target in args.fp_lint:
+        w = lint_fp_hazards_ast(lint_target)
+        warnings.extend(w)
+        checks.append({"ok": True, "layer": 1, "check": "fp_hazard_lint", "name": str(lint_target), "warnings": len(w)})
+
+    for mod_file in args.py_module:
+        try:
+            mod_res, mod_warns = run_py_module_checks(
+                mod_file,
+                causal_target=args.causal_target,
+                zero_residual_target=args.zero_residual_target,
+                fp_stability_target=args.fp_stability_target,
+                fp_stability_kind=args.fp_stability_kind,
+                parity_targets=args.parity_targets,
+                proofline_target=args.proofline_target,
+                input_shape=parsed_shape,
+                measured_us=args.measured_us,
+                min_headroom=args.min_headroom,
+                device=args.device,
+                max_examples=args.max_examples,
+            )
+            warnings.extend(mod_warns)
+        except Exception as exc:
+            mod_res = [{"ok": False, "layer": 1, "check": "load_error", "name": str(mod_file), "error": str(exc)}]
+        checks.extend(mod_res)
+
+    for z3_file in args.z3_check:
+        try:
+            z3_res = run_z3_file_checks(z3_file)
+        except Exception as exc:
+            z3_res = [{"ok": False, "layer": 2, "check": "load_error", "name": str(z3_file), "error": str(exc)}]
+        checks.extend(z3_res)
+
+    for raw_c in args.z3_contraction:
+        kv = _parse_kv_spec(raw_c)
+        checks.append(
+            check_contraction_ball(
+                gamma=kv.get("gamma"),
+                eps=kv.get("eps"),
+                radius=kv.get("radius"),
+                gamma_max=kv.get("gamma_max", "0.999"),
+                code_ref=kv.get("code_ref") or args.code_ref,
+                gamma_symbol=kv.get("gamma_symbol"),
+                name=f"contraction({raw_c})",
+            )
+        )
+
+    for raw_l in args.z3_lipschitz:
+        kv = _parse_kv_spec(raw_l)
+        checks.append(
+            check_lipschitz_margin(
+                step_lipschitz=kv["step_lipschitz"],
+                damping=kv.get("damping", "1.0"),
+                max_lipschitz=kv.get("max_lipschitz", "1.0"),
+                strict=kv.get("strict", "").lower() in {"1", "true", "yes"},
+                name=f"lipschitz({raw_l})",
+            )
+        )
+
+    for lean_target in args.lean:
+        lean_res = check_lean(
+            lean_target,
+            mode=args.mode,
+            code_ref=args.code_ref,
+            code_symbols=code_syms,
+            code_constants=code_consts,
+            run_compiler=not args.no_lean_compiler,
+            require_lean_bin=args.require_lean_bin,
+        )
+        checks.append(lean_res)
+        warnings.extend(lean_res.get("warnings", []))
+        sorries.extend(lean_res.get("sorries", []))
+
+    if args.code_ref and not args.lean and (code_syms or code_consts):
+        checks.append(check_code_ref_ast(args.code_ref, code_symbols=code_syms, code_constants=code_consts))
+    if args.code_ref:
+        warnings.extend(lint_fp_hazards_ast(args.code_ref))
+
+    for item in checks:
+        if not item.get("ok", False):
+            if "errors" in item and isinstance(item["errors"], list):
+                errors.extend(item["errors"])
+            elif item.get("error"):
+                errors.append(str(item["error"]))
+            else:
+                errors.append(f"Check failed: {item.get('name', item.get('check'))}")
+
+    report = {
+        "ok": len(errors) == 0,
+        "mode": args.mode,
+        "checks_run": len(checks),
+        "errors": errors,
+        "warnings": warnings,
+        "sorries": sorries,
+        "results": checks,
+    }
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        status = "PASS" if report["ok"] else "FAIL"
+        print(
+            f"FORMAL_CHECK {status} [mode={args.mode}]: "
+            f"checks={len(checks)} errors={len(errors)} warnings={len(warnings)} sorries={len(sorries)}"
+        )
+        for err in errors:
+            print(f"  ERROR: {err}")
+        for item in checks:
+            if not item.get("ok", False) and item.get("counterexample"):
+                print(f"  COUNTEREXAMPLE [{item.get('name', item.get('check'))}]: {item['counterexample']}")
+        for warn in warnings:
+            print(f"  WARN: {warn}")
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,6 +1,8 @@
 """Numerical parity, CUDA Graph capture, and preflight smoke checks."""
 
 import argparse
+from contextlib import contextmanager
+import importlib
 import json
 import math
 import os
@@ -13,6 +15,54 @@ import tempfile
 
 
 CHECKPOINT_EXTS = {".pt", ".pth", ".safetensors", ".ckpt", ".npz"}
+
+
+@contextmanager
+def ieee_fp32_guard():
+    """Enforce pure IEEE FP32 matmul/cuDNN math (no TF32 rounding) inside formal probes."""
+    try:
+        import torch
+    except ModuleNotFoundError:
+        yield None
+        return
+    prev_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    prev_prec = torch.get_float32_matmul_precision()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield torch
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+        torch.set_float32_matmul_precision(prev_prec)
+
+
+def load_proofline():
+    """Import proofline if installed or configured via RDS_PROOFLINE_ROOT (zero hardcoded paths)."""
+    try:
+        return importlib.import_module("proofline")
+    except ModuleNotFoundError:
+        pass
+    candidates: list[Path] = []
+    env_root = os.environ.get("RDS_PROOFLINE_ROOT", "").strip()
+    if env_root:
+        candidates.append(Path(env_root))
+    repo_parent = Path(__file__).resolve().parents[4]
+    for sibling in ("proofline-v3", "proofline"):
+        candidates.append(repo_parent / sibling)
+    for root in candidates:
+        pkg_init = root / "proofline" / "__init__.py"
+        if pkg_init.is_file():
+            root_str = str(root)
+            if root_str not in sys.path:
+                sys.path.insert(0, root_str)
+            try:
+                return importlib.import_module("proofline")
+            except ModuleNotFoundError:
+                continue
+    return None
 
 
 def _flatten(value):
@@ -65,6 +115,73 @@ def assert_numerical_parity(y_ref, y_cand, *, atol: float = 1e-4, rtol: float = 
         grad_max_abs, _ = _parity_error(grad_ref, grad_cand, atol=atol, rtol=rtol,
                                        min_signal=min_signal, gradient=True)
     return {"max_abs": max_abs, "ref_max": ref_max, "grad_max_abs": grad_max_abs}
+
+
+def assert_module_forward_backward_parity(
+    ref_fn,
+    cand_fn,
+    inputs: tuple | list,
+    *,
+    cotangent=None,
+    atol: float = 1e-4,
+    rtol: float = 1e-3,
+    min_signal: float = 1e-3,
+) -> dict:
+    """Run forward + backward in IEEE FP32 on cloned inputs and verify numerical parity."""
+    with ieee_fp32_guard() as torch:
+        if torch is None:
+            raise RuntimeError("PyTorch is required for assert_module_forward_backward_parity")
+        ref_args = [
+            x.detach().clone().float().requires_grad_(True) if isinstance(x, torch.Tensor) else x
+            for x in inputs
+        ]
+        cand_args = [
+            x.detach().clone().float().requires_grad_(True) if isinstance(x, torch.Tensor) else x
+            for x in inputs
+        ]
+        if hasattr(ref_fn, "zero_grad"):
+            ref_fn.zero_grad(set_to_none=True)
+        if hasattr(cand_fn, "zero_grad"):
+            cand_fn.zero_grad(set_to_none=True)
+        y_ref = ref_fn(*ref_args)
+        y_cand = cand_fn(*cand_args)
+        if isinstance(y_ref, (tuple, list)):
+            y_ref = y_ref[0]
+        if isinstance(y_cand, (tuple, list)):
+            y_cand = y_cand[0]
+        if not isinstance(y_ref, torch.Tensor) or not isinstance(y_cand, torch.Tensor):
+            raise AssertionError("forward_backward_parity expects tensor outputs")
+        if y_ref.shape != y_cand.shape:
+            raise AssertionError(f"shape mismatch: {tuple(y_ref.shape)} != {tuple(y_cand.shape)}")
+        weight = (
+            cotangent.detach().float().reshape_as(y_ref)
+            if cotangent is not None
+            else torch.linspace(0.37, 1.41, y_ref.numel(), dtype=torch.float32, device=y_ref.device).reshape_as(y_ref)
+        )
+        loss_ref = (y_ref.float() * weight).sum()
+        loss_cand = (y_cand.float() * weight).sum()
+        ref_tensors = [t for t in ref_args if isinstance(t, torch.Tensor)]
+        cand_tensors = [t for t in cand_args if isinstance(t, torch.Tensor)]
+        if not ref_tensors:
+            raise ValueError("inputs must include at least one torch.Tensor")
+        grads_ref = torch.autograd.grad(loss_ref, ref_tensors, allow_unused=True)
+        grads_cand = torch.autograd.grad(loss_cand, cand_tensors, allow_unused=True)
+        flat_g_ref: list[float] = []
+        flat_g_cand: list[float] = []
+        for t_r, g_r, g_c in zip(ref_tensors, grads_ref, grads_cand):
+            z_r = torch.zeros_like(t_r) if g_r is None else g_r.detach().cpu().float()
+            z_c = torch.zeros_like(t_r) if g_c is None else g_c.detach().cpu().float()
+            flat_g_ref.extend(z_r.reshape(-1).tolist())
+            flat_g_cand.extend(z_c.reshape(-1).tolist())
+        return assert_numerical_parity(
+            y_ref,
+            y_cand,
+            atol=atol,
+            rtol=rtol,
+            min_signal=min_signal,
+            grad_ref=flat_g_ref,
+            grad_cand=flat_g_cand,
+        )
 
 
 def validate_cudagraph_loader(loader, *, use_cudagraph: bool = True) -> None:
