@@ -554,20 +554,20 @@ def test_registered_vault_sources_fallback_for_frozen_archive_repo(tmp_path, mon
     vault = tmp_path / "vault"
     data_dir = vault / "知识库" / "_数据"
     data_dir.mkdir(parents=True)
-    active_paper = tmp_path / "ICML2027" / "paper_nsi"
+    active_paper = tmp_path / "ActiveWorkspace" / "paper_demo"
     (active_paper / ".agents").mkdir(parents=True)
-    (active_paper / "NOTEBOOK.md").write_text("# NSI Notebook\n- Frozen archive: do not edit ICLR2027\n", encoding="utf-8")
+    (active_paper / "NOTEBOOK.md").write_text("# DemoProj Notebook\n- Frozen archive: do not edit FrozenArchive\n", encoding="utf-8")
     (active_paper / ".agents" / "brief.json").write_text(
-        json.dumps({"project": "NSI", "mode": "paper", "notebook": "NOTEBOOK.md", "knowledge": [], "checklist": "- NSI ICML rules"}, ensure_ascii=False),
+        json.dumps({"project": "DemoProj", "mode": "paper", "notebook": "NOTEBOOK.md", "knowledge": [], "checklist": "- DemoProj rules"}, ensure_ascii=False),
         encoding="utf-8",
     )
-    frozen_repo = tmp_path / "ICLR2027"
+    frozen_repo = tmp_path / "FrozenArchive"
     (frozen_repo / "code").mkdir(parents=True)
     assert not (frozen_repo / ".agents").exists()
 
     (data_dir / "项目.json").write_text(
         json.dumps({
-            "NSI": {
+            "DemoProj": {
                 "role": "research",
                 "status": "active",
                 "mode": "paper",
@@ -585,6 +585,6 @@ def test_registered_vault_sources_fallback_for_frozen_archive_repo(tmp_path, mon
     assert resolved == (active_paper / ".agents" / "brief.json").resolve()
     assert experience_brief.check_config(frozen_repo) == (True, [])
     rendered = experience_brief.build("查看配置", frozen_repo / "code")
-    assert "Frozen archive: do not edit ICLR2027" in rendered
+    assert "Frozen archive: do not edit FrozenArchive" in rendered
     assert not (frozen_repo / ".agents").exists()
 

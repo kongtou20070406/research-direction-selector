@@ -504,3 +504,155 @@ def test_v752_missing_table_source_tbd_draft_honest_null_and_deferred_deliver(tm
     rc_deliv = gate.main()
     assert rc_deliv == 1
     assert delivered.read_bytes() == b"GOOD_OLD_PDF"
+
+
+def test_honest_negative_result_abstract_and_algebraic_ci_ratio_verification(tmp_path):
+    import importlib.util
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    spec = importlib.util.spec_from_file_location("vmf_alg", scripts_dir / "verify_manuscript_formal.py")
+    vmf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmf)
+
+    # 1. Honest negative-result study ("our model falls short of the MLP baseline") is advisory under --no-sorry.
+    neg_abs = tmp_path / "neg_abstract.tex"
+    neg_abs.write_text(
+        "We evaluate whether recurrent latent rollouts beat a matched MLP baseline on five tasks. "
+        "Under matched compute, our model falls short of the MLP baseline.\n",
+        encoding="utf-8",
+    )
+    rep_neg = gate.Report()
+    gate.check_audit_scars([gate.Src(neg_abs, "abstract", neg_abs.read_text(encoding="utf-8"))], {}, rep_neg, strict_high_salience=True)
+    assert rep_neg.errors == []
+    assert any("advisory high-salience" in w for w in rep_neg.warnings)
+
+    # 2. Algebraic CI crossing zero + directional superiority fails; honest null claim passes.
+    paper = tmp_path / "alg_paper"
+    for lang in ("en", "zh"):
+        (paper / f"sections_{lang}").mkdir(parents=True)
+    res_json = paper / "RESULTS.json"
+    res_json.write_text(
+        json.dumps({
+            "main_cmp": {"mean": 0.025, "ci_low": -0.03, "ci_high": 0.08},
+            "rmse_abs": {"ours": 0.140, "ci": [0.12, 0.16], "direction": "lower"},
+            "rmse_wrong_sign": {"diff": 0.05, "ci_low": 0.03, "ci_high": 0.08, "ci_of": "diff", "diff_order": "ours_minus_base", "direction": "lower"},
+            "rmse_right_sign": {"diff": -0.05, "ci_low": -0.08, "ci_high": -0.03, "ci_of": "diff", "diff_order": "ours_minus_base", "direction": "lower"},
+            "rmse_base_minus_ours": {"gain": 0.03, "ci": [0.01, 0.05], "ci_of": "diff", "diff_order": "base_minus_ours", "direction": "lower"},
+            "rival_wins": {"diff": 0.02, "ci": [0.01, 0.04], "ci_of": "diff", "diff_order": "ours_minus_base", "direction": "lower"},
+            "macs": {"baseline": 100.0, "ours": 57.4},
+            "latency": {"baseline": 29.7, "ours": 10.0},
+        }),
+        encoding="utf-8",
+    )
+    bindings = paper / "ledger_bindings.json"
+    (paper / "sections_en" / "00_abstract.tex").write_text(
+        "Our estimator significantly outperforms BaselineX (+0.025).\n", encoding="utf-8"
+    )
+    (paper / "sections_zh" / "00_abstract.tex").write_text(
+        "本文估计器显著优于 BaselineX (+0.025)。\n", encoding="utf-8"
+    )
+    bindings.write_text(
+        json.dumps([
+            {"file": "sections_en/00_abstract.tex", "display": "+0.025", "ledger": "RESULTS.json", "key": "main_cmp.mean", "round": 3},
+            {"file": "sections_zh/00_abstract.tex", "display": "+0.025", "ledger": "RESULTS.json", "key": "main_cmp.mean", "round": 3},
+        ]),
+        encoding="utf-8",
+    )
+    errs_ci_bad, _ = vmf.verify_manuscript(paper, bindings)
+    assert any("crosses zero" in e for e in errs_ci_bad)
+
+    (paper / "sections_en" / "00_abstract.tex").write_text(
+        "The paired difference is +0.025 and the confidence interval includes zero.\n", encoding="utf-8"
+    )
+    (paper / "sections_zh" / "00_abstract.tex").write_text(
+        "配对差值为 +0.025，置信区间包含零。\n", encoding="utf-8"
+    )
+    errs_ci_null, _ = vmf.verify_manuscript(paper, bindings)
+    assert errs_ci_null == []
+
+    # 3. Lower-is-better metric direction sign check + percentage saving / speedup check.
+    (paper / "sections_en" / "00_abstract.tex").write_text(
+        "Our kernel significantly outperforms BaselineX on RMSE, saves 42.6\\% MACs, and reaches 2.97x speedup.\n",
+        encoding="utf-8",
+    )
+    (paper / "sections_zh" / "00_abstract.tex").write_text(
+        "本文算子在 RMSE 上显著优于 BaselineX，节省 42.6\\% 计算量并实现快 2.97 倍。\n",
+        encoding="utf-8",
+    )
+    bindings.write_text(
+        json.dumps([
+            {"file": "sections_en/00_abstract.tex", "claim": "significantly outperforms BaselineX", "ledger": "RESULTS.json", "ci_key": "rmse_wrong_sign", "direction": "lower"},
+            {"file": "sections_en/00_abstract.tex", "claim": "saves 42.6% MACs", "ledger": "RESULTS.json", "baseline_key": "macs.baseline", "our_key": "macs.ours"},
+            {"file": "sections_en/00_abstract.tex", "claim": "2.97x speedup", "ledger": "RESULTS.json", "baseline_key": "latency.baseline", "our_key": "latency.ours"},
+        ]),
+        encoding="utf-8",
+    )
+    errs_wrong_dir, _ = vmf.verify_manuscript(paper, bindings)
+    assert len(errs_wrong_dir) == 1 and "lower-is-better" in errs_wrong_dir[0]
+
+    bindings.write_text(
+        json.dumps([
+            {"file": "sections_en/00_abstract.tex", "claim": "significantly outperforms BaselineX", "ledger": "RESULTS.json", "ci_key": "rmse_right_sign", "direction": "lower"},
+            {"file": "sections_en/00_abstract.tex", "claim": "saves 42.6% MACs", "ledger": "RESULTS.json", "baseline_key": "macs.baseline", "our_key": "macs.ours"},
+            {"file": "sections_en/00_abstract.tex", "claim": "2.97x speedup", "ledger": "RESULTS.json", "baseline_key": "latency.baseline", "our_key": "latency.ours"},
+        ]),
+        encoding="utf-8",
+    )
+    assert vmf.verify_manuscript(paper, bindings)[0] == []
+
+    # 4. #23.1(A)/(B), #23.2, #23.3: Absolute metric CI, base_minus_ours, honest rival win, dominates/better-than, & typed claim verdict.
+    (paper / "sections_en" / "00_abstract.tex").write_text(
+        "Ours outperforms GRU with RMSE 0.140. The GRU baseline outperforms our model by 0.02 RMSE.\n",
+        encoding="utf-8",
+    )
+    (paper / "sections_zh" / "00_abstract.tex").write_text(
+        "本文模型以 0.140 的误差优于 GRU。基线 GRU 以 0.02 的误差优于本文模型。\n",
+        encoding="utf-8",
+    )
+    bindings.write_text(
+        json.dumps([
+            {"file": "sections_en/00_abstract.tex", "display": "0.140", "ledger": "RESULTS.json", "key": "rmse_abs.ours", "round": 3},
+            {"file": "sections_en/00_abstract.tex", "quote": "Ours outperforms GRU", "ledger": "RESULTS.json", "ci_key": "rmse_base_minus_ours"},
+            {"file": "sections_en/00_abstract.tex", "quote": "The GRU baseline outperforms our model", "ledger": "RESULTS.json", "ci_key": "rival_wins"},
+        ]),
+        encoding="utf-8",
+    )
+    assert vmf.verify_manuscript(paper, bindings)[0] == []
+
+    # Evasion phrasing ("is [markedly] better than", passive "GRU is outperformed by our model", "dominates") MUST FAIL!
+    assert vmf._classify_prose_polarity("Our model is markedly better than GRU by 0.02 RMSE.")[0] == "superior"
+    assert vmf._classify_prose_polarity("GRU is outperformed by our model on all tasks.")[0] == "superior"
+    assert vmf._classify_prose_polarity("Our model is outperformed by GRU on RMSE.")[0] == "inferior"
+
+    for bad_en, bad_zh in (
+        ("Our model is markedly better than GRU by 0.025 RMSE.\n", "本文模型优于 GRU 达 0.025。\n"),
+        ("GRU is outperformed by our model (+0.025).\n", "本文模型超越 GRU (+0.025)。\n"),
+        ("Our model dominates GRU (+0.025).\n", "本文模型全面领先 GRU (+0.025)。\n"),
+    ):
+        (paper / "sections_en" / "00_abstract.tex").write_text(bad_en, encoding="utf-8")
+        (paper / "sections_zh" / "00_abstract.tex").write_text(bad_zh, encoding="utf-8")
+        bindings.write_text(
+            json.dumps([{"file": "sections_en/00_abstract.tex", "ci": [-0.05, 0.01]}]),
+            encoding="utf-8",
+        )
+        assert any("crosses zero" in e for e in vmf.verify_manuscript(paper, bindings)[0])
+
+    # Conversely, passive "Our model is outperformed by GRU" passes on `rival_wins` diff CI [0.01, 0.04]!
+    (paper / "sections_en" / "00_abstract.tex").write_text("Our model is outperformed by GRU (+0.02).\n", encoding="utf-8")
+    (paper / "sections_zh" / "00_abstract.tex").write_text("基线 GRU 优于本文模型 (+0.02)。\n", encoding="utf-8")
+    bindings.write_text(
+        json.dumps([{"file": "sections_en/00_abstract.tex", "ledger": "RESULTS.json", "ci_key": "rival_wins"}]),
+        encoding="utf-8",
+    )
+    assert vmf.verify_manuscript(paper, bindings)[0] == []
+
+    (paper / "sections_en" / "00_abstract.tex").write_text("Our estimator reduces drift over GRU (+0.025).\n", encoding="utf-8")
+    (paper / "sections_zh" / "00_abstract.tex").write_text("本文估计器相对 GRU 降低了漂移 (+0.025)。\n", encoding="utf-8")
+    bindings.write_text(
+        json.dumps([
+            {"file": "sections_en/00_abstract.tex", "quote": "reduces drift over GRU", "claim": "superior", "ci": [-0.05, 0.01]},
+        ]),
+        encoding="utf-8",
+    )
+    errs_typed, _ = vmf.verify_manuscript(paper, bindings)
+    assert any("declared 'superior' claim contradicts" in e for e in errs_typed)
