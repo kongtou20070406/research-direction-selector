@@ -28,18 +28,30 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2] / "scripts"))
 import rds_profile  # noqa: E402
 
-BOARD = "00-Colab任务调度台.md"
-STRATEGIES = ("primary-first", "balanced")
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from colab_hub_planning import (  # noqa: E402
+    CU_RATES, DEFAULT_IDLE_LEASE_SEC, GPU_LIMITS, LOCAL_IDLE_MAX_MEM_MIB, LOCAL_IDLE_MAX_UTIL,
+    LOCAL_MAX_TEMP_C, LOCAL_VRAM_RESERVE_MIB, PROOFLINE_FIELDS, RETAIN_TIERS, STRATEGIES,
+    _estimate, _live_packing_headroom, _load_proofline, _serialize_extra_pack, _shell_extra_pack,
+    _shell_path, _to_wsl_path, _vm_count, _workload_vram, build_workload_profile,
+    evaluate_lease_packing, evaluate_local_admission, rank_accounts,
+)
+from colab_hub_board import (  # noqa: E402
+    BOARD, RETIRING_LEASE, _install_daemon as _install_daemon_impl, _notify_completion,
+    _parser, _total_vms, _unmanaged_vms, _write_atomic, render_board as _render_board_impl,
+)
+
+def render_board(vault, state, running):
+    return _render_board_impl(vault, state, running, now_fn=_now, probe_local_fn=probe_local_gpu)
+
+def _install_daemon(args, hub_dir, vault):
+    return _install_daemon_impl(args, hub_dir, vault, script_path=Path(__file__).resolve())
 HUB_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error)
+_WIN_KW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 GPUS = {"H100", "A100", "G4", "L4", "T4", "LOCAL"}
 LOCAL_ACCOUNT = "local"
 LOCAL_SESSION = "local_gpu"
-LOCAL_MAX_TEMP_C = 80
-LOCAL_IDLE_MAX_UTIL = 15.0
-LOCAL_IDLE_MAX_MEM_MIB = 4096.0
-LOCAL_VRAM_RESERVE_MIB = 6144.0
-RETAIN_TIERS = {"H100", "A100", "G4"}
-DEFAULT_IDLE_LEASE_SEC = 7200
 HEARTBEAT_INTERVAL_SEC = 480
 ALLOC_TIMEOUT_SEC = int(os.environ.get("COLAB_HUB_ALLOC_TIMEOUT_SEC", "120"))
 COOLDOWN_SEVERE_BASE_SEC = 300
@@ -47,16 +59,9 @@ COOLDOWN_NOGPU_BASE_SEC = 120
 COOLDOWN_ENTITLEMENT_SEC = 21600
 DEFAULT_MAX_ALLOC_PER_HOUR = 24
 SIGNAL_DETACH_CODES = {129, 130, 143}
-RETIRING_LEASE = -1.0  # idle_since sentinel while a failed session is awaiting stop
 CANCEL_REQUESTED = "cancellation requested"
 # Capacity in GiB, BF16 FLOP/s, and memory bandwidth in bytes/s.
-GPU_LIMITS = {"H100": (80.0, 989e12, 3.35e12), "A100": (40.0, 312e12, 1.555e12),
-              "G4": (48.0, 200e12, 800e9), "L4": (22.5, 121e12, 300e9), "T4": (15.0, 65e12, 300e9)}
 # Approximate Google Colab compute-unit burn rate per hour (for cost planning only).
-CU_RATES = {"H100": 15.0, "A100": 8.5, "G4": 5.5, "L4": 3.5, "T4": 1.5, "LOCAL": 0.0}
-PROOFLINE_FIELDS = {"W_tc_flops", "W_alu_flops", "W_sfu_flops", "Q_hbm_cold_bytes",
-                    "Q_l2_reused_bytes", "l2_working_set_bytes", "peak_vram_bytes",
-                    "T_crit_solo_s", "n_kernels"}
 POOL = '"$COLAB_POOL" --colab-command "$COLAB"'
 SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, project TEXT NOT NULL, repo_root TEXT NOT NULL,
@@ -130,36 +135,9 @@ def _lock(path, *, wait=False):
                 time.sleep(0.2)
         yield True
 
-def _vm_count(account, running):
-    return max(int(account.get("assignments") or 0), int(account.get("pool_sessions") or 0),
-               running.get(account["name"], 0))
 
-def rank_accounts(pool_data: dict, *, hub_running_counts: dict[str, int] | None = None,
-                  strategy: str = "primary-first", max_per_account: int | None = None) -> list[str]:
-    if strategy not in STRATEGIES:
-        raise ValueError(f"unknown scheduling strategy: {strategy}")
-    threshold = float(pool_data.get("threshold") or 5.0)
-    cap = max_per_account or int((pool_data.get("limits") or {}).get("max_per_account") or 5)
-    keys = []
-    for account in pool_data.get("accounts") or []:
-        balance = account.get("balance")
-        if account.get("disabled") or account.get("stored", True) is False:
-            continue
-        vms = _vm_count(account, hub_running_counts or {})
-        if vms >= cap or (balance is not None and float(balance) < threshold):
-            continue
-        role = 0 if account.get("primary") else 1
-        load = (vms, -float(balance or 0))
-        keys.append((role, *load, account["name"]) if strategy == "primary-first"
-                    else (*load, role, account["name"]))
-    return [key[-1] for key in sorted(keys)]
 
-def _to_wsl_path(path: Path) -> str:
-    value = path.as_posix()
-    return f"/mnt/{value[0].lower()}/{value[3:]}" if re.match(r"^[A-Za-z]:/", value) else value
 
-def _shell_path(path):
-    return _to_wsl_path(path) if os.name == "nt" and not os.environ.get("COLAB_HUB_BASH") else path.as_posix()
 
 def _bash(command):
     prefix = ['export PATH="$HOME/.local/bin:$PATH"']
@@ -178,96 +156,12 @@ def _bash(command):
 
 def _pool_command(command):
     return subprocess.run(_bash(command), stdin=subprocess.DEVNULL, capture_output=True,
-                          encoding="utf-8", errors="replace", timeout=ALLOC_TIMEOUT_SEC, check=False)
+                          encoding="utf-8", errors="replace", timeout=ALLOC_TIMEOUT_SEC, check=False, **_WIN_KW)
 
-def _load_proofline():
-    root = os.environ.get("PROOFLINE_ROOT") or rds_profile.profile_str("proofline_root", "")
-    if root:
-        root = str(Path(root).expanduser())
-        if root not in sys.path:
-            sys.path.insert(0, root)
-    try:
-        import proofline
-    except ImportError as exc:
-        print(f"Using Colab workload estimates: {exc}", file=sys.stderr)
-        return None
-    return proofline
 
-def build_workload_profile(args):
-    workload = {key: getattr(args, key) for key in
-                ("vram_gb", "compute_pct", "bw_pct", "max_slowdown", "pack_high_gpu")}
-    workload["share_local"] = bool(getattr(args, "share_local", False))
-    if (not all(math.isfinite(v) for k, v in workload.items() if k != "pack_high_gpu")
-            or args.vram_gb <= 0 or not 0 <= args.compute_pct <= 100 or not 0 <= args.bw_pct <= 100
-            or args.max_slowdown < 1 or args.idle_lease_sec < 0):
-        raise ValueError("invalid workload estimates or idle lease duration")
-    if not (args.model_spec or args.input_shape):
-        return workload
-    model_path, sep, factory = args.model_spec.rpartition(":")
-    if not sep or not model_path or not factory.isidentifier() or not args.input_shape:
-        raise ValueError("provide --model-spec path.py:fn and --input-shape together")
-    shape = tuple(int(dim) for dim in args.input_shape.split(","))
-    if any(dim <= 0 for dim in shape):
-        raise ValueError("--input-shape dimensions must be positive")
-    proofline = _load_proofline()
-    if proofline is not None:
-        path = args.repo_root.expanduser() / model_path
-        constructor = runpy.run_path(str(path)).get(factory)
-        if not callable(constructor):
-            raise ValueError(f"model factory {factory!r} is missing or not callable in {path}")
-        model = constructor()
-        spec = proofline.workload_from_module(model, shape, gpu=proofline.GPU_PRESETS["a100"], dtype=args.dtype)
-        workload.update(asdict(spec))
-    return workload
 
-def _workload_vram(workload):
-    return max(workload.get("vram_gb", 6.0), workload.get("peak_vram_bytes", 0) / 1024**3)
 
-def evaluate_lease_packing(gpu_tier, existing_workloads, candidate_workload, *, live_metrics=None):
-    capacity, _, _ = GPU_LIMITS[gpu_tier]
-    candidate_vram = _workload_vram(candidate_workload)
-    if not existing_workloads:
-        return ((True, "reused warm idle lease") if candidate_vram + 2 <= capacity
-                else (False, "insufficient VRAM for warm lease"))
-    workloads = [*existing_workloads, candidate_workload]
-    if gpu_tier not in RETAIN_TIERS or any(w.get("exclusive") for w in workloads):
-        return False, "lease cannot be shared with an exclusive job or on this GPU tier"
-    max_slowdown = candidate_workload.get("max_slowdown", 1.20)
-    proofline = _load_proofline() if all(PROOFLINE_FIELDS <= w.keys() for w in workloads) else None
-    if proofline is not None:
-        specs = [proofline.ConcurrentWorkloadSpec(**{k: v for k, v in w.items()
-                 if k in proofline.ConcurrentWorkloadSpec.__dataclass_fields__}) for w in workloads]
-        report = proofline.analyze_concurrent_workloads(
-            specs, gpu=proofline.GPU_PRESETS[gpu_tier.lower()], mode="multiprocess", vram_reserve_gib=4.0)
-        if report["vram_spill_cliff_triggered"]:
-            return False, "proofline predicts VRAM spill"
-        roofs = report["unit_roofs_us"]
-        shared_gpu_us = max(roofs["tensor_core"], roofs["fp32_alu"], roofs["sfu"],
-                            roofs["hbm_bandwidth"], roofs["pcie_and_vram_spill"])
-        solo_steps_us = [max(s.T_eager_solo_s * 1e6, s.T_crit_solo_s * 1e6,
-                             roofs["pcie_and_vram_spill"] / len(specs)) for s in specs]
-        conc_step_us = max(max(solo_steps_us), shared_gpu_us)
-        serial_sum_us = sum(solo_steps_us)
-        if conc_step_us > max(solo_steps_us) * max_slowdown or serial_sum_us / max(conc_step_us, 1e-9) < 1.05:
-            return False, "proofline predicts excessive GPU contention slowdown"
-    else:
-        total_vram = sum(_workload_vram(w) for w in workloads) + 0.3 * (len(workloads) - 1)
-        if total_vram > capacity - 4:
-            return False, "insufficient VRAM reserve"
-        compute = sum(w.get("compute_pct", 30.0) for w in workloads) / 100
-        bandwidth = sum(w.get("bw_pct", 30.0) for w in workloads) / 100
-        slowdown = max(1.0, compute, bandwidth)
-        if slowdown > max_slowdown or len(workloads) / slowdown < 1.05:
-            return False, "estimated compute or bandwidth slowdown"
-    return _live_packing_headroom(candidate_workload, live_metrics)
 
-def _live_packing_headroom(workload, metrics):
-    if metrics is not None:
-        if metrics["free_mib"] < _workload_vram(workload) * 1024 + 4096:
-            return False, "insufficient live VRAM headroom"
-        if max(metrics["gpu_util"], metrics["mem_util"]) > 75.0:
-            return False, "live GPU or memory utilization exceeds 75%"
-    return True, "co-packed on active lease"
 
 def _remote_python(session, source):
     return _pool_command('script=$(mktemp) || exit; trap \'rm -f -- "$script"\' EXIT; '
@@ -305,7 +199,7 @@ def probe_local_gpu():
         "--format=csv,noheader,nounits",
     ]
     try:
-        res = subprocess.run(query, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False)
+        res = subprocess.run(query, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False, **_WIN_KW)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if res.returncode != 0 or not res.stdout.strip():
@@ -327,35 +221,6 @@ def probe_local_gpu():
         return None
 
 
-def evaluate_local_admission(existing_workloads, candidate_workload, live_metrics, *,
-                             max_temp_c=LOCAL_MAX_TEMP_C, max_idle_util=LOCAL_IDLE_MAX_UTIL,
-                             max_idle_mem_mib=LOCAL_IDLE_MAX_MEM_MIB, vram_reserve_mib=LOCAL_VRAM_RESERVE_MIB):
-    """Hard safety gate for local GPU scheduling (default exclusive; blocks external busy GPU & thermal risk)."""
-    if live_metrics is None:
-        return False, "local GPU unavailable"
-    temp_c = float(live_metrics.get("temp_c", 0.0))
-    if temp_c >= max_temp_c:
-        return False, f"local GPU temp {temp_c:.0f}C >= {max_temp_c}C safety cap"
-    need_mib = _workload_vram(candidate_workload) * 1024.0
-    free_mib = float(live_metrics.get("free_mib", 0.0))
-    gpu_util = float(live_metrics.get("gpu_util", 0.0))
-    mem_util = float(live_metrics.get("mem_util", 0.0))
-    mem_used_mib = float(live_metrics.get("mem_used_mib", 0.0))
-    if not existing_workloads:
-        if gpu_util > max_idle_util or mem_used_mib > max_idle_mem_mib:
-            return False, f"local GPU busy (util={gpu_util:.0f}%, mem={mem_used_mib:.0f}MiB)"
-        if free_mib < need_mib + vram_reserve_mib:
-            return False, f"insufficient local VRAM ({free_mib:.0f}MiB free, need {need_mib + vram_reserve_mib:.0f}MiB)"
-        return True, "allocated local GPU (exclusive)"
-    # Default exclusive on local GPU; co-packing requires explicit opt-in from every local job and generous headroom.
-    all_w = [*existing_workloads, candidate_workload]
-    if any(w.get("exclusive") or not w.get("share_local") for w in all_w):
-        return False, "local GPU exclusive lock held"
-    if temp_c >= max_temp_c - 2:
-        return False, f"local GPU temp {temp_c:.0f}C too warm for co-packing"
-    if max(gpu_util, mem_util) > 65.0 or free_mib < need_mib + vram_reserve_mib:
-        return False, "insufficient local GPU headroom for co-packing"
-    return True, "co-packed on local GPU (--share-local)"
 
 
 def probe_remote_gpu(session):
@@ -398,14 +263,6 @@ def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
     _write_atomic(cache, result.stdout)
     return data
 
-def _write_atomic(path, content):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_suffix(f".{uuid4().hex}.tmp")
-    try:
-        staged.write_text(content, encoding="utf-8")
-        staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
 
 def _pid_alive(pid):
     if not pid or pid <= 0:
@@ -439,31 +296,6 @@ def _finish(db, job, rc, count, note):
     return status
 
 
-def _notify_completion(job, status, rc, note=""):
-    """Best-effort non-blocking Windows Toast notification on job finish."""
-    if os.name != "nt" or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("RDS_DISABLE_TOAST") == "1":
-        return False
-    zh = {"done": "完成", "salvaged": "已抢救", "failed": "失败"}.get(status, status)
-    title = f"GPU 任务{zh}：{job.get('project') or ''}/{job.get('name') or job.get('id')}"
-    gpu = job.get("allocated_gpu") or job.get("gpus") or ""
-    body = f"[{gpu}] exit={rc}" + (f" · {note}" if note else "")
-    esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
-    ps = (
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
-        "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;"
-        f"$x.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{esc(title)}</text><text>{esc(body)}</text></binding></visual></toast>');"
-        "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
-        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($x))"
-    )
-    try:
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return True
-    except OSError:
-        return False
 
 def is_gpu_cooled_down(db, account, gpu, *, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
@@ -833,42 +665,8 @@ def _dependency_state(db, job):
     return "ready", ""
 
 
-def _serialize_extra_pack(raw, repo):
-    if not raw:
-        return ""
-    out = []
-    for piece in raw.split(","):
-        item = piece.strip()
-        if not item:
-            continue
-        if "::" in item:
-            src_s, dest_s = item.split("::", 1)
-        elif ":" in item and not (len(item) >= 2 and item[1] == ":" and item.count(":") == 1):
-            src_s, dest_s = item.rsplit(":", 1)
-        else:
-            src_s, dest_s = item, Path(item).name
-        src_p = Path(src_s.strip()).expanduser()
-        src_p = src_p.resolve() if src_p.is_absolute() else (repo / src_p).resolve()
-        if not src_p.exists():
-            raise ValueError(f"--extra-pack source not found: {src_s}")
-        dest_rel = Path(dest_s.strip())
-        if dest_rel.anchor or ".." in dest_rel.parts or not str(dest_rel).strip():
-            raise ValueError(f"invalid --extra-pack destination: {dest_s}")
-        out.append(f"{src_p}::{dest_rel.as_posix()}")
-    return ",".join(out)
 
 
-def _shell_extra_pack(serialized):
-    if not serialized:
-        return ""
-    parts = []
-    for item in serialized.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        src_s, dest_s = item.split("::", 1) if "::" in item else (item, Path(item).name)
-        parts.append(f"{_shell_path(Path(src_s))}::{dest_s}")
-    return ",".join(parts)
 
 
 def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=False):
@@ -961,31 +759,7 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                            (note, job["id"]))
         return _summary(db, pool, vault, running=running, total=total)
 
-def _total_vms(pool, running):
-    accounts = {a["name"]: a for a in pool.get("accounts") or []}
-    known = sum(_vm_count(a, running) for a in accounts.values())
-    other = sum(count for account, count in running.items() if account not in accounts)
-    return max(int((pool.get("total") or {}).get("assignments") or 0), known + other)
 
-def _unmanaged_vms(pool, jobs, leases):
-    managed = {j["session"] for j in jobs if j["status"] == "running" and j.get("session")}
-    managed.update(row["session"] for row in leases if row.get("session"))
-    out = []
-    for s in pool.get("sessions") or []:
-        if not isinstance(s, dict):
-            continue
-        name = str(s.get("name") or s.get("session") or "").strip()
-        if not name or name in managed:
-            continue
-        hw = str(s.get("hardware") or s.get("gpu") or "").strip().upper()
-        out.append({
-            "session": name,
-            "account": str(s.get("account") or "").strip(),
-            "gpu": hw,
-            "created_at": str(s.get("created_at") or "").strip(),
-            "endpoint": str(s.get("endpoint") or "").strip(),
-        })
-    return out
 
 
 def _summary(db, pool, vault, *, running=None, total=0):
@@ -1009,107 +783,6 @@ def _summary(db, pool, vault, *, running=None, total=0):
         render_board(vault, state, running)
     return state
 
-def render_board(vault, state, running):
-    pool = state["pool"]
-    accounts = pool.get("accounts") or []
-    cap = int((pool.get("limits") or {}).get("max_per_account") or 5)
-    balances = [float(a["balance"]) for a in accounts if a.get("balance") is not None]
-    total_cu = round(sum(balances), 2) if balances else None
-    quota = f"`{total_cu:.2f} CU`" if total_cu is not None else "—"
-    now_str = _now()
-    now = time.time()
-
-    acc_rows, lease_rows, job_rows = [], [], []
-    lines = ["# Colab 任务调度台", "",
-             f"> 更新 {now_str} · 策略 主号优先自动溢出 · 剩余 {quota} · 活跃实例 `{state['active']}` · 排队 `{state['queued']}`",
-             "", "| 账号 | 角色 | 在跑实例 | 剩余额度 | 消耗速率 | 预计可用 |", "|---|---|---:|---:|---:|---:|"]
-    for a in accounts:
-        balance = a.get("balance")
-        rate = a.get("hourly_rate", a.get("rate", a.get("cu_per_hour", a.get("consumption_rate", a.get("burn_rate")))))
-        credit = f"{float(balance):.2f} CU" if balance is not None else "—"
-        burn = f"{float(rate):.2f}/hr" if rate is not None else "—"
-        hours = "—" if balance is None or rate is None else "∞" if not float(rate) else f"{float(balance) / float(rate):.1f}h"
-        vms = _vm_count(a, running)
-        lines.append(f"| {a['name']} | {'★主号' if a.get('primary') else '备号'} | {vms}/{cap} | {credit} | {burn} | {hours} |")
-        acc_rows.append({
-            "name": a["name"], "primary": bool(a.get("primary")), "vms": vms,
-            "balance": float(balance) if balance is not None else None,
-            "rate": float(rate) if rate is not None else None, "hours": hours,
-        })
-    if state["leases"]:
-        lines.extend(("", "## GPU 保留实例", ""))
-        for lease in state["leases"]:
-            n = lease["active_jobs"]
-            minutes = int(max(0, now - (lease["idle_since"] if lease["idle_since"] is not None else now)) / 60)
-            if lease["idle_since"] == RETIRING_LEASE:
-                label = "等待释放"
-            elif n == 0:
-                label = f"warm (空闲保活 {minutes}m)"
-            else:
-                label = f"packed ({n} 任务合租)" if n > 1 else "running (1 任务)"
-            lines.append(f"- `{lease['session']}` · {lease['account']} · {lease['gpu']} · {label}")
-            lease_rows.append({
-                "session": lease["session"], "account": lease["account"], "gpu": lease["gpu"],
-                "label": label, "active_jobs": n,
-            })
-    for title, ongoing, limit in (("正在运行 / 排队抢卡", True, 20), ("近期结束", False, 10)):
-        rows = [j for j in state["jobs"] if (j["status"] in {"running", "queued"}) == ongoing]
-        lines.extend(("", f"## {title}", ""))
-        for j in rows[:limit]:
-            label = " ".join(f"{j['project']} / {j['name']}".split())
-            lines.append(f"- `{j['id']}` {label} · {j['status']} · {j['allocated_gpu'] or j['gpus']} · {j['account'] or '—'}")
-            job_rows.append({
-                "id": j["id"], "project": j["project"], "name": j["name"], "status": j["status"],
-                "gpu": j["allocated_gpu"] or j["gpus"], "account": j["account"] or "—",
-                "note": j.get("last_note") or "",
-            })
-        if len(rows) > limit:
-            lines.append(f"- 另有 {len(rows) - limit} 项")
-        if not rows:
-            lines.append("- 暂无")
-
-    vault_path = Path(vault)
-    local_live = probe_local_gpu()
-    local_running = [j for j in state["jobs"] if j["status"] == "running" and j.get("allocated_gpu") == "LOCAL"]
-    local_queued = [j for j in state["jobs"] if j["status"] == "queued" and "LOCAL" in str(j.get("gpus", "")).split(",")]
-    local_gpu_state = None
-    if local_live or local_running or local_queued:
-        util = float((local_live or {}).get("gpu_util", 0.0))
-        used = float((local_live or {}).get("mem_used_mib", 0.0))
-        lstatus = "running" if local_running else ("busy" if (util > LOCAL_IDLE_MAX_UTIL or used > LOCAL_IDLE_MAX_MEM_MIB) else "idle")
-        local_gpu_state = {
-            "name": (local_live or {}).get("name", "Local GPU"),
-            "status": lstatus,
-            "util_pct": util,
-            "mem_used_mib": used,
-            "mem_total_mib": float((local_live or {}).get("mem_total_mib", 0.0)),
-            "temp_c": float((local_live or {}).get("temp_c", 0.0)),
-            "active_job": f"{local_running[0]['project']}/{local_running[0]['name']}" if local_running else "",
-            "queued": len(local_queued),
-        }
-    state_json = {
-        "updated": now_str, "total_cu": total_cu, "active_vms": state["active"], "queued": state["queued"],
-        "cap": cap, "local_gpu": local_gpu_state, "accounts": acc_rows, "leases": lease_rows,
-        "cooldowns": state.get("cooldowns") or [], "unmanaged_vms": state.get("unmanaged_vms") or [],
-        "orphans": state.get("orphans") or [], "jobs": job_rows,
-    }
-    html_mode = (rds_profile.profile_str("dashboard_format", "").lower() == "html"
-                 or ((vault_path / "00-科研指挥台.html").is_file() and not (vault_path / BOARD).is_file()))
-    data_dir = vault_path / "知识库" / "_数据"
-    if html_mode or data_dir.is_dir():
-        _write_atomic(data_dir / "colab_hub_state.json",
-                      json.dumps(state_json, ensure_ascii=False, indent=2) + "\n")
-    if html_mode:
-        try:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("cc_refresh", HERE / "command_center.py")
-            cc = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(cc)
-            cc.write_dashboard(vault_path, html_only=True)
-        except Exception:
-            pass
-    else:
-        _write_atomic(vault_path / BOARD, "\n".join(lines) + "\n")
 
 def _run_job(hub_dir, vault, job_id, *, reattach=False):
     with _db(hub_dir) as db:
@@ -1157,7 +830,7 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
     with log.open("ab") as stream:
         try:
             proc = subprocess.Popen(_bash("exec " + shlex.join(args)), stdin=subprocess.DEVNULL,
-                                    stdout=stream, stderr=subprocess.STDOUT)
+                                    stdout=stream, stderr=subprocess.STDOUT, **_WIN_KW)
             previous = signal.signal(signal.SIGTERM, lambda *_: proc.terminate()) if os.name != "nt" else None
             try:
                 rc = proc.wait()
@@ -1207,7 +880,7 @@ def _run_local_job(hub_dir, vault, job):
     with log.open("ab") as stream:
         try:
             proc = subprocess.Popen(cmd, cwd=repo_root, env=env, stdin=subprocess.DEVNULL,
-                                    stdout=stream, stderr=subprocess.STDOUT)
+                                    stdout=stream, stderr=subprocess.STDOUT, **_WIN_KW)
             previous = signal.signal(signal.SIGTERM, lambda *_: proc.terminate()) if os.name != "nt" else None
             try:
                 rc = proc.wait(timeout=job["timeout_sec"] or None)
@@ -1287,7 +960,11 @@ def _daemon_alive(pid_file):
         return False
 
 def _daemon_watch_mtimes():
-    files = (Path(__file__).resolve(), HERE / "command_center.py", HERE / "vault_html.py")
+    files = (
+        Path(__file__).resolve(), HERE / "colab_hub_planning.py", HERE / "colab_hub_board.py",
+        HERE / "command_center.py", HERE / "vault_html.py",
+        HERE / "vault_html_assets.py", HERE / "vault_html_views.py",
+    )
     snap = {}
     for p in files:
         try:
@@ -1343,7 +1020,7 @@ def _cancel(hub_dir, vault, job_id):
         alive = _pid_alive(job["runner_pid"])
         if alive:
             if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(job["runner_pid"]), "/T", "/F"], check=True)
+                subprocess.run(["taskkill", "/PID", str(job["runner_pid"]), "/T", "/F"], check=True, **_WIN_KW)
             else:
                 os.kill(job["runner_pid"], signal.SIGTERM)
         if leased and alive and os.name != "nt":
@@ -1492,145 +1169,10 @@ def _warm(args, hub_dir, vault):
     return 0
 
 
-def _estimate(args, hub_dir):
-    gpu = args.gpu.strip().upper()
-    if gpu not in CU_RATES:
-        raise ValueError(f"unknown --gpu tier: {args.gpu}")
-    if args.hours < 0 or args.jobs <= 0:
-        raise ValueError("--hours must be non-negative and --jobs positive")
-    rate = CU_RATES[gpu]
-    per_job = round(rate * args.hours, 2)
-    total_est = round(per_job * args.jobs, 2)
-    total_bal = None
-    cache = hub_dir / "pool_cache.json"
-    if cache.is_file():
-        try:
-            pool = json.loads(cache.read_text(encoding="utf-8"))
-            bals = [float(a["balance"]) for a in pool.get("accounts") or [] if a.get("balance") is not None]
-            if bals:
-                total_bal = round(sum(bals), 2)
-        except (OSError, ValueError):
-            pass
-    pct = round(100.0 * total_est / total_bal, 2) if (total_bal and total_bal > 0) else None
-    payload = {
-        "gpu": gpu, "cu_per_hour": rate, "hours": args.hours, "jobs": args.jobs,
-        "per_job_cu": per_job, "total_cu": total_est, "pool_balance_cu": total_bal, "pct_of_balance": pct,
-    }
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False))
-    else:
-        bal_str = f" / balance {total_bal:.2f} CU ({pct:.1f}%)" if total_bal is not None and pct is not None else ""
-        print(f"ESTIMATE {args.jobs}x {gpu} @ {args.hours:g}h (~{rate:g} CU/h) = {total_est:.2f} CU{bal_str}")
-    return 0
 
 
-def _install_daemon(args, hub_dir, vault):
-    py = sys.executable.replace("python.exe", "pythonw.exe") if os.name == "nt" else sys.executable
-    if os.name == "nt" and not Path(py).is_file():
-        py = sys.executable
-    inner = [py, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()),
-             "--hub-dir", str(hub_dir)]
-    if vault:
-        inner.extend(["--vault", str(vault)])
-    inner.extend(["daemon", "--tick-sec", str(args.tick_sec), "--idle-exit", "0"])
-    if os.name == "nt":
-        tr = subprocess.list2cmdline(inner)
-        cmd = ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", args.task_name, "/TR", tr]
-    else:
-        cmd = ["crontab", "-", "# " + shlex.join(inner)]
-    if args.dry_run:
-        print(json.dumps({"task_name": args.task_name, "command": cmd, "daemon_argv": inner}, ensure_ascii=False, indent=2))
-        return 0
-    if os.name != "nt":
-        print("Use systemd/cron to run: " + shlex.join(inner))
-        return 0
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="mbcs", errors="replace", check=False)
-    if res.returncode != 0:
-        raise RuntimeError((res.stderr or res.stdout).strip() or f"schtasks exited {res.returncode}")
-    print(f"INSTALLED {args.task_name}: {tr}")
-    return 0
 
 
-def _parser():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    names = ("submit", "attach", "warm", "estimate", "install-daemon", "status", "tick", "daemon", "logs", "cancel", "release", "_run-job")
-    sub = {name: commands.add_parser(name) for name in names}
-    for p in (parser, *sub.values()):
-        p.add_argument("--hub-dir", type=Path, default=argparse.SUPPRESS)
-        p.add_argument("--vault", type=Path, default=argparse.SUPPRESS)
-    submit = sub["submit"]
-    for flag in ("--script", "--out-dir"):
-        submit.add_argument(flag, type=Path, required=True)
-    submit.add_argument("--repo-root", type=Path, default=Path.cwd())
-    for flag in ("--project", "--name", "--pack", "--extra-pack", "--data-files", "--pip", "--setup-cmd", "--script-args", "--after"):
-        submit.add_argument(flag, default="")
-    submit.add_argument("--gpus", default="L4,T4")
-    for flag, default in (("--vram-gb", 6.0), ("--compute-pct", 30.0), ("--bw-pct", 30.0), ("--max-slowdown", 1.20)):
-        submit.add_argument(flag, type=float, default=default)
-    submit.add_argument("--exclusive", action="store_true")
-    submit.add_argument("--high-mem", action="store_true", help="request high-RAM Colab shape when supported")
-    submit.add_argument("--share-local", action="store_true",
-                        help="opt-in to share local GPU with another --share-local job when VRAM/temp headroom allows")
-    submit.add_argument("--pack-high-gpu", action=argparse.BooleanOptionalAction, default=True)
-    submit.add_argument("--keep-gpu", action=argparse.BooleanOptionalAction, default=None)
-    submit.add_argument("--idle-lease-sec", type=int, default=DEFAULT_IDLE_LEASE_SEC)
-    submit.add_argument("--model-spec", default="")
-    submit.add_argument("--input-shape", default="")
-    submit.add_argument("--dtype", default="bf16")
-    submit.add_argument("--strategy", choices=STRATEGIES, default=STRATEGIES[0])
-    submit.add_argument("--smoke", action=argparse.BooleanOptionalAction, default=True)
-    submit.add_argument("--smoke-args", default="--smoke")
-    for flag in ("--expect-ckpt", "--expect-json", "--no-dispatch", "--no-daemon"):
-        submit.add_argument(flag, action="store_true")
-    for name in ("submit", "attach", "warm", "estimate", "status", "tick"):
-        sub[name].add_argument("--json", action="store_true")
-    est = sub["estimate"]
-    est.add_argument("--gpu", default="A100")
-    est.add_argument("--hours", type=float, required=True)
-    est.add_argument("--jobs", type=int, default=1)
-    inst = sub["install-daemon"]
-    inst.add_argument("--task-name", default="RDS_ColabHub_Daemon")
-    inst.add_argument("--tick-sec", type=float, default=30.0)
-    inst.add_argument("--dry-run", action="store_true")
-    warm = sub["warm"]
-    warm.add_argument("--gpus", default="H100,A100,G4")
-    warm.add_argument("--account", default="")
-    warm.add_argument("--session", default="")
-    warm.add_argument("--strategy", choices=STRATEGIES, default=STRATEGIES[0])
-    warm.add_argument("--idle-lease-sec", type=int, default=DEFAULT_IDLE_LEASE_SEC)
-    warm.add_argument("--high-mem", action="store_true")
-    warm.add_argument("--no-daemon", action="store_true")
-    att = sub["attach"]
-    att.add_argument("--session", required=True)
-    att.add_argument("--account", required=True)
-    att.add_argument("--gpu", default="T4")
-    att.add_argument("--out-dir", type=Path, required=True)
-    att.add_argument("--remote-dir", default="")
-    att.add_argument("--project", default="")
-    att.add_argument("--name", default="")
-    att.add_argument("--timeout", type=int, default=14400)
-    att.add_argument("--keep-gpu", action="store_true")
-    att.add_argument("--idle-lease-sec", type=int, default=DEFAULT_IDLE_LEASE_SEC)
-    att.add_argument("--no-spawn", action="store_true")
-    sub["_run-job"].add_argument("--reattach", action="store_true")
-    for name, flags in (
-        ("submit", {"--priority": 0, "--timeout": 14400, "--max-wait-sec": 28800}),
-        ("status", {"--limit": 15}), ("logs", {"--tail": 80}),
-        ("daemon", {"--tick-sec": 30.0, "--idle-exit": 600.0}),
-    ):
-        for flag, default in flags.items():
-            sub[name].add_argument(flag, type=type(default), default=default)
-    sub["status"].add_argument("--project")
-    sub["status"].add_argument("--refresh-usage", action="store_true")
-    sub["tick"].add_argument("--no-spawn", action="store_true")
-    release = sub["release"].add_mutually_exclusive_group(required=True)
-    release.add_argument("session", nargs="?")
-    release.add_argument("--all", action="store_true")
-    sub["release"].add_argument("--force", action="store_true")
-    for name in ("logs", "cancel", "_run-job"):
-        sub[name].add_argument("job_id")
-    return parser
 
 def main(argv=None):
     args = _parser().parse_args(argv)

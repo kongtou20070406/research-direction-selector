@@ -457,3 +457,49 @@ def test_workflow_hot_reload_delivers_once_and_invalidates_changed_skill_cooldow
     t4 = sr._turn_context_for_session("继续推进", "", skills_dir, "sess-hot", now=160.0)
     assert "[Workflow Update]" not in t4
 
+
+def test_workflow_updates_project_scoping_and_state_self_pruning(tmp_path, monkeypatch):
+    state_file = tmp_path / "router_state.json"
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(state_file))
+    updates_file = tmp_path / "updates.jsonl"
+    updates_file.write_text("", encoding="utf-8")
+    monkeypatch.setenv("RDS_WORKFLOW_UPDATES", str(updates_file))
+
+    proj_a = tmp_path / "proj_alpha"
+    (proj_a / ".agents").mkdir(parents=True)
+    (proj_a / ".agents" / "brief.json").write_text(json.dumps({"project": "AlphaProj"}), encoding="utf-8")
+    proj_b = tmp_path / "proj_beta"
+    (proj_b / ".agents").mkdir(parents=True)
+    (proj_b / ".agents" / "brief.json").write_text(json.dumps({"project": "BetaProj"}), encoding="utf-8")
+
+    # Seed baseline turns on both projects.
+    sr._turn_context_for_session("继续实验", str(proj_a), None, "sess-alpha", now=1000.0)
+    sr._turn_context_for_session("继续实验", str(proj_b), None, "sess-beta", now=1000.0)
+
+    # Append a project-scoped patch for AlphaProj only + one global update.
+    updates_file.write_text(
+        "\n".join([
+            json.dumps({"id": "p-alpha-1", "date": "2026-12-03", "projects": ["AlphaProj"], "summary": "AlphaProj only cache patch"}),
+            json.dumps({"id": "g-all-1", "date": "2026-12-03", "summary": "global hub update"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    out_a = sr._turn_context_for_session("下一步", str(proj_a), None, "sess-alpha", now=1060.0)
+    out_b = sr._turn_context_for_session("下一步", str(proj_b), None, "sess-beta", now=1060.0)
+    assert "AlphaProj only cache patch" in out_a and "global hub update" in out_a
+    assert "AlphaProj only cache patch" not in out_b and "global hub update" in out_b
+
+    # Verify state self-pruning: >24 sessions capped to MAX_STATE_SESSIONS and idle >6h briefs stripped.
+    bloated = {}
+    for i in range(30):
+        bloated[f"old-{i}"] = {
+            "last_seen_at": 10000.0 + i,
+            "last_brief_at": 1000.0,
+            "brief_sections": {"status": ["x" * 500]},
+            "seen_decisions": ["d" * 200],
+        }
+    pruned = sr._prune_state(bloated, now=30000.0)
+    assert len(pruned) == sr.MAX_STATE_SESSIONS
+    assert "old-0" not in pruned and "old-29" in pruned
+    assert "brief_sections" not in pruned["old-29"] and "seen_decisions" not in pruned["old-29"]
+

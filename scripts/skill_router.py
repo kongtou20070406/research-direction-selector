@@ -50,6 +50,8 @@ AGY_ROOT = Path.home() / ".gemini" / "config" / "skills"
 SHARED_AGENTS_ROOT = Path.home() / ".agents" / "skills"
 BRIEF_COOLDOWN_TURNS = 25
 BRIEF_COOLDOWN_SECS = 21600.0
+STATE_TTL_SECS = 86400.0
+MAX_STATE_SESSIONS = 24
 WAKEUP_DEDUP_SECS = 600.0
 SKILL_COOLDOWN_TURNS = 12
 SHORT_ACK_MAX_CHARS = 8
@@ -68,13 +70,6 @@ DEFAULT_MIDRUN_USER_NOTICE = (
     "forward them with at most one quick send_message/post_message and end the turn immediately—do not call "
     "swarm_wait, run long blocking commands, or kill active swarm workers until the overall job is finished."
 )
-_TAIL_SCAN_BYTES = 4 * 1024 * 1024
-_CHECKPOINT_RE = re.compile(rb'"type"\s*:\s*"CHECKPOINT"')
-_SWARM_EVENT_RE = re.compile(
-    rb'\\?"status\\?"\s*:\s*\\?"(added|killed)\\?"\s*,\s*\\?"name\\?"\s*:\s*\\?"([a-z0-9_-]+)\\?"'
-)
-_BG_START_RE = re.compile(rb'Tool is running as a background task with task id:\s*([^\s\\"]+)')
-_BG_DONE_RE = re.compile(rb'(?:Task id \\?"([^\\"\s]+)\\?" finished|Killed task\s+([^\s\\"]+))')
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
 _OBJECTION_RE = re.compile(
     r"审稿人.{0,8}(?:说|质疑|认为|问|挑战)|如果审稿人|怎么回.{0,8}质疑|\brebuttal\b|"
@@ -95,215 +90,28 @@ _HANDOFF_WHITEBOX_RE = re.compile(
 )
 
 
-def _is_nonneg_int(val: object) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+if __package__:
+    from . import skill_router_transcript as _srt
+else:
+    import skill_router_transcript as _srt
 
+_TAIL_SCAN_BYTES = _srt._TAIL_SCAN_BYTES
+_CHECKPOINT_RE = _srt._CHECKPOINT_RE
+_SWARM_EVENT_RE = _srt._SWARM_EVENT_RE
+_BG_START_RE = _srt._BG_START_RE
+_BG_DONE_RE = _srt._BG_DONE_RE
+_is_nonneg_int = _srt._is_nonneg_int
+_read_active_transcript_slice = _srt._read_active_transcript_slice
+_estimate_tokens_from_slice = _srt._estimate_tokens_from_slice
+estimate_active_context = _srt.estimate_active_context
+should_auto_compact = _srt.should_auto_compact
 
-def _read_active_transcript_slice(
-    transcript_path: str | Path | None,
-    *,
-    prev_checkpoint_offset: int = 0,
-) -> tuple[bytes, int, int] | None:
-    """Return (active_slice_bytes, active_total_bytes, last_checkpoint_byte_offset) in O(1) tail I/O."""
-    if not transcript_path:
-        return None
-    p = Path(transcript_path)
-    if not p.is_file():
-        return None
-    try:
-        with p.open("rb") as f:
-            size = f.seek(0, os.SEEK_END)
-            start = max(0, size - _TAIL_SCAN_BYTES)
-            f.seek(start)
-            tail = f.read()
-    except OSError:
-        return None
-    records_start = 0
-    if start > 0:
-        first_nl = tail.find(b"\n")
-        records_start = len(tail) if first_nl == -1 else first_nl + 1
-    complete_tail = tail[records_start:]
-    last_m = None
-    for m in _CHECKPOINT_RE.finditer(complete_tail):
-        last_m = m
-    if last_m is not None:
-        nl = complete_tail.rfind(b"\n", 0, last_m.start())
-        cp_in_complete = 0 if nl == -1 else nl + 1
-        cp_offset = start + records_start + cp_in_complete
-        active_slice = complete_tail[cp_in_complete:]
-        active_bytes = max(0, size - cp_offset)
-    elif start > 0 and 0 < prev_checkpoint_offset <= size and prev_checkpoint_offset < start + records_start:
-        cp_offset = prev_checkpoint_offset
-        active_slice = complete_tail
-        active_bytes = max(0, size - cp_offset)
-    else:
-        cp_offset = 0
-        active_slice = complete_tail
-        active_bytes = size
-    return active_slice, active_bytes, cp_offset
+def _detect_midrun_from_slice(active_slice: bytes, prompt: str = "", *, is_new_prompt: bool = False) -> bool:
+    return _srt._detect_midrun_from_slice(active_slice, prompt, is_new_prompt=is_new_prompt, automated_re=AUTOMATED)
 
+def detect_midrun_user_turn(transcript_path: str | Path | None, prompt: str = "", *, prev_checkpoint_offset: int = 0, is_new_prompt: bool = False) -> bool:
+    return _srt.detect_midrun_user_turn(transcript_path, prompt, prev_checkpoint_offset=prev_checkpoint_offset, is_new_prompt=is_new_prompt, automated_re=AUTOMATED)
 
-def _estimate_tokens_from_slice(active_slice: bytes, active_bytes: int, cp_offset: int) -> tuple[int, int]:
-    pos = len(active_slice)
-    for raw_line in reversed(active_slice.splitlines(keepends=True)):
-        line_end = pos
-        pos -= len(raw_line)
-        if b'"PLANNER_RESPONSE"' not in raw_line or b'"input_tokens"' not in raw_line:
-            continue
-        try:
-            rec_obj = json.loads(raw_line)
-        except ValueError:
-            continue
-        if not isinstance(rec_obj, dict) or rec_obj.get("type") != "PLANNER_RESPONSE":
-            continue
-        if rec_obj.get("subagent_id") or rec_obj.get("parent_conversation_id"):
-            continue
-        inp = rec_obj.get("input_tokens")
-        if _is_nonneg_int(inp):
-            total = int(inp)  # type: ignore[arg-type]
-            for extra_key in ("cache_read_tokens", "output_tokens"):
-                val = rec_obj.get(extra_key)
-                if _is_nonneg_int(val):
-                    total += int(val)  # type: ignore[arg-type]
-            trailing_bytes = max(0, len(active_slice) - line_end)
-            return total + int(trailing_bytes / BYTES_PER_TOKEN), cp_offset
-    return BASE_OVERHEAD_TOKENS + int(active_bytes / BYTES_PER_TOKEN), cp_offset
-
-
-def estimate_active_context(
-    transcript_path: str | Path | None,
-    *,
-    prev_checkpoint_offset: int = 0,
-) -> tuple[int, int] | None:
-    """Return (telemetry_backed_active_tokens, last_checkpoint_byte_offset) from transcript.jsonl in O(1) tail I/O."""
-    sliced = _read_active_transcript_slice(transcript_path, prev_checkpoint_offset=prev_checkpoint_offset)
-    if sliced is None:
-        return None
-    return _estimate_tokens_from_slice(*sliced)
-
-
-def _detect_midrun_from_slice(
-    active_slice: bytes,
-    prompt: str = "",
-    *,
-    is_new_prompt: bool = False,
-) -> bool:
-    """Return True when an explicit user message arrived while swarm/background/tool work was still in flight."""
-    if not active_slice or AUTOMATED.search(prompt or ""):
-        return False
-    lines = active_slice.splitlines()
-    curr_user_idx: int | None = None
-    for idx in range(len(lines) - 1, -1, -1):
-        raw_line = lines[idx]
-        if b'"USER_INPUT"' not in raw_line and b'"PLANNER_RESPONSE"' not in raw_line:
-            continue
-        try:
-            rec = json.loads(raw_line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        rtype = rec.get("type")
-        if rtype == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
-            curr_user_idx = idx
-            break
-        if rtype == "PLANNER_RESPONSE" and not rec.get("subagent_id") and not rec.get("parent_conversation_id"):
-            break
-
-    if curr_user_idx is not None:
-        before_end = curr_user_idx
-    elif is_new_prompt:
-        before_end = len(lines)
-    else:
-        return False
-
-    prior_lines = lines[:before_end]
-    if not prior_lines:
-        return False
-
-    live_workers: set[bytes] = set()
-    for raw_line in prior_lines:
-        if len(raw_line) > 4096 or b"status" not in raw_line or b"Showing lines " in raw_line or b"Partial read (" in raw_line:
-            continue
-        for m in _SWARM_EVENT_RE.finditer(raw_line):
-            op, wname = m.group(1), m.group(2)
-            if op == b"added":
-                live_workers.add(wname)
-            else:
-                live_workers.discard(wname)
-    if live_workers:
-        return True
-
-    prev_user_idx = 0
-    checked_last_planner = False
-    for idx in range(len(prior_lines) - 1, -1, -1):
-        raw_line = prior_lines[idx]
-        if not checked_last_planner and b'"PLANNER_RESPONSE"' in raw_line:
-            try:
-                rec = json.loads(raw_line)
-            except ValueError:
-                rec = None
-            if (
-                isinstance(rec, dict)
-                and rec.get("type") == "PLANNER_RESPONSE"
-                and not rec.get("subagent_id")
-                and not rec.get("parent_conversation_id")
-            ):
-                checked_last_planner = True
-                if rec.get("tool_calls"):
-                    return True
-        if b'"USER_INPUT"' in raw_line:
-            try:
-                urec = json.loads(raw_line)
-            except ValueError:
-                urec = None
-            if isinstance(urec, dict) and urec.get("type") == "USER_INPUT" and urec.get("source") == "USER_EXPLICIT":
-                prev_user_idx = idx
-                break
-
-    started_tasks: set[str] = set()
-    finished_tasks: set[str] = set()
-    for raw_line in prior_lines[prev_user_idx:]:
-        if b"background task" in raw_line and b'"RUNNING"' in raw_line:
-            try:
-                grec = json.loads(raw_line)
-            except ValueError:
-                grec = None
-            if isinstance(grec, dict) and grec.get("type") == "GENERIC" and grec.get("status") == "RUNNING":
-                gcontent = str(grec.get("content") or "")
-                for sm in re.finditer(r'Tool is running as a background task with task id:\s*([^\s"]+)', gcontent):
-                    started_tasks.add(sm.group(1))
-        if b"finished" in raw_line or b"Killed task" in raw_line:
-            try:
-                drec = json.loads(raw_line)
-            except ValueError:
-                drec = None
-            if isinstance(drec, dict) and drec.get("type") in ("SYSTEM_MESSAGE", "GENERIC"):
-                dcontent = str(drec.get("content") or "")
-                for dm in re.finditer(r'(?:Task id "?([^"\s]+)"? finished|Killed task\s+([^\s"]+))', dcontent):
-                    tid = dm.group(1) or dm.group(2)
-                    if tid:
-                        finished_tasks.add(tid)
-    return bool(started_tasks - finished_tasks)
-
-
-def detect_midrun_user_turn(
-    transcript_path: str | Path | None,
-    prompt: str = "",
-    *,
-    prev_checkpoint_offset: int = 0,
-    is_new_prompt: bool = False,
-) -> bool:
-    sliced = _read_active_transcript_slice(transcript_path, prev_checkpoint_offset=prev_checkpoint_offset)
-    if sliced is None:
-        return False
-    return _detect_midrun_from_slice(sliced[0], prompt, is_new_prompt=is_new_prompt)
-
-
-def should_auto_compact(transcript_path: str | Path | None, limit_tokens: int = DEFAULT_COMPACT_WARN_TOKENS) -> bool:
-    """Check whether active context since the last compaction checkpoint reached limit_tokens."""
-    est = estimate_active_context(transcript_path)
-    return bool(est is not None and limit_tokens > 0 and est[0] >= limit_tokens)
 def _is_dynamic_header(line: str) -> bool:
     decisions_label = rds_profile.profile_str("decisions_label", "研究者的决定")
     return line.startswith(("知识库（", "研究者的决定", "过往反馈", decisions_label)) or line.endswith("的决定")
@@ -496,6 +304,28 @@ def _safe_float(val: object, default: float = 0.0) -> float:
         return default
 
 
+_HEAVY_BRIEF_KEYS = ("brief_sections", "seen_decisions", "seen_kb", "seen_feedback", "seen_conflicts")
+
+
+def _prune_state(data: dict, now: float) -> dict[str, dict]:
+    """Drop stale sessions, cap session count, and strip expired brief caches."""
+    kept: list[tuple[float, str, dict]] = []
+    for k, v in data.items():
+        if not isinstance(v, dict):
+            continue
+        last_seen = _safe_float(v.get("last_seen_at"), 0.0)
+        if now - last_seen >= STATE_TTL_SECS:
+            continue
+        rec = dict(v)
+        last_brief = _safe_float(rec.get("last_brief_at"), 0.0)
+        if last_brief > 0.0 and (now - last_brief) >= BRIEF_COOLDOWN_SECS:
+            for hk in _HEAVY_BRIEF_KEYS:
+                rec.pop(hk, None)
+        kept.append((last_seen, str(k), rec))
+    kept.sort(key=lambda item: item[0], reverse=True)
+    return {k: rec for _, k, rec in kept[:MAX_STATE_SESSIONS]}
+
+
 def _load_state(path: Path, now: float) -> dict[str, dict]:
     if not path.is_file():
         return {}
@@ -505,11 +335,7 @@ def _load_state(path: Path, now: float) -> dict[str, dict]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {
-        k: v
-        for k, v in data.items()
-        if isinstance(v, dict) and now - _safe_float(v.get("last_seen_at"), 0.0) < 86400.0
-    }
+    return _prune_state(data, now)
 
 
 def _cwd_hash(cwd: str) -> str:
@@ -546,7 +372,7 @@ def _active_workspace_peers(state: dict[str, dict], session_id: str, cwd_digest:
 def _format_peer_notice(peer_count: int) -> str:
     default_tpl = (
         "[Parallel Tab Active] {n} other session(s) active in this workspace within 15m; "
-        "coordinate shared file edits or local GPU launches."
+        "claim write scope via scripts/sessions.py claim <id> --task ... --scope <paths> and check local GPU."
     )
     tpl = rds_profile.profile_str("parallel_tab_notice", default_tpl)
     try:
@@ -583,8 +409,9 @@ def _with_state_lock(path: Path, now: float, mutator) -> tuple[bool, object]:
             dirty, result = mutator(state)
             if not dirty:
                 return True, result
+            pruned = _prune_state(state, now)
             tmp = path.parent / f".router.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(json.dumps(pruned, ensure_ascii=False), encoding="utf-8")
             for attempt in range(4):
                 try:
                     os.replace(tmp, path)
@@ -648,8 +475,43 @@ def _load_workflow_updates() -> list[dict[str, object]]:
                 "date": str(obj.get("date") or "").strip(),
                 "summary": summary,
                 "skills": [str(s).strip() for s in (obj.get("skills") or []) if isinstance(s, str) and s.strip()],
+                "projects": [str(p).strip() for p in (obj.get("projects") or []) if isinstance(p, str) and p.strip()],
             })
     return items
+
+
+def _project_identities(cwd: str) -> set[str]:
+    names: set[str] = set()
+    raw = (cwd or "").strip()
+    if not raw:
+        return names
+    try:
+        p = Path(raw).resolve()
+    except OSError:
+        p = Path(raw)
+    if p.name:
+        names.add(p.name.lower())
+    for parent in (p, *p.parents):
+        brief = parent / ".agents" / "brief.json"
+        if brief.is_file():
+            if parent.name:
+                names.add(parent.name.lower())
+            try:
+                cfg = json.loads(brief.read_text(encoding="utf-8-sig"))
+                proj = str(cfg.get("project") or "").strip()
+                if proj:
+                    names.add(proj.lower())
+            except (OSError, ValueError):
+                pass
+            break
+    return names
+
+
+def _update_matches_project(update: dict[str, object], project_names: set[str]) -> bool:
+    scoped = [str(p).strip().lower() for p in (update.get("projects") or []) if isinstance(p, str) and p.strip()]
+    if not scoped or "*" in scoped:
+        return True
+    return bool(project_names and any(p in project_names for p in scoped))
 
 
 def _current_skill_shas(read_root: Path | None) -> dict[str, str]:
@@ -686,23 +548,26 @@ def _eval_workflow_hot_updates(
     skill_turns: dict[str, int],
     read_root: Path | None,
     now_ts: float,
+    cwd: str = "",
 ) -> str:
-    updates = _load_workflow_updates()
+    project_names = _project_identities(cwd)
+    updates = [u for u in _load_workflow_updates() if _update_matches_project(u, project_names)]
     cur_shas = _current_skill_shas(read_root)
-    all_ids = [str(u["id"]) for u in updates]
+    prev_ids_raw = rec.get("seen_workflow_ids")
+    prev_seen = [str(x) for x in prev_ids_raw] if isinstance(prev_ids_raw, list) else []
+    merged_ids = list(dict.fromkeys([*prev_seen, *(str(u["id"]) for u in updates)]))
     if is_fresh_baseline:
-        rec["seen_workflow_ids"] = all_ids
+        rec["seen_workflow_ids"] = merged_ids
         rec["seen_skill_shas"] = cur_shas
         return ""
 
-    prev_ids_raw = rec.get("seen_workflow_ids")
     prev_shas = rec.get("seen_skill_shas") if isinstance(rec.get("seen_skill_shas"), dict) else {}
     unseen: list[dict[str, object]] = []
     if not isinstance(prev_ids_raw, list):
         # Legacy active session created before hot-reload tracking: deliver only recent entries once.
         unseen = [u for u in updates if _is_recent_update(str(u.get("date") or ""), now_ts)][-3:]
     else:
-        seen_set = {str(x) for x in prev_ids_raw}
+        seen_set = set(prev_seen)
         unseen = [u for u in updates if str(u["id"]) not in seen_set][-WORKFLOW_HOT_MAX_ITEMS:]
 
     changed_skills: list[str] = []
@@ -717,7 +582,7 @@ def _eval_workflow_hot_updates(
     for sname in changed_skills:
         skill_turns.pop(sname, None)
 
-    rec["seen_workflow_ids"] = all_ids
+    rec["seen_workflow_ids"] = merged_ids
     rec["seen_skill_shas"] = cur_shas
     if not unseen and not changed_skills:
         return ""
@@ -840,6 +705,7 @@ def _turn_context_for_session(
             skill_turns=skill_turns,
             read_root=read_root,
             now_ts=cur_now,
+            cwd=cwd,
         )
         fresh_matches = [m for m in matches if (turn - int(skill_turns.get(m["skill"], -100))) >= SKILL_COOLDOWN_TURNS]
         for m in fresh_matches:

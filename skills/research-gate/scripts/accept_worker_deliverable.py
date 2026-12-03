@@ -35,6 +35,7 @@ import rds_profile  # noqa: E402
 
 CACHE_DIR_NAMES = ("__pycache__", ".hypothesis", ".pytest_cache")
 HYGIENE_IGNORED = {".git", "external"}
+RUNTIME_IGNORED_FILES = frozenset({".agents/sessions.json", ".agents/sessions.lock"})
 
 # Failure taxonomy for the experience ledger. The first five are derived from failed checks;
 # the rest are recorded by the lead agent after reading the deliverable.
@@ -54,10 +55,16 @@ CHECK_TO_FAILURE = {
     "protected": "test_tampering",
     "targets": "spec_violation",
     "code_quality": "spec_violation",
+    "wrappers": "spec_violation",
     "pytest": "verification_failure",
     "holdout": "verification_failure",
     "hygiene": "hygiene",
 }
+_PARALLEL_WRAPPER_RE = re.compile(
+    r"^(?:colab[_-].+|run[_-]colab.*|sniper.*|grab[_-]colab.*)\.sh$",
+    re.IGNORECASE,
+)
+_WRAPPER_ALLOWED_DIRS = frozenset({"tests", "archive", "_archive", "legacy", "old", "patches"})
 
 
 def _norm_rel(path_str: str) -> str:
@@ -80,12 +87,14 @@ def _sha256(path: Path) -> str:
 
 
 def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess:
+    win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     return subprocess.run(
         ["git", "-c", "core.quotePath=false", *args],
         cwd=repo_root,
         capture_output=True,
         text=True,
         encoding="utf-8",
+        **win_kw,
     )
 
 
@@ -95,7 +104,10 @@ def list_workspace_files(repo_root: Path) -> list[str]:
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or "git ls-files failed")
     files = {_norm_rel(p) for p in proc.stdout.split("\0") if p}
-    return sorted(f for f in files if not any(part in CACHE_DIR_NAMES for part in f.split("/")))
+    return sorted(
+        f for f in files
+        if f not in RUNTIME_IGNORED_FILES and not any(part in CACHE_DIR_NAMES for part in f.split("/"))
+    )
 
 
 def take_snapshot(repo_root: Path) -> dict[str, str]:
@@ -131,7 +143,7 @@ def changed_from_git_status(repo_root: Path) -> list[str]:
             if i < len(entries) and entries[i]:
                 changed.append(_norm_rel(entries[i]))
             i += 1
-    return sorted(set(changed))
+    return sorted(f for f in set(changed) if f not in RUNTIME_IGNORED_FILES)
 
 
 def check_scope(changed: list[str], allowed: list[str], strict: bool, mode: str, exclude: list[str]) -> dict:
@@ -145,6 +157,27 @@ def check_scope(changed: list[str], allowed: list[str], strict: bool, mode: str,
         "changed": changed[:50],
         "out_of_scope": out_of_scope[:50],
     }
+
+
+def check_parallel_wrappers(changed: list[str], exclude: list[str], *, strict: bool = False) -> dict:
+    """Flag ad-hoc parallel Colab shell wrappers outside tagged .agents/patches/."""
+    flagged: list[str] = []
+    for rel in changed:
+        if _under(rel, exclude):
+            continue
+        parts = rel.split("/")
+        name = parts[-1]
+        if name.lower() == "colab_runner.sh":
+            continue
+        if any(part.lower() in _WRAPPER_ALLOWED_DIRS for part in parts[:-1]):
+            continue
+        if _PARALLEL_WRAPPER_RE.match(name):
+            flagged.append(rel)
+    warnings = [
+        f"parallel_colab_wrapper: {p} (use colab_hub.py submit or tagged .agents/patches/)"
+        for p in flagged[:20]
+    ]
+    return {"ok": (not flagged) if strict else True, "flagged": flagged[:20], "warnings": warnings}
 
 
 def check_protected(changed: list[str], protected: list[str], baseline_known: bool, exclude: list[str] | None = None) -> dict:
@@ -217,6 +250,7 @@ def run_pytest(repo_root: Path, python_exe: str, target: str) -> dict:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     with tempfile.TemporaryDirectory(prefix="worker_hyp_") as hyp_dir:
         env["HYPOTHESIS_STORAGE_DIRECTORY"] = hyp_dir
         proc = subprocess.run(
@@ -226,6 +260,7 @@ def run_pytest(repo_root: Path, python_exe: str, target: str) -> dict:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            **win_kw,
         )
     return {
         "ok": proc.returncode == 0,
@@ -509,6 +544,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pytest-target", default="tests")
     p.add_argument("--skip-pytest", action="store_true")
     p.add_argument("--skip-code-quality", action="store_true", help="Skip AST code-quality checks when the lead explicitly approves an exception.")
+    p.add_argument("--strict-wrappers", action="store_true", help="Reject deliverables that add ad-hoc parallel Colab shell wrappers.")
     p.add_argument("--holdout-tests", default=None, help="Tests kept outside the worker's view; run by the gate only.")
     p.add_argument("--worker-claim", default="", help="The worker's self-reported status, e.g. PASS.")
     p.add_argument("--failure-mode", nargs="*", default=[], choices=FAILURE_MODES)
@@ -581,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
         "code_quality": {"ok": True, "skipped": True}
         if (args.skip_code_quality or not existing_py_targets)
         else check_code_quality(repo_root, existing_py_targets),
+        "wrappers": check_parallel_wrappers(changed, exclude, strict=args.strict_wrappers),
         "pytest": {"ok": True, "skipped": True}
         if args.skip_pytest
         else run_pytest(repo_root, args.python, args.pytest_target),

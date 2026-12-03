@@ -189,3 +189,37 @@ def test_doctor_accepts_profile_flag_and_resets_after_run(healthy_stack, tmp_pat
     report = json.loads(capsys.readouterr().out)
     assert report["ok"]
     assert doctor.rds_profile.resolve_profile_path() is None
+
+
+def test_doctor_retro_flags_parallel_wrappers_and_tracks_project_patches(healthy_stack):
+    project, _, _ = healthy_stack
+    scripts_dir = project / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "colab_job_v5.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    (scripts_dir / "colab_runner.sh").write_text("#!/bin/sh\necho canonical\n", encoding="utf-8")
+    (project / "archive").mkdir()
+    (project / "archive" / "colab_old.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    patches = project / ".agents" / "patches"
+    patches.mkdir(parents=True)
+    (patches / "fresh.sh").write_text(
+        "# @rds-patch project=demo id=fresh_cache date=2026-12-01 reason=cache promote_if='>=2 projects'\n",
+        encoding="utf-8",
+    )
+    (patches / "stale.py").write_text(
+        "# @rds-patch project=demo id=old_hook date=2026-10-01 reason=temp\n",
+        encoding="utf-8",
+    )
+    (patches / "untagged.sh").write_text("#!/bin/sh\necho no tag\n", encoding="utf-8")
+
+    import datetime as dt
+    status, details = doctor._retro(project, retro_days=14, today=dt.date(2026, 12, 3))
+    joined = "\n".join(details)
+    assert status == "WARN"
+    assert "parallel colab wrappers: 1 (scripts/colab_job_v5.sh)" in joined
+    assert "colab_runner.sh" not in joined
+    assert "colab_old.sh" not in joined
+    assert "project patches: 3" in joined
+    assert "fresh_cache[2026-12-01]" in joined
+    assert "replace ad-hoc Colab wrappers (scripts/colab_job_v5.sh)" in joined
+    assert "review stale project patch old_hook" in joined
+    assert "tag project patch .agents/patches/untagged.sh" in joined

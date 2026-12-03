@@ -672,7 +672,17 @@ def build_delta(
             out = full
         next_rec = {"cycle": cycle or str(rec.get("cycle") or ""), **next_state}
 
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    next_rec["updated_at"] = now_ts
     store[session] = next_rec
+    # Keep brief delta state compact: drop entries older than 24h and cap at 24 sessions.
+    fresh = [
+        (float(v.get("updated_at") or now_ts), k, v)
+        for k, v in store.items()
+        if isinstance(v, dict) and (now_ts - float(v.get("updated_at") or now_ts)) < 86400.0
+    ]
+    fresh.sort(key=lambda item: item[0], reverse=True)
+    store = {k: v for _, k, v in fresh[:24]}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.parent / f".brief.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"

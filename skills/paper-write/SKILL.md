@@ -28,7 +28,7 @@ The lead model writes and translates all manuscript prose directly. Keep pre-cod
 
 When editing a populated manuscript, closing audit fixes, resolving `audit-scar` warnings, or preparing `--no-sorry` / `freeze_review.py`, follow [revision-and-descarring.md](references/revision-and-descarring.md):
 - **Three-bucket triage**: Cut internal audit scars (`locally archived`, pre-Method disclaimers in early captions, inline outliers already in Appendix, apologetic phrasing), consolidate repeated protocol tags once in Experimental Setup, and keep load-bearing anchors intact (speedup/slowdown ratios, resolution tags, unrounded table arithmetic).
-- **Dual read-only cross-audit & stress-test panel**: Propose a read-only edit list first, then run `dispatch_gpt.py -m independent-reviewer -s read-only` (table arithmetic, cost symmetry, scope) in parallel with a cold-reader `research` subagent (repetition scars, reviewer flow) before syncing EN and ZH. For pre-submission friendly/fair/hostile reviewer stress-testing, run `python skills/paper-write/scripts/review_panel.py <paper_dir> --out-dir <out>` instead of hand-writing scratch reviewer prompts.
+- **Dual read-only cross-audit & stress-test panel**: Propose a read-only edit list first, then run `dispatch_gpt.py -m independent-reviewer -s read-only` (table arithmetic, cost symmetry, scope) in parallel with a cold-reader `research` subagent (repetition scars, reviewer flow) before syncing EN and ZH. For pre-submission neutral + hostile (`fair,hostile`) reviewer stress-testing, run `python skills/paper-write/scripts/review_panel.py <paper_dir> --out-dir <out>` instead of hand-writing scratch reviewer prompts.
 
 ## Assemble and freeze
 

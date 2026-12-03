@@ -14,12 +14,41 @@ import tempfile
 from uuid import uuid4
 
 if __package__:
-    from . import rds_profile
+    from . import rds_profile, sessions
 else:
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
     if _SCRIPT_DIR not in sys.path:
         sys.path.insert(0, _SCRIPT_DIR)
     import rds_profile
+    import sessions
+
+_WIN_KW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+def _claim_worker_scope(repo: Path, task_id: str, allow: list[str]) -> None:
+    """Best-effort register worker write scope in .agents/sessions.json when repo uses .agents/."""
+    if not (repo / ".agents").is_dir():
+        return
+    try:
+        sessions.claim(
+            repo,
+            f"worker:{task_id}",
+            task=f"dispatch_gpt:{task_id}",
+            scope=allow,
+            role="worker",
+            force=True,
+        )
+    except Exception:
+        pass
+
+
+def _release_worker_scope(repo: Path, task_id: str) -> None:
+    if not (repo / ".agents").is_dir():
+        return
+    try:
+        sessions.release(repo, f"worker:{task_id}")
+    except Exception:
+        pass
 
 
 GATE = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/accept_worker_deliverable.py"
@@ -175,7 +204,7 @@ def session_begin(args: argparse.Namespace) -> int:
     baseline = sdir / "baseline.json"
     prose_snap = sdir / "prose_snap.json"
     prompt_out = sdir / "prompt.md"
-    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env()}
+    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
     gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
     saved = subprocess.run(gate + ["--snapshot-out", str(baseline), "--protect", *protect], **options)
     if saved.returncode:
@@ -217,6 +246,7 @@ def session_begin(args: argparse.Namespace) -> int:
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     (sdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _claim_worker_scope(repo, args.task_id, allow)
     print(json.dumps({
         "status": "ACTIVE",
         "task_id": args.task_id,
@@ -248,7 +278,7 @@ def session_accept(args: argparse.Namespace) -> int:
         Path(args.evidence).resolve() if getattr(args, "evidence", None)
         else (Path(meta["out_report"]) if meta.get("out_report") else (sdir / "evidence.md"))
     )
-    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env()}
+    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
     skill_gate_ok = True
     prev_tex = [Path(p) for p in meta.get("tex_files") or []]
     post_tex = sorted(set(prev_tex) | set(_tex_targets(repo, allow))) if "latex-typeset" in skill_names else []
@@ -301,6 +331,7 @@ def session_accept(args: argparse.Namespace) -> int:
     ok = accepted.returncode == 0 and overall_verdict == "ACCEPTED"
     if ok and not getattr(args, "keep_session", False):
         shutil.rmtree(sdir, ignore_errors=True)
+        _release_worker_scope(repo, meta["task_id"])
     elif not ok:
         print(f"Session retained for follow-up fixes: {sdir}")
     return 0 if ok else 1
@@ -334,6 +365,12 @@ def session_abort(args: argparse.Namespace) -> int:
     sdir = _session_path(root, args.task_id)
     if not sdir.exists():
         raise ValueError(f"no active delegate session for {args.task_id} under {root}")
+    try:
+        meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8-sig"))
+        if meta.get("repo"):
+            _release_worker_scope(Path(meta["repo"]), meta.get("task_id", args.task_id))
+    except (OSError, ValueError):
+        pass
     shutil.rmtree(sdir)
     print(f"ABORTED {args.task_id}")
     return 0
@@ -401,9 +438,10 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
             PYTHONDONTWRITEBYTECODE="1",
             PATH=f"{py_dir}{os.pathsep}{cur_path}" if cur_path else py_dir,
         )
-        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": worker_env}
+        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": worker_env, **_WIN_KW}
         tex_files = _tex_targets(repo, allow) if (write and "latex-typeset" in skill_names and LAYOUT_AUDIT.is_file()) else []
         if write:
+            _claim_worker_scope(repo, args.task_id, allow)
             saved = subprocess.run(snapshot, **options)
             if saved.returncode:
                 raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "snapshot failed")
@@ -481,6 +519,8 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
                 print("VerifyCmd: failed")
             return 0 if accepted.returncode == 0 and overall_verdict == "ACCEPTED" else 1
         finally:
+            if write:
+                _release_worker_scope(repo, args.task_id)
             # Publish only after acceptance, keeping dispatcher writes outside the diff, and never clobber an existing report on failure/rejection.
             if staged_report.is_file() and ((worker_ok and publish_ok) or not report.exists()):
                 report.parent.mkdir(parents=True, exist_ok=True)

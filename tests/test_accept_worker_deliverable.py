@@ -219,3 +219,29 @@ def test_directory_allow_ignores_untouched_legacy_files(repo, tmp_path, capsys):
     )
     assert code == 0, res
     assert res["checks"]["code_quality"]["files"] == 1
+
+
+def test_parallel_colab_wrapper_warns_and_strict_rejects(repo, tmp_path, capsys):
+    base = _snapshot(repo, tmp_path, capsys, "tests")
+    (repo / "scripts").mkdir(exist_ok=True)
+    (repo / "scripts" / "colab_job_v5.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (repo / "scripts" / "colab_runner.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (repo / ".agents" / "patches").mkdir(parents=True, exist_ok=True)
+    (repo / ".agents" / "patches" / "colab_proj_patch.sh").write_text("# @rds-patch id=p1\n", encoding="utf-8")
+
+    code, res = _run(
+        capsys, "--repo-root", str(repo), "--baseline", str(base), "--task-id", "t_wrap_warn",
+        "--allow", "scripts", ".agents/patches", "--worker-claim", "PASS", "--skip-pytest",
+    )
+    assert code == 0, res
+    assert res["checks"]["wrappers"]["ok"] is True
+    assert res["checks"]["wrappers"]["flagged"] == ["scripts/colab_job_v5.sh"]
+    assert any("parallel_colab_wrapper: scripts/colab_job_v5.sh" in w for w in res["checks"]["wrappers"]["warnings"])
+
+    code_strict, res_strict = _run(
+        capsys, "--repo-root", str(repo), "--baseline", str(base), "--task-id", "t_wrap_strict",
+        "--allow", "scripts", ".agents/patches", "--worker-claim", "PASS", "--skip-pytest", "--strict-wrappers",
+    )
+    assert code_strict == 1, res_strict
+    assert res_strict["checks"]["wrappers"]["ok"] is False
+    assert "spec_violation" in res_strict["failure_modes"]

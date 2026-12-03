@@ -59,7 +59,7 @@ def is_link(p: Path) -> bool:
 def make_link(link: Path, target: Path) -> None:
     link.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
     else:
         os.symlink(target, link, target_is_directory=True)
 
@@ -99,7 +99,8 @@ def link_state(link: Path, target: Path) -> str:
 
 
 def git(*args: str, repo: Path = REPO) -> str:
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
+    win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", **win_kw)
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
@@ -189,6 +190,7 @@ def backup_drifted_copies(repo: Path = REPO, targets: Path = TARGETS, backup_roo
 
 HOOK = """#!/bin/sh
 # Installed by scripts/sync_skills.py hook. Blocks a push when the repo checks fail.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
 "$PY" -B scripts/check_routes.py --repo-only && "$PY" -B -m pytest -q -p no:cacheprovider tests skills/paper-write/tests
@@ -225,7 +227,15 @@ exit 0
 
 
 def install_hook(repo: Path = REPO) -> int:
-    hooks = repo / ".git" / "hooks"
+    common = git("rev-parse", "--git-common-dir", repo=repo)
+    if common:
+        gdir = Path(common)
+        if not gdir.is_absolute():
+            gdir = (repo / gdir).resolve()
+        hooks = gdir / "hooks"
+    else:
+        hooks = repo / ".git" / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
     py = Path(sys.executable).as_posix()
     for name, body in (
         ("pre-push", HOOK.format(python=py)),
