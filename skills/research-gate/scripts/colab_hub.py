@@ -1086,6 +1086,16 @@ def _submit(args, hub_dir, vault):
     tiers = [tier.strip() for tier in args.gpus.split(",")]
     if any(tier not in GPUS for tier in tiers) or args.timeout < 0:
         raise ValueError("invalid --gpus or --timeout")
+    if getattr(args, "stage", "explore") == "stage2":
+        raw_plan = getattr(args, "table_plan", None)
+        plan_path = None
+        if raw_plan is not None:
+            plan_path = raw_plan.expanduser().resolve() if raw_plan.is_absolute() else (repo / raw_plan).resolve()
+        checker = runpy.run_path(str(HERE / "data_shortcut_probe.py"))["check_stage2_table_plan"]
+        rep = checker(plan_path, stage="stage2", repo_root=repo)
+        if not rep["ok"]:
+            print(f"stage2 table-plan gate failed ({', '.join(rep['missing'])}): {rep['action']}", file=sys.stderr)
+            return 2
     if args.smoke:
         try:
             smoke = runpy.run_path(str(HERE / "torch_guard.py"))["run_isolated_smoke"]

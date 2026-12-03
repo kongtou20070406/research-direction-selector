@@ -21,7 +21,7 @@ Run a single-seed screen before committing multi-seed GPU budgets:
   - Match official preprocessing / frozen visual features / public benchmark protocol so published SOTA rows are copied cleanly for reference; locally train **only** our candidate method + **1 parameter-matched `T=1` control** (plus $\lambda=0$ ablation when isolating loss terms).
   - Require pre-registered Stage-1 pass criteria (plus `perf-ruler v2` Z3 formal speed-limit pre-check if latency/throughput is a core claim) before escalating.
 - **Stage 2 (lock main-table layout, then run multiple seeds)**:
-  - **Before launching Stage-2 multi-seed runs**, draft and freeze the **complete main-text table skeleton (`Table 1..N` rows, columns, baseline families, wall-clock `ms`, and eval-script observation windows)** and clear it with a read-only `independent-reviewer` so missing comparable baselines are caught before compute is spent.
+  - **Before launching Stage-2 multi-seed runs**, draft and freeze the **complete main-text table skeleton (`Table 1..N` rows, columns, baseline families, wall-clock `ms`, and eval-script observation windows)** and clear it with a read-only `independent-reviewer` so missing comparable baselines are caught before compute is spent. Enforce mechanically via `python skills/research-gate/scripts/data_shortcut_probe.py --check-table-plan <card_or_TABLE_PLAN.md>` or `colab_hub.py submit --stage stage2 --table-plan <path>` (`explore` and `stage1` stay exempt).
   - Only after Stage 1 passes and the table skeleton is locked: expand to **3 seeds** (`0, 1, 2`), compute/depth-matched wide controls, donor/prefix ablations, and independent CPU audit recomputation.
 
 ## 3. External Result Citation Tiers & Local GPU Timing Gate
