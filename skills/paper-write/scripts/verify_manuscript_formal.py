@@ -375,26 +375,100 @@ def check_ledger_bindings(
         if not isinstance(rows, dict) or not rows:
             errors.append(f"Table binding '{stem}': empty or invalid 'rows'")
             continue
+        ok, reason = _verified_table_source(tbl, bindings_path, draft_dir)
+        if not ok:
+            errors.append(f"Table binding '{stem}': {reason}")
+            continue
         for row in rows.values():
             if isinstance(row, dict):
                 table_cells += len(row)
-        expected_sha = str(tbl.get("sha256") or "").strip()
-        src_name = str(tbl.get("source") or "").strip()
-        if expected_sha and src_name:
-            src_cands = [bindings_path.parent / src_name, draft_dir / src_name, draft_dir.parent / src_name]
-            if tbl.get("source_path"):
-                src_cands.insert(0, Path(str(tbl["source_path"])))
-            for cand in src_cands:
-                if cand.is_file():
-                    actual_sha = hashlib.sha256(cand.read_bytes()).hexdigest()
-                    if actual_sha != expected_sha:
-                        errors.append(
-                            f"Table binding '{stem}' ({src_name}): sha256 mismatch "
-                            f"(recorded={expected_sha[:12]} != actual={actual_sha[:12]})"
-                        )
-                    break
 
     return errors, {"bindings": len(row_bindings) + table_cells}
+
+
+def _resolve_table_source(tbl: dict, bindings_path: Path, draft_dir: Path) -> Path | None:
+    src_path = str(tbl.get("source_path") or "").strip()
+    src_name = str(tbl.get("source") or "").strip()
+    cands: list[Path] = []
+    if src_path:
+        p = Path(src_path)
+        if p.is_absolute():
+            cands.append(p)
+        else:
+            cands.extend([bindings_path.parent / p, draft_dir / p, draft_dir.parent / p])
+    if src_name:
+        cands.extend([bindings_path.parent / src_name, draft_dir / src_name, draft_dir.parent / src_name])
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _verified_table_source(tbl: dict, bindings_path: Path, draft_dir: Path) -> tuple[bool, str]:
+    expected_sha = str(tbl.get("sha256") or "").strip()
+    src_label = str(tbl.get("source_path") or tbl.get("source") or "").strip()
+    if not expected_sha and not src_label:
+        return True, ""
+    if not src_label:
+        return False, "missing 'source'/'source_path' for table binding"
+    cand = _resolve_table_source(tbl, bindings_path, draft_dir)
+    if cand is None:
+        return False, f"missing source results JSON '{src_label}'"
+    raw_bytes = cand.read_bytes()
+    if expected_sha:
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != expected_sha:
+            return False, f"sha256 mismatch for '{src_label}' (recorded={expected_sha[:12]} != actual={actual_sha[:12]})"
+    # Re-derive cell values from the source JSON when it parses into standard result rows.
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return False, f"invalid JSON in source '{src_label}': {exc}"
+    if isinstance(payload, dict):
+        src_rows = dict(extract_result_rows(payload))
+        if src_rows:
+            for r_label, r_cells in (tbl.get("rows") or {}).items():
+                if not isinstance(r_cells, dict):
+                    continue
+                if r_label not in src_rows:
+                    return False, f"row '{r_label}' not found in source '{src_label}'"
+                src_metrics = src_rows[r_label]
+                for col, cell_val in r_cells.items():
+                    if col not in src_metrics:
+                        return False, f"metric '{r_label}.{col}' not found in source '{src_label}'"
+                    mean, std = src_metrics[col]
+                    cell_str = str(cell_val).strip()
+                    m_mean = re.match(r"^\s*([-+]?\d+(?:\.\d+)?)", cell_str)
+                    if not m_mean:
+                        return False, f"non-numeric bound cell '{r_label}.{col}'={cell_str!r}"
+                    num_s = m_mean.group(1)
+                    digits = len(num_s.split(".")[1]) if "." in num_s else 0
+                    exp_mean = f"{mean:.0f}" if digits == 0 else f"{round(mean, digits):.{digits}f}"
+                    if num_s.lstrip("+") != exp_mean:
+                        return False, f"cell '{r_label}.{col}'={num_s!r} != source '{exp_mean}' (raw={mean})"
+                    if std is not None and r"\pm" in cell_str:
+                        m_std = re.search(r"\\pm\s*([-+]?\d+(?:\.\d+)?)", cell_str)
+                        if m_std:
+                            std_s = m_std.group(1)
+                            s_digits = len(std_s.split(".")[1]) if "." in std_s else 0
+                            exp_std = f"{std:.0f}" if s_digits == 0 else f"{round(std, s_digits):.{s_digits}f}"
+                            if std_s.lstrip("+") != exp_std:
+                                return False, f"cell std '{r_label}.{col}'={std_s!r} != source '{exp_std}' (raw={std})"
+    return True, ""
+
+
+def _verified_table_numbers(table_bindings: list[tuple[str, dict]], bindings_path: Path, draft_dir: Path) -> set[str]:
+    nums: set[str] = set()
+    for _, tbl in table_bindings:
+        ok, _ = _verified_table_source(tbl, bindings_path, draft_dir)
+        if not ok:
+            continue
+        for row in (tbl.get("rows") or {}).values():
+            if isinstance(row, dict):
+                for cell in row.values():
+                    for m in _HEADLINE_NUM_RE.finditer(str(cell)):
+                        nums.add(m.group(0).lstrip("+-−"))
+    return nums
 
 
 # Result-like numbers: decimals or percentages, optionally signed. Version strings such as GPT-4.1 or
@@ -424,12 +498,7 @@ def check_headline_binding_coverage(
             if "file" in item and "display" in item:
                 rel = binding_section_path(item["file"], fmt, draft_dir).as_posix()
                 bound.setdefault(rel, set()).add(str(item["display"]).lstrip("+-−"))
-        for _, tbl in table_bindings:
-            for row in (tbl.get("rows") or {}).values():
-                if isinstance(row, dict):
-                    for cell in row.values():
-                        for m in _HEADLINE_NUM_RE.finditer(str(cell)):
-                            global_bound.add(m.group(0).lstrip("+-−"))
+        global_bound.update(_verified_table_numbers(table_bindings, bindings_path, draft_dir))
     errors: list[str] = []
     checked = 0
     number_re = _LATEX_HEADLINE_NUM_RE if fmt == "tex" else _HEADLINE_NUM_RE
@@ -492,12 +561,7 @@ def check_body_binding_coverage(
         for item in row_bindings:
             if "display" in item:
                 known.add(str(item["display"]).lstrip("+-−"))
-        for _, tbl in table_bindings:
-            for row in (tbl.get("rows") or {}).values():
-                if isinstance(row, dict):
-                    for cell in row.values():
-                        for m in _HEADLINE_NUM_RE.finditer(str(cell)):
-                            known.add(m.group(0).lstrip("+-−"))
+        known.update(_verified_table_numbers(table_bindings, bindings_path, draft_dir))
 
     errors: list[str] = []
     checked = 0
@@ -527,11 +591,14 @@ def check_body_binding_coverage(
     return errors, {"body_numbers": checked}
 
 
-def check_placeholder_and_format(sec_dir: Path, fmt: str = "md") -> tuple[list[str], dict]:
+def check_placeholder_and_format(
+    sec_dir: Path, fmt: str = "md", *, allow_placeholders: bool = False
+) -> tuple[list[str], dict]:
     errors: list[str] = []
     pending_count = 0
+    placeholder_count = 0
     if not sec_dir.is_dir():
-        return [f"Missing sections directory: {sec_dir}"], {"pending_markers": 0}
+        return [f"Missing sections directory: {sec_dir}"], {"pending_markers": 0, "placeholders": 0}
 
     for f in sorted(sec_dir.glob(f"*.{fmt}")):
         lines = _strip_code_blocks(read_section(f, for_checks=True))
@@ -539,8 +606,10 @@ def check_placeholder_and_format(sec_dir: Path, fmt: str = "md") -> tuple[list[s
             pending_count += len(PENDING_MARKER_RE.findall(ln))
             m = PLACEHOLDER_RE.search(ln)
             if m:
-                errors.append(f"[{f.name}:{ln_no}] Stray placeholder '{m.group(0)}'")
-    return errors, {"pending_markers": pending_count}
+                placeholder_count += 1
+                if not allow_placeholders:
+                    errors.append(f"[{f.name}:{ln_no}] Stray placeholder '{m.group(0)}'")
+    return errors, {"pending_markers": pending_count, "placeholders": placeholder_count}
 
 
 def check_section_order_and_headings(
@@ -834,6 +903,7 @@ def verify_manuscript(
     require_headline_bindings: bool = False,
     fmt: str | None = None,
     require_body_bindings: bool = False,
+    allow_placeholders: bool = False,
 ) -> tuple[list[str], dict]:
     fmt = draft_format(draft_dir, fmt)
     en_dir, zh_dir = section_dirs(draft_dir, fmt)
@@ -846,8 +916,8 @@ def verify_manuscript(
     e_sym_en, s_sym_en = check_notation_table_hygiene(en_dir, fmt)
     e_sym_zh, s_sym_zh = check_notation_table_hygiene(zh_dir, fmt)
     e_bind, s_bind = check_ledger_bindings(draft_dir, bindings_path, fmt)
-    e_ph_en, s_ph_en = check_placeholder_and_format(en_dir, fmt)
-    e_ph_zh, s_ph_zh = check_placeholder_and_format(zh_dir, fmt)
+    e_ph_en, s_ph_en = check_placeholder_and_format(en_dir, fmt, allow_placeholders=allow_placeholders)
+    e_ph_zh, s_ph_zh = check_placeholder_and_format(zh_dir, fmt, allow_placeholders=allow_placeholders)
     e_cov, s_cov = (
         check_headline_binding_coverage(draft_dir, bindings_path, fmt)
         if require_headline_bindings
@@ -1010,7 +1080,17 @@ def render_results_latex(
             existing = existing_raw
         else:
             existing = {}
-        existing[out_tex.stem] = {"source": results_path.name, "sha256": sha, "rows": bound_rows}
+        import os
+        try:
+            rel_source = os.path.relpath(results_path.resolve(), bindings_out.resolve().parent).replace("\\", "/")
+        except ValueError:
+            rel_source = results_path.resolve().as_posix()
+        existing[out_tex.stem] = {
+            "source": results_path.name,
+            "source_path": rel_source,
+            "sha256": sha,
+            "rows": bound_rows,
+        }
         bindings_out.parent.mkdir(parents=True, exist_ok=True)
         bindings_out.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -1032,6 +1112,11 @@ def main() -> int:
         "--require-body-bindings",
         action="store_true",
         help="Fail on any decimal or percentage in experiment body sections (05*) missing from tables and bindings.",
+    )
+    ap.add_argument(
+        "--allow-placeholders",
+        action="store_true",
+        help="Draft mode: count TODO/TBD/??? placeholders without blocking (disabled in freeze/--no-sorry).",
     )
     ap.add_argument("--results-to-tex", type=Path, default=None, help="Render a RESULTS.json into a booktabs .tex table")
     ap.add_argument("--out-tex", type=Path, default=None)
@@ -1059,6 +1144,7 @@ def main() -> int:
         require_headline_bindings=args.require_headline_bindings,
         fmt="md" if args.markdown else None,
         require_body_bindings=args.require_body_bindings,
+        allow_placeholders=args.allow_placeholders,
     )
     status = "PASS" if not errors else "FAILED"
     print(

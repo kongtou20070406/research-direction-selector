@@ -90,7 +90,7 @@ def _unmanaged_vms(pool, jobs, leases):
         })
     return out
 
-def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None):
+def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, render_dashboard=True):
     pool = state["pool"]
     accounts = pool.get("accounts") or []
     cap = int((pool.get("limits") or {}).get("max_per_account") or 5)
@@ -154,22 +154,40 @@ def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None):
     local_running = [j for j in state["jobs"] if j["status"] == "running" and j.get("allocated_gpu") == "LOCAL"]
     local_queued = [j for j in state["jobs"] if j["status"] == "queued" and "LOCAL" in str(j.get("gpus", "")).split(",")]
     local_gpu_state = None
-    if local_live or local_running or local_queued:
-        util = float((local_live or {}).get("gpu_util", 0.0))
-        used = float((local_live or {}).get("mem_used_mib", 0.0))
+    if local_live is not None:
+        util = float(local_live.get("gpu_util", 0.0))
+        used = float(local_live.get("mem_used_mib", 0.0))
         lstatus = "running" if local_running else ("busy" if (util > LOCAL_IDLE_MAX_UTIL or used > LOCAL_IDLE_MAX_MEM_MIB) else "idle")
         local_gpu_state = {
-            "name": (local_live or {}).get("name", "Local GPU"),
+            "name": local_live.get("name", "Local GPU"),
             "status": lstatus,
             "util_pct": util,
             "mem_used_mib": used,
-            "mem_total_mib": float((local_live or {}).get("mem_total_mib", 0.0)),
-            "temp_c": float((local_live or {}).get("temp_c", 0.0)),
+            "mem_total_mib": float(local_live.get("mem_total_mib", 0.0)),
+            "temp_c": float(local_live.get("temp_c", 0.0)),
             "active_job": f"{local_running[0]['project']}/{local_running[0]['name']}" if local_running else "",
             "queued": len(local_queued),
+            "telemetry_ok": True,
         }
+    elif local_running or local_queued:
+        local_gpu_state = {
+            "name": "Local GPU",
+            "status": "running" if local_running else "unknown",
+            "util_pct": None,
+            "mem_used_mib": None,
+            "mem_total_mib": None,
+            "temp_c": None,
+            "active_job": f"{local_running[0]['project']}/{local_running[0]['name']}" if local_running else "",
+            "queued": len(local_queued),
+            "telemetry_ok": False,
+        }
+    total_jobs = len(state["jobs"])
     state_json = {
         "updated": now_str, "total_cu": total_cu, "active_vms": state["active"], "queued": state["queued"],
+        "running_total": int(state.get("running", sum(1 for j in state["jobs"] if j["status"] == "running"))),
+        "queued_total": int(state.get("queued", sum(1 for j in state["jobs"] if j["status"] == "queued"))),
+        "jobs_total": total_jobs,
+        "jobs_truncated": len(job_rows) < total_jobs,
         "cap": cap, "local_gpu": local_gpu_state, "accounts": acc_rows, "leases": lease_rows,
         "cooldowns": state.get("cooldowns") or [], "unmanaged_vms": state.get("unmanaged_vms") or [],
         "orphans": state.get("orphans") or [], "jobs": job_rows,
@@ -181,14 +199,15 @@ def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None):
         _write_atomic(data_dir / "colab_hub_state.json",
                       json.dumps(state_json, ensure_ascii=False, indent=2) + "\n")
     if html_mode:
-        try:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("cc_refresh", HERE / "command_center.py")
-            cc = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(cc)
-            cc.write_dashboard(vault_path, html_only=True)
-        except Exception:
-            pass
+        if render_dashboard:
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("cc_refresh", HERE / "command_center.py")
+                cc = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(cc)
+                cc.write_dashboard(vault_path, html_only=True)
+            except Exception:
+                pass
     else:
         _write_atomic(vault_path / BOARD, "\n".join(lines) + "\n")
 
@@ -302,6 +321,8 @@ def _parser():
             sub[name].add_argument(flag, type=type(default), default=default)
     sub["status"].add_argument("--project")
     sub["status"].add_argument("--refresh-usage", action="store_true")
+    sub["status"].add_argument("--no-render-dashboard", action="store_true",
+                               help="refresh colab_hub_state.json without rebuilding the full HTML dashboard")
     sub["tick"].add_argument("--no-spawn", action="store_true")
     release = sub["release"].add_mutually_exclusive_group(required=True)
     release.add_argument("session", nargs="?")

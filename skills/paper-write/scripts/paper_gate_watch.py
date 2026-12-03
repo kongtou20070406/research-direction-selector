@@ -278,6 +278,52 @@ def _spawn_self(argv: list[str] | None) -> None:
     subprocess.Popen(cmd, **kw)
 
 
+def _changed_paths_from_env(extra: list[str] | None = None) -> set[Path]:
+    raw_items: list[str] = list(extra or [])
+    for key in (
+        "WATCHEXEC_WRITTEN_PATH",
+        "WATCHEXEC_CREATED_PATH",
+        "WATCHEXEC_REMOVED_PATH",
+        "WATCHEXEC_RENAMED_PATH",
+    ):
+        val = os.environ.get(key, "").strip()
+        if not val:
+            continue
+        for part in val.split(os.pathsep):
+            if part.strip():
+                raw_items.append(part.strip())
+    common = os.environ.get("WATCHEXEC_COMMON_PATH", "").strip()
+    out: set[Path] = set()
+    for item in raw_items:
+        p = Path(item)
+        if not p.is_absolute() and common:
+            p = Path(common) / p
+        try:
+            out.add(p.expanduser().resolve())
+        except OSError:
+            out.add(p)
+    return out
+
+
+def _plan_once_runs(papers: list[Path], changed: set[Path]) -> list[tuple[Path, list[Path] | None]]:
+    """Map changed file paths onto only the affected paper directories and language configs."""
+    if not changed:
+        return [(p, None) for p in papers]
+    plan: list[tuple[Path, list[Path] | None]] = []
+    for p in papers:
+        p_res = p.resolve()
+        dirty: set[str] = set()
+        for cp in changed:
+            try:
+                cp.relative_to(p_res)
+            except ValueError:
+                continue
+            dirty.add(str(cp))
+        if dirty:
+            plan.append((p, _affected_configs(p, dirty)))
+    return plan or [(p, None) for p in papers]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("papers", type=Path, nargs="*")
@@ -286,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quiet", type=float, default=30)
     ap.add_argument("--interval", type=float, default=5)
     ap.add_argument("--fix", action="store_true")
-    ap.add_argument("--once", action="store_true", help="run the gate on every paper once and exit")
+    ap.add_argument("--once", action="store_true", help="run the gate on affected papers once and exit")
+    ap.add_argument("--changed-files", nargs="*", default=[], help="optional changed file paths to scope --once incrementally")
     ap.add_argument("--poll", action="store_true", help="force built-in polling loop even when watchexec is installed")
     a = ap.parse_args(argv)
     papers = discover_papers(a.vault, a.papers)
@@ -298,8 +345,9 @@ def main(argv: list[str] | None = None) -> int:
         if a.papers and len(papers) < len(a.papers):
             return 1
         all_ok = True
-        for p in papers:
-            ok, head = run_gate(p, a.fix)
+        changed = _changed_paths_from_env(a.changed_files)
+        for p, cfgs in _plan_once_runs(papers, changed):
+            ok, head = run_gate(p, a.fix, target_configs=cfgs)
             print(p.name, ok, head)
             all_ok &= ok
         if a.vault is not None and CENTER.is_file():

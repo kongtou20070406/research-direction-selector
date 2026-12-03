@@ -94,7 +94,7 @@ def run_nightly(vault: Path, *, today: str | None = None, skip_colab: bool = Fal
         try:
             proc = subprocess.run(
                 [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(HERE / "colab_hub.py"),
-                 "--vault", str(vault), "status"],
+                 "--vault", str(vault), "status", "--no-render-dashboard"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35, env=env, check=False, **win_kw,
             )
             summary["colab"] = "ok" if proc.returncode == 0 else f"warn(rc={proc.returncode})"

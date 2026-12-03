@@ -586,6 +586,32 @@ def save_autofixes(paper, changed, edits):
     return receipt.relative_to(paper).as_posix(), records
 
 
+def _deliver_pdf(paper: Path, cfg: dict, rep: Report) -> None:
+    """Copy compiled PDF to deliver_as targets only after all checks succeed."""
+    deliver = cfg.get("deliver_as")
+    targets = [deliver] if isinstance(deliver, str) else list(deliver or [])
+    for target in targets:
+        if rep.errors:
+            rep.infos.append(f"deliver  NOT copied to {target} because errors remain")
+            continue
+        dest = paper / target
+        src_pdf = paper / cfg.get("pdf", Path(cfg["main_tex"]).stem + ".pdf")
+        if not src_pdf.is_file():
+            rep.errors.append(f"deliver  compiled PDF missing: {src_pdf.name}")
+            continue
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_pdf, dest)
+        except OSError as exc:  # an unmounted drive must not fail the gate, but a failed copy on a mounted dir must
+            if dest.anchor and not Path(dest.anchor).exists():
+                rep.warnings.append(f"deliver  could not copy to {target}: {exc}")
+            else:
+                rep.errors.append(f"deliver  failed to copy PDF to {target}: {exc}")
+            continue
+        note = f" with {len(rep.sorries)} sorry" if rep.sorries else ""
+        rep.infos.append(f"deliver  copied PDF to {target}{note}")
+
+
 def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
     """Single-command milestone pipeline: auto-fix + bilingual compile + clarity + formal checks."""
     import os
@@ -629,6 +655,8 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
         auto_bib = (not a.no_compile) and (not a.no_verify_bib) and any(latex_dir.rglob("*.bib"))
         if a.verify_bib or auto_bib:
             cmd.append("--verify-bib")
+        # Defer deliver_as until ALL milestone steps (EN/ZH + bib + clarity + formal) pass.
+        cmd.append("--no-deliver")
         win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, **win_kw)
         step_results.append((f"paper_gate({cfg_p.name})", proc.returncode, (proc.stdout + proc.stderr).strip()))
@@ -677,10 +705,24 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
             f_cmd += ["--ledger-bindings", str(bindings_path)]
         if a.no_sorry:
             f_cmd += ["--require-headline-bindings", "--require-body-bindings"]
+        else:
+            f_cmd += ["--allow-placeholders"]
         proc = subprocess.run(f_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, **win_kw)
         step_results.append(("formal_verifier", proc.returncode, (proc.stdout + proc.stderr).strip()))
 
     failed = [name for name, rc, _ in step_results if rc != 0]
+    if not failed and not a.no_compile and not getattr(a, "no_deliver", False):
+        for cfg_p in cfgs:
+            cfg_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
+            if not cfg_obj.get("deliver_as"):
+                continue
+            d_rep = Report()
+            _deliver_pdf(latex_dir, cfg_obj, d_rep)
+            if d_rep.errors:
+                step_results.append((f"deliver({cfg_p.name})", 1, "\n".join(d_rep.errors)))
+                failed.append(f"deliver({cfg_p.name})")
+            elif d_rep.infos or d_rep.warnings:
+                step_results.append((f"deliver({cfg_p.name})", 0, "\n".join(d_rep.infos + d_rep.warnings)))
     header = "MILESTONE PASS" if not failed else f"MILESTONE FAILED ({', '.join(failed)})"
     print(f"# {header}  target={draft_root.name}")
     for name, rc, output in step_results:
@@ -714,6 +756,8 @@ def main() -> int:
                     help="skip automatic BibTeX verification during --milestone")
     ap.add_argument("--no-chktex", action="store_true",
                     help="skip optional TeX Live chktex syntax warnings during --compile")
+    ap.add_argument("--no-deliver", action="store_true",
+                    help="skip copying compiled PDF to deliver_as targets")
     ap.add_argument("--check-bundle", type=Path, default=None,
                     help="scan a submission .zip/.tar.gz archive in memory for leaks, hidden chars, and reviewer injection")
     ap.add_argument("--semantic", action="store_true",
@@ -753,8 +797,10 @@ def main() -> int:
             writer_notice.append(f"其余 {len(records)-6} 处见本次逐项记录。")
         rep.infos.append(f"backup  originals of {len(changed)} file(s) in {Path(receipt).parent.as_posix()}")
 
+    compiled_ok = False
     if a.compile:
         if compile_paper(paper, cfg, rep):
+            compiled_ok = True
             # re-check on the compiled state (labels, log, floats); fixes are already applied
             post = Report()
             srcs = load_sources(paper, cfg)
@@ -767,26 +813,6 @@ def main() -> int:
             rep.warnings = post.warnings
             rep.infos = [i for i in rep.infos if not i.startswith(("placeholder", "term-context"))] + post.infos
             finish_checks(paper, cfg, srcs, rep, allow_sorry=not a.no_sorry)
-            # deliver_as: one path or a list; relative to the paper, or absolute (e.g. an Obsidian library)
-            deliver = cfg.get("deliver_as")
-            targets = [deliver] if isinstance(deliver, str) else list(deliver or [])
-            for target in targets:
-                if rep.errors:
-                    rep.infos.append(f"deliver  NOT copied to {target} because errors remain")
-                    continue
-                dest = paper / target
-                src_pdf = paper / cfg.get("pdf", Path(cfg["main_tex"]).stem + ".pdf")
-                try:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src_pdf, dest)
-                except OSError as exc:  # an unmounted drive must not fail the gate, but a failed copy on a mounted dir must
-                    if dest.anchor and not Path(dest.anchor).exists():
-                        rep.warnings.append(f"deliver  could not copy to {target}: {exc}")
-                    else:
-                        rep.errors.append(f"deliver  failed to copy PDF to {target}: {exc}")
-                    continue
-                note = f" with {len(rep.sorries)} sorry" if rep.sorries else ""
-                rep.infos.append(f"deliver  copied PDF to {target}{note}")
         else:
             finish_checks(paper, cfg, srcs, rep, allow_sorry=not a.no_sorry)
     else:
@@ -798,6 +824,8 @@ def main() -> int:
 
     if a.verify_bib:
         check_bibliography(paper, cfg, srcs, rep)
+    if compiled_ok and not a.no_deliver:
+        _deliver_pdf(paper, cfg, rep)
     if a.semantic:
         rep.infos.append("semantic  retired: use an independent read-only reviewer for semantic manuscript checks")
 

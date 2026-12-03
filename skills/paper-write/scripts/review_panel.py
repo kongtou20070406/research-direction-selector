@@ -226,7 +226,16 @@ def _run_persona(
     out_file: Path,
     timeout: int,
     runner,
+    manuscript_sha: str = "",
 ) -> dict:
+    # Remove any stale report from an earlier run before invoking the subprocess so a crash never reuses old output.
+    prior_backup: bytes | None = None
+    if out_file.is_file():
+        try:
+            prior_backup = out_file.read_bytes()
+            out_file.unlink()
+        except OSError:
+            prior_backup = None
     cmd = [
         *rds_profile.codex_executable(), "exec", "--ephemeral",
         "--skip-git-repo-check", "-C", str(repo), "-m", model,
@@ -237,15 +246,17 @@ def _run_persona(
     win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
     proc = runner(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
                   timeout=timeout, env=env, **win_kw)
-    raw = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
-    parsed = extract_json_payload(raw)
-    if proc.returncode != 0 and parsed is None:
+    if proc.returncode != 0:
+        if prior_backup is not None and not out_file.is_file():
+            out_file.with_suffix(".prev.json").write_bytes(prior_backup)
         return {
             "persona": persona,
             "ok": False,
             "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:400],
             "report_file": str(out_file),
         }
+    raw = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
+    parsed = extract_json_payload(raw)
     if parsed is None:
         return {
             "persona": persona,
@@ -254,7 +265,19 @@ def _run_persona(
             "raw_excerpt": raw[:400],
             "report_file": str(out_file),
         }
+    score_val = _parse_score(parsed.get("score_10"))
+    has_summary = bool(str(parsed.get("decision") or "").strip() or str(parsed.get("one_line_summary") or "").strip())
+    if score_val is None or not has_summary:
+        return {
+            "persona": persona,
+            "ok": False,
+            "error": "reviewer returned incomplete JSON (requires valid score_10 and decision/one_line_summary)",
+            "raw_excerpt": raw[:400],
+            "report_file": str(out_file),
+        }
     parsed["persona"] = persona
+    if manuscript_sha:
+        parsed["manuscript_sha"] = manuscript_sha
     parsed["ok"] = True
     parsed["report_file"] = str(out_file)
     return parsed
@@ -330,11 +353,26 @@ def _validate_prior_panel(prior_path: Path) -> dict:
     return data
 
 
-def _discover_prior_panel(out_dir: Path) -> Path | None:
+def _norm_target(raw: object) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        return os.path.normcase(str(Path(s).expanduser().resolve()))
+    except OSError:
+        return os.path.normcase(s)
+
+
+def _discover_prior_panel(
+    out_dir: Path, *, target: Path | None = None, venue: str = "", model: str = ""
+) -> Path | None:
     parent = out_dir.parent
     if not parent.is_dir():
         return None
     out_res = out_dir.resolve()
+    want_target = _norm_target(target) if target is not None else ""
+    want_venue = venue.strip().lower()
+    want_model = model.strip().lower()
     cands: list[tuple[str, int, Path]] = []
     for p in parent.glob("*/panel_summary.json"):
         if p.parent.resolve() == out_res or not p.is_file():
@@ -345,6 +383,18 @@ def _discover_prior_panel(out_dir: Path) -> Path | None:
             continue
         if not isinstance(data, dict) or not isinstance(data.get("reviews"), list):
             continue
+        if want_target:
+            rec_target = _norm_target(data.get("target"))
+            if not rec_target or rec_target != want_target:
+                continue
+        if want_venue:
+            rec_venue = str(data.get("venue") or "").strip().lower()
+            if rec_venue and rec_venue != want_venue:
+                continue
+        if want_model:
+            rec_model = str(data.get("model") or "").strip().lower()
+            if rec_model and rec_model != want_model:
+                continue
         created = str(data.get("created_at") or "")
         cands.append((created, p.stat().st_mtime_ns, p))
     if not cands:
@@ -480,7 +530,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
             prior_path = raw_prior.expanduser().resolve()
             prior_data = _validate_prior_panel(prior_path)
         else:
-            prior_path = _discover_prior_panel(out_dir)
+            prior_path = _discover_prior_panel(out_dir, target=target, venue=args.venue, model=resolved_model)
             if prior_path is not None:
                 prior_data = _validate_prior_panel(prior_path)
     prompts = {p: build_prompt(p, manuscript, venue=args.venue, sha=sha, focus=args.focus) for p in personas}
@@ -500,6 +550,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
             pool.submit(
                 _run_persona, p, prompts[p], repo=repo, model=resolved_model, effort=args.effort,
                 out_file=out_dir / f"review_{p}.json", timeout=args.timeout, runner=runner,
+                manuscript_sha=sha,
             )
             for p in personas
         ]

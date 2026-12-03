@@ -143,6 +143,8 @@ def test_review_panel_auto_ratchet_fatal_overclaim_input_expand_and_zh_fallback(
     prior_dir.mkdir(parents=True)
     (prior_dir / "panel_summary.json").write_text(
         json.dumps({
+            "target": str(zh_paper.resolve()),
+            "venue": "ICML",
             "created_at": "2026-12-03T10:00:00+00:00",
             "reviews": [{"persona": "fair", "ok": True, "score_10": 7}],
         }),
@@ -223,3 +225,69 @@ def test_review_panel_auto_ratchet_fatal_overclaim_input_expand_and_zh_fallback(
     assert summary_v4["score_ratchet"]["status"] == "INCOMPLETE"
     assert summary_v4["score_ratchet"]["ok"] is False
     assert "INCOMPLETE" in (v4_dir / "panel_summary.md").read_text(encoding="utf-8")
+
+
+def test_v752_review_panel_rejects_empty_or_stale_and_scopes_auto_ratchet_by_paper(tmp_path):
+    paper_a = tmp_path / "paper_a"
+    paper_b = tmp_path / "paper_b"
+    paper_a.mkdir()
+    paper_b.mkdir()
+    (paper_a / "main.tex").write_text("Paper A text.\n", encoding="utf-8")
+    (paper_b / "main.tex").write_text("Paper B text.\n", encoding="utf-8")
+
+    # 1. P0 #5: non-zero exit with '{}' OR stale prior file in reused out_dir must NOT return PANEL OK.
+    out_reuse = tmp_path / "reuse_out"
+    out_reuse.mkdir()
+    (out_reuse / "review_fair.json").write_text(
+        json.dumps({"score_10": 8, "decision": "Accept", "one_line_summary": "Stale prior report"}),
+        encoding="utf-8",
+    )
+
+    def crash_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        persona = out_path.stem.removeprefix("review_")
+        if persona == "fair":
+            # Crash before writing out_path -> stale file was removed, so ok MUST be False!
+            return subprocess.CompletedProcess(cmd, 1, stdout="{}", stderr="boom")
+        out_path.write_text("{}", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    rc_crash = rp.main([str(paper_a), "--out-dir", str(out_reuse), "--no-ratchet"], runner=crash_runner)
+    assert rc_crash == 1
+    s_crash = json.loads((out_reuse / "panel_summary.json").read_text(encoding="utf-8"))
+    assert all(r["ok"] is False for r in s_crash["reviews"])
+    assert (out_reuse / "review_fair.prev.json").is_file()
+
+    # 2. P1 #5: Sibling panel_summary.json for Paper A (score 7) or without target must NOT block Paper B (score 6).
+    panels = tmp_path / "shared_panels"
+    (panels / "paper_a_v1").mkdir(parents=True)
+    (panels / "paper_a_v1" / "panel_summary.json").write_text(
+        json.dumps({
+            "target": str(paper_a.resolve()),
+            "venue": "ICML",
+            "created_at": "2026-12-03T10:00:00+00:00",
+            "reviews": [{"persona": "fair", "ok": True, "score_10": 7}],
+        }),
+        encoding="utf-8",
+    )
+    (panels / "untagged").mkdir(parents=True)
+    (panels / "untagged" / "panel_summary.json").write_text(
+        json.dumps({
+            "created_at": "2026-12-03T11:00:00+00:00",
+            "reviews": [{"persona": "fair", "ok": True, "score_10": 8}],
+        }),
+        encoding="utf-8",
+    )
+
+    def ok_b_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        persona = out_path.stem.removeprefix("review_")
+        payload = {"score_10": 6 if persona == "fair" else 4, "decision": "Weak Accept", "one_line_summary": "Solid."}
+        out_path.write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    out_b = panels / "paper_b_v1"
+    rc_b = rp.main([str(paper_b), "--out-dir", str(out_b), "--venue", "ICML"], runner=ok_b_runner)
+    assert rc_b == 0
+    s_b = json.loads((out_b / "panel_summary.json").read_text(encoding="utf-8"))
+    assert s_b["score_ratchet"] is None

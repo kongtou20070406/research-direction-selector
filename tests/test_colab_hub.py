@@ -23,8 +23,8 @@ def pool_state(primary_vms=3):
         "limits": {"max_per_account": 5, "max_sessions": 16},
         "total": {"assignments": primary_vms},
         "accounts": [
-            {"name": "xujj0406", "primary": True, "assignments": primary_vms, "balance": 2241.03, "rate": 21.13},
-            {"name": "katiiii2027", "assignments": 0, "balance": 2500.0, "rate": 0},
+            {"name": "primary_demo", "primary": True, "assignments": primary_vms, "balance": 2241.03, "rate": 21.13},
+            {"name": "backup_demo", "assignments": 0, "balance": 2500.0, "rate": 0},
         ],
     }
 
@@ -49,12 +49,12 @@ def jobs_by_name(tmp_path):
 def test_rank_accounts_primary_first_and_balanced():
     rank = hub["rank_accounts"]
     pool = pool_state()
-    assert rank(pool) == ["xujj0406", "katiiii2027"]
-    assert rank(pool, strategy="balanced") == ["katiiii2027", "xujj0406"]
-    for count in ({"xujj0406": 5}, {"xujj0406": 6}):
-        assert rank(pool, hub_running_counts=count) == ["katiiii2027"]
+    assert rank(pool) == ["primary_demo", "backup_demo"]
+    assert rank(pool, strategy="balanced") == ["backup_demo", "primary_demo"]
+    for count in ({"primary_demo": 5}, {"primary_demo": 6}):
+        assert rank(pool, hub_running_counts=count) == ["backup_demo"]
     pool["accounts"][0]["assignments"] = 5
-    assert rank(pool) == ["katiiii2027"]
+    assert rank(pool) == ["backup_demo"]
     pool["accounts"][1:] = [
         {"name": "b1", "assignments": 2, "balance": 2500},
         {"name": "b2", "assignments": 0, "balance": 1800},
@@ -92,7 +92,7 @@ def test_head_of_line_nonblocking_snipe_and_primary_to_backup_overflow(tmp_path,
         account = args[args.index("--account") + 1]
         gpu = args[args.index("--gpu") + 1]
         calls.append((session.split("_")[1], account, gpu))
-        succeeds = (account, gpu) in {("katiiii2027", "A100"), ("xujj0406", "L4")}
+        succeeds = (account, gpu) in {("backup_demo", "A100"), ("primary_demo", "L4")}
         return subprocess.CompletedProcess(args, 0 if succeeds else 69, stdout="", stderr="")
 
     monkeypatch.setitem(hub, "_pool_command", allocate)
@@ -104,15 +104,15 @@ def test_head_of_line_nonblocking_snipe_and_primary_to_backup_overflow(tmp_path,
     assert hub["main"](["tick", "--hub-dir", str(tmp_path / "hub"), "--no-spawn", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["active"] == 6
     jobs = jobs_by_name(tmp_path)
-    assert (jobs["A"]["status"], jobs["A"]["account"], jobs["A"]["allocated_gpu"]) == ("running", "katiiii2027", "A100")
+    assert (jobs["A"]["status"], jobs["A"]["account"], jobs["A"]["allocated_gpu"]) == ("running", "backup_demo", "A100")
     assert jobs["B"]["status"] == "queued" and jobs["B"]["attempts"] == 1
-    assert (jobs["C"]["status"], jobs["C"]["account"], jobs["C"]["allocated_gpu"]) == ("running", "xujj0406", "L4")
+    assert (jobs["C"]["status"], jobs["C"]["account"], jobs["C"]["allocated_gpu"]) == ("running", "primary_demo", "L4")
     assert jobs["D"]["status"] == "queued"
     assert calls == [
-        ("A", "xujj0406", "H100"), ("A", "katiiii2027", "H100"),
-        ("A", "xujj0406", "A100"), ("A", "katiiii2027", "A100"),
-        ("B", "xujj0406", "H100"), ("B", "katiiii2027", "H100"),
-        ("C", "xujj0406", "L4"), ("D", pool_state()["accounts"][1]["name"], "L4"),
+        ("A", "primary_demo", "H100"), ("A", "backup_demo", "H100"),
+        ("A", "primary_demo", "A100"), ("A", "backup_demo", "A100"),
+        ("B", "primary_demo", "H100"), ("B", "backup_demo", "H100"),
+        ("C", "primary_demo", "L4"), ("D", pool_state()["accounts"][1]["name"], "L4"),
     ]
 
 
@@ -126,12 +126,12 @@ def test_obsidian_board_and_command_center_banner(tmp_path, monkeypatch):
     assert submit(tmp_path, "pending") == 0
     assert submit(tmp_path, "active") == 0
     with hub["_db"](tmp_path / "hub") as db:
-        db.execute("UPDATE jobs SET status='running', account='xujj0406', allocated_gpu='T4' WHERE name='active'")
+        db.execute("UPDATE jobs SET status='running', account='primary_demo', allocated_gpu='T4' WHERE name='active'")
     assert hub["main"](["--hub-dir", str(tmp_path / "hub"), "status", "--vault", str(vault)]) == 0
     board = (vault / hub["BOARD"]).read_text(encoding="utf-8")
     assert len(board.splitlines()) < 45
-    assert "| xujj0406 | ★主号 | 5/5 | 2241.03 CU | 21.13/hr | 106.1h |" in board
-    assert "| katiiii2027 | 备号 | 0/5 | 2500.00 CU | 0.00/hr | ∞ |" in board
+    assert "| primary_demo | ★主号 | 5/5 | 2241.03 CU | 21.13/hr | 106.1h |" in board
+    assert "| backup_demo | 备号 | 0/5 | 2500.00 CU | 0.00/hr | ∞ |" in board
     assert "active · running · T4" in board and "pending · queued · L4,T4" in board
 
     project = tmp_path / "project"
@@ -151,7 +151,7 @@ def test_obsidian_board_and_command_center_banner(tmp_path, monkeypatch):
     assert "00-Colab任务调度台" not in daily
 
 
-def test_sniping_job_steers_back_to_primary_when_xujj0406_frees_slot(tmp_path, monkeypatch):
+def test_sniping_job_steers_back_to_primary_when_primary_demo_frees_slot(tmp_path, monkeypatch):
     hub_dir = tmp_path / "hub"
     primary_vms = 5
     refreshes, candidates = [], []
@@ -177,9 +177,9 @@ def test_sniping_job_steers_back_to_primary_when_xujj0406_frees_slot(tmp_path, m
     candidates.clear()
     hub["dispatch_tick"](hub_dir, spawn_workers=False, force_refresh=True)
     assert refreshes == [False, True]
-    assert candidates == ["xujj0406"]
+    assert candidates == ["primary_demo"]
     job = jobs_by_name(tmp_path)["snipe_job"]
-    assert (job["status"], job["account"], job["allocated_gpu"]) == ("running", "xujj0406", "A100")
+    assert (job["status"], job["account"], job["allocated_gpu"]) == ("running", "primary_demo", "A100")
 
 
 def test_warm_a100_lease_reuse_keepalive_and_2h_idle_release(tmp_path, monkeypatch):
@@ -398,7 +398,7 @@ def test_503_cooldown_bypasses_broken_l4_tier_and_exposes_state(tmp_path, monkey
     assert jobs["j1"]["status"] == "running" and jobs["j1"]["allocated_gpu"] == "T4"
     assert jobs["j2"]["status"] == "running" and jobs["j2"]["allocated_gpu"] == "T4"
     # L4 failed 503 once per account on j1, then j2 skipped L4 completely without hitting it again!
-    assert calls.count(("xujj0406", "L4")) == 1 and calls.count(("katiiii2027", "L4")) == 1
+    assert calls.count(("primary_demo", "L4")) == 1 and calls.count(("backup_demo", "L4")) == 1
     assert len(state["cooldowns"]) == 2
     saved = json.loads((vault / "知识库/_数据/colab_hub_state.json").read_text(encoding="utf-8"))
     assert any(c["gpu"] == "L4" and c["reason"] == "503" for c in saved["cooldowns"])
@@ -415,7 +415,7 @@ def test_reconcile_auto_reattaches_live_remote_session_and_attach_cli(tmp_path, 
 
     assert hub["main"]([
         "--hub-dir", str(hub_dir), "attach",
-        "--session", "colab_plan_demo", "--account", "xujj0406", "--gpu", "T4",
+        "--session", "colab_plan_demo", "--account", "primary_demo", "--gpu", "T4",
         "--out-dir", str(out_dir), "--project", "demo_proj", "--name", "demo_plan", "--no-spawn",
     ]) == 0
     with hub["_db"](hub_dir) as db:
@@ -1177,6 +1177,177 @@ def test_command_center_gpu_timestamp_refresh_and_windows_no_popup(tmp_path, mon
         assert center["cleanup_oneoff_task"]("Demo_Once", tmp_path / "bak", runner=fake_schtasks) == "deleted"
         assert len(cc_kw) == 2
         assert all(kw.get("creationflags") == subprocess.CREATE_NO_WINDOW for kw in cc_kw)
+
+
+def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    vault = tmp_path / "vault"
+    (vault / "知识库/_数据").mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out_dir = tmp_path / "out"
+
+    # 1. P0 #1: status is strictly read-only; transient probe timeout keeps reattach_pending=1 for next tick.
+    probe_calls = []
+    spawned = []
+    probe_seq = iter([None, True])
+    monkeypatch.setitem(hub, "fetch_pool_state", lambda *_, **__: pool_state(1))
+    monkeypatch.setitem(hub, "_pid_alive", lambda pid: False)
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": probe_calls.append(s) or next(probe_seq, True))
+    monkeypatch.setitem(hub, "_spawn", lambda hd, v, *a: spawned.append(a) or SimpleNamespace(pid=77777))
+    assert hub["main"]([
+        "--hub-dir", str(hub_dir), "attach",
+        "--session", "sess_reattach", "--account", "primary_demo", "--gpu", "A100",
+        "--out-dir", str(out_dir), "--name", "reattach_job", "--no-spawn",
+    ]) == 0
+    with hub["_db"](hub_dir) as db:
+        db.execute("UPDATE jobs SET runner_pid=NULL, reattach_pending=1, last_note='detached; awaiting reattach' WHERE name='reattach_job'")
+    # Calling status must NOT call probe_session_alive or alter reattach_pending/last_note.
+    hub["_status"](hub_dir, vault=None)
+    assert probe_calls == []
+    # Tick 1: transient probe timeout (None) -> still keeps reattach_pending=1.
+    hub["dispatch_tick"](hub_dir, spawn_workers=True)
+    assert len(probe_calls) == 1 and spawned == []
+    assert jobs_by_name(tmp_path)["reattach_job"]["reattach_pending"] == 1
+    # Tick 2: probe recovers (True) -> spawns --reattach and assigns new PID!
+    hub["dispatch_tick"](hub_dir, spawn_workers=True)
+    assert len(probe_calls) == 2 and any("--reattach" in a for a in spawned)
+    j_re = jobs_by_name(tmp_path)["reattach_job"]
+    assert j_re["runner_pid"] == 77777 and j_re["reattach_pending"] == 0
+
+    # 2. P0 #2: Cancelling co-packed job A on a shared lease must NOT stop VM or touch sibling job B.
+    stopped_sessions = []
+    killed_pgs = []
+    monkeypatch.setitem(hub, "_stop_session", lambda s: stopped_sessions.append(s) or True)
+    monkeypatch.setitem(hub, "_kill_remote_job_pg", lambda s, r: killed_pgs.append((s, r)) or True)
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            "INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, last_heartbeat) VALUES ('shared_a100', 'primary_demo', 'A100', 7200, '2026-12-03', 100.0)"
+        )
+        for jid, nm, rdir in (("job_a", "copack_a", "/content/shared_a100/jobs/job_a"),
+                              ("job_b", "copack_b", "/content/shared_a100/jobs/job_b")):
+            db.execute(
+                """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+                   script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+                   created_at, remote_dir) VALUES (?, ?, 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100',
+                   'primary-first', 'running', 'shared_a100', 'primary_demo', 'A100', 11111, '2026-12-03', ?)""",
+                (jid, nm, str(repo), str(out_dir / nm), rdir),
+            )
+    hub["_cancel"](hub_dir, None, "job_a")
+    assert stopped_sessions == []
+    assert killed_pgs == [("shared_a100", "/content/shared_a100/jobs/job_a")]
+    jmap = jobs_by_name(tmp_path)
+    assert jmap["copack_a"]["status"] == "cancelled"
+    assert jmap["copack_b"]["status"] == "running"
+
+    # 3. P0 #6 + P1 #1: Local job receives --out-dir automatically, and input drift blocks launch.
+    arg_script = repo / "req_out.py"
+    arg_script.write_text(
+        "import argparse\nfrom pathlib import Path\n"
+        "p = argparse.ArgumentParser()\np.add_argument('--out-dir', type=Path, required=True)\n"
+        "a = p.parse_args()\n(a.out_dir / 'ok.txt').write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    assert hub["main"]([
+        "--hub-dir", str(hub_dir), "submit", "--repo-root", str(repo),
+        "--script", "req_out.py", "--out-dir", str(out_dir / "loc_ok"), "--name", "loc_arg",
+        "--gpus", "LOCAL", "--no-smoke", "--no-dispatch", "--no-daemon",
+    ]) == 0
+    loc_id = jobs_by_name(tmp_path)["loc_arg"]["id"]
+    with hub["_db"](hub_dir) as db:
+        db.execute("UPDATE jobs SET status='running', allocated_gpu='LOCAL', account='local' WHERE id=?", (loc_id,))
+    assert hub["_run_job"](hub_dir, None, loc_id) == 0
+    assert (out_dir / "loc_ok" / "ok.txt").read_text(encoding="utf-8") == "ran"
+
+    # Now submit a second job, mutate req_out.py before launch -> input drift check must fail before running!
+    assert hub["main"]([
+        "--hub-dir", str(hub_dir), "submit", "--repo-root", str(repo),
+        "--script", "req_out.py", "--out-dir", str(out_dir / "loc_drift"), "--name", "loc_drift",
+        "--gpus", "LOCAL", "--no-smoke", "--no-dispatch", "--no-daemon",
+    ]) == 0
+    drift_id = jobs_by_name(tmp_path)["loc_drift"]["id"]
+    arg_script.write_text("raise AssertionError('should not execute drifted script')\n", encoding="utf-8")
+    with hub["_db"](hub_dir) as db:
+        db.execute("UPDATE jobs SET status='running', allocated_gpu='LOCAL', account='local' WHERE id=?", (drift_id,))
+    assert hub["_run_job"](hub_dir, None, drift_id) == 2
+    j_drift = jobs_by_name(tmp_path)["loc_drift"]
+    assert j_drift["status"] == "failed" and "input drift detected" in j_drift["last_note"]
+
+    # 4. P1 #6 + live dashboard fixes: truncated totals, missing telemetry -> unknown/None, stale local summary cleared.
+    board_mod = runpy.run_path(str(SCRIPTS / "colab_hub_board.py"))
+    many_jobs = [
+        {"id": f"j{i}", "project": "p", "name": f"q{i}", "status": "queued", "gpus": "LOCAL",
+         "allocated_gpu": None, "account": "", "last_note": ""}
+        for i in range(25)
+    ]
+    board_mod["render_board"](
+        vault,
+        {"pool": pool_state(0), "jobs": many_jobs, "queued": 25, "running": 0,
+         "active": 0, "leases": [], "cooldowns": [], "unmanaged_vms": [], "orphans": []},
+        {},
+        now_fn=lambda: "2026-12-03 13:45:00",
+        probe_local_fn=lambda: None,
+        render_dashboard=False,
+    )
+    saved = json.loads((vault / "知识库/_数据/colab_hub_state.json").read_text(encoding="utf-8"))
+    assert saved["queued_total"] == 25 and saved["jobs_total"] == 25 and saved["jobs_truncated"] is True
+    assert len(saved["jobs"]) == 20
+    assert saved["local_gpu"]["status"] == "unknown" and saved["local_gpu"]["temp_c"] is None
+
+    # Stale local_gpu_status.json "实时监测 ..." summary is stripped when fresh busy metrics arrive; HTML reflects busy lock & activeComputeN.
+    (vault / "知识库/_数据/local_gpu_status.json").write_text(json.dumps({
+        "name": "RTX 5090", "status": "busy", "summary": "实时监测 util=84% mem=19511MiB",
+        "gpu": "NVIDIA GeForce RTX 5090, 84 %, 19511 MiB, 32607 MiB", "updated": "2026-12-02 21:57:11",
+    }, ensure_ascii=False), encoding="utf-8")
+    (vault / "知识库/_数据/colab_hub_state.json").write_text(json.dumps({
+        "updated": "2026-12-03 13:46:00", "total_cu": 4000.0, "active_vms": 3, "queued": 1,
+        "running_total": 1, "queued_total": 1, "jobs_total": 12, "jobs_truncated": False, "cap": 5,
+        "local_gpu": {"name": "NVIDIA GeForce RTX 5090", "status": "busy", "util_pct": 54.0,
+                      "mem_used_mib": 25100.0, "mem_total_mib": 32607.0, "temp_c": 54.0,
+                      "active_job": "", "queued": 0, "telemetry_ok": True},
+        "accounts": [], "leases": [], "unmanaged_vms": [{"session": "ext1", "account": "a", "gpu": "L4"}], "jobs": [],
+    }, ensure_ascii=False), encoding="utf-8")
+    snap = center["_collect_dashboard"](vault, today=center["date"](2026, 12, 3))["html_snapshot"]
+    assert snap["gpu"]["summary"] == "" and snap["gpu"]["gpu"] == ""
+    assert snap["gpu"]["metrics_updated"] == "2026-12-03 13:46:00"
+    assert snap["gpu"]["last_run_updated"] == "2026-12-02 21:57:11"
+    html_out = center["render_html"](vault, today=center["date"](2026, 12, 3))
+    assert "外部占用 · 暂不可提交" in html_out and "activeComputeN" in html_out
+
+
+def test_v752_colab_runner_preserves_remote_when_download_and_salvage_fail(tmp_path):
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+
+    raw = (SCRIPTS / "colab_runner.sh").read_bytes()
+    assert b"\r\n" not in raw
+    bash = _bash_command()
+    if not bash:
+        assert b"AWAITING_RECOVERY=1" in raw and b"exit 76" in raw
+        return
+    shim = _mock_pool(tmp_path)
+    pool_py = shim.with_name("pool.py")
+    # Force all archive downloads (runs_out, salvage, snapshot) to fail!
+    pool_py.write_text(
+        pool_py.read_text(encoding="utf-8").replace(
+            'elif action == "download":',
+            'elif action == "download":\n    log("download_fail:" + Path(extra[0]).name)\n    sys.stderr.write("transient download error\\n")\n    sys.exit(1)\nelif False:',
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    _write(tmp_path / "ok_job.py", """
+        import argparse
+        from pathlib import Path
+        p = argparse.ArgumentParser()
+        p.add_argument('--out-dir', type=Path, required=True)
+        a = p.parse_args()
+        (a.out_dir / 'final.json').write_text('{"score": 1}', encoding='utf-8')
+    """)
+    res = _run_colab(bash, tmp_path, shim, "ok_job.py", "--session", "keep_art", "--no-smoke")
+    assert res.returncode == 76, res.stdout + res.stderr
+    events = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
+    assert "stop" not in events
+    assert (tmp_path / "remote_content/keep_art_runs_out.tar.gz").is_file()
 
 
 

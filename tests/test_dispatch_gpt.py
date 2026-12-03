@@ -323,6 +323,8 @@ def test_session_begin_retry_after_rejection_then_accept_cleans_up(workspace, tm
     assert not (sdir / "multi-1").exists()
     rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert rows[-1]["verdict"] == "ACCEPTED" and rows[-1]["task_id"] == "multi-1"
+    ev_path = Path(rows[-1]["evidence"])
+    assert ev_path.is_file() and "multi-1" in ev_path.read_text(encoding="utf-8")
 
 
 def test_session_abort_and_protected_tamper(workspace, tmp_path, capsys):

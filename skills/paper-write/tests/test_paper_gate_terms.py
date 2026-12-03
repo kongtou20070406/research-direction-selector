@@ -396,3 +396,111 @@ def test_flat_bilingual_milestone_auto_bindings_and_dict_schema_freeze(tmp_path)
     spec.loader.exec_module(vmf)
     errs, _ = vmf.verify_manuscript(paper, bindings_json, require_headline_bindings=True)
     assert any("Banned coined jargon" in e and "MagicFlux" in e for e in errs)
+
+
+def test_v752_missing_table_source_tbd_draft_honest_null_and_deferred_deliver(tmp_path, monkeypatch):
+    import importlib.util
+    import subprocess
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    spec = importlib.util.spec_from_file_location("vmf_v752", scripts_dir / "verify_manuscript_formal.py")
+    vmf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmf)
+
+    # 1. P0 #4: Missing RESULTS.json or tampered table binding cell MUST fail and NEVER cover Abstract numbers.
+    paper = tmp_path / "p_table"
+    runs_sub = tmp_path / "runs" / "exp42"
+    runs_sub.mkdir(parents=True)
+    res_json = runs_sub / "RESULTS.json"
+    res_json.write_text(json.dumps({"evaluations": {"Ours": {"acc": 0.85}}}), encoding="utf-8")
+    for lang, abs_t, exp_t in (
+        ("en", "\\section{Abstract}\nOur method achieves 0.85 accuracy.\n", "\\section{Experiments}\nResult is 0.85.\n"),
+        ("zh", "\\section{摘要}\n本文方法达到0.85准确率。\n", "\\section{实验}\n结果为0.85。\n"),
+    ):
+        d = paper / f"sections_{lang}"
+        d.mkdir(parents=True)
+        (d / "00_abstract.tex").write_text(abs_t, encoding="utf-8")
+        (d / "05_experiments.tex").write_text(exp_t, encoding="utf-8")
+    bindings_json = paper / "ledger_bindings.json"
+    vmf.render_results_latex(res_json, paper / "auto_table.tex", digits=2, bindings_out=bindings_json)
+    saved_b = json.loads(bindings_json.read_text(encoding="utf-8"))
+    assert "source_path" in saved_b["auto_table"] and "runs/exp42/RESULTS.json" in saved_b["auto_table"]["source_path"]
+    errs_ok, stats_ok = vmf.verify_manuscript(paper, bindings_json, require_headline_bindings=True)
+    assert errs_ok == [] and stats_ok["bindings"] == 1
+
+    # Tampering cell value in ledger_bindings.json while keeping real RESULTS.json + SHA must fail!
+    tampered = json.loads(bindings_json.read_text(encoding="utf-8"))
+    tampered["auto_table"]["rows"]["Ours"]["acc"] = "0.99"
+    bindings_json.write_text(json.dumps(tampered), encoding="utf-8")
+    errs_tamper, _ = vmf.verify_manuscript(paper, bindings_json, require_headline_bindings=True)
+    assert any("!= source" in e for e in errs_tamper)
+
+    # Restoring cell then deleting RESULTS.json must fail AND withhold headline coverage!
+    bindings_json.write_text(json.dumps(saved_b), encoding="utf-8")
+    res_json.unlink()
+    errs_miss, stats_miss = vmf.verify_manuscript(paper, bindings_json, require_headline_bindings=True)
+    assert any("missing source results JSON" in e for e in errs_miss)
+    assert any("Unbound headline number '0.85'" in e for e in errs_miss)
+    assert stats_miss["bindings"] == 0
+
+    # 2. P1 #2: Draft --milestone allows TBD; --milestone --no-sorry blocks TBD.
+    (paper / "main.tex").write_text(
+        "\\documentclass{article}\\begin{document}\n"
+        "\\input{sections_en/00_abstract}\n\\input{sections_en/05_experiments}\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    (paper / "paper_gate.json").write_text(json.dumps({"main_tex": "main.tex"}), encoding="utf-8")
+    (paper / "sections_en" / "05_experiments.tex").write_text("\\section{Experiments}\nAblation TBD.\n", encoding="utf-8")
+    (paper / "sections_zh" / "05_experiments.tex").write_text("\\section{实验}\n消融待补 TBD。\n", encoding="utf-8")
+    bindings_json.unlink()
+    ms_draft = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(scripts_dir / "paper_gate.py"),
+         str(paper), "--milestone", "--no-compile"],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert ms_draft.returncode == 0, ms_draft.stdout + ms_draft.stderr
+    ms_strict = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(scripts_dir / "paper_gate.py"),
+         str(paper), "--milestone", "--no-compile", "--no-sorry"],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert ms_strict.returncode == 1 and "Stray placeholder" in ms_strict.stdout
+
+    # 3. P1 #3: Honest negative main result in Abstract is advisory only (0 errors even under strict_high_salience).
+    null_abs = tmp_path / "null_abstract.tex"
+    null_abs.write_text(
+        "We evaluate prior scaling claims on five clinical datasets. "
+        "Across all sites, the confidence interval includes zero.\n",
+        encoding="utf-8",
+    )
+    rep_null = gate.Report()
+    gate.check_audit_scars([gate.Src(null_abs, "abstract", null_abs.read_text(encoding="utf-8"))], {}, rep_null, strict_high_salience=True)
+    assert rep_null.errors == []
+    assert any("advisory high-salience" in w for w in rep_null.warnings)
+
+    contra_abs = tmp_path / "contra_abstract.tex"
+    contra_abs.write_text(
+        "We significantly outperform every baseline, while the confidence interval includes zero.\n",
+        encoding="utf-8",
+    )
+    rep_contra = gate.Report()
+    gate.check_audit_scars([gate.Src(contra_abs, "abstract", contra_abs.read_text(encoding="utf-8"))], {}, rep_contra, strict_high_salience=True)
+    assert any("high-salience abstract ending" in e for e in rep_contra.errors)
+
+    # 4. P1 #4: deliver_as PDF must NOT be overwritten when --verify-bib fails after compile.
+    deliv_paper = tmp_path / "deliv_paper"
+    deliv_paper.mkdir()
+    (deliv_paper / "main.tex").write_text("\\section{Intro}\nClean text.\n", encoding="utf-8")
+    (deliv_paper / "main.pdf").write_bytes(b"NEW_BAD_PDF")
+    delivered = tmp_path / "delivered.pdf"
+    delivered.write_bytes(b"GOOD_OLD_PDF")
+    (deliv_paper / "paper_gate.json").write_text(
+        json.dumps({"main_tex": "main.tex", "deliver_as": str(delivered)}), encoding="utf-8"
+    )
+    monkeypatch.setattr(gate, "compile_paper", lambda paper, cfg, rep: True)
+    monkeypatch.setattr(gate, "check_layout", lambda *a, **kw: None)
+    monkeypatch.setattr(gate, "check_bibliography", lambda paper, cfg, srcs, rep: rep.errors.append("bib mismatch"))
+    monkeypatch.setattr(sys, "argv", ["paper_gate", str(deliv_paper), "--compile", "--verify-bib"])
+    rc_deliv = gate.main()
+    assert rc_deliv == 1
+    assert delivered.read_bytes() == b"GOOD_OLD_PDF"

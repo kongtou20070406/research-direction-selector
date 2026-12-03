@@ -284,3 +284,29 @@ def test_program_board_html_nightly_vault_and_watchexec(tmp_path, monkeypatch):
     monkeypatch.setattr(pgw.shutil, "which", lambda name: "/usr/bin/watchexec" if name == "watchexec" else None)
     cmd = pgw.watchexec_command([proj], quiet=15, fix=True, vault=vault)
     assert cmd is not None and cmd[0] == "/usr/bin/watchexec" and "--debounce" in cmd and "--once" in cmd
+
+    # P2 #2: nightly_vault passes --no-render-dashboard to colab_hub status so dashboard renders only once.
+    sub_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        nv.subprocess, "run",
+        lambda c, **kw: sub_cmds.append(list(c)) or nv.subprocess.CompletedProcess(c, 0, stdout="", stderr=""),
+    )
+    nv.run_nightly(vault, today="2026-12-02", skip_colab=False, html_only=True)
+    assert any("colab_hub.py" in str(a) for c in sub_cmds for a in c)
+    assert any("--no-render-dashboard" in c for c in sub_cmds)
+
+    # P2 #3: watchexec --once shares incremental _affected_configs via WATCHEXEC_WRITTEN_PATH.
+    pa = tmp_path / "paper_a"
+    pb_dir = tmp_path / "paper_b"
+    for p in (pa, pb_dir):
+        (p / "sections_en").mkdir(parents=True)
+        (p / "sections_zh").mkdir(parents=True)
+        (p / "paper_gate.json").write_text('{"main_tex":"main_en.tex"}', encoding="utf-8")
+        (p / "paper_gate_zh.json").write_text('{"main_tex":"main_zh.tex"}', encoding="utf-8")
+    en_file = pa / "sections_en" / "01_intro.tex"
+    en_file.write_text("hi\n", encoding="utf-8")
+    monkeypatch.setenv("WATCHEXEC_WRITTEN_PATH", str(en_file))
+    changed = pgw._changed_paths_from_env()
+    plan = pgw._plan_once_runs([pa, pb_dir], changed)
+    assert len(plan) == 1 and plan[0][0] == pa
+    assert [c.name for c in (plan[0][1] or [])] == ["paper_gate.json"]
