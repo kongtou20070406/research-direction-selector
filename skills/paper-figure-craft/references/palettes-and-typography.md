@@ -16,9 +16,9 @@
 
 ## 2. Print Dimensions & Typography
 
-- Full two-column width: `5.5 in` (single-row mechanism `5.5 × 1.7 in`; 3-panel plot `10.5 × 3.1 in` scaled neatly).
-- **LaTeX/Ti*k*Z**: `\usepackage[default,scale=0.88]{sourcesanspro}` + `\usepackage{newtxmath}`.
-- **Matplotlib**: `Arial / Helvetica`, `7–8 pt`, `mathtext.fontset = "stix"`, `axes.linewidth = 0.55`, pure `#000000` ink.
+- Full two-column width: `5.5–7.0 in` (match venue `\textwidth`); lock height class upfront: **`Compact Strip <= 2.6 in`** (single-row mid-paper figure) vs. **`Full Anchor 3.2–4.2 in`** (opening teaser, `<= 5` primary units).
+- **LaTeX/Ti*k*Z (mandatory for Type I architecture/mechanism diagrams; never Matplotlib `FancyBboxPatch`)**: `\usepackage[default,scale=0.88]{sourcesanspro}` (or venue-matched crisp sans/modern serif) + `\usepackage{newtxmath}` with `#000000` ink—never fall back to unstyled default Computer Modern gray labels or cliché LLM `"brick-red + slate/teal rounded card"` templates.
+- **Matplotlib (Type II/III math & data plots; never default `DejaVu Sans`)**: `Arial / Helvetica`, `7–8 pt`, `mathtext.fontset = "stix"`, `axes.linewidth = 0.55`, pure `#000000` ink. For Type II mathematical/continuous-field geometry, `STIXGeneral` serif + `mathtext.fontset = "stix"` / `"cm"` paired with low-saturation continuous colormaps (`S_95 <= 0.25`, flat-ended colorbars flush with the axes box) is explicitly supported.
 
 ## 3. Alignment and Consistency Checks
 
