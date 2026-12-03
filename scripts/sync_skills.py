@@ -190,6 +190,7 @@ def backup_drifted_copies(repo: Path = REPO, targets: Path = TARGETS, backup_roo
 
 HOOK = """#!/bin/sh
 # Installed by scripts/sync_skills.py hook. Blocks a push when the repo checks fail.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
 "$PY" -B scripts/check_routes.py --repo-only && "$PY" -B -m pytest -q -p no:cacheprovider tests skills/paper-write/tests
@@ -226,7 +227,15 @@ exit 0
 
 
 def install_hook(repo: Path = REPO) -> int:
-    hooks = repo / ".git" / "hooks"
+    common = git("rev-parse", "--git-common-dir", repo=repo)
+    if common:
+        gdir = Path(common)
+        if not gdir.is_absolute():
+            gdir = (repo / gdir).resolve()
+        hooks = gdir / "hooks"
+    else:
+        hooks = repo / ".git" / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
     py = Path(sys.executable).as_posix()
     for name, body in (
         ("pre-push", HOOK.format(python=py)),
