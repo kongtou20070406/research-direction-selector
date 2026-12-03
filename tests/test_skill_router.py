@@ -292,6 +292,9 @@ def test_plain_style_note_default_and_profile_override(tmp_path, monkeypatch):
     # Pure paper-write / latex-typeset turns omit plain_style_note to avoid chat-to-manuscript bleed
     assert sr.PLAIN_STYLE_NOTE not in sr.message(sr.route("改一下摘要", TRIG))
     assert sr.PLAIN_STYLE_NOTE not in sr.message(sr.route("帮我修一下双栏公式溢出和三线表排版", TRIG))
+    polish_abs = sr.route("打磨这篇论文的摘要", TRIG)
+    assert [m["skill"] for m in polish_abs] == ["paper-write"]
+    assert sr.PLAIN_STYLE_NOTE not in sr.message(polish_abs)
 
     prof_custom = tmp_path / "profile_custom.json"
     prof_custom.write_text(json.dumps({"plain_style_note": "Custom plain style line."}, ensure_ascii=False), encoding="utf-8")

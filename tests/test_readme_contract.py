@@ -30,6 +30,8 @@ FORBIDDEN_TOKEN_SHA24 = frozenset({
     "da13bd91a4314809f2924184",
     "f7ed2c8e26d5ce466035aba9",
     "d0f269d79d4bb4d62e2e29e8",
+    "03c793376e3d7ffbdd79f95d",
+    "5e42bb783cf205d12e69d730",
 })
 
 
@@ -84,7 +86,7 @@ def test_tracked_files_free_of_personal_leaks():
             continue
         assert not LOCAL_PATH_RE.search(text), f"{rel} leaks a local filesystem path"
         low = text.lower()
-        for tok in set(TOKEN_RE.findall(low)):
+        for tok in set(TOKEN_RE.findall(low)) | set(re.findall(r"[a-z0-9]+", low)):
             assert _sha24(tok) not in FORBIDDEN_TOKEN_SHA24, f"{rel} contains private token {tok!r}"
         for run in CJK_RUN_RE.findall(text):
             for i in range(len(run) - 1):

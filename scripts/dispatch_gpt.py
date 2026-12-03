@@ -395,10 +395,30 @@ def session_accept(args: argparse.Namespace) -> int:
     skill_names = list(meta.get("skills") or [])
     baseline = Path(meta["baseline"])
     prose_snap = Path(meta["prose_snap"]) if meta.get("prose_snap") else None
-    evidence = (
+    ledger = str(args.ledger.resolve()) if args.ledger else meta.get("ledger", "")
+    explicit_ev = (
         Path(args.evidence).resolve() if getattr(args, "evidence", None)
-        else (Path(meta["out_report"]) if meta.get("out_report") else (sdir / "evidence.md"))
+        else (Path(meta["out_report"]).resolve() if meta.get("out_report") else None)
     )
+    if explicit_ev is not None:
+        evidence = explicit_ev
+    else:
+        durable_dir = (Path(ledger).parent / "delegate_evidence") if ledger else (root / "_accepted")
+        durable_dir.mkdir(parents=True, exist_ok=True)
+        evidence = (durable_dir / f"{meta['task_id']}.md").resolve()
+        session_ev = sdir / "evidence.md"
+        if session_ev.is_file():
+            shutil.copy2(session_ev, evidence)
+        elif not evidence.is_file():
+            evidence.write_text(
+                f"# Delegate Session Evidence: {meta['task_id']}\n\n"
+                f"- Model: `{meta['model']}`\n"
+                f"- Repo: `{repo}`\n"
+                f"- Allow: `{', '.join(allow)}`\n"
+                f"- Accepted at: `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`\n"
+                f"- Verification: deterministic host acceptance (`accept_worker_deliverable.py`)\n",
+                encoding="utf-8",
+            )
     options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
     skill_gate_ok = True
     prev_tex = [Path(p) for p in meta.get("tex_files") or []]
@@ -424,7 +444,6 @@ def session_accept(args: argparse.Namespace) -> int:
     ]
     if meta.get("skip_pytest") or args.skip_pytest:
         acceptance += ["--skip-pytest"]
-    ledger = str(args.ledger.resolve()) if args.ledger else meta.get("ledger", "")
     if ledger and skill_gate_ok and verify_cmd_ok:
         acceptance += ["--ledger", ledger]
     claim = (getattr(args, "worker_claim", None) or "").strip()

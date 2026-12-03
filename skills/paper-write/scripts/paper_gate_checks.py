@@ -122,15 +122,28 @@ _EN_SELF_ADV = (
     r"(?:\s+(?:still|currently|slightly|marginally|often|sometimes|can|may|does|do|"
     r"is|are|remains?|nonetheless|nevertheless|yet|also))*"
 )
-_HIGH_SALIENCE_CAVEAT_RE = re.compile(
-    r"\b(?:(?:CI|confidence\s+interval)\s+(?:crosses|includes|spans)\s+zero|"
-    r"closes\s+most\s+of\s+the\b[^.!?]{0,60}\bgap|"
-    r"plateaus?\s+near|not\s+an?\s+end-to-end|only\s+marginally)\b|"
+_HIGH_SALIENCE_SELF_SABOTAGE_RE = re.compile(
+    r"\b(?:closes\s+most\s+of\s+the\b[^.!?]{0,60}\bgap|"
+    r"(?:rival|baseline|competitor)\w*\s+(?:is|are|remains?)\s+(?:faster|better|stronger|more\s+accurate))\b|"
     + _EN_SELF_SUBJ + _EN_SELF_ADV
     + r"\s+(?:outperformed\s+by|falls?\s+short|lags?\s+behind|still\s+trails?|underperforms?|slower\s+than)\b|"
-    r"置信区间(?:跨零|包含零)|未达统计显著|并非端到端|不是端到端|仅微弱|"
     r"(?:本文(?:方法|模型|框架|方案)?|本方法|本模型|我们(?:的方法|的模型)?)"
     r"[^，。！？；\n]{0,12}(?:仍|依然|尚|略|明显)?(?:落后于|弱于|慢于|逊于)",
+    re.I,
+)
+_HIGH_SALIENCE_ADVISORY_RE = re.compile(
+    r"\b(?:(?:CI|confidence\s+interval)\s+(?:crosses|includes|spans)\s+zero|"
+    r"plateaus?\s+near|not\s+an?\s+end-to-end|only\s+marginally)\b|"
+    r"置信区间(?:跨零|包含零)|未达统计显著|并非端到端|不是端到端|仅微弱",
+    re.I,
+)
+_SIGNIFICANT_WIN_RE = re.compile(
+    r"\b(?:significant(?:ly)?|clearly|consistently|reliably)\s+(?:outperforms?|improves?|beats?|exceeds?|gains?)\b|"
+    r"(?:显著|明显)(?:优于|提升|超过|领先)",
+    re.I,
+)
+_HIGH_SALIENCE_CAVEAT_RE = re.compile(
+    _HIGH_SALIENCE_SELF_SABOTAGE_RE.pattern + "|" + _HIGH_SALIENCE_ADVISORY_RE.pattern,
     re.I,
 )
 _NEG_CHECKLIST_RE = re.compile(
@@ -313,15 +326,29 @@ def check_audit_scars(srcs, cfg, rep, *, strict_high_salience: bool = False):
                 checked.append(("conclusion opening", concl_sents[:2]))
         for slot_label, segs in checked:
             for off, seg in segs:
-                hm = _HIGH_SALIENCE_CAVEAT_RE.search(seg)
-                if hm and not any(p.search(seg) for p in allowed):
+                if any(p.search(seg) for p in allowed):
+                    continue
+                hard_m = _HIGH_SALIENCE_SELF_SABOTAGE_RE.search(seg)
+                adv_m = _HIGH_SALIENCE_ADVISORY_RE.search(seg)
+                if not hard_m and not adv_m:
+                    continue
+                is_contradiction = bool(adv_m and _SIGNIFICANT_WIN_RE.search(seg))
+                hit = (hard_m or adv_m).group(0)
+                if hard_m or is_contradiction:
                     msg = (
                         f"audit-scar  {s.path.name}:{line_of(s.text, off)}: high-salience {slot_label} "
-                        f"anchors on caveat/rival stat ('{hm.group(0)}'); move trade-off to Experiments/Limitations "
+                        f"anchors on caveat/rival stat ('{hit}'); move trade-off to Experiments/Limitations "
                         "and anchor on core contribution — see references/revision-and-descarring.md"
                     )
                     (rep.errors if strict_high_salience else rep.warnings).append(msg)
-                    break
+                else:
+                    # Pure statistical/scope boundary (e.g. an honest null main result) stays advisory so
+                    # legitimate negative-result papers are never blocked from freezing.
+                    rep.warnings.append(
+                        f"audit-scar  {s.path.name}:{line_of(s.text, off)}: advisory high-salience {slot_label} "
+                        f"caveat ('{hit}'); if this is not your primary null result, move to Experiments/Limitations"
+                    )
+                break
 
 
 _SECTION_START_RE = re.compile(r"\\section\*?(?:\s*\[[^\]]*\])?\s*\{")

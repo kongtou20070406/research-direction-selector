@@ -119,7 +119,7 @@ STAGE="$TMP_WORK/stage"
 TAR_PATH="$TMP_WORK/bundle.tar.gz"
 PACK_SPEC="${PACK_SPEC:-$SCRIPT_REL}"
 REMOTE="${REMOTE_DIR:-/content/$SESSION}"
-SESSION_ALLOCATED=0 SESSION_STOPPED=0 RESULTS_FETCHED=0 SALVAGE_DONE=0 DETACHED_BY_SIGNAL=0 DETACHED_POLL_LOSS=0
+SESSION_ALLOCATED=0 SESSION_STOPPED=0 RESULTS_FETCHED=0 SALVAGE_DONE=0 DETACHED_BY_SIGNAL=0 DETACHED_POLL_LOSS=0 AWAITING_RECOVERY=0 WORKER_LAUNCHED=0
 
 run_session_cmd() {
   local action=$1 rc retries=3
@@ -232,8 +232,20 @@ cleanup() {
     rm -rf -- "$TMP_WORK"
     exit "$rc"
   fi
+  if [[ "$AWAITING_RECOVERY" == 1 ]]; then
+    printf '[colab_runner] Preserving remote artifacts on %s (%s) for recovery retry (rc=%d)\n' "$SESSION" "$REMOTE" "$rc" >&2
+    rm -rf -- "$TMP_WORK"
+    exit "$rc"
+  fi
   if [[ "$SESSION_ALLOCATED" == 1 && "$RESULTS_FETCHED" == 0 ]]; then
-    salvage_before_stop || printf '[colab_runner] Artifact recovery failed for %s\n' "$SESSION" >&2
+    if ! salvage_before_stop; then
+      printf '[colab_runner] Artifact recovery failed for %s\n' "$SESSION" >&2
+      if [[ "$WORKER_LAUNCHED" == 1 ]]; then
+        printf '[colab_runner] Keeping remote workdir/session %s intact so artifacts can be recovered via --reattach\n' "$SESSION" >&2
+        rm -rf -- "$TMP_WORK"
+        exit 76
+      fi
+    fi
   fi
   if [[ "$SESSION_ALLOCATED" == 1 && "$SESSION_STOPPED" == 0 ]]; then
     if [[ "$KEEP_SESSION" == 1 ]]; then
@@ -634,10 +646,12 @@ PY
 fi
 run_session_with_timeout 180 upload "$TAR_PATH" "${REMOTE}_bundle.tar.gz"
 run_session_with_timeout 120 exec --timeout 90 -f "$TMP_WORK/start.py"
+WORKER_LAUNCHED=1
 else
   if [[ "$USE_POOL" == 1 ]]; then command -v "$COLAB_POOL" >/dev/null || fail "colab-pool not found"
   else command -v "$COLAB" >/dev/null || fail "colab not found"; fi
   SESSION_ALLOCATED=1
+  WORKER_LAUNCHED=1
   printf '[colab_runner] Reattaching to %s (%s)\n' "$SESSION" "$REMOTE"
 fi
 
@@ -695,6 +709,15 @@ while true; do
   sleep "$delay"
 done
 
-run_session_with_timeout 180 download "${REMOTE}_runs_out.tar.gz" "$TMP_WORK/runs_out.tar.gz"
-tar -xzf "$TMP_WORK/runs_out.tar.gz" -C "$OUT_ABS"
-RESULTS_FETCHED=1
+if run_session_with_timeout 180 download "${REMOTE}_runs_out.tar.gz" "$TMP_WORK/runs_out.tar.gz" &&
+   [[ -s "$TMP_WORK/runs_out.tar.gz" ]] &&
+   tar -xzf "$TMP_WORK/runs_out.tar.gz" -C "$OUT_ABS"; then
+  RESULTS_FETCHED=1
+else
+  printf '[colab_runner] Final archive download or extract failed for %s; attempting salvage\n' "$SESSION" >&2
+  if salvage_before_stop; then
+    exit 1
+  fi
+  AWAITING_RECOVERY=1
+  exit 76
+fi

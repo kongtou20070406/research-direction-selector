@@ -172,6 +172,13 @@ if (lg.job && !jobs.some(j => j._local && j._cat === "running")) {
 }
 const runningN = jobs.filter(j => j._cat === "running").length;
 const queuedN = jobs.filter(j => j._cat === "queued").length;
+const runningTotal = C.running_total != null ? (num(C.running_total) || 0) : runningN;
+const queuedTotal = C.queued_total != null ? (num(C.queued_total) || 0) : queuedN;
+const jobsTotal = C.jobs_total != null ? (num(C.jobs_total) || jobs.length) : jobs.length;
+const jobsTruncated = Boolean(C.jobs_truncated) || jobsTotal > jobs.length;
+const unmanagedN = (C.unmanaged_vms || []).length;
+const localExternalBusy = (!lg.job && lg.status.toLowerCase() === "busy") ? 1 : 0;
+const activeComputeN = runningTotal + unmanagedN + localExternalBusy;
 
 /* KPIs */
 const errN = acts.filter(a => a.level === "err").length;
@@ -208,7 +215,7 @@ function switchTab(name) {
 }
 $$(".tab").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 $("#cnt-overview").textContent = String(acts.length);
-$("#cnt-compute").textContent = String(runningN);
+$("#cnt-compute").textContent = String(activeComputeN);
 $("#cnt-map").textContent = String(research.length + tools.length + refs.length);
 
 /* actions */
@@ -304,7 +311,14 @@ if (refs.length) {
 
 /* compute: local GPU */
 $("#gpu-device").textContent = lg.device || "";
-$("#gpu-lock").innerHTML = lg.job ? badge("独占锁 · 已持有", "violet", "本机 GPU 由一个任务独占，避免并发爆显存") : (lg.known ? badge("锁空闲 · 可提交", "ok") : badge("未登记", "mute"));
+const lgStatusLow = lg.status.toLowerCase();
+$("#gpu-lock").innerHTML = lg.job
+  ? badge("独占锁 · 已持有", "violet", "本机 GPU 由一个任务独占，避免并发爆显存")
+  : lgStatusLow === "busy"
+    ? badge("外部占用 · 暂不可提交", "warn", "检测到非 hub 进程正在占用本机显卡，调度准入会自动回避")
+    : lgStatusLow === "unknown"
+      ? badge("遥测缺失 · 状态未知", "mute", "未获取到实时 nvidia-smi 遥测")
+      : (lg.known ? badge("锁空闲 · 可提交", "ok") : badge("未登记", "mute"));
 if (!lg.known) {
   $("#gpu-body").innerHTML = empty("尚无本机 GPU 快照", "本机任务经包装脚本运行后会自动写入状态");
 } else {
@@ -329,7 +343,8 @@ if (!lg.known) {
       <dt>最近任务</dt><dd>${last}</dd>
       ${G.summary ? `<dt>摘要</dt><dd class="muted">${esc(G.summary)}</dd>` : ""}
       ${G.gpu && G.gpu !== lg.device ? `<dt>硬件快照</dt><dd class="mono">${esc(G.gpu)}</dd>` : ""}
-      <dt>更新</dt><dd class="mono muted">${esc(G.updated || C.updated || "—")}</dd>
+      <dt>遥测更新</dt><dd class="mono muted">${esc(G.metrics_updated || C.updated || G.updated || "—")}</dd>
+      ${G.last_run_updated && G.last_run_updated !== (G.metrics_updated || C.updated) ? `<dt>最近托管记录</dt><dd class="mono muted">${esc(G.last_run_updated)}</dd>` : ""}
     </dl>`;
 }
 
@@ -375,7 +390,7 @@ $("#lease-tbody").innerHTML = leases.length ? leases.map(l => `<tr class="row">
 
 /* unified job queue */
 let jSrc = "all", jSt = "all", jQuery = "";
-$("#job-count").textContent = String(jobs.length);
+$("#job-count").textContent = jobsTruncated ? `${jobs.length} / ${jobsTotal}` : String(jobs.length);
 function renderJobs() {
   const list = jobs.filter(j => {
     if (jSrc === "local" && !j._local) return false;
@@ -383,7 +398,8 @@ function renderJobs() {
     if (jSt !== "all" && j._cat !== jSt) return false;
     return matchQ(`${j.id} ${j.project} ${j.name} ${j.gpu} ${j.account} ${j.status} ${j.note || ""}`, jQuery);
   });
-  $("#job-shown").textContent = `显示 ${list.length} / ${jobs.length} · 运行 ${runningN} · 排队 ${queuedN}`;
+  const truncHint = jobsTruncated ? `（窗口截断，全库共 ${jobsTotal} 条）` : "";
+  $("#job-shown").textContent = `显示 ${list.length} / ${jobs.length}${truncHint} · 运行 ${runningTotal} · 排队 ${queuedTotal}`;
   $("#job-tbody").innerHTML = list.length ? list.map(j => `<tr class="row">
     <td class="id">${hl(j.id, jQuery)}</td>
     <td>${j._local ? badge("LOCAL", "violet") : badge("Colab", "info")}</td>

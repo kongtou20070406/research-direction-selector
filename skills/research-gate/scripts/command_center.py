@@ -633,14 +633,26 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
     if isinstance(colab_snap.get("local_gpu"), dict):
         lg = colab_snap["local_gpu"]
         merged_gpu = dict(gpu_info)
-        for k in ("util_pct", "mem_used_mib", "mem_total_mib", "temp_c", "active_job", "queued"):
-            if lg.get(k) is not None:
+        last_run_updated = str(gpu_info.get("updated") or "")
+        metrics_updated = str(colab_snap.get("updated") or "")
+        if last_run_updated:
+            merged_gpu["last_run_updated"] = last_run_updated
+        if metrics_updated:
+            merged_gpu["metrics_updated"] = metrics_updated
+        for k in ("util_pct", "mem_used_mib", "mem_total_mib", "temp_c", "active_job", "queued", "telemetry_ok"):
+            if k in lg:
                 merged_gpu[k] = lg[k]
         if lg.get("name") and not merged_gpu.get("name"):
             merged_gpu["name"] = lg["name"]
         if lg.get("status"):
             merged_gpu["status"] = lg["status"]
-        latest_updated = max(str(merged_gpu.get("updated") or ""), str(colab_snap.get("updated") or ""))
+        # Drop stale local_gpu_status.json live-telemetry strings when newer colab_hub metrics arrived.
+        if metrics_updated and (not last_run_updated or metrics_updated > last_run_updated):
+            if str(merged_gpu.get("summary") or "").startswith("实时监测"):
+                merged_gpu["summary"] = ""
+            if lg.get("telemetry_ok", lg.get("util_pct") is not None) and merged_gpu.get("gpu"):
+                merged_gpu["gpu"] = ""
+        latest_updated = max(last_run_updated, metrics_updated)
         if latest_updated:
             merged_gpu["updated"] = latest_updated
         gpu_info = merged_gpu
