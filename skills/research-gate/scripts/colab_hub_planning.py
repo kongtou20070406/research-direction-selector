@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import math
 import os
@@ -10,6 +10,11 @@ from pathlib import Path
 import re
 import runpy
 import sys
+
+HERE = Path(__file__).resolve().parent
+if str(HERE.parents[2] / "scripts") not in sys.path:
+    sys.path.insert(0, str(HERE.parents[2] / "scripts"))
+import rds_profile  # noqa: E402
 
 STRATEGIES = ("primary-first", "balanced")
 
@@ -65,18 +70,93 @@ def _to_wsl_path(path: Path) -> str:
 def _shell_path(path):
     return _to_wsl_path(path) if os.name == "nt" and not os.environ.get("COLAB_HUB_BASH") else path.as_posix()
 
-def _load_proofline():
-    root = os.environ.get("PROOFLINE_ROOT") or rds_profile.profile_str("proofline_root", "")
-    if root:
-        root = str(Path(root).expanduser())
-        if root not in sys.path:
-            sys.path.insert(0, root)
+def _candidate_proofline_roots(repo_root: Path | None = None) -> tuple[list[Path], bool]:
+    explicit = (
+        os.environ.get("RDS_PROOFLINE_ROOT")
+        or os.environ.get("PROOFLINE_ROOT")
+        or rds_profile.profile_str("proofline_root", "")
+    ).strip()
+    if explicit:
+        if explicit.lower() in {"0", "false", "none", "off"}:
+            return [], True
+        cand = Path(explicit).expanduser()
+        if cand.name == "proofline" and (cand / "__init__.py").is_file():
+            cand = cand.parent
+        return [cand], True
+    roots: list[Path] = []
+    for base in (HERE.parents[2], repo_root):
+        if base is None:
+            continue
+        try:
+            sib = Path(base).expanduser().resolve().parent / "proofline-v3"
+        except OSError:
+            continue
+        if (sib / "proofline" / "__init__.py").is_file() and sib not in roots:
+            roots.append(sib)
+    return roots, False
+
+
+def _load_proofline(repo_root: Path | None = None):
+    roots, is_explicit = _candidate_proofline_roots(repo_root)
+    if is_explicit:
+        if not roots or not (roots[0] / "proofline" / "__init__.py").is_file():
+            print("Using Colab workload estimates: proofline root unavailable", file=sys.stderr)
+            return None
+        root_str = str(roots[0])
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
     try:
+        import torch  # noqa: F401
         import proofline
-    except ImportError as exc:
-        print(f"Using Colab workload estimates: {exc}", file=sys.stderr)
+        return proofline
+    except ImportError as first_exc:
+        if not is_explicit:
+            for cand in roots:
+                cand_str = str(cand)
+                if cand_str not in sys.path:
+                    sys.path.insert(0, cand_str)
+                try:
+                    import torch  # noqa: F401
+                    import proofline
+                    return proofline
+                except ImportError:
+                    continue
+        print(f"Using Colab workload estimates: {first_exc}", file=sys.stderr)
         return None
-    return proofline
+
+
+def _proofline_gpu_for_tier(proofline, gpu_tier: str):
+    tier = (gpu_tier or "A100").strip().upper()
+    presets = proofline.GPU_PRESETS
+    if tier == "LOCAL":
+        return presets.get("rtx5090_measured") or presets["rtx5090"]
+    if tier == "H100":
+        return presets["h100"]
+    if tier == "A100":
+        cap, flops, bw = GPU_LIMITS["A100"]
+        return replace(presets["a100"], name="A100-40G", vram_gb=cap, F=flops, BW=bw)
+    if tier == "G4":
+        if "g4" in presets:
+            return presets["g4"]
+        cap, flops, bw = GPU_LIMITS["G4"]
+        base = presets.get("l40s") or presets["l4"]
+        return replace(base, name="G4", F=flops, F_fp32=flops / 3.0, BW=bw, vram_gb=cap)
+    if tier == "L4":
+        cap, flops, bw = GPU_LIMITS["L4"]
+        return replace(presets["l4"], vram_gb=cap, F=flops, BW=bw)
+    if tier == "T4":
+        cap, flops, bw = GPU_LIMITS["T4"]
+        return replace(presets["t4"], vram_gb=cap, F=flops, BW=bw)
+    return presets.get(tier.lower(), presets["a100"])
+
+
+def _primary_target_tier(args) -> str:
+    raw = str(getattr(args, "gpus", "") or "").strip()
+    if not raw:
+        return "A100"
+    first = raw.split(",", 1)[0].strip().upper()
+    return first if (first in GPU_LIMITS or first == "LOCAL") else "A100"
+
 
 def build_workload_profile(args):
     workload = {key: getattr(args, key) for key in
@@ -94,15 +174,50 @@ def build_workload_profile(args):
     shape = tuple(int(dim) for dim in args.input_shape.split(","))
     if any(dim <= 0 for dim in shape):
         raise ValueError("--input-shape dimensions must be positive")
-    proofline = _load_proofline()
+    repo_root = Path(getattr(args, "repo_root", Path.cwd())).expanduser().resolve()
+    proofline = _load_proofline(repo_root)
     if proofline is not None:
-        path = args.repo_root.expanduser() / model_path
-        constructor = runpy.run_path(str(path)).get(factory)
-        if not callable(constructor):
-            raise ValueError(f"model factory {factory!r} is missing or not callable in {path}")
-        model = constructor()
-        spec = proofline.workload_from_module(model, shape, gpu=proofline.GPU_PRESETS["a100"], dtype=args.dtype)
+        path = (repo_root / model_path).resolve()
+        if not path.is_file():
+            raise ValueError(f"model spec file not found: {path}")
+        added_repo = False
+        repo_str = str(repo_root)
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+            added_repo = True
+        try:
+            constructor = runpy.run_path(str(path)).get(factory)
+            if not callable(constructor):
+                raise ValueError(f"model factory {factory!r} is missing or not callable in {path}")
+            model = constructor()
+        finally:
+            if added_repo and repo_str in sys.path:
+                sys.path.remove(repo_str)
+        target_tier = _primary_target_tier(args)
+        target_gpu = _proofline_gpu_for_tier(proofline, target_tier)
+        dtype = getattr(args, "dtype", "bf16") or "bf16"
+        spec = proofline.workload_from_module(model, shape, gpu=target_gpu, dtype=dtype)
+        rep = proofline.analyze(model, shape, target_gpu, quiet=True, dtype=dtype)
+        solo = proofline.analyze_concurrent_workloads(
+            [spec], gpu=target_gpu, mode="multiprocess", vram_reserve_gib=0.0
+        )
+        roofs = solo["unit_roofs_us"]
+        t_comp_us = max(float(roofs["tensor_core"]), float(roofs["fp32_alu"]), float(roofs["sfu"]))
+        t_bw_us = max(float(roofs["hbm_bandwidth"]), float(roofs["pcie_and_vram_spill"]))
+        t_floor_us = max(float(spec.T_crit_solo_s) * 1e6, float(solo["T_concurrent_floor_us"]), 1e-6)
+        t_step_us = max(float(spec.T_eager_solo_s) * 1e6, t_floor_us, t_comp_us, t_bw_us, 1e-6)
+        t_ser_us = max(0.0, t_step_us - max(t_comp_us, t_bw_us), float(rep.get("T_serial_us", 0.0)))
+        bottleneck = max(
+            (("compute", t_comp_us), ("memory", t_bw_us), ("serial", t_ser_us)),
+            key=lambda kv: kv[1],
+        )[0]
         workload.update(asdict(spec))
+        workload["vram_gb"] = round(max(1e-3, float(spec.peak_vram_bytes) / (1024.0 ** 3)), 4)
+        workload["compute_pct"] = round(min(100.0, max(0.0, 100.0 * t_comp_us / t_step_us)), 2)
+        workload["bw_pct"] = round(min(100.0, max(0.0, 100.0 * t_bw_us / t_step_us)), 2)
+        workload["bottleneck"] = bottleneck
+        workload["t_floor_ms"] = round(t_floor_us / 1000.0, 6)
+        workload["profiled_gpu"] = target_tier
     return workload
 
 def _workload_vram(workload):
@@ -112,25 +227,44 @@ def evaluate_lease_packing(gpu_tier, existing_workloads, candidate_workload, *, 
     capacity, _, _ = GPU_LIMITS[gpu_tier]
     candidate_vram = _workload_vram(candidate_workload)
     if not existing_workloads:
-        return ((True, "reused warm idle lease") if candidate_vram + 2 <= capacity
-                else (False, "insufficient VRAM for warm lease"))
+        if candidate_vram + 2 > capacity:
+            return False, "insufficient VRAM for warm lease"
+        if live_metrics is not None:
+            ok, live_note = _live_packing_headroom(candidate_workload, live_metrics)
+            if not ok:
+                return False, live_note
+        return True, "reused warm idle lease"
     workloads = [*existing_workloads, candidate_workload]
     if gpu_tier not in RETAIN_TIERS or any(w.get("exclusive") for w in workloads):
         return False, "lease cannot be shared with an exclusive job or on this GPU tier"
-    max_slowdown = candidate_workload.get("max_slowdown", 1.20)
+    max_slowdown = min(float(w.get("max_slowdown", 1.20)) for w in workloads)
     proofline = _load_proofline() if all(PROOFLINE_FIELDS <= w.keys() for w in workloads) else None
     if proofline is not None:
+        target_gpu = _proofline_gpu_for_tier(proofline, gpu_tier)
         specs = [proofline.ConcurrentWorkloadSpec(**{k: v for k, v in w.items()
                  if k in proofline.ConcurrentWorkloadSpec.__dataclass_fields__}) for w in workloads]
         report = proofline.analyze_concurrent_workloads(
-            specs, gpu=proofline.GPU_PRESETS[gpu_tier.lower()], mode="multiprocess", vram_reserve_gib=4.0)
+            specs, gpu=target_gpu, mode="multiprocess", vram_reserve_gib=4.0)
         if report["vram_spill_cliff_triggered"]:
             return False, "proofline predicts VRAM spill"
         roofs = report["unit_roofs_us"]
         shared_gpu_us = max(roofs["tensor_core"], roofs["fp32_alu"], roofs["sfu"],
                             roofs["hbm_bandwidth"], roofs["pcie_and_vram_spill"])
-        solo_steps_us = [max(s.T_eager_solo_s * 1e6, s.T_crit_solo_s * 1e6,
-                             roofs["pcie_and_vram_spill"] / len(specs)) for s in specs]
+        solo_steps_us = []
+        for s in specs:
+            solo_rep = proofline.analyze_concurrent_workloads(
+                [s], gpu=target_gpu, mode="multiprocess", vram_reserve_gib=0.0
+            )
+            is_synthetic = (
+                s.W_tc_flops == 0.0 and s.W_alu_flops == 0.0
+                and s.W_sfu_flops == 0.0 and s.Q_hbm_cold_bytes == 0.0
+            )
+            solo_steps_us.append(max(
+                float(solo_rep["T_eager_concurrent_est_us"]),
+                float(solo_rep["T_concurrent_floor_us"]),
+                float(s.T_eager_solo_s) * 1e6 if is_synthetic else 0.0,
+                roofs["pcie_and_vram_spill"] / len(specs),
+            ))
         conc_step_us = max(max(solo_steps_us), shared_gpu_us)
         serial_sum_us = sum(solo_steps_us)
         if conc_step_us > max(solo_steps_us) * max_slowdown or serial_sum_us / max(conc_step_us, 1e-9) < 1.05:

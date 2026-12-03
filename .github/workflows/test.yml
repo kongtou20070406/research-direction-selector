@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install pytest pymupdf
+      - run: python -m pip install pytest pymupdf hypothesis z3-solver sympy
       - name: Links and local-path privacy
         run: python scripts/check_routes.py --repo-only
       - name: Gate, router and manuscript-check fixtures
