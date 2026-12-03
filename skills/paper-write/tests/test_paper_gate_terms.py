@@ -619,9 +619,14 @@ def test_honest_negative_result_abstract_and_algebraic_ci_ratio_verification(tmp
     )
     assert vmf.verify_manuscript(paper, bindings)[0] == []
 
-    # Evasion phrasing ("is better than", "dominates") and typed `claim: "superior"` on crossing-zero CI MUST FAIL!
+    # Evasion phrasing ("is [markedly] better than", passive "GRU is outperformed by our model", "dominates") MUST FAIL!
+    assert vmf._classify_prose_polarity("Our model is markedly better than GRU by 0.02 RMSE.")[0] == "superior"
+    assert vmf._classify_prose_polarity("GRU is outperformed by our model on all tasks.")[0] == "superior"
+    assert vmf._classify_prose_polarity("Our model is outperformed by GRU on RMSE.")[0] == "inferior"
+
     for bad_en, bad_zh in (
-        ("Our model is better than GRU by 0.025 RMSE.\n", "本文模型优于 GRU 达 0.025。\n"),
+        ("Our model is markedly better than GRU by 0.025 RMSE.\n", "本文模型优于 GRU 达 0.025。\n"),
+        ("GRU is outperformed by our model (+0.025).\n", "本文模型超越 GRU (+0.025)。\n"),
         ("Our model dominates GRU (+0.025).\n", "本文模型全面领先 GRU (+0.025)。\n"),
     ):
         (paper / "sections_en" / "00_abstract.tex").write_text(bad_en, encoding="utf-8")
@@ -631,6 +636,15 @@ def test_honest_negative_result_abstract_and_algebraic_ci_ratio_verification(tmp
             encoding="utf-8",
         )
         assert any("crosses zero" in e for e in vmf.verify_manuscript(paper, bindings)[0])
+
+    # Conversely, passive "Our model is outperformed by GRU" passes on `rival_wins` diff CI [0.01, 0.04]!
+    (paper / "sections_en" / "00_abstract.tex").write_text("Our model is outperformed by GRU (+0.02).\n", encoding="utf-8")
+    (paper / "sections_zh" / "00_abstract.tex").write_text("基线 GRU 优于本文模型 (+0.02)。\n", encoding="utf-8")
+    bindings.write_text(
+        json.dumps([{"file": "sections_en/00_abstract.tex", "ledger": "RESULTS.json", "ci_key": "rival_wins"}]),
+        encoding="utf-8",
+    )
+    assert vmf.verify_manuscript(paper, bindings)[0] == []
 
     (paper / "sections_en" / "00_abstract.tex").write_text("Our estimator reduces drift over GRU (+0.025).\n", encoding="utf-8")
     (paper / "sections_zh" / "00_abstract.tex").write_text("本文估计器相对 GRU 降低了漂移 (+0.025)。\n", encoding="utf-8")

@@ -935,14 +935,22 @@ def check_review_coverage(data: dict, prior: dict | None, draft_dir: Path, fmt: 
 
 
 _ALG_ABBREV_RE = re.compile(r"\b(?:et\s+al|e\.g|i\.e|vs|Figs?|Tabs?|Eqs?|Secs?|App|Refs?)\.", re.I)
+_INTENSIFIER_EN = (
+    r"(?:(?:significantly|markedly|substantially|clearly|strictly|consistently|"
+    r"reliably|much|far|measurably|notably|decisively)\s+)"
+)
+_PASSIVE_COMP_EN_RE = re.compile(
+    r"\b(?:is|are|was|were)\s+" + _INTENSIFIER_EN + r"{0,2}"
+    r"(?:outperformed|surpassed|beaten|exceeded|dominated)\s+by\b",
+    re.I,
+)
 _COMP_PRED_EN_RE = re.compile(
     r"\b(?:"
     r"statistically\s+significant(?:ly)?|"
-    r"(?:(?:significantly|clearly|consistently|substantially|markedly|strictly)\s+)?"
-    r"(?:outperforms?|surpasses?|beats?|dominates?|exceeds?)|"
+    + _INTENSIFIER_EN + r"{0,2}(?:outperforms?|surpasses?|beats?|dominates?|exceeds?)|"
     r"significantly\s+(?:improves?|reduces?|lowers?|cuts?)|"
-    r"(?:is|are)\s+(?:(?:significantly|substantially|clearly|strictly)\s+)?"
-    r"(?:better|stronger|faster|more\s+accurate|lower[- ]error)\s+than"
+    r"(?:is|are|remains?|proves?)\s+" + _INTENSIFIER_EN + r"{0,2}"
+    r"(?:better|stronger|faster|more\s+accurate|more\s+reliable|lower[- ]error)\s+than"
     r")\b",
     re.I,
 )
@@ -1017,6 +1025,19 @@ def _split_claim_sentences(text: str) -> list[str]:
 
 def _classify_prose_polarity(sentence: str) -> tuple[str | None, str]:
     """Return `(polarity, matched_phrase)` where polarity is `'superior'`, `'inferior'`, `'null'`, or `None`."""
+    # Check passive constructions (`X is outperformed by Y`) first: agent `Y` is the winner (inverted polarity).
+    for m in _PASSIVE_COMP_EN_RE.finditer(sentence):
+        prefix = sentence[max(0, m.start() - 64) : m.start()]
+        clause = re.split(r"[,;，；:：]", prefix)[-1]
+        if _NEG_PREFIX_EN_RE.search(clause):
+            continue
+        suffix = sentence[m.end() : m.end() + 48]
+        if _SELF_OBJ_EN_RE.search(suffix) or (
+            _RIVAL_SUBJ_EN_RE.search(clause) and not _SELF_SUBJ_EN_RE.search(clause)
+        ):
+            return "superior", m.group(0)
+        return "inferior", m.group(0)
+
     for m in _COMP_PRED_EN_RE.finditer(sentence):
         prefix = sentence[max(0, m.start() - 64) : m.start()]
         clause = re.split(r"[,;，；:：]", prefix)[-1]
