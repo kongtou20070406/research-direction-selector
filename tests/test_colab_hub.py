@@ -30,6 +30,9 @@ def pool_state(primary_vms=3):
 
 
 def submit(tmp_path, name, *options, smoke=False):
+    default_script = tmp_path / "train.py"
+    if not default_script.exists():
+        default_script.write_text("print('train')\n", encoding="utf-8")
     return hub["main"]([
         "--hub-dir", str(tmp_path / "hub"), "submit", "--repo-root", str(tmp_path),
         "--script", "train.py", "--name", name, "--out-dir", str(tmp_path / name),
@@ -189,7 +192,9 @@ def test_warm_a100_lease_reuse_keepalive_and_2h_idle_release(tmp_path, monkeypat
         action = next(action for action in ("new", "exec", "stop") if action in args)
         calls.append((action, args[args.index(action) + 1]))
         if action == "exec":
-            assert "KEEPALIVE" in command
+            assert "KEEPALIVE" in command or "nvidia-smi" in command
+            if "nvidia-smi" in command:
+                return subprocess.CompletedProcess(args, 0, "0, 0, 39000\n", "")
         return subprocess.CompletedProcess(args, 0, "", "")
 
     def fetch(_, *, force_live_usage=False):
@@ -224,12 +229,12 @@ def test_warm_a100_lease_reuse_keepalive_and_2h_idle_release(tmp_path, monkeypat
     state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
     second = jobs_by_name(tmp_path)["two"]
     assert second["session"] == session and second["status"] == "running"
-    assert calls == [("new", session), ("exec", session)]
+    assert calls == [("new", session), ("exec", session), ("exec", session)]
     assert state["leases"][0]["idle_since"] is None
     assert hub["_run_job"](hub_dir, None, second["id"]) == 0
     now += 7201
     state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
-    assert calls == [("new", session), ("exec", session), ("stop", session)]
+    assert calls == [("new", session), ("exec", session), ("exec", session), ("stop", session)]
     assert state["leases"] == [] and state["active"] == 0
 
 
@@ -756,6 +761,423 @@ def test_submit_stage2_requires_table_plan_while_explore_is_exempt(tmp_path, cap
     ])
     assert rc_ok == 0
     assert json.loads(capsys.readouterr().out)["status"] == "queued"
+
+
+def test_log_only_crash_is_failed_and_blocks_downstream_chains(tmp_path, monkeypatch, capsys):
+    hub_mod = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    g = hub_mod["main"].__globals__
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "train.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    (repo / "eval.py").write_text("print('eval')\n", encoding="utf-8")
+    hub_dir = tmp_path / "hub"
+    out_dir = tmp_path / "out_train"
+
+    assert hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--out-dir", str(out_dir), "--name", "train1",
+        "--gpus", "L4", "--then-eval", "eval.py", "--no-smoke", "--no-dispatch", "--json",
+    ]) == 0
+    train_row = json.loads(capsys.readouterr().out)
+    train_id = train_row["id"]
+    eval_id = train_row["chained_eval_id"]
+
+    # Simulate _salvaged containing only run.log and another .log file -> must NOT count as salvaged.
+    salv = out_dir / "_salvaged"
+    salv.mkdir(parents=True)
+    (salv / "run.log").write_text("ModuleNotFoundError: No module named 'missing_mod'\n", encoding="utf-8")
+    (salv / "debug.log").write_text("trace\n", encoding="utf-8")
+    assert hub_mod["_salvaged"]({"out_dir": str(out_dir)}) == 0
+
+    with hub_mod["_db"](hub_dir) as db:
+        db.execute("UPDATE jobs SET status='running', session='s1', account='acct_a', allocated_gpu='L4' WHERE id=?", (train_id,))
+        status = hub_mod["_finish"](db, {"id": train_id}, 1, hub_mod["_salvaged"]({"out_dir": str(out_dir)}),
+                                    "exit 1: ModuleNotFoundError: No module named 'missing_mod'")
+        assert status == "failed"
+        ev_row = db.execute("SELECT * FROM jobs WHERE id=?", (eval_id,)).fetchone()
+        dep_kind, dep_note = hub_mod["_dependency_state"](db, ev_row)
+        assert dep_kind == "blocked" and "failed" in dep_note
+
+        # Even if a real checkpoint makes a crashed job 'salvaged', downstream chains must STILL stay blocked.
+        (salv / "last.pth").write_bytes(b"ckpt")
+        assert hub_mod["_salvaged"]({"out_dir": str(out_dir)}) == 1
+        db.execute("UPDATE jobs SET status='salvaged' WHERE id=?", (train_id,))
+        dep_kind2, dep_note2 = hub_mod["_dependency_state"](db, ev_row)
+        assert dep_kind2 == "blocked" and "salvaged" in dep_note2
+
+
+def test_traceback_extracted_into_last_note_and_repeat_crash_breaker(tmp_path, monkeypatch, capsys):
+    hub_mod = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    g = hub_mod["main"].__globals__
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    script_file = repo / "train.py"
+    script_file.write_text("import nonexistent_dep\n", encoding="utf-8")
+    hub_dir = tmp_path / "hub"
+
+    log_file = tmp_path / "sample.log"
+    log_file.write_text(
+        "[colab_runner] Allocated L4 on s1\n"
+        "[worker] Traceback (most recent call last):\n"
+        "[worker]   File \"/content/s1/train.py\", line 1, in <module>\n"
+        "[worker]     import nonexistent_dep\n"
+        "[worker] ModuleNotFoundError: No module named 'nonexistent_dep'\n"
+        "[colab_runner] remote worker exited 1\n"
+        "[SALVAGED] /tmp/_salvaged/run.log\n",
+        encoding="utf-8",
+    )
+    extracted = hub_mod["_extract_error_from_log"](log_file, 1)
+    assert "ModuleNotFoundError: No module named 'nonexistent_dep'" in extracted
+    assert "[SALVAGED]" not in extracted and "remote worker exited" not in extracted
+
+    # Run two failing jobs through _run_job (mocked runner writing traceback to {job_id}.log).
+    monkeypatch.setitem(g, "fetch_pool_state", lambda *_, **__: {
+        "threshold": 5.0, "limits": {"max_per_account": 5, "max_sessions": 16}, "total": {"assignments": 0},
+        "accounts": [{"name": "acct_primary", "primary": True, "assignments": 0, "balance": 1000.0}],
+    })
+    monkeypatch.setitem(g, "_pool_command", lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setitem(g, "_bash", shlex.split)
+
+    def fake_popen(args, stdout=None, **kwargs):
+        if stdout is not None:
+            stdout.write(
+                b"[worker] Traceback (most recent call last):\n"
+                b"[worker] RuntimeError: CUDA out of memory. Tried to allocate 4.00 GiB\n"
+                b"[colab_runner] remote worker exited 1\n"
+            )
+            stdout.flush()
+        return SimpleNamespace(wait=lambda: 1)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    for idx in (1, 2):
+        assert hub_mod["main"]([
+            "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+            "--script", "train.py", "--script-args", "--bs 64", "--out-dir", str(tmp_path / f"o{idx}"),
+            "--name", f"run{idx}", "--gpus", "L4", "--no-smoke", "--no-dispatch", "--json",
+        ]) == 0
+        jid = json.loads(capsys.readouterr().out)["id"]
+        hub_mod["dispatch_tick"](hub_dir, spawn_workers=False)
+        assert hub_mod["_run_job"](hub_dir, None, jid) == 1
+        with hub_mod["_db"](hub_dir) as db:
+            row = dict(db.execute("SELECT status, last_note FROM jobs WHERE id=?", (jid,)).fetchone())
+        assert row["status"] == "failed"
+        assert "RuntimeError: CUDA out of memory" in row["last_note"]
+
+    # Third identical submission must be blocked by repeat-crash circuit breaker (exit 2).
+    rc_blocked = hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--script-args", "--bs 64", "--out-dir", str(tmp_path / "o3"),
+        "--name", "run3", "--gpus", "L4", "--no-smoke", "--no-dispatch",
+    ])
+    err = capsys.readouterr().err
+    assert rc_blocked == 2
+    assert "repeat-crash circuit breaker" in err and "CUDA out of memory" in err and "--force" in err
+
+    # Passing --force unblocks submission.
+    assert hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--script-args", "--bs 64", "--out-dir", str(tmp_path / "o3_force"),
+        "--name", "run3_force", "--gpus", "L4", "--no-smoke", "--no-dispatch", "--force", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    # Editing script content changes SHA-256 and unblocks without --force.
+    script_file.write_text("print('fixed batch size')\n", encoding="utf-8")
+    assert hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--script-args", "--bs 64", "--out-dir", str(tmp_path / "o4"),
+        "--name", "run4", "--gpus", "L4", "--no-smoke", "--no-dispatch", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "queued"
+
+
+def test_preflight_missing_script_table_plan_auto_trigger_extra_pack_smoke_and_bundle_cap(tmp_path, capsys):
+    hub_mod = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    hub_dir = tmp_path / "hub"
+
+    # 1. Missing --script blocked even with --no-smoke (and does not create hub.db).
+    rc_miss = hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "does_not_exist.py", "--out-dir", str(tmp_path / "o0"),
+        "--gpus", "L4", "--no-smoke", "--no-dispatch",
+    ])
+    assert rc_miss == 2 and "script not found" in capsys.readouterr().err
+    assert not (hub_dir / "hub.db").exists()
+
+    # 2. Missing --then-eval script blocked even with --no-smoke.
+    (repo / "train.py").write_text("print('ok')\n", encoding="utf-8")
+    rc_miss_eval = hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--then-eval", "missing_eval.py", "--out-dir", str(tmp_path / "o1"),
+        "--gpus", "L4", "--no-smoke", "--no-dispatch",
+    ])
+    assert rc_miss_eval == 2 and "--then-eval script not found" in capsys.readouterr().err
+
+    # 3. Passing --table-plan auto-enforces table-plan gate even under default --stage explore.
+    rc_plan = hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--table-plan", "MISSING_PLAN.md", "--out-dir", str(tmp_path / "o2"),
+        "--gpus", "L4", "--no-smoke", "--no-dispatch",
+    ])
+    assert rc_plan == 2 and "table_plan_file" in capsys.readouterr().err
+
+    # 4. --extra-pack is staged into --smoke preflight.
+    ext_pkg = tmp_path / "ext_helpers"
+    ext_pkg.mkdir()
+    (ext_pkg / "mod.py").write_text("VAL = 7\n", encoding="utf-8")
+    (repo / "uses_ext.py").write_text(
+        "import argparse\nfrom ext_helpers.mod import VAL\n"
+        "p = argparse.ArgumentParser(); p.add_argument('--smoke', action='store_true'); p.add_argument('--out-dir')\n"
+        "assert p.parse_args().smoke and VAL == 7\n",
+        encoding="utf-8",
+    )
+    rc_smoke_fail = hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "uses_ext.py", "--out-dir", str(tmp_path / "o3"),
+        "--gpus", "L4", "--no-dispatch",
+    ])
+    assert rc_smoke_fail == 2 and "ModuleNotFoundError" in capsys.readouterr().err
+    rc_smoke_ok = hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "uses_ext.py", "--extra-pack", f"{ext_pkg}::ext_helpers",
+        "--out-dir", str(tmp_path / "o4"), "--gpus", "L4", "--no-dispatch", "--json",
+    ])
+    assert rc_smoke_ok == 0
+    capsys.readouterr()
+
+    # 5. Bundle size cap (> --max-pack-mb) fails fast before GPU alloc; override allows submit.
+    big_blob = repo / "big.bin"
+    big_blob.write_bytes(b"0" * (2 * 1024 * 1024))
+    rc_big = hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--pack", "train.py,big.bin", "--max-pack-mb", "1",
+        "--out-dir", str(tmp_path / "o5"), "--gpus", "L4", "--no-smoke", "--no-dispatch",
+    ])
+    assert rc_big == 2 and "exceeds --max-pack-mb" in capsys.readouterr().err
+    rc_big_ok = hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--pack", "train.py,big.bin", "--max-pack-mb", "5",
+        "--out-dir", str(tmp_path / "o6"), "--gpus", "L4", "--no-smoke", "--no-dispatch", "--json",
+    ])
+    assert rc_big_ok == 0
+    capsys.readouterr()
+
+
+def test_then_eval_ephemeral_l4_lease_release_and_idle_gpu_probe(tmp_path, monkeypatch, capsys):
+    hub_mod = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    g = hub_mod["main"].__globals__
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "train.py").write_text("print('train')\n", encoding="utf-8")
+    (repo / "eval.py").write_text("print('eval')\n", encoding="utf-8")
+    hub_dir = tmp_path / "hub"
+
+    pool = {
+        "threshold": 5.0, "limits": {"max_per_account": 5, "max_sessions": 16}, "total": {"assignments": 0},
+        "accounts": [{"name": "acct_primary", "primary": True, "assignments": 0, "balance": 1000.0}],
+    }
+    pool_calls, runner_cmds, probe_calls = [], [], []
+    live_probe = {"gpu_util": 0.0, "mem_util": 0.0, "free_mib": 20000.0}
+
+    def fake_pool(cmd):
+        args = shlex.split(cmd)
+        action = next(a for a in ("new", "exec", "stop") if a in args)
+        pool_calls.append((action, args[args.index(action) + 1]))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setitem(g, "fetch_pool_state", lambda *_, **__: pool)
+    monkeypatch.setitem(g, "_pool_command", fake_pool)
+    monkeypatch.setitem(g, "probe_remote_gpu", lambda sess: probe_calls.append(sess) or live_probe)
+    monkeypatch.setitem(g, "_bash", shlex.split)
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **_: runner_cmds.append(args) or SimpleNamespace(wait=lambda: 0))
+
+    assert hub_mod["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--out-dir", str(tmp_path / "out"),
+        "--gpus", "L4", "--then-eval", "eval.py", "--no-smoke", "--no-dispatch", "--json",
+    ]) == 0
+    row = json.loads(capsys.readouterr().out)
+    train_id, eval_id = row["id"], row["chained_eval_id"]
+
+    # Dispatch train -> creates ephemeral L4 lease.
+    st1 = hub_mod["dispatch_tick"](hub_dir, spawn_workers=False)
+    assert len(st1["leases"]) == 1 and st1["leases"][0]["ephemeral"] == 1
+    session = st1["leases"][0]["session"]
+
+    # Finish train -> passes --handoff-dir, keeps ephemeral lease alive while eval is queued,
+    # and backfill dispatch_tick activates eval onto the same warm lease (probing live VRAM first).
+    monkeypatch.setitem(g, "_spawn", lambda *a, **k: SimpleNamespace(pid=0))
+    assert hub_mod["_run_job"](hub_dir, None, train_id) == 0
+    assert any("--handoff-dir" in arg for arg in runner_cmds[-1])
+    assert ("stop", session) not in pool_calls
+    assert probe_calls == [session]
+
+    # Finish eval -> passes --train-out-remote + --cleanup-handoff, then IMMEDIATELY stops ephemeral L4 VM!
+    with hub_mod["_db"](hub_dir) as db:
+        db.execute("UPDATE jobs SET runner_pid=NULL WHERE id=?", (eval_id,))
+    assert hub_mod["_run_job"](hub_dir, None, eval_id) == 0
+    assert any("--train-out-remote" in arg for arg in runner_cmds[-1])
+    assert any("--cleanup-handoff" in arg for arg in runner_cmds[-1])
+    assert ("stop", session) in pool_calls
+    with hub_mod["_db"](hub_dir) as db:
+        assert db.execute("SELECT count(*) FROM leases").fetchone()[0] == 0
+
+    # Verify idle lease reuse rejects dirty GPU (low live free_mib) when existing==[].
+    with hub_mod["_db"](hub_dir) as db:
+        db.execute(
+            "INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, idle_since, last_heartbeat, ephemeral) "
+            "VALUES ('dirty_vm', 'acct_primary', 'A100', 7200, '2026-12-03 10:00:00', 0, 0, 0)"
+        )
+        live_probe["free_mib"] = 157.0
+        fake_job = {"gpus": "A100", "keep_session": -1, "exclusive": 0, "workload_json": json.dumps({"vram_gb": 6.0})}
+        lease, _ = hub_mod["_find_lease"](db, fake_job, {"acct_primary": {"primary": True}})
+        assert lease is None
+
+
+def test_colab_runner_handoff_and_poll_loss_detach_preserves_remote_worker(tmp_path):
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+
+    assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
+    bash = _bash_command()
+    if not bash:
+        pytest.skip("Bash with Python and coreutils is required")
+
+    # 1. Remote handoff survives train's cleanup_remote_workdir and feeds chained eval.
+    shim = _mock_pool(tmp_path)
+    mock = shim.with_name("pool.py")
+    mock.write_text(
+        mock.read_text(encoding="utf-8").replace('content / Path(remote).name', 'content / remote.removeprefix("/content/")'),
+        encoding="utf-8",
+        newline="\n",
+    )
+    _write(tmp_path / "train_h.py", """
+        import argparse
+        from pathlib import Path
+        p = argparse.ArgumentParser()
+        p.add_argument('--out-dir', type=Path, required=True)
+        a = p.parse_args()
+        (a.out_dir / 'model.pth').write_bytes(b'trained-weights')
+    """)
+    _write(tmp_path / "eval_h.py", """
+        import argparse, json, os
+        from pathlib import Path
+        p = argparse.ArgumentParser()
+        p.add_argument('--out-dir', type=Path, required=True)
+        a = p.parse_args()
+        ckpt = Path(os.environ['COLAB_TRAIN_OUT_DIR']) / 'model.pth'
+        (a.out_dir / 'eval.json').write_text(json.dumps({'bytes': ckpt.read_bytes().decode()}))
+    """)
+    r1 = _run_colab(
+        bash, tmp_path, shim, "train_h.py",
+        "--session", "chain_vm", "--keep-session", "--adopt-session",
+        "--remote-dir", "/content/chain_vm/jobs/j1",
+        "--handoff-dir", "/content/chain_vm/handoff/j1", "--no-smoke",
+    )
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert not (tmp_path / "remote_content/chain_vm/jobs/j1").exists()
+    assert (tmp_path / "remote_content/chain_vm/handoff/j1/model.pth").read_bytes() == b"trained-weights"
+
+    r2 = _run_colab(
+        bash, tmp_path, shim, "eval_h.py",
+        "--session", "chain_vm", "--keep-session", "--adopt-session",
+        "--remote-dir", "/content/chain_vm/jobs/j2",
+        "--train-out-remote", "/content/chain_vm/handoff/j1",
+        "--cleanup-handoff", "/content/chain_vm/handoff/j1", "--no-smoke",
+    )
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert json.loads((tmp_path / "out/eval.json").read_text(encoding="utf-8")) == {"bytes": "trained-weights"}
+    assert not (tmp_path / "remote_content/chain_vm/handoff/j1").exists()
+
+    # 2. Persistent poll loss detaches cleanly (rc=75) without stopping VM or SIGKILLing worker.
+    poll_dir = tmp_path / "poll_detach"
+    poll_dir.mkdir()
+    _write(poll_dir / "long_job.py", """
+        import argparse, time
+        from pathlib import Path
+        p = argparse.ArgumentParser()
+        p.add_argument('--out-dir', type=Path, required=True)
+        p.parse_args()
+        time.sleep(6)
+    """)
+    shim2 = _mock_pool(poll_dir)
+    pool_py2 = shim2.with_name("pool.py")
+    pool_py2.write_text(
+        pool_py2.read_text(encoding="utf-8").replace(
+            'source = Path(extra[extra.index("-f") + 1]).read_text(encoding="utf-8")',
+            'source = Path(extra[extra.index("-f") + 1]).read_text(encoding="utf-8")\n'
+            '    if \'module["control"]("poll"\' in source:\n'
+            '        print("RuntimeError: Connection was lost.", flush=True)\n'
+            '        sys.exit(1)',
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    def _sp(p):
+        if len(bash) == 1:
+            return p.as_posix()
+        return subprocess.check_output([bash[0], "--exec", "wslpath", "-a", p.as_posix()], text=True, timeout=10).strip()
+
+    py_bin = Path(sys.executable).as_posix() if len(bash) == 1 else "python3"
+    setup = ('export PATH="/usr/bin:/bin:$PATH" COLAB_POOL="$1" MOCK_POOL="$2" PYTHON_BIN="$3" '
+             'MSYS2_ARG_CONV_EXCL="/content/" COLAB_RUNNER_MAX_POLL_FAILURES=2; shift 3; exec bash "$@"')
+    res = subprocess.run(
+        [*bash, "-c", setup, "bash", _sp(shim2), _sp(pool_py2), py_bin,
+         _sp(SCRIPTS / "colab_runner.sh"), "--repo-root", _sp(poll_dir), "--script", "long_job.py",
+         "--pack", "long_job.py", "--out-dir", _sp(poll_dir / "out"), "--session", "detach_vm",
+         "--use-pool", "--no-smoke", "--no-notify", "--poll-sec", "1", "--timeout", "20"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+    )
+    assert res.returncode == 75, res.stdout + res.stderr
+    assert "detaching for --reattach" in res.stderr
+    ev_lines = (poll_dir / "events.log").read_text(encoding="utf-8").splitlines()
+    assert "stop" not in ev_lines
+    assert (poll_dir / "remote_content/detach_vm/worker.pid").is_file()
+
+
+def test_command_center_gpu_timestamp_refresh_and_windows_no_popup(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    data = vault / "知识库/_数据"
+    data.mkdir(parents=True)
+    (data / "local_gpu_status.json").write_text(json.dumps({
+        "name": "Local GPU", "status": "ok", "summary": "last run",
+        "updated": "2026-12-02 21:57:11",
+    }), encoding="utf-8")
+    (data / "colab_hub_state.json").write_text(json.dumps({
+        "updated": "2026-12-03 11:52:02", "total_cu": 2000.0, "active_vms": 1, "queued": 0, "cap": 5,
+        "local_gpu": {"name": "Local GPU", "status": "idle", "util_pct": 2.0, "mem_used_mib": 512.0,
+                      "mem_total_mib": 32607.0, "temp_c": 44.0, "active_job": "", "queued": 0},
+        "accounts": [], "leases": [], "jobs": [],
+    }), encoding="utf-8")
+
+    snap = center["_collect_dashboard"](vault, today=center["date"](2026, 12, 3))["html_snapshot"]
+    assert snap["gpu"]["updated"] == "2026-12-03 11:52:02"
+    assert snap["gpu"]["util_pct"] == 2.0
+
+    # Verify Windows subprocess calls in command_center.cleanup_oneoff_task & refresh_overviews.notify.
+    ro = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extras/collab/refresh_overviews.py"))
+    ro_calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: ro_calls.append((cmd, kw)) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.delenv("RDS_TOAST_NOTIFY", raising=False)
+    ro["notify"]("title", "body")
+    assert ro_calls == []
+    if os.name == "nt":
+        monkeypatch.setenv("RDS_TOAST_NOTIFY", "1")
+        ro["notify"]("title", "body")
+        assert len(ro_calls) == 1
+        assert ro_calls[0][1].get("creationflags") == subprocess.CREATE_NO_WINDOW
+
+        cc_kw = []
+        def fake_schtasks(cmd, **kw):
+            cc_kw.append(kw)
+            xml = '<?xml version="1.0" encoding="UTF-16"?><Task><Triggers><TimeTrigger/></Triggers></Task>'
+            return subprocess.CompletedProcess(cmd, 0, stdout=xml if "/Query" in cmd else "OK", stderr="")
+        assert center["cleanup_oneoff_task"]("Demo_Once", tmp_path / "bak", runner=fake_schtasks) == "deleted"
+        assert len(cc_kw) == 2
+        assert all(kw.get("creationflags") == subprocess.CREATE_NO_WINDOW for kw in cc_kw)
+
 
 
 

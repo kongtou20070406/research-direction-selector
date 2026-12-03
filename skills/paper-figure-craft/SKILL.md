@@ -16,6 +16,6 @@ The lead model directly designs, codes, binds (`RESULTS.json`), and visually rev
 ## Deterministic Figure Gate
 
 Run before loading any PNG into context:
-`python skills/paper-figure-craft/scripts/audit_figure_taste.py <img.png> --source <src> --kind <diagram|plot> [--topology-spec "StageA,StageB"]`
+`python skills/paper-figure-craft/scripts/audit_figure_taste.py <img.png> [--source <src>] --kind <diagram|plot> [--topology-spec "StageA,StageB"]`
 
-Mechanically clears overlaps, clipping, ASCII-math, `imshow` aspect distortion, `<7 pt` fonts, low-contrast gray text, and missing code stages. Inspect only the final passing PNG once (`Model="flash"` subagent for intermediate checks if context `>=150k`; target `>=85/100` ACCEPT / `>=90/100` ORAL per [nine-axis rubric](references/taste-rubric-and-benchmarks.md)).
+Auto-discovers sibling `<stem>.{py,tex,svg,html}` and `# @topology:` comments; hard-fails on missing stages or `<7 pt` fonts, and flags overlaps, clipping, ASCII-math, `imshow` `aspect="auto"`, and low-contrast gray text. Inspect only the passing PNG once (`Model="flash"` subagent if context `>=150k`; `>=82/100` ACCEPT / `>=90/100` ORAL per [nine-axis rubric](references/taste-rubric-and-benchmarks.md)).

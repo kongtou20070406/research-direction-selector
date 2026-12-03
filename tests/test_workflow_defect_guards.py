@@ -322,3 +322,201 @@ def test_command_center_wait_gpu_idle_and_smoke_gate(tmp_path, monkeypatch):
     record = json.loads((vault / "知识库/_数据" / center.LOCAL_GPU_FILE).read_text(encoding="utf-8"))
     assert record["status"] == "fail" and "zero valid" in record["summary"]
     assert "本地 GPU missing_json fail" in (vault / center.PAGE).read_text(encoding="utf-8")
+
+
+def test_colab_runner_poll_failure_tolerance(tmp_path):
+    raw = COLAB_RUNNER.read_bytes()
+    assert b"\r\n" not in raw
+    source = raw.decode("utf-8")
+    assert 'MAX_POLL_FAILURES="${COLAB_RUNNER_MAX_POLL_FAILURES:-20}"' in source
+    assert '(( poll_failures < MAX_POLL_FAILURES ))' in source
+    bash = _bash_command()
+    if not bash:
+        return
+
+    def _run_with_poll_faults(run_dir, fail_count, extra_env=""):
+        script = _write(run_dir / "ok.py", """
+            import argparse
+            from pathlib import Path
+            ap = argparse.ArgumentParser()
+            ap.add_argument("--out-dir", type=Path)
+            args = ap.parse_args()
+            (args.out_dir / "done.json").write_text('{"ok": true}\\n', encoding="utf-8")
+            """)
+        shim = _mock_pool(run_dir)
+        pool_py = shim.with_name("pool.py")
+        orig = pool_py.read_text(encoding="utf-8")
+        # Inject fail_count transient poll failures right after start.py exec
+        inject = dedent(f"""
+            elif action == "exec":
+                log("exec")
+                src_text = Path(extra[extra.index("-f") + 1]).read_text(encoding="utf-8")
+                if 'module["control"]("poll"' in src_text:
+                    cnt_p = base / "poll_fail_cnt.txt"
+                    seen = int(cnt_p.read_text()) if cnt_p.is_file() else 0
+                    if seen < {fail_count}:
+                        cnt_p.write_text(str(seen + 1))
+                        sys.exit(124)
+                source = src_text.replace("/content", content.as_posix())
+                sys.exit(subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", source]).returncode)
+        """)
+        patched = re.sub(
+            r'elif action == "exec":.*?elif action == "download":',
+            lambda _: inject.lstrip("\n") + 'elif action == "download":',
+            orig,
+            flags=re.S,
+        )
+        assert patched != orig
+        pool_py.write_text(patched, encoding="utf-8", newline="\n")
+
+        def shell_path(path):
+            if len(bash) == 1:
+                return path.as_posix()
+            return subprocess.check_output([bash[0], "--exec", "wslpath", "-a", path.as_posix()],
+                                           text=True, timeout=10).strip()
+
+        python = Path(sys.executable).as_posix() if len(bash) == 1 else "python3"
+        setup = (f'export PATH="/usr/bin:/bin:$PATH" COLAB_POOL="$1" MOCK_POOL="$2" PYTHON_BIN="$3" '
+                 f'MSYS2_ARG_CONV_EXCL="/content/" {extra_env}; shift 3; exec bash "$@"')
+        return subprocess.run(
+            [*bash, "-c", setup, "bash", shell_path(shim), shell_path(pool_py), python,
+             shell_path(COLAB_RUNNER), "--repo-root", shell_path(run_dir), "--script", script.name,
+             "--pack", script.name, "--out-dir", shell_path(run_dir / "out"), "--use-pool",
+             "--no-smoke", "--no-notify", "--poll-sec", "1", "--timeout", "30", "--session", "polltest"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
+        )
+
+    # Positive: 4 consecutive lock timeouts (> old limit 3) recover cleanly under default 20
+    pos = _run_with_poll_faults(tmp_path / "pos", fail_count=4)
+    assert pos.returncode == 0, pos.stderr + pos.stdout
+    assert (tmp_path / "pos" / "out" / "done.json").is_file()
+
+    # Negative: explicit cap=2 fails with exact error after 2 consecutive failures
+    neg = _run_with_poll_faults(tmp_path / "neg", fail_count=5, extra_env="COLAB_RUNNER_MAX_POLL_FAILURES=2")
+    assert neg.returncode != 0 and "worker status unavailable after 2 attempts" in neg.stderr, neg.stderr
+
+    # Invalid value rejected before GPU allocation
+    bad = _run_with_poll_faults(tmp_path / "bad", fail_count=0, extra_env="COLAB_RUNNER_MAX_POLL_FAILURES=0")
+    assert bad.returncode != 0 and "MAX_POLL_FAILURES must be a positive integer" in bad.stderr, bad.stderr
+
+
+def test_inplace_overwrite_dict_helper_method_isolation_reference_path_and_wrappers(tmp_path):
+    # Dict-returning free function and cross-class method names must NOT false-positive
+    clean = _write(tmp_path / "clean.py", """
+        def normalize(cfg):
+            return {"a": cfg["a"]}
+
+        class Cache:
+            def update(self, x):
+                self.x = x
+
+        cfg = normalize(cfg)
+        state = other.update(state)
+        """)
+    res_clean = gate.check_code_quality(tmp_path, [clean.name])
+    assert res_clean["ok"] is True, res_clean
+
+    # None-returning free function and self.<none_method> inside same class MUST still flag
+    none_free = _write(tmp_path / "none_free.py", """
+        def mutate_in_place(model):
+            model.ready = True
+
+        model = mutate_in_place(model)
+        """)
+    none_self = _write(tmp_path / "none_self.py", """
+        class Cache:
+            def update(self, x):
+                self.x = x
+
+            def run(self, x):
+                x = self.update(x)
+                return x
+        """)
+    for bad in (none_free, none_self):
+        r = gate.check_code_quality(tmp_path, [bad.name])
+        assert r["ok"] is False and any("inplace_overwrite" in e for e in r["errors"]), r
+
+    # Repo inside an ancestor folder named "reference" must NOT trigger reference_pollution on engine/
+    repo_under_ref = tmp_path / "reference" / "demo_repo"
+    kern = _write(repo_under_ref / "engine" / "kern.py", "import triton\n")
+    assert gate.check_code_quality(repo_under_ref, ["engine/kern.py"])["ok"] is True
+    ref_bad = _write(repo_under_ref / "pkg" / "reference" / "m.py", "import triton\n")
+    r_ref = gate.check_code_quality(repo_under_ref, ["pkg/reference/m.py"])
+    assert r_ref["ok"] is False and any("reference_pollution" in e for e in r_ref["errors"])
+    assert kern.is_file() and ref_bad.is_file()
+
+    # Parallel-wrapper exemption: scripts/colab_run.sh + tagged .agents/patches/ exempt; untagged or scripts/patches/ flagged
+    _write(tmp_path / "scripts" / "colab_run.sh", "#!/bin/sh\n")
+    _write(tmp_path / ".agents" / "patches" / "colab_ok.sh", "# @rds-patch id=p1\n")
+    _write(tmp_path / ".agents" / "patches" / "colab_untagged.sh", "#!/bin/sh\n")
+    _write(tmp_path / "scripts" / "patches" / "colab_sneaky.sh", "# @rds-patch id=p2\n")
+    w = gate.check_parallel_wrappers(
+        [
+            "scripts/colab_run.sh",
+            ".agents/patches/colab_ok.sh",
+            ".agents/patches/colab_untagged.sh",
+            "scripts/patches/colab_sneaky.sh",
+        ],
+        [],
+        strict=True,
+        repo_root=tmp_path,
+    )
+    assert w["ok"] is False
+    assert set(w["flagged"]) == {".agents/patches/colab_untagged.sh", "scripts/patches/colab_sneaky.sh"}
+
+
+def test_dispatch_gpt_dunders_new_file_tests_worktree_board_and_lock_cleanup(tmp_path, monkeypatch):
+    from scripts import dispatch_gpt, sessions
+
+    # 1. __init__ and __call__ kept in AST contract, and new-file target still extracts test names (incl. class tests)
+    repo = tmp_path / "main_repo"
+    (repo / ".agents").mkdir(parents=True)
+    _write(repo / "mod.py", """
+        class Layer:
+            def __init__(self, dim: int):
+                self.dim = dim
+            def __call__(self, x):
+                return x
+            def _helper(self):
+                pass
+        """)
+    _write(repo / "tests" / "test_new.py", """
+        def test_top():
+            assert True
+
+        class TestSuite:
+            def test_method(self):
+                assert True
+        """)
+    c1 = dispatch_gpt.build_interface_contract(repo, ["mod.py"], pytest_target="tests/test_new.py")
+    assert "def __init__(self, dim)" in c1 and "def __call__(self, x)" in c1
+    assert "test_top" in c1 and "TestSuite.test_method" in c1
+
+    c_new = dispatch_gpt.build_interface_contract(repo, ["src/brand_new.py"], pytest_target="tests/test_new.py")
+    assert "test_top" in c_new and "TestSuite.test_method" in c_new
+
+    # 2. Linked git worktree shares main repo's .agents/sessions.json even when wt/.agents does not exist
+    (repo / ".git" / "worktrees" / "wt1").mkdir(parents=True)
+    wt = tmp_path / "wt1"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {repo / '.git' / 'worktrees' / 'wt1'}\n", encoding="utf-8")
+    (repo / ".git" / "worktrees" / "wt1" / "commondir").write_text("../..\n", encoding="utf-8")
+    dispatch_gpt._claim_worker_scope(wt, "wt-task", ["mod.py"])
+    assert any(s["id"] == "worker:wt-task" for s in sessions.load_active(repo))
+    dispatch_gpt._release_worker_scope(wt, "wt-task")
+    assert all(s["id"] != "worker:wt-task" for s in sessions.load_active(repo))
+
+    # 3. Snapshot failure inside dispatch() still releases worker scope lock via finally
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Edit mod.py\n", encoding="utf-8")
+
+    def fail_snapshot(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated snapshot boom")
+
+    monkeypatch.setattr(dispatch_gpt.subprocess, "run", fail_snapshot)
+    rc = dispatch_gpt.main([
+        "--repo", str(repo), "--task-id", "snap-fail", "--allow", "mod.py", "--prompt-file", str(prompt),
+    ])
+    assert rc == 1
+    assert all(s["id"] != "worker:snap-fail" for s in sessions.load_active(repo))
+

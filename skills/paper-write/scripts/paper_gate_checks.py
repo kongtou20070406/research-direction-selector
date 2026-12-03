@@ -117,11 +117,20 @@ _REPEATED_PROTOCOL_SPECS = (
         2,
     ),
 )
+_EN_SELF_SUBJ = r"\b(?:our(?:\s+[a-z0-9\-]+){0,3}|we|this\s+(?:method|model|approach|paper|work|design)|it)\b"
+_EN_SELF_ADV = (
+    r"(?:\s+(?:still|currently|slightly|marginally|often|sometimes|can|may|does|do|"
+    r"is|are|remains?|nonetheless|nevertheless|yet|also))*"
+)
 _HIGH_SALIENCE_CAVEAT_RE = re.compile(
-    r"\b(?:CI\s+crosses\s+zero|closes\s+most\s+of\s+the\b[^.\n]{0,40}\bgap|"
-    r"falls\s+short|plateaus\s+near|not\s+an?\s+end-to-end|outperformed\s+by|"
-    r"lags\s+behind|still\s+trails|only\s+marginally)\b|"
-    r"置信区间跨零|并非端到端|落后于|仅微弱",
+    r"\b(?:(?:CI|confidence\s+interval)\s+(?:crosses|includes|spans)\s+zero|"
+    r"closes\s+most\s+of\s+the\b[^.!?]{0,60}\bgap|"
+    r"plateaus?\s+near|not\s+an?\s+end-to-end|only\s+marginally)\b|"
+    + _EN_SELF_SUBJ + _EN_SELF_ADV
+    + r"\s+(?:outperformed\s+by|falls?\s+short|lags?\s+behind|still\s+trails?|underperforms?|slower\s+than)\b|"
+    r"置信区间(?:跨零|包含零)|未达统计显著|并非端到端|不是端到端|仅微弱|"
+    r"(?:本文(?:方法|模型|框架|方案)?|本方法|本模型|我们(?:的方法|的模型)?)"
+    r"[^，。！？；\n]{0,12}(?:仍|依然|尚|略|明显)?(?:落后于|弱于|慢于|逊于)",
     re.I,
 )
 _NEG_CHECKLIST_RE = re.compile(
@@ -129,25 +138,44 @@ _NEG_CHECKLIST_RE = re.compile(
     r"(?:\bno\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\s*(?:/|,|;)\s*){2,}(?:and\s+|or\s+)?no\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\b",
     re.I,
 )
+_PROSE_ABBREV_RE = re.compile(
+    r"\b(?:et\s+al|e\.g|i\.e|vs|Figs?|Tabs?|Eqs?|Secs?|App|Refs?|No|pp|cf|approx|resp)\.",
+    re.I,
+)
 
 
-def _split_prose_sentences(text: str) -> list[tuple[int, str]]:
-    """Split LaTeX prose into (char_offset, sentence) pairs after stripping comments and section headers."""
+def _split_prose_sentences(text: str, *, base_offset: int = 0) -> list[tuple[int, str]]:
+    """Split LaTeX prose into (char_offset, sentence) pairs, protecting EN abbreviations and splitting CJK without spaces."""
     clean = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), text)
-    clean = re.sub(r"\\(?:section|subsection|subsubsection|paragraph|label)\*?\{[^}]*\}", lambda m: " " * len(m.group(0)), clean)
+    clean = re.sub(
+        r"\\(?:section|subsection|subsubsection|paragraph|label)\*?(?:\[[^\]]*\])?\{[^}]*\}",
+        lambda m: " " * len(m.group(0)),
+        clean,
+    )
     clean = re.sub(r"\\(?:begin|end)\{abstract\}", lambda m: " " * len(m.group(0)), clean)
+    # 1-to-1 character replacements preserve exact character offsets back into `text`.
+    safe = re.sub(r"(?<=\d)\.(?=\d)", "\x01", clean)
+    safe = _PROSE_ABBREV_RE.sub(lambda m: m.group(0).replace(".", "\x01"), safe)
+    safe = re.sub(r"\b([A-Za-z])\.(?=\s*[A-Za-z])", lambda m: m.group(1) + "\x01", safe)
+
     out: list[tuple[int, str]] = []
     start = 0
-    for m in re.finditer(r"(?<=[.!?。！？])\s+|\n\s*\n", clean):
-        seg = clean[start : m.start()].strip()
+    for m in re.finditer(r"(?<=[。！？])[”’」』）\)\]]*\s*|(?<=[.!?])[\"'”’\)\]]*\s+|\n\s*\n", safe):
+        seg_raw = clean[start : m.start()]
+        seg = seg_raw.strip()
         if seg:
-            off = clean.find(seg, start)
-            out.append((off if off >= 0 else start, seg))
+            off = start
+            while off < m.start() and clean[off].isspace():
+                off += 1
+            out.append((base_offset + off, seg))
         start = m.end()
-    tail = clean[start:].strip()
+    tail_raw = clean[start:]
+    tail = tail_raw.strip()
     if tail:
-        off = clean.find(tail, start)
-        out.append((off if off >= 0 else start, tail))
+        off = start
+        while off < len(clean) and clean[off].isspace():
+            off += 1
+        out.append((base_offset + off, tail))
     return out
 
 
@@ -257,13 +285,32 @@ def check_audit_scars(srcs, cfg, rep, *, strict_high_salience: bool = False):
             or ("abstract" in s.path.stem.lower())
             or ("\\begin{abstract}" in no_comments)
         )
-        is_concl = (s.path.name.lower() == concl_name) or ("conclusion" in s.path.stem.lower())
+        is_concl = (
+            (s.path.name.lower() == concl_name)
+            or ("conclusion" in s.path.stem.lower())
+            or bool(re.search(r"\\section\*?(?:\[[^\]]*\])?\{[^}]*(?:conclusion|结论)[^}]*\}", no_comments, re.I))
+        )
         if not (is_abs or is_concl):
             continue
-        sents = _split_prose_sentences(s.text)
-        if not sents:
-            continue
-        checked = [("abstract ending", sents[-2:])] if is_abs else [("conclusion opening", sents[:2])]
+        checked: list[tuple[str, list[tuple[int, str]]]] = []
+        if is_abs:
+            abs_m = re.search(r"\\begin\{abstract\}([\s\S]*?)\\end\{abstract\}", no_comments)
+            abs_sents = (
+                _split_prose_sentences(s.text[abs_m.start(1) : abs_m.end(1)], base_offset=abs_m.start(1))
+                if abs_m
+                else _split_prose_sentences(s.text)
+            )
+            if abs_sents:
+                checked.append(("abstract ending", abs_sents[-2:]))
+        if is_concl:
+            concl_m = re.search(r"\\section\*?(?:\[[^\]]*\])?\{[^}]*(?:conclusion|结论)[^}]*\}", no_comments, re.I)
+            concl_sents = (
+                _split_prose_sentences(s.text[concl_m.end() :], base_offset=concl_m.end())
+                if concl_m
+                else _split_prose_sentences(s.text)
+            )
+            if concl_sents:
+                checked.append(("conclusion opening", concl_sents[:2]))
         for slot_label, segs in checked:
             for off, seg in segs:
                 hm = _HIGH_SALIENCE_CAVEAT_RE.search(seg)
@@ -277,32 +324,82 @@ def check_audit_scars(srcs, cfg, rep, *, strict_high_salience: bool = False):
                     break
 
 
-_SECTION_HEAD_RE = re.compile(r"\\section\*?\{([^}]{1,120})\}")
+_SECTION_START_RE = re.compile(r"\\section\*?(?:\s*\[[^\]]*\])?\s*\{")
+_VENUE_PREFIX_RE = re.compile(r"^(icml|neurips|iclr|icme|cvpr|iccv|eccv)(?:\b|[\s\-_]*\d{2,4}\b)", re.I)
+
+
+def _iter_section_headings(text: str, cfg: dict):
+    """Yield (offset, plain_title) for \\section headings before any appendix/main-text-end marker."""
+    cutoff = len(text)
+    markers = [str(cfg["main_text_end_marker"])] if cfg.get("main_text_end_marker") else [
+        "\\label{en:main-text-end}",
+        "\\label{zh:main-text-end}",
+        "\\label{main-text-end}",
+    ]
+    for marker in markers:
+        pos = text.find(marker)
+        if 0 <= pos < cutoff:
+            cutoff = pos
+    app_m = re.search(r"\\appendix\b", text[:cutoff])
+    if app_m:
+        cutoff = app_m.start()
+
+    sub = text[:cutoff]
+    n = len(sub)
+    for m in _SECTION_START_RE.finditer(sub):
+        depth = 1
+        i = m.end()
+        limit = min(n, i + 240)
+        while i < limit and depth > 0:
+            ch = sub[i]
+            if ch == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            continue
+        raw_title = sub[m.end() : i - 1]
+        plain = re.sub(r"\\[A-Za-z]+\*?", " ", raw_title)
+        plain = re.sub(r"[{}]", " ", plain)
+        plain = " ".join(plain.split()).lower()
+        if plain:
+            yield m.start(), plain
 
 
 def check_section_order(srcs, cfg, rep):
     """Catch obvious venue section misplacement (e.g. Related Work wedged between Method and Experiments or after Conclusion)."""
-    venue = str(cfg.get("venue") or "").strip().lower()
-    if venue not in {"icml", "neurips", "iclr", "icme", "cvpr", "iccv", "eccv"}:
+    venue_raw = str(cfg.get("venue") or "").strip()
+    vm = _VENUE_PREFIX_RE.match(venue_raw)
+    if not vm:
         return
-    roles: list[tuple[str, str, int]] = []
+    venue = vm.group(1).lower()
+    pos: dict[str, int] = {}
+    loc: dict[str, str] = {}
+    seen_count = 0
     for s in srcs:
         if s.scope != "body":
             continue
         no_cmt = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), s.text)
-        for m in _SECTION_HEAD_RE.finditer(no_cmt):
-            title = m.group(1).strip().lower()
-            ln = line_of(s.text, m.start())
+        for off, title in _iter_section_headings(no_cmt, cfg):
+            ln = line_of(s.text, off)
+            role = None
             if "related" in title or "相关工作" in title:
-                roles.append(("related", f"{s.path.name}:{ln}", len(roles)))
+                role = "related"
             elif any(k in title for k in ("method", "approach", "framework", "方法")):
-                roles.append(("method", f"{s.path.name}:{ln}", len(roles)))
+                role = "method"
             elif any(k in title for k in ("experiment", "evaluation", "result", "实验")):
-                roles.append(("experiments", f"{s.path.name}:{ln}", len(roles)))
+                role = "experiments"
             elif any(k in title for k in ("conclusion", "结论")):
-                roles.append(("conclusion", f"{s.path.name}:{ln}", len(roles)))
-    pos = {r: idx for r, _, idx in roles}
-    loc = {r: where for r, where, _ in roles}
+                role = "conclusion"
+            if role is not None:
+                if role not in pos:
+                    pos[role] = seen_count
+                    loc[role] = f"{s.path.name}:{ln}"
+                seen_count += 1
     if "related" in pos and "method" in pos and "experiments" in pos:
         if pos["method"] < pos["related"] < pos["experiments"]:
             rep.warnings.append(
@@ -503,8 +600,14 @@ def check_layout(paper: Path, cfg: dict, labels: dict, rep: Report, *, render_pa
     doc = fitz.open(pdf)
     end_marker = str(cfg.get("main_text_end_marker") or "")
     end_match = re.search(r"\\label\{([^}]+)\}", end_marker)
-    end_label = end_match.group(1) if end_match else cfg.get("conclusion_label", "sec:conclusion")
-    end_entry = labels.get(end_label)
+    end_entry = None
+    if end_match:
+        end_entry = labels.get(end_match.group(1))
+    else:
+        for cand_lbl in ("en:main-text-end", "zh:main-text-end", "main-text-end", cfg.get("conclusion_label", "sec:conclusion")):
+            if cand_lbl in labels:
+                end_entry = labels[cand_lbl]
+                break
     main_pages = int(end_entry[1]) if end_entry and str(end_entry[1]).isdigit() else len(doc)
     main_pages = max(1, min(main_pages, len(doc)))
 

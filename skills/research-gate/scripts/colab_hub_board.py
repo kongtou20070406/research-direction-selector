@@ -256,6 +256,10 @@ def _parser():
     submit.add_argument("--table-plan", type=Path, default=None)
     submit.add_argument("--smoke", action=argparse.BooleanOptionalAction, default=True)
     submit.add_argument("--smoke-args", default="--smoke")
+    submit.add_argument("--max-pack-mb", type=float, default=50.0,
+                        help="fail fast before GPU allocation if packed upload exceeds this size in MB (0 disables)")
+    submit.add_argument("--force", action="store_true",
+                        help="bypass repeat-crash circuit breaker when resubmitting identical script/args")
     for flag in ("--expect-ckpt", "--expect-json", "--no-dispatch", "--no-daemon"):
         submit.add_argument(flag, action="store_true")
     for name in ("submit", "attach", "warm", "estimate", "status", "tick"):

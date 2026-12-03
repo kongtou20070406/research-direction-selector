@@ -15,9 +15,10 @@ if [[ "$PYTHON_BIN" == python3 ]] && ! command -v python3 >/dev/null 2>&1; then 
 
 REPO_ROOT=$PWD SCRIPT_REL="" SCRIPT_ARGS="" PACK_SPEC="" EXTRA_PACK="" DATA_FILES="" PIP_PACKAGES="" SETUP_CMD="" OUT_DIR=""
 GPU=L4 SNIPE_GPUS="" SNIPE_WAIT=0 SNIPE_INTERVAL=45 STRICT_GPU=0 HIGH_MEM=0
-DO_SMOKE=1 SMOKE_ARGS=--smoke EXPECT_CKPT=0 EXPECT_JSON=0 TIMEOUT=14400 POLL_SEC=45
+DO_SMOKE=1 SMOKE_ARGS=--smoke EXPECT_CKPT=0 EXPECT_JSON=0 TIMEOUT=14400 POLL_SEC=45 MAX_POLL_FAILURES="${COLAB_RUNNER_MAX_POLL_FAILURES:-20}"
 SESSION="colab_run_$(date +%H%M%S)_$$" TARGET_ACCOUNT="" USE_POOL=auto NOTIFY_LABEL="" NO_NOTIFY=0
 KEEP_SESSION=0 REMOTE_DIR="" ADOPT_SESSION=0 REATTACH=0 STOP_ON_SIGNAL=0
+HANDOFF_DIR="" TRAIN_OUT_REMOTE="" CLEANUP_HANDOFF=""
 
 usage() {
   cat <<'USAGE'
@@ -29,6 +30,8 @@ Usage: colab_runner.sh --script <relative.py> --out-dir <dir> [options]
   --smoke | --no-smoke   --smoke-args "<args>" --expect-ckpt --expect-json
   --timeout <sec> --poll-sec <sec> --session <name>
   --keep-session --remote-dir <absolute /content path> --adopt-session
+  --handoff-dir <absolute /content path> --train-out-remote <absolute /content path>
+  --cleanup-handoff <absolute /content path>
   --reattach --stop-on-signal
   --account <alias> --use-pool | --no-pool   --notify-label <label> --no-notify
 USAGE
@@ -73,6 +76,9 @@ while (( $# )); do
         --poll-sec) POLL_SEC=$2 ;;
         --session) SESSION=$2 ;;
         --remote-dir) REMOTE_DIR=$2 ;;
+        --handoff-dir) HANDOFF_DIR=$2 ;;
+        --train-out-remote) TRAIN_OUT_REMOTE=$2 ;;
+        --cleanup-handoff) CLEANUP_HANDOFF=$2 ;;
         --account) TARGET_ACCOUNT=$2 ;;
         --notify-label) NOTIFY_LABEL=$2 ;;
         *) fail "unknown argument: $1" ;;
@@ -88,15 +94,18 @@ else
   [[ -n "$SCRIPT_REL" && -n "$OUT_DIR" ]] || { usage >&2; exit 2; }
 fi
 [[ "$SESSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "invalid session name: $SESSION"
-if [[ -n "$REMOTE_DIR" ]]; then
-  [[ "$REMOTE_DIR" =~ ^/content/[-A-Za-z0-9_.]+(/[-A-Za-z0-9_.]+)*$ &&
-     "$REMOTE_DIR" != *..* && "$REMOTE_DIR/" != */./* ]] || fail "invalid --remote-dir: $REMOTE_DIR"
-fi
+for _rpath in "$REMOTE_DIR" "$HANDOFF_DIR" "$TRAIN_OUT_REMOTE" "$CLEANUP_HANDOFF"; do
+  if [[ -n "$_rpath" ]]; then
+    [[ "$_rpath" =~ ^/content/[-A-Za-z0-9_.]+(/[-A-Za-z0-9_.]+)*$ &&
+       "$_rpath" != *..* && "$_rpath/" != */./* ]] || fail "invalid remote /content path: $_rpath"
+  fi
+done
 [[ "$ADOPT_SESSION" == 0 || "$KEEP_SESSION" == 1 ]] || fail "--adopt-session requires --keep-session"
 for number in "$SNIPE_WAIT" "$SNIPE_INTERVAL" "$TIMEOUT" "$POLL_SEC"; do
   [[ "$number" =~ ^(0|[1-9][0-9]*)$ ]] || fail "seconds must be non-negative integers: $number"
 done
 (( POLL_SEC > 0 && SNIPE_INTERVAL > 0 )) || fail "poll and snipe intervals must be positive"
+[[ "$MAX_POLL_FAILURES" =~ ^[1-9][0-9]*$ ]] || fail "MAX_POLL_FAILURES must be a positive integer: $MAX_POLL_FAILURES"
 if [[ "$USE_POOL" == auto ]]; then
   USE_POOL=0
   if command -v "$COLAB_POOL" >/dev/null 2>&1; then USE_POOL=1; fi
@@ -110,7 +119,7 @@ STAGE="$TMP_WORK/stage"
 TAR_PATH="$TMP_WORK/bundle.tar.gz"
 PACK_SPEC="${PACK_SPEC:-$SCRIPT_REL}"
 REMOTE="${REMOTE_DIR:-/content/$SESSION}"
-SESSION_ALLOCATED=0 SESSION_STOPPED=0 RESULTS_FETCHED=0 SALVAGE_DONE=0 DETACHED_BY_SIGNAL=0
+SESSION_ALLOCATED=0 SESSION_STOPPED=0 RESULTS_FETCHED=0 SALVAGE_DONE=0 DETACHED_BY_SIGNAL=0 DETACHED_POLL_LOSS=0
 
 run_session_cmd() {
   local action=$1 rc retries=3
@@ -178,8 +187,11 @@ import shutil
 import signal
 
 root = Path("$REMOTE")
+handoff_dir = "$HANDOFF_DIR"
+cleanup_handoff = "$CLEANUP_HANDOFF"
 pid_path = root / "worker.pid"
-if pid_path.is_file() and not (root / "run.rc").is_file():
+rc_path = root / "run.rc"
+if pid_path.is_file() and not rc_path.is_file():
     pid = int(pid_path.read_text(encoding="utf-8"))
     if pid <= 1:
         raise ValueError(f"invalid worker PID: {pid}")
@@ -187,6 +199,12 @@ if pid_path.is_file() and not (root / "run.rc").is_file():
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         print(f"Worker group {pid} already exited")
+if handoff_dir and rc_path.is_file() and rc_path.read_text(encoding="utf-8").strip() == "0" and (root / "runs").is_dir():
+    handoff = Path(handoff_dir)
+    if handoff.exists():
+        shutil.rmtree(handoff, ignore_errors=True)
+    handoff.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(root / "runs"), str(handoff))
 shutil.rmtree(root, ignore_errors=True)
 if root.exists() or root.is_symlink():
     raise RuntimeError(f"remote workdir could not be removed: {root}")
@@ -195,6 +213,8 @@ for kind in ("bundle", "salvage", "runs_out", "checkpoints", "snapshot"):
     archive.unlink(missing_ok=True)
     for partial in root.parent.glob(f"{archive.name}.*.tmp"):
         partial.unlink(missing_ok=True)
+if cleanup_handoff:
+    shutil.rmtree(Path(cleanup_handoff), ignore_errors=True)
 PY
   run_session_with_timeout 60 exec --timeout 45 -f "$TMP_WORK/clean_remote.py"
 }
@@ -204,6 +224,11 @@ cleanup() {
   trap - EXIT
   if [[ "$DETACHED_BY_SIGNAL" == 1 && "$STOP_ON_SIGNAL" == 0 ]]; then
     printf '[colab_runner] Detached by local signal (%d); leaving remote session %s running for --reattach\n' "$rc" "$SESSION" >&2
+    rm -rf -- "$TMP_WORK"
+    exit "$rc"
+  fi
+  if [[ "$DETACHED_POLL_LOSS" == 1 ]]; then
+    printf '[colab_runner] Detached after persistent poll loss (%d); leaving remote session %s running for --reattach\n' "$rc" "$SESSION" >&2
     rm -rf -- "$TMP_WORK"
     exit "$rc"
   fi
@@ -477,6 +502,10 @@ def run():
         with log_path.open("ab", buffering=0) as log:
             env = dict(os.environ, COLAB_OUT_DIR=str(runs), COLAB_DATA_DIR=str(root / "data"),
                        COLAB_CACHE_DIR=str(cache_dir), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
+            train_out = root / "train_out"
+            if train_out.exists():
+                env["COLAB_TRAIN_OUT_DIR"] = str(train_out)
+                env["RDS_TRAIN_OUT_DIR"] = str(train_out)
             if packages:
                 subprocess.run([sys.executable, "-m", "pip", "install", *packages], cwd=root, env=env,
                                stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -541,19 +570,21 @@ if __name__ == "__main__":
     run()
 PY
 
-"$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" "$SETUP_CMD" > "$TMP_WORK/start.py" <<'PY'
+"$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" "$SETUP_CMD" "$TRAIN_OUT_REMOTE" > "$TMP_WORK/start.py" <<'PY'
 import json
 from pathlib import Path
 import shlex
 import sys
 
-worker, remote, script, extra, packages, setup_cmd = sys.argv[1:]
+worker, remote, script, extra, packages, setup_cmd, train_out_remote = sys.argv[1:]
 print(f"remote = {remote!r}")
+print(f"train_out_remote = {train_out_remote!r}")
 print(f"worker_source = {Path(worker).read_text(encoding='utf-8')!r}")
 print(f"config = {json.dumps([script, shlex.split(extra), shlex.split(packages), setup_cmd])!r}")
 PY
 cat >> "$TMP_WORK/start.py" <<'PY'
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -562,6 +593,11 @@ root = Path(remote)
 root.mkdir(parents=True, exist_ok=True)
 with tarfile.open(root.with_name(f"{root.name}_bundle.tar.gz")) as bundle:
     bundle.extractall(root, filter="data")
+if train_out_remote and Path(train_out_remote).is_dir() and not (root / "train_out").exists():
+    try:
+        (root / "train_out").symlink_to(Path(train_out_remote), target_is_directory=True)
+    except OSError:
+        shutil.copytree(train_out_remote, root / "train_out", dirs_exist_ok=True)
 worker = root / "_worker_wrapper.py"
 worker.write_text(worker_source, encoding="utf-8")
 (root / "_runner_config.json").write_text(config, encoding="utf-8")
@@ -629,7 +665,11 @@ while true; do
     RUNNING) poll_failures=0 ;;
     *) poll_failures=$((poll_failures + 1)) ;;
   esac
-  (( poll_failures < 3 )) || fail "worker status unavailable after $poll_failures attempts"
+  if ! (( poll_failures < MAX_POLL_FAILURES )); then
+    DETACHED_POLL_LOSS=1
+    printf '[colab_runner] worker status unavailable after %d attempts; detaching for --reattach\n' "$poll_failures" >&2
+    exit 75
+  fi
   if [[ -n "$sync" && "$sync" != "$last_sync" ]]; then
     mkdir -p "$OUT_ABS/_checkpoints"
     if run_session_with_timeout 180 download "${REMOTE}_checkpoints.tar.gz" "$TMP_WORK/checkpoints.tar.gz" &&
@@ -640,6 +680,13 @@ while true; do
     fi
   fi
   delay=$POLL_SEC
+  if (( poll_failures > 0 )); then
+    shift_exp=$(( poll_failures > 3 ? 2 : poll_failures - 1 ))
+    delay=$(( POLL_SEC << shift_exp ))
+    max_delay=$(( POLL_SEC * 4 ))
+    if (( max_delay > 180 )); then max_delay=180; fi
+    if (( delay > max_delay )); then delay=$max_delay; fi
+  fi
   if (( TIMEOUT > 0 )); then
     remaining=$((TIMEOUT - (SECONDS - started)))
     (( remaining > 0 )) || fail "worker timed out after ${TIMEOUT}s"

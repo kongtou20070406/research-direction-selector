@@ -53,11 +53,23 @@ from paper_gate_checks import (  # noqa: E402
 )
 
 
+def _find_main_text_end(text: str, cfg: dict) -> int:
+    explicit = cfg.get("main_text_end_marker")
+    if explicit:
+        return text.find(str(explicit))
+    for marker in ("\\label{en:main-text-end}", "\\label{zh:main-text-end}", "\\label{main-text-end}"):
+        pos = text.find(marker)
+        if pos >= 0:
+            return pos
+    app_m = re.search(r"\\appendix\b", text)
+    return app_m.start() if app_m else -1
+
+
 def load_sources(paper: Path, cfg: dict) -> list[Src]:
     main = paper / cfg["main_tex"]
     raw = main.read_text(encoding="utf-8")
     text = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), raw)
-    marker = text.find(cfg.get("main_text_end_marker", "\\label{en:main-text-end}"))
+    marker = _find_main_text_end(text, cfg)
     a0, a1 = text.find("\\begin{abstract}"), text.find("\\end{abstract}")
     srcs = []
     for m in re.finditer(r"\\input\{([^}]+)\}", text):
@@ -622,6 +634,7 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
         step_results.append((f"paper_gate({cfg_p.name})", proc.returncode, (proc.stdout + proc.stderr).strip()))
 
     # 2. Run sentence clarity & formal checks on post-fix files
+    primary_cfg = json.loads(cfgs[0].read_text(encoding="utf-8"))
     bilingual = (
         ((latex_dir / "sections_en").is_dir() and (latex_dir / "sections_zh").is_dir())
         or ((draft_root / "sections_en").is_dir() and (draft_root / "sections_zh").is_dir())
@@ -631,7 +644,6 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
         if bilingual:
             c_cmd = [*py_cmd, str(clarity_py), "--draft-dir", str(draft_root), "--submission-mode", "--strict-deai"]
         else:
-            primary_cfg = json.loads(cfgs[0].read_text(encoding="utf-8"))
             sec_files = [str(s.path) for s in load_sources(latex_dir, primary_cfg) if s.scope != "back"]
             c_cmd = [*py_cmd, str(clarity_py), *sec_files, "--submission-mode", "--strict-deai"] if sec_files else []
         if c_cmd:
@@ -640,6 +652,29 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
 
     if bilingual and formal_py.is_file():
         f_cmd = [*py_cmd, str(formal_py), "--draft-dir", str(draft_root)]
+        bindings_path: Path | None = None
+        cfg_bindings = primary_cfg.get("ledger_bindings")
+        if isinstance(cfg_bindings, str) and cfg_bindings.strip():
+            cand = Path(cfg_bindings)
+            if cand.is_absolute():
+                bindings_path = cand
+            elif (latex_dir / cand).is_file():
+                bindings_path = latex_dir / cand
+            elif (draft_root / cand).is_file():
+                bindings_path = draft_root / cand
+            else:
+                bindings_path = latex_dir / cand
+        else:
+            for cand in (
+                latex_dir / "ledger_bindings.json",
+                draft_root / "ledger_bindings.json",
+                latex_dir.parent / "ledger_bindings.json",
+            ):
+                if cand.is_file():
+                    bindings_path = cand
+                    break
+        if bindings_path is not None:
+            f_cmd += ["--ledger-bindings", str(bindings_path)]
         if a.no_sorry:
             f_cmd += ["--require-headline-bindings", "--require-body-bindings"]
         proc = subprocess.run(f_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, **win_kw)
@@ -687,8 +722,10 @@ def main() -> int:
     if a.check_bundle is not None:
         res = check_submission_archive(a.check_bundle)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res["ok"]:
+            return 1
         if a.paper_dir is None:
-            return 0 if res["ok"] else 1
+            return 0
     if a.paper_dir is None:
         ap.error("paper_dir is required unless --check-bundle is used standalone")
     if a.milestone:

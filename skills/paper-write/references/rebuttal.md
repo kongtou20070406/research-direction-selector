@@ -25,14 +25,14 @@ Ledger entry: `id` (`R1-C2`, `AC-C1`), `source`, verbatim `quote`, `concern`, `s
 4. Draft the replies. Start each paragraph with its tag, e.g. `[R1-C2]`. Answer the concern in the first sentence, give evidence second and the paper change third. Concede valid points. Promise only what the ledger records. The AC note lists changes, the evidence behind them and any remaining disagreement. Chinese editing copies are fine; the submitted text is English.
 5. Run `check_rebuttal.py check rebuttal --forbid <terms>` until it prints PASS. It checks quotes, tag coverage, character limits, promises, `done` locations, experiment evidence, number bindings, forbidden terms and the source snapshot.
 6. Revise the paper. LaTeX papers run `paper_gate.py`. Build a latexdiff PDF and look at every changed page. Keep the page count and main-text end page within the venue limit.
-7. Send one editorial reviewer `QA.json`, the ledger, the replies and the reviews, not the whole paper. The reviewer judges only what the script cannot: whether each reply answers its concern, tone, and missing concessions. Findings use the Tier 2 schema in [SKILL.md](../SKILL.md).
+7. Send one editorial reviewer `QA.json`, the ledger, the replies and the reviews, not the whole paper. The reviewer judges only what the script cannot: whether each reply answers its concern, tone, and missing concessions. Findings use the schema in [latex-terms-and-evidence.md](latex-terms-and-evidence.md#milestone-gate-and-freeze-review-protocol).
 
 ## Hypothetical or real objection
 
 When a reviewer or the researcher raises a methodological or positioning objection (e.g., questioning global receptive field, baseline class, or model category), verify raw evidence before drafting any defense:
 1. List the complete metric column from the manuscript's tables, including every baseline that scores higher on that metric.
 2. Check whether the evaluation yardstick assumed by the objection holds for this task, citing measured evidence on both sides.
-3. Locate the manuscript sentence that invited the objection and narrow or delete it by default; add explanatory text only when the claim holds across the full column in step 1. Place protocol specs in Experimental Setup, per-clip extremes in Appendix tables, and scope limits in §7 instead of stapling internal audit words (`locally archived`, parameter-key counts) or early-caption disclaimer brackets onto main prose (see [revision-and-descarring.md](revision-and-descarring.md)). Before replying, run one read-only `scripts/dispatch_gpt.py -m independent-reviewer -s read-only` check on the question, sections, and tables without passing the Lead's draft.
+3. Locate the sentence that invited the objection: trim genuine overclaims, without weakening valid motivation, verified regime trade-offs, Abstract closing, or Conclusion opening to placate a hostile critique. Put protocol specs in Setup, per-clip extremes in Appendix tables, and scope limits in §7 instead of stapling audit words (`locally archived`, key counts) or early-caption disclaimers onto prose ([revision-and-descarring.md](revision-and-descarring.md)). Before replying, run read-only `scripts/dispatch_gpt.py -m independent-reviewer -s read-only` on the question, sections, and tables without passing the Lead's draft.
 
 ## Writing rules
 

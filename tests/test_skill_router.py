@@ -279,24 +279,30 @@ def test_objection_subroute_fires_even_when_paper_write_is_in_cooldown(tmp_path,
     # Turn 2: paper-write is inside 12-turn cooldown, yet a reviewer objection prompt still surfaces rebuttal.md
     t2 = sr._turn_context_for_session("审稿人质疑我们不是真正的全局感受野怎么办", "", None, "sess-obj", now=120.0)
     assert "rebuttal.md#hypothetical-or-real-objection" in t2
+    assert "hostile critiques gut motivation/Abstract/Conclusion" in t2
 
 
 def test_plain_style_note_default_and_profile_override(tmp_path, monkeypatch):
     assert sr.PLAIN_STYLE_NOTE.isascii()
     assert len(sr.PLAIN_STYLE_NOTE.split()) <= 25
     assert sr.message([]) == ""
-    default_msg = sr.message(sr.route("改一下摘要", TRIG))
+    non_manuscript = "帮我跑个实验试试这个想法"
+    default_msg = sr.message(sr.route(non_manuscript, TRIG))
     assert default_msg.splitlines()[-1] == sr.PLAIN_STYLE_NOTE
+    # Pure paper-write / latex-typeset turns omit plain_style_note to avoid chat-to-manuscript bleed
+    assert sr.PLAIN_STYLE_NOTE not in sr.message(sr.route("改一下摘要", TRIG))
+    assert sr.PLAIN_STYLE_NOTE not in sr.message(sr.route("帮我修一下双栏公式溢出和三线表排版", TRIG))
 
     prof_custom = tmp_path / "profile_custom.json"
     prof_custom.write_text(json.dumps({"plain_style_note": "Custom plain style line."}, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setenv("RDS_PROFILE", str(prof_custom))
-    assert sr.message(sr.route("改一下摘要", TRIG)).splitlines()[-1] == "Custom plain style line."
+    assert sr.message(sr.route(non_manuscript, TRIG)).splitlines()[-1] == "Custom plain style line."
+    assert "Custom plain style line." not in sr.message(sr.route("改一下摘要", TRIG))
 
     prof_empty = tmp_path / "profile_empty.json"
     prof_empty.write_text(json.dumps({"plain_style_note": ""}, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setenv("RDS_PROFILE", str(prof_empty))
-    suppressed = sr.message(sr.route("改一下摘要", TRIG))
+    suppressed = sr.message(sr.route(non_manuscript, TRIG))
     assert "Custom plain style line." not in suppressed and sr.PLAIN_STYLE_NOTE not in suppressed
 
 
@@ -375,6 +381,28 @@ def test_midrun_user_turn_detection_and_agy_hook(tmp_path, monkeypatch):
     auto_hook = sr.agy_hook({"conversationId": "conv-bg", "lastUserInput": msg_wakeup, "transcriptPath": str(tfile)})
     assert "[Mid-Run User Message]" not in json.dumps(auto_hook, ensure_ascii=False)
     assert sr.route(msg_wakeup, TRIG) == []
+
+    # 7. Trailing [swarm] / [board] SYSTEM_MESSAGE wakeup with no subsequent USER_INPUT must NEVER trigger mid-run
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>check status</USER_REQUEST>"},
+        {"type": "SYSTEM_MESSAGE", "content": "[swarm] new board message #5"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "check status", is_new_prompt=True) is False
+    assert sr.detect_midrun_user_turn(tfile, "[swarm] new board message #5", is_new_prompt=True) is False
+    assert sr.route("[swarm] new board message #5", TRIG) == []
+    assert sr.route("[board] #5 done", TRIG) == []
+    # Genuine user question mentioning [swarm] mid-sentence still routes normally
+    assert "paper-write" in skills("帮我改一下论文摘要里关于 [swarm] 的说明")
+    # Genuine user interrupt arriving AFTER a [swarm] SYSTEM_MESSAGE still triggers mid-run
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "SYSTEM_MESSAGE", "content": "[swarm] new board message #5"},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>wait check X</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "wait check X") is True
 
 
 def test_handoff_and_whitebox_subroute_fires_inside_research_gate_cooldown(tmp_path, monkeypatch):
@@ -534,4 +562,51 @@ def test_warm_short_ack_fast_path_skips_brief_builder_until_file_changes(tmp_pat
     nb.write_text("# Note\n- baseline 0.10\n- new mechanism 0.18\n", encoding="utf-8")
     t3 = sr._turn_context_for_session("做吧", str(proj), None, "sess-fast", now=5060.0)
     assert len(calls) == 2 and "new mechanism 0.18" in t3
+
+
+def test_workflow_updates_en_zh_dedup_and_marks_only_emitted_ids_seen(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_dedup.json"))
+    en_file = tmp_path / "en_updates.jsonl"
+    zh_file = tmp_path / "zh_updates.jsonl"
+    en_file.write_text(json.dumps({"id": "20261201-base", "date": "2026-12-01", "summary": "EN base"}) + "\n", encoding="utf-8")
+    zh_file.write_text("", encoding="utf-8")
+    monkeypatch.setenv("RDS_WORKFLOW_UPDATES", f"{en_file}{os.pathsep}{zh_file}")
+
+    # Turn 1 seeds baseline
+    sr._turn_context_for_session("开始", "", None, "sess-dedup", now=100.0)
+
+    # Append matching ID + YYYYMMDD-zh- paired ID + 7 total unseen entries (> WORKFLOW_HOT_MAX_ITEMS=5)
+    en_rows = [
+        {"id": "20261201-base", "date": "2026-12-01", "summary": "EN base"},
+        {"id": "20261203-shared-id", "date": "2026-12-03", "summary": "EN shared text"},
+        {"id": "20261203-paired-gate", "date": "2026-12-03", "summary": "EN paired text"},
+        *[
+            {"id": f"20261203-batch-{i}", "date": "2026-12-03", "summary": f"batch item {i}"}
+            for i in range(1, 6)
+        ],
+    ]
+    zh_rows = [
+        {"id": "20261203-shared-id", "date": "2026-12-03", "summary": "ZH shared overlay"},
+        {"id": "20261203-zh-paired-gate", "date": "2026-12-03", "summary": "ZH paired overlay"},
+    ]
+    en_file.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in en_rows) + "\n", encoding="utf-8")
+    zh_file.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in zh_rows) + "\n", encoding="utf-8")
+
+    # Turn 2 delivers first 5 (with ZH overlay winning over EN duplicates) without silently dropping items 4 & 5
+    t2 = sr._turn_context_for_session("下一步", "", None, "sess-dedup", now=120.0)
+    assert "ZH shared overlay" in t2 and "EN shared text" not in t2
+    assert "ZH paired overlay" in t2 and "EN paired text" not in t2
+    assert "batch item 1" in t2 and "batch item 3" in t2
+    assert "batch item 4" not in t2 and "batch item 5" not in t2
+
+    # Turn 3 delivers the remaining 2 items instead of having marked them seen prematurely
+    t3 = sr._turn_context_for_session("继续", "", None, "sess-dedup", now=140.0)
+    assert "batch item 4" in t3 and "batch item 5" in t3
+    assert "ZH shared overlay" not in t3
+
+    # Turn 4 is silent
+    t4 = sr._turn_context_for_session("好", "", None, "sess-dedup", now=160.0)
+    assert "[Workflow Update]" not in t4
 

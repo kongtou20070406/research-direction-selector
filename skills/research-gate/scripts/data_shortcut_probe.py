@@ -13,8 +13,7 @@ import json
 import re
 import sys
 from pathlib import Path
-
-import numpy as np
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -22,7 +21,9 @@ STATE_CANDIDATES = ("states", "state", "obs", "observations", "block_xy", "s")
 ACTION_CANDIDATES = ("actions", "action", "act", "a")
 
 
-def _pick_array(npz: np.lib.npyio.NpzFile, explicit: str | None, candidates: tuple[str, ...], role: str) -> tuple[str, np.ndarray]:
+def _pick_array(npz: Any, explicit: str | None, candidates: tuple[str, ...], role: str) -> tuple[str, Any]:
+    import numpy as np
+
     if explicit:
         if explicit not in npz.files:
             raise KeyError(f"{role} key {explicit!r} not in {npz.files}")
@@ -34,8 +35,10 @@ def _pick_array(npz: np.lib.npyio.NpzFile, explicit: str | None, candidates: tup
     raise KeyError(f"could not infer {role} key from {npz.files}; pass --{role}-key explicitly")
 
 
-def _ridge_r2(x: np.ndarray, y: np.ndarray, l2: float = 1e-2) -> float:
+def _ridge_r2(x: Any, y: Any, l2: float = 1e-2) -> float:
     """Closed-form out-of-fold / held-out 2-split ridge R^2 for y given x."""
+    import numpy as np
+
     n = x.shape[0]
     if n < 8:
         return 0.0
@@ -59,7 +62,9 @@ def _ridge_r2(x: np.ndarray, y: np.ndarray, l2: float = 1e-2) -> float:
     return float(max(-1.0, min(1.0, 1.0 - ss_res / ss_tot)))
 
 
-def _max_abs_corr(a: np.ndarray, ds: np.ndarray) -> float:
+def _max_abs_corr(a: Any, ds: Any) -> float:
+    import numpy as np
+
     a2 = a.reshape(a.shape[0], -1)
     s2 = ds.reshape(ds.shape[0], -1)
     ac = a2 - a2.mean(axis=0, keepdims=True)
@@ -75,14 +80,20 @@ def _max_abs_corr(a: np.ndarray, ds: np.ndarray) -> float:
 
 
 def probe_arrays(
-    s_train: np.ndarray,
-    a_train: np.ndarray,
-    s_eval: np.ndarray,
-    a_eval: np.ndarray,
+    s_train: Any,
+    a_train: Any,
+    s_eval: Any,
+    a_eval: Any,
     *,
     max_r2_gap: float = 0.15,
     max_corr_gap: float = 0.25,
 ) -> dict:
+    import numpy as np
+
+    s_train = np.asarray(s_train, dtype=np.float64)
+    a_train = np.asarray(a_train, dtype=np.float64)
+    s_eval = np.asarray(s_eval, dtype=np.float64)
+    a_eval = np.asarray(a_eval, dtype=np.float64)
     t_steps = min(s_train.shape[1] - 1, a_train.shape[1], s_eval.shape[1] - 1, a_eval.shape[1])
     if t_steps < 1:
         raise ValueError("trajectories need at least 2 states and 1 action step")
@@ -123,25 +134,61 @@ def probe_arrays(
     }
 
 
+def run_probe(
+    train_path: str | Path,
+    eval_path: str | Path,
+    *,
+    state_key: str | None = None,
+    action_key: str | None = None,
+    max_r2_gap: float = 0.15,
+    max_corr_gap: float = 0.25,
+) -> dict:
+    """Load train/eval ``.npz`` trajectory archives and run the closed-loop shortcut probe."""
+    import numpy as np
+
+    with np.load(Path(train_path)) as tr, np.load(Path(eval_path)) as ev:
+        sk_tr, s_tr = _pick_array(tr, state_key, STATE_CANDIDATES, "state")
+        ak_tr, a_tr = _pick_array(tr, action_key, ACTION_CANDIDATES, "action")
+        _, s_ev = _pick_array(ev, state_key or sk_tr, STATE_CANDIDATES, "state")
+        _, a_ev = _pick_array(ev, action_key or ak_tr, ACTION_CANDIDATES, "action")
+    report = probe_arrays(s_tr, a_tr, s_ev, a_ev, max_r2_gap=max_r2_gap, max_corr_gap=max_corr_gap)
+    report["state_key"] = sk_tr
+    report["action_key"] = ak_tr
+    return report
+
+
 def check_stage2_oof_leak(
     train_score: float,
     val_score: float,
     *,
     max_gap: float = 0.10,
+    max_rel_gap: float = 0.15,
     higher_is_better: bool = True,
 ) -> dict:
     """Detect Stage-1->Stage-2 in-sample memorization leaks before training Stage-2 heads."""
-    gap = (train_score - val_score) if higher_is_better else (val_score - train_score)
-    ok = gap <= max_gap
-    return {
+    tr = float(train_score)
+    va = float(val_score)
+    gap = (tr - va) if higher_is_better else (va - tr)
+    scale = max(abs(tr), abs(va))
+    rel_gap = 0.0 if abs(gap) <= 1e-9 or scale <= 1e-12 else (gap / scale)
+    if scale > 1.0:
+        ok = rel_gap <= max_rel_gap
+    else:
+        ok = (gap <= max_gap) and (rel_gap <= max_rel_gap)
+    res: dict[str, Any] = {
         "ok": ok,
         "mode": "stage2_oof_leak",
-        "train_score": round(float(train_score), 4),
-        "val_score": round(float(val_score), 4),
-        "gap": round(float(gap), 4),
+        "train_score": round(tr, 4),
+        "val_score": round(va, 4),
+        "gap": round(gap, 4),
+        "rel_gap": round(rel_gap, 4),
         "max_gap": max_gap,
+        "max_rel_gap": max_rel_gap,
         "action": "OK" if ok else "rebuild Stage-2 cache with K-fold OOF predictions before training",
     }
+    if gap < 0 and (-rel_gap) > max_rel_gap:
+        res["warning"] = "val_score beats train_score by a wide margin; verify --lower-is-better direction"
+    return res
 
 
 def check_tuning_stall(
@@ -151,11 +198,26 @@ def check_tuning_stall(
     window: int = 2,
     higher_is_better: bool = True,
 ) -> dict:
-    """Block blind micro-tuning when the last `window` consecutive runs fail to beat `min_delta`."""
-    if len(scores) < window + 1:
-        return {"ok": True, "mode": "tuning_stall", "runs": len(scores), "stalled_steps": 0, "action": "OK"}
-    tail = scores[-(window + 1):]
-    deltas = [(tail[i + 1] - tail[i]) if higher_is_better else (tail[i] - tail[i + 1]) for i in range(window)]
+    """Block blind micro-tuning when the last `window` runs fail to beat the running best prior score by `min_delta`."""
+    win = max(1, int(window))
+    if len(scores) < win + 1:
+        res: dict[str, Any] = {
+            "ok": True,
+            "mode": "tuning_stall",
+            "runs": len(scores),
+            "stalled_steps": 0,
+            "action": "OK",
+        }
+        if not scores:
+            res["warning"] = "no matching metric entries found"
+        return res
+    start = len(scores) - win
+    deltas: list[float] = []
+    for idx in range(start, len(scores)):
+        prior = scores[:idx]
+        best_prior = max(prior) if higher_is_better else min(prior)
+        gain = (scores[idx] - best_prior) if higher_is_better else (best_prior - scores[idx])
+        deltas.append(gain)
     stalled = all(d < min_delta for d in deltas)
     return {
         "ok": not stalled,
@@ -168,19 +230,22 @@ def check_tuning_stall(
 
 
 _TABLE_REF_RE = re.compile(
-    r"\b(?:Table|Tab\.?|Figure|Fig\.?)\s*\d+\b|表\s*\d+|主表|图\s*\d+|\b(?:Claim|Contribution)\b|核心贡献|论文表",
+    r"\b(?:Table|Tab\.?|Figure|Fig\.?)\s*\d+\b|\\begin\{table\*?\}|表\s*\d+|主表|图\s*\d+|\b(?:Claims?|Contributions?)\b|核心贡献|论文表",
     re.I,
 )
 _BASELINE_RE = re.compile(
-    r"\b(?:baseline|control|SOTA|ablation|zero-action|T\s*=\s*1)\b|基线|对照|消融|零动作|\\begin\{tabular\}",
+    r"\b(?:baselines?|controls?|SOTA|ablations?|zero-action|T\s*=\s*1)\b|基线|对照|消融|零动作|\\begin\{tabular\*?\}",
     re.I,
 )
 _METRIC_DIR_RE = re.compile(
-    r"[↑↓]|\\(?:up|down)arrow|\b(?:higher|lower)\s+is\s+better\b|越大越好|越小越好|越高越好|越低越好",
+    r"[↑↓]|\\(?:up|down)arrow|\b(?:higher|lower)\s+(?:is\s+)?better\b|越大越好|越小越好|越高越好|越低越好",
     re.I,
 )
 _PROTOCOL_RE = re.compile(
-    r"\b(?:seeds?|3-seed|FP32|BF16|ms|latency|VRAM|FLOPs|MACs|E\[T\])\b|种子|三种子|时延|显存|算力",
+    r"\b(?:seeds?|3-seed|FP32|BF16|FP16|latency|VRAM)\b"
+    r"|\b\d*(?:\.\d+)?\s*(?:ms|[KMGTP]?FLOPs|[KMGTP]?MACs)\b"
+    r"|\bE\[T\]"
+    r"|种子|三种子|时延|显存|算力",
     re.I,
 )
 
@@ -195,10 +260,11 @@ def check_stage2_table_plan(
     stage_norm = (stage or "stage2").strip().lower()
     if stage_norm in {"explore", "stage1"}:
         return {"ok": True, "mode": "stage2_table_plan", "stage": stage_norm, "exempt": True, "missing": [], "action": "OK"}
-    resolved = plan_path
+    resolved = Path(plan_path) if plan_path is not None else None
     if resolved is None and repo_root is not None:
-        for rel in ("TABLE_PLAN.md", "docs/table_plan.md", "NOTEBOOK.md"):
-            cand = repo_root / rel
+        root = Path(repo_root)
+        for rel in ("TABLE_PLAN.md", "docs/table_plan.md"):
+            cand = root / rel
             if cand.is_file():
                 resolved = cand
                 break
@@ -247,27 +313,32 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--train-score", type=float, default=None)
     ap.add_argument("--val-score", type=float, default=None)
     ap.add_argument("--max-oof-gap", type=float, default=0.10)
+    ap.add_argument("--max-rel-gap", type=float, default=0.15)
     ap.add_argument("--check-stall-history", type=Path, default=None, help="JSONL run history to check consecutive low-gain stall")
     ap.add_argument("--metric-key", default="val_score")
     ap.add_argument("--min-delta", type=float, default=0.005)
     ap.add_argument("--window", type=int, default=2)
     ap.add_argument("--lower-is-better", action="store_true")
     ap.add_argument("--check-table-plan", type=Path, default=None, help="Verify Stage-2 main-table skeleton / card alignment")
-    ap.add_argument("--stage", choices=("explore", "stage1", "stage2"), default="stage2")
+    ap.add_argument("--stage", choices=("explore", "stage1", "stage2"), default=None)
     args = ap.parse_args(argv)
-    if args.check_table_plan is not None or args.stage in ("explore", "stage1"):
-        if args.check_table_plan is not None or (args.train is None and args.eval is None and not args.check_oof_gap and args.check_stall_history is None):
-            rep = check_stage2_table_plan(args.check_table_plan, stage=args.stage)
-            print(json.dumps(rep, indent=2, ensure_ascii=False))
-            return 0 if rep["ok"] else 1
+
+    reports: list[dict] = []
+    if args.check_table_plan is not None or args.stage is not None:
+        effective_stage = args.stage or "stage2"
+        reports.append(check_stage2_table_plan(args.check_table_plan, stage=effective_stage, repo_root=Path.cwd()))
     if args.check_oof_gap:
         if args.train_score is None or args.val_score is None:
             ap.error("--check-oof-gap requires --train-score and --val-score")
-        rep = check_stage2_oof_leak(
-            args.train_score, args.val_score, max_gap=args.max_oof_gap, higher_is_better=not args.lower_is_better
+        reports.append(
+            check_stage2_oof_leak(
+                args.train_score,
+                args.val_score,
+                max_gap=args.max_oof_gap,
+                max_rel_gap=args.max_rel_gap,
+                higher_is_better=not args.lower_is_better,
+            )
         )
-        print(json.dumps(rep, indent=2, ensure_ascii=False))
-        return 0 if rep["ok"] else 1
     if args.check_stall_history is not None:
         scores = []
         for ln in args.check_stall_history.read_text(encoding="utf-8-sig").splitlines():
@@ -276,23 +347,29 @@ def main(argv: list[str] | None = None) -> int:
             row = json.loads(ln)
             if args.metric_key in row and row[args.metric_key] is not None:
                 scores.append(float(row[args.metric_key]))
-        rep = check_tuning_stall(
-            scores, min_delta=args.min_delta, window=args.window, higher_is_better=not args.lower_is_better
+        reports.append(
+            check_tuning_stall(
+                scores, min_delta=args.min_delta, window=args.window, higher_is_better=not args.lower_is_better
+            )
         )
-        print(json.dumps(rep, indent=2, ensure_ascii=False))
-        return 0 if rep["ok"] else 1
-    if args.train is None or args.eval is None:
-        ap.error("--train and --eval are required unless using --check-oof-gap or --check-stall-history")
-    with np.load(args.train) as tr, np.load(args.eval) as ev:
-        sk_tr, s_tr = _pick_array(tr, args.state_key, STATE_CANDIDATES, "state")
-        ak_tr, a_tr = _pick_array(tr, args.action_key, ACTION_CANDIDATES, "action")
-        _, s_ev = _pick_array(ev, args.state_key or sk_tr, STATE_CANDIDATES, "state")
-        _, a_ev = _pick_array(ev, args.action_key or ak_tr, ACTION_CANDIDATES, "action")
-    report = probe_arrays(s_tr, a_tr, s_ev, a_ev, max_r2_gap=args.max_r2_gap, max_corr_gap=args.max_corr_gap)
-    report["state_key"] = sk_tr
-    report["action_key"] = ak_tr
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    return 0 if report["ok"] else 1
+    if args.train is not None or args.eval is not None:
+        if args.train is None or args.eval is None:
+            ap.error("--train and --eval must be passed together")
+        reports.append(
+            run_probe(
+                args.train,
+                args.eval,
+                state_key=args.state_key,
+                action_key=args.action_key,
+                max_r2_gap=args.max_r2_gap,
+                max_corr_gap=args.max_corr_gap,
+            )
+        )
+    if not reports:
+        ap.error("--train and --eval are required unless using --check-table-plan, --check-oof-gap, --check-stall-history, or --stage")
+    payload: dict[str, Any] = reports[0] if len(reports) == 1 else {"ok": all(r["ok"] for r in reports), "checks": reports}
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if payload["ok"] else 1
 
 
 if __name__ == "__main__":

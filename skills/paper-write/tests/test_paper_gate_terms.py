@@ -190,3 +190,209 @@ def test_audit_scars_flags_high_salience_self_sabotage_and_neg_checklists(tmp_pa
     assert any("high-salience abstract ending" in e for e in rep_strict.errors)
     assert any("piled non-feature checklist" in w for w in rep_strict.warnings)
     assert any("section-order" in w and "Related Work placed between Method and Experiments" in w for w in rep_strict.warnings)
+
+
+def test_check_bundle_failure_exits_nonzero_even_with_paper_dir(tmp_path, monkeypatch, capsys):
+    import io
+    import zipfile
+
+    paper = tmp_path / "paper"
+    paper.mkdir()
+    (paper / "main.tex").write_text("\\input{intro}\n", encoding="utf-8")
+    (paper / "intro.tex").write_text("\\section{Introduction}\nClean text.\n", encoding="utf-8")
+    (paper / "paper_gate.json").write_text(json.dumps({"main_tex": "main.tex"}), encoding="utf-8")
+
+    bad_zip = tmp_path / "bad.zip"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("main.tex", "leaked key sk-proj-1234567890abcdefghij\n")
+    bad_zip.write_bytes(buf.getvalue())
+
+    monkeypatch.setattr(sys, "argv", ["paper_gate", str(paper), "--check-bundle", str(bad_zip)])
+    code = gate.main()
+    out = capsys.readouterr().out
+    assert code == 1
+    assert json.loads(out)["ok"] is False
+
+
+def test_high_salience_splitter_cjk_abbreviations_and_passive_rivals(tmp_path):
+    # 1. ZH 5-sentence continuous conclusion (no spaces after 。): caveat in sentence #5 must NOT trip conclusion opening.
+    zh_concl = tmp_path / "06_conclusion.tex"
+    zh_concl.write_text(
+        "\\section{结论}\n"
+        "第一句总结核心机制。第二句给出主要收益。第三句说明稳定性。第四句概述适用范围。"
+        "第五句作为局限说明本文仍落后于端到端稠密基线。\n",
+        encoding="utf-8",
+    )
+    # 2. Passive rival comparisons (EN + ZH) must NOT be flagged under strict_high_salience.
+    pos_abs = tmp_path / "00_abstract.tex"
+    pos_abs.write_text(
+        "Where prior work falls short, our architecture preserves stability. "
+        "Existing baselines are outperformed by our method across all five tasks.\n",
+        encoding="utf-8",
+    )
+    pos_zh_abs = tmp_path / "00_abstract_zh.tex"
+    pos_zh_abs.write_text(
+        "现有方法在长程预测上落后于真实仿真，而本文模型显著降低了累计误差。\n",
+        encoding="utf-8",
+    )
+    rep_ok = gate.Report()
+    gate.check_audit_scars(
+        [
+            gate.Src(zh_concl, "body", zh_concl.read_text(encoding="utf-8")),
+            gate.Src(pos_abs, "abstract", pos_abs.read_text(encoding="utf-8")),
+            gate.Src(pos_zh_abs, "abstract", pos_zh_abs.read_text(encoding="utf-8")),
+        ],
+        {"conclusion_file": "06_conclusion.tex"},
+        rep_ok,
+        strict_high_salience=True,
+    )
+    assert rep_ok.errors == [] and rep_ok.warnings == []
+
+    # 3. EN caveat with abbreviations (e.g., Tab., Sec., Fig.) and line-wrapped gap MUST still be caught!
+    bad_abs = tmp_path / "bad_abstract.tex"
+    bad_abs.write_text(
+        "We present an iterative state estimator. "
+        "However, our method falls short of strong baselines (see e.g. Tab. 2, Sec. 4, and Fig. 3).\n",
+        encoding="utf-8",
+    )
+    bad_concl = tmp_path / "bad_conclusion.tex"
+    bad_concl.write_text(
+        "\\section{Conclusion}\n"
+        "Uniform damping already closes most of the\naccuracy gap over strong baselines.\n",
+        encoding="utf-8",
+    )
+    rep_bad = gate.Report()
+    gate.check_audit_scars(
+        [
+            gate.Src(bad_abs, "abstract", bad_abs.read_text(encoding="utf-8")),
+            gate.Src(bad_concl, "body", bad_concl.read_text(encoding="utf-8")),
+        ],
+        {"conclusion_file": "bad_conclusion.tex"},
+        rep_bad,
+        strict_high_salience=True,
+    )
+    assert any("high-salience abstract ending" in e for e in rep_bad.errors)
+    assert any("high-salience conclusion opening" in e for e in rep_bad.errors)
+
+
+def test_section_order_venue_prefix_optional_titles_first_occurrence_and_zh_marker(tmp_path):
+    # Venue with year prefix + optional [short] + \textsc{} headings -> catches misplaced Related Work.
+    misplaced = tmp_path / "body.tex"
+    misplaced.write_text(
+        "\\section{\\textsc{Method}}\nM.\n"
+        "\\section[Related]{Related Work}\nR.\n"
+        "\\section{Experiments}\nE.\n"
+        "\\section{Conclusion}\nC.\n",
+        encoding="utf-8",
+    )
+    rep_bad = gate.Report()
+    gate.check_section_order([gate.Src(misplaced, "body", misplaced.read_text(encoding="utf-8"))], {"venue": "ICML 2026"}, rep_bad)
+    assert any("Related Work placed between Method and Experiments" in w for w in rep_bad.warnings)
+
+    # First occurrence preserved: later "Additional Results" and ZH appendix after zh:main-text-end produce 0 warnings.
+    ok_zh = tmp_path / "zh_body.tex"
+    ok_zh.write_text(
+        "\\section{方法}\nM.\n"
+        "\\section{实验}\nE.\n"
+        "\\section{相关工作}\nR.\n"
+        "\\section{讨论与补充结果}\nD.\n"
+        "\\section{结论}\nC.\n"
+        "\\label{zh:main-text-end}\n"
+        "\\section{附录：补充实验结果}\nA.\n",
+        encoding="utf-8",
+    )
+    rep_ok = gate.Report()
+    gate.check_section_order([gate.Src(ok_zh, "body", ok_zh.read_text(encoding="utf-8"))], {"venue": "NeurIPS 2026"}, rep_ok)
+    assert rep_ok.warnings == []
+
+
+def test_flat_bilingual_milestone_auto_bindings_and_dict_schema_freeze(tmp_path):
+    import importlib.util
+    import subprocess
+
+    paper = tmp_path / "flat_paper"
+    for lang, sec_txt, exp_txt in (
+        (
+            "en",
+            "\\section{Abstract}\\label{sec:abs}\nOur method achieves 0.85 accuracy.\n",
+            "\\section{Experiments}\\label{sec:exp}\nOur model reaches 0.85 accuracy.\n",
+        ),
+        (
+            "zh",
+            "\\section{摘要}\\label{sec:abs}\n本文方法达到0.85准确率。\n",
+            "\\section{实验}\\label{sec:exp}\n本文模型达到0.85准确率。\n",
+        ),
+    ):
+        d = paper / f"sections_{lang}"
+        d.mkdir(parents=True)
+        (d / "00_abstract.tex").write_text(sec_txt, encoding="utf-8")
+        (d / "05_experiments.tex").write_text(exp_txt, encoding="utf-8")
+
+    (paper / "main.tex").write_text(
+        "\\documentclass{article}\\begin{document}\n"
+        "\\input{sections_en/00_abstract}\n\\input{sections_en/05_experiments}\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    (paper / "paper_gate.json").write_text(json.dumps({"main_tex": "main.tex"}), encoding="utf-8")
+
+    # Emit dict-schema ledger_bindings.json via --results-to-tex --bindings-out
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    res_json = paper / "RESULTS.json"
+    res_json.write_text(json.dumps({"evaluations": {"Ours": {"acc": 0.85}}}), encoding="utf-8")
+    bindings_json = paper / "ledger_bindings.json"
+    r2t = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B",
+            str(scripts_dir / "verify_manuscript_formal.py"),
+            "--results-to-tex", str(res_json),
+            "--out-tex", str(paper / "auto_table.tex"),
+            "--bindings-out", str(bindings_json),
+            "--digits", "2",
+        ],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert r2t.returncode == 0, r2t.stdout + r2t.stderr
+
+    # Run --milestone --no-compile --no-sorry on flat bilingual layout -> auto-passes ledger_bindings.json & passes!
+    ms = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B",
+            str(scripts_dir / "paper_gate.py"),
+            str(paper), "--milestone", "--no-compile", "--no-sorry",
+        ],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert ms.returncode == 0, ms.stdout + ms.stderr
+    assert "MILESTONE PASS" in ms.stdout
+
+    # freeze_review.py accepts dict bindings AND optional --digest (defaults to computed digest)
+    fr_proc = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B",
+            str(scripts_dir / "freeze_review.py"),
+            "--draft-dir", str(paper),
+            "--out-dir", str(tmp_path / "freeze_out"),
+            "--bindings", str(bindings_json),
+            "--dry-run",
+        ],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert fr_proc.returncode == 0, fr_proc.stdout + fr_proc.stderr
+    brief_txt = (tmp_path / "freeze_out" / "brief.md").read_text(encoding="utf-8")
+    assert "Auto-table ledger bindings" in brief_txt and "0.85" in brief_txt
+
+    # Per-project banned_jargon in paper_gate.json is enforced by verify_manuscript_formal (without private hardcodes)
+    (paper / "paper_gate.json").write_text(
+        json.dumps({"main_tex": "main.tex", "banned_jargon": ["MagicFlux"]}),
+        encoding="utf-8",
+    )
+    (paper / "sections_en" / "00_abstract.tex").write_text(
+        "\\section{Abstract}\\label{sec:abs}\nWe propose MagicFlux with 0.85 accuracy.\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("vmf_priv", scripts_dir / "verify_manuscript_formal.py")
+    vmf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmf)
+    errs, _ = vmf.verify_manuscript(paper, bindings_json, require_headline_bindings=True)
+    assert any("Banned coined jargon" in e and "MagicFlux" in e for e in errs)

@@ -141,9 +141,13 @@ def _hits(patterns: list[str], text: str) -> list[str]:
     return hits
 
 
+_MANUSCRIPT_SKILLS = frozenset({"paper-write", "latex-typeset"})
+_WORKFLOW_LOCALE_ID_RE = re.compile(r"^(\d{8})-(?:zh|en)-", re.I)
+
 AUTOMATED = re.compile(
-    r"<task-notification>|SYSTEM NOTIFICATION|<side-sessions-event>|<ci-monitor-event>|"
-    r"\[Message\]\s+timestamp=|\[board\]\s+the latest message|^Error:\s+model output error:"
+    r"<task-notification>|SYSTEM NOTIFICATION|<SYSTEM_MESSAGE>|<side-sessions-event>|<ci-monitor-event>|"
+    r"\[Message\]\s+timestamp=|\[board\]\s+the latest message|^\s*\[(?:swarm|board)\](?:\s|$)|"
+    r"^Error:\s+model output error:"
 )
 
 
@@ -187,7 +191,8 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
         files = sep.join(file_list)
         copy_note = " (read-only copy; edit source in rds-v7/skills/ and run sync_skills.py)" if read_root else ""
         lines.append(f"- {m['skill']} — {verb}{files}.{copy_note} {m['then'] or ''}{hit_prefix}{hit_sep.join(m['hits'])}{hit_suffix}".rstrip())
-    style_note = rds_profile.profile_str("plain_style_note", PLAIN_STYLE_NOTE, allow_empty=True)
+    pure_manuscript = all(m.get("skill") in _MANUSCRIPT_SKILLS for m in matches)
+    style_note = "" if pure_manuscript else rds_profile.profile_str("plain_style_note", PLAIN_STYLE_NOTE, allow_empty=True)
     if footer:
         lines.append(footer)
     if style_note:
@@ -241,7 +246,18 @@ def _brief_source_mtime_sig(cwd: str) -> str:
     if cfg_path is None:
         return ""
     root = cfg_path.parent.parent
-    watched: list[Path] = [cfg_path, root / ".agents" / "sessions.json"]
+    patches_dir = root / ".agents" / "patches"
+    watched: list[Path] = [cfg_path, root / ".agents" / "sessions.json", patches_dir]
+    if patches_dir.is_dir():
+        try:
+            watched.extend(
+                sorted(
+                    p for p in patches_dir.iterdir()
+                    if p.is_file() and not p.name.startswith(".") and p.name.lower() != "readme.md"
+                )
+            )
+        except OSError:
+            pass
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -510,10 +526,15 @@ def _workflow_update_paths() -> list[Path]:
     return paths
 
 
+def _canonical_update_key(uid: str) -> str:
+    return _WORKFLOW_LOCALE_ID_RE.sub(r"\1-", uid.strip().lower())
+
+
 def _load_workflow_updates() -> list[dict[str, object]]:
-    seen_ids: set[str] = set()
-    items: list[dict[str, object]] = []
-    for path in _workflow_update_paths():
+    items: list[dict[str, object] | None] = []
+    key_to_slot: dict[str, tuple[int, int]] = {}
+    id_to_idx: dict[str, int] = {}
+    for file_idx, path in enumerate(_workflow_update_paths()):
         try:
             lines = path.read_text(encoding="utf-8-sig").splitlines()
         except OSError:
@@ -528,17 +549,34 @@ def _load_workflow_updates() -> list[dict[str, object]]:
                 continue
             uid = str(obj.get("id") or "").strip()
             summary = str(obj.get("summary") or "").strip()
-            if not uid or not summary or uid in seen_ids:
+            if not uid or not summary:
                 continue
-            seen_ids.add(uid)
-            items.append({
+            ckey = _canonical_update_key(uid)
+            entry: dict[str, object] = {
                 "id": uid,
                 "date": str(obj.get("date") or "").strip(),
                 "summary": summary,
                 "skills": [str(s).strip() for s in (obj.get("skills") or []) if isinstance(s, str) and s.strip()],
                 "projects": [str(p).strip() for p in (obj.get("projects") or []) if isinstance(p, str) and p.strip()],
-            })
-    return items
+            }
+            replaces = [str(r).strip() for r in (obj.get("replaces") or []) if isinstance(r, str) and r.strip()]
+            for rep in replaces:
+                for cand_idx in (id_to_idx.get(rep.lower()), key_to_slot.get(_canonical_update_key(rep), (-1, -1))[0]):
+                    if cand_idx is not None and 0 <= cand_idx < len(items):
+                        items[cand_idx] = None
+            prev = key_to_slot.get(ckey)
+            if prev is not None:
+                prev_idx, prev_file_idx = prev
+                if file_idx > prev_file_idx:
+                    items[prev_idx] = entry
+                    key_to_slot[ckey] = (prev_idx, file_idx)
+                    id_to_idx[uid.lower()] = prev_idx
+                continue
+            idx = len(items)
+            items.append(entry)
+            key_to_slot[ckey] = (idx, file_idx)
+            id_to_idx[uid.lower()] = idx
+    return [item for item in items if item is not None]
 
 
 def _project_identities(cwd: str) -> set[str]:
@@ -617,20 +655,28 @@ def _eval_workflow_hot_updates(
     cur_shas = _current_skill_shas(read_root)
     prev_ids_raw = rec.get("seen_workflow_ids")
     prev_seen = [str(x) for x in prev_ids_raw] if isinstance(prev_ids_raw, list) else []
-    merged_ids = list(dict.fromkeys([*prev_seen, *(str(u["id"]) for u in updates)]))
     if is_fresh_baseline:
-        rec["seen_workflow_ids"] = merged_ids
+        rec["seen_workflow_ids"] = list(dict.fromkeys([*prev_seen, *(str(u["id"]) for u in updates)]))
         rec["seen_skill_shas"] = cur_shas
         return ""
 
     prev_shas = rec.get("seen_skill_shas") if isinstance(rec.get("seen_skill_shas"), dict) else {}
     unseen: list[dict[str, object]] = []
     if not isinstance(prev_ids_raw, list):
-        # Legacy active session created before hot-reload tracking: deliver only recent entries once.
-        unseen = [u for u in updates if _is_recent_update(str(u.get("date") or ""), now_ts)][-3:]
+        # Legacy active session created before hot-reload tracking: deliver recent entries once, skip ancient history.
+        recent = [u for u in updates if _is_recent_update(str(u.get("date") or ""), now_ts)]
+        recent_ids = {str(u["id"]) for u in recent}
+        old_ids = [str(u["id"]) for u in updates if str(u["id"]) not in recent_ids]
+        unseen = recent[-3:]
+        next_seen = list(dict.fromkeys([*prev_seen, *old_ids, *(str(u["id"]) for u in unseen)]))
     else:
-        seen_set = set(prev_seen)
-        unseen = [u for u in updates if str(u["id"]) not in seen_set][-WORKFLOW_HOT_MAX_ITEMS:]
+        seen_keys = set(prev_seen) | {_canonical_update_key(x) for x in prev_seen}
+        pending = [
+            u for u in updates
+            if str(u["id"]) not in seen_keys and _canonical_update_key(str(u["id"])) not in seen_keys
+        ]
+        unseen = pending[:WORKFLOW_HOT_MAX_ITEMS]
+        next_seen = list(dict.fromkeys([*prev_seen, *(str(u["id"]) for u in unseen)]))
 
     changed_skills: list[str] = []
     if prev_shas:
@@ -644,7 +690,7 @@ def _eval_workflow_hot_updates(
     for sname in changed_skills:
         skill_turns.pop(sname, None)
 
-    rec["seen_workflow_ids"] = merged_ids
+    rec["seen_workflow_ids"] = next_seen
     rec["seen_skill_shas"] = cur_shas
     if not unseen and not changed_skills:
         return ""
@@ -820,7 +866,7 @@ def _turn_context_for_session(
             skill_turns["paper-write:objection"] = turn
             pw_base = (read_root / "paper-write") if read_root else (SOURCE_ROOT / "paper-write")
             reb_path = str(pw_base / "references" / "rebuttal.md").replace("\\", "/")
-            obj_line = f"- paper-write (objection) — {reb_path}#hypothetical-or-real-objection (list full table column incl. higher-scoring baselines, test the assumed yardstick, narrow/delete overclaims before adding text, and run a blind read-only reviewer check)."
+            obj_line = f"- paper-write (objection) — {reb_path}#hypothetical-or-real-objection (list full table column incl. higher-scoring baselines, test the assumed yardstick, narrow/delete overclaims without letting hostile critiques gut motivation/Abstract/Conclusion, and run a blind read-only reviewer check)."
             skill_text = f"{skill_text}\n{obj_line}".strip() if skill_text else obj_line
         explicit_revise = bool(_REVISE_DESCAR_RE.search(prompt or ""))
         state_revise = any(m["skill"] == "paper-write" for m in fresh_matches) and detect_populated_manuscript(cwd)

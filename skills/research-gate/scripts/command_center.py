@@ -640,6 +640,9 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
             merged_gpu["name"] = lg["name"]
         if lg.get("status"):
             merged_gpu["status"] = lg["status"]
+        latest_updated = max(str(merged_gpu.get("updated") or ""), str(colab_snap.get("updated") or ""))
+        if latest_updated:
+            merged_gpu["updated"] = latest_updated
         gpu_info = merged_gpu
     colab_line = colab_status(boards, hub_board=hub_board)
     if colab_line.endswith("— · 活跃实例 —") and colab_snap.get("total_cu") is not None:
@@ -773,8 +776,9 @@ def cleanup_oneoff_task(task_name, backup_dir, *, runner=subprocess.run):
     if sys.platform != "win32" or not task_name:
         return "skipped"
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_name).strip("_") or "task"
+    win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
     q = runner(["schtasks", "/Query", "/TN", task_name, "/XML"], capture_output=True, text=True,
-               encoding="utf-8", errors="replace", check=False)
+               encoding="utf-8", errors="replace", check=False, **win_kw)
     if q.returncode != 0 or not (q.stdout or "").strip():
         return "missing"
     xml_text = q.stdout
@@ -797,7 +801,7 @@ def cleanup_oneoff_task(task_name, backup_dir, *, runner=subprocess.run):
     if not saved_text.strip() or _parse_task_xml(saved_text) is None:
         return "backup_failed"
     d = runner(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True, text=True,
-               encoding="utf-8", errors="replace", check=False)
+               encoding="utf-8", errors="replace", check=False, **win_kw)
     return "deleted" if d.returncode == 0 else "delete_failed"
 
 

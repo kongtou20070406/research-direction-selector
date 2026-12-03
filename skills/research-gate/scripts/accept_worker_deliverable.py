@@ -64,7 +64,8 @@ _PARALLEL_WRAPPER_RE = re.compile(
     r"^(?:colab[_-].+|run[_-]colab.*|sniper.*|grab[_-]colab.*)\.sh$",
     re.IGNORECASE,
 )
-_WRAPPER_ALLOWED_DIRS = frozenset({"tests", "archive", "_archive", "legacy", "old", "patches"})
+_WRAPPER_ALLOWED_DIRS = frozenset({"tests", "archive", "_archive", "legacy", "old"})
+_PATCH_TAG_RE = re.compile(r"@rds-patch\b", re.IGNORECASE)
 
 
 def _norm_rel(path_str: str) -> str:
@@ -159,7 +160,21 @@ def check_scope(changed: list[str], allowed: list[str], strict: bool, mode: str,
     }
 
 
-def check_parallel_wrappers(changed: list[str], exclude: list[str], *, strict: bool = False) -> dict:
+def _has_rds_patch_header(path: Path) -> bool:
+    try:
+        head = "\n".join(path.read_text(encoding="utf-8-sig", errors="ignore").splitlines()[:15])
+    except OSError:
+        return False
+    return bool(_PATCH_TAG_RE.search(head))
+
+
+def check_parallel_wrappers(
+    changed: list[str],
+    exclude: list[str],
+    *,
+    strict: bool = False,
+    repo_root: Path | None = None,
+) -> dict:
     """Flag ad-hoc parallel Colab shell wrappers outside tagged .agents/patches/."""
     flagged: list[str] = []
     for rel in changed:
@@ -167,10 +182,13 @@ def check_parallel_wrappers(changed: list[str], exclude: list[str], *, strict: b
             continue
         parts = rel.split("/")
         name = parts[-1]
-        if name.lower() == "colab_runner.sh":
+        if name.lower() == "colab_runner.sh" or rel.lower() == "scripts/colab_run.sh":
             continue
         if any(part.lower() in _WRAPPER_ALLOWED_DIRS for part in parts[:-1]):
             continue
+        if len(parts) >= 3 and parts[0] == ".agents" and parts[1] == "patches":
+            if repo_root is not None and _has_rds_patch_header(repo_root / rel):
+                continue
         if _PARALLEL_WRAPPER_RE.match(name):
             flagged.append(rel)
     warnings = [
@@ -326,41 +344,87 @@ def _iter_non_sleep_calls(root: ast.AST):
         stack.extend(ast.iter_child_nodes(cur))
 
 
-def _function_return_kinds(tree):
-    non_object_return_fns, explicit_object_return_fns = set(), set()
+def _analyze_fn_returns(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool] | None:
+    """Return (has_non_none_return, has_non_dict_object_return), or None for stub functions."""
+    body = fn.body
+    if ast.get_docstring(fn, clean=False) is not None:
+        body = body[1:]
+    if not body:
+        return None
+    if len(body) == 1:
+        stmt = body[0]
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+            return None
+        if isinstance(stmt, ast.Raise):
+            exc = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
+            if isinstance(exc, ast.Name) and exc.id == "NotImplementedError":
+                return None
     scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-    for fn in ast.walk(tree):
-        if not isinstance(fn, scopes[:2]) or not (fn.args.posonlyargs or fn.args.args):
+    has_non_none = False
+    has_non_dict_obj = False
+    pending = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, scopes):
             continue
-        body = fn.body
-        if ast.get_docstring(fn, clean=False) is not None:
-            body = body[1:]
-        if not body:
-            continue
-        if len(body) == 1:
-            stmt = body[0]
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
-                continue
-            if isinstance(stmt, ast.Raise):
-                exc = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
-                if isinstance(exc, ast.Name) and exc.id == "NotImplementedError":
-                    continue
-        pending = list(body)
-        while pending:
-            node = pending.pop()
-            if isinstance(node, scopes):
-                continue
-            if isinstance(node, ast.Return):
-                value = node.value
-                if value is not None and not isinstance(value, ast.Dict) and not (
-                    isinstance(value, ast.Constant) and value.value is None
-                ):
-                    explicit_object_return_fns.add(fn.name)
-                    break
-            pending.extend(ast.iter_child_nodes(node))
-        else:
-            non_object_return_fns.add(fn.name)
-    return non_object_return_fns, explicit_object_return_fns
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return True, True
+        if isinstance(node, ast.Return):
+            value = node.value
+            if value is not None and not (isinstance(value, ast.Constant) and value.value is None):
+                has_non_none = True
+                if not isinstance(value, ast.Dict):
+                    has_non_dict_obj = True
+        pending.extend(ast.iter_child_nodes(node))
+    return has_non_none, has_non_dict_obj
+
+
+def _function_return_kinds(tree):
+    """Classify None-returning free functions/methods separately from object-returning ones."""
+    none_free_fns: set[str] = set()
+    explicit_obj_free_fns: set[str] = set()
+    none_class_methods: set[tuple[str, str]] = set()
+    explicit_obj_methods: set[str] = set()
+
+    def _visit(node: ast.AST, class_name: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                _visit(child, child.name)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                pos_count = len(child.args.posonlyargs) + len(child.args.args)
+                min_args = 2 if class_name is not None else 1
+                if pos_count >= min_args or child.args.vararg is not None:
+                    analyzed = _analyze_fn_returns(child)
+                    if analyzed is not None:
+                        has_non_none, has_non_dict_obj = analyzed
+                        if class_name is None:
+                            if not has_non_none:
+                                none_free_fns.add(child.name)
+                            if has_non_dict_obj:
+                                explicit_obj_free_fns.add(child.name)
+                        else:
+                            if not has_non_none:
+                                none_class_methods.add((class_name, child.name))
+                            if has_non_dict_obj:
+                                explicit_obj_methods.add(child.name)
+                # Nested definitions inside a function/method are free functions (not methods of class_name).
+                _visit(child, None)
+            else:
+                _visit(child, class_name)
+
+    _visit(tree, None)
+    return none_free_fns, explicit_obj_free_fns, none_class_methods, explicit_obj_methods
+
+
+def _walk_with_enclosing_class(tree: ast.AST):
+    """Yield (node, enclosing_class_name) where enclosing_class_name is the active class for methods."""
+    def _walk(node: ast.AST, cls_name: str | None):
+        yield node, cls_name
+        next_cls = node.name if isinstance(node, ast.ClassDef) else cls_name
+        for child in ast.iter_child_nodes(node):
+            yield from _walk(child, next_cls)
+
+    yield from _walk(tree, None)
 
 
 def check_code_quality(
@@ -394,23 +458,42 @@ def check_code_quality(
             rel = path.relative_to(repo_root.resolve()).as_posix()
         except ValueError:
             rel = path.name
-        in_ref = any(part.lower() == "reference" for part in path.parts)
+        in_ref = any(part.lower() == "reference" for part in Path(rel).parts)
         try:
             tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
         except SyntaxError as exc:
             errors.append(f"syntax  {rel}:{exc.lineno}:{exc.msg}")
             continue
 
-        non_object_return_fns, explicit_object_return_fns = _function_return_kinds(tree)
-        for node in ast.walk(tree):
+        none_free_fns, explicit_obj_free_fns, none_class_methods, explicit_obj_methods = _function_return_kinds(tree)
+        for node, cls_name in _walk_with_enclosing_class(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 var, call = node.targets[0].id, node.value
                 if isinstance(call, ast.Call) and call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == var:
-                    name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
-                    if name in non_object_return_fns or (
-                        re.fullmatch(r"prepare_.*_inference", name) and name not in explicit_object_return_fns
-                    ):
-                        errors.append(f"inplace_overwrite  {rel}:{node.lineno}: '{var} = {name}({var}, ...)' overwrites '{var}' with dict/None return")
+                    flagged_name = ""
+                    if isinstance(call.func, ast.Name):
+                        name = call.func.id
+                        if name in none_free_fns or (
+                            re.fullmatch(r"prepare_.*_inference", name) and name not in explicit_obj_free_fns
+                        ):
+                            flagged_name = name
+                    elif isinstance(call.func, ast.Attribute):
+                        name = call.func.attr
+                        is_self_method = (
+                            cls_name is not None
+                            and isinstance(call.func.value, ast.Name)
+                            and call.func.value.id == "self"
+                            and (cls_name, name) in none_class_methods
+                        )
+                        is_prepare_inf = (
+                            re.fullmatch(r"prepare_.*_inference", name)
+                            and name not in explicit_obj_methods
+                            and name not in explicit_obj_free_fns
+                        )
+                        if is_self_method or is_prepare_inf:
+                            flagged_name = name
+                    if flagged_name:
+                        errors.append(f"inplace_overwrite  {rel}:{node.lineno}: '{var} = {flagged_name}({var}, ...)' overwrites '{var}' with dict/None return")
 
             if isinstance(node, ast.ExceptHandler):
                 is_broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
@@ -617,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
         "code_quality": {"ok": True, "skipped": True}
         if (args.skip_code_quality or not existing_py_targets)
         else check_code_quality(repo_root, existing_py_targets),
-        "wrappers": check_parallel_wrappers(changed, exclude, strict=args.strict_wrappers),
+        "wrappers": check_parallel_wrappers(changed, exclude, strict=args.strict_wrappers, repo_root=repo_root),
         "pytest": {"ok": True, "skipped": True}
         if args.skip_pytest
         else run_pytest(repo_root, args.python, args.pytest_target),

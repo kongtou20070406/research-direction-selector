@@ -16,14 +16,14 @@ Long, nested sentences slow readers down in the opening pages. Keep prose direct
 
 A submission draft should read cleanly to an external reviewer who has never seen the repository.
 
-- **Write as if every reported run is finished**: never describe internal schedules or stages in the paper (*"the main table will be rerun with the finalized model"*, *"early exploratory runs are used only for diagnosis"*, *"runs complete before the submission freeze"*, *"单种子探索性实验"*). Report what was measured, under which protocol, in present or past tense; leave unfinished numbers as `TBD` cells in tables. The clarity check and `paper_gate` flag these sentences as `process` leaks.
-- **Keep internal project labels out of manuscript sections**: never write internal proposition codes (`W1`, `W2a`, `W7`), experiment card IDs (`Card 004`, `Card 010`), internal run arm names (`Arm 3`, `Arm 6`), verdict badges (`PASS`, `PARTIAL`, `audit verdict`), or file paths (`experiments/...`). Keep traceability pointers in internal notes rather than the manuscript body.
+- **Write as if every reported run is finished**: never write internal schedules or stages (*"will be rerun with the finalized model"*, *"early exploratory runs"*, *"单种子探索性实验"*). Report measured protocol and results in present or past tense; leave missing cells `TBD` (`paper_gate` flags schedule wording as `process` leaks).
+- **Keep internal project labels out of manuscript sections**: never write proposition codes (`H1`, `H2a`, `P4`), card IDs (`Card 004`), arm names (`Arm 3`), verdicts (`PASS`, `PARTIAL`, `audit verdict`), or repo paths (`experiments/...`); keep traceability pointers in internal notes.
 - **Use standard domain terms instead of internal shorthand**:
-  - `自然 C3 更新比` $\rightarrow$ *error-conditioned adaptation selectivity* (high- vs. low-initial-error state update ratio)
-  - `Boat 前缀朝向直泄` $\rightarrow$ *observation-prefix confounding* / *kinematic heading shortcut*
-  - `T0 尺子` $\rightarrow$ *iteration-resolved diagnostic profile* (tracking transitions across inference depths $T$)
-  - `两段式脚手架` $\rightarrow$ *explicit two-stage extract-execute decoupling*
-  - `不越线/红线约束` $\rightarrow$ *strict factual-only protocol* / *zero step-index conditioning*
+  - `误差更新比` $\rightarrow$ *error-conditioned update selectivity* (high- vs. low-initial-error state update ratio)
+  - `输入捷径直泄` $\rightarrow$ *observation-prefix confounding* / *input shortcut leakage*
+  - `深度标尺` $\rightarrow$ *iteration-resolved diagnostic profile* (tracking transitions across inference depths $T$)
+  - `两段式模块` $\rightarrow$ *explicit two-stage decouple-and-refine pipeline*
+  - `红线约束` $\rightarrow$ *strict matched-supervision protocol* / *zero step-index conditioning*
 
 ## Abstract Structure (~160–220 Words)
 
@@ -32,7 +32,7 @@ Open directly in active voice without indirect framing (avoid starting with *"We
 1. **Problem and bottleneck (1 sentence)**: Explain why the problem matters in practice and what limitation stops existing approaches from solving it.
 2. **Method and capability (1–2 sentences)**: Name the method and state **What** capability it provides, rather than listing internal modules. Claim "unification" only if equal-budget split-vs-shared ablations show a joint gain beyond parameter sharing.
 3. **Mechanism or formal property (1–2 sentences, optional)**: Include a formal guarantee only when backed by a verified theorem or proposition; for empirical papers, state the core mechanism or omit this part rather than forcing weak theory.
-4. **Main result and scope (2 sentences)**: Give the main matched comparison and name the measured setting where it holds. Put scope boundaries from the review brief in §7 Limitations.
+4. **Main result and scope (2 sentences)**: Give the main matched comparison and measured setting. Keep Abstract closing and Conclusion opening anchored on the core contribution—put scope limits in §7 rather than weakening motivation to placate hostile critiques.
 
 ## Introduction Structure
 
@@ -62,12 +62,12 @@ Follow standard conference section order: `Abstract -> §1 Introduction -> §2 S
 2. **External citations and seed split**:
    - *Tier 1* (identical protocol/split/metric): cite official table numbers directly with `†`. *Tier 2* (same env, different protocol): contextual reference only, without bold superiority claims. *Tier 3* (controlled main comparison): retrain 3 seeds locally under matched recipes.
    - Keep **3-seed FP32 recipe-aligned results in Main Text** and **single-seed exploratory runs in Appendix**. Report denominators, paired 95% CIs, and any raw metric where a baseline wins without cherry-picking.
-3. **Concrete failure boundaries in Limitations (`§7`)**: Group observed failure modes into clear operating boundaries (*out-of-radius initialization*, *residual-gate vs. ClampRMS gap*, *adaptive-covariance black-box search scope*) paired with testable follow-ups.
+3. **Concrete failure boundaries in Limitations (`§7`)**: Group observed failure modes into clear operating boundaries (*out-of-radius initialization*, *normalization-variant sensitivity*, *black-box search budget scope*) paired with testable follow-ups.
 
 ## Pre-Submission Checklist
 
-- [ ] Do Abstract Sentence 1 and §1 Paragraph 1 tell a general ML reader why the problem matters, do Sentences 2–3 name the method directly, and are contributions stated as **What** rather than **How** (no module lists)?
-- [ ] Do both `latex/sections_en/*.tex` and `latex/sections_zh/*.tex` contain zero plans, reruns, or stage words, zero internal tracking labels (`Card`, `Arm`, `W1–W7`, `PARTIAL`, repo paths), zero stray backticks on numbers/models, and pass `--submission-mode` with `0` violations?
+- [ ] Do Abstract S1 and §1 P1 show why the problem matters, S2–3 name the method and **What** (no module lists), and Abstract closing / Conclusion opening stay anchored on the core contribution without over-defensive hedging?
+- [ ] Do both `latex/sections_en/*.tex` and `latex/sections_zh/*.tex` contain zero plans, reruns, or stage words, zero internal tracking labels (`Card`, `Arm`, `H1–H4`, `PARTIAL`, repo paths), zero stray backticks on numbers/models, and pass `--submission-mode` with `0` violations?
 - [ ] Does every theorem include brief intuition, a concise statement, and a `<=5`-step proof sketch with consistent notation, and does `§3 Method` use only the numbered equations needed without coined equation titles?
 - [ ] Does every metric table and first prose mention carry `↑` / `↓`, with 3-seed Main Text evidence separated from single-seed Appendix exploration and subspace probes accompanied by random-direction references?
 - [ ] Are negative or null comparisons and baseline advantages reported plainly with exact denominators?
@@ -76,7 +76,7 @@ Follow standard conference section order: `Abstract -> §1 Introduction -> §2 S
 
 1. Keep internal module lists out of the Abstract. Name the method and the supported capability there, and introduce individual gates or modules in Method.
 2. Build causal flow through each paragraph. Read it aloud and revise runs of similarly short sentences and repeated openings.
-3. Write Chinese drafts directly in natural academic phrasing from the claim and its evidence, then check the two drafts for claim parity. Avoid calques such as `记分反事实查询`, `对称排版`, `零点归零门控`, and `学得X`.
+3. Write Chinese drafts directly in natural academic phrasing from the claim and its evidence, then check the two drafts for claim parity. Avoid calques such as `学得表征`, `对称排版`, `零点门控机制`, and `学得X`.
 
 **Paragraph planning.** Before drafting, map the problem, the evidence for the bottleneck, the mechanism, and the supported result. For each paragraph, decide which claim it establishes, what evidence it needs, and how it leads to the next paragraph.
 
@@ -84,7 +84,7 @@ Follow standard conference section order: `Abstract -> §1 Introduction -> §2 S
 
 ## Lead Writer and Reviewer Roles
 
-The lead model owns the argument, framing, and manuscript prose, grounded in a matching [exemplars/](exemplars/index.md) card and its original passage. Workers handle counterexamples, Lean↔LaTeX checks, and bounded engineering or typesetting tasks with verifiable outputs. The lead model reads `lead_action_brief.md` for objective defects and §7 scope boundaries; raw worker commentary, scores, and prose suggestions stay outside the drafting context.
+The lead model owns framing and prose, using `<=1` matching [exemplars/](exemplars/index.md) card's Moves/Techniques (`papers/` and `exemplar-style-analysis.md` are optional style-study only—skip missing `papers/` silently, never fetch mid-draft). Workers handle counterexamples, Lean↔LaTeX checks, and bounded engineering/typesetting. Read `lead_action_brief.md` for objective defects and §7 limits; keep raw worker prose outside drafting context.
 
 ## Bilingual mechanical checklist
 
@@ -94,5 +94,5 @@ Enable `theory_gate` in each language's `paper_gate.json` for the structural che
 - [ ] Give each configured `title_pillars` entry its required number of captioned Experiments tables.
 - [ ] Remove harness-split and meta-outline wording. Limit each main-text table to 48 numeric cells and define shorthand such as `mode A1` near use.
 - [ ] Keep Method-only symbols out of Setup. Refer to a displayed equation when both sections need it.
-- [ ] Write only the numbered equations Method actually needs (1–2 is better than 4; `theory_gate` requires at least 1 and caps Method at 4 as an upper bound, never a target quota to fill), and put a math expression in every theorem, proposition, and lemma body. Register aliases and reserved roles. Typeset algorithm pseudocode in LaTeX.
+- [ ] Use only the numbered Method equations needed (1–2 beats 4; `theory_gate` caps at 4 as an upper bound, not a quota), put math in every theorem/proposition/lemma body, register aliases/reserved roles, and typeset pseudocode in LaTeX.
 - [ ] Maintain one active LaTeX source tree. Use `allowed_tex_trees` for intentionally retained trees and `single_tex_source: true` to check inside a paper directory.

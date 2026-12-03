@@ -252,13 +252,13 @@ def test_focus_string_and_program_json(project):
     assert "当前焦点：本周主攻方法节" in brief
 
     (root / "program.json").write_text(
-        json.dumps({"focus": {"note": "当前主攻主论文；W1-W7 暂搁置"}}, ensure_ascii=False),
+        json.dumps({"focus": {"note": "当前主攻主论文；支线探索暂搁置"}}, ensure_ascii=False),
         encoding="utf-8",
     )
     configure(root, {**cfg, "mode": "program", "focus": {"program": "program.json"}})
     assert experience_brief.check_config(cwd) == (True, [])
     brief = experience_brief.build(PROMPT, cwd)
-    assert "当前焦点：当前主攻主论文；W1-W7 暂搁置" in brief
+    assert "当前焦点：当前主攻主论文；支线探索暂搁置" in brief
 
     configure(root, {**cfg, "mode": "program", "focus": {"program": "missing.json"}})
     ok, issues = experience_brief.check_config(cwd)
@@ -272,8 +272,8 @@ def test_parallel_sessions_surface_and_conflict(project, tmp_path):
     baseline = experience_brief.build(PROMPT, cwd)
     assert "活跃并行会话" not in baseline
 
-    sessions.claim(root, "chat-train", task="Card 056", scope=["loop_agi/"], resources=["gpu:0"])
-    sessions.claim(root, "w-kernel", owner="chat-train", task="Kernel", scope=["loop_agi/engine"])
+    sessions.claim(root, "chat-train", task="Card 012", scope=["proj_pkg/"], resources=["gpu:0"])
+    sessions.claim(root, "w-kernel", owner="chat-train", task="Kernel", scope=["proj_pkg/engine"])
     sessions.claim(root, "chat-paper", task="Draft §3", scope=["latex/"])
     brief = experience_brief.build(PROMPT, cwd)
     assert "活跃并行会话（勿撞文件/GPU/Git）" in brief
@@ -284,7 +284,7 @@ def test_parallel_sessions_surface_and_conflict(project, tmp_path):
     assert len(brief) <= experience_brief.MAX_CHARS
 
     # Overlapping force claim surfaces conflict warning
-    sessions.claim(root, "chat-eng", task="Kernel", scope=["loop_agi/engine"], force=True)
+    sessions.claim(root, "chat-eng", task="Kernel", scope=["proj_pkg/engine"], force=True)
     brief_conflict = experience_brief.build(PROMPT, cwd)
     assert "⚠ CONFLICT: chat-eng <-> chat-train" in brief_conflict
 
@@ -339,7 +339,7 @@ def test_status_file_focus_superseded_feedback_and_clause_clip(project):
     root, cwd, _ = project
     mem = root / "memory"
     (root / "STATUS.md").write_text(
-        "- 当前主攻：FreshRes 模拟器在环反事实世界模型（卡片 069–070）\n<!-- START -->\n- 进行中：070\n<!-- END -->\n",
+        "- 当前主攻：ModelX 模拟器在环反事实世界模型（卡片 012–013）\n<!-- START -->\n- 进行中：013\n<!-- END -->\n",
         encoding="utf-8",
     )
     (mem / "superseded_gate.md").write_text(
@@ -358,7 +358,7 @@ def test_status_file_focus_superseded_feedback_and_clause_clip(project):
     ok, issues = experience_brief.check_config(cwd)
     assert ok, issues
     brief = experience_brief.build("看看 alpha 路线", cwd)
-    assert "当前焦点：FreshRes 模拟器在环反事实世界模型（卡片 069–070）" in brief
+    assert "当前焦点：ModelX 模拟器在环反事实世界模型（卡片 012–013）" in brief
     assert "old-gate" not in brief
     assert "；…" in brief or "第一分句完整保留不会断在词中间…" in brief
 
@@ -496,11 +496,55 @@ def test_compaction_cycle_section_delta_and_cli_delta_mode(project, tmp_path, mo
     assert experience_brief.main(["--cwd", str(cwd), "--delta", "--session", "cli1", "--cycle", "c1", "--state-file", str(state_file)]) == 0
     assert capsys.readouterr().out == ""
 
-    (root / "STATUS.md").write_text("<!-- START -->\n- 卡片 072 启动\n<!-- END -->\n", encoding="utf-8")
+    (root / "STATUS.md").write_text("<!-- START -->\n- 卡片 014 启动\n<!-- END -->\n", encoding="utf-8")
     assert experience_brief.main(["--cwd", str(cwd), "--delta", "--session", "cli1", "--cycle", "c1", "--state-file", str(state_file)]) == 0
     out3 = capsys.readouterr().out
-    assert "[Context Delta]" in out3 and "卡片 072 启动" in out3 and experience_brief.TITLE not in out3
+    assert "[Context Delta]" in out3 and "卡片 014 启动" in out3 and experience_brief.TITLE not in out3
 
     assert experience_brief.main(["--cwd", str(cwd), "--delta", "--session", "cli1", "--cycle", "c2", "--state-file", str(state_file)]) == 0
     out4 = capsys.readouterr().out
-    assert experience_brief.TITLE in out4 and "卡片 072 启动" in out4
+    assert experience_brief.TITLE in out4 and "卡片 014 启动" in out4
+
+
+def test_project_patches_surfaced_only_when_nonempty_and_bootstrap_contract(project, tmp_path, monkeypatch, capsys):
+    from scripts import bootstrap
+
+    root, cwd, _ = project
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_patches.json"))
+
+    # Empty or README-only .agents/patches/ adds 0 chars
+    base = experience_brief.build("继续", cwd)
+    assert "Project Patches" not in base
+    pdir = root / ".agents" / "patches"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "README.md").write_text("# Patches\n", encoding="utf-8")
+    assert experience_brief.build("继续", cwd) == base
+
+    # Adding a real patch file surfaces its filename and emits a Context Delta
+    r1 = skill_router.agy_hook({"conversationId": "conv-patch", "lastUserInput": "开始", "invocationNum": "0", "cwd": str(cwd)})
+    assert "Project Patches" not in r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    (pdir / "colab_fix.sh").write_text("# @rds-patch id=p1\n", encoding="utf-8")
+    with_patch = experience_brief.build("继续", cwd)
+    assert "Project Patches (.agents/patches/)" in with_patch and "colab_fix.sh" in with_patch
+    r2 = skill_router.agy_hook({"conversationId": "conv-patch", "lastUserInput": "继续", "invocationNum": "0", "cwd": str(cwd)})
+    assert "colab_fix.sh" in r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # bootstrap.init_project records "project": name, and full preset prints skill_router.py agy
+    proj_dir = tmp_path / "my_folder"
+    res = bootstrap.init_project(proj_dir, name="CustomProject", mode="probe", vault=None)
+    assert res["ok"]
+    bcfg = json.loads((proj_dir / ".agents" / "brief.json").read_text(encoding="utf-8"))
+    assert bcfg["project"] == "CustomProject"
+
+    fake_repo = tmp_path / "fake_rds"
+    (fake_repo / "skills" / "demo").mkdir(parents=True)
+    (fake_repo / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
+    (fake_repo / ".git" / "hooks").mkdir(parents=True)
+    fake_home = tmp_path / "fake_home"
+    (fake_home / ".claude" / "skills").mkdir(parents=True)
+    bootstrap.run_setup(
+        home=fake_home, repo=fake_repo, preset="full", non_interactive=True,
+        pointer_path=fake_home / ".config" / "rds" / "profile_path",
+    )
+    out = capsys.readouterr().out
+    assert "skill_router.py agy" in out and "experience_brief.py --cwd" not in out

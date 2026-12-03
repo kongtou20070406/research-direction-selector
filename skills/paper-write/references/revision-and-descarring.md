@@ -32,7 +32,7 @@ Run this loop before `--no-sorry` submission builds, before `freeze_review.py` o
 2. **Step 2 — Parallel dual read-only cross-audit (Brake + Cold Scan):**
    - **Table & math brake (`scripts/dispatch_gpt.py -m independent-reviewer -s read-only`):** Pass the candidate list, `.tex` sections, and raw tables. Ask it to rate every candidate `AGREE_CLEAN | PARTIAL | DISAGREE_KEEP`—checking specifically for selective cost omission, unrounded table arithmetic contradictions, stripped resolution anchors on superlinear operators, and historical over-assertions (`not reported` vs. `not evaluated`)—plus scan the full draft for under-defended unit or scope slips (e.g., `clips` vs. `independent videos`, measured band vs. blanket isotropy, local vs. global contraction).
    - **Cold-reader scan (`research` subagent, read-only):** Read the full draft cold as an external reviewer to flag any remaining repetition scars, defensive phrasing, or awkward transitions missed by the Lead.
-3. **Step 3 — Reconcile, sync EN + ZH, and compile:** Present consensus edits and any auditor brake points concisely. Once aligned, apply the agreed changes across both `latex/sections_en/*.tex` and `latex/sections_zh/*.tex` in one pass, then run `check_sentence_clarity.py --submission-mode --strict-deai` and `paper_gate.py --fix --compile`.
+3. **Step 3 — Reconcile, sync EN + ZH, and compile:** Align edits and auditor brake points, apply across `latex/sections_{en,zh}/*.tex` in one pass, then run `paper_gate.py PAPER_ROOT --milestone --fix` (`--milestone --no-sorry` for freeze).
 
 ## 4. Anti-Oscillation Protocol (Story Spine, Max 2 Rounds, Score Ratchet)
 
@@ -45,4 +45,4 @@ Multi-round hostile review loops easily degrade a solid `7/10` draft into a self
    - *Theorem scope / non-end-to-end bound*: state **once** in `Setup` or `Limitations`, never repeat across Abstract, Intro, and Captions.
    - *Non-feature lists (`zero EMA / zero halting head / zero step clock`)*: delete or compress into one positive Method sentence stating what the model *uses*.
 3. **Cap full revision cycles at 2 rounds (`V1 evidence/cuts -> V2 de-scar -> Freeze`)**: avoid open-ended `V5..V8` micro-patching.
-4. **Score ratchet**: compare `review_panel.py` (`fair,hostile`) scores before and after edits. If fixing a `hostile` Minor drops the `fair` score by hurting narrative clarity or burying the contribution, revert the inline edit and relocate the caveat to `Experiments` or `Limitations`.
+4. **Score ratchet**: `review_panel.py` (`fair,hostile`) auto-discovers the latest prior `panel_summary.json` (`--prior-panel` overrides) and exits `2` if `fair` drops. Revert inline hostile patches that hurt clarity or bury the contribution, relocate the caveat to `Experiments`/`Limitations`, and freeze via `paper_gate.py PAPER_ROOT --milestone --no-sorry`.

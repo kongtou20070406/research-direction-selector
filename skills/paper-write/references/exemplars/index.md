@@ -1,10 +1,10 @@
 # Exemplar Index
 
-Use this index when a concrete writing question needs a model passage: defining what a model computes, explaining a bottleneck, narrating a theorem, or interpreting a comparison. Load one matching card, then read the original passage it points to. Do not load every card, and do not rank writing quality by venue or award.
+Use this index when a concrete writing question needs a model passage: defining what a model computes, explaining a bottleneck, narrating a theorem, or interpreting a comparison. **Stop rule:** For ordinary drafting, read at most 1 matching card's Moves/Techniques; skip `papers/` silently if absent and never run `fetch_exemplar_papers.py` mid-draft.
 
 The cards come from [CCFA-Skills](SOURCE.md). Each card separates **source observations** (what the paper actually does, with a location) from **adaptation advice** (what may transfer).
 
-Each card's `Local original` line names the paper's text in `papers/`: page-marked text extracted from the official PDF, with the PDF beside it. Search the text for the cited section, then check the PDF when equations, figures or column order matter. `papers/` is git-ignored. If it is missing, run `python scripts/fetch_exemplar_papers.py` from the paper-write folder; the script downloads every paper in [papers.json](papers.json) from its official source and checks the title. If an original still cannot be read, say which observation is unverified and do not claim source-based learning.
+**Optional (explicit style-study only):** Each card's `Local original` line names a git-ignored text in `papers/`. Skip `papers/` during normal drafting; fetch via `python scripts/fetch_exemplar_papers.py` (from [papers.json](papers.json)) only when explicitly studying source passages, and never claim source-based verification for an unread original.
 
 ## Selection rule
 
@@ -12,7 +12,7 @@ Each card's `Local original` line names the paper's text in `papers/`: page-mark
 - Use as few passages as answer the writing question. Add a second card only when it answers a different question.
 - Without a matching card, search once per writing question with `paper_search` for a well-written passage, not once per paragraph.
 - Transfer sentence relationships and the order of explanation. Never transfer a source's claims, mechanisms, numbers, distinctive sentences or claim strength. Conventional phrasing and established terms may be reused.
-- Follow [exemplar-style-analysis.md](exemplar-style-analysis.md) for how to read a passage and compose from your own material.
+- **Optional (explicit style-study only):** Follow [exemplar-style-analysis.md](exemplar-style-analysis.md) when dissecting a source passage; skip during ordinary drafting.
 
 ## Cards
 
@@ -57,4 +57,4 @@ Adapted from CCFA-Skills `ccf-paper-to-exemplar`.
 
 ## Output
 
-For an explicit exemplar-analysis request, name the card, the source location and the transferable move. For ordinary drafting, apply the move silently and return only the requested prose, then run the Tier 1 checks in [SKILL.md](../../SKILL.md).
+For an explicit exemplar-analysis request, name the card, the source location and the transferable move. For ordinary drafting, apply the move silently and return only the requested prose (full-manuscript runs follow the milestone gate in [SKILL.md](../../SKILL.md)).

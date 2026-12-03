@@ -17,7 +17,7 @@ def test_review_panel_parallel_dual_personas_and_priority_sort(tmp_path, capsys)
     paper = tmp_path / "paper"
     sec = paper / "latex" / "sections_en"
     sec.mkdir(parents=True)
-    (sec / "00_abstract.tex").write_text("We propose FreshRes for counterfactual rollouts.\n", encoding="utf-8")
+    (sec / "00_abstract.tex").write_text("We propose ModelX for counterfactual rollouts.\n", encoding="utf-8")
     (sec / "01_intro.tex").write_text("Long horizons drift without orthogonal projection.\n", encoding="utf-8")
     out_dir = tmp_path / "out"
 
@@ -30,7 +30,7 @@ def test_review_panel_parallel_dual_personas_and_priority_sort(tmp_path, capsys)
         "fair": {
             "score_10": 6, "decision": "Weak Accept", "confidence_5": 4,
             "one_line_summary": "Promising but needs 3-seed CIs.",
-            "strengths": ["Strong Push-T results"],
+            "strengths": ["Strong benchmark results"],
             "objections": [
                 {"severity": "major", "issue": "Add 3-seed wall-clock column", "location": "Table 2", "defense_or_exp": "Measure 3 seeds"},
                 {"severity": "minor", "issue": "Clarify gamma schedule", "location": "§3", "defense_or_exp": "Add 1 sentence"},
@@ -106,3 +106,120 @@ def test_review_panel_reroutes_hostile_abstract_caveats_and_enforces_score_ratch
     assert "Experiments / Limitations" in ob0["landing_zone"]
     md = (out_dir / "panel_summary.md").read_text(encoding="utf-8")
     assert "REGRESSION ALERT" in md and "[REROUTED]" in md and "Contribution & Balance Audit" in md
+
+
+def test_review_panel_auto_ratchet_fatal_overclaim_input_expand_and_zh_fallback(tmp_path):
+    # 1. Expand \input{tables/auto_table} + Chinese-only sections_zh fallback
+    zh_paper = tmp_path / "zh_paper"
+    sec_zh = zh_paper / "sections_zh"
+    tbl_dir = zh_paper / "tables"
+    sec_zh.mkdir(parents=True)
+    tbl_dir.mkdir(parents=True)
+    (tbl_dir / "auto_table.tex").write_text("Ours & 0.912 \\\\\n", encoding="utf-8")
+    (sec_zh / "05_experiments.tex").write_text(
+        "\\section{实验}\n\\input{tables/auto_table}\n", encoding="utf-8"
+    )
+    text, files, _ = rp.collect_manuscript(zh_paper)
+    assert files == ["sections_zh/05_experiments.tex"]
+    assert "Ours & 0.912" in text
+
+    # 2. Invalid --prior-panel fails upfront BEFORE invoking any LLM runner
+    calls: list[str] = []
+
+    def never_called(cmd, *, input, **kwargs):
+        calls.append("called")
+        raise AssertionError("runner should not be invoked on invalid --prior-panel")
+
+    rc_bad = rp.main(
+        [str(zh_paper), "--out-dir", str(tmp_path / "panels" / "v1"), "--prior-panel", str(tmp_path / "missing.json")],
+        runner=never_called,
+    )
+    assert rc_bad == 1 and calls == []
+
+    # 3. Auto-discover latest prior panel under out_dir.parent; fatal overclaim NOT rerouted;
+    #    05_conclusion.tex plural caveat IS rerouted; fair ranks ahead of hostile at equal severity.
+    panels = tmp_path / "panels"
+    prior_dir = panels / "v1"
+    prior_dir.mkdir(parents=True)
+    (prior_dir / "panel_summary.json").write_text(
+        json.dumps({
+            "created_at": "2026-12-03T10:00:00+00:00",
+            "reviews": [{"persona": "fair", "ok": True, "score_10": 7}],
+        }),
+        encoding="utf-8",
+    )
+    responses = {
+        "fair": {
+            "score_10": "6/10", "decision": "Weak Accept", "confidence_5": 4,
+            "one_line_summary": "Needs clearer scaling ablation.",
+            "strengths": ["Clear formulation"],
+            "objections": [
+                {"severity": "major", "issue": "Add scaling curve", "location": "Table 2", "defense_or_exp": "Plot H=1..32"},
+            ],
+        },
+        "hostile": {
+            "score_10": 4, "decision": "Weak Reject", "confidence_5": 5,
+            "one_line_summary": "Abstract overclaims speed.",
+            "strengths": [],
+            "objections": [
+                {
+                    "severity": "fatal",
+                    "issue": "Abstract claims faster than baseline, but Table 3 shows slower.",
+                    "location": "00_abstract.tex",
+                    "defense_or_exp": "Correct the false speed claim in Abstract.",
+                },
+                {
+                    "severity": "major",
+                    "issue": "Add limitations and caveats comparing against stronger baselines where our model underperforms.",
+                    "location": "05_conclusion.tex",
+                    "defense_or_exp": "Discuss limitations in Conclusions.",
+                },
+            ],
+        },
+    }
+    captured_kwargs: list[dict] = []
+
+    def fake_runner(cmd, *, input, **kwargs):
+        captured_kwargs.append(kwargs)
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        persona = out_path.stem.removeprefix("review_")
+        preamble = "\\section{Abstract}: Here is my JSON review:\n"
+        out_path.write_text(preamble + json.dumps(responses[persona]), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    v2_dir = panels / "v2"
+    rc_v2 = rp.main([str(zh_paper), "--out-dir", str(v2_dir)], runner=fake_runner)
+    assert rc_v2 == 2  # auto-discovered v1 (fair 7 -> 6)
+    summary_v2 = json.loads((v2_dir / "panel_summary.json").read_text(encoding="utf-8"))
+    assert summary_v2["score_ratchet"]["status"] == "FAIL"
+    assert summary_v2["score_ratchet"]["current_scores"]["fair"] == 6.0
+    obs = summary_v2["prioritized_objections"]
+    assert obs[0]["severity"] == "fatal" and obs[0]["rerouted_from_high_salience"] is False
+    # At equal severity ("major"), fair ranks ahead of hostile
+    assert [o["persona"] for o in obs[1:]] == ["fair", "hostile"]
+    assert obs[2]["rerouted_from_high_salience"] is True
+    assert "Experiments / Limitations" in obs[2]["landing_zone"]
+    if rp.os.name == "nt":
+        assert all(kw.get("creationflags") == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) for kw in captured_kwargs)
+
+    # 4. --no-ratchet skips auto-discovered prior panel
+    v3_dir = panels / "v3"
+    assert rp.main([str(zh_paper), "--out-dir", str(v3_dir), "--no-ratchet"], runner=fake_runner) == 0
+    assert json.loads((v3_dir / "panel_summary.json").read_text(encoding="utf-8"))["score_ratchet"] is None
+
+    # 5. Missing fair score marks ratchet INCOMPLETE (not PASS) and saves panel_summary.json
+    def fail_fair_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        persona = out_path.stem.removeprefix("review_")
+        if persona == "fair":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="timeout")
+        out_path.write_text(json.dumps(responses[persona]), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    v4_dir = panels / "v4"
+    rc_v4 = rp.main([str(zh_paper), "--out-dir", str(v4_dir), "--prior-panel", str(prior_dir / "panel_summary.json")], runner=fail_fair_runner)
+    assert rc_v4 == 1
+    summary_v4 = json.loads((v4_dir / "panel_summary.json").read_text(encoding="utf-8"))
+    assert summary_v4["score_ratchet"]["status"] == "INCOMPLETE"
+    assert summary_v4["score_ratchet"]["ok"] is False
+    assert "INCOMPLETE" in (v4_dir / "panel_summary.md").read_text(encoding="utf-8")

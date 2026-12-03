@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 import errno
+import hashlib
 import json
 import math
 import os
@@ -17,10 +18,12 @@ import random
 import re
 import runpy
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
@@ -58,7 +61,10 @@ COOLDOWN_SEVERE_BASE_SEC = 300
 COOLDOWN_NOGPU_BASE_SEC = 120
 COOLDOWN_ENTITLEMENT_SEC = 21600
 DEFAULT_MAX_ALLOC_PER_HOUR = 24
+DEFAULT_MAX_PACK_MB = 50.0
+_PACK_IGNORE_DIRS = {"__pycache__", ".git", ".pytest_cache", ".mypy_cache"}
 SIGNAL_DETACH_CODES = {129, 130, 143}
+POLL_DETACH_CODE = 75
 CANCEL_REQUESTED = "cancellation requested"
 # Capacity in GiB, BF16 FLOP/s, and memory bandwidth in bytes/s.
 # Approximate Google Colab compute-unit burn rate per hour (for cost planning only).
@@ -76,12 +82,13 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
     exclusive INTEGER NOT NULL DEFAULT 0, workload_json TEXT NOT NULL DEFAULT '{}',
     remote_dir TEXT NOT NULL DEFAULT '', high_mem INTEGER NOT NULL DEFAULT 0,
     extra_pack TEXT NOT NULL DEFAULT '', setup_cmd TEXT NOT NULL DEFAULT '',
-    depends_on TEXT NOT NULL DEFAULT ''
+    depends_on TEXT NOT NULL DEFAULT '', script_sha256 TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS leases (
     session TEXT PRIMARY KEY, account TEXT NOT NULL, gpu TEXT NOT NULL,
     idle_lease_sec INTEGER NOT NULL DEFAULT 7200, created_at TEXT NOT NULL,
-    idle_since REAL, last_heartbeat REAL NOT NULL
+    idle_since REAL, last_heartbeat REAL NOT NULL,
+    ephemeral INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS gpu_cooldowns (
     account TEXT NOT NULL, gpu TEXT NOT NULL,
@@ -107,9 +114,12 @@ def _db(hub_dir):
             db.execute("ALTER TABLE jobs ADD COLUMN remote_dir TEXT NOT NULL DEFAULT ''")
         if "high_mem" not in cols:
             db.execute("ALTER TABLE jobs ADD COLUMN high_mem INTEGER NOT NULL DEFAULT 0")
-        for col_name in ("extra_pack", "setup_cmd", "depends_on"):
+        for col_name in ("extra_pack", "setup_cmd", "depends_on", "script_sha256"):
             if col_name not in cols:
                 db.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+        lease_cols = {row[1] for row in db.execute("PRAGMA table_info(leases)")}
+        if "ephemeral" not in lease_cols:
+            db.execute("ALTER TABLE leases ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
         yield db
 
 @contextmanager
@@ -286,7 +296,14 @@ def _pid_alive(pid):
     return True
 
 def _salvaged(job):
-    return sum(p.is_file() and p.stat().st_size > 0 for p in (Path(job["out_dir"]) / "_salvaged").rglob("*"))
+    salvage_dir = Path(job["out_dir"]) / "_salvaged"
+    if not salvage_dir.is_dir():
+        return 0
+    return sum(
+        1 for p in salvage_dir.rglob("*")
+        if p.is_file() and p.stat().st_size > 0
+        and p.name.lower() != "run.log" and p.suffix.lower() != ".log"
+    )
 
 def _finish(db, job, rc, count, note):
     status = "done" if rc == 0 else "salvaged" if count else "failed"
@@ -294,6 +311,234 @@ def _finish(db, job, rc, count, note):
                   exit_code=?, salvaged_count=?, finished_at=?, last_note=?
                   WHERE id=? AND status='running'""", (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"]))
     return status
+
+_EXC_LINE_RE = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt|Fault)|AssertionError|SystemExit|KeyError|IndexError|TypeError|ValueError|RuntimeError|OSError|ImportError)(?:\s*:.*)?$"
+)
+_ERR_HINT_RE = re.compile(
+    r"cuda out of memory|sha-?256 mismatch|400 bad request|403 forbidden|404 not found|\b(?:fatal|error):\s|segmentation fault|\bkilled\b",
+    re.I,
+)
+_LOG_NOISE_RE = re.compile(
+    r"^(?:\[SALVAGED\]|\[colab_runner\]\s*(?:remote worker exited\b|Artifact recovery failed|Stop failed|Remote cleanup failed|Poll command failed)"
+    r"|Traceback \(most recent call last\):|File \".*\", line \d+|During handling of the above exception|The above exception was the direct cause|[~^]+$)"
+)
+_INFRA_NOTE_RE = re.compile(
+    r"^(?:exceeded max_wait_sec|dependency\s+\S+|lease forcibly released|cancelled\b"
+    r"|allocation failed|worker timed out|cannot start runner|cannot launch\b"
+    r"|runner exited unexpectedly|detached\b|reattaching\b|local watcher lost)",
+    re.I,
+)
+
+
+def _extract_error_from_log(log_path: Path, rc: int, *, prefix: str = "runner") -> str:
+    if rc == 0:
+        return f"{prefix} exited 0"
+    try:
+        with log_path.open("rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - 65536))
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return f"{prefix} exited {rc}"
+    cleaned = []
+    runner_msgs = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("[worker]"):
+            s = s[len("[worker]"):].strip()
+        if not s or _LOG_NOISE_RE.search(s):
+            continue
+        if s.startswith("[colab_runner]"):
+            msg = s[len("[colab_runner]"):].strip()
+            if msg:
+                runner_msgs.append(msg)
+            continue
+        cleaned.append(s)
+    chosen = ""
+    for line in reversed(cleaned):
+        if _EXC_LINE_RE.match(line) or _ERR_HINT_RE.search(line):
+            chosen = line
+            break
+    if not chosen and runner_msgs:
+        chosen = runner_msgs[-1]
+    if not chosen and cleaned:
+        chosen = cleaned[-1]
+    if not chosen:
+        return f"{prefix} exited {rc}"
+    summary = " ".join(chosen.split())[:220]
+    return f"exit {rc}: {summary}"
+
+
+def _root_error_signature(note: str) -> str:
+    text = " ".join(str(note or "").split()).strip()
+    if not text:
+        return ""
+    text = re.sub(r"^(?:exit\s+\d+|(?:runner|local)\s+exited\s+\d+)\s*:\s*", "", text, flags=re.I).strip()
+    if not text or _INFRA_NOTE_RE.search(text):
+        return ""
+    text = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", text)
+    text = re.sub(r"\bjob_\d{8}_\d{6}_[0-9a-fA-F]{6}\b", "job_ID", text)
+    return text
+
+
+def _check_repeat_crash_breaker(hub_dir: Path, repo: Path, script: str, script_args: str, script_sha256: str):
+    if not script_sha256 or not (hub_dir / "hub.db").is_file():
+        return False, "", 0
+    with _db(hub_dir) as db:
+        rows = db.execute(
+            """SELECT status, script_sha256, last_note FROM jobs
+               WHERE repo_root=? AND script=? AND script_args=?
+                 AND status IN ('done', 'failed', 'salvaged')
+               ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC LIMIT 2""",
+            (str(repo), script, script_args),
+        ).fetchall()
+    if len(rows) < 2:
+        return False, "", 0
+    if any(r["status"] != "failed" or r["script_sha256"] != script_sha256 for r in rows):
+        return False, "", 0
+    sigs = [_root_error_signature(r["last_note"]) for r in rows]
+    if not sigs[0] or sigs[0] != sigs[1]:
+        return False, "", 0
+    return True, sigs[0], len(rows)
+
+
+def _walk_size_bytes(path: Path, label_prefix: str, items: list[tuple[int, str]], seen: set[Path]):
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return 0
+    if path.is_symlink() or not path.exists():
+        return 0
+    if path.is_file():
+        if resolved in seen:
+            return 0
+        seen.add(resolved)
+        sz = path.stat().st_size
+        items.append((sz, label_prefix))
+        return sz
+    total = 0
+    for cur_root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in _PACK_IGNORE_DIRS and not (Path(cur_root) / d).is_symlink()]
+        for fname in files:
+            if fname.endswith(".pyc"):
+                continue
+            fp = Path(cur_root) / fname
+            if fp.is_symlink():
+                continue
+            try:
+                rfp = fp.resolve()
+                if rfp in seen:
+                    continue
+                seen.add(rfp)
+                sz = fp.stat().st_size
+            except OSError:
+                continue
+            total += sz
+            rel = fp.relative_to(path).as_posix()
+            items.append((sz, f"{label_prefix}/{rel}"))
+    return total
+
+
+def _estimate_pack_bytes(repo: Path, pack: str, extra_pack_serialized: str, data_files: str) -> tuple[int, list[tuple[int, str]]]:
+    total = 0
+    items: list[tuple[int, str]] = []
+    seen: set[Path] = set()
+    for part in (pack or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        entries = [part] if (repo / part).exists() else part.split()
+        for entry in entries:
+            rel = Path(entry)
+            if rel.anchor or ".." in rel.parts:
+                continue
+            src = repo / rel
+            if src.exists():
+                total += _walk_size_bytes(src, rel.as_posix(), items, seen)
+    for item in (extra_pack_serialized or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        src_s, dest_s = item.split("::", 1) if "::" in item else (item, Path(item).name)
+        src_p = Path(src_s)
+        if src_p.exists():
+            total += _walk_size_bytes(src_p, dest_s, items, seen)
+    for item in (data_files or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        rel = Path(item)
+        if rel.anchor or ".." in rel.parts:
+            continue
+        src = repo / rel
+        if src.is_file():
+            total += _walk_size_bytes(src, f"data/{rel.name}", items, seen)
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    return total, items[:3]
+
+
+def _stage_extra_pack(stage: Path, extra_pack_serialized: str):
+    if not extra_pack_serialized:
+        return
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".pytest_cache", ".mypy_cache")
+    for item in extra_pack_serialized.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        src_s, dest_s = item.split("::", 1) if "::" in item else (item, Path(item).name)
+        src_p = Path(src_s)
+        dst = stage / Path(dest_s)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src_p.is_dir():
+            shutil.copytree(src_p, dst, dirs_exist_ok=True, ignore=ignore)
+        else:
+            shutil.copy2(src_p, dst)
+
+
+def _stage_data_files(repo: Path, stage: Path, data_files: str):
+    if not data_files:
+        return
+    (stage / "data").mkdir(exist_ok=True)
+    for item in data_files.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        rel = Path(item)
+        src = (repo / rel).resolve()
+        if rel.anchor or ".." in rel.parts or not src.is_relative_to(repo) or not src.is_file():
+            raise ValueError(f"data file must be a repo-relative file: {item}")
+        dst = stage / "data" / rel.name
+        if dst.exists() and rel != Path("data") / rel.name:
+            raise ValueError(f"duplicate packed data basename: {rel.name}")
+        shutil.copy2(src, dst)
+
+
+def _run_preflight_smoke(script: str, repo: Path, pack: str, extra_pack_serialized: str, data_files: str,
+                         smoke_args: list[str], *, expect_ckpt: bool, expect_json: bool):
+    guard = runpy.run_path(str(HERE / "torch_guard.py"))
+    if not extra_pack_serialized and not data_files:
+        return guard["run_isolated_smoke"](
+            script, repo_root=repo, pack_paths=[pack], smoke_args=smoke_args,
+            expect_ckpt=expect_ckpt, expect_json=expect_json,
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        stage, out_dir = Path(tmp) / "stage", Path(tmp) / "smoke_out"
+        stage.mkdir()
+        out_dir.mkdir()
+        guard["_copy_pack"](repo, stage, [pack])
+        _stage_extra_pack(stage, extra_pack_serialized)
+        _stage_data_files(repo, stage, data_files)
+        entry = (stage / script).resolve()
+        if not entry.is_relative_to(stage.resolve()) or not entry.is_file():
+            raise FileNotFoundError(f"entry script not in packed stage: {script}")
+        return guard["_run_smoke"](
+            entry, stage, out_dir, isolated=True, smoke_args=smoke_args,
+            expect_ckpt=expect_ckpt, expect_json=expect_json,
+            python_exe=sys.executable, timeout=300,
+        )
 
 
 
@@ -393,7 +638,8 @@ def probe_session_alive(session, remote_dir=""):
 
 
 def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True):
-    for job in db.execute("SELECT * FROM jobs WHERE status='running' AND runner_pid IS NOT NULL").fetchall():
+    for job in db.execute("""SELECT * FROM jobs WHERE status='running'
+                             AND (runner_pid IS NOT NULL OR last_note LIKE '%awaiting reattach%')""").fetchall():
         if _pid_alive(job["runner_pid"]):
             continue
         if job["allocated_gpu"] != "LOCAL" and job["session"] and job["last_note"] != CANCEL_REQUESTED:
@@ -540,6 +786,61 @@ def _vm_counts(db):
         FROM jobs WHERE status='running' AND account != ?
         UNION SELECT session, account FROM leases""", (LOCAL_ACCOUNT,)))
 
+def _has_queued_dependent(db, job_id, *, exclude_job_id=None):
+    for row in db.execute("SELECT id, depends_on FROM jobs WHERE status='queued' AND depends_on != ''"):
+        if exclude_job_id and row["id"] == exclude_job_id:
+            continue
+        if any(d.strip() == job_id for d in row["depends_on"].split(",") if d.strip()):
+            return True
+    return False
+
+
+def _has_pending_chain_dependent(db, session):
+    parents = {
+        row[0] for row in db.execute(
+            "SELECT id FROM jobs WHERE session=? AND status IN ('running', 'done')", (session,)
+        )
+    }
+    if not parents:
+        return False
+    for (raw_deps,) in db.execute("SELECT depends_on FROM jobs WHERE status='queued' AND depends_on != ''"):
+        if any(d.strip() in parents for d in raw_deps.split(",") if d.strip()):
+            return True
+    return False
+
+
+def _done_dependency(db, job):
+    raw = str(job["depends_on"] if "depends_on" in job.keys() else "").strip()
+    if not raw:
+        return None
+    for dep_id in (d.strip() for d in raw.split(",") if d.strip()):
+        row = db.execute("SELECT * FROM jobs WHERE id=? AND status='done'", (dep_id,)).fetchone()
+        if row is not None:
+            return row
+    return None
+
+
+def _append_train_out_extra_pack(extra_pack_serialized: str, dep_out_dir: Path, job_out_dir: Path) -> str:
+    if not dep_out_dir.is_dir():
+        return extra_pack_serialized
+    existing_items = [p.strip() for p in (extra_pack_serialized or "").split(",") if p.strip()]
+    existing_dests = {p.split("::", 1)[1].strip("/") for p in existing_items if "::" in p}
+    if "train_out" in existing_dests:
+        return extra_pack_serialized
+    dep_res = dep_out_dir.resolve()
+    job_res = job_out_dir.resolve()
+    skip_names = {"_salvaged", "_checkpoints", "run.log"}
+    added = []
+    for child in sorted(dep_res.iterdir()):
+        if child.name in skip_names or child.is_symlink():
+            continue
+        child_res = child.resolve()
+        if job_res == child_res or job_res.is_relative_to(child_res):
+            continue
+        added.append(f"{child_res}::train_out/{child.name}")
+    return ",".join([*existing_items, *added])
+
+
 def _maintain_leases(db, *, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
     active = _active_by_session(db)
@@ -553,6 +854,10 @@ def _maintain_leases(db, *, now_ts=None):
             db.execute("""UPDATE leases SET idle_since=NULL WHERE session=? AND idle_since>=0
                           AND EXISTS (SELECT 1 FROM jobs WHERE session=? AND status='running')""", (session, session))
             db.commit()
+            continue
+        is_ephemeral = bool(lease["ephemeral"]) if "ephemeral" in lease.keys() else False
+        if is_ephemeral and lease["gpu"] not in RETAIN_TIERS and not _has_pending_chain_dependent(db, session):
+            released = _retire_lease(db, session) or released
             continue
         idle_start = lease["idle_since"]
         if idle_start is None:
@@ -594,8 +899,12 @@ def _find_lease(db, job, accounts):
                     for row in db.execute("SELECT workload_json, exclusive FROM jobs WHERE session=? AND status='running'",
                                           (session,))]
         admits, note = evaluate_lease_packing(gpu, existing, candidate)
-        if admits and existing:
-            admits, note = _live_packing_headroom(candidate, probe_remote_gpu(session))
+        if admits:
+            live_ok, live_note = _live_packing_headroom(candidate, probe_remote_gpu(session))
+            if not live_ok:
+                admits, note = False, live_note
+            elif existing:
+                note = live_note
         if admits:
             return lease, note
     return None, ""
@@ -629,10 +938,12 @@ def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_worker
                              (session, account, gpu, _now(), note, job["id"])).rowcount
         keep = reuse or _keep_gpu(job, gpu)
         if changed and keep:
-            db.execute("""INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, last_heartbeat)
-                          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session) DO UPDATE SET idle_since=NULL,
+            wl = json.loads(job["workload_json"] or "{}")
+            ephemeral = int(bool(wl.get("ephemeral_lease")) and gpu not in RETAIN_TIERS and not reuse)
+            db.execute("""INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, last_heartbeat, ephemeral)
+                          VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session) DO UPDATE SET idle_since=NULL,
                           idle_lease_sec=excluded.idle_lease_sec, last_heartbeat=excluded.last_heartbeat""",
-                       (session, account, gpu, job["idle_lease_sec"], _now(), time.time()))
+                       (session, account, gpu, job["idle_lease_sec"], _now(), time.time(), ephemeral))
         if changed and spawn_workers:
             try:
                 pid = _spawn(hub_dir, vault, "_run-job", job["id"]).pid
@@ -660,7 +971,7 @@ def _dependency_state(db, job):
         st = row["status"]
         if st in {"queued", "running"}:
             return "wait", f"waiting on {dep_id} ({st})"
-        if st not in {"done", "salvaged"}:
+        if st != "done":
             return "blocked", f"dependency {dep_id} {st}"
     return "ready", ""
 
@@ -797,8 +1108,23 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
         remote_dir = job["remote_dir"] or (f"/content/{job['session']}/jobs/{job_id}" if leased else f"/content/{job['session']}")
         if job["remote_dir"] != remote_dir:
             db.execute("UPDATE jobs SET remote_dir=? WHERE id=?", (remote_dir, job_id))
+        has_dep = _has_queued_dependent(db, job_id)
+        parent_dep = _done_dependency(db, job)
+        cleanup_parent_handoff = (
+            parent_dep is not None
+            and not _has_queued_dependent(db, parent_dep["id"], exclude_job_id=job_id)
+        )
     if job["allocated_gpu"] == "LOCAL":
-        return _run_local_job(hub_dir, vault, job)
+        return _run_local_job(hub_dir, vault, job, parent_dep=parent_dep)
+    handoff_dir = f"/content/{job['session']}/handoff/{job_id}" if (leased and has_dep) else ""
+    same_session_dep = (
+        parent_dep is not None
+        and leased
+        and parent_dep["allocated_gpu"] != "LOCAL"
+        and parent_dep["session"] == job["session"]
+    )
+    train_out_remote = f"/content/{job['session']}/handoff/{parent_dep['id']}" if same_session_dep else ""
+    cleanup_handoff = train_out_remote if (same_session_dep and cleanup_parent_handoff) else ""
     if reattach:
         args = ["bash", _shell_path(HERE / "colab_runner.sh"), "--reattach",
                 "--out-dir", _shell_path(Path(job["out_dir"])),
@@ -807,6 +1133,10 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
                 "--remote-dir", remote_dir]
         if leased:
             args.extend(["--keep-session", "--adopt-session"])
+        if handoff_dir:
+            args.extend(["--handoff-dir", handoff_dir])
+        if cleanup_handoff:
+            args.extend(["--cleanup-handoff", cleanup_handoff])
     else:
         args = ["bash", _shell_path(HERE / "colab_runner.sh"), "--repo-root", _shell_path(Path(job["repo_root"])),
                 "--script", job["script"], "--pack", job["pack"], "--out-dir", _shell_path(Path(job["out_dir"])),
@@ -814,19 +1144,32 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
                 "--strict-gpu", "--no-smoke", "--timeout", str(job["timeout_sec"]), "--notify-label", job["name"]]
         if leased:
             args.extend(["--keep-session", "--adopt-session", "--remote-dir", remote_dir])
+        if handoff_dir:
+            args.extend(["--handoff-dir", handoff_dir])
+        if train_out_remote:
+            args.extend(["--train-out-remote", train_out_remote])
+        if cleanup_handoff:
+            args.extend(["--cleanup-handoff", cleanup_handoff])
         if bool(job["high_mem"]) if "high_mem" in job.keys() else False:
             args.append("--high-mem")
-        extra_pack_val = _shell_extra_pack(job["extra_pack"] if "extra_pack" in job.keys() else "")
+        extra_pack_raw = job["extra_pack"] if "extra_pack" in job.keys() else ""
+        if parent_dep is not None and not same_session_dep and parent_dep["out_dir"]:
+            extra_pack_raw = _append_train_out_extra_pack(extra_pack_raw, Path(parent_dep["out_dir"]), Path(job["out_dir"]))
+        extra_pack_val = _shell_extra_pack(extra_pack_raw)
         if extra_pack_val:
             args.extend(["--extra-pack", extra_pack_val])
         setup_cmd_val = job["setup_cmd"] if "setup_cmd" in job.keys() else ""
         if setup_cmd_val:
             args.extend(["--setup-cmd", setup_cmd_val])
-        for flag, key in (("--data-files", "data_files"), ("--pip", "pip_packages"), ("--script-args", "script_args")):
-            if job[key]:
-                args.extend([flag, job[key]])
+        script_args_val = job["script_args"] or ""
+        if parent_dep is not None and "{train_out}" in script_args_val:
+            script_args_val = script_args_val.replace("{train_out}", "train_out")
+        for flag, val in (("--data-files", job["data_files"]), ("--pip", job["pip_packages"]), ("--script-args", script_args_val)):
+            if val:
+                args.extend([flag, val])
     log = hub_dir / "logs" / f"{job_id}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
+    launch_err = False
     with log.open("ab") as stream:
         try:
             proc = subprocess.Popen(_bash("exec " + shlex.join(args)), stdin=subprocess.DEVNULL,
@@ -837,20 +1180,25 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
             finally:
                 if previous is not None:
                     signal.signal(signal.SIGTERM, previous)
-            note = f"runner exited {rc}"
         except OSError as exc:
-            rc, note = 1, f"cannot launch Colab runner: {exc}"
+            rc, note, launch_err = 1, f"cannot launch Colab runner: {exc}", True
             stream.write((note + "\n").encode("utf-8"))
-    if rc in SIGNAL_DETACH_CODES:
-        # Local signal/server restart detached watcher; keep remote VM alive for auto-reattach.
+    if not launch_err:
+        note = _extract_error_from_log(log, rc, prefix="runner")
+    if rc in SIGNAL_DETACH_CODES or rc == POLL_DETACH_CODE:
+        # Local signal/server restart or persistent poll loss detached watcher; keep remote VM alive for auto-reattach.
+        detach_note = (f"detached after persistent poll loss ({rc}); awaiting reattach"
+                       if rc == POLL_DETACH_CODE
+                       else f"detached by local signal ({rc}); awaiting reattach")
         with _db(hub_dir) as db:
             with db:
                 db.execute("UPDATE jobs SET runner_pid=NULL, last_note=? WHERE id=? AND status='running'",
-                           (f"detached by local signal ({rc}); awaiting reattach", job_id))
+                           (detach_note, job_id))
         return rc
     if rc and not leased:
         _stop_session(job["session"])  # Also release VMs when the runner aborts before adopting them.
     fatal_lease = leased and (rc < 0 or rc >= 125)
+    release_ephemeral_now = False
     with _db(hub_dir) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -858,7 +1206,20 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
             if fatal_lease:
                 db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
             elif leased:
-                _mark_lease_idle(db, job["session"])
+                lease_row = db.execute("SELECT gpu, ephemeral FROM leases WHERE session=?", (job["session"],)).fetchone()
+                other_running = db.execute(
+                    "SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)
+                ).fetchone()
+                is_ephemeral = bool(lease_row and lease_row["ephemeral"])
+                if (is_ephemeral and lease_row["gpu"] not in RETAIN_TIERS
+                        and not other_running and not _has_pending_chain_dependent(db, job["session"])):
+                    db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                    release_ephemeral_now = True
+                else:
+                    _mark_lease_idle(db, job["session"])
+    if release_ephemeral_now:
+        with _db(hub_dir) as db:
+            _retire_lease(db, job["session"])
     _notify_completion(dict(job), final_status, rc, note)
     try:
         dispatch_tick(hub_dir, vault=vault, force_refresh=True)
@@ -867,16 +1228,23 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
     return rc
 
 
-def _run_local_job(hub_dir, vault, job):
+def _run_local_job(hub_dir, vault, job, *, parent_dep=None):
     repo_root = Path(job["repo_root"])
     out_dir = Path(job["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(repo_root / job["script"])]
-    if job["script_args"]:
-        cmd.extend(shlex.split(job["script_args"]))
+    script_args_val = job["script_args"] or ""
+    if parent_dep is not None and parent_dep["out_dir"] and "{train_out}" in script_args_val:
+        script_args_val = script_args_val.replace("{train_out}", parent_dep["out_dir"])
+    if script_args_val:
+        cmd.extend(shlex.split(script_args_val))
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1", RDS_OUT_DIR=str(out_dir))
+    if parent_dep is not None and parent_dep["out_dir"]:
+        env["COLAB_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
+        env["RDS_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
     log = hub_dir / "logs" / f"{job['id']}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
+    launch_err = False
     with log.open("ab") as stream:
         try:
             proc = subprocess.Popen(cmd, cwd=repo_root, env=env, stdin=subprocess.DEVNULL,
@@ -890,10 +1258,11 @@ def _run_local_job(hub_dir, vault, job):
             finally:
                 if previous is not None:
                     signal.signal(signal.SIGTERM, previous)
-            note = f"local exited {rc}"
         except OSError as exc:
-            rc, note = 1, f"cannot launch local job: {exc}"
+            rc, note, launch_err = 1, f"cannot launch local job: {exc}", True
             stream.write((note + "\n").encode("utf-8"))
+    if not launch_err:
+        note = _extract_error_from_log(log, rc, prefix="local")
     with _db(hub_dir) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -1080,40 +1449,12 @@ def _submit(args, hub_dir, vault):
         script = resolved_script.relative_to(repo).as_posix()
     else:
         script = raw_script.as_posix()
-    pack = args.pack or script
-    if os.name == "nt":
-        pack, args.data_files = pack.replace("\\", "/"), args.data_files.replace("\\", "/")
-    tiers = [tier.strip() for tier in args.gpus.split(",")]
-    if any(tier not in GPUS for tier in tiers) or args.timeout < 0:
-        raise ValueError("invalid --gpus or --timeout")
-    if getattr(args, "stage", "explore") == "stage2":
-        raw_plan = getattr(args, "table_plan", None)
-        plan_path = None
-        if raw_plan is not None:
-            plan_path = raw_plan.expanduser().resolve() if raw_plan.is_absolute() else (repo / raw_plan).resolve()
-        checker = runpy.run_path(str(HERE / "data_shortcut_probe.py"))["check_stage2_table_plan"]
-        rep = checker(plan_path, stage="stage2", repo_root=repo)
-        if not rep["ok"]:
-            print(f"stage2 table-plan gate failed ({', '.join(rep['missing'])}): {rep['action']}", file=sys.stderr)
-            return 2
-    if args.smoke:
-        try:
-            smoke = runpy.run_path(str(HERE / "torch_guard.py"))["run_isolated_smoke"]
-            smoke(script, repo_root=repo, pack_paths=[pack], smoke_args=shlex.split(args.smoke_args),
-                  expect_ckpt=args.expect_ckpt, expect_json=args.expect_json)
-        except (OSError, RuntimeError, ValueError) as exc:
-            print(f"smoke failed: {exc}", file=sys.stderr)
-            return 2
-    workload = build_workload_profile(args)
-    extra_pack_serialized = _serialize_extra_pack(args.extra_pack, repo)
-    depends_on = ",".join(d.strip() for d in (args.after or "").split(",") if d.strip())
-    if depends_on:
-        with _db(hub_dir) as db:
-            for dep_id in depends_on.split(","):
-                if not db.execute("SELECT 1 FROM jobs WHERE id=?", (dep_id,)).fetchone():
-                    raise ValueError(f"--after dependency job not found: {dep_id}")
-    keep_session = -1 if args.keep_gpu is None else int(args.keep_gpu)
+    script_path = (repo / script).resolve()
+    if not script_path.is_file():
+        print(f"script not found: {script_path}", file=sys.stderr)
+        return 2
     eval_script = ""
+    eval_sha256 = ""
     if getattr(args, "then_eval", None) is not None:
         raw_eval = args.then_eval
         if ".." in raw_eval.parts:
@@ -1125,21 +1466,86 @@ def _submit(args, hub_dir, vault):
             eval_script = resolved_eval.relative_to(repo).as_posix()
         else:
             eval_script = raw_eval.as_posix()
-        # Keep the training VM warm until the chained eval runs unless user explicitly disabled --keep-gpu.
-        if args.keep_gpu is None:
-            keep_session = 1
+        eval_path = (repo / eval_script).resolve()
+        if not eval_path.is_file():
+            print(f"--then-eval script not found: {eval_path}", file=sys.stderr)
+            return 2
+        eval_sha256 = hashlib.sha256(eval_path.read_bytes()).hexdigest()
+    pack = args.pack or script
+    if os.name == "nt":
+        pack, args.data_files = pack.replace("\\", "/"), args.data_files.replace("\\", "/")
+    tiers = [tier.strip() for tier in args.gpus.split(",")]
+    max_pack_mb = float(getattr(args, "max_pack_mb", DEFAULT_MAX_PACK_MB))
+    if any(tier not in GPUS for tier in tiers) or args.timeout < 0 or max_pack_mb < 0:
+        raise ValueError("invalid --gpus, --timeout, or --max-pack-mb")
+    raw_plan = getattr(args, "table_plan", None)
+    if getattr(args, "stage", "explore") == "stage2" or raw_plan is not None:
+        plan_path = None
+        if raw_plan is not None:
+            plan_path = raw_plan.expanduser().resolve() if raw_plan.is_absolute() else (repo / raw_plan).resolve()
+        checker = runpy.run_path(str(HERE / "data_shortcut_probe.py"))["check_stage2_table_plan"]
+        rep = checker(plan_path, stage="stage2", repo_root=repo)
+        if not rep["ok"]:
+            print(f"stage2 table-plan gate failed ({', '.join(rep['missing'])}): {rep['action']}", file=sys.stderr)
+            return 2
+    script_sha256 = hashlib.sha256(script_path.read_bytes()).hexdigest()
+    if not getattr(args, "force", False):
+        tripped, root_err, count = _check_repeat_crash_breaker(hub_dir, repo, script, args.script_args, script_sha256)
+        if tripped:
+            print(
+                f"repeat-crash circuit breaker: {script} ({args.script_args or 'no args'}) failed {count}x "
+                f"consecutively with identical sha256={script_sha256[:12]} and root error: {root_err}\n"
+                f"Fix the script/args or pass --force to override.",
+                file=sys.stderr,
+            )
+            return 2
+    extra_pack_serialized = _serialize_extra_pack(args.extra_pack, repo)
+    if any(tier != "LOCAL" for tier in tiers) and max_pack_mb > 0:
+        pack_bytes, top_items = _estimate_pack_bytes(repo, pack, extra_pack_serialized, args.data_files)
+        limit_bytes = int(max_pack_mb * 1024 * 1024)
+        if pack_bytes > limit_bytes:
+            top_hint = ", ".join(f"{name} ({sz / (1024 * 1024):.1f} MB)" for sz, name in top_items)
+            print(
+                f"bundle size {pack_bytes / (1024 * 1024):.1f} MB exceeds --max-pack-mb {max_pack_mb:g} MB"
+                + (f" (largest: {top_hint})" if top_hint else "")
+                + "; move large data/checkpoints out of --pack/--extra-pack or pass --max-pack-mb <MB> to override",
+                file=sys.stderr,
+            )
+            return 2
+    if args.smoke:
+        try:
+            _run_preflight_smoke(
+                script, repo, pack, extra_pack_serialized, args.data_files,
+                shlex.split(args.smoke_args), expect_ckpt=args.expect_ckpt, expect_json=args.expect_json,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"smoke failed: {exc}", file=sys.stderr)
+            return 2
+    workload = build_workload_profile(args)
+    depends_on = ",".join(d.strip() for d in (args.after or "").split(",") if d.strip())
+    if depends_on:
+        with _db(hub_dir) as db:
+            for dep_id in depends_on.split(","):
+                if not db.execute("SELECT 1 FROM jobs WHERE id=?", (dep_id,)).fetchone():
+                    raise ValueError(f"--after dependency job not found: {dep_id}")
+    keep_session = -1 if args.keep_gpu is None else int(args.keep_gpu)
+    if eval_script and args.keep_gpu is None:
+        # Keep the training VM warm only until the chained eval finishes (ephemeral on non-retain GPUs).
+        keep_session = 1
+        workload["ephemeral_lease"] = True
     job_id = f"job_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
     eval_job_id = ""
     with _db(hub_dir) as db:
         db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
                       script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status, created_at,
-                      keep_session, idle_lease_sec, exclusive, workload_json, high_mem, extra_pack, setup_cmd, depends_on)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                      keep_session, idle_lease_sec, exclusive, workload_json, high_mem, extra_pack, setup_cmd,
+                      depends_on, script_sha256)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                    (job_id, args.name or args.script.stem, args.project or repo.name, str(repo), script, pack,
                     args.data_files, args.pip, args.script_args, str(args.out_dir.expanduser().resolve()),
                     ",".join(tiers), args.strategy, args.priority, args.timeout, args.max_wait_sec, _now(),
                     keep_session, args.idle_lease_sec, int(args.exclusive), json.dumps(workload), int(bool(args.high_mem)),
-                    extra_pack_serialized, args.setup_cmd, depends_on))
+                    extra_pack_serialized, args.setup_cmd, depends_on, script_sha256))
         if eval_script:
             eval_job_id = f"job_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
             eval_pack_items = [p.strip() for p in pack.split(",") if p.strip()]
@@ -1151,15 +1557,17 @@ def _submit(args, hub_dir, vault):
             eval_name = (getattr(args, "then_eval_name", "") or f"{args.name or args.script.stem}_eval")
             eval_keep = -1 if args.keep_gpu is None else int(args.keep_gpu)
             eval_workload = dict(workload, vram_gb=min(float(workload.get("vram_gb", 6.0)), 4.0), pack_high_gpu=True)
+            eval_workload.pop("ephemeral_lease", None)
             db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
                           script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status, created_at,
-                          keep_session, idle_lease_sec, exclusive, workload_json, high_mem, extra_pack, setup_cmd, depends_on)
-                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                          keep_session, idle_lease_sec, exclusive, workload_json, high_mem, extra_pack, setup_cmd,
+                          depends_on, script_sha256)
+                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                        (eval_job_id, eval_name, args.project or repo.name, str(repo), eval_script, ",".join(eval_pack_items),
                         args.data_files, args.pip, getattr(args, "then_eval_args", ""), str(eval_out),
                         ",".join(tiers), args.strategy, args.priority, args.timeout, args.max_wait_sec, _now(),
                         eval_keep, args.idle_lease_sec, 0, json.dumps(eval_workload), int(bool(args.high_mem)),
-                        extra_pack_serialized, args.setup_cmd, job_id))
+                        extra_pack_serialized, args.setup_cmd, job_id, eval_sha256))
     if not args.no_dispatch:
         try:
             dispatch_tick(hub_dir, vault=vault)

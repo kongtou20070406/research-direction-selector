@@ -17,6 +17,11 @@ _SWARM_EVENT_RE = re.compile(
 )
 _BG_START_RE = re.compile(rb'Tool is running as a background task with task id:\s*([^\s\\"]+)')
 _BG_DONE_RE = re.compile(rb'(?:Task id \\?"([^\\"\s]+)\\?" finished|Killed task\s+([^\s\\"]+))')
+_DEFAULT_WAKEUP_RE = re.compile(
+    r"<task-notification>|SYSTEM NOTIFICATION|<SYSTEM_MESSAGE>|<side-sessions-event>|<ci-monitor-event>|"
+    r"\[Message\]\s+timestamp=|\[board\]\s+the latest message|^\s*\[(?:swarm|board)\](?:\s|$)|"
+    r"^Error:\s+model output error:"
+)
 
 def _is_nonneg_int(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
@@ -113,13 +118,20 @@ def _detect_midrun_from_slice(
     automated_re: re.Pattern[str] | None = None,
 ) -> bool:
     """Return True when an explicit user message arrived while swarm/background/tool work was still in flight."""
-    if not active_slice or (automated_re is not None and automated_re.search(prompt or "")):
+    if not active_slice:
+        return False
+    if _DEFAULT_WAKEUP_RE.search(prompt or "") or (automated_re is not None and automated_re.search(prompt or "")):
         return False
     lines = active_slice.splitlines()
     curr_user_idx: int | None = None
+    trailing_system_wakeup = False
     for idx in range(len(lines) - 1, -1, -1):
         raw_line = lines[idx]
-        if b'"USER_INPUT"' not in raw_line and b'"PLANNER_RESPONSE"' not in raw_line:
+        if (
+            b'"USER_INPUT"' not in raw_line
+            and b'"PLANNER_RESPONSE"' not in raw_line
+            and b'"SYSTEM_MESSAGE"' not in raw_line
+        ):
             continue
         try:
             rec = json.loads(raw_line)
@@ -128,15 +140,22 @@ def _detect_midrun_from_slice(
         if not isinstance(rec, dict):
             continue
         rtype = rec.get("type")
-        if rtype == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
-            curr_user_idx = idx
+        if rtype == "USER_INPUT":
+            if rec.get("source") == "USER_EXPLICIT":
+                ucontent = str(rec.get("content") or "")
+                if _DEFAULT_WAKEUP_RE.search(ucontent) or (automated_re is not None and automated_re.search(ucontent)):
+                    return False
+                curr_user_idx = idx
+            break
+        if rtype == "SYSTEM_MESSAGE":
+            trailing_system_wakeup = True
             break
         if rtype == "PLANNER_RESPONSE" and not rec.get("subagent_id") and not rec.get("parent_conversation_id"):
             break
 
     if curr_user_idx is not None:
         before_end = curr_user_idx
-    elif is_new_prompt:
+    elif is_new_prompt and not trailing_system_wakeup:
         before_end = len(lines)
     else:
         return False
