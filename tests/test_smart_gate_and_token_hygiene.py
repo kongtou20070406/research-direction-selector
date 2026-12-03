@@ -151,6 +151,19 @@ def test_audit_figure_taste_catches_svg_label_overlap_and_clipping(tmp_path: Pat
     res = mod.audit_figure(img_path, source_path=svg_path, figure_kind="diagram")
     assert res["metrics"]["geometry_issues"] == 2
 
+    py_bad = tmp_path / "bad_fig.py"
+    py_bad.write_text(
+        "ax.imshow(crop)\nax.set_title('Local K-1', fontsize=5.5, color='lightgray')\nax.text(0, 0, 'Branch Gate')\n",
+        encoding="utf-8",
+    )
+    nodes_py, _ = mod._extract_source_text_nodes(py_bad)
+    src_issues = mod._detect_source_quality_issues(py_bad, nodes_py, topology_stages=["Local K-1", "Branch Gate", "ACC"])
+    assert any("aspect_mismatch" in s for s in src_issues)
+    assert any("tiny_font_pt" in s for s in src_issues)
+    assert any("low_contrast_gray_text" in s for s in src_issues)
+    assert any("topology_missing" in s and "ACC" in s for s in src_issues)
+    assert not any("Branch Gate" in s for s in src_issues)
+
 
 def test_experience_brief_strips_file_paths_and_skips_superseded_decisions(tmp_path: Path) -> None:
     (tmp_path / "DECISIONS.md").write_text(

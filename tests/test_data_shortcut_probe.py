@@ -54,3 +54,16 @@ def test_passes_matched_open_loop_distributions(tmp_path):
         np.savez(tmp_path / name, states=s, actions=a)
 
     assert probe.main(["--train", str(tmp_path / "tr.npz"), "--eval", str(tmp_path / "ev.npz")]) == 0
+
+
+def test_stage2_oof_leak_and_tuning_stall_gates(tmp_path):
+    assert probe.main(["--check-oof-gap", "--train-score", "0.99", "--val-score", "0.656"]) == 1
+    assert probe.main(["--check-oof-gap", "--train-score", "0.84", "--val-score", "0.80"]) == 0
+
+    stalled = tmp_path / "stalled.jsonl"
+    stalled.write_text('{"val_score": 97.10}\n{"val_score": 97.102}\n{"val_score": 97.104}\n', encoding="utf-8")
+    assert probe.main(["--check-stall-history", str(stalled), "--min-delta", "0.05"]) == 1
+
+    improving = tmp_path / "improving.jsonl"
+    improving.write_text('{"val_score": 97.10}\n{"val_score": 97.30}\n{"val_score": 97.65}\n', encoding="utf-8")
+    assert probe.main(["--check-stall-history", str(improving), "--min-delta", "0.05"]) == 0

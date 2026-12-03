@@ -48,7 +48,7 @@ from paper_gate_checks import (  # noqa: E402
     _INVISIBLE_CHAR_RE, _LOG_OVERFULL_HBOX_RE, _LOG_TEX_FILE_RE, _REPEATED_PROTOCOL_SPECS,
     _REVIEWER_INJECTION_RE, _caption_spans, _paren_eq_disclaimers, _parse_overfull_hboxes,
     aliases, check_audit_scars, check_bibliography, check_figures, check_floats, check_layout,
-    check_new_words, check_scope, check_submission_archive, check_submission_hygiene,
+    check_new_words, check_scope, check_section_order, check_submission_archive, check_submission_hygiene,
     fix_tex_mechanics, line_of, masked, stem,
 )
 
@@ -500,7 +500,8 @@ def run_checks(paper, cfg, srcs, rep, apply_fix, *, allow_sorry: bool = True):
     check_placeholders(srcs, cfg, rep, allow_sorry=allow_sorry)
     check_process(srcs, cfg, rep)
     check_submission_hygiene(srcs, cfg, rep)
-    check_audit_scars(srcs, cfg, rep)
+    check_audit_scars(srcs, cfg, rep, strict_high_salience=not allow_sorry)
+    check_section_order(srcs, cfg, rep)
     check_new_words(srcs, cfg, rep)
     check_scope(srcs, cfg, paper, rep)
     check_figures(srcs, cfg, paper, rep)

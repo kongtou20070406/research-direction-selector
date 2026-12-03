@@ -214,9 +214,10 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
     # Python fallback: inspect ONLY visible rendered label arguments
     if suffix == ".py":
         label_pats = [
-            r'(?:label|set_xlabel|set_ylabel|set_title)\(\s*r?["\']([^"\'\n]{2,120})["\']',
+            r'(?:label|set_xlabel|set_ylabel|set_title|suptitle)\(\s*r?f?["\']([^"\'\n]{2,120})["\']',
             r'\blabel\s*=\s*r?f?["\']([^"\'\n]{2,120})["\']',
             r'\b(?:annotate|add_direct_label)\([^\n]*?r?f?["\']([^"\'\n]{2,120})["\']',
+            r'\b(?:text|figtext)\([^\n]*?,\s*r?f?["\']([^"\'\n]{2,120})["\']',
         ]
         seen = set()
         for pat in label_pats:
@@ -388,10 +389,37 @@ def _rgb_to_hsv_stats(arr: np.ndarray) -> dict[str, Any]:
     }
 
 
+def _detect_source_quality_issues(
+    src_path: Path | None,
+    nodes: list[dict[str, Any]],
+    topology_stages: list[str] | None = None,
+) -> list[str]:
+    """Deterministic source checks for Matplotlib aspect distortion, tiny fonts, gray text, and code topology."""
+    issues: list[str] = []
+    if src_path is not None and src_path.is_file() and src_path.suffix.lower() == ".py":
+        code = src_path.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"\.imshow\s*\(", code) and not re.search(r"aspect\s*=\s*['\"]equal['\"]|set_aspect\s*\(\s*['\"]equal['\"]", code):
+            issues.append("aspect_mismatch: imshow() without explicit aspect='equal' (risks stretching crops in wide panels)")
+        for m in re.finditer(r"\bfontsize\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", code):
+            if float(m.group(1)) < 7.0:
+                issues.append(f"tiny_font_pt: fontsize={m.group(1)} < 7pt print legibility floor")
+                break
+        if re.search(r"(?:text|title|annotate|set_[xy]label)\([^)\n]*color\s*=\s*['\"](?:#(?:9[a-f0-9]|[a-d][a-f0-9])[a-f0-9]{4}|lightgray|silver|gray)['\"]", code, re.I):
+            issues.append("low_contrast_gray_text: avoid light/mid-gray body or title text; use #000000/#222222")
+    if topology_stages:
+        corpus = " ".join(str(n.get("text", "")) for n in nodes).lower()
+        for stage in topology_stages:
+            st = stage.strip()
+            if st and st.lower() not in corpus:
+                issues.append(f"topology_missing: required model stage '{st}' absent from figure labels")
+    return issues
+
+
 def audit_figure(
     image_path: str | Path,
     source_path: str | Path | None = None,
     figure_kind: str = "auto",
+    topology_stages: list[str] | None = None,
 ) -> dict[str, Any]:
     """Score a figure (PNG/JPG + optional TeX/SVG/HTML/Py source) from 0 to 100 across 9 dimensions."""
     img_p = Path(image_path)
@@ -409,6 +437,7 @@ def audit_figure(
     nodes, svg_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes, src_p)
     geom_issues = _detect_svg_geometry_issues(nodes, svg_stats) if src_p and src_p.suffix.lower() in (".svg", ".html", ".htm") else []
+    geom_issues.extend(_detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages))
 
     if figure_kind == "auto":
         name_l = img_p.name.lower()
@@ -593,10 +622,12 @@ def main() -> None:
     p.add_argument("images", nargs="+", help="PNG/JPG image path(s)")
     p.add_argument("--source", default=None, help="Optional TeX/SVG/HTML/Py source for text, math & craft AST audit")
     p.add_argument("--kind", choices=("auto", "diagram", "plot", "reference"), default="auto")
+    p.add_argument("--topology-spec", default="", help="comma-separated required model stage labels to verify against figure text")
     p.add_argument("--json-out", default=None)
     args = p.parse_args()
 
-    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind) for im in args.images]
+    stages = [s.strip() for s in args.topology_spec.split(",") if s.strip()] if args.topology_spec else None
+    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages) for im in args.images]
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     for r in results:

@@ -125,8 +125,8 @@ _HIGH_SALIENCE_CAVEAT_RE = re.compile(
     re.I,
 )
 _NEG_CHECKLIST_RE = re.compile(
-    r"(?:\bzero\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\s*/\s*){2,}zero\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\b|"
-    r"\bno\s+[A-Za-z][A-Za-z0-9\- ]{1,22},\s*no\s+[A-Za-z][A-Za-z0-9\- ]{1,22},\s*(?:and|or)?\s*no\s+[A-Za-z][A-Za-z0-9\- ]{1,22}\b",
+    r"(?:\bzero\s+[A-Za-z][A-Za-z0-9\- ]{1,26}\s*(?:/|,|;)\s*){2,}(?:and\s+|or\s+)?zero\s+[A-Za-z][A-Za-z0-9\- ]{1,26}\b|"
+    r"(?:\bno\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\s*(?:/|,|;)\s*){2,}(?:and\s+|or\s+)?no\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\b",
     re.I,
 )
 
@@ -198,8 +198,8 @@ def _caption_spans(text: str, stop_at: int):
             yield m.end(), text[m.end() : i - 1]
 
 
-def check_audit_scars(srcs, cfg, rep):
-    """Advisory warnings when multi-round defensive patching accumulates in prose or early captions."""
+def check_audit_scars(srcs, cfg, rep, *, strict_high_salience: bool = False):
+    """Advisory warnings (blocking on --no-sorry high-salience self-sabotage) for defensive patching."""
     try:
         allowed = [re.compile(pattern) for pattern in cfg.get("audit_scar_allow", [])]
     except re.error as exc:
@@ -252,7 +252,11 @@ def check_audit_scars(srcs, cfg, rep):
                     f"('{m.group(0)[:60]}'); replace with one positive design sentence or move to Limitations — "
                     "see references/revision-and-descarring.md"
                 )
-        is_abs = s.scope == "abstract"
+        is_abs = (
+            (s.scope == "abstract")
+            or ("abstract" in s.path.stem.lower())
+            or ("\\begin{abstract}" in no_comments)
+        )
         is_concl = (s.path.name.lower() == concl_name) or ("conclusion" in s.path.stem.lower())
         if not (is_abs or is_concl):
             continue
@@ -264,12 +268,55 @@ def check_audit_scars(srcs, cfg, rep):
             for off, seg in segs:
                 hm = _HIGH_SALIENCE_CAVEAT_RE.search(seg)
                 if hm and not any(p.search(seg) for p in allowed):
-                    rep.warnings.append(
+                    msg = (
                         f"audit-scar  {s.path.name}:{line_of(s.text, off)}: high-salience {slot_label} "
                         f"anchors on caveat/rival stat ('{hm.group(0)}'); move trade-off to Experiments/Limitations "
                         "and anchor on core contribution — see references/revision-and-descarring.md"
                     )
+                    (rep.errors if strict_high_salience else rep.warnings).append(msg)
                     break
+
+
+_SECTION_HEAD_RE = re.compile(r"\\section\*?\{([^}]{1,120})\}")
+
+
+def check_section_order(srcs, cfg, rep):
+    """Catch obvious venue section misplacement (e.g. Related Work wedged between Method and Experiments or after Conclusion)."""
+    venue = str(cfg.get("venue") or "").strip().lower()
+    if venue not in {"icml", "neurips", "iclr", "icme", "cvpr", "iccv", "eccv"}:
+        return
+    roles: list[tuple[str, str, int]] = []
+    for s in srcs:
+        if s.scope != "body":
+            continue
+        no_cmt = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), s.text)
+        for m in _SECTION_HEAD_RE.finditer(no_cmt):
+            title = m.group(1).strip().lower()
+            ln = line_of(s.text, m.start())
+            if "related" in title or "相关工作" in title:
+                roles.append(("related", f"{s.path.name}:{ln}", len(roles)))
+            elif any(k in title for k in ("method", "approach", "framework", "方法")):
+                roles.append(("method", f"{s.path.name}:{ln}", len(roles)))
+            elif any(k in title for k in ("experiment", "evaluation", "result", "实验")):
+                roles.append(("experiments", f"{s.path.name}:{ln}", len(roles)))
+            elif any(k in title for k in ("conclusion", "结论")):
+                roles.append(("conclusion", f"{s.path.name}:{ln}", len(roles)))
+    pos = {r: idx for r, _, idx in roles}
+    loc = {r: where for r, where, _ in roles}
+    if "related" in pos and "method" in pos and "experiments" in pos:
+        if pos["method"] < pos["related"] < pos["experiments"]:
+            rep.warnings.append(
+                f"section-order  {loc['related']}: Related Work placed between Method and Experiments "
+                f"(for {venue.upper()}, place Related Work before Method or after Experiments)"
+            )
+    if "related" in pos and "conclusion" in pos and pos["related"] > pos["conclusion"]:
+        rep.warnings.append(
+            f"section-order  {loc['related']}: Related Work placed after Conclusion"
+        )
+    if "experiments" in pos and "conclusion" in pos and pos["experiments"] > pos["conclusion"]:
+        rep.warnings.append(
+            f"section-order  {loc['experiments']}: Experiments placed after Conclusion"
+        )
 
 
 STOP_WORDS = set("""introduce introduced propose proposed present presented achieve achieves achieving reach reaches

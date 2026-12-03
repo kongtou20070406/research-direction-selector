@@ -172,3 +172,21 @@ def test_audit_scars_flags_high_salience_self_sabotage_and_neg_checklists(tmp_pa
         rep_clean,
     )
     assert rep_clean.warnings == []
+
+    # Comma-separated non-feature checklist & strict_high_salience error promotion + venue section order.
+    comma_p = tmp_path / "01_intro.tex"
+    comma_p.write_text(
+        "\\section{Method}\nOur design uses zero step-index input, zero halting head, zero EMA.\n"
+        "\\section{Related Work}\nPrior work.\n\\section{Experiments}\nResults.\n\\section{Conclusion}\nDone.\n",
+        encoding="utf-8",
+    )
+    rep_strict = gate.Report()
+    gate.check_audit_scars(
+        [gate.Src(abs_p, "body", abs_p.read_text(encoding="utf-8")),
+         gate.Src(comma_p, "body", comma_p.read_text(encoding="utf-8"))],
+        {}, rep_strict, strict_high_salience=True,
+    )
+    gate.check_section_order([gate.Src(comma_p, "body", comma_p.read_text(encoding="utf-8"))], {"venue": "icml"}, rep_strict)
+    assert any("high-salience abstract ending" in e for e in rep_strict.errors)
+    assert any("piled non-feature checklist" in w for w in rep_strict.warnings)
+    assert any("section-order" in w and "Related Work placed between Method and Experiments" in w for w in rep_strict.warnings)
