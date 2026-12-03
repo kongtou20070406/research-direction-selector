@@ -397,3 +397,307 @@ def test_layer4_proofline_headroom_and_cli_end_to_end(tmp_path):
     assert payload["ok"] is False and len(payload["errors"]) == 2
     assert not (tmp_path / ".hypothesis").exists()
     assert not (ROOT / ".hypothesis").exists()
+
+
+def _strict_json_loads(raw: str):
+    def _reject_const(tok: str):
+        raise ValueError(f"Non-finite JSON token: {tok!r}")
+
+    return json.loads(raw, parse_constant=_reject_const)
+
+
+def test_layer4_blueprint_contract_mutants_and_triton_ast_discovery(tmp_path, monkeypatch):
+    """Pure-CPU contract checks (cyclic DAG, NaN rejection, trace_error, infeasible, Triton AST) without GPU."""
+    import types
+
+    # 1. Cyclic DAG & NaN negative mutants are always caught regardless of proofline installation.
+    base_bp = {
+        "status": "ok",
+        "phase": "forward_eval",
+        "model": "ToyBlock",
+        "device": "RTX5090-measured",
+        "dtype": "bf16",
+        "eval_mode": True,
+        "n_ops_unfused": 4,
+        "n_kernels_fused": 2,
+        "HBM_unfused_MB": 4.0,
+        "HBM_fused_MB": 2.0,
+        "HBM_reduction_x": 2.0,
+        "T_unfused_est_us": 20.0,
+        "T_fused_est_us": 10.0,
+        "est_speedup_x": 2.0,
+        "eval_cached_subgraphs": [],
+        "warnings": [],
+        "trace_error": None,
+        "kernels": [
+            {
+                "kernel_id": "K1",
+                "backend": "triton_pointwise",
+                "title": "Stage 1",
+                "tile_config": {"BLOCK_M": 128},
+                "est_smem_kb": 8.0,
+                "smem_limit_kb": 100.0,
+                "est_regs_per_thread": 32,
+                "est_occupancy_pct": 75.0,
+                "register_spill_risk": "low",
+                "T_unfused_us": 10.0,
+                "T_fused_us": 5.0,
+                "infeasible": False,
+            },
+            {
+                "kernel_id": "K2",
+                "backend": "triton_pointwise",
+                "title": "Stage 2",
+                "tile_config": {"BLOCK_M": 128},
+                "est_smem_kb": 8.0,
+                "smem_limit_kb": 100.0,
+                "est_regs_per_thread": 32,
+                "est_occupancy_pct": 75.0,
+                "register_spill_risk": "low",
+                "T_unfused_us": 10.0,
+                "T_fused_us": 5.0,
+                "infeasible": False,
+            },
+        ],
+        "cut_edges": [{"src_kernel": "K1", "dst_kernel": "K2", "tensor_id": "t1", "shape": [1, 64], "bytes_MB": 0.5, "l2_resident": True, "is_skip_bypass": False}],
+        "mermaid": 'flowchart LR\n    K1["K1: Stage 1"]\n    K2["K2: Stage 2"]\n    K1 -->|"t1"| K2',
+        "d2k_agent_prompt": "### L1: Invariants\n- ok\n\n### L2: Contracts\n- K1, K2\n\n### L3: Guardrails\n- parity",
+    }
+
+    fake_pl = types.SimpleNamespace(
+        GPU_PRESETS={"rtx5090_measured": "RTX5090-measured"},
+        parse_device_spec=lambda d: (d, 1),
+        plan_fusion_blueprint=lambda *a, **kw: dict(base_bp),
+        lint_triton_kernel=lambda shim, **kw: {
+            "kernel": shim.__name__,
+            "device": "RTX5090-measured",
+            "waves": 1,
+            "wave_efficiency": 0.058,
+            "est_smem_kb": 144.0,
+            "smem_limit_kb": 100.0,
+            "binding": "memory",
+            "T_floor_us": 4.2,
+            "warnings": [{"code": "TRITON-POW2", "severity": "medium", "message": "BLOCK_M=100 is not a power of 2"}],
+        },
+    )
+    monkeypatch.setattr(fc.torch_guard, "load_proofline", lambda: fake_pl)
+
+    # Normal blueprint writes all 3 review artifacts with strict finite JSON and wording boundary
+    out_dir = tmp_path / "bp_stub"
+    ok_bp = fc.check_proofline_blueprint(object(), (1, 64), out_dir=out_dir, name="stub_ok")
+    assert ok_bp["ok"] is True and ok_bp["status"] == "ok"
+    assert Path(ok_bp["artifacts"]["mermaid"]).is_file()
+    assert Path(ok_bp["artifacts"]["d2k_prompt"]).is_file()
+    saved_json = _strict_json_loads(Path(ok_bp["artifacts"]["blueprint_json"]).read_text(encoding="utf-8"))
+    assert saved_json["est_speedup_x"] == 2.0
+    assert "not report in manuscripts or summaries as an unbreakable physical limit" in saved_json["claim_boundary"]
+
+    # Cyclic DAG mutant (`K1 -> K2 -> K1`) MUST fail!
+    cyclic_bp = {
+        **base_bp,
+        "cut_edges": [
+            *base_bp["cut_edges"],
+            {"src_kernel": "K2", "dst_kernel": "K1", "tensor_id": "t2", "shape": [1, 64], "bytes_MB": 0.5, "l2_resident": True, "is_skip_bypass": False},
+        ],
+    }
+    fake_pl.plan_fusion_blueprint = lambda *a, **kw: cyclic_bp
+    cyc_res = fc.check_proofline_blueprint(object(), (1, 64), name="stub_cycle")
+    assert cyc_res["ok"] is False and cyc_res["status"] == "cyclic_dag"
+    assert cyc_res["counterexample"]["cycle"] == ["K1", "K2", "K1"]
+
+    # Non-finite float (`NaN`) MUST fail (`allow_nan=False`)!
+    nan_bp = {**base_bp, "est_speedup_x": float("nan")}
+    fake_pl.plan_fusion_blueprint = lambda *a, **kw: nan_bp
+    nan_res = fc.check_proofline_blueprint(object(), (1, 64), name="stub_nan")
+    assert nan_res["ok"] is False and nan_res["status"] == "non_finite"
+
+    # `trace_error` MUST fail!
+    err_bp = {**base_bp, "status": "trace_error", "trace_error": "unsupported dynamic op", "kernels": [], "cut_edges": []}
+    fake_pl.plan_fusion_blueprint = lambda *a, **kw: err_bp
+    te_res = fc.check_proofline_blueprint(object(), (1, 64), name="stub_trace_err")
+    assert te_res["ok"] is False and te_res["status"] == "trace_error"
+
+    # `infeasible` warns by default (`ok=True`) and blocks under `strict=True` (`ok=False`)!
+    inf_bp = {**base_bp, "status": "infeasible", "est_speedup_x": 0.0, "warnings": ["K1 exceeds SMEM"]}
+    fake_pl.plan_fusion_blueprint = lambda *a, **kw: inf_bp
+    inf_warn = fc.check_proofline_blueprint(object(), (1, 64), strict=False, name="stub_infeasible")
+    assert inf_warn["ok"] is True and inf_warn["status"] == "infeasible" and len(inf_warn["warnings"]) >= 1
+    inf_strict = fc.check_proofline_blueprint(object(), (1, 64), strict=True, name="stub_infeasible")
+    assert inf_strict["ok"] is False and inf_strict["status"] == "infeasible"
+
+    # AST discovery + Triton kernel lint works without `triton` installed (`strict=False` vs `strict=True`)
+    eng_dir = tmp_path / "engine"
+    eng_dir.mkdir()
+    (eng_dir / "bad_kern.py").write_text(
+        "import triton\n"
+        "import triton.language as tl\n\n"
+        "@triton.jit\n"
+        "def fused_step_kernel(x_ptr, y_ptr, BLOCK_M: tl.constexpr = 100):\n"
+        "    offs = tl.arange(0, BLOCK_M)\n"
+        "    v = tl.load(x_ptr + offs)\n"
+        "    tl.atomic_add(y_ptr + offs, v)\n",
+        encoding="utf-8",
+    )
+    discovered = fc.discover_triton_kernels_ast(eng_dir)
+    assert len(discovered) == 1 and discovered[0]["kernel"] == "fused_step_kernel"
+    tl_warn = fc.check_triton_kernels(eng_dir, strict=False)
+    assert tl_warn["ok"] is True and any("TRITON-POW2" in w for w in tl_warn["warnings"])
+    tl_strict = fc.check_triton_kernels(eng_dir, strict=True)
+    assert tl_strict["ok"] is False and any("TRITON-POW2" in e for e in tl_strict["errors"])
+
+
+def test_layer4_live_proofline_v17_zero_gpu_blueprint_and_triton_cli(tmp_path):
+    """End-to-end zero-GPU (`CUDA_VISIBLE_DEVICES=""`) test against live Proofline v1.7+ when available."""
+    pytest.importorskip("torch")
+    pl = fc.torch_guard.load_proofline()
+    if pl is None or not hasattr(pl, "plan_fusion_blueprint"):
+        pytest.skip("proofline >= 1.7.0 not installed in this environment")
+
+    pkg = tmp_path / "demo_pkg"
+    ref_dir = pkg / "reference"
+    eng_dir = pkg / "engine"
+    ref_dir.mkdir(parents=True)
+    eng_dir.mkdir(parents=True)
+
+    (ref_dir / "ops.py").write_text(
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "import torch.nn.functional as F\n\n"
+        "class MultiStepSpatialBlock(nn.Module):\n"
+        "    def __init__(self, c: int = 32) -> None:\n"
+        "        super().__init__()\n"
+        "        self.dw = nn.Conv2d(c, c, 3, padding=1, groups=c, bias=False)\n"
+        "        self.pw = nn.Conv2d(c, c, 1, bias=False)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        h = x\n"
+        "        for _ in range(4):\n"
+        "            h = h + F.silu(self.dw(h) + 0.25 * x)\n"
+        "        return self.pw(F.layer_norm(h, h.shape[-2:]))\n\n"
+        "class BrokenTraceBlock(nn.Module):\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        _ = x.relu()\n"
+        "        raise RuntimeError('deliberate-trace-failure')\n\n"
+        "class InfeasibleHeadAttention(nn.Module):\n"
+        "    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:\n"
+        "        return F.scaled_dot_product_attention(q, k, v)\n",
+        encoding="utf-8",
+    )
+
+    (eng_dir / "triton_ops.py").write_text(
+        "import triton\n"
+        "import triton.language as tl\n\n"
+        "@triton.autotune(configs=[triton.Config({'BLOCK_M': 256, 'BLOCK_N': 256, 'BLOCK_K': 96}, num_stages=4)], key=['M'])\n"
+        "@triton.jit\n"
+        "def messy_fused_kernel(x_ptr, y_ptr, M):\n"
+        "    offs = tl.arange(0, 256)\n"
+        "    a = tl.load(x_ptr + offs)\n"
+        "    acc = tl.dot(a, a)\n"
+        "    tl.atomic_add(y_ptr + offs, acc)\n",
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1")
+
+    # 1. Auto-blueprint + auto-Triton-lint when sibling `engine/` has operators & headroom >= 1.15x
+    out_auto = tmp_path / "audit_auto"
+    proc_ok = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B",
+            str(RG_SCRIPTS / "formal_check.py"),
+            "--py-module", str(ref_dir / "ops.py"),
+            "--proofline-target", "MultiStepSpatialBlock",
+            "--input-shape", "2,32,64,64",
+            "--blueprint-out", str(out_auto),
+            "--triton-grid", "10",
+            "--json",
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr or proc_ok.stdout
+    rep_ok = _strict_json_loads(proc_ok.stdout)
+    assert rep_ok["ok"] is True
+    by_check = {r["check"]: r for r in rep_ok["results"]}
+    assert "proofline_headroom" in by_check and "proofline_blueprint" in by_check and "triton_kernel_lint" in by_check
+    bp_res = by_check["proofline_blueprint"]
+    assert bp_res["status"] == "ok" and bp_res["n_kernels_fused"] >= 1
+    assert Path(bp_res["artifacts"]["mermaid"]).read_text(encoding="utf-8").startswith("flowchart LR")
+    assert "### L1:" in Path(bp_res["artifacts"]["d2k_prompt"]).read_text(encoding="utf-8")
+    assert any("TRITON-WAVE" in w for w in rep_ok["warnings"])
+    assert any("TRITON-POW2" in w for w in rep_ok["warnings"])
+    assert any("TRITON-SMEM" in w for w in rep_ok["warnings"])
+    assert any("TRITON-ATOMIC" in w for w in rep_ok["warnings"])
+    assert any("TRITON-MASK" in w for w in rep_ok["warnings"])
+
+    # 2. `--strict` promotes static `@triton.jit` warnings to blocking exit code 1
+    proc_strict_tl = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B",
+            str(RG_SCRIPTS / "formal_check.py"),
+            "--triton-lint", str(eng_dir),
+            "--triton-grid", "10",
+            "--strict",
+            "--json",
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_strict_tl.returncode == 1
+    assert _strict_json_loads(proc_strict_tl.stdout)["ok"] is False
+
+    # 3. `trace_error` is strictly blocked (`returncode == 1`)
+    proc_err = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B",
+            str(RG_SCRIPTS / "formal_check.py"),
+            "--py-module", str(ref_dir / "ops.py"),
+            "--proofline-target", "BrokenTraceBlock",
+            "--input-shape", "1,16",
+            "--blueprint",
+            "--no-auto-triton-lint",
+            "--blueprint-out", str(tmp_path / "audit_err"),
+            "--json",
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_err.returncode == 1
+    rep_err = _strict_json_loads(proc_err.stdout)
+    assert rep_err["ok"] is False
+    assert any("trace_error" in e or "deliberate-trace-failure" in e for e in rep_err["errors"])
+
+    # 4. `status == "infeasible"` warns by default (`returncode == 0`) and blocks under `--strict` (`returncode == 1`)
+    base_inf_cmd = [
+        sys.executable, "-E", "-s", "-X", "utf8", "-B",
+        str(RG_SCRIPTS / "formal_check.py"),
+        "--py-module", str(ref_dir / "ops.py"),
+        "--proofline-target", "InfeasibleHeadAttention",
+        "--input-shape", "1,1,64,2048;1,1,64,2048;1,1,64,2048",
+        "--device", "m4_max",
+        "--blueprint",
+        "--no-auto-triton-lint",
+        "--blueprint-out", str(tmp_path / "audit_inf"),
+        "--json",
+    ]
+    proc_inf_warn = subprocess.run(base_inf_cmd, cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert proc_inf_warn.returncode == 0, proc_inf_warn.stderr or proc_inf_warn.stdout
+    rep_inf_warn = _strict_json_loads(proc_inf_warn.stdout)
+    assert rep_inf_warn["ok"] is True
+    assert any("status='infeasible'" in w for w in rep_inf_warn["warnings"])
+
+    proc_inf_strict = subprocess.run([*base_inf_cmd, "--strict"], cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert proc_inf_strict.returncode == 1
+    assert _strict_json_loads(proc_inf_strict.stdout)["ok"] is False
+    assert not list(pkg.rglob("*.pyc")) and not list(pkg.rglob("__pycache__"))
