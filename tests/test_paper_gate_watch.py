@@ -77,3 +77,21 @@ def test_vault_discovery_and_live_refresh(tmp_path):
     res = w.tick(115)
     assert res and res[0][0] == p2.resolve()
     assert any("command_center.py" in str(part) for cmd in calls for part in cmd)
+
+
+def test_poll_loop_hot_reloads_when_script_changes(tmp_path, monkeypatch):
+    paper = tmp_path / "paper"
+    paper.mkdir()
+    (paper / "paper_gate.json").write_text("{}", encoding="utf-8")
+    lock = tmp_path / "watch.lock"
+    monkeypatch.setattr(pgw, "LOCK", lock)
+    mtimes = [{"s": 1}, {"s": 2}]
+    monkeypatch.setattr(pgw, "_watch_script_mtimes", lambda: mtimes.pop(0) if len(mtimes) > 1 else mtimes[0])
+    respawned = []
+    monkeypatch.setattr(pgw, "_spawn_self", lambda argv: respawned.append(argv))
+
+    rc = pgw.main([str(paper), "--poll", "--interval", "0.01"])
+    assert rc == 0
+    assert respawned == [[str(paper), "--poll", "--interval", "0.01"]]
+    assert not lock.exists()
+

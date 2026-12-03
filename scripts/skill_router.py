@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
 
@@ -42,6 +43,9 @@ else:
 sys.dont_write_bytecode = True
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "skills"
+WORKFLOW_UPDATES_FILE = Path(__file__).resolve().parents[1] / "workflow_updates.jsonl"
+WORKFLOW_HOT_LOOKBACK_DAYS = 3
+WORKFLOW_HOT_MAX_ITEMS = 5
 AGY_ROOT = Path.home() / ".gemini" / "config" / "skills"
 SHARED_AGENTS_ROOT = Path.home() / ".agents" / "skills"
 BRIEF_COOLDOWN_TURNS = 25
@@ -599,6 +603,137 @@ def _with_state_lock(path: Path, now: float, mutator) -> tuple[bool, object]:
     return False, None
 
 
+def _workflow_update_paths() -> list[Path]:
+    env_raw = os.environ.get("RDS_WORKFLOW_UPDATES")
+    if env_raw is not None:
+        out: list[Path] = []
+        for piece in env_raw.split(os.pathsep):
+            if piece.strip():
+                cand = Path(piece.strip()).expanduser()
+                if cand.is_file():
+                    out.append(cand.resolve())
+        return out
+    paths: list[Path] = []
+    if WORKFLOW_UPDATES_FILE.is_file():
+        paths.append(WORKFLOW_UPDATES_FILE.resolve())
+    for extra in rds_profile.workflow_updates_files():
+        if extra not in paths:
+            paths.append(extra)
+    return paths
+
+
+def _load_workflow_updates() -> list[dict[str, object]]:
+    seen_ids: set[str] = set()
+    items: list[dict[str, object]] = []
+    for path in _workflow_update_paths():
+        try:
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            uid = str(obj.get("id") or "").strip()
+            summary = str(obj.get("summary") or "").strip()
+            if not uid or not summary or uid in seen_ids:
+                continue
+            seen_ids.add(uid)
+            items.append({
+                "id": uid,
+                "date": str(obj.get("date") or "").strip(),
+                "summary": summary,
+                "skills": [str(s).strip() for s in (obj.get("skills") or []) if isinstance(s, str) and s.strip()],
+            })
+    return items
+
+
+def _current_skill_shas(read_root: Path | None) -> dict[str, str]:
+    base = read_root if (read_root is not None and read_root.is_dir()) else SOURCE_ROOT
+    out: dict[str, str] = {}
+    if not base.is_dir():
+        return out
+    try:
+        for sdir in sorted(p for p in base.iterdir() if p.is_dir()):
+            sf = sdir / "SKILL.md"
+            if sf.is_file():
+                data = sf.read_bytes().replace(b"\r\n", b"\n")
+                out[sdir.name] = hashlib.sha256(data).hexdigest()[:12]
+    except OSError:
+        pass
+    return out
+
+
+def _is_recent_update(date_str: str, now_ts: float, lookback_days: int = WORKFLOW_HOT_LOOKBACK_DAYS) -> bool:
+    if not date_str:
+        return True
+    try:
+        dt = datetime.strptime(date_str[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        return (now_dt - dt).total_seconds() <= (lookback_days + 1) * 86400
+    except ValueError:
+        return True
+
+
+def _eval_workflow_hot_updates(
+    rec: dict,
+    *,
+    is_fresh_baseline: bool,
+    skill_turns: dict[str, int],
+    read_root: Path | None,
+    now_ts: float,
+) -> str:
+    updates = _load_workflow_updates()
+    cur_shas = _current_skill_shas(read_root)
+    all_ids = [str(u["id"]) for u in updates]
+    if is_fresh_baseline:
+        rec["seen_workflow_ids"] = all_ids
+        rec["seen_skill_shas"] = cur_shas
+        return ""
+
+    prev_ids_raw = rec.get("seen_workflow_ids")
+    prev_shas = rec.get("seen_skill_shas") if isinstance(rec.get("seen_skill_shas"), dict) else {}
+    unseen: list[dict[str, object]] = []
+    if not isinstance(prev_ids_raw, list):
+        # Legacy active session created before hot-reload tracking: deliver only recent entries once.
+        unseen = [u for u in updates if _is_recent_update(str(u.get("date") or ""), now_ts)][-3:]
+    else:
+        seen_set = {str(x) for x in prev_ids_raw}
+        unseen = [u for u in updates if str(u["id"]) not in seen_set][-WORKFLOW_HOT_MAX_ITEMS:]
+
+    changed_skills: list[str] = []
+    if prev_shas:
+        for name, sha in cur_shas.items():
+            old = prev_shas.get(name)
+            if isinstance(old, str) and old and old != sha:
+                changed_skills.append(name)
+    for u in unseen:
+        for sname in u.get("skills") or []:
+            skill_turns.pop(str(sname), None)
+    for sname in changed_skills:
+        skill_turns.pop(sname, None)
+
+    rec["seen_workflow_ids"] = all_ids
+    rec["seen_skill_shas"] = cur_shas
+    if not unseen and not changed_skills:
+        return ""
+
+    header = rds_profile.profile_str("workflow_update_header", "[Workflow Update]")
+    lines = [header]
+    for u in unseen:
+        d = f"{u['date']} " if u.get("date") else ""
+        lines.append(f"- {d}[{u['id']}] {u['summary']}")
+    base = read_root if (read_root is not None and read_root.is_dir()) else SOURCE_ROOT
+    for sname in changed_skills:
+        spath = str((base / sname / "SKILL.md").resolve()).replace("\\", "/")
+        lines.append(f"- Skill updated (re-read before next use): {sname} — {spath}")
+    return "\n".join(lines)
+
+
 def _extract_dynamic_lines(brief_text: str) -> tuple[str, list[str], list[str]]:
     static_blocks: list[str] = []
     kb_lines: list[str] = []
@@ -660,9 +795,11 @@ def _turn_context_for_session(
 
     def _mutate_turn(state: dict[str, dict]) -> tuple[bool, tuple[str, int]]:
         rec = dict(state.get(session_id) or {})
+        compacted = False
         if checkpoint_offset is not None:
             prev_cp = int(_safe_float(rec.get("checkpoint_offset"), -1))
             if prev_cp >= 0 and checkpoint_offset != prev_cp:
+                compacted = True
                 rec["last_brief_at"] = 0.0
                 rec["brief_static_sha"] = ""
                 rec["brief_sections"] = {}
@@ -672,6 +809,8 @@ def _turn_context_for_session(
                 rec["seen_feedback"] = []
                 rec["seen_conflicts"] = []
                 rec["seen_peers"] = []
+                rec["seen_workflow_ids"] = None
+                rec["seen_skill_shas"] = {}
                 rec["compact_warned_tokens"] = 0
                 rec["last_prompt_sha"] = ""
             rec["checkpoint_offset"] = checkpoint_offset
@@ -695,6 +834,13 @@ def _turn_context_for_session(
 
         turn = int(rec.get("turn", 0)) + 1
         skill_turns = dict(rec.get("skill_turns") or {})
+        hot_update_text = _eval_workflow_hot_updates(
+            rec,
+            is_fresh_baseline=(turn == 1 or compacted),
+            skill_turns=skill_turns,
+            read_root=read_root,
+            now_ts=cur_now,
+        )
         fresh_matches = [m for m in matches if (turn - int(skill_turns.get(m["skill"], -100))) >= SKILL_COOLDOWN_TURNS]
         for m in fresh_matches:
             skill_turns[m["skill"]] = turn
@@ -778,7 +924,7 @@ def _turn_context_for_session(
         rec["last_seen_at"] = cur_now
         rec["skill_turns"] = skill_turns
         state[session_id] = rec
-        return True, ("\n\n".join(filter(None, (skill_text, brief_text))), len(new_peers) if not conflict_lines else 0)
+        return True, ("\n\n".join(filter(None, (skill_text, brief_text, hot_update_text))), len(new_peers) if not conflict_lines else 0)
 
     lock_ok, turn_res = _with_state_lock(state_file, cur_now, _mutate_turn)
     if not lock_ok or turn_res is None:
