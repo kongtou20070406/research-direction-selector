@@ -6,11 +6,14 @@ Operational quick-reference for `research-gate` scripts (keep `SKILL.md` concise
 
 Never hand-roll ad-hoc `colab_job_vN.sh` wrappers or edit a running `.sh` script in place. Route all local and Colab GPU launches through `colab_hub.py`:
 
-- **Submit a job**: `python skills/research-gate/scripts/colab_hub.py submit --gpus LOCAL,H100,A100,G4 [--high-mem] --repo-root <repo> --script <rel_or_abs_in_repo.py> --out-dir <dir>`
+- **Submit a job**: `python skills/research-gate/scripts/colab_hub.py submit --gpus LOCAL,H100,A100,G4 [--high-mem] --repo-root <repo> --script <rel_or_abs_in_repo.py> --out-dir <dir> [--extra-pack "<abs_or_rel>::<dest>,..."] [--setup-cmd "<remote data prep>"] [--after <dep_job_id>]`
   - `--gpus LOCAL` enforces an exclusive thermal (`<=80°C`) and VRAM safety lock by default; add `--share-local` only when lightweight jobs can share VRAM safely after `proofline` + live `nvidia-smi` checks.
+  - `--extra-pack` bundles external directories, `scratch/` probes, or cross-repo modules cleanly into the remote stage; `--setup-cmd` runs remote data downloads/caching into persistent `$COLAB_CACHE_DIR` (`/content/_cache` on warm leases) before training; `--after <job_id>` chains follow-up jobs onto the warm GPU once prerequisites finish.
   - Colab tiers (`H100`, `A100`, `G4`, `L4`, `T4`) route primary-account-first with automatic overflow, anti-ban jittered backoff (`503`/`412` cooldowns, 6 h long-circuit on `400 entitlement`, hourly per-account rate cap `COLAB_HUB_MAX_ALLOC_PER_HOUR=24`, and `120s` assign timeout to avoid orphan billing), and detached daemon management.
   - High-tier leases (`H100`, `A100`, `G4`) keep the VM warm with 8-minute heartbeats and auto-release after 2 idle hours (`--idle-lease-sec 7200`). Pre-warm a high-tier GPU anytime via `colab_hub.py warm --gpus H100,A100,G4 [--high-mem]`.
-- **Attach / monitor / manage**:
+- **Estimate, install daemon & monitor**:
+  - `colab_hub.py estimate --gpu A100 --hours 10 --jobs 2` — instant 0-token CU cost forecast against cached pool balances.
+  - `colab_hub.py install-daemon` — registers one machine-wide logon `RDS_ColabHub_Daemon` (auto-reloads on script updates, replacing per-project Task Scheduler wrappers).
   - `colab_hub.py status [--json] [--refresh-usage]` — shows accounts, balances, hub jobs, warm leases, cooldowns, unmanaged active VMs outside the hub, and server-side orphan VMs (reapable via `colab-pool reap <endpoint>`).
   - `colab_hub.py attach --session <name> --account <acct> --gpu <tier> --out-dir <dir>` — adopt an existing remote Colab VM into restart-safe monitoring.
   - `colab_hub.py logs <job_id>` / `cancel <job_id>` / `release <session|--all>`.

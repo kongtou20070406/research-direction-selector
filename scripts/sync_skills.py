@@ -196,26 +196,30 @@ export PYTHONDONTWRITEBYTECODE=1
 
 # Links already point at this clone; only the copies (Gemini) go stale after a commit or pull.
 SYNC_HOOK = """#!/bin/sh
-# Installed by scripts/sync_skills.py hook. Refreshes agent skill copies; never blocks git.
+# Installed by scripts/sync_skills.py hook. Refreshes agent skill copies in background; never blocks git.
 PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
-"$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
-if command -v magpie >/dev/null 2>&1; then
-  magpie library sync >/dev/null 2>&1 || echo "research-direction-selector: magpie library sync failed; run it by hand" >&2
-fi
+(
+  "$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
+  if command -v magpie >/dev/null 2>&1; then
+    magpie library sync >/dev/null 2>&1 || true
+  fi
+) >/dev/null 2>&1 &
 exit 0
 """
 
 
 CHECKOUT_HOOK = """#!/bin/sh
-# Installed by scripts/sync_skills.py hook. Syncs skill copies on branch checkout only.
+# Installed by scripts/sync_skills.py hook. Syncs skill copies asynchronously on branch checkout only.
 if [ "$3" != "1" ]; then exit 0; fi
 PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
-"$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
-if command -v magpie >/dev/null 2>&1; then
-  magpie library sync >/dev/null 2>&1 || echo "research-direction-selector: magpie library sync failed; run it by hand" >&2
-fi
+(
+  "$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
+  if command -v magpie >/dev/null 2>&1; then
+    magpie library sync >/dev/null 2>&1 || true
+  fi
+) >/dev/null 2>&1 &
 exit 0
 """
 
