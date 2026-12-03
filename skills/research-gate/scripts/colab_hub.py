@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import runpy
 import shlex
@@ -30,25 +31,27 @@ import rds_profile  # noqa: E402
 BOARD = "00-Colab任务调度台.md"
 STRATEGIES = ("primary-first", "balanced")
 HUB_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error)
-GPUS = {"H100", "A100", "L4", "T4", "LOCAL"}
+GPUS = {"H100", "A100", "G4", "L4", "T4", "LOCAL"}
 LOCAL_ACCOUNT = "local"
 LOCAL_SESSION = "local_gpu"
 LOCAL_MAX_TEMP_C = 80
 LOCAL_IDLE_MAX_UTIL = 15.0
 LOCAL_IDLE_MAX_MEM_MIB = 4096.0
 LOCAL_VRAM_RESERVE_MIB = 6144.0
-RETAIN_TIERS = {"H100", "A100"}
+RETAIN_TIERS = {"H100", "A100", "G4"}
 DEFAULT_IDLE_LEASE_SEC = 7200
 HEARTBEAT_INTERVAL_SEC = 480
-ALLOC_TIMEOUT_SEC = 60
+ALLOC_TIMEOUT_SEC = int(os.environ.get("COLAB_HUB_ALLOC_TIMEOUT_SEC", "120"))
 COOLDOWN_SEVERE_BASE_SEC = 300
 COOLDOWN_NOGPU_BASE_SEC = 120
+COOLDOWN_ENTITLEMENT_SEC = 21600
+DEFAULT_MAX_ALLOC_PER_HOUR = 24
 SIGNAL_DETACH_CODES = {129, 130, 143}
 RETIRING_LEASE = -1.0  # idle_since sentinel while a failed session is awaiting stop
 CANCEL_REQUESTED = "cancellation requested"
 # Capacity in GiB, BF16 FLOP/s, and memory bandwidth in bytes/s.
 GPU_LIMITS = {"H100": (80.0, 989e12, 3.35e12), "A100": (40.0, 312e12, 1.555e12),
-              "L4": (22.5, 121e12, 300e9), "T4": (15.0, 65e12, 300e9)}
+              "G4": (48.0, 200e12, 800e9), "L4": (22.5, 121e12, 300e9), "T4": (15.0, 65e12, 300e9)}
 PROOFLINE_FIELDS = {"W_tc_flops", "W_alu_flops", "W_sfu_flops", "Q_hbm_cold_bytes",
                     "Q_l2_reused_bytes", "l2_working_set_bytes", "peak_vram_bytes",
                     "T_crit_solo_s", "n_kernels"}
@@ -64,7 +67,7 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
     exit_code INTEGER, salvaged_count INTEGER NOT NULL DEFAULT 0,
     keep_session INTEGER NOT NULL DEFAULT -1, idle_lease_sec INTEGER NOT NULL DEFAULT 7200,
     exclusive INTEGER NOT NULL DEFAULT 0, workload_json TEXT NOT NULL DEFAULT '{}',
-    remote_dir TEXT NOT NULL DEFAULT ''
+    remote_dir TEXT NOT NULL DEFAULT '', high_mem INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS leases (
     session TEXT PRIMARY KEY, account TEXT NOT NULL, gpu TEXT NOT NULL,
@@ -76,6 +79,9 @@ CREATE TABLE IF NOT EXISTS gpu_cooldowns (
     fail_count INTEGER NOT NULL DEFAULT 0, cooldown_until REAL NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (account, gpu)
+);
+CREATE TABLE IF NOT EXISTS alloc_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, gpu TEXT NOT NULL, ts REAL NOT NULL
 )"""
 
 def _now():
@@ -90,6 +96,8 @@ def _db(hub_dir):
         cols = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
         if "remote_dir" not in cols:
             db.execute("ALTER TABLE jobs ADD COLUMN remote_dir TEXT NOT NULL DEFAULT ''")
+        if "high_mem" not in cols:
+            db.execute("ALTER TABLE jobs ADD COLUMN high_mem INTEGER NOT NULL DEFAULT 0")
         yield db
 
 @contextmanager
@@ -421,6 +429,34 @@ def _finish(db, job, rc, count, note):
     db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
                   exit_code=?, salvaged_count=?, finished_at=?, last_note=?
                   WHERE id=? AND status='running'""", (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"]))
+    return status
+
+
+def _notify_completion(job, status, rc, note=""):
+    """Best-effort non-blocking Windows Toast notification on job finish."""
+    if os.name != "nt" or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("RDS_DISABLE_TOAST") == "1":
+        return False
+    zh = {"done": "完成", "salvaged": "已抢救", "failed": "失败"}.get(status, status)
+    title = f"GPU 任务{zh}：{job.get('project') or ''}/{job.get('name') or job.get('id')}"
+    gpu = job.get("allocated_gpu") or job.get("gpus") or ""
+    body = f"[{gpu}] exit={rc}" + (f" · {note}" if note else "")
+    esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
+    ps = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
+        "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;"
+        f"$x.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{esc(title)}</text><text>{esc(body)}</text></binding></visual></toast>');"
+        "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($x))"
+    )
+    try:
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return True
+    except OSError:
+        return False
 
 def is_gpu_cooled_down(db, account, gpu, *, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
@@ -431,13 +467,18 @@ def is_gpu_cooled_down(db, account, gpu, *, now_ts=None):
     return False, 0.0, ""
 
 
-def record_gpu_failure(db, account, gpu, reason, *, severe=False, now_ts=None):
+def record_gpu_failure(db, account, gpu, reason, *, severe=False, entitlement=False, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
     row = db.execute("SELECT fail_count FROM gpu_cooldowns WHERE account=? AND gpu=?", (account, gpu)).fetchone()
     count = (int(row["fail_count"]) if row else 0) + 1
-    base = COOLDOWN_SEVERE_BASE_SEC if severe else COOLDOWN_NOGPU_BASE_SEC
-    cap = 1800 if severe else 900
-    duration = min(cap, base * (2 ** min(count - 1, 3)))
+    if entitlement:
+        duration = float(COOLDOWN_ENTITLEMENT_SEC)
+    else:
+        base = COOLDOWN_SEVERE_BASE_SEC if severe else COOLDOWN_NOGPU_BASE_SEC
+        cap = 1800 if severe else 900
+        duration = float(min(cap, base * (2 ** min(count - 1, 3))))
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            duration = round(duration * random.uniform(0.75, 1.25), 1)
     with db:
         db.execute("""INSERT INTO gpu_cooldowns (account, gpu, fail_count, cooldown_until, last_error)
                       VALUES (?, ?, ?, ?, ?)
@@ -447,6 +488,34 @@ def record_gpu_failure(db, account, gpu, reason, *, severe=False, now_ts=None):
                         last_error=excluded.last_error""",
                    (account, gpu, count, now_ts + duration, str(reason)[:120]))
     return duration
+
+
+def _max_alloc_per_hour():
+    raw = os.environ.get("COLAB_HUB_MAX_ALLOC_PER_HOUR", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return DEFAULT_MAX_ALLOC_PER_HOUR
+    return 0 if "PYTEST_CURRENT_TEST" in os.environ else DEFAULT_MAX_ALLOC_PER_HOUR
+
+
+def _alloc_rate_limited(db, account, now_ts):
+    limit = _max_alloc_per_hour()
+    if db is None or limit <= 0:
+        return False, 0, limit
+    cutoff = now_ts - 3600.0
+    db.execute("DELETE FROM alloc_attempts WHERE ts < ?", (cutoff,))
+    used = int(db.execute("SELECT count(*) FROM alloc_attempts WHERE account=? AND ts >= ?",
+                          (account, cutoff)).fetchone()[0])
+    return used >= limit, used, limit
+
+
+def _record_alloc_attempt(db, account, gpu, now_ts):
+    if db is None:
+        return
+    with db:
+        db.execute("INSERT INTO alloc_attempts (account, gpu, ts) VALUES (?, ?, ?)", (account, gpu, now_ts))
 
 
 def clear_gpu_cooldown(db, account, gpu):
@@ -537,9 +606,16 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
                 if last_t is not None and (now_ts - last_t) < gap_sec:
                     skipped_cd.append(f"{account}/{tier}(stagger)")
                     continue
+            limited, used, limit = _alloc_rate_limited(db, account, now_ts)
+            if limited:
+                skipped_cd.append(f"{account}/{tier}(rate-cap {used}/{limit}/h)")
+                continue
             args = ["new", session, "--if-missing", "--cached", "--account", account,
                     "--allow-other-account", "--", "--gpu", tier]
+            if bool(job["high_mem"]) if "high_mem" in job.keys() else False:
+                args.append("--high-mem")
             command = f"{POOL} {shlex.join(args)}"
+            _record_alloc_attempt(db, account, tier, now_ts)
             try:
                 result = _pool_command(command)
                 for _ in range(2):
@@ -560,11 +636,19 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
                     clear_gpu_cooldown(db, account, tier)
                 return account, tier, f"allocated {tier} on {account}"
             detail = (result.stderr or result.stdout or "").strip() or f"exit {result.returncode}"
-            is_503 = bool(re.search(r"\b503\b|service unavailable|timed out|overloaded|capacity", detail, re.I))
-            if result.returncode == 69 or is_503:
-                if db is not None and is_503:
-                    record_gpu_failure(db, account, tier, "503", severe=True, now_ts=now_ts)
-                skipped_cd.append(f"{account}/{tier}({'503' if is_503 else 'no-gpu'})")
+            is_entitlement = bool(re.search(r"backend rejected accelerator|entitlement|no quota or entitlement|\b400\b", detail, re.I))
+            if is_entitlement:
+                if db is not None:
+                    record_gpu_failure(db, account, tier, "entitlement-400", entitlement=True, now_ts=now_ts)
+                skipped_cd.append(f"{account}/{tier}(entitlement-400)")
+                continue
+            is_503 = bool(re.search(r"\b503\b|service unavailable|timed out|overloaded", detail, re.I))
+            is_412 = bool(re.search(r"\b412\b|allocation refused|precondition failed|capacity", detail, re.I))
+            if result.returncode == 69 or is_503 or is_412:
+                if db is not None and (is_503 or is_412):
+                    record_gpu_failure(db, account, tier, "503" if is_503 else "412", severe=is_503, now_ts=now_ts)
+                tag = "503" if is_503 else ("412" if is_412 else "no-gpu")
+                skipped_cd.append(f"{account}/{tier}({tag})")
                 continue
             return None, None, f"allocation {tier} on {account}: {detail}"
     cd_hint = f" [cooldown: {', '.join(skipped_cd[:4])}]" if skipped_cd else ""
@@ -811,6 +895,27 @@ def _total_vms(pool, running):
     other = sum(count for account, count in running.items() if account not in accounts)
     return max(int((pool.get("total") or {}).get("assignments") or 0), known + other)
 
+def _unmanaged_vms(pool, jobs, leases):
+    managed = {j["session"] for j in jobs if j["status"] == "running" and j.get("session")}
+    managed.update(row["session"] for row in leases if row.get("session"))
+    out = []
+    for s in pool.get("sessions") or []:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("name") or s.get("session") or "").strip()
+        if not name or name in managed:
+            continue
+        hw = str(s.get("hardware") or s.get("gpu") or "").strip().upper()
+        out.append({
+            "session": name,
+            "account": str(s.get("account") or "").strip(),
+            "gpu": hw,
+            "created_at": str(s.get("created_at") or "").strip(),
+            "endpoint": str(s.get("endpoint") or "").strip(),
+        })
+    return out
+
+
 def _summary(db, pool, vault, *, running=None, total=0):
     jobs = [dict(j) for j in db.execute(
         """SELECT * FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
@@ -824,8 +929,10 @@ def _summary(db, pool, vault, *, running=None, total=0):
     leases = [dict(row, active_jobs=active_jobs[row["session"]])
               for row in db.execute("SELECT * FROM leases ORDER BY account, session")]
     cooldowns = active_cooldowns(db)
+    unmanaged = _unmanaged_vms(pool, jobs, leases)
+    orphans = [dict(o) for o in (pool.get("orphans") or []) if isinstance(o, dict)]
     state = dict(pool=pool, jobs=jobs, queued=counts["queued"], running=counts["running"],
-                 active=active, leases=leases, cooldowns=cooldowns)
+                 active=active, leases=leases, cooldowns=cooldowns, unmanaged_vms=unmanaged, orphans=orphans)
     if vault:
         render_board(vault, state, running)
     return state
@@ -911,7 +1018,8 @@ def render_board(vault, state, running):
     state_json = {
         "updated": now_str, "total_cu": total_cu, "active_vms": state["active"], "queued": state["queued"],
         "cap": cap, "local_gpu": local_gpu_state, "accounts": acc_rows, "leases": lease_rows,
-        "cooldowns": state.get("cooldowns") or [], "jobs": job_rows,
+        "cooldowns": state.get("cooldowns") or [], "unmanaged_vms": state.get("unmanaged_vms") or [],
+        "orphans": state.get("orphans") or [], "jobs": job_rows,
     }
     html_mode = (rds_profile.profile_str("dashboard_format", "").lower() == "html"
                  or ((vault_path / "00-科研指挥台.html").is_file() and not (vault_path / BOARD).is_file()))
@@ -993,11 +1101,12 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
     with _db(hub_dir) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            _finish(db, job, rc, _salvaged(job), note)
+            final_status = _finish(db, job, rc, _salvaged(job), note)
             if fatal_lease:
                 db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
             elif leased:
                 _mark_lease_idle(db, job["session"])
+    _notify_completion(dict(job), final_status, rc, note)
     try:
         dispatch_tick(hub_dir, vault=vault, force_refresh=True)
     except HUB_ERRORS as exc:
@@ -1035,7 +1144,8 @@ def _run_local_job(hub_dir, vault, job):
     with _db(hub_dir) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            _finish(db, job, rc, 0, note)
+            final_status = _finish(db, job, rc, 0, note)
+    _notify_completion(dict(job), final_status, rc, note)
     try:
         dispatch_tick(hub_dir, vault=vault)
     except HUB_ERRORS as exc:
@@ -1184,15 +1294,22 @@ def _release(hub_dir, vault, session, *, force):
 
 def _submit(args, hub_dir, vault):
     repo = args.repo_root.expanduser().resolve()
-    script = args.script.as_posix()
+    raw_script = args.script
+    if ".." in raw_script.parts:
+        raise ValueError("--script must be relative to --repo-root")
+    if raw_script.is_absolute() or raw_script.anchor:
+        resolved_script = raw_script.expanduser().resolve()
+        if not resolved_script.is_relative_to(repo):
+            raise ValueError("--script must be relative to --repo-root")
+        script = resolved_script.relative_to(repo).as_posix()
+    else:
+        script = raw_script.as_posix()
     pack = args.pack or script
     if os.name == "nt":
         pack, args.data_files = pack.replace("\\", "/"), args.data_files.replace("\\", "/")
     tiers = [tier.strip() for tier in args.gpus.split(",")]
     if any(tier not in GPUS for tier in tiers) or args.timeout < 0:
         raise ValueError("invalid --gpus or --timeout")
-    if args.script.anchor or ".." in args.script.parts:
-        raise ValueError("--script must be relative to --repo-root")
     if args.smoke:
         try:
             smoke = runpy.run_path(str(HERE / "torch_guard.py"))["run_isolated_smoke"]
@@ -1207,12 +1324,12 @@ def _submit(args, hub_dir, vault):
     with _db(hub_dir) as db:
         db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
                       script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status, created_at,
-                      keep_session, idle_lease_sec, exclusive, workload_json)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                      keep_session, idle_lease_sec, exclusive, workload_json, high_mem)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
                    (job_id, args.name or args.script.stem, args.project or repo.name, str(repo), script, pack,
                     args.data_files, args.pip, args.script_args, str(args.out_dir.expanduser().resolve()),
                     ",".join(tiers), args.strategy, args.priority, args.timeout, args.max_wait_sec, _now(),
-                    keep_session, args.idle_lease_sec, int(args.exclusive), json.dumps(workload)))
+                    keep_session, args.idle_lease_sec, int(args.exclusive), json.dumps(workload), int(bool(args.high_mem))))
     if not args.no_dispatch:
         try:
             dispatch_tick(hub_dir, vault=vault)
@@ -1228,10 +1345,50 @@ def _submit(args, hub_dir, vault):
           f"SUBMITTED {job_id} status={job['status']} account={job['account'] or '-'} gpu={job['allocated_gpu'] or job['gpus']}")
     return 0
 
+def _warm(args, hub_dir, vault):
+    tiers = [t.strip() for t in args.gpus.split(",") if t.strip()]
+    if not tiers or any(t not in (GPUS - {"LOCAL"}) for t in tiers):
+        raise ValueError(f"invalid --gpus for warm lease: {args.gpus}")
+    if args.idle_lease_sec <= 0:
+        raise ValueError("--idle-lease-sec must be positive")
+    with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock", wait=True):
+        pool = fetch_pool_state(hub_dir)
+        running = _vm_counts(db)
+        cap = int((pool.get("limits") or {}).get("max_sessions") or 16)
+        if _total_vms(pool, running) >= cap:
+            raise RuntimeError(f"global session cap {cap} reached")
+        candidates = rank_accounts(pool, hub_running_counts=running, strategy=args.strategy)
+        if args.account:
+            candidates = [a for a in candidates if a == args.account]
+        session = args.session or f"hub_warm_{tiers[0].lower()}_{uuid4().hex[:6]}"
+        pseudo_job = {"gpus": ",".join(tiers), "high_mem": int(bool(args.high_mem))}
+        account, gpu, note = _allocate(pseudo_job, candidates, session, db=db)
+        if not account:
+            print(json.dumps({"status": "unavailable", "note": note}, ensure_ascii=False) if args.json else f"WARM UNAVAILABLE: {note}")
+            return 1
+        now_ts = time.time()
+        with db:
+            db.execute("""INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, idle_since, last_heartbeat)
+                          VALUES (?, ?, ?, ?, ?, ?, ?)
+                          ON CONFLICT(session) DO UPDATE SET account=excluded.account, gpu=excluded.gpu,
+                          idle_lease_sec=excluded.idle_lease_sec, idle_since=excluded.idle_since,
+                          last_heartbeat=excluded.last_heartbeat""",
+                       (session, account, gpu, args.idle_lease_sec, _now(), now_ts, now_ts))
+        if not args.no_daemon and not _daemon_alive(hub_dir / "daemon.pid"):
+            _spawn(hub_dir, vault, "daemon")
+        payload = {"status": "warm", "session": session, "account": account, "gpu": gpu,
+                   "idle_lease_sec": args.idle_lease_sec, "note": note}
+    if vault:
+        _status(hub_dir, vault)
+    print(json.dumps(payload, ensure_ascii=False) if args.json else
+          f"WARMED {session} account={account} gpu={gpu} idle_lease={args.idle_lease_sec}s")
+    return 0
+
+
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    names = ("submit", "attach", "status", "tick", "daemon", "logs", "cancel", "release", "_run-job")
+    names = ("submit", "attach", "warm", "status", "tick", "daemon", "logs", "cancel", "release", "_run-job")
     sub = {name: commands.add_parser(name) for name in names}
     for p in (parser, *sub.values()):
         p.add_argument("--hub-dir", type=Path, default=argparse.SUPPRESS)
@@ -1246,6 +1403,7 @@ def _parser():
     for flag, default in (("--vram-gb", 6.0), ("--compute-pct", 30.0), ("--bw-pct", 30.0), ("--max-slowdown", 1.20)):
         submit.add_argument(flag, type=float, default=default)
     submit.add_argument("--exclusive", action="store_true")
+    submit.add_argument("--high-mem", action="store_true", help="request high-RAM Colab shape when supported")
     submit.add_argument("--share-local", action="store_true",
                         help="opt-in to share local GPU with another --share-local job when VRAM/temp headroom allows")
     submit.add_argument("--pack-high-gpu", action=argparse.BooleanOptionalAction, default=True)
@@ -1259,8 +1417,16 @@ def _parser():
     submit.add_argument("--smoke-args", default="--smoke")
     for flag in ("--expect-ckpt", "--expect-json", "--no-dispatch", "--no-daemon"):
         submit.add_argument(flag, action="store_true")
-    for name in ("submit", "attach", "status", "tick"):
+    for name in ("submit", "attach", "warm", "status", "tick"):
         sub[name].add_argument("--json", action="store_true")
+    warm = sub["warm"]
+    warm.add_argument("--gpus", default="H100,A100,G4")
+    warm.add_argument("--account", default="")
+    warm.add_argument("--session", default="")
+    warm.add_argument("--strategy", choices=STRATEGIES, default=STRATEGIES[0])
+    warm.add_argument("--idle-lease-sec", type=int, default=DEFAULT_IDLE_LEASE_SEC)
+    warm.add_argument("--high-mem", action="store_true")
+    warm.add_argument("--no-daemon", action="store_true")
     att = sub["attach"]
     att.add_argument("--session", required=True)
     att.add_argument("--account", required=True)
@@ -1303,6 +1469,8 @@ def main(argv=None):
             return _submit(args, hub_dir, vault)
         if args.command == "attach":
             return _attach(args, hub_dir, vault)
+        if args.command == "warm":
+            return _warm(args, hub_dir, vault)
         if args.command == "daemon":
             return _daemon(hub_dir, vault, args.tick_sec, args.idle_exit)
         if args.command == "release":
@@ -1328,6 +1496,11 @@ def main(argv=None):
             print(f"Colab active={state['active']} running={state['running']} queued={state['queued']}")
             for a in state["pool"].get("accounts") or []:
                 print(f"{a['name']}  {a.get('balance')} CU")
+            for vm in state.get("unmanaged_vms") or []:
+                ep = f"  endpoint={vm['endpoint']}" if vm.get("endpoint") else ""
+                print(f"unmanaged  {vm['session']}  account={vm['account']}  gpu={vm['gpu']}{ep}")
+            for orp in state.get("orphans") or []:
+                print(f"orphan  {orp.get('endpoint', '?')}  account={orp.get('account', '?')}  gpu={str(orp.get('hardware', '')).upper()}  (reap via colab-pool reap)")
             for job in state["jobs"]:
                 print(f"{job['id']}  {job['project']}/{job['name']}  {job['status']}  {job['last_note']}")
         return 0

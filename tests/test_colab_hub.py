@@ -483,3 +483,108 @@ def test_colab_runner_signal_detach_preserves_vm_and_reattach_fetches_output(tmp
     assert (tmp_path / "out/final.pth").read_bytes() == b"survived-restart"
     events_after = (tmp_path / "events.log").read_text(encoding="utf-8").splitlines()
     assert "stop" in events_after
+
+
+def test_unmanaged_vms_and_absolute_in_repo_script_path(tmp_path, monkeypatch, capsys):
+    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    script_abs = repo / "sub" / "train.py"
+    script_abs.write_text("print('ok')\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("print('no')\n", encoding="utf-8")
+    hub_dir = tmp_path / "hub"
+
+    pool = {
+        "limits": {"max_per_account": 5, "max_sessions": 16},
+        "total": {"assignments": 1},
+        "accounts": [
+            {"name": "acct_primary", "primary": True, "assignments": 1, "balance": 2000.0, "rate": 10.0},
+            {"name": "acct_backup", "primary": False, "assignments": 0, "balance": 2400.0, "rate": 0.0},
+        ],
+        "sessions": [
+            {"name": "ext_a100_run", "account": "acct_primary", "hardware": "a100",
+             "created_at": "2026-12-03T00:00:00+00:00", "endpoint": "gpu-a100-1"},
+        ],
+    }
+    monkeypatch.setitem(hub["main"].__globals__, "fetch_pool_state", lambda *_a, **_k: pool)
+
+    rc_ok = hub["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", str(script_abs), "--out-dir", str(tmp_path / "out1"),
+        "--gpus", "LOCAL", "--no-smoke", "--no-dispatch", "--json",
+    ])
+    assert rc_ok == 0
+    sub_row = json.loads(capsys.readouterr().out)
+    assert sub_row["script"] == "sub/train.py"
+
+    rc_bad = hub["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", str(outside), "--out-dir", str(tmp_path / "out2"),
+        "--gpus", "LOCAL", "--no-smoke", "--no-dispatch",
+    ])
+    assert rc_bad == 1
+    assert "--script must be relative to --repo-root" in capsys.readouterr().err
+
+    assert hub["main"](["status", "--hub-dir", str(hub_dir)]) == 0
+    txt = capsys.readouterr().out
+    assert "unmanaged  ext_a100_run  account=acct_primary  gpu=A100  endpoint=gpu-a100-1" in txt
+    assert hub["main"](["status", "--hub-dir", str(hub_dir), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["unmanaged_vms"]) == 1 and payload["unmanaged_vms"][0]["session"] == "ext_a100_run"
+
+
+def test_g4_high_mem_entitlement_cooldown_rate_guard_warm_and_orphans(tmp_path, monkeypatch, capsys):
+    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    hub_dir = tmp_path / "hub"
+    pool = {
+        "limits": {"max_per_account": 5, "max_sessions": 16},
+        "total": {"assignments": 0},
+        "accounts": [
+            {"name": "acct_primary", "primary": True, "assignments": 0, "balance": 2000.0, "rate": 0.0},
+            {"name": "acct_backup", "primary": False, "assignments": 0, "balance": 2400.0, "rate": 0.0},
+        ],
+        "sessions": [],
+        "orphans": [{"account": "acct_primary", "endpoint": "gpu-a100-orphan-1", "hardware": "a100"}],
+    }
+    monkeypatch.setitem(hub["main"].__globals__, "fetch_pool_state", lambda *_a, **_k: pool)
+
+    calls = []
+
+    def fake_pool_cmd(command):
+        calls.append(command)
+        if "--gpu H100" in command:
+            return subprocess.CompletedProcess(command, 1, "", "HTTP 400 Backend rejected accelerator H100 (entitlement)")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setitem(hub["main"].__globals__, "_pool_command", fake_pool_cmd)
+
+    # warm falls past 400-entitlement H100 onto G4 with --high-mem and registers an idle lease.
+    rc = hub["main"]([
+        "warm", "--hub-dir", str(hub_dir), "--gpus", "H100,G4", "--high-mem", "--no-daemon", "--json",
+    ])
+    assert rc == 0
+    warmed = json.loads(capsys.readouterr().out)
+    assert warmed["status"] == "warm" and warmed["gpu"] == "G4" and warmed["account"] == "acct_primary"
+    assert any("--gpu G4" in c and "--high-mem" in c for c in calls)
+
+    # Check status exposes long entitlement cooldown (6h) and server orphans.
+    assert hub["main"](["status", "--hub-dir", str(hub_dir)]) == 0
+    st_txt = capsys.readouterr().out
+    assert "orphan  gpu-a100-orphan-1  account=acct_primary  gpu=A100" in st_txt
+    assert hub["main"](["status", "--hub-dir", str(hub_dir), "--json"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert len(st["leases"]) == 1 and st["leases"][0]["gpu"] == "G4"
+    ent_cds = [c for c in st["cooldowns"] if c["gpu"] == "H100" and c["reason"] == "entitlement-400"]
+    assert len(ent_cds) == 2 and ent_cds[0]["remaining_sec"] > 20000
+
+    # Anti-ban hourly rate cap blocks further allocation calls once reached.
+    monkeypatch.setenv("COLAB_HUB_MAX_ALLOC_PER_HOUR", "2")
+    rc_cap = hub["main"]([
+        "warm", "--hub-dir", str(hub_dir), "--gpus", "G4", "--account", "acct_primary", "--no-daemon", "--json",
+    ])
+    assert rc_cap == 1
+    cap_out = json.loads(capsys.readouterr().out)
+    assert "rate-cap" in cap_out["note"]
+
+

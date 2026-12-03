@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import nullcontext
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -127,6 +128,215 @@ def print_verdict(verdict: str, changed: int | None, checks: dict, report: Path)
     print(f"Pytest: {status('pytest')}")
     print(f"Hygiene: {status('hygiene')}")
     print(f"Report: {report}")
+
+
+def _worker_env() -> dict[str, str]:
+    py_dir = str(Path(sys.executable).resolve().parent)
+    cur_path = os.environ.get("PATH", "")
+    return dict(
+        os.environ,
+        PYTHONDONTWRITEBYTECODE="1",
+        PATH=f"{py_dir}{os.pathsep}{cur_path}" if cur_path else py_dir,
+    )
+
+
+def _session_root(args: argparse.Namespace) -> Path:
+    explicit = getattr(args, "session_dir", None)
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    env_dir = os.environ.get("RDS_DELEGATE_SESSION_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".cache" / "rds" / "delegate_sessions").resolve()
+
+
+def _session_path(root: Path, task_id: str) -> Path:
+    if not task_id or not re.fullmatch(r"[A-Za-z0-9_.-]+", task_id):
+        raise ValueError(f"invalid --task-id for session: {task_id!r}")
+    return root / task_id
+
+
+def session_begin(args: argparse.Namespace) -> int:
+    if not args.repo or not args.task_id or not args.allow:
+        raise ValueError("--session-begin requires --repo, --task-id, and --allow")
+    repo = args.repo.resolve(strict=True)
+    allow, protect = repo_relative(repo, args.allow), repo_relative(repo, args.protect)
+    skill_names = [s.strip() for s in (getattr(args, "skill", None) or []) if isinstance(s, str) and s.strip()]
+    primary_skill = skill_names[0] if skill_names else ""
+    resolved_model = rds_profile.role_model(args.model, skill=primary_skill)
+    skill_bundle = build_skill_bundle(skill_names)
+    root = _session_root(args)
+    sdir = _session_path(root, args.task_id)
+    if sdir.exists():
+        if not getattr(args, "force", False):
+            raise ValueError(f"delegate session already active for {args.task_id}: {sdir} (accept, abort, or pass --force)")
+        shutil.rmtree(sdir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    baseline = sdir / "baseline.json"
+    prose_snap = sdir / "prose_snap.json"
+    prompt_out = sdir / "prompt.md"
+    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env()}
+    gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
+    saved = subprocess.run(gate + ["--snapshot-out", str(baseline), "--protect", *protect], **options)
+    if saved.returncode:
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "snapshot failed")
+    tex_files = _tex_targets(repo, allow) if ("latex-typeset" in skill_names and LAYOUT_AUDIT.is_file()) else []
+    if tex_files:
+        snap_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
+                    str(repo), "--tex", *[str(p) for p in tex_files], "--snapshot-prose", str(prose_snap)]
+        snapped = subprocess.run(snap_cmd, **options)
+        if snapped.returncode:
+            shutil.rmtree(sdir, ignore_errors=True)
+            raise RuntimeError(snapped.stderr.strip() or snapped.stdout.strip() or "prose snapshot failed")
+    parts: list[str] = []
+    if not args.no_sandbox_note:
+        parts.append(build_sandbox_note(allow, protect))
+    if skill_bundle:
+        parts.append(skill_bundle)
+    if args.prompt_file:
+        parts.append(args.prompt_file.read_text(encoding="utf-8-sig"))
+    prompt_out.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+    meta = {
+        "task_id": args.task_id,
+        "repo": str(repo),
+        "allow": allow,
+        "protect": protect,
+        "model": resolved_model,
+        "skills": skill_names,
+        "pytest_target": args.pytest_target,
+        "skip_pytest": bool(args.skip_pytest),
+        "ledger": str(args.ledger.resolve()) if args.ledger else "",
+        "out_report": str(args.out_report.resolve()) if args.out_report else "",
+        "verify_cmd": getattr(args, "verify_cmd", None) or "",
+        "venue": getattr(args, "venue", "arxiv"),
+        "tex_files": [str(p) for p in tex_files],
+        "baseline": str(baseline),
+        "prose_snap": str(prose_snap) if prose_snap.is_file() else "",
+        "prompt_file": str(prompt_out),
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    (sdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({
+        "status": "ACTIVE",
+        "task_id": args.task_id,
+        "session_dir": str(sdir),
+        "baseline": str(baseline),
+        "prompt_file": str(prompt_out),
+        "allow": allow,
+        "protect": protect,
+        "model": resolved_model,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def session_accept(args: argparse.Namespace) -> int:
+    if not args.task_id:
+        raise ValueError("--session-accept requires --task-id")
+    root = _session_root(args)
+    sdir = _session_path(root, args.task_id)
+    meta_path = sdir / "meta.json"
+    if not meta_path.is_file():
+        raise ValueError(f"no active delegate session for {args.task_id} under {root}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    repo = Path(meta["repo"]).resolve(strict=True)
+    allow = list(meta["allow"])
+    skill_names = list(meta.get("skills") or [])
+    baseline = Path(meta["baseline"])
+    prose_snap = Path(meta["prose_snap"]) if meta.get("prose_snap") else None
+    evidence = (
+        Path(args.evidence).resolve() if getattr(args, "evidence", None)
+        else (Path(meta["out_report"]) if meta.get("out_report") else (sdir / "evidence.md"))
+    )
+    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env()}
+    skill_gate_ok = True
+    prev_tex = [Path(p) for p in meta.get("tex_files") or []]
+    post_tex = sorted(set(prev_tex) | set(_tex_targets(repo, allow))) if "latex-typeset" in skill_names else []
+    if post_tex and LAYOUT_AUDIT.is_file():
+        audit_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
+                     str(repo), "--tex", *[str(p) for p in post_tex], "--venue", meta.get("venue", "arxiv")]
+        if prose_snap and prose_snap.is_file():
+            audit_cmd += ["--verify-prose", str(prose_snap)]
+        audited = subprocess.run(audit_cmd, timeout=args.timeout, **options)
+        if audited.returncode:
+            skill_gate_ok = False
+    verify_cmd_ok = True
+    verify_cmd = getattr(args, "verify_cmd", None) or meta.get("verify_cmd") or ""
+    if verify_cmd:
+        verified = subprocess.run(verify_cmd, shell=True, cwd=repo, timeout=args.timeout, **options)
+        if verified.returncode:
+            verify_cmd_ok = False
+    gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
+    acceptance = gate + [
+        "--baseline", str(baseline), "--task-id", meta["task_id"], "--model", meta["model"],
+        "--allow", *allow, "--pytest-target", meta.get("pytest_target", "tests"), "--evidence", str(evidence),
+    ]
+    if meta.get("skip_pytest") or args.skip_pytest:
+        acceptance += ["--skip-pytest"]
+    ledger = str(args.ledger.resolve()) if args.ledger else meta.get("ledger", "")
+    if ledger and skill_gate_ok and verify_cmd_ok:
+        acceptance += ["--ledger", ledger]
+    claim = (getattr(args, "worker_claim", None) or "").strip()
+    if claim:
+        acceptance += ["--worker-claim", claim]
+    accepted = subprocess.run(acceptance, timeout=args.timeout, **options)
+    try:
+        result = json.loads(accepted.stdout)
+    except ValueError as exc:
+        raise RuntimeError(accepted.stderr.strip() or "acceptance returned no verdict") from exc
+    checks = result["checks"]
+    failure_modes = list(result["failure_modes"])
+    if not skill_gate_ok:
+        failure_modes.append("skill_gate_failed")
+    if not verify_cmd_ok:
+        failure_modes.append("verify_cmd_failed")
+    overall_verdict = result["verdict"] if (skill_gate_ok and verify_cmd_ok) else "REJECTED"
+    failures = ", ".join(dict.fromkeys(failure_modes))
+    verdict = overall_verdict + (f" ({failures})" if failures else "")
+    print_verdict(verdict, len(checks["scope"]["changed"]), checks, evidence)
+    if not skill_gate_ok:
+        print("SkillGate: failed")
+    if not verify_cmd_ok:
+        print("VerifyCmd: failed")
+    ok = accepted.returncode == 0 and overall_verdict == "ACCEPTED"
+    if ok and not getattr(args, "keep_session", False):
+        shutil.rmtree(sdir, ignore_errors=True)
+    elif not ok:
+        print(f"Session retained for follow-up fixes: {sdir}")
+    return 0 if ok else 1
+
+
+def session_list(args: argparse.Namespace) -> int:
+    root = _session_root(args)
+    items = []
+    if root.is_dir():
+        for meta_path in sorted(root.glob("*/meta.json")):
+            try:
+                m = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+                items.append({
+                    "task_id": m.get("task_id", meta_path.parent.name),
+                    "repo": m.get("repo", ""),
+                    "created_at": m.get("created_at", ""),
+                    "allow": m.get("allow", []),
+                    "protect": m.get("protect", []),
+                    "model": m.get("model", ""),
+                })
+            except (OSError, ValueError):
+                continue
+    print(json.dumps(items, ensure_ascii=False, indent=2))
+    return 0
+
+
+def session_abort(args: argparse.Namespace) -> int:
+    if not args.task_id:
+        raise ValueError("--session-abort requires --task-id")
+    root = _session_root(args)
+    sdir = _session_path(root, args.task_id)
+    if not sdir.exists():
+        raise ValueError(f"no active delegate session for {args.task_id} under {root}")
+    shutil.rmtree(sdir)
+    print(f"ABORTED {args.task_id}")
+    return 0
 
 
 def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
@@ -279,11 +489,18 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
 
 def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", type=Path, required=True)
-    parser.add_argument("--task-id", required=True)
-    parser.add_argument("--allow", nargs="+", required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--session-begin", action="store_true",
+                      help="snapshot repo and emit locked prompt for multi-turn delegated debugging")
+    mode.add_argument("--session-accept", action="store_true",
+                      help="verify and accept edits against an active --session-begin snapshot")
+    mode.add_argument("--session-list", action="store_true", help="list active multi-turn delegate sessions")
+    mode.add_argument("--session-abort", action="store_true", help="discard an active multi-turn delegate session")
+    parser.add_argument("--repo", type=Path)
+    parser.add_argument("--task-id")
+    parser.add_argument("--allow", nargs="+")
     parser.add_argument("--protect", nargs="*", default=[])
-    parser.add_argument("--prompt-file", type=Path, required=True)
+    parser.add_argument("--prompt-file", type=Path)
     parser.add_argument("--model", default="engineering-worker")
     parser.add_argument("--effort", default="high")
     parser.add_argument("--sandbox", choices=("workspace-write", "read-only"), default="workspace-write")
@@ -297,8 +514,25 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     parser.add_argument("--venue", default="arxiv", help="venue passed to layout_audit when latex-typeset is active")
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--session-dir", type=Path, default=None, help="override delegate session storage directory")
+    parser.add_argument("--worker-claim", default=None, help="optional worker claim (e.g. PASS) for --session-accept")
+    parser.add_argument("--evidence", type=Path, default=None, help="evidence report path for --session-accept")
+    parser.add_argument("--keep-session", action="store_true", help="keep session snapshot after ACCEPTED")
+    parser.add_argument("--force", action="store_true", help="overwrite an existing active session on --session-begin")
     args = parser.parse_args(argv)
     try:
+        if args.session_list:
+            return session_list(args)
+        if args.session_abort:
+            return session_abort(args)
+        if args.session_begin:
+            return session_begin(args)
+        if args.session_accept:
+            return session_accept(args)
+        missing = [f for f, v in (("--repo", args.repo), ("--task-id", args.task_id),
+                                  ("--allow", args.allow), ("--prompt-file", args.prompt_file)) if not v]
+        if missing:
+            raise ValueError(f"required arguments for single-pass dispatch: {', '.join(missing)}")
         return dispatch(args, runner)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"dispatch_gpt: {exc}", file=sys.stderr)
