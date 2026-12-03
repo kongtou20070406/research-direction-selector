@@ -1,44 +1,33 @@
-# 工作流改版与 RSI 自我改进纲领
+# 意图驱动的形式化工作流演进（Hilbert Formalization RSI）
 
-工作流用于减少重复杂务与跨会话信息丢失，避免让人手工维护流程。**本仓库明确不追求无人值守自动改写规则或脚本**（依据 [agent-workflow-evidence.md](agent-workflow-evidence.md) E3/E4/E12：模型自生成 Skill 与整篇重写规则都会导致退化，未配正反例测试的门禁误报率高），而是采用「0-token 证据观察 -> 人工拍板 -> 隔离小步修改与双门禁 -> 热更新广播 -> 定期做减法退役」的手工 RSI 闭环。
+工作流的目标是服务科学发现与诚实论证，而非充当死盯脚本行数或禁用词表的被动看门人。本仓库保留 [agent-workflow-evidence.md](agent-workflow-evidence.md) E3/E4/E12 的实证安全护栏（**禁止无人值守自动改写 `SKILL.md` 全文，每一条自动门禁必须配齐正反例变异单测**），同时将演进核心升级为**希尔伯特形式化原则（*Wir müssen wissen, wir werden wissen*）**：**每当出现重复的研究盲区、幻觉或状态机漏洞时，不再往提示词里堆砌口号或脆弱词表，而是将其转化为可判定的数学、语义或状态机检验**（详见 [formal-verification-pyramid.md](formal-verification-pyramid.md)）。
 
-## 一、三条核心准绳
+## 一、三条核心准则
 
-1. **三种模式与防混淆**：`probe`（零配置快验）/ `paper`（单篇短任务，零胶水脚本）/ `program`（长远研究树）。通用 4 条底线留在这里，领域禁令留各项目 `GOAL.md`、`NOTEBOOK.md` 或 `.agents/brief.json`。
-2. **讨论清再开跑，禁实验挂账**：实验卡开跑前讨论清假说、基线与证伪线，不靠“盲试挂账”碰运气；`% gate-sorry` 与 `TBD` 仅用于进行中的论文草稿待补数字，且在 `--no-sorry` 定稿时清零。
-3. **先看真摩擦，先做减法**：改前对照真实报错或 `doctor.py --retro`；优先删旧规则、修误报或改配置，不轻易增脚本。保持 `AGENTS.md <= 60` 行、`SKILL.md <= 80` 行，单次只做小步增量（动核心原则与触发范围须经用户拍板），机械门禁配正反例单测，绝不整篇重写 `SKILL.md`。
+1. **严格区分「攻关难题（`solve`）」与「产出论文（`paper`）」**：
+   - **攻关难题（`solve` — 说服自己）**：只需最快证伪或确证机制本身的干净证据——3 行反例、单种子/玩具环境受控因果探针、`Hypothesis` 性质检验、`Z3 unsat` 步进界或零 GPU `Proofline` 瓶颈下界（`formal_check.py --mode solve`）。严禁把同行评审仪式（外部基线矩阵、三种子大表、`TABLE_PLAN`、审稿防御焦虑）泄漏进探索期；辅助引理允许暂留 `sorry`。
+   - **产出论文（`paper` — 说服怀疑的同行）**：机制确证后再切换至外部证明标准——公开基准、同配方基线、三种子纯 IEEE FP32 配对 95% 置信区间、零 `sorry`/隐式公理（`formal_check.py --mode paper`）、正文论断与 `RESULTS.json` 置信区间符号及加速比的代数一致性（`verify_manuscript_formal.py`）。置信区间跨零或阴性结果如实陈述，门禁对诚实零结果与单算式经验论文保持零误报。
+2. **以可判定形式化门禁替代提示词唠叨，以「大拆小、小合大」替代盲调或死锁**：
+   - 遇到未来动作泄漏、零残差偏置、并发租约竞态或夸大显著性等盲区，直接固化进 `formal_check.py`（`Hypothesis` / `Z3` / `Lean 4` + AST 符号绑定 / `Proofline`）、`RuleBasedStateMachine` 或 `verify_manuscript_formal.py` 代数校验，并淘汰过时的字面量词表与死板符号计数。
+   - 当命题过大或主线连续两轮未过判错线（`data_shortcut_probe.py --check-stall-history`），不靠盲调第 3 组超参，也不只报死胡同错误，而是调用 `program.py decompose <program.json> --id <prop_id>` 拆解可判定子命题（同一路线内合取 AND、跨路线析取 OR），并发派发 3 路只读 `independent-reviewer`（Z3/Python 必要前提反例搜索、弱化中间引理拆解、`Proofline`/CPU 竞争瓶颈诊断）。
+3. **反形式主义剧场与双样本验证（E3/E4/E12）**：
+   - 任何形式化检验必须作用于真实算子/状态转移或 `reference/` AST 常量，禁止把待证结论当假设重抄一遍。
+   - 每新增或修改一条门禁，必须在 `tests/` 同时提供**正例**（含诚实阴性结果、单算式最简模型、合法幅值差异开环数据）与**反例变异**（故意偷看 `a_{t+1}`、`f(c,0)!=0`、`gamma>1`、跨零 CI 宣称显著领先），确保真漏洞必拦、诚实科学零误伤。
 
-## 二、引导模型不手搓：项目专属补丁标记与升格机制
+## 二、项目专属补丁（`@rds-patch`）隔离与升格机制
 
-遇到现有工作流没覆盖的需求时，**禁止在项目根目录或 `scripts/` 随手写无标记的平行壳子（如 `colab_job_v5.sh`、`sniper_*.sh` 或一次性审稿提示词）**。按以下三步决定改动落点：
+单项目临时需求优先复用现有参数化入口（如 `colab_hub.py --extra-pack/--setup-cmd/--after/warm`、`formal_check.py`、`program.py decompose`）；确属单项目专属缺口时，不写无标记平行 `colab_*.sh`/`sniper_*.sh` 壳子，也不污染全局规则：
 
-1. **先查参数化复用**：先确认 `rds-v7` 现有参数能否直接满足（如 `colab_hub.py --extra-pack/--setup-cmd/--after/warm/estimate`、`review_panel.py`、`dispatch_gpt.py --session-*`）。能复用则不写新脚本。
-2. **确属单项目刚需 -> 打标写入项目专属补丁（不污染全局）**：
-   - **项目内补丁（首选）**：放入 `<项目>/.agents/patches/<name>.{py,sh,md}`，文件前 15 行内必须含机器可读标记：
-     ```text
-     # @rds-patch project=<项目名> id=<短标识> date=<YYYY-MM-DD> reason="<真实缺口>" promote_if=">=2 projects or core gap"
-     ```
-     `doctor.py --retro` 与 `accept_worker_deliverable.py` 会放行 `.agents/patches/` 并自动登记追踪，同时拦截/告警项目其余位置未标记的平行 `colab_*.sh`/`sniper_*.sh`。
-   - **RDS 侧定向补丁（核心工具确缺旋钮时）**：只加默认关闭的显式 opt-in 开关（不改其他项目默认行为），在代码处标 `# @rds-patch project=<项目名> id=<短标识>`；如需热更新广播，在 `workflow_updates.jsonl` 里写 `"projects": ["<项目名>"]` 限定只对该项目会话生效。
-3. **自我革新升格与退役**：
-   - **升格（Promote）**：某项项目补丁在 `>= 2` 个项目重复出现，或在单项目验证稳定且属通用能力时，经研究者拍板后合入 `rds-v7` 主干并补单测，随即**删除原项目补丁**。
-   - **退役（Retire）**：项目补丁超过 30 天未升格、或所属项目归档/已被新功能取代时，`doctor.py --retro` 自动提醒复审并清理，保持工作流有进有出。
+1. **项目内打标隔离**：放入 `<项目>/.agents/patches/<name>.{py,sh,md}`，文件前 15 行内注明：
+   ```text
+   # @rds-patch project=<项目名> id=<短标识> date=<YYYY-MM-DD> reason="<真实缺口>" promote_if=">=2 projects or core gap"
+   ```
+2. **升格与退役**：在 `>= 2` 个项目复现或确属通用能力时，经研究者拍板后抽象为带正反例单测的 `rds-v7` 核心能力并删除原补丁；超过 30 天未升格或已被形式化门禁取代时，由 `doctor.py --retro` 提示清理。
 
-## 三、五步手工 RSI 自我改进流程
+## 三、意图驱动的五步形式化 RSI 闭环
 
-1. **0-token 证据采集**：运行 `scripts/doctor.py --project <项目> --retro` 或查看指挥台 RSI 卡片，按需抽查近期跨会话重复手搓脚本、Colab/worker 失败模式与路由命中情况；每次只收拢 `<= 3` 条带证据路径的提案（至少包含 1 条减法或退役审视）。
-2. **人工拍板（过改前四问）**：由研究者明确选定改哪条、删哪条、暂缓哪条；不未经确认修改核心原则、触发范围或删减已验证承重机制。
-3. **隔离分支小步改动**：若 `RDS_ColabHub_Daemon` 等后台守护进程在跑，使用独立 `git worktree` 开发，避免中间态触发自重载；只做最小增量修改，并把本次修掉的真实口语摩擦补成 1 条 `tests/` 或 `tests/skill_eval/` 回归用例。
-4. **双门禁验收**：
-   - 机械门禁：`scripts/check_routes.py --repo-only` + `pytest` 全量单测 + 跨平台 CI（含 Windows 无弹窗与路径兼容）。
-   - 行为门禁：凡改动 `SKILL.md` 或 `triggers.json`，按需运行 `scripts/eval_skill_use.py <cases.json> --compare-ref main`，`protected` 用例零退化方可合并。
-5. **合并即热更新与减法收口**：squash 合并至主干后，追加 1 条精炼条目至 `workflow_updates.jsonl`（全局省略 `projects`，单项目定向填 `"projects": ["<项目>"]`），同步全部工具链与看板，让在跑会话下一轮无感生效，并清理已过时广播条目。
-
-## 四、改前四问（自检提示词）
-
-```text
-1. 解决哪条已经真实出现的摩擦或失忆风险？（给出具体日志、脚本或对话证据）
-2. 能否靠删旧规则、修误报、改配置或打 1 条项目专属 @rds-patch 解决，而不污染全局？
-3. 这次改哪几处？有没有把单项目领域禁令或实验挂账漏洞混进通用规则？
-4. 改完后用哪条单测、真实口语或 --compare-ref 用例确认生效且无副作用？
-```
+1. **0-token 形式化覆盖与瓶颈扫描**：运行 `scripts/doctor.py --project <项目> --retro`，自动盘点四层形式化验证覆盖率（`Hypothesis` / `Z3` / `Lean 4` / `Proofline` / `formal_check.py`）、`program.json` 未拆解大命题（`too_big` / `resplit`）、worker/门禁真实失败模式与补丁状态。
+2. **研究者对齐意图**：涉及核心方向、边界变更或 `SKILL.md` 规则调整时由研究者拍板，严禁无人值守整篇重写 `SKILL.md`（保持入口文件精炼，`AGENTS.md <= 60` 行、`SKILL.md <= 80` 行）。
+3. **隔离分支形式化实现**：在独立 `git worktree` 中将模糊经验转化为可判定门禁或拆解工具，配齐正反例变异测试，同时删掉被替代的启发式正则或旧规则。
+4. **机械与路由双门禁验收**：通过 `scripts/check_routes.py --repo-only`、全量 `pytest -p no:cacheprovider`（零 `.pyc`/`.hypothesis` 残留、零本地隐私路径）及必要的 `eval_skill_use.py --compare-ref main` 校验。
+5. **合并热更新与旧启发式退役**：合入主干后追加 `workflow_updates.jsonl`（单项目填 `"projects": ["<项目>"]`），同步技能镜像并清理已被形式化门禁覆盖的提示词补丁。

@@ -5,30 +5,36 @@ description: Vet ML/AI research proposals, model architectures, loss functions, 
 
 # Pre-code research gate
 
-Clarify the hypothesis, bottleneck ceiling, and falsification threshold before spending GPU hours. Keep normal thinking concise and mechanism-first; let deterministic gates handle mechanical enforcement instead of bloating prompts. Project-specific constraints live in `GOAL.md`, `NOTEBOOK.md`, or `.agents/brief.json`.
+Clarify the hypothesis, bottleneck ceiling, and falsification threshold before spending GPU hours. Keep normal thinking concise and mechanism-first; let decidable formal gates handle verification instead of bloating prompts with word lists. Project-specific constraints live in `GOAL.md`, `NOTEBOOK.md`, or `.agents/brief.json`.
+
+## Epistemological Split: Solve for Ourselves (`solve`) vs. Prove to Peers (`paper`)
+
+- **攻关难题 (`solve` — Internal Truth-Seeking, convincing to ourselves)**: Test whether the mechanism actually works using the fastest decisive check—a `<=10`-line counterexample, a minimal controlled causal probe (with vs. without mechanism on a clean toy or 1-seed setup), a `Hypothesis` invariant test, a Z3 `unsat` step bound, or a 0-GPU `Proofline` Roofline floor (`scripts/formal_check.py --mode solve`). Never impose peer-review ceremony (`TABLE_PLAN`, multi-seed tables, external baseline matrices, Stage-2 OOF gates, or framing anxiety) during discovery; `sorry` is allowed on deferred lemmas.
+- **产出论文 (`paper` — External Peer Persuasion, convincing to skeptical peers)**: Once discovery succeeds, assemble external proof—open benchmarks, matched-recipe baselines, validation-only selection (`Stage 1`), locked main-table skeleton (`Table 1..N`), matched 3-seed pure IEEE FP32 paired 95% CIs (`Stage 2`; [Reviewer precheck](references/reviewer-precheck-gate.md)), and zero `sorry`/unverified axioms (`scripts/formal_check.py --mode paper`). Report null or boundary results plainly when a paired 95% CI includes zero.
 
 ## Modes (`scripts/bootstrap.py --init-project`)
 
-- **Probe (`probe`)**: Fast native-PyTorch validation of a crisp intuition.
+- **Probe (`probe`)**: Fast native-PyTorch validation of a crisp intuition (`solve` mode).
 - **Paper (`paper`)**: Single-manuscript setup (`.agents/brief.json` + `paper_gate.json`, zero glue scripts).
-- **Program (`program`)**: Long-horizon inquiry tracked in `program.json`, `NOTEBOOK.md`, and knowledge registries.
+- **Program (`program`)**: Long-horizon proposition tree in `program.json`, `NOTEBOOK.md`, and knowledge registries.
 
 ## Positive Workflow Guidance
 
-1. **Prior art, reuse & bottleneck diagnosis**: Search prior art (`scripts/prior_art_check.py`, `scripts/knowledge.py`), `reference/`, `engine/`, `eval/`, `NOTEBOOK.md` (`<=40` lines, updated in place), and `obelisk` before coding—reuse or parameterize existing modules. Confirm before dropping verified load-bearing components or changing data-sampling policies. For open-ended route changes, state in 3 sentences: active invariant, removable premise, and cheapest 5-minute falsification test.
+1. **Prior art, reuse & proposition decomposition ("大拆小、小合大")**: Search prior art (`scripts/prior_art_check.py`, `scripts/knowledge.py`), `reference/`, `engine/`, `eval/`, `NOTEBOOK.md` (`<=40` lines), and `obelisk` before coding—reuse or parameterize existing modules. Confirm before dropping verified load-bearing components or changing data-sampling policies. For open-ended route changes, state in 3 sentences: active invariant, removable premise, and cheapest 5-minute CPU falsification test. When a proposition is non-tractable or `>=2` mainline attempts stall, run `scripts/program.py decompose <program.json> --id <prop_id> --out-dir <scratch>` to split into composable child rungs (`<id>.1`, `<id>.2`) and fan out 3 read-only `independent-reviewer` tasks (premise counterexample, weakened lemma split, `Proofline`/CPU bottleneck probe) instead of a 3rd local tweak.
 2. **White-box clarity & plain reporting**: Keep core models in minimal native PyTorch under `reference/` (1–2 clear forward equations, plain tensor names). On redesigns, after `>=2` tweaks, or on handoffs, show a **Model + Training + Inference** Mermaid diagram (shapes + stopgrad boundaries) with plain walkthrough per [Handoff and archive](references/handoff-archive.md). Report paired 95% CIs, metric directions (`↑`/`↓`), zero-action/0-step baselines, and worst slices plainly.
 3. **Clear role ownership**:
-   - **Lead model owns directly**: `reference/`, per-device kernels in `engine/` (only after `perf-ruler` shows real headroom; requires parity + `>=1.15x` speedup + read-only `independent-reviewer` check), `eval/` entry points, prose (`paper-write`), figures (`paper-figure-craft`), and LaTeX layout (`latex-typeset`).
-   - **Delegate to `engineering-worker`** (baselines, ablations, scripts, tests, `scratch/` dual-write parity copies, read-only audits): use `scripts/dispatch_gpt.py` (single-pass) or `--session-begin/--session-accept` + `codexhost delegate` (multi-turn); details in [Parallel playbook](references/multi-agent-parallel-playbook.md).
+   - **Lead model owns directly**: `reference/`, per-device kernels in `engine/` (only after `perf-ruler` / `Proofline` shows `>=1.15x` headroom; requires parity + read-only `independent-reviewer` check), `eval/` entry points, prose (`paper-write`), figures (`paper-figure-craft`), and LaTeX layout (`latex-typeset`).
+   - **Delegate to `engineering-worker`** (baselines, ablations, scripts, tests, `scratch/` dual-write parity copies) and **`independent-reviewer`** (`--sandbox read-only` proofs, counterexamples, full-repo audits): use `scripts/dispatch_gpt.py` or `--session-begin/--session-accept` + `codexhost delegate`; details in [Parallel playbook](references/multi-agent-parallel-playbook.md).
    - **Swarm & subagents**: Call `swarm` only on the 4 closed events in [Parallel playbook](references/multi-agent-parallel-playbook.md) §8. Keep active workers alive on mid-run user replies (reply directly with at most one message; no `swarm_wait`). Use `Model="flash"` for read-only retrieval/log subagents and never poll background tasks.
-4. **Formal runs vs. free exploration**: CPU diagnostics and bug fixes run freely without cards. Ledger/paper numbers require sealed hypothesis, matched-recipe baselines, validation-only tuning, 1-seed screening (`Stage 1`), locked main-table skeleton (`Table 1..N`), then 3-seed FP32 (`Stage 2`; [Reviewer precheck](references/reviewer-precheck-gate.md)).
 
-## Deterministic Gates (Run at Execution Points)
+## Deterministic & Formal Gates (Run at Execution Points)
 
-- **Data, OOF, stall & Stage-2 table gate**: `scripts/data_shortcut_probe.py` — checks closed-loop action shortcuts (`--train`/`--eval`), Stage-2 in-sample leaks (`--check-oof-gap`), tuning stalls (`--check-stall-history`), and Stage-2 main-table alignment (`--check-table-plan <file>`).
+- **4-layer formal verification gate**: `scripts/formal_check.py` (`--mode solve|paper`, `--py-module`, `--z3-check`, `--lean`, `--code-ref`) — runs `Hypothesis` property falsification (causal blindness, zero-residual fixpoint, parity), `SymPy`/`Z3` counterexample search (`unsat` or explicit `sat` witness), `Lean 4` + AST `code_ref` binding, and `Proofline` 0-GPU Roofline headroom ([Verification levels](references/formal-verification-pyramid.md)).
+- **Proposition ladder & decomposition**: `scripts/program.py` (`check`, `review`, `decompose <program.json> --id <prop_id> [--apply]`) — checks conjunctive/disjunctive proposition splits and generates 3-angle read-only `independent-reviewer` formal attack packs.
+- **Data, stall & Stage-2 paper gate**: `scripts/data_shortcut_probe.py` — checks policy-inversion & future-action shortcuts (`--train`/`--eval`), mainline tuning stalls with decomposition hooks (`--check-stall-history --program <program.json> --prop-id <id>`), and paper-only Stage-2 OOF & typed/Markdown table gates (`--mode solve|paper`, `--check-oof-gap`, `--check-table-plan`; automatically exempt in `solve`/`explore`).
 - **PyTorch & parity gate**: `scripts/torch_guard.py` — synthetic 1-step forward+backward smoke, `reference/` vs `engine/` parity (`min_signal=1e-3`), CUDA Graph safety.
-- **GPU hub & project patches**: `scripts/colab_hub.py` + `scripts/colab_runner.sh` — unified local + Colab queueing (`--stage explore|stage1|stage2 [--table-plan <file>]`, `G4`, `--high-mem`, `--extra-pack`, `--setup-cmd`, `--after`, `--then-eval`, `warm`, `estimate`; `stage2` or `--table-plan` enforces table alignment). Put single-project workflow gaps in `<project>/.agents/patches/` with a `# @rds-patch` header per [Workflow modification rules](references/workflow-evolution-rules.md).
-- **Worker acceptance & sessions**: `scripts/accept_worker_deliverable.py` (scope, protected SHAs, AST quality, parallel wrapper check) + `scripts/sessions.py` (parallel write-scope claims).
+- **GPU hub & project patches**: `scripts/colab_hub.py` + `scripts/colab_runner.sh` — unified local + Colab queueing (`--stage explore|stage1|stage2 [--table-plan <file>]`, `Proofline` workload admission, `warm`, `estimate`). Put single-project workflow gaps in `<project>/.agents/patches/` with `# @rds-patch` per [Workflow modification rules](references/workflow-evolution-rules.md).
+- **Worker acceptance & telemetry**: `scripts/accept_worker_deliverable.py` (scope, protected SHAs, AST quality) + `scripts/sessions.py` + `scripts/doctor.py --retro` (formal coverage & proposition tree health).
 
 ## Read on demand
 
