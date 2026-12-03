@@ -25,6 +25,11 @@ FORBIDDEN_TOKEN_SHA24 = frozenset({
     "495a09eb2ce44f44be5a5c21",
     "f12816529a075aac580db293",
     "d0aec73887634666f212d3f2",
+    "59bed6f53b32e566d56829fb",
+    "4a2c0064bcaf0c4627f09542",
+    "da13bd91a4314809f2924184",
+    "f7ed2c8e26d5ce466035aba9",
+    "d0f269d79d4bb4d62e2e29e8",
 })
 
 

@@ -10,12 +10,12 @@ def _utc(hours_ago: float = 0.0) -> dt.datetime:
 
 
 def test_path_overlaps_edge_cases():
-    assert sessions.path_overlaps("loop_agi/", "loop_agi/reference/m.py")
-    assert sessions.path_overlaps(r"loop_agi\reference\m.py", "loop_agi")
-    assert not sessions.path_overlaps("loop_agi/", "loop_agi_v2/m.py")
-    assert sessions.path_overlaps("cards/056*", "cards/056.md")
-    assert sessions.path_overlaps("cards/056*", "cards/")
-    assert not sessions.path_overlaps("cards/056*", "cards/057.md")
+    assert sessions.path_overlaps("proj_pkg/", "proj_pkg/reference/m.py")
+    assert sessions.path_overlaps(r"proj_pkg\reference\m.py", "proj_pkg")
+    assert not sessions.path_overlaps("proj_pkg/", "proj_pkg_v2/m.py")
+    assert sessions.path_overlaps("cards/012*", "cards/012.md")
+    assert sessions.path_overlaps("cards/012*", "cards/")
+    assert not sessions.path_overlaps("cards/012*", "cards/013.md")
     assert sessions.path_overlaps(".", "latex/sec1.tex")
     assert sessions.path_overlaps("*", "src/model.py")
     assert not sessions.path_overlaps("read-only", "src/model.py")
@@ -25,17 +25,17 @@ def test_path_overlaps_edge_cases():
 def test_claim_conflict_force_heartbeat_release_prune(tmp_path: Path):
     now = _utc(0)
     ok1, res1 = sessions.claim(
-        tmp_path, "chat-exp", task="Card 056 training", scope=["loop_agi/", "cards/056.md"], resources=["gpu:0"], now=now
+        tmp_path, "chat-exp", task="Card 012 training", scope=["proj_pkg/", "cards/012.md"], resources=["gpu:0"], now=now
     )
     assert ok1 and res1["id"] == "chat-exp"
 
     # Overlapping directory & GPU refused without --force (returns False, conflicts)
     ok_bad, conflicts = sessions.claim(
-        tmp_path, "chat-eng", task="Refactor engine", scope=["loop_agi/engine"], resources=["gpu:0"], now=now
+        tmp_path, "chat-eng", task="Refactor engine", scope=["proj_pkg/engine"], resources=["gpu:0"], now=now
     )
     assert not ok_bad and len(conflicts) == 1
     assert conflicts[0]["with"] == "chat-exp"
-    assert any("loop_agi" in s for s in conflicts[0]["scopes"])
+    assert any("proj_pkg" in s for s in conflicts[0]["scopes"])
     assert conflicts[0]["resources"] == ["gpu:0"]
 
     # Non-overlapping scope + cloud GPU succeeds
@@ -46,7 +46,7 @@ def test_claim_conflict_force_heartbeat_release_prune(tmp_path: Path):
 
     # Force override writes conflicting entry, and brief_lines surfaces conflict
     ok_force, _ = sessions.claim(
-        tmp_path, "chat-eng", task="Hotfix", scope=["loop_agi/engine"], force=True, now=now
+        tmp_path, "chat-eng", task="Hotfix", scope=["proj_pkg/engine"], force=True, now=now
     )
     assert ok_force
     lines = sessions.brief_lines(tmp_path, now=now)
@@ -100,7 +100,7 @@ def test_cli_claim_check_list_and_worktree_resolution(tmp_path: Path, capsys):
 def test_lead_swarm_hierarchy_and_cascade_release(tmp_path: Path, capsys):
     now = _utc(0)
     assert sessions.main(
-        ["claim", "chat-exp", "--task", "Main line", "--scope", "loop_agi/", "tests/", "--project", str(tmp_path)]
+        ["claim", "chat-exp", "--task", "Main line", "--scope", "proj_pkg/", "tests/", "--project", str(tmp_path)]
     ) == 0
     assert sessions.main(
         [
@@ -113,7 +113,7 @@ def test_lead_swarm_hierarchy_and_cascade_release(tmp_path: Path, capsys):
             "--task",
             "Triton kernel",
             "--scope",
-            "loop_agi/engine",
+            "proj_pkg/engine",
             "--resource",
             "gpu:0",
             "--project",
@@ -136,7 +136,7 @@ def test_lead_swarm_hierarchy_and_cascade_release(tmp_path: Path, capsys):
     ) == 0
     capsys.readouterr()
 
-    # Sibling worker under same Lead collides on loop_agi/engine
+    # Sibling worker under same Lead collides on proj_pkg/engine
     assert sessions.main(
         [
             "claim",
@@ -146,7 +146,7 @@ def test_lead_swarm_hierarchy_and_cascade_release(tmp_path: Path, capsys):
             "--task",
             "Dup kernel",
             "--scope",
-            "loop_agi/engine/k.py",
+            "proj_pkg/engine/k.py",
             "--project",
             str(tmp_path),
         ]
@@ -155,16 +155,16 @@ def test_lead_swarm_hierarchy_and_cascade_release(tmp_path: Path, capsys):
 
     # Unrelated session collides with w-engine on gpu:0 and scope
     assert sessions.main(
-        ["check", "--id", "chat-other", "--scope", "loop_agi/engine/k.py", "--resource", "gpu:0", "--project", str(tmp_path)]
+        ["check", "--id", "chat-other", "--scope", "proj_pkg/engine/k.py", "--resource", "gpu:0", "--project", str(tmp_path)]
     ) == 1
     capsys.readouterr()
 
     # check --owner ignores Lead's own parent scope when no sibling owns that slice
     assert sessions.main(
-        ["check", "--owner", "chat-exp", "--scope", "loop_agi/reference", "--project", str(tmp_path)]
+        ["check", "--owner", "chat-exp", "--scope", "proj_pkg/reference", "--project", str(tmp_path)]
     ) == 0
     assert sessions.main(
-        ["check", "--owner", "chat-exp", "--scope", "loop_agi/engine", "--project", str(tmp_path)]
+        ["check", "--owner", "chat-exp", "--scope", "proj_pkg/engine", "--project", str(tmp_path)]
     ) == 1
     capsys.readouterr()
 

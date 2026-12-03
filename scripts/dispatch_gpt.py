@@ -27,8 +27,8 @@ _WIN_KW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else
 
 
 def _claim_worker_scope(repo: Path, task_id: str, allow: list[str]) -> None:
-    """Best-effort register worker write scope in .agents/sessions.json when repo uses .agents/."""
-    if not (repo / ".agents").is_dir():
+    """Best-effort register worker write scope in shared .agents/sessions.json when repo uses .agents/."""
+    if not sessions.board_path(repo).parent.is_dir():
         return
     try:
         sessions.claim(
@@ -39,17 +39,17 @@ def _claim_worker_scope(repo: Path, task_id: str, allow: list[str]) -> None:
             role="worker",
             force=True,
         )
-    except Exception:
-        pass
+    except (OSError, ValueError, TimeoutError):
+        return
 
 
 def _release_worker_scope(repo: Path, task_id: str) -> None:
-    if not (repo / ".agents").is_dir():
+    if not sessions.board_path(repo).parent.is_dir():
         return
     try:
         sessions.release(repo, f"worker:{task_id}")
-    except Exception:
-        pass
+    except (OSError, ValueError, TimeoutError):
+        return
 
 
 GATE = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/accept_worker_deliverable.py"
@@ -114,6 +114,7 @@ def build_interface_contract(
         if len(py_files) >= 8:
             break
 
+    has_new_target = any(not (repo / rel).exists() for rel in allow)
     sig_lines: list[str] = []
     for p in py_files:
         try:
@@ -126,7 +127,8 @@ def build_interface_contract(
                 methods = [
                     _format_fn_sig(sub)
                     for sub in node.body
-                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and not sub.name.startswith("__")
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and (not sub.name.startswith("__") or sub.name in ("__init__", "__call__"))
                 ][:6]
                 tail = f"  [{'; '.join(methods)}]" if methods else ""
                 file_sigs.append(f"  class {node.name}{tail}")
@@ -142,11 +144,8 @@ def build_interface_contract(
             sig_lines.append(f"- {rel_name}:")
             sig_lines.extend(file_sigs)
 
-    if not sig_lines and not (verify_cmd or "").strip():
-        return ""
-
     test_names: list[str] = []
-    if pytest_target:
+    if pytest_target and (sig_lines or (verify_cmd or "").strip() or has_new_target or not py_files):
         tpath = (repo / pytest_target).resolve()
         tfiles = [tpath] if tpath.is_file() and tpath.suffix == ".py" else (
             sorted(p for p in tpath.rglob("test_*.py") if "__pycache__" not in p.parts)[:4] if tpath.is_dir() else []
@@ -159,10 +158,19 @@ def build_interface_contract(
             for node in ttree.body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
                     test_names.append(node.name)
-                    if len(test_names) >= 20:
-                        break
+                elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                    for sub in node.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test_"):
+                            test_names.append(f"{node.name}.{sub.name}")
+                            if len(test_names) >= 20:
+                                break
+                if len(test_names) >= 20:
+                    break
             if len(test_names) >= 20:
                 break
+
+    if not sig_lines and not test_names and not (verify_cmd or "").strip():
+        return ""
 
     lines = ["[TARGET INTERFACE CONTRACT (0-token AST — preserve signatures unless task says otherwise)]"]
     lines.extend(sig_lines[:40])
@@ -561,20 +569,22 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
         )
         options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": worker_env, **_WIN_KW}
         tex_files = _tex_targets(repo, allow) if (write and "latex-typeset" in skill_names and LAYOUT_AUDIT.is_file()) else []
-        if write:
-            _claim_worker_scope(repo, args.task_id, allow)
-            saved = subprocess.run(snapshot, **options)
-            if saved.returncode:
-                raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "snapshot failed")
-            if tex_files:
-                snap_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
-                            str(repo), "--tex", *[str(p) for p in tex_files], "--snapshot-prose", str(prose_snap)]
-                snapped = subprocess.run(snap_cmd, **options)
-                if snapped.returncode:
-                    raise RuntimeError(snapped.stderr.strip() or snapped.stdout.strip() or "prose snapshot failed")
         worker_ok = False
         publish_ok = False
+        claimed = False
         try:
+            if write:
+                _claim_worker_scope(repo, args.task_id, allow)
+                claimed = True
+                saved = subprocess.run(snapshot, **options)
+                if saved.returncode:
+                    raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "snapshot failed")
+                if tex_files:
+                    snap_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
+                                str(repo), "--tex", *[str(p) for p in tex_files], "--snapshot-prose", str(prose_snap)]
+                    snapped = subprocess.run(snap_cmd, **options)
+                    if snapped.returncode:
+                        raise RuntimeError(snapped.stderr.strip() or snapped.stdout.strip() or "prose snapshot failed")
             worker = runner(codex, input=prompt, timeout=args.timeout, **options)
             report_text = staged_report.read_text(encoding="utf-8-sig") if staged_report.is_file() else None
             if worker.returncode or report_text is None:
@@ -640,7 +650,7 @@ def dispatch(args: argparse.Namespace, runner=subprocess.run) -> int:
                 print("VerifyCmd: failed")
             return 0 if accepted.returncode == 0 and overall_verdict == "ACCEPTED" else 1
         finally:
-            if write:
+            if write and claimed:
                 _release_worker_scope(repo, args.task_id)
             # Publish only after acceptance, keeping dispatcher writes outside the diff, and never clobber an existing report on failure/rejection.
             if staged_report.is_file() and ((worker_ok and publish_ok) or not report.exists()):

@@ -153,7 +153,9 @@ def test_audit_figure_taste_catches_svg_label_overlap_and_clipping(tmp_path: Pat
 
     py_bad = tmp_path / "bad_fig.py"
     py_bad.write_text(
-        "ax.imshow(crop)\nax.set_title('Local K-1', fontsize=5.5, color='lightgray')\nax.text(0, 0, 'Branch Gate')\n",
+        "ax.imshow(crop, aspect='auto')\n"
+        "ax.set_title('Local K-1', fontsize=5.5, color='lightgray')\n"
+        "ax.text(0, 0, 'Branch Gate')\n",
         encoding="utf-8",
     )
     nodes_py, _ = mod._extract_source_text_nodes(py_bad)
@@ -163,6 +165,56 @@ def test_audit_figure_taste_catches_svg_label_overlap_and_clipping(tmp_path: Pat
     assert any("low_contrast_gray_text" in s for s in src_issues)
     assert any("topology_missing" in s and "ACC" in s for s in src_issues)
     assert not any("Branch Gate" in s for s in src_issues)
+
+    # Positive & negative checks: Okabe-Ito #D55E00, plain imshow(crop), and heatmap aspect='auto' must NOT falsely trigger
+    py_good = tmp_path / "good_fig.py"
+    py_good.write_text(
+        "# @topology: Encoder, Decoder\n"
+        "ax.imshow(crop)\n"
+        "ax2.imshow(corr_matrix, aspect='auto', cmap='viridis')\n"
+        "ax.set_title('Encoder', fontsize=9, color='#D55E00')\n"
+        "ax.annotate('Decoder', xy=(0, 1), color='#cc3311', fontsize=8)\n",
+        encoding="utf-8",
+    )
+    nodes_good, _ = mod._extract_source_text_nodes(py_good)
+    assert mod._detect_source_quality_issues(py_good, nodes_good, topology_stages=["Encoder", "Decoder"]) == []
+
+    # Annotate with light gray (#e0e0e0) after xy=(...) tuple MUST be caught
+    py_gray = tmp_path / "gray_annot.py"
+    py_gray.write_text(
+        "ax.annotate('Note', xy=(0, 1), color='#e0e0e0', fontsize=9)\n",
+        encoding="utf-8",
+    )
+    assert any("low_contrast_gray_text" in s for s in mod._detect_source_quality_issues(py_gray, []))
+
+    # TikZ node with `at (x,y)` must extract node labels cleanly
+    tikz = tmp_path / "arch.tex"
+    tikz.write_text(
+        "\\node[box] (enc) at (0,0) {Encoder};\n"
+        "\\node[box] (dec) at (3,0) {Decoder};\n",
+        encoding="utf-8",
+    )
+    tikz_nodes, _ = mod._extract_source_text_nodes(tikz)
+    assert [n["text"] for n in tikz_nodes] == ["Encoder", "Decoder"]
+    assert mod._detect_source_quality_issues(tikz, tikz_nodes, topology_stages=["Encoder", "Decoder"]) == []
+
+    # Sibling source auto-discovery + inline `# @topology:` + hard CLI exit 1 on missing stage / <7pt font
+    auto_png = tmp_path / "auto_fig.png"
+    im.save(auto_png)
+    (tmp_path / "auto_fig.py").write_text(
+        "# @topology: StageA, StageB\n"
+        "ax.set_title('StageA', fontsize=9, color='#D55E00')\n",
+        encoding="utf-8",
+    )
+    auto_res = mod.audit_figure(auto_png)
+    assert auto_res["source"] == str(tmp_path / "auto_fig.py")
+    assert auto_res["grade"] == "REJECT"
+    assert any("topology_missing" in b and "StageB" in b for b in auto_res["blocking_issues"])
+    cli_fail = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(FIG_AUDIT), str(auto_png)],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert cli_fail.returncode == 1 and "StageB" in cli_fail.stdout
 
 
 def test_experience_brief_strips_file_paths_and_skips_superseded_decisions(tmp_path: Path) -> None:

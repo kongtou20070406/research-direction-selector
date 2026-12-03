@@ -6,6 +6,7 @@ AI-slop phrasing, lab-diary tags, and internal workflow slogan leakage.
 """
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -31,7 +32,7 @@ DEAI_EN = re.compile(
 )
 DEAI_ZH = re.compile(
     r"学得[\u4e00-\u9fff]{2,}|为[\u4e00-\u9fff]{2,6}，[^。]{4,25}则|在[^。]{2,15}上迭代求解|"
-    r"保证[^。]{2,15}严格|记分[^。]{0,6}查询|对称排版|零点归零"
+    r"保证[^。]{2,15}严格|执行[\u4e00-\u9fff]{2,8}查询|对称排版|([\u4e00-\u9fff])点归\1"
 )
 CAPTION_PREFIXES = (
     "![",
@@ -71,10 +72,36 @@ SUBMISSION_JARGON_RE = re.compile(
 PROCESS_LEAK_RE = re.compile(
     r"(?:What\s*/\s*How|What\s+not\s+How|What-Claim|Anti-AI-Slop|AI-slop|AI\s+slop|"
     r"Claim-first|Claim-vs-Design|replaceable\s+instantiation|replaceable\s+means|"
-    r"replaceable\s+testbed|可替换实现|可替换手段|独立科学宣称|反自嗨|技巧汤|换血|"
-    r"\bT1[–-]T5\b|\bW1[–-]W7\b)",
+    r"replaceable\s+testbed|可替换实现|可替换手段|独立科学宣称|反自嗨|技巧汤|换血)",
     flags=re.IGNORECASE,
 )
+
+
+def _load_extra_process_patterns(base_dir: Path | None) -> list[re.Pattern]:
+    if base_dir is None:
+        return []
+    patterns: list[re.Pattern] = []
+    seen: set[Path] = set()
+    for root in (base_dir, base_dir / "latex", base_dir.parent, base_dir.parent.parent):
+        for cfg_name in ("paper_gate.json", "paper_gate_zh.json"):
+            cfg_path = root / cfg_name
+            if cfg_path in seen or not cfg_path.is_file():
+                continue
+            seen.add(cfg_path)
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            for key in ("process_leak_extra", "banned_jargon"):
+                for pat in cfg.get(key) or []:
+                    if isinstance(pat, str) and pat.strip():
+                        try:
+                            patterns.append(re.compile(pat, flags=re.IGNORECASE))
+                        except re.error:
+                            continue
+    return patterns
 
 
 def _p90(values: list[int]) -> int:
@@ -189,6 +216,7 @@ def _audit_text(
     join_wrapped: bool = False,
     latex_sources: list[str] | None = None,
     strict_deai: bool = False,
+    extra_process_patterns: list[re.Pattern] | None = None,
 ) -> dict:
     if max_commas is not None:
         zh_max_commas = max_commas
@@ -235,7 +263,11 @@ def _audit_text(
                 sorted(set(m.group(0) for m in SUBMISSION_JARGON_RE.finditer(sent))) if submission_mode else []
             )
             process_hits = (
-                sorted(set(m.group(0) for m in PROCESS_LEAK_RE.finditer(sent))) if submission_mode else []
+                sorted(set(
+                    [m.group(0) for m in PROCESS_LEAK_RE.finditer(sent)]
+                    + [m.group(0) for rx in (extra_process_patterns or []) for m in rx.finditer(sent)]
+                ))
+                if submission_mode else []
             )
             if han_count >= 6:
                 zh_soft_commas += comma_count > ZH_SOFT_COMMAS
@@ -320,13 +352,20 @@ def audit_file(path: Path, *args, fmt: str | None = None, **options) -> dict:
     use_latex = fmt == "tex" or (fmt is None and path.suffix == ".tex")
     source = path.read_text(encoding="utf-8-sig")
     raw = latex_to_text(source, for_checks=True) if use_latex else source
+    extra = options.pop("extra_process_patterns", None)
+    if extra is None and options.get("submission_mode"):
+        extra = _load_extra_process_patterns(path.resolve().parent)
     return _audit_text(
-        path, raw, *args, join_wrapped=use_latex, latex_sources=[source] if use_latex else None, **options
+        path, raw, *args, join_wrapped=use_latex, latex_sources=[source] if use_latex else None,
+        extra_process_patterns=extra, **options
     )
 
 
 def audit_sections(draft_dir: Path, fmt: str | None = None, **options) -> dict[str, dict]:
     fmt = draft_format(draft_dir, fmt)
+    extra = options.pop("extra_process_patterns", None)
+    if extra is None and options.get("submission_mode"):
+        extra = _load_extra_process_patterns(draft_dir.resolve())
     reports = {}
     for lang, directory in zip(("EN", "ZH"), section_dirs(draft_dir, fmt)):
         paths = sorted(directory.glob(f"*.{fmt}"))
@@ -337,7 +376,8 @@ def audit_sections(draft_dir: Path, fmt: str | None = None, **options) -> dict[s
         prose = [latex_to_text(s, for_checks=True) for s in sources] if use_latex else sources
         reports[lang] = _audit_text(
             directory, "\n\n".join(prose), join_wrapped=use_latex,
-            latex_sources=sources if use_latex else None, **options
+            latex_sources=sources if use_latex else None,
+            extra_process_patterns=extra, **options
         )
     return reports
 

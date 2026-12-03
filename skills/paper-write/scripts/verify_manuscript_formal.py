@@ -32,10 +32,58 @@ CONTRIB_PADDING_RE = re.compile(
     r"评测协议|对照协议|单元测试|硬件加速|核函数加速",
     flags=re.IGNORECASE,
 )
-BANNED_JARGON_RE = re.compile(
-    r"Evidence-Conditioned\s+Attractors?|证据条件吸引子|盲视线|驱动球|两模态几何",
-    flags=re.IGNORECASE,
-)
+BANNED_JARGON_RE: re.Pattern | None = None
+
+
+def _load_project_banned_jargon(base_dir: Path | None) -> list[re.Pattern]:
+    if base_dir is None:
+        return []
+    patterns: list[re.Pattern] = []
+    seen: set[Path] = set()
+    for root in (base_dir, base_dir / "latex", base_dir.parent, base_dir.parent.parent):
+        for cfg_name in ("paper_gate.json", "paper_gate_zh.json"):
+            cfg_path = root / cfg_name
+            if cfg_path in seen or not cfg_path.is_file():
+                continue
+            seen.add(cfg_path)
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            for pat in cfg.get("banned_jargon") or []:
+                if isinstance(pat, str) and pat.strip():
+                    try:
+                        patterns.append(re.compile(pat, flags=re.IGNORECASE))
+                    except re.error:
+                        continue
+    return patterns
+
+
+def normalize_bindings(raw: object) -> tuple[list[dict], list[tuple[str, dict]]]:
+    """Normalize both row-list bindings and --results-to-tex table-dict bindings."""
+    row_bindings: list[dict] = []
+    table_bindings: list[tuple[str, dict]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                row_bindings.append(item)
+        return row_bindings, table_bindings
+    if isinstance(raw, dict):
+        if isinstance(raw.get("bindings"), list):
+            for item in raw["bindings"]:
+                if isinstance(item, dict):
+                    row_bindings.append(item)
+        for key, val in raw.items():
+            if key == "bindings" or not isinstance(val, dict):
+                continue
+            if isinstance(val.get("rows"), dict):
+                table_bindings.append((str(key), val))
+            elif "file" in val and "display" in val:
+                row_bindings.append(val)
+        return row_bindings, table_bindings
+    raise TypeError(f"Bindings JSON must be a list or dict, got {type(raw).__name__}")
 
 STANDARD_METHOD_FIRST_SECTIONS = (
     "00_abstract.md",
@@ -266,14 +314,20 @@ def check_ledger_bindings(
     if not bindings_path.is_file():
         return [f"Missing ledger bindings file: {bindings_path}"], {"bindings": 0}
 
-    bindings = json.loads(bindings_path.read_text(encoding="utf-8-sig"))
-    if not isinstance(bindings, list):
-        return [f"Bindings JSON must be a list of binding dicts: {bindings_path}"], {"bindings": 0}
+    raw_bindings = json.loads(bindings_path.read_text(encoding="utf-8-sig"))
+    try:
+        row_bindings, table_bindings = normalize_bindings(raw_bindings)
+    except TypeError:
+        return [f"Bindings JSON must be a list or dict of bindings: {bindings_path}"], {"bindings": 0}
 
     fmt = draft_format(draft_dir, fmt)
     errors: list[str] = []
     ledger_cache: dict[Path, object] = {}
-    for idx, item in enumerate(bindings, start=1):
+    valid_tex_parents = (("latex", "sections_en"), ("latex", "sections_zh"), ("sections_en",), ("sections_zh",))
+    for idx, item in enumerate(row_bindings, start=1):
+        if not all(k in item for k in ("file", "display", "ledger", "key")):
+            errors.append(f"Binding #{idx}: missing required keys (file, display, ledger, key)")
+            continue
         rel_file = item["file"]
         display = str(item["display"])
         ledger_ref = Path(item["ledger"])
@@ -282,9 +336,8 @@ def check_ledger_bindings(
         digits = int(item.get("round", 3))
         scale = float(item.get("scale", 1.0))
 
-        target_rel = binding_section_path(rel_file, fmt)
-        if fmt == "tex" and (target_rel.parts[:-1] not in (("latex", "sections_en"), ("latex", "sections_zh"))
-                             or target_rel.suffix != ".tex"):
+        target_rel = binding_section_path(rel_file, fmt, draft_dir)
+        if fmt == "tex" and (target_rel.parts[:-1] not in valid_tex_parents or target_rel.suffix != ".tex"):
             errors.append(f"Binding #{idx}: expected a LaTeX section target, got {rel_file}")
             continue
         target_file = draft_dir / target_rel
@@ -316,7 +369,32 @@ def check_ledger_bindings(
         if display not in doc_text:
             errors.append(f"Binding #{idx}: formatted value '{display}' not found in {rel_file}")
 
-    return errors, {"bindings": len(bindings)}
+    table_cells = 0
+    for stem, tbl in table_bindings:
+        rows = tbl.get("rows")
+        if not isinstance(rows, dict) or not rows:
+            errors.append(f"Table binding '{stem}': empty or invalid 'rows'")
+            continue
+        for row in rows.values():
+            if isinstance(row, dict):
+                table_cells += len(row)
+        expected_sha = str(tbl.get("sha256") or "").strip()
+        src_name = str(tbl.get("source") or "").strip()
+        if expected_sha and src_name:
+            src_cands = [bindings_path.parent / src_name, draft_dir / src_name, draft_dir.parent / src_name]
+            if tbl.get("source_path"):
+                src_cands.insert(0, Path(str(tbl["source_path"])))
+            for cand in src_cands:
+                if cand.is_file():
+                    actual_sha = hashlib.sha256(cand.read_bytes()).hexdigest()
+                    if actual_sha != expected_sha:
+                        errors.append(
+                            f"Table binding '{stem}' ({src_name}): sha256 mismatch "
+                            f"(recorded={expected_sha[:12]} != actual={actual_sha[:12]})"
+                        )
+                    break
+
+    return errors, {"bindings": len(row_bindings) + table_cells}
 
 
 # Result-like numbers: decimals or percentages, optionally signed. Version strings such as GPT-4.1 or
@@ -335,10 +413,23 @@ def check_headline_binding_coverage(
     """
     fmt = draft_format(draft_dir, fmt)
     bound: dict[str, set[str]] = {}
+    global_bound: set[str] = set()
     if bindings_path is not None and bindings_path.is_file():
-        for item in json.loads(bindings_path.read_text(encoding="utf-8-sig")):
-            rel = binding_section_path(item["file"], fmt).as_posix()
-            bound.setdefault(rel, set()).add(str(item["display"]).lstrip("+-−"))
+        loaded = json.loads(bindings_path.read_text(encoding="utf-8-sig"))
+        try:
+            row_bindings, table_bindings = normalize_bindings(loaded)
+        except TypeError:
+            row_bindings, table_bindings = [], []
+        for item in row_bindings:
+            if "file" in item and "display" in item:
+                rel = binding_section_path(item["file"], fmt, draft_dir).as_posix()
+                bound.setdefault(rel, set()).add(str(item["display"]).lstrip("+-−"))
+        for _, tbl in table_bindings:
+            for row in (tbl.get("rows") or {}).values():
+                if isinstance(row, dict):
+                    for cell in row.values():
+                        for m in _HEADLINE_NUM_RE.finditer(str(cell)):
+                            global_bound.add(m.group(0).lstrip("+-−"))
     errors: list[str] = []
     checked = 0
     number_re = _LATEX_HEADLINE_NUM_RE if fmt == "tex" else _HEADLINE_NUM_RE
@@ -350,7 +441,7 @@ def check_headline_binding_coverage(
             for m in number_re.finditer(text):
                 checked += 1
                 token = m.group(0).lstrip("+-−")
-                if token not in bound.get(rel, set()):
+                if token not in bound.get(rel, set()) and token not in global_bound:
                     errors.append(f"Unbound headline number '{m.group(0)}' in {rel}: add a ledger binding")
     return errors, {"headline_numbers": checked}
 
@@ -394,18 +485,19 @@ def check_body_binding_coverage(
     known = _extract_table_numbers(draft_dir, fmt)
     if bindings_path is not None and bindings_path.is_file():
         loaded = json.loads(bindings_path.read_text(encoding="utf-8-sig"))
-        if isinstance(loaded, list):
-            for item in loaded:
-                if isinstance(item, dict) and "display" in item:
-                    known.add(str(item["display"]).lstrip("+-−"))
-        elif isinstance(loaded, dict):
-            for tbl in loaded.values():
-                if isinstance(tbl, dict):
-                    for row in (tbl.get("rows") or {}).values():
-                        if isinstance(row, dict):
-                            for cell in row.values():
-                                for m in _HEADLINE_NUM_RE.finditer(str(cell)):
-                                    known.add(m.group(0).lstrip("+-−"))
+        try:
+            row_bindings, table_bindings = normalize_bindings(loaded)
+        except TypeError:
+            row_bindings, table_bindings = [], []
+        for item in row_bindings:
+            if "display" in item:
+                known.add(str(item["display"]).lstrip("+-−"))
+        for _, tbl in table_bindings:
+            for row in (tbl.get("rows") or {}).values():
+                if isinstance(row, dict):
+                    for cell in row.values():
+                        for m in _HEADLINE_NUM_RE.finditer(str(cell)):
+                            known.add(m.group(0).lstrip("+-−"))
 
     errors: list[str] = []
     checked = 0
@@ -489,7 +581,9 @@ def check_section_order_and_headings(
     return errors, {"checked_order": 1}
 
 
-def check_contributions_and_banned_jargon(sec_dir: Path, fmt: str = "md") -> tuple[list[str], dict]:
+def check_contributions_and_banned_jargon(
+    sec_dir: Path, fmt: str = "md", extra_patterns: list[re.Pattern] | None = None
+) -> tuple[list[str], dict]:
     errors: list[str] = []
     if not sec_dir.is_dir():
         return [f"Missing sections directory: {sec_dir}"], {"contrib_bullets": 0}
@@ -507,12 +601,20 @@ def check_contributions_and_banned_jargon(sec_dir: Path, fmt: str = "md") -> tup
                         f"[{sec_dir.name}/{intro.name}:{ln_no}] Contribution bullet contains engineering/protocol padding: '{m.group(0)}'"
                     )
 
-    for f in sorted(sec_dir.glob(f"*.{fmt}")):
-        lines = _strip_code_blocks(read_section(f, for_checks=True))
-        for ln_no, ln in enumerate(lines, start=1):
-            m = BANNED_JARGON_RE.search(ln)
-            if m:
-                errors.append(f"[{sec_dir.name}/{f.name}:{ln_no}] Banned coined jargon: '{m.group(0)}'")
+    jargon_patterns: list[re.Pattern] = []
+    if BANNED_JARGON_RE is not None:
+        jargon_patterns.append(BANNED_JARGON_RE)
+    jargon_patterns.extend(
+        extra_patterns if extra_patterns is not None else _load_project_banned_jargon(sec_dir.parent)
+    )
+    if jargon_patterns:
+        for f in sorted(sec_dir.glob(f"*.{fmt}")):
+            lines = _strip_code_blocks(read_section(f, for_checks=True))
+            for ln_no, ln in enumerate(lines, start=1):
+                for rx in jargon_patterns:
+                    m = rx.search(ln)
+                    if m:
+                        errors.append(f"[{sec_dir.name}/{f.name}:{ln_no}] Banned coined jargon: '{m.group(0)}'")
     return errors, {"contrib_bullets": contrib_bullets}
 
 
@@ -901,8 +1003,12 @@ def render_results_latex(
     out_tex.write_text("\n".join(lines), encoding="utf-8")
 
     if bindings_out is not None:
-        existing = json.loads(bindings_out.read_text(encoding="utf-8")) if bindings_out.is_file() else {}
-        if not isinstance(existing, dict):
+        existing_raw = json.loads(bindings_out.read_text(encoding="utf-8-sig")) if bindings_out.is_file() else {}
+        if isinstance(existing_raw, list):
+            existing: dict = {"bindings": existing_raw}
+        elif isinstance(existing_raw, dict):
+            existing = existing_raw
+        else:
             existing = {}
         existing[out_tex.stem] = {"source": results_path.name, "sha256": sha, "rows": bound_rows}
         bindings_out.parent.mkdir(parents=True, exist_ok=True)

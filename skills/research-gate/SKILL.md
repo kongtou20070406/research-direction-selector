@@ -25,9 +25,9 @@ Clarify the hypothesis, bottleneck ceiling, and falsification threshold before s
 
 ## Deterministic Gates (Run at Execution Points)
 
-- **Data, OOF, stall & Stage-2 table gate**: `scripts/data_shortcut_probe.py` — checks closed-loop action shortcuts (`--train`/`--eval`), Stage-2 in-sample cache leaks (`--check-oof-gap`), low-gain tuning stalls (`--check-stall-history`), and Stage-2 main-table alignment (`--check-table-plan <card_or_md>`, also enforced by `colab_hub.py submit --stage stage2 --table-plan ...`; `explore`/`stage1` exempt).
+- **Data, OOF, stall & Stage-2 table gate**: `scripts/data_shortcut_probe.py` — checks closed-loop action shortcuts (`--train`/`--eval`), Stage-2 in-sample leaks (`--check-oof-gap`), tuning stalls (`--check-stall-history`), and Stage-2 main-table alignment (`--check-table-plan <file>`).
 - **PyTorch & parity gate**: `scripts/torch_guard.py` — synthetic 1-step forward+backward smoke, `reference/` vs `engine/` parity (`min_signal=1e-3`), CUDA Graph safety.
-- **GPU hub & project patches**: `scripts/colab_hub.py` + `scripts/colab_runner.sh` — unified local + Colab queueing (`G4`, `--high-mem`, `--extra-pack`, `--setup-cmd`, `--after`, `--then-eval`, `warm`, `estimate`). Put genuine single-project workflow gaps in `<project>/.agents/patches/` with a `# @rds-patch project=... id=... date=... reason=... promote_if=...` header per [Workflow modification rules](references/workflow-evolution-rules.md).
+- **GPU hub & project patches**: `scripts/colab_hub.py` + `scripts/colab_runner.sh` — unified local + Colab queueing (`--stage explore|stage1|stage2 [--table-plan <file>]`, `G4`, `--high-mem`, `--extra-pack`, `--setup-cmd`, `--after`, `--then-eval`, `warm`, `estimate`; `stage2` or `--table-plan` enforces table alignment). Put single-project workflow gaps in `<project>/.agents/patches/` with a `# @rds-patch` header per [Workflow modification rules](references/workflow-evolution-rules.md).
 - **Worker acceptance & sessions**: `scripts/accept_worker_deliverable.py` (scope, protected SHAs, AST quality, parallel wrapper check) + `scripts/sessions.py` (parallel write-scope claims).
 
 ## Read on demand

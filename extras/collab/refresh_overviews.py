@@ -40,6 +40,7 @@ import rds_profile  # noqa: E402
 OVERVIEW = "00-总览（先看这页）.md"
 MODEL = "editorial-worker"
 FORBID = re.compile(r"不(?:提|写)\s*([^（(，,；;]+?)(?:\s*(?:或|与|和)\s*([^（(，,；;]+?))?(?:实验|内容)?(?:[（(，,；;]|$)")
+_WIN_KW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
 
 
 def contract(name: str, info: dict, library: Path, model: str = MODEL) -> str:
@@ -111,7 +112,7 @@ def codex_runner(prompt: str, cwd: Path, report: Path, timeout: int, model: str 
            "-s", "workspace-write", "-C", str(cwd), "--skip-git-repo-check", "-o", str(report), "-"]
     try:
         p = subprocess.run(cmd, input=prompt, text=True, encoding="utf-8", errors="replace", capture_output=True,
-                           timeout=timeout)
+                           timeout=timeout, **_WIN_KW)
     except subprocess.TimeoutExpired:
         return 124
     except OSError as exc:
@@ -163,6 +164,8 @@ def refresh(vault: Path, only: str | None = None, dry_run: bool = False, runner=
 
 
 def notify(title: str, body: str) -> None:
+    if os.name != "nt" or os.environ.get("RDS_TOAST_NOTIFY", "").strip() != "1":
+        return
     esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
     ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
           "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;"
@@ -170,7 +173,8 @@ def notify(title: str, body: str) -> None:
           "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
           "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($x))")
     try:
-        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=30)
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       capture_output=True, timeout=30, **_WIN_KW)
     except (OSError, subprocess.TimeoutExpired):
         pass
 

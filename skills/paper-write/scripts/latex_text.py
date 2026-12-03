@@ -41,18 +41,38 @@ def draft_format(draft_dir: Path, fmt: str | None = None) -> str:
         if fmt not in ("md", "tex"):
             raise ValueError(f"Unknown draft format: {fmt!r}")
         return fmt
-    return "tex" if (draft_dir / "latex" / "sections_en").is_dir() else "md"
+    if (draft_dir / "latex" / "sections_en").is_dir() or (draft_dir / "latex" / "sections_zh").is_dir():
+        return "tex"
+    for sub in ("sections_en", "sections_zh"):
+        sec_dir = draft_dir / sub
+        if sec_dir.is_dir() and any(sec_dir.glob("*.tex")):
+            return "tex"
+    return "md"
 
 
 def section_dirs(draft_dir: Path, fmt: str) -> tuple[Path, Path]:
-    root = draft_dir / "latex" if fmt == "tex" else draft_dir
+    if fmt == "tex":
+        if (draft_dir / "latex" / "sections_en").is_dir() or (draft_dir / "latex" / "sections_zh").is_dir():
+            root = draft_dir / "latex"
+        elif (draft_dir / "sections_en").is_dir() or (draft_dir / "sections_zh").is_dir():
+            root = draft_dir
+        else:
+            root = draft_dir / "latex"
+    else:
+        root = draft_dir
     return root / "sections_en", root / "sections_zh"
 
 
-def binding_section_path(file: str, fmt: str) -> Path:
+def binding_section_path(file: str, fmt: str, draft_dir: Path | None = None) -> Path:
     """Resolve a legacy section binding to its current LaTeX source."""
     path = Path(file.replace("\\", "/"))
     if fmt == "tex" and len(path.parts) == 2 and path.parts[0] in ("sections_en", "sections_zh"):
+        if (
+            draft_dir is not None
+            and not (draft_dir / "latex" / path.parts[0]).is_dir()
+            and (draft_dir / path.parts[0]).is_dir()
+        ):
+            return path.with_suffix(".tex")
         path = Path("latex") / path.with_suffix(".tex")
     return path
 

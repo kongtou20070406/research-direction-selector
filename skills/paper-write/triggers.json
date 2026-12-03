@@ -16,5 +16,5 @@
     "references/top-venue-writing-rules.md",
     "references/exemplars/index.md"
   ],
-  "then": "写作先查 exemplars/index.md 与 top-venue-writing-rules.md，立住动机、机制与硬证据（既不过度包装也不过度防御）；整批完稿后跑一次 paper_gate.py <目录> --milestone --fix；压测走 review_panel.py（默认 fair+hostile，带 --prior-panel 得分棘轮与摘要/结论保护）。"
+  "then": "先看 top-venue-writing-rules.md（至多取 exemplars/index.md 1 张卡），立住动机、机制与硬证据（既不过度包装也不过度防御）；整批完稿跑 paper_gate.py <目录> --milestone --fix（封板加 --no-sorry）；压测走 review_panel.py（自动棘轮与摘要/结论保护）。"
 }

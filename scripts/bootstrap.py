@@ -223,7 +223,7 @@ def run_setup(
     if chosen_preset == "full":
         print("optional hooks (add to your agent settings if desired):")
         print(f"  UserPromptSubmit -> python {(repo / 'scripts/skill_router.py').as_posix()} claude")
-        print(f"  PreInvocation    -> python {(repo / 'scripts/experience_brief.py').as_posix()} --cwd <project>")
+        print(f"  PreInvocation    -> python {(repo / 'scripts/skill_router.py').as_posix()} agy")
 
     vault_hint = f" --vault {chosen_vault.as_posix()}" if chosen_vault else ""
     print(f"next: python scripts/bootstrap.py --init-project path/to/your-project --mode probe{vault_hint}")
@@ -291,7 +291,7 @@ def init_project(
     brief_path = proj / ".agents" / "brief.json"
     if not brief_path.is_file() or not brief_path.read_text(encoding="utf-8").strip():
         brief_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg = {"mode": mode, "notebook": "NOTEBOOK.md", "knowledge": k_paths, "checklist": checklists[mode]}
+        cfg = {"project": name, "mode": mode, "notebook": "NOTEBOOK.md", "knowledge": k_paths, "checklist": checklists[mode]}
         if memory_dir is not None:
             cfg["memory_dir"] = memory_dir.resolve().as_posix()
         brief_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

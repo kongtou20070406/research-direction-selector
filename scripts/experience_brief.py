@@ -46,7 +46,8 @@ _CROSS_PROJECT_INTENT_RE = re.compile(r"跨项目|他山之石|别的项目|其�
 _PLAN_NOTE_RE = re.compile(r"[；;][^；;]*(?:拟吸纳|待验证|计划).*$")
 SECTION_AGE_RE = re.compile(r"\|\s*(?:just now|\d+[mh] ago)\s*\|")
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
-_STATE_SECTION_KEYS = ("checklist", "status", "sessions", "notebook")
+_PATCHES_LABEL = "Project Patches (.agents/patches/)"
+_STATE_SECTION_KEYS = ("checklist", "status", "sessions", "notebook", "patches")
 
 
 @cache
@@ -297,6 +298,23 @@ def _notebook_rows(cfg: dict, root: Path) -> list[str]:
     return out
 
 
+def _patch_rows(root: Path) -> list[str]:
+    patch_dir = root / ".agents" / "patches"
+    if not patch_dir.is_dir():
+        return []
+    try:
+        names = sorted(
+            p.name for p in patch_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.name.lower() != "readme.md"
+        )
+    except OSError:
+        return []
+    if not names:
+        return []
+    shown = ", ".join(names[:8]) + (f" (+{len(names) - 8})" if len(names) > 8 else "")
+    return [f"- {shown}"]
+
+
 def _fit(
     checklist: str,
     status: str,
@@ -305,6 +323,7 @@ def _fit(
     feedback: list[str],
     sessions: list[str] | tuple[str, ...] = (),
     notebook: list[str] | tuple[str, ...] = (),
+    patches: list[str] | tuple[str, ...] = (),
 ) -> str:
     max_chars = rds_profile.profile_int("max_chars", MAX_CHARS)
     title = rds_profile.profile_str("title", TITLE)
@@ -321,6 +340,7 @@ def _fit(
     conflict_lines = [ln for ln in sessions if "⚠ CONFLICT:" in ln]
     normal_sessions = [ln for ln in sessions if "⚠ CONFLICT:" not in ln]
     notebook_lines = list(notebook)
+    patch_lines = list(patches)
 
     def render() -> str:
         sections = [title, checklist]
@@ -329,6 +349,7 @@ def _fit(
             ("STATUS 自动区", status.splitlines()),
             ("活跃并行会话（勿撞文件/GPU/Git）", session_lines),
             (notebook_label, notebook_lines),
+            (_PATCHES_LABEL, patch_lines),
             ("知识库（已有原语优先复用，与本轮相关的禁区不要重复）", knowledge),
             (decisions_label, decisions),
             ("过往反馈", feedback),
@@ -338,7 +359,7 @@ def _fit(
         return "\n\n".join(filter(None, [*sections, reminder]))
 
     result = render()
-    for lines in (feedback, decisions, knowledge, notebook_lines, normal_sessions):
+    for lines in (feedback, decisions, knowledge, patch_lines, notebook_lines, normal_sessions):
         while len(result) > max_chars and lines:
             lines.pop()
             result = render()
@@ -427,6 +448,7 @@ def build(prompt: str, cwd: str | Path | None) -> str:
         _feedback_rows(root / memory_dir, query) if memory_dir else [],
         _session_rows(root),
         _notebook_rows(cfg, root),
+        _patch_rows(root),
     )
 
 
@@ -449,6 +471,7 @@ def parse_sections(brief_text: str) -> dict[str, object]:
         "status": "STATUS 自动区",
         "sessions": "活跃并行会话（勿撞文件/GPU/Git）",
         "notebook": notebook_label,
+        "patches": _PATCHES_LABEL,
         "decisions": decisions_label,
         "feedback": "过往反馈",
     }
@@ -490,6 +513,8 @@ def parse_sections(brief_text: str) -> dict[str, object]:
         elif first == notebook_label or first.startswith(("Project Notebook", "AI 记事本")):
             labels["notebook"] = first
             sections["notebook"] = lines[1:]
+        elif first == _PATCHES_LABEL:
+            sections["patches"] = lines[1:]
         elif first.startswith("知识库（"):
             kb.extend(ln for ln in lines[1:] if _KB_LINE_RE.match(ln))
         elif first in (decisions_label, "研究者的决定", "相关历史决定"):

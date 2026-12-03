@@ -67,11 +67,11 @@ def test_bad_plan_breaks_each_rule(tmp_path):
         claims=[{"id": "C1", "statement": "x", "status": "executed", "evidence": ["train.py"]},
                 {"id": "C2", "statement": "y", "status": "refuted", "evidence": []}],
         failed_approaches=[{"id": "F1", "what": "z", "why": ""}],
-        running_jobs=[{"name": "ohaze-seeds", "where": "4090"}],
+        running_jobs=[{"name": "bench-seeds", "where": "4090"}],
     )
     text = "\n".join(ho.check_plan(json.loads(plan_path.read_text()), plan_path))
     for needle in ("partial_reason", "relative POSIX path", "C1: 'executed' needs evidence",
-                   "C2: refuted claims keep", "F1: say why", "ohaze-seeds: needs"):
+                   "C2: refuted claims keep", "F1: say why", "bench-seeds: needs"):
         assert needle in text, needle
 
 

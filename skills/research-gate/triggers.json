@@ -131,5 +131,5 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "reference/ 原生实现与 engine/ 算子性能优化由主模型写（过前反向数值等价与独立审查）；基线/消融/脚本/单测与 scratch/ 对拍副本走 scripts/dispatch_gpt.py（多轮 --session-begin/--session-accept 配 codexhost delegate）；GPU 走 colab_hub.py（--then-eval），项目缺口打 @rds-patch 放 .agents/patches/；开训前跑 data_shortcut_probe.py；改工作流读 references/workflow-evolution-rules.md。"
+  "then": "reference/ 原生实现与 engine/ 算子性能优化由主模型写（过前反向数值等价与独立审查）；基线/消融/脚本/单测与 scratch/ 对拍副本走 scripts/dispatch_gpt.py（多轮 --session-begin/--session-accept 配 codexhost delegate）；GPU 走 colab_hub.py（--stage explore|stage1|stage2 [--table-plan <file>]、--then-eval），项目缺口打 @rds-patch 放 .agents/patches/；开训前跑 data_shortcut_probe.py；改工作流读 references/workflow-evolution-rules.md。"
 }

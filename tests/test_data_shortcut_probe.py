@@ -90,3 +90,103 @@ def test_stage2_table_plan_gate_blocks_incomplete_and_exempts_explore(tmp_path):
     assert probe.check_stage2_table_plan(complete, stage="stage2")["ok"] is True
     assert probe.main(["--check-table-plan", str(complete)]) == 0
     assert probe.check_stage2_table_plan(None, stage="stage2", repo_root=tmp_path)["ok"] is True
+
+
+def test_torch_guard_check_data_shortcuts_and_stdlib_lazy_import(tmp_path):
+    import importlib.util
+    import subprocess
+    import sys
+
+    guard_path = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/torch_guard.py"
+    gspec = importlib.util.spec_from_file_location("torch_guard", guard_path)
+    guard = importlib.util.module_from_spec(gspec)
+    gspec.loader.exec_module(guard)
+
+    rng = np.random.default_rng(11)
+    n, t, d = 160, 10, 2
+    s_tr = np.zeros((n, t + 1, d))
+    a_tr = np.zeros((n, t, d))
+    s_tr[:, 0] = rng.normal(size=(n, d))
+    for k in range(t):
+        a_tr[:, k] = 0.85 * (s_tr[:, k] - s_tr[:, 0]) + rng.normal(scale=0.2, size=(n, d))
+        s_tr[:, k + 1] = s_tr[:, k] + 0.15 * a_tr[:, k] + rng.normal(scale=0.3, size=(n, d))
+    s_ev = np.zeros((n, t + 1, d))
+    a_ev = rng.normal(scale=0.5, size=(n, t, d))
+    for k in range(t):
+        s_ev[:, k + 1] = s_ev[:, k] + 0.15 * a_ev[:, k] + rng.normal(scale=0.3, size=(n, d))
+    tr_p, ev_p = tmp_path / "tr.npz", tmp_path / "ev.npz"
+    np.savez(tr_p, states=s_tr, actions=a_tr)
+    np.savez(ev_p, states=s_ev, actions=a_ev)
+
+    rep = guard.check_data_shortcuts(tr_p, ev_p)
+    assert rep["ok"] is False and rep["state_key"] == "states" and rep["action_key"] == "actions"
+    ok_rep = guard.check_data_shortcuts(ev_p, ev_p)
+    assert ok_rep["ok"] is True
+
+    # Pure-stdlib import (with numpy blocked) still runs table-plan, OOF-gap, and stall checks
+    code = (
+        "import importlib.util, sys; from pathlib import Path; "
+        "sys.modules['numpy'] = None; "
+        f"spec = importlib.util.spec_from_file_location('dsp_stdlib', Path({str(SCRIPT)!r})); "
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+        "assert mod.check_stage2_oof_leak(28.2, 28.0)['ok'] is True; "
+        "assert mod.check_tuning_stall([0.8, 0.79, 0.8, 0.79, 0.8])['ok'] is False; "
+        "assert mod.check_stage2_table_plan(None, stage='explore')['ok'] is True"
+    )
+    proc = subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_table_plan_drops_notebook_fallback_fixes_regexes_and_cli_runs_all_modes(tmp_path, capsys):
+    # NOTEBOOK.md alone must NOT silently satisfy Stage-2 table-plan auto-discovery
+    nb_only = tmp_path / "nb_only"
+    nb_only.mkdir()
+    (nb_only / "NOTEBOOK.md").write_text("# Note\n主表 基线 ↑ FP32\n", encoding="utf-8")
+    miss = probe.check_stage2_table_plan(None, stage="stage2", repo_root=nb_only)
+    assert miss["ok"] is False and miss["missing"] == ["table_plan_file"]
+
+    # Valid LaTeX/plural/E[T]/100ms/GFLOPs card must pass all 4 checks
+    latex_card = tmp_path / "card_latex.md"
+    latex_card.write_text(
+        "\\begin{table}\n"
+        "Claims verified against matched baselines, controls, and ablations.\n"
+        "Primary metric: RMSE (lower better), budget E[T] at 100ms and 12 GFLOPs.\n",
+        encoding="utf-8",
+    )
+    rep_ok = probe.check_stage2_table_plan(latex_card, stage="stage2")
+    assert rep_ok["ok"] is True and rep_ok["missing"] == []
+
+    # Combined CLI modes execute ALL requested checks instead of early-returning on the first passing flag
+    rc = probe.main([
+        "--check-table-plan", str(latex_card),
+        "--check-oof-gap", "--train-score", "0.99", "--val-score", "0.50",
+    ])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert '"stage2_table_plan"' in out and '"stage2_oof_leak"' in out
+
+    # Missing-args error mentions --check-table-plan
+    import pytest
+    with pytest.raises(SystemExit):
+        probe.main([])
+    assert "--check-table-plan" in capsys.readouterr().err
+
+
+def test_scale_aware_oof_leak_and_running_best_stall():
+    # Tiny-loss MSE 40x memorization leak MUST fail; matched tiny MSE MUST pass
+    assert probe.check_stage2_oof_leak(0.001, 0.04, higher_is_better=False)["ok"] is False
+    assert probe.check_stage2_oof_leak(0.04, 0.042, higher_is_better=False)["ok"] is True
+
+    # Large-scale PSNR 0.2 dB gap MUST pass; severe PSNR memorization MUST fail
+    assert probe.check_stage2_oof_leak(28.2, 28.0, higher_is_better=True)["ok"] is True
+    assert probe.check_stage2_oof_leak(36.0, 28.0, higher_is_better=True)["ok"] is False
+
+    # Alternating oscillation must NOT bypass check_tuning_stall
+    osc = probe.check_tuning_stall([0.80, 0.79, 0.80, 0.79, 0.80], min_delta=0.005, window=2)
+    assert osc["ok"] is False
+    osc_low = probe.check_tuning_stall(
+        [0.20, 0.22, 0.20, 0.22, 0.20], min_delta=0.005, window=2, higher_is_better=False
+    )
+    assert osc_low["ok"] is False
+    # Genuine improvement over running best passes
+    assert probe.check_tuning_stall([0.80, 0.79, 0.82], min_delta=0.005, window=2)["ok"] is True

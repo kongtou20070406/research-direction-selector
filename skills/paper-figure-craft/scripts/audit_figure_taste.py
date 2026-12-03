@@ -20,6 +20,7 @@ calibrated against published Nature / ICLR / Mila / arXiv figures:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -42,6 +43,130 @@ _RAW_ASCII_PATTERNS = [
 ]
 
 _TAILWIND_SAAS_TOKENS = ("#f8fafc", "#0f766e", "#ccfbf1", "#1d4ed8", "#c2410c", "#ffedd5")
+_SIBLING_SOURCE_EXTS = (".py", ".tex", ".svg", ".html", ".htm")
+_INLINE_TOPOLOGY_RES = (
+    re.compile(r"^\s*#\s*@topology\s*:\s*([^\r\n]+)", re.I | re.M),
+    re.compile(r"^\s*%\s*@topology\s*:\s*([^\r\n]+)", re.I | re.M),
+    re.compile(r"<!--\s*@topology\s*:\s*([\s\S]*?)-->", re.I),
+)
+_TIKZ_NODE_RE = re.compile(
+    r"\bnode(?:\s*(?:\[[^\]]*\]|\bat\s*\([^()]*(?:\([^()]*\)[^()]*)*\)|\([^()]*\)))*\s*\{"
+)
+_LOW_CONTRAST_GRAY_NAMES = {
+    "lightgray", "lightgrey", "silver", "gray", "grey", "gainsboro",
+    "darkgray", "darkgrey", "whitesmoke", "tab:gray", "tab:grey",
+}
+_PY_TEXT_CALLS = {
+    "text", "figtext", "title", "set_title", "suptitle",
+    "annotate", "add_direct_label", "set_xlabel", "set_ylabel", "xlabel", "ylabel",
+}
+_HEATMAP_ARG_HINTS = (
+    "heat", "matrix", "mat", "corr", "conf", "spec", "spectro", "attn",
+    "attention", "grid", "cov", "sim", "hist", "density", "kernel", "weight",
+)
+_IMAGE_ARG_HINTS = (
+    "img", "image", "crop", "frame", "photo", "rgb", "patch", "render", "visual", "gt", "pred", "recon",
+)
+_GRAY_CMAPS = {"gray", "grey", "gist_gray", "binary", "gray_r", "gist_yarg"}
+
+
+def _discover_sibling_source(img_path: Path) -> Path | None:
+    for ext in _SIBLING_SOURCE_EXTS:
+        cand = img_path.with_suffix(ext)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _extract_inline_topology(src_path: Path | None) -> list[str] | None:
+    if src_path is None or not src_path.is_file():
+        return None
+    text = src_path.read_text(encoding="utf-8", errors="replace")
+    for rx in _INLINE_TOPOLOGY_RES:
+        m = rx.search(text)
+        if m:
+            stages = [s.strip() for s in m.group(1).split(",") if s.strip()]
+            if stages:
+                return stages
+    return None
+
+
+def _call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return ""
+
+
+def _eval_py_val(node: ast.AST | None, consts: dict[str, Any]) -> Any:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in consts:
+        return consts[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        inner = _eval_py_val(node.operand, consts)
+        if isinstance(inner, (int, float)) and not isinstance(inner, bool):
+            return -inner if isinstance(node.op, ast.USub) else inner
+    if isinstance(node, (ast.Tuple, ast.List)):
+        vals = [_eval_py_val(el, consts) for el in node.elts]
+        if all(v is not None for v in vals):
+            return tuple(vals) if isinstance(node, ast.Tuple) else vals
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            else:
+                parts.append("0.0")
+        return "".join(parts)
+    return None
+
+
+def _build_py_const_map(tree: ast.AST) -> dict[str, Any]:
+    consts: dict[str, Any] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            val = _eval_py_val(node.value, consts)
+            if val is not None:
+                consts[node.targets[0].id] = val
+    return consts
+
+
+def _is_low_contrast_gray(val: Any) -> bool:
+    """Return True for light/mid neutral gray text (chroma < 25 and luminance > 0.55) without flagging vivid accents."""
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            return False
+        if s in _LOW_CONTRAST_GRAY_NAMES:
+            return True
+        if s.startswith("#"):
+            hx = s[1:]
+            if len(hx) in (3, 4) and all(c in "0123456789abcdef" for c in hx):
+                r, g, b = (int(hx[i] * 2, 16) for i in range(3))
+            elif len(hx) in (6, 8) and all(c in "0123456789abcdef" for c in hx):
+                r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+            else:
+                return False
+            chroma = max(r, g, b) - min(r, g, b)
+            lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+            return chroma < 25 and lum > 0.55
+        try:
+            f = float(s)
+        except ValueError:
+            return False
+        return 0.55 < f <= 1.0
+    if isinstance(val, (tuple, list)) and len(val) in (3, 4) and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val[:3]):
+        rgb = [float(x) for x in val[:3]]
+        if max(rgb) <= 1.0:
+            rgb = [c * 255.0 for c in rgb]
+        chroma = max(rgb) - min(rgb)
+        lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
+        return chroma < 25.0 and lum > 0.55
+    return False
 
 
 def _parse_float_attr(val: str | None, default: float = 0.0) -> float:
@@ -147,7 +272,10 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
                     elif tag == "text":
                         txt = "".join(el.itertext()).strip()
                         if txt:
-                            fs_raw = el.attrib.get("font-size", "10")
+                            fs_raw = el.attrib.get("font-size", "")
+                            if not fs_raw:
+                                st_m = re.search(r"font-size\s*:\s*([0-9.]+)", el.attrib.get("style", ""), re.I)
+                                fs_raw = st_m.group(1) if st_m else "10"
                             m_fs = re.search(r"[\d.]+", fs_raw)
                             fs = float(m_fs.group(0)) if m_fs else 10.0
                             lx = _parse_float_attr(el.attrib.get("x"), 0.0) + tx
@@ -184,14 +312,15 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
         stats["gradients"] += len(re.findall(r"\\shade\b|\bshading=", no_cmt))
         stats["boxes"] += len(re.findall(r"\brectangle\b|\bdraw[^;\n]*\bnode\[[^\]]*(?:draw|rectangle)", no_cmt))
 
-        # Parse node labels with balanced braces after `node ... {`
+        # Parse node labels with balanced braces after `node ... {` (supports `[opts]`, `(name)`, `at (x,y)` in any order)
         i = 0
         n_len = len(no_cmt)
         while i < n_len:
-            m = re.search(r"\bnode(?:\s*\[[^\]]*\])?\s*(?:\([^)]*\)\s*)?\{", no_cmt[i:])
+            m = _TIKZ_NODE_RE.search(no_cmt, i)
             if not m:
                 break
-            start = i + m.end()
+            header_txt = m.group(0)
+            start = m.end()
             depth = 1
             j = start
             while j < n_len and depth > 0:
@@ -205,27 +334,66 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
             i = j
             if not raw_lbl:
                 continue
+            has_tiny = bool(re.search(r"\\tiny\b", header_txt) or re.search(r"\\tiny\b", raw_lbl))
             plain = re.sub(r"\\(?:textbf|textit|textrm|textsf|mathsf|mathrm|small|footnotesize|scriptsize|tiny)\s*\{([^}]*)\}", r"\1", raw_lbl)
+            plain = re.sub(r"\\(?:textbf|textit|textrm|textsf|mathsf|mathrm|small|footnotesize|scriptsize|tiny)\b", " ", plain)
             plain = plain.replace("\\\\", " ").strip()
+            plain = " ".join(plain.split())
             if plain:
-                nodes.append({"text": plain, "font_size": 9.5, "raw": raw_lbl, "words": len(plain.split())})
+                nodes.append({"text": plain, "font_size": 5.5 if has_tiny else 9.5, "raw": raw_lbl, "words": len(plain.split()), "tiny": has_tiny})
         return nodes, stats
 
-    # Python fallback: inspect ONLY visible rendered label arguments
+    # Python AST extraction: inspect visible rendered label arguments (handles multiline calls, kwargs, and label lists)
     if suffix == ".py":
+        seen: set[str] = set()
+
+        def _add_label(val: Any) -> None:
+            if isinstance(val, str):
+                s = re.sub(r"\{[^}]+\}", "0.0", val).strip()
+                if s and len(s) >= 2 and s not in seen and s not in ("<->", "->"):
+                    seen.add(s)
+                    nodes.append({"text": s, "font_size": 9.2, "words": len(s.split())})
+            elif isinstance(val, (list, tuple)):
+                for item in val:
+                    if isinstance(item, str):
+                        _add_label(item)
+
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            consts = _build_py_const_map(tree)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                cname = _call_name(node)
+                kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                if "label" in kws:
+                    _add_label(_eval_py_val(kws["label"], consts))
+                if cname in ("set_xlabel", "set_ylabel", "xlabel", "ylabel", "set_title", "title", "suptitle"):
+                    target_arg = node.args[0] if node.args else (kws.get("label") or kws.get("xlabel") or kws.get("ylabel") or kws.get("t") or kws.get("s"))
+                    _add_label(_eval_py_val(target_arg, consts))
+                elif cname in ("annotate", "add_direct_label"):
+                    target_arg = node.args[0] if node.args else (kws.get("text") or kws.get("s"))
+                    _add_label(_eval_py_val(target_arg, consts))
+                elif cname in ("text", "figtext"):
+                    target_arg = node.args[2] if len(node.args) >= 3 else (kws.get("s") or kws.get("text"))
+                    _add_label(_eval_py_val(target_arg, consts))
+                elif cname in ("set_xticklabels", "set_yticklabels", "legend"):
+                    target_arg = node.args[0] if node.args else kws.get("labels")
+                    _add_label(_eval_py_val(target_arg, consts))
+            return nodes, stats
+
         label_pats = [
-            r'(?:label|set_xlabel|set_ylabel|set_title|suptitle)\(\s*r?f?["\']([^"\'\n]{2,120})["\']',
+            r'(?:label|set_xlabel|set_ylabel|set_title|title|suptitle)\(\s*r?f?["\']([^"\'\n]{2,120})["\']',
             r'\blabel\s*=\s*r?f?["\']([^"\'\n]{2,120})["\']',
             r'\b(?:annotate|add_direct_label)\([^\n]*?r?f?["\']([^"\'\n]{2,120})["\']',
             r'\b(?:text|figtext)\([^\n]*?,\s*r?f?["\']([^"\'\n]{2,120})["\']',
         ]
-        seen = set()
         for pat in label_pats:
             for m in re.finditer(pat, text):
-                s = re.sub(r"\{[^}]+\}", "0.0", m.group(1)).strip()
-                if s and s not in seen and s not in ("<->", "->"):
-                    seen.add(s)
-                    nodes.append({"text": s, "font_size": 9.2, "words": len(s.split())})
+                _add_label(m.group(1))
         return nodes, stats
 
     for m in re.finditer(r'["\']([^"\'\n]{2,120})["\']', text):
@@ -396,16 +564,92 @@ def _detect_source_quality_issues(
 ) -> list[str]:
     """Deterministic source checks for Matplotlib aspect distortion, tiny fonts, gray text, and code topology."""
     issues: list[str] = []
-    if src_path is not None and src_path.is_file() and src_path.suffix.lower() == ".py":
+    suffix = src_path.suffix.lower() if (src_path is not None and src_path.is_file()) else ""
+    if suffix == ".py" and src_path is not None:
         code = src_path.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r"\.imshow\s*\(", code) and not re.search(r"aspect\s*=\s*['\"]equal['\"]|set_aspect\s*\(\s*['\"]equal['\"]", code):
-            issues.append("aspect_mismatch: imshow() without explicit aspect='equal' (risks stretching crops in wide panels)")
-        for m in re.finditer(r"\bfontsize\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", code):
-            if float(m.group(1)) < 7.0:
-                issues.append(f"tiny_font_pt: fontsize={m.group(1)} < 7pt print legibility floor")
-                break
-        if re.search(r"(?:text|title|annotate|set_[xy]label)\([^)\n]*color\s*=\s*['\"](?:#(?:9[a-f0-9]|[a-d][a-f0-9])[a-f0-9]{4}|lightgray|silver|gray)['\"]", code, re.I):
-            issues.append("low_contrast_gray_text: avoid light/mid-gray body or title text; use #000000/#222222")
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            consts = _build_py_const_map(tree)
+            found_aspect = False
+            found_tiny = False
+            found_gray = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and not found_tiny:
+                    val = _eval_py_val(node.value, consts)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 7.0:
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Subscript):
+                                sl = _eval_py_val(tgt.slice, consts)
+                                if isinstance(sl, str) and sl.lower().endswith("size"):
+                                    issues.append(f"tiny_font_pt: rcParams[{sl!r}]={val} < 7pt print legibility floor")
+                                    found_tiny = True
+                                    break
+                if not isinstance(node, ast.Call):
+                    continue
+                cname = _call_name(node)
+                kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                if cname == "imshow" and not found_aspect:
+                    aspect_val = _eval_py_val(kws.get("aspect"), consts)
+                    if isinstance(aspect_val, str) and aspect_val.strip().lower() == "auto":
+                        arg0_src = ast.unparse(node.args[0]).lower() if node.args else ""
+                        is_matrix = any(tok in arg0_src for tok in _HEATMAP_ARG_HINTS)
+                        is_image = any(tok in arg0_src for tok in _IMAGE_ARG_HINTS)
+                        cmap_val = _eval_py_val(kws.get("cmap"), consts)
+                        has_heatmap_cmap = isinstance(cmap_val, str) and cmap_val.strip().lower() not in _GRAY_CMAPS
+                        if not is_matrix and not (has_heatmap_cmap and not is_image):
+                            issues.append(
+                                "aspect_mismatch: imshow(..., aspect='auto') risks stretching image panels; "
+                                "omit aspect or use aspect='equal'"
+                            )
+                            found_aspect = True
+                if not found_tiny:
+                    font_keys = ("fontsize", "labelsize", "size") if cname in (_PY_TEXT_CALLS | {"rc", "FontProperties", "legend", "tick_params"}) else ("fontsize", "labelsize")
+                    for key in font_keys:
+                        if key in kws:
+                            fval = _eval_py_val(kws[key], consts)
+                            if isinstance(fval, (int, float)) and not isinstance(fval, bool) and fval < 7.0:
+                                issues.append(f"tiny_font_pt: {key}={fval} < 7pt print legibility floor")
+                                found_tiny = True
+                                break
+                if not found_tiny and cname == "update" and node.args and isinstance(node.args[0], ast.Dict):
+                    for dk, dv in zip(node.args[0].keys, node.args[0].values):
+                        kval = _eval_py_val(dk, consts)
+                        vval = _eval_py_val(dv, consts)
+                        if (
+                            isinstance(kval, str)
+                            and kval.lower().endswith("size")
+                            and isinstance(vval, (int, float))
+                            and not isinstance(vval, bool)
+                            and vval < 7.0
+                        ):
+                            issues.append(f"tiny_font_pt: rcParams[{kval!r}]={vval} < 7pt print legibility floor")
+                            found_tiny = True
+                            break
+                if cname in _PY_TEXT_CALLS and not found_gray:
+                    for ckey in ("color", "c"):
+                        if ckey in kws:
+                            cval = _eval_py_val(kws[ckey], consts)
+                            if _is_low_contrast_gray(cval):
+                                issues.append(
+                                    f"low_contrast_gray_text: avoid light/mid-gray text ({cval!r}); use #000000/#222222"
+                                )
+                                found_gray = True
+                                break
+        else:
+            for m in re.finditer(r"\b(?:fontsize|labelsize|size)\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", code):
+                if float(m.group(1)) < 7.0:
+                    issues.append(f"tiny_font_pt: fontsize={m.group(1)} < 7pt print legibility floor")
+                    break
+    elif suffix in (".svg", ".html", ".htm"):
+        sizes = [float(n["font_size"]) for n in nodes if isinstance(n.get("font_size"), (int, float))]
+        if sizes and min(sizes) < 7.0:
+            issues.append(f"tiny_font_pt: SVG/HTML font-size={min(sizes):g} < 7pt print legibility floor")
+    elif suffix == ".tex":
+        if any(n.get("tiny") for n in nodes):
+            issues.append("tiny_font_pt: TikZ \\tiny (<7pt print legibility floor)")
     if topology_stages:
         corpus = " ".join(str(n.get("text", "")) for n in nodes).lower()
         for stage in topology_stages:
@@ -423,7 +667,10 @@ def audit_figure(
 ) -> dict[str, Any]:
     """Score a figure (PNG/JPG + optional TeX/SVG/HTML/Py source) from 0 to 100 across 9 dimensions."""
     img_p = Path(image_path)
-    src_p = Path(source_path) if source_path else None
+    src_p = Path(source_path) if source_path else _discover_sibling_source(img_p)
+    if src_p is not None and not src_p.is_file():
+        raise FileNotFoundError(f"--source file not found: {src_p}")
+    effective_topology = topology_stages if topology_stages is not None else _extract_inline_topology(src_p)
     with Image.open(img_p) as raw_im:
         if raw_im.mode in ("RGBA", "LA") or "transparency" in raw_im.info:
             rgba = raw_im.convert("RGBA")
@@ -437,7 +684,7 @@ def audit_figure(
     nodes, svg_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes, src_p)
     geom_issues = _detect_svg_geometry_issues(nodes, svg_stats) if src_p and src_p.suffix.lower() in (".svg", ".html", ".htm") else []
-    geom_issues.extend(_detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages))
+    geom_issues.extend(_detect_source_quality_issues(src_p, nodes, topology_stages=effective_topology))
 
     if figure_kind == "auto":
         name_l = img_p.name.lower()
@@ -465,8 +712,6 @@ def audit_figure(
         prose_score = 10.5 if px["p95_local_congestion"] <= 0.42 else max(5.0, 10.5 - (px["p95_local_congestion"] - 0.42) * 18.0)
         prose_score = round(prose_score, 2)
 
-    if src_p is not None and not src_p.is_file():
-        raise FileNotFoundError(f"--source file not found: {src_p}")
     # 2. Zero ASCII-Math Typography Gate (15 pts)
     if src_p is not None:
         math_score = max(0.0, 15.0 - 3.5 * len(ascii_hits))
@@ -536,7 +781,7 @@ def audit_figure(
     acc_score = max(0.0, round(acc_score, 2))
 
     # 7. Typographic Hierarchy & Print Legibility (9 pts)
-    if nodes and src_p and src_p.suffix.lower() in (".svg", ".html"):
+    if nodes and src_p and src_p.suffix.lower() in (".svg", ".html", ".htm"):
         sizes = [n.get("font_size", 9.5) for n in nodes]
         min_fs = min(sizes)
         max_fs = max(sizes)
@@ -579,12 +824,20 @@ def audit_figure(
 
     if px["pure_white_ratio"] >= 0.98 or px["ink_ratio"] <= 0.005:
         total = min(total, 40.0)
+    blocking_issues = [
+        gi for gi in geom_issues
+        if gi.startswith(("topology_missing:", "tiny_font_pt:"))
+    ]
+    grade = "ORAL" if total >= 90 else ("ACCEPT" if total >= 82 else ("BORDERLINE" if total >= 72 else "REJECT"))
+    if blocking_issues:
+        grade = "REJECT"
     return {
         "image": str(img_p),
         "source": str(src_p) if src_p else None,
         "kind": figure_kind,
         "total_score": total,
-        "grade": "ORAL" if total >= 90 else ("ACCEPT" if total >= 82 else ("BORDERLINE" if total >= 72 else "REJECT")),
+        "grade": grade,
+        "blocking_issues": blocking_issues,
         "dimensions": {
             "prose_box_12": prose_score,
             "math_typo_15": math_score,
@@ -641,7 +894,7 @@ def main() -> None:
         )
         for gi in m.get("geometry_issue_samples", []):
             print(f"  - [GEOM] {gi}")
-    if any(r["grade"] == "REJECT" for r in results):
+    if any(r["grade"] == "REJECT" or r.get("blocking_issues") for r in results):
         raise SystemExit(1)
 
 

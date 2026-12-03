@@ -10,8 +10,8 @@ The lead model fixes overflows, tables, floats, and page budgets directly in one
 ## Batched Gate Workflow
 
 1. Snapshot prose tokens: `python skills/latex-typeset/scripts/layout_audit.py MAIN_TEX --snapshot-prose SNAP.json`.
-2. Collect all overflows and box collisions once (`layout_audit.py MAIN_TEX --log LOG --pdf PDF --json` or `paper_gate.py PAPER_ROOT --fix --layout-check`), fix in one batched edit, then recompile and verify prose via `--verify-prose`.
-3. Inspect rendered `.gate_cache/typeset_preview/page_*.png` on template switches, tight page limits, or final delivery (offload intermediate PNG scans to a `Model="flash"` subagent when context `>=150k`).
+2. Collect overflows/collisions once (`layout_audit.py MAIN_TEX --log LOG --pdf PDF --json [--render-annotated]` or `paper_gate.py PAPER_ROOT --fix --layout-check [--render-pages]`), fix in one batch, recompile, and run `--verify-prose`.
+3. Inspect preview PNGs (`.gate_cache/typeset_preview/` or `.gate_cache/layout_preview/page_*.png`) on template switches, tight limits, or final delivery (`Model="flash"` subagent if context `>=150k`).
 
 ## Layout Craft & Hard Bans
 

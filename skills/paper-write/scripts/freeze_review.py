@@ -24,6 +24,7 @@ import concurrent.futures as cf
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -120,9 +121,10 @@ def codex_runner(prompt: str, model: str, cwd: Path, out: Path, effort: str, tim
     cmd = [*rds_profile.codex_executable(), "exec", "--ephemeral", "--skip-git-repo-check", "-C", str(cwd), "-m", resolved,
            "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{effort}"',
            "-s", "read-only", "-o", str(out), "-"]
+    win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
     try:
         proc = subprocess.run(cmd, input=prompt, text=True, encoding="utf-8", errors="replace",
-                              capture_output=True, timeout=timeout, check=False)
+                              capture_output=True, timeout=timeout, check=False, **win_kw)
     except (OSError, subprocess.TimeoutExpired) as exc:
         out.with_suffix(".err.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
         return ""
@@ -147,7 +149,7 @@ def _ask(runner: Runner, prompt: str, model: str, cwd: Path, raw: Path, effort: 
     return None
 
 
-def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = None,
+def run(draft_dir: Path, digest: str | None, out_dir: Path, prior_audit: Path | None = None,
         bindings: Path | None = None, attach: list[Path] | None = None, runner: Runner = codex_runner,
         timeout: int = 1800, retry_delay: int = 120, dry_run: bool = False,
         fmt: str | None = None, auditor: str = AUDITOR, editor: str = EDITOR,
@@ -156,7 +158,10 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
     """Returns the blocking problems (empty list means both reviews passed)."""
     formal, brief_mod = _load("verify_manuscript_formal"), _load("build_review_brief")
     fmt = formal.draft_format(draft_dir, fmt)
-    if fmt == "tex" and formal.compute_manuscript_digest(draft_dir, fmt=fmt) != digest:
+    computed_digest = formal.compute_manuscript_digest(draft_dir, fmt=fmt)
+    if not digest:
+        digest = computed_digest
+    elif fmt == "tex" and computed_digest != digest:
         return ["LaTeX manuscript digest mismatch before review"]
     sections = formal.section_digests(draft_dir, fmt)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -179,9 +184,14 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
                 f"Auditor {auditor!r} shares vendor lineage {auditor_lineage!r} with lead; "
                 "use a distinct model lineage or pass --single-lineage-fallback"
             ]
-    bind_rows = json.loads(bindings.read_text(encoding="utf-8-sig")) if bindings else None
-    if isinstance(bind_rows, dict):
-        bind_rows = bind_rows.get("bindings", list(bind_rows.values()))
+    bind_rows = None
+    table_bindings: list[tuple[str, dict]] = []
+    if bindings:
+        raw_bind = json.loads(bindings.read_text(encoding="utf-8-sig"))
+        try:
+            bind_rows, table_bindings = formal.normalize_bindings(raw_bind)
+        except TypeError as exc:
+            return [f"Invalid bindings JSON {bindings}: {exc}"]
     # The existing brief builder uses this module-local reader and hash provider for its diff store.
     brief_mod._formal = lambda: SimpleNamespace(
         section_digests=lambda _: sections, changed_sections=formal.changed_sections
@@ -201,8 +211,23 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
         brief_mod._text = lambda _, rel: converted[rel]
         store = out_dir.parent / ".review_store"
         if bind_rows is not None:
-            bind_rows = [dict(row, file=formal.binding_section_path(row["file"], fmt).as_posix()) for row in bind_rows]
+            bind_rows = [
+                dict(row, file=formal.binding_section_path(row["file"], fmt, draft_dir).as_posix())
+                for row in bind_rows
+                if isinstance(row, dict) and "file" in row
+            ]
     brief, stats = brief_mod.build_brief(draft_dir, prior=prior, bindings=bind_rows, store=store)
+    if table_bindings:
+        tbl_lines = ["", "## Auto-table ledger bindings (verified by Tier 1)", ""]
+        for stem, tbl in table_bindings:
+            src_name = tbl.get("source", "?")
+            sha12 = str(tbl.get("sha256") or "")[:12]
+            tbl_lines.append(f"- `{stem}` <- `{src_name}` (sha256:{sha12})")
+            for rname, cells in (tbl.get("rows") or {}).items():
+                if isinstance(cells, dict):
+                    vals = ", ".join(f"{k}={v}" for k, v in cells.items())
+                    tbl_lines.append(f"  - {rname}: {vals}")
+        brief = brief.rstrip() + "\n" + "\n".join(tbl_lines) + "\n"
     if fmt == "tex":
         brief = brief.replace("# Tier 2 review brief\n", "# Tier 2 review brief\n\n"
                               "Source: bilingual `.tex` sections, converted to text. "
@@ -215,7 +240,9 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
                + json.dumps(prior.get("findings", []), ensure_ascii=False, indent=1)) if prior else ""
     audit_task = AUDIT_TASK % ("", origin)
     if fmt == "tex":
-        audit_task = audit_task.replace("sections_en/03_method.md", "latex/sections_en/03_method.tex")
+        en_dir, _ = formal.section_dirs(draft_dir, fmt)
+        ex_rel = (en_dir / "03_method.tex").relative_to(draft_dir).as_posix()
+        audit_task = audit_task.replace("sections_en/03_method.md", ex_rel)
     audit_prompt = audit_task + reprior + "\n\n" + brief + extra
     edit_prompt = (EDIT_TASK % origin) + reprior + "\n\n" + brief + extra
     (out_dir / "brief.md").write_text(brief, encoding="utf-8", newline="\n")
@@ -273,7 +300,7 @@ def run(draft_dir: Path, digest: str, out_dir: Path, prior_audit: Path | None = 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--draft-dir", type=Path, required=True)
-    ap.add_argument("--digest", required=True, help="manuscript sha256 of the staged drafts")
+    ap.add_argument("--digest", default=None, help="manuscript sha256 of the staged drafts (defaults to computed digest)")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--prior-audit", type=Path)
     ap.add_argument("--bindings", type=Path)
