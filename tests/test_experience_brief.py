@@ -548,3 +548,43 @@ def test_project_patches_surfaced_only_when_nonempty_and_bootstrap_contract(proj
     )
     out = capsys.readouterr().out
     assert "skill_router.py agy" in out and "experience_brief.py --cwd" not in out
+
+
+def test_registered_vault_sources_fallback_for_frozen_archive_repo(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    data_dir = vault / "知识库" / "_数据"
+    data_dir.mkdir(parents=True)
+    active_paper = tmp_path / "ActiveWorkspace" / "paper_demo"
+    (active_paper / ".agents").mkdir(parents=True)
+    (active_paper / "NOTEBOOK.md").write_text("# DemoProj Notebook\n- Frozen archive: do not edit FrozenArchive\n", encoding="utf-8")
+    (active_paper / ".agents" / "brief.json").write_text(
+        json.dumps({"project": "DemoProj", "mode": "paper", "notebook": "NOTEBOOK.md", "knowledge": [], "checklist": "- DemoProj rules"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    frozen_repo = tmp_path / "FrozenArchive"
+    (frozen_repo / "code").mkdir(parents=True)
+    assert not (frozen_repo / ".agents").exists()
+
+    (data_dir / "项目.json").write_text(
+        json.dumps({
+            "DemoProj": {
+                "role": "research",
+                "status": "active",
+                "mode": "paper",
+                "root": active_paper.as_posix(),
+                "sources": [frozen_repo.as_posix()],
+            }
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    prof = tmp_path / "profile.json"
+    prof.write_text(json.dumps({"vault": vault.as_posix()}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof))
+
+    resolved = experience_brief.find_config(frozen_repo / "code")
+    assert resolved == (active_paper / ".agents" / "brief.json").resolve()
+    assert experience_brief.check_config(frozen_repo) == (True, [])
+    rendered = experience_brief.build("查看配置", frozen_repo / "code")
+    assert "Frozen archive: do not edit FrozenArchive" in rendered
+    assert not (frozen_repo / ".agents").exists()
+

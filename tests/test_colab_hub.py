@@ -1350,6 +1350,67 @@ def test_v752_colab_runner_preserves_remote_when_download_and_salvage_fail(tmp_p
     assert (tmp_path / "remote_content/keep_art_runs_out.tar.gz").is_file()
 
 
+def test_v753_spawn_log_names_and_reattach_cas_note_healing(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    assert hub["_spawn_log_name"](("daemon", "--tick-sec", "30.0", "--idle-exit", "0.0")) == "daemon.log"
+    assert hub["_spawn_log_name"](("_run-job", "job_20261203_abc123", "--reattach")) == "job_20261203_abc123.log"
+    assert hub["_spawn_log_name"](("_run-job", "job_20261203_abc123")) == "job_20261203_abc123.log"
+
+    # 1. Live active watcher with stale 'awaiting reattach' note is healed in-place by _reconcile without respawning.
+    assert hub["main"]([
+        "--hub-dir", str(hub_dir), "attach",
+        "--session", "s_heal", "--account", "primary_demo", "--gpu", "A100",
+        "--out-dir", str(tmp_path / "out_heal"), "--project", "p", "--name", "heal_job", "--no-spawn",
+    ]) == 0
+    jid = jobs_by_name(tmp_path)["heal_job"]["id"]
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            "UPDATE jobs SET runner_pid=88888, reattach_pending=1, "
+            "last_note='detached by local signal (143); awaiting reattach' WHERE id=?",
+            (jid,),
+        )
+    spawned = []
+    monkeypatch.setitem(hub, "_pid_alive", lambda pid: pid == 88888)
+    monkeypatch.setitem(hub, "_spawn", lambda *a: spawned.append(a))
+    with hub["_db"](hub_dir) as db:
+        hub["_reconcile"](db, hub_dir=hub_dir, vault=None, spawn_workers=True)
+    healed = jobs_by_name(tmp_path)["heal_job"]
+    assert spawned == []
+    assert healed["runner_pid"] == 88888 and healed["reattach_pending"] == 0
+    assert healed["last_note"] == "reattached; watching remote session"
+
+    # 2. Stale old watcher exit (owner_pid != current runner_pid) cannot clobber a newly reattached watcher.
+    with hub["_db"](hub_dir) as db:
+        with db:
+            res = hub["_finish"](db, healed, 1, 0, "stale watcher exited 1", owner_pid=11111)
+    assert res is None
+    still_running = jobs_by_name(tmp_path)["heal_job"]
+    assert still_running["status"] == "running" and still_running["runner_pid"] == 88888
+
+    # 3. _run_job(..., reattach=True) clears stale 'awaiting reattach' note on claim and guards detach CAS.
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            "UPDATE jobs SET runner_pid=NULL, reattach_pending=1, "
+            "last_note='detached by local signal (143); awaiting reattach' WHERE id=?",
+            (jid,),
+        )
+
+    class _FakeProc:
+        def wait(self):
+            # Simulate a concurrent new watcher (99999) taking over before this old watcher returns 143
+            with hub["_db"](hub_dir) as db2:
+                assert db2.execute("SELECT last_note FROM jobs WHERE id=?", (jid,)).fetchone()[0] == "reattached; watching remote session"
+                db2.execute("UPDATE jobs SET runner_pid=99999, last_note='new watcher active' WHERE id=?", (jid,))
+            return 143
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    assert hub["_run_job"](hub_dir, None, jid, reattach=True) == 143
+    after_race = jobs_by_name(tmp_path)["heal_job"]
+    assert after_race["runner_pid"] == 99999 and after_race["reattach_pending"] == 0
+    assert after_race["last_note"] == "new watcher active"
+
+
+
 
 
 

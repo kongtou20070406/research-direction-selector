@@ -1,14 +1,22 @@
 """Check LaTeX theory, evidence bindings, and claim framing without a model."""
 
 import argparse
+import ast
 from bisect import bisect_right
 import json
+import os
 from os import walk
 from os.path import normpath
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
 from latex_text import _group, _skip_options, latex_to_text
 
 
@@ -620,27 +628,138 @@ def single_tex_source_errors(paper, cfg):
     return []
 
 
-def check_document(document, cfg, error):
+_HEDGE_WIN_RE = re.compile(
+    r"\b(?:significant(?:ly)?|clearly|consistently|strictly)\s+"
+    r"(?:outperforms?|surpasses?|beats?|improves?|exceeds?)\b|"
+    r"(?:显著|明显|全面)(?:优于|超过|领先|提升)",
+    re.I,
+)
+_STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+_LEAN_AXIOMS_OUT_RE = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
+
+
+def _ast_num(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _ast_num(node.operand)
+        if val is not None:
+            return -val if isinstance(node.op, ast.USub) else val
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        left, right = _ast_num(node.left), _ast_num(node.right)
+        if left is not None and right is not None:
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if right != 0.0:
+                return left / right
+    return None
+
+
+def _python_ast_symbols_and_constants(code_path: Path) -> tuple[set[str], dict[str, float]]:
+    tree = ast.parse(code_path.read_text(encoding="utf-8-sig"), filename=str(code_path))
+    symbols: set[str] = set()
+    constants: dict[str, float] = {}
+
+    def _rec_target(tgt, val_node, prefix=""):
+        num = _ast_num(val_node)
+        if isinstance(tgt, ast.Name):
+            symbols.add(tgt.id)
+            if prefix:
+                symbols.add(f"{prefix}.{tgt.id}")
+            if num is not None:
+                constants.setdefault(tgt.id, num)
+                if prefix:
+                    constants[f"{prefix}.{tgt.id}"] = num
+        elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+            symbols.add(tgt.attr)
+            if prefix:
+                symbols.add(f"{prefix}.{tgt.attr}")
+            if num is not None:
+                constants.setdefault(tgt.attr, num)
+                if prefix:
+                    constants[f"{prefix}.{tgt.attr}"] = num
+
+    def _rec_fn(fn_node, prefix=""):
+        qual = f"{prefix}.{fn_node.name}" if prefix else fn_node.name
+        symbols.update((fn_node.name, qual))
+        pos = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+        ndef = len(fn_node.args.defaults)
+        for arg, dnode in zip(pos[-ndef:] if ndef else [], fn_node.args.defaults):
+            num = _ast_num(dnode)
+            if num is not None:
+                constants.setdefault(arg.arg, num)
+                constants[f"{fn_node.name}.{arg.arg}"] = num
+                constants[f"{qual}.{arg.arg}"] = num
+        for arg, dnode in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults):
+            num = _ast_num(dnode)
+            if num is not None:
+                constants.setdefault(arg.arg, num)
+                constants[f"{fn_node.name}.{arg.arg}"] = num
+                constants[f"{qual}.{arg.arg}"] = num
+        for sub in ast.walk(fn_node):
+            if isinstance(sub, ast.Assign):
+                for t in sub.targets:
+                    _rec_target(t, sub.value, prefix)
+            elif isinstance(sub, ast.AnnAssign):
+                _rec_target(sub.target, sub.value, prefix)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _rec_fn(node)
+        elif isinstance(node, ast.ClassDef):
+            symbols.add(node.name)
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _rec_fn(item, prefix=node.name)
+                elif isinstance(item, ast.Assign):
+                    for t in item.targets:
+                        _rec_target(t, item.value, prefix=node.name)
+                elif isinstance(item, ast.AnnAssign):
+                    _rec_target(item.target, item.value, prefix=node.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                _rec_target(t, node.value)
+        elif isinstance(node, ast.AnnAssign):
+            _rec_target(node.target, node.value)
+    return symbols, constants
+
+
+def check_document(document, cfg, error, warn=None):
+    if warn is None:
+        warn = error
     text = document.text
     scopes, appendix = regions(document, cfg)
     max_symbols = cfg.get("max_theorem_symbols", 5)
     declared = cfg.get("symbols")
+    strict_symbol_budget = ("max_theorem_symbols" in cfg) or (declared is not None)
     for match in THEOREM.finditer(text):
         start = match.start()
         if start < appendix and not has_intuition(text[:start]):
             error("intuition", *document.locate(start), "add a prose intuition sentence in the preceding paragraph")
         active, depth = theorem_symbols(match[2])
-        problems = []
+        count_problems = []
+        hard_problems = []
         if len(active) > max_symbols:
-            problems.append(f"{len(active)} active symbols exceeds {max_symbols}: {', '.join(active)}")
+            count_problems.append(f"{len(active)} active symbols exceeds {max_symbols}: {', '.join(active)}")
         if depth >= 3:
-            problems.append(f"subscript/superscript nesting reaches {depth} levels")
+            count_problems.append(f"subscript/superscript nesting reaches {depth} levels")
         if declared is not None:
             missing = [symbol for symbol in active if symbol not in declared and symbol.lstrip("\\") not in declared]
             if missing:
-                problems.append("undeclared symbols: " + ", ".join(missing))
-        if problems:
-            error("symbol_budget", *document.locate(start), ". ".join(problems))
+                hard_problems.append("undeclared symbols: " + ", ".join(missing))
+        if strict_symbol_budget:
+            combined = count_problems + hard_problems
+            if combined:
+                error("symbol_budget", *document.locate(start), ". ".join(combined))
+        else:
+            if hard_problems:
+                error("symbol_budget", *document.locate(start), ". ".join(hard_problems))
+            if count_problems:
+                warn("symbol_budget", *document.locate(start), ". ".join(count_problems))
 
     max_steps, max_displays = cfg.get("max_proof_steps", 5), cfg.get("max_proof_equations", 2)
     for match in PROOF.finditer(text, 0, appendix):
@@ -650,9 +769,11 @@ def check_document(document, cfg, error):
                   f"{steps} steps (max {max_steps}), {displays} display environments (max {max_displays})")
 
     max_equations = cfg.get("max_method_equations", 4)
+    min_equations = int(cfg.get("min_method_equations", 0))
     method_equations = abstracts = 0
     method_at = None
     method_name = cfg.get("method_name")
+    strict_hedges = bool(cfg.get("strict_hedges", False))
     for start, end, scope in scopes:
         if scope == "method" and text[start:end].strip():
             if method_at is None:
@@ -674,13 +795,18 @@ def check_document(document, cfg, error):
                     pos = start + len(text[start:end]) - len(text[start:end].lstrip())
                     error("abstract_lead", *document.locate(pos), f"mention {method_name} in the first three sentences")
         if scope in {"abstract", "intro", "method"}:
-            for match in HEDGE.finditer(prose(text[start:end])):
-                error("defensive_hedge", *document.locate(start + match.start()),
-                      f"state the supported claim directly: {match[0].strip()!r}")
+            vis_region = prose(text[start:end])
+            sents = [(s0, s1, vis_region[s0:s1]) for s0, s1, _ in sentence_spans(vis_region)]
+            for match in HEDGE.finditer(vis_region):
+                sent_txt = next((st for s0, s1, st in sents if s0 <= match.start() < s1), "")
+                emit = error if (strict_hedges or bool(_HEDGE_WIN_RE.search(sent_txt))) else warn
+                emit("defensive_hedge", *document.locate(start + match.start()),
+                     f"state the supported claim directly: {match[0].strip()!r}")
     if method_equations > max_equations:
         error("method_equations", *excess_at, f"{method_equations} numbered equations exceeds {max_equations}")
     elif method_at is not None and not method_equations:
-        error("method_equations", *method_at, "Method needs at least one numbered equation")
+        emit_eq = error if min_equations >= 1 else warn
+        emit_eq("method_equations", *method_at, "Method needs at least one numbered equation")
     check_structure(document, cfg, scopes, appendix, error)
     return abstracts
 
@@ -711,11 +837,28 @@ def lean_code(raw):
     return "".join(parts)
 
 
-def check_bindings(paper, sources, bindings, error):
+def _find_lake_root(lean_file: Path) -> Path | None:
+    cur = lean_file.resolve().parent
+    for _ in range(5):
+        if (cur / "lakefile.lean").is_file() or (cur / "lakefile.toml").is_file():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def check_bindings(paper, sources, bindings, error, warn=None, *, cfg=None, no_sorry=False):
+    if warn is None:
+        warn = error
+    cfg = cfg or {}
     labels = {}
     for path, raw in sources.items():
         for match in re.finditer(r"\\label\s*\{([^{}]+)\}", tex_code(raw)):
             labels.setdefault(match[1], (path, raw.count("\n", 0, match.start()) + 1))
+    lean_bin = shutil.which("lean")
+    lake_bin = shutil.which("lake")
+    verify_kernel = bool(no_sorry or cfg.get("verify_lean_axioms")) and not bool(cfg.get("skip_lean_compiler"))
     for binding in bindings:
         label = binding.get("tex_label")
         path, line = labels.get(label, (next(iter(sources), Path("paper_gate.json")), 1))
@@ -724,15 +867,73 @@ def check_bindings(paper, sources, bindings, error):
             problems.append(f"TeX label {label!r} is missing")
         lean = binding.get("lean_file")
         name = binding.get("lean_theorem")
-        if not lean or not (paper / lean).is_file():
+        lean_path = (paper / lean) if lean else None
+        if not lean or not lean_path.is_file():
             problems.append(f"Lean file {lean!r} is missing")
         else:
-            code = lean_code((paper / lean).read_text(encoding="utf-8-sig"))
-            if not name or not re.search(r"\b(?:theorem|lemma)\s+" + re.escape(name) + r"(?![\w'.])", code):
+            raw_lean = lean_path.read_text(encoding="utf-8-sig")
+            code = lean_code(raw_lean)
+            has_thm = bool(name and re.search(r"\b(?:theorem|lemma)\s+" + re.escape(name) + r"(?![\w'.])", code))
+            if not has_thm:
                 problems.append(f"theorem or lemma {name!r} is missing from {lean}")
-            gaps = sorted(set(re.findall(r"\b(?:sorry|axiom)\b", code)))
+            elif re.search(r"\b(?:theorem|lemma)\s+" + re.escape(name) + r"(?![\w'.])(?:(?!:=).)*:\s*True\s*:=", code, re.S):
+                t_msg = f"{lean}:{name} proves trivial placeholder proposition 'True'"
+                if no_sorry:
+                    problems.append(t_msg)
+                else:
+                    warn("lean_bindings", path, line, t_msg)
+            gap_tokens = set(re.findall(r"\b(?:sorryAx|sorry|admit|native_decide|axiom)\b", code))
+            gap_tokens.update(re.findall(r"@\[\s*(implemented_by|extern)\b", code))
+            gap_tokens.update(re.findall(r"\b(unsafe)\s+(?:def|theorem|lemma|abbrev)\b", code))
+            gaps = sorted(gap_tokens)
+            lean_type = str(binding.get("lean_type") or "").strip()
             if gaps:
                 problems.append(f"{lean} contains " + " and ".join(gaps))
+            elif (verify_kernel or bool(lean_type)) and has_thm:
+                if lean_bin:
+                    lake_root = _find_lake_root(lean_path) if lake_bin else None
+                    cmd = (
+                        [lake_bin, "env", "lean", "-DwarningAsError=true", "--stdin"]
+                        if lake_root is not None and lake_bin is not None
+                        else [lean_bin, "-DwarningAsError=true", "--stdin"]
+                    )
+                    cwd = str(lake_root or lean_path.resolve().parent)
+                    win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+                    extra_lean = f"\n#print axioms {name}\n" + (f"#check @{name}\n" if lean_type else "")
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=cwd,
+                            input=raw_lean + extra_lean,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=60,
+                            check=False,
+                            **win_kw,
+                        )
+                        out_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                        if proc.returncode != 0:
+                            first_err = next((ln.strip() for ln in out_txt.splitlines() if ln.strip()), "compile failed")
+                            problems.append(f"{lean} failed Lean kernel check: {first_err}")
+                        for thm_n, ax_csv in _LEAN_AXIOMS_OUT_RE.findall(out_txt):
+                            used_ax = [a.strip() for a in ax_csv.split(",") if a.strip()]
+                            non_std = [a for a in used_ax if a not in _STANDARD_LEAN_AXIOMS]
+                            if non_std:
+                                problems.append(
+                                    f"{lean}:{thm_n} depends on non-standard axiom(s): {', '.join(non_std)}"
+                                )
+                        if lean_type and " ".join(lean_type.split()) not in " ".join(out_txt.split()):
+                            problems.append(f"{lean}:{name} `#check @{name}` type does not match {lean_type!r}")
+                    except subprocess.TimeoutExpired:
+                        problems.append(f"{lean} timed out during Lean kernel check")
+                else:
+                    msg = f"unverified: lean binary not on PATH for {lean}:{name}"
+                    if cfg.get("require_lean_bin"):
+                        problems.append(msg)
+                    else:
+                        warn("lean_bindings", path, line, msg)
         for key in ("method_eq", "probe_evidence"):
             value = binding.get(key)
             if not value or isinstance(value, str) and not value.strip():
@@ -743,10 +944,20 @@ def check_bindings(paper, sources, bindings, error):
             if not code_path.is_file():
                 problems.append(f"code_ref {code_ref!r} is missing")
             else:
-                code_text = code_path.read_text(encoding="utf-8-sig")
-                for sym in names(binding.get("code_symbols")):
-                    if not re.search(rf"\b{re.escape(sym)}\b", code_text):
-                        problems.append(f"code_symbol {sym!r} is missing from {code_ref}")
+                try:
+                    ast_syms, ast_consts = _python_ast_symbols_and_constants(code_path)
+                    for sym in names(binding.get("code_symbols")):
+                        if sym not in ast_syms:
+                            problems.append(f"code_symbol {sym!r} is missing from AST of {code_ref}")
+                    for cname, cexp in (binding.get("code_constants") or {}).items():
+                        if cname not in ast_consts:
+                            problems.append(f"code_constant {cname!r} is missing from AST of {code_ref}")
+                        elif abs(ast_consts[cname] - float(cexp)) > 1e-9:
+                            problems.append(
+                                f"code_constant {cname!r}={ast_consts[cname]!r} in {code_ref} != {float(cexp)!r}"
+                            )
+                except SyntaxError as exc:
+                    problems.append(f"code_ref {code_ref!r} has invalid Python syntax: {exc}")
         if problems:
             error("lean_bindings", path, line, ". ".join(problems))
 
@@ -769,29 +980,32 @@ def check_glossary(sources, glossary, error):
 
 
 def check_paper(paper, cfg=None, *, no_sorry=False, sources=None, defer_sorries=False):
-    """Return errors and acknowledged gaps. Pass parsed config and source overrides from paper_gate."""
+    """Return errors, warnings, and acknowledged gaps. Pass parsed config and source overrides from paper_gate."""
     paper, cfg = Path(paper).resolve(), cfg or {}
     if isinstance(cfg.get("theory_gate"), dict):
         cfg = {**cfg, **cfg["theory_gate"]}
     if sources is None:
         sources = load_sources(paper, cfg)
-    report = SimpleNamespace(errors=[], sorries=[])
+    report = SimpleNamespace(errors=[], sorries=[], warnings=[])
 
     def error(check, path, line, message):
         report.errors.append(f"{check}  {path.as_posix()}:{line}: {message}")
+
+    def warn(check, path, line, message):
+        report.warnings.append(f"{check}  {path.as_posix()}:{line}: {message}")
 
     abstract_count = 0
     prose_sources = {path: raw for path, raw in sources.items() if not is_figure_source(path, raw)}
     all_documents = documents(prose_sources)
     for document in all_documents:
-        abstract_count += check_document(document, cfg, error)
+        abstract_count += check_document(document, cfg, error, warn)
     check_section_separation(all_documents, prose_sources, cfg, error)
     check_symbol_roles(sources, cfg, error)
     check_verbatim_algorithms(sources, error)
     report.errors.extend(single_tex_source_errors(paper, cfg))
     if cfg.get("method_name") and not abstract_count:
         error("abstract_lead", next(iter(sources), Path("paper_gate.json")), 1, "no Abstract text found")
-    check_bindings(paper, sources, cfg.get("theorems", []), error)
+    check_bindings(paper, sources, cfg.get("theorems", []), error, warn, cfg=cfg, no_sorry=no_sorry)
     check_glossary(sources, cfg.get("zh_glossary", {}), error)
     if not defer_sorries:
         from paper_gate import Src, apply_sorries
@@ -816,7 +1030,9 @@ def main(argv=None):
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"theory_gate  errors {len(result['errors'])} | sorry {len(result['sorries'])}")
+        print(
+            f"theory_gate  errors {len(result['errors'])} | warnings {len(result['warnings'])} | sorry {len(result['sorries'])}"
+        )
         for check, items in result.items():
             for item in items:
                 print(f"{check}: {item}")

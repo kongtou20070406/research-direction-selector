@@ -142,6 +142,18 @@ _SIGNIFICANT_WIN_RE = re.compile(
     r"(?:显著|明显)(?:优于|提升|超过|领先)",
     re.I,
 )
+_POSITIVE_PITCH_RE = re.compile(
+    r"\b(?:we\s+(?:introduce|propose|present|develop|design)|"
+    r"our\s+(?:[a-z0-9\-]+\s+){0,3}(?:achieves?|reaches?|outperforms?|surpasses?|beats?)|"
+    r"\d+(?:\.\d+)?\s*(?:x|\\times|×)\s*(?:speedup|faster))\b|"
+    r"(?:我们|本文)(?:提出|设计|构建|实现|达到)",
+    re.I,
+)
+_DEFENSIVE_WALKBACK_RE = re.compile(
+    r"\b(?:however|yet|still|nonetheless|nevertheless|although|though)\b|closes\s+most\s+of\s+the\b|"
+    r"(?:然而|但|不过|尽管)",
+    re.I,
+)
 _HIGH_SALIENCE_CAVEAT_RE = re.compile(
     _HIGH_SALIENCE_SELF_SABOTAGE_RE.pattern + "|" + _HIGH_SALIENCE_ADVISORY_RE.pattern,
     re.I,
@@ -305,26 +317,28 @@ def check_audit_scars(srcs, cfg, rep, *, strict_high_salience: bool = False):
         )
         if not (is_abs or is_concl):
             continue
-        checked: list[tuple[str, list[tuple[int, str]]]] = []
+        checked: list[tuple[str, str, list[tuple[int, str]]]] = []
         if is_abs:
             abs_m = re.search(r"\\begin\{abstract\}([\s\S]*?)\\end\{abstract\}", no_comments)
+            abs_full = s.text[abs_m.start(1) : abs_m.end(1)] if abs_m else s.text
             abs_sents = (
-                _split_prose_sentences(s.text[abs_m.start(1) : abs_m.end(1)], base_offset=abs_m.start(1))
+                _split_prose_sentences(abs_full, base_offset=abs_m.start(1))
                 if abs_m
                 else _split_prose_sentences(s.text)
             )
             if abs_sents:
-                checked.append(("abstract ending", abs_sents[-2:]))
+                checked.append(("abstract ending", abs_full, abs_sents[-2:]))
         if is_concl:
             concl_m = re.search(r"\\section\*?(?:\[[^\]]*\])?\{[^}]*(?:conclusion|结论)[^}]*\}", no_comments, re.I)
+            concl_full = s.text[concl_m.end() :] if concl_m else s.text
             concl_sents = (
-                _split_prose_sentences(s.text[concl_m.end() :], base_offset=concl_m.end())
+                _split_prose_sentences(concl_full, base_offset=concl_m.end())
                 if concl_m
                 else _split_prose_sentences(s.text)
             )
             if concl_sents:
-                checked.append(("conclusion opening", concl_sents[:2]))
-        for slot_label, segs in checked:
+                checked.append(("conclusion opening", concl_full, concl_sents[:2]))
+        for slot_label, slot_full, segs in checked:
             for off, seg in segs:
                 if any(p.search(seg) for p in allowed):
                     continue
@@ -332,9 +346,17 @@ def check_audit_scars(srcs, cfg, rep, *, strict_high_salience: bool = False):
                 adv_m = _HIGH_SALIENCE_ADVISORY_RE.search(seg)
                 if not hard_m and not adv_m:
                     continue
-                is_contradiction = bool(adv_m and _SIGNIFICANT_WIN_RE.search(seg))
+                is_contradiction = bool((hard_m or adv_m) and _SIGNIFICANT_WIN_RE.search(seg))
+                is_honest_negative = bool(
+                    hard_m
+                    and not is_contradiction
+                    and (
+                        cfg.get("negative_result")
+                        or (not _DEFENSIVE_WALKBACK_RE.search(seg) and not _POSITIVE_PITCH_RE.search(slot_full))
+                    )
+                )
                 hit = (hard_m or adv_m).group(0)
-                if hard_m or is_contradiction:
+                if (hard_m and not is_honest_negative) or is_contradiction:
                     msg = (
                         f"audit-scar  {s.path.name}:{line_of(s.text, off)}: high-salience {slot_label} "
                         f"anchors on caveat/rival stat ('{hit}'); move trade-off to Experiments/Limitations "
@@ -342,11 +364,11 @@ def check_audit_scars(srcs, cfg, rep, *, strict_high_salience: bool = False):
                     )
                     (rep.errors if strict_high_salience else rep.warnings).append(msg)
                 else:
-                    # Pure statistical/scope boundary (e.g. an honest null main result) stays advisory so
-                    # legitimate negative-result papers are never blocked from freezing.
+                    # Pure statistical/scope boundary or an honest negative-result paper stays advisory so
+                    # legitimate negative/null-result manuscripts are never blocked from freezing.
                     rep.warnings.append(
                         f"audit-scar  {s.path.name}:{line_of(s.text, off)}: advisory high-salience {slot_label} "
-                        f"caveat ('{hit}'); if this is not your primary null result, move to Experiments/Limitations"
+                        f"caveat ('{hit}'); if this is not your primary null/negative result, move to Experiments/Limitations"
                     )
                 break
 
@@ -522,7 +544,8 @@ def check_figures(srcs, cfg, paper, rep):
             toks = {t for t in ACR_RE.findall(text) if sum(c.isupper() for c in t) >= 2}
             unknown = sorted(t for t in toks if t not in white and t.rstrip("s") not in white and t[:-1] not in toks)
             if unknown:
-                rep.errors.append(f"figure  {p.name}: acronyms in the figure not registered or defined: {', '.join(unknown)}")
+                fig_sink = rep.errors if cfg.get("strict_figure_acronyms") else rep.warnings
+                fig_sink.append(f"figure  {p.name}: acronyms in the figure not registered or defined: {', '.join(unknown)}")
             undefined = sorted(t for t in toks if t in acrs and not re.search(re.escape(acrs[t]) + r"s?\s*\(\s*(?:\\texttt\{)?" + t, body_text, re.I)
                                and not re.search(t + r"\s*\(\s*" + re.escape(acrs[t]), body_text, re.I))
             if undefined:

@@ -251,8 +251,74 @@ foreach ($name in @({names})) {{
     return ("FAIL", issues) if issues else ("OK", [f"{len(tasks)} scheduled tasks checked"])
 
 
+_FORMAL_SCAN_IGNORED_DIRS = frozenset({
+    ".git", "__pycache__", ".pytest_cache", ".hypothesis", ".venv", "venv", "env",
+    "node_modules", "external", "archive", "_archive", "legacy", "old",
+    "runs", "outputs", "checkpoints", "data", "datasets", "wandb",
+})
+_HYPOTHESIS_RE = re.compile(r"\b(?:from\s+hypothesis\b|import\s+hypothesis\b|@given\s*\()")
+_Z3_SYMPY_RE = re.compile(r"\b(?:from\s+(?:z3|sympy)\b|import\s+(?:z3|sympy)\b|prove_unsat\b)")
+_PROOFLINE_RE = re.compile(r"\b(?:proofline|perf_ruler|build_workload_profile)\b", re.I)
+_FORMAL_CHECK_RE = re.compile(r"\bformal_check(?:\.py)?\b")
+_LEAN_SORRY_RE = re.compile(r"\b(?:sorry|sorryAx|admit)\b")
+
+
+def _scan_formal_coverage(project: Path) -> dict[str, int | bool]:
+    counts = {
+        "hypothesis": 0,
+        "z3_sympy": 0,
+        "lean4": 0,
+        "lean_sorry": 0,
+        "proofline": 0,
+        "formal_specs": 0,
+        "has_model_code": False,
+    }
+    if not project.is_dir():
+        return counts
+    for cur_root, dirnames, filenames in os.walk(project):
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".") and d.lower() not in _FORMAL_SCAN_IGNORED_DIRS
+        ]
+        rel_parts = Path(cur_root).relative_to(project).parts if Path(cur_root) != project else ()
+        in_model_dir = any(p in ("reference", "engine") for p in rel_parts)
+        for fname in filenames:
+            fpath = Path(cur_root) / fname
+            suf = fpath.suffix.lower()
+            if suf == ".lean":
+                counts["lean4"] += 1
+                try:
+                    ltxt = fpath.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                stripped = re.sub(r"--[^\n]*", "", re.sub(r"/-.*?-/", " ", ltxt, flags=re.S))
+                if _LEAN_SORRY_RE.search(stripped):
+                    counts["lean_sorry"] += 1
+                continue
+            if suf not in {".py", ".json", ".toml", ".yaml", ".yml"}:
+                continue
+            if suf == ".py" and in_model_dir and fname != "__init__.py":
+                counts["has_model_code"] = True
+            try:
+                if fpath.stat().st_size > 262_144:
+                    continue
+                txt = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if suf == ".py":
+                if _HYPOTHESIS_RE.search(txt):
+                    counts["hypothesis"] += 1
+                if _Z3_SYMPY_RE.search(txt):
+                    counts["z3_sympy"] += 1
+            if _PROOFLINE_RE.search(txt):
+                counts["proofline"] += 1
+            if _FORMAL_CHECK_RE.search(txt):
+                counts["formal_specs"] += 1
+    return counts
+
+
 def _retro(project: Path, *, retro_days: int = 14, today: dt.date | None = None) -> tuple[str, list[str]]:
-    """0-token workflow self-optimization telemetry: never auto-edits SKILL.md without human sign-off."""
+    """0-token workflow formalization & health telemetry: never auto-edits SKILL.md without human sign-off."""
     def load_jsonl(path: Path) -> list[dict]:
         if not path.is_file():
             return []
@@ -302,12 +368,49 @@ def _retro(project: Path, *, retro_days: int = 14, today: dt.date | None = None)
         vc = Counter(r.get("verdict", "?") for r in exp_rows)
         details.append("experiments: " + ", ".join(f"{k}={vc[k]}" for k in ("PASS", "PARTIAL", "FAIL") if vc[k]))
 
+    fcov = _scan_formal_coverage(project)
+    active_layers = sum(
+        int(bool(fcov[k])) for k in ("hypothesis", "z3_sympy", "lean4", "proofline")
+    )
+    sorry_tag = f" [{fcov['lean_sorry']} with sorry]" if fcov["lean_sorry"] else ""
+    spec_tag = f", formal_check={fcov['formal_specs']}" if fcov["formal_specs"] else ""
+    details.append(
+        f"formal verification: {active_layers}/4 layers "
+        f"(hypothesis={fcov['hypothesis']}, z3_sympy={fcov['z3_sympy']}, "
+        f"lean4={fcov['lean4']}{sorry_tag}, proofline={fcov['proofline']}{spec_tag})"
+    )
+    if fcov["has_model_code"] and active_layers == 0 and not fcov["formal_specs"]:
+        proposals.append(
+            "formalize reference/engine invariants via formal_check.py --mode solve (Hypothesis/Z3/Proofline checks with +/- fixtures)"
+        )
+
+    prog_file = project / "program.json"
+    if prog_file.is_file():
+        prog_mod = _gate_module("program")
+        prog_data = prog_mod.load(prog_file)
+        p_errors, _ = prog_mod.check(prog_data, project)
+        agenda = prog_mod.review(prog_data, ref_today.isoformat())
+        p_counts = Counter(p.get("status", "open") for p in prog_data.get("propositions", []))
+        too_big = agenda.get("too_big", [])
+        resplit = agenda.get("resplit", [])
+        ready = agenda.get("ready_leaves", [])
+        details.append(
+            f"program tree: {len(prog_data.get('propositions', []))} propositions "
+            f"(supported={p_counts['supported']}, open={p_counts['open']}, partial={p_counts['partial']}, refuted={p_counts['refuted']}) | "
+            f"ready_leaves={len(ready)}, too_big={len(too_big)}, resplit={len(resplit)}"
+        )
+        bottlenecks = list(dict.fromkeys([*resplit, *too_big]))
+        if bottlenecks:
+            proposals.append(
+                f"decompose non-tractable/stalled proposition(s) {', '.join(bottlenecks[:3])} via program.py decompose"
+            )
+        if p_errors:
+            proposals.append(f"resolve program.json integrity error(s) ({p_errors[0]})")
+
     py_files = [p for p in (project / "scripts").glob("*.py")] if (project / "scripts").is_dir() else []
     py_lines = sum(len(p.read_text(encoding="utf-8", errors="ignore").splitlines()) for p in py_files)
     if py_files:
         details.append(f"project glue scripts: {len(py_files)} files, {py_lines} lines")
-        if len(py_files) > 15 or py_lines > 4000:
-            proposals.append(f"prune project glue ({len(py_files)} scripts / {py_lines} lines -> declarative config)")
 
     wrappers = _scan_parallel_wrappers(project)
     if wrappers:
@@ -330,9 +433,12 @@ def _retro(project: Path, *, retro_days: int = 14, today: dt.date | None = None)
             if fbs:
                 details.append("newest feedback: " + ", ".join(p.stem for p in fbs))
 
-    for p in proposals[:3]:
+    for p in proposals:
         details.append(f"delta proposal: {p}")
-    details.append("policy: propose <=3 delta cuts/calibrations; never auto-rewrite SKILL.md without human sign-off")
+    details.append(
+        "policy: convert recurring blind spots into decidable formal gates (Hypothesis/Z3/Lean 4/Proofline) with +/- tests; "
+        "never auto-rewrite SKILL.md without human sign-off"
+    )
     return ("WARN" if proposals else "OK"), details
 
 
@@ -356,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault", type=Path, help="check registered projects in this vault")
     parser.add_argument("--vault-data", type=Path)
     parser.add_argument("--no-tasks", action="store_true")
-    parser.add_argument("--retro", action="store_true", help="summarize workflow friction & <=3 delta proposals")
+    parser.add_argument("--retro", action="store_true", help="summarize formal verification coverage, proposition tree health & RSI proposals")
     parser.add_argument("--retro-days", type=int, default=14, help="window in days for --retro telemetry (0 = all history)")
     parser.add_argument("--json", action="store_true", help="print machine-readable results")
     args = parser.parse_args(argv)

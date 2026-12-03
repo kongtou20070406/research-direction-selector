@@ -245,10 +245,15 @@ This is only a diagnostic tool.
 \section{局限性}
 仅作为测试工具。
 """.lstrip())
-    errors = issues(paper)["errors"]
-    assert len(errors) == 6 and all(e.startswith("defensive_hedge") for e in errors)
-    assert any("只能视为初步尝试" in e for e in errors)
-    assert all("only a preliminary attempt" not in e and "仅作为测试工具" not in e for e in errors)
+    default_res = issues(paper)
+    assert default_res["errors"] == []
+    warnings = default_res["warnings"]
+    assert len(warnings) == 6 and all(w.startswith("defensive_hedge") for w in warnings)
+    assert any("只能视为初步尝试" in w for w in warnings)
+    assert all("only a preliminary attempt" not in w and "仅作为测试工具" not in w for w in warnings)
+
+    strict_errors = issues(paper, {"strict_hedges": True})["errors"]
+    assert len(strict_errors) == 6 and all(e.startswith("defensive_hedge") for e in strict_errors)
 
 
 def test_gate_sorry_same_and_preceding_line_and_strict_cli(paper):
@@ -259,7 +264,12 @@ Cannot conclude. % gate-sorry: defensive_hedge — Quoted reviewer text
 % gate-sorry: symbol_budget, intuition — Retained for traceability
 \begin{theorem} $a + b + c + d + e + f = 0$. \end{theorem}
 """.lstrip())
-    cfg = put("theory.json", '{"sources":["main.tex"]}')
+    # Default unconfigured mode demotes symbol_budget count & non-contradictory hedge to warnings.
+    unconf = theory_gate.check_paper(root, {"sources": ["main.tex"]}, defer_sorries=True)
+    assert [ln.split()[0] for ln in unconf["warnings"]] == ["symbol_budget", "defensive_hedge"]
+    assert [ln.split()[0] for ln in unconf["errors"]] == ["intuition"]
+
+    cfg = put("theory.json", '{"sources":["main.tex"],"max_theorem_symbols":5,"strict_hedges":true}')
     result = cli("theory_gate.py", root, "--config", str(cfg), "--json")
     assert result.returncode == 0, result.stderr
     assert len(json.loads(result.stdout)["sorries"]) == 3
@@ -273,15 +283,21 @@ Cannot conclude. % gate-sorry: defensive_hedge — Quoted reviewer text
 def test_paper_gate_is_opt_in_and_merges_errors_and_sorries(paper):
     root, put = paper
     put("main.tex", r"\input{sections_en/01_intro}")
-    source = put("sections_en/01_intro.tex", "\\section{Introduction}\nIt is merely a testbed.\n")
+    source = put(
+        "sections_en/01_intro.tex",
+        "\\section{Introduction}\nWe significantly outperform baselines, yet it is merely a testbed.\n",
+    )
     cfg = put("paper_gate.json", '{"main_tex":"main.tex"}')
     result = cli("paper_gate.py", root)
     assert result.returncode == 0 and "defensive_hedge" not in result.stdout
     cfg.write_text('{"main_tex":"main.tex","theory_gate":{"sources":["sections_en/*.tex"]}}', encoding="utf-8")
     result = cli("paper_gate.py", root)
     assert result.returncode == 1 and "defensive_hedge" in result.stdout
-    source.write_text("\\section{Introduction}\nIt is merely a testbed. TODO % gate-sorry: defensive_hedge, placeholder — Quoted text\n",
-                      encoding="utf-8")
+    source.write_text(
+        "\\section{Introduction}\nWe significantly outperform baselines, yet it is merely a testbed. TODO "
+        "% gate-sorry: defensive_hedge, placeholder — Quoted text\n",
+        encoding="utf-8",
+    )
     result = cli("paper_gate.py", root)
     assert result.returncode == 0, result.stdout + result.stderr
     report = (root / "paper_gate_report.md").read_text(encoding="utf-8")
@@ -393,9 +409,12 @@ This block immediately follows an algorithm caption.
 \end{Verbatim}
 """)
     report = issues(paper, {"allowed_shorthands": ["B2"]})
-    assert names(report) == ["method_equations", "unexplained_shorthand", "empty_theorem_body",
+    assert [ln.split()[0] for ln in report["warnings"]] == ["method_equations"]
+    assert names(report) == ["unexplained_shorthand", "empty_theorem_body",
                              "verbatim_algorithm", "verbatim_algorithm", "verbatim_algorithm"]
-    assert "define mode A1" in report["errors"][1]
+    assert "define mode A1" in report["errors"][0]
+    strict_eq = issues(paper, {"allowed_shorthands": ["B2"], "min_method_equations": 1})
+    assert names(strict_eq)[0] == "method_equations"
 
 
 def test_competing_source_trees_in_both_gates(paper):
