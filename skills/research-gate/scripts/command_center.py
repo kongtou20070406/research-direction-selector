@@ -169,10 +169,11 @@ def _project_status(config):
 def _tool_status(root):
     if root is None or not root.is_dir():
         return "—"
+    win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "log", "-1", "--format=%h %cs %s"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False, **win_kw,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             line = " ".join(proc.stdout.strip().splitlines()[0].split())
@@ -353,7 +354,7 @@ def colab_status(boards, *, hub_board=""):
 
 
 def notify_windows(title, body):
-    if sys.platform != "win32":
+    if sys.platform != "win32" or os.environ.get("RDS_TOAST_NOTIFY", "").strip() != "1":
         return
     esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
     ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
@@ -369,10 +370,11 @@ def notify_windows(title, body):
 
 
 def query_gpu_brief():
+    win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     try:
         r = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, timeout=5, check=False, **win_kw,
         )
         if r.returncode == 0 and r.stdout.strip():
             return " ".join(r.stdout.strip().splitlines()[0].split())[:60]
@@ -382,10 +384,11 @@ def query_gpu_brief():
 
 
 def query_gpu_metrics(*, runner=subprocess.run) -> list[tuple[int, int]] | None:
+    extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if (os.name == "nt" and runner is subprocess.run) else {}
     try:
         result = runner(
             ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, timeout=5, check=False, **extra,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
@@ -848,8 +851,9 @@ def run_wrapped(vault, name, cmd, *, log_file=None, cleanup_task=None, task_back
             target_log = tmp_log
         else:
             target_log = log_path
+        win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         with target_log.open("wb") as lf:
-            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env, **win_kw)
             rc = proc.wait()
         try:
             with target_log.open("rb") as rf:

@@ -95,6 +95,8 @@ def snapshot(paper: Path) -> dict[str, float]:
 
 
 def notify(title: str, body: str) -> None:
+    if os.name != "nt" or os.environ.get("RDS_TOAST_NOTIFY", "").strip() != "1":
+        return
     esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
     ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
           "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;"
@@ -254,7 +256,7 @@ def watchexec_command(papers: list[Path], *, quiet: float, fix: bool, vault: Pat
 
 def _watch_script_mtimes() -> dict[str, int]:
     snap: dict[str, int] = {}
-    for p in (Path(__file__).resolve(), GATE, CENTER):
+    for p in (Path(__file__).resolve(), GATE, GATE.with_name("paper_gate_checks.py"), CENTER):
         try:
             snap[str(p)] = p.stat().st_mtime_ns
         except OSError:
@@ -309,7 +311,8 @@ def main(argv: list[str] | None = None) -> int:
     if not a.poll:
         we_cmd = watchexec_command(papers, quiet=a.quiet, fix=a.fix, vault=a.vault)
         if we_cmd is not None:
-            return subprocess.run(we_cmd, check=False).returncode
+            win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            return subprocess.run(we_cmd, check=False, **win_kw).returncode
     try:
         fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
@@ -320,7 +323,8 @@ def main(argv: list[str] | None = None) -> int:
                 alive = (time.time() - LOCK.stat().st_mtime) < 2.0
             elif os.name == "nt":
                 out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True,
-                                     encoding="mbcs", errors="replace").stdout
+                                     encoding="mbcs", errors="replace",
+                                     creationflags=subprocess.CREATE_NO_WINDOW).stdout
                 alive = str(pid) in (out or "")  # tasklist speaks the console code page (GBK here)
             else:
                 try:

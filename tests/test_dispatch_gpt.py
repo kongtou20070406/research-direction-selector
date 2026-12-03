@@ -341,3 +341,21 @@ def test_session_abort_and_protected_tamper(workspace, tmp_path, capsys):
     assert "ABORTED multi-2" in capsys.readouterr().out
     assert not (sdir / "multi-2").exists()
 
+
+def test_session_begin_claims_and_accept_releases_sessions_board(workspace, tmp_path, capsys):
+    repo, prompt = workspace
+    (repo / ".agents").mkdir(exist_ok=True)
+    sdir = tmp_path / "sessions"
+    assert dispatch_gpt.main([
+        "--session-begin", "--session-dir", str(sdir),
+        "--repo", str(repo), "--task-id", "scoped-1",
+        "--allow", "worker.py", "--protect", "test_worker.py",
+        "--prompt-file", str(prompt), "--skip-pytest",
+    ]) == 0
+    capsys.readouterr()
+    active = dispatch_gpt.sessions.load_active(repo)
+    assert any(s["id"] == "worker:scoped-1" and s["scope"] == ["worker.py"] for s in active)
+    (repo / "worker.py").write_text("VALUE = 99\n", encoding="utf-8")
+    assert dispatch_gpt.main(["--session-accept", "--session-dir", str(sdir), "--task-id", "scoped-1"]) == 0
+    assert all(s["id"] != "worker:scoped-1" for s in dispatch_gpt.sessions.load_active(repo))
+

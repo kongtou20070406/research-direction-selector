@@ -59,7 +59,7 @@ def is_link(p: Path) -> bool:
 def make_link(link: Path, target: Path) -> None:
     link.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
     else:
         os.symlink(target, link, target_is_directory=True)
 
@@ -99,7 +99,8 @@ def link_state(link: Path, target: Path) -> str:
 
 
 def git(*args: str, repo: Path = REPO) -> str:
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
+    win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", **win_kw)
     return r.stdout.strip() if r.returncode == 0 else ""
 
 

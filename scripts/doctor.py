@@ -29,6 +29,68 @@ else:
 GATE_SCRIPTS = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts"
 EXTRAS_COLLAB = Path(__file__).resolve().parents[1] / "extras/collab"
 TASKS: tuple[str, ...] = ()
+_PARALLEL_WRAPPER_RE = re.compile(
+    r"^(?:colab[_-].+|run[_-]colab.*|sniper.*|grab[_-]colab.*)\.sh$",
+    re.IGNORECASE,
+)
+_WRAPPER_IGNORED_DIRS = frozenset({".git", "archive", "_archive", "legacy", "old", "tests", "external", "patches"})
+_PATCH_TAG_RE = re.compile(r"@rds-patch\b([^\n]*)")
+_PATCH_KV_RE = re.compile(r"\b([a-z_]+)=(\"[^\"]*\"|'[^']*'|[^\s]+)")
+_STALE_PATCH_DAYS = 30
+
+
+def _scan_parallel_wrappers(project: Path) -> list[str]:
+    found: list[str] = []
+    roots = [project]
+    if (project / "scripts").is_dir():
+        roots.append(project / "scripts")
+    seen: set[str] = set()
+    for base in roots:
+        it = base.glob("*.sh") if base == project else base.rglob("*.sh")
+        for p in it:
+            if not p.is_file() or p.name.lower() == "colab_runner.sh":
+                continue
+            try:
+                rel = p.relative_to(project)
+            except ValueError:
+                continue
+            if any(part.lower() in _WRAPPER_IGNORED_DIRS for part in rel.parts[:-1]):
+                continue
+            if _PARALLEL_WRAPPER_RE.match(p.name):
+                posix = rel.as_posix()
+                if posix not in seen:
+                    seen.add(posix)
+                    found.append(posix)
+    return sorted(found)
+
+
+def _scan_project_patches(project: Path, *, ref_today: dt.date) -> tuple[list[str], list[str]]:
+    patch_dir = project / ".agents" / "patches"
+    if not patch_dir.is_dir():
+        return [], []
+    labels: list[str] = []
+    proposals: list[str] = []
+    for p in sorted(patch_dir.iterdir()):
+        if not p.is_file() or p.name.startswith(".") or p.name.lower() == "readme.md":
+            continue
+        head = "\n".join(p.read_text(encoding="utf-8", errors="ignore").splitlines()[:15])
+        m = _PATCH_TAG_RE.search(head)
+        if not m:
+            labels.append(f"{p.name}[untagged]")
+            proposals.append(f"tag project patch .agents/patches/{p.name} with @rds-patch (project/id/date/reason/promote_if)")
+            continue
+        meta = {k: v.strip("\"'") for k, v in _PATCH_KV_RE.findall(m.group(1))}
+        pid = meta.get("id") or p.stem
+        raw_date = meta.get("date", "")[:10]
+        labels.append(f"{pid}[{raw_date or '?'}]")
+        if raw_date:
+            try:
+                age_days = (ref_today - dt.date.fromisoformat(raw_date)).days
+                if age_days > _STALE_PATCH_DAYS:
+                    proposals.append(f"review stale project patch {pid} ({age_days}d): promote to rds-v7 core or retire")
+            except ValueError:
+                pass
+    return labels, proposals
 
 
 @cache
@@ -175,9 +237,10 @@ foreach ($name in @({names})) {{
     }}
 }}
 """
+    win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **win_kw,
     )
     if result.returncode:
         return "FAIL", [result.stderr.strip() or f"PowerShell exited {result.returncode}"]
@@ -245,6 +308,18 @@ def _retro(project: Path, *, retro_days: int = 14, today: dt.date | None = None)
         details.append(f"project glue scripts: {len(py_files)} files, {py_lines} lines")
         if len(py_files) > 15 or py_lines > 4000:
             proposals.append(f"prune project glue ({len(py_files)} scripts / {py_lines} lines -> declarative config)")
+
+    wrappers = _scan_parallel_wrappers(project)
+    if wrappers:
+        details.append(f"parallel colab wrappers: {len(wrappers)} ({', '.join(wrappers[:4])})")
+        proposals.append(
+            f"replace ad-hoc Colab wrappers ({', '.join(wrappers[:3])}) with colab_hub.py submit or tagged .agents/patches/"
+        )
+
+    patch_labels, patch_proposals = _scan_project_patches(project, ref_today=ref_today)
+    if patch_labels:
+        details.append(f"project patches: {len(patch_labels)} ({', '.join(patch_labels[:4])})")
+        proposals.extend(patch_proposals)
 
     cfg_path = experience_brief.find_config(project)
     if cfg_path is not None:

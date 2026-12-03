@@ -1,9 +1,9 @@
-"""Run an independent parallel multi-persona reviewer stress-test (friendly / fair / hostile).
+"""Run an independent parallel dual-persona reviewer stress-test (fair / hostile).
 
 Replaces ad-hoc scratch reviewer prompts across paper projects with a single reproducible CLI:
 
     python skills/paper-write/scripts/review_panel.py <paper_dir_or_file> --out-dir <out> \
-        [--personas friendly,fair,hostile] [--venue ICML] [--model independent-reviewer] [--dry-run]
+        [--personas fair,hostile] [--venue ICML] [--model independent-reviewer] [--dry-run]
 
 Each persona runs in an isolated read-only reviewer session without seeing the other reviewers'
 reports or any author verdict, returns structured JSON + evidence, and is aggregated into
@@ -60,7 +60,7 @@ PERSONAS: dict[str, dict[str, str]] = {
     },
 }
 
-DEFAULT_PERSONAS = ("friendly", "fair", "hostile")
+DEFAULT_PERSONAS = ("fair", "hostile")
 MAX_BUNDLE_CHARS = 90000
 
 

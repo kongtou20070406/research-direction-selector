@@ -20,6 +20,21 @@ Never hand-roll ad-hoc `colab_job_vN.sh` wrappers or edit a running `.sh` script
 - **Runner resilience (`scripts/colab_runner.sh`)**:
   - Runs isolated `$STAGE` `--smoke` with `--expect-ckpt` / `--expect-json` before renting GPU time.
   - Local `TERM`/`HUP` detaches without killing the live remote VM so `colab_hub.py` auto-reattaches via `--reattach` and salvages `_salvaged/` artifacts before cleanup.
+  - All background daemons and watchers suppress Windows console flashes (`CREATE_NO_WINDOW`) and keep Toast notifications silent by default (set `RDS_TOAST_NOTIFY=1` only if desktop banners are explicitly wanted).
+
+### 1.1 Private Dataset Cache Template (`rclone` + `$COLAB_CACHE_DIR`)
+
+For 2–10 GB private datasets that cannot use public HuggingFace CDN mirrors, keep credentials outside git and pull once into the warm-lease persistent cache (`/content/_cache`, exported as `$COLAB_CACHE_DIR`):
+
+1. **One-time local setup** (outside any repo): install `rclone` (`winget install Rclone.Rclone` or Linux package manager), run `rclone config` to create a named remote (e.g. `gdrive`), and upload archives to `gdrive:rds_datasets/<dataset>.zip`.
+2. **Pass a read-only config at submit time** via `--extra-pack` + idempotent `--setup-cmd` (skips download when `.ready` already exists on a reused warm VM):
+   ```bash
+   python skills/research-gate/scripts/colab_hub.py submit --gpus A100,G4 \
+     --repo-root <repo> --script <train.py> --out-dir <out> \
+     --extra-pack "<local_rclone_conf>::.rclone.conf" \
+     --setup-cmd 'if [ ! -f "$COLAB_CACHE_DIR/ds.ready" ]; then command -v rclone >/dev/null || (curl -fsSL https://rclone.org/install.sh | bash); rclone --config .rclone.conf copy gdrive:rds_datasets/ds.zip "$COLAB_CACHE_DIR/" && unzip -qo "$COLAB_CACHE_DIR/ds.zip" -d "$COLAB_CACHE_DIR/ds" && touch "$COLAB_CACHE_DIR/ds.ready"; fi'
+   ```
+   Never commit `.rclone.conf` or tokens to git; keep them under `~/.config/rclone/` and pass read-only via `--extra-pack` only when a job needs private remote storage.
 
 ## 2. Local Preflight, Guards, and Nightly Sync
 
@@ -38,3 +53,11 @@ Never hand-roll ad-hoc `colab_job_vN.sh` wrappers or edit a running `.sh` script
   2. Run as many interactive debugging turns as needed in the child thread.
   3. Run automated acceptance & ledger logging: `python scripts/dispatch_gpt.py --session-accept --task-id <id> [--worker-claim PASS] [--evidence <report.md>]` (keeps session state if rejected so the worker can fix and re-verify; clears state on `ACCEPTED`).
   4. Inspect or discard pending sessions with `--session-list` / `--session-abort --task-id <id>`.
+
+## 4. Parallel Session Write-Scope Board (`scripts/sessions.py`)
+
+When multiple tabs work in the same repo, claim the write scope before editing shared directories (`dispatch_gpt.py` claims and releases worker scopes automatically):
+
+- Claim: `python scripts/sessions.py claim <session_or_task_id> --project <repo> --task "<short summary>" --scope <dir_or_file ...>`
+- Check / list / release: `python scripts/sessions.py list --project <repo>` · `python scripts/sessions.py release <id> --project <repo>`
+- Active claims and overlap warnings surface automatically in the next turn's project brief (`experience_brief.py`).

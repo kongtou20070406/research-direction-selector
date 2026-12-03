@@ -90,11 +90,12 @@ def run_nightly(vault: Path, *, today: str | None = None, skip_colab: bool = Fal
     # 3. Best-effort Colab + local GPU state refresh
     if not skip_colab:
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         try:
             proc = subprocess.run(
                 [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(HERE / "colab_hub.py"),
                  "--vault", str(vault), "status"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35, env=env, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35, env=env, check=False, **win_kw,
             )
             summary["colab"] = "ok" if proc.returncode == 0 else f"warn(rc={proc.returncode})"
         except (OSError, subprocess.TimeoutExpired) as exc:

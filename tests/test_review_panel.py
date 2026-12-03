@@ -13,7 +13,7 @@ rp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rp)
 
 
-def test_review_panel_parallel_three_personas_and_priority_sort(tmp_path, capsys):
+def test_review_panel_parallel_dual_personas_and_priority_sort(tmp_path, capsys):
     paper = tmp_path / "paper"
     sec = paper / "latex" / "sections_en"
     sec.mkdir(parents=True)
@@ -23,21 +23,18 @@ def test_review_panel_parallel_three_personas_and_priority_sort(tmp_path, capsys
 
     assert rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML", "--dry-run"]) == 0
     dry = json.loads(capsys.readouterr().out)
-    assert dry["personas"] == ["friendly", "fair", "hostile"]
+    assert dry["personas"] == ["fair", "hostile"]
     assert len(dry["files"]) == 2 and len(dry["manuscript_sha"]) == 16
 
     responses = {
-        "friendly": {
-            "score_10": 8, "decision": "Accept", "confidence_5": 4,
-            "one_line_summary": "Clean mechanism with solid gains.",
-            "strengths": ["Clear Fig 1"],
-            "objections": [{"severity": "minor", "issue": "Clarify gamma schedule", "location": "§3", "defense_or_exp": "Add 1 sentence"}],
-        },
         "fair": {
             "score_10": 6, "decision": "Weak Accept", "confidence_5": 4,
             "one_line_summary": "Promising but needs 3-seed CIs.",
             "strengths": ["Strong Push-T results"],
-            "objections": [{"severity": "major", "issue": "Add 3-seed wall-clock column", "location": "Table 2", "defense_or_exp": "Measure 3 seeds"}],
+            "objections": [
+                {"severity": "major", "issue": "Add 3-seed wall-clock column", "location": "Table 2", "defense_or_exp": "Measure 3 seeds"},
+                {"severity": "minor", "issue": "Clarify gamma schedule", "location": "§3", "defense_or_exp": "Add 1 sentence"},
+            ],
         },
         "hostile": {
             "score_10": 3, "decision": "Reject", "confidence_5": 5,
@@ -57,6 +54,7 @@ def test_review_panel_parallel_three_personas_and_priority_sort(tmp_path, capsys
     rc = rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML"], runner=fake_runner)
     assert rc == 0
     summary = json.loads((out_dir / "panel_summary.json").read_text(encoding="utf-8"))
+    assert [r["persona"] for r in summary["reviews"]] == ["fair", "hostile"]
     assert [o["severity"] for o in summary["prioritized_objections"]] == ["fatal", "major", "minor"]
     assert summary["prioritized_objections"][0]["persona"] == "hostile"
     md = (out_dir / "panel_summary.md").read_text(encoding="utf-8")
