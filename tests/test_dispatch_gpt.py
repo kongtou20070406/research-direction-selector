@@ -282,3 +282,62 @@ def test_profile_resolves_skill_model_and_extra_refs(workspace, tmp_path, monkey
     assert rc == 0
     assert seen["model"] == "custom-astra-v1"
     assert "# Private Gallery Index" in seen["input"]
+
+
+def test_session_begin_retry_after_rejection_then_accept_cleans_up(workspace, tmp_path, capsys):
+    repo, prompt = workspace
+    sdir = tmp_path / "sessions"
+    ledger = tmp_path / "exp.jsonl"
+
+    rc = dispatch_gpt.main([
+        "--session-begin", "--session-dir", str(sdir),
+        "--repo", str(repo), "--task-id", "multi-1",
+        "--allow", "worker.py", "--protect", "test_worker.py",
+        "--prompt-file", str(prompt), "--pytest-target", "test_worker.py",
+        "--ledger", str(ledger),
+    ])
+    assert rc == 0
+    started = json.loads(capsys.readouterr().out)
+    assert started["status"] == "ACTIVE" and started["task_id"] == "multi-1"
+    prompt_text = Path(started["prompt_file"]).read_text(encoding="utf-8")
+    assert "Scope: allow=[worker.py] | protect=[test_worker.py]" in prompt_text
+
+    assert dispatch_gpt.main(["--session-list", "--session-dir", str(sdir)]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [item["task_id"] for item in listed] == ["multi-1"]
+
+    extra = repo / "stray.py"
+    extra.write_text("X = 1\n", encoding="utf-8")
+    (repo / "worker.py").write_text("VALUE = 7\n", encoding="utf-8")
+    rc_bad = dispatch_gpt.main(["--session-accept", "--session-dir", str(sdir), "--task-id", "multi-1", "--worker-claim", "PASS"])
+    assert rc_bad == 1
+    out_bad = capsys.readouterr().out
+    assert "Verdict: REJECTED" in out_bad and "Session retained" in out_bad
+    assert (sdir / "multi-1" / "meta.json").is_file()
+
+    extra.unlink()
+    rc_ok = dispatch_gpt.main(["--session-accept", "--session-dir", str(sdir), "--task-id", "multi-1", "--worker-claim", "PASS"])
+    assert rc_ok == 0
+    out_ok = capsys.readouterr().out
+    assert "Verdict: ACCEPTED" in out_ok
+    assert not (sdir / "multi-1").exists()
+    rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert rows[-1]["verdict"] == "ACCEPTED" and rows[-1]["task_id"] == "multi-1"
+
+
+def test_session_abort_and_protected_tamper(workspace, tmp_path, capsys):
+    repo, _ = workspace
+    sdir = tmp_path / "sessions"
+    assert dispatch_gpt.main([
+        "--session-begin", "--session-dir", str(sdir),
+        "--repo", str(repo), "--task-id", "multi-2",
+        "--allow", "worker.py", "--protect", "test_worker.py", "--skip-pytest",
+    ]) == 0
+    capsys.readouterr()
+    (repo / "test_worker.py").write_text("def test_smoke():\n    assert 1 == 1\n", encoding="utf-8")
+    assert dispatch_gpt.main(["--session-accept", "--session-dir", str(sdir), "--task-id", "multi-2"]) == 1
+    assert "test_tampering" in capsys.readouterr().out
+    assert dispatch_gpt.main(["--session-abort", "--session-dir", str(sdir), "--task-id", "multi-2"]) == 0
+    assert "ABORTED multi-2" in capsys.readouterr().out
+    assert not (sdir / "multi-2").exists()
+
