@@ -67,3 +67,26 @@ def test_stage2_oof_leak_and_tuning_stall_gates(tmp_path):
     improving = tmp_path / "improving.jsonl"
     improving.write_text('{"val_score": 97.10}\n{"val_score": 97.30}\n{"val_score": 97.65}\n', encoding="utf-8")
     assert probe.main(["--check-stall-history", str(improving), "--min-delta", "0.05"]) == 0
+
+
+def test_stage2_table_plan_gate_blocks_incomplete_and_exempts_explore(tmp_path):
+    assert probe.main(["--stage", "explore"]) == 0
+    assert probe.main(["--stage", "stage1"]) == 0
+
+    incomplete = tmp_path / "incomplete_card.md"
+    incomplete.write_text("# Card 099\nRun another training sweep on our model.\n", encoding="utf-8")
+    rep_bad = probe.check_stage2_table_plan(incomplete, stage="stage2")
+    assert rep_bad["ok"] is False
+    assert {"table_or_claim_ref", "matched_baselines", "metric_direction", "seed_or_compute_protocol"} <= set(rep_bad["missing"])
+    assert probe.main(["--check-table-plan", str(incomplete)]) == 1
+
+    complete = tmp_path / "TABLE_PLAN.md"
+    complete.write_text(
+        "# Table 1 Main Comparison\n"
+        "- Primary metric: F1 (↑) and latency (ms ↓) across 3-seed FP32 runs.\n"
+        "- Matched baselines: U-Net, T=1 control, and Hard-Window ablation.\n",
+        encoding="utf-8",
+    )
+    assert probe.check_stage2_table_plan(complete, stage="stage2")["ok"] is True
+    assert probe.main(["--check-table-plan", str(complete)]) == 0
+    assert probe.check_stage2_table_plan(None, stage="stage2", repo_root=tmp_path)["ok"] is True

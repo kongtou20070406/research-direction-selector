@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -166,6 +167,74 @@ def check_tuning_stall(
     }
 
 
+_TABLE_REF_RE = re.compile(
+    r"\b(?:Table|Tab\.?|Figure|Fig\.?)\s*\d+\b|表\s*\d+|主表|图\s*\d+|\b(?:Claim|Contribution)\b|核心贡献|论文表",
+    re.I,
+)
+_BASELINE_RE = re.compile(
+    r"\b(?:baseline|control|SOTA|ablation|zero-action|T\s*=\s*1)\b|基线|对照|消融|零动作|\\begin\{tabular\}",
+    re.I,
+)
+_METRIC_DIR_RE = re.compile(
+    r"[↑↓]|\\(?:up|down)arrow|\b(?:higher|lower)\s+is\s+better\b|越大越好|越小越好|越高越好|越低越好",
+    re.I,
+)
+_PROTOCOL_RE = re.compile(
+    r"\b(?:seeds?|3-seed|FP32|BF16|ms|latency|VRAM|FLOPs|MACs|E\[T\])\b|种子|三种子|时延|显存|算力",
+    re.I,
+)
+
+
+def check_stage2_table_plan(
+    plan_path: Path | None,
+    *,
+    stage: str = "stage2",
+    repo_root: Path | None = None,
+) -> dict:
+    """Require Stage-2 formal runs to lock main-table mapping, baselines, metric direction, and seed/compute protocol."""
+    stage_norm = (stage or "stage2").strip().lower()
+    if stage_norm in {"explore", "stage1"}:
+        return {"ok": True, "mode": "stage2_table_plan", "stage": stage_norm, "exempt": True, "missing": [], "action": "OK"}
+    resolved = plan_path
+    if resolved is None and repo_root is not None:
+        for rel in ("TABLE_PLAN.md", "docs/table_plan.md", "NOTEBOOK.md"):
+            cand = repo_root / rel
+            if cand.is_file():
+                resolved = cand
+                break
+    if resolved is None or not resolved.is_file():
+        return {
+            "ok": False,
+            "mode": "stage2_table_plan",
+            "stage": "stage2",
+            "plan_path": str(resolved) if resolved else "",
+            "missing": ["table_plan_file"],
+            "action": (
+                "Create TABLE_PLAN.md or pass --table-plan <card_or_md> locking Table 1..N mapping, "
+                "matched baselines, metric direction (↑/↓), and seed/compute protocol before Stage-2 runs"
+            ),
+        }
+    text = resolved.read_text(encoding="utf-8-sig", errors="replace")
+    missing: list[str] = []
+    if not _TABLE_REF_RE.search(text):
+        missing.append("table_or_claim_ref")
+    md_table_rows = re.findall(r"(?m)^\s*\|.+\|\s*$", text)
+    if not _BASELINE_RE.search(text) and len(md_table_rows) < 4:
+        missing.append("matched_baselines")
+    if not _METRIC_DIR_RE.search(text):
+        missing.append("metric_direction")
+    if not _PROTOCOL_RE.search(text):
+        missing.append("seed_or_compute_protocol")
+    return {
+        "ok": not missing,
+        "mode": "stage2_table_plan",
+        "stage": "stage2",
+        "plan_path": str(resolved),
+        "missing": missing,
+        "action": "OK" if not missing else f"Lock Stage-2 main-table skeleton before multi-seed GPU runs (missing: {', '.join(missing)})",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--train", type=Path, default=None, help="Training .npz trajectory file")
@@ -183,7 +252,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-delta", type=float, default=0.005)
     ap.add_argument("--window", type=int, default=2)
     ap.add_argument("--lower-is-better", action="store_true")
+    ap.add_argument("--check-table-plan", type=Path, default=None, help="Verify Stage-2 main-table skeleton / card alignment")
+    ap.add_argument("--stage", choices=("explore", "stage1", "stage2"), default="stage2")
     args = ap.parse_args(argv)
+    if args.check_table_plan is not None or args.stage in ("explore", "stage1"):
+        if args.check_table_plan is not None or (args.train is None and args.eval is None and not args.check_oof_gap and args.check_stall_history is None):
+            rep = check_stage2_table_plan(args.check_table_plan, stage=args.stage)
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            return 0 if rep["ok"] else 1
     if args.check_oof_gap:
         if args.train_score is None or args.val_score is None:
             ap.error("--check-oof-gap requires --train-score and --val-score")

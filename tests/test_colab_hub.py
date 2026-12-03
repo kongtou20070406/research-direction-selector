@@ -719,5 +719,44 @@ def test_submit_then_eval_chains_warm_eval_job(tmp_path, capsys):
     assert "eval.py" in ev["pack"]
 
 
+def test_submit_stage2_requires_table_plan_while_explore_is_exempt(tmp_path, capsys):
+    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "train.py").write_text("print('train')\n", encoding="utf-8")
+    hub_dir = tmp_path / "hub"
+
+    # Default explore mode submits freely without a table plan.
+    assert hub["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--out-dir", str(tmp_path / "out1"),
+        "--gpus", "L4", "--no-smoke", "--no-dispatch", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    # Stage-2 formal submit without TABLE_PLAN.md or --table-plan blocks cleanly (exit 2).
+    rc_bad = hub["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--out-dir", str(tmp_path / "out2"),
+        "--gpus", "L4", "--stage", "stage2", "--no-smoke", "--no-dispatch",
+    ])
+    assert rc_bad == 2
+    assert "table_plan_file" in capsys.readouterr().err
+
+    # Once a valid main-table plan is provided, Stage-2 submit succeeds.
+    plan = repo / "TABLE_PLAN.md"
+    plan.write_text(
+        "# Table 1 主表骨架\n- 指标：F1 ↑、端到端时延 ms ↓（三种子 FP32）\n- 同配方基线：U-Net、T=1 对照\n",
+        encoding="utf-8",
+    )
+    rc_ok = hub["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "train.py", "--out-dir", str(tmp_path / "out3"),
+        "--gpus", "L4", "--stage", "stage2", "--no-smoke", "--no-dispatch", "--json",
+    ])
+    assert rc_ok == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "queued"
+
+
 
 

@@ -252,6 +252,8 @@ def _parser():
     submit.add_argument("--input-shape", default="")
     submit.add_argument("--dtype", default="bf16")
     submit.add_argument("--strategy", choices=STRATEGIES, default=STRATEGIES[0])
+    submit.add_argument("--stage", choices=("explore", "stage1", "stage2"), default="explore")
+    submit.add_argument("--table-plan", type=Path, default=None)
     submit.add_argument("--smoke", action=argparse.BooleanOptionalAction, default=True)
     submit.add_argument("--smoke-args", default="--smoke")
     for flag in ("--expect-ckpt", "--expect-json", "--no-dispatch", "--no-daemon"):
