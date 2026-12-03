@@ -15,7 +15,7 @@ if [[ "$PYTHON_BIN" == python3 ]] && ! command -v python3 >/dev/null 2>&1; then 
 
 REPO_ROOT=$PWD SCRIPT_REL="" SCRIPT_ARGS="" PACK_SPEC="" EXTRA_PACK="" DATA_FILES="" PIP_PACKAGES="" SETUP_CMD="" OUT_DIR=""
 GPU=L4 SNIPE_GPUS="" SNIPE_WAIT=0 SNIPE_INTERVAL=45 STRICT_GPU=0 HIGH_MEM=0
-DO_SMOKE=1 SMOKE_ARGS=--smoke EXPECT_CKPT=0 EXPECT_JSON=0 TIMEOUT=14400 POLL_SEC=45
+DO_SMOKE=1 SMOKE_ARGS=--smoke EXPECT_CKPT=0 EXPECT_JSON=0 TIMEOUT=14400 POLL_SEC=45 MAX_POLL_FAILURES="${COLAB_RUNNER_MAX_POLL_FAILURES:-20}"
 SESSION="colab_run_$(date +%H%M%S)_$$" TARGET_ACCOUNT="" USE_POOL=auto NOTIFY_LABEL="" NO_NOTIFY=0
 KEEP_SESSION=0 REMOTE_DIR="" ADOPT_SESSION=0 REATTACH=0 STOP_ON_SIGNAL=0
 
@@ -97,6 +97,7 @@ for number in "$SNIPE_WAIT" "$SNIPE_INTERVAL" "$TIMEOUT" "$POLL_SEC"; do
   [[ "$number" =~ ^(0|[1-9][0-9]*)$ ]] || fail "seconds must be non-negative integers: $number"
 done
 (( POLL_SEC > 0 && SNIPE_INTERVAL > 0 )) || fail "poll and snipe intervals must be positive"
+[[ "$MAX_POLL_FAILURES" =~ ^[1-9][0-9]*$ ]] || fail "MAX_POLL_FAILURES must be a positive integer: $MAX_POLL_FAILURES"
 if [[ "$USE_POOL" == auto ]]; then
   USE_POOL=0
   if command -v "$COLAB_POOL" >/dev/null 2>&1; then USE_POOL=1; fi
@@ -629,7 +630,7 @@ while true; do
     RUNNING) poll_failures=0 ;;
     *) poll_failures=$((poll_failures + 1)) ;;
   esac
-  (( poll_failures < 3 )) || fail "worker status unavailable after $poll_failures attempts"
+  (( poll_failures < MAX_POLL_FAILURES )) || fail "worker status unavailable after $poll_failures attempts"
   if [[ -n "$sync" && "$sync" != "$last_sync" ]]; then
     mkdir -p "$OUT_ABS/_checkpoints"
     if run_session_with_timeout 180 download "${REMOTE}_checkpoints.tar.gz" "$TMP_WORK/checkpoints.tar.gz" &&

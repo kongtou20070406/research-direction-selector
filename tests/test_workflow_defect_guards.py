@@ -322,3 +322,80 @@ def test_command_center_wait_gpu_idle_and_smoke_gate(tmp_path, monkeypatch):
     record = json.loads((vault / "知识库/_数据" / center.LOCAL_GPU_FILE).read_text(encoding="utf-8"))
     assert record["status"] == "fail" and "zero valid" in record["summary"]
     assert "本地 GPU missing_json fail" in (vault / center.PAGE).read_text(encoding="utf-8")
+
+
+def test_colab_runner_poll_failure_tolerance(tmp_path):
+    raw = COLAB_RUNNER.read_bytes()
+    assert b"\r\n" not in raw
+    source = raw.decode("utf-8")
+    assert 'MAX_POLL_FAILURES="${COLAB_RUNNER_MAX_POLL_FAILURES:-20}"' in source
+    assert '(( poll_failures < MAX_POLL_FAILURES ))' in source
+    bash = _bash_command()
+    if not bash:
+        return
+
+    def _run_with_poll_faults(run_dir, fail_count, extra_env=""):
+        script = _write(run_dir / "ok.py", """
+            import argparse
+            from pathlib import Path
+            ap = argparse.ArgumentParser()
+            ap.add_argument("--out-dir", type=Path)
+            args = ap.parse_args()
+            (args.out_dir / "done.json").write_text('{"ok": true}\\n', encoding="utf-8")
+            """)
+        shim = _mock_pool(run_dir)
+        pool_py = shim.with_name("pool.py")
+        orig = pool_py.read_text(encoding="utf-8")
+        # Inject fail_count transient poll failures right after start.py exec
+        inject = dedent(f"""
+            elif action == "exec":
+                log("exec")
+                src_text = Path(extra[extra.index("-f") + 1]).read_text(encoding="utf-8")
+                if 'module["control"]("poll"' in src_text:
+                    cnt_p = base / "poll_fail_cnt.txt"
+                    seen = int(cnt_p.read_text()) if cnt_p.is_file() else 0
+                    if seen < {fail_count}:
+                        cnt_p.write_text(str(seen + 1))
+                        sys.exit(124)
+                source = src_text.replace("/content", content.as_posix())
+                sys.exit(subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", source]).returncode)
+        """)
+        patched = re.sub(
+            r'elif action == "exec":.*?elif action == "download":',
+            lambda _: inject.lstrip("\n") + 'elif action == "download":',
+            orig,
+            flags=re.S,
+        )
+        assert patched != orig
+        pool_py.write_text(patched, encoding="utf-8", newline="\n")
+
+        def shell_path(path):
+            if len(bash) == 1:
+                return path.as_posix()
+            return subprocess.check_output([bash[0], "--exec", "wslpath", "-a", path.as_posix()],
+                                           text=True, timeout=10).strip()
+
+        python = Path(sys.executable).as_posix() if len(bash) == 1 else "python3"
+        setup = (f'export PATH="/usr/bin:/bin:$PATH" COLAB_POOL="$1" MOCK_POOL="$2" PYTHON_BIN="$3" '
+                 f'MSYS2_ARG_CONV_EXCL="/content/" {extra_env}; shift 3; exec bash "$@"')
+        return subprocess.run(
+            [*bash, "-c", setup, "bash", shell_path(shim), shell_path(pool_py), python,
+             shell_path(COLAB_RUNNER), "--repo-root", shell_path(run_dir), "--script", script.name,
+             "--pack", script.name, "--out-dir", shell_path(run_dir / "out"), "--use-pool",
+             "--no-smoke", "--no-notify", "--poll-sec", "1", "--timeout", "30", "--session", "polltest"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
+        )
+
+    # Positive: 4 consecutive lock timeouts (> old limit 3) recover cleanly under default 20
+    pos = _run_with_poll_faults(tmp_path / "pos", fail_count=4)
+    assert pos.returncode == 0, pos.stderr + pos.stdout
+    assert (tmp_path / "pos" / "out" / "done.json").is_file()
+
+    # Negative: explicit cap=2 fails with exact error after 2 consecutive failures
+    neg = _run_with_poll_faults(tmp_path / "neg", fail_count=5, extra_env="COLAB_RUNNER_MAX_POLL_FAILURES=2")
+    assert neg.returncode != 0 and "worker status unavailable after 2 attempts" in neg.stderr, neg.stderr
+
+    # Invalid value rejected before GPU allocation
+    bad = _run_with_poll_faults(tmp_path / "bad", fail_count=0, extra_env="COLAB_RUNNER_MAX_POLL_FAILURES=0")
+    assert bad.returncode != 0 and "MAX_POLL_FAILURES must be a positive integer" in bad.stderr, bad.stderr
+
