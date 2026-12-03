@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -269,10 +270,15 @@ def run_pytest(repo_root: Path, python_exe: str, target: str) -> dict:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    target_args = (
+        [target]
+        if (repo_root / target.split("::", 1)[0]).exists()
+        else (shlex.split(target, posix=(os.name != "nt")) or [target])
+    )
     with tempfile.TemporaryDirectory(prefix="worker_hyp_") as hyp_dir:
         env["HYPOTHESIS_STORAGE_DIRECTORY"] = hyp_dir
         proc = subprocess.run(
-            [python_exe, "-E", "-s", "-X", "utf8", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", target],
+            [python_exe, "-E", "-s", "-X", "utf8", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", *target_args],
             cwd=repo_root,
             env=env,
             capture_output=True,

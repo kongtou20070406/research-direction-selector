@@ -13,6 +13,28 @@ rp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rp)
 
 
+def test_review_panel_applies_active_boost_defaults(tmp_path, capsys, monkeypatch):
+    paper = tmp_path / "paper.md"
+    paper.write_text("# Manuscript\nAn abstract for review.\n", encoding="utf-8")
+    monkeypatch.delenv("RDS_LOCAL_OVERRIDES", raising=False)
+    args = [str(paper), "--out-dir", str(tmp_path / "out"), "--dry-run"]
+    for until, personas, effort in [
+        ("2099-01-01", ["friendly", "fair", "hostile"], "xhigh"),
+        ("2020-01-01", ["fair", "hostile"], "high"),
+    ]:
+        profile = tmp_path / f"profile-{until}.json"
+        profile.write_text(json.dumps({"gpt_boost": {"until": until}}), encoding="utf-8")
+        monkeypatch.setenv("RDS_PROFILE", str(profile))
+        assert rp.main(args) == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["personas"] == personas and plan["effort"] == effort
+
+    monkeypatch.setenv("RDS_PROFILE", str(tmp_path / "profile-2099-01-01.json"))
+    assert rp.main([*args, "--personas", "friendly", "--effort", "medium"]) == 0
+    explicit = json.loads(capsys.readouterr().out)
+    assert explicit["personas"] == ["friendly"] and explicit["effort"] == "medium"
+
+
 def test_review_panel_parallel_dual_personas_and_priority_sort(tmp_path, capsys):
     paper = tmp_path / "paper"
     sec = paper / "latex" / "sections_en"

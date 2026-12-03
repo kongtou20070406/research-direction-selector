@@ -1,8 +1,33 @@
-# Narrative-to-Object Figure Workflow (4-Stage Protocol)
+# Narrative-to-Object Figure Workflow & Universal Design Axioms
 
-Turn manuscript claims into figures that *visually show* the mechanism, geometry, or data in action—avoiding isolated curve dumps, SaaS infographic cards, and empty text-box wiring diagrams.
+> “Graphical excellence consists of complex ideas communicated with clarity, precision, and efficiency. Graphical excellence is that which gives to the viewer the greatest number of ideas in the shortest time with the least ink in the smallest space.” / “Above all else show the data.”
+> — **Edward R. Tufte**, *The Visual Display of Quantitative Information* (1983)
+>
+> “Clutter and confusion are failures of design, not attributes of information.” / “To clarify, add detail.” / “...avoiding catastrophe becomes the first principle in bringing color to information: Above all, do no harm.”
+> — **Edward R. Tufte**, *Envisioning Information* (1990)
+>
+> “Design discipline is above and beyond any style. ... One should not confuse discipline and methodological rigorousness with a dogma, and it is erroneous to counteract discipline with arbitrariness, in favor of freedom.” / “The grid represents the basic condition of discipline in graphic design. It is not a cage that restricts; it is the invisible scaffolding that liberates the mind from chaos.”
+> — **Massimo Vignelli**, *The Vignelli Canon* (2010)
+>
+> “Good design is as little as possible. Less, but better – because it concentrates on the essential aspects, and the products are not burdened with non-essentials.”
+> — **Dieter Rams**, *Ten Principles for Good Design* (1976 / 1995)
+>
+> “The formal organisation of the surface by means of the grid, a knowledge of the rules that govern legibility (line length, word and letter spacing and so on) and the meaningful use of colour are among the tools a designer must master in order to complete his or her task in a rational and economic manner.”
+> — **Josef Müller-Brockmann**, *Grid Systems in Graphic Design* (1981)
+>
+> “Rule 5: Do Not Trust the Defaults. ... Rule 8: Avoid ‘Chartjunk’. ... Rule 9: Message Trumps Beauty.”
+> — **Nicolas P. Rougier, Michael Droettboom & Philip E. Bourne**, *PLOS Computational Biology* (2014)
 
-## Stage 0: Manuscript-Wide Storyboard (`FIGURE_STORYBOARD.md`) & Shared Style
+---
+
+## Four Universal Axioms (Discipline Over Personal Style)
+
+1. **Counter Distributional Convergence Without Style Dogma**: Unconstrained LLMs regress to generic templates (centered card grids, bubbly rounded boxes, default fonts). Commit to an explicit per-paper design system before coding—chosen to fit the *scientific subject and target venue*, never forced from a personal style habit.
+2. **1:1 Physical Column Sizing**: Author figures directly at final journal column width—**Single-column `3.3–3.5 in`**, **1.5-column `4.5–5.5 in`**, **Double-column `6.7–7.2 in`**—with `7–8 pt` print type and `0.5–1.0 pt` strokes. Never draw oversized canvases (`figsize=(14, 8)`) and shrink them in LaTeX.
+3. **Redundant Encoding & Perceptual Uniformity**: Never rely on hue alone—pair color with luminance contrast plus line style, marker shape, or direct end-labels so grayscale print and color-vision-deficient readers lose zero information. Continuous fields must follow strictly monotonic perceived lightness ($L^*$).
+4. **Message Trumps Beauty (*"To clarify, add detail"*)**: Never drop inconvenient outliers, smooth real discontinuities, truncate baselines, or strip load-bearing micro-structure just to look sparse; subtract *chartjunk* (decorative frames, drop shadows, redundant legends), never scientific evidence.
+
+## Stage 0: Manuscript-Wide Storyboard (`FIGURE_STORYBOARD.md`) & Shared Tokens
 
 Before coding any single figure, lock the whole paper's figure plan in `FIGURE_STORYBOARD.md`:
 1. **Claim–Doubt–Figure Map (One Punch per Figure)**: Assign each figure **one** primary scientific claim, **1–2 specific reviewer doubts** its geometry eliminates without prose crutches, and **cross-figure visual callbacks** (recurring state/trajectory motifs echoed from Fig. 1 to experiments).
@@ -33,7 +58,7 @@ Write a concise `fig_spec.md` (`<= 24` lines) before writing figure code:
    - **Type II / III (Math / Data)**: Author in **Matplotlib** (`templates/mpl_nature_style.py`), **never default `DejaVu Sans`**.
 2. **Strict Binding to [palettes-and-typography.md](palettes-and-typography.md)**:
    - *Typography & sharp `#000000` ink*: Ti*k*Z uses `sourcesanspro` (or venue-matched crisp sans/modern serif) + `newtxmath`; Matplotlib uses `Arial / Helvetica` (or `STIXGeneral` serif on Type II continuous-field geometry) + `mathtext.fontset = "stix"` / `"cm"`. Keep axes (`0.55 pt`), ticks, and body/sub-labels in **pure `#000000` black**—never washed-out `#64748B` / `#5C6573` gray subtext.
-   - *Restrained paper-wide palette*: Follow the unified low-saturation 1–2 accent palette (`#007257` Ours, `#D55E00` focal error/intervention, `#666666` baselines on `#FFFFFF` paper); never fall into the cliché LLM `"brick-red + slate/teal rounded card"` template.
+   - *Restrained paper-wide color card*: Lock one card per paper from `COLOR_CARDS` in [palettes-and-typography.md](palettes-and-typography.md) (`science_steel`, `nature_npg`, `icml_sage`, `siggraph_pareto`, `neurips_mechanism`, `iclr_glacier_field`, `nature_crameri`, or `depth_progression`); keep strokes in mineral-muted `S = 0.35–0.75` and fills in `S = 0.08–0.18`, never `S = 1.00` clipped RGB primaries or cliché LLM `"brick-red + slate/teal rounded card"` templates.
 3. **Four De-AI Restraint Red Lines**:
    - **Zero text or KPI stickers inside observation/render frames**: Keep raw RGB/simulator frames clean inside hairline `#B0B0B0` (`0.6 pt`) borders with math labels (`$o_t$`) outside; place key slice markers directly on axis ticks instead of floating callout text inside curves.
    - **Zero common-sense legends & `<= 1` legend cap (prefer `0`)**: Never add a legend for obvious arrows (`Forward flow ->`) or dots; use direct line-end or inline math tags.

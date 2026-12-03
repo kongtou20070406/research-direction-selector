@@ -1,9 +1,11 @@
+from datetime import date
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 
 import pytest
 
@@ -400,4 +402,222 @@ def test_interface_contract_extracts_ast_signatures_and_tests(workspace, tmp_pat
     )
     assert rc2 == 0
     assert "[TARGET INTERFACE CONTRACT" not in seen["input"]
+
+
+def test_gpt_boost_expires_at_start_of_until_date(tmp_path, monkeypatch, capsys):
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"gpt_boost": {
+        "until": "2030-01-15T00:00:00", "max_parallel": "bad", "max_rounds": None,
+    }}), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(profile))
+    monkeypatch.delenv("RDS_LOCAL_OVERRIDES", raising=False)
+    active_gpt_boost = dispatch_gpt.rds_profile.active_gpt_boost
+    active_day = date(2030, 1, 14)
+    assert active_gpt_boost(active_day) == {
+        "until": "2030-01-15", "effort": "xhigh", "max_rounds": 2, "max_parallel": 6, "full_review_panel": True,
+    }
+
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Update worker.py.", encoding="utf-8")
+    for today, effort, rounds in [(active_day, "xhigh", 2), (date(2030, 1, 15), "high", 1),
+                                  (date(2030, 1, 20), "high", 1)]:
+        if today != active_day:
+            assert active_gpt_boost(today) == {}
+        monkeypatch.setattr(dispatch_gpt.rds_profile, "active_gpt_boost", lambda: active_gpt_boost(today))
+        assert dispatch_gpt.main(arguments(tmp_path, prompt, "--dry-run")) == 0
+        dry = json.loads(capsys.readouterr().out)
+        assert f'model_reasoning_effort="{effort}"' in dry["codex"]
+        assert dry["max_rounds"] == rounds
+    assert dispatch_gpt.main(arguments(tmp_path, prompt, "--max-rounds", "0", "--dry-run")) == 1
+    assert "--max-rounds must be at least 1" in capsys.readouterr().err
+
+
+def test_explicit_local_overrides_merge_without_loading_implicit_file_under_pytest(tmp_path, monkeypatch):
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"id": "base", "gpt_boost": {"until": "2020-01-01", "effort": "medium"}}),
+                       encoding="utf-8")
+    override = tmp_path / "local_overrides.json"
+    boost = {"until": "2099-01-01", "max_parallel": 0, "max_rounds": "3"}
+    override.write_text(json.dumps({"gpt_boost": boost}), encoding="utf-8")
+    monkeypatch.setattr(dispatch_gpt.rds_profile, "LOCAL_OVERRIDES_FILE", override)
+    monkeypatch.setenv("RDS_PROFILE", str(profile))
+    monkeypatch.delenv("RDS_LOCAL_OVERRIDES", raising=False)
+    assert dispatch_gpt.rds_profile.active_gpt_boost(date(2030, 1, 14)) == {}
+    monkeypatch.setenv("RDS_LOCAL_OVERRIDES", str(override))
+    assert dispatch_gpt.rds_profile.load_profile() == {"id": "base", "gpt_boost": boost}
+    active = dispatch_gpt.rds_profile.active_gpt_boost(date(2030, 1, 14))
+    assert (active["effort"], active["max_parallel"], active["max_rounds"]) == ("xhigh", 1, 3)
+    monkeypatch.delenv("RDS_PROFILE")
+    assert dispatch_gpt.rds_profile.load_profile() == {"gpt_boost": boost}
+
+
+def test_dispatch_retries_with_host_pytest_output_against_initial_snapshot(workspace, tmp_path, capsys, monkeypatch):
+    repo, prompt = workspace
+    (repo / "test_worker.py").write_text(
+        "from worker import VALUE\n\ndef test_value():\n    assert VALUE == 2, 'retry diagnostic'\n",
+        encoding="utf-8",
+    )
+    report = tmp_path / "report.md"
+    ledger = tmp_path / "ledger.jsonl"
+    worker_inputs = []
+    snapshots = []
+    acceptances = []
+    host_run = subprocess.run
+
+    def host_gate(command, **kwargs):
+        if "--snapshot-out" in command:
+            snapshots.append(command[command.index("--snapshot-out") + 1])
+        if "--baseline" in command:
+            acceptances.append(command)
+        return host_run(command, **kwargs)
+
+    def worker(command, *, input, **kwargs):
+        worker_inputs.append(input)
+        first = len(worker_inputs) == 1
+        if not first:
+            assert "[HOST VERIFICATION FAILED — ROUND 1/2" in input
+            assert "verification_failure" in input and "retry diagnostic" in input
+            assert not ledger.exists() and not report.exists()
+        (repo / "worker.py").write_text("VALUE = 0\n" if first else "VALUE = 2\n", encoding="utf-8")
+        Path(command[command.index("-o") + 1]).write_text(
+            "Verdict: PASS\n" + ("First attempt\n" if first else "Fixed on retry\n"), encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(dispatch_gpt.subprocess, "run", host_gate)
+    rc = dispatch_gpt.main(arguments(
+        repo, prompt, "--max-rounds", "2", "--pytest-target", "test_worker.py", "--protect", "test_worker.py",
+        "--ledger", str(ledger), "--out-report", str(report),
+    ), runner=worker)
+    assert rc == 0 and len(worker_inputs) == 2
+    assert len(snapshots) == 1
+    assert [cmd[cmd.index("--baseline") + 1] for cmd in acceptances] == snapshots * 2
+    assert "--ledger" not in acceptances[0] and "--ledger" in acceptances[1]
+    assert json.loads(ledger.read_text(encoding="utf-8"))["verdict"] == "ACCEPTED"
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 5 and lines[0] == "Verdict: ACCEPTED"
+    assert "Fixed on retry" in report.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("unexpected", "allow", "failure"), [
+    ("stray.py", ["worker.py"], "scope_creep"),
+    ("protected.py", ["worker.py", "protected.py"], "test_tampering"),
+])
+def test_dispatch_stops_on_scope_or_protected_violation(workspace, tmp_path, capsys, unexpected, allow, failure):
+    repo, prompt = workspace
+    ledger = tmp_path / "ledger.jsonl"
+    calls = []
+
+    def worker(command, *, input, **kwargs):
+        calls.append(input)
+        (repo / unexpected).write_text("VALUE = 0\n", encoding="utf-8")
+        Path(command[command.index("-o") + 1]).write_text("Verdict: PASS\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    rc = dispatch_gpt.main([
+        "--repo", str(repo), "--task-id", "guard", "--allow", *allow, "--protect", "protected.py",
+        "--prompt-file", str(prompt), "--max-rounds", "2", "--skip-pytest", "--ledger", str(ledger),
+    ], runner=worker)
+    assert rc == 1 and len(calls) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 5 and out[0].startswith("Verdict: REJECTED") and failure in out[0]
+    row = json.loads(ledger.read_text(encoding="utf-8"))
+    assert row["verdict"] == "REJECTED" and failure in row["failure_modes"]
+
+
+def test_dispatch_accepts_early_and_preserves_caller_snapshot(workspace, tmp_path, capsys, monkeypatch):
+    repo, prompt = workspace
+    baseline = tmp_path / "shared.json"
+    ledger = tmp_path / "ledger.jsonl"
+    subprocess.run([
+        sys.executable, "-E", "-s", "-X", "utf8", "-B", str(dispatch_gpt.GATE), "--repo-root", str(repo),
+        "--snapshot-out", str(baseline), "--protect", "protected.py",
+    ], check=True, capture_output=True)
+    original = baseline.read_bytes()
+    host_run = subprocess.run
+    acceptances = []
+
+    def host_gate(command, **kwargs):
+        assert "--snapshot-out" not in command
+        assert command[command.index("--baseline") + 1] == str(baseline)
+        acceptances.append(command)
+        return host_run(command, **kwargs)
+
+    def worker(command, *, input, **kwargs):
+        (repo / "worker.py").write_text("VALUE = 2\n", encoding="utf-8")
+        Path(command[command.index("-o") + 1]).write_text("Verdict: PASS\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(dispatch_gpt.subprocess, "run", host_gate)
+    assert dispatch_gpt.main(arguments(
+        repo, prompt, "--shared-baseline", str(baseline), "--max-rounds", "2", "--skip-pytest", "--ledger", str(ledger),
+    ), runner=worker) == 0
+    assert len(acceptances) == 1 and "--ledger" not in acceptances[0]
+    assert baseline.read_bytes() == original
+    assert json.loads(ledger.read_text(encoding="utf-8"))["verdict"] == "ACCEPTED"
+    assert capsys.readouterr().out.splitlines()[0] == "Verdict: ACCEPTED"
+
+
+def test_parallel_dispatch_uses_one_snapshot_and_ignores_sibling_writes(workspace, tmp_path, monkeypatch, capsys):
+    repo, prompt = workspace
+    manifest = tmp_path / "jobs.json"
+    ledger = repo / "receipts/ledger.jsonl"
+    manifest.write_text(json.dumps({
+        "repo": str(repo), "protect": ["protected.py"], "ledger": str(ledger),
+        "jobs": [
+            {"task_id": "write-a", "allow": ["a.py"], "prompt": "write a",
+             "out_report": str(repo / "receipts/a.md")},
+            {"task_id": "write-b", "allow": ["b.py"], "prompt": "write b", "protect": ["test_worker.py"]},
+            {"task_id": "read", "prompt_file": str(prompt), "out_report": str(repo / "receipts/read.md")},
+        ],
+    }), encoding="utf-8")
+    barrier = Barrier(3, timeout=15)
+    snapshots = []
+    host_run = subprocess.run
+
+    def host_gate(command, **kwargs):
+        if "--snapshot-out" in command:
+            snapshots.append(command)
+        return host_run(command, **kwargs)
+
+    def worker(command, *, input, **kwargs):
+        sandbox = command[command.index("-s") + 1]
+        if sandbox == "workspace-write":
+            name = input.split()[-1]
+            assert name in {"a", "b"}
+            (repo / f"{name}.py").write_text("VALUE = 1\n", encoding="utf-8")
+        else:
+            assert sandbox == "read-only" and input == prompt.read_text(encoding="utf-8")
+        barrier.wait()
+        Path(command[command.index("-o") + 1]).write_text("Verdict: PASS\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(dispatch_gpt.subprocess, "run", host_gate)
+    assert dispatch_gpt.main(["--parallel", str(manifest), "--max-parallel", "3", "--skip-pytest"], runner=worker) == 0
+    capture = capsys.readouterr()
+    summary = json.loads(capture.out)
+    assert not capture.err and summary["ok"] and summary["passed"] == summary["total"] == 3
+    assert summary["failed"] == 0 and [r["task_id"] for r in summary["results"]] == ["write-a", "write-b", "read"]
+    assert all(r["ok"] and "Report:" in r["stdout"] and not r["stderr"] for r in summary["results"])
+    assert (repo / "receipts/a.md").is_file() and (repo / "receipts/read.md").is_file()
+    assert len(snapshots) == 1 and snapshots[0][-3:] == ["--protect", "protected.py", "test_worker.py"]
+    rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+    assert [row["checks"]["scope"]["excluded"] for row in rows] == [["b.py"], ["a.py"]]
+    assert all(row["verdict"] == "ACCEPTED" for row in rows)
+
+
+def test_parallel_dispatch_rejects_overlapping_write_scopes_before_snapshot(tmp_path, capsys, monkeypatch):
+    manifest = tmp_path / "jobs.json"
+    manifest.write_text(json.dumps([
+        {"task_id": "directory", "allow": ["pkg"], "prompt": "edit"},
+        {"task_id": "file", "allow": ["pkg/sub.py"], "prompt": "edit"},
+    ]), encoding="utf-8")
+
+    def fail(*args, **kwargs):
+        pytest.fail("overlap must be rejected before starting a subprocess")
+
+    monkeypatch.setattr(dispatch_gpt.subprocess, "run", fail)
+    rc = dispatch_gpt.main(["--parallel", str(manifest), "--repo", str(tmp_path)], runner=fail)
+    assert rc == 1
+    assert "overlapping parallel write scopes" in capsys.readouterr().err
 
