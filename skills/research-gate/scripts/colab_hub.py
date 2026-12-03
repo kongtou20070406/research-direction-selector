@@ -310,9 +310,17 @@ def _salvaged(job):
         and p.name.lower() != "run.log" and p.suffix.lower() != ".log"
     )
 
-def _finish(db, job, rc, count, note):
+def _finish(db, job, rc, count, note, *, owner_pid=None):
     status = "done" if rc == 0 else "salvaged" if count else "failed"
+    if owner_pid is not None:
+        cur = db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
+                            runner_pid=NULL, reattach_pending=0,
+                            exit_code=?, salvaged_count=?, finished_at=?, last_note=?
+                            WHERE id=? AND status='running' AND (runner_pid IS NULL OR runner_pid=?)""",
+                         (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"], owner_pid))
+        return status if cur.rowcount else None
     db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
+                  runner_pid=NULL, reattach_pending=0,
                   exit_code=?, salvaged_count=?, finished_at=?, last_note=?
                   WHERE id=? AND status='running'""", (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"]))
     return status
@@ -331,8 +339,14 @@ _LOG_NOISE_RE = re.compile(
 _INFRA_NOTE_RE = re.compile(
     r"^(?:exceeded max_wait_sec|dependency\s+\S+|lease forcibly released|cancelled\b"
     r"|allocation failed|worker timed out|cannot start runner|cannot launch\b"
-    r"|runner exited unexpectedly|detached\b|reattaching\b|local watcher lost)",
+    r"|runner exited unexpectedly|detached\b|reattach(?:ing|ed)\b|local watcher lost)",
     re.I,
+)
+_DETACH_NOTE_TOKENS = (
+    "awaiting reattach",
+    "awaiting remote probe",
+    "awaiting artifact recovery",
+    "local watcher lost",
 )
 
 
@@ -649,6 +663,13 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True):
                                   OR last_note LIKE '%awaiting remote probe%'
                                   OR last_note LIKE '%awaiting artifact recovery%')""").fetchall():
         if _pid_alive(job["runner_pid"]):
+            if job["reattach_pending"] or any(tok in (job["last_note"] or "") for tok in _DETACH_NOTE_TOKENS):
+                with db:
+                    db.execute(
+                        "UPDATE jobs SET reattach_pending=0, last_note='reattached; watching remote session' "
+                        "WHERE id=? AND status='running' AND runner_pid=?",
+                        (job["id"], job["runner_pid"]),
+                    )
             continue
         if job["allocated_gpu"] != "LOCAL" and job["session"] and job["last_note"] != CANCEL_REQUESTED:
             alive = probe_session_alive(job["session"], job["remote_dir"] or "")
@@ -753,11 +774,19 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
     cd_hint = f" [cooldown: {', '.join(skipped_cd[:4])}]" if skipped_cd else ""
     return None, None, f"waiting for {','.join(colab_tiers)} across {len(candidates)} account(s){cd_hint}"
 
+def _spawn_log_name(args) -> str:
+    if not args:
+        return "hub.log"
+    if args[0] == "_run-job" and len(args) >= 2:
+        return f"{args[1]}.log"
+    return f"{args[0]}.log"
+
+
 def _spawn(hub_dir, vault, *args):
     cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()), "--hub-dir", str(hub_dir)]
     if vault:
         cmd.extend(["--vault", str(vault)])
-    log = hub_dir / "logs" / f"{args[-1]}.log"
+    log = hub_dir / "logs" / _spawn_log_name(args)
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("ab") as stream:
         if os.name == "nt":
@@ -1205,10 +1234,28 @@ def _check_launch_input_drift(job) -> str:
 
 
 def _run_job(hub_dir, vault, job_id, *, reattach=False):
+    my_pid = os.getpid()
     with _db(hub_dir) as db:
-        claimed = db.execute("""UPDATE jobs SET runner_pid=?, reattach_pending=0 WHERE id=? AND status='running'
-                               AND (runner_pid IS NULL OR runner_pid=?)""",
-                             (os.getpid(), job_id, os.getpid())).rowcount
+        if reattach:
+            claimed = db.execute(
+                """UPDATE jobs SET runner_pid=?, reattach_pending=0,
+                          last_note=CASE
+                              WHEN last_note LIKE '%awaiting reattach%'
+                                OR last_note LIKE '%awaiting remote probe%'
+                                OR last_note LIKE '%awaiting artifact recovery%'
+                                OR last_note LIKE 'local watcher lost%'
+                              THEN 'reattached; watching remote session'
+                              ELSE last_note
+                          END
+                   WHERE id=? AND status='running' AND (runner_pid IS NULL OR runner_pid=?)""",
+                (my_pid, job_id, my_pid),
+            ).rowcount
+        else:
+            claimed = db.execute(
+                """UPDATE jobs SET runner_pid=?, reattach_pending=0 WHERE id=? AND status='running'
+                   AND (runner_pid IS NULL OR runner_pid=?)""",
+                (my_pid, job_id, my_pid),
+            ).rowcount
         if not claimed:
             return 0
         job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -1331,8 +1378,15 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
             detach_note = f"detached by local signal ({rc}); awaiting reattach"
         with _db(hub_dir) as db:
             with db:
-                db.execute("UPDATE jobs SET runner_pid=NULL, reattach_pending=1, last_note=? WHERE id=? AND status='running'",
-                           (detach_note, job_id))
+                db.execute(
+                    "UPDATE jobs SET runner_pid=NULL, reattach_pending=1, last_note=? "
+                    "WHERE id=? AND status='running' AND (runner_pid IS NULL OR runner_pid=?)",
+                    (detach_note, job_id, my_pid),
+                )
+        return rc
+    with _db(hub_dir) as db:
+        cur_owner = db.execute("SELECT runner_pid, status FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not cur_owner or cur_owner["status"] != "running" or cur_owner["runner_pid"] not in (None, my_pid):
         return rc
     if rc and not leased:
         _stop_session(job["session"])  # Also release VMs when the runner aborts before adopting them.
@@ -1341,21 +1395,24 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
     with _db(hub_dir) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            final_status = _finish(db, job, rc, _salvaged(job), note)
-            if fatal_lease:
-                db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
-            elif leased:
-                lease_row = db.execute("SELECT gpu, ephemeral FROM leases WHERE session=?", (job["session"],)).fetchone()
-                other_running = db.execute(
-                    "SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)
-                ).fetchone()
-                is_ephemeral = bool(lease_row and lease_row["ephemeral"])
-                if (is_ephemeral and lease_row["gpu"] not in RETAIN_TIERS
-                        and not other_running and not _has_pending_chain_dependent(db, job["session"])):
+            final_status = _finish(db, job, rc, _salvaged(job), note, owner_pid=my_pid)
+            if final_status is not None:
+                if fatal_lease:
                     db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
-                    release_ephemeral_now = True
-                else:
-                    _mark_lease_idle(db, job["session"])
+                elif leased:
+                    lease_row = db.execute("SELECT gpu, ephemeral FROM leases WHERE session=?", (job["session"],)).fetchone()
+                    other_running = db.execute(
+                        "SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)
+                    ).fetchone()
+                    is_ephemeral = bool(lease_row and lease_row["ephemeral"])
+                    if (is_ephemeral and lease_row["gpu"] not in RETAIN_TIERS
+                            and not other_running and not _has_pending_chain_dependent(db, job["session"])):
+                        db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                        release_ephemeral_now = True
+                    else:
+                        _mark_lease_idle(db, job["session"])
+    if final_status is None:
+        return rc
     if release_ephemeral_now:
         with _db(hub_dir) as db:
             _retire_lease(db, job["session"])
@@ -1408,7 +1465,9 @@ def _run_local_job(hub_dir, vault, job, *, parent_dep=None):
     with _db(hub_dir) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            final_status = _finish(db, job, rc, 0, note)
+            final_status = _finish(db, job, rc, 0, note, owner_pid=os.getpid())
+    if final_status is None:
+        return rc
     _notify_completion(dict(job), final_status, rc, note)
     try:
         dispatch_tick(hub_dir, vault=vault)

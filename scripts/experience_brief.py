@@ -83,6 +83,54 @@ def _session_rows(root: Path) -> list[str]:
         return []
 
 
+def _find_registered_config(directory: Path) -> Path | None:
+    vault_raw = rds_profile.profile_str("vault", "").strip()
+    if not vault_raw:
+        return None
+    reg_path = Path(vault_raw).expanduser() / "知识库" / "_数据" / "项目.json"
+    if not reg_path.is_file():
+        return None
+    try:
+        projects = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(projects, dict):
+        return None
+    vault_root = reg_path.parents[2]
+    best_depth = -1
+    best_brief: Path | None = None
+    for entry in projects.values():
+        if not isinstance(entry, dict):
+            continue
+        root_raw = entry.get("root")
+        if not isinstance(root_raw, str) or not root_raw.strip():
+            continue
+        root_p = Path(root_raw.strip())
+        if not root_p.is_absolute():
+            root_p = vault_root / root_p
+        brief_p = root_p / ".agents" / "brief.json"
+        if not brief_p.is_file():
+            continue
+        candidates = [root_p]
+        sources = entry.get("sources")
+        if isinstance(sources, list):
+            for src in sources:
+                if isinstance(src, str) and src.strip():
+                    sp = Path(src.strip())
+                    candidates.append(sp if sp.is_absolute() else (vault_root / sp))
+        for cand in candidates:
+            try:
+                rcand = cand.resolve()
+            except OSError:
+                continue
+            if directory == rcand or directory.is_relative_to(rcand):
+                depth = len(rcand.parts)
+                if depth > best_depth:
+                    best_depth = depth
+                    best_brief = brief_p.resolve()
+    return best_brief
+
+
 def find_config(cwd: str | Path | None) -> Path | None:
     if not cwd:
         return None
@@ -91,7 +139,7 @@ def find_config(cwd: str | Path | None) -> Path | None:
         path = parent / ".agents" / "brief.json"
         if path.is_file():
             return path
-    return None
+    return _find_registered_config(directory)
 
 
 def _read(path: Path) -> str:
