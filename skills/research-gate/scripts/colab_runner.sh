@@ -13,8 +13,8 @@ if [[ ! -x "$COLAB_ACCOUNT_CLI" ]] && command -v colab-account >/dev/null 2>&1; 
 fi
 if [[ "$PYTHON_BIN" == python3 ]] && ! command -v python3 >/dev/null 2>&1; then PYTHON_BIN=python; fi
 
-REPO_ROOT=$PWD SCRIPT_REL="" SCRIPT_ARGS="" PACK_SPEC="" DATA_FILES="" PIP_PACKAGES="" OUT_DIR=""
-GPU=L4 SNIPE_GPUS="" SNIPE_WAIT=0 SNIPE_INTERVAL=45 STRICT_GPU=0
+REPO_ROOT=$PWD SCRIPT_REL="" SCRIPT_ARGS="" PACK_SPEC="" EXTRA_PACK="" DATA_FILES="" PIP_PACKAGES="" SETUP_CMD="" OUT_DIR=""
+GPU=L4 SNIPE_GPUS="" SNIPE_WAIT=0 SNIPE_INTERVAL=45 STRICT_GPU=0 HIGH_MEM=0
 DO_SMOKE=1 SMOKE_ARGS=--smoke EXPECT_CKPT=0 EXPECT_JSON=0 TIMEOUT=14400 POLL_SEC=45
 SESSION="colab_run_$(date +%H%M%S)_$$" TARGET_ACCOUNT="" USE_POOL=auto NOTIFY_LABEL="" NO_NOTIFY=0
 KEEP_SESSION=0 REMOTE_DIR="" ADOPT_SESSION=0 REATTACH=0 STOP_ON_SIGNAL=0
@@ -22,8 +22,9 @@ KEEP_SESSION=0 REMOTE_DIR="" ADOPT_SESSION=0 REATTACH=0 STOP_ON_SIGNAL=0
 usage() {
   cat <<'USAGE'
 Usage: colab_runner.sh --script <relative.py> --out-dir <dir> [options]
-  --repo-root <dir> --script-args "<args>" --pack <csv> --data-files <csv> --pip "<packages>"
-  --gpu <H100|A100|L4|T4> --strict-gpu --snipe-gpus <csv>
+  --repo-root <dir> --script-args "<args>" --pack <csv> --extra-pack <src:dest,...>
+  --data-files <csv> --pip "<packages>" --setup-cmd "<shell cmd>"
+  --gpu <H100|A100|G4|L4|T4> --high-mem --strict-gpu --snipe-gpus <csv>
   --snipe-wait-sec <sec> --snipe-interval-sec <sec>
   --smoke | --no-smoke   --smoke-args "<args>" --expect-ckpt --expect-json
   --timeout <sec> --poll-sec <sec> --session <name>
@@ -39,6 +40,7 @@ while (( $# )); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --strict-gpu) STRICT_GPU=1 ;;
+    --high-mem) HIGH_MEM=1 ;;
     --smoke) DO_SMOKE=1 ;;
     --no-smoke) DO_SMOKE=0 ;;
     --expect-ckpt) EXPECT_CKPT=1 ;;
@@ -57,8 +59,10 @@ while (( $# )); do
         --script) SCRIPT_REL=$2 ;;
         --script-args) SCRIPT_ARGS=$2 ;;
         --pack) PACK_SPEC=$2 ;;
+        --extra-pack) EXTRA_PACK=$2 ;;
         --data-files) DATA_FILES=$2 ;;
         --pip) PIP_PACKAGES=$2 ;;
+        --setup-cmd) SETUP_CMD=$2 ;;
         --out-dir) OUT_DIR=$2 ;;
         --gpu) GPU=$2 ;;
         --snipe-gpus) SNIPE_GPUS=$2 ;;
@@ -237,15 +241,44 @@ trap 'on_signal 143' TERM
 
 if [[ "$REATTACH" == 0 ]]; then
 mkdir -- "$STAGE"
-"$PYTHON_BIN" -E -s -X utf8 -B - "$SCRIPT_DIR/torch_guard.py" "$REPO_ROOT" "$STAGE" "$PACK_SPEC" "$DATA_FILES" "$SCRIPT_REL" <<'PY'
+"$PYTHON_BIN" -E -s -X utf8 -B - "$SCRIPT_DIR/torch_guard.py" "$REPO_ROOT" "$STAGE" "$PACK_SPEC" "$EXTRA_PACK" "$DATA_FILES" "$SCRIPT_REL" <<'PY'
 from pathlib import Path
 import runpy
 import shutil
 import sys
 
-guard, repo, stage, pack, data, script = sys.argv[1:]
+guard, repo, stage, pack, extra_pack, data, script = sys.argv[1:]
 repo, stage = Path(repo).resolve(), Path(stage).resolve()
 runpy.run_path(guard)["_copy_pack"](repo, stage, [pack])
+if extra_pack:
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".pytest_cache", ".mypy_cache")
+    for raw in extra_pack.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if "::" in item:
+            src_s, dest_s = item.split("::", 1)
+        elif ":" in item and not (len(item) >= 2 and item[1] == ":" and item.count(":") == 1):
+            src_s, dest_s = item.rsplit(":", 1)
+        else:
+            src_s, dest_s = item, Path(item).name
+        src_p = Path(src_s.strip()).expanduser()
+        if not src_p.is_absolute():
+            src_p = (repo / src_p).resolve()
+        else:
+            src_p = src_p.resolve()
+        if not src_p.exists():
+            raise SystemExit(f"extra-pack source not found: {src_s}")
+        dest_rel = Path(dest_s.strip())
+        if dest_rel.anchor or ".." in dest_rel.parts or not str(dest_rel).strip():
+            raise SystemExit(f"invalid extra-pack destination: {dest_s}")
+        dst = stage / dest_rel
+        if src_p.is_dir():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src_p, dst, dirs_exist_ok=True, ignore=ignore)
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_p, dst)
 entry = Path(script)
 if entry.anchor or ".." in entry.parts or not (stage / entry).is_file():
     raise SystemExit(f"entry script not in packed stage: {script}")
@@ -315,15 +348,17 @@ PY
 
 alloc_gpu_tier() {
   local tier=$1 rc pool_json accounts acct
+  local gpu_flags=(--gpu "$tier")
+  if [[ "$HIGH_MEM" == 1 ]]; then gpu_flags+=(--high-mem); fi
   if [[ "$USE_POOL" == 0 ]]; then
-    run_session_with_timeout 60 new --gpu "$tier"
+    run_session_with_timeout 120 new "${gpu_flags[@]}"
     return
   fi
   if [[ -n "$TARGET_ACCOUNT" ]]; then
-    run_session_with_timeout 60 new --if-missing --account "$TARGET_ACCOUNT" --allow-other-account -- --gpu "$tier"
+    run_session_with_timeout 120 new --if-missing --account "$TARGET_ACCOUNT" --allow-other-account -- "${gpu_flags[@]}"
     return
   fi
-  if run_session_with_timeout 60 new --if-missing -- --gpu "$tier"; then return 0; else rc=$?; fi
+  if run_session_with_timeout 120 new --if-missing -- "${gpu_flags[@]}"; then return 0; else rc=$?; fi
   if [[ "$rc" != 69 ]]; then return "$rc"; fi
   if command -v "$COLAB_ACCOUNT_CLI" >/dev/null 2>&1; then
     timeout 30 "$COLAB_ACCOUNT_CLI" list --usage </dev/null >/dev/null || true
@@ -332,7 +367,7 @@ alloc_gpu_tier() {
   accounts=$(select_overflow_accounts "$pool_json") || return 69
   while IFS= read -r acct; do
     [[ -n "$acct" ]] || continue
-    if run_session_with_timeout 60 new --if-missing --account "$acct" --allow-other-account -- --gpu "$tier"; then
+    if run_session_with_timeout 120 new --if-missing --account "$acct" --allow-other-account -- "${gpu_flags[@]}"; then
       return 0
     fi
   done <<< "$accounts"
@@ -340,8 +375,9 @@ alloc_gpu_tier() {
 }
 
 case "$GPU" in
-  H100) tiers=(H100 A100 L4 T4) ;;
-  A100) tiers=(A100 L4 T4) ;;
+  H100) tiers=(H100 A100 G4 L4 T4) ;;
+  A100) tiers=(A100 G4 L4 T4) ;;
+  G4) tiers=(G4 L4 T4) ;;
   L4) tiers=(L4 T4) ;;
   T4) tiers=(T4) ;;
   *) fail "invalid GPU tier: $GPU" ;;
@@ -353,7 +389,7 @@ elif [[ "$STRICT_GPU" == 1 ]]; then
 fi
 (( ${#tiers[@]} )) || fail "no GPU tiers specified"
 for tier in "${tiers[@]}"; do
-  case "$tier" in H100|A100|L4|T4) ;; *) fail "invalid GPU tier: $tier" ;; esac
+  case "$tier" in H100|A100|G4|L4|T4) ;; *) fail "invalid GPU tier: $tier" ;; esac
 done
 if [[ "$USE_POOL" == 1 ]]; then command -v "$COLAB_POOL" >/dev/null || fail "colab-pool not found"
 else command -v "$COLAB" >/dev/null || fail "colab not found"; fi
@@ -433,12 +469,19 @@ def run():
         baseline.write_text(json.dumps({rel: signature(p) for rel, p in outside_artifacts().items()}),
                             encoding="utf-8")
         baseline.replace(baseline_path)
-        script, extra, packages = json.loads((root / "_runner_config.json").read_text(encoding="utf-8"))
+        cfg = json.loads((root / "_runner_config.json").read_text(encoding="utf-8"))
+        script, extra, packages = cfg[0], cfg[1], cfg[2]
+        setup_cmd = cfg[3] if len(cfg) > 3 else ""
+        cache_dir = Path("/content/_cache") if str(root).startswith("/content/") else (root.parent / "_cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab", buffering=0) as log:
             env = dict(os.environ, COLAB_OUT_DIR=str(runs), COLAB_DATA_DIR=str(root / "data"),
-                       PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
+                       COLAB_CACHE_DIR=str(cache_dir), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
             if packages:
                 subprocess.run([sys.executable, "-m", "pip", "install", *packages], cwd=root, env=env,
+                               stdout=log, stderr=subprocess.STDOUT, check=True)
+            if setup_cmd:
+                subprocess.run(["bash", "-lc", setup_cmd], cwd=root, env=env,
                                stdout=log, stderr=subprocess.STDOUT, check=True)
             output_args = [] if any(a == "--out-dir" or a.startswith("--out-dir=") for a in extra) else ["--out-dir", str(runs)]
             rc = subprocess.run([sys.executable, "-u", "-B", str(root / script), *output_args, *extra],
@@ -494,16 +537,16 @@ if __name__ == "__main__":
     run()
 PY
 
-"$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" > "$TMP_WORK/start.py" <<'PY'
+"$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" "$SETUP_CMD" > "$TMP_WORK/start.py" <<'PY'
 import json
 from pathlib import Path
 import shlex
 import sys
 
-worker, remote, script, extra, packages = sys.argv[1:]
+worker, remote, script, extra, packages, setup_cmd = sys.argv[1:]
 print(f"remote = {remote!r}")
 print(f"worker_source = {Path(worker).read_text(encoding='utf-8')!r}")
-print(f"config = {json.dumps([script, shlex.split(extra), shlex.split(packages)])!r}")
+print(f"config = {json.dumps([script, shlex.split(extra), shlex.split(packages), setup_cmd])!r}")
 PY
 cat >> "$TMP_WORK/start.py" <<'PY'
 from pathlib import Path

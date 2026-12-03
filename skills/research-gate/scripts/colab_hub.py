@@ -52,6 +52,8 @@ CANCEL_REQUESTED = "cancellation requested"
 # Capacity in GiB, BF16 FLOP/s, and memory bandwidth in bytes/s.
 GPU_LIMITS = {"H100": (80.0, 989e12, 3.35e12), "A100": (40.0, 312e12, 1.555e12),
               "G4": (48.0, 200e12, 800e9), "L4": (22.5, 121e12, 300e9), "T4": (15.0, 65e12, 300e9)}
+# Approximate Google Colab compute-unit burn rate per hour (for cost planning only).
+CU_RATES = {"H100": 15.0, "A100": 8.5, "G4": 5.5, "L4": 3.5, "T4": 1.5, "LOCAL": 0.0}
 PROOFLINE_FIELDS = {"W_tc_flops", "W_alu_flops", "W_sfu_flops", "Q_hbm_cold_bytes",
                     "Q_l2_reused_bytes", "l2_working_set_bytes", "peak_vram_bytes",
                     "T_crit_solo_s", "n_kernels"}
@@ -67,7 +69,9 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
     exit_code INTEGER, salvaged_count INTEGER NOT NULL DEFAULT 0,
     keep_session INTEGER NOT NULL DEFAULT -1, idle_lease_sec INTEGER NOT NULL DEFAULT 7200,
     exclusive INTEGER NOT NULL DEFAULT 0, workload_json TEXT NOT NULL DEFAULT '{}',
-    remote_dir TEXT NOT NULL DEFAULT '', high_mem INTEGER NOT NULL DEFAULT 0
+    remote_dir TEXT NOT NULL DEFAULT '', high_mem INTEGER NOT NULL DEFAULT 0,
+    extra_pack TEXT NOT NULL DEFAULT '', setup_cmd TEXT NOT NULL DEFAULT '',
+    depends_on TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS leases (
     session TEXT PRIMARY KEY, account TEXT NOT NULL, gpu TEXT NOT NULL,
@@ -98,6 +102,9 @@ def _db(hub_dir):
             db.execute("ALTER TABLE jobs ADD COLUMN remote_dir TEXT NOT NULL DEFAULT ''")
         if "high_mem" not in cols:
             db.execute("ALTER TABLE jobs ADD COLUMN high_mem INTEGER NOT NULL DEFAULT 0")
+        for col_name in ("extra_pack", "setup_cmd", "depends_on"):
+            if col_name not in cols:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
         yield db
 
 @contextmanager
@@ -809,6 +816,61 @@ def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_worker
         _stop_session(session)
     return bool(changed)
 
+def _dependency_state(db, job):
+    raw = str(job["depends_on"] if "depends_on" in job.keys() else "").strip()
+    if not raw:
+        return "ready", ""
+    deps = [d.strip() for d in raw.split(",") if d.strip()]
+    for dep_id in deps:
+        row = db.execute("SELECT status FROM jobs WHERE id=?", (dep_id,)).fetchone()
+        if row is None:
+            return "blocked", f"dependency {dep_id} not found"
+        st = row["status"]
+        if st in {"queued", "running"}:
+            return "wait", f"waiting on {dep_id} ({st})"
+        if st not in {"done", "salvaged"}:
+            return "blocked", f"dependency {dep_id} {st}"
+    return "ready", ""
+
+
+def _serialize_extra_pack(raw, repo):
+    if not raw:
+        return ""
+    out = []
+    for piece in raw.split(","):
+        item = piece.strip()
+        if not item:
+            continue
+        if "::" in item:
+            src_s, dest_s = item.split("::", 1)
+        elif ":" in item and not (len(item) >= 2 and item[1] == ":" and item.count(":") == 1):
+            src_s, dest_s = item.rsplit(":", 1)
+        else:
+            src_s, dest_s = item, Path(item).name
+        src_p = Path(src_s.strip()).expanduser()
+        src_p = src_p.resolve() if src_p.is_absolute() else (repo / src_p).resolve()
+        if not src_p.exists():
+            raise ValueError(f"--extra-pack source not found: {src_s}")
+        dest_rel = Path(dest_s.strip())
+        if dest_rel.anchor or ".." in dest_rel.parts or not str(dest_rel).strip():
+            raise ValueError(f"invalid --extra-pack destination: {dest_s}")
+        out.append(f"{src_p}::{dest_rel.as_posix()}")
+    return ",".join(out)
+
+
+def _shell_extra_pack(serialized):
+    if not serialized:
+        return ""
+    parts = []
+    for item in serialized.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        src_s, dest_s = item.split("::", 1) if "::" in item else (item, Path(item).name)
+        parts.append(f"{_shell_path(Path(src_s))}::{dest_s}")
+    return ",".join(parts)
+
+
 def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=False):
     hub_dir, vault = Path(hub_dir), _resolve_vault(vault)
     with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock", wait=force_refresh) as acquired:
@@ -836,6 +898,16 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
         local_metrics = probe_local_gpu() if any("LOCAL" in j["gpus"].split(",") for j in queued_jobs) else None
         account_last_alloc = {}
         for job in queued_jobs:
+            dep_kind, dep_note = _dependency_state(db, job)
+            if dep_kind == "wait":
+                with db:
+                    db.execute("UPDATE jobs SET last_note=? WHERE id=? AND status='queued'", (dep_note, job["id"]))
+                continue
+            if dep_kind == "blocked":
+                with db:
+                    db.execute("UPDATE jobs SET status='failed', finished_at=?, last_note=? WHERE id=? AND status='queued'",
+                               (_now(), dep_note, job["id"]))
+                continue
             wait = job["max_wait_sec"]
             age = (datetime.now() - datetime.fromisoformat(job["created_at"])).total_seconds()
             if 0 < wait < age:
@@ -1069,6 +1141,14 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
                 "--strict-gpu", "--no-smoke", "--timeout", str(job["timeout_sec"]), "--notify-label", job["name"]]
         if leased:
             args.extend(["--keep-session", "--adopt-session", "--remote-dir", remote_dir])
+        if bool(job["high_mem"]) if "high_mem" in job.keys() else False:
+            args.append("--high-mem")
+        extra_pack_val = _shell_extra_pack(job["extra_pack"] if "extra_pack" in job.keys() else "")
+        if extra_pack_val:
+            args.extend(["--extra-pack", extra_pack_val])
+        setup_cmd_val = job["setup_cmd"] if "setup_cmd" in job.keys() else ""
+        if setup_cmd_val:
+            args.extend(["--setup-cmd", setup_cmd_val])
         for flag, key in (("--data-files", "data_files"), ("--pip", "pip_packages"), ("--script-args", "script_args")):
             if job[key]:
                 args.extend([flag, job[key]])
@@ -1338,17 +1418,25 @@ def _submit(args, hub_dir, vault):
             print(f"smoke failed: {exc}", file=sys.stderr)
             return 2
     workload = build_workload_profile(args)
+    extra_pack_serialized = _serialize_extra_pack(args.extra_pack, repo)
+    depends_on = ",".join(d.strip() for d in (args.after or "").split(",") if d.strip())
+    if depends_on:
+        with _db(hub_dir) as db:
+            for dep_id in depends_on.split(","):
+                if not db.execute("SELECT 1 FROM jobs WHERE id=?", (dep_id,)).fetchone():
+                    raise ValueError(f"--after dependency job not found: {dep_id}")
     keep_session = -1 if args.keep_gpu is None else int(args.keep_gpu)
     job_id = f"job_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
     with _db(hub_dir) as db:
         db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
                       script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status, created_at,
-                      keep_session, idle_lease_sec, exclusive, workload_json, high_mem)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
+                      keep_session, idle_lease_sec, exclusive, workload_json, high_mem, extra_pack, setup_cmd, depends_on)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                    (job_id, args.name or args.script.stem, args.project or repo.name, str(repo), script, pack,
                     args.data_files, args.pip, args.script_args, str(args.out_dir.expanduser().resolve()),
                     ",".join(tiers), args.strategy, args.priority, args.timeout, args.max_wait_sec, _now(),
-                    keep_session, args.idle_lease_sec, int(args.exclusive), json.dumps(workload), int(bool(args.high_mem))))
+                    keep_session, args.idle_lease_sec, int(args.exclusive), json.dumps(workload), int(bool(args.high_mem)),
+                    extra_pack_serialized, args.setup_cmd, depends_on))
     if not args.no_dispatch:
         try:
             dispatch_tick(hub_dir, vault=vault)
@@ -1404,10 +1492,69 @@ def _warm(args, hub_dir, vault):
     return 0
 
 
+def _estimate(args, hub_dir):
+    gpu = args.gpu.strip().upper()
+    if gpu not in CU_RATES:
+        raise ValueError(f"unknown --gpu tier: {args.gpu}")
+    if args.hours < 0 or args.jobs <= 0:
+        raise ValueError("--hours must be non-negative and --jobs positive")
+    rate = CU_RATES[gpu]
+    per_job = round(rate * args.hours, 2)
+    total_est = round(per_job * args.jobs, 2)
+    total_bal = None
+    cache = hub_dir / "pool_cache.json"
+    if cache.is_file():
+        try:
+            pool = json.loads(cache.read_text(encoding="utf-8"))
+            bals = [float(a["balance"]) for a in pool.get("accounts") or [] if a.get("balance") is not None]
+            if bals:
+                total_bal = round(sum(bals), 2)
+        except (OSError, ValueError):
+            pass
+    pct = round(100.0 * total_est / total_bal, 2) if (total_bal and total_bal > 0) else None
+    payload = {
+        "gpu": gpu, "cu_per_hour": rate, "hours": args.hours, "jobs": args.jobs,
+        "per_job_cu": per_job, "total_cu": total_est, "pool_balance_cu": total_bal, "pct_of_balance": pct,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        bal_str = f" / balance {total_bal:.2f} CU ({pct:.1f}%)" if total_bal is not None and pct is not None else ""
+        print(f"ESTIMATE {args.jobs}x {gpu} @ {args.hours:g}h (~{rate:g} CU/h) = {total_est:.2f} CU{bal_str}")
+    return 0
+
+
+def _install_daemon(args, hub_dir, vault):
+    py = sys.executable.replace("python.exe", "pythonw.exe") if os.name == "nt" else sys.executable
+    if os.name == "nt" and not Path(py).is_file():
+        py = sys.executable
+    inner = [py, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()),
+             "--hub-dir", str(hub_dir)]
+    if vault:
+        inner.extend(["--vault", str(vault)])
+    inner.extend(["daemon", "--tick-sec", str(args.tick_sec), "--idle-exit", "0"])
+    if os.name == "nt":
+        tr = subprocess.list2cmdline(inner)
+        cmd = ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", args.task_name, "/TR", tr]
+    else:
+        cmd = ["crontab", "-", "# " + shlex.join(inner)]
+    if args.dry_run:
+        print(json.dumps({"task_name": args.task_name, "command": cmd, "daemon_argv": inner}, ensure_ascii=False, indent=2))
+        return 0
+    if os.name != "nt":
+        print("Use systemd/cron to run: " + shlex.join(inner))
+        return 0
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="mbcs", errors="replace", check=False)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout).strip() or f"schtasks exited {res.returncode}")
+    print(f"INSTALLED {args.task_name}: {tr}")
+    return 0
+
+
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    names = ("submit", "attach", "warm", "status", "tick", "daemon", "logs", "cancel", "release", "_run-job")
+    names = ("submit", "attach", "warm", "estimate", "install-daemon", "status", "tick", "daemon", "logs", "cancel", "release", "_run-job")
     sub = {name: commands.add_parser(name) for name in names}
     for p in (parser, *sub.values()):
         p.add_argument("--hub-dir", type=Path, default=argparse.SUPPRESS)
@@ -1416,7 +1563,7 @@ def _parser():
     for flag in ("--script", "--out-dir"):
         submit.add_argument(flag, type=Path, required=True)
     submit.add_argument("--repo-root", type=Path, default=Path.cwd())
-    for flag in ("--project", "--name", "--pack", "--data-files", "--pip", "--script-args"):
+    for flag in ("--project", "--name", "--pack", "--extra-pack", "--data-files", "--pip", "--setup-cmd", "--script-args", "--after"):
         submit.add_argument(flag, default="")
     submit.add_argument("--gpus", default="L4,T4")
     for flag, default in (("--vram-gb", 6.0), ("--compute-pct", 30.0), ("--bw-pct", 30.0), ("--max-slowdown", 1.20)):
@@ -1436,8 +1583,16 @@ def _parser():
     submit.add_argument("--smoke-args", default="--smoke")
     for flag in ("--expect-ckpt", "--expect-json", "--no-dispatch", "--no-daemon"):
         submit.add_argument(flag, action="store_true")
-    for name in ("submit", "attach", "warm", "status", "tick"):
+    for name in ("submit", "attach", "warm", "estimate", "status", "tick"):
         sub[name].add_argument("--json", action="store_true")
+    est = sub["estimate"]
+    est.add_argument("--gpu", default="A100")
+    est.add_argument("--hours", type=float, required=True)
+    est.add_argument("--jobs", type=int, default=1)
+    inst = sub["install-daemon"]
+    inst.add_argument("--task-name", default="RDS_ColabHub_Daemon")
+    inst.add_argument("--tick-sec", type=float, default=30.0)
+    inst.add_argument("--dry-run", action="store_true")
     warm = sub["warm"]
     warm.add_argument("--gpus", default="H100,A100,G4")
     warm.add_argument("--account", default="")
@@ -1490,6 +1645,10 @@ def main(argv=None):
             return _attach(args, hub_dir, vault)
         if args.command == "warm":
             return _warm(args, hub_dir, vault)
+        if args.command == "estimate":
+            return _estimate(args, hub_dir)
+        if args.command == "install-daemon":
+            return _install_daemon(args, hub_dir, vault)
         if args.command == "daemon":
             return _daemon(hub_dir, vault, args.tick_sec, args.idle_exit)
         if args.command == "release":

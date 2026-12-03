@@ -603,4 +603,95 @@ def test_daemon_reloads_when_script_mtime_changes(tmp_path, monkeypatch):
     assert not (tmp_path / "hub" / "daemon.pid").exists()
 
 
+def test_job_dependency_chain_cu_estimate_and_install_daemon_dry_run(tmp_path, monkeypatch, capsys):
+    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "step1.py").write_text("print('s1')\n", encoding="utf-8")
+    (repo / "step2.py").write_text("print('s2')\n", encoding="utf-8")
+    ext = tmp_path / "external_helper.py"
+    ext.write_text("HELPER = 42\n", encoding="utf-8")
+    hub_dir = tmp_path / "hub"
+    hub_dir.mkdir()
+    (hub_dir / "pool_cache.json").write_text(json.dumps({
+        "accounts": [{"name": "a1", "balance": 1000.0}, {"name": "a2", "balance": 1000.0}],
+    }), encoding="utf-8")
+
+    # Submit step1 (queued) and step2 (--after step1, --extra-pack, --setup-cmd)
+    assert hub["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "step1.py", "--out-dir", str(tmp_path / "o1"),
+        "--gpus", "LOCAL", "--no-smoke", "--no-dispatch", "--json",
+    ]) == 0
+    j1 = json.loads(capsys.readouterr().out)["id"]
+
+    assert hub["main"]([
+        "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
+        "--script", "step2.py", "--out-dir", str(tmp_path / "o2"),
+        "--gpus", "LOCAL", "--after", j1,
+        "--extra-pack", f"{ext}::helpers/ext.py",
+        "--setup-cmd", "echo cache_ready",
+        "--no-smoke", "--no-dispatch", "--json",
+    ]) == 0
+    j2_row = json.loads(capsys.readouterr().out)
+    assert j2_row["depends_on"] == j1
+    assert "helpers/ext.py" in j2_row["extra_pack"]
+    assert j2_row["setup_cmd"] == "echo cache_ready"
+
+    # While j1 is still queued/running, j2 must wait and not allocate.
+    with hub["_db"](hub_dir) as db:
+        j2_db = db.execute("SELECT * FROM jobs WHERE id=?", (j2_row["id"],)).fetchone()
+        assert hub["_dependency_state"](db, j2_db)[0] == "wait"
+        db.execute("UPDATE jobs SET status='done' WHERE id=?", (j1,))
+        assert hub["_dependency_state"](db, j2_db)[0] == "ready"
+        db.execute("UPDATE jobs SET status='failed' WHERE id=?", (j1,))
+        assert hub["_dependency_state"](db, j2_db)[0] == "blocked"
+
+    # CU estimate & install-daemon dry-run
+    assert hub["main"](["estimate", "--hub-dir", str(hub_dir), "--gpu", "A100", "--hours", "10", "--jobs", "2", "--json"]) == 0
+    est = json.loads(capsys.readouterr().out)
+    assert est["total_cu"] == 170.0 and est["pool_balance_cu"] == 2000.0 and est["pct_of_balance"] == 8.5
+
+    assert hub["main"](["install-daemon", "--hub-dir", str(hub_dir), "--dry-run"]) == 0
+    inst = json.loads(capsys.readouterr().out)
+    assert inst["task_name"] == "RDS_ColabHub_Daemon" and "--idle-exit" in inst["daemon_argv"]
+
+
+def test_colab_runner_g4_extra_pack_and_setup_cmd(tmp_path):
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab
+
+    bash = _bash_command()
+    if not bash:
+        pytest.skip("Bash with Python and coreutils is required")
+
+    def shell_path(path):
+        if len(bash) == 1:
+            return path.as_posix()
+        return subprocess.check_output(
+            [bash[0], "--exec", "wslpath", "-a", path.as_posix()], text=True, timeout=10
+        ).strip()
+
+    ext_dir = tmp_path / "_external_pkg"
+    ext_dir.mkdir()
+    (ext_dir / "helper_mod.py").write_text("MAGIC = 99\n", encoding="utf-8")
+    (tmp_path / "train.py").write_text(
+        "import argparse, json, os\nfrom pathlib import Path\nfrom ext_pkg.helper_mod import MAGIC\n"
+        "p = argparse.ArgumentParser(); p.add_argument('--out-dir', type=Path, required=True); a = p.parse_args()\n"
+        "cache_ok = (Path(os.environ['COLAB_CACHE_DIR']) / 'ready.txt').read_text().strip()\n"
+        "(a.out_dir / 'res.json').write_text(json.dumps({'magic': MAGIC, 'cache': cache_ok}))\n",
+        encoding="utf-8",
+    )
+    shim = _mock_pool(tmp_path)
+    res = _run_colab(
+        bash, tmp_path, shim, "train.py",
+        "--gpu", "G4", "--high-mem", "--no-smoke",
+        "--extra-pack", f"{shell_path(ext_dir)}::ext_pkg",
+        "--setup-cmd", 'echo ok > "$COLAB_CACHE_DIR/ready.txt"',
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_json = json.loads((tmp_path / "out" / "res.json").read_text(encoding="utf-8"))
+    assert out_json == {"magic": 99, "cache": "ok"}
+
+
+
 
