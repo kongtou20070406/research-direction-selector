@@ -211,8 +211,12 @@ def build_workload_profile(args):
             (("compute", t_comp_us), ("memory", t_bw_us), ("serial", t_ser_us)),
             key=lambda kv: kv[1],
         )[0]
+        proofline_vram_gb = round(max(1e-3, float(spec.peak_vram_bytes) / (1024.0 ** 3)), 4)
+        effective_vram_gb = round(max(float(args.vram_gb), proofline_vram_gb), 4)
         workload.update(asdict(spec))
-        workload["vram_gb"] = round(max(1e-3, float(spec.peak_vram_bytes) / (1024.0 ** 3)), 4)
+        workload["proofline_vram_gb"] = proofline_vram_gb
+        workload["vram_gb"] = effective_vram_gb
+        workload["peak_vram_bytes"] = max(float(spec.peak_vram_bytes), effective_vram_gb * (1024.0 ** 3))
         workload["compute_pct"] = round(min(100.0, max(0.0, 100.0 * t_comp_us / t_step_us)), 2)
         workload["bw_pct"] = round(min(100.0, max(0.0, 100.0 * t_bw_us / t_step_us)), 2)
         workload["bottleneck"] = bottleneck

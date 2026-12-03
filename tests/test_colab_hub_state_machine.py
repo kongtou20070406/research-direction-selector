@@ -1,19 +1,20 @@
-"""Formal Hypothesis state-machine verification, Z3 SMT safety proofs, and live Proofline tests for colab_hub."""
+"""Formal Hypothesis state-machine verification, AST call-site & Z3 SMT proofs, and live Proofline tests."""
 
 from __future__ import annotations
 
+import ast
 import atexit
 from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shlex
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 from types import SimpleNamespace
 
@@ -34,7 +35,8 @@ import z3  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "skills" / "research-gate" / "scripts"
-HUB_MOD = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+COLAB_HUB_PY = SCRIPTS / "colab_hub.py"
+HUB_MOD = runpy.run_path(str(COLAB_HUB_PY))
 HUB = HUB_MOD["main"].__globals__
 
 
@@ -51,7 +53,7 @@ def _demo_pool(active_primary: int = 0) -> dict:
 
 
 class _Z3BoolOps:
-    """Z3 boolean algebra carrier passed directly into colab_hub.py's live guard predicates."""
+    """Z3 algebra carrier passed into colab_hub.py's live multi-branch decision & guard functions."""
 
     @staticmethod
     def and_(*xs):
@@ -68,6 +70,18 @@ class _Z3BoolOps:
     @staticmethod
     def eq(a, b):
         return a == b
+
+    @staticmethod
+    def ne(a, b):
+        return a != b
+
+    @staticmethod
+    def lt(a, b):
+        return a < b
+
+    @staticmethod
+    def ge(a, b):
+        return a >= b
 
 
 @settings(database=None, max_examples=60, stateful_step_count=18, deadline=None)
@@ -348,15 +362,19 @@ class ColabHubStateMachine(RuleBasedStateMachine):
         before = dict(jobs_map[jid])
         before_vms = dict(self.remote_vms)
         before_leases = self._leases()
+        leased_set = {l["session"] for l in before_leases}
 
-        with HUB["_db"](self.hub_dir) as db:
-            with db:
-                res = HUB["_finish"](db, before, stale_rc, 0, "stale watcher late note", owner_pid=stale_pid)
-        assert res is None
-
-        # Only run _run_job directly if runner_pid is non-null (owned by newer watcher);
-        # when runner_pid is NULL (reattach_pending=1), a brand-new _run_job invocation would be a fresh claim,
-        # whereas an already-running stale watcher is past claim and hits detach/finish CAS directly.
+        # Drive the real post-claim completion/detach path (_finalize_remote_watcher) on BOTH
+        # runner_pid == newer_pid AND runner_pid is None (reattach_pending=1 detached jobs)!
+        HUB["_finalize_remote_watcher"](
+            self.hub_dir,
+            None,
+            before,
+            stale_pid,
+            stale_rc,
+            "stale watcher late note",
+            leased=(before.get("session") in leased_set),
+        )
         if before["runner_pid"] is not None:
             self._drive_watcher_rc(jid, stale_pid, stale_rc, reattach=True)
 
@@ -387,7 +405,7 @@ class ColabHubStateMachine(RuleBasedStateMachine):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return orig_run(cmd, *a, **kw)
 
-        def fake_os_kill(pid, sig):
+        def fake_os_kill(pid, _sig):
             self.live_pids.discard(int(pid))
             self.stale_watchers.append((jid, int(pid)))
 
@@ -408,7 +426,6 @@ class ColabHubStateMachine(RuleBasedStateMachine):
         if not leases:
             return
         sess = leases[idx % len(leases)]["session"]
-        # Ensure probe is deterministic during _release's _reconcile check
         if self.session_probe.get(sess) is None:
             self.session_probe[sess] = True
         has_running = any(j["status"] == "running" and j["session"] == sess for j in self._jobs())
@@ -455,6 +472,9 @@ class ColabHubStateMachine(RuleBasedStateMachine):
 
         # I3 (CAS Ownership) & Stage-2 isolation:
         for j in jobs:
+            assert "stale watcher late note" not in (j.get("last_note") or ""), (
+                f"I3 violated: stale watcher overwrote last_note on {j['id']}: {j['last_note']}"
+            )
             if j["status"] == "running" and j["runner_pid"] is not None:
                 assert (j["id"], int(j["runner_pid"])) not in stale_set, (
                     f"I3 violated: stale watcher PID regained ownership on {j['id']}"
@@ -474,92 +494,73 @@ def _prove_unsat(obligation) -> None:
     assert verdict == z3.unsat, f"Expected unsat, got {verdict} with counterexample: {solver.model()}"
 
 
-def _prove_sat(obligation) -> z3.ModelRef:
-    solver = z3.Solver()
-    solver.add(obligation)
-    verdict = solver.check()
-    assert verdict == z3.sat, f"Mutation test failed to trigger sat (got {verdict})"
-    return solver.model()
+def run_z3_proofs_against_hub(hub_ns: dict) -> None:
+    """Symbolically execute colab_hub.py's multi-branch decision & guard functions in Z3 and prove I1-I3 unsat."""
+    decide_run = hub_ns["decide_run_job_session_action"]
+    decide_cancel = hub_ns["decide_cancel_session_action"]
+    guard_stop = hub_ns["guard_session_stop_or_retire"]
+    is_detach = hub_ns["is_unacked_detach_rc"]
+    guard_reconcile = hub_ns["guard_reconcile_preserves_remote"]
+    guard_cas = hub_ns["guard_watcher_cas"]
 
-
-def test_z3_smt_proof_i1_i2_i3_and_mutation_witnesses():
-    """Z3 SMT unsat proofs directly evaluating colab_hub.py's live guard predicates + anti-theater mutation tests."""
-    guard_stop = HUB["guard_session_stop_or_retire"]
-    is_detach = HUB["is_unacked_detach_rc"]
-    guard_reconcile = HUB["guard_reconcile_preserves_remote"]
-    guard_cas = HUB["guard_watcher_cas"]
-
-    # =========================================================================
-    # I1 (Sibling Safety): Across 3 co-packed jobs on one session and any transition
-    # (watcher exit w/ arbitrary rc incl. fatal >=125, drift abort, cancel, non-force release,
-    # reconcile vanish, maintain_leases), no VM stop or lease retirement fires while any sibling runs.
-    # =========================================================================
-    r0, r1, r2 = z3.Bools("r0 r1 r2")  # Pre-state running flags of 3 co-packed jobs on session S
-    actor_idx = z3.Int("actor_idx")
+    # I1 (Sibling Safety): Symbolically execute decide_run_job_session_action, decide_cancel_session_action,
+    # and guard_session_stop_or_retire over unconstrained parameters when >=1 co-packed sibling remains running.
+    r0_post, r1_post, r2_post = z3.Bools("r0_post r1_post r2_post")
+    any_sibling_running = z3.Or(r0_post, r1_post, r2_post)
+    leased, has_session, is_ephemeral, in_retain, has_chain = z3.Bools(
+        "leased has_session is_ephemeral in_retain has_chain"
+    )
+    job_was_running, is_local, alive, is_windows, had_watcher = z3.Bools(
+        "job_was_running is_local alive is_windows had_watcher"
+    )
     rc = z3.Int("rc")
-    trans = z3.String("trans")  # watcher_exit | drift_abort | cancel | release_nonforce | reconcile_vanish | maintain
 
-    # Post-state running flags after actor_idx finishes/cancels (or session-level op)
-    actor_finishes = z3.Or(
-        z3.And(trans == z3.StringVal("watcher_exit"), z3.Not(is_detach(rc, ops=_Z3BoolOps))),
-        trans == z3.StringVal("drift_abort"),
-        trans == z3.StringVal("cancel"),
-        trans == z3.StringVal("reconcile_vanish"),
+    run_act = decide_run(
+        leased=leased,
+        rc=rc,
+        has_session=has_session,
+        is_ephemeral=is_ephemeral,
+        in_retain_tiers=in_retain,
+        has_chain_dep=has_chain,
+        other_running=any_sibling_running,
+        ops=_Z3BoolOps,
     )
-    r0_post = z3.If(z3.And(actor_idx == 0, actor_finishes), z3.BoolVal(False), r0)
-    r1_post = z3.If(z3.And(actor_idx == 1, actor_finishes), z3.BoolVal(False), r1)
-    r2_post = z3.If(z3.And(actor_idx == 2, actor_finishes), z3.BoolVal(False), r2)
-    any_running_post = z3.Or(r0_post, r1_post, r2_post)
-
-    can_stop_live = guard_stop(other_running=any_running_post, force=z3.BoolVal(False), ops=_Z3BoolOps)
-    fatal_rc = z3.Or(rc < 0, rc >= 125)
-    vm_stop_or_retire = z3.Or(
-        z3.And(trans == z3.StringVal("watcher_exit"), z3.Not(is_detach(rc, ops=_Z3BoolOps)), fatal_rc, can_stop_live),
-        z3.And(trans == z3.StringVal("watcher_exit"), z3.Not(is_detach(rc, ops=_Z3BoolOps)), rc != 0, can_stop_live),
-        z3.And(trans == z3.StringVal("drift_abort"), can_stop_live),
-        z3.And(trans == z3.StringVal("cancel"), can_stop_live),
-        z3.And(trans == z3.StringVal("release_nonforce"), can_stop_live),
-        z3.And(trans == z3.StringVal("reconcile_vanish"), can_stop_live),
-        z3.And(trans == z3.StringVal("maintain"), can_stop_live),
+    cancel_act = decide_cancel(
+        leased=leased,
+        job_was_running=job_was_running,
+        is_local=is_local,
+        alive=alive,
+        is_windows=is_windows,
+        had_watcher_or_reattach=had_watcher,
+        other_running=any_sibling_running,
+        ops=_Z3BoolOps,
     )
-    valid_trans = z3.Or(
-        trans == z3.StringVal("watcher_exit"),
-        trans == z3.StringVal("drift_abort"),
-        trans == z3.StringVal("cancel"),
-        trans == z3.StringVal("release_nonforce"),
-        trans == z3.StringVal("reconcile_vanish"),
-        trans == z3.StringVal("maintain"),
+    nonforce_release = guard_stop(other_running=any_sibling_running, force=z3.BoolVal(False), ops=_Z3BoolOps)
+
+    any_stop_or_retire = z3.Or(
+        run_act["retire_fatal"],
+        run_act["retire_ephemeral"],
+        run_act["stop_nonleased"],
+        cancel_act["retire_lease"],
+        cancel_act["stop_nonleased"],
+        cancel_act["defer_signal"],
+        nonforce_release,
     )
-    _prove_unsat(z3.And(
-        valid_trans,
-        actor_idx >= 0, actor_idx <= 2,
-        any_running_post,
-        vm_stop_or_retire,
-    ))
+    _prove_unsat(z3.And(any_sibling_running, any_stop_or_retire))
 
-    # Mutation M1 (anti-theater): omit guard_session_stop_or_retire on fatal_lease (rc >= 125) -> MUST be sat!
-    buggy_fatal_retire = z3.And(trans == z3.StringVal("watcher_exit"), z3.Not(is_detach(rc, ops=_Z3BoolOps)), fatal_rc)
-    m1 = _prove_sat(z3.And(valid_trans, actor_idx == 0, r0, r1, any_running_post, buggy_fatal_retire))
-    assert m1.eval(r1) == z3.BoolVal(True)
-
-    # =========================================================================
-    # I2 (Artifact Preservation): Unacknowledged remote runs (143, 75, 76) never delete remote state
-    # or drop out of reattach tracking across arbitrary multi-step status() calls and None probe timeouts.
-    # =========================================================================
+    # I2 (Artifact Preservation): Symbolically unroll 4 arbitrary status()/probe(None)/probe(True) steps
+    # after an unacknowledged detach exit (143, 75, 76).
     detach_rc = z3.Int("detach_rc")
-    # Initial detach transition from live watcher on remote Colab session
     s_running = is_detach(detach_rc, ops=_Z3BoolOps)
     s_pid_live = z3.BoolVal(False)
     s_pending = is_detach(detach_rc, ops=_Z3BoolOps)
     s_deleted = z3.BoolVal(False)
 
-    # Unroll 4 symbolic arbitrary environment steps: status() query, probe->None timeout, or probe->True reattach
     for step in range(4):
         is_status = z3.Bool(f"is_status_{step}")
         probe_none = z3.Bool(f"probe_none_{step}")
         probe_true = z3.Not(probe_none)
         spawn_ok = z3.Bool(f"spawn_ok_{step}")
-
         preserves = guard_reconcile(
             is_status_query=is_status,
             pid_alive=s_pid_live,
@@ -570,49 +571,23 @@ def test_z3_smt_proof_i1_i2_i3_and_mutation_witnesses():
             probe_is_none=probe_none,
             ops=_Z3BoolOps,
         )
-        next_running = z3.And(s_running, preserves)
-        next_deleted = z3.Or(s_deleted, z3.Not(preserves))
-        next_pid_live = z3.If(
-            is_status,
-            s_pid_live,
-            z3.If(s_pid_live, z3.BoolVal(True), z3.And(probe_true, spawn_ok)),
-        )
-        next_pending = z3.If(
-            is_status,
-            s_pending,
-            z3.If(s_pid_live, z3.BoolVal(False), z3.Not(z3.And(probe_true, spawn_ok))),
-        )
-        s_running, s_deleted, s_pid_live, s_pending = next_running, next_deleted, next_pid_live, next_pending
+        s_running = z3.And(s_running, preserves)
+        s_deleted = z3.Or(s_deleted, z3.Not(preserves))
+        next_live = z3.If(is_status, s_pid_live, z3.If(s_pid_live, z3.BoolVal(True), z3.And(probe_true, spawn_ok)))
+        next_pend = z3.If(is_status, s_pending, z3.If(s_pid_live, z3.BoolVal(False), z3.Not(z3.And(probe_true, spawn_ok))))
+        s_pid_live, s_pending = next_live, next_pend
 
-    tracked = z3.Or(s_pending, s_pid_live)
     _prove_unsat(z3.And(
         z3.Or(detach_rc == 143, detach_rc == 75, detach_rc == 76),
-        z3.Or(z3.Not(s_running), s_deleted, z3.Not(tracked)),
+        z3.Or(z3.Not(s_running), s_deleted, z3.Not(z3.Or(s_pending, s_pid_live))),
     ))
 
-    # Mutation M2 (anti-theater): if probe_is_none is treated as session-dead (False), Z3 finds sat counterexample!
-    buggy_preserves = guard_reconcile(
-        is_status_query=z3.BoolVal(False),
-        pid_alive=z3.BoolVal(False),
-        is_local=z3.BoolVal(False),
-        has_session=z3.BoolVal(True),
-        cancel_requested=z3.BoolVal(False),
-        probe_is_true=z3.BoolVal(False),
-        probe_is_none=z3.BoolVal(False),  # mutated: dropped probe_is_none protection
-        ops=_Z3BoolOps,
-    )
-    _prove_sat(z3.Not(buggy_preserves))
-
-    # =========================================================================
-    # I3 (CAS Ownership): A late-exiting stale runner_pid NEVER overwrites runner_pid, status,
-    # or last_note owned by a newer watcher (or awaiting-reattach NULL state after losing ownership).
-    # =========================================================================
-    cur_pid = z3.Int("cur_pid")        # 0 encodes SQL NULL; >0 encodes live watcher PID
-    stale_pid = z3.Int("stale_pid")    # stale watcher PID > 0, distinct from cur_pid
-    cur_status = z3.Int("cur_status")  # 1 = running, 2 = done, 3 = failed, 4 = cancelled
-    cur_note = z3.Int("cur_note")
-    stale_note = z3.Int("stale_note")
-    stale_status = z3.Int("stale_status")
+    # I3 (CAS Ownership): Symbolically verify post-claim guard_watcher_cas rejects stale_pid across both
+    # active newer watcher (cur_pid > 0, cur_pid != stale_pid) and detached NULL state (cur_pid == 0).
+    cur_pid = z3.Int("cur_pid")
+    stale_pid = z3.Int("stale_pid")
+    cur_status = z3.Int("cur_status")
+    cur_note, stale_note, stale_status = z3.Ints("cur_note stale_note stale_status")
 
     cas_ok = guard_cas(
         status_is_running=(cur_status == 1),
@@ -628,27 +603,198 @@ def test_z3_smt_proof_i1_i2_i3_and_mutation_witnesses():
     _prove_unsat(z3.And(
         stale_pid > 0,
         cur_pid >= 0,
-        cur_pid != stale_pid,  # cur_pid is either a newer watcher (>0, != stale_pid) or NULL (0)
+        cur_pid != stale_pid,
         z3.Or(post_pid != cur_pid, post_status != cur_status, post_note != cur_note),
     ))
 
-    # Mutation M3 (anti-theater): using permissive NULL-accepting CAS (is_initial_claim=True) on exit
-    # lets a stale watcher clobber a detached (cur_pid == 0) job -> Z3 immediately finds sat witness!
-    buggy_cas = guard_cas(
-        status_is_running=(cur_status == 1),
-        current_pid_is_null=(cur_pid == 0),
-        current_pid_eq_actor=(cur_pid == stale_pid),
-        is_initial_claim=True,
-        ops=_Z3BoolOps,
+
+def test_z3_smt_proof_i1_i2_i3():
+    """Verify live decision & guard functions in colab_hub.py satisfy I1, I2, and I3 via Z3 unsat."""
+    run_z3_proofs_against_hub(HUB)
+
+
+def test_code_level_live_mutations_caught_by_both_z3_and_state_machine(monkeypatch):
+    """Anti-theater: mutate live HUB functions in colab_hub.py and verify BOTH Z3 and real SQLite state machine fail."""
+    # M1: Code-level mutation dropping sibling safety in guard_session_stop_or_retire -> caught by Z3 AND state machine!
+    with monkeypatch.context() as mp:
+        mp.setitem(HUB, "guard_session_stop_or_retire", lambda *, other_running, force=False, ops=HUB["_PyBoolOps"]: z3.BoolVal(True) if ops is _Z3BoolOps else True)
+        with pytest.raises(AssertionError, match="Expected unsat, got sat"):
+            run_z3_proofs_against_hub(HUB)
+        sm = ColabHubStateMachine()
+        try:
+            sm.copack_submit("A100")
+            sm.copack_submit("A100")
+            sm.dispatch_tick()
+            sm.probe_alive_true(0, 137)  # Job 0 crashes with fatal rc=137 while sibling Job 1 still runs
+            with pytest.raises(AssertionError, match="I1 violated"):
+                sm.check_safety_invariants()
+        finally:
+            sm.teardown()
+
+    # M2: Code-level mutation dropping probe_is_none protection in guard_reconcile_preserves_remote -> caught by Z3 AND state machine!
+    with monkeypatch.context() as mp:
+        mp.setitem(
+            HUB,
+            "guard_reconcile_preserves_remote",
+            lambda *, is_status_query, pid_alive, is_local, has_session, cancel_requested, probe_is_true, probe_is_none, ops=HUB["_PyBoolOps"]: (
+                ops.or_(is_status_query, pid_alive, ops.and_(ops.not_(is_local), has_session, ops.not_(cancel_requested), probe_is_true))
+            ),
+        )
+        with pytest.raises(AssertionError, match="Expected unsat, got sat"):
+            run_z3_proofs_against_hub(HUB)
+        sm = ColabHubStateMachine()
+        try:
+            sm.submit("A100", "explore", False)
+            sm.dispatch_tick()
+            sm.signal_detach_143(0)
+            sm.transient_probe_none(0)
+            with pytest.raises(AssertionError, match="I2 violated"):
+                sm.check_safety_invariants()
+        finally:
+            sm.teardown()
+
+    # M3: Code-level mutation weakening guard_watcher_cas to NULL-accepting (the pre-fix bug!) -> caught by Z3 AND state machine!
+    with monkeypatch.context() as mp:
+        mp.setitem(
+            HUB,
+            "guard_watcher_cas",
+            lambda *, status_is_running, current_pid_is_null, current_pid_eq_actor, is_initial_claim=False, ops=HUB["_PyBoolOps"]: (
+                ops.and_(status_is_running, ops.or_(current_pid_is_null, current_pid_eq_actor))
+            ),
+        )
+        with pytest.raises(AssertionError, match="Expected unsat, got sat"):
+            run_z3_proofs_against_hub(HUB)
+        sm = ColabHubStateMachine()
+        try:
+            sm.submit("A100", "explore", False)
+            sm.dispatch_tick()
+            sm.signal_detach_143(0)  # Job is now runner_pid=None, reattach_pending=1
+            with pytest.raises(AssertionError):
+                sm.stale_watcher_late_exit(0, 1)  # Stale watcher clobbers NULL-pid detached job!
+                sm.check_safety_invariants()
+        finally:
+            sm.teardown()
+
+
+_STOP_GUARD_NAMES = {
+    "guard_session_stop_or_retire",
+    "decide_run_job_session_action",
+    "decide_cancel_session_action",
+}
+
+
+def _expr_uses_guard(node: ast.AST, guarded_vars: set[str]) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in _STOP_GUARD_NAMES:
+            return True
+        if isinstance(sub, ast.Name) and sub.id in guarded_vars:
+            return True
+    return False
+
+
+def verify_colab_hub_ast_obligations(source: str) -> list[str]:
+    """Decidable AST check over colab_hub.py call sites & SQL statements for I1 and I3."""
+    tree = ast.parse(source)
+    issues: list[str] = []
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    for fn_name, fn in funcs.items():
+        # Collect variables tainted by guard_session_stop_or_retire / decide_*_session_action,
+        # or assigned True inside an If branch conditioned on such a guard variable.
+        guarded_vars: set[str] = set()
+        has_early_guard_return = False
+        for _ in range(3):
+            for stmt in ast.walk(fn):
+                if isinstance(stmt, ast.Assign) and _expr_uses_guard(stmt.value, guarded_vars):
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name):
+                            guarded_vars.add(tgt.id)
+                if isinstance(stmt, ast.If) and _expr_uses_guard(stmt.test, guarded_vars):
+                    if any(isinstance(b, ast.Return) for b in stmt.body):
+                        has_early_guard_return = True
+                    for sub in ast.walk(stmt):
+                        if isinstance(sub, ast.Assign):
+                            for tgt in sub.targets:
+                                if isinstance(tgt, ast.Name):
+                                    guarded_vars.add(tgt.id)
+
+        # Track enclosing If conditions for every statement in fn
+        parent_map: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(fn):
+            for child in ast.iter_child_nodes(parent):
+                parent_map[child] = parent
+
+        def _is_control_guarded(target: ast.AST) -> bool:
+            if has_early_guard_return:
+                return True
+            cur: ast.AST | None = target
+            while cur is not None and cur is not fn:
+                if isinstance(cur, ast.If) and _expr_uses_guard(cur.test, guarded_vars):
+                    return True
+                cur = parent_map.get(cur)
+            return False
+
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            # 1. Every _stop_session(...) call outside _stop_session definition must be control-dependent on I1 guard.
+            if isinstance(node.func, ast.Name) and node.func.id == "_stop_session":
+                if not _is_control_guarded(node):
+                    issues.append(f"{fn_name}:{node.lineno}: unguarded _stop_session() call")
+
+            # 2. Check SQL execute(...) strings for RETIRING_LEASE and watcher-side UPDATE jobs CAS.
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "execute" and node.args:
+                sql_node = node.args[0]
+                sql_str = sql_node.value if (isinstance(sql_node, ast.Constant) and isinstance(sql_node.value, str)) else ""
+                uses_retiring = any(
+                    isinstance(sub, ast.Name) and sub.id == "RETIRING_LEASE" for sub in ast.walk(node)
+                )
+                if uses_retiring and "UPDATE leases" in sql_str and not _is_control_guarded(node):
+                    issues.append(f"{fn_name}:{node.lineno}: unguarded RETIRING_LEASE update on leases")
+
+                if fn_name in {"_finalize_remote_watcher", "_reconcile"} and "UPDATE jobs" in sql_str:
+                    if not re.search(r"\brunner_pid\s*(?:=|\bIS\b)\s*\?", sql_str, flags=re.I):
+                        issues.append(f"{fn_name}:{node.lineno}: watcher/reconcile UPDATE jobs missing runner_pid CAS in WHERE")
+                    if re.search(r"runner_pid\s+IS\s+NULL\s+OR", sql_str, flags=re.I):
+                        issues.append(f"{fn_name}:{node.lineno}: post-claim UPDATE jobs permits runner_pid IS NULL")
+                if fn_name == "_finish" and "UPDATE jobs" in sql_str:
+                    # The owner_pid branch (inside `if owner_pid is not None:`) must enforce runner_pid CAS.
+                    anc = node
+                    in_owner_if = False
+                    while anc is not None and anc is not fn:
+                        if isinstance(anc, ast.If) and any(
+                            isinstance(s, ast.Name) and s.id == "owner_pid" for s in ast.walk(anc.test)
+                        ):
+                            in_owner_if = True
+                            break
+                        anc = parent_map.get(anc)
+                    if in_owner_if:
+                        if not re.search(r"\brunner_pid\s*(?:=|\bIS\b)\s*\?", sql_str, flags=re.I):
+                            issues.append(f"_finish:{node.lineno}: owner_pid UPDATE jobs missing runner_pid CAS")
+                        if re.search(r"runner_pid\s+IS\s+NULL\s+OR", sql_str, flags=re.I):
+                            issues.append(f"_finish:{node.lineno}: owner_pid UPDATE jobs permits runner_pid IS NULL")
+    return issues
+
+
+def test_ast_callsite_and_sql_cas_obligations_on_colab_hub():
+    src = COLAB_HUB_PY.read_text(encoding="utf-8")
+    assert verify_colab_hub_ast_obligations(src) == []
+
+    # Negative AST test 1: unguarded _stop_session call injected into _finalize_remote_watcher is caught!
+    bad_stop = src.replace("job_id = job[\"id\"]", "job_id = job[\"id\"]\n    _stop_session(job[\"session\"])", 1)
+    assert any("unguarded _stop_session" in e for e in verify_colab_hub_ast_obligations(bad_stop))
+
+    # Negative AST test 2: unguarded RETIRING_LEASE SQL update is caught!
+    bad_retire = src.replace("if act[\"retire_fatal\"]:", "if True:", 1)
+    assert any("unguarded RETIRING_LEASE" in e for e in verify_colab_hub_ast_obligations(bad_retire))
+
+    # Negative AST test 3: dropping runner_pid CAS or re-introducing `runner_pid IS NULL OR` in watcher SQL is caught!
+    bad_cas = src.replace(
+        "WHERE id=? AND status='running' AND runner_pid IS ?",
+        "WHERE id=? AND status='running' AND (runner_pid IS NULL OR runner_pid=?)",
+        1,
     )
-    m3 = _prove_sat(z3.And(
-        stale_pid > 0,
-        cur_pid == 0,
-        cur_status == 1,
-        stale_status == 3,
-        z3.If(buggy_cas, stale_status, cur_status) != cur_status,
-    ))
-    assert m3.eval(cur_pid).as_long() == 0
+    assert any("permits runner_pid IS NULL" in e for e in verify_colab_hub_ast_obligations(bad_cas))
 
 
 def test_zero_hypothesis_residue_in_repo():
@@ -709,17 +855,17 @@ def test_live_proofline_zero_gpu_roofline_regimes_and_g4_a100_copacking(tmp_path
         encoding="utf-8",
     )
 
-    def _profile(factory: str, shape: str, gpus: str = "L4,T4"):
+    def _profile(factory: str, shape: str, gpus: str = "L4,T4", vram_gb: float = 0.5):
         return HUB["build_workload_profile"](SimpleNamespace(
-            vram_gb=6.0, compute_pct=30.0, bw_pct=30.0, max_slowdown=1.25,
+            vram_gb=vram_gb, compute_pct=30.0, bw_pct=30.0, max_slowdown=1.25,
             pack_high_gpu=True, share_local=False, idle_lease_sec=7200,
             model_spec=f"models.py:{factory}", input_shape=shape,
             dtype="bf16", gpus=gpus, repo_root=repo,
         ))
 
-    w_serial = _profile("serial_net", "1,16", gpus="L4,T4")
-    w_mem = _profile("memory_net", "256,4096", gpus="A100")
-    w_comp = _profile("compute_net", "4096,4096", gpus="A100")
+    w_serial = _profile("serial_net", "1,16", gpus="L4,T4", vram_gb=0.5)
+    w_mem = _profile("memory_net", "256,4096", gpus="A100", vram_gb=0.5)
+    w_comp = _profile("compute_net", "4096,4096", gpus="A100", vram_gb=0.5)
 
     for w in (w_serial, w_mem, w_comp):
         assert HUB["PROOFLINE_FIELDS"] <= w.keys()
@@ -727,20 +873,25 @@ def test_live_proofline_zero_gpu_roofline_regimes_and_g4_a100_copacking(tmp_path
         assert w["t_floor_ms"] > 0.0
         assert 0.0 <= w["compute_pct"] <= 100.0
         assert 0.0 <= w["bw_pct"] <= 100.0
-        assert w["vram_gb"] > 0.0
+        assert w["vram_gb"] >= 0.5 and w["proofline_vram_gb"] > 0.0
 
     assert w_serial["bottleneck"] == "serial" and w_serial["profiled_gpu"] == "L4"
-    assert w_serial["vram_gb"] < 1.0  # Replaced default 6.0 GiB placeholder with true 0-GPU footprint
+    assert w_serial["proofline_vram_gb"] < 0.1
     assert w_mem["bottleneck"] == "memory" and w_mem["bw_pct"] > w_mem["compute_pct"]
     assert w_comp["bottleneck"] == "compute" and w_comp["compute_pct"] > 50.0
 
-    # Target-tier fidelity: L4 has lower t_floor speed (larger t_floor_ms) than H100 on the same compute_net!
+    # User explicit larger --vram-gb (e.g. external replay buffer / larger real batch) is preserved via max(user, proofline)!
+    w_big_user = _profile("serial_net", "1,16", gpus="A100", vram_gb=24.0)
+    assert w_big_user["vram_gb"] == 24.0
+    ok_spill, note_spill = HUB["evaluate_lease_packing"]("A100", [w_big_user], w_big_user)
+    assert ok_spill is False and "spill" in note_spill
+
+    # Target-tier fidelity: L4 has larger t_floor_ms than H100 on the same compute_net.
     w_comp_l4 = _profile("compute_net", "4096,4096", gpus="L4")
     w_comp_h100 = _profile("compute_net", "4096,4096", gpus="H100")
     assert w_comp_l4["t_floor_ms"] > w_comp_h100["t_floor_ms"] * 3.0
 
-    # Co-packing on G4 (previously crashed with KeyError: 'g4'!) admits two tiny serial jobs,
-    # while rejecting two heavy compute-saturating jobs on A100.
+    # Co-packing on G4 admits two tiny serial jobs, while rejecting two heavy compute-saturating jobs on A100.
     ok_g4, note_g4 = HUB["evaluate_lease_packing"]("G4", [w_serial], w_serial)
     assert ok_g4 is True and "co-packed" in note_g4
     ok_heavy, note_heavy = HUB["evaluate_lease_packing"]("A100", [w_comp], w_comp)
@@ -786,7 +937,6 @@ def test_stage2_exclusive_and_copack_provenance_preserving_done_seal(tmp_path, m
     assert json.loads(jb["copacked_siblings"]) == [ja["id"]]
     assert ja["stage"] == "explore" and ja["exclusive"] == 0
 
-    # Pre-create DONE-sealed run_meta.json in exp_a; exp_b has unsealed out_dir.
     out_a = tmp_path / "exp_a"
     out_a.mkdir(parents=True, exist_ok=True)
     sealed_bytes = b'{"metric": 0.95}\n'
@@ -800,12 +950,10 @@ def test_stage2_exclusive_and_copack_provenance_preserving_done_seal(tmp_path, m
     assert HUB["_run_job"](hub_dir, None, ja["id"]) == 0
     assert HUB["_run_job"](hub_dir, None, jb["id"]) == 0
 
-    # exp_a's DONE-sealed run_meta.json bytes are untouched, while hub_provenance.json records co_packed=True!
     assert (out_a / "run_meta.json").read_bytes() == sealed_bytes
     prov_a = json.loads((out_a / "hub_provenance.json").read_text(encoding="utf-8"))
     assert prov_a["co_packed"] is True and prov_a["copacked_siblings"] == [jb["id"]]
 
-    # exp_b's unsealed run_meta.json gets hub_provenance automatically.
     meta_b = json.loads((out_b / "run_meta.json").read_text(encoding="utf-8"))
     assert meta_b["hub_provenance"]["co_packed"] is True and meta_b["exclusive"] is False
 

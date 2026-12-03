@@ -91,10 +91,74 @@ class _PyBoolOps:
     def eq(a, b):
         return a == b
 
+    @staticmethod
+    def ne(a, b):
+        return a != b
+
+    @staticmethod
+    def lt(a, b):
+        return a < b
+
+    @staticmethod
+    def ge(a, b):
+        return a >= b
+
 
 def guard_session_stop_or_retire(*, other_running, force=False, ops=_PyBoolOps):
     """I1 guard: never stop a VM or retire a lease while a co-packed sibling job is running (unless --force)."""
     return ops.or_(ops.not_(other_running), force)
+
+
+def decide_run_job_session_action(
+    *, leased, rc, has_session, is_ephemeral, in_retain_tiers, has_chain_dep, other_running, ops=_PyBoolOps
+):
+    """Multi-branch post-job session/lease transition shared by _run_job and Z3 verification."""
+    can_stop = guard_session_stop_or_retire(other_running=other_running, ops=ops)
+    fatal_lease = ops.and_(leased, ops.or_(ops.lt(rc, 0), ops.ge(rc, 125)))
+    retire_fatal = ops.and_(fatal_lease, can_stop)
+    retire_ephemeral = ops.and_(
+        leased,
+        ops.not_(retire_fatal),
+        is_ephemeral,
+        ops.not_(in_retain_tiers),
+        can_stop,
+        ops.not_(has_chain_dep),
+    )
+    mark_idle = ops.and_(leased, ops.not_(retire_fatal), ops.not_(retire_ephemeral))
+    stop_nonleased = ops.and_(ops.not_(leased), ops.ne(rc, 0), has_session, can_stop)
+    return {
+        "retire_fatal": retire_fatal,
+        "retire_ephemeral": retire_ephemeral,
+        "mark_idle": mark_idle,
+        "stop_nonleased": stop_nonleased,
+    }
+
+
+def decide_cancel_session_action(
+    *, leased, job_was_running, is_local, alive, is_windows, had_watcher_or_reattach, other_running, ops=_PyBoolOps
+):
+    """Multi-branch cancel session/lease transition shared by _cancel and Z3 verification."""
+    can_stop = guard_session_stop_or_retire(other_running=other_running, ops=ops)
+    defer_signal = ops.and_(leased, alive, ops.not_(is_windows), can_stop)
+    immediate = ops.not_(defer_signal)
+    kill_remote_pg = ops.and_(immediate, leased, ops.not_(can_stop), ops.not_(is_local))
+    mark_idle = ops.and_(immediate, leased, can_stop, ops.not_(had_watcher_or_reattach))
+    retire_lease = ops.and_(immediate, leased, can_stop, had_watcher_or_reattach)
+    stop_nonleased = ops.and_(
+        immediate,
+        ops.not_(leased),
+        job_was_running,
+        ops.not_(is_local),
+        can_stop,
+        ops.or_(ops.not_(alive), is_windows),
+    )
+    return {
+        "defer_signal": defer_signal,
+        "kill_remote_pg": kill_remote_pg,
+        "mark_idle": mark_idle,
+        "retire_lease": retire_lease,
+        "stop_nonleased": stop_nonleased,
+    }
 
 
 def is_unacked_detach_rc(rc, *, ops=_PyBoolOps):
@@ -381,18 +445,21 @@ def _finish(db, job, rc, count, note, *, owner_pid=None):
     status = "done" if rc == 0 else "salvaged" if count else "failed"
     if owner_pid is not None:
         cur_row = db.execute("SELECT status, runner_pid FROM jobs WHERE id=?", (job["id"],)).fetchone()
-        if not cur_row or not guard_watcher_cas(
+        if not cur_row:
+            return None
+        observed_pid = cur_row["runner_pid"]
+        if not guard_watcher_cas(
             status_is_running=(cur_row["status"] == "running"),
-            current_pid_is_null=(cur_row["runner_pid"] is None),
-            current_pid_eq_actor=(cur_row["runner_pid"] == owner_pid),
+            current_pid_is_null=(observed_pid is None),
+            current_pid_eq_actor=(observed_pid == owner_pid),
             is_initial_claim=False,
         ):
             return None
         cur = db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
                             runner_pid=NULL, reattach_pending=0,
                             exit_code=?, salvaged_count=?, finished_at=?, last_note=?
-                            WHERE id=? AND status='running' AND runner_pid=?""",
-                         (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"], owner_pid))
+                            WHERE id=? AND status='running' AND runner_pid IS ?""",
+                         (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"], observed_pid))
         return status if cur.rowcount else None
     db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
                   runner_pid=NULL, reattach_pending=0,
@@ -1492,16 +1559,22 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
                         other_running = bool(
                             db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)).fetchone()
                         )
-                        can_stop = guard_session_stop_or_retire(other_running=other_running)
-                        if leased:
-                            lease_row = db.execute("SELECT gpu, ephemeral FROM leases WHERE session=?", (job["session"],)).fetchone()
-                            if (lease_row and lease_row["ephemeral"] and lease_row["gpu"] not in RETAIN_TIERS
-                                    and can_stop and not _has_pending_chain_dependent(db, job["session"])):
-                                db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
-                                release_ephemeral_now = True
-                            else:
-                                _mark_lease_idle(db, job["session"])
-                        elif can_stop:
+                        lease_row = db.execute("SELECT gpu, ephemeral FROM leases WHERE session=?", (job["session"],)).fetchone() if leased else None
+                        act = decide_run_job_session_action(
+                            leased=bool(leased),
+                            rc=2,
+                            has_session=bool(job["session"]),
+                            is_ephemeral=bool(lease_row and lease_row["ephemeral"]),
+                            in_retain_tiers=bool(lease_row and lease_row["gpu"] in RETAIN_TIERS),
+                            has_chain_dep=_has_pending_chain_dependent(db, job["session"]) if leased else False,
+                            other_running=other_running,
+                        )
+                        if act["retire_ephemeral"] or act["retire_fatal"]:
+                            db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                            release_ephemeral_now = bool(act["retire_ephemeral"])
+                        elif act["mark_idle"]:
+                            _mark_lease_idle(db, job["session"])
+                        elif act["stop_nonleased"]:
                             stop_nonleased = True
             if final_status is None:
                 return 2
@@ -1583,6 +1656,11 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
             stream.write((note + "\n").encode("utf-8"))
     if not launch_err:
         note = _extract_error_from_log(log, rc, prefix="runner")
+    return _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, leased=leased)
+
+
+def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
+    job_id = job["id"]
     if is_unacked_detach_rc(rc):
         # Local signal/server restart, poll loss, or unacknowledged archive download detached watcher;
         # keep remote VM and artifacts alive for auto-reattach / recovery retry.
@@ -1594,18 +1672,21 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
             detach_note = f"detached by local signal ({rc}); awaiting reattach"
         with _db(hub_dir) as db:
             with db:
+                db.execute("BEGIN IMMEDIATE")
                 cur_row = db.execute("SELECT status, runner_pid FROM jobs WHERE id=?", (job_id,)).fetchone()
-                if cur_row and guard_watcher_cas(
-                    status_is_running=(cur_row["status"] == "running"),
-                    current_pid_is_null=(cur_row["runner_pid"] is None),
-                    current_pid_eq_actor=(cur_row["runner_pid"] == my_pid),
-                    is_initial_claim=False,
-                ):
-                    db.execute(
-                        "UPDATE jobs SET runner_pid=NULL, reattach_pending=1, last_note=? "
-                        "WHERE id=? AND status='running' AND runner_pid=?",
-                        (detach_note, job_id, my_pid),
-                    )
+                if cur_row:
+                    observed_pid = cur_row["runner_pid"]
+                    if guard_watcher_cas(
+                        status_is_running=(cur_row["status"] == "running"),
+                        current_pid_is_null=(observed_pid is None),
+                        current_pid_eq_actor=(observed_pid == my_pid),
+                        is_initial_claim=False,
+                    ):
+                        db.execute(
+                            "UPDATE jobs SET runner_pid=NULL, reattach_pending=1, last_note=? "
+                            "WHERE id=? AND status='running' AND runner_pid IS ?",
+                            (detach_note, job_id, observed_pid),
+                        )
         return rc
     with _db(hub_dir) as db:
         cur_owner = db.execute("SELECT runner_pid, status FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -1616,7 +1697,6 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
         is_initial_claim=False,
     ):
         return rc
-    fatal_lease = leased and (rc < 0 or rc >= 125)
     release_ephemeral_now = False
     stop_nonleased = False
     with _db(hub_dir) as db:
@@ -1627,19 +1707,28 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
                 other_running = bool(
                     db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)).fetchone()
                 ) if job["session"] else False
-                can_stop = guard_session_stop_or_retire(other_running=other_running)
-                if fatal_lease and can_stop:
+                lease_row = (
+                    db.execute("SELECT gpu, ephemeral FROM leases WHERE session=?", (job["session"],)).fetchone()
+                    if (leased and job["session"])
+                    else None
+                )
+                act = decide_run_job_session_action(
+                    leased=bool(leased),
+                    rc=rc,
+                    has_session=bool(job["session"]),
+                    is_ephemeral=bool(lease_row and lease_row["ephemeral"]),
+                    in_retain_tiers=bool(lease_row and lease_row["gpu"] in RETAIN_TIERS),
+                    has_chain_dep=(_has_pending_chain_dependent(db, job["session"]) if (leased and job["session"]) else False),
+                    other_running=other_running,
+                )
+                if act["retire_fatal"]:
                     db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
-                elif leased:
-                    lease_row = db.execute("SELECT gpu, ephemeral FROM leases WHERE session=?", (job["session"],)).fetchone()
-                    is_ephemeral = bool(lease_row and lease_row["ephemeral"])
-                    if (is_ephemeral and lease_row["gpu"] not in RETAIN_TIERS
-                            and can_stop and not _has_pending_chain_dependent(db, job["session"])):
-                        db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
-                        release_ephemeral_now = True
-                    else:
-                        _mark_lease_idle(db, job["session"])
-                elif rc and job["session"] and can_stop:
+                elif act["retire_ephemeral"]:
+                    db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                    release_ephemeral_now = True
+                elif act["mark_idle"]:
+                    _mark_lease_idle(db, job["session"])
+                elif act["stop_nonleased"]:
                     stop_nonleased = True
         if final_status == "done":
             _write_job_provenance(db, job_id)
@@ -1858,31 +1947,36 @@ def _cancel(hub_dir, vault, job_id):
             ).fetchone()[0]
             if job["session"] else 0
         )
-        can_stop = guard_session_stop_or_retire(other_running=bool(other_running))
         alive = _pid_alive(job["runner_pid"])
         if alive:
             if os.name == "nt":
                 subprocess.run(["taskkill", "/PID", str(job["runner_pid"]), "/T", "/F"], check=True, **_WIN_KW)
             else:
                 os.kill(job["runner_pid"], signal.SIGTERM)
-        if leased and alive and os.name != "nt" and can_stop:
+        act = decide_cancel_session_action(
+            leased=leased,
+            job_was_running=(job["status"] == "running"),
+            is_local=(job["allocated_gpu"] == "LOCAL"),
+            alive=alive,
+            is_windows=(os.name == "nt"),
+            had_watcher_or_reattach=bool(job["runner_pid"] or job["reattach_pending"]),
+            other_running=bool(other_running),
+        )
+        if act["defer_signal"]:
             db.execute("UPDATE jobs SET last_note=? WHERE id=?", (CANCEL_REQUESTED, job_id))
         else:
             db.execute(
                 "UPDATE jobs SET status='cancelled', runner_pid=NULL, reattach_pending=0, finished_at=?, last_note='cancelled by user' WHERE id=?",
                 (_now(), job_id),
             )
-            if leased:
-                if not can_stop:
-                    # Co-packed sibling job(s) still running on this VM: kill only this job's process group, never retire VM.
-                    if job["allocated_gpu"] != "LOCAL":
-                        kill_remote = (job["session"], job["remote_dir"] or "")
-                elif not job["runner_pid"] and not job["reattach_pending"]:
-                    _mark_lease_idle(db, job["session"])
-                else:
-                    db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
-                    retire_session = job["session"]
-            elif job["status"] == "running" and job["allocated_gpu"] != "LOCAL" and can_stop and (not alive or os.name == "nt"):
+            if act["kill_remote_pg"]:
+                kill_remote = (job["session"], job["remote_dir"] or "")
+            elif act["mark_idle"]:
+                _mark_lease_idle(db, job["session"])
+            elif act["retire_lease"]:
+                db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                retire_session = job["session"]
+            elif act["stop_nonleased"]:
                 stop_session = job["session"] or ""
             db.commit()
     if kill_remote:
