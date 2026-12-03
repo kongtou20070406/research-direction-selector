@@ -588,3 +588,19 @@ def test_g4_high_mem_entitlement_cooldown_rate_guard_warm_and_orphans(tmp_path, 
     assert "rate-cap" in cap_out["note"]
 
 
+def test_daemon_reloads_when_script_mtime_changes(tmp_path, monkeypatch):
+    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    g = hub["_daemon"].__globals__
+    mtimes = [{"a": 1}, {"a": 2}]
+    monkeypatch.setitem(g, "_daemon_watch_mtimes", lambda: mtimes.pop(0) if len(mtimes) > 1 else mtimes[0])
+    monkeypatch.setitem(g, "dispatch_tick", lambda *_a, **_k: {"queued": 1, "running": 0, "leases": []})
+    spawned = []
+    monkeypatch.setitem(g, "_spawn", lambda hub_dir, vault, *args: spawned.append(args))
+
+    rc = hub["_daemon"](tmp_path / "hub", None, 1.0, 60.0)
+    assert rc == 0
+    assert spawned == [("daemon", "--tick-sec", "1.0", "--idle-exit", "60.0")]
+    assert not (tmp_path / "hub" / "daemon.pid").exists()
+
+
+

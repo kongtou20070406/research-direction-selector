@@ -1206,11 +1206,24 @@ def _daemon_alive(pid_file):
         print(f"Invalid daemon PID file: {exc}", file=sys.stderr)
         return False
 
+def _daemon_watch_mtimes():
+    files = (Path(__file__).resolve(), HERE / "command_center.py", HERE / "vault_html.py")
+    snap = {}
+    for p in files:
+        try:
+            snap[str(p)] = p.stat().st_mtime_ns
+        except OSError:
+            snap[str(p)] = 0
+    return snap
+
+
 def _daemon(hub_dir, vault, tick_sec, idle_exit):
     if tick_sec <= 0 or idle_exit < 0:
         raise ValueError("--tick-sec must be positive and --idle-exit nonnegative")
     hub_dir.mkdir(parents=True, exist_ok=True)
     pid_file = hub_dir / "daemon.pid"
+    boot_mtimes = _daemon_watch_mtimes()
+    reload_needed = False
     with _lock(hub_dir / "daemon.lock") as acquired:
         if not acquired or _daemon_alive(pid_file):
             return 0
@@ -1230,9 +1243,15 @@ def _daemon(hub_dir, vault, tick_sec, idle_exit):
                 except HUB_ERRORS as exc:
                     print(f"Colab hub tick failed: {exc}", file=sys.stderr)
                     idle_since = None
+                if _daemon_watch_mtimes() != boot_mtimes:
+                    reload_needed = True
+                    break
                 time.sleep(tick_sec)
         finally:
             pid_file.unlink(missing_ok=True)
+    if reload_needed:
+        _spawn(hub_dir, vault, "daemon", "--tick-sec", str(tick_sec), "--idle-exit", str(idle_exit))
+    return 0
 
 def _cancel(hub_dir, vault, job_id):
     with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock", wait=True):

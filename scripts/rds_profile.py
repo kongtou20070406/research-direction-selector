@@ -137,6 +137,25 @@ def skill_extra_refs(skill: str) -> list[Path]:
     return out
 
 
+def workflow_updates_files() -> list[Path]:
+    p_path = resolve_profile_path()
+    if p_path is None:
+        return []
+    raw = load_profile().get("workflow_updates")
+    rels = [raw] if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+    base = p_path.resolve().parent
+    out: list[Path] = []
+    for rel in rels:
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        cand = Path(rel) if Path(rel).is_absolute() else (base / rel)
+        if cand.is_file():
+            resolved = cand.resolve()
+            if resolved not in out:
+                out.append(resolved)
+    return out
+
+
 _LINEAGE_PREFIXES = (
     (("gpt-", "o1", "o3", "o4", "codex", "chatgpt"), "openai-gpt"),
     (("gemini-", "gemma-"), "google-gemini"),

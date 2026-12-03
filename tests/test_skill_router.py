@@ -421,3 +421,39 @@ def test_delegation_boundaries_route_worker_coding_and_keep_figures_typeset_lead
     assert "dispatch_gpt.py" not in fig_msg and "主模型直接" in fig_msg
     typ_msg = sr.message(sr.route("帮我修一下双栏公式溢出和三线表排版", TRIG))
     assert "dispatch_gpt.py" not in typ_msg and "Lead model edits LaTeX layout directly" in typ_msg
+
+
+def test_workflow_hot_reload_delivers_once_and_invalidates_changed_skill_cooldown(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_state.json"))
+    updates_file = tmp_path / "updates.jsonl"
+    updates_file.write_text(
+        json.dumps({"id": "u-1", "date": "2026-12-03", "summary": "initial rule", "skills": []}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RDS_WORKFLOW_UPDATES", str(updates_file))
+    skills_dir = tmp_path / "skills"
+    (skills_dir / "research-gate").mkdir(parents=True)
+    skill_md = skills_dir / "research-gate" / "SKILL.md"
+    skill_md.write_text("v1\n", encoding="utf-8")
+
+    # Turn 1 (fresh session): seeds baseline silently without repeating old updates.
+    t1 = sr._turn_context_for_session("设计实验跑一轮消融", "", skills_dir, "sess-hot", now=100.0)
+    assert "[Workflow Update]" not in t1 and "research-gate" in t1
+
+    # Turn 2: nothing changed -> no update block, skill still in cooldown.
+    t2 = sr._turn_context_for_session("再加一个实验消融", "", skills_dir, "sess-hot", now=120.0)
+    assert "[Workflow Update]" not in t2 and "research-gate" not in t2
+
+    # Hot upgrade lands: new update entry + SKILL.md edited -> delivered once & cooldown cleared!
+    with updates_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"id": "u-2", "date": "2026-12-03", "summary": "use colab_hub warm", "skills": ["research-gate"]}) + "\n")
+    skill_md.write_text("v2 updated\n", encoding="utf-8")
+    t3 = sr._turn_context_for_session("继续看消融实验方案", "", skills_dir, "sess-hot", now=140.0)
+    assert "[Workflow Update]" in t3 and "use colab_hub warm" in t3
+    assert "Skill updated (re-read before next use): research-gate" in t3
+    assert "research-gate" in t3
+
+    # Turn 4: already delivered -> silent again.
+    t4 = sr._turn_context_for_session("继续推进", "", skills_dir, "sess-hot", now=160.0)
+    assert "[Workflow Update]" not in t4
+

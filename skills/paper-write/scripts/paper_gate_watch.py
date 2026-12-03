@@ -252,6 +252,30 @@ def watchexec_command(papers: list[Path], *, quiet: float, fix: bool, vault: Pat
     return [*cmd, "--", *inner]
 
 
+def _watch_script_mtimes() -> dict[str, int]:
+    snap: dict[str, int] = {}
+    for p in (Path(__file__).resolve(), GATE, CENTER):
+        try:
+            snap[str(p)] = p.stat().st_mtime_ns
+        except OSError:
+            snap[str(p)] = 0
+    return snap
+
+
+def _spawn_self(argv: list[str] | None) -> None:
+    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()), *(sys.argv[1:] if argv is None else argv)]
+    kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        kw["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen(cmd, **kw)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("papers", type=Path, nargs="*")
@@ -314,13 +338,21 @@ def main(argv: list[str] | None = None) -> int:
         fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     os.write(fd, str(os.getpid()).encode())
     os.close(fd)
+    boot_mtimes = _watch_script_mtimes()
+    reload_needed = False
     try:
         w = Watcher(papers, a.quiet, a.fix, vault=a.vault)
         while True:
             w.tick(time.time())
+            if _watch_script_mtimes() != boot_mtimes:
+                reload_needed = True
+                break
             time.sleep(a.interval)
     finally:
         LOCK.unlink(missing_ok=True)
+    if reload_needed:
+        _spawn_self(argv)
+    return 0
 
 
 if __name__ == "__main__":

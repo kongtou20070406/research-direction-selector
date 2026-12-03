@@ -207,10 +207,28 @@ exit 0
 """
 
 
+CHECKOUT_HOOK = """#!/bin/sh
+# Installed by scripts/sync_skills.py hook. Syncs skill copies on branch checkout only.
+if [ "$3" != "1" ]; then exit 0; fi
+PY="${{RDS_PYTHON:-{python}}}"
+export PYTHONDONTWRITEBYTECODE=1
+"$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
+if command -v magpie >/dev/null 2>&1; then
+  magpie library sync >/dev/null 2>&1 || echo "research-direction-selector: magpie library sync failed; run it by hand" >&2
+fi
+exit 0
+"""
+
+
 def install_hook(repo: Path = REPO) -> int:
     hooks = repo / ".git" / "hooks"
     py = Path(sys.executable).as_posix()
-    for name, body in (("pre-push", HOOK.format(python=py)), ("post-commit", SYNC_HOOK.format(python=py)), ("post-merge", SYNC_HOOK.format(python=py))):
+    for name, body in (
+        ("pre-push", HOOK.format(python=py)),
+        ("post-commit", SYNC_HOOK.format(python=py)),
+        ("post-merge", SYNC_HOOK.format(python=py)),
+        ("post-checkout", CHECKOUT_HOOK.format(python=py)),
+    ):
         hook = hooks / name
         hook.write_text(body, encoding="utf-8", newline="\n")
         hook.chmod(0o755)
