@@ -185,18 +185,24 @@ def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: 
     resolved_root = root.resolve()
     entries: list[dict] = []
     cross_entries: list[dict] = []
-    for path in paths:
+    for idx_file, path in enumerate(paths):
         reg_path = Path(path) if Path(path).is_absolute() else (root / path)
         try:
             loaded = knowledge.load(reg_path)
-            is_shared = reg_path.stem == "跨项目" or not reg_path.resolve().is_relative_to(resolved_root)
+            is_own_registry = reg_path.stem != "跨项目" and (
+                reg_path.resolve().is_relative_to(resolved_root)
+                or _is_self_source(reg_path.stem, pnorm)
+            )
+            is_shared = not is_own_registry
         except (OSError, UnicodeError, SystemExit):
             continue  # The registry CLI raises SystemExit on malformed JSONL.
-        for item in loaded:
-            is_cross = is_shared or item.get("kind") == "asset"
-            if is_cross and _is_self_source(str(item.get("source", "")), pnorm):
+        for idx_item, item in enumerate(loaded):
+            is_self = _is_self_source(str(item.get("source", "")), pnorm)
+            if is_shared and is_self:
                 continue
+            is_cross = is_shared or (item.get("kind") == "asset" and not is_self)
             cleaned = dict(item)
+            cleaned["_brief_key"] = f"{idx_file}:{idx_item}:{item.get('id', '')}"
             if isinstance(cleaned.get("scope"), str):
                 cleaned["_match_scope"] = _PLAN_NOTE_RE.sub("", cleaned["scope"])
             entries.append(cleaned)
@@ -210,14 +216,14 @@ def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: 
     search_pool = [
         {**e, "scope": e.get("_match_scope", e.get("scope", ""))} for e in entries
     ]
-    by_id = {e["id"]: e for e in entries if "id" in e}
-    hits = [(sc, by_id.get(e["id"], e)) for sc, e in knowledge.search(search_pool, filtered, limit=6)]
+    by_key = {e["_brief_key"]: e for e in entries}
+    hits = [(sc, by_key.get(e["_brief_key"], e)) for sc, e in knowledge.search(search_pool, filtered, limit=6)]
     if _CROSS_PROJECT_INTENT_RE.search(prompt or ""):
-        seen_ids = {e["id"] for _, e in hits}
+        seen_keys = {e["_brief_key"] for _, e in hits}
         for ce in cross_entries[:4]:
-            if ce["id"] not in seen_ids:
+            if ce["_brief_key"] not in seen_keys:
                 hits.append((1, ce))
-                seen_ids.add(ce["id"])
+                seen_keys.add(ce["_brief_key"])
     hits = hits[:6]
     hits.sort(key=lambda hit: hit[1]["kind"] != "dead_end")
     return [f"- {entry['id']}［{TYPES[entry['kind']]}］{entry['statement']}（{entry['scope']}）"

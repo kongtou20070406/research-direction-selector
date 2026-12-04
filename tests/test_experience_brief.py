@@ -451,6 +451,36 @@ def test_cross_project_hook_suppresses_self_echo_and_filler_noise_but_recalls_on
     assert "X-011" in b_tech and "X-010" not in b_tech
 
 
+def test_external_vault_own_project_registry_is_not_suppressed(tmp_path):
+    """Centralized <vault>/知识库/_数据/<project>.jsonl outside repo root must keep own entries (incl. asset)."""
+    repo = tmp_path / "demo_tool"
+    repo.mkdir()
+    vault_data = tmp_path / "vault" / "知识库" / "_数据"
+    own_reg = vault_data / "demo_tool.jsonl"
+    cross_reg = vault_data / "跨项目.jsonl"
+    write(own_reg, "\n".join([
+        json.dumps({"id": "K-001", "kind": "asset", "statement": "蓝图引擎 blueprint 入口", "scope": "demo_tool",
+                    "status": "active", "evidence": ["README.md"], "source": "demo_tool", "date": "2026-12-04"}, ensure_ascii=False),
+        json.dumps({"id": "K-002", "kind": "dead_end", "statement": "禁区：不能跳过校验", "scope": "demo_tool",
+                    "status": "active", "evidence": ["README.md"], "source": "demo_tool", "date": "2026-12-04"}, ensure_ascii=False),
+    ]) + "\n")
+    write(cross_reg, "\n".join([
+        json.dumps({"id": "X-001", "kind": "asset", "statement": "自家镜像 blueprint 应去重", "scope": "全局",
+                    "status": "active", "evidence": ["README.md"], "source": "demo_tool/pr1", "date": "2026-12-04"}, ensure_ascii=False),
+        json.dumps({"id": "X-002", "kind": "asset", "statement": "他山之石 blueprint 参考", "scope": "全局",
+                    "status": "active", "evidence": ["README.md"], "source": "other_proj", "date": "2026-12-04"}, ensure_ascii=False),
+    ]) + "\n")
+    configure(repo, {
+        "project": "demo_tool",
+        "mode": "probe",
+        "knowledge": [str(own_reg), str(cross_reg)],
+        "checklist": "- 遵守规范",
+    })
+    brief = experience_brief.build("看看 blueprint 入口和校验", repo)
+    assert "K-001" in brief and "K-002" in brief
+    assert "X-002" in brief and "X-001" not in brief
+
+
 def test_compaction_cycle_section_delta_and_cli_delta_mode(project, tmp_path, monkeypatch, capsys):
     root, cwd, _ = project
     monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_state.json"))
