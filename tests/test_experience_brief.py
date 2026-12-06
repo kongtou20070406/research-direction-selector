@@ -759,7 +759,11 @@ def test_natural_cross_project_surfacing_and_lexical_recall(tmp_path):
     b_triton = experience_brief.build("写一个 block_sparse triton 算子", repo)
     assert "X-021" in b_triton
 
-    # Bilingual technical expansion ("damped residual fixpoint" -> 阻尼 / 残差 / 不动点) surfaces X-039 naturally
+    # Project-specific bilingual synonyms loaded from knowledge_synonyms.json surface X-039 naturally
+    write(
+        repo / ".agents" / "knowledge_synonyms.json",
+        json.dumps({"groups": [["damped", "阻尼"], ["residual", "残差"], ["fixpoint", "不动点"]]}, ensure_ascii=False),
+    )
     b_bilingual = experience_brief.build("check damped residual fixpoint stability", repo)
     assert "X-039" in b_bilingual
 
@@ -980,6 +984,81 @@ def test_foreign_workspace_mismatch_suppresses_cwd_ledger_and_switches_cleanly(t
     t3 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "回到当前项目查看进展", "invocationNum": "0", "cwd": str(cwd_root)})
     m3 = t3["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "Submarine hull damping" in m3 and "[工作区错位提示]" not in m3
+
+
+def test_localized_en_profile_and_vault_layout_without_editing_python(tmp_path, monkeypatch):
+    vault = tmp_path / "en_vault"
+    data_dir = vault / "knowledge" / "_data"
+    data_dir.mkdir(parents=True)
+    proj = tmp_path / "en_proj"
+    (proj / "src").mkdir(parents=True)
+    own_reg = data_dir / "en_proj.jsonl"
+    cross_reg = data_dir / "cross-project.jsonl"
+    write(own_reg, json.dumps({
+        "id": "K-001", "kind": "dead_end", "statement": "alpha unclipped lr diverges", "scope": "main",
+        "status": "active", "evidence": ["card/001"], "source": "en_proj", "date": "2026-12-01",
+    }) + "\n")
+    write(cross_reg, json.dumps({
+        "id": "X-001", "kind": "asset", "statement": "alpha fused kernel template", "scope": "gpu",
+        "status": "active", "evidence": ["note.md"], "source": "other_lab", "date": "2026-12-02", "tags": ["alpha"],
+    }) + "\n")
+    write(proj / "STATUS.md", "- Current Focus: Benchmark suite\n<!-- START -->\n- Running card 002\n<!-- END -->\n")
+    write(proj / "DECISIONS.md", "| Date | Decision | Notes |\n| --- | --- | --- |\n| 2026-12-02 | Lock FP32 baseline | alpha |\n")
+    configure(proj, {
+        "project": "en_proj",
+        "mode": "paper",
+        "focus": {"file": "STATUS.md"},
+        "checklist": "- Check knowledge first",
+        "status": {"file": "STATUS.md", "start": "<!-- START", "end": "<!-- END"},
+        "knowledge": [str(own_reg), str(cross_reg)],
+        "decisions": {"file": "DECISIONS.md", "recent": 1, "match": 1},
+    })
+    archive_repo = tmp_path / "en_archive"
+    archive_repo.mkdir()
+    write(data_dir / "projects.json", json.dumps({
+        "en_proj": {"root": proj.as_posix(), "sources": [archive_repo.as_posix()]}
+    }))
+
+    prof = tmp_path / "en_profile.json"
+    write(prof, json.dumps({"locale": "en", "vault": vault.as_posix()}))
+    monkeypatch.setenv("RDS_PROFILE", str(prof))
+
+    # Registered English Vault resolves external archive source automatically
+    assert experience_brief.find_config(archive_repo) == (proj / ".agents" / "brief.json").resolve()
+    assert experience_brief.check_config(proj) == (True, [])
+
+    brief = experience_brief.build("check alpha baseline", proj)
+    assert "Project Mode: Paper (paper)" in brief
+    assert "Current Focus: Benchmark suite" in brief
+    assert "STATUS\n- Running card 002" in brief
+    assert "Knowledge Base (reuse primitives; avoid dead ends)" in brief
+    assert "K-001 [Dead End] alpha unclipped lr diverges (main)" in brief
+    assert "X-001 [Cross-Project Asset] alpha fused kernel template (gpu)" in brief
+    assert "Decisions\n- 2026-12-02｜Lock FP32 baseline" in brief
+    assert "STATUS 自动区" not in brief and "知识库（" not in brief
+
+    # Delta removal uses localized [removed] tag
+    state_file = tmp_path / "en_delta_state.json"
+    d1 = experience_brief.build_delta("check alpha", proj, session="en-s1", cycle="c1", state_file=state_file)
+    assert experience_brief.TITLE in d1
+    write(proj / "STATUS.md", "- Current Focus: Benchmark suite\n<!-- START -->\n<!-- END -->\n")
+    d2 = experience_brief.build_delta("check alpha", proj, session="en-s1", cycle="c1", state_file=state_file)
+    assert "[Context Delta]" in d2 and "[removed]" in d2 and "[已移除]" not in d2
+
+
+def test_session_rows_surfaces_readable_warning_on_failure(project, monkeypatch):
+    root, cwd, _ = project
+
+    def broken_sessions(_root):
+        raise OSError("sessions.json permission denied")
+
+    monkeypatch.setattr(experience_brief, "_sessions_brief", lambda: broken_sessions)
+    rows = experience_brief._session_rows(root)
+    assert len(rows) == 1
+    assert "Session check error (OSError): sessions.json permission denied" in rows[0]
+    brief = experience_brief.build("继续", cwd)
+    assert "Session check error (OSError)" in brief
+
 
 
 

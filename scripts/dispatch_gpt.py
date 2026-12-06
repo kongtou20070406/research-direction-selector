@@ -33,25 +33,17 @@ def _claim_worker_scope(repo: Path, task_id: str, allow: list[str]) -> None:
     if not sessions.board_path(repo).parent.is_dir():
         return
     try:
-        sessions.claim(
-            repo,
-            f"worker:{task_id}",
-            task=f"dispatch_gpt:{task_id}",
-            scope=allow,
-            role="worker",
-            force=True,
-        )
+        sessions.claim(repo, f"worker:{task_id}", task=f"dispatch_gpt:{task_id}", scope=allow, role="worker", force=True)
     except (OSError, ValueError, TimeoutError):
         return
 
 
 def _release_worker_scope(repo: Path, task_id: str) -> None:
-    if not sessions.board_path(repo).parent.is_dir():
-        return
-    try:
-        sessions.release(repo, f"worker:{task_id}")
-    except (OSError, ValueError, TimeoutError):
-        return
+    if sessions.board_path(repo).parent.is_dir():
+        try:
+            sessions.release(repo, f"worker:{task_id}")
+        except (OSError, ValueError, TimeoutError):
+            return
 
 
 GATE = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/accept_worker_deliverable.py"
@@ -90,14 +82,7 @@ def _format_fn_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return f"{prefix}{node.name}({', '.join(parts)}){ret}"
 
 
-def build_interface_contract(
-    repo: Path,
-    allow: list[str],
-    *,
-    pytest_target: str = "",
-    verify_cmd: str = "",
-    max_chars: int = 2400,
-) -> str:
+def build_interface_contract(repo: Path, allow: list[str], *, pytest_target: str = "", verify_cmd: str = "", max_chars: int = 2400) -> str:
     """Extract 0-token AST signatures from allowed Python targets + test names to raise one-shot accuracy."""
     py_files: list[Path] = []
     seen: set[Path] = set()
@@ -232,6 +217,33 @@ def resolve_skill_files(skill_names: list[str]) -> list[tuple[str, list[Path]]]:
     return resolved
 
 
+MUST_READ_INLINE_CHAR_CAP = 12288
+
+
+def _summarize_reference(path: Path, text: str, max_chars: int = 2400) -> str:
+    """Summarize an oversized reference at heading/line boundaries without mid-sentence truncation."""
+    summary_lines: list[str] = []
+    used = 0
+    need_lead = True
+    in_fence = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not s:
+            continue
+        is_heading = s.startswith("#")
+        if is_heading or need_lead:
+            if used + len(s) + 1 > max_chars:
+                break
+            summary_lines.append(s)
+            used += len(s) + 1
+            need_lead = is_heading
+    header = f"--- {path.name} (summary; full {len(text)} chars on demand: {path.as_posix()}) ---"
+    return f"{header}\n" + "\n".join(summary_lines) if summary_lines else header
+
+
 def build_skill_bundle(skill_names: list[str]) -> str:
     if not skill_names:
         return ""
@@ -243,8 +255,8 @@ def build_skill_bundle(skill_names: list[str]) -> str:
         ]
         for path in files:
             text = path.read_text(encoding="utf-8-sig").strip()
-            if path.name != "SKILL.md" and len(text) > 6000:
-                parts.append(f"--- {path.name} (read on demand: {path.as_posix()}, {len(text)} chars) ---")
+            if path.name != "SKILL.md" and len(text) > MUST_READ_INLINE_CHAR_CAP:
+                parts.append(_summarize_reference(path, text))
             else:
                 parts.append(f"--- {path.name} ---\n{text}")
         blocks.append("\n\n".join(parts))
@@ -306,85 +318,90 @@ def _session_path(root: Path, task_id: str) -> Path:
     return root / task_id
 
 
+def _py_cmd(script: Path, *extra: str) -> list[str]:
+    return [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(script), *extra]
+
+
+def _worker_options() -> dict:
+    return {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
+
+
+def _compose_prompt(
+    repo: Path, allow: list[str], protect: list[str], *, write: bool,
+    no_sandbox_note: bool, no_contract: bool, skip_pytest: bool, pytest_target: str,
+    verify_cmd: str, skill_bundle: str, body: str,
+) -> str:
+    parts: list[str] = []
+    if write and not no_sandbox_note:
+        parts.append(build_sandbox_note(allow, protect))
+    if write and not no_contract:
+        contract = build_interface_contract(repo, allow, pytest_target="" if skip_pytest else pytest_target, verify_cmd=verify_cmd)
+        if contract:
+            parts.append(contract)
+    if skill_bundle:
+        parts.append(skill_bundle)
+    if body:
+        parts.append(body)
+    return "\n\n".join(parts)
+
+
+def _run_layout_audit(repo: Path, tex_files: list[Path], venue: str, prose_snap: Path | None, timeout: int, options: dict) -> dict:
+    cmd = _py_cmd(LAYOUT_AUDIT, str(repo), "--tex", *[str(p) for p in tex_files], "--venue", venue)
+    if prose_snap and prose_snap.is_file():
+        cmd += ["--verify-prose", str(prose_snap)]
+    return _check_output(subprocess.run(cmd, timeout=timeout, **options))
+
+
 def session_begin(args: argparse.Namespace) -> int:
     if not args.repo or not args.task_id or not args.allow:
         raise ValueError("--session-begin requires --repo, --task-id, and --allow")
     repo = args.repo.resolve(strict=True)
     allow, protect = repo_relative(repo, args.allow or []), repo_relative(repo, args.protect or [])
     skill_names = [s.strip() for s in (getattr(args, "skill", None) or []) if isinstance(s, str) and s.strip()]
-    primary_skill = skill_names[0] if skill_names else ""
-    resolved_model = rds_profile.role_model(args.model, skill=primary_skill)
+    resolved_model = rds_profile.role_model(args.model, skill=skill_names[0] if skill_names else "")
     skill_bundle = build_skill_bundle(skill_names)
-    root = _session_root(args)
-    sdir = _session_path(root, args.task_id)
+    sdir = _session_path(_session_root(args), args.task_id)
     if sdir.exists():
         if not getattr(args, "force", False):
             raise ValueError(f"delegate session already active for {args.task_id}: {sdir} (accept, abort, or pass --force)")
         shutil.rmtree(sdir)
     sdir.mkdir(parents=True, exist_ok=True)
-    baseline = sdir / "baseline.json"
-    prose_snap = sdir / "prose_snap.json"
-    prompt_out = sdir / "prompt.md"
-    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
-    gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
-    saved = subprocess.run(gate + ["--snapshot-out", str(baseline), "--protect", *protect], **options)
+    baseline, prose_snap, prompt_out = sdir / "baseline.json", sdir / "prose_snap.json", sdir / "prompt.md"
+    options = _worker_options()
+    saved = subprocess.run(_py_cmd(GATE, "--repo-root", str(repo), "--snapshot-out", str(baseline), "--protect", *protect), **options)
     if saved.returncode:
         shutil.rmtree(sdir, ignore_errors=True)
         raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "snapshot failed")
     tex_files = _tex_targets(repo, allow) if ("latex-typeset" in skill_names and LAYOUT_AUDIT.is_file()) else []
     if tex_files:
-        snap_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
-                    str(repo), "--tex", *[str(p) for p in tex_files], "--snapshot-prose", str(prose_snap)]
-        snapped = subprocess.run(snap_cmd, **options)
+        snapped = subprocess.run(_py_cmd(LAYOUT_AUDIT, str(repo), "--tex", *[str(p) for p in tex_files], "--snapshot-prose", str(prose_snap)), **options)
         if snapped.returncode:
             shutil.rmtree(sdir, ignore_errors=True)
             raise RuntimeError(snapped.stderr.strip() or snapped.stdout.strip() or "prose snapshot failed")
-    parts: list[str] = []
-    if not args.no_sandbox_note:
-        parts.append(build_sandbox_note(allow, protect))
-    if not getattr(args, "no_contract", False):
-        contract = build_interface_contract(
-            repo, allow,
-            pytest_target="" if args.skip_pytest else args.pytest_target,
-            verify_cmd=getattr(args, "verify_cmd", None) or "",
-        )
-        if contract:
-            parts.append(contract)
-    if skill_bundle:
-        parts.append(skill_bundle)
-    if args.prompt_file:
-        parts.append(args.prompt_file.read_text(encoding="utf-8-sig"))
-    prompt_out.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+    body = args.prompt_file.read_text(encoding="utf-8-sig") if args.prompt_file else ""
+    composed = _compose_prompt(
+        repo, allow, protect, write=True, no_sandbox_note=args.no_sandbox_note,
+        no_contract=getattr(args, "no_contract", False), skip_pytest=args.skip_pytest,
+        pytest_target=args.pytest_target, verify_cmd=getattr(args, "verify_cmd", None) or "",
+        skill_bundle=skill_bundle, body=body,
+    )
+    prompt_out.write_text(composed + "\n", encoding="utf-8")
     meta = {
-        "task_id": args.task_id,
-        "repo": str(repo),
-        "allow": allow,
-        "protect": protect,
-        "model": resolved_model,
-        "skills": skill_names,
-        "pytest_target": args.pytest_target,
-        "skip_pytest": bool(args.skip_pytest),
-        "ledger": str(args.ledger.resolve()) if args.ledger else "",
+        "task_id": args.task_id, "repo": str(repo), "allow": allow, "protect": protect,
+        "model": resolved_model, "skills": skill_names, "pytest_target": args.pytest_target,
+        "skip_pytest": bool(args.skip_pytest), "ledger": str(args.ledger.resolve()) if args.ledger else "",
         "out_report": str(args.out_report.resolve()) if args.out_report else "",
-        "verify_cmd": getattr(args, "verify_cmd", None) or "",
-        "venue": getattr(args, "venue", "arxiv"),
-        "tex_files": [str(p) for p in tex_files],
-        "baseline": str(baseline),
-        "prose_snap": str(prose_snap) if prose_snap.is_file() else "",
-        "prompt_file": str(prompt_out),
+        "verify_cmd": getattr(args, "verify_cmd", None) or "", "venue": getattr(args, "venue", "arxiv"),
+        "tex_files": [str(p) for p in tex_files], "baseline": str(baseline),
+        "prose_snap": str(prose_snap) if prose_snap.is_file() else "", "prompt_file": str(prompt_out),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     (sdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     _claim_worker_scope(repo, args.task_id, allow)
     print(json.dumps({
-        "status": "ACTIVE",
-        "task_id": args.task_id,
-        "session_dir": str(sdir),
-        "baseline": str(baseline),
-        "prompt_file": str(prompt_out),
-        "allow": allow,
-        "protect": protect,
-        "model": resolved_model,
+        "status": "ACTIVE", "task_id": args.task_id, "session_dir": str(sdir),
+        "baseline": str(baseline), "prompt_file": str(prompt_out),
+        "allow": allow, "protect": protect, "model": resolved_model,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -427,20 +444,14 @@ def session_accept(args: argparse.Namespace) -> int:
                 f"- Verification: deterministic host acceptance (`accept_worker_deliverable.py`)\n",
                 encoding="utf-8",
             )
-    options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
+    options = _worker_options()
     extra_checks: dict[str, dict] = {}
     skill_gate_ok = True
     prev_tex = [Path(p) for p in meta.get("tex_files") or []]
     post_tex = sorted(set(prev_tex) | set(_tex_targets(repo, allow))) if "latex-typeset" in skill_names else []
     if post_tex and LAYOUT_AUDIT.is_file():
-        audit_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
-                     str(repo), "--tex", *[str(p) for p in post_tex], "--venue", meta.get("venue", "arxiv")]
-        if prose_snap and prose_snap.is_file():
-            audit_cmd += ["--verify-prose", str(prose_snap)]
-        audited = subprocess.run(audit_cmd, timeout=args.timeout, **options)
-        extra_checks["skill_gate"] = _check_output(audited)
-        if audited.returncode:
-            skill_gate_ok = False
+        extra_checks["skill_gate"] = _run_layout_audit(repo, post_tex, meta.get("venue", "arxiv"), prose_snap, args.timeout, options)
+        skill_gate_ok = bool(extra_checks["skill_gate"]["ok"])
     verify_cmd_ok = True
     verify_cmd = getattr(args, "verify_cmd", None) or meta.get("verify_cmd") or ""
     if verify_cmd:
@@ -566,10 +577,12 @@ def dispatch(
     allow, protect = repo_relative(repo, args.allow or []), repo_relative(repo, args.protect or [])
     write = args.sandbox == "workspace-write"
     boost = rds_profile.active_gpt_boost()
-    effective_effort = args.effort or boost.get("effort", "high")
+    profile_effort = rds_profile.profile_str("default_effort", "high").strip() or "high"
+    effective_effort = args.effort or boost.get("effort") or profile_effort
     max_rounds = getattr(args, "max_rounds", None)
     if max_rounds is None:
-        max_rounds = boost.get("max_rounds", 1) if write else 1
+        profile_rounds = max(1, rds_profile.profile_int("default_max_rounds", 1))
+        max_rounds = boost.get("max_rounds", profile_rounds) if write else 1
     if max_rounds < 1:
         raise ValueError("--max-rounds must be at least 1")
     exclude = repo_relative(repo, getattr(args, "exclude", []))
@@ -619,7 +632,7 @@ def dispatch(
             launcher = codex_launcher()
             exec_idx = codex.index("exec")
             codex = [*launcher, *codex[exec_idx:]]
-        gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
+        gate = _py_cmd(GATE, "--repo-root", str(repo))
         snapshot = gate + ["--snapshot-out", str(baseline), "--protect", *protect]
         acceptance = gate + ["--baseline", str(baseline), "--task-id", args.task_id, "--model", resolved_model,
                              "--allow", *allow, "--pytest-target", args.pytest_target, "--evidence", str(report)]
@@ -636,20 +649,13 @@ def dispatch(
                               "max_rounds": max_rounds}, ensure_ascii=False, indent=2), file=stdout)
             return 0
 
-        prompt = args.prompt_file.read_text(encoding="utf-8-sig")
-        if skill_bundle:
-            prompt = f"{skill_bundle}\n\n{prompt}"
-        if write and not getattr(args, "no_contract", False):
-            contract = build_interface_contract(
-                repo, allow,
-                pytest_target="" if args.skip_pytest else args.pytest_target,
-                verify_cmd=verify_cmd or "",
-            )
-            if contract:
-                prompt = f"{contract}\n\n{prompt}"
-        if write and not args.no_sandbox_note:
-            prompt = f"{build_sandbox_note(allow, protect)}\n\n{prompt}"
-        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
+        prompt = _compose_prompt(
+            repo, allow, protect, write=write, no_sandbox_note=args.no_sandbox_note,
+            no_contract=getattr(args, "no_contract", False), skip_pytest=args.skip_pytest,
+            pytest_target=args.pytest_target, verify_cmd=verify_cmd or "",
+            skill_bundle=skill_bundle, body=args.prompt_file.read_text(encoding="utf-8-sig"),
+        )
+        options = _worker_options()
         tex_files = _tex_targets(repo, allow) if (write and "latex-typeset" in skill_names and LAYOUT_AUDIT.is_file()) else []
         worker_ok = False
         publish_ok = False
@@ -663,43 +669,26 @@ def dispatch(
                     if saved.returncode:
                         raise RuntimeError(saved.stderr.strip() or saved.stdout.strip() or "snapshot failed")
                 if tex_files:
-                    snap_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
-                                str(repo), "--tex", *[str(p) for p in tex_files], "--snapshot-prose", str(prose_snap)]
-                    snapped = subprocess.run(snap_cmd, **options)
+                    snapped = subprocess.run(_py_cmd(LAYOUT_AUDIT, str(repo), "--tex", *[str(p) for p in tex_files], "--snapshot-prose", str(prose_snap)), **options)
                     if snapped.returncode:
                         raise RuntimeError(snapped.stderr.strip() or snapped.stdout.strip() or "prose snapshot failed")
             feedback = ""
             for round_number in range(1, max_rounds + 1):
                 staged_report.unlink(missing_ok=True)
                 worker = rds_profile.run_agent_exec(
-                    codex,
-                    prompt=prompt + feedback,
-                    cwd=repo,
-                    model=resolved_model,
-                    effort=effective_effort,
-                    sandbox=args.sandbox,
-                    out_file=staged_report,
-                    timeout=args.timeout,
-                    runner=runner,
-                    backend=active_backend,
-                    **options,
+                    codex, prompt=prompt + feedback, cwd=repo, model=resolved_model,
+                    effort=effective_effort, sandbox=args.sandbox, out_file=staged_report,
+                    timeout=args.timeout, runner=runner, backend=active_backend, **options,
                 )
                 report_text = staged_report.read_text(encoding="utf-8-sig") if staged_report.is_file() else None
                 if worker.returncode or report_text is None:
                     detail = (worker.stderr or "").strip().splitlines()
-                    raise RuntimeError(f"Codex exit {worker.returncode}. " +
-                                       (detail[-1] if detail else "No usable worker report"))
+                    raise RuntimeError(f"Codex exit {worker.returncode}. " + (detail[-1] if detail else "No usable worker report"))
                 worker_ok = True
                 extra_checks = {}
-                post_tex_files = (sorted(set(tex_files) | set(_tex_targets(repo, allow)))
-                                  if write and "latex-typeset" in skill_names else [])
+                post_tex_files = (sorted(set(tex_files) | set(_tex_targets(repo, allow))) if write and "latex-typeset" in skill_names else [])
                 if post_tex_files and LAYOUT_AUDIT.is_file():
-                    audit_cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(LAYOUT_AUDIT),
-                                 str(repo), "--tex", *[str(p) for p in post_tex_files], "--venue", venue]
-                    if prose_snap.is_file():
-                        audit_cmd += ["--verify-prose", str(prose_snap)]
-                    audited = subprocess.run(audit_cmd, timeout=args.timeout, **options)
-                    extra_checks["skill_gate"] = _check_output(audited)
+                    extra_checks["skill_gate"] = _run_layout_audit(repo, post_tex_files, venue, prose_snap, args.timeout, options)
                 if verify_cmd:
                     verified = subprocess.run(verify_cmd, shell=True, cwd=repo, timeout=args.timeout, **options)
                     extra_checks["verify_cmd"] = _check_output(verified)
@@ -864,7 +853,8 @@ def _parallel_write_groups(jobs: list[argparse.Namespace]) -> dict[Path, list[ar
 def dispatch_parallel(args, runner=subprocess.run) -> int:
     jobs = _parallel_jobs(args)
     writers = _parallel_write_groups(jobs)
-    max_parallel = args.max_parallel or rds_profile.active_gpt_boost().get("max_parallel", 4)
+    profile_parallel = max(1, rds_profile.profile_int("default_max_parallel", 4))
+    max_parallel = args.max_parallel or rds_profile.active_gpt_boost().get("max_parallel", profile_parallel)
     if max_parallel < 1:
         raise ValueError("--max-parallel must be at least 1")
     repos = {job.repo for job in jobs} or {Path.cwd()}
@@ -951,7 +941,7 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     parser.add_argument("--model", default="engineering-worker")
     parser.add_argument("--effort", default=None)
     parser.add_argument("--max-rounds", type=int, default=None,
-                        help="max worker attempts on host verification failure (default 1, or gpt_boost.max_rounds)")
+                        help="max worker attempts on host verification failure (default 1, or profile default_max_rounds / opt-in gpt_boost)")
     parser.add_argument("--max-parallel", type=int, default=None, help="maximum concurrent parallel jobs")
     parser.add_argument("--exclude", nargs="*", default=[], help="paths ignored by scope/protected checks during parallel runs")
     parser.add_argument("--shared-baseline", type=Path, default=None, help="optional pre-captured baseline snapshot JSON")

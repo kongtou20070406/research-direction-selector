@@ -199,3 +199,91 @@ def test_scale_aware_oof_leak_and_running_best_stall():
     a_both = s_both[:, :-1, :].copy()
     sym_rep = probe.probe_arrays(s_both, a_both, s_both.copy(), a_both.copy())
     assert sym_rep["ok"] is False and sym_rep["worst_abs_policy_r2"] > 0.95
+
+
+def test_stage2_table_plan_supports_bf16_llm_vlm_and_scopes_rl_tokens(tmp_path):
+    import json
+    import pytest
+
+    # 1. Positive: 3-seed BF16 typed JSON plan passes without hard-failing on fp32
+    bf16_3seed = tmp_path / "bf16_3seed.json"
+    bf16_3seed.write_text(
+        json.dumps({
+            "id": "Table 1",
+            "metric": "mmlu",
+            "direction": "max",
+            "methods": ["Base-7B", "SFT-7B", "Ours-7B"],
+            "n_seeds": 3,
+            "precision": "bf16",
+        }),
+        encoding="utf-8",
+    )
+    assert probe.check_stage2_table_plan(bf16_3seed, stage="stage2")["ok"] is True
+    assert probe.main(["--check-table-plan", str(bf16_3seed), "--dtype", "bf16"]) == 0
+
+    # Negative mutation: explicit --dtype fp32 rejects a bf16 plan
+    assert probe.main(["--check-table-plan", str(bf16_3seed), "--dtype", "fp32"]) == 1
+
+    # 2. Positive: LLM / VLM single-seed BF16 plans pass when domain/precision are declared
+    llm_plan = tmp_path / "llm_bf16.json"
+    llm_plan.write_text(
+        json.dumps({
+            "id": "Table 1",
+            "domain": "llm",
+            "metric": "pass@1",
+            "direction": "higher",
+            "methods": ["Qwen-7B", "Llama-8B", "Ours-7B"],
+            "n_seeds": 1,
+            "precision": "bf16",
+        }),
+        encoding="utf-8",
+    )
+    assert probe.check_stage2_table_plan(llm_plan, stage="stage2", dtype="bf16")["ok"] is True
+
+    # Explicit --dtype bf16 --min-seeds 1 also passes a declared 1-seed BF16 plan
+    vlm_plan = tmp_path / "vlm_bf16.json"
+    vlm_plan.write_text(
+        json.dumps({
+            "id": "Table 2",
+            "metric": "vqa_acc",
+            "direction": "max",
+            "methods": ["CLIP-ViT", "Ours-VLM"],
+            "n_seeds": 1,
+            "precision": "bfloat16",
+        }),
+        encoding="utf-8",
+    )
+    assert probe.check_stage2_table_plan(vlm_plan, stage="stage2")["ok"] is False  # no domain/override/min_seeds
+    assert probe.main(["--check-table-plan", str(vlm_plan), "--dtype", "bf16", "--min-seeds", "1"]) == 0
+
+    # 3. RL-only tokens (zero-action, T=1, E[T]) do NOT satisfy generic Stage-2 Markdown plans unless rl_mode=True
+    rl_only_md = tmp_path / "rl_only.md"
+    rl_only_md.write_text(
+        "# Table 1\n"
+        "- Methods: zero-action, T=1\n"
+        "- Metric: RMSE (↓)\n"
+        "- Compute: E[T]\n",
+        encoding="utf-8",
+    )
+    gen_rep = probe.check_stage2_table_plan(rl_only_md, stage="stage2")
+    assert gen_rep["ok"] is False
+    assert {"matched_baselines", "seed_or_compute_protocol"} <= set(gen_rep["missing"])
+    assert probe.check_stage2_table_plan(rl_only_md, stage="stage2", rl_mode=True)["ok"] is True
+
+    # 4. block_xy key is restricted to RL trajectory probe mode unless passed via --state-key
+    rng = np.random.default_rng(5)
+    s = np.zeros((32, 6, 2))
+    a = rng.normal(scale=0.5, size=(32, 5, 2))
+    for k in range(5):
+        s[:, k + 1] = s[:, k] + 0.2 * a[:, k] + rng.normal(scale=0.3, size=(32, 2))
+    p_rl = tmp_path / "rl_block_xy.npz"
+    np.savez(p_rl, block_xy=s, actions=a)
+    with pytest.raises(KeyError, match="block_xy"):
+        probe.run_probe(p_rl, p_rl)
+    assert probe.run_probe(p_rl, p_rl, rl_mode=True)["ok"] is True
+    assert probe.run_probe(p_rl, p_rl, state_key="block_xy")["ok"] is True
+
+    # 5. Stall detection delegates to polish_check.py (single source of truth)
+    pc_mod = probe._load_polish_check_module()
+    assert probe.NON_MAINLINE_ROLES is pc_mod.NON_MAINLINE_ROLES
+    assert probe.check_tuning_stall([0.8, 0.801, 0.802], min_delta=0.01)["ok"] is False

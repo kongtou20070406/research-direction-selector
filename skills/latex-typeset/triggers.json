@@ -18,8 +18,7 @@
   ],
   "must_read": [
     "SKILL.md",
-    "references/venue-recipes.md",
-    "references/fix-cookbook.md"
+    "references/venue-recipes.md"
   ],
   "then": "Lead model edits LaTeX layout directly in one batched pass: run layout_audit.py --snapshot-prose, collect all overflows once, fix in one batch, then --verify-prose."
 }

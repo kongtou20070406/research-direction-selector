@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -15,6 +16,30 @@ import tempfile
 
 
 CHECKPOINT_EXTS = {".pt", ".pth", ".safetensors", ".ckpt", ".npz"}
+_OPS_COMMON_CACHE = None
+_OPS_COMMON_CHECKED = False
+
+
+def _ops_common():
+    global _OPS_COMMON_CACHE, _OPS_COMMON_CHECKED
+    if not _OPS_COMMON_CHECKED:
+        _OPS_COMMON_CHECKED = True
+        here = Path(__file__).resolve()
+        roots = [here.parents[3]] if len(here.parents) > 3 else []
+        for key in ("RDS_ROOT", "RESEARCHING_ROOT"):
+            val = os.environ.get(key, "").strip()
+            if val:
+                roots.append(Path(val).expanduser())
+        for root in roots:
+            cand = root / "extras" / "ops" / "ops_common.py"
+            if cand.is_file():
+                spec = importlib.util.spec_from_file_location("torch_guard_ops_common", cand)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _OPS_COMMON_CACHE = mod
+                break
+    return _OPS_COMMON_CACHE
 
 
 @contextmanager
@@ -39,19 +64,25 @@ def ieee_fp32_guard():
         torch.set_float32_matmul_precision(prev_prec)
 
 
-def load_proofline():
+def load_proofline(repo_root: Path | None = None):
     """Import proofline if installed or configured via RDS_PROOFLINE_ROOT (zero hardcoded paths)."""
+    ops = _ops_common()
+    if ops is not None:
+        return ops.load_proofline(repo_root=repo_root)
     try:
         return importlib.import_module("proofline")
     except ModuleNotFoundError:
         pass
     candidates: list[Path] = []
-    env_root = os.environ.get("RDS_PROOFLINE_ROOT", "").strip()
+    env_root = (os.environ.get("RDS_PROOFLINE_ROOT") or os.environ.get("PROOFLINE_ROOT") or "").strip()
     if env_root:
-        candidates.append(Path(env_root))
-    repo_parent = Path(__file__).resolve().parents[4]
-    for sibling in ("proofline-v3", "proofline"):
-        candidates.append(repo_parent / sibling)
+        if env_root.lower() in {"0", "false", "none", "off"}:
+            return None
+        candidates.append(Path(env_root).expanduser())
+    here = Path(__file__).resolve()
+    if len(here.parents) > 4:
+        for sibling in ("proofline-v3", "proofline"):
+            candidates.append(here.parents[4] / sibling)
     for root in candidates:
         pkg_init = root / "proofline" / "__init__.py"
         if pkg_init.is_file():

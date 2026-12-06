@@ -1,74 +1,247 @@
-"""Dashboard rendering, notifications, CLI parser, and daemon installer for colab_hub."""
+"""Dashboard rendering, notifications, DB schema, runner-arg builder, CLI parser, and daemon installer for colab_hub."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, contextmanager
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
-from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-if str(HERE.parents[2] / 'scripts') not in sys.path:
-    sys.path.insert(0, str(HERE.parents[2] / 'scripts'))
-import rds_profile  # noqa: E402
+import ops_common  # noqa: E402
 from colab_hub_planning import (  # noqa: E402
-    DEFAULT_IDLE_LEASE_SEC, LOCAL_IDLE_MAX_MEM_MIB, LOCAL_IDLE_MAX_UTIL, STRATEGIES, _vm_count,
+    DEFAULT_IDLE_LEASE_SEC, LOCAL_IDLE_MAX_MEM_MIB, LOCAL_IDLE_MAX_UTIL, STRATEGIES,
+    _append_train_out_extra_pack, _shell_extra_pack, _shell_path, _vm_count,
 )
 
-_WIN_KW = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
+rds_profile = ops_common.load_rds_profile()
+_WIN_KW = ops_common.WIN_NO_WINDOW
 
 BOARD = "00-Colab任务调度台.md"
 
 RETIRING_LEASE = -1.0  # idle_since sentinel while a failed session is awaiting stop
 
+SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, project TEXT NOT NULL, repo_root TEXT NOT NULL,
+    script TEXT NOT NULL, pack TEXT NOT NULL, data_files TEXT NOT NULL, pip_packages TEXT NOT NULL,
+    script_args TEXT NOT NULL, out_dir TEXT NOT NULL, gpus TEXT NOT NULL, strategy TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0, timeout_sec INTEGER NOT NULL DEFAULT 14400,
+    max_wait_sec INTEGER NOT NULL DEFAULT 28800, status TEXT NOT NULL, session TEXT, account TEXT,
+    allocated_gpu TEXT, runner_pid INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+    last_note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,
+    exit_code INTEGER, salvaged_count INTEGER NOT NULL DEFAULT 0,
+    keep_session INTEGER NOT NULL DEFAULT -1, idle_lease_sec INTEGER NOT NULL DEFAULT 7200,
+    exclusive INTEGER NOT NULL DEFAULT 0, workload_json TEXT NOT NULL DEFAULT '{}',
+    remote_dir TEXT NOT NULL DEFAULT '', high_mem INTEGER NOT NULL DEFAULT 0,
+    extra_pack TEXT NOT NULL DEFAULT '', setup_cmd TEXT NOT NULL DEFAULT '',
+    depends_on TEXT NOT NULL DEFAULT '', script_sha256 TEXT NOT NULL DEFAULT '',
+    inputs_sha256 TEXT NOT NULL DEFAULT '', reattach_pending INTEGER NOT NULL DEFAULT 0,
+    stage TEXT NOT NULL DEFAULT 'explore', copacked_siblings TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS leases (
+    session TEXT PRIMARY KEY, account TEXT NOT NULL, gpu TEXT NOT NULL,
+    idle_lease_sec INTEGER NOT NULL DEFAULT 7200, created_at TEXT NOT NULL,
+    idle_since REAL, last_heartbeat REAL NOT NULL,
+    ephemeral INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS gpu_cooldowns (
+    account TEXT NOT NULL, gpu TEXT NOT NULL,
+    fail_count INTEGER NOT NULL DEFAULT 0, cooldown_until REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account, gpu)
+);
+CREATE TABLE IF NOT EXISTS alloc_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, gpu TEXT NOT NULL, ts REAL NOT NULL
+)"""
+
+
 def _write_atomic(path, content):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_suffix(f".{uuid4().hex}.tmp")
+    ops_common.write_atomic(Path(path), content)
+
+
+@contextmanager
+def _db(hub_dir):
+    hub_dir = Path(hub_dir)
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(hub_dir / "hub.db")) as db, db:
+        db.row_factory = sqlite3.Row
+        db.executescript("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; " + SCHEMA)
+        cols = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        if "remote_dir" not in cols:
+            db.execute("ALTER TABLE jobs ADD COLUMN remote_dir TEXT NOT NULL DEFAULT ''")
+        if "high_mem" not in cols:
+            db.execute("ALTER TABLE jobs ADD COLUMN high_mem INTEGER NOT NULL DEFAULT 0")
+        for col_name in ("extra_pack", "setup_cmd", "depends_on", "script_sha256", "inputs_sha256"):
+            if col_name not in cols:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+        if "reattach_pending" not in cols:
+            db.execute("ALTER TABLE jobs ADD COLUMN reattach_pending INTEGER NOT NULL DEFAULT 0")
+        if "stage" not in cols:
+            db.execute("ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'explore'")
+        if "copacked_siblings" not in cols:
+            db.execute("ALTER TABLE jobs ADD COLUMN copacked_siblings TEXT NOT NULL DEFAULT '[]'")
+        lease_cols = {row[1] for row in db.execute("PRAGMA table_info(leases)")}
+        if "ephemeral" not in lease_cols:
+            db.execute("ALTER TABLE leases ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
+        yield db
+
+
+def _spawn_log_name(args) -> str:
+    if not args:
+        return "hub.log"
+    if args[0] == "_run-job" and len(args) >= 2:
+        return f"{args[1]}.log"
+    return f"{args[0]}.log"
+
+
+def _daemon_watch_mtimes(hub_script: Path | None = None) -> dict[str, int]:
+    files = (
+        Path(hub_script).resolve() if hub_script is not None else (HERE / "colab_hub.py"),
+        HERE / "ops_common.py", HERE / "colab_hub_planning.py", HERE / "colab_hub_board.py",
+        HERE / "command_center.py", HERE / "vault_html.py",
+        HERE / "vault_html_assets.py", HERE / "vault_html_views.py",
+    )
+    snap = {}
+    for p in files:
+        try:
+            snap[str(p)] = p.stat().st_mtime_ns
+        except OSError:
+            snap[str(p)] = 0
+    return snap
+
+
+def _write_job_provenance(db, job_id: str) -> None:
+    row = db.execute(
+        "SELECT id, stage, exclusive, copacked_siblings, session, account, allocated_gpu, out_dir FROM jobs WHERE id=?",
+        (job_id,),
+    ).fetchone()
+    if not row or not row["out_dir"]:
+        return
+    out_dir = Path(row["out_dir"])
+    if not out_dir.is_dir():
+        return
+    sibs = json.loads(row["copacked_siblings"] or "[]")
+    prov = {
+        "job_id": row["id"],
+        "stage": row["stage"] or "explore",
+        "exclusive": bool(row["exclusive"]),
+        "co_packed": bool(sibs),
+        "copacked_siblings": sibs,
+        "session": row["session"] or "",
+        "account": row["account"] or "",
+        "allocated_gpu": row["allocated_gpu"] or "",
+    }
     try:
-        staged.write_text(content, encoding="utf-8")
-        staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
+        _write_atomic(out_dir / "hub_provenance.json", json.dumps(prov, ensure_ascii=False, indent=2) + "\n")
+        done_file = out_dir / "DONE"
+        done_seals_meta = done_file.is_file() and "run_meta.json" in done_file.read_text(encoding="utf-8", errors="ignore")
+        if not done_seals_meta:
+            meta_path = out_dir / "run_meta.json"
+            meta = {}
+            if meta_path.is_file():
+                parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    meta = parsed
+            meta["hub_provenance"] = prov
+            meta.setdefault("stage", prov["stage"])
+            meta.setdefault("exclusive", prov["exclusive"])
+            meta.setdefault("copacked_siblings", sibs)
+            _write_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    except (OSError, ValueError):
+        pass
+
+
+def _build_colab_runner_args(
+    job, *, reattach: bool, leased: bool, remote_dir: str, handoff_dir: str,
+    train_out_remote: str, cleanup_handoff: str, parent_dep, same_session_dep: bool,
+    runner_script: Path | None = None,
+) -> list[str]:
+    runner = _shell_path(runner_script or (HERE / "colab_runner.sh"))
+    if reattach:
+        args = ["bash", runner, "--reattach",
+                "--out-dir", _shell_path(Path(job["out_dir"])),
+                "--session", job["session"], "--account", job["account"],
+                "--timeout", str(job["timeout_sec"]), "--notify-label", job["name"],
+                "--no-notify", "--remote-dir", remote_dir]
+        if leased:
+            args.extend(["--keep-session", "--adopt-session"])
+        if handoff_dir:
+            args.extend(["--handoff-dir", handoff_dir])
+        if cleanup_handoff:
+            args.extend(["--cleanup-handoff", cleanup_handoff])
+        return args
+    args = ["bash", runner, "--repo-root", _shell_path(Path(job["repo_root"])),
+            "--script", job["script"], "--pack", job["pack"], "--out-dir", _shell_path(Path(job["out_dir"])),
+            "--session", job["session"], "--account", job["account"], "--gpu", job["allocated_gpu"],
+            "--strict-gpu", "--no-smoke", "--no-notify", "--timeout", str(job["timeout_sec"]), "--notify-label", job["name"]]
+    if leased:
+        args.extend(["--keep-session", "--adopt-session", "--remote-dir", remote_dir])
+    if handoff_dir:
+        args.extend(["--handoff-dir", handoff_dir])
+    if train_out_remote:
+        args.extend(["--train-out-remote", train_out_remote])
+    if cleanup_handoff:
+        args.extend(["--cleanup-handoff", cleanup_handoff])
+    if bool(job["high_mem"]) if "high_mem" in job.keys() else False:
+        args.append("--high-mem")
+    extra_pack_raw = job["extra_pack"] if "extra_pack" in job.keys() else ""
+    if parent_dep is not None and not same_session_dep and parent_dep["out_dir"]:
+        extra_pack_raw = _append_train_out_extra_pack(extra_pack_raw, Path(parent_dep["out_dir"]), Path(job["out_dir"]))
+    extra_pack_val = _shell_extra_pack(extra_pack_raw)
+    if extra_pack_val:
+        args.extend(["--extra-pack", extra_pack_val])
+    setup_cmd_val = job["setup_cmd"] if "setup_cmd" in job.keys() else ""
+    if setup_cmd_val:
+        args.extend(["--setup-cmd", setup_cmd_val])
+    script_args_val = job["script_args"] or ""
+    if parent_dep is not None and "{train_out}" in script_args_val:
+        script_args_val = script_args_val.replace("{train_out}", "train_out")
+    for flag, val in (("--data-files", job["data_files"]), ("--pip", job["pip_packages"]), ("--script-args", script_args_val)):
+        if val:
+            args.extend([flag, val])
+    return args
+
+
+def print_status(state: dict, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(state, ensure_ascii=False))
+        return
+    print(f"Colab active={state['active']} running={state['running']} queued={state['queued']}")
+    for a in state["pool"].get("accounts") or []:
+        print(f"{a['name']}  {a.get('balance')} CU")
+    for vm in state.get("unmanaged_vms") or []:
+        ep = f"  endpoint={vm['endpoint']}" if vm.get("endpoint") else ""
+        print(f"unmanaged  {vm['session']}  account={vm['account']}  gpu={vm['gpu']}{ep}")
+    for orp in state.get("orphans") or []:
+        print(f"orphan  {orp.get('endpoint', '?')}  account={orp.get('account', '?')}  gpu={str(orp.get('hardware', '')).upper()}  (reap via colab-pool reap)")
+    for job in state["jobs"]:
+        print(f"{job['id']}  {job['project']}/{job['name']}  {job['status']}  {job['last_note']}")
+
 
 def _notify_completion(job, status, rc, note=""):
     """Best-effort non-blocking Windows Toast notification (opt-in via RDS_TOAST_NOTIFY=1)."""
-    if os.name != "nt" or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("RDS_TOAST_NOTIFY", "").strip() != "1":
-        return False
     zh = {"done": "完成", "salvaged": "已抢救", "failed": "失败"}.get(status, status)
     title = f"GPU 任务{zh}：{job.get('project') or ''}/{job.get('name') or job.get('id')}"
     gpu = job.get("allocated_gpu") or job.get("gpus") or ""
     body = f"[{gpu}] exit={rc}" + (f" · {note}" if note else "")
-    esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
-    ps = (
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
-        "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;"
-        f"$x.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{esc(title)}</text><text>{esc(body)}</text></binding></visual></toast>');"
-        "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
-        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($x))"
-    )
-    try:
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return True
-    except OSError:
-        return False
+    return ops_common.notify_windows(title, body, blocking=False, skip_in_pytest=True)
+
 
 def _total_vms(pool, running):
     accounts = {a["name"]: a for a in pool.get("accounts") or []}
     known = sum(_vm_count(a, running) for a in accounts.values())
     other = sum(count for account, count in running.items() if account not in accounts)
     return max(int((pool.get("total") or {}).get("assignments") or 0), known + other)
+
 
 def _unmanaged_vms(pool, jobs, leases):
     managed = {j["session"] for j in jobs if j["status"] == "running" and j.get("session")}
@@ -89,6 +262,7 @@ def _unmanaged_vms(pool, jobs, leases):
             "endpoint": str(s.get("endpoint") or "").strip(),
         })
     return out
+
 
 def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, render_dashboard=True):
     pool = state["pool"]
@@ -201,15 +375,13 @@ def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, ren
     if html_mode:
         if render_dashboard:
             try:
-                import importlib.util
-                spec = importlib.util.spec_from_file_location("cc_refresh", HERE / "command_center.py")
-                cc = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(cc)
+                cc = ops_common.load_module(HERE / "command_center.py", "cc_refresh")
                 cc.write_dashboard(vault_path, html_only=True)
-            except Exception:
-                pass
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                print(f"[colab_hub] dashboard refresh skipped: {exc}", file=sys.stderr)
     else:
         _write_atomic(vault_path / BOARD, "\n".join(lines) + "\n")
+
 
 def _install_daemon(args, hub_dir, vault, *, script_path=None):
     py = sys.executable.replace("python.exe", "pythonw.exe") if os.name == "nt" else sys.executable
@@ -236,6 +408,7 @@ def _install_daemon(args, hub_dir, vault, *, script_path=None):
         raise RuntimeError((res.stderr or res.stdout).strip() or f"schtasks exited {res.returncode}")
     print(f"INSTALLED {args.task_name}: {tr}")
     return 0
+
 
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -270,6 +443,8 @@ def _parser():
     submit.add_argument("--model-spec", default="")
     submit.add_argument("--input-shape", default="")
     submit.add_argument("--dtype", default="bf16")
+    submit.add_argument("--local-gpu-preset", default="",
+                        help="optional Proofline GPU preset name for LOCAL tier (overrides RDS_LOCAL_GPU_PRESET / profile)")
     submit.add_argument("--strategy", choices=STRATEGIES, default=STRATEGIES[0])
     submit.add_argument("--stage", choices=("explore", "stage1", "stage2"), default="explore")
     submit.add_argument("--table-plan", type=Path, default=None)

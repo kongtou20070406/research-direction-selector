@@ -21,12 +21,36 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 DEFAULT_HEADING = r"^##\s*(先查|Prior art)"
-REF_RES = (
+_HARD_REF_RES = (
     re.compile(r"https?://\S+"),
     re.compile(r"\barXiv:?\s*\d{4}\.\d{4,5}", re.I),
     re.compile(r"\b10\.\d{4,9}/\S+"),
-    re.compile(r"\b[A-Z][A-Za-z\-]+(?: et al\.?| and [A-Z][A-Za-z\-]+)?,? \(?(?:19|20)\d{2}[a-z]?\)?"),
 )
+_MULTI_AUTHOR_YEAR_RE = re.compile(
+    r"\b([A-Z][A-Za-z'\-]+)\s+(?:et\s+al\.?|(?:and|&)\s+[A-Z][A-Za-z'\-]+)(?:,\s*|\s+)\(?(?:19|20)\d{2}[a-z]?\)?"
+)
+_SINGLE_AUTHOR_YEAR_RES = (
+    re.compile(r"\b([A-Z][A-Za-z'\-]+),\s*(?:19|20)\d{2}[a-z]?\b"),
+    re.compile(r"\b([A-Z][A-Za-z'\-]+)\s*\((?:19|20)\d{2}[a-z]?\)"),
+    re.compile(r"\(([A-Z][A-Za-z'\-]+),?\s+(?:19|20)\d{2}[a-z]?\)"),
+)
+REF_RES = (*_HARD_REF_RES, _MULTI_AUTHOR_YEAR_RE, *_SINGLE_AUTHOR_YEAR_RES)
+_NON_AUTHOR_FUNCTION_WORDS = frozenset({
+    "about", "after", "around", "before", "between", "by", "during", "for", "from",
+    "in", "into", "on", "over", "since", "through", "to", "until", "with", "within",
+})
+_NON_AUTHOR_WORDS = _NON_AUTHOR_FUNCTION_WORDS | frozenset({
+    "jan", "january", "feb", "february", "mar", "march", "apr", "april", "may",
+    "jun", "june", "jul", "july", "aug", "august", "sep", "sept", "september",
+    "oct", "october", "nov", "november", "dec", "december",
+    "spring", "summer", "fall", "autumn", "winter",
+    "appendix", "archive", "baseline", "benchmark", "card", "chapter", "copyright",
+    "dataset", "date", "draft", "exp", "experiment", "fig", "figure", "issue",
+    "ledger", "license", "log", "model", "note", "paper", "phase", "plan", "project",
+    "quarter", "release", "report", "result", "results", "review", "run", "sec",
+    "section", "sprint", "stage", "status", "step", "summary", "tab", "table",
+    "update", "version", "year",
+})
 BULLET = re.compile(r"^\s*[-*]\s+(?:\*\*)?([^*：:]+?)(?:\*\*)?\s*[：:](.*)$")
 
 
@@ -61,13 +85,35 @@ def bullets(body: str) -> dict[str, str]:
     return out
 
 
+def _is_valid_author_token(tok: str, *, strict: bool) -> bool:
+    low = tok.lower()
+    if len(tok) < 2:
+        return False
+    if tok.isupper() and len(tok) >= 2:
+        return False
+    if low in (_NON_AUTHOR_WORDS if strict else _NON_AUTHOR_FUNCTION_WORDS):
+        return False
+    return True
+
+
 def refs(text: str) -> list[str]:
     found: list[str] = []
-    for rx in REF_RES:
+
+    def _add(raw_match: str) -> None:
+        s = raw_match.strip().lstrip("(").rstrip(").,;，。")
+        if s and not any(s in f or f in s for f in found):
+            found.append(s)
+
+    for rx in _HARD_REF_RES:
         for m in rx.finditer(text):
-            s = m.group(0).rstrip(").,;，。")
-            if not any(s in f or f in s for f in found):
-                found.append(s)
+            _add(m.group(0))
+    for m in _MULTI_AUTHOR_YEAR_RE.finditer(text):
+        if _is_valid_author_token(m.group(1), strict=False):
+            _add(m.group(0))
+    for rx in _SINGLE_AUTHOR_YEAR_RES:
+        for m in rx.finditer(text):
+            if _is_valid_author_token(m.group(1), strict=True):
+                _add(m.group(0))
     return found
 
 

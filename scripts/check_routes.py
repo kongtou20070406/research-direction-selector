@@ -427,8 +427,81 @@ def check_trigger_non_collisions(repo_skills: Path) -> list[str]:
     return errors
 
 
+MAX_MUST_READ_FILES = 2
+SUBROUTE_REQUIRED_KEYS = ("id", "label", "keywords", "ref", "then")
+
+
+def validate_trigger_subroutes(sdir: Path, trig: Path, cfg: dict) -> list[str]:
+    """Validate optional declarative subroutes entries in triggers.json."""
+    raw = cfg.get("subroutes")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        return [f"Invalid subroutes (expected list) in {trig}"]
+
+    errors: list[str] = []
+    seen_ids: set[str] = set()
+    slug_cache: dict[Path, set[str]] = {}
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            errors.append(f"Invalid subroute[{idx}] (expected object) in {trig}")
+            continue
+        sid = entry.get("id")
+        tag = sid if isinstance(sid, str) and sid.strip() else f"#{idx}"
+        missing = [k for k in SUBROUTE_REQUIRED_KEYS if k not in entry]
+        if missing:
+            errors.append(f"Subroute {tag} in {trig} missing required keys: {', '.join(missing)}")
+        for key in ("id", "label", "ref", "then"):
+            if key in entry and (not isinstance(entry[key], str) or not entry[key].strip()):
+                errors.append(f"Subroute {tag} in {trig} has invalid {key} (expected non-empty string)")
+        if isinstance(sid, str) and sid.strip():
+            if sid in seen_ids:
+                errors.append(f"Duplicate subroute id {sid!r} in {trig}")
+            seen_ids.add(sid)
+
+        state_trigger = entry.get("state_trigger")
+        if state_trigger is not None and (not isinstance(state_trigger, str) or not state_trigger.strip()):
+            errors.append(f"Subroute {tag} in {trig} has invalid state_trigger (expected non-empty string)")
+        cooldown = entry.get("cooldown_turns")
+        if cooldown is not None and (isinstance(cooldown, bool) or not isinstance(cooldown, int) or cooldown < 0):
+            errors.append(f"Subroute {tag} in {trig} has invalid cooldown_turns: {cooldown!r}")
+
+        if "keywords" in entry:
+            kws = entry["keywords"]
+            if not isinstance(kws, list):
+                errors.append(f"Subroute {tag} in {trig} has invalid keywords (expected list)")
+            else:
+                if not kws and not (isinstance(state_trigger, str) and state_trigger.strip()):
+                    errors.append(f"Subroute {tag} in {trig} has empty keywords without state_trigger")
+                for pat in kws:
+                    if not isinstance(pat, str) or not pat.strip():
+                        errors.append(f"Subroute {tag} in {trig} has empty/non-string keyword regex: {pat!r}")
+                        continue
+                    try:
+                        re.compile(pat, re.I)
+                    except re.error as exc:
+                        errors.append(f"Subroute {tag} in {trig} has invalid regex {pat!r}: {exc}")
+
+        ref = entry.get("ref")
+        if isinstance(ref, str) and ref.strip():
+            rel_target, sep, frag = ref.partition("#")
+            target = (sdir / rel_target) if rel_target else None
+            if target is None or not target.is_file():
+                errors.append(f"Missing subroute ref target in {trig} ({tag}): {ref}")
+            elif sep:
+                if not frag.strip():
+                    errors.append(f"Empty subroute anchor in {trig} ({tag}): {ref}")
+                elif target.suffix.lower() == ".md":
+                    rpath = target.resolve()
+                    if rpath not in slug_cache:
+                        slug_cache[rpath] = _heading_slugs(rpath)
+                    if frag.lower() not in slug_cache[rpath]:
+                        errors.append(f"Broken subroute anchor in {trig} ({tag}): {ref}")
+    return errors
+
+
 def check_repo_skill_contracts(repo_skills: Path, repo_root: Path) -> list[str]:
-    """Verify repo-local AGENTS.md/SKILL.md line budgets, frontmatter, nested SKILL.md, and triggers.json must_read."""
+    """Verify repo-local AGENTS.md/SKILL.md line budgets, frontmatter, nested SKILL.md, must_read, and subroutes."""
     import json
 
     errors: list[str] = []
@@ -460,9 +533,18 @@ def check_repo_skill_contracts(repo_skills: Path, repo_root: Path) -> list[str]:
         trig = sdir / "triggers.json"
         if trig.is_file():
             cfg = json.loads(trig.read_text(encoding="utf-8-sig"))
-            for rel in cfg.get("must_read", []):
-                if not (sdir / rel).is_file():
-                    errors.append(f"Missing must_read target in {trig}: {rel}")
+            must_read = cfg.get("must_read", [])
+            if not isinstance(must_read, list):
+                errors.append(f"Invalid must_read (expected list) in {trig}")
+            else:
+                if len(must_read) > MAX_MUST_READ_FILES:
+                    errors.append(
+                        f"must_read file budget exceeded in {trig}: {len(must_read)} > {MAX_MUST_READ_FILES}"
+                    )
+                for rel in must_read:
+                    if not isinstance(rel, str) or not (sdir / rel).is_file():
+                        errors.append(f"Missing must_read target in {trig}: {rel}")
+            errors += validate_trigger_subroutes(sdir, trig, cfg)
     errors += check_trigger_non_collisions(repo_skills)
     return errors
 

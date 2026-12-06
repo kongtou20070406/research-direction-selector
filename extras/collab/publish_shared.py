@@ -24,13 +24,18 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
+OPS_DIR = HERE.parent / "ops"
 CORE_SCRIPTS = HERE.parents[1] / "skills" / "research-gate" / "scripts"
 ASSETS = HERE.parents[1] / "skills" / "research-gate" / "assets" / "shared-repo"
 TOOLS = ("program.py", "program_board.py", "share.py")
 
 
 def _tool_path(name: str) -> Path:
-    return (HERE / name) if (HERE / name).is_file() else (CORE_SCRIPTS / name)
+    for folder in (HERE, OPS_DIR, CORE_SCRIPTS):
+        cand = folder / name
+        if cand.is_file():
+            return cand
+    return CORE_SCRIPTS / name
 HTTP_SCHEME = re.compile(r"https?://", re.IGNORECASE)
 HTTP_URL = re.compile(r"""https?://[^\s<>"'|，、。（）()\[\]]+""", re.IGNORECASE)
 LOCAL_EVIDENCE = re.compile(r"(?i)^(?:[a-z]:[/\\]|file:[/\\]|~?[/\\])")
@@ -182,7 +187,7 @@ def _knowledge_changes(before: dict, after: dict) -> list[str]:
 
 def _prepare_knowledge(paths: list[Path], previous: dict[str, Path], share, today: str,
                        project_root: Path) -> tuple[dict[str, str], list[str]]:
-    vault = _load(_tool_path("knowledge_vault.py"), "knowledge_vault")
+    vault = _load(OPS_DIR / "knowledge_vault.py", "knowledge_vault")
     registries, contents = {}, {}
     names: set[str] = set()
     for path in paths:

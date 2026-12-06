@@ -134,5 +134,23 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "reference/ 原生实现与 engine/ 算子性能优化由主模型写（过前反向数值等价与独立审查）；基线/消融/脚本/单测与 scratch/ 对拍副本走 scripts/dispatch_gpt.py（多轮 --session-begin/--session-accept 配 codexhost delegate）；GPU 走 colab_hub.py（--stage explore|stage1|stage2 [--table-plan <file>]、--then-eval），项目缺口打 @rds-patch 放 .agents/patches/；开训前跑 data_shortcut_probe.py；改工作流读 references/workflow-evolution-rules.md。"
+  "then": "reference/ 原生实现与 engine/ 算子性能优化由主模型写（过前反向数值等价与独立审查）；基线/消融/脚本/单测与 scratch/ 对拍副本走 scripts/dispatch_gpt.py（多轮 --session-begin/--session-accept 配 codexhost delegate）；GPU 走 colab_hub.py（--stage explore|stage1|stage2 [--table-plan <file>]、--then-eval），项目缺口打 @rds-patch 放 .agents/patches/；开训前跑 data_shortcut_probe.py；改工作流读 references/workflow-evolution-rules.md。",
+  "subroutes": [
+    {
+      "id": "handoff",
+      "label": "white-box & handoff",
+      "keywords": [
+        "\\bhandoff\\b",
+        "交接提示词",
+        "接力提示词",
+        "对我不透明",
+        "黑箱",
+        "(?:模型架构|模型结构).{0,24}(?:训练架构|训练流程|推理架构|推理流程)",
+        "完整.{0,10}展示.{0,16}(?:方法|架构|流程)"
+      ],
+      "ref": "references/handoff-archive.md#session-handoff-and-white-box-walkthrough",
+      "then": "present full Model + Training + Inference Mermaid diagram with tensor shapes/grad boundaries + plain walkthrough instead of incremental diffs alone, and emit a self-contained 5-part copy-paste handoff prompt.",
+      "cooldown_turns": 3
+    }
+  ]
 }

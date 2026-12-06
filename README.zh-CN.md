@@ -64,7 +64,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 | “在卡上试试这个新机制” | `research-gate` 查历史禁区；`reference/` 写纯净 PyTorch，可选跑 Proofline 算下界，有空间再进 `engine/` | AST 纯净度 + 前向/反向数值等价 + 同配方多随机种子基线 |
 | “让独立审稿人核一下这条证明” | 并发启动只读审稿代理，只收可核验原始证据（不收口头结论） | Lean 4 / SymPy / Python 反例或纯 CPU 探针复核 |
 | “写第 X 节 / 切到顶会排版” | `paper-write` 默认按 arXiv 单栏写稿（待补数字用 `% gate-sorry` / `TBD` 登记） | 句式清晰与去 AI 味检查、`theory_gate`、`--layout-check --render-pages` |
-| “画一张机制主图” | 主模型直接设计并编写 Matplotlib/TikZ/HTML+SVG 绘图代码，从 `RESULTS.json` 绑定数字 | `audit_figure_taste.py` 过线（≥82）+ 主模型终审 PNG |
+| “画一张机制主图” | 主模型直接设计并编写 Matplotlib/TikZ 绘图代码，从 `RESULTS.json` 绑定数字 | `audit_figure_taste.py` 物理缺陷清零（`PASS`）+ 主模型终审 PNG |
 | “修一下双栏公式溢出和三线表，顺便按 ICML 压页” | 主模型先用 `layout_audit.py --snapshot-prose` 锁正文指纹，一次性成批修完 `.tex` 溢出并校验零改词 | `layout_audit.py` 行号定位 + PDF 撞框/孤立标题核查 + `--verify-prose` |
 | “这边拉蜂群干活，那边新开对话改论文” | `scripts/sessions.py` 统一登记并行对话与主对话名下的蜂群 worker（`--owner` / `--cascade`，兼容 `git worktree`），`experience_brief.py` 按会话冷却与增量/冲突变更自动提醒 | 确定性路径/GPU 冲突拦截 + 先验收集成再清理工作区 |
 
@@ -81,7 +81,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 3. **理论简洁性与符号绑定：** 正文主定理先给两句直觉，控制 `<=5` 个活跃符号与 `<=5` 步主证明，并通过 `theory_gate.py` 校验 `code_ref` / `code_symbols` 与参考代码一一对应。
 4. **温和低打扰的可选钩子：** 可选的 `skill_router.py` 与 `experience_brief.py` 仅在启用时注入紧凑建议型上下文，不强行卡住日常问答，也不要求研究者手输内部命令。
 
-完整设计纲领、研究宣言与脚本命令速查见 [CHARTER.md](CHARTER.md)。
+后续开发纲领（分层边界：核心 `scripts/`、领域 `skills/`、可选个人运维与协作 `extras/ops/` 与 `extras/collab/`，CI 体积预算与命令速查）见 [CHARTER.md](CHARTER.md)。
 
 ## 推荐搭配的开源生态工具
 

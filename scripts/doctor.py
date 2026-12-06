@@ -27,6 +27,7 @@ else:
     import sync_skills
 
 GATE_SCRIPTS = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts"
+EXTRAS_OPS = Path(__file__).resolve().parents[1] / "extras/ops"
 EXTRAS_COLLAB = Path(__file__).resolve().parents[1] / "extras/collab"
 TASKS: tuple[str, ...] = ()
 _PARALLEL_WRAPPER_RE = re.compile(
@@ -96,8 +97,11 @@ def _scan_project_patches(project: Path, *, ref_today: dt.date) -> tuple[list[st
 @cache
 def _gate_module(name: str):
     path = GATE_SCRIPTS / f"{name}.py"
-    if not path.is_file():
-        path = EXTRAS_COLLAB / f"{name}.py"
+    for folder in (EXTRAS_OPS, EXTRAS_COLLAB, GATE_SCRIPTS):
+        cand = folder / f"{name}.py"
+        if cand.is_file():
+            path = cand
+            break
     spec = importlib.util.spec_from_file_location(f"doctor_{name}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

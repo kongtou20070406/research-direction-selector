@@ -13,11 +13,42 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import importlib.util
+import os
 import re
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_OPS_COMMON_CACHE = None
+_OPS_COMMON_CHECKED = False
+
+
+def _find_ops_file(filename: str) -> Path | None:
+    here = Path(__file__).resolve()
+    roots = [here.parents[3]] if len(here.parents) > 3 else []
+    for key in ("RDS_ROOT", "RESEARCHING_ROOT"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            roots.append(Path(val).expanduser())
+    for root in roots:
+        cand = root / "extras" / "ops" / filename
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _ops_common():
+    global _OPS_COMMON_CACHE, _OPS_COMMON_CHECKED
+    if not _OPS_COMMON_CHECKED:
+        _OPS_COMMON_CHECKED = True
+        path = _find_ops_file("ops_common.py")
+        if path is not None:
+            spec = importlib.util.spec_from_file_location("program_board_ops_common", path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _OPS_COMMON_CACHE = mod
+    return _OPS_COMMON_CACHE
 
 STATUS_ZH = {"open": "未做", "partial": "部分", "supported": "成立", "refuted": "被推翻", "retired": "退役"}
 AGENDA_ZH = [
@@ -83,6 +114,9 @@ def mermaid_tree(prog: dict) -> str:
 
 
 def _table_cell(text: str) -> str:
+    ops = _ops_common()
+    if ops is not None:
+        return ops.md_cell(text, collapse_ws=False)
     return (text or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
 
 
@@ -137,6 +171,9 @@ def table_tree(prog: dict) -> list[str]:
 
 def focus_set(prog: dict) -> set[str] | None:
     """Ids under the current focus (the focus nodes and all their descendants); None without a focus."""
+    ops = _ops_common()
+    if ops is not None:
+        return ops.focus_set(prog)
     active = (prog.get("focus") or {}).get("active")
     if not active:
         return None
@@ -419,7 +456,12 @@ def build_html(program_path: Path, today: str | None = None, knowledge_dir: Path
                *, vault_name: str = "", dashboard_rel: str = "00-科研指挥台.html") -> str:
     payload = build_html_payload(program_path, today=today, knowledge_dir=knowledge_dir,
                                  vault_name=vault_name, dashboard_rel=dashboard_rel)
-    vh_path = Path(__file__).with_name("vault_html.py")
+    vh_path = _find_ops_file("vault_html.py")
+    if vh_path is None:
+        sibling = Path(__file__).with_name("vault_html.py")
+        vh_path = sibling if sibling.is_file() else None
+    if vh_path is None:
+        raise FileNotFoundError("vault_html.py not found; set RDS_ROOT to your rds-v7 repo root for --html rendering")
     spec = importlib.util.spec_from_file_location("program_vault_html", vh_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

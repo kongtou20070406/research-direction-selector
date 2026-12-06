@@ -71,28 +71,88 @@ CARD_BUCKETS: dict[str, tuple[str, str]] = {
 _STD_CARD_KEYS = (("primitive", "local"), ("dead_end", "local"), ("asset", "shared"))
 _NOTEBOOK_PRIMITIVE_RE = re.compile(r"承重机制|保留的原语|verified.*mechanism|core\s+mechanism|\bprimitives?\b", re.I)
 _NOTEBOOK_DEAD_END_RE = re.compile(r"排坑|禁区|排除的做法|dead[- ]?ends?|\bpitfalls?\b", re.I)
-_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("fixed-point", "fixpoint", "不动点", "不动"),
-    ("contraction", "contracting", "收缩"),
-    ("damping", "damped", "阻尼"),
-    ("orthogonal", "subspace", "正交", "子空"),
-    ("residual", "残差"),
-    ("recurrent", "recurrence", "looped", "循环"),
-    ("causal", "causality", "因果"),
-    ("simulator", "world-model", "模拟", "世界模型"),
-    ("counterfactual", "反事", "反事实"),
+_DEFAULT_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("ablation", "消融"),
+    ("baseline", "基线"),
     ("kernel", "triton", "cuda", "算子"),
     ("vram", "oom", "显存"),
     ("latency", "throughput", "时延", "吞吐"),
-    ("kl", "divergence", "散度"),
-    ("attention", "注意", "注意力"),
-    ("attractor", "吸引", "吸引子"),
-    ("extrapolation", "extrapolat", "外推"),
     ("calibration", "calibrat", "校准"),
-    ("planner", "planning", "mpc", "cem", "规划"),
-    ("state_pool", "replay-pool", "状态池", "轨道"),
 )
+_SYNONYM_GROUPS = _DEFAULT_SYNONYM_GROUPS
+SYNONYMS_FILENAME = "knowledge_synonyms.json"
+
+
+def _parse_synonym_payload(payload: object) -> list[tuple[str, ...]]:
+    """Parse external synonym config (list of lists, {'synonyms'|'groups': ...}, or {term: [aliases]})."""
+    raw_groups: list[list[str]] = []
+    if isinstance(payload, dict):
+        seq = payload.get("synonyms") if "synonyms" in payload else payload.get("groups")
+        if isinstance(seq, list):
+            for item in seq:
+                if isinstance(item, list):
+                    raw_groups.append([str(x) for x in item])
+        else:
+            for key, val in payload.items():
+                if isinstance(val, list):
+                    raw_groups.append([str(key), *[str(x) for x in val]])
+    elif isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, list):
+                raw_groups.append([str(x) for x in item])
+
+    out: list[tuple[str, ...]] = []
+    for grp in raw_groups:
+        cleaned = tuple(dict.fromkeys(t.strip().lower() for t in grp if isinstance(t, str) and len(t.strip()) >= 2))
+        if len(cleaned) >= 2:
+            out.append(cleaned)
+    return out
+
+
+def load_synonym_groups(
+    registry_paths: list[Path] | tuple[Path, ...] | None = None,
+    *,
+    synonyms_file: Path | None = None,
+) -> tuple[tuple[str, ...], ...]:
+    """Combine the domain-neutral ML fallback with optional project `knowledge_synonyms.json` files."""
+    groups: list[tuple[str, ...]] = list(_DEFAULT_SYNONYM_GROUPS)
+    seen_files: set[Path] = set()
+    candidates: list[tuple[Path, bool]] = []
+
+    if synonyms_file is not None:
+        candidates.append((Path(synonyms_file), True))
+    env_syn = os.environ.get("RDS_KNOWLEDGE_SYNONYMS", "").strip()
+    if env_syn:
+        candidates.append((Path(env_syn), False))
+    for reg in registry_paths or ():
+        reg_p = Path(reg).resolve()
+        for folder in (reg_p.parent, reg_p.parent.parent):
+            candidates.append((folder / SYNONYMS_FILENAME, False))
+            candidates.append((folder / ".agents" / SYNONYMS_FILENAME, False))
+    cwd = Path.cwd()
+    candidates.append((cwd / SYNONYMS_FILENAME, False))
+    candidates.append((cwd / ".agents" / SYNONYMS_FILENAME, False))
+
+    for cand, explicit in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen_files:
+            continue
+        seen_files.add(resolved)
+        if not resolved.is_file():
+            if explicit:
+                raise ValueError(f"synonyms file not found: {cand}")
+            continue
+        try:
+            payload = json.loads(resolved.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if explicit:
+                raise ValueError(f"invalid synonyms JSON {cand}: {exc}") from exc
+            continue
+        groups.extend(_parse_synonym_payload(payload))
+    return tuple(dict.fromkeys(groups))
 
 
 def _stem_en(word: str) -> str:
@@ -170,24 +230,36 @@ def _tokens(text: str) -> set[str]:
     return toks
 
 
-def _expand_query_tokens(q: set[str], raw_query: str) -> set[str]:
+def _expand_query_tokens(
+    q: set[str],
+    raw_query: str,
+    synonym_groups: tuple[tuple[str, ...], ...] | list[tuple[str, ...]] | None = None,
+) -> set[str]:
     low = (raw_query or "").lower()
     extra: set[str] = set()
-    for group in _SYNONYM_GROUPS:
+    active_groups = _SYNONYM_GROUPS if synonym_groups is None else synonym_groups
+    for group in active_groups:
         if any(term in q or (len(term) >= 2 and term in low) for term in group):
-            extra.update(group)
             for term in group:
-                if re.search(r"[a-z]", term):
-                    for part in re.split(r"[-_.]", term):
-                        if len(part) >= 2:
-                            extra.add(part)
+                extra.add(term)
+                extra.update(_tokens(term))
     return extra - q
 
 
-def search(entries: list[dict], query: str, kind: str | None = None, limit: int = 10,
-           include_inactive: bool = False) -> list[tuple[int, dict]]:
+def search(
+    entries: list[dict],
+    query: str,
+    kind: str | None = None,
+    limit: int = 10,
+    include_inactive: bool = False,
+    *,
+    synonym_groups: tuple[tuple[str, ...], ...] | list[tuple[str, ...]] | None = None,
+    synonyms_file: Path | None = None,
+) -> list[tuple[int, dict]]:
     q = _tokens(query)
-    q_syn = _expand_query_tokens(q, query) if q else set()
+    if synonym_groups is None and synonyms_file is not None:
+        synonym_groups = load_synonym_groups(synonyms_file=synonyms_file)
+    q_syn = _expand_query_tokens(q, query, synonym_groups=synonym_groups) if q else set()
     hits = []
     for e in entries:
         if kind and e.get("kind") != kind:
@@ -386,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("search"); s.add_argument("files", nargs="+", type=Path)
     s.add_argument("-q", "--query", required=True); s.add_argument("--kind", choices=KINDS)
     s.add_argument("--limit", type=int, default=10); s.add_argument("--all", action="store_true")
+    s.add_argument("--synonyms", type=Path, default=None, help="optional project knowledge_synonyms.json file")
     a = sub.add_parser("add"); a.add_argument("file", type=Path)
     a.add_argument("--kind", choices=KINDS); a.add_argument("--statement")
     a.add_argument("--scope"); a.add_argument("--evidence", nargs="+")
@@ -415,7 +488,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if bad else 0
     if args.cmd == "search":
         entries = [e for f in args.files for e in load(f)]
-        hits = search(entries, args.query, args.kind, args.limit, args.all)
+        try:
+            groups = load_synonym_groups(args.files, synonyms_file=args.synonyms)
+        except ValueError as e:
+            print(f"KNOWLEDGE_SEARCH ERROR {e}")
+            return 1
+        hits = search(entries, args.query, args.kind, args.limit, args.all, synonym_groups=groups)
         for score, e in hits:
             print(f"{e['id']} [{e['kind']}] ({e['source']}) {e['statement']} — 范围：{e['scope']}；证据：{', '.join(e['evidence'])}")
         print(f"KNOWLEDGE_SEARCH {len(hits)} hit(s)")

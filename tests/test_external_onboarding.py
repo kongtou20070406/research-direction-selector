@@ -197,3 +197,34 @@ def test_rds_cli_subcommands(tmp_path, capsys):
     capsys.readouterr()
 
     assert rds_cli.main(["check", "--repo-only"]) == 0
+
+
+def test_external_en_user_gets_explicit_only_boost_and_capped_routing(tmp_path, monkeypatch):
+    sr = _load("scripts/skill_router.py", "ext_skill_router")
+    eb = _load("scripts/experience_brief.py", "ext_experience_brief")
+
+    prof = tmp_path / "ext_profile.json"
+    prof.write_text(json.dumps({"locale": "en", "gpt_boost": {"until": "2099-01-01"}}), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof))
+    monkeypatch.delenv("RDS_LOCAL_OVERRIDES", raising=False)
+    rds_profile._load_cached.cache_clear()
+    assert rds_profile.active_gpt_boost() == {}
+
+    proj = tmp_path / "ext_repo"
+    (proj / ".agents").mkdir(parents=True)
+    (proj / "STATUS.md").write_text("<!-- START -->\n- Step 1 active\n<!-- END -->\n", encoding="utf-8")
+    (proj / ".agents" / "brief.json").write_text(json.dumps({
+        "project": "ext_repo",
+        "mode": "probe",
+        "checklist": "- Run minimal probe",
+        "status": {"file": "STATUS.md", "start": "<!-- START", "end": "<!-- END"},
+        "knowledge": [],
+    }), encoding="utf-8")
+    brief = eb.build("start probe", proj)
+    assert "Project Mode: Probe (probe)" in brief and "STATUS\n- Step 1 active" in brief
+    assert "STATUS 自动区" not in brief
+
+    trig = sr.load_triggers([ROOT / "skills"])
+    routed = sr.route("Revise abstract, draw a figure diagram, fix overfull hbox table overflow, and run an experiment", trig)
+    assert len(routed) <= sr.MAX_MATCHES_PER_TURN
+

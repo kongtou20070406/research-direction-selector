@@ -1,7 +1,7 @@
-"""Detect closed-loop policy-inversion shortcuts, tuning stalls, and Stage-2 paper-only gates (0 GPU, <1s CPU).
+"""Detect closed-loop policy-inversion shortcuts, tuning stalls (via polish_check.py), and Stage-2 paper gates (0 GPU).
 
 Given a training split and an evaluation split (``.npz`` files containing 3D trajectories ``(N, T, D)``),
-this probe tests for true policy-inversion and non-causal action shortcuts:
+the RL trajectory probe tests for policy-inversion and non-causal action shortcuts:
   1. ``R^2(a_t | s_<=t)`` much higher in ``train`` than ``eval`` (closed-loop controller ``a_t = pi(s_t)``), and
   2. ``R^2(s_{t+1} - s_0 | a_{>t})`` from strictly future actions ``a_{>t}`` leaking ``s_{t+1} - s_0``,
 without false positives on honest open-loop splits that merely differ in action amplitude.
@@ -10,6 +10,7 @@ without false positives on honest open-loop splits that merely differ in action 
 from __future__ import annotations
 
 import argparse
+from functools import cache
 import importlib.util
 import json
 import math
@@ -20,10 +21,10 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-STATE_CANDIDATES = ("states", "state", "obs", "observations", "block_xy", "s")
+STATE_CANDIDATES = ("states", "state", "obs", "observations", "s")
+RL_STATE_CANDIDATES = (*STATE_CANDIDATES, "block_xy")
 ACTION_CANDIDATES = ("actions", "action", "act", "a")
 SOLVE_STAGES = frozenset({"explore", "solve", "stage1"})
-NON_MAINLINE_ROLES = frozenset({"ablation", "baseline", "control", "zero_action", "sanity"})
 
 
 def _is_solve_exempt(stage: str | None, mode: str | None) -> tuple[bool, str, str]:
@@ -34,15 +35,63 @@ def _is_solve_exempt(stage: str | None, mode: str | None) -> tuple[bool, str, st
     return False, "paper", stage_norm or "stage2"
 
 
-def _load_program_module() -> Any:
+@cache
+def _load_polish_check_module() -> Any:
     here = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
-    prog_py = here / "program.py"
-    spec = importlib.util.spec_from_file_location("rds_program_mod", prog_py)
+    pc_py = here / "polish_check.py"
+    spec = importlib.util.spec_from_file_location("rds_polish_check_mod", pc_py)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load program.py from {prog_py}")
+        raise RuntimeError(f"cannot load polish_check.py from {pc_py}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+NON_MAINLINE_ROLES = _load_polish_check_module().NON_MAINLINE_ROLES
+
+
+def filter_stall_rows(
+    rows: list[dict],
+    *,
+    metric_key: str = "val_score",
+    route: str | None = None,
+    prop_id: str | None = None,
+    include_ablations: bool = False,
+) -> tuple[list[float], int]:
+    """Delegate mainline stall-row filtering to `polish_check.py` (single source of truth)."""
+    return _load_polish_check_module().filter_stall_rows(
+        rows,
+        metric_key=metric_key,
+        route=route,
+        prop_id=prop_id,
+        include_ablations=include_ablations,
+    )
+
+
+def check_tuning_stall(
+    scores: list[float],
+    *,
+    min_delta: float = 0.005,
+    window: int = 2,
+    higher_is_better: bool = True,
+    mode: str | None = None,
+    stage: str | None = None,
+    program_path: str | Path | None = None,
+    prop_id: str | None = None,
+    decompose_out_dir: str | Path | None = None,
+) -> dict:
+    """Delegate consecutive low-gain stall detection to `polish_check.py` (single source of truth)."""
+    return _load_polish_check_module().check_tuning_stall(
+        scores,
+        min_delta=min_delta,
+        window=window,
+        higher_is_better=higher_is_better,
+        mode=mode,
+        stage=stage,
+        program_path=program_path,
+        prop_id=prop_id,
+        decompose_out_dir=decompose_out_dir,
+    )
 
 
 def _pick_array(npz: Any, explicit: str | None, candidates: tuple[str, ...], role: str) -> tuple[str, Any]:
@@ -137,12 +186,10 @@ def probe_arrays(
     for idx in probe_idx:
         ds_tr = s_train[:, idx + 1] - s_train[:, 0]
         ds_ev = s_eval[:, idx + 1] - s_eval[:, 0]
-        # Policy-inversion signature: R^2(a_t | s_<=t) (high only when actions depend on state history).
         s_hist_tr = (s_train[:, 1 : idx + 1] - s_train[:, 0:1]) if idx > 0 else s_train[:, :1]
         s_hist_ev = (s_eval[:, 1 : idx + 1] - s_eval[:, 0:1]) if idx > 0 else s_eval[:, :1]
         r2_policy_tr = _ridge_r2(s_hist_tr, a_train[:, idx])
         r2_policy_ev = _ridge_r2(s_hist_ev, a_eval[:, idx])
-        # Strictly future actions a_{>t} (excludes causal a_t at step idx).
         if idx + 1 < t_steps:
             r2_future_tr = _ridge_r2(a_train[:, idx + 1 : t_steps], ds_tr)
             r2_future_ev = _ridge_r2(a_eval[:, idx + 1 : t_steps], ds_ev)
@@ -208,14 +255,16 @@ def run_probe(
     action_key: str | None = None,
     max_r2_gap: float = 0.15,
     max_corr_gap: float = 0.25,
+    rl_mode: bool = False,
 ) -> dict:
-    """Load train/eval ``.npz`` trajectory archives and run the closed-loop shortcut probe."""
+    """Load train/eval ``.npz`` trajectory archives and run the closed-loop RL trajectory shortcut probe."""
     import numpy as np
 
+    state_cands = RL_STATE_CANDIDATES if rl_mode else STATE_CANDIDATES
     with np.load(Path(train_path)) as tr, np.load(Path(eval_path)) as ev:
-        sk_tr, s_tr = _pick_array(tr, state_key, STATE_CANDIDATES, "state")
+        sk_tr, s_tr = _pick_array(tr, state_key, state_cands, "state")
         ak_tr, a_tr = _pick_array(tr, action_key, ACTION_CANDIDATES, "action")
-        _, s_ev = _pick_array(ev, state_key or sk_tr, STATE_CANDIDATES, "state")
+        _, s_ev = _pick_array(ev, state_key or sk_tr, state_cands, "state")
         _, a_ev = _pick_array(ev, action_key or ak_tr, ACTION_CANDIDATES, "action")
     report = probe_arrays(s_tr, a_tr, s_ev, a_ev, max_r2_gap=max_r2_gap, max_corr_gap=max_corr_gap)
     report["state_key"] = sk_tr
@@ -242,8 +291,6 @@ def check_stage2_oof_leak(
     if scale > 1.0:
         raw_ok = rel_gap <= max_rel_gap
     elif scale <= max_gap and gap <= max_gap:
-        # Direction-symmetric near-zero regime (e.g. MSE 0.02 vs 0.03 or rare-event AP 0.03 vs 0.02):
-        # allow ordinary <=2x validation gap while catching >2x memorization collapse (e.g. 0.001 vs 0.04).
         raw_ok = rel_gap <= max(max_rel_gap, 0.50)
     else:
         raw_ok = (gap <= max_gap) and (rel_gap <= max_rel_gap)
@@ -275,162 +322,66 @@ def check_stage2_oof_leak(
     return res
 
 
-def filter_stall_rows(
-    rows: list[dict],
-    *,
-    metric_key: str = "val_score",
-    route: str | None = None,
-    prop_id: str | None = None,
-    include_ablations: bool = False,
-) -> tuple[list[float], int]:
-    """Extract mainline trajectory scores while excluding deliberate ablations/controls and unrelated routes."""
-    has_prop_tags = any(
-        any(k in r for k in ("proposition", "prop_id", "propositions"))
-        for r in rows
-    )
-    scores: list[float] = []
-    skipped = 0
-    for row in rows:
-        if metric_key not in row or row[metric_key] is None:
-            continue
-        if not include_ablations:
-            role_tag = str(row.get("kind") or row.get("role") or row.get("arm_type") or "").strip().lower()
-            if row.get("ablation") is True or role_tag in NON_MAINLINE_ROLES:
-                skipped += 1
-                continue
-        if route is not None and row.get("route") != route:
-            skipped += 1
-            continue
-        if prop_id is not None and has_prop_tags:
-            row_props = set()
-            if isinstance(row.get("propositions"), list):
-                row_props.update(str(x) for x in row["propositions"])
-            for k in ("proposition", "prop_id"):
-                if row.get(k):
-                    row_props.add(str(row[k]))
-            if row_props and prop_id not in row_props:
-                skipped += 1
-                continue
-        scores.append(float(row[metric_key]))
-    return scores, skipped
-
-
-def check_tuning_stall(
-    scores: list[float],
-    *,
-    min_delta: float = 0.005,
-    window: int = 2,
-    higher_is_better: bool = True,
-    mode: str | None = None,
-    stage: str | None = None,
-    program_path: str | Path | None = None,
-    prop_id: str | None = None,
-    decompose_out_dir: str | Path | None = None,
-) -> dict:
-    """Detect >=window consecutive low-gain mainline attempts and emit a solve-mode decomposition prescription."""
-    mode_norm = (mode or "").strip().lower()
-    stage_norm = (stage or "").strip().lower()
-    epistemic_mode = "paper" if (mode_norm == "paper" or stage_norm in {"stage2", "paper"}) else "solve"
-    win = max(1, int(window))
-    if any(not math.isfinite(float(s)) for s in scores):
-        return {
-            "ok": False,
-            "mode": "tuning_stall",
-            "epistemic_mode": epistemic_mode,
-            "runs": len(scores),
-            "error": "non-finite (NaN/Inf) metric in stall history",
-            "action": "fix NaN/Inf metric values before evaluating stall history",
-        }
-    if len(scores) < win + 1:
-        res: dict[str, Any] = {
-            "ok": True,
-            "mode": "tuning_stall",
-            "epistemic_mode": epistemic_mode,
-            "runs": len(scores),
-            "stalled_steps": 0,
-            "action": "OK",
-        }
-        if not scores:
-            res["warning"] = "no matching mainline metric entries found"
-        return res
-    start = len(scores) - win
-    deltas: list[float] = []
-    for idx in range(start, len(scores)):
-        prior = scores[:idx]
-        best_prior = max(prior) if higher_is_better else min(prior)
-        gain = (scores[idx] - best_prior) if higher_is_better else (best_prior - scores[idx])
-        deltas.append(gain)
-    stalled = all(d < min_delta for d in deltas)
-    prog_arg = Path(program_path).as_posix() if program_path is not None else "<program.json>"
-    prop_arg = prop_id or "<prop_id>"
-    solve_action = (
-        f"stop blind parameter tweaking; decompose bottleneck via "
-        f"`python skills/research-gate/scripts/program.py decompose {prog_arg} --id {prop_arg}` "
-        f"and fan out the 3 read-only `independent-reviewer` tasks (Z3/Python premise counterexample, "
-        f"weakened sub-proposition split, Proofline/CPU bottleneck probe)"
-    )
-    paper_action = (
-        "freeze current recipe; report honest paired 95% CI (including null/inconclusive boundaries if CI crosses zero) "
-        "and worst-sample error slice rather than micro-tuning hyperparameters"
-    )
-    out: dict[str, Any] = {
-        "ok": not stalled,
-        "mode": "tuning_stall",
-        "epistemic_mode": epistemic_mode,
-        "runs": len(scores),
-        "recent_deltas": [round(float(d), 4) for d in deltas],
-        "min_delta": min_delta,
-        "action": "OK" if not stalled else (paper_action if epistemic_mode == "paper" else solve_action),
-    }
-    if stalled:
-        out["solve_action"] = solve_action
-        out["paper_action"] = paper_action
-        if program_path is not None:
-            prog_mod = _load_program_module()
-            prog_data = prog_mod.load(program_path)
-            target_prop = prop_id
-            if not target_prop:
-                active = list((prog_data.get("focus") or {}).get("active") or [])
-                if len(active) == 1:
-                    target_prop = active[0]
-            if target_prop:
-                out["decomposition"] = prog_mod.decompose(
-                    prog_data,
-                    target_prop,
-                    out_dir=decompose_out_dir,
-                    repo_root=Path(program_path).resolve().parent,
-                )
-            else:
-                out["decomposition_hint"] = "pass --prop-id <id> (or set a single focus.active node in program.json) to emit attack pack"
-    return out
-
-
 _TABLE_REF_RE = re.compile(
     r"\b(?:Table|Tab\.?|Figure|Fig\.?)\s*\d+\b|\\begin\{table\*?\}|表\s*\d+|主表|图\s*\d+|\b(?:Claims?|Contributions?)\b|核心贡献|论文表",
     re.I,
 )
 _BASELINE_RE = re.compile(
-    r"\b(?:baselines?|controls?|SOTA|ablations?|zero-action|T\s*=\s*1)\b|基线|对照|消融|零动作|\\begin\{tabular\*?\}",
+    r"\b(?:baselines?|controls?|SOTA|ablations?)\b|基线|对照|消融|\\begin\{tabular\*?\}",
     re.I,
 )
+_RL_BASELINE_RE = re.compile(r"\b(?:zero-action|T\s*=\s*1)\b|零动作", re.I)
 _METRIC_DIR_RE = re.compile(
     r"[↑↓]|\\(?:up|down)arrow|\b(?:higher|lower)\s+(?:is\s+)?better\b|越大越好|越小越好|越高越好|越低越好",
     re.I,
 )
 _PROTOCOL_RE = re.compile(
-    r"\b(?:\d+[- ]?seeds?|multi-seed|FP32|BF16|FP16|latency|VRAM)\b"
+    r"\b(?:\d+[- ]?seeds?|multi-seed|FP32|BF16|FP16|FP8|INT8|latency|VRAM|tokens?)\b"
     r"|\b\d+(?:\.\d+)?\s*(?:ms|[KMGTP]?FLOPs|[KMGTP]?MACs)\b"
-    r"|\bE\[T\]"
-    r"|三种子|多随机种子|时延|显存|算力",
+    r"|三种子|多种子|多随机种子|时延|显存|算力",
     re.I,
 )
+_RL_PROTOCOL_RE = re.compile(r"\bE\[T\]", re.I)
 _VALID_DIRECTIONS = frozenset({"min", "max", "lower", "higher", "up", "down", "↑", "↓", "lower_is_better", "higher_is_better"})
-_STAGE2_PRECISIONS = frozenset({"fp32", "ieee_fp32", "float32"})
+_PRECISION_ALIASES = {
+    "fp32": "fp32",
+    "float32": "fp32",
+    "ieee_fp32": "fp32",
+    "ieee-fp32": "fp32",
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+    "fp16": "fp16",
+    "float16": "fp16",
+    "fp8": "fp8",
+    "float8": "fp8",
+    "int8": "int8",
+    "int4": "int4",
+    "mixed": "mixed",
+    "amp": "mixed",
+}
+_VALID_STAGE2_PRECISIONS = frozenset(_PRECISION_ALIASES.values())
+_SINGLE_SEED_DOMAINS = frozenset({
+    "llm", "vlm", "multimodal", "pretrain", "pretraining", "foundation", "foundation_model",
+})
 
 
-def _check_typed_table_dict(spec: dict) -> list[str]:
+def _normalize_precision(raw: str | None) -> str:
+    tok = str(raw or "").strip().lower()
+    return _PRECISION_ALIASES.get(tok, tok)
+
+
+def _check_typed_table_dict(
+    spec: dict,
+    *,
+    dtype: str | None = None,
+    min_seeds: int | None = None,
+) -> list[str]:
     tables = spec.get("tables")
     items = tables if isinstance(tables, list) and tables else [spec]
+    expected_prec = _normalize_precision(dtype) if dtype else ""
+    if dtype and expected_prec not in _VALID_STAGE2_PRECISIONS:
+        return ["seed_or_compute_protocol"]
+
     missing: list[str] = []
     for item in items:
         if not isinstance(item, dict):
@@ -449,20 +400,33 @@ def _check_typed_table_dict(spec: dict) -> list[str]:
             and all(str(v).strip().lower() in _VALID_DIRECTIONS for v in metrics_obj.values())
         ):
             missing.append("metric_direction")
+
         n_seeds = item.get("n_seeds")
         seeds_list = item.get("seeds")
         seed_count = n_seeds if isinstance(n_seeds, int) else (len(seeds_list) if isinstance(seeds_list, list) else 0)
-        precision = str(item.get("precision") or item.get("dtype") or "").strip().lower()
+        raw_prec = item.get("precision") or item.get("dtype") or spec.get("precision") or spec.get("dtype") or ""
+        precision = _normalize_precision(raw_prec)
+        domain = str(
+            item.get("domain") or item.get("modality") or item.get("regime")
+            or spec.get("domain") or spec.get("modality") or spec.get("regime") or ""
+        ).strip().lower()
         override = str(
             item.get("protocol_override_reason")
             or item.get("single_seed_justification")
             or spec.get("protocol_override_reason")
+            or spec.get("single_seed_justification")
             or ""
         ).strip()
-        if override:
-            if seed_count < 1 or not precision:
-                missing.append("seed_or_compute_protocol")
-        elif seed_count < 3 or precision not in _STAGE2_PRECISIONS:
+
+        if min_seeds is not None:
+            required_seeds = max(1, int(min_seeds))
+        elif override or domain in _SINGLE_SEED_DOMAINS:
+            required_seeds = 1
+        else:
+            required_seeds = 3
+
+        prec_ok = precision in _VALID_STAGE2_PRECISIONS and (not expected_prec or precision == expected_prec)
+        if seed_count < required_seeds or not prec_ok:
             missing.append("seed_or_compute_protocol")
     return sorted(set(missing))
 
@@ -474,6 +438,9 @@ def check_stage2_table_plan(
     mode: str | None = None,
     repo_root: Path | None = None,
     require_json: bool = False,
+    dtype: str | None = None,
+    min_seeds: int | None = None,
+    rl_mode: bool = False,
 ) -> dict:
     """Require Stage-2/paper runs to lock main-table mapping, baselines, metric direction, and seed/compute protocol."""
     exempt, epistemic_mode, effective_stage = _is_solve_exempt(stage, mode)
@@ -508,7 +475,7 @@ def check_stage2_table_plan(
             "missing": ["table_plan_file"],
             "action": (
                 "Create TABLE_PLAN.json (recommended) or TABLE_PLAN.md locking Table 1..N mapping, "
-                "matched baselines, metric direction (min/max or ↑/↓), n_seeds>=3, and precision='fp32' before Stage-2 paper runs"
+                "matched baselines, metric direction (min/max or ↑/↓), seed count, and declared precision (e.g. fp32/bf16) before Stage-2 paper runs"
             ),
         }
     if require_json and resolved.suffix.lower() != ".json":
@@ -519,7 +486,7 @@ def check_stage2_table_plan(
             "stage": "stage2",
             "plan_path": str(resolved),
             "missing": ["typed_json_plan_required"],
-            "action": "Convert legacy Markdown table plan to typed TABLE_PLAN.json (metric, direction, methods, n_seeds>=3, precision='fp32')",
+            "action": "Convert legacy Markdown table plan to typed TABLE_PLAN.json (metric, direction, methods, n_seeds, precision)",
         }
     text = resolved.read_text(encoding="utf-8-sig", errors="replace")
     advisory_warning: str | None = None
@@ -529,21 +496,26 @@ def check_stage2_table_plan(
         except ValueError:
             missing = ["invalid_json"]
         else:
-            missing = _check_typed_table_dict(spec) if isinstance(spec, dict) else ["invalid_table_plan_schema"]
+            missing = (
+                _check_typed_table_dict(spec, dtype=dtype, min_seeds=min_seeds)
+                if isinstance(spec, dict)
+                else ["invalid_table_plan_schema"]
+            )
     else:
         advisory_warning = (
             "Legacy Markdown table plan accepted; prefer typed TABLE_PLAN.json "
-            "(metric, direction, methods, n_seeds>=3, precision='fp32') for algebraic Stage-2 verification"
+            "(metric, direction, methods, n_seeds, precision) for algebraic Stage-2 verification"
         )
         missing = []
         non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         if not _TABLE_REF_RE.search(text):
             missing.append("table_or_claim_ref")
         md_table_rows = re.findall(r"(?m)^\s*\|.+\|\s*$", text)
+        baseline_hit = bool(_BASELINE_RE.search(text)) or (rl_mode and bool(_RL_BASELINE_RE.search(text)))
         has_structured_baselines = (
             len(md_table_rows) >= 4
             or (
-                bool(_BASELINE_RE.search(text))
+                baseline_hit
                 and len(non_empty_lines) >= 2
                 and any(sep in text for sep in (":", "：", ",", "，", "、", "\\begin{"))
             )
@@ -552,7 +524,13 @@ def check_stage2_table_plan(
             missing.append("matched_baselines")
         if not _METRIC_DIR_RE.search(text):
             missing.append("metric_direction")
-        if not _PROTOCOL_RE.search(text):
+        protocol_hit = bool(_PROTOCOL_RE.search(text)) or (rl_mode and bool(_RL_PROTOCOL_RE.search(text)))
+        if dtype:
+            norm_dt = _normalize_precision(dtype)
+            dt_tokens = [k for k, v in _PRECISION_ALIASES.items() if v == norm_dt] or [norm_dt]
+            dt_pat = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in dt_tokens) + r")\b", re.I)
+            protocol_hit = protocol_hit and bool(dt_pat.search(text))
+        if not protocol_hit:
             missing.append("seed_or_compute_protocol")
     out_rep: dict[str, Any] = {
         "ok": not missing,
@@ -576,10 +554,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Epistemological mode: 'solve' (internal truth-seeking; exempts Stage-2 paper ceremony) vs 'paper'",
     )
-    ap.add_argument("--train", type=Path, default=None, help="Training .npz trajectory file")
+    ap.add_argument("--train", type=Path, default=None, help="Training .npz trajectory file (RL trajectory probe)")
     ap.add_argument("--eval", type=Path, default=None, help="Counterfactual / evaluation .npz trajectory file")
     ap.add_argument("--state-key", default=None)
     ap.add_argument("--action-key", default=None)
+    ap.add_argument("--rl-mode", action="store_true", help="Enable RL trajectory-specific tokens (block_xy, zero-action, T=1, E[T])")
     ap.add_argument("--max-r2-gap", type=float, default=0.15)
     ap.add_argument("--max-corr-gap", type=float, default=0.25)
     ap.add_argument("--check-oof-gap", action="store_true", help="check Stage-1 train vs val gap before Stage-2 paper training")
@@ -599,6 +578,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--decompose-out-dir", type=Path, default=None, help="Optional directory to write 3-angle attack briefs on stall")
     ap.add_argument("--check-table-plan", type=Path, default=None, help="Verify Stage-2 main-table skeleton / JSON plan")
     ap.add_argument("--require-json-plan", action="store_true", help="Require typed TABLE_PLAN.json rather than legacy Markdown")
+    ap.add_argument("--dtype", default=None, help="Expected Stage-2 precision (e.g. fp32, bf16, fp16, fp8) for TABLE_PLAN verification")
+    ap.add_argument("--min-seeds", type=int, default=None, help="Override minimum seed count required by Stage-2 TABLE_PLAN")
     ap.add_argument("--stage", choices=("explore", "solve", "stage1", "stage2", "paper"), default=None)
     args = ap.parse_args(argv)
 
@@ -614,6 +595,9 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.mode,
                 repo_root=Path.cwd(),
                 require_json=args.require_json_plan,
+                dtype=args.dtype,
+                min_seeds=args.min_seeds,
+                rl_mode=args.rl_mode,
             )
         )
     if args.check_oof_gap:
@@ -668,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
                 action_key=args.action_key,
                 max_r2_gap=args.max_r2_gap,
                 max_corr_gap=args.max_corr_gap,
+                rl_mode=args.rl_mode,
             )
         )
     if not reports:

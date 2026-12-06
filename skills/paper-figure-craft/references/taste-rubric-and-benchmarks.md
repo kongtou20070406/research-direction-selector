@@ -1,19 +1,19 @@
-# Figure Audit Criteria and Grading Tiers
+# Deterministic Physical & Contract Figure Gate
 
-Every generated figure runs through a 9-axis check (`scripts/audit_figure_taste.py`, `0–100` composite score) calibrated against published conference figures before delivery.
+`scripts/audit_figure_taste.py` returns `PASS` / `FAIL` JSON (`blocking_issues`, `warnings`, `metrics`) and exits `1` iff `blocking_issues` is non-empty (zero 0–100 pixel heuristics).
 
-## Scored Dimensions (100 Points Total)
+## Blocking Checks (Exit 1 -> `FAIL`)
 
-| # | Dimension | Max Pts | Target / Threshold | What It Catches |
-|---|---|---:|---|---|
-| 1 | **Visual-vs-Prose Discipline** (`prose_box_12`) | `12` | Concise captions (`<= 85` words), zero prose blocks (`>= 10` words), rich geometry primitives | Box-and-arrow text walls with no physical/geometric depiction |
-| 2 | **Zero ASCII-Math Gate** (`math_typo_15`) | `15` | `0` raw `R^2`, `z_hat`, `h_{t+1}`, `->`, `<=`, `>=` outside LaTeX `$...$` or SVG sub/sup tags | Unrendered Markdown/code math |
-| 3 | **Ink Density & Whitespace** (`whitespace_12`) | `12` | `ink_ratio` in `[0.06, 0.38]`, clean rims `< 15%`, local p95 congestion `< 0.55` | Crammed multi-row panels with colored boxes filling the page |
-| 4 | **Chromatic & Pastel Cap** (`color_harmony_12`) | `12` | Large fill saturation `S_95 <= 0.25`, distinct hue clusters `<= 5` | Garish high-saturation box fills |
-| 5 | **Clean Canvas and Vector Styling** (`editorial_craft_15`) | `15` | Pure `#FFFFFF` canvas (`>= 65%` for diagrams), **0 drop shadows, 0 glossy gradients, 0 SaaS gray outer cards, 0 Tailwind defaults, 0 ortho CAD pipes** | AI-generated web-dashboard cards, fake UI pills, KPI stat footers |
-| 6 | **Perceptual Contrast & Grayscale** (`accessibility_9`) | `9` | Foreground-to-bg proxy `>= 4.5:1`, luminance spread `>= 0.12` | Faint text or curves indistinguishable in B/W print |
-| 7 | **Typographic Hierarchy** (`typography_9`) | `9` | Native LaTeX or `>= 7.0 pt` min print scale with clear hierarchy | Tiny unreadable subscripts or uniform sizing |
-| 8 | **Geometric Alignment & Framing** (`alignment_8`) | `8` | Wide landscape balance, clean rims, CI ribbons instead of jagged error bars | Spiky error bars, clipped labels, tight margins |
-| 9 | **Focal Anchor & Data-Ink** (`focal_anchor_8`) | `8` | Focal accent fraction `[0.004, 0.25]` separating *Ours* from muted baselines | Uniform bright colors so nothing stands out |
+| # | Prefix | Deterministic Trigger |
+|---|---|---|
+| 1 | `tiny_font_pt:` | `< 7.0 pt` in `.py` font keys (`font.size`, `*fontsize`, `*labelsize`, `*titlesize`, `rc("font", size=...)`), `.tex` (`\tiny`, `\fontsize{<7}`), or `.svg` |
+| 2 | `clip:` / `edge_clip:` | Text bbox outside `.svg` `viewBox` or sibling `.pdf` page rect, or dark foreground touching the 1 px outer border of a white-canvas PNG |
+| 3 | `overlap:` | Colliding text bboxes (`.svg` / sibling `.pdf`) or coincident coordinate placements (`.tex` `\node at (x,y)` / `.py` `text()` on same axes) |
+| 4 | `ascii_math:` | Raw `<=`, `>=`, `!=`, `->`, `<-`, `=>`, `R^2`, `h_t`, `z_hat` outside `$...$` math mode |
+| 5 | `aspect_mismatch:` / `dejavu_font:` / `low_contrast_gray_text:` | `imshow(..., aspect="auto")` on non-heatmap images; explicit `DejaVu Sans`; washed-out gray/`#64748B`/`#5C6573` ink |
+| 6 | `topology_missing:` / `blank_canvas:` | Required `# @topology:` / `% @topology:` / `--topology-spec` stage absent from labels, or blank PNG (`std < 1.0`) |
 
-**Grading Tiers**: `>= 90 ORAL` · `82–89.9 ACCEPT` · `72–81.9 BORDERLINE` · `< 72 REJECT`. Both **`ascii_math_violations == 0`** and visual inspection (`read_file`) are mandatory regardless of score.
+## Advisory Warnings (Exit 0) & Guaranteed Non-Errors
+
+- **Warnings**: `tight_margin:` (`>0.25` ink in outer 1% white-canvas rim), `implicit_default_font:` (`savefig` without font config), `no_source:`, `low_resolution:` (`<600 px`).
+- **Zero False Positives**: 1-col `990 px` (`3.3 in @ 300 dpi`) plots, monochrome figures, heatmaps/density fields/RGB panels, and non-font geometry keys (`xtick.major.size=2.4`, `lines.markersize=2.6`) always pass. Scope-aware AST checks isolate helper-function locals. Complete final visual sign-off (`v2 -> v3`) after `PASS`.

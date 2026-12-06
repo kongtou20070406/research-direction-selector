@@ -2,6 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+TORCH_GUARD="$SCRIPT_DIR/torch_guard.py"
+if [[ ! -f "$TORCH_GUARD" ]]; then
+  _CORE_SCRIPTS=$(cd -- "$SCRIPT_DIR/../../skills/research-gate/scripts" 2>/dev/null && pwd -P || true)
+  if [[ -n "$_CORE_SCRIPTS" && -f "$_CORE_SCRIPTS/torch_guard.py" ]]; then TORCH_GUARD="$_CORE_SCRIPTS/torch_guard.py"; fi
+fi
 COLAB="${COLAB:-$HOME/.local/bin/colab}"
 COLAB_POOL="${COLAB_POOL:-$HOME/.local/bin/colab-pool}"
 COLAB_ACCOUNT_CLI="${COLAB_ACCOUNT_CLI:-$HOME/.local/bin/colab-account}"
@@ -278,7 +283,7 @@ trap 'on_signal 143' TERM
 
 if [[ "$REATTACH" == 0 ]]; then
 mkdir -- "$STAGE"
-"$PYTHON_BIN" -E -s -X utf8 -B - "$SCRIPT_DIR/torch_guard.py" "$REPO_ROOT" "$STAGE" "$PACK_SPEC" "$EXTRA_PACK" "$DATA_FILES" "$SCRIPT_REL" <<'PY'
+"$PYTHON_BIN" -E -s -X utf8 -B - "$TORCH_GUARD" "$REPO_ROOT" "$STAGE" "$PACK_SPEC" "$EXTRA_PACK" "$DATA_FILES" "$SCRIPT_REL" <<'PY'
 from pathlib import Path
 import runpy
 import shutil
@@ -341,7 +346,7 @@ if [[ "$DO_SMOKE" == 1 ]]; then
   SMOKE_OUT="$TMP_WORK/smoke_out"
   mkdir -- "$SMOKE_STAGE" "$SMOKE_OUT"
   tar -xzf "$TAR_PATH" -C "$SMOKE_STAGE"
-  CUDA_VISIBLE_DEVICES="" "$PYTHON_BIN" -E -s -X utf8 -B - "$SCRIPT_DIR/torch_guard.py" "$SMOKE_STAGE" "$SMOKE_OUT" \
+  CUDA_VISIBLE_DEVICES="" "$PYTHON_BIN" -E -s -X utf8 -B - "$TORCH_GUARD" "$SMOKE_STAGE" "$SMOKE_OUT" \
     "$SCRIPT_REL" "$SMOKE_ARGS" "$EXPECT_CKPT" "$EXPECT_JSON" <<'PY'
 import json
 from pathlib import Path

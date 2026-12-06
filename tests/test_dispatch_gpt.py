@@ -405,51 +405,98 @@ def test_interface_contract_extracts_ast_signatures_and_tests(workspace, tmp_pat
     assert "[TARGET INTERFACE CONTRACT" not in seen["input"]
 
 
-def test_gpt_boost_expires_at_start_of_until_date(tmp_path, monkeypatch, capsys):
+def test_gpt_boost_requires_explicit_enabled_flag_and_respects_cli(tmp_path, monkeypatch, capsys):
     profile = tmp_path / "profile.json"
+    # Legacy date-window `until` without `enabled: true` must be a silent no-op (no calendar hijack)
     profile.write_text(json.dumps({"gpt_boost": {
-        "until": "2030-01-15T00:00:00", "max_parallel": "bad", "max_rounds": None,
+        "until": "2099-01-15T00:00:00", "effort": "xhigh", "max_rounds": 3, "max_parallel": 8,
     }}), encoding="utf-8")
     monkeypatch.setenv("RDS_PROFILE", str(profile))
     monkeypatch.delenv("RDS_LOCAL_OVERRIDES", raising=False)
+    dispatch_gpt.rds_profile._load_cached.cache_clear()
     active_gpt_boost = dispatch_gpt.rds_profile.active_gpt_boost
-    active_day = date(2030, 1, 14)
-    assert active_gpt_boost(active_day) == {
-        "until": "2030-01-15", "effort": "xhigh", "max_rounds": 2, "max_parallel": 6,
-    }
+    assert active_gpt_boost(date(2030, 1, 14)) == {}
 
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Update worker.py.", encoding="utf-8")
-    for today, effort, rounds in [(active_day, "xhigh", 2), (date(2030, 1, 15), "high", 1),
-                                  (date(2030, 1, 20), "high", 1)]:
-        if today != active_day:
-            assert active_gpt_boost(today) == {}
-        monkeypatch.setattr(dispatch_gpt.rds_profile, "active_gpt_boost", lambda: active_gpt_boost(today))
-        assert dispatch_gpt.main(arguments(tmp_path, prompt, "--dry-run")) == 0
-        dry = json.loads(capsys.readouterr().out)
-        assert f'model_reasoning_effort="{effort}"' in dry["codex"]
-        assert dry["max_rounds"] == rounds
+    assert dispatch_gpt.main(arguments(tmp_path, prompt, "--dry-run")) == 0
+    dry_off = json.loads(capsys.readouterr().out)
+    assert 'model_reasoning_effort="high"' in dry_off["codex"]
+    assert dry_off["max_rounds"] == 1
+
+    # Explicit opt-in `enabled: true` activates boost when CLI flags are omitted, and invalid ints fall back safely
+    profile.write_text(json.dumps({"gpt_boost": {
+        "enabled": True, "max_parallel": "bad", "max_rounds": None,
+    }}), encoding="utf-8")
+    dispatch_gpt.rds_profile._load_cached.cache_clear()
+    assert active_gpt_boost() == {
+        "enabled": True, "effort": "xhigh", "max_rounds": 2, "max_parallel": 6,
+    }
+    assert dispatch_gpt.main(arguments(tmp_path, prompt, "--dry-run")) == 0
+    dry_on = json.loads(capsys.readouterr().out)
+    assert 'model_reasoning_effort="xhigh"' in dry_on["codex"]
+    assert dry_on["max_rounds"] == 2
+
+    # Explicit CLI flags ALWAYS override opt-in boost and profile defaults
+    assert dispatch_gpt.main(arguments(tmp_path, prompt, "--effort", "medium", "--max-rounds", "1", "--dry-run")) == 0
+    dry_cli = json.loads(capsys.readouterr().out)
+    assert 'model_reasoning_effort="medium"' in dry_cli["codex"]
+    assert dry_cli["max_rounds"] == 1
+
+    # Plain profile defaults apply cleanly without gpt_boost
+    profile.write_text(json.dumps({"default_effort": "low", "default_max_rounds": 3}), encoding="utf-8")
+    dispatch_gpt.rds_profile._load_cached.cache_clear()
+    assert dispatch_gpt.main(arguments(tmp_path, prompt, "--dry-run")) == 0
+    dry_prof = json.loads(capsys.readouterr().out)
+    assert 'model_reasoning_effort="low"' in dry_prof["codex"]
+    assert dry_prof["max_rounds"] == 3
+
     assert dispatch_gpt.main(arguments(tmp_path, prompt, "--max-rounds", "0", "--dry-run")) == 1
     assert "--max-rounds must be at least 1" in capsys.readouterr().err
 
 
 def test_explicit_local_overrides_merge_without_loading_implicit_file_under_pytest(tmp_path, monkeypatch):
     profile = tmp_path / "profile.json"
-    profile.write_text(json.dumps({"id": "base", "gpt_boost": {"until": "2020-01-01", "effort": "medium"}}),
+    profile.write_text(json.dumps({"id": "base", "gpt_boost": {"enabled": False, "effort": "medium"}}),
                        encoding="utf-8")
     override = tmp_path / "local_overrides.json"
-    boost = {"until": "2099-01-01", "max_parallel": 0, "max_rounds": "3"}
+    boost = {"enabled": True, "max_parallel": 0, "max_rounds": "3"}
     override.write_text(json.dumps({"gpt_boost": boost}), encoding="utf-8")
     monkeypatch.setattr(dispatch_gpt.rds_profile, "LOCAL_OVERRIDES_FILE", override)
     monkeypatch.setenv("RDS_PROFILE", str(profile))
     monkeypatch.delenv("RDS_LOCAL_OVERRIDES", raising=False)
-    assert dispatch_gpt.rds_profile.active_gpt_boost(date(2030, 1, 14)) == {}
+    assert dispatch_gpt.rds_profile.active_gpt_boost() == {}
     monkeypatch.setenv("RDS_LOCAL_OVERRIDES", str(override))
     assert dispatch_gpt.rds_profile.load_profile() == {"id": "base", "gpt_boost": boost}
-    active = dispatch_gpt.rds_profile.active_gpt_boost(date(2030, 1, 14))
+    active = dispatch_gpt.rds_profile.active_gpt_boost()
     assert (active["effort"], active["max_parallel"], active["max_rounds"]) == ("xhigh", 1, 3)
     monkeypatch.delenv("RDS_PROFILE")
     assert dispatch_gpt.rds_profile.load_profile() == {"gpt_boost": boost}
+
+
+def test_build_skill_bundle_inlines_up_to_12kb_and_summarizes_oversized_cleanly(tmp_path, monkeypatch):
+    # paper-write's writing-craft.md (~9 KB, > legacy 6 KB cap) is now inlined cleanly in full
+    pw_bundle = dispatch_gpt.build_skill_bundle(["paper-write"])
+    assert "--- writing-craft.md ---" in pw_bundle
+    assert "## Calm Revision Discipline" in pw_bundle
+    assert "(read on demand:" not in pw_bundle
+
+    # A >12 KB reference is summarized at heading/line boundaries rather than chopped mid-sentence
+    sdir = tmp_path / "skills" / "big-skill"
+    (sdir / "references").mkdir(parents=True)
+    (sdir / "SKILL.md").write_text("# Big Skill\n", encoding="utf-8")
+    (sdir / "triggers.json").write_text(json.dumps({"must_read": ["SKILL.md", "references/large.md"]}), encoding="utf-8")
+    big_text = "\n\n".join(
+        f"## Section {i}\n- Rule {i} keeps complete sentences intact.\n" + ("Extra body detail. " * 40)
+        for i in range(1, 25)
+    )
+    assert len(big_text) > dispatch_gpt.MUST_READ_INLINE_CHAR_CAP
+    (sdir / "references" / "large.md").write_text(big_text, encoding="utf-8")
+    monkeypatch.setattr(dispatch_gpt, "SKILLS_DIR", tmp_path / "skills")
+    bundle = dispatch_gpt.build_skill_bundle(["big-skill"])
+    assert "--- large.md (summary; full" in bundle
+    assert "## Section 1" in bundle and "- Rule 1 keeps complete sentences intact." in bundle
+    assert not any(ln.endswith("Extra body det") for ln in bundle.splitlines())
 
 
 def test_dispatch_retries_with_host_pytest_output_against_initial_snapshot(workspace, tmp_path, capsys, monkeypatch):

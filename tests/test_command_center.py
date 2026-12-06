@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/command_center.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "extras/ops/command_center.py"
 SPEC = importlib.util.spec_from_file_location("command_center", SCRIPT)
 center = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(center)

@@ -1082,3 +1082,61 @@ def test_layer4_live_proofline_v18_zero_gpu_tensorlean_and_verify_ptx_cli(tmp_pa
     assert rep_clean["ok"] is True
     assert all(r["status"] == "pass" and r["analysis_complete"] is True for r in rep_clean["results"])
     assert not list(tmp_path.rglob("*.pyc")) and not list(tmp_path.rglob("__pycache__"))
+
+
+def test_modular_formal_lib_lean_scan_import_error_and_hardware_defaults(tmp_path, monkeypatch):
+    """Verify shared formal_lib/lean_scan.py, explicit ImportError reporting, and neutral hardware defaults."""
+    import types
+
+    # 1. Shared formal_lib/lean_scan.py catches all bypasses and is shared by program.py (no duplicate scanner)
+    from formal_lib import lean_scan
+    prog_mod = _load("program_lean_check", RG_SCRIPTS / "program.py")
+    assert not hasattr(prog_mod, "_strip_lean_comments_and_strings")
+
+    for bad_src, expected_tok in (
+        ("theorem t : True := by native_decide\n", "native_decide"),
+        ("@[implemented_by foo]\ndef bar := 1\n", "implemented_by"),
+        ("@[extern \"c_fn\"]\ndef ext_fn := 1\n", "extern"),
+        ("unsafe def cheat := 1\n", "unsafe"),
+    ):
+        scan = lean_scan.scan_lean_source(bad_src)
+        assert scan["bypasses"] and scan["bypasses"][0]["token"] == expected_tok
+
+    # Unclosed comment is caught cleanly
+    assert lean_scan.scan_lean_source("/- unclosed comment\ntheorem t : True := trivial\n")["unclosed_depth"] == 1
+
+    # Clean nested comment passes with zero bypasses
+    clean_scan = lean_scan.scan_lean_source("/- /- nested sorry unsafe -/ -/\ntheorem ok_t (n : Nat) : n = n := rfl\n")
+    assert clean_scan["unclosed_depth"] == 0 and clean_scan["bypasses"] == [] and clean_scan["theorems"] == ["ok_t"]
+
+    # 2. ImportError while loading code_ref in check_contraction_ball is surfaced explicitly (never swallowed!)
+    broken_ref = tmp_path / "missing_dep_ref.py"
+    broken_ref.write_text(
+        "import nonexistent_pkg_for_test_xyz\n"
+        "GAMMA = 0.25\n"
+        "def step(z):\n"
+        "    return GAMMA * z\n",
+        encoding="utf-8",
+    )
+    res_auto = fc.check_contraction_ball(code_ref=broken_ref, gamma_symbol="GAMMA")
+    assert res_auto["ok"] is True
+    assert res_auto["empirical_step_skipped"] is True
+    assert "nonexistent_pkg_for_test_xyz" in res_auto["empirical_step_skip_reason"]
+    assert res_auto["warnings"] and "nonexistent_pkg_for_test_xyz" in res_auto["warnings"][0]
+
+    # Explicit step_symbol fails closed on ImportError
+    res_explicit = fc.check_contraction_ball(code_ref=broken_ref, gamma_symbol="GAMMA", step_symbol="step")
+    assert res_explicit["ok"] is False and "nonexistent_pkg_for_test_xyz" in res_explicit["error"]
+
+    # 3. Default hardware profile is neutral (not hardcoded rtx5090_measured), respects RDS_DEFAULT_HARDWARE,
+    #    and explicit --hardware / device='rtx5090_measured' still works when passed.
+    monkeypatch.delenv("RDS_DEFAULT_HARDWARE", raising=False)
+    fake_presets = types.SimpleNamespace(
+        GPU_PRESETS={"a100": "A100", "h100": "H100", "rtx5090_measured": "RTX5090-measured"}
+    )
+    assert fc.resolve_default_hardware(fake_presets) == "a100"
+    monkeypatch.setenv("RDS_DEFAULT_HARDWARE", "h100")
+    assert fc.resolve_default_hardware(fake_presets) == "h100"
+    assert fc.resolve_default_hardware(fake_presets, "rtx5090_measured") == "rtx5090_measured"
+    parsed_args = fc._build_parser().parse_args(["--hardware", "rtx5090_measured", "--z3-contraction", "gamma=0.25"])
+    assert parsed_args.device == "rtx5090_measured"

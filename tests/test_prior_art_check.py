@@ -55,3 +55,25 @@ def test_content_on_nested_lines_counts():
                         "- **文献与最佳实践**：\n  1. Smith et al. 2025\n  2. arXiv:2501.01234\n  3. https://example.org/paper")
     assert pac.check(text) == []
     assert pac.bullets("- **a**：\n  - x\n- **b**：\n")["b"] == ""
+
+
+def test_prose_phrases_with_years_are_not_counted_as_citations():
+    prose_only = """# Card 2026
+
+## Prior art
+
+- **Query**: Since 2025 we tracked Table 2025 and Model 2026 baselines.
+- **Internal**: Card 2026 extends Card (2026) and May 2025 notes; ICML (2025) draft.
+- **Literature**: In 2024 and From 2023 results were mixed, see Update 2026.
+"""
+    assert pac.refs(prose_only) == []
+    probs = pac.check(prose_only)
+    assert any("0 reference(s) cited, need >= 3" in p for p in probs)
+
+    # Genuine single- and multi-author academic citations still count accurately
+    valid_cites = (
+        "See Hinton (2012), Bengio, 2009, (LeCun 2022), "
+        "Smith and Jones (2024), and Card et al. 2025."
+    )
+    found = pac.refs(valid_cites)
+    assert len(found) == 5, found

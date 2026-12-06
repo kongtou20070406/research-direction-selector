@@ -47,12 +47,12 @@ def test_default_single_call_ignores_boost_full_panel_hijack_and_dry_run(tmp_pat
     args = [str(paper), "--out-dir", str(tmp_path / "out"), "--dry-run"]
 
     # Even when boost sets full_review_panel=True, default remains 1 calibrated LLM call.
-    for until, extra_boost, expected_effort in [
-        ("2099-01-01", {"full_review_panel": True}, "xhigh"),
-        ("2020-01-01", {"full_review_panel": True}, "high"),
+    for tag, boost_cfg, expected_effort in [
+        ("enabled", {"enabled": True, "full_review_panel": True}, "xhigh"),
+        ("legacy_date_only", {"until": "2099-01-01", "full_review_panel": True}, "high"),
     ]:
-        prof = tmp_path / f"prof_{until}.json"
-        prof.write_text(json.dumps({"gpt_boost": {"until": until, **extra_boost}}), encoding="utf-8")
+        prof = tmp_path / f"prof_{tag}.json"
+        prof.write_text(json.dumps({"gpt_boost": boost_cfg}), encoding="utf-8")
         monkeypatch.setenv("RDS_PROFILE", str(prof))
         rp.rds_profile._load_cached.cache_clear()
         assert rp.main(args) == 0

@@ -18,5 +18,36 @@
     "SKILL.md",
     "references/writing-craft.md"
   ],
-  "then": "先读 references/writing-craft.md：动笔前锁唯一中心问题与三步因果链，按证据准确立论（不夸大也不贬低），摘要/引言只放清晰量级锚点而把四位小数与置信区间留给实验节；整批完稿跑 paper_gate.py <目录> --milestone --fix（封板加 --no-sorry），审稿默认跑 1 次 6 分制盲审 review_panel.py（最多 2 轮）。"
+  "then": "先读 references/writing-craft.md：动笔前锁唯一中心问题与三步因果链，按证据准确立论（不夸大也不贬低），摘要/引言只放清晰量级锚点而把四位小数与置信区间留给实验节；整批完稿跑 paper_gate.py <目录> --milestone --fix（封板加 --no-sorry），审稿默认跑 1 次 6 分制盲审 review_panel.py（最多 2 轮）。",
+  "subroutes": [
+    {
+      "id": "objection",
+      "label": "objection",
+      "keywords": [
+        "审稿人.{0,8}(?:说|质疑|认为|问|挑战)",
+        "如果审稿人",
+        "怎么回.{0,8}质疑",
+        "\\brebuttal\\b",
+        "reviewer.{0,14}(?:say|argue|object|question)",
+        "\\bR\\d-C\\d\\b"
+      ],
+      "ref": "references/rebuttal.md#hypothetical-or-real-objection",
+      "then": "list full table column incl. higher-scoring baselines, test the assumed yardstick, narrow/delete overclaims without letting hostile critiques gut motivation/Abstract/Conclusion, and run a blind read-only reviewer check.",
+      "cooldown_turns": 3
+    },
+    {
+      "id": "revise",
+      "label": "revise & de-scar",
+      "keywords": [
+        "改稿", "润色", "顺一下", "顺一遍", "顺平", "通读", "打磨", "定稿", "封板",
+        "去补丁", "补丁感", "过度防御", "审计腔", "心虚",
+        "挂\\s*arxiv", "投\\s*arxiv", "投稿前", "准备提交", "--no-sorry", "freeze_review",
+        "\\b(?:polish|tighten|de-?scar|over-?defen\\w*|camera[- ]ready|final\\s+pass|read[- ]through)\\b"
+      ],
+      "ref": "references/writing-craft.md#calm-revision-discipline",
+      "then": "edit claims in place or consolidate protocol specs in Setup, extremes in Appendix, and limits in Limitations instead of stapling disclaimer brackets; verify claims against data before freeze.",
+      "state_trigger": "populated_manuscript",
+      "cooldown_turns": 3
+    }
+  ]
 }

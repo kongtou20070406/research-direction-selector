@@ -34,7 +34,7 @@ import z3  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = REPO_ROOT / "skills" / "research-gate" / "scripts"
+SCRIPTS = REPO_ROOT / "extras" / "ops"
 COLAB_HUB_PY = SCRIPTS / "colab_hub.py"
 HUB_MOD = runpy.run_path(str(COLAB_HUB_PY))
 HUB = HUB_MOD["main"].__globals__

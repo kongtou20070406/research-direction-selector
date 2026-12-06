@@ -57,16 +57,20 @@ def _validate_refs(owner, field, refs, index, errors):
 
 
 _ANCHOR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+.-]*:\S+$")
-_LEAN_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|--[^\n]*|/-')
-_LEAN_COMMENT_RE = re.compile(r"/-|-/")
-_LEAN_DECL_RE = re.compile(r"\b(?:theorem|lemma)\s+[A-Za-z_][\w'.]*")
-_LEAN_AXIOM_RE = re.compile(r"\baxiom\s+([A-Za-z_][\w'.]*)")
-_LEAN_BYPASS_RE = re.compile(
-    r"\b(sorry|sorryAx|admit|native_decide)\b"
-    r"|@\[\s*(implemented_by|extern)\b[^\]]*\]"
-    r"|\b(unsafe)\s+(?:def|theorem|lemma|abbrev)\b"
-)
 EVIDENCE_GRADES = ("solve", "paper")
+
+
+@cache
+def _load_lean_scan_module():
+    scan_path = Path(__file__).resolve().parent / "formal_lib" / "lean_scan.py"
+    if not scan_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("rds_formal_lean_scan", scan_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 @cache
@@ -80,29 +84,6 @@ def _load_formal_check_module():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-def _strip_lean_comments_and_strings(raw: str) -> tuple[str, int]:
-    """Strip Lean string literals, `--` comments, and nested `/- ... -/` block comments."""
-    depth = 0
-    cursor = 0
-    parts: list[str] = []
-    while match := (_LEAN_COMMENT_RE if depth else _LEAN_TOKEN_RE).search(raw, cursor):
-        segment = raw[cursor : match.start()]
-        parts.append(re.sub(r"[^\n]", " ", segment) if depth else segment)
-        tok = match.group(0)
-        if tok == "/-":
-            depth += 1
-            parts.append("  ")
-        elif tok == "-/" and depth:
-            depth -= 1
-            parts.append("  ")
-        else:
-            parts.append(re.sub(r"[^\n]", " ", tok))
-        cursor = match.end()
-    tail = raw[cursor:]
-    parts.append(re.sub(r"[^\n]", " ", tail) if depth else tail)
-    return "".join(parts), depth
 
 
 def _is_path_like_entry(entry: str) -> bool:
@@ -178,22 +159,25 @@ def _validate_proved_lean_files(
                 for warn in res.get("warnings", []):
                     warnings.append(f"{claim_id}: {warn}")
             continue
+        scan_mod = _load_lean_scan_module()
+        if scan_mod is None:
+            errors.append(f"{claim_id}: proved claim .lean file {entry!r}: formal_lib/lean_scan.py unavailable")
+            continue
         raw = resolved.read_text(encoding="utf-8-sig", errors="replace")
-        cleaned, unclosed = _strip_lean_comments_and_strings(raw)
-        if unclosed:
+        scan = scan_mod.scan_lean_source(raw)
+        if scan["unclosed_depth"]:
             errors.append(f"{claim_id}: proved claim .lean file {entry!r} has unclosed block comment '/-'")
             continue
-        if not _LEAN_DECL_RE.search(cleaned):
+        if not scan["theorems"]:
             errors.append(f"{claim_id}: proved claim .lean file {entry!r} has no theorem or lemma declaration")
             continue
-        bypass = _LEAN_BYPASS_RE.search(cleaned)
-        if bypass:
-            tok = bypass.group(1) or bypass.group(2) or bypass.group(3) or bypass.group(0)
+        if scan["bypasses"]:
+            tok = scan["bypasses"][0]["token"]
             errors.append(f"{claim_id}: proved claim .lean file {entry!r} contains unverified construct {tok!r}")
             continue
-        ax = _LEAN_AXIOM_RE.search(cleaned)
-        if ax:
-            errors.append(f"{claim_id}: proved claim .lean file {entry!r} declares user axiom {ax.group(1)!r}")
+        if scan["axioms"]:
+            ax_name = scan["axioms"][0]["name"]
+            errors.append(f"{claim_id}: proved claim .lean file {entry!r} declares user axiom {ax_name!r}")
 
 
 def _validate_dependencies(propositions, errors):

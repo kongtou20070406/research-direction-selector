@@ -1,36 +1,68 @@
-"""Detect polishing: a run of experiments that tunes one method instead of advancing the question (0 LLM tokens).
+"""Detect polishing runs and trajectory tuning stalls (0 LLM tokens, single source of truth).
 
     python polish_check.py LEDGER.jsonl [--min-run 4] [--band 0.03] [--json]
 
-Reads an experiment ledger (one JSON object per line, oldest first) and looks at the most recent
-unbroken run of closed experiments that did not pass. It flags the run when it has at least
-``--min-run`` entries and they share a method family, and reports which signals hold:
+Reads an experiment ledger (one JSON object per line, oldest first) and examines the most recent
+unbroken run of closed experiments that did not pass. Signals evaluated on that trailing same-family run:
 
 - ``no_pass``     every entry in the run ended FAIL / PARTIAL / HOLD;
 - ``same_family`` one method name across the run (title prefix before a version tag such as " v7");
-- ``same_bench``  some capitalised name (a benchmark such as Bench-A) appears in every headline;
-- ``narrow_band`` the best score of each headline (largest match of ``--metric-regex``, default: any
-                  decimal) stays within ``--band`` (small deltas);
+- ``same_bench``  some capitalised benchmark name appears in every headline;
+- ``narrow_band`` the extracted target metric stays within ``--band`` (ignoring hyperparameters like ``lr=0.001``);
 - ``tuning_only`` every entry with a ``change_kind`` field is "tune" or "add" (no new mechanism, nothing removed).
 
-A flagged run is a prompt to stop and re-check the plan against the north star, not a verdict.
-Field names are configurable for other ledgers (``--verdict-key``, ``--title-key``, ``--metric-key``).
-Exit code 0 always; ``--fail-on-flag`` exits 1 when a run is flagged (for CI or a hook).
+A run is flagged when ``no_pass`` and ``same_family`` hold together with at least 2 corroborating
+signals among ``{same_bench, narrow_band, tuning_only}``. Also hosts numeric trajectory stall detection
+(``filter_stall_rows``, ``check_tuning_stall``) delegated to by ``data_shortcut_probe.py``.
+Exit code 0 always; ``--fail-on-flag`` exits 1 when a run is flagged.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import math
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.dont_write_bytecode = True
+
 PASS = {"PASS", "SUPPORTED"}
+NON_MAINLINE_ROLES = frozenset({"ablation", "baseline", "control", "zero_action", "sanity"})
+
 VERSION_RE = re.compile(r"^(.*?)(?:\s+v\d+\b|\s*\(|\s+—|\s+-\s)")
-NUM_RE = re.compile(r"(?<![\w.])(\d+\.\d+)")
 BENCH_RE = re.compile(r"(?<![\w-])([A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)(?![\w=])")
+NUM_RE = re.compile(r"(?<![\w.])(-?\d+\.\d+)")
+_VERSION_NUM_RE = re.compile(r"\bv\d+(?:\.\d+)+\b", re.I)
+_HYPERPARAM_KV_RE = re.compile(
+    r"\b(?:lr|learning_rate|wd|weight_decay|bs|batch_size|dropout|drop|beta[12]?|eps|epsilon|"
+    r"clip|grad_clip|temp|temperature|tau|alpha|gamma|lambda|lam|momentum|warmup|epochs?|steps?|"
+    r"seed|rank|dim|layers?|heads?|k_grad|top_k|top_p|weight|std|scale|horizon)\s*(?:[:=]\s*|\s+)"
+    r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?",
+    re.I,
+)
+_LABELED_METRIC_RE = re.compile(
+    r"\b(?:disp_r2|abs_r2|val_r2|r2|r\^2|val_loss|train_loss|loss|rmse|mse|mae|nll|bpb|ece|"
+    r"val_acc|acc|accuracy|f1|auroc|auc|ap|map|bleu|rouge[\w-]*|ppl|perplexity|psnr|ssim|iou|dice|"
+    r"pass@\d+|val_score|score|reward|return|err|error|mrr|ndcg|ep|success(?:_rate)?|sr)"
+    r"(?:\s*[:=]\s*|\s+)"
+    r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)%?",
+    re.I,
+)
+
+
+def _load_program_module() -> Any:
+    here = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+    prog_py = here / "program.py"
+    spec = importlib.util.spec_from_file_location("rds_program_mod", prog_py)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load program.py from {prog_py}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def family(title: str) -> str:
@@ -38,8 +70,55 @@ def family(title: str) -> str:
     return (m.group(1) if m else (title or "").split(" ")[0]).strip().lower()
 
 
-def check(entries: list[dict], min_run: int = 4, band: float = 0.03, verdict_key: str = "verdict",
-          title_key: str = "title", metric_key: str = "headline_metric", metric_regex: str | None = None) -> dict:
+def extract_metric(value: Any, *, metric_regex: str | None = None) -> float | None:
+    """Extract the primary numeric target metric from a headline string or scalar, ignoring hyperparameters."""
+    if metric_regex:
+        rx = re.compile(metric_regex)
+        found = rx.findall(str(value or ""))
+        if not found:
+            return None
+        vals = [float(x[0] if isinstance(x, tuple) else x) for x in found]
+        return max(vals)
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    cleaned = _VERSION_NUM_RE.sub(" ", text)
+    cleaned = _HYPERPARAM_KV_RE.sub(" ", cleaned)
+
+    labeled = _LABELED_METRIC_RE.search(cleaned)
+    if labeled:
+        try:
+            fval = float(labeled.group(1))
+            return fval if math.isfinite(fval) else None
+        except ValueError:
+            pass
+
+    # Drop residual unknown key=value assignments so non-metric knobs aren't mistaken for scores.
+    no_kv = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?", " ", cleaned)
+    m = NUM_RE.search(no_kv)
+    if m:
+        try:
+            fval = float(m.group(1))
+            return fval if math.isfinite(fval) else None
+        except ValueError:
+            return None
+    return None
+
+
+def check(
+    entries: list[dict],
+    min_run: int = 4,
+    band: float = 0.03,
+    verdict_key: str = "verdict",
+    title_key: str = "title",
+    metric_key: str = "headline_metric",
+    metric_regex: str | None = None,
+) -> dict:
     run: list[dict] = []
     for e in reversed(entries):
         if str(e.get(verdict_key, "")).upper() in PASS:
@@ -47,33 +126,173 @@ def check(entries: list[dict], min_run: int = 4, band: float = 0.03, verdict_key
         run.append(e)
     run.reverse()
     fams = [family(str(e.get(title_key, ""))) for e in run]
-    # keep the trailing part of the run that shares the latest family
     if fams:
         last = fams[-1]
         k = len(fams)
         while k > 0 and fams[k - 1] == last:
             k -= 1
         run, fams = run[k:], fams[k:]
-    out = {"flagged": False, "run": [str(e.get("card", e.get("id", "?"))) for e in run], "signals": {}}
+    out: dict[str, Any] = {
+        "flagged": False,
+        "run": [str(e.get("card", e.get("id", "?"))) for e in run],
+        "signals": {},
+    }
     if len(run) < min_run:
         return out
+
     heads = [str(e.get(metric_key, "")) for e in run]
-    rx = re.compile(metric_regex) if metric_regex else NUM_RE
-    nums = [max(float(x) for x in found) for h in heads if (found := rx.findall(h))]
+    nums = [
+        val for e in run
+        if (val := extract_metric(e.get(metric_key, ""), metric_regex=metric_regex)) is not None
+    ]
     common = set.intersection(*[set(BENCH_RE.findall(h)) for h in heads]) if heads else set()
     kinds = [str(e["change_kind"]).lower() for e in run if e.get("change_kind")]
-    out["signals"] = {
+    same_family = bool(fams and fams[-1] and len(set(fams)) == 1)
+    signals = {
         "no_pass": True,
-        "same_family": len(set(fams)) == 1,
+        "same_family": same_family,
         "same_bench": bool(common),
-        "narrow_band": len(nums) >= min_run and max(nums) - min(nums) <= band,
+        "narrow_band": len(nums) >= min_run and (max(nums) - min(nums)) <= band,
         "tuning_only": bool(kinds) and all(k in ("tune", "add") for k in kinds),
     }
+    corroborating = int(signals["same_bench"]) + int(signals["narrow_band"]) + int(signals["tuning_only"])
+    out["signals"] = signals
     out["family"] = fams[-1]
     out["benchmarks"] = sorted(common)
-    out["flagged"] = out["signals"]["same_family"]
+    out["flagged"] = bool(signals["no_pass"] and same_family and corroborating >= 2)
     if nums:
         out["metric_range"] = [min(nums), max(nums)]
+    return out
+
+
+def filter_stall_rows(
+    rows: list[dict],
+    *,
+    metric_key: str = "val_score",
+    route: str | None = None,
+    prop_id: str | None = None,
+    include_ablations: bool = False,
+) -> tuple[list[float], int]:
+    """Extract mainline trajectory scores while excluding deliberate ablations/controls and unrelated routes."""
+    has_prop_tags = any(
+        any(k in r for k in ("proposition", "prop_id", "propositions"))
+        for r in rows
+    )
+    scores: list[float] = []
+    skipped = 0
+    for row in rows:
+        if metric_key not in row or row[metric_key] is None:
+            continue
+        if not include_ablations:
+            role_tag = str(row.get("kind") or row.get("role") or row.get("arm_type") or "").strip().lower()
+            if row.get("ablation") is True or role_tag in NON_MAINLINE_ROLES:
+                skipped += 1
+                continue
+        if route is not None and row.get("route") != route:
+            skipped += 1
+            continue
+        if prop_id is not None and has_prop_tags:
+            row_props = set()
+            if isinstance(row.get("propositions"), list):
+                row_props.update(str(x) for x in row["propositions"])
+            for k in ("proposition", "prop_id"):
+                if row.get(k):
+                    row_props.add(str(row[k]))
+            if row_props and prop_id not in row_props:
+                skipped += 1
+                continue
+        scores.append(float(row[metric_key]))
+    return scores, skipped
+
+
+def check_tuning_stall(
+    scores: list[float],
+    *,
+    min_delta: float = 0.005,
+    window: int = 2,
+    higher_is_better: bool = True,
+    mode: str | None = None,
+    stage: str | None = None,
+    program_path: str | Path | None = None,
+    prop_id: str | None = None,
+    decompose_out_dir: str | Path | None = None,
+) -> dict:
+    """Detect >=window consecutive low-gain mainline attempts and emit a solve-mode decomposition prescription."""
+    mode_norm = (mode or "").strip().lower()
+    stage_norm = (stage or "").strip().lower()
+    epistemic_mode = "paper" if (mode_norm == "paper" or stage_norm in {"stage2", "paper"}) else "solve"
+    win = max(1, int(window))
+    if any(not math.isfinite(float(s)) for s in scores):
+        return {
+            "ok": False,
+            "mode": "tuning_stall",
+            "epistemic_mode": epistemic_mode,
+            "runs": len(scores),
+            "error": "non-finite (NaN/Inf) metric in stall history",
+            "action": "fix NaN/Inf metric values before evaluating stall history",
+        }
+    if len(scores) < win + 1:
+        res: dict[str, Any] = {
+            "ok": True,
+            "mode": "tuning_stall",
+            "epistemic_mode": epistemic_mode,
+            "runs": len(scores),
+            "stalled_steps": 0,
+            "action": "OK",
+        }
+        if not scores:
+            res["warning"] = "no matching mainline metric entries found"
+        return res
+
+    start = len(scores) - win
+    deltas: list[float] = []
+    for idx in range(start, len(scores)):
+        prior = scores[:idx]
+        best_prior = max(prior) if higher_is_better else min(prior)
+        gain = (scores[idx] - best_prior) if higher_is_better else (best_prior - scores[idx])
+        deltas.append(gain)
+    stalled = all(d < min_delta for d in deltas)
+    prog_arg = Path(program_path).as_posix() if program_path is not None else "<program.json>"
+    prop_arg = prop_id or "<prop_id>"
+    solve_action = (
+        f"stop blind parameter tweaking; decompose bottleneck via "
+        f"`python skills/research-gate/scripts/program.py decompose {prog_arg} --id {prop_arg}` "
+        f"and fan out the 3 read-only `independent-reviewer` tasks (Z3/Python premise counterexample, "
+        f"weakened sub-proposition split, Proofline/CPU bottleneck probe)"
+    )
+    paper_action = (
+        "freeze current recipe; report honest paired 95% CI (including null/inconclusive boundaries if CI crosses zero) "
+        "and worst-sample error slice rather than micro-tuning hyperparameters"
+    )
+    out: dict[str, Any] = {
+        "ok": not stalled,
+        "mode": "tuning_stall",
+        "epistemic_mode": epistemic_mode,
+        "runs": len(scores),
+        "recent_deltas": [round(float(d), 4) for d in deltas],
+        "min_delta": min_delta,
+        "action": "OK" if not stalled else (paper_action if epistemic_mode == "paper" else solve_action),
+    }
+    if stalled:
+        out["solve_action"] = solve_action
+        out["paper_action"] = paper_action
+        if program_path is not None:
+            prog_mod = _load_program_module()
+            prog_data = prog_mod.load(program_path)
+            target_prop = prop_id
+            if not target_prop:
+                active = list((prog_data.get("focus") or {}).get("active") or [])
+                if len(active) == 1:
+                    target_prop = active[0]
+            if target_prop:
+                out["decomposition"] = prog_mod.decompose(
+                    prog_data,
+                    target_prop,
+                    out_dir=decompose_out_dir,
+                    repo_root=Path(program_path).resolve().parent,
+                )
+            else:
+                out["decomposition_hint"] = "pass --prop-id <id> (or set a single focus.active node in program.json) to emit attack pack"
     return out
 
 

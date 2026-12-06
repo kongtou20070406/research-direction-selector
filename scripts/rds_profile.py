@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime
 import hashlib
 import json
 import os
@@ -85,26 +84,24 @@ def load_profile() -> dict[str, Any]:
     return {**base, **_load_profile_file(local_path)}
 
 
-def active_gpt_boost(today: datetime.date | None = None) -> dict[str, Any]:
+def active_gpt_boost(today: object = None) -> dict[str, Any]:
+    """Return explicit opt-in gpt_boost overrides only when profile sets gpt_boost.enabled = true."""
+    del today
     boost = load_profile().get("gpt_boost")
-    if not isinstance(boost, dict):
-        return {}
-    until_raw = str(boost.get("until") or "").strip()[:10]
-    try:
-        until_date = datetime.date.fromisoformat(until_raw)
-    except ValueError:
-        return {}
-    if (today or datetime.date.today()) >= until_date:
+    if not isinstance(boost, dict) or boost.get("enabled") is not True:
         return {}
 
     def positive_int(key: str, default: int) -> int:
+        val = boost.get(key, default)
+        if isinstance(val, bool) or val is None:
+            return default
         try:
-            return max(1, int(boost.get(key, default)))
+            return max(1, int(val))
         except (TypeError, ValueError, OverflowError):
             return default
 
     return {
-        "until": until_raw,
+        "enabled": True,
         "effort": str(boost.get("effort") or "xhigh").strip() or "xhigh",
         "max_parallel": positive_int("max_parallel", 6),
         "max_rounds": positive_int("max_rounds", 2),

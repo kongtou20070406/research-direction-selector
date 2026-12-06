@@ -1,3 +1,4 @@
+import importlib.util
 import json
 from contextlib import closing
 import os
@@ -12,9 +13,34 @@ from types import SimpleNamespace
 import pytest
 
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO_ROOT / "extras/ops"
+SHIM_SCRIPTS = REPO_ROOT / "skills/research-gate/scripts"
 hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))["main"].__globals__
 center = runpy.run_path(str(SCRIPTS / "command_center.py"))
+
+
+def _run_colab(bash, repo, shim, script, *flags):
+    def shell_path(path):
+        if len(bash) == 1:
+            return path.as_posix()
+        return subprocess.check_output(
+            [bash[0], "--exec", "wslpath", "-a", path.as_posix()], text=True, timeout=10
+        ).strip()
+
+    python = Path(sys.executable).as_posix() if len(bash) == 1 else "python3"
+    setup = (
+        'export PATH="/usr/bin:/bin:$PATH" COLAB_POOL="$1" MOCK_POOL="$2" PYTHON_BIN="$3" '
+        'MSYS2_ARG_CONV_EXCL="/content/"; '
+        'shift 3; exec bash "$@"'
+    )
+    return subprocess.run(
+        [*bash, "-c", setup, "bash", shell_path(shim), shell_path(shim.with_name("pool.py")), python,
+         shell_path(SCRIPTS / "colab_runner.sh"), "--repo-root", shell_path(repo), "--script", script,
+         "--pack", script, "--out-dir", shell_path(repo / "out"), "--use-pool",
+         "--no-notify", "--poll-sec", "1", "--timeout", "15", *flags],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
+    )
 
 
 def pool_state(primary_vms=3):
@@ -273,7 +299,7 @@ def test_proofline_and_nvidia_smi_copacking_on_active_a100(tmp_path, monkeypatch
 
 
 def test_colab_runner_keep_session_and_remote_dir_isolation(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -428,7 +454,7 @@ def test_reconcile_auto_reattaches_live_remote_session_and_attach_cli(tmp_path, 
 
 
 def test_colab_runner_signal_detach_preserves_vm_and_reattach_fetches_output(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -663,7 +689,7 @@ def test_job_dependency_chain_cu_estimate_and_install_daemon_dry_run(tmp_path, m
 
 
 def test_colab_runner_g4_extra_pack_and_setup_cmd(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab
+    from test_workflow_defect_guards import _bash_command, _mock_pool
 
     bash = _bash_command()
     if not bash:
@@ -1038,7 +1064,7 @@ def test_then_eval_ephemeral_l4_lease_release_and_idle_gpu_probe(tmp_path, monke
 
 
 def test_colab_runner_handoff_and_poll_loss_detach_preserves_remote_worker(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -1347,7 +1373,7 @@ def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp
 
 
 def test_v752_colab_runner_preserves_remote_when_download_and_salvage_fail(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
 
     raw = (SCRIPTS / "colab_runner.sh").read_bytes()
     assert b"\r\n" not in raw
@@ -1637,8 +1663,72 @@ def test_ansi_rich_error_matchers_and_null_pid_orphan_dead_session_reaping(tmp_p
     assert {u["session"] for u in tick_state["unmanaged_vms"]} == {"c080_iso_vm1_1206", "motip_vm1_1206"}
 
 
+def test_compatibility_shims_forward_cli_and_imports(tmp_path, monkeypatch):
+    """Regression: skills/research-gate/scripts/{colab_hub,command_center}.py shims delegate cleanly to extras/ops/."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+
+    # 1. CLI execution via shim: colab_hub.py estimate
+    proc_hub = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SHIM_SCRIPTS / "colab_hub.py"),
+         "--hub-dir", str(tmp_path / "hub"), "estimate", "--gpu", "A100", "--hours", "2", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env, check=False,
+    )
+    assert proc_hub.returncode == 0, proc_hub.stderr
+    est = json.loads(proc_hub.stdout)
+    assert est["gpu"] == "A100" and est["total_cu"] == 17.0
+
+    # 2. CLI execution via shim: command_center.py dashboard render
+    vault = tmp_path / "vault"
+    out_md = tmp_path / "dash.md"
+    proc_cc = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SHIM_SCRIPTS / "command_center.py"),
+         "--vault", str(vault), "--out", str(out_md), "--today", "2026-12-06"],
+        capture_output=True, text=True, encoding="utf-8", env=env, check=False,
+    )
+    assert proc_cc.returncode == 0, proc_cc.stderr
+    assert "更新 2026-12-06" in out_md.read_text(encoding="utf-8")
+
+    # 3. Python import & runpy forwarding resolve real implementation symbols and __file__ in extras/ops/
+    hub_ns = runpy.run_path(str(SHIM_SCRIPTS / "colab_hub.py"))
+    assert Path(hub_ns["__file__"]).resolve() == (SCRIPTS / "colab_hub.py").resolve()
+    assert callable(hub_ns["rank_accounts"]) and callable(hub_ns["main"])
+
+    cc_spec = importlib.util.spec_from_file_location("shim_command_center_test", SHIM_SCRIPTS / "command_center.py")
+    cc_mod = importlib.util.module_from_spec(cc_spec)
+    cc_spec.loader.exec_module(cc_mod)
+    assert Path(cc_mod.__file__).resolve() == (SCRIPTS / "command_center.py").resolve()
+    assert cc_mod.PAGE == "00-今日科研指挥台.md" and callable(cc_mod.write_dashboard)
+
+    # 4. Standalone shim copy resolves extras/ops/ through RDS_ROOT env fallback
+    standalone_shim = tmp_path / "copied" / "colab_hub.py"
+    standalone_shim.parent.mkdir(parents=True)
+    standalone_shim.write_bytes((SHIM_SCRIPTS / "colab_hub.py").read_bytes())
+    env_rds = dict(env, RDS_ROOT=str(REPO_ROOT))
+    proc_env = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(standalone_shim),
+         "--hub-dir", str(tmp_path / "hub2"), "estimate", "--gpu", "L4", "--hours", "1", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env_rds, check=False,
+    )
+    assert proc_env.returncode == 0, proc_env.stderr
+    assert json.loads(proc_env.stdout)["gpu"] == "L4"
 
 
+def test_local_gpu_preset_is_configurable_without_hardcoded_personal_gpu(monkeypatch):
+    planning_src = (SCRIPTS / "colab_hub_planning.py").read_text(encoding="utf-8")
+    assert "rtx5090" not in planning_src.lower()
 
+    fake_pl = SimpleNamespace(GPU_PRESETS={"a100": "A100_PRESET", "l4": "L4_PRESET", "custom_gpu": "CUSTOM_PRESET"})
+    fn = hub["_proofline_gpu_for_tier"]
 
+    monkeypatch.delenv("RDS_LOCAL_GPU_PRESET", raising=False)
+    monkeypatch.delenv("PROOFLINE_LOCAL_GPU_PRESET", raising=False)
+    monkeypatch.setattr(hub["rds_profile"], "profile_str", lambda key, default="": default)
+    assert fn(fake_pl, "LOCAL") == "A100_PRESET"
+
+    monkeypatch.setattr(hub["rds_profile"], "profile_str", lambda key, default="": "custom_gpu" if key == "local_gpu_preset" else default)
+    assert fn(fake_pl, "LOCAL") == "CUSTOM_PRESET"
+
+    monkeypatch.setenv("RDS_LOCAL_GPU_PRESET", "l4")
+    assert fn(fake_pl, "LOCAL") == "L4_PRESET"
+    assert fn(fake_pl, "LOCAL", local_preset="custom_gpu") == "CUSTOM_PRESET"
 

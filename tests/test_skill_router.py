@@ -699,15 +699,16 @@ def test_research_gate_proofline_v18_six_step_contract_and_claim_boundaries():
     pyramid_md = rg_dir / "references" / "formal-verification-pyramid.md"
 
     skill_lines = skill_md.read_text(encoding="utf-8").splitlines()
-    assert len(skill_lines) <= 80, f"research-gate/SKILL.md exceeded 80-line cap: {len(skill_lines)}"
+    assert len(skill_lines) <= 60, f"research-gate/SKILL.md exceeded 60-line Charter cap: {len(skill_lines)}"
 
-    for doc_path in (skill_md, playbook_md, pyramid_md):
-        txt = doc_path.read_text(encoding="utf-8")
-        assert "--emit-tensorlean" in txt, doc_path.name
-        assert "verify-ptx" in txt, doc_path.name
-        assert "arXiv:2612.05654" in txt, doc_path.name
-        assert "物理极限/不可突破" in txt, doc_path.name
-        assert "已完成完整 PTX 形式化证明" in txt, doc_path.name
+    skill_txt = skill_md.read_text(encoding="utf-8")
+    playbook_txt = playbook_md.read_text(encoding="utf-8")
+    pyramid_txt = pyramid_md.read_text(encoding="utf-8")
+    assert "--emit-tensorlean" in skill_txt and "verify-ptx" in skill_txt
+    assert "formal-verification-pyramid.md" in skill_txt
+    assert "formal-verification-pyramid.md" in playbook_txt and "verify-ptx" in playbook_txt
+    for marker in ("--emit-tensorlean", "verify-ptx", "arXiv:2612.05654", "物理极限/不可突破", "已完成完整 PTX 形式化证明"):
+        assert marker in pyramid_txt, marker
 
 
 def test_midrun_ignores_standing_swarm_daemons_and_closed_swarms_but_keeps_true_active_tasks(tmp_path, monkeypatch):
@@ -842,6 +843,94 @@ def test_midrun_ignores_standing_swarm_daemons_and_closed_swarms_but_keeps_true_
         {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>next idle turn</USER_REQUEST>"},
     ])
     assert sr.detect_midrun_user_turn(tfile, "next idle turn") is False
+
+
+def test_declarative_subroutes_unified_in_stateless_and_session_modes(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_subroutes.json"))
+
+    # Hardcoded Python subroute regexes are retired from skill_router.py
+    for retired in ("_OBJECTION_RE", "_REVISE_DESCAR_RE", "_HANDOFF_WHITEBOX_RE", "_revise_subroute_line"):
+        assert not hasattr(sr, retired), f"{retired} should live declaratively in triggers.json"
+
+    # Triggers declare the shared subroutes schema
+    pw_subs = {s["id"]: s for s in TRIG["paper-write"].get("subroutes", [])}
+    rg_subs = {s["id"]: s for s in TRIG["research-gate"].get("subroutes", [])}
+    assert {"objection", "revise"} <= set(pw_subs)
+    assert pw_subs["revise"].get("state_trigger") == "populated_manuscript"
+    assert "handoff" in rg_subs
+
+    # Stateless _turn_context() and claude_hook() (no session_id) evaluate ALL 3 declarative subroutes
+    stateless_obj = sr._turn_context("审稿人质疑我们不是真正的全局感受野怎么办", "")
+    assert "rebuttal.md#hypothetical-or-real-objection" in stateless_obj
+    stateless_ho = sr._turn_context("给我一个handoff提示词并完整展示架构", "")
+    assert "handoff-archive.md#session-handoff-and-white-box-walkthrough" in stateless_ho
+    claude_ho = sr.claude_hook({"prompt": "请输出交接提示词"})
+    assert "handoff-archive.md#session-handoff-and-white-box-walkthrough" in claude_ho["hookSpecificOutput"]["additionalContext"]
+
+    # Populated manuscript state_trigger works in stateless mode too
+    pop_ws = tmp_path / "pop_stateless"
+    sec_en = pop_ws / "latex" / "sections_en"
+    sec_en.mkdir(parents=True)
+    for idx in range(4):
+        (sec_en / f"0{idx}_sec.tex").write_text("Concrete measured evidence. " * 40, encoding="utf-8")
+    stateless_state = sr._turn_context("把新实验补进论文正文", str(pop_ws))
+    assert "populated draft 1->N" in stateless_state and "writing-craft.md#calm-revision-discipline" in stateless_state
+
+    # Session mode enforces per-subroute cooldown_turns independently of parent skill cooldown
+    s1 = sr._turn_context_for_session("审稿人质疑基线不够强", "", None, "sess-sub-cd", now=100.0)
+    assert "rebuttal.md#hypothetical-or-real-objection" in s1
+    s2 = sr._turn_context_for_session("审稿人质疑消融不充分", "", None, "sess-sub-cd", now=110.0)
+    assert "rebuttal.md#hypothetical-or-real-objection" not in s2
+    sr._turn_context_for_session("ok", "", None, "sess-sub-cd", now=120.0)
+    s4 = sr._turn_context_for_session("reviewer argue about baseline", "", None, "sess-sub-cd", now=130.0)
+    assert "rebuttal.md#hypothetical-or-real-objection" in s4
+
+    # Generic evaluation works for brand-new declarative subroutes without touching Python
+    custom_root = tmp_path / "custom_skills"
+    (custom_root / "demo-skill" / "references").mkdir(parents=True)
+    (custom_root / "demo-skill" / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+    (custom_root / "demo-skill" / "references" / "guide.md").write_text("## Deep Check\n", encoding="utf-8")
+    (custom_root / "demo-skill" / "triggers.json").write_text(
+        json.dumps({
+            "keywords": ["demo-run"],
+            "must_read": ["SKILL.md"],
+            "subroutes": [{
+                "id": "deep",
+                "label": "deep check",
+                "keywords": ["deep-audit"],
+                "ref": "references/guide.md#deep-check",
+                "then": "run deep check first.",
+                "cooldown_turns": 2,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SKILL_ROUTER_ROOTS", str(custom_root))
+    assert "guide.md#deep-check" in sr._turn_context("please deep-audit this", "")
+    assert "guide.md#deep-check" in sr._turn_context_for_session("please deep-audit this", "", None, "sess-custom", now=200.0)
+
+
+def test_per_turn_concurrent_skill_cap_and_explicit_name_override():
+    assert sr.MAX_MATCHES_PER_TURN == 2
+
+    # Prompt matching all 4 repo skills purely via keywords -> strictly capped at 2
+    kitchen_sink = "帮我改一下论文摘要和引言，顺便画一张架构图示意图，修一下双栏公式溢出和三线表排版，再设计一张消融实验卡开训"
+    capped = sr.route(kitchen_sink, TRIG)
+    assert len(capped) == 2
+
+    # Explicitly naming 1 skill prioritizes it first while still keeping total <= 2
+    one_explicit = sr.route("用 latex-typeset 处理，顺便改论文摘要、画一张架构图、跑消融实验", TRIG)
+    assert len(one_explicit) == 2
+    assert one_explicit[0]["skill"] == "latex-typeset"
+
+    # Explicitly naming 3 exact skills overrides the 2-skill cap and drops accidental 4th keyword hits
+    three_explicit = sr.route("请同时按 paper-write、latex-typeset 和 paper-figure-craft 检查，另外提一下消融实验", TRIG)
+    assert [m["skill"] for m in three_explicit] == ["latex-typeset", "paper-figure-craft", "paper-write"] or set(
+        m["skill"] for m in three_explicit
+    ) == {"paper-write", "latex-typeset", "paper-figure-craft"}
+    assert len(three_explicit) == 3
+    assert "research-gate" not in [m["skill"] for m in three_explicit]
+
 
 
 

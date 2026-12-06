@@ -2,12 +2,14 @@
 
 Each skill may keep a ``triggers.json`` beside its SKILL.md:
 
-    {"keywords": [regex, ...], "paths": [regex on paths mentioned in the prompt or the cwd],
-     "exclude": [regex], "must_read": ["SKILL.md", "references/x.md"], "then": "one extra instruction"}
+    {"keywords": [regex, ...], "paths": [regex on paths mentioned in the prompt],
+     "exclude": [regex], "must_read": ["SKILL.md", "references/x.md"], "then": "one extra instruction",
+     "subroutes": [{"id": "...", "label": "...", "keywords": [...], "ref": "references/x.md#anchor",
+                    "then": "...", "state_trigger": "populated_manuscript", "cooldown_turns": 3}]}
 
-``route(prompt, cwd)`` returns the matching skills. The hook adapters turn that into an instruction the
-model sees before it starts: which skill applies, which files to read in full first (exempt from any
-"read at most N uncertain files" budget), and the skill's ``then`` line.
+``route(prompt, triggers, cwd)`` returns matching skills (capped at MAX_MATCHES_PER_TURN unless
+the user explicitly names more skills by exact skill name). The hook adapters turn that into an
+instruction the model sees before it starts.
 
     python skill_router.py claude   # Claude Code UserPromptSubmit hook (stdin JSON -> additionalContext)
     python skill_router.py agy      # Antigravity PreInvocation hook (first model call of a turn only)
@@ -30,11 +32,13 @@ from pathlib import Path
 
 if __package__:
     from . import rds_profile
+    from . import skill_router_transcript as _srt
 else:
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
     if _SCRIPT_DIR not in sys.path:
         sys.path.insert(0, _SCRIPT_DIR)
     import rds_profile
+    import skill_router_transcript as _srt
 
 sys.dont_write_bytecode = True
 
@@ -45,14 +49,16 @@ WORKFLOW_HOT_MAX_ITEMS = 5
 AGY_ROOT = Path.home() / ".gemini" / "config" / "skills"
 SHARED_AGENTS_ROOT = Path.home() / ".agents" / "skills"
 BRIEF_COOLDOWN_TURNS = 25
-BRIEF_COOLDOWN_SECS = 21600.0
-STATE_TTL_SECS = 86400.0
-MAX_STATE_SESSIONS = 24
+BRIEF_COOLDOWN_SECS = _srt.BRIEF_COOLDOWN_SECS
+STATE_TTL_SECS = _srt.STATE_TTL_SECS
+MAX_STATE_SESSIONS = _srt.MAX_STATE_SESSIONS
 WAKEUP_DEDUP_SECS = 600.0
 SKILL_COOLDOWN_TURNS = 12
+DEFAULT_SUBROUTE_COOLDOWN_TURNS = 3
+MAX_MATCHES_PER_TURN = 2
 SHORT_ACK_MAX_CHARS = 8
 COMPACT_RENOTIFY_DELTA_TOKENS = 80000
-PARALLEL_TAB_WINDOW_SECS = 900.0
+PARALLEL_TAB_WINDOW_SECS = _srt.PARALLEL_TAB_WINDOW_SECS
 PLAIN_STYLE_NOTE = (
     "Style: state tensor ops, files, and metrics (with direction) directly and gloss jargon; "
     "skip coined names, formula titles, flattery, and hype."
@@ -63,31 +69,8 @@ DEFAULT_MIDRUN_USER_NOTICE = (
     "forward them with at most one quick send_message/post_message and end the turn immediately—do not call "
     "swarm_wait, run long blocking commands, or kill active swarm workers until the overall job is finished."
 )
-_KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
-_OBJECTION_RE = re.compile(
-    r"审稿人.{0,8}(?:说|质疑|认为|问|挑战)|如果审稿人|怎么回.{0,8}质疑|\brebuttal\b|"
-    r"reviewer.{0,14}(?:say|argue|object|question)|\bR\d-C\d\b",
-    re.I,
-)
-_REVISE_DESCAR_RE = re.compile(
-    r"改稿|润色|顺一下|顺一遍|顺平|通读|打磨|定稿|封板|去补丁|补丁感|过度防御|审计腔|心虚|"
-    r"挂\s*arxiv|投\s*arxiv|投稿前|准备提交|--no-sorry|freeze_review|"
-    r"\b(?:polish|tighten|de-?scar|over-?defen\w*|camera[- ]ready|final\s+pass|read[- ]through)\b",
-    re.I,
-)
-_HANDOFF_WHITEBOX_RE = re.compile(
-    r"\bhandoff\b|交接提示词|接力提示词|对我不透明|黑箱|"
-    r"(?:模型架构|模型结构).{0,24}(?:训练架构|训练流程|推理架构|推理流程)|"
-    r"完整.{0,10}展示.{0,16}(?:方法|架构|流程)",
-    re.I,
-)
 
-
-if __package__:
-    from . import skill_router_transcript as _srt
-else:
-    import skill_router_transcript as _srt
-
+# Re-export transcript helpers so existing callers/tests importing from skill_router stay intact.
 BASE_OVERHEAD_TOKENS = _srt.BASE_OVERHEAD_TOKENS
 BYTES_PER_TOKEN = _srt.BYTES_PER_TOKEN
 DEFAULT_COMPACT_WARN_TOKENS = _srt.DEFAULT_COMPACT_WARN_TOKENS
@@ -101,347 +84,21 @@ _read_active_transcript_slice = _srt._read_active_transcript_slice
 _estimate_tokens_from_slice = _srt._estimate_tokens_from_slice
 estimate_active_context = _srt.estimate_active_context
 should_auto_compact = _srt.should_auto_compact
+_is_standing_swarm_daemon = _srt._is_standing_swarm_daemon
+_detect_midrun_from_slice = _srt._detect_midrun_from_slice
+detect_midrun_user_turn = _srt.detect_midrun_user_turn
 
-_STANDING_SWARM_NAME_RE = re.compile(
-    r"^(?:(?:swarm[_-])?(?:monitor|narrator)|stall[_-]?monitor)(?:-\d+)?$", re.I
-)
-_STANDING_SWARM_ROLE_RE = re.compile(
-    r"(?:^|[\s(])(?:(?:swarm[_-])?(?:monitor|narrator)|stall[\s_-]+monitor)(?:-\d+)?(?:$|[\s)])", re.I
-)
-_SWARM_WORKER_ROLE_RE = re.compile(r"swarm\s+worker\s*\(\s*([a-z0-9_-]+)\s*\)", re.I)
-_STANDING_SWARM_PROMPT_RE = re.compile(
-    r"\b(?:stall\s+monitor|swarm_monitor|swarm_narrator)\b|"
-    r"You\s+are\s+(?:this\s+swarm's\s+)?(?:stall\s+)?(?:monitor|narrator)(?:-\d+)?\b",
-    re.I,
-)
-_QUOTED_SPAN_RE = re.compile(r"`[^`\r\n]*`|\"[^\"\r\n]*\"")
-_COORD_DONE_POST_RE = re.compile(r"^\s*(?:@[A-Za-z0-9_-]+\s+)*\[done\](?:\s|:|$)", re.I)
-_SUBAGENT_ID_RE = re.compile(r'"conversation(?:Id|_id)"\s*:\s*"([^"\s]+)"')
-_MSG_SENDER_RE = re.compile(r"\bsender=([^\s]+)")
-_SWARM_KILLED_INLINE_RE = re.compile(
-    r'"name"\s*:\s*"([a-z0-9_-]+)"[^{}]{0,200}?"killed"\s*:\s*true|'
-    r'"killed"\s*:\s*true[^{}]{0,200}?"name"\s*:\s*"([a-z0-9_-]+)"',
-    re.I,
-)
-_BG_TASK_START_STR_RE = re.compile(r'Tool is running as a background task with task id:\s*([^\s"]+)')
-_BG_TASK_DONE_STR_RE = re.compile(
-    r'(?:Task id "?([^"\s]+)"? finished|Killed task\s+([^\s"]+)|Task "?([^"\s]+)"? cancelled)'
-)
-_NON_BLOCKING_TOOLS = frozenset({"update_steps", "update_focus"})
-_MIDRUN_LINE_HINTS = (
-    b'"PLANNER_RESPONSE"',
-    b'"USER_INPUT"',
-    b'"SYSTEM_MESSAGE"',
-    b'"TOOL_CALL"',
-    b"status",
-    b"members",
-    b"messages",
-    b"subagent",
-    b"background task",
-    b"finished",
-    b"Killed task",
-    b"cancelled",
-    b"killed",
-)
-
-
-def _unwrap_tool_arg(val: object) -> object:
-    if isinstance(val, str):
-        s = val.strip()
-        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
-            try:
-                return json.loads(s) if s[0] == '"' else s[1:-1]
-            except ValueError:
-                return s[1:-1]
-        if s.startswith(("{", "[")):
-            try:
-                return json.loads(s)
-            except ValueError:
-                return s
-    return val
-
-
-def _is_standing_swarm_daemon(name: str = "", role: str = "", prompt_text: str = "") -> bool:
-    clean_name = (name or "").strip()
-    if clean_name:
-        return bool(_STANDING_SWARM_NAME_RE.match(clean_name))
-    clean_role = (role or "").strip()
-    if clean_role:
-        if _STANDING_SWARM_NAME_RE.match(clean_role) or _STANDING_SWARM_ROLE_RE.search(clean_role):
-            return True
-        worker_m = _SWARM_WORKER_ROLE_RE.search(clean_role)
-        if worker_m:
-            return bool(_STANDING_SWARM_NAME_RE.match(worker_m.group(1)))
-    lead = _QUOTED_SPAN_RE.sub(" ", (prompt_text or "").lstrip()[:320])
-    return bool(lead and _STANDING_SWARM_PROMPT_RE.search(lead))
-
-
-def _extract_trailing_json_obj(text: str) -> dict | None:
-    if "{" not in text or len(text) > 131072:
-        return None
-    for ln in reversed(text.splitlines()):
-        s = ln.strip()
-        if s.startswith("{") and s.endswith("}"):
-            try:
-                obj = json.loads(s)
-                if isinstance(obj, dict):
-                    return obj
-            except ValueError:
-                continue
-    return None
-
-
-def _detect_midrun_from_slice(active_slice: bytes, prompt: str = "", *, is_new_prompt: bool = False) -> bool:
-    """Return True when an explicit user message arrived while non-daemon swarm/subagent/bg work was in flight."""
-    if not active_slice:
-        return False
-    if _srt._DEFAULT_WAKEUP_RE.search(prompt or "") or AUTOMATED.search(prompt or ""):
-        return False
-    lines = active_slice.splitlines()
-    curr_user_idx: int | None = None
-    trailing_system_wakeup = False
-    for idx in range(len(lines) - 1, -1, -1):
-        raw_line = lines[idx]
-        if (
-            b'"USER_INPUT"' not in raw_line
-            and b'"PLANNER_RESPONSE"' not in raw_line
-            and b'"SYSTEM_MESSAGE"' not in raw_line
-        ):
-            continue
-        try:
-            rec = json.loads(raw_line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        rtype = rec.get("type")
-        if rtype == "USER_INPUT":
-            if rec.get("source") == "USER_EXPLICIT":
-                ucontent = str(rec.get("content") or "")
-                if _srt._DEFAULT_WAKEUP_RE.search(ucontent) or AUTOMATED.search(ucontent):
-                    return False
-                curr_user_idx = idx
-            break
-        if rtype == "SYSTEM_MESSAGE":
-            trailing_system_wakeup = True
-            break
-        if rtype == "PLANNER_RESPONSE" and not rec.get("subagent_id") and not rec.get("parent_conversation_id"):
-            break
-
-    if curr_user_idx is not None:
-        before_end = curr_user_idx
-    elif is_new_prompt and not trailing_system_wakeup:
-        before_end = len(lines)
-    else:
-        return False
-
-    prior_lines = lines[:before_end]
-    if not prior_lines:
-        return False
-
-    live_workers: set[str] = set()
-    open_subagents: list[str] = []
-    subagent_started_idx: dict[str, int] = {}
-    pending_subagent_daemons: list[bool] = []
-    task_started_idx: dict[str, int] = {}
-    finished_tasks: set[str] = set()
-    prev_user_idx = 0
-    last_planner_idx = -1
-    last_planner_tools: list[dict] = []
-
-    def _handle_tool_call(tc: dict, line_idx: int) -> None:
-        tname = str(tc.get("name") or "")
-        raw_args = _unwrap_tool_arg(tc.get("args") if "args" in tc else tc.get("arguments"))
-        args = raw_args if isinstance(raw_args, dict) else {}
-        if tname == "swarm":
-            action = str(_unwrap_tool_arg(args.get("action") or "")).strip().lower()
-            wname = str(_unwrap_tool_arg(args.get("name") or "")).strip()
-            if action == "kill" and wname:
-                live_workers.discard(wname)
-        elif tname == "post_message":
-            msg_txt = str(_unwrap_tool_arg(args.get("text") or ""))
-            if _COORD_DONE_POST_RE.search(msg_txt):
-                live_workers.clear()
-        elif tname == "invoke_subagent":
-            s_name = str(_unwrap_tool_arg(args.get("Name") or args.get("name") or tc.get("subagent_name") or ""))
-            s_role = str(_unwrap_tool_arg(args.get("Role") or args.get("role") or tc.get("role") or ""))
-            s_prompt = str(_unwrap_tool_arg(args.get("Prompt") or args.get("prompt") or tc.get("prompt") or ""))
-            is_daemon = _is_standing_swarm_daemon(s_name, s_role, s_prompt)
-            pending_subagent_daemons.append(is_daemon)
-            if not is_daemon:
-                anon = f"__anon_sub_{line_idx}_{len(open_subagents)}"
-                open_subagents.append(anon)
-                subagent_started_idx[anon] = line_idx
-
-    for idx, raw_line in enumerate(prior_lines):
-        if not any(h in raw_line for h in _MIDRUN_LINE_HINTS):
-            continue
-        try:
-            rec = json.loads(raw_line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        rtype = rec.get("type")
-
-        if rtype == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
-            prev_user_idx = idx
-            continue
-
-        if rtype == "PLANNER_RESPONSE":
-            if rec.get("subagent_id") or rec.get("parent_conversation_id"):
-                continue
-            last_planner_idx = idx
-            tcs = rec.get("tool_calls")
-            last_planner_tools = [tc for tc in tcs if isinstance(tc, dict)] if isinstance(tcs, list) else []
-            for tc in last_planner_tools:
-                _handle_tool_call(tc, idx)
-            continue
-
-        if rtype == "TOOL_CALL":
-            _handle_tool_call(rec, idx)
-            continue
-
-        if rtype == "SYSTEM_MESSAGE":
-            scontent = str(rec.get("content") or "")
-            for dm in _BG_TASK_DONE_STR_RE.finditer(scontent):
-                tid = dm.group(1) or dm.group(2) or dm.group(3)
-                if tid:
-                    finished_tasks.add(tid)
-            sm = _MSG_SENDER_RE.search(scontent)
-            if sm:
-                sender_id = sm.group(1).strip()
-                if sender_id in open_subagents:
-                    open_subagents.remove(sender_id)
-                elif sender_id != "system" and "/" not in sender_id:
-                    anon_match = next((s for s in open_subagents if s.startswith("__anon_sub_")), None)
-                    if anon_match is not None:
-                        open_subagents.remove(anon_match)
-            continue
-
-        if rtype == "GENERIC":
-            gcontent = str(rec.get("content") or "")
-            if "Showing lines " in gcontent or "Partial read (" in gcontent:
-                continue
-            gstatus = str(rec.get("status") or "")
-            if gstatus == "RUNNING" and "background task" in gcontent and "Task Description: Timer:" not in gcontent:
-                for bm in _BG_TASK_START_STR_RE.finditer(gcontent):
-                    task_started_idx[bm.group(1)] = idx
-            if "finished" in gcontent or "Killed task" in gcontent or "cancelled" in gcontent:
-                for dm in _BG_TASK_DONE_STR_RE.finditer(gcontent):
-                    tid = dm.group(1) or dm.group(2) or dm.group(3)
-                    if tid:
-                        finished_tasks.add(tid)
-            if "subagent" in gcontent or "conversationId" in gcontent or "conversation_id" in gcontent:
-                cid_m = _SUBAGENT_ID_RE.search(gcontent)
-                if cid_m and ("Created the following subagent" in gcontent or pending_subagent_daemons):
-                    cid = cid_m.group(1)
-                    is_daemon = pending_subagent_daemons.pop(0) if pending_subagent_daemons else False
-                    if not is_daemon:
-                        anon_slot = next((i for i, s in enumerate(open_subagents) if s.startswith("__anon_sub_")), None)
-                        if anon_slot is not None:
-                            old_anon = open_subagents[anon_slot]
-                            open_subagents[anon_slot] = cid
-                            subagent_started_idx[cid] = subagent_started_idx.pop(old_anon, idx)
-                        elif cid not in open_subagents:
-                            open_subagents.append(cid)
-                            subagent_started_idx[cid] = idx
-            elif gstatus == "ERROR" and pending_subagent_daemons:
-                was_daemon = pending_subagent_daemons.pop(0)
-                if not was_daemon:
-                    anon_last = next((s for s in reversed(open_subagents) if s.startswith("__anon_sub_")), None)
-                    if anon_last is not None:
-                        open_subagents.remove(anon_last)
-
-            jobj = _extract_trailing_json_obj(gcontent)
-            if jobj is not None:
-                jstatus = jobj.get("status")
-                jname = jobj.get("name")
-                if jstatus == "added":
-                    if isinstance(jname, str) and jname and not _is_standing_swarm_daemon(jname):
-                        live_workers.add(jname)
-                    if isinstance(jobj.get("names"), list):
-                        for wn in jobj["names"]:
-                            if isinstance(wn, str) and wn and not _is_standing_swarm_daemon(wn):
-                                live_workers.add(wn)
-                elif jstatus == "killed" or jobj.get("killed") is True:
-                    if isinstance(jname, str) and jname:
-                        live_workers.discard(jname)
-                    jcid = jobj.get("conversationId") or jobj.get("conversation_id")
-                    if isinstance(jcid, str) and jcid in open_subagents:
-                        open_subagents.remove(jcid)
-                if isinstance(jobj.get("members"), list):
-                    for mem in jobj["members"]:
-                        if not isinstance(mem, dict):
-                            continue
-                        mname = str(mem.get("name") or "").strip()
-                        mrole = str(mem.get("role") or "").strip()
-                        if not mname or mrole == "coordinator" or _is_standing_swarm_daemon(mname, mrole):
-                            live_workers.discard(mname)
-                            continue
-                        mstate = str(mem.get("state") or "").strip().lower()
-                        if mem.get("killed") is True or mstate == "killed":
-                            live_workers.discard(mname)
-                        elif mstate in {"working", "waiting"}:
-                            live_workers.add(mname)
-                if isinstance(jobj.get("messages"), list):
-                    for msg in jobj["messages"]:
-                        if isinstance(msg, dict) and msg.get("agent") == "coordinator":
-                            if _COORD_DONE_POST_RE.search(str(msg.get("text") or "")):
-                                live_workers.clear()
-            elif len(raw_line) <= 8192 and (b"status" in raw_line or b'"killed"' in raw_line):
-                for m in _SWARM_EVENT_RE.finditer(raw_line):
-                    op_b, wname_b = m.group(1), m.group(2)
-                    wname_s = wname_b.decode("utf-8", errors="ignore")
-                    if op_b == b"added":
-                        if not _is_standing_swarm_daemon(wname_s):
-                            live_workers.add(wname_s)
-                    else:
-                        live_workers.discard(wname_s)
-                for km in _SWARM_KILLED_INLINE_RE.finditer(gcontent):
-                    kw = km.group(1) or km.group(2)
-                    if kw:
-                        live_workers.discard(kw)
-
-    if live_workers:
-        return True
-    if any(not s.startswith("__anon_sub_") or subagent_started_idx.get(s, -1) >= prev_user_idx for s in open_subagents):
-        return True
-    if any(s_idx >= prev_user_idx and tid not in finished_tasks for tid, s_idx in task_started_idx.items()):
-        return True
-
-    if last_planner_tools and last_planner_idx >= prev_user_idx:
-        def _is_idle_closing_call(tc: dict) -> bool:
-            tname = str(tc.get("name") or "")
-            if tname in _NON_BLOCKING_TOOLS or tname == "swarm_wait":
-                return True
-            raw_args = _unwrap_tool_arg(tc.get("args") if "args" in tc else tc.get("arguments"))
-            args = raw_args if isinstance(raw_args, dict) else {}
-            if tname == "swarm" and str(_unwrap_tool_arg(args.get("action") or "")).strip().lower() == "kill":
-                return True
-            if tname == "post_message" and _COORD_DONE_POST_RE.search(str(_unwrap_tool_arg(args.get("text") or ""))):
-                return True
-            if tname == "invoke_subagent":
-                s_name = str(_unwrap_tool_arg(args.get("Name") or args.get("name") or ""))
-                s_role = str(_unwrap_tool_arg(args.get("Role") or args.get("role") or ""))
-                s_prompt = str(_unwrap_tool_arg(args.get("Prompt") or args.get("prompt") or ""))
-                return _is_standing_swarm_daemon(s_name, s_role, s_prompt)
-            return False
-
-        if not all(_is_idle_closing_call(tc) for tc in last_planner_tools):
-            return True
-    return False
-
-
-def detect_midrun_user_turn(transcript_path: str | Path | None, prompt: str = "", *, prev_checkpoint_offset: int = 0, is_new_prompt: bool = False) -> bool:
-    sliced = _read_active_transcript_slice(transcript_path, prev_checkpoint_offset=prev_checkpoint_offset)
-    if sliced is None:
-        return False
-    return _detect_midrun_from_slice(sliced[0], prompt, is_new_prompt=is_new_prompt)
-
-def _is_dynamic_header(line: str) -> bool:
-    decisions_label = rds_profile.profile_str("decisions_label", "研究者的决定")
-    return line.startswith(("知识库（", "研究者的决定", "过往反馈", decisions_label)) or line.endswith("的决定")
+AUTOMATED = _srt._DEFAULT_WAKEUP_RE
+_MANUSCRIPT_SKILLS = frozenset({"paper-write", "latex-typeset"})
+_WORKFLOW_LOCALE_ID_RE = re.compile(r"^(\d{8})-(?:zh|en)-", re.I)
+_HEAVY_BRIEF_KEYS = _srt._HEAVY_BRIEF_KEYS
+_safe_float = _srt._safe_float
+_prune_state = _srt._prune_state
+_load_state = _srt._load_state
+_cwd_hash = _srt._cwd_hash
+_peer_tag = _srt._peer_tag
+_active_workspace_peers = _srt._active_workspace_peers
+_with_state_lock = _srt._with_state_lock
 
 
 def load_triggers(roots: list[Path]) -> dict[str, dict]:
@@ -472,13 +129,19 @@ def _hits(patterns: list[str], text: str) -> list[str]:
     return hits
 
 
-_MANUSCRIPT_SKILLS = frozenset({"paper-write", "latex-typeset"})
-_WORKFLOW_LOCALE_ID_RE = re.compile(r"^(\d{8})-(?:zh|en)-", re.I)
+@cache
+def _explicit_skill_re(name: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", re.I)
 
-AUTOMATED = _srt._DEFAULT_WAKEUP_RE
 
-
-def route(prompt: str, triggers: dict[str, dict], cwd: str = "") -> list[dict]:
+def route(
+    prompt: str,
+    triggers: dict[str, dict],
+    cwd: str = "",
+    *,
+    max_matches: int | None = MAX_MATCHES_PER_TURN,
+) -> list[dict]:
+    del cwd  # never match paths against cwd (prevents directory-name hijacking)
     text = prompt or ""
     if AUTOMATED.search(text):
         return []  # background-task and CI notices reach the hook too; they are not the user's request
@@ -486,14 +149,41 @@ def route(prompt: str, triggers: dict[str, dict], cwd: str = "") -> list[dict]:
     for name, cfg in triggers.items():
         if _hits(cfg.get("exclude", []), text):
             continue
+        explicit = len(name) >= 2 and bool(_explicit_skill_re(name).search(text))
         kw = _hits(cfg.get("keywords", []), text)
         paths = _hits(cfg.get("paths", []), text)
-        if kw or paths:
-            found.append({"skill": name, "hits": list(dict.fromkeys(kw + paths))[:4],
-                          "must_read": cfg.get("must_read", ["SKILL.md"]), "then": cfg.get("then", ""),
-                          "dir": cfg["_dir"]})
-    found.sort(key=lambda r: -len(r["hits"]))
+        if explicit or kw or paths:
+            hits = list(dict.fromkeys(([name] if explicit else []) + kw + paths))[:4]
+            found.append({
+                "skill": name,
+                "hits": hits,
+                "must_read": cfg.get("must_read", ["SKILL.md"]),
+                "then": cfg.get("then", ""),
+                "dir": cfg["_dir"],
+                "_explicit": explicit,
+            })
+    found.sort(key=lambda r: (not r["_explicit"], -len(r["hits"]), r["skill"]))
+    if max_matches is not None and max_matches > 0 and len(found) > max_matches:
+        explicit_only = [r for r in found if r["_explicit"]]
+        found = explicit_only if len(explicit_only) >= max_matches else found[:max_matches]
+    for item in found:
+        item.pop("_explicit", None)
     return found
+
+
+def _skill_base_dir(skill_name: str, skill_dir: Path | None, read_root: Path | None) -> Path:
+    use_shared = bool(
+        read_root
+        and not (read_root / skill_name).is_dir()
+        and skill_dir is not None
+        and skill_dir.is_dir()
+        and skill_dir.parent == SHARED_AGENTS_ROOT
+    )
+    if use_shared and skill_dir is not None:
+        return skill_dir
+    if read_root is not None:
+        return read_root / skill_name
+    return skill_dir if skill_dir is not None else (SOURCE_ROOT / skill_name)
 
 
 def message(matches: list[dict], read_root: Path | None = None) -> str:
@@ -508,8 +198,7 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
     hit_sep = rds_profile.profile_str("skill_hit_sep", ", ")
     lines = [header]
     for m in matches:
-        use_shared = bool(read_root and not (read_root / m["skill"]).is_dir() and m["dir"].is_dir() and m["dir"].parent == SHARED_AGENTS_ROOT)
-        base = m["dir"] if use_shared else ((read_root / m["skill"]) if read_root else m["dir"])
+        base = _skill_base_dir(m["skill"], m.get("dir"), read_root)
         file_list = [str(base / rel).replace("\\", "/") for rel in m["must_read"]]
         for extra in rds_profile.skill_extra_refs(m["skill"]):
             es = extra.as_posix()
@@ -517,7 +206,9 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
                 file_list.append(es)
         files = sep.join(file_list)
         copy_note = " (read-only copy; edit source in rds-v7/skills/ and run sync_skills.py)" if read_root else ""
-        lines.append(f"- {m['skill']} — {verb}{files}.{copy_note} {m['then'] or ''}{hit_prefix}{hit_sep.join(m['hits'])}{hit_suffix}".rstrip())
+        lines.append(
+            f"- {m['skill']} — {verb}{files}.{copy_note} {m['then'] or ''}{hit_prefix}{hit_sep.join(m['hits'])}{hit_suffix}".rstrip()
+        )
     pure_manuscript = all(m.get("skill") in _MANUSCRIPT_SKILLS for m in matches)
     style_note = "" if pure_manuscript else rds_profile.profile_str("plain_style_note", PLAIN_STYLE_NOTE, allow_empty=True)
     if footer:
@@ -549,10 +240,9 @@ def _brief_builder():
     return _brief_module().build
 
 
-@cache
-def _brief_delta_helpers():
+def _extract_dynamic_lines(brief_text: str) -> tuple[str, list[str], list[str]]:
     mod = _brief_module()
-    return mod.parse_sections, mod.render_delta
+    return mod.extract_brief_fingerprint(mod.parse_sections(brief_text))
 
 
 def _brief_source_mtime_sig(cwd: str) -> str:
@@ -564,12 +254,7 @@ def _brief_source_mtime_sig(cwd: str) -> str:
         directory = Path(raw).resolve()
     except OSError:
         return ""
-    cfg_path: Path | None = None
-    for parent in (directory, *directory.parents):
-        cand = parent / ".agents" / "brief.json"
-        if cand.is_file():
-            cfg_path = cand
-            break
+    cfg_path = next((p / ".agents" / "brief.json" for p in (directory, *directory.parents) if (p / ".agents" / "brief.json").is_file()), None)
     if cfg_path is None:
         return ""
     root = cfg_path.parent.parent
@@ -578,10 +263,7 @@ def _brief_source_mtime_sig(cwd: str) -> str:
     if patches_dir.is_dir():
         try:
             watched.extend(
-                sorted(
-                    p for p in patches_dir.iterdir()
-                    if p.is_file() and not p.name.startswith(".") and p.name.lower() != "readme.md"
-                )
+                sorted(p for p in patches_dir.iterdir() if p.is_file() and not p.name.startswith(".") and p.name.lower() != "readme.md")
             )
         except OSError:
             pass
@@ -589,31 +271,29 @@ def _brief_source_mtime_sig(cwd: str) -> str:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         cfg = {}
+
+    def _add_path(val: object) -> None:
+        if isinstance(val, str) and val.strip():
+            p = Path(val.strip())
+            watched.append(p if p.is_absolute() else root / p)
+
     if isinstance(cfg, dict):
         for key in ("status", "decisions", "focus"):
             sec = cfg.get(key)
             if isinstance(sec, dict):
-                for subk in ("file", "program"):
-                    val = sec.get(subk)
-                    if isinstance(val, str) and val.strip():
-                        p = Path(val.strip())
-                        watched.append(p if p.is_absolute() else root / p)
+                _add_path(sec.get("file"))
+                _add_path(sec.get("program"))
         nb = cfg.get("notebook")
-        if isinstance(nb, str) and nb.strip():
-            p = Path(nb.strip())
-            watched.append(p if p.is_absolute() else root / p)
-        elif isinstance(nb, dict) and isinstance(nb.get("file"), str) and nb["file"].strip():
-            p = Path(nb["file"].strip())
-            watched.append(p if p.is_absolute() else root / p)
+        if isinstance(nb, str):
+            _add_path(nb)
+        elif isinstance(nb, dict):
+            _add_path(nb.get("file"))
         elif nb is not False and (root / "NOTEBOOK.md").is_file():
             watched.append(root / "NOTEBOOK.md")
         for kp in cfg.get("knowledge") or []:
-            if isinstance(kp, str) and kp.strip():
-                p = Path(kp.strip())
-                watched.append(p if p.is_absolute() else root / p)
-        mdir = cfg.get("memory_dir")
-        if isinstance(mdir, str) and mdir.strip():
-            watched.append(root / mdir.strip())
+            _add_path(kp)
+        _add_path(cfg.get("memory_dir"))
+
     h = hashlib.sha256()
     for p in watched:
         try:
@@ -650,26 +330,97 @@ def detect_populated_manuscript(cwd: str) -> bool:
     return False
 
 
-def _revise_subroute_line(read_root: Path | None, *, from_state: bool = False) -> str:
-    pw_base = (read_root / "paper-write") if read_root else (SOURCE_ROOT / "paper-write")
-    rev_path = str(pw_base / "references" / "writing-craft.md").replace("\\", "/") + "#calm-revision-discipline"
-    tag = "populated draft 1->N" if from_state else "revise & de-scar"
-    return (
-        f"- paper-write ({tag}) — {rev_path} "
-        "(edit claims in place or consolidate protocol specs in Setup, extremes in Appendix, and limits in Limitations "
-        "instead of stapling disclaimer brackets; verify claims against data before freeze)."
+_STATE_TRIGGERS = {
+    "populated_manuscript": (detect_populated_manuscript, "populated draft 1->N"),
+}
+
+
+def evaluate_subroutes(
+    prompt: str,
+    triggers: dict[str, dict],
+    active_matches: list[dict],
+    cwd: str,
+    read_root: Path | None = None,
+    *,
+    skill_turns: dict[str, int] | None = None,
+    turn: int = 0,
+) -> list[str]:
+    """Evaluate declarative triggers.json `subroutes` identically for stateless and session turns."""
+    text = prompt or ""
+    if AUTOMATED.search(text):
+        return []
+    active_skills = {m["skill"] for m in active_matches}
+    state_cache: dict[str, bool] = {}
+    out: list[str] = []
+    for skill_name, cfg in triggers.items():
+        subroutes = cfg.get("subroutes")
+        if not isinstance(subroutes, list) or not subroutes:
+            continue
+        if _hits(cfg.get("exclude", []), text):
+            continue
+        base = _skill_base_dir(skill_name, cfg.get("_dir"), read_root)
+        for sub in subroutes:
+            if not isinstance(sub, dict):
+                continue
+            sub_id = str(sub.get("id") or "").strip()
+            ref = str(sub.get("ref") or "").strip()
+            if not sub_id or not ref:
+                continue
+            kws = sub.get("keywords")
+            explicit_hit = bool(_hits(kws, text)) if isinstance(kws, list) else False
+            st_name = str(sub.get("state_trigger") or "").strip()
+            state_hit = False
+            if st_name and st_name in _STATE_TRIGGERS and skill_name in active_skills:
+                if st_name not in state_cache:
+                    state_cache[st_name] = bool(_STATE_TRIGGERS[st_name][0](cwd))
+                state_hit = state_cache[st_name]
+            if not (explicit_hit or state_hit):
+                continue
+            if skill_turns is not None:
+                raw_cd = sub.get("cooldown_turns", DEFAULT_SUBROUTE_COOLDOWN_TURNS)
+                try:
+                    cd = max(1, int(raw_cd))
+                except (TypeError, ValueError):
+                    cd = DEFAULT_SUBROUTE_COOLDOWN_TURNS
+                cd_key = f"{skill_name}:{sub_id}"
+                if (turn - int(skill_turns.get(cd_key, -100))) < cd:
+                    continue
+                skill_turns[cd_key] = turn
+            rel_file, sep, frag = ref.partition("#")
+            ref_path = str(base / rel_file).replace("\\", "/") + (f"#{frag}" if sep and frag else "")
+            label = str(sub.get("label") or sub_id).strip()
+            tag = _STATE_TRIGGERS[st_name][1] if (state_hit and not explicit_hit and st_name in _STATE_TRIGGERS) else label
+            then_txt = str(sub.get("then") or "").strip()
+            suffix = f" ({then_txt})" if then_txt else ""
+            out.append(f"- {skill_name} ({tag}) — {ref_path}{suffix}")
+    return out
+
+
+def _compose_skill_text(
+    prompt: str,
+    triggers: dict[str, dict],
+    matches: list[dict],
+    cwd: str,
+    read_root: Path | None = None,
+    *,
+    skill_turns: dict[str, int] | None = None,
+    turn: int = 0,
+) -> str:
+    skill_text = message(matches, read_root) if matches else ""
+    sub_lines = evaluate_subroutes(
+        prompt, triggers, matches, cwd, read_root, skill_turns=skill_turns, turn=turn
     )
+    if sub_lines:
+        sub_block = "\n".join(sub_lines)
+        skill_text = f"{skill_text}\n{sub_block}".strip() if skill_text else sub_block
+    return skill_text
 
 
 def _turn_context(prompt: str, cwd: str, read_root: Path | None = None) -> str:
     try:
-        matches = route(prompt, load_triggers(roots_from_env()), cwd)
-        skill_text = message(matches, read_root)
-        explicit_revise = bool(_REVISE_DESCAR_RE.search(prompt or ""))
-        state_revise = any(m["skill"] == "paper-write" for m in matches) and detect_populated_manuscript(cwd)
-        if explicit_revise or state_revise:
-            rev_line = _revise_subroute_line(read_root, from_state=state_revise and not explicit_revise)
-            skill_text = f"{skill_text}\n{rev_line}".strip() if skill_text else rev_line
+        triggers = load_triggers(roots_from_env())
+        matches = route(prompt, triggers, cwd)
+        skill_text = _compose_skill_text(prompt, triggers, matches, cwd, read_root)
     except Exception:
         skill_text = ""
     try:
@@ -680,16 +431,7 @@ def _turn_context(prompt: str, cwd: str, read_root: Path | None = None) -> str:
 
 
 def _state_path() -> Path:
-    override = os.environ.get("SKILL_ROUTER_STATE", "").strip()
-    if override:
-        return Path(override)
-    pid = rds_profile.profile_id()
-    suffix = "" if pid == "public" else f"_{pid}"
-    tmp_root = os.environ.get("TEMP") or os.environ.get("TMP") or os.environ.get("TMPDIR")
-    if not tmp_root:
-        import tempfile
-        tmp_root = tempfile.gettempdir()
-    return Path(tmp_root) / f"rds_skill_router_state{suffix}.json"
+    return _srt._state_path(rds_profile.profile_id())
 
 
 def _session_id(payload: dict) -> str:
@@ -698,78 +440,6 @@ def _session_id(payload: dict) -> str:
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
-
-
-def _safe_float(val: object, default: float = 0.0) -> float:
-    try:
-        return default if val is None else float(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
-
-
-_HEAVY_BRIEF_KEYS = ("brief_sections", "seen_decisions", "seen_kb", "seen_feedback", "seen_conflicts")
-
-
-def _prune_state(data: dict, now: float) -> dict[str, dict]:
-    """Drop stale sessions, cap session count, and strip expired brief caches."""
-    kept: list[tuple[float, str, dict]] = []
-    for k, v in data.items():
-        if not isinstance(v, dict):
-            continue
-        last_seen = _safe_float(v.get("last_seen_at"), 0.0)
-        if now - last_seen >= STATE_TTL_SECS:
-            continue
-        rec = dict(v)
-        last_brief = _safe_float(rec.get("last_brief_at"), 0.0)
-        if last_brief > 0.0 and (now - last_brief) >= BRIEF_COOLDOWN_SECS:
-            for hk in _HEAVY_BRIEF_KEYS:
-                rec.pop(hk, None)
-        kept.append((last_seen, str(k), rec))
-    kept.sort(key=lambda item: item[0], reverse=True)
-    return {k: rec for _, k, rec in kept[:MAX_STATE_SESSIONS]}
-
-
-def _load_state(path: Path, now: float) -> dict[str, dict]:
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return _prune_state(data, now)
-
-
-def _cwd_hash(cwd: str) -> str:
-    raw = (cwd or "").strip()
-    if not raw:
-        return ""
-    try:
-        p = Path(raw).resolve()
-    except OSError:
-        p = Path(raw)
-    norm = p.as_posix().rstrip("/")
-    if os.name == "nt":
-        norm = norm.lower()
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
-
-
-def _peer_tag(session_id: str) -> str:
-    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
-
-
-def _active_workspace_peers(state: dict[str, dict], session_id: str, cwd_digest: str, now: float) -> list[str]:
-    if not cwd_digest or not session_id:
-        return []
-    peers: list[str] = []
-    for k, v in state.items():
-        if k == session_id or not isinstance(v, dict) or v.get("cwd_hash") != cwd_digest:
-            continue
-        age = now - _safe_float(v.get("human_active_at"), -1e9)
-        if 0.0 <= age <= PARALLEL_TAB_WINDOW_SECS:
-            peers.append(_peer_tag(k))
-    return sorted(set(peers))
 
 
 def _format_peer_notice(peer_count: int) -> str:
@@ -784,65 +454,14 @@ def _format_peer_notice(peer_count: int) -> str:
         return default_tpl.format(n=peer_count)
 
 
-def _with_state_lock(path: Path, now: float, mutator) -> tuple[bool, object]:
-    """Atomically load, mutate, and persist state under a single exclusive lock."""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lock = path.with_suffix(".lock")
-        deadline = time.monotonic() + 1.0
-        acquired = False
-        while True:
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.close(fd)
-                acquired = True
-                break
-            except FileExistsError:
-                try:
-                    if time.time() - lock.stat().st_mtime > 60.0:
-                        lock.unlink(missing_ok=True)
-                        continue
-                except OSError:
-                    pass
-                if time.monotonic() >= deadline:
-                    return False, None
-                time.sleep(0.01)
-        try:
-            state = _load_state(path, now)
-            dirty, result = mutator(state)
-            if not dirty:
-                return True, result
-            pruned = _prune_state(state, now)
-            tmp = path.parent / f".router.{os.getpid()}.{time.time_ns()}.tmp"
-            tmp.write_text(json.dumps(pruned, ensure_ascii=False), encoding="utf-8")
-            for attempt in range(4):
-                try:
-                    os.replace(tmp, path)
-                    return True, result
-                except PermissionError:
-                    if attempt == 3:
-                        break
-                    time.sleep(0.015)
-            if tmp.exists():
-                tmp.unlink()
-        finally:
-            if acquired:
-                lock.unlink(missing_ok=True)
-    except OSError:
-        pass
-    return False, None
-
-
 def _workflow_update_paths() -> list[Path]:
     env_raw = os.environ.get("RDS_WORKFLOW_UPDATES")
     if env_raw is not None:
-        out: list[Path] = []
-        for piece in env_raw.split(os.pathsep):
-            if piece.strip():
-                cand = Path(piece.strip()).expanduser()
-                if cand.is_file():
-                    out.append(cand.resolve())
-        return out
+        return [
+            Path(piece.strip()).expanduser().resolve()
+            for piece in env_raw.split(os.pathsep)
+            if piece.strip() and Path(piece.strip()).expanduser().is_file()
+        ]
     paths: list[Path] = []
     if WORKFLOW_UPDATES_FILE.is_file():
         paths.append(WORKFLOW_UPDATES_FILE.resolve())
@@ -885,8 +504,7 @@ def _load_workflow_updates() -> list[dict[str, object]]:
                 "skills": [str(s).strip() for s in (obj.get("skills") or []) if isinstance(s, str) and s.strip()],
                 "projects": [str(p).strip() for p in (obj.get("projects") or []) if isinstance(p, str) and p.strip()],
             }
-            replaces = [str(r).strip() for r in (obj.get("replaces") or []) if isinstance(r, str) and r.strip()]
-            for rep in replaces:
+            for rep in [str(r).strip() for r in (obj.get("replaces") or []) if isinstance(r, str) and r.strip()]:
                 for cand_idx in (id_to_idx.get(rep.lower()), key_to_slot.get(_canonical_update_key(rep), (-1, -1))[0]):
                     if cand_idx is not None and 0 <= cand_idx < len(items):
                         items[cand_idx] = None
@@ -934,9 +552,7 @@ def _project_identities(cwd: str) -> set[str]:
 
 def _update_matches_project(update: dict[str, object], project_names: set[str]) -> bool:
     scoped = [str(p).strip().lower() for p in (update.get("projects") or []) if isinstance(p, str) and p.strip()]
-    if not scoped or "*" in scoped:
-        return True
-    return bool(project_names and any(p in project_names for p in scoped))
+    return (not scoped or "*" in scoped) or bool(project_names and any(p in project_names for p in scoped))
 
 
 def _current_skill_shas(read_root: Path | None) -> dict[str, str]:
@@ -948,8 +564,7 @@ def _current_skill_shas(read_root: Path | None) -> dict[str, str]:
         for sdir in sorted(p for p in base.iterdir() if p.is_dir()):
             sf = sdir / "SKILL.md"
             if sf.is_file():
-                data = sf.read_bytes().replace(b"\r\n", b"\n")
-                out[sdir.name] = hashlib.sha256(data).hexdigest()[:12]
+                out[sdir.name] = hashlib.sha256(sf.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
     except OSError:
         pass
     return out
@@ -961,8 +576,7 @@ def _is_recent_update(date_str: str, now_ts: float, lookback_days: int = WORKFLO
     from datetime import datetime, timezone
     try:
         dt = datetime.strptime(date_str[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-        return (now_dt - dt).total_seconds() <= (lookback_days + 1) * 86400
+        return (datetime.fromtimestamp(now_ts, tz=timezone.utc) - dt).total_seconds() <= (lookback_days + 1) * 86400
     except ValueError:
         return True
 
@@ -987,9 +601,7 @@ def _eval_workflow_hot_updates(
         return ""
 
     prev_shas = rec.get("seen_skill_shas") if isinstance(rec.get("seen_skill_shas"), dict) else {}
-    unseen: list[dict[str, object]] = []
     if not isinstance(prev_ids_raw, list):
-        # Legacy active session created before hot-reload tracking: deliver recent entries once, skip ancient history.
         recent = [u for u in updates if _is_recent_update(str(u.get("date") or ""), now_ts)]
         recent_ids = {str(u["id"]) for u in recent}
         old_ids = [str(u["id"]) for u in updates if str(u["id"]) not in recent_ids]
@@ -1004,12 +616,10 @@ def _eval_workflow_hot_updates(
         unseen = pending[:WORKFLOW_HOT_MAX_ITEMS]
         next_seen = list(dict.fromkeys([*prev_seen, *(str(u["id"]) for u in unseen)]))
 
-    changed_skills: list[str] = []
-    if prev_shas:
-        for name, sha in cur_shas.items():
-            old = prev_shas.get(name)
-            if isinstance(old, str) and old and old != sha:
-                changed_skills.append(name)
+    changed_skills = [
+        name for name, sha in cur_shas.items()
+        if isinstance(prev_shas.get(name), str) and prev_shas.get(name) and prev_shas.get(name) != sha
+    ]
     for u in unseen:
         for sname in u.get("skills") or []:
             skill_turns.pop(str(sname), None)
@@ -1035,32 +645,6 @@ def _eval_workflow_hot_updates(
     return "\n".join(lines)
 
 
-def _extract_dynamic_lines(brief_text: str) -> tuple[str, list[str], list[str]]:
-    static_blocks: list[str] = []
-    kb_lines: list[str] = []
-    conflict_lines: list[str] = []
-    for block in brief_text.split("\n\n"):
-        lines = block.splitlines()
-        if not lines:
-            continue
-        if _is_dynamic_header(lines[0]):
-            if lines[0].startswith("知识库（"):
-                for ln in lines[1:]:
-                    if _KB_LINE_RE.match(ln):
-                        kb_lines.append(ln)
-            continue
-        kept = []
-        for ln in lines:
-            if "⚠ CONFLICT:" in ln:
-                conflict_lines.append(ln)
-            else:
-                kept.append(re.sub(r"\|\s*(?:just now|\d+[mh] ago)\s*\|", "| <age> |", ln))
-        if kept:
-            static_blocks.append("\n".join(kept))
-    static_sha = hashlib.sha256("\n\n".join(static_blocks).encode("utf-8")).hexdigest()[:16]
-    return static_sha, kb_lines, conflict_lines
-
-
 def _turn_context_for_session(
     prompt: str,
     cwd: str,
@@ -1084,9 +668,10 @@ def _turn_context_for_session(
     cwd_digest = _cwd_hash(cwd)
     prompt_sha = hashlib.sha256((prompt or "").strip().encode("utf-8")).hexdigest()[:16]
     try:
-        matches = route(prompt, load_triggers(roots_from_env()), cwd)
+        triggers = load_triggers(roots_from_env())
+        matches = route(prompt, triggers, cwd)
     except Exception:
-        matches = []
+        triggers, matches = {}, []
 
     prev_rec = _preloaded_rec if _preloaded_rec is not None else (_load_state(state_file, cur_now).get(session_id) or {})
     is_short_ack_hint = len((prompt or "").strip()) < SHORT_ACK_MAX_CHARS and not matches
@@ -1121,21 +706,20 @@ def _turn_context_for_session(
 
     if skip_brief_build:
         full_brief = ""
-        static_sha, kb_lines, conflict_lines = "", [], []
+        static_sha, conflict_lines = "", []
         parsed_brief = None
-        render_delta = None
     else:
         try:
             full_brief = _brief_builder()(prompt, cwd)
         except Exception:
             full_brief = ""
-        static_sha, kb_lines, conflict_lines = _extract_dynamic_lines(full_brief) if full_brief else ("", [], [])
         if full_brief:
-            parse_sections, render_delta = _brief_delta_helpers()
-            parsed_brief = parse_sections(full_brief)
+            bmod = _brief_module()
+            parsed_brief = bmod.parse_sections(full_brief)
+            static_sha, _, conflict_lines = bmod.extract_brief_fingerprint(parsed_brief)
         else:
+            static_sha, conflict_lines = "", []
             parsed_brief = None
-            render_delta = None
 
     def _mutate_turn(state: dict[str, dict]) -> tuple[bool, tuple[str, int]]:
         rec = dict(state.get(session_id) or {})
@@ -1144,19 +728,21 @@ def _turn_context_for_session(
             prev_cp = int(_safe_float(rec.get("checkpoint_offset"), -1))
             if prev_cp >= 0 and checkpoint_offset != prev_cp:
                 compacted = True
-                rec["last_brief_at"] = 0.0
-                rec["brief_static_sha"] = ""
-                rec["brief_sections"] = {}
-                rec["skill_turns"] = {}
-                rec["seen_kb"] = []
-                rec["seen_decisions"] = []
-                rec["seen_feedback"] = []
-                rec["seen_conflicts"] = []
-                rec["seen_peers"] = []
-                rec["seen_workflow_ids"] = None
-                rec["seen_skill_shas"] = {}
-                rec["compact_warned_tokens"] = 0
-                rec["last_prompt_sha"] = ""
+                rec.update(
+                    last_brief_at=0.0,
+                    brief_static_sha="",
+                    brief_sections={},
+                    skill_turns={},
+                    seen_kb=[],
+                    seen_decisions=[],
+                    seen_feedback=[],
+                    seen_conflicts=[],
+                    seen_peers=[],
+                    seen_workflow_ids=None,
+                    seen_skill_shas={},
+                    compact_warned_tokens=0,
+                    last_prompt_sha="",
+                )
             rec["checkpoint_offset"] = checkpoint_offset
 
         if prompt_sha == rec.get("last_prompt_sha") and (cur_now - _safe_float(rec.get("last_seen_at"), 0.0)) < WAKEUP_DEDUP_SECS:
@@ -1189,94 +775,51 @@ def _turn_context_for_session(
         fresh_matches = [m for m in matches if (turn - int(skill_turns.get(m["skill"], -100))) >= SKILL_COOLDOWN_TURNS]
         for m in fresh_matches:
             skill_turns[m["skill"]] = turn
-        skill_text = message(fresh_matches, read_root) if fresh_matches else ""
-        if _OBJECTION_RE.search(prompt or "") and (turn - int(skill_turns.get("paper-write:objection", -100))) >= 3:
-            skill_turns["paper-write:objection"] = turn
-            pw_base = (read_root / "paper-write") if read_root else (SOURCE_ROOT / "paper-write")
-            reb_path = str(pw_base / "references" / "rebuttal.md").replace("\\", "/")
-            obj_line = f"- paper-write (objection) — {reb_path}#hypothetical-or-real-objection (list full table column incl. higher-scoring baselines, test the assumed yardstick, narrow/delete overclaims without letting hostile critiques gut motivation/Abstract/Conclusion, and run a blind read-only reviewer check)."
-            skill_text = f"{skill_text}\n{obj_line}".strip() if skill_text else obj_line
-        explicit_revise = bool(_REVISE_DESCAR_RE.search(prompt or ""))
-        state_revise = any(m["skill"] == "paper-write" for m in fresh_matches) and detect_populated_manuscript(cwd)
-        if (explicit_revise or state_revise) and (turn - int(skill_turns.get("paper-write:revise", -100))) >= 3:
-            skill_turns["paper-write:revise"] = turn
-            rev_line = _revise_subroute_line(read_root, from_state=state_revise and not explicit_revise)
-            skill_text = f"{skill_text}\n{rev_line}".strip() if skill_text else rev_line
-        if _HANDOFF_WHITEBOX_RE.search(prompt or "") and (turn - int(skill_turns.get("research-gate:handoff", -100))) >= 3:
-            skill_turns["research-gate:handoff"] = turn
-            rg_base = (read_root / "research-gate") if read_root else (SOURCE_ROOT / "research-gate")
-            ho_path = str(rg_base / "references" / "handoff-archive.md").replace("\\", "/")
-            ho_line = f"- research-gate (white-box & handoff) — {ho_path}#session-handoff-and-white-box-walkthrough (present full Model + Training + Inference Mermaid diagram with tensor shapes/grad boundaries + plain walkthrough instead of incremental diffs alone, and emit a self-contained 5-part copy-paste handoff prompt)."
-            skill_text = f"{skill_text}\n{ho_line}".strip() if skill_text else ho_line
+        skill_text = _compose_skill_text(
+            prompt, triggers, fresh_matches, cwd, read_root, skill_turns=skill_turns, turn=turn
+        )
 
         brief_text = ""
         if full_brief and parsed_brief is not None:
-            first_brief_ln = full_brief.splitlines()[0]
-            cur_target_tag = (
-                first_brief_ln
-                if first_brief_ln.startswith(("[工作区错位提示]", "[Workspace Mismatch]"))
-                else "local"
-            )
-            target_switched = cur_target_tag != str(rec.get("brief_target_tag") or "local")
             last_brief_at = _safe_float(rec.get("last_brief_at"), 0.0)
             last_brief_turn = int(_safe_float(rec.get("last_brief_turn"), 0))
-            has_sections = isinstance(rec.get("brief_sections"), dict) and bool(rec.get("brief_sections"))
-            if checkpoint_offset is not None:
-                need_full = last_brief_at == 0.0 or not has_sections or target_switched
-            else:
-                need_full = (
-                    last_brief_at == 0.0
-                    or not has_sections
-                    or target_switched
-                    or (turn - last_brief_turn) >= BRIEF_COOLDOWN_TURNS
-                    or (cur_now - last_brief_at) >= BRIEF_COOLDOWN_SECS
-                )
-            rec["brief_target_tag"] = cur_target_tag
-            if need_full:
-                brief_text = full_brief
+            force_full = last_brief_at == 0.0 or (
+                checkpoint_offset is None
+                and ((turn - last_brief_turn) >= BRIEF_COOLDOWN_TURNS or (cur_now - last_brief_at) >= BRIEF_COOLDOWN_SECS)
+            )
+            is_short_ack = len((prompt or "").strip()) < SHORT_ACK_MAX_CHARS and not fresh_matches
+            brief_text, next_delta, emitted_full = _brief_module().apply_brief_delta(
+                rec,
+                full_brief,
+                parsed=parsed_brief,
+                force_full=force_full,
+                delta_header=delta_header,
+                is_short_ack=is_short_ack,
+            )
+            if emitted_full:
                 rec["last_brief_at"] = cur_now
                 rec["last_brief_turn"] = turn
-                rec["brief_static_sha"] = static_sha
-                rec["brief_sections"] = parsed_brief["sections"]
-                rec["seen_kb"] = list(parsed_brief["kb"])
-                rec["seen_decisions"] = list(parsed_brief["decisions"])
-                rec["seen_feedback"] = list(parsed_brief["feedback"])
-                rec["seen_conflicts"] = list(parsed_brief["conflicts"])
-            else:
-                is_short_ack = len((prompt or "").strip()) < SHORT_ACK_MAX_CHARS and not fresh_matches
-                prev_delta_state = {
-                    "sections": rec.get("brief_sections") or {},
-                    "seen_kb": list(rec.get("seen_kb") or []),
-                    "seen_decisions": list(rec.get("seen_decisions") or []),
-                    "seen_feedback": list(rec.get("seen_feedback") or []),
-                    "seen_conflicts": list(rec.get("seen_conflicts") or []),
-                }
-                brief_text, next_delta = render_delta(
-                    prev_delta_state,
-                    parsed_brief,
-                    delta_header=delta_header,
-                    is_short_ack=is_short_ack,
-                )
-                if brief_text and len(brief_text) >= len(full_brief):
-                    brief_text = full_brief
-                rec["brief_static_sha"] = static_sha
-                rec["brief_sections"] = next_delta["sections"]
-                rec["seen_kb"] = next_delta["seen_kb"]
-                rec["seen_decisions"] = next_delta["seen_decisions"]
-                rec["seen_feedback"] = next_delta["seen_feedback"]
-                rec["seen_conflicts"] = next_delta["seen_conflicts"]
+            rec["brief_target_tag"] = next_delta["target_tag"]
+            rec["brief_static_sha"] = static_sha
+            rec["brief_sections"] = next_delta["sections"]
+            rec["seen_kb"] = next_delta["seen_kb"]
+            rec["seen_decisions"] = next_delta["seen_decisions"]
+            rec["seen_feedback"] = next_delta["seen_feedback"]
+            rec["seen_conflicts"] = next_delta["seen_conflicts"]
 
         active_peers = _active_workspace_peers(state, session_id, cwd_digest, cur_now)
         prev_peers = set(rec.get("seen_peers") or [])
         new_peers = [p for p in active_peers if p not in prev_peers]
 
-        rec["turn"] = turn
-        rec["cwd_hash"] = cwd_digest
-        rec["human_active_at"] = cur_now
-        rec["seen_peers"] = active_peers
-        rec["last_prompt_sha"] = prompt_sha
-        rec["last_seen_at"] = cur_now
-        rec["skill_turns"] = skill_turns
+        rec.update(
+            turn=turn,
+            cwd_hash=cwd_digest,
+            human_active_at=cur_now,
+            seen_peers=active_peers,
+            last_prompt_sha=prompt_sha,
+            last_seen_at=cur_now,
+            skill_turns=skill_turns,
+        )
         if cur_brief_sig:
             rec["brief_mtime_sig"] = cur_brief_sig
         state[session_id] = rec
@@ -1406,7 +949,9 @@ def main(argv: list[str] | None = None) -> int:
     argv = filtered
     mode = argv[0] if argv else "test"
     if mode == "test":
-        print(message(route(" ".join(argv[1:]), load_triggers(roots_from_env()))) or "(no skill matched)")
+        triggers = load_triggers(roots_from_env())
+        prompt = " ".join(argv[1:])
+        print(_compose_skill_text(prompt, triggers, route(prompt, triggers), "") or "(no skill matched)")
         return 0
     try:
         payload = _decode_payload(sys.stdin.buffer.read())
