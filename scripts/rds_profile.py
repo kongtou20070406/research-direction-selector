@@ -206,6 +206,7 @@ _LINEAGE_PREFIXES = (
     (("kimi", "moonshot"), "moonshot-kimi"),
     (("llama",), "meta-llama"),
     (("mistral", "codestral"), "mistral"),
+    (("step-",), "stepfun"),
 )
 
 
