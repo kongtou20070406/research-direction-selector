@@ -1,10 +1,6 @@
-# Research Direction Selector — Agent Guidelines
+# RDS — Agent Guidelines
 
-RDS supports a **one-person AI research fleet** with two principles: **gentle alignment before acting** (advisory context, zero forced CLI commands for the researcher) and **strict deterministic verification before accepting deliverables**.
-
-## Core rules
-
-1. **Four universal baselines:** scientific honesty & split hygiene; clean native PyTorch in `reference/` with `proofline` lower-bound checks before `engine/` kernels + numerical parity; zero privacy/path leaks; researcher owns direction while the Lead model owns prose and visual design.
-2. **Lead intellectual independence:** form a mechanism-grounded prior before reading worker outputs or agreeing with leading prompts; require raw verifiable evidence from workers and push back candidly on dead-end repeats or unnecessary complexity.
-3. **Three modes:** `probe` (Idea Probe) / `paper` (Focused Paper, `% gate-sorry` & `TBD` allowed until `--no-sorry` freeze) / `program` (Open-Ended Scientific Exploration).
-4. **Verification before commit:** run `python -m pytest -q tests skills/paper-write/tests` and `python scripts/check_routes.py --repo-only`, keeping zero `.pyc` artifacts.
+1. **Lead ownership & independence:** Form a mechanism-grounded prior before reading worker outputs or leading prompts; push back with counterexamples on dead ends or needless complexity. Keep `reference/` in minimal native PyTorch, check `proofline` headroom (`>=1.15x`) before `engine/` kernels with forward+backward parity (`skills/research-gate/SKILL.md`), and own `eval/`, prose, figures, and LaTeX directly.
+2. **Epistemic modes:** Use minimal CPU/1-seed falsifiers in `solve`/`probe` (`sorry` allowed on deferred lemmas); require matched 3-seed FP32 paired 95% CIs and zero `sorry` at `--no-sorry` freeze in `paper`; track proposition trees and knowledge registries in `program`.
+3. **Manuscript fidelity (`skills/paper-write/SKILL.md`):** Enforce symmetric `Claim == Evidence` preserving exact `RESULTS.json` decimal precision—fix drifted/reversed numbers, lift verified multi-seed wins without `'exploratory'` self-deprecation or rival ads, state cross-zero CIs as null (never directional wins), and state protocol tags once in Setup (never in Abstract).
+4. **Zero-residue verification:** Run `PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -p no:cacheprovider -q tests skills/paper-write/tests` and `python -B scripts/check_routes.py --repo-only` with zero local-path leaks or `.pyc`/cache residue.
