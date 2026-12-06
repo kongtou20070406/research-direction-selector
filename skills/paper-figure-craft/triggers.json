@@ -1,15 +1,23 @@
 {
-  "why": "Routes paper figure design, coding, styling, and auditing work to paper-figure-craft without firing on prose mentions of figures.",
+  "why": "Routes paper figure design, coding, styling, and auditing work to paper-figure-craft without firing on prose mentions of figures, caption edits, or Mermaid handoff diagrams.",
   "keywords": [
     "画图", "出图", "配图", "重画", "示意图", "架构图", "流程图", "论文图",
-    "画.*图", "绘制.*图", "\\bteaser\\b", "\\bstoryboard\\b", "FIGURE_STORYBOARD",
-    "tikz", "matplotlib", "调色", "配色",
-    "draw.*figure", "plot.*figure", "render.*figure", "audit_figure_taste"
+    "(?:画|绘制)[^，。！？；,.!?;]{0,8}(?:论文|机制|架构|实验|对比|曲线|折线|散点|热力|消融|系统|示意|主)?图",
+    "(?:用\\s*)?matlab[^，。！？；,.!?;]{0,8}(?:画|绘|出图|曲线|柱状|热力|散点|折线|配色|子图)",
+    "\\bteaser\\b", "\\bstoryboard\\b", "FIGURE_STORYBOARD",
+    "\\btikz\\b", "\\bmatplotlib\\b", "调色", "配色",
+    "(?:draw|plot|render|generate)\\s+(?:a\\s+|the\\s+)?(?:paper\\s+)?(?:figure|plot|chart|diagram)",
+    "audit_figure_taste"
   ],
-  "paths": ["figures?/", "\\.(svg|pdf|png)\\b.*(图|fig)", "build_figure"],
-  "exclude": [],
+  "paths": ["figures?/", "\\.(svg|pdf|png)\\b.{0,12}(?:图|fig)", "build_figure"],
+  "exclude": [
+    "\\bmermaid\\b",
+    "数据流图",
+    "交接",
+    "caption.{0,8}(?:润色|改写?|修改|顺一下)"
+  ],
   "must_read": [
     "SKILL.md"
   ],
-  "then": "由主模型直接写绘图代码（按 references/narrative-and-show-workflow.md 4 阶段叙事与展示协议：先锁 FIGURE_STORYBOARD / Caption / Box-to-Object <=25% 拆空框；Type I 强制 LaTeX TikZ、Type II/III 用 Matplotlib 禁 DejaVu Sans 并绑定 references/palettes-and-typography.md 纯黑 #000000 与统一低饱和色盘）；经 v1->v2 audit_figure_taste.py 清零碰撞/字号问题后，再做 v2->v3 减法去 AI 终审。"
+  "then": "由主模型直接写绘图代码（按 references/narrative-and-show-workflow.md：Box-to-Object <=25%，Type I 用 LaTeX TikZ、Type II/III 用 Matplotlib + templates/mpl_nature_style.py 并绑 references/palettes-and-typography.md）；先跑 audit_figure_taste.py 清物理缺陷，再做 v2->v3 减法终审。"
 }

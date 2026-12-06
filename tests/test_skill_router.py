@@ -932,6 +932,49 @@ def test_per_turn_concurrent_skill_cap_and_explicit_name_override():
     assert "research-gate" not in [m["skill"] for m in three_explicit]
 
 
+def test_cjk_ascii_word_boundaries_and_subroute_require_skill():
+    # English \b keywords embedded in Chinese without spaces must match cleanly
+    assert "research-gate" in skills("帮我用triton融合这个算子加速")
+    assert "paper-write" in skills("帮我写rebuttal回应审稿人")
+    assert "paper-figure-craft" in skills("用matlab画一下loss对比曲线图")
+
+    # Non-paper prose/code/sync prompts must NOT fire paper-write OR its revise subroute
+    for non_paper in (
+        "最新版本论文怎么没有被同步到obelisk里",
+        "读一下这篇新出的ICML论文，帮我总结核心方法",
+        "帮我搜一下2025年关于世界模型的论文",
+        "把README润色一下，顺一下措辞",
+        "把代码打磨一下准备提交",
+        "帮我把这段代码冻结不要动",
+        "把结论发到群里",
+    ):
+        assert "paper-write" not in skills(non_paper), non_paper
+        assert "writing-craft.md#calm-revision-discipline" not in sr._turn_context(non_paper, ""), non_paper
+
+    # Non-LaTeX overflow & web layout must NOT fire latex-typeset
+    for non_typeset in (
+        "训练时梯度溢出NaN了怎么办",
+        "显存溢出了怎么排查",
+        "这个网页双栏布局有点怪",
+    ):
+        assert "latex-typeset" not in skills(non_typeset), non_typeset
+
+    # Mermaid handoff & cross-clause caption edits must NOT fire paper-figure-craft
+    assert "paper-figure-craft" not in skills("把Card 081交接给新窗口，画一下数据流图")
+    assert "research-gate" in skills("把Card 081交接给新窗口，画一下数据流图")
+    assert "handoff-archive.md#session-handoff-and-white-box-walkthrough" in sr._turn_context(
+        "把Card 081交接给新窗口，画一下数据流图", ""
+    )
+    assert "paper-figure-craft" not in skills("把前面画的辅助线删掉，再把图2的caption改一下")
+    assert "paper-write" in skills("把图1的caption润色一下")
+    assert "paper-figure-craft" not in skills("把图1的caption润色一下")
+
+    # Pre-coding probes & loss vetting must fire research-gate
+    assert "research-gate" in skills("帮我做个5分钟最小反例探针验证零残差假设")
+    assert "research-gate" in skills("这个loss设计合理吗？帮我先评审一下再写代码")
+
+
+
 
 
 

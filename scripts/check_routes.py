@@ -110,6 +110,66 @@ TRIGGER_NON_COLLISION_FIXTURES: tuple[tuple[str, tuple[str, ...], tuple[str, ...
         (),
         ("paper-figure-craft", "research-gate", "latex-typeset", "paper-write"),
     ),
+    (
+        "最新版本论文怎么没有被同步到obelisk里",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "读一下这篇新出的ICML论文，帮我总结核心方法",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "帮我搜一下2025年关于世界模型的论文",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "把README润色一下，顺一下措辞",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "把代码打磨一下准备提交，别把这段代码冻结了",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "训练时梯度溢出NaN和显存溢出怎么排查",
+        (),
+        ("latex-typeset", "paper-write", "paper-figure-craft"),
+    ),
+    (
+        "这个网页双栏布局有点怪",
+        (),
+        ("latex-typeset", "paper-write", "paper-figure-craft", "research-gate"),
+    ),
+    (
+        "把前面画的辅助线删掉，再把图2的caption改一下",
+        ("paper-write",),
+        ("paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "把Card 081交接给新窗口，画一下数据流图",
+        ("research-gate",),
+        ("paper-figure-craft", "paper-write", "latex-typeset"),
+    ),
+    (
+        "用matlab画一下loss对比曲线图",
+        ("paper-figure-craft",),
+        ("paper-write", "latex-typeset", "research-gate"),
+    ),
+    (
+        "帮我做个5分钟最小反例探针验证零残差假设",
+        ("research-gate",),
+        ("paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "帮我用triton融合这个算子加速",
+        ("research-gate",),
+        ("paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
 )
 
 _STOP_EN = {
@@ -407,8 +467,20 @@ def check_trigger_non_collisions(repo_skills: Path) -> list[str]:
             return []  # synthetic single-skill fixture dirs skip full-repo trigger matrix
         triggers[name] = json.loads(trig.read_text(encoding="utf-8-sig"))
 
+    cjk_l = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9_])")
+    cjk_r = re.compile(r"([A-Za-z0-9_])([\u4e00-\u9fff])")
+
     def _matches(patterns: list[str], text: str) -> bool:
-        return any(re.search(pat, text, re.I) for pat in patterns)
+        spaced: str | None = None
+        for pat in patterns:
+            target = text
+            if r"\b" in pat:
+                if spaced is None:
+                    spaced = cjk_r.sub(r"\1 \2", cjk_l.sub(r"\1 \2", text))
+                target = spaced
+            if re.search(pat, target, re.I):
+                return True
+        return False
 
     errors: list[str] = []
     for prompt, required, forbidden in TRIGGER_NON_COLLISION_FIXTURES:
@@ -465,6 +537,22 @@ def validate_trigger_subroutes(sdir: Path, trig: Path, cfg: dict) -> list[str]:
         cooldown = entry.get("cooldown_turns")
         if cooldown is not None and (isinstance(cooldown, bool) or not isinstance(cooldown, int) or cooldown < 0):
             errors.append(f"Subroute {tag} in {trig} has invalid cooldown_turns: {cooldown!r}")
+        req_skill = entry.get("require_skill")
+        if req_skill is not None and not isinstance(req_skill, bool):
+            errors.append(f"Subroute {tag} in {trig} has invalid require_skill (expected bool)")
+        sub_excl = entry.get("exclude")
+        if sub_excl is not None:
+            if not isinstance(sub_excl, list):
+                errors.append(f"Subroute {tag} in {trig} has invalid exclude (expected list)")
+            else:
+                for pat in sub_excl:
+                    if not isinstance(pat, str) or not pat.strip():
+                        errors.append(f"Subroute {tag} in {trig} has empty/non-string exclude regex: {pat!r}")
+                        continue
+                    try:
+                        re.compile(pat, re.I)
+                    except re.error as exc:
+                        errors.append(f"Subroute {tag} in {trig} has invalid exclude regex {pat!r}: {exc}")
 
         if "keywords" in entry:
             kws = entry["keywords"]

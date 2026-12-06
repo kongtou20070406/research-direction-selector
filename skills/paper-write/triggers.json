@@ -1,18 +1,25 @@
 {
-  "why": "Routes manuscript drafting, revision, blind review, and rebuttal work to paper-write without capturing pure figure drawing or pure LaTeX layout turns.",
+  "why": "Routes manuscript drafting, revision, blind review, and rebuttal work to paper-write without firing on paper reading, searching, syncing, code polishing, or pure layout/drawing turns.",
   "keywords": [
-    "论文", "摘要", "引言", "正文", "草稿", "改稿", "定稿", "封板", "冻结", "审稿", "审稿意见", "回复审稿", "rebuttal",
-    "review_panel", "润色", "顺一下", "顺平", "通读", "打磨", "补丁感", "审计腔", "挂\\s*arxiv",
-    "相关工作", "结论", "讨论与局限", "局限性", "定理叙述", "投稿", "camera[- ]ready", "顶会",
-    "\\babstract\\b", "\\bintroduction\\b", "\\bmanuscript\\b", "paper draft", "\\bthe paper\\b", "related work",
-    "\\bconclusion\\b", "\\blimitations?\\b", "revise (the|this) (section|paragraph|sentence)", "reviewer comments?",
-    "\\b(?:polish|tighten|de-?scar)\\b"
+    "(?:起草|撰?写|改写?|修改|重写|润色|顺一下|顺一遍|顺平|通读|打磨|精修|定稿|封板|审|压测|整理成).{0,10}(?:论文|摘要|引言|导言|正文|草稿|结论|局限性?|相关工作|章节|段落|第[一二三四五六七八九十\\d]+节|caption)",
+    "(?:论文|手稿|草稿|摘要|引言|导言|正文|结论|局限性?|相关工作|caption).{0,10}(?:起草|改写?|修改|重写|润色|顺一下|顺一遍|顺平|通读|打磨|精修|定稿|封板|审稿|投稿|不太顺|写得|改短)",
+    "论文(?:正文|草稿|初稿|终稿|手稿|章节|投稿)",
+    "latex.{0,6}草稿",
+    "摘要", "引言", "改稿", "封板", "审稿", "审稿意见", "回复审稿", "\\brebuttal\\b",
+    "review_panel", "freeze_review", "paper_gate", "补丁感", "去补丁", "审计腔",
+    "挂\\s*arxiv", "投\\s*arxiv", "--no-sorry",
+    "相关工作", "讨论与局限", "局限性", "定理叙述", "camera[- ]ready",
+    "\\babstract\\b", "\\bintroduction\\b", "\\bmanuscript\\b", "paper\\s+draft", "\\bthe\\s+paper\\b",
+    "related\\s+work", "\\blimitations?\\b", "reviewer\\s+comments?", "\\bde-?scar\\b",
+    "revise\\s+(?:the|this)\\s+(?:section|paragraph|sentence|abstract|intro|draft)",
+    "\\b(?:polish|tighten)\\s+(?:the\\s+)?(?:abstract|intro(?:duction)?|section|paragraph|prose|draft|manuscript|caption)\\b"
   ],
   "paths": ["sections_(en|zh)", "main_(en|zh)\\.tex", "0[0-8]_[a-z_]+\\.tex", "paper_gate", "论文草稿"],
   "exclude": [
-    "只画图", "only (draw|plot)",
-    "只(?:调|修|改)?排版", "only (typeset|layout)",
-    "layout[-_ ]?audit", "overfull\\s+hbox", "table\\s*overflow", "equation\\s*overflow", "float\\s*placement"
+    "只画图", "only\\s+(?:draw|plot)",
+    "只(?:调|修|改)?排版", "only\\s+(?:typeset|layout)",
+    "layout[-_ ]?audit", "overfull\\s+hbox", "table\\s*overflow", "equation\\s*overflow", "float\\s*placement",
+    "(?:搜|检索|找|同步).{0,8}论文", "\\bobelisk\\b", "\\breadme\\b"
   ],
   "must_read": [
     "SKILL.md",
@@ -38,6 +45,7 @@
     {
       "id": "revise",
       "label": "revise & de-scar",
+      "require_skill": true,
       "keywords": [
         "改稿", "润色", "顺一下", "顺一遍", "顺平", "通读", "打磨", "定稿", "封板",
         "去补丁", "补丁感", "过度防御", "审计腔", "心虚",

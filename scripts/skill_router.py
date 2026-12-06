@@ -117,11 +117,25 @@ def load_triggers(roots: list[Path]) -> dict[str, dict]:
     return out
 
 
+_CJK_ASCII_L = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9_])")
+_ASCII_CJK_R = re.compile(r"([A-Za-z0-9_])([\u4e00-\u9fff])")
+
+
+def _space_cjk_ascii(text: str) -> str:
+    return _ASCII_CJK_R.sub(r"\1 \2", _CJK_ASCII_L.sub(r"\1 \2", text))
+
+
 def _hits(patterns: list[str], text: str) -> list[str]:
+    spaced: str | None = None
     hits = []
     for pat in patterns:
+        target = text
+        if r"\b" in pat:
+            if spaced is None:
+                spaced = _space_cjk_ascii(text)
+            target = spaced
         try:
-            m = re.search(pat, text, re.I)
+            m = re.search(pat, target, re.I)
         except re.error:
             continue
         if m:
@@ -342,6 +356,7 @@ def evaluate_subroutes(
     cwd: str,
     read_root: Path | None = None,
     *,
+    all_matches: list[dict] | None = None,
     skill_turns: dict[str, int] | None = None,
     turn: int = 0,
 ) -> list[str]:
@@ -350,6 +365,7 @@ def evaluate_subroutes(
     if AUTOMATED.search(text):
         return []
     active_skills = {m["skill"] for m in active_matches}
+    matched_skills = {m["skill"] for m in (all_matches if all_matches is not None else active_matches)}
     state_cache: dict[str, bool] = {}
     out: list[str] = []
     for skill_name, cfg in triggers.items():
@@ -365,6 +381,11 @@ def evaluate_subroutes(
             sub_id = str(sub.get("id") or "").strip()
             ref = str(sub.get("ref") or "").strip()
             if not sub_id or not ref:
+                continue
+            if sub.get("require_skill") and skill_name not in matched_skills:
+                continue
+            sub_excl = sub.get("exclude")
+            if isinstance(sub_excl, list) and _hits(sub_excl, text):
                 continue
             kws = sub.get("keywords")
             explicit_hit = bool(_hits(kws, text)) if isinstance(kws, list) else False
@@ -403,12 +424,13 @@ def _compose_skill_text(
     cwd: str,
     read_root: Path | None = None,
     *,
+    all_matches: list[dict] | None = None,
     skill_turns: dict[str, int] | None = None,
     turn: int = 0,
 ) -> str:
     skill_text = message(matches, read_root) if matches else ""
     sub_lines = evaluate_subroutes(
-        prompt, triggers, matches, cwd, read_root, skill_turns=skill_turns, turn=turn
+        prompt, triggers, matches, cwd, read_root, all_matches=all_matches, skill_turns=skill_turns, turn=turn
     )
     if sub_lines:
         sub_block = "\n".join(sub_lines)
@@ -776,7 +798,7 @@ def _turn_context_for_session(
         for m in fresh_matches:
             skill_turns[m["skill"]] = turn
         skill_text = _compose_skill_text(
-            prompt, triggers, fresh_matches, cwd, read_root, skill_turns=skill_turns, turn=turn
+            prompt, triggers, fresh_matches, cwd, read_root, all_matches=matches, skill_turns=skill_turns, turn=turn
         )
 
         brief_text = ""
