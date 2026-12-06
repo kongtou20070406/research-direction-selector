@@ -62,6 +62,21 @@ _PLAN_NOTE_RE = re.compile(r"[；;][^；;]*(?:拟吸纳|待验证|计划).*$")
 SECTION_AGE_RE = re.compile(r"\|\s*(?:just now|\d+[mh] ago)\s*\|")
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
 _PATCHES_LABEL = "Project Patches (.agents/patches/)"
+_RDS_ROOT = Path(__file__).resolve().parents[1]
+_MISMATCH_PREFIX_ZH = "[工作区错位提示]"
+_MISMATCH_PREFIX_EN = "[Workspace Mismatch]"
+_IGNORED_PATH_PARTS = frozenset({
+    ".gemini", ".claude", ".codex", ".config", ".cache", ".local", ".obsidian",
+    "appdata", "antigravity", "brain", "private_refs", "知识库",
+})
+_DELIMITED_PATH_RE = re.compile(r"`([^`\r\n]{3,})`|\"([^\"\r\n]{3,})\"|'([^'\r\n]{3,})'")
+_WIN_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:file:///)?([A-Za-z]:[\\/][^\s`\"'<>|*?，。；：！？、“”‘’（）【】《》()\[\]{},;]+)"
+)
+_POSIX_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/])(?:file://)?(/(?:[^\s`\"'<>|*?，。；：！？、“”‘’（）【】《》()\[\]{},;/]+/)+"
+    r"[^\s`\"'<>|*?，。；：！？、“”‘’（）【】《》()\[\]{},;/]*)"
+)
 _STATE_SECTION_KEYS = ("checklist", "status", "sessions", "notebook", "patches")
 _PROTECTED_KB_TOP_K = 3
 _PROTECTED_KB_KINDS = frozenset({"dead_end", "primitive", "asset"})
@@ -162,6 +177,217 @@ def find_config(cwd: str | Path | None) -> Path | None:
     return _find_registered_config(directory)
 
 
+def _extract_prompt_path_tokens(prompt: str) -> list[str]:
+    text = prompt or ""
+    if not text:
+        return []
+    raw_tokens: list[str] = []
+    for m in _DELIMITED_PATH_RE.finditer(text):
+        span = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if re.match(r"^(?:file:///)?[A-Za-z]:[\\/]", span) or re.match(r"^(?:file://)?/[^/\s]+/", span):
+            raw_tokens.append(span)
+    for m in _WIN_ABS_PATH_RE.finditer(text):
+        raw_tokens.append(m.group(1))
+    for m in _POSIX_ABS_PATH_RE.finditer(text):
+        raw_tokens.append(m.group(1))
+    return list(dict.fromkeys(raw_tokens))
+
+
+def _resolve_existing_prompt_path(raw: str) -> Path | None:
+    s = raw.strip()
+    if s.lower().startswith("file:///") and len(s) > 9 and s[9] == ":":
+        s = s[8:]
+    elif s.lower().startswith("file://"):
+        s = s[7:]
+    while len(s) > 3 and s[-1] in ".,;:!?)]}":
+        s = s[:-1]
+    if os.name == "nt":
+        if s.startswith("/"):
+            wsl = re.match(r"^/mnt/([A-Za-z])/(.*)$", s)
+            win_uri = re.match(r"^/([A-Za-z]:[\\/].*)$", s)
+            if wsl:
+                s = f"{wsl.group(1).upper()}:/{wsl.group(2)}"
+            elif win_uri:
+                s = win_uri.group(1)
+            else:
+                return None
+        elif not re.match(r"^[A-Za-z]:[\\/]", s):
+            return None
+    else:
+        if not s.startswith("/") or s.startswith("//") or len(Path(s).parts) < 3:
+            return None
+    for candidate_str in (s, re.sub(r"[\u4e00-\u9fff]+$", "", s)):
+        if not candidate_str or (os.name == "nt" and len(candidate_str) <= 3):
+            continue
+        try:
+            p = Path(candidate_str)
+            if p.exists():
+                return p.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _pytest_sandbox_root(path: Path) -> Path | None:
+    parts = path.parts
+    for idx, part in enumerate(parts):
+        if part.startswith("pytest-") and idx + 1 < len(parts):
+            return Path(*parts[: idx + 2])
+    return None
+
+
+def _is_ignored_foreign_path(cand: Path, cwd_root: Path) -> bool:
+    if cand == cwd_root or cand.is_relative_to(cwd_root):
+        return True
+    rds_root = _RDS_ROOT.resolve()
+    if cand == rds_root or cand.is_relative_to(rds_root):
+        return True
+    prof_path = rds_profile.resolve_profile_path()
+    if prof_path is not None:
+        try:
+            prof_resolved = prof_path.resolve()
+            prof_dir = prof_resolved.parent
+            if cand == prof_resolved or (
+                (cand == prof_dir or cand.is_relative_to(prof_dir)) and not cwd_root.is_relative_to(prof_dir)
+            ):
+                return True
+        except OSError:
+            pass
+    vault_raw = rds_profile.profile_str("vault", "").strip()
+    if vault_raw:
+        try:
+            vault_dir = Path(vault_raw).expanduser().resolve()
+            if cand == vault_dir or cand.is_relative_to(vault_dir):
+                return True
+        except OSError:
+            pass
+
+    common: Path | None = None
+    try:
+        common = Path(os.path.commonpath([str(cand), str(cwd_root)]))
+    except ValueError:
+        common = None
+    pytest_root = _pytest_sandbox_root(cand)
+
+    if pytest_root is not None and cand != pytest_root and cand.is_relative_to(pytest_root):
+        rel_parts = cand.relative_to(pytest_root).parts
+    elif common is not None and len(common.parts) > 1:
+        rel_parts = cand.relative_to(common).parts
+    else:
+        try:
+            sys_tmp = Path(tempfile.gettempdir()).resolve()
+            if (cand == sys_tmp or cand.is_relative_to(sys_tmp)) and not cwd_root.is_relative_to(sys_tmp):
+                return True
+        except OSError:
+            pass
+        for posix_tmp in ("/tmp", "/var/tmp", "/private/tmp"):
+            tp = Path(posix_tmp)
+            if (cand == tp or cand.is_relative_to(tp)) and not cwd_root.is_relative_to(tp):
+                return True
+        try:
+            home = Path.home().resolve()
+            if cand.is_relative_to(home) and not cwd_root.is_relative_to(home):
+                hparts = cand.relative_to(home).parts
+                if hparts and hparts[0].startswith("."):
+                    return True
+        except OSError:
+            pass
+        rel_parts = cand.parts[1:]
+
+    if rel_parts and rel_parts[0].lower() in {"temp", "tmp"}:
+        return True
+    for idx, part in enumerate(rel_parts):
+        low = part.lower()
+        if low in _IGNORED_PATH_PARTS:
+            return True
+        if low == ".agents":
+            # Home/shared ~/.agents (e.g. ~/.agents/skills) is ignored; <repo>/.agents/brief.json is allowed only inside a repo.
+            if idx == 0 or (idx + 1 < len(rel_parts) and rel_parts[idx + 1].lower() == "skills"):
+                return True
+            agents_anc = next((p for p in (cand, *cand.parents) if p.name.lower() == ".agents"), None)
+            if agents_anc is None or not (agents_anc / "brief.json").is_file():
+                return True
+        elif part.startswith(".") and low != ".git":
+            return True
+    return False
+
+
+def _walk_up_project_root(cand: Path, cwd_root: Path) -> Path | None:
+    start = cand if cand.is_dir() else cand.parent
+    stop_dirs: set[Path] = {Path(start.anchor)}
+    for special in (Path.home(), Path(tempfile.gettempdir())):
+        try:
+            stop_dirs.add(special.resolve())
+        except OSError:
+            pass
+    try:
+        common = Path(os.path.commonpath([str(start), str(cwd_root)]))
+        stop_dirs.add(common)
+        stop_dirs.update(common.parents)
+    except ValueError:
+        pass
+    pytest_root = _pytest_sandbox_root(start)
+    if pytest_root is not None:
+        stop_dirs.add(pytest_root)
+        stop_dirs.update(pytest_root.parents)
+
+    chain: list[Path] = []
+    cur = start
+    while cur not in stop_dirs and cur.parent != cur:
+        if not cur.name.startswith("."):
+            chain.append(cur)
+        cur = cur.parent
+
+    for d in chain:
+        if (d / ".agents" / "brief.json").is_file() or (d / ".git").exists():
+            return d
+    for d in chain:
+        if (d / "pyproject.toml").is_file() or (d / "src").is_dir():
+            return d
+    reg_brief = _find_registered_config(start)
+    if reg_brief is not None:
+        return reg_brief.parent.parent.resolve()
+    return None
+
+
+def detect_foreign_project_root(prompt: str, cwd_project_root: Path) -> Path | None:
+    """Return a single distinct existing foreign project root targeted by prompt, else None."""
+    tokens = _extract_prompt_path_tokens(prompt)
+    if not tokens:
+        return None
+    try:
+        cwd_root = Path(cwd_project_root).resolve()
+    except OSError:
+        return None
+    cwd_cfg = find_config(cwd_root)
+    foreign_roots: set[Path] = set()
+    for raw in tokens:
+        resolved = _resolve_existing_prompt_path(raw)
+        if resolved is None or _is_ignored_foreign_path(resolved, cwd_root):
+            continue
+        proj_root = _walk_up_project_root(resolved, cwd_root)
+        if proj_root is None or proj_root == cwd_root or proj_root.is_relative_to(cwd_root):
+            continue
+        if cwd_cfg is not None and find_config(proj_root) == cwd_cfg:
+            continue
+        foreign_roots.add(proj_root)
+    if len(foreign_roots) == 1:
+        return next(iter(foreign_roots))
+    return None
+
+
+def _format_workspace_mismatch(cwd_project_root: Path, foreign_root: Path) -> str:
+    if rds_profile.profile_str("locale", "en").strip().lower() == "zh":
+        return (
+            f"{_MISMATCH_PREFIX_ZH} 当前窗口目录为 {cwd_project_root.name}，但任务指向 {foreign_root}；"
+            f"已停注 {cwd_project_root.name} 台账（建议后续在 {foreign_root} 打开独立窗口）。"
+        )
+    return (
+        f"{_MISMATCH_PREFIX_EN} Current workspace is {cwd_project_root.name}, but prompt targets {foreign_root}; "
+        f"suppressed {cwd_project_root.name} ledger (open {foreign_root} in its own window)."
+    )
+
+
 def _read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8-sig")
@@ -212,7 +438,15 @@ def _format_kb_entry(entry: dict) -> str:
     return f"- {entry['id']}［{TYPES[entry['kind']]}］{stmt}（{scope}）"
 
 
-def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: str = "") -> list[str]:
+def _knowledge_rows(
+    paths: list[str],
+    root: Path,
+    prompt: str,
+    *,
+    project_name: str = "",
+    cross_only: bool = False,
+    extra_self_names: tuple[str, ...] = (),
+) -> list[str]:
     if not paths:
         return []
     knowledge = _knowledge()
@@ -231,15 +465,19 @@ def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: 
             is_own_registry = reg_path.stem != "跨项目" and (
                 reg_path.resolve().is_relative_to(resolved_root)
                 or _is_self_source(reg_path.stem, pnorm)
+                or any(_is_self_source(reg_path.stem, n) for n in extra_self_names)
             )
             is_shared = not is_own_registry
         except (OSError, UnicodeError, SystemExit):
             continue  # The registry CLI raises SystemExit on malformed JSONL.
         for idx_item, item in enumerate(loaded):
-            is_self = _is_self_source(str(item.get("source", "")), pnorm)
+            src_str = str(item.get("source", ""))
+            is_self = _is_self_source(src_str, pnorm) or any(_is_self_source(src_str, n) for n in extra_self_names)
             if is_shared and is_self:
                 continue
             is_cross = is_shared or (item.get("kind") == "asset" and not is_self)
+            if cross_only and (not is_cross or is_self):
+                continue
             cleaned = dict(item)
             cleaned["_brief_key"] = f"{idx_file}:{idx_item}:{item.get('id', '')}"
             cleaned["_is_cross"] = is_cross
@@ -301,7 +539,7 @@ def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: 
         top_k.sort(key=lambda h: (h[1].get("kind") != "dead_end", -h[0], h[1].get("id", "")))
         return [_format_kb_entry(entry) for _, entry in [*top_k, *tail]]
 
-    if resolved_regs and _is_research_coding_prompt(prompt):
+    if not cross_only and resolved_regs and _is_research_coding_prompt(prompt):
         own_dead = [e for e in own_entries if e.get("status") == "active" and e.get("kind") == "dead_end"]
         picked = list(reversed(own_dead[-2:]))
         primary_reg = resolved_regs[0].as_posix()
@@ -459,6 +697,8 @@ def _fit(
     sessions: list[str] | tuple[str, ...] = (),
     notebook: list[str] | tuple[str, ...] = (),
     patches: list[str] | tuple[str, ...] = (),
+    *,
+    prefix_warning: str = "",
 ) -> str:
     max_chars = rds_profile.profile_int("max_chars", MAX_CHARS)
     title = rds_profile.profile_str("title", TITLE)
@@ -478,7 +718,7 @@ def _fit(
     patch_lines = list(patches)
 
     def render() -> str:
-        sections = [title, checklist]
+        sections = [prefix_warning, title, checklist]
         session_lines = [*conflict_lines, *normal_sessions]
         for label, lines in (
             ("STATUS 自动区", status.splitlines()),
@@ -536,16 +776,17 @@ def _fit(
         result = render()
     if len(result) > max_chars:
         # A project can supply more fixed text than the entire budget; preserve active conflict alerts within max_chars.
+        warn_len = (len(prefix_warning) + 2) if prefix_warning else 0
         conflict_section = "\n".join(["活跃并行会话（勿撞文件/GPU/Git）", *conflict_lines]) if conflict_lines else ""
-        if len(conflict_section) > max_chars - len(title) - len(reminder) - 6:
-            cap = max(0, max_chars - len(title) - len(reminder) - 6)
+        if len(conflict_section) > max_chars - warn_len - len(title) - len(reminder) - 6:
+            cap = max(0, max_chars - warn_len - len(title) - len(reminder) - 6)
             conflict_section = conflict_section[:cap].rstrip()
         status_section = f"STATUS 自动区\n{status}" if status else ""
-        room = max_chars - len(title) - len(reminder) - len(conflict_section) - 2 * (1 + bool(checklist) + bool(status) + bool(conflict_section))
+        room = max_chars - warn_len - len(title) - len(reminder) - len(conflict_section) - 2 * (1 + bool(checklist) + bool(status) + bool(conflict_section))
         room = max(0, room)
         checklist = checklist[:room - min(len(status_section), room // 2)].rstrip()
         status_section = status_section[:max(0, room - len(checklist))].rstrip()
-        result = "\n\n".join(filter(None, [title, checklist, status_section, conflict_section, reminder]))
+        result = "\n\n".join(filter(None, [prefix_warning, title, checklist, status_section, conflict_section, reminder]))
     return result
 
 
@@ -580,17 +821,7 @@ def _focus(cfg: dict, root: Path) -> str:
     return ""
 
 
-def build(prompt: str, cwd: str | Path | None) -> str:
-    if _automated().search(prompt):
-        return ""
-    path = find_config(cwd)
-    if path is None:
-        return ""
-    try:
-        cfg = _load_config(path)
-    except (OSError, ValueError):
-        return ""
-    root = path.parent.parent
+def _render_configured_brief(cfg: dict, root: Path, prompt: str, *, prefix_warning: str = "") -> str:
     query = _knowledge()._tokens(prompt)
     memory_dir = cfg.get("memory_dir")
     raw_checklist = cfg.get("checklist", "")
@@ -620,7 +851,53 @@ def build(prompt: str, cwd: str | Path | None) -> str:
         _session_rows(root),
         _notebook_rows(cfg, root),
         _patch_rows(root),
+        prefix_warning=prefix_warning,
     )
+
+
+def build(prompt: str, cwd: str | Path | None) -> str:
+    if _automated().search(prompt):
+        return ""
+    path = find_config(cwd)
+    if path is None:
+        return ""
+    try:
+        cfg = _load_config(path)
+    except (OSError, ValueError):
+        return ""
+    root = path.parent.parent
+    cwd_resolved = Path(cwd).resolve() if cwd else root
+    foreign_root = detect_foreign_project_root(prompt, root)
+    if foreign_root is not None and not cwd_resolved.is_relative_to(foreign_root):
+        warning = _format_workspace_mismatch(root, foreign_root)
+        foreign_cfg_path = foreign_root / ".agents" / "brief.json"
+        if not foreign_cfg_path.is_file():
+            foreign_cfg_path = _find_registered_config(foreign_root)
+        if foreign_cfg_path is not None:
+            try:
+                f_cfg = _load_config(foreign_cfg_path)
+                return _render_configured_brief(f_cfg, foreign_cfg_path.parent.parent, prompt, prefix_warning=warning)
+            except (OSError, ValueError):
+                pass
+        cwd_proj = str(cfg.get("project") or root.name).strip()
+        cross_kb = _knowledge_rows(
+            cfg.get("knowledge", []),
+            root,
+            prompt,
+            project_name=foreign_root.name,
+            cross_only=True,
+            extra_self_names=(cwd_proj, root.name),
+        )
+        if not cross_kb:
+            return warning
+        max_chars = rds_profile.profile_int("max_chars", MAX_CHARS)
+        kb_block = "\n".join(["知识库（已有原语优先复用，与本轮相关的禁区不要重复）", *cross_kb])
+        combined = f"{warning}\n\n{kb_block}"
+        while len(combined) > max_chars and cross_kb:
+            cross_kb.pop()
+            combined = f"{warning}\n\n" + "\n".join(["知识库（已有原语优先复用，与本轮相关的禁区不要重复）", *cross_kb]) if cross_kb else warning
+        return combined
+    return _render_configured_brief(cfg, root, prompt)
 
 
 def parse_sections(brief_text: str) -> dict[str, object]:
@@ -667,7 +944,7 @@ def parse_sections(brief_text: str) -> dict[str, object]:
         if not lines:
             continue
         first = lines[0]
-        if idx == 0 and (first == title or first == TITLE):
+        if idx in (0, 1) and len(lines) == 1 and (first == title or first == TITLE):
             continue
         if idx == len(blocks) - 1 and reminder and block.strip() == reminder.strip():
             continue
@@ -846,16 +1123,20 @@ def build_delta(
         store = {}
 
     parsed = parse_sections(full)
+    first_ln = full.splitlines()[0] if full else ""
+    target_tag = first_ln if first_ln.startswith((_MISMATCH_PREFIX_ZH, _MISMATCH_PREFIX_EN)) else "local"
     rec = store.get(session)
     need_full = (
         not isinstance(rec, dict)
         or not isinstance(rec.get("sections"), dict)
         or (bool(cycle) and rec.get("cycle") != cycle)
+        or rec.get("target_tag", "local") != target_tag
     )
     if need_full:
         out = full
         next_rec: dict[str, object] = {
             "cycle": cycle,
+            "target_tag": target_tag,
             "sections": parsed["sections"],
             "seen_kb": list(parsed["kb"]),  # type: ignore[arg-type]
             "seen_decisions": list(parsed["decisions"]),  # type: ignore[arg-type]
@@ -866,7 +1147,7 @@ def build_delta(
         out, next_state = render_delta(rec, parsed, delta_header=delta_header)
         if out and len(out) >= len(full):
             out = full
-        next_rec = {"cycle": cycle or str(rec.get("cycle") or ""), **next_state}
+        next_rec = {"cycle": cycle or str(rec.get("cycle") or ""), "target_tag": target_tag, **next_state}
 
     now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
     next_rec["updated_at"] = now_ts

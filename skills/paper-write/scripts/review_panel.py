@@ -10,7 +10,7 @@ Default mode (`--personas calibrated`, **1 LLM call total**) follows the validat
 
 Accepts compiled `.pdf` manuscripts (via PyMuPDF), `.tex` files/directories, or `.md` drafts:
 
-    python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML]
+    python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--cross-family]
     python skills/paper-write/scripts/review_panel.py <paper_dir> --out-dir <out> --personas fair,hostile [--triage-only]
 """
 
@@ -215,6 +215,32 @@ def _resolve_calibrator_model(raw_model: str) -> str:
     if cand == "review-calibrator" and resolved == "review-calibrator":
         return rds_profile.role_model("editorial-reviewer")
     return resolved
+
+
+def _resolve_cross_family_model(raw_model: str) -> str:
+    cand = (raw_model or "cross-family-reviewer").strip() or "cross-family-reviewer"
+    resolved = rds_profile.role_model(cand, skill="paper-write")
+    if resolved == "cross-family-reviewer":
+        return os.environ.get("RDS_CROSS_FAMILY_MODEL", "step-5").strip() or "step-5"
+    return resolved
+
+
+def _check_cross_family_lineage(primary_model: str, cross_model: str) -> tuple[str, str, bool, str | None]:
+    l1 = rds_profile.model_lineage(primary_model, skill="paper-write")
+    l2 = rds_profile.model_lineage(cross_model, skill="paper-write")
+    independent = bool(l1 and l2 and l1 != l2)
+    warning: str | None = None
+    if l1 and l2 and l1 == l2:
+        warning = (
+            f"WARNING: primary ({primary_model}) and cross-family ({cross_model}) share identical vendor lineage "
+            f"'{l1}'; pass a distinct model family via --cross-model for independent calibration."
+        )
+    elif not independent:
+        warning = (
+            f"WARNING: cross-family lineage independence unverified "
+            f"(primary={primary_model}:{l1 or 'unknown'}, cross_family={cross_model}:{l2 or 'unknown'})."
+        )
+    return l1, l2, independent, warning
 
 
 def _discover_story_spine(target: Path, repo: Path) -> str:
@@ -533,6 +559,7 @@ def _run_persona(
     timeout: int,
     runner,
     manuscript_sha: str = "",
+    family_slot: str = "primary",
 ) -> dict:
     # Remove any stale report from an earlier run before invoking the subprocess so a crash never reuses old output.
     prior_backup: bytes | None = None
@@ -557,6 +584,8 @@ def _run_persona(
             out_file.with_suffix(".prev.json").write_bytes(prior_backup)
         return {
             "persona": persona,
+            "family_slot": family_slot,
+            "model_used": model,
             "ok": False,
             "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:400],
             "report_file": str(out_file),
@@ -566,6 +595,8 @@ def _run_persona(
     if parsed is None:
         return {
             "persona": persona,
+            "family_slot": family_slot,
+            "model_used": model,
             "ok": False,
             "error": "reviewer did not return parseable JSON",
             "raw_excerpt": raw[:400],
@@ -575,6 +606,8 @@ def _run_persona(
     if norm is None:
         return {
             "persona": persona,
+            "family_slot": family_slot,
+            "model_used": model,
             "ok": False,
             "error": "reviewer returned incomplete JSON (requires valid score_6/score_10 and decision/one_line_summary)",
             "raw_excerpt": raw[:400],
@@ -582,6 +615,15 @@ def _run_persona(
         }
     if manuscript_sha:
         norm["manuscript_sha"] = manuscript_sha
+    norm["family_slot"] = family_slot
+    norm["model_used"] = model
+    if family_slot == "cross_family":
+        stamped_raw = dict(parsed)
+        if manuscript_sha:
+            stamped_raw["manuscript_sha"] = manuscript_sha
+        stamped_raw["family_slot"] = "cross_family"
+        stamped_raw["model_used"] = model
+        out_file.write_text(json.dumps(stamped_raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     norm["ok"] = True
     norm["report_file"] = str(out_file)
     return norm
@@ -620,7 +662,7 @@ def _apply_landing_zone_isolation(ob: dict) -> dict:
     combined = f"{issue} {fix}"
     is_fatal_overclaim = severity == "fatal" and bool(_OVERCLAIM_OR_FACTUAL_RE.search(combined))
     if (
-        str(out.get("persona") or "") == "hostile"
+        str(out.get("persona") or "") in ("hostile", "cross_family")
         and not is_fatal_overclaim
         and (_HIGH_SALIENCE_LOC_RE.search(loc) or _HIGH_SALIENCE_LOC_RE.search(fix))
         and _CAVEAT_PRESCRIPTION_RE.search(combined)
@@ -770,7 +812,7 @@ def _dedup_raw_objections(raw_objections: list[dict]) -> list[dict]:
 
     clusters: list[dict] = []
     sev_rank = {"fatal": 0, "major": 1, "minor": 2}
-    persona_rank = {"calibrated": 0, "fair": 0, "hostile": 1, "friendly": 2}
+    persona_rank = {"calibrated": 0, "cross_family": 0, "fair": 0, "hostile": 1, "friendly": 2}
 
     for item in indexed:
         toks = _token_set(f"{item.get('issue', '')} {item.get('location', '')}")
@@ -838,7 +880,7 @@ def _enforce_human_readability_veto(triaged_item: dict) -> dict:
     )
 
     if bucket in ("REAL_DEFECT", "CLARITY_SHIELD"):
-        if _UNDERSHRINK_VETO_RE.search(action) and not is_factual_bug and not is_legit_single_seed:
+        if (_UNDERSHRINK_VETO_RE.search(action) or _UNDERSHRINK_VETO_RE.search(issue)) and not is_factual_bug and not is_legit_single_seed:
             item["bucket"] = "HUMAN_TOXIC_NITPICK"
             item["vetoed_undershrink"] = True
             item["surgical_action_or_reason"] = (
@@ -855,7 +897,7 @@ def _enforce_human_readability_veto(triaged_item: dict) -> dict:
             return item
         if bucket == "CLARITY_SHIELD":
             item["net_word_delta_cap"] = 0
-            if _HIGH_SALIENCE_LOC_RE.search(home) and _CAVEAT_PRESCRIPTION_RE.search(combined) and not is_factual_bug:
+            if (_HIGH_SALIENCE_LOC_RE.search(home) or _HIGH_SALIENCE_LOC_RE.search(action)) and _CAVEAT_PRESCRIPTION_RE.search(combined) and not is_factual_bug:
                 item["canonical_home"] = "Method / Experimental Setup (state once; forbidden in Abstract/Conclusion/Fig. 1)"
                 item["rerouted_from_high_salience"] = True
     item["bucket"] = bucket
@@ -1050,7 +1092,7 @@ def _finalize_ac_triage(
 ) -> dict:
     by_id = {item["id"]: item for item in deduped_objections}
     sev_rank = {"fatal": 0, "major": 1, "minor": 2}
-    persona_rank = {"ac_calibrator": 0, "calibrated": 0, "fair": 1, "friendly": 2, "hostile": 3}
+    persona_rank = {"ac_calibrator": 0, "calibrated": 0, "cross_family": 0, "fair": 1, "friendly": 2, "hostile": 3}
 
     seen_ids: set[str] = set()
     vetted: list[dict] = []
@@ -1424,6 +1466,8 @@ def _triage_from_single_calibrated_review(
     venue: str,
     manuscript: str = "",
     prior_round_count: int = 0,
+    persona_label: str = "calibrated",
+    source: str = "single_pass_calibrated",
 ) -> dict:
     """Zero-extra-LLM-call AC triage & mechanical veto directly from the 1-pass `calibrated` 6-point review."""
     tier_key, _ = _venue_tier_guide(venue)
@@ -1444,11 +1488,12 @@ def _triage_from_single_calibrated_review(
             "merged_ids": item.get("merged_ids", [item["id"]]),
             "bucket": bucket,
             "severity": sev,
-            "persona": "calibrated",
+            "persona": persona_label,
             "issue": issue,
             "location": item.get("location", ""),
             "canonical_home": item.get("landing_zone") or item.get("location") or "Target section",
             "surgical_action_or_reason": fix,
+            "rerouted_from_high_salience": bool(item.get("rerouted_from_high_salience", False)),
             "net_word_delta_cap": 0 if bucket == "CLARITY_SHIELD" else None,
         })
 
@@ -1473,7 +1518,7 @@ def _triage_from_single_calibrated_review(
         venue=venue,
         tier_key=tier_key,
         prior_round_count=prior_round_count,
-        source="single_pass_calibrated",
+        source=source,
         manuscript=manuscript,
     )
     if s6 is not None:
@@ -1486,6 +1531,224 @@ def _triage_from_single_calibrated_review(
     out["top_focus_edit"] = str(cal_review.get("top_focus_edit") or "").strip()
     out["one_lever_for_plus_one"] = str(cal_review.get("one_lever_for_plus_one") or "").strip()
     return out
+
+
+def _build_cross_family_comparison(
+    primary_triage: dict,
+    cross_review: dict,
+    cross_triage: dict | None,
+    *,
+    primary_model: str,
+    cross_model: str,
+    l1: str,
+    l2: str,
+    lineage_independent: bool,
+    lineage_warning: str | None,
+) -> dict:
+    """Compare primary vs secondary family votes, isolate consensus vs single-family blockers, and cap merged actions."""
+    p_s6 = primary_triage.get("score_6")
+    p_s10 = _parse_score(primary_triage.get("calibrated_score_10"))
+    p_dec = str(primary_triage.get("calibrated_decision") or "")
+
+    cross_ok = bool(cross_review.get("ok")) and isinstance(cross_triage, dict)
+    c_s6 = cross_triage.get("score_6") if cross_ok and cross_triage else None
+    c_s10 = _parse_score(cross_triage.get("calibrated_score_10")) if cross_ok and cross_triage else None
+    c_dec = str((cross_triage or {}).get("calibrated_decision") or cross_review.get("decision") or "") if cross_ok else "ERROR"
+
+    delta_s6 = round(float(c_s6) - float(p_s6), 2) if (p_s6 is not None and c_s6 is not None) else None
+    delta_s10 = round(float(c_s10) - float(p_s10), 2) if (p_s10 is not None and c_s10 is not None) else None
+
+    p_approved = [dict(x) for x in (primary_triage.get("approved_actions") or [])]
+    c_approved = [dict(x) for x in ((cross_triage.get("approved_actions") or []) if cross_triage else [])]
+
+    p_toks = [_token_set(f"{x.get('issue', '')} {x.get('location', '')}") for x in p_approved]
+    c_toks = [_token_set(f"{x.get('issue', '')} {x.get('location', '')}") for x in c_approved]
+
+    cand_pairs: list[tuple[float, int, int]] = []
+    for pi, tp in enumerate(p_toks):
+        for ci, tc in enumerate(c_toks):
+            union = tp | tc
+            sim = (len(tp & tc) / len(union)) if union else 0.0
+            same_restore = (
+                p_approved[pi].get("bucket") == "RESTORE_STRENGTH"
+                and c_approved[ci].get("bucket") == "RESTORE_STRENGTH"
+            )
+            if sim >= 0.28 or (same_restore and sim >= 0.20):
+                cand_pairs.append((sim, pi, ci))
+    cand_pairs.sort(key=lambda t: (-t[0], t[1], t[2]))
+
+    matched_p: set[int] = set()
+    matched_c: set[int] = set()
+    consensus_blockers: list[dict] = []
+    bucket_rank = {"REAL_DEFECT": 0, "RESTORE_STRENGTH": 1, "CLARITY_SHIELD": 2}
+    sev_rank = {"fatal": 0, "major": 1, "minor": 2}
+
+    for sim, pi, ci in cand_pairs:
+        if pi in matched_p or ci in matched_c:
+            continue
+        matched_p.add(pi)
+        matched_c.add(ci)
+        pa, ca = p_approved[pi], c_approved[ci]
+        p_key = (bucket_rank.get(pa.get("bucket", ""), 2), sev_rank.get(pa.get("severity", "major"), 1))
+        c_key = (bucket_rank.get(ca.get("bucket", ""), 2), sev_rank.get(ca.get("severity", "major"), 1))
+        chosen = dict(ca if c_key < p_key else pa)
+        chosen["families"] = ["primary", "cross_family"]
+        chosen["consensus"] = True
+        chosen["similarity"] = round(sim, 2)
+        chosen["secondary_issue"] = ca.get("issue", "")
+        consensus_blockers.append(chosen)
+
+    primary_only = [
+        dict(pa, families=["primary"], consensus=False)
+        for pi, pa in enumerate(p_approved)
+        if pi not in matched_p
+    ]
+    cross_only = [
+        dict(ca, families=["cross_family"], consensus=False)
+        for ci, ca in enumerate(c_approved)
+        if ci not in matched_c
+    ]
+
+    all_cands = [*consensus_blockers, *primary_only, *cross_only]
+    merged_real = [x for x in all_cands if x.get("bucket") == "REAL_DEFECT"]
+    merged_prose = [x for x in all_cands if x.get("bucket") != "REAL_DEFECT"]
+    merged_real.sort(key=lambda x: (0 if x.get("consensus") else 1, sev_rank.get(x.get("severity", "major"), 1)))
+    merged_prose.sort(key=lambda x: (
+        0 if x.get("consensus") else 1,
+        bucket_rank.get(x.get("bucket", ""), 2),
+        sev_rank.get(x.get("severity", "major"), 1),
+        0 if "primary" in (x.get("families") or []) else 1,
+    ))
+    prose_slots = max(0, MAX_APPROVED_ACTIONS - len(merged_real))
+    merged_approved = [*merged_real, *merged_prose[:prose_slots]]
+    quarantined_cross = [dict(q) for q in ((cross_triage.get("quarantined_nitpicks") or []) if cross_triage else [])]
+
+    return {
+        "enabled": True,
+        "ok": cross_ok,
+        "primary_model": primary_model,
+        "cross_model": cross_model,
+        "lineages": {"primary": l1, "cross_family": l2},
+        "lineage_independent": lineage_independent,
+        "warning": lineage_warning,
+        "report_file": cross_review.get("report_file"),
+        "primary": {
+            "model": primary_model,
+            "lineage": l1,
+            "score_6": p_s6,
+            "score_10": p_s10,
+            "decision": p_dec,
+            "verdict": primary_triage.get("verdict"),
+            "value_alignment": primary_triage.get("value_alignment"),
+        },
+        "cross_family": {
+            "model": cross_model,
+            "lineage": l2,
+            "ok": cross_ok,
+            "score_6": c_s6,
+            "score_10": c_s10,
+            "decision": c_dec,
+            "verdict": cross_triage.get("verdict") if cross_triage else None,
+            "value_alignment": cross_triage.get("value_alignment") if cross_triage else None,
+            "plain_essence": str(cross_review.get("plain_essence") or "").strip(),
+            "one_line_summary": str(cross_review.get("one_line_summary") or "").strip(),
+            "top_focus_edit": str(cross_review.get("top_focus_edit") or "").strip(),
+            "one_lever_for_plus_one": str(cross_review.get("one_lever_for_plus_one") or "").strip(),
+            "error": cross_review.get("error") if not cross_ok else None,
+        },
+        "score_delta": {
+            "score_6": delta_s6,
+            "score_10": delta_s10,
+        },
+        "consensus_blockers": consensus_blockers,
+        "primary_only_blockers": primary_only,
+        "cross_family_only_blockers": cross_only,
+        "merged_approved_actions": merged_approved,
+        "quarantined_nitpicks": quarantined_cross,
+        "counts": {
+            "consensus": len(consensus_blockers),
+            "primary_only": len(primary_only),
+            "cross_family_only": len(cross_only),
+            "merged_approved": len(merged_approved),
+            "cross_quarantined_nitpicks": cross_triage["counts"]["quarantined_nitpicks"] if cross_triage else 0,
+            "cross_vetoed_undershrink": cross_triage["counts"]["vetoed_undershrink"] if cross_triage else 0,
+        },
+    }
+
+
+def _render_cross_family_md(cf: dict) -> list[str]:
+    lins = cf.get("lineages") or {}
+    p_info = cf.get("primary") or {}
+    c_info = cf.get("cross_family") or {}
+    deltas = cf.get("score_delta") or {}
+    p_s6 = f"{p_info['score_6']}/6" if p_info.get("score_6") is not None else "—"
+    c_s6 = f"{c_info['score_6']}/6" if c_info.get("score_6") is not None else "—"
+    p_s10 = f"{p_info['score_10']}/10" if p_info.get("score_10") is not None else "—"
+    c_s10 = f"{c_info['score_10']}/10" if c_info.get("score_10") is not None else "—"
+    d6 = f"{deltas['score_6']:+g}" if deltas.get("score_6") is not None else "—"
+    d10 = f"{deltas['score_10']:+g}" if deltas.get("score_10") is not None else "—"
+
+    sec = [
+        "",
+        "## Cross-Family Calibration (Primary vs. Secondary Family)",
+        "",
+        f"- **Lineage Pair**: `{lins.get('primary') or 'unknown'}` (`{cf.get('primary_model', '?')}`) vs. "
+        f"`{lins.get('cross_family') or 'unknown'}` (`{cf.get('cross_model', '?')}`) · "
+        f"**Lineage Independent**: `{cf.get('lineage_independent', False)}`",
+        f"- **Score Delta (`cross_family - primary`)**: `score_6: {d6}` · `score_10: {d10}`",
+    ]
+    if cf.get("warning"):
+        sec.append(f"- **Lineage Warning**: **{cf['warning']}**")
+    if not cf.get("ok"):
+        sec.append(f"- **Secondary Review Error**: `{c_info.get('error') or 'failed'}`")
+    sec.extend([
+        "",
+        "| Family Slot | Model | Lineage | 6-Pt Score | 10-Pt Score | Decision |",
+        "|---|---|---|---:|---:|---|",
+        f"| Primary | `{cf.get('primary_model', '?')}` | `{lins.get('primary') or 'unknown'}` | {p_s6} | {p_s10} | {p_info.get('decision') or '—'} |",
+        f"| Secondary (`cross_family`) | `{cf.get('cross_model', '?')}` | `{lins.get('cross_family') or 'unknown'}` | {c_s6} | {c_s10} | {c_info.get('decision') or '—'} |",
+        "",
+    ])
+    consensus = cf.get("consensus_blockers") or []
+    p_only = cf.get("primary_only_blockers") or []
+    c_only = cf.get("cross_family_only_blockers") or []
+    merged = cf.get("merged_approved_actions") or []
+    sec.append(f"- **Shared / Consensus Macro Blockers (`{len(consensus)}`)**:")
+    if not consensus:
+        sec.append("  - None (no overlapping macro blockers across families).")
+    else:
+        for item in consensus:
+            sec.append(f"  - `[{item.get('bucket')} · {str(item.get('severity', 'major')).upper()}]` {item.get('issue', '')}")
+    sec.append(
+        f"- **Single-Family-Only Items (`primary={len(p_only)}`, `cross_family={len(c_only)}`)**:"
+    )
+    if not p_only and not c_only:
+        sec.append("  - None.")
+    else:
+        for item in p_only:
+            sec.append(f"  - *Primary-only* (`{item.get('bucket')}`): {item.get('issue', '')}")
+        for item in c_only:
+            sec.append(f"  - *Secondary-only* (`{item.get('bucket')}`): {item.get('issue', '')}")
+    sec.append(f"- **Merged Approved Actions (`{len(merged)} <= {MAX_APPROVED_ACTIONS}`)**:")
+    if not merged:
+        sec.append("  - None — zero approved blockers across both families.")
+    else:
+        for idx, item in enumerate(merged, 1):
+            fams = "+".join(item.get("families") or ["primary"])
+            home = item.get("canonical_home") or item.get("location") or "Target section"
+            sec.append(
+                f"  {idx}. **[{item.get('bucket')} · {str(item.get('severity', 'major')).upper()} · {fams}]** "
+                f"{item.get('issue', '')} → *{home}*: {item.get('surgical_action_or_reason', '—')}"
+            )
+    q_cross = cf.get("quarantined_nitpicks") or []
+    if q_cross:
+        sec.append(f"- **Secondary Quarantined / Vetoed Prescriptions (`{len(q_cross)}`)**:")
+        for q in q_cross[:6]:
+            sec.append(
+                f"  - ~~`{q.get('id', '?')}` (`cross_family`, {q.get('severity', '?')})~~: "
+                f"{q.get('issue', '')[:140]} → *{q.get('surgical_action_or_reason', 'quarantined')}*"
+            )
+    return sec
 
 
 def render_summary_md(summary: dict) -> str:
@@ -1559,6 +1822,9 @@ def render_summary_md(summary: dict) -> str:
                 f"| {r['persona']} | {sc_disp} | {r.get('decision', '—')} | "
                 f"{r.get('confidence_5', '—')}/5 | {str(r.get('one_line_summary', '')).replace('|', '/')} |"
             )
+    cf = summary.get("cross_family_comparison")
+    if isinstance(cf, dict) and cf.get("enabled"):
+        lines.extend(_render_cross_family_md(cf))
     ratchet = summary.get("score_ratchet")
     if isinstance(ratchet, dict):
         lines.extend(["", "## Score Ratchet (vs Prior Panel)", ""])
@@ -1658,11 +1924,19 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
     repo = (args.repo.expanduser().resolve(strict=True) if args.repo
             else (target.parent if target.is_file() else target))
     manuscript, files, sha = collect_manuscript(target, max_chars=args.max_chars)
-    resolved_model = rds_profile.role_model(args.model)
+    resolved_model = rds_profile.role_model(args.model, skill="paper-write")
     calibrator_model = _resolve_calibrator_model(getattr(args, "calibrator_model", "review-calibrator"))
     no_calibrate = bool(getattr(args, "no_calibrate", False))
     triage_only = bool(getattr(args, "triage_only", False))
+    cross_family_flag = bool(getattr(args, "cross_family", False))
+    raw_cross_model = getattr(args, "cross_model", "cross-family-reviewer") or "cross-family-reviewer"
+    cross_model = _resolve_cross_family_model(raw_cross_model)
     out_dir = args.out_dir.expanduser().resolve()
+    cross_rf = out_dir / "review_cross_family.json"
+    cross_family_active = cross_family_flag if not triage_only else bool(cross_family_flag or cross_rf.is_file())
+    l1, l2, lineage_independent, lineage_warning = (
+        _check_cross_family_lineage(resolved_model, cross_model) if cross_family_active else ("", "", False, None)
+    )
     no_ratchet = bool(getattr(args, "no_ratchet", False))
     raw_prior = getattr(args, "prior_panel", None)
     prior_path: Path | None = None
@@ -1680,20 +1954,41 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
         p: build_prompt(p, manuscript, venue=args.venue, sha=sha, focus=args.focus, story_spine=story_spine)
         for p in personas
     }
+    cross_prompt = (
+        prompts.get("calibrated")
+        or build_prompt("calibrated", manuscript, venue=args.venue, sha=sha, focus=args.focus, story_spine=story_spine)
+    ) if cross_family_active else ""
     single_pass_plan = personas == ["calibrated"]
     if args.dry_run:
-        print(json.dumps({
+        if cross_family_active and lineage_warning:
+            print(lineage_warning, file=sys.stderr)
+        dry_payload = {
             "target": str(target), "repo": str(repo), "files": files, "manuscript_sha": sha,
             "model": resolved_model,
             "calibrator_model": None if (no_calibrate or single_pass_plan) else calibrator_model,
-            "llm_calls_planned": (0 if triage_only else len(personas)) + (0 if (no_calibrate or single_pass_plan) else 1),
+            "cross_family": cross_family_active,
+            "cross_model": cross_model if cross_family_active else None,
+            "lineages": {"primary": l1, "cross_family": l2} if cross_family_active else None,
+            "lineage_independent": lineage_independent if cross_family_active else None,
+            "lineage_warning": lineage_warning if cross_family_active else None,
+            "llm_calls_planned": (
+                (0 if triage_only else len(personas) + (1 if cross_family_active else 0))
+                + (0 if (no_calibrate or single_pass_plan) else 1)
+            ),
             "venue": args.venue, "personas": personas, "effort": effective_effort,
             "triage_only": triage_only,
             "out_dir": str(out_dir), "prior_panel": str(prior_path) if prior_path else None,
-            "prompt_chars": {k: len(v) for k, v in prompts.items()},
-        }, ensure_ascii=False, indent=2))
+            "prompt_chars": {
+                **{k: len(v) for k, v in prompts.items()},
+                **({"cross_family": len(cross_prompt)} if cross_family_active else {}),
+            },
+        }
+        print(json.dumps(dry_payload, ensure_ascii=False, indent=2))
         return 0
+    if cross_family_active and lineage_warning and not triage_only:
+        print(lineage_warning, file=sys.stderr)
     out_dir.mkdir(parents=True, exist_ok=True)
+    cross_review: dict | None = None
     if triage_only:
         existing_summary_sha = ""
         existing_summary_file = out_dir / "panel_summary.json"
@@ -1730,22 +2025,61 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
                 reviews.append(norm)
         if not reviews:
             raise ValueError(f"--triage-only found no valid review_<persona>.json files in {out_dir}")
+        if cross_family_active:
+            if not cross_rf.is_file():
+                raise ValueError(f"--triage-only --cross-family found no review_cross_family.json in {out_dir}")
+            parsed_cf = extract_json_payload(cross_rf.read_text(encoding="utf-8-sig", errors="replace"))
+            if isinstance(parsed_cf, dict):
+                rec_cf_sha = str(parsed_cf.get("manuscript_sha") or "").strip()
+                if rec_cf_sha and rec_cf_sha != sha:
+                    raise ValueError(
+                        f"--triage-only refused stale {cross_rf.name} (recorded manuscript_sha={rec_cf_sha} != current {sha}); "
+                        "re-run without --triage-only after editing the manuscript"
+                    )
+            norm_cf = _normalize_parsed_review(parsed_cf, "calibrated") if isinstance(parsed_cf, dict) else None
+            if norm_cf is None:
+                raise ValueError(f"--triage-only found invalid JSON in {cross_rf}")
+            if raw_cross_model == "cross-family-reviewer" and isinstance(parsed_cf, dict) and parsed_cf.get("model_used"):
+                cross_model = str(parsed_cf["model_used"]).strip() or cross_model
+            l1, l2, lineage_independent, lineage_warning = _check_cross_family_lineage(resolved_model, cross_model)
+            if lineage_warning:
+                print(lineage_warning, file=sys.stderr)
+            norm_cf["manuscript_sha"] = sha
+            norm_cf["family_slot"] = "cross_family"
+            norm_cf["model_used"] = cross_model
+            norm_cf["ok"] = True
+            norm_cf["report_file"] = str(cross_rf)
+            cross_review = norm_cf
     else:
         for p, txt in prompts.items():
             (out_dir / f"prompt_{p}.md").write_text(txt, encoding="utf-8")
-        with ThreadPoolExecutor(max_workers=min(3, len(personas))) as pool:
+        if cross_family_active:
+            (out_dir / "prompt_cross_family.md").write_text(cross_prompt, encoding="utf-8")
+        total_jobs = len(personas) + (1 if cross_family_active else 0)
+        with ThreadPoolExecutor(max_workers=min(4, total_jobs)) as pool:
             futs = [
                 pool.submit(
                     _run_persona, p, prompts[p], repo=repo, model=resolved_model, effort=effective_effort,
                     out_file=out_dir / f"review_{p}.json", timeout=args.timeout, runner=runner,
-                    manuscript_sha=sha,
+                    manuscript_sha=sha, family_slot="primary",
                 )
                 for p in personas
             ]
+            cf_fut = (
+                pool.submit(
+                    _run_persona, "calibrated", cross_prompt, repo=repo, model=cross_model, effort=effective_effort,
+                    out_file=cross_rf, timeout=args.timeout, runner=runner,
+                    manuscript_sha=sha, family_slot="cross_family",
+                )
+                if cross_family_active
+                else None
+            )
             reviews = [f.result() for f in futs]
+            if cf_fut is not None:
+                cross_review = cf_fut.result()
 
     sev_rank = {"fatal": 0, "major": 1, "minor": 2}
-    persona_rank = {"calibrated": 0, "fair": 0, "hostile": 1, "friendly": 2}
+    persona_rank = {"calibrated": 0, "cross_family": 0, "fair": 0, "hostile": 1, "friendly": 2}
     objections = []
     for r in reviews:
         if not r.get("ok"):
@@ -1790,6 +2124,37 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
         )
     (out_dir / "ac_triage.json").write_text(json.dumps(ac_triage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    cross_family_comparison: dict | None = None
+    if cross_family_active and cross_review is not None:
+        cross_objections: list[dict] = []
+        if cross_review.get("ok"):
+            for ob in cross_review.get("objections") or []:
+                if isinstance(ob, dict):
+                    cross_objections.append(_apply_landing_zone_isolation(dict(ob, persona="cross_family")))
+            cross_objections.sort(key=lambda o: sev_rank.get(str(o.get("severity", "major")).lower(), 1))
+            cross_triage = _triage_from_single_calibrated_review(
+                cross_review,
+                cross_objections,
+                venue=args.venue,
+                manuscript=manuscript,
+                prior_round_count=prior_rounds,
+                persona_label="cross_family",
+                source="cross_family_calibrated",
+            )
+        else:
+            cross_triage = None
+        cross_family_comparison = _build_cross_family_comparison(
+            ac_triage,
+            cross_review,
+            cross_triage,
+            primary_model=resolved_model,
+            cross_model=cross_model,
+            l1=l1,
+            l2=l2,
+            lineage_independent=lineage_independent,
+            lineage_warning=lineage_warning,
+        )
+
     summary = {
         "target": str(target),
         "files": files,
@@ -1800,6 +2165,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "reviews": reviews,
         "ac_triage": ac_triage,
+        "cross_family_comparison": cross_family_comparison,
         "score_ratchet": None,
         "prioritized_objections": objections,
     }
@@ -1844,7 +2210,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
         summary["score_ratchet"] = ratchet
         summary_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         summary_md.write_text(render_summary_md(summary), encoding="utf-8")
-    ok_all = all(r.get("ok") for r in reviews)
+    ok_all = all(r.get("ok") for r in reviews) and (cross_review is None or bool(cross_review.get("ok")))
     s6_tag = f"score_6={ac_triage['score_6']}/6 " if ac_triage.get("score_6") is not None else ""
     print(
         f"PANEL {'OK' if ok_all else 'PARTIAL'} sha={sha} gate={ac_triage['verdict']} "
@@ -1860,6 +2226,11 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
             print(f"  {r['persona']:8s}  {r.get('score_10', '?')}/10  {r.get('decision', '?')}")
         else:
             print(f"  {r['persona']:8s}  ERROR: {r.get('error', '?')}")
+    if cross_review is not None:
+        if cross_review.get("ok"):
+            print(f"  cross     {cross_review.get('score_10', '?')}/10  {cross_review.get('decision', '?')}  ({cross_model})")
+        else:
+            print(f"  cross     ERROR: {cross_review.get('error', '?')}  ({cross_model})")
     strict_ratchet = bool(getattr(args, "strict_ratchet", False)) and not getattr(args, "allow_regression", False)
     if ratchet and ratchet.get("regressions"):
         msg = "SCORE RATCHET NOTE: " + ", ".join(ratchet["regressions"])
@@ -1886,6 +2257,10 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     )
     ap.add_argument("--venue", default="ICML", help="target venue name (e.g. ICML, NeurIPS, ICLR, ICME)")
     ap.add_argument("--model", default="independent-reviewer")
+    ap.add_argument("--cross-family", action="store_true",
+                    help="opt-in dual-family blind review running 1 calibrated pass on a secondary vendor lineage")
+    ap.add_argument("--cross-model", default="cross-family-reviewer",
+                    help="secondary reviewer role/model used when --cross-family is enabled")
     ap.add_argument("--calibrator-model", default="review-calibrator",
                     help="Stage-2 AC filter & score-calibration model role (defaults to review-calibrator -> editorial-reviewer)")
     ap.add_argument("--no-calibrate", action="store_true",

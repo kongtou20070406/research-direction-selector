@@ -822,3 +822,164 @@ def test_knowledge_ingest_markdown_and_from_card_cli(tmp_path, capsys):
     assert kn.main(["check", str(local_reg), str(shared_reg)]) == 0
 
 
+def test_detect_foreign_project_root_positive_and_ignore_rules(tmp_path, monkeypatch):
+    cwd_root = tmp_path / "ocean_sim"
+    (cwd_root / "src").mkdir(parents=True)
+    configure(cwd_root, {"project": "ocean_sim", "checklist": "- Ocean checklist"})
+
+    foreign_git = tmp_path / "signal_eval"
+    (foreign_git / ".git").mkdir(parents=True)
+    manifest = foreign_git / "data" / "split_manifest.json"
+    write(manifest, '{"splits": []}\n')
+
+    foreign_pyproj = tmp_path / "advisor_pkg"
+    write(foreign_pyproj / "pyproject.toml", "[project]\nname = 'advisor'\n")
+    write(foreign_pyproj / "src" / "main.py", "print('ok')\n")
+
+    vault_dir = tmp_path / "vault_root"
+    kb_file = vault_dir / "知识库" / "_数据" / "shared.jsonl"
+    write(kb_file, "{}\n")
+
+    prof_dir = tmp_path / "profile_store"
+    prof_file = prof_dir / "profile.json"
+    collab_ref = prof_dir / "private_refs" / "COLLABORATION.md"
+    write(collab_ref, "# Rules\n")
+    write(prof_file, json.dumps({"locale": "zh", "vault": vault_dir.as_posix()}, ensure_ascii=False))
+    monkeypatch.setenv("RDS_PROFILE", str(prof_file))
+
+    brain_note = tmp_path / ".gemini" / "antigravity" / "brain" / "conv1" / "plan.md"
+    write(brain_note, "# Plan\n")
+    appdata_log = tmp_path / "AppData" / "Local" / "run.log"
+    write(appdata_log, "log\n")
+    shared_skill = tmp_path / ".agents" / "skills" / "demo" / "SKILL.md"
+    write(shared_skill, "---\nname: demo\n---\n")
+
+    # 1. Single foreign repo mentioned via root + nested file (with Chinese punctuation & mixed slashes)
+    p_single = f"工作区 `{foreign_git}`，请检查 {manifest.as_posix()}，顺便看{foreign_git}的代码"
+    assert experience_brief.detect_foreign_project_root(p_single, cwd_root) == foreign_git.resolve()
+
+    # 2. Mentioning rds-v7 helper script alongside foreign repo still resolves to the single foreign repo
+    rds_doctor = experience_brief._RDS_ROOT / "scripts" / "doctor.py"
+    p_with_rds = f"用 {rds_doctor} 检查 {foreign_pyproj.as_posix()}/src/main.py"
+    assert experience_brief.detect_foreign_project_root(p_with_rds, cwd_root) == foreign_pyproj.resolve()
+
+    # 3. Ignored paths: cwd itself, rds-v7, profile/private_refs, Vault/知识库, .gemini/brain, AppData, .agents, nonexistent
+    for ignored_prompt in (
+        f"检查当前仓库 {cwd_root / 'src'}",
+        f"运行 {rds_doctor}",
+        f"读取 {prof_file} 与 {collab_ref}",
+        f"同步 {kb_file}",
+        f"查看 {brain_note} 和 {appdata_log} 以及 {shared_skill}",
+        f"打开不存在的路径 {(tmp_path / 'ghost_repo' / 'src' / 'app.py').as_posix()}",
+    ):
+        assert experience_brief.detect_foreign_project_root(ignored_prompt, cwd_root) is None, ignored_prompt
+
+    # 4. Multiple distinct foreign repos in one comparison prompt -> ambiguous, returns None
+    p_multi = f"对比 {foreign_git} 与 {foreign_pyproj / 'src' / 'main.py'}"
+    assert experience_brief.detect_foreign_project_root(p_multi, cwd_root) is None
+
+
+def test_foreign_workspace_mismatch_suppresses_cwd_ledger_and_switches_cleanly(tmp_path, monkeypatch):
+    from scripts import sessions
+
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_mismatch.json"))
+    cwd_root = tmp_path / "ocean_sim"
+    cwd_root.mkdir()
+    own_kb = cwd_root / "ocean_kb.jsonl"
+    cross_kb = tmp_path / "跨项目.jsonl"
+    write(own_kb, json.dumps({
+        "id": "K-001", "kind": "dead_end", "statement": "潜航器水动力 alpha 禁区",
+        "scope": "ocean_sim", "status": "active", "evidence": ["card/001"], "source": "ocean_sim", "date": "2026-12-01",
+    }, ensure_ascii=False) + "\n")
+    write(cross_kb, json.dumps({
+        "id": "X-008", "kind": "asset", "statement": "跨项目频谱 kalman alpha 校验原语",
+        "scope": "通用信号处理", "status": "active", "evidence": ["note.md"], "source": "ext_lab",
+        "date": "2026-12-02", "tags": ["alpha", "kalman"],
+    }, ensure_ascii=False) + "\n")
+    write(cwd_root / "NOTEBOOK.md", "# Ocean Notebook\n## Verified\n- Submarine hull damping gamma=0.25\n")
+    write(cwd_root / "STATUS.md", "<!-- START -->\n- 进行中：071 潜航器规划\n<!-- END -->\n")
+    write(cwd_root / ".agents" / "patches" / "sub_patch.py", "# ocean patch\n")
+    sessions.claim(cwd_root, "sess-sub", task="Submarine eval", scope=["ocean_pkg/"])
+    configure(cwd_root, {
+        "project": "ocean_sim",
+        "mode": "program",
+        "checklist": "- 潜航器专属门禁",
+        "notebook": "NOTEBOOK.md",
+        "status": {"file": "STATUS.md", "start": "<!-- START", "end": "<!-- END"},
+        "knowledge": ["ocean_kb.jsonl", str(cross_kb)],
+    })
+
+    # Unconfigured foreign repo (has .git + data file, no .agents/brief.json)
+    unconf_repo = tmp_path / "signal_eval"
+    (unconf_repo / ".git").mkdir(parents=True)
+    split_json = unconf_repo / "data" / "split_manifest.json"
+    write(split_json, "{}\n")
+
+    # Configured foreign repo (has its own .agents/brief.json + NOTEBOOK.md + STATUS.md)
+    conf_repo = tmp_path / "advisor_app"
+    (conf_repo / "src").mkdir(parents=True)
+    write(conf_repo / "NOTEBOOK.md", "# Advisor Notebook\n## Core\n- Advisor tariff table invariant\n")
+    write(conf_repo / "STATUS.md", "<!-- START -->\n- 进行中：ADV-03\n<!-- END -->\n")
+    configure(conf_repo, {
+        "project": "advisor_app",
+        "mode": "paper",
+        "checklist": "- Advisor checklist",
+        "notebook": "NOTEBOOK.md",
+        "status": {"file": "STATUS.md", "start": "<!-- START", "end": "<!-- END"},
+        "knowledge": [],
+    })
+
+    # ZH locale check
+    prof_zh = tmp_path / "prof_zh.json"
+    write(prof_zh, json.dumps({"locale": "zh"}, ensure_ascii=False))
+    monkeypatch.setenv("RDS_PROFILE", str(prof_zh))
+
+    # 1a. Unconfigured foreign repo with no KB match -> exact 1-line warning, zero ocean_sim leak
+    b_unconf_plain = experience_brief.build(f"工作区 `{unconf_repo}`，读取 `{split_json}`", cwd_root)
+    expected_warn_zh = (
+        f"[工作区错位提示] 当前窗口目录为 ocean_sim，但任务指向 {unconf_repo.resolve()}；"
+        f"已停注 ocean_sim 台账（建议后续在 {unconf_repo.resolve()} 打开独立窗口）。"
+    )
+    assert b_unconf_plain == expected_warn_zh
+    for leak in ("Submarine", "071 潜航器", "潜航器专属门禁", "sub_patch.py", "sess-sub", "K-001"):
+        assert leak not in b_unconf_plain
+
+    # 1b. Unconfigured foreign repo with cross-project KB hit -> 1-line warning + cross-project KB only
+    b_unconf_kb = experience_brief.build(f"工作区 `{unconf_repo}`，检查 alpha kalman `{split_json}`", cwd_root)
+    assert b_unconf_kb.startswith(expected_warn_zh)
+    assert "X-008" in b_unconf_kb
+    for leak in ("Submarine", "071 潜航器", "K-001", "sub_patch.py", "sess-sub"):
+        assert leak not in b_unconf_kb
+
+    # 2. Configured foreign repo -> prepends 1-line warning AND builds foreign repo's brief within MAX_CHARS
+    b_conf = experience_brief.build(f"修改 {conf_repo / 'src'} 下的模块", cwd_root)
+    assert b_conf.startswith(f"[工作区错位提示] 当前窗口目录为 ocean_sim，但任务指向 {conf_repo.resolve()}")
+    assert "Advisor tariff table invariant" in b_conf and "ADV-03" in b_conf and "Advisor checklist" in b_conf
+    assert len(b_conf) <= experience_brief.MAX_CHARS
+    for leak in ("Submarine", "071 潜航器", "潜航器专属门禁", "sub_patch.py", "sess-sub"):
+        assert leak not in b_conf
+
+    # 3. English fallback when locale != "zh"
+    monkeypatch.delenv("RDS_PROFILE", raising=False)
+    b_en = experience_brief.build(f"Inspect {split_json}", cwd_root)
+    assert b_en.startswith(f"[Workspace Mismatch] Current workspace is ocean_sim, but prompt targets {unconf_repo.resolve()}")
+    assert "Submarine" not in b_en
+
+    # 4. Multi-turn agy_hook session switches cleanly without bogus [已移除] diffs
+    monkeypatch.setenv("RDS_PROFILE", str(prof_zh))
+    sid = "conv-ws-switch"
+    t1 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "查看潜航器状态", "invocationNum": "0", "cwd": str(cwd_root)})
+    m1 = t1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Submarine hull damping" in m1
+
+    t2 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": f"工作区 `{unconf_repo}`，看 `{split_json}`", "invocationNum": "0", "cwd": str(cwd_root)})
+    m2 = t2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[工作区错位提示]" in m2
+    assert "Submarine" not in m2 and "[已移除]" not in m2
+
+    t3 = skill_router.agy_hook({"conversationId": sid, "lastUserInput": "回到当前项目查看进展", "invocationNum": "0", "cwd": str(cwd_root)})
+    m3 = t3["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Submarine hull damping" in m3 and "[工作区错位提示]" not in m3
+
+
+

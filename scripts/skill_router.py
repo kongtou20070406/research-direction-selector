@@ -102,11 +102,342 @@ _estimate_tokens_from_slice = _srt._estimate_tokens_from_slice
 estimate_active_context = _srt.estimate_active_context
 should_auto_compact = _srt.should_auto_compact
 
+_STANDING_SWARM_NAME_RE = re.compile(
+    r"^(?:(?:swarm[_-])?(?:monitor|narrator)|stall[_-]?monitor)(?:-\d+)?$", re.I
+)
+_STANDING_SWARM_ROLE_RE = re.compile(
+    r"(?:^|[\s(])(?:(?:swarm[_-])?(?:monitor|narrator)|stall[\s_-]+monitor)(?:-\d+)?(?:$|[\s)])", re.I
+)
+_SWARM_WORKER_ROLE_RE = re.compile(r"swarm\s+worker\s*\(\s*([a-z0-9_-]+)\s*\)", re.I)
+_STANDING_SWARM_PROMPT_RE = re.compile(
+    r"\b(?:stall\s+monitor|swarm_monitor|swarm_narrator)\b|"
+    r"You\s+are\s+(?:this\s+swarm's\s+)?(?:stall\s+)?(?:monitor|narrator)(?:-\d+)?\b",
+    re.I,
+)
+_QUOTED_SPAN_RE = re.compile(r"`[^`\r\n]*`|\"[^\"\r\n]*\"")
+_COORD_DONE_POST_RE = re.compile(r"^\s*(?:@[A-Za-z0-9_-]+\s+)*\[done\](?:\s|:|$)", re.I)
+_SUBAGENT_ID_RE = re.compile(r'"conversation(?:Id|_id)"\s*:\s*"([^"\s]+)"')
+_MSG_SENDER_RE = re.compile(r"\bsender=([^\s]+)")
+_SWARM_KILLED_INLINE_RE = re.compile(
+    r'"name"\s*:\s*"([a-z0-9_-]+)"[^{}]{0,200}?"killed"\s*:\s*true|'
+    r'"killed"\s*:\s*true[^{}]{0,200}?"name"\s*:\s*"([a-z0-9_-]+)"',
+    re.I,
+)
+_BG_TASK_START_STR_RE = re.compile(r'Tool is running as a background task with task id:\s*([^\s"]+)')
+_BG_TASK_DONE_STR_RE = re.compile(
+    r'(?:Task id "?([^"\s]+)"? finished|Killed task\s+([^\s"]+)|Task "?([^"\s]+)"? cancelled)'
+)
+_NON_BLOCKING_TOOLS = frozenset({"update_steps", "update_focus"})
+_MIDRUN_LINE_HINTS = (
+    b'"PLANNER_RESPONSE"',
+    b'"USER_INPUT"',
+    b'"SYSTEM_MESSAGE"',
+    b'"TOOL_CALL"',
+    b"status",
+    b"members",
+    b"messages",
+    b"subagent",
+    b"background task",
+    b"finished",
+    b"Killed task",
+    b"cancelled",
+    b"killed",
+)
+
+
+def _unwrap_tool_arg(val: object) -> object:
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+            try:
+                return json.loads(s) if s[0] == '"' else s[1:-1]
+            except ValueError:
+                return s[1:-1]
+        if s.startswith(("{", "[")):
+            try:
+                return json.loads(s)
+            except ValueError:
+                return s
+    return val
+
+
+def _is_standing_swarm_daemon(name: str = "", role: str = "", prompt_text: str = "") -> bool:
+    clean_name = (name or "").strip()
+    if clean_name:
+        return bool(_STANDING_SWARM_NAME_RE.match(clean_name))
+    clean_role = (role or "").strip()
+    if clean_role:
+        if _STANDING_SWARM_NAME_RE.match(clean_role) or _STANDING_SWARM_ROLE_RE.search(clean_role):
+            return True
+        worker_m = _SWARM_WORKER_ROLE_RE.search(clean_role)
+        if worker_m:
+            return bool(_STANDING_SWARM_NAME_RE.match(worker_m.group(1)))
+    lead = _QUOTED_SPAN_RE.sub(" ", (prompt_text or "").lstrip()[:320])
+    return bool(lead and _STANDING_SWARM_PROMPT_RE.search(lead))
+
+
+def _extract_trailing_json_obj(text: str) -> dict | None:
+    if "{" not in text or len(text) > 131072:
+        return None
+    for ln in reversed(text.splitlines()):
+        s = ln.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
+    return None
+
+
 def _detect_midrun_from_slice(active_slice: bytes, prompt: str = "", *, is_new_prompt: bool = False) -> bool:
-    return _srt._detect_midrun_from_slice(active_slice, prompt, is_new_prompt=is_new_prompt, automated_re=AUTOMATED)
+    """Return True when an explicit user message arrived while non-daemon swarm/subagent/bg work was in flight."""
+    if not active_slice:
+        return False
+    if _srt._DEFAULT_WAKEUP_RE.search(prompt or "") or AUTOMATED.search(prompt or ""):
+        return False
+    lines = active_slice.splitlines()
+    curr_user_idx: int | None = None
+    trailing_system_wakeup = False
+    for idx in range(len(lines) - 1, -1, -1):
+        raw_line = lines[idx]
+        if (
+            b'"USER_INPUT"' not in raw_line
+            and b'"PLANNER_RESPONSE"' not in raw_line
+            and b'"SYSTEM_MESSAGE"' not in raw_line
+        ):
+            continue
+        try:
+            rec = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rtype = rec.get("type")
+        if rtype == "USER_INPUT":
+            if rec.get("source") == "USER_EXPLICIT":
+                ucontent = str(rec.get("content") or "")
+                if _srt._DEFAULT_WAKEUP_RE.search(ucontent) or AUTOMATED.search(ucontent):
+                    return False
+                curr_user_idx = idx
+            break
+        if rtype == "SYSTEM_MESSAGE":
+            trailing_system_wakeup = True
+            break
+        if rtype == "PLANNER_RESPONSE" and not rec.get("subagent_id") and not rec.get("parent_conversation_id"):
+            break
+
+    if curr_user_idx is not None:
+        before_end = curr_user_idx
+    elif is_new_prompt and not trailing_system_wakeup:
+        before_end = len(lines)
+    else:
+        return False
+
+    prior_lines = lines[:before_end]
+    if not prior_lines:
+        return False
+
+    live_workers: set[str] = set()
+    open_subagents: list[str] = []
+    subagent_started_idx: dict[str, int] = {}
+    pending_subagent_daemons: list[bool] = []
+    task_started_idx: dict[str, int] = {}
+    finished_tasks: set[str] = set()
+    prev_user_idx = 0
+    last_planner_idx = -1
+    last_planner_tools: list[dict] = []
+
+    def _handle_tool_call(tc: dict, line_idx: int) -> None:
+        tname = str(tc.get("name") or "")
+        raw_args = _unwrap_tool_arg(tc.get("args") if "args" in tc else tc.get("arguments"))
+        args = raw_args if isinstance(raw_args, dict) else {}
+        if tname == "swarm":
+            action = str(_unwrap_tool_arg(args.get("action") or "")).strip().lower()
+            wname = str(_unwrap_tool_arg(args.get("name") or "")).strip()
+            if action == "kill" and wname:
+                live_workers.discard(wname)
+        elif tname == "post_message":
+            msg_txt = str(_unwrap_tool_arg(args.get("text") or ""))
+            if _COORD_DONE_POST_RE.search(msg_txt):
+                live_workers.clear()
+        elif tname == "invoke_subagent":
+            s_name = str(_unwrap_tool_arg(args.get("Name") or args.get("name") or tc.get("subagent_name") or ""))
+            s_role = str(_unwrap_tool_arg(args.get("Role") or args.get("role") or tc.get("role") or ""))
+            s_prompt = str(_unwrap_tool_arg(args.get("Prompt") or args.get("prompt") or tc.get("prompt") or ""))
+            is_daemon = _is_standing_swarm_daemon(s_name, s_role, s_prompt)
+            pending_subagent_daemons.append(is_daemon)
+            if not is_daemon:
+                anon = f"__anon_sub_{line_idx}_{len(open_subagents)}"
+                open_subagents.append(anon)
+                subagent_started_idx[anon] = line_idx
+
+    for idx, raw_line in enumerate(prior_lines):
+        if not any(h in raw_line for h in _MIDRUN_LINE_HINTS):
+            continue
+        try:
+            rec = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rtype = rec.get("type")
+
+        if rtype == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
+            prev_user_idx = idx
+            continue
+
+        if rtype == "PLANNER_RESPONSE":
+            if rec.get("subagent_id") or rec.get("parent_conversation_id"):
+                continue
+            last_planner_idx = idx
+            tcs = rec.get("tool_calls")
+            last_planner_tools = [tc for tc in tcs if isinstance(tc, dict)] if isinstance(tcs, list) else []
+            for tc in last_planner_tools:
+                _handle_tool_call(tc, idx)
+            continue
+
+        if rtype == "TOOL_CALL":
+            _handle_tool_call(rec, idx)
+            continue
+
+        if rtype == "SYSTEM_MESSAGE":
+            scontent = str(rec.get("content") or "")
+            for dm in _BG_TASK_DONE_STR_RE.finditer(scontent):
+                tid = dm.group(1) or dm.group(2) or dm.group(3)
+                if tid:
+                    finished_tasks.add(tid)
+            sm = _MSG_SENDER_RE.search(scontent)
+            if sm:
+                sender_id = sm.group(1).strip()
+                if sender_id in open_subagents:
+                    open_subagents.remove(sender_id)
+                elif sender_id != "system" and "/" not in sender_id:
+                    anon_match = next((s for s in open_subagents if s.startswith("__anon_sub_")), None)
+                    if anon_match is not None:
+                        open_subagents.remove(anon_match)
+            continue
+
+        if rtype == "GENERIC":
+            gcontent = str(rec.get("content") or "")
+            if "Showing lines " in gcontent or "Partial read (" in gcontent:
+                continue
+            gstatus = str(rec.get("status") or "")
+            if gstatus == "RUNNING" and "background task" in gcontent and "Task Description: Timer:" not in gcontent:
+                for bm in _BG_TASK_START_STR_RE.finditer(gcontent):
+                    task_started_idx[bm.group(1)] = idx
+            if "finished" in gcontent or "Killed task" in gcontent or "cancelled" in gcontent:
+                for dm in _BG_TASK_DONE_STR_RE.finditer(gcontent):
+                    tid = dm.group(1) or dm.group(2) or dm.group(3)
+                    if tid:
+                        finished_tasks.add(tid)
+            if "subagent" in gcontent or "conversationId" in gcontent or "conversation_id" in gcontent:
+                cid_m = _SUBAGENT_ID_RE.search(gcontent)
+                if cid_m and ("Created the following subagent" in gcontent or pending_subagent_daemons):
+                    cid = cid_m.group(1)
+                    is_daemon = pending_subagent_daemons.pop(0) if pending_subagent_daemons else False
+                    if not is_daemon:
+                        anon_slot = next((i for i, s in enumerate(open_subagents) if s.startswith("__anon_sub_")), None)
+                        if anon_slot is not None:
+                            old_anon = open_subagents[anon_slot]
+                            open_subagents[anon_slot] = cid
+                            subagent_started_idx[cid] = subagent_started_idx.pop(old_anon, idx)
+                        elif cid not in open_subagents:
+                            open_subagents.append(cid)
+                            subagent_started_idx[cid] = idx
+            elif gstatus == "ERROR" and pending_subagent_daemons:
+                was_daemon = pending_subagent_daemons.pop(0)
+                if not was_daemon:
+                    anon_last = next((s for s in reversed(open_subagents) if s.startswith("__anon_sub_")), None)
+                    if anon_last is not None:
+                        open_subagents.remove(anon_last)
+
+            jobj = _extract_trailing_json_obj(gcontent)
+            if jobj is not None:
+                jstatus = jobj.get("status")
+                jname = jobj.get("name")
+                if jstatus == "added":
+                    if isinstance(jname, str) and jname and not _is_standing_swarm_daemon(jname):
+                        live_workers.add(jname)
+                    if isinstance(jobj.get("names"), list):
+                        for wn in jobj["names"]:
+                            if isinstance(wn, str) and wn and not _is_standing_swarm_daemon(wn):
+                                live_workers.add(wn)
+                elif jstatus == "killed" or jobj.get("killed") is True:
+                    if isinstance(jname, str) and jname:
+                        live_workers.discard(jname)
+                    jcid = jobj.get("conversationId") or jobj.get("conversation_id")
+                    if isinstance(jcid, str) and jcid in open_subagents:
+                        open_subagents.remove(jcid)
+                if isinstance(jobj.get("members"), list):
+                    for mem in jobj["members"]:
+                        if not isinstance(mem, dict):
+                            continue
+                        mname = str(mem.get("name") or "").strip()
+                        mrole = str(mem.get("role") or "").strip()
+                        if not mname or mrole == "coordinator" or _is_standing_swarm_daemon(mname, mrole):
+                            live_workers.discard(mname)
+                            continue
+                        mstate = str(mem.get("state") or "").strip().lower()
+                        if mem.get("killed") is True or mstate == "killed":
+                            live_workers.discard(mname)
+                        elif mstate in {"working", "waiting"}:
+                            live_workers.add(mname)
+                if isinstance(jobj.get("messages"), list):
+                    for msg in jobj["messages"]:
+                        if isinstance(msg, dict) and msg.get("agent") == "coordinator":
+                            if _COORD_DONE_POST_RE.search(str(msg.get("text") or "")):
+                                live_workers.clear()
+            elif len(raw_line) <= 8192 and (b"status" in raw_line or b'"killed"' in raw_line):
+                for m in _SWARM_EVENT_RE.finditer(raw_line):
+                    op_b, wname_b = m.group(1), m.group(2)
+                    wname_s = wname_b.decode("utf-8", errors="ignore")
+                    if op_b == b"added":
+                        if not _is_standing_swarm_daemon(wname_s):
+                            live_workers.add(wname_s)
+                    else:
+                        live_workers.discard(wname_s)
+                for km in _SWARM_KILLED_INLINE_RE.finditer(gcontent):
+                    kw = km.group(1) or km.group(2)
+                    if kw:
+                        live_workers.discard(kw)
+
+    if live_workers:
+        return True
+    if any(not s.startswith("__anon_sub_") or subagent_started_idx.get(s, -1) >= prev_user_idx for s in open_subagents):
+        return True
+    if any(s_idx >= prev_user_idx and tid not in finished_tasks for tid, s_idx in task_started_idx.items()):
+        return True
+
+    if last_planner_tools and last_planner_idx >= prev_user_idx:
+        def _is_idle_closing_call(tc: dict) -> bool:
+            tname = str(tc.get("name") or "")
+            if tname in _NON_BLOCKING_TOOLS or tname == "swarm_wait":
+                return True
+            raw_args = _unwrap_tool_arg(tc.get("args") if "args" in tc else tc.get("arguments"))
+            args = raw_args if isinstance(raw_args, dict) else {}
+            if tname == "swarm" and str(_unwrap_tool_arg(args.get("action") or "")).strip().lower() == "kill":
+                return True
+            if tname == "post_message" and _COORD_DONE_POST_RE.search(str(_unwrap_tool_arg(args.get("text") or ""))):
+                return True
+            if tname == "invoke_subagent":
+                s_name = str(_unwrap_tool_arg(args.get("Name") or args.get("name") or ""))
+                s_role = str(_unwrap_tool_arg(args.get("Role") or args.get("role") or ""))
+                s_prompt = str(_unwrap_tool_arg(args.get("Prompt") or args.get("prompt") or ""))
+                return _is_standing_swarm_daemon(s_name, s_role, s_prompt)
+            return False
+
+        if not all(_is_idle_closing_call(tc) for tc in last_planner_tools):
+            return True
+    return False
+
 
 def detect_midrun_user_turn(transcript_path: str | Path | None, prompt: str = "", *, prev_checkpoint_offset: int = 0, is_new_prompt: bool = False) -> bool:
-    return _srt.detect_midrun_user_turn(transcript_path, prompt, prev_checkpoint_offset=prev_checkpoint_offset, is_new_prompt=is_new_prompt, automated_re=AUTOMATED)
+    sliced = _read_active_transcript_slice(transcript_path, prev_checkpoint_offset=prev_checkpoint_offset)
+    if sliced is None:
+        return False
+    return _detect_midrun_from_slice(sliced[0], prompt, is_new_prompt=is_new_prompt)
 
 def _is_dynamic_header(line: str) -> bool:
     decisions_label = rds_profile.profile_str("decisions_label", "研究者的决定")
@@ -885,18 +1216,27 @@ def _turn_context_for_session(
 
         brief_text = ""
         if full_brief and parsed_brief is not None:
+            first_brief_ln = full_brief.splitlines()[0]
+            cur_target_tag = (
+                first_brief_ln
+                if first_brief_ln.startswith(("[工作区错位提示]", "[Workspace Mismatch]"))
+                else "local"
+            )
+            target_switched = cur_target_tag != str(rec.get("brief_target_tag") or "local")
             last_brief_at = _safe_float(rec.get("last_brief_at"), 0.0)
             last_brief_turn = int(_safe_float(rec.get("last_brief_turn"), 0))
             has_sections = isinstance(rec.get("brief_sections"), dict) and bool(rec.get("brief_sections"))
             if checkpoint_offset is not None:
-                need_full = last_brief_at == 0.0 or not has_sections
+                need_full = last_brief_at == 0.0 or not has_sections or target_switched
             else:
                 need_full = (
                     last_brief_at == 0.0
                     or not has_sections
+                    or target_switched
                     or (turn - last_brief_turn) >= BRIEF_COOLDOWN_TURNS
                     or (cur_now - last_brief_at) >= BRIEF_COOLDOWN_SECS
                 )
+            rec["brief_target_tag"] = cur_target_tag
             if need_full:
                 brief_text = full_brief
                 rec["last_brief_at"] = cur_now

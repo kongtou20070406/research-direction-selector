@@ -799,3 +799,260 @@ def test_single_pass_calibrated_6pt_review_and_pdf_input(tmp_path, monkeypatch):
     assert rp.main([str(pdf_path), "--out-dir", str(out_dir), "--venue", "ICME", "--triage-only"], runner=single_call_runner) == 1
 
 
+def test_cross_family_default_off_makes_single_call_zero_extra_spend(tmp_path, monkeypatch):
+    monkeypatch.setenv("RDS_LOCAL_OVERRIDES", str(tmp_path / "no_overrides.json"))
+    prof = tmp_path / "profile.json"
+    prof.write_text(
+        json.dumps({"models": {"independent-reviewer": "gpt-4o", "cross-family-reviewer": "stepfun/step-5"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RDS_PROFILE", str(prof))
+    rp.rds_profile._load_cached.cache_clear()
+
+    paper = tmp_path / "paper.md"
+    paper.write_text("# Title\n3-seed evaluation achieves +1.8 pp gain over matched baseline.\n", encoding="utf-8")
+    out_dir = tmp_path / "out_default"
+    calls: list[tuple[str, str]] = []
+
+    def one_call_runner(cmd, *, input, **kwargs):
+        model = cmd[cmd.index("-m") + 1]
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        calls.append((model, out_path.name))
+        out_path.write_text(
+            json.dumps({
+                "persona": "calibrated",
+                "venue": "ICML",
+                "score_6": 5,
+                "decision": "Accept",
+                "confidence_5": 4,
+                "plain_essence": "Direct 3-seed improvement over matched baseline.",
+                "one_line_summary": "Solid empirical result.",
+                "why_this_score": "Matched 3-seed baseline with clean formulation.",
+                "ceiling_blockers": [],
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    assert rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML"], runner=one_call_runner) == 0
+    assert calls == [("gpt-4o", "review_calibrated.json")]
+    assert not (out_dir / "review_cross_family.json").exists()
+    summary = json.loads((out_dir / "panel_summary.json").read_text(encoding="utf-8"))
+    assert summary["cross_family_comparison"] is None
+    assert "Cross-Family Calibration" not in (out_dir / "panel_summary.md").read_text(encoding="utf-8")
+
+
+def test_cross_family_dual_lineage_comparison_veto_undershrink_and_triage_only(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("RDS_LOCAL_OVERRIDES", str(tmp_path / "no_overrides.json"))
+    monkeypatch.delenv("RDS_PROFILE", raising=False)
+    monkeypatch.delenv("RDS_CROSS_FAMILY_MODEL", raising=False)
+    rp.rds_profile._load_cached.cache_clear()
+    # Unresolved role falls back to step-5 (or RDS_CROSS_FAMILY_MODEL when set)
+    assert rp._resolve_cross_family_model("cross-family-reviewer") == "step-5"
+    monkeypatch.setenv("RDS_CROSS_FAMILY_MODEL", "stepfun/step-5")
+    assert rp._resolve_cross_family_model("cross-family-reviewer") == "stepfun/step-5"
+    monkeypatch.delenv("RDS_CROSS_FAMILY_MODEL", raising=False)
+
+    prof = tmp_path / "profile.json"
+    prof.write_text(
+        json.dumps({"models": {"independent-reviewer": "gpt-4o", "cross-family-reviewer": "stepfun/step-5"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RDS_PROFILE", str(prof))
+    rp.rds_profile._load_cached.cache_clear()
+
+    paper = tmp_path / "paper_cf"
+    paper.mkdir()
+    (paper / "main.tex").write_text(
+        "\\begin{abstract}\n"
+        "Recurrent subspace rollout improves 3-seed R2 from 0.71 to 0.89.\n"
+        "\\end{abstract}\n"
+        "\\begin{table}[t]\\caption{3-seed benchmark: Ours 0.89 vs Baseline 0.71 (+0.18).}\\end{table}\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_cf"
+
+    # Dry-run verifies 2 planned calls and independent openai-gpt vs stepfun lineages
+    assert rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML", "--cross-family", "--dry-run"]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["llm_calls_planned"] == 2
+    assert dry["cross_family"] is True and dry["cross_model"] == "stepfun/step-5"
+    assert dry["lineages"] == {"primary": "openai-gpt", "cross_family": "stepfun"}
+    assert dry["lineage_independent"] is True and dry["lineage_warning"] is None
+
+    calls: list[tuple[str, str]] = []
+
+    def dual_family_runner(cmd, *, input, **kwargs):
+        model = cmd[cmd.index("-m") + 1]
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        calls.append((model, out_path.name))
+        if out_path.name == "review_calibrated.json":
+            payload = {
+                "persona": "calibrated",
+                "venue": "ICML",
+                "score_6": 5,
+                "decision": "Accept",
+                "confidence_5": 4,
+                "plain_essence": "Low-rank recurrent correction lifts multi-step rollout accuracy.",
+                "one_line_summary": "Strong 3-seed rollout gain; add wall-clock breakdown in Table 2.",
+                "why_this_score": "3-seed +0.18 R2 gain over matched baseline.",
+                "ceiling_blockers": [
+                    {
+                        "bucket": "CLARITY_SHIELD",
+                        "severity": "major",
+                        "issue": "Table 2 omits per-step wall-clock latency breakdown.",
+                        "location": "Table 2",
+                        "defense_or_exp": "Report wall-clock latency per rollout step in Table 2.",
+                    },
+                    {
+                        "bucket": "CLARITY_SHIELD",
+                        "severity": "minor",
+                        "issue": "Clarify damping gamma hyperparameter sensitivity.",
+                        "location": "§3.2",
+                        "defense_or_exp": "State gamma sensitivity range once in §3.2.",
+                    },
+                ],
+            }
+        else:
+            assert out_path.name == "review_cross_family.json"
+            payload = {
+                "persona": "calibrated",
+                "venue": "ICML",
+                "score_6": 4,
+                "decision": "Weak Accept",
+                "confidence_5": 4,
+                "plain_essence": "Subspace residual loop stabilizes rollout predictions.",
+                "one_line_summary": "Credible gain, though Table 2 latency and unseen transfer scope need clarity.",
+                "why_this_score": "+0.18 R2 is solid; wall-clock cost and unseen dynamics boundary hold back 5/6.",
+                "undersold_claims": [
+                    {
+                        "id": "US-CF1",
+                        "issue": "Abstract omits the 3.2x memory reduction verified in Table 3.",
+                        "canonical_home": "Abstract",
+                        "surgical_action_or_reason": "Highlight the verified 3.2x memory reduction in Abstract.",
+                    }
+                ],
+                "ceiling_blockers": [
+                    {
+                        "bucket": "CLARITY_SHIELD",
+                        "severity": "major",
+                        "issue": "Table 2 lacks per-step wall-clock latency comparison.",
+                        "location": "Table 2",
+                        "defense_or_exp": "Include per-step wall-clock latency numbers in Table 2.",
+                    },
+                    {
+                        "bucket": "CLARITY_SHIELD",
+                        "severity": "major",
+                        "issue": "Unseen actuator lag regime underperforms baseline.",
+                        "location": "00_abstract.tex",
+                        "defense_or_exp": "Note the actuator-lag caveat and baseline gap in the abstract.",
+                    },
+                    {
+                        "bucket": "CLARITY_SHIELD",
+                        "severity": "major",
+                        "issue": "Isometry proof is elementary.",
+                        "location": "Proposition 1",
+                        "defense_or_exp": "Present Proposition 1 as an implementation lemma.",
+                    },
+                    {
+                        "bucket": "CLARITY_SHIELD",
+                        "severity": "minor",
+                        "issue": "Seed note repetition",
+                        "location": "§4",
+                        "defense_or_exp": "State the 3-seed caveat wherever it appears throughout the manuscript.",
+                    },
+                ],
+            }
+        out_path.write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    rc = rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML", "--cross-family", "--no-ratchet"], runner=dual_family_runner)
+    assert rc == 0
+    capsys.readouterr()
+    assert len(calls) == 2
+    assert set(calls) == {("gpt-4o", "review_calibrated.json"), ("stepfun/step-5", "review_cross_family.json")}
+
+    cf_raw = json.loads((out_dir / "review_cross_family.json").read_text(encoding="utf-8"))
+    assert cf_raw["family_slot"] == "cross_family"
+    assert cf_raw["model_used"] == "stepfun/step-5"
+
+    summary = json.loads((out_dir / "panel_summary.json").read_text(encoding="utf-8"))
+    cf = summary["cross_family_comparison"]
+    assert cf["enabled"] is True and cf["ok"] is True
+    assert cf["lineage_independent"] is True
+    assert cf["lineages"] == {"primary": "openai-gpt", "cross_family": "stepfun"}
+    assert cf["primary"]["score_6"] == 5 and cf["primary"]["score_10"] == 7.4
+    assert cf["cross_family"]["score_6"] == 4 and cf["cross_family"]["score_10"] == 6.2
+    assert cf["score_delta"] == {"score_6": -1.0, "score_10": -1.2}
+    # Shared Table 2 wall-clock blocker matched as consensus; single-family items separated cleanly
+    assert cf["counts"]["consensus"] == 1
+    assert "wall-clock" in cf["consensus_blockers"][0]["issue"].lower()
+    assert cf["counts"]["primary_only"] == 1
+    assert cf["counts"]["cross_family_only"] == 2  # US-CF1 (RESTORE_STRENGTH) + rerouted actuator-lag CLARITY_SHIELD
+    # VETO_UNDERSHRINK + toxic-prose quarantine + landing-zone isolation enforced on cross_family!
+    assert cf["counts"]["cross_vetoed_undershrink"] == 1
+    assert cf["counts"]["cross_quarantined_nitpicks"] == 2
+    assert any("[VETO_UNDERSHRINK]" in q["surgical_action_or_reason"] for q in cf["quarantined_nitpicks"])
+    rerouted_cf = [x for x in cf["cross_family_only_blockers"] if x["bucket"] == "CLARITY_SHIELD"]
+    assert len(rerouted_cf) == 1 and rerouted_cf[0]["rerouted_from_high_salience"] is True
+    assert len(cf["merged_approved_actions"]) <= rp.MAX_APPROVED_ACTIONS
+
+    md = (out_dir / "panel_summary.md").read_text(encoding="utf-8")
+    assert "## Cross-Family Calibration (Primary vs. Secondary Family)" in md
+    assert "`openai-gpt`" in md and "`stepfun`" in md
+    assert "5/6" in md and "4/6" in md and "score_6: -1" in md
+    assert "[VETO_UNDERSHRINK]" in md
+
+    # --triage-only reuses existing review_cross_family.json with zero new LLM calls
+    assert rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML", "--triage-only", "--no-ratchet"], runner=dual_family_runner) == 0
+    assert len(calls) == 2
+    cf_re = json.loads((out_dir / "panel_summary.json").read_text(encoding="utf-8"))["cross_family_comparison"]
+    assert cf_re["lineage_independent"] is True and cf_re["counts"]["consensus"] == 1
+
+
+def test_cross_family_same_lineage_emits_warning(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("RDS_LOCAL_OVERRIDES", str(tmp_path / "no_overrides.json"))
+    monkeypatch.delenv("RDS_PROFILE", raising=False)
+    rp.rds_profile._load_cached.cache_clear()
+
+    paper = tmp_path / "paper_same.md"
+    paper.write_text("# Manuscript\nClean 3-seed evaluation.\n", encoding="utf-8")
+    out_dir = tmp_path / "out_same_lineage"
+
+    def same_lineage_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_text(
+            json.dumps({
+                "persona": "calibrated",
+                "venue": "ICML",
+                "score_6": 5,
+                "decision": "Accept",
+                "confidence_5": 4,
+                "plain_essence": "Clean 3-seed method.",
+                "one_line_summary": "Accept.",
+                "why_this_score": "Solid controls.",
+                "ceiling_blockers": [],
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    rc = rp.main(
+        [
+            str(paper), "--out-dir", str(out_dir), "--venue", "ICML",
+            "--model", "gpt-4o", "--cross-model", "gpt-4.1", "--cross-family", "--no-ratchet",
+        ],
+        runner=same_lineage_runner,
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "identical vendor lineage 'openai-gpt'" in captured.err
+    summary = json.loads((out_dir / "panel_summary.json").read_text(encoding="utf-8"))
+    cf = summary["cross_family_comparison"]
+    assert cf["lineage_independent"] is False
+    assert cf["lineages"] == {"primary": "openai-gpt", "cross_family": "openai-gpt"}
+    assert "openai-gpt" in (cf["warning"] or "")
+    assert "Lineage Warning" in (out_dir / "panel_summary.md").read_text(encoding="utf-8")
+
+
+

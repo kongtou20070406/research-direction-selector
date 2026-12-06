@@ -698,5 +698,140 @@ def test_research_gate_proofline_v18_six_step_contract_and_claim_boundaries():
         assert "已完成完整 PTX 形式化证明" in txt, doc_path.name
 
 
+def test_midrun_ignores_standing_swarm_daemons_and_closed_swarms_but_keeps_true_active_tasks(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_daemon.json"))
+    tfile = tmp_path / "transcript.jsonl"
+
+    def write_records(recs: list[dict]) -> None:
+        tfile.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+    # 1. Swarm finished: task workers killed, standing monitor-2 & narrator remain unkilled -> "批准" is NOT mid-run!
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm run audit</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "GENERIC", "content": '{"status":"added","name":"monitor-2"}'},
+        {"type": "GENERIC", "content": '{"status":"added","name":"narrator"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 3000, "tool_calls": [
+            {"name": "invoke_subagent", "args": {
+                "Role": '"Swarm Worker (monitor-2)"',
+                "Prompt": '"You are this swarm\'s stall monitor (`monitor-2`). Load the swarm_monitor skill."',
+            }},
+            {"name": "invoke_subagent", "args": {
+                "Role": '"narrator-1"',
+                "Prompt": '"Load swarm_narrator to narrate board milestones."',
+            }},
+        ]},
+        {"type": "GENERIC", "content": 'Created the following subagent:\n{"conversationId": "conv-mon-2"}'},
+        {"type": "GENERIC", "content": 'Created the following subagent:\n{"conversationId": "conv-nar-1"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 3500, "tool_calls": [
+            {"name": "post_message", "args": {"text": '"[done] All tasks verified."'}},
+            {"name": "swarm", "args": {"action": '"kill"', "name": '"worker-a"'}},
+        ]},
+        {"type": "GENERIC", "content": '{"status":"posted","seq":62}'},
+        {"type": "GENERIC", "content": '{"status":"killed","name":"worker-a"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 3800, "content": "All 4 workstreams complete."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>批准</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "批准") is False
+    hook_res = sr.agy_hook({"conversationId": "conv-mon-idle", "lastUserInput": "批准", "transcriptPath": str(tfile)})
+    assert "[Mid-Run User Message]" not in json.dumps(hook_res, ensure_ascii=False)
+
+    # 2. Large (>4 KiB) swarm(action="status") snapshot showing task workers "killed": true & monitor-2 waiting -> False
+    big_padding = "x" * 5000
+    status_payload = json.dumps({
+        "title": f"Audit {big_padding}",
+        "members": [
+            {"name": "worker-a", "role": "worker", "state": "killed", "killed": True},
+            {"name": "coordinator", "role": "coordinator", "state": "working", "killed": False},
+            {"name": "monitor-2", "role": "worker", "state": "waiting", "killed": False},
+        ],
+    })
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "GENERIC", "content": f"Created At: 2026-12-06T12:00:00Z\n{status_payload}"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2000, "content": "Finished."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>继续下一步</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "继续下一步") is False
+
+    # 3. Quoting `[done]` inside a worker brief at launch does NOT close swarm, whereas coordinator `[done]` post DOES
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"verifier-3"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2100, "tool_calls": [
+            {"name": "post_message", "args": {"text": '"@verifier-3 Wait until workers post `[done]`, then verify."'}},
+            {"name": "swarm_wait", "args": {"since": "10"}},
+        ]},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>顺便改个参数</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "顺便改个参数") is True
+
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"verifier-3"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2400, "tool_calls": [
+            {"name": "post_message", "args": {"text": '"[done] Swarm finished cleanly."'}},
+        ]},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2500, "content": "Report ready."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>好的</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "好的") is False
+
+    # 4. Coordinator `[done]` post while a background `run_command` task is STILL open MUST STILL return True!
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm + eval</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv-1/task-88"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2600, "tool_calls": [
+            {"name": "post_message", "args": {"text": '"[done] Swarm closed; background eval still running."'}},
+        ]},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2700, "content": "Swarm done, task-88 running."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>再加个指标</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "再加个指标") is True
+
+    # 5. Genuine non-monitor subagent (even with "monitor" as an English verb or quoting `swarm_narrator`) -> True until it replies!
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>audit figures</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2000, "tool_calls": [
+            {"name": "invoke_subagent", "args": {
+                "Role": '"Swarm Worker (hook-guard)"',
+                "Prompt": '"Monitor label overlap and fix `"swarm_narrator"` regex."',
+            }},
+        ]},
+        {"type": "GENERIC", "content": 'Created the following subagent:\n{"conversationId": "sub-real-42"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2100, "content": "Waiting for subagent."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>also check fig3</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "also check fig3") is True
+
+    # Once sub-real-42 sends its completion message back to parent -> next user turn is False
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>audit figures</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2000, "tool_calls": [
+            {"name": "invoke_subagent", "args": {
+                "Role": '"Figure Visual QA Auditor"',
+                "Prompt": '"Monitor label overlap in fig1.png."',
+            }},
+        ]},
+        {"type": "GENERIC", "content": 'Created the following subagent:\n{"conversationId": "sub-real-42"}'},
+        {"type": "SYSTEM_MESSAGE", "content": "[Message] timestamp=2026-12-06T05:00:00Z sender=sub-real-42 priority=MESSAGE_PRIORITY_HIGH content=PASS"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2300, "content": "Visual QA passed."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>great</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "great") is False
+
+    # 6. Auto-cancelled TimerCondition schedule task from an earlier turn never poisons later idle turns
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>run with timer</USER_REQUEST>"},
+        {"type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv-1/task-timer\nTask Description: Timer: 5m, Prompt: check"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 1800, "content": "Done."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>next idle turn</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "next idle turn") is False
+
+
+
 
 
