@@ -1,25 +1,31 @@
 {
-  "why": "Routes LaTeX layout, overflow, table, float, page-limit, and XeLaTeX typography tasks to latex-typeset without capturing pure prose-drafting turns.",
+  "why": "Routes LaTeX layout, overflow, table, float, page-limit, and XeLaTeX typography tasks to latex-typeset without capturing deep-learning gradient/VRAM overflow, web UI layout, or pure prose turns.",
   "keywords": [
-    "排版", "版式", "版面", "压页", "超页", "页数限制", "溢出", "overfull", "underfull",
+    "排版", "压页", "超页", "页数限制",
+    "(?:公式|表格?|文字|行|栏|页边|左栏|右栏|排版|latex).{0,6}溢出",
+    "溢出.{0,4}(?:栏|边距|页面|表格)",
+    "(?:论文|顶会|latex|icml|neurips|iclr|cvpr|arxiv|模板|排版).{0,8}(?:双栏|单栏|版面|版式)",
+    "(?:双栏|单栏).{0,6}(?:公式|表格?|排版|模板|布局)",
+    "检查版面", "overfull", "underfull",
     "\\bhbox\\b", "\\bvbox\\b", "孤立标题", "白洞", "浮动体", "三线表", "booktabs", "tabularx",
-    "双栏", "单栏", "换模板", "(顶会|会议|icml|neurips|iclr|cvpr)模板", "xelatex", "ctex",
-    "typeset", "layout[-_ ]?audit", "layout[-_ ]?check", "page[-_ ]?limit",
+    "换模板", "(?:顶会|会议|icml|neurips|iclr|cvpr)模板", "xelatex", "ctex",
+    "\\btypeset\\b", "layout[-_ ]?audit", "layout[-_ ]?check", "page[-_ ]?limit",
     "table\\s*overflow", "equation\\s*overflow", "float\\s*placement"
   ],
   "paths": [
-    "main_(icml|neurips|iclr|cvpr|aaai|arxiv|en|zh)\\.tex",
+    "main_(icml|neurips|iclr|cvpr|aaai|arxiv)\\.tex",
     "layout_audit\\.py",
     "tables/auto_.*\\.tex"
   ],
   "exclude": [
     "gate[-_ ]?sorry",
-    "允许加\\s*sorry"
+    "允许加\\s*sorry",
+    "(?:显存|内存|梯度|数值|栈|缓冲|整数|vram|memory|grad|fp16|nan).{0,4}溢出",
+    "网页|前端|\\bcss\\b|\\bhtml\\b"
   ],
   "must_read": [
     "SKILL.md",
-    "references/venue-recipes.md",
-    "references/fix-cookbook.md"
+    "references/venue-recipes.md"
   ],
   "then": "Lead model edits LaTeX layout directly in one batched pass: run layout_audit.py --snapshot-prose, collect all overflows once, fix in one batch, then --verify-prose."
 }

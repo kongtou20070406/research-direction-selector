@@ -1,0 +1,598 @@
+"""Deterministic doc-to-code hygiene checks replacing prose reminders in RDS v7."""
+
+from __future__ import annotations
+
+import functools
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE_NAMES = {"__pycache__", ".pytest_cache", ".hypothesis"}
+EXEMPT_PROVENANCE_MD = {"notice.md", "vendored.md", "changelog.md"}
+
+CHARTER_SKILL_MD_MAX_LINES = 60
+CHARTER_MUST_READ_MAX_FILES = 2
+CHARTER_MUST_READ_MAX_BYTES = 12_288
+CHARTER_PYTHON_MAX_LINES = 1_000
+
+# Shrinking allowlist of legacy Python modules above CHARTER_PYTHON_MAX_LINES (1,000).
+# Rule 2 of CHARTER.md: never add new entries or raise existing ceilings; lower or remove
+# entries as legacy monoliths are split into cohesive submodules.
+_LEGACY_LINE_CAP_ALLOWLIST: dict[str, int] = {
+    "extras/ops/colab_hub.py": 1729,
+    "skills/paper-write/scripts/verify_manuscript_formal.py": 1438,
+    "skills/research-gate/scripts/program.py": 1274,
+}
+
+_SPEC = importlib.util.spec_from_file_location("check_routes", ROOT / "scripts" / "check_routes.py")
+check_routes = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(check_routes)
+
+_SCRIPT_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_/-])((?:scripts|skills/[A-Za-z0-9_-]+/scripts(?:/[A-Za-z0-9_-]+)?|extras/(?:collab|ops))/[A-Za-z0-9_]+\.py)\b"
+)
+_CLI_INVOCATION_RE = re.compile(
+    r"python(?:\s+-[BEsqX]+(?:\s+utf8)?)*\s+(?:<[^>]+>/)?"
+    r"((?:scripts|skills/[A-Za-z0-9_-]+/scripts(?:/[A-Za-z0-9_-]+)?|extras/(?:collab|ops))/[A-Za-z0-9_]+\.py)"
+    r"([^\n`]*)"
+)
+_LONG_FLAG_RE = re.compile(r"(--[a-z0-9][a-z0-9-]*)")
+
+
+def _resolve_doc_script(repo_root: Path, md_path: Path, script_rel: str) -> Path | None:
+    direct = repo_root / script_rel
+    if direct.is_file():
+        return direct
+    try:
+        rel_parts = md_path.relative_to(repo_root).parts
+    except ValueError:
+        rel_parts = ()
+    if len(rel_parts) >= 2 and rel_parts[0] == "skills" and script_rel.startswith("scripts/"):
+        skill_cand = repo_root / "skills" / rel_parts[1] / script_rel
+        if skill_cand.is_file():
+            return skill_cand
+    return None
+
+
+@functools.cache
+def _script_corpus_and_help(script_path: Path) -> str:
+    """Fast local text + sibling helper modules, falling back to cached --help when needed."""
+    chunks = [script_path.read_text(encoding="utf-8", errors="replace")]
+    for sib in sorted(script_path.parent.glob(f"{script_path.stem}_*.py")):
+        chunks.append(sib.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(chunks)
+
+
+@functools.cache
+def _script_cli_help(script_path: Path, subcmd: str = "") -> str:
+    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(script_path)]
+    if subcmd:
+        cmd.append(subcmd)
+    cmd.append("--help")
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15)
+    return (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+
+def check_cli_invocations(repo_root: Path, md_paths: list[Path]) -> list[str]:
+    """Verify every referenced RDS Python script exists and every documented --long-flag is real."""
+    errors: list[str] = []
+    for md in md_paths:
+        rel_doc = md.relative_to(repo_root).as_posix()
+        raw_text = md.read_text(encoding="utf-8-sig", errors="replace")
+        for sref in sorted(set(_SCRIPT_REF_RE.findall(raw_text))):
+            if _resolve_doc_script(repo_root, md, sref) is None:
+                errors.append(f"Missing script in {rel_doc}: {sref}")
+
+        joined = re.sub(r"\\\r?\n\s*", " ", raw_text)
+        for m in _CLI_INVOCATION_RE.finditer(joined):
+            sref, tail = m.group(1), m.group(2)
+            spath = _resolve_doc_script(repo_root, md, sref)
+            if spath is None:
+                continue
+            # Stop before shell operators or chained commands (&&, |, ;)
+            tail_cmd = re.split(r"\s*(?:&&|\|\||;|\|)\s*", tail, maxsplit=1)[0]
+            tokens = tail_cmd.strip().split()
+            subcmd = tokens[0] if tokens and re.fullmatch(r"[a-z][a-z0-9_-]*", tokens[0]) else ""
+            corpus = _script_corpus_and_help(spath)
+            for flag in _LONG_FLAG_RE.findall(tail_cmd):
+                if flag in corpus:
+                    continue
+                help_txt = _script_cli_help(spath, subcmd) + "\n" + _script_cli_help(spath, "")
+                if flag not in help_txt:
+                    errors.append(f"Unknown CLI flag in {rel_doc} for {sref}: {flag}")
+    return errors
+
+
+def find_orphan_skill_references(repo_root: Path) -> list[str]:
+    """Return skills/*/references/**/*.md files unreachable from SKILL.md, triggers, manifests, or code."""
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return []
+
+    non_ref_sources: list[str] = []
+    for cur_root, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in {".git", "__pycache__", ".pytest_cache", ".hypothesis", "node_modules", ".venv", "papers"}
+        ]
+        cur_p = Path(cur_root)
+        for fn in filenames:
+            p = cur_p / fn
+            rel = p.relative_to(repo_root).as_posix()
+            if rel.startswith("skills/") and "/references/" in rel:
+                continue
+            if p.suffix.lower() in {".py", ".json", ".md", ".yml", ".yaml"}:
+                non_ref_sources.append(p.read_text(encoding="utf-8", errors="replace"))
+    external_blob = "\n".join(non_ref_sources)
+
+    all_ref_md: dict[str, Path] = {}
+    for sdir in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
+        rdir = sdir / "references"
+        if not rdir.is_dir():
+            continue
+        for md in sorted(rdir.rglob("*.md")):
+            rel = md.relative_to(repo_root).as_posix()
+            if "papers" in md.relative_to(rdir).parts:
+                continue
+            if md.name.lower() in EXEMPT_PROVENANCE_MD or md.name.lower().startswith(("license", "changelog")):
+                continue
+            all_ref_md[rel] = md
+
+    # Seed reachable set from external code/tests/SKILL.md/triggers.json, then close over Markdown links
+    reachable: set[str] = set()
+    for rel, md in all_ref_md.items():
+        sub_from_skill = md.relative_to(skills_dir / rel.split("/")[1]).as_posix()
+        base = md.name
+        generic = base.lower() in {"readme.md", "workflow.md", "index.md", "source.md"}
+        if rel in external_blob or sub_from_skill in external_blob or (not generic and base in external_blob):
+            reachable.add(rel)
+
+    changed = True
+    link_re = re.compile(r"\]\(([^)#\s]+)(?:#[^)\s]*)?\)")
+    while changed:
+        changed = False
+        for rel in list(reachable):
+            md = all_ref_md.get(rel)
+            if md is None:
+                continue
+            txt = md.read_text(encoding="utf-8-sig", errors="replace")
+            for target in link_re.findall(txt):
+                if re.match(r"^[A-Za-z][\w+.-]*:", target) or target.startswith(("<", "/")):
+                    continue
+                cand = (md.parent / target).resolve()
+                try:
+                    cand_rel = cand.relative_to(repo_root.resolve()).as_posix()
+                except ValueError:
+                    continue
+                if cand_rel in all_ref_md and cand_rel not in reachable:
+                    reachable.add(cand_rel)
+                    changed = True
+
+    return sorted(set(all_ref_md) - reachable)
+
+
+def extract_figure_accept_threshold(repo_root: Path) -> int | None:
+    src = (repo_root / "skills" / "paper-figure-craft" / "scripts" / "audit_figure_taste.py").read_text(encoding="utf-8")
+    m = re.search(r'"ACCEPT"\s+if\s+total\s*>=\s*(\d+)', src)
+    return int(m.group(1)) if m else None
+
+
+def check_figure_taste_threshold_parity(repo_root: Path) -> list[str]:
+    accept_min = extract_figure_accept_threshold(repo_root)
+    errors: list[str] = []
+    targets = [
+        repo_root / "README.md",
+        repo_root / "README.zh-CN.md",
+        repo_root / "skills" / "paper-figure-craft" / "SKILL.md",
+        repo_root / "skills" / "paper-figure-craft" / "references" / "taste-rubric-and-benchmarks.md",
+    ]
+    pat = re.compile(r"audit_figure_taste\.py[^\n]{0,40}?(?:>=|≥)\s*(\d+)")
+    for p in targets:
+        if not p.is_file():
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            for m in pat.finditer(line):
+                val = int(m.group(1))
+                if accept_min is None:
+                    errors.append(
+                        f"{p.relative_to(repo_root).as_posix()}:{lineno} cites stale audit_figure_taste threshold {val} (gate now uses PASS/FAIL)"
+                    )
+                elif val != accept_min:
+                    errors.append(
+                        f"{p.relative_to(repo_root).as_posix()}:{lineno} cites audit_figure_taste threshold {val} != {accept_min}"
+                    )
+    return errors
+
+
+def check_skill_context_budgets(repo_root: Path) -> list[str]:
+    """Enforce CHARTER.md Rule 2: SKILL.md <= 60 lines, must_read <= 2 files & <= 12,288 UTF-8 bytes."""
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for sdir in sorted(p for p in skills_dir.iterdir() if (p / "SKILL.md").is_file()):
+        sfile = sdir / "SKILL.md"
+        rel_skill = sfile.relative_to(repo_root).as_posix()
+        n_lines = len(sfile.read_text(encoding="utf-8-sig").splitlines())
+        if n_lines > CHARTER_SKILL_MD_MAX_LINES:
+            errors.append(f"Charter SKILL.md line budget exceeded for {rel_skill}: {n_lines} > {CHARTER_SKILL_MD_MAX_LINES}")
+
+        trig = sdir / "triggers.json"
+        if not trig.is_file():
+            continue
+        rel_trig = trig.relative_to(repo_root).as_posix()
+        cfg = json.loads(trig.read_text(encoding="utf-8-sig"))
+        must_read = cfg.get("must_read", [])
+        if not isinstance(must_read, list):
+            errors.append(f"Invalid must_read (expected list) in {rel_trig}")
+            continue
+        if len(must_read) > CHARTER_MUST_READ_MAX_FILES:
+            errors.append(
+                f"Charter must_read file budget exceeded in {rel_trig}: {len(must_read)} > {CHARTER_MUST_READ_MAX_FILES}"
+            )
+        total_bytes = 0
+        for rel in must_read:
+            if not isinstance(rel, str) or not (sdir / rel).is_file():
+                errors.append(f"Missing must_read target in {rel_trig}: {rel}")
+                continue
+            total_bytes += len((sdir / rel).read_text(encoding="utf-8-sig").encode("utf-8"))
+        if total_bytes > CHARTER_MUST_READ_MAX_BYTES:
+            errors.append(
+                f"Charter must_read byte budget exceeded in {rel_trig}: {total_bytes} > {CHARTER_MUST_READ_MAX_BYTES}"
+            )
+    return errors
+
+
+def check_declarative_subroute_anchors(repo_root: Path) -> list[str]:
+    """Validate every skills/*/triggers.json declarative subroutes[] schema, regex, file, and #anchor."""
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for sdir in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
+        trig = sdir / "triggers.json"
+        if not trig.is_file():
+            continue
+        cfg = json.loads(trig.read_text(encoding="utf-8-sig"))
+        errors += check_routes.validate_trigger_subroutes(sdir, trig, cfg)
+    return errors
+
+
+def check_python_module_line_budget(
+    repo_root: Path,
+    allowlist: dict[str, int] | None = None,
+    max_lines: int = CHARTER_PYTHON_MAX_LINES,
+) -> list[str]:
+    """Enforce CHARTER.md Rule 2: Python modules under scripts/, skills/*/scripts/, extras/ <= 1,000 lines."""
+    caps = _LEGACY_LINE_CAP_ALLOWLIST if allowlist is None else allowlist
+    roots: list[Path] = []
+    for top in (repo_root / "scripts", repo_root / "extras"):
+        if top.is_dir():
+            roots.append(top)
+    skills_dir = repo_root / "skills"
+    if skills_dir.is_dir():
+        for sdir in sorted(p for p in skills_dir.iterdir() if (p / "scripts").is_dir()):
+            roots.append(sdir / "scripts")
+
+    errors: list[str] = []
+    seen: set[Path] = set()
+    line_counts: dict[str, int] = {}
+    for base in roots:
+        for py in sorted(base.rglob("*.py")):
+            if py in seen or any(part in CACHE_NAMES for part in py.parts):
+                continue
+            seen.add(py)
+            rel = py.relative_to(repo_root).as_posix()
+            n_lines = len(py.read_text(encoding="utf-8-sig", errors="replace").splitlines())
+            line_counts[rel] = n_lines
+            if n_lines <= max_lines:
+                continue
+            if rel not in caps:
+                errors.append(f"Charter Python line budget exceeded for {rel}: {n_lines} > {max_lines}")
+            elif n_lines > caps[rel]:
+                errors.append(f"Legacy Python allowlist ceiling exceeded for {rel}: {n_lines} > {caps[rel]}")
+    for rel, cap in sorted(caps.items()):
+        actual = line_counts.get(rel)
+        if actual is None:
+            errors.append(f"Stale legacy Python allowlist entry (file absent): {rel}")
+        elif actual <= max_lines:
+            errors.append(f"Stale legacy Python allowlist entry (now <= {max_lines} lines): {rel} ({actual}L, cap {cap}L)")
+    return errors
+
+
+def test_repo_only_routes_and_skill_contracts_pass_with_negative_mutations(tmp_path):
+    # Negative 1: >60-line AGENTS.md, >80-line SKILL.md, >2 must_read, or missing must_read fails
+    repo = tmp_path / "r"
+    sdir = repo / "skills" / "demo"
+    sdir.mkdir(parents=True)
+    (repo / "AGENTS.md").write_text("\n".join(["line"] * 61) + "\n", encoding="utf-8")
+    (sdir / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: Demo skill. Do NOT use for other.\n---\n" + ("\n".join(["body"] * 80)) + "\n",
+        encoding="utf-8",
+    )
+    (sdir / "triggers.json").write_text(
+        json.dumps({"must_read": ["SKILL.md", "references/a.md", "references/missing.md"]}),
+        encoding="utf-8",
+    )
+    errs = check_routes.check_repo_skill_contracts(repo / "skills", repo)
+    assert any("AGENTS.md" in e and "> 60" in e for e in errs)
+    assert any("SKILL.md" in e and "> 80" in e for e in errs)
+    assert any("must_read file budget exceeded" in e and "> 2" in e for e in errs)
+    assert any("Missing must_read target" in e for e in errs)
+
+    # Negative 2: broken #heading-slug anchor fails check_markdown_links; valid contract passes
+    (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (sdir / "references").mkdir()
+    (sdir / "references" / "guide.md").write_text("# Real Section\n\nBody.\n", encoding="utf-8")
+    (sdir / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: Demo. Do NOT use for x.\n---\n"
+        "[good](references/guide.md#real-section) [bad](references/guide.md#nonexistent-anchor)\n",
+        encoding="utf-8",
+    )
+    (sdir / "triggers.json").write_text(
+        json.dumps({
+            "must_read": ["SKILL.md", "references/guide.md"],
+            "subroutes": [{
+                "id": "demo-sub",
+                "label": "demo subroute",
+                "keywords": ["demo"],
+                "ref": "references/guide.md#real-section",
+                "then": "Follow guide.",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    assert check_routes.check_repo_skill_contracts(repo / "skills", repo) == []
+    link_errs, _ = check_routes.check_markdown_links(repo / "skills")
+    assert link_errs == ["Broken anchor in demo/SKILL.md: references/guide.md#nonexistent-anchor"]
+
+    # Live repo check
+    assert check_routes.main(["--repo-only"]) == 0
+
+
+def test_router_subroute_anchors_exist_on_disk():
+    router_src = (ROOT / "scripts" / "skill_router.py").read_text(encoding="utf-8")
+    canonical = (
+        ("paper-write", "references/rebuttal.md", "hypothetical-or-real-objection"),
+        ("paper-write", "references/writing-craft.md", "calm-revision-discipline"),
+        ("research-gate", "references/handoff-archive.md", "session-handoff-and-white-box-walkthrough"),
+    )
+    for skill, rel_md, anchor in canonical:
+        sdir = ROOT / "skills" / skill
+        assert anchor in check_routes._heading_slugs(sdir / rel_md), f"Missing heading #{anchor} in {skill}/{rel_md}"
+        trig = json.loads((sdir / "triggers.json").read_text(encoding="utf-8-sig"))
+        subroute_refs = [sr.get("ref", "") for sr in trig.get("subroutes", []) if isinstance(sr, dict)]
+        expected_ref = f"{rel_md}#{anchor}"
+        assert expected_ref in subroute_refs, f"Declarative subroute {expected_ref} missing from {skill}/triggers.json"
+        assert f"#{anchor}" not in router_src, f"Hardcoded subroute #{anchor} leaked back into scripts/skill_router.py"
+
+
+def test_charter_skill_context_budgets(tmp_path):
+    # Positive: 60-line SKILL.md and 2 must_read files totaling exactly 12,288 UTF-8 bytes
+    fake = tmp_path / "repo"
+    sdir = fake / "skills" / "demo"
+    (sdir / "references").mkdir(parents=True)
+    skill_text = "\n".join(["x"] * 60) + "\n"
+    (sdir / "SKILL.md").write_text(skill_text, encoding="utf-8")
+    rem = CHARTER_MUST_READ_MAX_BYTES - len(skill_text.encode("utf-8"))
+    (sdir / "references" / "guide.md").write_text("a" * rem, encoding="utf-8")
+    (sdir / "triggers.json").write_text(
+        json.dumps({"must_read": ["SKILL.md", "references/guide.md"]}),
+        encoding="utf-8",
+    )
+    assert check_skill_context_budgets(fake) == []
+
+    # Negative 1: SKILL.md > 60 lines
+    (sdir / "SKILL.md").write_text("\n".join(["x"] * 61) + "\n", encoding="utf-8")
+    assert any("SKILL.md line budget exceeded" in e for e in check_skill_context_budgets(fake))
+
+    # Negative 2: must_read > 2 files and > 12,288 bytes
+    (sdir / "SKILL.md").write_text(skill_text, encoding="utf-8")
+    (sdir / "references" / "guide.md").write_text("a" * (rem + 1), encoding="utf-8")
+    (sdir / "references" / "extra.md").write_text("b", encoding="utf-8")
+    (sdir / "triggers.json").write_text(
+        json.dumps({"must_read": ["SKILL.md", "references/guide.md", "references/extra.md"]}),
+        encoding="utf-8",
+    )
+    errs = check_skill_context_budgets(fake)
+    assert any("must_read file budget exceeded" in e for e in errs)
+    assert any("must_read byte budget exceeded" in e for e in errs)
+
+    # Live repo enforcement
+    assert check_skill_context_budgets(ROOT) == []
+
+
+def test_charter_declarative_subroute_anchors(tmp_path):
+    fake = tmp_path / "repo"
+    sdir = fake / "skills" / "demo"
+    (sdir / "references").mkdir(parents=True)
+    (sdir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo. Do NOT use.\n---\n", encoding="utf-8")
+    (sdir / "references" / "guide.md").write_text("# Real Section\n\nBody.\n", encoding="utf-8")
+
+    # Positive: valid declarative subroute with real #anchor and optional fields
+    valid_cfg = {
+        "must_read": ["SKILL.md"],
+        "subroutes": [
+            {
+                "id": "revise",
+                "label": "revise & de-scar",
+                "keywords": [r"\brev(ise|ision)\b"],
+                "ref": "references/guide.md#real-section",
+                "then": "Read guide before revising.",
+                "state_trigger": "populated_manuscript",
+                "cooldown_turns": 3,
+            }
+        ],
+    }
+    (sdir / "triggers.json").write_text(json.dumps(valid_cfg), encoding="utf-8")
+    assert check_declarative_subroute_anchors(fake) == []
+
+    # Negative mutations: missing key, invalid regex, missing file, broken anchor, duplicate id, bad cooldown
+    bad_cfg = {
+        "must_read": ["SKILL.md"],
+        "subroutes": [
+            {
+                "id": "bad1",
+                "label": "broken",
+                "keywords": ["[unclosed"],
+                "ref": "references/guide.md#nonexistent-anchor",
+                "cooldown_turns": -1,
+            },
+            {
+                "id": "bad1",
+                "label": "dup",
+                "keywords": ["ok"],
+                "ref": "references/missing.md#sec",
+                "then": "Handle.",
+            },
+        ],
+    }
+    (sdir / "triggers.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+    errs = check_declarative_subroute_anchors(fake)
+    assert any("missing required keys: then" in e for e in errs)
+    assert any("invalid regex" in e for e in errs)
+    assert any("Broken subroute anchor" in e for e in errs)
+    assert any("invalid cooldown_turns" in e for e in errs)
+    assert any("Duplicate subroute id" in e for e in errs)
+    assert any("Missing subroute ref target" in e for e in errs)
+
+    # Live repo enforcement
+    assert check_declarative_subroute_anchors(ROOT) == []
+
+
+def test_charter_python_module_line_budget(tmp_path):
+    fake = tmp_path / "repo"
+    (fake / "scripts").mkdir(parents=True)
+    (fake / "skills" / "demo" / "scripts").mkdir(parents=True)
+    (fake / "extras" / "ops").mkdir(parents=True)
+
+    # Positive: <= 1,000 lines passes; allowlisted legacy file at ceiling passes
+    (fake / "scripts" / "clean.py").write_text("x = 1\n" * 600, encoding="utf-8")
+    (fake / "extras" / "ops" / "ok_ops.py").write_text("x = 1\n" * 1000, encoding="utf-8")
+    (fake / "scripts" / "legacy.py").write_text("x = 1\n" * 1150, encoding="utf-8")
+    allow = {"scripts/legacy.py": 1150}
+    assert check_python_module_line_budget(fake, allowlist=allow) == []
+
+    # Negative mutations: unlisted >1,000 in skills/*/scripts and extras/ops, legacy growth > ceiling, stale entry
+    (fake / "skills" / "demo" / "scripts" / "bloat.py").write_text("x = 1\n" * 1001, encoding="utf-8")
+    (fake / "extras" / "ops" / "bloat_ops.py").write_text("x = 1\n" * 1001, encoding="utf-8")
+    (fake / "scripts" / "legacy.py").write_text("x = 1\n" * 1151, encoding="utf-8")
+    errs = check_python_module_line_budget(
+        fake,
+        allowlist={**allow, "scripts/clean.py": 1100, "scripts/deleted.py": 1200},
+    )
+    assert any("skills/demo/scripts/bloat.py" in e for e in errs)
+    assert any("extras/ops/bloat_ops.py" in e for e in errs)
+    assert any("scripts/legacy.py" in e and "1151 > 1150" in e for e in errs)
+    assert any("Stale legacy Python allowlist entry" in e and "scripts/clean.py" in e for e in errs)
+    assert any("Stale legacy Python allowlist entry" in e and "scripts/deleted.py" in e for e in errs)
+
+    # Live repo enforcement
+    assert check_python_module_line_budget(ROOT) == []
+
+
+def test_documented_cli_scripts_and_flags_exist(tmp_path):
+    all_maintained_md = [
+        p for p in sorted(ROOT.rglob("*.md"))
+        if ".git" not in p.parts
+        and "references/ars/" not in p.relative_to(ROOT).as_posix()
+        and "papers" not in p.parts
+    ]
+    assert check_cli_invocations(ROOT, all_maintained_md) == []
+
+    # Negative mutation: bogus script and bogus --flag are caught deterministically
+    fake = tmp_path / "repo"
+    (fake / "scripts").mkdir(parents=True)
+    (fake / "scripts" / "real_tool.py").write_text(
+        "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--valid-flag')\n",
+        encoding="utf-8",
+    )
+    doc = fake / "README.md"
+    doc.write_text(
+        "Run `python scripts/real_tool.py --valid-flag --ghost-flag` and `python scripts/missing.py`.\n",
+        encoding="utf-8",
+    )
+    errs = check_cli_invocations(fake, [doc])
+    assert "Missing script in README.md: scripts/missing.py" in errs
+    assert "Unknown CLI flag in README.md for scripts/real_tool.py: --ghost-flag" in errs
+
+
+def test_orphan_reference_and_threshold_parity_detectors(tmp_path):
+    # Synthetic orphan detector test (good + bad)
+    fake = tmp_path / "repo"
+    sdir = fake / "skills" / "alpha"
+    (sdir / "references").mkdir(parents=True)
+    (sdir / "SKILL.md").write_text("Read [used](references/used.md).\n", encoding="utf-8")
+    (sdir / "references" / "used.md").write_text("See [chained](chained.md).\n", encoding="utf-8")
+    (sdir / "references" / "chained.md").write_text("# Chained\n", encoding="utf-8")
+    (sdir / "references" / "orphan.md").write_text("# Unreferenced Bloat\n", encoding="utf-8")
+    (sdir / "references" / "VENDORED.md").write_text("# Provenance\n", encoding="utf-8")
+    (sdir / "references" / "changelog.md").write_text("# History\n", encoding="utf-8")
+    assert find_orphan_skill_references(fake) == ["skills/alpha/references/orphan.md"]
+
+    # Synthetic figure threshold parity test (good + bad)
+    fcraft = fake / "skills" / "paper-figure-craft" / "scripts"
+    fcraft.mkdir(parents=True)
+    (fcraft / "audit_figure_taste.py").write_text(
+        'grade = "ORAL" if total >= 90 else ("ACCEPT" if total >= 82 else "REJECT")\n',
+        encoding="utf-8",
+    )
+    (fake / "README.md").write_text("`audit_figure_taste.py` (`>=82` ACCEPT)\n", encoding="utf-8")
+    (fake / "README.zh-CN.md").write_text("`audit_figure_taste.py` 过线（≥85）\n", encoding="utf-8")
+    assert check_figure_taste_threshold_parity(fake) == [
+        "README.zh-CN.md:1 cites audit_figure_taste threshold 85 != 82"
+    ]
+    (fake / "README.zh-CN.md").write_text("`audit_figure_taste.py` 过线（≥82）\n", encoding="utf-8")
+    assert check_figure_taste_threshold_parity(fake) == []
+
+    # Synthetic PASS/FAIL physical-defect gate catches stale >=82 score citations
+    (fcraft / "audit_figure_taste.py").write_text('status = "PASS" if not blocking_issues else "FAIL"\n', encoding="utf-8")
+    stale_errs = check_figure_taste_threshold_parity(fake)
+    assert len(stale_errs) == 2 and all("stale audit_figure_taste threshold 82" in e for e in stale_errs)
+    (fake / "README.md").write_text("`audit_figure_taste.py` (PASS)\n", encoding="utf-8")
+    (fake / "README.zh-CN.md").write_text("`audit_figure_taste.py`（PASS）\n", encoding="utf-8")
+    assert check_figure_taste_threshold_parity(fake) == []
+
+    # Live repo enforcement: zero orphan skill references and exact figure-taste threshold parity
+    assert find_orphan_skill_references(ROOT) == []
+    assert check_figure_taste_threshold_parity(ROOT) == []
+
+
+def test_zero_cache_or_pyc_residue_in_repo():
+    tracked_bad: list[str] = []
+    if (ROOT / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if proc.returncode == 0:
+            for rel in proc.stdout.splitlines():
+                parts = Path(rel).parts
+                if rel.endswith(".pyc") or any(p in CACHE_NAMES for p in parts):
+                    tracked_bad.append(rel)
+    assert tracked_bad == [], f"Tracked cache/.pyc files found: {tracked_bad}"
+
+    if not sys.dont_write_bytecode:
+        return
+
+    bad: list[str] = []
+    for cur_root, dirnames, filenames in os.walk(ROOT):
+        if ".git" in Path(cur_root).parts:
+            dirnames[:] = []
+            continue
+        for d in list(dirnames):
+            if d in CACHE_NAMES:
+                bad.append((Path(cur_root) / d).relative_to(ROOT).as_posix())
+        for fn in filenames:
+            if fn.endswith(".pyc"):
+                bad.append((Path(cur_root) / fn).relative_to(ROOT).as_posix())
+    assert bad == [], f"Cache/.pyc residue found: {bad}"

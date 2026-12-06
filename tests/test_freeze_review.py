@@ -85,8 +85,11 @@ def test_dry_run_calls_no_model(tmp_path):
                   "never block PASS or request apologetic disclaimers in the Abstract or Introduction"):
         assert field in prompt
     ed_prompt = (tmp_path / "out/prompt_editorial.md").read_text(encoding="utf-8")
-    for phrase in ("audit-scar buildup", "locally archived", "asymmetric cost disclosure"):
+    for phrase in ("audit-scar buildup", "locally archived", "asymmetric cost disclosure", "undersold_claim"):
         assert phrase in ed_prompt
+    # Default AUDIT_TASK example uses .tex; Markdown drafts swap cleanly to .md.
+    assert "sections_en/03_method.tex" in fr.AUDIT_TASK
+    assert "sections_en/03_method.md" in prompt
 
 
 def test_lineage_independence_check_and_rereview_lock(tmp_path, monkeypatch):
@@ -124,3 +127,23 @@ def test_lineage_independence_check_and_rereview_lock(tmp_path, monkeypatch):
         auditor="claude-sonnet-4-5", editor="gpt-4.1-mini", dry_run=True,
     )
     assert any("Reviewer lineage changed across re-review" in p for p in shop_probs)
+
+
+def test_tex_default_digest_and_dict_table_bindings(tmp_path):
+    paper = tmp_path / "tex_paper"
+    for sub, body in (("sections_en", "\\section{Abstract}\nScore is 0.85.\n"), ("sections_zh", "\\section{摘要}\n得分为0.85。\n")):
+        (paper / sub).mkdir(parents=True)
+        (paper / sub / "00_abstract.tex").write_text(body, encoding="utf-8")
+    bindings = tmp_path / "bindings.json"
+    bindings.write_text(
+        json.dumps({
+            "bindings": [{"file": "sections_en/00_abstract.tex", "display": "0.85", "ledger": "r.json", "key": "acc"}],
+            "tab1": {"source": "r.json", "sha256": "a" * 64, "rows": {"Ours": {"acc": "0.85"}}},
+        }),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out_tex"
+    assert fr.run(paper, None, out, bindings=bindings, dry_run=True) == []
+    prompt = (out / "prompt_audit.md").read_text(encoding="utf-8")
+    assert "sections_en/03_method.tex" in prompt
+    assert "Auto-table ledger bindings" in (out / "brief.md").read_text(encoding="utf-8")

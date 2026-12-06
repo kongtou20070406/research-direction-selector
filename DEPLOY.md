@@ -4,26 +4,50 @@ RDS v7 works standalone out of the box with zero mandatory background hooks. Use
 
 ---
 
-## 1. Prerequisites
+## 1. Prerequisites & Optional Tiers
 
 | Component | Requirement | Purpose |
 | :--- | :--- | :--- |
-| Python | 3.11+ | Core scripts, gates, and `pytest` suite |
-| Git & GitHub CLI (`gh`) | Recent release | Version control, shared repos, and CI checks |
-| TeX Live / XeLaTeX (optional) | `xelatex`, `latexmk`, `pdftoppm` | `paper_gate.py` PDF builds and page rendering |
-| Companion tools (optional) | [Proofline](https://github.com/kongtou20070406/proofline), [Obelisk](https://github.com/tommy0103/obelisk) | Zero-GPU Roofline+Z3+Lean4 bounds and cross-session recall |
+| Python | 3.11+ | Core scripts and deterministic gates (pure stdlib; `pytest` for test suite) |
+| Agent / Model backend | `codex` CLI, `claude` CLI, `OPENAI_API_KEY`, or `magpie` | Auto-detected by `rds_profile.py` for worker dispatch and blind review panels |
+| `paper` Python extras (optional) | `pymupdf`, `matplotlib`, `pillow` | `paper_gate.py --layout-check --render-pages`, `layout_audit.py`, and `audit_figure_taste.py` |
+| `formal` Python extras (optional) | `z3-solver`, `sympy`, `hypothesis`, `numpy` | `formal_check.py`, `theory_gate.py`, and `data_shortcut_probe.py` |
+| TeX Live / XeLaTeX (optional) | `xelatex`, `latexmk`, `pdftoppm` | Full LaTeX PDF compilation and page PNG rendering |
+| Companion tools (optional) | [Proofline](https://github.com/kongtou20070406/proofline) (`pip`), [Obelisk](https://github.com/tommy0103/obelisk) (`@obelisk-apps/cli` on Node >=22.13) | Zero-GPU Roofline+Z3+Lean4 bounds and cross-session SQLite transcript recall |
 
 ---
 
-## 2. First-Time Setup (One Command)
+## 2. Agent-Guided & Terminal First-Time Setup
+
+> **For Coding Agents (Claude Code, Codex, Antigravity, Cursor, Gemini CLI):** Never block on interactive `stdin` prompts when installing RDS for a user. Follow this 3-step non-interactive flow:
+> 1. Run `python scripts/bootstrap.py setup --report-json` to inspect `detected_provider`, `missing_extras`, `missing_companions`, and `agent_dirs` without modifying the machine.
+> 2. Ask the user **once** which missing Python extras (`paper`, `formal`, `all`) and companion tools (`proofline`, `obelisk`, `all`) they want installed, plus any optional `--vault` or `--init-project` path.
+> 3. Execute `python scripts/bootstrap.py setup --yes [--extras ...] [--install-companions ...] [--provider ...] [--vault ...]` and verify with `python scripts/doctor.py --env --no-tasks`.
 
 ```bash
 git clone https://github.com/kongtou20070406/research-direction-selector.git <path/to/rds>
 cd <path/to/rds>
+
+# Interactive terminal wizard (asks preset, missing extras/companions, optional vault & worker model)
 python scripts/bootstrap.py setup
+
+# Non-interactive setup with Python extras + companion packages
+python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
+
+# Optional editable install to expose the `rds` CLI (`rds setup`, `rds env`, `rds init`, `rds doctor`, `rds check`)
+pip install -e ".[all]"
 ```
 
-`bootstrap.py setup` inspects your machine (Python, Git, agent skill folders, optional XeLaTeX / Proofline / WSL), asks at most three questions (`minimal` / `standard` / `full` preset, optional notes vault, optional worker model), writes `~/.config/rds/profile.json` + `~/.config/rds/profile_path` without overwriting an existing profile, links skills, and runs repo checks. Pass `--yes` for non-interactive defaults or run `python scripts/doctor.py` anytime to verify your stack.
+### Multi-Backend Worker & Reviewer Routing
+
+`scripts/rds_profile.py` resolves external worker (`scripts/dispatch_gpt.py`) and blind-reviewer (`skills/paper-write/scripts/review_panel.py`, `skills/paper-write/scripts/freeze_review.py`) backends automatically without hardcoding a single router:
+1. Explicit override via `RDS_PROVIDER_BACKEND` or `"provider_backend"` in `~/.config/rds/profile.json` (`magpie`, `codex`, `claude`, or `openai-http`).
+2. `magpie` when `[model_providers.magpie]` is present in `~/.codex/config.toml`.
+3. Native `codex` CLI (`codex exec`) using your configured Codex login and default model whenever role aliases (`engineering-worker`, `independent-reviewer`, etc.) are unmapped.
+4. Headless `claude` CLI (`claude -p`) when `claude` is installed and `codex` is absent.
+5. Zero-dependency `openai-http` (`/v1/chat/completions` via `OPENAI_API_KEY` and optional `OPENAI_BASE_URL` / `OPENAI_MODEL` in environment or `~/.env`) for read-only review and audit gates.
+
+`bootstrap.py setup` writes `~/.config/rds/profile.json` + `~/.config/rds/profile_path` without overwriting an existing profile (pass `--force-profile` to replace). Run `python scripts/doctor.py --env --no-tasks` anytime to verify your stack.
 
 ---
 
@@ -47,7 +71,7 @@ Validate anytime with:
 
 ```bash
 python <path/to/rds>/scripts/experience_brief.py --check <path/to/project>
-python -m pytest -q tests skills/paper-write/tests
+python -B -m pytest -p no:cacheprovider -q tests skills/paper-write/tests
 ```
 
 ---

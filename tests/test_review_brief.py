@@ -70,3 +70,19 @@ def test_rereview_audit_must_cover_every_changed_section(tmp_path):
     unbound = {"items": [_item("01_introduction")]}
     assert formal.check_review_coverage(unbound, prior, d) == [
         "Re-review audit must record 'section_sha256' (copy it from build_review_brief.py)"]
+
+
+def test_build_brief_accepts_dict_bindings_and_custom_reader(tmp_path):
+    d = _draft(tmp_path)
+    bindings_dict = {
+        "bindings": [
+            {"file": "sections_en/00_abstract.md", "display": "0.85", "ledger": "results.json", "key": "acc"}
+        ],
+        "tables": {},
+    }
+    text, stats = brief_mod.build_brief(
+        d, bindings=bindings_dict, reader=lambda root, rel: f"CUSTOM:{rel}\n"
+    )
+    assert stats["sections"] == 4
+    assert "CUSTOM:sections_en/00_abstract.md" in text
+    assert "`0.85` in sections_en/00_abstract.md <- results.json : acc" in text

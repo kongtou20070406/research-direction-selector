@@ -1,18 +1,25 @@
 """Project structured review findings into a lead-writer action brief."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 
 OBJECTIVE = {
     "math_counterexample", "number_mismatch", "missing_control", "lean_mismatch",
-    "confirmed_flaw", "unsupported_claim",
+    "confirmed_flaw", "unsupported_claim", "undersold_claim",
 }
 BOUNDARY = {"regime_boundary", "scope_caveat"}
 TONE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:[/⁄／]|out of)\s*\d+(?:\.\d+)?\b|"
+    r"^\s*\d+(?:\.\d+)?\s*(?:[/⁄／]|out of)\s*(?:6|10)\s*$|"
+    r"\b(?:score|rating|vote|grade|overall)\s*(?:[:=]|of|is)?\s*\d+(?:\.\d+)?\s*(?:[/⁄／]|out of)\s*(?:6|10)\b|"
+    r"\b\d+(?:\.\d+)?\s*(?:[/⁄／]|out of)\s*(?:6|10)\s*(?:score|rating|overall)\b|"
     r"\b(?:overall (?:score|rating)|(?:strong|weak|borderline|clear|definite) (?:accept|reject)|"
     r"(?:recommend|vote for) (?:accept(?:ance)?|reject(?:ion)?)|"
     r"(?:accept|reject) (?:the|this) (?:paper|submission))\b|强拒|弱拒|建议(?:拒稿|录用)", re.I,
@@ -55,7 +62,7 @@ def findings(report):
 
 
 def build_brief(audit_data, editorial_data=None) -> str:
-    must_fix, boundaries, quarantine = [], [], []
+    restore_strength, must_fix, boundaries, quarantine = [], [], [], []
     for report in (audit_data or {}, editorial_data or {}):
         if not isinstance(report, dict):
             continue
@@ -70,6 +77,14 @@ def build_brief(audit_data, editorial_data=None) -> str:
                 boundary = fact(row.get("boundary") or row.get("evidence") or row.get("resolution"))
                 if boundary:
                     boundaries.append(boundary)
+            elif isinstance(category, str) and category == "undersold_claim" and row.get("severity") in ("critical", "major"):
+                if row.get("status") in ("resolved", "not_applicable"):
+                    continue
+                restore_strength.append(" | ".join((
+                    identifier or "—", fact(row.get("scope")) or "—", category,
+                    fact(row.get("evidence")) or fact(row.get("evidence_ref")) or "—",
+                    fact(row.get("resolution")) or "—",
+                )))
             elif isinstance(category, str) and category in OBJECTIVE and row.get("severity") in ("critical", "major"):
                 if row.get("status") in ("resolved", "not_applicable"):
                     continue
@@ -81,7 +96,16 @@ def build_brief(audit_data, editorial_data=None) -> str:
             elif identifier or "severity" in row:
                 quarantine.append(identifier)
 
-    lines = [
+    lines = []
+    if restore_strength:
+        lines.extend([
+            "## RESTORE_STRENGTH (Evidence > Claim — Lift Pitch to Full Verified Ceiling)", "",
+            "| id | scope | category/type | evidence | resolution |",
+            "| --- | --- | --- | --- | --- |",
+            *(f"| {row} |" for row in restore_strength),
+            "",
+        ])
+    lines.extend([
         "## MUST_FIX (Objective Defects Only)", "",
         "| id | scope | category/type | evidence | resolution |",
         "| --- | --- | --- | --- | --- |",
@@ -92,7 +116,7 @@ def build_brief(audit_data, editorial_data=None) -> str:
         "", "## QUARANTINED_TONE (Excluded From Author Context)", "",
         f"- Count: {len(quarantine)}",
         "- IDs: " + (", ".join(identifier for identifier in quarantine if identifier) or "—"),
-    ]
+    ])
     return "\n".join(lines) + "\n"
 
 

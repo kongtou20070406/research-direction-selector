@@ -73,7 +73,7 @@ FUTURE_WORK = {
 DIRECT_CUES = {
     "en": {
         "harness_split": re.compile(
-            r"\b(?:recipe[- ]ablation harness|unified runner|different (?:training )?harness|"
+            r"\b(?:different (?:training )?harness|"
             r"rows? \d+(?:--?|–)\d+ use.*row \d+ uses)\b", re.I
         ),
         "meta_outline": re.compile(

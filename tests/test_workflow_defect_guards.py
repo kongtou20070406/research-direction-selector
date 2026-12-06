@@ -17,7 +17,7 @@ import pytest
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts"
-COLAB_RUNNER = SCRIPTS / "colab_runner.sh"
+COLAB_RUNNER = Path(__file__).resolve().parents[1] / "extras/ops/colab_runner.sh"
 
 
 def _load(name):

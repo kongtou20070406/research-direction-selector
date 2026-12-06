@@ -11,6 +11,13 @@ SHARED_SKILLS_ROOT = Path.home() / ".agents" / "skills"
 # Project root that holds AGENTS.md: $RDS_ROOT, else the repo this script lives in.
 REPO_ROOT = Path(os.environ.get("RDS_ROOT") or Path(__file__).resolve().parents[1])
 
+REPO_SKILLS = (
+    "paper-write",
+    "research-gate",
+    "paper-figure-craft",
+    "latex-typeset",
+)
+
 ACTIVE_L1_SKILLS = (
     "paper-write",
     "research-gate",
@@ -42,6 +49,7 @@ def _line_budgets(skills_root: Path, repo_root: Path) -> list[tuple[Path, int]]:
         (repo_root / "AGENTS.md", 60),
         (skills_root / "paper-write" / "SKILL.md", 80),
         (skills_root / "research-gate" / "SKILL.md", 80),
+        (skills_root / "paper-figure-craft" / "SKILL.md", 80),
         (skills_root / "latex-typeset" / "SKILL.md", 80),
     ]
 
@@ -73,12 +81,96 @@ ROUTING_FIXTURES: list[tuple[str, str]] = [
     ("Estimate theoretical latency and compute or memory bottlenecks for this PyTorch module.", "perf-ruler"),
     ("在不训练也不用 GPU 的前提下，评估这个 PyTorch 算子的理论最低时延与约束诊断。", "perf-ruler"),
     ("继续按之前方案推进，先恢复任务上下文并查询过去决定与失败经验。", "obelisk"),
-    ("把去雾课题的实验交接打包归档", "research-gate"),
+    ("把长程预测项目的实验交接打包归档", "research-gate"),
     ("Draft the rebuttal replies to reviewers.", "paper-write"),
     ("Fix overfull hbox warnings, two-column equation overflow, and booktabs table layout in ICML LaTeX.", "latex-typeset"),
     ("帮我修一下论文双栏公式溢出、三线表排版和顶会压页问题。", "latex-typeset"),
     ("刚跑完第一组对照结果，你想先看走势还是换个学习率？", "NONE"),
 ]
+
+# Cross-skill trigger fixtures for repo skills/*/triggers.json: (prompt, required_skills, forbidden_skills).
+TRIGGER_NON_COLLISION_FIXTURES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "Revise the abstract discussing Figure 1 and baseline comparisons.",
+        ("paper-write",),
+        ("paper-figure-craft", "research-gate", "latex-typeset"),
+    ),
+    (
+        "Explain the model architecture section of our paper draft clearly.",
+        ("paper-write",),
+        ("research-gate", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "润色一下 main_zh.tex 的引言段落，说明 Figure 1 与基线模型的差异。",
+        ("paper-write",),
+        ("latex-typeset", "paper-figure-craft", "research-gate"),
+    ),
+    (
+        "Describe the plot of the story and the parity of the bitmask in plain prose.",
+        (),
+        ("paper-figure-craft", "research-gate", "latex-typeset", "paper-write"),
+    ),
+    (
+        "最新版本论文怎么没有被同步到obelisk里",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "读一下这篇新出的ICML论文，帮我总结核心方法",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "帮我搜一下2025年关于世界模型的论文",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "把README润色一下，顺一下措辞",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "把代码打磨一下准备提交，别把这段代码冻结了",
+        (),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "训练时梯度溢出NaN和显存溢出怎么排查",
+        (),
+        ("latex-typeset", "paper-write", "paper-figure-craft"),
+    ),
+    (
+        "这个网页双栏布局有点怪",
+        (),
+        ("latex-typeset", "paper-write", "paper-figure-craft", "research-gate"),
+    ),
+    (
+        "把前面画的辅助线删掉，再把图2的caption改一下",
+        ("paper-write",),
+        ("paper-figure-craft", "latex-typeset", "research-gate"),
+    ),
+    (
+        "把Card 081交接给新窗口，画一下数据流图",
+        ("research-gate",),
+        ("paper-figure-craft", "paper-write", "latex-typeset"),
+    ),
+    (
+        "用matlab画一下loss对比曲线图",
+        ("paper-figure-craft",),
+        ("paper-write", "latex-typeset", "research-gate"),
+    ),
+    (
+        "帮我做个5分钟最小反例探针验证零残差假设",
+        ("research-gate",),
+        ("paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "帮我用triton融合这个算子加速",
+        ("research-gate",),
+        ("paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
+)
 
 _STOP_EN = {
     "a", "an", "and", "or", "for", "of", "the", "to", "in", "on", "at", "by", "via",
@@ -207,7 +299,7 @@ def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> 
             errors.append(f"Line budget exceeded for {path}: {count} > {limit}")
 
     # 4. Zero nested SKILL.md inside L2 references
-    for name in ("paper-write", "research-gate"):
+    for name in REPO_SKILLS:
         ref_dir = skills_root / name / "references"
         if not ref_dir.is_dir():
             errors.append(f"Missing L2 references dir: {ref_dir}")
@@ -218,7 +310,7 @@ def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> 
 
     # 5. All relative links (references/... or scripts/...) resolve on disk
     link_re = re.compile(r"\]\(((?:references|scripts)/[^)#\s]+)\)")
-    for name in ("paper-write", "research-gate"):
+    for name in REPO_SKILLS:
         sdir = skills_root / name
         sfile = sdir / "SKILL.md"
         if not sfile.is_file():
@@ -352,30 +444,234 @@ def check_path_privacy(repo: Path) -> list[str]:
     return errors
 
 
+def _github_slug(heading: str) -> str:
+    h = re.sub(r"`([^`]*)`", r"\1", heading)
+    h = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", h)
+    h = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", h.strip().lower())
+    return re.sub(r"\s+", "-", h)
+
+
+def _heading_slugs(md_path: Path) -> set[str]:
+    txt = _FENCE.sub("", md_path.read_text(encoding="utf-8-sig", errors="replace"))
+    return {_github_slug(m.group(1)) for m in re.finditer(r"^#{1,6}\s+(.+?)\s*$", txt, flags=re.M)}
+
+
+def check_trigger_non_collisions(repo_skills: Path) -> list[str]:
+    """Verify repo skills/*/triggers.json satisfy cross-skill non-collision fixtures."""
+    import json
+
+    triggers: dict[str, dict] = {}
+    for name in REPO_SKILLS:
+        trig = repo_skills / name / "triggers.json"
+        if not trig.is_file():
+            return []  # synthetic single-skill fixture dirs skip full-repo trigger matrix
+        triggers[name] = json.loads(trig.read_text(encoding="utf-8-sig"))
+
+    cjk_l = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9_])")
+    cjk_r = re.compile(r"([A-Za-z0-9_])([\u4e00-\u9fff])")
+
+    def _matches(patterns: list[str], text: str) -> bool:
+        spaced: str | None = None
+        for pat in patterns:
+            target = text
+            if r"\b" in pat:
+                if spaced is None:
+                    spaced = cjk_r.sub(r"\1 \2", cjk_l.sub(r"\1 \2", text))
+                target = spaced
+            if re.search(pat, target, re.I):
+                return True
+        return False
+
+    errors: list[str] = []
+    for prompt, required, forbidden in TRIGGER_NON_COLLISION_FIXTURES:
+        fired: set[str] = set()
+        for name, cfg in triggers.items():
+            if _matches(cfg.get("exclude", []), prompt):
+                continue
+            if _matches(cfg.get("keywords", []), prompt) or _matches(cfg.get("paths", []), prompt):
+                fired.add(name)
+        missing = [s for s in required if s not in fired]
+        collided = [s for s in forbidden if s in fired]
+        if missing or collided:
+            errors.append(
+                f"Trigger collision for {prompt!r}: fired={sorted(fired)}, missing={missing}, forbidden={collided}"
+            )
+    return errors
+
+
+MAX_MUST_READ_FILES = 2
+SUBROUTE_REQUIRED_KEYS = ("id", "label", "keywords", "ref", "then")
+
+
+def validate_trigger_subroutes(sdir: Path, trig: Path, cfg: dict) -> list[str]:
+    """Validate optional declarative subroutes entries in triggers.json."""
+    raw = cfg.get("subroutes")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        return [f"Invalid subroutes (expected list) in {trig}"]
+
+    errors: list[str] = []
+    seen_ids: set[str] = set()
+    slug_cache: dict[Path, set[str]] = {}
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            errors.append(f"Invalid subroute[{idx}] (expected object) in {trig}")
+            continue
+        sid = entry.get("id")
+        tag = sid if isinstance(sid, str) and sid.strip() else f"#{idx}"
+        missing = [k for k in SUBROUTE_REQUIRED_KEYS if k not in entry]
+        if missing:
+            errors.append(f"Subroute {tag} in {trig} missing required keys: {', '.join(missing)}")
+        for key in ("id", "label", "ref", "then"):
+            if key in entry and (not isinstance(entry[key], str) or not entry[key].strip()):
+                errors.append(f"Subroute {tag} in {trig} has invalid {key} (expected non-empty string)")
+        if isinstance(sid, str) and sid.strip():
+            if sid in seen_ids:
+                errors.append(f"Duplicate subroute id {sid!r} in {trig}")
+            seen_ids.add(sid)
+
+        state_trigger = entry.get("state_trigger")
+        if state_trigger is not None and (not isinstance(state_trigger, str) or not state_trigger.strip()):
+            errors.append(f"Subroute {tag} in {trig} has invalid state_trigger (expected non-empty string)")
+        cooldown = entry.get("cooldown_turns")
+        if cooldown is not None and (isinstance(cooldown, bool) or not isinstance(cooldown, int) or cooldown < 0):
+            errors.append(f"Subroute {tag} in {trig} has invalid cooldown_turns: {cooldown!r}")
+        req_skill = entry.get("require_skill")
+        if req_skill is not None and not isinstance(req_skill, bool):
+            errors.append(f"Subroute {tag} in {trig} has invalid require_skill (expected bool)")
+        sub_excl = entry.get("exclude")
+        if sub_excl is not None:
+            if not isinstance(sub_excl, list):
+                errors.append(f"Subroute {tag} in {trig} has invalid exclude (expected list)")
+            else:
+                for pat in sub_excl:
+                    if not isinstance(pat, str) or not pat.strip():
+                        errors.append(f"Subroute {tag} in {trig} has empty/non-string exclude regex: {pat!r}")
+                        continue
+                    try:
+                        re.compile(pat, re.I)
+                    except re.error as exc:
+                        errors.append(f"Subroute {tag} in {trig} has invalid exclude regex {pat!r}: {exc}")
+
+        if "keywords" in entry:
+            kws = entry["keywords"]
+            if not isinstance(kws, list):
+                errors.append(f"Subroute {tag} in {trig} has invalid keywords (expected list)")
+            else:
+                if not kws and not (isinstance(state_trigger, str) and state_trigger.strip()):
+                    errors.append(f"Subroute {tag} in {trig} has empty keywords without state_trigger")
+                for pat in kws:
+                    if not isinstance(pat, str) or not pat.strip():
+                        errors.append(f"Subroute {tag} in {trig} has empty/non-string keyword regex: {pat!r}")
+                        continue
+                    try:
+                        re.compile(pat, re.I)
+                    except re.error as exc:
+                        errors.append(f"Subroute {tag} in {trig} has invalid regex {pat!r}: {exc}")
+
+        ref = entry.get("ref")
+        if isinstance(ref, str) and ref.strip():
+            rel_target, sep, frag = ref.partition("#")
+            target = (sdir / rel_target) if rel_target else None
+            if target is None or not target.is_file():
+                errors.append(f"Missing subroute ref target in {trig} ({tag}): {ref}")
+            elif sep:
+                if not frag.strip():
+                    errors.append(f"Empty subroute anchor in {trig} ({tag}): {ref}")
+                elif target.suffix.lower() == ".md":
+                    rpath = target.resolve()
+                    if rpath not in slug_cache:
+                        slug_cache[rpath] = _heading_slugs(rpath)
+                    if frag.lower() not in slug_cache[rpath]:
+                        errors.append(f"Broken subroute anchor in {trig} ({tag}): {ref}")
+    return errors
+
+
+def check_repo_skill_contracts(repo_skills: Path, repo_root: Path) -> list[str]:
+    """Verify repo-local AGENTS.md/SKILL.md line budgets, frontmatter, nested SKILL.md, must_read, and subroutes."""
+    import json
+
+    errors: list[str] = []
+    agents_md = repo_root / "AGENTS.md"
+    if agents_md.is_file():
+        n = len(agents_md.read_text(encoding="utf-8-sig").splitlines())
+        if n > 60:
+            errors.append(f"Line budget exceeded for {agents_md}: {n} > 60")
+    if not repo_skills.is_dir():
+        return errors
+    for sdir in sorted(p for p in repo_skills.iterdir() if (p / "SKILL.md").is_file()):
+        sfile = sdir / "SKILL.md"
+        n = len(sfile.read_text(encoding="utf-8-sig").splitlines())
+        if n > 80:
+            errors.append(f"Line budget exceeded for {sfile}: {n} > 80")
+        meta, _ = _parse_frontmatter(sfile)
+        if not meta.get("name"):
+            errors.append(f"Missing YAML name in {sfile}")
+        desc = meta.get("description", "")
+        if not desc:
+            errors.append(f"Missing YAML description in {sfile}")
+        elif not any(tok in desc for tok in NEG_TRIGGER_MARKERS):
+            errors.append(f"Missing negative trigger marker in {sfile} description")
+        ref_dir = sdir / "references"
+        if ref_dir.is_dir():
+            nested = list(ref_dir.rglob("SKILL.md"))
+            if nested:
+                errors.append(f"Nested SKILL.md found under {ref_dir}: {nested}")
+        trig = sdir / "triggers.json"
+        if trig.is_file():
+            cfg = json.loads(trig.read_text(encoding="utf-8-sig"))
+            must_read = cfg.get("must_read", [])
+            if not isinstance(must_read, list):
+                errors.append(f"Invalid must_read (expected list) in {trig}")
+            else:
+                if len(must_read) > MAX_MUST_READ_FILES:
+                    errors.append(
+                        f"must_read file budget exceeded in {trig}: {len(must_read)} > {MAX_MUST_READ_FILES}"
+                    )
+                for rel in must_read:
+                    if not isinstance(rel, str) or not (sdir / rel).is_file():
+                        errors.append(f"Missing must_read target in {trig}: {rel}")
+            errors += validate_trigger_subroutes(sdir, trig, cfg)
+    errors += check_trigger_non_collisions(repo_skills)
+    return errors
+
+
 def check_markdown_links(root: Path) -> tuple[list[str], list[str]]:
-    """Relative Markdown links under ``root`` must resolve. Inside a folder with VENDORED.md,
-    links to upstream files that were deliberately not vendored are reported as INFO."""
+    """Relative Markdown links and #heading-slug anchors under ``root`` must resolve.
+    Inside a folder with VENDORED.md, links to upstream files not vendored are reported as INFO."""
     errors: list[str] = []
     vendored: dict[str, int] = {}
+    slug_cache: dict[Path, set[str]] = {}
     for md in sorted(root.rglob("*.md")):
         if any(part in CACHE_NAMES or part == "papers" for part in md.relative_to(root).parts):
             continue  # papers/ holds extracted third-party text, not maintained docs
         text = md.read_text(encoding="utf-8-sig", errors="replace")
         text = _INLINE_CODE.sub("", _FENCE.sub("", text))
-        for target in _MD_LINK.findall(text):
-            target = target.split("#", 1)[0]
-            if not target or re.match(r"^[A-Za-z][\w+.-]*:", target) or target.startswith(("<", "/")):
+        owner = next((d for d in md.parents if (d == root or root in d.parents) and (d / "VENDORED.md").is_file()), None)
+        for raw_target in _MD_LINK.findall(text):
+            target, sep, frag = raw_target.partition("#")
+            if re.match(r"^[A-Za-z][\w+.-]*:", raw_target) or raw_target.startswith(("<", "/")):
                 continue
-            if "/" not in target and "." not in target:
-                continue  # template placeholders such as [text](url)
-            if (md.parent / target).exists():
-                continue
-            owner = next((d for d in md.parents if root in d.parents and (d / "VENDORED.md").is_file()), None)
-            if owner is not None:
-                key = owner.relative_to(root).as_posix()
-                vendored[key] = vendored.get(key, 0) + 1
+            if not target and sep and frag:
+                resolved = md
             else:
-                errors.append(f"Broken link in {md.relative_to(root).as_posix()}: {target}")
+                if not target or ("/" not in target and "." not in target):
+                    continue  # template placeholders such as [text](url)
+                resolved = md.parent / target
+            if not resolved.exists():
+                if owner is not None:
+                    key = owner.relative_to(root).as_posix()
+                    vendored[key] = vendored.get(key, 0) + 1
+                else:
+                    errors.append(f"Broken link in {md.relative_to(root).as_posix()}: {target}")
+                continue
+            if frag and resolved.is_file() and resolved.suffix.lower() == ".md" and owner is None:
+                rpath = resolved.resolve()
+                if rpath not in slug_cache:
+                    slug_cache[rpath] = _heading_slugs(rpath)
+                if frag.lower() not in slug_cache[rpath]:
+                    errors.append(f"Broken anchor in {md.relative_to(root).as_posix()}: {raw_target}")
     infos = [f"{k}: {v} links to upstream files not vendored (see VENDORED.md)" for k, v in sorted(vendored.items())]
     return errors, infos
 
@@ -406,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
         l_err, l_info = check_markdown_links(Path(args.mirror))
         errors += l_err
         infos += l_info
+        errors += check_repo_skill_contracts(Path(args.mirror), args.repo_root)
         if (this_repo / ".git").exists():
             errors += check_path_privacy(this_repo)  # only where a skills repo is published
     if args.repo_only:

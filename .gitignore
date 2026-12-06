@@ -2,6 +2,10 @@
 skills/paper-write/references/exemplars/papers/
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
+.venv/
 .magpie-library
 .agents/sessions.json
 .agents/.sessions.*.tmp

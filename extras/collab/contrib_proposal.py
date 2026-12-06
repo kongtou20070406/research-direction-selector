@@ -113,7 +113,7 @@ def pending(items: list[dict], prog: dict) -> list[dict]:
 
 def render(items: list[dict], prog: dict, now: str) -> str:
     lines = ["---", "title: 外部投稿合并建议", f"updated: {now}",
-             "generated_by: research-direction-selector/skills/research-gate/scripts/contrib_proposal.py", "---", "",
+             "generated_by: research-direction-selector/extras/collab/contrib_proposal.py", "---", "",
              f"> 本页由夜间任务自动生成（{now}），手改会被覆盖。是否并入由项目负责人决定；本页不改任何文件。", ""]
     if not items:
         return "\n".join(lines + ["目前没有待处理的外部投稿。", ""])

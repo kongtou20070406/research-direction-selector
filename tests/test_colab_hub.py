@@ -1,3 +1,4 @@
+import importlib.util
 import json
 from contextlib import closing
 import os
@@ -12,9 +13,34 @@ from types import SimpleNamespace
 import pytest
 
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO_ROOT / "extras/ops"
+SHIM_SCRIPTS = REPO_ROOT / "skills/research-gate/scripts"
 hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))["main"].__globals__
 center = runpy.run_path(str(SCRIPTS / "command_center.py"))
+
+
+def _run_colab(bash, repo, shim, script, *flags):
+    def shell_path(path):
+        if len(bash) == 1:
+            return path.as_posix()
+        return subprocess.check_output(
+            [bash[0], "--exec", "wslpath", "-a", path.as_posix()], text=True, timeout=10
+        ).strip()
+
+    python = Path(sys.executable).as_posix() if len(bash) == 1 else "python3"
+    setup = (
+        'export PATH="/usr/bin:/bin:$PATH" COLAB_POOL="$1" MOCK_POOL="$2" PYTHON_BIN="$3" '
+        'MSYS2_ARG_CONV_EXCL="/content/"; '
+        'shift 3; exec bash "$@"'
+    )
+    return subprocess.run(
+        [*bash, "-c", setup, "bash", shell_path(shim), shell_path(shim.with_name("pool.py")), python,
+         shell_path(SCRIPTS / "colab_runner.sh"), "--repo-root", shell_path(repo), "--script", script,
+         "--pack", script, "--out-dir", shell_path(repo / "out"), "--use-pool",
+         "--no-notify", "--poll-sec", "1", "--timeout", "15", *flags],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
+    )
 
 
 def pool_state(primary_vms=3):
@@ -273,7 +299,7 @@ def test_proofline_and_nvidia_smi_copacking_on_active_a100(tmp_path, monkeypatch
 
 
 def test_colab_runner_keep_session_and_remote_dir_isolation(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -428,7 +454,7 @@ def test_reconcile_auto_reattaches_live_remote_session_and_attach_cli(tmp_path, 
 
 
 def test_colab_runner_signal_detach_preserves_vm_and_reattach_fetches_output(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -663,7 +689,7 @@ def test_job_dependency_chain_cu_estimate_and_install_daemon_dry_run(tmp_path, m
 
 
 def test_colab_runner_g4_extra_pack_and_setup_cmd(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab
+    from test_workflow_defect_guards import _bash_command, _mock_pool
 
     bash = _bash_command()
     if not bash:
@@ -1038,7 +1064,7 @@ def test_then_eval_ephemeral_l4_lease_release_and_idle_gpu_probe(tmp_path, monke
 
 
 def test_colab_runner_handoff_and_poll_loss_detach_preserves_remote_worker(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -1233,12 +1259,43 @@ def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp
                    'primary-first', 'running', 'shared_a100', 'primary_demo', 'A100', 11111, '2026-12-03', ?)""",
                 (jid, nm, str(repo), str(out_dir / nm), rdir),
             )
-    hub["_cancel"](hub_dir, None, "job_a")
+    assert hub["_cancel"](hub_dir, None, "job_a") == 0
     assert stopped_sessions == []
     assert killed_pgs == [("shared_a100", "/content/shared_a100/jobs/job_a")]
     jmap = jobs_by_name(tmp_path)
     assert jmap["copack_a"]["status"] == "cancelled"
     assert jmap["copack_b"]["status"] == "running"
+
+    # If remote process-group kill fails on a shared VM, do NOT mark job_c cancelled silently!
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               created_at, remote_dir) VALUES ('job_c', 'copack_c', 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100',
+               'primary-first', 'running', 'shared_a100', 'primary_demo', 'A100', 11111, '2026-12-03', '/content/shared_a100/jobs/job_c')""",
+            (str(repo), str(out_dir / "copack_c")),
+        )
+    monkeypatch.setitem(hub, "_kill_remote_job_pg", lambda s, r: False)
+    assert hub["_cancel"](hub_dir, None, "job_c") == 1
+    jmap2 = jobs_by_name(tmp_path)
+    assert jmap2["copack_c"]["status"] == "running" and "cancel_failed" in jmap2["copack_c"]["last_note"]
+    assert jmap2["copack_c"]["reattach_pending"] == 1
+
+    # Once the remote VM vanishes on Google's side (probe_session_alive -> False), _reconcile reaps cancel_failed -> cancelled!
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": False)
+    with hub["_db"](hub_dir) as db:
+        hub["_reconcile"](db, hub_dir=hub_dir, spawn_workers=False)
+    jmap3 = jobs_by_name(tmp_path)
+    assert jmap3["copack_c"]["status"] == "cancelled" and "remote session gone" in jmap3["copack_c"]["last_note"]
+
+    # Real colab-pool Rich-box stderr ("Session '...' is not in the pool.") MUST be recognized by _session_missing!
+    rich_err = (
+        "╭─── Account operation failed ───╮\n"
+        "│ Session 'hub_probe_twophase_s_db69a2' is\n"
+        "│ not in the pool. Use 'pool list' to see. │\n"
+        "╰────────────────────────────────╯\n"
+    )
+    assert hub["_session_missing"](subprocess.CompletedProcess(["pool"], 1, "", rich_err)) is True
 
     # 3. P0 #6 + P1 #1: Local job receives --out-dir automatically, and input drift blocks launch.
     arg_script = repo / "req_out.py"
@@ -1316,7 +1373,7 @@ def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp
 
 
 def test_v752_colab_runner_preserves_remote_when_download_and_salvage_fail(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _run_colab, _write
+    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
 
     raw = (SCRIPTS / "colab_runner.sh").read_bytes()
     assert b"\r\n" not in raw
@@ -1410,7 +1467,268 @@ def test_v753_spawn_log_names_and_reattach_cas_note_healing(tmp_path, monkeypatc
     assert after_race["last_note"] == "new watcher active"
 
 
+def test_ansi_rich_error_matchers_and_null_pid_orphan_dead_session_reaping(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out_dir = tmp_path / "out"
+
+    # 1. ANSI escape sequences + Rich box-drawing chars across wrapped stdout/stderr lines.
+    ansi_rich_missing = (
+        "\x1b[1;31m╭─── Account operation failed ───╮\x1b[0m\n"
+        "\x1b[31m│\x1b[0m Session \x1b[1m'hub_probe_twophase_s_\x1b[0m \x1b[31m│\x1b[0m\n"
+        "\x1b[31m│\x1b[0m \x1b[1mdb69a2'\x1b[0m is\n"
+        "\x1b[31m│\x1b[0m not in the pool.               \x1b[31m│\x1b[0m\n"
+        "\x1b[1;31m╰────────────────────────────────╯\x1b[0m\n"
+    )
+    assert hub["_session_missing"](subprocess.CompletedProcess(["pool"], 1, ansi_rich_missing, "warn\n")) is True
+
+    ansi_heavy_vanished = (
+        "\x1b[33m┏━━━ Colab Runtime Error ━━━┓\x1b[0m\n"
+        "\x1b[33m┃\x1b[0m Runtime 's_123' vanished  \x1b[33m┃\x1b[0m\n"
+        "\x1b[33m┗━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\x1b[0m\n"
+    )
+    assert hub["_session_missing"](subprocess.CompletedProcess(["pool"], 1, "", ansi_heavy_vanished)) is True
+
+    # Transient network disconnect wrapped in ANSI/Rich box must NOT be misclassified as missing session (I2).
+    ansi_transient = "\x1b[31m╭─ Error ─╮\n│ RuntimeError: Connection was lost. │\n╰─────────╯\x1b[0m\n"
+    assert hub["_session_missing"](subprocess.CompletedProcess(["pool"], 1, "", ansi_transient)) is False
+
+    # ANSI-colored Python traceback extraction in _extract_error_from_log.
+    ansi_log = tmp_path / "ansi_err.log"
+    ansi_log.write_text(
+        "\x1b[36m[worker]\x1b[0m Traceback (most recent call last):\n"
+        "\x1b[1;31m[worker] RuntimeError: CUDA out of memory on device 0\x1b[0m\n",
+        encoding="utf-8",
+    )
+    extracted = hub["_extract_error_from_log"](ansi_log, 1)
+    assert "RuntimeError: CUDA out of memory on device 0" in extracted
+    assert "\x1b" not in extracted
+
+    # Quota / 400 / 503 / 412 matchers in _allocate with ANSI + Rich box formatting in stdout/stderr.
+    alloc_responses = {
+        ("primary_demo", "H100"): subprocess.CompletedProcess(
+            ["pool"], 1,
+            "\x1b[31m╭─ Failed ─╮\n│ Out of compute\n│ units (400) │\n╰──────────╯\x1b[0m",
+            "warning: retrying",
+        ),
+        ("backup_demo", "H100"): subprocess.CompletedProcess(
+            ["pool"], 1, "",
+            "\x1b[31m╭─ HTTP 503 ─╮\n│ Service\n│ Unavailable │\n╰────────────╯\x1b[0m",
+        ),
+        ("primary_demo", "A100"): subprocess.CompletedProcess(
+            ["pool"], 1, "",
+            "\x1b[33m┏─ Refused ─┓\n┃ 412 Allocation\n┃ refused (capacity) ┃\n┗━━━━━━━━━━━┛\x1b[0m",
+        ),
+        ("backup_demo", "A100"): subprocess.CompletedProcess(["pool"], 0, "", ""),
+    }
+
+    def fake_alloc_cmd(command):
+        parts = shlex.split(command)
+        acc = parts[parts.index("--account") + 1]
+        gpu = parts[parts.index("--gpu") + 1]
+        return alloc_responses[(acc, gpu)]
+
+    monkeypatch.setitem(hub, "_pool_command", fake_alloc_cmd)
+    with hub["_db"](hub_dir) as db:
+        acc, tier, note = hub["_allocate"](
+            {"gpus": "H100,A100", "high_mem": 0},
+            ["primary_demo", "backup_demo"],
+            "sess_alloc_test",
+            db=db,
+            now_ts=1000.0,
+        )
+        assert (acc, tier) == ("backup_demo", "A100") and "allocated A100" in note
+        cds = {(c["account"], c["gpu"]): c["reason"] for c in hub["active_cooldowns"](db, now_ts=1000.0)}
+    assert cds[("primary_demo", "H100")] == "entitlement-400"
+    assert cds[("backup_demo", "H100")] == "503"
+    assert cds[("primary_demo", "A100")] == "412"
+
+    # 2. cancel_failed on a STILL-LIVE shared VM must NOT respawn --reattach or lose cancel_failed note!
+    killed_attempts = []
+    spawned_reattach = []
+    monkeypatch.setitem(hub, "_pid_alive", lambda pid: False)
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": None)
+    monkeypatch.setitem(hub, "_spawn", lambda *a: spawned_reattach.append(a) or SimpleNamespace(pid=55555))
+    monkeypatch.setitem(hub, "_kill_remote_job_pg", lambda s, r: killed_attempts.append((s, r)) or False)
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at, remote_dir)
+               VALUES ('cf_live', 'cf_live', 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100', 'primary-first',
+               'running', 'live_shared', 'primary_demo', 'A100', NULL, 1,
+               'cancel_failed: remote process group could not be verified terminated',
+               '2026-12-03 10:00:00', '2026-12-03 10:00:00', '/content/live_shared/jobs/cf_live')""",
+            (str(repo), str(out_dir / "cf_live")),
+        )
+        # Transient probe=None preserves cancel_failed note without overwriting it.
+        hub["_reconcile"](db, hub_dir=hub_dir, spawn_workers=True)
+    assert jobs_by_name(tmp_path)["cf_live"]["last_note"].startswith("cancel_failed:")
+    assert spawned_reattach == []
+
+    # Probe=True with failing kill still does NOT spawn --reattach; once kill succeeds, transitions to cancelled!
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": True)
+    with hub["_db"](hub_dir) as db:
+        hub["_reconcile"](db, hub_dir=hub_dir, spawn_workers=True)
+    assert spawned_reattach == [] and jobs_by_name(tmp_path)["cf_live"]["status"] == "running"
+    monkeypatch.setitem(hub, "_kill_remote_job_pg", lambda s, r: True)
+    with hub["_db"](hub_dir) as db:
+        hub["_reconcile"](db, hub_dir=hub_dir, spawn_workers=True)
+    assert jobs_by_name(tmp_path)["cf_live"]["status"] == "cancelled"
+
+    # 3. Dead-session reaping when server_inspection.complete is True + runner_pid IS NULL orphans (>5 min vs <5 min)
+    #    while preserving live unmanaged sessions (c080_*, motip_*).
+    stopped_sessions = []
+    monkeypatch.setitem(hub, "_stop_session", lambda s: stopped_sessions.append(s) or True)
+    # Even if probe_session_alive returns None (e.g. lock timeout), server_inspection.complete=True reaps vanished >5m zombies!
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": None)
+    complete_pool = {
+        "threshold": 5.0,
+        "limits": {"max_per_account": 5, "max_sessions": 16},
+        "total": {"assignments": 2},
+        "server_inspection": {"complete": True, "accounts": ["primary_demo", "backup_demo"], "errors": {}},
+        "accounts": [
+            {"name": "primary_demo", "primary": True, "assignments": 1, "balance": 1500.0, "rate": 3.5},
+            {"name": "backup_demo", "primary": False, "assignments": 1, "balance": 1800.0, "rate": 3.5},
+        ],
+        "sessions": [
+            {"name": "c080_iso_vm1_1206", "account": "backup_demo", "hardware": "l4", "endpoint": "ep-c080"},
+            {"name": "motip_vm1_1206", "account": "primary_demo", "hardware": "l4", "endpoint": "ep-motip"},
+        ],
+        "server": [
+            {"session": "c080_iso_vm1_1206", "account": "backup_demo", "hardware": "l4", "endpoint": "ep-c080"},
+        ],
+    }
+    monkeypatch.setitem(hub, "fetch_pool_state", lambda *_, **__: complete_pool)
+    fresh_now = hub["_now"]()
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            "INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, idle_since, last_heartbeat) "
+            "VALUES ('dead_a100_lease', 'primary_demo', 'A100', 7200, '2026-12-03 08:00:00', NULL, 9999999999.0)"
+        )
+        # >5 min runner_pid IS NULL remote orphan on vanished session -> must be reaped!
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at, remote_dir)
+               VALUES ('orph_rem', 'orph_rem', 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100', 'primary-first',
+               'running', 'dead_a100_lease', 'primary_demo', 'A100', NULL, 0, 'allocated A100',
+               '2026-12-03 08:00:00', '2026-12-03 08:00:05', '/content/dead_a100_lease/jobs/orph_rem')""",
+            (str(repo), str(out_dir / "orph_rem")),
+        )
+        # >5 min cancel_failed sibling on vanished session -> must be reaped to 'cancelled'!
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at, remote_dir)
+               VALUES ('orph_cf', 'orph_cf', 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100', 'primary-first',
+               'running', 'dead_a100_lease', 'primary_demo', 'A100', NULL, 1, 'cancel_failed: timeout',
+               '2026-12-03 08:00:00', '2026-12-03 08:00:05', '/content/dead_a100_lease/jobs/orph_cf')""",
+            (str(repo), str(out_dir / "orph_cf")),
+        )
+        # >5 min runner_pid IS NULL local orphan -> must be reaped!
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at)
+               VALUES ('orph_loc', 'orph_loc', 'p', ?, 's.py', 's.py', '', '', '', ?, 'LOCAL', 'primary-first',
+               'running', 'local_gpu', 'local', 'LOCAL', NULL, 0, 'allocated local GPU',
+               '2026-12-03 08:00:00', '2026-12-03 08:00:05')""",
+            (str(repo), str(out_dir / "orph_loc")),
+        )
+        # <5 min fresh runner_pid IS NULL job -> must NOT be reaped prematurely!
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at, remote_dir)
+               VALUES ('young_null', 'young_null', 'p', ?, 's.py', 's.py', '', '', '', ?, 'L4', 'primary-first',
+               'running', 'young_sess', 'backup_demo', 'L4', NULL, 0, 'allocated L4',
+               ?, ?, '/content/young_sess')""",
+            (str(repo), str(out_dir / "young_null"), fresh_now, fresh_now),
+        )
+
+    tick_state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    after_jobs = jobs_by_name(tmp_path)
+    assert after_jobs["orph_rem"]["status"] == "failed"
+    assert "remote session vanished" in after_jobs["orph_rem"]["last_note"]
+    assert hub["_root_error_signature"](after_jobs["orph_rem"]["last_note"]) == ""
+    assert after_jobs["orph_cf"]["status"] == "cancelled"
+    assert after_jobs["orph_loc"]["status"] == "failed"
+    assert after_jobs["young_null"]["status"] == "running"
+    assert tick_state["leases"] == []
+    # Unmanaged L4 sessions (c080_*, motip_*) are strictly untouched!
+    assert "c080_iso_vm1_1206" not in stopped_sessions
+    assert "motip_vm1_1206" not in stopped_sessions
+    assert {u["session"] for u in tick_state["unmanaged_vms"]} == {"c080_iso_vm1_1206", "motip_vm1_1206"}
 
 
+def test_compatibility_shims_forward_cli_and_imports(tmp_path, monkeypatch):
+    """Regression: skills/research-gate/scripts/{colab_hub,command_center}.py shims delegate cleanly to extras/ops/."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
 
+    # 1. CLI execution via shim: colab_hub.py estimate
+    proc_hub = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SHIM_SCRIPTS / "colab_hub.py"),
+         "--hub-dir", str(tmp_path / "hub"), "estimate", "--gpu", "A100", "--hours", "2", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env, check=False,
+    )
+    assert proc_hub.returncode == 0, proc_hub.stderr
+    est = json.loads(proc_hub.stdout)
+    assert est["gpu"] == "A100" and est["total_cu"] == 17.0
+
+    # 2. CLI execution via shim: command_center.py dashboard render
+    vault = tmp_path / "vault"
+    out_md = tmp_path / "dash.md"
+    proc_cc = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SHIM_SCRIPTS / "command_center.py"),
+         "--vault", str(vault), "--out", str(out_md), "--today", "2026-12-06"],
+        capture_output=True, text=True, encoding="utf-8", env=env, check=False,
+    )
+    assert proc_cc.returncode == 0, proc_cc.stderr
+    assert "更新 2026-12-06" in out_md.read_text(encoding="utf-8")
+
+    # 3. Python import & runpy forwarding resolve real implementation symbols and __file__ in extras/ops/
+    hub_ns = runpy.run_path(str(SHIM_SCRIPTS / "colab_hub.py"))
+    assert Path(hub_ns["__file__"]).resolve() == (SCRIPTS / "colab_hub.py").resolve()
+    assert callable(hub_ns["rank_accounts"]) and callable(hub_ns["main"])
+
+    cc_spec = importlib.util.spec_from_file_location("shim_command_center_test", SHIM_SCRIPTS / "command_center.py")
+    cc_mod = importlib.util.module_from_spec(cc_spec)
+    cc_spec.loader.exec_module(cc_mod)
+    assert Path(cc_mod.__file__).resolve() == (SCRIPTS / "command_center.py").resolve()
+    assert cc_mod.PAGE == "00-今日科研指挥台.md" and callable(cc_mod.write_dashboard)
+
+    # 4. Standalone shim copy resolves extras/ops/ through RDS_ROOT env fallback
+    standalone_shim = tmp_path / "copied" / "colab_hub.py"
+    standalone_shim.parent.mkdir(parents=True)
+    standalone_shim.write_bytes((SHIM_SCRIPTS / "colab_hub.py").read_bytes())
+    env_rds = dict(env, RDS_ROOT=str(REPO_ROOT))
+    proc_env = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(standalone_shim),
+         "--hub-dir", str(tmp_path / "hub2"), "estimate", "--gpu", "L4", "--hours", "1", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env_rds, check=False,
+    )
+    assert proc_env.returncode == 0, proc_env.stderr
+    assert json.loads(proc_env.stdout)["gpu"] == "L4"
+
+
+def test_local_gpu_preset_is_configurable_without_hardcoded_personal_gpu(monkeypatch):
+    planning_src = (SCRIPTS / "colab_hub_planning.py").read_text(encoding="utf-8")
+    assert "rtx5090" not in planning_src.lower()
+
+    fake_pl = SimpleNamespace(GPU_PRESETS={"a100": "A100_PRESET", "l4": "L4_PRESET", "custom_gpu": "CUSTOM_PRESET"})
+    fn = hub["_proofline_gpu_for_tier"]
+
+    monkeypatch.delenv("RDS_LOCAL_GPU_PRESET", raising=False)
+    monkeypatch.delenv("PROOFLINE_LOCAL_GPU_PRESET", raising=False)
+    monkeypatch.setattr(hub["rds_profile"], "profile_str", lambda key, default="": default)
+    assert fn(fake_pl, "LOCAL") == "A100_PRESET"
+
+    monkeypatch.setattr(hub["rds_profile"], "profile_str", lambda key, default="": "custom_gpu" if key == "local_gpu_preset" else default)
+    assert fn(fake_pl, "LOCAL") == "CUSTOM_PRESET"
+
+    monkeypatch.setenv("RDS_LOCAL_GPU_PRESET", "l4")
+    assert fn(fake_pl, "LOCAL") == "L4_PRESET"
+    assert fn(fake_pl, "LOCAL", local_preset="custom_gpu") == "CUSTOM_PRESET"
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import datetime
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tomllib
+import urllib.error
+import urllib.request
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,17 @@ from typing import Any
 _CLI_PROFILE: str | None = None
 POINTER_FILE = Path.home() / ".config" / "rds" / "profile_path"
 LOCAL_OVERRIDES_FILE = POINTER_FILE.with_name("local_overrides.json")
+ROLE_ALIASES = frozenset({
+    "engineering-worker",
+    "independent-reviewer",
+    "editorial-reviewer",
+    "editorial-worker",
+    "typeset-worker",
+    "cross-family-reviewer",
+    "lead",
+    "monitor",
+})
+VALID_BACKENDS = ("auto", "magpie", "codex", "claude", "openai-http")
 
 
 def set_cli_profile(path: str | Path | None) -> None:
@@ -70,30 +84,27 @@ def load_profile() -> dict[str, Any]:
     return {**base, **_load_profile_file(local_path)}
 
 
-def active_gpt_boost(today: datetime.date | None = None) -> dict[str, Any]:
+def active_gpt_boost(today: object = None) -> dict[str, Any]:
+    """Return explicit opt-in gpt_boost overrides only when profile sets gpt_boost.enabled = true."""
+    del today
     boost = load_profile().get("gpt_boost")
-    if not isinstance(boost, dict):
-        return {}
-    until_raw = str(boost.get("until") or "").strip()[:10]
-    try:
-        until_date = datetime.date.fromisoformat(until_raw)
-    except ValueError:
-        return {}
-    if (today or datetime.date.today()) >= until_date:
+    if not isinstance(boost, dict) or boost.get("enabled") is not True:
         return {}
 
     def positive_int(key: str, default: int) -> int:
+        val = boost.get(key, default)
+        if isinstance(val, bool) or val is None:
+            return default
         try:
-            return max(1, int(boost.get(key, default)))
+            return max(1, int(val))
         except (TypeError, ValueError, OverflowError):
             return default
 
     return {
-        "until": until_raw,
+        "enabled": True,
         "effort": str(boost.get("effort") or "xhigh").strip() or "xhigh",
         "max_parallel": positive_int("max_parallel", 6),
         "max_rounds": positive_int("max_rounds", 2),
-        "full_review_panel": bool(boost.get("full_review_panel", True)),
     }
 
 
@@ -206,6 +217,7 @@ _LINEAGE_PREFIXES = (
     (("kimi", "moonshot"), "moonshot-kimi"),
     (("llama",), "meta-llama"),
     (("mistral", "codestral"), "mistral"),
+    (("step-",), "stepfun"),
 )
 
 
@@ -237,3 +249,251 @@ def codex_executable() -> list[str]:
             node = str(local_node) if local_node.is_file() else shutil.which("node") or "node"
             return [node, str(entry)]
     return [exe]
+
+
+def claude_executable() -> list[str]:
+    return [shutil.which("claude") or "claude"]
+
+
+def is_unmapped_role(model_or_role: str) -> bool:
+    return (model_or_role or "").strip() in ROLE_ALIASES
+
+
+def _codex_config_path(home: Path | None = None) -> Path | None:
+    explicit = os.environ.get("RDS_CODEX_CONFIG", "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if p.is_file() else None
+    if home is not None:
+        p = Path(home) / ".codex" / "config.toml"
+        return p if p.is_file() else None
+    if "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules:
+        return None
+    p = Path.home() / ".codex" / "config.toml"
+    return p if p.is_file() else None
+
+
+@lru_cache(maxsize=8)
+def _load_toml_cached(resolved: str, mtime_ns: int) -> dict[str, Any]:
+    try:
+        data = tomllib.loads(Path(resolved).read_text(encoding="utf-8-sig", errors="ignore"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_codex_config(home: Path | None = None) -> dict[str, Any]:
+    p = _codex_config_path(home)
+    if p is None:
+        return {}
+    try:
+        resolved = p.resolve()
+        return _load_toml_cached(str(resolved), resolved.stat().st_mtime_ns)
+    except OSError:
+        return {}
+
+
+def _read_dotenv_map(home: Path | None = None) -> dict[str, str]:
+    explicit = os.environ.get("RDS_DOTENV_FILE", "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+    elif home is not None:
+        p = Path(home) / ".env"
+    elif "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules:
+        return {}
+    else:
+        p = Path.home() / ".env"
+    if not p.is_file():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        for raw_line in p.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            k, v = line.split("=", 1)
+            key = k.strip()
+            val = v.strip().strip("\"'")
+            if key:
+                out[key] = val
+    except OSError:
+        return {}
+    return out
+
+
+def openai_http_credentials(home: Path | None = None) -> tuple[str, str, str]:
+    """Return (api_key, base_url, default_model) from env, profile, or ~/.env without exposing values in logs."""
+    dotenv = _read_dotenv_map(home)
+    key_env = profile_str("openai_api_key_env", "OPENAI_API_KEY").strip() or "OPENAI_API_KEY"
+    url_env = profile_str("openai_base_url_env", "OPENAI_BASE_URL").strip() or "OPENAI_BASE_URL"
+    model_env = profile_str("openai_model_env", "OPENAI_MODEL").strip() or "OPENAI_MODEL"
+    api_key = os.environ.get(key_env, "").strip() or dotenv.get(key_env, "").strip()
+    base_url = (
+        os.environ.get(url_env, "").strip()
+        or profile_str("openai_base_url", "").strip()
+        or dotenv.get(url_env, "").strip()
+        or "https://api.openai.com/v1"
+    )
+    default_model = (
+        os.environ.get(model_env, "").strip()
+        or profile_str("default_model", "").strip()
+        or dotenv.get(model_env, "").strip()
+        or "gpt-4o"
+    )
+    return api_key, base_url, default_model
+
+
+def detect_provider_backend(*, home: Path | None = None) -> str:
+    """Resolve active worker/reviewer backend: magpie | codex | claude | openai-http."""
+    for candidate in (
+        os.environ.get("RDS_PROVIDER_BACKEND", "").strip().lower(),
+        profile_str("provider_backend", "").strip().lower(),
+    ):
+        if candidate in {"magpie", "codex", "claude", "openai-http"}:
+            return candidate
+    codex_cfg = load_codex_config(home)
+    providers = codex_cfg.get("model_providers")
+    if codex_cfg.get("model_provider") == "magpie" or (isinstance(providers, dict) and "magpie" in providers):
+        return "magpie"
+    if home is None and ("PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules):
+        return "codex"
+    if shutil.which("codex"):
+        return "codex"
+    if shutil.which("claude"):
+        return "claude"
+    api_key, _, _ = openai_http_credentials(home)
+    if api_key:
+        return "openai-http"
+    return "codex"
+
+
+def build_codex_exec_cmd(
+    *,
+    cwd: Path,
+    model: str,
+    effort: str = "",
+    sandbox: str = "read-only",
+    out_file: Path,
+    ephemeral: bool = True,
+    backend: str | None = None,
+) -> list[str]:
+    """Build a portable CLI command list for codex/magpie/claude execution."""
+    active = backend or detect_provider_backend()
+    eff_model = (model or "").strip()
+    if active == "claude":
+        cmd = [*claude_executable(), "-p", "--output-format", "text"]
+        chosen = eff_model if (eff_model and not is_unmapped_role(eff_model)) else profile_str("default_model", "").strip()
+        if chosen:
+            cmd += ["--model", chosen]
+        if sandbox == "read-only":
+            cmd += ["--tools", "Read,Grep,Glob"]
+        else:
+            cmd += ["--permission-mode", "acceptEdits"]
+        return cmd
+
+    cmd = [*codex_executable(), "exec"]
+    if ephemeral:
+        cmd.append("--ephemeral")
+    cmd += ["--skip-git-repo-check", "-C", str(cwd)]
+    chosen = eff_model if (eff_model and not is_unmapped_role(eff_model)) else profile_str("default_model", "").strip()
+    if chosen:
+        cmd += ["-m", chosen]
+    if active == "magpie":
+        cmd += ["-c", 'model_provider="magpie"']
+    else:
+        custom_prov = profile_str("codex_model_provider", "").strip()
+        if custom_prov:
+            cmd += ["-c", f'model_provider="{custom_prov}"']
+    if effort:
+        cmd += ["-c", f'model_reasoning_effort="{effort}"']
+    cmd += ["-s", sandbox, "-o", str(out_file), "-"]
+    return cmd
+
+
+def _run_openai_http(
+    prompt: str,
+    *,
+    model: str,
+    sandbox: str,
+    out_file: Path,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    if sandbox != "read-only":
+        return subprocess.CompletedProcess(
+            ["openai-http"],
+            2,
+            stdout="",
+            stderr="openai-http backend supports read-only review/audit tasks only; install `codex` or `claude` CLI for workspace-write tasks.",
+        )
+    api_key, base_url, default_model = openai_http_credentials()
+    if not api_key:
+        return subprocess.CompletedProcess(
+            ["openai-http"],
+            2,
+            stdout="",
+            stderr="OPENAI_API_KEY is not set (configure OPENAI_API_KEY, ~/.env, or install `codex` / `claude` CLI).",
+        )
+    chosen = (model or "").strip()
+    if not chosen or is_unmapped_role(chosen):
+        chosen = default_model
+    url = base_url.rstrip("/") + "/chat/completions"
+    body = json.dumps(
+        {"model": chosen, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        choices = parsed.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices else {}
+        content = msg.get("content") or ""
+        if isinstance(content, list):
+            content = "\n".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+        content = str(content)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(content, encoding="utf-8")
+        return subprocess.CompletedProcess(["openai-http", chosen], 0, stdout=content, stderr="")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500] if hasattr(exc, "read") else str(exc)
+        return subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"HTTP {exc.code}: {detail}")
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        return subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"{type(exc).__name__}: {exc}")
+
+
+def run_agent_exec(
+    cmd: list[str],
+    *,
+    prompt: str,
+    cwd: Path,
+    model: str,
+    effort: str = "",
+    sandbox: str = "read-only",
+    out_file: Path,
+    timeout: int = 900,
+    runner=subprocess.run,
+    backend: str | None = None,
+    **run_kwargs: Any,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a prepared CLI command or OpenAI-compatible HTTP fallback and materialize out_file."""
+    active = backend or detect_provider_backend()
+    if active == "openai-http" and runner is subprocess.run:
+        return _run_openai_http(prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=timeout)
+    call_kwargs = dict(run_kwargs)
+    if active == "claude" and runner is subprocess.run:
+        call_kwargs.setdefault("cwd", str(cwd))
+    proc = runner(cmd, input=prompt, timeout=timeout, **call_kwargs)
+    if active == "claude" and proc.returncode == 0 and not out_file.is_file():
+        stdout_txt = getattr(proc, "stdout", None) or ""
+        if stdout_txt:
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(stdout_txt, encoding="utf-8")
+    return proc

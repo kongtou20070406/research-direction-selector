@@ -13,7 +13,7 @@ A case with ``cwd`` runs inside that existing folder (pair it with ``agy_args`` 
 Cases live in a JSON file:
 
     {"skill_dir_hint": "paper-write",
-     "required_refs": ["top-venue-writing-rules.md", "exemplars/index.md"],
+     "required_refs": ["writing-craft.md"],
      "cases": [{"id": "abstract-zh", "prompt": "...", "files": {"notes.md": "..."},
                 "forbid": ["card 012"], "require_any": ["TideNet"]}]}
 

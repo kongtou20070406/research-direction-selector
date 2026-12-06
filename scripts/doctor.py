@@ -27,6 +27,7 @@ else:
     import sync_skills
 
 GATE_SCRIPTS = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts"
+EXTRAS_OPS = Path(__file__).resolve().parents[1] / "extras/ops"
 EXTRAS_COLLAB = Path(__file__).resolve().parents[1] / "extras/collab"
 TASKS: tuple[str, ...] = ()
 _PARALLEL_WRAPPER_RE = re.compile(
@@ -96,8 +97,11 @@ def _scan_project_patches(project: Path, *, ref_today: dt.date) -> tuple[list[st
 @cache
 def _gate_module(name: str):
     path = GATE_SCRIPTS / f"{name}.py"
-    if not path.is_file():
-        path = EXTRAS_COLLAB / f"{name}.py"
+    for folder in (EXTRAS_OPS, EXTRAS_COLLAB, GATE_SCRIPTS):
+        cand = folder / f"{name}.py"
+        if cand.is_file():
+            path = cand
+            break
     spec = importlib.util.spec_from_file_location(f"doctor_{name}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -112,14 +116,7 @@ def _check_command(main, argv: list[str]) -> tuple[int, list[str]]:
 
 
 def _skills() -> tuple[str, list[str]]:
-    is_link = sync_skills.is_link
-    try:
-        if os.name == "nt" and not hasattr(os.path, "isjunction"):
-            # Reuse the 3.11 junction fallback for the sync check.
-            sync_skills.is_link = _gate_module("share")._linked
-        code, lines = _check_command(sync_skills.main, [])
-    finally:
-        sync_skills.is_link = is_link
+    code, lines = _check_command(sync_skills.main, [])
     git = next((line for line in lines if line.startswith("git:")), "")
     if code or any(line.startswith(("BAD ", "NOT IN SYNC")) for line in lines):
         return "FAIL", [line for line in lines if line.startswith(("BAD ", "NOT IN SYNC"))] or lines
@@ -442,6 +439,22 @@ def _retro(project: Path, *, retro_days: int = 14, today: dt.date | None = None)
     return ("WARN" if proposals else "OK"), details
 
 
+def _env_check() -> tuple[str, list[str]]:
+    spec = importlib.util.spec_from_file_location("doctor_bootstrap", Path(__file__).resolve().parent / "bootstrap.py")
+    boot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(boot)
+    env = boot.detect_environment()
+    py = env["python"]
+    details = [
+        f"python {py['version']}, backend={env.get('detected_provider', 'codex')}",
+        f"companions: proofline={'OK' if env['proofline'] else 'missing'}, obelisk={'OK' if env.get('obelisk') else 'missing'}",
+    ]
+    if env.get("missing_extras"):
+        details.append("optional Python extras not installed: " + ", ".join(env["missing_extras"]))
+    status = "FAIL" if not (py["ok"] and env["git"]) else ("WARN" if env.get("missing_extras") else "OK")
+    return status, details
+
+
 def _run(check, *args, **kwargs) -> dict:
     try:
         status, details = check(*args, **kwargs)
@@ -462,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault", type=Path, help="check registered projects in this vault")
     parser.add_argument("--vault-data", type=Path)
     parser.add_argument("--no-tasks", action="store_true")
+    parser.add_argument("--env", action="store_true", help="include Python extras, model backend, and companion tool checks")
     parser.add_argument("--retro", action="store_true", help="summarize formal verification coverage, proposition tree health & RSI proposals")
     parser.add_argument("--retro-days", type=int, default=14, help="window in days for --retro telemetry (0 = all history)")
     parser.add_argument("--json", action="store_true", help="print machine-readable results")
@@ -483,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if vault_data is not None:
             checks["projects"] = _run(_projects, args.vault, vault_data)
+        if args.env:
+            checks["env"] = _run(_env_check)
         if args.retro:
             checks["retro"] = _run(_retro, args.project, retro_days=args.retro_days) if args.project else _skip("no project")
         ok = all(check["status"] != "FAIL" for check in checks.values())

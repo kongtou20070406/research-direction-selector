@@ -33,14 +33,17 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 _RDS_SCRIPTS = str(Path(__file__).resolve().parents[2] / "scripts")
-if _RDS_SCRIPTS not in sys.path:
-    sys.path.insert(0, _RDS_SCRIPTS)
+_OPS_DIR = str(Path(__file__).resolve().parent.parent / "ops")
+for _p in (_RDS_SCRIPTS, _OPS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import ops_common  # noqa: E402
 import rds_profile  # noqa: E402
 
 OVERVIEW = "00-总览（先看这页）.md"
 MODEL = "editorial-worker"
 FORBID = re.compile(r"不(?:提|写)\s*([^（(，,；;]+?)(?:\s*(?:或|与|和)\s*([^（(，,；;]+?))?(?:实验|内容)?(?:[（(，,；;]|$)")
-_WIN_KW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
+_WIN_KW = ops_common.WIN_NO_WINDOW
 
 
 def contract(name: str, info: dict, library: Path, model: str = MODEL) -> str:
@@ -108,18 +111,40 @@ def check(library: Path, before: dict, info: dict) -> list[str]:
 
 def codex_runner(prompt: str, cwd: Path, report: Path, timeout: int, model: str = MODEL) -> int:
     resolved = rds_profile.role_model(model)
-    cmd = [*rds_profile.codex_executable(), "exec", "-m", resolved, "-c", 'model_provider="magpie"', "-c", 'model_reasoning_effort="high"',
-           "-s", "workspace-write", "-C", str(cwd), "--skip-git-repo-check", "-o", str(report), "-"]
+    active_backend = rds_profile.detect_provider_backend()
+    cmd = rds_profile.build_codex_exec_cmd(
+        cwd=cwd,
+        model=resolved,
+        effort="high",
+        sandbox="workspace-write",
+        out_file=report,
+        ephemeral=False,
+        backend=active_backend,
+    )
     try:
-        p = subprocess.run(cmd, input=prompt, text=True, encoding="utf-8", errors="replace", capture_output=True,
-                           timeout=timeout, **_WIN_KW)
+        p = rds_profile.run_agent_exec(
+            cmd,
+            prompt=prompt,
+            cwd=cwd,
+            model=resolved,
+            effort="high",
+            sandbox="workspace-write",
+            out_file=report,
+            timeout=timeout,
+            backend=active_backend,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            **_WIN_KW,
+        )
     except subprocess.TimeoutExpired:
         return 124
     except OSError as exc:
-        report.write_text(f"could not start codex: {exc}\n", encoding="utf-8")
+        report.write_text(f"could not start agent backend ({active_backend}): {exc}\n", encoding="utf-8")
         return 127
     if p.returncode != 0 and not report.exists():
-        report.write_text((p.stderr or p.stdout)[-4000:], encoding="utf-8")
+        report.write_text(((p.stderr or "") or (p.stdout or ""))[-4000:], encoding="utf-8")
     return p.returncode
 
 
@@ -164,19 +189,7 @@ def refresh(vault: Path, only: str | None = None, dry_run: bool = False, runner=
 
 
 def notify(title: str, body: str) -> None:
-    if os.name != "nt" or os.environ.get("RDS_TOAST_NOTIFY", "").strip() != "1":
-        return
-    esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
-    ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
-          "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;"
-          f"$x.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{esc(title)}</text><text>{esc(body)}</text></binding></visual></toast>');"
-          "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
-          "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($x))")
-    try:
-        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
-                       capture_output=True, timeout=30, **_WIN_KW)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    ops_common.notify_windows(title, body, blocking=True, timeout=30)
 
 
 def main(argv: list[str] | None = None) -> int:

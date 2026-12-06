@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/command_center.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "extras/ops/command_center.py"
 SPEC = importlib.util.spec_from_file_location("command_center", SCRIPT)
 center = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(center)
@@ -218,3 +218,92 @@ def test_html_command_center_roles_focus_filter_and_colab_state(tmp_path):
     # Shelved W1 must be filtered out by focus.active=["L1"], while active L1 stays surfaced.
     assert "北极星可切新论文/并入大稿（active_proj）：L1" in html_text
     assert "W1" not in html_text.split('"actions":')[1].split('"research_projects":')[0]
+
+
+def test_local_vs_colab_gpu_status_isolation_and_live_busy_merge(tmp_path):
+    vault = tmp_path / "vault"
+    (vault / ".obsidian").mkdir(parents=True)
+    data = vault / "知识库/_数据"
+    data.mkdir(parents=True)
+
+    # 1. Record a real local wrapped job first -> writes local_gpu_status.json.
+    rc = center.main([
+        "--vault", str(vault), "--today", "2026-12-06", "--no-toast",
+        "--wrap", "train_local_ok", "--", sys.executable, "-c", "print('rmse=0.08')",
+    ])
+    assert rc == 0
+    saved_local = json.loads((data / center.LOCAL_GPU_FILE).read_text(encoding="utf-8"))
+    assert saved_local["name"] == "train_local_ok" and saved_local["status"] == "ok"
+
+    # 2. Colab notifications (via --run-source colab, colab_* name, or colab_runner summary) must NEVER overwrite local_gpu_status.json!
+    assert center.main([
+        "--vault", str(vault), "--today", "2026-12-06", "--no-toast",
+        "--notify-run", "c079_reacher_s42", "--run-source", "colab",
+        "--run-status", "fail", "--run-summary", "colab_runner exit 1 (/mnt/d/out)",
+    ]) == 0
+    assert center.main([
+        "--vault", str(vault), "--today", "2026-12-06", "--no-toast",
+        "--notify-run", "colab_s4_v52_abl_s42",
+        "--run-status", "fail", "--run-summary", "Colab异常退出(rc=1)，产物已下载",
+    ]) == 0
+    still_local = json.loads((data / center.LOCAL_GPU_FILE).read_text(encoding="utf-8"))
+    assert still_local["name"] == "train_local_ok" and still_local["status"] == "ok"
+
+    # 3. Live RTX 5090 'busy' telemetry in colab_hub_state.json must NOT clobber historical local job 'ok' status!
+    put(data / "colab_hub_state.json", json.dumps({
+        "updated": "2026-12-06 11:00:00", "total_cu": 3441.9, "active_vms": 4, "queued": 0,
+        "running_total": 0, "queued_total": 0, "jobs_total": 2, "jobs_truncated": False, "cap": 5,
+        "local_gpu": {
+            "name": "NVIDIA GeForce RTX 5090", "status": "busy", "util_pct": 97.0,
+            "mem_used_mib": 31522.0, "mem_total_mib": 32607.0, "temp_c": 50.0,
+            "active_job": "", "queued": 0, "telemetry_ok": True,
+        },
+        "accounts": [], "leases": [], "unmanaged_vms": [],
+        "orphans": [{"endpoint": "gpu-a100-orph", "account": "acc1", "hardware": "a100"}],
+        "jobs": [],
+    }, ensure_ascii=False))
+    snap = center._collect_dashboard(vault, today=center.date(2026, 12, 6))["html_snapshot"]
+    assert snap["gpu"]["status"] == "busy"
+    assert snap["gpu"]["last_job_name"] == "train_local_ok"
+    assert snap["gpu"]["last_job_status"] == "ok"
+    html_text = center.render_html(vault, today=center.date(2026, 12, 6))
+    assert "train_local_ok" in html_text
+    assert "colab_s4_v52_abl_s42" not in html_text and "colab_runner" not in html_text
+    assert '"bad"' not in html_text  # orphan alert uses valid "err" tone
+
+    # 4. Legacy polluted local_gpu_status.json on disk is sanitized in BOTH Markdown and HTML (with or without colab_hub_state).
+    for polluted in (
+        {"name": "colab_s4_v52_abl_s42", "status": "fail", "summary": "Colab异常退出(rc=1)", "gpu": "RTX 5090", "updated": "2026-12-05 20:50:48"},
+        {"name": "c079_reacher", "status": "ok", "summary": "colab_runner exit 0 (/content/c079)", "gpu": "RTX 5090", "updated": "2026-12-05 21:00:00"},
+    ):
+        put(data / center.LOCAL_GPU_FILE, json.dumps(polluted, ensure_ascii=False))
+        md_text = center.render(vault, today=center.date(2026, 12, 6))
+        assert "本地 GPU" not in md_text
+        assert polluted["name"] not in md_text and "Colab异常退出" not in md_text and "colab_runner" not in md_text
+        snap_p = center._collect_dashboard(vault, today=center.date(2026, 12, 6))["html_snapshot"]
+        assert snap_p["gpu"].get("last_job_name", "") == ""
+        assert snap_p["gpu"].get("name") is None
+        assert snap_p["gpu"]["device_name"] == "NVIDIA GeForce RTX 5090"
+
+    # Without colab_hub_state.json at all, polluted local_gpu_status.json still yields empty gpu snapshot.
+    (data / "colab_hub_state.json").unlink()
+    snap_no_hub = center._collect_dashboard(vault, today=center.date(2026, 12, 6))["html_snapshot"]
+    assert snap_no_hub["gpu"] == {}
+
+    # 5. Active local --wrap run ("status": "running") while live GPU is "busy" surfaces as active_local_job.
+    put(data / center.LOCAL_GPU_FILE, json.dumps({
+        "name": "card081_fp32", "status": "running", "summary": "log: task_run.log", "updated": "2026-12-06 11:05:00",
+    }, ensure_ascii=False))
+    put(data / "colab_hub_state.json", json.dumps({
+        "updated": "2026-12-06 11:05:30", "total_cu": 3400.0, "active_vms": 0, "queued": 0,
+        "running_total": 0, "queued_total": 0, "jobs_total": 0, "jobs_truncated": False, "cap": 5,
+        "local_gpu": {
+            "name": "NVIDIA GeForce RTX 5090", "status": "busy", "util_pct": 95.0,
+            "mem_used_mib": 24000.0, "mem_total_mib": 32607.0, "temp_c": 58.0,
+            "active_job": "", "queued": 0, "telemetry_ok": True,
+        },
+        "accounts": [], "leases": [], "jobs": [],
+    }, ensure_ascii=False))
+    snap_wrap = center._collect_dashboard(vault, today=center.date(2026, 12, 6))["html_snapshot"]
+    assert snap_wrap["gpu"]["active_local_job"] == "card081_fp32"
+

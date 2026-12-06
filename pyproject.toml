@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "research-direction-selector"
+version = "7.7.0"
+description = "Lightweight research operating system and deterministic verification gates for AI-assisted scientific inquiry."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "RDS Contributors" }]
+keywords = ["research", "scientific-workflow", "verification", "latex", "pytorch", "agents"]
+dependencies = []
+
+[project.optional-dependencies]
+core = [
+    "pytest>=7.4",
+]
+paper = [
+    "pymupdf>=1.23",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
+]
+formal = [
+    "z3-solver>=4.12",
+    "sympy>=1.12",
+    "hypothesis>=6.90",
+    "numpy>=1.26",
+]
+companions = [
+    "proofline @ git+https://github.com/kongtou20070406/proofline.git",
+]
+all = [
+    "pytest>=7.4",
+    "pymupdf>=1.23",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
+    "z3-solver>=4.12",
+    "sympy>=1.12",
+    "hypothesis>=6.90",
+    "numpy>=1.26",
+]
+dev = [
+    "pytest>=7.4",
+    "pymupdf>=1.23",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
+    "z3-solver>=4.12",
+    "sympy>=1.12",
+    "hypothesis>=6.90",
+    "numpy>=1.26",
+]
+
+[project.scripts]
+rds = "scripts.rds_cli:main"
+
+[project.urls]
+Homepage = "https://github.com/kongtou20070406/research-direction-selector"
+Repository = "https://github.com/kongtou20070406/research-direction-selector.git"
+Issues = "https://github.com/kongtou20070406/research-direction-selector/issues"
+
+[tool.setuptools.packages.find]
+namespaces = true
+include = ["scripts*"]

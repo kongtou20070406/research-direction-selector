@@ -4,8 +4,8 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "research-gate" / "scripts"
-spec = importlib.util.spec_from_file_location("knowledge_vault", SCRIPTS / "knowledge_vault.py")
+OPS = Path(__file__).resolve().parents[1] / "extras" / "ops"
+spec = importlib.util.spec_from_file_location("knowledge_vault", OPS / "knowledge_vault.py")
 kv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kv)
 kn = kv.kn

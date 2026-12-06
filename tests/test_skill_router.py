@@ -41,8 +41,20 @@ def test_unrelated_prompts_route_nowhere():
 
 def test_message_lists_must_read_and_exemption():
     text = sr.message(sr.route("改一下摘要", TRIG))
-    assert "top-venue-writing-rules.md" in text and "exemplars/index.md" in text
+    assert "writing-craft.md" in text
     assert "[RDS Context Hint]" in text and "Suggested reference:" in text and "skip freely" in text
+
+
+def test_route_paths_match_prompt_only_not_cwd():
+    for cwd in (
+        "work\\proj\\figures\\sub",
+        "work\\proj\\src\\reference\\sub",
+        "work\\proj\\src\\engine\\sub",
+        "/tmp/proj/latex/sections_en",
+    ):
+        assert skills("今天天气怎么样", cwd) == [], cwd
+        assert skills("git status 看看", cwd) == [], cwd
+    assert "research-gate" in skills("看看 cards/048_x.md", "/tmp/proj")
 
 
 def test_hook_adapters():
@@ -427,7 +439,7 @@ def test_revise_subroute_fires_on_populated_draft_state_and_spoken_cues(tmp_path
     (empty_ws / "latex" / "sections_en" / "00_abstract.tex").write_text("TBD\n", encoding="utf-8")
     assert sr.detect_populated_manuscript(str(empty_ws)) is False
     t_new = sr._turn_context_for_session("写一下论文引言第一段", str(empty_ws), None, "sess-new", now=100.0)
-    assert "paper-write" in t_new and "revision-and-descarring.md" not in t_new
+    assert "paper-write" in t_new and "writing-craft.md#calm-revision-discipline" not in t_new
 
     # 2. Populated manuscript workspace (1 -> N revision): ordinary edit prompt auto-attaches populated draft 1->N rule
     pop_ws = tmp_path / "proj_pop"
@@ -437,12 +449,14 @@ def test_revise_subroute_fires_on_populated_draft_state_and_spoken_cues(tmp_path
         (sec_en / f"0{idx}_sec.tex").write_text(("This section states concrete measured claims. " * 25) + "\n", encoding="utf-8")
     assert sr.detect_populated_manuscript(str(pop_ws)) is True
     t_pop = sr._turn_context_for_session("把新实验补进论文正文", str(pop_ws), None, "sess-pop", now=100.0)
-    assert "populated draft 1->N" in t_pop and "revision-and-descarring.md" in t_pop
+    assert "populated draft 1->N" in t_pop and "writing-craft.md#calm-revision-discipline" in t_pop
+    assert "cold-reader" not in t_pop
 
     # 3. Inside paper-write's 12-turn cooldown, explicit polish / de-scar / --no-sorry cues still fire after 3 turns
     for step, txt in ((1, "ok"), (2, "ok"), (3, "帮我通读顺一下看看有没有补丁感，准备切 --no-sorry 挂 arXiv")):
         out = sr._turn_context_for_session(txt, str(empty_ws), None, "sess-new", now=100.0 + step * 10)
-    assert "revise & de-scar" in out and "revision-and-descarring.md" in out
+    assert "revise & de-scar" in out and "writing-craft.md#calm-revision-discipline" in out
+    assert "cold-reader" not in out
 
 
 def test_delegation_boundaries_route_worker_coding_and_keep_figures_typeset_lead_owned():
@@ -642,8 +656,6 @@ def test_paper_figure_craft_narrative_and_show_workflow_contract():
         "Compact Strip",
         "<= 2.6 in",
         "<= 25%",
-        "scout_math.py",
-        "scout_data.py",
         "FancyBboxPatch",
         "DejaVu Sans",
         "#000000",
@@ -678,6 +690,292 @@ def test_paper_figure_craft_narrative_and_show_workflow_contract():
     for card_name in expected_cards:
         card = mpl_style.get_color_card(card_name)
         assert card.get("ink") == "#000000" and card.get("role")
+
+
+def test_research_gate_proofline_v18_six_step_contract_and_claim_boundaries():
+    rg_dir = ROOT / "skills" / "research-gate"
+    skill_md = rg_dir / "SKILL.md"
+    playbook_md = rg_dir / "references" / "multi-agent-parallel-playbook.md"
+    pyramid_md = rg_dir / "references" / "formal-verification-pyramid.md"
+
+    skill_lines = skill_md.read_text(encoding="utf-8").splitlines()
+    assert len(skill_lines) <= 60, f"research-gate/SKILL.md exceeded 60-line Charter cap: {len(skill_lines)}"
+
+    skill_txt = skill_md.read_text(encoding="utf-8")
+    playbook_txt = playbook_md.read_text(encoding="utf-8")
+    pyramid_txt = pyramid_md.read_text(encoding="utf-8")
+    assert "--emit-tensorlean" in skill_txt and "verify-ptx" in skill_txt
+    assert "formal-verification-pyramid.md" in skill_txt
+    assert "formal-verification-pyramid.md" in playbook_txt and "verify-ptx" in playbook_txt
+    for marker in ("--emit-tensorlean", "verify-ptx", "arXiv:2612.05654", "物理极限/不可突破", "已完成完整 PTX 形式化证明"):
+        assert marker in pyramid_txt, marker
+
+
+def test_midrun_ignores_standing_swarm_daemons_and_closed_swarms_but_keeps_true_active_tasks(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_daemon.json"))
+    tfile = tmp_path / "transcript.jsonl"
+
+    def write_records(recs: list[dict]) -> None:
+        tfile.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+    # 1. Swarm finished: task workers killed, standing monitor-2 & narrator remain unkilled -> "批准" is NOT mid-run!
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm run audit</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "GENERIC", "content": '{"status":"added","name":"monitor-2"}'},
+        {"type": "GENERIC", "content": '{"status":"added","name":"narrator"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 3000, "tool_calls": [
+            {"name": "invoke_subagent", "args": {
+                "Role": '"Swarm Worker (monitor-2)"',
+                "Prompt": '"You are this swarm\'s stall monitor (`monitor-2`). Load the swarm_monitor skill."',
+            }},
+            {"name": "invoke_subagent", "args": {
+                "Role": '"narrator-1"',
+                "Prompt": '"Load swarm_narrator to narrate board milestones."',
+            }},
+        ]},
+        {"type": "GENERIC", "content": 'Created the following subagent:\n{"conversationId": "conv-mon-2"}'},
+        {"type": "GENERIC", "content": 'Created the following subagent:\n{"conversationId": "conv-nar-1"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 3500, "tool_calls": [
+            {"name": "post_message", "args": {"text": '"[done] All tasks verified."'}},
+            {"name": "swarm", "args": {"action": '"kill"', "name": '"worker-a"'}},
+        ]},
+        {"type": "GENERIC", "content": '{"status":"posted","seq":62}'},
+        {"type": "GENERIC", "content": '{"status":"killed","name":"worker-a"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 3800, "content": "All 4 workstreams complete."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>批准</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "批准") is False
+    hook_res = sr.agy_hook({"conversationId": "conv-mon-idle", "lastUserInput": "批准", "transcriptPath": str(tfile)})
+    assert "[Mid-Run User Message]" not in json.dumps(hook_res, ensure_ascii=False)
+
+    # 2. Large (>4 KiB) swarm(action="status") snapshot showing task workers "killed": true & monitor-2 waiting -> False
+    big_padding = "x" * 5000
+    status_payload = json.dumps({
+        "title": f"Audit {big_padding}",
+        "members": [
+            {"name": "worker-a", "role": "worker", "state": "killed", "killed": True},
+            {"name": "coordinator", "role": "coordinator", "state": "working", "killed": False},
+            {"name": "monitor-2", "role": "worker", "state": "waiting", "killed": False},
+        ],
+    })
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "GENERIC", "content": f"Created At: 2026-12-06T12:00:00Z\n{status_payload}"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2000, "content": "Finished."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>继续下一步</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "继续下一步") is False
+
+    # 3. Quoting `[done]` inside a worker brief at launch does NOT close swarm, whereas coordinator `[done]` post DOES
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"verifier-3"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2100, "tool_calls": [
+            {"name": "post_message", "args": {"text": '"@verifier-3 Wait until workers post `[done]`, then verify."'}},
+            {"name": "swarm_wait", "args": {"since": "10"}},
+        ]},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>顺便改个参数</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "顺便改个参数") is True
+
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm go</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"verifier-3"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2400, "tool_calls": [
+            {"name": "post_message", "args": {"text": '"[done] Swarm finished cleanly."'}},
+        ]},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2500, "content": "Report ready."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>好的</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "好的") is False
+
+    # 4. Coordinator `[done]` post while a background `run_command` task is STILL open MUST STILL return True!
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/swarm + eval</USER_REQUEST>"},
+        {"type": "GENERIC", "content": '{"status":"added","name":"worker-a"}'},
+        {"type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv-1/task-88"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2600, "tool_calls": [
+            {"name": "post_message", "args": {"text": '"[done] Swarm closed; background eval still running."'}},
+        ]},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2700, "content": "Swarm done, task-88 running."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>再加个指标</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "再加个指标") is True
+
+    # 5. Genuine non-monitor subagent (even with "monitor" as an English verb or quoting `swarm_narrator`) -> True until it replies!
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>audit figures</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2000, "tool_calls": [
+            {"name": "invoke_subagent", "args": {
+                "Role": '"Swarm Worker (hook-guard)"',
+                "Prompt": '"Monitor label overlap and fix `"swarm_narrator"` regex."',
+            }},
+        ]},
+        {"type": "GENERIC", "content": 'Created the following subagent:\n{"conversationId": "sub-real-42"}'},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2100, "content": "Waiting for subagent."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>also check fig3</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "also check fig3") is True
+
+    # Once sub-real-42 sends its completion message back to parent -> next user turn is False
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>audit figures</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2000, "tool_calls": [
+            {"name": "invoke_subagent", "args": {
+                "Role": '"Figure Visual QA Auditor"',
+                "Prompt": '"Monitor label overlap in fig1.png."',
+            }},
+        ]},
+        {"type": "GENERIC", "content": 'Created the following subagent:\n{"conversationId": "sub-real-42"}'},
+        {"type": "SYSTEM_MESSAGE", "content": "[Message] timestamp=2026-12-06T05:00:00Z sender=sub-real-42 priority=MESSAGE_PRIORITY_HIGH content=PASS"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 2300, "content": "Visual QA passed."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>great</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "great") is False
+
+    # 6. Auto-cancelled TimerCondition schedule task from an earlier turn never poisons later idle turns
+    write_records([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>run with timer</USER_REQUEST>"},
+        {"type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv-1/task-timer\nTask Description: Timer: 5m, Prompt: check"},
+        {"type": "PLANNER_RESPONSE", "input_tokens": 1800, "content": "Done."},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>next idle turn</USER_REQUEST>"},
+    ])
+    assert sr.detect_midrun_user_turn(tfile, "next idle turn") is False
+
+
+def test_declarative_subroutes_unified_in_stateless_and_session_modes(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROUTER_STATE", str(tmp_path / "router_subroutes.json"))
+
+    # Hardcoded Python subroute regexes are retired from skill_router.py
+    for retired in ("_OBJECTION_RE", "_REVISE_DESCAR_RE", "_HANDOFF_WHITEBOX_RE", "_revise_subroute_line"):
+        assert not hasattr(sr, retired), f"{retired} should live declaratively in triggers.json"
+
+    # Triggers declare the shared subroutes schema
+    pw_subs = {s["id"]: s for s in TRIG["paper-write"].get("subroutes", [])}
+    rg_subs = {s["id"]: s for s in TRIG["research-gate"].get("subroutes", [])}
+    assert {"objection", "revise"} <= set(pw_subs)
+    assert pw_subs["revise"].get("state_trigger") == "populated_manuscript"
+    assert "handoff" in rg_subs
+
+    # Stateless _turn_context() and claude_hook() (no session_id) evaluate ALL 3 declarative subroutes
+    stateless_obj = sr._turn_context("审稿人质疑我们不是真正的全局感受野怎么办", "")
+    assert "rebuttal.md#hypothetical-or-real-objection" in stateless_obj
+    stateless_ho = sr._turn_context("给我一个handoff提示词并完整展示架构", "")
+    assert "handoff-archive.md#session-handoff-and-white-box-walkthrough" in stateless_ho
+    claude_ho = sr.claude_hook({"prompt": "请输出交接提示词"})
+    assert "handoff-archive.md#session-handoff-and-white-box-walkthrough" in claude_ho["hookSpecificOutput"]["additionalContext"]
+
+    # Populated manuscript state_trigger works in stateless mode too
+    pop_ws = tmp_path / "pop_stateless"
+    sec_en = pop_ws / "latex" / "sections_en"
+    sec_en.mkdir(parents=True)
+    for idx in range(4):
+        (sec_en / f"0{idx}_sec.tex").write_text("Concrete measured evidence. " * 40, encoding="utf-8")
+    stateless_state = sr._turn_context("把新实验补进论文正文", str(pop_ws))
+    assert "populated draft 1->N" in stateless_state and "writing-craft.md#calm-revision-discipline" in stateless_state
+
+    # Session mode enforces per-subroute cooldown_turns independently of parent skill cooldown
+    s1 = sr._turn_context_for_session("审稿人质疑基线不够强", "", None, "sess-sub-cd", now=100.0)
+    assert "rebuttal.md#hypothetical-or-real-objection" in s1
+    s2 = sr._turn_context_for_session("审稿人质疑消融不充分", "", None, "sess-sub-cd", now=110.0)
+    assert "rebuttal.md#hypothetical-or-real-objection" not in s2
+    sr._turn_context_for_session("ok", "", None, "sess-sub-cd", now=120.0)
+    s4 = sr._turn_context_for_session("reviewer argue about baseline", "", None, "sess-sub-cd", now=130.0)
+    assert "rebuttal.md#hypothetical-or-real-objection" in s4
+
+    # Generic evaluation works for brand-new declarative subroutes without touching Python
+    custom_root = tmp_path / "custom_skills"
+    (custom_root / "demo-skill" / "references").mkdir(parents=True)
+    (custom_root / "demo-skill" / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+    (custom_root / "demo-skill" / "references" / "guide.md").write_text("## Deep Check\n", encoding="utf-8")
+    (custom_root / "demo-skill" / "triggers.json").write_text(
+        json.dumps({
+            "keywords": ["demo-run"],
+            "must_read": ["SKILL.md"],
+            "subroutes": [{
+                "id": "deep",
+                "label": "deep check",
+                "keywords": ["deep-audit"],
+                "ref": "references/guide.md#deep-check",
+                "then": "run deep check first.",
+                "cooldown_turns": 2,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SKILL_ROUTER_ROOTS", str(custom_root))
+    assert "guide.md#deep-check" in sr._turn_context("please deep-audit this", "")
+    assert "guide.md#deep-check" in sr._turn_context_for_session("please deep-audit this", "", None, "sess-custom", now=200.0)
+
+
+def test_per_turn_concurrent_skill_cap_and_explicit_name_override():
+    assert sr.MAX_MATCHES_PER_TURN == 2
+
+    # Prompt matching all 4 repo skills purely via keywords -> strictly capped at 2
+    kitchen_sink = "帮我改一下论文摘要和引言，顺便画一张架构图示意图，修一下双栏公式溢出和三线表排版，再设计一张消融实验卡开训"
+    capped = sr.route(kitchen_sink, TRIG)
+    assert len(capped) == 2
+
+    # Explicitly naming 1 skill prioritizes it first while still keeping total <= 2
+    one_explicit = sr.route("用 latex-typeset 处理，顺便改论文摘要、画一张架构图、跑消融实验", TRIG)
+    assert len(one_explicit) == 2
+    assert one_explicit[0]["skill"] == "latex-typeset"
+
+    # Explicitly naming 3 exact skills overrides the 2-skill cap and drops accidental 4th keyword hits
+    three_explicit = sr.route("请同时按 paper-write、latex-typeset 和 paper-figure-craft 检查，另外提一下消融实验", TRIG)
+    assert [m["skill"] for m in three_explicit] == ["latex-typeset", "paper-figure-craft", "paper-write"] or set(
+        m["skill"] for m in three_explicit
+    ) == {"paper-write", "latex-typeset", "paper-figure-craft"}
+    assert len(three_explicit) == 3
+    assert "research-gate" not in [m["skill"] for m in three_explicit]
+
+
+def test_cjk_ascii_word_boundaries_and_subroute_require_skill():
+    # English \b keywords embedded in Chinese without spaces must match cleanly
+    assert "research-gate" in skills("帮我用triton融合这个算子加速")
+    assert "paper-write" in skills("帮我写rebuttal回应审稿人")
+    assert "paper-figure-craft" in skills("用matlab画一下loss对比曲线图")
+
+    # Non-paper prose/code/sync prompts must NOT fire paper-write OR its revise subroute
+    for non_paper in (
+        "最新版本论文怎么没有被同步到obelisk里",
+        "读一下这篇新出的ICML论文，帮我总结核心方法",
+        "帮我搜一下2025年关于世界模型的论文",
+        "把README润色一下，顺一下措辞",
+        "把代码打磨一下准备提交",
+        "帮我把这段代码冻结不要动",
+        "把结论发到群里",
+    ):
+        assert "paper-write" not in skills(non_paper), non_paper
+        assert "writing-craft.md#calm-revision-discipline" not in sr._turn_context(non_paper, ""), non_paper
+
+    # Non-LaTeX overflow & web layout must NOT fire latex-typeset
+    for non_typeset in (
+        "训练时梯度溢出NaN了怎么办",
+        "显存溢出了怎么排查",
+        "这个网页双栏布局有点怪",
+    ):
+        assert "latex-typeset" not in skills(non_typeset), non_typeset
+
+    # Mermaid handoff & cross-clause caption edits must NOT fire paper-figure-craft
+    assert "paper-figure-craft" not in skills("把Card 081交接给新窗口，画一下数据流图")
+    assert "research-gate" in skills("把Card 081交接给新窗口，画一下数据流图")
+    assert "handoff-archive.md#session-handoff-and-white-box-walkthrough" in sr._turn_context(
+        "把Card 081交接给新窗口，画一下数据流图", ""
+    )
+    assert "paper-figure-craft" not in skills("把前面画的辅助线删掉，再把图2的caption改一下")
+    assert "paper-write" in skills("把图1的caption润色一下")
+    assert "paper-figure-craft" not in skills("把图1的caption润色一下")
+
+    # Pre-coding probes & loss vetting must fire research-gate
+    assert "research-gate" in skills("帮我做个5分钟最小反例探针验证零残差假设")
+    assert "research-gate" in skills("这个loss设计合理吗？帮我先评审一下再写代码")
+
+
+
+
 
 
 

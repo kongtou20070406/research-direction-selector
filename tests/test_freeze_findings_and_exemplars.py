@@ -1,4 +1,4 @@
-"""Tests for re-review finding provenance in freeze audits and for the exemplar paper fetcher."""
+"""Tests for re-review finding provenance in freeze audits, path privacy, and markdown link checks."""
 
 import importlib.util
 import json
@@ -15,7 +15,6 @@ def _load(name: str, rel: str):
 
 
 formal = _load("verify_manuscript_formal", "skills/paper-write/scripts/verify_manuscript_formal.py")
-fetch = _load("fetch_exemplar_papers", "skills/paper-write/scripts/fetch_exemplar_papers.py")
 
 DIGEST_V1, DIGEST_V2 = "a" * 64, "b" * 64
 ITEM = {"rule": "R1", "scope": "abstract", "exact_quote": "q", "evidence_ref": "ledger#1", "verdict": "PASS"}
@@ -73,38 +72,6 @@ def test_rereview_must_carry_prior_open_findings_with_origin(tmp_path):
     wrong_prior = _audit(tmp_path / "v2e.json", DIGEST_V2, [_finding("F1", origin="inherited")],
                          prior_manuscript_sha256=DIGEST_V2)
     assert any("prior_manuscript_sha256" in e for e in formal.verify_freeze_audit(wrong_prior, DIGEST_V2, prior))
-
-
-def test_exemplar_manifest_matches_cards():
-    exemplars = ROOT / "skills/paper-write/references/exemplars"
-    entries = fetch.load_manifest(exemplars / "papers.json")
-    cards = {p.stem for p in (exemplars / "cards").glob("*.md")}
-    assert {e["card"] for e in entries} == cards  # every card has an original, every original a card
-    for e in entries:
-        text = (exemplars / "cards" / f"{e['card']}.md").read_text(encoding="utf-8")
-        assert f"../papers/{e['id']}.md" in text
-
-
-def test_fetch_rejects_wrong_paper_and_writes_page_markers(tmp_path):
-    import fitz
-
-    def fake_download(title):
-        def _dl(url, dest, timeout):
-            doc = fitz.open()
-            for text in (title, "second page body"):
-                doc.new_page().insert_text((72, 72), text)
-            doc.save(dest)
-        return _dl
-
-    entry = {"id": "p1", "card": "c", "title": "Learning Interactive Real-World Simulators", "url": "https://example.org/p1.pdf"}
-    lock, errors = fetch.fetch_all([entry], tmp_path, downloader=fake_download("Learning Interactive Real-World Simulators"))
-    assert errors == [] and lock["p1"]["pages"] == 2
-    md = (tmp_path / "p1.md").read_text(encoding="utf-8")
-    assert "## Page 1" in md and "## Page 2" in md
-
-    other = dict(entry, id="p2")
-    _, errors = fetch.fetch_all([other], tmp_path, downloader=fake_download("Vision Transformers Need Registers"))
-    assert errors and "title check failed" in errors[0]
 
 
 routes = _load("check_routes", "scripts/check_routes.py")

@@ -80,7 +80,6 @@ def test_paper_gate_layout_arxiv_vs_venue_and_png_preview(tmp_path):
 
 def test_bootstrap_init_project_paper_and_shared_repo(tmp_path):
     bs = _load("bs_mod", "scripts/bootstrap.py")
-    pgw = _load("pgw_mod", "skills/paper-write/scripts/paper_gate_watch.py")
     vault = tmp_path / "vault"
     proj = tmp_path / "my_paper"
     shared = tmp_path / "shared"
@@ -90,7 +89,6 @@ def test_bootstrap_init_project_paper_and_shared_repo(tmp_path):
     res = bs.init_project(proj, name="demo", mode="paper", vault=vault, shared_repo=shared)
     assert res["ok"] and (proj / ".agents/brief.json").is_file()
     assert (shared / "tools/contrib.py").is_file()
-    assert pgw.discover_papers(vault, []) == [proj.resolve()]
 
 
 def test_program_board_with_knowledge_radar(tmp_path):
@@ -236,10 +234,10 @@ def test_theory_gate_code_symbol_binding(tmp_path):
     assert any("missing_sym" in e for e in errs)
 
 
-def test_program_board_html_nightly_vault_and_watchexec(tmp_path, monkeypatch):
+def test_program_board_html_nightly_vault_and_layout_audit_fixes(tmp_path, monkeypatch):
     pb = _load("pb_html", "skills/research-gate/scripts/program_board.py")
     nv = _load("nv_mod", "skills/research-gate/scripts/nightly_vault.py")
-    pgw = _load("pgw_we", "skills/paper-write/scripts/paper_gate_watch.py")
+    la = _load("la_mod", "skills/latex-typeset/scripts/layout_audit.py")
 
     vault = tmp_path / "vault"
     (vault / ".obsidian").mkdir(parents=True)
@@ -281,10 +279,6 @@ def test_program_board_html_nightly_vault_and_watchexec(tmp_path, monkeypatch):
     assert (vault / "00-科研指挥台.html").is_file()
     assert not (vault / "知识库/00-知识库总览.md").exists()
 
-    monkeypatch.setattr(pgw.shutil, "which", lambda name: "/usr/bin/watchexec" if name == "watchexec" else None)
-    cmd = pgw.watchexec_command([proj], quiet=15, fix=True, vault=vault)
-    assert cmd is not None and cmd[0] == "/usr/bin/watchexec" and "--debounce" in cmd and "--once" in cmd
-
     # P2 #2: nightly_vault passes --no-render-dashboard to colab_hub status so dashboard renders only once.
     sub_cmds: list[list[str]] = []
     monkeypatch.setattr(
@@ -295,18 +289,58 @@ def test_program_board_html_nightly_vault_and_watchexec(tmp_path, monkeypatch):
     assert any("colab_hub.py" in str(a) for c in sub_cmds for a in c)
     assert any("--no-render-dashboard" in c for c in sub_cmds)
 
-    # P2 #3: watchexec --once shares incremental _affected_configs via WATCHEXEC_WRITTEN_PATH.
-    pa = tmp_path / "paper_a"
-    pb_dir = tmp_path / "paper_b"
-    for p in (pa, pb_dir):
-        (p / "sections_en").mkdir(parents=True)
-        (p / "sections_zh").mkdir(parents=True)
-        (p / "paper_gate.json").write_text('{"main_tex":"main_en.tex"}', encoding="utf-8")
-        (p / "paper_gate_zh.json").write_text('{"main_tex":"main_zh.tex"}', encoding="utf-8")
-    en_file = pa / "sections_en" / "01_intro.tex"
-    en_file.write_text("hi\n", encoding="utf-8")
-    monkeypatch.setenv("WATCHEXEC_WRITTEN_PATH", str(en_file))
-    changed = pgw._changed_paths_from_env()
-    plan = pgw._plan_once_runs([pa, pb_dir], changed)
-    assert len(plan) == 1 and plan[0][0] == pa
-    assert [c.name for c in (plan[0][1] or [])] == ["paper_gate.json"]
+    # Wave-2 layout_audit regressions: \input{} expansion, tabularx @{} prose invariance,
+    # positive \addtolength{\textheight}{+...}, \tiny/\hline word boundaries, mid-page References, and closed PDF handle.
+    tex_root = tmp_path / "tex_audit"
+    (tex_root / "sections").mkdir(parents=True)
+    main_tex = tex_root / "main.tex"
+    child_tex = tex_root / "sections" / "05_exp.tex"
+    main_tex.write_text(
+        "\\documentclass{article}\n\\addtolength{\\textheight}{+1.2cm}\n\\begin{document}\n\\input{sections/05_exp}\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    child_tex.write_text(
+        "\\begin{table}[t]\n\\caption{Scores}\n"
+        "\\begin{tabularx}{\\linewidth}{lX}\n\\toprule\nOurs & 0.85 \\\\\n\\bottomrule\n\\end{tabularx}\n\\end{table}\n"
+        "\\vspace{-8pt}\n\\tinybox{ok} \\hlinex{ok}\n",
+        encoding="utf-8",
+    )
+    scan = la.scan_tex_sources([main_tex], venue="icml", root=tex_root)
+    kinds = {f["kind"] for f in scan}
+    assert "GEOMETRY_HACK" in kinds and "NEGATIVE_VSPACE_HACK" in kinds
+    assert "TINY_FONT" not in kinds and "TABLE_HLINE" not in kinds
+
+    snap = tmp_path / "prose_snap.json"
+    la.snapshot_prose([main_tex], snap, root=tex_root)
+    child_tex.write_text(
+        "\\begin{table}[t]\n\\caption{Scores}\n"
+        "\\begin{tabularx}{\\linewidth}{@{}l>{\\raggedright\\arraybackslash}X@{}}\n\\toprule\nOurs & 0.85 \\\\\n\\bottomrule\n\\end{tabularx}\n\\end{table}\n"
+        "\\vspace{-8pt}\n\\tinybox{ok} \\hlinex{ok}\n",
+        encoding="utf-8",
+    )
+    assert la.verify_prose([main_tex], snap, root=tex_root) == []
+
+    # Mid-page References on page 2 means page 2 still carries main body -> exceeds page_limit=1; handle must close so unlink works on Windows.
+    mid_pdf = tmp_path / "mid_ref.pdf"
+    doc = fitz.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((72, 100), "Main body page one discusses results in the\nAppendix for completeness.", fontsize=10)
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((72, 100), "Conclusion paragraph still on page two.", fontsize=10)
+    p2.insert_text((72, 420), "References", fontsize=12)
+    doc.save(mid_pdf)
+    doc.close()
+    mid_findings = la.audit_pdf(mid_pdf, venue="icml", page_limit=1)
+    assert any(f["kind"] == "PAGE_LIMIT" and "2 pages" in f["message"] for f in mid_findings)
+    mid_pdf.unlink()  # proves fitz.open() closed cleanly on Windows
+
+    # Top-of-page References on page 2 means main body is strictly 1 page -> passes page_limit=1.
+    top_pdf = tmp_path / "top_ref.pdf"
+    doc2 = fitz.open()
+    doc2.new_page(width=595, height=842).insert_text((72, 100), "Main body page one only.", fontsize=10)
+    doc2.new_page(width=595, height=842).insert_text((72, 80), "References", fontsize=12)
+    doc2.save(top_pdf)
+    doc2.close()
+    top_findings = la.audit_pdf(top_pdf, venue="icml", page_limit=1)
+    assert not any(f["kind"] == "PAGE_LIMIT" for f in top_findings)
+    top_pdf.unlink()

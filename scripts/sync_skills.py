@@ -31,14 +31,45 @@ sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[1]
 TARGETS = Path(__file__).resolve().parent / "sync_targets.json"
 IGNORED_NAMES = {"__pycache__", ".pytest_cache", ".magpie-library", ".git"}
-IGNORED_DIRS = {"papers"}  # per-machine downloads (git-ignored)
+
+
+DIRECT_AGENT_SKILL_DIRS = ("~/.claude/skills", "~/.codex/skills", "~/.gemini/config/skills", "~/.agents/skills")
 
 
 def expand(p: str) -> Path:
     return Path(os.path.expanduser(p))
 
 
-def load_targets(path: Path = TARGETS) -> tuple[dict[str, list[Path]], dict[str, list[Path]]]:
+def _has_magpie_library(home: Path | None = None) -> bool:
+    base = home or Path.home()
+    if (base / ".config" / "magpie" / "library" / "skills").is_dir():
+        return True
+    if home is None:
+        if shutil.which("magpie"):
+            return True
+        local = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "magpie" / "magpie.exe"
+        if local.is_file():
+            return True
+    return False
+
+
+def load_targets(
+    path: Path = TARGETS,
+    *,
+    repo: Path = REPO,
+    home: Path | None = None,
+) -> tuple[dict[str, list[Path]], dict[str, list[Path]]]:
+    if path == TARGETS and not _has_magpie_library(home):
+        base = home or Path.home()
+        skill_names = sorted(p.name for p in (repo / "skills").iterdir() if (p / "SKILL.md").is_file())
+        active_dirs = [base / Path(d[2:]) for d in DIRECT_AGENT_SKILL_DIRS if (base / Path(d[2:])).is_dir()]
+        if not active_dirs:
+            active_dirs = [base / ".agents" / "skills"]
+        links: dict[str, list[Path]] = {}
+        for s in skill_names:
+            existing = [d / s for d in active_dirs if (d / s).exists() or is_link(d / s)]
+            links[s] = existing or [active_dirs[0] / s]
+        return links, {}
     data = json.loads(path.read_text(encoding="utf-8"))
     links = {k: [expand(p) for p in v] for k, v in data.get("links", {}).items()}
     copies = {k: [expand(p) for p in v] for k, v in data.get("copies", {}).items()}
@@ -70,7 +101,7 @@ def _files(root: Path) -> dict[str, Path]:
         rel = f.relative_to(root)
         if any(part in IGNORED_NAMES for part in rel.parts):
             continue
-        if any(part in IGNORED_DIRS for part in rel.parts[:-1]) or f.suffix == ".pyc" or not f.is_file():
+        if f.suffix == ".pyc" or not f.is_file():
             continue
         out[rel.as_posix()] = f
     return out
