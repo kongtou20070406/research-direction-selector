@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import hashlib, json, os, re, subprocess, sys
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -41,7 +41,7 @@ PERSONAS: dict[str, tuple[str, str]] = {
                  "Constructive senior {venue} reviewer on the 1-6 scale identifying what stands out, checking whether Abstract/Intro foreground the strongest verified result, and naming the smallest fixes for +1."),
 }
 
-_TEX_INPUT_RE = re.compile(r"(?<!\\)%[^\n]*|\\input\{([^}]+)\}")
+_TEX_INPUT_RE = re.compile(r"(?<!\\)%[^\n]*|\\(?:input|include)\{([^}]+)\}")
 _TABLE_OR_THM_RE = re.compile(r"\\begin\{(?:table\*?|tabular\*?|threeparttable|proposition|theorem|lemma)\}[\s\S]{0,6000}?\\end\{(?:table\*?|tabular\*?|threeparttable|proposition|theorem|lemma)\}", re.I)
 _WORD_RE = re.compile(r"[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}", re.I)
 _STOP = frozenset({"the", "and", "for", "that", "with", "this", "from", "are", "was", "were", "have", "has", "not", "into", "over"})
@@ -49,9 +49,23 @@ _SEV_RANK = {"fatal": 0, "major": 1, "minor": 2}
 _KIND_RANK = {"factual_defect": 0, "missing_evidence": 1, "clarity": 2}
 
 
-def _expand_tex_inputs(text: str, *, base_dirs: list[Path], seen: set[Path], depth: int = 0) -> str:
-    if depth >= 3:
-        return text
+def strip_tex_comments(text: str) -> str:
+    """Strip unescaped LaTeX `%` comments while preserving `\\%` and paragraph blank lines."""
+    out: list[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            out.append("")
+            continue
+        cleaned = re.sub(r"(?<!\\)(?:\\\\)*%.*", lambda m: m.group(0)[: m.group(0).find("%")], line).rstrip()
+        if cleaned:
+            out.append(cleaned)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"
+
+
+def _expand_tex_inputs(text: str, *, base_dirs: list[Path], seen: set[Path], depth: int = 0, strip_comments: bool = False) -> str:
+    if depth >= 4:
+        return strip_tex_comments(text) if strip_comments else text
+    work = strip_tex_comments(text) if strip_comments else text
 
     def _repl(m: re.Match) -> str:
         rel = (m.group(1) or "").strip()
@@ -62,11 +76,118 @@ def _expand_tex_inputs(text: str, *, base_dirs: list[Path], seen: set[Path], dep
                 cand = (base / name).resolve()
                 if cand.is_file() and cand not in seen:
                     inc = cand.read_text(encoding="utf-8-sig", errors="replace")
-                    body = _expand_tex_inputs(inc, base_dirs=[cand.parent, *base_dirs], seen=seen | {cand}, depth=depth + 1)
+                    body = _expand_tex_inputs(
+                        inc,
+                        base_dirs=[cand.parent, *base_dirs],
+                        seen=seen | {cand},
+                        depth=depth + 1,
+                        strip_comments=strip_comments,
+                    )
+                    if strip_comments:
+                        return f"\n{body.rstrip()}\n"
                     return f"\n% --- BEGIN \\input{{{rel}}} ---\n{body.rstrip()}\n% --- END \\input{{{rel}}} ---\n"
         return m.group(0)
 
-    return _TEX_INPUT_RE.sub(_repl, text)
+    expanded = _TEX_INPUT_RE.sub(_repl, work)
+    return re.sub(r"\n{3,}", "\n\n", expanded).strip() + "\n" if strip_comments else expanded
+
+
+def prepare_blank_bundle(
+    target: Path,
+    *,
+    out_dir: Path | None = None,
+    pdf_path: Path | None = None,
+    dpi: int = 180,
+) -> dict:
+    """Materialize a hermetically isolated blank-context bundle (comment-stripped source + page PNGs)."""
+    target = target.expanduser().resolve(strict=True)
+    bundle_dir = (out_dir.expanduser().resolve() if out_dir else Path(tempfile.mkdtemp(prefix="rds_blank_review_")))
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    pages_dir = bundle_dir / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+
+    source_files: list[str] = []
+    manuscript_path = bundle_dir / "paper.tex"
+    if target.is_file() and target.suffix.lower() == ".pdf":
+        manuscript_path = bundle_dir / "paper.txt"
+        content = _extract_pdf_text(target) + "\n"
+        source_files = [target.name]
+    elif target.is_file() and target.suffix.lower() == ".tex":
+        raw = target.read_text(encoding="utf-8-sig", errors="replace")
+        content = _expand_tex_inputs(raw, base_dirs=[target.parent], seen={target}, strip_comments=True)
+        source_files = [target.name]
+    elif target.is_file():
+        manuscript_path = bundle_dir / f"paper{target.suffix.lower() or '.txt'}"
+        content = target.read_text(encoding="utf-8-sig", errors="replace")
+        source_files = [target.name]
+    else:
+        tex_top = sorted(target.glob("*.tex"))
+        main_tex = next((p for p in tex_top if not p.name.endswith("_zh.tex")), tex_top[0] if tex_top else None)
+        if main_tex is None and (target / "latex").is_dir():
+            ltex = sorted((target / "latex").glob("*.tex"))
+            main_tex = next((p for p in ltex if not p.name.endswith("_zh.tex")), ltex[0] if ltex else None)
+        if main_tex is not None:
+            raw = main_tex.read_text(encoding="utf-8-sig", errors="replace")
+            base_dirs = [main_tex.parent, *(d for d in (target / "latex", target) if d.is_dir())]
+            content = _expand_tex_inputs(raw, base_dirs=base_dirs, seen={main_tex.resolve()}, strip_comments=True)
+            source_files = [main_tex.relative_to(target).as_posix()]
+        else:
+            sec_dir = next((d for d in (target / "sections_en", target / "latex/sections_en", target / "sections_zh") if d.is_dir()), None)
+            if sec_dir and (sec_tex := sorted(sec_dir.glob("*.tex"))):
+                parts = [strip_tex_comments(p.read_text(encoding="utf-8-sig", errors="replace")).strip() for p in sec_tex]
+                content = "\n\n".join(parts) + "\n"
+                source_files = [p.relative_to(target).as_posix() for p in sec_tex]
+            else:
+                pdfs = sorted(target.glob("*.pdf"))
+                first_pdf = next((p for p in pdfs if not p.name.lower().endswith("_zh.pdf")), pdfs[0] if pdfs else None)
+                if first_pdf is None:
+                    raise ValueError(f"no .tex or .pdf manuscript found under {target}")
+                manuscript_path = bundle_dir / "paper.txt"
+                content = _extract_pdf_text(first_pdf) + "\n"
+                source_files = [first_pdf.relative_to(target).as_posix()]
+
+    manuscript_path.write_text(content, encoding="utf-8")
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+
+    eff_pdf = pdf_path.expanduser().resolve() if pdf_path else None
+    if eff_pdf is None:
+        if target.is_file() and target.suffix.lower() == ".pdf":
+            eff_pdf = target
+        elif target.is_file() and target.with_suffix(".pdf").is_file():
+            eff_pdf = target.with_suffix(".pdf")
+        elif target.is_dir():
+            cands = sorted(target.glob("*.pdf")) + (sorted((target / "latex").glob("*.pdf")) if (target / "latex").is_dir() else [])
+            eff_pdf = next((p for p in cands if not p.name.lower().endswith("_zh.pdf")), cands[0] if cands else None)
+
+    rendered_pages = 0
+    if eff_pdf is not None and eff_pdf.is_file():
+        try:
+            import fitz  # type: ignore[import-not-found]
+
+            with fitz.open(eff_pdf) as doc:
+                for idx, page in enumerate(doc, 1):
+                    page.get_pixmap(dpi=dpi, alpha=False).save(pages_dir / f"page-{idx:02d}.png")
+                rendered_pages = len(doc)
+        except ImportError:
+            if shutil.which("pdftoppm"):
+                subprocess.run(
+                    ["pdftoppm", "-png", "-r", str(dpi), str(eff_pdf), str(pages_dir / "page")],
+                    check=False,
+                    capture_output=True,
+                )
+                rendered_pages = len(list(pages_dir.glob("page-*.png")))
+
+    manifest = {
+        "bundle_dir": str(bundle_dir),
+        "manuscript_file": str(manuscript_path),
+        "manuscript_sha256": digest,
+        "source_files": source_files,
+        "pages_dir": str(pages_dir),
+        "rendered_pages": rendered_pages,
+        "dpi": dpi,
+    }
+    (bundle_dir / "bundle_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest
 
 
 def _extract_pdf_text(pdf_path: Path) -> str:
@@ -87,7 +208,7 @@ def _extract_pdf_text(pdf_path: Path) -> str:
     return text
 
 
-def collect_manuscript(target: Path, *, max_chars: int = MAX_BUNDLE_CHARS) -> tuple[str, list[str], str]:
+def collect_manuscript(target: Path, *, max_chars: int = MAX_BUNDLE_CHARS, strip_comments: bool = False) -> tuple[str, list[str], str]:
     """Assemble manuscript text from a .pdf/.tex/.md file or directory -> (text, files, sha256[:16])."""
     target = target.resolve()
     files: list[Path] = [target] if target.is_file() else []
@@ -113,7 +234,12 @@ def collect_manuscript(target: Path, *, max_chars: int = MAX_BUNDLE_CHARS) -> tu
         else:
             raw = raw_bytes.decode("utf-8-sig", errors="replace")
             if f.suffix.lower() == ".tex":
-                raw = _expand_tex_inputs(raw, base_dirs=[f.parent, *base_dirs], seen={f.resolve()})
+                raw = _expand_tex_inputs(
+                    raw,
+                    base_dirs=[f.parent, *base_dirs],
+                    seen={f.resolve()},
+                    strip_comments=strip_comments,
+                )
                 h.update(raw.encode("utf-8"))
         rel = f.name if target.is_file() else f.relative_to(target).as_posix()
         rel_names.append(rel)
@@ -516,10 +642,26 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
     if not personas or (bad := [p for p in personas if p not in PERSONAS]):
         raise ValueError(f"invalid --personas: {bad if personas else raw_personas} (expected subset of {list(PERSONAS)})")
 
+    if getattr(args, "blank_bundle", False):
+        info = prepare_blank_bundle(
+            args.target,
+            out_dir=args.out_dir,
+            pdf_path=getattr(args, "pdf", None),
+            dpi=int(getattr(args, "dpi", 180)),
+        )
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+    if args.out_dir is None:
+        raise ValueError("--out-dir is required unless --blank-bundle is set")
+
     effort = args.effort or rds_profile.active_gpt_boost().get("effort", "high")
     target = args.target.expanduser().resolve(strict=True)
     repo = args.repo.expanduser().resolve(strict=True) if args.repo else (target.parent if target.is_file() else target)
-    manuscript, files, sha = collect_manuscript(target, max_chars=args.max_chars)
+    manuscript, files, sha = collect_manuscript(
+        target,
+        max_chars=args.max_chars,
+        strip_comments=bool(getattr(args, "strip_comments", False)),
+    )
     resolved_model = rds_profile.role_model(args.model, skill="paper-write")
     cross_family = bool(args.cross_family)
     cross_model = _resolve_cross_family_model(args.cross_model) if cross_family else None
@@ -533,7 +675,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
         elif (sibs := _sibling_panels(out_dir, target=target, venue=args.venue, model=resolved_model)):
             prior_path, prior_data = sibs[-1][2], _validate_prior_panel(sibs[-1][2])
 
-    spine = _discover_story_spine(target, repo)
+    spine = "" if getattr(args, "no_story_spine", False) else _discover_story_spine(target, repo)
     prompts = {p: build_prompt(p, manuscript, venue=args.venue, sha=sha, focus=args.focus, story_spine=spine) for p in personas}
     cross_prompt = (prompts.get("calibrated") or build_prompt("calibrated", manuscript, venue=args.venue, sha=sha, focus=args.focus, story_spine=spine)) if cross_family else ""
 
@@ -615,7 +757,12 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
 def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target", type=Path, help="Compiled manuscript .pdf, paper directory, or .tex/.md file")
-    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--out-dir", type=Path, default=None, help="output directory (optional when --blank-bundle is set)")
+    ap.add_argument("--blank-bundle", action="store_true", help="materialize isolated comment-stripped paper + 180-DPI page PNGs and exit")
+    ap.add_argument("--pdf", type=Path, default=None, help="explicit PDF path rendered into pages/ under --blank-bundle")
+    ap.add_argument("--dpi", type=int, default=180, help="PNG resolution for --blank-bundle page renders")
+    ap.add_argument("--strip-comments", action="store_true", help="strip unescaped LaTeX %% comments before sending manuscript")
+    ap.add_argument("--no-story-spine", action="store_true", help="omit NOTEBOOK.md author context for pure cold-read review")
     ap.add_argument("--repo", type=Path, default=None, help="working repository passed to read-only reviewer")
     ap.add_argument("--venue", default="ICML", help="target venue name (e.g. ICML, NeurIPS, ICLR)")
     ap.add_argument("--model", default="independent-reviewer")

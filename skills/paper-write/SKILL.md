@@ -20,13 +20,14 @@ The lead model drafts and revises all prose directly in `paper` mode, keeping cl
 ## 2. Check (Hard Facts & Build)
 
 - **Tables & numeric verification**: `python skills/paper-write/scripts/verify_manuscript_formal.py --results-to-tex <RESULTS.json>` (plus `--draft-dir <dir> --ledger-bindings <json>` for numeric bindings, 95% CI direction, and EN/ZH parity).
-- **Milestone gate (once per batch)**: `python skills/paper-write/scripts/paper_gate.py PAPER_ROOT --milestone --fix` (add `--no-sorry` at freeze).
+- **Milestone gate (once per batch)**: `python skills/paper-write/scripts/paper_gate.py PAPER_ROOT --milestone --fix` (add `--no-sorry` at freeze; checks PDF Type 3/path/anonymity hygiene and venue squeeze hacks).
+- **BibTeX verification & DBLP formatting**: `python skills/paper-write/scripts/verify_bib.py references.bib [--format-dblp --out clean.bib] [--no-verify]`.
 - **Theory & code bindings (when applicable)**: `python skills/paper-write/scripts/theory_gate.py PAPER_ROOT`.
 - **Rebuttal QA**: `python skills/paper-write/scripts/check_rebuttal.py check <rebuttal_dir>` (see [rebuttal.md](references/rebuttal.md)).
 
 ## 3. Review & Freeze
 
-- **Blind 6-point review (1 LLM call default, max 2 rounds)**: `python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--cross-family]` — opt into `--cross-family` for dual-family comparison; fix real defects and focus edits without shrinking verified claims.
+- **Blank-context bundle & blind 6-point review (1 LLM call default, max 2 rounds)**: `python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --blank-bundle` exports an isolated comment-stripped `paper.tex` + 180-DPI `pages/page-*.png` bundle; run `python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--cross-family]` for calibrated blind scoring without shrinking verified claims.
 - **Submission freeze**: Run `python skills/paper-write/scripts/paper_gate.py PAPER_ROOT --milestone --no-sorry`, then `python skills/paper-write/scripts/freeze_review.py --draft-dir <dir> --out-dir <out>`, followed by the 30-second human cold-read on Pages 1–2 ([writing-craft.md](references/writing-craft.md#calm-revision-discipline)).
 
 ## Read on Demand

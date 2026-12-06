@@ -2,10 +2,25 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from matplotlib.colors import LinearSegmentedColormap
+
+W1_IN = 3.35  # 1-column conference print width (~8.5 cm)
+W2_IN = 6.85  # 2-column conference print width (~17.4 cm)
+
+PDF_META_CLEAN: dict[str, Any] = {
+    "CreationDate": None,
+    "ModDate": None,
+    "Producer": "",
+    "Creator": "",
+    "Title": "",
+    "Author": "",
+    "Subject": "",
+    "Keywords": "",
+}
 
 COLOR_CARDS: dict[str, dict[str, Any]] = {
     "science_steel": {
@@ -91,8 +106,103 @@ def apply_nature_rcparams(base_fontsize: float = 7.6) -> None:
         "xtick.color": "#000000", "ytick.color": "#000000", "xtick.major.width": 0.50, "ytick.major.width": 0.50,
         "xtick.major.size": 2.4, "ytick.major.size": 2.4, "axes.grid": False,
         "lines.linewidth": 0.95, "lines.markersize": 2.6, "svg.fonttype": "path",
+        "pdf.fonttype": 42, "ps.fonttype": 42,
         "figure.facecolor": "#FFFFFF", "axes.facecolor": "#FFFFFF",
     })
+
+
+def assert_no_text_overlaps(
+    fig,
+    name: str = "figure",
+    *,
+    pad_px: float = -1.5,
+    min_pt: float = 7.0,
+) -> None:
+    """Assert zero pairwise Text bbox collisions, zero canvas spills, and fontsize >= min_pt."""
+    from matplotlib.text import Text
+
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    fig_bbox = fig.bbox
+    skip_ids: set[int] = set()
+    for ax in fig.axes:
+        if not ax.get_visible():
+            skip_ids.update(id(t) for t in ax.findobj(Text))
+            continue
+        xlo, xhi = sorted(ax.get_xlim())
+        ylo, yhi = sorted(ax.get_ylim())
+        xtol = max(1e-9, abs(xhi - xlo) * 1e-6)
+        ytol = max(1e-9, abs(yhi - ylo) * 1e-6)
+        for tick in (*ax.xaxis.get_major_ticks(), *ax.xaxis.get_minor_ticks()):
+            loc = tick.get_loc()
+            if (not tick.get_visible()) or loc < xlo - xtol or loc > xhi + xtol:
+                skip_ids.add(id(tick.label1))
+                skip_ids.add(id(tick.label2))
+        for tick in (*ax.yaxis.get_major_ticks(), *ax.yaxis.get_minor_ticks()):
+            loc = tick.get_loc()
+            if (not tick.get_visible()) or loc < ylo - ytol or loc > yhi + ytol:
+                skip_ids.add(id(tick.label1))
+                skip_ids.add(id(tick.label2))
+
+    boxes: list[tuple[str, Any]] = []
+    for txt_obj in fig.findobj(Text):
+        if id(txt_obj) in skip_ids or not txt_obj.get_visible():
+            continue
+        label = txt_obj.get_text().strip()
+        if not label:
+            continue
+        fs = float(txt_obj.get_fontsize())
+        if fs < min_pt - 1e-6:
+            raise AssertionError(f"[{name}] Text {label!r} fontsize={fs:.1f}pt < {min_pt:g}pt print legibility floor")
+        bb = txt_obj.get_window_extent(renderer=renderer)
+        if bb.width < 1.0 or bb.height < 1.0:
+            continue
+        if (
+            bb.x0 < fig_bbox.x0 - 3.0
+            or bb.y0 < fig_bbox.y0 - 3.0
+            or bb.x1 > fig_bbox.x1 + 3.0
+            or bb.y1 > fig_bbox.y1 + 3.0
+        ):
+            raise AssertionError(
+                f"[{name}] Text {label!r} spills outside figure canvas: bbox={bb.bounds}, canvas={fig_bbox.bounds}"
+            )
+        boxes.append((label, bb))
+
+    for i, (t1, b1) in enumerate(boxes):
+        for t2, b2 in boxes[i + 1 :]:
+            ix = min(b1.x1, b2.x1) - max(b1.x0, b2.x0)
+            iy = min(b1.y1, b2.y1) - max(b1.y0, b2.y0)
+            if ix > -pad_px and iy > -pad_px:
+                raise AssertionError(f"[{name}] Text overlap ({ix:.1f}x{iy:.1f}px) between {t1!r} and {t2!r}")
+
+
+def save_clean_pdf(
+    fig,
+    out_pdf: str | Path,
+    *,
+    check_overlaps: bool = True,
+    pad_px: float = -1.5,
+    min_pt: float = 7.0,
+    png_dpi: int | None = None,
+    close: bool = True,
+    **savefig_kwargs: Any,
+) -> Path:
+    """Verify text geometry and write an anonymised TrueType vector PDF (plus optional sibling PNG)."""
+    import matplotlib.pyplot as plt
+
+    out = Path(out_pdf).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if check_overlaps:
+        assert_no_text_overlaps(fig, out.stem, pad_px=pad_px, min_pt=min_pt)
+    pdf_kw = dict(savefig_kwargs)
+    pdf_kw.setdefault("metadata", dict(PDF_META_CLEAN))
+    fig.savefig(out, format="pdf", **pdf_kw)
+    if png_dpi is not None:
+        png_kw = {k: v for k, v in savefig_kwargs.items() if k != "metadata"}
+        fig.savefig(out.with_suffix(".png"), dpi=png_dpi, **png_kw)
+    if close:
+        plt.close(fig)
+    return out
 
 
 def plot_ci_ribbon(ax, x, mean, ci_lo, ci_hi, color: str, label: str, marker: str = "o", ls: str = "-", lw: float = 0.95):

@@ -412,22 +412,42 @@ def check_scope(srcs, cfg, paper, rep):
 
 
 def check_figures(srcs, cfg, paper, rep):
+    la = _load_layout_audit()
+    venue = str(cfg.get("venue", "arxiv")).lower()
+    is_zh = str(cfg.get("language", "")).lower().startswith("zh") or "_zh" in str(cfg.get("main_tex", "")).lower()
+    allow_cjk = bool(cfg.get("allow_cjk", is_zh))
+    check_anon = bool(cfg.get("check_anonymity", venue != "arxiv"))
     try:
         import fitz
     except ImportError:
+        fitz = None
         rep.warnings.append("figures  PyMuPDF missing; figure-text acronym check skipped")
-        return
     acrs = cfg.get("acronyms", {})
     white = DEFAULT_WHITELIST | set(cfg.get("acronym_whitelist", [])) | set(acrs)
     body_text = "".join(s.text for s in srcs if s.scope in ("body", "abstract"))
+    seen_pdfs: set[Path] = set()
     for s in srcs:
         if s.scope != "body":
             continue
         for m in re.finditer(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}", s.text):
-            p = paper / m.group(1)
-            if p.suffix.lower() != ".pdf" or not p.exists():
+            raw_target = m.group(1).strip()
+            p = paper / raw_target
+            if not p.suffix and (paper / f"{raw_target}.pdf").is_file():
+                p = paper / f"{raw_target}.pdf"
+            if p.suffix.lower() != ".pdf" or not p.is_file():
                 continue
-            text = " ".join(pg.get_text() for pg in fitz.open(p))
+            if p not in seen_pdfs:
+                seen_pdfs.add(p)
+                if la is not None and hasattr(la, "audit_pdf_hygiene"):
+                    for f in la.audit_pdf_hygiene(p, venue=venue, check_anonymity=check_anon, allow_cjk=allow_cjk, expect_single_page=True):
+                        (rep.errors if f["severity"] == "error" else rep.warnings).append(f"figure  {p.name}: {f['message']}")
+            if fitz is None:
+                continue
+            try:
+                with fitz.open(p) as doc:
+                    text = " ".join(pg.get_text() for pg in doc)
+            except Exception:
+                continue
             toks = {t for t in ACR_RE.findall(text) if sum(c.isupper() for c in t) >= 2}
             if unknown := sorted(t for t in toks if t not in white and t.rstrip("s") not in white and t[:-1] not in toks):
                 (rep.errors if cfg.get("strict_figure_acronyms") else rep.warnings).append(
@@ -516,9 +536,24 @@ def check_layout(paper: Path, cfg: dict, labels: dict, rep: Report, *, render_pa
             is_err = f["severity"] == "error" and (venue != "arxiv" or f["kind"] != "OVERFULL_HBOX")
             (rep.errors if is_err else rep.warnings).append(msg)
 
+    main_tex_path = paper / main_tex
+    if main_tex_path.is_file() and hasattr(la, "scan_tex_sources"):
+        for f in la.scan_tex_sources([main_tex_path], venue=venue, root=paper):
+            if f["kind"] not in {"NEGATIVE_VSPACE_HACK", "SPACING_HACK", "GEOMETRY_HACK", "FLOAT_SKIP_HACK"}:
+                continue
+            where = f"{f['file']}:{f['line']}" if f.get("line") else f["file"]
+            (rep.errors if f["severity"] == "error" else rep.warnings).append(f"layout  {where}: {f['message']}")
+
     pdf = paper / cfg.get("pdf", f"{stem_name}.pdf")
     if not pdf.is_file():
         return
+
+    if hasattr(la, "audit_pdf_hygiene"):
+        is_zh = str(cfg.get("language", "")).lower().startswith("zh") or "_zh" in main_tex.lower()
+        allow_cjk_opt = cfg.get("allow_cjk", True if is_zh else None)
+        check_anon = cfg.get("check_anonymity", venue != "arxiv")
+        for f in la.audit_pdf_hygiene(pdf, venue=venue, check_anonymity=bool(check_anon), allow_cjk=allow_cjk_opt):
+            (rep.errors if f["severity"] == "error" else rep.warnings).append(f"layout  {f['file']}: {f['message']}")
 
     end_match = re.search(r"\\label\{([^}]+)\}", str(cfg.get("main_text_end_marker") or ""))
     end_entry = labels.get(end_match.group(1)) if end_match else next(
