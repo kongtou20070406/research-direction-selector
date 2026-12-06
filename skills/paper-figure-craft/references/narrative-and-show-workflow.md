@@ -21,7 +21,7 @@
 ## Stage 2–3: Pre-Drawing Check, Tool Split & De-AI Red Lines
 
 - **Stage 2**: *Type I* writes a topology contract matching `forward()` plus a Box-to-Object audit replacing `"Planner"`/`"Buffer"`/loss boxes with trajectory fans, strips, and open-canvas iso-contours (**plain text boxes `<= 25%`**). *Type II/III* verifies equation parity or exports `numbers/<fig>.json`.
-- **Stage 3**: **Type I -> LaTeX Ti*k*Z** (`scripts/render_tikz.py`; never Matplotlib `FancyBboxPatch`); **Type II/III -> Matplotlib** (`templates/mpl_nature_style.py`; never `DejaVu Sans`). Bind pure `#000000` ink and one card from [palettes-and-typography.md](palettes-and-typography.md).
+- **Stage 3**: **Type I -> LaTeX Ti*k*Z or HTML/SVG** (`scripts/render_tikz.py`, or `scripts/render_html_svg.py` for flexbox/grid + inline SVG schematics with DOM overflow probing and PDF metadata scrubbing; never Matplotlib `FancyBboxPatch`); **Type II/III -> Matplotlib** (`templates/mpl_nature_style.py` with `pdf.fonttype=42` and `save_clean_pdf()` text-overlap checks; never `DejaVu Sans`). Bind pure `#000000` ink and one card from [palettes-and-typography.md](palettes-and-typography.md).
 - **De-AI Red Lines**: (1) `0` text/KPI stickers inside RGB frames (hairline `#B0B0B0` border, external `$o_t$` labels); (2) `<= 1` legend (prefer `0` direct labels); (3) `0` icons, emojis, drop shadows, or boxed equations; (4) `0` redundant bold titles or gratuitous `(a)(b)` headers.
 
 ## Stage 4: Closed Loop (`v1 -> v2 -> v3`, Stop Early Once Clean)

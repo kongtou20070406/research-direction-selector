@@ -19,13 +19,16 @@ Reference for deterministic checks, blind review, and freeze verification under 
 
 ## 2. Deterministic Gates
 
-- **Milestone batch check**: `python skills/paper-write/scripts/paper_gate.py PAPER_ROOT --milestone --fix` (optional flags: `--no-sorry`, `--no-compile`, `--no-verify-bib`, `--layout-check`, `--render-pages`). Runs EN/ZH term/acronym/number/ref checks, delegates layout/page checks to `skills/latex-typeset/scripts/layout_audit.py`, runs `check_sentence_clarity.py` in advisory mode during drafting (blocking only objective workflow leaks via `--submission-mode` at `--no-sorry`), and runs formal and theory checks.
+- **Milestone batch check**: `python skills/paper-write/scripts/paper_gate.py PAPER_ROOT --milestone --fix` (optional flags: `--no-sorry`, `--no-compile`, `--no-verify-bib`, `--layout-check`, `--render-pages`). Runs EN/ZH term/acronym/number/ref checks, delegates layout/page/squeeze-hack and PDF anonymity/Type-3/path-leak hygiene checks to `skills/latex-typeset/scripts/layout_audit.py`, runs `check_sentence_clarity.py` in advisory mode during drafting (blocking only objective workflow leaks via `--submission-mode` at `--no-sorry`), and runs formal and theory checks.
+- **BibTeX verification & DBLP formatting**: `python skills/paper-write/scripts/verify_bib.py references.bib [--format-dblp --out clean.bib] [--expand-arxiv-authors] [--no-verify]` verifies citations against arXiv/Crossref/OpenAlex and optionally normalizes venues, `"First Last"` authors, and braced title acronyms to DBLP style.
 - **Formal table & binding verifier**: `python skills/paper-write/scripts/verify_manuscript_formal.py --results-to-tex <RESULTS.json> --out-tex <table.tex> --bindings-out <bindings.json>` renders LaTeX tables and bindings directly from JSON. Full audit (`--draft-dir <dir> --ledger-bindings <json> --require-headline-bindings --require-body-bindings`) verifies decimal precision, paired 95% CI direction, ratio arithmetic, EN/ZH parity, and section order (`04_theory.tex` is optional for empirical papers).
 - **Theory & AST gate**: `python skills/paper-write/scripts/theory_gate.py PAPER_ROOT [--no-sorry]` checks cross-file symbol collisions, Lean 4 zero-`sorry` / axiom hygiene, Python `code_ref` AST bindings, and duplicate Setup/Method equations.
 
 ## 3. Blind Review (`review_panel.py`)
 
-`python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--cross-family] [--personas calibrated] [--prior-panel <json>] [--strict-ratchet] [--dry-run]`
+`python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--cross-family] [--personas calibrated] [--strip-comments] [--no-story-spine] [--prior-panel <json>] [--strict-ratchet] [--dry-run]`
+
+- **Isolated cold-read bundle**: `python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --blank-bundle [--out-dir <dir>] [--pdf <paper.pdf>] [--dpi 180]` flattens `\input`/`\include`, strips all `%` comments, and renders `pages/page-*.png` into an isolated directory for contamination-free text and visual review.
 
 - Default runs **1 calibrated blind review** on the native 1–6 venue scale (`6=Strong Accept, 5=Accept, 4=Weak Accept, 3=Weak Reject, 2=Reject, 1=Strong Reject`), returning: `plain_essence`, `core_contributions` vs. `clutter_or_distractions`, `score_6` / `claim_alignment` (`matched|overclaimed|undersold`), at most 3 concrete `blockers`, `top_focus_edit`, `one_lever_for_plus_one`, and `ready_to_freeze`.
 - Pass `--cross-family` (optional `--cross-model <model>`) for side-by-side dual-lineage review with consensus score, shared blockers, and same-lineage warning; pass `--personas hostile` only for explicit adversarial stress testing.

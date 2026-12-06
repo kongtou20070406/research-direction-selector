@@ -33,6 +33,22 @@ _SPACING_HACK_RE = re.compile(r"\\(?:renewcommand\s*\{\s*\\baselinestretch\s*\}\
 _GEOM_HACK_RE = re.compile(
     r"\\addtolength\s*\{\s*\\(?:(textheight|textwidth)\s*\}\s*\{\s*([+-]?\s*[0-9.]+)|(parskip)\s*\}\s*\{\s*(-\s*[0-9.]+))"
 )
+_FLOAT_SKIP_HACK_RE = re.compile(
+    r"\\(?:setlength|addtolength)\s*\{\s*\\((?:above|below)captionskip|(?:dbl)?textfloatsep|(?:dbl)?floatsep|intextsep)\s*\}"
+)
+_PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?!s)\b")
+_PDF_TYPE3_RE = re.compile(rb"/Subtype\s*/Type3\b")
+_PDF_META_GEN_RE = re.compile(rb"(?:HeadlessChrome|Skia/PDF|/Creator\s*\(\s*(?:Google Chrome|Chromium|Mozilla))")
+_PDF_AUTHOR_RE = re.compile(rb"/Author\s*\(([^)]{1,200})\)")
+_PDF_CJK_FONT_RE = re.compile(
+    rb"(?:STSong|Songti|PingFang|Heiti|Kaiti|SimSun|SimHei|MicrosoftYaHei|NotoSansCJK|SourceHan)"
+)
+_PDF_PATH_LEAK_RE = re.compile(
+    rb"(?:/" + rb"(?:Users|home|private/tmp|var/folders)/[^\s()<>\[\]/\\]{1,80}|"
+    rb"[A-Za-z]:\\+" + rb"Users\\+[^\s()<>\[\]/\\]{1,80}|"
+    rb"/PTEX\.FileName\s*\([^)]*(?:/" + rb"Users/|/home/|[A-Za-z]:\\+" + rb"Users\\))"
+)
+_CJK_TEXT_RE = re.compile(r"[\u4e00-\u9fff]")
 _TABULAR_BAR_RE = re.compile(r"\\begin\{tabularx?\}(?:\{[^}]*\})?\{([^}]*\|[^}]*)\}")
 _SCALEBOX_RE = re.compile(r"\\scalebox\s*\{\s*([0-9.]+)\s*\}")
 _FLOAT_H_RE = re.compile(r"\\begin\{(?:figure|table)\*?\}\s*\[([^\]]*[Hh][^\]]*)\]")
@@ -206,6 +222,14 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path 
                         "line": f"L{lno}",
                         "message": f"Margin/geometry modification on \\{dim_name} ({raw_val})",
                     })
+            if m := _FLOAT_SKIP_HACK_RE.search(line):
+                findings.append({
+                    "severity": "error" if strict else "warning",
+                    "kind": "FLOAT_SKIP_HACK",
+                    "file": path.name,
+                    "line": f"L{lno}",
+                    "message": f"Modifying float/caption skip \\{m.group(1)} violates conference style kits",
+                })
             if _TABULAR_BAR_RE.search(line):
                 findings.append({
                     "severity": "warning",
@@ -626,6 +650,103 @@ def audit_pdf(
     return findings
 
 
+def audit_pdf_hygiene(
+    pdf_path: Path,
+    *,
+    venue: str = "arxiv",
+    check_anonymity: bool | None = None,
+    allow_cjk: bool | None = None,
+    expect_single_page: bool = False,
+) -> list[dict]:
+    """Audit raw PDF bytes & metadata for Type 3 fonts, path leaks, anonymity, and OS CJK font leaks."""
+    if not pdf_path.is_file():
+        return []
+    strict = venue.lower() != "arxiv"
+    anon = strict if check_anonymity is None else bool(check_anonymity)
+    raw = pdf_path.read_bytes()
+    findings: list[dict] = []
+
+    if expect_single_page:
+        n_pages = len(_PDF_PAGE_RE.findall(raw))
+        if n_pages > 1:
+            findings.append({
+                "severity": "error",
+                "kind": "PDF_MULTIPAGE",
+                "file": pdf_path.name,
+                "line": "",
+                "message": f"Figure PDF has {n_pages} pages (expected 1); content overflowed its page height",
+            })
+
+    has_type3 = bool(_PDF_TYPE3_RE.search(raw))
+    meta_author = ""
+    cjk_prose = False
+    try:
+        import fitz  # type: ignore[import-not-found]
+
+        with fitz.open(pdf_path) as doc:
+            meta_author = str((doc.metadata or {}).get("author") or "").strip()
+            if not has_type3:
+                has_type3 = any(f[2] == "Type3" for pg in doc for f in pg.get_fonts(full=True))
+            if allow_cjk is None and anon:
+                sample = "".join(doc[i].get_text("text") for i in range(min(2, len(doc))))
+                cjk_prose = len(_CJK_TEXT_RE.findall(sample)) >= 10
+    except Exception:
+        pass
+
+    if has_type3:
+        findings.append({
+            "severity": "error" if (strict or expect_single_page) else "warning",
+            "kind": "PDF_TYPE3_FONT",
+            "file": pdf_path.name,
+            "line": "",
+            "message": "PDF embeds Type 3 bitmap fonts (set pdf.fonttype=42 / embed TrueType or Type 1 fonts)",
+        })
+
+    if m_path := _PDF_PATH_LEAK_RE.search(raw):
+        snippet = m_path.group(0)[:48].decode("latin-1", errors="replace")
+        findings.append({
+            "severity": "error",
+            "kind": "PDF_PATH_LEAK",
+            "file": pdf_path.name,
+            "line": "",
+            "message": f"PDF binary leaks local filesystem path ({snippet!r}); suppress ptexinfo/metadata",
+        })
+
+    if anon:
+        if m_gen := _PDF_META_GEN_RE.search(raw):
+            tag = m_gen.group(0)[:40].decode("latin-1", errors="replace")
+            findings.append({
+                "severity": "error",
+                "kind": "PDF_ANON_META",
+                "file": pdf_path.name,
+                "line": "",
+                "message": f"PDF leaks generator metadata ({tag!r}); scrub PDF Info dictionary",
+            })
+        raw_author = ""
+        if m_auth := _PDF_AUTHOR_RE.search(raw):
+            raw_author = m_auth.group(1).decode("latin-1", errors="replace").strip()
+        author = meta_author or raw_author
+        if author and not re.match(r"(?i)^anonymous\b", author):
+            findings.append({
+                "severity": "error",
+                "kind": "PDF_ANON_META",
+                "file": pdf_path.name,
+                "line": "",
+                "message": f"PDF Author metadata is non-anonymous ({author!r}); clear for double-blind submission",
+            })
+        eff_allow_cjk = bool(allow_cjk) if allow_cjk is not None else cjk_prose
+        if not eff_allow_cjk and (m_cjk := _PDF_CJK_FONT_RE.search(raw)):
+            font_name = m_cjk.group(0).decode("latin-1", errors="replace")
+            findings.append({
+                "severity": "error",
+                "kind": "PDF_LOCALE_FONT",
+                "file": pdf_path.name,
+                "line": "",
+                "message": f"English double-blind PDF embeds OS CJK fallback font {font_name!r} (replace Unicode glyphs or pass --allow-cjk)",
+            })
+    return findings
+
+
 def _discover_inputs(target: Path, tex_args: list[Path] | None, log_arg: Path | None, pdf_arg: Path | None):
     if target.is_file():
         root = target.parent
@@ -653,6 +774,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--snapshot-prose", type=Path, default=None)
     ap.add_argument("--verify-prose", type=Path, default=None)
+    ap.add_argument("--allow-cjk", action="store_true", help="allow OS CJK fonts in double-blind PDF hygiene checks")
+    ap.add_argument("--no-anonymity", action="store_true", help="skip double-blind PDF author/metadata checks")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -685,6 +808,14 @@ def main(argv: list[str] | None = None) -> int:
     elif pdf_path and pdf_path.is_file():
         render_dir = (args.out_dir or (root / ".gate_cache" / "typeset_preview")) if args.render_annotated else None
         findings.extend(audit_pdf(pdf_path, venue=args.venue, page_limit=args.page_limit, render_dir=render_dir))
+        findings.extend(
+            audit_pdf_hygiene(
+                pdf_path,
+                venue=args.venue,
+                check_anonymity=(False if args.no_anonymity else None),
+                allow_cjk=(True if args.allow_cjk else None),
+            )
+        )
     if args.verify_prose is not None:
         for diff in verify_prose(tex_files, args.verify_prose, root=root):
             findings.append({

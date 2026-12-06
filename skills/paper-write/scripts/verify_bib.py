@@ -92,12 +92,193 @@ def parse_bibtex(text: str) -> list[dict]:
         ) or _arxiv_from(f"{fields.get('journal', '')} {fields.get('url', '')} {fields.get('eprint', '')}")
         entries.append({
             "id": key,
+            "entry_type": kind,
             "title": fields.get("title", ""),
             "authors": [a.strip() for a in fields.get("author", "").split(" and ") if a.strip()],
             "doi": fields.get("doi", ""),
             "arxiv": arxiv_id,
+            "fields": fields,
         })
     return entries
+
+
+_TEX_ACCENTS = {
+    "\u0301": "\\'", "\u0300": "\\`", "\u0308": '\\"', "\u0302": "\\^",
+    "\u0303": "\\~", "\u0327": "\\c ", "\u030c": "\\v ", "\u0306": "\\u ", "\u030a": "\\r ",
+}
+_TEX_SPECIAL_CHARS = {
+    "ø": "{\\o}", "Ø": "{\\O}", "ß": "{\\ss}", "ł": "{\\l}", "Ł": "{\\L}",
+    "æ": "{\\ae}", "Æ": "{\\AE}", "đ": "{\\dj}", "ı": "{\\i}",
+}
+_DBLP_CONF_RULES: tuple[tuple[str, str], ...] = (
+    ("findings of the association for computational linguistics: emnlp", "{EMNLP} (Findings)"),
+    ("findings of the association for computational linguistics: naacl", "{NAACL} (Findings)"),
+    ("findings of the association for computational linguistics: acl", "{ACL} (Findings)"),
+    ("datasets and benchmarks", "NeurIPS"),
+    ("neural information processing systems", "NeurIPS"),
+    ("international conference on machine learning", "{ICML}"),
+    ("international conference on learning representations", "{ICLR}"),
+    ("conference on language modeling", "{COLM}"),
+    ("north american chapter", "{NAACL-HLT}"),
+    ("annual meeting of the association for computational linguistics", "{ACL}"),
+    ("empirical methods in natural language processing", "{EMNLP}"),
+    ("aaai conference", "{AAAI}"),
+    ("computer vision and pattern recognition", "{CVPR}"),
+    ("international conference on computer vision", "{ICCV}"),
+    ("european conference on computer vision", "{ECCV}"),
+    ("robotics: science and systems", "{RSS}"),
+    ("international conference on robotics and automation", "{ICRA}"),
+    ("conference on robot learning", "{CoRL}"),
+    ("artificial intelligence and statistics", "{AISTATS}"),
+    ("uncertainty in artificial intelligence", "{UAI}"),
+    ("knowledge discovery and data mining", "{KDD}"),
+)
+_DBLP_JOURNAL_RULES: tuple[tuple[str, str], ...] = (
+    ("transactions on machine learning research", "Trans. Mach. Learn. Res."),
+    ("transactions of the association for computational linguistics", "Trans. Assoc. Comput. Linguistics"),
+    ("journal of machine learning research", "J. Mach. Learn. Res."),
+    ("ieee transactions on pattern analysis and machine intelligence", "{IEEE} Trans. Pattern Anal. Mach. Intell."),
+    ("ieee transactions on robotics", "{IEEE} Trans. Robotics"),
+    ("ieee transactions on software engineering", "{IEEE} Trans. Software Eng."),
+    ("psychological review", "Psychological Review"),
+    ("annals of statistics", "The Annals of Statistics"),
+)
+
+
+def _tex_escape_author(name: str) -> str:
+    raw = name.strip()
+    if "," in raw and raw.lower() != "others":
+        last, first = [p.strip() for p in raw.split(",", 1)]
+        if first and last:
+            raw = f"{first} {last}"
+    out: list[str] = []
+    for ch in raw:
+        if ch in _TEX_SPECIAL_CHARS:
+            out.append(_TEX_SPECIAL_CHARS[ch])
+            continue
+        dec = unicodedata.normalize("NFD", ch)
+        if len(dec) == 2 and dec[1] in _TEX_ACCENTS:
+            out.append("{" + _TEX_ACCENTS[dec[1]] + dec[0] + "}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _word_needs_case_braces(word: str) -> bool:
+    parts = [p for p in re.split(r"[-/]", word) if p]
+    return any(
+        re.search(r"[A-Z].*[A-Z]", p)
+        or re.search(r"^.+\B[A-Z]", p)
+        or re.search(r"^[a-z]+[A-Z]", p)
+        or (re.search(r"\d", p) and re.search(r"[A-Z]", p))
+        for p in parts
+    )
+
+
+def _protect_title_casing(title: str) -> str:
+    val = title.strip()
+    while val.startswith("{") and val.endswith("}"):
+        depth, balanced = 0, True
+        for i, ch in enumerate(val):
+            depth += (ch == "{") - (ch == "}")
+            if depth == 0 and i < len(val) - 1:
+                balanced = False
+                break
+        if balanced:
+            val = val[1:-1].strip()
+        else:
+            break
+    out: list[str] = []
+    depth = 0
+    for tok in re.split(r"(\s+)", val):
+        if not tok or tok.isspace():
+            out.append(tok)
+            continue
+        if depth > 0 or "{" in tok or "}" in tok or "\\" in tok:
+            depth += tok.count("{") - tok.count("}")
+            out.append(tok)
+            continue
+        m = re.match(r"^([^A-Za-z0-9]*)(.*?)([^A-Za-z0-9]*)$", tok)
+        assert m is not None
+        pre, core, post = m.groups()
+        out.append(f"{pre}{{{core}}}{post}" if core and _word_needs_case_braces(core) else tok)
+    return "".join(out)
+
+
+def _normalize_dblp_venue(entry_type: str, fields: dict[str, str], arxiv_id: str) -> tuple[str, dict[str, str]]:
+    bt = fields.get("booktitle", "").strip()
+    jn = fields.get("journal", "").strip()
+    venue_raw = bt or jn
+    if not venue_raw or venue_raw.lower().startswith("arxiv preprint"):
+        if arxiv_id:
+            return "article", {"journal": "CoRR", "volume": f"abs/{arxiv_id}"}
+        return (entry_type or "misc"), {}
+    low = venue_raw.lower()
+    for needle, short in _DBLP_CONF_RULES:
+        if needle in low:
+            return "inproceedings", {"booktitle": short}
+    for needle, short in _DBLP_JOURNAL_RULES:
+        if needle in low:
+            extra = {"journal": short}
+            for k in ("volume", "number", "pages"):
+                if fields.get(k):
+                    extra[k] = fields[k]
+            if short == "Trans. Mach. Learn. Res." and "volume" not in extra and fields.get("year"):
+                extra["volume"] = fields["year"]
+            return "article", extra
+    if bt:
+        return "inproceedings", {"booktitle": bt}
+    extra = {"journal": jn}
+    for k in ("volume", "number", "pages"):
+        if fields.get(k):
+            extra[k] = fields[k]
+    return ("article" if entry_type in ("", "article", "misc") else entry_type), extra
+
+
+def format_dblp_bibtex(
+    entries: list[dict],
+    *,
+    expand_arxiv_authors: bool = False,
+    resolver: Resolver | None = None,
+    max_authors: int = 50,
+) -> str:
+    """Format BibTeX entries into clean DBLP style (short venues, First Last authors, braced acronyms)."""
+    pad = " " * 18
+    blocks: list[str] = []
+    for entry in entries:
+        fields = dict(entry.get("fields") or {})
+        title = fields.get("title") or entry.get("title") or ""
+        year = fields.get("year", "").strip()
+        arxiv_id = str(entry.get("arxiv") or "").strip()
+        authors = list(entry.get("authors") or [])
+        if expand_arxiv_authors and resolver is not None and arxiv_id and any(a.strip().lower() == "others" for a in authors):
+            try:
+                fetched = resolver.arxiv(arxiv_id)
+                if fetched and fetched[0].get("authors"):
+                    authors = list(fetched[0]["authors"])
+                    if len(authors) > max_authors:
+                        authors = authors[:max_authors] + ["others"]
+            except (urllib.error.URLError, OSError, ValueError, ET.ParseError):
+                pass
+        clean_authors = (" and\n" + pad).join(_tex_escape_author(a) for a in authors)
+        typ, vfields = _normalize_dblp_venue(str(entry.get("entry_type") or "misc"), fields, arxiv_id)
+        lines = [
+            f"  author       = {{{clean_authors}}}",
+            f"  title        = {{{_protect_title_casing(title)}}}",
+        ]
+        for k in ("booktitle", "journal", "volume", "number", "pages"):
+            if vfields.get(k):
+                lines.append(f"  {k:<12} = {{{vfields[k]}}}")
+        if typ == "misc":
+            for k in ("howpublished", "note", "url"):
+                if fields.get(k):
+                    lines.append(f"  {k:<12} = {{{fields[k]}}}")
+        if fields.get("doi"):
+            lines.append(f"  doi          = {{{fields['doi']}}}")
+        if year:
+            lines.append(f"  year         = {{{year}}}")
+        blocks.append(f"@{typ}{{{entry['id']},\n" + ",\n".join(lines) + "\n}\n")
+    return "\n".join(blocks)
 
 
 def load(path: str | Path) -> list[dict]:
@@ -255,10 +436,31 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("source", help="Path to references.bib or literature.jsonl")
     ap.add_argument("--manuscript", help="Optional manuscript file to bind SHA-256 digest")
     ap.add_argument("--cache", type=Path, help="Optional JSON cache of previously resolved entries")
-    ap.add_argument("--output", type=Path, help="Optional path to write JSON report")
+    ap.add_argument("--output", type=Path, help="Optional path to write JSON verification report")
+    ap.add_argument("--format-dblp", action="store_true", help="Format BibTeX entries into clean DBLP style")
+    ap.add_argument("--out", type=Path, help="Output .bib path for --format-dblp (stdout if omitted)")
+    ap.add_argument("--no-verify", action="store_true", help="Skip online verification (valid with --format-dblp)")
+    ap.add_argument("--expand-arxiv-authors", action="store_true", help="Fetch full author lists from arXiv for 'and others' under --format-dblp")
     args = ap.parse_args(argv)
     try:
-        report = run(load(args.source), Resolver(), manuscript=args.manuscript, cache_path=args.cache)
+        entries = load(args.source)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
+
+    resolver = Resolver()
+    if args.format_dblp and args.no_verify:
+        formatted = format_dblp_bibtex(entries, expand_arxiv_authors=args.expand_arxiv_authors, resolver=resolver)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(formatted, encoding="utf-8")
+            print(f"[ok] wrote {len(entries)} DBLP-formatted entries -> {args.out}")
+        else:
+            print(formatted, end="")
+        return 0
+
+    try:
+        report = run(entries, resolver, manuscript=args.manuscript, cache_path=args.cache)
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
@@ -267,6 +469,13 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text + "\n", encoding="utf-8")
     print(text)
+    if args.format_dblp and report["passed"]:
+        formatted = format_dblp_bibtex(entries, expand_arxiv_authors=args.expand_arxiv_authors, resolver=resolver)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(formatted, encoding="utf-8")
+        else:
+            print(formatted, end="")
     return 0 if report["passed"] else 1
 
 

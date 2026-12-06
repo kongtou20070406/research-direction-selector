@@ -12,6 +12,7 @@
 | 4 | `ascii_math:` | Raw `<=`, `>=`, `!=`, `->`, `<-`, `=>`, `R^2`, `h_t`, `z_hat` outside `$...$` math mode |
 | 5 | `aspect_mismatch:` / `dejavu_font:` / `low_contrast_gray_text:` | `imshow(..., aspect="auto")` on non-heatmap images; explicit `DejaVu Sans`; washed-out gray/`#64748B`/`#5C6573` ink |
 | 6 | `topology_missing:` / `blank_canvas:` | Required `# @topology:` / `% @topology:` / `--topology-spec` stage absent from labels, or blank PNG (`std < 1.0`) |
+| 7 | `type3_font:` / `multipage_pdf:` / `pdf_metadata_leak:` / `locale_font_leak:` | Sibling `.pdf` has `>1` page, Type 3 bitmap fonts, leaked generator/`Author`/host-path metadata, or OS CJK fallback font on English figures (`--allow-cjk` exempts Chinese figures) |
 
 ## Advisory Warnings (Exit 0) & Guaranteed Non-Errors
 

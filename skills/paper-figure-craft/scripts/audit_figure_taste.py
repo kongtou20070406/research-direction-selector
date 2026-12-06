@@ -41,6 +41,17 @@ _INK_COLOR_RC = {"text.color", "axes.labelcolor", "xtick.color", "ytick.color", 
 _HEATMAP_HINTS = ("heat", "matrix", "mat", "corr", "conf", "spec", "spectro", "attn", "attention", "grid", "cov", "sim", "hist", "density", "kernel", "weight")
 _IMAGE_HINTS = ("img", "image", "crop", "frame", "photo", "rgb", "patch", "render", "visual", "gt", "pred", "recon")
 _GRAY_CMAPS = {"gray", "grey", "gist_gray", "binary", "gray_r", "gist_yarg"}
+_PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?!s)\b")
+_PDF_TYPE3_RE = re.compile(rb"/Subtype\s*/Type3\b")
+_PDF_META_LEAK_RE = re.compile(rb"(?:HeadlessChrome|Skia/PDF|/Creator\s*\(\s*(?:Google Chrome|Chromium|Mozilla))")
+_PDF_AUTHOR_RE = re.compile(rb"/Author\s*\(([^)]{1,200})\)")
+_PDF_PATH_LEAK_RE = re.compile(
+    rb"(?:/" + rb"(?:Users|home|private/tmp|var/folders)/[^\s()<>\[\]/\\]{1,80}|"
+    rb"[A-Za-z]:\\+" + rb"Users\\+[^\s()<>\[\]/\\]{1,80})"
+)
+_PDF_CJK_FONT_RE = re.compile(
+    rb"(?:STSong|Songti|PingFang|Heiti|Kaiti|SimSun|SimHei|MicrosoftYaHei|NotoSansCJK|SourceHan)"
+)
 
 
 def _is_font_size_rc_key(key: str) -> bool:
@@ -254,12 +265,40 @@ def _detect_svg_geometry_issues(nodes: list[dict[str, Any]], stats: dict[str, An
 def _detect_pdf_geometry_issues(pdf_path: Path | None) -> list[str]:
     if fitz is None or not pdf_path or not pdf_path.is_file():
         return []
-    with fitz.open(pdf_path) as doc:
-        if not len(doc):
-            return []
-        pr = doc[0].rect
-        boxes = [(*[float(c) for c in ln["bbox"]], txt) for blk in doc[0].get_text("dict").get("blocks", []) if blk.get("type") == 0 for ln in blk.get("lines", []) if (txt := "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip())]
+    try:
+        with fitz.open(pdf_path) as doc:
+            if not len(doc):
+                return []
+            pr = doc[0].rect
+            boxes = [(*[float(c) for c in ln["bbox"]], txt) for blk in doc[0].get_text("dict").get("blocks", []) if blk.get("type") == 0 for ln in blk.get("lines", []) if (txt := "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip())]
+    except Exception:
+        return []
     return _check_boxes(boxes, (pr.x0, pr.y0, pr.x1, pr.y1), pad=2.0, min_ratio=0.35, tag="PDF ")
+
+
+def _inspect_pdf_bytes(pdf_path: Path | None, *, allow_cjk: bool = False) -> list[str]:
+    """Check sibling figure PDF bytes for multipage spill, Type 3 fonts, metadata/path leaks, and CJK fallback fonts."""
+    if not pdf_path or not pdf_path.is_file():
+        return []
+    raw = pdf_path.read_bytes()
+    issues: list[str] = []
+    n_pages = len(_PDF_PAGE_RE.findall(raw))
+    if n_pages > 1:
+        issues.append(f"multipage_pdf: {pdf_path.name} has {n_pages} pages (expected 1); check figure page height")
+    if _PDF_TYPE3_RE.search(raw):
+        issues.append(f"type3_font: {pdf_path.name} embeds Type 3 bitmap fonts (set pdf.fonttype=42)")
+    if m_meta := _PDF_META_LEAK_RE.search(raw):
+        tag = m_meta.group(0)[:36].decode("latin-1", errors="replace")
+        issues.append(f"pdf_metadata_leak: {pdf_path.name} leaks generator metadata ({tag!r}); scrub PDF Info")
+    if (m_auth := _PDF_AUTHOR_RE.search(raw)) and (auth := m_auth.group(1).decode("latin-1", errors="replace").strip()) and not re.match(r"(?i)^anonymous\b", auth):
+        issues.append(f"pdf_metadata_leak: {pdf_path.name} leaks non-anonymous Author ({auth!r}); clear PDF metadata")
+    if m_path := _PDF_PATH_LEAK_RE.search(raw):
+        snippet = m_path.group(0)[:40].decode("latin-1", errors="replace")
+        issues.append(f"pdf_metadata_leak: {pdf_path.name} leaks host path ({snippet!r})")
+    if not allow_cjk and (m_cjk := _PDF_CJK_FONT_RE.search(raw)):
+        font_name = m_cjk.group(0).decode("latin-1", errors="replace")
+        issues.append(f"locale_font_leak: {pdf_path.name} embeds OS CJK fallback font {font_name!r} (pass --allow-cjk for Chinese figures)")
+    return issues
 
 
 def _detect_ascii_math(nodes: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -378,7 +417,7 @@ def _inspect_png_pixels(arr: np.ndarray) -> tuple[dict[str, Any], list[str], lis
     return {"width": int(w), "height": int(h), "aspect": round(w / max(1, h), 3), "ink_ratio": round(float((~is_white).mean()), 4), "border_white_ratio": round(border_white, 4), "rim_ink_max": round(rim_ink, 4)}, blocking, warnings
 
 
-def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None) -> dict[str, Any]:
+def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False) -> dict[str, Any]:
     """Run deterministic physical & contract defect checks on a figure PNG + optional source."""
     img_p = Path(image_path)
     src_p = Path(source_path) if source_path else next((c for ext in (".py", ".tex", ".svg") if (c := img_p.with_suffix(ext)).is_file()), None)
@@ -394,14 +433,16 @@ def audit_figure(image_path: str | Path, source_path: str | Path | None = None, 
     px_metrics, px_blocking, warnings = _inspect_png_pixels(arr)
     nodes, src_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes)
-    geom_issues = (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else []) + (_detect_pdf_geometry_issues(sib_pdf) if (sib_pdf := img_p.with_suffix(".pdf")).is_file() else []) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages)
+    sib_pdf = img_p.with_suffix(".pdf") if img_p.with_suffix(".pdf").is_file() else None
+    pdf_byte_issues = _inspect_pdf_bytes(sib_pdf, allow_cjk=allow_cjk)
+    geom_issues = (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else []) + (_detect_pdf_geometry_issues(sib_pdf) if sib_pdf else []) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages)
     if src_p is None:
         warnings.append("no_source: no --source or sibling .py/.tex/.svg found; ran PNG pixel checks only")
     elif src_p.suffix.lower() == ".py" and "savefig" in (py_txt := src_p.read_text(encoding="utf-8", errors="ignore")) and not re.search(r"font\.(?:sans-serif|serif|family)|apply_nature_rcparams|rcParams|style", py_txt):
         warnings.append("implicit_default_font: standalone script calls savefig without configuring font; may fall back to DejaVu Sans")
-    blocking = [*px_blocking, *geom_issues, *(f"ascii_math: raw {h['kind']} {h['token']!r} outside math mode in '{h['context']}'" for h in ascii_hits)]
+    blocking = [*px_blocking, *pdf_byte_issues, *geom_issues, *(f"ascii_math: raw {h['kind']} {h['token']!r} outside math mode in '{h['context']}'" for h in ascii_hits)]
     resolved_kind = figure_kind if figure_kind != "auto" else ("diagram" if (src_p and src_p.suffix.lower() in (".tex", ".svg")) else ("plot" if (src_p and src_p.suffix.lower() == ".py") else "figure"))
-    return {"image": str(img_p), "source": str(src_p) if src_p else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "metrics": {**px_metrics, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8]}}
+    return {"image": str(img_p), "source": str(src_p) if src_p else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "metrics": {**px_metrics, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8], "pdf_byte_issues": len(pdf_byte_issues)}}
 
 
 def main() -> None:
@@ -410,11 +451,12 @@ def main() -> None:
     p.add_argument("--source", default=None)
     p.add_argument("--kind", choices=("auto", "diagram", "plot", "reference"), default="auto")
     p.add_argument("--topology-spec", default="")
+    p.add_argument("--allow-cjk", action="store_true", help="Allow OS CJK fonts inside sibling PDF (for Chinese figures)")
     p.add_argument("--json", action="store_true", dest="json_stdout")
     p.add_argument("--json-out", default=None)
     args = p.parse_args()
     stages = [s.strip() for s in args.topology_spec.split(",") if s.strip()] if args.topology_spec else None
-    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages) for im in args.images]
+    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages, allow_cjk=args.allow_cjk) for im in args.images]
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if args.json_stdout:
