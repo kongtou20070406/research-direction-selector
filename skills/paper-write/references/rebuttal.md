@@ -1,6 +1,6 @@
 # Rebuttal and revision
 
-This merges three sources: the vendored ARS revision coach, rebuttal-audit mode and commitment ledger; CCFA-Skills `ccf-rebuttal-writer` (MIT); and a standard conference rebuttal package (`QA.json`, `REVISION_MANIFEST.json`, latexdiff PDF, 5,000-character replies). Mechanical checks run in [check_rebuttal.py](../scripts/check_rebuttal.py) so reviewers spend tokens only on judgment.
+Mechanical checks run in [check_rebuttal.py](../scripts/check_rebuttal.py) so reviewers spend tokens only on judgment.
 
 ## Folder
 
@@ -40,5 +40,3 @@ When a reviewer or the researcher raises a methodological or positioning objecti
 - No defensive framing, flattery or blaming the reviewer.
 - Do not introduce a claim that is not in the ledger or the evidence.
 - When declining a request, give the reason and the evidence, and record `no_change` with its rationale.
-
-Read on demand: [revision coach](ars/academic-paper/agents/revision_coach_agent.md) · [commitment ledger example](ars/academic-paper/examples/commitment_ledger_example.md) · [revision tracking template](ars/academic-paper/templates/revision_tracking_template.md).

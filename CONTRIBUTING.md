@@ -5,8 +5,8 @@ Thank you for contributing to RDS v7.
 ## Development setup
 
 ```bash
-python -m pytest -q tests skills/paper-write/tests
-python scripts/check_routes.py --repo-only
+python -B -m pytest -p no:cacheprovider -q tests skills/paper-write/tests
+python -B scripts/check_routes.py --repo-only
 ```
 
 ## Pull request checklist

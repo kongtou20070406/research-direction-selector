@@ -9,7 +9,7 @@ The lead model writes and translates all prose directly in `paper` mode, enforci
 
 ## Positive Drafting Craft
 
-1. **Ground first**: Read [top-venue-writing-rules.md](references/top-venue-writing-rules.md) and at most 1 card in [exemplars/index.md](references/exemplars/index.md) (skip missing `papers/`). For full-manuscript framing, also read [style-dna-anti-autoresearch.md](references/style-dna-anti-autoresearch.md).
+1. **Ground first**: Read [top-venue-writing-rules.md](references/top-venue-writing-rules.md) and at most 1 card in [exemplars/index.md](references/exemplars/index.md) (skip missing `papers/`).
 2. **Bind tables & pitch to ceiling**: Write `latex/sections_{en,zh}/00..08.tex` under one `latex/` root (`TBD` / `% gate-sorry` allowed in early drafts). Render tables and a 0-token **Claim Envelope** via `verify_manuscript_formal.py --results-to-tex <RESULTS.json> [--envelope-out CLAIM_ENVELOPE.md]` (`↑`/`↓`, denominators, seeds); pitch headlines up to that ceiling, and state cross-zero 95% CIs plainly without directional superiority claims.
 3. **Canonical homes & crisp structure**: Open with concrete stakes and baseline failure; keep Method to the 1–2 equations needed + `code_ref` bindings; write Chinese independently. Put protocol specs **once** in Setup, trade-offs in Experiments, and limits in Limitations—never in Abstract closing, Conclusion opening, or Fig. 1 caption.
 
@@ -23,6 +23,4 @@ The lead model writes and translates all prose directly in `paper` mode, enforci
 ## Read on demand
 
 - [Writing exemplars](references/exemplars/index.md) · [LaTeX terminology and evidence](references/latex-terms-and-evidence.md) · [Prose and theorem rules](references/top-venue-writing-rules.md)
-- [Claim scope and quantitative framing](references/framing-g1-g3.md) · [Revision and de-scarring](references/revision-and-descarring.md) · [Venue terminology](references/world-model-venue-lexicon.md) · [Style DNA](references/style-dna-anti-autoresearch.md)
-- [Titles and introductions](references/ars/academic-paper/references/intro_title_rhetoric_guide.md) · [Process leakage](references/ars/academic-paper/references/anti_leakage_protocol.md)
-- [Peer review](references/ars/academic-paper-reviewer/WORKFLOW.md) · [Revision patches](references/ars/academic-paper/references/revision_patch_protocol.md) · [ARS scope](references/ars/VENDORED.md)
+- [Revision and de-scarring](references/revision-and-descarring.md) · [Rebuttal workflow](references/rebuttal.md) · [ARS provenance](references/ars/VENDORED.md)

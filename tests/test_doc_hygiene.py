@@ -245,16 +245,13 @@ def test_router_subroute_anchors_exist_on_disk():
 
 
 def test_documented_cli_scripts_and_flags_exist(tmp_path):
-    core_docs = [
-        ROOT / "README.md",
-        ROOT / "README.zh-CN.md",
-        ROOT / "CONTRIBUTING.md",
-        ROOT / "DEPLOY.md",
-        ROOT / "CHARTER.md",
-        ROOT / "AGENTS.md",
-        *sorted((ROOT / "skills").glob("*/SKILL.md")),
+    all_maintained_md = [
+        p for p in sorted(ROOT.rglob("*.md"))
+        if ".git" not in p.parts
+        and "references/ars/" not in p.relative_to(ROOT).as_posix()
+        and "papers" not in p.parts
     ]
-    assert check_cli_invocations(ROOT, core_docs) == []
+    assert check_cli_invocations(ROOT, all_maintained_md) == []
 
     # Negative mutation: bogus script and bogus --flag are caught deterministically
     fake = tmp_path / "repo"
@@ -300,6 +297,10 @@ def test_orphan_reference_and_threshold_parity_detectors(tmp_path):
     ]
     (fake / "README.zh-CN.md").write_text("`audit_figure_taste.py` 过线（≥82）\n", encoding="utf-8")
     assert check_figure_taste_threshold_parity(fake) == []
+
+    # Live repo enforcement: zero orphan skill references and exact figure-taste threshold parity
+    assert find_orphan_skill_references(ROOT) == []
+    assert check_figure_taste_threshold_parity(ROOT) == []
 
 
 def test_zero_cache_or_pyc_residue_in_repo():

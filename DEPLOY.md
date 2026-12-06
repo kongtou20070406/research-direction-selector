@@ -47,7 +47,7 @@ Validate anytime with:
 
 ```bash
 python <path/to/rds>/scripts/experience_brief.py --check <path/to/project>
-python -m pytest -q tests skills/paper-write/tests
+python -B -m pytest -p no:cacheprovider -q tests skills/paper-write/tests
 ```
 
 ---
