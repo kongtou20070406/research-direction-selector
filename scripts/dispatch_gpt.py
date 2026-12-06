@@ -687,9 +687,16 @@ def dispatch(
                 final_round = round_number == max_rounds
                 gate_ledger = ledger_args if final_round and not failed_checks else []
                 command = acceptance + gate_ledger
+                blocked = re.search(
+                    r"^\s*(?:(?:worker[- ]claim|verdict|status)\s*:\s*)(BLOCKED|FAILED|ABORTED)\b|^\s*(BLOCKED)\s*$",
+                    report_text,
+                    re.IGNORECASE | re.MULTILINE,
+                )
                 claim = re.search(r"^\s*(?:(?:worker[- ]claim|verdict|status)\s*:\s*)?(PASS|DONE|SUPPORTED|FIXED|OK)\s*$",
                                   report_text, re.IGNORECASE | re.MULTILINE)
-                if claim:
+                if blocked:
+                    command += ["--worker-claim", (blocked[1] or blocked[2]).upper()]
+                elif claim:
                     command += ["--worker-claim", claim[1]]
                 accepted = subprocess.run(command, timeout=args.timeout, **options)
                 try:
@@ -697,8 +704,11 @@ def dispatch(
                 except ValueError as exc:
                     raise RuntimeError(accepted.stderr.strip() or "acceptance returned no verdict") from exc
                 checks = {**result["checks"], **extra_checks}
-                failure_modes = list(dict.fromkeys([*result["failure_modes"], *(f"{n}_failed" for n in failed_checks)]))
-                overall_verdict = "REJECTED" if failed_checks else result["verdict"]
+                extra_modes = [*(f"{n}_failed" for n in failed_checks)]
+                if blocked:
+                    extra_modes.append("worker_blocked")
+                failure_modes = list(dict.fromkeys([*result["failure_modes"], *extra_modes]))
+                overall_verdict = "REJECTED" if (failed_checks or blocked) else result["verdict"]
                 publish_ok = accepted.returncode == 0 and overall_verdict == "ACCEPTED"
                 failures = ", ".join(failure_modes)
                 unsafe = {"scope_creep", "test_tampering"}.intersection(failure_modes)

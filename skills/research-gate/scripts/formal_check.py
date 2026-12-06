@@ -17,11 +17,13 @@ Layers:
        `extern`, `unsafe`, and user `axiom` declarations (`solve`: advisory; `paper`: hard fail)
      - `lake env lean` / `lean` compiler check (`-DwarningAsError=true` + `#print axioms` whitelist in `paper` mode)
      - Python `ast` symbol and numeric-constant parity against `reference/*.py`
-  4. Hardware Floor, Fusion Blueprint & Static Kernel Lint (`Proofline`, optional 0-GPU Roofline):
+  4. Hardware Floor, Fusion Blueprint, Static Kernel Lint & PTX/Triton Precheck (`Proofline`, optional 0-GPU):
      - Bottleneck classification (`compute` / `memory` / `serial`) and `>= 1.15x` headroom check
      - Multi-kernel fusion blueprint (`plan_fusion_blueprint`: `status != "trace_error"`, acyclic kernel DAG,
-       strict finite metrics via `allow_nan=False`, Mermaid + kernel summary + D2K L1/L2/L3 artifact dump)
+       strict finite metrics via `allow_nan=False`, Mermaid + kernel `fp_error_bound` + D2K + optional `tensorlean_spec`)
      - Static `@triton.jit` kernel lint (`lint_triton_kernel`: advisory warnings or blocking under `--strict`)
+     - TensorLean-style PTX / Triton precheck (`verify_ptx_kernel` / `verify_triton_kernel`: sync/race/deadlock,
+       Z3 `int32`/loop/TMA counterexamples, and inductive FP round-off bounds; blocking under `--strict`)
 """
 
 from __future__ import annotations
@@ -74,6 +76,11 @@ _TRITON_SHIM_PIN: list[Any] = []
 _BLUEPRINT_BOUNDARY_NOTE = (
     "Heuristic fusion plan and lower-bound reference under an idealized Roofline and hardware-capacity model; "
     "do not report in manuscripts or summaries as an unbreakable physical limit."
+)
+_VERIFY_PTX_BOUNDARY_NOTE = (
+    "Static/symbolic PTX & Triton rule precheck and Lean 4 Spec.KernelSpec skeleton (inspired by TensorLean, "
+    "arXiv:2612.05654); not a full automated PTX machine proof—do not report in manuscripts or summaries as a "
+    "complete formal PTX proof or an unbreakable physical limit."
 )
 
 STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
@@ -1051,6 +1058,7 @@ def _summarize_blueprint_kernels(bp: dict[str, Any]) -> list[dict[str, Any]]:
                 "register_spill_risk": kc.get("register_spill_risk"),
                 "T_fused_us": kc.get("T_fused_us"),
                 "infeasible": bool(kc.get("infeasible", False)),
+                "fp_error_bound": kc.get("fp_error_bound", {}),
             }
         )
     return rows
@@ -1068,6 +1076,7 @@ def _write_blueprint_artifacts(bp: dict[str, Any], out_dir: str | Path, stem: st
     mermaid_txt = str(bp.get("mermaid") or "").rstrip() + "\n"
     mermaid_path.write_text(mermaid_txt, encoding="utf-8")
 
+    tensorlean_txt = bp.get("tensorlean_spec") or bp.get("tensorlean")
     kernels_summary = _summarize_blueprint_kernels(bp)
     json_payload = {
         "status": bp.get("status"),
@@ -1089,6 +1098,9 @@ def _write_blueprint_artifacts(bp: dict[str, Any], out_dir: str | Path, stem: st
         "kernels_summary": kernels_summary,
         "kernels": bp.get("kernels", []),
         "cut_edges": bp.get("cut_edges", []),
+        "mermaid": bp.get("mermaid"),
+        "d2k_agent_prompt": bp.get("d2k_agent_prompt"),
+        "tensorlean_spec": tensorlean_txt if isinstance(tensorlean_txt, str) else None,
         "claim_boundary": _BLUEPRINT_BOUNDARY_NOTE,
     }
     json_path.write_text(json.dumps(json_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -1116,11 +1128,16 @@ def _write_blueprint_artifacts(bp: dict[str, Any], out_dir: str | Path, stem: st
     md_lines.extend(["", str(bp.get("d2k_agent_prompt") or "").rstrip(), ""])
     d2k_path.write_text("\n".join(md_lines), encoding="utf-8")
 
-    return {
+    artifacts = {
         "blueprint_json": str(json_path),
         "mermaid": str(mermaid_path),
         "d2k_prompt": str(d2k_path),
     }
+    if isinstance(tensorlean_txt, str) and tensorlean_txt.strip():
+        lean_path = target_dir / f"{safe_stem}.tensorlean.lean"
+        lean_path.write_text(tensorlean_txt.rstrip() + "\n", encoding="utf-8")
+        artifacts["tensorlean_spec"] = str(lean_path)
+    return artifacts
 
 
 def check_proofline_blueprint(
@@ -1131,6 +1148,7 @@ def check_proofline_blueprint(
     dtype: str = "bf16",
     train: bool = False,
     max_regs: int = 128,
+    emit_tensorlean: bool = False,
     out_dir: str | Path | None = None,
     strict: bool = False,
     require_proofline: bool = False,
@@ -1139,9 +1157,10 @@ def check_proofline_blueprint(
     """Run 0-GPU `proofline.plan_fusion_blueprint`, validate DAG/finite contracts, and dump review artifacts."""
     pl = torch_guard.load_proofline()
     if pl is None or not hasattr(pl, "plan_fusion_blueprint"):
-        if require_proofline:
+        if require_proofline or strict:
             return {
                 "ok": False,
+                "status": "missing_dependency",
                 "layer": 4,
                 "check": "proofline_blueprint",
                 "name": name,
@@ -1158,14 +1177,23 @@ def check_proofline_blueprint(
 
     gpu = _resolve_proofline_gpu(pl, device)
     resolved_input = _resolve_proofline_input(pl, input_shape, dtype=dtype)
-    bp = pl.plan_fusion_blueprint(
-        model,
-        resolved_input,
-        gpu=gpu,
-        dtype=dtype,
-        eval_mode=(not train),
-        max_regs_per_thread=int(max_regs),
-    )
+    bp_kwargs: dict[str, Any] = {
+        "gpu": gpu,
+        "dtype": dtype,
+        "eval_mode": (not train),
+        "max_regs_per_thread": int(max_regs),
+    }
+    try:
+        bp_sig = inspect.signature(pl.plan_fusion_blueprint)
+        accepts_tensorlean = (
+            "emit_tensorlean" in bp_sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in bp_sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        accepts_tensorlean = bool(emit_tensorlean)
+    if accepts_tensorlean:
+        bp_kwargs["emit_tensorlean"] = bool(emit_tensorlean)
+    bp = pl.plan_fusion_blueprint(model, resolved_input, **bp_kwargs)
 
     finite_ok, finite_err = _verify_blueprint_finite(bp)
     if not finite_ok:
@@ -1212,11 +1240,17 @@ def check_proofline_blueprint(
         if not any("status='infeasible'" in w for w in bp_warnings):
             bp_warnings.insert(0, inf_Note)
 
+    tensorlean_emitted = bool(bp.get("tensorlean_spec") or bp.get("tensorlean"))
+    if emit_tensorlean and not tensorlean_emitted:
+        bp_warnings.append(
+            f"{name}: --emit-tensorlean requested, but proofline did not emit tensorlean_spec (upgrade to proofline >= 1.8.0)"
+        )
+
     artifacts: dict[str, str] = {}
     if out_dir is not None:
         artifacts = _write_blueprint_artifacts(bp, out_dir, stem=name)
 
-    ok = False if (strict and status == "infeasible") else True
+    ok = not (strict and (status == "infeasible" or (emit_tensorlean and not tensorlean_emitted)))
     res: dict[str, Any] = {
         "ok": ok,
         "status": status,
@@ -1230,6 +1264,7 @@ def check_proofline_blueprint(
         "n_kernels_fused": bp.get("n_kernels_fused"),
         "est_speedup_x": bp.get("est_speedup_x"),
         "hbm_reduction_x": bp.get("HBM_reduction_x"),
+        "tensorlean_emitted": tensorlean_emitted,
         "kernels_summary": _summarize_blueprint_kernels(bp),
         "warnings": bp_warnings,
         "scope": "heuristic_roofline_capacity_model",
@@ -1305,7 +1340,11 @@ class _ASTTritonKernelShim:
         self.configs = [types.SimpleNamespace(kwargs=dict(meta_defaults))] if meta_defaults else []
 
 
-def discover_triton_kernels_ast(target_path: str | Path) -> list[dict[str, Any]]:
+def discover_triton_kernels_ast(
+    target_path: str | Path,
+    *,
+    errors_out: list[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
     """Discover `@triton.jit` functions in a Python file or directory purely via AST (works without `triton` or GPU)."""
     root = Path(target_path)
     py_files: list[Path] = []
@@ -1322,7 +1361,9 @@ def discover_triton_kernels_ast(target_path: str | Path) -> list[dict[str, Any]]
         try:
             source = py_file.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=str(py_file))
-        except (OSError, SyntaxError):
+        except (OSError, SyntaxError) as exc:
+            if errors_out is not None:
+                errors_out.append((py_file.name, f"{type(exc).__name__}: {exc}"))
             continue
         for node in ast.walk(tree):
             if not isinstance(node, ast.FunctionDef):
@@ -1462,6 +1503,387 @@ def check_triton_kernels(
     return out
 
 
+def _discover_ptx_files(target_path: str | Path) -> list[Path]:
+    root = Path(target_path)
+    if root.is_file() and root.suffix.lower() == ".ptx":
+        return [root]
+    if root.is_dir():
+        return sorted(
+            p for p in root.rglob("*.ptx")
+            if not any(part.startswith(".") or part == "__pycache__" for part in p.relative_to(root).parts)
+        )
+    return []
+
+
+def _has_verify_ptx_targets(target_path: str | Path) -> bool:
+    return bool(_discover_ptx_files(target_path) or discover_triton_kernels_ast(target_path))
+
+
+def _strip_ptx_leading_comments(text: str) -> str:
+    s = text.lstrip()
+    while True:
+        if s.startswith("/*"):
+            end_c = s.find("*/", 2)
+            if end_c < 0:
+                break
+            s = s[end_c + 2 :].lstrip()
+        elif s.startswith("//"):
+            nl_c = s.find("\n")
+            if nl_c < 0:
+                return ""
+            s = s[nl_c + 1 :].lstrip()
+        else:
+            break
+    return s
+
+
+def _synthesize_verify_parse_error(target_label: str, code: str, message: str) -> dict[str, Any]:
+    return {
+        "status": "parse_error",
+        "ok": False,
+        "analysis_complete": False,
+        "solver_backend": "not_run",
+        "fp_error_bound": {"status": "unavailable", "reason": message},
+        "findings": [
+            {
+                "code": code,
+                "category": "parse_error",
+                "severity": "high",
+                "kernel": target_label,
+                "line": 1,
+                "message": message,
+                "counterexample": None,
+                "reference": "arXiv:2612.05654",
+            }
+        ],
+        "summary": {"n_high": 1, "n_medium": 0, "n_low": 0, "has_z3_counterexample": False},
+    }
+
+
+def check_verify_ptx(
+    target: Any,
+    *,
+    device: str = "rtx5090_measured",
+    arch: str | None = None,
+    dtype: str = "bf16",
+    grid: int | tuple[int, ...] = (128,),
+    block_sizes: dict[str, int] | None = None,
+    max_dim: int = 131072,
+    spec_tol: dict[str, Any] | None = None,
+    input_bound: float = 6.0,
+    use_z3: bool = True,
+    strict: bool = False,
+    require_proofline: bool = False,
+    name: str = "proofline_verify_ptx",
+) -> dict[str, Any]:
+    """Run zero-GPU `proofline.verify_ptx_kernel` / `verify_triton_kernel` on `.ptx`, `file.py:kernel`, or `engine/`."""
+    pl = torch_guard.load_proofline()
+    if pl is None or not (hasattr(pl, "verify_ptx_kernel") and hasattr(pl, "verify_triton_kernel")):
+        if require_proofline or strict:
+            return {
+                "ok": False,
+                "status": "missing_dependency",
+                "analysis_complete": False,
+                "layer": 4,
+                "check": "proofline_verify_ptx",
+                "name": name,
+                "error": f"{name}: proofline >= 1.8.0 (verify_ptx_kernel / verify_triton_kernel) is not installed",
+            }
+        return {
+            "ok": True,
+            "status": "skipped",
+            "layer": 4,
+            "check": "proofline_verify_ptx",
+            "name": name,
+            "info": "proofline >= 1.8.0 not importable; 0-GPU PTX/Triton precheck skipped",
+        }
+
+    ptx_arch: str | None = None
+    if arch is not None and str(arch).strip():
+        raw_arch = str(arch).strip()
+        presets = getattr(pl, "GPU_PRESETS", None)
+        if isinstance(presets, dict):
+            by_low = {k.lower(): k for k in presets}
+            pkey = by_low.get(raw_arch.lower())
+            if pkey is not None and str(getattr(presets[pkey], "arch", "")).startswith("sm"):
+                ptx_arch = str(presets[pkey].arch)
+        if ptx_arch is None:
+            ptx_arch = raw_arch
+
+    triton_gpu = _resolve_proofline_gpu(pl, arch if (arch is not None and str(arch).strip()) else device)
+
+    # Resolve target into `(label, kind, payload)` items without touching any GPU.
+    work_items: list[tuple[str, str, Any]] = []
+    if not isinstance(target, (str, Path)):
+        work_items.append((getattr(target, "__name__", name), "triton", target))
+    else:
+        raw_str = str(target)
+        trimmed = raw_str.strip()
+        s_ptx = _strip_ptx_leading_comments(raw_str)
+        is_raw_ptx = (
+            not trimmed.lower().endswith(".ptx")
+            and not Path(trimmed).exists()
+            and (
+                "\n" in raw_str
+                or "\r" in raw_str
+                or s_ptx.startswith((".version", ".target", ".entry", ".visible", ".func", ".address_size"))
+            )
+        )
+        if is_raw_ptx:
+            work_items.append((name, "ptx_source", raw_str))
+        elif trimmed.lower().endswith(".ptx"):
+            p_ptx = Path(trimmed)
+            if p_ptx.is_file():
+                work_items.append((p_ptx.name, "ptx_file", p_ptx))
+            else:
+                work_items.append((p_ptx.name or trimmed, "synth_error", (
+                    "PTX-FILE-NOT-FOUND",
+                    f"PTX file not found: {trimmed!r}",
+                )))
+        elif not Path(trimmed).exists() and ":" in trimmed[2:]:
+            mod_part, _, fn_name = trimmed.rpartition(":")
+            mod_part = mod_part.strip()
+            fn_name = fn_name.strip()
+            mod_path = Path(mod_part)
+            if not fn_name:
+                work_items.append((trimmed, "synth_error", (
+                    "VERIFY-TARGET-INVALID",
+                    f"Missing kernel name after ':' in {trimmed!r}",
+                )))
+            elif mod_path.is_file():
+                matched = [k for k in discover_triton_kernels_ast(mod_path) if k["kernel"] == fn_name]
+                if matched:
+                    work_items.append((f"{mod_path.name}:{fn_name}", "triton", matched[0]["shim"]))
+                else:
+                    prev_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+                    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+                    try:
+                        loaded = _load_python_file(mod_path, "formal_verify_ptx")
+                        if hasattr(loaded, fn_name):
+                            work_items.append((f"{mod_path.name}:{fn_name}", "triton", getattr(loaded, fn_name)))
+                        else:
+                            work_items.append((f"{mod_path.name}:{fn_name}", "synth_error", (
+                                "VERIFY-TARGET-NOT-FOUND",
+                                f"Kernel {fn_name!r} not found in {mod_path.name}",
+                            )))
+                    except Exception as exc:
+                        work_items.append((f"{mod_path.name}:{fn_name}", "synth_error", (
+                            "VERIFY-MODULE-LOAD-ERROR",
+                            f"Could not load {mod_path.name}:{fn_name}: {exc}",
+                        )))
+                    finally:
+                        if prev_cuda is None:
+                            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                        else:
+                            os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda
+            elif mod_part.lower().endswith(".py") or "/" in mod_part or "\\" in mod_part:
+                work_items.append((trimmed, "synth_error", (
+                    "VERIFY-FILE-NOT-FOUND",
+                    f"Python kernel module not found: {mod_part!r}",
+                )))
+            else:
+                prev_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+                os.environ["CUDA_VISIBLE_DEVICES"] = ""
+                try:
+                    loaded_mod = importlib.import_module(mod_part)
+                    if hasattr(loaded_mod, fn_name):
+                        work_items.append((f"{mod_part}:{fn_name}", "triton", getattr(loaded_mod, fn_name)))
+                    else:
+                        work_items.append((trimmed, "synth_error", (
+                            "VERIFY-TARGET-NOT-FOUND",
+                            f"Kernel {fn_name!r} not found in module {mod_part!r}",
+                        )))
+                except Exception as exc:
+                    work_items.append((trimmed, "synth_error", (
+                        "VERIFY-MODULE-LOAD-ERROR",
+                        f"Could not import {mod_part!r}: {exc}",
+                    )))
+                finally:
+                    if prev_cuda is None:
+                        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                    else:
+                        os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda
+        elif Path(trimmed).exists():
+            root = Path(trimmed)
+            scan_errors: list[tuple[str, str]] = []
+            for p_ptx in _discover_ptx_files(root):
+                work_items.append((p_ptx.name, "ptx_file", p_ptx))
+            for k_item in discover_triton_kernels_ast(root, errors_out=scan_errors):
+                work_items.append((f"{Path(k_item['file']).name}:{k_item['kernel']}", "triton", k_item["shim"]))
+            for err_file, err_msg in scan_errors:
+                work_items.append((err_file, "synth_error", (
+                    "VERIFY-SYNTAX-ERROR",
+                    f"Failed to parse {err_file}: {err_msg}",
+                )))
+            if not work_items:
+                res_empty: dict[str, Any] = {
+                    "ok": not strict,
+                    "status": "no_kernels",
+                    "analysis_complete": not strict,
+                    "layer": 4,
+                    "check": "proofline_verify_ptx",
+                    "name": name,
+                    "targets_verified": [],
+                    "findings": [],
+                    "fp_error_bounds": [],
+                    "warnings": (
+                        [f"{name}: no .ptx or @triton.jit kernels found in {trimmed!r}"]
+                        if strict else []
+                    ),
+                    "scope": "heuristic_static_symbolic_precheck",
+                    "claim_boundary": _VERIFY_PTX_BOUNDARY_NOTE,
+                }
+                if strict:
+                    res_empty["error"] = f"{name}: no .ptx or @triton.jit kernels found in {trimmed!r} under --strict"
+                return res_empty
+        else:
+            work_items.append((trimmed or name, "synth_error", (
+                "VERIFY-TARGET-NOT-FOUND",
+                f"Target path or module:kernel not found: {trimmed!r}",
+            )))
+
+    status_rank = {"parse_error": 0, "fail": 1, "inconclusive": 2, "warn": 3, "pass": 4}
+    worst_status = "pass"
+    all_complete = True
+    has_high = False
+    all_findings: list[dict[str, Any]] = []
+    fp_bounds: list[dict[str, Any]] = []
+    target_reports: list[dict[str, Any]] = []
+    warn_msgs: list[str] = []
+    strict_err_msgs: list[str] = []
+    first_z3_ce: dict[str, Any] | None = None
+
+    for item_label, kind, payload in work_items:
+        if kind == "synth_error":
+            err_code, err_msg = payload
+            rep = _synthesize_verify_parse_error(item_label, err_code, err_msg)
+        elif kind in ("ptx_file", "ptx_source"):
+            rep = pl.verify_ptx_kernel(
+                payload,
+                arch=ptx_arch,
+                spec_tol=spec_tol,
+                max_dim=int(max_dim),
+                use_z3=bool(use_z3),
+                input_bound=float(input_bound),
+            )
+        else:
+            rep = pl.verify_triton_kernel(
+                payload,
+                grid=grid,
+                block_sizes=block_sizes,
+                dtype=dtype,
+                gpu=triton_gpu,
+                max_dim=int(max_dim),
+                use_z3=bool(use_z3),
+                spec_tol=spec_tol,
+                input_bound=float(input_bound),
+            )
+
+        try:
+            json.dumps(rep, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "status": "non_finite",
+                "analysis_complete": False,
+                "layer": 4,
+                "check": "proofline_verify_ptx",
+                "name": name,
+                "error": f"{name} ({item_label}): non-finite or non-JSON value in verify-ptx report ({exc})",
+            }
+
+        rep_status = str(rep.get("status", "unknown"))
+        if status_rank.get(rep_status, 0) < status_rank.get(worst_status, 4):
+            worst_status = rep_status
+
+        rep_incomplete = (
+            (rep.get("analysis_complete") is False)
+            or rep_status in ("parse_error", "inconclusive")
+            or (isinstance(rep.get("ptx_audit"), dict) and rep["ptx_audit"].get("analysis_complete") is False)
+            or any(isinstance(k, dict) and k.get("analysis_complete") is False for k in (rep.get("kernels") or ()))
+        )
+        rep_complete = not rep_incomplete
+        if not rep_complete:
+            all_complete = False
+
+        if isinstance(rep.get("fp_error_bound"), dict) and rep["fp_error_bound"]:
+            fp_bounds.append({"target": item_label, "kernel": rep.get("kernel", item_label), "fp_error_bound": rep["fp_error_bound"]})
+        for ksum in rep.get("kernels") or ():
+            if isinstance(ksum, dict) and isinstance(ksum.get("fp_error_bound"), dict) and ksum["fp_error_bound"]:
+                fp_bounds.append({
+                    "target": item_label,
+                    "kernel": ksum.get("name", ksum.get("kernel", item_label)),
+                    "fp_error_bound": ksum["fp_error_bound"],
+                })
+
+        rep_findings = list(rep.get("findings") or ())
+        for f in rep_findings:
+            if not isinstance(f, dict):
+                continue
+            all_findings.append(f)
+            sev = str(f.get("severity", "info")).lower()
+            code = str(f.get("code", "VERIFY-PTX"))
+            k_lbl = str(f.get("kernel", item_label))
+            line_no = f.get("line", 1)
+            msg = str(f.get("message", ""))
+            ce = f.get("counterexample")
+            if first_z3_ce is None and isinstance(ce, dict):
+                first_z3_ce = ce
+            ce_suffix = f" (counterexample={ce})" if isinstance(ce, dict) else ""
+            formatted = f"{item_label}:{k_lbl}:{line_no} [{sev.upper()} {code}] {msg}{ce_suffix}"
+            warn_msgs.append(formatted)
+            if sev in ("high", "critical", "error"):
+                has_high = True
+                strict_err_msgs.append(formatted)
+
+        if rep_status in ("fail", "parse_error", "inconclusive") or not rep_complete:
+            status_note = f"{item_label}: verify-ptx status={rep_status!r}, analysis_complete={rep_complete}"
+            if not rep_findings:
+                warn_msgs.append(status_note)
+            if not any(m.startswith(f"{item_label}:") for m in strict_err_msgs):
+                strict_err_msgs.append(status_note)
+
+        target_reports.append(
+            {
+                "target": item_label,
+                "kind": "ptx" if kind in ("ptx_file", "ptx_source") else ("triton" if kind == "triton" else "error"),
+                "status": rep_status,
+                "analysis_complete": rep_complete,
+                "solver_backend": rep.get("solver_backend"),
+                "fp_error_bound": rep.get("fp_error_bound"),
+                "summary": rep.get("summary", {}),
+                "findings": rep_findings,
+            }
+        )
+
+    strict_fail = worst_status in ("fail", "parse_error", "inconclusive") or (not all_complete) or has_high
+    ok = False if (strict and strict_fail) else True
+    out: dict[str, Any] = {
+        "ok": ok,
+        "status": worst_status,
+        "analysis_complete": all_complete,
+        "layer": 4,
+        "check": "proofline_verify_ptx",
+        "name": name,
+        "targets_verified": target_reports,
+        "findings": all_findings,
+        "fp_error_bounds": fp_bounds,
+        "warnings": warn_msgs,
+        "scope": "heuristic_static_symbolic_precheck",
+        "claim_boundary": _VERIFY_PTX_BOUNDARY_NOTE,
+    }
+    if not ok:
+        errs = strict_err_msgs or warn_msgs or [f"{name}: verify-ptx failed under --strict (status={worst_status})"]
+        out["errors"] = list(errs)
+        out["error"] = errs[0]
+        out["counterexample"] = first_z3_ce or {
+            "status": worst_status,
+            "analysis_complete": all_complete,
+            "n_findings": len(all_findings),
+        }
+    return out
+
+
 def _find_sibling_engine_dir(py_path: Path, explicit_engine_dir: str | Path | None = None) -> Path | None:
     if explicit_engine_dir is not None:
         cand = Path(explicit_engine_dir)
@@ -1483,7 +1905,7 @@ def _find_sibling_engine_dir(py_path: Path, explicit_engine_dir: str | Path | No
 def _engine_has_operator_changes(engine_dir: Path) -> bool:
     if not engine_dir.exists():
         return False
-    op_exts = {".py", ".cu", ".cuh", ".cpp", ".cc"}
+    op_exts = {".py", ".ptx", ".cu", ".cuh", ".cpp", ".cc"}
     try:
         proc = subprocess.run(
             ["git", "status", "--porcelain", "--", str(engine_dir)],
@@ -2483,10 +2905,16 @@ def run_py_module_checks(
     blueprint_out_dir: str | Path | None = None,
     blueprint_train: bool = False,
     blueprint_max_regs: int = 128,
+    emit_tensorlean: bool = False,
     engine_dir: str | Path | None = None,
     auto_triton_lint: bool = True,
+    auto_verify_ptx: bool = True,
     triton_grid: int | tuple[int, ...] = (128,),
     triton_blocks: dict[str, int] | None = None,
+    verify_max_dim: int = 131072,
+    verify_spec_tol: dict[str, Any] | None = None,
+    verify_input_bound: float = 6.0,
+    ptx_arch: str | None = None,
     strict: bool = False,
     max_examples: int = 40,
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -2502,12 +2930,12 @@ def run_py_module_checks(
         eff_hr = hr_res.get("headroom_x")
         if eff_hr is None:
             eff_hr = hr_res.get("eager_vs_stage_headroom_x", 0.0)
+        engine_changed = bool(resolved_engine is not None and _engine_has_operator_changes(resolved_engine))
         auto_hit = bool(
             auto_blueprint
             and hr_res.get("ok")
             and hr_res.get("status") != "skipped"
-            and resolved_engine is not None
-            and _engine_has_operator_changes(resolved_engine)
+            and engine_changed
             and float(eff_hr or 0.0) >= float(min_headroom)
         )
         if blueprint or auto_hit:
@@ -2518,6 +2946,7 @@ def run_py_module_checks(
                 dtype=dtype,
                 train=blueprint_train,
                 max_regs=blueprint_max_regs,
+                emit_tensorlean=emit_tensorlean,
                 out_dir=resolved_bp_out,
                 strict=strict,
                 name=f"{label_base}:blueprint",
@@ -2536,6 +2965,22 @@ def run_py_module_checks(
             )
             results.append(tl_res)
             lint_warnings.extend(tl_res.get("warnings") or ())
+        if auto_verify_ptx and engine_changed and resolved_engine is not None and _has_verify_ptx_targets(resolved_engine):
+            vp_res = check_verify_ptx(
+                resolved_engine,
+                device=device,
+                arch=ptx_arch,
+                dtype=dtype,
+                grid=triton_grid,
+                block_sizes=triton_blocks,
+                max_dim=verify_max_dim,
+                spec_tol=verify_spec_tol,
+                input_bound=verify_input_bound,
+                strict=strict,
+                name=f"{resolved_engine.name}:verify_ptx",
+            )
+            results.append(vp_res)
+            lint_warnings.extend(vp_res.get("warnings") or ())
 
     if causal_target:
         if not hasattr(mod, causal_target):
@@ -2655,6 +3100,7 @@ def run_py_module_checks(
             _maybe_attach_blueprint_and_triton(mdl_inst, shp_spec, hr_res, label)
         elif kind in {"blueprint", "proofline_blueprint"}:
             kw.setdefault("out_dir", resolved_bp_out)
+            kw.setdefault("emit_tensorlean", emit_tensorlean)
             kw.setdefault("strict", strict)
             bp_res = check_proofline_blueprint(
                 _instantiate_if_class(spec["model"]),
@@ -2669,6 +3115,11 @@ def run_py_module_checks(
             tl_res = check_triton_kernels(spec["target"], name=label, **kw)
             results.append(tl_res)
             lint_warnings.extend(tl_res.get("warnings") or ())
+        elif kind in {"verify_ptx", "proofline_verify_ptx"}:
+            kw.setdefault("strict", strict)
+            vp_res = check_verify_ptx(spec["target"], name=label, **kw)
+            results.append(vp_res)
+            lint_warnings.extend(vp_res.get("warnings") or ())
         else:
             results.append({"ok": False, "layer": 1, "check": str(kind), "name": label,
                             "error": f"Unknown FORMAL_CHECKS kind: {kind!r}"})
@@ -2897,15 +3348,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="Plan Proofline fusion blueprint in training forward mode (eval_mode=False)")
     parser.add_argument("--blueprint-max-regs", type=int, default=128,
                         help="Per-thread register ceiling for fusion blueprint partitioning (default 128)")
-    parser.add_argument("--engine-dir", help="Explicit engine/ operator directory for auto-blueprint & Triton lint")
+    parser.add_argument("--emit-tensorlean", action="store_true",
+                        help="Emit Lean 4 TensorLean Spec.KernelSpec skeleton (<stem>.tensorlean.lean) during --blueprint")
+    parser.add_argument("--engine-dir", help="Explicit engine/ operator directory for auto-blueprint, Triton lint & verify-ptx")
     parser.add_argument("--triton-lint", action="append", default=[],
                         help="Python file or engine/ directory for 0-GPU @triton.jit static kernel lint")
     parser.add_argument("--no-auto-triton-lint", action="store_true",
                         help="Disable automatic @triton.jit lint when sibling engine/ kernels exist")
-    parser.add_argument("--triton-grid", default="128", help="Launch grid dims for --triton-lint, e.g. 256 or 16,16")
-    parser.add_argument("--triton-block", default="", help="Comma-separated BLOCK_*=N overrides for --triton-lint")
+    parser.add_argument("--triton-grid", default="128", help="Launch grid dims for --triton-lint/--verify-ptx, e.g. 256 or 16,16")
+    parser.add_argument("--triton-block", default="", help="Comma-separated BLOCK_*=N overrides for --triton-lint/--verify-ptx")
+    parser.add_argument("--verify-ptx", action="append", default=[],
+                        help="PTX (.ptx), Triton (file.py:kernel), or engine/ target for 0-GPU correctness & FP bound precheck")
+    parser.add_argument("--no-auto-verify-ptx", action="store_true",
+                        help="Disable automatic 0-GPU verify-ptx when sibling engine/ operators change")
+    parser.add_argument("--ptx-arch", default=None,
+                        help="Optional SM architecture override (e.g. sm_90a, sm_100a, sm_120) for --verify-ptx")
+    parser.add_argument("--max-dim", type=int, default=131072,
+                        help="Symbolic dimension bound for Z3 index/loop checks in --verify-ptx (default 131072)")
+    parser.add_argument("--rtol", type=float, default=None, help="Optional relative tolerance for --verify-ptx FP bounds")
+    parser.add_argument("--atol", type=float, default=None, help="Optional absolute tolerance for --verify-ptx FP bounds")
+    parser.add_argument("--tol-mode", choices=("allclose", "scaled", "equal"), default=None,
+                        help="Optional tolerance comparison mode for --verify-ptx")
+    parser.add_argument("--input-bound", type=float, default=6.0,
+                        help="Bounded input magnitude [-B, B] for --verify-ptx inductive FP bounds (default 6.0)")
     parser.add_argument("--strict", action="store_true",
-                        help="Promote blueprint infeasible warnings and Triton static lint warnings to blocking errors")
+                        help="Fail on blueprint infeasible, Triton lint warnings, or verify-ptx fail/parse_error/inconclusive/incomplete")
     parser.add_argument("--max-examples", type=int, default=40, help="Hypothesis max_examples per property (default 40)")
     parser.add_argument("--z3-check", action="append", default=[], help="Python file defining Layer 2 Z3/SymPy checks")
     parser.add_argument("--z3-contraction", action="append", default=[],
@@ -2922,12 +3389,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     has_any = any((
-        args.py_module, args.fp_lint, args.triton_lint, args.z3_check, args.z3_contraction, args.z3_lipschitz, args.lean,
+        args.py_module, args.fp_lint, args.triton_lint, args.verify_ptx, args.z3_check,
+        args.z3_contraction, args.z3_lipschitz, args.lean,
         args.code_ref and (args.code_symbol or args.code_constant),
     ))
     if not has_any:
         parser.error(
-            "Specify at least one formal check (--py-module, --fp-lint, --triton-lint, "
+            "Specify at least one formal check (--py-module, --fp-lint, --triton-lint, --verify-ptx, "
             "--z3-check, --z3-contraction, --z3-lipschitz, --lean, or --code-ref)"
         )
 
@@ -2943,6 +3411,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     triton_blocks_d: dict[str, int] | None = (
         {k: int(v) for k, v in _parse_kv_spec(args.triton_block).items()} if args.triton_block.strip() else None
     )
+    verify_spec_tol: dict[str, Any] | None = None
+    if args.rtol is not None or args.atol is not None or args.tol_mode is not None:
+        verify_spec_tol = {}
+        if args.tol_mode is not None:
+            verify_spec_tol["mode"] = args.tol_mode
+        if args.rtol is not None:
+            verify_spec_tol["rtol"] = float(args.rtol)
+        if args.atol is not None:
+            verify_spec_tol["atol"] = float(args.atol)
     code_syms = [s.strip() for group in args.code_symbol for s in group.split(",") if s.strip()]
     code_consts: dict[str, float] = {}
     for group in args.code_constant:
@@ -2979,10 +3456,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 blueprint_out_dir=args.blueprint_out,
                 blueprint_train=args.blueprint_train,
                 blueprint_max_regs=args.blueprint_max_regs,
+                emit_tensorlean=args.emit_tensorlean,
                 engine_dir=args.engine_dir,
                 auto_triton_lint=not args.no_auto_triton_lint,
+                auto_verify_ptx=not args.no_auto_verify_ptx,
                 triton_grid=triton_grid_t,
                 triton_blocks=triton_blocks_d,
+                verify_max_dim=args.max_dim,
+                verify_spec_tol=verify_spec_tol,
+                verify_input_bound=args.input_bound,
+                ptx_arch=args.ptx_arch,
                 strict=args.strict,
                 max_examples=args.max_examples,
             )
@@ -3003,6 +3486,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         checks.append(tl_res)
         warnings.extend(tl_res.get("warnings") or ())
+
+    for vp_target in args.verify_ptx:
+        vp_label = Path(vp_target).name if Path(vp_target).exists() else str(vp_target).split("/")[-1].split("\\")[-1]
+        vp_res = check_verify_ptx(
+            vp_target,
+            device=args.device,
+            arch=args.ptx_arch,
+            dtype=args.dtype,
+            grid=triton_grid_t,
+            block_sizes=triton_blocks_d,
+            max_dim=args.max_dim,
+            spec_tol=verify_spec_tol,
+            input_bound=args.input_bound,
+            strict=args.strict,
+            name=f"verify_ptx({vp_label})",
+        )
+        checks.append(vp_res)
+        warnings.extend(vp_res.get("warnings") or ())
 
     for z3_file in args.z3_check:
         try:

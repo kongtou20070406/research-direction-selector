@@ -666,6 +666,7 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
     bilingual = (
         ((latex_dir / "sections_en").is_dir() and (latex_dir / "sections_zh").is_dir())
         or ((draft_root / "sections_en").is_dir() and (draft_root / "sections_zh").is_dir())
+        or ((draft_root / "latex" / "sections_en").is_dir() and (draft_root / "latex" / "sections_zh").is_dir())
     )
     win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     if clarity_py.is_file():
@@ -678,7 +679,13 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
             proc = subprocess.run(c_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, **win_kw)
             step_results.append(("sentence_clarity", proc.returncode, (proc.stdout + proc.stderr).strip()))
 
-    if bilingual and formal_py.is_file():
+    has_sections = (
+        bilingual
+        or (latex_dir / "sections_en").is_dir()
+        or (draft_root / "sections_en").is_dir()
+        or (draft_root / "latex" / "sections_en").is_dir()
+    )
+    if has_sections and formal_py.is_file():
         f_cmd = [*py_cmd, str(formal_py), "--draft-dir", str(draft_root)]
         bindings_path: Path | None = None
         cfg_bindings = primary_cfg.get("ledger_bindings")
@@ -824,7 +831,7 @@ def main() -> int:
 
     if a.verify_bib:
         check_bibliography(paper, cfg, srcs, rep)
-    if compiled_ok and not a.no_deliver:
+    if compiled_ok and not rep.errors and not a.no_deliver:
         _deliver_pdf(paper, cfg, rep)
     if a.semantic:
         rep.infos.append("semantic  retired: use an independent read-only reviewer for semantic manuscript checks")

@@ -1,48 +1,26 @@
-# Revision, De-Scarring, and Precision Calibration (1 -> N)
+# Revision, De-Scarring, and Symmetric Claim Calibration (`Claim == Evidence`)
 
-Initial drafting (`0 -> 1`) builds structure from `FACT_LEDGER` and an exemplar while preventing overclaims. Multi-round revision (`1 -> N`) faces two opposite failure modes at once:
-1. **Defensive patch accumulation ("audit scars"):** earlier audit or objection rounds staple internal bookkeeping terms, undefined-symbol brackets, inline single-sample outliers, and repeated protocol tags directly onto main-text sentences.
-2. **Solo over-pruning ("cutting load-bearing walls"):** a single-model smoothing pass strips required resolution anchors, hides slowdowns next to speedups, or rounds gaps into table contradictions.
+Multi-round revision (`1 -> N`) must avoid **three** failure modes simultaneously:
+1. **Overclaiming (`Claim > Evidence`)**: contradicting table cells, splicing incompatible rows, or omitting math premises.
+2. **Underselling / Over-Shrinking (`Claim < Evidence` — One-Vote Veto)**: letting hostile AI rounds downgrade a proved mechanism to an `"implementation lemma/trick"`, call multi-seed wins `"exploratory / in tested checkpoints"`, or bury headline multi-metric wins behind minor toggle caveats.
+3. **Audit-scar accumulation**: stapling bookkeeping words, repeated protocol tags, or inline single-sample outliers onto high-salience sentences.
 
-Never discard a polished draft to rewrite from scratch, and never run a solo de-defending pass without cross-checking against raw tables and operator complexity.
+## 1. Three-Bucket Scar Audit & Single Canonical Homes
 
-## 1. Three-Bucket Triage Before Editing
-
-Classify every qualifier, parenthetical, or caveat into one of three buckets before changing `.tex`:
-
-| Bucket | Typical Symptoms | Required Action |
+| Bucket | Symptoms | Required Action |
 | :--- | :--- | :--- |
-| **1. Internal audit scars (Delete / neutralize)** | `locally archived endpoints`, `archived runs`, `audit verdict`; Page-1 caption disclaimers citing `Eq. (1)` or initial states before Method defines them; inline `worst -0.16 dB` stuffed into a main-text highlight sentence when per-clip/per-scene extremes already sit in an Appendix table; apologetic verbs (`trailing BaselineB at ...`). | Replace bookkeeping words with neutral reporting prose (`"Dashes indicate no corresponding result is reported"`); explain Figure 1 geometrically in plain words and leave state-injection algebra to Method; keep mean + 95% CI + win count + Appendix table pointer in main prose; state trade-offs plainly (`"about 0.07 dB below BaselineB, with 49.0% fewer MACs at 256^2"`). |
-| **2. Repeated contract tags (Consolidate once)** | `(FP32 forward evaluation)` in Introduction bullets; `pure IEEE FP32` across 5+ captions; `complete-model` in every paragraph; `<N> non-mixer parameter keys` repeated across main tables, prose, and Appendix. | Declare global evaluation conventions once in Experimental Setup (`§3.1` / `§5.1`: precision, whole-model accounting, fixed backbone architecture), keep exact key-count verification once in the Appendix if needed, and drop redundant copies elsewhere. |
-| **3. Load-bearing scope anchors (Keep intact)** | Quantitative inference slowdown next to a quantitative training speedup; `at 256^2` on an $O(m^2)$ operator or across mixed-resolution benchmarks (`256^2` vs. `720p`); exact unrounded table deltas (`0.074 dB`); clip vs. independent-video granularity; local vs. global contraction scope. | **Never delete.** Keep same-paragraph speedup/slowdown ratio symmetry (`5.6x faster training` paired with `5.5-7.7x slower unfused inference; Table 9`); keep `at 256^2` on headline compute claims and standalone captions when complexity scales superlinearly; verify wording against unrounded cells (`0.074` -> `about 0.07 below`, never `within 0.07`). |
+| **1. Internal audit scars (Delete)** | `locally archived`, `audit verdict`, Page-1 caption `Eq. (1)` disclaimers before Method, apologetic verbs (`trailing BaselineB`), piled `zero X / zero Y / zero Z` lists. | Replace with plain positive prose; explain Fig. 1 geometrically; state trade-offs neutrally (`"0.07 dB below BaselineB with 49.0% fewer MACs at 256^2"`). |
+| **2. Repeated tags (State once)** | `pure IEEE FP32`, `complete-model`, `(G4 vs L4)`, or key counts repeated across Abstract, Intro, and 5+ captions. | State protocol conventions **once** in Setup (`§3.1`/`§5.1`), full outlier columns in Appendix tables, and regime boundaries **once** in Limitations (`§7`). |
+| **3. Load-bearing anchors (Keep)** | Same-paragraph training speedup + inference slowdown symmetry, `at 256^2` on superlinear $O(m^2)$ ops, exact unrounded deltas, local vs. global contraction scope. | **Never delete.** Verify wording against unrounded cells (`0.074` -> `about 0.07 below`, never `within 0.07`). |
 
-## 2. Source Prevention Rule (During Everyday Edits)
+## 2. Two-Round Anti-Oscillation Revision Workflow
 
-When fixing an audit finding or reviewer objection on an existing draft, **edit the verb or move the detail to its canonical home**:
-- Protocol and accounting conventions -> Experimental Setup (`§3.1` / `§5.1`) once.
-- Full baseline columns and per-scene / per-clip worst cases -> Appendix tables (cited from main text).
-- Regime and scaling boundaries -> Limitations (`§7`).
-- Do **not** append parenthetical hedges onto the Abstract, Introduction contribution bullets, Figure 1 caption, or section-closing takeaways.
-
-## 3. Three-Step Cross-Audited Polish Loop (Before Freeze / Submission)
-
-Run this loop before `--no-sorry` submission builds, before `freeze_review.py` on a multi-round manuscript, or whenever `paper_gate.py` reports `audit-scar` warnings:
-
-1. **Step 1 — Read-only candidate list (Lead):** Read all `sections_en/*.tex` and Appendix tables. List proposed edits grouped by Buckets 1–2, and explicitly list the Bucket 3 restraints kept untouched (e.g., no `outperform`/`ranks first` inflation, explicit Limitations section, full Appendix outlier tables). Do not edit `.tex` yet.
-2. **Step 2 — Parallel dual read-only cross-audit (Brake + Cold Scan):**
-   - **Table & math brake (`scripts/dispatch_gpt.py -m independent-reviewer -s read-only`):** Pass the candidate list, `.tex` sections, and raw tables. Ask it to rate every candidate `AGREE_CLEAN | PARTIAL | DISAGREE_KEEP`—checking specifically for selective cost omission, unrounded table arithmetic contradictions, stripped resolution anchors on superlinear operators, and historical over-assertions (`not reported` vs. `not evaluated`)—plus scan the full draft for under-defended unit or scope slips (e.g., `clips` vs. `independent videos`, measured band vs. blanket isotropy, local vs. global contraction).
-   - **Cold-reader scan (`research` subagent, read-only):** Read the full draft cold as an external reviewer to flag any remaining repetition scars, defensive phrasing, or awkward transitions missed by the Lead.
-3. **Step 3 — Reconcile, sync EN + ZH, and compile:** Align edits and auditor brake points, apply across `latex/sections_{en,zh}/*.tex` in one pass, then run `paper_gate.py PAPER_ROOT --milestone --fix` (`--milestone --no-sorry` for freeze).
-
-## 4. Anti-Oscillation Protocol (Story Spine, Max 2 Rounds, Score Ratchet)
-
-Multi-round hostile review loops easily degrade a solid `7/10` draft into a self-sabotaging `6/10` draft when each objection is patched inline into high-salience slots. Prevent regression with four hard habits:
-
-1. **Lock a 3-sentence Story Spine in `NOTEBOOK.md` before `V1 -> final`**: (a) 1-sentence core contribution, (b) 3 headline verified numbers, and (c) 1-sentence honest trade-off boundary. No revision pass may break this spine without researcher sign-off.
-2. **Enforce unique landing zones (four buckets, no cross-slot stuffing)**:
-   - *Hard flaw / unfair baseline*: run the missing experiment or delete the overclaiming verb (never staple a defensive bracket).
-   - *Real trade-off / complementary regime*: present as a unified comparison table/paragraph in `Experiments`; keep Abstract ending and Conclusion opening anchored on the core contribution, never on rival wins or `"CI crosses zero"`.
-   - *Theorem scope / non-end-to-end bound*: state **once** in `Setup` or `Limitations`, never repeat across Abstract, Intro, and Captions.
-   - *Non-feature lists (`zero EMA / zero halting head / zero step clock`)*: delete or compress into one positive Method sentence stating what the model *uses*.
-3. **Cap full revision cycles at 2 rounds (`V1 evidence/cuts -> V2 de-scar -> Freeze`)**: avoid open-ended `V5..V8` micro-patching.
-4. **Score ratchet**: `review_panel.py` (`fair,hostile`) auto-discovers the latest prior `panel_summary.json` (`--prior-panel` overrides) and exits `2` if `fair` drops. Revert inline hostile patches that hurt clarity or bury the contribution, relocate the caveat to `Experiments`/`Limitations`, and freeze via `paper_gate.py PAPER_ROOT --milestone --no-sorry`.
+1. **Lock Story Spine & Claim Envelope**: Before revising, lock 3 sentences in `NOTEBOOK.md` (core mechanism, 3 strongest verified numbers from `verify_manuscript_formal.py --results-to-tex --envelope-out`, and 1 honest boundary).
+2. **Run Single-Pass 6-Point De-Packaged Review (1 LLM Call Default; Max 2 Rounds: `V1 -> V2 -> Freeze`)**:
+   - Run `review_panel.py <paper.pdf|paper_dir> --out-dir <out> --venue <VENUE>` (defaults to `--personas calibrated`: plain essence -> strip packaging -> 1–6 vote -> `<=3` macro ceiling blockers + `Top 1 Focus Edit`; pass `--personas fair,hostile` only when explicit adversarial stress-testing is needed).
+   - **Never touch raw `review_*.json` lists**—implement ONLY `Top 1 Focus Edit` (subtraction) + `Approved Surgical Action List` (`<= 5` items):
+     - **`RESTORE_STRENGTH`** (`UNDERSOLD_RESTORE_STRENGTH` blocks freeze): lift Title/Abstract/Intro claims up to the full verified table/theorem ceiling (`Claim == Evidence`).
+     - **`REAL_DEFECT`**: surgical number/premise/verb fix or `<=30 min` zero-retraining inference probe.
+     - **`CLARITY_SHIELD`**: tighten **1** sentence in `Method`/`Setup`/`Experiments` with **`net_word_delta <= 0`** (forbidden in Abstract closing, Conclusion opening, Intro bullets, or Fig. 1 caption).
+   - Refuse all `HUMAN_TOXIC_NITPICK` / `VETO_UNDERSHRINK` items. Stop immediately when `gate=CONVERGED_STOP_REVISING` (or trim repeated disclaimers only on `gate=DESCAR_ONLY`).
+3. **Sync EN + ZH, Gate & 90-Second Human Pitch Check**: Apply edits across `sections_{en,zh}` in one pass, run `paper_gate.py PAPER_ROOT --milestone --fix` (`--no-sorry` + `freeze_review.py` at freeze), and inspect compiled PDF Pages 1–2 cold for 90 seconds—confirming an AC can state the paper's strongest verified win in one crisp sentence.

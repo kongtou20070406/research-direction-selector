@@ -82,8 +82,9 @@ Every section shown below needs at least one item whose scope names it.
 """ + FINDING_SCHEMA
 
 EDIT_TASK = """You are an independent, read-only editorial reviewer of a machine-learning paper before submission.
-Check framing, flow, claim restraint, audit-scar buildup, and whether the English and Chinese versions say the same thing.
-Flag over-defensive patching (internal bookkeeping phrases such as 'locally archived', protocol tags repeated across captions instead of stated once in Setup, forward-referenced equation disclaimers in early captions, or apologetic phrasing) alongside asymmetric cost disclosure (reporting exact training speedups while hiding exact inference slowdowns in the same paragraph, or stripping required resolution anchors on superlinear operators).
+Check framing, flow, symmetric claim-to-evidence alignment (`Claim == Evidence`), audit-scar buildup, and whether the English and Chinese versions say the same thing.
+1. Flag over-defensive patching (internal bookkeeping phrases such as 'locally archived', protocol tags repeated across captions instead of stated once in Setup, forward-referenced equation disclaimers in early captions, or apologetic phrasing) alongside asymmetric cost disclosure (reporting exact training speedups while hiding exact inference slowdowns in the same paragraph, or stripping required resolution anchors on superlinear operators).
+2. One-vote veto against underselling (`Evidence > Claim`): compare the strongest verified results in the tables and propositions against the Title, Abstract, Introduction contributions, and Conclusion opening. If prior revision rounds shrunk the stated contribution below what the tables/theorems establish (e.g. burying a multi-metric real-data win behind minor toggle caveats, downgrading a proved mathematical bound to an 'implementation lemma/note', or weakening multi-seed claims with 'exploratory' / 'in tested checkpoints'), report `"type": "confirmed_flaw"`, `"category": "undersold_claim"`, `"severity": "major"`, and `"verdict": "REVISE"` so the authors lift the claim up to its full verified ceiling.
 Do not check mathematics. Do not edit files.
 Do NOT assign numeric scores (e.g. 4/10), use accept/reject slogans, or rewrite manuscript prose;
 report structured facts only. Keep exact evidence and resolution conditions in separate fields.

@@ -680,4 +680,23 @@ def test_paper_figure_craft_narrative_and_show_workflow_contract():
         assert card.get("ink") == "#000000" and card.get("role")
 
 
+def test_research_gate_proofline_v18_six_step_contract_and_claim_boundaries():
+    rg_dir = ROOT / "skills" / "research-gate"
+    skill_md = rg_dir / "SKILL.md"
+    playbook_md = rg_dir / "references" / "multi-agent-parallel-playbook.md"
+    pyramid_md = rg_dir / "references" / "formal-verification-pyramid.md"
+
+    skill_lines = skill_md.read_text(encoding="utf-8").splitlines()
+    assert len(skill_lines) <= 80, f"research-gate/SKILL.md exceeded 80-line cap: {len(skill_lines)}"
+
+    for doc_path in (skill_md, playbook_md, pyramid_md):
+        txt = doc_path.read_text(encoding="utf-8")
+        assert "--emit-tensorlean" in txt, doc_path.name
+        assert "verify-ptx" in txt, doc_path.name
+        assert "arXiv:2612.05654" in txt, doc_path.name
+        assert "物理极限/不可突破" in txt, doc_path.name
+        assert "已完成完整 PTX 形式化证明" in txt, doc_path.name
+
+
+
 

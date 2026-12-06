@@ -804,9 +804,6 @@ def audit_figure(
         align_score -= 1.2
     if geom_issues:
         align_score -= min(4.5, len(geom_issues) * 1.5)
-    if src_p and src_p.suffix.lower() == ".py" and "errorbar" in src_p.read_text(encoding="utf-8", errors="ignore"):
-        if figure_kind == "plot":
-            align_score -= 1.0
     align_score = max(0.0, round(align_score, 2))
 
     # 9. Focal Anchor & Data-Ink Integrity (8 pts)

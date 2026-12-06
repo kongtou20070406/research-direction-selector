@@ -190,3 +190,12 @@ def test_scale_aware_oof_leak_and_running_best_stall():
     assert osc_low["ok"] is False
     # Genuine improvement over running best passes
     assert probe.check_tuning_stall([0.80, 0.79, 0.82], min_delta=0.005, window=2)["ok"] is True
+    # NaN in stall history fails closed
+    assert probe.check_tuning_stall([0.80, float("nan"), 0.80], min_delta=0.005, window=2)["ok"] is False
+
+    # Symmetric shortcut (BOTH train and eval leak a_t = s_t with R^2 -> 1.0, gap == 0) MUST fail closed!
+    rng = np.random.default_rng(99)
+    s_both = rng.normal(size=(64, 9, 2))
+    a_both = s_both[:, :-1, :].copy()
+    sym_rep = probe.probe_arrays(s_both, a_both, s_both.copy(), a_both.copy())
+    assert sym_rep["ok"] is False and sym_rep["worst_abs_policy_r2"] > 0.95

@@ -565,10 +565,26 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     findings: list[dict] = []
-    if log_path and log_path.is_file():
+    if args.log is not None and not args.log.is_file():
+        findings.append({
+            "severity": "error",
+            "kind": "MISSING_LOG",
+            "file": str(args.log),
+            "line": "",
+            "message": f"explicit --log file not found: {args.log}",
+        })
+    elif log_path and log_path.is_file():
         findings.extend(parse_tex_log(log_path.read_text(encoding="utf-8", errors="replace"), overfull_pt=args.overfull_pt))
     findings.extend(scan_tex_sources(tex_files, venue=args.venue))
-    if pdf_path and pdf_path.is_file():
+    if args.pdf is not None and not args.pdf.is_file():
+        findings.append({
+            "severity": "error",
+            "kind": "MISSING_PDF",
+            "file": str(args.pdf),
+            "line": "",
+            "message": f"explicit --pdf file not found: {args.pdf}",
+        })
+    elif pdf_path and pdf_path.is_file():
         render_dir = (args.out_dir or (root / ".gate_cache" / "typeset_preview")) if args.render_annotated else None
         findings.extend(audit_pdf(pdf_path, venue=args.venue, page_limit=args.page_limit, render_dir=render_dir))
     if args.verify_prose is not None:

@@ -70,6 +70,84 @@ POLL_DETACH_CODE = 75
 RECOVERY_DETACH_CODE = 76
 UNACKED_DETACH_CODES = (*sorted(SIGNAL_DETACH_CODES), POLL_DETACH_CODE, RECOVERY_DETACH_CODE)
 CANCEL_REQUESTED = "cancellation requested"
+ORPHAN_GRACE_SEC = 300.0
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_RICH_BOX_RE = re.compile(r"[\u2500-\u257f]+")
+
+
+def _strip_ansi(text: str | None) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def _clean_cli_text(text: str | None) -> str:
+    return " ".join(_RICH_BOX_RE.sub(" ", _strip_ansi(text)).split())
+
+
+def _timestamp_age_sec(raw_ts: str | None, *, now_ts: float | None = None) -> float | None:
+    s = str(raw_ts or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        ts_epoch = dt.timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+    ref = time.time() if now_ts is None else float(now_ts)
+    return max(0.0, ref - ts_epoch)
+
+
+def _job_age_sec(job, *, now_ts: float | None = None) -> float:
+    keys = set(job.keys())
+    raw = (job["started_at"] if "started_at" in keys and job["started_at"] else None) or (
+        job["created_at"] if "created_at" in keys else None
+    )
+    age = _timestamp_age_sec(raw, now_ts=now_ts)
+    return 0.0 if age is None else age
+
+
+def _extract_pool_sessions(entries) -> set[str]:
+    names: set[str] = set()
+    if isinstance(entries, list):
+        for item in entries:
+            if isinstance(item, str) and item.strip():
+                names.add(item.strip())
+            elif isinstance(item, dict):
+                val = str(item.get("name") or item.get("session") or "").strip()
+                if val:
+                    names.add(val)
+    elif isinstance(entries, dict):
+        for k, v in entries.items():
+            if isinstance(v, list):
+                names.update(_extract_pool_sessions(v))
+            elif isinstance(v, dict):
+                val = str(v.get("name") or v.get("session") or k or "").strip()
+                if val:
+                    names.add(val)
+    return names
+
+
+def _pool_inspection_complete(pool: dict | None, account: str | None = None) -> bool:
+    if not isinstance(pool, dict):
+        return False
+    si = pool.get("server_inspection")
+    if not isinstance(si, dict) or si.get("complete") is not True:
+        return False
+    errs = si.get("errors")
+    if isinstance(errs, dict) and account and account in errs:
+        return False
+    inspected_accounts = si.get("accounts")
+    if isinstance(inspected_accounts, list) and inspected_accounts and account:
+        if account not in inspected_accounts:
+            return False
+    return True
+
+
+def _session_absent_from_complete_pool(pool: dict | None, session: str | None, account: str | None = None) -> bool:
+    sess = str(session or "").strip()
+    if not sess or not _pool_inspection_complete(pool, account):
+        return False
+    live_sessions = _extract_pool_sessions(pool.get("sessions")) | _extract_pool_sessions(pool.get("server"))
+    return sess not in live_sessions
 
 
 class _PyBoolOps:
@@ -315,10 +393,10 @@ def _remote_python(session, source):
                          f'{POOL} exec {shlex.quote(session)} --timeout 30 -f "$script"')
 
 def _session_missing(result):
-    message = f"{result.stderr or ''}\n{result.stdout or ''}"
+    flat = _clean_cli_text(f"{result.stderr or ''}\n{result.stdout or ''}")
     return bool(result.returncode and re.search(
-        r"(?:session|runtime|assignment)[^\n]*(?:not found|does not exist|no longer exists|vanished|unknown|expired)"
-        r"|(?:unknown|no such|no active) (?:colab )?(?:session|runtime|assignment)", message, re.I))
+        r"(?:session|runtime|assignment)\b.{0,160}?\b(?:not found|not in (?:the )?pool|does not exist|no longer exists|vanished|unknown|expired|unallocated)\b"
+        r"|(?:unknown|no such|no active|missing) (?:colab )?(?:session|runtime|assignment)", flat, re.I))
 
 def _keepalive_session(session):
     """Return False for a missing session and None for a retryable failure."""
@@ -378,7 +456,7 @@ def probe_remote_gpu(session):
         print(f"Colab GPU probe {session} failed: {exc}", file=sys.stderr)
         return None
     if result.returncode == 0:
-        for line in result.stdout.splitlines():
+        for line in _strip_ansi(result.stdout).splitlines():
             if match := re.fullmatch(r"\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?)\s*", line):
                 return dict(zip(("gpu_util", "mem_util", "free_mib"), map(float, match.groups())))
     print(f"Colab GPU probe {session} returned no metrics (exit {result.returncode}): {result.stderr}", file=sys.stderr)
@@ -396,9 +474,10 @@ def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
             refresh = 'timeout 12 "$COLAB_ACCOUNT_CLI" list --usage >/dev/null 2>&1 || true; '
     try:
         result = _pool_command(refresh + f"{POOL} list --cached --json")
-        if result.returncode not in {0, 1} or not result.stdout.lstrip().startswith("{"):
-            raise RuntimeError(f"pool list exited {result.returncode}: {result.stderr.strip()}")
-        data = json.loads(result.stdout)
+        stdout_clean = _strip_ansi(result.stdout).lstrip()
+        if result.returncode not in {0, 1} or not stdout_clean.startswith("{"):
+            raise RuntimeError(f"pool list exited {result.returncode}: {_clean_cli_text(result.stderr)}")
+        data = json.loads(stdout_clean)
         if not isinstance(data, dict) or not isinstance(data.get("accounts") or [], list):
             raise ValueError("invalid Colab pool JSON")
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -406,7 +485,7 @@ def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
             raise RuntimeError(f"cannot read Colab pool state: {exc}") from exc
         print(f"Using cached Colab pool state: {exc}", file=sys.stderr)
         return json.loads(cache.read_text(encoding="utf-8"))
-    _write_atomic(cache, result.stdout)
+    _write_atomic(cache, stdout_clean)
     return data
 
 
@@ -481,7 +560,7 @@ _LOG_NOISE_RE = re.compile(
 _INFRA_NOTE_RE = re.compile(
     r"^(?:exceeded max_wait_sec|dependency\s+\S+|lease forcibly released|cancelled\b"
     r"|allocation failed|worker timed out|cannot start runner|cannot launch\b"
-    r"|runner exited unexpectedly|detached\b|reattach(?:ing|ed)\b|local watcher lost)",
+    r"|runner exited unexpectedly|remote session vanished|detached\b|reattach(?:ing|ed)\b|local watcher lost)",
     re.I,
 )
 _DETACH_NOTE_TOKENS = (
@@ -505,7 +584,7 @@ def _extract_error_from_log(log_path: Path, rc: int, *, prefix: str = "runner") 
     cleaned = []
     runner_msgs = []
     for line in raw.splitlines():
-        s = line.strip()
+        s = _strip_ansi(line).strip()
         if not s:
             continue
         if s.startswith("[worker]"):
@@ -791,27 +870,45 @@ def probe_session_alive(session, remote_dir=""):
         res = _remote_python(session, check_py)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if res.returncode == 0 and ("ALIVE" in res.stdout or "READY" in res.stdout):
+    out_clean = _strip_ansi(res.stdout)
+    if res.returncode == 0 and ("ALIVE" in out_clean or "READY" in out_clean):
         return True
     if _session_missing(res):
         return False
     return None
 
 
-def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True):
-    for job in db.execute("""SELECT * FROM jobs WHERE status='running'
-                             AND (runner_pid IS NOT NULL OR reattach_pending=1
-                                  OR last_note LIKE '%awaiting reattach%'
-                                  OR last_note LIKE '%awaiting remote probe%'
-                                  OR last_note LIKE '%awaiting artifact recovery%')""").fetchall():
+def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True, pool=None, now_ts=None):
+    for job in db.execute("SELECT * FROM jobs WHERE status='running'").fetchall():
         old_pid = job["runner_pid"]
+        raw_note = str(job["last_note"] or "")
+        age_sec = _job_age_sec(job, now_ts=now_ts)
+        has_track_flag = bool(
+            old_pid is not None
+            or job["reattach_pending"]
+            or raw_note == CANCEL_REQUESTED
+            or raw_note.startswith("cancel_failed:")
+            or any(tok in raw_note for tok in _DETACH_NOTE_TOKENS)
+        )
+        if not has_track_flag and age_sec < ORPHAN_GRACE_SEC:
+            continue
         pid_alive = _pid_alive(old_pid)
         is_local = job["allocated_gpu"] == "LOCAL"
         has_session = bool(job["session"])
-        cancel_req = job["last_note"] == CANCEL_REQUESTED
+        was_cancel_attempt = raw_note.startswith("cancel_failed:") or (
+            raw_note == "cancelling remote process..." and age_sec >= ORPHAN_GRACE_SEC
+        )
+        cancel_req = raw_note == CANCEL_REQUESTED
+        pool_vanished = (
+            not pid_alive
+            and not is_local
+            and has_session
+            and age_sec >= ORPHAN_GRACE_SEC
+            and _session_absent_from_complete_pool(pool, job["session"], job["account"])
+        )
         alive = None
         if not pid_alive and not is_local and has_session and not cancel_req:
-            alive = probe_session_alive(job["session"], job["remote_dir"] or "")
+            alive = False if pool_vanished else probe_session_alive(job["session"], job["remote_dir"] or "")
         preserves = guard_reconcile_preserves_remote(
             is_status_query=False,
             pid_alive=pid_alive,
@@ -823,12 +920,35 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True):
         )
         if preserves:
             if pid_alive:
-                if job["reattach_pending"] or any(tok in (job["last_note"] or "") for tok in _DETACH_NOTE_TOKENS):
+                if job["reattach_pending"] or any(tok in raw_note for tok in _DETACH_NOTE_TOKENS):
                     with db:
                         db.execute(
                             "UPDATE jobs SET reattach_pending=0, last_note='reattached; watching remote session' "
                             "WHERE id=? AND status='running' AND runner_pid=?",
                             (job["id"], old_pid),
+                        )
+                continue
+            if was_cancel_attempt:
+                if alive is True and _kill_remote_job_pg(job["session"], job["remote_dir"] or ""):
+                    with db:
+                        cur = db.execute(
+                            """UPDATE jobs SET status='cancelled', runner_pid=NULL, reattach_pending=0,
+                                      exit_code=NULL, salvaged_count=0, finished_at=?, last_note='cancelled by user'
+                               WHERE id=? AND status='running' AND runner_pid IS ?""",
+                            (_now(), job["id"], old_pid),
+                        )
+                        if cur.rowcount and has_session and not is_local:
+                            other_running = bool(
+                                db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)).fetchone()
+                            )
+                            if guard_session_stop_or_retire(other_running=other_running):
+                                db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                else:
+                    with db:
+                        db.execute(
+                            "UPDATE jobs SET runner_pid=NULL, reattach_pending=1, last_note=? "
+                            "WHERE id=? AND status='running' AND runner_pid IS ?",
+                            (raw_note, job["id"], old_pid),
                         )
                 continue
             if alive is True:
@@ -850,8 +970,8 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True):
                             )
                     else:
                         keep_note = (
-                            job["last_note"]
-                            if "awaiting artifact recovery" in (job["last_note"] or "")
+                            raw_note
+                            if "awaiting artifact recovery" in raw_note
                             else "local watcher lost; awaiting reattach"
                         )
                         db.execute(
@@ -861,8 +981,8 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True):
                         )
                 continue
             probe_note = (
-                job["last_note"]
-                if "awaiting artifact recovery" in (job["last_note"] or "")
+                raw_note
+                if "awaiting artifact recovery" in raw_note
                 else "local watcher lost; awaiting remote probe"
             )
             with db:
@@ -873,14 +993,20 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True):
                 )
             continue
         with db:
-            cnt = _salvaged(job)
+            cnt = 0 if (cancel_req or was_cancel_attempt) else _salvaged(job)
+            end_status = "cancelled" if (cancel_req or was_cancel_attempt) else ("salvaged" if cnt else "failed")
+            if was_cancel_attempt:
+                end_note = "cancelled (remote session gone)"
+            elif pool_vanished:
+                end_note = "runner exited unexpectedly (remote session vanished)"
+            else:
+                end_note = "runner exited unexpectedly"
             cur = db.execute(
-                """UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
+                """UPDATE jobs SET status=?,
                           runner_pid=NULL, reattach_pending=0,
                           exit_code=NULL, salvaged_count=?, finished_at=?, last_note=?
                    WHERE id=? AND status='running' AND runner_pid IS ?""",
-                (CANCEL_REQUESTED, "salvaged" if cnt else "failed", cnt, _now(),
-                 "runner exited unexpectedly", job["id"], old_pid),
+                (end_status, cnt, _now(), end_note, job["id"], old_pid),
             )
             if cur.rowcount and has_session and not is_local:
                 other_running = bool(
@@ -941,22 +1067,32 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
                 if db is not None:
                     clear_gpu_cooldown(db, account, tier)
                 return account, tier, f"allocated {tier} on {account}"
-            detail = (result.stderr or result.stdout or "").strip() or f"exit {result.returncode}"
-            is_entitlement = bool(re.search(r"backend rejected accelerator|entitlement|no quota or entitlement|\b400\b", detail, re.I))
+            detail = _clean_cli_text(f"{result.stderr or ''}\n{result.stdout or ''}") or f"exit {result.returncode}"
+            is_entitlement = bool(re.search(
+                r"backend rejected accelerator|entitlement|no quota|insufficient (?:quota|balance|credit)"
+                r"|quota exceeded|compute units? (?:exhausted|depleted)|out of compute units|\b400\b",
+                detail, re.I,
+            ))
             if is_entitlement:
                 if db is not None:
                     record_gpu_failure(db, account, tier, "entitlement-400", entitlement=True, now_ts=now_ts)
                 skipped_cd.append(f"{account}/{tier}(entitlement-400)")
                 continue
-            is_503 = bool(re.search(r"\b503\b|service unavailable|timed out|overloaded", detail, re.I))
-            is_412 = bool(re.search(r"\b412\b|allocation refused|precondition failed|capacity", detail, re.I))
+            is_503 = bool(re.search(
+                r"\b(?:502|503|504)\b|service unavailable|bad gateway|gateway timeout|timed out|deadline exceeded|overloaded",
+                detail, re.I,
+            ))
+            is_412 = bool(re.search(
+                r"\b(?:412|429)\b|allocation refused|precondition failed|resource exhausted|too many requests|capacity",
+                detail, re.I,
+            ))
             if result.returncode == 69 or is_503 or is_412:
                 if db is not None and (is_503 or is_412):
                     record_gpu_failure(db, account, tier, "503" if is_503 else "412", severe=is_503, now_ts=now_ts)
                 tag = "503" if is_503 else ("412" if is_412 else "no-gpu")
                 skipped_cd.append(f"{account}/{tier}({tag})")
                 continue
-            return None, None, f"allocation {tier} on {account}: {detail}"
+            return None, None, f"allocation {tier} on {account}: {detail[:240]}"
     cd_hint = f" [cooldown: {', '.join(skipped_cd[:4])}]" if skipped_cd else ""
     return None, None, f"waiting for {','.join(colab_tiers)} across {len(candidates)} account(s){cd_hint}"
 
@@ -1079,7 +1215,7 @@ def _append_train_out_extra_pack(extra_pack_serialized: str, dep_out_dir: Path, 
     return ",".join([*existing_items, *added])
 
 
-def _maintain_leases(db, *, now_ts=None):
+def _maintain_leases(db, *, now_ts=None, pool=None):
     now_ts = time.time() if now_ts is None else now_ts
     active = _active_by_session(db)
     released = False
@@ -1093,6 +1229,15 @@ def _maintain_leases(db, *, now_ts=None):
             db.execute("""UPDATE leases SET idle_since=NULL WHERE session=? AND idle_since IS NOT NULL
                           AND EXISTS (SELECT 1 FROM jobs WHERE session=? AND status='running')""", (session, session))
             db.commit()
+            continue
+        lease_age = _timestamp_age_sec(lease["created_at"], now_ts=now_ts)
+        if (
+            (lease["idle_since"] == RETIRING_LEASE or lease_age is None or lease_age >= ORPHAN_GRACE_SEC)
+            and _session_absent_from_complete_pool(pool, session, lease["account"])
+        ):
+            db.execute("DELETE FROM leases WHERE session=?", (session,))
+            db.commit()
+            released = True
             continue
         if lease["idle_since"] == RETIRING_LEASE:
             released = _retire_lease(db, session) or released
@@ -1270,6 +1415,18 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                 pool = {"accounts": [], "limits": {"max_per_account": 5, "max_sessions": 16}, "total": {"assignments": 0}}
         else:
             pool = {"accounts": [], "limits": {"max_per_account": 5, "max_sessions": 16}, "total": {"assignments": 0}}
+        if _pool_inspection_complete(pool):
+            has_vanished_managed = any(
+                _session_absent_from_complete_pool(pool, r["session"], r["account"])
+                for r in db.execute(
+                    "SELECT session, account FROM jobs WHERE status='running' AND allocated_gpu!='LOCAL' AND session IS NOT NULL "
+                    "UNION SELECT session, account FROM leases"
+                ).fetchall()
+            )
+            if has_vanished_managed:
+                _reconcile(db, hub_dir=hub_dir, vault=vault, spawn_workers=spawn_workers, pool=pool)
+                _maintain_leases(db, pool=pool)
+                queued_jobs = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, created_at, rowid").fetchall()
         running = _vm_counts(db)
         cap = int((pool.get("limits") or {}).get("max_sessions") or 16)
         accounts = {a["name"]: a for a in pool.get("accounts") or []}
@@ -1601,7 +1758,7 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
                 "--out-dir", _shell_path(Path(job["out_dir"])),
                 "--session", job["session"], "--account", job["account"],
                 "--timeout", str(job["timeout_sec"]), "--notify-label", job["name"],
-                "--remote-dir", remote_dir]
+                "--no-notify", "--remote-dir", remote_dir]
         if leased:
             args.extend(["--keep-session", "--adopt-session"])
         if handoff_dir:
@@ -1612,7 +1769,7 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
         args = ["bash", _shell_path(HERE / "colab_runner.sh"), "--repo-root", _shell_path(Path(job["repo_root"])),
                 "--script", job["script"], "--pack", job["pack"], "--out-dir", _shell_path(Path(job["out_dir"])),
                 "--session", job["session"], "--account", job["account"], "--gpu", job["allocated_gpu"],
-                "--strict-gpu", "--no-smoke", "--timeout", str(job["timeout_sec"]), "--notify-label", job["name"]]
+                "--strict-gpu", "--no-smoke", "--no-notify", "--timeout", str(job["timeout_sec"]), "--notify-label", job["name"]]
         if leased:
             args.extend(["--keep-session", "--adopt-session", "--remote-dir", remote_dir])
         if handoff_dir:
@@ -1922,7 +2079,7 @@ def _kill_remote_job_pg(session, remote_dir):
     )
     try:
         res = _remote_python(session, kill_py)
-        return res.returncode == 0
+        return res.returncode == 0 or _session_missing(res)
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -1964,14 +2121,16 @@ def _cancel(hub_dir, vault, job_id):
         )
         if act["defer_signal"]:
             db.execute("UPDATE jobs SET last_note=? WHERE id=?", (CANCEL_REQUESTED, job_id))
+        elif act["kill_remote_pg"]:
+            kill_remote = (job["session"], job["remote_dir"] or "")
+            db.execute("UPDATE jobs SET runner_pid=NULL, reattach_pending=0, last_note='cancelling remote process...' WHERE id=?", (job_id,))
+            db.commit()
         else:
             db.execute(
                 "UPDATE jobs SET status='cancelled', runner_pid=NULL, reattach_pending=0, finished_at=?, last_note='cancelled by user' WHERE id=?",
                 (_now(), job_id),
             )
-            if act["kill_remote_pg"]:
-                kill_remote = (job["session"], job["remote_dir"] or "")
-            elif act["mark_idle"]:
+            if act["mark_idle"]:
                 _mark_lease_idle(db, job["session"])
             elif act["retire_lease"]:
                 db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
@@ -1980,7 +2139,28 @@ def _cancel(hub_dir, vault, job_id):
                 stop_session = job["session"] or ""
             db.commit()
     if kill_remote:
-        _kill_remote_job_pg(*kill_remote)
+        killed_ok = _kill_remote_job_pg(*kill_remote)
+        with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock", wait=True):
+            if killed_ok:
+                db.execute(
+                    "UPDATE jobs SET status='cancelled', finished_at=?, last_note='cancelled by user' WHERE id=?",
+                    (_now(), job_id),
+                )
+                still_running = bool(
+                    db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (kill_remote[0],)).fetchone()
+                )
+                if not still_running:
+                    _mark_lease_idle(db, kill_remote[0])
+            else:
+                db.execute(
+                    "UPDATE jobs SET reattach_pending=1, last_note='cancel_failed: remote process group could not be verified terminated' WHERE id=?",
+                    (job_id,),
+                )
+            db.commit()
+        if not killed_ok:
+            if vault:
+                _status(hub_dir, vault)
+            return 1
     elif retire_session:
         with _db(hub_dir) as db:
             _retire_lease(db, retire_session)

@@ -1553,18 +1553,23 @@ def verify_manuscript(
 ) -> tuple[list[str], dict]:
     fmt = draft_format(draft_dir, fmt)
     en_dir, zh_dir = section_dirs(draft_dir, fmt)
+    has_zh = zh_dir.is_dir()
 
     e_ord_en, _ = check_section_order_and_headings(en_dir, "EN", pure_theory=pure_theory, fmt=fmt)
-    e_ord_zh, _ = check_section_order_and_headings(zh_dir, "ZH", pure_theory=pure_theory, fmt=fmt)
+    e_ord_zh, _ = check_section_order_and_headings(zh_dir, "ZH", pure_theory=pure_theory, fmt=fmt) if has_zh else ([], {})
     e_jar_en, _ = check_contributions_and_banned_jargon(en_dir, fmt)
-    e_jar_zh, _ = check_contributions_and_banned_jargon(zh_dir, fmt)
-    e_parity, s_parity = check_bilingual_parity(en_dir, zh_dir, fmt)
+    e_jar_zh, _ = check_contributions_and_banned_jargon(zh_dir, fmt) if has_zh else ([], {})
+    if has_zh:
+        e_parity, s_parity = check_bilingual_parity(en_dir, zh_dir, fmt)
+    else:
+        en_files = sorted(en_dir.glob(f"*.{fmt}")) if en_dir.is_dir() else []
+        e_parity, s_parity = [], {"sections": len(en_files), "display_eqs": 0, "tables": 0}
     e_sym_en, s_sym_en = check_notation_table_hygiene(en_dir, fmt)
-    e_sym_zh, s_sym_zh = check_notation_table_hygiene(zh_dir, fmt)
+    e_sym_zh, s_sym_zh = check_notation_table_hygiene(zh_dir, fmt) if has_zh else ([], {"symbols": 0})
     e_bind, s_bind = check_ledger_bindings(draft_dir, bindings_path, fmt)
     e_alg, s_alg = check_algebraic_claims(draft_dir, bindings_path, fmt)
     e_ph_en, s_ph_en = check_placeholder_and_format(en_dir, fmt, allow_placeholders=allow_placeholders)
-    e_ph_zh, s_ph_zh = check_placeholder_and_format(zh_dir, fmt, allow_placeholders=allow_placeholders)
+    e_ph_zh, s_ph_zh = check_placeholder_and_format(zh_dir, fmt, allow_placeholders=allow_placeholders) if has_zh else ([], {"pending_markers": 0})
     e_cov, s_cov = (
         check_headline_binding_coverage(draft_dir, bindings_path, fmt)
         if require_headline_bindings
@@ -1656,6 +1661,38 @@ def extract_result_rows(payload: dict) -> list[tuple[str, dict[str, tuple[float,
     return rows
 
 
+def format_claim_envelope(
+    rows: list[tuple[str, dict[str, tuple[float, float | None]]]],
+    cols: list[str],
+    lower_better: set[str] = frozenset(),
+    *,
+    digits: int = 4,
+    source_name: str = "RESULTS.json",
+) -> str:
+    """Compute a 0-token Claim Envelope (`Claim == Evidence` ceiling) across table columns."""
+    out = [f"# Claim Envelope (`{source_name}` — pitch up to this ceiling, never above or below)"]
+    for col in cols:
+        scored = [(lbl, m[col][0], m[col][1]) for lbl, m in rows if col in m]
+        if len(scored) < 2:
+            continue
+        scored.sort(key=lambda x: x[1], reverse=(col not in lower_better))
+        win_lbl, win_v, win_sd = scored[0]
+        run_lbl, run_v, _ = scored[1]
+        arrow = "↓" if col in lower_better else "↑"
+        delta = (run_v - win_v) if col in lower_better else (win_v - run_v)
+        ratio = ""
+        if win_v > 0 and run_v > 0:
+            r_val = (run_v / win_v) if col in lower_better else (win_v / run_v)
+            if r_val >= 1.15:
+                ratio = f", {r_val:.2f}x"
+        sd_s = f" ± {win_sd:.{digits}f}" if win_sd is not None else ""
+        out.append(
+            f"- `{col}` ({arrow}): **{win_lbl}** `{win_v:.{digits}f}{sd_s}` vs `{run_lbl}` `{run_v:.{digits}f}` "
+            f"(margin `+{delta:.{digits}f}`{ratio})"
+        )
+    return "\n".join(out) + "\n"
+
+
 def render_results_latex(
     results_path: Path,
     out_tex: Path,
@@ -1664,6 +1701,7 @@ def render_results_latex(
     lower_better: set[str] = frozenset(),
     digits: int = 4,
     bindings_out: Path | None = None,
+    envelope_out: Path | None = None,
 ) -> dict:
     """Render a booktabs LaTeX table fragment from RESULTS.json and optionally record SHA bindings."""
     import hashlib
@@ -1743,7 +1781,21 @@ def render_results_latex(
         bindings_out.parent.mkdir(parents=True, exist_ok=True)
         bindings_out.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    return {"ok": True, "rows": len(rows), "cols": cols, "sha256": sha, "out": out_tex}
+    envelope_md = format_claim_envelope(
+        rows, cols, lower_better, digits=digits, source_name=results_path.name
+    )
+    if envelope_out is not None:
+        envelope_out.parent.mkdir(parents=True, exist_ok=True)
+        envelope_out.write_text(envelope_md, encoding="utf-8")
+
+    return {
+        "ok": True,
+        "rows": len(rows),
+        "cols": cols,
+        "sha256": sha,
+        "out": out_tex,
+        "claim_envelope": envelope_md,
+    }
 
 
 def main() -> int:
@@ -1770,6 +1822,7 @@ def main() -> int:
     ap.add_argument("--results-to-tex", type=Path, default=None, help="Render a RESULTS.json into a booktabs .tex table")
     ap.add_argument("--out-tex", type=Path, default=None)
     ap.add_argument("--bindings-out", type=Path, default=None)
+    ap.add_argument("--envelope-out", type=Path, default=None, help="Optional Markdown file for the computed Claim Envelope")
     ap.add_argument("--metrics", default="", help="Comma-separated metric columns")
     ap.add_argument("--lower-better", default="", help="Comma-separated lower-is-better metric names")
     ap.add_argument("--digits", type=int, default=4)
@@ -1779,9 +1832,13 @@ def main() -> int:
         out_tex = args.out_tex or args.results_to_tex.with_name(f"auto_table_{args.results_to_tex.stem.lower()}.tex")
         metrics = [m.strip() for m in args.metrics.split(",") if m.strip()] or None
         lower = {m.strip() for m in args.lower_better.split(",") if m.strip()}
-        res = render_results_latex(args.results_to_tex, out_tex, metrics=metrics, lower_better=lower,
-                                   digits=args.digits, bindings_out=args.bindings_out)
+        res = render_results_latex(
+            args.results_to_tex, out_tex, metrics=metrics, lower_better=lower,
+            digits=args.digits, bindings_out=args.bindings_out, envelope_out=args.envelope_out,
+        )
         print(f"RESULTS_TO_TEX {'OK' if res['ok'] else 'EMPTY'} rows={res['rows']} -> {out_tex}")
+        if res.get("claim_envelope"):
+            print(res["claim_envelope"].rstrip())
         return 0 if res["ok"] else 1
     if args.draft_dir is None:
         ap.error("--draft-dir is required unless --results-to-tex is provided")

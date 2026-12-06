@@ -414,7 +414,7 @@ def test_gpt_boost_expires_at_start_of_until_date(tmp_path, monkeypatch, capsys)
     active_gpt_boost = dispatch_gpt.rds_profile.active_gpt_boost
     active_day = date(2030, 1, 14)
     assert active_gpt_boost(active_day) == {
-        "until": "2030-01-15", "effort": "xhigh", "max_rounds": 2, "max_parallel": 6, "full_review_panel": True,
+        "until": "2030-01-15", "effort": "xhigh", "max_rounds": 2, "max_parallel": 6, "full_review_panel": False,
     }
 
     prompt = tmp_path / "prompt.md"
@@ -620,4 +620,35 @@ def test_parallel_dispatch_rejects_overlapping_write_scopes_before_snapshot(tmp_
     rc = dispatch_gpt.main(["--parallel", str(manifest), "--repo", str(tmp_path)], runner=fail)
     assert rc == 1
     assert "overlapping parallel write scopes" in capsys.readouterr().err
+
+
+def test_worker_verdict_blocked_with_zero_edits_is_rejected_and_missing_pdf_errors(workspace, tmp_path):
+    import importlib.util
+
+    repo, prompt = workspace
+    ledger = repo / "receipts" / "blocked_ledger.jsonl"
+
+    def blocked_runner(command, **kwargs):
+        staged = Path(command[command.index("-o") + 1])
+        # Worker makes zero edits to pre-existing worker.py and reports Verdict: BLOCKED with rc=0
+        staged.write_text("Verdict: BLOCKED\nMissing upstream dataset spec.\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    rc = dispatch_gpt.main(
+        arguments(repo, prompt, "--max-rounds", "1", "--skip-pytest", "--ledger", str(ledger)),
+        runner=blocked_runner,
+    )
+    assert rc == 1
+    row = json.loads(ledger.read_text(encoding="utf-8"))
+    assert row["verdict"] == "REJECTED" and "worker_blocked" in row["failure_modes"]
+
+    # Also verify layout_audit fails closed (rc=1) when explicit --pdf does not exist
+    la_spec = importlib.util.spec_from_file_location(
+        "layout_audit", Path(__file__).resolve().parents[1] / "skills/latex-typeset/scripts/layout_audit.py"
+    )
+    la = importlib.util.module_from_spec(la_spec)
+    la_spec.loader.exec_module(la)
+    tex_f = tmp_path / "main.tex"
+    tex_f.write_text("\\documentclass{article}\\begin{document}Hi\\end{document}\n", encoding="utf-8")
+    assert la.main([str(tex_f), "--pdf", str(tmp_path / "nonexistent.pdf")]) == 1
 

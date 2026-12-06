@@ -18,16 +18,18 @@ def test_review_panel_applies_active_boost_defaults(tmp_path, capsys, monkeypatc
     paper.write_text("# Manuscript\nAn abstract for review.\n", encoding="utf-8")
     monkeypatch.delenv("RDS_LOCAL_OVERRIDES", raising=False)
     args = [str(paper), "--out-dir", str(tmp_path / "out"), "--dry-run"]
-    for until, personas, effort in [
-        ("2099-01-01", ["friendly", "fair", "hostile"], "xhigh"),
-        ("2020-01-01", ["fair", "hostile"], "high"),
+    for until, extra_boost, personas, effort, planned_calls in [
+        ("2099-01-01", {}, ["calibrated"], "xhigh", 1),
+        ("2099-01-01", {"full_review_panel": True}, ["friendly", "fair", "hostile"], "xhigh", 4),
+        ("2020-01-01", {}, ["calibrated"], "high", 1),
     ]:
-        profile = tmp_path / f"profile-{until}.json"
-        profile.write_text(json.dumps({"gpt_boost": {"until": until}}), encoding="utf-8")
+        profile = tmp_path / f"profile-{until}-{len(personas)}.json"
+        profile.write_text(json.dumps({"gpt_boost": {"until": until, **extra_boost}}), encoding="utf-8")
         monkeypatch.setenv("RDS_PROFILE", str(profile))
         assert rp.main(args) == 0
         plan = json.loads(capsys.readouterr().out)
         assert plan["personas"] == personas and plan["effort"] == effort
+        assert plan["llm_calls_planned"] == planned_calls
 
     monkeypatch.setenv("RDS_PROFILE", str(tmp_path / "profile-2099-01-01.json"))
     assert rp.main([*args, "--personas", "friendly", "--effort", "medium"]) == 0
@@ -43,7 +45,7 @@ def test_review_panel_parallel_dual_personas_and_priority_sort(tmp_path, capsys)
     (sec / "01_intro.tex").write_text("Long horizons drift without orthogonal projection.\n", encoding="utf-8")
     out_dir = tmp_path / "out"
 
-    assert rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML", "--dry-run"]) == 0
+    assert rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML", "--personas", "fair,hostile", "--dry-run"]) == 0
     dry = json.loads(capsys.readouterr().out)
     assert dry["personas"] == ["fair", "hostile"]
     assert len(dry["files"]) == 2 and len(dry["manuscript_sha"]) == 16
@@ -73,7 +75,7 @@ def test_review_panel_parallel_dual_personas_and_priority_sort(tmp_path, capsys)
         out_path.write_text("```json\n" + json.dumps(responses[persona]) + "\n```\n", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    rc = rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML"], runner=fake_runner)
+    rc = rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML", "--personas", "fair,hostile"], runner=fake_runner)
     assert rc == 0
     summary = json.loads((out_dir / "panel_summary.json").read_text(encoding="utf-8"))
     assert [r["persona"] for r in summary["reviews"]] == ["fair", "hostile"]
@@ -119,8 +121,9 @@ def test_review_panel_reroutes_hostile_abstract_caveats_and_enforces_score_ratch
         out_path.write_text(json.dumps(responses[persona]), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    rc = rp.main([str(paper), "--out-dir", str(out_dir), "--prior-panel", str(prior)], runner=fake_runner)
-    assert rc == 2  # score ratchet triggers because fair dropped 7 -> 6
+    rc = rp.main([str(paper), "--out-dir", str(out_dir), "--personas", "fair,hostile", "--prior-panel", str(prior)], runner=fake_runner)
+    assert rc == 0  # advisory by default so honest overclaim fixes / LLM jitter never hard-block!
+    assert rp.main([str(paper), "--out-dir", str(out_dir), "--personas", "fair,hostile", "--prior-panel", str(prior), "--strict-ratchet"], runner=fake_runner) == 2
     summary = json.loads((out_dir / "panel_summary.json").read_text(encoding="utf-8"))
     assert summary["score_ratchet"]["ok"] is False
     ob0 = summary["prioritized_objections"][0]
@@ -212,8 +215,9 @@ def test_review_panel_auto_ratchet_fatal_overclaim_input_expand_and_zh_fallback(
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     v2_dir = panels / "v2"
-    rc_v2 = rp.main([str(zh_paper), "--out-dir", str(v2_dir)], runner=fake_runner)
-    assert rc_v2 == 2  # auto-discovered v1 (fair 7 -> 6)
+    rc_v2 = rp.main([str(zh_paper), "--out-dir", str(v2_dir), "--personas", "fair,hostile"], runner=fake_runner)
+    assert rc_v2 == 0  # auto-discovered v1 recorded as advisory FAIL without blocking exit code
+    assert rp.main([str(zh_paper), "--out-dir", str(v2_dir), "--personas", "fair,hostile", "--strict-ratchet"], runner=fake_runner) == 2
     summary_v2 = json.loads((v2_dir / "panel_summary.json").read_text(encoding="utf-8"))
     assert summary_v2["score_ratchet"]["status"] == "FAIL"
     assert summary_v2["score_ratchet"]["current_scores"]["fair"] == 6.0
@@ -228,7 +232,7 @@ def test_review_panel_auto_ratchet_fatal_overclaim_input_expand_and_zh_fallback(
 
     # 4. --no-ratchet skips auto-discovered prior panel
     v3_dir = panels / "v3"
-    assert rp.main([str(zh_paper), "--out-dir", str(v3_dir), "--no-ratchet"], runner=fake_runner) == 0
+    assert rp.main([str(zh_paper), "--out-dir", str(v3_dir), "--personas", "fair,hostile", "--no-ratchet"], runner=fake_runner) == 0
     assert json.loads((v3_dir / "panel_summary.json").read_text(encoding="utf-8"))["score_ratchet"] is None
 
     # 5. Missing fair score marks ratchet INCOMPLETE (not PASS) and saves panel_summary.json
@@ -241,7 +245,7 @@ def test_review_panel_auto_ratchet_fatal_overclaim_input_expand_and_zh_fallback(
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     v4_dir = panels / "v4"
-    rc_v4 = rp.main([str(zh_paper), "--out-dir", str(v4_dir), "--prior-panel", str(prior_dir / "panel_summary.json")], runner=fail_fair_runner)
+    rc_v4 = rp.main([str(zh_paper), "--out-dir", str(v4_dir), "--personas", "fair,hostile", "--prior-panel", str(prior_dir / "panel_summary.json")], runner=fail_fair_runner)
     assert rc_v4 == 1
     summary_v4 = json.loads((v4_dir / "panel_summary.json").read_text(encoding="utf-8"))
     assert summary_v4["score_ratchet"]["status"] == "INCOMPLETE"
@@ -274,7 +278,7 @@ def test_v752_review_panel_rejects_empty_or_stale_and_scopes_auto_ratchet_by_pap
         out_path.write_text("{}", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
 
-    rc_crash = rp.main([str(paper_a), "--out-dir", str(out_reuse), "--no-ratchet"], runner=crash_runner)
+    rc_crash = rp.main([str(paper_a), "--out-dir", str(out_reuse), "--personas", "fair,hostile", "--no-ratchet"], runner=crash_runner)
     assert rc_crash == 1
     s_crash = json.loads((out_reuse / "panel_summary.json").read_text(encoding="utf-8"))
     assert all(r["ok"] is False for r in s_crash["reviews"])
@@ -309,7 +313,489 @@ def test_v752_review_panel_rejects_empty_or_stale_and_scopes_auto_ratchet_by_pap
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     out_b = panels / "paper_b_v1"
-    rc_b = rp.main([str(paper_b), "--out-dir", str(out_b), "--venue", "ICML"], runner=ok_b_runner)
+    rc_b = rp.main([str(paper_b), "--out-dir", str(out_b), "--venue", "ICML", "--personas", "fair,hostile"], runner=ok_b_runner)
     assert rc_b == 0
     s_b = json.loads((out_b / "panel_summary.json").read_text(encoding="utf-8"))
     assert s_b["score_ratchet"] is None
+
+
+def test_stage2_ac_calibrator_filters_nitpicks_vetoes_prose_scars_and_calibrates_venue_score(tmp_path):
+    paper = tmp_path / "icme_paper"
+    paper.mkdir()
+    (paper / "main.tex").write_text("Bounded local attention gains +1.55 pp F1 on Roads.\n", encoding="utf-8")
+    (paper / "NOTEBOOK.md").write_text("Story Spine: 1) Bounded local score; 2) +1.55 pp Roads F1; 3) Complete-operator scope.\n", encoding="utf-8")
+    out_dir = tmp_path / "panel_v1"
+
+    stage1 = {
+        "friendly": {
+            "score_10": 6,
+            "decision": "Weak Accept",
+            "confidence_5": 4,
+            "one_line_summary": "I would champion this paper for its clean local operator and Roads gain.",
+            "contribution_balance": {"overclaim_risk": "low", "overdefense_risk": "low", "motivation_impact": "Clear."},
+            "objections": [
+                {
+                    "severity": "major",
+                    "issue": "Ablation changes Q/K normalization, scale, and radial decay together rather than isolating decay.",
+                    "location": "Table 2, Roads ablation ladder",
+                    "defense_or_exp": "Attribute the +1.35 pp gain to the combined score change in Experiments.",
+                }
+            ],
+        },
+        "fair": {
+            "score_10": 6,
+            "decision": "Weak Accept",
+            "confidence_5": 4,
+            "one_line_summary": "Credible 3-seed gain, but one AP ranking is reversed in prose.",
+            "contribution_balance": {"overclaim_risk": "low", "overdefense_risk": "low", "motivation_impact": "Solid."},
+            "objections": [
+                {
+                    "severity": "major",
+                    "issue": "Prose states Cosine-Decay+Null beats Cosine-Decay in AP, contradicting 76.59% vs 76.74% in Table 2.",
+                    "location": "§4.2 Roads results",
+                    "defense_or_exp": "Fix the AP comparison to identify Cosine-Decay (76.74%) as the AP leader.",
+                },
+                {
+                    "severity": "major",
+                    "issue": "Ablation changes Q/K normalization, logit scale, and radial decay together on Table 2 Roads.",
+                    "location": "Table 2, Roads ablation ladder",
+                    "defense_or_exp": "State once in §4.2 that the ladder measures the combined score operator.",
+                },
+            ],
+        },
+        "hostile": {
+            "score_10": 4,
+            "decision": "Reject",
+            "confidence_5": 4,
+            "one_line_summary": "Missing separate decay control and test-frame ranking.",
+            "contribution_balance": {"overclaim_risk": "high", "overdefense_risk": "high", "motivation_impact": "Device caveats clutter prose."},
+            "objections": [
+                {
+                    "severity": "major",
+                    "issue": "Test frames were used to rank variants and +Null CI spans zero.",
+                    "location": "00_abstract.tex",
+                    "defense_or_exp": "Report both variants together in the abstract and call the ranking exploratory at first mention.",
+                },
+                {
+                    "severity": "major",
+                    "issue": "Cross-device training difference between G4 and L4 window baselines.",
+                    "location": "Abstract and Tables 2-4",
+                    "defense_or_exp": "Label the G4/L4 training-device difference wherever it appears throughout the manuscript.",
+                },
+                {
+                    "severity": "minor",
+                    "issue": "Evaluate 3D volumetric medical segmentation as well.",
+                    "location": "§4",
+                    "defense_or_exp": "Train 3D UNet baselines.",
+                },
+            ],
+        },
+    }
+
+    seen_ac_prompt: list[str] = []
+
+    def two_stage_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        role_key = out_path.stem.removeprefix("review_")
+        if role_key in stage1:
+            out_path.write_text(json.dumps(stage1[role_key]), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        assert role_key == "ac_calibrator"
+        seen_ac_prompt.append(input)
+        assert "Story Spine" in input
+        # Deliberately pass one toxic prescription as CLARITY_SHIELD to verify Python's mechanical Human-Readability Veto!
+        ac_reply = {
+            "venue": "ICME",
+            "calibrated_score_10": 7.3,
+            "projected_score_after_fixes_10": 7.8,
+            "calibrated_decision": "Accept",
+            "ai_misread_risk": "medium",
+            "human_prose_health": "crisp",
+            "calibration_rationale": "Solid ICME accept once the single AP reversal typo is corrected; hostile nitpicks quarantined.",
+            "descar_directives": [],
+            "triaged_objections": [
+                {
+                    "id": "OB-1",
+                    "bucket": "REAL_DEFECT",
+                    "severity": "major",
+                    "persona": "fair",
+                    "issue": "AP ranking typo (76.59% vs 76.74%)",
+                    "canonical_home": "§4.2 Roads results",
+                    "surgical_action_or_reason": "Correct prose to state Cosine-Decay leads pooled AP (76.74% vs 76.59%).",
+                },
+                {
+                    "id": "OB-2",
+                    "bucket": "CLARITY_SHIELD",
+                    "severity": "major",
+                    "persona": "fair",
+                    "issue": "Combined score operator vs isolated radial decay",
+                    "canonical_home": "§4.2 Roads ablation ladder",
+                    "surgical_action_or_reason": "Tighten one sentence in §4.2 attributing +1.35 pp to the complete score operator.",
+                    "net_word_delta_cap": 0,
+                },
+                {
+                    "id": "OB-3",
+                    "bucket": "CLARITY_SHIELD",
+                    "severity": "major",
+                    "persona": "hostile",
+                    "issue": "Test-frame variant ranking",
+                    "canonical_home": "Abstract",
+                    "surgical_action_or_reason": "In the abstract call the ranking exploratory and note CI spans zero.",
+                },
+                {
+                    "id": "OB-4",
+                    "bucket": "CLARITY_SHIELD",
+                    "severity": "major",
+                    "persona": "hostile",
+                    "issue": "G4/L4 device tag",
+                    "canonical_home": "Experiments",
+                    "surgical_action_or_reason": "Label G4/L4 training difference wherever it appears in the manuscript.",
+                },
+                {
+                    "id": "OB-5",
+                    "bucket": "HUMAN_TOXIC_NITPICK",
+                    "severity": "minor",
+                    "persona": "hostile",
+                    "issue": "3D volumetric medical segmentation",
+                    "canonical_home": "Out of scope",
+                    "surgical_action_or_reason": "Out-of-paper scope creep.",
+                },
+            ],
+        }
+        out_path.write_text(json.dumps(ac_reply), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    rc = rp.main(
+        [str(paper), "--out-dir", str(out_dir), "--venue", "ICME", "--personas", "friendly,fair,hostile"],
+        runner=two_stage_runner,
+    )
+    assert rc == 0 and len(seen_ac_prompt) == 1
+    summary = json.loads((out_dir / "panel_summary.json").read_text(encoding="utf-8"))
+    ac = summary["ac_triage"]
+    assert ac["source"] == "llm_ac_calibrator"
+    assert ac["calibrated_score_10"] == 7.3 and ac["projected_score_after_fixes_10"] == 7.8
+    assert ac["verdict"] == "SURGICAL_FIX_ONLY"
+    # Mechanical Human-Readability Veto MUST quarantine OB-3 ("in the abstract ... exploratory") and OB-4 ("wherever it appears")!
+    approved_ids = [x["id"] for x in ac["approved_actions"]]
+    quarantined_ids = [x["id"] for x in ac["quarantined_nitpicks"]]
+    assert approved_ids == ["OB-1", "OB-2"]
+    assert "OB-3" in quarantined_ids and "OB-4" in quarantined_ids and "OB-5" in quarantined_ids
+    md = (out_dir / "panel_summary.md").read_text(encoding="utf-8")
+    assert "AC Calibrated" in md and "7.3/10" in md
+    assert "Approved Surgical Action List" in md and "Quarantined AI Nitpicks" in md
+
+
+def test_convergence_stop_gate_and_triage_only_recalibration(tmp_path):
+    paper = tmp_path / "converged_paper"
+    paper.mkdir()
+    (paper / "main.tex").write_text("Clean converged manuscript.\n", encoding="utf-8")
+    panel_dir = tmp_path / "panels" / "v3"
+    panel_dir.mkdir(parents=True)
+
+    # Seed existing Stage-1 persona JSONs (raw hostile=4/10 barking nitpicks, raw fair=6/10)
+    (panel_dir / "review_fair.json").write_text(
+        json.dumps({"score_10": 6, "decision": "Weak Accept", "one_line_summary": "Sound and well-supported.", "objections": []}),
+        encoding="utf-8",
+    )
+    (panel_dir / "review_hostile.json").write_text(
+        json.dumps({
+            "score_10": 4,
+            "decision": "Reject",
+            "one_line_summary": "Still wants extra domains.",
+            "objections": [
+                {
+                    "severity": "major",
+                    "issue": "Also test autonomous driving LiDAR.",
+                    "location": "§5",
+                    "defense_or_exp": "Add LiDAR benchmark.",
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    calls: list[str] = []
+
+    def triage_only_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        calls.append(out_path.name)
+        assert out_path.name == "review_ac_calibrator.json", "Stage-1 personas must NOT re-run under --triage-only"
+        out_path.write_text(
+            json.dumps({
+                "venue": "ICML",
+                "calibrated_score_10": 7.4,
+                "projected_score_after_fixes_10": 7.4,
+                "calibrated_decision": "Accept",
+                "ai_misread_risk": "low",
+                "human_prose_health": "crisp",
+                "calibration_rationale": "All objective claims match tables; single hostile comment is out-of-scope.",
+                "descar_directives": [],
+                "triaged_objections": [
+                    {
+                        "id": "OB-1",
+                        "bucket": "HUMAN_TOXIC_NITPICK",
+                        "severity": "major",
+                        "persona": "hostile",
+                        "issue": "Also test autonomous driving LiDAR.",
+                        "canonical_home": "Out of scope",
+                        "surgical_action_or_reason": "Out-of-scope domain demand.",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    rc = rp.main([str(paper), "--out-dir", str(panel_dir), "--venue", "ICML", "--triage-only"], runner=triage_only_runner)
+    assert rc == 0 and calls == ["review_ac_calibrator.json"]
+    ac = json.loads((panel_dir / "ac_triage.json").read_text(encoding="utf-8"))
+    assert ac["verdict"] == "CONVERGED_STOP_REVISING"
+    assert ac["counts"]["real_defects"] == 0 and ac["counts"]["quarantined_nitpicks"] == 1
+    md = (panel_dir / "panel_summary.md").read_text(encoding="utf-8")
+    assert "CONVERGED — STOP REVISING" in md
+
+    # Also verify DESCAR_ONLY when 0 real defects remain but prose is scarred
+    scarred_dir = tmp_path / "panels" / "v4_scarred"
+    scarred_dir.mkdir(parents=True)
+    (scarred_dir / "review_fair.json").write_text((panel_dir / "review_fair.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    def descar_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_text(
+            json.dumps({
+                "venue": "ICML",
+                "calibrated_score_10": 6.8,
+                "projected_score_after_fixes_10": 7.3,
+                "calibrated_decision": "Accept",
+                "ai_misread_risk": "low",
+                "human_prose_health": "scarred",
+                "calibration_rationale": "Empirical evidence is solid, but 4 repeated G4/L4 disclaimers clutter prose.",
+                "descar_directives": ["Delete repeated '(G4 vs L4)' parentheticals outside §4.1 Setup."],
+                "triaged_objections": [],
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    assert rp.main([str(paper), "--out-dir", str(scarred_dir), "--triage-only", "--no-ratchet"], runner=descar_runner) == 0
+    ac_scar = json.loads((scarred_dir / "ac_triage.json").read_text(encoding="utf-8"))
+    assert ac_scar["verdict"] == "DESCAR_ONLY"
+    assert "De-Scar Directive" in (scarred_dir / "panel_summary.md").read_text(encoding="utf-8")
+
+
+def test_evidence_exceeds_claim_one_vote_veto_and_restore_strength_gate(tmp_path):
+    paper = tmp_path / "undersold_paper"
+    paper.mkdir()
+    # Place a strong Table 4 past 55,000 chars to verify full-paper table extraction never truncates late evidence!
+    filler = "Detailed experimental analysis paragraph with clean methodology.\n" * 900
+    (paper / "main.tex").write_text(
+        "\\begin{abstract}\n"
+        "We present an implementation lemma that provides an exploratory ranking on the tested checkpoints.\n"
+        "\\end{abstract}\n"
+        + filler
+        + "\\begin{table}[t]\n\\caption{HRF 3504x2336 3-seed results: +2.25 pp F1, 2.0x speedup, 2.7x lower VRAM.}\n"
+        "\\begin{tabular}{lcc} Ours & 82.40 & 3.0 GB \\\\ UNet & 80.15 & 8.25 GB \\end{tabular}\n\\end{table}\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "panel_undersold"
+    seen_prompts: list[str] = []
+
+    def shrink_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        role = out_path.stem.removeprefix("review_")
+        if role in ("fair", "hostile"):
+            out_path.write_text(
+                json.dumps({
+                    "score_10": 6 if role == "fair" else 4,
+                    "decision": "Weak Accept",
+                    "one_line_summary": "Solid HRF numbers.",
+                    "objections": [
+                        {
+                            "severity": "major",
+                            "issue": "Score bound is elementary.",
+                            "location": "Proposition 1",
+                            "defense_or_exp": "Present Proposition 1 as an implementation lemma for tile scheduling.",
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        seen_prompts.append(input)
+        # Verify Table 4 past char 55k was extracted into [VERIFIED EVIDENCE CEILING]
+        assert "+2.25 pp F1, 2.0x speedup, 2.7x lower VRAM" in input
+        out_path.write_text(
+            json.dumps({
+                "venue": "ICML",
+                "value_alignment": "undersold",
+                "calibrated_score_10": 7.1,
+                "projected_score_after_fixes_10": 7.9,
+                "calibrated_decision": "Accept",
+                "ai_misread_risk": "low",
+                "human_prose_health": "crisp",
+                "calibration_rationale": "Table 4 establishes +2.25 pp / 2.0x / 2.7x on gigapixel HRF, which Abstract severely undersells.",
+                "undersold_claims": [
+                    {
+                        "id": "US-HRF",
+                        "issue": "Table 4 proves +2.25 pp F1, 2.0x speedup, and 2.7x lower VRAM on 3504x2336 HRF, omitted from Abstract.",
+                        "canonical_home": "Abstract & Introduction Contributions",
+                        "surgical_action_or_reason": "Foreground the 3-seed HRF accuracy+speed+memory win directly in Abstract.",
+                    }
+                ],
+                "triaged_objections": [
+                    {
+                        "id": "OB-1",
+                        "bucket": "CLARITY_SHIELD",
+                        "severity": "major",
+                        "persona": "hostile",
+                        "issue": "Score bound framing",
+                        "canonical_home": "Proposition 1",
+                        "surgical_action_or_reason": "Present Proposition 1 as an implementation lemma for tile scheduling.",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    assert rp.main([str(paper), "--out-dir", str(out_dir), "--venue", "ICML", "--personas", "fair,hostile"], runner=shrink_runner) == 0
+    assert len(seen_prompts) == 1
+    ac = json.loads((out_dir / "ac_triage.json").read_text(encoding="utf-8"))
+    assert ac["verdict"] == "UNDERSOLD_RESTORE_STRENGTH"
+    assert ac["value_alignment"] == "undersold"
+    # OB-1 ("present Proposition 1 as an implementation lemma") MUST be one-vote vetoed!
+    assert ac["counts"]["vetoed_undershrink"] >= 1
+    assert all(x["bucket"] == "RESTORE_STRENGTH" for x in ac["approved_actions"])
+    assert any(x["id"] == "US-HRF" for x in ac["approved_actions"])
+    md = (out_dir / "panel_summary.md").read_text(encoding="utf-8")
+    assert "UNDERSOLD_RESTORE_STRENGTH" in md and "RESTORE_STRENGTH" in md and "VETO_UNDERSHRINK" in md
+
+
+def test_single_pass_calibrated_6pt_review_and_pdf_input(tmp_path, monkeypatch):
+    import fitz
+
+    monkeypatch.setenv("RDS_LOCAL_OVERRIDES", str(tmp_path / "no_overrides.json"))
+    pdf_path = tmp_path / "ICME2027_Elliptical.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text(
+        (50, 72),
+        "Oriented Elliptical Attention for Gigapixel Retinal Segmentation\n"
+        "Abstract: Trained on 128x128 patches, full-frame 3504x2336 inference\n"
+        "reaches 76.56% FOV F1 vs 75.44% disk (+1.12 pp),\n"
+        "with ShellRot90 isolating +0.93 pp reach and +0.19 pp orientation.",
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    calls: list[str] = []
+
+    def single_call_runner(cmd, *, input, **kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        calls.append(out_path.name)
+        assert "3504x2336" in input and "ShellRot90" in input
+        payload = {
+            "persona": "calibrated",
+            "venue": "ICME",
+            "score_6": 5,
+            "decision": "Accept",
+            "confidence_5": 4,
+            "plain_essence": (
+                "Trained only on 128x128 crops, the model segments full 8.2-MP retinal images in one pass "
+                "using elongated oriented ellipses, per-pixel normalization, and Triton block pruning."
+            ),
+            "one_line_summary": "Clear deployment value with ShellRot90 cleanly decomposing reach vs orientation.",
+            "why_this_score": "ShellRot90 separates +0.93 pp radial reach from +0.19 pp directional alignment plus 2.9%-5.7% lower latency.",
+            "de_packaged_audit": {
+                "true_core_contributions": [
+                    "ShellRot90 intermediate control decomposing radial reach (+0.93 pp) vs coherent orientation (+0.19 pp + sparser tiles)."
+                ],
+                "packaging_or_distractions": [
+                    "Abstract lists geometry, normalization, pruning, and speedups all at once, burying the ShellRot90 takeaway."
+                ],
+            },
+            "value_alignment": "matched",
+            "human_prose_health": "crisp",
+            "top_focus_edit": "Condense Abstract around the single takeaway: reach drives most F1 gain while orientation cuts sparse compute.",
+            "one_lever_for_plus_one": "Pre-fix an anatomical scale rule on held-out datasets to explain/fix the CHASE_DB1 reversal.",
+            "ceiling_blockers": [
+                {
+                    "bucket": "CLARITY_SHIELD",
+                    "severity": "major",
+                    "issue": "CHASE_DB1 cross-dataset transfer reverses by -1.29 pp under fixed HRF ellipse scale.",
+                    "location": "§IV-C",
+                    "defense_or_exp": "Clarify vessel-width vs fixed major-axis regime boundary in §IV-C.",
+                },
+                {
+                    "bucket": "CLARITY_SHIELD",
+                    "severity": "major",
+                    "issue": "Downgrade Proposition 1",
+                    "location": "§III",
+                    "defense_or_exp": "Present Proposition 1 as an implementation lemma.",
+                },
+            ],
+        }
+        out_path.write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    out_dir = tmp_path / "panel_pdf_1call"
+    rc = rp.main([str(pdf_path), "--out-dir", str(out_dir), "--venue", "ICME"], runner=single_call_runner)
+    assert rc == 0
+    # Default MUST execute strictly 1 LLM call total (no separate Stage-2 LLM call)!
+    assert calls == ["review_calibrated.json"]
+    ac = json.loads((out_dir / "ac_triage.json").read_text(encoding="utf-8"))
+    assert ac["source"] == "single_pass_calibrated"
+    assert ac["score_6"] == 5 and ac["calibrated_score_10"] == 7.4
+    assert ac["counts"]["approved_total"] == 1
+    assert ac["counts"]["vetoed_undershrink"] == 1  # second ceiling_blocker vetoed mechanically!
+    md = (out_dir / "panel_summary.md").read_text(encoding="utf-8")
+    assert "5/6" in md and "De-Packaged 6-Point Venue Review" in md
+    assert "Plain-Language Essence" in md and "Top 1 Focus Edit" in md and "Single `+1` Score Lever" in md
+
+    # --triage-only on a single-pass calibrated directory runs in 0 LLM calls!
+    assert rp.main([str(pdf_path), "--out-dir", str(out_dir), "--venue", "ICME", "--triage-only"], runner=single_call_runner) == 0
+    assert calls == ["review_calibrated.json"]
+
+    # Astra regression checks:
+    # (a) Out-of-range scores (9/6, 99/10) are rejected cleanly
+    assert rp._normalize_parsed_review({"score_6": 9, "score_10": 99, "decision": "Accept"}, "calibrated") is None
+    assert rp._normalize_parsed_review({"score_10": 99, "decision": "Accept"}, "fair") is None
+    # (b) 5 RESTORE_STRENGTH wording items MUST NEVER crowd out a REAL_DEFECT (wrong table)!
+    triage_overflow = rp._finalize_ac_triage(
+        raw_triage={
+            "value_alignment": "undersold",
+            "calibrated_score_10": 6.2,
+            "undersold_claims": [{"id": f"US-{i}", "issue": f"Undersold point {i}"} for i in range(1, 6)],
+            "triaged_objections": [
+                {
+                    "id": "OB-FATAL",
+                    "bucket": "REAL_DEFECT",
+                    "severity": "fatal",
+                    "persona": "calibrated",
+                    "issue": "Table 2 mean 76.59% contradicts 76.74% in prose.",
+                    "canonical_home": "§4.2",
+                    "surgical_action_or_reason": "Fix the reversed AP number.",
+                }
+            ],
+        },
+        reviews=[{"persona": "calibrated", "ok": True, "score_10": 6.2}],
+        deduped_objections=[],
+        venue="ICML",
+        tier_key="frontier_ml",
+        prior_round_count=0,
+        source="single_pass_calibrated",
+    )
+    assert triage_overflow["counts"]["real_defects"] == 1
+    assert triage_overflow["approved_actions"][0]["id"] == "OB-FATAL"
+    # (c) --triage-only refuses stale review JSON if manuscript changed
+    doc2 = fitz.open()
+    p1 = doc2.new_page()
+    p1.insert_text((50, 72), "Updated manuscript v2 text.")
+    doc2.new_page()  # image-only blank page 2
+    doc2.save(str(pdf_path))
+    doc2.close()
+    extracted_v2, _, _ = rp.collect_manuscript(pdf_path)
+    assert "PDF Page 2/2: image-only" in extracted_v2
+    assert rp.main([str(pdf_path), "--out-dir", str(out_dir), "--venue", "ICME", "--triage-only"], runner=single_call_runner) == 1
+
+

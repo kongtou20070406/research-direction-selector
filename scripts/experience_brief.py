@@ -43,11 +43,31 @@ FILLER = frozenset((
     "项目 卡片 阶段 主线 分支 提交 仓库 目录 文件 工作流"
 ).split())
 _CROSS_PROJECT_INTENT_RE = re.compile(r"跨项目|他山之石|别的项目|其他项目|可迁移资产|cross[- ]project", re.I)
+_RESEARCH_CODING_RE = re.compile(
+    r"设计|开卡|立项|消融|基线|训练|开训|微调|评测|探针|算子|架构|模块|损失|正则|梯度|"
+    r"发散|收敛|过拟合|欠训练|学习率|超参|实现|编写|重构|修复|排查|报错|异常|死锁|加速|显存|吞吐|"
+    r"跑.{0,6}(?:实验|探针|基线|测试)|"
+    r"\b(?:implement|refactor|fix|debug|train|training|eval|evaluate|ablation|baseline|"
+    r"experiment|hypothesis|probe|kernel|triton|cuda|loss|gradient|optimizer|hyperparameter|"
+    r"architecture|module|script|benchmark|latency|oom)\b|"
+    r"[A-Za-z0-9_/-]+\.(?:py|sh|cu|lean)\b",
+    re.I,
+)
+_PROSE_OR_META_ONLY_RE = re.compile(
+    r"(?:补进|写|改|润色|打磨|顺一下|翻译|排版|压页).{0,10}(?:论文|正文|摘要|引言|附录|审稿|三线表|公式)|"
+    r"提升工作流的自动化和舒适度|提\s*pr\b",
+    re.I,
+)
 _PLAN_NOTE_RE = re.compile(r"[；;][^；;]*(?:拟吸纳|待验证|计划).*$")
 SECTION_AGE_RE = re.compile(r"\|\s*(?:just now|\d+[mh] ago)\s*\|")
 _KB_LINE_RE = re.compile(r"^- [A-Z]+-\d+\b")
 _PATCHES_LABEL = "Project Patches (.agents/patches/)"
 _STATE_SECTION_KEYS = ("checklist", "status", "sessions", "notebook", "patches")
+_PROTECTED_KB_TOP_K = 3
+_PROTECTED_KB_KINDS = frozenset({"dead_end", "primitive", "asset"})
+_KB_STATEMENT_LIMIT = 130
+_KB_SCOPE_LIMIT = 42
+_NOTEBOOK_TRIM_FLOOR = 300
 
 
 @cache
@@ -179,14 +199,33 @@ def _is_self_source(source: str, project_name: str) -> bool:
     return src == proj or src.startswith((f"{proj}/", f"{proj}_"))
 
 
+def _is_research_coding_prompt(prompt: str) -> bool:
+    text = (prompt or "").strip()
+    if not text or _PROSE_OR_META_ONLY_RE.search(text):
+        return False
+    return bool(_RESEARCH_CODING_RE.search(text))
+
+
+def _format_kb_entry(entry: dict) -> str:
+    stmt = _clip_decision(str(entry.get("statement", "")), _KB_STATEMENT_LIMIT)
+    scope = _clip_decision(str(entry.get("scope", "")), _KB_SCOPE_LIMIT)
+    return f"- {entry['id']}［{TYPES[entry['kind']]}］{stmt}（{scope}）"
+
+
 def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: str = "") -> list[str]:
+    if not paths:
+        return []
     knowledge = _knowledge()
     pnorm = (project_name or root.name).strip()
     resolved_root = root.resolve()
-    entries: list[dict] = []
+    resolved_regs: list[Path] = []
+    own_entries: list[dict] = []
     cross_entries: list[dict] = []
     for idx_file, path in enumerate(paths):
+        if not isinstance(path, str) or not path.strip():
+            continue
         reg_path = Path(path) if Path(path).is_absolute() else (root / path)
+        resolved_regs.append(reg_path)
         try:
             loaded = knowledge.load(reg_path)
             is_own_registry = reg_path.stem != "跨项目" and (
@@ -203,21 +242,43 @@ def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: 
             is_cross = is_shared or (item.get("kind") == "asset" and not is_self)
             cleaned = dict(item)
             cleaned["_brief_key"] = f"{idx_file}:{idx_item}:{item.get('id', '')}"
+            cleaned["_is_cross"] = is_cross
             if isinstance(cleaned.get("scope"), str):
                 cleaned["_match_scope"] = _PLAN_NOTE_RE.sub("", cleaned["scope"])
-            entries.append(cleaned)
-            if is_cross and item.get("status") == "active":
-                cross_entries.append(cleaned)
+            if is_cross:
+                if item.get("status") == "active":
+                    cross_entries.append(cleaned)
+            else:
+                own_entries.append(cleaned)
 
     # A whole Chinese run can reintroduce a discarded bigram when search tokenizes it.
     filtered = " ".join(token for token in sorted(knowledge._tokens(prompt))
                         if not (len(token) == 1 and token.isdigit())
                         and knowledge._tokens(token).isdisjoint(FILLER))
-    search_pool = [
-        {**e, "scope": e.get("_match_scope", e.get("scope", ""))} for e in entries
-    ]
-    by_key = {e["_brief_key"]: e for e in entries}
-    hits = [(sc, by_key.get(e["_brief_key"], e)) for sc, e in knowledge.search(search_pool, filtered, limit=6)]
+    own_pool = [{**e, "scope": e.get("_match_scope", e.get("scope", ""))} for e in own_entries]
+    cross_pool = [{**e, "scope": e.get("_match_scope", e.get("scope", ""))} for e in cross_entries]
+    by_key = {e["_brief_key"]: e for e in [*own_entries, *cross_entries]}
+
+    own_hits = [(sc, by_key.get(e["_brief_key"], e)) for sc, e in knowledge.search(own_pool, filtered, limit=6)] if filtered else []
+    raw_cross_hits = [(sc, by_key.get(e["_brief_key"], e)) for sc, e in knowledge.search(cross_pool, filtered, limit=6)] if filtered else []
+
+    q_toks = knowledge._tokens(filtered) if filtered else set()
+    ascii_domain_toks = {t for t in q_toks if re.fullmatch(r"[a-z][a-z0-9_.-]+", t) and len(t) >= 3}
+    qualified_cross: list[tuple[int, dict]] = []
+    for sc, ce in raw_cross_hits:
+        tag_toks = knowledge._tokens(" ".join(ce.get("tags", [])))
+        hay_toks = knowledge._tokens(f"{ce.get('statement', '')} {ce.get('_match_scope', ce.get('scope', ''))}") | tag_toks
+        if sc >= 2 or bool(q_toks & tag_toks) or bool(ascii_domain_toks & hay_toks):
+            qualified_cross.append((sc, ce))
+
+    merged = [*own_hits, *qualified_cross]
+    merged.sort(key=lambda h: (-h[0], h[1].get("kind") != "dead_end", bool(h[1].get("_is_cross")), h[1].get("id", "")))
+    hits = merged[:6]
+    if qualified_cross and len(hits) == 6 and not any(h[1].get("_is_cross") for h in hits):
+        best_cross = qualified_cross[0]
+        if best_cross[0] >= hits[-1][0]:
+            hits[-1] = best_cross
+
     if _CROSS_PROJECT_INTENT_RE.search(prompt or ""):
         seen_keys = {e["_brief_key"] for _, e in hits}
         for ce in cross_entries[:4]:
@@ -225,9 +286,29 @@ def _knowledge_rows(paths: list[str], root: Path, prompt: str, *, project_name: 
                 hits.append((1, ce))
                 seen_keys.add(ce["_brief_key"])
     hits = hits[:6]
-    hits.sort(key=lambda hit: hit[1]["kind"] != "dead_end")
-    return [f"- {entry['id']}［{TYPES[entry['kind']]}］{entry['statement']}（{entry['scope']}）"
-            for _, entry in hits]
+    if hits:
+        ranked = sorted(
+            hits,
+            key=lambda h: (
+                h[1].get("kind") not in _PROTECTED_KB_KINDS,
+                -h[0],
+                h[1].get("kind") != "dead_end",
+                h[1].get("id", ""),
+            ),
+        )
+        top_k = ranked[:_PROTECTED_KB_TOP_K]
+        tail = ranked[_PROTECTED_KB_TOP_K:]
+        top_k.sort(key=lambda h: (h[1].get("kind") != "dead_end", -h[0], h[1].get("id", "")))
+        return [_format_kb_entry(entry) for _, entry in [*top_k, *tail]]
+
+    if resolved_regs and _is_research_coding_prompt(prompt):
+        own_dead = [e for e in own_entries if e.get("status") == "active" and e.get("kind") == "dead_end"]
+        picked = list(reversed(own_dead[-2:]))
+        primary_reg = resolved_regs[0].as_posix()
+        kn_cli = KNOWLEDGE_SCRIPT.as_posix()
+        pointer = f'- 检索/入库：python "{kn_cli}" search "{primary_reg}" -q "<关键词>"（结卡用 add / ingest-markdown）'
+        return [*(_format_kb_entry(e) for e in picked), pointer]
+    return []
 
 
 _DECISION_PATH_NOISE_RE = re.compile(
@@ -412,11 +493,47 @@ def _fit(
                 sections.append("\n".join([label, *lines]))
         return "\n\n".join(filter(None, [*sections, reminder]))
 
+    def _clean_notebook_tail() -> None:
+        while notebook_lines and notebook_lines[-1].startswith("[") and notebook_lines[-1].endswith("]"):
+            notebook_lines.pop()
+
+    def _notebook_chars() -> int:
+        return sum(len(ln) + 1 for ln in notebook_lines)
+
+    protected_kb = min(_PROTECTED_KB_TOP_K, len(knowledge))
     result = render()
-    for lines in (feedback, decisions, knowledge, patch_lines, notebook_lines, normal_sessions):
+    for lines in (feedback, decisions):
         while len(result) > max_chars and lines:
             lines.pop()
             result = render()
+    while len(result) > max_chars and len(knowledge) > protected_kb:
+        knowledge.pop()
+        result = render()
+    while len(result) > max_chars and patch_lines:
+        patch_lines.pop()
+        result = render()
+    while len(result) > max_chars and notebook_lines and _notebook_chars() > _NOTEBOOK_TRIM_FLOOR:
+        rem_after_pop = _notebook_chars() - (len(notebook_lines[-1]) + 1)
+        if rem_after_pop >= _NOTEBOOK_TRIM_FLOOR:
+            notebook_lines.pop()
+            _clean_notebook_tail()
+        else:
+            keep_len = max(40, _NOTEBOOK_TRIM_FLOOR - rem_after_pop)
+            clipped = _clip_decision(notebook_lines[-1], keep_len)
+            if len(clipped) >= len(notebook_lines[-1]):
+                break
+            notebook_lines[-1] = clipped
+        result = render()
+    while len(result) > max_chars and normal_sessions:
+        normal_sessions.pop()
+        result = render()
+    while len(result) > max_chars and notebook_lines:
+        notebook_lines.pop()
+        _clean_notebook_tail()
+        result = render()
+    while len(result) > max_chars and knowledge:
+        knowledge.pop()
+        result = render()
     if len(result) > max_chars:
         # A project can supply more fixed text than the entire budget; preserve active conflict alerts within max_chars.
         conflict_section = "\n".join(["活跃并行会话（勿撞文件/GPU/Git）", *conflict_lines]) if conflict_lines else ""

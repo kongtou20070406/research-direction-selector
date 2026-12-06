@@ -93,7 +93,7 @@ def active_gpt_boost(today: datetime.date | None = None) -> dict[str, Any]:
         "effort": str(boost.get("effort") or "xhigh").strip() or "xhigh",
         "max_parallel": positive_int("max_parallel", 6),
         "max_rounds": positive_int("max_rounds", 2),
-        "full_review_panel": bool(boost.get("full_review_panel", True)),
+        "full_review_panel": bool(boost.get("full_review_panel", False)),
     }
 
 

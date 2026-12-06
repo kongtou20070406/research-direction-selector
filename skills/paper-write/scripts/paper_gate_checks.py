@@ -158,6 +158,15 @@ _HIGH_SALIENCE_CAVEAT_RE = re.compile(
     _HIGH_SALIENCE_SELF_SABOTAGE_RE.pattern + "|" + _HIGH_SALIENCE_ADVISORY_RE.pattern,
     re.I,
 )
+_HIGH_SALIENCE_UNDERSOLD_RE = re.compile(
+    r"\b(?:exploratory\s+(?:ranking|study|comparison|evaluation|result)|"
+    r"(?:in|on|for)\s+the\s+tested\s+checkpoints\b|"
+    r"implementation\s+(?:lemma|note|trick)\b|"
+    r"we\s+(?:merely\s+)?attempt\s+to\b|"
+    r"provides?\s+a\s+(?:modest|preliminary|tentative)\s+(?:gain|improvement))\b|"
+    r"探索性(?:排序|对比|观察)|仅在所测权重下|实现引理",
+    re.I,
+)
 _NEG_CHECKLIST_RE = re.compile(
     r"(?:\bzero\s+[A-Za-z][A-Za-z0-9\- ]{1,26}\s*(?:/|,|;)\s*){2,}(?:and\s+|or\s+)?zero\s+[A-Za-z][A-Za-z0-9\- ]{1,26}\b|"
     r"(?:\bno\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\s*(?:/|,|;)\s*){2,}(?:and\s+|or\s+)?no\s+[A-Za-z][A-Za-z0-9\- ]{1,24}\b",
@@ -328,6 +337,21 @@ def check_audit_scars(srcs, cfg, rep, *, strict_high_salience: bool = False):
             )
             if abs_sents:
                 checked.append(("abstract ending", abs_full, abs_sents[-2:]))
+                if not cfg.get("negative_result"):
+                    for off_u, seg_u in abs_sents:
+                        if any(p.search(seg_u) for p in allowed):
+                            continue
+                        um = _HIGH_SALIENCE_UNDERSOLD_RE.search(seg_u)
+                        if um:
+                            u_msg = (
+                                f"audit-scar  {s.path.name}:{line_of(s.text, off_u)}: undersold abstract pitch "
+                                f"('{um.group(0)}') shrinks contribution below verified evidence (`Claim < Evidence`); "
+                                "state the full verified result directly and move protocol scope once to Setup"
+                            )
+                            # Keep wording-only undersold regex advisory (no table context here; table-grounded
+                            # `undersold_claim` is enforced in `review_panel.py` and `freeze_review.py`).
+                            rep.warnings.append(u_msg)
+                            break
         if is_concl:
             concl_m = re.search(r"\\section\*?(?:\[[^\]]*\])?\{[^}]*(?:conclusion|结论)[^}]*\}", no_comments, re.I)
             concl_full = s.text[concl_m.end() :] if concl_m else s.text

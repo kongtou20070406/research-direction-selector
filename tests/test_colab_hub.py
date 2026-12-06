@@ -1233,12 +1233,43 @@ def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp
                    'primary-first', 'running', 'shared_a100', 'primary_demo', 'A100', 11111, '2026-12-03', ?)""",
                 (jid, nm, str(repo), str(out_dir / nm), rdir),
             )
-    hub["_cancel"](hub_dir, None, "job_a")
+    assert hub["_cancel"](hub_dir, None, "job_a") == 0
     assert stopped_sessions == []
     assert killed_pgs == [("shared_a100", "/content/shared_a100/jobs/job_a")]
     jmap = jobs_by_name(tmp_path)
     assert jmap["copack_a"]["status"] == "cancelled"
     assert jmap["copack_b"]["status"] == "running"
+
+    # If remote process-group kill fails on a shared VM, do NOT mark job_c cancelled silently!
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               created_at, remote_dir) VALUES ('job_c', 'copack_c', 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100',
+               'primary-first', 'running', 'shared_a100', 'primary_demo', 'A100', 11111, '2026-12-03', '/content/shared_a100/jobs/job_c')""",
+            (str(repo), str(out_dir / "copack_c")),
+        )
+    monkeypatch.setitem(hub, "_kill_remote_job_pg", lambda s, r: False)
+    assert hub["_cancel"](hub_dir, None, "job_c") == 1
+    jmap2 = jobs_by_name(tmp_path)
+    assert jmap2["copack_c"]["status"] == "running" and "cancel_failed" in jmap2["copack_c"]["last_note"]
+    assert jmap2["copack_c"]["reattach_pending"] == 1
+
+    # Once the remote VM vanishes on Google's side (probe_session_alive -> False), _reconcile reaps cancel_failed -> cancelled!
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": False)
+    with hub["_db"](hub_dir) as db:
+        hub["_reconcile"](db, hub_dir=hub_dir, spawn_workers=False)
+    jmap3 = jobs_by_name(tmp_path)
+    assert jmap3["copack_c"]["status"] == "cancelled" and "remote session gone" in jmap3["copack_c"]["last_note"]
+
+    # Real colab-pool Rich-box stderr ("Session '...' is not in the pool.") MUST be recognized by _session_missing!
+    rich_err = (
+        "╭─── Account operation failed ───╮\n"
+        "│ Session 'hub_probe_twophase_s_db69a2' is\n"
+        "│ not in the pool. Use 'pool list' to see. │\n"
+        "╰────────────────────────────────╯\n"
+    )
+    assert hub["_session_missing"](subprocess.CompletedProcess(["pool"], 1, "", rich_err)) is True
 
     # 3. P0 #6 + P1 #1: Local job receives --out-dir automatically, and input drift blocks launch.
     arg_script = repo / "req_out.py"
@@ -1408,6 +1439,203 @@ def test_v753_spawn_log_names_and_reattach_cas_note_healing(tmp_path, monkeypatc
     after_race = jobs_by_name(tmp_path)["heal_job"]
     assert after_race["runner_pid"] == 99999 and after_race["reattach_pending"] == 0
     assert after_race["last_note"] == "new watcher active"
+
+
+def test_ansi_rich_error_matchers_and_null_pid_orphan_dead_session_reaping(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out_dir = tmp_path / "out"
+
+    # 1. ANSI escape sequences + Rich box-drawing chars across wrapped stdout/stderr lines.
+    ansi_rich_missing = (
+        "\x1b[1;31m╭─── Account operation failed ───╮\x1b[0m\n"
+        "\x1b[31m│\x1b[0m Session \x1b[1m'hub_probe_twophase_s_\x1b[0m \x1b[31m│\x1b[0m\n"
+        "\x1b[31m│\x1b[0m \x1b[1mdb69a2'\x1b[0m is\n"
+        "\x1b[31m│\x1b[0m not in the pool.               \x1b[31m│\x1b[0m\n"
+        "\x1b[1;31m╰────────────────────────────────╯\x1b[0m\n"
+    )
+    assert hub["_session_missing"](subprocess.CompletedProcess(["pool"], 1, ansi_rich_missing, "warn\n")) is True
+
+    ansi_heavy_vanished = (
+        "\x1b[33m┏━━━ Colab Runtime Error ━━━┓\x1b[0m\n"
+        "\x1b[33m┃\x1b[0m Runtime 's_123' vanished  \x1b[33m┃\x1b[0m\n"
+        "\x1b[33m┗━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\x1b[0m\n"
+    )
+    assert hub["_session_missing"](subprocess.CompletedProcess(["pool"], 1, "", ansi_heavy_vanished)) is True
+
+    # Transient network disconnect wrapped in ANSI/Rich box must NOT be misclassified as missing session (I2).
+    ansi_transient = "\x1b[31m╭─ Error ─╮\n│ RuntimeError: Connection was lost. │\n╰─────────╯\x1b[0m\n"
+    assert hub["_session_missing"](subprocess.CompletedProcess(["pool"], 1, "", ansi_transient)) is False
+
+    # ANSI-colored Python traceback extraction in _extract_error_from_log.
+    ansi_log = tmp_path / "ansi_err.log"
+    ansi_log.write_text(
+        "\x1b[36m[worker]\x1b[0m Traceback (most recent call last):\n"
+        "\x1b[1;31m[worker] RuntimeError: CUDA out of memory on device 0\x1b[0m\n",
+        encoding="utf-8",
+    )
+    extracted = hub["_extract_error_from_log"](ansi_log, 1)
+    assert "RuntimeError: CUDA out of memory on device 0" in extracted
+    assert "\x1b" not in extracted
+
+    # Quota / 400 / 503 / 412 matchers in _allocate with ANSI + Rich box formatting in stdout/stderr.
+    alloc_responses = {
+        ("primary_demo", "H100"): subprocess.CompletedProcess(
+            ["pool"], 1,
+            "\x1b[31m╭─ Failed ─╮\n│ Out of compute\n│ units (400) │\n╰──────────╯\x1b[0m",
+            "warning: retrying",
+        ),
+        ("backup_demo", "H100"): subprocess.CompletedProcess(
+            ["pool"], 1, "",
+            "\x1b[31m╭─ HTTP 503 ─╮\n│ Service\n│ Unavailable │\n╰────────────╯\x1b[0m",
+        ),
+        ("primary_demo", "A100"): subprocess.CompletedProcess(
+            ["pool"], 1, "",
+            "\x1b[33m┏─ Refused ─┓\n┃ 412 Allocation\n┃ refused (capacity) ┃\n┗━━━━━━━━━━━┛\x1b[0m",
+        ),
+        ("backup_demo", "A100"): subprocess.CompletedProcess(["pool"], 0, "", ""),
+    }
+
+    def fake_alloc_cmd(command):
+        parts = shlex.split(command)
+        acc = parts[parts.index("--account") + 1]
+        gpu = parts[parts.index("--gpu") + 1]
+        return alloc_responses[(acc, gpu)]
+
+    monkeypatch.setitem(hub, "_pool_command", fake_alloc_cmd)
+    with hub["_db"](hub_dir) as db:
+        acc, tier, note = hub["_allocate"](
+            {"gpus": "H100,A100", "high_mem": 0},
+            ["primary_demo", "backup_demo"],
+            "sess_alloc_test",
+            db=db,
+            now_ts=1000.0,
+        )
+        assert (acc, tier) == ("backup_demo", "A100") and "allocated A100" in note
+        cds = {(c["account"], c["gpu"]): c["reason"] for c in hub["active_cooldowns"](db, now_ts=1000.0)}
+    assert cds[("primary_demo", "H100")] == "entitlement-400"
+    assert cds[("backup_demo", "H100")] == "503"
+    assert cds[("primary_demo", "A100")] == "412"
+
+    # 2. cancel_failed on a STILL-LIVE shared VM must NOT respawn --reattach or lose cancel_failed note!
+    killed_attempts = []
+    spawned_reattach = []
+    monkeypatch.setitem(hub, "_pid_alive", lambda pid: False)
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": None)
+    monkeypatch.setitem(hub, "_spawn", lambda *a: spawned_reattach.append(a) or SimpleNamespace(pid=55555))
+    monkeypatch.setitem(hub, "_kill_remote_job_pg", lambda s, r: killed_attempts.append((s, r)) or False)
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at, remote_dir)
+               VALUES ('cf_live', 'cf_live', 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100', 'primary-first',
+               'running', 'live_shared', 'primary_demo', 'A100', NULL, 1,
+               'cancel_failed: remote process group could not be verified terminated',
+               '2026-12-03 10:00:00', '2026-12-03 10:00:00', '/content/live_shared/jobs/cf_live')""",
+            (str(repo), str(out_dir / "cf_live")),
+        )
+        # Transient probe=None preserves cancel_failed note without overwriting it.
+        hub["_reconcile"](db, hub_dir=hub_dir, spawn_workers=True)
+    assert jobs_by_name(tmp_path)["cf_live"]["last_note"].startswith("cancel_failed:")
+    assert spawned_reattach == []
+
+    # Probe=True with failing kill still does NOT spawn --reattach; once kill succeeds, transitions to cancelled!
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": True)
+    with hub["_db"](hub_dir) as db:
+        hub["_reconcile"](db, hub_dir=hub_dir, spawn_workers=True)
+    assert spawned_reattach == [] and jobs_by_name(tmp_path)["cf_live"]["status"] == "running"
+    monkeypatch.setitem(hub, "_kill_remote_job_pg", lambda s, r: True)
+    with hub["_db"](hub_dir) as db:
+        hub["_reconcile"](db, hub_dir=hub_dir, spawn_workers=True)
+    assert jobs_by_name(tmp_path)["cf_live"]["status"] == "cancelled"
+
+    # 3. Dead-session reaping when server_inspection.complete is True + runner_pid IS NULL orphans (>5 min vs <5 min)
+    #    while preserving live unmanaged sessions (c080_*, motip_*).
+    stopped_sessions = []
+    monkeypatch.setitem(hub, "_stop_session", lambda s: stopped_sessions.append(s) or True)
+    # Even if probe_session_alive returns None (e.g. lock timeout), server_inspection.complete=True reaps vanished >5m zombies!
+    monkeypatch.setitem(hub, "probe_session_alive", lambda s, r="": None)
+    complete_pool = {
+        "threshold": 5.0,
+        "limits": {"max_per_account": 5, "max_sessions": 16},
+        "total": {"assignments": 2},
+        "server_inspection": {"complete": True, "accounts": ["primary_demo", "backup_demo"], "errors": {}},
+        "accounts": [
+            {"name": "primary_demo", "primary": True, "assignments": 1, "balance": 1500.0, "rate": 3.5},
+            {"name": "backup_demo", "primary": False, "assignments": 1, "balance": 1800.0, "rate": 3.5},
+        ],
+        "sessions": [
+            {"name": "c080_iso_vm1_1206", "account": "backup_demo", "hardware": "l4", "endpoint": "ep-c080"},
+            {"name": "motip_vm1_1206", "account": "primary_demo", "hardware": "l4", "endpoint": "ep-motip"},
+        ],
+        "server": [
+            {"session": "c080_iso_vm1_1206", "account": "backup_demo", "hardware": "l4", "endpoint": "ep-c080"},
+        ],
+    }
+    monkeypatch.setitem(hub, "fetch_pool_state", lambda *_, **__: complete_pool)
+    fresh_now = hub["_now"]()
+    with hub["_db"](hub_dir) as db:
+        db.execute(
+            "INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, idle_since, last_heartbeat) "
+            "VALUES ('dead_a100_lease', 'primary_demo', 'A100', 7200, '2026-12-03 08:00:00', NULL, 9999999999.0)"
+        )
+        # >5 min runner_pid IS NULL remote orphan on vanished session -> must be reaped!
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at, remote_dir)
+               VALUES ('orph_rem', 'orph_rem', 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100', 'primary-first',
+               'running', 'dead_a100_lease', 'primary_demo', 'A100', NULL, 0, 'allocated A100',
+               '2026-12-03 08:00:00', '2026-12-03 08:00:05', '/content/dead_a100_lease/jobs/orph_rem')""",
+            (str(repo), str(out_dir / "orph_rem")),
+        )
+        # >5 min cancel_failed sibling on vanished session -> must be reaped to 'cancelled'!
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at, remote_dir)
+               VALUES ('orph_cf', 'orph_cf', 'p', ?, 's.py', 's.py', '', '', '', ?, 'A100', 'primary-first',
+               'running', 'dead_a100_lease', 'primary_demo', 'A100', NULL, 1, 'cancel_failed: timeout',
+               '2026-12-03 08:00:00', '2026-12-03 08:00:05', '/content/dead_a100_lease/jobs/orph_cf')""",
+            (str(repo), str(out_dir / "orph_cf")),
+        )
+        # >5 min runner_pid IS NULL local orphan -> must be reaped!
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at)
+               VALUES ('orph_loc', 'orph_loc', 'p', ?, 's.py', 's.py', '', '', '', ?, 'LOCAL', 'primary-first',
+               'running', 'local_gpu', 'local', 'LOCAL', NULL, 0, 'allocated local GPU',
+               '2026-12-03 08:00:00', '2026-12-03 08:00:05')""",
+            (str(repo), str(out_dir / "orph_loc")),
+        )
+        # <5 min fresh runner_pid IS NULL job -> must NOT be reaped prematurely!
+        db.execute(
+            """INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+               script_args, out_dir, gpus, strategy, status, session, account, allocated_gpu, runner_pid,
+               reattach_pending, last_note, created_at, started_at, remote_dir)
+               VALUES ('young_null', 'young_null', 'p', ?, 's.py', 's.py', '', '', '', ?, 'L4', 'primary-first',
+               'running', 'young_sess', 'backup_demo', 'L4', NULL, 0, 'allocated L4',
+               ?, ?, '/content/young_sess')""",
+            (str(repo), str(out_dir / "young_null"), fresh_now, fresh_now),
+        )
+
+    tick_state = hub["dispatch_tick"](hub_dir, spawn_workers=False)
+    after_jobs = jobs_by_name(tmp_path)
+    assert after_jobs["orph_rem"]["status"] == "failed"
+    assert "remote session vanished" in after_jobs["orph_rem"]["last_note"]
+    assert hub["_root_error_signature"](after_jobs["orph_rem"]["last_note"]) == ""
+    assert after_jobs["orph_cf"]["status"] == "cancelled"
+    assert after_jobs["orph_loc"]["status"] == "failed"
+    assert after_jobs["young_null"]["status"] == "running"
+    assert tick_state["leases"] == []
+    # Unmanaged L4 sessions (c080_*, motip_*) are strictly untouched!
+    assert "c080_iso_vm1_1206" not in stopped_sessions
+    assert "motip_vm1_1206" not in stopped_sessions
+    assert {u["session"] for u in tick_state["unmanaged_vms"]} == {"c080_iso_vm1_1206", "motip_vm1_1206"}
+
 
 
 

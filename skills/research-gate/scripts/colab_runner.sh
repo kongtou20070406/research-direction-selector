@@ -262,7 +262,7 @@ cleanup() {
   if [[ "$NO_NOTIFY" != 1 && -f "$SCRIPT_DIR/command_center.py" ]]; then
     if [[ "$rc" == 0 ]]; then status=ok; fi
     "$PYTHON_BIN" -E -s -X utf8 -B "$SCRIPT_DIR/command_center.py" --notify-run "${NOTIFY_LABEL:-$SESSION}" \
-      --run-status "$status" --run-summary "colab_runner exit $rc ($OUT_DIR)" >/dev/null 2>&1 || true
+      --run-source colab --run-status "$status" --run-summary "colab_runner exit $rc ($OUT_DIR)" >/dev/null 2>&1 || true
   fi
   rm -rf -- "$TMP_WORK"
   exit "$rc"
@@ -666,9 +666,13 @@ while true; do
   state="" sync=""
   output=$(remote_control "$limit" poll "$offset" 2>&1) || printf '[colab_runner] Poll command failed\n' >&2
   while IFS= read -r line; do
-    case "$line" in
-      __COLAB_STATE__:*) IFS=: read -r _ offset state status <<< "$line" ;;
-      __COLAB_SYNC__:*) sync=${line#*:} ;;
+    clean_line=$line
+    if [[ "$clean_line" == *$'\x1b'* && ( "$clean_line" == *__COLAB_STATE__:* || "$clean_line" == *__COLAB_SYNC__:* ) ]]; then
+      clean_line=$(printf '%s' "$clean_line" | sed $'s/\x1b\\[[0-9;?]*[A-Za-z]//g')
+    fi
+    case "$clean_line" in
+      __COLAB_STATE__:*) IFS=: read -r _ offset state status <<< "$clean_line" ;;
+      __COLAB_SYNC__:*) sync=${clean_line#*:} ;;
       "") ;;
       *) printf '%s\n' "$line" ;;
     esac

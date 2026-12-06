@@ -618,3 +618,207 @@ def test_registered_vault_sources_fallback_for_frozen_archive_repo(tmp_path, mon
     assert "Frozen archive: do not edit FrozenArchive" in rendered
     assert not (frozen_repo / ".agents").exists()
 
+
+def test_top3_knowledge_protected_under_1500_and_1200_char_pressure(tmp_path, monkeypatch):
+    from scripts import sessions
+
+    root = tmp_path / "pressure_proj"
+    cwd = root / "src"
+    cwd.mkdir(parents=True)
+    own_reg = root / "knowledge.jsonl"
+    shared_reg = tmp_path / "跨项目.jsonl"
+
+    write(own_reg, "\n".join([
+        json.dumps({"id": "K-001", "kind": "dead_end", "statement": "alpha beta gamma 禁区路线会导致深步发散",
+                    "scope": "主实验", "status": "active", "evidence": ["card/001"], "source": "pressure_proj",
+                    "date": "2026-12-01", "tags": ["alpha", "beta"]}, ensure_ascii=False),
+        json.dumps({"id": "K-002", "kind": "primitive", "statement": "alpha beta 零偏置门控保持稳态收敛",
+                    "scope": "主实验", "status": "active", "evidence": ["card/002"], "source": "pressure_proj",
+                    "date": "2026-12-02", "tags": ["alpha"]}, ensure_ascii=False),
+        json.dumps({"id": "K-003", "kind": "dead_end", "statement": "alpha 低分次要禁区一",
+                    "scope": "支线", "status": "active", "evidence": ["card/003"], "source": "pressure_proj",
+                    "date": "2026-12-02"}, ensure_ascii=False),
+        json.dumps({"id": "K-004", "kind": "primitive", "statement": "alpha 低分次要原语二",
+                    "scope": "支线", "status": "active", "evidence": ["card/004"], "source": "pressure_proj",
+                    "date": "2026-12-02"}, ensure_ascii=False),
+    ]) + "\n")
+    write(shared_reg, json.dumps({
+        "id": "X-009", "kind": "asset", "statement": "alpha beta 跨项目融合核静态预算检查器",
+        "scope": "通用算子优化", "status": "active", "evidence": ["README.md"], "source": "other_repo",
+        "date": "2026-12-03", "tags": ["alpha", "beta"],
+    }, ensure_ascii=False) + "\n")
+
+    nb_lines = [
+        "# Shared Notebook",
+        "## Verified Core Mechanisms",
+        "- Core mechanism 1: zero-residual cancellation keeps exact fixed point across rollout steps (" + ("稳" * 70) + ")",
+        "- Core mechanism 2: orthogonal subspace projection prevents tangential drift at depth 64 (" + ("正" * 70) + ")",
+        "- Core mechanism 3: unbiased affine modulation preserves unit feature transmission at init (" + ("调" * 70) + ")",
+        "## Reusable Code & Eval Entrypoints",
+        "- Runner entrypoint: src/unified_runner.py and src/eval_suite.py with paired bootstrap CI (" + ("入" * 80) + ")",
+    ]
+    nb_text = "\n".join(nb_lines) + "\n"
+    assert len(nb_text) >= 650
+    write(root / "NOTEBOOK.md", nb_text)
+    write(root / "STATUS.md", "<!-- START -->\n- 进行中：010 进行中、011 进行中\n- 知识库：原语 8 条、禁区 12 条\n<!-- END -->\n")
+    write(root / "DECISIONS.md", "| 日期 | 决定 | 备注 |\n|---|---|---|\n| 2026-12-01 | alpha beta 历史决定 " + ("决" * 120) + " | x |\n")
+    write(root / "memory/fb1.md", "---\nname: fb1\ndescription: alpha beta 历史反馈冗长描述\ntype: feedback\n---\nalpha beta\n")
+    write(root / ".agents/patches/submit_helper.py", "# helper\n")
+
+    sessions.claim(root, "sess-a", task="Card 010 training", scope=["src/train"], resources=["gpu:0"])
+    sessions.claim(root, "sess-b", task="Paper tables", scope=["latex/"])
+    sessions.claim(root, "sess-c", task="Overlap", scope=["src/train"], force=True)
+
+    configure(root, {
+        "project": "pressure_proj",
+        "mode": "program",
+        "focus": "验证主线多步稳定性与算子吞吐优化",
+        "checklist": "- 开卡先查知识库\n- 结卡沉淀经验",
+        "notebook": "NOTEBOOK.md",
+        "status": {"file": "STATUS.md", "start": "<!-- START", "end": "<!-- END"},
+        "knowledge": ["knowledge.jsonl", str(shared_reg)],
+        "decisions": {"file": "DECISIONS.md", "recent": 1, "match": 1},
+        "memory_dir": "memory",
+    })
+
+    prof_1500 = tmp_path / "prof_1500.json"
+    prof_1500.write_text(json.dumps({"max_chars": 1500}), encoding="utf-8")
+    monkeypatch.setenv("RDS_PROFILE", str(prof_1500))
+
+    b1500 = experience_brief.build("检查 alpha beta gamma 方案", cwd)
+    assert len(b1500) <= 1500
+    for top_id in ("K-001", "K-002", "X-009"):
+        assert top_id in b1500
+    assert "⚠ CONFLICT:" in b1500
+    assert "Core mechanism 1" in b1500
+    parsed_1500 = experience_brief.parse_sections(b1500)
+    nb_kept_chars = sum(len(ln) + 1 for ln in parsed_1500["sections"]["notebook"])
+    assert nb_kept_chars >= 300
+
+    monkeypatch.delenv("RDS_PROFILE", raising=False)
+    b1200 = experience_brief.build("检查 alpha beta gamma 方案", cwd)
+    assert len(b1200) <= 1200
+    for top_id in ("K-001", "K-002", "X-009"):
+        assert top_id in b1200
+    assert "⚠ CONFLICT:" in b1200
+
+
+def test_empty_hit_research_coding_fallback_and_pointer(project, tmp_path):
+    root, cwd, cfg = project
+    write(root / "knowledge.jsonl", "\n".join([
+        json.dumps({"id": "K-001", "kind": "dead_end", "statement": "旧禁区一", "scope": "s1",
+                    "status": "active", "evidence": ["card/001"], "source": "project", "date": "2026-01-01"}, ensure_ascii=False),
+        json.dumps({"id": "K-002", "kind": "dead_end", "statement": "近期禁区二", "scope": "s2",
+                    "status": "active", "evidence": ["card/002"], "source": "project", "date": "2026-01-02"}, ensure_ascii=False),
+        json.dumps({"id": "K-003", "kind": "dead_end", "statement": "最新禁区三", "scope": "s3",
+                    "status": "active", "evidence": ["card/003"], "source": "project", "date": "2026-01-03"}, ensure_ascii=False),
+    ]) + "\n")
+
+    coding_brief = experience_brief.build("Implement a new regularizer in model_block.py and run ablation training", cwd)
+    assert "K-003［禁区］最新禁区三" in coding_brief
+    assert "K-002［禁区］近期禁区二" in coding_brief
+    assert "K-001" not in coding_brief
+    assert "knowledge.py" in coding_brief and "search" in coding_brief and "ingest-markdown" in coding_brief
+    assert (root / "knowledge.jsonl").as_posix() in coding_brief
+
+    # Even when the registry has zero dead_ends, a research/coding prompt still surfaces the actionable CLI pointer
+    empty_dead_reg = tmp_path / "only_prim.jsonl"
+    write(empty_dead_reg, json.dumps({
+        "id": "K-010", "kind": "primitive", "statement": "已验证原语", "scope": "s",
+        "status": "active", "evidence": ["card/010"], "source": "project", "date": "2026-01-05",
+    }, ensure_ascii=False) + "\n")
+    configure(root, {**cfg, "knowledge": [str(empty_dead_reg)]})
+    ptr_only = experience_brief.build("设计下一张实验卡验证新的超参学习率调度", cwd)
+    assert empty_dead_reg.as_posix() in ptr_only and "knowledge.py" in ptr_only
+
+
+def test_natural_cross_project_surfacing_and_lexical_recall(tmp_path):
+    repo = tmp_path / " alpha_repo".strip()
+    repo.mkdir()
+    own_reg = repo / "knowledge.jsonl"
+    cross_reg = tmp_path / "跨项目.jsonl"
+
+    # 6 own entries with low score=1 on generic shared token "算子", trying to crowd out cross-project hits
+    own_rows = [
+        {"id": f"K-00{i}", "kind": "primitive", "statement": f"内部算子记录 {i}", "scope": "local",
+         "status": "active", "evidence": [f"card/00{i}"], "source": "alpha_repo", "date": "2026-12-01"}
+        for i in range(1, 7)
+    ]
+    write(own_reg, "\n".join(json.dumps(r, ensure_ascii=False) for r in own_rows) + "\n")
+    write(cross_reg, "\n".join([
+        json.dumps({"id": "X-021", "kind": "asset", "statement": "块稀疏多模式融合核模板",
+                    "scope": "2D 稀疏注意力加速", "status": "active", "evidence": ["kernel.py"],
+                    "source": "other_proj", "date": "2026-12-04", "tags": ["triton", "block-sparse"]}, ensure_ascii=False),
+        json.dumps({"id": "X-039", "kind": "practice", "statement": "阻尼与零残差不动点可避免盲目多轮漂移",
+                    "scope": "通用循环推理", "status": "active", "evidence": ["note.md"],
+                    "source": "other_proj", "date": "2026-12-04", "tags": ["零残差", "不动点"]}, ensure_ascii=False),
+    ]) + "\n")
+    configure(repo, {"project": "alpha_repo", "knowledge": ["knowledge.jsonl", str(cross_reg)], "checklist": "- 规范"})
+
+    # Without saying "他山之石" or "跨项目", tag + compound subtoken ("block_sparse" -> "block", "sparse") surfaces X-021
+    b_triton = experience_brief.build("写一个 block_sparse triton 算子", repo)
+    assert "X-021" in b_triton
+
+    # Bilingual technical expansion ("damped residual fixpoint" -> 阻尼 / 残差 / 不动点) surfaces X-039 naturally
+    b_bilingual = experience_brief.build("check damped residual fixpoint stability", repo)
+    assert "X-039" in b_bilingual
+
+    # File extension ".py" must not spuriously match unrelated "kernel.py" entries
+    b_py = experience_brief.build("看看 unrelated_widget.py", repo)
+    assert "X-021" not in b_py
+
+
+def test_knowledge_ingest_markdown_and_from_card_cli(tmp_path, capsys):
+    kn = experience_brief._knowledge()
+    local_reg = tmp_path / "proj.jsonl"
+    shared_reg = tmp_path / "跨项目.jsonl"
+
+    card_md = tmp_path / "048_ablation_demo.md"
+    write(card_md, "\n".join([
+        "# 卡片 048：示例实验",
+        "",
+        "## 结卡沉淀",
+        "",
+        "- **保留的原语**：",
+        "  - 零偏置门控在深步保持稳定｜范围：DemoEnv s42",
+        "- **排除的做法**：",
+        "  - 无阻尼大步长导致发散｜范围：DemoEnv T=64",
+        "- **跨项目可复用**：",
+        "  - 单进程随机穿插配对测速消除缓存冷热偏差｜范围：通用 CPU 延迟评测",
+    ]) + "\n")
+
+    assert kn.main([
+        "ingest-markdown", str(local_reg), "--from-card", str(card_md),
+        "--shared-file", str(shared_reg), "--source", "demo_proj", "--require-filled",
+    ]) == 0
+    out1 = capsys.readouterr().out
+    assert "KNOWLEDGE_INGEST" in out1 and '"K-001"' in out1 and '"K-002"' in out1 and '"X-001"' in out1
+
+    # Re-running via `add --from-card` is idempotent and backward-compatible
+    assert kn.main([
+        "add", str(local_reg), "--from-card", str(card_md),
+        "--shared-file", str(shared_reg), "--source", "demo_proj",
+    ]) == 0
+    out2 = capsys.readouterr().out
+    assert '"exists": ["K-001", "K-002", "X-001"]' in out2
+
+    # Ingesting NOTEBOOK.md extracts Verified Core Mechanisms & Pitfalls while skipping entrypoints
+    nb_md = tmp_path / "NOTEBOOK.md"
+    write(nb_md, "\n".join([
+        "# Project Notebook",
+        "## Verified Core Mechanisms",
+        "- Orthogonal projection prevents tangential drift｜范围：All envs",
+        "## Reusable Code & Eval Entrypoints",
+        "- Main runner: src/run.py",
+        "## Pitfalls & Dead Ends",
+        "- Unbounded step size diverges at T=256",
+    ]) + "\n")
+    assert kn.main(["ingest-markdown", str(local_reg), str(nb_md), "--source", "demo_proj"]) == 0
+    capsys.readouterr()
+
+    local_entries = kn.load(local_reg)
+    assert len(local_entries) == 4
+    assert all("src/run.py" not in e["statement"] for e in local_entries)
+    assert kn.main(["check", str(local_reg), str(shared_reg)]) == 0
+
+

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -111,6 +112,7 @@ def probe_arrays(
     *,
     max_r2_gap: float = 0.15,
     max_corr_gap: float = 0.25,
+    max_abs_shortcut_r2: float = 0.85,
 ) -> dict:
     import numpy as np
 
@@ -129,6 +131,9 @@ def probe_arrays(
     step_reports = []
     worst_r2_gap = 0.0
     worst_corr_gap = 0.0
+    worst_abs_policy_r2 = 0.0
+    worst_abs_future_r2 = 0.0
+    nonfinite = False
     for idx in probe_idx:
         ds_tr = s_train[:, idx + 1] - s_train[:, 0]
         ds_ev = s_eval[:, idx + 1] - s_eval[:, 0]
@@ -152,8 +157,14 @@ def probe_arrays(
         corr_ev = _max_abs_corr(a_eval[:, idx], ds_ev)
         r2_gap = max(r2_policy_tr - r2_policy_ev, r2_future_tr - r2_future_ev)
         corr_gap = pre_corr_tr - pre_corr_ev
-        worst_r2_gap = max(worst_r2_gap, r2_gap)
-        worst_corr_gap = max(worst_corr_gap, corr_gap)
+        vals = (r2_policy_tr, r2_policy_ev, r2_future_tr, r2_future_ev, pre_corr_tr, pre_corr_ev, corr_tr, corr_ev)
+        if not all(math.isfinite(float(v)) for v in vals):
+            nonfinite = True
+        else:
+            worst_r2_gap = max(worst_r2_gap, r2_gap)
+            worst_corr_gap = max(worst_corr_gap, corr_gap)
+            worst_abs_policy_r2 = max(worst_abs_policy_r2, r2_policy_tr, r2_policy_ev)
+            worst_abs_future_r2 = max(worst_abs_future_r2, r2_future_tr, r2_future_ev)
         step_reports.append({
             "step": int(idx + 1),
             "train_policy_r2": round(r2_policy_tr, 4),
@@ -165,13 +176,26 @@ def probe_arrays(
             "train_step_action_disp_corr": round(corr_tr, 4),
             "eval_step_action_disp_corr": round(corr_ev, 4),
         })
-    ok = worst_r2_gap <= max_r2_gap and worst_corr_gap <= max_corr_gap
+    ok = (
+        (not nonfinite)
+        and worst_r2_gap <= max_r2_gap
+        and worst_corr_gap <= max_corr_gap
+        and worst_abs_policy_r2 <= max_abs_shortcut_r2
+        and worst_abs_future_r2 <= max_abs_shortcut_r2
+    )
     return {
         "ok": ok,
         "horizon_checked": int(t_steps),
         "worst_action_r2_gap": round(worst_r2_gap, 4),
         "worst_action_disp_corr_gap": round(worst_corr_gap, 4),
-        "thresholds": {"max_r2_gap": max_r2_gap, "max_corr_gap": max_corr_gap},
+        "worst_abs_policy_r2": round(worst_abs_policy_r2, 4),
+        "worst_abs_future_action_r2": round(worst_abs_future_r2, 4),
+        "nonfinite_detected": nonfinite,
+        "thresholds": {
+            "max_r2_gap": max_r2_gap,
+            "max_corr_gap": max_corr_gap,
+            "max_abs_shortcut_r2": max_abs_shortcut_r2,
+        },
         "steps": step_reports,
     }
 
@@ -308,6 +332,15 @@ def check_tuning_stall(
     stage_norm = (stage or "").strip().lower()
     epistemic_mode = "paper" if (mode_norm == "paper" or stage_norm in {"stage2", "paper"}) else "solve"
     win = max(1, int(window))
+    if any(not math.isfinite(float(s)) for s in scores):
+        return {
+            "ok": False,
+            "mode": "tuning_stall",
+            "epistemic_mode": epistemic_mode,
+            "runs": len(scores),
+            "error": "non-finite (NaN/Inf) metric in stall history",
+            "action": "fix NaN/Inf metric values before evaluating stall history",
+        }
     if len(scores) < win + 1:
         res: dict[str, Any] = {
             "ok": True,

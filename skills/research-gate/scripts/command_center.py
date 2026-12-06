@@ -36,6 +36,41 @@ CONTRIB = "proj-alpha成果库/90-自动生成/外部投稿合并建议"
 LOCAL_GPU_FILE = "local_gpu_status.json"
 FAILED = {"fail", "failed", "error", "失败"}
 INACTIVE_STATUSES = {"paused", "archived"}
+_COLAB_NAME_RE = re.compile(r"^(?:colab[_-]|hub_)", re.I)
+_COLAB_SUMMARY_RE = re.compile(r"^(?:colab\b|colab_runner\b)|\bcolab_runner\b", re.I)
+
+
+def _is_colab_run_record(name: str, summary: str = "", source: str = "") -> bool:
+    if str(source or "").strip().lower() == "colab":
+        return True
+    n = str(name or "").strip()
+    s = str(summary or "").strip()
+    return bool(_COLAB_NAME_RE.search(n) or _COLAB_SUMMARY_RE.search(s))
+
+
+def _is_telemetry_only_gpu_record(info: dict) -> bool:
+    st = str(info.get("status") or "").strip().lower()
+    sm = str(info.get("summary") or "").strip()
+    return st in {"busy", "idle", "unknown"} or sm.startswith("实时监测")
+
+
+def _sanitize_local_gpu_record(info: dict) -> dict:
+    if not isinstance(info, dict) or not info:
+        return {}
+    if _is_colab_run_record(info.get("name", ""), info.get("summary", ""), info.get("source", "")):
+        return {}
+    return dict(info)
+
+
+def _ts_diff_sec(older: str, newer: str) -> float:
+    if not older or not newer:
+        return 0.0
+    try:
+        t0 = datetime.fromisoformat(older.replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(newer.replace("Z", "+00:00"))
+        return (t1 - t0).total_seconds()
+    except (ValueError, TypeError):
+        return 0.0
 
 
 def _load_sibling(name):
@@ -284,9 +319,9 @@ def paper_debt(vault, config, library):
 
 
 def local_gpu_banner(data):
-    info = read_json(data / LOCAL_GPU_FILE)
+    info = _sanitize_local_gpu_record(read_json(data / LOCAL_GPU_FILE))
     name = str(info.get("name") or "").strip()
-    if not name:
+    if not name or _is_telemetry_only_gpu_record(info):
         return ""
     status = str(info.get("status") or "ok").strip()
     summary = " ".join(str(info.get("summary") or "").split())[:48]
@@ -327,28 +362,36 @@ def north_star_actions(vault, projects, today):
     return actions
 
 
-def colab_status(boards, *, hub_board=""):
+def colab_status(boards, *, hub_board="", colab_state=None):
     candidates = []
     for board in boards:
         cu = re.search(r"(?im)^(?:Colab.*?[：:]\s*)?(?:剩余\s*)?`?(\d[\d,]*(?:\.\d+)?)\s*CU\b", board)
         active = re.search(r"(?i)(?:活跃实例\s*[：:]?\s*|Active:\s*)`?(\d+)", board)
         updated = re.search(r"(?im)^Updated:\s*`?(\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", board)
         if cu or active:
-            candidates.append((updated[1].replace("T", " ") if updated else "", False,
+            candidates.append((updated[1].replace("T", " ") if updated else "", False, "",
                                cu[1] if cu else "—", active[1] if active else "—"))
     summary = re.search(r"(?m)^> 更新 (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)[^\n]*", hub_board)
     if summary:
         cu = re.search(r"剩余\s+`?([\d,.]+)\s+CU", summary[0])
         active = re.search(r"活跃实例\s+`?(\d+)", summary[0])
+        queued_m = re.search(r"排队\s+`?(\d+)", summary[0])
         if cu or active:
-            candidates.append((summary[1], True, cu[1] if cu else "—", active[1] if active else "—"))
-    _, is_hub, cu, active = max(candidates, default=("", False, "—", "—"))
+            candidates.append((summary[1], True, queued_m[1] if queued_m else "",
+                               cu[1] if cu else "—", active[1] if active else "—"))
+    if isinstance(colab_state, dict) and (colab_state.get("total_cu") is not None or colab_state.get("accounts")):
+        st_updated = str(colab_state.get("updated") or "").replace("T", " ")
+        st_cu = f"{float(colab_state['total_cu']):.2f}" if colab_state.get("total_cu") is not None else "—"
+        st_active = str(colab_state.get("active_vms", "—"))
+        st_queued = str(colab_state.get("queued", 0)) if colab_state.get("queued") is not None else ""
+        if not summary and st_updated:
+            candidates.append((st_updated, False, st_queued, st_cu, st_active))
+    _, is_hub, queued_str, cu, active = max(candidates, default=("", False, "", "—", "—"))
     quota = f"{cu} CU" if cu != "—" else "—"
     banner = f"Colab 剩余 {quota} · 活跃实例 {active}"
+    if queued_str:
+        banner += f" · 排队 {queued_str}"
     if is_hub:
-        queued = re.search(r"排队\s+`?(\d+)", summary[0])
-        if queued:
-            banner += f" · 排队 {queued[1]}"
         banner += " " + link(COLAB_HUB_BOARD, "调度台")
     return banner
 
@@ -415,26 +458,29 @@ def wait_for_gpu_idle(*, max_util: int = 15, max_mem_mib: int = 4096, poll_sec: 
             sleeper(poll_sec)
 
 
-def record_local_run(vault, name, status, summary="", *, duration_s=None, notify_user=True, today=None):
+def record_local_run(vault, name, status, summary="", *, duration_s=None, notify_user=True, today=None, source="local"):
+    clean_summary = " ".join((summary or "").split())[:240]
+    is_colab = _is_colab_run_record(name, clean_summary, source)
+    dur = f" ({round(duration_s, 1)}s)" if duration_s is not None else ""
+    toast_prefix = "Colab 任务" if is_colab else "本地任务"
     if vault is None:
         if notify_user:
-            dur = f" ({round(duration_s, 1)}s)" if duration_s is not None else ""
-            notify_windows(f"本地任务 {status.upper()}：{name}{dur}", " ".join((summary or "").split())[:240])
+            notify_windows(f"{toast_prefix} {status.upper()}：{name}{dur}", clean_summary)
         return None
-    data = vault / "知识库" / "_数据"
-    data.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "name": name,
-        "status": status,
-        "summary": " ".join((summary or "").split())[:240],
-        "gpu": query_gpu_brief(),
-        "duration_s": round(duration_s, 1) if duration_s is not None else None,
-        "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    (data / LOCAL_GPU_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if not is_colab:
+        data = vault / "知识库" / "_数据"
+        data.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "name": name,
+            "status": status,
+            "summary": clean_summary,
+            "gpu": query_gpu_brief(),
+            "duration_s": round(duration_s, 1) if duration_s is not None else None,
+            "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        (data / LOCAL_GPU_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if notify_user:
-        dur = f" ({payload['duration_s']}s)" if payload["duration_s"] is not None else ""
-        notify_windows(f"本地任务 {status.upper()}：{name}{dur}", payload["summary"] or "已刷新科研指挥台")
+        notify_windows(f"{toast_prefix} {status.upper()}：{name}{dur}", clean_summary or "已刷新科研指挥台")
     return write_dashboard(vault, today=today or date.today())
 
 
@@ -626,26 +672,54 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
 
     breakdown = "、".join(f"{name} {count}" for name, count in sorted(counts.items()))
     knowledge = f"知识库 {sum(counts.values())} 条有效记录" + (f"（{breakdown}）" if breakdown else "")
-    gpu_info = read_json(data / LOCAL_GPU_FILE)
+    gpu_info = _sanitize_local_gpu_record(read_json(data / LOCAL_GPU_FILE))
     gpu_line = local_gpu_banner(data)
     hub_board = read_text(vault / (COLAB_HUB_BOARD + ".md"))
     colab_snap = _load_colab_snapshot(vault, boards, hub_board)
+    telemetry_only = _is_telemetry_only_gpu_record(gpu_info)
+    last_job_name = "" if telemetry_only else str(gpu_info.get("name") or "").strip()
+    last_job_status = "" if telemetry_only else str(gpu_info.get("status") or "").strip()
+    last_run_updated = str(gpu_info.get("updated") or "")
+    if gpu_info:
+        gpu_info["last_job_name"] = last_job_name
+        gpu_info["last_job_status"] = last_job_status
+        if last_run_updated:
+            gpu_info["last_run_updated"] = last_run_updated
+        if telemetry_only:
+            gpu_info.pop("name", None)
     if isinstance(colab_snap.get("local_gpu"), dict):
         lg = colab_snap["local_gpu"]
         merged_gpu = dict(gpu_info)
-        last_run_updated = str(gpu_info.get("updated") or "")
+        merged_gpu["last_job_name"] = last_job_name
         metrics_updated = str(colab_snap.get("updated") or "")
         if last_run_updated:
             merged_gpu["last_run_updated"] = last_run_updated
         if metrics_updated:
             merged_gpu["metrics_updated"] = metrics_updated
+        if (
+            last_job_status.lower() == "running"
+            and lg.get("telemetry_ok")
+            and str(lg.get("status") or "").lower() == "idle"
+            and not lg.get("active_job")
+            and _ts_diff_sec(last_run_updated, metrics_updated) >= 300.0
+        ):
+            last_job_status = "stale"
+        merged_gpu["last_job_status"] = last_job_status
         for k in ("util_pct", "mem_used_mib", "mem_total_mib", "temp_c", "active_job", "queued", "telemetry_ok"):
             if k in lg:
                 merged_gpu[k] = lg[k]
-        if lg.get("name") and not merged_gpu.get("name"):
-            merged_gpu["name"] = lg["name"]
+        if lg.get("name"):
+            merged_gpu["device_name"] = lg["name"]
+        if telemetry_only:
+            merged_gpu.pop("name", None)
         if lg.get("status"):
             merged_gpu["status"] = lg["status"]
+        if lg.get("active_job"):
+            merged_gpu["active_local_job"] = lg["active_job"]
+        elif last_job_status.lower() == "running" and last_job_name:
+            merged_gpu["active_local_job"] = last_job_name
+        else:
+            merged_gpu["active_local_job"] = ""
         # Drop stale local_gpu_status.json live-telemetry strings when newer colab_hub metrics arrived.
         if metrics_updated and (not last_run_updated or metrics_updated > last_run_updated):
             if str(merged_gpu.get("summary") or "").startswith("实时监测"):
@@ -656,7 +730,7 @@ def _collect_dashboard(vault, *, today, doctor_json=None):
         if latest_updated:
             merged_gpu["updated"] = latest_updated
         gpu_info = merged_gpu
-    colab_line = colab_status(boards, hub_board=hub_board)
+    colab_line = colab_status(boards, hub_board=hub_board, colab_state=colab_snap)
     if colab_line.endswith("— · 活跃实例 —") and colab_snap.get("total_cu") is not None:
         colab_line = f"Colab 剩余 {float(colab_snap['total_cu']):.2f} CU · 活跃实例 {colab_snap.get('active_vms', 0)} · 排队 {colab_snap.get('queued', 0)}"
 
@@ -901,6 +975,8 @@ def build_parser():
     parser.add_argument("--doctor-json", type=Path)
     parser.add_argument("--today", type=date.fromisoformat, default=date.today())
     parser.add_argument("--notify-run", help="record a local GPU run result and refresh the command center")
+    parser.add_argument("--run-source", choices=("local", "colab"), default="local",
+                        help="origin of --notify-run; colab refreshes dashboard without overwriting local_gpu_status.json")
     parser.add_argument("--run-status", choices=("ok", "fail", "running"), default="ok")
     parser.add_argument("--run-summary", default="")
     parser.add_argument("--no-toast", action="store_true")
@@ -945,7 +1021,7 @@ def main(argv=None):
                            gpu_max_util=args.gpu_max_util, gpu_max_mem_mib=args.gpu_max_mem_mib)
     if args.notify_run:
         out = record_local_run(vault, args.notify_run, args.run_status, args.run_summary,
-                               notify_user=not args.no_toast, today=args.today)
+                               notify_user=not args.no_toast, today=args.today, source=args.run_source)
         print(out)
         return 0
     out = write_dashboard(vault, today=args.today, doctor_json=args.doctor_json,

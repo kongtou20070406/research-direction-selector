@@ -699,7 +699,9 @@ def _eval_workflow_hot_updates(
     lines = [header]
     for u in unseen:
         d = f"{u['date']} " if u.get("date") else ""
-        lines.append(f"- {d}[{u['id']}] {u['summary']}")
+        s_txt = str(u.get("summary") or "").strip()
+        s_short = s_txt if len(s_txt) <= 160 else (s_txt[:157].rstrip() + "...")
+        lines.append(f"- {d}[{u['id']}] {s_short}")
     base = read_root if (read_root is not None and read_root.is_dir()) else SOURCE_ROOT
     for sname in changed_skills:
         spath = str((base / sname / "SKILL.md").resolve()).replace("\\", "/")

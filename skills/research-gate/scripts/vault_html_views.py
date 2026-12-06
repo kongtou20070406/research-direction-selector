@@ -140,17 +140,28 @@ $("#meta").innerHTML = meta.join('<span class="sep"></span>');
 
 /* local GPU model: live metrics from colab.local_gpu, last local run from gpu */
 const pick = (...xs) => { for (const x of xs) if (x !== undefined && x !== null && x !== "") return x; return null; };
+const CC_ZH = {busy: "外部占用", unknown: "遥测缺失", cancelled: "已取消", canceled: "已取消", salvaged: "已抢救", fail: "失败", stale: "已失联"};
+const CC_TONE = {busy: "warn", unknown: "mute", cancelled: "mute", canceled: "mute", salvaged: "warn", stale: "mute"};
+const ccZh = s => { const k = String(s == null ? "" : s).toLowerCase(); return CC_ZH[k] || zh(s); };
+const ccBadge = (s, fallbackTone) => {
+  const k = String(s == null ? "" : s).toLowerCase();
+  return badge(ccZh(s), CC_TONE[k] || fallbackTone || toneOf(s), s);
+};
+const rawLastJobName = G.last_job_name != null ? G.last_job_name : (G.name || "");
+const rawLastJobSt = G.last_job_status != null ? G.last_job_status : (G.status || "");
+const rawDevSt = String(pick(LG.status, G.status) || "");
+const activeLocalJob = pick(LG.active_job, G.active_local_job) || (/^run/i.test(rawLastJobSt) && rawDevSt.toLowerCase() !== "idle" ? rawLastJobName : "") || "";
 const lg = {
-  device: pick(LG.name, G.gpu) || "",
-  status: String(pick(LG.status, G.status) || ""),
+  device: pick(LG.name, G.device_name, G.gpu) || "",
+  status: activeLocalJob && rawDevSt.toLowerCase() === "busy" ? "running" : rawDevSt,
   util: num(pick(LG.util_pct, G.util_pct)),
   memUsed: num(pick(LG.mem_used_mib, G.mem_used_mib)),
   memTotal: num(pick(LG.mem_total_mib, G.mem_total_mib)),
   temp: num(pick(LG.temp_c, G.temp_c)),
-  job: pick(LG.active_job, G.active_local_job) || (/run/i.test(G.status || "") ? G.name : "") || "",
+  job: activeLocalJob,
   queued: num(pick(LG.queued, G.queued_local_count)) || 0,
 };
-lg.known = !!(lg.device || lg.util != null || G.name || lg.job);
+lg.known = !!(lg.device || lg.util != null || rawLastJobName || lg.job);
 lg.memPct = lg.memUsed != null && lg.memTotal ? lg.memUsed / lg.memTotal * 100 : null;
 const utilTone = v => v == null ? "mute" : v >= 90 ? "warn" : v >= 60 ? "info" : "ok";
 const tempTone = v => v == null ? "mute" : v >= 86 ? "err" : v >= 78 ? "warn" : "ok";
@@ -161,20 +172,22 @@ const statusCat = s => {
   s = String(s || "").toLowerCase();
   if (/run|active|start/.test(s)) return "running";
   if (/queue|pend|wait|submit/.test(s)) return "queued";
-  if (/fail|err|kill|abort|timeout|crash|cancel/.test(s)) return "failed";
+  if (/fail|err|kill|abort|timeout|crash|cancel|salvag/.test(s)) return "failed";
   if (/done|finish|success|complet|^ok$/.test(s)) return "done";
   return "other";
 };
 const CAT_TONE = {running: "info", queued: "warn", done: "ok", failed: "err", other: "mute"};
 const jobs = (C.jobs || []).map(j => Object.assign({}, j, {_local: isLocal(j), _cat: statusCat(j.status)}));
+let injectedLocalRunning = 0;
 if (lg.job && !jobs.some(j => j._local && j._cat === "running")) {
   jobs.unshift({id: "local", project: "本机", name: lg.job, status: "running", gpu: lg.device, account: "LOCAL", note: "来自本机 GPU 快照", _local: true, _cat: "running"});
+  injectedLocalRunning = 1;
 }
 const runningN = jobs.filter(j => j._cat === "running").length;
 const queuedN = jobs.filter(j => j._cat === "queued").length;
-const runningTotal = C.running_total != null ? (num(C.running_total) || 0) : runningN;
+const runningTotal = C.running_total != null ? Math.max(runningN, (num(C.running_total) || 0) + injectedLocalRunning) : runningN;
 const queuedTotal = C.queued_total != null ? (num(C.queued_total) || 0) : queuedN;
-const jobsTotal = C.jobs_total != null ? (num(C.jobs_total) || jobs.length) : jobs.length;
+const jobsTotal = C.jobs_total != null ? (num(C.jobs_total) || 0) + injectedLocalRunning : jobs.length;
 const jobsTruncated = Boolean(C.jobs_truncated) || jobsTotal > jobs.length;
 const unmanagedN = (C.unmanaged_vms || []).length;
 const localExternalBusy = (!lg.job && lg.status.toLowerCase() === "busy") ? 1 : 0;
@@ -330,7 +343,7 @@ if (!lg.known) {
   </div>`;
   const memFoot = lg.memTotal ? `总量 ${fmt(lg.memTotal / 1024, 1)} GiB` : "";
   const memVal = lg.memUsed != null ? fmt(lg.memUsed / 1024, 1) : "—";
-  const last = G.name ? `${esc(G.name)} ${stBadge(G.status || "")}${G.duration_s != null ? ` <span class="faint mono">${esc(fmt(G.duration_s, 0))}s</span>` : ""}` : "—";
+  const last = rawLastJobName ? `${esc(rawLastJobName)} ${rawLastJobSt ? ccBadge(rawLastJobSt) : ""}${G.duration_s != null ? ` <span class="faint mono">${esc(fmt(G.duration_s, 0))}s</span>` : ""}` : "—";
   $("#gpu-body").innerHTML = `<div class="gauges">
       ${gauge("利用率", lg.util != null ? fmt(lg.util) : "—", lg.util != null ? "%" : "", lg.util || 0, utilTone(lg.util), lg.util != null && lg.util >= 90 ? "高负载" : "")}
       ${gauge("显存", memVal, lg.memUsed != null ? "GiB" : "", lg.memPct || 0, lg.memPct == null ? "mute" : lg.memPct >= 90 ? "err" : lg.memPct >= 75 ? "warn" : "info", memFoot)}
@@ -339,12 +352,12 @@ if (!lg.known) {
     <dl class="kv">
       <dt>在跑任务</dt><dd>${lg.job ? `<b>${esc(lg.job)}</b> ${badge("运行中", "info")}` : '<span class="muted">无</span>'}</dd>
       <dt>本机排队</dt><dd>${lg.queued ? badge(`${lg.queued} 个等待`, "warn") : '<span class="muted">0</span>'}</dd>
-      <dt>设备状态</dt><dd>${lg.status ? stBadge(lg.status) : "—"}</dd>
+      <dt>设备状态</dt><dd>${lg.status ? ccBadge(lg.status) : "—"}</dd>
       <dt>最近任务</dt><dd>${last}</dd>
       ${G.summary ? `<dt>摘要</dt><dd class="muted">${esc(G.summary)}</dd>` : ""}
       ${G.gpu && G.gpu !== lg.device ? `<dt>硬件快照</dt><dd class="mono">${esc(G.gpu)}</dd>` : ""}
       <dt>遥测更新</dt><dd class="mono muted">${esc(G.metrics_updated || C.updated || G.updated || "—")}</dd>
-      ${G.last_run_updated && G.last_run_updated !== (G.metrics_updated || C.updated) ? `<dt>最近托管记录</dt><dd class="mono muted">${esc(G.last_run_updated)}</dd>` : ""}
+      ${rawLastJobName && G.last_run_updated && G.last_run_updated !== (G.metrics_updated || C.updated) ? `<dt>最近托管记录</dt><dd class="mono muted">${esc(G.last_run_updated)}</dd>` : ""}
     </dl>`;
 }
 
@@ -375,7 +388,7 @@ if (!accounts.length && C.total_cu == null) {
         <div class="num mono">${a.rate != null ? fmt(a.rate, 2) + "/h" : "—"}</div>
         <div class="num mono">${esc(a.hours || "—")}</div>
       </div>`;
-    }).join("")}${(C.cooldowns && C.cooldowns.length) ? `<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="faint" style="font-size:11.5px">档位熔断冷却：</span>${C.cooldowns.map(cd => badge(`${cd.account}/${cd.gpu} 剩 ${Math.max(1, Math.ceil((num(cd.remaining_sec) || 0) / 60))}m (${cd.reason || "503"})`, "warn")).join("")}</div>` : ""}${(C.unmanaged_vms && C.unmanaged_vms.length) ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="faint" style="font-size:11.5px">外部在跑实例：</span>${C.unmanaged_vms.map(v => badge(`${v.session} · ${v.account}/${v.gpu || "GPU"}`, "info")).join("")}</div>` : ""}${(C.orphans && C.orphans.length) ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="faint" style="font-size:11.5px">孤儿计费告警：</span>${C.orphans.map(o => badge(`${o.endpoint || "?"} · ${o.account || "?"}/${String(o.hardware || "").toUpperCase()}`, "bad")).join("")}</div>` : ""}`;
+    }).join("")}${(C.cooldowns && C.cooldowns.length) ? `<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="faint" style="font-size:11.5px">档位熔断冷却：</span>${C.cooldowns.map(cd => badge(`${cd.account}/${cd.gpu} 剩 ${Math.max(1, Math.ceil((num(cd.remaining_sec) || 0) / 60))}m (${cd.reason || "503"})`, "warn")).join("")}</div>` : ""}${(C.unmanaged_vms && C.unmanaged_vms.length) ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="faint" style="font-size:11.5px">外部在跑实例：</span>${C.unmanaged_vms.map(v => badge(`${v.session} · ${v.account}/${v.gpu || "GPU"}`, "info")).join("")}</div>` : ""}${(C.orphans && C.orphans.length) ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="faint" style="font-size:11.5px">孤儿计费告警：</span>${C.orphans.map(o => badge(`${o.endpoint || "?"} · ${o.account || "?"}/${String(o.hardware || "").toUpperCase()}`, "err")).join("")}</div>` : ""}`;
 }
 
 /* leases */
@@ -404,7 +417,7 @@ function renderJobs() {
     <td class="id">${hl(j.id, jQuery)}</td>
     <td>${j._local ? badge("LOCAL", "violet") : badge("Colab", "info")}</td>
     <td><b>${hl(j.project || "—", jQuery)}</b> <span class="faint">/</span> ${hl(j.name || "", jQuery)}</td>
-    <td>${badge(zh(j.status), CAT_TONE[j._cat], j.status)}</td>
+    <td>${ccBadge(j.status, CAT_TONE[j._cat])}</td>
     <td class="mono">${hl(j.gpu || "—", jQuery)}</td>
     <td class="mono">${hl(j.account || "—", jQuery)}</td>
     <td class="muted" style="max-width:340px">${hl(j.note || "", jQuery)}</td>

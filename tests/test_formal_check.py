@@ -701,3 +701,384 @@ def test_layer4_live_proofline_v17_zero_gpu_blueprint_and_triton_cli(tmp_path):
     assert proc_inf_strict.returncode == 1
     assert _strict_json_loads(proc_inf_strict.stdout)["ok"] is False
     assert not list(pkg.rglob("*.pyc")) and not list(pkg.rglob("__pycache__"))
+
+
+def test_layer4_stub_emit_tensorlean_and_verify_ptx_strict_matrix(tmp_path, monkeypatch):
+    """Pure-CPU stub test covering --emit-tensorlean, fp_error_bound, trace_error, and verify-ptx --strict rules."""
+    import types
+
+    seen_bp_kwargs: dict[str, object] = {}
+
+    def fake_plan_blueprint(*_args, **kwargs):
+        seen_bp_kwargs.update(kwargs)
+        tl_spec = (
+            "-- Auto-generated Spec.KernelSpec skeleton\nnamespace Spec_Stub\nend Spec_Stub\n"
+            if kwargs.get("emit_tensorlean")
+            else None
+        )
+        return {
+            "status": "ok",
+            "phase": "eval",
+            "model": "StubBlock",
+            "device": "RTX5090-measured",
+            "dtype": "bf16",
+            "eval_mode": True,
+            "n_ops_unfused": 4,
+            "n_kernels_fused": 1,
+            "HBM_unfused_MB": 8.0,
+            "HBM_fused_MB": 2.0,
+            "HBM_reduction_x": 4.0,
+            "T_unfused_est_us": 12.0,
+            "T_fused_est_us": 4.0,
+            "est_speedup_x": 3.0,
+            "eval_cached_subgraphs": [],
+            "warnings": [],
+            "kernels": [
+                {
+                    "kernel_id": "K1",
+                    "backend": "triton_gemm_epilogue",
+                    "title": "Fused GEMM + SiLU",
+                    "tile_config": {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64},
+                    "est_smem_kb": 32.0,
+                    "smem_limit_kb": 100.0,
+                    "est_regs_per_thread": 64,
+                    "est_occupancy_pct": 50.0,
+                    "register_spill_risk": "low",
+                    "T_unfused_us": 12.0,
+                    "T_fused_us": 4.0,
+                    "infeasible": False,
+                    "fp_error_bound": {
+                        "status": "available",
+                        "kind": "gemm",
+                        "dtype": "bf16",
+                        "accum_dtype": "fp32",
+                        "atol": 0.0088,
+                        "rtol": 0.00390625,
+                        "max_total_error": 9.0088,
+                    },
+                }
+            ],
+            "cut_edges": [],
+            "mermaid": 'flowchart LR\n    K1["K1: Fused GEMM"]',
+            "d2k_agent_prompt": "### L1: Invariants\n- parity",
+            "tensorlean_spec": tl_spec,
+        }
+
+    def fake_verify_ptx(ptx_src, **_kw):
+        text = Path(ptx_src).read_text(encoding="utf-8") if isinstance(ptx_src, Path) else str(ptx_src)
+        if "INCONCLUSIVE" in text:
+            return {
+                "status": "inconclusive",
+                "ok": False,
+                "analysis_complete": False,
+                "solver_backend": "z3",
+                "kernels": [{"name": "k_inc", "analysis_complete": False, "fp_error_bound": {"status": "unavailable"}}],
+                "findings": [],
+                "summary": {"n_high": 0, "n_medium": 0, "n_low": 0, "has_z3_counterexample": False},
+            }
+        if "BAD_RACE" in text:
+            return {
+                "status": "fail",
+                "ok": False,
+                "analysis_complete": True,
+                "solver_backend": "z3",
+                "kernels": [{"name": "bad_race", "analysis_complete": True, "fp_error_bound": {"status": "unavailable"}}],
+                "findings": [
+                    {
+                        "code": "PTX-SMEM-RACE",
+                        "category": "race",
+                        "severity": "high",
+                        "kernel": "bad_race",
+                        "line": 7,
+                        "message": "Unprotected shared-memory write across threads.",
+                        "counterexample": None,
+                    }
+                ],
+                "summary": {"n_high": 1, "n_medium": 0, "n_low": 0, "has_z3_counterexample": False},
+            }
+        return {
+            "status": "pass",
+            "ok": True,
+            "analysis_complete": True,
+            "solver_backend": "z3",
+            "kernels": [
+                {
+                    "name": "clean_ptx",
+                    "analysis_complete": True,
+                    "fp_error_bound": {"status": "available", "atol": 1e-6, "rtol": 1e-5, "max_total_error": 1e-4},
+                }
+            ],
+            "findings": [],
+            "summary": {"n_high": 0, "n_medium": 0, "n_low": 0, "has_z3_counterexample": False},
+        }
+
+    def fake_verify_triton(kernel_obj, **_kw):
+        kname = getattr(kernel_obj, "__name__", "kern")
+        if "overflow" in kname:
+            return {
+                "status": "fail",
+                "ok": False,
+                "kernel": kname,
+                "solver_backend": "z3",
+                "fp_error_bound": {"status": "available", "atol": 0.0, "rtol": 0.00390625, "max_total_error": 0.02},
+                "ptx_audit": None,
+                "findings": [
+                    {
+                        "code": "Z3-INT32-OFFSET",
+                        "category": "z3_int32_overflow",
+                        "severity": "high",
+                        "kernel": kname,
+                        "line": 6,
+                        "message": "32-bit pointer offset overflows signed int32.",
+                        "counterexample": {"pids": {0: 64}, "wrapped_offset_i32": -2147483648, "solver": "z3"},
+                    }
+                ],
+                "summary": {"n_high": 1, "n_medium": 0, "n_low": 0, "has_z3_counterexample": True},
+            }
+        return {
+            "status": "pass",
+            "ok": True,
+            "kernel": kname,
+            "solver_backend": "z3",
+            "fp_error_bound": {"status": "available", "atol": 0.0, "rtol": 0.00390625, "max_total_error": 0.02},
+            "ptx_audit": None,
+            "findings": [],
+            "summary": {"n_high": 0, "n_medium": 0, "n_low": 0, "has_z3_counterexample": False},
+        }
+
+    fake_pl = types.SimpleNamespace(
+        GPU_PRESETS={"rtx5090_measured": types.SimpleNamespace(arch="sm_120", name="RTX5090-measured")},
+        parse_device_spec=lambda d: (d, 1),
+        plan_fusion_blueprint=fake_plan_blueprint,
+        verify_ptx_kernel=fake_verify_ptx,
+        verify_triton_kernel=fake_verify_triton,
+    )
+    monkeypatch.setattr(fc.torch_guard, "load_proofline", lambda: fake_pl)
+
+    # 1. Blueprint with emit_tensorlean=True writes .tensorlean.lean & preserves fp_error_bound
+    bp_dir = tmp_path / "bp_tl"
+    bp_ok = fc.check_proofline_blueprint(object(), (2, 64), emit_tensorlean=True, out_dir=bp_dir, name="tl_demo")
+    assert bp_ok["ok"] is True and bp_ok["tensorlean_emitted"] is True
+    assert seen_bp_kwargs.get("emit_tensorlean") is True
+    assert bp_ok["kernels_summary"][0]["fp_error_bound"]["status"] == "available"
+    lean_art = Path(bp_ok["artifacts"]["tensorlean_spec"])
+    assert lean_art.is_file() and "Spec.KernelSpec" in lean_art.read_text(encoding="utf-8")
+    bp_json = _strict_json_loads(Path(bp_ok["artifacts"]["blueprint_json"]).read_text(encoding="utf-8"))
+    assert bp_json["kernels"][0]["fp_error_bound"]["max_total_error"] == pytest.approx(9.0088)
+
+    fake_pl.plan_fusion_blueprint = lambda *_a, **_kw: {
+        "status": "trace_error",
+        "trace_error": "dynamic control flow",
+        "est_speedup_x": 0.0,
+        "HBM_unfused_MB": 0.0,
+        "HBM_fused_MB": 0.0,
+        "HBM_reduction_x": 1.0,
+        "T_unfused_est_us": 0.0,
+        "T_fused_est_us": 0.0,
+        "kernels": [],
+        "cut_edges": [],
+        "tensorlean_spec": None,
+    }
+    te_bp = fc.check_proofline_blueprint(object(), (2, 64), emit_tensorlean=True, name="tl_trace_err")
+    assert te_bp["ok"] is False and te_bp["status"] == "trace_error"
+
+    # 2. PTX race + Triton int32 overflow: advisory by default, hard-fail under strict=True
+    bad_ptx = tmp_path / "bad.ptx"
+    bad_ptx.write_text("// BAD_RACE\n.entry bad_race() { ret; }\n", encoding="utf-8")
+    inc_ptx = tmp_path / "inc.ptx"
+    inc_ptx.write_text("// INCONCLUSIVE\n.entry k_inc() { ret; }\n", encoding="utf-8")
+    clean_ptx = tmp_path / "clean.ptx"
+    clean_ptx.write_text(".entry clean_ptx() { ret; }\n", encoding="utf-8")
+    kern_py = tmp_path / "triton_kern.py"
+    kern_py.write_text(
+        "import triton\nimport triton.language as tl\n\n"
+        "@triton.jit\ndef buggy_overflow_kernel(x_ptr):\n    pass\n\n"
+        "@triton.jit\ndef clean_vec_kernel(x_ptr):\n    pass\n",
+        encoding="utf-8",
+    )
+
+    adv_ptx = fc.check_verify_ptx(bad_ptx, strict=False)
+    assert adv_ptx["ok"] is True and adv_ptx["status"] == "fail"
+    assert any(f["code"] == "PTX-SMEM-RACE" for f in adv_ptx["findings"])
+    strict_ptx = fc.check_verify_ptx(bad_ptx, strict=True)
+    assert strict_ptx["ok"] is False and "PTX-SMEM-RACE" in strict_ptx["error"]
+
+    adv_triton = fc.check_verify_ptx(f"{kern_py}:buggy_overflow_kernel", strict=False)
+    assert adv_triton["ok"] is True and adv_triton["findings"][0]["counterexample"]["solver"] == "z3"
+    strict_triton = fc.check_verify_ptx(f"{kern_py}:buggy_overflow_kernel", strict=True)
+    assert strict_triton["ok"] is False and strict_triton["counterexample"]["wrapped_offset_i32"] == -2147483648
+
+    # 3. analysis_complete == False / status == "inconclusive" or missing target fails under strict=True
+    inc_res = fc.check_verify_ptx(inc_ptx, strict=True)
+    assert inc_res["ok"] is False and inc_res["analysis_complete"] is False and inc_res["status"] == "inconclusive"
+    miss_res = fc.check_verify_ptx(tmp_path / "missing.ptx", strict=True)
+    assert miss_res["ok"] is False and miss_res["status"] == "parse_error" and miss_res["analysis_complete"] is False
+
+    # 4. Clean PTX and clean Triton controls pass under strict=True
+    ok_ptx = fc.check_verify_ptx(clean_ptx, strict=True)
+    assert ok_ptx["ok"] is True and ok_ptx["status"] == "pass" and ok_ptx["analysis_complete"] is True
+    assert "not report in manuscripts or summaries as a complete formal PTX proof" in ok_ptx["claim_boundary"]
+    ok_triton = fc.check_verify_ptx(f"{kern_py}:clean_vec_kernel", strict=True)
+    assert ok_triton["ok"] is True and ok_triton["status"] == "pass" and ok_triton["fp_error_bounds"][0]["fp_error_bound"]["status"] == "available"
+
+    # 5. Astra fail-closed guards under strict=True: syntax error in .py, 0 kernels in dir, missing tensorlean_spec, missing proofline
+    syntax_bad_py = tmp_path / "syntax_err_kern.py"
+    syntax_bad_py.write_text("def broken(:\n    pass\n", encoding="utf-8")
+    syn_res = fc.check_verify_ptx(syntax_bad_py, strict=True)
+    assert syn_res["ok"] is False and syn_res["status"] == "parse_error"
+
+    empty_dir = tmp_path / "empty_engine"
+    empty_dir.mkdir()
+    assert fc.check_verify_ptx(empty_dir, strict=False)["ok"] is True
+    assert fc.check_verify_ptx(empty_dir, strict=True)["ok"] is False
+
+    # emit_tensorlean=True with old proofline returning tensorlean_spec=None fails under strict=True
+    fake_pl.plan_fusion_blueprint = lambda *_a, **_kw: {
+        "status": "ok",
+        "est_speedup_x": 1.3,
+        "HBM_unfused_MB": 2.0,
+        "HBM_fused_MB": 1.0,
+        "HBM_reduction_x": 2.0,
+        "T_unfused_est_us": 10.0,
+        "T_fused_est_us": 7.5,
+        "kernels": [],
+        "cut_edges": [],
+        "tensorlean_spec": None,
+    }
+    assert fc.check_proofline_blueprint(object(), (2, 64), emit_tensorlean=True, strict=True)["ok"] is False
+
+    monkeypatch.setattr(fc.torch_guard, "load_proofline", lambda: None)
+    assert fc.check_verify_ptx(clean_ptx, strict=True)["ok"] is False
+    assert fc.check_proofline_blueprint(object(), (2, 64), strict=True)["ok"] is False
+
+
+def test_layer4_live_proofline_v18_zero_gpu_tensorlean_and_verify_ptx_cli(tmp_path):
+    """End-to-end zero-GPU (`CUDA_VISIBLE_DEVICES=""`) test against live Proofline v1.8+ (--emit-tensorlean & --verify-ptx)."""
+    pytest.importorskip("torch")
+    pl = fc.torch_guard.load_proofline()
+    if pl is None or not (hasattr(pl, "verify_ptx_kernel") and hasattr(pl, "verify_triton_kernel")):
+        pytest.skip("proofline >= 1.8.0 not installed in this environment")
+
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1")
+    ref_py = tmp_path / "ref_ops.py"
+    ref_py.write_text(
+        "import torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n"
+        "class FusedMLPBlock(nn.Module):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.fc1 = nn.Linear(64, 128, bias=False)\n"
+        "        self.fc2 = nn.Linear(128, 64, bias=False)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return self.fc2(F.silu(self.fc1(x)))\n\n"
+        "class UntraceableBlock(nn.Module):\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        raise RuntimeError('trace-fail-v18')\n",
+        encoding="utf-8",
+    )
+
+    bad_ptx = tmp_path / "race_bug.ptx"
+    bad_ptx.write_text(
+        ".version 8.0\n.target sm_90a\n.address_size 64\n"
+        ".visible .entry bad_race(.param .u64 p) {\n"
+        "    .reg .u32 %r<4>;\n"
+        "    .shared .align 4 .b8 smem[256];\n"
+        "    mov.u32 %r1, %tid.x;\n"
+        "    st.shared.u32 [smem], %r1;\n"
+        "    bar.sync 1;\n"
+        "    ret;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    clean_ptx = tmp_path / "clean_ctrl.ptx"
+    clean_ptx.write_text(
+        ".version 8.0\n.target sm_90a\n.address_size 64\n"
+        ".visible .entry clean_nop(.param .u64 p) {\n"
+        "    ret;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    kern_py = tmp_path / "triton_kernels.py"
+    kern_py.write_text(
+        "import triton\nimport triton.language as tl\n\n"
+        "@triton.jit\n"
+        "def buggy_overflow_kernel(x_ptr, y_ptr, BLOCK: tl.constexpr = 128):\n"
+        "    pid = tl.program_id(0)\n"
+        "    offs = pid * 33554432 + tl.arange(0, BLOCK)\n"
+        "    v = tl.load(x_ptr + offs)\n"
+        "    tl.store(y_ptr + offs, v)\n\n"
+        "@triton.jit\n"
+        "def clean_vec_kernel(x_ptr, y_ptr, n_elements, BLOCK: tl.constexpr = 128):\n"
+        "    pid = tl.program_id(0).to(tl.int64)\n"
+        "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+        "    mask = offs < n_elements\n"
+        "    v = tl.load(x_ptr + offs, mask=mask, other=0.0)\n"
+        "    tl.store(y_ptr + offs, v + 1.0, mask=mask)\n",
+        encoding="utf-8",
+    )
+
+    def _run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(RG_SCRIPTS / "formal_check.py"), *cli_args, "--json"],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    # 1. Normal blueprint + --emit-tensorlean writes Mermaid, JSON w/ fp_error_bound, D2K, and .tensorlean.lean
+    bp_out = tmp_path / "bp_v18"
+    p_bp = _run_cli(
+        "--py-module", str(ref_py),
+        "--proofline-target", "FusedMLPBlock",
+        "--input-shape", "2,64",
+        "--blueprint",
+        "--emit-tensorlean",
+        "--blueprint-out", str(bp_out),
+    )
+    assert p_bp.returncode == 0, p_bp.stderr or p_bp.stdout
+    rep_bp = _strict_json_loads(p_bp.stdout)
+    bp_item = next(r for r in rep_bp["results"] if r["check"] == "proofline_blueprint")
+    assert bp_item["tensorlean_emitted"] is True
+    assert bp_item["kernels_summary"][0]["fp_error_bound"]["status"] == "available"
+    lean_file = Path(bp_item["artifacts"]["tensorlean_spec"])
+    assert lean_file.is_file() and "Spec.KernelSpec" in lean_file.read_text(encoding="utf-8")
+
+    # 2. trace_error is intercepted (returncode == 1)
+    p_te = _run_cli(
+        "--py-module", str(ref_py),
+        "--proofline-target", "UntraceableBlock",
+        "--input-shape", "2,64",
+        "--blueprint",
+        "--emit-tensorlean",
+    )
+    assert p_te.returncode == 1
+    assert any("trace_error" in e or "trace-fail-v18" in e for e in _strict_json_loads(p_te.stdout)["errors"])
+
+    # 3. Buggy PTX race & Triton int32 overflow: default summarizes (rc=0), --strict fails (rc=1)
+    p_adv = _run_cli("--verify-ptx", str(bad_ptx), "--verify-ptx", f"{kern_py}:buggy_overflow_kernel", "--max-dim", "131072")
+    assert p_adv.returncode == 0, p_adv.stderr or p_adv.stdout
+    rep_adv = _strict_json_loads(p_adv.stdout)
+    all_codes = {f["code"] for r in rep_adv["results"] for f in r["findings"]}
+    assert "PTX-SMEM-RACE" in all_codes and "Z3-INT32-OFFSET" in all_codes
+
+    p_strict_ptx = _run_cli("--verify-ptx", str(bad_ptx), "--strict")
+    assert p_strict_ptx.returncode == 1
+    p_strict_tri = _run_cli("--verify-ptx", f"{kern_py}:buggy_overflow_kernel", "--max-dim", "131072", "--strict")
+    assert p_strict_tri.returncode == 1
+    rep_strict_tri = _strict_json_loads(p_strict_tri.stdout)
+    assert rep_strict_tri["results"][0]["counterexample"]["solver"] == "z3"
+
+    # 4. Clean PTX & clean Triton controls pass under --strict (rc=0) with zero .pyc residue
+    p_clean = _run_cli(
+        "--verify-ptx", str(clean_ptx),
+        "--verify-ptx", f"{kern_py}:clean_vec_kernel",
+        "--max-dim", "131072",
+        "--strict",
+    )
+    assert p_clean.returncode == 0, p_clean.stderr or p_clean.stdout
+    rep_clean = _strict_json_loads(p_clean.stdout)
+    assert rep_clean["ok"] is True
+    assert all(r["status"] == "pass" and r["analysis_complete"] is True for r in rep_clean["results"])
+    assert not list(tmp_path.rglob("*.pyc")) and not list(tmp_path.rglob("__pycache__"))

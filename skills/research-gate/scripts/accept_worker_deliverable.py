@@ -606,7 +606,10 @@ def check_torch_module_quality(model, inputs_a, inputs_b=None) -> dict:
 
 def derive_failure_modes(checks: dict, manual: list[str], worker_claim: str, verdict: str) -> list[str]:
     modes = [CHECK_TO_FAILURE[name] for name, res in checks.items() if not res["ok"] and name in CHECK_TO_FAILURE]
-    claimed_pass = worker_claim.strip().upper() in {"PASS", "DONE", "SUPPORTED", "FIXED", "OK"}
+    claim_up = worker_claim.strip().upper()
+    if claim_up in {"BLOCKED", "FAILED", "ABORTED"}:
+        modes.append("worker_blocked")
+    claimed_pass = claim_up in {"PASS", "DONE", "SUPPORTED", "FIXED", "OK"}
     if claimed_pass and verdict == "REJECTED":
         modes.append("false_claim")
     modes.extend(manual)
@@ -713,6 +716,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.holdout_tests:
         checks["holdout"] = run_pytest(repo_root, args.python, str(Path(args.holdout_tests).resolve()))
+    if args.worker_claim.strip().upper() in {"BLOCKED", "FAILED", "ABORTED"}:
+        checks["worker_claim"] = {"ok": False, "claim": args.worker_claim.strip().upper()}
     checks["hygiene"] = check_hygiene(repo_root, **hygiene_options)  # catch caches left by the checks above
 
     verdict = "ACCEPTED" if all(c["ok"] for c in checks.values()) else "REJECTED"
