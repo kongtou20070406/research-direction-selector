@@ -569,16 +569,36 @@ def _run_persona(
             out_file.unlink()
         except OSError:
             prior_backup = None
-    cmd = [
-        *rds_profile.codex_executable(), "exec", "--ephemeral",
-        "--skip-git-repo-check", "-C", str(repo), "-m", model,
-        "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{effort}"',
-        "-s", "read-only", "-o", str(out_file), "-",
-    ]
+    active_backend = rds_profile.detect_provider_backend()
+    cmd = rds_profile.build_codex_exec_cmd(
+        cwd=repo,
+        model=model,
+        effort=effort,
+        sandbox="read-only",
+        out_file=out_file,
+        ephemeral=True,
+        backend=active_backend,
+    )
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
-    proc = runner(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                  timeout=timeout, env=env, **win_kw)
+    proc = rds_profile.run_agent_exec(
+        cmd,
+        prompt=prompt,
+        cwd=repo,
+        model=model,
+        effort=effort,
+        sandbox="read-only",
+        out_file=out_file,
+        timeout=timeout,
+        runner=runner,
+        backend=active_backend,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        **win_kw,
+    )
     if proc.returncode != 0:
         if prior_backup is not None and not out_file.is_file():
             out_file.with_suffix(".prev.json").write_bytes(prior_backup)
@@ -1413,18 +1433,36 @@ def _run_ac_calibrator(
         except OSError:
             pass
 
-    cmd = [
-        *rds_profile.codex_executable(), "exec", "--ephemeral",
-        "--skip-git-repo-check", "-C", str(repo), "-m", calibrator_model,
-        "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{effort}"',
-        "-s", "read-only", "-o", str(out_file), "-",
-    ]
+    active_backend = rds_profile.detect_provider_backend()
+    cmd = rds_profile.build_codex_exec_cmd(
+        cwd=repo,
+        model=calibrator_model,
+        effort=effort,
+        sandbox="read-only",
+        out_file=out_file,
+        ephemeral=True,
+        backend=active_backend,
+    )
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
     try:
-        proc = runner(
-            cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, env=env, **win_kw,
+        proc = rds_profile.run_agent_exec(
+            cmd,
+            prompt=prompt,
+            cwd=repo,
+            model=calibrator_model,
+            effort=effort,
+            sandbox="read-only",
+            out_file=out_file,
+            timeout=timeout,
+            runner=runner,
+            backend=active_backend,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            **win_kw,
         )
     except KeyError:
         # Unit-test fake_runners keyed only by {'fair', 'hostile', 'friendly'} fall back to deterministic AC triage.

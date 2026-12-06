@@ -117,22 +117,44 @@ def parse_json_reply(raw: str) -> dict | None:
 
 
 def codex_runner(prompt: str, model: str, cwd: Path, out: Path, effort: str, timeout: int) -> str:
-    """One read-only ``codex exec`` call; returns the final message ('' on failure)."""
+    """One read-only reviewer call via the configured backend; returns the final message ('' on failure)."""
     resolved = rds_profile.role_model(model)
-    cmd = [*rds_profile.codex_executable(), "exec", "--ephemeral", "--skip-git-repo-check", "-C", str(cwd), "-m", resolved,
-           "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{effort}"',
-           "-s", "read-only", "-o", str(out), "-"]
+    active_backend = rds_profile.detect_provider_backend()
+    cmd = rds_profile.build_codex_exec_cmd(
+        cwd=cwd,
+        model=resolved,
+        effort=effort,
+        sandbox="read-only",
+        out_file=out,
+        ephemeral=True,
+        backend=active_backend,
+    )
     win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
     try:
-        proc = subprocess.run(cmd, input=prompt, text=True, encoding="utf-8", errors="replace",
-                              capture_output=True, timeout=timeout, check=False, **win_kw)
+        proc = rds_profile.run_agent_exec(
+            cmd,
+            prompt=prompt,
+            cwd=cwd,
+            model=resolved,
+            effort=effort,
+            sandbox="read-only",
+            out_file=out,
+            timeout=timeout,
+            backend=active_backend,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            check=False,
+            **win_kw,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         out.with_suffix(".err.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
         return ""
     if proc.returncode != 0:
-        out.with_suffix(".err.txt").write_text(f"rc={proc.returncode}\n{proc.stderr[-4000:]}", encoding="utf-8")
+        out.with_suffix(".err.txt").write_text(f"rc={proc.returncode}\n{(proc.stderr or '')[-4000:]}", encoding="utf-8")
         return ""
-    return out.read_text(encoding="utf-8") if out.is_file() else proc.stdout
+    return out.read_text(encoding="utf-8") if out.is_file() else (proc.stdout or "")
 
 
 Runner = Callable[[str, str, Path, Path, str, int], str]

@@ -24,16 +24,36 @@ RDS pairs one human researcher and a **Lead model** (planning, mechanism design,
 
 ## Quickstart (zero background hooks required)
 
-RDS works out of the box with plain CLI checks and standard agent skills—background hooks are **strictly optional and advisory**:
+RDS works out of the box with plain CLI checks and standard agent skills—background hooks are **strictly optional and advisory**.
+
+### Option A: Paste this prompt to your Coding Agent (recommended)
+
+Copy the block below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI—your agent will inspect your machine first, ask which companions you want, and finish setup non-interactively:
+
+```text
+Install and configure Research Direction Selector (https://github.com/kongtou20070406/research-direction-selector) in my local tools folder:
+1. Clone the repo (if not already cloned) and run `python scripts/bootstrap.py setup --report-json` to inspect my Python environment, agent skill folders, model backend, and missing optional packages without changing any files.
+2. Summarize what is already present and ask me in one short message:
+   - Which optional Python extras to install: `paper` (PyMuPDF/Matplotlib/Pillow for PDF layout & figure gates), `formal` (Z3/SymPy/Hypothesis for formal & theory checks), or `all`?
+   - Which optional companion tools to install: Proofline (zero-GPU PyTorch Roofline + Z3/Lean 4 kernel bounds) and/or Obelisk (cross-session SQLite transcript recall, requires Node >=22.13)?
+   - Whether to link an optional notes/Obsidian folder (`--vault`) and initialize my first research project (`probe`, `paper`, or `program`), and whether to keep setup hook-free (`standard`) or print optional hook snippets (`full`).
+3. After I confirm, run `python scripts/bootstrap.py setup --yes` with my chosen `--extras` / `--install-companions` / `--preset` / `--vault` flags (plus `--init-project` if requested), then verify with `python scripts/doctor.py --env --no-tasks`.
+```
+
+### Option B: Run from your terminal
 
 ```bash
 git clone https://github.com/kongtou20070406/research-direction-selector.git
 cd research-direction-selector
 
-# 1. Guided first-time setup (detects installed tools, links skills, creates local profile, self-checks)
+# 1. Guided interactive setup (auto-detects codex/claude/OpenAI backend, prompts for extras & companions, links skills)
 python scripts/bootstrap.py setup
 
-# 2. Initialize a project (probe / paper / program; --vault is optional)
+# 2. Or non-interactive one-liner with Python extras + companion tools + optional `rds` CLI entrypoint
+python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
+pip install -e ".[all]"   # optional: exposes `rds setup`, `rds init`, `rds doctor`, `rds check`
+
+# 3. Initialize a project (probe / paper / program; --vault is optional)
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 ```
 
@@ -72,11 +92,12 @@ RDS v7 focuses on research direction, workflows, and verification gates, and pai
 
 ## Setup & deployment
 
-Full prerequisites, optional hook wiring, background watchers, collaborator onboarding, and troubleshooting live in [DEPLOY.md](DEPLOY.md):
+Full prerequisites, multi-backend routing (`codex` / `claude` / OpenAI-compatible HTTP / `magpie`), optional hook wiring, and collaborator onboarding live in [DEPLOY.md](DEPLOY.md):
 
 ```bash
-python scripts/bootstrap.py setup --yes   # non-interactive defaults (use --preset minimal to link skills only)
-python scripts/doctor.py                  # verify skills, routes, and configured projects anytime
+python scripts/bootstrap.py setup --report-json   # 0-token JSON environment & companion capability snapshot
+python scripts/bootstrap.py setup --yes           # non-interactive defaults (use --preset minimal to link skills only)
+python scripts/doctor.py --env --no-tasks         # verify skills, routes, backend, and companions anytime
 ```
 
 ## Upgrading from v6
@@ -89,4 +110,4 @@ Contributions, issue reports, and workflow improvements are welcome—see [CONTR
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE). Note: vendored reference texts under `skills/paper-write/references/ars/` remain subject to their upstream [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) non-commercial license, and exemplar cards under `skills/paper-write/references/exemplars/` retain their upstream [MIT](skills/paper-write/references/exemplars/LICENSE) notice.
+Licensed under the [Apache License 2.0](LICENSE). Note: upstream attribution and changelog records under `skills/paper-write/references/ars/` remain subject to their upstream [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) non-commercial license, and exemplar cards under `skills/paper-write/references/exemplars/` retain their upstream [MIT](skills/paper-write/references/exemplars/LICENSE) notice.

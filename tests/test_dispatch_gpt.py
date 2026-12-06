@@ -50,7 +50,8 @@ def test_workspace_write_snapshots_dispatches_accepts_and_publishes(workspace, c
         assert env["PYTHONDONTWRITEBYTECODE"] == "1"
         assert env["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).resolve().parent)
         assert "--ephemeral" not in command
-        assert 'model_provider="magpie"' in command
+        assert 'model_provider="magpie"' not in command
+        assert "-m" not in command
         assert 'model_reasoning_effort="high"' in command
         assert command[command.index("-C") + 1] == str(repo)
         assert command[command.index("-s") + 1] == "workspace-write"

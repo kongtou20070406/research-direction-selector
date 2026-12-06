@@ -46,8 +46,10 @@ This charter captures the design philosophy behind **Research Direction Selector
 
 ```bash
 # 1. Setup & project onboarding
-python scripts/bootstrap.py setup
+python scripts/bootstrap.py setup --report-json
+python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
 python scripts/bootstrap.py --init-project <dir> --name <name> --mode paper [--vault <notes_dir>]
+python scripts/doctor.py --env --no-tasks
 
 # 2. Proposition tree, formal checks, GPU hub, knowledge & data probes
 python skills/research-gate/scripts/program.py check path/to/program.json --root .

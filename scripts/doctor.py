@@ -442,6 +442,22 @@ def _retro(project: Path, *, retro_days: int = 14, today: dt.date | None = None)
     return ("WARN" if proposals else "OK"), details
 
 
+def _env_check() -> tuple[str, list[str]]:
+    spec = importlib.util.spec_from_file_location("doctor_bootstrap", Path(__file__).resolve().parent / "bootstrap.py")
+    boot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(boot)
+    env = boot.detect_environment()
+    py = env["python"]
+    details = [
+        f"python {py['version']}, backend={env.get('detected_provider', 'codex')}",
+        f"companions: proofline={'OK' if env['proofline'] else 'missing'}, obelisk={'OK' if env.get('obelisk') else 'missing'}",
+    ]
+    if env.get("missing_extras"):
+        details.append("optional Python extras not installed: " + ", ".join(env["missing_extras"]))
+    status = "FAIL" if not (py["ok"] and env["git"]) else ("WARN" if env.get("missing_extras") else "OK")
+    return status, details
+
+
 def _run(check, *args, **kwargs) -> dict:
     try:
         status, details = check(*args, **kwargs)
@@ -462,6 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault", type=Path, help="check registered projects in this vault")
     parser.add_argument("--vault-data", type=Path)
     parser.add_argument("--no-tasks", action="store_true")
+    parser.add_argument("--env", action="store_true", help="include Python extras, model backend, and companion tool checks")
     parser.add_argument("--retro", action="store_true", help="summarize formal verification coverage, proposition tree health & RSI proposals")
     parser.add_argument("--retro-days", type=int, default=14, help="window in days for --retro telemetry (0 = all history)")
     parser.add_argument("--json", action="store_true", help="print machine-readable results")
@@ -483,6 +500,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if vault_data is not None:
             checks["projects"] = _run(_projects, args.vault, vault_data)
+        if args.env:
+            checks["env"] = _run(_env_check)
         if args.retro:
             checks["retro"] = _run(_retro, args.project, retro_days=args.retro_days) if args.project else _skip("no project")
         ok = all(check["status"] != "FAIL" for check in checks.values())

@@ -108,18 +108,40 @@ def check(library: Path, before: dict, info: dict) -> list[str]:
 
 def codex_runner(prompt: str, cwd: Path, report: Path, timeout: int, model: str = MODEL) -> int:
     resolved = rds_profile.role_model(model)
-    cmd = [*rds_profile.codex_executable(), "exec", "-m", resolved, "-c", 'model_provider="magpie"', "-c", 'model_reasoning_effort="high"',
-           "-s", "workspace-write", "-C", str(cwd), "--skip-git-repo-check", "-o", str(report), "-"]
+    active_backend = rds_profile.detect_provider_backend()
+    cmd = rds_profile.build_codex_exec_cmd(
+        cwd=cwd,
+        model=resolved,
+        effort="high",
+        sandbox="workspace-write",
+        out_file=report,
+        ephemeral=False,
+        backend=active_backend,
+    )
     try:
-        p = subprocess.run(cmd, input=prompt, text=True, encoding="utf-8", errors="replace", capture_output=True,
-                           timeout=timeout, **_WIN_KW)
+        p = rds_profile.run_agent_exec(
+            cmd,
+            prompt=prompt,
+            cwd=cwd,
+            model=resolved,
+            effort="high",
+            sandbox="workspace-write",
+            out_file=report,
+            timeout=timeout,
+            backend=active_backend,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            **_WIN_KW,
+        )
     except subprocess.TimeoutExpired:
         return 124
     except OSError as exc:
-        report.write_text(f"could not start codex: {exc}\n", encoding="utf-8")
+        report.write_text(f"could not start agent backend ({active_backend}): {exc}\n", encoding="utf-8")
         return 127
     if p.returncode != 0 and not report.exists():
-        report.write_text((p.stderr or p.stdout)[-4000:], encoding="utf-8")
+        report.write_text(((p.stderr or "") or (p.stdout or ""))[-4000:], encoding="utf-8")
     return p.returncode
 
 

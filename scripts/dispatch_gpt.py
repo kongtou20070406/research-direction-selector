@@ -598,12 +598,20 @@ def dispatch(
         ):
             raise ValueError(f"--out-report cannot overwrite protected path: {report}")
 
-        codex = [*codex_launcher(), "exec"]
-        if not write:
-            codex.append("--ephemeral")
-        codex += ["--skip-git-repo-check", "-C", str(repo), "-m", resolved_model,
-                  "-c", 'model_provider="magpie"', "-c", f'model_reasoning_effort="{effective_effort}"',
-                  "-s", args.sandbox, "-o", str(staged_report), "-"]
+        active_backend = rds_profile.detect_provider_backend()
+        codex = rds_profile.build_codex_exec_cmd(
+            cwd=repo,
+            model=resolved_model,
+            effort=effective_effort,
+            sandbox=args.sandbox,
+            out_file=staged_report,
+            ephemeral=not write,
+            backend=active_backend,
+        )
+        if codex and active_backend in ("magpie", "codex"):
+            launcher = codex_launcher()
+            exec_idx = codex.index("exec")
+            codex = [*launcher, *codex[exec_idx:]]
         gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
         snapshot = gate + ["--snapshot-out", str(baseline), "--protect", *protect]
         acceptance = gate + ["--baseline", str(baseline), "--task-id", args.task_id, "--model", resolved_model,
@@ -656,7 +664,19 @@ def dispatch(
             feedback = ""
             for round_number in range(1, max_rounds + 1):
                 staged_report.unlink(missing_ok=True)
-                worker = runner(codex, input=prompt + feedback, timeout=args.timeout, **options)
+                worker = rds_profile.run_agent_exec(
+                    codex,
+                    prompt=prompt + feedback,
+                    cwd=repo,
+                    model=resolved_model,
+                    effort=effective_effort,
+                    sandbox=args.sandbox,
+                    out_file=staged_report,
+                    timeout=args.timeout,
+                    runner=runner,
+                    backend=active_backend,
+                    **options,
+                )
                 report_text = staged_report.read_text(encoding="utf-8-sig") if staged_report.is_file() else None
                 if worker.returncode or report_text is None:
                     detail = (worker.stderr or "").strip().splitlines()

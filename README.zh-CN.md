@@ -24,16 +24,36 @@ RDS 让一位研究者与**主模型**（负责选题判断、机理推演、论
 
 ## 快速上手（无需后台钩子即可使用）
 
-RDS 的核心技能与校验脚本都可以独立运行；后台路由与简报钩子**完全可选且默认温和低打扰**：
+RDS 的核心技能与校验脚本都可以独立运行；后台路由与简报钩子**完全可选且默认温和低打扰**。
+
+### 方式 A：复制提示词交给你的编程 Agent 一键引导安装（推荐）
+
+把下面这段话直接发给 Claude Code、Codex、Antigravity、Cursor 或 Gemini CLI——Agent 会先做零改动本机体检，用两三句话向你确认需要装哪些配套包，再自动完成非交互配置与验收：
+
+```text
+请帮我把 Research Direction Selector（https://github.com/kongtou20070406/research-direction-selector）安装并配置到本地工具目录：
+1. 若本地尚未克隆则先 git clone，然后运行 `python scripts/bootstrap.py setup --report-json`（零改动探测本机 Python、Agent 技能目录、可用模型后端及缺失的可选依赖包）。
+2. 简要告诉我本机已具备的环境，并在同一条回复里向我确认三件事：
+   - 是否顺手安装可选 Python 依赖组：`paper`（PyMuPDF/Matplotlib/Pillow，用于论文 PDF 排版与图表审美门禁）、`formal`（Z3/SymPy/Hypothesis，用于形式化与定理核验），或 `all` 全装？
+   - 是否顺手安装配套开源工具：Proofline（零 GPU PyTorch Roofline + Z3/Lean 4 算子时延下界核验）与 Obelisk（跨会话 SQLite 原始证据检索，需 Node >=22.13）？
+   - 是否关联本地笔记/Obsidian 目录（`--vault`）并初始化第一个课题目录（`probe` 灵感探针 / `paper` 专题成文 / `program` 长期探索），以及保持免钩子模式（`standard`）还是打印可选钩子配置（`full`）？
+3. 等我确认后，用非交互命令 `python scripts/bootstrap.py setup --yes` 带上我选定的 `--extras` / `--install-companions` / `--preset` / `--vault` 参数执行安装（如需建项目一并运行 `--init-project`），最后运行 `python scripts/doctor.py --env --no-tasks` 完成自检。
+```
+
+### 方式 B：在终端手动运行
 
 ```bash
 git clone https://github.com/kongtou20070406/research-direction-selector.git
 cd research-direction-selector
 
-# 1. 一键首次初始化（自动探测本机环境、链接技能、生成本地配置并自检）
+# 1. 交互式首次引导（自动识别 codex/claude/OpenAI 后端、按需安装依赖组与配套包并链接技能）
 python scripts/bootstrap.py setup
 
-# 2. 初始化第一个项目（probe / paper / program；--vault 笔记库为可选）
+# 2. 或非交互一行装齐 Python 依赖组 + 配套工具包 + 可选 `rds` 短命令入口
+python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
+pip install -e ".[all]"   # 可选：注册全局 `rds setup` / `rds init` / `rds doctor` / `rds check`
+
+# 3. 初始化第一个项目（probe / paper / program；--vault 笔记库为可选）
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 ```
 
@@ -72,11 +92,12 @@ RDS v7 专注于研究方向、工作流与确定性门禁，推荐与以下两�
 
 ## 安装与部署
 
-完整环境前提、可选钩子接入、后台监听、协作者上车与常见排障见 [DEPLOY.md](DEPLOY.md)：
+完整环境前提、多后端自适应路由（`codex` / `claude` / OpenAI 兼容接口 / `magpie`）、可选钩子接入与协作者上车详见 [DEPLOY.md](DEPLOY.md)：
 
 ```bash
-python scripts/bootstrap.py setup --yes   # 非交互默认初始化（可用 --preset minimal 仅链接技能）
-python scripts/doctor.py                  # 随时运行 0-token 环境与项目体检
+python scripts/bootstrap.py setup --report-json   # 零改动输出 JSON 环境与配套包状态快照
+python scripts/bootstrap.py setup --yes           # 非交互默认初始化（可用 --preset minimal 仅链接技能）
+python scripts/doctor.py --env --no-tasks         # 随时校验技能链接、路由、模型后端与配套工具状态
 ```
 
 ## 从 v6 升级说明
@@ -89,4 +110,4 @@ python scripts/doctor.py                  # 随时运行 0-token 环境与项目
 
 ## 开源协议
 
-本项目基于 [Apache License 2.0](LICENSE) 协议开源。注意：`skills/paper-write/references/ars/` 下收录的第三方参考材料仍受其上游 [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) 非商业协议约束，`skills/paper-write/references/exemplars/` 下的范例卡片保留其上游 [MIT](skills/paper-write/references/exemplars/LICENSE) 声明。
+本项目基于 [Apache License 2.0](LICENSE) 协议开源。注意：`skills/paper-write/references/ars/` 下保留的上游署名与变更记录仍受其上游 [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) 非商业协议约束，`skills/paper-write/references/exemplars/` 下的范例卡片保留其上游 [MIT](skills/paper-write/references/exemplars/LICENSE) 声明。
