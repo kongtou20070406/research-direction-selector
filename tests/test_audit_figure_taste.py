@@ -26,6 +26,7 @@ def _load_module(name: str, path: Path):
 
 
 def _save_clean_png(path: Path, size: tuple[int, int] = (990, 660)) -> None:
+    pytest.importorskip("PIL")
     from PIL import Image, ImageDraw
 
     im = Image.new("RGB", size, (255, 255, 255))
@@ -259,6 +260,7 @@ def test_non_font_geometry_keys_and_scoped_py_consts_no_false_positives(tmp_path
 
 
 def test_edge_clipping_blank_canvas_and_coincident_overlap(tmp_path: Path) -> None:
+    pytest.importorskip("PIL")
     from PIL import Image, ImageDraw
 
     audit = _load_module("audit_figure_taste", AUDIT_SCRIPT)

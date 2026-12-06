@@ -565,6 +565,25 @@ def test_orphan_reference_and_threshold_parity_detectors(tmp_path):
 
 
 def test_zero_cache_or_pyc_residue_in_repo():
+    tracked_bad: list[str] = []
+    if (ROOT / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if proc.returncode == 0:
+            for rel in proc.stdout.splitlines():
+                parts = Path(rel).parts
+                if rel.endswith(".pyc") or any(p in CACHE_NAMES for p in parts):
+                    tracked_bad.append(rel)
+    assert tracked_bad == [], f"Tracked cache/.pyc files found: {tracked_bad}"
+
+    if not sys.dont_write_bytecode:
+        return
+
     bad: list[str] = []
     for cur_root, dirnames, filenames in os.walk(ROOT):
         if ".git" in Path(cur_root).parts:
