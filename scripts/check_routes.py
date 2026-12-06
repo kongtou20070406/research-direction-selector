@@ -42,6 +42,7 @@ def _line_budgets(skills_root: Path, repo_root: Path) -> list[tuple[Path, int]]:
         (repo_root / "AGENTS.md", 60),
         (skills_root / "paper-write" / "SKILL.md", 80),
         (skills_root / "research-gate" / "SKILL.md", 80),
+        (skills_root / "paper-figure-craft" / "SKILL.md", 80),
         (skills_root / "latex-typeset" / "SKILL.md", 80),
     ]
 
@@ -352,30 +353,92 @@ def check_path_privacy(repo: Path) -> list[str]:
     return errors
 
 
+def _github_slug(heading: str) -> str:
+    h = re.sub(r"`([^`]*)`", r"\1", heading)
+    h = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", h)
+    h = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", h.strip().lower())
+    return re.sub(r"\s+", "-", h)
+
+
+def _heading_slugs(md_path: Path) -> set[str]:
+    txt = _FENCE.sub("", md_path.read_text(encoding="utf-8-sig", errors="replace"))
+    return {_github_slug(m.group(1)) for m in re.finditer(r"^#{1,6}\s+(.+?)\s*$", txt, flags=re.M)}
+
+
+def check_repo_skill_contracts(repo_skills: Path, repo_root: Path) -> list[str]:
+    """Verify repo-local AGENTS.md/SKILL.md line budgets, frontmatter, nested SKILL.md, and triggers.json must_read."""
+    import json
+
+    errors: list[str] = []
+    agents_md = repo_root / "AGENTS.md"
+    if agents_md.is_file():
+        n = len(agents_md.read_text(encoding="utf-8-sig").splitlines())
+        if n > 60:
+            errors.append(f"Line budget exceeded for {agents_md}: {n} > 60")
+    if not repo_skills.is_dir():
+        return errors
+    for sdir in sorted(p for p in repo_skills.iterdir() if (p / "SKILL.md").is_file()):
+        sfile = sdir / "SKILL.md"
+        n = len(sfile.read_text(encoding="utf-8-sig").splitlines())
+        if n > 80:
+            errors.append(f"Line budget exceeded for {sfile}: {n} > 80")
+        meta, _ = _parse_frontmatter(sfile)
+        if not meta.get("name"):
+            errors.append(f"Missing YAML name in {sfile}")
+        desc = meta.get("description", "")
+        if not desc:
+            errors.append(f"Missing YAML description in {sfile}")
+        elif not any(tok in desc for tok in NEG_TRIGGER_MARKERS):
+            errors.append(f"Missing negative trigger marker in {sfile} description")
+        ref_dir = sdir / "references"
+        if ref_dir.is_dir():
+            nested = list(ref_dir.rglob("SKILL.md"))
+            if nested:
+                errors.append(f"Nested SKILL.md found under {ref_dir}: {nested}")
+        trig = sdir / "triggers.json"
+        if trig.is_file():
+            cfg = json.loads(trig.read_text(encoding="utf-8-sig"))
+            for rel in cfg.get("must_read", []):
+                if not (sdir / rel).is_file():
+                    errors.append(f"Missing must_read target in {trig}: {rel}")
+    return errors
+
+
 def check_markdown_links(root: Path) -> tuple[list[str], list[str]]:
-    """Relative Markdown links under ``root`` must resolve. Inside a folder with VENDORED.md,
-    links to upstream files that were deliberately not vendored are reported as INFO."""
+    """Relative Markdown links and #heading-slug anchors under ``root`` must resolve.
+    Inside a folder with VENDORED.md, links to upstream files not vendored are reported as INFO."""
     errors: list[str] = []
     vendored: dict[str, int] = {}
+    slug_cache: dict[Path, set[str]] = {}
     for md in sorted(root.rglob("*.md")):
         if any(part in CACHE_NAMES or part == "papers" for part in md.relative_to(root).parts):
             continue  # papers/ holds extracted third-party text, not maintained docs
         text = md.read_text(encoding="utf-8-sig", errors="replace")
         text = _INLINE_CODE.sub("", _FENCE.sub("", text))
-        for target in _MD_LINK.findall(text):
-            target = target.split("#", 1)[0]
-            if not target or re.match(r"^[A-Za-z][\w+.-]*:", target) or target.startswith(("<", "/")):
+        owner = next((d for d in md.parents if (d == root or root in d.parents) and (d / "VENDORED.md").is_file()), None)
+        for raw_target in _MD_LINK.findall(text):
+            target, sep, frag = raw_target.partition("#")
+            if re.match(r"^[A-Za-z][\w+.-]*:", raw_target) or raw_target.startswith(("<", "/")):
                 continue
-            if "/" not in target and "." not in target:
-                continue  # template placeholders such as [text](url)
-            if (md.parent / target).exists():
-                continue
-            owner = next((d for d in md.parents if root in d.parents and (d / "VENDORED.md").is_file()), None)
-            if owner is not None:
-                key = owner.relative_to(root).as_posix()
-                vendored[key] = vendored.get(key, 0) + 1
+            if not target and sep and frag:
+                resolved = md
             else:
-                errors.append(f"Broken link in {md.relative_to(root).as_posix()}: {target}")
+                if not target or ("/" not in target and "." not in target):
+                    continue  # template placeholders such as [text](url)
+                resolved = md.parent / target
+            if not resolved.exists():
+                if owner is not None:
+                    key = owner.relative_to(root).as_posix()
+                    vendored[key] = vendored.get(key, 0) + 1
+                else:
+                    errors.append(f"Broken link in {md.relative_to(root).as_posix()}: {target}")
+                continue
+            if frag and resolved.is_file() and resolved.suffix.lower() == ".md" and owner is None:
+                rpath = resolved.resolve()
+                if rpath not in slug_cache:
+                    slug_cache[rpath] = _heading_slugs(rpath)
+                if frag.lower() not in slug_cache[rpath]:
+                    errors.append(f"Broken anchor in {md.relative_to(root).as_posix()}: {raw_target}")
     infos = [f"{k}: {v} links to upstream files not vendored (see VENDORED.md)" for k, v in sorted(vendored.items())]
     return errors, infos
 
@@ -406,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
         l_err, l_info = check_markdown_links(Path(args.mirror))
         errors += l_err
         infos += l_info
+        errors += check_repo_skill_contracts(Path(args.mirror), args.repo_root)
         if (this_repo / ".git").exists():
             errors += check_path_privacy(this_repo)  # only where a skills repo is published
     if args.repo_only:
