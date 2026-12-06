@@ -311,10 +311,16 @@ def test_abstract_budget_and_intro_overlap(paper):
     paper[1]("sections_en/00_abstract.tex",
              rf"The scores are {values}, 8\%, 20\%, and 90\%." + "\n% 99.999\n")
     paper[1]("sections_en/01_introduction.tex", r"\section{Introduction}" + "\nWe report " + values)
+    # Default unconfigured max_abstract_decimals is a warning (not hard error); explicit config promotes to error.
     report = issues(paper, {"max_abstract_words": 4})
-    assert names(report) == ["abstract_budget"] * 3
-    assert any("7 decimals/percentages" in error for error in report["errors"])
+    assert names(report) == ["abstract_budget"] * 2
+    assert any("7 decimals/percentages" in w for w in report["warnings"])
     assert any("Abstract and Introduction repeat:" in error for error in report["errors"])
+
+    strict_dec = issues(paper, {"max_abstract_words": 4, "max_abstract_decimals": 6})
+    assert names(strict_dec) == ["abstract_budget"] * 3
+    assert any("7 decimals/percentages" in error for error in strict_dec["errors"])
+
     paper[1]("sections_en/01_introduction.tex", "0.123 0.123 0.3434 1.323")
     assert not issues(paper, {"max_abstract_decimals": 7})["errors"]
     paper[1]("sections_zh/00_abstract.tex", "我们比较四种状态。")
@@ -430,3 +436,58 @@ def test_competing_source_trees_in_both_gates(paper):
     result = cli("paper_gate.py", main.parent)
     assert result.returncode == 1 and "arxiv_en, latex" in result.stdout
     assert not issues(paper, {"single_tex_source": True, "allowed_tex_trees": ["arxiv_en"]})["errors"]
+
+
+def test_table_cell_budget_is_warning_by_default_and_error_when_configured(paper):
+    rows = " \\\\\n".join(f"M{i} & " + " & ".join(str(j) for j in range(1, 11)) for i in range(6))
+    paper[1]("main.tex", "\\section{Experiments}\n\\begin{table}\n\\begin{tabular}{l" + "r" * 10 + "}\n" + rows + "\n\\end{tabular}\n\\end{table}\n")
+    default_rep = issues(paper)
+    assert default_rep["errors"] == []
+    assert any(w.startswith("table_cell_budget") and "60 numeric cells exceeds 48" in w for w in default_rep["warnings"])
+    explicit_rep = issues(paper, {"max_table_numeric_cells": 48})
+    assert names(explicit_rep) == ["table_cell_budget"]
+
+
+def test_automatic_cross_file_symbol_collision_positive_and_negative(paper):
+    root, put = paper
+    put("sections_en/02_setup.tex", "\\section{Setup}\nHere $s_t$ denotes the physical state at time $t$, and $\\eta$ is the learning rate.\n")
+    put("sections_en/03_method.tex", "\\section{Method}\n\\begin{equation} y = s_t \\end{equation}\nHere $s_t$ is the updated state, and $\\eta$ is a positive scalar.\n")
+    put("sections_zh/02_setup.tex", "\\section{问题设定}\n其中 $s_t$ 表示物理状态。\n")
+    put("sections_zh/03_method.tex", "\\section{方法}\n\\begin{equation} y = s_t \\end{equation}\n其中 $s_t$ 表示当前状态。\n")
+    # Consistent refinements, generic type-only phrases, and EN-vs-ZH bilingual pairs produce ZERO collisions!
+    assert not any(e.startswith("symbol_collision") for e in issues(paper)["errors"])
+
+    # Introduce conflicting role for s_t and \eta in appendix (EN + ZH) WITHOUT any reserved_symbols config!
+    put("sections_en/08_appendix.tex", "\\appendix\n\\section{Proofs}\nIn this lemma, $s_t$ denotes the scalar gate and $\\eta$ represents the noise variance.\n")
+    put("sections_zh/08_appendix.tex", "\\appendix\n\\section{证明}\n本引理中 $s_t$ 表示标量门控。\n")
+    rep = issues(paper)
+    col_errs = [e for e in rep["errors"] if e.startswith("symbol_collision")]
+    assert len(col_errs) == 3, col_errs
+    assert any("sections_en/08_appendix.tex" in e and "s_t" in e and "scalar gate" in e and "physical state" in e for e in col_errs)
+    assert any("sections_en/08_appendix.tex" in e and "\\eta" in e and "noise variance" in e and "learning rate" in e for e in col_errs)
+    assert any("sections_zh/08_appendix.tex" in e and "s_t" in e and "标量门控" in e and "物理状态" in e for e in col_errs)
+
+    # symbol_collision_allow exempts configured symbols cleanly
+    rep_allow = issues(paper, {"symbol_collision_allow": ["s_t", r"\eta"]})
+    assert not any(e.startswith("symbol_collision") for e in rep_allow["errors"])
+
+    # paper_gate.py runs automatic cross-file symbol_collision even when theory_gate config is absent,
+    # and honors % gate-sorry: symbol_collision — <reason> until --no-sorry!
+    pg_root = root / "isolated_paper"
+    put("isolated_paper/sections_en/02_setup.tex", "\\section{Setup}\nHere $s_t$ denotes the physical state and $\\eta$ is the learning rate.\n")
+    put("isolated_paper/sections_en/08_appendix.tex", "\\appendix\n\\section{Proofs}\nIn this lemma, $s_t$ denotes the scalar gate and $\\eta$ represents the noise variance.\n")
+    put("isolated_paper/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{sections_en/02_setup}\n\\input{sections_en/08_appendix}\n\\end{document}\n")
+    put("isolated_paper/paper_gate.json", '{"main_tex":"main.tex"}')
+    res_fail = cli("paper_gate.py", pg_root)
+    assert res_fail.returncode == 1 and "symbol_collision" in res_fail.stdout
+
+    put(
+        "isolated_paper/sections_en/08_appendix.tex",
+        "\\appendix\n\\section{Proofs}\n"
+        "% gate-sorry: symbol_collision — local appendix lemma notation\n"
+        "In this lemma, $s_t$ denotes the scalar gate and $\\eta$ represents the noise variance.\n",
+    )
+    res_sorry = cli("paper_gate.py", pg_root)
+    assert res_sorry.returncode == 0 and "errors 0 | sorry 2" in res_sorry.stdout
+    res_strict = cli("paper_gate.py", pg_root, "--no-sorry")
+    assert res_strict.returncode == 1 and "sorry not allowed" in res_strict.stdout

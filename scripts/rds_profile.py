@@ -26,7 +26,6 @@ ROLE_ALIASES = frozenset({
     "editorial-worker",
     "typeset-worker",
     "cross-family-reviewer",
-    "review-calibrator",
     "lead",
     "monitor",
 })
@@ -109,7 +108,6 @@ def active_gpt_boost(today: datetime.date | None = None) -> dict[str, Any]:
         "effort": str(boost.get("effort") or "xhigh").strip() or "xhigh",
         "max_parallel": positive_int("max_parallel", 6),
         "max_rounds": positive_int("max_rounds", 2),
-        "full_review_panel": bool(boost.get("full_review_panel", False)),
     }
 
 
@@ -402,14 +400,12 @@ def build_codex_exec_cmd(
     if ephemeral:
         cmd.append("--ephemeral")
     cmd += ["--skip-git-repo-check", "-C", str(cwd)]
+    chosen = eff_model if (eff_model and not is_unmapped_role(eff_model)) else profile_str("default_model", "").strip()
+    if chosen:
+        cmd += ["-m", chosen]
     if active == "magpie":
-        if eff_model:
-            cmd += ["-m", eff_model]
         cmd += ["-c", 'model_provider="magpie"']
     else:
-        chosen = eff_model if (eff_model and not is_unmapped_role(eff_model)) else profile_str("default_model", "").strip()
-        if chosen:
-            cmd += ["-m", chosen]
         custom_prov = profile_str("codex_model_provider", "").strip()
         if custom_prov:
             cmd += ["-c", f'model_provider="{custom_prov}"']

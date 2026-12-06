@@ -41,8 +41,20 @@ def test_unrelated_prompts_route_nowhere():
 
 def test_message_lists_must_read_and_exemption():
     text = sr.message(sr.route("改一下摘要", TRIG))
-    assert "top-venue-writing-rules.md" in text and "exemplars/index.md" in text
+    assert "writing-craft.md" in text
     assert "[RDS Context Hint]" in text and "Suggested reference:" in text and "skip freely" in text
+
+
+def test_route_paths_match_prompt_only_not_cwd():
+    for cwd in (
+        "work\\proj\\figures\\sub",
+        "work\\proj\\src\\reference\\sub",
+        "work\\proj\\src\\engine\\sub",
+        "/tmp/proj/latex/sections_en",
+    ):
+        assert skills("今天天气怎么样", cwd) == [], cwd
+        assert skills("git status 看看", cwd) == [], cwd
+    assert "research-gate" in skills("看看 cards/048_x.md", "/tmp/proj")
 
 
 def test_hook_adapters():
@@ -427,7 +439,7 @@ def test_revise_subroute_fires_on_populated_draft_state_and_spoken_cues(tmp_path
     (empty_ws / "latex" / "sections_en" / "00_abstract.tex").write_text("TBD\n", encoding="utf-8")
     assert sr.detect_populated_manuscript(str(empty_ws)) is False
     t_new = sr._turn_context_for_session("写一下论文引言第一段", str(empty_ws), None, "sess-new", now=100.0)
-    assert "paper-write" in t_new and "revision-and-descarring.md" not in t_new
+    assert "paper-write" in t_new and "writing-craft.md#calm-revision-discipline" not in t_new
 
     # 2. Populated manuscript workspace (1 -> N revision): ordinary edit prompt auto-attaches populated draft 1->N rule
     pop_ws = tmp_path / "proj_pop"
@@ -437,12 +449,14 @@ def test_revise_subroute_fires_on_populated_draft_state_and_spoken_cues(tmp_path
         (sec_en / f"0{idx}_sec.tex").write_text(("This section states concrete measured claims. " * 25) + "\n", encoding="utf-8")
     assert sr.detect_populated_manuscript(str(pop_ws)) is True
     t_pop = sr._turn_context_for_session("把新实验补进论文正文", str(pop_ws), None, "sess-pop", now=100.0)
-    assert "populated draft 1->N" in t_pop and "revision-and-descarring.md" in t_pop
+    assert "populated draft 1->N" in t_pop and "writing-craft.md#calm-revision-discipline" in t_pop
+    assert "cold-reader" not in t_pop
 
     # 3. Inside paper-write's 12-turn cooldown, explicit polish / de-scar / --no-sorry cues still fire after 3 turns
     for step, txt in ((1, "ok"), (2, "ok"), (3, "帮我通读顺一下看看有没有补丁感，准备切 --no-sorry 挂 arXiv")):
         out = sr._turn_context_for_session(txt, str(empty_ws), None, "sess-new", now=100.0 + step * 10)
-    assert "revise & de-scar" in out and "revision-and-descarring.md" in out
+    assert "revise & de-scar" in out and "writing-craft.md#calm-revision-discipline" in out
+    assert "cold-reader" not in out
 
 
 def test_delegation_boundaries_route_worker_coding_and_keep_figures_typeset_lead_owned():
@@ -642,8 +656,6 @@ def test_paper_figure_craft_narrative_and_show_workflow_contract():
         "Compact Strip",
         "<= 2.6 in",
         "<= 25%",
-        "scout_math.py",
-        "scout_data.py",
         "FancyBboxPatch",
         "DejaVu Sans",
         "#000000",

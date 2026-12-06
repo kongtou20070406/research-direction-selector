@@ -8,7 +8,6 @@ import importlib.util
 import json
 import os
 import re
-import runpy
 import sys
 import tempfile
 import uuid
@@ -55,7 +54,7 @@ _RESEARCH_CODING_RE = re.compile(
 )
 _PROSE_OR_META_ONLY_RE = re.compile(
     r"(?:补进|写|改|润色|打磨|顺一下|翻译|排版|压页).{0,10}(?:论文|正文|摘要|引言|附录|审稿|三线表|公式)|"
-    r"提升工作流的自动化和舒适度|提\s*pr\b",
+    r"提\s*pr\b",
     re.I,
 )
 _PLAN_NOTE_RE = re.compile(r"[；;][^；;]*(?:拟吸纳|待验证|计划).*$")
@@ -99,7 +98,9 @@ def _automated() -> re.Pattern[str]:
         from .skill_router import AUTOMATED
 
         return AUTOMATED
-    return runpy.run_path(str(Path(__file__).with_name("skill_router.py")))["AUTOMATED"]
+    from skill_router import AUTOMATED
+
+    return AUTOMATED
 
 
 @cache
@@ -108,7 +109,9 @@ def _sessions_brief():
         from .sessions import brief_lines
 
         return brief_lines
-    return runpy.run_path(str(Path(__file__).with_name("sessions.py")))["brief_lines"]
+    from sessions import brief_lines
+
+    return brief_lines
 
 
 def _session_rows(root: Path) -> list[str]:

@@ -31,7 +31,6 @@ sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[1]
 TARGETS = Path(__file__).resolve().parent / "sync_targets.json"
 IGNORED_NAMES = {"__pycache__", ".pytest_cache", ".magpie-library", ".git"}
-IGNORED_DIRS = {"papers"}  # per-machine downloads (git-ignored)
 
 
 DIRECT_AGENT_SKILL_DIRS = ("~/.claude/skills", "~/.codex/skills", "~/.gemini/config/skills", "~/.agents/skills")
@@ -102,7 +101,7 @@ def _files(root: Path) -> dict[str, Path]:
         rel = f.relative_to(root)
         if any(part in IGNORED_NAMES for part in rel.parts):
             continue
-        if any(part in IGNORED_DIRS for part in rel.parts[:-1]) or f.suffix == ".pyc" or not f.is_file():
+        if f.suffix == ".pyc" or not f.is_file():
             continue
         out[rel.as_posix()] = f
     return out

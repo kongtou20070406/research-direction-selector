@@ -632,7 +632,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile-out", type=Path, default=None, help="custom destination path for local profile.json")
     ap.add_argument("--force-profile", action="store_true", help="overwrite existing local profile pointer during setup")
     ap.add_argument("--apply", action="store_true")
-    ap.add_argument("--papers", action="store_true", help="also download the writing-exemplar papers (~120 MB)")
     ap.add_argument("--init-project", type=Path, help="onboard a project directory with zero glue scripts")
     ap.add_argument("--name", help="project name in Obsidian 项目.json")
     ap.add_argument("--mode", choices=("probe", "paper", "program"), default="paper")
@@ -654,8 +653,6 @@ def main(argv: list[str] | None = None) -> int:
             extras=args.extras, companions=args.install_companions, cpu_torch=args.cpu_torch,
             profile_out=args.profile_out, force_profile=args.force_profile, non_interactive=args.yes,
         )
-        if args.papers:
-            subprocess.run([sys.executable, "-B", str(REPO / "skills/paper-write/scripts/fetch_exemplar_papers.py")], check=False)
         rc = subprocess.run([sys.executable, "-B", str(REPO / "scripts/check_routes.py"), "--repo-only"], check=False).returncode
         return 0 if (res["ok"] and rc == 0) else 1
 
@@ -684,8 +681,6 @@ def main(argv: list[str] | None = None) -> int:
         print("plan only; rerun with --apply (or run `python scripts/bootstrap.py setup` for guided setup)")
         return 0
     rc = apply(steps, magpie)
-    if args.papers:
-        rc |= subprocess.run([sys.executable, "-B", str(REPO / "skills/paper-write/scripts/fetch_exemplar_papers.py")]).returncode
     subprocess.run([sys.executable, "-B", str(REPO / "scripts/check_routes.py"), "--repo-only"])
     print("next: python scripts/bootstrap.py --init-project path/to/your-project --mode probe")
     return rc

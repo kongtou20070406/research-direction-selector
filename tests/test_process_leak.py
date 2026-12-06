@@ -64,9 +64,9 @@ def test_discussion_allowance_is_limited_to_future_research():
 
 @pytest.mark.parametrize(("sentence", "kind"), [
     ("Rows 2–4 use H1, while row 5 uses H2.", "harness_split"),
-    ("The recipe-ablation harness uses a unified runner.", "harness_split"),
     ("It used a different training harness.", "harness_split"),
     ("这里混用了不同训练脚本。", "harness_split"),
+    ("这里使用了两套训练脚本。", "harness_split"),
     ("Each subsection first identifies a gap and then explains its cause.", "meta_outline"),
     ("In this section we first define the terms, then explain the steps.", "meta_outline"),
     ("本小节首先指出难点，随后说明算法。", "meta_outline"),
@@ -74,6 +74,10 @@ def test_discussion_allowance_is_limited_to_future_research():
 def test_harness_and_meta_outline_are_direct_process_cues(sentence, kind):
     hit, = find_process_leaks(sentence, None)
     assert hit["kind"] == kind and hit["cues"]
+
+
+def test_overfitted_single_paper_harness_phrases_no_longer_trigger():
+    assert find_process_leaks("The recipe-ablation harness uses a unified runner.", "en") == []
 
 
 def run_script(name, *args):
@@ -167,6 +171,50 @@ def test_audit_scars_blocked_and_paper_gate_warns_on_patch_buildup(tmp_path):
     assert res.returncode == 1
     assert "[audit_scar]" in res.stdout and "locally archived" in res.stdout
     assert "repeated protocol qualifier 'IEEE FP32 / FP32 forward evaluation' (3x" in res.stdout
-    assert "repeated protocol qualifier 'parameter-key count' (2x" in res.stdout
+    assert "parameter-key count" not in res.stdout
     assert "intro.tex:3: parenthetical equation disclaimer in pre-Method caption" in res.stdout
     assert not any("method.tex" in ln for ln in res.stdout.splitlines() if "audit-scar" in ln and "caption" in ln)
+
+
+def test_clarity_demotes_style_and_removes_overfitted_and_rhythm_rules(tmp_path):
+    # Overfitted phrases ("To address...", "Both tasks iterate on...", "对称排版", "零点归零")
+    # and 3 consecutive 18-word sentences must produce ZERO violations and ZERO advisories.
+    clean = tmp_path / "clean.tex"
+    clean.write_text(
+        "\\section{Method}\n"
+        "To address long-horizon drift, we project each update onto the orthogonal complement of the local tangent subspace directly.\n"
+        "Both tasks iterate on the same coupled state representation across twenty-four evaluation steps without changing any learned parameters.\n"
+        "To stabilize contact transitions, we damp every residual increment by a fixed constant factor throughout all training epochs.\n"
+        "另见对称排版与零点归零。\n",
+        encoding="utf-8",
+    )
+    res_clean = run_script("check_sentence_clarity.py", clean)
+    assert res_clean.returncode == 0, res_clean.stdout
+    assert "violations=0, advisories=0" in res_clean.stdout
+
+    # Mild stylistic issues (commas, stacked_de, translationese, mild en_slop) are advisory by default,
+    # and only exit 1 under --strict-deai.
+    style = tmp_path / "style.tex"
+    style.write_text(
+        "\\section{Method}\n"
+        "We leverage A, B, C, D, and E in one step.\n"
+        "我们学得动态参数，并在的框架下的模型的输出中保持稳定。\n",
+        encoding="utf-8",
+    )
+    res_adv = run_script("check_sentence_clarity.py", style)
+    assert res_adv.returncode == 0 and "violations=0" in res_adv.stdout and "Advisory" in res_adv.stdout
+    res_strict = run_script("check_sentence_clarity.py", "--strict-deai", style)
+    assert res_strict.returncode == 1
+
+    # Hard objective leaks (Card N in --submission-mode, extreme runaway >45 EN words, egregious hype) fail with exit 1.
+    hard = tmp_path / "hard.tex"
+    hard.write_text(
+        "\\section{Experiments}\n"
+        "Card 42 improves accuracy over baseline.\n\n"
+        "Word " + " ".join(["word"] * 47) + ".\n",
+        encoding="utf-8",
+    )
+    res_hard = run_script("check_sentence_clarity.py", "--submission-mode", hard)
+    assert res_hard.returncode == 1
+    assert "submission_jargon=Card 42" in res_hard.stdout
+    assert "en_words=48>45" in res_hard.stdout

@@ -8,7 +8,7 @@ unbroken run of closed experiments that did not pass. It flags the run when it h
 
 - ``no_pass``     every entry in the run ended FAIL / PARTIAL / HOLD;
 - ``same_family`` one method name across the run (title prefix before a version tag such as " v7");
-- ``same_bench``  some capitalised name (a benchmark such as Push-T) appears in every headline;
+- ``same_bench``  some capitalised name (a benchmark such as Bench-A) appears in every headline;
 - ``narrow_band`` the best score of each headline (largest match of ``--metric-regex``, default: any
                   decimal) stays within ``--band`` (small deltas);
 - ``tuning_only`` every entry with a ``change_kind`` field is "tune" or "add" (no new mechanism, nothing removed).

@@ -11,6 +11,13 @@ SHARED_SKILLS_ROOT = Path.home() / ".agents" / "skills"
 # Project root that holds AGENTS.md: $RDS_ROOT, else the repo this script lives in.
 REPO_ROOT = Path(os.environ.get("RDS_ROOT") or Path(__file__).resolve().parents[1])
 
+REPO_SKILLS = (
+    "paper-write",
+    "research-gate",
+    "paper-figure-craft",
+    "latex-typeset",
+)
+
 ACTIVE_L1_SKILLS = (
     "paper-write",
     "research-gate",
@@ -74,12 +81,36 @@ ROUTING_FIXTURES: list[tuple[str, str]] = [
     ("Estimate theoretical latency and compute or memory bottlenecks for this PyTorch module.", "perf-ruler"),
     ("在不训练也不用 GPU 的前提下，评估这个 PyTorch 算子的理论最低时延与约束诊断。", "perf-ruler"),
     ("继续按之前方案推进，先恢复任务上下文并查询过去决定与失败经验。", "obelisk"),
-    ("把去雾课题的实验交接打包归档", "research-gate"),
+    ("把长程预测项目的实验交接打包归档", "research-gate"),
     ("Draft the rebuttal replies to reviewers.", "paper-write"),
     ("Fix overfull hbox warnings, two-column equation overflow, and booktabs table layout in ICML LaTeX.", "latex-typeset"),
     ("帮我修一下论文双栏公式溢出、三线表排版和顶会压页问题。", "latex-typeset"),
     ("刚跑完第一组对照结果，你想先看走势还是换个学习率？", "NONE"),
 ]
+
+# Cross-skill trigger fixtures for repo skills/*/triggers.json: (prompt, required_skills, forbidden_skills).
+TRIGGER_NON_COLLISION_FIXTURES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "Revise the abstract discussing Figure 1 and baseline comparisons.",
+        ("paper-write",),
+        ("paper-figure-craft", "research-gate", "latex-typeset"),
+    ),
+    (
+        "Explain the model architecture section of our paper draft clearly.",
+        ("paper-write",),
+        ("research-gate", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "润色一下 main_zh.tex 的引言段落，说明 Figure 1 与基线模型的差异。",
+        ("paper-write",),
+        ("latex-typeset", "paper-figure-craft", "research-gate"),
+    ),
+    (
+        "Describe the plot of the story and the parity of the bitmask in plain prose.",
+        (),
+        ("paper-figure-craft", "research-gate", "latex-typeset", "paper-write"),
+    ),
+)
 
 _STOP_EN = {
     "a", "an", "and", "or", "for", "of", "the", "to", "in", "on", "at", "by", "via",
@@ -208,7 +239,7 @@ def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> 
             errors.append(f"Line budget exceeded for {path}: {count} > {limit}")
 
     # 4. Zero nested SKILL.md inside L2 references
-    for name in ("paper-write", "research-gate"):
+    for name in REPO_SKILLS:
         ref_dir = skills_root / name / "references"
         if not ref_dir.is_dir():
             errors.append(f"Missing L2 references dir: {ref_dir}")
@@ -219,7 +250,7 @@ def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> 
 
     # 5. All relative links (references/... or scripts/...) resolve on disk
     link_re = re.compile(r"\]\(((?:references|scripts)/[^)#\s]+)\)")
-    for name in ("paper-write", "research-gate"):
+    for name in REPO_SKILLS:
         sdir = skills_root / name
         sfile = sdir / "SKILL.md"
         if not sfile.is_file():
@@ -365,6 +396,37 @@ def _heading_slugs(md_path: Path) -> set[str]:
     return {_github_slug(m.group(1)) for m in re.finditer(r"^#{1,6}\s+(.+?)\s*$", txt, flags=re.M)}
 
 
+def check_trigger_non_collisions(repo_skills: Path) -> list[str]:
+    """Verify repo skills/*/triggers.json satisfy cross-skill non-collision fixtures."""
+    import json
+
+    triggers: dict[str, dict] = {}
+    for name in REPO_SKILLS:
+        trig = repo_skills / name / "triggers.json"
+        if not trig.is_file():
+            return []  # synthetic single-skill fixture dirs skip full-repo trigger matrix
+        triggers[name] = json.loads(trig.read_text(encoding="utf-8-sig"))
+
+    def _matches(patterns: list[str], text: str) -> bool:
+        return any(re.search(pat, text, re.I) for pat in patterns)
+
+    errors: list[str] = []
+    for prompt, required, forbidden in TRIGGER_NON_COLLISION_FIXTURES:
+        fired: set[str] = set()
+        for name, cfg in triggers.items():
+            if _matches(cfg.get("exclude", []), prompt):
+                continue
+            if _matches(cfg.get("keywords", []), prompt) or _matches(cfg.get("paths", []), prompt):
+                fired.add(name)
+        missing = [s for s in required if s not in fired]
+        collided = [s for s in forbidden if s in fired]
+        if missing or collided:
+            errors.append(
+                f"Trigger collision for {prompt!r}: fired={sorted(fired)}, missing={missing}, forbidden={collided}"
+            )
+    return errors
+
+
 def check_repo_skill_contracts(repo_skills: Path, repo_root: Path) -> list[str]:
     """Verify repo-local AGENTS.md/SKILL.md line budgets, frontmatter, nested SKILL.md, and triggers.json must_read."""
     import json
@@ -401,6 +463,7 @@ def check_repo_skill_contracts(repo_skills: Path, repo_root: Path) -> list[str]:
             for rel in cfg.get("must_read", []):
                 if not (sdir / rel).is_file():
                     errors.append(f"Missing must_read target in {trig}: {rel}")
+    errors += check_trigger_non_collisions(repo_skills)
     return errors
 
 

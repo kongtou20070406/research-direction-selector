@@ -1,8 +1,10 @@
 """Sentence-clarity linter for bilingual (EN + ZH) LaTeX and Markdown drafts.
 
-Enforces soft length targets (advisory P90 / over-target counts) and hard gates
-on extreme sentence length, excessive clause commas, stacked Chinese modifiers,
-AI-slop phrasing, lab-diary tags, and internal workflow slogan leakage.
+Keeps hard exit-1 violations strictly on objective leaks (submission jargon and
+internal workflow leaks in --submission-mode), egregious hype, and extreme
+runaway sentences (default >45 EN words / >75 ZH Han chars). Stylistic checks
+(commas, stacked Chinese modifiers, translationese, mild AI-ish phrasing) stay
+advisory unless explicitly promoted with --strict-deai.
 """
 
 import argparse
@@ -26,42 +28,31 @@ HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 WORD_RE = re.compile(r"[A-Za-z0-9]+(?:[-'/][A-Za-z0-9]+)*")
 ZH_SOFT_COMMAS, EN_SOFT_COMMAS = 2, 3
 ZH_HARD_COMMAS, EN_HARD_COMMAS = 3, 4
-DEAI_EN = re.compile(
-    r"^To (?:stabilize|prevent|ensure|mitigate|address)\b|\benforce exact\b|\bboth tasks iterate on\b",
-    re.I,
-)
+DEAI_EN = re.compile(r"\benforce exact\b", re.I)
 DEAI_ZH = re.compile(
     r"学得[\u4e00-\u9fff]{2,}|为[\u4e00-\u9fff]{2,6}，[^。]{4,25}则|在[^。]{2,15}上迭代求解|"
-    r"保证[^。]{2,15}严格|执行[\u4e00-\u9fff]{2,8}查询|对称排版|([\u4e00-\u9fff])点归\1"
+    r"保证[^。]{2,15}严格|执行[\u4e00-\u9fff]{2,8}查询"
 )
 CAPTION_PREFIXES = (
-    "![",
-    "Figure ",
-    "Fig. ",
-    "Table ",
-    "Tab. ",
-    "图 ",
-    "表 ",
-    "**Figure",
-    "**Fig.",
-    "**Table",
-    "**Tab.",
-    "**图",
-    "**表",
+    "![", "Figure ", "Fig. ", "Table ", "Tab. ", "图 ", "表 ",
+    "**Figure", "**Fig.", "**Table", "**Tab.", "**图", "**表",
 )
 CITE_CMD_RE = re.compile(r"\\cite[tp]?\{[^}]+\}|\[(?:\d+(?:\s*[-–,]\s*\d+)*)\]")
 YEAR_PAREN_CITE_RE = re.compile(r"[(\（][^()\（\）]*(?<![0-9])(?:19|20)\d{2}[a-z]?(?!\d)[^()\（\）]*[)\）]")
 NESTED_ZH_CHAIN_RE = re.compile(
     r"在[^。！？]{1,25}(?:下|中)[^。！？]{0,12}(?:通过|借助|利用)[^。！？]{1,25}(?:以|来|从而)"
 )
+EN_HYPE_RE = re.compile(
+    r"\b(?:delve(?:s|d|ing)?|tapestry|revolutionary|groundbreaking|game-changing|paradigm shift|unprecedented)\b",
+    flags=re.IGNORECASE,
+)
 EN_SLOP_RE = re.compile(
     r"\b(?:"
-    r"delve(?:s|d|ing)?|tapestry|intricate(?:ly)?|underscore(?:s|d|ing)?|pivotal|paramount|testament|"
+    r"intricate(?:ly)?|underscore(?:s|d|ing)?|pivotal|paramount|testament|"
     r"realm|nuanced|multifaceted|meticulous(?:ly)?|seamlessly|bolster(?:s|ed|ing)?|foster(?:s|ed|ing)?|"
     r"harness(?:es|ed|ing)?|elucidate(?:s|d|ing)?|ever-evolving|shed light on|pave(?:s|d|ing)? the way|"
     r"it is worth noting|play a (?:crucial|vital|pivotal) role|utilize(?:s|d|ing)?|leverage(?:s|d|ing)?|"
-    r"facilitate(?:s|d|ing)?|revolutionary|groundbreaking|game-changing|paradigm shift|unprecedented|"
-    r"totally|dramatically|massively"
+    r"facilitate(?:s|d|ing)?|totally|dramatically|massively"
     r")\b",
     flags=re.IGNORECASE,
 )
@@ -119,13 +110,9 @@ def _clean_prose_lines(raw_text: str, join_wrapped: bool = False) -> list[str]:
     lines = raw_text.splitlines()
     out: list[str] = []
     in_frontmatter = len(lines) > 0 and lines[0].strip() == "---"
-    in_code = False
-    in_display_math = False
-    in_references = False
-    paragraph_open = False
+    in_code = in_display_math = in_references = paragraph_open = False
 
-    start_idx = 1 if in_frontmatter else 0
-    for idx in range(start_idx, len(lines)):
+    for idx in range(1 if in_frontmatter else 0, len(lines)):
         s = lines[idx].strip()
         if not s or s.startswith(("#", "```", "$$", "|", "---", ">")) or _LIST_ITEM_RE.match(s):
             paragraph_open = False
@@ -151,7 +138,7 @@ def _clean_prose_lines(raw_text: str, join_wrapped: bool = False) -> list[str]:
             elif in_references and (s.startswith("# ") or re.match(r"^##\s+(?:[a-z]\b|appendix|附录)", hdr)):
                 in_references = False
             continue
-        if in_references or not s or s.startswith("|") or s.startswith("---") or s.startswith(">"):
+        if in_references or not s or s.startswith(("|", "---", ">")):
             continue
         if s.startswith(CAPTION_PREFIXES):
             paragraph_open = False
@@ -190,11 +177,9 @@ def _split_sentences(paragraph: str) -> list[str]:
     safe = ABBREV_RE.sub(lambda m: m.group(0).replace(".", "<DOT>"), safe)
     safe = re.sub(r"\b([A-Za-z])\.(?=\s*[A-Za-z])", r"\1<DOT>", safe)
 
-    chunks = re.split(r"(?<=[。！？])\s*", safe)
     sentences: list[str] = []
-    for ch in chunks:
-        sub = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\u4e00-\u9fff\"“(\[])", ch)
-        for s in sub:
+    for ch in re.split(r"(?<=[。！？])\s*", safe):
+        for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\u4e00-\u9fff\"“(\[])", ch):
             restored = s.replace("<DOT>", ".").strip()
             if restored and not re.fullmatch(r"(?:M0|C0|\W)+", restored):
                 sentences.append(restored)
@@ -205,9 +190,9 @@ def _audit_text(
     path: Path,
     raw: str,
     zh_soft: int = 42,
-    zh_max: int = 60,
+    zh_max: int = 75,
     en_soft: int = 25,
-    en_max: int = 35,
+    en_max: int = 45,
     zh_max_commas: int = ZH_HARD_COMMAS,
     en_max_commas: int = EN_HARD_COMMAS,
     max_commas: int | None = None,
@@ -219,102 +204,85 @@ def _audit_text(
     extra_process_patterns: list[re.Pattern] | None = None,
 ) -> dict:
     if max_commas is not None:
-        zh_max_commas = max_commas
-        en_max_commas = max_commas
+        zh_max_commas = en_max_commas = max_commas
     paragraphs = _clean_prose_lines(raw, join_wrapped)
     violations: list[dict] = []
     advisories: list[dict] = []
-    deai = violations if strict_deai else advisories
     zh_lengths: list[int] = []
     en_lengths: list[int] = []
-    zh_soft_over = 0
-    en_soft_over = 0
-    zh_soft_commas = en_soft_commas = 0
-
-    for para in _clean_prose_lines(raw, join_wrapped=True):
-        window = []
-        in_rhythm = False
-        for sent in _split_sentences(para):
-            han = len(HAN_RE.findall(sent))
-            lang = "ZH" if han else "EN"
-            length = han or len(WORD_RE.findall(sent))
-            for pattern, reason in ((DEAI_EN, "ai_taste"), (DEAI_ZH, "translationese")):
-                if hits := [match[0] for match in pattern.finditer(sent)]:
-                    deai.append({"lang": lang, "reasons": [f"{reason}={','.join(hits)}"], "text": sent})
-            window.append((lang, length, sent))
-            window = window[-3:]
-            lengths = [size for _, size, _ in window]
-            rhythm = (
-                len(window) == 3 and all(language == lang for language, _, _ in window)
-                and 0 < min(lengths) and max(lengths) <= (35 if han else 22)
-                and max(lengths) - min(lengths) <= 4
-            )
-            if rhythm and not in_rhythm:
-                deai.append({"lang": lang, "reasons": ["telegraphic_rhythm"],
-                             "text": " ".join(sentence for _, _, sentence in window)})
-            in_rhythm = rhythm
+    zh_soft_over = en_soft_over = zh_soft_commas = en_soft_commas = 0
 
     for para in paragraphs:
         for sent in _split_sentences(para):
             han_count = len(HAN_RE.findall(sent))
             comma_count = sent.count("，") + sent.count(",") + sent.count("；") + sent.count(";")
-            slop_hits = sorted(set(m.group(0).lower() for m in EN_SLOP_RE.finditer(sent))) if check_slop else []
+            hype_hits = sorted({m.group(0).lower() for m in EN_HYPE_RE.finditer(sent)}) if check_slop else []
+            slop_hits = sorted({m.group(0).lower() for m in EN_SLOP_RE.finditer(sent)}) if check_slop else []
             jargon_hits = (
-                sorted(set(m.group(0) for m in SUBMISSION_JARGON_RE.finditer(sent))) if submission_mode else []
+                sorted({m.group(0) for m in SUBMISSION_JARGON_RE.finditer(sent)}) if submission_mode else []
             )
             process_hits = (
-                sorted(set(
-                    [m.group(0) for m in PROCESS_LEAK_RE.finditer(sent)]
-                    + [m.group(0) for rx in (extra_process_patterns or []) for m in rx.finditer(sent)]
-                ))
+                sorted({
+                    *(m.group(0) for m in PROCESS_LEAK_RE.finditer(sent)),
+                    *(m.group(0) for rx in (extra_process_patterns or []) for m in rx.finditer(sent)),
+                })
                 if submission_mode else []
             )
-            if han_count >= 6:
-                zh_soft_commas += comma_count > ZH_SOFT_COMMAS
-                prose_len = han_count + len(re.findall(r"\b(?:M0|C0)\b", sent))
-                zh_lengths.append(prose_len)
-                if prose_len > zh_soft:
-                    zh_soft_over += 1
-                reasons = []
-                if prose_len > zh_max:
-                    reasons.append(f"zh_len={prose_len}>{zh_max}")
-                if comma_count > zh_max_commas:
-                    reasons.append(f"commas={comma_count}>{zh_max_commas}")
-                de_count = sent.count("的")
-                if de_count >= 3:
-                    reasons.append(f"stacked_de={de_count}>=3")
-                if NESTED_ZH_CHAIN_RE.search(sent):
-                    reasons.append("nested_zh_chain")
-                if slop_hits:
-                    reasons.append(f"en_slop={','.join(slop_hits)}")
-                if jargon_hits:
-                    reasons.append(f"submission_jargon={','.join(jargon_hits)}")
-                if process_hits:
-                    reasons.append(f"process_leak={','.join(process_hits)}")
-                if reasons:
-                    violations.append({"lang": "ZH", "reasons": reasons, "text": sent})
+
+            hard_reasons: list[str] = []
+            style_reasons: list[str] = []
+            if han_count > 0:
+                lang = "ZH"
+                if zh_hits := [m[0] for m in DEAI_ZH.finditer(sent)]:
+                    style_reasons.append(f"translationese={','.join(zh_hits)}")
+                if han_count >= 6:
+                    zh_soft_commas += comma_count > ZH_SOFT_COMMAS
+                    prose_len = han_count + len(re.findall(r"\b(?:M0|C0)\b", sent))
+                    zh_lengths.append(prose_len)
+                    if prose_len > zh_soft:
+                        zh_soft_over += 1
+                    if prose_len > zh_max:
+                        hard_reasons.append(f"zh_len={prose_len}>{zh_max}")
+                    if comma_count > zh_max_commas:
+                        style_reasons.append(f"commas={comma_count}>{zh_max_commas}")
+                    de_count = sent.count("的")
+                    if de_count >= 3:
+                        style_reasons.append(f"stacked_de={de_count}>=3")
+                    if NESTED_ZH_CHAIN_RE.search(sent):
+                        style_reasons.append("nested_zh_chain")
             else:
-                words = WORD_RE.findall(sent)
-                en_len = len(words)
-                if en_len < 3:
-                    continue
-                en_soft_commas += comma_count > EN_SOFT_COMMAS
-                en_lengths.append(en_len)
-                if en_len > en_soft:
-                    en_soft_over += 1
-                reasons = []
-                if en_len > en_max:
-                    reasons.append(f"en_words={en_len}>{en_max}")
-                if comma_count > en_max_commas:
-                    reasons.append(f"commas={comma_count}>{en_max_commas}")
-                if slop_hits:
-                    reasons.append(f"en_slop={','.join(slop_hits)}")
-                if jargon_hits:
-                    reasons.append(f"submission_jargon={','.join(jargon_hits)}")
-                if process_hits:
-                    reasons.append(f"process_leak={','.join(process_hits)}")
-                if reasons:
-                    violations.append({"lang": "EN", "reasons": reasons, "text": sent})
+                lang = "EN"
+                en_len = len(WORD_RE.findall(sent))
+                if en_hits := [m[0] for m in DEAI_EN.finditer(sent)]:
+                    style_reasons.append(f"ai_taste={','.join(en_hits)}")
+                if en_len >= 3:
+                    en_soft_commas += comma_count > EN_SOFT_COMMAS
+                    en_lengths.append(en_len)
+                    if en_len > en_soft:
+                        en_soft_over += 1
+                    if en_len > en_max:
+                        hard_reasons.append(f"en_words={en_len}>{en_max}")
+                    if comma_count > en_max_commas:
+                        style_reasons.append(f"commas={comma_count}>{en_max_commas}")
+
+            if hype_hits:
+                hard_reasons.append(f"en_slop={','.join(hype_hits)}")
+            if slop_hits:
+                style_reasons.append(f"en_slop={','.join(slop_hits)}")
+            if jargon_hits:
+                hard_reasons.append(f"submission_jargon={','.join(jargon_hits)}")
+            if process_hits:
+                hard_reasons.append(f"process_leak={','.join(process_hits)}")
+
+            if strict_deai:
+                combined = hard_reasons + style_reasons
+                if combined:
+                    violations.append({"lang": lang, "reasons": combined, "text": sent})
+            else:
+                if hard_reasons:
+                    violations.append({"lang": lang, "reasons": hard_reasons, "text": sent})
+                if style_reasons:
+                    advisories.append({"lang": lang, "reasons": style_reasons, "text": sent})
 
     if submission_mode:
         leaks = (
@@ -388,15 +356,15 @@ def main() -> int:
     ap.add_argument("--draft-dir", type=Path, help="Read both language section directories")
     ap.add_argument("--markdown", action="store_true", help="Read legacy Markdown when given a draft directory")
     ap.add_argument("--zh-soft", type=int, default=42)
-    ap.add_argument("--zh-max", type=int, default=60)
+    ap.add_argument("--zh-max", type=int, default=75)
     ap.add_argument("--en-soft", type=int, default=25)
-    ap.add_argument("--en-max", type=int, default=35)
+    ap.add_argument("--en-max", type=int, default=45)
     ap.add_argument("--zh-max-commas", type=int, default=ZH_HARD_COMMAS)
     ap.add_argument("--en-max-commas", type=int, default=EN_HARD_COMMAS)
     ap.add_argument("--max-commas", type=int, default=None, help="Optional override for both ZH and EN comma limits")
     ap.add_argument("--no-slop", action="store_true", help="Disable English AI-slop/overclaim word scanning")
     ap.add_argument("--submission-mode", action="store_true", help="Flag lab jargon & internal workflow leaks")
-    ap.add_argument("--strict-deai", action="store_true", help="Treat De-AI advisories as violations")
+    ap.add_argument("--strict-deai", action="store_true", help="Promote stylistic advisories to violations")
     args = ap.parse_args()
 
     if not args.files and args.draft_dir is None:
@@ -407,10 +375,7 @@ def main() -> int:
                    submission_mode=args.submission_mode, strict_deai=args.strict_deai)
     fmt = "md" if args.markdown else None
     try:
-        if args.draft_dir is not None:
-            reports = list(audit_sections(args.draft_dir, fmt, **options).values())
-        else:
-            reports = []
+        reports = list(audit_sections(args.draft_dir, fmt, **options).values()) if args.draft_dir is not None else []
         reports.extend(audit_file(p, fmt=fmt, **options) for p in args.files)
     except FileNotFoundError as exc:
         ap.error(str(exc))

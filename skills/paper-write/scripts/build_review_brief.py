@@ -21,6 +21,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from typing import Callable
 
 sys.dont_write_bytecode = True
 
@@ -39,16 +40,24 @@ def _text(draft_dir: Path, rel: str) -> str:
     return (draft_dir / rel).read_text(encoding="utf-8-sig").replace("\r\n", "\n")
 
 
-def build_brief(draft_dir: Path, prior: dict | None = None, bindings: list | None = None,
-                store: Path | None = None) -> tuple[str, dict]:
+def build_brief(
+    draft_dir: Path,
+    prior: dict | None = None,
+    bindings: list | dict | None = None,
+    store: Path | None = None,
+    *,
+    sections: dict[str, str] | None = None,
+    reader: Callable[[Path, str], str] | None = None,
+) -> tuple[str, dict]:
     formal = _formal()
-    current = formal.section_digests(draft_dir)
+    current = sections if sections is not None else formal.section_digests(draft_dir)
+    read_text = reader or _text
     store = store or draft_dir / ".review_store"
     store.mkdir(parents=True, exist_ok=True)
     for rel, digest in current.items():  # content-addressed, create-only
         blob = store / f"{digest}.md"
         if not blob.exists():
-            blob.write_text(_text(draft_dir, rel), encoding="utf-8", newline="\n")
+            blob.write_text(read_text(draft_dir, rel), encoding="utf-8", newline="\n")
 
     prior_sections = (prior or {}).get("section_sha256") or {}
     changed = formal.changed_sections(current, prior_sections) if prior_sections else sorted(current)
@@ -62,7 +71,7 @@ def build_brief(draft_dir: Path, prior: dict | None = None, bindings: list | Non
         parts += [f"First freeze: all {len(current)} section files.", ""]
 
     for rel in changed:
-        new = _text(draft_dir, rel)
+        new = read_text(draft_dir, rel)
         old_blob = store / f"{prior_sections.get(rel, '')}.md" if rel in prior_sections else None
         if old_blob is not None and old_blob.is_file():
             diff = difflib.unified_diff(old_blob.read_text(encoding="utf-8").splitlines(), new.splitlines(),
@@ -79,7 +88,11 @@ def build_brief(draft_dir: Path, prior: dict | None = None, bindings: list | Non
             parts.append(f"- `{f.get('id')}` ({f.get('severity')}): {f.get('evidence')} | resolve when: {f.get('resolution', '-')}")
         parts.append("")
 
-    used = [b for b in (bindings or []) if any(str(b.get("file", "")).endswith(Path(rel).name) for rel in changed)]
+    bind_rows = bindings.get("bindings", []) if isinstance(bindings, dict) else (bindings or [])
+    used = [
+        b for b in bind_rows
+        if isinstance(b, dict) and any(str(b.get("file", "")).endswith(Path(rel).name) for rel in changed)
+    ]
     if used:
         parts += ["## Ledger bindings in the changed sections (already verified by Tier 1)", ""]
         parts += [f"- `{b['display']}` in {b['file']} <- {b['ledger']} : {b['key']}" for b in used]
@@ -89,7 +102,7 @@ def build_brief(draft_dir: Path, prior: dict | None = None, bindings: list | Non
     parts += ["## Copy into the audit JSON", "", "```json",
               json.dumps({"section_sha256": current}, indent=2), "```", ""]
     brief = "\n".join(parts)
-    full = sum(len(_text(draft_dir, rel)) for rel in current)
+    full = sum(len(read_text(draft_dir, rel)) for rel in current)
     stats = {"sections": len(current), "changed": len(changed), "brief_chars": len(brief),
              "full_manuscript_chars": full, "brief_to_full": round(len(brief) / full, 3) if full else None}
     return brief, stats

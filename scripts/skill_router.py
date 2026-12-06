@@ -51,9 +51,6 @@ MAX_STATE_SESSIONS = 24
 WAKEUP_DEDUP_SECS = 600.0
 SKILL_COOLDOWN_TURNS = 12
 SHORT_ACK_MAX_CHARS = 8
-BASE_OVERHEAD_TOKENS = 25000
-BYTES_PER_TOKEN = 3.8
-DEFAULT_COMPACT_WARN_TOKENS = 250000
 COMPACT_RENOTIFY_DELTA_TOKENS = 80000
 PARALLEL_TAB_WINDOW_SECS = 900.0
 PLAIN_STYLE_NOTE = (
@@ -91,6 +88,9 @@ if __package__:
 else:
     import skill_router_transcript as _srt
 
+BASE_OVERHEAD_TOKENS = _srt.BASE_OVERHEAD_TOKENS
+BYTES_PER_TOKEN = _srt.BYTES_PER_TOKEN
+DEFAULT_COMPACT_WARN_TOKENS = _srt.DEFAULT_COMPACT_WARN_TOKENS
 _TAIL_SCAN_BYTES = _srt._TAIL_SCAN_BYTES
 _CHECKPOINT_RE = _srt._CHECKPOINT_RE
 _SWARM_EVENT_RE = _srt._SWARM_EVENT_RE
@@ -475,11 +475,7 @@ def _hits(patterns: list[str], text: str) -> list[str]:
 _MANUSCRIPT_SKILLS = frozenset({"paper-write", "latex-typeset"})
 _WORKFLOW_LOCALE_ID_RE = re.compile(r"^(\d{8})-(?:zh|en)-", re.I)
 
-AUTOMATED = re.compile(
-    r"<task-notification>|SYSTEM NOTIFICATION|<SYSTEM_MESSAGE>|<side-sessions-event>|<ci-monitor-event>|"
-    r"\[Message\]\s+timestamp=|\[board\]\s+the latest message|^\s*\[(?:swarm|board)\](?:\s|$)|"
-    r"^Error:\s+model output error:"
-)
+AUTOMATED = _srt._DEFAULT_WAKEUP_RE
 
 
 def route(prompt: str, triggers: dict[str, dict], cwd: str = "") -> list[dict]:
@@ -491,7 +487,7 @@ def route(prompt: str, triggers: dict[str, dict], cwd: str = "") -> list[dict]:
         if _hits(cfg.get("exclude", []), text):
             continue
         kw = _hits(cfg.get("keywords", []), text)
-        paths = _hits(cfg.get("paths", []), text + "\n" + cwd.replace("\\", "/"))
+        paths = _hits(cfg.get("paths", []), text)
         if kw or paths:
             found.append({"skill": name, "hits": list(dict.fromkeys(kw + paths))[:4],
                           "must_read": cfg.get("must_read", ["SKILL.md"]), "then": cfg.get("then", ""),
@@ -656,13 +652,12 @@ def detect_populated_manuscript(cwd: str) -> bool:
 
 def _revise_subroute_line(read_root: Path | None, *, from_state: bool = False) -> str:
     pw_base = (read_root / "paper-write") if read_root else (SOURCE_ROOT / "paper-write")
-    rev_path = str(pw_base / "references" / "revision-and-descarring.md").replace("\\", "/")
+    rev_path = str(pw_base / "references" / "writing-craft.md").replace("\\", "/") + "#calm-revision-discipline"
     tag = "populated draft 1->N" if from_state else "revise & de-scar"
     return (
         f"- paper-write ({tag}) — {rev_path} "
-        "(edit claims in place or consolidate protocol specs in Setup, extremes in Appendix, and limits in §7 "
-        "instead of stapling disclaimer brackets; before full polish or --no-sorry freeze, run "
-        "independent-reviewer + cold-reader research subagent cross-audit)."
+        "(edit claims in place or consolidate protocol specs in Setup, extremes in Appendix, and limits in Limitations "
+        "instead of stapling disclaimer brackets; verify claims against data before freeze)."
     )
 
 

@@ -415,7 +415,7 @@ def test_gpt_boost_expires_at_start_of_until_date(tmp_path, monkeypatch, capsys)
     active_gpt_boost = dispatch_gpt.rds_profile.active_gpt_boost
     active_day = date(2030, 1, 14)
     assert active_gpt_boost(active_day) == {
-        "until": "2030-01-15", "effort": "xhigh", "max_rounds": 2, "max_parallel": 6, "full_review_panel": False,
+        "until": "2030-01-15", "effort": "xhigh", "max_rounds": 2, "max_parallel": 6,
     }
 
     prompt = tmp_path / "prompt.md"

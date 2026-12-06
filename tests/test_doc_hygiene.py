@@ -117,13 +117,6 @@ def find_orphan_skill_references(repo_root: Path) -> list[str]:
                 non_ref_sources.append(p.read_text(encoding="utf-8", errors="replace"))
     external_blob = "\n".join(non_ref_sources)
 
-    exemplar_cards: set[str] = set()
-    papers_json = skills_dir / "paper-write" / "references" / "exemplars" / "papers.json"
-    if papers_json.is_file():
-        for entry in json.loads(papers_json.read_text(encoding="utf-8")):
-            if isinstance(entry, dict) and entry.get("card"):
-                exemplar_cards.add(f"skills/paper-write/references/exemplars/cards/{entry['card']}.md")
-
     all_ref_md: dict[str, Path] = {}
     for sdir in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
         rdir = sdir / "references"
@@ -137,12 +130,9 @@ def find_orphan_skill_references(repo_root: Path) -> list[str]:
                 continue
             all_ref_md[rel] = md
 
-    # Seed reachable set from external code/tests/SKILL.md/triggers.json/papers.json, then close over Markdown links
+    # Seed reachable set from external code/tests/SKILL.md/triggers.json, then close over Markdown links
     reachable: set[str] = set()
     for rel, md in all_ref_md.items():
-        if rel in exemplar_cards:
-            reachable.add(rel)
-            continue
         sub_from_skill = md.relative_to(skills_dir / rel.split("/")[1]).as_posix()
         base = md.name
         generic = base.lower() in {"readme.md", "workflow.md", "index.md", "source.md"}
@@ -237,9 +227,12 @@ def test_router_subroute_anchors_exist_on_disk():
     router_src = (ROOT / "scripts" / "skill_router.py").read_text(encoding="utf-8")
     # Extract references/<file>.md#<anchor> pairs constructed in skill_router.py
     rebuttal_md = ROOT / "skills" / "paper-write" / "references" / "rebuttal.md"
+    writing_craft_md = ROOT / "skills" / "paper-write" / "references" / "writing-craft.md"
     handoff_md = ROOT / "skills" / "research-gate" / "references" / "handoff-archive.md"
     assert "#hypothetical-or-real-objection" in router_src
     assert "hypothetical-or-real-objection" in check_routes._heading_slugs(rebuttal_md)
+    assert "#calm-revision-discipline" in router_src
+    assert "calm-revision-discipline" in check_routes._heading_slugs(writing_craft_md)
     assert "#session-handoff-and-white-box-walkthrough" in router_src
     assert "session-handoff-and-white-box-walkthrough" in check_routes._heading_slugs(handoff_md)
 

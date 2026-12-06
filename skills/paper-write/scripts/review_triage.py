@@ -1,9 +1,14 @@
 """Project structured review findings into a lead-writer action brief."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 
 OBJECTIVE = {
@@ -107,7 +112,7 @@ def build_brief(audit_data, editorial_data=None) -> str:
         *(f"| {row} |" for row in must_fix),
         "", "## LIMITATION_BOUNDARY (§7 Only — Do NOT Dilute Abstract/Intro)", "",
         "> Keep these boundaries in §7. Do not add apologetic hedging to the Abstract, Introduction, or Method.",
-        "", *(f"- {boundary}" for row_b in [dict.fromkeys(boundaries)] for boundary in row_b),
+        "", *(f"- {boundary}" for boundary in dict.fromkeys(boundaries)),
         "", "## QUARANTINED_TONE (Excluded From Author Context)", "",
         f"- Count: {len(quarantine)}",
         "- IDs: " + (", ".join(identifier for identifier in quarantine if identifier) or "—"),

@@ -656,3 +656,203 @@ def test_honest_negative_result_abstract_and_algebraic_ci_ratio_verification(tmp
     )
     errs_typed, _ = vmf.verify_manuscript(paper, bindings)
     assert any("declared 'superior' claim contradicts" in e for e in errs_typed)
+
+
+def test_generalized_check_numbers_multi_metric_and_no_false_positives(tmp_path):
+    table_tex = tmp_path / "05_experiments.tex"
+    table_tex.write_text(
+        "\\section{Experiments}\n"
+        "\\begin{tabular}{lcccc}\n"
+        "\\toprule\n"
+        "Method & $R^2$ & RMSE & Acc (\\%) & Speedup \\\\\n"
+        "\\midrule\n"
+        "IterNet & 0.8512 & 0.142 & 85.4 & 2.75\\times \\\\\n"
+        "PlainNet & 0.7200 & 0.215 & 79.1 & 1.00\\times \\\\\n"
+        "\\bottomrule\n"
+        "\\end{tabular}\n",
+        encoding="utf-8",
+    )
+    # Positive: consistent claims across R^2 (including 2-decimal rounding), RMSE, %, speedup, plus non-metric/vs./delta/hyperparam clauses -> 0 errors/warnings!
+    good_intro = tmp_path / "01_intro.tex"
+    good_intro.write_text(
+        "IterNet (0.85 $R^2$) and IterNet (85.4\\%) match the table. "
+        "IterNet reaches 0.142 RMSE and IterNet (2.75x speedup) holds.\n"
+        "IterNet (0.85 vs. 0.72 $R^2$), IterNet (lr=0.001, k=4, 8x8 blocks), and IterNet (+6.3\\%) are skipped.\n",
+        encoding="utf-8",
+    )
+    rep_ok = gate.Report()
+    gate.check_numbers(
+        [gate.Src(good_intro, "body", good_intro.read_text(encoding="utf-8")),
+         gate.Src(table_tex, "body", table_tex.read_text(encoding="utf-8"))],
+        rep_ok,
+    )
+    assert rep_ok.errors == [] and rep_ok.warnings == []
+
+    # Negative mutations: mismatched R^2, RMSE, %, and tabulated speedup MUST all error!
+    bad_intro = tmp_path / "01_bad.tex"
+    bad_intro.write_text(
+        "IterNet (0.810 $R^2$) disagrees with Table 1.\n"
+        "IterNet reaches 0.160 RMSE on the benchmark.\n"
+        "IterNet (84.0\\%) is stale.\n"
+        "IterNet (2.95x speedup) overstates the tabulated multiplier.\n",
+        encoding="utf-8",
+    )
+    rep_bad = gate.Report()
+    gate.check_numbers(
+        [gate.Src(bad_intro, "body", bad_intro.read_text(encoding="utf-8")),
+         gate.Src(table_tex, "body", table_tex.read_text(encoding="utf-8"))],
+        rep_bad,
+    )
+    assert len(rep_bad.errors) == 4, rep_bad.errors
+    assert any("0.810" in e for e in rep_bad.errors)
+    assert any("0.160" in e for e in rep_bad.errors)
+    assert any("84.0" in e for e in rep_bad.errors)
+    assert any("2.95" in e for e in rep_bad.errors)
+
+    # Computed speedup ratio when the table has NO multiplier column must NOT falsely collide with a latency column!
+    lat_tbl = tmp_path / "lat.tex"
+    lat_tbl.write_text("\\begin{tabular}{lc}\nOurs & 3.00 \\\\\n\\end{tabular}\n", encoding="utf-8")
+    lat_prose = tmp_path / "lat_p.tex"
+    lat_prose.write_text("Ours (2.75x speedup) runs fast.\n", encoding="utf-8")
+    rep_lat = gate.Report()
+    gate.check_numbers(
+        [gate.Src(lat_prose, "body", lat_prose.read_text(encoding="utf-8")),
+         gate.Src(lat_tbl, "body", lat_tbl.read_text(encoding="utf-8"))],
+        rep_lat,
+    )
+    assert rep_lat.errors == [] and rep_lat.warnings == []
+
+
+def test_formal_optional_theory_clean_contrib_headline_magnitudes_and_decimal_advisory(tmp_path):
+    import importlib.util
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    spec = importlib.util.spec_from_file_location("vmf_plan_a", scripts_dir / "verify_manuscript_formal.py")
+    vmf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmf)
+
+    # 1. Empirical paper WITHOUT 04_theory.tex MUST pass check_section_order_and_headings!
+    emp_en = tmp_path / "emp" / "latex" / "sections_en"
+    emp_en.mkdir(parents=True)
+    for name, heading in (
+        ("00_abstract.tex", "Abstract"),
+        ("01_introduction.tex", "Introduction"),
+        ("02_setup.tex", "Setup"),
+        ("03_method.tex", "Method"),
+        ("05_experiments.tex", "Experiments"),
+        ("06_related_work.tex", "Related Work"),
+        ("07_discussion_limitations.tex", "Limitations"),
+        ("08_appendix.tex", "Appendix"),
+    ):
+        (emp_en / name).write_text(f"\\section{{{heading}}}\nClean prose.\n", encoding="utf-8")
+    assert vmf.check_section_order_and_headings(emp_en, "EN", fmt="tex")[0] == []
+
+    # Removing a truly required section (05_experiments.tex) STILL fails.
+    (emp_en / "05_experiments.tex").unlink()
+    assert any("05_experiments.tex" in e for e in vmf.check_section_order_and_headings(emp_en, "EN", fmt="tex")[0])
+    (emp_en / "05_experiments.tex").write_text("\\section{Experiments}\nClean prose.\n", encoding="utf-8")
+
+    # 2. CONTRIB_PADDING_RE allows scientific speedup/Triton/CUDA Graph/protocol bullets, blocks internal process padding.
+    (emp_en / "01_introduction.tex").write_text(
+        "\\section{Introduction}\n"
+        "\\begin{enumerate}\n"
+        "\\item A fused Triton kernel and CUDA Graph schedule achieving 4x speedup.\n"
+        "\\item A leakage-free evaluation protocol across five domains.\n"
+        "\\end{enumerate}\n",
+        encoding="utf-8",
+    )
+    assert vmf.check_contributions_and_banned_jargon(emp_en, fmt="tex")[0] == []
+    (emp_en / "01_introduction.tex").write_text(
+        "\\section{Introduction}\n\\begin{enumerate}\n\\item Comprehensive unit tests and repository cleanup.\n\\end{enumerate}\n",
+        encoding="utf-8",
+    )
+    assert any("unit tests" in e.lower() for e in vmf.check_contributions_and_banned_jargon(emp_en, fmt="tex")[0])
+
+    # 3. Verified table bindings cover concise headline magnitudes (>90%, 62%, 2.8x, >2.5x, 4x) and reject fabricated (>95%, 5.0x)!
+    paper = tmp_path / "mag_paper"
+    for lang, abs_t, exp_t in (
+        (
+            "en",
+            "\\section{Abstract}\nOurs reaches >90\\% accuracy (+62\\% over Base) with 2.8x lower VRAM (>2.5x speedup, 4x peak).\n",
+            "\\section{Experiments}\nOurs achieves 0.9142 accuracy and 3.0000 VRAM vs Base 0.5640 and 8.2500.\n",
+        ),
+        (
+            "zh",
+            "\\section{摘要}\n本文方法达到 >90\\% 准确率（较基线提升 62\\%），显存降低 2.8 倍（加速超 2.5 倍，峰值 4 倍）。\n",
+            "\\section{实验}\n本文方法准确率为 0.9142、显存 3.0000，基线为 0.5640 与 8.2500。\n",
+        ),
+    ):
+        d = paper / "latex" / f"sections_{lang}"
+        d.mkdir(parents=True)
+        (d / "00_abstract.tex").write_text(abs_t, encoding="utf-8")
+        (d / "05_experiments.tex").write_text(exp_t, encoding="utf-8")
+    res_json = paper / "RESULTS.json"
+    res_json.write_text(
+        json.dumps({"rows": [{"name": "Ours", "Acc": 0.9142, "VRAM": 3.0}, {"name": "Base", "Acc": 0.5640, "VRAM": 8.25}]}),
+        encoding="utf-8",
+    )
+    bind_path = paper / "ledger_bindings.json"
+    env_path = paper / "CLAIM_ENVELOPE.md"
+    info = vmf.render_results_latex(res_json, paper / "tab.tex", lower_better={"VRAM"}, digits=4, bindings_out=bind_path, envelope_out=env_path)
+    env_txt = env_path.read_text(encoding="utf-8")
+    assert "`>90%`" in env_txt and "`+62% rel`" in env_txt and "`2.8×`" in env_txt and info["ok"]
+
+    errs_ok, stats_ok = vmf.verify_manuscript(paper, bind_path, require_headline_bindings=True)
+    assert errs_ok == [], errs_ok
+    assert stats_ok["advisories"] == []
+
+    # Fabricated >95% or 5.0x MUST fail even with verified table bindings!
+    (paper / "latex" / "sections_en" / "00_abstract.tex").write_text(
+        "\\section{Abstract}\nOurs reaches >95\\% accuracy with 5.0x speedup.\n", encoding="utf-8",
+    )
+    (paper / "latex" / "sections_zh" / "00_abstract.tex").write_text(
+        "\\section{摘要}\n本文方法达到 >95\\% 准确率，实现 5.0 倍加速。\n", encoding="utf-8",
+    )
+    errs_fab, _ = vmf.check_headline_binding_coverage(paper, bind_path)
+    assert any("95%" in e for e in errs_fab) and any("5.0" in e for e in errs_fab)
+
+    # 4. Four-decimal wall in Abstract triggers a light non-blocking advisory (0 errors).
+    (paper / "latex" / "sections_en" / "00_abstract.tex").write_text(
+        "\\section{Abstract}\nScores are 0.9142, 0.5640, 3.0000, and 8.2500.\n", encoding="utf-8",
+    )
+    (paper / "latex" / "sections_zh" / "00_abstract.tex").write_text(
+        "\\section{摘要}\n结果为 0.9142、0.5640、3.0000 与 8.2500。\n", encoding="utf-8",
+    )
+    errs_wall, stats_wall = vmf.verify_manuscript(paper, bind_path, require_headline_bindings=True)
+    assert errs_wall == []
+    assert len(stats_wall["advisories"]) == 2 and all("four-decimal" in a for a in stats_wall["advisories"])
+
+
+def test_milestone_clarity_is_advisory_in_draft_and_blocks_leaks_only_on_no_sorry(tmp_path):
+    import os
+    import subprocess
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    paper = tmp_path / "ms_paper"
+    paper.mkdir()
+    (paper / "main.tex").write_text("\\documentclass{article}\\begin{document}\\input{01_intro}\\end{document}\n", encoding="utf-8")
+    (paper / "paper_gate.json").write_text(json.dumps({"main_tex": "main.tex"}), encoding="utf-8")
+    # Mild stylistic phrasing ("To address...", "leverage", 18-word sentences, 4 commas) + draft Card 4 leak.
+    (paper / "01_intro.tex").write_text(
+        "\\section{Introduction}\n"
+        "To address long-horizon error, we leverage A, B, C, D, and E in Card 4.\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    base = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(scripts_dir / "paper_gate.py"), str(paper), "--milestone", "--no-compile"]
+    # Draft mode: clarity runs advisory (no --submission-mode, no --strict-deai) -> passes!
+    draft = subprocess.run(base, capture_output=True, text=True, encoding="utf-8", env=env)
+    assert draft.returncode == 0, draft.stdout + draft.stderr
+
+    # Freeze (--no-sorry): clarity adds --submission-mode -> catches Card 4!
+    freeze_bad = subprocess.run([*base, "--no-sorry"], capture_output=True, text=True, encoding="utf-8", env=env)
+    assert freeze_bad.returncode == 1 and "Card 4" in freeze_bad.stdout
+
+    # Remove Card 4 while keeping stylistic advisories ("To address...", "leverage", 4 commas) -> freeze PASSES (no forced --strict-deai)!
+    (paper / "01_intro.tex").write_text(
+        "\\section{Introduction}\n"
+        "To address long-horizon error, we leverage A, B, C, D, and E cleanly.\n",
+        encoding="utf-8",
+    )
+    freeze_ok = subprocess.run([*base, "--no-sorry"], capture_output=True, text=True, encoding="utf-8", env=env)
+    assert freeze_ok.returncode == 0, freeze_ok.stdout + freeze_ok.stderr

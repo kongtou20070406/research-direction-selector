@@ -3,7 +3,7 @@
 The experiment ledger records what happened, run by run. The registry records what to reuse or avoid
 next time, one entry per line of a JSONL file:
 
-    {"id": "K-007", "kind": "dead_end", "statement": "...", "scope": "Push-T, RecurrentWM",
+    {"id": "K-007", "kind": "dead_end", "statement": "...", "scope": "benchmark-A, sequence-model",
      "evidence": ["card/043"], "source": "proj-alpha", "date": "2026-11-24", "status": "active",
      "tags": ["training-budget"]}
 
@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -224,7 +225,14 @@ def add(path: Path, kind: str, statement: str, scope: str, evidence: list[str], 
     if problems:
         raise ValueError("; ".join(problems))
     path.parent.mkdir(parents=True, exist_ok=True)
+    need_nl = False
+    if path.is_file() and path.stat().st_size > 0:
+        with path.open("rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            need_nl = rf.read(1) != b"\n"
     with path.open("a", encoding="utf-8", newline="\n") as f:
+        if need_nl:
+            f.write("\n")
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return "added", entry["id"]
 

@@ -30,12 +30,19 @@ _FATAL_LOG_RE = re.compile(r"(?:^!\s*(?:Emergency stop|Fatal error occurred)|.+?
 
 _VSPACE_HACK_RE = re.compile(r"\\(?:vspace\*?|vskip)\s*\{?\s*-\s*([0-9.]+)\s*(pt|em|ex|cm|mm|in)\s*\}?")
 _SPACING_HACK_RE = re.compile(r"\\(?:renewcommand\s*\{\s*\\baselinestretch\s*\}\s*\{([0-9.]+)\}|linespread\s*\{([0-9.]+)\})")
-_GEOM_HACK_RE = re.compile(r"\\addtolength\s*\{\s*\\(textheight|textwidth|parskip)\s*\}\s*\{\s*-\s*([0-9.]+)")
+_GEOM_HACK_RE = re.compile(
+    r"\\addtolength\s*\{\s*\\(?:(textheight|textwidth)\s*\}\s*\{\s*([+-]?\s*[0-9.]+)|(parskip)\s*\}\s*\{\s*(-\s*[0-9.]+))"
+)
 _TABULAR_BAR_RE = re.compile(r"\\begin\{tabularx?\}(?:\{[^}]*\})?\{([^}]*\|[^}]*)\}")
 _SCALEBOX_RE = re.compile(r"\\scalebox\s*\{\s*([0-9.]+)\s*\}")
 _FLOAT_H_RE = re.compile(r"\\begin\{(?:figure|table)\*?\}\s*\[([^\]]*[Hh][^\]]*)\]")
+_HLINE_RE = re.compile(r"\\hline\b")
+_TINY_RE = re.compile(r"\\tiny\b")
 _HEADING_TEXT_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)*\.?\s+\S|[A-Z]\.\d*\s+\S|Abstract\b|Introduction\b|Conclusion\b)")
-_SECTION_BOUNDARY_RE = re.compile(r"^\s*(?:References|Bibliography|Appendix)\b", re.I | re.M)
+_SECTION_BOUNDARY_RE = re.compile(
+    r"^\s*(?:(?:[A-Z]\.?\s+)?(?:Appendix|Appendices)|References|Bibliography|参考文献|附录)(?:\s|$|:|：)",
+    re.I,
+)
 
 _STRIP_LAYOUT_CMDS = re.compile(
     r"\\(?:vspace\*?|hspace\*?|looseness|setlength|addtolength|tabcolsep|arraystretch|baselinestretch|"
@@ -157,11 +164,11 @@ def _to_pt(value: float, unit: str) -> float:
     return value * scale.get(unit, 1.0)
 
 
-def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv") -> list[dict]:
-    """Scan .tex sources for desk-reject spacing hacks and table/float anti-patterns."""
+def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path | None = None) -> list[dict]:
+    """Scan .tex sources (expanding \\input/\\include children) for desk-reject hacks and anti-patterns."""
     findings: list[dict] = []
     strict = venue.lower() != "arxiv"
-    for path in tex_files:
+    for path in _expand_tex_inputs(tex_files, root=root):
         try:
             raw_lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
         except OSError:
@@ -189,13 +196,16 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv") -> list[dic
                         "message": f"Line-spacing compression ({val}) risks desk-reject",
                     })
             if m := _GEOM_HACK_RE.search(line):
-                findings.append({
-                    "severity": "error" if strict else "warning",
-                    "kind": "GEOMETRY_HACK",
-                    "file": path.name,
-                    "line": f"L{lno}",
-                    "message": f"Margin/geometry shrink on \\{m.group(1)}",
-                })
+                dim_name = m.group(1) or m.group(3)
+                raw_val = re.sub(r"\s+", "", m.group(2) or m.group(4))
+                if abs(float(raw_val)) > 0.0:
+                    findings.append({
+                        "severity": "error" if strict else "warning",
+                        "kind": "GEOMETRY_HACK",
+                        "file": path.name,
+                        "line": f"L{lno}",
+                        "message": f"Margin/geometry modification on \\{dim_name} ({raw_val})",
+                    })
             if _TABULAR_BAR_RE.search(line):
                 findings.append({
                     "severity": "warning",
@@ -204,7 +214,7 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv") -> list[dic
                     "line": f"L{lno}",
                     "message": "Vertical rules (|) in tabular; prefer clean booktabs",
                 })
-            if "\\hline" in line:
+            if _HLINE_RE.search(line):
                 findings.append({
                     "severity": "warning",
                     "kind": "TABLE_HLINE",
@@ -221,7 +231,7 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv") -> list[dic
                         "line": f"L{lno}",
                         "message": f"\\scalebox{{{m.group(1)}}} shrinks below readable 0.80x",
                     })
-            if "\\tiny" in line:
+            if _TINY_RE.search(line):
                 findings.append({
                     "severity": "warning",
                     "kind": "TINY_FONT",
@@ -256,15 +266,76 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv") -> list[dic
     return findings
 
 
+_ENV_HEADER_RE = re.compile(
+    r"\\(begin|end)\{(aligned|split|multline|gather|align|alignat|alignedat|equation|table\*?|figure\*?|tabular[xy*]?|longtable|adjustbox)\*?\}"
+)
+_ENV_BRACE_ARGS = {"tabular": 1, "longtable": 1, "adjustbox": 1, "alignat": 1, "alignedat": 1,
+                   "tabularx": 2, "tabulary": 2, "tabular*": 2}
+
+
+def _skip_balanced_group(text: str, pos: int, opener: str, closer: str) -> int | None:
+    if pos >= len(text) or text[pos] != opener:
+        return None
+    depth, i = 1, pos + 1
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+        i += 1
+    return i if depth == 0 else None
+
+
+def _strip_env_headers(text: str) -> str:
+    out: list[str] = []
+    cursor = 0
+    for m in _ENV_HEADER_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        out.append(text[cursor:m.start()])
+        pos = m.end()
+        if m.group(1) == "begin":
+            env = m.group(2)
+            # Skip optional [...] and balanced mandatory {...} env arguments (e.g. tabularx {@{}lccc@{}}).
+            while True:
+                p = pos
+                while p < len(text) and text[p] in " \t":
+                    p += 1
+                if (end_opt := _skip_balanced_group(text, p, "[", "]")) is not None:
+                    pos = end_opt
+                else:
+                    break
+            for _ in range(_ENV_BRACE_ARGS.get(env, 0)):
+                p = pos
+                while p < len(text) and text[p] in " \t":
+                    p += 1
+                if (end_arg := _skip_balanced_group(text, p, "{", "}")) is not None:
+                    pos = end_arg
+                    while True:
+                        p2 = pos
+                        while p2 < len(text) and text[p2] in " \t":
+                            p2 += 1
+                        if (end_opt2 := _skip_balanced_group(text, p2, "[", "]")) is not None:
+                            pos = end_opt2
+                        else:
+                            break
+                else:
+                    break
+        out.append(" ")
+        cursor = pos
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def _normalize_prose(text: str) -> list[str]:
     cleaned = "\n".join(_strip_tex_comment(ln) for ln in text.splitlines())
     cleaned = _TEXORPDF_RE.sub(r"\1", cleaned)
     cleaned = _STRIP_LAYOUT_CMDS.sub(" ", cleaned)
-    cleaned = re.sub(
-        r"\\(?:begin|end)\{(?:aligned|split|multline|gather|align|equation|table\*?|figure\*?|tabularx?|adjustbox)\*?\}(?:\[[^\]]*\])?(?:\{[^}]*\})*",
-        " ",
-        cleaned,
-    )
+    cleaned = _strip_env_headers(cleaned)
     cleaned = re.sub(r"\\makecell(?:\[[^\]]*\])?", " ", cleaned)
     cleaned = re.sub(r"\\resizebox\{[^}]*\}\{[^}]*\}", " ", cleaned)
     cleaned = re.sub(r"\\scalebox\{[^}]*\}(?:\[[^\]]*\])?", " ", cleaned)
@@ -374,156 +445,183 @@ def audit_pdf(
     if not pdf_path.is_file():
         return [{"severity": "warning", "kind": "NO_PDF", "file": pdf_path.name, "line": "", "message": f"PDF not found: {pdf_path.name}"}]
 
-    doc = fitz.open(pdf_path)
     findings: list[dict] = []
     limit = page_limit if page_limit is not None else VENUE_LIMITS.get(venue.lower())
 
-    main_pages = len(doc)
-    for idx, page in enumerate(doc):
-        if idx > 0 and _SECTION_BOUNDARY_RE.search(page.get_text("text")):
-            main_pages = idx
-            break
-    if limit is not None and main_pages > limit:
-        findings.append({
-            "severity": "error",
-            "kind": "PAGE_LIMIT",
-            "file": pdf_path.name,
-            "line": f"p1-p{main_pages}",
-            "message": f"Main body uses {main_pages} pages, exceeding {venue} limit {limit}",
-        })
-
-    per_page_boxes: dict[int, list[tuple[str, str, tuple[float, float, float, float]]]] = {}
-    for p_idx, page in enumerate(doc):
-        w, h = float(page.rect.width), float(page.rect.height)
-        raw_dict = page.get_text("dict")
-        blocks: list[dict] = []
-        font_sizes: list[float] = []
-        for blk in raw_dict.get("blocks", []):
-            bbox = tuple(float(v) for v in blk.get("bbox", (0, 0, 0, 0)))
-            if bbox[2] - bbox[0] < 2.0 or bbox[3] - bbox[1] < 2.0:
+    with fitz.open(pdf_path) as doc:
+        main_pages = len(doc)
+        for idx, page in enumerate(doc):
+            if idx == 0:
                 continue
-            btype = blk.get("type", 0)
-            text = ""
-            max_size = 0.0
-            if btype == 0:
-                lines_txt = []
-                for ln in blk.get("lines", []):
-                    spans_txt = []
-                    for sp in ln.get("spans", []):
-                        spans_txt.append(sp.get("text", ""))
-                        sz = float(sp.get("size", 0.0))
-                        if sz > 0:
-                            font_sizes.append(sz)
-                            max_size = max(max_size, sz)
-                    lines_txt.append("".join(spans_txt))
-                text = " ".join(" ".join(lines_txt).split())
-                if not text:
+            h_pg = float(page.rect.height)
+            txt_blocks = []
+            for blk in page.get_text("dict").get("blocks", []):
+                if blk.get("type", 0) != 0:
                     continue
-            blocks.append({"bbox": bbox, "type": btype, "text": text, "max_size": max_size})
+                bbox = tuple(float(v) for v in blk.get("bbox", (0, 0, 0, 0)))
+                lines_txt = [
+                    " ".join("".join(sp.get("text", "") for sp in ln.get("spans", [])).split())
+                    for ln in blk.get("lines", [])
+                ]
+                lines_txt = [t for t in lines_txt if t]
+                if lines_txt:
+                    txt_blocks.append((bbox[1], bbox[3], lines_txt))
+            txt_blocks.sort(key=lambda b: b[0])
+            has_body_above = False
+            found_boundary = False
+            for y0, y1, lines_txt in txt_blocks:
+                if y1 <= 36.0:
+                    continue
+                first_ln = lines_txt[0]
+                if _SECTION_BOUNDARY_RE.match(first_ln) and len(first_ln) <= 60 and len(first_ln.split()) <= 5:
+                    main_pages = (idx + 1) if has_body_above else idx
+                    found_boundary = True
+                    break
+                if y0 >= 36.0 and y1 <= h_pg - 36.0:
+                    has_body_above = True
+            if found_boundary:
+                break
+        if limit is not None and main_pages > limit:
+            findings.append({
+                "severity": "error",
+                "kind": "PAGE_LIMIT",
+                "file": pdf_path.name,
+                "line": f"p1-p{main_pages}",
+                "message": f"Main body uses {main_pages} pages, exceeding {venue} limit {limit}",
+            })
 
-        body_size = statistics.median(font_sizes) if font_sizes else 10.0
-        page_marks: list[tuple[str, str, tuple[float, float, float, float]]] = []
+        per_page_boxes: dict[int, list[tuple[str, str, tuple[float, float, float, float]]]] = {}
+        for p_idx, page in enumerate(doc):
+            w, h = float(page.rect.width), float(page.rect.height)
+            raw_dict = page.get_text("dict")
+            blocks: list[dict] = []
+            font_sizes: list[float] = []
+            for blk in raw_dict.get("blocks", []):
+                bbox = tuple(float(v) for v in blk.get("bbox", (0, 0, 0, 0)))
+                if bbox[2] - bbox[0] < 2.0 or bbox[3] - bbox[1] < 2.0:
+                    continue
+                btype = blk.get("type", 0)
+                text = ""
+                max_size = 0.0
+                if btype == 0:
+                    lines_txt = []
+                    for ln in blk.get("lines", []):
+                        spans_txt = []
+                        for sp in ln.get("spans", []):
+                            spans_txt.append(sp.get("text", ""))
+                            sz = float(sp.get("size", 0.0))
+                            if sz > 0:
+                                font_sizes.append(sz)
+                                max_size = max(max_size, sz)
+                        lines_txt.append("".join(spans_txt))
+                    text = " ".join(" ".join(lines_txt).split())
+                    if not text:
+                        continue
+                blocks.append({"bbox": bbox, "type": btype, "text": text, "max_size": max_size})
 
-        # 1) Margin breaches (skip running headers/footers that stay horizontally inside left/right margins).
-        for blk in blocks:
-            x0, y0, x1, y1 = blk["bbox"]
-            is_running = blk["type"] == 0 and len(blk["text"]) <= 60 and x0 >= margin_pt and x1 <= w - margin_pt and (y1 <= 36.0 or y0 >= h - 36.0)
-            if is_running:
-                continue
-            if x0 < margin_pt or y0 < margin_pt or x1 > w - margin_pt or y1 > h - margin_pt:
-                findings.append({
-                    "severity": "error",
-                    "kind": "MARGIN",
-                    "file": pdf_path.name,
-                    "line": f"p{p_idx + 1}",
-                    "message": f"p{p_idx + 1}: block breaches {margin_pt:.0f}pt margin",
-                })
-                page_marks.append(("error", "MARGIN", blk["bbox"]))
+            body_size = statistics.median(font_sizes) if font_sizes else 10.0
+            page_marks: list[tuple[str, str, tuple[float, float, float, float]]] = []
 
-        # 2) Box overlaps / collisions.
-        for i, ba in enumerate(blocks):
-            ax0, ay0, ax1, ay1 = ba["bbox"]
-            area_a = max(1.0, (ax1 - ax0) * (ay1 - ay0))
-            for bb in blocks[i + 1 :]:
-                bx0, by0, bx1, by1 = bb["bbox"]
-                iw = min(ax1, bx1) - max(ax0, bx0)
-                ih = min(ay1, by1) - max(ay0, by0)
-                if iw > 3.0 and ih > 3.0:
-                    area_b = max(1.0, (bx1 - bx0) * (by1 - by0))
-                    if (iw * ih) / min(area_a, area_b) > 0.12:
-                        union = (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1))
+            # 1) Margin breaches (skip running headers/footers that stay horizontally inside left/right margins).
+            for blk in blocks:
+                x0, y0, x1, y1 = blk["bbox"]
+                is_running = blk["type"] == 0 and len(blk["text"]) <= 60 and x0 >= margin_pt and x1 <= w - margin_pt and (y1 <= 36.0 or y0 >= h - 36.0)
+                if is_running:
+                    continue
+                if x0 < margin_pt or y0 < margin_pt or x1 > w - margin_pt or y1 > h - margin_pt:
+                    findings.append({
+                        "severity": "error",
+                        "kind": "MARGIN",
+                        "file": pdf_path.name,
+                        "line": f"p{p_idx + 1}",
+                        "message": f"p{p_idx + 1}: block breaches {margin_pt:.0f}pt margin",
+                    })
+                    page_marks.append(("error", "MARGIN", blk["bbox"]))
+
+            # 2) Box overlaps / collisions.
+            for i, ba in enumerate(blocks):
+                ax0, ay0, ax1, ay1 = ba["bbox"]
+                area_a = max(1.0, (ax1 - ax0) * (ay1 - ay0))
+                for bb in blocks[i + 1 :]:
+                    bx0, by0, bx1, by1 = bb["bbox"]
+                    iw = min(ax1, bx1) - max(ax0, bx0)
+                    ih = min(ay1, by1) - max(ay0, by0)
+                    if iw > 3.0 and ih > 3.0:
+                        area_b = max(1.0, (bx1 - bx0) * (by1 - by0))
+                        if (iw * ih) / min(area_a, area_b) > 0.12:
+                            union = (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1))
+                            findings.append({
+                                "severity": "error",
+                                "kind": "OVERLAP",
+                                "file": pdf_path.name,
+                                "line": f"p{p_idx + 1}",
+                                "message": f"p{p_idx + 1}: overlapping content boxes",
+                            })
+                            page_marks.append(("error", "OVERLAP", union))
+
+            # 3) Orphan headings near bottom of page with no body text below in same column.
+            for blk in blocks:
+                if blk["type"] != 0 or len(blk["text"]) > 90:
+                    continue
+                x0, y0, x1, y1 = blk["bbox"]
+                looks_heading = bool(_HEADING_TEXT_RE.match(blk["text"])) or blk["max_size"] >= body_size * 1.12
+                if looks_heading and y0 >= h * 0.85:
+                    has_below = any(
+                        other is not blk
+                        and other["bbox"][1] > y1 - 1.0
+                        and min(x1, other["bbox"][2]) > max(x0, other["bbox"][0])
+                        for other in blocks
+                    )
+                    if not has_below:
                         findings.append({
-                            "severity": "error",
-                            "kind": "OVERLAP",
+                            "severity": "warning",
+                            "kind": "ORPHAN",
                             "file": pdf_path.name,
                             "line": f"p{p_idx + 1}",
-                            "message": f"p{p_idx + 1}: overlapping content boxes",
+                            "message": f"p{p_idx + 1}: orphan heading `{blk['text'][:40]}` near page bottom",
                         })
-                        page_marks.append(("error", "OVERLAP", union))
+                        page_marks.append(("warning", "ORPHAN", blk["bbox"]))
 
-        # 3) Orphan headings near bottom of page with no body text below in same column.
-        for blk in blocks:
-            if blk["type"] != 0 or len(blk["text"]) > 90:
-                continue
-            x0, y0, x1, y1 = blk["bbox"]
-            looks_heading = bool(_HEADING_TEXT_RE.match(blk["text"])) or blk["max_size"] >= body_size * 1.12
-            if looks_heading and y0 >= h * 0.85:
-                has_below = any(
-                    other is not blk
-                    and other["bbox"][1] > y1 - 1.0
-                    and min(x1, other["bbox"][2]) > max(x0, other["bbox"][0])
-                    for other in blocks
-                )
-                if not has_below:
+            # 4) Large mid-page whitespace voids on non-final main pages.
+            if p_idx + 1 < main_pages and len(blocks) >= 2:
+                merged_y = _merge_intervals([(b["bbox"][1], b["bbox"][3]) for b in blocks])
+                for (_, prev_end), (next_start, _) in zip(merged_y, merged_y[1:]):
+                    if next_start - prev_end >= h * 0.32:
+                        findings.append({
+                            "severity": "warning",
+                            "kind": "VOID",
+                            "file": pdf_path.name,
+                            "line": f"p{p_idx + 1}",
+                            "message": f"p{p_idx + 1}: large vertical whitespace void ({next_start - prev_end:.0f}pt)",
+                        })
+                        page_marks.append(("warning", "VOID", (margin_pt, prev_end, w - margin_pt, next_start)))
+
+            # 5) Sparse trailing main-body page on conference venues.
+            if venue.lower() != "arxiv" and p_idx + 1 == main_pages and main_pages >= 2 and blocks:
+                max_y1 = max(b["bbox"][3] for b in blocks)
+                min_y0 = min(b["bbox"][1] for b in blocks)
+                if (max_y1 - min_y0) < h * 0.15:
                     findings.append({
                         "severity": "warning",
-                        "kind": "ORPHAN",
+                        "kind": "SPARSE",
                         "file": pdf_path.name,
                         "line": f"p{p_idx + 1}",
-                        "message": f"p{p_idx + 1}: orphan heading `{blk['text'][:40]}` near page bottom",
+                        "message": f"p{p_idx + 1}: trailing main page uses <15% height",
                     })
-                    page_marks.append(("warning", "ORPHAN", blk["bbox"]))
+            per_page_boxes[p_idx] = page_marks
 
-        # 4) Large mid-page whitespace voids on non-final main pages.
-        if p_idx + 1 < main_pages and len(blocks) >= 2:
-            merged_y = _merge_intervals([(b["bbox"][1], b["bbox"][3]) for b in blocks])
-            for (_, prev_end), (next_start, _) in zip(merged_y, merged_y[1:]):
-                if next_start - prev_end >= h * 0.32:
-                    findings.append({
-                        "severity": "warning",
-                        "kind": "VOID",
-                        "file": pdf_path.name,
-                        "line": f"p{p_idx + 1}",
-                        "message": f"p{p_idx + 1}: large vertical whitespace void ({next_start - prev_end:.0f}pt)",
-                    })
-                    page_marks.append(("warning", "VOID", (margin_pt, prev_end, w - margin_pt, next_start)))
-
-        # 5) Sparse trailing main-body page on conference venues.
-        if venue.lower() != "arxiv" and p_idx + 1 == main_pages and main_pages >= 2 and blocks:
-            max_y1 = max(b["bbox"][3] for b in blocks)
-            min_y0 = min(b["bbox"][1] for b in blocks)
-            if (max_y1 - min_y0) < h * 0.15:
-                findings.append({
-                    "severity": "warning",
-                    "kind": "SPARSE",
-                    "file": pdf_path.name,
-                    "line": f"p{p_idx + 1}",
-                    "message": f"p{p_idx + 1}: trailing main page uses <15% height",
-                })
-        per_page_boxes[p_idx] = page_marks
-
-    if render_dir is not None:
-        render_dir.mkdir(parents=True, exist_ok=True)
-        for p_idx, page in enumerate(doc):
-            for sev, label, (x0, y0, x1, y1) in per_page_boxes.get(p_idx, []):
-                color = (0.85, 0.15, 0.15) if sev == "error" else (0.85, 0.55, 0.05)
-                shape = page.new_shape()
-                shape.draw_rect(fitz.Rect(x0, y0, x1, y1))
-                shape.finish(color=color, width=1.5)
-                shape.commit()
-                page.insert_text((x0 + 2, max(12.0, y0 - 3)), label, fontsize=8, color=color)
-            pix = page.get_pixmap(dpi=dpi)
-            pix.save(render_dir / f"page_{p_idx + 1:02d}.png")
+        if render_dir is not None:
+            render_dir.mkdir(parents=True, exist_ok=True)
+            for p_idx, page in enumerate(doc):
+                for sev, label, (x0, y0, x1, y1) in per_page_boxes.get(p_idx, []):
+                    color = (0.85, 0.15, 0.15) if sev == "error" else (0.85, 0.55, 0.05)
+                    shape = page.new_shape()
+                    shape.draw_rect(fitz.Rect(x0, y0, x1, y1))
+                    shape.finish(color=color, width=1.5)
+                    shape.commit()
+                    page.insert_text((x0 + 2, max(12.0, y0 - 3)), label, fontsize=8, color=color)
+                pix = page.get_pixmap(dpi=dpi)
+                pix.save(render_dir / f"page_{p_idx + 1:02d}.png")
 
     return findings
 
@@ -575,7 +673,7 @@ def main(argv: list[str] | None = None) -> int:
         })
     elif log_path and log_path.is_file():
         findings.extend(parse_tex_log(log_path.read_text(encoding="utf-8", errors="replace"), overfull_pt=args.overfull_pt))
-    findings.extend(scan_tex_sources(tex_files, venue=args.venue))
+    findings.extend(scan_tex_sources(tex_files, venue=args.venue, root=root))
     if args.pdf is not None and not args.pdf.is_file():
         findings.append({
             "severity": "error",

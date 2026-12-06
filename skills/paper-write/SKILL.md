@@ -1,26 +1,37 @@
 ---
 name: paper-write
-description: Draft, revise, frame, review, or finalize top-venue ML/AI papers (ICML, NeurIPS, ICLR) in standalone English and Chinese sections, abstracts, introductions, theory, or rebuttals. 起草、改写、润色、审稿或定稿顶会中英文论文、摘要、引言与审稿回复。Do NOT use for casual partner chat (follow AGENTS.md), literature search (use paper_search), figure drawing (use paper-figure-craft), or pre-coding architecture/idea vetting (use research-gate).
+description: Draft, revise, frame, review, or finalize top-venue ML/AI papers (ICML, NeurIPS, ICLR) in standalone English and Chinese sections, abstracts, introductions, theory, or rebuttals. 起草、改写、润色、审稿或定稿顶会中英文论文、摘要、引言与审稿回复。Do NOT use for casual partner chat (follow AGENTS.md), literature search (-> paper_search), figure drawing (-> paper-figure-craft), LaTeX layout, overflow, or typesetting (-> latex-typeset), or pre-coding architecture/idea vetting (-> research-gate).
 ---
 
-# Manuscript writing
+# Manuscript Writing (`Write -> Check -> Review & Freeze`)
 
-The lead model writes and translates all prose directly in `paper` mode, enforcing **symmetric claim-to-evidence alignment (`Claim == Evidence`)**: neither overclaiming (`Claim > Evidence`) nor **underselling (`Claim < Evidence`, one-vote veto!)**. Lead with **motivation → core mechanism → full verified ceiling → single-home boundary**, with zero lab-diary chronology or apologetic hedging.
+The lead model drafts and revises all prose directly in `paper` mode, keeping claims calibrated to verified evidence (`Claim == Evidence`: neither overclaiming nor apologetically underselling).
 
-## Positive Drafting Craft
+## 1. Write
 
-1. **Ground first**: Read [top-venue-writing-rules.md](references/top-venue-writing-rules.md) and at most 1 card in [exemplars/index.md](references/exemplars/index.md) (skip missing `papers/`).
-2. **Bind tables & pitch to ceiling**: Write `latex/sections_{en,zh}/00..08.tex` under one `latex/` root (`TBD` / `% gate-sorry` allowed in early drafts). Render tables and a 0-token **Claim Envelope** via `verify_manuscript_formal.py --results-to-tex <RESULTS.json> [--envelope-out CLAIM_ENVELOPE.md]` (`↑`/`↓`, denominators, seeds); pitch headlines up to that ceiling, and state cross-zero 95% CIs plainly without directional superiority claims.
-3. **Canonical homes & crisp structure**: Open with concrete stakes and baseline failure; keep Method to the 1–2 equations needed + `code_ref` bindings; write Chinese independently. Put protocol specs **once** in Setup, trade-offs in Experiments, and limits in Limitations—never in Abstract closing, Conclusion opening, or Fig. 1 caption.
+1. **Read craft rules**: Open [writing-craft.md](references/writing-craft.md) before drafting or revising.
+2. **Pre-writing check**:
+   - Lock **one central question** so the Abstract and the Introduction's 3 contributions form one causal chain (never three unrelated drawers).
+   - Lead with concrete stakes and why prior metrics or methods fail before introducing equations.
+   - Match framing to substance: if the core value is a counterintuitive empirical finding, state it as a finding instead of forcing a `"We propose Method-X"` wrapper.
+   - Keep Abstract, Intro contributions (`<= 2` sentences each), and Conclusion crisp with memorable magnitude anchors (`>90%`, `62%`, `4x`); leave 4-decimal walls, 95% CIs, and per-subset splits to Experiments.
+3. **Draft modular EN + ZH**: Write standalone `latex/sections_{en,zh}/*.tex` from verified `RESULTS.json` / facts (`% gate-sorry` / `TBD` allowed in early drafts). Write Chinese independently in natural academic prose; never translate English word-for-word. State protocol specs once in Setup and scope limits once in Limitations.
 
-## Algebraic & Anti-Oscillation Gates
+## 2. Check (Hard Facts & Build)
 
-- **Algebraic gate**: `python skills/paper-write/scripts/verify_manuscript_formal.py` — verifies numeric bindings, paired 95% CI sign/direction consistency, ratio arithmetic, and `Claim Envelope` ceilings.
-- **Milestone & theory gates (once per batch)**: `python skills/paper-write/scripts/paper_gate.py PAPER_ROOT --milestone --fix` (`--no-sorry` at freeze) + `theory_gate.py` — checks bibliography, `chktex`, audit/undersold-pitch scars, `Lean 4` zero-`sorry`, and `reference/` AST bindings.
-- **Single-pass 6-point de-packaged review (1 LLM call default, max 2 rounds)**: `python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--cross-family]` (opt-in dual-family blind check: `--cross-family`; multi-persona stress test: `--personas fair,hostile`) — states plain-language essence first, strips packaging to isolate 1–2 load-bearing contributions vs. clutter, scores on the official **1–6** venue scale (`4=Weak Accept, 5=Accept`), **one-vote vetoes (`VETO_UNDERSHRINK`)** claim-shrinking demands, emits `RESTORE_STRENGTH` (`UNDERSOLD_RESTORE_STRENGTH`) when undersold, caps ceiling blockers at `<= 3` + 1 subtraction focus edit, and hard-stops on `CONVERGED_STOP_REVISING`.
-- **Submission freeze & rebuttal**: Lock a 3-sentence Story Spine ([revision-and-descarring.md](references/revision-and-descarring.md)), run `paper_gate.py --milestone --no-sorry` + `freeze_review.py` + a **90s Page 1–2 Human Cold-Read**, and verify rebuttals via [rebuttal.md](references/rebuttal.md) + `check_rebuttal.py check`.
+- **Tables & numeric verification**: `python skills/paper-write/scripts/verify_manuscript_formal.py --results-to-tex <RESULTS.json>` (plus `--draft-dir <dir> --ledger-bindings <json>` for numeric bindings, 95% CI direction, and EN/ZH parity).
+- **Milestone gate (once per batch)**: `python skills/paper-write/scripts/paper_gate.py PAPER_ROOT --milestone --fix` (add `--no-sorry` at freeze).
+- **Theory & code bindings (when applicable)**: `python skills/paper-write/scripts/theory_gate.py PAPER_ROOT`.
+- **Rebuttal QA**: `python skills/paper-write/scripts/check_rebuttal.py check <rebuttal_dir>` (see [rebuttal.md](references/rebuttal.md)).
 
-## Read on demand
+## 3. Review & Freeze
 
-- [Writing exemplars](references/exemplars/index.md) · [LaTeX terminology and evidence](references/latex-terms-and-evidence.md) · [Prose and theorem rules](references/top-venue-writing-rules.md)
-- [Revision and de-scarring](references/revision-and-descarring.md) · [Rebuttal workflow](references/rebuttal.md) · [ARS provenance](references/ars/VENDORED.md)
+- **Blind 6-point review (1 LLM call default, max 2 rounds)**: `python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--cross-family]` — opt into `--cross-family` for dual-family comparison; fix real defects and focus edits without shrinking verified claims.
+- **Submission freeze**: Run `python skills/paper-write/scripts/paper_gate.py PAPER_ROOT --milestone --no-sorry`, then `python skills/paper-write/scripts/freeze_review.py --draft-dir <dir> --out-dir <out>`, followed by the 30-second human cold-read on Pages 1–2 ([writing-craft.md](references/writing-craft.md#calm-revision-discipline)).
+
+## Read on Demand
+
+- [Writing craft & before/after examples](references/writing-craft.md)
+- [Gate configuration, flags & freeze schema](references/gates-and-freeze.md)
+- [Rebuttal workflow & objection check](references/rebuttal.md)
+- [ARS provenance](references/ars/VENDORED.md)

@@ -468,8 +468,6 @@ def _detect_ascii_math(nodes: list[dict[str, Any]], src_path: Path | None) -> li
         if not cleaned:
             continue
         for pat, kind in _RAW_ASCII_PATTERNS:
-            if pat == r"->|<-|=>|<=" and "=>" in cleaned and ("r=0" in cleaned or "Δ" in cleaned):
-                continue
             m = re.search(pat, cleaned)
             if m:
                 tok = m.group(0)
@@ -557,6 +555,12 @@ def _rgb_to_hsv_stats(arr: np.ndarray) -> dict[str, Any]:
     }
 
 
+def _is_font_size_rc_key(key: str) -> bool:
+    """Return True only for Matplotlib font-size rcParams keys, excluding tick/marker geometry sizes."""
+    kl = key.strip().lower()
+    return kl == "font.size" or kl.endswith(("fontsize", "labelsize", "titlesize"))
+
+
 def _detect_source_quality_issues(
     src_path: Path | None,
     nodes: list[dict[str, Any]],
@@ -583,7 +587,7 @@ def _detect_source_quality_issues(
                         for tgt in node.targets:
                             if isinstance(tgt, ast.Subscript):
                                 sl = _eval_py_val(tgt.slice, consts)
-                                if isinstance(sl, str) and sl.lower().endswith("size"):
+                                if isinstance(sl, str) and _is_font_size_rc_key(sl):
                                     issues.append(f"tiny_font_pt: rcParams[{sl!r}]={val} < 7pt print legibility floor")
                                     found_tiny = True
                                     break
@@ -606,7 +610,13 @@ def _detect_source_quality_issues(
                             )
                             found_aspect = True
                 if not found_tiny:
-                    font_keys = ("fontsize", "labelsize", "size") if cname in (_PY_TEXT_CALLS | {"rc", "FontProperties", "legend", "tick_params"}) else ("fontsize", "labelsize")
+                    rc_group = _eval_py_val(node.args[0], consts) if (cname == "rc" and node.args) else ""
+                    if cname in (_PY_TEXT_CALLS | {"FontProperties"}) or (
+                        cname == "rc" and isinstance(rc_group, str) and rc_group.strip().lower() == "font"
+                    ):
+                        font_keys = ("fontsize", "labelsize", "titlesize", "size")
+                    else:
+                        font_keys = ("fontsize", "labelsize", "titlesize")
                     for key in font_keys:
                         if key in kws:
                             fval = _eval_py_val(kws[key], consts)
@@ -620,7 +630,7 @@ def _detect_source_quality_issues(
                         vval = _eval_py_val(dv, consts)
                         if (
                             isinstance(kval, str)
-                            and kval.lower().endswith("size")
+                            and _is_font_size_rc_key(kval)
                             and isinstance(vval, (int, float))
                             and not isinstance(vval, bool)
                             and vval < 7.0
@@ -639,7 +649,7 @@ def _detect_source_quality_issues(
                                 found_gray = True
                                 break
         else:
-            for m in re.finditer(r"\b(?:fontsize|labelsize|size)\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", code):
+            for m in re.finditer(r"\b(?:fontsize|labelsize|titlesize)\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", code):
                 if float(m.group(1)) < 7.0:
                     issues.append(f"tiny_font_pt: fontsize={m.group(1)} < 7pt print legibility floor")
                     break
@@ -671,6 +681,10 @@ def audit_figure(
     if src_p is not None and not src_p.is_file():
         raise FileNotFoundError(f"--source file not found: {src_p}")
     effective_topology = topology_stages if topology_stages is not None else _extract_inline_topology(src_p)
+    if Image is None or np is None:
+        raise RuntimeError(
+            "audit_figure requires Pillow and NumPy (`pip install pillow numpy`) to inspect raster images."
+        )
     with Image.open(img_p) as raw_im:
         if raw_im.mode in ("RGBA", "LA") or "transparency" in raw_im.info:
             rgba = raw_im.convert("RGBA")

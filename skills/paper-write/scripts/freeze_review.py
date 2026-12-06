@@ -4,7 +4,7 @@
         [--bindings B.json] [--attach run_meta.json ...] [--dry-run]
 
 1. Builds the reviewer brief with build_review_brief.py (only changed sections on a re-review).
-2. Sends it, in parallel and independently, to two read-only reviewers through ``codex exec -s read-only``:
+2. Sends it, in parallel and independently, to two read-only reviewers via ``rds_profile.run_agent_exec``:
    ``independent-reviewer`` for math, claims and entailment (writes ``audit.json``) and ``editorial-reviewer`` for
    framing, flow and EN/ZH fidelity (writes ``editorial.json``). Neither sees the other's report or
    the lead's opinion. Each gets one retry after a delay; there is no model fallback, because the
@@ -26,12 +26,10 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Callable
 
 sys.dont_write_bytecode = True
@@ -54,41 +52,48 @@ BASE_FINDING_SCHEMA = """Each finding: {"id": "F1", "severity": "critical|major|
 An open critical or major finding forbids verdict PASS."""
 
 FINDING_SCHEMA = BASE_FINDING_SCHEMA + """
-For each audit finding, include a separate "category" field. Only a concrete math_counterexample,
-number_mismatch, missing_control, or lean_mismatch (manuscript prose stronger than the Lean proof)
-may be critical or major. Cite the specific counterexample, number, control, or proof mismatch.
-A scope_caveat or a preference for more conservative wording must be minor and advisory.
+Include a "category" field on every finding. Only a concrete math_counterexample, number_mismatch,
+missing_control, or lean_mismatch (manuscript prose stronger than the Lean proof) may be critical or
+major; cite the specific counterexample, number, control, or proof mismatch.
+A scope_caveat or wording preference must be minor and advisory.
 Scope caveats must never block PASS or request apologetic disclaimers in the Abstract or Introduction.
-Preserve the existing finding type values for the verifier."""
+Keep the "type" values above for the verifier."""
 
 ORIGIN = ', "origin": "inherited|revision_regression|previously_undetected|newly_revealed_by_evidence|external_standard_change"'
 
 AUDIT_TASK = """You are an independent, read-only reviewer of a machine-learning paper before submission.
-Check mathematics, claims and entailment only: does every claim follow from the stated evidence,
-are theorems stated and used correctly, do numbers match the bindings below.
-State the affirmative_core at full strength: what the evidence cleanly establishes.
-Give the regime_boundary separately in one neutral scientific sentence for §7 Limitations.
-Do not edit files. Do not comment on style.
-Do NOT assign numeric scores (e.g. 4/10), use accept/reject slogans, or rewrite manuscript prose;
-report structured facts only. Keep exact evidence and resolution conditions in separate fields.
+Check mathematics, claims, and entailment only: do all claims follow from the stated evidence,
+are theorems stated and applied correctly, and do numbers match the bindings below?
+State the affirmative_core cleanly (what the evidence establishes) and give the regime_boundary
+separately as one neutral scientific sentence for §7 Limitations.
+Do not edit files or comment on style. Do NOT assign numeric scores (e.g. 4/10),
+use accept/reject slogans, or rewrite manuscript prose; report structured facts only, keeping
+evidence and resolution conditions in separate fields.
 Answer with ONE JSON object and nothing else:
 {"verdict": "PASS|FAIL",
- "affirmative_core": "<what is established at full strength>",
+ "affirmative_core": "<what the evidence cleanly establishes>",
  "regime_boundary": "<one neutral sentence for §7 Limitations>",
- "items": [{"rule": "<what you checked>", "scope": "<section file, e.g. sections_en/03_method.md>",
+ "items": [{"rule": "<what you checked>", "scope": "<section file, e.g. sections_en/03_method.tex>",
             "exact_quote": "<quote>", "evidence_ref": "<binding, ledger row or equation>", "verdict": "PASS|FAIL"}],
  "findings": [ ... ]%s}
 Every section shown below needs at least one item whose scope names it.
 """ + FINDING_SCHEMA
 
 EDIT_TASK = """You are an independent, read-only editorial reviewer of a machine-learning paper before submission.
-Check framing, flow, symmetric claim-to-evidence alignment (`Claim == Evidence`), audit-scar buildup, and whether the English and Chinese versions say the same thing.
-1. Flag over-defensive patching (internal bookkeeping phrases such as 'locally archived', protocol tags repeated across captions instead of stated once in Setup, forward-referenced equation disclaimers in early captions, or apologetic phrasing) alongside asymmetric cost disclosure (reporting exact training speedups while hiding exact inference slowdowns in the same paragraph, or stripping required resolution anchors on superlinear operators).
-2. One-vote veto against underselling (`Evidence > Claim`): compare the strongest verified results in the tables and propositions against the Title, Abstract, Introduction contributions, and Conclusion opening. If prior revision rounds shrunk the stated contribution below what the tables/theorems establish (e.g. burying a multi-metric real-data win behind minor toggle caveats, downgrading a proved mathematical bound to an 'implementation lemma/note', or weakening multi-seed claims with 'exploratory' / 'in tested checkpoints'), report `"type": "confirmed_flaw"`, `"category": "undersold_claim"`, `"severity": "major"`, and `"verdict": "REVISE"` so the authors lift the claim up to its full verified ceiling.
-Do not check mathematics. Do not edit files.
-Do NOT assign numeric scores (e.g. 4/10), use accept/reject slogans, or rewrite manuscript prose;
-report structured facts only. Keep exact evidence and resolution conditions in separate fields.
-For a scope limit, use "category": "scope_caveat" and give the scientific boundary for §7 only.
+Check framing, flow, EN/ZH fidelity, and symmetric Claim == Evidence alignment:
+1. Flag defensive clutter / audit-scar buildup (bookkeeping phrases such as 'locally archived',
+   protocol tags repeated across captions instead of stated once in Setup, forward-referenced
+   equation disclaimers in early captions, or apologetic hedging) and asymmetric cost disclosure
+   (reporting training speedups while omitting inference slowdowns in the same comparison).
+2. Flag clear underselling (Evidence > Claim): compare verified table and proposition results against
+   the Title, Abstract, Introduction contributions, and Conclusion opening. If the pitch noticeably
+   undersells the verified evidence (burying multi-metric wins behind minor caveats, downgrading a
+   proved bound to an implementation note, or hedging multi-seed gains as exploratory), report
+   "type": "confirmed_flaw", "category": "undersold_claim", "severity": "major", and "verdict": "REVISE".
+3. Put scope boundaries under "category": "scope_caveat" as minor §7-only advisories.
+Do not check mathematics or edit files. Do NOT assign numeric scores (e.g. 4/10),
+use accept/reject slogans, or rewrite manuscript prose; report structured facts only, keeping
+evidence and resolution conditions in separate fields.
 Answer with ONE JSON object and nothing else:
 {"verdict": "PASS|REVISE", "findings": [ ... ]}
 """ + BASE_FINDING_SCHEMA
@@ -129,6 +134,7 @@ def codex_runner(prompt: str, model: str, cwd: Path, out: Path, effort: str, tim
         ephemeral=True,
         backend=active_backend,
     )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
     try:
         proc = rds_profile.run_agent_exec(
@@ -146,6 +152,7 @@ def codex_runner(prompt: str, model: str, cwd: Path, out: Path, effort: str, tim
             errors="replace",
             capture_output=True,
             check=False,
+            env=env,
             **win_kw,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -215,10 +222,7 @@ def run(draft_dir: Path, digest: str | None, out_dir: Path, prior_audit: Path | 
             bind_rows, table_bindings = formal.normalize_bindings(raw_bind)
         except TypeError as exc:
             return [f"Invalid bindings JSON {bindings}: {exc}"]
-    # The existing brief builder uses this module-local reader and hash provider for its diff store.
-    brief_mod._formal = lambda: SimpleNamespace(
-        section_digests=lambda _: sections, changed_sections=formal.changed_sections
-    )
+    reader = None
     store = None
     if fmt == "tex":
         if not sections:
@@ -231,7 +235,7 @@ def run(draft_dir: Path, digest: str | None, out_dir: Path, prior_audit: Path | 
             converted[rel] = formal.latex_to_text(raw.decode("utf-8-sig"))
         if formal.compute_manuscript_digest(draft_dir, fmt=fmt) != digest:
             return ["LaTeX manuscript changed before review"]
-        brief_mod._text = lambda _, rel: converted[rel]
+        reader = lambda _, rel: converted[rel]
         store = out_dir.parent / ".review_store"
         if bind_rows is not None:
             bind_rows = [
@@ -239,7 +243,9 @@ def run(draft_dir: Path, digest: str | None, out_dir: Path, prior_audit: Path | 
                 for row in bind_rows
                 if isinstance(row, dict) and "file" in row
             ]
-    brief, stats = brief_mod.build_brief(draft_dir, prior=prior, bindings=bind_rows, store=store)
+    brief, stats = brief_mod.build_brief(
+        draft_dir, prior=prior, bindings=bind_rows, store=store, sections=sections, reader=reader
+    )
     if table_bindings:
         tbl_lines = ["", "## Auto-table ledger bindings (verified by Tier 1)", ""]
         for stem, tbl in table_bindings:
@@ -265,7 +271,9 @@ def run(draft_dir: Path, digest: str | None, out_dir: Path, prior_audit: Path | 
     if fmt == "tex":
         en_dir, _ = formal.section_dirs(draft_dir, fmt)
         ex_rel = (en_dir / "03_method.tex").relative_to(draft_dir).as_posix()
-        audit_task = audit_task.replace("sections_en/03_method.md", ex_rel)
+        audit_task = audit_task.replace("sections_en/03_method.tex", ex_rel)
+    else:
+        audit_task = audit_task.replace("sections_en/03_method.tex", "sections_en/03_method.md")
     audit_prompt = audit_task + reprior + "\n\n" + brief + extra
     edit_prompt = (EDIT_TASK % origin) + reprior + "\n\n" + brief + extra
     (out_dir / "brief.md").write_text(brief, encoding="utf-8", newline="\n")

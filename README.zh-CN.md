@@ -110,4 +110,4 @@ python scripts/doctor.py --env --no-tasks         # 随时校验技能链接、�
 
 ## 开源协议
 
-本项目基于 [Apache License 2.0](LICENSE) 协议开源。注意：`skills/paper-write/references/ars/` 下保留的上游署名与变更记录仍受其上游 [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) 非商业协议约束，`skills/paper-write/references/exemplars/` 下的范例卡片保留其上游 [MIT](skills/paper-write/references/exemplars/LICENSE) 声明。
+本项目基于 [Apache License 2.0](LICENSE) 协议开源。注意：`skills/paper-write/references/ars/` 下保留的上游署名与变更记录仍受其上游 [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) 非商业协议约束。

@@ -30,28 +30,27 @@ def test_comma_budgets_and_overrides(tmp_path):
     raw = "We test A, B, C; retest D, and report E.\n\n我们对比甲，测量乙；报告丙，汇总丁。"
     result = lint(raw)
     assert result["en_soft_commas"] == result["zh_soft_commas"] == 1
-    assert not result["violations"]
-    assert len(lint(raw, max_commas=2)["violations"]) == 2
-    assert len(lint(raw, en_max_commas=3)["violations"]) == 1
-    assert len(lint(raw, zh_max_commas=2)["violations"]) == 1
+    assert not result["violations"] and not result["advisories"]
+    # Commas stay advisory by default and promote to violations only under strict_deai / --strict-deai.
+    assert not lint(raw, max_commas=2)["violations"] and len(lint(raw, max_commas=2)["advisories"]) == 2
+    assert len(lint(raw, max_commas=2, strict_deai=True)["violations"]) == 2
+    assert len(lint(raw, en_max_commas=3, strict_deai=True)["violations"]) == 1
+    assert len(lint(raw, zh_max_commas=2, strict_deai=True)["violations"]) == 1
     source.write_text(raw, encoding="utf-8")
     assert cli("check_sentence_clarity.py", source).returncode == 0
-    assert cli("check_sentence_clarity.py", source, "--en-max-commas", 3).returncode == 1
-    assert cli("check_sentence_clarity.py", source, "--zh-max-commas", 2).returncode == 1
-    assert cli("check_sentence_clarity.py", source, "--max-commas", 2).returncode == 1
+    assert cli("check_sentence_clarity.py", source, "--max-commas", 2).returncode == 0
+    assert cli("check_sentence_clarity.py", source, "--strict-deai", "--en-max-commas", 3).returncode == 1
+    assert cli("check_sentence_clarity.py", source, "--strict-deai", "--zh-max-commas", 2).returncode == 1
+    assert cli("check_sentence_clarity.py", source, "--strict-deai", "--max-commas", 2).returncode == 1
 
 
 @pytest.mark.parametrize(("sentence", "reason"), [
-    ("To stabilize the model, we track error.", "ai_taste"),
     ("We enforce exact invariants.", "ai_taste"),
-    ("Both tasks iterate on the same state.", "ai_taste"),
     ("我们学得动态参数。", "translationese"),
     ("为稳定性，先构造距离则可得结论。", "translationese"),
     ("我们在状态空间上迭代求解。", "translationese"),
     ("约束保证每一步严格可行。", "translationese"),
     ("我们执行记分反事实查询。", "translationese"),
-    ("另见对称排版。", "translationese"),
-    ("模型使用零点归零。", "translationese"),
 ])
 def test_new_patterns_are_advisory_until_promoted(sentence, reason):
     report = lint(sentence)
@@ -61,17 +60,16 @@ def test_new_patterns_are_advisory_until_promoted(sentence, reason):
     assert strict["violations"] == report["advisories"] and not strict["advisories"]
 
 
-def test_rhythm_uses_paragraphs_and_strict_cli(tmp_path):
+def test_removed_overfitted_patterns_and_rhythm_do_not_trigger(tmp_path):
     source = tmp_path / "paper.md"
-    en = "We measure the input.\nWe update the state.\nWe measure the output."
-    zh = "我们测量输入。我们更新状态。我们测量输出。"
-    raw = en + "\n\n" + zh
-    assert [hit["lang"] for hit in lint(raw)["advisories"]] == ["EN", "ZH"]
-    assert not lint(en.replace("\n", "\n\n"))["advisories"]
+    raw = (
+        "To stabilize the model, we track error. Both tasks iterate on the same state.\n\n"
+        "We measure the input. We update the state. We measure the output.\n\n"
+        "另见对称排版。模型使用零点归零。我们测量输入。我们更新状态。我们测量输出。"
+    )
+    assert lint(raw)["advisories"] == [] and lint(raw, strict_deai=True)["violations"] == []
     source.write_text(raw, encoding="utf-8")
-    assert cli("check_sentence_clarity.py", source).returncode == 0
-    strict = cli("check_sentence_clarity.py", source, "--strict-deai")
-    assert strict.returncode == 1 and "telegraphic_rhythm" in strict.stdout
+    assert cli("check_sentence_clarity.py", source, "--strict-deai").returncode == 0
 
 
 def test_triage_projects_only_actionable_facts_and_limits(tmp_path):

@@ -112,14 +112,7 @@ def _check_command(main, argv: list[str]) -> tuple[int, list[str]]:
 
 
 def _skills() -> tuple[str, list[str]]:
-    is_link = sync_skills.is_link
-    try:
-        if os.name == "nt" and not hasattr(os.path, "isjunction"):
-            # Reuse the 3.11 junction fallback for the sync check.
-            sync_skills.is_link = _gate_module("share")._linked
-        code, lines = _check_command(sync_skills.main, [])
-    finally:
-        sync_skills.is_link = is_link
+    code, lines = _check_command(sync_skills.main, [])
     git = next((line for line in lines if line.startswith("git:")), "")
     if code or any(line.startswith(("BAD ", "NOT IN SYNC")) for line in lines):
         return "FAIL", [line for line in lines if line.startswith(("BAD ", "NOT IN SYNC"))] or lines

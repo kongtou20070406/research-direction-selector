@@ -300,6 +300,9 @@ _RANDOM_FALLBACK_FUNCS = frozenset({
 _STEP_COUNTER_NAMES = frozenset({
     "step", "train_step", "global_step", "eval_step", "batch_idx", "batch", "iter", "it", "epoch",
 })
+_INPLACE_SETUP_FN_RE = re.compile(
+    r"^(?:prepare|configure|setup|init|enable|disable|freeze|unfreeze)_[a-z0-9_]+_(?:inference|eval|train|mode|precision|dtype|hooks)$"
+)
 
 
 def _max_if_depth(node: ast.AST, depth: int = 0) -> int:
@@ -480,7 +483,7 @@ def check_code_quality(
                     if isinstance(call.func, ast.Name):
                         name = call.func.id
                         if name in none_free_fns or (
-                            re.fullmatch(r"prepare_.*_inference", name) and name not in explicit_obj_free_fns
+                            _INPLACE_SETUP_FN_RE.fullmatch(name) and name not in explicit_obj_free_fns
                         ):
                             flagged_name = name
                     elif isinstance(call.func, ast.Attribute):
@@ -491,12 +494,12 @@ def check_code_quality(
                             and call.func.value.id == "self"
                             and (cls_name, name) in none_class_methods
                         )
-                        is_prepare_inf = (
-                            re.fullmatch(r"prepare_.*_inference", name)
+                        is_setup_helper = (
+                            _INPLACE_SETUP_FN_RE.fullmatch(name)
                             and name not in explicit_obj_methods
                             and name not in explicit_obj_free_fns
                         )
-                        if is_self_method or is_prepare_inf:
+                        if is_self_method or is_setup_helper:
                             flagged_name = name
                     if flagged_name:
                         errors.append(f"inplace_overwrite  {rel}:{node.lineno}: '{var} = {flagged_name}({var}, ...)' overwrites '{var}' with dict/None return")

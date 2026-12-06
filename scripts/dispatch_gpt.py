@@ -310,7 +310,7 @@ def session_begin(args: argparse.Namespace) -> int:
     if not args.repo or not args.task_id or not args.allow:
         raise ValueError("--session-begin requires --repo, --task-id, and --allow")
     repo = args.repo.resolve(strict=True)
-    allow, protect = repo_relative(repo, args.allow), repo_relative(repo, args.protect)
+    allow, protect = repo_relative(repo, args.allow or []), repo_relative(repo, args.protect or [])
     skill_names = [s.strip() for s in (getattr(args, "skill", None) or []) if isinstance(s, str) and s.strip()]
     primary_skill = skill_names[0] if skill_names else ""
     resolved_model = rds_profile.role_model(args.model, skill=primary_skill)
@@ -428,6 +428,7 @@ def session_accept(args: argparse.Namespace) -> int:
                 encoding="utf-8",
             )
     options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "env": _worker_env(), **_WIN_KW}
+    extra_checks: dict[str, dict] = {}
     skill_gate_ok = True
     prev_tex = [Path(p) for p in meta.get("tex_files") or []]
     post_tex = sorted(set(prev_tex) | set(_tex_targets(repo, allow))) if "latex-typeset" in skill_names else []
@@ -437,12 +438,14 @@ def session_accept(args: argparse.Namespace) -> int:
         if prose_snap and prose_snap.is_file():
             audit_cmd += ["--verify-prose", str(prose_snap)]
         audited = subprocess.run(audit_cmd, timeout=args.timeout, **options)
+        extra_checks["skill_gate"] = _check_output(audited)
         if audited.returncode:
             skill_gate_ok = False
     verify_cmd_ok = True
     verify_cmd = getattr(args, "verify_cmd", None) or meta.get("verify_cmd") or ""
     if verify_cmd:
         verified = subprocess.run(verify_cmd, shell=True, cwd=repo, timeout=args.timeout, **options)
+        extra_checks["verify_cmd"] = _check_output(verified)
         if verified.returncode:
             verify_cmd_ok = False
     gate = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(GATE), "--repo-root", str(repo)]
@@ -462,14 +465,18 @@ def session_accept(args: argparse.Namespace) -> int:
         result = json.loads(accepted.stdout)
     except ValueError as exc:
         raise RuntimeError(accepted.stderr.strip() or "acceptance returned no verdict") from exc
-    checks = result["checks"]
+    checks = {**result["checks"], **extra_checks}
     failure_modes = list(result["failure_modes"])
     if not skill_gate_ok:
         failure_modes.append("skill_gate_failed")
     if not verify_cmd_ok:
         failure_modes.append("verify_cmd_failed")
+    failure_modes = list(dict.fromkeys(failure_modes))
     overall_verdict = result["verdict"] if (skill_gate_ok and verify_cmd_ok) else "REJECTED"
-    failures = ", ".join(dict.fromkeys(failure_modes))
+    if ledger and not (skill_gate_ok and verify_cmd_ok):
+        row = {**result, "verdict": overall_verdict, "failure_modes": failure_modes, "checks": checks}
+        _append_ledger(Path(ledger), json.dumps(row, ensure_ascii=False) + "\n")
+    failures = ", ".join(failure_modes)
     verdict = overall_verdict + (f" ({failures})" if failures else "")
     print_verdict(verdict, len(checks["scope"]["changed"]), checks, evidence)
     if not skill_gate_ok:
@@ -556,7 +563,7 @@ def dispatch(
 ) -> int:
     """Run the real acceptance gate. ``runner`` replaces only the Codex subprocess."""
     repo = args.repo.resolve(strict=True)
-    allow, protect = repo_relative(repo, args.allow), repo_relative(repo, args.protect)
+    allow, protect = repo_relative(repo, args.allow or []), repo_relative(repo, args.protect or [])
     write = args.sandbox == "workspace-write"
     boost = rds_profile.active_gpt_boost()
     effective_effort = args.effort or boost.get("effort", "high")
@@ -735,7 +742,7 @@ def dispatch(
                 if not final_round and overall_verdict == "REJECTED" and not unsafe:
                     feedback = _retry_feedback(round_number, max_rounds, failures, checks)
                     continue
-                if ledger_target and not gate_ledger and max_rounds > 1:
+                if ledger_target and not gate_ledger:
                     row = {**result, "verdict": overall_verdict, "failure_modes": failure_modes, "checks": checks}
                     _append_ledger(ledger_target, json.dumps(row, ensure_ascii=False) + "\n")
                 verdict = overall_verdict + (f" ({failures})" if failures else "")
@@ -977,8 +984,10 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
             return session_begin(args)
         if args.session_accept:
             return session_accept(args)
-        missing = [f for f, v in (("--repo", args.repo), ("--task-id", args.task_id),
-                                  ("--allow", args.allow), ("--prompt-file", args.prompt_file)) if not v]
+        required = [("--repo", args.repo), ("--task-id", args.task_id), ("--prompt-file", args.prompt_file)]
+        if args.sandbox != "read-only":
+            required.insert(2, ("--allow", args.allow))
+        missing = [f for f, v in required if not v]
         if missing:
             raise ValueError(f"required arguments for single-pass dispatch: {', '.join(missing)}")
         return dispatch(args, runner)

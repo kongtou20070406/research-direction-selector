@@ -8,7 +8,7 @@
     "table\\s*overflow", "equation\\s*overflow", "float\\s*placement"
   ],
   "paths": [
-    "main_(icml|neurips|iclr|cvpr|aaai|arxiv|en|zh)\\.tex",
+    "main_(icml|neurips|iclr|cvpr|aaai|arxiv)\\.tex",
     "layout_audit\\.py",
     "tables/auto_.*\\.tex"
   ],
