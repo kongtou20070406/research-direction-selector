@@ -64,7 +64,8 @@ FILLER = frozenset((
     "的 是 了 我 你 他 我们 你们 自己 这个 那个 一些 如何 怎么 可以 一下 问题 工作 提升 做吧 看看 希望 还有 需要 "
     "吸纳 贡献 整理 合并 补丁 修改 规则 路由 脚本 提示 提示词 论文 摘要 引言 正文 附录 审稿 润色 改稿 初稿 定稿 "
     "模型 实验 结果 方法 方案 对比 基线 数据 代码 训练 评测 测试 不能 不要 没有 已经 正在 准备 然后 继续 "
-    "项目 卡片 阶段 主线 分支 提交 仓库 目录 文件 工作流"
+    "项目 卡片 阶段 主线 分支 提交 仓库 目录 文件 工作流 优化 对话 压缩 重点 在于 不用 直接 全部 处理 不错 好的 窗口 代理 工具 使用 利用 感知 "
+    "默认 开启 关闭 支持 重新 打包 无缝 压缩包 启用"
 ).split())
 _CROSS_PROJECT_INTENT_RE = re.compile(r"跨项目|他山之石|别的项目|其他项目|可迁移资产|cross[- ]project", re.I)
 _RESEARCH_CODING_RE = re.compile(
@@ -99,7 +100,7 @@ _DECISION_PATH_NOISE_RE = re.compile(r"(?:(?<![A-Za-z0-9])/[A-Za-z]:/[^\s\"”'�
 _DECISION_SUPERSEDED_RE = re.compile(r"\[(?:已取代|已废止|superseded)\]", re.I)
 _STATE_SECTION_KEYS = ("checklist", "status", "sessions", "notebook", "patches")
 _PROTECTED_KB_TOP_K, _PROTECTED_KB_KINDS = 3, frozenset({"dead_end", "primitive", "asset"})
-_KB_STATEMENT_LIMIT, _KB_SCOPE_LIMIT, _NOTEBOOK_TRIM_FLOOR = 130, 42, 300
+_KB_STATEMENT_LIMIT, _KB_SCOPE_LIMIT, _NOTEBOOK_TRIM_FLOOR = 92, 26, 200
 
 
 def _is_explicit_en(prof: dict) -> bool:
@@ -441,7 +442,7 @@ def _knowledge_rows(
     ascii_toks = {t for t in q_toks if re.fullmatch(r"[a-z][a-z0-9_.-]+", t) and len(t) >= 3}
     qualified_cross = [
         (sc, ce) for sc, ce in raw_cross_hits
-        if sc >= 2
+        if sc >= 3
         or bool(q_toks & knowledge._tokens(" ".join(ce.get("tags", []))))
         or bool(ascii_toks & (knowledge._tokens(f"{ce.get('statement', '')} {ce.get('scope', '')}") | knowledge._tokens(" ".join(ce.get("tags", [])))))
     ]
@@ -451,7 +452,7 @@ def _knowledge_rows(
     if _CROSS_PROJECT_INTENT_RE.search(prompt or ""):
         seen_keys = {e["_brief_key"] for _, e in hits}
         hits.extend((1, ce) for ce in cross_entries[:4] if ce["_brief_key"] not in seen_keys and not seen_keys.add(ce["_brief_key"]))
-    hits = hits[:6]
+    hits = hits[:4]
     if hits:
         ranked = sorted(hits, key=lambda h: (h[1].get("kind") not in _PROTECTED_KB_KINDS, -h[0], h[1].get("kind") != "dead_end", h[1].get("id", "")))
         top_k = sorted(ranked[:_PROTECTED_KB_TOP_K], key=lambda h: (h[1].get("kind") != "dead_end", -h[0], h[1].get("id", "")))
@@ -459,11 +460,7 @@ def _knowledge_rows(
     if not cross_only and resolved_regs and _is_research_coding_prompt(prompt):
         picked = list(reversed([e for e in own_entries if e.get("status") == "active" and e.get("kind") == "dead_end"][-2:]))
         reg_s, kn_s = resolved_regs[0].as_posix(), KNOWLEDGE_SCRIPT.as_posix()
-        ptr = (
-            f'- Query/Ingest: python "{kn_s}" search "{reg_s}" -q "<query>" (add / ingest-markdown on close)'
-            if labels.get("is_en")
-            else f'- 检索/入库：python "{kn_s}" search "{reg_s}" -q "<关键词>"（结卡用 add / ingest-markdown）'
-        )
+        ptr = f'- Query/Ingest: python "{kn_s}" search "{reg_s}" -q "<query>" (ingest-markdown on close)' if labels.get("is_en") else f'- 检索/入库：python "{kn_s}" search "{reg_s}" -q "<关键词>"（结卡用 ingest-markdown）'
         return [*(_format_kb_entry(e, labels) for e in picked), ptr]
     return []
 
@@ -541,8 +538,8 @@ def _feedback_rows(directory: Path, query: set[str]) -> list[str]:
 
 def _notebook_path(nb: object, root: Path) -> tuple[Path | None, int]:
     if nb is False:
-        return None, 650
-    max_nb = int(nb["max_chars"]) if isinstance(nb, dict) and isinstance(nb.get("max_chars"), int) and nb["max_chars"] > 0 else 650
+        return None, 380
+    max_nb = int(nb["max_chars"]) if isinstance(nb, dict) and isinstance(nb.get("max_chars"), int) and nb["max_chars"] > 0 else 380
     rel = str(nb.get("file") or "NOTEBOOK.md").strip() if isinstance(nb, dict) else (nb.strip() if isinstance(nb, str) and nb.strip() else "NOTEBOOK.md")
     return _resolve_rel(root, rel), max_nb
 
@@ -562,6 +559,8 @@ def _notebook_rows(cfg: dict, root: Path) -> list[str]:
             break
         out.append(s)
         used += len(s) + 1
+    while out and out[-1].startswith("[") and out[-1].endswith("]"):
+        out.pop()
     return out
 
 
@@ -673,7 +672,7 @@ def _render_configured_brief(cfg: dict, root: Path, prompt: str, *, prefix_warni
     status_txt = _status(cfg.get("status", {}), root)
     try:
         import rds_status as _rds_st
-        if extra_lines := _rds_st.brief_status_lines(root, cfg):
+        if extra_lines := _rds_st.brief_status_lines(root, cfg, prompt=prompt):
             status_txt = "\n".join(x for x in (status_txt, *extra_lines) if x)
     except Exception:
         pass

@@ -683,22 +683,34 @@ def brief_quota_lines(
     if not rep["gateway_online"]:
         return []
     segments: list[str] = []
-    if rep["conserve_alerts"]:
-        segments.append("过速告警 " + ", ".join(f"{a['provider']}[{a['plan']}]({a['summary']})" for a in rep["conserve_alerts"][:2]))
+    # Use coarse, zero-churn bands in PreInvocation briefs so small decimal ticks never trigger [状态增量] spam.
+    healthy_provs = {p for p, info in (rep.get("providers") or {}).items() if info.get("available") and info.get("pace_status") != "CONSERVE"}
+    conserve = [a for a in rep["conserve_alerts"] if not (a["provider"] in healthy_provs and "free" in str(a.get("plan") or "").lower())]
+    if conserve:
+        def _c_tag(a: dict[str, Any]) -> str:
+            band = min(90, max(10, ((int(a.get("remaining_pct", 0)) // 10) + 1) * 10))
+            return f"{a['provider']}[{a['plan']}](<{band}%)"
+        segments.append("过速告警 " + ", ".join(_c_tag(a) for a in conserve[:2]))
     if rep["surplus_pools"]:
-        segments.append("富裕待消纳 " + ", ".join(f"{s['provider']}({s['summary']})" for s in rep["surplus_pools"][:2]))
+        def _s_tag(s: dict[str, Any]) -> str:
+            if s.get("daily_target"):
+                return f"{s['provider']}(余额临期)"
+            if (s.get("projected_waste_pct") or 0) >= 30:
+                return f"{s['provider']}(临期高余)"
+            return f"{s['provider']}(满额)"
+        segments.append("富裕待消纳 " + ", ".join(_s_tag(s) for s in rep["surplus_pools"][:2]))
     if rep["idle_high_quota_accounts"]:
         i0 = rep["idle_high_quota_accounts"][0]
-        segments.append(f"闲置大号 {i0['provider']}[{i0['plan']} {i0['remaining_pct']:.0f}%, {i0['idle_days']}d未用]")
+        segments.append(f"闲置 {i0['provider']}[{i0['plan']}]")
     if rep["active_cooldowns"]:
         segments.append("429冷却 " + ",".join(rep["active_cooldowns"][:2]))
 
     if rep["mode"] == "advisory":
-        return [f"- 配额速率[建议模式·429自动降级]：{'｜'.join(segments)}（默认守住质量底线，按需显式外派）"] if segments else []
+        return [f"- 配额[建议模式·429降级]：{'｜'.join(segments)}"] if segments else []
     parts = [f"{t}->{info['model']}" for t, info in rep["recommended"].items() if t in ("coding", "review", "fast")]
     if not parts and not segments:
         return []
-    return [f"- 外派配额路由[自动模式]：{' | '.join(parts)}" + (("｜" + "｜".join(segments)) if segments else "")]
+    return [f"- 配额路由[自动]：{' | '.join(parts)}" + (("｜" + "｜".join(segments)) if segments else "")]
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -26,6 +26,8 @@ USAGE = """Usage: rds <command> [args...]
 
 AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
   status [dir] [--ai|--json]          Project/paper pulse, top defects, requires_human & runnable next step
+  ask [--model M] [--write p1,p2] "…" One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
+  recall [query] [--global] [--ai]    Cross-session Obelisk evidence recall (recent sessions/memories or scoped search)
   quota [--tier T] [--refresh] [--ai] Live multi-subscription burn-rate observer & 429 cooldown status
   proxy [--domain H] [--connections] [--ai]  Read-only Clash/Mihomo per-domain proxy-pool & route tracer
   pitch [target] [args...]            Gate 1: Page-1 cold-read pitch check (auto output dir)
@@ -395,6 +397,60 @@ def _cmd_sync() -> int:
     return _load_script("sync_skills").main([])
 
 
+def _cmd_ask(rest: list[str]) -> int:
+    """One-shot low-friction wrapper over dispatch_gpt.py (inline prompt, auto repo, read-only default)."""
+    if not rest or rest[0] in ("-h", "--help"):
+        print('Usage: rds ask [--model auto:coding|auto:review|...] [--write path1,path2] [--verify "cmd"] [--repo DIR] [--timeout SEC] "<prompt>"')
+        return 0
+    model = verify = repo_arg = timeout = ""
+    writes: list[str] = []
+    prompt_parts: list[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("-m", "--model") and i + 1 < len(rest):
+            model, i = rest[i + 1], i + 2
+        elif tok == "--write" and i + 1 < len(rest):
+            writes.extend(p.strip() for p in rest[i + 1].split(",") if p.strip())
+            i += 2
+        elif tok == "--verify" and i + 1 < len(rest):
+            verify, i = rest[i + 1], i + 2
+        elif tok == "--repo" and i + 1 < len(rest):
+            repo_arg, i = rest[i + 1], i + 2
+        elif tok == "--timeout" and i + 1 < len(rest):
+            timeout, i = rest[i + 1], i + 2
+        else:
+            prompt_parts.append(tok)
+            i += 1
+    prompt_text = " ".join(prompt_parts).strip()
+    if not prompt_text:
+        print("rds ask: missing prompt text", file=sys.stderr)
+        return 2
+    ws = rds_workspace.discover_workspace(Path(repo_arg) if repo_arg else None)
+    repo_root = Path(ws["project_root"])
+    td = Path(tempfile.mkdtemp(prefix="rds_ask_"))
+    pfile = td / "prompt.md"
+    pfile.write_text(prompt_text + "\n", encoding="utf-8")
+    argv = [
+        "--repo", str(repo_root),
+        "--task-id", f"ask-{td.name[-6:]}",
+        "--prompt-file", str(pfile),
+        "--sandbox", "workspace-write" if writes else "read-only",
+    ]
+    if writes:
+        argv.extend(["--allow", *writes])
+    if model:
+        argv.extend(["--model", model])
+    if verify:
+        argv.extend(["--verify-cmd", verify])
+    if timeout:
+        argv.extend(["--timeout", timeout])
+    try:
+        return _load_script("dispatch_gpt").main(argv)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help", "help"):
@@ -403,6 +459,10 @@ def main(argv: list[str] | None = None) -> int:
     cmd, rest = args[0].lower(), args[1:]
     if cmd == "status":
         return _load_script("rds_status").main(rest)
+    if cmd == "ask":
+        return _cmd_ask(rest)
+    if cmd == "recall":
+        return _load_script("obelisk_bridge").main(rest)
     if cmd == "quota":
         return _load_script("quota_router").main(rest)
     if cmd == "proxy":

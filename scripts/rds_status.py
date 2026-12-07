@@ -250,9 +250,9 @@ def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
         if qrep.get("gateway_online"):
             quota_block = {
                 "mode": qrep.get("mode", "advisory"),
-                "conserve": [f"{a['provider']}[{a['plan']}]:{a['summary']}" for a in (qrep.get("conserve_alerts") or [])[:3]],
-                "surplus": [f"{s['provider']}:{s['summary']}" for s in (qrep.get("surplus_pools") or [])[:3]],
-                "recommended": {k: v["model"] for k, v in (qrep.get("recommended") or {}).items()},
+                "conserve": [f"{a['provider']}[{a['plan']}]" for a in (qrep.get("conserve_alerts") or [])[:2]],
+                "surplus": [s["provider"] for s in (qrep.get("surplus_pools") or [])[:2]],
+                "rec": {k: v["model"] for k, v in (qrep.get("recommended") or {}).items() if k in ("coding", "review")},
                 "cooldowns": qrep.get("active_cooldowns") or [],
             }
     except Exception:
@@ -266,32 +266,45 @@ def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
             proxy_block = {"warnings": prep["warnings"][:2]}
     except Exception:
         pass
+    na = st["next_action"]
     out_payload: dict[str, Any] = {
         "project": ws["project_name"],
         "mode": ws["mode"],
         "runner": st["runner"],
-        "focus": (ws["focus"] or "")[:140],
+        "focus": (ws["focus"] or "")[:100],
         "paper": {
             "dir": ws["paper_dir"],
-            "main_tex": ws["main_tex"],
-            "bib": ws["bib"],
-            "gate": ws["gate_report"],
+            "main_tex": Path(ws["main_tex"]).name if ws["main_tex"] else None,
+            "gate": {k: ws["gate_report"][k] for k in ("errors", "sorry", "warnings")} if ws["gate_report"] else None,
             "locks": [k for k, present in (("polish_snapshot", ws["polish_snapshot"]), ("prose_snapshot", ws["prose_snapshot"])) if present],
-            "dirty_tex": ws["dirty_tex_files"][:6],
+            "dirty_tex": ws["dirty_tex_files"][:4],
         } if ws["paper_dir"] else None,
-        "gates": st["gates"],
-        "top_defects": st["top_defects"],
+        "gates": {k: v for k, v in st["gates"].items() if v is not None},
+        "top_defects": st["top_defects"][:3],
         "quota": quota_block,
-        "next": st["next_action"],
+        "next": {
+            "command": na["command"],
+            "runnable": na["runnable"],
+            "requires_human": na["requires_human"],
+            "ai_action": (na["ai_action"] or "")[:100],
+            "human_prompt": na["human_prompt"],
+        },
     }
     if proxy_block:
         out_payload["proxy"] = proxy_block
     return out_payload
 
 
-def brief_status_lines(root: Path, cfg: dict[str, Any] | None = None) -> list[str]:
+_PAPER_PROMPT_RE = re.compile(
+    r"论文|摘要|引言|正文|附录|审稿|润色|排版|编译|投稿|重画|画图|图表|压页|参考文献|"
+    r"\b(?:paper|tex|pdf|bib|latex|gate|pitch|review|polish|typeset|figure|rebuttal|icml|neurips|iclr|arxiv)\b",
+    re.I,
+)
+
+
+def brief_status_lines(root: Path, cfg: dict[str, Any] | None = None, *, prompt: str = "") -> list[str]:
     """Return combined 0–3 concise paper-gate, quota-pacing & proxy-alert lines for PreInvocation."""
-    lines = brief_paper_lines(root, cfg)
+    lines = brief_paper_lines(root, cfg, prompt=prompt)
     try:
         import quota_router as _qr  # noqa: E402
 
@@ -307,8 +320,8 @@ def brief_status_lines(root: Path, cfg: dict[str, Any] | None = None) -> list[st
     return lines
 
 
-def brief_paper_lines(root: Path, _cfg: dict[str, Any] | None = None) -> list[str]:
-    """Return 0 or 1 concise paper-gate status line for automatic AI PreInvocation injection (<5 ms, 0 subprocesses)."""
+def brief_paper_lines(root: Path, _cfg: dict[str, Any] | None = None, *, prompt: str = "") -> list[str]:
+    """Return 0 or 1 concise paper-gate line (<5 ms); stays quiet during non-paper coding turns when errors==0."""
     st = compute_status(root, include_git=False)
     ws = st["workspace"]
     if not ws["paper_dir"]:
@@ -318,9 +331,12 @@ def brief_paper_lines(root: Path, _cfg: dict[str, Any] | None = None) -> list[st
     has_signal = bool(ws["gate_cfg"] or gr or g1 or g2 or g3 or ws["polish_snapshot"] or ws["prose_snapshot"])
     if not has_signal:
         return []
+    has_blocker = bool((gr and gr["errors"] > 0) or ws["polish_snapshot"] or ws["prose_snapshot"])
+    if prompt and not has_blocker and not _PAPER_PROMPT_RE.search(prompt):
+        return []
     parts = [Path(ws["paper_dir"]).name]
     if gr:
-        parts.append(f"gate(err={gr['errors']},sorry={gr['sorry']})")
+        parts.append(f"err={gr['errors']},sorry={gr['sorry']}")
     if g1:
         parts.append(f"G1={'READY' if g1['ready_to_draft'] else 'REVISE'}(gaps={g1['exhibit_gaps']})")
     if g2:
@@ -331,8 +347,8 @@ def brief_paper_lines(root: Path, _cfg: dict[str, Any] | None = None) -> list[st
     if locks:
         parts.append("锁=" + ",".join(locks))
     na = st["next_action"]
-    tag = "需研究者拍板" if na["requires_human"] else "AI后台静默执行"
-    return [f"- 论文门禁：{' | '.join(parts)} -> {tag}：`{na['command']}`（工具仅供AI自调，勿让研究者敲命令）"]
+    tag = "需拍板" if na["requires_human"] else "AI静默"
+    return [f"- 论文门禁：{' | '.join(parts)} -> {tag}: `{na['command']}`（勿让研究者敲命令）"]
 
 
 def render_status_text(st: dict[str, Any]) -> str:

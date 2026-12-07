@@ -54,7 +54,7 @@ BRIEF_COOLDOWN_SECS = _srt.BRIEF_COOLDOWN_SECS
 STATE_TTL_SECS = _srt.STATE_TTL_SECS
 MAX_STATE_SESSIONS = _srt.MAX_STATE_SESSIONS
 WAKEUP_DEDUP_SECS = 600.0
-SKILL_COOLDOWN_TURNS = 12
+SKILL_COOLDOWN_TURNS = 18
 DEFAULT_SUBROUTE_COOLDOWN_TURNS = 3
 MAX_MATCHES_PER_TURN = 2
 SHORT_ACK_MAX_CHARS = 8
@@ -220,7 +220,7 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
             if es not in file_list:
                 file_list.append(es)
         files = sep.join(file_list)
-        copy_note = " (read-only copy; edit source in rds-v7/skills/ and run sync_skills.py)" if read_root else ""
+        copy_note = " (read-only copy; src: rds-v7/skills/)" if read_root else ""
         lines.append(
             f"- {m['skill']} — {verb}{files}.{copy_note} {m['then'] or ''}{hit_prefix}{hit_sep.join(m['hits'])}{hit_suffix}".rstrip()
         )
@@ -228,7 +228,7 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
     style_note = "" if pure_manuscript else rds_profile.profile_str("plain_style_note", PLAIN_STYLE_NOTE, allow_empty=True)
     if any(m.get("skill") in ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate") for m in matches):
         rds_bin = "rds" if shutil.which("rds") else f'"{Path(sys.executable).as_posix()}" -B "{(Path(__file__).resolve().parent / "rds_cli.py").as_posix()}"'
-        lines.append(f"AI tool belt (run silently; never ask the researcher to type commands): `{rds_bin} status --ai | quota --ai | proxy --ai | pitch | review | polish-start | polish-check | gate | typeset | fig | bib | formal`")
+        lines.append(f"AI tool belt (run silently; never ask the researcher to type commands): `{rds_bin} status --ai | ask | recall | quota --ai | proxy --ai | gate | review | formal`")
     if footer:
         lines.append(footer)
     if style_note:
@@ -469,10 +469,7 @@ def _session_id(payload: dict) -> str:
 
 
 def _format_peer_notice(peer_count: int) -> str:
-    default_tpl = (
-        "[Parallel Tab Active] {n} other session(s) active in this workspace within 15m; "
-        "claim write scope via scripts/sessions.py claim <id> --task ... --scope <paths> and check local GPU."
-    )
+    default_tpl = "[Parallel Tab Active] {n} other session(s) in workspace; claim scope via scripts/sessions.py."
     tpl = rds_profile.profile_str("parallel_tab_notice", default_tpl)
     try:
         return tpl.format(n=peer_count)
@@ -662,12 +659,10 @@ def _eval_workflow_hot_updates(
     for u in unseen:
         d = f"{u['date']} " if u.get("date") else ""
         s_txt = str(u.get("summary") or "").strip()
-        s_short = s_txt if len(s_txt) <= 160 else (s_txt[:157].rstrip() + "...")
+        s_short = s_txt if len(s_txt) <= 85 else (s_txt[:82].rstrip() + "...")
         lines.append(f"- {d}[{u['id']}] {s_short}")
-    base = read_root if (read_root is not None and read_root.is_dir()) else SOURCE_ROOT
-    for sname in changed_skills:
-        spath = str((base / sname / "SKILL.md").resolve()).replace("\\", "/")
-        lines.append(f"- Skill updated (re-read before next use): {sname} — {spath}")
+    if changed_skills:
+        lines.append(f"- Skill updated (re-read before next use): {', '.join(changed_skills)}")
     return "\n".join(lines)
 
 
@@ -776,7 +771,7 @@ def _turn_context_for_session(
             new_conflicts = [ln for ln in conflict_lines if ln not in seen_conflicts] if full_brief else []
             active_peers = _active_workspace_peers(state, session_id, cwd_digest, cur_now)
             prev_peers = list(rec.get("seen_peers") or [])
-            new_peers = [p for p in active_peers if p not in prev_peers]
+            notify_n = len(active_peers) if (active_peers and not prev_peers) else 0
             dirty = (bool(full_brief) and conflict_lines != seen_conflicts) or active_peers != prev_peers
             if dirty:
                 if full_brief:
@@ -784,9 +779,9 @@ def _turn_context_for_session(
                 rec["seen_peers"] = active_peers
                 state[session_id] = rec
             notices = list(new_conflicts)
-            if new_peers and not conflict_lines:
-                notices.append(_format_peer_notice(len(new_peers)))
-            return dirty, ("\n".join([delta_header, *notices]) if notices else "", len(new_peers))
+            if notify_n and not conflict_lines:
+                notices.append(_format_peer_notice(notify_n))
+            return dirty, ("\n".join([delta_header, *notices]) if notices else "", notify_n)
 
         turn = int(rec.get("turn", 0)) + 1
         skill_turns = dict(rec.get("skill_turns") or {})
@@ -835,7 +830,7 @@ def _turn_context_for_session(
 
         active_peers = _active_workspace_peers(state, session_id, cwd_digest, cur_now)
         prev_peers = set(rec.get("seen_peers") or [])
-        new_peers = [p for p in active_peers if p not in prev_peers]
+        notify_n = len(active_peers) if (active_peers and not prev_peers) else 0
 
         rec.update(
             turn=turn,
@@ -849,7 +844,12 @@ def _turn_context_for_session(
         if cur_brief_sig:
             rec["brief_mtime_sig"] = cur_brief_sig
         state[session_id] = rec
-        return True, ("\n\n".join(filter(None, (skill_text, brief_text, hot_update_text))), len(new_peers) if not conflict_lines else 0)
+        recall_hint = (
+            "[历史恢复] 上下文刚压缩/续接，缺历史决策时查：`rds recall \"<关键词>\"`"
+            if (compacted or re.search(r"按之前|上次说|之前方案|忘了|恢复上下文|前面说过", prompt or "")) and shutil.which("obelisk")
+            else ""
+        )
+        return True, ("\n\n".join(filter(None, (skill_text, brief_text, hot_update_text, recall_hint))), notify_n if not conflict_lines else 0)
 
     lock_ok, turn_res = _with_state_lock(state_file, cur_now, _mutate_turn)
     if not lock_ok or turn_res is None:
