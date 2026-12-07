@@ -9,3 +9,4 @@ dist/
 .magpie-library
 .agents/sessions.json
 .agents/.sessions.*.tmp
+.gate_cache/

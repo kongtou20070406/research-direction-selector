@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import datetime as dt
 import json
 import re
 import subprocess
@@ -28,6 +29,12 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+from latex_text import strip_tex_comments as _strip_comments  # noqa: E402
+
+_FILE_BOUNDARY = "\n% --- RDS_FILE_BOUNDARY ---\n"
 
 _MATH_ENV_RE = re.compile(
     r"\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|flalign\*?|eqnarray\*?)\}(.*?)\\end\{\1\}",
@@ -61,11 +68,13 @@ _LIMITATIONS_SEC_RE = re.compile(
 )
 
 
-def _strip_comments(text: str) -> str:
-    out: list[str] = []
-    for ln in text.splitlines():
-        out.append(re.sub(r"(?<!\\)(?:\\\\)*%.*", lambda m: m.group(0)[: m.group(0).find("%")], ln))
-    return "\n".join(out)
+def _extract_tex_body(chunk: str) -> str:
+    text = _strip_comments(chunk)
+    if "\\begin{document}" in text:
+        text = text.split("\\begin{document}", 1)[1]
+        if "\\end{document}" in text:
+            text = text.split("\\end{document}", 1)[0]
+    return text
 
 
 def _norm_ws(text: str) -> str:
@@ -127,9 +136,8 @@ def _count_text_units(text: str) -> int:
 
 
 def extract_facts(raw_text: str) -> dict[str, Any]:
-    text = _strip_comments(raw_text)
-    if "\\begin{document}" in text:
-        text = text.split("\\begin{document}", 1)[1].split("\\end{document}", 1)[0]
+    chunks = raw_text.split(_FILE_BOUNDARY) if _FILE_BOUNDARY in raw_text else [raw_text]
+    text = "\n\n".join(_extract_tex_body(c) for c in chunks)
 
     math_blocks: Counter[str] = Counter()
     for m in _MATH_ENV_RE.finditer(text):
@@ -259,7 +267,7 @@ def _collect_dir_text(path: Path) -> str:
     if path.is_file():
         return path.read_text(encoding="utf-8-sig", errors="replace")
     files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in {".tex", ".md"} and ".gate_" not in p.as_posix())
-    return "\n\n".join(p.read_text(encoding="utf-8-sig", errors="replace") for p in files)
+    return _FILE_BOUNDARY.join(p.read_text(encoding="utf-8-sig", errors="replace") for p in files)
 
 
 def _git_root(path: Path) -> Path:
@@ -292,7 +300,7 @@ def compare_git_ref(
         p = subprocess.run(["git", "show", f"{since_ref}:{f}"], cwd=root, capture_output=True, check=False)
         if p.returncode == 0:
             old_chunks.append(p.stdout.decode("utf-8-sig", errors="replace"))
-    old_text = "\n\n".join(old_chunks)
+    old_text = _FILE_BOUNDARY.join(old_chunks)
 
     if head_ref:
         ls_new = ["git", "ls-tree", "-r", "--name-only", head_ref] + ([] if rel in ("", ".") else ["--", rel])
@@ -305,7 +313,7 @@ def compare_git_ref(
             p = subprocess.run(["git", "show", f"{head_ref}:{f}"], cwd=root, capture_output=True, check=False)
             if p.returncode == 0:
                 new_chunks.append(p.stdout.decode("utf-8-sig", errors="replace"))
-        new_text = "\n\n".join(new_chunks)
+        new_text = _FILE_BOUNDARY.join(new_chunks)
     else:
         new_text = _collect_dir_text(tgt)
 
@@ -320,11 +328,61 @@ def compare_git_ref(
     return res
 
 
+def save_polish_snapshot(target: Path, out_path: Path) -> Path:
+    """Persist pre-polish manuscript text to JSON so `--check-snapshot` needs no git commit."""
+    tgt = target.expanduser().resolve()
+    raw = _collect_dir_text(tgt)
+    facts = extract_facts(raw)
+    out = out_path.expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "target": str(tgt),
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "raw_text": raw,
+        "summary": {
+            "table_rows": sum(facts["table_rows"].values()),
+            "math_blocks": sum(facts["math_blocks"].values()),
+            "cites": len(facts["cites"]),
+            "hedges": facts["hedges"],
+            "limitations_units": facts["limitations_units"],
+        },
+    }
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def check_polish_snapshot(
+    target: Path,
+    snap_path: Path,
+    *,
+    allow_cite_changes: bool = False,
+    allow_math_changes: bool = False,
+) -> dict[str, Any]:
+    """Compare current manuscript under `target` against a saved polish snapshot."""
+    sp = snap_path.expanduser().resolve()
+    if not sp.is_file():
+        raise FileNotFoundError(f"polish snapshot not found: {sp}")
+    snap = json.loads(sp.read_text(encoding="utf-8-sig"))
+    old_text = str(snap.get("raw_text") or "")
+    new_text = _collect_dir_text(target.expanduser().resolve())
+    res = compare_texts(
+        old_text,
+        new_text,
+        allow_cite_changes=allow_cite_changes,
+        allow_math_changes=allow_math_changes,
+    )
+    res["snapshot"] = str(sp)
+    res["snapshot_created_at"] = snap.get("created_at")
+    return res
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", type=Path, nargs="?", default=None, help="Paper directory or .tex file (used with --since)")
+    ap.add_argument("target", type=Path, nargs="?", default=None, help="Paper directory or .tex file")
     ap.add_argument("--since", default=None, help="Git ref/commit to compare against (working tree or --head)")
     ap.add_argument("--head", default=None, help="Optional target git ref (default: working tree)")
+    ap.add_argument("--snapshot", type=Path, default=None, help="Save pre-polish snapshot JSON at this path and exit")
+    ap.add_argument("--check-snapshot", type=Path, default=None, help="Compare current target against saved snapshot JSON")
     ap.add_argument("--old", type=Path, default=None, help="Snapshot file/directory before polish (non-git mode)")
     ap.add_argument("--new", type=Path, default=None, help="Snapshot file/directory after polish (non-git mode)")
     ap.add_argument("--allow-cite-changes", action="store_true")
@@ -333,7 +391,22 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        if args.old and args.new:
+        if args.snapshot is not None:
+            if args.target is None:
+                ap.error("target is required with --snapshot")
+            saved = save_polish_snapshot(args.target, args.snapshot)
+            print(f"POLISH SNAPSHOT SAVED -> {saved}")
+            return 0
+        if args.check_snapshot is not None:
+            if args.target is None:
+                ap.error("target is required with --check-snapshot")
+            res = check_polish_snapshot(
+                args.target,
+                args.check_snapshot,
+                allow_cite_changes=args.allow_cite_changes,
+                allow_math_changes=args.allow_math_changes,
+            )
+        elif args.old and args.new:
             res = compare_texts(
                 _collect_dir_text(args.old.expanduser().resolve()),
                 _collect_dir_text(args.new.expanduser().resolve()),
@@ -349,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_math_changes=args.allow_math_changes,
             )
         else:
-            ap.error("provide either `<target> --since <git_ref>` or `--old <path> --new <path>`")
+            ap.error("provide `--snapshot`, `--check-snapshot`, `<target> --since <git_ref>`, or `--old <p1> --new <p2>`")
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"polish_diff: {exc}", file=sys.stderr)
         return 2

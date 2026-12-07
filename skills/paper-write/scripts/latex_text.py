@@ -6,6 +6,20 @@ import re
 from pathlib import Path
 
 _TOKEN = re.compile(r"\\([A-Za-z@]+\*?|[\s\S])|\$\$?|[{}&]")
+TEX_COMMENT_RE = re.compile(r"(?<!\\)(?:\\\\)*(?P<cmt>%[^\n]*)")
+
+
+def strip_tex_comments(text: str) -> str:
+    """Strip unescaped LaTeX `%` comments while preserving `\\`, `\\%`, and line count."""
+    return TEX_COMMENT_RE.sub(lambda m: m.group(0)[: m.start("cmt") - m.start()], text)
+
+
+def mask_tex_comments(text: str, fill: str = " ") -> str:
+    """Replace unescaped LaTeX `%` comments with `fill` characters, preserving offsets and `\\`."""
+    return TEX_COMMENT_RE.sub(
+        lambda m: m.group(0)[: m.start("cmt") - m.start()] + fill * len(m.group("cmt")),
+        text,
+    )
 _SOURCE_TOKEN = re.compile(
     r"\\begin\{(?P<literal>verbatim\*?|Verbatim|lstlisting|minted)\}.*?\\end\{(?P=literal)\}"
     r"|(?P<comment>%[^\r\n]*)|\\(?P<command>[A-Za-z@]+\*?|[\s\S])",

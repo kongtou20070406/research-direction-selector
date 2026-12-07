@@ -9,7 +9,7 @@
     "检查版面", "overfull", "underfull",
     "\\bhbox\\b", "\\bvbox\\b", "孤立标题", "白洞", "浮动体", "三线表", "booktabs", "tabularx",
     "换模板", "(?:顶会|会议|icml|neurips|iclr|cvpr)模板", "xelatex", "ctex",
-    "\\btypeset\\b", "layout[-_ ]?audit", "layout[-_ ]?check", "page[-_ ]?limit",
+    "\\btypeset\\b", "rds\\s+typeset", "layout[-_ ]?audit", "layout[-_ ]?check", "page[-_ ]?limit",
     "table\\s*overflow", "equation\\s*overflow", "float\\s*placement"
   ],
   "paths": [
@@ -27,5 +27,5 @@
     "SKILL.md",
     "references/venue-recipes.md"
   ],
-  "then": "Lead model edits LaTeX layout directly in one batched pass: run layout_audit.py --snapshot-prose, collect all overflows once, fix in one batch, then --verify-prose."
+  "then": "Lead model edits LaTeX layout directly in one batched pass: run `rds typeset --snapshot` (`layout_audit.py --snapshot-prose`), collect all overflows/Type3/anonymity/squeeze defects once, fix in one batch, then `rds typeset --verify`."
 }

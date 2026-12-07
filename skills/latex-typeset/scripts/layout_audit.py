@@ -388,7 +388,7 @@ def _expand_tex_inputs(tex_files: list[Path], root: Path | None = None) -> list[
         ordered.append(p)
         text = rp.read_text(encoding="utf-8-sig", errors="replace")
         for raw_line in text.splitlines():
-            code = re.split(r"(?<!\\)%", raw_line, maxsplit=1)[0]
+            code = _strip_tex_comment(raw_line)
             for m in _TEX_INPUT_RE.finditer(code):
                 rel = m.group(1).strip()
                 if not rel:

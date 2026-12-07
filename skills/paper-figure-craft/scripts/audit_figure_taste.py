@@ -11,15 +11,40 @@ import argparse, ast, json, operator, re, xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-try:
-    import numpy as np
-    from PIL import Image
-except ImportError:
-    np = Image = None  # type: ignore[assignment]
-try:
-    import fitz  # type: ignore[import-not-found]
-except ImportError:
-    fitz = None
+# Lazy-loaded heavy image/PDF deps so `--help` and pure source audits start ~4x faster.
+np: Any = None
+Image: Any = None
+fitz: Any = None
+_UNESCAPED_TEX_CMT_RE = re.compile(r"(?<!\\)(?:\\\\)*(?P<cmt>%[^\n]*)")
+
+
+def _strip_tex_comments(text: str) -> str:
+    return _UNESCAPED_TEX_CMT_RE.sub(lambda m: m.group(0)[: m.start("cmt") - m.start()], text)
+
+
+def _ensure_img_deps() -> tuple[Any, Any]:
+    global np, Image
+    if np is None or Image is None:
+        try:
+            import numpy as _np
+            from PIL import Image as _Image
+
+            np, Image = _np, _Image
+        except ImportError:
+            pass
+    return np, Image
+
+
+def _ensure_fitz() -> Any:
+    global fitz
+    if fitz is None:
+        try:
+            import fitz as _fitz  # type: ignore[import-not-found]
+
+            fitz = _fitz
+        except ImportError:
+            pass
+    return fitz
 
 _UNK = object()
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
@@ -195,7 +220,7 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
         return _parse_svg_nodes(text)
     nodes: list[dict[str, Any]] = []
     if suffix == ".tex":
-        no_cmt, i = re.sub(r"(?<!\\)%[^\n]*", "", text), 0
+        no_cmt, i = _strip_tex_comments(text), 0
         while (m := _TIKZ_NODE_RE.search(no_cmt, i)):
             hdr, start, depth, j = m.group(0), m.end(), 1, m.end()
             while j < len(no_cmt) and depth > 0:
@@ -263,10 +288,11 @@ def _detect_svg_geometry_issues(nodes: list[dict[str, Any]], stats: dict[str, An
 
 
 def _detect_pdf_geometry_issues(pdf_path: Path | None) -> list[str]:
-    if fitz is None or not pdf_path or not pdf_path.is_file():
+    _fitz = _ensure_fitz()
+    if _fitz is None or not pdf_path or not pdf_path.is_file():
         return []
     try:
-        with fitz.open(pdf_path) as doc:
+        with _fitz.open(pdf_path) as doc:
             if not len(doc):
                 return []
             pr = doc[0].rect
@@ -374,7 +400,7 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
         if any(_has_dejavu(n.get("font_family", "")) for n in nodes):
             issues.append("dejavu_font: SVG selects DejaVu Sans; use Arial/Helvetica or LaTeX fonts")
     elif suffix == ".tex" and src_path is not None:
-        raw_tex = re.sub(r"(?<!\\)%[^\n]*", "", src_path.read_text(encoding="utf-8", errors="ignore"))
+        raw_tex = _strip_tex_comments(src_path.read_text(encoding="utf-8", errors="ignore"))
         if any(n.get("tiny") for n in nodes) or re.search(r"\\tiny\b", raw_tex):
             issues.append("tiny_font_pt: TikZ \\tiny or <7pt font size violates print legibility floor")
         elif (fs_hit := next((m.group(1) for m in _TIKZ_FS_RE.finditer(raw_tex) if float(m.group(1)) < 7.0), None)):
@@ -390,8 +416,9 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
     return issues
 
 
-def _inspect_png_pixels(arr: np.ndarray) -> tuple[dict[str, Any], list[str], list[str]]:
-    rgb = arr[:, :, :3].astype(np.float32) / 255.0
+def _inspect_png_pixels(arr: Any) -> tuple[dict[str, Any], list[str], list[str]]:
+    _np, _ = _ensure_img_deps()
+    rgb = arr[:, :, :3].astype(_np.float32) / 255.0
     h, w, _ = rgb.shape
     cmax = rgb.max(axis=2)
     sat = np.divide(cmax - rgb.min(axis=2), cmax, out=np.zeros_like(cmax), where=cmax > 1e-6)
@@ -426,10 +453,11 @@ def audit_figure(image_path: str | Path, source_path: str | Path | None = None, 
     if topology_stages is None and src_p:
         txt = src_p.read_text(encoding="utf-8", errors="replace")
         topology_stages = next((st for rx in _TOPO_RES if (m := rx.search(txt)) and (st := [s.strip() for s in m.group(1).split(",") if s.strip()])), None)
-    if Image is None or np is None:
+    _np, _Image = _ensure_img_deps()
+    if _Image is None or _np is None:
         raise RuntimeError("audit_figure requires Pillow and NumPy (`pip install pillow numpy`).")
-    with Image.open(img_p) as raw_im:
-        arr = np.array(Image.alpha_composite(Image.new("RGBA", raw_im.size, (255, 255, 255, 255)), raw_im.convert("RGBA")).convert("RGB") if (raw_im.mode in ("RGBA", "LA") or "transparency" in raw_im.info) else raw_im.convert("RGB"))
+    with _Image.open(img_p) as raw_im:
+        arr = _np.array(_Image.alpha_composite(_Image.new("RGBA", raw_im.size, (255, 255, 255, 255)), raw_im.convert("RGBA")).convert("RGB") if (raw_im.mode in ("RGBA", "LA") or "transparency" in raw_im.info) else raw_im.convert("RGB"))
     px_metrics, px_blocking, warnings = _inspect_png_pixels(arr)
     nodes, src_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes)

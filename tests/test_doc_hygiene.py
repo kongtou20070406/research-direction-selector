@@ -25,8 +25,6 @@ CHARTER_PYTHON_MAX_LINES = 1_000
 # entries as legacy monoliths are split into cohesive submodules.
 _LEGACY_LINE_CAP_ALLOWLIST: dict[str, int] = {
     "extras/ops/colab_hub.py": 1729,
-    "skills/paper-write/scripts/verify_manuscript_formal.py": 1438,
-    "skills/research-gate/scripts/program.py": 1274,
 }
 
 _SPEC = importlib.util.spec_from_file_location("check_routes", ROOT / "scripts" / "check_routes.py")

@@ -68,6 +68,16 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 ## 4. Canonical CLI Reference (Verified in CI by `tests/test_doc_hygiene.py`)
 
 ```bash
+# 0. Zero-config daily cockpit (`rds` CLI — auto-discovers project, paper, .tex & .bib)
+rds status                          # One-screen project/paper pulse + single NEXT action (--json)
+rds pitch                           # Gate 1: Page-1 cold-read pitch check (1 LLM call)
+rds review [--compare] [--blank]    # Gate 2/3: blind review, A/B compare, or isolated blank bundle
+rds polish-start && rds gate --polish   # Fact-lock tables/math/cites/numbers across pure prose edits
+rds typeset --snapshot              # Lock prose tokens before batched LaTeX layout pass (--verify after)
+rds fig audit fig.png               # Physical/PDF figure gate (`rds fig html` / `rds fig tikz`)
+rds bib --fix-dblp --offline        # Format .bib to concise DBLP style (drop --offline to verify DOIs)
+rds formal --mode solve             # 4-layer formal verification facade (PyTorch/Z3/Lean/Proofline)
+
 # 1. Setup, project onboarding, routing & skill sync
 python scripts/bootstrap.py setup --report-json
 python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk

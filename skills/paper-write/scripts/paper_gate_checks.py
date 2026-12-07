@@ -10,11 +10,11 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from latex_text import _group, _skip_options
+from latex_text import TEX_COMMENT_RE, _group, _skip_options, mask_tex_comments
 
 ENV_MASK = r"equation|align|gather|multline|eqnarray|algorithmic|tabular|verbatim"
 MASK_RES = [
-    re.compile(r"(?<!\\)%[^\n]*"),
+    TEX_COMMENT_RE,
     re.compile(r"\\begin\{(" + ENV_MASK + r")\*?\}.*?\\end\{\1\*?\}", re.S),
     re.compile(r"\\\[.*?\\\]", re.S),
     re.compile(r"\$\$.*?\$\$", re.S),
@@ -79,13 +79,15 @@ class Report:
 def masked(text: str, rxs=None, fill=" ") -> str:
     out = list(text)
     for rx in (rxs or MASK_RES):
+        has_cmt = "cmt" in rx.groupindex
         for m in rx.finditer(text):
-            out[m.start():m.end()] = [fill] * (m.end() - m.start())
+            s, e = m.span("cmt") if has_cmt else (m.start(), m.end())
+            out[s:e] = [fill] * (e - s)
     return "".join(out)
 
 
 def _strip_comments(text: str) -> str:
-    return re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), text)
+    return mask_tex_comments(text)
 
 
 def line_of(text: str, pos: int) -> int:

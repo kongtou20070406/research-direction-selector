@@ -26,6 +26,7 @@ from pathlib import Path
 _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
+from latex_text import mask_tex_comments
 from process_leak import find_latex_process_leaks
 
 from paper_gate_checks import (  # noqa: E402
@@ -50,7 +51,7 @@ def _find_main_text_end(text: str, cfg: dict) -> int:
 
 def load_sources(paper: Path, cfg: dict) -> list[Src]:
     raw = (paper / cfg["main_tex"]).read_text(encoding="utf-8")
-    text = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), raw)
+    text = mask_tex_comments(raw)
     marker = _find_main_text_end(text, cfg)
     a0, a1 = text.find("\\begin{abstract}"), text.find("\\end{abstract}")
     srcs: list[Src] = []

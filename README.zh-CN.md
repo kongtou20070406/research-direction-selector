@@ -49,9 +49,9 @@ cd research-direction-selector
 # 1. 交互式首次引导（自动识别 codex/claude/OpenAI 后端、按需安装依赖组与配套包并链接技能）
 python scripts/bootstrap.py setup
 
-# 2. 或非交互一行装齐 Python 依赖组 + 配套工具包 + 可选 `rds` 短命令入口
+# 2. 或非交互一行装齐 Python 依赖组 + 配套工具包 + 零路径 `rds` 驾驶舱命令
 python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
-pip install -e ".[all]"   # 可选：注册全局 `rds setup` / `rds init` / `rds doctor` / `rds check`
+pip install -e ".[all]"   # 注册全局 `rds status` / `rds pitch` / `rds review` / `rds polish-start` / `rds gate` / `rds typeset` / `rds fig` / `rds bib` / `rds formal`
 
 # 3. 初始化第一个项目（probe / paper / program；--vault 笔记库为可选）
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe

@@ -26,7 +26,7 @@ from typing import Callable
 sys.dont_write_bytecode = True
 
 _INFO_KEYS = rb"(?:CreationDate|ModDate|Producer|Creator|Title|Author|Subject|Keywords)"
-_INFO_RE = re.compile(rb"/" + _INFO_KEYS + rb"\s*(?:\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]*>)", re.S)
+_INFO_KEY_RE = re.compile(rb"/" + _INFO_KEYS + rb"\s*")
 _PAGE_RE = re.compile(rb"/Type\s*/Page(?!s)\b")
 _IMAGE_RE = re.compile(rb"/Subtype\s*/Image\b|/DCTDecode\b")
 _TYPE3_RE = re.compile(rb"/Subtype\s*/Type3\b")
@@ -111,10 +111,41 @@ def find_browser() -> str:
     raise FileNotFoundError("Chrome/Chromium/Edge not found; set RDS_BROWSER_BIN or CHROME_BIN.")
 
 
+def _blank_pdf_info_bytes(raw: bytes) -> bytes:
+    """Blank PDF Info key/value entries (balanced nested parens or hex strings) with exact byte length."""
+    buf = bytearray(raw)
+    n = len(raw)
+    for m in _INFO_KEY_RE.finditer(raw):
+        j = m.end()
+        if j >= n:
+            continue
+        if raw[j : j + 1] == b"(":
+            depth = 1
+            j += 1
+            while j < n and depth > 0:
+                b = raw[j]
+                if b == 92 and j + 1 < n:  # backslash escape
+                    j += 2
+                    continue
+                if b == 40:  # '('
+                    depth += 1
+                elif b == 41:  # ')'
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                buf[m.start() : j] = b" " * (j - m.start())
+        elif raw[j : j + 1] == b"<" and raw[j + 1 : j + 2] != b"<":
+            end_hex = raw.find(b">", j + 1)
+            if end_hex != -1 and all(c in b"0123456789ABCDEFabcdef \t\r\n" for c in raw[j + 1 : end_hex]):
+                end_pos = end_hex + 1
+                buf[m.start() : end_pos] = b" " * (end_pos - m.start())
+    return bytes(buf)
+
+
 def scrub_pdf_metadata(pdf_fp: Path) -> None:
     """Blank PDF document-info entries in place with equal-length spaces so xref offsets stay exact."""
     raw = pdf_fp.read_bytes()
-    clean = _INFO_RE.sub(lambda m: b" " * len(m.group(0)), raw)
+    clean = _blank_pdf_info_bytes(raw)
     if len(clean) != len(raw):
         raise AssertionError("PDF metadata scrub changed byte length")
     for bad in (b"CreationDate", b"ModDate", b"HeadlessChrome", b"Skia/PDF"):

@@ -546,7 +546,7 @@ def test_layer4_blueprint_contract_mutants_and_triton_ast_discovery(tmp_path, mo
     assert tl_strict["ok"] is False and any("TRITON-POW2" in e for e in tl_strict["errors"])
 
 
-def test_layer4_live_proofline_v17_zero_gpu_blueprint_and_triton_cli(tmp_path):
+def test_layer4_live_proofline_v17_zero_gpu_blueprint_and_triton_cli(tmp_path, monkeypatch):
     """End-to-end zero-GPU (`CUDA_VISIBLE_DEVICES=""`) test against live Proofline v1.7+ when available."""
     pytest.importorskip("torch")
     pl = fc.torch_guard.load_proofline()
@@ -633,55 +633,39 @@ def test_layer4_live_proofline_v17_zero_gpu_blueprint_and_triton_cli(tmp_path):
     assert any("TRITON-ATOMIC" in w for w in rep_ok["warnings"])
     assert any("TRITON-MASK" in w for w in rep_ok["warnings"])
 
+    # 2–4: Run remaining CLI flag matrices in-process under zero-GPU env (avoids 4x cold torch spawns)
+    import contextlib, io
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.chdir(tmp_path)
+
+    def _run_inproc(*cli_args: str) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fc.main([*cli_args, "--json"])
+        return rc, buf.getvalue()
+
     # 2. `--strict` promotes static `@triton.jit` warnings to blocking exit code 1
-    proc_strict_tl = subprocess.run(
-        [
-            sys.executable, "-E", "-s", "-X", "utf8", "-B",
-            str(RG_SCRIPTS / "formal_check.py"),
-            "--triton-lint", str(eng_dir),
-            "--triton-grid", "10",
-            "--strict",
-            "--json",
-        ],
-        cwd=str(tmp_path),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert proc_strict_tl.returncode == 1
-    assert _strict_json_loads(proc_strict_tl.stdout)["ok"] is False
+    rc_strict_tl, out_strict_tl = _run_inproc("--triton-lint", str(eng_dir), "--triton-grid", "10", "--strict")
+    assert rc_strict_tl == 1
+    assert _strict_json_loads(out_strict_tl)["ok"] is False
 
     # 3. `trace_error` is strictly blocked (`returncode == 1`)
-    proc_err = subprocess.run(
-        [
-            sys.executable, "-E", "-s", "-X", "utf8", "-B",
-            str(RG_SCRIPTS / "formal_check.py"),
-            "--py-module", str(ref_dir / "ops.py"),
-            "--proofline-target", "BrokenTraceBlock",
-            "--input-shape", "1,16",
-            "--blueprint",
-            "--no-auto-triton-lint",
-            "--blueprint-out", str(tmp_path / "audit_err"),
-            "--json",
-        ],
-        cwd=str(tmp_path),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
+    rc_err, out_err = _run_inproc(
+        "--py-module", str(ref_dir / "ops.py"),
+        "--proofline-target", "BrokenTraceBlock",
+        "--input-shape", "1,16",
+        "--blueprint",
+        "--no-auto-triton-lint",
+        "--blueprint-out", str(tmp_path / "audit_err"),
     )
-    assert proc_err.returncode == 1
-    rep_err = _strict_json_loads(proc_err.stdout)
+    assert rc_err == 1
+    rep_err = _strict_json_loads(out_err)
     assert rep_err["ok"] is False
     assert any("trace_error" in e or "deliberate-trace-failure" in e for e in rep_err["errors"])
 
     # 4. `status == "infeasible"` warns by default (`returncode == 0`) and blocks under `--strict` (`returncode == 1`)
-    base_inf_cmd = [
-        sys.executable, "-E", "-s", "-X", "utf8", "-B",
-        str(RG_SCRIPTS / "formal_check.py"),
+    base_inf_args = [
         "--py-module", str(ref_dir / "ops.py"),
         "--proofline-target", "InfeasibleHeadAttention",
         "--input-shape", "1,1,64,2048;1,1,64,2048;1,1,64,2048",
@@ -689,17 +673,16 @@ def test_layer4_live_proofline_v17_zero_gpu_blueprint_and_triton_cli(tmp_path):
         "--blueprint",
         "--no-auto-triton-lint",
         "--blueprint-out", str(tmp_path / "audit_inf"),
-        "--json",
     ]
-    proc_inf_warn = subprocess.run(base_inf_cmd, cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8", check=False)
-    assert proc_inf_warn.returncode == 0, proc_inf_warn.stderr or proc_inf_warn.stdout
-    rep_inf_warn = _strict_json_loads(proc_inf_warn.stdout)
+    rc_inf_warn, out_inf_warn = _run_inproc(*base_inf_args)
+    assert rc_inf_warn == 0, out_inf_warn
+    rep_inf_warn = _strict_json_loads(out_inf_warn)
     assert rep_inf_warn["ok"] is True
     assert any("status='infeasible'" in w for w in rep_inf_warn["warnings"])
 
-    proc_inf_strict = subprocess.run([*base_inf_cmd, "--strict"], cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8", check=False)
-    assert proc_inf_strict.returncode == 1
-    assert _strict_json_loads(proc_inf_strict.stdout)["ok"] is False
+    rc_inf_strict, out_inf_strict = _run_inproc(*base_inf_args, "--strict")
+    assert rc_inf_strict == 1
+    assert _strict_json_loads(out_inf_strict)["ok"] is False
     assert not list(pkg.rglob("*.pyc")) and not list(pkg.rglob("__pycache__"))
 
 
@@ -952,7 +935,7 @@ def test_layer4_stub_emit_tensorlean_and_verify_ptx_strict_matrix(tmp_path, monk
     assert fc.check_proofline_blueprint(object(), (2, 64), strict=True)["ok"] is False
 
 
-def test_layer4_live_proofline_v18_zero_gpu_tensorlean_and_verify_ptx_cli(tmp_path):
+def test_layer4_live_proofline_v18_zero_gpu_tensorlean_and_verify_ptx_cli(tmp_path, monkeypatch):
     """End-to-end zero-GPU (`CUDA_VISIBLE_DEVICES=""`) test against live Proofline v1.8+ (--emit-tensorlean & --verify-ptx)."""
     pytest.importorskip("torch")
     pl = fc.torch_guard.load_proofline()
@@ -1016,7 +999,12 @@ def test_layer4_live_proofline_v18_zero_gpu_tensorlean_and_verify_ptx_cli(tmp_pa
         encoding="utf-8",
     )
 
-    def _run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+    import contextlib, io, types
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.chdir(tmp_path)
+
+    def _run_cli_subproc(*cli_args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(RG_SCRIPTS / "formal_check.py"), *cli_args, "--json"],
             cwd=str(tmp_path),
@@ -1027,9 +1015,15 @@ def test_layer4_live_proofline_v18_zero_gpu_tensorlean_and_verify_ptx_cli(tmp_pa
             check=False,
         )
 
-    # 1. Normal blueprint + --emit-tensorlean writes Mermaid, JSON w/ fp_error_bound, D2K, and .tensorlean.lean
+    def _run_cli(*cli_args: str):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fc.main([*cli_args, "--json"])
+        return types.SimpleNamespace(returncode=rc, stdout=buf.getvalue(), stderr="")
+
+    # 1. Normal blueprint + --emit-tensorlean via real subprocess CLI smoke check
     bp_out = tmp_path / "bp_v18"
-    p_bp = _run_cli(
+    p_bp = _run_cli_subproc(
         "--py-module", str(ref_py),
         "--proofline-target", "FusedMLPBlock",
         "--input-shape", "2,64",
