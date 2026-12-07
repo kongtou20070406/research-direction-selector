@@ -66,7 +66,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 | “写第 X 节 / 切到顶会排版” | `paper-write` 三道人审闸门：Pitch 冷读对拍 → 证据/叙事硬分流 → 纯润色（待补数字用 `% gate-sorry` / `TBD` 登记） | `paper_gate --polish-diff` 润色防篡改、`review_panel --compare` 成对盲审、`theory_gate`、`--layout-check --render-pages` |
 | “画一张机制主图” | 主模型直接设计并编写 Matplotlib/TikZ/HTML+SVG 绘图代码，从 `RESULTS.json` 绑定数字 | `save_clean_pdf()` / `render_html_svg.py` DOM 溢出探针 + `audit_figure_taste.py`（含 PDF Type 3 与双盲体检）+ 主模型终审 PNG |
 | “修一下双栏公式溢出和三线表，顺便按 ICML 压页” | 主模型先用 `layout_audit.py --snapshot-prose` 锁正文指纹，一次性成批修完 `.tex` 溢出并校验零改词 | `layout_audit.py` 行号定位 + PDF 撞框/孤立标题核查 + `--verify-prose` |
-| “这边拉蜂群干活，那边新开对话改论文” | `scripts/sessions.py` 统一登记并行对话与主对话名下的蜂群 worker（`--owner` / `--cascade`，兼容 `git worktree`），`experience_brief.py` 按会话冷却与增量/冲突变更自动提醒 | 确定性路径/GPU 冲突拦截 + 先验收集成再清理工作区 |
+| “这边拉蜂群干活，那边新开对话改论文” | `scripts/quota_router.py` 自动按临期/余量把编码与审阅外派到多会员网关并遇 `429` 自动故障转移（原生 `/swarm` 严控 `<= 1–2` 大脑）；`scripts/sessions.py` 登记并行会话与 worktree | 确定性路径/GPU 冲突拦截 + 先验收集成再清理工作区 |
 
 ## 三档探索模式（`probe` / `paper` / `program`）
 

@@ -673,9 +673,8 @@ def _render_configured_brief(cfg: dict, root: Path, prompt: str, *, prefix_warni
     status_txt = _status(cfg.get("status", {}), root)
     try:
         import rds_status as _rds_st
-
-        if paper_lines := _rds_st.brief_paper_lines(root, cfg):
-            status_txt = "\n".join(x for x in (status_txt, *paper_lines) if x)
+        if extra_lines := _rds_st.brief_status_lines(root, cfg):
+            status_txt = "\n".join(x for x in (status_txt, *extra_lines) if x)
     except Exception:
         pass
     return _fit(

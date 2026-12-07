@@ -242,6 +242,19 @@ def compute_status(start: Path | None = None, *, include_git: bool = True) -> di
 def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
     """Return a strictly bounded (<1.5 KB) JSON payload optimized for AI agent tool calls."""
     ws = st["workspace"]
+    quota_block: dict[str, Any] | None = None
+    try:
+        import quota_router as _qr  # noqa: E402
+
+        qrep = _qr.build_quota_report(refresh=False, allow_network=False)
+        if qrep.get("gateway_online") and qrep.get("recommended"):
+            quota_block = {
+                "recommended": {k: v["model"] for k, v in qrep["recommended"].items()},
+                "expiring_soon": qrep.get("expiring_soon") or [],
+                "cooldowns": qrep.get("active_cooldowns") or [],
+            }
+    except Exception:
+        pass
     return {
         "project": ws["project_name"],
         "mode": ws["mode"],
@@ -257,8 +270,21 @@ def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
         } if ws["paper_dir"] else None,
         "gates": st["gates"],
         "top_defects": st["top_defects"],
+        "quota": quota_block,
         "next": st["next_action"],
     }
+
+
+def brief_status_lines(root: Path, cfg: dict[str, Any] | None = None) -> list[str]:
+    """Return combined 0–2 concise paper-gate + quota-routing lines for PreInvocation brief injection."""
+    lines = brief_paper_lines(root, cfg)
+    try:
+        import quota_router as _qr  # noqa: E402
+
+        lines.extend(_qr.brief_quota_lines())
+    except Exception:
+        pass
+    return lines
 
 
 def brief_paper_lines(root: Path, _cfg: dict[str, Any] | None = None) -> list[str]:
