@@ -1753,7 +1753,7 @@ def test_windows_job_object_escape_and_daemon_wake(tmp_path, monkeypatch):
     def fail_breakaway(*_a, **_kw):
         raise OSError(5, "Access is denied")
 
-    monkeypatch.setattr(board.os, "name", "nt")
+    monkeypatch.setattr(board, "_is_windows", lambda: True)
     monkeypatch.setattr(board.subprocess, "Popen", fail_breakaway)
     monkeypatch.setattr(board, "_trigger_scheduled_daemon", lambda *_a, **_kw: None)
     monkeypatch.setattr(board, "_spawn_via_wmi_hidden", lambda argv: wmi_calls.append(argv) or 424242)

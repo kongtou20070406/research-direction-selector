@@ -105,8 +105,12 @@ def _spawn_log_name(args) -> str:
     return f"{args[0]}.log"
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _hidden_python() -> str:
-    if os.name == "nt":
+    if _is_windows():
         pyw = Path(sys.executable).with_name("pythonw.exe")
         if pyw.is_file():
             return str(pyw)
@@ -221,14 +225,19 @@ def _spawn_detached(hub_dir, vault, args, *, script_path: Path, daemon_alive_fn=
     hub_path = Path(hub_dir)
     log = hub_path / "logs" / _spawn_log_name(args)
     log.parent.mkdir(parents=True, exist_ok=True)
-    py = _hidden_python() if os.name == "nt" else sys.executable
+    is_win = _is_windows()
+    py = _hidden_python() if is_win else sys.executable
     cmd = [py, "-E", "-s", "-X", "utf8", "-B", str(Path(script_path).resolve()),
            "--hub-dir", str(hub_path), "--log-file", str(log)]
     if vault:
         cmd.extend(["--vault", str(vault)])
     full_cmd = [*cmd, *args]
-    if os.name == "nt":
-        base_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    if is_win:
+        base_flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
         breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
         try:
             with log.open("ab") as stream:
