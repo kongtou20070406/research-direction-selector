@@ -72,6 +72,7 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 rds status --ai                     # Compact <1.5KB JSON pulse: gates, top defects, requires_human & runnable cmd
 rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
 rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)
+rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS alerts, advisory default + 429 failover)
 rds proxy --ai [--connections]      # Read-only Clash/Mihomo per-domain proxy-pool & route tracer (avoids ipinfo.io misreads)
 rds pitch                           # Gate 1: Page-1 cold-read pitch check (1 LLM call)

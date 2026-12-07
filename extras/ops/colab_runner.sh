@@ -389,7 +389,7 @@ PY
 }
 
 alloc_gpu_tier() {
-  local tier=$1 rc pool_json accounts acct
+  local tier=$1 rc pool_json accounts acct err_file detail
   local gpu_flags=(--gpu "$tier")
   if [[ "$HIGH_MEM" == 1 ]]; then gpu_flags+=(--high-mem); fi
   if [[ "$USE_POOL" == 0 ]]; then
@@ -400,20 +400,35 @@ alloc_gpu_tier() {
     run_session_with_timeout 120 new --if-missing --account "$TARGET_ACCOUNT" --allow-other-account -- "${gpu_flags[@]}"
     return
   fi
-  if run_session_with_timeout 120 new --if-missing -- "${gpu_flags[@]}"; then return 0; else rc=$?; fi
-  if [[ "$rc" != 69 ]]; then return "$rc"; fi
+  err_file="$TMP_WORK/alloc_err.log"
+  if run_session_with_timeout 120 new --if-missing -- "${gpu_flags[@]}" 2>"$err_file"; then
+    rm -f "$err_file"
+    return 0
+  else
+    rc=$?
+  fi
+  detail=""
+  if [[ -f "$err_file" ]]; then
+    detail=$(cat "$err_file")
+    [[ -n "$detail" ]] && printf '%s\n' "$detail" >&2
+    rm -f "$err_file"
+  fi
+  # Overflow to backup accounts on capacity (69), timeout (124), 412/429, or Google frontend 502/503/504 congestion.
+  if [[ "$rc" != 69 && "$rc" != 124 ]] && ! printf '%s' "$detail" | grep -Eiq '\b(502|503|504|412|429)\b|service unavailable|bad gateway|gateway timeout|timed out|deadline exceeded|overloaded|allocation refused|precondition failed|resource exhausted|too many requests|capacity'; then
+    return "$rc"
+  fi
   if command -v "$COLAB_ACCOUNT_CLI" >/dev/null 2>&1; then
     timeout 30 "$COLAB_ACCOUNT_CLI" list --usage </dev/null >/dev/null || true
   fi
-  pool_json=$(timeout 30 "$COLAB_POOL" --colab-command "$COLAB" list --cached --json </dev/null) || return 69
-  accounts=$(select_overflow_accounts "$pool_json") || return 69
+  pool_json=$(timeout 30 "$COLAB_POOL" --colab-command "$COLAB" list --cached --json </dev/null) || return "$rc"
+  accounts=$(select_overflow_accounts "$pool_json") || return "$rc"
   while IFS= read -r acct; do
     [[ -n "$acct" ]] || continue
     if run_session_with_timeout 120 new --if-missing --account "$acct" --allow-other-account -- "${gpu_flags[@]}"; then
       return 0
     fi
   done <<< "$accounts"
-  return 69
+  return "$rc"
 }
 
 case "$GPU" in

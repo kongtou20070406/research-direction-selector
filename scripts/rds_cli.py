@@ -28,6 +28,7 @@ AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
   status [dir] [--ai|--json]          Project/paper pulse, top defects, requires_human & runnable next step
   ask [--model M] [--write p1,p2] "…" One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
   recall [query] [--global] [--ai]    Cross-session Obelisk evidence recall (recent sessions/memories or scoped search)
+  colab [status|submit|warm|…]        Multi-account GPU scheduler & auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
   quota [--tier T] [--refresh] [--ai] Live multi-subscription burn-rate observer & 429 cooldown status
   proxy [--domain H] [--connections] [--ai]  Read-only Clash/Mihomo per-domain proxy-pool & route tracer
   pitch [target] [args...]            Gate 1: Page-1 cold-read pitch check (auto output dir)
@@ -463,6 +464,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_ask(rest)
     if cmd == "recall":
         return _load_script("obelisk_bridge").main(rest)
+    if cmd == "colab":
+        return _load_path("rds_colab_hub", REPO_ROOT / "extras" / "ops" / "colab_hub.py").main(rest or ["status"])
     if cmd == "quota":
         return _load_script("quota_router").main(rest)
     if cmd == "proxy":
