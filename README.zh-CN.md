@@ -57,7 +57,7 @@ pip install -e ".[all]"   # 注册全局 `rds status` / `rds pitch` / `rds revie
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 ```
 
-日常科研中，你只需用自然语言和主模型对话，后台校验会在对应环节自动把关：
+日常科研中，你**完全不需要手动敲任何指令**——只需用自然语言和主模型对话。所有 `rds` 工具都是**面向 AI 的后台工具带**：由 AI 自动感知论文门禁状态、静默调用零路径校验（`--ai` / `--json` 结构化结果），再把结论、原始证据与需要你拍板的选项用平实语言呈给你：
 
 | 你在对话里说的需求 | 后台自动流转的工作 | 交付前的确定性验收 |
 |---|---|---|

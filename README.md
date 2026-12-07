@@ -57,7 +57,7 @@ pip install -e ".[all]"   # exposes `rds status`, `rds pitch`, `rds review`, `rd
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 ```
 
-In day-to-day conversation, you talk to your Lead model in plain language while deterministic checks run behind the scenes:
+In day-to-day work, you **never need to type CLI commands**—you simply talk to your Lead model in plain language. Every `rds` tool is an **AI-first tool belt** that your AI invokes silently in the background (with automatic paper-gate state injection and structured `--ai` / `--json` verdicts) and translates back into concise findings and decision points:
 
 | What you ask in conversation | What runs behind the scenes | What verifies the output |
 |---|---|---|

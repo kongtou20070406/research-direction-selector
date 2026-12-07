@@ -5,7 +5,7 @@ description: Design, render, and audit publication-grade scientific and ML confe
 
 # Publication Figures
 
-The lead model directly designs, codes, binds (`RESULTS.json` / `numbers/*.json`), and visually signs off all figures.
+The lead model directly designs, codes, binds (`RESULTS.json` / `numbers/*.json`), and visually signs off all figures. **AI-first tool belt:** invoke `scripts/rds_cli.py fig <audit|html|tikz>` silently in the background and present only visual findings or finalized figures to the researcher — never ask them to type commands.
 
 ## Four-Stage Workflow ([full protocol](references/narrative-and-show-workflow.md))
 

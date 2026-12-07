@@ -59,7 +59,7 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 ## 3. Epistemic Modes & Research Fleet Contract
 
 - **50/50 Mechanism & Verification Fleet:** Pair one researcher and a **Lead model** (framing, `reference/`, per-device `engine/` kernels, `eval/`, prose, figures, LaTeX) with parallel engineering workers (behind locked test SHAs) and read-only independent reviewers returning raw evidence.
-- **Three Researcher Decisions Only:** Escalate only (a) research direction, (b) goal/constraint/budget boundary changes, and (c) milestone sign-off; preempt cleanly on mid-run messages without killing active jobs.
+- **Three Researcher Decisions Only (Conversation-Only Interface):** The researcher talks in plain language and never needs to type CLI commands — every `rds` tool serves the AI silently so the AI surfaces only evidence and three human decisions: (a) research direction, (b) goal/constraint/budget boundary changes, and (c) milestone sign-off; preempt cleanly on mid-run messages without killing active jobs.
 - **Solve (`solve`/`probe`) vs. Paper (`paper`) vs. Program (`program`):** Keep internal discovery ceremony-free (1-seed causal probes, `<= 10`-line counterexamples, `formal_check.py --mode solve`); require matched 3-seed FP32 paired 95% CIs (or explicitly declared precision/seed plans), zero `sorry`, and algebraic `RESULTS.json` binding in `paper`; track proposition trees (`program.json`) and registries (`knowledge.py`) in `program`.
 - **Companion Ecosystem:** Pairs with **[Proofline](https://github.com/kongtou20070406/proofline)** (0-GPU Roofline + Z3/Lean 4 kernel bounds) and **[Obelisk](https://github.com/tommy0103/obelisk)** (cross-session SQLite evidence recall).
 
@@ -68,11 +68,12 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 ## 4. Canonical CLI Reference (Verified in CI by `tests/test_doc_hygiene.py`)
 
 ```bash
-# 0. Zero-config daily cockpit (`rds` CLI — auto-discovers project, paper, .tex & .bib)
-rds status                          # One-screen project/paper pulse + single NEXT action (--json)
+# 0. AI-first tool belt (`rds` CLI — AI invokes silently with zero manual paths; researcher just chats)
+rds status --ai                     # Compact <1.5KB JSON pulse: gates, top defects, requires_human & runnable cmd
 rds pitch                           # Gate 1: Page-1 cold-read pitch check (1 LLM call)
 rds review [--compare] [--blank]    # Gate 2/3: blind review, A/B compare, or isolated blank bundle
-rds polish-start && rds gate --polish   # Fact-lock tables/math/cites/numbers across pure prose edits
+rds polish-start && rds polish-check --compare --json   # Single-call fact lock + optional blind A/B compare
+rds gate [--fix] [--no-sorry]       # Deterministic manuscript, bib, PDF hygiene & squeeze gate
 rds typeset --snapshot              # Lock prose tokens before batched LaTeX layout pass (--verify after)
 rds fig audit fig.png               # Physical/PDF figure gate (`rds fig html` / `rds fig tikz`)
 rds bib --fix-dblp --offline        # Format .bib to concise DBLP style (drop --offline to verify DOIs)

@@ -4,17 +4,74 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
 
-_SCRIPTS = str(Path(__file__).resolve().parent)
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_SCRIPTS = str(_SCRIPTS_DIR)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 import rds_workspace  # noqa: E402
+
+_REPORT_ERR_LINE_RE = re.compile(r"^\s*[-*]\s+\*\*ERROR\*\*|^\s*ERROR[:\s]|^\s*\|\s*ERROR\s*\|", re.I)
+
+
+def runner_prefix() -> str:
+    """Return an immediately runnable `rds` invocation prefix for AI agents on this machine."""
+    if shutil.which("rds"):
+        return "rds"
+    cli_path = (_SCRIPTS_DIR / "rds_cli.py").as_posix()
+    py_path = Path(sys.executable).as_posix()
+    return f'"{py_path}" -B "{cli_path}"'
+
+
+def _runnable_cmd(logical_cmd: str) -> str:
+    if logical_cmd.startswith("rds "):
+        return f"{runner_prefix()} {logical_cmd[4:]}"
+    return logical_cmd
+
+
+def _extract_top_defects(
+    ws: dict[str, Any],
+    pitch_data: dict[str, Any] | None,
+    panel_data: dict[str, Any] | None,
+    *,
+    limit: int = 5,
+) -> list[str]:
+    """Extract up to `limit` concrete blocking lines so AI agents avoid reading multiple report files."""
+    out: list[str] = []
+    if panel_data and isinstance(panel_data.get("triage"), dict):
+        for b in panel_data["triage"].get("evidence_blockers") or []:
+            if isinstance(b, dict) and b.get("issue"):
+                out.append(f"[EVIDENCE/{b.get('severity', 'major')}] ({b.get('location', '?')}) {str(b['issue']).strip()[:120]}")
+                if len(out) >= limit:
+                    return out
+    if pitch_data and isinstance(pitch_data.get("pitch"), dict):
+        for g in pitch_data["pitch"].get("exhibit_gaps") or []:
+            if str(g).strip():
+                out.append(f"[G1-GAP] {str(g).strip()[:120]}")
+                if len(out) >= limit:
+                    return out
+    gr = ws.get("gate_report")
+    if isinstance(gr, dict) and gr.get("errors", 0) > 0 and gr.get("path"):
+        rep_p = Path(gr["path"])
+        if rep_p.is_file():
+            try:
+                for raw in rep_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                    ln = raw.strip()
+                    if ln and (_REPORT_ERR_LINE_RE.search(ln) or ln.startswith("- [ERROR]")):
+                        out.append(ln[:140])
+                        if len(out) >= limit:
+                            return out
+            except OSError:
+                pass
+    return out
 
 
 def _read_json(path_str: str | None) -> dict[str, Any] | None:
@@ -40,14 +97,14 @@ def _active_sessions(project_root: Path) -> list[dict[str, Any]]:
         return []
 
 
-def compute_status(start: Path | None = None) -> dict[str, Any]:
-    """Inspect current research/paper state and derive the single clearest next action."""
-    ws = rds_workspace.discover_workspace(start)
+def compute_status(start: Path | None = None, *, include_git: bool = True) -> dict[str, Any]:
+    """Inspect current research/paper state and derive an AI-first next action + human escalation flag."""
+    ws = rds_workspace.discover_workspace(start, include_git=include_git)
     root = Path(ws["project_root"])
     pitch_data = _read_json(ws["latest_pitch"])
     panel_data = _read_json(ws["latest_panel"])
     compare_data = _read_json(ws["latest_compare"])
-    active_sess = _active_sessions(root)
+    active_sess = _active_sessions(root) if include_git else []
 
     gates: dict[str, Any] = {"gate1_pitch": None, "gate2_review": None, "gate3_compare": None}
     if pitch_data and isinstance(pitch_data.get("pitch"), dict):
@@ -77,63 +134,159 @@ def compute_status(start: Path | None = None) -> dict[str, Any]:
             "recommended_action": compare_data.get("recommended_action"),
         }
 
-    # Derive one crisp next action (human stays in the loop; never auto-executes destructive steps)
+    # Derive one crisp AI-first next action (tools serve AI silently; escalate to human only at real decisions)
     next_cmd = "rds doctor --env"
     next_why = "Verify local research environment and project wiring."
+    requires_human = False
+    ai_action = "Run silently and fix environment/wiring issues before bothering the researcher."
+    human_prompt: str | None = None
     gr = ws["gate_report"]
     g1, g2, g3 = gates["gate1_pitch"], gates["gate2_review"], gates["gate3_compare"]
 
     if ws["paper_dir"]:
         if ws["polish_snapshot"]:
-            next_cmd = "rds gate --polish"
-            next_why = "Active polish snapshot detected — verify 0 drift in tables/math/cites/numbers, then run `rds review --compare`."
+            next_cmd = "rds polish-check --json"
+            next_why = "Active polish snapshot detected — verify 0 drift in tables/math/cites/numbers, then run pairwise compare."
+            requires_human = False
+            ai_action = "Run polish-check silently; fix any factual drift yourself, then run --compare and present only the decision summary to the researcher."
         elif ws["prose_snapshot"]:
             next_cmd = "rds typeset --verify"
             next_why = "Active prose snapshot detected — verify typesetting pass kept prose tokens identical."
+            requires_human = False
+            ai_action = "Run typeset --verify silently and fix any unintended prose token change before replying."
         elif gr and gr["errors"] > 0:
             next_cmd = "rds gate --fix --compile"
             next_why = f"paper_gate_report shows {gr['errors']} blocking error(s); fix and recompile first."
+            requires_human = False
+            ai_action = "Fix the blocking paper_gate defects directly and re-run gate silently until errors == 0."
         elif g2 and g2["recommended_gate"] == "review_error":
             next_cmd = "rds review"
             next_why = "Latest Gate 2 review failed (0 valid reviewer responses) — re-run blind review before trusting freeze state."
+            requires_human = False
+            ai_action = "Re-run blind review silently; only escalate if the backend fails repeatedly."
         elif g2 and g2["recommended_gate"] == "return_to_experiment_loop":
             next_cmd = "rds formal"
             next_why = f"Gate 2 flagged {g2['evidence_blockers']} [EVIDENCE] blocker(s) — pause prose edits and close evidence gaps in experiments first."
+            requires_human = True
+            ai_action = "Present Bucket A [EVIDENCE] blockers in plain language and confirm the minimal experiment plan before touching prose."
+            human_prompt = f"Gate 2 flagged {g2['evidence_blockers']} evidence blocker(s); confirm which experiment(s) to run before resuming prose edits."
         elif g3 and g3.get("recommended_action") == "discard_overclaim":
             next_cmd = "git diff"
             next_why = "Gate 3 pairwise review flagged soundness_regression (overclaim) on candidate — inspect diff and revert or tighten claims."
+            requires_human = True
+            ai_action = "Inspect git diff, summarize the flagged overclaim in 2 lines, and ask the researcher whether to tighten or revert (never auto git reset)."
+            human_prompt = "Blind A/B comparison flagged an overclaim regression on the polished draft; choose whether to tighten the claim or revert."
         elif g1 is None and g2 is None:
             next_cmd = "rds pitch"
             next_why = "No Gate 1 Pitch or Gate 2 Review recorded yet — run a 1-call Page-1 cold-read before polishing."
+            requires_human = True
+            ai_action = "Run Gate 1 pitch silently, then show the researcher the 4-sentence cold-read mirror and any exhibit gaps to confirm framing."
+            human_prompt = "Confirm whether the cold-reader's plain_essence matches your intended core claim before drafting the full body."
         elif g1 is not None and (not g1["ready_to_draft"] or g1["exhibit_gaps"] > 0) and g2 is None:
             next_cmd = "rds pitch"
             next_why = f"Gate 1 Pitch flagged {g1['exhibit_gaps']} exhibit gap(s) / packaging={g1['packaging_risk']} — resolve before full drafting."
+            requires_human = True
+            ai_action = "Surface Gate 1 exhibit gaps to the researcher and align on which experiment/framing fix comes first."
+            human_prompt = f"Gate 1 flagged {g1['exhibit_gaps']} exhibit gap(s) (packaging={g1['packaging_risk']}); confirm how to close them."
         elif g2 is None:
             next_cmd = "rds review"
             next_why = "Pitch passed; run Gate 2 blind review for [EVIDENCE] vs [STORY/PROSE] triage."
+            requires_human = False
+            ai_action = "Run Gate 2 blind review silently and return Bucket A ([EVIDENCE]) vs Bucket B ([STORY/PROSE]) triage to the researcher."
         elif g2["recommended_gate"] == "polish_only":
             next_cmd = "rds polish-start"
             next_why = f"Gate 2 has 0 major evidence blockers ({g2['story_prose_blockers']} clarity item(s)) — snapshot facts before pure polish."
+            requires_human = False
+            ai_action = "Run polish-start silently before editing prose, polish clarity items, then run polish-check --compare."
         elif g2["ready_to_freeze"] and gr and gr["sorry"] > 0:
             next_cmd = "rds gate --no-sorry"
             next_why = f"Review is freeze-ready but {gr['sorry']} `% gate-sorry` deferral(s) remain open."
+            requires_human = False
+            ai_action = "Resolve remaining % gate-sorry placeholders and run gate --no-sorry silently before freeze sign-off."
         elif g2["ready_to_freeze"]:
             next_cmd = "rds gate --no-sorry --compile"
             next_why = "All gates clear — run final `--no-sorry` verification and 30-second Page 1–2 human cold-read."
+            requires_human = True
+            ai_action = "Run final --no-sorry --compile silently, then hand the compiled PDF to the researcher for a 30-second Page 1–2 sign-off."
+            human_prompt = "All deterministic and blind-review gates are clear; ready for your final 30-second Page 1–2 cold-read sign-off."
     else:
         if ws["status_in_progress"]:
             next_cmd = "rds formal --mode solve"
             next_why = f"Active experiment in progress ({ws['status_in_progress']}); run fast solve-mode formal/invariant check when ready."
+            requires_human = False
+            ai_action = "Run solve-mode formal/invariant checks silently before launching or modifying experiments."
         elif ws["program_counts"]:
             next_cmd = "rds doctor"
             next_why = "Program repository detected; check proposition tree health and knowledge sync."
+            requires_human = False
+            ai_action = "Inspect program proposition health silently if needed; keep conversation focused on the researcher's question."
 
+    top_defects = _extract_top_defects(ws, pitch_data, panel_data)
     return {
+        "runner": runner_prefix(),
         "workspace": ws,
         "active_sessions": len(active_sess),
         "gates": gates,
-        "next_action": {"command": next_cmd, "reason": next_why},
+        "top_defects": top_defects,
+        "next_action": {
+            "command": next_cmd,
+            "runnable": _runnable_cmd(next_cmd),
+            "requires_human": requires_human,
+            "ai_action": ai_action,
+            "human_prompt": human_prompt,
+            "reason": next_why,
+        },
     }
+
+
+def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
+    """Return a strictly bounded (<1.5 KB) JSON payload optimized for AI agent tool calls."""
+    ws = st["workspace"]
+    return {
+        "project": ws["project_name"],
+        "mode": ws["mode"],
+        "runner": st["runner"],
+        "focus": (ws["focus"] or "")[:140],
+        "paper": {
+            "dir": ws["paper_dir"],
+            "main_tex": ws["main_tex"],
+            "bib": ws["bib"],
+            "gate": ws["gate_report"],
+            "locks": [k for k, present in (("polish_snapshot", ws["polish_snapshot"]), ("prose_snapshot", ws["prose_snapshot"])) if present],
+            "dirty_tex": ws["dirty_tex_files"][:6],
+        } if ws["paper_dir"] else None,
+        "gates": st["gates"],
+        "top_defects": st["top_defects"],
+        "next": st["next_action"],
+    }
+
+
+def brief_paper_lines(root: Path, _cfg: dict[str, Any] | None = None) -> list[str]:
+    """Return 0 or 1 concise paper-gate status line for automatic AI PreInvocation injection (<5 ms, 0 subprocesses)."""
+    st = compute_status(root, include_git=False)
+    ws = st["workspace"]
+    if not ws["paper_dir"]:
+        return []
+    gr = ws["gate_report"]
+    g1, g2, g3 = st["gates"]["gate1_pitch"], st["gates"]["gate2_review"], st["gates"]["gate3_compare"]
+    has_signal = bool(ws["gate_cfg"] or gr or g1 or g2 or g3 or ws["polish_snapshot"] or ws["prose_snapshot"])
+    if not has_signal:
+        return []
+    parts = [Path(ws["paper_dir"]).name]
+    if gr:
+        parts.append(f"gate(err={gr['errors']},sorry={gr['sorry']})")
+    if g1:
+        parts.append(f"G1={'READY' if g1['ready_to_draft'] else 'REVISE'}(gaps={g1['exhibit_gaps']})")
+    if g2:
+        parts.append(f"G2={','.join(g2['scores']) or 'err'}[{g2['recommended_gate']}]")
+    if g3:
+        parts.append(f"G3={g3['recommended_action']}")
+    locks = [n for n, p in (("polish_snapshot", ws["polish_snapshot"]), ("prose_snapshot", ws["prose_snapshot"])) if p]
+    if locks:
+        parts.append("锁=" + ",".join(locks))
+    na = st["next_action"]
+    tag = "需研究者拍板" if na["requires_human"] else "AI后台静默执行"
+    return [f"- 论文门禁：{' | '.join(parts)} -> {tag}：`{na['command']}`（工具仅供AI自调，勿让研究者敲命令）"]
 
 
 def render_status_text(st: dict[str, Any]) -> str:
@@ -190,10 +343,13 @@ def render_status_text(st: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("target", type=Path, nargs="?", default=None, help="Optional project or paper path (default: CWD)")
-    ap.add_argument("--json", action="store_true", help="Emit machine-readable status JSON")
+    ap.add_argument("--json", action="store_true", help="Emit full machine-readable status JSON")
+    ap.add_argument("--ai", action="store_true", help="Emit compact (<1.5 KB) AI-agent JSON with runner, defects, and requires_human")
     args = ap.parse_args(argv)
     st = compute_status(args.target)
-    if args.json:
+    if args.ai:
+        print(json.dumps(compact_ai_payload(st), ensure_ascii=False, indent=2))
+    elif args.json:
         print(json.dumps(st, ensure_ascii=False, indent=2))
     else:
         print(render_status_text(st))

@@ -352,7 +352,8 @@ def test_rds_cockpit_full_hitl_polish_and_status_transitions(tmp_path, capsys):
     capsys.readouterr()
     assert rds_cli.main(["status", str(proj), "--json"]) == 0
     st_lock = json.loads(capsys.readouterr().out)
-    assert st_lock["next_action"]["command"] == "rds gate --polish"
+    assert st_lock["next_action"]["command"] == "rds polish-check --json"
+    assert st_lock["next_action"]["requires_human"] is False
 
     body_p.write_text(
         "\\section{Introduction}\nOur method achieves 62\\% accuracy \\cite{smith2024}.\n"
