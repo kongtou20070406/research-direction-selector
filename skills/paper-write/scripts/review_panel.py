@@ -574,13 +574,15 @@ def _exec_json_call(
 def _run_pitch_mode(args: argparse.Namespace, *, target: Path, repo: Path, model: str, effort: str, runner) -> int:
     manuscript, files, sha = collect_manuscript(target, max_chars=args.max_chars, strip_comments=True)
     excerpt = extract_pitch_excerpt(manuscript)
-    prompt = build_pitch_prompt(excerpt, venue=args.venue, sha=sha, focus=args.focus)
+    img_raw = getattr(args, "image", None)
+    img_path = str(img_raw.expanduser().resolve(strict=True)) if img_raw else ""
+    prompt = build_pitch_prompt(excerpt, venue=args.venue, sha=sha, focus=args.focus, image_path=img_path)
     out_dir = args.out_dir.expanduser().resolve()
     if args.dry_run:
         print(json.dumps({
             "mode": "pitch", "target": str(target), "files": files, "manuscript_sha": sha, "model": model,
-            "venue": args.venue, "effort": effort, "llm_calls_planned": 1, "excerpt_chars": len(excerpt),
-            "prompt_chars": len(prompt), "out_dir": str(out_dir),
+            "venue": args.venue, "effort": effort, "image": img_path or None, "llm_calls_planned": 1,
+            "excerpt_chars": len(excerpt), "prompt_chars": len(prompt), "out_dir": str(out_dir),
         }, ensure_ascii=False, indent=2))
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -599,7 +601,11 @@ def _run_pitch_mode(args: argparse.Namespace, *, target: Path, repo: Path, model
         "ready_to_draft": bool(parsed.get("ready_to_draft", False)),
         "top_fix_before_drafting": str(parsed.get("top_fix_before_drafting") or "").strip(),
     }
-    summary = {"mode": "pitch", "target": str(target), "files": files, "manuscript_sha": sha, "venue": args.venue, "model": model, "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "pitch": pitch}
+    summary = {
+        "mode": "pitch", "target": str(target), "files": files, "manuscript_sha": sha, "venue": args.venue,
+        "model": model, "image": img_path or None,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "pitch": pitch,
+    }
     out_file.write_text(json.dumps(pitch, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out_dir / "pitch_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     md_p = out_dir / "pitch_summary.md"
@@ -778,6 +784,7 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
     summary = {
         "target": str(target), "files": files, "manuscript_sha": sha, "venue": args.venue, "model": resolved_model,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "gate1_pitch_skipped": bool(getattr(args, "skip_pitch", False)),
         "stop_signal": stop, "triage": triage, "reviews": reviews, "cross_family_comparison": cf_comp, "score_ratchet": None,
     }
     summary_json, summary_md = out_dir / "panel_summary.json", out_dir / "panel_summary.md"
@@ -821,6 +828,8 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     ap.add_argument("target", type=Path, help="Compiled manuscript .pdf, paper directory, or .tex/.md file")
     ap.add_argument("--out-dir", type=Path, default=None, help="output directory (optional when --blank-bundle is set)")
     ap.add_argument("--mode", choices=("full", "pitch"), default="full", help="full blind review or Gate-1 pitch cold-read (Title + Abstract + Intro + Fig. 1)")
+    ap.add_argument("--image", type=Path, default=None, help="optional Figure 1 PNG/PDF path attached to --mode pitch")
+    ap.add_argument("--skip-pitch", action="store_true", help="record explicit bypass of Gate 1 pitch check in Gate 2 review summary")
     ap.add_argument("--compare", type=Path, default=None, metavar="PREV_TARGET", help="Gate-3 random-order pairwise blind comparison against PREV_TARGET (no auto git reset)")
     ap.add_argument("--n", type=int, default=1, help="number of blind pairwise judges under --compare (default: 1; use 3 for stronger noise rejection)")
     ap.add_argument("--seed", type=int, default=None, help="optional RNG seed for deterministic AB/BA order under --compare")

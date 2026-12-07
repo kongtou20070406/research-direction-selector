@@ -542,6 +542,8 @@ def run_checks(paper, cfg, srcs, rep, apply_fix, *, allow_sorry: bool = True):
     check_process(srcs, cfg, rep)
     check_submission_hygiene(srcs, cfg, rep)
     check_audit_scars(srcs, cfg, rep, strict_high_salience=not allow_sorry)
+    from paper_narrative_checks import check_narrative_craft
+    check_narrative_craft(srcs, cfg, paper, rep, strict_freeze=not allow_sorry)
     check_section_order(srcs, cfg, rep)
     check_new_words(srcs, cfg, rep)
     check_scope(srcs, cfg, paper, rep)
@@ -711,12 +713,50 @@ def run_milestone_gate(target: Path, a: argparse.Namespace) -> int:
                 elif d_rep.infos or d_rep.warnings:
                     step_results.append((f"deliver({cfg_p.name})", 0, "\n".join(d_rep.infos + d_rep.warnings)))
     print(f"# {'MILESTONE PASS' if not failed else 'MILESTONE FAILED (' + ', '.join(failed) + ')'}  target={draft_root.name}")
+    pitch_found = any(
+        p.is_file()
+        for r in (latex_dir / ".gate_cache" / "rds_runs", draft_root / ".gate_cache" / "rds_runs", latex_dir / "reviews", draft_root / "reviews")
+        if r.is_dir()
+        for p in r.rglob("pitch_summary.json")
+    )
+    print(f"[{'OK' if pitch_found else 'WARN'}] gate1_pitch: {'recorded (pitch_summary.json)' if pitch_found else 'missing — run `rds pitch` before full drafting/review'}")
     for name, rc, output in step_results:
-        first_line = output.splitlines()[0] if output else "(no output)"
-        print(f"[{'OK' if rc == 0 else f'FAIL(exit={rc})'}] {name}: {first_line}")
+        lines_out = output.splitlines()
+        first_line = lines_out[0] if lines_out else "(no output)"
         if rc != 0:
-            for ln in output.splitlines()[1:40]:
+            print(f"[FAIL(exit={rc})] {name}: {first_line}")
+            for ln in lines_out[1:40]:
                 print(f"  {ln}")
+            continue
+        if name == "sentence_clarity":
+            hdrs = [ln for ln in lines_out if ln.startswith("[")]
+            advs = [ln for ln in lines_out if "Advisory [" in ln]
+            tag = "WARN" if advs else "OK"
+            print(f"[{tag}] {name}: {hdrs[0] if hdrs else first_line}")
+            for h in hdrs[1:]:
+                print(f"  {h}")
+            for adv in advs[:6]:
+                print(f"  {adv.strip()}")
+            if len(advs) > 6:
+                print(f"  ... (+{len(advs) - 6} more clarity advisories)")
+        elif name.startswith("paper_gate("):
+            summary_ln = next((ln for ln in lines_out[1:4] if ln.startswith("errors ")), "")
+            warn_lines: list[str] = []
+            in_warn = False
+            for ln in lines_out:
+                if ln.startswith("## "):
+                    in_warn = ln.strip() == "## WARN"
+                elif in_warn and ln.startswith("- "):
+                    warn_lines.append(ln)
+            tag = "WARN" if warn_lines else "OK"
+            detail = f"{first_line} | {summary_ln}" if summary_ln else first_line
+            print(f"[{tag}] {name}: {detail}")
+            for wl in warn_lines[:8]:
+                print(f"  {wl}")
+            if len(warn_lines) > 8:
+                print(f"  ... (+{len(warn_lines) - 8} more warnings in paper_gate_report)")
+        else:
+            print(f"[OK] {name}: {first_line}")
     return 1 if failed else 0
 
 

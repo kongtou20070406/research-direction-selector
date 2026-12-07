@@ -63,9 +63,13 @@ def _extract_top_defects(
         rep_p = Path(gr["path"])
         if rep_p.is_file():
             try:
+                in_err_sec = False
                 for raw in rep_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
                     ln = raw.strip()
-                    if ln and (_REPORT_ERR_LINE_RE.search(ln) or ln.startswith("- [ERROR]")):
+                    if ln.startswith("## "):
+                        in_err_sec = ln == "## ERROR"
+                        continue
+                    if ln and (_REPORT_ERR_LINE_RE.search(ln) or ln.startswith("- [ERROR]") or (in_err_sec and ln.startswith("- "))):
                         out.append(ln[:140])
                         if len(out) >= limit:
                             return out
@@ -180,7 +184,7 @@ def compute_status(start: Path | None = None, *, include_git: bool = True) -> di
             next_cmd = "rds pitch"
             next_why = "No Gate 1 Pitch or Gate 2 Review recorded yet — run a 1-call Page-1 cold-read before polishing."
             requires_human = True
-            ai_action = "Run Gate 1 pitch silently, then show the researcher the 4-sentence cold-read mirror and any exhibit gaps to confirm framing."
+            ai_action = "Run Gate 1 pitch silently, then show the researcher the 5-sentence plain-language mirror and any exhibit gaps to confirm framing."
             human_prompt = "Confirm whether the cold-reader's plain_essence matches your intended core claim before drafting the full body."
         elif g1 is not None and (not g1["ready_to_draft"] or g1["exhibit_gaps"] > 0) and g2 is None:
             next_cmd = "rds pitch"
@@ -222,11 +226,30 @@ def compute_status(start: Path | None = None, *, include_git: bool = True) -> di
             ai_action = "Inspect program proposition health silently if needed; keep conversation focused on the researcher's question."
 
     top_defects = _extract_top_defects(ws, pitch_data, panel_data)
+    checklist: list[dict[str, Any]] = []
+    if ws["paper_dir"]:
+        g1_state = "missing" if g1 is None else ("ok" if (g1["ready_to_draft"] and g1["exhibit_gaps"] == 0) else "revise")
+        gate_state = "unrun" if gr is None else ("ok" if gr["errors"] == 0 else "err")
+        g2_state = (
+            "unrun" if g2 is None else (
+                "evidence_blocked" if g2["recommended_gate"] == "return_to_experiment_loop"
+                else ("err" if g2["recommended_gate"] == "review_error"
+                      else ("ok" if g2["ready_to_freeze"] else "polish"))
+            )
+        )
+        lock_state = "open" if (ws["polish_snapshot"] or ws["prose_snapshot"]) else "clean"
+        checklist = [
+            {"id": "g1_pitch", "label": "Gate 1 pitch cold-read (`rds pitch`)", "done": g1_state == "ok", "state": g1_state},
+            {"id": "gate", "label": "Deterministic gate (`rds gate --milestone --fix`)", "done": gate_state == "ok", "state": gate_state},
+            {"id": "g2_review", "label": "Gate 2 blind review (`rds review`)", "done": g2_state == "ok", "state": g2_state},
+            {"id": "locks", "label": "Polish/prose fact locks closed", "done": lock_state == "clean", "state": lock_state},
+        ]
     return {
         "runner": runner_prefix(),
         "workspace": ws,
         "active_sessions": len(active_sess),
         "gates": gates,
+        "checklist": checklist,
         "top_defects": top_defects,
         "next_action": {
             "command": next_cmd,
@@ -280,6 +303,7 @@ def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
             "dirty_tex": ws["dirty_tex_files"][:4],
         } if ws["paper_dir"] else None,
         "gates": {k: v for k, v in st["gates"].items() if v is not None},
+        "checklist": {c["id"]: c["state"] for c in st.get("checklist") or []} if st.get("checklist") else None,
         "top_defects": st["top_defects"][:3],
         "quota": quota_block,
         "next": {
@@ -339,6 +363,8 @@ def brief_paper_lines(root: Path, _cfg: dict[str, Any] | None = None, *, prompt:
         parts.append(f"err={gr['errors']},sorry={gr['sorry']}")
     if g1:
         parts.append(f"G1={'READY' if g1['ready_to_draft'] else 'REVISE'}(gaps={g1['exhibit_gaps']})")
+    else:
+        parts.append("G1=MISSING")
     if g2:
         parts.append(f"G2={','.join(g2['scores']) or 'err'}[{g2['recommended_gate']}]")
     if g3:
@@ -392,6 +418,8 @@ def render_status_text(st: dict[str, Any]) -> str:
             f"G3-Compare={g3['recommended_action']}(n={g3['votes'].get('total', 0)})" if g3 else "G3-Compare=—"
         )
         lines.append("  Gates  : " + " | ".join(g_parts))
+        if st.get("checklist"):
+            lines.append("  Checks : " + " | ".join(f"[{'x' if c['done'] else ' '}] {c['id']}={c['state']}" for c in st["checklist"]))
 
     na = st["next_action"]
     lines.extend([

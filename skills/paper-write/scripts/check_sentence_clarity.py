@@ -42,6 +42,7 @@ YEAR_PAREN_CITE_RE = re.compile(r"[(\（][^()\（\）]*(?<![0-9])(?:19|20)\d{2}[
 NESTED_ZH_CHAIN_RE = re.compile(
     r"在[^。！？]{1,25}(?:下|中)[^。！？]{0,12}(?:通过|借助|利用)[^。！？]{1,25}(?:以|来|从而)"
 )
+ZH_EN_ECHO_PAREN_RE = re.compile(r"[\u4e00-\u9fff]{2,12}\s*[（(][A-Za-z][A-Za-z0-9\-\s/]{2,36}[）)]")
 EN_HYPE_RE = re.compile(
     r"\b(?:delve(?:s|d|ing)?|tapestry|revolutionary|groundbreaking|game-changing|paradigm shift|unprecedented)\b",
     flags=re.IGNORECASE,
@@ -233,8 +234,12 @@ def _audit_text(
             style_reasons: list[str] = []
             if han_count > 0:
                 lang = "ZH"
-                if zh_hits := [m[0] for m in DEAI_ZH.finditer(sent)]:
-                    style_reasons.append(f"translationese={','.join(zh_hits)}")
+                zh_hits = [m[0] for m in DEAI_ZH.finditer(sent)]
+                if zh_hits:
+                    (hard_reasons if submission_mode else style_reasons).append(f"translationese={','.join(zh_hits)}")
+                en_echo_hits = ZH_EN_ECHO_PAREN_RE.findall(sent)
+                if len(en_echo_hits) >= 2:
+                    (hard_reasons if submission_mode else style_reasons).append(f"zh_en_echo={len(en_echo_hits)}>=2")
                 if han_count >= 6:
                     zh_soft_commas += comma_count > ZH_SOFT_COMMAS
                     prose_len = han_count + len(re.findall(r"\b(?:M0|C0)\b", sent))
@@ -246,10 +251,12 @@ def _audit_text(
                     if comma_count > zh_max_commas:
                         style_reasons.append(f"commas={comma_count}>{zh_max_commas}")
                     de_count = sent.count("的")
-                    if de_count >= 3:
+                    if de_count >= 4 and submission_mode:
+                        hard_reasons.append(f"stacked_de={de_count}>=4")
+                    elif de_count >= 3:
                         style_reasons.append(f"stacked_de={de_count}>=3")
                     if NESTED_ZH_CHAIN_RE.search(sent):
-                        style_reasons.append("nested_zh_chain")
+                        (hard_reasons if submission_mode else style_reasons).append("nested_zh_chain")
             else:
                 lang = "EN"
                 en_len = len(WORD_RE.findall(sent))

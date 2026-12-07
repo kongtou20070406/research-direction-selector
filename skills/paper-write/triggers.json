@@ -25,7 +25,7 @@
     "SKILL.md",
     "references/writing-craft.md"
   ],
-  "then": "先读 references/writing-craft.md：由你后台静默调工具（勿让研究者手动敲指令），只呈报结论、证据与需拍板项。动笔前后台跑 pitch 冷读对拍，完稿跑 gate --fix（封板 --no-sorry），盲审跑 review 硬分流 [EVIDENCE]/[STORY/PROSE]，纯润色前后自动跑 polish-start 与 polish-check --compare，参考文献用 bib --fix-dblp。",
+  "then": "先静默跑 `rds status --ai` 看门禁清单（勿让研究者手动敲命令），再读 references/writing-craft.md：缺 Gate 1 先跑 `rds pitch` 并用 5 句大白话与审稿人 plain_essence 对拍；完稿跑 `rds gate --milestone --fix`（封板 `--no-sorry` 会严卡摘要数字墙/套娃括号/超长贡献/中文直译）；盲审跑 `rds review` 硬分流；纯润色前后自动跑 `rds polish-start` 与 `rds polish-check --compare`。",
   "subroutes": [
     {
       "id": "objection",

@@ -27,5 +27,5 @@
     "SKILL.md",
     "references/venue-recipes.md"
   ],
-  "then": "Lead model edits LaTeX layout directly in one batched pass and invokes `typeset --snapshot` / `--verify` (`layout_audit.py`) silently in the background (never ask the researcher to type commands); report only resolved overflows, PDF hygiene, and final page count."
+  "then": "Lead model edits LaTeX layout directly in one batched pass and invokes `rds typeset --snapshot` / `--verify` (`layout_audit.py`) silently in the background (never ask the researcher to type commands); report only resolved overflows, PDF hygiene, and final page count."
 }
