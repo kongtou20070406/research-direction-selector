@@ -15,31 +15,34 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import hashlib, json, os, re, shutil, subprocess, sys, tempfile
+import hashlib, json, os, random, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
 ROOT_SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 if str(ROOT_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(ROOT_SCRIPTS))
 import rds_profile  # noqa: E402
+from review_panel_prompts import (  # noqa: E402
+    PERSONAS,
+    build_compare_prompt,
+    build_pitch_prompt,
+    build_prompt,
+    build_triage,
+    extract_pitch_excerpt,
+    render_compare_md,
+    render_pitch_md,
+    render_summary_md,
+)
 
 SCORE6_DECISION = {6: "Strong Accept", 5: "Accept", 4: "Weak Accept", 3: "Weak Reject", 2: "Reject", 1: "Strong Reject"}
 CLAIM_ALIGNMENTS = ("matched", "overclaimed", "undersold")
 BLOCKER_KINDS = ("factual_defect", "missing_evidence", "clarity")
 SEVERITIES = ("fatal", "major", "minor")
 MAX_BUNDLE_CHARS, DEFAULT_PERSONAS = 90000, ("calibrated",)
-
-PERSONAS: dict[str, tuple[str, str]] = {
-    "calibrated": ("Calibrated Conference Reviewer (1-6 Scale)",
-                   "Calibrated {venue} senior reviewer on the 1-6 scale (6=Strong Accept .. 1=Strong Reject). Strip packaging first, anchor on exact table/control numbers, enforce symmetric Claim == Evidence (overclaims and underselling), and list at most 3 concrete macro blockers."),
-    "fair": ("Evidence-Driven Reviewer (1-6 Scale)",
-             "Strict, fair {venue} reviewer on the 1-6 scale judging solely from verified evidence: matched baselines (supervision, compute/wall-clock, trivial controls), seed counts/CIs, theorem assumptions, and Claim == Evidence."),
-    "hostile": ("Adversarial Stress-Test Reviewer (1-6 Scale)",
-                "Skeptical, adversarial {venue} reviewer on the 1-6 scale hunting for fatal flaws: shortcuts, missing strong baselines, unstated assumptions, numerical contradictions, and failure regimes, with minimal falsifiable fixes."),
-    "friendly": ("Constructive Champion Reviewer (1-6 Scale)",
-                 "Constructive senior {venue} reviewer on the 1-6 scale identifying what stands out, checking whether Abstract/Intro foreground the strongest verified result, and naming the smallest fixes for +1."),
-}
 
 _TEX_INPUT_RE = re.compile(r"(?<!\\)%[^\n]*|\\(?:input|include)\{([^}]+)\}")
 _TABLE_OR_THM_RE = re.compile(r"\\begin\{(?:table\*?|tabular\*?|threeparttable|proposition|theorem|lemma)\}[\s\S]{0,6000}?\\end\{(?:table\*?|tabular\*?|threeparttable|proposition|theorem|lemma)\}", re.I)
@@ -277,36 +280,6 @@ def _discover_story_spine(target: Path, repo: Path) -> str:
     return ""
 
 
-def build_prompt(persona: str, manuscript: str, *, venue: str, sha: str, focus: str = "", story_spine: str = "") -> str:
-    label, stance_tpl = PERSONAS[persona]
-    spine = f"\nAuthor context (NOTEBOOK.md):\n{story_spine}\n" if story_spine else ""
-    extra = f"\nAdditional focus question (still inspect the full paper independently): {focus}\n" if focus else ""
-    return (
-        f"Role: {label} (read-only blind review; never edit files).\n{stance_tpl.format(venue=venue)}\n{spine}{extra}\n"
-        "Complete these 5 parts in order before writing JSON:\n"
-        "  1. `plain_essence`: 2-3 jargon-free sentences stating what concrete problem the paper solves and how.\n"
-        "  2. `core_contributions` vs `clutter_or_distractions`: 1-2 load-bearing contributions vs packaging/distractions to trim.\n"
-        "  3. `score_6` (1..6: 6=Strong Accept, 5=Accept, 4=Weak Accept, 3=Weak Reject, 2=Reject, 1=Strong Reject), `decision`, "
-        "`confidence_5` (1..5), `why_this_score` (anchored on exact table/control numbers), and `claim_alignment` "
-        "(`matched|overclaimed|undersold`) with plain-language `undersold_points` if tables/theorems exceed the Abstract/Intro pitch.\n"
-        "  4. `blockers` (AT MOST 3 concrete macro items): `kind` (`factual_defect|missing_evidence|clarity`), `severity` (`fatal|major|minor`), "
-        "`location`, `issue`, `minimal_fix`. Fix factual bugs directly; keep scope caveats in §7 Limitations rather than cluttering Abstract/Conclusion.\n"
-        "  5. `top_focus_edit` (single best subtraction/focus edit in Abstract/Intro) and `one_lever_for_plus_one` (single best experiment for +1 score, or \"None needed\").\n\n"
-        "Output ONLY one valid JSON object matching this schema (no prose outside JSON):\n"
-        f'{{\n  "persona": "{persona}", "venue": "{venue}", "manuscript_sha": "{sha}",\n'
-        '  "plain_essence": "2-3 plain sentences explaining problem and mechanism.",\n'
-        '  "core_contributions": ["1-2 load-bearing contributions"], "clutter_or_distractions": ["clutter to trim"],\n'
-        '  "score_6": 5, "decision": "Strong Accept|Accept|Weak Accept|Weak Reject|Reject|Strong Reject", "confidence_5": 4,\n'
-        '  "why_this_score": "Exact table/control numbers justifying the score.",\n'
-        '  "claim_alignment": "matched|overclaimed|undersold", "undersold_points": [],\n'
-        '  "blockers": [{"kind": "factual_defect|missing_evidence|clarity", "severity": "fatal|major|minor", '
-        '"location": "section/table/eq", "issue": "...", "minimal_fix": "..."}],\n'
-        '  "top_focus_edit": "Single best subtraction/focus edit in Abstract or Introduction.",\n'
-        '  "one_lever_for_plus_one": "Single highest-value experiment for +1 score, or None needed."\n'
-        f"}}\n\nMANUSCRIPT START:\n{manuscript}\nMANUSCRIPT END\n"
-    )
-
-
 def _parse_score(val: object) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
@@ -332,7 +305,7 @@ def extract_json_payload(raw_text: str) -> dict | None:
         except ValueError:
             pass
         pos = idx + 1
-    return next((o for o in reversed(found) if any(k in o for k in ("score_6", "decision", "blockers", "plain_essence", "persona"))), found[-1] if found else None)
+    return next((o for o in reversed(found) if any(k in o for k in ("score_6", "decision", "blockers", "plain_essence", "persona", "preferred", "ready_to_draft"))), found[-1] if found else None)
 
 
 def _as_str_list(val: object) -> list[str]:
@@ -574,66 +547,148 @@ def _compute_stop_signal(reviews: list[dict], cross_review: dict | None, *, ok_a
             "round_number": round_num, "prior_rounds": prior_rounds, "round_advisory": advisory, "reason": reason}
 
 
-def render_summary_md(summary: dict) -> str:
-    stop = summary["stop_signal"]
-    lines = [
-        f"# Review Panel ({summary['venue']})", "",
-        f"- Target: `{summary['target']}` (`sha256:{summary['manuscript_sha']}`, {len(summary['files'])} files)",
-        f"- Model: `{summary['model']}` · Round: `{stop['round_number']}` · Generated: `{summary['created_at']}`",
-        f"- Status: `ready_to_freeze={str(stop['ready_to_freeze']).lower()}` (`{stop['action']}`) — {stop['reason']}",
-        *([f"- Round Note: {stop['round_advisory']}"] if stop.get("round_advisory") else []),
-        "", "## Scoreboard (1-6 Scale)", "", "| Reviewer | Score | Decision | Confidence | Claim Alignment | Takeaway |", "|---|---:|---|---:|---|---|",
-    ]
-    for r in summary["reviews"]:
-        if not r.get("ok"):
-            lines.append(f"| {r['persona']} | — | ERROR | — | — | {str(r.get('error', 'failed')).replace('|', '/')} |")
-        else:
-            conf = f"{r['confidence_5']}/5" if r.get("confidence_5") is not None else "—"
-            note = (r.get("why_this_score") or r.get("plain_essence") or "").replace("|", "/")[:160]
-            lines.append(f"| {r['persona']} | {r['score_6']}/6 | {r['decision']} | {conf} | {r['claim_alignment']} | {note} |")
-
-    for r in (x for x in summary["reviews"] if x.get("ok")):
-        lines.extend(["", f"## Review Details (`{r['persona']}`)", ""])
-        for label, val in (
-            ("Plain Essence", r.get("plain_essence")), ("Core Contributions", "; ".join(r.get("core_contributions") or [])),
-            ("Clutter / Distractions to Trim", "; ".join(r.get("clutter_or_distractions") or [])),
-            (f"Why {r['score_6']}/6 ({r['decision']})", r.get("why_this_score")),
-        ):
-            if val:
-                lines.append(f"- **{label}**: {val}")
-        if r.get("undersold_points"):
-            lines.extend(["- **Undersold Points (`Evidence > Claim`)**:", *(f"  - {pt}" for pt in r["undersold_points"])])
-        lines.append(f"- **Blockers (`{len(r.get('blockers') or [])}`)**:")
-        lines.extend(
-            [f"  {i}. **[{b['severity'].upper()} · {b['kind']}]** (`{b['location']}`) {b['issue']}" + (f" → Fix: {b['minimal_fix']}" if b.get("minimal_fix") else "")
-             for i, b in enumerate(r["blockers"], 1)] or ["  - None."]
+def _exec_json_call(
+    prompt: str, *, repo: Path, model: str, effort: str, out_file: Path, timeout: int, runner,
+) -> tuple[dict | None, str | None]:
+    backend = rds_profile.detect_provider_backend()
+    cmd = rds_profile.build_codex_exec_cmd(cwd=repo, model=model, effort=effort, sandbox="read-only", out_file=out_file, ephemeral=True, backend=backend)
+    win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
+    try:
+        proc = rds_profile.run_agent_exec(
+            cmd, prompt=prompt, cwd=repo, model=model, effort=effort, sandbox="read-only", out_file=out_file,
+            timeout=timeout, runner=runner, backend=backend, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), **win_kw,
         )
-        lines.extend(f"- **{lbl}**: {r[k]}" for lbl, k in (("Top Focus Edit", "top_focus_edit"), ("One Lever for +1", "one_lever_for_plus_one")) if r.get(k))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        return None, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:400]
+    raw = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
+    parsed = extract_json_payload(raw)
+    if parsed is None:
+        return None, f"reviewer did not return parseable JSON ({raw[:200]})"
+    return parsed, None
 
-    if isinstance((cf := summary.get("cross_family_comparison")), dict) and cf.get("enabled"):
-        lins, p_i, c_i, fmt_s = cf.get("lineages") or {}, cf["primary"], cf["cross_family"], (lambda v: f"{v}/6" if v is not None else "—")
-        d6 = f"{cf['score_delta_6']:+g}" if cf.get("score_delta_6") is not None else "—"
-        lines.extend([
-            "", "## Cross-Family Comparison", "",
-            f"- Lineage Pair: `{lins.get('primary') or 'unknown'}` (`{cf['primary_model']}`) vs. `{lins.get('cross_family') or 'unknown'}` (`{cf['cross_model']}`) · Independent: `{cf['lineage_independent']}`",
-            f"- Consensus Score: `{fmt_s(cf.get('consensus_score_6'))}` · Delta (`secondary - primary`): `{d6}`",
-            *([f"- **Lineage Warning**: {cf['warning']}"] if cf.get("warning") else []),
-            *([f"- **Secondary Review Error**: `{c_i.get('error') or 'failed'}`"] if not cf.get("ok") else []),
-            "", "| Slot | Model | Lineage | Score | Decision | Claim Alignment |", "|---|---|---|---:|---|---|",
-            f"| Primary | `{cf['primary_model']}` | `{lins.get('primary') or 'unknown'}` | {fmt_s(p_i.get('score_6'))} | {p_i.get('decision') or '—'} | {p_i.get('claim_alignment') or '—'} |",
-            f"| Cross-Family | `{cf['cross_model']}` | `{lins.get('cross_family') or 'unknown'}` | {fmt_s(c_i.get('score_6'))} | {c_i.get('decision') or '—'} | {c_i.get('claim_alignment') or '—'} |",
-            "", f"- **Shared Blockers (`{len(cf['shared_blockers'])}`)**:",
-            *([f"  - `[{b['severity'].upper()} · {b['kind']}]` (`{b['location']}`) {b['issue']}" for b in cf["shared_blockers"]] or ["  - None."]),
-            f"- **Divergences (`{len(cf['divergences'])}`)**:", *([f"  - {d}" for d in cf["divergences"]] or ["  - None."]),
-        ])
 
-    if isinstance((ratchet := summary.get("score_ratchet")), dict):
-        st = ratchet["status"]
-        detail = (f"PASS: `{ratchet['current_scores']}` vs prior `{ratchet['prior_scores']}` (deltas: `{ratchet['deltas']}`)." if st == "PASS"
-                  else (f"INCOMPLETE: missing current score for `{', '.join(ratchet['missing'])}`." if st == "INCOMPLETE"
-                        else f"REGRESSION: {', '.join(ratchet.get('regressions') or [ratchet.get('error', 'failed')])}."))
-        lines.extend(["", "## Score Delta vs Prior Panel (1-6 Scale)", "", f"- {detail}"])
-    return "\n".join(lines) + "\n"
+def _run_pitch_mode(args: argparse.Namespace, *, target: Path, repo: Path, model: str, effort: str, runner) -> int:
+    manuscript, files, sha = collect_manuscript(target, max_chars=args.max_chars, strip_comments=True)
+    excerpt = extract_pitch_excerpt(manuscript)
+    prompt = build_pitch_prompt(excerpt, venue=args.venue, sha=sha, focus=args.focus)
+    out_dir = args.out_dir.expanduser().resolve()
+    if args.dry_run:
+        print(json.dumps({
+            "mode": "pitch", "target": str(target), "files": files, "manuscript_sha": sha, "model": model,
+            "venue": args.venue, "effort": effort, "llm_calls_planned": 1, "excerpt_chars": len(excerpt),
+            "prompt_chars": len(prompt), "out_dir": str(out_dir),
+        }, ensure_ascii=False, indent=2))
+        return 0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "prompt_pitch.md").write_text(prompt, encoding="utf-8")
+    out_file = out_dir / "review_pitch.json"
+    parsed, err = _exec_json_call(prompt, repo=repo, model=model, effort=effort, out_file=out_file, timeout=args.timeout, runner=runner)
+    if err or not isinstance(parsed, dict) or not str(parsed.get("plain_essence") or "").strip():
+        print(f"PITCH ERROR: {err or 'incomplete pitch JSON'}", file=sys.stderr)
+        return 1
+    pitch = {
+        "mode": "pitch", "venue": args.venue, "manuscript_sha": sha,
+        "plain_essence": str(parsed.get("plain_essence") or "").strip(),
+        "core_bet": str(parsed.get("core_bet") or "").strip(),
+        "exhibit_gaps": _as_str_list(parsed.get("exhibit_gaps")),
+        "packaging_risk": str(parsed.get("packaging_risk") or "none").strip().lower(),
+        "ready_to_draft": bool(parsed.get("ready_to_draft", False)),
+        "top_fix_before_drafting": str(parsed.get("top_fix_before_drafting") or "").strip(),
+    }
+    summary = {"mode": "pitch", "target": str(target), "files": files, "manuscript_sha": sha, "venue": args.venue, "model": model, "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "pitch": pitch}
+    out_file.write_text(json.dumps(pitch, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "pitch_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md_p = out_dir / "pitch_summary.md"
+    md_p.write_text(render_pitch_md(summary), encoding="utf-8")
+    print(f"PITCH OK sha={sha} ready_to_draft={pitch['ready_to_draft']} packaging={pitch['packaging_risk']} gaps={len(pitch['exhibit_gaps'])} summary={md_p}")
+    return 0
+
+
+def _run_compare_mode(args: argparse.Namespace, *, target: Path, repo: Path, model: str, effort: str, runner) -> int:
+    old_target = args.compare.expanduser().resolve(strict=True)
+    half_chars = max(12000, int(args.max_chars) // 2)
+    new_text, new_files, new_sha = collect_manuscript(target, max_chars=half_chars, strip_comments=True)
+    old_text, old_files, old_sha = collect_manuscript(old_target, max_chars=half_chars, strip_comments=True)
+    n = max(1, int(getattr(args, "n", 1) or 1))
+    rng = random.Random(getattr(args, "seed", None))
+    if n == 1:
+        orders = [rng.choice(("AB", "BA"))]
+    else:
+        orders = [("AB" if i % 2 == 0 else "BA") for i in range(n)]
+        rng.shuffle(orders)
+    out_dir = args.out_dir.expanduser().resolve()
+    if args.dry_run:
+        print(json.dumps({
+            "mode": "compare", "new_target": str(target), "old_target": str(old_target),
+            "new_sha": new_sha, "old_sha": old_sha, "new_files": new_files, "old_files": old_files,
+            "model": model, "venue": args.venue, "effort": effort, "llm_calls_planned": n,
+            "orders": orders, "out_dir": str(out_dir),
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _one_judge(idx: int, order: str) -> dict:
+        da, db = (new_text, old_text) if order == "AB" else (old_text, new_text)
+        prompt = build_compare_prompt(da, db, venue=args.venue, focus=args.focus)
+        (out_dir / f"prompt_compare_{idx}.md").write_text(prompt, encoding="utf-8")
+        jf = out_dir / f"compare_{idx}.json"
+        parsed, err = _exec_json_call(prompt, repo=repo, model=model, effort=effort, out_file=jf, timeout=args.timeout, runner=runner)
+        if err or not isinstance(parsed, dict):
+            return {"index": idx, "order": order, "ok": False, "error": err or "invalid JSON"}
+        raw_pref = str(parsed.get("preferred") or "tie").strip().upper()
+        raw_reg = str(parsed.get("soundness_regression") or "none").strip().upper()
+        map_slot = (lambda s: "new" if s == ("A" if order == "AB" else "B") else ("old" if s in ("A", "B") else s.lower()))
+        pref_mapped = map_slot(raw_pref) if raw_pref in ("A", "B") else "tie"
+        reg_mapped = map_slot(raw_reg) if raw_reg in ("A", "B") else "none"
+        ess_a, ess_b = str(parsed.get("essence_a") or "").strip(), str(parsed.get("essence_b") or "").strip()
+        ess_new, ess_old = (ess_a, ess_b) if order == "AB" else (ess_b, ess_a)
+        conf = _parse_score(parsed.get("confidence_5"))
+        rec = {
+            "index": idx, "order": order, "ok": True, "preferred_raw": raw_pref, "preferred_mapped": pref_mapped,
+            "soundness_regression_raw": raw_reg, "soundness_regression_mapped": reg_mapped,
+            "confidence_5": int(round(conf)) if (conf is not None and 1.0 <= conf <= 5.0) else None,
+            "essence_new": ess_new, "essence_old": ess_old,
+            "reasons": _as_str_list(parsed.get("reasons")),
+            "human_decision_note": str(parsed.get("human_decision_note") or "").strip(),
+        }
+        jf.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return rec
+
+    with ThreadPoolExecutor(max_workers=min(3, n)) as pool:
+        judges = [f.result() for f in [pool.submit(_one_judge, i + 1, ord_i) for i, ord_i in enumerate(orders)]]
+
+    ok_j = [j for j in judges if j.get("ok")]
+    new_wins = sum(j["preferred_mapped"] == "new" for j in ok_j)
+    old_wins = sum(j["preferred_mapped"] == "old" for j in ok_j)
+    ties = sum(j["preferred_mapped"] == "tie" for j in ok_j)
+    new_regs = sum(j["soundness_regression_mapped"] == "new" for j in ok_j)
+    if not ok_j:
+        rec_act = "error"
+    elif new_regs * 2 > len(ok_j) or (len(ok_j) == 1 and new_regs == 1):
+        rec_act = "discard_overclaim"
+    elif new_wins > old_wins:
+        rec_act = "keep_new"
+    elif old_wins > new_wins:
+        rec_act = "revert_or_revise"
+    else:
+        rec_act = "human_tiebreak"
+
+    result = {
+        "mode": "compare", "venue": args.venue, "model": model,
+        "new_target": str(target), "old_target": str(old_target), "new_sha": new_sha, "old_sha": old_sha,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "votes": {"total": len(ok_j), "new_wins": new_wins, "old_wins": old_wins, "ties": ties, "new_soundness_regressions": new_regs},
+        "recommended_action": rec_act, "judges": judges,
+    }
+    (out_dir / "compare_summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md_p = out_dir / "compare_summary.md"
+    md_p.write_text(render_compare_md(result), encoding="utf-8")
+    print(f"COMPARE {'OK' if ok_j else 'ERROR'} votes=new:{new_wins}/old:{old_wins}/tie:{ties} new_regressions={new_regs} action={rec_act} summary={md_p}")
+    return 0 if len(ok_j) == n else 1
 
 
 def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
@@ -657,12 +712,17 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
     effort = args.effort or rds_profile.active_gpt_boost().get("effort", "high")
     target = args.target.expanduser().resolve(strict=True)
     repo = args.repo.expanduser().resolve(strict=True) if args.repo else (target.parent if target.is_file() else target)
+    resolved_model = rds_profile.role_model(args.model, skill="paper-write")
+    if getattr(args, "compare", None) is not None:
+        return _run_compare_mode(args, target=target, repo=repo, model=resolved_model, effort=effort, runner=runner)
+    if getattr(args, "mode", "full") == "pitch":
+        return _run_pitch_mode(args, target=target, repo=repo, model=resolved_model, effort=effort, runner=runner)
+
     manuscript, files, sha = collect_manuscript(
         target,
         max_chars=args.max_chars,
         strip_comments=bool(getattr(args, "strip_comments", False)),
     )
-    resolved_model = rds_profile.role_model(args.model, skill="paper-write")
     cross_family = bool(args.cross_family)
     cross_model = _resolve_cross_family_model(args.cross_model) if cross_family else None
     l1, l2, lineage_indep, lineage_warn = _check_cross_family_lineage(resolved_model, cross_model or "") if cross_family else ("", "", False, None)
@@ -713,10 +773,11 @@ def run_panel(args: argparse.Namespace, *, runner=subprocess.run) -> int:
     cf_comp = (_compare_cross_family(primary_rev, cross_review, primary_model=resolved_model, cross_model=cross_model or "",
                                      l1=l1, l2=l2, lineage_independent=lineage_indep, lineage_warning=lineage_warn)
                if cross_family and cross_review is not None else None)
+    triage = build_triage(reviews, cross_review)
     summary = {
         "target": str(target), "files": files, "manuscript_sha": sha, "venue": args.venue, "model": resolved_model,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "stop_signal": stop, "reviews": reviews, "cross_family_comparison": cf_comp, "score_ratchet": None,
+        "stop_signal": stop, "triage": triage, "reviews": reviews, "cross_family_comparison": cf_comp, "score_ratchet": None,
     }
     summary_json, summary_md = out_dir / "panel_summary.json", out_dir / "panel_summary.md"
 
@@ -758,6 +819,10 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target", type=Path, help="Compiled manuscript .pdf, paper directory, or .tex/.md file")
     ap.add_argument("--out-dir", type=Path, default=None, help="output directory (optional when --blank-bundle is set)")
+    ap.add_argument("--mode", choices=("full", "pitch"), default="full", help="full blind review or Gate-1 pitch cold-read (Title + Abstract + Intro + Fig. 1)")
+    ap.add_argument("--compare", type=Path, default=None, metavar="PREV_TARGET", help="Gate-3 random-order pairwise blind comparison against PREV_TARGET (no auto git reset)")
+    ap.add_argument("--n", type=int, default=1, help="number of blind pairwise judges under --compare (default: 1; use 3 for stronger noise rejection)")
+    ap.add_argument("--seed", type=int, default=None, help="optional RNG seed for deterministic AB/BA order under --compare")
     ap.add_argument("--blank-bundle", action="store_true", help="materialize isolated comment-stripped paper + 180-DPI page PNGs and exit")
     ap.add_argument("--pdf", type=Path, default=None, help="explicit PDF path rendered into pages/ under --blank-bundle")
     ap.add_argument("--dpi", type=int, default=180, help="PNG resolution for --blank-bundle page renders")

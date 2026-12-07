@@ -1,0 +1,370 @@
+"""Polish-stage diff guard: block accidental fact drift during pure story/prose edits.
+
+Ensures a prose or narrative polish pass does NOT silently alter:
+  - table data rows (TABLE_ROW_CHANGED, ERROR)
+  - display math equations (MATH_CHANGED, ERROR unless --allow-math-changes)
+  - citation keys (CITE_CHANGED, ERROR unless --allow-cite-changes)
+  - unexplained new statistical numbers in prose (PROSE_NEW_UNEXPLAINED_NUM, ERROR;
+    rounding and ratio-to-percent conversions such as `0.6214 -> 62%` or `0.074 -> 0.07`
+    are explicitly allowed so authors can de-stuff 4-decimal walls cleanly)
+
+Also emits advisory warnings when a polish pass inflates defensive hedges (EN/ZH)
+or bloats the Limitations section (`HEDGE_INCREASE`, `LIMITATIONS_BLOAT`).
+
+Usage:
+    python skills/paper-write/scripts/polish_diff.py path/to/paper --since HEAD~1
+    python skills/paper-write/scripts/polish_diff.py --old draft_v1/ --new draft_v2/
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+_MATH_ENV_RE = re.compile(
+    r"\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|flalign\*?|eqnarray\*?)\}(.*?)\\end\{\1\}",
+    re.S,
+)
+_BRACKET_MATH_RE = re.compile(r"\\\[(.*?)\\\]", re.S)
+_TABLE_ENV_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|longtable)\}(.*?)\\end\{\1\}", re.S)
+_RULE_ONLY_RE = re.compile(r"^(?:\\[a-z]*rule(?:\[[^\]]*\])?(?:\([^)]*\))?(?:\{[^}]*\})?|\\hline|\\cline\{[^}]*\}|\s)*$")
+_CITE_RE = re.compile(r"\\(?:cite[a-zA-Z]*|parencite|textcite|autocite)\*?(?:\[[^\]]*\])*\{([^}]*)\}")
+_NON_STAT_DESIGNATORS_RE = re.compile(
+    r"\b(?:Top-[15]|[1234]PL|v[0-9]+(?:\.[0-9]+)?|fp(?:8|16|32|64)|bf16|int[48]|float(?:16|32|64)|"
+    r"2D|3D|16-?D|GPT-?[0-9a-zA-Z.]+|Llama-?[0-9.]+|Qwen[0-9.]*|ResNet-?\d+|CIFAR-?\d+|"
+    r"A100|H100|L4|T4|RTX\s*\d+|Stage\s*[0-9]+|Phase\s*[0-9]+|Table\s*\d+|Fig(?:ure)?\.?\s*\d+|"
+    r"Eq\.?\s*\(?\d+\)?|Sec(?:tion)?\.?\s*\d+(?:\.\d+)*|§\s*\d+(?:\.\d+)*)\b",
+    re.I,
+)
+_STAT_NUM_RE = re.compile(r"(?<![A-Za-z_\\])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*\\%|%)?|(?<![A-Za-z0-9_\\])\.\d+(?:\s*\\%|%)?")
+_HEDGE_EN_RE = re.compile(
+    r"\b(?:although|albeit|caveat|to\s+some\s+extent|to\s+a\s+limited\s+extent|"
+    r"within\s+the\s+scope\s+of\s+(?:this|our)|in\s+our\s+(?:tested|experimental)\s+setting|"
+    r"we\s+(?:acknowledge|caution|do\s+not\s+claim)\b|it\s+should\s+be\s+noted\s+that|"
+    r"may\s+not\s+(?:generali[sz]e|hold|transfer)|this\s+does\s+not\s+(?:imply|establish))\b",
+    re.I,
+)
+_HEDGE_ZH_RE = re.compile(
+    r"尽管如此|虽然如此|仅在本文(?:设置|实验)下|并不声称|我们不声称|需要指出的是|可能无法泛化|在一定程度上|仅作为初步探索"
+)
+_LIMITATIONS_SEC_RE = re.compile(
+    r"\\(?:sub)?section\*?\{[^}]*(?:Limitations?|局限性?)[^}]*\}(.*?)(?=\\(?:section|appendix|bibliography|end\{document\})\b|\Z)",
+    re.S | re.I,
+)
+
+
+def _strip_comments(text: str) -> str:
+    out: list[str] = []
+    for ln in text.splitlines():
+        out.append(re.sub(r"(?<!\\)(?:\\\\)*%.*", lambda m: m.group(0)[: m.group(0).find("%")], ln))
+    return "\n".join(out)
+
+
+def _norm_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _parse_num_token(tok: str) -> tuple[float, int, bool] | None:
+    s = tok.strip().replace("\\", "").replace(" ", "").replace(",", "")
+    is_pct = s.endswith("%")
+    if is_pct:
+        s = s[:-1]
+    if not s:
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    decimals = len(s.split(".", 1)[1]) if "." in s else 0
+    return val, decimals, is_pct
+
+
+def number_explained_by_old(tok: str, old_tokens: set[str]) -> bool:
+    """Return True if `tok` matches an old number verbatim or via legitimate rounding / ratio<->percent conversion."""
+    norm_new = tok.strip().replace("\\", "").replace(" ", "").replace(",", "")
+    if norm_new in {t.strip().replace("\\", "").replace(" ", "").replace(",", "") for t in old_tokens}:
+        return True
+    parsed = _parse_num_token(tok)
+    if parsed is None:
+        return True
+    v_new, dec_new, is_pct_new = parsed
+    # Single-digit non-decimal integers without '%' (e.g. "3 steps", "2 baselines") are structural prose counts
+    if dec_new == 0 and not is_pct_new and abs(v_new) < 10:
+        return True
+    tol = 0.55 * (10.0 ** (-dec_new)) + 1e-9
+    for ot in old_tokens:
+        op = _parse_num_token(ot)
+        if op is None:
+            continue
+        v_old, _, is_pct_old = op
+        scales = [1.0]
+        if is_pct_new and not is_pct_old:
+            scales.append(100.0)
+        elif is_pct_old and not is_pct_new:
+            scales.append(0.01)
+        elif not is_pct_new and not is_pct_old:
+            scales.extend([100.0, 0.01])
+        for sc in scales:
+            cand = v_old * sc
+            if abs(cand - v_new) <= tol:
+                return True
+    return False
+
+
+def _count_text_units(text: str) -> int:
+    clean = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", text)
+    en_words = len(re.findall(r"[A-Za-z]{2,}", clean))
+    zh_chars = len(re.findall(r"[\u4e00-\u9fff]", clean))
+    return en_words + zh_chars
+
+
+def extract_facts(raw_text: str) -> dict[str, Any]:
+    text = _strip_comments(raw_text)
+    if "\\begin{document}" in text:
+        text = text.split("\\begin{document}", 1)[1].split("\\end{document}", 1)[0]
+
+    math_blocks: Counter[str] = Counter()
+    for m in _MATH_ENV_RE.finditer(text):
+        math_blocks[_norm_ws(m.group(2))] += 1
+    for m in _BRACKET_MATH_RE.finditer(text):
+        math_blocks[_norm_ws(m.group(1))] += 1
+
+    table_rows: Counter[str] = Counter()
+    for m in _TABLE_ENV_RE.finditer(text):
+        body = m.group(2)
+        # Drop leading column spec `{...}` (and optional width arg for tabularx/tabular*)
+        body = re.sub(r"^\s*(?:\[[^\]]*\])?(?:\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}){1,2}", "", body, count=1)
+        for row in body.split("\\\\"):
+            nr = _norm_ws(row)
+            if nr and not _RULE_ONLY_RE.fullmatch(nr):
+                table_rows[nr] += 1
+
+    cites: set[str] = set()
+    for m in _CITE_RE.finditer(text):
+        cites.update(k.strip() for k in m.group(1).split(",") if k.strip())
+
+    # Prose with display math, tables, citations, refs, labels, and model designators stripped
+    prose = _MATH_ENV_RE.sub(" ", text)
+    prose = _BRACKET_MATH_RE.sub(" ", prose)
+    prose = _TABLE_ENV_RE.sub(" ", prose)
+    prose = _CITE_RE.sub(" ", prose)
+    prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|includegraphics|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", prose)
+    prose_for_nums = _NON_STAT_DESIGNATORS_RE.sub(" ", prose)
+    prose_for_nums = re.sub(r"[A-Za-z\\][_^]\{?[0-9]+\}?", " ", prose_for_nums)
+    prose_nums = [m.group(0) for m in _STAT_NUM_RE.finditer(prose_for_nums)]
+
+    # Include numbers from tables as valid rounding sources for prose summary anchors
+    table_nums = [m.group(0) for row in table_rows for m in _STAT_NUM_RE.finditer(row)]
+    all_old_sources = set(prose_nums) | set(table_nums)
+
+    hedges = len(_HEDGE_EN_RE.findall(prose)) + len(_HEDGE_ZH_RE.findall(prose))
+    lim_units = sum(_count_text_units(m.group(1)) for m in _LIMITATIONS_SEC_RE.finditer(text))
+
+    return {
+        "table_rows": table_rows,
+        "math_blocks": math_blocks,
+        "cites": cites,
+        "prose_nums": prose_nums,
+        "all_nums": all_old_sources,
+        "hedges": hedges,
+        "limitations_units": lim_units,
+    }
+
+
+def compare_texts(
+    old_text: str,
+    new_text: str,
+    *,
+    allow_cite_changes: bool = False,
+    allow_math_changes: bool = False,
+    max_hedge_delta: int = 2,
+    max_limitations_delta: int = 80,
+) -> dict[str, Any]:
+    """Compare old vs. new manuscript text for unintended fact drift during a polish pass."""
+    old_f, new_f = extract_facts(old_text), extract_facts(new_text)
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if old_f["table_rows"] != new_f["table_rows"]:
+        added_rows = list((new_f["table_rows"] - old_f["table_rows"]).elements())
+        removed_rows = list((old_f["table_rows"] - new_f["table_rows"]).elements())
+        sample = (added_rows or removed_rows)[0][:90]
+        errors.append(
+            f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)} table row(s) changed during polish (e.g. {sample!r})"
+        )
+
+    if not allow_math_changes and old_f["math_blocks"] != new_f["math_blocks"]:
+        added_m = list((new_f["math_blocks"] - old_f["math_blocks"]).elements())
+        removed_m = list((old_f["math_blocks"] - new_f["math_blocks"]).elements())
+        sample = (added_m or removed_m)[0][:80]
+        errors.append(
+            f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)} display equation(s) changed during polish (e.g. {sample!r})"
+        )
+
+    if not allow_cite_changes and old_f["cites"] != new_f["cites"]:
+        added_c = sorted(new_f["cites"] - old_f["cites"])
+        removed_c = sorted(old_f["cites"] - new_f["cites"])
+        errors.append(
+            f"CITE_CHANGED: citation keys drifted during polish (added={added_c[:6]}, removed={removed_c[:6]})"
+        )
+
+    unexplained = sorted({
+        tok for tok in new_f["prose_nums"]
+        if not number_explained_by_old(tok, old_f["all_nums"])
+    })
+    if unexplained:
+        errors.append(
+            f"PROSE_NEW_UNEXPLAINED_NUM: polish introduced number(s) not traceable to prior prose/tables: {', '.join(unexplained[:10])}"
+        )
+
+    hedge_delta = int(new_f["hedges"]) - int(old_f["hedges"])
+    if hedge_delta > max_hedge_delta:
+        warnings.append(
+            f"HEDGE_INCREASE: defensive hedge phrases increased by +{hedge_delta} ({old_f['hedges']} -> {new_f['hedges']}); avoid papering over evidence gaps with caveats"
+        )
+
+    lim_delta = int(new_f["limitations_units"]) - int(old_f["limitations_units"])
+    if lim_delta > max_limitations_delta:
+        warnings.append(
+            f"LIMITATIONS_BLOAT: Limitations grew by +{lim_delta} words/chars ({old_f['limitations_units']} -> {new_f['limitations_units']})"
+        )
+
+    return {
+        "passed": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "metrics": {
+            "table_rows_old": sum(old_f["table_rows"].values()),
+            "table_rows_new": sum(new_f["table_rows"].values()),
+            "math_blocks_old": sum(old_f["math_blocks"].values()),
+            "math_blocks_new": sum(new_f["math_blocks"].values()),
+            "cites_old": len(old_f["cites"]),
+            "cites_new": len(new_f["cites"]),
+            "unexplained_new_nums": unexplained,
+            "hedge_delta": hedge_delta,
+            "limitations_delta": lim_delta,
+        },
+    }
+
+
+def _collect_dir_text(path: Path) -> str:
+    if path.is_file():
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+    files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in {".tex", ".md"} and ".gate_" not in p.as_posix())
+    return "\n\n".join(p.read_text(encoding="utf-8-sig", errors="replace") for p in files)
+
+
+def _git_root(path: Path) -> Path:
+    cwd = path if path.is_dir() else path.parent
+    proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(f"not inside a git repository: {cwd}")
+    return Path(proc.stdout.strip()).resolve()
+
+
+def compare_git_ref(
+    target: Path,
+    since_ref: str,
+    *,
+    head_ref: str | None = None,
+    allow_cite_changes: bool = False,
+    allow_math_changes: bool = False,
+) -> dict[str, Any]:
+    """Compare manuscript .tex/.md files under `target` against `since_ref` (vs. working tree or `head_ref`)."""
+    tgt = target.expanduser().resolve()
+    root = _git_root(tgt)
+    rel = tgt.relative_to(root).as_posix()
+    ls_cmd = ["git", "ls-tree", "-r", "--name-only", since_ref] + ([] if rel in ("", ".") else ["--", rel])
+    proc_ls = subprocess.run(ls_cmd, cwd=root, capture_output=True, text=True, check=False)
+    if proc_ls.returncode != 0:
+        raise RuntimeError(f"git ls-tree {since_ref} failed: {proc_ls.stderr.strip()}")
+    old_files = sorted(f for f in proc_ls.stdout.splitlines() if f.lower().endswith((".tex", ".md")))
+    old_chunks: list[str] = []
+    for f in old_files:
+        p = subprocess.run(["git", "show", f"{since_ref}:{f}"], cwd=root, capture_output=True, check=False)
+        if p.returncode == 0:
+            old_chunks.append(p.stdout.decode("utf-8-sig", errors="replace"))
+    old_text = "\n\n".join(old_chunks)
+
+    if head_ref:
+        ls_new = ["git", "ls-tree", "-r", "--name-only", head_ref] + ([] if rel in ("", ".") else ["--", rel])
+        p_ln = subprocess.run(ls_new, cwd=root, capture_output=True, text=True, check=False)
+        if p_ln.returncode != 0:
+            raise RuntimeError(f"git ls-tree {head_ref} failed: {p_ln.stderr.strip()}")
+        new_files = sorted(f for f in p_ln.stdout.splitlines() if f.lower().endswith((".tex", ".md")))
+        new_chunks = []
+        for f in new_files:
+            p = subprocess.run(["git", "show", f"{head_ref}:{f}"], cwd=root, capture_output=True, check=False)
+            if p.returncode == 0:
+                new_chunks.append(p.stdout.decode("utf-8-sig", errors="replace"))
+        new_text = "\n\n".join(new_chunks)
+    else:
+        new_text = _collect_dir_text(tgt)
+
+    res = compare_texts(
+        old_text,
+        new_text,
+        allow_cite_changes=allow_cite_changes,
+        allow_math_changes=allow_math_changes,
+    )
+    res["since"] = since_ref
+    res["head"] = head_ref or "WORKTREE"
+    return res
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("target", type=Path, nargs="?", default=None, help="Paper directory or .tex file (used with --since)")
+    ap.add_argument("--since", default=None, help="Git ref/commit to compare against (working tree or --head)")
+    ap.add_argument("--head", default=None, help="Optional target git ref (default: working tree)")
+    ap.add_argument("--old", type=Path, default=None, help="Snapshot file/directory before polish (non-git mode)")
+    ap.add_argument("--new", type=Path, default=None, help="Snapshot file/directory after polish (non-git mode)")
+    ap.add_argument("--allow-cite-changes", action="store_true")
+    ap.add_argument("--allow-math-changes", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.old and args.new:
+            res = compare_texts(
+                _collect_dir_text(args.old.expanduser().resolve()),
+                _collect_dir_text(args.new.expanduser().resolve()),
+                allow_cite_changes=args.allow_cite_changes,
+                allow_math_changes=args.allow_math_changes,
+            )
+        elif args.since and args.target:
+            res = compare_git_ref(
+                args.target,
+                args.since,
+                head_ref=args.head,
+                allow_cite_changes=args.allow_cite_changes,
+                allow_math_changes=args.allow_math_changes,
+            )
+        else:
+            ap.error("provide either `<target> --since <git_ref>` or `--old <path> --new <path>`")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"polish_diff: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        status = "PASS" if res["passed"] else "FAIL"
+        print(f"POLISH DIFF [{status}]  errors={len(res['errors'])} warnings={len(res['warnings'])}")
+        for e in res["errors"]:
+            print(f"  ERROR: {e}")
+        for w in res["warnings"]:
+            print(f"  WARN : {w}")
+    return 0 if res["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
