@@ -150,3 +150,59 @@ def test_prop_rule_precedence_and_cycle_safe_resolution(sub: str, cycle_len: int
     cyclic = {f"G{i}": {"type": "Selector", "now": f"G{(i + 1) % cycle_len}"} for i in range(cycle_len)}
     chain = pp.resolve_proxy_chain("G0", cyclic)
     assert len(chain) == cycle_len and len(set(chain)) == cycle_len
+
+
+def test_opt_in_selector_switch_and_heal_enforces_guardrails():
+    snap = _sample_snapshot(colab_delay=0)
+    # Disabled by default -> refuses switching
+    blocked = pp.switch_group_node("jp-node-1", group="GooglePool", profile={}, snapshot=snap, test_delay=False)
+    assert blocked["ok"] is False and "disabled" in blocked["error"]
+
+    # Group not in allowlist -> refuses switching
+    prof_strict = {"allow_proxy_switch": True, "proxy_switch_groups": ["GooglePool"]}
+    wrong_grp = pp.switch_group_node("sg-node-2", group="AIPool", profile=prof_strict, snapshot=snap, test_delay=False)
+    assert wrong_grp["ok"] is False and "proxy_switch_groups" in wrong_grp["error"]
+
+    # Dead node refused without --force
+    dead_sw = pp.switch_group_node("jp-node-1", group="GooglePool", profile=prof_strict, snapshot=snap, probe_fn=lambda n: 0)
+    assert dead_sw["ok"] is False and "failed delay probe" in dead_sw["error"]
+
+    # Heal detects dead current leaf (sg-node-1 -> 0ms), probes candidates, and switches to alive jp-node-1 (140ms)
+    puts: list[tuple[str, dict]] = []
+    def fake_put(path, payload):
+        puts.append((path, payload))
+        return True, 204, ""
+
+    delays = {"sg-node-1": 0, "jp-node-1": 140}
+    healed = pp.heal_group_node(
+        domain="colab.research.google.com",
+        profile=prof_strict,
+        snapshot=snap,
+        probe_fn=lambda n: delays.get(n, 0),
+        put_fn=fake_put,
+    )
+    assert healed["ok"] is True and healed["switched"] is True
+    assert healed["previous"] == "sg-node-1" and healed["selected"] == "jp-node-1" and healed["delay_ms"] == 140
+    assert puts == [("/proxies/GooglePool", {"name": "jp-node-1"})]
+
+    # When current leaf is alive and force=False, heal does not flap
+    puts.clear()
+    kept = pp.heal_group_node(
+        group="GooglePool",
+        profile=prof_strict,
+        snapshot=snap,
+        probe_fn=lambda n: 95,
+        put_fn=fake_put,
+    )
+    assert kept["ok"] is True and kept["switched"] is False and kept["reason"] == "current_node_alive" and not puts
+
+    # With force=True (e.g. 503/412 congestion on alive node), heal rotates off current node
+    rotated = pp.heal_group_node(
+        group="GooglePool",
+        force=True,
+        profile=prof_strict,
+        snapshot=snap,
+        probe_fn=lambda n: 110,
+        put_fn=fake_put,
+    )
+    assert rotated["ok"] is True and rotated["switched"] is True and rotated["selected"] == "jp-node-1"
