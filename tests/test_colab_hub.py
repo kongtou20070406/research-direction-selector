@@ -1732,3 +1732,97 @@ def test_local_gpu_preset_is_configurable_without_hardcoded_personal_gpu(monkeyp
     assert fn(fake_pl, "LOCAL") == "L4_PRESET"
     assert fn(fake_pl, "LOCAL", local_preset="custom_gpu") == "CUSTOM_PRESET"
 
+
+def test_windows_job_object_escape_and_daemon_wake(tmp_path, monkeypatch):
+    import sys as _sys
+    import time as _time
+    if str(SCRIPTS) not in _sys.path:
+        _sys.path.insert(0, str(SCRIPTS))
+    import colab_hub_board as board
+
+    # 1. wake_daemon wakes sleep_or_wake immediately instead of blocking for tick_sec
+    board.wake_daemon(tmp_path)
+    t0 = _time.monotonic()
+    assert board.sleep_or_wake(tmp_path, 30.0) is True
+    assert (_time.monotonic() - t0) < 1.0
+    assert not (tmp_path / "wake").exists()
+
+    # 2. When CREATE_BREAKAWAY_FROM_JOB fails (WinError 5 inside a strict JobObject),
+    #    _spawn_detached escapes via WMI Win32_Process.Create instead of trapping inside the JobObject.
+    wmi_calls = []
+    def fail_breakaway(*_a, **_kw):
+        raise OSError(5, "Access is denied")
+
+    monkeypatch.setattr(board, "_is_windows", lambda: True)
+    monkeypatch.setattr(board.subprocess, "Popen", fail_breakaway)
+    monkeypatch.setattr(board, "_trigger_scheduled_daemon", lambda *_a, **_kw: None)
+    monkeypatch.setattr(board, "_spawn_via_wmi_hidden", lambda argv: wmi_calls.append(argv) or 424242)
+
+    handle = board._spawn_detached(tmp_path, None, ("_run-job", "job_test1"), script_path=SCRIPTS / "colab_hub.py")
+    assert handle.pid == 424242
+    assert len(wmi_calls) == 1
+    assert "--log-file" in wmi_calls[0] and "_run-job" in wmi_calls[0] and "job_test1" in wmi_calls[0]
+
+    # 3. For daemon on default hub, Task Scheduler wake is attempted before WMI
+    sched_calls = []
+    monkeypatch.setattr(board, "_trigger_scheduled_daemon", lambda hd, **_kw: sched_calls.append(hd) or 515151)
+    dhandle = board._spawn_detached(tmp_path, None, ("daemon",), script_path=SCRIPTS / "colab_hub.py")
+    assert dhandle.pid == 515151 and len(sched_calls) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows JobObject survival proof")
+def test_wmi_hidden_spawn_survives_strict_kill_on_job_close_live(tmp_path):
+    import ctypes
+    import sys as _sys
+    import time as _time
+    if str(SCRIPTS) not in _sys.path:
+        _sys.path.insert(0, str(SCRIPTS))
+    import colab_hub_board as board
+
+    marker = tmp_path / "survived.json"
+    grandchild = (
+        "import ctypes, json, os, pathlib, time\n"
+        "time.sleep(0.8)\n"
+        "k32=ctypes.windll.kernel32; j=ctypes.c_int(0)\n"
+        "k32.IsProcessInJob(k32.GetCurrentProcess(), None, ctypes.byref(j))\n"
+        f"pathlib.Path({str(marker)!r}).write_text(json.dumps({{'pid': os.getpid(), 'in_job': j.value}}))\n"
+    )
+    helper = (
+        f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import colab_hub_board as b\n"
+        f"pid = b._spawn_via_wmi_hidden([b._hidden_python(), '-E', '-s', '-X', 'utf8', '-B', '-c', {grandchild!r}])\n"
+        "assert pid and pid > 0, f'wmi failed: {pid}'\n"
+    )
+
+    k32 = ctypes.windll.kernel32
+    class _IO(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ("a", "b", "c", "d", "e", "f")]
+    class _BASIC(ctypes.Structure):
+        _fields_ = [
+            ("u1", ctypes.c_int64), ("u2", ctypes.c_int64), ("LimitFlags", ctypes.c_uint32),
+            ("s1", ctypes.c_size_t), ("s2", ctypes.c_size_t), ("u3", ctypes.c_uint32),
+            ("s3", ctypes.c_size_t), ("u4", ctypes.c_uint32), ("u5", ctypes.c_uint32),
+        ]
+    class _EXT(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _BASIC), ("IoInfo", _IO),
+                    ("p1", ctypes.c_size_t), ("p2", ctypes.c_size_t), ("p3", ctypes.c_size_t), ("p4", ctypes.c_size_t)]
+
+    k32.CreateJobObjectW.restype = ctypes.c_void_p
+    job = k32.CreateJobObjectW(None, None)
+    info = _EXT()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE without BREAKAWAY_OK
+    assert k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+    proc = subprocess.Popen([sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", helper],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert k32.AssignProcessToJobObject(job, int(proc._handle))
+    out, _ = proc.communicate(timeout=20)
+    assert proc.returncode == 0, out
+    k32.CloseHandle(job)  # Terminates everything still in JobObject immediately
+
+    for _ in range(40):
+        if marker.is_file():
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            assert data["pid"] > 0 and data["in_job"] == 0
+            return
+        _time.sleep(0.1)
+    raise AssertionError("WMI-spawned process did not survive JobObject close")
+

@@ -49,9 +49,10 @@ from colab_hub_planning import (  # noqa: E402
 from colab_hub_board import (  # noqa: E402
     BOARD, RETIRING_LEASE, SCHEMA, _build_colab_runner_args, _colab_proxy_tag,
     _daemon_watch_mtimes as _daemon_watch_mtimes_impl, _db,
-    _install_daemon as _install_daemon_impl, _notify_completion, _parser, _spawn_log_name,
-    _total_vms, _unmanaged_vms, _write_atomic, _write_job_provenance, print_status,
-    render_board as _render_board_impl,
+    _install_daemon as _install_daemon_impl, _notify_completion, _parser, _redirect_log_file,
+    _spawn_detached, _spawn_log_name, _total_vms, _unmanaged_vms, _write_atomic,
+    _write_job_provenance, print_status, render_board as _render_board_impl,
+    sleep_or_wake, wake_daemon,
 )
 
 
@@ -582,23 +583,7 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
 
 
 def _spawn(hub_dir, vault, *args):
-    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()), "--hub-dir", str(hub_dir)]
-    if vault:
-        cmd.extend(["--vault", str(vault)])
-    log = hub_dir / "logs" / _spawn_log_name(args)
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("ab") as stream:
-        if os.name == "nt":
-            base_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-            breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-            try:
-                return subprocess.Popen([*cmd, *args], stdin=subprocess.DEVNULL, stdout=stream,
-                                        stderr=subprocess.STDOUT, creationflags=base_flags | breakaway, close_fds=True)
-            except OSError:
-                return subprocess.Popen([*cmd, *args], stdin=subprocess.DEVNULL, stdout=stream,
-                                        stderr=subprocess.STDOUT, creationflags=base_flags, close_fds=True)
-        return subprocess.Popen([*cmd, *args], stdin=subprocess.DEVNULL, stdout=stream,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+    return _spawn_detached(hub_dir, vault, args, script_path=Path(__file__).resolve(), daemon_alive_fn=_daemon_alive)
 
 
 def _stop_session(session):
@@ -1331,7 +1316,7 @@ def _daemon(hub_dir, vault, tick_sec, idle_exit):
                 if _daemon_watch_mtimes() != boot_mtimes:
                     reload_needed = True
                     break
-                time.sleep(tick_sec)
+                sleep_or_wake(hub_dir, tick_sec)
         finally:
             pid_file.unlink(missing_ok=True)
     if reload_needed:
@@ -1629,8 +1614,11 @@ def _submit(args, hub_dir, vault):
             print(f"Queued {job_id}; initial dispatch failed: {exc}", file=sys.stderr)
         with _db(hub_dir) as db:
             pending = db.execute("SELECT 1 FROM jobs WHERE status='queued' UNION ALL SELECT 1 FROM leases LIMIT 1").fetchone()
-        if pending and not args.no_daemon and not _daemon_alive(hub_dir / "daemon.pid"):
-            _spawn(hub_dir, vault, "daemon")
+        if pending and not args.no_daemon:
+            if not _daemon_alive(hub_dir / "daemon.pid"):
+                _spawn(hub_dir, vault, "daemon")
+            else:
+                wake_daemon(hub_dir)
     with _db(hub_dir) as db:
         job = dict(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
     if eval_job_id:
@@ -1686,6 +1674,7 @@ def main(argv=None):
     root = (getattr(args, "hub_dir", None) or os.environ.get("COLAB_HUB_DIR")
             or rds_profile.profile_str("colab_hub_dir", "") or Path.home() / ".colab-hub")
     hub_dir = Path(root).expanduser().resolve()
+    _redirect_log_file(hub_dir, args)
     vault = _resolve_vault(getattr(args, "vault", None))
     try:
         if args.command == "submit":

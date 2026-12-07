@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import closing, contextmanager
 from datetime import datetime
 import json
@@ -13,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -101,6 +103,168 @@ def _spawn_log_name(args) -> str:
     if args[0] == "_run-job" and len(args) >= 2:
         return f"{args[1]}.log"
     return f"{args[0]}.log"
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _hidden_python() -> str:
+    if _is_windows():
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        if pyw.is_file():
+            return str(pyw)
+    return sys.executable
+
+
+def _redirect_log_file(hub_dir: Path, args) -> None:
+    """Ensure pythonw.exe / WMI-launched hub workers always have valid UTF-8 line-buffered log streams."""
+    raw = str(getattr(args, "log_file", "") or "").strip()
+    if not raw and (sys.stdout is not None and sys.stderr is not None):
+        return
+    log_path = Path(raw) if raw else (hub_dir / "logs" / f"{getattr(args, 'command', 'hub')}.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    stream = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
+    sys.stdout = stream
+    sys.stderr = stream
+
+
+def wake_daemon(hub_dir: Path) -> None:
+    try:
+        (Path(hub_dir) / "wake").write_text(str(time.time()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def sleep_or_wake(hub_dir: Path, tick_sec: float) -> bool:
+    """Sleep up to tick_sec, waking within <=0.5s if a submit/warm touched hub_dir/wake."""
+    wake = Path(hub_dir) / "wake"
+    deadline = time.monotonic() + max(0.0, float(tick_sec))
+    while True:
+        if wake.is_file():
+            try:
+                wake.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        time.sleep(min(0.5, rem))
+
+
+def _spawn_via_wmi_hidden(argv: list[str]) -> int | None:
+    """Launch a completely hidden Windows process outside any parent JobObject via WMI Win32_Process.Create."""
+    cmd_line = subprocess.list2cmdline(argv)
+    ps_script = (
+        "$ProgressPreference = 'SilentlyContinue'\n"
+        "$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ShowWindow=[uint16]0} -ClientOnly\n"
+        "$cmd = '" + cmd_line.replace("'", "''") + "'\n"
+        "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+        "-Arguments @{CommandLine=$cmd; ProcessStartupInformation=$si}\n"
+        "Write-Output ($res | Select-Object ReturnValue, ProcessId | ConvertTo-Json -Compress)\n"
+    )
+    enc = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", enc],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, check=False, **_WIN_KW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    for line in reversed((res.stdout or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if int(data.get("ReturnValue", -1)) == 0 and int(data.get("ProcessId", 0)) > 0:
+            return int(data["ProcessId"])
+    return None
+
+
+def _trigger_scheduled_daemon(hub_dir: Path, *, task_name: str = "RDS_ColabHub_Daemon", daemon_alive_fn=None) -> int | None:
+    """Wake an existing independent Task Scheduler daemon on Windows (outside any caller JobObject)."""
+    if os.name != "nt" or "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    default_hub = Path(
+        os.environ.get("COLAB_HUB_DIR") or rds_profile.profile_str("colab_hub_dir", "") or (Path.home() / ".colab-hub")
+    ).expanduser().resolve()
+    if Path(hub_dir).expanduser().resolve() != default_hub:
+        return None
+    try:
+        res = subprocess.run(
+            ["schtasks", "/Run", "/TN", task_name],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="mbcs", errors="replace",
+            timeout=10, check=False, **_WIN_KW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    pid_file = Path(hub_dir) / "daemon.pid"
+    for _ in range(25):
+        if daemon_alive_fn is None or daemon_alive_fn(pid_file):
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                if pid > 0:
+                    return pid
+            except (OSError, ValueError):
+                pass
+        time.sleep(0.1)
+    return None
+
+
+def _spawn_detached(hub_dir, vault, args, *, script_path: Path, daemon_alive_fn=None):
+    """Spawn a detached, hidden hub daemon or worker that survives Windows JobObject teardown."""
+    hub_path = Path(hub_dir)
+    log = hub_path / "logs" / _spawn_log_name(args)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    is_win = _is_windows()
+    py = _hidden_python() if is_win else sys.executable
+    cmd = [py, "-E", "-s", "-X", "utf8", "-B", str(Path(script_path).resolve()),
+           "--hub-dir", str(hub_path), "--log-file", str(log)]
+    if vault:
+        cmd.extend(["--vault", str(vault)])
+    full_cmd = [*cmd, *args]
+    if is_win:
+        base_flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        try:
+            with log.open("ab") as stream:
+                return subprocess.Popen(
+                    full_cmd, stdin=subprocess.DEVNULL, stdout=stream,
+                    stderr=subprocess.STDOUT, creationflags=base_flags | breakaway, close_fds=True,
+                )
+        except OSError:
+            # Strict KILL_ON_JOB_CLOSE JobObject (no BREAKAWAY_OK): escape via Task Scheduler or WMI (ShowWindow=0).
+            if args and args[0] == "daemon":
+                sched_pid = _trigger_scheduled_daemon(hub_path, daemon_alive_fn=daemon_alive_fn)
+                if sched_pid is not None:
+                    return SimpleNamespace(pid=sched_pid)
+            wmi_pid = _spawn_via_wmi_hidden(full_cmd)
+            if wmi_pid is not None:
+                return SimpleNamespace(pid=wmi_pid)
+            print("[colab_hub] WARNING: JobObject breakaway and WMI escape unavailable; falling back to local spawn", file=sys.stderr)
+            with log.open("ab") as stream:
+                return subprocess.Popen(
+                    full_cmd, stdin=subprocess.DEVNULL, stdout=stream,
+                    stderr=subprocess.STDOUT, creationflags=base_flags, close_fds=True,
+                )
+    with log.open("ab") as stream:
+        return subprocess.Popen(
+            full_cmd, stdin=subprocess.DEVNULL, stdout=stream,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        )
 
 
 def _daemon_watch_mtimes(hub_script: Path | None = None) -> dict[str, int]:
@@ -399,11 +563,10 @@ def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, ren
 
 
 def _install_daemon(args, hub_dir, vault, *, script_path=None):
-    py = sys.executable.replace("python.exe", "pythonw.exe") if os.name == "nt" else sys.executable
-    if os.name == "nt" and not Path(py).is_file():
-        py = sys.executable
+    py = _hidden_python() if os.name == "nt" else sys.executable
+    log = Path(hub_dir) / "logs" / "daemon.log"
     inner = [py, "-E", "-s", "-X", "utf8", "-B", str(script_path or (HERE / 'colab_hub.py')),
-             "--hub-dir", str(hub_dir)]
+             "--hub-dir", str(hub_dir), "--log-file", str(log)]
     if vault:
         inner.extend(["--vault", str(vault)])
     inner.extend(["daemon", "--tick-sec", str(args.tick_sec), "--idle-exit", "0"])
@@ -421,6 +584,16 @@ def _install_daemon(args, hub_dir, vault, *, script_path=None):
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="mbcs", errors="replace", check=False, **_WIN_KW)
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout).strip() or f"schtasks exited {res.returncode}")
+    # Remove default 72h execution cap & battery stop and mark Hidden=true (best-effort).
+    ps_tune = (
+        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden; "
+        f"Set-ScheduledTask -TaskName '{args.task_name.replace(chr(39), chr(39)*2)}' -Settings $s | Out-Null"
+    )
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_tune],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False, **_WIN_KW,
+    )
     print(f"INSTALLED {args.task_name}: {tr}")
     return 0
 
@@ -433,6 +606,7 @@ def _parser():
     for p in (parser, *sub.values()):
         p.add_argument("--hub-dir", type=Path, default=argparse.SUPPRESS)
         p.add_argument("--vault", type=Path, default=argparse.SUPPRESS)
+        p.add_argument("--log-file", default=argparse.SUPPRESS)
     submit = sub["submit"]
     for flag in ("--script", "--out-dir"):
         submit.add_argument(flag, type=Path, required=True)
