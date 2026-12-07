@@ -451,7 +451,26 @@ def _env_check() -> tuple[str, list[str]]:
     ]
     if env.get("missing_extras"):
         details.append("optional Python extras not installed: " + ", ".join(env["missing_extras"]))
-    status = "FAIL" if not (py["ok"] and env["git"]) else ("WARN" if env.get("missing_extras") else "OK")
+    proxy_warn = False
+    try:
+        pspec = importlib.util.spec_from_file_location("doctor_proxy_probe", Path(__file__).resolve().parent / "proxy_probe.py")
+        if pspec and pspec.loader:
+            pmod = importlib.util.module_from_spec(pspec)
+            pspec.loader.exec_module(pmod)
+            prep = pmod.build_proxy_report(refresh=False, allow_network=True)
+            if prep.get("controller_online"):
+                rc = (prep.get("routes") or {}).get("colab") or {}
+                rg = (prep.get("routes") or {}).get("github") or {}
+                details.append(
+                    f"proxy: mode={prep.get('mode')} colab={rc.get('group')}->{rc.get('leaf')}({rc.get('delay_ms')}ms) "
+                    f"github={rg.get('group')}->{rg.get('leaf')}({rg.get('delay_ms')}ms)"
+                )
+            for pw in prep.get("warnings") or []:
+                details.append(f"proxy warn: {pw}")
+                proxy_warn = True
+    except Exception:
+        pass
+    status = "FAIL" if not (py["ok"] and env["git"]) else ("WARN" if (env.get("missing_extras") or proxy_warn) else "OK")
     return status, details
 
 

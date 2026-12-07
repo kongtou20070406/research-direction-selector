@@ -26,7 +26,8 @@ USAGE = """Usage: rds <command> [args...]
 
 AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
   status [dir] [--ai|--json]          Project/paper pulse, top defects, requires_human & runnable next step
-  quota [--tier T] [--refresh] [--ai] Live multi-subscription quota router & 429 cooldown status
+  quota [--tier T] [--refresh] [--ai] Live multi-subscription burn-rate observer & 429 cooldown status
+  proxy [--domain H] [--connections] [--ai]  Read-only Clash/Mihomo per-domain proxy-pool & route tracer
   pitch [target] [args...]            Gate 1: Page-1 cold-read pitch check (auto output dir)
   review [target] [flags]             Gate 2/3: blind review (`--blank`, `--compare [old]`, `--cross`, `--n 3`)
   polish-start [target]               Save pre-polish fact snapshot (zero git commit needed)
@@ -404,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         return _load_script("rds_status").main(rest)
     if cmd == "quota":
         return _load_script("quota_router").main(rest)
+    if cmd == "proxy":
+        return _load_script("proxy_probe").main(rest)
     if cmd == "pitch":
         return _cmd_pitch(rest)
     if cmd == "review":

@@ -47,7 +47,7 @@ from colab_hub_planning import (  # noqa: E402
     is_gpu_cooled_down, rank_accounts, record_gpu_failure,
 )
 from colab_hub_board import (  # noqa: E402
-    BOARD, RETIRING_LEASE, SCHEMA, _build_colab_runner_args,
+    BOARD, RETIRING_LEASE, SCHEMA, _build_colab_runner_args, _colab_proxy_tag,
     _daemon_watch_mtimes as _daemon_watch_mtimes_impl, _db,
     _install_daemon as _install_daemon_impl, _notify_completion, _parser, _spawn_log_name,
     _total_vms, _unmanaged_vms, _write_atomic, _write_job_provenance, print_status,
@@ -550,7 +550,7 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
                     account_last_alloc[account] = time.time()
                 if db is not None:
                     clear_gpu_cooldown(db, account, tier)
-                return account, tier, f"allocated {tier} on {account}"
+                return account, tier, f"allocated {tier} on {account}" + (f" [proxy: {p}]" if (p := _colab_proxy_tag()) else "")
             detail = _clean_cli_text(f"{result.stderr or ''}\n{result.stdout or ''}") or f"exit {result.returncode}"
             is_entitlement = bool(re.search(
                 r"backend rejected accelerator|entitlement|no quota|insufficient (?:quota|balance|credit)"
@@ -577,7 +577,7 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
                 skipped_cd.append(f"{account}/{tier}({tag})")
                 continue
             return None, None, f"allocation {tier} on {account}: {detail[:240]}"
-    cd_hint = f" [cooldown: {', '.join(skipped_cd[:4])}]" if skipped_cd else ""
+    cd_hint = f" [cooldown: {', '.join(skipped_cd[:4])}]" + (f" [proxy: {p}]" if (p := _colab_proxy_tag()) else "") if skipped_cd else ""
     return None, None, f"waiting for {','.join(colab_tiers)} across {len(candidates)} account(s){cd_hint}"
 
 
@@ -1255,7 +1255,7 @@ def _status(hub_dir, vault, *, refresh=False, render_dashboard=True):
     # Strictly read-only: never call _reconcile() or mutate runner_pid/last_note during status queries.
     with _db(hub_dir) as db:
         pool = fetch_pool_state(hub_dir, force_live_usage=True) if refresh else fetch_pool_state(hub_dir)
-        return _summary(db, pool, vault, render_dashboard=render_dashboard)
+        return _summary(db, pool, vault, render_dashboard=render_dashboard) | ({"colab_proxy": p} if (p := _colab_proxy_tag()) else {})
 
 
 def _attach(args, hub_dir, vault):

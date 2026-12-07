@@ -211,11 +211,26 @@ def _build_colab_runner_args(
     return args
 
 
+def _colab_proxy_tag() -> str:
+    """Return concise Mihomo Colab route tag (read-only, graceful no-op if unavailable)."""
+    try:
+        scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import proxy_probe  # noqa: E402
+
+        return proxy_probe.colab_route_tag()
+    except Exception:
+        return ""
+
+
 def print_status(state: dict, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(state, ensure_ascii=False))
         return
     print(f"Colab active={state['active']} running={state['running']} queued={state['queued']}")
+    if state.get("colab_proxy"):
+        print(f"Proxy {state['colab_proxy']}")
     for a in state["pool"].get("accounts") or []:
         print(f"{a['name']}  {a.get('balance')} CU")
     for vm in state.get("unmanaged_vms") or []:

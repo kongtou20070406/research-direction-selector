@@ -71,6 +71,7 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 # 0. AI-first tool belt (`rds` CLI — AI invokes silently with zero manual paths; researcher just chats)
 rds status --ai                     # Compact <1.5KB JSON pulse: gates, top defects, requires_human & runnable cmd
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS alerts, advisory default + 429 failover)
+rds proxy --ai [--connections]      # Read-only Clash/Mihomo per-domain proxy-pool & route tracer (avoids ipinfo.io misreads)
 rds pitch                           # Gate 1: Page-1 cold-read pitch check (1 LLM call)
 rds review [--compare] [--blank]    # Gate 2/3: blind review, A/B compare, or isolated blank bundle
 rds polish-start && rds polish-check --compare --json   # Single-call fact lock + optional blind A/B compare
