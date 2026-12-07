@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from functools import cache
@@ -225,6 +226,9 @@ def message(matches: list[dict], read_root: Path | None = None) -> str:
         )
     pure_manuscript = all(m.get("skill") in _MANUSCRIPT_SKILLS for m in matches)
     style_note = "" if pure_manuscript else rds_profile.profile_str("plain_style_note", PLAIN_STYLE_NOTE, allow_empty=True)
+    if any(m.get("skill") in ("paper-write", "paper-figure-craft", "latex-typeset", "research-gate") for m in matches):
+        rds_bin = "rds" if shutil.which("rds") else f'"{Path(sys.executable).as_posix()}" -B "{(Path(__file__).resolve().parent / "rds_cli.py").as_posix()}"'
+        lines.append(f"AI tool belt (run silently; never ask the researcher to type commands): `{rds_bin} status --ai | pitch | review | polish-start | polish-check | gate | typeset | fig | bib | formal`")
     if footer:
         lines.append(footer)
     if style_note:

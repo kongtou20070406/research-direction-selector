@@ -246,7 +246,7 @@ def make_run_dir(base_dir: Path, prefix: str) -> Path:
     return out
 
 
-def discover_workspace(start: Path | None = None) -> dict[str, Any]:
+def discover_workspace(start: Path | None = None, *, include_git: bool = True) -> dict[str, Any]:
     """Build a complete zero-token snapshot of the active research project & paper artifacts."""
     project_root = find_project_root(start)
     brief = _read_json_safe(project_root / ".agents" / "brief.json") or {}
@@ -295,7 +295,7 @@ def discover_workspace(start: Path | None = None) -> dict[str, Any]:
     polish_snap = (paper_dir / ".gate_cache" / "polish_snapshot.json") if paper_dir else (project_root / ".gate_cache" / "polish_snapshot.json")
     prose_snap = (paper_dir / ".gate_cache" / "prose_snapshot.json") if paper_dir else (project_root / ".gate_cache" / "prose_snapshot.json")
 
-    dirty = _git_dirty_files(project_root)
+    dirty = _git_dirty_files(project_root) if include_git else []
     return {
         "project_root": str(project_root),
         "project_name": str(brief.get("name") or project_root.name),

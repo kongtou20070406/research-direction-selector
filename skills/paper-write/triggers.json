@@ -25,7 +25,7 @@
     "SKILL.md",
     "references/writing-craft.md"
   ],
-  "then": "先读 references/writing-craft.md：动笔前锁唯一中心问题与三步因果链（Gate 1 跑 rds pitch 冷读对拍），按证据准确立论；整批完稿跑 rds gate --fix（封板加 --no-sorry），Gate 2 盲审跑 rds review 硬分流 [EVIDENCE]/[STORY/PROSE]，纯润色前跑 rds polish-start、后跑 rds gate --polish + rds review --compare，参考文献整理用 rds bib --fix-dblp。",
+  "then": "先读 references/writing-craft.md：由你后台静默调工具（勿让研究者手动敲指令），只呈报结论、证据与需拍板项。动笔前后台跑 pitch 冷读对拍，完稿跑 gate --fix（封板 --no-sorry），盲审跑 review 硬分流 [EVIDENCE]/[STORY/PROSE]，纯润色前后自动跑 polish-start 与 polish-check --compare，参考文献用 bib --fix-dblp。",
   "subroutes": [
     {
       "id": "objection",
@@ -53,7 +53,7 @@
         "\\b(?:polish|tighten|de-?scar|over-?defen\\w*|camera[- ]ready|final\\s+pass|read[- ]through)\\b"
       ],
       "ref": "references/writing-craft.md#calm-revision-discipline",
-      "then": "run `rds polish-start` before pure prose edits so `rds gate --polish` locks tables/math/cites/numbers (allowing valid rounding/ratio-to-%) and `rds review --compare` verifies clarity gains without overclaiming; consolidate protocol specs in Setup and limits in Limitations instead of stapling disclaimer brackets.",
+      "then": "run `polish-start` silently before pure prose edits, then `polish-check --compare --json` after editing so tables/math/cites/numbers stay locked (valid rounding/ratio-to-% allowed) and present only the plain-language comparison to the researcher; never ask them to type commands.",
       "state_trigger": "populated_manuscript",
       "cooldown_turns": 3
     }

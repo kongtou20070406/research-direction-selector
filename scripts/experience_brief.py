@@ -670,8 +670,16 @@ def _render_configured_brief(cfg: dict, root: Path, prompt: str, *, prefix_warni
         checklist = "\n".join([*head, checklist]).strip()
     proj_name = str(cfg.get("project") or root.name).strip()
     memory_dir = cfg.get("memory_dir")
+    status_txt = _status(cfg.get("status", {}), root)
+    try:
+        import rds_status as _rds_st
+
+        if paper_lines := _rds_st.brief_paper_lines(root, cfg):
+            status_txt = "\n".join(x for x in (status_txt, *paper_lines) if x)
+    except Exception:
+        pass
     return _fit(
-        checklist, _status(cfg.get("status", {}), root),
+        checklist, status_txt,
         _knowledge_rows(cfg.get("knowledge", []), root, prompt, project_name=proj_name),
         _decision_rows(cfg.get("decisions", {}), root, query),
         _feedback_rows(root / memory_dir, query) if memory_dir else [],

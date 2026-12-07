@@ -5,7 +5,7 @@ description: Draft, revise, frame, review, or finalize top-venue ML/AI papers (I
 
 # Manuscript Writing (`Write -> Check -> Review & Freeze`)
 
-The lead model drafts and revises all prose directly in `paper` mode, keeping claims calibrated to verified evidence (`Claim == Evidence`: neither overclaiming nor apologetically underselling).
+The lead model drafts and revises all prose directly in `paper` mode, keeping claims calibrated to verified evidence (`Claim == Evidence`: neither overclaiming nor apologetically underselling). **AI-first tool belt:** invoke `scripts/rds_cli.py` (`rds status --ai | pitch | review | polish-start | polish-check | gate | bib`) silently in the background and present only findings, evidence, and decision points in plain conversation — never ask the researcher to type commands.
 
 ## 1. Write
 

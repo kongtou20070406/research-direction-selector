@@ -5,7 +5,7 @@ description: Vet ML/AI research proposals, model architectures, loss functions, 
 
 # Pre-code research gate
 
-Clarify the hypothesis, bottleneck ceiling, and falsification threshold before spending GPU hours. Project-specific constraints live in `GOAL.md`, `NOTEBOOK.md`, or `.agents/brief.json`.
+Clarify the hypothesis, bottleneck ceiling, and falsification threshold before spending GPU hours. Project-specific constraints live in `GOAL.md`, `NOTEBOOK.md`, or `.agents/brief.json`. **AI-first tool belt:** invoke `scripts/rds_cli.py` (`status --ai`, `formal`, `kb`, `session`, `handoff`) silently in the background and present only plain-language findings, counterexamples, and decision options — never ask the researcher to type commands.
 
 ## Epistemological Split: `solve` vs. `paper`
 

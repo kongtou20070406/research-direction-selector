@@ -24,11 +24,12 @@ import rds_workspace  # noqa: E402
 
 USAGE = """Usage: rds <command> [args...]
 
-Daily Cockpit (auto-discovers project & paper paths from CWD):
-  status [dir] [--json]               One-screen project pulse + single recommended next step
+AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
+  status [dir] [--ai|--json]          Project/paper pulse, top defects, requires_human & runnable next step
   pitch [target] [args...]            Gate 1: Page-1 cold-read pitch check (auto output dir)
   review [target] [flags]             Gate 2/3: blind review (`--blank`, `--compare [old]`, `--cross`, `--n 3`)
   polish-start [target]               Save pre-polish fact snapshot (zero git commit needed)
+  polish-check [target] [--compare] [--json]  Single-call fact lock + optional blind A/B compare for AI
   polish-done [target]                Clear active polish snapshot after human sign-off
   gate [target] [flags]               Run paper_gate (`--fix`, `--compile`, `--no-sorry`, `--polish [ref]`)
   typeset [target] [flags]            LaTeX layout audit & prose lock (`--snapshot`, `--verify`, `--render`)
@@ -161,6 +162,97 @@ def _cmd_polish_done(rest: list[str]) -> int:
     else:
         print(f"No active polish snapshot under {pdir}")
     return 0
+
+
+def _cmd_polish_check(rest: list[str]) -> int:
+    """Single-call AI post-polish verifier: fact-lock diff + optional blind A/B compare."""
+    target, flags = _pop_target(rest)
+    pdir, ws = _resolve_paper_dir(target)
+    eff = target if (target and target.is_file()) else pdir
+    want_json = "--json" in flags
+    want_compare = "--compare" in flags
+    dry_run = "--dry-run" in flags
+    allow_cite = "--allow-cite-changes" in flags
+    allow_math = "--allow-math-changes" in flags
+    since_ref = None
+    compare_flags: list[str] = []
+    i = 0
+    while i < len(flags):
+        tok = flags[i]
+        if tok == "--since" and i + 1 < len(flags):
+            since_ref = flags[i + 1]
+            i += 2
+        elif tok in ("--n", "--venue", "--seed", "--model", "--effort", "--focus") and i + 1 < len(flags):
+            compare_flags.extend([tok, flags[i + 1]])
+            i += 2
+        elif tok in ("--json", "--compare", "--dry-run", "--allow-cite-changes", "--allow-math-changes"):
+            i += 1
+        else:
+            compare_flags.append(tok)
+            i += 1
+
+    pd = _load_skill("paper-write", "polish_diff")
+    try:
+        if since_ref:
+            diff_res = pd.compare_git_ref(eff, since_ref, allow_cite_changes=allow_cite, allow_math_changes=allow_math)
+        elif ws["polish_snapshot"]:
+            diff_res = pd.check_polish_snapshot(eff, Path(ws["polish_snapshot"]), allow_cite_changes=allow_cite, allow_math_changes=allow_math)
+        else:
+            diff_res = pd.compare_git_ref(eff, "HEAD", allow_cite_changes=allow_cite, allow_math_changes=allow_math)
+    except (OSError, RuntimeError, ValueError) as exc:
+        err_payload = {"ok": False, "fact_lock_ok": False, "error": str(exc), "requires_human": False}
+        print(json.dumps(err_payload, ensure_ascii=False, indent=2) if want_json else f"polish-check: {exc}", file=sys.stderr if not want_json else sys.stdout)
+        return 2
+
+    fact_ok = bool(diff_res.get("passed"))
+    out: dict = {
+        "ok": fact_ok,
+        "fact_lock_ok": fact_ok,
+        "errors": diff_res.get("errors") or [],
+        "warnings": diff_res.get("warnings") or [],
+        "compare": None,
+        "requires_human": False,
+        "ai_action": (
+            "Fix the unintended table/math/cite/number drift silently before showing the draft to the researcher."
+            if not fact_ok
+            else "Fact lock passed; summarize polish improvements concisely for the researcher."
+        ),
+        "human_prompt": None,
+    }
+    rc = 0 if fact_ok else 1
+
+    if fact_ok and want_compare:
+        cmp_out = rds_workspace.make_run_dir(pdir, "compare")
+        cmp_args = [str(eff), "--compare", "--out-dir", str(cmp_out), *compare_flags]
+        if dry_run:
+            cmp_args.append("--dry-run")
+        cmp_rc = _cmd_review(cmp_args)
+        rc = cmp_rc
+        out["ok"] = cmp_rc == 0
+        if not dry_run and (cmp_out / "compare_summary.json").is_file():
+            cs = json.loads((cmp_out / "compare_summary.json").read_text(encoding="utf-8-sig"))
+            out["compare"] = {
+                "votes": cs.get("votes"),
+                "recommended_action": cs.get("recommended_action"),
+                "summary_md": str(cmp_out / "compare_summary.md"),
+            }
+            out["requires_human"] = True
+            out["ai_action"] = "Present the side-by-side summary and blind A/B recommendation in plain language; let the researcher decide keep/revert."
+            out["human_prompt"] = f"Pairwise blind review recommends `{cs.get('recommended_action')}`; confirm whether to keep or revert the polish pass."
+        elif dry_run:
+            out["compare"] = {"dry_run": True, "out_dir": str(cmp_out)}
+
+    if want_json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        status = "PASS" if out["fact_lock_ok"] else "FAIL"
+        print(f"POLISH CHECK [{status}]  errors={len(out['errors'])} warnings={len(out['warnings'])} requires_human={out['requires_human']}")
+        for e in out["errors"]:
+            print(f"  ERROR: {e}")
+        for w in out["warnings"]:
+            print(f"  WARN : {w}")
+        print(f"  AI   : {out['ai_action']}")
+    return rc
 
 
 def _cmd_gate(rest: list[str]) -> int:
@@ -315,6 +407,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_review(rest)
     if cmd == "polish-start":
         return _cmd_polish_start(rest)
+    if cmd == "polish-check":
+        return _cmd_polish_check(rest)
     if cmd == "polish-done":
         return _cmd_polish_done(rest)
     if cmd == "gate":

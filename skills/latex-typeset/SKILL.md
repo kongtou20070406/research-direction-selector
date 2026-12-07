@@ -5,7 +5,7 @@ description: Audit and polish LaTeX manuscript layout, tables, multi-line equati
 
 # LaTeX Typesetting and Layout Checks
 
-The lead model fixes overflows, tables, floats, and page budgets directly in one batched pass without altering prose or numbers.
+The lead model fixes overflows, tables, floats, and page budgets directly in one batched pass without altering prose or numbers. **AI-first tool belt:** invoke `scripts/rds_cli.py typeset --snapshot / --verify` silently and report only resolved overflows and page counts — never ask the researcher to type commands.
 
 ## Batched Gate Workflow
 
