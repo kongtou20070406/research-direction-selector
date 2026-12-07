@@ -6,7 +6,7 @@
     "论文(?:正文|草稿|初稿|终稿|手稿|章节|投稿)",
     "latex.{0,6}草稿",
     "摘要", "引言", "改稿", "封板", "审稿", "审稿意见", "回复审稿", "\\brebuttal\\b",
-    "review_panel", "freeze_review", "paper_gate", "补丁感", "去补丁", "审计腔",
+    "review_panel", "freeze_review", "paper_gate", "polish_diff", "rds\\s+(?:pitch|review|gate|polish-start|bib)", "补丁感", "去补丁", "审计腔",
     "挂\\s*arxiv", "投\\s*arxiv", "--no-sorry",
     "相关工作", "讨论与局限", "局限性", "定理叙述", "camera[- ]ready",
     "\\babstract\\b", "\\bintroduction\\b", "\\bmanuscript\\b", "paper\\s+draft", "\\bthe\\s+paper\\b",
@@ -25,7 +25,7 @@
     "SKILL.md",
     "references/writing-craft.md"
   ],
-  "then": "先读 references/writing-craft.md：动笔前锁唯一中心问题与三步因果链，按证据准确立论（不夸大也不贬低），摘要/引言只放清晰量级锚点而把四位小数与置信区间留给实验节；整批完稿跑 paper_gate.py <目录> --milestone --fix（封板加 --no-sorry），审稿默认跑 1 次 6 分制盲审 review_panel.py（最多 2 轮）。",
+  "then": "先读 references/writing-craft.md：动笔前锁唯一中心问题与三步因果链（Gate 1 跑 rds pitch 冷读对拍），按证据准确立论；整批完稿跑 rds gate --fix（封板加 --no-sorry），Gate 2 盲审跑 rds review 硬分流 [EVIDENCE]/[STORY/PROSE]，纯润色前跑 rds polish-start、后跑 rds gate --polish + rds review --compare，参考文献整理用 rds bib --fix-dblp。",
   "subroutes": [
     {
       "id": "objection",
@@ -53,7 +53,7 @@
         "\\b(?:polish|tighten|de-?scar|over-?defen\\w*|camera[- ]ready|final\\s+pass|read[- ]through)\\b"
       ],
       "ref": "references/writing-craft.md#calm-revision-discipline",
-      "then": "edit claims in place or consolidate protocol specs in Setup, extremes in Appendix, and limits in Limitations instead of stapling disclaimer brackets; verify claims against data before freeze.",
+      "then": "run `rds polish-start` before pure prose edits so `rds gate --polish` locks tables/math/cites/numbers (allowing valid rounding/ratio-to-%) and `rds review --compare` verifies clarity gains without overclaiming; consolidate protocol specs in Setup and limits in Limitations instead of stapling disclaimer brackets.",
       "state_trigger": "populated_manuscript",
       "cooldown_turns": 3
     }

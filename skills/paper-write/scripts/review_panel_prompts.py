@@ -150,6 +150,12 @@ def build_triage(reviews: list[dict], cross_review: dict | None = None) -> dict:
                 evidence.append(b)
             else:
                 story_prose.append(b)
+    if not ok_reviews:
+        return {
+            "evidence_blockers": [],
+            "story_prose_blockers": [],
+            "recommended_gate": "review_error",
+        }
     has_major_ev = any(b.get("severity") in ("fatal", "major") for b in evidence)
     misaligned = any(r.get("claim_alignment") != "matched" for r in ok_reviews)
     if has_major_ev:

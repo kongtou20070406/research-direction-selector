@@ -70,23 +70,52 @@ def parse_bibtex(text: str) -> list[dict]:
             i += 1
         body = text[match.end() : i - 1]
         fields: dict[str, str] = {}
-        for field in re.finditer(r"(\w+)\s*=\s*", body):
-            start = field.end()
-            if start >= len(body):
+        pos, n_body = 0, len(body)
+        while pos < n_body:
+            while pos < n_body and body[pos] in " \t\r\n,":
+                pos += 1
+            m_key = re.match(r"([A-Za-z0-9_-]+)\s*=\s*", body[pos:])
+            if not m_key:
+                nxt = body.find(",", pos)
+                if nxt < 0:
+                    break
+                pos = nxt + 1
+                continue
+            fname = m_key.group(1).lower()
+            pos += m_key.end()
+            if pos >= n_body:
                 break
-            if body[start] == "{":
-                depth, j = 1, start + 1
-                while j < len(body) and depth:
-                    depth += {"{": 1, "}": -1}.get(body[j], 0)
+            if body[pos] == "{":
+                fdepth, j = 1, pos + 1
+                while j < n_body and fdepth:
+                    if body[j] == "\\" and j + 1 < n_body:
+                        j += 2
+                        continue
+                    fdepth += (body[j] == "{") - (body[j] == "}")
                     j += 1
-                value = body[start + 1 : j - 1]
-            elif body[start] == '"':
-                j = body.find('"', start + 1)
-                value = body[start + 1 : (j if j >= 0 else len(body))]
+                value = body[pos + 1 : j - 1] if fdepth == 0 else body[pos + 1 : j]
+                pos = j
+            elif body[pos] == '"':
+                fdepth, j = 0, pos + 1
+                while j < n_body:
+                    ch = body[j]
+                    if ch == "\\" and j + 1 < n_body:
+                        j += 2
+                        continue
+                    if ch == "{":
+                        fdepth += 1
+                    elif ch == "}" and fdepth > 0:
+                        fdepth -= 1
+                    elif ch == '"' and fdepth == 0:
+                        break
+                    j += 1
+                value = body[pos + 1 : j]
+                pos = j + 1 if j < n_body else j
             else:
-                m_val = re.match(r"[^,\n]*", body[start:])
+                m_val = re.match(r"[^,\r\n]*", body[pos:])
                 value = m_val.group(0) if m_val else ""
-            fields.setdefault(field.group(1).lower(), " ".join(value.split()))
+                pos += len(value)
+            fields.setdefault(fname, " ".join(value.split()))
         arxiv_id = (
             fields.get("eprint", "") if "arxiv" in fields.get("archiveprefix", "").lower() else ""
         ) or _arxiv_from(f"{fields.get('journal', '')} {fields.get('url', '')} {fields.get('eprint', '')}")
@@ -148,9 +177,12 @@ _DBLP_JOURNAL_RULES: tuple[tuple[str, str], ...] = (
 def _tex_escape_author(name: str) -> str:
     raw = name.strip()
     if "," in raw and raw.lower() != "others":
-        last, first = [p.strip() for p in raw.split(",", 1)]
-        if first and last:
-            raw = f"{first} {last}"
+        parts = [p.strip() for p in raw.split(",")]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            raw = f"{parts[1]} {parts[0]}"
+        elif len(parts) >= 3 and parts[0] and parts[-1]:
+            jr = " ".join(p for p in parts[1:-1] if p)
+            raw = f"{parts[-1]} {parts[0]} {jr}".strip()
     out: list[str] = []
     for ch in raw:
         if ch in _TEX_SPECIAL_CHARS:
@@ -195,7 +227,7 @@ def _protect_title_casing(title: str) -> str:
             out.append(tok)
             continue
         if depth > 0 or "{" in tok or "}" in tok or "\\" in tok:
-            depth += tok.count("{") - tok.count("}")
+            depth = max(0, depth + tok.count("{") - tok.count("}"))
             out.append(tok)
             continue
         m = re.match(r"^([^A-Za-z0-9]*)(.*?)([^A-Za-z0-9]*)$", tok)

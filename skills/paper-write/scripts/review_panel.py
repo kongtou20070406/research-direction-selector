@@ -26,6 +26,7 @@ ROOT_SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 if str(ROOT_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(ROOT_SCRIPTS))
 import rds_profile  # noqa: E402
+from latex_text import strip_tex_comments as _strip_tex_comments_raw  # noqa: E402
 from review_panel_prompts import (  # noqa: E402
     PERSONAS,
     build_compare_prompt,
@@ -44,7 +45,7 @@ BLOCKER_KINDS = ("factual_defect", "missing_evidence", "clarity")
 SEVERITIES = ("fatal", "major", "minor")
 MAX_BUNDLE_CHARS, DEFAULT_PERSONAS = 90000, ("calibrated",)
 
-_TEX_INPUT_RE = re.compile(r"(?<!\\)%[^\n]*|\\(?:input|include)\{([^}]+)\}")
+_TEX_INPUT_RE = re.compile(r"(?<!\\)(?:\\\\)*%[^\n]*|\\(?:input|include)\{([^}]+)\}")
 _TABLE_OR_THM_RE = re.compile(r"\\begin\{(?:table\*?|tabular\*?|threeparttable|proposition|theorem|lemma)\}[\s\S]{0,6000}?\\end\{(?:table\*?|tabular\*?|threeparttable|proposition|theorem|lemma)\}", re.I)
 _WORD_RE = re.compile(r"[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}", re.I)
 _STOP = frozenset({"the", "and", "for", "that", "with", "this", "from", "are", "was", "were", "have", "has", "not", "into", "over"})
@@ -55,11 +56,11 @@ _KIND_RANK = {"factual_defect": 0, "missing_evidence": 1, "clarity": 2}
 def strip_tex_comments(text: str) -> str:
     """Strip unescaped LaTeX `%` comments while preserving `\\%` and paragraph blank lines."""
     out: list[str] = []
-    for line in text.splitlines():
-        if not line.strip():
+    for raw_line, clean_line in zip(text.splitlines(), _strip_tex_comments_raw(text).splitlines()):
+        if not raw_line.strip():
             out.append("")
             continue
-        cleaned = re.sub(r"(?<!\\)(?:\\\\)*%.*", lambda m: m.group(0)[: m.group(0).find("%")], line).rstrip()
+        cleaned = clean_line.rstrip()
         if cleaned:
             out.append(cleaned)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"

@@ -184,10 +184,6 @@ def latest_pdfs_items(vault, library):
             for _, _, name in sorted(latest.values(), key=lambda entry: entry[2])]
 
 
-def latest_pdfs(vault, library):
-    return " · ".join(link(rel, label, table=True) for label, rel in latest_pdfs_items(vault, library)) or "—"
-
-
 def _project_role(config):
     role = str((config or {}).get("role") or "research").strip().lower()
     return role if role in {"research", "tool", "reference"} else "research"

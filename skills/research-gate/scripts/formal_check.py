@@ -14,6 +14,7 @@ Layers (implemented in `formal_lib/`):
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 from pathlib import Path
@@ -27,66 +28,40 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from formal_lib._common import (  # noqa: E402
-    _HYPOTHESIS_TMP,
-    _REPO_ROOT,
-    _WIN_NO_WINDOW,
-    _ast_numeric_value,
-    _callable_arity,
-    _extract_primary_tensor,
-    _instantiate_if_class,
-    _load_hypothesis,
-    _load_python_file,
-    _parse_kv_spec,
-    _to_rounded_list,
-    torch_guard,
-)
-from formal_lib.lean_checks import (  # noqa: E402
-    _find_lake_root,
-    check_code_ref_ast,
-    check_lean,
-    extract_python_ast_index,
-)
-from formal_lib.lean_scan import (  # noqa: E402
-    STANDARD_LEAN_AXIOMS,
-    _qualified_lean_theorems,
-    qualified_lean_theorems,
-    scan_lean_source,
-    strip_lean_comments_and_strings,
-)
-from formal_lib.module_runner import run_py_module_checks  # noqa: E402
-from formal_lib.proofline_checks import (  # noqa: E402
-    _BLUEPRINT_BOUNDARY_NOTE,
-    _VERIFY_PTX_BOUNDARY_NOTE,
-    _default_blueprint_out_dir,
-    _engine_has_operator_changes,
-    _find_sibling_engine_dir,
-    _has_verify_ptx_targets,
-    _resolve_proofline_gpu,
-    _resolve_proofline_input,
-    check_proofline_blueprint,
-    check_proofline_headroom,
-    check_triton_kernels,
-    check_verify_ptx,
-    discover_triton_kernels_ast,
-    resolve_default_hardware,
-)
-from formal_lib.torch_checks import (  # noqa: E402
-    check_causal_blindness,
-    check_empirical_contraction,
-    check_forward_backward_parity,
-    check_fp_near_zero_stability,
-    check_zero_residual_fixpoint,
-    lint_fp_hazards_ast,
-)
-from formal_lib.z3_checks import (  # noqa: E402
-    check_ball_invariance_given_contraction,
-    check_contraction_ball,
-    check_lipschitz_margin,
-    check_sympy_identity,
-    prove_unsat,
-    run_z3_file_checks,
-)
+# Lazy PEP 562 facade: import each formal_lib layer only when needed (cuts CLI startup ~5x).
+_LAZY_EXPORTS: dict[str, str] = {
+    **{k: "formal_lib._common" for k in (
+        "_HYPOTHESIS_TMP", "_REPO_ROOT", "_WIN_NO_WINDOW", "_ast_numeric_value", "_callable_arity",
+        "_extract_primary_tensor", "_instantiate_if_class", "_load_hypothesis", "_load_python_file",
+        "_parse_kv_spec", "_to_rounded_list", "torch_guard",
+    )},
+    **{k: "formal_lib.lean_checks" for k in ("_find_lake_root", "check_code_ref_ast", "check_lean", "extract_python_ast_index")},
+    **{k: "formal_lib.lean_scan" for k in ("STANDARD_LEAN_AXIOMS", "_qualified_lean_theorems", "qualified_lean_theorems", "scan_lean_source", "strip_lean_comments_and_strings")},
+    "run_py_module_checks": "formal_lib.module_runner",
+    **{k: "formal_lib.proofline_checks" for k in (
+        "_BLUEPRINT_BOUNDARY_NOTE", "_VERIFY_PTX_BOUNDARY_NOTE", "_default_blueprint_out_dir",
+        "_engine_has_operator_changes", "_find_sibling_engine_dir", "_has_verify_ptx_targets",
+        "_resolve_proofline_gpu", "_resolve_proofline_input", "check_proofline_blueprint",
+        "check_proofline_headroom", "check_triton_kernels", "check_verify_ptx",
+        "discover_triton_kernels_ast", "resolve_default_hardware",
+    )},
+    **{k: "formal_lib.torch_checks" for k in (
+        "check_causal_blindness", "check_empirical_contraction", "check_forward_backward_parity",
+        "check_fp_near_zero_stability", "check_zero_residual_fixpoint", "lint_fp_hazards_ast",
+    )},
+    **{k: "formal_lib.z3_checks" for k in (
+        "check_ball_invariance_given_contraction", "check_contraction_ball", "check_lipschitz_margin",
+        "check_sympy_identity", "prove_unsat", "run_z3_file_checks",
+    )},
+}
+
+
+def __getattr__(name: str) -> Any:
+    if mod_name := _LAZY_EXPORTS.get(name):
+        val = getattr(importlib.import_module(mod_name), name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -184,7 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     triton_grid_t = tuple(max(1, int(x.strip())) for x in args.triton_grid.split(",") if x.strip()) or (128,)
     triton_blocks_d: dict[str, int] | None = (
-        {k: int(v) for k, v in _parse_kv_spec(args.triton_block).items()} if args.triton_block.strip() else None
+        {k: int(v) for k, v in __getattr__("_parse_kv_spec")(args.triton_block).items()} if args.triton_block.strip() else None
     )
     verify_spec_tol: dict[str, Any] | None = None
     if args.rtol is not None or args.atol is not None or args.tol_mode is not None:
@@ -198,7 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     code_syms = [s.strip() for group in args.code_symbol for s in group.split(",") if s.strip()]
     code_consts: dict[str, float] = {}
     for group in args.code_constant:
-        for k, v in _parse_kv_spec(group).items():
+        for k, v in __getattr__("_parse_kv_spec")(group).items():
             code_consts[k] = float(v)
 
     checks: list[dict[str, Any]] = []
@@ -207,13 +182,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     sorries: list[str] = []
 
     for lint_target in args.fp_lint:
-        w = lint_fp_hazards_ast(lint_target)
+        w = __getattr__("lint_fp_hazards_ast")(lint_target)
         warnings.extend(w)
         checks.append({"ok": True, "layer": 1, "check": "fp_hazard_lint", "name": str(lint_target), "warnings": len(w)})
 
     for mod_file in args.py_module:
         try:
-            mod_res, mod_warns = run_py_module_checks(
+            mod_res, mod_warns = __getattr__("run_py_module_checks")(
                 mod_file,
                 causal_target=args.causal_target,
                 zero_residual_target=args.zero_residual_target,
@@ -250,7 +225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         checks.extend(mod_res)
 
     for tl_target in args.triton_lint:
-        tl_res = check_triton_kernels(
+        tl_res = __getattr__("check_triton_kernels")(
             tl_target,
             device=args.device,
             dtype=args.dtype,
@@ -264,7 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for vp_target in args.verify_ptx:
         vp_label = Path(vp_target).name if Path(vp_target).exists() else str(vp_target).split("/")[-1].split("\\")[-1]
-        vp_res = check_verify_ptx(
+        vp_res = __getattr__("check_verify_ptx")(
             vp_target,
             device=args.device,
             arch=args.ptx_arch,
@@ -282,7 +257,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for z3_file in args.z3_check:
         try:
-            z3_res = run_z3_file_checks(z3_file)
+            z3_res = __getattr__("run_z3_file_checks")(z3_file)
             for item in z3_res:
                 warnings.extend(item.get("warnings") or ())
         except Exception as exc:
@@ -290,8 +265,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         checks.extend(z3_res)
 
     for raw_c in args.z3_contraction:
-        kv = _parse_kv_spec(raw_c)
-        c_res = check_contraction_ball(
+        kv = __getattr__("_parse_kv_spec")(raw_c)
+        c_res = __getattr__("check_contraction_ball")(
             gamma=kv.get("gamma"),
             eps=kv.get("eps"),
             radius=kv.get("radius"),
@@ -304,9 +279,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         warnings.extend(c_res.get("warnings") or ())
 
     for raw_l in args.z3_lipschitz:
-        kv = _parse_kv_spec(raw_l)
+        kv = __getattr__("_parse_kv_spec")(raw_l)
         checks.append(
-            check_lipschitz_margin(
+            __getattr__("check_lipschitz_margin")(
                 step_lipschitz=kv["step_lipschitz"],
                 damping=kv.get("damping", "1.0"),
                 max_lipschitz=kv.get("max_lipschitz", "1.0"),
@@ -316,7 +291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     for lean_target in args.lean:
-        lean_res = check_lean(
+        lean_res = __getattr__("check_lean")(
             lean_target,
             mode=args.mode,
             code_ref=args.code_ref,
@@ -330,9 +305,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         sorries.extend(lean_res.get("sorries", []))
 
     if args.code_ref and not args.lean and (code_syms or code_consts):
-        checks.append(check_code_ref_ast(args.code_ref, code_symbols=code_syms, code_constants=code_consts))
+        checks.append(__getattr__("check_code_ref_ast")(args.code_ref, code_symbols=code_syms, code_constants=code_consts))
     if args.code_ref:
-        warnings.extend(lint_fp_hazards_ast(args.code_ref))
+        warnings.extend(__getattr__("lint_fp_hazards_ast")(args.code_ref))
 
     for item in checks:
         if not item.get("ok", False):

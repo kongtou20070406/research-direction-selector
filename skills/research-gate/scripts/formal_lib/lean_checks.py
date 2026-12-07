@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
@@ -234,6 +235,7 @@ def check_lean(
     discovered_consts = dict(code_constants or {})
     total_decls = 0
     file_theorems: dict[Path, tuple[str, list[str]]] = {}
+    static_failed: set[Path] = set()
 
     for lf in lean_files:
         raw = lf.read_text(encoding="utf-8-sig")
@@ -246,6 +248,7 @@ def check_lean(
 
         if scan["unclosed_depth"]:
             errors.append(f"{lf.name}: unclosed block comment '/-'")
+            static_failed.add(lf)
             continue
         decls = scan["declarations"]
         total_decls += len(decls)
@@ -253,12 +256,15 @@ def check_lean(
         if not decls:
             msg = f"{lf.name}: contains zero theorem/lemma/def/example declarations"
             (errors if mode == "paper" else warnings).append(msg)
+            if mode == "paper":
+                static_failed.add(lf)
 
         for hit in scan["bypasses"]:
             entry = f"{lf.name}:{hit['line']}: proof contains bypass '{hit['token']}'"
             sorries.append(entry)
             if mode == "paper":
                 errors.append(entry)
+                static_failed.add(lf)
             else:
                 warnings.append(f"[solve-deferred] {entry}")
 
@@ -267,6 +273,7 @@ def check_lean(
             sorries.append(entry)
             if mode == "paper":
                 errors.append(entry)
+                static_failed.add(lf)
             else:
                 warnings.append(f"[solve-deferred] {entry}")
 
@@ -275,6 +282,7 @@ def check_lean(
             tmsg = f"{lf.name}:{hit['line']}: theorem '{hit['name']}' proves trivial placeholder ': True'"
             if strict_true:
                 errors.append(tmsg)
+                static_failed.add(lf)
             else:
                 warnings.append(f"[solve-placeholder] {tmsg}")
 
@@ -282,11 +290,12 @@ def check_lean(
     lake_bin = shutil.which("lake")
     verification_status = "machine_checked"
     exp_types = dict(expected_types or {})
-    if run_compiler and lean_bin:
+    compile_targets = [lf for lf in lean_files if lf in file_theorems and lf not in static_failed]
+    if run_compiler and lean_bin and compile_targets:
         win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-        for lf in lean_files:
-            if lf not in file_theorems:
-                continue
+
+        def _compile_one(lf: Path) -> list[str]:
+            lf_errs: list[str] = []
             raw_src, q_thms = file_theorems[lf]
             lake_root = _find_lake_root(lf) if lake_bin else None
             flags = ["-DwarningAsError=true"] if mode == "paper" else []
@@ -321,18 +330,17 @@ def check_lean(
                     **win_kw,
                 )
             except subprocess.TimeoutExpired:
-                errors.append(f"{lf.name}: Lean compiler timed out after {timeout}s")
-                continue
+                return [f"{lf.name}: Lean compiler timed out after {timeout}s"]
             combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
             if proc.returncode != 0:
                 first_lines = " | ".join(ln.strip() for ln in combined_out.splitlines()[:4] if ln.strip())
-                errors.append(f"{lf.name}: Lean check failed (rc={proc.returncode}): {first_lines}")
+                lf_errs.append(f"{lf.name}: Lean check failed (rc={proc.returncode}): {first_lines}")
             if use_stdin:
                 for thm_name, ax_csv in _LEAN_AXIOMS_LINE_RE.findall(combined_out):
                     used = [a.strip() for a in ax_csv.split(",") if a.strip()]
                     non_std = [a for a in used if a not in STANDARD_LEAN_AXIOMS]
                     if non_std:
-                        errors.append(
+                        lf_errs.append(
                             f"{lf.name}: theorem '{thm_name}' depends on non-standard axiom(s): {', '.join(non_std)}"
                         )
                 norm_out = " ".join(combined_out.split())
@@ -340,10 +348,21 @@ def check_lean(
                     if t_key in q_thms or any(qt.endswith(f".{t_key}") for qt in q_thms):
                         norm_exp = " ".join(exp_sig.split())
                         if norm_exp not in norm_out:
-                            errors.append(
+                            lf_errs.append(
                                 f"{lf.name}: `#check @{t_key}` type mismatch: expected {norm_exp!r} in {norm_out!r}"
                             )
-        infos.append(f"lean_compiler: verified {len(lean_files)} file(s) via {Path(lean_bin).name}")
+            return lf_errs
+
+        if len(compile_targets) == 1:
+            errors.extend(_compile_one(compile_targets[0]))
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(compile_targets))) as pool:
+                for lf_errs in pool.map(_compile_one, compile_targets):
+                    errors.extend(lf_errs)
+        infos.append(f"lean_compiler: verified {len(compile_targets)} file(s) via {Path(lean_bin).name}")
+    elif run_compiler and lean_bin and static_failed:
+        verification_status = "rejected_static_precheck"
+        infos.append(f"lean_compiler: skipped {len(static_failed)} file(s) already disqualified by static precheck")
     else:
         verification_status = "unverified_no_lean_binary" if not lean_bin else "structural_only"
         if mode == "paper" and not lean_bin:

@@ -49,9 +49,9 @@ cd research-direction-selector
 # 1. Guided interactive setup (auto-detects codex/claude/OpenAI backend, prompts for extras & companions, links skills)
 python scripts/bootstrap.py setup
 
-# 2. Or non-interactive one-liner with Python extras + companion tools + optional `rds` CLI entrypoint
+# 2. Or non-interactive one-liner with Python extras + companion tools + zero-config `rds` cockpit CLI
 python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
-pip install -e ".[all]"   # optional: exposes `rds setup`, `rds init`, `rds doctor`, `rds check`
+pip install -e ".[all]"   # exposes `rds status`, `rds pitch`, `rds review`, `rds polish-start`, `rds gate`, `rds typeset`, `rds fig`, `rds bib`, `rds formal`
 
 # 3. Initialize a project (probe / paper / program; --vault is optional)
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe

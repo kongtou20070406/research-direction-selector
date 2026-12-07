@@ -87,8 +87,12 @@ def _shared_evidence(evidence: list[str], project_root: Path) -> list[str]:
         if not LOCAL_EVIDENCE.match(label):
             labels.append(value)
             continue
+        if label.startswith(("\\\\", "//")):
+            continue
         path = Path(label)
         if path.is_absolute():
+            if path.drive and project_root.drive and path.drive.lower() != project_root.drive.lower():
+                continue
             try:
                 labels.append(path.resolve().relative_to(project_root).as_posix())
             except (OSError, RuntimeError, ValueError):

@@ -119,10 +119,6 @@ def _shell_path(path):
     return _to_wsl_path(path) if os.name == "nt" and not os.environ.get("COLAB_HUB_BASH") else path.as_posix()
 
 
-def _candidate_proofline_roots(repo_root: Path | None = None) -> tuple[list[Path], bool]:
-    return ops_common.candidate_proofline_roots(repo_root)
-
-
 def _load_proofline(repo_root: Path | None = None):
     return ops_common.load_proofline(
         repo_root=repo_root,
