@@ -10,6 +10,7 @@ dead (`0ms`), `REJECT`, or manually pinned (`Selector`) pools without mutating C
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -47,6 +48,8 @@ CRITICAL_KEYS = frozenset({"colab", "gemini", "openai", "claude", "cursor", "git
 _CTRL_RE = re.compile(r"^\s*external-controller\s*:\s*['\"]?([^'\"#\r\n]+)", re.M)
 _SEC_RE = re.compile(r"^\s*secret\s*:\s*['\"]?([^'\"#\r\n]*)", re.M)
 _PORT_RE = re.compile(r"^\s*mixed-port\s*:\s*(\d+)", re.M)
+_DEFAULT_EXCLUDE_RE = re.compile(r"(?i)^(?:DIRECT|REJECT|COMPATIBLE|PASS)$|到期|剩余|流量|官网|重置|套餐|expire|traffic|notice")
+_BUILTIN_PROTECTED_GROUPS = frozenset({"GLOBAL", "DIRECT", "REJECT"})
 
 
 def _cache_path() -> Path:
@@ -127,6 +130,46 @@ def _api_get(ctrl: str, sec: str, path: str, *, timeout: float = 2.0) -> Any | N
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except (OSError, ValueError, urllib.error.URLError):
         return None
+
+
+def _api_put(ctrl: str, sec: str, path: str, payload: dict[str, Any], *, timeout: float = 3.0) -> tuple[bool, int, str]:
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if sec:
+        headers["Authorization"] = f"Bearer {sec}"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(f"{ctrl}{path}", data=body, headers=headers, method="PUT")
+    try:
+        with _local_opener().open(req, timeout=timeout) as resp:
+            return True, int(getattr(resp, "status", 204) or 204), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return False, int(exc.code), err_body[:240]
+    except (OSError, urllib.error.URLError) as exc:
+        return False, 0, str(exc)[:240]
+
+
+def _invalidate_cache() -> None:
+    try:
+        _cache_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def switch_allowed_for_group(group: str, profile: dict[str, Any] | None = None) -> tuple[bool, str]:
+    """Check opt-in profile policy before mutating a runtime Selector group (never edits YAML)."""
+    prof = profile if profile is not None else rds_profile.load_profile()
+    env_flag = os.environ.get("RDS_ALLOW_PROXY_SWITCH", "").strip().lower()
+    enabled = bool(prof.get("allow_proxy_switch")) or env_flag in {"1", "true", "yes"}
+    if not enabled:
+        return False, "proxy switching disabled (set allow_proxy_switch=true in profile.json to authorize agents)"
+    raw_groups = prof.get("proxy_switch_groups")
+    if isinstance(raw_groups, list) and raw_groups:
+        allowed = {str(g).strip() for g in raw_groups if str(g).strip()}
+        if group not in allowed:
+            return False, f"group '{group}' is not in profile.json proxy_switch_groups ({sorted(allowed)})"
+    elif group in _BUILTIN_PROTECTED_GROUPS:
+        return False, f"protected group '{group}' requires explicit inclusion in proxy_switch_groups"
+    return True, "allowed"
 
 
 def fetch_controller_snapshot(
@@ -409,12 +452,21 @@ def build_proxy_report(
                 "never use curl ipinfo.io to check Colab/AI exit nodes."
             )
 
+    prof = profile if profile is not None else rds_profile.load_profile()
+    switch_on = bool(prof.get("allow_proxy_switch")) or os.environ.get("RDS_ALLOW_PROXY_SWITCH", "").strip().lower() in {"1", "true", "yes"}
+    policy_str = (
+        "Runtime Selector switching enabled via Mihomo API for authorized groups (never edits YAML); inspect per-domain pools instead of curling ipinfo.io."
+        if switch_on
+        else "Read-only observer: never auto-mutate Clash rules/nodes; inspect true per-domain Mihomo pools instead of curling ipinfo.io."
+    )
     notes: list[str] = []
     if "colab" in routes and routes["colab"]["group_type"].lower() == "selector":
         rc = routes["colab"]
+        ok_sw, _ = switch_allowed_for_group(rc["group"], prof)
+        heal_tip = " Run `rds proxy heal --domain colab.research.google.com --match 美国,US --ai` (add `--force` to rotate off 503/412)." if ok_sw else ""
         notes.append(
             f"Colab pool '{rc['group']}' is a manual Selector pinned to '{rc['leaf']}' "
-            f"(pool={rc['pool_size']}); it will not auto-failover on 412/429/timeout."
+            f"(pool={rc['pool_size']}); it will not auto-failover on 412/429/timeout.{heal_tip}"
         )
 
     out: dict[str, Any] = {
@@ -429,7 +481,8 @@ def build_proxy_report(
         "ipinfo_warning": ipinfo_warning,
         "notes": notes,
         "warnings": warnings,
-        "policy": "Read-only observer: never auto-mutate Clash rules/nodes; inspect true per-domain Mihomo pools instead of curling ipinfo.io.",
+        "allow_proxy_switch": switch_on,
+        "policy": policy_str,
     }
     if include_connections:
         toks = ("google", "colab", "github", "openai", "anthropic", "claude", "cursor", "grok", "huggingface")
@@ -455,22 +508,331 @@ def colab_route_tag(*, profile: dict[str, Any] | None = None, snapshot: dict[str
     return f"{tr['group']} -> {tr['leaf']} ({delay}, {tr['group_type']})"
 
 
+def _resolve_target_group(
+    snap: dict[str, Any],
+    *,
+    group: str | None = None,
+    domain: str | None = None,
+) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    proxies = snap.get("proxies") or {}
+    if group:
+        info = proxies.get(group)
+        if not isinstance(info, dict) or not info.get("all"):
+            return None, None, f"proxy group not found: {group!r}"
+        return group, info, None
+    host = (domain or "colab.research.google.com").strip()
+    mode = str((snap.get("configs") or {}).get("mode") or "rule").lower()
+    tr = trace_domain(host, snap.get("rules") or [], proxies, mode=mode)
+    gname = tr["group"]
+    info = proxies.get(gname)
+    if not isinstance(info, dict) or not info.get("all"):
+        return None, None, f"domain {host!r} resolves to non-group target {gname!r}"
+    return gname, info, None
+
+
+def list_group_nodes(
+    *,
+    group: str | None = None,
+    domain: str | None = None,
+    match: str | None = None,
+    exclude: str | None = None,
+    test_delay: bool = False,
+    max_probes: int = 16,
+    profile: dict[str, Any] | None = None,
+    snapshot: dict[str, Any] | None = None,
+    probe_fn=None,
+) -> dict[str, Any]:
+    """List candidate nodes inside a Mihomo policy group with cached or live delay readings."""
+    snap = snapshot if snapshot is not None else fetch_controller_snapshot(refresh=True, allow_network=True, profile=profile)
+    if snap is None:
+        return {"ok": False, "error": "Clash/Mihomo controller is unreachable"}
+    gname, ginfo, err = _resolve_target_group(snap, group=group, domain=domain)
+    if err or gname is None or ginfo is None:
+        return {"ok": False, "error": err or "target group not found"}
+    proxies = snap.get("proxies") or {}
+    raw_all = [str(n) for n in (ginfo.get("all") or []) if str(n).strip()]
+    if match and "," in match and "|" not in match:
+        toks = [p.strip() for p in match.split(",") if p.strip()]
+        match_pat = "|".join(
+            (rf"(?<![A-Za-z]){re.escape(t)}(?![A-Za-z])" if re.fullmatch(r"[A-Za-z0-9_-]+", t) else re.escape(t))
+            for t in toks
+        )
+    else:
+        match_pat = match
+    match_re = re.compile(match_pat, re.I) if match_pat else None
+    prof = profile if profile is not None else rds_profile.load_profile()
+    excl_pat = exclude or str(prof.get("proxy_switch_exclude_regex") or "").strip()
+    excl_re = re.compile(excl_pat, re.I) if excl_pat else _DEFAULT_EXCLUDE_RE
+
+    cands = [n for n in raw_all if (match_re is None or match_re.search(n)) and not excl_re.search(n)]
+    prober = probe_fn or (lambda n: probe_node_delay(n, profile=prof, timeout_ms=2500))
+    live_delays: dict[str, int | None] = {}
+    if test_delay and cands:
+        probe_list = cands[:max(1, int(max_probes))]
+        with ThreadPoolExecutor(max_workers=min(8, len(probe_list))) as ex:
+            for name, ms in zip(probe_list, ex.map(prober, probe_list)):
+                live_delays[name] = ms
+
+    nodes: list[dict[str, Any]] = []
+    for name in cands:
+        ninfo = proxies.get(name) if isinstance(proxies.get(name), dict) else {}
+        ntype = str(ninfo.get("type") or "")
+        delay = live_delays[name] if name in live_delays else _last_delay_ms(ninfo)
+        alive = (delay > 0) if delay is not None else bool(ninfo.get("alive", False))
+        nodes.append({
+            "name": name,
+            "type": ntype,
+            "is_group": bool(ninfo.get("all")),
+            "active": name == ginfo.get("now"),
+            "delay_ms": delay,
+            "alive": alive,
+        })
+    nodes.sort(key=lambda r: (0 if r["alive"] else 1, r["delay_ms"] if (r["delay_ms"] or 0) > 0 else 999999, r["name"]))
+    return {
+        "ok": True,
+        "group": gname,
+        "group_type": str(ginfo.get("type") or ""),
+        "now": str(ginfo.get("now") or ""),
+        "total_members": len(raw_all),
+        "matched_count": len(nodes),
+        "nodes": nodes,
+    }
+
+
+def switch_group_node(
+    node: str,
+    *,
+    group: str | None = None,
+    domain: str | None = None,
+    test_delay: bool = True,
+    force: bool = False,
+    profile: dict[str, Any] | None = None,
+    snapshot: dict[str, Any] | None = None,
+    probe_fn=None,
+    put_fn=None,
+) -> dict[str, Any]:
+    """Switch a Mihomo runtime Selector group to `node` via PUT /proxies/{group} (never edits YAML)."""
+    prof = profile if profile is not None else rds_profile.load_profile()
+    snap = snapshot if snapshot is not None else fetch_controller_snapshot(refresh=True, allow_network=True, profile=prof)
+    if snap is None:
+        return {"ok": False, "error": "Clash/Mihomo controller is unreachable"}
+    gname, ginfo, err = _resolve_target_group(snap, group=group, domain=domain)
+    if err or gname is None or ginfo is None:
+        return {"ok": False, "error": err or "target group not found"}
+    ok_sw, reason = switch_allowed_for_group(gname, prof)
+    if not ok_sw:
+        return {"ok": False, "group": gname, "error": reason}
+    gtype = str(ginfo.get("type") or "")
+    if gtype.lower() != "selector":
+        return {"ok": False, "group": gname, "group_type": gtype, "error": f"group '{gname}' is {gtype}, not Selector"}
+    members = [str(n) for n in (ginfo.get("all") or [])]
+    if node not in members:
+        near = [m for m in members if node.lower() in m.lower()][:5]
+        return {"ok": False, "group": gname, "error": f"node {node!r} not in group '{gname}'", "suggestions": near}
+
+    prober = probe_fn or (lambda n: probe_node_delay(n, profile=prof, timeout_ms=2500))
+    delay_ms: int | None = None
+    if test_delay and node not in ("DIRECT", "REJECT"):
+        delay_ms = prober(node)
+        if not force and (delay_ms is None or delay_ms <= 0):
+            return {
+                "ok": False,
+                "group": gname,
+                "node": node,
+                "delay_ms": delay_ms,
+                "error": f"target node {node!r} failed delay probe ({delay_ms}ms); pass --force to override",
+            }
+
+    prev = str(ginfo.get("now") or "")
+    enc = urllib.parse.quote(gname, safe="")
+    if put_fn is not None:
+        ok_put, status, msg = put_fn(f"/proxies/{enc}", {"name": node})
+    else:
+        ctrl, sec, _ = discover_controller(prof)
+        if not ctrl:
+            return {"ok": False, "group": gname, "error": "Clash/Mihomo controller URL not found"}
+        ok_put, status, msg = _api_put(ctrl, sec, f"/proxies/{enc}", {"name": node})
+    if not ok_put:
+        return {"ok": False, "group": gname, "previous": prev, "node": node, "http_status": status, "error": msg}
+    _invalidate_cache()
+    return {
+        "ok": True,
+        "switched": prev != node,
+        "group": gname,
+        "previous": prev,
+        "selected": node,
+        "delay_ms": delay_ms,
+        "alive": (delay_ms > 0) if delay_ms is not None else None,
+    }
+
+
+def heal_group_node(
+    *,
+    group: str | None = None,
+    domain: str | None = None,
+    match: str | None = None,
+    exclude: str | None = None,
+    max_probes: int = 12,
+    force: bool = False,
+    profile: dict[str, Any] | None = None,
+    snapshot: dict[str, Any] | None = None,
+    probe_fn=None,
+    put_fn=None,
+) -> dict[str, Any]:
+    """Probe the active Selector leaf; if dead (or --force), probe candidates and switch to the fastest alive node."""
+    prof = profile if profile is not None else rds_profile.load_profile()
+    snap = snapshot if snapshot is not None else fetch_controller_snapshot(refresh=True, allow_network=True, profile=prof)
+    if snap is None:
+        return {"ok": False, "error": "Clash/Mihomo controller is unreachable"}
+    gname, ginfo, err = _resolve_target_group(snap, group=group, domain=domain)
+    if err or gname is None or ginfo is None:
+        return {"ok": False, "error": err or "target group not found"}
+    ok_sw, reason = switch_allowed_for_group(gname, prof)
+    if not ok_sw:
+        return {"ok": False, "group": gname, "error": reason}
+    gtype = str(ginfo.get("type") or "")
+    if gtype.lower() != "selector":
+        return {"ok": False, "group": gname, "group_type": gtype, "error": f"group '{gname}' is {gtype}, not Selector"}
+
+    cur = str(ginfo.get("now") or "")
+    prober = probe_fn or (lambda n: probe_node_delay(n, profile=prof, timeout_ms=2500))
+    cur_delay = prober(cur) if (cur and cur not in ("DIRECT", "REJECT")) else 0
+    if not force and cur_delay is not None and cur_delay > 0:
+        return {
+            "ok": True,
+            "switched": False,
+            "reason": "current_node_alive",
+            "group": gname,
+            "previous": cur,
+            "selected": cur,
+            "delay_ms": cur_delay,
+            "alive": True,
+        }
+
+    listing = list_group_nodes(
+        group=gname,
+        match=match,
+        exclude=exclude,
+        test_delay=False,
+        profile=prof,
+        snapshot=snap,
+    )
+    if not listing.get("ok"):
+        return listing
+    candidates = [
+        r["name"] for r in listing["nodes"]
+        if not r["is_group"] and (not force or r["name"] != cur)
+    ]
+    if not candidates and force:
+        candidates = [r["name"] for r in listing["nodes"] if not r["is_group"]]
+    if not candidates:
+        return {"ok": False, "group": gname, "previous": cur, "error": "no matching candidate nodes in group"}
+
+    probe_list = candidates[:max(1, int(max_probes))]
+    tested: list[tuple[int, str]] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(probe_list))) as ex:
+        for name, ms in zip(probe_list, ex.map(prober, probe_list)):
+            if ms is not None and ms > 0:
+                tested.append((int(ms), name))
+    if not tested:
+        return {
+            "ok": False,
+            "group": gname,
+            "previous": cur,
+            "tested_count": len(probe_list),
+            "error": f"all {len(probe_list)} probed candidate nodes timed out (0ms)",
+        }
+    tested.sort(key=lambda pair: (pair[0], pair[1]))
+    best_ms, best_node = tested[0]
+    res = switch_group_node(
+        best_node,
+        group=gname,
+        test_delay=False,
+        force=True,
+        profile=prof,
+        snapshot=snap,
+        put_fn=put_fn,
+    )
+    if res.get("ok"):
+        res["delay_ms"] = best_ms
+        res["alive"] = True
+        res["previous_delay_ms"] = cur_delay
+        res["tested_count"] = len(probe_list)
+        res["alive_candidates"] = len(tested)
+    return res
+
+
 def brief_proxy_lines(*, profile: dict[str, Any] | None = None, snapshot: dict[str, Any] | None = None) -> list[str]:
     """Return 0 lines when proxy pools are healthy; 1 concise alert line only on dead/REJECT pools."""
     rep = build_proxy_report(refresh=False, allow_network=(snapshot is None), profile=profile, snapshot=snapshot)
     if not rep["warnings"]:
         return []
-    return [f"- 代理池告警：{'；'.join(rep['warnings'][:2])}（用 `rds proxy --ai` 核查各域名真实策略组，勿用 ipinfo.io 误判）"]
+    heal = "；可用 `rds proxy heal --domain colab.research.google.com --ai` 自动切活节点" if rep.get("allow_proxy_switch") else ""
+    return [f"- 代理池告警：{'；'.join(rep['warnings'][:2])}（用 `rds proxy --ai` 核查各域名真实策略组，勿用 ipinfo.io 误判{heal}）"]
+
+
+def _print_result(res: dict[str, Any], as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif res.get("ok"):
+        if "nodes" in res:
+            print(f"RDS PROXY LIST :: {res['group']} [{res['group_type']}] now={res['now']} ({res['matched_count']}/{res['total_members']})")
+            for n in res["nodes"][:20]:
+                mark = "*" if n["active"] else " "
+                ms = f"{n['delay_ms']}ms" if n["delay_ms"] is not None else "?ms"
+                print(f"  {mark} {ms:>7s}  {n['name']}")
+        else:
+            ms = f"{res['delay_ms']}ms" if res.get("delay_ms") is not None else "?ms"
+            act = "SWITCHED" if res.get("switched") else "KEPT"
+            print(f"RDS PROXY {act} :: {res['group']}: {res.get('previous')} -> {res.get('selected')} ({ms})")
+    else:
+        print(f"RDS PROXY ERROR :: {res.get('error')}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
 
 
 def main(argv: list[str] | None = None) -> int:
+    args_in = list(sys.argv[1:] if argv is None else argv)
+    sub = args_in[0].lower() if args_in and not args_in[0].startswith("-") else ""
+    if sub in {"list", "switch", "heal"}:
+        ap = argparse.ArgumentParser(prog=f"rds proxy {sub}")
+        ap.add_argument("--group", default=None, help="Target Mihomo Selector group name")
+        ap.add_argument("--domain", default=None, help="Resolve target group from domain (default: colab.research.google.com)")
+        ap.add_argument("--ai", "--json", dest="as_json", action="store_true", help="Emit compact machine-readable JSON")
+        if sub == "list":
+            ap.add_argument("--match", default=None, help="Regex filter on candidate node names (e.g. '美国|US')")
+            ap.add_argument("--exclude", default=None, help="Regex exclusion filter")
+            ap.add_argument("--test-delay", action="store_true", help="Probe live delay on matching candidates")
+            ap.add_argument("--max-probes", type=int, default=16, help="Max nodes to delay-probe (default: 16)")
+            ns = ap.parse_args(args_in[1:])
+            return _print_result(list_group_nodes(
+                group=ns.group, domain=ns.domain, match=ns.match, exclude=ns.exclude,
+                test_delay=ns.test_delay, max_probes=ns.max_probes,
+            ), ns.as_json)
+        if sub == "switch":
+            ap.add_argument("--node", required=True, help="Target node name inside the Selector group")
+            ap.add_argument("--no-test", action="store_true", help="Skip pre-switch delay probe")
+            ap.add_argument("--force", action="store_true", help="Allow switching even if delay probe returns 0ms")
+            ns = ap.parse_args(args_in[1:])
+            return _print_result(switch_group_node(
+                ns.node, group=ns.group, domain=ns.domain, test_delay=not ns.no_test, force=ns.force,
+            ), ns.as_json)
+        ap.add_argument("--match", default=None, help="Regex filter on candidate nodes (e.g. '美国|US')")
+        ap.add_argument("--exclude", default=None, help="Regex exclusion filter")
+        ap.add_argument("--max-probes", type=int, default=12, help="Max candidate nodes to delay-probe (default: 12)")
+        ap.add_argument("--force", action="store_true", help="Rotate to a different alive node even if current passes 204 probe (use on 503/412)")
+        ns = ap.parse_args(args_in[1:])
+        return _print_result(heal_group_node(
+            group=ns.group, domain=ns.domain, match=ns.match, exclude=ns.exclude,
+            max_probes=ns.max_probes, force=ns.force,
+        ), ns.as_json)
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--domain", action="append", default=None, help="Trace specific domain(s) (repeatable)")
     ap.add_argument("--connections", action="store_true", help="Include active AI/Colab/GitHub Mihomo connections")
     ap.add_argument("--test-delay", action="store_true", help="Run non-destructive delay test on active route leaves")
     ap.add_argument("--refresh", action="store_true", help="Bypass 30s cache and query Mihomo live")
     ap.add_argument("--ai", "--json", dest="as_json", action="store_true", help="Emit compact machine-readable JSON")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(args_in)
 
     rep = build_proxy_report(
         domains=args.domain,

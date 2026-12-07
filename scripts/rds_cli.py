@@ -30,7 +30,7 @@ AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
   recall [query] [--global] [--ai]    Cross-session Obelisk evidence recall (recent sessions/memories or scoped search)
   colab [status|submit|warm|…]        Multi-account GPU scheduler & auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
   quota [--tier T] [--refresh] [--ai] Live multi-subscription burn-rate observer & 429 cooldown status
-  proxy [--domain H] [--connections] [--ai]  Read-only Clash/Mihomo per-domain proxy-pool & route tracer
+  proxy [list|switch|heal] [--ai]     Clash/Mihomo per-domain route tracer & opt-in Selector node switcher/healer
   pitch [target] [args...]            Gate 1: Page-1 cold-read pitch check (auto output dir)
   review [target] [flags]             Gate 2/3: blind review (`--blank`, `--compare [old]`, `--cross`, `--n 3`)
   polish-start [target]               Save pre-polish fact snapshot (zero git commit needed)

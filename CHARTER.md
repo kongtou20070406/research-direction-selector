@@ -74,7 +74,7 @@ rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps
 rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)
 rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS alerts, advisory default + 429 failover)
-rds proxy --ai [--connections]      # Read-only Clash/Mihomo per-domain proxy-pool & route tracer (avoids ipinfo.io misreads)
+rds proxy [list|switch|heal] [--ai] # Clash/Mihomo per-domain route tracer & opt-in Selector node switcher/healer
 rds pitch                           # Gate 1: Page-1 cold-read pitch check (1 LLM call)
 rds review [--compare] [--blank]    # Gate 2/3: blind review, A/B compare, or isolated blank bundle
 rds polish-start && rds polish-check --compare --json   # Single-call fact lock + optional blind A/B compare
