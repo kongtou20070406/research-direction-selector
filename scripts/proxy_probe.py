@@ -334,7 +334,8 @@ def build_proxy_report(
     )
     if snap is None:
         warnings: list[str] = []
-        if env_proxy and any(tok in env_proxy.lower() for tok in ("127.0.0.1", "localhost")):
+        in_pytest = "PYTEST_CURRENT_TEST" in os.environ and not os.environ.get("RDS_PROXY_LIVE_IN_TEST")
+        if not in_pytest and env_proxy and any(tok in env_proxy.lower() for tok in ("127.0.0.1", "localhost")):
             warnings.append(f"HTTP_PROXY={env_proxy} is set but local Clash/Mihomo controller is unreachable.")
         return {
             "controller_online": False,
