@@ -247,10 +247,12 @@ def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
         import quota_router as _qr  # noqa: E402
 
         qrep = _qr.build_quota_report(refresh=False, allow_network=False)
-        if qrep.get("gateway_online") and qrep.get("recommended"):
+        if qrep.get("gateway_online"):
             quota_block = {
-                "recommended": {k: v["model"] for k, v in qrep["recommended"].items()},
-                "expiring_soon": qrep.get("expiring_soon") or [],
+                "mode": qrep.get("mode", "advisory"),
+                "conserve": [f"{a['provider']}[{a['plan']}]:{a['summary']}" for a in (qrep.get("conserve_alerts") or [])[:3]],
+                "surplus": [f"{s['provider']}:{s['summary']}" for s in (qrep.get("surplus_pools") or [])[:3]],
+                "recommended": {k: v["model"] for k, v in (qrep.get("recommended") or {}).items()},
                 "cooldowns": qrep.get("active_cooldowns") or [],
             }
     except Exception:
