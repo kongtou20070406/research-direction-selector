@@ -257,7 +257,16 @@ def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
             }
     except Exception:
         pass
-    return {
+    proxy_block: dict[str, Any] | None = None
+    try:
+        import proxy_probe as _pp  # noqa: E402
+
+        prep = _pp.build_proxy_report(refresh=False, allow_network=False)
+        if prep.get("warnings"):
+            proxy_block = {"warnings": prep["warnings"][:2]}
+    except Exception:
+        pass
+    out_payload: dict[str, Any] = {
         "project": ws["project_name"],
         "mode": ws["mode"],
         "runner": st["runner"],
@@ -275,15 +284,24 @@ def compact_ai_payload(st: dict[str, Any]) -> dict[str, Any]:
         "quota": quota_block,
         "next": st["next_action"],
     }
+    if proxy_block:
+        out_payload["proxy"] = proxy_block
+    return out_payload
 
 
 def brief_status_lines(root: Path, cfg: dict[str, Any] | None = None) -> list[str]:
-    """Return combined 0–2 concise paper-gate + quota-routing lines for PreInvocation brief injection."""
+    """Return combined 0–3 concise paper-gate, quota-pacing & proxy-alert lines for PreInvocation."""
     lines = brief_paper_lines(root, cfg)
     try:
         import quota_router as _qr  # noqa: E402
 
         lines.extend(_qr.brief_quota_lines())
+    except Exception:
+        pass
+    try:
+        import proxy_probe as _pp  # noqa: E402
+
+        lines.extend(_pp.brief_proxy_lines())
     except Exception:
         pass
     return lines
