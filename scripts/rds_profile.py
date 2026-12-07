@@ -140,11 +140,35 @@ def profile_int(key: str, default: int) -> int:
         return default
 
 
+def _quota_router_mod():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import quota_router  # noqa: E402
+
+        return quota_router
+    except Exception:
+        return None
+
+
 def role_model(role_or_model: str, *, skill: str = "") -> str:
     raw = (role_or_model or "").strip()
     if not raw:
         return raw
     prof = load_profile()
+    low = raw.lower()
+    if low == "auto" or low.startswith("auto:") or (
+        prof.get("quota_routing") is True
+        and raw in ROLE_ALIASES
+        and isinstance(prof.get("quota_pools"), dict)
+        and prof["quota_pools"]
+    ):
+        qr = _quota_router_mod()
+        if qr is not None:
+            sel = qr.select_model(raw, profile=prof).get("selected")
+            if isinstance(sel, str) and sel.strip():
+                return sel.strip()
     skill_models = prof.get("skill_models")
     target = raw
     if skill and raw == "engineering-worker" and isinstance(skill_models, dict):
@@ -469,6 +493,26 @@ def _run_openai_http(
         return subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"{type(exc).__name__}: {exc}")
 
 
+def _swap_cmd_model(cmd: list[str], new_model: str) -> list[str]:
+    out = list(cmd)
+    for flag in ("-m", "--model"):
+        if flag in out:
+            idx = out.index(flag)
+            if idx + 1 < len(out):
+                out[idx + 1] = new_model
+                return out
+    return out
+
+
+def _infer_failover_tier(model: str, sandbox: str, profile: dict[str, Any]) -> str:
+    pools = profile.get("quota_pools")
+    if isinstance(pools, dict):
+        for tier_name, cands in pools.items():
+            if isinstance(cands, list) and model in cands:
+                return str(tier_name)
+    return "review" if sandbox == "read-only" else "coding"
+
+
 def run_agent_exec(
     cmd: list[str],
     *,
@@ -481,19 +525,48 @@ def run_agent_exec(
     timeout: int = 900,
     runner=subprocess.run,
     backend: str | None = None,
+    max_failovers: int = 2,
     **run_kwargs: Any,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute a prepared CLI command or OpenAI-compatible HTTP fallback and materialize out_file."""
+    """Execute a prepared CLI command or OpenAI-compatible HTTP fallback with automatic 429 failover."""
     active = backend or detect_provider_backend()
     if active == "openai-http" and runner is subprocess.run:
         return _run_openai_http(prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=timeout)
     call_kwargs = dict(run_kwargs)
     if active == "claude" and runner is subprocess.run:
         call_kwargs.setdefault("cwd", str(cwd))
-    proc = runner(cmd, input=prompt, timeout=timeout, **call_kwargs)
-    if active == "claude" and proc.returncode == 0 and not out_file.is_file():
-        stdout_txt = getattr(proc, "stdout", None) or ""
-        if stdout_txt:
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            out_file.write_text(stdout_txt, encoding="utf-8")
+
+    cur_cmd, cur_model = list(cmd), (model or "").strip()
+    tried: set[str] = {cur_model.lower()} if cur_model else set()
+    qr = _quota_router_mod()
+    prof = load_profile()
+
+    for attempt in range(max(0, int(max_failovers)) + 1):
+        proc = runner(cur_cmd, input=prompt, timeout=timeout, **call_kwargs)
+        if active == "claude" and proc.returncode == 0 and not out_file.is_file():
+            stdout_txt = getattr(proc, "stdout", None) or ""
+            if stdout_txt:
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                out_file.write_text(stdout_txt, encoding="utf-8")
+        if proc.returncode == 0 or qr is None or attempt >= max_failovers:
+            return proc
+        err_text = f"{getattr(proc, 'stderr', '') or ''}\n{getattr(proc, 'stdout', '') or ''}"
+        if not qr.is_rate_limit_error(err_text):
+            return proc
+        if cur_model:
+            qr.record_rate_limit(cur_model, reason=err_text.strip()[:120])
+        if not isinstance(prof.get("quota_pools"), dict) or not prof["quota_pools"]:
+            return proc
+        tier = _infer_failover_tier(cur_model, sandbox, prof)
+        nxt = qr.select_model(f"auto:{tier}", exclude=tried, profile=prof, allow_network=False).get("selected")
+        if not nxt or nxt.lower() in tried:
+            return proc
+        print(f"[quota-failover] {cur_model or 'default'} -> {nxt} (rate limit/429)", file=sys.stderr)
+        tried.add(nxt.lower())
+        cur_model = nxt
+        cur_cmd = _swap_cmd_model(cur_cmd, nxt)
+        try:
+            out_file.unlink(missing_ok=True)
+        except OSError:
+            pass
     return proc
