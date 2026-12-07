@@ -19,5 +19,5 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "由主模型直接写绘图代码并后台静默调用工具（勿让研究者敲指令）：按 references/narrative-and-show-workflow.md（Box-to-Object <=25%，Type I 用 LaTeX TikZ 或 render_html_svg.py / fig html 纯矢量 PDF，Type II/III 用 Matplotlib + templates/mpl_nature_style.py 的 save_clean_pdf() 并绑 references/palettes-and-typography.md）；后台跑 fig audit 清物理与字体缺陷后再做 v2->v3 减法终审。"
+  "then": "由主模型直接写绘图代码并后台静默调用工具（勿让研究者敲指令）：按 references/narrative-and-show-workflow.md（Box-to-Object <=25%，Type I 用 LaTeX TikZ 或 render_html_svg.py / rds fig html 纯矢量 PDF，Type II/III 用 Matplotlib + templates/mpl_nature_style.py 的 save_clean_pdf() 并绑 references/palettes-and-typography.md）；后台跑 rds fig audit 清物理与字体缺陷后再做 v2->v3 减法终审。"
 }

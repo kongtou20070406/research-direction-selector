@@ -39,7 +39,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "reference/ 与 engine/ 算子性能优化由主模型写（过数值等价与独立审查）；>20行脚本/单测与 scratch/ 对拍走 dispatch_gpt.py（多轮配 codexhost delegate；或 rds ask）；改默认精度/采样前核论文口径；GPU 走 colab_hub.py；开训前跑 data_shortcut_probe.py；改工作流读 CHARTER.md 与 references/workflow-evolution-rules.md。",
+  "then": "reference/ 与 engine/ 算子性能优化由主模型写（过数值等价与独立审查）；>20行脚本/单测与 scratch/ 对拍走 dispatch_gpt.py（多轮配 codexhost delegate；或 rds ask）；改默认精度/采样前核论文口径；GPU 走 rds colab（colab_hub.py）；开训前跑 data_shortcut_probe.py；改工作流读 CHARTER.md 与 references/workflow-evolution-rules.md。",
   "subroutes": [
     {
       "id": "handoff",

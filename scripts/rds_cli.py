@@ -31,12 +31,12 @@ AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
   colab [status|submit|warm|…]        Multi-account GPU scheduler & auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
   quota [--tier T] [--refresh] [--ai] Live multi-subscription burn-rate observer & 429 cooldown status
   proxy [list|switch|heal] [--ai]     Clash/Mihomo per-domain route tracer & opt-in Selector node switcher/healer
-  pitch [target] [args...]            Gate 1: Page-1 cold-read pitch check (auto output dir)
-  review [target] [flags]             Gate 2/3: blind review (`--blank`, `--compare [old]`, `--cross`, `--n 3`)
-  polish-start [target]               Save pre-polish fact snapshot (zero git commit needed)
+  pitch [target] [--image fig.png]    Gate 1: Page-1 cold-read pitch check (auto output dir; required before Gate 2)
+  review [target] [flags]             Gate 2/3: blind review (`--blank`, `--compare [old]`, `--cross`, `--skip-pitch`, `--n 3`)
+  polish-start [target]               Save pre-polish fact snapshot (blocks on Gate 2 [EVIDENCE] blockers unless `--allow-with-evidence-blockers`)
   polish-check [target] [--compare] [--json]  Single-call fact lock + optional blind A/B compare for AI
   polish-done [target]                Clear active polish snapshot after human sign-off
-  gate [target] [flags]               Run paper_gate (`--fix`, `--compile`, `--no-sorry`, `--polish [ref]`)
+  gate [target] [flags]               Run paper_gate (`--milestone`, `--fix`, `--compile`, `--no-sorry`, `--polish [ref]`)
   typeset [target] [flags]            LaTeX layout audit & prose lock (`--snapshot`, `--verify`, `--render`)
   fig <audit|html|tikz> [args...]     Figure gate (`audit`), HTML/SVG vector PDF (`html`), or TikZ (`tikz`)
   bib [file.bib] [--fix-dblp] [--offline]  Verify citations and optionally format to DBLP style
@@ -106,6 +106,7 @@ def _cmd_review(rest: list[str]) -> int:
     eff_target = target if (target and target.is_file()) else (Path(ws["pdf"]) if ws["pdf"] else (Path(ws["main_tex"]) if ws["main_tex"] else pdir))
     norm: list[str] = []
     want_blank = False
+    skip_pitch = False
     tmp_snap_tex: Path | None = None
     i = 0
     while i < len(flags):
@@ -113,6 +114,10 @@ def _cmd_review(rest: list[str]) -> int:
         if tok == "--blank":
             want_blank = True
             norm.append("--blank-bundle")
+            i += 1
+        elif tok == "--skip-pitch":
+            skip_pitch = True
+            norm.append("--skip-pitch")
             i += 1
         elif tok == "--cross":
             norm.append("--cross-family")
@@ -138,6 +143,30 @@ def _cmd_review(rest: list[str]) -> int:
             norm.append(tok)
             i += 1
 
+    is_full_gate2 = (not want_blank) and ("--compare" not in norm) and ("--dry-run" not in norm) and ("--mode" not in norm)
+    if is_full_gate2 and not skip_pitch:
+        pitch_p = Path(ws["latest_pitch"]) if ws.get("latest_pitch") else None
+        if pitch_p is None or not pitch_p.is_file():
+            print(
+                "GATE 1 REQUIRED: no Gate 1 pitch receipt (pitch_summary.json) found. "
+                "Run `rds pitch` first to verify Page-1 framing, or pass `--skip-pitch` to bypass explicitly.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            p_obj = json.loads(pitch_p.read_text(encoding="utf-8-sig"))
+            p_inner = p_obj.get("pitch") if isinstance(p_obj, dict) else None
+        except (OSError, ValueError):
+            p_inner = None
+        if isinstance(p_inner, dict) and (not p_inner.get("ready_to_draft", False)) and (p_inner.get("exhibit_gaps") or []):
+            gaps = len(p_inner.get("exhibit_gaps") or [])
+            print(
+                f"GATE 1 OPEN: latest pitch marked ready_to_draft=false with {gaps} unresolved exhibit gap(s). "
+                "Close gaps and re-run `rds pitch`, or pass `--skip-pitch` to override explicitly.",
+                file=sys.stderr,
+            )
+            return 2
+
     argv = [str(eff_target), *norm]
     if not want_blank and "--out-dir" not in norm:
         prefix = "compare" if "--compare" in norm else "review"
@@ -151,10 +180,27 @@ def _cmd_review(rest: list[str]) -> int:
 
 def _cmd_polish_start(rest: list[str]) -> int:
     target, flags = _pop_target(rest)
-    pdir, _ = _resolve_paper_dir(target)
+    allow_ev = "--allow-with-evidence-blockers" in flags
+    clean_flags = [f for f in flags if f != "--allow-with-evidence-blockers"]
+    pdir, ws = _resolve_paper_dir(target)
+    if not allow_ev and ws.get("latest_panel"):
+        try:
+            pan = json.loads(Path(ws["latest_panel"]).read_text(encoding="utf-8-sig"))
+            tri = pan.get("triage") if isinstance(pan, dict) else None
+        except (OSError, ValueError):
+            tri = None
+        if isinstance(tri, dict) and tri.get("recommended_gate") == "return_to_experiment_loop":
+            n_ev = len(tri.get("evidence_blockers") or [])
+            print(
+                f"GATE 2 BLOCK: latest review has {n_ev} open [EVIDENCE] blocker(s) (`return_to_experiment_loop`). "
+                "Resolve experiments before prose polish instead of papering over with caveats "
+                "(pass `--allow-with-evidence-blockers` to override explicitly).",
+                file=sys.stderr,
+            )
+            return 2
     eff = target if (target and target.is_file()) else pdir
     snap = pdir / ".gate_cache" / "polish_snapshot.json"
-    return _load_skill("paper-write", "polish_diff").main([str(eff), "--snapshot", str(snap), *flags])
+    return _load_skill("paper-write", "polish_diff").main([str(eff), "--snapshot", str(snap), *clean_flags])
 
 
 def _cmd_polish_done(rest: list[str]) -> int:

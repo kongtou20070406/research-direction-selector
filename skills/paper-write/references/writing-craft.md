@@ -17,14 +17,15 @@ Match framing to evidence — never force a `"We propose Method-X"` wrapper onto
 | Systems | Bottleneck on realistic workload | Measured bottleneck -> design -> end-to-end gain | Speed/cost gain + component attribution |
 
 - **One question, accurate pitch (`Claim == Evidence`)**: State stakes before math; neither inflate (`Claim > Evidence`) nor undersell 3-seed wins (`Claim < Evidence`). State cross-zero 95% CIs plainly as null.
-- **Gate 1 (2-min Human Pitch Check)**: Before drafting the full body, run `review_panel.py --mode pitch` on Title + Abstract + Fig. 1 and compare the Lead's 4-sentence summary against the reviewer's `plain_essence`. If they describe different findings or flag `exhibit_gaps`, fix experiments/spine first.
+- **Gate 1 (2-min Human Pitch Check)**: Before drafting the full body, run `rds pitch [--image fig1.png]` (`review_panel.py --mode pitch`) on Title + Abstract + Fig. 1 and compare the Lead's 5-sentence plain-language summary in chat against the reviewer's `plain_essence`. If they describe different findings or flag `exhibit_gaps`, fix experiments/spine first.
 
 ## 2. Section-by-Section Craft
 
 Order: `Abstract -> §1 Introduction -> §2 Setup -> §3 Method -> [§4 Theory] -> Experiments -> Related Work -> Discussion & Limitations -> Conclusion -> Appendix`.
 
 - **Abstract (~150–200w)**: (1) problem & bottleneck, (2) plain-language mechanism/discovery, (3) 2–3 round headline anchors (`>90%`, `62%`, `4x`). Zero 4-decimal walls, nested brackets, or workflow labels (`Card N`, `locally archived`). Close on your contribution.
-- **Introduction**: Real opening -> structural cause -> mechanism before math -> **3 falsifiable What-contributions** (`<= 2` sentences each, round anchors only). Keep 4-decimal tables and 95% CIs in Experiments.
+- **Title (Clinical Guardrail)**: Use plain, clinical nouns naming the load-bearing objects and domain anchor (e.g., *Shared Drift and One-Step Forward Calibration in Counterfactual World Models*); avoid promotional or overbroad framing (`Beyond`, `Towards`, `Rethinking`, `Suffices`) that creates a promise-vs-evidence gap.
+- **Introduction**: Real opening -> structural cause -> mechanism before math -> **3 falsifiable contributions chained as a 3-step causal answer to one question** (`<= 2` sentences each, round anchors only): open each bullet with the concrete decision/domain consequence (*"So what?" before algebra*, never a bare math operation name), never list 3 disconnected drawers, and keep 4-decimal tables and 95% CIs in Experiments.
 - **Setup, Method & Optional Theory**: One symbol per meaning; prose before equations; keep **1–2 numbered equations** without coined parenthetical titles. Theory: 1–2 sentences of intuition, `<= 5` active symbols, `<= 5`-step sketch (omit for purely empirical papers).
 - **Experiments & Limitations**: Matched **3-seed IEEE FP32** in Main Text; mark `↑`/`↓`, denominators, paired 95% CIs, and honest baseline wins. State protocol specs **once** in Setup and scope limits **once** in §7 Limitations — never scatter caveats into Abstract, Conclusion, or captions.
 

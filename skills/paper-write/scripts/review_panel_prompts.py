@@ -87,10 +87,11 @@ def build_prompt(persona: str, manuscript: str, *, venue: str, sha: str, focus: 
     )
 
 
-def build_pitch_prompt(excerpt: str, *, venue: str, sha: str, focus: str = "") -> str:
+def build_pitch_prompt(excerpt: str, *, venue: str, sha: str, focus: str = "", image_path: str = "") -> str:
     extra = f"\nAuthor focus question: {focus}\n" if focus else ""
+    fig_line = f"\nFigure 1 visual for inspection: `{image_path}` (verify whether Figure 1 visually matches your `plain_essence`).\n" if image_path else ""
     return (
-        f"Role: Cold-Read {venue} Area Chair doing a 2-minute Gate 1 Pitch Check (Title + Abstract + Intro + Fig. 1 only; never edit files).{extra}\n"
+        f"Role: Cold-Read {venue} Area Chair doing a 2-minute Gate 1 Pitch Check (Title + Abstract + Intro + Fig. 1 only; never edit files).{extra}{fig_line}\n"
         "Evaluate strictly from the Page-1 pitch:\n"
         "  1. `plain_essence`: 1-2 jargon-free sentences stating what YOU think the single main finding is (used to cross-check against the author's intent).\n"
         "  2. `core_bet`: What concrete belief, metric, or capability this pitch challenges or unlocks (flag if it attacks a strawman).\n"
@@ -251,11 +252,18 @@ def render_pitch_md(result: dict) -> str:
     lines = [
         f"# Gate 1 Pitch Cold-Read ({result['venue']})", "",
         f"- Target: `{result['target']}` (`sha256:{result['manuscript_sha']}`) · Model: `{result['model']}`",
+        *([f"- Figure 1 Image: `{result['image']}`"] if result.get("image") else []),
         f"- Ready to Draft Full Body: **`{p.get('ready_to_draft')}`** · Packaging Risk: `{p.get('packaging_risk', 'unknown')}`",
-        "", "## Cold-Reader Mirror (Compare Against Lead's 4-Sentence Summary)", "",
+        "", "## Cold-Reader Mirror (Compare Against Lead's 5-Sentence Plain-Language Summary)", "",
         f"- **Reviewer `plain_essence`**: {p.get('plain_essence') or '(missing)'}",
         f"- **Core Bet Understood**: {p.get('core_bet') or '(missing)'}",
         f"- **Top Fix Before Drafting**: {p.get('top_fix_before_drafting') or 'None needed.'}",
+        "", "## Lead 5-Sentence Plain-Language Check (Deliver to Researcher in Chat)", "",
+        "- 1. **Research question**: What was previously assumed or missing, and why does it matter?",
+        "- 2. **Core finding / mechanism**: One plain sentence + one concrete example (no jargon/formulas).",
+        "- 3. **Strongest evidence**: 1-2 memorable round numbers vs. baseline.",
+        "- 4. **3-step story chain**: Phenomenon -> mechanism -> fix/boundary (one line per step).",
+        "- 5. **Weakest link**: Which step has the thinnest evidence and how to close it.",
         "", "## Exhibit Gaps (Return to Experiment Loop Before Prose If Non-Empty)", "",
         *([f"- {g}" for g in (p.get("exhibit_gaps") or [])] or ["- None."]),
     ]
