@@ -26,7 +26,7 @@ else:
 MAX_CHARS = 1200
 TITLE = "[Project Context Brief]"
 REMINDER = (
-    "Build on prior evidence and state tradeoffs candidly; "
+    "Delegate >20-line scripts/tests via dispatch_gpt.py; check paper parity before precision/sampling changes; "
     "report tensor ops, files, and metrics plainly without coined names or hype."
 )
 KNOWLEDGE_SCRIPT = Path(__file__).resolve().parents[1] / "skills/research-gate/scripts/knowledge.py"

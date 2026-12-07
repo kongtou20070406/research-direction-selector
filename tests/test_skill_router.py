@@ -974,6 +974,21 @@ def test_cjk_ascii_word_boundaries_and_subroute_require_skill():
     assert "research-gate" in skills("这个loss设计合理吗？帮我先评审一下再写代码")
 
 
+def test_training_precision_resume_pack_triggers_and_always_on_brief_guardrail():
+    for prompt in (
+        "把 --allow-tf32 默认开启，支持旧 resume.pth 无缝续训，重新打包",
+        "把 tf32 设成默认并重新打包压缩包",
+        "跑一下单测并检查 launch_4xa100_single_arm.sh",
+        "把多卡 DDP 的 torchrun 启动脚本修一下",
+    ):
+        assert "research-gate" in skills(prompt), prompt
+    ctx = sr._turn_context("把 --allow-tf32 默认开启并重新打包", "")
+    assert "dispatch_gpt.py" in ctx and "codexhost delegate" in ctx
+    assert "dispatch_gpt.py" in sr._brief_module().REMINDER
+    assert "precision" in sr._brief_module().REMINDER
+
+
+
 
 
 
