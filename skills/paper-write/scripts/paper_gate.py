@@ -735,8 +735,20 @@ def main() -> int:
     ap.add_argument("--no-chktex", action="store_true", help="skip optional TeX Live chktex syntax warnings during --compile")
     ap.add_argument("--no-deliver", action="store_true", help="skip copying compiled PDF to deliver_as targets")
     ap.add_argument("--check-bundle", type=Path, default=None, help="scan a submission .zip/.tar.gz archive in memory")
+    ap.add_argument("--polish-diff", default=None, metavar="GIT_REF", help="verify a pure prose/story polish pass did not drift tables, math, citations, or numbers relative to GIT_REF")
     ap.add_argument("--semantic", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.polish_diff is not None:
+        if a.paper_dir is None:
+            ap.error("paper_dir is required with --polish-diff")
+        import polish_diff
+
+        res = polish_diff.compare_git_ref(a.paper_dir, a.polish_diff)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res["passed"]:
+            return 1
+        if not (a.fix or a.compile or a.milestone or a.layout_check or a.verify_bib or a.check_bundle):
+            return 0
     if a.check_bundle is not None:
         res = check_submission_archive(a.check_bundle)
         print(json.dumps(res, ensure_ascii=False, indent=2))
