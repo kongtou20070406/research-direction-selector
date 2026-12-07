@@ -124,12 +124,28 @@ def test_obelisk_bridge_search_and_recent_query_and_resume_nudge(tmp_path, monke
         assert "--search" in cmd and "--project-path" in cmd and "--nonce" in cmd
         return subprocess.CompletedProcess(
             cmd, 0,
-            stdout=json.dumps({"hits": [{"session_id": "s1", "title": "TF32 check", "uuid": "u1", "timestamp": "2026-12-07T10:00:00Z", "snippet": "pure IEEE FP32 required"}]}),
+            stdout=json.dumps([
+                {
+                    "message": {
+                        "uuid": "antigravity:s1:L1",
+                        "text": "pure IEEE FP32 required for final eval",
+                        "timestamp": "2026-12-07T10:00:00Z",
+                        "source": "antigravity",
+                    },
+                    "session": {"id": "antigravity:s1", "title": "TF32 check", "source": "antigravity"},
+                    "rank": -12.5,
+                    "context": [],
+                }
+            ]),
             stderr="",
         )
 
     res = ob.recall_search("FP32", project_path=str(tmp_path), runner=fake_search_runner)
-    assert res["ok"] is True and res["count"] == 1 and "IEEE FP32" in res["hits"][0]["snippet"]
+    assert res["ok"] is True and res["count"] == 1
+    assert res["hits"][0]["session_id"] == "antigravity:s1"
+    assert res["hits"][0]["title"] == "TF32 check"
+    assert res["hits"][0]["uuid"] == "antigravity:s1:L1"
+    assert "IEEE FP32" in res["hits"][0]["snippet"]
 
     seen_qfiles = []
     def fake_query_runner(cmd, **kwargs):
@@ -147,4 +163,23 @@ def test_obelisk_bridge_search_and_recent_query_and_resume_nudge(tmp_path, monke
     monkeypatch.setattr(sr.shutil, "which", lambda name: "obelisk" if name == "obelisk" else None)
     nudge = sr._turn_context_for_session("按之前方案继续推进", str(tmp_path), None, "sess-rec", now=500.0)
     assert "rds recall" in nudge
+
+
+def test_rds_colab_forwards_to_colab_hub_and_runner_overflows_on_503(monkeypatch):
+    seen = {}
+
+    class _FakeHub:
+        def main(self, argv):
+            seen["argv"] = list(argv)
+            return 0
+
+    monkeypatch.setattr(rc, "_load_path", lambda name, path: _FakeHub() if name == "rds_colab_hub" else None)
+    assert rc.main(["colab"]) == 0
+    assert seen["argv"] == ["status"]
+    assert rc.main(["colab", "warm", "--gpus", "H100,A100,G4,L4"]) == 0
+    assert seen["argv"] == ["warm", "--gpus", "H100,A100,G4,L4"]
+
+    runner_src = (ROOT / "extras" / "ops" / "colab_runner.sh").read_text(encoding="utf-8")
+    assert "502|503|504|412|429" in runner_src
+    assert '!= 124' in runner_src
 

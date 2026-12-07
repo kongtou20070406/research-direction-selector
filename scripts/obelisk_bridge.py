@@ -84,13 +84,29 @@ def _normalize_search_hits(raw: Any, limit: int) -> list[dict[str, Any]]:
     for row in candidates:
         if not isinstance(row, dict):
             continue
-        snippet = str(row.get("snippet") or row.get("text") or row.get("content") or row.get("summary") or "").strip()
+        msg = row.get("message") if isinstance(row.get("message"), dict) else {}
+        sess = row.get("session") if isinstance(row.get("session"), dict) else {}
+        snippet = str(
+            row.get("snippet") or msg.get("text") or row.get("text")
+            or row.get("content") or row.get("summary") or ""
+        ).strip()
         items.append({
-            "session_id": str(row.get("session_id") or row.get("sessionId") or row.get("id") or ""),
-            "title": str(row.get("title") or row.get("session_title") or "")[:90],
-            "uuid": str(row.get("uuid") or row.get("message_uuid") or ""),
-            "timestamp": str(row.get("timestamp") or row.get("ended_at") or row.get("created_at") or ""),
-            "is_invoking": bool(row.get("is_invoking", False)),
+            "session_id": str(
+                row.get("session_id") or row.get("sessionId")
+                or sess.get("id") or row.get("id") or ""
+            ),
+            "title": str(
+                row.get("title") or row.get("session_title")
+                or sess.get("title") or ""
+            )[:90],
+            "uuid": str(row.get("uuid") or row.get("message_uuid") or msg.get("uuid") or ""),
+            "timestamp": str(
+                row.get("timestamp") or msg.get("timestamp")
+                or row.get("ended_at") or sess.get("started_at")
+                or row.get("created_at") or ""
+            ),
+            "source": str(row.get("source") or msg.get("source") or sess.get("source") or ""),
+            "is_invoking": bool(row.get("is_invoking", msg.get("is_invoking", False))),
             "snippet": snippet[:220],
         })
         if len(items) >= limit:
