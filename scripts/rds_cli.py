@@ -24,44 +24,17 @@ import rds_workspace  # noqa: E402
 
 USAGE = """Usage: rds <command> [args...]
 
-AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
-  status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/BELIEFS, defects, requires_human & next step
-  hub [--vault DIR] [--open]          Build unified 4-tab local Research Hub webpage (00-科研指挥台.html, 0 LLM tokens)
-  taste [-q QUERY] [--compact]        Show primary-source Scientific Taste Constitution + un-truncated empirical anchors
-  ask [--model M] [--write p1,p2] "…" One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
-  flow <falsify|split|verify|panel|map> Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
-  program <check|rollup|split|seal-run|calibrate|…>  Proposition DAG, GOAL split, atomic run_spec & 4-state calibrator
-  probe [args...]                     Data shortcut, tuning-stall, OOF gap & TABLE_PLAN probe
-  efficiency [args...]                Zero-GPU Proofline 3x pre-run efficiency & optimization feedback gate
-  resources [--json]                  Auto-probe device CPU/RAM/GPU and print everyday-use guardrails
-  migrate [dir] [--report-json|--apply]  Inspect or safely upgrade an existing project to RDS v8.1
-  share [args...]                     Export/verify lightweight collaborator share repo (`extras/collab/share.py`)
-  cadence [target] [flags]            Non-blocking paragraph cadence advisory via optional paper-ai-detector
-  recall [query] [--global] [--ai]    Cross-session Obelisk evidence recall (recent sessions/memories or scoped search)
-  colab [status|submit|warm|…]        Multi-account GPU scheduler & auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
-  quota [--tier T] [--refresh] [--ai] Live multi-subscription burn-rate observer & 429 cooldown status
-  proxy [list|switch|heal] [--ai]     Clash/Mihomo per-domain route tracer & opt-in Selector node switcher/healer
-  pitch [target] [--image fig.png]    Gate 1: Page-1 cold-read pitch check (auto output dir; required before Gate 2)
-  review [target] [flags]             Gate 2/3: blind review (`--blank`, `--compare [old]`, `--cross`, `--skip-pitch`, `--n 3`)
-  polish-start [target]               Save pre-polish fact snapshot (blocks on Gate 2 [EVIDENCE] blockers unless `--allow-with-evidence-blockers`)
-  polish-check [target] [--compare] [--json]  Single-call fact lock + optional blind A/B compare for AI
-  polish-done [target]                Clear active polish snapshot after human sign-off
-  gate [target] [flags]               Run paper_gate (`--milestone`, `--fix`, `--compile`, `--no-sorry`, `--polish [ref]`)
-  typeset [target] [flags]            LaTeX layout audit & prose lock (`--snapshot`, `--verify`, `--render`)
-  fig <audit|html|tikz> [args...]     Figure gate (`audit`), HTML/SVG vector PDF (`html`), or TikZ (`tikz`)
-  bib [file.bib] [--fix-dblp] [--offline]  Verify citations and optionally format to DBLP style
-  formal [args...]                    Run 4-layer formal_check.py (`--mode solve|paper`, Z3/Lean/PyTorch)
-  kb <query> [args...]                Search project & cross-project knowledge registries
-  session [args...]                   Manage parallel chats / swarm scopes (`list`, `claim`, `release`)
-  handoff [args...]                   Freeze or inspect handoff archives (`handoff.py`)
+Core 5 AI Verbs (Obelisk-style low-friction entry; remember these 5 first):
+  status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/program/stall/paper & next step
+  verify [target] [flags]             One-shot deterministic audit (program + paper_gate + formal/CI + stage diff + optional --code)
+  review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|code-audit`, `--compare`, `--with-paper`, `--cross`, `--blank`)
+  program <check|rollup|split|seal-run|calibrate|…>  4-state proposition DAG, GOAL split, sealed run_spec (`--eval-file`) & calibrator
+  ask / flow                          Single worker dispatch (`rds ask "..."`) or bounded multi-agent workflow (`rds flow <falsify|split|verify|panel|map>`)
 
-Setup & Maintenance:
-  setup [args...]                     Guided setup (`--report-json`, `--yes`, `--extras`, `--install-companions`)
-  env                                 Print 0-token JSON environment & companion report
-  init <dir> [args...]                Initialize a research project (`--mode probe|paper|program`)
-  doctor [args...]                    Verify skill links, routes, project briefs, and environment (`--env`)
-  check [args...]                     Run repository & routing contract checks (`--repo-only`)
-  sync                                Sync installed skill mirrors (`magpie library sync` + `sync_skills.py`)
+Specialist & Ops Commands (all directly callable, 100% backward compatible):
+  Paper     : pitch | polish-start | polish-check | polish-done | gate | typeset | fig <audit|html|tikz> | bib | cadence
+  Research  : formal | efficiency | probe | resources [--bench] | taste | kb | recall | session | handoff
+  Infra/Ops : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | sync
 """
 
 
@@ -153,7 +126,8 @@ def _cmd_review(rest: list[str]) -> int:
             norm.append(tok)
             i += 1
 
-    is_full_gate2 = (not want_blank) and ("--compare" not in norm) and ("--dry-run" not in norm) and ("--mode" not in norm)
+    is_code_audit = "--mode" in norm and (norm.index("--mode") + 1 < len(norm)) and norm[norm.index("--mode") + 1] == "code-audit"
+    is_full_gate2 = (not want_blank) and (not is_code_audit) and ("--compare" not in norm) and ("--dry-run" not in norm) and ("--mode" not in norm)
     if is_full_gate2 and not skip_pitch:
         pitch_p = Path(ws["latest_pitch"]) if ws.get("latest_pitch") else None
         if pitch_p is None or not pitch_p.is_file():
@@ -236,6 +210,8 @@ def _cmd_polish_check(rest: list[str]) -> int:
     allow_cite = "--allow-cite-changes" in flags
     allow_math = "--allow-math-changes" in flags
     since_ref = None
+    stage = "language"
+    scope_allowance = 0
     compare_flags: list[str] = []
     i = 0
     while i < len(flags):
@@ -243,7 +219,13 @@ def _cmd_polish_check(rest: list[str]) -> int:
         if tok == "--since" and i + 1 < len(flags):
             since_ref = flags[i + 1]
             i += 2
-        elif tok in ("--n", "--venue", "--seed", "--model", "--effort", "--focus") and i + 1 < len(flags):
+        elif tok == "--stage" and i + 1 < len(flags):
+            stage = flags[i + 1]
+            i += 2
+        elif tok == "--scope-allowance" and i + 1 < len(flags):
+            scope_allowance = int(flags[i + 1])
+            i += 2
+        elif tok in ("--n", "--max-rounds", "--venue", "--seed", "--model", "--effort", "--focus") and i + 1 < len(flags):
             compare_flags.extend([tok, flags[i + 1]])
             i += 2
         elif tok in ("--json", "--compare", "--dry-run", "--allow-cite-changes", "--allow-math-changes"):
@@ -255,11 +237,11 @@ def _cmd_polish_check(rest: list[str]) -> int:
     pd = _load_skill("paper-write", "polish_diff")
     try:
         if since_ref:
-            diff_res = pd.compare_git_ref(eff, since_ref, allow_cite_changes=allow_cite, allow_math_changes=allow_math)
+            diff_res = pd.compare_git_ref(eff, since_ref, stage=stage, scope_allowance=scope_allowance, allow_cite_changes=allow_cite, allow_math_changes=allow_math)
         elif ws["polish_snapshot"]:
-            diff_res = pd.check_polish_snapshot(eff, Path(ws["polish_snapshot"]), allow_cite_changes=allow_cite, allow_math_changes=allow_math)
+            diff_res = pd.check_polish_snapshot(eff, Path(ws["polish_snapshot"]), stage=stage, scope_allowance=scope_allowance, allow_cite_changes=allow_cite, allow_math_changes=allow_math)
         else:
-            diff_res = pd.compare_git_ref(eff, "HEAD", allow_cite_changes=allow_cite, allow_math_changes=allow_math)
+            diff_res = pd.compare_git_ref(eff, "HEAD", stage=stage, scope_allowance=scope_allowance, allow_cite_changes=allow_cite, allow_math_changes=allow_math)
     except (OSError, RuntimeError, ValueError) as exc:
         err_payload = {"ok": False, "fact_lock_ok": False, "error": str(exc), "requires_human": False}
         print(json.dumps(err_payload, ensure_ascii=False, indent=2) if want_json else f"polish-check: {exc}", file=sys.stderr if not want_json else sys.stdout)
@@ -518,6 +500,110 @@ def _cmd_ask(rest: list[str]) -> int:
         shutil.rmtree(td, ignore_errors=True)
 
 
+def _cmd_verify(rest: list[str]) -> int:
+    """Obelisk-style one-shot deterministic verifier auto-orchestrating program, paper, formal/CI, stage diff, and optional code-audit."""
+    if rest and rest[0] in ("-h", "--help"):
+        print("Usage: rds verify [target] [--stage science|story|language|visual] [--since REF] [--code DIR] [--with-paper] [--no-sorry] [--dry-run] [--json|--ai]")
+        return 0
+    target, flags = _pop_target(rest)
+    pdir, ws = _resolve_paper_dir(target)
+    root = Path(ws["project_root"])
+    want_json = ("--json" in flags) or ("--ai" in flags)
+    no_sorry = "--no-sorry" in flags
+    with_paper = "--with-paper" in flags
+    dry_run = "--dry-run" in flags
+    stage: str | None = None
+    since_ref: str | None = None
+    code_dirs: list[Path] = []
+    i = 0
+    while i < len(flags):
+        tok = flags[i]
+        if tok == "--stage" and i + 1 < len(flags):
+            stage, i = flags[i + 1], i + 2
+        elif tok == "--since" and i + 1 < len(flags):
+            since_ref, i = flags[i + 1], i + 2
+        elif tok == "--code" and i + 1 < len(flags):
+            code_dirs.append(Path(flags[i + 1]))
+            i += 2
+        else:
+            i += 1
+
+    checks_run: list[str] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    prog_p = root / "program.json"
+    if prog_p.is_file():
+        checks_run.append("program")
+        pm = _load_skill("research-gate", "program")
+        chk = pm.check_program(prog_p, root=root)
+        if not chk.get("ok"):
+            errors.extend(f"program: {e}" for e in (chk.get("errors") or []))
+
+    paper_target = (target.parent if (target and target.is_file()) else target) or (Path(ws["paper_dir"]) if ws.get("paper_dir") else None)
+    if paper_target and paper_target.is_dir() and any(paper_target.rglob("*.tex")):
+        checks_run.extend(["paper_gate", "manuscript_formal"])
+        pg = _load_skill("paper-write", "paper_gate")
+        cfg = pg.load_config(paper_target)
+        srcs = pg.load_sources(paper_target, cfg)
+        rep = pg.Report()
+        pg.check_refs_and_cites(paper_target, srcs, rep)
+        pg.check_tex_syntax_and_host_leaks(srcs, rep)
+        pg.check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not no_sorry)
+        errors.extend(f"gate: {e}" for e in rep.errors)
+        warnings.extend(f"gate: {w}" for w in rep.warnings)
+        mf = _load_skill("paper-write", "manuscript_formal")
+        f_errs, f_stats = mf.verify_manuscript(paper_target, allow_placeholders=not no_sorry, no_sorry=no_sorry)
+        errors.extend(f"formal: {e}" for e in f_errs)
+        warnings.extend(f"formal: {w}" for w in (f_stats.get("warnings") or []))
+
+        if stage or since_ref or ws.get("polish_snapshot"):
+            checks_run.append(f"stage_diff({stage or 'language'})")
+            pd = _load_skill("paper-write", "polish_diff")
+            try:
+                if since_ref:
+                    dres = pd.compare_git_ref(paper_target, since_ref, stage=stage or "language")
+                elif ws.get("polish_snapshot"):
+                    dres = pd.check_polish_snapshot(paper_target, Path(ws["polish_snapshot"]), stage=stage or "language")
+                else:
+                    dres = pd.compare_git_ref(paper_target, "HEAD", stage=stage or "language")
+                errors.extend(f"diff: {e}" for e in (dres.get("errors") or []))
+                warnings.extend(f"diff: {w}" for w in (dres.get("warnings") or []))
+            except (OSError, RuntimeError, ValueError) as exc:
+                warnings.append(f"stage_diff skipped: {exc}")
+
+    code_audit_info = None
+    if code_dirs:
+        checks_run.append("code_audit")
+        rp = _load_skill("paper-write", "review_panel")
+        ca_out = rds_workspace.make_run_dir(pdir, "code_audit")
+        code_audit_info = rp.run_code_audit(
+            code_dirs, out_dir=ca_out, paper_target=(paper_target if with_paper else None), dry_run=dry_run,
+        )
+        if not dry_run and code_audit_info.get("blocking_count", 0) > 0:
+            warnings.append(f"code-audit flagged {code_audit_info['blocking_count']} critical/major issue(s) -> {ca_out / 'code_audit_summary.json'}")
+
+    payload = {
+        "ok": not errors,
+        "project_root": str(root),
+        "paper_dir": str(paper_target) if paper_target else None,
+        "checks_run": checks_run,
+        "errors": errors,
+        "warnings": warnings,
+        "code_audit": code_audit_info,
+    }
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    else:
+        status = "PASS" if payload["ok"] else "FAIL"
+        print(f"RDS VERIFY [{status}] checks={','.join(checks_run) or 'none'} errors={len(errors)} warnings={len(warnings)}")
+        for e in errors[:20]:
+            print(f"  ERROR: {e}")
+        for w in warnings[:15]:
+            print(f"  WARN : {w}")
+    return 0 if payload["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help", "help"):
@@ -526,6 +612,8 @@ def main(argv: list[str] | None = None) -> int:
     cmd, rest = args[0].lower(), args[1:]
     if cmd == "status":
         return _load_script("rds_status").main(rest)
+    if cmd == "verify":
+        return _cmd_verify(rest)
     if cmd == "hub":
         return _load_path("rds_research_hub", REPO_ROOT / "extras" / "ops" / "research_hub.py").main(rest)
     if cmd == "taste":

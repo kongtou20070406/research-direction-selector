@@ -554,7 +554,7 @@ def run_agent_exec(
     if active == "openai-http" and runner is subprocess.run:
         return _run_openai_http(prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=timeout)
     call_kwargs = dict(run_kwargs)
-    if active == "claude" and runner is subprocess.run:
+    if cwd and Path(cwd).is_dir():
         call_kwargs.setdefault("cwd", str(cwd))
 
     cur_cmd, cur_model = list(cmd), (model or "").strip()

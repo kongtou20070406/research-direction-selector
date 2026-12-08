@@ -265,6 +265,79 @@ def check_theory_and_symbols(
     return errors
 
 
+_PROV_SKIP_DIRS = frozenset({"node_modules", "venv", ".venv", "env", "site-packages", "__pycache__", ".gate_cache", ".git"})
+
+
+def _check_json_cis(node, file_label: str, trail: str, errors: list[str], warnings: list[str]) -> int:
+    """Recursively verify ci95/ci intervals: lo <= hi and lo <= point <= hi."""
+    checked = 0
+    if isinstance(node, dict):
+        ci = node.get("ci95") if "ci95" in node else node.get("ci")
+        if isinstance(ci, list) and len(ci) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in ci):
+            lo, hi = float(ci[0]), float(ci[1])
+            checked += 1
+            if lo > hi + 1e-9:
+                errors.append(f"PROV-CI-INVERTED {file_label}::{trail}: inverted CI [{lo}, {hi}]")
+            for pk in ("point", "mean", "value", "tau_b", "point_tau_b", "acc", "rmse"):
+                val = node.get(pk)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    pt = float(val)
+                    if pt < lo - 1e-6 or pt > hi + 1e-6:
+                        msg = f"PROV-POINT-OUTSIDE-CI {file_label}::{trail}.{pk}={pt} outside CI [{lo}, {hi}]"
+                        n_eff = node.get("n_models", node.get("n", 99))
+                        if isinstance(n_eff, (int, float)) and n_eff <= 10:
+                            warnings.append(msg)
+                        else:
+                            errors.append(msg)
+                    break
+        for k, v in node.items():
+            checked += _check_json_cis(v, file_label, f"{trail}.{k}" if trail else str(k), errors, warnings)
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            checked += _check_json_cis(v, file_label, f"{trail}[{i}]", errors, warnings)
+    return checked
+
+
+def check_results_provenance(paper_dir: Path) -> tuple[list[str], list[str], dict]:
+    """Audit results/*.json (and RESULTS.json) for CI interval consistency and unreferenced stale result files."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    res_dir = paper_dir / "results"
+    json_files: list[Path] = sorted(res_dir.rglob("*.json")) if res_dir.is_dir() else []
+    root_res = paper_dir / "RESULTS.json"
+    if root_res.is_file() and root_res not in json_files:
+        json_files.append(root_res)
+
+    ci_checked = 0
+    for jf in json_files:
+        if jf.name == "number_provenance.json":
+            continue
+        rel = jf.relative_to(paper_dir).as_posix()
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            errors.append(f"PROV-BAD-JSON {rel}: {exc}")
+            continue
+        ci_checked += _check_json_cis(data, rel, "", errors, warnings)
+
+    # Advisory check for unreferenced stale JSONs under results/
+    res_only = [jf for jf in json_files if res_dir.is_dir() and res_dir in jf.parents and jf.name != "number_provenance.json"]
+    if res_only:
+        hay_parts: list[str] = []
+        for p in paper_dir.rglob("*"):
+            if not p.is_file() or any(part in _PROV_SKIP_DIRS or part.startswith(".") for part in p.relative_to(paper_dir).parts[:-1]):
+                continue
+            if p.suffix.lower() in {".tex", ".py"} or p.name == "number_provenance.json":
+                hay_parts.append(p.read_text(encoding="utf-8-sig", errors="ignore"))
+        haystack = "\n".join(hay_parts)
+        for jf in res_only:
+            if not re.search(rf"(?<![\w.-]){re.escape(jf.stem)}(?![\w-])", haystack):
+                rel = jf.relative_to(paper_dir).as_posix()
+                warnings.append(f"PROV-UNREFERENCED-RESULT {rel}: not referenced by any .tex, .py, or number_provenance.json (likely stale)")
+
+    return errors, warnings, {"result_jsons": len(json_files), "ci_intervals_checked": ci_checked}
+
+
 def verify_manuscript(
     draft_dir: Path,
     bindings_path: Path | None = None,
@@ -275,11 +348,15 @@ def verify_manuscript(
     code_refs: list[str] | None = None,
 ) -> tuple[list[str], dict]:
     errors: list[str] = []
+    warnings: list[str] = []
     en_dir = draft_dir / "sections_en" if (draft_dir / "sections_en").is_dir() else draft_dir
     zh_dir = draft_dir / "sections_zh"
     par_errs, stats = check_bilingual_parity(en_dir, zh_dir)
     errors.extend(par_errs)
     errors.extend(check_theory_and_symbols(draft_dir, lean_paths=lean_paths, code_refs=code_refs, no_sorry=no_sorry))
+    prov_errs, prov_warns, prov_stats = check_results_provenance(draft_dir)
+    errors.extend(prov_errs)
+    warnings.extend(prov_warns)
 
     tex_files = sorted(p for p in draft_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
     full_text = "\n\n".join(p.read_text(encoding="utf-8-sig", errors="replace") for p in tex_files)
@@ -293,7 +370,13 @@ def verify_manuscript(
         bindings = raw if isinstance(raw, list) else (raw.get("bindings") or [])
         errors.extend(check_algebraic_claims(full_text, bindings))
 
-    stats.update({"bindings": len(bindings), "pending_markers": pending, "errors": len(errors)})
+    stats.update({
+        "bindings": len(bindings),
+        "pending_markers": pending,
+        "errors": len(errors),
+        "warnings": warnings,
+        **prov_stats,
+    })
     return errors, stats
 
 
@@ -335,9 +418,11 @@ def main(argv: list[str] | None = None) -> int:
         ddir, args.ledger_bindings, allow_placeholders=args.allow_placeholders,
         no_sorry=args.no_sorry, lean_paths=args.lean or None, code_refs=args.code_ref or None,
     )
-    print(f"MANUSCRIPT_FORMAL {'PASS' if not errors else 'FAILED'}: sections={stats['sections']} eqs={stats['display_eqs']} tables={stats['tables']} bindings={stats['bindings']} pending={stats['pending_markers']} errors={stats['errors']}")
+    print(f"MANUSCRIPT_FORMAL {'PASS' if not errors else 'FAILED'}: sections={stats['sections']} eqs={stats['display_eqs']} tables={stats['tables']} bindings={stats['bindings']} ci_checked={stats.get('ci_intervals_checked', 0)} pending={stats['pending_markers']} errors={stats['errors']} warnings={len(stats.get('warnings') or [])}")
     for e in errors:
         print(f"  - {e}")
+    for w in (stats.get("warnings") or []):
+        print(f"  WARN: {w}")
     return 0 if not errors else 1
 
 

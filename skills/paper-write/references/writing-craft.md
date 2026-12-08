@@ -17,7 +17,7 @@ Match framing to evidence — never force a `"We propose Method-X"` wrapper onto
 | Systems | Bottleneck on realistic workload | Measured bottleneck -> design -> end-to-end gain | Speed/cost gain + component attribution |
 
 - **One question, accurate pitch (`Claim == Evidence`)**: State stakes before math; neither inflate (`Claim > Evidence`) nor undersell 3-seed wins (`Claim < Evidence`). State cross-zero 95% CIs plainly as null.
-- **Gate 1 (2-min Human Pitch Check)**: Before drafting the full body, run `rds pitch [--image fig1.png]` (`review_panel.py --mode pitch`) on Title + Abstract + Fig. 1 and compare the Lead's 5-sentence plain-language summary in chat against the reviewer's `plain_essence`. If they describe different findings or flag `exhibit_gaps`, fix experiments/spine first.
+- **Gate 1 (Pitch)**: Run `rds pitch [--author-claim "..."] [--image fig1.png]` inside an isolated temp dir before drafting the body; if `claim_alignment_warning` fires or `exhibit_gaps` remain, fix experiments/spine first.
 
 ## 2. Section-by-Section Craft
 
@@ -56,8 +56,6 @@ One idea per sentence (12–22 EN words / 15–28 Han chars), subject & verb upf
 
 ## Calm Revision Discipline
 
-- **Three Human-in-the-Loop Gates (max 2 review rounds)**:
-  1. **Gate 1 (Pitch)**: `review_panel.py --mode pitch` + Lead vs. reviewer `plain_essence` check before drafting full body.
-  2. **Gate 2 (Evidence vs. Prose Triage)**: After `review_panel.py`, human decides which Bucket A (`[EVIDENCE]`) items return to `research-gate` (freeze prose while running experiments) vs. which Bucket B (`[STORY/PROSE]`) items proceed to polish. Never answer missing controls by stapling caveats.
-  3. **Gate 3 (Polish Lock & Pairwise Check)**: After pure polish, run `paper_gate.py --polish-diff <git_ref>` (0 drift in tables/math/cites/unexplained numbers) and `review_panel.py --compare <old>` (random `DRAFT A/B` + `soundness_regression`); human decides keep, partial revert, or freeze (never auto `git reset`).
+- **Three Human Gates (max 2 rounds)**: (1) **Pitch**: `rds pitch --author-claim "..."`; (2) **Isolated Review & Code Audit**: run `rds review --mode code-audit --code <dir> --with-paper` before freezing `RESULTS.json`, then `rds review` (`paper.tex` + `.bib`, `rw_sha256` reuse), triaging `[EVIDENCE]` vs. `[STORY/PROSE]` and blocking `[science]` caveats without evidence changes (`--stage science`); (3) **Stage Lock & 3->5 Ratchet**: `rds verify --stage language` + `rds review --compare [old]` (`wins - losses >= 2`, 3->5 escalation, simplicity tie-break at 5 with 0 regressions; human decides keep/revert).
+- **Statistical selection hygiene**: Delete knobs/ablations only by paired-difference 95% CIs (same items & seeds), and confirm any swept headline once on held-out data or fresh seeds before freezing tables.
 - **Delete audit scars & keep load-bearing anchors**: Cut `locally archived` / `Card N`; verify rounded prose vs. tables (`0.074` -> `about 0.07 below`, never `within 0.07`); sync EN + ZH, then run a **30-second Page 1–2 cold-read** (central question, 3-step chain, `Claim == Evidence`, zero workflow leaks).

@@ -70,27 +70,28 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 ## 4. Canonical CLI Reference (Verified in CI by `tests/test_doc_hygiene.py`)
 
 ```bash
-# 0. AI-first tool belt (`rds` CLI — AI invokes silently with zero manual paths; researcher just chats)
+# 0. AI-first tool belt (`rds` CLI — Core 5 Obelisk-style verbs first; all specialist verbs directly callable)
 rds status --ai                     # 10-second Decision Card pulse: GOAL/BELIEFS, defects, requires_human & next step
+rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit
+rds review [--mode pitch|review|freeze|code-audit] [--compare [old]] [--with-paper] [--blank] # True-isolated blind review & 3->5 ratchet
 rds hub [--vault DIR] [--open]      # Build unified 4-tab local Research Hub webpage (00-科研指挥台.html, 0 LLM tokens)
 rds taste [-q QUERY] [--compact]    # Show primary-source Scientific Taste Constitution + un-truncated empirical anchors
 rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
 rds flow <falsify|split|verify|panel|map> # Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
-rds program <check|rollup|split|seal-run|calibrate> # 4-state proposition DAG, GOAL split & atomic run_spec
+rds program <check|rollup|split|seal-run|calibrate> # 4-state proposition DAG, GOAL split & atomic run_spec (`--eval-file`)
 rds probe [--train/--eval|--check-stall-history] # Data shortcut, tuning-stall, OOF & TABLE_PLAN probe
 rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN # Proofline 3x pre-run efficiency loop
-rds resources [--json]              # Auto-probe device CPU/RAM/GPU & print everyday-use guardrails
+rds resources [--bench] [--json]    # Auto-probe device CPU/RAM/GPU, optional measured TFLOP/s & stage_timer summary
 rds cadence [target] [--json]       # Optional HoloCadence-1D non-blocking paragraph cadence advisory
-rds migrate [dir] [--report-json|--apply] # Inspect or safely migrate a legacy project to RDS v8.1
+rds migrate [dir] [--report-json|--apply] # Inspect or safely migrate a legacy project to RDS v8.2
 rds share [args...]                 # Export/verify lightweight collaborator share repo
 rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)
 rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS alerts, advisory default + 429 failover)
 rds proxy [list|switch|heal] [--ai] # Clash/Mihomo per-domain route tracer & opt-in Selector node switcher/healer
-rds pitch                           # Gate 1: Page-1 cold-read pitch check (1 LLM call)
-rds review [--compare] [--blank]    # Gate 2/3: blind review, A/B compare, or isolated blank bundle
-rds polish-start && rds polish-check --compare --json   # Single-call fact lock + optional blind A/B compare
-rds gate [--fix] [--no-sorry]       # Deterministic manuscript, bib, PDF hygiene & squeeze gate
+rds pitch [--author-claim "..."] [--image fig1.png] # Gate 1: Page-1 cold-read pitch alignment check
+rds polish-start && rds polish-check --stage language --compare --json # Stage-locked fact check + 3->5 blind A/B compare
+rds gate [--fix] [--no-sorry]       # Deterministic manuscript, bib, unescaped %, host-path & PDF hygiene gate
 rds typeset --snapshot              # Lock prose tokens before batched LaTeX layout pass (--verify after)
 rds fig audit fig.png               # Physical/PDF figure gate (`rds fig html` / `rds fig tikz`)
 rds bib --fix-dblp --offline        # Format .bib to concise DBLP style (drop --offline to verify DOIs)
