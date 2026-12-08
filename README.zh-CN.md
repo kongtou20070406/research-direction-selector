@@ -63,7 +63,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 如果你已有旧版 RDS 项目（例如沿用 `proved`/`partial` 旧状态、`GOAL.md` 里混有流程门禁、或还在手填 `cards/` 实验卡），把下面这段话直接发给任意编程 Agent——它会先零改动盘点差异，向你一次确认，再带备份完成无损升级（绝不自动改 `GOAL.md`，也不删历史实验卡）：
 
 ```text
-请帮我把旧科研项目 <项目目录> 安全升级并接入新版 RDS 工作流（v8.2）：
+请帮我把旧科研项目 <项目目录> 安全升级并接入新版 RDS 工作流（v8.3）：
 1. 先运行零改动诊断 `rds migrate <项目目录> --report-json`，检查 `program.json` 旧状态、`.agents/brief.json`、旧版 `cards/` 实验卡，以及 `GOAL.md` 中是否混入了流程门禁条款。
 2. 用三句话向我汇总现状，并在同一条回复里确认三件事：
    - 是否把 `program.json` 旧状态无损规范为严格四态（`confirmed / falsified / unproven / out_of_domain`，其中 `partial` 映射为 `unproven` 绝不误判为证伪），并在 `.agents/brief.json` 开启 Proofline `3×` 理论下界效率闭环（`>=15 分钟` 运行生效）？
@@ -94,7 +94,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 1. **主模型主见与独立判断（反迎合）：** 主模型先基于物理/数学机理形成独立判断，再看协作者输出或回应引导性追问；协作者只交可核验原始证据（测试、反例、Z3/Lean 证书），不替主模型拍板；遇到与已证实禁区或简洁性冲突的方案，主模型坦诚反驳并给出反例或替代路径。
 2. **代码纯净度与数值等价（`reference/` 与 `engine/` 分离）：** 核心模型用极简原生 PyTorch 留在 `reference/`（一分钟可逐行对应论文公式）；设备相关的 `Triton`/`CUDA`/`torch.compile` 提速算子隔离进 `engine/`，并强制通过前向与反向数值等价门禁。
 3. **理论绑定与原典科学品味：** 正文定理与表格由 `manuscript_formal.py` 机械核验 `RESULTS.json` 绑定、95% CI 方向与 `code_ref`；全舰队共享名人原典品味宪法（`rds taste`）与不截断的实证反默认锚点。
-4. **极低认知负担与一体式本地工作台：** 人类可见项目面压成 3 个文件（`GOAL.md`、`BELIEFS.md`、`RESULTS.json`），可选钩子只注入完整增量锚点，`rds hub` 一键生成离线四标签一体化本地网页（`00-科研指挥台.html`）。
+4. **极低认知负担与人机同源工作台：** 人类可见项目面压成 3 个文件（`GOAL.md`、`BELIEFS.md`、`RESULTS.json`），`rds hub` 编译唯一真源 `.rds/hub_state.json`，同步无损投影为 Obsidian 原生 Markdown（`00-科研总览.md`、`00-知识与反默认索引.md`、各课题带围栏保护手写区的 `00-总览（先看这页）.md`）、四标签网页（`00-科研指挥台.html`）以及 AI `rds status --ai [--all]`，确保你看到的与 AI 看到的逐字段一致。
 
 后续开发纲领（分层边界：核心 `scripts/`、领域 `skills/`、可选个人运维与协作 `extras/ops/` 与 `extras/collab/`，CI 体积预算与命令速查）见 [CHARTER.md](CHARTER.md)。
 

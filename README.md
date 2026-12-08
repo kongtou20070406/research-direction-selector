@@ -63,7 +63,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 If you already have an older RDS project (with legacy `proved`/`partial` statuses, workflow gates inside `GOAL.md`, or manual `cards/` markdown templates), paste the prompt below—your agent will inspect it read-only first, confirm changes in one turn, and upgrade cleanly without touching `GOAL.md` or deleting historical cards:
 
 ```text
-Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.2) safely:
+Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.3) safely:
 1. Run `rds migrate <path/to/project> --report-json` (read-only) to inspect legacy `program.json` statuses, `.agents/brief.json`, legacy `cards/`, and any workflow-gate lines mixed into `GOAL.md`.
 2. Summarize the findings in 3 short bullets and ask me once to confirm:
    - Normalize legacy `program.json` statuses into strict four-state (`confirmed / falsified / unproven / out_of_domain`, mapping `partial -> unproven` without falsely marking anything falsified) and enable the Proofline 3x pre-run efficiency loop (`>=15 min` runs)?
@@ -94,7 +94,7 @@ In day-to-day work, you **never need to type CLI commands**—you simply talk to
 1. **Lead intellectual independence (anti-sycophancy):** The Lead model forms a mechanism-grounded prior before reading worker outputs or agreeing with leading prompts, demands raw verifiable evidence (tests, counterexamples, Z3/Lean certificates) instead of worker verdicts, and pushes back candidly when an idea conflicts with proven dead ends or simplicity.
 2. **Code purity & parity (`reference/` vs. `engine/`):** Keep core models in minimal, readable native PyTorch under `reference/` (1:1 with paper equations). Isolate hardware-specific `Triton`/`CUDA`/`torch.compile` optimizations in `engine/` behind forward+backward numerical parity gates.
 3. **Theory, prose & primary-source taste discipline:** Every main-text theorem carries plain intuition, algebraic `RESULTS.json` bindings, and `code_ref` checks via `manuscript_formal.py`; all reviewers and workers share verbatim primary-source scientific aphorisms (`rds taste`) and un-truncated empirical counter-intuition anchors.
-4. **Low cognitive load & unified local hub:** Human-facing project state stays in 3 files (`GOAL.md`, `BELIEFS.md`, `RESULTS.json`), optional `skill_router.py` / `experience_brief.py` inject compact context without truncation, and `rds hub` renders one offline 4-tab local cockpit webpage (`00-科研指挥台.html`).
+4. **Low cognitive load & human-AI single source of truth:** Human-facing project state stays in 3 files (`GOAL.md`, `BELIEFS.md`, `RESULTS.json`), and `rds hub` compiles one canonical `.rds/hub_state.json` projected identically into Obsidian Markdown (`00-科研总览.md`, `00-知识与反默认索引.md`, per-project fenced `00-总览（先看这页）.md`), the 4-tab HTML cockpit (`00-科研指挥台.html`), and AI `rds status --ai [--all]` with zero drift.
 
 Development Charter (layer boundaries: core `scripts/`, domain `skills/`, optional personal ops/collab in `extras/ops/` & `extras/collab/`, CI size budgets, and CLI reference) lives in [CHARTER.md](CHARTER.md).
 

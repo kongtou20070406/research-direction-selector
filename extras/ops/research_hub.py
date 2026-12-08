@@ -21,11 +21,13 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_profile  # noqa: E402
+import rds_resources  # noqa: E402
 import rds_taste  # noqa: E402
 
 _OPS_DIR = Path(__file__).resolve().parent
 if str(_OPS_DIR) not in sys.path:
     sys.path.insert(0, str(_OPS_DIR))
+import research_hub_md  # noqa: E402
 from research_hub_view import render_hub_html  # noqa: E402
 
 PAGE_HTML = "00-科研指挥台.html"
@@ -712,10 +714,12 @@ def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
         role = str(cfg.get("role") or "research")
         mode = str(cfg.get("mode") or role)
         status = str(cfg.get("status") or "active")
+        paper_dirs = [str(d) for d in _as_list(cfg.get("paper_dirs"))]
         items.append({
             "name": str(name),
             "role": role,
             "role_zh": _ROLE_ZH.get(role, role),
+            "mode": mode,
             "mode_zh": _MODE_ZH.get(mode, mode),
             "status": status,
             "status_zh": _STATUS_ZH.get(status, status),
@@ -723,10 +727,14 @@ def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
             "ddl_zh": ddl_zh,
             "days_left": days_left,
             "description": str(cfg.get("description") or "").strip(),
+            "goal": research_hub_md.extract_goal_line(root) if (is_root_owner and root and root.is_dir()) else "",
             "focus": focus,
             "constraints": [str(c) for c in _as_list(cfg.get("constraints"))][:3],
             "root": str(root) if root else "",
-            "paper_dirs": [str(d) for d in _as_list(cfg.get("paper_dirs"))],
+            "library": str(cfg.get("library") or "").strip(),
+            "paper_dirs": paper_dirs,
+            "paper_gate": research_hub_md.extract_paper_gate_line(vault, root if is_root_owner else None, paper_dirs),
+            "recent_runs": research_hub_md.find_recent_run_specs(root if is_root_owner else None),
         })
 
     items.sort(key=lambda x: (
@@ -798,7 +806,7 @@ def _load_programs(projects: list[dict]) -> list[dict]:
                 "id": str(p.get("id") or ""),
                 "parent": str(p.get("parent") or ""),
                 "title": str(p.get("title") or p.get("statement") or p.get("claim") or ""),
-                "status": str(p.get("status") or "open").lower(),
+                "status": research_hub_md.normalize_prop_status(p.get("status")),
                 "in_focus": bool(p.get("in_focus") or str(p.get("id") or "") in focus_ids),
             }
             for p in (data.get("propositions") or [])
@@ -806,8 +814,9 @@ def _load_programs(projects: list[dict]) -> list[dict]:
         ]
         by_path[rp] = {
             "project": pr["name"],
-            "north_star": str(data.get("north_star") or data.get("goal") or ""),
+            "north_star": research_hub_md.north_star_text(data.get("north_star") or data.get("goal")),
             "focus_ids": focus_ids,
+            "counts": research_hub_md.count_four_state(props),
             "propositions": props,
         }
     return list(by_path.values())
@@ -850,10 +859,17 @@ def collect_hub_payload(vault: Path, *, today: _dt.date | None = None, include_l
     programs = _load_programs(projects)
     pdfs = _find_pdfs(vault, projects)
     taste_raw = rds_taste.load_taste_text()
+    try:
+        rg = rds_resources.resolve_active_guard(rds_profile.load_profile()).get("guard") or {}
+    except Exception:
+        rg = {}
     return {
+        "schema": "rds-hub-state/v1",
         "vault_name": vault.name,
+        "vault_root": str(vault.resolve()),
         "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "today": today.isoformat(),
+        "resource_guard": rg,
         "projects": projects,
         "knowledge": knowledge,
         "colab": colab,
@@ -868,10 +884,20 @@ def collect_hub_payload(vault: Path, *, today: _dt.date | None = None, include_l
     }
 
 
-def write_hub(vault: Path, *, out: Path | None = None, today: _dt.date | None = None, open_browser: bool = False) -> Path:
-    """Build and atomically write the unified single-file local Research Hub webpage."""
+def write_hub(
+    vault: Path,
+    *,
+    out: Path | None = None,
+    today: _dt.date | None = None,
+    open_browser: bool = False,
+    write_md: bool = True,
+) -> Path:
+    """Build and atomically write canonical `hub_state.json`, HTML cockpit, and Obsidian Markdown projections."""
     vault = vault.resolve()
     payload = collect_hub_payload(vault, today=today)
+    research_hub_md.write_hub_state(vault, payload)
+    if write_md:
+        research_hub_md.write_markdown_views(vault, payload)
     target = (out or (vault / PAGE_HTML)).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(".html.tmp")
@@ -882,10 +908,9 @@ def write_hub(vault: Path, *, out: Path | None = None, today: _dt.date | None = 
     return target
 
 
-def write_dashboard(vault: Path, *, today: _dt.date | None = None, html_only: bool = True) -> Path:
+def write_dashboard(vault: Path, *, today: _dt.date | None = None, html_only: bool = False) -> Path:
     """Drop-in compatibility entry point for legacy command_center / nightly_vault callers."""
-    del html_only
-    return write_hub(vault, today=today)
+    return write_hub(vault, today=today, write_md=not html_only)
 
 
 def _default_vault() -> Path | None:
@@ -894,15 +919,16 @@ def _default_vault() -> Path | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Build the unified single-file local Research Hub webpage (0 LLM tokens).")
+    ap = argparse.ArgumentParser(description="Build canonical hub_state.json + Obsidian Markdown projections + HTML Research Hub.")
     ap.add_argument("--vault", type=Path, default=None, help="Obsidian/research vault directory.")
     ap.add_argument("--out", type=Path, default=None, help="Output HTML path (default: <vault>/00-科研指挥台.html).")
     ap.add_argument("--today", default=None, help="Override today date (YYYY-MM-DD).")
     ap.add_argument("--open", action="store_true", help="Open generated page in default browser.")
-    ap.add_argument("--json", action="store_true", help="Print collected JSON payload instead of writing HTML.")
-    ap.add_argument("--skip-colab", action="store_true", help="Accepted for legacy nightly_vault compatibility.")
-    ap.add_argument("--with-md", action="store_true", help="Accepted for legacy nightly_vault compatibility.")
-    ap.add_argument("--html-only", action="store_true", help="Accepted for legacy command_center compatibility.")
+    ap.add_argument("--json", action="store_true", help="Print collected JSON payload instead of writing files.")
+    ap.add_argument("--no-md", action="store_true", help="Skip generating Obsidian Markdown projections.")
+    ap.add_argument("--skip-colab", action="store_true", help="Skip Colab state inclusion (legacy compatibility).")
+    ap.add_argument("--with-md", action="store_true", help="Explicitly write Markdown projections (now default).")
+    ap.add_argument("--html-only", action="store_true", help="Write HTML + hub_state.json without Markdown files.")
     ap.add_argument("--notify-run", default=None, help="Accepted for legacy after_run compatibility.")
     ap.add_argument("--run-status", default=None, help="Accepted for legacy after_run compatibility.")
     ap.add_argument("--run-summary", default=None, help="Accepted for legacy after_run compatibility.")
@@ -917,10 +943,14 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         ap.error(f"invalid --today date (expected YYYY-MM-DD): {exc}")
     if args.json:
-        print(json.dumps(collect_hub_payload(vault, today=today_d), ensure_ascii=False, indent=2))
+        payload = collect_hub_payload(vault, today=today_d)
+        if args.skip_colab:
+            payload["colab"] = {}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
-    out_path = write_hub(vault, out=args.out, today=today_d, open_browser=args.open)
-    print(f"RESEARCH HUB READY -> {out_path}")
+    want_md = (not args.no_md) and (not args.html_only or args.with_md)
+    out_path = write_hub(vault, out=args.out, today=today_d, open_browser=args.open, write_md=want_md)
+    print(f"RESEARCH HUB READY -> {out_path} (state={vault / research_hub_md.STATE_REL}, md={want_md})")
     return 0
 
 

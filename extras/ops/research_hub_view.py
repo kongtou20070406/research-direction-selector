@@ -216,13 +216,16 @@ function renderOverview() {
     <div style="display:flex;flex-wrap:wrap;gap:6px">${leases.map(l => `<span class="tag ok">${esc(l.gpu)} · ${esc(l.account)}（${l.active_jobs} 任务）</span>`).join('')}</div>
   </div>` : '';
 
+  const RG = D.resource_guard || null;
+  const guardNote = RG && RG.max_cpu_threads ? `<div class="muted" style="font-size:12px;margin-top:6px">日常红线：CPU 上限 ${RG.max_cpu_threads}/${RG.cpu_logical} 线程（${esc(RG.process_priority || 'below_normal')}） · 显存上限 ${RG.vram_fraction}（预留 ≥ ${RG.min_free_vram_gb} GB）</div>` : '';
   const gpuHtml = LG ? `<div class="gpu-strip">
     <div class="row-top">
       <div><b>本地 ${esc(LG.name)}</b> <span class="tag ${LG.tone}">${esc(LG.status_zh)}</span></div>
       <div class="mono">占用 ${LG.util_pct != null ? fmt(LG.util_pct, 0)+'%' : '—'} · 显存 ${LG.mem_used_gb ?? '—'} / ${LG.mem_total_gb ?? '—'} GB · ${LG.temp_c ?? '—'}°C</div>
     </div>
     <div class="bar-track"><div class="bar-fill ${LG.tone}" style="width:${Math.min(100, LG.mem_pct || 0).toFixed(1)}%"></div></div>
-  </div>` : '';
+    ${guardNote}
+  </div>` : (guardNote ? `<div class="gpu-strip">${guardNote}</div>` : '');
 
   const qRows = Q.accounts || [];
   const aiQuotaHtml = qRows.length ? qRows.map(a => {
@@ -364,12 +367,15 @@ function renderTree() {
   const progsHtml = D.programs.map(pg => {
     const hasFocus = pg.propositions.some(p => p.in_focus);
     const list = (treeMode === 'focus' && hasFocus) ? pg.propositions.filter(p => p.in_focus) : pg.propositions;
-    const proved = pg.propositions.filter(p => p.status === 'proved' || p.status === 'done').length;
-    const stMap = {proved:['已证实','ok'], done:['已完成','ok'], falsified:['已证伪','err'], active:['进行中','info'], open:['待检验',''], blocked:['受阻','warn'], retired:['已搁置','']};
+    const confirmed = pg.propositions.filter(p => ['confirmed','proved','done','supported','pass'].includes(p.status)).length;
+    const unproven = pg.propositions.filter(p => ['unproven','partial','open','active','blocked'].includes(p.status)).length;
+    const falsified = pg.propositions.filter(p => ['falsified','refuted','fail'].includes(p.status)).length;
+    const ood = pg.propositions.filter(p => p.status === 'out_of_domain').length;
+    const stMap = {confirmed:['已证实','ok'], proved:['已证实','ok'], done:['已证实','ok'], unproven:['待证','info'], partial:['待证','info'], open:['待证','info'], active:['进行中','info'], blocked:['受阻','warn'], falsified:['已证伪','err'], out_of_domain:['超域','warn'], retired:['已归档','']};
     return `<div class="card">
       <div class="card-h">
         <h2>${esc(pg.project)} · 研究树</h2>
-        <span class="muted" style="font-size:12px">已证实 ${proved} / ${pg.propositions.length}</span>
+        <span class="muted" style="font-size:12px">已证实 ${confirmed} · 待证 ${unproven} · 证伪 ${falsified}${ood ? ' · 超域 ' + ood : ''} / ${pg.propositions.length}</span>
       </div>
       <div class="card-b">
         ${pg.north_star ? `<div style="margin-bottom:10px;font-size:13px"><b>北极星：</b>${esc(pg.north_star)}</div>` : ''}
