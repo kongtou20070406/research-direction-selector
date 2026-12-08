@@ -888,9 +888,10 @@ def collect_hub_payload(vault: Path, *, today: _dt.date | None = None, include_l
     pdfs = _find_pdfs(vault, projects)
     taste_raw = rds_taste.load_taste_text()
     try:
-        rg = rds_resources.resolve_active_guard(rds_profile.load_profile()).get("guard") or {}
+        res_info = rds_resources.resolve_active_guard(rds_profile.load_profile())
+        rg, sg = res_info.get("guard") or {}, res_info.get("storage") or {}
     except Exception:
-        rg = {}
+        rg, sg = {}, {}
     return {
         "schema": "rds-hub-state/v1",
         "vault_name": vault.name,
@@ -898,6 +899,7 @@ def collect_hub_payload(vault: Path, *, today: _dt.date | None = None, include_l
         "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "today": today.isoformat(),
         "resource_guard": rg,
+        "storage_guard": sg,
         "projects": projects,
         "knowledge": knowledge,
         "colab": colab,

@@ -293,6 +293,20 @@ function renderOverview() {
     </tr>`;
   }).join('');
 
+  const SG = D.storage_guard || {};
+  const diskHtml = (SG.volumes && SG.volumes.length) ? `<div class="gpu-box" style="margin-top:8px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+      <b style="font-size:12.5px">本机磁盘分级与余量</b>
+      ${(SG.alerts && SG.alerts.length) ? `<span class="tag err">${SG.alerts.length} 项告警</span>` : `<span class="tag ok">正常</span>`}
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px">${SG.volumes.slice(0,4).map(v => {
+      const pctFree = v.total_gb > 0 ? (v.free_gb / v.total_gb * 100) : 0;
+      const tone = v.free_gb < 50 ? 'err' : (pctFree < 15 ? 'warn' : 'info');
+      return `<span class="tag ${tone} mono">${esc(v.mount)} ${esc(v.media)} 剩 ${fmt(v.free_gb,0)}/${fmt(v.total_gb,0)}GB</span>`;
+    }).join('')}</div>
+    <div class="muted mono" style="font-size:11.5px">热权重(${esc(SG.hot_media||'SSD')}): ${esc(SG.hot_weights_root||'—')} · 冷归档(${esc(SG.cold_media||'HDD')}): ${esc(SG.cold_archive_root||'—')}</div>
+    ${(SG.alerts && SG.alerts.length) ? `<div style="color:var(--err);font-size:11.5px;margin-top:4px">⚠️ ${SG.alerts.map(esc).join('；')}</div>` : ''}
+  </div>` : '';
   const activeProjects = D.projects.filter(p => p.status === 'active');
   const archivedProjects = D.projects.filter(p => p.status !== 'active');
   const renderCriteriaStrip = gc => {
@@ -333,6 +347,7 @@ function renderOverview() {
           </div>
           ${colabAccHtml}
           ${gpuHtml}
+          ${diskHtml}
           ${leaseHtml}
         </div>
       </div>

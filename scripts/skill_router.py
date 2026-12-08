@@ -96,6 +96,15 @@ def _build_hook_parts(
     if brief:
         parts.append(brief)
 
+    if any(k in prof for k in ("rds_version", "local_resource_guard", "storage_guard", "vault")):
+        upg = rds_profile.check_upgrade_reinit(prof)
+        if upg.get("needed"):
+            miss = f" (missing: {', '.join(upg['missing_keys'])})" if upg.get("missing_keys") else ""
+            parts.append(
+                f"[RDS Upgrade] {upg['reason']}{miss}. Proactively guide the researcher through confirming new defaults "
+                f"and run `{upg['apply_cmd']}`."
+            )
+
     matches = match_skills(prompt)
     if matches:
         hdr = str(prof.get("skill_header") or "[Matched Skills]")
