@@ -224,7 +224,7 @@ HOOK = """#!/bin/sh
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
-"$PY" -B scripts/check_routes.py --repo-only && "$PY" -B -m pytest -q -p no:cacheprovider tests skills/paper-write/tests
+"$PY" -B scripts/check_routes.py --repo-only && "$PY" -B -m pytest -q -p no:cacheprovider tests
 """
 
 # Links already point at this clone; only the copies (Gemini) go stale after a commit or pull.

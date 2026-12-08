@@ -73,8 +73,9 @@ def _load_profile_file(path: Path | None) -> dict[str, Any]:
         return {}
 
 
-def load_profile() -> dict[str, Any]:
-    base = _load_profile_file(resolve_profile_path())
+def load_profile(path: str | Path | None = None) -> dict[str, Any]:
+    resolved_path = Path(path).expanduser() if path is not None else resolve_profile_path()
+    base = _load_profile_file(resolved_path)
     override = os.environ.get("RDS_LOCAL_OVERRIDES", "").strip()
     if override:
         local_path = Path(override).expanduser()

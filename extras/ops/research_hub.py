@@ -558,6 +558,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-colab", action="store_true", help="Accepted for legacy nightly_vault compatibility.")
     ap.add_argument("--with-md", action="store_true", help="Accepted for legacy nightly_vault compatibility.")
     ap.add_argument("--html-only", action="store_true", help="Accepted for legacy command_center compatibility.")
+    ap.add_argument("--notify-run", default=None, help="Accepted for legacy after_run compatibility.")
+    ap.add_argument("--run-status", default=None, help="Accepted for legacy after_run compatibility.")
+    ap.add_argument("--run-summary", default=None, help="Accepted for legacy after_run compatibility.")
     args = ap.parse_args(argv)
 
     vault = args.vault or _default_vault()
