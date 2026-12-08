@@ -85,6 +85,7 @@ def test_rule_mode_traces_colab_separately_from_ipinfo_and_flags_selector_pin():
     assert rep["ipinfo_differs_from_colab"] is True
     assert "ipinfo.io" in rep["ipinfo_warning"]
     assert any("Selector" in n for n in rep["notes"])
+    assert any("split-brain" in n for n in rep["notes"])
     assert rep["warnings"] == []
     # Healthy pools stay quiet in PreInvocation hook
     assert pp.brief_proxy_lines(snapshot=_sample_snapshot()) == []

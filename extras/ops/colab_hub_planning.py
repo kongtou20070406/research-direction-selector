@@ -28,6 +28,14 @@ STRATEGIES = ("primary-first", "balanced")
 
 RETAIN_TIERS = {"H100", "A100", "G4"}
 
+GPU_RANK = {"H100": 5, "A100": 4, "G4": 3, "L4": 2, "T4": 1}
+
+PRELAUNCH_RETRY_CODE = 74
+
+MAX_PRELAUNCH_RETRIES = 3
+
+COOLDOWN_TRANSPORT_SEC = 60
+
 LOCAL_MAX_TEMP_C = 80
 
 LOCAL_IDLE_MAX_UTIL = 15.0
@@ -57,6 +65,8 @@ _ERR_HINT_RE = re.compile(
 )
 _LOG_NOISE_RE = re.compile(
     r"^(?:\[SALVAGED\]|\[colab_runner\]\s*(?:remote worker exited\b|Artifact recovery failed|Stop failed|Remote cleanup failed|Poll command failed)"
+    r"|\[colab\]\s*(?:A new version of Colab CLI|Run 'colab update'|To silence this check)"
+    r"|\[pool\]\s*Switched Colab account\b"
     r"|Traceback \(most recent call last\):|File \".*\", line \d+|During handling of the above exception|The above exception was the direct cause|[~^]+$)"
 )
 _INFRA_NOTE_RE = re.compile(
@@ -303,12 +313,51 @@ def evaluate_lease_packing(gpu_tier, existing_workloads, candidate_workload, *, 
     return _live_packing_headroom(candidate_workload, live_metrics)
 
 
-def _live_packing_headroom(workload, metrics):
-    if metrics is not None:
-        if metrics["free_mib"] < _workload_vram(workload) * 1024 + 4096:
-            return False, "insufficient live VRAM headroom"
-        if max(metrics["gpu_util"], metrics["mem_util"]) > 75.0:
-            return False, "live GPU or memory utilization exceeds 75%"
+def lease_tier_admits(lease_gpu: str, requested_tiers: list[str], *, pack_high_gpu: bool = True) -> bool:
+    """Allow exact tier match or upward packing onto a higher-or-equal RETAIN_TIERS lease (never downgrade)."""
+    if lease_gpu in requested_tiers:
+        return True
+    if not (pack_high_gpu and lease_gpu in RETAIN_TIERS):
+        return False
+    req_ranks = [GPU_RANK[t] for t in requested_tiers if t in GPU_RANK]
+    if not req_ranks:
+        return False
+    return GPU_RANK.get(lease_gpu, 0) >= min(req_ranks)
+
+
+def parse_depends_on(raw: str) -> list[tuple[str, str]]:
+    """Parse comma-separated depends_on entries into [(mode, job_id), ...]; mode is 'ok' or 'any'."""
+    out: list[tuple[str, str]] = []
+    for item in str(raw or "").split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if tok.startswith("any:"):
+            jid = tok[4:].strip()
+            if jid:
+                out.append(("any", jid))
+        else:
+            out.append(("ok", tok))
+    return out
+
+
+def effective_local_idle_mem_mib(live_metrics: dict | None, base_max_mib: float = LOCAL_IDLE_MAX_MEM_MIB) -> float:
+    """Scale idle desktop VRAM tolerance proportionally on high-VRAM GPUs (25% cap up to 8 GiB)."""
+    total = float((live_metrics or {}).get("mem_total_mib", 0.0) or 0.0)
+    if total > 0:
+        return max(float(base_max_mib), min(0.25 * total, 8192.0))
+    return float(base_max_mib)
+
+
+def _live_packing_headroom(workload, metrics, *, require_live: bool = False):
+    if metrics is None:
+        if require_live:
+            return False, "live GPU probe unavailable; skipping lease"
+        return True, "co-packed on active lease"
+    if metrics["free_mib"] < _workload_vram(workload) * 1024 + 4096:
+        return False, "insufficient live VRAM headroom"
+    if max(metrics["gpu_util"], metrics["mem_util"]) > 75.0:
+        return False, "live GPU or memory utilization exceeds 75%"
     return True, "co-packed on active lease"
 
 
@@ -327,7 +376,8 @@ def evaluate_local_admission(existing_workloads, candidate_workload, live_metric
     mem_util = float(live_metrics.get("mem_util", 0.0))
     mem_used_mib = float(live_metrics.get("mem_used_mib", 0.0))
     if not existing_workloads:
-        if gpu_util > max_idle_util or mem_used_mib > max_idle_mem_mib:
+        idle_mem_cap = effective_local_idle_mem_mib(live_metrics, max_idle_mem_mib)
+        if gpu_util > max_idle_util or mem_used_mib > idle_mem_cap:
             return False, f"local GPU busy (util={gpu_util:.0f}%, mem={mem_used_mib:.0f}MiB)"
         if free_mib < need_mib + vram_reserve_mib:
             return False, f"insufficient local VRAM ({free_mib:.0f}MiB free, need {need_mib + vram_reserve_mib:.0f}MiB)"
@@ -819,12 +869,14 @@ def is_gpu_cooled_down(db, account, gpu, *, now_ts=None):
     return False, 0.0, ""
 
 
-def record_gpu_failure(db, account, gpu, reason, *, severe=False, entitlement=False, now_ts=None):
+def record_gpu_failure(db, account, gpu, reason, *, severe=False, entitlement=False, transport=False, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
     row = db.execute("SELECT fail_count FROM gpu_cooldowns WHERE account=? AND gpu=?", (account, gpu)).fetchone()
     count = (int(row["fail_count"]) if row else 0) + 1
     if entitlement:
         duration = float(COOLDOWN_ENTITLEMENT_SEC)
+    elif transport:
+        duration = float(min(300, COOLDOWN_TRANSPORT_SEC * (2 ** min(count - 1, 2))))
     else:
         base = COOLDOWN_SEVERE_BASE_SEC if severe else COOLDOWN_NOGPU_BASE_SEC
         cap = 1800 if severe else 900

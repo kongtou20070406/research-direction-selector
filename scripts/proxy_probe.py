@@ -34,6 +34,7 @@ DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 
 DEFAULT_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("colab", "colab.research.google.com"),
+    ("colab_runtime", "runtime.prod.r.colab.dev"),
     ("colab_api", "colab.pa.googleapis.com"),
     ("gemini", "generativelanguage.googleapis.com"),
     ("openai", "api.openai.com"),
@@ -43,7 +44,7 @@ DEFAULT_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("huggingface", "huggingface.co"),
     ("ipinfo", "ipinfo.io"),
 )
-CRITICAL_KEYS = frozenset({"colab", "gemini", "openai", "claude", "cursor", "github"})
+CRITICAL_KEYS = frozenset({"colab", "colab_runtime", "gemini", "openai", "claude", "cursor", "github"})
 
 _CTRL_RE = re.compile(r"^\s*external-controller\s*:\s*['\"]?([^'\"#\r\n]+)", re.M)
 _SEC_RE = re.compile(r"^\s*secret\s*:\s*['\"]?([^'\"#\r\n]*)", re.M)
@@ -206,6 +207,9 @@ def fetch_controller_snapshot(
     cfg_raw = _api_get(ctrl, sec, "/configs", timeout=timeout)
     if not isinstance(proxies_raw, dict) or not isinstance(proxies_raw.get("proxies"), dict):
         return stale
+    complete_snap = isinstance(rules_raw, dict) and isinstance(cfg_raw, dict)
+    if not complete_snap and stale is not None:
+        return stale
     snap: dict[str, Any] = {
         "ts": now,
         "controller": ctrl,
@@ -220,7 +224,7 @@ def fetch_controller_snapshot(
         conns = _api_get(ctrl, sec, "/connections", timeout=timeout)
         if isinstance(conns, dict) and isinstance(conns.get("connections"), list):
             snap["connections"] = conns["connections"]
-    else:
+    elif complete_snap:
         try:
             cache_p.parent.mkdir(parents=True, exist_ok=True)
             cache_p.write_text(json.dumps(snap, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -460,6 +464,13 @@ def build_proxy_report(
         else "Read-only observer: never auto-mutate Clash rules/nodes; inspect true per-domain Mihomo pools instead of curling ipinfo.io."
     )
     notes: list[str] = []
+    if "colab" in routes and "colab_runtime" in routes:
+        rc, rr = routes["colab"], routes["colab_runtime"]
+        if rc["group"] != rr["group"] or rc["leaf"] != rr["leaf"]:
+            notes.append(
+                f"Colab split-brain routing: colab.research.google.com uses '{rc['group']}' ({rc['leaf']}) "
+                f"while *.prod.r.colab.dev uses '{rr['group']}' ({rr['leaf']}); route *.colab.dev to the same US pool."
+            )
     if "colab" in routes and routes["colab"]["group_type"].lower() == "selector":
         rc = routes["colab"]
         ok_sw, _ = switch_allowed_for_group(rc["group"], prof)

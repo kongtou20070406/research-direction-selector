@@ -192,7 +192,19 @@ def load_cooldowns(now_ts: float | None = None) -> dict[str, dict[str, Any]]:
         data = json.loads(p.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
-    return {k: v for k, v in data.items() if isinstance(v, dict) and float(v.get("until", 0.0)) > now} if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in data.items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            until = float(v.get("until", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if until > now:
+            out[k] = v
+    return out
 
 
 def record_rate_limit(
