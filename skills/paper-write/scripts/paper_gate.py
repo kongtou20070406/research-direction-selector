@@ -42,7 +42,86 @@ _STAT_NUM_RE = re.compile(r"\b\d+\.\d{3,}\b")
 _NESTED_PAREN_RE = re.compile(r"\([^()]*\([^()]+\)[^()]*\)|（[^（）]*（[^（）]+）[^（）]*）")
 _SECTION_RE = re.compile(r"\\section\*?\{([^}]+)\}")
 _PRIVATE_BUNDLE_RE = re.compile(r"(?:^|/)(?:\.git|\.gate_cache|__pycache__|notes|scratch|private_refs)/|\.(?:pyc|bak|tmp|log|aux|out|toc)$", re.I)
-_LOCAL_PATH_RE = re.compile(r"[A-Za-z]:[/\\](?:Users|Myfile|ALL IN AI)|/" + r"Users/[A-Za-z0-9_.-]+/")
+_LOCAL_PATH_RE = re.compile(
+    r"[A-Za-z]:[/\\](?:Users|Myfile|ALL IN AI)"
+    r"|(?<![A-Za-z0-9:/])/" + r"(?:Users|home|private/tmp|tmp|var/folders)/[A-Za-z0-9_.-]+/"
+)
+_CAPTION_START_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{")
+_TABULAR_BLOCK_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|longtable)\}.*?\\end\{\1\}", re.S)
+
+
+def _find_unescaped_percent(line: str) -> int:
+    """Return index of first unescaped `%` in a TeX line, or -1."""
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "%":
+            return i
+        i += 1
+    return -1
+
+
+def check_tex_syntax_and_host_leaks(srcs: list[Src], rep: Report) -> None:
+    """Hard-check unescaped `%` (digits/captions/tables) and host path leaks (including comments)."""
+    for s in srcs:
+        lines = s.text.splitlines()
+        reported_pct: set[int] = set()
+        # 1. Host path leaks across raw text including comments (arXiv source preserves comments)
+        for lineno, raw in enumerate(lines, 1):
+            m = _LOCAL_PATH_RE.search(raw)
+            if m:
+                rep.errors.append(f"host-path-leak {s.rel}:{lineno}: {m.group(0)!r} (arXiv source bundles keep comments)")
+
+        # 2. Unescaped `%` inside \caption{...} swallowing closing brace or following a digit
+        for cm in _CAPTION_START_RE.finditer(s.text):
+            start_ln = _line_of(s.text, cm.start())
+            depth = 1
+            pos = cm.end()
+            while pos < len(s.text) and depth > 0:
+                if s.text[pos] == "\\":
+                    pos += 2
+                    continue
+                if s.text[pos] == "{":
+                    depth += 1
+                elif s.text[pos] == "}":
+                    depth -= 1
+                pos += 1
+            cap_text = s.text[cm.start() : pos]
+            for off, raw in enumerate(cap_text.splitlines()):
+                ln = start_ln + off
+                idx = _find_unescaped_percent(raw)
+                if idx < 0 or not raw[:idx].strip():
+                    continue
+                if (idx > 0 and raw[idx - 1].isdigit()) or "}" in raw[idx + 1 :]:
+                    reported_pct.add(ln)
+                    rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside \\caption: {raw.strip()[:90]}")
+
+        # 3. Unescaped `%` inside tabular rows swallowing `&` or `\\` or following a digit
+        for tm in _TABULAR_BLOCK_RE.finditer(s.text):
+            start_ln = _line_of(s.text, tm.start())
+            for off, raw in enumerate(tm.group(0).splitlines()):
+                ln = start_ln + off
+                if ln in reported_pct:
+                    continue
+                idx = _find_unescaped_percent(raw)
+                if idx < 0 or not raw[:idx].strip():
+                    continue
+                tail = raw[idx + 1 :]
+                if (idx > 0 and raw[idx - 1].isdigit()) or "&" in tail or "\\\\" in tail:
+                    reported_pct.add(ln)
+                    rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside tabular: {raw.strip()[:90]}")
+
+        # 4. General body lines: digit immediately followed by unescaped `%` (e.g. `95%`)
+        for lineno, raw in enumerate(lines, 1):
+            if lineno in reported_pct:
+                continue
+            idx = _find_unescaped_percent(raw)
+            if idx > 0 and raw[:idx].strip() and raw[idx - 1].isdigit():
+                rep.errors.append(f"unescaped-percent {s.rel}:{lineno}: write '\\%' instead of bare '%' ({raw[max(0, idx - 12):idx + 18].strip()})")
 
 
 @dataclass
@@ -286,11 +365,13 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
         rep.infos.append(f"autofix applied {len(rep.edits)} edit(s) -> {receipt}")
 
     check_refs_and_cites(paper, srcs, rep)
+    check_tex_syntax_and_host_leaks(srcs, rep)
     check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not args.no_sorry)
 
     if args.no_sorry or args.milestone:
-        f_errs, _ = manuscript_formal.verify_manuscript(paper, allow_placeholders=not args.milestone, no_sorry=bool(args.no_sorry))
+        f_errs, f_stats = manuscript_formal.verify_manuscript(paper, allow_placeholders=not args.milestone, no_sorry=bool(args.no_sorry))
         rep.errors.extend(f"formal: {e}" for e in f_errs)
+        rep.warnings.extend(f"formal: {w}" for w in (f_stats.get("warnings") or []))
 
     if (args.compile or (args.milestone and not args.no_compile)) and not rep.errors:
         compile_paper(paper, cfg, rep)

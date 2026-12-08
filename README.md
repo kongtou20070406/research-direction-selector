@@ -52,7 +52,7 @@ python scripts/bootstrap.py setup
 
 # 2. Or non-interactive one-liner with Python extras + companion tools + zero-config `rds` cockpit CLI
 python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
-pip install -e ".[all]"   # exposes `rds status`, `rds hub`, `rds taste`, `rds flow`, `rds pitch`, `rds review`, `rds polish-start`, `rds gate`, `rds typeset`, `rds fig`, `rds bib`, `rds formal`
+pip install -e ".[all]"   # exposes Core 5 AI verbs (`rds status`, `rds verify`, `rds review`, `rds program`, `rds ask`/`flow`) + all specialist tools
 
 # 3. Initialize a project (probe / paper / program; --vault is optional)
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
@@ -63,7 +63,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 If you already have an older RDS project (with legacy `proved`/`partial` statuses, workflow gates inside `GOAL.md`, or manual `cards/` markdown templates), paste the prompt below—your agent will inspect it read-only first, confirm changes in one turn, and upgrade cleanly without touching `GOAL.md` or deleting historical cards:
 
 ```text
-Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.1) safely:
+Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.2) safely:
 1. Run `rds migrate <path/to/project> --report-json` (read-only) to inspect legacy `program.json` statuses, `.agents/brief.json`, legacy `cards/`, and any workflow-gate lines mixed into `GOAL.md`.
 2. Summarize the findings in 3 short bullets and ask me once to confirm:
    - Normalize legacy `program.json` statuses into strict four-state (`confirmed / falsified / unproven / out_of_domain`, mapping `partial -> unproven` without falsely marking anything falsified) and enable the Proofline 3x pre-run efficiency loop (`>=15 min` runs)?

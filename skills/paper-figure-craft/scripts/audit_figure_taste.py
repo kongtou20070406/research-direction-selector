@@ -441,6 +441,12 @@ def _inspect_png_pixels(arr: Any) -> tuple[dict[str, Any], list[str], list[str]]
             blocking.append(f"edge_clip: dark foreground touches PNG border on {', '.join(clipped)}")
         elif rim_ink > 0.25:
             warnings.append(f"tight_margin: rim ink ratio {rim_ink:.2f} within outer 1% border")
+    if w > 100 and h > 100 and bool((~is_white).any()):
+        ys, xs = _np.nonzero(~is_white)
+        margins = {"left": int(xs.min()) / w, "right": int(w - 1 - xs.max()) / w, "top": int(ys.min()) / h, "bottom": int(h - 1 - ys.max()) / h}
+        for side, frac in margins.items():
+            if frac > 0.28:
+                warnings.append(f"excess_margin: {frac:.0%} empty whitespace on {side}; crop canvas tightly")
     return {"width": int(w), "height": int(h), "aspect": round(w / max(1, h), 3), "ink_ratio": round(float((~is_white).mean()), 4), "border_white_ratio": round(border_white, 4), "rim_ink_max": round(rim_ink, 4)}, blocking, warnings
 
 

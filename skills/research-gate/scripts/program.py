@@ -333,6 +333,24 @@ def _git_head_info(repo_root: Path) -> tuple[str, bool]:
     return (head.stdout or "").strip(), bool((dirty.stdout or "").strip())
 
 
+def _compute_eval_hashes(eval_files: list[Path] | None, root: Path) -> tuple[dict[str, str], str | None]:
+    if not eval_files:
+        return {}, None
+    hashes: dict[str, str] = {}
+    parts: list[str] = []
+    for ef in eval_files:
+        p = ef if ef.is_absolute() else (root / ef)
+        p = p.resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"eval_file not found: {p}")
+        rel = p.relative_to(root).as_posix() if root in p.parents else p.name
+        h = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+        hashes[rel] = h
+        parts.append(f"{rel}:{h}")
+    combined = hashlib.sha256("+".join(sorted(parts)).encode("utf-8")).hexdigest()[:16]
+    return hashes, combined
+
+
 def seal_run_spec(
     out_dir: Path,
     *,
@@ -343,12 +361,14 @@ def seal_run_spec(
     command: str = "",
     repo_root: Path | None = None,
     proofline_ratio: float | None = None,
+    eval_files: list[Path] | None = None,
 ) -> dict:
     """Write an immutable pre-run contract (`run_spec.sealed.json` + SHA-256), replacing manual markdown cards."""
     if not pass_line.strip() or not falsify_line.strip():
         raise ValueError("seal_run_spec requires non-empty pass_line and falsify_line")
     root = (repo_root or Path.cwd()).resolve()
     commit, dirty = _git_head_info(root)
+    eval_map, eval_hash = _compute_eval_hashes(eval_files, root)
     payload = {
         "schema": "rds-run-spec/v1",
         "run_id": run_id,
@@ -356,6 +376,8 @@ def seal_run_spec(
         "sealed_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": commit,
         "git_dirty": dirty,
+        "eval_hash": eval_hash,
+        "eval_files": eval_map,
         "pass_line": pass_line.strip(),
         "falsify_line": falsify_line.strip(),
         "command": command.strip(),
@@ -562,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
     p_seal.add_argument("--command", default="")
     p_seal.add_argument("--repo-root", type=Path, default=None)
     p_seal.add_argument("--proofline-ratio", type=float, default=None)
+    p_seal.add_argument("--eval-file", action="append", type=Path, default=[], help="Evaluation script(s) hashed into sealed eval_hash")
 
     p_vrun = sub.add_parser("verify-run")
     p_vrun.add_argument("target", type=Path)
@@ -598,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
         res = seal_run_spec(
             args.out_dir, run_id=args.run_id, proposition=args.proposition, pass_line=args.pass_line,
             falsify_line=args.falsify_line, command=args.command, repo_root=args.repo_root,
-            proofline_ratio=args.proofline_ratio,
+            proofline_ratio=args.proofline_ratio, eval_files=args.eval_file or None,
         )
     elif args.cmd == "verify-run":
         res = verify_run_spec(args.target)

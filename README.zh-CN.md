@@ -52,7 +52,7 @@ python scripts/bootstrap.py setup
 
 # 2. 或非交互一行装齐 Python 依赖组 + 配套工具包 + 零路径 `rds` 驾驶舱命令
 python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
-pip install -e ".[all]"   # 注册全局 `rds status` / `rds hub` / `rds taste` / `rds flow` / `rds pitch` / `rds review` / `rds polish-start` / `rds gate` / `rds typeset` / `rds fig` / `rds bib` / `rds formal`
+pip install -e ".[all]"   # 注册核心 5 动词（`rds status` / `rds verify` / `rds review` / `rds program` / `rds ask`/`flow`）及全部细分工具
 
 # 3. 初始化第一个项目（probe / paper / program；--vault 笔记库为可选）
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
@@ -63,7 +63,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 如果你已有旧版 RDS 项目（例如沿用 `proved`/`partial` 旧状态、`GOAL.md` 里混有流程门禁、或还在手填 `cards/` 实验卡），把下面这段话直接发给任意编程 Agent——它会先零改动盘点差异，向你一次确认，再带备份完成无损升级（绝不自动改 `GOAL.md`，也不删历史实验卡）：
 
 ```text
-请帮我把旧科研项目 <项目目录> 安全升级并接入新版 RDS 工作流（v8.1）：
+请帮我把旧科研项目 <项目目录> 安全升级并接入新版 RDS 工作流（v8.2）：
 1. 先运行零改动诊断 `rds migrate <项目目录> --report-json`，检查 `program.json` 旧状态、`.agents/brief.json`、旧版 `cards/` 实验卡，以及 `GOAL.md` 中是否混入了流程门禁条款。
 2. 用三句话向我汇总现状，并在同一条回复里确认三件事：
    - 是否把 `program.json` 旧状态无损规范为严格四态（`confirmed / falsified / unproven / out_of_domain`，其中 `partial` 映射为 `unproven` 绝不误判为证伪），并在 `.agents/brief.json` 开启 Proofline `3×` 理论下界效率闭环（`>=15 分钟` 运行生效）？

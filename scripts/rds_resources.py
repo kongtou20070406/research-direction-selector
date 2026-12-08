@@ -8,6 +8,7 @@ shared GPU memory.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import json
 import os
@@ -15,8 +16,10 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 sys.dont_write_bytecode = True
 
@@ -195,15 +198,252 @@ def format_guard_summary(res: dict[str, Any], guard: dict[str, Any]) -> str:
     )
 
 
+def _rss_peak_bytes() -> int:
+    """Return current process peak RSS in bytes (best-effort across Windows/macOS/Linux)."""
+    if os.name == "nt":
+        try:
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            hproc = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+                return int(pmc.PeakWorkingSetSize)
+        except Exception:
+            return 0
+    try:
+        import resource as _res  # noqa: PLC0415
+
+        r = _res.getrusage(_res.RUSAGE_SELF).ru_maxrss
+        return int(r if sys.platform == "darwin" else r * 1024)
+    except Exception:
+        return 0
+
+
+def probe_disk_read(path: Path, read_mb: int = 128) -> dict[str, Any]:
+    """Measure sequential disk read throughput (MB/s) on the directory holding data, tagged with source."""
+    target = path.expanduser().resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    usage = shutil.disk_usage(target)
+    res: dict[str, Any] = {"path": str(target), "free_gib": round(usage.free / (1024.0 ** 3), 2), "source": "os"}
+    if read_mb <= 0:
+        return res
+    chunk = os.urandom(1 << 20)
+    fd, name = tempfile.mkstemp(prefix=".rds_probe_read_", dir=target)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            for _ in range(read_mb):
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        cache_note = "page cache NOT dropped (upper bound)"
+        with open(name, "rb", buffering=0) as f:
+            if hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                cache_note = "page cache dropped (posix_fadvise)"
+            elif sys.platform == "darwin":
+                import fcntl  # noqa: PLC0415
+
+                fcntl.fcntl(f.fileno(), 48, 1)
+                cache_note = "page cache bypassed (F_NOCACHE)"
+            t0 = time.perf_counter()
+            while f.read(8 << 20):
+                pass
+            dt = max(1e-6, time.perf_counter() - t0)
+        res["seq_read_mb_s"] = round(read_mb / dt, 1)
+        res["seq_read_source"] = f"measured ({read_mb} MB, {cache_note})"
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+    return res
+
+
+def probe_matmul_tflops(seconds: float = 2.0) -> dict[str, Any]:
+    """Measure achieved dense matmul TFLOP/s (FMA=2 FLOPs) on active device, tagged `measured`."""
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception:
+        torch = None
+    if torch is None:
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except Exception:
+            return {"achieved_tflops": None, "source": "unavailable (no torch/numpy)"}
+        n = 1024
+        a, b = np.random.rand(n, n).astype(np.float32), np.random.rand(n, n).astype(np.float32)
+        _ = a @ b
+        iters, t0 = 0, time.perf_counter()
+        while time.perf_counter() - t0 < seconds:
+            _ = a @ b
+            iters += 1
+        dt = max(1e-6, time.perf_counter() - t0)
+        return {
+            "device": "cpu(numpy)", "dtype": "float32", "n": n,
+            "achieved_tflops": round(2.0 * (n ** 3) * iters / dt / 1e12, 3),
+            "source": f"measured ({iters}x {n}x{n}, {dt:.1f}s, FMA=2)",
+        }
+    if torch.cuda.is_available():
+        dev, dtype, n = "cuda", torch.bfloat16, 4096
+        sync = torch.cuda.synchronize
+    elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        dev, dtype, n = "mps", torch.float16, 2048
+        sync = torch.mps.synchronize
+    else:
+        dev, dtype, n = "cpu", torch.float32, 1024
+        sync = lambda: None  # noqa: E731
+    a = torch.randn(n, n, device=dev, dtype=dtype)
+    b = torch.randn(n, n, device=dev, dtype=dtype)
+    for _ in range(2):
+        _ = a @ b
+    sync()
+    iters, t0 = 0, time.perf_counter()
+    step_batch = 5 if dev != "cpu" else 1
+    while time.perf_counter() - t0 < seconds:
+        for _ in range(step_batch):
+            _ = a @ b
+        iters += step_batch
+        sync()
+    dt = max(1e-6, time.perf_counter() - t0)
+    return {
+        "device": dev, "dtype": str(dtype).replace("torch.", ""), "n": n,
+        "achieved_tflops": round(2.0 * (n ** 3) * iters / dt / 1e12, 3),
+        "source": f"measured ({iters}x {n}x{n}, {dt:.1f}s, FMA=2)",
+    }
+
+
+@contextlib.contextmanager
+def stage_timer(
+    name: str,
+    *,
+    work: float | None = None,
+    unit: str = "",
+    resource: str = "",
+    path: str | os.PathLike | None = None,
+) -> Iterator[None]:
+    """Non-blocking per-stage wall-clock + memory recorder appending JSON lines to `timing.jsonl`."""
+    torch = sys.modules.get("torch")
+    cuda = bool(torch is not None and torch.cuda.is_available())
+    if cuda:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    t0, ok = time.perf_counter(), False
+    try:
+        yield
+        ok = True
+    finally:
+        if cuda:
+            torch.cuda.synchronize()
+        rec: dict[str, Any] = {
+            "name": name, "work": work, "unit": unit, "resource": resource,
+            "wall_s": round(time.perf_counter() - t0, 6), "ok": ok,
+            "host_rss_peak_bytes": _rss_peak_bytes(),
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        if cuda:
+            dev = torch.cuda.current_device()
+            rec["gpu_mem_peak_bytes"] = int(torch.cuda.max_memory_reserved(dev))
+            rec["gpu_mem_capacity_bytes"] = int(torch.cuda.get_device_properties(dev).total_memory)
+        out = Path(path or os.environ.get("RDS_STAGE_TIMING", "timing.jsonl"))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+def summarize_stage_timings(stages: list[dict[str, Any]], timing_records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare measured stage slices against theoretical lower bounds (advisory; never an Exit-1 gate)."""
+    rows: list[dict[str, Any]] = []
+    for st in stages:
+        name = str(st["name"])
+        work = float(st["work"])
+        peak = float(st["peak"])
+        bound_s = work / peak
+        recs = [r for r in timing_records if r.get("name") == name and r.get("ok", True)]
+        row: dict[str, Any] = {
+            "name": name, "work": work, "unit": str(st.get("unit") or ""), "resource": str(st.get("resource") or ""),
+            "bound_s": round(bound_s, 6), "measured_s": None, "ratio": None, "mem_pct": None, "flags": [],
+        }
+        if recs:
+            wall = sum(float(r.get("wall_s") or 0.0) for r in recs)
+            slice_work = float(st.get("slice_work") or sum(float(r.get("work") or 0.0) for r in recs))
+            if slice_work > 0:
+                extrap = wall * work / slice_work
+                row["measured_s"] = round(extrap, 6)
+                row["ratio"] = round(extrap / bound_s, 3) if bound_s > 0 else None
+            caps = [
+                float(r["gpu_mem_peak_bytes"]) / float(r["gpu_mem_capacity_bytes"])
+                for r in recs if r.get("gpu_mem_capacity_bytes")
+            ]
+            if caps:
+                row["mem_pct"] = round(100.0 * max(caps), 1)
+        else:
+            row["flags"].append("not_timed")
+        if row["ratio"] is not None and row["ratio"] > 3.0:
+            row["flags"].append("profile_stage (>3x bound)")
+        if row["mem_pct"] is not None and row["mem_pct"] > 85.0:
+            row["flags"].append("memory_high (>85% capacity)")
+        rows.append(row)
+    bounds = [r["bound_s"] for r in rows]
+    meas = [r["measured_s"] for r in rows if r["measured_s"] is not None]
+    return {
+        "advisory": True,
+        "rows": rows,
+        "bound_serial_s": round(sum(bounds), 6),
+        "bound_overlap_s": round(max(bounds, default=0.0), 6),
+        "measured_serial_s": round(sum(meas), 6) if meas else None,
+        "measured_overlap_s": round(max(meas), 6) if meas else None,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Auto-probe device hardware and print CPU/GPU everyday-use guardrails.")
+    ap = argparse.ArgumentParser(description="Auto-probe device hardware, optional throughput bench, and stage timing summary.")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--bench", action="store_true", help="Run a short (~2-3s) matmul TFLOP/s & disk read benchmark")
+    ap.add_argument("--bench-dir", type=Path, default=Path("."), help="Directory for optional sequential disk read probe")
+    ap.add_argument("--read-mb", type=int, default=64, help="Temp file size in MB for --bench disk read (0 = skip disk)")
+    ap.add_argument("--summarize-stages", type=Path, default=None, help="JSON file listing stage bounds (`stages` array)")
+    ap.add_argument("--timing", type=Path, default=Path("timing.jsonl"), help="timing.jsonl written by stage_timer()")
     args = ap.parse_args(argv)
+
+    if args.summarize_stages is not None:
+        raw_st = json.loads(args.summarize_stages.read_text(encoding="utf-8-sig"))
+        stages = raw_st["stages"] if isinstance(raw_st, dict) else list(raw_st)
+        recs = [json.loads(ln) for ln in args.timing.read_text(encoding="utf-8-sig").splitlines() if ln.strip()] if args.timing.is_file() else []
+        summary = summarize_stage_timings(stages, recs)
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            for r in summary["rows"]:
+                print(f"{r['name']:18s} bound={r['bound_s']:.2f}s meas={r['measured_s']} ratio={r['ratio']} flags={r['flags']}")
+        return 0  # strictly advisory, never a gate
+
     info = resolve_active_guard()
+    if args.bench:
+        info["bench"] = {
+            "matmul": probe_matmul_tflops(seconds=2.0),
+            "disk": probe_disk_read(args.bench_dir, read_mb=args.read_mb),
+        }
     if args.json:
         print(json.dumps(info, ensure_ascii=False, indent=2))
     else:
         print(format_guard_summary(info["resources"], info["guard"]))
+        if "bench" in info:
+            mm = info["bench"]["matmul"]
+            dk = info["bench"]["disk"]
+            print(f"Bench   : matmul={mm.get('achieved_tflops')} TFLOP/s [{mm.get('source')}] | disk={dk.get('seq_read_mb_s', 'skipped')} MB/s")
     return 0
 
 

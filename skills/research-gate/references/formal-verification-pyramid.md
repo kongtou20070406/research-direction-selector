@@ -64,7 +64,10 @@ Before writing or landing custom `engine/` kernels, run the **6-step 0-GPU-first
 6. Read-only `independent-reviewer` semantic audit.
 - **Canonical claim boundary**: `proofline blueprint` emits heuristic fusion blueprints and idealized Roofline lower-bound references, and `proofline verify-ptx` is a static/symbolic rule precheck plus Lean 4 specification skeleton (not a full automated PTX machine proof)—never describe them in reports or manuscripts as "physical limits / unbreakable bounds" (禁止写成“物理极限/不可突破”) or "complete formal PTX proofs" (禁止写成“已完成完整 PTX 形式化证明”).
 
-## Anti-Formal-Theater Rules
+## Anti-Formal-Theater & Statistical Selection Rules
 
 1. **Test the real implementation, never a hand-copied tautology**: Import the actual Python guard/operator or extract constants from `reference/` AST; never encode `gamma < 1 |- gamma < 1`.
 2. **Mandatory negative mutation check**: Every formal check must be verified against a deliberately broken mutant (e.g., future-action peek `a_{t+1}`, non-zero residual `f(c, 0) = 0.05`, or `gamma = 1.05`) and reject it with a concrete witness.
+3. **Knob deletion on paired differences**: Never judge component/hyperparameter ablations by whether two independent error bars overlap; compute the **paired difference** (same items and seeds) and its 95% CI, deleting any knob whose paired CI covers zero within pre-set tolerance, then run one final paired check comparing the stripped configuration against the full original.
+4. **Confirm what was picked (anti winner's curse)**: Whenever a headline configuration is selected among several swept variants or kept edits on the same validation data, confirm it once on held-out data or fresh seeds before freezing `RESULTS.json`, and report the confirmation value.
+5. **Measured throughput & stage-bound profiling (`rds resources --bench` & `stage_timer`)**: For non-model pipeline bottlenecks (data loading, CPU bootstrap, post-processing), wrap timed slices with `rds_resources.stage_timer()` and summarize ratios against measured hardware throughput (`ratio > 3x` triggers profiling; strictly Exit-0 diagnostic, never a blocker).
