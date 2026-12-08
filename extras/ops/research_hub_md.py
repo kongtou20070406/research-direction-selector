@@ -1,8 +1,8 @@
 """Single-source-of-truth JSON (`hub_state.json`) & Obsidian Markdown projector for RDS (`rds hub`).
 
-Projects the unified `hub_state.json` snapshot into Obsidian-native Markdown views with YAML
-frontmatter properties, wiki-links (`[[...]]`), tags (`#rds/...`), and fenced auto-sync blocks
-(`<!-- rds:auto:begin -->` .. `<!-- rds:auto:end -->`) that preserve handwritten user notes verbatim.
+Pure stateless projection: every run overwrites generated Obsidian Markdown views directly from the
+canonical `hub_state.json` snapshot (YAML frontmatter properties, wiki-links `[[...]]`, `#rds/...`
+tags, four-state proposition trees, live jobs, and `NOTEBOOK.md` highlights) with zero stale drift.
 """
 
 from __future__ import annotations
@@ -18,11 +18,6 @@ OVERVIEW_MD = "00-科研总览.md"
 KB_INDEX_MD = "00-知识与反默认索引.md"
 PROJECT_HOME_MD = "00-总览（先看这页）.md"
 PAGE_HTML = "00-科研指挥台.html"
-
-AUTO_BEGIN = "<!-- rds:auto:begin -->"
-AUTO_END = "<!-- rds:auto:end -->"
-_FM_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.S)
-_LEGACY_AUTO_RE = re.compile(r"generated_by:\s*\S*merge_obsidian_achievements\.py|本页由夜间任务自动生成")
 
 _STATUS_MAP = {
     "confirmed": "confirmed",
@@ -91,6 +86,33 @@ def extract_goal_line(root: Path) -> str:
         if len(s) >= 6:
             return s[:160]
     return ""
+
+
+def extract_notebook_highlights(root: Path | None, limit: int = 8) -> list[str]:
+    """Extract concise non-heading highlights from a project's live NOTEBOOK.md / BELIEFS.md."""
+    if not root or not root.is_dir():
+        return []
+    for fname in ("NOTEBOOK.md", "BELIEFS.md"):
+        fp = root / fname
+        if not fp.is_file():
+            continue
+        out: list[str] = []
+        in_code = False
+        for raw in fp.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            s = raw.strip()
+            if s.startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code or not s or s.startswith("#") or s.startswith("---") or s.startswith("|"):
+                continue
+            cleaned = re.sub(r"^[-*+]\s+", "", s).strip()
+            if len(cleaned) >= 8:
+                out.append(cleaned[:180])
+            if len(out) >= limit:
+                break
+        if out:
+            return out
+    return []
 
 
 def extract_paper_gate_line(vault: Path, root: Path | None, paper_dirs: list[str]) -> str:
@@ -288,8 +310,24 @@ def _slug(name: str) -> str:
     return s or "project"
 
 
+_CODE_OR_MATH_RE = re.compile(r"(`[^`]*`|\$\$[\s\S]*?\$\$|\$[^$\n]+\$)")
+
+
+def _escape_obsidian_inline(text: Any) -> str:
+    """Escape bare `<` and stray currency `$` outside inline code/paired math so Obsidian renders cleanly."""
+    raw = str(text or "")
+    parts = _CODE_OR_MATH_RE.split(raw)
+    for i in range(0, len(parts), 2):
+        seg = parts[i]
+        seg = seg.replace("<=", "≤").replace(">=", "≥")
+        seg = seg.replace("<", "&lt;")
+        seg = re.sub(r"(?<!\\)\$", r"\\$", seg)
+        parts[i] = seg
+    return "".join(parts)
+
+
 def _esc_cell(text: Any, limit: int = 120) -> str:
-    s = re.sub(r"\s+", " ", str(text or "")).strip().replace("|", "\\|")
+    s = re.sub(r"\s+", " ", _escape_obsidian_inline(text)).strip().replace("|", "\\|")
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
@@ -456,7 +494,7 @@ def render_kb_index_md(payload: dict[str, Any]) -> str:
         lines.append("- 暂无反默认认知条目。")
     for item in anti:
         ev = f"（证据：`{', '.join(item.get('evidence') or [])}`）" if item.get("evidence") else ""
-        lines.append(f"- **`{item.get('id')}`** [{item.get('project')}] #rds/anti-default {item.get('statement')}{ev}")
+        lines.append(f"- **`{item.get('id')}`** [{item.get('project')}] #rds/anti-default {_escape_obsidian_inline(item.get('statement'))}{ev}")
 
     by_proj: dict[str, list[dict[str, Any]]] = {}
     for item in knowledge:
@@ -469,13 +507,13 @@ def render_kb_index_md(payload: dict[str, Any]) -> str:
         for item in items:
             tag = f"#rds/{_slug(item.get('kind') or 'asset')}"
             ev = f"（`{', '.join((item.get('evidence') or [])[:2])}`）" if item.get("evidence") else ""
-            lines.append(f"- **`{item.get('id')}`** {item.get('kind_zh')} {tag}：{item.get('statement')}{ev}")
+            lines.append(f"- **`{item.get('id')}`** {item.get('kind_zh')} {tag}：{_escape_obsidian_inline(item.get('statement'))}{ev}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_project_auto_block(proj: dict[str, Any], payload: dict[str, Any], vault: Path) -> str:
-    """Render the fenced real-time RDS summary block for a single project's `00-总览（先看这页）.md`."""
+def render_project_md(proj: dict[str, Any], payload: dict[str, Any], vault: Path, *, frontmatter: dict[str, Any]) -> str:
+    """Purely project one RDS project's live state into a clean, self-contained `00-总览（先看这页）.md`."""
     name = str(proj.get("name") or "")
     lib = str(proj.get("library") or "").strip()
     programs = payload.get("programs") or []
@@ -484,32 +522,43 @@ def render_project_auto_block(proj: dict[str, Any], payload: dict[str, Any], vau
     kb_items = [k for k in (payload.get("knowledge") or []) if str(k.get("project") or "").lower() in (name.lower(), _slug(name))]
 
     lines = [
-        AUTO_BEGIN,
-        f"> **RDS 实时同源摘要**（`{payload.get('generated_at', '')}` · 与 AI `rds status --ai` 一致）· 返回 [[{OVERVIEW_MD[:-3]}|科研总览]] · [[{PAGE_HTML}|网页指挥台]] · [[{KB_INDEX_MD[:-3]}|知识索引]]",
+        _render_frontmatter(frontmatter),
+        "",
+        f"# {name} · RDS 课题总览",
+        "",
+        f"> **纯同源自动投影**（`{payload.get('generated_at', '')}` · 与 AI `rds status --ai` 及 `.rds/hub_state.json` 逐字段一致，刷新全页覆盖）· 返回 [[{OVERVIEW_MD[:-3]}|科研总览]] · [[{PAGE_HTML}|网页指挥台]] · [[{KB_INDEX_MD[:-3]}|知识索引]]",
         "",
         f"- **定位**：{proj.get('mode_zh') or proj.get('mode')} · 状态 `{proj.get('status_zh') or proj.get('status')}`" + (f" · **{proj['ddl_zh']}**" if proj.get("ddl_zh") else ""),
     ]
+    if proj.get("description"):
+        lines.append(f"- **简介**：{_escape_obsidian_inline(proj['description'])}")
     if proj.get("root"):
         lines.append(f"- **代码目录**：`{proj['root']}`")
     if proj.get("goal"):
-        lines.append(f"- **北极星（GOAL）**：{proj['goal']}")
+        lines.append(f"- **北极星（GOAL）**：{_escape_obsidian_inline(proj['goal'])}")
     if proj.get("focus"):
-        lines.append(f"- **当前主攻**：{proj['focus']}")
+        lines.append(f"- **当前主攻**：{_escape_obsidian_inline(proj['focus'])}")
     if proj.get("paper_gate"):
         lines.append(f"- **论文门禁**：`{proj['paper_gate']}`")
     if proj.get("constraints"):
-        lines.append("- **硬约束**：" + "；".join(str(c) for c in proj["constraints"]))
+        lines.append("- **硬约束**：" + "；".join(_escape_obsidian_inline(c) for c in proj["constraints"]))
+
+    nb = proj.get("notebook_highlights") or []
+    if nb:
+        lines.extend(["", "## 核心机制与当前要点（来自 `NOTEBOOK.md`）", ""])
+        for item in nb:
+            lines.append(f"- {_escape_obsidian_inline(item)}")
 
     if pg and pg.get("propositions"):
         props = pg["propositions"]
         c = pg.get("counts") or count_four_state(props)
         lines.extend([
             "",
-            f"### 四态命题树（✅ 已证实 {c['confirmed']} · ⏳ 待证 {c['unproven']} · ❌ 已证伪 {c['falsified']} · 🧭 超域 {c['out_of_domain']}）",
+            f"## 四态命题树（✅ 已证实 {c['confirmed']} · ⏳ 待证 {c['unproven']} · ❌ 已证伪 {c['falsified']} · 🧭 超域 {c['out_of_domain']}）",
             "",
         ])
         if pg.get("north_star"):
-            lines.append(f"> 北极星：{pg['north_star']}")
+            lines.append(f"> 北极星：{_escape_obsidian_inline(pg['north_star'])}")
             lines.append("")
         focus_props = [p for p in props if p.get("in_focus")] or props[:10]
         other_props = [p for p in props if p not in focus_props]
@@ -518,16 +567,21 @@ def render_project_auto_block(proj: dict[str, Any], payload: dict[str, Any], vau
             st = _STATUS_BADGE.get(normalize_prop_status(p.get("status")), str(p.get("status") or ""))
             lines.append(f"| `{p.get('id')}` | {st} | {_esc_cell(p.get('title'), 110)} |")
         if other_props:
-            lines.extend(["", f"<details><summary>展开其余 {len(other_props)} 条命题</summary>", "", "| ID | 状态 | 命题 |", "| --- | --- | --- |"])
+            lines.extend([
+                "",
+                f"> [!note]- 展开其余 {len(other_props)} 条命题",
+                ">",
+                "> | ID | 状态 | 命题 |",
+                "> | --- | --- | --- |",
+            ])
             for p in other_props:
                 st = _STATUS_BADGE.get(normalize_prop_status(p.get("status")), str(p.get("status") or ""))
-                lines.append(f"| `{p.get('id')}` | {st} | {_esc_cell(p.get('title'), 110)} |")
-            lines.append("</details>")
+                lines.append(f"> | `{p.get('id')}` | {st} | {_esc_cell(p.get('title'), 110)} |")
 
     runs = proj.get("recent_runs") or []
     active_jobs = [j for j in jobs if j.get("status") in ("running", "queued")]
     if active_jobs or runs:
-        lines.extend(["", "### 在跑任务与近期封存实验（`run_spec`）", ""])
+        lines.extend(["", "## 在跑任务与近期封存实验（`run_spec`）", ""])
         for j in active_jobs[:6]:
             lines.append(f"- **[{j.get('status_zh') or j.get('status')}]** `{j.get('name')}`（{j.get('gpu')} / {j.get('account')}）— {_format_job_progress(j)}")
         for r in runs[:5]:
@@ -537,51 +591,22 @@ def render_project_auto_block(proj: dict[str, Any], payload: dict[str, Any], vau
     if lib:
         pdfs, mds = _list_library_docs(vault, lib)
         if pdfs or mds:
-            lines.extend(["", "### 成果库文档与论文双链", ""])
+            lines.extend(["", "## 成果库文档与论文双链", ""])
             if pdfs:
-                lines.append("- **论文 PDF**：" + " · ".join(f"[[{p}\\|{Path(p).name}]]" for p in pdfs[:6]))
+                lines.append("- **论文 PDF**：" + " · ".join(f"[[{p}|{Path(p).name}]]" for p in pdfs[:6]))
             if mds:
-                lines.append("- **核心笔记**：" + " · ".join(f"[[{m[:-3]}\\|{Path(m).stem}]]" for m in mds[:10]))
+                lines.append("- **成果笔记**：" + " · ".join(f"[[{m[:-3]}|{Path(m).stem}]]" for m in mds[:12]))
 
     if kb_items:
-        lines.extend(["", f"### 近期知识与避坑（共 {len(kb_items)} 条，完整见 [[{KB_INDEX_MD[:-3]}]]）", ""])
-        for k in kb_items[:5]:
+        lines.extend(["", f"## 关联知识与避坑（共 {len(kb_items)} 条，完整见 [[{KB_INDEX_MD[:-3]}]]）", ""])
+        for k in kb_items[:6]:
             lines.append(f"- **`{k.get('id')}`**（{k.get('kind_zh')}）：{_esc_cell(k.get('statement'), 130)}")
 
-    lines.append(AUTO_END)
-    return "\n".join(lines)
-
-
-def merge_fenced_markdown(existing: str | None, *, frontmatter: dict[str, Any], auto_block: str) -> str:
-    """Update only YAML frontmatter + fenced auto-sync block while preserving handwritten user prose."""
-    fm_str = _render_frontmatter(frontmatter)
-    if not existing or not existing.strip():
-        return f"{fm_str}\n\n{auto_block}\n"
-
-    # Strip existing YAML frontmatter before inspecting body
-    body = _FM_RE.sub("", existing, count=1).lstrip("\r\n")
-    if AUTO_BEGIN in body and AUTO_END in body:
-        pre, rest = body.split(AUTO_BEGIN, 1)
-        _, post = rest.split(AUTO_END, 1)
-        pre_clean = pre.strip()
-        post_clean = post.strip()
-        parts = [fm_str]
-        if pre_clean:
-            parts.append(pre_clean)
-        parts.append(auto_block)
-        if post_clean:
-            parts.append(post_clean)
-        return "\n\n".join(parts) + "\n"
-
-    # Replace purely machine-generated legacy auto-overview cleanly; preserve handwritten pages below fence
-    if _LEGACY_AUTO_RE.search(existing[:800]):
-        return f"{fm_str}\n\n{auto_block}\n"
-
-    return f"{fm_str}\n\n{auto_block}\n\n---\n\n{body.rstrip()}\n"
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def write_markdown_views(vault: Path, payload: dict[str, Any]) -> dict[str, str]:
-    """Write `hub_state.json` + global Obsidian Markdown indexes + per-project fenced `00-总览（先看这页）.md`."""
+    """Write `hub_state.json` + global Obsidian Markdown indexes + pure-overwrite per-project `00-总览（先看这页）.md`."""
     vault = vault.resolve()
     written: dict[str, str] = {}
     written["state_json"] = str(write_hub_state(vault, payload))
@@ -603,6 +628,7 @@ def write_markdown_views(vault: Path, payload: dict[str, Any]) -> dict[str, str]
         running_n = sum(1 for j in jobs if j.get("status") == "running")
         fm = {
             "type": "rds-project",
+            "generated_by": "rds/hub",
             "project": name,
             "mode": pr.get("mode") or pr.get("role") or "research",
             "status": pr.get("status") or "active",
@@ -613,11 +639,9 @@ def write_markdown_views(vault: Path, payload: dict[str, Any]) -> dict[str, str]
             "out_of_domain": c.get("out_of_domain", 0),
             "running_jobs": running_n,
             "updated": payload.get("generated_at", ""),
-            "tags": ["rds/project", f"rds/{_slug(name)}"],
+            "tags": ["rds/project", f"rds/{_slug(name)}", "rds/auto"],
         }
         target = vault / lib / PROJECT_HOME_MD
-        existing = target.read_text(encoding="utf-8-sig", errors="replace") if target.is_file() else None
-        auto_block = render_project_auto_block(pr, payload, vault)
-        merged = merge_fenced_markdown(existing, frontmatter=fm, auto_block=auto_block)
-        written[f"project:{name}"] = str(_atomic_write(target, merged))
+        body = render_project_md(pr, payload, vault, frontmatter=fm)
+        written[f"project:{name}"] = str(_atomic_write(target, body))
     return written

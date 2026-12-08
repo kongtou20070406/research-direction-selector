@@ -30,8 +30,8 @@ def _make_sample_vault(tmp_path: Path) -> tuple[Path, Path, Path]:
         "north_star": {"id": "NS-01", "statement": "Shared recurrent core generalizes across depth"},
         "focus": ["P1"],
         "propositions": [
-            {"id": "P1", "title": "Zero-residual fixed point", "status": "confirmed"},
-            {"id": "P2", "title": "50M causal intervention", "status": "partial"},
+            {"id": "P1", "title": "Zero-residual fixed point (rho < 1)", "status": "confirmed"},
+            {"id": "P2", "title": "50M causal intervention (<2% params)", "status": "partial"},
             {"id": "P3", "title": "Dense unconstrained MLP", "status": "falsified"},
             {"id": "P4", "title": "Synthetic toy OOD", "status": "out_of_domain"},
         ],
@@ -43,13 +43,14 @@ def _make_sample_vault(tmp_path: Path) -> tuple[Path, Path, Path]:
 
     proj_b = tmp_path / "proj_beta"
     proj_b.mkdir()
+    (proj_b / "NOTEBOOK.md").write_text("# Notebook\n- Base BetaModel reaches 35.51 dB on Bench-S.\n- Next: verify cross-backbone transfer.\n", encoding="utf-8")
     (proj_b / "paper_gate_report.md").write_text("# paper_gate\nerrors 0 | sorry 1 | warnings 2 | fixes 0\n", encoding="utf-8")
 
-    # Existing handwritten project overview (MUST be preserved outside fence)
+    # Existing stale agent-written overview (MUST be cleanly overwritten with zero stale residue)
     lib_b = vault / "Beta成果库"
     lib_b.mkdir()
     (lib_b / research_hub_md.PROJECT_HOME_MD).write_text(
-        "# Beta 手写精炼总结\n\n这是研究者亲手写的重要背景判断，绝不能被覆盖。\n",
+        "# Beta 旧版摘要\n\n这是过时的 Agent 旧摘要，刷新后不应继续残留。\n",
         encoding="utf-8",
     )
     # Existing legacy machine-generated overview (should be replaced cleanly by fenced block)
@@ -71,7 +72,7 @@ def _make_sample_vault(tmp_path: Path) -> tuple[Path, Path, Path]:
     }, ensure_ascii=False), encoding="utf-8")
     (data / "alpha.jsonl").write_text(json.dumps({
         "id": "K-100", "kind": "dead_end",
-        "statement": "[反默认认知] 去掉零残差对消会漂移——默认直觉：靠门控就够了。最新认知：必须显式对消。",
+        "statement": "[反默认认知] 去掉零残差对消会漂移——默认直觉：靠门控就够了。最新认知：必须显式对消（成本 $/1M tok）。",
         "evidence": ["r01"], "date": "2026-12-08", "status": "active",
     }, ensure_ascii=False) + "\n", encoding="utf-8")
     return vault, proj_a, proj_b
@@ -94,24 +95,27 @@ def test_single_snapshot_projects_identically_to_md_html_and_ai_status(tmp_path)
     kb_md = (vault / research_hub_md.KB_INDEX_MD).read_text(encoding="utf-8")
     assert "type: rds-hub" in ov_md and "[[Alpha成果库/00-总览（先看这页）\\|alpha]]" in ov_md
     assert "✅1 ⏳1 ❌1 🧭1" in ov_md and "1234.5 CU" in ov_md and "`50m_probe`" in ov_md
-    assert "#rds/anti-default" in kb_md and "K-100" in kb_md
+    assert "#rds/anti-default" in kb_md and "K-100" in kb_md and r"\$/1M tok" in kb_md
 
-    # 3. Per-project fenced preservation: Beta keeps handwritten text; Alpha cleanly replaces legacy auto page
+    # 3. Pure-overwrite projection + valid Obsidian syntax (foldable callout, no raw <details>, escaped bare `<`)
     beta_md = (vault / "Beta成果库" / research_hub_md.PROJECT_HOME_MD).read_text(encoding="utf-8")
-    assert research_hub_md.AUTO_BEGIN in beta_md and research_hub_md.AUTO_END in beta_md
-    assert "这是研究者亲手写的重要背景判断，绝不能被覆盖。" in beta_md
+    assert "generated_by: rds/hub" in beta_md
+    assert "这是过时的 Agent 旧摘要" not in beta_md
+    assert "Base BetaModel reaches 35.51 dB" in beta_md
     assert "errors 0 | sorry 1 | warnings 2 | fixes 0" in beta_md
 
     alpha_md = (vault / "Alpha成果库" / research_hub_md.PROJECT_HOME_MD).read_text(encoding="utf-8")
     assert "旧机器碎片内容" not in alpha_md
+    assert "<details>" not in alpha_md and "> [!note]- 展开其余 3 条命题" in alpha_md
+    assert "(rho &lt; 1)" in alpha_md and "(&lt;2% params)" in alpha_md
     assert "eval_hash=abc12345def67890" in alpha_md and "✅ 已证实" in alpha_md and "⏳ 待证" in alpha_md
 
-    # 4. Second refresh preserves subsequent user annotations outside fence verbatim
+    # 4. Second refresh stays idempotent and drops any transient edits cleanly
     beta_path = vault / "Beta成果库" / research_hub_md.PROJECT_HOME_MD
-    beta_path.write_text(beta_md + "\n## 个人补充批注\n下次补 3-seed CI。\n", encoding="utf-8")
+    beta_path.write_text(beta_md + "\n## 过期临时内容\n不应保留。\n", encoding="utf-8")
     research_hub.write_hub(vault, today=dt.date(2026, 12, 8))
     beta_after = beta_path.read_text(encoding="utf-8")
-    assert "下次补 3-seed CI。" in beta_after and beta_after.count(research_hub_md.AUTO_BEGIN) == 1
+    assert "过期临时内容" not in beta_after and "Base BetaModel reaches 35.51 dB" in beta_after
 
     # 5. HTML renders four-state labels and guard summary
     html_txt = out_html.read_text(encoding="utf-8")
