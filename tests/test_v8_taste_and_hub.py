@@ -204,3 +204,30 @@ def test_external_loop_compat_shims(tmp_path):
     data.mkdir(parents=True)
     kv_res = knowledge_vault.build(data, vault / "知识库")
     assert kv_res["problems"] == [] and (vault / research_hub.PAGE_HTML).is_file()
+
+
+def test_parse_job_progress_extracts_real_eta_without_fabrication(tmp_path):
+    # 1. Explicit eta=...m + step fraction
+    log1 = tmp_path / "j1.log"
+    log1.write_text("[worker] [ablation] 27000/55800 loss=0.48 rate=3.79 up/s eta=120.0m\n", encoding="utf-8")
+    m1 = log1.stat().st_mtime
+    p1 = research_hub.parse_job_progress(log1, status="running", now_epoch=m1 + 600)
+    assert p1["pct"] == 48.4 and p1["eta_sec"] == 6600  # 120m - 10m staleness = 110m
+    assert "剩" in p1["eta_zh"] and "约" in p1["eta_clock"]
+
+    # 2. Percentage + elapsed=...s (e.g. FLOPs progress log)
+    log2 = tmp_path / "j2.log"
+    log2.write_text("[worker] [step  3200] flops=4.8e+16/8.0e+16 ( 60.0%) loss=3.9 elapsed=900.0s\n", encoding="utf-8")
+    m2 = log2.stat().st_mtime
+    p2 = research_hub.parse_job_progress(log2, status="running", now_epoch=m2)
+    assert p2["pct"] == 60.0 and p2["eta_sec"] == 600 and "step 3,200" in p2["progress_label"]
+
+    # 3. Freshly started job with no progress -> never fabricates ETA
+    log3 = tmp_path / "j3.log"
+    log3.write_text("Started worker 871\n", encoding="utf-8")
+    p3 = research_hub.parse_job_progress(log3, status="running", now_epoch=log3.stat().st_mtime)
+    assert p3["pct"] is None and p3["eta_sec"] is None and "启动中" in p3["eta_zh"]
+
+    # 4. Queued job with cooldown note
+    p4 = research_hub.parse_job_progress(None, status="queued", note="waiting [cooldown: acct/L4(95s:412)]")
+    assert "冷却中" in p4["eta_zh"]
