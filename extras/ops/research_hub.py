@@ -729,6 +729,7 @@ def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
             "description": str(cfg.get("description") or "").strip(),
             "goal": research_hub_md.extract_goal_line(root) if (is_root_owner and root and root.is_dir()) else "",
             "focus": focus,
+            "notebook_highlights": research_hub_md.extract_notebook_highlights(root if is_root_owner else None),
             "constraints": [str(c) for c in _as_list(cfg.get("constraints"))][:3],
             "root": str(root) if root else "",
             "library": str(cfg.get("library") or "").strip(),

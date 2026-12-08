@@ -94,7 +94,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 1. **主模型主见与独立判断（反迎合）：** 主模型先基于物理/数学机理形成独立判断，再看协作者输出或回应引导性追问；协作者只交可核验原始证据（测试、反例、Z3/Lean 证书），不替主模型拍板；遇到与已证实禁区或简洁性冲突的方案，主模型坦诚反驳并给出反例或替代路径。
 2. **代码纯净度与数值等价（`reference/` 与 `engine/` 分离）：** 核心模型用极简原生 PyTorch 留在 `reference/`（一分钟可逐行对应论文公式）；设备相关的 `Triton`/`CUDA`/`torch.compile` 提速算子隔离进 `engine/`，并强制通过前向与反向数值等价门禁。
 3. **理论绑定与原典科学品味：** 正文定理与表格由 `manuscript_formal.py` 机械核验 `RESULTS.json` 绑定、95% CI 方向与 `code_ref`；全舰队共享名人原典品味宪法（`rds taste`）与不截断的实证反默认锚点。
-4. **极低认知负担与人机同源工作台：** 人类可见项目面压成 3 个文件（`GOAL.md`、`BELIEFS.md`、`RESULTS.json`），`rds hub` 编译唯一真源 `.rds/hub_state.json`，同步无损投影为 Obsidian 原生 Markdown（`00-科研总览.md`、`00-知识与反默认索引.md`、各课题带围栏保护手写区的 `00-总览（先看这页）.md`）、四标签网页（`00-科研指挥台.html`）以及 AI `rds status --ai [--all]`，确保你看到的与 AI 看到的逐字段一致。
+4. **极低认知负担与人机同源工作台：** 人类可见项目面压成 3 个文件（`GOAL.md`、`BELIEFS.md`、`RESULTS.json`），`rds hub` 编译唯一真源 `.rds/hub_state.json`，纯覆盖投影为 Obsidian 原生 Markdown（`00-科研总览.md`、`00-知识与反默认索引.md`、各课题 `00-总览（先看这页）.md`）、四标签网页（`00-科研指挥台.html`）以及 AI `rds status --ai [--all]`，确保你看到的与 AI 看到的逐字段一致、零陈旧残影。
 
 后续开发纲领（分层边界：核心 `scripts/`、领域 `skills/`、可选个人运维与协作 `extras/ops/` 与 `extras/collab/`，CI 体积预算与命令速查）见 [CHARTER.md](CHARTER.md)。
 
