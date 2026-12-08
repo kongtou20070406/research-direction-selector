@@ -71,10 +71,10 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 
 ```bash
 # 0. AI-first tool belt (`rds` CLI — Core 5 Obelisk-style verbs first; all specialist verbs directly callable)
-rds status --ai                     # 10-second Decision Card pulse: GOAL/BELIEFS, defects, requires_human & next step
+rds status --ai [--all]             # 10-second Decision Card pulse synced with `.rds/hub_state.json` (same source as HTML/MD)
 rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit
 rds review [--mode pitch|review|freeze|code-audit] [--compare [old]] [--with-paper] [--blank] # True-isolated blind review & 3->5 ratchet
-rds hub [--vault DIR] [--open]      # Build unified 4-tab local Research Hub webpage (00-科研指挥台.html, 0 LLM tokens)
+rds hub [--vault DIR] [--open]      # Compile canonical `.rds/hub_state.json` -> Obsidian MD (`00-科研总览.md`, per-project fenced `00-总览`) + HTML cockpit
 rds taste [-q QUERY] [--compact]    # Show primary-source Scientific Taste Constitution + un-truncated empirical anchors
 rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
 rds flow <falsify|split|verify|panel|map> # Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)

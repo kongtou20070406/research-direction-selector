@@ -17,7 +17,36 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_migrate  # noqa: E402
+import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
+
+
+def _load_hub_md_mod():
+    p = REPO_ROOT / "extras" / "ops" / "research_hub_md.py"
+    if not p.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_rds_st_hub_md", p)
+    if not spec or not spec.loader:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_hub_projection(root: Path, *, vault: Path | None = None, include_all: bool = False) -> dict | None:
+    eff_vault = vault
+    if eff_vault is None:
+        raw = rds_profile.profile_str("vault", "").strip()
+        eff_vault = Path(raw).expanduser() if raw else None
+    if eff_vault is None or not eff_vault.is_dir():
+        return None
+    mod = _load_hub_md_mod()
+    if mod is None:
+        return None
+    state = mod.load_hub_state(eff_vault)
+    if not state:
+        return None
+    return mod.summarize_hub_for_ai(state, project_root=root, include_all=include_all)
 
 
 def _load_gate_mod(name: str):
@@ -66,7 +95,7 @@ def _read_jsonl(path: Path) -> list[dict]:
     return rows
 
 
-def collect_status(target: Path | None = None) -> dict:
+def collect_status(target: Path | None = None, *, vault: Path | None = None, include_all: bool = False) -> dict:
     ws = rds_workspace.discover_workspace(target)
     root = Path(ws["project_root"])
     pdir = Path(ws["paper_dir"]) if ws.get("paper_dir") else None
@@ -143,6 +172,8 @@ def collect_status(target: Path | None = None) -> dict:
     else:
         next_cmd = "rds formal --mode solve"
 
+    hub_proj = _load_hub_projection(root, vault=vault, include_all=include_all)
+
     return {
         "project_root": str(root),
         "paper_dir": str(pdir) if pdir else None,
@@ -159,6 +190,7 @@ def collect_status(target: Path | None = None) -> dict:
             "review_score_6": (panel or {}).get("consensus_score_6"),
             "review_gate": ((panel or {}).get("triage") or {}).get("recommended_gate") if panel else None,
         },
+        "hub": hub_proj,
         "top_defects": defects[:5],
         "advisories": advisories[:4],
         "requires_human": requires_human,
@@ -169,11 +201,13 @@ def collect_status(target: Path | None = None) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Zero-token 10-second project cockpit (`rds status`).")
     ap.add_argument("target", nargs="?", type=Path, default=None)
-    ap.add_argument("--ai", action="store_true", help="Emit compact <1.5KB JSON pulse")
+    ap.add_argument("--vault", type=Path, default=None, help="Optional vault path to read canonical `.rds/hub_state.json`")
+    ap.add_argument("--all", action="store_true", help="Include all active RDS projects from canonical `hub_state.json`")
+    ap.add_argument("--ai", action="store_true", help="Emit compact JSON pulse synced with `hub_state.json`")
     ap.add_argument("--json", action="store_true", help="Alias for --ai")
     args = ap.parse_args(argv)
 
-    st = collect_status(args.target)
+    st = collect_status(args.target, vault=args.vault, include_all=args.all)
     if args.ai or args.json:
         print(json.dumps(st, ensure_ascii=False, separators=(",", ":")))
         return 0
@@ -189,6 +223,16 @@ def main(argv: list[str] | None = None) -> int:
             f"ood={c['out_of_domain']} ready={st['program']['ready_leaves']}"
         )
     print(f"Gates   : pitch={st['gates']['pitch_ready']} | review={st['gates']['review_score_6']} ({st['gates']['review_gate']})")
+    if st.get("hub"):
+        h = st["hub"]
+        cmp = h.get("compute") or {}
+        print(
+            f"Hub     : synced {h.get('generated_at')} | projects={h.get('active_projects')} | "
+            f"Colab={cmp.get('colab_cu')} CU (run={cmp.get('running_total')}/q={cmp.get('queued_total')}) | alerts={len(h.get('quota_alerts') or [])}"
+        )
+        if args.all and h.get("all_projects"):
+            for pr in h["all_projects"]:
+                print(f"  - {pr['name']} ({pr['mode']}): {pr['focus'] or pr['paper_gate'] or '—'}")
     if st["top_defects"]:
         print("Defects : " + "; ".join(st["top_defects"]))
     if st["advisories"]:
