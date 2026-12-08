@@ -99,7 +99,8 @@ def render_results_latex(
         if vals:
             best[m] = min(vals) if m in lower else max(vals)
 
-    hdr = "Method & " + " & ".join(f"{_tex_escape(m)} ({'$\\downarrow$' if m in lower else '$\\uparrow$'})" for m in metrics) + r" \\"
+    arrow_down, arrow_up = "$\\downarrow$", "$\\uparrow$"
+    hdr = "Method & " + " & ".join(f"{_tex_escape(m)} ({arrow_down if m in lower else arrow_up})" for m in metrics) + r" \\"
     body = []
     bindings: list[dict] = []
     envelope_lines = ["# Claim Envelope (auto-computed from RESULTS.json)"]
