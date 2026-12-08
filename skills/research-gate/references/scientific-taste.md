@@ -20,3 +20,9 @@ Use verbatim primary-source scientific aphorisms as active evaluation priors (ne
 - **Richard S. Sutton** (2019): *"The biggest lesson that can be read from 70 years of AI research is that general methods that leverage computation are ultimately the most effective, and by a large margin."*
 - **Claude E. Shannon** (1956): *"Seldom do more than a few of nature's secrets give way at one time."*
 - **Carl Friedrich Gauss**: *"Pauca sed matura."* (Few, but ripe.)
+
+## 4. Readable Clinical Precision
+- **George Orwell** (1946): *"Good prose is like a windowpane."* / *"Never use a long word where a short one will do. If it is possible to cut a word out, always cut it out."*
+- **William Osler** (1892): *"Listen to your patient; he is telling you the diagnosis."*
+- **Richard P. Feynman** (1974): *"It's a kind of scientific integrity, a principle of scientific thought that corresponds to a kind of utter honesty—a kind of leaning over backwards. Details that could throw doubt on your interpretation must be given, if you know them."*
+- **E. B. White** (1959): *"Omit needless words. Vigorous writing is concise."*
