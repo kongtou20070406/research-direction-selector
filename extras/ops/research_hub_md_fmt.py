@@ -305,6 +305,101 @@ def parse_knowledge_statement(stmt: str) -> dict[str, str]:
     return {"structured": "plain", "badge": tag_badge, "title": safe_clip(raw, 72), "body": raw}
 
 
+_GOAL_COND_HEAD_RE = re.compile(r"(?:四个条件|核心条件|条件[（(]|Criteria|Conditions)", re.I)
+_GOAL_COND_SKIP_RE = re.compile(r"证伪|归档|Archive|Falsif", re.I)
+_COND_PROGRESS_RE = re.compile(r"`?([A-Z]\d+)\s+(\d+(?:\.\d+)?)%`?(?:\s*[（(]`?([^）)`]+)`?[）)])?")
+_STATUS_METRIC_RE = re.compile(r"^\s*[-*]\s*\*\*(总进度|防自欺双轨拆解|双轨拆解|四条件进度|条件进度)\*\*[:：]\s*(.+)$")
+
+
+def extract_goal_conditions(goal_md_text: str) -> list[dict[str, str]]:
+    """Generically extract structured condition bullets (e.g. C0-C3 / G1-G4) from a GOAL.md criteria section."""
+    if not goal_md_text:
+        return []
+    in_sec = False
+    found_any = False
+    out: list[dict[str, str]] = []
+    for raw in str(goal_md_text).splitlines():
+        s = raw.strip()
+        if s.startswith("## "):
+            if in_sec and found_any:
+                break
+            head_txt = s[3:].strip()
+            in_sec = bool(_GOAL_COND_HEAD_RE.search(head_txt) and not _GOAL_COND_SKIP_RE.search(head_txt))
+            continue
+        if not in_sec:
+            continue
+        if raw.startswith(("- ", "* ")) and not raw.startswith("  "):
+            item = raw[2:].strip()
+            m = re.match(r"^\*\*([^*]+)\*\*[:：]\s*(.*)$", item)
+            if not m:
+                continue
+            head, body = m.group(1).strip(), m.group(2).strip()
+            cm = re.match(r"^([A-Z]\d+)\b\s*(.*)$", head)
+            code = cm.group(1) if cm else ""
+            label = cm.group(2).strip(" -—：:") if cm else head
+            out.append({
+                "code": code or head[:8],
+                "title": head,
+                "label": label or head,
+                "summary": first_complete_clause(sanitize_markdown_links(body), max_len=140) if body else "",
+                "_subs": [],
+            })
+            found_any = True
+        elif raw.startswith("  - ") and out:
+            sub = raw.strip()[2:].strip()
+            out[-1]["_subs"].append(first_complete_clause(sanitize_markdown_links(sub), max_len=64))
+    for item in out:
+        subs = item.pop("_subs", [])
+        if not item["summary"] and subs:
+            item["summary"] = "；".join(subs[:3])
+    return out[:8]
+
+
+def extract_status_criteria_progress(root: Path | None) -> dict[str, Any]:
+    """Generically extract overall progress lines and per-criterion percentages from STATUS.md."""
+    if not root or not root.is_dir():
+        return {}
+    sp = root / "STATUS.md"
+    if not sp.is_file():
+        return {}
+    try:
+        text = sp.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return {}
+    summary_lines: list[dict[str, str]] = []
+    by_code: dict[str, dict[str, Any]] = {}
+    for raw in text.splitlines():
+        m = _STATUS_METRIC_RE.match(raw)
+        if not m:
+            continue
+        k, val = m.group(1).strip(), m.group(2).strip()
+        summary_lines.append({"label": k, "text": val.rstrip("。")})
+        for pm in _COND_PROGRESS_RE.finditer(val):
+            code, pct_s, frac = pm.group(1), pm.group(2), (pm.group(3) or "").strip()
+            by_code[code] = {"pct": float(pct_s), "fraction": frac}
+    if not summary_lines and not by_code:
+        return {}
+    return {"summary": summary_lines[:4], "by_code": by_code}
+
+
+def extract_goal_criteria_with_progress(goal_md_text: str, root: Path | None) -> dict[str, Any]:
+    """Combine GOAL.md conditions with STATUS.md percentages into one canonical structure."""
+    conds = extract_goal_conditions(goal_md_text)
+    prog = extract_status_criteria_progress(root)
+    by_code = prog.get("by_code") or {}
+    for c in conds:
+        hit = by_code.get(c["code"])
+        if hit:
+            c["pct"] = hit["pct"]
+            c["fraction"] = hit["fraction"]
+    # Preserve any progress-only codes if GOAL.md didn't list them
+    seen = {c["code"] for c in conds}
+    for code, hit in sorted(by_code.items()):
+        if code not in seen:
+            conds.append({"code": code, "title": code, "label": code, "summary": "", "pct": hit["pct"], "fraction": hit["fraction"]})
+    return {"conditions": conds, "summary": prog.get("summary") or []}
+
+
 def expand_focus_ids(focus_raw: Any, props_raw: list[dict[str, Any]]) -> tuple[list[str], str]:
     """Extract focus IDs (plus descendants) and optional focus note from str, list, or dict `focus`."""
     note = ""
