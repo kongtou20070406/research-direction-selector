@@ -585,9 +585,10 @@ def _submit(args, hub_dir, vault):
                 file=sys.stderr,
             )
             return 2
+    smoke_res = None
     if args.smoke:
         try:
-            _run_preflight_smoke(
+            smoke_res = _run_preflight_smoke(
                 script, repo, pack, extra_pack_serialized, args.data_files,
                 shlex.split(args.smoke_args), expect_ckpt=args.expect_ckpt, expect_json=args.expect_json,
             )
@@ -598,6 +599,27 @@ def _submit(args, hub_dir, vault):
     exclusive_val = 1 if (args.exclusive or stage == "stage2") else 0
     workload = build_workload_profile(args)
     workload["stage"] = stage
+    eff_smoke_ms = getattr(args, "smoke_step_ms", None)
+    if eff_smoke_ms is None and isinstance(smoke_res, dict):
+        eff_smoke_ms = smoke_res.get("step_ms")
+    if not getattr(args, "skip_efficiency_gate", False) and eff_smoke_ms is not None and workload.get("t_floor_ms"):
+        eff_fn = runpy.run_path(str(ops_common.GATE_SCRIPTS / "formal_check.py"))["evaluate_efficiency_gate"]
+        eff_rep = eff_fn(
+            smoke_step_ms=float(eff_smoke_ms),
+            floor_step_ms=float(workload["t_floor_ms"]),
+            est_total_min=float(getattr(args, "est_total_min", 0.0) or 0.0),
+            max_floor_ratio=float(getattr(args, "max_floor_ratio", 3.0) or 3.0),
+            external_bottleneck=str(getattr(args, "external_bottleneck", "") or ""),
+        )
+        workload["efficiency_gate"] = eff_rep
+        if not eff_rep["ok"]:
+            recs = "\n  - ".join(eff_rep.get("recommendations") or [])
+            print(
+                f"efficiency gate blocked: step {eff_rep['smoke_step_ms']} ms is {eff_rep['ratio']}x Proofline floor "
+                f"{eff_rep['floor_step_ms']} ms (> {eff_rep['max_floor_ratio']}x). Optimize before queueing:\n  - {recs}",
+                file=sys.stderr,
+            )
+            return 2
     dep_tokens = [d.strip() for d in (args.after or "").split(",") if d.strip()]
     dep_tokens.extend(f"any:{d.strip()}" for d in (getattr(args, "after_any", "") or "").split(",") if d.strip())
     depends_on = ",".join(dep_tokens)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import functools
 import importlib.util
 import json
@@ -558,6 +559,83 @@ def test_orphan_reference_and_threshold_parity_detectors(tmp_path):
     # Live repo enforcement: zero orphan skill references and exact figure-taste threshold parity
     assert find_orphan_skill_references(ROOT) == []
     assert check_figure_taste_threshold_parity(ROOT) == []
+
+
+def find_noop_argparse_flags(script_path: Path) -> list[str]:
+    """Detect CLI flags declared via `add_argument('--foo')` whose dest attribute is never read in the module."""
+    src = script_path.read_text(encoding="utf-8-sig", errors="replace")
+    tree = ast.parse(src, filename=str(script_path))
+    declared: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"):
+            continue
+        long_flags = [
+            a.value for a in node.args
+            if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--")
+        ]
+        if not long_flags:
+            continue
+        dest = ""
+        is_help = False
+        for kw in node.keywords:
+            if kw.arg == "dest" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                dest = kw.value.value
+            if kw.arg == "action" and isinstance(kw.value, ast.Constant) and kw.value.value in ("help", "version"):
+                is_help = True
+        if is_help:
+            continue
+        if not dest:
+            dest = long_flags[-1].lstrip("-").replace("-", "_")
+        declared[dest] = long_flags[-1]
+
+    used_attrs: set[str] = set()
+    used_strings: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            used_attrs.add(node.attr)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                used_strings.add(node.args[1].value)
+    return [
+        f"{script_path.name}: dead/no-op argparse flag {flag} (dest `{dest}` never read)"
+        for dest, flag in sorted(declared.items())
+        if dest not in used_attrs and dest not in used_strings
+    ]
+
+
+def test_no_noop_argparse_flags_in_core_cli(tmp_path):
+    # Positive + negative mutation
+    good = tmp_path / "good.py"
+    good.write_text(
+        "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--live-flag', action='store_true')\n"
+        "args = ap.parse_args([])\nprint(args.live_flag)\n",
+        encoding="utf-8",
+    )
+    assert find_noop_argparse_flags(good) == []
+
+    bad = tmp_path / "bad.py"
+    bad.write_text(
+        "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--dead-flag', action='store_true')\n"
+        "args = ap.parse_args([])\nprint('ok')\n",
+        encoding="utf-8",
+    )
+    errs = find_noop_argparse_flags(bad)
+    assert len(errs) == 1 and "--dead-flag" in errs[0]
+
+    # Live repo enforcement on key RDS CLI & gate scripts
+    targets = [
+        ROOT / "scripts" / "doctor.py",
+        ROOT / "scripts" / "rds_migrate.py",
+        ROOT / "scripts" / "rds_resources.py",
+        ROOT / "scripts" / "rds_status.py",
+        ROOT / "skills" / "paper-write" / "scripts" / "cadence_audit.py",
+        ROOT / "skills" / "research-gate" / "scripts" / "formal_check.py",
+        ROOT / "skills" / "research-gate" / "scripts" / "program.py",
+        ROOT / "skills" / "research-gate" / "scripts" / "data_shortcut_probe.py",
+        ROOT / "extras" / "ops" / "pi_flow.py",
+    ]
+    all_dead = [err for p in targets for err in find_noop_argparse_flags(p)]
+    assert all_dead == [], f"Dead CLI flags found: {all_dead}"
 
 
 def test_zero_cache_or_pyc_residue_in_repo():

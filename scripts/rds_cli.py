@@ -29,7 +29,14 @@ AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
   hub [--vault DIR] [--open]          Build unified 4-tab local Research Hub webpage (00-科研指挥台.html, 0 LLM tokens)
   taste [-q QUERY] [--compact]        Show primary-source Scientific Taste Constitution + un-truncated empirical anchors
   ask [--model M] [--write p1,p2] "…" One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
-  flow <falsify|verify|panel|map> …   Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
+  flow <falsify|split|verify|panel|map> Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
+  program <check|rollup|split|seal-run|calibrate|…>  Proposition DAG, GOAL split, atomic run_spec & 4-state calibrator
+  probe [args...]                     Data shortcut, tuning-stall, OOF gap & TABLE_PLAN probe
+  efficiency [args...]                Zero-GPU Proofline 3x pre-run efficiency & optimization feedback gate
+  resources [--json]                  Auto-probe device CPU/RAM/GPU and print everyday-use guardrails
+  migrate [dir] [--report-json|--apply]  Inspect or safely upgrade an existing project to RDS v8.1
+  share [args...]                     Export/verify lightweight collaborator share repo (`extras/collab/share.py`)
+  cadence [target] [flags]            Non-blocking paragraph cadence advisory via optional paper-ai-detector
   recall [query] [--global] [--ai]    Cross-session Obelisk evidence recall (recent sessions/memories or scoped search)
   colab [status|submit|warm|…]        Multi-account GPU scheduler & auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
   quota [--tier T] [--refresh] [--ai] Live multi-subscription burn-rate observer & 429 cooldown status
@@ -356,6 +363,13 @@ def _cmd_typeset(rest: list[str]) -> int:
     return _load_skill("latex-typeset", "layout_audit").main([str(eff), *norm])
 
 
+def _cmd_cadence(rest: list[str]) -> int:
+    target, flags = _pop_target(rest)
+    pdir, ws = _resolve_paper_dir(target)
+    eff = target if (target and target.is_file()) else (Path(ws["pdf"]) if ws["pdf"] else (Path(ws["main_tex"]) if ws["main_tex"] else pdir))
+    return _load_skill("paper-write", "cadence_audit").main([str(eff), *flags])
+
+
 def _cmd_fig(rest: list[str]) -> int:
     if not rest or rest[0] in ("-h", "--help"):
         print("Usage: rds fig <audit|html|tikz> [args...]")
@@ -548,6 +562,20 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_bib(rest)
     if cmd == "formal":
         return _load_skill("research-gate", "formal_check").main(rest)
+    if cmd == "efficiency":
+        return _load_skill("research-gate", "formal_check").main(rest)
+    if cmd == "resources":
+        return _load_script("rds_resources").main(rest)
+    if cmd == "cadence":
+        return _cmd_cadence(rest)
+    if cmd == "program":
+        return _load_skill("research-gate", "program").main(rest)
+    if cmd == "probe":
+        return _load_skill("research-gate", "data_shortcut_probe").main(rest)
+    if cmd == "migrate":
+        return _load_script("rds_migrate").main(rest)
+    if cmd == "share":
+        return _load_path("rds_share", REPO_ROOT / "extras" / "collab" / "share.py").main(rest)
     if cmd == "kb":
         return _cmd_kb(rest)
     if cmd == "session":

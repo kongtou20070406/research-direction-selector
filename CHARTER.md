@@ -75,7 +75,14 @@ rds status --ai                     # 10-second Decision Card pulse: GOAL/BELIEF
 rds hub [--vault DIR] [--open]      # Build unified 4-tab local Research Hub webpage (00-科研指挥台.html, 0 LLM tokens)
 rds taste [-q QUERY] [--compact]    # Show primary-source Scientific Taste Constitution + un-truncated empirical anchors
 rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
-rds flow <falsify|verify|panel|map> # Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
+rds flow <falsify|split|verify|panel|map> # Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
+rds program <check|rollup|split|seal-run|calibrate> # 4-state proposition DAG, GOAL split & atomic run_spec
+rds probe [--train/--eval|--check-stall-history] # Data shortcut, tuning-stall, OOF & TABLE_PLAN probe
+rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN # Proofline 3x pre-run efficiency loop
+rds resources [--json]              # Auto-probe device CPU/RAM/GPU & print everyday-use guardrails
+rds cadence [target] [--json]       # Optional HoloCadence-1D non-blocking paragraph cadence advisory
+rds migrate [dir] [--report-json|--apply] # Inspect or safely migrate a legacy project to RDS v8.1
+rds share [args...]                 # Export/verify lightweight collaborator share repo
 rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)
 rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS alerts, advisory default + 429 failover)
@@ -99,9 +106,14 @@ python scripts/sync_skills.py
 
 # 2. Proposition tree, formal checks, knowledge, data probes & unified local ops (`extras/ops/`)
 python skills/research-gate/scripts/program.py check path/to/program.json --root .
-python skills/research-gate/scripts/program.py decompose path/to/program.json --id W3 --out-dir scratch/decomp_W3
+python skills/research-gate/scripts/program.py split path/to/GOAL.md --out-dir scratch/split_goal
+python skills/research-gate/scripts/program.py seal-run --out-dir runs/exp1 --run-id exp1 --proposition P1 --pass-line "r2>=0.9" --falsify-line "r2<0.7"
+python skills/research-gate/scripts/program.py calibrate --met-pass-line true --no-causal-probe
 python skills/research-gate/scripts/program.py prior-art cards/001_example.md
-python skills/research-gate/scripts/formal_check.py --mode solve --py-module src/reference/model.py --z3-check proofs/bounds.py
+python skills/research-gate/scripts/formal_check.py --mode solve --py-module src/reference/model.py --z3-check proofs/bounds.py --smoke-step-ms 12.0 --floor-step-ms 3.0 --est-total-min 30
+python scripts/rds_resources.py --json
+python skills/paper-write/scripts/cadence_audit.py path/to/paper.pdf --json
+python scripts/doctor.py --project path/to/project --retro --no-tasks
 python extras/ops/research_hub.py --vault <notes_dir>
 python extras/ops/colab_hub.py submit --gpus LOCAL,H100,A100 --script train.py --out-dir runs/exp1
 python skills/research-gate/scripts/data_shortcut_probe.py --train train.npz --eval eval.npz --check-stall-history ledger/experiments.jsonl

@@ -1,4 +1,4 @@
-"""Unified headless multi-agent workflow orchestrator over `pi -p --mode json` (falsify|verify|panel|map|install-pi).
+"""Unified headless multi-agent workflow orchestrator over `pi -p --mode json` (falsify|split|verify|panel|map|install-pi).
 
 Automatically injects canonical primary-source Scientific Taste (`rds_taste`) + un-truncated
 anti-default empirical anchors into every isolated worker, and handles Windows `pi.CMD`
@@ -178,6 +178,42 @@ def flow_falsify(
     return res
 
 
+def flow_split(
+    target: Path, *, prop_id: str = "", out_dir: Path, model: str = "", concurrency: int = 3, timeout: int = 300, runner=None
+) -> dict:
+    """Parallel 3-angle GOAL or stalled-proposition decomposition producing a mergeable `split_proposal.json`."""
+    cwd = target.parent if target.is_file() else target
+    snippet = target.read_text(encoding="utf-8-sig", errors="replace")[:14_000] if target.is_file() else ""
+    taste = _taste_system_prefix(query=prop_id or target.name, project_root=cwd)
+    focus = f"Proposition ID: {prop_id}\n" if prop_id else "Cold-start GOAL decomposition into tractable leaves.\n"
+    base_ctx = f"Target: {target}\n{focus}\nContent:\n{snippet}\n"
+
+    specs = [
+        ("mechanism-splitter", f"{taste}Decompose the target into minimal load-bearing sub-propositions (<=1 equation / <=5-min test each). Keep GOAL pure of workflow gates.\n{base_ctx}"),
+        ("boundary-auditor", f"{taste}Classify sub-problems by error regime (intrinsic_randomness vs underdetermined_or_nonsmooth vs depth_limited) and identify confounding metrics/shortcuts.\n{base_ctx}"),
+        ("rival-decomposer", f"{taste}Propose competing hypotheses and simplest matched baselines so each leaf has a crisp falsifier and four-state calibration criterion.\n{base_ctx}"),
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
+        workers = [f.result() for f in [ex.submit(run_pi_worker, p, cwd=cwd, role=r, model=model, tools="read,grep,find,ls", timeout=timeout, runner=runner) for r, p in specs]]
+
+    synth_prompt = (
+        f"{taste}Synthesize these 3 decomposition views into JSON with keys "
+        '{"parent": "<id or null>", "leaves": [{"id": "...", "statement": "...", "depends_on": [], "status": "open", "error_regime": "depth_limited|identifiability|randomness", "minimal_falsifier": "..."}]}. '
+        "Keep leaves minimal, orthogonal, and free of process gates.\n\n"
+        + "\n\n".join(f"### {w['role']} (ok={w['ok']})\n{w['text'][:4000]}" for w in workers)
+    )
+    synth = run_pi_worker(synth_prompt, cwd=cwd, role="synthesizer", model=model, tools="read", timeout=timeout, runner=runner)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proposal = synth.get("json") if isinstance(synth.get("json"), dict) else {"parent": prop_id or None, "leaves": [], "raw_summary": synth.get("text", "")}
+    prop_file = out_dir / "split_proposal.json"
+    md_file = out_dir / "split_summary.md"
+    prop_file.write_text(json.dumps(proposal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md_file.write_text(synth.get("text") or "", encoding="utf-8")
+    res = {"flow": "split", "ok": any(w["ok"] for w in workers) and synth["ok"], "workers": workers, "synthesis": synth, "proposal": proposal, "files": [str(prop_file), str(md_file)]}
+    (out_dir / "split_result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return res
+
+
 def flow_verify(
     repo: Path, *, task: str, allow: list[str], protect: list[str], pytest_target: list[str],
     out_dir: Path, model: str = "", max_rounds: int = 2, timeout: int = 360, runner=None,
@@ -318,6 +354,14 @@ def main(argv: list[str] | None = None) -> int:
     p_f.add_argument("--concurrency", type=int, default=3)
     p_f.add_argument("--timeout", type=int, default=300)
 
+    p_s = sub.add_parser("split")
+    p_s.add_argument("target", type=Path)
+    p_s.add_argument("--id", default="")
+    p_s.add_argument("--out-dir", type=Path, default=None)
+    p_s.add_argument("--model", default="")
+    p_s.add_argument("--concurrency", type=int, default=3)
+    p_s.add_argument("--timeout", type=int, default=300)
+
     p_v = sub.add_parser("verify")
     p_v.add_argument("--repo", type=Path, default=Path("."))
     p_v.add_argument("--task", required=True)
@@ -358,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir or Path(tempfile.mkdtemp(prefix=f"rds_flow_{args.cmd}_"))
     if args.cmd == "falsify":
         res = flow_falsify(args.target, question=args.question, out_dir=out_dir, model=args.model, concurrency=args.concurrency, timeout=args.timeout)
+    elif args.cmd == "split":
+        res = flow_split(args.target, prop_id=args.id, out_dir=out_dir, model=args.model, concurrency=args.concurrency, timeout=args.timeout)
     elif args.cmd == "verify":
         res = flow_verify(args.repo, task=args.task, allow=args.allow, protect=args.protect, pytest_target=args.pytest_target, out_dir=out_dir, model=args.model, max_rounds=args.max_rounds, timeout=args.timeout)
     elif args.cmd == "panel":
@@ -369,6 +415,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 run_falsify = flow_falsify
+run_split = flow_split
 run_verify = flow_verify
 run_panel = flow_panel
 run_map = flow_map

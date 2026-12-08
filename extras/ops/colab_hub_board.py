@@ -379,11 +379,37 @@ def _build_colab_runner_args(
     return args
 
 
+_LOCAL_GUARD_BOOTSTRAP = (
+    "import os, runpy, sys; from pathlib import Path; "
+    "script = sys.argv[1]; sys.argv = sys.argv[1:]; "
+    "sys.path[:0] = [str(Path(script).resolve().parent), str(Path.cwd())]; "
+    "cpu_cap = int(os.environ.get('RDS_MAX_CPU_THREADS', '0') or '0'); "
+    "max_f = float(os.environ.get('RDS_LOCAL_VRAM_FRACTION', '0.50')); "
+    "min_free = float(os.environ.get('RDS_LOCAL_VRAM_MIN_FREE_GB', '6.0')); "
+    "\ntry:\n"
+    "    import torch\n"
+    "    if cpu_cap > 0:\n"
+    "        torch.set_num_threads(cpu_cap)\n"
+    "    if torch.cuda.is_available():\n"
+    "        tot = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)\n"
+    "        frac = max(0.10, min(max_f, (tot - min_free) / tot)) if tot > min_free else max(0.10, min(max_f, 0.50))\n"
+    "        torch.cuda.set_per_process_memory_fraction(round(frac, 4), 0)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "runpy.run_path(script, run_name='__main__')"
+)
+
+
 def _exec_local_process(job, log: Path, *, parent_dep=None) -> tuple[int, str]:
     repo_root = Path(job["repo_root"])
     out_dir = Path(job["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(repo_root / job["script"])]
+    script_abs = str(repo_root / job["script"])
+    guard_enabled = os.environ.get("RDS_DISABLE_LOCAL_RESOURCE_GUARD") != "1" and os.environ.get("RDS_DISABLE_LOCAL_VRAM_GUARD") != "1"
+    if guard_enabled:
+        cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", _LOCAL_GUARD_BOOTSTRAP, script_abs]
+    else:
+        cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", script_abs]
     script_args_val = job["script_args"] or ""
     if parent_dep is not None and parent_dep["out_dir"] and "{train_out}" in script_args_val:
         script_args_val = script_args_val.replace("{train_out}", parent_dep["out_dir"])
@@ -393,14 +419,27 @@ def _exec_local_process(job, log: Path, *, parent_dep=None) -> tuple[int, str]:
     cmd.extend(extra_args)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1",
                RDS_OUT_DIR=str(out_dir), COLAB_OUT_DIR=str(out_dir))
+    if guard_enabled:
+        try:
+            import rds_resources as _rds_res
+
+            active_guard = _rds_res.resolve_active_guard(rds_profile.load_profile())["guard"]
+            for k, v in active_guard["env_overrides"].items():
+                env.setdefault(k, v)
+        except Exception:
+            env.setdefault("RDS_LOCAL_VRAM_FRACTION", "0.50")
+            env.setdefault("RDS_LOCAL_VRAM_MIN_FREE_GB", "6.0")
     if parent_dep is not None and parent_dep["out_dir"]:
         env["COLAB_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
         env["RDS_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
     log.parent.mkdir(parents=True, exist_ok=True)
+    popen_kw = dict(_WIN_KW)
+    if os.name == "nt" and guard_enabled:
+        popen_kw["creationflags"] = int(popen_kw.get("creationflags", 0)) | 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
     with log.open("ab") as stream:
         try:
             proc = subprocess.Popen(cmd, cwd=repo_root, env=env, stdin=subprocess.DEVNULL,
-                                    stdout=stream, stderr=subprocess.STDOUT, **_WIN_KW)
+                                    stdout=stream, stderr=subprocess.STDOUT, **popen_kw)
             previous = signal.signal(signal.SIGTERM, lambda *_: proc.terminate()) if os.name != "nt" else None
             try:
                 rc = proc.wait(timeout=job["timeout_sec"] or None)
@@ -716,6 +755,16 @@ def _parser():
     submit.add_argument("--table-plan", type=Path, default=None)
     submit.add_argument("--smoke", action=argparse.BooleanOptionalAction, default=True)
     submit.add_argument("--smoke-args", default="--smoke")
+    submit.add_argument("--smoke-step-ms", type=float, default=None,
+                        help="measured single-step latency in ms (auto-parsed from --smoke output when omitted)")
+    submit.add_argument("--est-total-min", type=float, default=0.0,
+                        help="estimated total runtime in minutes; runs >=15 min enforce Proofline 3x floor ratio")
+    submit.add_argument("--max-floor-ratio", type=float, default=3.0,
+                        help="block long runs when smoke_step_ms / proofline_t_floor_ms exceeds this multiple")
+    submit.add_argument("--external-bottleneck", default="",
+                        help="explicit exemption note when an external CPU simulator dominates step latency")
+    submit.add_argument("--skip-efficiency-gate", action="store_true",
+                        help="explicitly bypass the Proofline 3x pre-run efficiency check")
     submit.add_argument("--max-pack-mb", type=float, default=50.0,
                         help="fail fast before GPU allocation if packed upload exceeds this size in MB (0 disables)")
     submit.add_argument("--force", action="store_true",

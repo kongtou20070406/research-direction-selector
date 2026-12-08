@@ -32,10 +32,11 @@ RDS 的核心技能与校验脚本都可以独立运行；后台路由与简报�
 
 ```text
 请帮我把 Research Direction Selector（https://github.com/kongtou20070406/research-direction-selector）安装并配置到本地工具目录：
-1. 若本地尚未克隆则先 git clone，然后运行 `python scripts/bootstrap.py setup --report-json`（零改动探测本机 Python、Agent 技能目录、可用模型后端及缺失的可选依赖包）。
-2. 简要告诉我本机已具备的环境，并在同一条回复里向我确认三件事：
+1. 若本地尚未克隆则先 git clone，然后运行 `python scripts/bootstrap.py setup --report-json`（零改动自动嗅探本机 CPU/RAM/GPU 性能、Python 环境、Agent 技能目录、可用模型后端及缺失的可选依赖包）。
+2. 简要告诉我本机已具备的环境与自动计算出的日常使用保护红线（CPU 线程上限 + 低优先级 + GPU 显存上限并至少留足 4–6 GB 防 Windows WDDM 共享显存导致桌面卡顿），并在同一条回复里向我确认四件事：
+   - 是否按自动嗅探出的 CPU 与 GPU 日常保护红线写入本地配置（或调整为自定义上限）？
    - 是否顺手安装可选 Python 依赖组：`paper`（PyMuPDF/Matplotlib/Pillow，用于论文 PDF 排版与图表审美门禁）、`formal`（Z3/SymPy/Hypothesis，用于形式化与定理核验），或 `all` 全装？
-   - 是否顺手安装配套开源工具：Proofline（零 GPU PyTorch Roofline + Z3/Lean 4 算子时延下界核验）与 Obelisk（跨会话 SQLite 原始证据检索，需 Node >=22.13）？
+   - 是否顺手安装配套开源工具：Proofline（零 GPU PyTorch Roofline + Z3/Lean 4 算子时延下界核验）、Obelisk（跨会话 SQLite 原始证据检索，需 Node >=22.13），以及/或 Cadence（`paper-ai-detector` / HoloCadence-1D 纯 CPU 词盲段落韵律非阻断建议工具）？
    - 是否关联本地笔记/Obsidian 目录（`--vault`）并初始化第一个课题目录（`probe` 灵感探针 / `paper` 专题成文 / `program` 长期探索），以及保持免钩子模式（`standard`）还是打印可选钩子配置（`full`）？
 3. 等我确认后，用非交互命令 `python scripts/bootstrap.py setup --yes` 带上我选定的 `--extras` / `--install-companions` / `--preset` / `--vault` 参数执行安装（如需建项目一并运行 `--init-project`），最后运行 `python scripts/doctor.py --env --no-tasks` 完成自检。
 ```
@@ -55,6 +56,20 @@ pip install -e ".[all]"   # 注册全局 `rds status` / `rds hub` / `rds taste` 
 
 # 3. 初始化第一个项目（probe / paper / program；--vault 笔记库为可选）
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
+```
+
+### 方式 C：让旧项目自主平滑接入新版本（复制提示词给你的 Agent）
+
+如果你已有旧版 RDS 项目（例如沿用 `proved`/`partial` 旧状态、`GOAL.md` 里混有流程门禁、或还在手填 `cards/` 实验卡），把下面这段话直接发给任意编程 Agent——它会先零改动盘点差异，向你一次确认，再带备份完成无损升级（绝不自动改 `GOAL.md`，也不删历史实验卡）：
+
+```text
+请帮我把旧科研项目 <项目目录> 安全升级并接入新版 RDS 工作流（v8.1）：
+1. 先运行零改动诊断 `rds migrate <项目目录> --report-json`，检查 `program.json` 旧状态、`.agents/brief.json`、旧版 `cards/` 实验卡，以及 `GOAL.md` 中是否混入了流程门禁条款。
+2. 用三句话向我汇总现状，并在同一条回复里确认三件事：
+   - 是否把 `program.json` 旧状态无损规范为严格四态（`confirmed / falsified / unproven / out_of_domain`，其中 `partial` 映射为 `unproven` 绝不误判为证伪），并在 `.agents/brief.json` 开启 Proofline `3×` 理论下界效率闭环（`>=15 分钟` 运行生效）？
+   - 新实验是否停止手填 Markdown 实验卡，改用自动 SHA-256 封存的 `run_spec.sealed.json`（`rds program seal-run`），同时把已有 `cards/` 保持原样作为只读历史归档？
+   - 若 `GOAL.md` 混入了流程/验收门禁，列出具体行号征求我同意后再调整（绝不擅自改动 `GOAL.md`）。
+3. 等我确认后，运行 `rds migrate <项目目录> --apply`（自动备份原文件至 `.agents/migration_backup/`），再用 `rds doctor --project <项目目录> --retro --no-tasks` 与 `rds status <项目目录> --ai` 验证接入成功。
 ```
 
 日常科研中，你**完全不需要手动敲任何指令**——只需用自然语言和主模型对话。所有 `rds` 工具都是**面向 AI 的后台工具带**：由 AI 自动感知论文门禁状态、静默调用零路径校验（`--ai` / `--json` 结构化结果），再把结论、原始证据与需要你拍板的选项用平实语言呈给你：
@@ -89,6 +104,7 @@ RDS v8 专注于研究方向、工作流与确定性门禁，推荐与以下两�
 
 - **[Proofline](https://github.com/kongtou20070406/proofline)** — *零 GPU PyTorch 性能预算器：在显式理想化 Roofline / 调度模型下输出 Z3 + Lean 4 机器核验时延下界证书。* 恰好卡在 `reference/` 与 `engine/` 之间：写任何 Triton/CUDA 核之前，先在 CPU 上算出算子的 `compute`/`memory`/`serial` 理论极限，确认真有优化空间再动手，省下大量盲目优化的时间。
 - **[Obelisk](https://github.com/tommy0103/obelisk)** — *跨会话、跨代理的本地 SQLite 原始证据检索引擎。* 与 RDS 的单轮轻量简报和 `program.py freeze` 阶段封包互补，在上下文压缩或新开会话后迅速找回历史实验与讨论原文。
+- **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — *纯 CPU（约 0.12 秒/篇）、100% 词盲的一维句法韵律小波段落定位工具。* 仅作为非阻断建议型 `rds cadence` 挂载在 `rds polish-check` 事实锁之后，用来精准定位均质 AI 韵律段落与拼接突变点做局部微调，绝不设成 Exit-1 硬门禁以防 Goodhart 改烂论文。
 
 ## 安装与部署
 

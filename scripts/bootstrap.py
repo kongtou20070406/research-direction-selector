@@ -30,6 +30,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO / "scripts"))
 import rds_profile  # noqa: E402
+import rds_resources  # noqa: E402
 
 AGENT_DIRS = (".claude/skills", ".codex/skills", ".gemini/config/skills", ".agents/skills")
 PRESETS = ("minimal", "standard", "full")
@@ -48,6 +49,11 @@ COMPANION_SPECS: dict[str, dict[str, str]] = {
         "repo": "https://github.com/tommy0103/obelisk",
         "install": "npm install -g @obelisk-apps/cli",
         "summary": "cross-session SQLite transcript & evidence recall CLI (Node >=22.13)",
+    },
+    "cadence": {
+        "repo": "https://github.com/chengqing198-lang/paper-ai-detector",
+        "install": "pip install \"git+https://github.com/chengqing198-lang/paper-ai-detector.git\"",
+        "summary": "pure-CPU lexicon-blind 1D wavelet paragraph cadence advisory detector (HoloCadence-1D)",
     },
 }
 
@@ -161,12 +167,15 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
                 existing_profile = None
     proofline_ok = bool(shutil.which("proofline") or importlib.util.find_spec("proofline"))
     obelisk_ok = bool(shutil.which("obelisk"))
+    cadence_ok = bool(shutil.which("paper-ai-detector") or importlib.util.find_spec("paper_ai_detector"))
     py_extras = _detect_python_extras()
     node_info = _detect_node_version()
     detected_provider = rds_profile.detect_provider_backend(home=h)
+    machine_resources = rds_resources.probe_machine_resources()
+    recommended_guard = rds_resources.compute_resource_guard(machine_resources)
     missing_extras = [g for g, info in py_extras.items() if info["missing"]]
     missing_companions = [
-        name for name, ok in (("proofline", proofline_ok), ("obelisk", obelisk_ok)) if not ok
+        name for name, ok in (("proofline", proofline_ok), ("obelisk", obelisk_ok), ("cadence", cadence_ok)) if not ok
     ]
     return {
         "python": {"ok": sys.version_info >= (3, 11), "version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"},
@@ -189,6 +198,9 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
         "node": node_info,
         "proofline": proofline_ok,
         "obelisk": obelisk_ok,
+        "cadence": cadence_ok,
+        "machine_resources": machine_resources,
+        "recommended_resource_guard": recommended_guard,
         "python_extras": py_extras,
         "missing_extras": missing_extras,
         "missing_companions": missing_companions,
@@ -198,15 +210,16 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
         "agent_onboarding_guide": {
             "step_1_inspect": "python scripts/bootstrap.py setup --report-json",
             "step_2_confirm_with_human": [
+                "Report the auto-probed CPU/RAM/GPU (`machine_resources`) and confirm the everyday-use CPU & GPU guardrails (`recommended_resource_guard`: CPU thread cap + below-normal priority + GPU VRAM cap leaving >=4-6 GB free against WDDM spillover).",
                 "Which missing Python extras to install (`paper` for PDF/figure gates, `formal` for Z3/SymPy/Hypothesis)?",
-                "Which optional companion tools to install (`proofline` zero-GPU Roofline+Z3 profiler, `obelisk` cross-session SQLite recall)?",
+                "Which optional companion tools to install (`proofline` zero-GPU Roofline+Z3 profiler, `obelisk` cross-session recall, `cadence` pure-CPU paragraph cadence advisory)?",
                 "Optional notes/Obsidian folder (`--vault`) and first project folder/mode (`probe`, `paper`, or `program`)?",
             ],
             "step_3_apply_non_interactive": (
                 "python scripts/bootstrap.py setup --yes "
-                "[--extras paper,formal] [--install-companions proofline,obelisk] [--vault <dir>]"
+                "[--extras paper,formal] [--install-companions proofline,obelisk,cadence] [--vault <dir>]"
             ),
-            "step_4_verify": "python scripts/doctor.py --no-tasks",
+            "step_4_verify": "python scripts/doctor.py --env --no-tasks",
         },
     }
 
@@ -233,6 +246,8 @@ def format_env_report(env: dict) -> str:
         f"  [DEPS] Python extras : {' | '.join(ex_parts)}",
         f"  [COMP] Proofline     : {'OK' if env['proofline'] else 'not installed (--install-companions proofline)'}",
         f"  [COMP] Obelisk       : {'OK' if env.get('obelisk') else 'not installed (--install-companions obelisk)'}",
+        f"  [COMP] Cadence       : {'OK' if env.get('cadence') else 'not installed (--install-companions cadence)'}",
+        f"  [HW  ] Auto Guard    : {rds_resources.format_guard_summary(env.get('machine_resources') or {}, env.get('recommended_resource_guard') or {})}",
         f"  [OPT ] XeLaTeX/PDF   : {'OK' if env['latex'] else 'not installed (only needed for paper PDF builds)'}",
         f"  [OPT ] GitHub CLI    : {'OK' if env['gh'] else 'not installed (optional)'}",
     ]
@@ -337,6 +352,17 @@ def install_companions(
                 "ok": proc.returncode == 0,
                 "action": "installed" if proc.returncode == 0 else "failed",
             })
+        elif name == "cadence":
+            if info.get("cadence"):
+                results.append({"companion": "cadence", "ok": True, "action": "already-installed"})
+                continue
+            cmd = [sys.executable, "-m", "pip", "install", "git+https://github.com/chengqing198-lang/paper-ai-detector.git"]
+            proc = runner(cmd, check=False)
+            results.append({
+                "companion": "cadence",
+                "ok": proc.returncode == 0,
+                "action": "installed" if proc.returncode == 0 else "failed",
+            })
     return results
 
 
@@ -357,6 +383,18 @@ def write_local_profile(
         if existing.is_file():
             return "kept", existing
     payload: dict = {"id": "local", "dashboard_format": dashboard_format}
+    probed = rds_resources.probe_machine_resources()
+    guard = rds_resources.compute_resource_guard(probed)
+    payload["local_resource_guard"] = {
+        "auto_probed": True,
+        "max_cpu_threads": guard["max_cpu_threads"],
+        "max_cpu_fraction": 0.50,
+        "min_free_cores": 4,
+        "process_priority": guard["process_priority"],
+        "max_vram_fraction": guard["vram_fraction"],
+        "min_free_vram_gb": guard["min_free_vram_gb"],
+        "min_free_ram_gb": guard["min_free_ram_gb"],
+    }
     if provider_backend.strip() and provider_backend.strip() != "auto":
         payload["provider_backend"] = provider_backend.strip()
     if vault is not None:
@@ -425,7 +463,7 @@ def run_setup(
             chosen_preset = raw
 
     chosen_extras = _parse_csv_choices(extras, ("core", "paper", "formal"))
-    chosen_companions = _parse_csv_choices(companions, ("proofline", "obelisk"))
+    chosen_companions = _parse_csv_choices(companions, ("proofline", "obelisk", "cadence"))
     chosen_vault = vault
     chosen_lead = lead_model
     chosen_worker = worker_model
@@ -440,10 +478,10 @@ def run_setup(
         if not companions and env.get("missing_companions"):
             comp_str = ", ".join(env["missing_companions"])
             raw_cp = input_fn(
-                f"3/4 Install optional companions ({comp_str})? [none / proofline / obelisk / all] (Enter to skip): "
+                f"3/4 Install optional companions ({comp_str})? [none / proofline / obelisk / cadence / all] (Enter to skip): "
             ).strip()
             if raw_cp:
-                chosen_companions = _parse_csv_choices(raw_cp, ("proofline", "obelisk"))
+                chosen_companions = _parse_csv_choices(raw_cp, ("proofline", "obelisk", "cadence"))
         if chosen_vault is None:
             raw_v = input_fn("4/4 Optional Obsidian/notes vault folder (Enter to skip): ").strip()
             if raw_v:

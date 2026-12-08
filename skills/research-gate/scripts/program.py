@@ -1,41 +1,144 @@
-"""Unified research program, 3-angle decomposition, SHA-256 handoff archive, and prior-art check."""
+"""Unified research program DAG, four-state calibration, atomic run_spec sealing, and live GOAL/proposition splitting."""
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
+import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-_VALID_STATUSES = {"open", "active", "proved", "falsified", "blocked", "retired", "done"}
+FOUR_STATE_OUTCOMES = ("confirmed", "falsified", "unproven", "out_of_domain")
+WORK_STATUSES = ("open", "active", "blocked", "retired")
+LEGACY_STATUS_MAP = {
+    "proved": "confirmed",
+    "done": "confirmed",
+    "pass": "confirmed",
+    "supported": "confirmed",
+    "partial": "unproven",
+    "fail": "falsified",
+    "refuted": "falsified",
+    "parked": "retired",
+}
+_VALID_STATUSES = set(FOUR_STATE_OUTCOMES) | set(WORK_STATUSES) | set(LEGACY_STATUS_MAP)
 _PRIOR_ART_RE = re.compile(r"prior\s*art|arXiv:\d{4}\.\d{4,5}|https?://|先行工作|文献|相关工作", re.I)
 
 
+def normalize_status(raw: str | None) -> str:
+    """Normalize legacy or canonical proposition statuses into the 4-state + workflow taxonomy."""
+    st = str(raw or "open").strip().lower()
+    return LEGACY_STATUS_MAP.get(st, st)
+
+
+def extract_north_star_text(data: dict) -> str:
+    """Extract readable north-star text whether stored as plain string or versioned dict."""
+    raw = data.get("north_star")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(raw, dict):
+        cur = str(raw.get("current") or "").strip()
+        versions = raw.get("versions") if isinstance(raw.get("versions"), list) else []
+        if cur:
+            for v in versions:
+                if isinstance(v, dict) and str(v.get("id") or "").strip() == cur:
+                    stmt = str(v.get("statement") or v.get("summary") or "").strip()
+                    if stmt:
+                        return f"{cur}: {stmt}"
+        if versions and isinstance(versions[-1], dict):
+            stmt = str(versions[-1].get("statement") or versions[-1].get("summary") or "").strip()
+            vid = str(versions[-1].get("id") or "").strip()
+            if stmt:
+                return f"{vid}: {stmt}" if vid else stmt
+        if cur:
+            return cur
+    goal = data.get("goal")
+    return str(goal).strip() if isinstance(goal, str) and goal.strip() else ""
+
+
 def load(path: Path) -> dict:
-    """Load program.json cleanly (compatibility API for draft_cards / program_claims)."""
+    """Load program.json cleanly (compatibility API for project tools)."""
     obj = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     return obj if isinstance(obj, dict) else {}
 
 
-def review(prog: dict, *, today: str = "") -> dict:
-    """Summarize open ready leaves in program.json (compatibility API for draft_cards)."""
-    del today
-    props = [p for p in (prog.get("propositions") or []) if isinstance(p, dict)]
-    by_id = {str(p.get("id") or ""): p for p in props if p.get("id")}
-    parents = {str(p.get("parent") or "") for p in props if p.get("parent")}
-    ready: list[str] = []
+def rollup_propositions(prog: dict) -> dict:
+    """Compute canonical four-state counts, ready leaves, unproven probes, and parent rollups."""
+    props = [p for p in (prog.get("propositions") or []) if isinstance(p, dict) and p.get("id")]
+    by_id = {str(p["id"]): p for p in props}
+    children: dict[str, list[str]] = {pid: [] for pid in by_id}
     for pid, pr in by_id.items():
-        st = str(pr.get("status") or "open").lower()
-        if st not in ("open", "active") or pid in parents:
+        par = str(pr.get("parent") or "").strip()
+        if par and par in children:
+            children[par].append(pid)
+
+    counts = {k: 0 for k in (*FOUR_STATE_OUTCOMES, *WORK_STATUSES)}
+    ready_leaves: list[str] = []
+    unproven_nodes: list[dict] = []
+    falsified_nodes: list[str] = []
+    out_of_domain_nodes: list[str] = []
+    legacy_statuses: list[dict] = []
+
+    for pid, pr in by_id.items():
+        raw_st = str(pr.get("status") or "open").strip().lower()
+        norm_st = normalize_status(raw_st)
+        if raw_st in LEGACY_STATUS_MAP:
+            legacy_statuses.append({"id": pid, "from": raw_st, "to": norm_st})
+        if norm_st in counts:
+            counts[norm_st] += 1
+        if norm_st == "falsified":
+            falsified_nodes.append(pid)
+        elif norm_st == "out_of_domain":
+            out_of_domain_nodes.append(pid)
+        elif norm_st == "unproven":
+            unproven_nodes.append({
+                "id": pid,
+                "reason": str(pr.get("unproven_reason") or ("legacy_partial" if raw_st == "partial" else "untested")),
+                "next_probe": str(pr.get("next_probe") or "run minimal diagnostic probe or increase n"),
+            })
+        if norm_st in ("open", "active") and not children[pid]:
+            deps = [str(d) for d in (pr.get("depends_on") or [])]
+            if all(normalize_status((by_id.get(d) or {}).get("status")) == "confirmed" for d in deps):
+                ready_leaves.append(pid)
+
+    parent_rollups: dict[str, str] = {}
+    for pid, ch in children.items():
+        if not ch:
             continue
-        deps = [str(d) for d in (pr.get("depends_on") or [])]
-        if all(str((by_id.get(d) or {}).get("status") or "").lower() in ("proved", "done") for d in deps):
-            ready.append(pid)
-    return {"ready_leaves": ready, "total_propositions": len(by_id)}
+        ch_states = {normalize_status(by_id[c].get("status")) for c in ch}
+        if ch_states == {"confirmed"}:
+            parent_rollups[pid] = "confirmed"
+        elif "falsified" in ch_states and not (ch_states & {"open", "active", "unproven"}):
+            parent_rollups[pid] = "falsified"
+        elif "unproven" in ch_states or ("confirmed" in ch_states and (ch_states & {"open", "active"})):
+            parent_rollups[pid] = "unproven"
+        elif ch_states == {"out_of_domain"}:
+            parent_rollups[pid] = "out_of_domain"
+        else:
+            parent_rollups[pid] = normalize_status(by_id[pid].get("status"))
+
+    return {
+        "north_star": extract_north_star_text(prog),
+        "total_propositions": len(by_id),
+        "counts": counts,
+        "ready_leaves": ready_leaves,
+        "unproven_nodes": unproven_nodes,
+        "falsified_nodes": falsified_nodes,
+        "out_of_domain_nodes": out_of_domain_nodes,
+        "parent_rollups": parent_rollups,
+        "legacy_statuses": legacy_statuses,
+    }
+
+
+def review(prog: dict, *, today: str = "") -> dict:
+    """Summarize open ready leaves and four-state rollups in program.json (compatibility API)."""
+    del today
+    return rollup_propositions(prog)
 
 
 def propose_claim(
@@ -51,13 +154,18 @@ def propose_claim(
     inferred = False
     if not target:
         focus = new.get("focus")
-        if isinstance(focus, list) and len(focus) == 1 and isinstance(focus[0], str):
+        if isinstance(focus, dict) and isinstance(focus.get("active"), list) and len(focus["active"]) == 1:
+            target, inferred = str(focus["active"][0]), True
+        elif isinstance(focus, list) and len(focus) == 1 and isinstance(focus[0], str):
             target, inferred = focus[0], True
         elif isinstance(focus, str) and focus.strip():
             target, inferred = focus.strip(), True
     if not target:
         return "needs_proposition", "no proposition or single focus specified", new
-    entry: dict = {"id": cid, "statement": statement, "proposition": target, "evidence": list(evidence), "source": source, "status": "proposed"}
+    entry: dict = {
+        "id": cid, "statement": statement, "proposition": target,
+        "evidence": list(evidence), "source": source, "status": "proposed",
+    }
     if inferred:
         entry["proposition_inferred_from"] = "focus"
     claims.append(entry)
@@ -65,7 +173,8 @@ def propose_claim(
 
 
 def check_program(path: Path, *, root: Path | None = None) -> dict:
-    """Validate program.json north star, proposition IDs, statuses, dependency DAG, and evidence refs."""
+    """Validate program.json north star, four-state statuses (with legacy compatibility), DAG, and evidence refs."""
+    del root
     if not path.is_file():
         return {"ok": False, "errors": [f"program file not found: {path}"]}
     try:
@@ -76,7 +185,8 @@ def check_program(path: Path, *, root: Path | None = None) -> dict:
         return {"ok": False, "errors": ["program.json root must be a JSON object"]}
 
     errors: list[str] = []
-    if not str(data.get("north_star") or data.get("goal") or "").strip():
+    warnings: list[str] = []
+    if not extract_north_star_text(data):
         errors.append("missing non-empty `north_star` (or `goal`)")
     props = data.get("propositions") or []
     if not isinstance(props, list):
@@ -95,14 +205,17 @@ def check_program(path: Path, *, root: Path | None = None) -> dict:
         if pid in ids:
             errors.append(f"duplicate proposition id: {pid}")
         ids.add(pid)
-        st = str(pr.get("status") or "open").lower()
-        if st not in _VALID_STATUSES:
-            errors.append(f"{pid}: invalid status {st!r}")
-        if st in ("proved", "falsified") and not (pr.get("evidence") or pr.get("result")):
-            errors.append(f"{pid}: status={st} requires non-empty `evidence` or `result`")
+        raw_st = str(pr.get("status") or "open").strip().lower()
+        if raw_st not in _VALID_STATUSES:
+            errors.append(f"{pid}: invalid status {raw_st!r}")
+        else:
+            norm_st = normalize_status(raw_st)
+            if raw_st in LEGACY_STATUS_MAP:
+                warnings.append(f"{pid}: legacy status {raw_st!r} (migrate to {norm_st!r} via `rds migrate`)")
+            if norm_st in ("confirmed", "falsified") and not (pr.get("evidence") or pr.get("result") or pr.get("claims")):
+                errors.append(f"{pid}: status={raw_st} requires non-empty `evidence`, `result`, or `claims`")
         deps[pid] = [str(d) for d in (pr.get("depends_on") or [])]
 
-    # Cycle & dangling dependency check
     for pid, dlist in deps.items():
         for d in dlist:
             if d not in ids:
@@ -126,33 +239,252 @@ def check_program(path: Path, *, root: Path | None = None) -> dict:
     for pid in sorted(deps):
         _dfs(pid)
 
-    return {"ok": not errors, "propositions": len(ids), "errors": errors}
+    return {"ok": not errors, "propositions": len(ids), "errors": errors, "warnings": warnings}
 
 
-def decompose_proposition(path: Path, prop_id: str, out_dir: Path) -> dict:
-    """Emit a 3-angle falsification decomposition packet (mechanism, shortcut, alternative) for a stalled proposition."""
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    prop = next((p for p in (data.get("propositions") or []) if isinstance(p, dict) and str(p.get("id")) == prop_id), None)
-    if prop is None:
-        raise ValueError(f"proposition {prop_id!r} not found in {path}")
+def calibrate_result(
+    *,
+    met_pass_line: bool | None,
+    hit_falsify_line: bool = False,
+    in_target_domain: bool = True,
+    ci_crosses_zero: bool = False,
+    underpowered: bool = False,
+    causal_probe_ran: bool = True,
+    baseline_compared: bool = True,
+) -> dict:
+    """Non-blocking diagnostic calibrator mapping raw observations to strict four-state outcomes.
+
+    Separates observation completeness from falsification so untested/underpowered runs are never
+    misclassified as falsified.
+    """
+    missing_diag: list[str] = []
+    if not causal_probe_ran:
+        missing_diag.append("causal_attribution_probe")
+    if not baseline_compared:
+        missing_diag.append("matched_baseline_comparison")
+
+    if not in_target_domain:
+        return {
+            "ok": True,
+            "status": "out_of_domain",
+            "positive_signal": False,
+            "unproven_reason": None,
+            "missing_diagnostics": missing_diag,
+            "claim_ceiling": "boundary_finding_only",
+            "control_action": "switch_benchmark_or_boundary",
+        }
+    if hit_falsify_line and not ci_crosses_zero and not underpowered:
+        return {
+            "ok": True,
+            "status": "falsified",
+            "positive_signal": False,
+            "unproven_reason": None,
+            "missing_diagnostics": missing_diag,
+            "claim_ceiling": "falsified_record_dead_end",
+            "control_action": "prune_and_split_alternative",
+        }
+    if ci_crosses_zero or underpowered or met_pass_line is None:
+        reason = "underpowered" if (ci_crosses_zero or underpowered) else "untested"
+        return {
+            "ok": True,
+            "status": "unproven",
+            "positive_signal": bool(met_pass_line),
+            "unproven_reason": reason,
+            "missing_diagnostics": missing_diag,
+            "claim_ceiling": "inconclusive_no_verdict",
+            "control_action": "run_minimal_diagnostic_probe",
+        }
+    if met_pass_line:
+        if not missing_diag:
+            return {
+                "ok": True,
+                "status": "confirmed",
+                "positive_signal": True,
+                "unproven_reason": None,
+                "missing_diagnostics": [],
+                "claim_ceiling": "full_causal_claim",
+                "control_action": "lock_asset_and_rollup",
+            }
+        return {
+            "ok": True,
+            "status": "unproven",
+            "positive_signal": True,
+            "unproven_reason": "untested",
+            "missing_diagnostics": missing_diag,
+            "claim_ceiling": "preliminary_signal_pending_attribution",
+            "control_action": "run_minimal_diagnostic_probe",
+        }
+    return {
+        "ok": True,
+        "status": "unproven",
+        "positive_signal": False,
+        "unproven_reason": "neither_pass_nor_falsify_line_crossed",
+        "missing_diagnostics": missing_diag,
+        "claim_ceiling": "no_directional_claim",
+        "control_action": "run_minimal_diagnostic_probe",
+    }
+
+
+def _git_head_info(repo_root: Path) -> tuple[str, bool]:
+    if not (repo_root / ".git").exists():
+        return "", False
+    head = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    dirty = subprocess.run(["git", "-C", str(repo_root), "status", "--porcelain"], capture_output=True, text=True, check=False)
+    return (head.stdout or "").strip(), bool((dirty.stdout or "").strip())
+
+
+def seal_run_spec(
+    out_dir: Path,
+    *,
+    run_id: str,
+    proposition: str,
+    pass_line: str,
+    falsify_line: str,
+    command: str = "",
+    repo_root: Path | None = None,
+    proofline_ratio: float | None = None,
+) -> dict:
+    """Write an immutable pre-run contract (`run_spec.sealed.json` + SHA-256), replacing manual markdown cards."""
+    if not pass_line.strip() or not falsify_line.strip():
+        raise ValueError("seal_run_spec requires non-empty pass_line and falsify_line")
+    root = (repo_root or Path.cwd()).resolve()
+    commit, dirty = _git_head_info(root)
+    payload = {
+        "schema": "rds-run-spec/v1",
+        "run_id": run_id,
+        "proposition": proposition,
+        "sealed_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "pass_line": pass_line.strip(),
+        "falsify_line": falsify_line.strip(),
+        "command": command.strip(),
+        "proofline_ratio": proofline_ratio,
+    }
+    blob = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
     out_dir.mkdir(parents=True, exist_ok=True)
+    spec_path = out_dir / "run_spec.sealed.json"
+    sha_path = out_dir / "run_spec.sealed.json.sha256"
+    spec_path.write_text(blob, encoding="utf-8")
+    sha_path.write_text(digest + "\n", encoding="utf-8")
+    return {"ok": True, "spec": str(spec_path), "sha256": digest, "payload": payload}
+
+
+def verify_run_spec(out_dir_or_spec: Path) -> dict:
+    """Verify a sealed pre-run contract has not been modified after launch."""
+    spec_path = out_dir_or_spec / "run_spec.sealed.json" if out_dir_or_spec.is_dir() else out_dir_or_spec
+    sha_path = spec_path.with_name(spec_path.name + ".sha256")
+    errors: list[str] = []
+    if not spec_path.is_file():
+        return {"ok": False, "errors": [f"missing run_spec: {spec_path}"]}
+    if not sha_path.is_file():
+        return {"ok": False, "errors": [f"missing seal sha256: {sha_path}"]}
+    blob = spec_path.read_text(encoding="utf-8")
+    actual = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    expected = sha_path.read_text(encoding="utf-8").strip()
+    if actual != expected:
+        errors.append(f"run_spec sha256 mismatch: {actual[:12]} != {expected[:12]}")
+    try:
+        payload = json.loads(blob)
+    except ValueError as exc:
+        return {"ok": False, "errors": [f"invalid JSON in {spec_path}: {exc}"]}
+    if not str(payload.get("pass_line") or "").strip() or not str(payload.get("falsify_line") or "").strip():
+        errors.append("sealed run_spec missing pass_line or falsify_line")
+    return {"ok": not errors, "sha256": actual, "payload": payload, "errors": errors}
+
+
+def _load_pi_flow():
+    pi_path = Path(__file__).resolve().parents[3] / "extras" / "ops" / "pi_flow.py"
+    spec = importlib.util.spec_from_file_location("_rds_pi_flow", pi_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def split_goal_or_proposition(
+    target: Path,
+    *,
+    prop_id: str = "",
+    out_dir: Path,
+    execute_pi: bool = False,
+    model: str = "",
+    runner=None,
+) -> dict:
+    """Split a GOAL.md (cold start) or stalled proposition in program.json into minimal falsifiable leaves.
+
+    When `execute_pi=True` (or a custom `runner` is supplied), invokes `pi_flow.flow_split` across
+    3 read-only specialist angles (mechanism, boundary/confounder, rival hypothesis) and writes a
+    machine-mergeable `split_proposal.json`.
+    """
+    target = Path(target)
+    if not target.is_file():
+        raise FileNotFoundError(f"split target not found: {target}")
+    is_program = target.suffix.lower() == ".json"
+    if is_program:
+        data = json.loads(target.read_text(encoding="utf-8-sig"))
+        if prop_id:
+            prop = next((p for p in (data.get("propositions") or []) if isinstance(p, dict) and str(p.get("id")) == prop_id), None)
+            if prop is None:
+                raise ValueError(f"proposition {prop_id!r} not found in {target}")
+            target_label = prop_id
+            target_stmt = str(prop.get("statement") or prop.get("title") or prop.get("claim") or "")
+            target_status = normalize_status(prop.get("status"))
+        else:
+            target_label = "NORTH_STAR"
+            target_stmt = extract_north_star_text(data)
+            target_status = "open"
+    else:
+        raw_goal = target.read_text(encoding="utf-8-sig", errors="replace")
+        target_label = prop_id or "GOAL"
+        target_stmt = next((ln.strip().lstrip("#>-* ") for ln in raw_goal.splitlines() if len(ln.strip().lstrip("#>-* ")) >= 8), target.name)
+        target_status = "open"
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if execute_pi or runner is not None:
+        pf = _load_pi_flow()
+        res = pf.flow_split(target, prop_id=prop_id, out_dir=out_dir, model=model, runner=runner)
+        return {"ok": bool(res.get("ok")), "mode": "pi_flow", "id": target_label, "out_dir": str(out_dir), "proposal": res.get("proposal"), "files": res.get("files", [])}
+
     angles = [
-        ("01_mechanism.md", "Angle 1: Minimal Load-Bearing Mechanism", "Strip to 1 scalar / 1 equation; test zero-residual or ablation collapse in <=5 min."),
-        ("02_shortcut.md", "Angle 2: Confounder & Proxy Audit", "Check whether evaluation metric, data leakage, or optimization shortcut drives the effect."),
-        ("03_alternative.md", "Angle 3: Rival Hypothesis & Simplest Baseline", "Test the strongest competing explanation under matched FLOPs/parameters/seed."),
+        ("01_mechanism.md", "Angle 1: Minimal Load-Bearing Mechanism", "Strip to 1 scalar / 1 equation; isolate the smallest sub-proposition testable in <=5 min."),
+        ("02_boundary.md", "Angle 2: Error Regime & Confounder Audit", "Separate intrinsic randomness, underdetermined/non-smooth wall, and compute-depth regime; audit leakage/metrics."),
+        ("03_alternative.md", "Angle 3: Rival Hypothesis & Simplest Baseline", "Formulate the strongest competing explanation and matched baseline."),
     ]
     files = []
     for fn, title, prompt in angles:
         p = out_dir / fn
         p.write_text(
-            f"# {title} ({prop_id})\n\n"
-            f"- Target: {prop.get('title') or prop.get('statement') or prop.get('claim') or ''}\n"
-            f"- Status: {prop.get('status', 'open')}\n"
+            f"# {title} ({target_label})\n\n"
+            f"- Target: {target_stmt}\n"
+            f"- Status: {target_status}\n"
             f"- Prompt: {prompt}\n",
             encoding="utf-8",
         )
         files.append(str(p))
-    return {"ok": True, "id": prop_id, "out_dir": str(out_dir), "files": files}
+
+    prefix = f"{prop_id}." if prop_id else "P"
+    proposal = {
+        "schema": "rds-split-proposal/v1",
+        "source": str(target),
+        "parent": prop_id or None,
+        "target_statement": target_stmt,
+        "leaves": [
+            {"id": f"{prefix}1", "parent": prop_id or None, "status": "open", "angle": "mechanism", "statement": f"Isolate load-bearing mechanism for {target_label}", "minimal_falsifier": "<=5-min CPU counterexample or single-variable ablation", "error_regime": "depth_limited"},
+            {"id": f"{prefix}2", "parent": prop_id or None, "status": "open", "angle": "boundary", "statement": f"Verify identifiability & metric cleanliness for {target_label}", "minimal_falsifier": "leakage/randomness/identifiability boundary probe", "error_regime": "identifiability_check"},
+            {"id": f"{prefix}3", "parent": prop_id or None, "status": "open", "angle": "rival", "statement": f"Crucial contrast against strongest simple baseline for {target_label}", "minimal_falsifier": "matched-budget single-pass or zero-knob control", "error_regime": "depth_limited"},
+        ],
+    }
+    prop_file = out_dir / "split_proposal.json"
+    prop_file.write_text(json.dumps(proposal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    files.append(str(prop_file))
+    return {"ok": True, "mode": "packet", "id": target_label, "out_dir": str(out_dir), "files": files, "proposal": proposal}
+
+
+def decompose_proposition(path: Path, prop_id: str, out_dir: Path, *, execute_pi: bool = False, model: str = "", runner=None) -> dict:
+    """Backward-compatible wrapper delegating proposition decomposition to `split_goal_or_proposition`."""
+    return split_goal_or_proposition(path, prop_id=prop_id, out_dir=out_dir, execute_pi=execute_pi, model=model, runner=runner)
 
 
 def freeze_handoff(plan_path: Path, out_path: Path) -> dict:
@@ -188,9 +520,9 @@ def verify_handoff(frozen_path: Path) -> dict:
 
 
 def check_prior_art(card_path: Path) -> dict:
-    """Verify an experiment card records prior-art / literature evidence before burning GPU."""
+    """Verify an experiment note or spec records prior-art / literature evidence before burning GPU."""
     if not card_path.is_file():
-        return {"ok": False, "errors": [f"card not found: {card_path}"]}
+        return {"ok": False, "errors": [f"file not found: {card_path}"]}
     txt = card_path.read_text(encoding="utf-8-sig", errors="replace")
     hits = _PRIOR_ART_RE.findall(txt)
     ok = len(hits) >= 1 and len(txt.strip()) >= 80
@@ -198,28 +530,85 @@ def check_prior_art(card_path: Path) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Unified program validator, decomposer, handoff bundler, and prior-art check.")
+    ap = argparse.ArgumentParser(description="Unified program validator, four-state calibrator, run_spec sealer, and GOAL/proposition splitter.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_chk = sub.add_parser("check")
     p_chk.add_argument("program", type=Path)
     p_chk.add_argument("--root", type=Path, default=None)
+
+    p_rol = sub.add_parser("rollup")
+    p_rol.add_argument("program", type=Path)
+
+    p_spl = sub.add_parser("split")
+    p_spl.add_argument("target", type=Path, help="GOAL.md (cold start) or program.json")
+    p_spl.add_argument("--id", default="", help="Optional proposition id inside program.json")
+    p_spl.add_argument("--out-dir", type=Path, required=True)
+    p_spl.add_argument("--execute-pi", action="store_true", help="Run 3-angle parallel pi_flow split")
+    p_spl.add_argument("--model", default="")
+
     p_dec = sub.add_parser("decompose")
     p_dec.add_argument("program", type=Path)
     p_dec.add_argument("--id", required=True)
     p_dec.add_argument("--out-dir", type=Path, required=True)
+    p_dec.add_argument("--execute-pi", action="store_true")
+    p_dec.add_argument("--model", default="")
+
+    p_seal = sub.add_parser("seal-run")
+    p_seal.add_argument("--out-dir", type=Path, required=True)
+    p_seal.add_argument("--run-id", required=True)
+    p_seal.add_argument("--proposition", required=True)
+    p_seal.add_argument("--pass-line", required=True)
+    p_seal.add_argument("--falsify-line", required=True)
+    p_seal.add_argument("--command", default="")
+    p_seal.add_argument("--repo-root", type=Path, default=None)
+    p_seal.add_argument("--proofline-ratio", type=float, default=None)
+
+    p_vrun = sub.add_parser("verify-run")
+    p_vrun.add_argument("target", type=Path)
+
+    p_cal = sub.add_parser("calibrate")
+    p_cal.add_argument("--met-pass-line", choices=("true", "false", "unknown"), default="unknown")
+    p_cal.add_argument("--hit-falsify-line", action="store_true")
+    p_cal.add_argument("--out-of-domain", action="store_true")
+    p_cal.add_argument("--ci-crosses-zero", action="store_true")
+    p_cal.add_argument("--underpowered", action="store_true")
+    p_cal.add_argument("--no-causal-probe", action="store_true")
+    p_cal.add_argument("--no-baseline", action="store_true")
+
     p_frz = sub.add_parser("freeze")
     p_frz.add_argument("plan", type=Path)
     p_frz.add_argument("--out", type=Path, required=True)
+
     p_ver = sub.add_parser("verify")
     p_ver.add_argument("frozen", type=Path)
+
     p_pa = sub.add_parser("prior-art")
     p_pa.add_argument("card", type=Path)
-    args = ap.parse_args(argv)
 
+    args = ap.parse_args(argv)
     if args.cmd == "check":
         res = check_program(args.program, root=args.root)
+    elif args.cmd == "rollup":
+        res = {"ok": True, **rollup_propositions(load(args.program))}
+    elif args.cmd == "split":
+        res = split_goal_or_proposition(args.target, prop_id=args.id, out_dir=args.out_dir, execute_pi=args.execute_pi, model=args.model)
     elif args.cmd == "decompose":
-        res = decompose_proposition(args.program, args.id, args.out_dir)
+        res = decompose_proposition(args.program, args.id, args.out_dir, execute_pi=args.execute_pi, model=args.model)
+    elif args.cmd == "seal-run":
+        res = seal_run_spec(
+            args.out_dir, run_id=args.run_id, proposition=args.proposition, pass_line=args.pass_line,
+            falsify_line=args.falsify_line, command=args.command, repo_root=args.repo_root,
+            proofline_ratio=args.proofline_ratio,
+        )
+    elif args.cmd == "verify-run":
+        res = verify_run_spec(args.target)
+    elif args.cmd == "calibrate":
+        mp = None if args.met_pass_line == "unknown" else (args.met_pass_line == "true")
+        res = calibrate_result(
+            met_pass_line=mp, hit_falsify_line=args.hit_falsify_line, in_target_domain=not args.out_of_domain,
+            ci_crosses_zero=args.ci_crosses_zero, underpowered=args.underpowered,
+            causal_probe_ran=not args.no_causal_probe, baseline_compared=not args.no_baseline,
+        )
     elif args.cmd == "freeze":
         res = freeze_handoff(args.plan, args.out)
     elif args.cmd == "verify":
