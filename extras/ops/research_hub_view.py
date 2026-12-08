@@ -90,6 +90,11 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 .tag.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 38%, var(--line)); background: color-mix(in srgb, var(--err) 9%, var(--surface)); }
 .tag.info { color: var(--info); border-color: color-mix(in srgb, var(--info) 35%, var(--line)); background: color-mix(in srgb, var(--info) 9%, var(--surface)); }
 .gpu-strip { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+.eta-box { min-width: 155px; }
+.eta-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 12px; }
+.mini-track { height: 5px; border-radius: 999px; background: var(--surface-3); overflow: hidden; margin-top: 4px; }
+.mini-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.mini-fill.ok { background: var(--ok); }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 th { text-align: left; font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 7px 10px; border-bottom: 1px solid var(--line); }
 td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
@@ -236,13 +241,33 @@ function renderOverview() {
 
   const activeJobs = (C.jobs || []).filter(j => j.status === 'running' || j.status === 'queued');
   const histJobs = (C.jobs || []).filter(j => j.status !== 'running' && j.status !== 'queued');
-  const jobRows = list => list.map(j => {
-    const tone = j.status === 'running' ? 'ok' : (j.status === 'queued' ? 'warn' : (j.status === 'failed' ? 'err' : ''));
+  const soonest = activeJobs.filter(j => j.status === 'running' && j.eta_finish_ts).sort((a,b) => a.eta_finish_ts - b.eta_finish_ts)[0];
+  const fmtEtaLive = ts => {
+    const rem = ts - Date.now() / 1000;
+    if (rem <= 30) return '接近完工（刷新确认）';
+    if (rem < 3600) return `剩 ${Math.round(rem / 60)}m`;
+    if (rem < 86400) return `剩 ${(rem / 3600).toFixed(1)}h`;
+    return `剩 ${(rem / 86400).toFixed(1)}d`;
+  };
+  const renderEtaCell = j => {
+    if (j.eta_finish_ts) {
+      const pct = j.pct != null ? Math.min(100, Math.max(0, j.pct)) : null;
+      return `<div class="eta-box">
+        <div class="eta-top"><b class="mono" data-eta-ts="${j.eta_finish_ts}">${esc(fmtEtaLive(j.eta_finish_ts))}</b><span class="muted mono">${esc(j.eta_clock || '')}</span></div>
+        ${pct != null ? `<div class="mini-track"><div class="mini-fill ${pct >= 80 ? 'ok' : ''}" style="width:${pct.toFixed(1)}%"></div></div><div class="muted mono" style="font-size:11px;margin-top:2px">${esc(j.progress_label || (pct.toFixed(1) + '%'))}</div>` : ''}
+      </div>`;
+    }
+    if (j.eta_warn) return `<span class="tag err">${esc(j.eta_zh || '异常')}</span>`;
+    return `<span class="muted" style="font-size:12px">${esc(j.eta_zh || '—')}</span>`;
+  };
+  const jobRows = (list, withEta) => list.map(j => {
+    const tone = j.status === 'running' ? (j.eta_warn ? 'err' : 'ok') : (j.status === 'queued' ? 'warn' : (j.status === 'failed' ? 'err' : ''));
     return `<tr>
       <td><span class="tag ${tone}">${esc(j.status_zh)}</span></td>
       <td><b>${esc(j.name)}</b></td>
       <td class="muted">${esc(j.project || '—')}</td>
       <td class="mono">${esc(j.gpu || '—')}</td>
+      ${withEta ? `<td>${renderEtaCell(j)}</td>` : ''}
       <td class="mono muted">${esc(j.account || '—')}</td>
       <td class="mono muted">${esc(j.updated || '—')}</td>
     </tr>`;
@@ -292,13 +317,13 @@ function renderOverview() {
     <div class="card">
       <div class="card-h">
         <h2>在跑与排队实验</h2>
-        <span class="muted" style="font-size:12px">运行 ${C.counts?.running||0} · 排队 ${C.counts?.queued||0} · 已完成 ${C.counts?.done||0}</span>
+        <span class="muted" style="font-size:12px">${soonest ? `最早完工 <b>${esc(soonest.eta_clock)}</b>（${esc(soonest.name)}） · ` : ''}运行 ${C.counts?.running||0} · 排队 ${C.counts?.queued||0} · 已完成 ${C.counts?.done||0}</span>
       </div>
       <div class="card-b" style="padding:0">
-        ${activeJobs.length ? `<table><thead><tr><th>状态</th><th>任务名</th><th>课题</th><th>卡型</th><th>账号</th><th>更新时间</th></tr></thead><tbody>${jobRows(activeJobs)}</tbody></table>` : '<div class="muted" style="padding:14px 16px">当前没有运行中或排队中的远程实验。</div>'}
+        ${activeJobs.length ? `<table><thead><tr><th>状态</th><th>任务名</th><th>课题</th><th>卡型</th><th>进度与 ETA</th><th>账号</th><th>开始/更新</th></tr></thead><tbody>${jobRows(activeJobs, true)}</tbody></table>` : '<div class="muted" style="padding:14px 16px">当前没有运行中或排队中的远程实验。</div>'}
       </div>
     </div>
-    ${histJobs.length ? `<details class="drawer" style="margin-top:-4px;margin-bottom:16px"><summary>展开近期已结束任务（${histJobs.length} 条）</summary><table style="margin-top:8px"><thead><tr><th>状态</th><th>任务名</th><th>课题</th><th>卡型</th><th>账号</th><th>更新时间</th></tr></thead><tbody>${jobRows(histJobs)}</tbody></table></details>` : ''}
+    ${histJobs.length ? `<details class="drawer" style="margin-top:-4px;margin-bottom:16px"><summary>展开近期已结束任务（${histJobs.length} 条）</summary><table style="margin-top:8px"><thead><tr><th>状态</th><th>任务名</th><th>课题</th><th>卡型</th><th>账号</th><th>时间</th></tr></thead><tbody>${jobRows(histJobs, false)}</tbody></table></details>` : ''}
 
     <h2 style="font-size:14.5px;margin:18px 0 10px">活跃课题（${activeProjects.length}）</h2>
     <div class="grid-cards">${activeProjects.map(renderProj).join('')}</div>
@@ -409,6 +434,13 @@ $('#kb-proj').onchange = renderKb;
 renderKb();
 renderTree();
 renderTaste();
+setInterval(() => {
+  $$('[data-eta-ts]').forEach(el => {
+    const rem = Number(el.dataset.etaTs) - Date.now() / 1000;
+    if (!Number.isFinite(rem)) return;
+    el.textContent = rem <= 30 ? '接近完工（刷新确认）' : (rem < 3600 ? `剩 ${Math.round(rem / 60)}m` : (rem < 86400 ? `剩 ${(rem / 3600).toFixed(1)}h` : `剩 ${(rem / 86400).toFixed(1)}d`));
+  });
+}, 30000);
 """
 
 

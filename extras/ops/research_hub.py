@@ -32,6 +32,13 @@ PAGE_HTML = "00-科研指挥台.html"
 _ANTI_RE = re.compile(r"反默认认知|默认直觉|counter[- ]?intuition|anti[- ]?default", re.I)
 _FOCUS_RE = re.compile(r"^\s*[-*]\s*(?:当前主攻|Current Focus)[:：]\s*(.+)$", re.M)
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")
+_ETA_UNIT_RE = re.compile(r"\beta\s*[=:]\s*(?:(\d+)\s*h\s*)?(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr)\b", re.I)
+_ETA_HMS_RE = re.compile(r"\beta\s*[=:]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?", re.I)
+_PCT_RE = re.compile(r"\(\s*(\d+(?:\.\d+)?)\s*%\s*\)|\b(\d+(?:\.\d+)?)\s*%")
+_ELAPSED_RE = re.compile(r"\belapsed\s*[=:]\s*(\d+(?:\.\d+)?)\s*(s|m|h)?\b", re.I)
+_FRAC_RE = re.compile(r"(?:\b(?:step|steps|epoch|epochs|iter|iters|update|updates)\s*[=:]?\s*)?(\d{1,7})\s*/\s*(\d{2,7})\b", re.I)
+_STEP_RE = re.compile(r"\[?\bstep\s+(\d+)\b\]?", re.I)
+_COOLDOWN_RE = re.compile(r"cooldown:\s*([^\]]+)", re.I)
 
 _ROLE_ZH = {"research": "研究", "tool": "工具", "reference": "参考"}
 _MODE_ZH = {"program": "长期探索", "paper": "论文冲刺", "tool": "工具", "reference": "参考"}
@@ -170,6 +177,178 @@ def _format_reset_zh(raw_iso: str, now_utc: _dt.datetime) -> str:
     return f"{delta_h / 24.0:.1f} 天后重置"
 
 
+def _format_duration_zh(sec: float) -> str:
+    s = max(0.0, float(sec))
+    if s < 60:
+        return "<1m"
+    if s < 3600:
+        return f"{round(s / 60):.0f}m"
+    if s < 86400:
+        return f"{s / 3600:.1f}h"
+    return f"{s / 86400:.1f}d"
+
+
+def _format_finish_clock(finish_ts: float, now_dt: _dt.datetime) -> str:
+    fin = _dt.datetime.fromtimestamp(finish_ts)
+    if fin.date() == now_dt.date():
+        return f"约 {fin.strftime('%H:%M')}"
+    day_diff = (fin.date() - now_dt.date()).days
+    prefix = "明天 " if day_diff == 1 else f"+{day_diff}天 "
+    return f"约 {prefix}{fin.strftime('%H:%M')}"
+
+
+def _parse_local_ts(raw: str) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return _dt.datetime.strptime(s[:19], fmt).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _tail_lines(path: Path, max_bytes: int = 20480) -> tuple[list[str], float | None]:
+    if not path.is_file():
+        return [], None
+    try:
+        st = path.stat()
+        with path.open("rb") as fh:
+            if st.st_size > max_bytes:
+                fh.seek(st.st_size - max_bytes)
+            chunk = fh.read()
+        lines = [ln.strip() for ln in chunk.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        return lines, st.st_mtime
+    except OSError:
+        return [], None
+
+
+def parse_job_progress(
+    log_path: Path | None,
+    *,
+    started_at: str = "",
+    status: str = "running",
+    note: str = "",
+    now_epoch: float | None = None,
+) -> dict:
+    """Parse real step/percentage progress and wall-clock ETA from a job's tail log (never fabricates)."""
+    now_ts = float(now_epoch) if now_epoch is not None else _dt.datetime.now().timestamp()
+    now_dt = _dt.datetime.fromtimestamp(now_ts)
+    out: dict = {
+        "pct": None,
+        "progress_label": "",
+        "eta_sec": None,
+        "eta_zh": "",
+        "eta_clock": "",
+        "eta_finish_ts": None,
+        "eta_warn": False,
+    }
+    if status == "queued":
+        cm = _COOLDOWN_RE.search(note or "")
+        out["eta_zh"] = f"冷却中 · {cm.group(1).strip()[:28]}" if cm else "等待分配"
+        return out
+    if status != "running":
+        return out
+
+    lines, mtime = _tail_lines(log_path) if log_path else ([], None)
+    age_sec = max(0.0, now_ts - mtime) if mtime is not None else 0.0
+    started_ts = _parse_local_ts(started_at)
+
+    raw_eta_sec: float | None = None
+    pct: float | None = None
+    prog_label = ""
+    pct_elapsed_samples: list[tuple[float, float]] = []
+    for line in reversed(lines):
+        # Ignore traceback/shell lines that aren't training progress
+        if line.startswith(("File ", "Traceback", "│", "╰", "╭", "RuntimeError:")):
+            continue
+        eta_m = _ETA_UNIT_RE.search(line)
+        hms_m = _ETA_HMS_RE.search(line)
+        pct_m = _PCT_RE.search(line)
+        el_m = _ELAPSED_RE.search(line)
+        fr_m = _FRAC_RE.search(line)
+
+        line_eta: float | None = None
+        if eta_m:
+            hrs = float(eta_m.group(1) or 0.0)
+            val = float(eta_m.group(2))
+            unit = eta_m.group(3).lower()
+            mult = 3600.0 if unit.startswith("h") else (60.0 if unit.startswith("m") else 1.0)
+            line_eta = hrs * 3600.0 + val * mult
+        elif hms_m:
+            a, b, c = int(hms_m.group(1)), int(hms_m.group(2)), hms_m.group(3)
+            line_eta = float(a * 3600 + b * 60 + int(c)) if c is not None else float(a * 60 + b)
+
+        line_pct: float | None = None
+        line_label = ""
+        if pct_m:
+            pv = float(pct_m.group(1) or pct_m.group(2))
+            if 0.0 < pv <= 100.0:
+                line_pct = round(pv, 1)
+                sm = _STEP_RE.search(line)
+                line_label = f"step {int(sm.group(1)):,} · {line_pct:.1f}%" if sm else f"{line_pct:.1f}%"
+        if fr_m:
+            cur, tot = int(fr_m.group(1)), int(fr_m.group(2))
+            if 0 < cur <= tot and tot >= 2 and not re.search(r"20\d{2}/\d{2}", line[max(0, fr_m.start() - 4): fr_m.end()]):
+                f_pct = round(100.0 * cur / tot, 1)
+                if line_pct is None:
+                    line_pct = f_pct
+                line_label = f"{cur:,}/{tot:,} ({f_pct:.1f}%)"
+
+        line_elapsed: float | None = None
+        if el_m:
+            ev = float(el_m.group(1))
+            eu = (el_m.group(2) or "s").lower()
+            line_elapsed = ev * (3600.0 if eu == "h" else (60.0 if eu == "m" else 1.0))
+
+        if pct is None and (line_eta is not None or line_pct is not None):
+            raw_eta_sec = line_eta
+            pct = line_pct
+            prog_label = line_label
+            if line_eta is not None:
+                break
+        if line_pct is not None and line_elapsed is not None and len(pct_elapsed_samples) < 12:
+            pct_elapsed_samples.append((line_pct, line_elapsed))
+            if len(pct_elapsed_samples) >= 2 and pct_elapsed_samples[0][0] - pct_elapsed_samples[-1][0] >= 1.0:
+                break
+
+    if raw_eta_sec is None and pct is not None and 0.5 <= pct < 100.0:
+        if len(pct_elapsed_samples) >= 2:
+            p_hi, e_hi = pct_elapsed_samples[0]
+            p_lo, e_lo = pct_elapsed_samples[-1]
+            if p_hi > p_lo + 0.3 and e_hi > e_lo + 1.0:
+                raw_eta_sec = (e_hi - e_lo) / (p_hi - p_lo) * (100.0 - p_hi)
+        if raw_eta_sec is None:
+            elapsed = pct_elapsed_samples[0][1] if pct_elapsed_samples else (
+                (mtime - started_ts) if (started_ts is not None and mtime is not None and mtime > started_ts + 15) else None
+            )
+            if elapsed is not None and elapsed >= 10.0:
+                raw_eta_sec = elapsed * (100.0 - pct) / pct
+
+    if pct is not None:
+        out["pct"] = pct
+        out["progress_label"] = prog_label
+    if raw_eta_sec is not None:
+        rem = max(0.0, raw_eta_sec - min(age_sec, raw_eta_sec))
+        fin_ts = now_ts + rem
+        out["eta_sec"] = round(rem)
+        out["eta_zh"] = f"剩 {_format_duration_zh(rem)}" if rem >= 60 else "即将完成"
+        out["eta_clock"] = _format_finish_clock(fin_ts, now_dt)
+        out["eta_finish_ts"] = round(fin_ts)
+    else:
+        tail_txt = "\n".join(lines[-8:])
+        has_err = any(k in tail_txt for k in ("FileNotFoundError", "Traceback", "CUDA out of memory"))
+        if has_err:
+            out["eta_zh"] = "日志异常 · 需检查"
+            out["eta_warn"] = True
+        elif started_ts is not None and now_ts >= started_ts:
+            out["eta_zh"] = f"启动中 · 已跑 {_format_duration_zh(now_ts - started_ts)}"
+        else:
+            out["eta_zh"] = "启动中"
+    return out
+
+
 def _load_colab(vault: Path) -> dict:
     """Load live Colab CU balance, burn rate, account breakdown, leases, jobs, and real local GPU."""
     data_dir = vault / "知识库" / "_数据"
@@ -223,6 +402,8 @@ def _load_colab(vault: Path) -> dict:
             "gpu": str(j.get("gpu") or ""),
             "account": str(j.get("account") or ""),
             "updated": str(j.get("updated") or j.get("started_at") or ""),
+            "started_at": str(j.get("started_at") or ""),
+            "note": str(j.get("note") or ""),
         }
 
     counts = {
@@ -233,7 +414,8 @@ def _load_colab(vault: Path) -> dict:
     }
 
     # Augment counts and historical jobs from ~/.colab-hub/hub.db when available (read-only)
-    db_path = Path(os.environ.get("COLAB_HUB_HOME") or (Path.home() / ".colab-hub")) / "hub.db"
+    hub_home = Path(os.environ.get("COLAB_HUB_HOME") or (Path.home() / ".colab-hub"))
+    db_path = hub_home / "hub.db"
     db_used = False
     if db_path.is_file() and "PYTEST_CURRENT_TEST" not in os.environ:
         try:
@@ -246,17 +428,22 @@ def _load_colab(vault: Path) -> dict:
                         counts[k] = max(counts[k], int(r["c"]))
                 rows = conn.execute(
                     "SELECT id, name, project, status, COALESCE(NULLIF(allocated_gpu, ''), gpus) AS gpu, account, "
-                    "COALESCE(NULLIF(finished_at, ''), NULLIF(started_at, ''), created_at) AS ts "
+                    "started_at, last_note, COALESCE(NULLIF(finished_at, ''), NULLIF(started_at, ''), created_at) AS ts "
                     "FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, ts DESC LIMIT 24"
                 ).fetchall()
                 for r in rows:
                     jid = str(r["id"])
                     ts_s = str(r["ts"] or "")[:16].replace("T", " ")
+                    st_at = str(r["started_at"] or "")[:19].replace("T", " ")
                     if jid in jobs_by_id:
                         if not jobs_by_id[jid]["updated"] and ts_s:
                             jobs_by_id[jid]["updated"] = ts_s
+                        if not jobs_by_id[jid]["started_at"] and st_at:
+                            jobs_by_id[jid]["started_at"] = st_at
                         if not jobs_by_id[jid]["project"] and r["project"]:
                             jobs_by_id[jid]["project"] = str(r["project"])
+                        if not jobs_by_id[jid]["note"] and r["last_note"]:
+                            jobs_by_id[jid]["note"] = str(r["last_note"])
                         continue
                     st = str(r["status"] or "").lower()
                     jobs_by_id[jid] = {
@@ -268,9 +455,18 @@ def _load_colab(vault: Path) -> dict:
                         "gpu": str(r["gpu"] or ""),
                         "account": str(r["account"] or ""),
                         "updated": ts_s,
+                        "started_at": st_at,
+                        "note": str(r["last_note"] or ""),
                     }
         except sqlite3.Error:
             pass
+
+    # Enrich running/queued jobs with live progress & ETA parsed from tail logs (O(1) read)
+    logs_dir = hub_home / "logs"
+    for j in jobs_by_id.values():
+        log_f = (logs_dir / f"{j['id']}.log") if (j["status"] == "running" and "PYTEST_CURRENT_TEST" not in os.environ) else None
+        prog = parse_job_progress(log_f, started_at=j.get("started_at", ""), status=j["status"], note=j.get("note", ""))
+        j.update(prog)
 
     if not counts["running"] and jobs_by_id:
         counts["running"] = sum(1 for j in jobs_by_id.values() if j["status"] == "running")
@@ -302,7 +498,11 @@ def _load_colab(vault: Path) -> dict:
 
     jobs_sorted = sorted(
         jobs_by_id.values(),
-        key=lambda j: (0 if j["status"] == "running" else (1 if j["status"] == "queued" else 2), j["updated"]),
+        key=lambda j: (
+            0 if j["status"] == "running" else (1 if j["status"] == "queued" else 2),
+            j["eta_sec"] if (j["status"] == "running" and j.get("eta_sec") is not None) else 9_999_999,
+            j["updated"],
+        ),
     )
     return {
         "source": "colab_hub_state.json" if state else ("hub.db" if db_used else "none"),
