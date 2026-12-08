@@ -98,7 +98,7 @@ def test_unified_research_hub_builds_single_4tab_offline_webpage(tmp_path):
 
     payload = research_hub.collect_hub_payload(vault, today=dt.date(2026, 12, 8))
     assert len(payload["programs"]) == 1
-    assert "demo_proj" in payload["programs"][0]["project"] and "projB" in payload["programs"][0]["project"]
+    assert payload["programs"][0]["project"] == "demo_proj"  # root owner owns program.json; subline stays clean
     proj_map = {p["name"]: p for p in payload["projects"]}
     assert "零残差对消极简机制" in proj_map["demo_proj"]["focus"]
     assert proj_map["projB"]["focus"] == ""  # secondary project sharing root never leaks primary focus!

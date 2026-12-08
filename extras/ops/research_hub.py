@@ -248,7 +248,11 @@ def parse_job_progress(
     }
     if status == "queued":
         cm = _COOLDOWN_RE.search(note or "")
-        out["eta_zh"] = f"冷却中 · {cm.group(1).strip()[:28]}" if cm else "等待分配"
+        if cm:
+            cd_txt = cm.group(1).split("(", 1)[0].strip().rstrip(",;:")[:28]
+            out["eta_zh"] = f"冷却中 · {cd_txt}" if cd_txt else "冷却中"
+        else:
+            out["eta_zh"] = "等待分配"
         return out
     if status != "running":
         return out
@@ -715,6 +719,13 @@ def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
         mode = str(cfg.get("mode") or role)
         status = str(cfg.get("status") or "active")
         paper_dirs = [str(d) for d in _as_list(cfg.get("paper_dirs"))]
+        has_goal_md = bool(is_root_owner and root and (root / "GOAL.md").is_file())
+        goal_md_text = ""
+        if has_goal_md and root:
+            try:
+                goal_md_text = (root / "GOAL.md").read_text(encoding="utf-8-sig", errors="replace").strip()
+            except OSError:
+                goal_md_text = ""
         items.append({
             "name": str(name),
             "role": role,
@@ -727,10 +738,15 @@ def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
             "ddl_zh": ddl_zh,
             "days_left": days_left,
             "description": str(cfg.get("description") or "").strip(),
-            "goal": research_hub_md.extract_goal_line(root) if (is_root_owner and root and root.is_dir()) else "",
+            "goal": research_hub_md.extract_goal_line(root) if has_goal_md and root else "",
+            "has_goal_md": has_goal_md,
+            "goal_md_text": goal_md_text,
+            "north_star": "",
             "focus": focus,
             "notebook_highlights": research_hub_md.extract_notebook_highlights(root if is_root_owner else None),
-            "constraints": [str(c) for c in _as_list(cfg.get("constraints"))][:3],
+            "notebook_sections": research_hub_md.extract_notebook_sections(root if is_root_owner else None),
+            "is_root_owner": is_root_owner,
+            "constraints": [str(c) for c in _as_list(cfg.get("constraints"))][:4],
             "root": str(root) if root else "",
             "library": str(cfg.get("library") or "").strip(),
             "paper_dirs": paper_dirs,
@@ -788,20 +804,19 @@ def _load_knowledge(vault: Path) -> list[dict]:
 def _load_programs(projects: list[dict]) -> list[dict]:
     by_path: dict[Path, dict] = {}
     for pr in projects:
-        if not pr["root"]:
+        if not pr["root"] or not pr.get("is_root_owner", True):
             continue
         pf = Path(pr["root"]) / "program.json"
         if not pf.is_file():
             continue
         rp = pf.resolve()
         if rp in by_path:
-            by_path[rp]["project"] = f"{by_path[rp]['project']} / {pr['name']}"
             continue
         data = _read_json(pf)
         if not isinstance(data, dict):
             continue
-        focus_raw = data.get("focus")
-        focus_ids = [focus_raw] if isinstance(focus_raw, str) else [str(x) for x in _as_list(focus_raw)]
+        raw_props = [p for p in (data.get("propositions") or []) if isinstance(p, dict)]
+        focus_ids, focus_note = research_hub_md.expand_focus_ids(data.get("focus"), raw_props)
         props = [
             {
                 "id": str(p.get("id") or ""),
@@ -809,14 +824,22 @@ def _load_programs(projects: list[dict]) -> list[dict]:
                 "title": str(p.get("title") or p.get("statement") or p.get("claim") or ""),
                 "status": research_hub_md.normalize_prop_status(p.get("status")),
                 "in_focus": bool(p.get("in_focus") or str(p.get("id") or "") in focus_ids),
+                "result": str(p.get("result") or "").strip(),
             }
-            for p in (data.get("propositions") or [])
-            if isinstance(p, dict)
+            for p in raw_props
         ]
+        if focus_note and not pr.get("focus"):
+            pr["focus"] = focus_note
+        ns_text = research_hub_md.north_star_text(data.get("north_star") or data.get("goal"))
+        if ns_text:
+            pr["north_star"] = ns_text
+            if not pr.get("goal"):
+                pr["goal"] = ns_text
         by_path[rp] = {
             "project": pr["name"],
-            "north_star": research_hub_md.north_star_text(data.get("north_star") or data.get("goal")),
+            "north_star": ns_text,
             "focus_ids": focus_ids,
+            "focus_note": focus_note,
             "counts": research_hub_md.count_four_state(props),
             "propositions": props,
         }

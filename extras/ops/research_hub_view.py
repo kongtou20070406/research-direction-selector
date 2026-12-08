@@ -287,7 +287,9 @@ function renderOverview() {
       </div>
     </div>
     ${p.description ? `<div class="muted" style="font-size:12.5px">${esc(p.description)}</div>` : ''}
+    ${(p.north_star || p.goal) ? `<div class="proj-focus" style="border-left:3px solid var(--ok,#22c55e);padding-left:10px;background:rgba(34,197,94,.07)"><b>🎯 北极星 / GOAL：</b>${esc(p.north_star || p.goal)}</div>` : ''}
     ${p.focus ? `<div class="proj-focus"><b>当前主攻：</b>${esc(p.focus)}</div>` : ''}
+    ${p.has_goal_md && p.goal_md_text ? `<details class="drawer" style="margin-top:8px"><summary>展开完整 GOAL.md 原文</summary><pre style="white-space:pre-wrap;font-family:inherit;font-size:12.5px;line-height:1.65;margin:8px 0 0;max-height:420px;overflow:auto">${esc(p.goal_md_text)}</pre></details>` : ''}
     ${p.constraints.length ? `<ul class="proj-list">${p.constraints.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
   </div>`;
 
@@ -378,7 +380,7 @@ function renderTree() {
         <span class="muted" style="font-size:12px">已证实 ${confirmed} · 待证 ${unproven} · 证伪 ${falsified}${ood ? ' · 超域 ' + ood : ''} / ${pg.propositions.length}</span>
       </div>
       <div class="card-b">
-        ${pg.north_star ? `<div style="margin-bottom:10px;font-size:13px"><b>北极星：</b>${esc(pg.north_star)}</div>` : ''}
+        ${pg.north_star ? `<div class="proj-focus" style="margin-bottom:12px;border-left:3px solid var(--ok,#22c55e);padding:8px 12px;background:rgba(34,197,94,.07);border-radius:6px;font-size:13px"><b>🎯 北极星 / GOAL：</b>${esc(pg.north_star)}</div>` : ''}
         ${list.map(p => {
           const [lbl, tone] = stMap[p.status] || [p.status, ''];
           return `<div class="node-row ${p.in_focus ? 'focus' : ''}">
