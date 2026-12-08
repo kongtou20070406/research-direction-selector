@@ -12,7 +12,8 @@
     "\\btf32\\b", "\\bfp32\\b", "\\bbf16\\b", "\\bfp16\\b", "\\bamp\\b", "混合精度",
     "续训", "resume\\.pth", "\\bddp\\b", "\\btorchrun\\b", "多卡",
     "单测", "回归测试", "(?:重)?跑测试", "重新打包", "打包.{0,4}压缩包", "压缩包",
-    "跳出复盘", "研究树", "research\\s+program", "program\\.json",
+    "跳出复盘", "研究树", "research\\s+program", "program\\.json", "拆\\s*goal", "自动拆解",
+    "(?:旧项目|迁移|升级).{0,8}(?:接入|新版本|rds)", "run_spec", "理论下界", "效率门",
     "(?:实验|阶段|窗口).{0,4}交接", "交接给新窗口", "新窗口交接", "换窗口", "\\bhandoff\\b",
     "阶段归档", "打包归档", "打磨(?:方案|架构|实验)", "反自嗨", "可证伪",
     "开卡门禁", "关口\\s*A", "card_gate", "卡片关口",
@@ -39,7 +40,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "reference/ 与 engine/ 算子性能优化由主模型写（过数值等价与独立审查）；>20行脚本/单测与 scratch/ 对拍走 dispatch_gpt.py（多轮配 codexhost delegate；或 rds ask）；改默认精度/采样前核论文口径；GPU 走 rds colab（colab_hub.py）；开训前跑 data_shortcut_probe.py；改工作流读 CHARTER.md 与 references/workflow-evolution-rules.md。",
+  "then": "Keep GOAL.md gate-free; use 4-state calibration (`confirmed/falsified/unproven/out_of_domain`) and automatic `run_spec.sealed.json` on new runs; check Proofline 3x floor (`rds efficiency`) before >=15m runs; auto-probe hardware (`rds resources`) and enforce local CPU (<=50% threads, below-normal priority) + GPU VRAM (`set_per_process_memory_fraction(0.50)`, >=4-6 GB free against WDDM stalls); use `rds program split` for GOAL/stall splits and `rds migrate` for legacy projects; Lead owns reference/, eval/, and engine/ kernels; delegate >20-line scripts via dispatch_gpt.py.",
   "subroutes": [
     {
       "id": "handoff",

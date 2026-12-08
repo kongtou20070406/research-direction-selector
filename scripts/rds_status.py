@@ -1,19 +1,32 @@
-"""Zero-token 10-second Decision Card cockpit (`rds status`): GOAL/BELIEFS/RESULTS pulse and next runnable command."""
+"""Zero-token 10-second Decision Card cockpit (`rds status`): GOAL/program/stall/paper pulse and next runnable command."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_migrate  # noqa: E402
 import rds_workspace  # noqa: E402
+
+
+def _load_gate_mod(name: str):
+    p = REPO_ROOT / "skills" / "research-gate" / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_rds_st_{name}", p)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _first_line(path: Path, limit: int = 160) -> str:
@@ -36,22 +49,76 @@ def _read_json(path: Path | None) -> dict | None:
         return None
 
 
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    rows: list[dict] = []
+    for ln in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except ValueError:
+            continue
+    return rows
+
+
 def collect_status(target: Path | None = None) -> dict:
     ws = rds_workspace.discover_workspace(target)
     root = Path(ws["project_root"])
     pdir = Path(ws["paper_dir"]) if ws.get("paper_dir") else None
 
-    goal = _first_line(root / "GOAL.md")
+    goal_path = root / "GOAL.md"
+    goal = _first_line(goal_path)
     beliefs = _first_line(root / "BELIEFS.md") or _first_line(root / "NOTEBOOK.md") or _first_line(root / "STATUS.md")
     results = _read_json(root / "RESULTS.json")
     pitch = _read_json(Path(ws["latest_pitch"])) if ws.get("latest_pitch") else None
     panel = _read_json(Path(ws["latest_panel"])) if ws.get("latest_panel") else None
 
+    prog_path = root / "program.json"
+    prog_summary: dict | None = None
+    stall_info: dict = {"flagged": False, "run": [], "family": ""}
     defects: list[str] = []
+    advisories: list[str] = []
     requires_human = False
     next_cmd = ""
 
-    if pdir and not pitch:
+    if prog_path.is_file():
+        prog_mod = _load_gate_mod("program")
+        chk = prog_mod.check_program(prog_path, root=root)
+        roll = prog_mod.rollup_propositions(prog_mod.load(prog_path))
+        prog_summary = {
+            "ok": chk["ok"],
+            "counts": roll["counts"],
+            "ready_leaves": roll["ready_leaves"][:6],
+            "unproven": [u["id"] for u in roll["unproven_nodes"][:6]],
+            "legacy_count": len(roll["legacy_statuses"]),
+        }
+        if not chk["ok"]:
+            defects.append(f"program.json invalid: {chk['errors'][0]}")
+        if roll["legacy_statuses"]:
+            advisories.append(f"{len(roll['legacy_statuses'])} legacy status(es) in program.json; run `rds migrate {root} --report-json`")
+
+    ledger_path = root / "ledger" / "experiments.jsonl"
+    if ledger_path.is_file():
+        dsp = _load_gate_mod("data_shortcut_probe")
+        stall_info = dsp.check_stall_history(_read_jsonl(ledger_path))
+        if stall_info.get("flagged"):
+            defects.append(f"Tuning stall detected on `{stall_info['family']}` (span={stall_info['span']}, runs={stall_info['run']})")
+
+    if goal_path.is_file():
+        gtxt = goal_path.read_text(encoding="utf-8-sig", errors="replace")
+        if rds_migrate.GOAL_GATE_LINE_RE.search(gtxt):
+            advisories.append("GOAL.md mixes process gates with scientific north star; keep gates in RDS interlocks/calibrators")
+
+    if stall_info.get("flagged") and prog_path.is_file():
+        leaves = (prog_summary or {}).get("ready_leaves") or []
+        target_prop = leaves[0] if leaves else ""
+        next_cmd = f"rds program split {prog_path}" + (f" --id {target_prop}" if target_prop else "") + " --out-dir scratch/split"
+    elif pdir and not pitch:
         next_cmd = f"rds pitch {pdir}"
     elif panel:
         triage = panel.get("triage") if isinstance(panel.get("triage"), dict) else {}
@@ -67,8 +134,14 @@ def collect_status(target: Path | None = None) -> dict:
             next_cmd = f"rds gate {pdir or root} --milestone --no-sorry"
     elif pdir:
         next_cmd = f"rds gate {pdir} --milestone --no-sorry"
+    elif prog_summary and prog_summary["unproven"]:
+        next_cmd = f"rds program rollup {prog_path}"
+    elif prog_summary and prog_summary["ready_leaves"]:
+        next_cmd = f"rds program split {prog_path} --id {prog_summary['ready_leaves'][0]} --out-dir scratch/split"
+    elif goal_path.is_file() and not prog_path.is_file():
+        next_cmd = f"rds program split {goal_path} --out-dir scratch/split"
     else:
-        next_cmd = f"rds formal --mode solve"
+        next_cmd = "rds formal --mode solve"
 
     return {
         "project_root": str(root),
@@ -79,12 +152,15 @@ def collect_status(target: Path | None = None) -> dict:
             "has_results_json": results is not None,
             "polish_active": bool(ws.get("polish_snapshot")),
         },
+        "program": prog_summary,
+        "stall": stall_info if stall_info.get("flagged") else None,
         "gates": {
             "pitch_ready": bool((pitch or {}).get("pitch", {}).get("ready_to_draft")) if pitch else None,
             "review_score_6": (panel or {}).get("consensus_score_6"),
             "review_gate": ((panel or {}).get("triage") or {}).get("recommended_gate") if panel else None,
         },
         "top_defects": defects[:5],
+        "advisories": advisories[:4],
         "requires_human": requires_human,
         "next_cmd": next_cmd,
     }
@@ -106,9 +182,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Goal    : {st['surface']['goal']}")
     if st["surface"]["beliefs"]:
         print(f"Beliefs : {st['surface']['beliefs']}")
+    if st["program"]:
+        c = st["program"]["counts"]
+        print(
+            f"Program : confirmed={c['confirmed']} unproven={c['unproven']} falsified={c['falsified']} "
+            f"ood={c['out_of_domain']} ready={st['program']['ready_leaves']}"
+        )
     print(f"Gates   : pitch={st['gates']['pitch_ready']} | review={st['gates']['review_score_6']} ({st['gates']['review_gate']})")
     if st["top_defects"]:
         print("Defects : " + "; ".join(st["top_defects"]))
+    if st["advisories"]:
+        print("Hints   : " + "; ".join(st["advisories"]))
     print(f"Next    : {st['next_cmd']}  (requires_human={st['requires_human']})")
     return 0
 

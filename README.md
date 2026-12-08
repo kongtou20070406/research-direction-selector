@@ -32,10 +32,11 @@ Copy the block below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI
 
 ```text
 Install and configure Research Direction Selector (https://github.com/kongtou20070406/research-direction-selector) in my local tools folder:
-1. Clone the repo (if not already cloned) and run `python scripts/bootstrap.py setup --report-json` to inspect my Python environment, agent skill folders, model backend, and missing optional packages without changing any files.
-2. Summarize what is already present and ask me in one short message:
+1. Clone the repo (if not already cloned) and run `python scripts/bootstrap.py setup --report-json` to auto-probe my device's CPU/RAM/GPU hardware, Python environment, agent skill folders, model backend, and missing optional packages without changing any files.
+2. Summarize what is already present (including the auto-probed CPU/RAM/GPU and recommended everyday-use CPU & GPU guardrails: CPU thread cap + below-normal priority + GPU VRAM cap leaving >=4–6 GB free against Windows WDDM desktop stalls) and ask me in one short message:
+   - Confirm the auto-probed CPU & GPU everyday-use guardrails to save in my local profile (or specify custom limits)?
    - Which optional Python extras to install: `paper` (PyMuPDF/Matplotlib/Pillow for PDF layout & figure gates), `formal` (Z3/SymPy/Hypothesis for formal & theory checks), or `all`?
-   - Which optional companion tools to install: Proofline (zero-GPU PyTorch Roofline + Z3/Lean 4 kernel bounds) and/or Obelisk (cross-session SQLite transcript recall, requires Node >=22.13)?
+   - Which optional companion tools to install: Proofline (zero-GPU PyTorch Roofline + Z3/Lean 4 kernel bounds), Obelisk (cross-session SQLite transcript recall, requires Node >=22.13), and/or Cadence (`paper-ai-detector` / HoloCadence-1D pure-CPU lexicon-blind paragraph cadence advisory)?
    - Whether to link an optional notes/Obsidian folder (`--vault`) and initialize my first research project (`probe`, `paper`, or `program`), and whether to keep setup hook-free (`standard`) or print optional hook snippets (`full`).
 3. After I confirm, run `python scripts/bootstrap.py setup --yes` with my chosen `--extras` / `--install-companions` / `--preset` / `--vault` flags (plus `--init-project` if requested), then verify with `python scripts/doctor.py --env --no-tasks`.
 ```
@@ -55,6 +56,20 @@ pip install -e ".[all]"   # exposes `rds status`, `rds hub`, `rds taste`, `rds f
 
 # 3. Initialize a project (probe / paper / program; --vault is optional)
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
+```
+
+### Option C: Upgrade an existing / legacy project autonomously (paste to your Agent)
+
+If you already have an older RDS project (with legacy `proved`/`partial` statuses, workflow gates inside `GOAL.md`, or manual `cards/` markdown templates), paste the prompt below—your agent will inspect it read-only first, confirm changes in one turn, and upgrade cleanly without touching `GOAL.md` or deleting historical cards:
+
+```text
+Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.1) safely:
+1. Run `rds migrate <path/to/project> --report-json` (read-only) to inspect legacy `program.json` statuses, `.agents/brief.json`, legacy `cards/`, and any workflow-gate lines mixed into `GOAL.md`.
+2. Summarize the findings in 3 short bullets and ask me once to confirm:
+   - Normalize legacy `program.json` statuses into strict four-state (`confirmed / falsified / unproven / out_of_domain`, mapping `partial -> unproven` without falsely marking anything falsified) and enable the Proofline 3x pre-run efficiency loop (`>=15 min` runs)?
+   - Retire manual markdown experiment cards for NEW runs in favor of automatic SHA-256 `run_spec.sealed.json` (`rds program seal-run`), while keeping existing `cards/` untouched as read-only history?
+   - If `GOAL.md` mixes process gates with the scientific north star, review those specific lines with me before editing `GOAL.md` (never auto-edit `GOAL.md`).
+3. After I confirm, run `rds migrate <path/to/project> --apply` (creates timestamped backups under `.agents/migration_backup/`), then verify with `rds doctor --project <path/to/project> --retro --no-tasks` and `rds status <path/to/project> --ai`.
 ```
 
 In day-to-day work, you **never need to type CLI commands**—you simply talk to your Lead model in plain language. Every `rds` tool is an **AI-first tool belt** that your AI invokes silently in the background (with automatic paper-gate state injection and structured `--ai` / `--json` verdicts) and translates back into concise findings and decision points:
@@ -89,6 +104,7 @@ RDS v8 focuses on research direction, workflows, and verification gates, and pai
 
 - **[Proofline](https://github.com/kongtou20070406/proofline)** — *Zero-GPU PyTorch Roofline profiler with machine-checked latency-bound certificates (Z3 + Lean 4) under an explicit idealized scheduling model.* Sits right between `reference/` and `engine/`: compute theoretical `compute`/`memory`/`serial` floors on CPU before writing a single line of Triton or CUDA, so you only optimize kernels that actually have headroom.
 - **[Obelisk](https://github.com/tommy0103/obelisk)** — *Queryable SQLite memory over your past coding-agent sessions, subagents, and workflows.* Serves as the cross-session and post-compaction evidence recall layer alongside RDS's per-turn `experience_brief` and `program.py freeze` packages.
+- **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — *Pure-CPU (~0.12 s/paper), 100% content-lexicon-blind 1D wavelet paragraph cadence & splice-boundary detector.* Mounted purely as a non-blocking `rds cadence` advisory tool behind `rds polish-check` fact locks so the Lead can tighten uniform AI phrasing locally without Goodhart distortion.
 
 ## Setup & deployment
 

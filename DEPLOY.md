@@ -13,7 +13,7 @@ RDS v7 works standalone out of the box with zero mandatory background hooks. Use
 | `paper` Python extras (optional) | `pymupdf`, `matplotlib`, `pillow` | `paper_gate.py --layout-check --render-pages`, `layout_audit.py`, and `audit_figure_taste.py` |
 | `formal` Python extras (optional) | `z3-solver`, `sympy`, `hypothesis`, `numpy` | `formal_check.py`, `manuscript_formal.py`, and `data_shortcut_probe.py` |
 | TeX Live / XeLaTeX (optional) | `xelatex`, `latexmk`, `pdftoppm` | Full LaTeX PDF compilation and page PNG rendering |
-| Companion tools (optional) | [Proofline](https://github.com/kongtou20070406/proofline) (`pip`), [Obelisk](https://github.com/tommy0103/obelisk) (`@obelisk-apps/cli` on Node >=22.13) | Zero-GPU Roofline+Z3+Lean4 bounds and cross-session SQLite transcript recall |
+| Companion tools (optional) | [Proofline](https://github.com/kongtou20070406/proofline) (`pip`), [Obelisk](https://github.com/tommy0103/obelisk) (`@obelisk-apps/cli` on Node >=22.13), [HoloCadence-1D](https://github.com/chengqing198-lang/paper-ai-detector) (`pip`) | Zero-GPU Roofline+Z3+Lean4 bounds, cross-session SQLite recall, and pure-CPU non-blocking paragraph cadence advisory |
 
 ---
 
@@ -71,6 +71,8 @@ Validate anytime with:
 
 ```bash
 python <path/to/rds>/scripts/experience_brief.py --cwd <path/to/project>
+python <path/to/rds>/scripts/rds_migrate.py <path/to/project> --report-json
+python <path/to/rds>/scripts/doctor.py --project <path/to/project> --retro --no-tasks
 python -B -m pytest -p no:cacheprovider -q tests
 ```
 

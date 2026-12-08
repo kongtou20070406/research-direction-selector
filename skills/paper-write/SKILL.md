@@ -20,7 +20,7 @@ The lead model drafts and revises all prose directly (`Claim == Evidence`: reada
 
 - **Tables & numeric verification**: `manuscript_formal.py --results-to-tex <RESULTS.json>` (`--draft-dir <dir> --ledger-bindings <json>` for bindings, 95% CI direction, and EN/ZH parity).
 - **Milestone gate**: `rds gate --milestone --fix` (`--no-sorry` at freeze). Mechanically checks bilingual craft, process leaks, PDF/layout hygiene, and rebuttal QA (`paper_gate.py --rebuttal <file>`).
-- **Polish lock**: Run `rds polish-start` before pure prose edits (blocked on open Gate 2 `[EVIDENCE]` blockers unless `--allow-with-evidence-blockers`) and `rds polish-check --compare` after edits for 0 drift in tables, display math, citations, or unexplained numbers.
+- **Polish lock & optional cadence advisory**: Run `rds polish-start` before pure prose edits (blocked on open Gate 2 `[EVIDENCE]` blockers unless `--allow-with-evidence-blockers`) and `rds polish-check --compare` after edits for 0 drift in tables, display math, citations, or unexplained numbers. Optionally run `rds cadence` (HoloCadence-1D, strictly non-blocking advisory) to locate uniform AI cadence paragraphs or splice seams for targeted pacing polish—never as an Exit-1 gate.
 - **BibTeX & theory**: `rds bib --fix-dblp`; `manuscript_formal.py PAPER_ROOT --no-sorry`; `paper_gate.py --rebuttal <file>` ([rebuttal.md](references/rebuttal.md)).
 
 ## 3. Review, Human Triage & Freeze (Gates 2–3)

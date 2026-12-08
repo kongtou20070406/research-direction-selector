@@ -185,25 +185,41 @@ def _run_smoke(entry, cwd, out_dir, *, isolated, smoke_args, expect_ckpt, expect
     env.pop("PYTHONHOME", None)
     if isolated:
         env.update(COLAB_DATA_DIR=str(cwd / "data"), COLAB_OUT_DIR=str(out_dir))
+    import re
+    import time
+
+    t0 = time.perf_counter()
     try:
         proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"isolated smoke timed out after {timeout}s") from exc
+    wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     if proc.returncode:
         raise RuntimeError(f"isolated smoke failed (rc={proc.returncode}):\n{(proc.stdout + proc.stderr)[-1500:]}")
     files = [p for p in out_dir.rglob("*") if p.is_file() and not p.is_symlink() and p.stat().st_size > 0]
     ckpts = [p for p in files if p.suffix.lower() in CHECKPOINT_EXTS]
     jsons = [p for p in files if p.suffix == ".json"]
+    step_ms: float | None = None
     for path in jsons:
         try:
-            json.loads(path.read_text(encoding="utf-8"))
+            obj = json.loads(path.read_text(encoding="utf-8"))
         except ValueError as exc:
             raise RuntimeError(f"smoke gate failed: invalid JSON in {path.relative_to(out_dir)}") from exc
+        if step_ms is None and isinstance(obj, dict):
+            for key in ("step_ms", "ms_per_step", "smoke_step_ms"):
+                val = obj.get(key)
+                if isinstance(val, (int, float)) and val > 0:
+                    step_ms = float(val)
+                    break
+    if step_ms is None:
+        m = re.search(r"\b(?:STEP_MS|step_ms|ms_per_step)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", proc.stdout or "")
+        if m:
+            step_ms = float(m.group(1))
     if expect_ckpt and not ckpts:
         raise RuntimeError("smoke gate failed: --expect-ckpt set but zero non-empty checkpoint files were written")
     if expect_json and not jsons:
         raise RuntimeError("smoke gate failed: --expect-json set but zero valid non-empty .json files were written")
-    return {"ok": True, "ckpts": len(ckpts), "jsons": len(jsons)}
+    return {"ok": True, "ckpts": len(ckpts), "jsons": len(jsons), "step_ms": step_ms, "wall_ms": wall_ms}
 
 
 def run_isolated_smoke(
@@ -231,9 +247,131 @@ def run_isolated_smoke(
         )
 
 
+def compute_safe_vram_fraction(total_vram_gb: float, *, max_fraction: float = 0.50, min_free_gb: float = 6.0) -> float:
+    """Compute a safe per-process CUDA memory fraction leaving >=min_free_gb for desktop/WDDM."""
+    if total_vram_gb <= 0:
+        return max(0.10, min(1.0, float(max_fraction)))
+    headroom_frac = (float(total_vram_gb) - float(min_free_gb)) / float(total_vram_gb)
+    return round(max(0.10, min(float(max_fraction), headroom_frac)), 4)
+
+
+def enforce_windows_vram_guard(*, max_fraction: float = 0.50, min_free_gb: float = 6.0, device: int = 0) -> dict:
+    """Enforce CUDA per-process memory cap on Windows to prevent WDDM shared-VRAM desktop freeze."""
+    if os.name != "nt":
+        return {"ok": True, "applied": False, "reason": "non-windows"}
+    raw_override = os.environ.get("RDS_LOCAL_VRAM_FRACTION", "").strip()
+    eff_max = float(raw_override) if raw_override else float(max_fraction)
+    eff_free = float(os.environ.get("RDS_LOCAL_VRAM_MIN_FREE_GB", str(min_free_gb)))
+    try:
+        import torch
+    except ImportError:
+        return {"ok": True, "applied": False, "reason": "torch_missing"}
+    if not torch.cuda.is_available():
+        return {"ok": True, "applied": False, "reason": "cuda_unavailable"}
+    total_gb = float(torch.cuda.get_device_properties(device).total_memory) / (1024.0 ** 3)
+    frac = compute_safe_vram_fraction(total_gb, max_fraction=eff_max, min_free_gb=eff_free)
+    torch.cuda.set_per_process_memory_fraction(frac, device=device)
+    return {"ok": True, "applied": True, "device": device, "total_vram_gb": round(total_gb, 2), "fraction": frac}
+
+
+def enforce_local_resource_guard(
+    *,
+    max_cpu_fraction: float = 0.50,
+    min_free_cores: int = 4,
+    max_vram_fraction: float = 0.50,
+    min_free_vram_gb: float = 6.0,
+    device: int = 0,
+    lower_priority: bool = True,
+) -> dict:
+    """Enforce cross-device CPU thread cap, low process priority, and CUDA VRAM headroom for smooth desktop use."""
+    cpu_total = max(1, int(os.cpu_count() or 4))
+    env_cpu = os.environ.get("RDS_MAX_CPU_THREADS", "").strip()
+    if env_cpu.isdigit() and int(env_cpu) > 0:
+        cpu_threads = min(int(env_cpu), cpu_total)
+    else:
+        frac_t = max(1, int(cpu_total * max(0.10, min(1.0, float(max_cpu_fraction)))))
+        cpu_threads = max(1, min(frac_t, cpu_total - int(min_free_cores))) if cpu_total > min_free_cores else max(1, cpu_total // 2)
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "TORCH_NUM_THREADS"):
+        os.environ[var] = str(cpu_threads)
+
+    priority_set = False
+    if lower_priority:
+        try:
+            if os.name == "nt":
+                import ctypes
+
+                handle = ctypes.windll.kernel32.GetCurrentProcess()
+                priority_set = bool(ctypes.windll.kernel32.SetPriorityClass(handle, 0x00004000))  # BELOW_NORMAL_PRIORITY_CLASS
+            elif hasattr(os, "nice"):
+                os.nice(10)
+                priority_set = True
+        except Exception:
+            priority_set = False
+
+    torch_threads_set = False
+    try:
+        import torch
+
+        torch.set_num_threads(cpu_threads)
+        torch_threads_set = True
+    except Exception:
+        pass
+
+    vram_info = enforce_windows_vram_guard(max_fraction=max_vram_fraction, min_free_gb=min_free_vram_gb, device=device)
+    return {
+        "ok": True,
+        "cpu_total": cpu_total,
+        "cpu_threads": cpu_threads,
+        "torch_threads_set": torch_threads_set,
+        "priority_lowered": priority_set,
+        "vram": vram_info,
+    }
+
+
+def check_local_resource_guard(py_path: Path) -> dict:
+    """Static check ensuring local PyTorch scripts cap both CUDA VRAM (WDDM) and CPU threads."""
+    res = check_local_vram_guard(py_path)
+    p = Path(py_path)
+    if not p.is_file():
+        return res
+    src = p.read_text(encoding="utf-8-sig", errors="replace")
+    has_heavy_cpu = ("torch" in src or "DataLoader" in src or "ProcessPoolExecutor" in src)
+    has_cpu_cap = any(tok in src for tok in ("set_num_threads", "OMP_NUM_THREADS", "enforce_local_resource_guard"))
+    res["cpu_guarded"] = (not has_heavy_cpu) or has_cpu_cap
+    if has_heavy_cpu and not has_cpu_cap:
+        res.setdefault("warnings", []).append(
+            f"{p.name}: consider calling `enforce_local_resource_guard()` or `torch.set_num_threads(...)` to keep desktop responsive."
+        )
+    return res
+
+
+def check_local_vram_guard(py_path: Path) -> dict:
+    """Static check ensuring local Windows CUDA PyTorch scripts cap VRAM against WDDM spillover."""
+    p = Path(py_path)
+    if not p.is_file():
+        return {"ok": False, "errors": [f"file not found: {p}"]}
+    src = p.read_text(encoding="utf-8-sig", errors="replace")
+    uses_cuda = ("torch" in src) and any(tok in src for tok in (".cuda(", 'device("cuda', "device('cuda", "torch.cuda.", '"cuda"', "'cuda'"))
+    if not uses_cuda:
+        return {"ok": True, "checked": True, "uses_cuda": False, "errors": []}
+    has_guard = ("set_per_process_memory_fraction" in src) or ("enforce_windows_vram_guard" in src)
+    if has_guard:
+        return {"ok": True, "checked": True, "uses_cuda": True, "errors": []}
+    return {
+        "ok": False,
+        "checked": True,
+        "uses_cuda": True,
+        "errors": [
+            f"{p.name}: local CUDA PyTorch script lacks `torch.cuda.set_per_process_memory_fraction(0.50)` "
+            "(or `enforce_windows_vram_guard()`) to reserve >=4-6 GB and avoid Windows WDDM shared-VRAM stall."
+        ],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Layer 1 PyTorch parity, invariants, and isolated preflight smoke guard.")
+    ap = argparse.ArgumentParser(description="Layer 1 PyTorch parity, invariants, VRAM guard, and isolated preflight smoke.")
     ap.add_argument("--py-module", type=Path, default=None)
+    ap.add_argument("--check-vram-guard", type=Path, default=None)
     ap.add_argument("--smoke-script", default=None)
     ap.add_argument("--repo-root", default=None)
     ap.add_argument("--pack", nargs="*", default=None)
@@ -242,6 +380,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expect-json", action="store_true")
     ap.add_argument("--timeout", type=int, default=300)
     args = ap.parse_args(argv)
+    if args.check_vram_guard:
+        res = check_local_vram_guard(args.check_vram_guard)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
     if args.smoke_script:
         try:
             res = run_isolated_smoke(
