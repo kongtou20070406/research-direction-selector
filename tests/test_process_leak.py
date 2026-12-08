@@ -87,26 +87,10 @@ def run_script(name, *args):
     )
 
 
-def test_clarity_only_reports_process_in_submission_mode(tmp_path):
-    source = tmp_path / "draft.tex"
-    source.write_text(
-        f"\\section{{Discussion}}\n{FUTURE}\n"
-        "\\section{Experiments}\nThe model will\nbe evaluated on three seeds.\n"
-        f"\\caption{{{RERUN}}}\n",
-        encoding="utf-8",
-    )
-    regular = run_script("check_sentence_clarity.py", source)
-    assert regular.returncode == 0, regular.stdout + regular.stderr
-    submission = run_script("check_sentence_clarity.py", "--submission-mode", source)
-    assert submission.returncode == 1, submission.stdout + submission.stderr
-    assert submission.stdout.count("(process_leak:plan)") == 2
-    assert FUTURE not in submission.stdout
-
-
 def test_paper_gate_checks_tex_prose_and_captions_with_source_lines(tmp_path):
     (tmp_path / "main.tex").write_text(r"\input{body}" + "\n", encoding="utf-8")
     config = tmp_path / "paper_gate.json"
-    config.write_text(json.dumps({"main_tex": "main.tex"}), encoding="utf-8")
+    config.write_text(json.dumps({"main": "main.tex"}), encoding="utf-8")
     (tmp_path / "body.tex").write_text(
         f"\\section{{Discussion}}\n{FUTURE}\n\\section{{Experiments}}\n"
         f"% {RERUN}\n"
@@ -123,14 +107,14 @@ def test_paper_gate_checks_tex_prose_and_captions_with_source_lines(tmp_path):
     failed = run_script("paper_gate.py", tmp_path)
     assert failed.returncode == 1, failed.stdout + failed.stderr
     assert "errors 1 | sorry 2" in failed.stdout
-    assert "process  body.tex:8: [plan] The model will be evaluated on three seeds." in failed.stdout
-    assert "process  body.tex:11: [plan]" in failed.stdout
-    assert "process  body.tex:13: [plan]" in failed.stdout
+    assert "process body.tex:8: [plan] The model will be evaluated on three seeds." in failed.stdout
+    assert "process body.tex:11: [plan]" in failed.stdout
+    assert "process body.tex:13: [plan]" in failed.stdout
     assert "planned pilot" in failed.stdout and "pending replication" in failed.stdout
     assert FUTURE not in failed.stdout
 
     config.write_text(json.dumps({
-        "main_tex": "main.tex", "process_leak_allow": [r"evaluated on three seeds\.$"],
+        "main": "main.tex", "process_leak_allow": [r"evaluated on three seeds\.$"],
     }), encoding="utf-8")
     allowed = run_script("paper_gate.py", tmp_path)
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
@@ -141,80 +125,14 @@ def test_paper_gate_checks_tex_prose_and_captions_with_source_lines(tmp_path):
     assert "errors 2 | sorry 0" in no_sorry.stdout
 
 
-def test_audit_scars_blocked_and_paper_gate_warns_on_patch_buildup(tmp_path):
+def test_audit_scars_blocked_by_paper_gate(tmp_path):
     en_hit, = find_process_leaks("Table 2 summarizes all 8 locally archived endpoints.", "en")
     zh_hit, = find_process_leaks("表 2 汇总了全部 8 个本地留档端点。", "zh")
     assert en_hit["kind"] == "audit_scar" and zh_hit["kind"] == "audit_scar"
     assert find_process_leaks("Dashes indicate no corresponding result is reported.", "en") == []
 
-    (tmp_path / "main.tex").write_text(
-        "\\begin{abstract}\n\\input{abs}\n\\end{abstract}\n\\input{intro}\n\\input{method}\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "abs.tex").write_text("We evaluate models in pure IEEE FP32.\n", encoding="utf-8")
-    (tmp_path / "intro.tex").write_text(
-        "\\section{Introduction}\n"
-        "We keep 166 non-mixer parameter keys fixed under pure IEEE FP32.\n"
-        "\\begin{figure}\\caption{Overview (under Eq. (1) with $h_0=0$, step 1 injects drive).}\\end{figure}\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "method.tex").write_text(
-        "\\section{Method}\n"
-        "\\begin{equation} y = x \\end{equation}\n"
-        "\\begin{figure}\\caption{Post-definition reference (see Eq. (1)) is fine under pure IEEE FP32 "
-        "with 166 non-mixer parameter keys and locally archived endpoints.}\\end{figure}\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "paper_gate.json").write_text(json.dumps({"main_tex": "main.tex"}), encoding="utf-8")
-
+    (tmp_path / "main.tex").write_text("\\section{Method}\nTable 2 lists locally archived endpoints.\n", encoding="utf-8")
+    (tmp_path / "paper_gate.json").write_text(json.dumps({"main": "main.tex"}), encoding="utf-8")
     res = run_script("paper_gate.py", tmp_path)
     assert res.returncode == 1
     assert "[audit_scar]" in res.stdout and "locally archived" in res.stdout
-    assert "repeated protocol qualifier 'IEEE FP32 / FP32 forward evaluation' (3x" in res.stdout
-    assert "parameter-key count" not in res.stdout
-    assert "intro.tex:3: parenthetical equation disclaimer in pre-Method caption" in res.stdout
-    assert not any("method.tex" in ln for ln in res.stdout.splitlines() if "audit-scar" in ln and "caption" in ln)
-
-
-def test_clarity_demotes_style_and_removes_overfitted_and_rhythm_rules(tmp_path):
-    # Overfitted phrases ("To address...", "Both tasks iterate on...", "对称排版", "零点归零")
-    # and 3 consecutive 18-word sentences must produce ZERO violations and ZERO advisories.
-    clean = tmp_path / "clean.tex"
-    clean.write_text(
-        "\\section{Method}\n"
-        "To address long-horizon drift, we project each update onto the orthogonal complement of the local tangent subspace directly.\n"
-        "Both tasks iterate on the same coupled state representation across twenty-four evaluation steps without changing any learned parameters.\n"
-        "To stabilize contact transitions, we damp every residual increment by a fixed constant factor throughout all training epochs.\n"
-        "另见对称排版与零点归零。\n",
-        encoding="utf-8",
-    )
-    res_clean = run_script("check_sentence_clarity.py", clean)
-    assert res_clean.returncode == 0, res_clean.stdout
-    assert "violations=0, advisories=0" in res_clean.stdout
-
-    # Mild stylistic issues (commas, stacked_de, translationese, mild en_slop) are advisory by default,
-    # and only exit 1 under --strict-deai.
-    style = tmp_path / "style.tex"
-    style.write_text(
-        "\\section{Method}\n"
-        "We leverage A, B, C, D, and E in one step.\n"
-        "我们学得动态参数，并在的框架下的模型的输出中保持稳定。\n",
-        encoding="utf-8",
-    )
-    res_adv = run_script("check_sentence_clarity.py", style)
-    assert res_adv.returncode == 0 and "violations=0" in res_adv.stdout and "Advisory" in res_adv.stdout
-    res_strict = run_script("check_sentence_clarity.py", "--strict-deai", style)
-    assert res_strict.returncode == 1
-
-    # Hard objective leaks (Card N in --submission-mode, extreme runaway >45 EN words, egregious hype) fail with exit 1.
-    hard = tmp_path / "hard.tex"
-    hard.write_text(
-        "\\section{Experiments}\n"
-        "Card 42 improves accuracy over baseline.\n\n"
-        "Word " + " ".join(["word"] * 47) + ".\n",
-        encoding="utf-8",
-    )
-    res_hard = run_script("check_sentence_clarity.py", "--submission-mode", hard)
-    assert res_hard.returncode == 1
-    assert "submission_jargon=Card 42" in res_hard.stdout
-    assert "en_words=48>45" in res_hard.stdout

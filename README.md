@@ -20,7 +20,7 @@ English · [简体中文](README.zh-CN.md)
 
 RDS pairs one human researcher and a **Lead model** (planning, mechanism design, prose, visual craft) with parallel engineering and independent-review workers (Claude Code, Codex, Antigravity, or any CLI agent) behind deterministic, 0-token verification gates.
 
-> **Scope & early-bail caveat:** RDS v7 is built for open-ended scientific inquiry, ML architecture/theory iteration, and LaTeX + Python workflows. It is **not** a hands-off hyperparameter sweeper or leaderboard-grinding autoresearch loop—you are expected to co-design falsifiable hypotheses before running experiments.
+> **Scope & early-bail caveat:** RDS v8 is built for open-ended scientific inquiry, ML architecture/theory iteration, and LaTeX + Python workflows. It is **not** a hands-off hyperparameter sweeper or leaderboard-grinding autoresearch loop—you are expected to co-design falsifiable hypotheses before running experiments.
 
 ## Quickstart (zero background hooks required)
 
@@ -51,7 +51,7 @@ python scripts/bootstrap.py setup
 
 # 2. Or non-interactive one-liner with Python extras + companion tools + zero-config `rds` cockpit CLI
 python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
-pip install -e ".[all]"   # exposes `rds status`, `rds pitch`, `rds review`, `rds polish-start`, `rds gate`, `rds typeset`, `rds fig`, `rds bib`, `rds formal`
+pip install -e ".[all]"   # exposes `rds status`, `rds hub`, `rds taste`, `rds flow`, `rds pitch`, `rds review`, `rds polish-start`, `rds gate`, `rds typeset`, `rds fig`, `rds bib`, `rds formal`
 
 # 3. Initialize a project (probe / paper / program; --vault is optional)
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
@@ -63,7 +63,7 @@ In day-to-day work, you **never need to type CLI commands**—you simply talk to
 |---|---|---|
 | "Test this mechanism on a GPU" | `research-gate` dead-end check; clean PyTorch in `reference/`, optional Proofline floor check, fused kernels in `engine/` | AST purity + numerical parity + multi-seed matched baselines |
 | "Have an independent reviewer check this proof" | Parallel read-only reviewer sessions returning raw evidence (not verdicts) | Lean 4 / SymPy / Python counterexamples or CPU probes |
-| "Draft section X / switch to conference format" | `paper-write` 3 human gates: Pitch check -> `[EVIDENCE]`/`[PROSE]` triage -> pure polish (`% gate-sorry` / `TBD` tracked for pending numbers) | `paper_gate --polish-diff` fact lock, `review_panel --compare` A/B check, `theory_gate`, `--layout-check --render-pages` |
+| "Draft section X / switch to conference format" | `paper-write` 3 human gates: Pitch check -> `[EVIDENCE]`/`[PROSE]` triage -> pure polish (`% gate-sorry` / `TBD` tracked for pending numbers) | `paper_gate --polish-diff` fact lock, `review_panel --compare` A/B check, `manuscript_formal`, `--layout-check --render-pages` |
 | "Design Figure 1" | Lead designs and writes Matplotlib/TikZ/HTML+SVG figure code directly, binding numbers from `RESULTS.json` | `save_clean_pdf()` / `render_html_svg.py` DOM probe + `audit_figure_taste.py` (`PASS`, incl. PDF Type 3/anonymity) + Lead PNG sign-off |
 | "Fix two-column overflow and fit the ICML page limit" | Lead snapshots prose tokens with `layout_audit.py --snapshot-prose`, fixes all overflows in one batched `.tex` pass, and verifies zero wording drift | `layout_audit.py` line-map + PDF collision/orphan check + `--verify-prose` |
 | "Run a swarm here while a second chat drafts the paper" | `scripts/quota_router.py` observes subscription burn rates (`CONSERVE`/`SURPLUS`, advisory by default so quality-floor models stay locked) with automatic `429` failover and opt-in `auto:<tier>` overflow (native `/swarm <= 1–2` brains); `scripts/sessions.py` tracks parallel chats & worktrees | Disjoint scope/GPU conflict guard + verify-and-land before cleanup |
@@ -78,17 +78,17 @@ In day-to-day work, you **never need to type CLI commands**—you simply talk to
 
 1. **Lead intellectual independence (anti-sycophancy):** The Lead model forms a mechanism-grounded prior before reading worker outputs or agreeing with leading prompts, demands raw verifiable evidence (tests, counterexamples, Z3/Lean certificates) instead of worker verdicts, and pushes back candidly when an idea conflicts with proven dead ends or simplicity.
 2. **Code purity & parity (`reference/` vs. `engine/`):** Keep core models in minimal, readable native PyTorch under `reference/` (1:1 with paper equations). Isolate hardware-specific `Triton`/`CUDA`/`torch.compile` optimizations in `engine/` behind forward+backward numerical parity gates.
-3. **Theory & prose discipline:** Every main-text theorem carries a two-sentence intuition, `<=5` active symbols, `<=5` proof steps, and explicit `code_ref` / `code_symbols` bindings checked by `theory_gate.py`.
-4. **Low-intrusiveness advisory routing:** Optional `skill_router.py` and `experience_brief.py` inject compact, advisory context only when enabled—never hijacking quick questions or forcing rigid templates.
+3. **Theory, prose & primary-source taste discipline:** Every main-text theorem carries plain intuition, algebraic `RESULTS.json` bindings, and `code_ref` checks via `manuscript_formal.py`; all reviewers and workers share verbatim primary-source scientific aphorisms (`rds taste`) and un-truncated empirical counter-intuition anchors.
+4. **Low cognitive load & unified local hub:** Human-facing project state stays in 3 files (`GOAL.md`, `BELIEFS.md`, `RESULTS.json`), optional `skill_router.py` / `experience_brief.py` inject compact context without truncation, and `rds hub` renders one offline 4-tab local cockpit webpage (`00-科研指挥台.html`).
 
 Development Charter (layer boundaries: core `scripts/`, domain `skills/`, optional personal ops/collab in `extras/ops/` & `extras/collab/`, CI size budgets, and CLI reference) lives in [CHARTER.md](CHARTER.md).
 
 ## Recommended companion tools
 
-RDS v7 focuses on research direction, workflows, and verification gates, and pairs naturally with two dedicated open-source companions:
+RDS v8 focuses on research direction, workflows, and verification gates, and pairs naturally with two dedicated open-source companions:
 
 - **[Proofline](https://github.com/kongtou20070406/proofline)** — *Zero-GPU PyTorch Roofline profiler with machine-checked latency-bound certificates (Z3 + Lean 4) under an explicit idealized scheduling model.* Sits right between `reference/` and `engine/`: compute theoretical `compute`/`memory`/`serial` floors on CPU before writing a single line of Triton or CUDA, so you only optimize kernels that actually have headroom.
-- **[Obelisk](https://github.com/tommy0103/obelisk)** — *Queryable SQLite memory over your past coding-agent sessions, subagents, and workflows.* Serves as the cross-session and post-compaction evidence recall layer alongside RDS's per-turn `experience_brief` and `handoff.py` packages.
+- **[Obelisk](https://github.com/tommy0103/obelisk)** — *Queryable SQLite memory over your past coding-agent sessions, subagents, and workflows.* Serves as the cross-session and post-compaction evidence recall layer alongside RDS's per-turn `experience_brief` and `program.py freeze` packages.
 
 ## Setup & deployment
 

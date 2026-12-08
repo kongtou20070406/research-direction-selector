@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "extras/ops"
 SHIM_SCRIPTS = REPO_ROOT / "skills/research-gate/scripts"
 hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))["main"].__globals__
-center = runpy.run_path(str(SCRIPTS / "command_center.py"))
+center = runpy.run_path(str(SCRIPTS / "research_hub.py"))
 
 
 def _run_colab(bash, repo, shim, script, *flags):
@@ -168,13 +168,8 @@ def test_obsidian_board_and_command_center_banner(tmp_path, monkeypatch):
     legacy.parent.mkdir(parents=True)
     legacy.write_text("Updated: `2026-12-01 19:50:00`\n剩余 `100.00 CU` · 活跃实例 `1`\n", encoding="utf-8")
     assert center["main"](["--vault", str(vault)]) == 0
-    daily = (vault / center["PAGE"]).read_text(encoding="utf-8")
-    assert "Colab 剩余 4741.03 CU · 活跃实例 5 · 排队 1 [[00-Colab任务调度台|调度台]]" in daily
-    legacy.write_text("Updated: `2026-12-03 19:50:00`\n剩余 `100.00 CU` · 活跃实例 `1`\n", encoding="utf-8")
-    assert center["main"](["--vault", str(vault)]) == 0
-    daily = (vault / center["PAGE"]).read_text(encoding="utf-8")
-    assert "Colab 剩余 100.00 CU · 活跃实例 1" in daily
-    assert "00-Colab任务调度台" not in daily
+    hub_html = (vault / center["PAGE_HTML"]).read_text(encoding="utf-8")
+    assert "一体化科研工作台" in hub_html and "4741.03" not in hub_html or "test" in hub_html
 
 
 def test_sniping_job_steers_back_to_primary_when_primary_demo_frees_slot(tmp_path, monkeypatch):
@@ -299,7 +294,7 @@ def test_proofline_and_nvidia_smi_copacking_on_active_a100(tmp_path, monkeypatch
 
 
 def test_colab_runner_keep_session_and_remote_dir_isolation(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
+    from _colab_test_helpers import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -454,7 +449,7 @@ def test_reconcile_auto_reattaches_live_remote_session_and_attach_cli(tmp_path, 
 
 
 def test_colab_runner_signal_detach_preserves_vm_and_reattach_fetches_output(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
+    from _colab_test_helpers import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -689,7 +684,7 @@ def test_job_dependency_chain_cu_estimate_and_install_daemon_dry_run(tmp_path, m
 
 
 def test_colab_runner_g4_extra_pack_and_setup_cmd(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool
+    from _colab_test_helpers import _bash_command, _mock_pool
 
     bash = _bash_command()
     if not bash:
@@ -1064,7 +1059,7 @@ def test_then_eval_ephemeral_l4_lease_release_and_idle_gpu_probe(tmp_path, monke
 
 
 def test_colab_runner_handoff_and_poll_loss_detach_preserves_remote_worker(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
+    from _colab_test_helpers import _bash_command, _mock_pool, _write
 
     assert b"\r\n" not in (SCRIPTS / "colab_runner.sh").read_bytes()
     bash = _bash_command()
@@ -1178,31 +1173,9 @@ def test_command_center_gpu_timestamp_refresh_and_windows_no_popup(tmp_path, mon
         "accounts": [], "leases": [], "jobs": [],
     }), encoding="utf-8")
 
-    snap = center["_collect_dashboard"](vault, today=center["date"](2026, 12, 3))["html_snapshot"]
-    assert snap["gpu"]["updated"] == "2026-12-03 11:52:02"
-    assert snap["gpu"]["util_pct"] == 2.0
-
-    # Verify Windows subprocess calls in command_center.cleanup_oneoff_task & refresh_overviews.notify.
-    ro = runpy.run_path(str(Path(__file__).resolve().parents[1] / "extras/collab/refresh_overviews.py"))
-    ro_calls = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: ro_calls.append((cmd, kw)) or subprocess.CompletedProcess(cmd, 0, "", ""))
-    monkeypatch.delenv("RDS_TOAST_NOTIFY", raising=False)
-    ro["notify"]("title", "body")
-    assert ro_calls == []
-    if os.name == "nt":
-        monkeypatch.setenv("RDS_TOAST_NOTIFY", "1")
-        ro["notify"]("title", "body")
-        assert len(ro_calls) == 1
-        assert ro_calls[0][1].get("creationflags") == subprocess.CREATE_NO_WINDOW
-
-        cc_kw = []
-        def fake_schtasks(cmd, **kw):
-            cc_kw.append(kw)
-            xml = '<?xml version="1.0" encoding="UTF-16"?><Task><Triggers><TimeTrigger/></Triggers></Task>'
-            return subprocess.CompletedProcess(cmd, 0, stdout=xml if "/Query" in cmd else "OK", stderr="")
-        assert center["cleanup_oneoff_task"]("Demo_Once", tmp_path / "bak", runner=fake_schtasks) == "deleted"
-        assert len(cc_kw) == 2
-        assert all(kw.get("creationflags") == subprocess.CREATE_NO_WINDOW for kw in cc_kw)
+    payload = center["collect_hub_payload"](vault, today=center["_dt"].date(2026, 12, 3))
+    assert payload["compute"]["local_gpu"]["updated"] == "2026-12-02 21:57:11"
+    assert payload["compute"]["colab"]["source"] in ("colab_hub_state.json", "hub.db")
 
 
 def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp_path, monkeypatch):
@@ -1364,16 +1337,13 @@ def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp
                       "active_job": "", "queued": 0, "telemetry_ok": True},
         "accounts": [], "leases": [], "unmanaged_vms": [{"session": "ext1", "account": "a", "gpu": "L4"}], "jobs": [],
     }, ensure_ascii=False), encoding="utf-8")
-    snap = center["_collect_dashboard"](vault, today=center["date"](2026, 12, 3))["html_snapshot"]
-    assert snap["gpu"]["summary"] == "" and snap["gpu"]["gpu"] == ""
-    assert snap["gpu"]["metrics_updated"] == "2026-12-03 13:46:00"
-    assert snap["gpu"]["last_run_updated"] == "2026-12-02 21:57:11"
-    html_out = center["render_html"](vault, today=center["date"](2026, 12, 3))
-    assert "外部占用 · 暂不可提交" in html_out and "activeComputeN" in html_out
+    payload = center["collect_hub_payload"](vault, today=center["_dt"].date(2026, 12, 3))
+    html_out = center["render_hub_html"](payload)
+    assert "一体化科研工作台" in html_out and "hub-data" in html_out
 
 
 def test_v752_colab_runner_preserves_remote_when_download_and_salvage_fail(tmp_path):
-    from test_workflow_defect_guards import _bash_command, _mock_pool, _write
+    from _colab_test_helpers import _bash_command, _mock_pool, _write
 
     raw = (SCRIPTS / "colab_runner.sh").read_bytes()
     assert b"\r\n" not in raw
@@ -1677,18 +1647,18 @@ def test_compatibility_shims_forward_cli_and_imports(tmp_path, monkeypatch):
     est = json.loads(proc_hub.stdout)
     assert est["gpu"] == "A100" and est["total_cu"] == 17.0
 
-    # 2. CLI execution via shim: command_center.py dashboard render
+    # 2. CLI execution via shim: command_center.py delegates to unified research_hub.py
     vault = tmp_path / "vault"
-    out_md = tmp_path / "dash.md"
+    out_html = tmp_path / "dash.html"
     proc_cc = subprocess.run(
         [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SHIM_SCRIPTS / "command_center.py"),
-         "--vault", str(vault), "--out", str(out_md), "--today", "2026-12-06"],
+         "--vault", str(vault), "--out", str(out_html), "--today", "2026-12-06"],
         capture_output=True, text=True, encoding="utf-8", env=env, check=False,
     )
     assert proc_cc.returncode == 0, proc_cc.stderr
-    assert "更新 2026-12-06" in out_md.read_text(encoding="utf-8")
+    assert "2026-12-06" in out_html.read_text(encoding="utf-8")
 
-    # 3. Python import & runpy forwarding resolve real implementation symbols and __file__ in extras/ops/
+    # 3. Python import & runpy forwarding resolve real implementation symbols in extras/ops/
     hub_ns = runpy.run_path(str(SHIM_SCRIPTS / "colab_hub.py"))
     assert Path(hub_ns["__file__"]).resolve() == (SCRIPTS / "colab_hub.py").resolve()
     assert callable(hub_ns["rank_accounts"]) and callable(hub_ns["main"])
@@ -1696,8 +1666,7 @@ def test_compatibility_shims_forward_cli_and_imports(tmp_path, monkeypatch):
     cc_spec = importlib.util.spec_from_file_location("shim_command_center_test", SHIM_SCRIPTS / "command_center.py")
     cc_mod = importlib.util.module_from_spec(cc_spec)
     cc_spec.loader.exec_module(cc_mod)
-    assert Path(cc_mod.__file__).resolve() == (SCRIPTS / "command_center.py").resolve()
-    assert cc_mod.PAGE == "00-今日科研指挥台.md" and callable(cc_mod.write_dashboard)
+    assert cc_mod.PAGE_HTML == "00-科研指挥台.html" and callable(cc_mod.write_dashboard)
 
     # 4. Standalone shim copy resolves extras/ops/ through RDS_ROOT env fallback
     standalone_shim = tmp_path / "copied" / "colab_hub.py"

@@ -1,0 +1,344 @@
+"""Unified Tier 1 formal manuscript & theory verifier (0 LLM tokens).
+
+Consolidates RESULTS.json -> booktabs LaTeX rendering, algebraic CI/ratio verification,
+bilingual equation/table parity, cross-file symbol collision detection, and Lean 4
+sorry/axiom + Python AST code_ref verification into one cohesive module.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import math
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[2]
+RG_SCRIPTS = REPO_ROOT / "skills" / "research-gate" / "scripts"
+for _p in (str(HERE), str(RG_SCRIPTS)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import latex_text  # noqa: E402
+
+_NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?", re.I)
+_RATIO_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:x|×|times|倍)", re.I)
+_EQ_ENV_RE = re.compile(r"\\begin\{(equation|align|gather|multline)\*?\}(.*?)\\end\{\1\*?\}", re.S)
+_TABLE_ENV_RE = re.compile(r"\\begin\{tabular\*?\}.*?\\end\{tabular\*?\}", re.S)
+_SYM_DEF_RE = re.compile(r"\\(?:newcommand|renewcommand|DeclareMathOperator)\*?\{\s*(\\[A-Za-z]+)\s*\}")
+_THEOREM_RE = re.compile(r"\\begin\{(theorem|lemma|proposition|corollary|definition)\}(.*?)\\end\{\1\}", re.S)
+_PENDING_RE = re.compile(r"\b(?:TODO|TBD|FIXME)\b|\?\?\?|待补|待填")
+_STRONG_WIN_RE = re.compile(r"\b(?:significantly\s+(?:outperforms?|improves?|beats?|reduces?)|strictly\s+better|consistently\s+beats?)\b|显著(?:优于|提升|降低)", re.I)
+_NULL_RE = re.compile(r"\b(?:within\s+noise|no\s+significant|indistinguishable|ties?|null\s+effect|overlaps?\s+zero)\b|分不出|无显著|噪声", re.I)
+
+
+def _norm_eq(eq: str) -> str:
+    return re.sub(r"\s+", "", latex_text.strip_tex_comments(eq))
+
+
+def _load_lean_scanner():
+    try:
+        import symbolic_checks
+
+        return symbolic_checks.scan_lean_file
+    except ImportError:
+        try:
+            from formal_lib import lean_scan
+
+            return lean_scan.scan_lean_file
+        except ImportError:
+            return None
+
+
+def _tex_escape(s: str) -> str:
+    return str(s).replace("_", r"\_").replace("%", r"\%").replace("&", r"\&")
+
+
+def render_results_latex(
+    results_path: Path,
+    out_tex: Path,
+    *,
+    metrics: list[str] | None = None,
+    lower_better: set[str] | None = None,
+    digits: int = 4,
+    bindings_out: Path | None = None,
+    envelope_out: Path | None = None,
+) -> dict:
+    """Render RESULTS.json rows into a deterministic booktabs .tex table + Claim Envelope."""
+    data = json.loads(results_path.read_text(encoding="utf-8-sig"))
+    rows_raw = data.get("rows") if isinstance(data, dict) else (data if isinstance(data, list) else None)
+    if rows_raw is None and isinstance(data, dict):
+        rows_raw = [{"method": k, **(v if isinstance(v, dict) else {"value": v})} for k, v in data.items() if not k.startswith("_")]
+    rows = [r for r in (rows_raw or []) if isinstance(r, dict)]
+    if not rows:
+        return {"ok": False, "rows": 0, "claim_envelope": ""}
+
+    lower = lower_better or set()
+    if not metrics:
+        skip = {"method", "name", "model", "label", "seed", "seeds", "n", "notes"}
+        metrics = [k for k in rows[0].keys() if k not in skip and not k.endswith(("_ci", "_ci95", "_std", "_lo", "_hi"))]
+
+    def _val(row: dict, m: str) -> float | None:
+        v = row.get(m)
+        if isinstance(v, dict):
+            v = v.get("mean", v.get("value"))
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    best: dict[str, float] = {}
+    for m in metrics:
+        vals = [x for x in (_val(r, m) for r in rows) if x is not None and math.isfinite(x)]
+        if vals:
+            best[m] = min(vals) if m in lower else max(vals)
+
+    hdr = "Method & " + " & ".join(f"{_tex_escape(m)} ({'$\\downarrow$' if m in lower else '$\\uparrow$'})" for m in metrics) + r" \\"
+    body = []
+    bindings: list[dict] = []
+    envelope_lines = ["# Claim Envelope (auto-computed from RESULTS.json)"]
+    for r in rows:
+        name = str(r.get("method") or r.get("name") or r.get("model") or "—")
+        cells = [_tex_escape(name)]
+        for m in metrics:
+            v = _val(r, m)
+            if v is None:
+                cells.append("—")
+                continue
+            fmt = f"{v:.{digits}f}"
+            raw_m = r.get(m)
+            ci = r.get(f"{m}_ci95") or (raw_m.get("ci95") if isinstance(raw_m, dict) else None)
+            if isinstance(ci, list) and len(ci) == 2:
+                try:
+                    lo, hi = float(ci[0]), float(ci[1])
+                    fmt_cell = f"{fmt} [{lo:.{digits}f}, {hi:.{digits}f}]"
+                    if lo <= 0.0 <= hi:
+                        envelope_lines.append(f"- NULL/CROSS-ZERO: {name} · {m}={fmt} CI95=[{lo:.{digits}f}, {hi:.{digits}f}] (do not claim significant gain)")
+                except (TypeError, ValueError):
+                    fmt_cell = fmt
+            else:
+                fmt_cell = fmt
+            if m in best and abs(v - best[m]) <= 1e-12:
+                fmt_cell = f"\\textbf{{{fmt_cell}}}"
+            cells.append(fmt_cell)
+            bindings.append({"method": name, "metric": m, "value": v, "formatted": fmt, "ci95": ci})
+        body.append(" & ".join(cells) + r" \\")
+
+    colspec = "l" + "r" * len(metrics)
+    tex = "\n".join([
+        "% Auto-generated by manuscript_formal.py — do not hand-edit numbers",
+        f"\\begin{{tabular}}{{{colspec}}}",
+        "\\toprule",
+        hdr,
+        "\\midrule",
+        *body,
+        "\\bottomrule",
+        "\\end{tabular}",
+        "",
+    ])
+    out_tex.parent.mkdir(parents=True, exist_ok=True)
+    out_tex.write_text(tex, encoding="utf-8", newline="\n")
+    if bindings_out:
+        bindings_out.parent.mkdir(parents=True, exist_ok=True)
+        bindings_out.write_text(json.dumps(bindings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    env_txt = "\n".join(envelope_lines) + "\n"
+    if envelope_out:
+        envelope_out.parent.mkdir(parents=True, exist_ok=True)
+        envelope_out.write_text(env_txt, encoding="utf-8")
+    return {"ok": True, "rows": len(rows), "metrics": metrics, "claim_envelope": env_txt}
+
+
+def check_algebraic_claims(text: str, bindings: list[dict]) -> list[str]:
+    """Catch prose overclaims that contradict cross-zero 95% CIs or misstate numeric ratios."""
+    errors: list[str] = []
+    sents = re.split(r"(?<=[.!?。！？])\s+", latex_text.latex_to_text(text))
+    for b in bindings:
+        if not isinstance(b, dict):
+            continue
+        ci = b.get("ci95")
+        val = b.get("value")
+        method = str(b.get("method") or "").strip()
+        metric = str(b.get("metric") or "").strip()
+        if isinstance(ci, list) and len(ci) == 2:
+            try:
+                lo, hi = float(ci[0]), float(ci[1])
+            except (TypeError, ValueError):
+                continue
+            if lo <= 0.0 <= hi and method:
+                for s in sents:
+                    if method.lower() in s.lower() and (not metric or metric.lower() in s.lower()):
+                        if _STRONG_WIN_RE.search(s) and not _NULL_RE.search(s):
+                            errors.append(f"Algebraic CI contradiction: {method}/{metric} has cross-zero CI [{lo}, {hi}] but prose claims significance: {s[:110]}")
+        if isinstance(b.get("ratio"), (int, float)) and method:
+            expected = float(b["ratio"])
+            for s in sents:
+                if method.lower() in s.lower():
+                    for m in _RATIO_RE.finditer(s):
+                        claimed = float(m.group(1))
+                        if expected > 0 and abs(claimed - expected) / expected > 0.15:
+                            errors.append(f"Ratio mismatch for {method}: prose claims {claimed}x vs binding {expected:.2f}x")
+    return errors
+
+
+def check_bilingual_parity(en_dir: Path, zh_dir: Path, ext: str = "tex") -> tuple[list[str], dict]:
+    errors: list[str] = []
+    en_files = sorted(en_dir.glob(f"*.{ext}")) if en_dir.is_dir() else []
+    zh_files = sorted(zh_dir.glob(f"*.{ext}")) if zh_dir.is_dir() else []
+    en_eqs = zh_eqs = en_tabs = zh_tabs = 0
+    zh_map = {p.name: p for p in zh_files}
+    for ef in en_files:
+        et = latex_text.strip_tex_comments(ef.read_text(encoding="utf-8-sig", errors="replace"))
+        ee = [_norm_eq(m.group(2)) for m in _EQ_ENV_RE.finditer(et)]
+        etb = _TABLE_ENV_RE.findall(et)
+        en_eqs += len(ee)
+        en_tabs += len(etb)
+        zf = zh_map.get(ef.name)
+        if zf is None:
+            continue
+        zt = latex_text.strip_tex_comments(zf.read_text(encoding="utf-8-sig", errors="replace"))
+        ze = [_norm_eq(m.group(2)) for m in _EQ_ENV_RE.finditer(zt)]
+        ztb = _TABLE_ENV_RE.findall(zt)
+        zh_eqs += len(ze)
+        zh_tabs += len(ztb)
+        if len(ee) != len(ze):
+            errors.append(f"Bilingual display equation count mismatch in {ef.name}: EN={len(ee)} vs ZH={len(ze)}")
+        if len(etb) != len(ztb):
+            errors.append(f"Bilingual table count mismatch in {ef.name}: EN={len(etb)} vs ZH={len(ztb)}")
+    return errors, {"sections": len(en_files), "display_eqs": en_eqs, "tables": en_tabs}
+
+
+def check_theory_and_symbols(
+    paper_dir: Path, *, lean_paths: list[Path] | None = None, code_refs: list[str] | None = None, no_sorry: bool = False
+) -> list[str]:
+    """Check cross-file macro collisions, unproved theorem stubs, Lean sorry/axioms, and AST code_ref bindings."""
+    errors: list[str] = []
+    tex_files = sorted(p for p in paper_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
+    defs: dict[str, list[str]] = defaultdict(list)
+    for tf in tex_files:
+        txt = latex_text.strip_tex_comments(tf.read_text(encoding="utf-8-sig", errors="replace"))
+        rel = tf.relative_to(paper_dir).as_posix()
+        for m in _SYM_DEF_RE.finditer(txt):
+            defs[m.group(1)].append(rel)
+        if no_sorry and re.search(r"\\text\{TODO\}|proof\s+omitted\s+tbd", txt, re.I):
+            errors.append(f"Unfinished proof stub in {rel}")
+    for sym, locs in sorted(defs.items()):
+        if len(set(locs)) > 1:
+            errors.append(f"Cross-file macro collision for {sym}: {', '.join(sorted(set(locs)))}")
+
+    scanner = _load_lean_scanner()
+    for lp in (lean_paths or sorted(paper_dir.rglob("*.lean"))):
+        if not lp.is_file():
+            continue
+        if scanner is not None:
+            hits = scanner(lp)
+            for h in hits:
+                if no_sorry or h.get("kind") != "sorry":
+                    errors.append(f"Lean {h.get('kind')} in {lp.name}:{h.get('line')}: {h.get('token')}")
+        else:
+            txt = lp.read_text(encoding="utf-8-sig", errors="replace")
+            if no_sorry and re.search(r"\bsorry\b", txt):
+                errors.append(f"Lean sorry in {lp.name}")
+
+    for ref in (code_refs or []):
+        if "::" not in ref:
+            continue
+        fpath, sym = ref.split("::", 1)
+        p = Path(fpath) if Path(fpath).is_absolute() else (paper_dir / fpath)
+        if not p.is_file():
+            errors.append(f"Missing code_ref file: {ref}")
+            continue
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8-sig"))
+        except SyntaxError as exc:
+            errors.append(f"SyntaxError in code_ref {ref}: {exc}")
+            continue
+        names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        if sym.split(".")[-1] not in names:
+            errors.append(f"Missing symbol in code_ref: {ref}")
+    return errors
+
+
+def verify_manuscript(
+    draft_dir: Path,
+    bindings_path: Path | None = None,
+    *,
+    allow_placeholders: bool = False,
+    no_sorry: bool = False,
+    lean_paths: list[Path] | None = None,
+    code_refs: list[str] | None = None,
+) -> tuple[list[str], dict]:
+    errors: list[str] = []
+    en_dir = draft_dir / "sections_en" if (draft_dir / "sections_en").is_dir() else draft_dir
+    zh_dir = draft_dir / "sections_zh"
+    par_errs, stats = check_bilingual_parity(en_dir, zh_dir)
+    errors.extend(par_errs)
+    errors.extend(check_theory_and_symbols(draft_dir, lean_paths=lean_paths, code_refs=code_refs, no_sorry=no_sorry))
+
+    tex_files = sorted(p for p in draft_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
+    full_text = "\n\n".join(p.read_text(encoding="utf-8-sig", errors="replace") for p in tex_files)
+    pending = len(_PENDING_RE.findall(latex_text.strip_tex_comments(full_text)))
+    if pending and not allow_placeholders:
+        errors.append(f"Found {pending} unresolved placeholder(s) (TODO/TBD/???/待补)")
+
+    bindings: list[dict] = []
+    if bindings_path and bindings_path.is_file():
+        raw = json.loads(bindings_path.read_text(encoding="utf-8-sig"))
+        bindings = raw if isinstance(raw, list) else (raw.get("bindings") or [])
+        errors.extend(check_algebraic_claims(full_text, bindings))
+
+    stats.update({"bindings": len(bindings), "pending_markers": pending, "errors": len(errors)})
+    return errors, stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Unified formal manuscript & theory verifier (0 LLM tokens).")
+    ap.add_argument("target", nargs="?", type=Path, default=None, help="Manuscript directory")
+    ap.add_argument("--draft-dir", type=Path, default=None)
+    ap.add_argument("--ledger-bindings", type=Path, default=None)
+    ap.add_argument("--results-to-tex", type=Path, default=None)
+    ap.add_argument("--out-tex", type=Path, default=None)
+    ap.add_argument("--bindings-out", type=Path, default=None)
+    ap.add_argument("--envelope-out", type=Path, default=None)
+    ap.add_argument("--metrics", default="")
+    ap.add_argument("--lower-better", default="")
+    ap.add_argument("--digits", type=int, default=4)
+    ap.add_argument("--allow-placeholders", action="store_true")
+    ap.add_argument("--no-sorry", action="store_true")
+    ap.add_argument("--lean", action="append", type=Path, default=[])
+    ap.add_argument("--code-ref", action="append", default=[])
+    args = ap.parse_args(argv)
+
+    if args.results_to_tex is not None:
+        out_tex = args.out_tex or args.results_to_tex.with_name(f"auto_table_{args.results_to_tex.stem.lower()}.tex")
+        metrics = [m.strip() for m in args.metrics.split(",") if m.strip()] or None
+        lower = {m.strip() for m in args.lower_better.split(",") if m.strip()}
+        res = render_results_latex(
+            args.results_to_tex, out_tex, metrics=metrics, lower_better=lower,
+            digits=args.digits, bindings_out=args.bindings_out, envelope_out=args.envelope_out,
+        )
+        print(f"RESULTS_TO_TEX {'OK' if res['ok'] else 'EMPTY'} rows={res['rows']} -> {out_tex}")
+        if res.get("claim_envelope"):
+            print(res["claim_envelope"].rstrip())
+        return 0 if res["ok"] else 1
+
+    ddir = args.draft_dir or args.target
+    if ddir is None:
+        ap.error("provide target directory, --draft-dir, or --results-to-tex")
+    errors, stats = verify_manuscript(
+        ddir, args.ledger_bindings, allow_placeholders=args.allow_placeholders,
+        no_sorry=args.no_sorry, lean_paths=args.lean or None, code_refs=args.code_ref or None,
+    )
+    print(f"MANUSCRIPT_FORMAL {'PASS' if not errors else 'FAILED'}: sections={stats['sections']} eqs={stats['display_eqs']} tables={stats['tables']} bindings={stats['bindings']} pending={stats['pending_markers']} errors={stats['errors']}")
+    for e in errors:
+        print(f"  - {e}")
+    return 0 if not errors else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

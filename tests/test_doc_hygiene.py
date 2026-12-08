@@ -23,9 +23,7 @@ CHARTER_PYTHON_MAX_LINES = 1_000
 # Shrinking allowlist of legacy Python modules above CHARTER_PYTHON_MAX_LINES (1,000).
 # Rule 2 of CHARTER.md: never add new entries or raise existing ceilings; lower or remove
 # entries as legacy monoliths are split into cohesive submodules.
-_LEGACY_LINE_CAP_ALLOWLIST: dict[str, int] = {
-    "extras/ops/colab_hub.py": 1729,
-}
+_LEGACY_LINE_CAP_ALLOWLIST: dict[str, int] = {}
 
 _SPEC = importlib.util.spec_from_file_location("check_routes", ROOT / "scripts" / "check_routes.py")
 check_routes = importlib.util.module_from_spec(_SPEC)

@@ -11,7 +11,7 @@ RDS v7 works standalone out of the box with zero mandatory background hooks. Use
 | Python | 3.11+ | Core scripts and deterministic gates (pure stdlib; `pytest` for test suite) |
 | Agent / Model backend | `codex` CLI, `claude` CLI, `OPENAI_API_KEY`, or `magpie` | Auto-detected by `rds_profile.py` for worker dispatch and blind review panels |
 | `paper` Python extras (optional) | `pymupdf`, `matplotlib`, `pillow` | `paper_gate.py --layout-check --render-pages`, `layout_audit.py`, and `audit_figure_taste.py` |
-| `formal` Python extras (optional) | `z3-solver`, `sympy`, `hypothesis`, `numpy` | `formal_check.py`, `theory_gate.py`, and `data_shortcut_probe.py` |
+| `formal` Python extras (optional) | `z3-solver`, `sympy`, `hypothesis`, `numpy` | `formal_check.py`, `manuscript_formal.py`, and `data_shortcut_probe.py` |
 | TeX Live / XeLaTeX (optional) | `xelatex`, `latexmk`, `pdftoppm` | Full LaTeX PDF compilation and page PNG rendering |
 | Companion tools (optional) | [Proofline](https://github.com/kongtou20070406/proofline) (`pip`), [Obelisk](https://github.com/tommy0103/obelisk) (`@obelisk-apps/cli` on Node >=22.13) | Zero-GPU Roofline+Z3+Lean4 bounds and cross-session SQLite transcript recall |
 
@@ -40,7 +40,7 @@ pip install -e ".[all]"
 
 ### Multi-Backend Worker & Reviewer Routing
 
-`scripts/rds_profile.py` resolves external worker (`scripts/dispatch_gpt.py`) and blind-reviewer (`skills/paper-write/scripts/review_panel.py`, `skills/paper-write/scripts/freeze_review.py`) backends automatically without hardcoding a single router:
+`scripts/rds_profile.py` resolves external worker (`scripts/dispatch_gpt.py`) and blind-reviewer (`skills/paper-write/scripts/review_panel.py`) backends automatically without hardcoding a single router:
 1. Explicit override via `RDS_PROVIDER_BACKEND` or `"provider_backend"` in `~/.config/rds/profile.json` (`magpie`, `codex`, `claude`, or `openai-http`).
 2. `magpie` when `[model_providers.magpie]` is present in `~/.codex/config.toml`.
 3. Native `codex` CLI (`codex exec`) using your configured Codex login and default model whenever role aliases (`engineering-worker`, `independent-reviewer`, etc.) are unmapped.
@@ -70,8 +70,8 @@ Edit `<path/to/project>/.agents/brief.json` to set:
 Validate anytime with:
 
 ```bash
-python <path/to/rds>/scripts/experience_brief.py --check <path/to/project>
-python -B -m pytest -p no:cacheprovider -q tests skills/paper-write/tests
+python <path/to/rds>/scripts/experience_brief.py --cwd <path/to/project>
+python -B -m pytest -p no:cacheprovider -q tests
 ```
 
 ---

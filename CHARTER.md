@@ -27,8 +27,10 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 - **Single source of truth (zero copy-pasted parsers or regexes):**
   - LaTeX layout & prose preservation -> `skills/latex-typeset/scripts/layout_audit.py`
   - Process/workflow leak scanning -> `skills/paper-write/scripts/process_leak.py`
-  - Lean comment/string/bypass scanning -> `skills/research-gate/scripts/formal_lib/lean_scan.py`
+  - Lean comment/string/bypass scanning -> `skills/research-gate/scripts/symbolic_checks.py`
   - Windows Toast / local GPU / Proofline loader -> `extras/ops/ops_common.py`
+  - Primary-source Scientific Taste Constitution -> `skills/research-gate/references/scientific-taste.md` (`scripts/rds_taste.py`)
+  - All-in-one local Research Hub webpage -> `extras/ops/research_hub.py` (`rds hub`)
 
 ### Rule 3 — Formal Gates Over Word-Police, Positive Craft Over Bureaucracy
 - Skill docs teach positive craft with concrete before/after examples; ban invented bureaucratic status-code theater and defensive patch stacks.
@@ -69,7 +71,9 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 
 ```bash
 # 0. AI-first tool belt (`rds` CLI — AI invokes silently with zero manual paths; researcher just chats)
-rds status --ai                     # Compact <1.5KB JSON pulse: gates, top defects, requires_human & runnable cmd
+rds status --ai                     # 10-second Decision Card pulse: GOAL/BELIEFS, defects, requires_human & next step
+rds hub [--vault DIR] [--open]      # Build unified 4-tab local Research Hub webpage (00-科研指挥台.html, 0 LLM tokens)
+rds taste [-q QUERY] [--compact]    # Show primary-source Scientific Taste Constitution + un-truncated empirical anchors
 rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
 rds flow <falsify|verify|panel|map> # Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
 rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)
@@ -93,27 +97,25 @@ python scripts/doctor.py --env --no-tasks
 python scripts/check_routes.py --repo-only
 python scripts/sync_skills.py
 
-# 2. Proposition tree, formal checks, knowledge, data probes & optional ops shims (extras/ops/)
+# 2. Proposition tree, formal checks, knowledge, data probes & unified local ops (`extras/ops/`)
 python skills/research-gate/scripts/program.py check path/to/program.json --root .
 python skills/research-gate/scripts/program.py decompose path/to/program.json --id W3 --out-dir scratch/decomp_W3
+python skills/research-gate/scripts/program.py prior-art cards/001_example.md
 python skills/research-gate/scripts/formal_check.py --mode solve --py-module src/reference/model.py --z3-check proofs/bounds.py
-python skills/research-gate/scripts/program_board.py path/to/program.json --out board.html --knowledge <notes_dir>/知识库/_数据
-python skills/research-gate/scripts/colab_hub.py submit --gpus LOCAL,H100,A100 --script train.py --out-dir runs/exp1
-python skills/research-gate/scripts/nightly_vault.py --vault <notes_dir>
-python skills/research-gate/scripts/prior_art_check.py cards/001_example.md
-python skills/research-gate/scripts/data_shortcut_probe.py --train train.npz --eval eval.npz
+python extras/ops/research_hub.py --vault <notes_dir>
+python extras/ops/colab_hub.py submit --gpus LOCAL,H100,A100 --script train.py --out-dir runs/exp1
+python skills/research-gate/scripts/data_shortcut_probe.py --train train.npz --eval eval.npz --check-stall-history ledger/experiments.jsonl
 python skills/research-gate/scripts/knowledge.py search <notes_dir>/知识库/_数据/*.jsonl -q "query"
-python skills/research-gate/scripts/polish_check.py ledger/experiments.jsonl
 
-# 3. Worker dispatch, AST purity & archive bundle
+# 3. Worker dispatch, acceptance & SHA-256 handoff bundle
 python scripts/dispatch_gpt.py --repo . --task-id T1 --allow src/x.py --protect tests \
     --prompt-file task.md --pytest-target tests --ledger ledger/worker_experience.jsonl
-python skills/research-gate/scripts/accept_worker_deliverable.py --repo-root . --code-quality src/reference
-python skills/research-gate/scripts/handoff.py freeze PLAN.json --out PLAN.frozen.json
+python skills/research-gate/scripts/accept_worker_deliverable.py --repo-root . --allow src/reference
+python skills/research-gate/scripts/program.py freeze PLAN.json --out PLAN.frozen.json
 
-# 4. Manuscript tables, layout/PDF gate, theory gate & freeze review
-python skills/paper-write/scripts/verify_manuscript_formal.py --results-to-tex RESULTS.json --out-tex tables/auto_t1.tex
+# 4. Manuscript tables, layout/PDF gate, formal/theory gate & review
+python skills/paper-write/scripts/manuscript_formal.py --results-to-tex RESULTS.json --out-tex tables/auto_t1.tex
 python skills/paper-write/scripts/paper_gate.py path/to/paper --fix --compile --layout-check --render-pages
-python skills/paper-write/scripts/theory_gate.py path/to/paper --no-sorry
-python skills/paper-write/scripts/freeze_review.py --draft-dir draft --digest <sha256> --out-dir freeze/ --prior-audit audit.json
+python skills/paper-write/scripts/manuscript_formal.py path/to/paper --no-sorry
+python skills/paper-write/scripts/review_panel.py path/to/paper --mode freeze --out-dir freeze/
 ```

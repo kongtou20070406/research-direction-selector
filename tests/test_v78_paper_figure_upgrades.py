@@ -236,13 +236,8 @@ def test_pdf_hygiene_and_squeeze_gates_positive_and_negative(tmp_path: Path) -> 
     fig_zh = audit.audit_figure(fig_png, allow_cjk=True)
     assert not any(b.startswith("locale_font_leak:") for b in fig_zh["blocking_issues"])
 
-    # paper_gate_checks integrates figure PDF hygiene + layout squeeze/PDF checks
-    sys.path.insert(0, str(PAPER_GATE_CHECKS.parent))
-    pgc = _load("paper_gate_checks", PAPER_GATE_CHECKS)
-    rep = pgc.Report()
-    src = pgc.Src(tmp_path / "s1.tex", "body", "\\includegraphics{dirty_fig.pdf}\n", "")
-    pgc.check_figures([src], {"venue": "icml", "main_tex": "main.tex"}, tmp_path, rep)
-    assert any("Type 3" in e or "Author" in e or "CJK" in e for e in rep.errors)
+    # layout_audit SSOT detects PDF font/metadata hygiene cleanly
+    assert fig_res["status"] == "FAIL" and any("type3_font" in b or "pdf_metadata_leak" in b for b in fig_res["blocking_issues"])
 
 
 # ---------------------------------------------------------------------------

@@ -20,7 +20,7 @@
 
 RDS 让一位研究者与**主模型**（负责选题判断、机理推演、论文正文与视觉审美）并肩调度工程与独立审稿协作者（支持 Claude Code、Codex、Antigravity 等任意命令行代理），并用零 LLM token 的确定性脚本把住代码、理论与排版底线。
 
-> **适用范围与劝退提示：** RDS v7 面向开放性科学探索、机器学习机制/理论迭代以及 LaTeX + Python 科研流。它**不是**全自动盲目调参或刷榜工具——每次实验前都需要先和模型一起把可证伪假说和基线讲清楚。
+> **适用范围与劝退提示：** RDS v8 面向开放性科学探索、机器学习机制/理论迭代以及 LaTeX + Python 科研流。它**不是**全自动盲目调参或刷榜工具——每次实验前都需要先和模型一起把可证伪假说和基线讲清楚。
 
 ## 快速上手（无需后台钩子即可使用）
 
@@ -51,7 +51,7 @@ python scripts/bootstrap.py setup
 
 # 2. 或非交互一行装齐 Python 依赖组 + 配套工具包 + 零路径 `rds` 驾驶舱命令
 python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
-pip install -e ".[all]"   # 注册全局 `rds status` / `rds pitch` / `rds review` / `rds polish-start` / `rds gate` / `rds typeset` / `rds fig` / `rds bib` / `rds formal`
+pip install -e ".[all]"   # 注册全局 `rds status` / `rds hub` / `rds taste` / `rds flow` / `rds pitch` / `rds review` / `rds polish-start` / `rds gate` / `rds typeset` / `rds fig` / `rds bib` / `rds formal`
 
 # 3. 初始化第一个项目（probe / paper / program；--vault 笔记库为可选）
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
@@ -63,7 +63,7 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 |---|---|---|
 | “在卡上试试这个新机制” | `research-gate` 查历史禁区；`reference/` 写纯净 PyTorch，可选跑 Proofline 算下界，有空间再进 `engine/` | AST 纯净度 + 前向/反向数值等价 + 同配方多随机种子基线 |
 | “让独立审稿人核一下这条证明” | 并发启动只读审稿代理，只收可核验原始证据（不收口头结论） | Lean 4 / SymPy / Python 反例或纯 CPU 探针复核 |
-| “写第 X 节 / 切到顶会排版” | `paper-write` 三道人审闸门：Pitch 冷读对拍 → 证据/叙事硬分流 → 纯润色（待补数字用 `% gate-sorry` / `TBD` 登记） | `paper_gate --polish-diff` 润色防篡改、`review_panel --compare` 成对盲审、`theory_gate`、`--layout-check --render-pages` |
+| “写第 X 节 / 切到顶会排版” | `paper-write` 三道人审闸门：Pitch 冷读对拍 → 证据/叙事硬分流 → 纯润色（待补数字用 `% gate-sorry` / `TBD` 登记） | `paper_gate --polish-diff` 润色防篡改、`review_panel --compare` 成对盲审、`manuscript_formal`、`--layout-check --render-pages` |
 | “画一张机制主图” | 主模型直接设计并编写 Matplotlib/TikZ/HTML+SVG 绘图代码，从 `RESULTS.json` 绑定数字 | `save_clean_pdf()` / `render_html_svg.py` DOM 溢出探针 + `audit_figure_taste.py`（含 PDF Type 3 与双盲体检）+ 主模型终审 PNG |
 | “修一下双栏公式溢出和三线表，顺便按 ICML 压页” | 主模型先用 `layout_audit.py --snapshot-prose` 锁正文指纹，一次性成批修完 `.tex` 溢出并校验零改词 | `layout_audit.py` 行号定位 + PDF 撞框/孤立标题核查 + `--verify-prose` |
 | “这边拉蜂群干活，那边新开对话改论文” | `scripts/quota_router.py` 观测各会员消耗速率与配速状态（`CONSERVE`/`SURPLUS`，默认建议模式守住质量底线、遇 `429` 自动同档降级、按需显式外派 `auto:<tier>`；原生 `/swarm` 严控 `<= 1–2` 大脑）；`scripts/sessions.py` 登记并行会话与 worktree | 确定性路径/GPU 冲突拦截 + 先验收集成再清理工作区 |
@@ -78,17 +78,17 @@ python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 
 1. **主模型主见与独立判断（反迎合）：** 主模型先基于物理/数学机理形成独立判断，再看协作者输出或回应引导性追问；协作者只交可核验原始证据（测试、反例、Z3/Lean 证书），不替主模型拍板；遇到与已证实禁区或简洁性冲突的方案，主模型坦诚反驳并给出反例或替代路径。
 2. **代码纯净度与数值等价（`reference/` 与 `engine/` 分离）：** 核心模型用极简原生 PyTorch 留在 `reference/`（一分钟可逐行对应论文公式）；设备相关的 `Triton`/`CUDA`/`torch.compile` 提速算子隔离进 `engine/`，并强制通过前向与反向数值等价门禁。
-3. **理论简洁性与符号绑定：** 正文主定理先给两句直觉，控制 `<=5` 个活跃符号与 `<=5` 步主证明，并通过 `theory_gate.py` 校验 `code_ref` / `code_symbols` 与参考代码一一对应。
-4. **温和低打扰的可选钩子：** 可选的 `skill_router.py` 与 `experience_brief.py` 仅在启用时注入紧凑建议型上下文，不强行卡住日常问答，也不要求研究者手输内部命令。
+3. **理论绑定与原典科学品味：** 正文定理与表格由 `manuscript_formal.py` 机械核验 `RESULTS.json` 绑定、95% CI 方向与 `code_ref`；全舰队共享名人原典品味宪法（`rds taste`）与不截断的实证反默认锚点。
+4. **极低认知负担与一体式本地工作台：** 人类可见项目面压成 3 个文件（`GOAL.md`、`BELIEFS.md`、`RESULTS.json`），可选钩子只注入完整增量锚点，`rds hub` 一键生成离线四标签一体化本地网页（`00-科研指挥台.html`）。
 
 后续开发纲领（分层边界：核心 `scripts/`、领域 `skills/`、可选个人运维与协作 `extras/ops/` 与 `extras/collab/`，CI 体积预算与命令速查）见 [CHARTER.md](CHARTER.md)。
 
 ## 推荐搭配的开源生态工具
 
-RDS v7 专注于研究方向、工作流与确定性门禁，推荐与以下两个专精工具配合使用：
+RDS v8 专注于研究方向、工作流与确定性门禁，推荐与以下两个专精工具配合使用：
 
 - **[Proofline](https://github.com/kongtou20070406/proofline)** — *零 GPU PyTorch 性能预算器：在显式理想化 Roofline / 调度模型下输出 Z3 + Lean 4 机器核验时延下界证书。* 恰好卡在 `reference/` 与 `engine/` 之间：写任何 Triton/CUDA 核之前，先在 CPU 上算出算子的 `compute`/`memory`/`serial` 理论极限，确认真有优化空间再动手，省下大量盲目优化的时间。
-- **[Obelisk](https://github.com/tommy0103/obelisk)** — *跨会话、跨代理的本地 SQLite 原始证据检索引擎。* 与 RDS 的单轮轻量简报和 `handoff.py` 阶段封包互补，在上下文压缩或新开会话后迅速找回历史实验与讨论原文。
+- **[Obelisk](https://github.com/tommy0103/obelisk)** — *跨会话、跨代理的本地 SQLite 原始证据检索引擎。* 与 RDS 的单轮轻量简报和 `program.py freeze` 阶段封包互补，在上下文压缩或新开会话后迅速找回历史实验与讨论原文。
 
 ## 安装与部署
 
