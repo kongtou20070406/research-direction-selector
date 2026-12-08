@@ -9,12 +9,15 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -22,7 +25,8 @@ if str(HERE) not in sys.path:
 import ops_common  # noqa: E402
 from colab_hub_planning import (  # noqa: E402
     DEFAULT_IDLE_LEASE_SEC, LOCAL_IDLE_MAX_MEM_MIB, LOCAL_IDLE_MAX_UTIL, STRATEGIES,
-    _append_train_out_extra_pack, _shell_extra_pack, _shell_path, _vm_count,
+    _append_train_out_extra_pack, _extract_error_from_log, _shell_extra_pack, _shell_path, _vm_count,
+    effective_local_idle_mem_mib,
 )
 
 rds_profile = ops_common.load_rds_profile()
@@ -271,6 +275,7 @@ def _daemon_watch_mtimes(hub_script: Path | None = None) -> dict[str, int]:
     files = (
         Path(hub_script).resolve() if hub_script is not None else (HERE / "colab_hub.py"),
         HERE / "ops_common.py", HERE / "colab_hub_planning.py", HERE / "colab_hub_board.py",
+        HERE / "colab_runtime.py",
         HERE / "command_center.py", HERE / "vault_html.py",
         HERE / "vault_html_assets.py", HERE / "vault_html_views.py",
     )
@@ -373,6 +378,78 @@ def _build_colab_runner_args(
         if val:
             args.extend([flag, val])
     return args
+
+
+def _exec_local_process(job, log: Path, *, parent_dep=None) -> tuple[int, str]:
+    repo_root = Path(job["repo_root"])
+    out_dir = Path(job["out_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(repo_root / job["script"])]
+    script_args_val = job["script_args"] or ""
+    if parent_dep is not None and parent_dep["out_dir"] and "{train_out}" in script_args_val:
+        script_args_val = script_args_val.replace("{train_out}", parent_dep["out_dir"])
+    extra_args = shlex.split(script_args_val) if script_args_val else []
+    if not any(a == "--out-dir" or a.startswith("--out-dir=") for a in extra_args):
+        cmd.extend(["--out-dir", str(out_dir)])
+    cmd.extend(extra_args)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1",
+               RDS_OUT_DIR=str(out_dir), COLAB_OUT_DIR=str(out_dir))
+    if parent_dep is not None and parent_dep["out_dir"]:
+        env["COLAB_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
+        env["RDS_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("ab") as stream:
+        try:
+            proc = subprocess.Popen(cmd, cwd=repo_root, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=stream, stderr=subprocess.STDOUT, **_WIN_KW)
+            previous = signal.signal(signal.SIGTERM, lambda *_: proc.terminate()) if os.name != "nt" else None
+            try:
+                rc = proc.wait(timeout=job["timeout_sec"] or None)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                rc = 124
+            finally:
+                if previous is not None:
+                    signal.signal(signal.SIGTERM, previous)
+        except OSError as exc:
+            note = f"cannot launch local job: {exc}"
+            stream.write((note + "\n").encode("utf-8"))
+            return 1, note
+    return rc, _extract_error_from_log(log, rc, prefix="local")
+
+
+def _attach_impl(args, hub_dir, vault, *, valid_gpus, spawn_fn, now_fn):
+    if args.gpu not in valid_gpus:
+        raise ValueError(f"invalid Colab GPU tier: {args.gpu}")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", args.session):
+        raise ValueError(f"invalid session name: {args.session}")
+    rdir = args.remote_dir or f"/content/{args.session}"
+    job_id = f"job_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
+    keep_session = 1 if args.keep_gpu else 0
+    with _db(hub_dir) as db:
+        with db:
+            db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
+                          script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status,
+                          session, account, allocated_gpu, attempts, last_note, created_at, started_at,
+                          keep_session, idle_lease_sec, exclusive, workload_json, remote_dir)
+                          VALUES (?, ?, ?, ?, '', '', '', '', '', ?, ?, 'primary-first', 0, ?, 0, 'running',
+                                  ?, ?, ?, 1, 'attached existing session', ?, ?, ?, ?, 0, '{}', ?)""",
+                       (job_id, args.name or args.session, args.project or "external",
+                        str(Path.cwd()), str(args.out_dir.expanduser().resolve()), args.gpu,
+                        args.timeout, args.session, args.account, args.gpu, now_fn(), now_fn(),
+                        keep_session, args.idle_lease_sec, rdir))
+            if keep_session:
+                db.execute("""INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, last_heartbeat)
+                              VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session) DO UPDATE SET idle_since=NULL,
+                              last_heartbeat=excluded.last_heartbeat""",
+                           (args.session, args.account, args.gpu, args.idle_lease_sec, now_fn(), time.time()))
+            if not args.no_spawn:
+                pid = spawn_fn(hub_dir, vault, "_run-job", job_id, "--reattach").pid
+                db.execute("UPDATE jobs SET runner_pid=? WHERE id=?", (pid, job_id))
+        job = dict(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+    print(json.dumps(job, ensure_ascii=False) if args.json else
+          f"ATTACHED {job_id} session={args.session} account={args.account} gpu={args.gpu}")
+    return 0
 
 
 def _colab_proxy_tag() -> str:
@@ -510,7 +587,8 @@ def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, ren
     if local_live is not None:
         util = float(local_live.get("gpu_util", 0.0))
         used = float(local_live.get("mem_used_mib", 0.0))
-        lstatus = "running" if local_running else ("busy" if (util > LOCAL_IDLE_MAX_UTIL or used > LOCAL_IDLE_MAX_MEM_MIB) else "idle")
+        idle_cap = effective_local_idle_mem_mib(local_live, LOCAL_IDLE_MAX_MEM_MIB)
+        lstatus = "running" if local_running else ("busy" if (util > LOCAL_IDLE_MAX_UTIL or used > idle_cap) else "idle")
         local_gpu_state = {
             "name": local_live.get("name", "Local GPU"),
             "status": lstatus,
@@ -611,7 +689,7 @@ def _parser():
     for flag in ("--script", "--out-dir"):
         submit.add_argument(flag, type=Path, required=True)
     submit.add_argument("--repo-root", type=Path, default=Path.cwd())
-    for flag in ("--project", "--name", "--pack", "--extra-pack", "--data-files", "--pip", "--setup-cmd", "--script-args", "--after"):
+    for flag in ("--project", "--name", "--pack", "--extra-pack", "--data-files", "--pip", "--setup-cmd", "--script-args", "--after", "--after-any"):
         submit.add_argument(flag, default="")
     submit.add_argument("--then-eval", type=Path, default=None,
                         help="follow-up eval script auto-chained via --after onto the same warm GPU lease")

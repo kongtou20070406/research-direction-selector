@@ -30,10 +30,12 @@ probe_local_gpu = ops_common.probe_local_gpu
 _pid_alive = ops_common.pid_alive
 _lock = ops_common.file_lock
 
+import colab_runtime  # noqa: E402
 from colab_hub_planning import (  # noqa: E402
     COOLDOWN_ENTITLEMENT_SEC, COOLDOWN_NOGPU_BASE_SEC, COOLDOWN_SEVERE_BASE_SEC, CU_RATES,
     DEFAULT_IDLE_LEASE_SEC, DEFAULT_MAX_ALLOC_PER_HOUR, DEFAULT_MAX_PACK_MB, GPU_LIMITS,
-    LOCAL_IDLE_MAX_MEM_MIB, LOCAL_IDLE_MAX_UTIL, LOCAL_MAX_TEMP_C, LOCAL_VRAM_RESERVE_MIB,
+    GPU_RANK, LOCAL_IDLE_MAX_MEM_MIB, LOCAL_IDLE_MAX_UTIL, LOCAL_MAX_TEMP_C, LOCAL_VRAM_RESERVE_MIB,
+    MAX_PRELAUNCH_RETRIES, PRELAUNCH_RETRY_CODE,
     PROOFLINE_FIELDS, RETAIN_TIERS, STRATEGIES, _DETACH_NOTE_TOKENS, _PACK_IGNORE_DIRS,
     _alloc_rate_limited, _append_train_out_extra_pack, _check_launch_input_drift,
     _clean_cli_text, _compute_inputs_sha256, _estimate, _estimate_pack_bytes,
@@ -44,11 +46,11 @@ from colab_hub_planning import (  # noqa: E402
     _shell_extra_pack, _shell_path, _stage_data_files, _stage_extra_pack, _strip_ansi,
     _timestamp_age_sec, _to_wsl_path, _vm_count, _workload_vram, active_cooldowns,
     build_workload_profile, clear_gpu_cooldown, evaluate_lease_packing, evaluate_local_admission,
-    is_gpu_cooled_down, rank_accounts, record_gpu_failure,
+    is_gpu_cooled_down, lease_tier_admits, parse_depends_on, rank_accounts, record_gpu_failure,
 )
 from colab_hub_board import (  # noqa: E402
-    BOARD, RETIRING_LEASE, SCHEMA, _build_colab_runner_args, _colab_proxy_tag,
-    _daemon_watch_mtimes as _daemon_watch_mtimes_impl, _db,
+    BOARD, RETIRING_LEASE, SCHEMA, _attach_impl, _build_colab_runner_args, _colab_proxy_tag,
+    _daemon_watch_mtimes as _daemon_watch_mtimes_impl, _db, _exec_local_process,
     _install_daemon as _install_daemon_impl, _notify_completion, _parser, _redirect_log_file,
     _spawn_detached, _spawn_log_name, _total_vms, _unmanaged_vms, _write_atomic,
     _write_job_provenance, print_status, render_board as _render_board_impl,
@@ -74,7 +76,7 @@ GPUS = {"H100", "A100", "G4", "L4", "T4", "LOCAL"}
 LOCAL_ACCOUNT = "local"
 LOCAL_SESSION = "local_gpu"
 HEARTBEAT_INTERVAL_SEC = 480
-ALLOC_TIMEOUT_SEC = int(os.environ.get("COLAB_HUB_ALLOC_TIMEOUT_SEC", "120"))
+ALLOC_TIMEOUT_SEC = int(os.environ.get("COLAB_HUB_ALLOC_TIMEOUT_SEC", "60"))
 SIGNAL_DETACH_CODES = {129, 130, 143}
 POLL_DETACH_CODE = 75
 RECOVERY_DETACH_CODE = 76
@@ -214,7 +216,11 @@ def _bash(command):
     prefix = ['export PATH="$HOME/.local/bin:$PATH"']
     for var, executable in (("COLAB", "colab"), ("COLAB_POOL", "colab-pool"), ("COLAB_ACCOUNT_CLI", "colab-account")):
         prefix.append(f'export {var}="${{{var}:-$HOME/.local/bin/{executable}}}"')
-    proxy = os.environ.get("COLAB_PROXY") or rds_profile.profile_str("http_proxy", "")
+    proxy = (
+        os.environ.get("COLAB_PROXY")
+        or rds_profile.profile_str("colab_proxy", "")
+        or rds_profile.profile_str("http_proxy", "")
+    )
     for key in ("HTTP_PROXY", "HTTPS_PROXY"):
         if value := os.environ.get(key) or proxy:
             prefix.append(f"export {key}={shlex.quote(value)}")
@@ -239,6 +245,9 @@ def _remote_python(session, source):
 
 def _keepalive_session(session):
     """Return False for a missing session and None for a retryable failure."""
+    direct = colab_runtime.ping_session(session)
+    if direct is not None:
+        return direct
     try:
         result = _remote_python(session, 'print("KEEPALIVE")\n')
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -256,7 +265,7 @@ def probe_remote_gpu(session):
     query = ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,memory.free",
              "--format=csv,noheader,nounits"]
     try:
-        result = _remote_python(session, f"import subprocess\nsubprocess.run({query!r}, check=True)\n")
+        result = _remote_python(session, f"import subprocess\nprint(subprocess.check_output({query!r}, text=True).strip())\n")
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"Colab GPU probe {session} failed: {exc}", file=sys.stderr)
         return None
@@ -344,7 +353,10 @@ def _check_repeat_crash_breaker(hub_dir: Path, repo: Path, script: str, script_a
 
 
 def probe_session_alive(session, remote_dir=""):
-    """Check whether a remote Colab session still exists (used to auto-reattach after local restart)."""
+    """Check whether a remote Colab session still exists (fast lock-free HTTPS ping first)."""
+    direct = colab_runtime.ping_session(session)
+    if direct is not None:
+        return direct
     rdir = remote_dir or f"/content/{session}"
     check_py = (
         f"from pathlib import Path\n"
@@ -508,9 +520,13 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
     if not candidates:
         return None, None, "all accounts at capacity or below CU threshold"
     now_ts = time.time() if now_ts is None else now_ts
+    px = colab_runtime.check_colab_proxy_health()
+    if not px.get("ok"):
+        return None, None, f"proxy unhealthy ({px.get('error') or 'unreachable'}); skipping alloc cooldown"
     default_gap = "0" if "PYTEST_CURRENT_TEST" in os.environ else "15"
     gap_sec = float(os.environ.get("COLAB_HUB_ALLOC_GAP_SEC", default_gap))
     skipped_cd = []
+    consec_timeouts = 0
     for tier in colab_tiers:
         for account in candidates:
             if db is not None:
@@ -540,12 +556,16 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
                         time.sleep(3)
                         result = _pool_command(command)
             except subprocess.TimeoutExpired:
+                consec_timeouts += 1
                 if db is not None:
-                    record_gpu_failure(db, account, tier, "timeout", severe=True, now_ts=now_ts)
-                skipped_cd.append(f"{account}/{tier}(timeout)")
+                    record_gpu_failure(db, account, tier, "transport-timeout", transport=True, now_ts=now_ts)
+                skipped_cd.append(f"{account}/{tier}(transport-timeout)")
+                if consec_timeouts >= 2:
+                    return None, None, f"transport/proxy stalled ({consec_timeouts} consecutive timeouts; aborting tick)"
                 continue
             except OSError as exc:
                 return None, None, f"allocation {tier} on {account}: {exc}"
+            consec_timeouts = 0
             if result.returncode == 0:
                 if account_last_alloc is not None:
                     account_last_alloc[account] = time.time()
@@ -631,7 +651,7 @@ def _has_queued_dependent(db, job_id, *, exclude_job_id=None):
     for row in db.execute("SELECT id, depends_on FROM jobs WHERE status='queued' AND depends_on != ''"):
         if exclude_job_id and row["id"] == exclude_job_id:
             continue
-        if any(d.strip() == job_id for d in row["depends_on"].split(",") if d.strip()):
+        if any(dep_id == job_id for _, dep_id in parse_depends_on(row["depends_on"])):
             return True
     return False
 
@@ -645,7 +665,7 @@ def _has_pending_chain_dependent(db, session):
     if not parents:
         return False
     for (raw_deps,) in db.execute("SELECT depends_on FROM jobs WHERE status='queued' AND depends_on != ''"):
-        if any(d.strip() in parents for d in raw_deps.split(",") if d.strip()):
+        if any(dep_id in parents for _, dep_id in parse_depends_on(raw_deps)):
             return True
     return False
 
@@ -654,7 +674,9 @@ def _done_dependency(db, job):
     raw = str(job["depends_on"] if "depends_on" in job.keys() else "").strip()
     if not raw:
         return None
-    for dep_id in (d.strip() for d in raw.split(",") if d.strip()):
+    for mode, dep_id in parse_depends_on(raw):
+        if mode != "ok":
+            continue
         row = db.execute("SELECT * FROM jobs WHERE id=? AND status='done'", (dep_id,)).fetchone()
         if row is not None:
             return row
@@ -725,7 +747,7 @@ def _find_lease(db, job, accounts):
     tiers = job["gpus"].split(",")
     for lease in leases:
         gpu, session = lease["gpu"], lease["session"]
-        if gpu not in tiers and not (gpu in RETAIN_TIERS and candidate.get("pack_high_gpu", True)):
+        if not lease_tier_admits(gpu, tiers, pack_high_gpu=bool(candidate.get("pack_high_gpu", True))):
             continue
         idle = lease["idle_since"]
         if idle is not None and (idle == RETIRING_LEASE or time.time() - idle >= lease["idle_lease_sec"]):
@@ -735,9 +757,14 @@ def _find_lease(db, job, accounts):
                                           (session,))]
         admits, note = evaluate_lease_packing(gpu, existing, candidate)
         if admits:
-            live_ok, live_note = _live_packing_headroom(candidate, probe_remote_gpu(session))
+            live_metrics = probe_remote_gpu(session)
+            live_ok, live_note = _live_packing_headroom(candidate, live_metrics, require_live=True)
             if not live_ok:
                 admits, note = False, live_note
+                if live_metrics is None and not existing and probe_session_alive(session) is False:
+                    if guard_session_stop_or_retire(other_running=bool(existing)):
+                        with db:
+                            db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, session))
             elif existing:
                 note = live_note
         if admits:
@@ -826,18 +853,17 @@ def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_worker
 
 
 def _dependency_state(db, job):
-    raw = str(job["depends_on"] if "depends_on" in job.keys() else "").strip()
-    if not raw:
+    deps = parse_depends_on(job["depends_on"] if "depends_on" in job.keys() else "")
+    if not deps:
         return "ready", ""
-    deps = [d.strip() for d in raw.split(",") if d.strip()]
-    for dep_id in deps:
+    for mode, dep_id in deps:
         row = db.execute("SELECT status FROM jobs WHERE id=?", (dep_id,)).fetchone()
         if row is None:
             return "blocked", f"dependency {dep_id} not found"
         st = row["status"]
         if st in {"queued", "running"}:
             return "wait", f"waiting on {dep_id} ({st})"
-        if st != "done":
+        if mode == "ok" and st != "done":
             return "blocked", f"dependency {dep_id} {st}"
     return "ready", ""
 
@@ -880,6 +906,8 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
         total = _total_vms(pool, running)
         local_metrics = probe_local_gpu() if any("LOCAL" in j["gpus"].split(",") for j in queued_jobs) else None
         account_last_alloc = {}
+        failed_allocs_in_tick = 0
+        max_failed_allocs = int(os.environ.get("COLAB_HUB_MAX_FAILED_ALLOC_PER_TICK", "0" if "PYTEST_CURRENT_TEST" in os.environ else "2"))
         for job in queued_jobs:
             dep_kind, dep_note = _dependency_state(db, job)
             if dep_kind == "wait":
@@ -919,14 +947,18 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                                        note, spawn_workers, reuse=True):
                     continue
                 if total < cap:
-                    candidates = rank_accounts(pool, hub_running_counts=running, strategy=job["strategy"])
-                    name = re.sub(r"[^A-Za-z0-9_]+", "_", job["name"])[:16]
-                    session = job["session"] or f"hub_{name}_{job['id'][-6:]}"
-                    account, gpu, note = _allocate(job, candidates, session, db=db, account_last_alloc=account_last_alloc)
-                    if account and _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers):
-                        running[account] = _vm_count(accounts[account], running) + 1
-                        total += 1
-                        continue
+                    if max_failed_allocs > 0 and failed_allocs_in_tick >= max_failed_allocs:
+                        note = f"deferred to next tick after {failed_allocs_in_tick} failed alloc probe(s)"
+                    else:
+                        candidates = rank_accounts(pool, hub_running_counts=running, strategy=job["strategy"])
+                        name = re.sub(r"[^A-Za-z0-9_]+", "_", job["name"])[:16]
+                        session = job["session"] or f"hub_{name}_{job['id'][-6:]}"
+                        account, gpu, note = _allocate(job, candidates, session, db=db, account_last_alloc=account_last_alloc)
+                        if account and _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers):
+                            running[account] = _vm_count(accounts[account], running) + 1
+                            total += 1
+                            continue
+                        failed_allocs_in_tick += 1
                 else:
                     note = f"global session cap {cap} reached"
             else:
@@ -1118,6 +1150,37 @@ def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
                             (detach_note, job_id, observed_pid),
                         )
         return rc
+    if rc == PRELAUNCH_RETRY_CODE and int(job["attempts"] or 0) <= MAX_PRELAUNCH_RETRIES:
+        requeue_note = f"prelaunch transport/start failed ({rc}); auto-requeued ({job['attempts']}/{MAX_PRELAUNCH_RETRIES}): {note}"[:240]
+        stop_broken = False
+        with _db(hub_dir) as db:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                cur_row = db.execute("SELECT status, runner_pid FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if cur_row and guard_watcher_cas(
+                    status_is_running=(cur_row["status"] == "running"),
+                    current_pid_is_null=(cur_row["runner_pid"] is None),
+                    current_pid_eq_actor=(cur_row["runner_pid"] == my_pid),
+                    is_initial_claim=False,
+                ):
+                    changed = db.execute(
+                        "UPDATE jobs SET status='queued', session=NULL, account=NULL, allocated_gpu=NULL, "
+                        "runner_pid=NULL, reattach_pending=0, started_at=NULL, last_note=? "
+                        "WHERE id=? AND status='running' AND runner_pid IS ?",
+                        (requeue_note, job_id, cur_row["runner_pid"]),
+                    ).rowcount
+                    if changed and job["session"] and job["allocated_gpu"] != "LOCAL":
+                        other_running = bool(
+                            db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)).fetchone()
+                        )
+                        if guard_session_stop_or_retire(other_running=other_running):
+                            if leased:
+                                db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                            else:
+                                stop_broken = True
+        if stop_broken:
+            _stop_session(job["session"])
+        return rc
     with _db(hub_dir) as db:
         cur_owner = db.execute("SELECT runner_pid, status FROM jobs WHERE id=?", (job_id,)).fetchone()
     if not cur_owner or not guard_watcher_cas(
@@ -1178,43 +1241,7 @@ def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
 
 
 def _run_local_job(hub_dir, vault, job, *, parent_dep=None):
-    repo_root = Path(job["repo_root"])
-    out_dir = Path(job["out_dir"])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(repo_root / job["script"])]
-    script_args_val = job["script_args"] or ""
-    if parent_dep is not None and parent_dep["out_dir"] and "{train_out}" in script_args_val:
-        script_args_val = script_args_val.replace("{train_out}", parent_dep["out_dir"])
-    extra_args = shlex.split(script_args_val) if script_args_val else []
-    if not any(a == "--out-dir" or a.startswith("--out-dir=") for a in extra_args):
-        cmd.extend(["--out-dir", str(out_dir)])
-    cmd.extend(extra_args)
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1",
-               RDS_OUT_DIR=str(out_dir), COLAB_OUT_DIR=str(out_dir))
-    if parent_dep is not None and parent_dep["out_dir"]:
-        env["COLAB_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
-        env["RDS_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
-    log = hub_dir / "logs" / f"{job['id']}.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    launch_err = False
-    with log.open("ab") as stream:
-        try:
-            proc = subprocess.Popen(cmd, cwd=repo_root, env=env, stdin=subprocess.DEVNULL,
-                                    stdout=stream, stderr=subprocess.STDOUT, **_WIN_KW)
-            previous = signal.signal(signal.SIGTERM, lambda *_: proc.terminate()) if os.name != "nt" else None
-            try:
-                rc = proc.wait(timeout=job["timeout_sec"] or None)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                rc = 124
-            finally:
-                if previous is not None:
-                    signal.signal(signal.SIGTERM, previous)
-        except OSError as exc:
-            rc, note, launch_err = 1, f"cannot launch local job: {exc}", True
-            stream.write((note + "\n").encode("utf-8"))
-    if not launch_err:
-        note = _extract_error_from_log(log, rc, prefix="local")
+    rc, note = _exec_local_process(job, hub_dir / "logs" / f"{job['id']}.log", parent_dep=parent_dep)
     with _db(hub_dir) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -1244,37 +1271,7 @@ def _status(hub_dir, vault, *, refresh=False, render_dashboard=True):
 
 
 def _attach(args, hub_dir, vault):
-    if args.gpu not in (GPUS - {"LOCAL"}):
-        raise ValueError(f"invalid Colab GPU tier: {args.gpu}")
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", args.session):
-        raise ValueError(f"invalid session name: {args.session}")
-    rdir = args.remote_dir or f"/content/{args.session}"
-    job_id = f"job_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}"
-    keep_session = 1 if args.keep_gpu else 0
-    with _db(hub_dir) as db:
-        with db:
-            db.execute("""INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages,
-                          script_args, out_dir, gpus, strategy, priority, timeout_sec, max_wait_sec, status,
-                          session, account, allocated_gpu, attempts, last_note, created_at, started_at,
-                          keep_session, idle_lease_sec, exclusive, workload_json, remote_dir)
-                          VALUES (?, ?, ?, ?, '', '', '', '', '', ?, ?, 'primary-first', 0, ?, 0, 'running',
-                                  ?, ?, ?, 1, 'attached existing session', ?, ?, ?, ?, 0, '{}', ?)""",
-                       (job_id, args.name or args.session, args.project or "external",
-                        str(Path.cwd()), str(args.out_dir.expanduser().resolve()), args.gpu,
-                        args.timeout, args.session, args.account, args.gpu, _now(), _now(),
-                        keep_session, args.idle_lease_sec, rdir))
-            if keep_session:
-                db.execute("""INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, last_heartbeat)
-                              VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session) DO UPDATE SET idle_since=NULL,
-                              last_heartbeat=excluded.last_heartbeat""",
-                           (args.session, args.account, args.gpu, args.idle_lease_sec, _now(), time.time()))
-            if not args.no_spawn:
-                pid = _spawn(hub_dir, vault, "_run-job", job_id, "--reattach").pid
-                db.execute("UPDATE jobs SET runner_pid=? WHERE id=?", (pid, job_id))
-        job = dict(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
-    print(json.dumps(job, ensure_ascii=False) if args.json else
-          f"ATTACHED {job_id} session={args.session} account={args.account} gpu={args.gpu}")
-    return 0
+    return _attach_impl(args, hub_dir, vault, valid_gpus=(GPUS - {"LOCAL"}), spawn_fn=_spawn, now_fn=_now)
 
 
 def _daemon_alive(pid_file):
@@ -1557,10 +1554,12 @@ def _submit(args, hub_dir, vault):
     exclusive_val = 1 if (args.exclusive or stage == "stage2") else 0
     workload = build_workload_profile(args)
     workload["stage"] = stage
-    depends_on = ",".join(d.strip() for d in (args.after or "").split(",") if d.strip())
+    dep_tokens = [d.strip() for d in (args.after or "").split(",") if d.strip()]
+    dep_tokens.extend(f"any:{d.strip()}" for d in (getattr(args, "after_any", "") or "").split(",") if d.strip())
+    depends_on = ",".join(dep_tokens)
     if depends_on:
         with _db(hub_dir) as db:
-            for dep_id in depends_on.split(","):
+            for _, dep_id in parse_depends_on(depends_on):
                 if not db.execute("SELECT 1 FROM jobs WHERE id=?", (dep_id,)).fetchone():
                     raise ValueError(f"--after dependency job not found: {dep_id}")
     keep_session = -1 if args.keep_gpu is None else int(args.keep_gpu)

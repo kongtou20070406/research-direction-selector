@@ -165,6 +165,20 @@ PY
   run_session_with_timeout "$limit" exec --timeout "$limit" -f "$TMP_WORK/control.py"
 }
 
+download_resilient() {
+  local remote_path=$1 local_path=$2
+  local runtime_py="$SCRIPT_DIR/colab_runtime.py"
+  if [[ -f "$runtime_py" && "${COLAB_RUNNER_DIRECT_HTTP:-1}" != "0" ]]; then
+    local acct_flags=()
+    if [[ -n "$TARGET_ACCOUNT" ]]; then acct_flags=(--account "$TARGET_ACCOUNT"); fi
+    if "$PYTHON_BIN" -E -s -X utf8 -B "$runtime_py" download --session "$SESSION" "${acct_flags[@]}" \
+         --remote "$remote_path" --local "$local_path" --timeout 60 --retries 3 >/dev/null 2>&1 && [[ -s "$local_path" ]]; then
+      return 0
+    fi
+  fi
+  run_session_with_timeout 180 download "$remote_path" "$local_path"
+}
+
 salvage_before_stop() {
   [[ "$SESSION_ALLOCATED" == 1 && "$RESULTS_FETCHED" == 0 && "$SALVAGE_DONE" == 0 ]] || return 0
   SALVAGE_DONE=1
@@ -242,19 +256,17 @@ cleanup() {
     rm -rf -- "$TMP_WORK"
     exit "$rc"
   fi
-  if [[ "$SESSION_ALLOCATED" == 1 && "$RESULTS_FETCHED" == 0 ]]; then
+  if [[ "$SESSION_ALLOCATED" == 1 && "$RESULTS_FETCHED" == 0 && "$WORKER_LAUNCHED" == 1 ]]; then
     if ! salvage_before_stop; then
       printf '[colab_runner] Artifact recovery failed for %s\n' "$SESSION" >&2
-      if [[ "$WORKER_LAUNCHED" == 1 ]]; then
-        printf '[colab_runner] Keeping remote workdir/session %s intact so artifacts can be recovered via --reattach\n' "$SESSION" >&2
-        rm -rf -- "$TMP_WORK"
-        exit 76
-      fi
+      printf '[colab_runner] Keeping remote workdir/session %s intact so artifacts can be recovered via --reattach\n' "$SESSION" >&2
+      rm -rf -- "$TMP_WORK"
+      exit 76
     fi
   fi
   if [[ "$SESSION_ALLOCATED" == 1 && "$SESSION_STOPPED" == 0 ]]; then
     if [[ "$KEEP_SESSION" == 1 ]]; then
-      if ! cleanup_remote_workdir; then
+      if [[ "$WORKER_LAUNCHED" == 1 ]] && ! cleanup_remote_workdir; then
         printf '[colab_runner] Remote cleanup failed for %s\n' "$REMOTE" >&2
         if (( rc < 125 )); then rc=125; fi
       fi
@@ -602,19 +614,22 @@ if __name__ == "__main__":
     run()
 PY
 
-"$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" "$SETUP_CMD" "$TRAIN_OUT_REMOTE" > "$TMP_WORK/start.py" <<'PY'
+build_start_script() {
+  local bundle_path=$1
+  "$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" "$SETUP_CMD" "$TRAIN_OUT_REMOTE" "$bundle_path" > "$TMP_WORK/start.py" <<'PY'
 import json
 from pathlib import Path
 import shlex
 import sys
 
-worker, remote, script, extra, packages, setup_cmd, train_out_remote = sys.argv[1:]
+worker, remote, script, extra, packages, setup_cmd, train_out_remote, bundle_path = sys.argv[1:]
 print(f"remote = {remote!r}")
+print(f"bundle_path = {bundle_path!r}")
 print(f"train_out_remote = {train_out_remote!r}")
 print(f"worker_source = {Path(worker).read_text(encoding='utf-8')!r}")
 print(f"config = {json.dumps([script, shlex.split(extra), shlex.split(packages), setup_cmd])!r}")
 PY
-cat >> "$TMP_WORK/start.py" <<'PY'
+  cat >> "$TMP_WORK/start.py" <<'PY'
 from pathlib import Path
 import shutil
 import subprocess
@@ -623,7 +638,7 @@ import tarfile
 
 root = Path(remote)
 root.mkdir(parents=True, exist_ok=True)
-with tarfile.open(root.with_name(f"{root.name}_bundle.tar.gz")) as bundle:
+with tarfile.open(bundle_path) as bundle:
     bundle.extractall(root, filter="data")
 if train_out_remote and Path(train_out_remote).is_dir() and not (root / "train_out").exists():
     try:
@@ -639,6 +654,50 @@ with (root / "run.log").open("ab") as log:
 (root / "worker.pid").write_text(str(proc.pid), encoding="utf-8")
 print(f"Started worker {proc.pid}", flush=True)
 PY
+}
+
+upload_bundle_resilient() {
+  local local_tar=$1 default_remote=$2 bundle_sha=$3
+  local runtime_py="$SCRIPT_DIR/colab_runtime.py" out_json resolved="" attempt=1
+  if [[ -f "$runtime_py" && "${COLAB_RUNNER_DIRECT_HTTP:-1}" != "0" ]]; then
+    local acct_flags=()
+    if [[ -n "$TARGET_ACCOUNT" ]]; then acct_flags=(--account "$TARGET_ACCOUNT"); fi
+    if out_json=$("$PYTHON_BIN" -E -s -X utf8 -B "$runtime_py" upload --session "$SESSION" "${acct_flags[@]}" \
+         --local "$local_tar" --remote "$default_remote" --cache-sha "$bundle_sha" --timeout 45 --retries 3 2>/dev/null); then
+      resolved=$("$PYTHON_BIN" -E -s -X utf8 -B -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get('remote_path',''))" "$out_json" 2>/dev/null || true)
+      if [[ -n "$resolved" ]]; then
+        printf '%s' "$resolved"
+        return 0
+      fi
+    fi
+  fi
+  for attempt in 1 2 3; do
+    if run_session_with_timeout 60 upload "$local_tar" "$default_remote"; then
+      printf '%s' "$default_remote"
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      printf '[colab_runner] Upload attempt %d failed for %s; retrying...\n' "$attempt" "$SESSION" >&2
+      sleep "$((attempt * 3))"
+    fi
+  done
+  local tar_bytes
+  tar_bytes=$(wc -c < "$local_tar" 2>/dev/null || echo 99999999)
+  if (( tar_bytes <= 2097152 )); then
+    printf '[colab_runner] Direct/CLI upload failed; trying inline exec base64 fallback (%d bytes)\n' "$tar_bytes" >&2
+    "$PYTHON_BIN" -E -s -X utf8 -B - "$local_tar" "$default_remote" > "$TMP_WORK/upload_b64.py" <<'PY'
+import base64, pathlib, sys
+src, dst = sys.argv[1], sys.argv[2]
+b64 = base64.b64encode(pathlib.Path(src).read_bytes()).decode("ascii")
+print(f"import base64, pathlib\np = pathlib.Path({dst!r})\np.parent.mkdir(parents=True, exist_ok=True)\np.write_bytes(base64.b64decode({b64!r}))\nprint('UPLOAD_OK', p.stat().st_size)")
+PY
+    if run_session_with_timeout 60 exec --timeout 45 -f "$TMP_WORK/upload_b64.py"; then
+      printf '%s' "$default_remote"
+      return 0
+    fi
+  fi
+  return 1
+}
 
 alloc_start=$SECONDS
 if [[ "$ADOPT_SESSION" == 1 ]]; then SESSION_ALLOCATED=1; fi
@@ -662,10 +721,21 @@ if [[ -n "$REMOTE_DIR" ]]; then
 from pathlib import Path
 Path("$REMOTE").parent.mkdir(parents=True, exist_ok=True)
 PY
-  run_session_with_timeout 60 exec --timeout 45 -f "$TMP_WORK/prepare.py"
+  if ! run_session_with_timeout 60 exec --timeout 45 -f "$TMP_WORK/prepare.py"; then
+    printf '[colab_runner] Pre-launch remote directory prepare failed on %s\n' "$SESSION" >&2
+    exit 74
+  fi
 fi
-run_session_with_timeout 180 upload "$TAR_PATH" "${REMOTE}_bundle.tar.gz"
-run_session_with_timeout 120 exec --timeout 90 -f "$TMP_WORK/start.py"
+BUNDLE_SHA=$("$PYTHON_BIN" -E -s -X utf8 -B -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$TAR_PATH")
+if ! REMOTE_BUNDLE=$(upload_bundle_resilient "$TAR_PATH" "${REMOTE}_bundle.tar.gz" "$BUNDLE_SHA"); then
+  printf '[colab_runner] Pre-launch bundle upload failed after retries on %s\n' "$SESSION" >&2
+  exit 74
+fi
+build_start_script "$REMOTE_BUNDLE"
+if ! run_session_with_timeout 90 exec --timeout 75 -f "$TMP_WORK/start.py"; then
+  printf '[colab_runner] Pre-launch worker start failed on %s\n' "$SESSION" >&2
+  exit 74
+fi
 WORKER_LAUNCHED=1
 else
   if [[ "$USE_POOL" == 1 ]]; then command -v "$COLAB_POOL" >/dev/null || fail "colab-pool not found"
@@ -710,7 +780,7 @@ while true; do
   fi
   if [[ -n "$sync" && "$sync" != "$last_sync" ]]; then
     mkdir -p "$OUT_ABS/_checkpoints"
-    if run_session_with_timeout 180 download "${REMOTE}_checkpoints.tar.gz" "$TMP_WORK/checkpoints.tar.gz" &&
+    if download_resilient "${REMOTE}_checkpoints.tar.gz" "$TMP_WORK/checkpoints.tar.gz" &&
       tar -xzf "$TMP_WORK/checkpoints.tar.gz" -C "$OUT_ABS/_checkpoints"; then
       last_sync=$sync
     else
@@ -733,7 +803,7 @@ while true; do
   sleep "$delay"
 done
 
-if run_session_with_timeout 180 download "${REMOTE}_runs_out.tar.gz" "$TMP_WORK/runs_out.tar.gz" &&
+if download_resilient "${REMOTE}_runs_out.tar.gz" "$TMP_WORK/runs_out.tar.gz" &&
    [[ -s "$TMP_WORK/runs_out.tar.gz" ]] &&
    tar -xzf "$TMP_WORK/runs_out.tar.gz" -C "$OUT_ABS"; then
   RESULTS_FETCHED=1

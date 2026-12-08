@@ -71,6 +71,7 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 # 0. AI-first tool belt (`rds` CLI — AI invokes silently with zero manual paths; researcher just chats)
 rds status --ai                     # Compact <1.5KB JSON pulse: gates, top defects, requires_human & runnable cmd
 rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
+rds flow <falsify|verify|panel|map> # Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
 rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)
 rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS alerts, advisory default + 429 failover)

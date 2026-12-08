@@ -25,6 +25,7 @@ ROLE_ALIASES = frozenset({
     "editorial-worker",
     "typeset-worker",
     "cross-family-reviewer",
+    "pi-worker",
     "lead",
     "monitor",
 })
@@ -277,6 +278,25 @@ def codex_executable() -> list[str]:
 
 def claude_executable() -> list[str]:
     return [shutil.which("claude") or "claude"]
+
+
+def pi_executable() -> list[str]:
+    """Resolve the pi coding-agent CLI directly to [node, cli.js] on Windows to avoid .CMD shim issues."""
+    explicit = os.environ.get("RDS_PI_BIN", "").strip()
+    if explicit:
+        return [explicit]
+    exe = shutil.which("pi") or "pi"
+    if os.name == "nt" and Path(exe).suffix.lower() in {"", ".cmd", ".bat"}:
+        base = Path(exe).parent
+        for rel in (
+            "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+        ):
+            entry = base / rel
+            if entry.is_file():
+                node = shutil.which("node") or "node"
+                return [node, str(entry)]
+    return [exe]
 
 
 def is_unmapped_role(model_or_role: str) -> bool:
