@@ -741,6 +741,7 @@ def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
             "goal": research_hub_md.extract_goal_line(root) if has_goal_md and root else "",
             "has_goal_md": has_goal_md,
             "goal_md_text": goal_md_text,
+            "goal_criteria": research_hub_md.extract_goal_criteria_with_progress(goal_md_text, root if is_root_owner else None),
             "north_star": "",
             "focus": focus,
             "notebook_highlights": research_hub_md.extract_notebook_highlights(root if is_root_owner else None),
@@ -838,6 +839,9 @@ def _load_programs(projects: list[dict]) -> list[dict]:
         by_path[rp] = {
             "project": pr["name"],
             "north_star": ns_text,
+            "has_goal_md": bool(pr.get("has_goal_md")),
+            "goal_md_text": str(pr.get("goal_md_text") or ""),
+            "goal_criteria": pr.get("goal_criteria") or {},
             "focus_ids": focus_ids,
             "focus_note": focus_note,
             "counts": research_hub_md.count_four_state(props),

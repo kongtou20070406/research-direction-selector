@@ -137,6 +137,23 @@ const $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = (n, d=1) => (n == null || Number.isNaN(Number(n))) ? '—' : Number(n).toLocaleString('zh-CN', {minimumFractionDigits:d, maximumFractionDigits:d});
 
+const mdInline = s => {
+  let t = esc(s);
+  t = t.replace(/\$([^$\n]+)\$/g, (_, m) => {
+    const clean = m
+      .replace(/\\mathcal\s*\{?([A-Za-z])\}?/g, '<i>$1</i>')
+      .replace(/\\text\{([^}]+)\}/g, '$1')
+      .replace(/\\subseteq/g, '⊆').replace(/\\neq/g, '≠').replace(/\\le/g, '≤').replace(/\\ge/g, '≥')
+      .replace(/\\times/g, '×').replace(/\\theta/g, 'θ').replace(/\\lambda/g, 'λ').replace(/\\sigma/g, 'σ')
+      .replace(/\\rho/g, 'ρ').replace(/\\alpha/g, 'α').replace(/\\beta/g, 'β').replace(/\\gamma/g, 'γ')
+      .replace(/\\,/g, ' ').replace(/_\{([^}]+)\}/g, '<sub>$1</sub>').replace(/_([A-Za-z0-9θλ])/g, '<sub>$1</sub>')
+      .replace(/\^\{([^}]+)\}/g, '<sup>$1</sup>').replace(/\^([A-Za-z0-9])/g, '<sup>$1</sup>');
+    return `<span style="font-family:Georgia,serif;font-style:italic">${clean}</span>`;
+  });
+  t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  t = t.replace(/`([^`]+)`/g, '<code class="mono" style="font-size:.9em;background:rgba(128,128,128,.14);padding:1px 4px;border-radius:4px">$1</code>');
+  return t;
+};
 const savedTheme = localStorage.getItem('rds_hub_theme');
 if (savedTheme === 'dark') document.documentElement.dataset.theme = 'dark';
 $('#theme-btn').onclick = () => {
@@ -278,6 +295,15 @@ function renderOverview() {
 
   const activeProjects = D.projects.filter(p => p.status === 'active');
   const archivedProjects = D.projects.filter(p => p.status !== 'active');
+  const renderCriteriaStrip = gc => {
+    const conds = gc?.conditions || [];
+    if (!conds.length) return '';
+    return `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${conds.map(c => {
+      const pct = c.pct != null ? `${Number(c.pct).toFixed(1)}%` : '';
+      const tone = c.pct == null ? 'info' : (c.pct >= 60 ? 'ok' : (c.pct >= 40 ? 'warn' : 'err'));
+      return `<span class="tag ${tone}" title="${esc(c.summary || c.title)}"><b>${esc(c.code)}</b> ${esc(c.label.split('（')[0])}${pct ? ' · ' + esc(pct) : ''}</span>`;
+    }).join('')}</div>`;
+  };
   const renderProj = p => `<div class="proj-card ${p.days_left != null && p.days_left <= 30 ? 'urgent' : ''}">
     <div class="proj-title">
       <h3>${esc(p.name)}</h3>
@@ -287,7 +313,7 @@ function renderOverview() {
       </div>
     </div>
     ${p.description ? `<div class="muted" style="font-size:12.5px">${esc(p.description)}</div>` : ''}
-    ${(p.north_star || p.goal) ? `<div class="proj-focus" style="border-left:3px solid var(--ok,#22c55e);padding-left:10px;background:rgba(34,197,94,.07)"><b>🎯 北极星 / GOAL：</b>${esc(p.north_star || p.goal)}</div>` : ''}
+    ${(p.north_star || p.goal) ? `<div class="proj-focus" style="border-left:3px solid var(--ok,#22c55e);padding-left:10px;background:rgba(34,197,94,.07)"><b>🎯 北极星 / GOAL：</b>${esc(p.north_star || p.goal)}${renderCriteriaStrip(p.goal_criteria)}</div>` : ''}
     ${p.focus ? `<div class="proj-focus"><b>当前主攻：</b>${esc(p.focus)}</div>` : ''}
     ${p.has_goal_md && p.goal_md_text ? `<details class="drawer" style="margin-top:8px"><summary>展开完整 GOAL.md 原文</summary><pre style="white-space:pre-wrap;font-family:inherit;font-size:12.5px;line-height:1.65;margin:8px 0 0;max-height:420px;overflow:auto">${esc(p.goal_md_text)}</pre></details>` : ''}
     ${p.constraints.length ? `<ul class="proj-list">${p.constraints.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
@@ -380,12 +406,30 @@ function renderTree() {
         <span class="muted" style="font-size:12px">已证实 ${confirmed} · 待证 ${unproven} · 证伪 ${falsified}${ood ? ' · 超域 ' + ood : ''} / ${pg.propositions.length}</span>
       </div>
       <div class="card-b">
-        ${pg.north_star ? `<div class="proj-focus" style="margin-bottom:12px;border-left:3px solid var(--ok,#22c55e);padding:8px 12px;background:rgba(34,197,94,.07);border-radius:6px;font-size:13px"><b>🎯 北极星 / GOAL：</b>${esc(pg.north_star)}</div>` : ''}
+        ${pg.north_star ? `<div class="proj-focus" style="margin-bottom:12px;border-left:3px solid var(--ok,#22c55e);padding:10px 12px;background:rgba(34,197,94,.07);border-radius:6px;font-size:13px"><b>🎯 北极星 / GOAL：</b>${esc(pg.north_star)}</div>` : ''}
+        ${(pg.goal_criteria?.conditions?.length) ? `<div style="margin-bottom:12px">
+          ${(pg.goal_criteria.summary || []).filter(s => !s.label.includes('条件进度')).map(s => `<div class="muted" style="font-size:12.5px;margin-bottom:5px;line-height:1.55"><b>${esc(s.label)}：</b>${mdInline(s.text)}</div>`).join('')}
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:10px;margin-top:8px">
+            ${pg.goal_criteria.conditions.map(c => {
+              const pct = c.pct != null ? Number(c.pct) : null;
+              const tone = pct == null ? 'info' : (pct >= 60 ? 'ok' : (pct >= 40 ? 'warn' : 'err'));
+              return `<div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--surface-2,rgba(255,255,255,.02))">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px">
+                  <span style="min-width:0"><span class="mono" style="font-weight:700">${esc(c.code)}</span> <b style="font-size:13px">${esc(c.label)}</b></span>
+                  ${pct != null ? `<span class="tag ${tone} mono" style="white-space:nowrap;flex-shrink:0">${pct.toFixed(1)}%${c.fraction ? ' · ' + esc(c.fraction) : ''}</span>` : ''}
+                </div>
+                ${pct != null ? `<div class="mini-track" style="margin:4px 0 7px"><div class="mini-fill ${pct >= 60 ? 'ok' : ''}" style="width:${Math.min(100, Math.max(0, pct)).toFixed(1)}%"></div></div>` : ''}
+                ${c.summary ? `<div class="muted" style="font-size:12.2px;line-height:1.55">${mdInline(c.summary)}</div>` : ''}
+              </div>`;
+            }).join('')}
+          </div>
+        </div>` : ''}
+        ${pg.has_goal_md && pg.goal_md_text ? `<details class="drawer" style="margin-bottom:12px"><summary>展开完整 GOAL.md 原文</summary><pre style="white-space:pre-wrap;font-family:inherit;font-size:12.5px;line-height:1.65;margin:8px 0 0;max-height:460px;overflow:auto">${esc(pg.goal_md_text)}</pre></details>` : ''}
         ${list.map(p => {
           const [lbl, tone] = stMap[p.status] || [p.status, ''];
           return `<div class="node-row ${p.in_focus ? 'focus' : ''}">
-            <span class="mono" style="min-width:56px;font-weight:600">${esc(p.id)}</span>
-            <span class="tag ${tone}">${esc(lbl)}</span>
+            <span class="mono" style="min-width:68px;flex-shrink:0;font-weight:600">${esc(p.id)}</span>
+            <span class="tag ${tone}" style="white-space:nowrap;flex-shrink:0">${esc(lbl)}</span>
             <span>${esc(p.title)}</span>
           </div>`;
         }).join('') || '<div class="muted">当前筛选下无命题。</div>'}

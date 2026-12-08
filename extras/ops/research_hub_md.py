@@ -18,6 +18,7 @@ from research_hub_md_fmt import (
     esc_cell,
     escape_obsidian_inline,
     expand_focus_ids,
+    extract_goal_criteria_with_progress,
     extract_goal_line,
     extract_notebook_sections,
     first_complete_clause,
@@ -51,7 +52,7 @@ _SKIP_LIB_DIRS = frozenset({"90-自动生成", "99-归档", "_已并入大稿", 
 __all__ = [
     "STATE_REL", "OVERVIEW_MD", "KB_INDEX_MD", "PROJECT_HOME_MD", "PROJECT_GOAL_MD", "PAGE_HTML",
     "normalize_prop_status", "north_star_text", "count_four_state", "expand_focus_ids",
-    "extract_goal_line", "extract_notebook_sections", "extract_notebook_highlights",
+    "extract_goal_line", "extract_goal_criteria_with_progress", "extract_notebook_sections", "extract_notebook_highlights",
     "extract_paper_gate_line", "format_paper_gate_badge", "find_recent_run_specs",
     "summarize_hub_for_ai", "write_hub_state", "load_hub_state",
     "render_global_overview_md", "render_kb_index_md", "render_project_md", "render_project_goal_md", "write_markdown_views",
@@ -627,6 +628,14 @@ def render_project_md(proj: dict[str, Any], payload: dict[str, Any], vault: Path
         lines.extend(["", "> [!tip] 北极星与长期总目标（GOAL）"])
         if north_star:
             lines.append(f"> {escape_obsidian_inline(north_star)}")
+        gc = proj.get("goal_criteria") or {}
+        for sm in (gc.get("summary") or []):
+            if sm.get("label") not in ("四条件进度", "条件进度"):
+                lines.append(f"> - **{sm['label']}**：{escape_obsidian_inline(sm['text'])}")
+        for cond in (gc.get("conditions") or []):
+            pct_s = f" · **`{cond['pct']:.1f}%`**" + (f"（`{cond['fraction']}`）" if cond.get("fraction") else "") if cond.get("pct") is not None else ""
+            body_s = f"：{escape_obsidian_inline(cond['summary'])}" if cond.get("summary") else ""
+            lines.append(f"> - **`{cond['code']}` {escape_obsidian_inline(cond['label'])}**{pct_s}{body_s}")
         if goal_link:
             heads = _goal_section_headings(proj.get("goal_md_text") or "")
             sec_hint = f"（含：{' · '.join(heads)}）" if heads else ""

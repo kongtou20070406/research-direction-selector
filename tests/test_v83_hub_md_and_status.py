@@ -24,8 +24,21 @@ def _make_sample_vault(tmp_path: Path) -> tuple[Path, Path, Path]:
 
     proj_a = tmp_path / "proj_alpha"
     (proj_a / "runs" / "r01").mkdir(parents=True)
-    (proj_a / "GOAL.md").write_text("# Alpha Goal\n> Banner quote.\nProve recurrent stability under O(L) memory.\n", encoding="utf-8")
-    (proj_a / "STATUS.md").write_text("- 当前主攻：核验 50M 因果干预探针（含 A/B 对拍；待回填表 2）\n", encoding="utf-8")
+    (proj_a / "GOAL.md").write_text(
+        "# Alpha Goal\n> Banner quote.\nProve recurrent stability under O(L) memory.\n\n"
+        "## 四个条件（C0–C3）\n"
+        "- **C0 有效归因**：排除单步旁路捷径。\n"
+        "- **C1 可再入闭包**：$F_\\theta(\\mathcal M)\\subseteq\\mathcal M$。\n"
+        "- **C3 证据条件稳定**：\n"
+        "  - **内生纠错**：无外挂判题器。\n",
+        encoding="utf-8",
+    )
+    (proj_a / "STATUS.md").write_text(
+        "- 当前主攻：核验 50M 因果干预探针（含 A/B 对拍；待回填表 2）\n"
+        "- **总进度**：`10 / 20 = 50.0%`。\n"
+        "- **四条件进度**：`C0 40.0%`（`2/5`） · `C1 75.0%`（`3/4`） · `C3 50.0%`（`2/4`）。\n",
+        encoding="utf-8",
+    )
     (proj_a / "program.json").write_text(json.dumps({
         "north_star": {
             "current": "NS@2",
@@ -139,6 +152,7 @@ def test_single_snapshot_projects_identically_to_md_html_and_ai_status(tmp_path)
     assert "<details>" not in alpha_md and "> [!note]- 展开其余待证命题" in alpha_md
     assert "(rho &lt; 1)" in alpha_md and "(&lt;2% params)" in alpha_md
     assert "eval_hash=abc12345def67890" in alpha_md and "NS@2：Shared recurrent core generalizes across depth" in alpha_md
+    assert "`C0` 有效归因" in alpha_md and "`40.0%`" in alpha_md and "`C3` 证据条件稳定" in alpha_md and "内生纠错" in alpha_md
 
     # 4. Shared-root subline does NOT inherit parent's program tree, and links back to root owner
     sub_md = (vault / "Subline成果库" / research_hub_md.PROJECT_HOME_MD).read_text(encoding="utf-8")
