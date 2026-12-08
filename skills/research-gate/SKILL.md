@@ -21,8 +21,8 @@ Clarify the hypothesis, bottleneck ceiling, and falsification threshold before s
 ## Positive Workflow Guidance
 
 1. **Prior art, reuse & decomposition**:
-   - Check prior art (`skills/research-gate/scripts/prior_art_check.py`), `reference/`, `engine/`, `eval/`, `NOTEBOOK.md` (`<=40` lines), and `obelisk` before coding. Reuse or parameterize existing modules; confirm before dropping verified load-bearing components or changing data sampling.
-   - Query and update JSONL knowledge registries via `skills/research-gate/scripts/knowledge.py` (`search` with optional `knowledge_synonyms.json`; `ingest-markdown --from-card` on card closure).
+   - Check prior art (`skills/research-gate/scripts/program.py prior-art`), `reference/`, `engine/`, `eval/`, `BELIEFS.md`/`NOTEBOOK.md` (`<=40` lines), and `obelisk` before coding. Reuse or parameterize existing modules; confirm before dropping verified load-bearing components or changing data sampling.
+   - Query and update JSONL knowledge registries via `skills/research-gate/scripts/knowledge.py` (`search`, `add`, `check`); keep scientific priors grounded in [Scientific Taste Constitution](references/scientific-taste.md) (`rds taste`).
    - For route changes, state active invariant, removable premise, and cheapest 5-minute CPU falsifier. Before locking main tables, prefer bidirectional causal controls (both eliminating and inducing the target effect) and a knob-deletion pass (drop extra hyperparameters/modules whose gain falls within noise). When stalled (`>=2` low-gain runs), run `skills/research-gate/scripts/program.py decompose` and fan out 3 read-only `independent-reviewer` probes.
 2. **White-box clarity & plain reporting**: Keep core models in minimal native PyTorch under `reference/` (1–2 equations). On redesigns, after `>=2` tweaks, or on handoffs, present a **Model + Training + Inference** Mermaid diagram (shapes + stopgrad boundaries) per [Handoff and archive](references/handoff-archive.md). Report paired 95% CIs, metric directions (`↑`/`↓`), baselines, and worst slices.
 3. **Role ownership & kernel precheck**:
@@ -32,12 +32,12 @@ Clarify the hypothesis, bottleneck ceiling, and falsification threshold before s
 ## Deterministic & Formal Gates
 
 - **Core methodology (`skills/research-gate/scripts/`)**:
-  - `formal_check.py`: 4-layer gate (`--mode solve|paper`, `--py-module`, `--z3-check`, `--lean`, `--code-ref`, `--blueprint`, `--emit-tensorlean`, `--triton-lint`, `--verify-ptx`, `--strict`, `--hardware`).
-  - `program.py`: proposition ladder (`check`, `review`, `decompose`).
-  - `data_shortcut_probe.py` & `polish_check.py`: RL trajectory shortcut probe (`--train`/`--eval`), unified tuning-stall detection (`--check-stall-history`), Stage-2 OOF & `TABLE_PLAN` gate (`--check-oof-gap`, `--check-table-plan`, `--dtype`).
-  - `torch_guard.py`, `accept_worker_deliverable.py`, `handoff.py`: parity, worker scope/residue verification, and SHA-256 archive bundles.
-- **Cross-skill & optional ops**: repo-root `scripts/` (`bootstrap.py`, `dispatch_gpt.py`, `sessions.py`, `doctor.py`); optional GPU hub & dashboards live in `extras/ops/` (with compatibility shims under `skills/research-gate/scripts/`).
+  - `formal_check.py`: 4-layer gate (`--mode solve|paper`, `--py-module`, `--z3-check`, `--lean`, `--code-ref`, `--strict`, `--hardware`).
+  - `program.py`: proposition ladder (`check`, `decompose`, `freeze`, `verify`, `prior-art`).
+  - `data_shortcut_probe.py`: RL trajectory shortcut probe (`--train`/`--eval`), tuning-stall check (`--check-stall-history`), Stage-2 OOF & `TABLE_PLAN` gate (`--check-oof-gap`, `--check-table-plan`, `--dtype`).
+  - `torch_guard.py`, `symbolic_checks.py`, `accept_worker_deliverable.py`: parity/smoke, Lean/Z3/AST, and worker scope/residue verification.
+- **Cross-skill & unified local ops**: repo-root `scripts/` (`bootstrap.py`, `dispatch_gpt.py`, `sessions.py`, `doctor.py`, `rds_taste.py`); unified single-page local hub (`extras/ops/research_hub.py`) & GPU hub (`extras/ops/colab_hub.py`).
 
 ## Read on demand
 
-- [Parallel playbook](references/multi-agent-parallel-playbook.md) · [Handoff and archive](references/handoff-archive.md) · [Verification levels](references/formal-verification-pyramid.md) · [Workflow modification rules](references/workflow-evolution-rules.md)
+- [Scientific Taste Constitution](references/scientific-taste.md) · [Parallel playbook](references/multi-agent-parallel-playbook.md) · [Handoff and archive](references/handoff-archive.md) · [Verification levels](references/formal-verification-pyramid.md) · [Workflow modification rules](references/workflow-evolution-rules.md)

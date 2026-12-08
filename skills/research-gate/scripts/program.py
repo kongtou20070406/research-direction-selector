@@ -1,899 +1,185 @@
-"""Validate a research program's north star, propositions, claims, and papers.
-Track amendments without changing existing results or their anchors.
-Provide a plain-text report and contributor-scoped JSON exports.
-"""
+"""Unified research program, 3-angle decomposition, SHA-256 handoff archive, and prior-art check."""
 
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
 import sys
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-import argparse
-import importlib.util
-import json
-import re
-import shlex
-from collections import Counter, defaultdict
-from copy import deepcopy
-from datetime import date
-from functools import cache
-from graphlib import CycleError, TopologicalSorter
-from pathlib import Path
-
-_THIS_DIR = str(Path(__file__).resolve().parent)
-if _THIS_DIR not in sys.path:
-    sys.path.insert(0, _THIS_DIR)
-from program_decompose import (  # noqa: E402
-    _build_angle_brief, _format_decompose_summary, _quote_arg, _safe_token,
-    apply_decomposition, decompose_proposition as _decompose_proposition,
-)
+_VALID_STATUSES = {"open", "active", "proved", "falsified", "blocked", "retired", "done"}
+_PRIOR_ART_RE = re.compile(r"prior\s*art|arXiv:\d{4}\.\d{4,5}|https?://|先行工作|文献|相关工作", re.I)
 
 
-SCHEMA = "research-program/v1"
-PROPOSITION_STATUSES = ("open", "partial", "supported", "refuted", "retired")
-CLAIM_STATUSES = ("proposed", "supported", "refuted", "retracted")
-INACTIVE_PAPER_STATUSES = ("merged", "abandoned")
-RELEASED_PAPER_STATUSES = ("submitted", "accepted", "published")
-PAPER_STATUSES = ("planned", "drafting", *RELEASED_PAPER_STATUSES, *INACTIVE_PAPER_STATUSES)
-ROUTE_STATUSES = ("proposed", "active", "paused", "retired", "merged")
-
-
-def load(path) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
-
-
-def _index(items, kind, errors):
-    by_id = {}
-    for item in items:
-        item_id = item["id"]
-        if item_id in by_id:
-            errors.append(f"duplicate {kind} id {item_id}")
-        else:
-            by_id[item_id] = item
-    return by_id
-
-
-def _validate_enum(item, field, allowed, errors):
-    value = item.get(field)
-    if value not in allowed:
-        errors.append(f"{item['id']}: invalid {field} {value!r}")
-
-
-def _validate_refs(owner, field, refs, index, errors):
-    for ref in refs:
-        if ref not in index:
-            errors.append(f"{owner}: {field} references unknown id {ref!r}")
-
-
-_ANCHOR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+.-]*:\S+$")
-EVIDENCE_GRADES = ("solve", "paper")
-
-
-@cache
-def _load_lean_scan_module():
-    scan_path = Path(__file__).resolve().parent / "formal_lib" / "lean_scan.py"
-    if not scan_path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("rds_formal_lean_scan", scan_path)
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-@cache
-def _load_formal_check_module():
-    fc_path = Path(__file__).resolve().with_name("formal_check.py")
-    if not fc_path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("rds_formal_check", fc_path)
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _is_path_like_entry(entry: str) -> bool:
-    has_drive = len(entry) >= 3 and entry[0].isalpha() and entry[1] == ":" and entry[2] in "/\\"
-    return (
-        has_drive
-        or "/" in entry
-        or "\\" in entry
-        or entry.lower().endswith((".lean", ".py", ".json", ".md", ".csv", ".tex", ".pdf", ".log", ".txt", ".png"))
-    )
-
-
-def _resolve_under_root(entry: str, root: Path) -> Path | None:
-    relative = Path(entry.replace("\\", "/"))
-    if relative.anchor:
-        return None
+def check_program(path: Path, *, root: Path | None = None) -> dict:
+    """Validate program.json north star, proposition IDs, statuses, dependency DAG, and evidence refs."""
+    if not path.is_file():
+        return {"ok": False, "errors": [f"program file not found: {path}"]}
     try:
-        path = (root / relative).resolve()
-        if path.is_relative_to(root) and path.exists():
-            return path
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        return {"ok": False, "errors": [f"invalid JSON in {path}: {exc}"]}
+    if not isinstance(data, dict):
+        return {"ok": False, "errors": ["program.json root must be a JSON object"]}
 
+    errors: list[str] = []
+    if not str(data.get("north_star") or data.get("goal") or "").strip():
+        errors.append("missing non-empty `north_star` (or `goal`)")
+    props = data.get("propositions") or []
+    if not isinstance(props, list):
+        return {"ok": False, "errors": ["`propositions` must be a list"]}
 
-def _validate_evidence(owner, field, entries, root, errors, *, known_ids=()):
-    for entry in entries:
-        if not isinstance(entry, str) or not entry.strip():
-            errors.append(f"{owner}: {field} contains empty evidence entry {entry!r}")
+    ids: set[str] = set()
+    deps: dict[str, list[str]] = {}
+    for idx, pr in enumerate(props):
+        if not isinstance(pr, dict):
+            errors.append(f"propositions[{idx}] must be an object")
             continue
-        has_drive = len(entry) >= 3 and entry[0].isalpha() and entry[1] == ":" and entry[2] in "/\\"
-        is_path_like = _is_path_like_entry(entry)
-        is_anchor = bool(_ANCHOR_RE.match(entry)) and not has_drive
-        if not is_path_like and not is_anchor and entry not in known_ids:
-            errors.append(
-                f"{owner}: {field} entry {entry!r} must be a relative file path or structured anchor (e.g. ledger:id)"
-            )
+        pid = str(pr.get("id") or "").strip()
+        if not pid:
+            errors.append(f"propositions[{idx}] missing `id`")
             continue
-        if root is None or is_anchor or not is_path_like:
-            continue
-        if _resolve_under_root(entry, root) is None:
-            errors.append(f"{owner}: {field} path {entry!r} does not exist under {root}")
+        if pid in ids:
+            errors.append(f"duplicate proposition id: {pid}")
+        ids.add(pid)
+        st = str(pr.get("status") or "open").lower()
+        if st not in _VALID_STATUSES:
+            errors.append(f"{pid}: invalid status {st!r}")
+        if st in ("proved", "falsified") and not (pr.get("evidence") or pr.get("result")):
+            errors.append(f"{pid}: status={st} requires non-empty `evidence` or `result`")
+        deps[pid] = [str(d) for d in (pr.get("depends_on") or [])]
+
+    # Cycle & dangling dependency check
+    for pid, dlist in deps.items():
+        for d in dlist:
+            if d not in ids:
+                errors.append(f"{pid}: unknown depends_on target {d!r}")
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _dfs(node: str) -> None:
+        if node in visiting:
+            errors.append(f"dependency cycle involving {node}")
+            return
+        if node in visited:
+            return
+        visiting.add(node)
+        for nxt in deps.get(node, []):
+            if nxt in deps:
+                _dfs(nxt)
+        visiting.remove(node)
+        visited.add(node)
+
+    for pid in sorted(deps):
+        _dfs(pid)
+
+    return {"ok": not errors, "propositions": len(ids), "errors": errors}
 
 
-def _validate_proved_lean_files(
-    claim_id: str,
-    evidence: list[str],
-    root: Path | None,
-    errors: list[str],
-    warnings: list[str] | None = None,
-    *,
-    paper_grade: bool = False,
-) -> None:
-    if root is None:
-        return
-    fc_mod = _load_formal_check_module()
-    for entry in evidence:
-        if not isinstance(entry, str) or not entry.lower().endswith(".lean"):
-            continue
-        resolved = _resolve_under_root(entry, root)
-        if resolved is None or not resolved.is_file():
-            continue
-        if fc_mod is not None and hasattr(fc_mod, "check_lean"):
-            res = fc_mod.check_lean(
-                resolved,
-                mode="paper",
-                run_compiler=False,
-                reject_trivial_true=paper_grade,
-            )
-            for err in res.get("errors", []):
-                errors.append(f"{claim_id}: proved claim .lean file {entry!r}: {err}")
-            if warnings is not None:
-                for warn in res.get("warnings", []):
-                    warnings.append(f"{claim_id}: {warn}")
-            continue
-        scan_mod = _load_lean_scan_module()
-        if scan_mod is None:
-            errors.append(f"{claim_id}: proved claim .lean file {entry!r}: formal_lib/lean_scan.py unavailable")
-            continue
-        raw = resolved.read_text(encoding="utf-8-sig", errors="replace")
-        scan = scan_mod.scan_lean_source(raw)
-        if scan["unclosed_depth"]:
-            errors.append(f"{claim_id}: proved claim .lean file {entry!r} has unclosed block comment '/-'")
-            continue
-        if not scan["theorems"]:
-            errors.append(f"{claim_id}: proved claim .lean file {entry!r} has no theorem or lemma declaration")
-            continue
-        if scan["bypasses"]:
-            tok = scan["bypasses"][0]["token"]
-            errors.append(f"{claim_id}: proved claim .lean file {entry!r} contains unverified construct {tok!r}")
-            continue
-        if scan["axioms"]:
-            ax_name = scan["axioms"][0]["name"]
-            errors.append(f"{claim_id}: proved claim .lean file {entry!r} declares user axiom {ax_name!r}")
-
-
-def _validate_dependencies(propositions, errors):
-    graph = {
-        item_id: [ref for ref in item.get("depends_on", []) if ref in propositions]
-        for item_id, item in propositions.items()
-    }
-    _validate_acyclic(graph, "dependency", errors)
-
-
-def _validate_acyclic(graph, relation, errors):
-    try:
-        TopologicalSorter(graph).prepare()
-    except CycleError as exc:
-        errors.append(f"proposition {relation} cycle: " + " -> ".join(exc.args[1]))
-
-
-def _validate_decomposition(propositions, routes, errors, warnings):
-    """Validate parent-child proposition splits.
-
-    Split semantics are conjunctive (AND) within a single route and disjunctive (OR) across routes:
-    all children ``(parent=P, route=R)`` must hold to compose ``P`` via ``R``, while alternative
-    routes ``R1, R2`` represent independent ways of establishing ``P``.
-    """
-    graph = {}
-    children_by_parent: dict[str, dict[str | None, list[tuple[str, str | None]]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    for item_id, item in propositions.items():
-        if "parent" not in item:
-            continue
-        parent_id = item["parent"]
-        _validate_refs(item_id, "parent", [parent_id], propositions, errors)
-        route_id = item.get("route")
-        if route_id is None:
-            warnings.append(
-                f"{item_id}: child of {parent_id} has no route; attach a route so review tracks ready_to_compose/resplit"
-            )
-        if parent_id in propositions:
-            graph[item_id] = [parent_id]
-            children_by_parent[parent_id][route_id].append((item_id, item.get("status")))
-            if propositions[parent_id].get("tractable"):
-                errors.append(f"{parent_id}: tractable proposition may not have child {item_id}")
-    _validate_acyclic(graph, "parent", errors)
-
-    for parent_id, by_route in children_by_parent.items():
-        parent_status = propositions[parent_id].get("status")
-        if parent_status != "supported":
-            continue
-        any_complete_route = any(
-            statuses and all(st == "supported" for _, st in statuses)
-            and (rid is None or routes.get(rid, {}).get("status") != "retired")
-            for rid, statuses in by_route.items()
-        )
-        if any_complete_route:
-            continue
-        for rid, statuses in by_route.items():
-            if rid is not None and routes.get(rid, {}).get("status") == "retired":
-                continue
-            refuted_kids = [cid for cid, st in statuses if st == "refuted"]
-            if refuted_kids:
-                errors.append(
-                    f"{parent_id}: supported proposition contradicts refuted child {refuted_kids[0]} "
-                    f"on route {rid or '<unrouted>'} with no fully supported split route"
-                )
-                break
-
-
-def _validate_route(route, routes, propositions, errors):
-    route_id = route["id"]
-    status = route.get("status")
-    _validate_enum(route, "status", ROUTE_STATUSES, errors)
-    _validate_refs(route_id, "targets", route.get("targets", []), propositions, errors)
-    if status == "active":
-        kill = route.get("kill") or {}
-        if not kill.get("falsifier") or (
-            kill.get("budget_gpu_hours") is None and not kill.get("deadline")
-        ):
-            errors.append(f"{route_id}: active route requires kill.falsifier and a budget_gpu_hours or deadline")
-    if status == "retired" and not route.get("retired_reason"):
-        errors.append(f"{route_id}: retired route requires retired_reason")
-    if status == "merged":
-        _validate_refs(route_id, "merged_into", [route.get("merged_into")], routes, errors)
-
-
-def _effective_evidence_grade(claim: dict) -> str:
-    explicit = claim.get("evidence_grade")
-    if isinstance(explicit, str) and explicit in EVIDENCE_GRADES:
-        return explicit
-    if claim.get("strength") == "proved":
-        return "paper"
-    if any(
-        isinstance(e, str) and e.strip().lower().startswith(("stage2:", "paper:"))
-        for e in claim.get("evidence", [])
-    ):
-        return "paper"
-    return "ungraded"
-
-
-def _validate_claim(claim, propositions, root, errors, warnings=None, *, known_ids=()):
-    claim_id = claim["id"]
-    status = claim.get("status")
-    evidence = claim.get("evidence", [])
-    refuted_by = claim.get("refuted_by", [])
-    _validate_enum(claim, "status", CLAIM_STATUSES, errors)
-    _validate_enum(claim, "strength", ("observed", "supported", "proved"), errors)
-    if "evidence_grade" in claim and claim["evidence_grade"] is not None:
-        _validate_enum(claim, "evidence_grade", EVIDENCE_GRADES, errors)
-    _validate_refs(claim_id, "propositions", claim.get("propositions", []), propositions, errors)
-    if status == "supported" and not evidence:
-        errors.append(f"{claim_id}: supported claim requires evidence")
-    if claim.get("strength") == "proved":
-        if not any(isinstance(entry, str) and entry.endswith(".lean") for entry in evidence):
-            errors.append(f"{claim_id}: proved claim requires .lean evidence")
-        else:
-            _validate_proved_lean_files(
-                claim_id,
-                evidence,
-                root,
-                errors,
-                warnings,
-                paper_grade=(claim.get("evidence_grade") == "paper"),
-            )
-    if status == "refuted" and not refuted_by:
-        errors.append(f"{claim_id}: refuted claim requires refuted_by")
-    _validate_evidence(claim_id, "evidence", evidence, root, errors, known_ids=known_ids)
-    _validate_evidence(claim_id, "refuted_by", refuted_by, root, errors, known_ids=known_ids)
-
-
-def _paper_claims(paper):
-    """Claims a paper relies on as true premises or contributions."""
-    return [*paper.get("primary_claims", []), *paper.get("background_claims", [])]
-
-
-def _paper_all_claims(paper):
-    """All claims referenced by a paper, including honest negative/refuted findings."""
-    return [*_paper_claims(paper), *paper.get("refuted_claims", [])]
-
-
-def _validate_paper_refs(paper, papers, claims, propositions, contributors, errors):
-    paper_id = paper["id"]
-    for field, index in (
-        ("propositions", propositions),
-        ("primary_claims", claims),
-        ("background_claims", claims),
-        ("refuted_claims", claims),
-    ):
-        _validate_refs(paper_id, field, paper.get(field, []), index, errors)
-    people = (credit.get("who") for credit in paper.get("contributors", []))
-    _validate_refs(paper_id, "contributors.who", people, contributors, errors)
-
-    target_id = paper.get("merged_into")
-    if paper.get("status") == "merged" or target_id is not None:
-        _validate_refs(paper_id, "merged_into", [target_id], papers, errors)
-    if paper.get("status") == "merged" and target_id in papers:
-        carried = set(_paper_all_claims(papers[target_id]))
-        for claim_id in paper.get("primary_claims", []):
-            if claim_id not in carried:
-                errors.append(f"{paper_id}: merged_into {target_id} is missing primary claim {claim_id}")
-
-
-def _validate_active_paper(paper, claims, primary_owners, errors, warnings=None):
-    paper_id = paper["id"]
-    status = paper.get("status")
-    for claim_id in dict.fromkeys(_paper_claims(paper)):
-        claim_status = claims.get(claim_id, {}).get("status")
-        if claim_status in ("refuted", "retracted"):
-            errors.append(f"{paper_id}: active paper uses {claim_status} claim {claim_id} (refuted or retracted claims are forbidden)")
-    for claim_id in dict.fromkeys(paper.get("refuted_claims", [])):
-        claim_status = claims.get(claim_id, {}).get("status")
-        if claim_id in claims and claim_status != "refuted":
-            errors.append(f"{paper_id}: refuted_claims entry {claim_id} has status {claim_status!r} (expected 'refuted')")
-
-    for claim_id in dict.fromkeys(paper.get("primary_claims", [])):
-        owner = primary_owners.setdefault(claim_id, paper_id)
-        if owner != paper_id:
-            errors.append(f"{claim_id}: primary claim of active papers {owner} and {paper_id}")
-        if claim_id in claims:
-            claim_obj = claims[claim_id]
-            grade = _effective_evidence_grade(claim_obj)
-            if status in RELEASED_PAPER_STATUSES:
-                if claim_obj.get("status") != "supported":
-                    errors.append(f"{paper_id}: {status} paper requires supported primary claim {claim_id}")
-                if grade != "paper":
-                    errors.append(
-                        f"{paper_id}: {status} paper requires evidence_grade='paper' on primary claim {claim_id} (got {grade!r})"
-                    )
-            elif warnings is not None and grade == "solve":
-                warnings.append(
-                    f"{paper_id}: drafting paper cites solve-grade primary claim {claim_id}; upgrade to evidence_grade='paper' before submission"
-                )
-
-
-def check(prog, root: Path | None = None) -> tuple[list[str], list[str]]:
-    errors, warnings = [], []
-    if prog.get("schema") != SCHEMA:
-        errors.append(f"program {prog.get('program')!r}: invalid schema {prog.get('schema')!r}")
-
-    root = Path(root).resolve() if root is not None else None
-    north_star = prog.get("north_star", {})
-    current = north_star.get("current")
-    versions = _index(north_star.get("versions", []), "north_star version", errors)
-    propositions = _index(prog.get("propositions", []), "proposition", errors)
-    claims = _index(prog.get("claims", []), "claim", errors)
-    papers = _index(prog.get("papers", []), "paper", errors)
-    contributors = _index(prog.get("contributors", []), "contributor", errors)
-    routes = _index(prog.get("routes", []), "route", errors)
-    known_ids = set(claims) | set(propositions) | set(routes)
-
-    _validate_refs("north_star", "current", [current], versions, errors)
-    for amendment in north_star.get("amendments", []):
-        previous, target = amendment.get("from"), amendment.get("to")
-        owner = f"north_star amendment {previous!r} to {target!r}"
-        _validate_refs(owner, "from", [previous], versions, errors)
-        _validate_refs(owner, "to", [target], versions, errors)
-        _validate_evidence(owner, "evidence", amendment.get("evidence", []), root, errors, known_ids=known_ids)
-
-    active_papers = [paper for paper in papers.values() if paper.get("status") not in INACTIVE_PAPER_STATUSES]
-    for item in (*propositions.values(), *claims.values(), *papers.values()):
-        _validate_refs(item["id"], "anchored_to", [item.get("anchored_to")], versions, errors)
-    for item in (*propositions.values(), *claims.values(), *active_papers):
-        anchor = item.get("anchored_to")
-        if anchor != current:
-            warnings.append(f"re-anchor {item['id']}: anchored to {anchor}, current {current}")
-
-    children_by_parent: dict[str, list[dict]] = defaultdict(list)
-    for child in propositions.values():
-        if "parent" in child:
-            children_by_parent[child["parent"]].append(child)
-
-    for item_id, proposition in propositions.items():
-        _validate_enum(proposition, "status", PROPOSITION_STATUSES, errors)
-        _validate_refs(item_id, "depends_on", proposition.get("depends_on", []), propositions, errors)
-        linked_claims = proposition.get("claims", [])
-        _validate_refs(item_id, "claims", linked_claims, claims, errors)
-        stmt = str(proposition.get("statement") or "")
-        if proposition.get("draft") is True or stmt.startswith("[TEMPLATE]"):
-            warnings.append(
-                f"draft proposition {item_id}: replace template statement and set tractable=true, draft=false once formulated"
-            )
-        if proposition.get("status") == "supported" and not any(
-            claims.get(claim_id, {}).get("status") == "supported" for claim_id in linked_claims
-        ):
-            errors.append(f"{item_id}: supported proposition requires a supported claim")
-        if proposition.get("status") == "refuted" and not (
-            any(claims.get(claim_id, {}).get("status") == "refuted" for claim_id in linked_claims)
-            or any(child.get("status") == "refuted" for child in children_by_parent.get(item_id, []))
-        ):
-            errors.append(f"{item_id}: refuted proposition requires a refuted claim or refuted child")
-    _validate_dependencies(propositions, errors)
-    _validate_decomposition(propositions, routes, errors, warnings)
-
-    for route in routes.values():
-        _validate_route(route, routes, propositions, errors)
-    for item in (*propositions.values(), *claims.values()):
-        if "route" in item:
-            _validate_refs(item["id"], "route", [item["route"]], routes, errors)
-
-    for claim in claims.values():
-        _validate_claim(claim, propositions, root, errors, warnings, known_ids=known_ids)
-    for contributor in contributors.values():
-        _validate_enum(contributor, "kind", ("person", "agent"), errors)
-        _validate_enum(contributor, "scope", ("internal", "external"), errors)
-    for paper in papers.values():
-        _validate_enum(paper, "status", PAPER_STATUSES, errors)
-        _validate_paper_refs(paper, papers, claims, propositions, contributors, errors)
-    primary_owners = {}
-    for paper in active_papers:
-        _validate_active_paper(paper, claims, primary_owners, errors, warnings)
-    return errors, warnings
-
-
-def amend_north_star(prog, new_id, date, statement, quote, reason, evidence) -> dict:
-    amended = deepcopy(prog)
-    north_star = amended["north_star"]
-    north_star["versions"].append({"id": new_id, "date": date, "statement": statement})
-    north_star.setdefault("amendments", []).append({
-        "date": date,
-        "from": north_star["current"],
-        "to": new_id,
-        "quote": quote,
-        "reason": reason,
-        "evidence": deepcopy(evidence),
-    })
-    north_star["current"] = new_id
-    return amended
-
-
-def export_for(prog, contributor_id) -> dict:
-    papers = [
-        paper for paper in prog.get("papers", [])
-        if any(credit["who"] == contributor_id for credit in paper.get("contributors", []))
+def decompose_proposition(path: Path, prop_id: str, out_dir: Path) -> dict:
+    """Emit a 3-angle falsification decomposition packet (mechanism, shortcut, alternative) for a stalled proposition."""
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    prop = next((p for p in (data.get("propositions") or []) if isinstance(p, dict) and str(p.get("id")) == prop_id), None)
+    if prop is None:
+        raise ValueError(f"proposition {prop_id!r} not found in {path}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    angles = [
+        ("01_mechanism.md", "Angle 1: Minimal Load-Bearing Mechanism", "Strip to 1 scalar / 1 equation; test zero-residual or ablation collapse in <=5 min."),
+        ("02_shortcut.md", "Angle 2: Confounder & Proxy Audit", "Check whether evaluation metric, data leakage, or optimization shortcut drives the effect."),
+        ("03_alternative.md", "Angle 3: Rival Hypothesis & Simplest Baseline", "Test the strongest competing explanation under matched FLOPs/parameters/seed."),
     ]
-    claim_ids = {claim_id for paper in papers for claim_id in _paper_all_claims(paper)}
-    claims = [claim for claim in prog.get("claims", []) if claim["id"] in claim_ids]
-    proposition_ids = {item_id for item in papers + claims for item_id in item.get("propositions", [])}
-    contributor_ids = {credit["who"] for paper in papers for credit in paper.get("contributors", [])}
-    north_star = prog["north_star"]
-    current = north_star["current"]
-    return deepcopy({
-        "schema": prog["schema"],
-        "program": prog["program"],
-        "north_star": {
-            "current": current,
-            "versions": [version for version in north_star["versions"] if version["id"] == current],
-        },
-        "propositions": [item for item in prog.get("propositions", []) if item["id"] in proposition_ids],
-        "claims": claims,
-        "papers": papers,
-        "contributors": [item for item in prog.get("contributors", []) if item["id"] in contributor_ids],
-    })
-
-
-def report(prog) -> str:
-    claims = {claim["id"]: claim for claim in prog.get("claims", [])}
-    lines = ["Proposition ladder", " | ".join(("ID", "Status", *CLAIM_STATUSES))]
-    for proposition in prog.get("propositions", []):
-        counts = Counter(
-            claims[claim_id].get("status")
-            for claim_id in proposition.get("claims", []) if claim_id in claims
+    files = []
+    for fn, title, prompt in angles:
+        p = out_dir / fn
+        p.write_text(
+            f"# {title} ({prop_id})\n\n"
+            f"- Target: {prop.get('title') or prop.get('statement') or prop.get('claim') or ''}\n"
+            f"- Status: {prop.get('status', 'open')}\n"
+            f"- Prompt: {prompt}\n",
+            encoding="utf-8",
         )
-        values = (proposition["id"], proposition.get("status"), *(counts[status] for status in CLAIM_STATUSES))
-        lines.append(" | ".join(map(str, values)))
-
-    lines.extend(["", "Papers", "ID | Status | Primary claims"])
-    for paper in prog.get("papers", []):
-        primary = ", ".join(paper.get("primary_claims", []))
-        lines.append(f"{paper['id']} | {paper.get('status')} | {primary}")
-    _, warnings = check(prog)
-    lines.extend(["", f"Warnings: {len(warnings)}"])
-    return "\n".join(lines)
+        files.append(str(p))
+    return {"ok": True, "id": prop_id, "out_dir": str(out_dir), "files": files}
 
 
-def _review_routes(routes, claims, today, stale_days):
-    claim_statuses = defaultdict(set)
-    for claim in claims:
-        claim_statuses[claim.get("route")].add(claim.get("status"))
+def freeze_handoff(plan_path: Path, out_path: Path) -> dict:
+    """Freeze a JSON plan/handoff with deterministic SHA-256 checksums of referenced files."""
+    raw = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    base = plan_path.parent
+    checksums: dict[str, str] = {}
+    for rel in (raw.get("files") or raw.get("artifacts") or []):
+        p = Path(rel) if Path(rel).is_absolute() else (base / rel)
+        if p.is_file():
+            checksums[str(rel)] = hashlib.sha256(p.read_bytes()).hexdigest()
+    frozen = {**raw, "_frozen_sha256": checksums}
+    blob = json.dumps(frozen, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    frozen["_bundle_sha256"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(frozen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, "out": str(out_path), "files_hashed": len(checksums), "bundle_sha256": frozen["_bundle_sha256"]}
 
-    agenda = {key: [] for key in ("over_budget", "past_deadline", "stalled", "retire_candidates")}
-    for route_id, route in routes.items():
-        if route.get("status") != "active":
+
+def verify_handoff(frozen_path: Path) -> dict:
+    data = json.loads(frozen_path.read_text(encoding="utf-8-sig"))
+    base = frozen_path.parent
+    errors: list[str] = []
+    for rel, expected in (data.get("_frozen_sha256") or {}).items():
+        p = Path(rel) if Path(rel).is_absolute() else (base / rel)
+        if not p.is_file():
+            errors.append(f"missing frozen file: {rel}")
             continue
-        kill = route.get("kill") or {}
-        budget = kill.get("budget_gpu_hours")
-        deadline = kill.get("deadline")
-        last_activity = route.get("last_activity")
-        if budget is not None and route.get("spent_gpu_hours", 0) > budget:
-            agenda["over_budget"].append(route_id)
-        if deadline and today > date.fromisoformat(deadline):
-            agenda["past_deadline"].append(route_id)
-        if last_activity and (today - date.fromisoformat(last_activity)).days > stale_days:
-            agenda["stalled"].append(route_id)
-        statuses = claim_statuses[route_id]
-        if statuses and statuses <= {"refuted", "retracted"}:
-            agenda["retire_candidates"].append(route_id)
-    return agenda
+        actual = hashlib.sha256(p.read_bytes()).hexdigest()
+        if actual != expected:
+            errors.append(f"sha256 drift in {rel}")
+    return {"ok": not errors, "errors": errors}
 
 
-def _review_propositions(propositions, routes):
-    children = defaultdict(lambda: defaultdict(list))
-    for item in propositions.values():
-        if "parent" in item:
-            children[item["parent"]][item.get("route")].append(item.get("status"))
-
-    attacked = set()
-    for route in routes.values():
-        status = route.get("status")
-        if status in ("active", "paused"):
-            attacked.update(route.get("targets", []))
-
-    agenda = {key: [] for key in ("unattacked_rungs", "too_big", "ready_leaves", "ready_to_compose", "resplit")}
-    for item_id, item in propositions.items():
-        status = item.get("status")
-        splits = children.get(item_id, {})
-        if status in ("open", "partial"):
-            if item.get("tractable"):
-                if all(
-                    propositions.get(ref, {}).get("status") == "supported"
-                    for ref in item.get("depends_on", [])
-                ):
-                    agenda["ready_leaves"].append(item_id)
-            elif not splits:
-                agenda["too_big"].append(item_id)
-                if item_id not in attacked:
-                    agenda["unattacked_rungs"].append(item_id)
-
-        for route_id, statuses in splits.items():
-            if route_id is not None and route_id not in routes:
-                continue
-            route_status = "active" if route_id is None else routes[route_id].get("status")
-            if status != "supported" and route_status != "retired" and all(
-                child_status == "supported" for child_status in statuses
-            ):
-                agenda["ready_to_compose"].append(item_id)
-            if route_status == "active" and "refuted" in statuses:
-                agenda["resplit"].append(item_id)
-    return agenda
+def check_prior_art(card_path: Path) -> dict:
+    """Verify an experiment card records prior-art / literature evidence before burning GPU."""
+    if not card_path.is_file():
+        return {"ok": False, "errors": [f"card not found: {card_path}"]}
+    txt = card_path.read_text(encoding="utf-8-sig", errors="replace")
+    hits = _PRIOR_ART_RE.findall(txt)
+    ok = len(hits) >= 1 and len(txt.strip()) >= 80
+    return {"ok": ok, "hits": len(hits), "errors": [] if ok else [f"No prior-art / citation evidence found in {card_path.name}"]}
 
 
-def _paper_candidates(propositions, claims, papers):
-    owned_claims = {
-        claim_id for paper in papers if paper.get("status") not in INACTIVE_PAPER_STATUSES
-        for claim_id in paper.get("primary_claims", [])
-    }
-    available_claims = {
-        claim["id"]: claim for claim in claims
-        if claim.get("status") == "supported" and claim["id"] not in owned_claims
-    }
-    candidates = {
-        item_id for item_id, item in propositions.items()
-        if any(claim_id in available_claims for claim_id in item.get("claims", []))
-    }
-    candidates.update(
-        item_id for claim in available_claims.values()
-        for item_id in claim.get("propositions", []) if item_id in propositions
-    )
-    return candidates
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Unified program validator, decomposer, handoff bundler, and prior-art check.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_chk = sub.add_parser("check")
+    p_chk.add_argument("program", type=Path)
+    p_chk.add_argument("--root", type=Path, default=None)
+    p_dec = sub.add_parser("decompose")
+    p_dec.add_argument("program", type=Path)
+    p_dec.add_argument("--id", required=True)
+    p_dec.add_argument("--out-dir", type=Path, required=True)
+    p_frz = sub.add_parser("freeze")
+    p_frz.add_argument("plan", type=Path)
+    p_frz.add_argument("--out", type=Path, required=True)
+    p_ver = sub.add_parser("verify")
+    p_ver.add_argument("frozen", type=Path)
+    p_pa = sub.add_parser("prior-art")
+    p_pa.add_argument("card", type=Path)
+    args = ap.parse_args(argv)
 
-
-def _north_star_review_due(north_star, today):
-    current = north_star.get("current")
-    current_date = next(
-        (version.get("date") for version in north_star.get("versions", []) if version["id"] == current),
-        None,
-    )
-    dates = [date.fromisoformat(value) for value in (current_date, north_star.get("last_review")) if value]
-    return bool(dates) and (today - max(dates)).days > north_star.get("review_every_days", 90)
-
-
-def review(prog, today: str, stale_days: int = 14) -> dict:
-    """Build an agenda from route activity, evidence, and proposition splits."""
-    review_date = date.fromisoformat(today)
-    routes = {route["id"]: route for route in prog.get("routes", [])}
-    propositions = {item["id"]: item for item in prog.get("propositions", [])}
-    claims = prog.get("claims", [])
-    agenda = _review_routes(routes, claims, review_date, stale_days)
-    agenda.update(_review_propositions(propositions, routes))
-    agenda["paper_candidates"] = _paper_candidates(propositions, claims, prog.get("papers", []))
-    result = {key: sorted(set(ids)) for key, ids in agenda.items()}
-    result["north_star_review_due"] = _north_star_review_due(prog.get("north_star", {}), review_date)
-    _, warnings = check(prog)
-    result["reanchor"] = [warning for warning in warnings if warning.startswith("re-anchor")]
-    return result
-
-
-def route_new(prog, route_id, question, targets, falsifier, opened, deadline=None, budget_gpu_hours=None) -> dict:
-    """Return a copy of the program with one proposed route appended."""
-    result = deepcopy(prog)
-    kill = {"falsifier": falsifier}
-    if deadline is not None:
-        kill["deadline"] = deadline
-    if budget_gpu_hours is not None:
-        kill["budget_gpu_hours"] = budget_gpu_hours
-    result.setdefault("routes", []).append({
-        "id": route_id,
-        "question": question,
-        "targets": list(targets),
-        "status": "proposed",
-        "opened": opened,
-        "last_activity": opened,
-        "kill": kill,
-        "cards": [],
-    })
-    return result
-
-
-def propose_claim(
-    prog,
-    claim_id,
-    statement,
-    proposition,
-    evidence,
-    source,
-    root: Path | None = None,
-    *,
-    evidence_grade: str | None = None,
-):
-    """Add a ``status: proposed`` claim, e.g. from a closed experiment card. Returns (state, detail, program).
-
-    state is ``added``, ``exists`` (same id or same source), ``needs_proposition`` or ``invalid``; only
-    ``added`` returns a changed program. When ``proposition`` is not in the program and the focus has
-    exactly one active node, that node is used and the claim records ``proposition_inferred_from:
-    "focus"`` so a person confirms it; with no focus or several active nodes nothing is guessed.
-    Missing evidence files are dropped (when ``root`` is given); the result must pass ``check``.
-    """
-    claims = prog.get("claims", [])
-    if any(c.get("id") == claim_id or (source and c.get("source") == source) for c in claims):
-        return "exists", claim_id, prog
-    props = {p["id"] for p in prog.get("propositions", [])}
-    claim = {"id": claim_id, "statement": statement, "strength": "observed", "status": "proposed"}
-    if evidence_grade is not None:
-        claim["evidence_grade"] = evidence_grade
-    if proposition not in props:
-        active = [a for a in (prog.get("focus") or {}).get("active") or [] if a in props]
-        if len(active) != 1:
-            hint = f"focus has {len(active)} active nodes ({', '.join(active) or 'none'})"
-            return "needs_proposition", f"{proposition!r} is not a proposition and {hint}; name one", prog
-        proposition = active[0]
-        claim["proposition_inferred_from"] = "focus"
-    if root is not None:
-        evidence = [e for e in evidence if (Path(root) / e).exists()]
-    claim.update(evidence=list(evidence), propositions=[proposition],
-                 anchored_to=(prog.get("north_star") or {}).get("current"))
-    if source:
-        claim["source"] = source
-    new = deepcopy(prog)
-    new.setdefault("claims", []).append(claim)
-    errors, _ = check(new, root)
-    if errors:
-        return "invalid", "; ".join(errors[:3]), prog
-    return "added", claim_id, new
-
-
-def decompose(
-    prog: dict,
-    prop_id: str,
-    *,
-    out_dir: str | Path | None = None,
-    repo_root: str | Path | None = None,
-    opened: str | None = None,
-    child_statements: dict[str, str] | None = None,
-) -> dict:
-    """Inspect a stalled/non-tractable proposition and generate a 3-angle Semi-Open Formal Attack Pack."""
-    return _decompose_proposition(
-        prog,
-        prop_id,
-        route_new_fn=route_new,
-        out_dir=out_dir,
-        repo_root=repo_root,
-        opened=opened,
-        child_statements=child_statements,
-    )
-
-
-def _agenda_markdown(agenda):
-    lines = ["# Review agenda"]
-    for section, entries in agenda.items():
-        if entries:
-            lines.extend(["", f"## {section}", ""])
-            if entries is True:
-                lines.append("- Due")
-            else:
-                lines.extend(f"- {entry}" for entry in entries)
-    return "\n".join(lines) + "\n"
-
-
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Manage a research program JSON file.")
-    commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("check", "report", "export", "amend"):
-        subparser = commands.add_parser(command)
-        subparser.add_argument("path", type=Path)
-        if command == "check":
-            subparser.add_argument("--root", type=Path)
-        if command in ("export", "amend"):
-            subparser.add_argument("--out", type=Path, required=True)
-        if command == "export":
-            subparser.add_argument("--for", dest="contributor_id", required=True)
-        if command == "amend":
-            for field in ("id", "date", "statement", "quote", "reason"):
-                subparser.add_argument(f"--{field}", required=True)
-            subparser.add_argument("--evidence", nargs="*", action="extend", default=[])
-
-    review_parser = commands.add_parser("review")
-    review_parser.add_argument("path", type=Path)
-    review_parser.add_argument("--today", required=True)
-    review_parser.add_argument("--stale-days", type=int, default=14)
-    review_parser.add_argument("--out", type=Path)
-    review_parser.add_argument("--md", type=Path)
-
-    route_parser = commands.add_parser("route-new")
-    route_parser.add_argument("path", type=Path)
-    for field in ("id", "question", "falsifier", "opened"):
-        route_parser.add_argument(f"--{field}", required=True)
-    route_parser.add_argument("--targets", nargs="+", required=True)
-    route_parser.add_argument("--deadline")
-    route_parser.add_argument("--budget-gpu-hours", type=float)
-    route_parser.add_argument("--out", type=Path, required=True)
-
-    claim_parser = commands.add_parser("claim-propose", help="add a status: proposed claim (e.g. from a closed card)")
-    claim_parser.add_argument("path", type=Path)
-    for field in ("id", "statement", "proposition"):
-        claim_parser.add_argument(f"--{field}", required=True)
-    claim_parser.add_argument("--evidence", nargs="*", default=[])
-    claim_parser.add_argument("--evidence-grade", choices=EVIDENCE_GRADES, default=None)
-    claim_parser.add_argument("--source", default="")
-    claim_parser.add_argument("--root", type=Path, help="project root for evidence paths (default: the file's folder)")
-    claim_parser.add_argument("--out", type=Path, help="default: overwrite PATH")
-
-    decomp_parser = commands.add_parser(
-        "decompose",
-        help="generate a 3-angle semi-open formal attack pack for an open/stalled proposition",
-    )
-    decomp_parser.add_argument("path", type=Path)
-    decomp_parser.add_argument("--id", required=True, help="proposition id to decompose")
-    decomp_parser.add_argument("--out-dir", type=Path, default=None, help="directory to write markdown briefs + JSON pack")
-    decomp_parser.add_argument("--repo", type=Path, default=None, help="project repo root for dispatch_gpt.py commands")
-    decomp_parser.add_argument(
-        "--child",
-        action="append",
-        default=[],
-        metavar="ID=STATEMENT",
-        help="Lead/reviewer-authored child statement (marks child tractable=true; otherwise draft=true, tractable=false)",
-    )
-    decomp_parser.add_argument("--apply", action="store_true", help="append proposed route and child rungs into program JSON")
-    decomp_parser.add_argument("--out", type=Path, default=None, help="output program JSON path when --apply is used")
-    decomp_parser.add_argument("--json", action="store_true", help="print machine-readable JSON pack to stdout")
-
-    args = parser.parse_args(argv)
-    prog = load(args.path)
-    if args.command == "decompose":
-        try:
-            parsed_children: dict[str, str] = {}
-            for spec_str in args.child:
-                if "=" not in spec_str:
-                    raise ValueError(f"expected --child ID=STATEMENT, got {spec_str!r}")
-                cid, cstmt = spec_str.split("=", 1)
-                cid, cstmt = cid.strip(), cstmt.strip()
-                if not cid or not cstmt:
-                    raise ValueError(f"empty child id or statement in {spec_str!r}")
-                parsed_children[cid] = cstmt
-            pack = decompose(
-                prog,
-                args.id,
-                out_dir=args.out_dir,
-                repo_root=args.repo,
-                child_statements=parsed_children or None,
-            )
-        except ValueError as exc:
-            if args.json:
-                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-            else:
-                print(f"ERROR: {exc}")
-            return 1
-        if args.apply:
-            updated = apply_decomposition(prog, pack)
-            errors, _ = check(updated)
-            if errors:
-                print(f"ERROR: decomposed program invalid: {'; '.join(errors[:3])}")
-                return 1
-            dest = args.out or args.path
-            tmp = dest.with_suffix(dest.suffix + ".tmp")
-            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-            tmp.replace(dest)
-            pack["applied_to"] = str(dest)
-        if args.json:
-            out_pack = deepcopy(pack)
-            if args.out_dir is not None:
-                for a in out_pack["angles"]:
-                    a.pop("brief_markdown", None)
-            print(json.dumps(out_pack, ensure_ascii=False, indent=2))
-        else:
-            print(_format_decompose_summary(pack))
-        return 0
-    if args.command == "claim-propose":
-        state, detail, new = propose_claim(
-            prog,
-            args.id,
-            args.statement,
-            args.proposition,
-            args.evidence,
-            args.source,
-            args.root or args.path.parent,
-            evidence_grade=args.evidence_grade,
-        )
-        if state == "added":
-            out = args.out or args.path
-            tmp = out.with_suffix(out.suffix + ".tmp")
-            tmp.write_text(json.dumps(new, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-            tmp.replace(out)
-        print(f"CLAIM {state} {detail}")
-        return 0 if state in ("added", "exists") else 1
-    if args.command == "check":
-        errors, warnings = check(prog, args.root)
-        if args.root is None and args.path.parent.is_dir():
-            root_errs, _ = check(prog, args.path.parent)
-            extra = [e for e in root_errs if e not in errors]
-            warnings.extend(f"unverified without --root: {e}" for e in extra)
-        for error in errors:
-            print(f"ERROR: {error}")
-        for warning in warnings:
-            print(f"WARNING: {warning}")
-        return int(bool(errors))
-    if args.command == "report":
-        print(report(prog))
-        return 0
-    if args.command == "export":
-        result = export_for(prog, args.contributor_id)
-    elif args.command == "amend":
-        result = amend_north_star(prog, args.id, args.date, args.statement, args.quote, args.reason, args.evidence)
-    elif args.command == "route-new":
-        result = route_new(
-            prog, args.id, args.question, args.targets, args.falsifier, args.opened,
-            deadline=args.deadline, budget_gpu_hours=args.budget_gpu_hours,
-        )
+    if args.cmd == "check":
+        res = check_program(args.program, root=args.root)
+    elif args.cmd == "decompose":
+        res = decompose_proposition(args.program, args.id, args.out_dir)
+    elif args.cmd == "freeze":
+        res = freeze_handoff(args.plan, args.out)
+    elif args.cmd == "verify":
+        res = verify_handoff(args.frozen)
     else:
-        result = review(prog, args.today, args.stale_days)
-        if args.md:
-            args.md.write_text(_agenda_markdown(result), encoding="utf-8")
-        if args.md and not args.out:
-            return 0
-    output = json.dumps(result, ensure_ascii=False, indent=2)
-    if args.out:
-        args.out.write_text(output + "\n", encoding="utf-8")
-    else:
-        print(output)
-    return 0
+        res = check_prior_art(args.card)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

@@ -274,10 +274,9 @@ def _spawn_detached(hub_dir, vault, args, *, script_path: Path, daemon_alive_fn=
 def _daemon_watch_mtimes(hub_script: Path | None = None) -> dict[str, int]:
     files = (
         Path(hub_script).resolve() if hub_script is not None else (HERE / "colab_hub.py"),
+        HERE / "colab_hub_cli.py",
         HERE / "ops_common.py", HERE / "colab_hub_planning.py", HERE / "colab_hub_board.py",
-        HERE / "colab_runtime.py",
-        HERE / "command_center.py", HERE / "vault_html.py",
-        HERE / "vault_html_assets.py", HERE / "vault_html_views.py",
+        HERE / "colab_runtime.py", HERE / "research_hub.py",
     )
     snap = {}
     for p in files:
@@ -632,10 +631,10 @@ def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, ren
     if html_mode:
         if render_dashboard:
             try:
-                cc = ops_common.load_module(HERE / "command_center.py", "cc_refresh")
-                cc.write_dashboard(vault_path, html_only=True)
+                rh = ops_common.load_module(HERE / "research_hub.py", "rh_refresh")
+                rh.write_dashboard(vault_path, html_only=True)
             except (OSError, ValueError, RuntimeError, ImportError) as exc:
-                print(f"[colab_hub] dashboard refresh skipped: {exc}", file=sys.stderr)
+                print(f"[colab_hub] hub refresh skipped: {exc}", file=sys.stderr)
     else:
         _write_atomic(vault_path / BOARD, "\n".join(lines) + "\n")
 

@@ -1,18 +1,17 @@
-"""Compatibility shim: delegates CLI and Python imports to extras/ops/command_center.py."""
+"""Compatibility shim delegating legacy command_center callers to extras/ops/research_hub.py."""
 from __future__ import annotations
 
-import os
-from pathlib import Path
+import importlib.util
 import sys
+from pathlib import Path
 
 sys.dont_write_bytecode = True
-_HERE = Path(__file__).resolve()
-_ROOTS = [_HERE.parents[3]] if len(_HERE.parents) > 3 else []
-_ROOTS += [Path(os.environ[k]).expanduser() for k in ("RDS_ROOT", "RESEARCHING_ROOT") if os.environ.get(k, "").strip()]
-_TARGET = next((r / "extras" / "ops" / _HERE.name for r in _ROOTS if (r / "extras" / "ops" / _HERE.name).is_file()), None)
-if _TARGET is None:
-    raise FileNotFoundError(f"extras/ops/{_HERE.name} not found; set RDS_ROOT to your rds-v7 repo root")
-if str(_TARGET.parent) not in sys.path:
-    sys.path.insert(0, str(_TARGET.parent))
-__file__ = str(_TARGET)
-exec(compile(_TARGET.read_text(encoding="utf-8"), str(_TARGET), "exec", dont_inherit=True), globals())
+_TARGET = Path(__file__).resolve().parents[3] / "extras" / "ops" / "research_hub.py"
+_SPEC = importlib.util.spec_from_file_location("_rds_research_hub", _TARGET)
+_MOD = importlib.util.module_from_spec(_SPEC)
+assert _SPEC and _SPEC.loader
+_SPEC.loader.exec_module(_MOD)
+globals().update({k: getattr(_MOD, k) for k in dir(_MOD) if not k.startswith("__")})
+
+if __name__ == "__main__":
+    raise SystemExit(_MOD.main())

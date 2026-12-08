@@ -777,7 +777,7 @@ def verify_colab_hub_ast_obligations(source: str) -> list[str]:
 
 
 def test_ast_callsite_and_sql_cas_obligations_on_colab_hub():
-    src = COLAB_HUB_PY.read_text(encoding="utf-8")
+    src = COLAB_HUB_PY.read_text(encoding="utf-8") + "\n" + COLAB_HUB_PY.with_name("colab_hub_cli.py").read_text(encoding="utf-8")
     assert verify_colab_hub_ast_obligations(src) == []
 
     # Negative AST test 1: unguarded _stop_session call injected into _finalize_remote_watcher is caught!

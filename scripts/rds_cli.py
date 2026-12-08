@@ -25,7 +25,9 @@ import rds_workspace  # noqa: E402
 USAGE = """Usage: rds <command> [args...]
 
 AI-First Tool Belt (AI agents invoke silently; researchers converse naturally):
-  status [dir] [--ai|--json]          Project/paper pulse, top defects, requires_human & runnable next step
+  status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/BELIEFS, defects, requires_human & next step
+  hub [--vault DIR] [--open]          Build unified 4-tab local Research Hub webpage (00-科研指挥台.html, 0 LLM tokens)
+  taste [-q QUERY] [--compact]        Show primary-source Scientific Taste Constitution + un-truncated empirical anchors
   ask [--model M] [--write p1,p2] "…" One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
   flow <falsify|verify|panel|map> …   Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
   recall [query] [--global] [--ai]    Cross-session Obelisk evidence recall (recent sessions/memories or scoped search)
@@ -283,14 +285,15 @@ def _cmd_polish_check(rest: list[str]) -> int:
         out["ok"] = cmp_rc == 0
         if not dry_run and (cmp_out / "compare_summary.json").is_file():
             cs = json.loads((cmp_out / "compare_summary.json").read_text(encoding="utf-8-sig"))
+            act = cs.get("verdict") or cs.get("recommended_action")
             out["compare"] = {
-                "votes": cs.get("votes"),
-                "recommended_action": cs.get("recommended_action"),
-                "summary_md": str(cmp_out / "compare_summary.md"),
+                "counts": cs.get("counts") or cs.get("votes"),
+                "verdict": act,
+                "recommended_action": act,
             }
             out["requires_human"] = True
             out["ai_action"] = "Present the side-by-side summary and blind A/B recommendation in plain language; let the researcher decide keep/revert."
-            out["human_prompt"] = f"Pairwise blind review recommends `{cs.get('recommended_action')}`; confirm whether to keep or revert the polish pass."
+            out["human_prompt"] = f"Pairwise blind review recommends `{act}`; confirm whether to keep or revert the polish pass."
         elif dry_run:
             out["compare"] = {"dry_run": True, "out_dir": str(cmp_out)}
 
@@ -425,7 +428,9 @@ def _cmd_kb(rest: list[str]) -> int:
         except (OSError, ValueError):
             pass
     if not kb_files:
-        print("rds kb: no knowledge JSONL paths configured in .agents/brief.json", file=sys.stderr)
+        kb_files = [str(p) for p in _load_script("rds_taste").discover_kb_files(project_root=root)]
+    if not kb_files:
+        print("rds kb: no knowledge JSONL paths configured in .agents/brief.json or profile vault", file=sys.stderr)
         return 2
     query, tail = rest[0], rest[1:]
     mod = _load_skill("research-gate", "knowledge")
@@ -507,6 +512,10 @@ def main(argv: list[str] | None = None) -> int:
     cmd, rest = args[0].lower(), args[1:]
     if cmd == "status":
         return _load_script("rds_status").main(rest)
+    if cmd == "hub":
+        return _load_path("rds_research_hub", REPO_ROOT / "extras" / "ops" / "research_hub.py").main(rest)
+    if cmd == "taste":
+        return _load_script("rds_taste").main(rest)
     if cmd == "ask":
         return _cmd_ask(rest)
     if cmd == "flow":
@@ -544,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "session":
         return _load_script("sessions").main(rest)
     if cmd == "handoff":
-        return _load_skill("research-gate", "handoff").main(rest)
+        return _load_skill("research-gate", "program").main(rest)
     if cmd == "sync":
         return _cmd_sync()
     if cmd == "setup":

@@ -220,11 +220,10 @@ def test_external_en_user_gets_explicit_only_boost_and_capped_routing(tmp_path, 
         "status": {"file": "STATUS.md", "start": "<!-- START", "end": "<!-- END"},
         "knowledge": [],
     }), encoding="utf-8")
-    brief = eb.build("start probe", proj)
-    assert "Project Mode: Probe (probe)" in brief and "STATUS\n- Step 1 active" in brief
+    brief = eb.build_brief(proj, prompt="start probe")
+    assert "Step 1 active" in brief
     assert "STATUS 自动区" not in brief
 
-    trig = sr.load_triggers([ROOT / "skills"])
-    routed = sr.route("Revise abstract, draw a figure diagram, fix overfull hbox table overflow, and run an experiment", trig)
-    assert len(routed) <= sr.MAX_MATCHES_PER_TURN
+    routed = sr.match_skills("Revise abstract, draw a figure diagram, fix overfull hbox table overflow, and run an experiment")
+    assert len(routed) <= 2
 

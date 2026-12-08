@@ -1,290 +1,153 @@
-"""Numerical parity, CUDA Graph capture, and preflight smoke checks."""
+"""Layer 1 PyTorch invariants: fwd/bwd parity with anti-zero signal guard, causal blindness, zero-residual fixed point."""
+
+from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-import importlib
 import importlib.util
 import json
 import math
 import os
-from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+from typing import Callable
 
+sys.dont_write_bytecode = True
 
 CHECKPOINT_EXTS = {".pt", ".pth", ".safetensors", ".ckpt", ".npz"}
-_OPS_COMMON_CACHE = None
-_OPS_COMMON_CHECKED = False
 
 
-def _ops_common():
-    global _OPS_COMMON_CACHE, _OPS_COMMON_CHECKED
-    if not _OPS_COMMON_CHECKED:
-        _OPS_COMMON_CHECKED = True
-        here = Path(__file__).resolve()
-        roots = [here.parents[3]] if len(here.parents) > 3 else []
-        for key in ("RDS_ROOT", "RESEARCHING_ROOT"):
-            val = os.environ.get(key, "").strip()
-            if val:
-                roots.append(Path(val).expanduser())
-        for root in roots:
-            cand = root / "extras" / "ops" / "ops_common.py"
-            if cand.is_file():
-                spec = importlib.util.spec_from_file_location("torch_guard_ops_common", cand)
-                if spec is not None and spec.loader is not None:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    _OPS_COMMON_CACHE = mod
-                break
-    return _OPS_COMMON_CACHE
-
-
-@contextmanager
-def ieee_fp32_guard():
-    """Enforce pure IEEE FP32 matmul/cuDNN math (no TF32 rounding) inside formal probes."""
+def _import_torch():
     try:
         import torch
-    except ModuleNotFoundError:
-        yield None
-        return
-    prev_matmul = torch.backends.cuda.matmul.allow_tf32
-    prev_cudnn = torch.backends.cudnn.allow_tf32
-    prev_prec = torch.get_float32_matmul_precision()
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.set_float32_matmul_precision("highest")
-    try:
-        yield torch
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
-        torch.backends.cudnn.allow_tf32 = prev_cudnn
-        torch.set_float32_matmul_precision(prev_prec)
+
+        return torch
+    except ImportError as exc:
+        raise RuntimeError("PyTorch is required for torch_guard checks.") from exc
 
 
-def load_proofline(repo_root: Path | None = None):
-    """Import proofline if installed or configured via RDS_PROOFLINE_ROOT (zero hardcoded paths)."""
-    ops = _ops_common()
-    if ops is not None:
-        return ops.load_proofline(repo_root=repo_root)
-    try:
-        return importlib.import_module("proofline")
-    except ModuleNotFoundError:
-        pass
-    candidates: list[Path] = []
-    env_root = (os.environ.get("RDS_PROOFLINE_ROOT") or os.environ.get("PROOFLINE_ROOT") or "").strip()
-    if env_root:
-        if env_root.lower() in {"0", "false", "none", "off"}:
-            return None
-        candidates.append(Path(env_root).expanduser())
-    here = Path(__file__).resolve()
-    if len(here.parents) > 4:
-        for sibling in ("proofline-v3", "proofline"):
-            candidates.append(here.parents[4] / sibling)
-    for root in candidates:
-        pkg_init = root / "proofline" / "__init__.py"
-        if pkg_init.is_file():
-            root_str = str(root)
-            if root_str not in sys.path:
-                sys.path.insert(0, root_str)
-            try:
-                return importlib.import_module("proofline")
-            except ModuleNotFoundError:
-                continue
-    return None
-
-
-def _flatten(value):
-    if hasattr(value, "detach"):
-        return tuple(value.shape), value.detach().cpu().float().reshape(-1).tolist()
-    if hasattr(value, "shape") and hasattr(value, "reshape"):
-        return tuple(value.shape), [float(v) for v in value.reshape(-1).tolist()]
-    if isinstance(value, (list, tuple)):
-        if not value:
-            return (0,), []
-        children = [_flatten(child) for child in value]
-        shape = children[0][0]
-        if any(other != shape for other, _ in children):
-            raise AssertionError("shape mismatch: ragged nested sequence")
-        return (len(value), *shape), [v for _, flat in children for v in flat]
-    return (), [float(value)]
-
-
-def _parity_error(ref, cand, *, atol, rtol, min_signal, gradient=False):
-    ref_shape, ref_flat = _flatten(ref)
-    cand_shape, cand_flat = _flatten(cand)
-    if not ref_flat or not cand_flat:
-        raise AssertionError("empty tensor/array in parity check")
-    if ref_shape != cand_shape:
-        raise AssertionError(f"shape mismatch: {ref_shape} != {cand_shape}")
-    if not all(math.isfinite(v) for flat in (ref_flat, cand_flat) for v in flat):
-        raise AssertionError("non-finite values in parity check")
-    ref_max = max(abs(v) for v in ref_flat)
-    if ref_max <= min_signal:
-        kind, name = ("gradient", "grad_ref") if gradient else ("output", "y_ref")
-        raise AssertionError(f"degenerate zero {kind}: max(|{name}|)={ref_max:.3e} <= min_signal={min_signal:.3e}")
-    max_abs = max(abs(a - b) for a, b in zip(ref_flat, cand_flat))
-    tol = atol + rtol * ref_max
-    if max_abs > tol:
-        phase = "gradient" if gradient else "forward"
-        raise AssertionError(f"{phase} parity failed: max_abs={max_abs:.3e} > tol={tol:.3e}")
-    return max_abs, ref_max
-
-
-def assert_numerical_parity(y_ref, y_cand, *, atol: float = 1e-4, rtol: float = 1e-3,
-                            min_signal: float = 1e-3, grad_ref=None, grad_cand=None) -> dict:
-    """Compare nondegenerate forward results and, optionally, gradients."""
-    if any(not math.isfinite(v) or v < 0 for v in (atol, rtol, min_signal)):
-        raise ValueError("atol, rtol and min_signal must be finite and non-negative")
-    max_abs, ref_max = _parity_error(y_ref, y_cand, atol=atol, rtol=rtol, min_signal=min_signal)
-    grad_max_abs = None
-    if grad_ref is not None or grad_cand is not None:
-        if grad_ref is None or grad_cand is None:
-            raise AssertionError("gradient parity requires both grad_ref and grad_cand")
-        grad_max_abs, _ = _parity_error(grad_ref, grad_cand, atol=atol, rtol=rtol,
-                                       min_signal=min_signal, gradient=True)
-    return {"max_abs": max_abs, "ref_max": ref_max, "grad_max_abs": grad_max_abs}
-
-
-def assert_module_forward_backward_parity(
-    ref_fn,
-    cand_fn,
-    inputs: tuple | list,
+def check_parity(
+    ref_fn: Callable,
+    cand_fn: Callable,
+    inputs: tuple,
     *,
-    cotangent=None,
     atol: float = 1e-4,
-    rtol: float = 1e-3,
+    rtol: float = 1e-4,
     min_signal: float = 1e-3,
+    check_backward: bool = True,
 ) -> dict:
-    """Run forward + backward in IEEE FP32 on cloned inputs and verify numerical parity."""
-    with ieee_fp32_guard() as torch:
-        if torch is None:
-            raise RuntimeError("PyTorch is required for assert_module_forward_backward_parity")
-        ref_args = [
-            x.detach().clone().float().requires_grad_(True) if isinstance(x, torch.Tensor) else x
-            for x in inputs
-        ]
-        cand_args = [
-            x.detach().clone().float().requires_grad_(True) if isinstance(x, torch.Tensor) else x
-            for x in inputs
-        ]
-        if hasattr(ref_fn, "zero_grad"):
-            ref_fn.zero_grad(set_to_none=True)
-        if hasattr(cand_fn, "zero_grad"):
-            cand_fn.zero_grad(set_to_none=True)
-        y_ref = ref_fn(*ref_args)
-        y_cand = cand_fn(*cand_args)
-        if isinstance(y_ref, (tuple, list)):
-            y_ref = y_ref[0]
-        if isinstance(y_cand, (tuple, list)):
-            y_cand = y_cand[0]
-        if not isinstance(y_ref, torch.Tensor) or not isinstance(y_cand, torch.Tensor):
-            raise AssertionError("forward_backward_parity expects tensor outputs")
-        if y_ref.shape != y_cand.shape:
-            raise AssertionError(f"shape mismatch: {tuple(y_ref.shape)} != {tuple(y_cand.shape)}")
-        weight = (
-            cotangent.detach().float().reshape_as(y_ref)
-            if cotangent is not None
-            else torch.linspace(0.37, 1.41, y_ref.numel(), dtype=torch.float32, device=y_ref.device).reshape_as(y_ref)
-        )
-        loss_ref = (y_ref.float() * weight).sum()
-        loss_cand = (y_cand.float() * weight).sum()
-        ref_tensors = [t for t in ref_args if isinstance(t, torch.Tensor)]
-        cand_tensors = [t for t in cand_args if isinstance(t, torch.Tensor)]
-        if not ref_tensors:
-            raise ValueError("inputs must include at least one torch.Tensor")
-        grads_ref = torch.autograd.grad(loss_ref, ref_tensors, allow_unused=True)
-        grads_cand = torch.autograd.grad(loss_cand, cand_tensors, allow_unused=True)
-        flat_g_ref: list[float] = []
-        flat_g_cand: list[float] = []
-        for t_r, g_r, g_c in zip(ref_tensors, grads_ref, grads_cand):
-            z_r = torch.zeros_like(t_r) if g_r is None else g_r.detach().cpu().float()
-            z_c = torch.zeros_like(t_r) if g_c is None else g_c.detach().cpu().float()
-            flat_g_ref.extend(z_r.reshape(-1).tolist())
-            flat_g_cand.extend(z_c.reshape(-1).tolist())
-        return assert_numerical_parity(
-            y_ref,
-            y_cand,
-            atol=atol,
-            rtol=rtol,
-            min_signal=min_signal,
-            grad_ref=flat_g_ref,
-            grad_cand=flat_g_cand,
-        )
+    """Verify forward & backward numerical parity while rejecting near-zero degenerate outputs/grads."""
+    torch = _import_torch()
+    ref_in = tuple(x.detach().clone().requires_grad_(check_backward and x.is_floating_point()) if isinstance(x, torch.Tensor) else x for x in inputs)
+    cand_in = tuple(x.detach().clone().requires_grad_(check_backward and x.is_floating_point()) if isinstance(x, torch.Tensor) else x for x in inputs)
+
+    y_ref = ref_fn(*ref_in)
+    y_cand = cand_fn(*cand_in)
+    if isinstance(y_ref, (tuple, list)):
+        y_ref = y_ref[0]
+    if isinstance(y_cand, (tuple, list)):
+        y_cand = y_cand[0]
+
+    errors: list[str] = []
+    if not torch.isfinite(y_ref).all() or not torch.isfinite(y_cand).all():
+        errors.append("Non-finite (NaN/Inf) value in forward output")
+    sig_fwd = float(y_ref.detach().abs().max().item()) if y_ref.numel() else 0.0
+    if sig_fwd < min_signal:
+        errors.append(f"Degenerate near-zero forward signal: max|y_ref|={sig_fwd:.3e} < min_signal={min_signal:.3e}")
+    fwd_diff = float((y_ref.detach() - y_cand.detach()).abs().max().item()) if y_ref.numel() else 0.0
+    if not torch.allclose(y_ref.detach(), y_cand.detach(), atol=atol, rtol=rtol):
+        errors.append(f"Forward parity failed: max_abs_diff={fwd_diff:.3e} (atol={atol}, rtol={rtol})")
+
+    bwd_diff = 0.0
+    if check_backward and y_ref.requires_grad and y_cand.requires_grad:
+        w = torch.randn_like(y_ref)
+        (y_ref * w).sum().backward()
+        (y_cand * w).sum().backward()
+        for idx, (xr, xc) in enumerate(zip(ref_in, cand_in)):
+            if not isinstance(xr, torch.Tensor) or not xr.requires_grad:
+                continue
+            if xr.grad is None or xc.grad is None:
+                errors.append(f"Missing gradient on input[{idx}]")
+                continue
+            gsig = float(xr.grad.abs().max().item())
+            if gsig < min_signal:
+                errors.append(f"Degenerate near-zero grad on input[{idx}]: max|grad|={gsig:.3e} < {min_signal:.3e}")
+            gdiff = float((xr.grad - xc.grad).abs().max().item())
+            bwd_diff = max(bwd_diff, gdiff)
+            if not torch.allclose(xr.grad, xc.grad, atol=atol, rtol=rtol):
+                errors.append(f"Backward parity failed on input[{idx}]: max_abs_diff={gdiff:.3e}")
+
+    return {"ok": not errors, "fwd_max_diff": fwd_diff, "bwd_max_diff": bwd_diff, "fwd_signal": sig_fwd, "errors": errors}
 
 
-def validate_cudagraph_loader(loader, *, use_cudagraph: bool = True) -> None:
-    if use_cudagraph and loader is not None and bool(getattr(loader, "pin_memory", False)):
-        raise ValueError(
-            "CUDA Graph capture is incompatible with DataLoader(pin_memory=True) on async/WDDM "
-            "streams (causes CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED); set pin_memory=False and copy "
-            "into preallocated device buffers."
-        )
+def check_causal_blindness(fn: Callable, state, actions, *, tol: float = 1e-6) -> dict:
+    """Verify strict future-action blindness: d(y_t)/d(a_{>t}) == 0 along time axis 1."""
+    torch = _import_torch()
+    a = actions.detach().clone().requires_grad_(True)
+    y = fn(state, a)
+    if isinstance(y, (tuple, list)):
+        y = y[0]
+    T = int(a.shape[1])
+    max_leak = 0.0
+    for t in range(T - 1):
+        if a.grad is not None:
+            a.grad.zero_()
+        loss = y[:, t].sum()
+        loss.backward(retain_graph=(t < T - 2))
+        if a.grad is not None:
+            leak = float(a.grad[:, t + 1 :].abs().max().item())
+            max_leak = max(max_leak, leak)
+    ok = math.isfinite(max_leak) and max_leak <= tol
+    return {"ok": ok, "max_future_grad_leak": max_leak, "tol": tol, "errors": [] if ok else [f"Causal leak d(y_t)/d(a_>t)={max_leak:.3e} > {tol:.3e}"]}
 
 
-class CapturedStep:
-    """Replay a CUDA step with fixed input shapes and reused output buffers."""
+def check_zero_residual_fixed_point(step_fn: Callable, c, *, zero_e=None, tol: float = 1e-6) -> dict:
+    """Verify g(c_k, 0) == 0 fixed-point invariant for residual/cancellation loops."""
+    torch = _import_torch()
+    e0 = torch.zeros_like(c) if zero_e is None else zero_e
+    out = step_fn(c, e0)
+    if isinstance(out, (tuple, list)):
+        out = out[0]
+    err = float(out.detach().abs().max().item())
+    ok = math.isfinite(err) and err <= tol
+    return {"ok": ok, "max_zero_residual": err, "tol": tol, "errors": [] if ok else [f"Zero-residual violation |g(c,0)|={err:.3e} > {tol:.3e}"]}
 
-    def __init__(self, step_fn, *, loader=None, use_cudagraph: bool = True, warmup_steps: int = 3,
-                 capture_error_mode: str = "thread_local"):
-        validate_cudagraph_loader(loader, use_cudagraph=use_cudagraph)
-        if capture_error_mode not in {"global", "thread_local", "relaxed"}:
-            raise ValueError(f"invalid CUDA Graph capture_error_mode: {capture_error_mode}")
-        if warmup_steps < 0:
-            raise ValueError("warmup_steps must be non-negative")
-        self.step_fn = step_fn
-        self.use_cudagraph = use_cudagraph
-        self.warmup_steps = warmup_steps
-        self.capture_error_mode = capture_error_mode
-        self._graph = self._static_args = self._static_out = None
 
-    def __call__(self, *args):
-        if not self.use_cudagraph:
-            return self.step_fn(*args)
+def run_module_invariants(py_module: Path) -> dict:
+    """Load a Python module and execute any exported `rds_check_*` invariant hooks or smoke check."""
+    if not py_module.is_file():
+        return {"ok": False, "module": str(py_module), "errors": [f"Python module not found: {py_module}"]}
+    spec = importlib.util.spec_from_file_location("_rds_target_mod", py_module)
+    if not spec or not spec.loader:
+        return {"ok": False, "module": str(py_module), "errors": [f"Cannot load spec: {py_module}"]}
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_rds_target_mod"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception as exc:
+        return {"ok": False, "module": str(py_module), "errors": [f"Import failed: {type(exc).__name__}: {exc}"]}
+
+    hooks = sorted(name for name in dir(mod) if name.startswith("rds_check_") and callable(getattr(mod, name)))
+    results, errors = {}, []
+    for name in hooks:
         try:
-            import torch
-        except ModuleNotFoundError as exc:
-            if exc.name != "torch":
-                raise
-            return self.step_fn(*args)
-        if not torch.cuda.is_available():
-            return self.step_fn(*args)
-        if self._graph is None:
-            static_args = tuple(t.detach().clone() if isinstance(t, torch.Tensor) else t for t in args)
-            stream = torch.cuda.Stream()
-            current = torch.cuda.current_stream()
-            stream.wait_stream(current)
-            with torch.cuda.stream(stream):
-                for _ in range(self.warmup_steps):
-                    self.step_fn(*static_args)
-            current.wait_stream(stream)
-            for dst, src in zip(static_args, args):
-                if isinstance(dst, torch.Tensor):
-                    dst.copy_(src.detach())
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream, capture_error_mode=self.capture_error_mode):
-                static_out = self.step_fn(*static_args)
-            self._graph, self._static_args, self._static_out = graph, static_args, static_out
-        else:
-            for dst, src in zip(self._static_args, args, strict=True):
-                if isinstance(dst, torch.Tensor):
-                    if not isinstance(src, torch.Tensor) or (dst.shape, dst.dtype, dst.device) != (
-                        src.shape, src.dtype, src.device
-                    ):
-                        raise ValueError("CUDA Graph tensor shape, dtype and device must stay fixed")
-                    dst.copy_(src.detach())
-                elif isinstance(src, torch.Tensor) or (src is not dst and src != dst):
-                    raise ValueError("CUDA Graph non-tensor arguments must stay fixed")
-        self._graph.replay()
-        return self._static_out
+            res = getattr(mod, name)()
+            ok = bool(res.get("ok", True)) if isinstance(res, dict) else bool(res is not False)
+            results[name] = res if isinstance(res, dict) else {"ok": ok}
+            if not ok:
+                errors.append(f"{name} failed: {results[name].get('errors') or results[name]}")
+        except Exception as exc:
+            errors.append(f"{name} raised {type(exc).__name__}: {exc}")
+            results[name] = {"ok": False, "error": str(exc)}
+    return {"ok": not errors, "module": str(py_module), "hooks": results, "errors": errors}
 
 
-def _copy_pack(repo, stage, pack_paths):
+def _copy_pack(repo: Path, stage: Path, pack_paths: list[str]) -> None:
     def ignore(folder, names):
-        return {name for name in names if name in {"__pycache__", ".git"} or name.endswith(".pyc")
-                or (Path(folder) / name).is_symlink()}
+        return {n for n in names if n in {"__pycache__", ".git"} or n.endswith(".pyc") or (Path(folder) / n).is_symlink()}
 
     for group in pack_paths:
         for part in group.split(","):
@@ -310,10 +173,11 @@ def _copy_pack(repo, stage, pack_paths):
 def _run_smoke(entry, cwd, out_dir, *, isolated, smoke_args, expect_ckpt, expect_json, python_exe, timeout):
     cmd = [python_exe, "-E", "-s", "-X", "utf8", "-B"]
     if isolated:
-        # -I removes the script directory too. Restore only the packed import paths.
-        bootstrap = ("import runpy, sys; from pathlib import Path; sys.argv.pop(0); "
-                     "sys.path[:0] = [str(Path(sys.argv[0]).parent), str(Path.cwd())]; "
-                     "runpy.run_path(sys.argv[0], run_name='__main__')")
+        bootstrap = (
+            "import runpy, sys; from pathlib import Path; sys.argv.pop(0); "
+            "sys.path[:0] = [str(Path(sys.argv[0]).parent), str(Path.cwd())]; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
         cmd.extend(["-I", "-c", bootstrap])
     cmd.extend([str(entry), *(smoke_args if smoke_args is not None else ["--smoke"]), "--out-dir", str(out_dir)])
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
@@ -322,8 +186,7 @@ def _run_smoke(entry, cwd, out_dir, *, isolated, smoke_args, expect_ckpt, expect
     if isolated:
         env.update(COLAB_DATA_DIR=str(cwd / "data"), COLAB_OUT_DIR=str(out_dir))
     try:
-        proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout, check=False)
+        proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"isolated smoke timed out after {timeout}s") from exc
     if proc.returncode:
@@ -337,17 +200,17 @@ def _run_smoke(entry, cwd, out_dir, *, isolated, smoke_args, expect_ckpt, expect
         except ValueError as exc:
             raise RuntimeError(f"smoke gate failed: invalid JSON in {path.relative_to(out_dir)}") from exc
     if expect_ckpt and not ckpts:
-        raise RuntimeError("smoke gate failed: --expect-ckpt set but zero non-empty checkpoint files (.pt/.pth/.safetensors/.ckpt/.npz) were written")
+        raise RuntimeError("smoke gate failed: --expect-ckpt set but zero non-empty checkpoint files were written")
     if expect_json and not jsons:
         raise RuntimeError("smoke gate failed: --expect-json set but zero valid non-empty .json files were written")
     return {"ok": True, "ckpts": len(ckpts), "jsons": len(jsons)}
 
 
-def run_isolated_smoke(script: str | Path, *, repo_root: str | Path | None = None,
-                       pack_paths: list[str] | None = None, smoke_args: list[str] | None = None,
-                       expect_ckpt: bool = False, expect_json: bool = False,
-                       python_exe: str = sys.executable, timeout: int = 300) -> dict:
-    """Run the entry point and verify artifacts written into a fresh output directory."""
+def run_isolated_smoke(
+    script: str | Path, *, repo_root: str | Path | None = None, pack_paths: list[str] | None = None,
+    smoke_args: list[str] | None = None, expect_ckpt: bool = False, expect_json: bool = False,
+    python_exe: str = sys.executable, timeout: int = 300,
+) -> dict:
     repo = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
     entry = (repo / script).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -361,46 +224,41 @@ def run_isolated_smoke(script: str | Path, *, repo_root: str | Path | None = Non
             entry = stage / entry.relative_to(repo)
         elif not entry.is_file():
             raise FileNotFoundError(f"entry script missing: {script}")
-        return _run_smoke(entry, stage if pack_paths else repo, out_dir, isolated=bool(pack_paths),
-                          smoke_args=smoke_args, expect_ckpt=expect_ckpt, expect_json=expect_json,
-                          python_exe=python_exe, timeout=timeout)
+        return _run_smoke(
+            entry, stage if pack_paths else repo, out_dir, isolated=bool(pack_paths),
+            smoke_args=smoke_args, expect_ckpt=expect_ckpt, expect_json=expect_json,
+            python_exe=python_exe, timeout=timeout,
+        )
 
 
-def check_data_shortcuts(train_npz: str | Path, eval_npz: str | Path, **kwargs) -> dict:
-    """Delegate closed-loop action-state shortcut probing to data_shortcut_probe.py."""
-    import importlib.util
-
-    probe_path = Path(__file__).with_name("data_shortcut_probe.py")
-    spec = importlib.util.spec_from_file_location("tg_shortcut_probe", probe_path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.run_probe(Path(train_npz), Path(eval_npz), **kwargs)
-
-
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke-script", required=True)
-    parser.add_argument("--repo-root")
-    parser.add_argument("--pack", nargs="*")
-    parser.add_argument("--smoke-args", default="--smoke")
-    parser.add_argument("--expect-ckpt", action="store_true")
-    parser.add_argument("--expect-json", action="store_true")
-    parser.add_argument("--timeout", type=int, default=300)
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if "--smoke-args" in argv:
-        index = argv.index("--smoke-args")
-        if index + 1 < len(argv):
-            argv[index:index + 2] = ["--smoke-args=" + argv[index + 1]]
-    args = parser.parse_args(argv)
-    try:
-        result = run_isolated_smoke(args.smoke_script, repo_root=args.repo_root, pack_paths=args.pack,
-                                    smoke_args=shlex.split(args.smoke_args), expect_ckpt=args.expect_ckpt,
-                                    expect_json=args.expect_json, timeout=args.timeout)
-    except (RuntimeError, ValueError, OSError) as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    print(json.dumps(result))
-    return 0
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Layer 1 PyTorch parity, invariants, and isolated preflight smoke guard.")
+    ap.add_argument("--py-module", type=Path, default=None)
+    ap.add_argument("--smoke-script", default=None)
+    ap.add_argument("--repo-root", default=None)
+    ap.add_argument("--pack", nargs="*", default=None)
+    ap.add_argument("--smoke-args", default="--smoke")
+    ap.add_argument("--expect-ckpt", action="store_true")
+    ap.add_argument("--expect-json", action="store_true")
+    ap.add_argument("--timeout", type=int, default=300)
+    args = ap.parse_args(argv)
+    if args.smoke_script:
+        try:
+            res = run_isolated_smoke(
+                args.smoke_script, repo_root=args.repo_root, pack_paths=args.pack,
+                smoke_args=shlex.split(args.smoke_args), expect_ckpt=args.expect_ckpt,
+                expect_json=args.expect_json, timeout=args.timeout,
+            )
+            print(json.dumps(res))
+            return 0
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    if args.py_module:
+        res = run_module_invariants(args.py_module)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    ap.error("provide --py-module or --smoke-script")
 
 
 if __name__ == "__main__":

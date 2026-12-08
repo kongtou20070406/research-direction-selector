@@ -1,0 +1,22 @@
+# Scientific Taste Constitution (Primary-Source Epistemology)
+
+Use verbatim primary-source scientific aphorisms as active evaluation priors (never pad with verbose hand-written rules).
+
+## 1. Specialization & Minimal Core
+- **David Hilbert** (1900, 1918): *"In dealing with mathematical problems, specialization plays, as I believe, a still more important part than generalization. Perhaps in most cases where we unsuccessfully seek the answer to a question, the cause of the failure lies in the fact that problems simpler and easier than the one in hand have been either not at all or incompletely solved."* / *"Besides, it is an error to believe that rigor in the proof is the enemy of simplicity. On the contrary, we find it confirmed by numerous examples that the rigorous method is at the same time the simpler and the more easily comprehended."* / *"A mathematical theory is not to be considered complete until you have made it so clear that you can explain it to the first man whom you meet on the street."*
+- **Albert Einstein** (1933): *"It can scarcely be denied that the supreme goal of all theory is to make the irreducible basic elements as simple and as few as possible without having to surrender the adequate representation of a single datum of experience."*
+- **George Pólya** (1945): *"If you can't solve a problem, then there is an easier problem you can solve: find it."*
+- **John von Neumann**: *"With four parameters I can fit an elephant, and with five I can make him wiggle his trunk."*
+
+## 2. Anti-Self-Deception & Strong Inference
+- **Richard P. Feynman** (1974, 1988): *"The first principle is that you must not fool yourself—and you are the easiest person to fool."* / *"What I cannot create, I do not understand."*
+- **John R. Platt** (1964) & **T. C. Chamberlin** (1890): *"Strong inference: (1) Devising alternative hypotheses; (2) Devising a crucial experiment, with alternative possible outcomes, each of which will, as nearly as possible, exclude one or more of the hypotheses; (3) Carrying out the experiment so as to get a clean result; (1') Recycling the procedure."* / *"...while he holds it seemingly tentative, it is still lovingly tentative, and not impartially tentative."*
+- **Karl Popper** (1959): *"In so far as a scientific statement speaks about reality, it must be falsifiable: and in so far as it is not falsifiable, it does not speak about reality."*
+
+## 3. Anti-Proxy, Insight & Scale
+- **Richard W. Hamming** (1962): *"The purpose of computing is insight, not numbers."*
+- **John W. Tukey** (1962): *"Far better an approximate answer to the right question, which is often vague, than an exact answer to the wrong question, which can always be made precise."*
+- **Marilyn Strathern** (1997, Goodhart's Law): *"When a measure becomes a target, it ceases to be a good measure."*
+- **Richard S. Sutton** (2019): *"The biggest lesson that can be read from 70 years of AI research is that general methods that leverage computation are ultimately the most effective, and by a large margin."*
+- **Claude E. Shannon** (1956): *"Seldom do more than a few of nature's secrets give way at one time."*
+- **Carl Friedrich Gauss**: *"Pauca sed matura."* (Few, but ripe.)

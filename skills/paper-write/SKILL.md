@@ -18,15 +18,15 @@ The lead model drafts and revises all prose directly (`Claim == Evidence`: neith
 
 ## 2. Check (Facts, Narrative Craft & Polish Lock)
 
-- **Tables & numeric verification**: `verify_manuscript_formal.py --results-to-tex <RESULTS.json>` (`--draft-dir <dir> --ledger-bindings <json>` for bindings, 95% CI direction, and EN/ZH parity).
-- **Milestone gate**: `rds gate --milestone --fix` (`--no-sorry` at freeze). Mechanically checks bilingual craft (`narr-4dec`, `narr-abs-ci`, `narr-nested-brackets`, `story-defensive-contrib`, `story-contrib-bloat`, `unescaped-percent`, Chinese translationese at freeze), prints EN/ZH summaries & warnings even on exit 0, and checks PDF/layout hygiene.
+- **Tables & numeric verification**: `manuscript_formal.py --results-to-tex <RESULTS.json>` (`--draft-dir <dir> --ledger-bindings <json>` for bindings, 95% CI direction, and EN/ZH parity).
+- **Milestone gate**: `rds gate --milestone --fix` (`--no-sorry` at freeze). Mechanically checks bilingual craft, process leaks, PDF/layout hygiene, and rebuttal QA (`paper_gate.py --rebuttal <file>`).
 - **Polish lock**: Run `rds polish-start` before pure prose edits (blocked on open Gate 2 `[EVIDENCE]` blockers unless `--allow-with-evidence-blockers`) and `rds polish-check --compare` after edits for 0 drift in tables, display math, citations, or unexplained numbers.
-- **BibTeX & theory**: `rds bib --fix-dblp`; `theory_gate.py PAPER_ROOT`; `check_rebuttal.py check <dir>` ([rebuttal.md](references/rebuttal.md)).
+- **BibTeX & theory**: `rds bib --fix-dblp`; `manuscript_formal.py PAPER_ROOT --no-sorry`; `paper_gate.py --rebuttal <file>` ([rebuttal.md](references/rebuttal.md)).
 
 ## 3. Review, Human Triage & Freeze (Gates 2–3)
 
 - **Gate 2 — Isolated review & hard triage (max 2 rounds)**: `rds review` requires a Gate 1 `pitch_summary.json` receipt (or `--skip-pitch`); `--blank` exports comment-stripped `paper.tex` + 180-DPI `pages/page-*.png`. Present Bucket A (`[EVIDENCE]` -> return to `research-gate`, freeze prose) vs. Bucket B (`[STORY/PROSE]`) to the human; never paper over evidence gaps with caveats.
-- **Gate 3 — Pairwise blind check & freeze**: After pure polish, run `python skills/paper-write/scripts/review_panel.py <new> --compare <old> --out-dir <out> [--n 1|3]` (random `DRAFT A/B` + `soundness_regression`; human decides keep/revert, never auto `git reset`). Freeze via `--milestone --no-sorry`, `freeze_review.py`, and the 30-second Page 1–2 cold-read.
+- **Gate 3 — Pairwise blind check & freeze**: After pure polish, run `python skills/paper-write/scripts/review_panel.py <new> --compare <old> --out-dir <out> [--n 3]` (random `A/B` + `revert_soundness_regression`; human decides keep/revert). Freeze via `--milestone --no-sorry`, `review_panel.py --mode freeze`, and the 30-second Page 1–2 cold-read.
 
 ## Read on Demand
 

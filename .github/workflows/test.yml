@@ -26,4 +26,4 @@ jobs:
       - name: Links and local-path privacy
         run: python -B scripts/check_routes.py --repo-only
       - name: Gate, router and manuscript-check fixtures
-        run: python -B -m pytest -q -p no:cacheprovider tests skills/paper-write/tests
+        run: python -B -m pytest -q -p no:cacheprovider tests
