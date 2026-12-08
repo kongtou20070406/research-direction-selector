@@ -31,6 +31,7 @@ if str(REPO / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO / "scripts"))
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
+import rds_storage  # noqa: E402
 
 AGENT_DIRS = (".claude/skills", ".codex/skills", ".gemini/config/skills", ".agents/skills")
 PRESETS = ("minimal", "standard", "full")
@@ -173,6 +174,11 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
     detected_provider = rds_profile.detect_provider_backend(home=h)
     machine_resources = rds_resources.probe_machine_resources()
     recommended_guard = rds_resources.compute_resource_guard(machine_resources)
+    recommended_storage = rds_storage.resolve_storage_guard(scan_scratch=False)
+    existing_prof_data = rds_profile.load_profile(existing_profile) if existing_profile else {}
+    upgrade_reinit = rds_profile.check_upgrade_reinit(existing_prof_data) if existing_profile else {
+        "needed": False, "installed_version": rds_profile.current_rds_version(), "profile_version": "", "reason": "first_install", "missing_keys": [],
+    }
     missing_extras = [g for g, info in py_extras.items() if info["missing"]]
     missing_companions = [
         name for name, ok in (("proofline", proofline_ok), ("obelisk", obelisk_ok), ("cadence", cadence_ok)) if not ok
@@ -201,6 +207,9 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
         "cadence": cadence_ok,
         "machine_resources": machine_resources,
         "recommended_resource_guard": recommended_guard,
+        "recommended_storage_guard": recommended_storage,
+        "rds_version": rds_profile.current_rds_version(),
+        "upgrade_reinit": upgrade_reinit,
         "python_extras": py_extras,
         "missing_extras": missing_extras,
         "missing_companions": missing_companions,
@@ -211,8 +220,10 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
             "step_1_inspect": "python scripts/bootstrap.py setup --report-json",
             "step_2_confirm_with_human": [
                 "Report the auto-probed CPU/RAM/GPU (`machine_resources`) and confirm the everyday-use CPU & GPU guardrails (`recommended_resource_guard`: CPU thread cap + below-normal priority + GPU VRAM cap leaving >=4-6 GB free against WDDM spillover).",
+                "Confirm the auto-probed SSD/HDD storage tiers (`recommended_storage_guard`: hot weights on non-system SSD, cold archives on HDD/bulk drive, OS-drive agent scratch capped <=5 GB with zero checkpoints/caches).",
                 "Which missing Python extras to install (`paper` for PDF/figure gates, `formal` for Z3/SymPy/Hypothesis)?",
                 "Which optional companion tools to install (`proofline` zero-GPU Roofline+Z3 profiler, `obelisk` cross-session recall, `cadence` pure-CPU paragraph cadence advisory)?",
+                "If `upgrade_reinit.needed` is true (RDS major/minor upgrade), walk the researcher through confirming only the newly added guardrails/defaults and run `bootstrap.py setup --upgrade --yes` (preserves all existing custom settings).",
                 "Optional notes/Obsidian folder (`--vault`) and first project folder/mode (`probe`, `paper`, or `program`)?",
             ],
             "step_3_apply_non_interactive": (
@@ -248,6 +259,7 @@ def format_env_report(env: dict) -> str:
         f"  [COMP] Obelisk       : {'OK' if env.get('obelisk') else 'not installed (--install-companions obelisk)'}",
         f"  [COMP] Cadence       : {'OK' if env.get('cadence') else 'not installed (--install-companions cadence)'}",
         f"  [HW  ] Auto Guard    : {rds_resources.format_guard_summary(env.get('machine_resources') or {}, env.get('recommended_resource_guard') or {})}",
+        f"  [DISK] Storage Tiers : {rds_storage.format_storage_summary(env.get('recommended_storage_guard') or {})}",
         f"  [OPT ] XeLaTeX/PDF   : {'OK' if env['latex'] else 'not installed (only needed for paper PDF builds)'}",
         f"  [OPT ] GitHub CLI    : {'OK' if env['gh'] else 'not installed (optional)'}",
     ]
@@ -382,9 +394,10 @@ def write_local_profile(
         existing = Path(pointer_path.read_text(encoding="utf-8-sig").strip()).expanduser()
         if existing.is_file():
             return "kept", existing
-    payload: dict = {"id": "local", "dashboard_format": dashboard_format}
+    payload: dict = {"id": "local", "rds_version": rds_profile.current_rds_version(), "dashboard_format": dashboard_format}
     probed = rds_resources.probe_machine_resources()
     guard = rds_resources.compute_resource_guard(probed)
+    st_guard = rds_storage.resolve_storage_guard(scan_scratch=False)
     payload["local_resource_guard"] = {
         "auto_probed": True,
         "max_cpu_threads": guard["max_cpu_threads"],
@@ -394,6 +407,13 @@ def write_local_profile(
         "max_vram_fraction": guard["vram_fraction"],
         "min_free_vram_gb": guard["min_free_vram_gb"],
         "min_free_ram_gb": guard["min_free_ram_gb"],
+    }
+    payload["storage_guard"] = {
+        "auto_probed": True,
+        "hot_weights_root": st_guard.get("hot_weights_root", ""),
+        "cold_archive_root": st_guard.get("cold_archive_root", ""),
+        "system_min_free_gb": st_guard.get("system_min_free_gb", 50.0),
+        "system_scratch_max_gb": st_guard.get("system_scratch_max_gb", 5.0),
     }
     if provider_backend.strip() and provider_backend.strip() != "auto":
         payload["provider_backend"] = provider_backend.strip()
@@ -411,6 +431,62 @@ def write_local_profile(
     pointer_path.parent.mkdir(parents=True, exist_ok=True)
     pointer_path.write_text(str(profile_path.resolve()) + "\n", encoding="utf-8", newline="\n")
     return "written", profile_path.resolve()
+
+
+def upgrade_local_profile(
+    profile_path: Path,
+    *,
+    pointer_path: Path,
+    vault: Path | None = None,
+) -> tuple[str, Path, list[str]]:
+    """Non-destructively backfill newly introduced guardrails and bump `rds_version` in an existing profile."""
+    target = profile_path
+    if pointer_path.is_file():
+        cand = Path(pointer_path.read_text(encoding="utf-8-sig").strip()).expanduser()
+        if cand.is_file():
+            target = cand
+    if not target.is_file():
+        st, out = write_local_profile(target, pointer_path=pointer_path, vault=vault, force=False)
+        return st, out, ["created_fresh_profile"]
+    try:
+        data = json.loads(target.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    added: list[str] = []
+    if "local_resource_guard" not in data:
+        guard = rds_resources.compute_resource_guard(rds_resources.probe_machine_resources())
+        data["local_resource_guard"] = {
+            "auto_probed": True,
+            "max_cpu_threads": guard["max_cpu_threads"],
+            "max_cpu_fraction": 0.50,
+            "min_free_cores": 4,
+            "process_priority": guard["process_priority"],
+            "max_vram_fraction": guard["vram_fraction"],
+            "min_free_vram_gb": guard["min_free_vram_gb"],
+            "min_free_ram_gb": guard["min_free_ram_gb"],
+        }
+        added.append("local_resource_guard")
+    if "storage_guard" not in data:
+        st_guard = rds_storage.resolve_storage_guard(scan_scratch=False)
+        data["storage_guard"] = {
+            "auto_probed": True,
+            "hot_weights_root": st_guard.get("hot_weights_root", ""),
+            "cold_archive_root": st_guard.get("cold_archive_root", ""),
+            "system_min_free_gb": st_guard.get("system_min_free_gb", 50.0),
+            "system_scratch_max_gb": st_guard.get("system_scratch_max_gb", 5.0),
+        }
+        added.append("storage_guard")
+    if vault is not None and not data.get("vault"):
+        data["vault"] = vault.resolve().as_posix()
+        added.append("vault")
+    new_ver = rds_profile.current_rds_version()
+    if data.get("rds_version") != new_ver:
+        data["rds_version"] = new_ver
+        added.append(f"rds_version={new_ver}")
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return "upgraded", target.resolve(), added
 
 
 def _bootstrap_default_skill_dirs(home: Path, *, allow_host_cli_probe: bool) -> list[Path]:
@@ -444,6 +520,7 @@ def run_setup(
     profile_out: Path | None = None,
     pointer_path: Path | None = None,
     force_profile: bool = False,
+    upgrade: bool = False,
     non_interactive: bool = False,
     apply_links: bool = True,
     input_fn=input,
@@ -503,12 +580,16 @@ def run_setup(
     profile_state, profile_file = "skipped", None
     if chosen_preset != "minimal":
         target_profile = profile_out or (h / ".config" / "rds" / "profile.json")
-        profile_state, profile_file = write_local_profile(
-            target_profile, pointer_path=ptr, vault=chosen_vault,
-            lead_model=chosen_lead, worker_model=chosen_worker,
-            provider_backend=provider_backend, force=force_profile,
-        )
-        print(f"profile: {profile_state} ({profile_file})")
+        if upgrade:
+            profile_state, profile_file, added_keys = upgrade_local_profile(target_profile, pointer_path=ptr, vault=chosen_vault)
+            print(f"profile: {profile_state} ({profile_file}; updated={added_keys})")
+        else:
+            profile_state, profile_file = write_local_profile(
+                target_profile, pointer_path=ptr, vault=chosen_vault,
+                lead_model=chosen_lead, worker_model=chosen_worker,
+                provider_backend=provider_backend, force=force_profile,
+            )
+            print(f"profile: {profile_state} ({profile_file})")
 
     magpie = find_magpie() if home is None else None
     steps = plan(h, repo, magpie)
@@ -669,6 +750,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--worker-model", default="", help="optional engineering-worker model name for local profile")
     ap.add_argument("--profile-out", type=Path, default=None, help="custom destination path for local profile.json")
     ap.add_argument("--force-profile", action="store_true", help="overwrite existing local profile pointer during setup")
+    ap.add_argument("--upgrade", action="store_true", help="non-destructively backfill new guardrails and bump rds_version on existing profile")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--init-project", type=Path, help="onboard a project directory with zero glue scripts")
     ap.add_argument("--name", help="project name in Obsidian 项目.json")
@@ -689,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
             preset=args.preset, vault=args.vault, lead_model=args.lead_model,
             worker_model=args.worker_model, provider_backend=args.provider,
             extras=args.extras, companions=args.install_companions, cpu_torch=args.cpu_torch,
-            profile_out=args.profile_out, force_profile=args.force_profile, non_interactive=args.yes,
+            profile_out=args.profile_out, force_profile=args.force_profile, upgrade=args.upgrade, non_interactive=args.yes,
         )
         rc = subprocess.run([sys.executable, "-B", str(REPO / "scripts/check_routes.py"), "--repo-only"], check=False).returncode
         return 0 if (res["ok"] and rc == 0) else 1

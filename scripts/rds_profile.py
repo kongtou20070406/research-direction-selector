@@ -73,6 +73,71 @@ def _load_profile_file(path: Path | None) -> dict[str, Any]:
         return {}
 
 
+def _parse_semver(raw: str) -> tuple[int, int, int]:
+    parts = [int(x) for x in str(raw or "").strip().lstrip("vV").split(".")[:3] if x.isdigit()]
+    while len(parts) < 3:
+        parts.append(0)
+    return parts[0], parts[1], parts[2]
+
+
+@lru_cache(maxsize=4)
+def current_rds_version(repo_root: str = "") -> str:
+    """Read installed RDS version from pyproject.toml (cached, zero external deps)."""
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[1]
+    pp = root / "pyproject.toml"
+    if pp.is_file():
+        try:
+            data = tomllib.loads(pp.read_text(encoding="utf-8-sig"))
+            ver = str(((data.get("project") or {}).get("version")) or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return "0.0.0"
+
+
+def check_upgrade_reinit(
+    profile: dict[str, Any] | None = None,
+    *,
+    current_version: str | None = None,
+) -> dict[str, Any]:
+    """Detect RDS major/minor upgrades so agents proactively guide the researcher through delta re-init."""
+    prof = load_profile() if profile is None else (profile if isinstance(profile, dict) else {})
+    installed = str(current_version or current_rds_version()).strip()
+    if not prof:
+        return {
+            "needed": False,
+            "installed_version": installed,
+            "profile_version": "",
+            "reason": "no_profile",
+            "missing_keys": [],
+            "guide_cmd": "python scripts/bootstrap.py setup --report-json",
+            "apply_cmd": "python scripts/bootstrap.py setup --upgrade --yes",
+        }
+    prev = str(prof.get("rds_version") or "").strip()
+    missing = [k for k in ("local_resource_guard", "storage_guard") if k not in prof]
+    cur_t = _parse_semver(installed)
+    prev_t = _parse_semver(prev) if prev else (0, 0, 0)
+    needed = (not prev) or (cur_t[:2] > prev_t[:2])
+    if not prev:
+        reason = f"profile has no rds_version stamp (installed {installed})"
+    elif cur_t[0] > prev_t[0]:
+        reason = f"major upgrade {prev} -> {installed}"
+    elif cur_t[1] > prev_t[1]:
+        reason = f"minor upgrade {prev} -> {installed}"
+    else:
+        reason = "up_to_date"
+    return {
+        "needed": needed,
+        "installed_version": installed,
+        "profile_version": prev,
+        "reason": reason,
+        "missing_keys": missing,
+        "guide_cmd": "python scripts/bootstrap.py setup --report-json",
+        "apply_cmd": "python scripts/bootstrap.py setup --upgrade --yes",
+    }
+
+
 def load_profile(path: str | Path | None = None) -> dict[str, Any]:
     resolved_path = Path(path).expanduser() if path is not None else resolve_profile_path()
     base = _load_profile_file(resolved_path)

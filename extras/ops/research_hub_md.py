@@ -202,6 +202,7 @@ def summarize_hub_for_ai(state: dict[str, Any], *, project_root: Path | None = N
     vault_root = Path(str(state.get("vault_root") or "")) if state.get("vault_root") else None
     colab, quota = state.get("colab") or {}, state.get("ai_quota") or {}
     projects, programs, guard = state.get("projects") or [], state.get("programs") or [], state.get("resource_guard") or {}
+    storage = state.get("storage_guard") or {}
 
     active_jobs = [
         {"name": j.get("name"), "project": j.get("project"), "gpu": j.get("gpu"), "status": j.get("status"), "progress": _format_job_progress(j)}
@@ -250,6 +251,12 @@ def summarize_hub_for_ai(state: dict[str, Any], *, project_root: Path | None = N
                 "vram_fraction": guard.get("vram_fraction"),
                 "min_free_vram_gb": guard.get("min_free_vram_gb"),
             } if guard else None,
+            "storage_guard": {
+                "hot_weights_root": storage.get("hot_weights_root"),
+                "cold_archive_root": storage.get("cold_archive_root"),
+                "system_scratch_max_gb": storage.get("system_scratch_max_gb"),
+                "alerts": storage.get("alerts") or [],
+            } if storage else None,
         },
         "quota_alerts": alerts[:6],
         "current_project": matched_proj,
@@ -357,6 +364,8 @@ def render_global_overview_md(payload: dict[str, Any]) -> str:
     """Project `hub_state.json` into a clean, scannable Vault root `00-科研总览.md`."""
     projects, programs = payload.get("projects") or [], payload.get("programs") or []
     colab, quota, knowledge, guard = payload.get("colab") or {}, payload.get("ai_quota") or {}, payload.get("knowledge") or [], payload.get("resource_guard") or {}
+    storage = payload.get("storage_guard") or {}
+    disk_alerts = list(storage.get("alerts") or [])
 
     active_res = [p for p in projects if p.get("status") == "active" and p.get("role") == "research"]
     active_tools = [p for p in projects if p.get("status") == "active" and p.get("role") != "research"]
@@ -386,8 +395,10 @@ def render_global_overview_md(payload: dict[str, Any]) -> str:
         f"> - **直达入口**：[[{PAGE_HTML}|交互科研指挥台]] · [[{KB_INDEX_MD[:-3]}|知识与反默认索引]] · 同源 `rds status --ai`",
     ]
 
-    if warn_jobs or alerts:
-        lines.extend(["", f"> [!warning] 需要关注（{len(warn_jobs) + len(alerts)} 项）"])
+    if warn_jobs or alerts or disk_alerts:
+        lines.extend(["", f"> [!warning] 需要关注（{len(warn_jobs) + len(alerts) + len(disk_alerts)} 项）"])
+        for da in disk_alerts[:4]:
+            lines.append(f"> - **磁盘红线**：{escape_obsidian_inline(da)}")
         for j in warn_jobs[:4]:
             lines.append(f"> - **任务异常** `{j.get('name')}`（{j.get('project')} / {j.get('gpu')}）：{_format_job_progress(j, compact=True)}")
         for a in alerts[:6]:
@@ -424,14 +435,24 @@ def render_global_overview_md(payload: dict[str, Any]) -> str:
             lines.append(f"- **`{pr.get('name')}`** — {safe_clip(escape_obsidian_inline(pr.get('description') or ''), 96)}")
 
     lines.extend(["", "## 在跑实验与本机护栏", ""])
-    if guard:
-        lines.extend([
-            "> [!info] 本机资源保护红线",
-            f"> CPU 上限 `{guard.get('max_cpu_threads')}/{guard.get('cpu_logical')}` 线程（`{guard.get('process_priority')}`）· "
-            f"RAM 预留 `≥ {guard.get('min_free_ram_gb')} GB` · "
-            f"VRAM 上限 `{int(round(float(guard.get('vram_fraction') or 0) * 100))}%`（预留 `≥ {guard.get('min_free_vram_gb')} GB`）",
-            "",
-        ])
+    if guard or storage:
+        lines.append("> [!info] 本机资源与存储红线")
+        if guard:
+            lines.append(
+                f"> - **算力红线**：CPU 上限 `{guard.get('max_cpu_threads')}/{guard.get('cpu_logical')}` 线程（`{guard.get('process_priority')}`）· "
+                f"RAM 预留 `≥ {guard.get('min_free_ram_gb')} GB` · "
+                f"VRAM 上限 `{int(round(float(guard.get('vram_fraction') or 0) * 100))}%`（预留 `≥ {guard.get('min_free_vram_gb')} GB`）"
+            )
+        if storage and (storage.get("volumes") or storage.get("hot_weights_root")):
+            vols_s = " · ".join(f"`{v['mount']}` {v['media']} 剩 {v['free_gb']:.0f}/{v['total_gb']:.0f} GB" for v in (storage.get("volumes") or [])[:4])
+            lines.append(
+                f"> - **存储分级**：热权重({storage.get('hot_media', 'SSD')}) `{storage.get('hot_weights_root')}` · "
+                f"冷归档({storage.get('cold_media', 'HDD')}) `{storage.get('cold_archive_root')}` · "
+                f"系统盘 scratch 上限 `{storage.get('system_scratch_max_gb', 5):.0f} GB`"
+            )
+            if vols_s:
+                lines.append(f"> - **磁盘余量**：{vols_s}")
+        lines.append("")
     if active_jobs:
         lines.extend(["| 任务（课题） | 卡型 / 账号 | 进度与预计完工 |", "| --- | --- | --- |"])
         for j in active_jobs[:12]:

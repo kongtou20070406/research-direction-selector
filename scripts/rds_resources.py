@@ -168,8 +168,8 @@ def compute_resource_guard(
     }
 
 
-def resolve_active_guard(profile: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Merge live hardware auto-probe with optional profile `local_resource_guard` overrides."""
+def resolve_active_guard(profile: dict[str, Any] | None = None, *, include_storage: bool = True) -> dict[str, Any]:
+    """Merge live hardware auto-probe with optional profile `local_resource_guard` & `storage_guard`."""
     res = probe_machine_resources()
     cfg = (profile or {}).get("local_resource_guard") if isinstance(profile, dict) else None
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -186,7 +186,20 @@ def resolve_active_guard(profile: dict[str, Any] | None = None) -> dict[str, Any
         guard["max_cpu_threads"] = capped
         for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "TORCH_NUM_THREADS", "RDS_MAX_CPU_THREADS"):
             guard["env_overrides"][k] = str(capped)
-    return {"resources": res, "guard": guard}
+    out: dict[str, Any] = {"resources": res, "guard": guard}
+    if include_storage:
+        try:
+            here = str(Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            import rds_storage  # noqa: PLC0415
+
+            st = rds_storage.resolve_storage_guard(profile)
+            out["storage"] = st
+            guard["env_overrides"].update(st.get("env_overrides") or {})
+        except Exception:
+            out["storage"] = {}
+    return out
 
 
 def format_guard_summary(res: dict[str, Any], guard: dict[str, Any]) -> str:
@@ -440,6 +453,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(info, ensure_ascii=False, indent=2))
     else:
         print(format_guard_summary(info["resources"], info["guard"]))
+        if info.get("storage"):
+            import rds_storage  # noqa: PLC0415
+
+            print(f"Storage : {rds_storage.format_storage_summary(info['storage'])}")
+            for al in info["storage"].get("alerts") or []:
+                print(f"WARN    : {al}")
         if "bench" in info:
             mm = info["bench"]["matmul"]
             dk = info["bench"]["disk"]

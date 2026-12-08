@@ -22,6 +22,7 @@ import check_routes  # noqa: E402
 import rds_migrate  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
+import rds_storage  # noqa: E402
 import rds_taste  # noqa: E402
 import rds_workspace  # noqa: E402
 import sync_skills  # noqa: E402
@@ -84,8 +85,22 @@ def _check_env(*, detailed: bool = False) -> tuple[str, str]:
 
 
 def _check_resources() -> tuple[str, str]:
-    info = rds_resources.resolve_active_guard(rds_profile.load_profile())
+    info = rds_resources.resolve_active_guard(rds_profile.load_profile(), include_storage=False)
     return ("OK", rds_resources.format_guard_summary(info["resources"], info["guard"]))
+
+
+def _check_storage() -> tuple[str, str]:
+    st = rds_storage.resolve_storage_guard(rds_profile.load_profile())
+    summary = rds_storage.format_storage_summary(st)
+    alerts = st.get("alerts") or []
+    return ("WARN", f"{summary}; ALERTS: {'; '.join(alerts)}") if alerts else ("OK", summary)
+
+
+def _check_upgrade() -> tuple[str, str]:
+    upg = rds_profile.check_upgrade_reinit()
+    if upg.get("needed"):
+        return ("WARN", f"{upg['reason']} — guide user through delta re-init (`{upg['apply_cmd']}`)")
+    return ("OK", f"v{upg['installed_version']} (profile={upg['profile_version'] or 'none'})")
 
 
 def _check_tasks(*, skip: bool = False) -> tuple[str, str]:
@@ -204,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         ("taste", *_check_taste()),
         ("env", *_check_env(detailed=bool(args.env))),
         ("resources", *_check_resources()),
+        ("storage", *_check_storage()),
+        ("upgrade", *_check_upgrade()),
         ("tasks", *_check_tasks(skip=bool(args.no_tasks))),
     ]
     if args.project is not None or args.retro:

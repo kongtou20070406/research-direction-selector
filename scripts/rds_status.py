@@ -173,6 +173,12 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         next_cmd = "rds formal --mode solve"
 
     hub_proj = _load_hub_projection(root, vault=vault, include_all=include_all)
+    upg = rds_profile.check_upgrade_reinit()
+    if upg.get("needed"):
+        advisories.insert(
+            0,
+            f"RDS major/minor upgrade ({upg['reason']}): guide researcher through delta re-init (`{upg['apply_cmd']}`)",
+        )
 
     return {
         "project_root": str(root),
@@ -191,6 +197,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "review_gate": ((panel or {}).get("triage") or {}).get("recommended_gate") if panel else None,
         },
         "hub": hub_proj,
+        "upgrade_reinit": upg if upg.get("needed") else None,
         "top_defects": defects[:5],
         "advisories": advisories[:4],
         "requires_human": requires_human,
