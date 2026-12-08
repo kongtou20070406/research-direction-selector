@@ -262,6 +262,7 @@ def _taste_header() -> str:
 def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated", focus: str = "") -> str:
     return (
         f"You are an independent blind {venue} reviewer (persona={persona}). Evaluate ONLY the manuscript below.\n"
+        "Apply readable clinical precision: flag both salesmanship/hype and opaque jargon; reward plain, exact causal mechanism and candid failure boundaries.\n"
         f"{_taste_header()}"
         f"{f'Extra focus: {focus}' if focus else ''}\n"
         "Return STRICT JSON only:\n"
@@ -284,7 +285,7 @@ def build_pitch_prompt(excerpt: str, *, venue: str = "ICML") -> str:
 
 def build_compare_prompt(text_a: str, text_b: str, *, venue: str = "ICML", focus: str = "") -> str:
     return (
-        f"Blind side-by-side {venue} comparison of Manuscript A vs Manuscript B. Prefer clarity AND strict factual soundness.\n"
+        f"Blind side-by-side {venue} comparison of Manuscript A vs Manuscript B. Prefer readable clinical precision AND strict factual soundness (penalize both hype and dense jargon).\n"
         f"{_taste_header()}"
         f"{f'Focus: {focus}' if focus else ''}\n"
         "Return STRICT JSON only:\n"

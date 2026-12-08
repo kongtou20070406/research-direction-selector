@@ -1174,7 +1174,7 @@ def test_command_center_gpu_timestamp_refresh_and_windows_no_popup(tmp_path, mon
     }), encoding="utf-8")
 
     payload = center["collect_hub_payload"](vault, today=center["_dt"].date(2026, 12, 3))
-    assert payload["compute"]["local_gpu"]["updated"] == "2026-12-02 21:57:11"
+    assert payload["compute"]["local_gpu"]["updated"] == "2026-12-03 11:52:02"
     assert payload["compute"]["colab"]["source"] in ("colab_hub_state.json", "hub.db")
 
 

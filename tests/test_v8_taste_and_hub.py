@@ -20,12 +20,12 @@ import skill_router  # noqa: E402
 
 
 def test_taste_constitution_parses_primary_source_aphorisms_and_untruncated_anchors(tmp_path):
-    # Positive: canonical primary-source quotes load cleanly without personal paths
+    # Positive: canonical primary-source quotes load cleanly (incl. Section 4 Readable Clinical Precision)
     raw = rds_taste.load_taste_text()
     quotes = rds_taste.parse_aphorisms(raw)
     authors = {q["author"] for q in quotes}
-    assert len(quotes) >= 10
-    assert {"David Hilbert", "Richard P. Feynman", "Richard W. Hamming", "Karl Popper"} <= authors
+    assert len(quotes) >= 15
+    assert {"David Hilbert", "Richard P. Feynman", "Richard W. Hamming", "Karl Popper", "George Orwell", "William Osler"} <= authors
 
     # Positive: un-truncated anti-default insight (> 92 chars!) keeps its full mechanism punchline
     kb = tmp_path / "cross.jsonl"
@@ -64,28 +64,55 @@ def test_unified_research_hub_builds_single_4tab_offline_webpage(tmp_path):
         "propositions": [{"id": "P1", "title": "Zero-residual fixed point holds", "status": "proved", "evidence": ["card/001"]}],
     }), encoding="utf-8")
 
-    # Shared program.json across two projects must deduplicate cleanly
+    # Shared program.json & root across two projects: deduplicates program AND keeps secondary project focus clean
     (data / "项目.json").write_text(json.dumps({
-        "projA": {"role": "research", "status": "active", "mode": "program", "deadline": "2027-01-15", "root": str(proj_dir), "description": "Primary study"},
-        "projB": {"role": "research", "status": "active", "mode": "program", "root": str(proj_dir), "description": "Sub-line"},
+        "demo_proj": {"role": "research", "status": "active", "mode": "program", "deadline": "2027-01-15", "root": str(proj_dir), "description": "Primary study"},
+        "projB": {"role": "research", "status": "active", "mode": "program", "root": str(proj_dir), "description": "Independent sub-line"},
+    }, ensure_ascii=False), encoding="utf-8")
+    (data / "colab_hub_state.json").write_text(json.dumps({
+        "updated": "2026-12-08 11:20:00",
+        "total_cu": 2950.5,
+        "active_vms": 2,
+        "running_total": 2,
+        "queued_total": 1,
+        "accounts": [
+            {"name": "acctA", "primary": True, "vms": 2, "balance": 1950.5, "rate": 12.5, "hours": "156.0h"},
+            {"name": "acctB", "primary": False, "vms": 0, "balance": 1000.0, "rate": 0.0, "hours": ""},
+        ],
+        "local_gpu": {"name": "NVIDIA GeForce RTX 5090", "status": "busy", "util_pct": 25.0, "mem_used_mib": 16384.0, "mem_total_mib": 32768.0, "temp_c": 52.0},
+        "jobs": [{"id": "j1", "project": "demo_proj", "name": "run_a", "status": "running", "gpu": "L4", "account": "acctA"}],
     }, ensure_ascii=False), encoding="utf-8")
     (data / "跨项目.jsonl").write_text(json.dumps({
         "id": "X-001", "kind": "practice",
         "statement": "[反默认认知] 单一代理指标不可信——默认直觉：验证损失降即推理强。最新认知：需真实闭环反例检验。",
-        "scope": "world-model", "evidence": ["card/010"], "source": "projA", "date": "2026-12-08", "status": "active",
+        "scope": "world-model", "evidence": ["card/010"], "source": "demo_proj", "date": "2026-12-08", "status": "active",
     }, ensure_ascii=False) + "\n", encoding="utf-8")
 
     out_html = research_hub.write_hub(vault, today=dt.date(2026, 12, 8))
     assert out_html == (vault / research_hub.PAGE_HTML).resolve()
     html_txt = out_html.read_text(encoding="utf-8")
     assert "一体化科研工作台" in html_txt
-    assert "1 总览与算力" in html_txt and "2 资料库" in html_txt and "3 研究树与论文" in html_txt and "4 品味宪法" in html_txt
-    assert "David Hilbert" in html_txt and "真实闭环反例检验" in html_txt
+    assert "1 总览与额度" in html_txt and "2 资料库" in html_txt and "3 研究树与论文" in html_txt and "4 AI 科研准绳" in html_txt
+    assert "Colab 算力池与额度消耗" in html_txt and "AI 订阅与额度消耗" in html_txt and "可读懂的临床腔" in html_txt
+    assert "真实闭环反例检验" in html_txt and "2950.5" in html_txt
 
     payload = research_hub.collect_hub_payload(vault, today=dt.date(2026, 12, 8))
     assert len(payload["programs"]) == 1
-    assert "projA" in payload["programs"][0]["project"] and "projB" in payload["programs"][0]["project"]
+    assert "demo_proj" in payload["programs"][0]["project"] and "projB" in payload["programs"][0]["project"]
+    proj_map = {p["name"]: p for p in payload["projects"]}
+    assert "零残差对消极简机制" in proj_map["demo_proj"]["focus"]
+    assert proj_map["projB"]["focus"] == ""  # secondary project sharing root never leaks primary focus!
+    assert payload["colab"]["total_cu"] == 2950.5 and payload["colab"]["total_rate"] == 12.5
+    assert payload["colab"]["local_gpu"]["mem_used_gb"] == 16.0
     assert payload["knowledge"][0]["anti_default"] is True
+
+    # Privacy-safe Chinese AI quota formatter strips emails cleanly
+    q_fmt = research_hub.format_ai_quota(
+        [{"provider": "codex", "plan": "prolite", "user": "secret@example.com", "windows": [{"remaining": 18, "used": 82}], "balance": "16680 credits"}],
+        {"gateway_online": True, "online_model_count": 12, "conserve_alerts": [{"provider": "codex", "plan": "prolite", "pace_ratio": 2.1, "eta_empty_days": 1.1}]},
+    )
+    assert q_fmt["alert_count"] == 1 and q_fmt["accounts"][0]["pace_zh"] == "过速告警"
+    assert "secret@example.com" not in json.dumps(q_fmt, ensure_ascii=False)
     assert rds_cli.main(["hub", "--vault", str(vault)]) == 0
 
     # Negative mutation: script-breaking HTML/XSS payload and malformed scalar fields never break hub

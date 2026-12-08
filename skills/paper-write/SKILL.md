@@ -5,7 +5,7 @@ description: Draft, revise, frame, review, or finalize top-venue ML/AI papers (I
 
 # Manuscript Writing (`Status -> Write -> Check -> Review & Freeze`)
 
-The lead model drafts and revises all prose directly (`Claim == Evidence`: neither overclaiming nor underselling). **AI-first tool belt:** start drafting/revision turns by running `rds status --ai` silently (`g1_pitch`, `gate`, `g2_review`, `locks`), run `rds pitch | gate | review | polish-start | polish-check | bib` in the background, and present only findings, 5-sentence plain-language mirrors, and decision points — never ask the researcher to type commands.
+The lead model drafts and revises all prose directly (`Claim == Evidence`: readable clinical precision — diagnostic, plain, zero salesmanship, zero opaque jargon; grounded in `skills/research-gate/references/scientific-taste.md`). **AI-first tool belt:** start drafting/revision turns by running `rds status --ai` silently (`g1_pitch`, `gate`, `g2_review`, `locks`), run `rds pitch | gate | review | polish-start | polish-check | bib` in the background, and present only findings, 5-sentence plain-language mirrors, and decision points — never ask the researcher to type commands.
 
 ## 1. Write
 

@@ -1,526 +1,671 @@
-"""All-in-one offline local Research Hub webpage (`rds hub`).
-
-Replaces 9 fragmented HTML/Obsidian dashboard generators with one compact
-collector + single-file 4-tab local web app (0 LLM tokens, zero external assets):
-  1. Overview & Compute  (active projects, deadlines, focus, local GPU + Colab hub)
-  2. Knowledge Base      (un-truncated search/filter over all *.jsonl + anti-default insights)
-  3. Programs & Papers   (program.json propositions, claims, RESULTS.json & PDFs)
-  4. Taste Constitution  (verbatim primary-source epistemology aphorisms)
-"""
+"""Unified single-file offline Research Hub (`rds hub`) — warm-paper Chinese UI with live quota, Colab CU, KB & trees."""
 
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+import contextlib
 import datetime as _dt
-import html as _html
 import json
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 import webbrowser
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-for _p in (str(HERE), str(SCRIPTS_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-import ops_common  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
+_OPS_DIR = Path(__file__).resolve().parent
+if str(_OPS_DIR) not in sys.path:
+    sys.path.insert(0, str(_OPS_DIR))
+from research_hub_view import render_hub_html  # noqa: E402
+
 PAGE_HTML = "00-科研指挥台.html"
-IGNORED_JSONL = {"总览刷新记录.jsonl"}
-_ANTI_DEFAULT_RE = re.compile(r"反默认认知|默认直觉|counter[- ]?intuition|anti[- ]?default", re.I)
-_FOCUS_RE = re.compile(r"^\s*-\s*(?:当前主攻|Current Focus)[:：]\s*(.+)$", re.M)
+_ANTI_RE = re.compile(r"反默认认知|默认直觉|counter[- ]?intuition|anti[- ]?default", re.I)
+_FOCUS_RE = re.compile(r"^\s*[-*]\s*(?:当前主攻|Current Focus)[:：]\s*(.+)$", re.M)
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")
+
+_ROLE_ZH = {"research": "研究", "tool": "工具", "reference": "参考"}
+_MODE_ZH = {"program": "长期探索", "paper": "论文冲刺", "tool": "工具", "reference": "参考"}
+_STATUS_ZH = {"active": "进行中", "paused": "暂缓", "archived": "已归档", "done": "已完成"}
+_JOB_STATUS_ZH = {"running": "运行中", "queued": "排队中", "done": "已完成", "failed": "失败", "cancelled": "已取消"}
+_KIND_ZH = {"primitive": "保留原语", "dead_end": "避坑禁区", "asset": "跨项目资产", "practice": "外部实践"}
+_PACE_ZH = {
+    "CONSERVE": ("过速告警", "err"),
+    "EXHAUSTED": ("已耗尽", "err"),
+    "SURPLUS": ("充裕待消纳", "ok"),
+    "BALANCED": ("节奏均衡", "info"),
+}
+_PROVIDER_ZH = {
+    "codex": "ChatGPT",
+    "cursor": "Cursor",
+    "stepthesis": "StepThesis",
+    "workbuddy": "WorkBuddy",
+    "workbuddy-ai": "WorkBuddy-AI",
+    "tencent-cloud": "腾讯云",
+}
+
+_PRINCIPLES_ZH = [
+    {
+        "num": "01",
+        "title": "极简第一性",
+        "summary": "先解最简核心特例，能删部件就绝不叠补丁；严格证明与清晰直觉同源，不为拟合表象盲目加参数。",
+        "thinkers": "Hilbert · Einstein · Pólya · von Neumann",
+        "enforces": "AI 改架构前先做最小反例与减法消融，拒绝复杂花活。",
+    },
+    {
+        "num": "02",
+        "title": "强推论与反自欺",
+        "summary": "先列出互斥假说，再设计 5 分钟判决探针排除错误分支；不顺杆编圆场故事，连反面证据一起摆上台面。",
+        "thinkers": "Feynman · Platt & Chamberlin · Popper",
+        "enforces": "未实测解释必须标为待证假说并附证伪线，写进卡后不可事后改尺子。",
+    },
+    {
+        "num": "03",
+        "title": "指标防异化与真洞见",
+        "summary": "计算的目的是洞见而非刷数字；当代理指标变成优化目标时它就失效了，优先通用算力可扩展方法。",
+        "thinkers": "Hamming · Tukey · Strathern · Sutton · Shannon · Gauss",
+        "enforces": "先验真残差与真实闭环，再看代理分；对比必报分母、区间与最差样本。",
+    },
+    {
+        "num": "04",
+        "title": "可读懂的临床腔",
+        "summary": "像主治医生读病理片：冷静直报病灶、基线、负结果与失效边界，不打鸡血也不堆学术黑话，让外行一眼看懂。",
+        "thinkers": "Orwell · Osler · Feynman · E. B. White · Hilbert",
+        "enforces": "论文与日常汇报同守双尺：零推销词、零套娃括号、删光多余废话。",
+    },
+]
 
 
-def _read_text(path: Path) -> str:
+def _read_json(path: Path) -> dict | list | None:
+    if not path.is_file():
+        return None
     try:
-        return path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        return ""
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
 
 
-def _read_json(path: Path, default):
-    txt = _read_text(path).strip()
-    if not txt:
-        return default
+def _as_list(val) -> list:
+    if isinstance(val, list):
+        return val
+    return [val] if isinstance(val, str) and val.strip() else []
+
+
+def _to_float(val) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
     try:
-        return json.loads(txt)
-    except ValueError:
-        return default
+        return float(val)
+    except (TypeError, ValueError):
+        return None
 
 
-def _first_meaningful_line(path: Path, limit: int = 160) -> str:
-    txt = _read_text(path)
-    m = _FOCUS_RE.search(txt)
-    if m:
-        return m.group(1).strip()[:limit]
-    for raw in txt.splitlines():
-        s = raw.strip().lstrip("#>-* ").strip()
-        if len(s) >= 8 and not s.startswith(("<!--", "---")):
-            return s[:limit]
+def _clean_text(s: str) -> str:
+    return _EMAIL_RE.sub("", str(s or "")).strip()
+
+
+def _extract_focus(root: Path) -> str:
+    """Extract real current focus from STATUS.md/BELIEFS.md/NOTEBOOK.md, skipping H1 title banners."""
+    for fn in ("BELIEFS.md", "STATUS.md", "NOTEBOOK.md", "GOAL.md"):
+        p = root / fn
+        if not p.is_file():
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        m = _FOCUS_RE.search(txt)
+        if m:
+            return m.group(1).strip()[:220]
+    for fn in ("BELIEFS.md", "GOAL.md"):
+        p = root / fn
+        if not p.is_file():
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for raw in txt.splitlines():
+            s = raw.strip()
+            if not s or s.startswith(("#", "<!--", "---", ">", "|")):
+                continue
+            s = s.lstrip("-* ").strip()
+            if len(s) >= 10 and "Shared Notebook" not in s and "记事本" not in s[:16]:
+                return s[:180]
     return ""
 
 
-def _str_list(val) -> list[str]:
-    if isinstance(val, list):
-        return [str(x).strip() for x in val if x is not None and str(x).strip()]
-    return [val.strip()] if isinstance(val, str) and val.strip() else []
-
-
-def _resolve_root(vault: Path, raw: str | None) -> Path | None:
-    if not isinstance(raw, str) or not raw.strip():
+def _parse_iso_dt(raw: str) -> _dt.datetime | None:
+    s = str(raw or "").strip()
+    if not s:
         return None
-    p = Path(raw.strip())
-    if not p.is_absolute():
-        p = (vault / p).resolve()
-    return p if p.exists() else None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return _dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
 
 
-def _collect_projects(vault: Path, data_dir: Path, today: _dt.date) -> tuple[list[dict], list[dict]]:
-    raw_reg = _read_json(data_dir / "项目.json", {})
-    if not isinstance(raw_reg, dict):
-        raw_reg = _read_json(data_dir / "projects.json", {})
-    if not isinstance(raw_reg, dict):
-        raw_reg = {}
+def _format_reset_zh(raw_iso: str, now_utc: _dt.datetime) -> str:
+    dt_obj = _parse_iso_dt(raw_iso)
+    if dt_obj is None:
+        return ""
+    if dt_obj.tzinfo is None:
+        dt_obj = dt_obj.replace(tzinfo=_dt.timezone.utc)
+    delta_h = (dt_obj.astimezone(_dt.timezone.utc) - now_utc).total_seconds() / 3600.0
+    if delta_h <= 0:
+        return "即将重置"
+    if delta_h < 24:
+        return f"{delta_h:.1f} 小时后重置"
+    return f"{delta_h / 24.0:.1f} 天后重置"
 
-    projects: list[dict] = []
-    programs: list[dict] = []
-    seen_prog: dict[Path, dict] = {}
-    for name, cfg in raw_reg.items():
+
+def _load_colab(vault: Path) -> dict:
+    """Load live Colab CU balance, burn rate, account breakdown, leases, jobs, and real local GPU."""
+    data_dir = vault / "知识库" / "_数据"
+    state = _read_json(data_dir / "colab_hub_state.json")
+    state = state if isinstance(state, dict) else {}
+
+    accounts: list[dict] = []
+    total_rate = 0.0
+    for acc in (state.get("accounts") or []):
+        if not isinstance(acc, dict):
+            continue
+        bal = _to_float(acc.get("balance"))
+        rate = _to_float(acc.get("rate")) or 0.0
+        total_rate += max(0.0, rate)
+        accounts.append({
+            "name": str(acc.get("name") or "账号"),
+            "primary": bool(acc.get("primary")),
+            "vms": int(acc.get("vms") or 0),
+            "balance": round(bal, 2) if bal is not None else None,
+            "rate": round(rate, 2),
+            "hours": str(acc.get("hours") or ""),
+        })
+
+    total_cu = _to_float(state.get("total_cu"))
+    if total_cu is None and accounts:
+        bals = [a["balance"] for a in accounts if a["balance"] is not None]
+        total_cu = round(sum(bals), 2) if bals else None
+
+    leases: list[dict] = []
+    for ls in (state.get("leases") or []):
+        if isinstance(ls, dict):
+            leases.append({
+                "account": str(ls.get("account") or ""),
+                "gpu": str(ls.get("gpu") or ""),
+                "active_jobs": int(ls.get("active_jobs") or 0),
+                "label": str(ls.get("label") or ""),
+            })
+
+    jobs_by_id: dict[str, dict] = {}
+    for j in (state.get("jobs") or []):
+        if not isinstance(j, dict):
+            continue
+        jid = str(j.get("id") or j.get("name") or "")
+        st = str(j.get("status") or "").lower()
+        jobs_by_id[jid] = {
+            "id": jid,
+            "name": str(j.get("name") or jid),
+            "project": str(j.get("project") or ""),
+            "status": st,
+            "status_zh": _JOB_STATUS_ZH.get(st, st or "未知"),
+            "gpu": str(j.get("gpu") or ""),
+            "account": str(j.get("account") or ""),
+            "updated": str(j.get("updated") or j.get("started_at") or ""),
+        }
+
+    counts = {
+        "running": int(state.get("running_total") or 0),
+        "queued": int(state.get("queued_total") or state.get("queued") or 0),
+        "done": 0,
+        "failed": 0,
+    }
+
+    # Augment counts and historical jobs from ~/.colab-hub/hub.db when available (read-only)
+    db_path = Path(os.environ.get("COLAB_HUB_HOME") or (Path.home() / ".colab-hub")) / "hub.db"
+    db_used = False
+    if db_path.is_file() and "PYTEST_CURRENT_TEST" not in os.environ:
+        try:
+            with contextlib.closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
+                db_used = True
+                conn.row_factory = sqlite3.Row
+                for r in conn.execute("SELECT status, COUNT(*) AS c FROM jobs GROUP BY status").fetchall():
+                    k = str(r["status"] or "").lower()
+                    if k in counts:
+                        counts[k] = max(counts[k], int(r["c"]))
+                rows = conn.execute(
+                    "SELECT id, name, project, status, COALESCE(NULLIF(allocated_gpu, ''), gpus) AS gpu, account, "
+                    "COALESCE(NULLIF(finished_at, ''), NULLIF(started_at, ''), created_at) AS ts "
+                    "FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, ts DESC LIMIT 24"
+                ).fetchall()
+                for r in rows:
+                    jid = str(r["id"])
+                    ts_s = str(r["ts"] or "")[:16].replace("T", " ")
+                    if jid in jobs_by_id:
+                        if not jobs_by_id[jid]["updated"] and ts_s:
+                            jobs_by_id[jid]["updated"] = ts_s
+                        if not jobs_by_id[jid]["project"] and r["project"]:
+                            jobs_by_id[jid]["project"] = str(r["project"])
+                        continue
+                    st = str(r["status"] or "").lower()
+                    jobs_by_id[jid] = {
+                        "id": jid,
+                        "name": str(r["name"] or jid),
+                        "project": str(r["project"] or ""),
+                        "status": st,
+                        "status_zh": _JOB_STATUS_ZH.get(st, st or "未知"),
+                        "gpu": str(r["gpu"] or ""),
+                        "account": str(r["account"] or ""),
+                        "updated": ts_s,
+                    }
+        except sqlite3.Error:
+            pass
+
+    if not counts["running"] and jobs_by_id:
+        counts["running"] = sum(1 for j in jobs_by_id.values() if j["status"] == "running")
+        counts["queued"] = sum(1 for j in jobs_by_id.values() if j["status"] == "queued")
+        counts["done"] = sum(1 for j in jobs_by_id.values() if j["status"] == "done")
+        counts["failed"] = sum(1 for j in jobs_by_id.values() if j["status"] == "failed")
+
+    # Real local GPU: prefer live daemon telemetry in colab_hub_state.json; avoid stale colab_* fallback
+    lg_raw = state.get("local_gpu")
+    local_gpu: dict | None = None
+    if isinstance(lg_raw, dict) and lg_raw.get("name"):
+        mem_used = _to_float(lg_raw.get("mem_used_mib"))
+        mem_tot = _to_float(lg_raw.get("mem_total_mib"))
+        util = _to_float(lg_raw.get("util_pct"))
+        temp = _to_float(lg_raw.get("temp_c"))
+        st_raw = str(lg_raw.get("status") or "").lower()
+        local_gpu = {
+            "name": str(lg_raw.get("name")).replace("NVIDIA GeForce ", ""),
+            "status_zh": "运行中" if st_raw == "busy" else ("空闲" if st_raw == "idle" else "在线"),
+            "tone": "warn" if (util or 0) >= 75 else ("info" if st_raw == "busy" else "ok"),
+            "util_pct": round(util, 1) if util is not None else None,
+            "mem_used_gb": round(mem_used / 1024.0, 1) if mem_used is not None else None,
+            "mem_total_gb": round(mem_tot / 1024.0, 1) if mem_tot is not None else None,
+            "mem_pct": round(mem_used / mem_tot * 100.0, 1) if (mem_used is not None and mem_tot) else None,
+            "temp_c": round(temp) if temp is not None else None,
+            "active_job": str(lg_raw.get("active_job") or ""),
+            "updated": str(state.get("updated") or ""),
+        }
+
+    jobs_sorted = sorted(
+        jobs_by_id.values(),
+        key=lambda j: (0 if j["status"] == "running" else (1 if j["status"] == "queued" else 2), j["updated"]),
+    )
+    return {
+        "source": "colab_hub_state.json" if state else ("hub.db" if db_used else "none"),
+        "updated": str(state.get("updated") or ""),
+        "total_cu": round(total_cu, 2) if total_cu is not None else None,
+        "total_rate": round(total_rate, 2),
+        "active_vms": int(state.get("active_vms") or len(leases)),
+        "accounts": accounts,
+        "leases": leases,
+        "counts": counts,
+        "jobs": jobs_sorted[:24],
+        "local_gpu": local_gpu,
+    }
+
+
+def _pick_primary_window(wins: list[dict]) -> dict:
+    """Prefer aggregate/weekly windows ('Total credits', '7 days', 'Weekly') over short burst windows."""
+    if not wins:
+        return {}
+    for pref in ("total", "7 day", "week", "month"):
+        for w in wins:
+            if pref in str(w.get("name") or "").lower():
+                return w
+    return wins[-1] if len(wins) > 1 else wins[0]
+
+
+def _format_balance_zh(raw: str) -> str:
+    s = _clean_text(raw)
+    m = re.fullmatch(r"([\d,.]+)\s*credits?", s, re.I)
+    if m:
+        try:
+            return f"{float(m.group(1).replace(',', '')):,.0f} 积分"
+        except ValueError:
+            pass
+    return s
+
+
+def format_ai_quota(accounts_raw: list[dict], report: dict | None = None) -> dict:
+    """Normalize live Magpie quota accounts + pacing report into privacy-safe Chinese display rows."""
+    now_utc = _dt.datetime.now(_dt.timezone.utc)
+    rep = report if isinstance(report, dict) else {}
+    alert_keys: dict[tuple[str, str], dict] = {}
+    for al in (rep.get("conserve_alerts") or []):
+        if isinstance(al, dict):
+            alert_keys[(str(al.get("provider") or "").lower(), str(al.get("plan") or "").lower())] = al
+    surplus_keys: dict[tuple[str, str], dict] = {}
+    surplus_by_prov: dict[str, dict] = {}
+    for sp in (rep.get("surplus_pools") or []):
+        if isinstance(sp, dict):
+            p = str(sp.get("provider") or "").lower()
+            surplus_keys[(p, str(sp.get("plan") or "").lower())] = sp
+            surplus_by_prov.setdefault(p, sp)
+
+    rows: list[dict] = []
+    for acc in (accounts_raw or []):
+        if not isinstance(acc, dict):
+            continue
+        prov = str(acc.get("provider") or "").lower()
+        plan = str(acc.get("plan") or "").strip()
+        kind = str(acc.get("kind") or "subscription").lower()
+        pname = _PROVIDER_ZH.get(prov, str(acc.get("name") or prov or "模型"))
+        label = f"{pname} · {plan}" if plan and plan.lower() != pname.lower() else pname
+
+        wins = [w for w in (acc.get("windows") or []) if isinstance(w, dict) and not w.get("text")]
+        primary_win = _pick_primary_window(wins)
+        rem = _to_float(primary_win.get("remaining"))
+        used = _to_float(primary_win.get("used"))
+        if rem is None and used is not None:
+            rem = max(0.0, 100.0 - used)
+        if used is None and rem is not None:
+            used = max(0.0, 100.0 - rem)
+        reset_zh = _format_reset_zh(str(primary_win.get("resetsAt") or ""), now_utc)
+        bal = _format_balance_zh(str(acc.get("balance") or ""))
+
+        key = (prov, plan.lower())
+        al = alert_keys.get(key)
+        sp = surplus_keys.get(key) or (surplus_by_prov.get(prov) if not plan else None)
+        if al:
+            pace_zh, tone = "过速告警", "err"
+            eta = _to_float(al.get("eta_empty_days"))
+            pace_r = _to_float(al.get("pace_ratio"))
+            detail = f"消耗速率 {pace_r:.1f}x" + (f" · 预计 {eta:.1f} 天耗尽" if eta else "")
+            if reset_zh:
+                detail = f"{detail} · {reset_zh}"
+        elif rem is not None and rem <= 5.0:
+            pace_zh, tone = "即将耗尽", "err"
+            detail = reset_zh or "剩余不足 5%"
+        elif sp:
+            pace_zh, tone = "充裕待消纳", "ok"
+            daily = sp.get("daily_target")
+            days_exp = _to_float(sp.get("days_to_reset"))
+            waste = _to_float(sp.get("projected_waste_pct"))
+            if daily:
+                daily_clean = re.sub(r"/d$", "", str(daily).strip())
+                exp_s = f" · 约 {days_exp:.0f} 天到期" if days_exp else ""
+                detail = f"日均可用 {daily_clean}{exp_s}"
+            elif waste and waste >= 20:
+                detail = f"{reset_zh} · 预计余量 {waste:.0f}%" if reset_zh else f"预计余量 {waste:.0f}%"
+            else:
+                detail = reset_zh or "额度充裕"
+        else:
+            pinfo = (rep.get("providers") or {}).get(prov) or {}
+            pst = str(pinfo.get("pace_status") or "").upper()
+            pace_zh, tone = _PACE_ZH.get(pst, ("正常使用", "info"))
+            detail = reset_zh or bal or "状态正常"
+
+        rows.append({
+            "label": label,
+            "provider": prov,
+            "plan": plan,
+            "kind": kind,
+            "remaining_pct": round(rem, 1) if rem is not None else None,
+            "used_pct": round(used, 1) if used is not None else None,
+            "balance": bal,
+            "reset_zh": reset_zh,
+            "pace_zh": pace_zh,
+            "tone": tone,
+            "detail_zh": detail,
+        })
+
+    # Fallback when gateway accounts list is unavailable: summarize from report["providers"]
+    if not rows and isinstance(rep.get("providers"), dict):
+        for prov, info in rep["providers"].items():
+            if not isinstance(info, dict):
+                continue
+            pst = str(info.get("pace_status") or "").upper()
+            pace_zh, tone = _PACE_ZH.get(pst, ("正常", "info"))
+            rows.append({
+                "label": _PROVIDER_ZH.get(prov.lower(), prov),
+                "provider": prov,
+                "plan": "",
+                "kind": "summary",
+                "remaining_pct": None,
+                "used_pct": None,
+                "balance": "",
+                "reset_zh": "",
+                "pace_zh": pace_zh,
+                "tone": tone,
+                "detail_zh": _clean_text(str(info.get("summary") or "")),
+            })
+
+    rows.sort(key=lambda r: (0 if r["tone"] == "err" else (1 if r["tone"] == "warn" else 2), r["remaining_pct"] if r["remaining_pct"] is not None else 999))
+    err_n = sum(1 for r in rows if r["tone"] == "err")
+    ok_n = sum(1 for r in rows if r["tone"] == "ok")
+    return {
+        "online": bool(rep.get("gateway_online") or rows),
+        "model_count": int(rep.get("online_model_count") or 0),
+        "alert_count": err_n,
+        "surplus_count": ok_n,
+        "accounts": rows,
+    }
+
+
+def _load_ai_quota(*, include_live: bool = True) -> dict:
+    if not include_live or "PYTEST_CURRENT_TEST" in os.environ:
+        return {"online": False, "model_count": 0, "alert_count": 0, "surplus_count": 0, "accounts": []}
+    try:
+        import quota_router
+
+        accs, _models = quota_router.fetch_gateway_state()
+        rep = quota_router.build_quota_report()
+        return format_ai_quota(accs if isinstance(accs, list) else [], rep if isinstance(rep, dict) else {})
+    except Exception:
+        return {"online": False, "model_count": 0, "alert_count": 0, "surplus_count": 0, "accounts": []}
+
+
+def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
+    raw = _read_json(vault / "知识库" / "_数据" / "项目.json")
+    if not isinstance(raw, dict):
+        return []
+
+    # Detect shared roots (primary & sub-line sharing one directory) so secondary projects don't copy root focus
+    root_owners: dict[str, str] = {}
+    for name, cfg in raw.items():
         if not isinstance(cfg, dict):
             continue
-        status = str(cfg.get("status") or "active").lower()
-        role = str(cfg.get("role") or "research").lower()
-        root = _resolve_root(vault, cfg.get("root"))
+        rstr = str(cfg.get("root") or "").strip()
+        if not rstr:
+            continue
+        rkey = str(Path(rstr).resolve()).lower() if Path(rstr).exists() else rstr.lower()
+        if rkey not in root_owners or Path(rstr).name.lower() == str(name).lower():
+            root_owners[rkey] = str(name)
+
+    items: list[dict] = []
+    for name, cfg in raw.items():
+        if not isinstance(cfg, dict):
+            continue
+        root_s = str(cfg.get("root") or "").strip()
+        root = Path(root_s) if root_s else None
+        rkey = str(root.resolve()).lower() if (root and root.exists()) else root_s.lower()
+        is_root_owner = bool(root and root_owners.get(rkey) == str(name))
+
+        focus = str(cfg.get("focus") or "").strip()
+        if not focus and is_root_owner and root and root.is_dir():
+            focus = _extract_focus(root)
+
         ddl = str(cfg.get("deadline") or "").strip()
         days_left: int | None = None
+        ddl_zh = ""
         if ddl:
             try:
                 days_left = (_dt.date.fromisoformat(ddl) - today).days
+                ddl_zh = f"截稿 {ddl}（剩 {days_left} 天）" if days_left >= 0 else f"已过 {ddl}（{-days_left} 天）"
             except ValueError:
-                days_left = None
+                ddl_zh = ddl
 
-        focus = ""
-        goal_hint = ""
-        papers: list[dict] = []
-        results_summary: dict = {}
-        if root:
-            for fn in ("BELIEFS.md", "STATUS.md", "NOTEBOOK.md"):
-                focus = _first_meaningful_line(root / fn)
-                if focus:
-                    break
-            goal_hint = _first_meaningful_line(root / "GOAL.md")
-            res_obj = _read_json(root / "RESULTS.json", None)
-            if isinstance(res_obj, dict):
-                results_summary = {k: v for k, v in list(res_obj.items())[:8]}
-            prog_path = (root / "program.json").resolve()
-            if prog_path.is_file():
-                if prog_path in seen_prog:
-                    seen_prog[prog_path]["project"] += f" / {name}"
-                else:
-                    prog = _read_json(prog_path, {})
-                    if isinstance(prog, dict):
-                        props = prog.get("propositions") or []
-                        if isinstance(props, list):
-                            entry = {
-                                "project": name,
-                                "north_star": str(prog.get("north_star") or prog.get("goal") or goal_hint),
-                                "propositions": [
-                                    {
-                                        "id": str(pr.get("id") or ""),
-                                        "title": str(pr.get("title") or pr.get("statement") or pr.get("claim") or "")[:180],
-                                        "status": str(pr.get("status") or "open"),
-                                        "metric": str(pr.get("metric") or pr.get("target") or ""),
-                                    }
-                                    for pr in props
-                                    if isinstance(pr, dict)
-                                ],
-                            }
-                            seen_prog[prog_path] = entry
-                            programs.append(entry)
-
-        for pd in _str_list(cfg.get("paper_dirs")):
-            pdir = _resolve_root(vault, pd)
-            if pdir and pdir.is_dir():
-                for pdf in sorted(pdir.glob("*.pdf"))[:4]:
-                    try:
-                        mtime = _dt.datetime.fromtimestamp(pdf.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-                    except OSError:
-                        continue
-                    papers.append({"name": pdf.name, "path": pdf.resolve().as_posix(), "mtime": mtime})
-
-        projects.append({
-            "name": name,
+        role = str(cfg.get("role") or "research")
+        mode = str(cfg.get("mode") or role)
+        status = str(cfg.get("status") or "active")
+        items.append({
+            "name": str(name),
             "role": role,
+            "role_zh": _ROLE_ZH.get(role, role),
+            "mode_zh": _MODE_ZH.get(mode, mode),
             "status": status,
-            "mode": str(cfg.get("mode") or "program"),
+            "status_zh": _STATUS_ZH.get(status, status),
             "deadline": ddl,
+            "ddl_zh": ddl_zh,
             "days_left": days_left,
-            "description": str(cfg.get("description") or ""),
+            "description": str(cfg.get("description") or "").strip(),
             "focus": focus,
-            "goal": goal_hint,
-            "constraints": _str_list(cfg.get("constraints"))[:4],
-            "root": root.resolve().as_posix() if root else "",
-            "papers": papers,
-            "results_keys": list(results_summary.keys())[:6],
+            "constraints": [str(c) for c in _as_list(cfg.get("constraints"))][:3],
+            "root": str(root) if root else "",
+            "paper_dirs": [str(d) for d in _as_list(cfg.get("paper_dirs"))],
         })
-    projects.sort(key=lambda x: (0 if x["status"] == "active" and x["role"] == "research" else 1, x["days_left"] if x["days_left"] is not None else 9999, x["name"]))
-    return projects, programs
+
+    items.sort(key=lambda x: (
+        0 if x["status"] == "active" and x["role"] == "research" else (1 if x["status"] == "active" else 2),
+        x["days_left"] if x["days_left"] is not None else 9999,
+        x["name"].lower(),
+    ))
+    return items
 
 
-def _collect_knowledge(data_dir: Path) -> list[dict]:
-    entries: list[dict] = []
+def _load_knowledge(vault: Path) -> list[dict]:
+    data_dir = vault / "知识库" / "_数据"
     if not data_dir.is_dir():
-        return entries
-    for p in sorted(data_dir.glob("*.jsonl")):
-        if p.name in IGNORED_JSONL:
-            continue
-        reg_name = p.stem
-        for raw in _read_text(p).splitlines():
-            raw = raw.strip()
-            if not raw:
+        return []
+    entries: list[dict] = []
+    for jf in sorted(data_dir.glob("*.jsonl")):
+        proj = jf.stem
+        for line in jf.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
                 continue
             try:
-                e = json.loads(raw)
+                obj = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(e, dict):
+            if not isinstance(obj, dict) or str(obj.get("status", "active")) != "active":
                 continue
-            stmt = str(e.get("statement") or "").strip()
-            if not stmt or "待结卡" in stmt:
+            stmt = str(obj.get("statement") or "").strip()
+            if not stmt:
                 continue
-            src = str(e.get("source") or reg_name).split("/")[0].strip() or reg_name
+            kind = str(obj.get("kind") or "asset")
+            anti = bool(_ANTI_RE.search(stmt))
             entries.append({
-                "id": str(e.get("id") or ""),
-                "kind": str(e.get("kind") or "primitive"),
-                "status": str(e.get("status") or "active"),
-                "project": src,
-                "registry": reg_name,
+                "id": str(obj.get("id") or ""),
+                "project": proj,
+                "kind": kind,
+                "kind_zh": "反默认认知" if anti else _KIND_ZH.get(kind, kind),
+                "anti_default": anti,
                 "statement": stmt,
-                "scope": str(e.get("scope") or ""),
-                "date": str(e.get("date") or ""),
-                "evidence": _str_list(e.get("evidence")),
-                "tags": _str_list(e.get("tags")),
-                "anti_default": bool(_ANTI_DEFAULT_RE.search(stmt)),
+                "scope": str(obj.get("scope") or ""),
+                "evidence": [str(x) for x in _as_list(obj.get("evidence"))],
+                "tags": [str(x) for x in _as_list(obj.get("tags"))],
+                "date": str(obj.get("date") or ""),
             })
-    entries.sort(key=lambda x: (1 if x["status"] == "active" else 0, 1 if x["anti_default"] else 0, x["date"], x["id"]), reverse=True)
+    entries.sort(key=lambda e: (not e["anti_default"], e["date"], e["id"]), reverse=False)
+    entries.sort(key=lambda e: (1 if e["anti_default"] else 0, e["date"]), reverse=True)
     return entries
 
 
-def _collect_compute(data_dir: Path) -> dict:
-    local_gpu = _read_json(data_dir / "local_gpu_status.json", {})
-    if not isinstance(local_gpu, dict):
-        local_gpu = {}
-    if not local_gpu:
-        try:
-            snap = ops_common.probe_local_gpu()
-            if isinstance(snap, dict) and snap:
-                local_gpu = snap
-        except Exception:
-            pass
-
-    colab: dict = {"running": [], "queued": 0, "done": 0, "failed": 0, "source": "none"}
-    state_json = _read_json(data_dir / "colab_hub_state.json", None)
-    if isinstance(state_json, dict) and state_json:
-        colab["snapshot"] = {
-            k: state_json.get(k)
-            for k in ("updated_at", "running", "queued", "accounts", "leases")
-            if k in state_json
+def _load_programs(projects: list[dict]) -> list[dict]:
+    by_path: dict[Path, dict] = {}
+    for pr in projects:
+        if not pr["root"]:
+            continue
+        pf = Path(pr["root"]) / "program.json"
+        if not pf.is_file():
+            continue
+        rp = pf.resolve()
+        if rp in by_path:
+            by_path[rp]["project"] = f"{by_path[rp]['project']} / {pr['name']}"
+            continue
+        data = _read_json(pf)
+        if not isinstance(data, dict):
+            continue
+        focus_raw = data.get("focus")
+        focus_ids = [focus_raw] if isinstance(focus_raw, str) else [str(x) for x in _as_list(focus_raw)]
+        props = [
+            {
+                "id": str(p.get("id") or ""),
+                "parent": str(p.get("parent") or ""),
+                "title": str(p.get("title") or p.get("statement") or p.get("claim") or ""),
+                "status": str(p.get("status") or "open").lower(),
+                "in_focus": bool(p.get("in_focus") or str(p.get("id") or "") in focus_ids),
+            }
+            for p in (data.get("propositions") or [])
+            if isinstance(p, dict)
+        ]
+        by_path[rp] = {
+            "project": pr["name"],
+            "north_star": str(data.get("north_star") or data.get("goal") or ""),
+            "focus_ids": focus_ids,
+            "propositions": props,
         }
-        colab["source"] = "colab_hub_state.json"
-
-    hub_db = Path.home() / ".colab-hub" / "hub.db"
-    if hub_db.is_file():
-        try:
-            with closing(sqlite3.connect(f"file:{hub_db}?mode=ro", uri=True, timeout=2.0)) as con:
-                con.row_factory = sqlite3.Row
-                counts = dict(con.execute("SELECT status, count(*) FROM jobs GROUP BY status").fetchall())
-                running = [
-                    {
-                        "id": str(r["id"]),
-                        "name": str(r["name"] or ""),
-                        "account": str(r["account"] or ""),
-                        "gpus": str(r["gpus"] or ""),
-                        "started_at": str(r["started_at"] or ""),
-                    }
-                    for r in con.execute("SELECT id, name, account, gpus, started_at FROM jobs WHERE status='running' ORDER BY started_at DESC").fetchall()
-                ]
-            colab.update({
-                "running": running,
-                "queued": int(counts.get("queued", 0)),
-                "done": int(counts.get("done", 0)),
-                "failed": int(counts.get("failed", 0)),
-                "source": "hub.db",
-            })
-        except sqlite3.Error:
-            pass
-    return {"local_gpu": local_gpu, "colab": colab}
+    return list(by_path.values())
 
 
-def collect_hub_payload(vault: Path, *, today: _dt.date | None = None) -> dict:
-    """Gather all live vault, project, knowledge, compute, and taste data into one JSON payload."""
-    vault = vault.resolve()
-    today_d = today or _dt.date.today()
-    data_dir = vault / "知识库" / "_数据"
-    if not data_dir.is_dir():
-        data_dir = vault / "knowledge" / "_data"
-    projects, programs = _collect_projects(vault, data_dir, today_d)
-    knowledge = _collect_knowledge(data_dir)
-    compute = _collect_compute(data_dir)
+def _find_pdfs(vault: Path, projects: list[dict]) -> list[dict]:
+    found: list[dict] = []
+    seen: set[Path] = set()
+    for pr in projects:
+        for rel in pr.get("paper_dirs") or []:
+            d = Path(rel) if Path(rel).is_absolute() else (vault / rel)
+            if not d.is_dir():
+                continue
+            for pdf in sorted(d.glob("*.pdf")):
+                rp = pdf.resolve()
+                if rp in seen:
+                    continue
+                seen.add(rp)
+                try:
+                    st = rp.stat()
+                    found.append({
+                        "project": pr["name"],
+                        "name": pdf.name,
+                        "uri": rp.as_uri(),
+                        "mtime": _dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                        "size_kb": max(1, int(st.st_size // 1024)),
+                    })
+                except OSError:
+                    continue
+    found.sort(key=lambda x: x["mtime"], reverse=True)
+    return found[:30]
+
+
+def collect_hub_payload(vault: Path, *, today: _dt.date | None = None, include_live_quota: bool = True) -> dict:
+    today = today or _dt.date.today()
+    projects = _load_projects(vault, today)
+    knowledge = _load_knowledge(vault)
+    colab = _load_colab(vault)
+    ai_quota = _load_ai_quota(include_live=include_live_quota)
+    programs = _load_programs(projects)
+    pdfs = _find_pdfs(vault, projects)
     taste_raw = rds_taste.load_taste_text()
     return {
-        "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "today": today_d.isoformat(),
         "vault_name": vault.name,
+        "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "today": today.isoformat(),
         "projects": projects,
-        "programs": programs,
         "knowledge": knowledge,
-        "compute": compute,
+        "colab": colab,
+        "compute": {"colab": colab, "local_gpu": colab.get("local_gpu")},
+        "ai_quota": ai_quota,
+        "programs": programs,
+        "pdfs": pdfs,
         "taste": {
-            "source": rds_taste.resolve_taste_path().name,
-            "aphorisms": rds_taste.parse_aphorisms(taste_raw),
+            "principles_zh": _PRINCIPLES_ZH,
+            "aphorisms_ai": rds_taste.parse_aphorisms(taste_raw),
         },
     }
-
-
-_HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>__TITLE__</title>
-<style>
-:root{--bg:#0e1116;--card:#161b22;--card2:#1c232d;--fg:#e6edf3;--muted:#8b949e;--bd:#2d3642;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--chip:#212832}
-@media (prefers-color-scheme:light){:root:not([data-theme=dark]){--bg:#f6f8fa;--card:#ffffff;--card2:#f0f3f6;--fg:#1f2328;--muted:#59636e;--bd:#d0d7de;--acc:#0969da;--ok:#1a7f37;--warn:#9a6700;--bad:#cf222e;--chip:#eaeef2}}
-:root[data-theme=light]{--bg:#f6f8fa;--card:#ffffff;--card2:#f0f3f6;--fg:#1f2328;--muted:#59636e;--bd:#d0d7de;--acc:#0969da;--ok:#1a7f37;--warn:#9a6700;--bad:#cf222e;--chip:#eaeef2}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
-.wrap{max-width:1240px;margin:0 auto;padding:18px 20px 48px}
-header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;border-bottom:1px solid var(--bd);padding-bottom:12px;margin-bottom:16px}
-h1{font-size:18px;margin:0;font-weight:650;letter-spacing:.2px}
-.meta{color:var(--muted);font-size:12px}
-nav{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}
-.tab{border:1px solid var(--bd);background:var(--card);color:var(--fg);padding:7px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:500}
-.tab.active{background:var(--acc);border-color:var(--acc);color:#fff}
-.panel{display:none}.panel.active{display:block}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px 16px}
-.card h3{margin:0 0 6px;font-size:15px;display:flex;justify-content:space-between;align-items:center;gap:8px}
-.badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--chip);color:var(--muted)}
-.b-ok{background:rgba(63,185,80,.16);color:var(--ok)}.b-warn{background:rgba(210,153,34,.18);color:var(--warn)}.b-bad{background:rgba(248,81,73,.16);color:var(--bad)}.b-acc{background:rgba(88,166,255,.16);color:var(--acc)}
-.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}
-input[type=search],select{background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:7px 11px;font-size:13px}
-input[type=search]{flex:1;min-width:220px}
-.chip{border:1px solid var(--bd);background:var(--card);color:var(--fg);padding:4px 10px;border-radius:999px;cursor:pointer;font-size:12px}
-.chip.active{background:var(--acc);border-color:var(--acc);color:#fff}
-.kb-item{background:var(--card);border:1px solid var(--bd);border-radius:9px;padding:12px 14px;margin-bottom:9px}
-.kb-head{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:5px;font-size:12px}
-.kb-stmt{white-space:pre-wrap;word-break:break-word;margin:0}
-.kb-foot{margin-top:6px;color:var(--muted);font-size:12px;display:flex;flex-wrap:wrap;gap:10px}
-.quote{border-left:3px solid var(--acc);padding:8px 14px;margin:10px 0;background:var(--card);border-radius:0 8px 8px 0}
-.quote .who{font-weight:650;font-size:13px;margin-bottom:2px}
-.quote .txt{color:var(--fg);font-style:italic}
-.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
-ul.clean{margin:6px 0 0;padding-left:18px}
-ul.clean li{margin:2px 0;font-size:13px}
-.empty{color:var(--muted);padding:18px;text-align:center;border:1px dashed var(--bd);border-radius:10px}
-.btn-sm{border:1px solid var(--bd);background:var(--card2);color:var(--fg);padding:4px 9px;border-radius:6px;cursor:pointer;font-size:12px}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1 id="hub-title"></h1>
-      <div class="meta" id="hub-meta"></div>
-    </div>
-    <div style="display:flex;gap:8px;align-items:center">
-      <span class="meta">快捷键: 1–4 切页 · / 搜索</span>
-      <button class="btn-sm" id="theme-btn" type="button">切换明暗</button>
-    </div>
-  </header>
-  <nav id="tabs">
-    <button class="tab active" data-tab="now">1 总览与算力</button>
-    <button class="tab" data-tab="kb">2 资料库 <span id="kb-cnt"></span></button>
-    <button class="tab" data-tab="prog">3 研究树与论文</button>
-    <button class="tab" data-tab="taste">4 品味宪法</button>
-  </nav>
-  <section class="panel active" id="p-now"></section>
-  <section class="panel" id="p-kb"></section>
-  <section class="panel" id="p-prog"></section>
-  <section class="panel" id="p-taste"></section>
-</div>
-<script id="hub-data" type="application/json">__DATA_JSON__</script>
-<script>
-const D = JSON.parse(document.getElementById("hub-data").textContent);
-const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const kindLabel = {primitive:"保留原语",dead_end:"禁区",asset:"跨项目资产",practice:"外部实践"};
-const kindCls = {primitive:"b-ok",dead_end:"b-bad",asset:"b-acc",practice:"b-warn"};
-
-document.getElementById("hub-title").textContent = `${D.vault_name} · 一体化科研工作台`;
-const activeProjs = D.projects.filter(p => p.status === "active" && p.role === "research");
-const antiCnt = D.knowledge.filter(k => k.anti_default && k.status === "active").length;
-document.getElementById("hub-meta").textContent = `更新于 ${D.generated_at} · 活跃课题 ${activeProjs.length} · 知识条目 ${D.knowledge.length}（反默认认知 ${antiCnt}）· Colab 运行中 ${D.compute.colab.running.length} / 排队 ${D.compute.colab.queued}`;
-document.getElementById("kb-cnt").textContent = `(${D.knowledge.length})`;
-
-function renderNow(){
-  const gpu = D.compute.local_gpu || {};
-  const colab = D.compute.colab || {};
-  const gpuTxt = Object.keys(gpu).length
-    ? Object.entries(gpu).slice(0, 6).map(([k,v]) => `<span class="badge mono">${esc(k)}: ${esc(typeof v === "object" ? JSON.stringify(v) : v)}</span>`).join(" ")
-    : '<span class="meta">暂无本地 GPU 遥测快照</span>';
-  const runs = (colab.running || []).map(r =>
-    `<div style="margin:6px 0;padding:7px 10px;background:var(--card2);border-radius:7px"><span class="badge b-ok">RUNNING</span> <b>${esc(r.name)}</b> <span class="meta mono">${esc(r.gpus)} · ${esc(r.account)} · ${esc(r.started_at)}</span></div>`
-  ).join("") || '<div class="meta" style="margin-top:6px">当前无运行中 Colab 任务</div>';
-
-  const cards = D.projects.filter(p => p.status === "active").map(p => {
-    const ddl = p.deadline ? `<span class="badge ${p.days_left !== null && p.days_left <= 21 ? "b-bad" : "b-warn"}">DDL ${esc(p.deadline)}${p.days_left !== null ? ` (${p.days_left}d)` : ""}</span>` : "";
-    const focus = p.focus ? `<div style="margin:6px 0"><b>当前主攻：</b>${esc(p.focus)}</div>` : "";
-    const cons = (p.constraints || []).length ? `<ul class="clean">${p.constraints.map(c => `<li class="meta">${esc(c)}</li>`).join("")}</ul>` : "";
-    return `<div class="card"><h3><span>${esc(p.name)}</span><span>${ddl} <span class="badge">${esc(p.mode)}</span></span></h3><div class="meta">${esc(p.description)}</div>${focus}${cons}</div>`;
-  }).join("") || '<div class="empty">未在 项目.json 中发现活跃项目</div>';
-
-  document.getElementById("p-now").innerHTML = `
-    <div class="card" style="margin-bottom:14px">
-      <h3><span>算力实时脉冲</span><span class="meta mono">Colab: running ${colab.running?.length||0} · queued ${colab.queued||0} · done ${colab.done||0}</span></h3>
-      <div style="margin-bottom:8px">${gpuTxt}</div>
-      ${runs}
-    </div>
-    <div class="grid">${cards}</div>`;
-}
-
-let kbKind = "all", kbProj = "all", kbQ = "";
-function renderKB(){
-  const projs = [...new Set(D.knowledge.map(k => k.project))].sort();
-  const chips = [
-    ["all", `全部 (${D.knowledge.length})`],
-    ["anti", `反默认认知 (${antiCnt})`],
-    ["primitive", "保留原语"],
-    ["dead_end", "禁区"],
-    ["asset", "跨项目资产"],
-    ["practice", "外部实践"],
-  ];
-  const el = document.getElementById("p-kb");
-  if (!el.dataset.init) {
-    el.dataset.init = "1";
-    el.innerHTML = `
-      <div class="bar">
-        <input id="kb-search" type="search" placeholder="搜索编号、结论、机制、标签或范围（按 / 聚焦）...">
-        <select id="kb-proj"><option value="all">全部项目</option>${projs.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}</select>
-      </div>
-      <div class="bar" id="kb-chips">${chips.map(([k,l]) => `<button class="chip ${k==="all"?"active":""}" data-k="${k}">${esc(l)}</button>`).join("")}</div>
-      <div class="meta" id="kb-stat" style="margin-bottom:8px"></div>
-      <div id="kb-list"></div>`;
-    document.getElementById("kb-search").addEventListener("input", e => { kbQ = e.target.value.trim().toLowerCase(); drawKBList(); });
-    document.getElementById("kb-proj").addEventListener("change", e => { kbProj = e.target.value; drawKBList(); });
-    document.getElementById("kb-chips").addEventListener("click", e => {
-      const b = e.target.closest(".chip"); if (!b) return;
-      kbKind = b.dataset.k;
-      document.querySelectorAll("#kb-chips .chip").forEach(x => x.classList.toggle("active", x === b));
-      drawKBList();
-    });
-  }
-  drawKBList();
-}
-function drawKBList(){
-  const list = D.knowledge.filter(k => {
-    if (kbKind === "anti" && !k.anti_default) return false;
-    if (!["all","anti"].includes(kbKind) && k.kind !== kbKind) return false;
-    if (kbProj !== "all" && k.project !== kbProj) return false;
-    if (kbQ) {
-      const hay = `${k.id} ${k.project} ${k.statement} ${k.scope} ${(k.tags||[]).join(" ")}`.toLowerCase();
-      return kbQ.split(/\s+/).every(t => hay.includes(t));
-    }
-    return true;
-  });
-  document.getElementById("kb-stat").textContent = `命中 ${list.length} / ${D.knowledge.length} 条（全文无截断）`;
-  document.getElementById("kb-list").innerHTML = list.slice(0, 250).map(k => `
-    <div class="kb-item">
-      <div class="kb-head">
-        <span class="badge mono">${esc(k.id || "—")}</span>
-        <span class="badge ${kindCls[k.kind]||""}">${esc(kindLabel[k.kind]||k.kind)}</span>
-        ${k.anti_default ? '<span class="badge b-warn">反默认认知</span>' : ""}
-        <span class="badge">${esc(k.project)}</span>
-        <span class="meta">${esc(k.date)}</span>
-      </div>
-      <p class="kb-stmt">${esc(k.statement)}</p>
-      <div class="kb-foot">
-        ${k.scope ? `<span>范围：${esc(k.scope)}</span>` : ""}
-        ${(k.evidence||[]).length ? `<span>证据：${esc(k.evidence.join(", "))}</span>` : ""}
-      </div>
-    </div>`).join("") || '<div class="empty">无匹配条目</div>';
-}
-
-function renderProg(){
-  const blocks = D.programs.map(pr => `
-    <div class="card" style="margin-bottom:12px">
-      <h3><span>${esc(pr.project)} · 命题树</span><span class="badge">${pr.propositions.length} 命题</span></h3>
-      <div class="meta" style="margin-bottom:8px">${esc(pr.north_star)}</div>
-      ${pr.propositions.map(p => `<div style="padding:6px 0;border-top:1px solid var(--bd)"><span class="badge mono">${esc(p.id)}</span> <span class="badge">${esc(p.status)}</span> ${esc(p.title)}</div>`).join("")}
-    </div>`).join("");
-  const paperCards = D.projects.filter(p => (p.papers||[]).length).map(p => `
-    <div class="card">
-      <h3><span>${esc(p.name)} · 论文交付</span><span class="badge">${p.papers.length} PDF</span></h3>
-      <ul class="clean">${p.papers.map(f => `<li><a href="file:///${encodeURI(f.path)}" style="color:var(--acc)">${esc(f.name)}</a> <span class="meta">(${esc(f.mtime)})</span></li>`).join("")}</ul>
-    </div>`).join("");
-  document.getElementById("p-prog").innerHTML = (blocks || '<div class="empty" style="margin-bottom:12px">暂无 program.json 命题树</div>') + (paperCards ? `<div class="grid">${paperCards}</div>` : "");
-}
-
-function renderTaste(){
-  const groups = {};
-  for (const a of (D.taste.aphorisms || [])) (groups[a.section] = groups[a.section] || []).push(a);
-  const secHtml = Object.entries(groups).map(([sec, arr]) =>
-    `<h3 style="margin:14px 0 6px">${esc(sec)}</h3>` + arr.map(a =>
-      `<div class="quote"><div class="who">${esc(a.author)} <span class="meta">${esc(a.meta)}</span></div><div class="txt">${esc(a.quote)}</div></div>`
-    ).join("")
-  ).join("");
-  const topAnti = D.knowledge.filter(k => k.anti_default && k.status === "active").slice(0, 6).map(k =>
-    `<div class="kb-item"><div class="kb-head"><span class="badge mono">${esc(k.id)}</span><span class="badge b-warn">实证反默认锚点</span><span class="badge">${esc(k.project)}</span></div><p class="kb-stmt">${esc(k.statement)}</p></div>`
-  ).join("");
-  document.getElementById("p-taste").innerHTML = `${secHtml}<h3 style="margin:18px 0 8px">近期实证反默认锚点（同步注入全代理舰队）</h3>${topAnti || '<div class="empty">暂无反默认锚点</div>'}`;
-}
-
-function activate(tab){
-  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "p-" + tab));
-  if (tab === "kb") renderKB();
-}
-document.getElementById("tabs").addEventListener("click", e => { const b = e.target.closest(".tab"); if (b) activate(b.dataset.tab); });
-document.getElementById("theme-btn").addEventListener("click", () => {
-  const cur = document.documentElement.dataset.theme;
-  document.documentElement.dataset.theme = cur === "light" ? "dark" : "light";
-});
-document.addEventListener("keydown", e => {
-  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-  if (e.key === "/") { e.preventDefault(); activate("kb"); document.getElementById("kb-search")?.focus(); }
-  if ({"1":"now","2":"kb","3":"prog","4":"taste"}[e.key]) activate({"1":"now","2":"kb","3":"prog","4":"taste"}[e.key]);
-});
-renderNow(); renderProg(); renderTaste();
-</script>
-</body>
-</html>
-"""
-
-
-def render_hub_html(payload: dict) -> str:
-    title = _html.escape(f"{payload.get('vault_name', 'RDS')} · 一体化科研工作台")
-    safe_json = (
-        json.dumps(payload, ensure_ascii=False)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-    )
-    return _HTML_TEMPLATE.replace("__TITLE__", title).replace("__DATA_JSON__", safe_json)
 
 
 def write_hub(vault: Path, *, out: Path | None = None, today: _dt.date | None = None, open_browser: bool = False) -> Path:
