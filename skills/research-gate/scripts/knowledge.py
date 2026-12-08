@@ -62,23 +62,25 @@ def check(entries: list[dict]) -> list[str]:
     return errors
 
 
-def search(files: list[Path], query: str, *, kind: str = "", limit: int = 12) -> list[dict]:
+def search(files_or_entries: list[Path] | list[dict], query: str, *, kind: str = "", limit: int = 12) -> list:
     toks = [t.lower() for t in TOKEN_RE.findall(query or "")]
+    as_entries = bool(files_or_entries) and isinstance(files_or_entries[0], dict)
+    items = files_or_entries if as_entries else [e for f in files_or_entries for e in load(Path(f))]
     ranked: list[tuple[int, str, dict]] = []
-    for f in files:
-        for e in load(f):
-            if str(e.get("status", "active")) != "active":
-                continue
-            if kind and e.get("kind") != kind:
-                continue
-            blob = f"{e.get('id','')} {e.get('statement','')} {e.get('scope','')} {' '.join(e.get('tags') or [])}".lower()
-            hits = sum(1 for t in toks if t in blob)
-            if toks and hits == 0:
-                continue
-            score = hits * 4 + (3 if _ANTI_RE.search(str(e.get("statement") or "")) else 0)
-            ranked.append((score, str(e.get("date") or ""), e))
+    for e in items:
+        if not isinstance(e, dict) or str(e.get("status", "active")) != "active":
+            continue
+        if kind and e.get("kind") != kind:
+            continue
+        blob = f"{e.get('id','')} {e.get('statement','')} {e.get('scope','')} {' '.join(e.get('tags') or [])}".lower()
+        hits = sum(1 for t in toks if t in blob)
+        if toks and hits == 0:
+            continue
+        score = hits * 4 + (3 if _ANTI_RE.search(str(e.get("statement") or "")) else 0)
+        ranked.append((score, str(e.get("date") or ""), e))
     ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return [r[2] for r in ranked[:limit]]
+    top = ranked[: max(0, int(limit))]
+    return [(r[0], r[2]) for r in top] if as_entries else [r[2] for r in top]
 
 
 def next_id(entries: list[dict], prefix: str = "K") -> str:
@@ -113,6 +115,21 @@ def add_entry(
     with path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
+
+
+def add(
+    path: Path, kind: str, statement: str, scope: str, evidence: list[str],
+    source: str = "project", prefix: str | None = None, tags: list[str] | None = None,
+) -> tuple[str, str]:
+    """Compatibility wrapper returning ('existing'|'added', entry_id) for knowledge_sync callers."""
+    norm = statement.strip()
+    existing = load(path)
+    for e in existing:
+        if str(e.get("statement") or "").strip() == norm:
+            return "existing", str(e.get("id") or "")
+    pfx = prefix or ("X" if kind in ("asset", "practice") else "K")
+    created = add_entry(path, kind=kind, statement=norm, scope=scope, evidence=evidence, source=source, tags=tags, prefix=pfx)
+    return "added", str(created["id"])
 
 
 def main(argv: list[str] | None = None) -> int:

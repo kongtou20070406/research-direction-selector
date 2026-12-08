@@ -15,6 +15,55 @@ _VALID_STATUSES = {"open", "active", "proved", "falsified", "blocked", "retired"
 _PRIOR_ART_RE = re.compile(r"prior\s*art|arXiv:\d{4}\.\d{4,5}|https?://|先行工作|文献|相关工作", re.I)
 
 
+def load(path: Path) -> dict:
+    """Load program.json cleanly (compatibility API for draft_cards / program_claims)."""
+    obj = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    return obj if isinstance(obj, dict) else {}
+
+
+def review(prog: dict, *, today: str = "") -> dict:
+    """Summarize open ready leaves in program.json (compatibility API for draft_cards)."""
+    del today
+    props = [p for p in (prog.get("propositions") or []) if isinstance(p, dict)]
+    by_id = {str(p.get("id") or ""): p for p in props if p.get("id")}
+    parents = {str(p.get("parent") or "") for p in props if p.get("parent")}
+    ready: list[str] = []
+    for pid, pr in by_id.items():
+        st = str(pr.get("status") or "open").lower()
+        if st not in ("open", "active") or pid in parents:
+            continue
+        deps = [str(d) for d in (pr.get("depends_on") or [])]
+        if all(str((by_id.get(d) or {}).get("status") or "").lower() in ("proved", "done") for d in deps):
+            ready.append(pid)
+    return {"ready_leaves": ready, "total_propositions": len(by_id)}
+
+
+def propose_claim(
+    prog: dict, cid: str, statement: str, proposition: str, evidence: list[str], source: str, root: Path | None = None,
+) -> tuple[str, str, dict]:
+    """Append a proposed claim to program.json dict without mutating caller's dict."""
+    del root
+    new = json.loads(json.dumps(prog))
+    claims = new.setdefault("claims", [])
+    if any(isinstance(c, dict) and str(c.get("id") or "") == cid for c in claims):
+        return "exists", f"{cid} already recorded", new
+    target = (proposition or "").strip()
+    inferred = False
+    if not target:
+        focus = new.get("focus")
+        if isinstance(focus, list) and len(focus) == 1 and isinstance(focus[0], str):
+            target, inferred = focus[0], True
+        elif isinstance(focus, str) and focus.strip():
+            target, inferred = focus.strip(), True
+    if not target:
+        return "needs_proposition", "no proposition or single focus specified", new
+    entry: dict = {"id": cid, "statement": statement, "proposition": target, "evidence": list(evidence), "source": source, "status": "proposed"}
+    if inferred:
+        entry["proposition_inferred_from"] = "focus"
+    claims.append(entry)
+    return "added", f"{cid} -> {target}", new
+
+
 def check_program(path: Path, *, root: Path | None = None) -> dict:
     """Validate program.json north star, proposition IDs, statuses, dependency DAG, and evidence refs."""
     if not path.is_file():

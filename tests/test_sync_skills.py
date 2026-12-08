@@ -51,7 +51,7 @@ def test_hook_installs_push_check_and_copy_refresh(tmp_path):
     (tmp_path / ".git" / "hooks").mkdir(parents=True)
     assert sync.install_hook(tmp_path) == 0
     hooks = tmp_path / ".git" / "hooks"
-    assert "skills/paper-write/tests" in (hooks / "pre-push").read_text(encoding="utf-8")
+    assert "pytest -q -p no:cacheprovider tests" in (hooks / "pre-push").read_text(encoding="utf-8")
     for name in ("post-commit", "post-merge"):
         body = (hooks / name).read_text(encoding="utf-8")
         assert "pre-sync" in body and "magpie library sync" in body and body.rstrip().endswith("exit 0")

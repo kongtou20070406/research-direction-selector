@@ -165,7 +165,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", type=Path, default=None)
     ap.add_argument("--session-id", default="")
     ap.add_argument("--delta", action="store_true")
+    ap.add_argument("--check", nargs="?", const=Path("."), default=None, type=Path, help="Validate project brief/surface config.")
     args = ap.parse_args(argv)
+    if args.profile is not None:
+        rds_profile.set_cli_profile(args.profile)
+    if args.check is not None:
+        ok, issues = check_config(args.check)
+        print("BRIEF_CHECK OK" if ok else "BRIEF_CHECK FAIL: " + "; ".join(issues))
+        return 0 if ok else 1
     out = build_brief(args.cwd, prompt=args.prompt, profile_path=args.profile, session_id=args.session_id, delta_only=args.delta)
     if out:
         print(out)

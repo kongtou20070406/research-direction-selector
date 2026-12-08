@@ -58,7 +58,14 @@ def match_skills(prompt: str, *, skills_dir: Path = SKILLS_DIR, max_skills: int 
                 sub_hits.append(sr)
         if matched_kws or sub_hits:
             score = len(matched_kws) * 2 + len(sub_hits) * 3
-            hits.append((score, {"skill": item["skill"], "dir": item["dir"], "must_read": cfg.get("must_read") or [], "subroutes": sub_hits, "matched": matched_kws}))
+            hits.append((score, {
+                "skill": item["skill"],
+                "dir": item["dir"],
+                "must_read": cfg.get("must_read") or [],
+                "then": str(cfg.get("then") or ""),
+                "subroutes": sub_hits,
+                "matched": matched_kws,
+            }))
     hits.sort(key=lambda x: (-x[0], x[1]["skill"]))
     return [h[1] for h in hits[:max_skills]]
 
@@ -74,14 +81,14 @@ def estimate_transcript_tokens(transcript_path: Path | None) -> int:
         return 0
 
 
-def build_hook_output(
+def _build_hook_parts(
     prompt: str,
     *,
     cwd: Path,
     profile_path: Path | None = None,
     session_id: str = "",
     transcript_path: Path | None = None,
-) -> str:
+) -> tuple[str, str]:
     prof = rds_profile.load_profile(profile_path) if profile_path else rds_profile.load_profile()
     parts: list[str] = []
 
@@ -99,6 +106,8 @@ def build_hook_output(
                 if sr.get("ref"):
                     refs.append(f"skills/{m['skill']}/{sr['ref']}")
             lines.append(f"- {m['skill']}: " + ", ".join(dict.fromkeys(refs)))
+            if m.get("then"):
+                lines.append(f"  -> {m['then']}")
             for sr in m["subroutes"]:
                 if sr.get("then"):
                     lines.append(f"  -> {sr['then']}")
@@ -106,46 +115,121 @@ def build_hook_output(
 
     limit = int(prof.get("compact_warn_tokens") or 250_000)
     est = estimate_transcript_tokens(transcript_path)
+    user_md = ""
     if limit > 0 and est >= limit:
         banner = str(prof.get("compact_user_banner") or "> Context watermark: ~{active_k}k / {limit_k}k tokens. Consider `/compact`.")
-        parts.append(banner.format(active_k=est // 1000, limit_k=limit // 1000))
+        user_md = banner.format(active_k=est // 1000, limit_k=limit // 1000)
 
-    return "\n\n".join(p for p in parts if p.strip())
+    return "\n\n".join(p for p in parts if p.strip()), user_md
+
+
+def build_hook_output(
+    prompt: str,
+    *,
+    cwd: Path,
+    profile_path: Path | None = None,
+    session_id: str = "",
+    transcript_path: Path | None = None,
+) -> str:
+    combined, user_md = _build_hook_parts(
+        prompt, cwd=cwd, profile_path=profile_path, session_id=session_id, transcript_path=transcript_path
+    )
+    return "\n\n".join(p for p in (combined, user_md) if p.strip())
+
+
+def _decode_payload(raw: bytes) -> dict:
+    """Decode hook stdin (UTF-8-SIG on POSIX/Claude, GBK fallback on Windows agy)."""
+    if not raw or not raw.strip():
+        return {}
+    for enc in ("utf-8-sig", "gbk"):
+        try:
+            obj = json.loads(raw.decode(enc))
+            return obj if isinstance(obj, dict) else {}
+        except (UnicodeDecodeError, ValueError):
+            continue
+    try:
+        obj = json.loads(raw.decode("utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
 
 
 def _read_hook_stdin() -> dict:
     if sys.stdin is None or sys.stdin.isatty():
         return {}
     try:
-        raw = sys.stdin.read()
-        obj = json.loads(raw) if raw.strip() else {}
-        return obj if isinstance(obj, dict) else {}
-    except (OSError, ValueError):
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            return _decode_payload(buf.read())
+        return _decode_payload(sys.stdin.read().encode("utf-8", errors="replace"))
+    except OSError:
         return {}
+
+
+def _extract_hook_fields(payload: dict, *, cwd_override: Path | None = None, prompt_override: str = "") -> tuple[str, Path, str, Path | None]:
+    prompt = prompt_override or str(payload.get("lastUserInput") or payload.get("prompt") or payload.get("user_message") or "")
+    raw_cwd = payload.get("cwd")
+    if not raw_cwd and isinstance(payload.get("workspacePaths"), list) and payload["workspacePaths"]:
+        raw_cwd = payload["workspacePaths"][0]
+    cwd = cwd_override or Path(str(raw_cwd or os.getcwd()))
+    session_id = str(payload.get("conversationId") or payload.get("sessionId") or payload.get("session_id") or payload.get("conversation_id") or "")
+    tpath_raw = payload.get("transcriptPath") or payload.get("transcript_path")
+    tpath = Path(str(tpath_raw)) if isinstance(tpath_raw, str) and tpath_raw.strip() else None
+    return prompt, cwd, session_id, tpath
+
+
+def format_client_response(client: str, combined: str, user_md: str = "") -> dict | str:
+    if client == "agy":
+        if not combined and not user_md:
+            return {}
+        step: dict[str, object] = {"systemMessage": combined}
+        if user_md:
+            step["metadata"] = {"user_markdown": user_md}
+        return {"injectSteps": [{"systemMessage": step}]}
+    if client == "claude":
+        text = "\n\n".join(p for p in (combined, user_md) if p.strip())
+        if not text:
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
+    return "\n\n".join(p for p in (combined, user_md) if p.strip())
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Lean PreInvocation hook for agy/claude/codex.")
-    ap.add_argument("client", nargs="?", default="agy", choices=("agy", "claude", "codex", "cli"))
+    ap.add_argument("client", nargs="?", default="agy", choices=("agy", "claude", "codex", "cli", "test"))
+    ap.add_argument("words", nargs="*", help="Optional prompt words for `test` mode.")
     ap.add_argument("--profile", type=Path, default=None)
     ap.add_argument("--cwd", type=Path, default=None)
     ap.add_argument("--prompt", default="")
     args = ap.parse_args(argv)
 
-    payload = _read_hook_stdin()
-    prompt = args.prompt or str(payload.get("prompt") or payload.get("user_message") or "")
-    cwd = args.cwd or Path(str(payload.get("cwd") or os.getcwd()))
-    session_id = str(payload.get("session_id") or payload.get("conversation_id") or "")
-    tpath_raw = payload.get("transcript_path")
-    tpath = Path(str(tpath_raw)) if isinstance(tpath_raw, str) and tpath_raw.strip() else None
+    if args.profile is not None:
+        rds_profile.set_cli_profile(args.profile)
 
-    out = build_hook_output(prompt, cwd=cwd, profile_path=args.profile, session_id=session_id, transcript_path=tpath)
-    if not out:
+    if args.client == "test":
+        prompt = args.prompt or " ".join(args.words)
+        matches = match_skills(prompt)
+        print("\n".join(f"- {m['skill']}: {', '.join(m['matched'])}" for m in matches) or "(no skill matched)")
         return 0
-    if args.client == "claude":
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": out}}, ensure_ascii=False))
+
+    try:
+        payload = _read_hook_stdin()
+        prompt, cwd, session_id, tpath = _extract_hook_fields(payload, cwd_override=args.cwd, prompt_override=args.prompt)
+        combined, user_md = _build_hook_parts(
+            prompt, cwd=cwd, profile_path=args.profile, session_id=session_id, transcript_path=tpath
+        )
+        res = format_client_response(args.client, combined, user_md)
+    except Exception:
+        if args.client in ("agy", "claude"):
+            return 0  # fail-open: a router error must never block the agent
+        raise
+
+    if not res:
+        return 0
+    if isinstance(res, dict):
+        sys.stdout.buffer.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))
     else:
-        print(out)
+        print(res)
     return 0
 
 
