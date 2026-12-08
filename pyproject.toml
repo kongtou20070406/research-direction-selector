@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "research-direction-selector"
-version = "8.0.0"
+version = "8.1.0"
 description = "Lightweight research operating system and deterministic verification gates for AI-assisted scientific inquiry."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -30,6 +30,7 @@ formal = [
 ]
 companions = [
     "proofline @ git+https://github.com/kongtou20070406/proofline.git",
+    "paper-ai-detector @ git+https://github.com/chengqing198-lang/paper-ai-detector.git",
 ]
 all = [
     "pytest>=7.4",
