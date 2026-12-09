@@ -75,8 +75,10 @@ _CHAT_COMMON_ACRONYMS = frozenset({
     "CUDA", "EMA", "RL", "QA", "MPC", "CEM", "ROPE", "TOK",
 })
 _CHAT_HEADING_RE = re.compile(r"^\s*#{1,4}\s+\S", re.M)
+_CHAT_NUMBERED_HEADING_RE = re.compile(r"^\s*#{1,4}\s+\d+[.、\s]", re.M)
 _CHAT_TABLE_SEP_RE = re.compile(r"^\s*\|[\s:|-]+\|\s*$")
 _CHAT_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?![A-Za-z0-9_])")
+_CHAT_INLINE_TICK_RE = re.compile(r"`[^`\n]{1,24}`")
 _CHAT_BOLD_COLON_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+\*\*[^*\n]{2,24}\*\*\s*[:：]", re.M)
 _CHAT_HYPE_RE = re.compile(r"重大突破|彻底解决|完美闭环|遥遥领先|太棒了|绝佳|massive breakthrough|crushed the baseline|game[- ]?changer", re.I)
 _CHAT_OPTION_REF_RE = re.compile(
@@ -175,6 +177,19 @@ def _find_number_bricks(text: str) -> list[dict[str, Any]]:
     return bricks
 
 
+def _find_backtick_spam(text: str) -> list[dict[str, Any]]:
+    """Flag lines packing >=5 short inline backtick chips (creates noisy pill-speckled rendering in dark UIs)."""
+    hits: list[dict[str, Any]] = []
+    for lineno, ln in enumerate(text.splitlines(), 1):
+        s = ln.strip()
+        if not s or s.startswith("```"):
+            continue
+        ticks = _CHAT_INLINE_TICK_RE.findall(s)
+        if len(ticks) >= 5:
+            hits.append({"line": lineno, "count": len(ticks)})
+    return hits
+
+
 def check_chat(text: str, *, max_chars: int = 450) -> dict[str, Any]:
     """Check a supervisor chat summary against ml-paper-audit's plain-language (大白话) constraints."""
     findings: list[dict[str, Any]] = []
@@ -183,12 +198,16 @@ def check_chat(text: str, *, max_chars: int = 450) -> dict[str, Any]:
     acronyms = sorted({m.group(1) for m in _CHAT_ACRONYM_RE.finditer(text) if m.group(1) not in _CHAT_COMMON_ACRONYMS})
     if len(acronyms) >= 3:
         findings.append({"code": "CHAT-ACRONYM-LOAD", "count": len(acronyms), "prefer": f"translate private/niche acronyms into plain words ({', '.join(acronyms[:6])})"})
+    headings = _CHAT_HEADING_RE.findall(text)
     max_tbl_rows = _max_table_data_rows(text)
-    if _CHAT_HEADING_RE.search(text) or max_tbl_rows > 5:
-        findings.append({"code": "CHAT-REPORT-WALL", "count": 1, "prefer": "avoid Markdown headings and >5-row tables in chat; use short paragraphs plus a compact <=5-row table only for multi-arm numbers"})
+    if _CHAT_NUMBERED_HEADING_RE.search(text) or len(headings) >= 3 or max_tbl_rows > 5:
+        findings.append({"code": "CHAT-REPORT-WALL", "count": 1, "prefer": "use at most one clean card header (`---` + `### HH:MM · topic`) and <=5-row tables; avoid numbered `### 1.` report walls"})
     bricks = _find_number_bricks(text)
     if bricks:
         findings.append({"code": "CHAT-NUMBER-BRICK", "count": len(bricks), "prefer": "do not cram >=8 numbers into a dense prose paragraph; present multi-arm metrics in a compact <=5-row table"})
+    tick_spam = _find_backtick_spam(text)
+    if tick_spam:
+        findings.append({"code": "CHAT-BACKTICK-SPAM", "count": len(tick_spam), "prefer": "reserve inline backticks for commands/paths; write plain metrics, arrows, and short variables without backtick pills"})
     bold_colons = _CHAT_BOLD_COLON_RE.findall(text)
     if len(bold_colons) >= 3:
         findings.append({"code": "CHAT-BOLD-OUTLINE", "count": len(bold_colons), "prefer": "avoid multi-item '**Heading**:' outline lists in routine chat"})
