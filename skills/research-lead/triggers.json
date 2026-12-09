@@ -1,0 +1,40 @@
+{
+  "why": "Routes project-lead check-ins, plain-language partner updates, cross-track prioritization, and anti-overload decision conversations to research-lead without firing on casual chat, pre-coding technical vetting, or paper drafting.",
+  "keywords": [
+    "主管(?:模式|视角|对话|搭档)",
+    "(?:说|讲)人话",
+    "(?:全局|全盘|多支线).{0,6}(?:盘点|拉齐|同步|进度|复盘)",
+    "(?:排|定)一下?优先级",
+    "(?:帮我)?(?:选|定|拍板).{0,6}(?:方向|主攻|下一步|取舍)",
+    "(?:别|不要)(?:写|给|用).{0,6}(?:报告腔|流水账|堆信息|画大饼)",
+    "(?:研究|科研)伙伴",
+    "\\bresearch[- ]lead\\b",
+    "\\bpartner\\s+check[- ]?in\\b",
+    "\\bplain[- ]language\\s+(?:update|summary|check[- ]?in|brief)\\b",
+    "\\bcross[- ]track\\s+(?:sync|priorit|status|overview)\\b"
+  ],
+  "paths": [],
+  "exclude": [],
+  "must_read": [
+    "SKILL.md"
+  ],
+  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; respond like a candid, lively, rigorous research partner in plain language (no robot log dumps, no hype); absorb reversible background chores yourself and surface only what changed, your honest take, and 2-3 clear options with a recommendation when human direction is needed.",
+  "subroutes": [
+    {
+      "id": "partner-craft",
+      "label": "plain-language partner dialogue craft",
+      "keywords": [
+        "(?:说|讲)人话",
+        "报告腔",
+        "画大饼",
+        "信息(?:过载|冲烂)",
+        "多支线.{0,6}(?:盘点|拉齐)",
+        "\\bpartner\\s+check[- ]?in\\b",
+        "\\bplain[- ]language\\b"
+      ],
+      "ref": "references/partner-dialogue-craft.md#three-voice-rewrites",
+      "then": "apply the 3-voice rewrite standard (kill both robot log dumps and cheerleader hype; deliver one digestible bite with translated jargon, honest uncertainty, and a clear stance).",
+      "cooldown_turns": 3
+    }
+  ]
+}

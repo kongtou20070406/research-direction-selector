@@ -115,7 +115,7 @@ def build_brief(
             lines.append(f"- {src_pfx}{a['id']} [{meta}] {a['statement']}")
         sections.append(f"{kb_lbl}\n" + "\n".join(lines))
 
-    reminder = str(prof.get("brief_reminder") or "汇报遵循 10 秒拍板卡（结论+指标↑/↓ · 新认知 · 2-3互斥选项 · 折叠细节）；内部文件藏于 .rds/。")
+    reminder = str(prof.get("brief_reminder") or "像严谨活泼的研究伙伴一样说人话：先核最新一手产物，一次只讲最要紧的变化与你的判断（不打报告腔、不画大饼、主动分担后台杂活），只在方向/边界/拍板时给 2-3 个带倾向的选项；内部文件藏于 .rds/。")
     sections.append(reminder)
 
     body = "\n\n".join(s for s in sections if s.strip())

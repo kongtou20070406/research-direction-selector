@@ -28,6 +28,7 @@ You talk to your Lead model in plain language; RDS acts as an **AI-first backgro
 
 | What you ask in conversation | What runs silently behind the scenes | 0-token deterministic gate |
 |---|---|---|
+| "Sync all tracks in plain language—what matters right now?" | `research-lead` runs `rds status --ai` (with `v8.7` freshness radar) silently, absorbs light chores, and speaks like a candid, lively research partner (no robot log dumps or hype) | Stale-ledger + shared-root sub-line KB radar + 2–3 clear choices with a stance |
 | "Test this mechanism on a GPU" | `research-gate` checks dead ends; clean PyTorch in `reference/`, optional Proofline floor check, fused kernels in `engine/` | AST purity + forward/backward parity + multi-seed matched baselines |
 | "Have an independent reviewer check this proof" | Parallel read-only reviewer sessions returning raw evidence (not verbal verdicts) | Lean 4 / SymPy / Python counterexamples or CPU probes |
 | "Draft section 3 / prep for conference freeze" | `paper-write` 3 human gates: Page-1 Pitch -> `[EVIDENCE]`/`[PROSE]` triage -> pure polish (rendered PDF pages + `figures_sha256` staged for blind reviewers; ScientistTwo code-audit parity) | `paper_gate.py --milestone` (`paper_narrative_checks.py` acronym/float/TOST gates, `manuscript_formal.py` `number_provenance.json` + `ci_of`, `polish_diff.py` layout-safe fact lock, `verify_bib.py` arXiv/Crossref/OpenAlex/Semantic Scholar + `CITE-UNCHECKED`) |

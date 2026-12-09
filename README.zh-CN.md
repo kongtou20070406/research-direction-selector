@@ -28,6 +28,7 @@ RDS 让一位研究者与**主模型**（负责假说设计、机理建模、论
 
 | 你在对话里提的需求 | 后台静默流转的动作 | 零 token 确定性门禁 |
 |---|---|---|
+| “说人话盘一下各条线进度，现在最要紧的是什么？” | `research-lead` 静默跑 `rds status --ai`（含 `v8.7` 过期雷达）核对最新一手产物，主动扛下后台杂活，以严谨活泼的研究伙伴口吻沟通（反报告腔、反画大饼） | 顶层台账滞后雷达 + 同仓支线知识库汇聚 + 带明确倾向的 2–3 个取舍选项 |
 | “上卡验证这个新机制” | `research-gate` 查历史禁区；`reference/` 写纯净 PyTorch，可选用 Proofline 算理论下界，有空间再进 `engine/` 写算子 | AST 纯净度 + 前反向数值等价 + 同配方多随机种子基线 |
 | “让独立审稿人核一下这条证明” | 并发拉起只读审稿代理，只收可复现原始证据（不收口头结论） | Lean 4 / SymPy / Python 反例或纯 CPU 探针复核 |
 | “写第 3 节 / 准备顶会封板” | `paper-write` 三道人审闸门：首屏 Pitch → `[EVIDENCE]`/`[PROSE]` 分流 → 纯润色（盲审自动附带渲染页图与 `figures_sha256`；code-audit 核查论文公式与打分对称性） | `paper_gate.py --milestone`（`paper_narrative_checks.py` 缩写冲突/孤立图表/TOST 谬误、`manuscript_formal.py` `number_provenance.json` + `ci_of`、`polish_diff.py` 排版参数免误报事实锁、`verify_bib.py` arXiv/Crossref/OpenAlex/Semantic Scholar + `CITE-UNCHECKED`） |
