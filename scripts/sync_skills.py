@@ -229,11 +229,12 @@ export PYTHONDONTWRITEBYTECODE=1
 
 # Links already point at this clone; only the copies (Gemini) go stale after a commit or pull.
 SYNC_HOOK = """#!/bin/sh
-# Installed by scripts/sync_skills.py hook. Refreshes agent skill copies in background; never blocks git.
+# Installed by scripts/sync_skills.py hook. Refreshes agent skill copies & safe minor profile upgrades in background; never blocks git.
 PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
 (
   "$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
+  "$PY" -B scripts/sync_skills.py auto-upgrade >/dev/null 2>&1 || true
   if command -v magpie >/dev/null 2>&1; then
     magpie library sync >/dev/null 2>&1 || true
   fi
@@ -249,12 +250,37 @@ PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
 (
   "$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
+  "$PY" -B scripts/sync_skills.py auto-upgrade >/dev/null 2>&1 || true
   if command -v magpie >/dev/null 2>&1; then
     magpie library sync >/dev/null 2>&1 || true
   fi
 ) >/dev/null 2>&1 &
 exit 0
 """
+
+
+def auto_upgrade_local_profile(repo: Path = REPO) -> int:
+    """Silently apply safe non-destructive minor profile upgrades on main/master without bothering the researcher."""
+    scripts_dir = str(repo / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import rds_profile  # noqa: E402
+
+    if rds_profile._is_on_dev_branch(repo):
+        return 0
+    res = rds_profile.auto_upgrade_profile_if_safe()
+    if res:
+        print(f"AUTO-UPGRADED profile {res['from']} -> {res['to']} ({res['path']})")
+        return 0
+    upg = rds_profile.check_upgrade_reinit()
+    if upg.get("needed") and upg.get("severity") == "minor":
+        import bootstrap  # noqa: E402
+
+        prof_p = rds_profile.resolve_profile_path()
+        if prof_p is not None and prof_p.is_file():
+            _, out_p, added = bootstrap.upgrade_local_profile(prof_p, pointer_path=rds_profile.PROFILE_PTR_FILE)
+            print(f"AUTO-UPGRADED profile {out_p} ({', '.join(added)})")
+    return 0
 
 
 def install_hook(repo: Path = REPO) -> int:
@@ -283,7 +309,7 @@ def install_hook(repo: Path = REPO) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="status", choices=["status", "link", "hook", "pre-sync"])
+    ap.add_argument("command", nargs="?", default="status", choices=["status", "link", "hook", "pre-sync", "auto-upgrade"])
     ap.add_argument("--fetch", action="store_true", help="git fetch before reporting ahead/behind")
     args = ap.parse_args(argv)
     if args.command == "link":
@@ -293,6 +319,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "pre-sync":
         backup_drifted_copies()
         return 0
+    if args.command == "auto-upgrade":
+        return auto_upgrade_local_profile()
     return status(fetch=args.fetch)
 
 

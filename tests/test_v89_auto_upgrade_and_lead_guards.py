@@ -1,0 +1,152 @@
+"""Dual positive & negative tests for RDS v8.9.0 auto-upgrade, hook session dedup, A/B option gate, and CLI polish."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import rds_cli  # noqa: E402
+import rds_profile  # noqa: E402
+import rds_status  # noqa: E402
+import skill_router  # noqa: E402
+
+
+def _load_plain_check():
+    p = REPO_ROOT / "skills" / "research-lead" / "scripts" / "plain_check.py"
+    spec = importlib.util.spec_from_file_location("_test_v89_plain_check", p)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_minor_auto_upgrade_vs_major_and_missing_guardrails(tmp_path: Path):
+    base_guarded = {
+        "id": "custom",
+        "rds_version": "8.7.0",
+        "vault": "/v",
+        "models": {"lead": "m1"},
+        "local_resource_guard": {"max_cpu_threads": 8},
+        "storage_guard": {"hot_weights_root": "/hot"},
+    }
+
+    # 1. Minor bump with all guardrails present -> auto_upgradeable=True, requires_human=False
+    minor_ok = rds_profile.check_upgrade_reinit(base_guarded, current_version="8.9.0")
+    assert minor_ok["needed"] is True
+    assert minor_ok["severity"] == "minor"
+    assert minor_ok["auto_upgradeable"] is True
+    assert minor_ok["requires_human"] is False
+
+    # 2. Minor bump with missing guardrails -> requires_human=True
+    minor_missing = rds_profile.check_upgrade_reinit({"rds_version": "8.3.0", "vault": "/v"}, current_version="8.9.0")
+    assert minor_missing["auto_upgradeable"] is False
+    assert minor_missing["requires_human"] is True
+
+    # 3. Major bump even with all guardrails -> requires_human=True
+    major_upg = rds_profile.check_upgrade_reinit(base_guarded, current_version="9.0.0")
+    assert major_upg["severity"] == "major"
+    assert major_upg["auto_upgradeable"] is False
+    assert major_upg["requires_human"] is True
+
+    # 4. Silent auto-upgrade bumps rds_version in place while preserving custom settings, and router emits ZERO upgrade nag
+    prof_p = tmp_path / "profile.json"
+    prof_p.write_text(json.dumps(base_guarded), encoding="utf-8")
+    hook_out = skill_router.build_hook_output("hello", cwd=tmp_path, profile_path=prof_p)
+    assert "[RDS Upgrade]" not in hook_out
+    updated = json.loads(prof_p.read_text(encoding="utf-8"))
+    assert updated["rds_version"] == rds_profile.current_rds_version()
+    assert updated["models"] == {"lead": "m1"} and updated["vault"] == "/v"
+
+    # 5. Major bump is NOT auto-bumped silently
+    prof_major = tmp_path / "profile_major.json"
+    prof_major.write_text(json.dumps(base_guarded), encoding="utf-8")
+    assert rds_profile.auto_upgrade_profile_if_safe(prof_major, current_version="9.0.0", allow_dev_branch=True) is None
+    assert json.loads(prof_major.read_text(encoding="utf-8"))["rds_version"] == "8.7.0"
+
+
+def test_dev_branch_detection_and_router_session_dedup(tmp_path: Path):
+    # 1. Dev branch detection positive & negative
+    dev_repo = tmp_path / "dev_repo"
+    (dev_repo / ".git").mkdir(parents=True)
+    (dev_repo / ".git" / "HEAD").write_text("ref: refs/heads/feat/v890-test\n", encoding="utf-8")
+    assert rds_profile._is_on_dev_branch(dev_repo) is True
+
+    main_repo = tmp_path / "main_repo"
+    (main_repo / ".git").mkdir(parents=True)
+    (main_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    assert rds_profile._is_on_dev_branch(main_repo) is False
+
+    detached_repo = tmp_path / "detached_repo"
+    (detached_repo / ".git").mkdir(parents=True)
+    (detached_repo / ".git" / "HEAD").write_text("974bf342331fe095b4bf7317e7cd3534f1750c15\n", encoding="utf-8")
+    assert rds_profile._is_on_dev_branch(detached_repo) is False
+
+    # 2. Session-scoped router dedup stops repeated [Matched Skills] and [RDS Upgrade] spam on same-turn tool steps
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "GOAL.md").write_text("# Demo Goal\nTest dedup.\n", encoding="utf-8")
+    prof_p = tmp_path / "legacy_prof.json"
+    prof_p.write_text(json.dumps({"id": "legacy", "rds_version": "8.3.0", "vault": "/v"}), encoding="utf-8")
+    sid = f"test-dedup-{tmp_path.name}"
+
+    step1 = skill_router.build_hook_output("用大白话全局盘点一下进度", cwd=proj, profile_path=prof_p, session_id=sid)
+    assert "[Matched Skills]" in step1 and "research-lead" in step1
+    assert "[RDS Upgrade]" in step1
+
+    # Same prompt on tool-call continuation step -> neither [Matched Skills] nor [RDS Upgrade] repeats
+    step2 = skill_router.build_hook_output("用大白话全局盘点一下进度", cwd=proj, profile_path=prof_p, session_id=sid)
+    assert "[Matched Skills]" not in step2
+    assert "[RDS Upgrade]" not in step2
+
+    # Different prompt in same session -> fresh skill matches fire, but [RDS Upgrade] still stays deduplicated
+    step3 = skill_router.build_hook_output("帮我修一下论文双栏溢出排版", cwd=proj, profile_path=prof_p, session_id=sid)
+    assert "[Matched Skills]" in step3 and "latex-typeset" in step3
+    assert "[RDS Upgrade]" not in step3
+
+
+def test_chat_orphan_option_gate_positive_and_negative(tmp_path: Path):
+    pc = _load_plain_check()
+
+    # Negative 1 (real-world FERN bug): "建议选 A" with zero A/B options listed -> CHAT-ORPHAN-OPTION
+    fern_bug = (
+        "第四版下一步（建议选 A，先打穿小模型再上 50M）\n"
+        "- 建议：暂不急着把第四版推上 50M 烧卡，先用本地 5090 花约 6 分钟把小模型加训到 6000 步。"
+    )
+    res_bug = pc.check_chat(fern_bug, max_chars=800)
+    assert any(f["code"] == "CHAT-ORPHAN-OPTION" for f in res_bug["findings"]), res_bug
+
+    # Negative 2 (English): "recommend option A" with only A defined and no B -> CHAT-ORPHAN-OPTION
+    en_bug = "Next step: I recommend option A.\n- Option A: train for 6 minutes locally."
+    res_en = pc.check_chat(en_bug, max_chars=800)
+    assert any(f["code"] == "CHAT-ORPHAN-OPTION" for f in res_en["findings"]), res_en
+
+    # Positive 1: explicit A and B options listed alongside recommendation -> 0 findings
+    good_ab = (
+        "第四版下一步需要你二选一（建议选 A）：\n"
+        "- A：先在本地 5090 加训 6 分钟，确认 8/12 跳跨过顿悟线再上 50M。\n"
+        "- B：现在直接上 50M 跑 L4 对照（约 2 小时），承担底层瓶颈未清的风险。"
+    )
+    res_good = pc.check_chat(good_ab, max_chars=800)
+    assert not any(f["code"] == "CHAT-ORPHAN-OPTION" for f in res_good["findings"]), res_good
+
+    # Positive 2: A100 / A 榜 / Appendix A must NOT false-positive
+    fp_guard = "刚跑完 A100 上的 A 榜评测，细节记在 Appendix A，本机 5090 目前空闲。"
+    res_fp = pc.check_chat(fp_guard, max_chars=800)
+    assert res_fp["finding_count"] == 0, res_fp
+
+    # CLI wiring: `rds plain --mode chat --json <file>`
+    sample = tmp_path / "reply.txt"
+    sample.write_text(good_ab, encoding="utf-8")
+    assert rds_cli.main(["plain", "--mode", "chat", "--json", str(sample)]) == 0
+
+
+def test_tool_repo_status_next_cmd():
+    st = rds_status.collect_status(REPO_ROOT)
+    assert st["next_cmd"] == "rds doctor --env --no-tasks"

@@ -73,6 +73,18 @@ _CHAT_HEADING_RE = re.compile(r"^\s*#{1,4}\s+\S", re.M)
 _CHAT_TABLE_RE = re.compile(r"^\s*\|.+\|\s*$\n\s*\|\s*[-:]+", re.M)
 _CHAT_BOLD_COLON_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+\*\*[^*\n]{2,24}\*\*\s*[:：]", re.M)
 _CHAT_HYPE_RE = re.compile(r"重大突破|彻底解决|完美闭环|遥遥领先|太棒了|绝佳|massive breakthrough|crushed the baseline|game[- ]?changer", re.I)
+_CHAT_OPTION_REF_RE = re.compile(
+    r"(?:(?:建议|推荐|倾向|优先|直接|还是)?选\s*([A-D])(?![A-Za-z0-9]|榜|类|级|组|股|型)"
+    r"|(?:建议|推荐|优先|走|按)\s*(?:方案|选项|路线)\s*([A-D])(?![A-Za-z0-9])"
+    r"|(?:建议|推荐)\s*([A-D])\s*(?:方案|选项|路线)"
+    r"|\b(?:recommend|prefer|pick|choose|select|go\s+with)\s+(?:option\s+|plan\s+)?([A-D])\b(?!\d))",
+    re.I,
+)
+_CHAT_OPTION_DEF_RE = re.compile(
+    r"(?:(?:^|[\n；;])\s*(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:(?:方案|选项|路线|Option|Plan)\s*)?([A-D])(?:\s*[\(（][^\)）\n]{1,24}[\)）])?(?:\*\*)?\s*[:：\)）\.]"
+    r"|(?<!选)(?<!推荐)(?<!建议)(?:方案|选项|路线|Option|Plan)\s*([A-D])\s*[:：])",
+    re.M,
+)
 
 
 def _strip_tex_comments(text: str) -> str:
@@ -141,6 +153,15 @@ def check_chat(text: str, *, max_chars: int = 450) -> dict[str, Any]:
     hype = _CHAT_HYPE_RE.findall(text)
     if hype:
         findings.append({"code": "CHAT-HYPE", "count": len(hype), "prefer": f"replace evaluative hype ({', '.join(hype[:4])}) with concrete numbers and baselines"})
+    ref_opts = {next(g for g in m.groups() if g).upper() for m in _CHAT_OPTION_REF_RE.finditer(text)}
+    def_opts = {next(g for g in m.groups() if g).upper() for m in _CHAT_OPTION_DEF_RE.finditer(text)}
+    if ref_opts and (not (ref_opts <= def_opts) or len(def_opts) < 2):
+        missing_str = "/".join(sorted(ref_opts))
+        findings.append({
+            "code": "CHAT-ORPHAN-OPTION",
+            "count": len(ref_opts),
+            "prefer": f"referenced option {missing_str} without listing explicit A/B options; write out each option (action + cost/tradeoff) before recommending one",
+        })
     if len(text.strip()) > max_chars:
         findings.append({"code": "CHAT-TOO-LONG", "count": len(text.strip()), "prefer": f"trim routine chat summary toward <= {max_chars} chars and move detail behind links"})
     return {

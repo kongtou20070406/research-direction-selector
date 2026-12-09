@@ -23,6 +23,11 @@ Used by the main session in chat (never buried in a side file) at direction lock
 - Subagents do heavy reading, coding, log inspection, and experiments, and return only **a short summary plus file paths (never raw file dumps)**.
 - Each new batch of work goes to a fresh subagent rather than bloating one long thread.
 
+**Decision-option contract (no phantom "建议选 A"):**
+- Whenever asking the researcher to decide, list every concrete option (`A:` / `B:`, 1 line each: what it does, compute/time cost, and what it risks or gives up) and mark which one you recommend.
+- Bad: `下一步（建议选 A，先加训小模型）` with no `A:` or `B:` listed.
+- Good: `下一步二选一（建议选 A）：A：本地 5090 加训 6 分钟确认 8/12 跳跨线再上 50M；B：直接上 50M 跑 L4（约 2 小时），承担底层瓶颈未清的风险。`
+
 ---
 
 ## 2. Plain Words, No Coinage & Explain at First Use

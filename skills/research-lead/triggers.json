@@ -18,7 +18,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; explain progress in plain language with zero coined names, acronyms, formulas, or raw file dumps (use the 5 fixed plain-language slots for milestone/story syncs, and short summary + paths for routine check-ins); keep heavy work in subagents and surface only what changed, handled chores, and the single human decision needed.",
+  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; explain progress in short plain paragraphs with zero coined names, acronyms, formulas, heading walls, or raw file dumps (use the 5 fixed slots for milestone syncs); whenever asking for a decision, explicitly list A/B options with cost & tradeoff before recommending one; keep heavy work in subagents.",
   "subroutes": [
     {
       "id": "plain-habits",

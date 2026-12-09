@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -81,6 +83,36 @@ def estimate_transcript_tokens(transcript_path: Path | None) -> int:
         return 0
 
 
+def _router_cache_file(cwd: Path, session_id: str) -> Path:
+    cache_dir = Path(tempfile.gettempdir()) / "rds_router_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(f"{cwd.resolve()}:{session_id}".encode("utf-8")).hexdigest()[:16]
+    return cache_dir / f"{key}.json"
+
+
+def _load_router_cache(cwd: Path, session_id: str) -> tuple[Path | None, dict]:
+    if not session_id:
+        return None, {}
+    try:
+        cfile = _router_cache_file(cwd, session_id)
+        if cfile.is_file():
+            data = json.loads(cfile.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return cfile, data
+        return cfile, {}
+    except (OSError, ValueError):
+        return None, {}
+
+
+def _save_router_cache(cfile: Path | None, state: dict) -> None:
+    if cfile is None:
+        return
+    try:
+        cfile.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _build_hook_parts(
     prompt: str,
     *,
@@ -91,21 +123,34 @@ def _build_hook_parts(
 ) -> tuple[str, str]:
     prof = rds_profile.load_profile(profile_path) if profile_path else rds_profile.load_profile()
     parts: list[str] = []
+    cfile, prev_cache = _load_router_cache(cwd, session_id)
+    new_cache = dict(prev_cache)
 
     brief = experience_brief.build_brief(cwd, prompt=prompt, profile_path=profile_path, session_id=session_id, delta_only=bool(session_id))
     if brief:
         parts.append(brief)
 
-    if any(k in prof for k in ("rds_version", "local_resource_guard", "storage_guard", "vault")):
+    on_dev_branch = (profile_path is None) and rds_profile._is_on_dev_branch()
+    if not on_dev_branch and any(k in prof for k in ("rds_version", "local_resource_guard", "storage_guard", "vault")):
         upg = rds_profile.check_upgrade_reinit(prof)
-        if upg.get("needed"):
-            miss = f" (missing: {', '.join(upg['missing_keys'])})" if upg.get("missing_keys") else ""
-            parts.append(
-                f"[RDS Upgrade] {upg['reason']}{miss}. Proactively guide the researcher through confirming new defaults "
-                f"and run `{upg['apply_cmd']}`."
-            )
+        if upg.get("auto_upgradeable"):
+            rds_profile.auto_upgrade_profile_if_safe(profile_path, allow_dev_branch=bool(profile_path))
+        elif upg.get("requires_human"):
+            upg_sig = f"{upg['profile_version']}->{upg['installed_version']}:{','.join(upg.get('missing_keys') or [])}"
+            if (not session_id) or (prev_cache.get("upgrade_sig") != upg_sig):
+                miss = f" (missing: {', '.join(upg['missing_keys'])})" if upg.get("missing_keys") else ""
+                parts.append(
+                    f"[RDS Upgrade] {upg['reason']}{miss}. Proactively guide the researcher through confirming new defaults "
+                    f"and run `{upg['apply_cmd']}`."
+                )
+                new_cache["upgrade_sig"] = upg_sig
 
-    matches = match_skills(prompt)
+    prompt_norm = (prompt or "").strip()
+    prompt_sig = hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:16] if prompt_norm else ""
+    same_prompt = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
+    matches = [] if same_prompt else match_skills(prompt)
+    if prompt_sig:
+        new_cache["prompt_sig"] = prompt_sig
     if matches:
         hdr = str(prof.get("skill_header") or "[Matched Skills]")
         lines = [hdr]
@@ -121,6 +166,9 @@ def _build_hook_parts(
                 if sr.get("then"):
                     lines.append(f"  -> {sr['then']}")
         parts.append("\n".join(lines))
+
+    if cfile is not None and new_cache != prev_cache:
+        _save_router_cache(cfile, new_cache)
 
     limit = int(prof.get("compact_warn_tokens") or 250_000)
     est = estimate_transcript_tokens(transcript_path)
