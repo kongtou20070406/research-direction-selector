@@ -20,6 +20,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_freshness  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
 import rds_taste  # noqa: E402
@@ -753,6 +754,7 @@ def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
             "paper_dirs": paper_dirs,
             "paper_gate": research_hub_md.extract_paper_gate_line(vault, root if is_root_owner else None, paper_dirs),
             "recent_runs": research_hub_md.find_recent_run_specs(root if is_root_owner else None),
+            "freshness": (rds_freshness.scan_freshness(root) if (is_root_owner and root and root.is_dir()) else None),
         })
 
     items.sort(key=lambda x: (
@@ -778,7 +780,7 @@ def _load_knowledge(vault: Path) -> list[dict]:
                 obj = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(obj, dict) or str(obj.get("status", "active")) != "active":
+            if not isinstance(obj, dict) or str(obj.get("status", "active")) != "active" or str(obj.get("superseded_by") or "").strip():
                 continue
             stmt = str(obj.get("statement") or "").strip()
             if not stmt:

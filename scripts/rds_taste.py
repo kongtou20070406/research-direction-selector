@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import re
 import sys
@@ -85,13 +86,19 @@ def _read_jsonl(path: Path) -> list[dict]:
             obj = json.loads(line)
         except ValueError:
             continue
-        if isinstance(obj, dict) and str(obj.get("status", "active")) == "active":
-            out.append(obj)
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("status", "active")).lower() != "active":
+            continue
+        if str(obj.get("superseded_by") or "").strip():
+            continue
+        obj.setdefault("_kb_source", str(obj.get("source") or path.stem).strip())
+        out.append(obj)
     return out
 
 
 def discover_kb_files(project_root: Path | None = None, profile: dict | None = None) -> list[Path]:
-    """Find project and cross-project knowledge JSONL registries without leaking personal paths."""
+    """Find project, shared-root sub-line, and cross-project knowledge JSONL registries."""
     prof = profile if isinstance(profile, dict) else _load_profile_dict()
     found: list[Path] = []
     seen: set[Path] = set()
@@ -106,6 +113,21 @@ def discover_kb_files(project_root: Path | None = None, profile: dict | None = N
         for rel in ("knowledge.jsonl", "ledger/knowledge.jsonl", ".rds/knowledge.jsonl"):
             _add(project_root / rel)
 
+    # Shared-root active sub-lines registered in Vault 项目.json (e.g. sub-line KB sharing one git repo)
+    if project_root:
+        try:
+            sdir = str(Path(__file__).resolve().parent)
+            if sdir not in sys.path:
+                sys.path.insert(0, sdir)
+            import rds_freshness
+
+            for ent in rds_freshness.discover_shared_root_projects(project_root, profile=prof):
+                kp = ent.get("kb_path")
+                if isinstance(kp, Path):
+                    _add(kp)
+        except Exception:
+            pass
+
     vault_raw = prof.get("vault")
     if isinstance(vault_raw, str) and vault_raw.strip():
         v = Path(vault_raw.strip())
@@ -118,6 +140,21 @@ def discover_kb_files(project_root: Path | None = None, profile: dict | None = N
             for cross in ("跨项目.jsonl", "cross-project.jsonl"):
                 _add(data_dir / cross)
     return found
+
+
+def _recency_bonus(date_str: str, today: _dt.date) -> int:
+    raw = (date_str or "").strip()[:10]
+    if not raw:
+        return 0
+    try:
+        age = (today - _dt.date.fromisoformat(raw)).days
+    except ValueError:
+        return 0
+    if age <= 3:
+        return 3
+    if age <= 7:
+        return 1
+    return 0
 
 
 def _str_list(val) -> list[str]:
@@ -141,6 +178,7 @@ def select_empirical_anchors(
     files = kb_files if kb_files is not None else discover_kb_files(project_root=project_root, profile=profile)
     tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}", query or "")]
     scored: list[tuple[int, str, dict]] = []
+    today = _dt.date.today()
     for path in files:
         for row in _read_jsonl(path):
             stmt = str(row.get("statement") or "").strip()
@@ -148,34 +186,40 @@ def select_empirical_anchors(
                 continue
             scope = str(row.get("scope") or "").strip()
             tags = " ".join(_str_list(row.get("tags")))
-            blob = f"{stmt} {scope} {tags}".lower()
+            src_name = str(row.get("_kb_source") or row.get("source") or path.stem).strip()
+            date_s = str(row.get("date") or row.get("updated_at") or "")[:10]
+            blob = f"{src_name} {stmt} {scope} {tags}".lower()
             score = 0
             if _ANTI_DEFAULT_RE.search(stmt):
                 score += 6
             if row.get("kind") in ("dead_end", "primitive"):
                 score += 2
-            for tok in tokens:
-                if tok in blob:
-                    score += 4
+            tok_hits = sum(1 for tok in tokens if tok in blob)
+            score += tok_hits * 4
             if not tokens and score == 0:
                 continue
-            if tokens and score <= 2:
+            if tokens and tok_hits == 0 and score <= 2:
                 continue
-            scored.append((score, str(row.get("date") or ""), row))
+            score += _recency_bonus(date_s, today)
+            scored.append((score, date_s, row))
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     out: list[dict[str, str]] = []
-    seen_ids: set[str] = set()
-    for _, _, row in scored:
+    seen_keys: set[tuple[str, str]] = set()
+    for _, date_s, row in scored:
         rid = str(row.get("id") or "")
-        if rid and rid in seen_ids:
+        src_name = str(row.get("_kb_source") or row.get("source") or "").strip()
+        dedup_key = (src_name.lower(), rid)
+        if rid and dedup_key in seen_keys:
             continue
         if rid:
-            seen_ids.add(rid)
+            seen_keys.add(dedup_key)
         stmt = str(row.get("statement") or "").strip()
         if max_chars > 0 and len(stmt) > max_chars:
             stmt = stmt[: max_chars - 1].rstrip() + "…"
         out.append({
             "id": rid,
+            "source": src_name,
+            "date": date_s,
             "kind": str(row.get("kind") or ""),
             "scope": str(row.get("scope") or ""),
             "statement": stmt,
@@ -209,7 +253,9 @@ def build_taste_block(
     if anchors:
         parts.append("\nEmpirical Counter-Intuition Anchors (un-truncated):")
         for a in anchors:
-            prefix = f"{a['id']} [{a['kind']}]" if a["id"] else f"[{a['kind']}]"
+            src_pfx = f"{a['source']}:" if a.get("source") else ""
+            meta = f"{a['kind']} · {a['date']}" if a.get("date") else a["kind"]
+            prefix = f"{src_pfx}{a['id']} [{meta}]" if a["id"] else f"[{meta}]"
             parts.append(f"- {prefix} {a['statement']}")
     return "\n".join(parts).strip()
 

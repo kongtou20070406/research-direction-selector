@@ -68,7 +68,7 @@ def search(files_or_entries: list[Path] | list[dict], query: str, *, kind: str =
     items = files_or_entries if as_entries else [e for f in files_or_entries for e in load(Path(f))]
     ranked: list[tuple[int, str, dict]] = []
     for e in items:
-        if not isinstance(e, dict) or str(e.get("status", "active")) != "active":
+        if not isinstance(e, dict) or str(e.get("status", "active")) != "active" or str(e.get("superseded_by") or "").strip():
             continue
         if kind and e.get("kind") != kind:
             continue
@@ -132,6 +132,29 @@ def add(
     return "added", str(created["id"])
 
 
+def supersede_entry(path: Path, entry_id: str, *, superseded_by: str, reason: str = "") -> dict:
+    """Mark an existing entry `superseded` with `superseded_by` pointer while preserving JSONL history."""
+    entries = load(path)
+    target = entry_id.strip()
+    updated: dict | None = None
+    for e in entries:
+        if str(e.get("id") or "").strip() == target:
+            e["status"] = "superseded"
+            e["superseded_by"] = superseded_by.strip()
+            if reason.strip():
+                e["superseded_reason"] = reason.strip()
+            e["superseded_at"] = _dt.date.today().isoformat()
+            updated = e
+            break
+    if updated is None:
+        raise KeyError(f"entry {target!r} not found in {path}")
+    errs = check(entries)
+    if errs:
+        raise ValueError("; ".join(errs))
+    path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries), encoding="utf-8", newline="\n")
+    return updated
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Knowledge registry CLI (0 LLM tokens).")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -151,6 +174,11 @@ def main(argv: list[str] | None = None) -> int:
     p_a.add_argument("--source", default="project")
     p_a.add_argument("--tags", nargs="*", default=[])
     p_a.add_argument("--prefix", default="K")
+    p_sup = sub.add_parser("supersede")
+    p_sup.add_argument("file", type=Path)
+    p_sup.add_argument("entry_id", help="Existing ID to retire (e.g. K-077)")
+    p_sup.add_argument("--by", required=True, help="Superseding entry ID (e.g. FERN:K-013)")
+    p_sup.add_argument("--reason", default="", help="Brief reason for supersession")
     args = ap.parse_args(argv)
 
     if args.cmd == "check":
@@ -163,6 +191,10 @@ def main(argv: list[str] | None = None) -> int:
         hits = search(args.files, args.query, kind=args.kind, limit=args.limit)
         for h in hits:
             print(f"- {h['id']} [{h['kind']}] {h['statement']} (scope: {h['scope']})")
+        return 0
+    if args.cmd == "supersede":
+        entry = supersede_entry(args.file, args.entry_id, superseded_by=args.by, reason=args.reason)
+        print(json.dumps(entry, ensure_ascii=False))
         return 0
     entry = add_entry(args.file, kind=args.kind, statement=args.statement, scope=args.scope, evidence=args.evidence, source=args.source, tags=args.tags, prefix=args.prefix)
     print(json.dumps(entry, ensure_ascii=False))

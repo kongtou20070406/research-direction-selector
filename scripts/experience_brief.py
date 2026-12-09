@@ -17,6 +17,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_freshness  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
@@ -84,6 +85,12 @@ def build_brief(
     if focus:
         sections.append(f"当前焦点：{focus}")
 
+    fresh = rds_freshness.scan_freshness(root, profile=prof, max_newer=4)
+    if fresh.get("stale"):
+        art_lines = [f"- `{a['path']}` ({a['mtime']}, {a['kind']})" for a in (fresh.get("newer_artifacts") or [])[:4]]
+        hdr = f"[台账过期告警] {fresh['ref_ledger']} 落后 {fresh['ref_lag_hours']}h（先核更新一手产物，勿盲信旧摘要）" if fresh.get("ref_ledger") else "[台账过期告警] 存在更新的一手产物"
+        sections.append(hdr + ("\n" + "\n".join(art_lines) if art_lines else ""))
+
     # 3-file human surface (GOAL.md / BELIEFS.md or NOTEBOOK.md / RESULTS.json)
     belief_file = root / "BELIEFS.md" if (root / "BELIEFS.md").is_file() else root / "NOTEBOOK.md"
     nb = _first_lines(belief_file, max_lines=6, max_chars=360)
@@ -101,7 +108,11 @@ def build_brief(
     )
     if anchors:
         kb_lbl = str(prof.get("knowledge_label") or "知识库（完整反默认锚点）")
-        lines = [f"- {a['id']} [{a['kind']}] {a['statement']}" for a in anchors]
+        lines = []
+        for a in anchors:
+            src_pfx = f"{a['source']}:" if a.get("source") else ""
+            meta = f"{a['kind']} · {a['date']}" if a.get("date") else a["kind"]
+            lines.append(f"- {src_pfx}{a['id']} [{meta}] {a['statement']}")
         sections.append(f"{kb_lbl}\n" + "\n".join(lines))
 
     reminder = str(prof.get("brief_reminder") or "汇报遵循 10 秒拍板卡（结论+指标↑/↓ · 新认知 · 2-3互斥选项 · 折叠细节）；内部文件藏于 .rds/。")
@@ -123,16 +134,24 @@ def build_brief(
             except ValueError:
                 prev = {}
         cur_sig = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
-        anchor_sigs = [a["id"] for a in anchors]
+        anchor_sigs = [f"{a.get('source','')}:{a['id']}" for a in anchors]
+        fresh_sig = fresh.get("summary_line") or ""
         if delta_only and prev.get("sig") == cur_sig:
             return ""
         if delta_only and prev:
-            new_anchors = [a for a in anchors if a["id"] not in set(prev.get("anchors") or [])]
-            cfile.write_text(json.dumps({"sig": cur_sig, "anchors": anchor_sigs}, ensure_ascii=False), encoding="utf-8")
-            if not new_anchors:
+            delta_parts: list[str] = []
+            if fresh_sig and fresh_sig != prev.get("fresh_sig"):
+                delta_parts.append(f"- [台账过期告警] {fresh_sig}")
+            new_anchors = [a for a in anchors if f"{a.get('source','')}:{a['id']}" not in set(prev.get("anchors") or [])]
+            for a in new_anchors:
+                src_pfx = f"{a['source']}:" if a.get("source") else ""
+                meta = f"{a['kind']} · {a['date']}" if a.get("date") else a["kind"]
+                delta_parts.append(f"- {src_pfx}{a['id']} [{meta}] {a['statement']}")
+            cfile.write_text(json.dumps({"sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig}, ensure_ascii=False), encoding="utf-8")
+            if not delta_parts:
                 return ""
-            return delta_hdr + "\n" + "\n".join(f"- {a['id']} [{a['kind']}] {a['statement']}" for a in new_anchors)
-        cfile.write_text(json.dumps({"sig": cur_sig, "anchors": anchor_sigs}, ensure_ascii=False), encoding="utf-8")
+            return delta_hdr + "\n" + "\n".join(delta_parts)
+        cfile.write_text(json.dumps({"sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig}, ensure_ascii=False), encoding="utf-8")
 
     return f"{title}\n\n{body}"
 

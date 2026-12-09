@@ -667,6 +667,14 @@ def render_project_md(proj: dict[str, Any], payload: dict[str, Any], vault: Path
         for c in proj["constraints"]:
             lines.append(f"> - {escape_obsidian_inline(c)}")
 
+    fr = proj.get("freshness") or {}
+    if fr.get("stale"):
+        lines.extend(["", f"> [!caution] 台账滞后提醒（{escape_obsidian_inline(fr.get('ref_ledger') or 'STATUS.md')} 落后 {fr.get('ref_lag_hours', 0)}h）"])
+        for a in (fr.get("newer_artifacts") or [])[:4]:
+            lines.append(f"> - `{a['path']}`（{a['mtime']} · {a['kind']}）")
+        if fr.get("kb_lag"):
+            lines.append(f"> - 子线知识库领先：{escape_obsidian_inline('; '.join(fr['kb_lag'][:2]))}")
+
     runs = proj.get("recent_runs") or []
     if active_jobs or runs:
         lines.extend(["", "## 在跑任务与封存实验", ""])
