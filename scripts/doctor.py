@@ -201,6 +201,14 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
         else:
             rows.append(("stall", "OK", f"checked {len(lrows)} ledger row(s), no stall"))
 
+    import rds_freshness
+
+    fr = rds_freshness.scan_freshness(root)
+    if fr.get("stale"):
+        rows.append(("freshness", "WARN", fr["summary_line"]))
+    else:
+        rows.append(("freshness", "OK", f"top-level ledgers up to date ({fr.get('ref_ledger') or 'no ledger'})"))
+
     return rows
 
 

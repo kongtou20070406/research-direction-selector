@@ -16,15 +16,19 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_freshness  # noqa: E402
 import rds_migrate  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
 
 
 def _load_hub_md_mod():
-    p = REPO_ROOT / "extras" / "ops" / "research_hub_md.py"
+    ops_dir = REPO_ROOT / "extras" / "ops"
+    p = ops_dir / "research_hub_md.py"
     if not p.is_file():
         return None
+    if str(ops_dir) not in sys.path:
+        sys.path.insert(0, str(ops_dir))
     spec = importlib.util.spec_from_file_location("_rds_st_hub_md", p)
     if not spec or not spec.loader:
         return None
@@ -173,6 +177,14 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         next_cmd = "rds formal --mode solve"
 
     hub_proj = _load_hub_projection(root, vault=vault, include_all=include_all)
+    fresh_prof = {**(rds_profile.load_profile() or {}), "vault": str(vault)} if vault is not None else None
+    fresh = rds_freshness.scan_freshness(root, profile=fresh_prof)
+    if fresh.get("stale"):
+        advisories.insert(0, f"STALE_LEDGER: {fresh['summary_line']}")
+        if fresh.get("ref_lag_hours", 0.0) >= 12.0 and len(fresh.get("newer_artifacts") or []) >= 2:
+            defects.append(f"Stale top-level ledger: {fresh['summary_line']}")
+    if fresh.get("hub_stale"):
+        advisories.append("STALE_HUB: Vault hub_state.json lags newest project evidence; refresh via `rds hub`")
     upg = rds_profile.check_upgrade_reinit()
     if upg.get("needed"):
         advisories.insert(
@@ -196,6 +208,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "review_score_6": (panel or {}).get("consensus_score_6"),
             "review_gate": ((panel or {}).get("triage") or {}).get("recommended_gate") if panel else None,
         },
+        "freshness": fresh,
         "hub": hub_proj,
         "upgrade_reinit": upg if upg.get("needed") else None,
         "top_defects": defects[:5],
@@ -240,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.all and h.get("all_projects"):
             for pr in h["all_projects"]:
                 print(f"  - {pr['name']} ({pr['mode']}): {pr['focus'] or pr['paper_gate'] or '—'}")
+    if st.get("freshness", {}).get("stale"):
+        print(f"Fresh   : STALE — {st['freshness']['summary_line']}")
     if st["top_defects"]:
         print("Defects : " + "; ".join(st["top_defects"]))
     if st["advisories"]:
