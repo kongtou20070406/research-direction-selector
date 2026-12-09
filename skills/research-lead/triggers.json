@@ -1,0 +1,39 @@
+{
+  "why": "Routes main-session project supervision, plain-language (大白话) progress check-ins, cross-track prioritization, and machine-draft habit checks to research-lead without colliding with casual chat, pre-coding technical vetting, or paper drafting.",
+  "keywords": [
+    "主管(?:模式|视角|对话|搭档)",
+    "(?:说|讲)(?:人话|大白话)",
+    "用大白话.{0,8}(?:讲|说|汇报|总结|解释)",
+    "(?:全局|全盘|多支线).{0,6}(?:盘点|拉齐|同步|进度|复盘)",
+    "(?:排|定)一下?优先级",
+    "(?:帮我)?(?:选|定|拍板).{0,6}(?:方向|主攻|下一步|取舍)",
+    "(?:别|不要)(?:写|给|用).{0,6}(?:报告腔|流水账|堆信息|画大饼|ai味)",
+    "\\bresearch[- ]lead\\b",
+    "\\bexplain\\s+it\\s+plainly\\b",
+    "\\bplain[- ]language\\s+(?:update|summary|check[- ]?in|brief)\\b",
+    "\\bcross[- ]track\\s+(?:sync|priorit|status|overview)\\b"
+  ],
+  "paths": [],
+  "exclude": [],
+  "must_read": [
+    "SKILL.md"
+  ],
+  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; explain progress in plain language with zero coined names, acronyms, formulas, or raw file dumps (use the 5 fixed plain-language slots for milestone/story syncs, and short summary + paths for routine check-ins); keep heavy work in subagents and surface only what changed, handled chores, and the single human decision needed.",
+  "subroutes": [
+    {
+      "id": "plain-habits",
+      "label": "plain words & 27 machine-draft habits",
+      "keywords": [
+        "(?:说|讲)(?:人话|大白话)",
+        "报告腔",
+        "ai味",
+        "机器.{0,4}习惯",
+        "\\bplain[- ]language\\b",
+        "\\bexplain\\s+it\\s+plainly\\b"
+      ],
+      "ref": "references/plain-language-and-habits.md#1-plain-language-chat-protocol-explain-it-plainly-大白话",
+      "then": "apply the ml-paper-audit plain-language 5-slot protocol, obscure-to-plain & sense-clash tables, and run `skills/research-lead/scripts/plain_check.py` if auditing a draft.",
+      "cooldown_turns": 3
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+---
+name: research-lead
+description: Direct main-session project supervision, plain-language progress check-ins, cross-track prioritization, and anti-AI-habit text checks adapted from mizorewww/ml-paper-audit. 面向主会话的项目主管对话与大白话汇报机制（直接沿用 ml-paper-audit 的禁造词/禁缩写/禁公式、固定大白话槽位、主会话隔离与机器坏习惯排查）。Do NOT use for pre-coding architecture/loss/recipe vetting (-> research-gate), paper prose drafting (-> paper-write), figure drawing (-> paper-figure-craft), LaTeX typesetting (-> latex-typeset), or recovering lost session context (-> obelisk).
+---
+
+# Research Lead: Plain-Language Supervision (`ml-paper-audit` mechanism)
+
+Adapted directly from `mizorewww/ml-paper-audit` (`AGENTS.md`, `prose.md`, `concepts.md`, `check_paper.py`; MIT License). Replaces subjective tone adjectives with structural plain-language slots, main-session context isolation, and deterministic machine-habit checks.
+
+## 1. Explain It Plainly (大白话) in Chat
+
+Put plain-language explanations in the chat reply—never bury them in a new markdown file. Use Chinese unless the user writes otherwise: **no coined names, no unexplained acronyms, no raw formulas, no file dumps**.
+
+At direction lock, milestone close, review round end, or when asked for a full alignment, report in these 5 fixed slots:
+1. **研究的问题**：原来大家以为什么（或测不了、证不了、做不到什么）？实际哪里不对或缺了什么？为什么值得关心？
+2. **我们发现/做了什么**：一句话的核心结论，配一个具体例子说明。
+3. **亮点**：最强的一两个结果，各用一个读者记得住的数字，并说明比谁好、好多少。
+4. **故事线**：三步，每步一句话（发现型：现象 → 机制 → 解法/边界；方法型：问题痛点 → 核心改动 → 实证收益）。
+5. **逻辑链薄弱处**：哪一步证据最弱，打算怎么补。
+
+**Blind-reader alignment check:** compare this plain summary with an independent/blank-context reviewer's 2–3 sentence retelling. If the reader retells a different main finding, fix the story spine first, not wording.
+
+## 2. Main Session Orchestrates; Subagents Return Short Summaries
+
+- **Verify ground truth silently first:** inspect `rds status --ai` (including `v8.7` freshness lag alerts and newer primary artifacts) before summarizing progress. Never repeat an outdated `STATUS.md`.
+- **Keep main-session context clean:** send heavy code reading, log combing, scripting, and experiments to fresh subagents that return **a short summary + paths (never raw file dumps)** so tool logs do not drag the supervisor into report-dump prose.
+- **Routine check-ins stay short:** omit low-priority details unless asked; state what changed, what background checks you handled, and the single decision requiring human input with your recommendation.
+
+## 3. Plain Words, No Coinage, Deterministic Habit Check
+
+- **Borrow first, compose second, coin last:** prefer established field terms verbatim over private labels; avoid sense-clash labels (`probe`, `base`, `seed noise`, `X-aware`, `arm`, `sweep`, `regime`) and one-off hyphenated coinages; explain any non-obvious term once in plain words at first use.
+- **Sentence shape:** short front + subject + verb early + strongest point in the main clause at sentence end; follow long sentences with a short one; never bury a key finding inside a parenthesis or `Since` clause.
+- **0-token audit:** `python skills/research-lead/scripts/plain_check.py --mode chat|prose [--json] <file>` checks chat plain-language constraints and all 27 machine-draft habits from `ml-paper-audit`.
+
+## Read on demand
+
+- [Plain-language slots, word table & 27 machine-draft habits](references/plain-language-and-habits.md)

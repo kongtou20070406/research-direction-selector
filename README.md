@@ -28,6 +28,7 @@ You talk to your Lead model in plain language; RDS acts as an **AI-first backgro
 
 | What you ask in conversation | What runs silently behind the scenes | 0-token deterministic gate |
 |---|---|---|
+| "Explain our current progress plainly across tracks" | `research-lead` runs `rds status --ai` (with `v8.7` freshness radar) silently and applies `ml-paper-audit`'s 5-slot plain-language chat protocol + main-session isolation (no coined names, acronyms, formulas, or raw log dumps) | Stale-ledger & sub-line KB radar + `plain_check.py` (chat constraints & 27 machine-draft habits) |
 | "Test this mechanism on a GPU" | `research-gate` checks dead ends; clean PyTorch in `reference/`, optional Proofline floor check, fused kernels in `engine/` | AST purity + forward/backward parity + multi-seed matched baselines |
 | "Have an independent reviewer check this proof" | Parallel read-only reviewer sessions returning raw evidence (not verbal verdicts) | Lean 4 / SymPy / Python counterexamples or CPU probes |
 | "Draft section 3 / prep for conference freeze" | `paper-write` 3 human gates: Page-1 Pitch -> `[EVIDENCE]`/`[PROSE]` triage -> pure polish (rendered PDF pages + `figures_sha256` staged for blind reviewers; ScientistTwo code-audit parity) | `paper_gate.py --milestone` (`paper_narrative_checks.py` acronym/float/TOST gates, `manuscript_formal.py` `number_provenance.json` + `ci_of`, `polish_diff.py` layout-safe fact lock, `verify_bib.py` arXiv/Crossref/OpenAlex/Semantic Scholar + `CITE-UNCHECKED`) |
@@ -113,4 +114,4 @@ Contributions, issue reports, and workflow improvements are welcome—see [CONTR
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE). Upstream attribution records under `skills/paper-write/references/ars/` remain subject to their upstream [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) non-commercial license.
+Licensed under the [Apache License 2.0](LICENSE). Upstream attribution records under `skills/paper-write/references/ars/` remain subject to their upstream [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) non-commercial license; plain-language supervision rules and 27 machine-draft habit checks under `skills/research-lead/` are adapted from [mizorewww/ml-paper-audit](https://github.com/mizorewww/ml-paper-audit) under the MIT License.
