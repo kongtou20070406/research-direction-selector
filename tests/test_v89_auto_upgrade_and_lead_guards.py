@@ -188,4 +188,37 @@ def test_research_lead_keeps_load_bearing_technical_details_and_paper_insights()
     assert len(skill_txt.splitlines()) <= 60
     assert "5 load-bearing technical details" in skill_txt
     assert "reading papers" in skill_txt and "cognitive insights" in skill_txt
+    assert "<=5`-row" in skill_txt
+
+
+def test_v891_compact_table_number_brick_and_standard_ml_terms():
+    pc = _load_plain_check()
+
+    # Positive: compact 3-row numeric table + standard ML terms (RoPE, x0, NLL, FP32, tok) -> 0 findings
+    clean_mini_table = (
+        "exp0b 跑完，暂无需拍板：4 组全卡在盲猜捷径（4 链 19.1%–27.3%，n=256，NLL 1.47–1.66，FP32，1.07B tok）。\n\n"
+        "| 结构 | σ_max ↑ | 方向 | 首步梯度 ↑ | T64 漂移 ↓ |\n"
+        "|---|---:|---:|---:|---:|\n"
+        "| 正交注入 | 1.34 | 2 | 0.1607 | 8e-6 |\n"
+        "| 纯残差（无 x0） | 0.51 | 0 | 0.0125 | — |\n"
+        "| 覆写+外跳连 | — | 0 | 0.0000 | 绕开核 |\n\n"
+        "嫌疑锁定 RoPE 干扰与缺 1 跳课程，已开 5 组拆解（约 8 分钟）。"
+    )
+    ok = pc.check_chat(clean_mini_table, max_chars=500)
+    assert ok["finding_count"] == 0, ok
+
+    # Negative 1: >5-row giant table still triggers CHAT-REPORT-WALL
+    big_table = "| A | B |\n|---|---|\n" + "".join(f"| r{i} | {i} |\n" for i in range(6))
+    bad_tbl = pc.check_chat(big_table, max_chars=500)
+    assert any(f["code"] == "CHAT-REPORT-WALL" for f in bad_tbl["findings"]), bad_tbl
+
+    # Negative 2: 200-char prose brick cramming 10+ numbers triggers CHAT-NUMBER-BRICK
+    brick = (
+        "第四版正交注入单步最大切向放大倍数升至 1.34、放大方向数从 0 涨到 2、首步梯度保留率升至 0.1607，"
+        "跑到 64 步几乎零漂移（8 步与 64 步预测分布差 0.000008），8 跳换状态打断 9/12；"
+        "纯残差最大放大倍数 0.51，方向 0，梯度保留率 0.0125，打断 0/12；覆写外跳连梯度保留率 0.0000，跨步变化 0.0 度。"
+    )
+    bad_brick = pc.check_chat(brick, max_chars=500)
+    assert any(f["code"] == "CHAT-NUMBER-BRICK" for f in bad_brick["findings"]), bad_brick
+
 
