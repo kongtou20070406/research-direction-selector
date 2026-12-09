@@ -27,7 +27,10 @@ Used by the main session in chat (never buried in a side file) at direction lock
 
 **Concise in-flight density, counter-intuitive-first delta & smart Markdown:**
 - **Counter-intuitive & delta-only (`重点讲反我们认知的 + 只讲增量`):** put findings that contradict our prior belief, hypothesis, or default intuition first (highlight with `>` blockquote or `**bold**`); mention already-built pipelines or shared protocols in at most one phrase (or omit them) instead of lecturing like a textbook.
-- **Smart Markdown for fast visual scanning (`善用 Markdown`):** actively use `>` blockquotes (for surprising findings or key warnings), `**bold**` (for the one core verdict per block), inline `` `code` `` (for metrics, parameters, file names), compact `<= 5`-row tables (for `>= 3` arms × `>= 2` metrics), and short bullets. Avoid flat 200-char number bricks and bureaucratic multi-level `### 1.` report walls.
+- **Visual card boundaries & clean Markdown (no "麻子脸" pill-spam):**
+  - When autonomous updates stack vertically in chat UIs, start each standalone update with `---` followed by **one** concise header (`### HH:MM · 事项 · 暂无需拍板/需拍板`) so consecutive updates stay visually separated.
+  - Put the counter-intuitive finding in a top `>` blockquote, use clean `<= 5`-row tables with plain human labels (never internal script variable names like `v4_ortho` or 3 slash-packed metrics in one cell), and follow with 2–3 short bullets (never two glued 5-line paragraphs).
+  - Reserve inline backticks strictly for commands/file paths—never wrap plain metrics, arrows (`↑/↓`), or variables (`k=2`, `n=256`, `x0`, `KV`) in backticks, which render as noisy gray pills across dark UIs.
 - When no human decision is needed (`暂无需拍板`), compress the update to **3–5 lines (`<= 180` chars)**: 1-line conclusion + core numbers + what is running and when it reports back.
 - Use standard ML vocabulary (`RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) directly instead of verbose 10-char Chinese translations; ban only private codenames and unexplained jargon.
 

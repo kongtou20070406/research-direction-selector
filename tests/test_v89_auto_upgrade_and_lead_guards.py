@@ -194,24 +194,28 @@ def test_research_lead_keeps_load_bearing_technical_details_and_paper_insights()
 def test_v891_compact_table_number_brick_and_standard_ml_terms():
     pc = _load_plain_check()
 
-    # Positive: compact 3-row numeric table + blockquote + bold + inline code + standard ML terms -> 0 findings
+    # Positive: visual card divider (`---` + single `### HH:MM` header) + blockquote + clean no-pill table -> 0 findings
     clean_mini_table = (
-        "> **反直觉发现**：`RoPE` 不是拦路虎，去 `RoPE` 后 4 跳仍卡在 25.8%（盲猜线 25%）。\n\n"
-        "`exp0b` 跑完，暂无需拍板（`n=256`，NLL `1.47–1.66`，FP32，1.07B tok）：\n\n"
-        "| 结构 | `σ_max` ↑ | 方向 | 首步梯度 ↑ | T64 漂移 ↓ |\n"
+        "---\n"
+        "### 20:51 · 5090 第二轮判别 · 暂无需拍板\n\n"
+        "> **反直觉发现**：RoPE 不是拦路虎，去 RoPE 后 4 跳仍卡在 25.8%（盲猜线 25%）。\n\n"
+        "5090 判别结果（n=256，NLL 1.47–1.66，FP32，1.07B tok）：\n\n"
+        "| 结构 | σ_max ↑ | 方向 | 首步梯度 ↑ | T64 漂移 ↓ |\n"
         "|---|---:|---:|---:|---:|\n"
         "| 正交注入 | 1.34 | 2 | 0.1607 | 8e-6 |\n"
-        "| 纯残差（无 `x0`） | 0.51 | 0 | 0.0125 | — |\n"
+        "| 纯残差（无 x0） | 0.51 | 0 | 0.0125 | — |\n"
         "| 覆写+外跳连 | — | 0 | 0.0000 | 绕开核 |\n\n"
-        "已开 5 组拆解（约 8 分钟），出结果再报。"
+        "- **下一步**：已开 5 组拆解（约 8 分钟），出结果再报。"
     )
     ok = pc.check_chat(clean_mini_table, max_chars=500)
     assert ok["finding_count"] == 0, ok
 
-    # Negative 1: >5-row giant table still triggers CHAT-REPORT-WALL
+    # Negative 1: >5-row giant table or >=3 headings still triggers CHAT-REPORT-WALL
     big_table = "| A | B |\n|---|---|\n" + "".join(f"| r{i} | {i} |\n" for i in range(6))
     bad_tbl = pc.check_chat(big_table, max_chars=500)
     assert any(f["code"] == "CHAT-REPORT-WALL" for f in bad_tbl["findings"]), bad_tbl
+    multi_hdr = "### A\nx\n### B\ny\n### C\nz\n"
+    assert any(f["code"] == "CHAT-REPORT-WALL" for f in pc.check_chat(multi_hdr, max_chars=500)["findings"])
 
     # Negative 2: 200-char prose brick cramming 10+ numbers triggers CHAT-NUMBER-BRICK
     brick = (
@@ -221,6 +225,11 @@ def test_v891_compact_table_number_brick_and_standard_ml_terms():
     )
     bad_brick = pc.check_chat(brick, max_chars=500)
     assert any(f["code"] == "CHAT-NUMBER-BRICK" for f in bad_brick["findings"]), bad_brick
+
+    # Negative 3: >=5 inline backtick pills on one prose line triggers CHAT-BACKTICK-SPAM
+    pill_spam = "连 4 层模型也卡在 `k1=100%`、`k2=27.0%`，`v4_ortho` 里 `σ_max` 跌到 0.48、`N+` 归零，因为直接重读 `x0`。"
+    bad_pills = pc.check_chat(pill_spam, max_chars=500)
+    assert any(f["code"] == "CHAT-BACKTICK-SPAM" for f in bad_pills["findings"]), bad_pills
 
 
 def test_v892_workflow_update_hot_reload_into_open_sessions_only(tmp_path: Path):
@@ -246,6 +255,27 @@ def test_v892_workflow_update_hot_reload_into_open_sessions_only(tmp_path: Path)
     # 3. Subsequent turn in same session does NOT repeat u2
     out3, _ = skill_router._build_hook_parts("third turn", cwd=proj, profile_path=prof_p, session_id=sid, updates_files=[upd])
     assert "[工作流热更新]" not in out3
+
+    # 4. Multi-file chronological sort: older private file appended AFTER newer repo file still surfaces newest date
+    newer = tmp_path / "repo_updates.jsonl"
+    older = tmp_path / "private_updates.jsonl"
+    newer.write_text(json.dumps({"id": "20261209-new", "date": "2026-12-09", "summary": "newest delta"}) + "\n", encoding="utf-8")
+    older.write_text(json.dumps({"id": "20261203-old", "date": "2026-12-03", "summary": "stale private note"}) + "\n", encoding="utf-8")
+    ordered = skill_router._load_workflow_updates(extra_files=[newer, older], include_repo=False)
+    assert [u["id"] for u in ordered] == ["20261203-old", "20261209-new"]
+
+
+def test_v893_minimal_triggers_do_not_steal_normal_slots_and_gate_has_1s_shortcut():
+    # Core communication rules are always-on in AGENTS.md; normal questions must NOT hijack skill slots
+    assert "### HH:MM" in (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "1-second CPU trivial-shortcut ceiling" in (REPO_ROOT / "skills" / "research-gate" / "SKILL.md").read_text(encoding="utf-8")
+    for normal in (
+        "汇报一下进展，现在什么进度？",
+        "刚跑完第一组对照结果，你想先看走势还是换个学习率？",
+    ):
+        assert "research-lead" not in [m["skill"] for m in skill_router.match_skills(normal)]
+    assert "research-lead" in [m["skill"] for m in skill_router.match_skills("用大白话全局盘点一下进度")]
+
 
 
 

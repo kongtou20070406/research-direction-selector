@@ -115,7 +115,10 @@ def build_brief(
             lines.append(f"- {src_pfx}{a['id']} [{meta}] {a['statement']}")
         sections.append(f"{kb_lbl}\n" + "\n".join(lines))
 
-    reminder = str(prof.get("brief_reminder") or "主会话汇报用大白话（禁自造名、禁未解释缩写、禁公式与日志倾倒；先核最新一手产物，只呈变化、已处理事项与单一待定选项）；内部文件藏于 .rds/。")
+    reminder = str(
+        prof.get("brief_reminder")
+        or "常驻大白话底线：多条更新顶部加 `---` 与单行 `### HH:MM · 事项 · 状态` 分界；首行 `>` 报反直觉发现、只讲增量；表格用人眼直读短名且指标/变量不套反引号；保留5项承重技术细节与完整A/B；内部文件藏于 .rds/。"
+    )
     sections.append(reminder)
 
     body = "\n\n".join(s for s in sections if s.strip())

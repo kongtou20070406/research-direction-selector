@@ -148,6 +148,7 @@ def _load_workflow_updates(
             if uid and summary and uid not in seen_ids:
                 seen_ids.add(uid)
                 entries.append({"id": uid, "date": str(obj.get("date") or "").strip(), "summary": summary})
+    entries.sort(key=lambda u: (u["date"], u["id"]))
     return entries
 
 
