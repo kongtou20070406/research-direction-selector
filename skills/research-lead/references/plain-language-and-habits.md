@@ -25,9 +25,10 @@ Used by the main session in chat (never buried in a side file) at direction lock
 - Subagents do heavy reading, coding, log inspection, and experiments, and return only **a short summary plus file paths (never raw file dumps)**.
 - Each new batch of work goes to a fresh subagent rather than bloating one long thread.
 
-**Concise in-flight density & compact numeric tables:**
+**Concise in-flight density, counter-intuitive-first delta & smart Markdown:**
+- **Counter-intuitive & delta-only (`重点讲反我们认知的 + 只讲增量`):** put findings that contradict our prior belief, hypothesis, or default intuition first (highlight with `>` blockquote or `**bold**`); mention already-built pipelines or shared protocols in at most one phrase (or omit them) instead of lecturing like a textbook.
+- **Smart Markdown for fast visual scanning (`善用 Markdown`):** actively use `>` blockquotes (for surprising findings or key warnings), `**bold**` (for the one core verdict per block), inline `` `code` `` (for metrics, parameters, file names), compact `<= 5`-row tables (for `>= 3` arms × `>= 2` metrics), and short bullets. Avoid flat 200-char number bricks and bureaucratic multi-level `### 1.` report walls.
 - When no human decision is needed (`暂无需拍板`), compress the update to **3–5 lines (`<= 180` chars)**: 1-line conclusion + core numbers + what is running and when it reports back.
-- When comparing `>= 3` arms across `>= 2` metrics, use a **compact `<= 5`-row table**—never flatten 10+ numbers into a single 200-char parenthetical prose brick.
 - Use standard ML vocabulary (`RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) directly instead of verbose 10-char Chinese translations; ban only private codenames and unexplained jargon.
 
 **Decision-option contract (no phantom "建议选 A"):**

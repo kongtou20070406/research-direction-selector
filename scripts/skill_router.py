@@ -113,6 +113,44 @@ def _save_router_cache(cfile: Path | None, state: dict) -> None:
         pass
 
 
+def _load_workflow_updates(
+    *,
+    repo_root: Path = REPO_ROOT,
+    extra_files: list[Path] | None = None,
+    include_repo: bool = True,
+) -> list[dict]:
+    """Read workflow_updates.jsonl entries (id, date, summary) in chronological order."""
+    files: list[Path] = []
+    if include_repo:
+        repo_u = repo_root / "workflow_updates.jsonl"
+        if repo_u.is_file():
+            files.append(repo_u)
+    for f in (extra_files or []):
+        if f.is_file() and f not in files:
+            files.append(f)
+    entries: list[dict] = []
+    seen_ids: set[str] = set()
+    for f in files:
+        try:
+            lines = f.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except ValueError:
+                continue
+            uid = str(obj.get("id") or "").strip() if isinstance(obj, dict) else ""
+            summary = str(obj.get("summary") or "").strip() if isinstance(obj, dict) else ""
+            if uid and summary and uid not in seen_ids:
+                seen_ids.add(uid)
+                entries.append({"id": uid, "date": str(obj.get("date") or "").strip(), "summary": summary})
+    return entries
+
+
 def _build_hook_parts(
     prompt: str,
     *,
@@ -120,6 +158,7 @@ def _build_hook_parts(
     profile_path: Path | None = None,
     session_id: str = "",
     transcript_path: Path | None = None,
+    updates_files: list[Path] | None = None,
 ) -> tuple[str, str]:
     prof = rds_profile.load_profile(profile_path) if profile_path else rds_profile.load_profile()
     parts: list[str] = []
@@ -130,7 +169,37 @@ def _build_hook_parts(
     if brief:
         parts.append(brief)
 
-    on_dev_branch = (profile_path is None) and rds_profile._is_on_dev_branch()
+    default_prof = rds_profile.resolve_profile_path()
+    using_live_profile = (profile_path is None) or (
+        default_prof is not None and profile_path.expanduser().resolve() == default_prof.resolve()
+    )
+    on_dev_branch = using_live_profile and (updates_files is None) and rds_profile._is_on_dev_branch()
+
+    # One-shot [Workflow Update] hot-reload into already-open sessions (silent on brand-new sessions)
+    if session_id and not on_dev_branch:
+        extra_u = updates_files if updates_files is not None else (rds_profile.workflow_updates_files() if using_live_profile else [])
+        all_updates = _load_workflow_updates(
+            extra_files=extra_u,
+            include_repo=(updates_files is None),
+        )
+        all_ids = [u["id"] for u in all_updates]
+        if all_ids:
+            if not prev_cache:
+                # Brand-new session: already reads fresh SKILL.md on disk; seed seen_updates silently.
+                new_cache["seen_updates"] = all_ids
+            else:
+                prev_seen = prev_cache.get("seen_updates")
+                if isinstance(prev_seen, list):
+                    unseen = [u for u in all_updates if u["id"] not in set(prev_seen)]
+                else:
+                    # Existing open session upgrading from pre-v8.9.2 cache: emit only the latest single delta once.
+                    unseen = all_updates[-1:]
+                if unseen:
+                    uhdr = str(prof.get("workflow_update_header") or "[Workflow Update]")
+                    ulines = [uhdr] + [f"- {u['id']}: {u['summary']}" for u in unseen[-2:]]
+                    parts.append("\n".join(ulines))
+                new_cache["seen_updates"] = all_ids
+
     if not on_dev_branch and any(k in prof for k in ("rds_version", "local_resource_guard", "storage_guard", "vault")):
         upg = rds_profile.check_upgrade_reinit(prof)
         if upg.get("auto_upgradeable"):
