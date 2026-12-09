@@ -194,15 +194,16 @@ def test_research_lead_keeps_load_bearing_technical_details_and_paper_insights()
 def test_v891_compact_table_number_brick_and_standard_ml_terms():
     pc = _load_plain_check()
 
-    # Positive: compact 3-row numeric table + standard ML terms (RoPE, x0, NLL, FP32, tok) -> 0 findings
+    # Positive: compact 3-row numeric table + blockquote + bold + inline code + standard ML terms -> 0 findings
     clean_mini_table = (
-        "exp0b 跑完，暂无需拍板：4 组全卡在盲猜捷径（4 链 19.1%–27.3%，n=256，NLL 1.47–1.66，FP32，1.07B tok）。\n\n"
-        "| 结构 | σ_max ↑ | 方向 | 首步梯度 ↑ | T64 漂移 ↓ |\n"
+        "> **反直觉发现**：`RoPE` 不是拦路虎，去 `RoPE` 后 4 跳仍卡在 25.8%（盲猜线 25%）。\n\n"
+        "`exp0b` 跑完，暂无需拍板（`n=256`，NLL `1.47–1.66`，FP32，1.07B tok）：\n\n"
+        "| 结构 | `σ_max` ↑ | 方向 | 首步梯度 ↑ | T64 漂移 ↓ |\n"
         "|---|---:|---:|---:|---:|\n"
         "| 正交注入 | 1.34 | 2 | 0.1607 | 8e-6 |\n"
-        "| 纯残差（无 x0） | 0.51 | 0 | 0.0125 | — |\n"
+        "| 纯残差（无 `x0`） | 0.51 | 0 | 0.0125 | — |\n"
         "| 覆写+外跳连 | — | 0 | 0.0000 | 绕开核 |\n\n"
-        "嫌疑锁定 RoPE 干扰与缺 1 跳课程，已开 5 组拆解（约 8 分钟）。"
+        "已开 5 组拆解（约 8 分钟），出结果再报。"
     )
     ok = pc.check_chat(clean_mini_table, max_chars=500)
     assert ok["finding_count"] == 0, ok
@@ -220,5 +221,31 @@ def test_v891_compact_table_number_brick_and_standard_ml_terms():
     )
     bad_brick = pc.check_chat(brick, max_chars=500)
     assert any(f["code"] == "CHAT-NUMBER-BRICK" for f in bad_brick["findings"]), bad_brick
+
+
+def test_v892_workflow_update_hot_reload_into_open_sessions_only(tmp_path: Path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "GOAL.md").write_text("# Demo\nHot reload check.\n", encoding="utf-8")
+    prof_p = tmp_path / "prof.json"
+    prof_p.write_text(json.dumps({"id": "hr", "workflow_update_header": "[工作流热更新]"}), encoding="utf-8")
+    upd = tmp_path / "workflow_updates.jsonl"
+    upd.write_text(json.dumps({"id": "u1", "date": "2026-12-08", "summary": "old update"}) + "\n", encoding="utf-8")
+
+    sid = f"hot-reload-{tmp_path.name}"
+    # 1. Brand-new session must NOT be spammed with historical workflow updates
+    out1, _ = skill_router._build_hook_parts("hello", cwd=proj, profile_path=prof_p, session_id=sid, updates_files=[upd])
+    assert "[工作流热更新]" not in out1
+
+    # 2. A new update ships while session is open -> delivered ONCE on next hook invocation
+    with upd.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"id": "u2", "date": "2026-12-09", "summary": "delta-only reporting active"}) + "\n")
+    out2, _ = skill_router._build_hook_parts("next turn", cwd=proj, profile_path=prof_p, session_id=sid, updates_files=[upd])
+    assert "[工作流热更新]" in out2 and "u2" in out2 and "u1" not in out2
+
+    # 3. Subsequent turn in same session does NOT repeat u2
+    out3, _ = skill_router._build_hook_parts("third turn", cwd=proj, profile_path=prof_p, session_id=sid, updates_files=[upd])
+    assert "[工作流热更新]" not in out3
+
 
 
