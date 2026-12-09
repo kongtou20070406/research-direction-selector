@@ -5,6 +5,8 @@ description: Direct main-session project supervision, plain-language progress ch
 
 # Research Lead: Plain-Language Supervision (`ml-paper-audit` mechanism)
 
+**First principle: serve the human researcher, never form-policing (一切为了更好地为人服务，不拘泥于形式).** Every slot, table, or length guide below exists solely to make judgment faster and keep technical auditability—never pad sections or twist clear wording just to satisfy a template.
+
 Adapted directly from `mizorewww/ml-paper-audit` (`AGENTS.md`, `prose.md`, `concepts.md`, `check_paper.py`; MIT License). Replaces subjective tone adjectives with structural plain-language slots, main-session context isolation, and deterministic machine-habit checks.
 
 ## 1. Explain It Plainly (大白话) in Chat
@@ -24,7 +26,8 @@ At direction lock, milestone close, review round end, or when asked for a full a
 
 - **Verify ground truth silently first:** inspect `rds status --ai` (including `v8.7` freshness lag alerts and newer primary artifacts) before summarizing progress. Never repeat an outdated `STATUS.md`.
 - **Keep main-session context clean:** send heavy code reading, log combing, scripting, and experiments to fresh subagents that return **a short summary + paths (never raw file dumps)** so tool logs do not drag the supervisor into report-dump prose.
-- **Routine check-ins stay short & flat:** use short plain paragraphs—never `###` report walls or stacked `- **Label**:` outlines. Hide engineering noise (command logs, retries, unchanged background polls), **never** hide load-bearing technical details.
+- **In-flight updates (`暂无需拍板`) stay ultra-short (3–5 lines, <=180 chars):** 1-line verdict + key numbers + what is running and next check time. Never dump unchanged job percentages or `###` report walls; hide engineering noise, **never** hide load-bearing technical details.
+- **Compact `<=5`-row tables & standard ML terms:** for `>=3` arms × `>=2` metrics, use a compact `<=5`-row Markdown table instead of cramming 10+ numbers into a 200-char prose brick. Use established ML terms (`RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) directly rather than awkward 10-char Chinese circumlocutions; ban private project codenames and unexplained jargon.
 - **Keep 5 load-bearing technical details (防黑箱牵着走):** (1) exact mechanism/tensor op changed (never vague "improved update"), (2) eval setup, denominator `n`, baseline & `↑/↓` direction, (3) counter-evidence, uncrossed bars & open rival hypotheses, (4) explicit `A:` / `B:` decision options (1 line each: exact technical lever + time/GPU cost + pass/falsify number; never "建议选 A" without defining both A and B), and (5) after reading papers, key cognitive insights (original assumptions/conditions, anti-default findings or failure boundaries, and falsifiable implications for our track).
 
 ## 3. Plain Words, No Coinage, Deterministic Habit Check

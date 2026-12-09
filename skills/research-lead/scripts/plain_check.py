@@ -68,9 +68,15 @@ _SENSE_CLASHES: tuple[tuple[str, str, str], ...] = (
 
 _CHAT_FORMULA_RE = re.compile(r"\$[^$\n]{2,}\$|\\(?:frac|sum|mathbb|mathcal|alpha|beta|gamma|theta|lambda)\b")
 _CHAT_ACRONYM_RE = re.compile(r"\b([A-Z]{2,5})\b")
-_CHAT_COMMON_ACRONYMS = frozenset({"AI", "ML", "GPU", "CPU", "RAM", "VRAM", "SSD", "HDD", "API", "CLI", "PR", "CI", "PDF", "CSV", "JSON", "OOM", "URL", "ETA", "OK", "P0", "P1", "P2", "L4", "A100", "H100", "RTX"})
+_CHAT_COMMON_ACRONYMS = frozenset({
+    "AI", "ML", "GPU", "CPU", "RAM", "VRAM", "SSD", "HDD", "API", "CLI", "PR", "CI", "PDF", "CSV", "JSON", "OOM",
+    "URL", "ETA", "OK", "P0", "P1", "P2", "L4", "A100", "H100", "RTX",
+    "KV", "FFN", "MLP", "NLL", "OOD", "LR", "KL", "LM", "LLM", "RMSE", "MSE", "BF16", "FP16", "FP32", "SVD", "QR",
+    "CUDA", "EMA", "RL", "QA", "MPC", "CEM", "ROPE", "TOK",
+})
 _CHAT_HEADING_RE = re.compile(r"^\s*#{1,4}\s+\S", re.M)
-_CHAT_TABLE_RE = re.compile(r"^\s*\|.+\|\s*$\n\s*\|\s*[-:]+", re.M)
+_CHAT_TABLE_SEP_RE = re.compile(r"^\s*\|[\s:|-]+\|\s*$")
+_CHAT_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?![A-Za-z0-9_])")
 _CHAT_BOLD_COLON_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+\*\*[^*\n]{2,24}\*\*\s*[:：]", re.M)
 _CHAT_HYPE_RE = re.compile(r"重大突破|彻底解决|完美闭环|遥遥领先|太棒了|绝佳|massive breakthrough|crushed the baseline|game[- ]?changer", re.I)
 _CHAT_OPTION_REF_RE = re.compile(
@@ -137,6 +143,38 @@ def check_prose(text: str) -> dict[str, Any]:
     }
 
 
+def _max_table_data_rows(text: str) -> int:
+    """Return the largest Markdown table data-row count in text (0 if no table)."""
+    lines = text.splitlines()
+    max_rows = 0
+    i = 0
+    while i < len(lines) - 1:
+        if lines[i].lstrip().startswith("|") and _CHAT_TABLE_SEP_RE.match(lines[i + 1]):
+            j = i + 2
+            rows = 0
+            while j < len(lines) and lines[j].lstrip().startswith("|"):
+                rows += 1
+                j += 1
+            max_rows = max(max_rows, rows)
+            i = j
+        else:
+            i += 1
+    return max_rows
+
+
+def _find_number_bricks(text: str) -> list[dict[str, Any]]:
+    """Flag dense non-table prose paragraphs (>=140 chars with >=8 numeric tokens) that should be a compact table."""
+    bricks: list[dict[str, Any]] = []
+    for lineno, ln in enumerate(text.splitlines(), 1):
+        s = ln.strip()
+        if not s or s.startswith("|"):
+            continue
+        nums = _CHAT_NUM_TOKEN_RE.findall(s)
+        if len(s) >= 140 and len(nums) >= 8:
+            bricks.append({"line": lineno, "chars": len(s), "numbers": len(nums)})
+    return bricks
+
+
 def check_chat(text: str, *, max_chars: int = 450) -> dict[str, Any]:
     """Check a supervisor chat summary against ml-paper-audit's plain-language (大白话) constraints."""
     findings: list[dict[str, Any]] = []
@@ -144,9 +182,13 @@ def check_chat(text: str, *, max_chars: int = 450) -> dict[str, Any]:
         findings.append({"code": "CHAT-FORMULA", "count": len(_CHAT_FORMULA_RE.findall(text)), "prefer": "explain the relation in plain words without inline LaTeX formulas"})
     acronyms = sorted({m.group(1) for m in _CHAT_ACRONYM_RE.finditer(text) if m.group(1) not in _CHAT_COMMON_ACRONYMS})
     if len(acronyms) >= 3:
-        findings.append({"code": "CHAT-ACRONYM-LOAD", "count": len(acronyms), "prefer": f"translate acronyms into plain words ({', '.join(acronyms[:6])})"})
-    if _CHAT_HEADING_RE.search(text) or _CHAT_TABLE_RE.search(text):
-        findings.append({"code": "CHAT-REPORT-WALL", "count": 1, "prefer": "use short plain paragraphs instead of Markdown headings/tables in chat check-ins"})
+        findings.append({"code": "CHAT-ACRONYM-LOAD", "count": len(acronyms), "prefer": f"translate private/niche acronyms into plain words ({', '.join(acronyms[:6])})"})
+    max_tbl_rows = _max_table_data_rows(text)
+    if _CHAT_HEADING_RE.search(text) or max_tbl_rows > 5:
+        findings.append({"code": "CHAT-REPORT-WALL", "count": 1, "prefer": "avoid Markdown headings and >5-row tables in chat; use short paragraphs plus a compact <=5-row table only for multi-arm numbers"})
+    bricks = _find_number_bricks(text)
+    if bricks:
+        findings.append({"code": "CHAT-NUMBER-BRICK", "count": len(bricks), "prefer": "do not cram >=8 numbers into a dense prose paragraph; present multi-arm metrics in a compact <=5-row table"})
     bold_colons = _CHAT_BOLD_COLON_RE.findall(text)
     if len(bold_colons) >= 3:
         findings.append({"code": "CHAT-BOLD-OUTLINE", "count": len(bold_colons), "prefer": "avoid multi-item '**Heading**:' outline lists in routine chat"})

@@ -8,7 +8,9 @@ Instead of instructing an LLM with subjective style adjectives ("be lively", "so
 
 ## 1. Plain-Language Chat Protocol (Explain It Plainly / 大白话)
 
-Used by the main session in chat (never buried in a side file) at direction lock, milestone close, review round end, or full progress alignment. **Hard rules: no coined names, no acronyms, no formulas.**
+> Guiding rule: **serve the human researcher, not the template** (一切为了更好地为人服务，不拘泥于形式). Use the 5 slots, compact tables, or 3-line check-ins whenever they speed up human judgment—never contort clear wording or pad sections just to fill a form.
+
+Used by the main session in chat (never buried in a side file) at direction lock, milestone close, review round end, or full progress alignment. **Hard rules: no coined names, no unexplained private jargon, no raw log dumps.**
 
 1. **研究的问题**：原来大家以为什么（或者原来测不了、证不了、做不到什么）？实际哪里不对或缺了什么？为什么值得关心？
 2. **我们发现/做了什么**：一句话的核心结论，再用一个具体例子说明。
@@ -22,6 +24,11 @@ Used by the main session in chat (never buried in a side file) at direction lock
 - Main session plans, briefs, decides, verifies ground truth via `rds status --ai`, and speaks to the researcher.
 - Subagents do heavy reading, coding, log inspection, and experiments, and return only **a short summary plus file paths (never raw file dumps)**.
 - Each new batch of work goes to a fresh subagent rather than bloating one long thread.
+
+**Concise in-flight density & compact numeric tables:**
+- When no human decision is needed (`暂无需拍板`), compress the update to **3–5 lines (`<= 180` chars)**: 1-line conclusion + core numbers + what is running and when it reports back.
+- When comparing `>= 3` arms across `>= 2` metrics, use a **compact `<= 5`-row table**—never flatten 10+ numbers into a single 200-char parenthetical prose brick.
+- Use standard ML vocabulary (`RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) directly instead of verbose 10-char Chinese translations; ban only private codenames and unexplained jargon.
 
 **Decision-option contract (no phantom "建议选 A"):**
 - Whenever asking the researcher to decide, list every concrete option (`A:` / `B:`, 1 line each: exact technical lever, compute/time cost, and pass/falsify number or tradeoff) and mark which one you recommend.
