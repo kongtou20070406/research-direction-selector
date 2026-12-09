@@ -188,6 +188,11 @@ TRIGGER_NON_COLLISION_FIXTURES: tuple[tuple[str, tuple[str, ...], tuple[str, ...
         ("research-gate", "paper-write", "paper-figure-craft", "latex-typeset"),
     ),
     (
+        "汇报一下进展，现在跑到哪了，下一步怎么走？",
+        ("research-lead",),
+        ("research-gate", "paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
         "刚跑完第一组对照结果，你想先看走势还是换个学习率？",
         (),
         ("research-lead", "research-gate", "paper-write", "paper-figure-craft", "latex-typeset"),

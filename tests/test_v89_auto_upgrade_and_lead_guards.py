@@ -247,5 +247,25 @@ def test_v892_workflow_update_hot_reload_into_open_sessions_only(tmp_path: Path)
     out3, _ = skill_router._build_hook_parts("third turn", cwd=proj, profile_path=prof_p, session_id=sid, updates_files=[upd])
     assert "[工作流热更新]" not in out3
 
+    # 4. Multi-file chronological sort: older private file appended AFTER newer repo file still surfaces newest date
+    newer = tmp_path / "repo_updates.jsonl"
+    older = tmp_path / "private_updates.jsonl"
+    newer.write_text(json.dumps({"id": "20261209-new", "date": "2026-12-09", "summary": "newest delta"}) + "\n", encoding="utf-8")
+    older.write_text(json.dumps({"id": "20261203-old", "date": "2026-12-03", "summary": "stale private note"}) + "\n", encoding="utf-8")
+    ordered = skill_router._load_workflow_updates(extra_files=[newer, older], include_repo=False)
+    assert [u["id"] for u in ordered] == ["20261203-old", "20261209-new"]
+
+
+def test_v893_natural_supervision_auto_triggers():
+    for prompt in (
+        "汇报一下进展，现在什么进度？",
+        "下一步怎么走，做个阶段复盘",
+        "Give me a quick status update — where do we stand?",
+    ):
+        hits = [m["skill"] for m in skill_router.match_skills(prompt)]
+        assert "research-lead" in hits, (prompt, hits)
+    assert "research-lead" not in [m["skill"] for m in skill_router.match_skills("刚跑完第一组对照结果，你想先看走势还是换个学习率？")]
+
+
 
 
