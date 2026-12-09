@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+ASSET_RE = re.compile(r"""(?:src|srcset)=["']([^"']+)["']""")
 HEADING_RE = re.compile(r"^(#{1,6})\s+", re.M)
 LOCAL_PATH_RE = re.compile(r"[A-Za-z]:[/\\](?:Users|Myfile|ALL IN AI)")
 TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
@@ -41,7 +42,7 @@ def _sha24(s: str) -> str:
 
 def _check_links(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
-    for target in LINK_RE.findall(text):
+    for target in LINK_RE.findall(text) + ASSET_RE.findall(text):
         if target.startswith(("http://", "https://", "mailto:")):
             continue
         resolved = (path.parent / target).resolve()
