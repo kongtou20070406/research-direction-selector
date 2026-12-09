@@ -69,7 +69,7 @@ def dispatch_worker(
         try:
             proc = rds_profile.run_agent_exec(
                 cmd, prompt=full_prompt, cwd=repo, model=eff_model, effort=effort, sandbox=sandbox,
-                out_file=out_file, timeout=timeout, runner=runner, backend=backend,
+                out_file=out_file, timeout=timeout, runner=(subprocess.run if runner is None else runner), backend=backend,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), **win_kw,
             )

@@ -124,7 +124,7 @@ def prepare_blank_bundle(
 ) -> dict:
     """Materialize an isolated comment-stripped manuscript bundle + .bib files + optional rendered page PNGs."""
     target = target.expanduser().resolve(strict=True)
-    bundle_dir = out_dir.expanduser().resolve() if out_dir else Path(tempfile.mkdtemp(prefix="rds_blank_review_"))
+    bundle_dir = out_dir.expanduser().resolve() if out_dir else rds_profile.make_isolated_dir("rds_blank_review_")
     bundle_dir.mkdir(parents=True, exist_ok=True)
     pages_dir = bundle_dir / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
@@ -207,7 +207,7 @@ def prepare_blank_bundle(
 
 def prepare_code_bundle(code_paths: list[Path], *, paper_target: Path | None = None, out_dir: Path | None = None) -> dict:
     """Materialize an isolated temp directory holding experiment code/results (+ optional flattened paper.tex)."""
-    bundle_dir = out_dir.expanduser().resolve() if out_dir else Path(tempfile.mkdtemp(prefix="rds_code_audit_"))
+    bundle_dir = out_dir.expanduser().resolve() if out_dir else rds_profile.make_isolated_dir("rds_code_audit_")
     code_root = bundle_dir / "code"
     code_root.mkdir(parents=True, exist_ok=True)
     hasher = hashlib.sha256()
@@ -484,14 +484,15 @@ def pairwise_verdict(votes: dict[str, int], *, first_n: int = 3, max_n: int = 5)
     return "keep_baseline", f"inconclusive after {n} judges ({tally}) without clean simplicity win ({simpler}/{n} simpler, {regress} reg)"
 
 
-def _call_reviewer(prompt: str, *, cwd: Path, model: str, effort: str, out_file: Path, timeout: int, runner) -> tuple[bool, str]:
+def _call_reviewer(prompt: str, *, cwd: Path, model: str, effort: str, out_file: Path, timeout: int, runner=None) -> tuple[bool, str]:
+    eff_runner = subprocess.run if runner is None else runner
     backend = rds_profile.detect_provider_backend()
     cmd = rds_profile.build_codex_exec_cmd(cwd=cwd, model=model, effort=effort, sandbox="read-only", out_file=out_file, ephemeral=True, backend=backend)
     win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
     try:
         proc = rds_profile.run_agent_exec(
             cmd, prompt=prompt, cwd=cwd, model=model, effort=effort, sandbox="read-only", out_file=out_file,
-            timeout=timeout, runner=runner, backend=backend, capture_output=True, text=True, encoding="utf-8",
+            timeout=timeout, runner=eff_runner, backend=backend, capture_output=True, text=True, encoding="utf-8",
             errors="replace", env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), **win_kw,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -534,8 +535,7 @@ def run_pitch(
     dry_run: bool = False,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="rds_iso_pitch_") as td:
-        iso_dir = Path(td)
+    with rds_profile.isolated_temp_dir("rds_iso_pitch_") as iso_dir:
         manifest = prepare_blank_bundle(target, out_dir=iso_dir, dpi=72)
         text = Path(manifest["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
         sha, rw_sha, srcs = str(manifest["manuscript_sha256"]), str(manifest["rw_sha256"]), list(manifest["source_files"])
@@ -617,8 +617,7 @@ def run_compare(
             "soundness_regression": reg, "simpler": simp, "reasons": _as_str_list(parsed.get("reasons")),
         })
 
-    with tempfile.TemporaryDirectory(prefix="rds_iso_cmp_") as td:
-        iso_dir = Path(td)
+    with rds_profile.isolated_temp_dir("rds_iso_cmp_") as iso_dir:
         for idx in range(1, first_n + 1):
             _run_one(idx, iso_dir)
         counts = {
@@ -662,8 +661,7 @@ def run_code_audit(
     """Isolated blind audit of experiment code + results (optionally alongside flattened paper.tex)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     primary = model or rds_profile.role_model("independent-reviewer", skill="paper-write")
-    with tempfile.TemporaryDirectory(prefix="rds_iso_code_") as td:
-        iso_dir = Path(td)
+    with rds_profile.isolated_temp_dir("rds_iso_code_") as iso_dir:
         manifest = prepare_code_bundle(code_paths, paper_target=paper_target, out_dir=iso_dir)
         prompt = build_code_audit_prompt(venue=venue, with_paper=(paper_target is not None), file_list=manifest["files"])
         if dry_run:
@@ -720,8 +718,7 @@ def run_panel(
         lineage_info = {"primary_lineage": l1, "cross_lineage": l2, "independent": indep, "warning": warn}
         personas.append(("strict", cm, "cross_family"))
 
-    with tempfile.TemporaryDirectory(prefix="rds_iso_panel_") as td:
-        iso_dir = Path(td)
+    with rds_profile.isolated_temp_dir("rds_iso_panel_") as iso_dir:
         manifest = prepare_blank_bundle(target, out_dir=iso_dir, dpi=72)
         text = Path(manifest["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
         if len(text) > 120_000:
@@ -806,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
         m = prepare_blank_bundle(args.target, out_dir=args.out_dir, pdf_path=args.pdf, dpi=args.dpi)
         print(json.dumps(m, ensure_ascii=False, indent=2))
         return 0
-    out_dir = args.out_dir or Path(tempfile.mkdtemp(prefix="rds_review_"))
+    out_dir = args.out_dir or rds_profile.make_isolated_dir("rds_review_")
     model = args.model or rds_profile.role_model("independent-reviewer", skill="paper-write")
     if args.mode == "code-audit":
         code_dirs = list(args.code)
