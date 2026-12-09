@@ -18,7 +18,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; serve the human (never form-policing): separate stacked updates with `---` + one `### HH:MM · topic · status` card header, lead with counter-intuitive findings (`>` blockquote), report delta-only, use clean <=5-row tables (plain readable labels, no script codenames or backtick pill-spam on metrics/variables) and short bullets; keep the 5 load-bearing technical details (mechanism op, eval n/baseline, counter-evidence, explicit A/B tech levers & falsification lines, paper-reading cognitive insights); keep heavy work in subagents.",
+  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; serve the human (never form-policing): separate stacked updates with `---` + one `### HH:MM · topic · status` card header, lead with counter-intuitive findings (`>` blockquote), report delta-only, use clean <=5-row tables (plain readable labels, no script codenames or backtick pill-spam on metrics/variables; sparingly highlight verdict-deciding numbers with fixed 3-color inline `<span>` `#4ade80`/`#fbbf24`/`#f87171`) and short bullets; keep the 5 load-bearing technical details (mechanism op, eval n/baseline, counter-evidence, explicit A/B tech levers & falsification lines, paper-reading cognitive insights); keep heavy work in subagents.",
   "subroutes": [
     {
       "id": "plain-habits",

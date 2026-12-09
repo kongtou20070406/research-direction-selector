@@ -31,6 +31,10 @@ Used by the main session in chat (never buried in a side file) at direction lock
   - When autonomous updates stack vertically in chat UIs, start each standalone update with `---` followed by **one** concise header (`### HH:MM · 事项 · 暂无需拍板/需拍板`) so consecutive updates stay visually separated.
   - Put the counter-intuitive finding in a top `>` blockquote, use clean `<= 5`-row tables with plain human labels (never internal script variable names like `v4_ortho` or 3 slash-packed metrics in one cell), and follow with 2–3 short bullets (never two glued 5-line paragraphs).
   - Reserve inline backticks strictly for commands/file paths—never wrap plain metrics, arrows (`↑/↓`), or variables (`k=2`, `n=256`, `x0`, `KV`) in backticks, which render as noisy gray pills across dark UIs.
+  - **Fixed 3-color semantic highlighting (in UIs supporting inline HTML `<span>`, e.g. Antigravity):** highlight only the few numbers that decide the verdict (never paint the whole table); keep neutral numbers plain:
+    - Green (`<span style="color:#4ade80;font-weight:700">`): passed bar / clear win / breakthrough
+    - Amber (`<span style="color:#fbbf24;font-weight:700">`): borderline / warning / noise / pending
+    - Red (`<span style="color:#f87171">`): failed / collapsed / falsified / shortcut caught
 - When no human decision is needed (`暂无需拍板`), compress the update to **3–5 lines (`<= 180` chars)**: 1-line conclusion + core numbers + what is running and when it reports back.
 - Use standard ML vocabulary (`RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) directly instead of verbose 10-char Chinese translations; ban only private codenames and unexplained jargon.
 

@@ -231,6 +231,18 @@ def test_v891_compact_table_number_brick_and_standard_ml_terms():
     bad_pills = pc.check_chat(pill_spam, max_chars=500)
     assert any(f["code"] == "CHAT-BACKTICK-SPAM" for f in bad_pills["findings"]), bad_pills
 
+    # Positive 2 (v8.9.4): fixed 3-color inline HTML <span> metric table passes with 0 findings
+    colored_table = (
+        "---\n"
+        "### 21:08 · 单环四路赛马 · 暂无需拍板\n\n"
+        "| 写法 | 4 跳 ↑ | 外推 8 跳 ↑ | 转角 |\n"
+        "|---|---:|---:|---:|\n"
+        '| 纯矩阵步进 | <span style="color:#4ade80;font-weight:700">100.0%</span> | <span style="color:#4ade80;font-weight:700">99.6%</span> | 93° |\n'
+        '| 无矩阵纯残差 | <span style="color:#f87171">11.3%</span> | <span style="color:#f87171">7.4%</span> | <span style="color:#fbbf24">23°→3°</span> |\n'
+    )
+    ok_color = pc.check_chat(colored_table, max_chars=600)
+    assert ok_color["finding_count"] == 0, ok_color
+
 
 def test_v892_workflow_update_hot_reload_into_open_sessions_only(tmp_path: Path):
     proj = tmp_path / "proj"
