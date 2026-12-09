@@ -150,3 +150,42 @@ def test_chat_orphan_option_gate_positive_and_negative(tmp_path: Path):
 def test_tool_repo_status_next_cmd():
     st = rds_status.collect_status(REPO_ROOT)
     assert st["next_cmd"] == "rds doctor --env --no-tasks"
+
+
+def test_sync_copies_refreshes_non_magpie_copy_and_preserves_ignored_metadata(tmp_path: Path):
+    import sync_skills  # noqa: E402
+
+    fake_repo = tmp_path / "repo"
+    src_skill = fake_repo / "skills" / "demo-skill"
+    (src_skill / "references").mkdir(parents=True)
+    (src_skill / "SKILL.md").write_text("---\nname: demo-skill\n---\nnew body\n", encoding="utf-8")
+    (src_skill / "references" / "guide.md").write_text("v2 guide\n", encoding="utf-8")
+
+    fake_copy = tmp_path / "agent_skills" / "demo-skill"
+    (fake_copy / "references").mkdir(parents=True)
+    (fake_copy / "SKILL.md").write_text("---\nname: demo-skill\n---\nold body\n", encoding="utf-8")
+    (fake_copy / "stale.md").write_text("remove me\n", encoding="utf-8")
+    (fake_copy / ".magpie-library").write_text("keep metadata\n", encoding="utf-8")
+
+    targets = tmp_path / "targets.json"
+    targets.write_text(json.dumps({"links": {}, "copies": {"demo-skill": [str(fake_copy)]}}), encoding="utf-8")
+    backup = tmp_path / "backups"
+
+    refreshed = sync_skills.sync_copies(repo=fake_repo, targets=targets, backup_root=backup)
+    assert refreshed == 1
+    assert (fake_copy / "SKILL.md").read_text(encoding="utf-8").endswith("new body\n")
+    assert (fake_copy / "references" / "guide.md").read_text(encoding="utf-8") == "v2 guide\n"
+    assert not (fake_copy / "stale.md").exists()
+    assert (fake_copy / ".magpie-library").read_text(encoding="utf-8") == "keep metadata\n"
+    assert list(backup.rglob("stale.md"))  # drifted old copy was backed up before overwrite
+
+    # Second run is a clean no-op
+    assert sync_skills.sync_copies(repo=fake_repo, targets=targets, backup_root=backup) == 0
+
+
+def test_research_lead_keeps_load_bearing_technical_details_and_paper_insights():
+    skill_txt = (REPO_ROOT / "skills" / "research-lead" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(skill_txt.splitlines()) <= 60
+    assert "5 load-bearing technical details" in skill_txt
+    assert "reading papers" in skill_txt and "cognitive insights" in skill_txt
+

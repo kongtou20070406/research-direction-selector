@@ -18,7 +18,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; explain progress in short plain paragraphs with zero coined names, acronyms, formulas, heading walls, or raw file dumps (use the 5 fixed slots for milestone syncs); whenever asking for a decision, explicitly list A/B options with cost & tradeoff before recommending one; keep heavy work in subagents.",
+  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; explain progress in short plain paragraphs with zero coined names, unexplained acronyms, heading walls, or raw log dumps (use the 5 fixed slots for milestone syncs); keep the 5 load-bearing technical details (exact mechanism op, eval n/baseline, counter-evidence, explicit A/B tech levers & falsification lines, and paper-reading cognitive insights) so the researcher can audit independently; keep heavy work in subagents.",
   "subroutes": [
     {
       "id": "plain-habits",

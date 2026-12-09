@@ -447,6 +447,8 @@ def _cmd_sync() -> int:
     sync_mod.auto_upgrade_local_profile()
     if shutil.which("magpie"):
         subprocess.run(["magpie", "library", "sync"], check=False)
+    else:
+        sync_mod.sync_copies()
     return sync_mod.main([])
 
 
