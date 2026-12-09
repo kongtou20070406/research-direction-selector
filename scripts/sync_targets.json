@@ -11,6 +11,11 @@
       "~/.claude/skills/magpie-skills/.skills/research-gate",
       "~/.codex/skills/magpie-skills/.skills/research-gate"
     ],
+    "research-lead": [
+      "~/.config/magpie/library/skills/research-lead",
+      "~/.claude/skills/magpie-skills/.skills/research-lead",
+      "~/.codex/skills/magpie-skills/.skills/research-lead"
+    ],
     "paper-figure-craft": [
       "~/.config/magpie/library/skills/paper-figure-craft",
       "~/.claude/skills/magpie-skills/.skills/paper-figure-craft",
@@ -25,6 +30,7 @@
   "copies": {
     "paper-write": ["~/.gemini/config/skills/paper-write"],
     "research-gate": ["~/.gemini/config/skills/research-gate"],
+    "research-lead": ["~/.gemini/config/skills/research-lead"],
     "paper-figure-craft": ["~/.gemini/config/skills/paper-figure-craft"],
     "latex-typeset": ["~/.gemini/config/skills/latex-typeset"]
   }

@@ -14,6 +14,7 @@ REPO_ROOT = Path(os.environ.get("RDS_ROOT") or Path(__file__).resolve().parents[
 REPO_SKILLS = (
     "paper-write",
     "research-gate",
+    "research-lead",
     "paper-figure-craft",
     "latex-typeset",
 )
@@ -21,6 +22,7 @@ REPO_SKILLS = (
 ACTIVE_L1_SKILLS = (
     "paper-write",
     "research-gate",
+    "research-lead",
     "paper-figure-craft",
     "latex-typeset",
     "paper_search",
@@ -49,6 +51,7 @@ def _line_budgets(skills_root: Path, repo_root: Path) -> list[tuple[Path, int]]:
         (repo_root / "AGENTS.md", 60),
         (skills_root / "paper-write" / "SKILL.md", 80),
         (skills_root / "research-gate" / "SKILL.md", 80),
+        (skills_root / "research-lead" / "SKILL.md", 80),
         (skills_root / "paper-figure-craft" / "SKILL.md", 80),
         (skills_root / "latex-typeset" / "SKILL.md", 80),
     ]
@@ -62,6 +65,8 @@ NEIGHBOR_CLUSTERS: tuple[tuple[str, ...], ...] = (
     ("paper-figure-craft", "nn-svg-diagram"),
     ("paper-write", "latex-typeset"),
     ("paper-figure-craft", "latex-typeset"),
+    ("research-lead", "research-gate"),
+    ("research-lead", "obelisk"),
     ("codex-autoresearch", "codexhost-delegation", "workflow-design"),
 )
 CACHE_NAMES = ("__pycache__", ".hypothesis", ".pytest_cache")
@@ -85,6 +90,8 @@ ROUTING_FIXTURES: list[tuple[str, str]] = [
     ("Draft the rebuttal replies to reviewers.", "paper-write"),
     ("Fix overfull hbox warnings, two-column equation overflow, and booktabs table layout in ICML LaTeX.", "latex-typeset"),
     ("帮我修一下论文双栏公式溢出、三线表排版和顶会压页问题。", "latex-typeset"),
+    ("Run a main-session project supervision plain-language progress check-in and cross-track prioritization.", "research-lead"),
+    ("用主会话项目主管对话机制做大白话汇报并排查机器坏习惯。", "research-lead"),
     ("刚跑完第一组对照结果，你想先看走势还是换个学习率？", "NONE"),
 ]
 
@@ -168,7 +175,22 @@ TRIGGER_NON_COLLISION_FIXTURES: tuple[tuple[str, tuple[str, ...], tuple[str, ...
     (
         "帮我用triton融合这个算子加速",
         ("research-gate",),
-        ("paper-write", "paper-figure-craft", "latex-typeset"),
+        ("paper-write", "paper-figure-craft", "latex-typeset", "research-lead"),
+    ),
+    (
+        "用主管模式用大白话全局盘点一下进度，别写报告腔，帮我排一下优先级",
+        ("research-lead",),
+        ("research-gate", "paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "Explain it plainly: give me a plain-language summary and cross-track sync.",
+        ("research-lead",),
+        ("research-gate", "paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "刚跑完第一组对照结果，你想先看走势还是换个学习率？",
+        (),
+        ("research-lead", "research-gate", "paper-write", "paper-figure-craft", "latex-typeset"),
     ),
 )
 
