@@ -1,6 +1,6 @@
 # Deployment & Setup Guide
 
-RDS v7 works standalone out of the box with zero mandatory background hooks. Use this guide when setting up a new machine, onboarding a project, or enabling optional advisory hooks.
+RDS v8 works standalone out of the box with zero mandatory background hooks. Use this guide when setting up a new machine, upgrading across RDS minor/major versions, migrating legacy projects, or enabling optional advisory hooks.
 
 ---
 
@@ -78,7 +78,36 @@ python -B -m pytest -p no:cacheprovider -q tests
 
 ---
 
-## 4. Optional Advisory Hooks
+## 4. Upgrading RDS & Migrating Legacy Projects
+
+### Upgrading an existing RDS installation (`v8.x -> v8.y`)
+
+When RDS crosses a minor or major release boundary, `rds status`, `scripts/doctor.py`, and `scripts/skill_router.py` flag `upgrade_reinit` automatically. Refresh your local profile defaults, storage-tier guardrails, and git hooks without overwriting custom settings:
+
+```bash
+git pull --ff-only
+pip install --no-deps --no-build-isolation -e .
+python scripts/bootstrap.py setup --upgrade
+python scripts/sync_skills.py
+```
+
+### Migrating an older project autonomously (paste to your Coding Agent)
+
+For legacy projects with old `proved`/`partial` statuses, workflow gates mixed into `GOAL.md`, or manual `cards/` markdown templates:
+
+```text
+Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.6) safely:
+1. Run `rds migrate <path/to/project> --report-json` (read-only) to inspect legacy `program.json` statuses, `.agents/brief.json`, legacy `cards/`, and any workflow-gate lines mixed into `GOAL.md`.
+2. Summarize the findings in 3 short bullets and ask me once to confirm:
+   - Normalize legacy `program.json` statuses into strict four-state (`confirmed / falsified / unproven / out_of_domain`, mapping `partial -> unproven`) and enable the Proofline 3x pre-run efficiency loop (`>=15 min` runs)?
+   - Retire manual markdown experiment cards for new runs in favor of automatic SHA-256 `run_spec.sealed.json` (`rds program seal-run`), keeping existing `cards/` untouched as read-only history?
+   - If `GOAL.md` mixes process gates with the scientific north star, review those specific lines with me before editing `GOAL.md` (never auto-edit `GOAL.md`).
+3. After I confirm, run `rds migrate <path/to/project> --apply` (creates timestamped backups under `.agents/migration_backup/`), then verify with `rds doctor --project <path/to/project> --retro --no-tasks` and `rds status <path/to/project> --ai`.
+```
+
+---
+
+## 5. Optional Advisory Hooks
 
 RDS never forces background hooks. If you want lightweight, advisory skill hints (`[RDS Context Hint]`) and project briefs (`[Project Context Brief]`) injected on turn start, point your agent's `UserPromptSubmit` / `PreInvocation` hook to:
 - `python <path/to/rds>/scripts/skill_router.py claude` (or `agy`)

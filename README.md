@@ -14,111 +14,98 @@ English · [简体中文](README.zh-CN.md)
 [![stars](https://img.shields.io/github/stars/kongtou20070406/research-direction-selector?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/stargazers)
 [![v6-legacy](https://img.shields.io/badge/v6%20archive-legacy%2Fv6-lightgrey.svg?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6)
 
-**A lightweight research operating system for a one-person AI research fleet.**
+**A lightweight research operating system and 0-token verification gate suite for a one-person AI research fleet.**
 
 </div>
 
-RDS pairs one human researcher and a **Lead model** (planning, mechanism design, prose, visual craft) with parallel engineering and independent-review workers (Claude Code, Codex, Antigravity, or any CLI agent) behind deterministic, 0-token verification gates.
+RDS pairs one researcher and a **Lead model** (hypothesis design, mechanism modeling, prose, figure craft) with parallel engineering and read-only review workers across Claude Code, Codex, Antigravity, Cursor, or any CLI agent—backed by deterministic Python checks that catch bugs, numeric drift, and visual defects before you spend GPU hours or submit a paper.
 
-> **Scope & early-bail caveat:** RDS v8 is built for open-ended scientific inquiry, ML architecture/theory iteration, and LaTeX + Python workflows. It is **not** a hands-off hyperparameter sweeper or leaderboard-grinding autoresearch loop—you are expected to co-design falsifiable hypotheses before running experiments.
+> **Early-bail caveat:** RDS v8 is built for open-ended scientific inquiry, ML architecture/theory iteration, and LaTeX + Python workflows. It is **not** a hands-off hyperparameter sweeper or unattended leaderboard loop—you are expected to co-design falsifiable hypotheses and matched baselines before launching runs.
 
-## Quickstart (zero background hooks required)
+## What it looks like in practice
+
+You talk to your Lead model in plain language; RDS acts as an **AI-first background tool belt** (`rds` CLI + standard agent skills, zero mandatory hooks). Your agent runs checks silently and surfaces only concise evidence and decision points:
+
+| What you ask in conversation | What runs silently behind the scenes | 0-token deterministic gate |
+|---|---|---|
+| "Test this mechanism on a GPU" | `research-gate` checks dead ends; clean PyTorch in `reference/`, optional Proofline floor check, fused kernels in `engine/` | AST purity + forward/backward parity + multi-seed matched baselines |
+| "Have an independent reviewer check this proof" | Parallel read-only reviewer sessions returning raw evidence (not verbal verdicts) | Lean 4 / SymPy / Python counterexamples or CPU probes |
+| "Draft section 3 / prep for conference freeze" | `paper-write` 3 human gates: Page-1 Pitch -> `[EVIDENCE]`/`[PROSE]` triage -> pure polish (rendered PDF pages + `figures_sha256` staged for blind reviewers; ScientistTwo code-audit parity) | `paper_gate.py --milestone` (`paper_narrative_checks.py` acronym/float/TOST gates, `manuscript_formal.py` `number_provenance.json` + `ci_of`, `polish_diff.py` layout-safe fact lock, `verify_bib.py` arXiv/Crossref/OpenAlex/Semantic Scholar + `CITE-UNCHECKED`) |
+| "Design Figure 1" | Lead authors 1:1 `pt` pure-vector HTML/SVG (`templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html`), Ti*k*Z, or Matplotlib bound to `RESULTS.json` | `render_html_svg.py` DOM/SVG probe (`getScreenCTM()` printed font floor, `text_on_mark`, `<pattern>`/`paint-order` bans) + `audit_figure_taste.py --views` (`.html` audit, `squint.png` blur, XY-cut panel crops, PDF Type-3/anonymity) |
+| "Fix two-column overflow for ICML" | Snapshots prose tokens with `layout_audit.py --snapshot-prose`, fixes overflows in one batched `.tex` pass, verifies zero wording drift | `layout_audit.py` line-map + PDF collision/orphan check + `--verify-prose` |
+| "Run parallel workers without choking my workstation" | `rds resources` enforces CPU/GPU & SSD/HDD storage-tier guardrails; `scripts/quota_router.py` tracks burn rates with automatic `429` failover; `scripts/sessions.py` tracks parallel worktrees | Disjoint scope/GPU conflict guard + OS-drive scratch cap (`<=5 GB`) + verify-and-land before cleanup |
+
+If you prefer calling the tool belt directly from a terminal (or wiring it into CI):
+
+```bash
+rds status --ai                                          # 10-second decision pulse from canonical .rds/hub_state.json
+rds verify paper/ --stage language --code src/ --with-paper  # One-shot deterministic audit (provenance, narrative, layout, code-audit)
+rds fig html fig1.html --out fig1.pdf --venue icml --span full --png
+rds fig audit fig1.png --source fig1.html --views views/ # Physical/HTML/PDF gate + 1.2mm squint blur & panel crops
+rds hub --vault ~/notes/research                         # Compile .rds/hub_state.json -> Obsidian Markdown (incl. GOAL C0-C3) + HTML cockpit
+```
+
+## Quickstart
 
 RDS works out of the box with plain CLI checks and standard agent skills—background hooks are **strictly optional and advisory**.
 
 ### Option A: Paste this prompt to your Coding Agent (recommended)
 
-Copy the block below into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI—your agent will inspect your machine first, ask which companions you want, and finish setup non-interactively:
+Paste into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. Your agent probes your hardware first (zero edits), confirms options in one message, and completes setup non-interactively:
 
 ```text
 Install and configure Research Direction Selector (https://github.com/kongtou20070406/research-direction-selector) in my local tools folder:
-1. Clone the repo (if not already cloned) and run `python scripts/bootstrap.py setup --report-json` to auto-probe my device's CPU/RAM/GPU hardware, Python environment, agent skill folders, model backend, and missing optional packages without changing any files.
-2. Summarize what is already present (including the auto-probed CPU/RAM/GPU and recommended everyday-use CPU & GPU guardrails: CPU thread cap + below-normal priority + GPU VRAM cap leaving >=4–6 GB free against Windows WDDM desktop stalls) and ask me in one short message:
-   - Confirm the auto-probed CPU & GPU everyday-use guardrails to save in my local profile (or specify custom limits)?
-   - Which optional Python extras to install: `paper` (PyMuPDF/Matplotlib/Pillow for PDF layout & figure gates), `formal` (Z3/SymPy/Hypothesis for formal & theory checks), or `all`?
-   - Which optional companion tools to install: Proofline (zero-GPU PyTorch Roofline + Z3/Lean 4 kernel bounds), Obelisk (cross-session SQLite transcript recall, requires Node >=22.13), and/or Cadence (`paper-ai-detector` / HoloCadence-1D pure-CPU lexicon-blind paragraph cadence advisory)?
-   - Whether to link an optional notes/Obsidian folder (`--vault`) and initialize my first research project (`probe`, `paper`, or `program`), and whether to keep setup hook-free (`standard`) or print optional hook snippets (`full`).
-3. After I confirm, run `python scripts/bootstrap.py setup --yes` with my chosen `--extras` / `--install-companions` / `--preset` / `--vault` flags (plus `--init-project` if requested), then verify with `python scripts/doctor.py --env --no-tasks`.
+1. Clone the repo (if not already cloned) and run `python scripts/bootstrap.py setup --report-json` to auto-probe CPU/RAM/GPU, SSD/HDD storage tiers, Python environment, agent skill folders, model backend, and missing optional packages without changing any files.
+2. Summarize what is already present (including recommended CPU/GPU everyday-use guardrails and hot-SSD / cold-HDD storage tiers keeping OS-drive scratch <= 5 GB) and ask me in one short message:
+   - Confirm the auto-probed CPU, GPU, and storage-tier guardrails to save in my local profile (or adjust limits)?
+   - Which optional Python extras to install: `paper` (PyMuPDF/Matplotlib/Pillow), `formal` (Z3/SymPy/Hypothesis), or `all`?
+   - Which optional companions to install: Proofline, Obelisk (Node >=22.13), and/or Cadence (`paper-ai-detector`)?
+   - Whether to link an Obsidian/notes folder (`--vault`), initialize my first project (`probe`, `paper`, or `program`), and keep setup hook-free (`standard`) or print optional hook snippets (`full`).
+3. After I confirm, run `python scripts/bootstrap.py setup --yes` with my chosen flags (plus `--init-project` if requested), then verify with `python scripts/doctor.py --env --no-tasks`.
 ```
 
-### Option B: Run from your terminal
+### Option B: Install from your terminal
 
 ```bash
 git clone https://github.com/kongtou20070406/research-direction-selector.git
 cd research-direction-selector
 
-# 1. Guided interactive setup (auto-detects codex/claude/OpenAI backend, prompts for extras & companions, links skills)
-python scripts/bootstrap.py setup
-
-# 2. Or non-interactive one-liner with Python extras + companion tools + zero-config `rds` cockpit CLI
-python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
-pip install -e ".[all]"   # exposes Core 5 AI verbs (`rds status`, `rds verify`, `rds review`, `rds program`, `rds ask`/`flow`) + all specialist tools
-
-# 3. Initialize a project (probe / paper / program; --vault is optional)
+python scripts/bootstrap.py setup        # Guided setup (detects codex/claude/OpenAI/magpie backend, links skills)
+pip install -e ".[all]"                  # Exposes `rds` CLI (`rds status`, `rds verify`, `rds review`, `rds fig`, `rds hub`, ...)
 python scripts/bootstrap.py --init-project path/to/your-project --mode probe
 ```
 
-### Option C: Upgrade an existing / legacy project autonomously (paste to your Agent)
-
-If you already have an older RDS project (with legacy `proved`/`partial` statuses, workflow gates inside `GOAL.md`, or manual `cards/` markdown templates), paste the prompt below—your agent will inspect it read-only first, confirm changes in one turn, and upgrade cleanly without touching `GOAL.md` or deleting historical cards:
-
-```text
-Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.3) safely:
-1. Run `rds migrate <path/to/project> --report-json` (read-only) to inspect legacy `program.json` statuses, `.agents/brief.json`, legacy `cards/`, and any workflow-gate lines mixed into `GOAL.md`.
-2. Summarize the findings in 3 short bullets and ask me once to confirm:
-   - Normalize legacy `program.json` statuses into strict four-state (`confirmed / falsified / unproven / out_of_domain`, mapping `partial -> unproven` without falsely marking anything falsified) and enable the Proofline 3x pre-run efficiency loop (`>=15 min` runs)?
-   - Retire manual markdown experiment cards for NEW runs in favor of automatic SHA-256 `run_spec.sealed.json` (`rds program seal-run`), while keeping existing `cards/` untouched as read-only history?
-   - If `GOAL.md` mixes process gates with the scientific north star, review those specific lines with me before editing `GOAL.md` (never auto-edit `GOAL.md`).
-3. After I confirm, run `rds migrate <path/to/project> --apply` (creates timestamped backups under `.agents/migration_backup/`), then verify with `rds doctor --project <path/to/project> --retro --no-tasks` and `rds status <path/to/project> --ai`.
-```
-
-In day-to-day work, you **never need to type CLI commands**—you simply talk to your Lead model in plain language. Every `rds` tool is an **AI-first tool belt** that your AI invokes silently in the background (with automatic paper-gate state injection and structured `--ai` / `--json` verdicts) and translates back into concise findings and decision points:
-
-| What you ask in conversation | What runs behind the scenes | What verifies the output |
-|---|---|---|
-| "Test this mechanism on a GPU" | `research-gate` dead-end check; clean PyTorch in `reference/`, optional Proofline floor check, fused kernels in `engine/` | AST purity + numerical parity + multi-seed matched baselines |
-| "Have an independent reviewer check this proof" | Parallel read-only reviewer sessions returning raw evidence (not verdicts) | Lean 4 / SymPy / Python counterexamples or CPU probes |
-| "Draft section X / switch to conference format" | `paper-write` 3 human gates: Pitch check -> `[EVIDENCE]`/`[PROSE]` triage -> pure polish (`% gate-sorry` / `TBD` tracked for pending numbers) | `paper_gate --polish-diff` fact lock, `review_panel --compare` A/B check, `manuscript_formal`, `--layout-check --render-pages` |
-| "Design Figure 1" | Lead designs and writes Matplotlib/TikZ/HTML+SVG figure code directly, binding numbers from `RESULTS.json` | `save_clean_pdf()` / `render_html_svg.py` DOM probe + `audit_figure_taste.py` (`PASS`, incl. PDF Type 3/anonymity) + Lead PNG sign-off |
-| "Fix two-column overflow and fit the ICML page limit" | Lead snapshots prose tokens with `layout_audit.py --snapshot-prose`, fixes all overflows in one batched `.tex` pass, and verifies zero wording drift | `layout_audit.py` line-map + PDF collision/orphan check + `--verify-prose` |
-| "Run a swarm here while a second chat drafts the paper" | `scripts/quota_router.py` observes subscription burn rates (`CONSERVE`/`SURPLUS`, advisory by default so quality-floor models stay locked) with automatic `429` failover and opt-in `auto:<tier>` overflow (native `/swarm <= 1–2` brains); `scripts/sessions.py` tracks parallel chats & worktrees | Disjoint scope/GPU conflict guard + verify-and-land before cleanup |
+Full prerequisites, multi-backend routing (`codex` / `claude` / `openai-http` / `magpie`), non-interactive flags, legacy project migration (`rds migrate`), and optional advisory hooks live in [DEPLOY.md](DEPLOY.md).
 
 ## Three exploration modes (`probe` / `paper` / `program`)
 
-- **`probe` (Idea Probe):** Zero-config, fast CPU or native-PyTorch validation of a crisp intuition before committing to a full line of work.
-- **`paper` (Focused Paper):** Zero-glue single-manuscript setup (`.agents/brief.json` + `paper_gate.json`), daily arXiv PDFs tracking pending figures with `% gate-sorry` / `TBD`, cleared cleanly at `--no-sorry` freeze.
-- **`program` (Open-Ended Scientific Exploration):** Sustained inquiry into a hard open problem via a `program.json` proposition tree, dual-lens focus switching (`mode` + `focus.note`), shared knowledge base, and nightly sync—papers emerge naturally as milestones along the quest.
+| Mode | Best for | Setup footprint |
+|---|---|---|
+| **`probe`** | Fast CPU or native-PyTorch validation of a crisp mechanism hypothesis | Zero glue; single folder |
+| **`paper`** | Single-manuscript drafting through camera-ready freeze | `.agents/brief.json` + `paper_gate.json`; `% gate-sorry` tracks pending numbers until `--no-sorry` freeze |
+| **`program`** | Open-ended multi-paper inquiry on a hard scientific problem | `program.json` 4-state proposition tree + `GOAL.md` criteria + cross-project Obsidian/HTML hub |
 
 ## Core design principles
 
-1. **Lead intellectual independence (anti-sycophancy):** The Lead model forms a mechanism-grounded prior before reading worker outputs or agreeing with leading prompts, demands raw verifiable evidence (tests, counterexamples, Z3/Lean certificates) instead of worker verdicts, and pushes back candidly when an idea conflicts with proven dead ends or simplicity.
-2. **Code purity & parity (`reference/` vs. `engine/`):** Keep core models in minimal, readable native PyTorch under `reference/` (1:1 with paper equations). Isolate hardware-specific `Triton`/`CUDA`/`torch.compile` optimizations in `engine/` behind forward+backward numerical parity gates.
-3. **Theory, prose & primary-source taste discipline:** Every main-text theorem carries plain intuition, algebraic `RESULTS.json` bindings, and `code_ref` checks via `manuscript_formal.py`; all reviewers and workers share verbatim primary-source scientific aphorisms (`rds taste`) and un-truncated empirical counter-intuition anchors.
-4. **Low cognitive load & human-AI single source of truth:** Human-facing project state stays in 3 files (`GOAL.md`, `BELIEFS.md`, `RESULTS.json`), and `rds hub` compiles one canonical `.rds/hub_state.json` projected cleanly (pure overwrite, zero stale drift) into Obsidian Markdown (`00-科研总览.md`, `00-知识与反默认索引.md`, per-project `00-总览（先看这页）.md`), the 4-tab HTML cockpit (`00-科研指挥台.html`), and AI `rds status --ai [--all]`.
+1. **Lead intellectual independence (anti-sycophancy):** The Lead model forms a mechanism-grounded prior before reading worker outputs, demands verifiable raw evidence (tests, counterexamples, Z3/Lean certificates) instead of worker verdicts, and pushes back when an idea conflicts with proven dead ends or simplicity.
+2. **Code purity & parity (`reference/` vs. `engine/`):** Keep core models in minimal native PyTorch under `reference/` (1:1 with paper equations). Isolate `Triton`/`CUDA`/`torch.compile` optimizations in `engine/` behind forward+backward numerical parity gates.
+3. **Formal provenance, figure craft & scientific taste:** Numbers bind to `RESULTS.json` / `number_provenance.json`, figures pass deterministic pure-vector & printed-size gates before visual review, and all agents share verbatim primary-source scientific aphorisms (`rds taste`).
+4. **Single source of truth for human & AI:** Human-facing state stays in 3 files (`GOAL.md`, `BELIEFS.md`, `RESULTS.json`). `rds hub` compiles one canonical `.rds/hub_state.json` projected cleanly into Obsidian Markdown (`00-科研总览.md`, per-project `00-总览（先看这页）.md`, `GOAL.md` mirrors), the 4-tab HTML cockpit (`00-科研指挥台.html` with live `C0–C3` criteria cards), and `rds status --ai`.
 
-Development Charter (layer boundaries: core `scripts/`, domain `skills/`, optional personal ops/collab in `extras/ops/` & `extras/collab/`, CI size budgets, and CLI reference) lives in [CHARTER.md](CHARTER.md).
+Layer boundaries (`scripts/` vs. `skills/` vs. `extras/`), CI size budgets, and the full CLI surface are specified in [CHARTER.md](CHARTER.md).
 
 ## Recommended companion tools
 
-RDS v8 focuses on research direction, workflows, and verification gates, and pairs naturally with two dedicated open-source companions:
+RDS v8 pairs naturally with three dedicated open-source companions (all optional):
 
-- **[Proofline](https://github.com/kongtou20070406/proofline)** — *Zero-GPU PyTorch Roofline profiler with machine-checked latency-bound certificates (Z3 + Lean 4) under an explicit idealized scheduling model.* Sits right between `reference/` and `engine/`: compute theoretical `compute`/`memory`/`serial` floors on CPU before writing a single line of Triton or CUDA, so you only optimize kernels that actually have headroom.
-- **[Obelisk](https://github.com/tommy0103/obelisk)** — *Queryable SQLite memory over your past coding-agent sessions, subagents, and workflows.* Serves as the cross-session and post-compaction evidence recall layer alongside RDS's per-turn `experience_brief` and `program.py freeze` packages.
-- **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — *Pure-CPU (~0.12 s/paper), 100% content-lexicon-blind 1D wavelet paragraph cadence & splice-boundary detector.* Mounted purely as a non-blocking `rds cadence` advisory tool behind `rds polish-check` fact locks so the Lead can tighten uniform AI phrasing locally without Goodhart distortion.
+- **[Proofline](https://github.com/kongtou20070406/proofline)** — Zero-GPU PyTorch Roofline profiler with machine-checked Z3 + Lean 4 latency-bound certificates. Sits between `reference/` and `engine/` so you only optimize kernels with real headroom.
+- **[Obelisk](https://github.com/tommy0103/obelisk)** — Queryable local SQLite memory over past coding-agent sessions and subagents for cross-session and post-compaction evidence recall.
+- **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — Pure-CPU (~0.12 s/paper), 100% content-lexicon-blind 1D wavelet paragraph cadence detector mounted strictly as a non-blocking `rds cadence` advisory behind `rds polish-check` fact locks.
 
-## Setup & deployment
+## Upgrading & v6 archive
 
-Full prerequisites, multi-backend routing (`codex` / `claude` / OpenAI-compatible HTTP / `magpie`), optional hook wiring, and collaborator onboarding live in [DEPLOY.md](DEPLOY.md):
-
-```bash
-python scripts/bootstrap.py setup --report-json   # 0-token JSON environment & companion capability snapshot
-python scripts/bootstrap.py setup --yes           # non-interactive defaults (use --preset minimal to link skills only)
-python scripts/doctor.py --env --no-tasks         # verify skills, routes, backend, and companions anytime
-```
-
-## Upgrading from v6
-
-If you are looking for the earlier RDS v6 codebase (`v6.3.0`, including `native/`, `rds_models/`, and `schemas/`), it is preserved intact on the [`legacy/v6`](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6) branch. RDS v7 replaces the heavy wrapper layers with the lean, battle-tested skill + deterministic-gate architecture documented above.
+- **Minor/major RDS upgrades (e.g. `v8.5 -> v8.6`):** `rds status` and `doctor.py` detect version drift automatically; run `python scripts/bootstrap.py setup --upgrade` to refresh profile defaults and hooks non-destructively (details and legacy `rds migrate` walkthrough in [DEPLOY.md](DEPLOY.md)).
+- **Legacy v6 archive:** The earlier `v6.3.0` codebase (`native/`, `rds_models/`, `schemas/`) is preserved intact on the [`legacy/v6`](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6) branch.
 
 ## Contributing
 
@@ -126,4 +113,4 @@ Contributions, issue reports, and workflow improvements are welcome—see [CONTR
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE). Note: upstream attribution and changelog records under `skills/paper-write/references/ars/` remain subject to their upstream [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) non-commercial license.
+Licensed under the [Apache License 2.0](LICENSE). Upstream attribution records under `skills/paper-write/references/ars/` remain subject to their upstream [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) non-commercial license.

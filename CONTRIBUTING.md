@@ -1,6 +1,6 @@
 # Contributing to Research Direction Selector
 
-Thank you for contributing to RDS v7.
+Thank you for contributing to RDS v8.
 
 ## Development setup
 
