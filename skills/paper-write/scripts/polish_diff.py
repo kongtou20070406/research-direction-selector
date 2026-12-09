@@ -32,6 +32,7 @@ sys.dont_write_bytecode = True
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
+import latex_text  # noqa: E402
 from latex_text import strip_tex_comments as _strip_comments  # noqa: E402
 
 _FILE_BOUNDARY = "\n% --- RDS_FILE_BOUNDARY ---\n"
@@ -40,10 +41,21 @@ _MATH_ENV_RE = re.compile(
     r"\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|flalign\*?|eqnarray\*?)\}(.*?)\\end\{\1\}",
     re.S,
 )
-_BRACKET_MATH_RE = re.compile(r"\\\[(.*?)\\\]", re.S)
+_BRACKET_MATH_RE = re.compile(r"(?<!\\)\\\[(.*?)(?<!\\)\\\]", re.S)
 _TABLE_ENV_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|longtable)\}(.*?)\\end\{\1\}", re.S)
 _RULE_ONLY_RE = re.compile(r"^(?:\\[a-z]*rule(?:\[[^\]]*\])?(?:\([^)]*\))?(?:\{[^}]*\})?|\\hline|\\cline\{[^}]*\}|\s)*$")
-_CITE_RE = re.compile(r"\\(?:cite[a-zA-Z]*|parencite|textcite|autocite)\*?(?:\[[^\]]*\])*\{([^}]*)\}")
+_LAYOUT_CMD_RE = re.compile(
+    r"\\(?:vspace|hspace|vskip|hskip|linespread|arraystretch|scalebox)\*?(?:\[[^\]]*\])?\{[^{}]*\}"
+    r"|\\(?:setlength|addtolength|resizebox|fontsize)\{[^{}]*\}\{[^{}]*\}"
+    r"|\\renewcommand\*?\{\\arraystretch\}\{[^{}]*\}"
+    r"|\\includegraphics(?:\[[^\]]*\])*\{[^{}]*\}"
+    r"|\\(?:tabcolsep|columnsep|textfloatsep|abovecaptionskip|belowcaptionskip)\s*=?\s*[-+]?\d*(?:\.\d+)?\s*(?:pt|em|ex|cm|mm|in)\b",
+    re.I,
+)
+_TEX_DIM_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?\s*(?:pt|bp|pc|dd|cc|sp|em|ex|cm|mm|in|\\linewidth|\\textwidth|\\columnwidth|\\baselineskip)\b",
+    re.I,
+)
 _NON_STAT_DESIGNATORS_RE = re.compile(
     r"\b(?:Top-[15]|[1234]PL|v[0-9]+(?:\.[0-9]+)?|fp(?:8|16|32|64)|bf16|int[48]|float(?:16|32|64)|"
     r"2D|3D|16-?D|GPT-?[0-9a-zA-Z.]+|Llama-?[0-9.]+|Qwen[0-9.]*|ResNet-?\d+|CIFAR-?\d+|"
@@ -195,17 +207,17 @@ def extract_facts(raw_text: str) -> dict[str, Any]:
             if nr and not _RULE_ONLY_RE.fullmatch(nr):
                 table_rows[nr] += 1
 
-    cites: set[str] = set()
-    for m in _CITE_RE.finditer(text):
-        cites.update(k.strip() for k in m.group(1).split(",") if k.strip())
+    cites: set[str] = set(latex_text.cite_keys(text))
 
-    # Prose with display math, tables, citations, refs, labels, and model designators stripped
+    # Prose with display math, tables, citations, refs, labels, layout settings, and model designators stripped
     prose = _MATH_ENV_RE.sub(" ", text)
     prose = _BRACKET_MATH_RE.sub(" ", prose)
     prose = _TABLE_ENV_RE.sub(" ", prose)
-    prose = _CITE_RE.sub(" ", prose)
-    prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|includegraphics|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", prose)
-    prose_for_nums = _NON_STAT_DESIGNATORS_RE.sub(" ", prose)
+    prose = latex_text.strip_cites(prose, " ")
+    prose = _LAYOUT_CMD_RE.sub(" ", prose)
+    prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", prose)
+    prose_for_nums = _TEX_DIM_RE.sub(" ", prose)
+    prose_for_nums = _NON_STAT_DESIGNATORS_RE.sub(" ", prose_for_nums)
     prose_for_nums = re.sub(r"[A-Za-z\\][_^]\{?[0-9]+\}?", " ", prose_for_nums)
     prose_nums = [m.group(0) for m in _STAT_NUM_RE.finditer(prose_for_nums)]
 

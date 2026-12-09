@@ -7,9 +7,14 @@ Checks PNG framing plus optional .py/.tex/.svg/.pdf sources for objective defect
 
 from __future__ import annotations
 
-import argparse, ast, json, operator, re, xml.etree.ElementTree as ET
+import argparse, ast, json, operator, re, sys, xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import figure_views  # noqa: E402
 
 # Lazy-loaded heavy image/PDF deps so `--help` and pure source audits start ~4x faster.
 np: Any = None
@@ -212,12 +217,81 @@ def _parse_svg_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     return nodes, stats
 
 
+_HTML_PAGE_W_RE = re.compile(r"(?:@page\s*\{[^}]*size\s*:|body\s*\{[^}]*width\s*:)\s*([0-9]+(?:\.[0-9]+)?)\s*(cm|mm|in|pt|px)", re.I)
+_HTML_SVG_BLOCK_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.I)
+_HTML_RASTER_CSS_RE = re.compile(r"(?:box-shadow|text-shadow|filter)\s*:\s*(?!none\b)[^;\"}]+|opacity\s*:\s*0(?:\.[0-8]\d*|\.9[0-8]\d*)?\b", re.I)
+_HTML_PAINT_ORDER_RE = re.compile(r"paint-order\s*[:=]\s*[\"']?[^;\"'>]*stroke", re.I)
+
+
+def _len_to_pt(val: float, unit: str) -> float:
+    u = unit.lower()
+    if u == "cm":
+        return val * 72.0 / 2.54
+    if u == "mm":
+        return val * 72.0 / 25.4
+    if u == "in":
+        return val * 72.0
+    if u == "px":
+        return val * 0.75
+    return val
+
+
+def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Extract inline <svg> text nodes (with viewBox-to-print-pt scaling) and visible HTML text."""
+    no_cmt = re.sub(r"<!--[\s\S]*?-->", "", text)
+    pm = _HTML_PAGE_W_RE.search(no_cmt)
+    page_w_pt = _len_to_pt(float(pm.group(1)), pm.group(2)) if pm else None
+    nodes: list[dict[str, Any]] = []
+    svg_scales: list[float] = []
+    has_pattern = False
+    has_paint_order = bool(_HTML_PAINT_ORDER_RE.search(no_cmt))
+    has_raster_css = bool(_HTML_RASTER_CSS_RE.search(no_cmt))
+    has_gray_text = False
+    first_svg_stats: dict[str, Any] = {}
+    for m in _HTML_SVG_BLOCK_RE.finditer(no_cmt):
+        block = m.group(0)
+        if re.search(r"<pattern\b", block, re.I):
+            has_pattern = True
+        snodes, sstats = _parse_svg_nodes(block)
+        if not first_svg_stats and sstats:
+            first_svg_stats = sstats
+        cw = float(sstats.get("canvas_w") or 0.0)
+        scale = (page_w_pt / cw) if (page_w_pt and cw > 0.0) else 1.0
+        svg_scales.append(scale)
+        for n in snodes:
+            if _is_num(n.get("explicit_font_size")):
+                n["printed_font_pt"] = round(float(n["explicit_font_size"]) * scale, 2)
+            nodes.append(n)
+        if re.search(r"<text\b[^>]*fill\s*=\s*[\"']#?(?:64748b|5c6573|94a3b8)[\"']", block, re.I):
+            has_gray_text = True
+    # Strip <style>, <script>, and <svg> blocks to inspect remaining visible HTML text
+    html_only = _HTML_SVG_BLOCK_RE.sub(" ", re.sub(r"<(?:style|script)\b[\s\S]*?</(?:style|script)>", " ", no_cmt, flags=re.I))
+    for chunk in re.findall(r">([^<]+)<", html_only):
+        clean = " ".join(chunk.split()).strip()
+        if len(clean) >= 2:
+            nodes.append({"text": clean, "font_size": 8.0})
+    if re.search(r"(?:^|[\s;{])color\s*:\s*#?(?:64748b|5c6573|94a3b8)\b", no_cmt, re.I):
+        has_gray_text = True
+    stats = {
+        **first_svg_stats,
+        "page_w_pt": page_w_pt,
+        "svg_scales": svg_scales,
+        "has_pattern": has_pattern,
+        "has_paint_order": has_paint_order,
+        "has_raster_css": has_raster_css,
+        "has_gray_text": has_gray_text,
+    }
+    return nodes, stats
+
+
 def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if not src_path or not src_path.is_file():
         return [], {}
     text, suffix = src_path.read_text(encoding="utf-8", errors="replace"), src_path.suffix.lower()
     if suffix == ".svg":
         return _parse_svg_nodes(text)
+    if suffix in (".html", ".htm"):
+        return _parse_html_nodes(text)
     nodes: list[dict[str, Any]] = []
     if suffix == ".tex":
         no_cmt, i = _strip_tex_comments(text), 0
@@ -350,7 +424,7 @@ def _check_rc_pair(key: Any, val: Any, issues: list[str], seen: set[str]) -> Non
         issues.append(f"low_contrast_gray_text: rcParams[{key!r}]={val!r}; use #000000 ink"); seen.add("gray")
 
 
-def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, Any]], topology_stages: list[str] | None = None) -> list[str]:
+def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, Any]], topology_stages: list[str] | None = None, src_stats: dict[str, Any] | None = None) -> list[str]:
     issues, suffix = [], (src_path.suffix.lower() if (src_path and src_path.is_file()) else "")
     if suffix == ".py" and src_path is not None:
         code = src_path.read_text(encoding="utf-8", errors="ignore")
@@ -399,6 +473,26 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
             issues.append(f"tiny_font_pt: SVG font-size={min(sizes):g} < 7pt print legibility floor")
         if any(_has_dejavu(n.get("font_family", "")) for n in nodes):
             issues.append("dejavu_font: SVG selects DejaVu Sans; use Arial/Helvetica or LaTeX fonts")
+        if src_path is not None:
+            raw_svg = src_path.read_text(encoding="utf-8", errors="ignore")
+            if re.search(r"<pattern\b", raw_svg, re.I):
+                issues.append("svg_pattern_raster: SVG uses <pattern> (rasterizes in PDF); use clipPath vector lines")
+            if _HTML_PAINT_ORDER_RE.search(raw_svg):
+                issues.append("svg_paint_order_type3: SVG text uses paint-order:stroke (Type 3 font); use vector <rect> halo")
+    elif suffix in (".html", ".htm"):
+        st = src_stats or {}
+        if (psizes := [float(n["printed_font_pt"]) for n in nodes if _is_num(n.get("printed_font_pt"))]) and min(psizes) < 5.5:
+            issues.append(f"tiny_font_pt: HTML/SVG printed font={min(psizes):.2f}pt < 5.5pt floor (check viewBox vs print width)")
+        if any(_has_dejavu(n.get("font_family", "")) for n in nodes):
+            issues.append("dejavu_font: HTML/SVG selects DejaVu Sans; use Arial/Helvetica or STIXGeneral")
+        if st.get("has_pattern"):
+            issues.append("svg_pattern_raster: HTML inline <svg> uses <pattern> (rasterizes in PDF); use clipPath vector lines")
+        if st.get("has_paint_order"):
+            issues.append("svg_paint_order_type3: HTML inline <svg> uses paint-order:stroke (Type 3 font); use vector <rect> halo")
+        if st.get("has_raster_css"):
+            issues.append("raster_css: HTML uses box-shadow/text-shadow/filter/opacity<1 (rasterizes in Chromium PDF)")
+        if st.get("has_gray_text"):
+            issues.append("low_contrast_gray_text: avoid washed-out #64748B/#5C6573 gray ink in HTML/SVG; use #000000")
     elif suffix == ".tex" and src_path is not None:
         raw_tex = _strip_tex_comments(src_path.read_text(encoding="utf-8", errors="ignore"))
         if any(n.get("tiny") for n in nodes) or re.search(r"\\tiny\b", raw_tex):
@@ -450,10 +544,10 @@ def _inspect_png_pixels(arr: Any) -> tuple[dict[str, Any], list[str], list[str]]
     return {"width": int(w), "height": int(h), "aspect": round(w / max(1, h), 3), "ink_ratio": round(float((~is_white).mean()), 4), "border_white_ratio": round(border_white, 4), "rim_ink_max": round(rim_ink, 4)}, blocking, warnings
 
 
-def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False) -> dict[str, Any]:
+def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False, views_dir: str | Path | None = None) -> dict[str, Any]:
     """Run deterministic physical & contract defect checks on a figure PNG + optional source."""
     img_p = Path(image_path)
-    src_p = Path(source_path) if source_path else next((c for ext in (".py", ".tex", ".svg") if (c := img_p.with_suffix(ext)).is_file()), None)
+    src_p = Path(source_path) if source_path else next((c for ext in (".py", ".tex", ".svg", ".html") if (c := img_p.with_suffix(ext)).is_file()), None)
     if src_p is not None and not src_p.is_file():
         raise FileNotFoundError(f"--source file not found: {src_p}")
     if topology_stages is None and src_p:
@@ -465,18 +559,27 @@ def audit_figure(image_path: str | Path, source_path: str | Path | None = None, 
     with _Image.open(img_p) as raw_im:
         arr = _np.array(_Image.alpha_composite(_Image.new("RGBA", raw_im.size, (255, 255, 255, 255)), raw_im.convert("RGBA")).convert("RGB") if (raw_im.mode in ("RGBA", "LA") or "transparency" in raw_im.info) else raw_im.convert("RGB"))
     px_metrics, px_blocking, warnings = _inspect_png_pixels(arr)
+    cstats = figure_views.colour_stats(arr)
     nodes, src_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes)
     sib_pdf = img_p.with_suffix(".pdf") if img_p.with_suffix(".pdf").is_file() else None
     pdf_byte_issues = _inspect_pdf_bytes(sib_pdf, allow_cjk=allow_cjk)
-    geom_issues = (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else []) + (_detect_pdf_geometry_issues(sib_pdf) if sib_pdf else []) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages)
+    geom_issues = (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else []) + (_detect_pdf_geometry_issues(sib_pdf) if sib_pdf else []) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages, src_stats=src_stats)
     if src_p is None:
-        warnings.append("no_source: no --source or sibling .py/.tex/.svg found; ran PNG pixel checks only")
+        warnings.append("no_source: no --source or sibling .py/.tex/.svg/.html found; ran PNG pixel checks only")
     elif src_p.suffix.lower() == ".py" and "savefig" in (py_txt := src_p.read_text(encoding="utf-8", errors="ignore")) and not re.search(r"font\.(?:sans-serif|serif|family)|apply_nature_rcparams|rcParams|style", py_txt):
         warnings.append("implicit_default_font: standalone script calls savefig without configuring font; may fall back to DejaVu Sans")
     blocking = [*px_blocking, *pdf_byte_issues, *geom_issues, *(f"ascii_math: raw {h['kind']} {h['token']!r} outside math mode in '{h['context']}'" for h in ascii_hits)]
-    resolved_kind = figure_kind if figure_kind != "auto" else ("diagram" if (src_p and src_p.suffix.lower() in (".tex", ".svg")) else ("plot" if (src_p and src_p.suffix.lower() == ".py") else "figure"))
-    return {"image": str(img_p), "source": str(src_p) if src_p else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "metrics": {**px_metrics, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8], "pdf_byte_issues": len(pdf_byte_issues)}}
+    resolved_kind = figure_kind if figure_kind != "auto" else ("diagram" if (src_p and src_p.suffix.lower() in (".tex", ".svg", ".html")) else ("plot" if (src_p and src_p.suffix.lower() == ".py") else "figure"))
+    if cstats and px_metrics.get("border_white_ratio", 0.0) >= 0.85 and resolved_kind == "diagram":
+        if cstats["white_share"] < 0.72:
+            warnings.append(f"low_whitespace: white_share={cstats['white_share']:.2f} (< 0.72 target for clean schematics)")
+        if cstats["hue_families"] > 3:
+            warnings.append(f"too_many_hue_families: {cstats['hue_families']} hue families (> 3 target; trim palette)")
+        if cstats["earthy_share"] > 0.05:
+            warnings.append(f"earthy_cast: earthy_share={cstats['earthy_share']:.2f} (> 0.05 target)")
+    views_info = figure_views.emit_diagnostic_views(img_p, views_dir) if views_dir else None
+    return {"image": str(img_p), "source": str(src_p) if src_p else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "views": views_info, "metrics": {**px_metrics, **cstats, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8], "pdf_byte_issues": len(pdf_byte_issues)}}
 
 
 def main() -> None:
@@ -486,11 +589,12 @@ def main() -> None:
     p.add_argument("--kind", choices=("auto", "diagram", "plot", "reference"), default="auto")
     p.add_argument("--topology-spec", default="")
     p.add_argument("--allow-cjk", action="store_true", help="Allow OS CJK fonts inside sibling PDF (for Chinese figures)")
+    p.add_argument("--views", default=None, help="Optional output dir for squint blur and XY-cut panel crops")
     p.add_argument("--json", action="store_true", dest="json_stdout")
     p.add_argument("--json-out", default=None)
     args = p.parse_args()
     stages = [s.strip() for s in args.topology_spec.split(",") if s.strip()] if args.topology_spec else None
-    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages, allow_cjk=args.allow_cjk) for im in args.images]
+    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages, allow_cjk=args.allow_cjk, views_dir=args.views) for im in args.images]
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if args.json_stdout:

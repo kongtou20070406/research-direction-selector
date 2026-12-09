@@ -7,19 +7,81 @@ from pathlib import Path
 
 _TOKEN = re.compile(r"\\([A-Za-z@]+\*?|[\s\S])|\$\$?|[{}&]")
 TEX_COMMENT_RE = re.compile(r"(?<!\\)(?:\\\\)*(?P<cmt>%[^\n]*)")
+_URL_CMD_RE = re.compile(r"\\(?:url|path)\{(?:[^{}]|\{[^{}]*\})*\}|\\href\{(?:[^{}]|\{[^{}]*\})*\}")
+_CITE_CMD_RE = re.compile(
+    r"\\(?:(?:[Pp]aren|[Tt]ext|[Aa]uto|[Ff]oot|[Ss]mart|[Ss]uper|[Ff]ull|[Nn]o)?[Cc]ite[a-zA-Z]*\*?)"
+    r"(?:\s*\[[^\]]*\])*\s*\{([^{}]+)\}"
+)
+_MULTICITE_CMD_RE = re.compile(
+    r"\\(?:(?:[Pp]aren|[Tt]ext|[Aa]uto|[Ff]oot|[Ss]mart|[Ss]uper|[Ff]ull)?[Cc]ites\*?)"
+    r"((?:\s*(?:\([^)]*\))?(?:\[[^\]]*\])*\s*\{[^{}]+\})+)"
+)
+_INLINE_PAREN_MATH_RE = re.compile(r"(?<!\\)\\\((?:\\.|[^\\])*?\\\)")
+
+
+def _mask_url_percents(text: str) -> tuple[str, list[tuple[int, int]]]:
+    spans = [(m.start(), m.end()) for m in _URL_CMD_RE.finditer(text)]
+    if not spans:
+        return text, spans
+    buf = list(text)
+    for a, b in spans:
+        for i in range(a, b):
+            if buf[i] == "%":
+                buf[i] = "\x00"
+    return "".join(buf), spans
 
 
 def strip_tex_comments(text: str) -> str:
-    """Strip unescaped LaTeX `%` comments while preserving `\\`, `\\%`, and line count."""
-    return TEX_COMMENT_RE.sub(lambda m: m.group(0)[: m.start("cmt") - m.start()], text)
+    """Strip unescaped LaTeX `%` comments while preserving `\\`, `\\%`, `%` inside \\url/\\href/\\path, and line count."""
+    masked, spans = _mask_url_percents(text)
+    out = TEX_COMMENT_RE.sub(lambda m: m.group(0)[: m.start("cmt") - m.start()], masked)
+    return out.replace("\x00", "%") if spans else out
 
 
 def mask_tex_comments(text: str, fill: str = " ") -> str:
-    """Replace unescaped LaTeX `%` comments with `fill` characters, preserving offsets and `\\`."""
-    return TEX_COMMENT_RE.sub(
+    """Replace unescaped LaTeX `%` comments with `fill` characters, preserving offsets, `\\`, and URL `%`."""
+    masked, spans = _mask_url_percents(text)
+    out = TEX_COMMENT_RE.sub(
         lambda m: m.group(0)[: m.start("cmt") - m.start()] + fill * len(m.group("cmt")),
-        text,
+        masked,
     )
+    return out.replace("\x00", "%") if spans else out
+
+
+def cite_keys(text: str) -> list[str]:
+    """Extract all natbib & biblatex citation keys in document order (including multiline & multicite)."""
+    clean = strip_tex_comments(text)
+    events: list[tuple[int, list[str]]] = []
+    covered: list[tuple[int, int]] = []
+    for mm in _MULTICITE_CMD_RE.finditer(clean):
+        covered.append((mm.start(), mm.end()))
+        grp_keys = [k.strip() for grp in re.findall(r"\{([^{}]+)\}", mm.group(1)) for k in grp.split(",") if k.strip()]
+        events.append((mm.start(), grp_keys))
+    for m in _CITE_CMD_RE.finditer(clean):
+        if any(a <= m.start() < b for a, b in covered):
+            continue
+        events.append((m.start(), [k.strip() for k in m.group(1).split(",") if k.strip()]))
+    events.sort(key=lambda it: it[0])
+    return [k for _, ks in events for k in ks]
+
+
+def strip_cites(text: str, repl: str = "") -> str:
+    """Remove natbib & biblatex citation commands (including optional pre/post notes and multiline keys)."""
+    out = _MULTICITE_CMD_RE.sub(repl, text)
+    return _CITE_CMD_RE.sub(repl, out)
+
+
+def has_cite(text: str) -> bool:
+    """Return True iff `text` contains at least one natbib/biblatex citation key."""
+    return bool(cite_keys(text))
+
+
+def mask_inline_math(text: str, repl: str = " MATH ") -> str:
+    """Mask `$...$` and `\\(...\\)` inline math spans without mistaking `\\\\[2pt]` for display math."""
+    out = _INLINE_PAREN_MATH_RE.sub(repl, text)
+    out = re.sub(r"(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$", repl, out)
+    out = re.sub(r"(?<!\\)\$[^$\n]+?(?<!\\)\$", repl, out)
+    return out
 _SOURCE_TOKEN = re.compile(
     r"\\begin\{(?P<literal>verbatim\*?|Verbatim|lstlisting|minted)\}.*?\\end\{(?P=literal)\}"
     r"|(?P<comment>%[^\r\n]*)|\\(?P<command>[A-Za-z@]+\*?|[\s\S])",
