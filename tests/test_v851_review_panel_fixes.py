@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -127,18 +128,42 @@ def test_review_panel_and_dispatch_gpt_cli_work_with_default_none_runner(tmp_pat
     assert res["ok"] is True and res["returncode"] == 0
 
 
+def _win_acl_principals(path: Path) -> set[str]:
+    out = subprocess.run(["icacls", str(path)], capture_output=True, text=True, errors="replace").stdout
+    principals: set[str] = set()
+    prefix = str(path).lower()
+    for line in out.splitlines():
+        s = line.strip()
+        if not s or s.lower().startswith("successfully processed"):
+            continue
+        if s.lower().startswith(prefix):
+            s = s[len(prefix) :].strip()
+        if ":" in s:
+            principals.add(s.split(":", 1)[0].strip().lower())
+    return principals
+
+
 def test_isolated_temp_dir_cleanup_and_windows_inherited_acl(tmp_path):
     with rds_profile.isolated_temp_dir("rds_test_iso_", base_dir=tmp_path) as d:
         assert d.is_dir() and d.parent == tmp_path.resolve()
         ro_file = d / "readonly.txt"
         ro_file.write_text("locked\n", encoding="utf-8")
         os.chmod(ro_file, stat.S_IREAD)
-        if os.name == "nt":
-            parent_acl = subprocess.run(["icacls", str(tmp_path)], capture_output=True, text=True, errors="replace").stdout
-            child_acl = subprocess.run(["icacls", str(d)], capture_output=True, text=True, errors="replace").stdout
-            if "(OI)" in parent_acl or "(CI)" in parent_acl:
-                # Must inherit parent ACEs rather than stripping them with a 0o700 protected DACL
-                assert "(I)" in child_acl, f"Expected inherited ACEs on Windows isolated dir, got:\n{child_acl}"
         saved_path = d
 
     assert not saved_path.exists()
+
+    if os.name == "nt":
+        # Test under real %TEMP% (not pytest's 0o700 tmp_path) so ACL comparison reflects production behavior
+        with rds_profile.isolated_temp_dir("rds_test_acl_") as d_iso:
+            d_plain = d_iso.parent / f"rds_test_plain_{d_iso.name[-6:]}"
+            os.mkdir(d_plain)
+            try:
+                iso_p = _win_acl_principals(d_iso)
+                plain_p = _win_acl_principals(d_plain)
+                assert iso_p == plain_p, f"Expected native mkdir ACL inheritance; iso={iso_p} plain={plain_p}"
+                if "owner rights" not in plain_p:
+                    assert "owner rights" not in iso_p
+            finally:
+                shutil.rmtree(d_plain, ignore_errors=True)
+        assert not d_iso.exists()
