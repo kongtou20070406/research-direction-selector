@@ -100,17 +100,47 @@ def current_rds_version(repo_root: str = "") -> str:
     return "0.0.0"
 
 
+def _is_on_dev_branch(repo_root: str | Path | None = None) -> bool:
+    """Return True when the RDS git repo is checked out on a non-main/master feature branch (0 subprocesses)."""
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[1]
+    dot_git = root / ".git"
+    head_file = dot_git / "HEAD" if dot_git.is_dir() else None
+    if head_file is None and dot_git.is_file():
+        try:
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.lower().startswith("gitdir:"):
+                gdir = Path(raw.split(":", 1)[1].strip())
+                if not gdir.is_absolute():
+                    gdir = (root / gdir).resolve()
+                head_file = gdir / "HEAD"
+        except OSError:
+            return False
+    if head_file is None or not head_file.is_file():
+        return False
+    try:
+        head = head_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if head.startswith("ref: refs/heads/"):
+        branch = head[len("ref: refs/heads/") :].strip()
+        return bool(branch) and branch not in ("main", "master")
+    return False
+
+
 def check_upgrade_reinit(
     profile: dict[str, Any] | None = None,
     *,
     current_version: str | None = None,
 ) -> dict[str, Any]:
-    """Detect RDS major/minor upgrades so agents proactively guide the researcher through delta re-init."""
+    """Detect RDS major/minor upgrades and classify safe silent auto-upgrades vs human-confirmed changes."""
     prof = load_profile() if profile is None else (profile if isinstance(profile, dict) else {})
     installed = str(current_version or current_rds_version()).strip()
     if not prof:
         return {
             "needed": False,
+            "severity": "none",
+            "auto_upgradeable": False,
+            "requires_human": False,
             "installed_version": installed,
             "profile_version": "",
             "reason": "no_profile",
@@ -124,21 +154,71 @@ def check_upgrade_reinit(
     prev_t = _parse_semver(prev) if prev else (0, 0, 0)
     needed = (not prev) or (cur_t[:2] > prev_t[:2])
     if not prev:
+        severity = "legacy"
         reason = f"profile has no rds_version stamp (installed {installed})"
     elif cur_t[0] > prev_t[0]:
+        severity = "major"
         reason = f"major upgrade {prev} -> {installed}"
     elif cur_t[1] > prev_t[1]:
+        severity = "minor"
         reason = f"minor upgrade {prev} -> {installed}"
     else:
+        severity = "none"
         reason = "up_to_date"
+    auto_upgradeable = bool(needed and severity == "minor" and not missing)
+    requires_human = bool(needed and not auto_upgradeable)
     return {
         "needed": needed,
+        "severity": severity,
+        "auto_upgradeable": auto_upgradeable,
+        "requires_human": requires_human,
         "installed_version": installed,
         "profile_version": prev,
         "reason": reason,
         "missing_keys": missing,
         "guide_cmd": "python scripts/bootstrap.py setup --report-json",
         "apply_cmd": "python scripts/bootstrap.py setup --upgrade --yes",
+    }
+
+
+def auto_upgrade_profile_if_safe(
+    profile_path: str | Path | None = None,
+    *,
+    current_version: str | None = None,
+    allow_dev_branch: bool = False,
+) -> dict[str, Any] | None:
+    """Silently bump rds_version on minor updates when all guardrails are already present (zero human nagging)."""
+    if not allow_dev_branch and profile_path is None and _is_on_dev_branch():
+        return None
+    target = Path(profile_path).expanduser() if profile_path is not None else resolve_profile_path()
+    if target is None or not target.is_file():
+        return None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    upg = check_upgrade_reinit(raw, current_version=current_version)
+    if not upg.get("auto_upgradeable"):
+        return None
+    raw["rds_version"] = upg["installed_version"]
+    payload = json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
+    try:
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(payload, encoding="utf-8", newline="\n")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            target.write_text(payload, encoding="utf-8", newline="\n")
+        except OSError:
+            return None
+    _load_cached.cache_clear()
+    return {
+        "upgraded": True,
+        "from": upg["profile_version"],
+        "to": upg["installed_version"],
+        "path": str(target),
     }
 
 

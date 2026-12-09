@@ -82,13 +82,12 @@ python -B -m pytest -p no:cacheprovider -q tests
 
 ### Upgrading an existing RDS installation (`v8.x -> v8.y`)
 
-When RDS crosses a minor or major release boundary, `rds status`, `scripts/doctor.py`, and `scripts/skill_router.py` flag `upgrade_reinit` automatically. Refresh your local profile defaults, storage-tier guardrails, and git hooks without overwriting custom settings:
+Safe same-major minor updates auto-apply silently via `post-merge` hooks, `rds sync`, and `rds status` (preserving all custom profile settings with zero human nagging). Only major version jumps (`8.x -> 9.0`) or legacy profiles missing hardware/storage guardrails prompt once via `upgrade_reinit.requires_human`. To refresh manually:
 
 ```bash
 git pull --ff-only
 pip install --no-deps --no-build-isolation -e .
-python scripts/bootstrap.py setup --upgrade
-python scripts/sync_skills.py
+rds sync
 ```
 
 ### Migrating an older project autonomously (paste to your Coding Agent)
@@ -96,7 +95,7 @@ python scripts/sync_skills.py
 For legacy projects with old `proved`/`partial` statuses, workflow gates mixed into `GOAL.md`, or manual `cards/` markdown templates:
 
 ```text
-Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.6) safely:
+Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.9) safely:
 1. Run `rds migrate <path/to/project> --report-json` (read-only) to inspect legacy `program.json` statuses, `.agents/brief.json`, legacy `cards/`, and any workflow-gate lines mixed into `GOAL.md`.
 2. Summarize the findings in 3 short bullets and ask me once to confirm:
    - Normalize legacy `program.json` statuses into strict four-state (`confirmed / falsified / unproven / out_of_domain`, mapping `partial -> unproven`) and enable the Proofline 3x pre-run efficiency loop (`>=15 min` runs)?

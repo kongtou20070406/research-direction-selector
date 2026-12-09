@@ -24,13 +24,14 @@ At direction lock, milestone close, review round end, or when asked for a full a
 
 - **Verify ground truth silently first:** inspect `rds status --ai` (including `v8.7` freshness lag alerts and newer primary artifacts) before summarizing progress. Never repeat an outdated `STATUS.md`.
 - **Keep main-session context clean:** send heavy code reading, log combing, scripting, and experiments to fresh subagents that return **a short summary + paths (never raw file dumps)** so tool logs do not drag the supervisor into report-dump prose.
-- **Routine check-ins stay short:** omit low-priority details unless asked; state what changed, what background checks you handled, and the single decision requiring human input with your recommendation.
+- **Routine check-ins stay short & flat:** use short plain paragraphs—never `###` report walls or stacked `- **Label**:` outlines. Hide engineering noise (command logs, retries, unchanged background polls), **never** hide load-bearing technical details.
+- **Keep 5 load-bearing technical details (防黑箱牵着走):** (1) exact mechanism/tensor op changed (never vague "improved update"), (2) eval setup, denominator `n`, baseline & `↑/↓` direction, (3) counter-evidence, uncrossed bars & open rival hypotheses, (4) explicit `A:` / `B:` decision options (1 line each: exact technical lever + time/GPU cost + pass/falsify number; never "建议选 A" without defining both A and B), and (5) after reading papers, key cognitive insights (original assumptions/conditions, anti-default findings or failure boundaries, and falsifiable implications for our track).
 
 ## 3. Plain Words, No Coinage, Deterministic Habit Check
 
 - **Borrow first, compose second, coin last:** prefer established field terms verbatim over private labels; avoid sense-clash labels (`probe`, `base`, `seed noise`, `X-aware`, `arm`, `sweep`, `regime`) and one-off hyphenated coinages; explain any non-obvious term once in plain words at first use.
 - **Sentence shape:** short front + subject + verb early + strongest point in the main clause at sentence end; follow long sentences with a short one; never bury a key finding inside a parenthesis or `Since` clause.
-- **0-token audit:** `python skills/research-lead/scripts/plain_check.py --mode chat|prose [--json] <file>` checks chat plain-language constraints and all 27 machine-draft habits from `ml-paper-audit`.
+- **0-token audit:** `rds plain --mode chat|prose [--json] [file]` (wraps `skills/research-lead/scripts/plain_check.py`) checks chat plain-language constraints (including orphan A/B references) and all 27 machine-draft habits from `ml-paper-audit`.
 
 ## Read on demand
 

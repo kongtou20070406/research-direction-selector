@@ -97,9 +97,12 @@ def _check_storage() -> tuple[str, str]:
 
 
 def _check_upgrade() -> tuple[str, str]:
+    rds_profile.auto_upgrade_profile_if_safe()
     upg = rds_profile.check_upgrade_reinit()
-    if upg.get("needed"):
+    if upg.get("requires_human"):
         return ("WARN", f"{upg['reason']} — guide user through delta re-init (`{upg['apply_cmd']}`)")
+    if upg.get("auto_upgradeable"):
+        return ("OK", f"v{upg['installed_version']} (minor auto-upgrade ready on main/rds sync; profile={upg['profile_version']})")
     return ("OK", f"v{upg['installed_version']} (profile={upg['profile_version'] or 'none'})")
 
 

@@ -219,6 +219,72 @@ def backup_drifted_copies(repo: Path = REPO, targets: Path = TARGETS, backup_roo
     return backed
 
 
+def _refresh_copy_dir(src: Path, dest: Path) -> None:
+    """Mirror src into dest preserving IGNORED_NAMES (e.g. .magpie-library) and removing stale files."""
+    dest.mkdir(parents=True, exist_ok=True)
+    src_files = _files(src)
+    dest_files = _files(dest)
+    for rel in sorted(set(dest_files) - set(src_files)):
+        try:
+            dest_files[rel].unlink()
+        except OSError:
+            pass
+    for rel, sp in sorted(src_files.items()):
+        dp = dest / rel
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sp, dp)
+    for d in sorted((p for p in dest.rglob("*") if p.is_dir()), reverse=True):
+        if any(part in IGNORED_NAMES for part in d.relative_to(dest).parts):
+            continue
+        try:
+            if not any(d.iterdir()):
+                d.rmdir()
+        except OSError:
+            pass
+
+
+def sync_copies(
+    repo: Path = REPO,
+    targets: Path = TARGETS,
+    backup_root: Path | None = None,
+    *,
+    home: Path | None = None,
+) -> int:
+    """Back up drifted copy-installed skill dirs and refresh them from repo (fallback when Magpie is absent)."""
+    links, copies = load_targets(targets, repo=repo, home=home)
+    backup_root = backup_root or Path.home() / ".skill-link-backups" / _dt.date.today().isoformat()
+    candidates: list[tuple[str, Path]] = []
+    for skill, places in copies.items():
+        for place in places:
+            if place.is_dir() and not is_link(place):
+                candidates.append((skill, place))
+    for skill, places in links.items():
+        for place in places:
+            if place.is_dir() and not is_link(place):
+                candidates.append((skill, place))
+    refreshed = 0
+    seen: set[Path] = set()
+    for skill, place in candidates:
+        res_p = place.resolve()
+        if res_p in seen:
+            continue
+        seen.add(res_p)
+        target = repo / "skills" / skill
+        if not target.is_dir():
+            continue
+        diffs = tree_diff(place, target)
+        if not diffs:
+            continue
+        slug = "__".join(p.strip(":\\/") for p in place.parts[-4:])
+        dest = backup_root / f"copy__{slug}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(place, dest, dirs_exist_ok=True)
+        _refresh_copy_dir(target, place)
+        print(f"SYNCED copy {place} <- {target} (backed up {len(diffs)} diff(s) -> {dest})")
+        refreshed += 1
+    return refreshed
+
+
 HOOK = """#!/bin/sh
 # Installed by scripts/sync_skills.py hook. Blocks a push when the repo checks fail.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -229,13 +295,16 @@ export PYTHONDONTWRITEBYTECODE=1
 
 # Links already point at this clone; only the copies (Gemini) go stale after a commit or pull.
 SYNC_HOOK = """#!/bin/sh
-# Installed by scripts/sync_skills.py hook. Refreshes agent skill copies in background; never blocks git.
+# Installed by scripts/sync_skills.py hook. Refreshes agent skill copies & safe minor profile upgrades in background; never blocks git.
 PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
 (
   "$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
+  "$PY" -B scripts/sync_skills.py auto-upgrade >/dev/null 2>&1 || true
   if command -v magpie >/dev/null 2>&1; then
     magpie library sync >/dev/null 2>&1 || true
+  else
+    "$PY" -B scripts/sync_skills.py sync-copies >/dev/null 2>&1 || true
   fi
 ) >/dev/null 2>&1 &
 exit 0
@@ -249,12 +318,39 @@ PY="${{RDS_PYTHON:-{python}}}"
 export PYTHONDONTWRITEBYTECODE=1
 (
   "$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
+  "$PY" -B scripts/sync_skills.py auto-upgrade >/dev/null 2>&1 || true
   if command -v magpie >/dev/null 2>&1; then
     magpie library sync >/dev/null 2>&1 || true
+  else
+    "$PY" -B scripts/sync_skills.py sync-copies >/dev/null 2>&1 || true
   fi
 ) >/dev/null 2>&1 &
 exit 0
 """
+
+
+def auto_upgrade_local_profile(repo: Path = REPO) -> int:
+    """Silently apply safe non-destructive minor profile upgrades on main/master without bothering the researcher."""
+    scripts_dir = str(repo / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import rds_profile  # noqa: E402
+
+    if rds_profile._is_on_dev_branch(repo):
+        return 0
+    res = rds_profile.auto_upgrade_profile_if_safe()
+    if res:
+        print(f"AUTO-UPGRADED profile {res['from']} -> {res['to']} ({res['path']})")
+        return 0
+    upg = rds_profile.check_upgrade_reinit()
+    if upg.get("needed") and upg.get("severity") == "minor":
+        import bootstrap  # noqa: E402
+
+        prof_p = rds_profile.resolve_profile_path()
+        if prof_p is not None and prof_p.is_file():
+            _, out_p, added = bootstrap.upgrade_local_profile(prof_p, pointer_path=rds_profile.PROFILE_PTR_FILE)
+            print(f"AUTO-UPGRADED profile {out_p} ({', '.join(added)})")
+    return 0
 
 
 def install_hook(repo: Path = REPO) -> int:
@@ -283,7 +379,7 @@ def install_hook(repo: Path = REPO) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="status", choices=["status", "link", "hook", "pre-sync"])
+    ap.add_argument("command", nargs="?", default="status", choices=["status", "link", "hook", "pre-sync", "auto-upgrade", "sync-copies"])
     ap.add_argument("--fetch", action="store_true", help="git fetch before reporting ahead/behind")
     args = ap.parse_args(argv)
     if args.command == "link":
@@ -292,6 +388,11 @@ def main(argv: list[str] | None = None) -> int:
         return install_hook()
     if args.command == "pre-sync":
         backup_drifted_copies()
+        return 0
+    if args.command == "auto-upgrade":
+        return auto_upgrade_local_profile()
+    if args.command == "sync-copies":
+        sync_copies()
         return 0
     return status(fetch=args.fetch)
 

@@ -83,6 +83,7 @@ rds probe [--train/--eval|--check-stall-history] # Data shortcut, tuning-stall, 
 rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN # Proofline 3x pre-run efficiency loop
 rds resources [--bench] [--json]    # Auto-probe device CPU/RAM/GPU, optional measured TFLOP/s & stage_timer summary
 rds cadence [target] [--json]       # Optional HoloCadence-1D non-blocking paragraph cadence advisory
+rds plain [file] [--mode chat|prose] [--json] # 0-token plain-language chat (A/B options) & 27 machine-draft habits checker
 rds migrate [dir] [--report-json|--apply] # Inspect or safely migrate a legacy project to RDS v8.2
 rds share [args...]                 # Export/verify lightweight collaborator share repo
 rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)

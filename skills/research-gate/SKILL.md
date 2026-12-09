@@ -5,7 +5,7 @@ description: Vet ML/AI research proposals, model architectures, loss functions, 
 
 # Pre-code research gate
 
-Clarify the hypothesis, error regime, and falsification threshold before spending GPU hours. Keep `GOAL.md` pure (scientific north star + ultimate falsification, **no workflow gates**). **AI-first tool belt (Core 5 verbs):** invoke `rds status --ai`, `rds verify --json`, `rds review --mode code-audit`, `rds program`, and `rds ask`/`flow` silently; surface only plain-language findings and choices—never ask the researcher to type commands. Whenever RDS crosses a major/minor version (`upgrade_reinit.needed` in `rds status --ai` or hook), proactively guide the researcher through confirming new guardrails and apply `bootstrap.py setup --upgrade --yes`.
+Clarify the hypothesis, error regime, and falsification threshold before spending GPU hours. Keep `GOAL.md` pure (scientific north star + ultimate falsification, **no workflow gates**). **AI-first tool belt (Core 5 verbs):** invoke `rds status --ai`, `rds verify --json`, `rds review --mode code-audit`, `rds program`, and `rds ask`/`flow` silently; surface only plain-language findings and choices—never ask the researcher to type commands. Safe minor RDS updates auto-apply silently on `rds sync` / hooks; only prompt the researcher once when `upgrade_reinit.requires_human` is true (major upgrade or missing guardrails).
 
 ## Epistemological Split (`solve` vs. `paper`) & Four-State Calibration
 

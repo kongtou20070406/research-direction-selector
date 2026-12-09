@@ -177,6 +177,14 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         next_cmd = "rds formal --mode solve"
 
     hub_proj = _load_hub_projection(root, vault=vault, include_all=include_all)
+    cur_proj = (hub_proj or {}).get("current_project") if isinstance(hub_proj, dict) else None
+    is_tool_repo = (
+        isinstance(cur_proj, dict)
+        and (cur_proj.get("role") == "tool" or cur_proj.get("mode") == "tool")
+    ) or ((root / "CHARTER.md").is_file() and (root / "scripts" / "check_routes.py").is_file())
+    if is_tool_repo and next_cmd == "rds formal --mode solve":
+        next_cmd = "rds doctor --env --no-tasks"
+
     fresh_prof = {**(rds_profile.load_profile() or {}), "vault": str(vault)} if vault is not None else None
     fresh = rds_freshness.scan_freshness(root, profile=fresh_prof)
     if fresh.get("stale"):
@@ -185,11 +193,12 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             defects.append(f"Stale top-level ledger: {fresh['summary_line']}")
     if fresh.get("hub_stale"):
         advisories.append("STALE_HUB: Vault hub_state.json lags newest project evidence; refresh via `rds hub`")
+    rds_profile.auto_upgrade_profile_if_safe()
     upg = rds_profile.check_upgrade_reinit()
-    if upg.get("needed"):
+    if upg.get("requires_human") and not rds_profile._is_on_dev_branch():
         advisories.insert(
             0,
-            f"RDS major/minor upgrade ({upg['reason']}): guide researcher through delta re-init (`{upg['apply_cmd']}`)",
+            f"RDS upgrade ({upg['reason']}): guide researcher through delta re-init (`{upg['apply_cmd']}`)",
         )
 
     return {
@@ -210,7 +219,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         },
         "freshness": fresh,
         "hub": hub_proj,
-        "upgrade_reinit": upg if upg.get("needed") else None,
+        "upgrade_reinit": upg if (upg.get("requires_human") and not rds_profile._is_on_dev_branch()) else None,
         "top_defects": defects[:5],
         "advisories": advisories[:4],
         "requires_human": requires_human,

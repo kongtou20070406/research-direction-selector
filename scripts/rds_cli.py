@@ -32,7 +32,7 @@ Core 5 AI Verbs (Obelisk-style low-friction entry; remember these 5 first):
   ask / flow                          Single worker dispatch (`rds ask "..."`) or bounded multi-agent workflow (`rds flow <falsify|split|verify|panel|map>`)
 
 Specialist & Ops Commands (all directly callable, 100% backward compatible):
-  Paper     : pitch | polish-start | polish-check | polish-done | gate | typeset | fig <audit|html|tikz> | bib | cadence
+  Paper     : pitch | polish-start | polish-check | polish-done | gate | typeset | fig <audit|html|tikz> | bib | cadence | plain
   Research  : formal | efficiency | probe | resources [--bench] | taste | kb | recall | session | handoff
   Infra/Ops : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | sync
 """
@@ -443,9 +443,13 @@ def _cmd_kb(rest: list[str]) -> int:
 
 
 def _cmd_sync() -> int:
+    sync_mod = _load_script("sync_skills")
+    sync_mod.auto_upgrade_local_profile()
     if shutil.which("magpie"):
         subprocess.run(["magpie", "library", "sync"], check=False)
-    return _load_script("sync_skills").main([])
+    else:
+        sync_mod.sync_copies()
+    return sync_mod.main([])
 
 
 def _cmd_ask(rest: list[str]) -> int:
@@ -658,6 +662,8 @@ def main(argv: list[str] | None = None) -> int:
         return _load_script("rds_resources").main(rest)
     if cmd == "cadence":
         return _cmd_cadence(rest)
+    if cmd == "plain":
+        return _load_skill("research-lead", "plain_check").main(rest)
     if cmd == "program":
         return _load_skill("research-gate", "program").main(rest)
     if cmd == "probe":

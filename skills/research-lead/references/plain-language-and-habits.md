@@ -23,6 +23,19 @@ Used by the main session in chat (never buried in a side file) at direction lock
 - Subagents do heavy reading, coding, log inspection, and experiments, and return only **a short summary plus file paths (never raw file dumps)**.
 - Each new batch of work goes to a fresh subagent rather than bloating one long thread.
 
+**Decision-option contract (no phantom "建议选 A"):**
+- Whenever asking the researcher to decide, list every concrete option (`A:` / `B:`, 1 line each: exact technical lever, compute/time cost, and pass/falsify number or tradeoff) and mark which one you recommend.
+- Bad: `下一步（建议选 A，先加训小模型）` with no `A:` or `B:` listed.
+- Good: `下一步二选一（建议选 A）：A：本地 5090 补局部短卷积并把小模型加训到 6000 步（约 6 分钟），看 8/12 跳能否过 85% 且 σ_max > 1.0；B：直接上 50M 跑 L4 对照（约 2 小时），承担底层瓶颈未清的风险。`
+
+**Keep 5 load-bearing technical details (hide noise, never hide auditability):**
+Plain language cuts **engineering noise** (terminal logs, retries, path hunting, unchanged job polls), never the concrete facts the researcher needs to audit the AI independently:
+1. **Exact mechanism / tensor op changed**: name the actual operation or algorithm in 1 line (e.g. spherical norm + remove parallel input component + Muon on entry matrix), not vague paraphrases ("optimized the update") and not a 10-line derivation wall.
+2. **Eval scale, denominator & baseline**: task split, sample count `n`, baseline number, and `↑/↓` direction so noise vs. real signal is immediately visible.
+3. **Counter-evidence & uncrossed bars**: weakest link, uncrossed thresholds (e.g. `σ_max = 0.74–0.77 < 1.0`), and competing hypotheses not yet separated.
+4. **Explicit A/B technical levers & falsification lines**: each option states what exact technical knob changes, GPU/time cost, and what number confirms or kills it.
+5. **Paper-reading cognitive insights**: after reading papers or prior art, surface concrete assumptions/experimental regimes, anti-default findings or failure boundaries, and the specific falsifiable implication for our current track (never generic "paper X is inspiring").
+
 ---
 
 ## 2. Plain Words, No Coinage & Explain at First Use

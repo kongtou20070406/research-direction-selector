@@ -28,7 +28,7 @@ RDS 让一位研究者与**主模型**（负责假说设计、机理建模、论
 
 | 你在对话里提的需求 | 后台静默流转的动作 | 零 token 确定性门禁 |
 |---|---|---|
-| “用大白话盘一下各条线进展” | `research-lead` 静默跑 `rds status --ai`（含 `v8.7` 过期雷达），直接沿用 `ml-paper-audit` 的五槽位大白话汇报协议与主会话隔离（禁自造名、禁缩写、禁公式、禁日志倾倒） | 顶层台账滞后雷达 + 同仓支线知识库汇聚 + `plain_check.py`（对话大白话与 27 条机器坏习惯检测） |
+| “用大白话盘一下各条线进展” | `research-lead` 静默跑 `rds status --ai`（含 `v8.7` 过期雷达），沿用 `ml-paper-audit` 的五槽位大白话汇报协议、显式 A/B 拍板选项与主会话隔离（禁自造名、禁缩写、禁公式、禁标题墙与日志倾倒） | 顶层台账滞后雷达 + 同仓支线知识库汇聚 + `rds plain`（孤立 A/B 选项、对话大白话与 27 条机器坏习惯检测） |
 | “上卡验证这个新机制” | `research-gate` 查历史禁区；`reference/` 写纯净 PyTorch，可选用 Proofline 算理论下界，有空间再进 `engine/` 写算子 | AST 纯净度 + 前反向数值等价 + 同配方多随机种子基线 |
 | “让独立审稿人核一下这条证明” | 并发拉起只读审稿代理，只收可复现原始证据（不收口头结论） | Lean 4 / SymPy / Python 反例或纯 CPU 探针复核 |
 | “写第 3 节 / 准备顶会封板” | `paper-write` 三道人审闸门：首屏 Pitch → `[EVIDENCE]`/`[PROSE]` 分流 → 纯润色（盲审自动附带渲染页图与 `figures_sha256`；code-audit 核查论文公式与打分对称性） | `paper_gate.py --milestone`（`paper_narrative_checks.py` 缩写冲突/孤立图表/TOST 谬误、`manuscript_formal.py` `number_provenance.json` + `ci_of`、`polish_diff.py` 排版参数免误报事实锁、`verify_bib.py` arXiv/Crossref/OpenAlex/Semantic Scholar + `CITE-UNCHECKED`） |
@@ -105,7 +105,7 @@ RDS v8 可与以下三个专精开源工具按需组合（均为可选）：
 
 ## 升级与 v6 归档
 
-- **跨小/大版本升级（如 `v8.5 -> v8.6`）：** `rds status` 与 `doctor.py` 会自动检测版本漂移；执行 `python scripts/bootstrap.py setup --upgrade` 可无损刷新本地 profile 与钩子配置（完整升级与旧项目 `rds migrate` 指南见 [DEPLOY.md](DEPLOY.md)）。
+- **版本升级（如 `v8.8 -> v8.9`）：** 同主版本小升级由 `post-merge` 钩子与 `rds sync` 静默自动同步（无损保留自定义配置、不再在聊天里打扰确认）；仅跨大版本或缺少新保护红线时提示一次 `bootstrap.py setup --upgrade`（完整升级与旧项目 `rds migrate` 指南见 [DEPLOY.md](DEPLOY.md)）。
 - **v6 历史归档：** 早期 `v6.3.0` 代码库（含 `native/`、`rds_models/`、`schemas/`）完整保留在 [`legacy/v6`](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6) 分支。
 
 ## 参与贡献
