@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 import urllib.error
 import urllib.request
@@ -599,6 +603,61 @@ def _infer_failover_tier(model: str, sandbox: str, profile: dict[str, Any]) -> s
     return "review" if sandbox == "read-only" else "coding"
 
 
+def _rmtree_quiet(path: Path) -> None:
+    def _chmod_remove(p: str) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            if os.path.isdir(p) and not os.path.islink(p):
+                os.rmdir(p)
+            else:
+                os.unlink(p)
+        except OSError:
+            pass
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=lambda _f, p, _e: _chmod_remove(p))
+        else:
+            shutil.rmtree(path, onerror=lambda _f, p, _e: _chmod_remove(p))
+    except OSError:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def make_isolated_dir(prefix: str = "rds_iso_", *, base_dir: Path | None = None) -> Path:
+    """Create a unique isolated directory readable by Windows Codex read-only sandboxes.
+
+    On POSIX, delegates to `tempfile.mkdtemp` (mode 0o700).
+    On Windows (CPython 3.11.9+/3.12+ CVE-2024-4030), `tempfile.mkdtemp` sets a protected
+    0o700 DACL (`SYSTEM`, `Administrators`, `OWNER RIGHTS` only) that strips inherited ACEs
+    such as `CodexSandboxUsers` and `Users`, causing `codex exec -s read-only` to fail with
+    Access Denied inside the directory. Creating the unique directory via `os.mkdir` (default
+    mode, inheriting parent DACL under per-user `%TEMP%` or `base_dir`) keeps blind isolation
+    while allowing the sandboxed reviewer to read staged files.
+    """
+    parent = Path(base_dir).expanduser().resolve() if base_dir is not None else Path(tempfile.gettempdir())
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+    for _ in range(32):
+        cand = parent / f"{prefix}{secrets.token_hex(6)}"
+        try:
+            os.mkdir(cand)
+            return cand
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"could not allocate unique isolated dir under {parent}")
+
+
+@contextlib.contextmanager
+def isolated_temp_dir(prefix: str = "rds_iso_", *, base_dir: Path | None = None):
+    """Context manager around `make_isolated_dir` with Windows read-only-safe cleanup."""
+    d = make_isolated_dir(prefix, base_dir=base_dir)
+    try:
+        yield d
+    finally:
+        _rmtree_quiet(d)
+
+
 def run_agent_exec(
     cmd: list[str],
     *,
@@ -609,14 +668,15 @@ def run_agent_exec(
     sandbox: str = "read-only",
     out_file: Path,
     timeout: int = 900,
-    runner=subprocess.run,
+    runner=None,
     backend: str | None = None,
     max_failovers: int = 2,
     **run_kwargs: Any,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a prepared CLI command or OpenAI-compatible HTTP fallback with automatic 429 failover."""
+    eff_runner = subprocess.run if runner is None else runner
     active = backend or detect_provider_backend()
-    if active == "openai-http" and runner is subprocess.run:
+    if active == "openai-http" and eff_runner is subprocess.run:
         return _run_openai_http(prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=timeout)
     call_kwargs = dict(run_kwargs)
     if cwd and Path(cwd).is_dir():
@@ -628,7 +688,7 @@ def run_agent_exec(
     prof = load_profile()
 
     for attempt in range(max(0, int(max_failovers)) + 1):
-        proc = runner(cur_cmd, input=prompt, timeout=timeout, **call_kwargs)
+        proc = eff_runner(cur_cmd, input=prompt, timeout=timeout, **call_kwargs)
         if active == "claude" and proc.returncode == 0 and not out_file.is_file():
             stdout_txt = getattr(proc, "stdout", None) or ""
             if stdout_txt:
