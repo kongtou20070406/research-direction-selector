@@ -31,31 +31,30 @@ for _p in (str(HERE), str(LAYOUT_SCRIPTS)):
 
 import latex_text  # noqa: E402
 import manuscript_formal  # noqa: E402
+import paper_narrative_checks  # noqa: E402
 import polish_diff  # noqa: E402
 import process_leak  # noqa: E402
 
 _LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
 _REF_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref)\{([^}]+)\}")
-_CITE_RE = re.compile(r"\\cite[a-zA-Z*]*\{([^}]+)\}")
 _SORRY_RE = re.compile(r"%\s*gate-sorry\b(.*)$", re.M | re.I)
-_STAT_NUM_RE = re.compile(r"\b\d+\.\d{3,}\b")
-_NESTED_PAREN_RE = re.compile(r"\([^()]*\([^()]+\)[^()]*\)|（[^（）]*（[^（）]+）[^（）]*）")
-_SECTION_RE = re.compile(r"\\section\*?\{([^}]+)\}")
 _PRIVATE_BUNDLE_RE = re.compile(r"(?:^|/)(?:\.git|\.gate_cache|__pycache__|notes|scratch|private_refs)/|\.(?:pyc|bak|tmp|log|aux|out|toc)$", re.I)
 _LOCAL_PATH_RE = re.compile(
     r"[A-Za-z]:[/\\](?:Users|Myfile|ALL IN AI)"
     r"|(?<![A-Za-z0-9:/])/" + r"(?:Users|home|private/tmp|tmp|var/folders)/[A-Za-z0-9_.-]+/"
 )
+_URL_LINE_RE = re.compile(r"https?://\S+")
 _CAPTION_START_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{")
 _TABULAR_BLOCK_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|longtable)\}.*?\\end\{\1\}", re.S)
 
 
 def _find_unescaped_percent(line: str) -> int:
-    """Return index of first unescaped `%` in a TeX line, or -1."""
+    """Return index of first unescaped `%` in a TeX line (ignoring `%` inside \\url/\\href/\\path), or -1."""
+    sanitized = latex_text._URL_CMD_RE.sub(lambda m: " " * len(m.group(0)), line)
     i = 0
-    n = len(line)
+    n = len(sanitized)
     while i < n:
-        ch = line[i]
+        ch = sanitized[i]
         if ch == "\\":
             i += 2
             continue
@@ -70,9 +69,9 @@ def check_tex_syntax_and_host_leaks(srcs: list[Src], rep: Report) -> None:
     for s in srcs:
         lines = s.text.splitlines()
         reported_pct: set[int] = set()
-        # 1. Host path leaks across raw text including comments (arXiv source preserves comments)
+        # 1. Host path leaks across raw text including comments (ignore http(s) URLs)
         for lineno, raw in enumerate(lines, 1):
-            m = _LOCAL_PATH_RE.search(raw)
+            m = _LOCAL_PATH_RE.search(_URL_LINE_RE.sub("", raw))
             if m:
                 rep.errors.append(f"host-path-leak {s.rel}:{lineno}: {m.group(0)!r} (arXiv source bundles keep comments)")
 
@@ -226,10 +225,9 @@ def check_refs_and_cites(paper: Path, srcs: list[Src], rep: Report) -> set[str]:
                 if key and labels and key not in labels:
                     rep.errors.append(f"missing-ref {s.rel}:{_line_of(clean, m.start())} \\ref{{{key}}}")
         if bib_keys:
-            for m in _CITE_RE.finditer(clean):
-                for key in (x.strip() for x in m.group(1).split(",")):
-                    if key and key not in bib_keys:
-                        rep.errors.append(f"missing-cite {s.rel}:{_line_of(clean, m.start())} \\cite{{{key}}}")
+            for key in sorted(set(latex_text.cite_keys(clean))):
+                if key not in bib_keys:
+                    rep.errors.append(f"missing-cite {s.rel}: \\cite{{{key}}}")
     return labels
 
 
@@ -261,14 +259,6 @@ def check_prose_and_leaks(srcs: list[Src], cfg: dict, rep: Report, *, allow_sorr
             (rep.sorries if allow_sorry else rep.errors).append(msg)
 
         clean = latex_text.strip_tex_comments(s.text)
-        # Advisory: abstract high-precision digit wall & nested parentheticals
-        abs_m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", clean, re.S)
-        if abs_m:
-            abs_txt = latex_text.latex_to_text(abs_m.group(1))
-            if len(_STAT_NUM_RE.findall(abs_txt)) >= 5:
-                rep.warnings.append(f"narrative {s.rel}: abstract has >=5 3+-decimal numbers (prefer rounded anchors)")
-        if _NESTED_PAREN_RE.search(clean):
-            rep.warnings.append(f"narrative {s.rel}: nested parentheticals detected; split into plain sentences")
         plain = latex_text.latex_to_text(clean)
         sents = [x.strip() for x in re.split(r"[.!?。！？]+\s*", plain) if len(x.strip()) >= 12]
         if sents:
@@ -276,6 +266,11 @@ def check_prose_and_leaks(srcs: list[Src], cfg: dict, rep: Report, *, allow_sorr
             p90 = lengths[int(0.9 * (len(lengths) - 1))]
             if p90 > 260:
                 rep.warnings.append(f"clarity {s.rel}: p90 sentence length={p90} chars (consider splitting long clauses)")
+
+    # Delegate narrative, concept-hygiene, overclaim & structural-spine checks to paper_narrative_checks.py
+    narr = paper_narrative_checks.check_narrative_texts([(s.rel, s.text) for s in srcs], cfg=cfg)
+    rep.errors.extend(f"narrative: {e}" for e in narr["errors"])
+    rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
 
 
 def check_rebuttal_text(text: str) -> list[str]:

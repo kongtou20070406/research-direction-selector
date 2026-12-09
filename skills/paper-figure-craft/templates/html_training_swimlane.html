@@ -1,0 +1,54 @@
+<!doctype html>
+<!-- Pure-vector Horizontal Training Swimlane Template (1:1 pt coordinate space: 486pt x 186pt = 17.15cm x 6.56cm) -->
+<!-- Uses clipPath vector diagonal lines (never <pattern>) so Chromium PDF export stays 100% pure vector. -->
+<html lang="en"><head><meta charset="utf-8"><style>
+@page { size: 17.15cm {HEIGHT_CM}cm; margin: 0; }
+* { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+html, body { margin: 0; padding: 0; background: #FFFFFF; }
+body { width: 17.15cm; font-family: Arial, Helvetica, sans-serif; color: #000000; }
+.m { font-family: "STIXGeneral", "Times New Roman", serif; font-style: italic; }
+</style></head><body>
+<svg width="486pt" height="186pt" viewBox="0 0 486 186" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="ak" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#000000"/></marker>
+    <marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#C85A3B"/></marker>
+    <clipPath id="cp-nograd"><rect x="176" y="64" width="112" height="36" rx="4"/></clipPath>
+  </defs>
+  <!-- Proportional batch-mix bar -->
+  <text x="12" y="28" font-size="7.6" font-weight="700" fill="#000000">Batch Mix</text>
+  <rect x="74" y="16" width="286" height="18" fill="#E3EEF7" stroke="#2E6B9E" stroke-width="0.85"/>
+  <text x="217" y="28" text-anchor="middle" font-size="7.4" font-weight="700" fill="#1D4363">72% Sparse Active</text>
+  <rect x="360" y="16" width="72" height="18" fill="#E2F0EC" stroke="#3D8577" stroke-width="0.85"/>
+  <text x="396" y="28" text-anchor="middle" font-size="7.2" fill="#1D4A42">18% Full</text>
+  <rect x="432" y="16" width="42" height="18" fill="#F5EFE6" stroke="#8C7A65" stroke-width="0.85"/>
+  <text x="453" y="28" text-anchor="middle" font-size="7.2" fill="#5B4D3E">10%</text>
+  <!-- Horizontal rollout swimlane -->
+  <text x="12" y="85" font-size="7.6" font-weight="700" fill="#000000">Rollout</text>
+  <rect x="74" y="64" width="84" height="36" rx="4" fill="#F2F4F7" stroke="#4A525A" stroke-width="0.85"/>
+  <text x="116" y="80" text-anchor="middle" font-size="7.6" font-weight="700" fill="#000000">Pass 1 (<tspan class="m">t</tspan>=0)</text>
+  <text x="116" y="92" text-anchor="middle" font-size="7.0" fill="#222222">Build KV</text>
+  <!-- Detached no_grad stage with clipPath pure-vector diagonal hatch -->
+  <rect x="176" y="64" width="112" height="36" rx="4" fill="#F9E8E2" stroke="#C85A3B" stroke-width="0.85" data-rds-bg="1"/>
+  <g clip-path="url(#cp-nograd)" stroke="#E3B5A6" stroke-width="0.8" data-rds-bg="1">
+    <line x1="168" y1="100" x2="204" y2="64"/><line x1="184" y1="100" x2="220" y2="64"/><line x1="200" y1="100" x2="236" y2="64"/>
+    <line x1="216" y1="100" x2="252" y2="64"/><line x1="232" y1="100" x2="268" y2="64"/><line x1="248" y1="100" x2="284" y2="64"/>
+    <line x1="264" y1="100" x2="300" y2="64"/>
+  </g>
+  <rect x="190" y="71" width="84" height="22" rx="2" fill="#FFFFFF"/>
+  <text x="232" y="85" text-anchor="middle" font-size="7.4" font-weight="700" fill="#A03824" data-rds-halo="1">Detached Early</text>
+  <!-- Active TBPTT window -->
+  <rect x="306" y="64" width="168" height="36" rx="4" fill="#E3EEF7" stroke="#2E6B9E" stroke-width="1.0"/>
+  <text x="390" y="80" text-anchor="middle" font-size="7.8" font-weight="700" fill="#1D4363">Active TBPTT-2 + Loss</text>
+  <text x="390" y="92" text-anchor="middle" font-size="7.0" fill="#1D4363">Full Forward + Backward</text>
+  <line x1="158" y1="82" x2="175" y2="82" stroke="#000000" stroke-width="0.9" marker-end="url(#ak)"/>
+  <line x1="288" y1="82" x2="305" y2="82" stroke="#000000" stroke-width="0.9" marker-end="url(#ak)"/>
+  <line x1="295" y1="74" x2="299" y2="90" stroke="#C85A3B" stroke-width="1.2"/>
+  <line x1="299" y1="74" x2="303" y2="90" stroke="#C85A3B" stroke-width="1.2"/>
+  <!-- Live gradient skip arc bypassing no_grad -->
+  <text x="12" y="136" font-size="7.6" font-weight="700" fill="#000000">Gradients</text>
+  <path d="M 390,100 L 390,136 L 116,136 L 116,102" fill="none" stroke="#C85A3B" stroke-width="1.0" stroke-dasharray="4,2" marker-end="url(#ar)"/>
+  <rect x="200" y="128" width="118" height="14" fill="#FFFFFF"/>
+  <text x="259" y="138" text-anchor="middle" font-size="7.4" font-weight="700" fill="#C85A3B" data-rds-halo="1">Live Grad to x0 &amp; KV</text>
+  <!-- Bottom compact swatch -->
+  <text x="12" y="172" font-size="7.2" fill="#000000">Hatched: 1× fwd FLOP only  ·  Blue: 3× fwd+bwd FLOP  ·  Dashed red: exact anchor gradient path</text>
+</svg></body></html>

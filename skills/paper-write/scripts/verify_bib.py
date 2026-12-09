@@ -28,9 +28,15 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 
-USER_AGENT = "research-direction-selector verify_bib/1.0"
+import latex_text  # noqa: E402
+
+USER_AGENT = "research-direction-selector verify_bib/1.1"
 TITLE_THRESHOLD = 0.90
+_NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
 
 
 def normalize(text: str | None) -> str:
@@ -49,7 +55,7 @@ def surname(author: str | None) -> str:
     raw = (author or "").strip()
     if "," in raw:
         raw = raw.split(",", 1)[0]
-    parts = normalize(raw).split()
+    parts = [p for p in normalize(raw).split() if p not in _NAME_SUFFIXES]
     return parts[-1] if parts else ""
 
 
@@ -384,6 +390,19 @@ class Resolver:
             for w in data.get("results", [])
         ]
 
+    def semantic_scholar(self, title_str: str) -> list[dict]:
+        q = urllib.parse.quote(normalize(title_str))
+        url = f"https://api.semanticscholar.org/graph/v1/paper/search?query={q}&limit=5&fields=title,authors,year"
+        data = json.loads(self._get(url))
+        return [
+            {
+                "title": w.get("title") or "",
+                "authors": [a.get("name", "") for a in (w.get("authors") or []) if isinstance(a, dict)],
+            }
+            for w in (data.get("data") or [])
+            if isinstance(w, dict)
+        ]
+
 
 def matches(entry: dict, candidate: dict) -> bool:
     if not similar(entry.get("title"), candidate.get("title")):
@@ -404,6 +423,10 @@ def _entry_sig(entry: dict) -> str:
 
 def verify(entry: dict, resolver: Resolver) -> dict:
     result = {"id": entry.get("id"), "title": entry.get("title", "")}
+    fields = entry.get("fields") or {}
+    manual = str(fields.get("bibcheck") or entry.get("bibcheck") or "").strip()
+    if manual.lower().startswith("by hand"):
+        return dict(result, status="resolved", via="by_hand", note=manual)
     try:
         for method, value in (("arxiv", entry.get("arxiv")), ("doi", entry.get("doi"))):
             if value:
@@ -420,9 +443,19 @@ def verify(entry: dict, resolver: Resolver) -> dict:
             return dict(result, status="unresolved", via=None, note="no identifier or title")
         result["via"] = "title"
         found = resolver.title(entry["title"])
-        return dict(result, status="resolved" if any(matches(entry, c) for c in found) else "unresolved")
+        if any(matches(entry, c) for c in found):
+            return dict(result, status="resolved")
+        # Fallback to Semantic Scholar when OpenAlex returns no matching title
+        if hasattr(resolver, "semantic_scholar"):
+            try:
+                s2_found = resolver.semantic_scholar(entry["title"])
+                if any(matches(entry, c) for c in s2_found):
+                    return dict(result, status="resolved", via="semantic_scholar")
+            except (urllib.error.URLError, OSError, ValueError):
+                pass
+        return dict(result, status="unresolved")
     except (urllib.error.URLError, OSError, ValueError, ET.ParseError) as exc:
-        return dict(result, status="unchecked", error=type(exc).__name__)
+        return dict(result, status="unchecked", code="CITE-UNCHECKED", error=type(exc).__name__)
 
 
 def run(
@@ -432,6 +465,7 @@ def run(
     manuscript: str | Path | None = None,
     only_keys: set[str] | None = None,
     cache_path: Path | None = None,
+    offline: bool = False,
 ) -> dict:
     selected = [e for e in entries if only_keys is None or e.get("id") in only_keys]
     cache_data: dict[str, dict] = {}
@@ -443,10 +477,18 @@ def run(
     results = []
     dirty = False
     for entry in selected:
+        fields = entry.get("fields") or {}
+        manual = str(fields.get("bibcheck") or entry.get("bibcheck") or "").strip()
+        if manual.lower().startswith("by hand"):
+            results.append({"id": entry.get("id"), "title": entry.get("title", ""), "status": "resolved", "via": "by_hand", "note": manual})
+            continue
         sig = _entry_sig(entry)
         cached = cache_data.get(sig)
         if isinstance(cached, dict) and cached.get("status") == "resolved":
             results.append(cached)
+            continue
+        if offline:
+            results.append({"id": entry.get("id"), "title": entry.get("title", ""), "status": "unchecked", "code": "CITE-UNCHECKED", "error": "offline_cache_miss"})
             continue
         res = verify(entry, resolver)
         results.append(res)
@@ -463,11 +505,23 @@ def run(
     return report
 
 
+def _collect_cited_keys(path: Path) -> set[str]:
+    if path.is_file():
+        return set(latex_text.cite_keys(path.read_text(encoding="utf-8-sig", errors="replace")))
+    keys: set[str] = set()
+    for tf in sorted(path.rglob("*.tex")):
+        if ".gate_cache" not in tf.parts:
+            keys.update(latex_text.cite_keys(tf.read_text(encoding="utf-8-sig", errors="replace")))
+    return keys
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("source", help="Path to references.bib or literature.jsonl")
     ap.add_argument("--manuscript", help="Optional manuscript file to bind SHA-256 digest")
+    ap.add_argument("--cited-from", type=Path, default=None, help="Verify only keys cited in this .tex file or paper dir")
     ap.add_argument("--cache", type=Path, help="Optional JSON cache of previously resolved entries")
+    ap.add_argument("--offline", action="store_true", help="Read cache & manual `bibcheck = {by hand}` only (exit 3 on uncached)")
     ap.add_argument("--output", type=Path, help="Optional path to write JSON verification report")
     ap.add_argument("--format-dblp", action="store_true", help="Format BibTeX entries into clean DBLP style")
     ap.add_argument("--out", type=Path, help="Output .bib path for --format-dblp (stdout if omitted)")
@@ -491,8 +545,10 @@ def main(argv: list[str] | None = None) -> int:
             print(formatted, end="")
         return 0
 
+    eff_cache = args.cache or (Path(args.source).with_name(".bibcheck.json") if args.offline else None)
+    only_keys = _collect_cited_keys(args.cited_from) if args.cited_from and args.cited_from.exists() else None
     try:
-        report = run(entries, resolver, manuscript=args.manuscript, cache_path=args.cache)
+        report = run(entries, resolver, manuscript=args.manuscript, only_keys=only_keys, cache_path=eff_cache, offline=args.offline)
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
@@ -508,7 +564,12 @@ def main(argv: list[str] | None = None) -> int:
             args.out.write_text(formatted, encoding="utf-8")
         else:
             print(formatted, end="")
-    return 0 if report["passed"] else 1
+    if report["passed"]:
+        return 0
+    counts = report["counts"]
+    if counts["title_mismatch"] == 0 and counts["unresolved"] == 0 and counts["unchecked"] > 0:
+        return 3
+    return 1
 
 
 if __name__ == "__main__":

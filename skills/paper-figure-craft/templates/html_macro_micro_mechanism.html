@@ -1,0 +1,67 @@
+<!doctype html>
+<!-- Pure-vector Macro -> Micro Mechanism Template (1:1 pt coordinate space: 486pt x 210pt = 17.15cm x 7.41cm) -->
+<!-- Rules: 1 SVG unit = 1 pt so font-size="7.5" prints as exact 7.5pt; 1-3 words or italic serif math inside shapes; zero <pattern>, opacity<1, or paint-order. -->
+<html lang="en"><head><meta charset="utf-8"><style>
+@page { size: 17.15cm {HEIGHT_CM}cm; margin: 0; }
+* { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+html, body { margin: 0; padding: 0; background: #FFFFFF; }
+body { width: 17.15cm; font-family: Arial, Helvetica, sans-serif; color: #000000; }
+.m { font-family: "STIXGeneral", "Times New Roman", serif; font-style: italic; }
+.r { font-family: "STIXGeneral", "Times New Roman", serif; font-style: normal; }
+</style></head><body>
+<svg width="486pt" height="210pt" viewBox="0 0 486 210" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="ak" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#000000"/></marker>
+    <marker id="ao" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#2E6B9E"/></marker>
+  </defs>
+  <!-- Left: Macro stack with physical height encoding layer capacity -->
+  <rect x="14" y="18" width="88" height="34" rx="4" fill="#F2F4F7" stroke="#4A525A" stroke-width="0.9"/>
+  <text x="58" y="34" text-anchor="middle" font-size="8.0" font-weight="700" fill="#000000">Outer Coda</text>
+  <text x="58" y="45" text-anchor="middle" font-size="7.2" fill="#222222">4<tspan class="m">d</tspan> SwiGLU</text>
+  <!-- Thin core visibly thinner than outer blocks -->
+  <rect x="14" y="76" width="88" height="22" rx="4" fill="#E3EEF7" stroke="#2E6B9E" stroke-width="1.0"/>
+  <text x="58" y="90" text-anchor="middle" font-size="8.0" font-weight="700" fill="#1D4363">Core × <tspan class="m">T</tspan></text>
+  <rect x="14" y="122" width="88" height="34" rx="4" fill="#F2F4F7" stroke="#4A525A" stroke-width="0.9"/>
+  <text x="58" y="138" text-anchor="middle" font-size="8.0" font-weight="700" fill="#000000">Outer Prelude</text>
+  <text x="58" y="149" text-anchor="middle" font-size="7.2" fill="#222222">4<tspan class="m">d</tspan> SwiGLU</text>
+  <line x1="58" y1="122" x2="58" y2="99" stroke="#000000" stroke-width="0.9" marker-end="url(#ak)"/>
+  <line x1="58" y1="76" x2="58" y2="53" stroke="#000000" stroke-width="0.9" marker-end="url(#ak)"/>
+  <!-- Dashed zoom expansion lines -->
+  <line x1="102" y1="76" x2="152" y2="18" stroke="#2E6B9E" stroke-width="0.8" stroke-dasharray="3,2"/>
+  <line x1="102" y1="98" x2="152" y2="176" stroke="#2E6B9E" stroke-width="0.8" stroke-dasharray="3,2"/>
+  <!-- Right: Expanded micro-operator with geometric primitives (capsule bars + micro-histogram + red // sg) -->
+  <rect x="152" y="18" width="320" height="158" rx="5" fill="#FAFCFE" stroke="#2E6B9E" stroke-width="0.9" data-rds-bg="1"/>
+  <text x="164" y="34" font-size="8.2" font-weight="700" fill="#1D4363">Shared Core Step <tspan class="m">t</tspan></text>
+  <!-- Capsule tensor strip -->
+  <rect x="168" y="54" width="12" height="62" rx="5" fill="#E3EEF7" stroke="#2E6B9E" stroke-width="0.85"/>
+  <rect x="168" y="54" width="12" height="12" rx="4" fill="#C85A3B"/>
+  <rect x="184" y="54" width="12" height="62" rx="5" fill="#E3EEF7" stroke="#2E6B9E" stroke-width="0.85"/>
+  <rect x="184" y="54" width="12" height="12" rx="4" fill="#C85A3B"/>
+  <text x="182" y="130" text-anchor="middle" font-size="7.2" fill="#000000">Frozen <tspan class="m">K</tspan>, <tspan class="m">V</tspan></text>
+  <!-- Micro-histogram router with threshold tau -->
+  <g transform="translate(232,64)">
+    <rect x="0" y="34" width="7" height="18" fill="#D5DBE2"/><rect x="10" y="26" width="7" height="26" fill="#D5DBE2"/>
+    <rect x="20" y="10" width="7" height="42" fill="#2E6B9E"/><rect x="30" y="16" width="7" height="36" fill="#2E6B9E"/>
+    <rect x="40" y="38" width="7" height="14" fill="#D5DBE2"/><rect x="50" y="6" width="7" height="46" fill="#2E6B9E"/>
+    <line x1="-3" y1="22" x2="60" y2="22" stroke="#C85A3B" stroke-width="0.9" stroke-dasharray="2.5,2"/>
+    <text x="64" y="24" font-size="7.5" class="m" fill="#C85A3B">τ</text>
+  </g>
+  <text x="262" y="130" text-anchor="middle" font-size="7.2" fill="#000000">Top-<tspan class="m">k</tspan> Router</text>
+  <!-- Recurrent loop with red // stop-grad slash + white vector halo -->
+  <rect x="344" y="66" width="106" height="44" rx="4" fill="#E3EEF7" stroke="#2E6B9E" stroke-width="1.0"/>
+  <text x="397" y="85" text-anchor="middle" font-size="8.0" font-weight="700" fill="#1D4363">Cross-Attn + FFN</text>
+  <text x="397" y="99" text-anchor="middle" font-size="7.4" class="m" fill="#000000">h<tspan dy="2" font-size="5.8" class="r">t+1</tspan><tspan dy="-2"> = f(x</tspan><tspan dy="2" font-size="5.8" class="r">0</tspan><tspan dy="-2">, h</tspan><tspan dy="2" font-size="5.8" class="r">t</tspan><tspan dy="-2">)</tspan></text>
+  <path d="M 450,88 L 462,88 L 462,148 L 332,148 L 332,88 L 343,88" fill="none" stroke="#2E6B9E" stroke-width="0.95" marker-end="url(#ao)"/>
+  <line x1="391" y1="143" x2="395" y2="153" stroke="#C85A3B" stroke-width="1.2"/>
+  <line x1="396" y1="143" x2="400" y2="153" stroke="#C85A3B" stroke-width="1.2"/>
+  <rect x="403" y="141" width="16" height="12" fill="#FAFCFE"/>
+  <text x="411" y="150" text-anchor="middle" font-size="7.2" font-weight="700" fill="#C85A3B" data-rds-halo="1">sg</text>
+  <!-- Clean frameless bottom swatch key -->
+  <rect x="14" y="191" width="10" height="7" fill="#F2F4F7" stroke="#4A525A" stroke-width="0.7"/>
+  <text x="28" y="197.5" font-size="7.2" fill="#000000">1× Outer Backbone</text>
+  <rect x="122" y="191" width="10" height="7" fill="#E3EEF7" stroke="#2E6B9E" stroke-width="0.7"/>
+  <text x="136" y="197.5" font-size="7.2" fill="#000000">Shared Core (Ours)</text>
+  <line x1="234" y1="191" x2="238" y2="198" stroke="#C85A3B" stroke-width="1.2"/>
+  <line x1="238" y1="191" x2="242" y2="198" stroke="#C85A3B" stroke-width="1.2"/>
+  <text x="247" y="197.5" font-size="7.2" fill="#000000">Stop-gradient</text>
+</svg></body></html>

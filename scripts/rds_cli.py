@@ -354,7 +354,7 @@ def _cmd_cadence(rest: list[str]) -> int:
 
 def _cmd_fig(rest: list[str]) -> int:
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds fig <audit|html|tikz> [args...]")
+        print("Usage: rds fig <audit|html|tikz|views> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
     if sub == "audit":
@@ -370,6 +370,8 @@ def _cmd_fig(rest: list[str]) -> int:
             sys.argv = old_argv
     if sub == "html":
         return _load_skill("paper-figure-craft", "render_html_svg").main(tail)
+    if sub == "views":
+        return _load_skill("paper-figure-craft", "figure_views").main(tail)
     if sub == "tikz":
         mod = _load_skill("paper-figure-craft", "render_tikz")
         old_argv = sys.argv
@@ -380,7 +382,7 @@ def _cmd_fig(rest: list[str]) -> int:
             return int(exc.code or 0)
         finally:
             sys.argv = old_argv
-    print(f"rds fig: unknown subcommand {sub!r} (expected audit, html, or tikz)", file=sys.stderr)
+    print(f"rds fig: unknown subcommand {sub!r} (expected audit, html, tikz, or views)", file=sys.stderr)
     return 2
 
 

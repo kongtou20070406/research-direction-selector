@@ -269,7 +269,7 @@ _PROV_SKIP_DIRS = frozenset({"node_modules", "venv", ".venv", "env", "site-packa
 
 
 def _check_json_cis(node, file_label: str, trail: str, errors: list[str], warnings: list[str]) -> int:
-    """Recursively verify ci95/ci intervals: lo <= hi and lo <= point <= hi."""
+    """Recursively verify ci95/ci intervals: lo <= hi and lo <= point <= hi (honoring `ci_of`)."""
     checked = 0
     if isinstance(node, dict):
         ci = node.get("ci95") if "ci95" in node else node.get("ci")
@@ -278,18 +278,28 @@ def _check_json_cis(node, file_label: str, trail: str, errors: list[str], warnin
             checked += 1
             if lo > hi + 1e-9:
                 errors.append(f"PROV-CI-INVERTED {file_label}::{trail}: inverted CI [{lo}, {hi}]")
-            for pk in ("point", "mean", "value", "tau_b", "point_tau_b", "acc", "rmse"):
-                val = node.get(pk)
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
+            ci_of = node.get("ci_of")
+            if isinstance(ci_of, str) and ci_of.strip():
+                target_key = ci_of.strip()
+                val = node.get(target_key)
+                if not isinstance(val, (int, float)) or isinstance(val, bool):
+                    errors.append(f"PROV-CI-OF-MISSING {file_label}::{trail}: ci_of={target_key!r} missing or non-numeric")
+                else:
                     pt = float(val)
                     if pt < lo - 1e-6 or pt > hi + 1e-6:
-                        msg = f"PROV-POINT-OUTSIDE-CI {file_label}::{trail}.{pk}={pt} outside CI [{lo}, {hi}]"
+                        msg = f"PROV-POINT-OUTSIDE-CI {file_label}::{trail}.{target_key}={pt} outside CI [{lo}, {hi}]"
                         n_eff = node.get("n_models", node.get("n", 99))
-                        if isinstance(n_eff, (int, float)) and n_eff <= 10:
-                            warnings.append(msg)
-                        else:
-                            errors.append(msg)
-                    break
+                        (warnings if isinstance(n_eff, (int, float)) and n_eff <= 10 else errors).append(msg)
+            else:
+                for pk in ("point", "mean", "value", "tau_b", "point_tau_b", "acc", "rmse"):
+                    val = node.get(pk)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        pt = float(val)
+                        if pt < lo - 1e-6 or pt > hi + 1e-6:
+                            msg = f"PROV-POINT-OUTSIDE-CI {file_label}::{trail}.{pk}={pt} outside CI [{lo}, {hi}]"
+                            n_eff = node.get("n_models", node.get("n", 99))
+                            (warnings if isinstance(n_eff, (int, float)) and n_eff <= 10 else errors).append(msg)
+                        break
         for k, v in node.items():
             checked += _check_json_cis(v, file_label, f"{trail}.{k}" if trail else str(k), errors, warnings)
     elif isinstance(node, list):
@@ -298,8 +308,95 @@ def _check_json_cis(node, file_label: str, trail: str, errors: list[str], warnin
     return checked
 
 
+def _resolve_json_path(obj: object, dotted: str) -> tuple[bool, object]:
+    cur: object = obj
+    for part in (p for p in re.split(r"\.|\[(\d+)\]", dotted) if p is not None and p != ""):
+        if isinstance(cur, list) and part.isdigit():
+            idx = int(part)
+            if 0 <= idx < len(cur):
+                cur = cur[idx]
+                continue
+            return False, None
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+            continue
+        return False, None
+    return True, cur
+
+
+def check_number_provenance(paper_dir: Path) -> tuple[list[str], list[str], int]:
+    """Verify `results/number_provenance.json` bindings against source result JSONs and manuscript .tex."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    prov_path = next((p for p in (paper_dir / "results" / "number_provenance.json", paper_dir / "number_provenance.json") if p.is_file()), None)
+    if prov_path is None:
+        return errors, warnings, 0
+    try:
+        raw = json.loads(prov_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return [f"PROV-BAD-JSON {prov_path.name}: {exc}"], warnings, 0
+
+    entries = raw if isinstance(raw, list) else (raw.get("entries") or raw.get("numbers") or [])
+    if not isinstance(entries, list):
+        return [f"PROV-BAD-JSON {prov_path.name}: expected list or {{entries: [...]}}"], warnings, 0
+
+    tex_files = sorted(p for p in paper_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
+    tex_corpus = "\n".join(latex_text.strip_tex_comments(p.read_text(encoding="utf-8-sig", errors="replace")) for p in tex_files)
+    cache: dict[Path, object] = {}
+    bound_vals: set[str] = set()
+    checked = 0
+
+    for idx, ent in enumerate(entries):
+        if not isinstance(ent, dict):
+            continue
+        checked += 1
+        key = str(ent.get("key") or ent.get("id") or f"entry[{idx}]")
+        src_rel = str(ent.get("source") or ent.get("file") or "").strip()
+        jpath = str(ent.get("json_path") or ent.get("field") or "").strip()
+        scale = float(ent.get("scale", 1.0))
+        tol = float(ent.get("tol", 1e-3))
+        if src_rel:
+            sp = Path(src_rel) if Path(src_rel).is_absolute() else (paper_dir / src_rel)
+            if not sp.is_file():
+                errors.append(f"PROV-SOURCE-MISSING {key}: source file {src_rel!r} not found")
+                continue
+            if sp not in cache:
+                try:
+                    cache[sp] = json.loads(sp.read_text(encoding="utf-8-sig"))
+                except Exception as exc:
+                    errors.append(f"PROV-BAD-JSON {src_rel}: {exc}")
+                    continue
+            if jpath:
+                ok, src_val = _resolve_json_path(cache[sp], jpath)
+                if not ok or not isinstance(src_val, (int, float)) or isinstance(src_val, bool):
+                    errors.append(f"PROV-SOURCE-MISSING {key}: json_path {jpath!r} missing/non-numeric in {src_rel}")
+                    continue
+                expected = float(src_val) * scale
+                bound_vals.add(f"{expected:.4f}")
+                bound_vals.add(f"{expected:.3f}")
+                bound_vals.add(f"{expected:.2f}")
+                decl = ent.get("value", ent.get("tex_value"))
+                if isinstance(decl, (int, float)) and not isinstance(decl, bool):
+                    if abs(float(decl) - expected) > tol:
+                        errors.append(f"PROV-DRIFT {key}: declared {decl} differs from {src_rel}::{jpath} ({expected:.6g}, tol={tol})")
+        tex_str = ent.get("formatted") or (str(ent["tex_value"]) if "tex_value" in ent and ent["tex_value"] is not None else "")
+        if tex_str:
+            bound_vals.add(str(tex_str).strip())
+            if tex_corpus and str(tex_str).strip() not in tex_corpus:
+                errors.append(f"PROV-DRIFT {key}: bound manuscript value {tex_str!r} not found in .tex sources")
+
+    # Advisory unbound-number scan when a non-empty provenance manifest is maintained
+    if checked > 0 and tex_corpus:
+        clean_prose = latex_text.strip_cites(tex_corpus)
+        unbound = sorted({m.group(0) for m in re.finditer(r"\b\d+\.\d{3,}\b", clean_prose) if m.group(0) not in bound_vals})
+        if unbound:
+            warnings.append(f"PROV-UNBOUND-NUMBER: {len(unbound)} high-precision decimal(s) not bound in {prov_path.name}: {', '.join(unbound[:6])}")
+
+    return errors, warnings, checked
+
+
 def check_results_provenance(paper_dir: Path) -> tuple[list[str], list[str], dict]:
-    """Audit results/*.json (and RESULTS.json) for CI interval consistency and unreferenced stale result files."""
+    """Audit results/*.json (and RESULTS.json) for CI interval consistency, provenance drift, and stale result files."""
     errors: list[str] = []
     warnings: list[str] = []
     res_dir = paper_dir / "results"
@@ -320,6 +417,10 @@ def check_results_provenance(paper_dir: Path) -> tuple[list[str], list[str], dic
             continue
         ci_checked += _check_json_cis(data, rel, "", errors, warnings)
 
+    p_errs, p_warns, p_bound = check_number_provenance(paper_dir)
+    errors.extend(p_errs)
+    warnings.extend(p_warns)
+
     # Advisory check for unreferenced stale JSONs under results/
     res_only = [jf for jf in json_files if res_dir.is_dir() and res_dir in jf.parents and jf.name != "number_provenance.json"]
     if res_only:
@@ -335,7 +436,7 @@ def check_results_provenance(paper_dir: Path) -> tuple[list[str], list[str], dic
                 rel = jf.relative_to(paper_dir).as_posix()
                 warnings.append(f"PROV-UNREFERENCED-RESULT {rel}: not referenced by any .tex, .py, or number_provenance.json (likely stale)")
 
-    return errors, warnings, {"result_jsons": len(json_files), "ci_intervals_checked": ci_checked}
+    return errors, warnings, {"result_jsons": len(json_files), "ci_intervals_checked": ci_checked, "provenance_bound": p_bound}
 
 
 def verify_manuscript(

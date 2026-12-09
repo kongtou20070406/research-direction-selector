@@ -1,30 +1,48 @@
-# Narrative-to-Object Figure Workflow & Four Universal Axioms
+# Narrative-to-Object Figure Workflow & Visual Grammar
 
 > Grounded in **Edward R. Tufte** (*Show the data; to clarify, add detail*), **Massimo Vignelli** (*Discipline over dogma; the grid liberates*), **Dieter Rams** (*Less, but better*), **Josef Müller-Brockmann** (*Grid systems and legibility*), and **Nicolas P. Rougier** (*Do not trust defaults; avoid chartjunk; message trumps beauty*).
 
 ## Four Universal Axioms
 
-1. **Discipline Over Style Dogma**: Avoid generic LLM card grids; lock one domain-fit design system before coding.
-2. **1:1 Print Sizing**: Author at final width (`3.3–3.5 in` 1-col, `4.5–5.5 in` 1.5-col, `6.7–7.2 in` 2-col) with `7–8 pt` type—never shrink oversized canvases.
+1. **Discipline Over Style Dogma**: Unconstrained LLMs regress to PPT card grids and rounded text boxes. Lock one paper-wide design system before coding—one warm/primary accent for *Ours*, one cool partner for the main baseline, neutrals for everything else.
+2. **1:1 Print Coordinate Space**: Author at final column width (`3.3–3.5 in` / `8.25–8.5 cm` 1-col; `6.7–7.2 in` / `14.0–17.2 cm` 2-col) with **`1 SVG unit == 1 pt`** (`viewBox="0 0 486 H"` for `17.15 cm`). Never draw a `1040`-unit `viewBox` with `font-size="8"` that shrinks to `3.8 pt` in print.
 3. **Redundant Encoding & Monotonic $L^*$**: Pair hue with luminance plus linestyle, marker, or direct label; keep continuous fields monotonic.
-4. **Message Trumps Beauty**: Subtract *chartjunk* (frames, shadows, redundant legends), never outliers, discontinuities, or load-bearing detail.
+4. **Message Trumps Beauty**: Subtract *chartjunk* (frames, shadows, redundant legends, prose paragraphs inside boxes), never outliers, discontinuities, or load-bearing scientific detail.
 
-## Stage 0–1: Storyboard, Archetype & Caption-First Spec
+## Stage 0–1: Storyboard, Figure-1 Payoff & Caption-First Spec
 
-- **`FIGURE_STORYBOARD.md` (Stage 0)**: Assign each figure one claim, 1–2 reviewer doubts it resolves visually, one color card from [palettes-and-typography.md](palettes-and-typography.md), and bound data (`numbers/<fig>.json` / `RESULTS.json`).
+- **`FIGURE_STORYBOARD.md` (Stage 0)**: Assign each figure **one** primary claim, `1–2` reviewer doubts its geometry eliminates, one color card from [palettes-and-typography.md](palettes-and-typography.md), and bound data (`RESULTS.json` / `numbers/<fig>.json`).
+- **Figure 1 Default = Composite Payoff**: Across recent NeurIPS/ICLR/ICML/ACL award papers, `8/9` Figure 1s show a decisive empirical result (`5/9` pair a compact mechanism or real example panel with the result panel) and `0/9` are pure boxes-and-arrows pipelines. Put full architecture schematics in §3 unless Figure 1 pairs a compact mechanism contrast with the headline payoff (`templates/html_composite_payoff.html`).
 - **Archetype & Height (`fig_spec.md <= 24` lines)**:
-  - **Type I (Mechanism)**: Object-first—show states, trajectory fans, timeline strips, and error pulls in action.
-  - **Type II (Math/Field Geometry)**: Exact numerical densities, vector fields, and trajectories (no concentric-bullseye caricatures).
-  - **Type III (Empirical/Multimodal)**: Raw frames paired with scouted diagnostic metrics under a reproducible slice rule.
-  - Lock height upfront: **`Compact Strip` (`<= 2.6 in`)** for mid-paper figures vs. **`Full Anchor` (`3.2–4.2 in`, `<= 5` units)** for teasers. Draft the 2–3 sentence caption first so symbols match prose 1-to-1.
+  - **Type I (Mechanism / Training Topology)**: Object-first—show tensors, routing, trajectories, timeline strips, and stop-gradient cuts in action.
+  - **Type II (Math / Field Geometry)**: Exact numerical densities, vector fields, and trajectories (forbid concentric-bullseye caricatures).
+  - **Type III (Empirical / Multimodal)**: Real frames or benchmark results paired with diagnostic observables under a reproducible slice rule.
+  - Lock height upfront: **`Compact Strip` (`<= 2.6 in`)** for mid-paper figures vs. **`Full Anchor` (`3.2–4.2 in`, `<= 5` units)** for teasers. Draft the 2–3 sentence caption first so prose and figure symbols match 1-to-1.
 
-## Stage 2–3: Pre-Drawing Check, Tool Split & De-AI Red Lines
+## Stage 2: Box-to-Object Conversion & Geometric Primitive Vocabulary
 
-- **Stage 2**: *Type I* writes a topology contract matching `forward()` plus a Box-to-Object audit replacing `"Planner"`/`"Buffer"`/loss boxes with trajectory fans, strips, and open-canvas iso-contours (**plain text boxes `<= 25%`**). *Type II/III* verifies equation parity or exports `numbers/<fig>.json`.
-- **Stage 3**: **Type I -> LaTeX Ti*k*Z or HTML/SVG** (`scripts/render_tikz.py`, or `scripts/render_html_svg.py` for flexbox/grid + inline SVG schematics with DOM overflow probing and PDF metadata scrubbing; never Matplotlib `FancyBboxPatch`); **Type II/III -> Matplotlib** (`templates/mpl_nature_style.py` with `pdf.fonttype=42` and `save_clean_pdf()` text-overlap checks; never `DejaVu Sans`). Bind pure `#000000` ink and one card from [palettes-and-typography.md](palettes-and-typography.md).
-- **De-AI Red Lines**: (1) `0` text/KPI stickers inside RGB frames (hairline `#B0B0B0` border, external `$o_t$` labels); (2) `<= 1` legend (prefer `0` direct labels); (3) `0` icons, emojis, drop shadows, or boxed equations; (4) `0` redundant bold titles or gratuitous `(a)(b)` headers.
+Before coding any Type I figure, write a **Topology Contract** matching `forward()` and run a **Box-to-Object Audit** (**plain text boxes `<= 25%` of active area; `<= 1–3` words or italic serif math symbols inside any shape**, moving all explanatory sentences to the caption):
+
+| Instead of a PPT Text Box… | Draw This Geometric Object |
+|---|---|
+| `"Thick Prelude"` vs. `"Thin Core"` | **Physical height / width contrast** showing `4.5d` vs. `0.5d` capacity directly + **dashed zoom lines** expanding the core into a micro view (`templates/html_macro_micro_mechanism.html`) |
+| `"Frozen KV Cache"` / `"Token Sequence"` | **Capsule tensor strips** with colored RoPE/header caps or **oblique 3D stacked head slices** |
+| `"Router / Top-k Gate"` | **12-bar micro-histogram** with a dashed threshold line $\tau$ highlighting selected active bars |
+| `"Planner / Search"` | **Candidate trajectory fan** (faded rejected branches + bold selected rollout + terminal bars) |
+| `"Training Schedule / TBPTT / no_grad"` | **Horizontal timeline swimlane** with proportional batch-mix bar, `clipPath` vector-hatched detached phase, red `// sg` slashes, and a live gradient skip arc (`templates/html_training_swimlane.html`) |
+| `"Loss / Contrastive Objective"` | **Sliced chunk matrix** or **$5\times 5$ diagonal highlight matrix** / open-canvas iso-contours (never boxed equations) |
+
+## Stage 3: Hard Tool Split & Pure-Vector HTML/SVG Safety
+
+- **Type I -> HTML/SVG (`scripts/render_html_svg.py`) or LaTeX Ti*k*Z (`scripts/render_tikz.py`)**: Never Matplotlib `FancyBboxPatch`. Start from `templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html` and obey **5 pure-vector HTML/SVG red lines**:
+  1. **1:1 `pt` `viewBox`**: Keep printed text `>= 7.0 pt` primary (`>= 5.5 pt` subscripts/dense micro-labels); `render_html_svg.py` probes `getScreenCTM()` printed sizes.
+  2. **Zero PDF rasterizers**: Ban SVG `<pattern>` (use `<clipPath>` + parallel `<line>` elements), CSS `opacity < 1`, `box-shadow`, `text-shadow`, and `filter`—all force Chromium Skia to emit raster `/Image` streams.
+  3. **Zero Type-3 bitmap fonts**: Ban SVG `paint-order: stroke` on `<text>`; put a solid white `<rect>` behind labels crossing lines (tag `data-rds-halo="1"`).
+  4. **Zero raw code identifiers or ASCII math**: Replace `W_kv`, `L_CE`, `grad_accum`, `<=`, `->` with typeset italic serif math (`<tspan class="m">` / `--katex`) or concise English nouns.
+  5. **De-AI visual hygiene**: `0` text/KPI stickers inside RGB frames, `<= 1` legend (prefer direct labels or a frameless bottom swatch bar), `0` icons/emojis/shadows/card-in-card nesting, `<= 3` hue families, white ground (`>= 72%` white on clean schematics).
+- **Type II / III -> Matplotlib (`templates/mpl_nature_style.py`)**: `pdf.fonttype=42`, `save_clean_pdf()` overlap assertion, never `DejaVu Sans`, pure `#000000` ink, one card from [palettes-and-typography.md](palettes-and-typography.md).
 
 ## Stage 4: Closed Loop (`v1 -> v2 -> v3`, Stop Early Once Clean)
 
-1. **`v1 -> v2` (Deterministic Gate)**: Run `scripts/audit_figure_taste.py <img.png> --source <src> --kind <diagram|plot> [--topology-spec ...]` until `blocking_issues == []` ([criteria](taste-rubric-and-benchmarks.md)).
-2. **`v2 -> v3` (Subtractive Sign-Off)**: Visually inspect the passing PNG (`read_file`, or `Model="flash"` if context `>= 150k`); strip remaining empty boxes, glosses, or clutter and stop immediately once clean.
+1. **`v1 -> v2` (Deterministic Gate)**: Pass `render_html_svg.py` (`0` probe issues: overflow, `getScreenCTM()` font floor, `text_on_mark`, `text_overlap`, raster/Type-3) and `audit_figure_taste.py <img.png> --source <src> --views <dir>` until `blocking_issues == []` ([criteria](taste-rubric-and-benchmarks.md)).
+2. **`v2 -> v3` (Subtractive Visual Sign-Off)**: Inspect the passing PNG together with `squint.png` (`1.2 mm` blur: does *Ours* pop first?) and `panel_*.png` crops (`Model="flash"` if context `>= 150k`); strip remaining clutter and stop once clean.

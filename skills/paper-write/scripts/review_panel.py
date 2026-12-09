@@ -28,8 +28,7 @@ import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
 _TEX_INPUT_RE = re.compile(r"\\(?:input|include)\{([^}]+)\}")
-_CITE_RE = re.compile(r"\\(?:cite[a-zA-Z]*|parencite|textcite|autocite)\*?(?:\[[^\]]*\])*\{([^}]*)\}")
-_RW_BOUNDARY_RE = re.compile(r"\\section\*?\{([^}]*)\}|\\appendix\b|\\end\{document\}")
+_RW_BOUNDARY_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{([^}]*)\}|\\appendix\b|\\begin\{appendices\}|\\end\{document\}")
 _RW_SECTION_RE = re.compile(r"\b(?:intro(?:duction)?|related\s+work|prior\s+work|background|literature)\b|引言|相关工作|背景", re.I)
 _WORD_RE = re.compile(r"[a-zA-Z0-9_]{3,}|[\u4e00-\u9fff]{2,}")
 _STOP = frozenset({"the", "and", "for", "with", "that", "this", "from", "are", "was", "have", "not", "paper", "section"})
@@ -92,9 +91,25 @@ def related_work_sha(text: str) -> str:
         if m.group(1) is not None and _RW_SECTION_RE.search(m.group(1)):
             end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
             parts.append(text[m.start() : end])
-    keys = sorted({k.strip() for grp in _CITE_RE.findall(text) for k in grp.split(",") if k.strip()})
+    keys = sorted(set(latex_text.cite_keys(text)))
     payload = ("\n".join(parts) if parts else text[:6000]) + "\n" + ",".join(keys)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _hash_figure_assets(target: Path, pages_dir: Path) -> tuple[str, list[str]]:
+    """Hash rendered page PNGs and referenced graphics assets so figure-only rounds change the review stamp."""
+    h = hashlib.sha256()
+    page_files = sorted(pages_dir.glob("page-*.png")) if pages_dir.is_dir() else []
+    rel_pages = [f"{pages_dir.name}/{p.name}" for p in page_files]
+    for pf in page_files:
+        h.update(pf.name.encode("utf-8") + b"\0" + pf.read_bytes())
+    base = target.parent if target.is_file() else target
+    fig_dir = base / "figures"
+    if fig_dir.is_dir():
+        for fp in sorted(fig_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in {".pdf", ".png", ".svg", ".jpg", ".jpeg"}:
+                h.update(fp.relative_to(base).as_posix().encode("utf-8") + b"\0" + fp.read_bytes())
+    return (h.hexdigest()[:16] if (page_files or (fig_dir.is_dir() and any(fig_dir.rglob("*")))) else ""), rel_pages
 
 
 def _copy_bibs(target: Path, bundle_dir: Path) -> list[str]:
@@ -190,14 +205,17 @@ def prepare_blank_bundle(
                 subprocess.run(["pdftoppm", "-png", "-r", str(dpi), str(eff_pdf), str(pages_dir / "page")], check=False, capture_output=True)
                 rendered_pages = len(list(pages_dir.glob("page-*.png")))
 
+    fig_sha, page_imgs = _hash_figure_assets(target, pages_dir)
     manifest = {
         "bundle_dir": str(bundle_dir),
         "manuscript_file": str(manuscript_path),
         "manuscript_sha256": digest,
         "rw_sha256": rw_digest,
+        "figures_sha256": fig_sha,
         "bib_files": bib_files,
         "source_files": source_files,
         "pages_dir": str(pages_dir),
+        "page_images": page_imgs,
         "rendered_pages": rendered_pages,
         "dpi": dpi,
     }
@@ -377,10 +395,15 @@ def _taste_header() -> str:
     return f"\n\nScientific Taste Constitution (apply rigorously):\n{block}\n" if block else ""
 
 
-def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated", focus: str = "") -> str:
+def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated", focus: str = "", page_images: list[str] | None = None) -> str:
+    vis_clause = (
+        f"Rendered manuscript pages are present in the isolated directory ({', '.join(page_images[:12])}); inspect figures/tables visually before judging.\n"
+        if page_images
+        else "No compiled PDF page images were available in this bundle; state explicitly if figure clarity could not be verified.\n"
+    )
     return (
         f"You are an independent blind {venue} reviewer (persona={persona}). Evaluate ONLY the manuscript below.\n"
-        f"{_REVIEWER_ENV_BOUNDARY}"
+        f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}"
         "Apply readable clinical precision: flag both salesmanship/hype and opaque jargon; reward plain, exact causal mechanism and candid failure boundaries.\n"
         f"{_taste_header()}"
         f"{f'Extra focus: {focus}' if focus else ''}\n"
@@ -405,10 +428,15 @@ def build_pitch_prompt(excerpt: str, *, venue: str = "ICML", image_name: str = "
     )
 
 
-def build_compare_prompt(text_a: str, text_b: str, *, venue: str = "ICML", focus: str = "") -> str:
+def build_compare_prompt(text_a: str, text_b: str, *, venue: str = "ICML", focus: str = "", pages_a: list[str] | None = None, pages_b: list[str] | None = None) -> str:
+    vis_clause = (
+        f"Rendered page images are staged under A ({', '.join(pages_a[:8])}) and B ({', '.join(pages_b[:8])}); inspect both visually so figure improvements count.\n"
+        if (pages_a or pages_b)
+        else "No compiled PDF page images were staged; compare texts only and note that figures were not visually inspected.\n"
+    )
     return (
         f"Blind side-by-side {venue} comparison of Manuscript A vs Manuscript B. Prefer readable clinical precision AND strict factual soundness (penalize both hype and dense jargon).\n"
-        f"{_REVIEWER_ENV_BOUNDARY}"
+        f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}"
         "Answer two explicit checks regardless of winner:\n"
         "- `simpler`: which draft conveys the same findings & evidence with less length, fewer caveats/terms, or fewer side-tables (`A|B|same`; pick `same` if the shorter draft dropped real evidence).\n"
         "- `soundness_regression_in`: which draft lost correctness, dropped a needed control/scope bound, or claimed more than its evidence supports (`none|A|B`).\n"
@@ -433,7 +461,7 @@ def build_code_audit_prompt(*, venue: str = "ICML", with_paper: bool = False, fi
         f"You are auditing the experiment code and result files behind an ML paper for {venue} under `code/` in the current directory.\n"
         f"{_REVIEWER_ENV_BOUNDARY}"
         f"Available files (first 40): {files_preview}\n"
-        "Check these 9 high-damage failure classes (most damaging first):\n"
+        "Check these 11 high-damage failure classes (most damaging first):\n"
         "1. Leakage (train/test/tuning overlap, future info, full-dataset preprocessing).\n"
         "2. Unfair comparison (mismatched budgets/tuning/operating points, missing trivial baseline).\n"
         "3. Metric errors (wrong averaging axis/denominator, dropped failures, best-of-N reported as mean).\n"
@@ -443,6 +471,8 @@ def build_code_audit_prompt(*, venue: str = "ICML", with_paper: bool = False, fi
         "7. Silent failures (caught exceptions dropping samples, NaNs->0, asymmetric truncation).\n"
         "8. Two paths (`--smoke` mocking/skipping full path; diverging reference vs table-generating code).\n"
         "9. Hidden winning controls (a baseline/control in results beating the presented main method).\n"
+        "10. Method-to-code parity (every equation, module, and hyperparameter described in paper.tex must map to exact code lines; flag missing or differing implementations).\n"
+        "11. Scoring symmetry (verify main method and every baseline pass through identical scoring scripts, metric settings, judge prompts/inputs, and evaluation splits).\n"
         f"{paper_clause}"
         "For every issue include `pattern` (how to grep for the whole class) and `smoke_assertion` (1-line check).\n"
         "Return STRICT JSON only:\n"
@@ -573,8 +603,6 @@ def run_compare(
     rounds: int = 3, max_rounds: int = 5, adaptive: bool = True, seed: int = 42, focus: str = "", timeout: int = 240,
     runner=None, dry_run: bool = False,
 ) -> dict:
-    cand_txt, cand_sha, _ = collect_manuscript(candidate)
-    base_txt, base_sha, _ = collect_manuscript(baseline)
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
     first_n = max(1, rounds)
@@ -582,44 +610,65 @@ def run_compare(
     trials: list[dict] = []
     wins_cand = wins_base = ties = regressions = simpler_cand = 0
 
-    def _run_one(idx: int, iso_dir: Path) -> None:
-        nonlocal wins_cand, wins_base, ties, regressions, simpler_cand
-        swapped = bool(rng.getrandbits(1))
-        a_txt, b_txt = (cand_txt, base_txt) if not swapped else (base_txt, cand_txt)
-        prompt = build_compare_prompt(a_txt, b_txt, venue=venue, focus=focus)
-        if dry_run:
-            trials.append({"round": idx, "swapped": swapped, "dry_run": True})
-            return
-        ok, raw = _call_reviewer(prompt, cwd=iso_dir, model=model, effort=effort, out_file=out_dir / f"cmp_{idx}.json", timeout=timeout, runner=runner)
-        parsed = extract_json_payload(raw) if ok else None
-        if not parsed:
-            trials.append({"round": idx, "swapped": swapped, "ok": False, "error": raw[:200]})
-            return
-
-        def _unmap(lbl: str, default: str = "tie") -> str:
-            u = str(lbl or default).strip().upper()
-            if u == "A":
-                return "candidate" if not swapped else "baseline"
-            if u == "B":
-                return "baseline" if not swapped else "candidate"
-            return default
-
-        w = _unmap(parsed.get("winner"), "tie")
-        reg = _unmap(parsed.get("soundness_regression_in"), "none") if str(parsed.get("soundness_regression_in", "none")).lower() != "none" else "none"
-        simp = _unmap(parsed.get("simpler"), "same") if str(parsed.get("simpler", "same")).lower() != "same" else "same"
-        wins_cand += int(w == "candidate")
-        wins_base += int(w == "baseline")
-        ties += int(w == "tie")
-        regressions += int(reg == "candidate")
-        simpler_cand += int(simp == "candidate")
-        trials.append({
-            "round": idx, "ok": True, "swapped": swapped, "winner": w,
-            "soundness_regression": reg, "simpler": simp, "reasons": _as_str_list(parsed.get("reasons")),
-        })
-
     with rds_profile.isolated_temp_dir("rds_iso_cmp_") as iso_dir:
+        cand_m = prepare_blank_bundle(candidate, out_dir=iso_dir / "_cand", dpi=120)
+        base_m = prepare_blank_bundle(baseline, out_dir=iso_dir / "_base", dpi=120)
+        cand_txt = Path(cand_m["manuscript_file"]).read_text(encoding="utf-8", errors="replace")[:120_000]
+        base_txt = Path(base_m["manuscript_file"]).read_text(encoding="utf-8", errors="replace")[:120_000]
+        cand_sha, base_sha = str(cand_m["manuscript_sha256"]), str(base_m["manuscript_sha256"])
+        cand_fsha, base_fsha = str(cand_m.get("figures_sha256") or ""), str(base_m.get("figures_sha256") or "")
+
+        def _stage_pages(round_dir: Path, src_pages: Path, side: str) -> list[str]:
+            dst = round_dir / side
+            dst.mkdir(parents=True, exist_ok=True)
+            staged: list[str] = []
+            for pf in sorted(src_pages.glob("page-*.png")):
+                shutil.copy2(pf, dst / pf.name)
+                staged.append(f"{side}/{pf.name}")
+            return staged
+
+        def _run_one(idx: int) -> None:
+            nonlocal wins_cand, wins_base, ties, regressions, simpler_cand
+            swapped = bool(rng.getrandbits(1))
+            a_txt, b_txt = (cand_txt, base_txt) if not swapped else (base_txt, cand_txt)
+            rdir = iso_dir / f"r{idx}"
+            rdir.mkdir(parents=True, exist_ok=True)
+            a_src = Path(cand_m["pages_dir"] if not swapped else base_m["pages_dir"])
+            b_src = Path(base_m["pages_dir"] if not swapped else cand_m["pages_dir"])
+            pa, pb = _stage_pages(rdir, a_src, "A"), _stage_pages(rdir, b_src, "B")
+            prompt = build_compare_prompt(a_txt, b_txt, venue=venue, focus=focus, pages_a=pa, pages_b=pb)
+            if dry_run:
+                trials.append({"round": idx, "swapped": swapped, "dry_run": True, "pages_a": len(pa), "pages_b": len(pb)})
+                return
+            ok, raw = _call_reviewer(prompt, cwd=rdir, model=model, effort=effort, out_file=out_dir / f"cmp_{idx}.json", timeout=timeout, runner=runner)
+            parsed = extract_json_payload(raw) if ok else None
+            if not parsed:
+                trials.append({"round": idx, "swapped": swapped, "ok": False, "error": raw[:200]})
+                return
+
+            def _unmap(lbl: str, default: str = "tie") -> str:
+                u = str(lbl or default).strip().upper()
+                if u == "A":
+                    return "candidate" if not swapped else "baseline"
+                if u == "B":
+                    return "baseline" if not swapped else "candidate"
+                return default
+
+            w = _unmap(parsed.get("winner"), "tie")
+            reg = _unmap(parsed.get("soundness_regression_in"), "none") if str(parsed.get("soundness_regression_in", "none")).lower() != "none" else "none"
+            simp = _unmap(parsed.get("simpler"), "same") if str(parsed.get("simpler", "same")).lower() != "same" else "same"
+            wins_cand += int(w == "candidate")
+            wins_base += int(w == "baseline")
+            ties += int(w == "tie")
+            regressions += int(reg == "candidate")
+            simpler_cand += int(simp == "candidate")
+            trials.append({
+                "round": idx, "ok": True, "swapped": swapped, "winner": w,
+                "soundness_regression": reg, "simpler": simp, "reasons": _as_str_list(parsed.get("reasons")),
+            })
+
         for idx in range(1, first_n + 1):
-            _run_one(idx, iso_dir)
+            _run_one(idx)
         counts = {
             "candidate": wins_cand, "baseline": wins_base, "tie": ties,
             "candidate_soundness_regressions": regressions, "candidate_simpler": simpler_cand,
@@ -630,7 +679,7 @@ def run_compare(
             verdict, reason = pairwise_verdict(counts, first_n=first_n, max_n=cap_n)
             if verdict == "need_more" and adaptive and cap_n > first_n:
                 for idx in range(first_n + 1, cap_n + 1):
-                    _run_one(idx, iso_dir)
+                    _run_one(idx)
                 counts = {
                     "candidate": wins_cand, "baseline": wins_base, "tie": ties,
                     "candidate_soundness_regressions": regressions, "candidate_simpler": simpler_cand,
@@ -639,8 +688,9 @@ def run_compare(
 
     res = {
         "mode": "compare", "verdict": verdict, "reason": reason,
-        "candidate_sha": cand_sha, "baseline_sha": base_sha, "isolated_cwd": True,
-        "counts": counts, "trials": trials,
+        "candidate_sha": cand_sha, "baseline_sha": base_sha,
+        "candidate_figures_sha": cand_fsha, "baseline_figures_sha": base_fsha,
+        "isolated_cwd": True, "counts": counts, "trials": trials,
     }
     (out_dir / "compare_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return res
@@ -719,14 +769,16 @@ def run_panel(
         personas.append(("strict", cm, "cross_family"))
 
     with rds_profile.isolated_temp_dir("rds_iso_panel_") as iso_dir:
-        manifest = prepare_blank_bundle(target, out_dir=iso_dir, dpi=72)
+        manifest = prepare_blank_bundle(target, out_dir=iso_dir, dpi=120)
         text = Path(manifest["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
         if len(text) > 120_000:
             text = text[:120_000] + "\n\n[TRUNCATED]"
-        sha, rw_sha, srcs = str(manifest["manuscript_sha256"]), str(manifest["rw_sha256"]), list(manifest["source_files"])
+        sha, rw_sha, fig_sha, srcs = str(manifest["manuscript_sha256"]), str(manifest["rw_sha256"]), str(manifest.get("figures_sha256") or ""), list(manifest["source_files"])
+        page_imgs = list(manifest.get("page_images") or [])
         if dry_run:
             res = {
                 "mode": "review", "dry_run": True, "isolated_cwd": True, "manuscript_sha": sha, "rw_sha256": rw_sha,
+                "figures_sha256": fig_sha, "rendered_pages": len(page_imgs),
                 "bib_files": manifest["bib_files"], "sources": srcs, "personas": [p[0] for p in personas], "lineage": lineage_info,
             }
             (out_dir / "panel_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -734,12 +786,12 @@ def run_panel(
 
         reviews = []
         for persona, mdl, slot in personas:
-            prompt = build_prompt(text, venue=venue, persona=persona, focus=focus)
+            prompt = build_prompt(text, venue=venue, persona=persona, focus=focus, page_images=page_imgs)
             ok, raw = _call_reviewer(prompt, cwd=iso_dir, model=mdl, effort=effort, out_file=out_dir / f"review_{persona}.json", timeout=timeout, runner=runner)
             parsed = extract_json_payload(raw) if ok else None
             norm = _normalize_review(parsed, persona) if parsed else None
             if norm:
-                norm.update(ok=True, model_used=mdl, family_slot=slot, manuscript_sha=sha, rw_sha256=rw_sha)
+                norm.update(ok=True, model_used=mdl, family_slot=slot, manuscript_sha=sha, rw_sha256=rw_sha, figures_sha256=fig_sha)
                 reviews.append(norm)
             else:
                 reviews.append({"persona": persona, "ok": False, "model_used": mdl, "family_slot": slot, "error": raw[:300]})
@@ -751,6 +803,8 @@ def run_panel(
         "isolated_cwd": True,
         "manuscript_sha": sha,
         "rw_sha256": rw_sha,
+        "figures_sha256": fig_sha,
+        "rendered_pages": len(page_imgs),
         "sources": srcs,
         "consensus_score_6": round(sum(ok_scores) / len(ok_scores), 2) if ok_scores else None,
         "lineage": lineage_info,
