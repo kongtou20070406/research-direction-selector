@@ -475,9 +475,10 @@ def _cmd_sync(rest: list[str] | None = None) -> int:
 def _cmd_ask(rest: list[str]) -> int:
     """One-shot low-friction wrapper over dispatch_gpt.py (inline prompt, auto repo, read-only default)."""
     if not rest or rest[0] in ("-h", "--help"):
-        print('Usage: rds ask [--model auto:coding|auto:review|...] [--write path1,path2] [--verify "cmd"] [--repo DIR] [--timeout SEC] "<prompt>"')
+        print('Usage: rds ask [--model auto:coding|auto:review|...] [--write path1,path2] [--verify "cmd"] [--repo DIR] [--timeout SEC] [--idle-timeout SEC] [--allow-dirty] "<prompt>"')
         return 0
-    model = verify = repo_arg = timeout = ""
+    model = verify = repo_arg = timeout = idle_timeout = ""
+    allow_dirty = False
     writes: list[str] = []
     prompt_parts: list[str] = []
     i = 0
@@ -494,6 +495,10 @@ def _cmd_ask(rest: list[str]) -> int:
             repo_arg, i = rest[i + 1], i + 2
         elif tok == "--timeout" and i + 1 < len(rest):
             timeout, i = rest[i + 1], i + 2
+        elif tok == "--idle-timeout" and i + 1 < len(rest):
+            idle_timeout, i = rest[i + 1], i + 2
+        elif tok == "--allow-dirty":
+            allow_dirty, i = True, i + 1
         else:
             prompt_parts.append(tok)
             i += 1
@@ -520,6 +525,10 @@ def _cmd_ask(rest: list[str]) -> int:
         argv.extend(["--verify-cmd", verify])
     if timeout:
         argv.extend(["--timeout", timeout])
+    if idle_timeout:
+        argv.extend(["--idle-timeout", idle_timeout])
+    if allow_dirty:
+        argv.append("--allow-dirty")
     try:
         return _load_script("dispatch_gpt").main(argv)
     finally:

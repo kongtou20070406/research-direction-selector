@@ -1,0 +1,213 @@
+"""Tests for RDS v8.18.1: streaming idle/stall watchdog, timeout=0 unlimited streaming, and read-only parallel dirty-tree tolerance."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT / "scripts"), str(ROOT / "skills" / "research-gate" / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import dispatch_gpt  # noqa: E402
+import rds_cli  # noqa: E402
+import rds_profile  # noqa: E402
+
+
+def _py_cmd(code: str) -> list[str]:
+    return [sys.executable, "-E", "-s", "-X", "utf8", "-B", "-u", "-c", code]
+
+
+def test_streaming_watchdog_keeps_active_process_alive_beyond_idle_window_with_unlimited_timeout():
+    # Streams 8 ticks spaced 0.12s apart (~0.96s total) while idle_timeout=0.45s and timeout=0 (unlimited).
+    script = (
+        "import sys, time\n"
+        "for i in range(8):\n"
+        "    print(f'tick-{i}', flush=True)\n"
+        "    time.sleep(0.12)\n"
+        "print('DONE', flush=True)\n"
+    )
+    t0 = time.monotonic()
+    proc = rds_profile.run_subprocess_with_watchdog(
+        _py_cmd(script),
+        timeout=0,
+        idle_timeout=0.45,
+        poll_interval=0.04,
+    )
+    elapsed = time.monotonic() - t0
+    assert proc.returncode == 0
+    assert "tick-0" in proc.stdout and "tick-7" in proc.stdout and "DONE" in proc.stdout
+    assert elapsed >= 0.7
+
+
+def test_streaming_watchdog_kills_silent_stall_before_wall_cap():
+    # Prints one initial line then hangs silently; idle_timeout=0.35s must kill it well before wall timeout=20s.
+    script = "import time\nprint('started', flush=True)\ntime.sleep(20)\n"
+    t0 = time.monotonic()
+    with pytest.raises(rds_profile.IdleTimeoutExpired) as exc_info:
+        rds_profile.run_subprocess_with_watchdog(
+            _py_cmd(script),
+            timeout=20,
+            idle_timeout=0.35,
+            poll_interval=0.04,
+        )
+    elapsed = time.monotonic() - t0
+    assert isinstance(exc_info.value, subprocess.TimeoutExpired)
+    assert "stalled" in str(exc_info.value)
+    assert elapsed < 4.0
+
+
+def test_streaming_watchdog_enforces_explicit_wall_timeout_even_when_streaming():
+    # Continuously outputs so idle watchdog never trips, but wall timeout=0.5s must still terminate it.
+    script = (
+        "import time\n"
+        "for i in range(100):\n"
+        "    print(f'alive-{i}', flush=True)\n"
+        "    time.sleep(0.05)\n"
+    )
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        rds_profile.run_subprocess_with_watchdog(
+            _py_cmd(script),
+            timeout=0.5,
+            idle_timeout=10.0,
+            poll_interval=0.04,
+        )
+    assert not isinstance(exc_info.value, rds_profile.IdleTimeoutExpired)
+
+
+def test_streaming_watchdog_resets_on_heartbeat_file_updates(tmp_path):
+    hb = tmp_path / "reply.txt"
+    script = (
+        "from pathlib import Path; import sys, time\n"
+        "p = Path(sys.argv[1])\n"
+        "for i in range(7):\n"
+        "    p.write_text(f'chunk-{i}\\n', encoding='utf-8')\n"
+        "    time.sleep(0.12)\n"
+    )
+    proc = rds_profile.run_subprocess_with_watchdog(
+        [*_py_cmd(script), str(hb)],
+        timeout=0,
+        idle_timeout=0.45,
+        heartbeat_files=(hb,),
+        poll_interval=0.04,
+    )
+    assert proc.returncode == 0
+    assert hb.read_text(encoding="utf-8").strip() == "chunk-6"
+
+
+def _init_dirty_git_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+    (repo / "base.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    # Simulate a parallel session with uncommitted edits + cache residue.
+    (repo / "parallel_wip.py").write_text("wip = True\n", encoding="utf-8")
+    cache_dir = repo / "__pycache__"
+    cache_dir.mkdir()
+    (cache_dir / "stale.pyc").write_bytes(b"pyc")
+    return repo
+
+
+def test_dispatch_worker_readonly_tolerates_parallel_dirty_tree_while_write_refuses(tmp_path):
+    repo = _init_dirty_git_repo(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd, **kw):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="READONLY_OK", stderr="")
+
+    # 1. Read-only mode tolerates parallel dirty tree and cache residue.
+    ro = dispatch_gpt.dispatch_worker(
+        repo=repo,
+        task_id="ro1",
+        prompt="inspect code",
+        model="m",
+        sandbox="read-only",
+        timeout=0,
+        idle_timeout=120,
+        runner=fake_runner,
+    )
+    assert ro["ok"] is True
+    assert ro["returncode"] == 0
+    assert ro["reply"] == "READONLY_OK"
+    assert "parallel_wip.py" in ro["preexisting_dirty"]
+    assert len(calls) == 1
+
+    # 2. Workspace-write refuses dirty tree BEFORE invoking worker (zero tokens burned).
+    wr_blocked = dispatch_gpt.dispatch_worker(
+        repo=repo,
+        task_id="wr1",
+        prompt="edit code",
+        model="m",
+        sandbox="workspace-write",
+        allow=["base.py"],
+        runner=fake_runner,
+    )
+    assert wr_blocked["ok"] is False
+    assert wr_blocked["returncode"] == 2
+    assert "dirty tree" in wr_blocked["stderr"]
+    assert len(calls) == 1  # runner was NOT called
+
+    # 3. Explicit allow_dirty=True lets workspace-write proceed (though acceptance gate still enforces scope/cache).
+    wr_optin = dispatch_gpt.dispatch_worker(
+        repo=repo,
+        task_id="wr2",
+        prompt="edit code",
+        model="m",
+        sandbox="workspace-write",
+        allow_dirty=True,
+        runner=fake_runner,
+    )
+    assert len(calls) == 2
+    assert wr_optin["returncode"] == 0
+
+
+def test_defaults_cli_forwarding_and_openai_http_zero_timeout(tmp_path, monkeypatch):
+    assert rds_profile.DEFAULT_EXEC_TIMEOUT == 1800
+    assert rds_profile.DEFAULT_IDLE_TIMEOUT == 300
+
+    # Verify openai-http converts timeout=0 to idle_timeout instead of passing 0s socket timeout.
+    seen_timeouts: list[float | int | None] = []
+
+    def fake_http(prompt, *, model, sandbox, out_file, timeout):
+        seen_timeouts.append(timeout)
+        return subprocess.CompletedProcess(["openai-http", model], 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(rds_profile, "_run_openai_http", fake_http)
+    rds_profile.run_agent_exec(
+        ["codex", "exec", "-"],
+        prompt="hi",
+        cwd=tmp_path,
+        model="m",
+        out_file=tmp_path / "out.txt",
+        timeout=0,
+        idle_timeout=120,
+        runner=None,
+        backend="openai-http",
+    )
+    assert seen_timeouts == [120]
+
+    # Verify rds ask forwards --timeout, --idle-timeout, and --allow-dirty cleanly.
+    captured_argv: list[str] = []
+
+    class _FakeDisp:
+        @staticmethod
+        def main(argv):
+            captured_argv.extend(argv)
+            return 0
+
+    monkeypatch.setattr(rds_cli, "_load_script", lambda name: _FakeDisp if name == "dispatch_gpt" else None)
+    rc = rds_cli._cmd_ask(["--repo", str(tmp_path), "--timeout", "0", "--idle-timeout", "120", "--allow-dirty", "check", "all"])
+    assert rc == 0
+    assert "--timeout" in captured_argv and captured_argv[captured_argv.index("--timeout") + 1] == "0"
+    assert "--idle-timeout" in captured_argv and captured_argv[captured_argv.index("--idle-timeout") + 1] == "120"
+    assert "--allow-dirty" in captured_argv
