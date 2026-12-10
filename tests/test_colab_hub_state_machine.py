@@ -396,18 +396,18 @@ class ColabHubStateMachine(RuleBasedStateMachine):
         old_pid = target["runner_pid"]
         orig_run = subprocess.run
         orig_kill = getattr(os, "kill", None)
+        killed_pids: list[int] = []
 
         def fake_subproc_run(cmd, *a, **kw):
             if isinstance(cmd, list) and cmd and cmd[0] == "taskkill":
                 if old_pid:
                     self.live_pids.discard(int(old_pid))
-                    self.stale_watchers.append((jid, int(old_pid)))
+                    killed_pids.append(int(old_pid))
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return orig_run(cmd, *a, **kw)
 
         def fake_os_kill(pid, _sig):
-            self.live_pids.discard(int(pid))
-            self.stale_watchers.append((jid, int(pid)))
+            killed_pids.append(int(pid))
 
         subprocess.run = fake_subproc_run
         if orig_kill is not None:
@@ -418,6 +418,12 @@ class ColabHubStateMachine(RuleBasedStateMachine):
             subprocess.run = orig_run
             if orig_kill is not None:
                 os.kill = orig_kill
+        after_job = {j["id"]: j for j in self._jobs()}.get(jid)
+        for kpid in killed_pids:
+            # On POSIX, _cancel(defer_signal=True) leaves runner_pid owning the job until SIGTERM handling finishes.
+            if not after_job or after_job["status"] != "running" or after_job["runner_pid"] != kpid:
+                self.live_pids.discard(kpid)
+                self.stale_watchers.append((jid, kpid))
         self.unacked_detach.pop(jid, None)
 
     @rule(idx=st.integers(min_value=0, max_value=20))
