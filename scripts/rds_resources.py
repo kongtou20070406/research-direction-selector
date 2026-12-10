@@ -457,15 +457,27 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
         ap.add_argument("--owner", default="")
         ap.add_argument("--ttl-min", type=int, default=180)
         ap.add_argument("--reserve", action="store_true")
+        ap.add_argument("--wait", action="store_true", help="Join thundering-herd-proof FIFO wait queue until a clean slot frees up")
+        ap.add_argument("--wait-timeout-min", type=float, default=60.0)
+        ap.add_argument("--poll-sec", type=float, default=10.0)
+        ap.add_argument("--settle-sec", type=float, default=3.0)
         ap.add_argument("--allow-shared", action="store_true")
         ap.add_argument("--repo", type=Path, default=None)
         ap.add_argument("--json", action="store_true")
         a = ap.parse_args(rest)
-        res = cf.preflight_compute(
-            min_vram_gb=a.min_vram_gb, min_ram_gb=a.min_ram_gb, gpus_needed=a.gpus,
-            host=a.host, task=a.task, owner=a.owner, ttl_min=a.ttl_min,
-            reserve=a.reserve, allow_shared=a.allow_shared, repo_root=a.repo,
-        )
+        if a.wait:
+            res = cf.wait_for_compute(
+                min_vram_gb=a.min_vram_gb, min_ram_gb=a.min_ram_gb, gpus_needed=a.gpus,
+                host=a.host, task=a.task, owner=a.owner, ttl_min=a.ttl_min,
+                wait_timeout_min=a.wait_timeout_min, poll_sec=a.poll_sec, settle_sec=a.settle_sec,
+                allow_shared=a.allow_shared, repo_root=a.repo,
+            )
+        else:
+            res = cf.preflight_compute(
+                min_vram_gb=a.min_vram_gb, min_ram_gb=a.min_ram_gb, gpus_needed=a.gpus,
+                host=a.host, task=a.task, owner=a.owner, ttl_min=a.ttl_min,
+                reserve=a.reserve, allow_shared=a.allow_shared, repo_root=a.repo,
+            )
         if a.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -484,6 +496,23 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
         res = cf.release_slot(a.key)
         print(json.dumps(res, ensure_ascii=False) if a.json else f"RELEASED {res['released']} lease(s) for {a.key}")
         return 0
+    if cmd == "queue":
+        ap = argparse.ArgumentParser(prog="rds resources queue", description="Inspect or cancel FIFO compute wait-queue tickets.")
+        ap.add_argument("--cancel", default="", help="Cancel a queued ticket by ticket_id or owner")
+        ap.add_argument("--json", action="store_true")
+        a = ap.parse_args(rest)
+        if a.cancel:
+            res = cf.cancel_ticket(a.cancel)
+            print(json.dumps(res, ensure_ascii=False) if a.json else f"CANCELLED {res['cancelled']} ticket(s) for {a.cancel}")
+            return 0
+        q = cf.load_queue()
+        if a.json:
+            print(json.dumps({"queue": q}, ensure_ascii=False, indent=2))
+        else:
+            print(f"COMPUTE QUEUE ({len(q)} waiting)")
+            for i, t in enumerate(q, 1):
+                print(f"  #{i} {t['ticket_id']} owner={t['owner']} host={t['host']} gpus={t['gpus']} vram>={t['min_vram_gb']}GB task={t['task']}")
+        return 0
     ap = argparse.ArgumentParser(prog="rds resources leases", description="List active compute leases.")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(rest)
@@ -494,7 +523,7 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
-    if raw and raw[0] in ("fleet", "preflight", "release", "leases"):
+    if raw and raw[0] in ("fleet", "preflight", "release", "leases", "queue"):
         return _main_fleet_subcommand(raw)
     ap = argparse.ArgumentParser(description="Auto-probe device hardware, multi-host SSH fleet preflight (`fleet|preflight|release|leases`), optional throughput bench, and stage timing summary.")
     ap.add_argument("--json", action="store_true")

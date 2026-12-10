@@ -83,7 +83,7 @@ rds flow <falsify|split|verify|panel|map> # Headless multi-agent workflows over 
 rds program <check|rollup|split|seal-run|align|calibrate> # 4-state proposition DAG, GOAL split, north-star drift align & sealed run_spec (`--eval-file`)
 rds probe [--train/--eval|--check-stall-history] # Data shortcut, tuning-stall, OOF & TABLE_PLAN probe
 rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN # Proofline 3x pre-run efficiency loop
-rds resources [fleet|preflight|leases|release] [--bench] [--json] # Local + remote SSH hardware/TFLOP/s probe & conflict-free GPU lease preflight
+rds resources [fleet|preflight|queue|leases|release] [--bench] [--json] # Local + remote SSH hardware/TFLOP/s probe & FIFO conflict-free GPU lease preflight
 rds cadence [target] [--json]       # Optional HoloCadence-1D non-blocking paragraph cadence advisory
 rds plain [file] [--mode chat|prose] [--json] # 0-token plain-language chat (A/B options) & 27 machine-draft habits checker
 rds migrate [dir] [--report-json|--apply] # Inspect or safely migrate a legacy project to RDS v8.2
