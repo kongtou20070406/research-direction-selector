@@ -357,6 +357,18 @@ def _normalize_review(obj: dict, persona: str) -> dict | None:
     summary = str(obj.get("summary") or "").strip()
     strengths = _as_str_list(obj.get("strengths"))
     weaknesses = _as_str_list(obj.get("weaknesses"))
+    peak = str(obj.get("peak_contribution") or "").strip()
+    buried = _as_str_list(obj.get("buried_assets"))
+    amplifies = []
+    for a in (obj.get("amplify_moves") or []):
+        if isinstance(a, dict) and str(a.get("action") or "").strip():
+            lv = str(a.get("lever") or "framing").lower()
+            amplifies.append({
+                "lever": lv if lv in {"framing", "exhibit", "contrast", "scope"} else "framing",
+                "location": str(a.get("location") or "").strip(),
+                "action": str(a.get("action") or "").strip(),
+                "why_5_to_6": str(a.get("why_5_to_6") or "").strip(),
+            })
     if not (summary or strengths or weaknesses or blockers):
         return None
     return {
@@ -365,28 +377,46 @@ def _normalize_review(obj: dict, persona: str) -> dict | None:
         "confidence": int(obj.get("confidence") or 3),
         "claim_alignment": str(obj.get("claim_alignment") or "partial").lower(),
         "summary": summary,
+        "peak_contribution": peak,
         "strengths": strengths,
         "weaknesses": weaknesses,
+        "buried_assets": buried,
+        "amplify_moves": amplifies,
         "blockers": blockers,
         "manuscript_sha": str(obj.get("manuscript_sha") or ""),
     }
 
 
 def build_triage(reviews: list[dict]) -> dict:
-    """Split blockers into [EVIDENCE] vs [STORY/PROSE] and recommend next gate."""
-    ev, prose = [], []
+    """Split defects (`[EVIDENCE]` vs `[STORY/PROSE]`) AND surface positive contribution-amplification moves."""
+    ev, prose, amplifies, buried = [], [], [], []
+    undersold = 0
     for r in reviews:
         if not r.get("ok"):
             continue
+        if str(r.get("claim_alignment") or "").lower() == "undersold":
+            undersold += 1
         for b in (r.get("blockers") or []):
             (ev if b.get("kind") == "evidence" else prose).append(b)
+        amplifies.extend(r.get("amplify_moves") or [])
+        buried.extend(r.get("buried_assets") or [])
     fatal_ev = [b for b in ev if b.get("severity") in ("fatal", "major")]
-    gate = "return_to_experiment_loop" if fatal_ev else ("prose_polish" if prose else "ready_to_freeze")
+    has_amp = bool(amplifies or buried or undersold)
+    gate = "return_to_experiment_loop" if fatal_ev else ("prose_polish" if (prose or has_amp) else "ready_to_freeze")
     return {
         "recommended_gate": gate,
+        "revision_order": ["amplify_first", "fix_blockers"] if has_amp else ["fix_blockers"],
         "evidence_blockers": ev,
         "prose_blockers": prose,
-        "counts": {"evidence": len(ev), "prose": len(prose), "fatal_or_major_evidence": len(fatal_ev)},
+        "amplify_moves": amplifies,
+        "buried_assets": list(dict.fromkeys(buried)),
+        "counts": {
+            "evidence": len(ev),
+            "prose": len(prose),
+            "fatal_or_major_evidence": len(fatal_ev),
+            "amplify_moves": len(amplifies),
+            "undersold": undersold,
+        },
     }
 
 
@@ -404,12 +434,15 @@ def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated",
     return (
         f"You are an independent blind {venue} reviewer (persona={persona}). Evaluate ONLY the manuscript below.\n"
         f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}"
-        "Apply readable clinical precision: flag both salesmanship/hype and opaque jargon; reward plain, exact causal mechanism and candid failure boundaries.\n"
+        "Apply readable clinical precision: flag both hype/overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete 4/6->5-6/6 amplification moves grounded strictly in evidence.\n"
         f"{_taste_header()}"
         f"{f'Extra focus: {focus}' if focus else ''}\n"
         "Return STRICT JSON only:\n"
-        '{"score_6": 1-6, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed", '
-        '"summary": "...", "strengths": [...], "weaknesses": [...], '
+        '{"score_6": 1-6, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+        '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
+        '"strengths": [...], "weaknesses": [...], '
+        '"buried_assets": ["verified result/insight hidden in appendix or weak clause that deserves promotion"], '
+        '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
         '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "location": "...", "issue": "...", "fix": "..."}], '
         '"sources_consulted": [...]}\n\n'
         f"--- MANUSCRIPT ---\n{text}\n--- END ---"
@@ -422,7 +455,8 @@ def build_pitch_prompt(excerpt: str, *, venue: str = "ICML", image_name: str = "
         f"Cold-read Gate 1 Pitch Check for {venue}. Read ONLY the Page-1 framing below and return STRICT JSON:\n"
         f"{_REVIEWER_ENV_BOUNDARY}{fig_line}"
         f"{_taste_header()}"
-        '{"plain_essence": "1-sentence core claim in your own words", "paper_shape": "...", "ready_to_draft": true|false, '
+        '{"plain_essence": "1-sentence core claim in your own words", "memorable_hook": "1-sentence sharpest counter-intuitive takeaway an AC remembers 24h later", '
+        '"strongest_angle": "highest-leverage tension to put on Page 1", "paper_shape": "...", "ready_to_draft": true|false, '
         '"exhibit_gaps": ["missing core proof/ablation/table"], "framing_risks": [...], "sources_consulted": [...]}\n\n'
         f"--- PAGE 1 ---\n{excerpt}\n--- END ---"
     )
@@ -437,13 +471,16 @@ def build_compare_prompt(text_a: str, text_b: str, *, venue: str = "ICML", focus
     return (
         f"Blind side-by-side {venue} comparison of Manuscript A vs Manuscript B. Prefer readable clinical precision AND strict factual soundness (penalize both hype and dense jargon).\n"
         f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}"
-        "Answer two explicit checks regardless of winner:\n"
+        "Answer four explicit checks regardless of winner:\n"
         "- `simpler`: which draft conveys the same findings & evidence with less length, fewer caveats/terms, or fewer side-tables (`A|B|same`; pick `same` if the shorter draft dropped real evidence).\n"
         "- `soundness_regression_in`: which draft lost correctness, dropped a needed control/scope bound, or claimed more than its evidence supports (`none|A|B`).\n"
+        "- `contribution_salience_winner`: which draft makes the verified central discovery/contribution sharper and more memorable WITHOUT inflating claims (`A|B|tie`).\n"
+        "- `contribution_dilution_in`: which draft diluted or buried its verified core contribution via defensive caveats or timid hedging (`none|A|B`).\n"
         f"{_taste_header()}"
         f"{f'Focus: {focus}' if focus else ''}\n"
         "Return STRICT JSON only:\n"
         '{"winner": "A|B|tie", "soundness_winner": "A|B|tie", "clarity_winner": "A|B|tie", '
+        '"contribution_salience_winner": "A|B|tie", "contribution_dilution_in": "none|A|B", '
         '"soundness_regression_in": "none|A|B", "simpler": "A|B|same", "reasons": [...], "sources_consulted": [...]}\n\n'
         f"=== MANUSCRIPT A ===\n{text_a}\n\n=== MANUSCRIPT B ===\n{text_b}\n=== END ==="
     )
@@ -497,21 +534,26 @@ def pairwise_verdict(votes: dict[str, int], *, first_n: int = 3, max_n: int = 5)
     t = int(votes.get("tie", 0))
     n = w + l + t
     regress = int(votes.get("candidate_soundness_regressions", 0))
+    dilutions = int(votes.get("candidate_contribution_dilutions", 0))
     simpler = int(votes.get("candidate_simpler", 0))
+    salience = int(votes.get("candidate_salience_wins", 0))
     tally = f"{w}W/{l}L/{t}T"
     if n < first_n:
         return "need_more", f"only {n} judge(s); need >= {first_n}"
     if regress * 2 > n:
         return "revert_soundness_regression", f"majority ({regress}/{n}) flagged soundness regression in candidate"
+    if dilutions * 2 > n:
+        return "revert_contribution_dilution", f"majority ({dilutions}/{n}) flagged contribution dilution in candidate"
     if w - l >= 2:
         return "keep_candidate", f"candidate ahead by >= 2 votes ({tally})"
     if l - w >= 2:
         return "keep_baseline", f"baseline ahead by >= 2 votes ({tally})"
     if n < max_n:
         return "need_more", f"inconclusive after {n} judges ({tally}); run up to {max_n}"
-    if simpler * 2 > n and regress == 0:
-        return "keep_candidate", f"tie after {n} judges ({tally}) broken by simplicity ({simpler}/{n} simpler, 0 regressions)"
-    return "keep_baseline", f"inconclusive after {n} judges ({tally}) without clean simplicity win ({simpler}/{n} simpler, {regress} reg)"
+    if (simpler * 2 > n or salience * 2 > n) and regress == 0 and dilutions == 0:
+        basis = f"{salience}/{n} sharper contribution" if salience * 2 > n else f"{simpler}/{n} simpler"
+        return "keep_candidate", f"tie after {n} judges ({tally}) broken by {basis} (0 regressions, 0 dilutions)"
+    return "keep_baseline", f"inconclusive after {n} judges ({tally}) without clean win ({simpler}/{n} simpler, {salience}/{n} salience, {regress} reg, {dilutions} dil)"
 
 
 def _call_reviewer(prompt: str, *, cwd: Path, model: str, effort: str, out_file: Path, timeout: int, runner=None) -> tuple[bool, str]:
@@ -608,7 +650,7 @@ def run_compare(
     first_n = max(1, rounds)
     cap_n = max(first_n, max_rounds) if adaptive else first_n
     trials: list[dict] = []
-    wins_cand = wins_base = ties = regressions = simpler_cand = 0
+    wins_cand = wins_base = ties = regressions = dilutions = simpler_cand = salience_cand = 0
 
     with rds_profile.isolated_temp_dir("rds_iso_cmp_") as iso_dir:
         cand_m = prepare_blank_bundle(candidate, out_dir=iso_dir / "_cand", dpi=120)
@@ -628,7 +670,7 @@ def run_compare(
             return staged
 
         def _run_one(idx: int) -> None:
-            nonlocal wins_cand, wins_base, ties, regressions, simpler_cand
+            nonlocal wins_cand, wins_base, ties, regressions, dilutions, simpler_cand, salience_cand
             swapped = bool(rng.getrandbits(1))
             a_txt, b_txt = (cand_txt, base_txt) if not swapped else (base_txt, cand_txt)
             rdir = iso_dir / f"r{idx}"
@@ -656,22 +698,31 @@ def run_compare(
 
             w = _unmap(parsed.get("winner"), "tie")
             reg = _unmap(parsed.get("soundness_regression_in"), "none") if str(parsed.get("soundness_regression_in", "none")).lower() != "none" else "none"
+            dil = _unmap(parsed.get("contribution_dilution_in"), "none") if str(parsed.get("contribution_dilution_in", "none")).lower() != "none" else "none"
             simp = _unmap(parsed.get("simpler"), "same") if str(parsed.get("simpler", "same")).lower() != "same" else "same"
+            sal = _unmap(parsed.get("contribution_salience_winner"), "tie")
             wins_cand += int(w == "candidate")
             wins_base += int(w == "baseline")
             ties += int(w == "tie")
             regressions += int(reg == "candidate")
+            dilutions += int(dil == "candidate")
             simpler_cand += int(simp == "candidate")
+            salience_cand += int(sal == "candidate")
             trials.append({
                 "round": idx, "ok": True, "swapped": swapped, "winner": w,
-                "soundness_regression": reg, "simpler": simp, "reasons": _as_str_list(parsed.get("reasons")),
+                "soundness_regression": reg, "contribution_dilution": dil,
+                "simpler": simp, "contribution_salience_winner": sal,
+                "reasons": _as_str_list(parsed.get("reasons")),
             })
 
         for idx in range(1, first_n + 1):
             _run_one(idx)
         counts = {
             "candidate": wins_cand, "baseline": wins_base, "tie": ties,
-            "candidate_soundness_regressions": regressions, "candidate_simpler": simpler_cand,
+            "candidate_soundness_regressions": regressions,
+            "candidate_contribution_dilutions": dilutions,
+            "candidate_simpler": simpler_cand,
+            "candidate_salience_wins": salience_cand,
         }
         if dry_run:
             verdict, reason = "dry_run", "dry run"
@@ -682,7 +733,10 @@ def run_compare(
                     _run_one(idx)
                 counts = {
                     "candidate": wins_cand, "baseline": wins_base, "tie": ties,
-                    "candidate_soundness_regressions": regressions, "candidate_simpler": simpler_cand,
+                    "candidate_soundness_regressions": regressions,
+                    "candidate_contribution_dilutions": dilutions,
+                    "candidate_simpler": simpler_cand,
+                    "candidate_salience_wins": salience_cand,
                 }
                 verdict, reason = pairwise_verdict(counts, first_n=first_n, max_n=cap_n)
 

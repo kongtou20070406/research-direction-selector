@@ -54,8 +54,13 @@ One idea per sentence (12–22 EN words / 15–28 Han chars), subject & verb upf
 - *Before*: `Although our exploratory prototype trails Baseline-B by 0.074 dB on single-frame denoising (requiring full frames, see §7), it stays competitive.`
 - *After*: `Across three seeds, the model uses 49% fewer MACs at 256x256 while remaining about 0.07 dB below Baseline-B (Table 2; input limits in §7).`
 
+**D. Amplify-First vs. Defensive Dilution**
+- *Before*: `We present a lightweight recurrent tweak. Restricted to synthetic chains (see §7), preliminary 3-seed checks beat baselines (Appendix Table 4).`
+- *After*: `Residual loops freeze beyond depth 4; removing input-echo lifts unseen 10-hop accuracy from 9.4% to 100% across 3 seeds (Fig. 1, Table 1; limits in §7).`
+
 ## Calm Revision Discipline
 
-- **Three Human Gates (max 2 rounds)**: (1) **Pitch**: `rds pitch --author-claim "..."`; (2) **Isolated Review & Code Audit**: run `rds review --mode code-audit --code <dir> --with-paper` before freezing `RESULTS.json`, then `rds review` (`paper.tex` + `.bib`, `rw_sha256` reuse), triaging `[EVIDENCE]` vs. `[STORY/PROSE]` and blocking `[science]` caveats without evidence changes (`--stage science`); (3) **Stage Lock & 3->5 Ratchet**: `rds verify --stage language` + `rds review --compare [old]` (`wins - losses >= 2`, 3->5 escalation, simplicity tie-break at 5 with 0 regressions; human decides keep/revert).
+- **Amplify-First (`拉长板先于消短板`)**: Before patching minor defects, (1) promote `buried_assets` (Appendix -> Fig. 1/Table 1), (2) sharpen causal contrast against prior failures, and (3) block defensive dilution (quarantine limits in §7; Gate 3 `revert_contribution_dilution` rejects watered-down drafts).
+- **Three Human Gates (max 2 rounds)**: (1) **Pitch**: `rds pitch --author-claim "..."` (`memorable_hook`/`strongest_angle`); (2) **Review & Code Audit**: `rds review --mode code-audit --code <dir> --with-paper` before freezing `RESULTS.json`, then `rds review` (`rw_sha256`), triaging `amplify_moves` + `[EVIDENCE]` vs. `[STORY/PROSE]` (`--stage science` blocks unbacked caveats); (3) **Stage Lock & 3->5 Ratchet**: `rds verify --stage language` + `rds review --compare [old]` (`wins - losses >= 2`, blocks soundness/dilution regressions, salience/simplicity tie-break at 5; human decides).
 - **Statistical selection hygiene**: Delete knobs/ablations only by paired-difference 95% CIs (same items & seeds), and confirm any swept headline once on held-out data or fresh seeds before freezing tables.
 - **Delete audit scars & keep load-bearing anchors**: Cut `locally archived` / `Card N`; verify rounded prose vs. tables (`0.074` -> `about 0.07 below`, never `within 0.07`); sync EN + ZH, then run a **30-second Page 1–2 cold-read** (central question, 3-step chain, `Claim == Evidence`, zero workflow leaks).

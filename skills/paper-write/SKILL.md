@@ -21,8 +21,8 @@ The lead model drafts and revises all prose directly (`Claim == Evidence`: reada
 
 ## 3. Review, Code Audit & Freeze (Gates 2–3)
 
-- **Gate 2 — True-isolated review & code-audit (max 2 rounds)**: `rds review` runs inside an isolated temp bundle (`paper.tex` + `.bib`) and stamps `rw_sha256` (`--check-rw-reuse`). Run `rds review --mode code-audit --code <dir> --with-paper` before freezing tables. Triage `[EVIDENCE]` (return to `research-gate`, freeze prose) vs. `[STORY/PROSE]` with the human.
-- **Gate 3 — 3->5 pairwise ratchet & freeze**: Run `rds review --compare [old]` (random `A/B`, keeps on `wins - losses >= 2`, auto-escalates `3 -> 5`, simplicity tie-break at 5 with 0 regressions; human decides). Freeze via `rds verify --no-sorry`, `rds review --mode freeze`, and 30s Page 1–2 cold-read.
+- **Gate 2 — True-isolated review, amplification & code-audit (max 2 rounds)**: `rds review` runs inside an isolated temp bundle (`paper.tex` + `.bib`) and stamps `rw_sha256` (`--check-rw-reuse`). Run `rds review --mode code-audit --code <dir> --with-paper` before freezing tables. Triage both **positive amplification (`amplify_moves` / `buried_assets` / `undersold` — execute first so revisions lift 4/6 -> 5–6/6 instead of defensively flattening)** and **defect blockers** (`[EVIDENCE]` -> return to `research-gate`, `[STORY/PROSE]` -> polish) with the human.
+- **Gate 3 — 3->5 pairwise ratchet & freeze**: Run `rds review --compare [old]` (random `A/B`, keeps on `wins - losses >= 2`, auto-escalates `3 -> 5`, blocks both `revert_soundness_regression` and `revert_contribution_dilution`, salience/simplicity tie-break at 5 with 0 regressions/dilutions; human decides). Freeze via `rds verify --no-sorry`, `rds review --mode freeze`, and 30s Page 1–2 cold-read.
 
 ## Read on Demand
 

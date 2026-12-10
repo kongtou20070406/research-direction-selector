@@ -421,8 +421,82 @@ def summarize_stage_timings(stages: list[dict[str, Any]], timing_records: list[d
     }
 
 
+def _main_fleet_subcommand(argv: list[str]) -> int:
+    import rds_compute_fleet as cf
+
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "fleet":
+        ap = argparse.ArgumentParser(prog="rds resources fleet", description="Probe local + configured/explicit SSH compute fleet capacity & TFLOP/s.")
+        ap.add_argument("--host", action="append", default=[], help="Extra SSH host alias or user@host (repeatable)")
+        ap.add_argument("--no-local", action="store_true")
+        ap.add_argument("--json", action="store_true")
+        a = ap.parse_args(rest)
+        fleet = cf.probe_fleet(extra_hosts=a.host, include_local=not a.no_local)
+        leases = cf.load_leases()
+        if a.json:
+            print(json.dumps({"fleet": fleet, "leases": leases}, ensure_ascii=False, indent=2))
+            return 0
+        for h in fleet:
+            st = "OK" if h.get("reachable") else f"UNREACHABLE ({h.get('error')})"
+            print(f"[{h['name']}] {st} | CPU={h.get('cpu_logical')} RAM={h.get('ram_avail_gb')}/{h.get('ram_total_gb')}GB")
+            for g in (h.get("gpus") or []):
+                p = g.get("perf") or {}
+                print(f"  gpu{g['index']}: {g['name']} | free={g['free_vram_gb']}/{g['total_vram_gb']}GB util={g['util_pct']}% apps={len(g.get('active_apps') or [])} ~{p.get('fp16_tflops')}T FP16")
+        if leases:
+            print(f"Active leases ({len(leases)}):")
+            for l in leases:
+                print(f"  {l['lease_id']} {l['host']}:gpu{l['gpu_index']} owner={l['owner']} task={l['task']} exp={l['expires_at']}")
+        return 0
+    if cmd == "preflight":
+        ap = argparse.ArgumentParser(prog="rds resources preflight", description="Pre-launch conflict-free compute slot check & optional reservation (local + SSH).")
+        ap.add_argument("--min-vram-gb", type=float, default=0.0)
+        ap.add_argument("--min-ram-gb", type=float, default=0.0)
+        ap.add_argument("--gpus", type=int, default=1)
+        ap.add_argument("--host", default="auto", help="'auto', 'local', configured host name, or SSH user@host")
+        ap.add_argument("--task", default="")
+        ap.add_argument("--owner", default="")
+        ap.add_argument("--ttl-min", type=int, default=180)
+        ap.add_argument("--reserve", action="store_true")
+        ap.add_argument("--allow-shared", action="store_true")
+        ap.add_argument("--repo", type=Path, default=None)
+        ap.add_argument("--json", action="store_true")
+        a = ap.parse_args(rest)
+        res = cf.preflight_compute(
+            min_vram_gb=a.min_vram_gb, min_ram_gb=a.min_ram_gb, gpus_needed=a.gpus,
+            host=a.host, task=a.task, owner=a.owner, ttl_min=a.ttl_min,
+            reserve=a.reserve, allow_shared=a.allow_shared, repo_root=a.repo,
+        )
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            tag = "PASS" if res["ok"] else "BLOCKED"
+            print(f"COMPUTE PREFLIGHT [{tag}] {res['reason']}")
+            for s in res.get("selected") or []:
+                print(f"  + {s['host']}:gpu{s['gpu_index']} ({s['name']}) usable={s['usable_vram_gb']}GB ~{s['fp16_tflops']}T FP16")
+            for c in (res.get("conflicts") or res.get("conflicts_avoided") or [])[:6]:
+                print(f"  ! {c}")
+        return 0 if res["ok"] else 1
+    if cmd == "release":
+        ap = argparse.ArgumentParser(prog="rds resources release", description="Release a compute reservation lease by lease_id or owner.")
+        ap.add_argument("key")
+        ap.add_argument("--json", action="store_true")
+        a = ap.parse_args(rest)
+        res = cf.release_slot(a.key)
+        print(json.dumps(res, ensure_ascii=False) if a.json else f"RELEASED {res['released']} lease(s) for {a.key}")
+        return 0
+    ap = argparse.ArgumentParser(prog="rds resources leases", description="List active compute leases.")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(rest)
+    leases = cf.load_leases()
+    print(json.dumps({"leases": leases}, ensure_ascii=False, indent=2) if a.json else f"ACTIVE LEASES: {len(leases)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Auto-probe device hardware, optional throughput bench, and stage timing summary.")
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] in ("fleet", "preflight", "release", "leases"):
+        return _main_fleet_subcommand(raw)
+    ap = argparse.ArgumentParser(description="Auto-probe device hardware, multi-host SSH fleet preflight (`fleet|preflight|release|leases`), optional throughput bench, and stage timing summary.")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--bench", action="store_true", help="Run a short (~2-3s) matmul TFLOP/s & disk read benchmark")
     ap.add_argument("--bench-dir", type=Path, default=Path("."), help="Directory for optional sequential disk read probe")
