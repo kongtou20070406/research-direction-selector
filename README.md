@@ -29,7 +29,7 @@ You talk to your Lead model in plain language; RDS acts as an **AI-first backgro
 | What you ask in conversation | What runs silently behind the scenes | 0-token deterministic gate |
 |---|---|---|
 | "Explain our current progress plainly across tracks" | `research-lead` runs `rds status --ai` (with `v8.7` freshness radar) silently and applies `ml-paper-audit`'s 5-slot plain-language chat protocol, explicit A/B decision options, and main-session isolation (no coined names, acronyms, formulas, heading walls, or raw log dumps) | Stale-ledger & sub-line KB radar + `rds plain` (`plain_check.py`: orphan A/B option check, chat constraints & 27 machine-draft habits) |
-| "Test this mechanism on a GPU" | `research-gate` checks dead ends; clean PyTorch in `reference/`, optional Proofline floor check, fused kernels in `engine/` | AST purity + forward/backward parity + multi-seed matched baselines |
+| "Test this mechanism on a GPU" | `research-gate` runs the 60s anti-reinvention pre-check (`rds frontier check` / `rds frontier scan` + `rds kb` + existing harness reuse); clean PyTorch in `reference/`, optional Proofline floor check, fused kernels in `engine/` | External frontier & KB pre-check + AST purity + forward/backward parity + multi-seed matched baselines |
 | "Have an independent reviewer check this proof" | Parallel read-only reviewer sessions returning raw evidence (not verbal verdicts) | Lean 4 / SymPy / Python counterexamples or CPU probes |
 | "Draft section 3 / prep for conference freeze" | `paper-write` 3 human gates: Page-1 Pitch -> `[EVIDENCE]`/`[PROSE]` triage -> pure polish (rendered PDF pages + `figures_sha256` staged for blind reviewers; ScientistTwo code-audit parity) | `paper_gate.py --milestone` (`paper_narrative_checks.py` acronym/float/TOST gates, `manuscript_formal.py` `number_provenance.json` + `ci_of`, `polish_diff.py` layout-safe fact lock, `verify_bib.py` arXiv/Crossref/OpenAlex/Semantic Scholar + `CITE-UNCHECKED`) |
 | "Design Figure 1" | Lead authors 1:1 `pt` pure-vector HTML/SVG (`templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html`), Ti*k*Z, or Matplotlib bound to `RESULTS.json` | `render_html_svg.py` DOM/SVG probe (`getScreenCTM()` printed font floor, `text_on_mark`, `<pattern>`/`paint-order` bans) + `audit_figure_taste.py --views` (`.html` audit, `squint.png` blur, XY-cut panel crops, PDF Type-3/anonymity) |
@@ -40,6 +40,8 @@ If you prefer calling the tool belt directly from a terminal (or wiring it into 
 
 ```bash
 rds status --ai                                          # 10-second decision pulse from canonical .rds/hub_state.json
+rds frontier check --query "recurrent latent reasoning"  # 60s anti-reinvention check (external papers + internal KB + repo scripts)
+rds timeline --hours 72                                  # Rolling 72h dual-track timeline (external frontier + internal pivots/results)
 rds verify paper/ --stage language --code src/ --with-paper  # One-shot deterministic audit (provenance, narrative, layout, code-audit)
 rds fig html fig1.html --out fig1.pdf --venue icml --span full --png
 rds fig audit fig1.png --source fig1.html --views views/ # Physical/HTML/PDF gate + 1.2mm squint blur & panel crops

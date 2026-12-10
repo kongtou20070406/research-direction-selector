@@ -19,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_routes  # noqa: E402
+import rds_frontier  # noqa: E402
 import rds_migrate  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
@@ -94,6 +95,15 @@ def _check_storage() -> tuple[str, str]:
     summary = rds_storage.format_storage_summary(st)
     alerts = st.get("alerts") or []
     return ("WARN", f"{summary}; ALERTS: {'; '.join(alerts)}") if alerts else ("OK", summary)
+
+
+def _check_frontier() -> tuple[str, str]:
+    fr = rds_frontier.frontier_freshness()
+    if fr["total"] == 0:
+        return ("OK", "no frontier.jsonl yet (seed via `rds frontier scan` / `rds frontier add`)")
+    if fr["stale"]:
+        return ("WARN", f"{fr['total']} entries, latest {fr['latest_date']} ({fr['age_days']}d ago > {fr['stale_days']}d) — run `rds frontier scan`")
+    return ("OK", f"{fr['total']} entries, latest {fr['latest_date']} ({fr['age_days']}d ago)")
 
 
 def _check_upgrade() -> tuple[str, str]:
@@ -231,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
         ("env", *_check_env(detailed=bool(args.env))),
         ("resources", *_check_resources()),
         ("storage", *_check_storage()),
+        ("frontier", *_check_frontier()),
         ("upgrade", *_check_upgrade()),
         ("tasks", *_check_tasks(skip=bool(args.no_tasks))),
     ]

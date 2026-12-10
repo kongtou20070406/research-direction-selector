@@ -18,6 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_freshness  # noqa: E402
+import rds_frontier  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
@@ -87,9 +88,22 @@ def build_brief(
 
     fresh = rds_freshness.scan_freshness(root, profile=prof, max_newer=4)
     if fresh.get("stale"):
-        art_lines = [f"- `{a['path']}` ({a['mtime']}, {a['kind']})" for a in (fresh.get("newer_artifacts") or [])[:4]]
+        art_lines = [
+            f"- `{a['path']}` ({a['mtime']}, {a['kind']})" + (f" — {a['headline']}" if a.get("headline") else "")
+            for a in (fresh.get("newer_artifacts") or [])[:4]
+        ]
         hdr = f"[台账过期告警] {fresh['ref_ledger']} 落后 {fresh['ref_lag_hours']}h（先核更新一手产物，勿盲信旧摘要）" if fresh.get("ref_ledger") else "[台账过期告警] 存在更新的一手产物"
         sections.append(hdr + ("\n" + "\n".join(art_lines) if art_lines else ""))
+
+    # Rolling Frontier Timeline (external recent papers + internal recent pivots)
+    tl_pack = rds_frontier.build_timeline(root, profile=prof, hours=72, limit=4)
+    tl_events = [e for e in (tl_pack.get("events") or []) if e.get("source") in ("external_frontier", "timeline")][:4]
+    fr_meta = tl_pack.get("frontier_freshness") or {}
+    if tl_events or fr_meta.get("stale"):
+        tl_lines = [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
+        if fr_meta.get("stale"):
+            tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan --days 90`")
+        sections.append("前沿时间线\n" + "\n".join(tl_lines))
 
     # 3-file human surface (GOAL.md / BELIEFS.md or NOTEBOOK.md / RESULTS.json)
     belief_file = root / "BELIEFS.md" if (root / "BELIEFS.md").is_file() else root / "NOTEBOOK.md"
