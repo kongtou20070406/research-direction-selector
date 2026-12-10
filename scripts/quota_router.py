@@ -45,6 +45,8 @@ ROLE_TO_TIER: dict[str, str] = {
     "engineering-worker": "coding", "coding": "coding", "code": "coding",
     "independent-reviewer": "review", "cross-family-reviewer": "review",
     "editorial-reviewer": "review", "verifier": "review", "review": "review",
+    "frontier-worker": "research", "research-worker": "research", "pi-worker": "research",
+    "research": "research", "frontier": "research",
     "editorial-worker": "fast", "typeset-worker": "fast", "monitor": "fast", "fast": "fast",
     "math": "math", "formal": "math",
 }
@@ -360,6 +362,58 @@ def compute_recent_velocity(
     return rate, (round(cur_rem / rate, 1) if rate >= 0.05 else None)
 
 
+_USED_PCT_RE = re.compile(r"(?:已用|used|占比|usage)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*%", re.I)
+_REM_PCT_RE = re.compile(r"(?:剩余|remaining|left)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*%", re.I)
+
+
+def extract_balance_remaining_pct(entry: dict[str, Any]) -> float | None:
+    """Extract remaining percentage (0..100) for any balance-based provider from `balanceParts` or `balance` text."""
+    for part in (entry.get("balanceParts") or []):
+        if not isinstance(part, dict) or part.get("percent") is None:
+            continue
+        try:
+            pct = float(part["percent"])
+        except (TypeError, ValueError):
+            continue
+        lbl = str(part.get("label") or "").lower()
+        rem = (100.0 - pct) if any(k in lbl for k in ("已用", "used", "占比", "usage")) else pct
+        return round(max(0.0, min(100.0, rem)), 1)
+    text = str(entry.get("balance") or "")
+    if m := _USED_PCT_RE.search(text):
+        return round(max(0.0, min(100.0, 100.0 - float(m.group(1)))), 1)
+    if m := _REM_PCT_RE.search(text):
+        return round(max(0.0, min(100.0, float(m.group(1)))), 1)
+    return None
+
+
+def _read_magpie_quotas_file(max_age_sec: float = 7200.0) -> list[dict[str, Any]] | None:
+    """Fast 0-process fallback reading live Magpie daemon's ~/.config/magpie/quotas.json."""
+    if "PYTEST_CURRENT_TEST" in os.environ and not os.environ.get("RDS_QUOTA_LIVE_IN_TEST"):
+        return None
+    qp = Path.home() / ".config" / "magpie" / "quotas.json"
+    if not qp.is_file():
+        return None
+    try:
+        raw = json.loads(qp.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    now = dt.datetime.now(dt.timezone.utc)
+    out: list[dict[str, Any]] = []
+    for rec in raw.values():
+        if not isinstance(rec, dict) or not isinstance(rec.get("quota"), dict):
+            continue
+        at_dt = _parse_iso(rec.get("at") or rec["quota"].get("readAt"))
+        if at_dt is None or (now - at_dt).total_seconds() > max_age_sec:
+            continue
+        q = dict(rec["quota"])
+        if not q.get("kind"):
+            q["kind"] = "balance" if (not q.get("windows") and q.get("balance")) else "subscription"
+        out.append(q)
+    return out or None
+
+
 def _http_get_json(url: str, timeout: float = 1.5) -> Any | None:
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -403,6 +457,8 @@ def fetch_gateway_state(*, refresh: bool = False, allow_network: bool = True, ti
 
     base = _gateway_base()
     quotas = _unwrap_quota_payload(_http_get_json(f"{base}/v1/magpie/quotas", timeout=timeout))
+    if quotas is None:
+        quotas = _read_magpie_quotas_file()
     if quotas is None and refresh and shutil.which("magpie"):
         try:
             proc = subprocess.run(["magpie", "quota", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=12, check=False)
@@ -448,13 +504,16 @@ def score_account_entry(
         amt, sym = _parse_balance_num(entry.get("balance")), _currency_symbol(entry.get("balance"))
         exps = [d for sp in (entry.get("balanceSplit") or []) if isinstance(sp, dict) and (d := _days_until(sp.get("expires"), cur)) is not None]
         exp_days = min(exps) if exps else None
+        rem_pct = extract_balance_remaining_pct(entry)
         if amt <= 0.0:
             return {**meta, "available": False, "pace_status": "EXHAUSTED", "score": -1.0, "remaining_pct": 0.0, "days_to_reset": round(exp_days, 1) if exp_days is not None else None, "summary": f"balance={entry.get('balance') or '0'}", "idle_days": idle_days}
         daily_target = f"{sym}{amt / max(exp_days, 1.0):.1f}/d" if exp_days is not None else None
-        is_surplus = exp_days is not None and exp_days <= 45.0
-        urgency = 40.0 if is_surplus else (15.0 if exp_days is not None and exp_days <= 90.0 else 0.0)
+        is_exp_surplus = exp_days is not None and exp_days <= 45.0
+        is_high_rem = rem_pct is not None and rem_pct >= 70.0
+        is_surplus = is_exp_surplus or is_high_rem
+        urgency = 40.0 if is_exp_surplus else (25.0 if is_high_rem else (15.0 if exp_days is not None and exp_days <= 90.0 else 0.0))
         tag = f"{entry.get('balance')}" + (f", {int(round(exp_days))}d exp ({daily_target})" if exp_days is not None else "")
-        return {**meta, "available": True, "pace_status": "SURPLUS" if is_surplus else "BALANCED", "score": round(80.0 + urgency, 2), "remaining_pct": 100.0, "days_to_reset": round(exp_days, 1) if exp_days is not None else None, "daily_target": daily_target, "summary": tag, "idle_days": idle_days}
+        return {**meta, "available": True, "pace_status": "SURPLUS" if is_surplus else "BALANCED", "score": round(80.0 + urgency, 2), "remaining_pct": rem_pct if rem_pct is not None else 100.0, "days_to_reset": round(exp_days, 1) if exp_days is not None else None, "daily_target": daily_target, "summary": tag, "idle_days": idle_days}
 
     windows = [w for w in (entry.get("windows") or []) if isinstance(w, dict) and not w.get("text")]
     if not windows:
@@ -656,7 +715,7 @@ def build_quota_report(
 
     summary = summarize_providers(quotas, cooldowns=cd, now=now, snapshots=snaps)
     picks: dict[str, dict[str, Any]] = {}
-    for tier in ("coding", "review", "fast", "math"):
+    for tier in ("coding", "review", "research", "fast", "math"):
         if _pool_candidates(tier, prof):
             sel = select_model(f"auto:{tier}", profile=prof, quotas=quotas, online_models=online_models, cooldowns=cd, now=now, snapshots=snaps, allow_network=False)
             picks[tier] = {"model": sel["selected"], "fallbacks": sel["fallbacks"][:3], "reason": sel["reason"]}
@@ -727,7 +786,7 @@ def brief_quota_lines(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--tier", choices=("coding", "review", "fast", "math"), default=None, help="Select optimal model for one tier")
+    ap.add_argument("--tier", choices=("coding", "review", "research", "fast", "math"), default=None, help="Select optimal model for one tier")
     ap.add_argument("--refresh", action="store_true", help="Bypass 60s cache and query gateway/CLI live")
     ap.add_argument("--history", action="store_true", help="Include `magpie quota history` for short-term velocity")
     ap.add_argument("--clear-cooldowns", action="store_true", help="Clear recorded 429 provider cooldowns")

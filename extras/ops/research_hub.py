@@ -582,6 +582,10 @@ def format_ai_quota(accounts_raw: list[dict], report: dict | None = None) -> dic
             rem = max(0.0, 100.0 - used)
         if used is None and rem is not None:
             used = max(0.0, 100.0 - rem)
+        if rem is None and kind == "balance":
+            import quota_router as _qr
+            rem = _qr.extract_balance_remaining_pct(acc)
+            used = round(100.0 - rem, 1) if rem is not None else None
         reset_zh = _format_reset_zh(str(primary_win.get("resetsAt") or ""), now_utc)
         bal = _format_balance_zh(str(acc.get("balance") or ""))
 

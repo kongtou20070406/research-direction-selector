@@ -424,13 +424,46 @@ def write_local_profile(
         models["lead"] = lead_model.strip()
     if worker_model.strip():
         models["engineering-worker"] = worker_model.strip()
+        models.setdefault("frontier-worker", worker_model.strip())
     if models:
         payload["models"] = models
+    fw_m, res_pool = _auto_detect_frontier_worker(payload)
+    if fw_m:
+        payload.setdefault("models", {})["frontier-worker"] = fw_m
+    if res_pool:
+        payload.setdefault("quota_pools", {})["research"] = res_pool
     profile_path.parent.mkdir(parents=True, exist_ok=True)
     profile_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     pointer_path.parent.mkdir(parents=True, exist_ok=True)
     pointer_path.write_text(str(profile_path.resolve()) + "\n", encoding="utf-8", newline="\n")
     return "written", profile_path.resolve()
+
+
+def _auto_detect_frontier_worker(data: dict[str, Any]) -> tuple[str, list[str]]:
+    """Auto-select a portable default `frontier-worker` model & `research` pool across any user/device."""
+    models_map = data.get("models") if isinstance(data.get("models"), dict) else {}
+    pools = data.get("quota_pools") if isinstance(data.get("quota_pools"), dict) else {}
+    existing_fw = str(models_map.get("frontier-worker") or "").strip()
+    existing_pool = [str(x).strip() for x in (pools.get("research") or []) if str(x).strip()]
+    if existing_fw and existing_pool:
+        return existing_fw, existing_pool
+    cands: list[str] = []
+    for role in ("frontier-worker", "research-worker", "pi-worker", "independent-reviewer", "engineering-worker"):
+        val = str(models_map.get(role) or "").strip()
+        if val and val not in cands:
+            cands.append(val)
+    for tier in ("research", "review", "fast", "coding"):
+        for m in (pools.get(tier) or []):
+            s = str(m).strip()
+            if s and s not in cands:
+                cands.append(s)
+    if not cands:
+        api_key, _, default_m = rds_profile.openai_http_credentials()
+        if api_key and default_m:
+            cands.append(default_m)
+    chosen = existing_fw or (cands[0] if cands else "")
+    pool = existing_pool or cands[:4]
+    return chosen, pool
 
 
 def upgrade_local_profile(
@@ -481,6 +514,13 @@ def upgrade_local_profile(
     if vault is not None and not data.get("vault"):
         data["vault"] = vault.resolve().as_posix()
         added.append("vault")
+    fw_m, res_pool = _auto_detect_frontier_worker(data)
+    if fw_m and not (isinstance(data.get("models"), dict) and data["models"].get("frontier-worker")):
+        data.setdefault("models", {})["frontier-worker"] = fw_m
+        added.append(f"models.frontier-worker={fw_m}")
+    if res_pool and not (isinstance(data.get("quota_pools"), dict) and data["quota_pools"].get("research")):
+        data.setdefault("quota_pools", {})["research"] = res_pool
+        added.append("quota_pools.research")
     new_ver = rds_profile.current_rds_version()
     if data.get("rds_version") != new_ver:
         data["rds_version"] = new_ver

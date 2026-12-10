@@ -1,0 +1,505 @@
+"""Portable, auto-configurable Async Research & Frontier Worker (`rds frontier digest` / `rds timeline digest`).
+
+Vendor- and device-agnostic: never hardcodes a specific provider or model name.
+Model resolution priority:
+  1. Explicit `--model <provider/model>`
+  2. `profile.json -> models["frontier-worker"]` (fallbacks: `research-worker`, `pi-worker`, `independent-reviewer`)
+  3. `quota_router.select_model("auto:research")` (fallbacks: `auto:review`, `auto:fast`)
+  4. Any reachable OpenAI-compatible gateway (`magpie_gateway` / `OPENAI_BASE_URL` + `OPENAI_API_KEY`)
+     or CLI backend (`codex` / `claude`), falling back cleanly to 0-LLM deterministic extraction offline.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import quota_router  # noqa: E402
+import rds_frontier  # noqa: E402
+import rds_profile  # noqa: E402
+
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
+
+
+def _extract_json_payload(text: str) -> Any | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    m = _JSON_BLOCK_RE.search(s)
+    cand = m.group(1).strip() if m else s
+    for raw in (cand, s):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            pass
+        for opener, closer in (("[", "]"), ("{", "}")):
+            i, j = raw.find(opener), raw.rfind(closer)
+            if i >= 0 and j > i:
+                try:
+                    return json.loads(raw[i : j + 1])
+                except ValueError:
+                    pass
+    return None
+
+
+def _probe_gateway_models(base_url: str, timeout: float = 2.0) -> list[str]:
+    if "PYTEST_CURRENT_TEST" in os.environ and not os.environ.get("RDS_FRONTIER_LIVE_IN_TEST"):
+        return []
+    url = base_url.rstrip("/") + "/v1/models"
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            return [str(x["id"]) for x in data["data"] if isinstance(x, dict) and x.get("id")]
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+    return []
+
+
+def resolve_worker_target(
+    *,
+    model: str = "",
+    profile: dict[str, Any] | None = None,
+    allow_network: bool = True,
+) -> dict[str, str]:
+    """Resolve portable `(transport, model, base_url, api_key, reason)` for async digest tasks."""
+    prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
+    chosen = (model or "").strip()
+    reason = "cli_flag" if chosen else ""
+
+    if not chosen:
+        models_map = prof.get("models") if isinstance(prof.get("models"), dict) else {}
+        for role in ("frontier-worker", "research-worker", "pi-worker", "independent-reviewer"):
+            val = str(models_map.get(role) or "").strip()
+            if val and not rds_profile.is_unmapped_role(val):
+                chosen = val
+                reason = f"profile.models.{role}"
+                break
+
+    if not chosen:
+        for tier in ("research", "review", "fast"):
+            sel = quota_router.select_model(f"auto:{tier}", profile=prof, allow_network=allow_network)
+            cand = str(sel.get("selected") or "").strip()
+            if cand and not rds_profile.is_unmapped_role(cand):
+                chosen = cand
+                reason = f"quota_router.auto:{tier}"
+                break
+
+    # 1. Local OpenAI-compatible gateway (e.g. Magpie or local vLLM/Ollama proxy)
+    gw = (
+        os.environ.get("RDS_MAGPIE_URL", "").strip()
+        or str(prof.get("magpie_gateway") or "").strip()
+        or quota_router.DEFAULT_GATEWAY
+    ).rstrip("/")
+    gw_models = _probe_gateway_models(gw) if allow_network else []
+    if gw_models:
+        if not chosen:
+            chosen = gw_models[0]
+            reason = "gateway_first_model"
+        return {
+            "transport": "openai_http",
+            "model": chosen,
+            "base_url": f"{gw}/v1",
+            "api_key": os.environ.get("MAGPIE_API_KEY", "").strip() or "local-gateway",
+            "reason": reason or "magpie_gateway",
+        }
+
+    # 2. Direct OpenAI-compatible endpoint (OPENAI_BASE_URL + OPENAI_API_KEY / ~/.env)
+    api_key, base_url, default_model = rds_profile.openai_http_credentials()
+    if api_key:
+        return {
+            "transport": "openai_http",
+            "model": chosen or default_model,
+            "base_url": base_url.rstrip("/"),
+            "api_key": api_key,
+            "reason": reason or "openai_http",
+        }
+
+    # 3. Portable CLI fallback (codex / claude)
+    backend = rds_profile.detect_provider_backend()
+    if backend in ("codex", "claude", "magpie") and chosen:
+        return {
+            "transport": "agent_cli",
+            "model": chosen,
+            "base_url": "",
+            "api_key": "",
+            "reason": reason or f"cli:{backend}",
+        }
+
+    return {
+        "transport": "deterministic",
+        "model": chosen or "none",
+        "base_url": "",
+        "api_key": "",
+        "reason": "offline_deterministic_fallback",
+    }
+
+
+def _call_llm_text(
+    prompt: str,
+    target: dict[str, str],
+    *,
+    cwd: Path,
+    timeout: int = 90,
+) -> tuple[str, str]:
+    """Execute one read-only synthesis prompt via resolved transport. Returns `(text, error)`."""
+    transport = target.get("transport", "deterministic")
+    model = target.get("model", "")
+    if transport == "openai_http":
+        url = target["base_url"].rstrip("/") + "/chat/completions"
+        payload = json.dumps(
+            {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": "You are a concise, strict scientific literature & research timeline analyst. Output ONLY valid JSON matching the requested schema."},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.1,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if target.get("api_key"):
+            headers["Authorization"] = f"Bearer {target['api_key']}"
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            obj = json.loads(raw)
+            choices = obj.get("choices") or []
+            msg = (choices[0].get("message") or {}) if choices else {}
+            content = msg.get("content") or ""
+            if isinstance(content, list):
+                content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+            return str(content), ""
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300] if hasattr(exc, "read") else str(exc)
+            return "", f"HTTP {exc.code}: {detail}"
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            return "", f"{type(exc).__name__}: {exc}"
+    if transport == "agent_cli":
+        out_p = cwd / ".rds" / "_worker_tmp.txt"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            proc = rds_profile.run_agent_exec(
+                prompt,
+                cwd=cwd,
+                model=model,
+                sandbox="read-only",
+                out_file=out_p,
+                timeout=timeout,
+            )
+            txt = out_p.read_text(encoding="utf-8-sig", errors="replace") if out_p.is_file() else (proc.stdout or "")
+            out_p.unlink(missing_ok=True)
+            if proc.returncode == 0 and txt.strip():
+                return txt, ""
+            return "", (proc.stderr or f"exit {proc.returncode}")[:300]
+        except Exception as exc:
+            return "", str(exc)[:300]
+    return "", ""
+
+
+def _read_project_context(root: Path) -> str:
+    parts: list[str] = []
+    for name in ("GOAL.md", "BELIEFS.md", "NOTEBOOK.md"):
+        p = root / name
+        if p.is_file():
+            try:
+                txt = p.read_text(encoding="utf-8-sig", errors="replace").strip()[:700]
+            except OSError:
+                continue
+            if txt:
+                parts.append(f"[{name}]\n{txt}")
+    return "\n\n".join(parts)
+
+
+def _status_path(root: Path, kind: str) -> Path:
+    return root / ".rds" / f"{kind}_digest_status.json"
+
+
+def _last_path(root: Path, kind: str) -> Path:
+    return root / ".rds" / f"{kind}_digest_last.json"
+
+
+def _write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def read_digest_status(project_root: Path | None, kind: str) -> dict[str, Any]:
+    root = Path(project_root).expanduser().resolve() if project_root is not None else Path.cwd().resolve()
+    st_p, last_p = _status_path(root, kind), _last_path(root, kind)
+    out: dict[str, Any] = {"kind": kind, "status": "idle", "last": None}
+    for key, p in (("job", st_p), ("last", last_p)):
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+                if key == "job":
+                    out.update(data)
+                else:
+                    out["last"] = data
+            except (OSError, ValueError):
+                pass
+    return out
+
+
+def digest_frontier(
+    query: str,
+    *,
+    days: int = 90,
+    max_papers: int = 8,
+    track: str = "",
+    scope: str = "auto",
+    model: str = "",
+    project_root: Path | None = None,
+    profile: dict[str, Any] | None = None,
+    dry_run: bool = False,
+    fetcher: Any = None,
+    llm_caller: Any = None,
+) -> dict[str, Any]:
+    """Scan unseen external papers, digest mechanisms/collisions via portable worker, and save to frontier.jsonl."""
+    root = Path(project_root).expanduser().resolve() if project_root is not None else Path.cwd().resolve()
+    prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
+    scan = rds_frontier.scan_external_frontier(
+        query, days=days, max_papers=max_papers, project_root=root, profile=prof, fetcher=fetcher
+    )
+    unseen = list(scan.get("new_papers") or [])[:max_papers]
+    target = resolve_worker_target(model=model, profile=prof, allow_network=(llm_caller is None))
+    eff_track = (track or root.name or "global").strip()
+
+    digested: list[dict[str, Any]] = []
+    llm_error = ""
+    if unseen:
+        ctx = _read_project_context(root)
+        papers_blob = json.dumps(
+            [
+                {
+                    "id": p.get("id", ""),
+                    "date": p.get("date", ""),
+                    "title": p.get("title", ""),
+                    "url": p.get("url", ""),
+                    "abstract": str(p.get("abstract") or "")[:600],
+                }
+                for p in unseen
+            ],
+            ensure_ascii=False,
+            indent=2,
+        )
+        prompt = (
+            "Analyze the following recent papers against the researcher's active project context.\n"
+            "Return ONLY a JSON array of objects, one per relevant paper (skip irrelevant papers).\n"
+            "Each object MUST have exact keys: "
+            "\"id\" (string), \"title\" (string), \"date\" (YYYY-MM-DD), \"url\" (string), "
+            "\"impact\" (one of: anchor, threat, dead_end, reuse, gap), "
+            "\"mechanism\" (<=80 chars concrete tensor/algorithm mechanism), "
+            "\"finding\" (<=180 chars counter-intuitive/falsifiable takeaway + collision or reuse verdict).\n\n"
+            f"Project context:\n{ctx or '(no local GOAL.md)'}\n\n"
+            f"Query: {query}\n"
+            f"Candidate papers:\n{papers_blob}\n"
+        )
+        raw_txt = ""
+        if llm_caller is not None:
+            try:
+                raw_txt = str(llm_caller(prompt, target))
+            except Exception as exc:
+                llm_error = str(exc)[:300]
+        elif target["transport"] != "deterministic":
+            raw_txt, llm_error = _call_llm_text(prompt, target, cwd=root)
+
+        parsed = _extract_json_payload(raw_txt) if raw_txt else None
+        if isinstance(parsed, dict) and isinstance(parsed.get("papers"), list):
+            parsed = parsed["papers"]
+        if isinstance(parsed, list):
+            by_id = {rds_frontier.normalize_paper_id(str(p.get("id") or "")): p for p in unseen}
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                pid = str(item.get("id") or "").strip()
+                orig = by_id.get(rds_frontier.normalize_paper_id(pid), {})
+                title = str(item.get("title") or orig.get("title") or "").strip()
+                finding = str(item.get("finding") or "").strip()
+                if not title or not finding:
+                    continue
+                impact = str(item.get("impact") or "anchor").strip().lower()
+                if impact not in rds_frontier.VALID_IMPACTS:
+                    impact = "anchor"
+                digested.append({
+                    "id": pid or str(orig.get("id") or title[:40]),
+                    "title": title,
+                    "date": str(item.get("date") or orig.get("date") or _dt.date.today().isoformat())[:10],
+                    "url": str(item.get("url") or orig.get("url") or ""),
+                    "track": eff_track,
+                    "impact": impact,
+                    "mechanism": str(item.get("mechanism") or "")[:120],
+                    "finding": finding[:240],
+                })
+        else:
+            # Offline / deterministic fallback: preserve concrete title/abstract snippet without crashing
+            for p in unseen[:5]:
+                abst = str(p.get("abstract") or "").strip()
+                snippet = (abst[:160] + "…") if len(abst) > 160 else (abst or f"Matched scan query {query!r}")
+                digested.append({
+                    "id": str(p.get("id") or p.get("url") or p.get("title", "")[:40]),
+                    "title": str(p.get("title") or ""),
+                    "date": str(p.get("date") or _dt.date.today().isoformat())[:10],
+                    "url": str(p.get("url") or ""),
+                    "track": eff_track,
+                    "impact": "anchor",
+                    "mechanism": query[:80],
+                    "finding": snippet,
+                })
+
+    saved: list[dict[str, Any]] = []
+    target_file = rds_frontier.default_write_target("frontier", project_root=root, scope=scope, profile=prof)
+    if not dry_run and digested:
+        for d in digested:
+            saved.append(
+                rds_frontier.add_frontier_entry(
+                    target_file,
+                    paper_id=d["id"],
+                    title=d["title"],
+                    finding=d["finding"],
+                    date=d["date"],
+                    track=d["track"],
+                    mechanism=d["mechanism"],
+                    impact=d["impact"],
+                    url=d["url"],
+                )
+            )
+
+    result = {
+        "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "query": query,
+        "days": days,
+        "scan_backend": scan.get("backend"),
+        "fetched_total": scan.get("fetched_total", 0),
+        "unseen_count": len(unseen),
+        "worker_model": target["model"],
+        "worker_transport": target["transport"],
+        "worker_reason": target["reason"],
+        "llm_error": llm_error,
+        "dry_run": dry_run,
+        "saved_count": len(saved),
+        "target_file": str(target_file),
+        "entries": digested,
+    }
+    if not dry_run:
+        _write_json(_last_path(root, "frontier"), result)
+        _write_json(_status_path(root, "frontier"), {"kind": "frontier", "status": "done", "finished_at": result["generated_at"], "model": target["model"], "saved_count": len(saved), "llm_error": llm_error})
+    return result
+
+
+def digest_timeline(
+    *,
+    hours: int = 72,
+    limit: int = 18,
+    model: str = "",
+    project_root: Path | None = None,
+    profile: dict[str, Any] | None = None,
+    dry_run: bool = False,
+    llm_caller: Any = None,
+) -> dict[str, Any]:
+    """Synthesize rolling 72h internal+external timeline into a concise anti-reinvention brief."""
+    root = Path(project_root).expanduser().resolve() if project_root is not None else Path.cwd().resolve()
+    prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
+    tl = rds_frontier.build_timeline(root, profile=prof, hours=hours, limit=limit)
+    events = tl.get("events") or []
+    target = resolve_worker_target(model=model, profile=prof, allow_network=(llm_caller is None))
+
+    digest_obj: dict[str, Any] = {
+        "headline": "",
+        "counter_intuitive": [],
+        "collisions": [],
+        "next_checks": [],
+    }
+    llm_error = ""
+    if events:
+        prompt = (
+            "Synthesize this rolling dual-track research timeline (external papers + internal results/pivots).\n"
+            "Return ONLY a JSON object with exact keys:\n"
+            "  \"headline\": 1-sentence <=120-char summary of the single biggest shift;\n"
+            "  \"counter_intuitive\": array of <=3 concise bullets highlighting prior-overturning findings;\n"
+            "  \"collisions\": array of <=3 concise alerts on external paper overlap or internal reinvention risks;\n"
+            "  \"next_checks\": array of <=3 concrete falsifiable next checks.\n\n"
+            f"Events:\n{json.dumps(events, ensure_ascii=False, indent=2)}\n"
+        )
+        raw_txt = ""
+        if llm_caller is not None:
+            try:
+                raw_txt = str(llm_caller(prompt, target))
+            except Exception as exc:
+                llm_error = str(exc)[:300]
+        elif target["transport"] != "deterministic":
+            raw_txt, llm_error = _call_llm_text(prompt, target, cwd=root)
+        parsed = _extract_json_payload(raw_txt) if raw_txt else None
+        if isinstance(parsed, dict) and parsed.get("headline"):
+            digest_obj = {
+                "headline": str(parsed.get("headline") or "")[:180],
+                "counter_intuitive": [str(x)[:180] for x in (parsed.get("counter_intuitive") or [])[:3]],
+                "collisions": [str(x)[:180] for x in (parsed.get("collisions") or [])[:3]],
+                "next_checks": [str(x)[:180] for x in (parsed.get("next_checks") or [])[:3]],
+            }
+        else:
+            top = events[0]
+            digest_obj["headline"] = f"[{top.get('track')}] {str(top.get('summary') or '')[:140]}"
+            digest_obj["collisions"] = [
+                str(e.get("summary") or "")[:150] for e in events if e.get("source") == "external_frontier"
+            ][:3]
+
+    out = {
+        "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "hours": hours,
+        "event_count": len(events),
+        "worker_model": target["model"],
+        "worker_transport": target["transport"],
+        "worker_reason": target["reason"],
+        "llm_error": llm_error,
+        "digest": digest_obj,
+    }
+    if not dry_run:
+        _write_json(_last_path(root, "timeline"), out)
+        _write_json(_status_path(root, "timeline"), {"kind": "timeline", "status": "done", "finished_at": out["generated_at"], "model": target["model"], "llm_error": llm_error})
+    return out
+
+
+def spawn_async_digest(kind: str, cli_args: list[str], *, project_root: Path | None = None, model: str = "") -> dict[str, Any]:
+    """Spawn a detached background `rds frontier|timeline digest` worker and return immediately."""
+    root = Path(project_root).expanduser().resolve() if project_root is not None else Path.cwd().resolve()
+    rds_dir = root / ".rds"
+    rds_dir.mkdir(parents=True, exist_ok=True)
+    log_path = rds_dir / f"{kind}_digest.log"
+    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SCRIPTS_DIR / "rds_cli.py"), kind, "digest", *cli_args]
+    kw: dict[str, Any] = {"cwd": str(root), "stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    else:
+        kw["start_new_session"] = True
+    with log_path.open("w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **kw)
+    info = {
+        "kind": kind,
+        "status": "running",
+        "pid": proc.pid,
+        "started_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "model": model or "auto",
+        "log_path": str(log_path),
+    }
+    _write_json(_status_path(root, kind), info)
+    return info
