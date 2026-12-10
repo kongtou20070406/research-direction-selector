@@ -32,8 +32,8 @@ Core 5 AI Verbs (Obelisk-style low-friction entry; remember these 5 first):
   ask / flow                          Single worker dispatch (`rds ask "..."`) or bounded multi-agent workflow (`rds flow <falsify|split|verify|panel|map>`)
 
 Specialist & Ops Commands (all directly callable, 100% backward compatible):
-  Paper     : pitch | polish-start | polish-check | polish-done | gate | typeset | fig <audit|html|tikz> | bib | cadence | plain
-  Research  : formal | efficiency | probe | frontier | timeline | resources [--bench] | taste | kb | recall | session | handoff
+  Paper     : pitch | polish-start | polish-check | polish-done | gate | typeset | fig <audit|compose|joint|set|html|tikz|views> | bib | cadence | plain
+  Research  : formal | efficiency | probe | frontier | timeline | eta | resources [--bench] | taste | kb | recall | session | handoff
   Infra/Ops : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | sync
 """
 
@@ -698,6 +698,8 @@ def main(argv: list[str] | None = None) -> int:
         return _load_script("rds_frontier").main_frontier(rest)
     if cmd == "timeline":
         return _load_script("rds_frontier").main_timeline(rest)
+    if cmd == "eta":
+        return _load_script("rds_eta").main(rest)
     if cmd == "migrate":
         return _load_script("rds_migrate").main(rest)
     if cmd == "share":
