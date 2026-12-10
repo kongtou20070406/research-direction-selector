@@ -351,6 +351,9 @@ def _compute_eval_hashes(eval_files: list[Path] | None, root: Path) -> tuple[dic
     return hashes, combined
 
 
+VALID_RUN_INTENTS = ("ceiling_lift", "diagnostic", "defensive_fix")
+
+
 def seal_run_spec(
     out_dir: Path,
     *,
@@ -362,10 +365,16 @@ def seal_run_spec(
     repo_root: Path | None = None,
     proofline_ratio: float | None = None,
     eval_files: list[Path] | None = None,
+    goal_link: str = "",
+    intent: str = "ceiling_lift",
+    expected_lift: str = "",
 ) -> dict:
     """Write an immutable pre-run contract (`run_spec.sealed.json` + SHA-256), replacing manual markdown cards."""
     if not pass_line.strip() or not falsify_line.strip():
         raise ValueError("seal_run_spec requires non-empty pass_line and falsify_line")
+    eff_intent = (intent or "ceiling_lift").strip().lower()
+    if eff_intent not in VALID_RUN_INTENTS:
+        raise ValueError(f"invalid intent {intent!r}; expected one of {VALID_RUN_INTENTS}")
     root = (repo_root or Path.cwd()).resolve()
     commit, dirty = _git_head_info(root)
     eval_map, eval_hash = _compute_eval_hashes(eval_files, root)
@@ -382,6 +391,9 @@ def seal_run_spec(
         "falsify_line": falsify_line.strip(),
         "command": command.strip(),
         "proofline_ratio": proofline_ratio,
+        "goal_link": goal_link.strip(),
+        "intent": eff_intent,
+        "expected_lift": expected_lift.strip(),
     }
     blob = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -414,6 +426,89 @@ def verify_run_spec(out_dir_or_spec: Path) -> dict:
     if not str(payload.get("pass_line") or "").strip() or not str(payload.get("falsify_line") or "").strip():
         errors.append("sealed run_spec missing pass_line or falsify_line")
     return {"ok": not errors, "sha256": actual, "payload": payload, "errors": errors}
+
+
+def align_program(
+    program_path: Path,
+    *,
+    goal_path: Path | None = None,
+    runs_dir: Path | None = None,
+    drift_window: int = 2,
+) -> dict:
+    """Audit experiment trajectory against GOAL.md: detect silent proxy drift & surface formal Goal Revision Proposals."""
+    prog = load(program_path)
+    roll = rollup_propositions(prog)
+    gpath = goal_path if goal_path is not None else (program_path.parent / "GOAL.md")
+    if gpath.is_file():
+        lines = [ln.lstrip("#").strip() for ln in gpath.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
+        north_star = " — ".join(lines[:2])
+    else:
+        north_star = extract_north_star_text(prog)
+
+    # 1. Inspect recent sealed runs for defensive/proxy drift
+    rdir = runs_dir if runs_dir is not None else (program_path.parent / "runs")
+    recent_specs: list[dict] = []
+    if rdir.is_dir():
+        found: list[tuple[float, dict]] = []
+        for sp in rdir.rglob("run_spec.sealed.json"):
+            try:
+                obj = json.loads(sp.read_text(encoding="utf-8-sig"))
+                if isinstance(obj, dict):
+                    found.append((sp.stat().st_mtime, obj))
+            except (OSError, ValueError):
+                continue
+        found.sort(key=lambda x: (str(x[1].get("sealed_at") or ""), x[0]), reverse=True)
+        recent_specs = [x[1] for x in found[: max(4, drift_window)]]
+
+    tail = recent_specs[: max(1, drift_window)]
+    defensive_streak = sum(
+        1 for s in tail if str(s.get("intent") or "").lower() == "defensive_fix" or not str(s.get("goal_link") or "").strip()
+    )
+    unproven_n = sum(int((roll.get("counts") or {}).get(k, 0)) for k in ("unproven", "open", "active"))
+    proxy_drift = bool(len(tail) >= drift_window and defensive_streak >= drift_window and unproven_n > 0)
+
+    # 2. Detect evidence-grounded Goal Revision Triggers (>=2 falsified/out_of_domain leaves under same branch/root)
+    by_parent: dict[str, list[dict]] = {}
+    for p in (prog.get("propositions") or []):
+        st = normalize_status(p.get("status"))
+        if st in ("falsified", "out_of_domain"):
+            key = str(p.get("parent") or "root")
+            by_parent.setdefault(key, []).append(p)
+    revision_proposals: list[dict] = []
+    for parent_id, failed in sorted(by_parent.items()):
+        if len(failed) >= 2:
+            ev = [e for p in failed for e in (p.get("evidence") or []) if str(e).strip()]
+            revision_proposals.append({
+                "scope": parent_id,
+                "falsified_ids": [str(p.get("id") or "") for p in failed],
+                "evidence": list(dict.fromkeys(ev))[:6],
+                "recommendation": "propose_explicit_goal_revision_to_human",
+                "guardrail": "Never silently shrink GOAL.md or substitute an easier proxy; present falsifying evidence and A/B revised-goal options for human sign-off.",
+            })
+
+    by_id = {str(p.get("id") or ""): p for p in (prog.get("propositions") or [])}
+    next_lifts = [
+        {"id": lid, "statement": str((by_id.get(lid) or {}).get("statement") or (by_id.get(lid) or {}).get("title") or "")[:160]}
+        for lid in (roll.get("ready_leaves") or [])[:3]
+    ]
+    advisories: list[str] = []
+    if proxy_drift:
+        advisories.append(
+            f"PROXY_DRIFT: last {drift_window} sealed runs lacked a ceiling_lift goal_link while {unproven_n} north-star leaves remain unproven; re-anchor on GOAL.md."
+        )
+    if revision_proposals:
+        advisories.append(
+            f"REVISE_GOAL_PROPOSAL: {len(revision_proposals)} branch(es) accumulated >=2 falsified/out_of_domain leaves; draft an explicit Goal Revision Proposal for the researcher."
+        )
+    return {
+        "ok": True,
+        "north_star": north_star[:240],
+        "proxy_drift": proxy_drift,
+        "recent_runs_checked": len(recent_specs),
+        "goal_revision_proposals": revision_proposals,
+        "next_ceiling_lifts": next_lifts,
+        "advisories": advisories,
+    }
 
 
 def _load_pi_flow():
@@ -585,6 +680,15 @@ def main(argv: list[str] | None = None) -> int:
     p_seal.add_argument("--repo-root", type=Path, default=None)
     p_seal.add_argument("--proofline-ratio", type=float, default=None)
     p_seal.add_argument("--eval-file", action="append", type=Path, default=[], help="Evaluation script(s) hashed into sealed eval_hash")
+    p_seal.add_argument("--goal-link", default="", help="GOAL.md criterion/clause this run directly advances")
+    p_seal.add_argument("--intent", choices=VALID_RUN_INTENTS, default="ceiling_lift", help="Run intent: ceiling_lift, diagnostic, or defensive_fix")
+    p_seal.add_argument("--expected-lift", default="", help="What advances GOAL.md if this run passes 100%")
+
+    p_align = sub.add_parser("align", help="Check north-star alignment, detect proxy drift, and surface formal Goal Revision Proposals.")
+    p_align.add_argument("program", type=Path)
+    p_align.add_argument("--goal", type=Path, default=None)
+    p_align.add_argument("--runs-dir", type=Path, default=None)
+    p_align.add_argument("--drift-window", type=int, default=2)
 
     p_vrun = sub.add_parser("verify-run")
     p_vrun.add_argument("target", type=Path)
@@ -622,7 +726,10 @@ def main(argv: list[str] | None = None) -> int:
             args.out_dir, run_id=args.run_id, proposition=args.proposition, pass_line=args.pass_line,
             falsify_line=args.falsify_line, command=args.command, repo_root=args.repo_root,
             proofline_ratio=args.proofline_ratio, eval_files=args.eval_file or None,
+            goal_link=args.goal_link, intent=args.intent, expected_lift=args.expected_lift,
         )
+    elif args.cmd == "align":
+        res = align_program(args.program, goal_path=args.goal, runs_dir=args.runs_dir, drift_window=args.drift_window)
     elif args.cmd == "verify-run":
         res = verify_run_spec(args.target)
     elif args.cmd == "calibrate":
