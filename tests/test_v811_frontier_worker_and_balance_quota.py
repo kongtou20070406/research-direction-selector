@@ -229,3 +229,11 @@ def test_digest_frontier_and_timeline_positive_and_negative(tmp_path: Path, monk
     assert rds_cli.main(["frontier", "digest", "--status", "--root", str(proj), "--json"]) == 0
     st_out = json.loads(capsys.readouterr().out)
     assert st_out["status"] == "done"
+
+    # Regression: dense today internal timeline entries must NOT crowd out older external frontier papers
+    now_ts = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    for idx in range(15):
+        rds_frontier.add_timeline_entry(proj / ".rds" / "timeline.jsonl", summary=f"dense event {idx}", track="demo", ts=now_ts)
+    tl_balanced = rds_frontier.build_timeline(proj, hours=72, limit=6, profile=profile)
+    assert any(e["source"] == "external_frontier" for e in tl_balanced["events"])
+    assert any(e["source"] == "timeline" for e in tl_balanced["events"])

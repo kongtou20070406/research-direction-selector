@@ -335,8 +335,9 @@ def _parse_paper_search_output(raw: str) -> list[dict[str, Any]]:
 def fetch_arxiv_recent(query: str, *, days: int = 90, max_results: int = 10, timeout: int = 20) -> list[dict[str, Any]]:
     """Zero-dependency stdlib arXiv Atom API fallback returning recent papers sorted by submittedDate."""
     cutoff = _dt.date.today() - _dt.timedelta(days=max(1, days))
-    q_enc = urllib.parse.quote(f"all:{query}")
-    url = f"https://export.arxiv.org/api/query?search_query={q_enc}&start=0&max_results={max(1, min(max_results, 30))}&sortBy=submittedDate&sortOrder=descending"
+    words = [w for w in re.findall(r"[A-Za-z0-9_-]+", query or "") if len(w) >= 2][:6]
+    q_expr = "+AND+".join(f"all:{urllib.parse.quote(w)}" for w in words) if words else f"all:{urllib.parse.quote(query)}"
+    url = f"https://export.arxiv.org/api/query?search_query={q_expr}&start=0&max_results={max(1, min(max_results, 30))}&sortBy=submittedDate&sortOrder=descending"
     req = urllib.request.Request(url, headers={"User-Agent": "rds-frontier/8.10"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         xml_bytes = resp.read()
@@ -513,11 +514,17 @@ def build_timeline(
                 events.append({"ts": iso, "source": "artifact", "track": root.name, "kind": str(a.get("kind") or "artifact"), "summary": desc[:200], "ref": str(a["path"])})
 
     events.extend(_recent_colab_events(hours=min(hours, 48), hub_home=hub_home))
-    events.sort(key=lambda e: str(e.get("ts") or ""), reverse=True)
+    ext_ev = sorted([e for e in events if e.get("source") == "external_frontier"], key=lambda e: str(e.get("ts") or ""), reverse=True)
+    int_ev = sorted([e for e in events if e.get("source") != "external_frontier"], key=lambda e: str(e.get("ts") or ""), reverse=True)
+    ext_cap = min(len(ext_ev), max(2, limit // 3)) if limit >= 3 else min(len(ext_ev), limit)
+    picked = int_ev[: max(0, limit - ext_cap)] + ext_ev[:ext_cap]
+    if len(picked) < limit:
+        picked.extend((int_ev[max(0, limit - ext_cap) :] + ext_ev[ext_cap:])[: limit - len(picked)])
+    picked.sort(key=lambda e: str(e.get("ts") or ""), reverse=True)
     return {
         "generated_at": now_dt.strftime("%Y-%m-%d %H:%M"),
         "frontier_freshness": f_fresh,
-        "events": events[:limit],
+        "events": picked[:limit],
     }
 
 
