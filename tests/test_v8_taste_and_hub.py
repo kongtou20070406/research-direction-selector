@@ -92,7 +92,8 @@ def test_unified_research_hub_builds_single_4tab_offline_webpage(tmp_path):
     assert out_html == (vault / research_hub.PAGE_HTML).resolve()
     html_txt = out_html.read_text(encoding="utf-8")
     assert "一体化科研工作台" in html_txt
-    assert "1 总览与额度" in html_txt and "2 资料库" in html_txt and "3 研究树与论文" in html_txt and "4 AI 科研准绳" in html_txt
+    assert "1 驾驶舱" in html_txt and "2 前沿与时间线" in html_txt and "3 算力与额度" in html_txt
+    assert "4 资料库" in html_txt and "5 研究树与论文" in html_txt and "6 AI 科研准绳" in html_txt
     assert "Colab 算力池与额度消耗" in html_txt and "AI 订阅与额度消耗" in html_txt and "可读懂的临床腔" in html_txt
     assert "真实闭环反例检验" in html_txt and "2950.5" in html_txt
 

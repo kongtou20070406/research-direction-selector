@@ -172,7 +172,7 @@ $$('.tab').forEach(b => b.onclick = () => showTab(b.dataset.tab));
 document.addEventListener('keydown', e => {
   if (e.target.matches('input,select,textarea')) return;
   if (e.key === '/') { e.preventDefault(); showTab('kb'); $('#kb-q').focus(); }
-  const map = {'1':'overview', '2':'kb', '3':'tree', '4':'taste'};
+  const map = {'1':'overview', '2':'frontier', '3':'compute', '4':'kb', '5':'tree', '6':'taste'};
   if (map[e.key]) showTab(map[e.key]);
 });
 
@@ -182,8 +182,14 @@ function renderTop() {
   const activeTools = D.projects.filter(p => p.status === 'active' && p.role !== 'research');
   const antiN = D.knowledge.filter(k => k.anti_default).length;
   const nearest = activeRes.filter(p => p.days_left != null && p.days_left >= 0).sort((a,b) => a.days_left - b.days_left)[0];
+  const F = D.frontier || {}, FF = F.frontier_freshness || {};
+  const fTotal = FF.total ?? (F.external_entries || []).length;
+  const tlN = (F.events || []).filter(e => e.source !== 'external_frontier').length;
+  const activeJobN = (C.counts?.running || 0) + (C.counts?.queued || 0);
   $('#title').textContent = (D.vault_name || '科研工作台') + ' · 一体化科研工作台';
-  $('#meta').textContent = `更新于 ${D.generated_at} · 活跃研究 ${activeRes.length} 项 · 知识沉淀 ${D.knowledge.length} 条（反默认认知 ${antiN}）`;
+  $('#meta').textContent = `更新于 ${D.generated_at} · 活跃研究 ${activeRes.length} 项 · 前沿论文 ${fTotal} 篇 · 知识沉淀 ${D.knowledge.length} 条（反默认 ${antiN}）`;
+  $('#cnt-frontier').textContent = fTotal + tlN;
+  $('#cnt-compute').textContent = activeJobN;
   $('#cnt-kb').textContent = D.knowledge.length;
   $('#cnt-tree').textContent = D.programs.length + D.pdfs.length;
 
@@ -195,18 +201,15 @@ function renderTop() {
   const gpuVal = LG ? `${LG.util_pct != null ? fmt(LG.util_pct, 0)+'%' : LG.status_zh}` : '未采集';
   const gpuSub = LG ? `${LG.name} · 显存 ${LG.mem_used_gb ?? '—'}/${LG.mem_total_gb ?? '—'} GB · ${LG.temp_c ?? '—'}°C` : '本地 GPU 暂无实时遥测';
   const ddlSub = nearest ? `最近截稿：${nearest.name} 剩 ${nearest.days_left} 天` : `含 ${activeTools.length} 个工具仓`;
-
-  const F = D.frontier || {}, FF = F.frontier_freshness || {};
-  const fTotal = FF.total ?? (F.external_entries || []).length;
   const fBadge = FF.stale ? `过期 ${FF.age_days}天` : (fTotal > 0 ? '雷达正常' : '待首次扫描');
   const fTone = FF.stale ? 'warn' : (fTotal > 0 ? 'ok' : 'info');
   const fSub = F.digest?.digest?.headline || ((F.external_entries || [])[0]?.title) || '运行 rds frontier scan 录入最新论文';
 
   const tiles = [
-    {lbl:'Colab 余额', badge: C.active_vms ? `${C.active_vms} 台活跃` : '', tone: C.counts?.running ? 'ok' : '', val: cuVal, sub: cuSub, tab:'overview'},
-    {lbl:'AI 订阅与额度', badge: Q.online ? `${Q.accounts?.length||0} 账户` : '离线', tone: Q.alert_count ? 'err' : 'ok', val: qVal, sub: qSub, tab:'overview'},
-    {lbl:'本地 GPU', badge: LG ? LG.status_zh : '', tone: LG ? LG.tone : '', val: gpuVal, sub: gpuSub, tab:'overview'},
-    {lbl:'前沿雷达', badge: fBadge, tone: fTone, val: `${fTotal}<span class="k-unit">篇</span>`, sub: fSub, tab:'overview'},
+    {lbl:'Colab 余额', badge: C.active_vms ? `${C.active_vms} 台活跃` : '', tone: C.counts?.running ? 'ok' : '', val: cuVal, sub: cuSub, tab:'compute'},
+    {lbl:'AI 订阅与额度', badge: Q.online ? `${Q.accounts?.length||0} 账户` : '离线', tone: Q.alert_count ? 'err' : 'ok', val: qVal, sub: qSub, tab:'compute'},
+    {lbl:'本地 GPU', badge: LG ? LG.status_zh : '', tone: LG ? LG.tone : '', val: gpuVal, sub: gpuSub, tab:'compute'},
+    {lbl:'前沿雷达', badge: fBadge, tone: fTone, val: `${fTotal}<span class="k-unit">篇</span>`, sub: fSub, tab:'frontier'},
     {lbl:'活跃课题', badge: `${activeRes.length} 研究`, tone:'info', val: `${activeRes.length}<span class="k-unit">研究</span>`, sub: ddlSub, tab:'overview'},
     {lbl:'知识沉淀', badge: `反默认 ${antiN}`, tone:'warn', val: `${D.knowledge.length}<span class="k-unit">条</span>`, sub:'点击进入全文无截断资料库', tab:'kb'},
   ];
@@ -341,60 +344,39 @@ function renderOverview() {
   </div>`;
 
   const F = D.frontier || {}, FF = F.frontier_freshness || {};
-  const extPapers = F.external_entries || [];
-  const tlEvents = (F.events || []).filter(e => e.source !== 'external_frontier');
   const dig = F.digest || null, digBody = dig?.digest || null;
-  const impMap = {threat:['碰撞威胁','err'], dead_end:['已证伪禁区','warn'], reuse:['直接复用','ok'], gap:['可攻空白','info'], anchor:['基准锚点','']};
-  const digestStripHtml = digBody && digBody.headline ? `<div class="gpu-strip" style="margin:0 0 12px;border-left:3px solid var(--accent)">
-    <div class="row-top" style="margin-bottom:6px">
-      <div><b>⚡ 异步双轨时间线摘要</b> <span class="tag info">${esc(dig.worker_model || 'auto')}</span></div>
-      <span class="mono muted">${esc(dig.generated_at || '')}</span>
-    </div>
-    <div style="font-size:13px;font-weight:600;margin-bottom:6px">${esc(digBody.headline)}</div>
-    <div class="grid-2" style="margin:0;gap:10px">
-      ${(digBody.counter_intuitive || []).length ? `<div><div class="muted" style="font-size:11.5px;font-weight:650;margin-bottom:3px">反直觉发现</div><ul class="proj-list" style="color:var(--text-2)">${digBody.counter_intuitive.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-      ${(digBody.collisions || []).length ? `<div><div class="muted" style="font-size:11.5px;font-weight:650;margin-bottom:3px">碰撞与防重复造轮子预警</div><ul class="proj-list" style="color:var(--warn)">${digBody.collisions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-    </div>
-    ${(digBody.next_checks || []).length ? `<div class="muted" style="font-size:12px;margin-top:6px"><b>下一步可证伪核验：</b>${digBody.next_checks.map(esc).join(' · ')}</div>` : ''}
-  </div>` : '';
-  const extPapersHtml = extPapers.length ? extPapers.slice(0, 8).map(p => {
-    const [lbl, tone] = impMap[p.impact] || [p.impact || '锚点', ''];
-    const idChip = p.url ? `<a href="${esc(p.url)}" target="_blank" class="mono" style="font-weight:650">${esc(p.id)}</a>` : `<span class="mono" style="font-weight:650">${esc(p.id)}</span>`;
-    return `<div class="row-item">
-      <div class="row-top">
-        <div>${idChip} <span class="tag ${tone}">${esc(lbl)}</span> <span class="tag">${esc(p.track || 'global')}</span></div>
-        <span class="mono muted">${esc(p.date || '')}</span>
-      </div>
-      <div style="font-weight:600;font-size:12.8px;margin-top:3px">${esc(p.title)}</div>
-      ${p.mechanism ? `<div class="muted mono" style="font-size:11.5px;margin-top:2px">机制：${esc(p.mechanism)}</div>` : ''}
-      <div style="font-size:12.3px;color:var(--text-2);margin-top:2px">${esc(p.finding)}</div>
-    </div>`;
-  }).join('') : '<div class="muted">暂无外界前沿论文记录（运行 <code>rds frontier scan</code> 或 <code>rds frontier digest --async</code> 自动入库）。</div>';
-  const tlEventsHtml = tlEvents.length ? tlEvents.slice(0, 10).map(ev => {
-    const srcTag = ev.source === 'timeline' ? ['里程碑','info'] : (ev.source === 'colab' ? ['云端作业','ok'] : ['新产物','']);
-    return `<div class="row-item">
-      <div class="row-top">
-        <div><span class="tag ${srcTag[1]}">${srcTag[0]}</span> <b>${esc(ev.track || 'global')}</b></div>
-        <span class="mono muted">${esc((ev.ts || '').slice(0, 16))}</span>
-      </div>
-      <div style="font-size:12.5px;color:var(--text-2);margin-top:3px">${esc(ev.summary)}</div>
-    </div>`;
-  }).join('') : '<div class="muted">近 72h 暂无内部推进记录（运行 <code>rds timeline add</code> 记入关键转向）。</div>';
-  const frontierCardHtml = `<div class="card">
+  const quickDigestHtml = digBody && digBody.headline ? `<div class="card" style="border-left:3px solid var(--accent)">
     <div class="card-h">
-      <h2>前沿时间线与反重复发明雷达</h2>
-      <span class="muted" style="font-size:12px">${FF.stale ? `<span class="tag warn">⚠️ 前沿库已 ${FF.age_days} 天未刷新</span> ` : ''}外界论文 <b>${extPapers.length}</b> 篇 · 近 72h 内部动态 <b>${tlEvents.length}</b> 条</span>
+      <h2>⚡ 异步前沿与时间线快报 <span class="tag info" style="margin-left:6px">${esc(dig.worker_model || 'auto')}</span></h2>
+      <div style="display:flex;align-items:center;gap:8px"><span class="mono muted">${esc(dig.generated_at || '')}</span><button class="btn" type="button" data-jump="frontier">展开完整前沿时间线 →</button></div>
     </div>
     <div class="card-b">
-      ${digestStripHtml}
-      <div class="grid-2" style="margin-bottom:0">
-        <div><div style="font-size:12.5px;font-weight:650;margin-bottom:6px">🌐 外界最新前沿论文（防重复发明对照）</div>${extPapersHtml}</div>
-        <div><div style="font-size:12.5px;font-weight:650;margin-bottom:6px">⚡ 近 72h 内部推进与实测动态</div>${tlEventsHtml}</div>
-      </div>
+      <div style="font-size:13.5px;font-weight:650;margin-bottom:6px">${esc(digBody.headline)}</div>
+      ${(digBody.collisions || []).length ? `<div style="font-size:12.5px;color:var(--warn)"><b>防重复发明预警：</b>${esc(digBody.collisions[0])}</div>` : ''}
     </div>
-  </div>`;
+  </div>` : '';
 
   $('#pane-overview').innerHTML = `
+    ${quickDigestHtml}
+    <div class="card">
+      <div class="card-h">
+        <h2>在跑与排队实验速览</h2>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="muted" style="font-size:12px">${soonest ? `最早完工 <b>${esc(soonest.eta_clock)}</b> · ` : ''}运行 ${C.counts?.running||0} · 排队 ${C.counts?.queued||0}</span>
+          <button class="btn" type="button" data-jump="compute">算力与额度详情 →</button>
+        </div>
+      </div>
+      <div class="card-b" style="padding:0">
+        ${activeJobs.length ? `<table><thead><tr><th>状态</th><th>任务名</th><th>课题</th><th>卡型</th><th>进度与 ETA</th><th>账号</th><th>开始/更新</th></tr></thead><tbody>${jobRows(activeJobs.slice(0, 6), true)}</tbody></table>` : '<div class="muted" style="padding:14px 16px">当前没有运行中或排队中的远程实验（完整额度与历史记录见「3 算力与额度」）。</div>'}
+      </div>
+    </div>
+
+    <h2 style="font-size:14.5px;margin:18px 0 10px">活跃课题（${activeProjects.length}）</h2>
+    <div class="grid-cards">${activeProjects.map(renderProj).join('')}</div>
+    ${archivedProjects.length ? `<details class="drawer"><summary>已归档 / 参考课题（${archivedProjects.length}）</summary><div class="grid-cards" style="margin-top:12px">${archivedProjects.map(renderProj).join('')}</div></details>` : ''}
+  `;
+
+  $('#pane-compute').innerHTML = `
     <div class="grid-2">
       <div class="card">
         <div class="card-h">
@@ -420,23 +402,89 @@ function renderOverview() {
         <div class="card-b">${aiQuotaHtml}</div>
       </div>
     </div>
-
-    ${frontierCardHtml}
-
     <div class="card">
       <div class="card-h">
-        <h2>在跑与排队实验</h2>
+        <h2>全部在跑与排队实验</h2>
         <span class="muted" style="font-size:12px">${soonest ? `最早完工 <b>${esc(soonest.eta_clock)}</b>（${esc(soonest.name)}） · ` : ''}运行 ${C.counts?.running||0} · 排队 ${C.counts?.queued||0} · 已完成 ${C.counts?.done||0}</span>
       </div>
       <div class="card-b" style="padding:0">
         ${activeJobs.length ? `<table><thead><tr><th>状态</th><th>任务名</th><th>课题</th><th>卡型</th><th>进度与 ETA</th><th>账号</th><th>开始/更新</th></tr></thead><tbody>${jobRows(activeJobs, true)}</tbody></table>` : '<div class="muted" style="padding:14px 16px">当前没有运行中或排队中的远程实验。</div>'}
       </div>
     </div>
-    ${histJobs.length ? `<details class="drawer" style="margin-top:-4px;margin-bottom:16px"><summary>展开近期已结束任务（${histJobs.length} 条）</summary><table style="margin-top:8px"><thead><tr><th>状态</th><th>任务名</th><th>课题</th><th>卡型</th><th>账号</th><th>时间</th></tr></thead><tbody>${jobRows(histJobs, false)}</tbody></table></details>` : ''}
+    ${histJobs.length ? `<div class="card"><div class="card-h"><h2>近期已结束任务</h2><span class="muted" style="font-size:12px">${histJobs.length} 条</span></div><div class="card-b" style="padding:0"><table><thead><tr><th>状态</th><th>任务名</th><th>课题</th><th>卡型</th><th>账号</th><th>时间</th></tr></thead><tbody>${jobRows(histJobs, false)}</tbody></table></div></div>` : ''}
+  `;
+  $$('[data-jump]').forEach(b => b.onclick = () => showTab(b.dataset.jump));
+}
 
-    <h2 style="font-size:14.5px;margin:18px 0 10px">活跃课题（${activeProjects.length}）</h2>
-    <div class="grid-cards">${activeProjects.map(renderProj).join('')}</div>
-    ${archivedProjects.length ? `<details class="drawer"><summary>已归档 / 参考课题（${archivedProjects.length}）</summary><div class="grid-cards" style="margin-top:12px">${archivedProjects.map(renderProj).join('')}</div></details>` : ''}
+let fImpact = 'all';
+function renderFrontier() {
+  const F = D.frontier || {}, FF = F.frontier_freshness || {};
+  const q = ($('#fr-q')?.value || '').trim().toLowerCase();
+  const trk = $('#fr-track')?.value || '';
+  const allPapers = F.external_entries || [];
+  const allEvents = (F.events || []).filter(e => e.source !== 'external_frontier');
+  const papers = allPapers.filter(p => {
+    if (fImpact !== 'all' && p.impact !== fImpact) return false;
+    if (trk && (p.track || 'global') !== trk) return false;
+    if (!q) return true;
+    return `${p.id} ${p.title} ${p.mechanism} ${p.finding} ${p.track}`.toLowerCase().includes(q);
+  });
+  const events = allEvents.filter(e => {
+    if (trk && (e.track || 'global') !== trk) return false;
+    if (!q) return true;
+    return `${e.track} ${e.summary} ${e.source}`.toLowerCase().includes(q);
+  });
+  const dig = F.digest || null, digBody = dig?.digest || null;
+  const impMap = {threat:['碰撞威胁','err'], dead_end:['已证伪禁区','warn'], reuse:['直接复用','ok'], gap:['可攻空白','info'], anchor:['基准锚点','']};
+  const digestStripHtml = digBody && digBody.headline ? `<div class="card" style="border-left:3px solid var(--accent)">
+    <div class="card-h">
+      <h2>⚡ 异步双轨时间线摘要 <span class="tag info" style="margin-left:6px">${esc(dig.worker_model || 'auto')}</span></h2>
+      <span class="mono muted">${esc(dig.generated_at || '')}</span>
+    </div>
+    <div class="card-b">
+      <div style="font-size:13.5px;font-weight:650;margin-bottom:8px">${esc(digBody.headline)}</div>
+      <div class="grid-2" style="margin:0;gap:12px">
+        ${(digBody.counter_intuitive || []).length ? `<div><div class="muted" style="font-size:12px;font-weight:650;margin-bottom:4px">反直觉发现</div><ul class="proj-list" style="color:var(--text-2)">${digBody.counter_intuitive.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+        ${(digBody.collisions || []).length ? `<div><div class="muted" style="font-size:12px;font-weight:650;margin-bottom:4px">碰撞与防重复造轮子预警</div><ul class="proj-list" style="color:var(--warn)">${digBody.collisions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+      </div>
+      ${(digBody.next_checks || []).length ? `<div class="muted" style="font-size:12px;margin-top:8px"><b>下一步可证伪核验：</b>${digBody.next_checks.map(esc).join(' · ')}</div>` : ''}
+    </div>
+  </div>` : '';
+  const papersHtml = papers.length ? papers.map(p => {
+    const [lbl, tone] = impMap[p.impact] || [p.impact || '锚点', ''];
+    const idChip = p.url ? `<a href="${esc(p.url)}" target="_blank" class="mono" style="font-weight:650">${esc(p.id)}</a>` : `<span class="mono" style="font-weight:650">${esc(p.id)}</span>`;
+    return `<div class="row-item">
+      <div class="row-top">
+        <div>${idChip} <span class="tag ${tone}">${esc(lbl)}</span> <span class="tag">${esc(p.track || 'global')}</span></div>
+        <span class="mono muted">${esc(p.date || '')}</span>
+      </div>
+      <div style="font-weight:600;font-size:13px;margin-top:3px">${esc(p.title)}</div>
+      ${p.mechanism ? `<div class="muted mono" style="font-size:11.5px;margin-top:2px">机制：${esc(p.mechanism)}</div>` : ''}
+      <div style="font-size:12.5px;color:var(--text-2);margin-top:2px">${esc(p.finding)}</div>
+    </div>`;
+  }).join('') : '<div class="muted">当前筛选下无外界前沿论文（运行 <code>rds frontier pulse</code> 自动扫描并整理）。</div>';
+  const eventsHtml = events.length ? events.map(ev => {
+    const srcTag = ev.source === 'timeline' ? ['里程碑','info'] : (ev.source === 'colab' ? ['云端作业','ok'] : ['新产物','']);
+    return `<div class="row-item">
+      <div class="row-top">
+        <div><span class="tag ${srcTag[1]}">${srcTag[0]}</span> <b>${esc(ev.track || 'global')}</b></div>
+        <span class="mono muted">${esc((ev.ts || '').slice(0, 16))}</span>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-2);margin-top:3px">${esc(ev.summary)}</div>
+    </div>`;
+  }).join('') : '<div class="muted">近 72h 暂无匹配的内部动态。</div>';
+  $('#fr-body').innerHTML = `
+    ${digestStripHtml}
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-h"><h2>🌐 外界前沿论文（防重复发明对照）</h2><span class="muted" style="font-size:12px">${FF.stale ? `<span class="tag warn">过期 ${FF.age_days}天</span> ` : ''}${papers.length} / ${allPapers.length} 篇</span></div>
+        <div class="card-b">${papersHtml}</div>
+      </div>
+      <div class="card">
+        <div class="card-h"><h2>⚡ 近 72h 内部推进与实测时间线</h2><span class="muted" style="font-size:12px">${events.length} / ${allEvents.length} 条</span></div>
+        <div class="card-b">${eventsHtml}</div>
+      </div>
+    </div>
   `;
 }
 
@@ -556,6 +604,12 @@ function renderTaste() {
 
 renderTop();
 renderOverview();
+const fTracks = [...new Set([...(D.frontier?.external_entries || []).map(p => p.track || 'global'), ...(D.frontier?.events || []).map(e => e.track || 'global')])].sort();
+$('#fr-track').innerHTML = '<option value="">全部课题</option>' + fTracks.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+$$('[data-fi]').forEach(b => b.onclick = () => { fImpact = b.dataset.fi; $$('[data-fi]').forEach(x => x.classList.toggle('on', x === b)); renderFrontier(); });
+$('#fr-q').oninput = renderFrontier;
+$('#fr-track').onchange = renderFrontier;
+renderFrontier();
 const projs = [...new Set(D.knowledge.map(k => k.project))].sort();
 $('#kb-proj').innerHTML = '<option value="">全部课题</option>' + projs.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
 $$('[data-k]').forEach(b => b.onclick = () => { kbKind = b.dataset.k; $$('[data-k]').forEach(x => x.classList.toggle('on', x === b)); renderKb(); });
@@ -584,17 +638,34 @@ def render_hub_html(payload: dict) -> str:
         "<header class='topbar'>"
         "<div class='brand'>研</div>"
         "<div class='title-block'><h1 id='title'>一体化科研工作台</h1><div class='meta' id='meta'></div></div>"
-        "<div class='top-actions'><span class='muted' style='font-size:12px'>快捷键：1–4 切页 · / 搜索</span>"
+        "<div class='top-actions'><span class='muted' style='font-size:12px'>快捷键：1–6 切页 · / 搜索</span>"
         "<button id='theme-btn' class='btn' type='button'>深色模式</button></div>"
         "</header>"
         "<div id='kpis' class='kpis'></div>"
         "<nav class='tabs'>"
-        "<button class='tab on' data-tab='overview'>1 总览与额度</button>"
-        "<button class='tab' data-tab='kb'>2 资料库 <span class='cnt' id='cnt-kb'>0</span></button>"
-        "<button class='tab' data-tab='tree'>3 研究树与论文 <span class='cnt' id='cnt-tree'>0</span></button>"
-        "<button class='tab' data-tab='taste'>4 AI 科研准绳</button>"
+        "<button class='tab on' data-tab='overview'>1 驾驶舱</button>"
+        "<button class='tab' data-tab='frontier'>2 前沿与时间线 <span class='cnt' id='cnt-frontier'>0</span></button>"
+        "<button class='tab' data-tab='compute'>3 算力与额度 <span class='cnt' id='cnt-compute'>0</span></button>"
+        "<button class='tab' data-tab='kb'>4 资料库 <span class='cnt' id='cnt-kb'>0</span></button>"
+        "<button class='tab' data-tab='tree'>5 研究树与论文 <span class='cnt' id='cnt-tree'>0</span></button>"
+        "<button class='tab' data-tab='taste'>6 AI 科研准绳</button>"
         "</nav>"
         "<section id='pane-overview' class='pane'></section>"
+        "<section id='pane-frontier' class='pane hide'>"
+        "<div class='toolbar'>"
+        "<input id='fr-q' type='search' placeholder='筛选前沿论文与 72h 时间线：arXiv ID、机制词、课题…'/>"
+        "<select id='fr-track'></select>"
+        "<div class='seg'>"
+        "<button data-fi='all' class='on'>全部</button>"
+        "<button data-fi='threat'>碰撞威胁</button>"
+        "<button data-fi='dead_end'>已证伪禁区</button>"
+        "<button data-fi='reuse'>直接复用</button>"
+        "<button data-fi='anchor'>基准锚点</button>"
+        "</div>"
+        "</div>"
+        "<div id='fr-body'></div>"
+        "</section>"
+        "<section id='pane-compute' class='pane hide'></section>"
         "<section id='pane-kb' class='pane hide'>"
         "<div class='toolbar'>"
         "<input id='kb-q' type='search' placeholder='全文搜索（按 / 聚焦）：反默认认知、原语、禁区、证据…'/>"

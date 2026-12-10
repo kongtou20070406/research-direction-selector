@@ -237,3 +237,34 @@ def test_digest_frontier_and_timeline_positive_and_negative(tmp_path: Path, monk
     tl_balanced = rds_frontier.build_timeline(proj, hours=72, limit=6, profile=profile)
     assert any(e["source"] == "external_frontier" for e in tl_balanced["events"])
     assert any(e["source"] == "timeline" for e in tl_balanced["events"])
+
+    # Pulse end-to-end (positive with vault rebuild + negative dry_run)
+    vault = tmp_path / "pulse_vault"
+    (vault / "知识库" / "_数据").mkdir(parents=True)
+    pulse_res = fw.run_frontier_pulse(
+        vault=vault,
+        project_root=proj,
+        topics=["demo:fallback"],
+        profile={"vault": str(vault), "models": {"frontier-worker": "mock/research-model"}},
+        fetcher=fake_fetcher2,
+        llm_caller=lambda p, t: tl_llm(p, t) if "dual-track" in p else json.dumps([{
+            "id": "arXiv:2612.88888", "title": "Fallback Paper", "date": "2026-12-10",
+            "url": "https://arxiv.org/abs/2612.88888", "impact": "anchor",
+            "mechanism": "pulse test mechanism", "finding": "Saved cleanly by pulse.",
+        }]),
+    )
+    assert pulse_res["topics_run"] == 1
+    assert pulse_res["papers_saved"] == 1
+    assert pulse_res["hub_html"] and Path(pulse_res["hub_html"]).is_file()
+    assert (vault / ".rds" / "frontier_pulse_last.json").is_file()
+
+    pulse_dry = fw.run_frontier_pulse(
+        vault=vault,
+        project_root=proj,
+        topics=["demo:fallback"],
+        profile={"vault": str(vault)},
+        dry_run=True,
+        fetcher=fake_fetcher2,
+        llm_caller=bad_llm,
+    )
+    assert pulse_dry["dry_run"] is True and pulse_dry["papers_saved"] == 0 and pulse_dry["hub_html"] == ""

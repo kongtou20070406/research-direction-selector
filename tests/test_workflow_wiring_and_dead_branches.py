@@ -194,7 +194,7 @@ def test_core_glue_modules_obelisk_workspace_ops_and_hub_view(tmp_path: Path, mo
             "events": [{"ts": "2026-12-10 10:00", "source": "timeline", "track": "demo", "summary": "Smoke passed"}],
         },
     })
-    assert "<!doctype html>" in html.lower() and "前沿时间线与反重复发明雷达" in html and "arXiv:2612.13385" in html and "Deep recurrence pivot" in html
+    assert "<!doctype html>" in html.lower() and "pane-frontier" in html and "pane-compute" in html and "arXiv:2612.13385" in html and "Deep recurrence pivot" in html
 
 
 def test_end_to_end_project_lifecycle_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
