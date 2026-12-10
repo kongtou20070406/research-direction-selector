@@ -93,7 +93,7 @@ def make_field_cmap(name: str = "iclr_glacier_field", *, diverging: bool = False
     return LinearSegmentedColormap.from_list(f"{name}_{key}", list(stops))
 
 
-def apply_nature_rcparams(base_fontsize: float = 7.6) -> None:
+def apply_nature_rcparams(base_fontsize: float = 7.6, *, for_svg_composite: bool = False) -> None:
     import matplotlib.pyplot as plt
 
     tick_fs = max(7.0, base_fontsize - 0.6)
@@ -105,7 +105,7 @@ def apply_nature_rcparams(base_fontsize: float = 7.6) -> None:
         "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#000000", "axes.linewidth": 0.50,
         "xtick.color": "#000000", "ytick.color": "#000000", "xtick.major.width": 0.50, "ytick.major.width": 0.50,
         "xtick.major.size": 2.4, "ytick.major.size": 2.4, "axes.grid": False,
-        "lines.linewidth": 0.95, "lines.markersize": 2.6, "svg.fonttype": "path",
+        "lines.linewidth": 0.95, "lines.markersize": 2.6, "svg.fonttype": ("none" if for_svg_composite else "path"),
         "pdf.fonttype": 42, "ps.fonttype": 42,
         "figure.facecolor": "#FFFFFF", "axes.facecolor": "#FFFFFF",
     })
