@@ -17,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_freshness  # noqa: E402
+import rds_frontier  # noqa: E402
 import rds_migrate  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
@@ -193,6 +194,12 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             defects.append(f"Stale top-level ledger: {fresh['summary_line']}")
     if fresh.get("hub_stale"):
         advisories.append("STALE_HUB: Vault hub_state.json lags newest project evidence; refresh via `rds hub`")
+    tl = rds_frontier.build_timeline(root, profile=fresh_prof, hours=72, limit=8)
+    fr_info = tl.get("frontier_freshness") or {}
+    if fr_info.get("stale"):
+        advisories.append(
+            f"STALE_FRONTIER: external frontier log is {fr_info['age_days']}d old (>{fr_info['stale_days']}d); run `rds frontier scan --days 90 --query \"...\"`"
+        )
     rds_profile.auto_upgrade_profile_if_safe()
     upg = rds_profile.check_upgrade_reinit()
     if upg.get("requires_human") and not rds_profile._is_on_dev_branch():
@@ -218,6 +225,8 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "review_gate": ((panel or {}).get("triage") or {}).get("recommended_gate") if panel else None,
         },
         "freshness": fresh,
+        "frontier": fr_info,
+        "timeline": tl.get("events") or [],
         "hub": hub_proj,
         "upgrade_reinit": upg if (upg.get("requires_human") and not rds_profile._is_on_dev_branch()) else None,
         "top_defects": defects[:5],

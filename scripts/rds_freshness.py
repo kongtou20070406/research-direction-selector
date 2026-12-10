@@ -131,6 +131,40 @@ def _is_noise_file(p: Path) -> bool:
         return True
 
 
+def _extract_artifact_headline(p: Path) -> str:
+    """Extract a concise 1-line title/verdict from a Markdown card/report or JSON summary (0 LLM tokens)."""
+    try:
+        raw = p.read_text(encoding="utf-8-sig", errors="replace")[:4096]
+    except OSError:
+        return ""
+    if p.suffix.lower() == ".md":
+        title = ""
+        for ln in raw.splitlines()[:20]:
+            s = ln.strip()
+            if not s or s.startswith(("<!--", "---")):
+                continue
+            if s.startswith("#"):
+                title = s.lstrip("#").strip()
+                break
+            if not title and len(s) >= 8:
+                title = s
+        return title[:110]
+    if p.suffix.lower() == ".json":
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return ""
+        if isinstance(obj, dict):
+            for k in ("headline", "summary"):
+                val = obj.get(k)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:110]
+            parts = [f"{k}={obj[k]}" for k in ("verdict", "status", "best_model", "pass", "ok") if k in obj and not isinstance(obj[k], (dict, list))]
+            if parts:
+                return ", ".join(parts)[:110]
+    return ""
+
+
 def _collect_primary_artifacts(root: Path, shared_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collect primary research outputs (cards, docs, reports, results, KBs) with mtimes."""
     items: list[dict[str, Any]] = []
@@ -180,7 +214,7 @@ def _collect_primary_artifacts(root: Path, shared_entries: list[dict[str, Any]])
             top_sub = rel_parts[0] if len(rel_parts) > 1 else "root"
             _add(p, "report", f"report:{top_sub}")
 
-    # 4. Key result JSONs
+    # 4. Key result JSONs (root RESULTS.json, results/, experiments/*/results/, experiments/*/*/results/, scratch/)
     if (root / "RESULTS.json").is_file():
         _add(root / "RESULTS.json", "results", "results:root")
     res_dir = root / "results"
@@ -190,6 +224,23 @@ def _collect_primary_artifacts(root: Path, shared_entries: list[dict[str, Any]])
                 continue
             top_sub = p.relative_to(res_dir).parts[0]
             _add(p, "results", f"results:{top_sub}")
+    exp_dir = root / "experiments"
+    if exp_dir.is_dir():
+        for sub in exp_dir.iterdir():
+            if not sub.is_dir() or sub.name in _SKIP_DIRS:
+                continue
+            cand_dirs = [sub / "results"] + [d / "results" for d in sub.iterdir() if d.is_dir() and d.name not in _SKIP_DIRS]
+            for rd in cand_dirs:
+                if not rd.is_dir():
+                    continue
+                for p in rd.glob("*.json"):
+                    if not _is_noise_file(p):
+                        _add(p, "results", f"exp:{sub.name}")
+    scratch_dir = root / "scratch"
+    if scratch_dir.is_dir():
+        for p in scratch_dir.glob("*.json"):
+            if not _is_noise_file(p):
+                _add(p, "results", "scratch")
 
     # 5. Project-local & shared-root sub-line KBs
     for rel in ("knowledge.jsonl", "ledger/knowledge.jsonl", ".rds/knowledge.jsonl"):
@@ -314,7 +365,16 @@ def scan_freshness(
         "ref_lag_hours": ref_lag_h,
         "max_lag_hours": max_lag_h,
         "stale_ledgers": stale_ledgers,
-        "newer_artifacts": [{"path": it["path"], "kind": it["kind"], "mtime": it["mtime_str"]} for it in newer_picked],
+        "newer_artifacts": [
+            {
+                "path": it["path"],
+                "kind": it["kind"],
+                "mtime": it["mtime_str"],
+                "mtime_iso": _fmt_iso(it["mtime"]),
+                "headline": _extract_artifact_headline(Path(it["abs_path"])),
+            }
+            for it in newer_picked
+        ],
         "shared_sublines": [e["name"] for e in shared if not e["is_primary"]],
         "kb_lag": kb_lag,
         "hub_stale": hub_stale,

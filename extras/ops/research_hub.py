@@ -21,6 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_freshness  # noqa: E402
+import rds_frontier  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
 import rds_taste  # noqa: E402
@@ -909,6 +910,7 @@ def collect_hub_payload(vault: Path, *, today: _dt.date | None = None, include_l
         "ai_quota": ai_quota,
         "programs": programs,
         "pdfs": pdfs,
+        "frontier": rds_frontier.build_timeline(profile={"vault": str(vault.resolve())}, hours=72, limit=12),
         "taste": {
             "principles_zh": _PRINCIPLES_ZH,
             "aphorisms_ai": rds_taste.parse_aphorisms(taste_raw),

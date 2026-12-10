@@ -33,7 +33,7 @@ Core 5 AI Verbs (Obelisk-style low-friction entry; remember these 5 first):
 
 Specialist & Ops Commands (all directly callable, 100% backward compatible):
   Paper     : pitch | polish-start | polish-check | polish-done | gate | typeset | fig <audit|html|tikz> | bib | cadence | plain
-  Research  : formal | efficiency | probe | resources [--bench] | taste | kb | recall | session | handoff
+  Research  : formal | efficiency | probe | frontier | timeline | resources [--bench] | taste | kb | recall | session | handoff
   Infra/Ops : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | sync
 """
 
@@ -668,6 +668,10 @@ def main(argv: list[str] | None = None) -> int:
         return _load_skill("research-gate", "program").main(rest)
     if cmd == "probe":
         return _load_skill("research-gate", "data_shortcut_probe").main(rest)
+    if cmd == "frontier":
+        return _load_script("rds_frontier").main_frontier(rest)
+    if cmd == "timeline":
+        return _load_script("rds_frontier").main_timeline(rest)
     if cmd == "migrate":
         return _load_script("rds_migrate").main(rest)
     if cmd == "share":

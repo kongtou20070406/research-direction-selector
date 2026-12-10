@@ -29,7 +29,7 @@ RDS 让一位研究者与**主模型**（负责假说设计、机理建模、论
 | 你在对话里提的需求 | 后台静默流转的动作 | 零 token 确定性门禁 |
 |---|---|---|
 | “用大白话盘一下各条线进展” | `research-lead` 静默跑 `rds status --ai`（含 `v8.7` 过期雷达），沿用 `ml-paper-audit` 的五槽位大白话汇报协议、显式 A/B 拍板选项与主会话隔离（禁自造名、禁缩写、禁公式、禁标题墙与日志倾倒） | 顶层台账滞后雷达 + 同仓支线知识库汇聚 + `rds plain`（孤立 A/B 选项、对话大白话与 27 条机器坏习惯检测） |
-| “上卡验证这个新机制” | `research-gate` 查历史禁区；`reference/` 写纯净 PyTorch，可选用 Proofline 算理论下界，有空间再进 `engine/` 写算子 | AST 纯净度 + 前反向数值等价 + 同配方多随机种子基线 |
+| “上卡验证这个新机制” | `research-gate` 先过 60 秒反重复发明预检（`rds frontier check` / `rds frontier scan` + `rds kb` + 已有脚本复用）；`reference/` 写纯净 PyTorch，可选用 Proofline 算理论下界，有空间再进 `engine/` 写算子 | 外界前沿与内部禁区预检 + AST 纯净度 + 前反向数值等价 + 同配方多随机种子基线 |
 | “让独立审稿人核一下这条证明” | 并发拉起只读审稿代理，只收可复现原始证据（不收口头结论） | Lean 4 / SymPy / Python 反例或纯 CPU 探针复核 |
 | “写第 3 节 / 准备顶会封板” | `paper-write` 三道人审闸门：首屏 Pitch → `[EVIDENCE]`/`[PROSE]` 分流 → 纯润色（盲审自动附带渲染页图与 `figures_sha256`；code-audit 核查论文公式与打分对称性） | `paper_gate.py --milestone`（`paper_narrative_checks.py` 缩写冲突/孤立图表/TOST 谬误、`manuscript_formal.py` `number_provenance.json` + `ci_of`、`polish_diff.py` 排版参数免误报事实锁、`verify_bib.py` arXiv/Crossref/OpenAlex/Semantic Scholar + `CITE-UNCHECKED`） |
 | “画一张主图” | 主模型用 `1:1 pt` 纯矢量 HTML/SVG（`templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html`）、Ti*k*Z 或 Matplotlib 直接出图并绑定 `RESULTS.json` | `render_html_svg.py` DOM/SVG 探针（`getScreenCTM()` 真实印刷字号、`text_on_mark`、禁 `<pattern>`/`paint-order`）+ `audit_figure_taste.py --views`（`.html` 审计、`squint.png` 眯眼层次、XY 切分面板图、PDF Type-3/双盲） |
@@ -40,6 +40,8 @@ RDS 让一位研究者与**主模型**（负责假说设计、机理建模、论
 
 ```bash
 rds status --ai                                          # 读取唯一真源 .rds/hub_state.json 输出 10 秒决策脉冲
+rds frontier check --query "recurrent latent reasoning"  # 60 秒反重复发明预检（外界最新论文 + 内部知识库 + 仓内可复用脚本）
+rds timeline --hours 72                                  # 过去 72 小时双轨时间线（外界前沿论文 × 内部转向、实验结果与云端作业）
 rds verify paper/ --stage language --code src/ --with-paper  # 一键确定性总检（溯源、叙事、排版、代码核查）
 rds fig html fig1.html --out fig1.pdf --venue icml --span full --png
 rds fig audit fig1.png --source fig1.html --views views/ # 物理/HTML/PDF 门禁 + 1.2mm 眯眼图与面板裁切

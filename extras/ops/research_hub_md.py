@@ -234,6 +234,11 @@ def summarize_hub_for_ai(state: dict[str, Any], *, project_root: Path | None = N
             matched_proj = row
 
     c_counts = colab.get("counts") if isinstance(colab.get("counts"), dict) else {}
+    recent_done = [
+        {"name": j.get("name"), "project": j.get("project"), "gpu": j.get("gpu"), "status": j.get("status"), "updated": j.get("updated")}
+        for j in (colab.get("jobs") or [])
+        if isinstance(j, dict) and j.get("status") in ("done", "salvaged", "cancelled", "failed")
+    ][:6]
     out: dict[str, Any] = {
         "generated_at": state.get("generated_at"),
         "vault_overview_md": str((vault_root / OVERVIEW_MD).resolve()) if vault_root else None,
@@ -245,7 +250,7 @@ def summarize_hub_for_ai(state: dict[str, Any], *, project_root: Path | None = N
             "colab_cu": colab.get("total_cu"), "colab_rate": colab.get("total_rate"),
             "running_total": int(c_counts.get("running", colab.get("running_total") or 0)),
             "queued_total": int(c_counts.get("queued", colab.get("queued_total") or 0)),
-            "active_jobs": active_jobs[:6], "local_gpu": colab.get("local_gpu"),
+            "active_jobs": active_jobs[:6], "recent_finished": recent_done, "local_gpu": colab.get("local_gpu"),
             "resource_guard": {
                 "max_cpu_threads": guard.get("max_cpu_threads"),
                 "vram_fraction": guard.get("vram_fraction"),
@@ -405,6 +410,16 @@ def render_global_overview_md(payload: dict[str, Any]) -> str:
             rem = f"剩余 `{a.get('remaining_pct')}%`" if a.get("remaining_pct") is not None else str(a.get("balance") or "")
             det = f" · {a['detail_zh']}" if a.get("detail_zh") else ""
             lines.append(f"> - **配额告警** {a.get('label') or a.get('provider')}：{a.get('pace_zh')}（{rem}{det}）")
+
+    frontier_ev = ((payload.get("frontier") or {}).get("events") or [])[:8]
+    if frontier_ev:
+        lines.extend(["", "## 前沿时间线（外界最新论文 × 近 72h 推进）", ""])
+        for ev in frontier_ev:
+            ts = str(ev.get("ts") or "")[:16]
+            src = "🌐" if ev.get("source") == "external_frontier" else ("⚡" if ev.get("source") == "timeline" else "🖥️")
+            trk = escape_obsidian_inline(str(ev.get("track") or "global"))
+            summ = escape_obsidian_inline(first_complete_clause(str(ev.get("summary") or ""), max_len=180))
+            lines.append(f"- {src} `{ts}` · **{trk}** — {summ}")
 
     lines.extend(["", "## 活跃研究课题", ""])
     for pr in active_res:
