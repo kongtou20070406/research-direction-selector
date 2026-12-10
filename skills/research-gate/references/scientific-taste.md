@@ -2,6 +2,13 @@
 
 Use verbatim primary-source scientific aphorisms as active evaluation priors (never pad with verbose hand-written rules).
 
+## 0. Clinical Core (3-Anchor Default)
+- **Karl Popper** (1974): *"They work with bold conjectures and severe attempts at refuting their own conjectures."*
+- **Donald T. Campbell & Julian C. Stanley** (1963): *"Both types of criteria [internal and external validity] are obviously important, even though they are frequently at odds in that features increasing one may jeopardize the other. ... [T]he selection of designs strong in both types of validity is obviously our ideal."*
+- **Richard P. Feynman** (1974): *"The first principle is that you must not fool yourself—and you are the easiest person to fool. After you've not fooled yourself, it's easy not to fool other scientists. You just have to be honest in a conventional way after that."*
+
+Anchor positioning in the unresolved structural problem rather than venue-tier anxiety; treat internal mechanism isolation and matched real-task external validity controls as co-equal scientific evidence; state claims at the exact strength of the data.
+
 ## 1. Specialization & Minimal Core
 - **David Hilbert** (1900, 1918): *"In dealing with mathematical problems, specialization plays, as I believe, a still more important part than generalization. Perhaps in most cases where we unsuccessfully seek the answer to a question, the cause of the failure lies in the fact that problems simpler and easier than the one in hand have been either not at all or incompletely solved."* / *"Besides, it is an error to believe that rigor in the proof is the enemy of simplicity. On the contrary, we find it confirmed by numerous examples that the rigorous method is at the same time the simpler and the more easily comprehended."* / *"A mathematical theory is not to be considered complete until you have made it so clear that you can explain it to the first man whom you meet on the street."*
 - **Albert Einstein** (1933): *"It can scarcely be denied that the supreme goal of all theory is to make the irreducible basic elements as simple and as few as possible without having to surrender the adequate representation of a single datum of experience."*

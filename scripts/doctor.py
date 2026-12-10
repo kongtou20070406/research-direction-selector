@@ -176,7 +176,7 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
     goal_p = root / "GOAL.md"
     if goal_p.is_file():
         gtxt = goal_p.read_text(encoding="utf-8-sig", errors="replace")
-        if rds_migrate.GOAL_GATE_LINE_RE.search(gtxt):
+        if rds_migrate.find_goal_gate_lines(gtxt):
             rows.append(("goal", "WARN", "GOAL.md contains workflow gate tokens; keep GOAL pure and move gates to RDS interlocks/calibrators"))
         else:
             rows.append(("goal", "OK", "GOAL.md free of workflow gate clutter"))
