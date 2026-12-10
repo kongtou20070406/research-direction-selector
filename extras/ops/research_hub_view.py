@@ -196,10 +196,17 @@ function renderTop() {
   const gpuSub = LG ? `${LG.name} · 显存 ${LG.mem_used_gb ?? '—'}/${LG.mem_total_gb ?? '—'} GB · ${LG.temp_c ?? '—'}°C` : '本地 GPU 暂无实时遥测';
   const ddlSub = nearest ? `最近截稿：${nearest.name} 剩 ${nearest.days_left} 天` : `含 ${activeTools.length} 个工具仓`;
 
+  const F = D.frontier || {}, FF = F.frontier_freshness || {};
+  const fTotal = FF.total ?? (F.external_entries || []).length;
+  const fBadge = FF.stale ? `过期 ${FF.age_days}天` : (fTotal > 0 ? '雷达正常' : '待首次扫描');
+  const fTone = FF.stale ? 'warn' : (fTotal > 0 ? 'ok' : 'info');
+  const fSub = F.digest?.digest?.headline || ((F.external_entries || [])[0]?.title) || '运行 rds frontier scan 录入最新论文';
+
   const tiles = [
     {lbl:'Colab 余额', badge: C.active_vms ? `${C.active_vms} 台活跃` : '', tone: C.counts?.running ? 'ok' : '', val: cuVal, sub: cuSub, tab:'overview'},
     {lbl:'AI 订阅与额度', badge: Q.online ? `${Q.accounts?.length||0} 账户` : '离线', tone: Q.alert_count ? 'err' : 'ok', val: qVal, sub: qSub, tab:'overview'},
     {lbl:'本地 GPU', badge: LG ? LG.status_zh : '', tone: LG ? LG.tone : '', val: gpuVal, sub: gpuSub, tab:'overview'},
+    {lbl:'前沿雷达', badge: fBadge, tone: fTone, val: `${fTotal}<span class="k-unit">篇</span>`, sub: fSub, tab:'overview'},
     {lbl:'活跃课题', badge: `${activeRes.length} 研究`, tone:'info', val: `${activeRes.length}<span class="k-unit">研究</span>`, sub: ddlSub, tab:'overview'},
     {lbl:'知识沉淀', badge: `反默认 ${antiN}`, tone:'warn', val: `${D.knowledge.length}<span class="k-unit">条</span>`, sub:'点击进入全文无截断资料库', tab:'kb'},
   ];
@@ -333,6 +340,60 @@ function renderOverview() {
     ${p.constraints.length ? `<ul class="proj-list">${p.constraints.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
   </div>`;
 
+  const F = D.frontier || {}, FF = F.frontier_freshness || {};
+  const extPapers = F.external_entries || [];
+  const tlEvents = (F.events || []).filter(e => e.source !== 'external_frontier');
+  const dig = F.digest || null, digBody = dig?.digest || null;
+  const impMap = {threat:['碰撞威胁','err'], dead_end:['已证伪禁区','warn'], reuse:['直接复用','ok'], gap:['可攻空白','info'], anchor:['基准锚点','']};
+  const digestStripHtml = digBody && digBody.headline ? `<div class="gpu-strip" style="margin:0 0 12px;border-left:3px solid var(--accent)">
+    <div class="row-top" style="margin-bottom:6px">
+      <div><b>⚡ 异步双轨时间线摘要</b> <span class="tag info">${esc(dig.worker_model || 'auto')}</span></div>
+      <span class="mono muted">${esc(dig.generated_at || '')}</span>
+    </div>
+    <div style="font-size:13px;font-weight:600;margin-bottom:6px">${esc(digBody.headline)}</div>
+    <div class="grid-2" style="margin:0;gap:10px">
+      ${(digBody.counter_intuitive || []).length ? `<div><div class="muted" style="font-size:11.5px;font-weight:650;margin-bottom:3px">反直觉发现</div><ul class="proj-list" style="color:var(--text-2)">${digBody.counter_intuitive.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+      ${(digBody.collisions || []).length ? `<div><div class="muted" style="font-size:11.5px;font-weight:650;margin-bottom:3px">碰撞与防重复造轮子预警</div><ul class="proj-list" style="color:var(--warn)">${digBody.collisions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+    </div>
+    ${(digBody.next_checks || []).length ? `<div class="muted" style="font-size:12px;margin-top:6px"><b>下一步可证伪核验：</b>${digBody.next_checks.map(esc).join(' · ')}</div>` : ''}
+  </div>` : '';
+  const extPapersHtml = extPapers.length ? extPapers.slice(0, 8).map(p => {
+    const [lbl, tone] = impMap[p.impact] || [p.impact || '锚点', ''];
+    const idChip = p.url ? `<a href="${esc(p.url)}" target="_blank" class="mono" style="font-weight:650">${esc(p.id)}</a>` : `<span class="mono" style="font-weight:650">${esc(p.id)}</span>`;
+    return `<div class="row-item">
+      <div class="row-top">
+        <div>${idChip} <span class="tag ${tone}">${esc(lbl)}</span> <span class="tag">${esc(p.track || 'global')}</span></div>
+        <span class="mono muted">${esc(p.date || '')}</span>
+      </div>
+      <div style="font-weight:600;font-size:12.8px;margin-top:3px">${esc(p.title)}</div>
+      ${p.mechanism ? `<div class="muted mono" style="font-size:11.5px;margin-top:2px">机制：${esc(p.mechanism)}</div>` : ''}
+      <div style="font-size:12.3px;color:var(--text-2);margin-top:2px">${esc(p.finding)}</div>
+    </div>`;
+  }).join('') : '<div class="muted">暂无外界前沿论文记录（运行 <code>rds frontier scan</code> 或 <code>rds frontier digest --async</code> 自动入库）。</div>';
+  const tlEventsHtml = tlEvents.length ? tlEvents.slice(0, 10).map(ev => {
+    const srcTag = ev.source === 'timeline' ? ['里程碑','info'] : (ev.source === 'colab' ? ['云端作业','ok'] : ['新产物','']);
+    return `<div class="row-item">
+      <div class="row-top">
+        <div><span class="tag ${srcTag[1]}">${srcTag[0]}</span> <b>${esc(ev.track || 'global')}</b></div>
+        <span class="mono muted">${esc((ev.ts || '').slice(0, 16))}</span>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-2);margin-top:3px">${esc(ev.summary)}</div>
+    </div>`;
+  }).join('') : '<div class="muted">近 72h 暂无内部推进记录（运行 <code>rds timeline add</code> 记入关键转向）。</div>';
+  const frontierCardHtml = `<div class="card">
+    <div class="card-h">
+      <h2>前沿时间线与反重复发明雷达</h2>
+      <span class="muted" style="font-size:12px">${FF.stale ? `<span class="tag warn">⚠️ 前沿库已 ${FF.age_days} 天未刷新</span> ` : ''}外界论文 <b>${extPapers.length}</b> 篇 · 近 72h 内部动态 <b>${tlEvents.length}</b> 条</span>
+    </div>
+    <div class="card-b">
+      ${digestStripHtml}
+      <div class="grid-2" style="margin-bottom:0">
+        <div><div style="font-size:12.5px;font-weight:650;margin-bottom:6px">🌐 外界最新前沿论文（防重复发明对照）</div>${extPapersHtml}</div>
+        <div><div style="font-size:12.5px;font-weight:650;margin-bottom:6px">⚡ 近 72h 内部推进与实测动态</div>${tlEventsHtml}</div>
+      </div>
+    </div>
+  </div>`;
+
   $('#pane-overview').innerHTML = `
     <div class="grid-2">
       <div class="card">
@@ -359,6 +420,8 @@ function renderOverview() {
         <div class="card-b">${aiQuotaHtml}</div>
       </div>
     </div>
+
+    ${frontierCardHtml}
 
     <div class="card">
       <div class="card-h">

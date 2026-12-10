@@ -474,6 +474,28 @@ def _recent_colab_events(hours: int = 48, *, hub_home: Path | None = None) -> li
     return out
 
 
+def _load_latest_timeline_digest(project_root: Path | None, profile: dict[str, Any] | None) -> dict[str, Any] | None:
+    cands: list[Path] = []
+    if project_root is not None:
+        cands.append(Path(project_root).expanduser().resolve() / ".rds" / "timeline_digest_last.json")
+    vdata = _vault_data_dir(profile)
+    if vdata is not None:
+        cands.append(vdata / "timeline_digest_last.json")
+        cands.append(vdata.parent.parent / ".rds" / "timeline_digest_last.json")
+    best: tuple[float, dict[str, Any]] | None = None
+    for p in cands:
+        if not p.is_file():
+            continue
+        try:
+            mt = p.stat().st_mtime
+            obj = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("digest"), dict) and (best is None or mt > best[0]):
+            best = (mt, obj)
+    return best[1] if best else None
+
+
 def build_timeline(
     project_root: Path | None = None,
     *,
@@ -496,7 +518,8 @@ def build_timeline(
             events.append({"ts": ts_s, "source": "timeline", "track": str(r.get("track") or "project"), "kind": str(r.get("kind") or "milestone"), "summary": str(r.get("summary") or ""), "ref": str(r.get("ref") or "")})
 
     f_fresh = frontier_freshness(root, profile=profile)
-    for f in load_frontier(root, profile=profile):
+    ext_entries = load_frontier(root, profile=profile)
+    for f in ext_entries:
         fdate = str(f.get("date") or "")[:10]
         rec = str(f.get("recorded_at") or fdate)[:10]
         if max(fdate, rec) >= cutoff_ext:
@@ -524,6 +547,8 @@ def build_timeline(
     return {
         "generated_at": now_dt.strftime("%Y-%m-%d %H:%M"),
         "frontier_freshness": f_fresh,
+        "external_entries": ext_entries[:12],
+        "digest": _load_latest_timeline_digest(root, profile),
         "events": picked[:limit],
     }
 

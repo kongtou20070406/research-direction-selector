@@ -22,7 +22,6 @@ import formal_check  # noqa: E402
 import knowledge  # noqa: E402
 import pi_flow  # noqa: E402
 import program  # noqa: E402
-import program_board  # noqa: E402
 import rds_migrate  # noqa: E402
 import rds_resources  # noqa: E402
 import rds_status  # noqa: E402
@@ -192,8 +191,6 @@ def test_four_state_calibration_run_spec_and_live_goal_split(tmp_path):
     assert chk["ok"] is True and len(chk["warnings"]) == 2
     roll = program.rollup_propositions(program.load(prog_p))
     assert roll["counts"]["confirmed"] == 1 and roll["counts"]["unproven"] == 1 and "W3" in roll["ready_leaves"]
-    board = program_board.build(prog_p)
-    assert "S@2: Unified recurrent reasoning" in board and "UNPROVEN" in board and "{'current'" not in board
 
     # 3. Atomic run_spec sealing & tamper rejection (replaces manual markdown cards)
     run_dir = tmp_path / "run1"

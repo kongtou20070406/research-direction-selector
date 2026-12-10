@@ -171,9 +171,8 @@ def test_experience_brief_and_skill_router_hook_contracts(tmp_path):
 def test_external_loop_compat_shims(tmp_path):
     sys.path.insert(0, str(ROOT / "skills" / "research-gate" / "scripts"))
     import knowledge  # noqa: E402
-    import knowledge_vault  # noqa: E402
     import program  # noqa: E402
-    import program_board  # noqa: E402
+    import research_hub_md  # noqa: E402
 
     kb = tmp_path / "local.jsonl"
     st1, eid1 = knowledge.add(kb, "primitive", "Zero-residual cancellation fixed point", "wm", ["card/001"], "demo")
@@ -193,17 +192,16 @@ def test_external_loop_compat_shims(tmp_path):
     }), encoding="utf-8")
     prog = program.load(pfile)
     assert "P1.1" in program.review(prog)["ready_leaves"]
-    assert program_board.focus_set(prog) == {"P1", "P1.1"}
-    board_md = program_board.build(pfile)
-    assert "generated_by: rds/program_board.py" in board_md and "P1.1" in board_md
+    counts = research_hub_md.count_four_state(prog["propositions"])
+    assert counts["unproven"] == 2
     c_state, _, updated = program.propose_claim(prog, "C-card001", "proved leaf", "P1.1", ["card/001"], "card/001")
     assert c_state == "added" and updated["claims"][0]["id"] == "C-card001"
 
     vault = tmp_path / "vault"
     data = vault / "知识库" / "_数据"
     data.mkdir(parents=True)
-    kv_res = knowledge_vault.build(data, vault / "知识库")
-    assert kv_res["problems"] == [] and (vault / research_hub.PAGE_HTML).is_file()
+    out_html = research_hub.write_hub(vault)
+    assert out_html.is_file() and (vault / research_hub_md.OVERVIEW_MD).is_file()
 
 
 def test_parse_job_progress_extracts_real_eta_without_fabrication(tmp_path):

@@ -476,6 +476,9 @@ def digest_timeline(
     if not dry_run:
         _write_json(_last_path(root, "timeline"), out)
         _write_json(_status_path(root, "timeline"), {"kind": "timeline", "status": "done", "finished_at": out["generated_at"], "model": target["model"], "llm_error": llm_error})
+        vdata = rds_frontier._vault_data_dir(prof)
+        if vdata is not None:
+            _write_json(vdata / "timeline_digest_last.json", out)
     return out
 
 
