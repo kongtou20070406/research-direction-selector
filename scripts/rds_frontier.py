@@ -670,6 +670,18 @@ def main_frontier(argv: list[str] | None = None) -> int:
     p_dig.add_argument("--root", type=Path, default=None)
     p_dig.add_argument("--json", action="store_true")
 
+    p_pulse = sub.add_parser("pulse", help="Run scheduled morning/evening frontier + 72h timeline digest + Hub rebuild.")
+    p_pulse.add_argument("--vault", type=Path, default=None)
+    p_pulse.add_argument("--root", type=Path, default=None)
+    p_pulse.add_argument("--topic", action="append", default=[], help="Optional 'track:query' topic (repeatable; defaults to profile.frontier_topics)")
+    p_pulse.add_argument("--days", type=int, default=30)
+    p_pulse.add_argument("--max-papers", type=int, default=6)
+    p_pulse.add_argument("--hours", type=int, default=72)
+    p_pulse.add_argument("--model", default="")
+    p_pulse.add_argument("--no-hub", action="store_true")
+    p_pulse.add_argument("--dry-run", action="store_true")
+    p_pulse.add_argument("--json", action="store_true")
+
     args = ap.parse_args(argv)
     if args.cmd == "list":
         rows = load_frontier(args.root, track=args.track)[: args.limit]
@@ -726,6 +738,26 @@ def main_frontier(argv: list[str] | None = None) -> int:
         print(f"FRONTIER DIGEST [{res['worker_model']}/{res['worker_transport']}] fetched={res['fetched_total']} unseen={res['unseen_count']} saved={res['saved_count']}")
         for e in res["entries"]:
             print(f"  + [{e['impact']}] {e['id']} {e['title']} — {e['finding']}")
+        return 0
+    if args.cmd == "pulse":
+        import rds_frontier_worker as fw
+        res = fw.run_frontier_pulse(
+            vault=args.vault,
+            project_root=args.root,
+            topics=args.topic,
+            days=args.days,
+            max_papers=args.max_papers,
+            hours=args.hours,
+            model=args.model,
+            rebuild_hub=not args.no_hub,
+            dry_run=args.dry_run,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        print(f"FRONTIER PULSE [{res['worker_model']}] topics={res['topics_run']} saved={res['papers_saved']} hub={'ok' if res['hub_html'] else 'skip'}")
+        if res["timeline_headline"]:
+            print(f"  HEADLINE: {res['timeline_headline']}")
         return 0
     res = check_anti_reinvention(args.query, project_root=args.root)
     if args.json:

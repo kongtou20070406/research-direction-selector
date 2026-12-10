@@ -506,3 +506,123 @@ def spawn_async_digest(kind: str, cli_args: list[str], *, project_root: Path | N
     }
     _write_json(_status_path(root, kind), info)
     return info
+
+
+def _resolve_pulse_topics(
+    *,
+    topics: list[str] | None = None,
+    vault: Path | None = None,
+    profile: dict[str, Any] | None = None,
+) -> list[tuple[str, str]]:
+    """Resolve `(track, query)` list from explicit CLI topics, `profile.frontier_topics`, or Vault `项目.json`."""
+    out: list[tuple[str, str]] = []
+    for raw in (topics or []):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if ":" in s:
+            trk, qry = s.split(":", 1)
+            out.append((trk.strip() or "global", qry.strip()))
+        else:
+            out.append(("global", s))
+    if out:
+        return out[:4]
+    prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
+    for item in (prof.get("frontier_topics") or []):
+        if isinstance(item, dict) and str(item.get("query") or "").strip():
+            out.append((str(item.get("track") or "global").strip(), str(item["query"]).strip()))
+        elif isinstance(item, str) and item.strip():
+            out.append(("global", item.strip()))
+    if out:
+        return out[:4]
+    vdir = vault or (Path(str(prof.get("vault") or "")).expanduser() if prof.get("vault") else None)
+    if vdir and vdir.is_dir():
+        pj = vdir / "知识库" / "_数据" / "项目.json"
+        if pj.is_file():
+            try:
+                projs = json.loads(pj.read_text(encoding="utf-8-sig"))
+                if isinstance(projs, dict):
+                    for name, cfg in projs.items():
+                        if isinstance(cfg, dict) and cfg.get("status") == "active" and cfg.get("role", "research") == "research":
+                            desc = str(cfg.get("description") or "").strip()
+                            if desc:
+                                out.append((str(name), desc[:90]))
+            except (OSError, ValueError):
+                pass
+    return out[:3]
+
+
+def run_frontier_pulse(
+    *,
+    vault: Path | None = None,
+    project_root: Path | None = None,
+    topics: list[str] | None = None,
+    days: int = 30,
+    max_papers: int = 6,
+    hours: int = 72,
+    model: str = "",
+    profile: dict[str, Any] | None = None,
+    rebuild_hub: bool = True,
+    dry_run: bool = False,
+    fetcher: Any = None,
+    llm_caller: Any = None,
+) -> dict[str, Any]:
+    """Scheduled morning/evening pulse: scan & digest topics -> 72h timeline digest -> rebuild Research Hub."""
+    prof = dict(profile) if isinstance(profile, dict) else dict(rds_profile.load_profile())
+    if vault is not None:
+        prof["vault"] = str(Path(vault).expanduser().resolve())
+    vpath = Path(str(prof.get("vault") or "")).expanduser() if prof.get("vault") else None
+    root = Path(project_root).expanduser().resolve() if project_root is not None else Path.cwd().resolve()
+    topic_pairs = _resolve_pulse_topics(topics=topics, vault=vpath, profile=prof)
+
+    frontier_runs: list[dict[str, Any]] = []
+    total_saved = 0
+    for trk, qry in topic_pairs:
+        res = digest_frontier(
+            qry,
+            days=days,
+            max_papers=max_papers,
+            track=trk,
+            scope="vault" if (vpath and vpath.is_dir()) else "auto",
+            model=model,
+            project_root=root,
+            profile=prof,
+            dry_run=dry_run,
+            fetcher=fetcher,
+            llm_caller=llm_caller,
+        )
+        total_saved += int(res.get("saved_count") or 0)
+        frontier_runs.append({"track": trk, "query": qry, "unseen": res.get("unseen_count", 0), "saved": res.get("saved_count", 0), "error": res.get("llm_error", "")})
+
+    tl_res = digest_timeline(
+        hours=hours,
+        model=model,
+        project_root=root,
+        profile=prof,
+        dry_run=dry_run,
+        llm_caller=llm_caller,
+    )
+
+    hub_html = ""
+    if rebuild_hub and not dry_run and vpath and vpath.is_dir():
+        ops_dir = SCRIPTS_DIR.parent / "extras" / "ops"
+        if str(ops_dir) not in sys.path:
+            sys.path.insert(0, str(ops_dir))
+        import research_hub  # noqa: E402
+        hub_html = str(research_hub.write_hub(vpath))
+
+    pulse = {
+        "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "worker_model": tl_res.get("worker_model", "auto"),
+        "topics_run": len(frontier_runs),
+        "papers_saved": total_saved,
+        "frontier_runs": frontier_runs,
+        "timeline_headline": (tl_res.get("digest") or {}).get("headline", ""),
+        "hub_html": hub_html,
+        "dry_run": dry_run,
+    }
+    if not dry_run:
+        target_base = (vpath / ".rds") if (vpath and vpath.is_dir()) else (root / ".rds")
+        _write_json(target_base / "frontier_pulse_last.json", pulse)
+    return pulse
+

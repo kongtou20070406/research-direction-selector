@@ -72,7 +72,7 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 ```bash
 # 0. AI-first tool belt (`rds` CLI — Core 5 Obelisk-style verbs first; all specialist verbs directly callable)
 rds status --ai [--all]             # 10-second Decision Card pulse synced with `.rds/hub_state.json` (same source as HTML/MD)
-rds frontier <list|add|scan|check|digest> # External frontier paper timeline, 14d staleness, anti-reinvention pre-check & async worker digest
+rds frontier <list|add|scan|check|digest|pulse> # External frontier timeline, 14d staleness, anti-reinvention pre-check, async digest & scheduled pulse
 rds timeline [show|add|digest]      # Rolling 72h dual-track timeline (external frontier + internal pivots, artifacts, Colab & async digest)
 rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit
 rds review [--mode pitch|review|freeze|code-audit] [--compare [old]] [--with-paper] [--blank] # True-isolated blind review & 3->5 ratchet
