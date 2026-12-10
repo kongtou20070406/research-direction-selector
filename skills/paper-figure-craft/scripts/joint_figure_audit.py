@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -24,12 +26,18 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:3425/v1/chat/completions"
+DEFAULT_CAPTION_MAX_WORDS = 60
+SELF_EXPLANATORY_FLOOR = 80
+_CAPTION_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", re.S)
 
 JOINT_SYSTEM = """You are a senior conference Area Chair performing a CONTEXT-COUPLED Joint Figure-Narrative Audit.
-You are given BOTH the paper's Abstract/Introduction prose AND the figure image.
-Audit how faithfully and effectively the figure serves the paper's narrative spine on 4 objective defect flags:
-1. HOOK_WASTE: true ONLY if the paper's sharpest counter-intuitive discovery/contrast from Abstract/Intro is absent from Figure 1 (e.g., degenerates into a passive module checklist).
-2. WEIGHT_MISMATCH: true ONLY if a secondary detail given <=1-2 sentences in Abstract/Intro hogs a large share (>=30%) of Figure 1's visual area, starving core claims.
+You are given the paper's Abstract/Introduction prose (plus optional caption) AND the figure image.
+First play a busy reviewer who read the Abstract and jumped straight to this figure:
+- Rate `self_explanatory` (0-100): the share understood from the figure and a short caption alone WITHOUT hunting the body text (<80 is a blocking defect; fix it inside the figure via direct labels/title-as-finding/annotations, never by writing a 150-word caption).
+- Decide `action`: `"patch"` (local fix: label, tick, arrow, font) OR `"redraw"` (structural failure: wrong message, chart type, encoding, comparison, or panel split—rebuild from scratch instead of patching).
+Audit 4 objective narrative defect flags:
+1. HOOK_WASTE: true ONLY if the paper's sharpest counter-intuitive discovery/contrast from Abstract/Intro is absent from Figure 1.
+2. WEIGHT_MISMATCH: true ONLY if a secondary detail given <=1-2 sentences in Abstract/Intro hogs >=30% of Figure 1's visual area.
 3. NAMELESS_METRIC: true ONLY if headline numerical values inside the figure lack an explicit metric name or unit on their panel/axis.
 4. MISSING_CAUSAL_HINT: true ONLY if Abstract/Intro attributes the main effect to a concrete visualizable cause/mechanism yet the figure omits any visual pointer, arrow, or structural contrast to that cause.
 
@@ -37,7 +45,10 @@ Be strictly calibrated: do NOT raise false alarms when a panel is a legitimate g
 Return STRICT JSON ONLY:
 {
   "score_0_100": 0-100,
+  "self_explanatory": 0-100,
+  "action": "patch" | "redraw",
   "verdict": "PASS" | "REVISE",
+  "could_not_work_out": ["list any symbol/axis/comparison unclear without body text; empty if self-explanatory"],
   "flags": {
     "HOOK_WASTE": true/false,
     "WEIGHT_MISMATCH": true/false,
@@ -45,7 +56,22 @@ Return STRICT JSON ONLY:
     "MISSING_CAUSAL_HINT": true/false
   },
   "findings": ["2-4 concise findings citing BOTH image elements and Abstract/Intro text"],
-  "minimal_fix": "If REVISE, 1-2 concrete sentences on what to redraw; if PASS, 'None needed.'"
+  "minimal_fix": "If REVISE, 1-2 concrete sentences on what to patch or redraw; if PASS, 'None needed.'"
+}"""
+
+FIGURE_SET_SYSTEM = """You are a senior conference Area Chair reviewing the COMPLETE SET of main-body figures on a single contact sheet alongside the paper's Abstract and ordered captions.
+Evaluate cross-figure coherence:
+1. Can you retell the paper's story arc from the figures alone?
+2. Are role colors (Ours vs Baseline), typography, and panel lettering consistent across figures?
+3. List any figure whose `self_explanatory` is below 80 and propose concrete `plan_changes` (`merge` | `split` | `drop` | `add` | `reorder`) ONLY if the figure set has redundancy or a missing decisive exhibit.
+Return STRICT JSON ONLY:
+{
+  "story_retelling": "2-3 sentence retelling derived from the figures alone",
+  "style_consistent": true/false,
+  "style_issues": ["concise cross-figure color/font/lettering mismatches, if any"],
+  "below_self_explanatory": ["Fig N: short reason"],
+  "plan_changes": [{"op": "merge|split|drop|add|reorder", "target": "Fig N", "reason": "story reason"}],
+  "verdict": "PASS" | "REVISE"
 }"""
 
 
@@ -253,15 +279,123 @@ def run_joint_vision_audit(
     return parsed
 
 
+def check_caption_budget(text: str, *, max_words: int = DEFAULT_CAPTION_MAX_WORDS) -> list[str]:
+    """0-token guard against bloated captions compensating for unreadable figures."""
+    warnings: list[str] = []
+    caps = _CAPTION_RE.findall(text)
+    if not caps and text.strip() and "\\begin{" not in text and "\\section" not in text:
+        caps = [text.strip()]
+    for idx, raw_cap in enumerate(caps, 1):
+        plain = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", raw_cap)
+        plain = re.sub(r"[{}$]", " ", plain)
+        words = [w for w in re.split(r"\s+", plain.strip()) if w]
+        if len(words) > max_words:
+            warnings.append(
+                f"CAPTION_TOO_LONG: caption #{idx} has {len(words)} words (>{max_words}); move explanations into the figure instead of padding the caption"
+            )
+    return warnings
+
+
+def build_contact_sheet(images: list[Path], out_png: Path, *, cols: int = 2, thumb_w: int = 900) -> Path:
+    """Assemble main-body figure PNGs onto one labeled white contact sheet for cross-figure set review."""
+    from PIL import Image, ImageDraw
+
+    if not images:
+        raise ValueError("build_contact_sheet requires at least one image")
+    loaded: list[tuple[str, Any]] = []
+    for idx, p in enumerate(images, 1):
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            scale = thumb_w / max(1, rgb.width)
+            nh = max(1, int(round(rgb.height * scale)))
+            loaded.append((f"Fig {idx}: {p.name}", rgb.resize((thumb_w, nh))))
+    eff_cols = max(1, min(cols, len(loaded)))
+    rows = math.ceil(len(loaded) / eff_cols)
+    pad, hdr = 28, 30
+    row_h = [max(loaded[r * eff_cols + c][1].height for c in range(eff_cols) if r * eff_cols + c < len(loaded)) for r in range(rows)]
+    total_w = eff_cols * thumb_w + (eff_cols + 1) * pad
+    total_h = sum(h + hdr for h in row_h) + (rows + 1) * pad
+    canvas = Image.new("RGB", (total_w, total_h), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    y = pad
+    for r in range(rows):
+        x = pad
+        for c in range(eff_cols):
+            idx = r * eff_cols + c
+            if idx >= len(loaded):
+                break
+            label, thumb = loaded[idx]
+            draw.text((x, y), label, fill=(0, 0, 0))
+            canvas.paste(thumb, (x, y + hdr))
+            draw.rectangle([x - 1, y + hdr - 1, x + thumb.width, y + hdr + thumb.height], outline=(200, 204, 210), width=1)
+            x += thumb_w + pad
+        y += row_h[r] + hdr + pad
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png, format="PNG")
+    return out_png
+
+
+def run_figure_set_audit(
+    images: list[Path],
+    prose: str,
+    contact_sheet_path: Path,
+    *,
+    model: str | None = None,
+    base_url: str | None = None,
+    timeout_sec: int = 90,
+) -> dict[str, Any]:
+    """Run vision-backed whole-figure-set consistency & story audit on a contact sheet + Abstract."""
+    sheet = build_contact_sheet(images, contact_sheet_path)
+    url, api_key, eff_model = _resolve_vision_endpoint(model, base_url)
+    b64 = base64.b64encode(sheet.read_bytes()).decode("ascii")
+    fig_list = "\n".join(f"- Fig {i}: {p.name}" for i, p in enumerate(images, 1))
+    user_text = (
+        f"Paper Abstract & Captions:\n{prose[:14000]}\n\nOrdered Main-Body Figures:\n{fig_list}\n\n"
+        "Review the complete figure set on the attached contact sheet."
+    )
+    payload = {
+        "model": eff_model,
+        "messages": [
+            {"role": "system", "content": FIGURE_SET_SYSTEM},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            },
+        ],
+        "temperature": 0.0,
+        "max_tokens": 1000,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    raw = (body["choices"][0]["message"].get("content") or "").strip()
+    parsed = _parse_json_obj(raw)
+    parsed["model"] = eff_model
+    parsed["contact_sheet"] = str(sheet)
+    return parsed
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="joint_figure_audit.py",
-        description="Context-coupled Figure-Narrative audit (0-token figure_manifest.json sync + optional vision check with Abstract/Intro).",
+        description="Context-coupled Figure-Narrative audit (0-token manifest/caption sync + optional vision check with self_explanatory >= 80, patch|redraw, and figure-set contact sheet).",
     )
     ap.add_argument("--paper", type=Path, required=True, help="Paper directory or Abstract/Intro .tex/.md file.")
     ap.add_argument("--image", type=Path, default=None, help="Rendered figure PNG/JPG for context-coupled vision audit.")
+    ap.add_argument("--images", nargs="+", type=Path, default=None, help="Ordered main-body figure PNGs for whole-set contact-sheet review.")
+    ap.add_argument("--contact-sheet", type=Path, default=None, help="Output PNG path for generated contact sheet (defaults beside first image).")
+    ap.add_argument("--caption", type=str, default=None, help="Optional caption file or raw caption text for 0-token word-budget check.")
+    ap.add_argument("--max-caption-words", type=int, default=DEFAULT_CAPTION_MAX_WORDS, help="Warn when caption exceeds this many words (default 60).")
     ap.add_argument("--manifest", type=Path, default=None, help="Optional figure_manifest.json for 0-token sync check.")
-    ap.add_argument("--offline", action="store_true", help="Run 0-token manifest-prose sync checks only (no vision LLM call).")
+    ap.add_argument("--offline", action="store_true", help="Run 0-token sync/caption/contact-sheet checks only (no vision LLM call).")
     ap.add_argument("--model", default=None, help="Override OpenAI-compatible vision model ID.")
     ap.add_argument("--base-url", default=None, help="Override OpenAI-compatible chat/completions endpoint URL.")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
@@ -275,23 +409,52 @@ def main(argv: list[str] | None = None) -> int:
         else (check_paper_manifests(args.paper) if args.paper.is_dir() else {"ok": True, "errors": [], "warnings": []})
     )
 
+    cap_src = prose
+    if args.caption:
+        cp = Path(args.caption)
+        cap_src = cp.read_text(encoding="utf-8-sig", errors="replace") if cp.is_file() else args.caption
+    cap_warnings = check_caption_budget(cap_src, max_words=args.max_caption_words)
+    sync_res.setdefault("warnings", []).extend(cap_warnings)
+
     vision_res: dict[str, Any] | None = None
     if args.image and not args.offline:
         vision_res = run_joint_vision_audit(
             args.image, prose, manifest=manifest_obj, model=args.model, base_url=args.base_url
         )
 
+    set_res: dict[str, Any] | None = None
+    if args.images:
+        sheet_out = args.contact_sheet or (args.images[0].parent / "contact_sheet.png")
+        if args.offline:
+            sheet_p = build_contact_sheet(args.images, sheet_out)
+            set_res = {"contact_sheet": str(sheet_p), "figure_count": len(args.images), "verdict": "PASS", "offline": True}
+        else:
+            set_res = run_figure_set_audit(args.images, prose, sheet_out, model=args.model, base_url=args.base_url)
+
     flags = (vision_res or {}).get("flags") or {}
     any_flag = any(bool(v) for v in flags.values())
-    ok = bool(sync_res.get("ok", True)) and not any_flag and ((vision_res or {}).get("verdict", "PASS") == "PASS")
-    payload = {"ok": ok, "manifest_sync": sync_res, "vision_audit": vision_res}
+    self_exp = (vision_res or {}).get("self_explanatory")
+    low_self_exp = isinstance(self_exp, (int, float)) and self_exp < SELF_EXPLANATORY_FLOOR
+    need_redraw = str((vision_res or {}).get("action") or "").lower() == "redraw"
+    set_ok = (set_res or {}).get("verdict", "PASS") == "PASS"
+    ok = (
+        bool(sync_res.get("ok", True))
+        and not any_flag
+        and not low_self_exp
+        and not need_redraw
+        and ((vision_res or {}).get("verdict", "PASS") == "PASS")
+        and set_ok
+    )
+    payload = {"ok": ok, "manifest_sync": sync_res, "vision_audit": vision_res, "figure_set_audit": set_res}
 
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         status = "PASS" if ok else "REVISE"
         score = f" score={vision_res.get('score_0_100')}" if isinstance(vision_res, dict) else ""
-        print(f"JOINT FIGURE AUDIT [{status}]{score} sync_errors={len(sync_res.get('errors', []))} flags={[k for k, v in flags.items() if v]}")
+        se = f" self_exp={self_exp}" if self_exp is not None else ""
+        act = f" action={vision_res.get('action')}" if isinstance(vision_res, dict) and vision_res.get("action") else ""
+        print(f"JOINT FIGURE AUDIT [{status}]{score}{se}{act} sync_errors={len(sync_res.get('errors', []))} flags={[k for k, v in flags.items() if v]}")
         for e in sync_res.get("errors", []):
             print(f"  ERROR: {e}")
         for w in sync_res.get("warnings", []):
@@ -302,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
             fix = str(vision_res.get("minimal_fix") or "").strip()
             if fix and fix.lower() != "none needed.":
                 print(f"  FIX  : {fix}")
+        if isinstance(set_res, dict):
+            print(f"  SET  : verdict={set_res.get('verdict')} sheet={set_res.get('contact_sheet')}")
     return 0 if ok else 1
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,70 @@ _VIEWBOX_RE = re.compile(r'viewBox="([^"]+)"', re.I)
 _ID_DECL_RE = re.compile(r'\bid="([^"]+)"')
 _TOKEN_PALETTE_RE = re.compile(r"\{\{PALETTE:([A-Za-z0-9_.-]+)\}\}")
 _TOKEN_PANEL_RE = re.compile(r"\{\{PANEL:([A-Za-z0-9_.-]+)\}\}")
+_DATA_MPL_DIV_RE = re.compile(
+    r'(<div\b[^>]*\bdata-mpl="([A-Za-z0-9_.-]+)"[^>]*>)(.*?)(</div>)',
+    re.S | re.I,
+)
+
+
+def figure_for_cell(
+    cells_path: str | Path,
+    cell_name: str,
+    *,
+    default_pt: tuple[float, float] = (160.0, 140.0),
+) -> tuple[float, float]:
+    """Return `(width_in, height_in)` for Matplotlib `figsize` from measured `cells.json`."""
+    p = Path(cells_path)
+    w_pt, h_pt = default_pt
+    if p.is_file():
+        try:
+            cells = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(cells, dict) and cell_name in cells and len(cells[cell_name]) == 2:
+                w_pt, h_pt = float(cells[cell_name][0]), float(cells[cell_name][1])
+        except (OSError, ValueError, TypeError):
+            pass
+    return (max(0.5, w_pt / 72.0), max(0.5, h_pt / 72.0))
+
+
+def _cells_converged(old: dict[str, list[float]], new: dict[str, list[float]], tol_pt: float = 1.0) -> bool:
+    if not new:
+        return True
+    if set(old.keys()) != set(new.keys()):
+        return False
+    return all(
+        abs(float(old[k][0]) - float(new[k][0])) <= tol_pt and abs(float(old[k][1]) - float(new[k][1])) <= tol_pt
+        for k in new
+    )
+
+
+def inline_data_mpl_divs(html: str, svg_dir: Path) -> tuple[str, int]:
+    """Inline `<svg>` from `svg_dir/<name>.svg` into matching `<div data-mpl="name">` slots."""
+    count = 0
+
+    def _sub(match: re.Match[str]) -> str:
+        nonlocal count
+        open_tag, name, inner, close_tag = match.groups()
+        cand = svg_dir / f"{name}.svg"
+        if not cand.is_file():
+            return match.group(0)
+        raw = cand.read_text(encoding="utf-8-sig")
+        m = _SVG_ROOT_RE.search(raw)
+        if not m:
+            return match.group(0)
+        attrs, body = m.group(1), m.group(2)
+        vb_m = _VIEWBOX_RE.search(attrs)
+        vb_attr = f' viewBox="{vb_m.group(1)}"' if vb_m else ""
+        clean_prefix = re.sub(r"[^A-Za-z0-9_]", "_", f"mpl_{name}")
+        for old_id in sorted(set(_ID_DECL_RE.findall(body)), key=len, reverse=True):
+            new_id = f"{clean_prefix}_{old_id}"
+            body = body.replace(f'id="{old_id}"', f'id="{new_id}"')
+            body = body.replace(f"url(#{old_id})", f"url(#{new_id})")
+            body = body.replace(f'href="#{old_id}"', f'href="#{new_id}"')
+            body = body.replace(f'xlink:href="#{old_id}"', f'xlink:href="#{new_id}"')
+        count += 1
+        return f'{open_tag}<svg style="display:block;width:100%;height:100%"{vb_attr} preserveAspectRatio="xMidYMid meet">{body}</svg>{close_tag}'
+
+    return _DATA_MPL_DIV_RE.sub(_sub, html), count
 
 
 def load_manifest(path: str | Path) -> dict[str, Any]:
@@ -146,6 +211,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, required=True, help="Output PDF path (or HTML path when --no-render is set).")
     ap.add_argument("--manifest", type=Path, default=None, help="Optional shared figure_manifest.json providing palette & metadata.")
     ap.add_argument("--panel", action="append", default=[], help="Embedded SVG panel spec: name=path.svg:x,y,w,h (in pt; repeatable).")
+    ap.add_argument("--charts", type=Path, default=None, help="Optional Matplotlib script run in 2-pass auto-cell convergence using measured cells.json.")
+    ap.add_argument("--svg-dir", type=Path, default=None, help="Directory containing `<cell>.svg` outputs for `[data-mpl]` slots (defaults to template parent).")
+    ap.add_argument("--cells-out", type=Path, default=None, help="Path for measured `cells.json` (defaults to `<svg-dir>/cells.json`).")
+    ap.add_argument("--max-passes", type=int, default=3, help="Max auto-cell measurement passes when --charts is used (default 3).")
     ap.add_argument("--html-out", type=Path, default=None, help="Optional path to save the composed intermediate HTML.")
     ap.add_argument("--venue", default="icml", choices=("icml", "neurips", "iclr", "acl"), help="Venue print width for PDF rendering.")
     ap.add_argument("--span", default="full", choices=("col", "full"), help="Column span for PDF rendering.")
@@ -160,19 +229,41 @@ def main(argv: list[str] | None = None) -> int:
         panels[k] = spec
 
     tpl_text = args.template.read_text(encoding="utf-8-sig")
-    composed = compose_hybrid_html(tpl_text, panels, manifest)
+    svg_dir = (args.svg_dir or args.template.parent).resolve()
+    cells_path = (args.cells_out or (svg_dir / "cells.json")).resolve()
+
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    import render_html_svg
+
+    inlined_count = 0
+    passes = max(1, int(args.max_passes)) if args.charts else 1
+    composed = ""
+    for _pass in range(passes):
+        if args.charts:
+            subprocess.run(
+                [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(args.charts.resolve())],
+                cwd=str(svg_dir),
+                check=True,
+            )
+        composed = compose_hybrid_html(tpl_text, panels, manifest)
+        composed, inlined_count = inline_data_mpl_divs(composed, svg_dir)
+        if not args.charts or args.no_render:
+            break
+        measured = render_html_svg.measure_mpl_cells_html(composed.replace("{HEIGHT_CM}", "60.0"))
+        old_cells = json.loads(cells_path.read_text(encoding="utf-8-sig")) if cells_path.is_file() else {}
+        if measured:
+            cells_path.write_text(json.dumps(measured, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if _cells_converged(old_cells, measured):
+            break
 
     html_target = args.html_out or (args.out if args.no_render or args.out.suffix.lower() == ".html" else args.out.with_suffix(".composed.html"))
     html_target.parent.mkdir(parents=True, exist_ok=True)
     html_target.write_text(composed, encoding="utf-8")
 
     if args.no_render or args.out.suffix.lower() == ".html":
-        print(f"[ok] composed hybrid HTML -> {html_target} ({len(panels)} panel(s))")
+        print(f"[ok] composed hybrid HTML -> {html_target} ({len(panels)} explicit, {inlined_count} data-mpl panel(s))")
         return 0
-
-    if str(SCRIPTS_DIR) not in sys.path:
-        sys.path.insert(0, str(SCRIPTS_DIR))
-    import render_html_svg
 
     r_argv = [str(html_target), "--out", str(args.out), "--venue", args.venue, "--span", args.span]
     if args.png:
