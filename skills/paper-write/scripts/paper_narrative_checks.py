@@ -35,6 +35,10 @@ _REF_KEYS_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref|subref)\{([
 _ABS_RE = re.compile(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", re.S)
 _DEC4_RE = re.compile(r"\b\d+\.\d{4,}\b")
 _ABS_CI_RE = re.compile(r"\b(?:95\s*\\%|95%|CI)\s*(?:CI)?\s*[:=]?\s*\[\s*[-+]?\d+(?:\.\d+)?\s*,\s*[-+]?\d+(?:\.\d+)?\s*\]")
+_ABS_PVAL_RE = re.compile(r"(?<![-\w\\])[pP]\s*(?:(?:<|\\le|\\leq|\\ll)\s*(?:0?\.\d+|\d+\s*\\times\s*10)|=\s*(?:0?\.0\d*|0?\.10*\b))")
+_CONCLUSION_SEC_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{[^}]*(?:conclusion|concluding|discussion\s+and\s+conclusion|总结|结论)[^}]*\}", re.I)
+_STAT_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])(\d+\.\d+)(?:(?:\s*\\%|\s*%|[x×])(?![A-Za-z0-9_.])|(?![A-Za-z0-9_.]))")
+_LET_MATH_START_RE = re.compile(r"^\s*(?:Let|Suppose|Given|Consider)\s+\$[^$]{1,40}\$", re.I)
 _UNIT_RANGE_RE = re.compile(r"\[\s*0(?:\.0+)?\s*,\s*1(?:\.0+)?\s*\]")
 _NESTED_PAREN_RE = re.compile(r"\([^()]*\([^()]+\)[^()]*\)|（[^（）]*（[^（）]+）[^（）]*）")
 _PAREN_CLAUSE_RE = re.compile(r"\(([^()]{140,})\)")
@@ -172,11 +176,16 @@ def check_narrative_texts(
         prose_no_ref = re.sub(r"\\(?:ref|cref|Cref|autoref|eqref)\{[^}]+\}\s*\([a-zA-Z0-9]+\)", "REF", prose_tex)
         prose_plain = latex_text.latex_to_text(prose_no_ref)
 
-        # Abstract raw CI check (exempt [0, 1] range)
+        # Abstract hygiene: raw CI, p-values, and 4-decimal precision noise
         if abs_m := _ABS_RE.search(clean):
-            abs_clean = _UNIT_RANGE_RE.sub("[RANGE]", latex_text.strip_cites(abs_m.group(1)))
+            abs_raw = latex_text.strip_cites(abs_m.group(1))
+            abs_clean = _UNIT_RANGE_RE.sub("[RANGE]", abs_raw)
             if _ABS_CI_RE.search(abs_clean):
                 _emit(warnings, "NARR-ABS-CI", f"{rel}: raw CI interval in Abstract (keep headline anchor in Abstract, full CI in Results)")
+            if _ABS_PVAL_RE.search(abs_raw):
+                _emit(warnings, "NARR-ABS-PVAL", f"{rel}: raw p-value in Abstract (report effect size in Abstract, test stats in Results)")
+            if _DEC4_RE.search(abs_raw):
+                _emit(warnings, "NARR-ABS-4DEC", f"{rel}: 4-decimal numeral in Abstract (use concise rounded anchors)")
 
         # Sentence-level checks: 4-dec wall, TOST fallacy, universal overclaim
         for sent in re.split(r"(?<=[.!?。！？])\s+", prose_plain):
@@ -209,16 +218,36 @@ def check_narrative_texts(
                 if not has_anchor and len(it_plain) >= 35:
                     _emit(warnings, "SPINE-CONTRIB-NO-EVIDENCE", f"{rel}: contribution bullet lacks section/table/figure/numeric anchor: {it_plain[:85]}")
 
-        # Method opening with raw display math before motivation
+        # Method opening with raw display math or "Let $x$..." before motivating consequence
         for sm in _SECTION_RE.finditer(clean):
             title = sm.group(1).strip()
             if re.search(r"\b(?:method|approach|framework|model|formulation)\b|方法", title, re.I):
                 after = clean[sm.end() : sm.end() + 450]
-                eq_m = _DISPLAY_EQ_RE.search(after)
-                if eq_m:
-                    lead_words = len(latex_text.latex_to_text(after[: eq_m.start()]).split())
-                    if lead_words < 15:
-                        _emit(warnings, "SPINE-MATH-FIRST", f"{rel}: section '{title}' opens with display math after only {lead_words} words")
+                if _LET_MATH_START_RE.search(after.lstrip()):
+                    _emit(warnings, "SPINE-MATH-FIRST", f"{rel}: section '{title}' opens with 'Let $...$' before stating the motivating consequence")
+                else:
+                    eq_m = _DISPLAY_EQ_RE.search(after)
+                    if eq_m:
+                        lead_words = len(latex_text.latex_to_text(after[: eq_m.start()]).split())
+                        if lead_words < 15:
+                            _emit(warnings, "SPINE-MATH-FIRST", f"{rel}: section '{title}' opens with display math after only {lead_words} words")
+
+    # 5. Conclusion introducing new decimal numbers absent from body/tables/captions
+    concl_m = _CONCLUSION_SEC_RE.search(main_body)
+    if concl_m:
+        before_concl = main_body[: concl_m.start()]
+        after_start = main_body[concl_m.end() :]
+        next_sec = _SECTION_RE.search(after_start)
+        concl_body = after_start[: next_sec.start()] if next_sec else after_start
+        body_nums = {round(float(m.group(1)), 2) for m in _STAT_NUM_RE.finditer(before_concl)}
+        new_nums: list[str] = []
+        for m in _STAT_NUM_RE.finditer(concl_body):
+            v = round(float(m.group(1)), 2)
+            if v not in body_nums and round(v * 100.0, 2) not in body_nums and round(v / 100.0, 2) not in body_nums:
+                if m.group(1) not in new_nums:
+                    new_nums.append(m.group(1))
+        if new_nums:
+            _emit(warnings, "SPINE-CONCLUSION-NEW-NUM", f"Conclusion introduces decimal number(s) never reported in body: {', '.join(new_nums[:6])}")
 
     return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts)}
 

@@ -74,6 +74,7 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 rds status --ai [--all]             # 10-second Decision Card pulse synced with `.rds/hub_state.json` (same source as HTML/MD)
 rds frontier <list|add|scan|check|digest|pulse> # External frontier timeline, 14d staleness, anti-reinvention pre-check, async digest & scheduled pulse
 rds timeline [show|add|digest]      # Rolling 72h dual-track timeline (external frontier + internal pivots, artifacts, Colab & async digest)
+rds eta <set|done|status> [args...] # First-ETA milestone slip ledger (flags SLIP >10% vs first ETA & OVERDUE)
 rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit
 rds review [--mode pitch|review|freeze|code-audit] [--compare [old]] [--with-paper] [--blank] # True-isolated blind review & 3->5 ratchet
 rds hub [--vault DIR] [--open]      # Compile canonical `.rds/hub_state.json` -> pure-overwrite Obsidian MD (`00-科研总览.md`, per-project `00-总览`) + HTML cockpit
@@ -96,7 +97,7 @@ rds pitch [--author-claim "..."] [--image fig1.png] # Gate 1: Page-1 cold-read p
 rds polish-start && rds polish-check --stage language --compare --json # Stage-locked fact check + 3->5 blind A/B compare
 rds gate [--fix] [--no-sorry]       # Deterministic manuscript, bib, unescaped %, host-path & PDF hygiene gate
 rds typeset --snapshot              # Lock prose tokens before batched LaTeX layout pass (--verify after)
-rds fig audit fig.png               # Physical/PDF figure gate (`rds fig html` / `rds fig tikz`)
+rds fig <audit|compose|joint|set|html|tikz|views> # Pure-vector figure gate, 2-pass hybrid compositor, context-coupled joint & figure-set audit
 rds bib --fix-dblp --offline        # Format .bib to concise DBLP style (drop --offline to verify DOIs)
 rds formal --mode solve             # 4-layer formal verification facade (PyTorch/Z3/Lean/Proofline)
 

@@ -26,14 +26,20 @@ for _p in (str(HERE), str(SCRIPTS_DIR)):
 import latex_text  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
+import review_triage_lib as _rtl  # noqa: E402
 
 _TEX_INPUT_RE = re.compile(r"\\(?:input|include)\{([^}]+)\}")
 _RW_BOUNDARY_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{([^}]*)\}|\\appendix\b|\\begin\{appendices\}|\\end\{document\}")
 _RW_SECTION_RE = re.compile(r"\b(?:intro(?:duction)?|related\s+work|prior\s+work|background|literature)\b|引言|相关工作|背景", re.I)
-_WORD_RE = re.compile(r"[a-zA-Z0-9_]{3,}|[\u4e00-\u9fff]{2,}")
-_STOP = frozenset({"the", "and", "for", "with", "that", "this", "from", "are", "was", "have", "not", "paper", "section"})
-_SEV_RANK = {"fatal": 0, "critical": 0, "major": 1, "minor": 2}
-_KIND_RANK = {"evidence": 0, "presentation": 1}
+_WORD_RE = _rtl._WORD_RE
+_STOP = _rtl._STOP
+_SEV_RANK = _rtl.SEV_RANK
+_KIND_RANK = _rtl.KIND_RANK
+_as_str_list = _rtl.as_str_list
+extract_json_payload = _rtl.extract_json_payload
+_normalize_review = _rtl.normalize_review
+build_triage = _rtl.build_triage
+pairwise_verdict = _rtl.pairwise_verdict
 _CODE_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules", ".gate_cache", ".worktrees", "checkpoints", "wandb"})
 _CODE_EXTS = frozenset({".py", ".sh", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".tsv", ".csv", ".md"})
 _CODE_MAX_BYTES = 512 * 1024
@@ -230,12 +236,17 @@ def prepare_code_bundle(code_paths: list[Path], *, paper_target: Path | None = N
     code_root.mkdir(parents=True, exist_ok=True)
     hasher = hashlib.sha256()
     copied: list[str] = []
+    skipped_too_big: list[dict] = []
 
     for src in code_paths:
         sp = src.expanduser().resolve()
         if not sp.exists():
             continue
         if sp.is_file():
+            sz = sp.stat().st_size
+            if sz > _CODE_MAX_BYTES:
+                skipped_too_big.append({"path": sp.name, "size_mb": round(sz / 1048576.0, 2)})
+                continue
             dst = code_root / sp.name
             shutil.copy2(sp, dst)
             raw = sp.read_bytes()
@@ -248,9 +259,13 @@ def prepare_code_bundle(code_paths: list[Path], *, paper_target: Path | None = N
             rel = p.relative_to(sp)
             if any(part in _CODE_SKIP_DIRS or part.startswith(".git") for part in rel.parts[:-1]):
                 continue
-            if p.suffix.lower() not in _CODE_EXTS or p.stat().st_size > _CODE_MAX_BYTES:
+            if p.suffix.lower() not in _CODE_EXTS:
                 continue
+            sz = p.stat().st_size
             dest_rel = Path(sp.name) / rel
+            if sz > _CODE_MAX_BYTES:
+                skipped_too_big.append({"path": dest_rel.as_posix(), "size_mb": round(sz / 1048576.0, 2)})
+                continue
             dst = code_root / dest_rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dst)
@@ -271,6 +286,7 @@ def prepare_code_bundle(code_paths: list[Path], *, paper_target: Path | None = N
         "with_paper": paper_target is not None,
         "file_count": len(copied),
         "files": copied[:200],
+        "skipped_too_big": skipped_too_big,
     }
     (bundle_dir / "code_audit_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return manifest
@@ -308,118 +324,6 @@ def extract_pitch_excerpt(text: str, *, max_chars: int = 9000) -> str:
     return cut[:max_chars].strip()
 
 
-def extract_json_payload(raw: str) -> dict | None:
-    raw = (raw or "").strip()
-    if not raw:
-        return None
-    for cand in (raw, *(m.group(1) for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S))):
-        try:
-            obj = json.loads(cand)
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    s, e = raw.find("{"), raw.rfind("}")
-    if s >= 0 and e > s:
-        try:
-            obj = json.loads(raw[s : e + 1])
-            return obj if isinstance(obj, dict) else None
-        except ValueError:
-            return None
-    return None
-
-
-def _as_str_list(val) -> list[str]:
-    if isinstance(val, list):
-        return [str(x).strip() for x in val if str(x).strip()]
-    return [str(val).strip()] if isinstance(val, str) and val.strip() else []
-
-
-def _normalize_review(obj: dict, persona: str) -> dict | None:
-    try:
-        s6 = float(obj.get("score_6"))
-    except (TypeError, ValueError):
-        return None
-    if not (1.0 <= s6 <= 6.0):
-        return None
-    blockers = []
-    for b in (obj.get("blockers") or []):
-        if isinstance(b, dict) and str(b.get("issue") or "").strip():
-            sev = str(b.get("severity") or "major").lower()
-            kind = str(b.get("kind") or "evidence").lower()
-            blockers.append({
-                "severity": sev if sev in _SEV_RANK else "major",
-                "kind": kind if kind in _KIND_RANK else "evidence",
-                "location": str(b.get("location") or "").strip(),
-                "issue": str(b.get("issue") or "").strip(),
-                "fix": str(b.get("fix") or "").strip(),
-            })
-    summary = str(obj.get("summary") or "").strip()
-    strengths = _as_str_list(obj.get("strengths"))
-    weaknesses = _as_str_list(obj.get("weaknesses"))
-    peak = str(obj.get("peak_contribution") or "").strip()
-    buried = _as_str_list(obj.get("buried_assets"))
-    amplifies = []
-    for a in (obj.get("amplify_moves") or []):
-        if isinstance(a, dict) and str(a.get("action") or "").strip():
-            lv = str(a.get("lever") or "framing").lower()
-            amplifies.append({
-                "lever": lv if lv in {"framing", "exhibit", "contrast", "scope"} else "framing",
-                "location": str(a.get("location") or "").strip(),
-                "action": str(a.get("action") or "").strip(),
-                "why_5_to_6": str(a.get("why_5_to_6") or "").strip(),
-            })
-    if not (summary or strengths or weaknesses or blockers):
-        return None
-    return {
-        "persona": persona,
-        "score_6": round(s6, 2),
-        "confidence": int(obj.get("confidence") or 3),
-        "claim_alignment": str(obj.get("claim_alignment") or "partial").lower(),
-        "summary": summary,
-        "peak_contribution": peak,
-        "strengths": strengths,
-        "weaknesses": weaknesses,
-        "buried_assets": buried,
-        "amplify_moves": amplifies,
-        "blockers": blockers,
-        "manuscript_sha": str(obj.get("manuscript_sha") or ""),
-    }
-
-
-def build_triage(reviews: list[dict]) -> dict:
-    """Split defects (`[EVIDENCE]` vs `[STORY/PROSE]`) AND surface positive contribution-amplification moves."""
-    ev, prose, amplifies, buried = [], [], [], []
-    undersold = 0
-    for r in reviews:
-        if not r.get("ok"):
-            continue
-        if str(r.get("claim_alignment") or "").lower() == "undersold":
-            undersold += 1
-        for b in (r.get("blockers") or []):
-            (ev if b.get("kind") == "evidence" else prose).append(b)
-        amplifies.extend(r.get("amplify_moves") or [])
-        buried.extend(r.get("buried_assets") or [])
-    fatal_ev = [b for b in ev if b.get("severity") in ("fatal", "major")]
-    has_amp = bool(amplifies or buried or undersold)
-    gate = "return_to_experiment_loop" if fatal_ev else ("prose_polish" if (prose or has_amp) else "ready_to_freeze")
-    return {
-        "recommended_gate": gate,
-        "revision_order": ["amplify_first", "fix_blockers"] if has_amp else ["fix_blockers"],
-        "evidence_blockers": ev,
-        "prose_blockers": prose,
-        "amplify_moves": amplifies,
-        "buried_assets": list(dict.fromkeys(buried)),
-        "counts": {
-            "evidence": len(ev),
-            "prose": len(prose),
-            "fatal_or_major_evidence": len(fatal_ev),
-            "amplify_moves": len(amplifies),
-            "undersold": undersold,
-        },
-    }
-
-
 def _taste_header() -> str:
     block = rds_taste.build_taste_block(compact=True, anchor_limit=2)
     return f"\n\nScientific Taste Constitution (apply rigorously):\n{block}\n" if block else ""
@@ -435,6 +339,7 @@ def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated",
         f"You are an independent blind {venue} reviewer (persona={persona}). Evaluate ONLY the manuscript below.\n"
         f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}"
         "Apply readable clinical precision: flag both hype/overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete 4/6->5-6/6 amplification moves grounded strictly in evidence.\n"
+        "Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` (the exact main claim it invalidates) and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
         f"{_taste_header()}"
         f"{f'Extra focus: {focus}' if focus else ''}\n"
         "Return STRICT JSON only:\n"
@@ -443,7 +348,8 @@ def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated",
         '"strengths": [...], "weaknesses": [...], '
         '"buried_assets": ["verified result/insight hidden in appendix or weak clause that deserves promotion"], '
         '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
-        '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "location": "...", "issue": "...", "fix": "..."}], '
+        '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "threatens": "exact main claim invalidated", '
+        '"cheapest_fix": "change-premise|narrow|delete|reword-definition|reaggregate|experiment", "cheapest_fix_why": "...", "location": "...", "issue": "...", "fix": "..."}], '
         '"sources_consulted": [...]}\n\n'
         f"--- MANUSCRIPT ---\n{text}\n--- END ---"
     )
@@ -486,18 +392,48 @@ def build_compare_prompt(text_a: str, text_b: str, *, venue: str = "ICML", focus
     )
 
 
-def build_code_audit_prompt(*, venue: str = "ICML", with_paper: bool = False, file_list: list[str] | None = None) -> str:
+def build_code_audit_prompt(
+    *,
+    venue: str = "ICML",
+    with_paper: bool = False,
+    file_list: list[str] | None = None,
+    skipped_too_big: list[dict] | None = None,
+    prior_open_issues: list[dict] | None = None,
+    diff_excerpt: str = "",
+) -> str:
     files_preview = ", ".join((file_list or [])[:40])
+    skipped_clause = ""
+    if skipped_too_big:
+        sk_list = ", ".join(f"{s['path']} ({s['size_mb']} MB)" for s in skipped_too_big[:15])
+        skipped_clause = f"SKIPPED OVER-SIZE FILES (not in bundle; never assume clean): {sk_list}\n"
     paper_clause = (
         "\nAlso inspect `paper.tex` in the current directory and verify the code computes exactly what the paper defines "
         "(formulas, metric averaging axis/denominator, baseline budgets/settings, splits, seeds, CI calculation); report each mismatch with both code line and paper section.\n"
         if with_paper
         else "\nNo paper is provided; evaluate whether the code and result files are scientifically trustworthy on their own.\n"
     )
+    if prior_open_issues is not None:
+        prior_lines = "\n".join(
+            f"- [{it.get('id', f'C{i}')}] ({it.get('severity')}) {it.get('where')}: {it.get('summary')}"
+            for i, it in enumerate(prior_open_issues, 1)
+        ) or "(none)"
+        diff_block = f"\nRecent diff excerpt:\n{diff_excerpt[:8000]}\n" if diff_excerpt else ""
+        return (
+            f"You are performing an INCREMENTAL CODE-AUDIT RE-CHECK for {venue} under `code/`.\n"
+            f"{_REVIEWER_ENV_BOUNDARY}"
+            f"Available files (first 40): {files_preview}\n{skipped_clause}"
+            f"Prior open critical/major findings to verify:\n{prior_lines}\n{diff_block}{paper_clause}"
+            "Rules: mark each prior ID as `resolved` or `still_open`; raise NEW critical/major issues ONLY in changed code; put any unrelated discoveries in non-blocking `later`.\n"
+            "Return STRICT JSON only:\n"
+            '{"soundness_5": 1-5, "summary": "...", "resolved_ids": [...], "still_open_ids": [...], '
+            '"issues": [{"id": "C1", "severity": "critical|major|minor", "fix_type": "code|experiment|paper_mismatch", '
+            '"where": "code/file.py:line", "summary": "...", "pattern": "...", "smoke_assertion": "..."}], '
+            '"later": [{"where": "...", "summary": "..."}], "sources_consulted": [...]}\n'
+        )
     return (
         f"You are auditing the experiment code and result files behind an ML paper for {venue} under `code/` in the current directory.\n"
         f"{_REVIEWER_ENV_BOUNDARY}"
-        f"Available files (first 40): {files_preview}\n"
+        f"Available files (first 40): {files_preview}\n{skipped_clause}"
         "Check these 11 high-damage failure classes (most damaging first):\n"
         "1. Leakage (train/test/tuning overlap, future info, full-dataset preprocessing).\n"
         "2. Unfair comparison (mismatched budgets/tuning/operating points, missing trivial baseline).\n"
@@ -514,46 +450,10 @@ def build_code_audit_prompt(*, venue: str = "ICML", with_paper: bool = False, fi
         "For every issue include `pattern` (how to grep for the whole class) and `smoke_assertion` (1-line check).\n"
         "Return STRICT JSON only:\n"
         '{"soundness_5": 1-5, "summary": "...", '
-        '"issues": [{"severity": "critical|major|minor", "fix_type": "code|experiment|paper_mismatch", '
+        '"issues": [{"id": "C1", "severity": "critical|major|minor", "fix_type": "code|experiment|paper_mismatch", '
         '"where": "code/file.py:line", "summary": "...", "pattern": "...", "smoke_assertion": "..."}], '
         '"sources_consulted": [...]}\n'
     )
-
-
-def pairwise_verdict(votes: dict[str, int], *, first_n: int = 3, max_n: int = 5) -> tuple[str, str]:
-    """3->5 sequential blind pairwise ratchet with simplicity tie-break.
-
-    Returns (decision, reason) where decision is one of:
-      - "keep_candidate"
-      - "keep_baseline"
-      - "revert_soundness_regression"
-      - "need_more"
-    """
-    w = int(votes.get("candidate", 0))
-    l = int(votes.get("baseline", 0))
-    t = int(votes.get("tie", 0))
-    n = w + l + t
-    regress = int(votes.get("candidate_soundness_regressions", 0))
-    dilutions = int(votes.get("candidate_contribution_dilutions", 0))
-    simpler = int(votes.get("candidate_simpler", 0))
-    salience = int(votes.get("candidate_salience_wins", 0))
-    tally = f"{w}W/{l}L/{t}T"
-    if n < first_n:
-        return "need_more", f"only {n} judge(s); need >= {first_n}"
-    if regress * 2 > n:
-        return "revert_soundness_regression", f"majority ({regress}/{n}) flagged soundness regression in candidate"
-    if dilutions * 2 > n:
-        return "revert_contribution_dilution", f"majority ({dilutions}/{n}) flagged contribution dilution in candidate"
-    if w - l >= 2:
-        return "keep_candidate", f"candidate ahead by >= 2 votes ({tally})"
-    if l - w >= 2:
-        return "keep_baseline", f"baseline ahead by >= 2 votes ({tally})"
-    if n < max_n:
-        return "need_more", f"inconclusive after {n} judges ({tally}); run up to {max_n}"
-    if (simpler * 2 > n or salience * 2 > n) and regress == 0 and dilutions == 0:
-        basis = f"{salience}/{n} sharper contribution" if salience * 2 > n else f"{simpler}/{n} simpler"
-        return "keep_candidate", f"tie after {n} judges ({tally}) broken by {basis} (0 regressions, 0 dilutions)"
-    return "keep_baseline", f"inconclusive after {n} judges ({tally}) without clean win ({simpler}/{n} simpler, {salience}/{n} salience, {regress} reg, {dilutions} dil)"
 
 
 def _call_reviewer(prompt: str, *, cwd: Path, model: str, effort: str, out_file: Path, timeout: int, runner=None) -> tuple[bool, str]:
@@ -755,6 +655,7 @@ def run_code_audit(
     *,
     out_dir: Path,
     paper_target: Path | None = None,
+    recheck_from: Path | None = None,
     venue: str = "ICML",
     model: str = "",
     effort: str = "high",
@@ -762,17 +663,45 @@ def run_code_audit(
     runner=None,
     dry_run: bool = False,
 ) -> dict:
-    """Isolated blind audit of experiment code + results (optionally alongside flattened paper.tex)."""
+    """Isolated blind audit (or incremental --recheck) of experiment code + results."""
     out_dir.mkdir(parents=True, exist_ok=True)
     primary = model or rds_profile.role_model("independent-reviewer", skill="paper-write")
+    prior_open: list[dict] | None = None
+    diff_excerpt = ""
+    if recheck_from is not None and recheck_from.is_file():
+        prev_obj = json.loads(recheck_from.read_text(encoding="utf-8-sig"))
+        prior_open = [
+            it for it in (prev_obj.get("issues") or [])
+            if isinstance(it, dict) and str(it.get("severity") or "").lower() in ("fatal", "critical", "major")
+        ]
+        if code_paths:
+            try:
+                base_dir = code_paths[0] if code_paths[0].is_dir() else code_paths[0].parent
+                diff_excerpt = subprocess.check_output(
+                    ["git", "-C", str(base_dir), "diff", "HEAD~1", "--", "."],
+                    text=True, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL,
+                )[:8000]
+            except Exception:
+                diff_excerpt = ""
     with rds_profile.isolated_temp_dir("rds_iso_code_") as iso_dir:
         manifest = prepare_code_bundle(code_paths, paper_target=paper_target, out_dir=iso_dir)
-        prompt = build_code_audit_prompt(venue=venue, with_paper=(paper_target is not None), file_list=manifest["files"])
+        prompt = build_code_audit_prompt(
+            venue=venue,
+            with_paper=(paper_target is not None),
+            file_list=manifest["files"],
+            skipped_too_big=manifest.get("skipped_too_big"),
+            prior_open_issues=prior_open,
+            diff_excerpt=diff_excerpt,
+        )
         if dry_run:
             res = {
-                "mode": "code-audit", "dry_run": True, "isolated_cwd": True,
+                "mode": "code-audit-recheck" if prior_open is not None else "code-audit",
+                "recheck": prior_open is not None,
+                "dry_run": True, "isolated_cwd": True,
                 "code_sha256": manifest["code_sha256"], "paper_sha256": manifest["paper_sha256"],
                 "with_paper": manifest["with_paper"], "file_count": manifest["file_count"],
+                "skipped_too_big": manifest.get("skipped_too_big", []),
+                "prior_open_count": len(prior_open) if prior_open is not None else 0,
                 "prompt_chars": len(prompt),
             }
             (out_dir / "code_audit_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -781,10 +710,11 @@ def run_code_audit(
     parsed = extract_json_payload(raw) if ok else None
     issues: list[dict] = []
     if isinstance(parsed, dict):
-        for it in (parsed.get("issues") or []):
+        for idx, it in enumerate(parsed.get("issues") or [], 1):
             if isinstance(it, dict) and str(it.get("summary") or "").strip():
                 sev = str(it.get("severity") or "major").lower()
                 issues.append({
+                    "id": str(it.get("id") or f"C{idx}").strip(),
                     "severity": sev if sev in _SEV_RANK else "major",
                     "fix_type": str(it.get("fix_type") or "code"),
                     "where": str(it.get("where") or "").strip(),
@@ -793,15 +723,25 @@ def run_code_audit(
                     "smoke_assertion": str(it.get("smoke_assertion") or "").strip(),
                 })
     blocking = [i for i in issues if i["severity"] in ("fatal", "critical", "major")]
+    still_open = _as_str_list((parsed or {}).get("still_open_ids"))
+    resolved_ids = _as_str_list((parsed or {}).get("resolved_ids"))
+    later = [x for x in ((parsed or {}).get("later") or []) if isinstance(x, dict)]
     res = {
-        "mode": "code-audit", "ok": bool(ok and parsed), "clean": bool(ok and parsed and not blocking),
+        "mode": "code-audit-recheck" if prior_open is not None else "code-audit",
+        "recheck": prior_open is not None,
+        "ok": bool(ok and parsed),
+        "clean": bool(ok and parsed and not blocking and not still_open),
         "isolated_cwd": True, "model": primary, "code_sha256": manifest["code_sha256"],
         "paper_sha256": manifest["paper_sha256"], "with_paper": manifest["with_paper"],
         "file_count": manifest["file_count"],
+        "skipped_too_big": manifest.get("skipped_too_big", []),
         "soundness_5": (parsed or {}).get("soundness_5"),
         "summary": str((parsed or {}).get("summary") or ("" if parsed else raw[:300])),
-        "blocking_count": len(blocking),
+        "blocking_count": len(blocking) + len(still_open),
+        "resolved_ids": resolved_ids,
+        "still_open_ids": still_open,
         "issues": issues,
+        "later": later,
     }
     (out_dir / "code_audit_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return res
@@ -810,7 +750,7 @@ def run_code_audit(
 def run_panel(
     target: Path, *, out_dir: Path, venue: str = "ICML", model: str = "", cross_family: bool = False,
     cross_model: str = "", freeze: bool = False, effort: str = "high", focus: str = "",
-    timeout: int = 240, runner=None, dry_run: bool = False,
+    prior_summary: Path | None = None, timeout: int = 240, runner=None, dry_run: bool = False,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     primary = model or rds_profile.role_model("independent-reviewer", skill="paper-write")
@@ -850,7 +790,8 @@ def run_panel(
             else:
                 reviews.append({"persona": persona, "ok": False, "model_used": mdl, "family_slot": slot, "error": raw[:300]})
     ok_scores = [r["score_6"] for r in reviews if r.get("ok")]
-    triage = build_triage(reviews)
+    prev_obj = json.loads(prior_summary.read_text(encoding="utf-8-sig")) if (prior_summary and prior_summary.is_file()) else None
+    triage = build_triage(reviews, prev_summary=prev_obj)
     res = {
         "mode": "freeze" if freeze else "review",
         "ok": bool(ok_scores),
@@ -893,6 +834,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--author-claim", default="", help="Author 1-sentence plain claim to compare against blind pitch")
     ap.add_argument("--code", action="append", type=Path, default=[], help="Code/results dir(s) for --mode code-audit")
     ap.add_argument("--with-paper", action="store_true", help="Include flattened paper.tex in code-audit for formula/metric parity")
+    ap.add_argument("--recheck", type=Path, default=None, help="Prior code_audit_summary.json for incremental code-audit re-check")
+    ap.add_argument("--prior-summary", type=Path, default=None, help="Prior panel_summary.json to detect repeated same-claim stall")
     ap.add_argument("--require-clean", action="store_true", help="Exit 1 on code-audit if critical/major issues are found")
     ap.add_argument("--check-rw-reuse", type=Path, default=None, help="Check if prior summary's related-work audit is reusable by rw_sha256")
     ap.add_argument("--skip-pitch", action="store_true", help="Record explicit Gate-1 bypass in summary metadata")
@@ -921,7 +864,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--code <dir> or target is required for --mode code-audit")
         paper_tgt = args.target if (args.with_paper and args.target is not None) else None
         res = run_code_audit(
-            code_dirs, out_dir=out_dir, paper_target=paper_tgt, venue=args.venue,
+            code_dirs, out_dir=out_dir, paper_target=paper_tgt, recheck_from=args.recheck, venue=args.venue,
             model=model, effort=args.effort, timeout=args.timeout, dry_run=args.dry_run,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -950,7 +893,7 @@ def main(argv: list[str] | None = None) -> int:
     res = run_panel(
         args.target, out_dir=out_dir, venue=args.venue, model=model, cross_family=args.cross_family,
         cross_model=args.cross_model, freeze=(args.mode == "freeze"), effort=args.effort,
-        focus=args.focus, timeout=args.timeout, dry_run=args.dry_run,
+        focus=args.focus, prior_summary=args.prior_summary, timeout=args.timeout, dry_run=args.dry_run,
     )
     if args.skip_pitch:
         res["pitch_bypassed"] = True
