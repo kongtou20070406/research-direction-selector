@@ -337,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--est-total-min", type=float, default=0.0, help="Estimated total run duration in minutes (short runs <15m pass)")
     ap.add_argument("--max-floor-ratio", type=float, default=3.0, help="Block long runs when smoke_step_ms / floor_step_ms exceeds this ratio")
     ap.add_argument("--min-gate-min", type=float, default=15.0, help="Minimum run duration in minutes before enforcing 3x efficiency gate")
-    ap.add_argument("--external-bottleneck", default="", help="Documented external bottleneck exemption (e.g. CPU physics simulator >70%)")
+    ap.add_argument("--external-bottleneck", default="", help="Documented external bottleneck exemption (e.g. CPU physics simulator >70%%)")
     ap.add_argument("--strict", action="store_true", help="Invoke Lean compiler and fail strictly on Proofline blueprint/PTX issues")
     ap.add_argument("--root", type=Path, default=None)
     ap.add_argument("--json", action="store_true")

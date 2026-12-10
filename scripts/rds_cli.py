@@ -84,6 +84,8 @@ def _cmd_pitch(rest: list[str]) -> int:
 
 
 def _cmd_review(rest: list[str]) -> int:
+    if rest and any(tok in ("-h", "--help") for tok in rest):
+        return _load_skill("paper-write", "review_panel").main(["--help"])
     target, flags = _pop_target(rest)
     pdir, ws = _resolve_paper_dir(target)
     eff_target = target if (target and target.is_file()) else (Path(ws["pdf"]) if ws["pdf"] else (Path(ws["main_tex"]) if ws["main_tex"] else pdir))
@@ -163,6 +165,9 @@ def _cmd_review(rest: list[str]) -> int:
 
 
 def _cmd_polish_start(rest: list[str]) -> int:
+    if rest and any(tok in ("-h", "--help") for tok in rest):
+        print("Usage: rds polish-start [target] [--allow-with-evidence-blockers]")
+        return 0
     target, flags = _pop_target(rest)
     allow_ev = "--allow-with-evidence-blockers" in flags
     clean_flags = [f for f in flags if f != "--allow-with-evidence-blockers"]
@@ -188,6 +193,9 @@ def _cmd_polish_start(rest: list[str]) -> int:
 
 
 def _cmd_polish_done(rest: list[str]) -> int:
+    if rest and any(tok in ("-h", "--help") for tok in rest):
+        print("Usage: rds polish-done [target]  (clears active .gate_cache/polish_snapshot.json)")
+        return 0
     target, _ = _pop_target(rest)
     pdir, _ = _resolve_paper_dir(target)
     snap = pdir / ".gate_cache" / "polish_snapshot.json"
@@ -201,6 +209,9 @@ def _cmd_polish_done(rest: list[str]) -> int:
 
 def _cmd_polish_check(rest: list[str]) -> int:
     """Single-call AI post-polish verifier: fact-lock diff + optional blind A/B compare."""
+    if rest and any(tok in ("-h", "--help") for tok in rest):
+        print("Usage: rds polish-check [target] [--stage science|story|language|visual] [--since REF] [--compare] [--dry-run] [--json]")
+        return 0
     target, flags = _pop_target(rest)
     pdir, ws = _resolve_paper_dir(target)
     eff = target if (target and target.is_file()) else pdir
@@ -387,6 +398,8 @@ def _cmd_fig(rest: list[str]) -> int:
 
 
 def _cmd_bib(rest: list[str]) -> int:
+    if rest and any(tok in ("-h", "--help") for tok in rest):
+        return _load_skill("paper-write", "verify_bib").main(["--help"])
     target, flags = _pop_target(rest)
     _, ws = _resolve_paper_dir(target)
     bib = target or (Path(ws["bib"]) if ws["bib"] else None)
@@ -442,7 +455,10 @@ def _cmd_kb(rest: list[str]) -> int:
         sys.argv = old_argv
 
 
-def _cmd_sync() -> int:
+def _cmd_sync(rest: list[str] | None = None) -> int:
+    if rest and any(tok in ("-h", "--help") for tok in rest):
+        print("Usage: rds sync  (auto-upgrades local profile and syncs skills across agents)")
+        return 0
     sync_mod = _load_script("sync_skills")
     sync_mod.auto_upgrade_local_profile()
     if shutil.which("magpie"):
@@ -683,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "handoff":
         return _load_skill("research-gate", "program").main(rest)
     if cmd == "sync":
-        return _cmd_sync()
+        return _cmd_sync(rest)
     if cmd == "setup":
         return _load_script("bootstrap").main(["setup", *rest])
     if cmd == "env":
