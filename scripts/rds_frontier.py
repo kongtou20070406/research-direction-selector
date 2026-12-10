@@ -352,7 +352,8 @@ def fetch_arxiv_recent(query: str, *, days: int = 90, max_results: int = 10, tim
             continue
         m_ax = _ARXIV_ID_RE.search(raw_id)
         pid = f"arXiv:{m_ax.group(1)}" if m_ax else raw_id
-        papers.append({"id": pid, "date": pub, "title": title, "url": raw_id, "source": "arxiv"})
+        abst = re.sub(r"\s+", " ", (ent.findtext("a:summary", "", ns) or "").strip())
+        papers.append({"id": pid, "date": pub, "title": title, "url": raw_id, "abstract": abst[:800], "source": "arxiv"})
     return papers
 
 
@@ -624,6 +625,19 @@ def main_frontier(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--root", type=Path, default=None)
     p_chk.add_argument("--json", action="store_true")
 
+    p_dig = sub.add_parser("digest", help="Scan & digest unseen papers into frontier.jsonl via portable configured frontier-worker.")
+    p_dig.add_argument("--query", default="")
+    p_dig.add_argument("--days", type=int, default=90)
+    p_dig.add_argument("--max-papers", type=int, default=8)
+    p_dig.add_argument("--track", default="")
+    p_dig.add_argument("--model", default="")
+    p_dig.add_argument("--scope", choices=("auto", "vault", "project"), default="auto")
+    p_dig.add_argument("--async", dest="run_async", action="store_true")
+    p_dig.add_argument("--status", action="store_true")
+    p_dig.add_argument("--dry-run", action="store_true")
+    p_dig.add_argument("--root", type=Path, default=None)
+    p_dig.add_argument("--json", action="store_true")
+
     args = ap.parse_args(argv)
     if args.cmd == "list":
         rows = load_frontier(args.root, track=args.track)[: args.limit]
@@ -650,6 +664,36 @@ def main_frontier(argv: list[str] | None = None) -> int:
             print(f"  + [{p.get('date') or '?'}] {p.get('id')} {p.get('title')} ({p.get('url')})")
         if res["error"]:
             print(f"  WARN: {res['error']}", file=sys.stderr)
+        return 0
+    if args.cmd == "digest":
+        import rds_frontier_worker as fw
+        if args.status:
+            st = fw.read_digest_status(args.root, "frontier")
+            print(json.dumps(st, ensure_ascii=False, indent=2) if args.json else f"FRONTIER DIGEST status={st.get('status')} model={st.get('model','?')} saved={st.get('saved_count', (st.get('last') or {}).get('saved_count', 0))}")
+            return 0
+        if not args.query.strip():
+            print("error: --query is required unless --status is set", file=sys.stderr)
+            return 2
+        if args.run_async:
+            fwd = ["--query", args.query, "--days", str(args.days), "--max-papers", str(args.max_papers), "--scope", args.scope]
+            if args.track:
+                fwd += ["--track", args.track]
+            if args.model:
+                fwd += ["--model", args.model]
+            if args.dry_run:
+                fwd.append("--dry-run")
+            if args.root is not None:
+                fwd += ["--root", str(args.root)]
+            info = fw.spawn_async_digest("frontier", fwd, project_root=args.root, model=args.model)
+            print(json.dumps(info, ensure_ascii=False, indent=2) if args.json else f"FRONTIER DIGEST LAUNCHED (pid={info['pid']}, log={info['log_path']})")
+            return 0
+        res = fw.digest_frontier(args.query, days=args.days, max_papers=args.max_papers, track=args.track, scope=args.scope, model=args.model, project_root=args.root, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        print(f"FRONTIER DIGEST [{res['worker_model']}/{res['worker_transport']}] fetched={res['fetched_total']} unseen={res['unseen_count']} saved={res['saved_count']}")
+        for e in res["entries"]:
+            print(f"  + [{e['impact']}] {e['id']} {e['title']} — {e['finding']}")
         return 0
     res = check_anti_reinvention(args.query, project_root=args.root)
     if args.json:
@@ -686,10 +730,45 @@ def main_timeline(argv: list[str] | None = None) -> int:
     p_add.add_argument("--scope", choices=("auto", "vault", "project"), default="auto")
     p_add.add_argument("--root", type=Path, default=None)
 
+    p_tdig = sub.add_parser("digest", help="Synthesize 72h dual-track timeline & anti-reinvention alerts via portable frontier-worker.")
+    p_tdig.add_argument("--hours", type=int, default=72)
+    p_tdig.add_argument("--limit", type=int, default=18)
+    p_tdig.add_argument("--model", default="")
+    p_tdig.add_argument("--async", dest="run_async", action="store_true")
+    p_tdig.add_argument("--status", action="store_true")
+    p_tdig.add_argument("--dry-run", action="store_true")
+    p_tdig.add_argument("--root", type=Path, default=None)
+    p_tdig.add_argument("--json", action="store_true")
+
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw or raw[0].startswith("-"):
         raw = ["show", *raw]
     args = ap.parse_args(raw)
+    if args.cmd == "digest":
+        import rds_frontier_worker as fw
+        if args.status:
+            st = fw.read_digest_status(args.root, "timeline")
+            print(json.dumps(st, ensure_ascii=False, indent=2) if args.json else f"TIMELINE DIGEST status={st.get('status')} model={st.get('model','?')}")
+            return 0
+        if args.run_async:
+            fwd = ["--hours", str(args.hours), "--limit", str(args.limit)]
+            if args.model:
+                fwd += ["--model", args.model]
+            if args.dry_run:
+                fwd.append("--dry-run")
+            if args.root is not None:
+                fwd += ["--root", str(args.root)]
+            info = fw.spawn_async_digest("timeline", fwd, project_root=args.root, model=args.model)
+            print(json.dumps(info, ensure_ascii=False, indent=2) if args.json else f"TIMELINE DIGEST LAUNCHED (pid={info['pid']}, log={info['log_path']})")
+            return 0
+        res = fw.digest_timeline(hours=args.hours, limit=args.limit, model=args.model, project_root=args.root, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        print(f"TIMELINE DIGEST [{res['worker_model']}/{res['worker_transport']}] events={res['event_count']}: {res['digest'].get('headline','')}")
+        for c in res["digest"].get("collisions") or []:
+            print(f"  ! {c}")
+        return 0
     if args.cmd == "add":
         tgt = default_write_target("timeline", project_root=args.root, scope=args.scope)
         ent = add_timeline_entry(tgt, summary=args.summary, track=args.track, kind=args.kind, ref=args.ref, ts=args.ts)

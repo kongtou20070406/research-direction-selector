@@ -29,6 +29,8 @@ ROLE_ALIASES = frozenset({
     "editorial-worker",
     "typeset-worker",
     "cross-family-reviewer",
+    "frontier-worker",
+    "research-worker",
     "pi-worker",
     "lead",
     "monitor",
