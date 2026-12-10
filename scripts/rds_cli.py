@@ -365,7 +365,7 @@ def _cmd_cadence(rest: list[str]) -> int:
 
 def _cmd_fig(rest: list[str]) -> int:
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds fig <audit|html|tikz|views> [args...]")
+        print("Usage: rds fig <audit|compose|joint|html|tikz|views> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
     if sub == "audit":
@@ -379,6 +379,10 @@ def _cmd_fig(rest: list[str]) -> int:
             return int(exc.code or 0)
         finally:
             sys.argv = old_argv
+    if sub == "compose":
+        return _load_skill("paper-figure-craft", "compose_hybrid_figure").main(tail)
+    if sub == "joint":
+        return _load_skill("paper-figure-craft", "joint_figure_audit").main(tail)
     if sub == "html":
         return _load_skill("paper-figure-craft", "render_html_svg").main(tail)
     if sub == "views":
@@ -393,7 +397,7 @@ def _cmd_fig(rest: list[str]) -> int:
             return int(exc.code or 0)
         finally:
             sys.argv = old_argv
-    print(f"rds fig: unknown subcommand {sub!r} (expected audit, html, tikz, or views)", file=sys.stderr)
+    print(f"rds fig: unknown subcommand {sub!r} (expected audit, compose, joint, html, tikz, or views)", file=sys.stderr)
     return 2
 
 
@@ -578,6 +582,12 @@ def _cmd_verify(rest: list[str]) -> int:
         f_errs, f_stats = mf.verify_manuscript(paper_target, allow_placeholders=not no_sorry, no_sorry=no_sorry)
         errors.extend(f"formal: {e}" for e in f_errs)
         warnings.extend(f"formal: {w}" for w in (f_stats.get("warnings") or []))
+        jfa = _load_skill("paper-figure-craft", "joint_figure_audit")
+        fm_res = jfa.check_paper_manifests(paper_target)
+        if fm_res.get("found", 0) > 0:
+            checks_run.append("figure_manifest")
+            errors.extend(f"figure_manifest: {e}" for e in (fm_res.get("errors") or []))
+            warnings.extend(f"figure_manifest: {w}" for w in (fm_res.get("warnings") or []))
 
         if stage or since_ref or ws.get("polish_snapshot"):
             checks_run.append(f"stage_diff({stage or 'language'})")

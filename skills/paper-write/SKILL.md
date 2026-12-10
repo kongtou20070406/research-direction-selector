@@ -15,7 +15,7 @@ The lead model drafts and revises all prose directly (`Claim == Evidence`: reada
 
 ## 2. Verify (Facts, Stage Lock & Cadence)
 
-- **One-shot verify (`rds verify --json`)**: Runs `paper_gate` (refs/cites, unescaped `%`, comment host-path & process leaks), `manuscript_formal` (CI envelope `lo <= point <= hi`, stale `results/*.json` warnings, bilingual & Lean `--no-sorry`), and stage-locked diff (`rds gate --milestone --fix` to autofix & compile).
+- **One-shot verify (`rds verify --json`)**: Runs `paper_gate` (refs/cites, unescaped `%`, comment host-path & process leaks), `manuscript_formal` (CI envelope `lo <= point <= hi`, stale `results/*.json` warnings, bilingual & Lean `--no-sorry`), `figure_manifest` 0-token sync (when `figure_manifest.json` exists: numbers, symbols, metric names, panel area-vs-Intro weight), and stage-locked diff (`rds gate --milestone --fix`). Run `rds fig joint --paper <tex> --image fig1.png` before Gate 2 so Figure 1 and Intro share one narrative spine.
 - **Stage discipline & cadence**: Enforce `science -> story -> language -> visual` via `rds polish-check --stage <stage>` (blocks `[science]` caveats without evidence changes, and blocks `[story|language|visual]` fact/hedge drift). Optional `rds cadence` (HoloCadence-1D) is strictly non-blocking advisory.
 - **BibTeX & rebuttal**: `rds bib --fix-dblp`; `paper_gate.py --rebuttal <file>` ([rebuttal.md](references/rebuttal.md)).
 
