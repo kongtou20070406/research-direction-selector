@@ -229,6 +229,23 @@ def select_empirical_anchors(
     return out
 
 
+def extract_clinical_core(text: str) -> str:
+    """Extract the compact 3-anchor Clinical Core section (## 0. Clinical Core ...) if present."""
+    lines: list[str] = []
+    in_core = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("## "):
+            if in_core:
+                break
+            if "clinical core" in s.lower():
+                in_core = True
+                continue
+        elif in_core:
+            lines.append(raw.rstrip())
+    return "\n".join(lines).strip()
+
+
 def build_taste_block(
     *,
     query: str = "",
@@ -241,12 +258,17 @@ def build_taste_block(
     raw = load_taste_text(project_root=project_root, profile=profile)
     parts: list[str] = []
     if compact:
-        quotes = parse_aphorisms(raw)
-        if quotes:
-            parts.append("Epistemic Priors (primary-source):")
-            for q in quotes:
-                first_sent = q["quote"].split(" / ")[0].strip()
-                parts.append(f"- {q['author']}: {first_sent}")
+        core = extract_clinical_core(raw)
+        if core:
+            parts.append("Epistemic Priors (3-anchor clinical core):")
+            parts.append(core)
+        else:
+            quotes = parse_aphorisms(raw)
+            if quotes:
+                parts.append("Epistemic Priors (primary-source):")
+                for q in quotes:
+                    first_sent = q["quote"].split(" / ")[0].strip()
+                    parts.append(f"- {q['author']}: {first_sent}")
     elif raw:
         parts.append(raw)
     anchors = select_empirical_anchors(query=query, project_root=project_root, profile=profile, limit=anchor_limit)

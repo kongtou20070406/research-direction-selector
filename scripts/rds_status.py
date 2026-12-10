@@ -145,7 +145,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
 
     if goal_path.is_file():
         gtxt = goal_path.read_text(encoding="utf-8-sig", errors="replace")
-        if rds_migrate.GOAL_GATE_LINE_RE.search(gtxt):
+        if rds_migrate.find_goal_gate_lines(gtxt):
             advisories.append("GOAL.md mixes process gates with scientific north star; keep gates in RDS interlocks/calibrators")
 
     if stall_info.get("flagged") and prog_path.is_file():

@@ -26,9 +26,26 @@ if str(SCRIPTS_DIR) not in sys.path:
 import rds_workspace  # noqa: E402
 
 TARGET_SCHEMA = "v8.1"
+_HARD_GATE_TOKEN_RE = re.compile(r"\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest)\b", re.I)
 GOAL_GATE_LINE_RE = re.compile(
-    r"\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest|C0|hard\s*gate|硬门槛|硬性关口|门禁)\b", re.I
+    r"(?:\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest|hard\s*gate)\b|硬门槛|硬性关口|门禁)", re.I
 )
+_NEGATED_GATE_RE = re.compile(
+    r"(?:不作为|并非|不是|非阻断|无|免|跳过|严禁作为|not\s+a|no\s+workflow|never\s+a|exempt\s+from).{0,24}(?:硬门槛|硬性关口|门禁|hard\s*gate|workflow\s*gate|gate)",
+    re.I,
+)
+
+
+def find_goal_gate_lines(text: str) -> list[dict]:
+    """Return GOAL.md lines mixing workflow gates, ignoring explicit negated disclaimers."""
+    hits: list[dict] = []
+    for idx, raw in enumerate(text.splitlines(), 1):
+        if not GOAL_GATE_LINE_RE.search(raw):
+            continue
+        if _NEGATED_GATE_RE.search(raw) and not _HARD_GATE_TOKEN_RE.search(raw):
+            continue
+        hits.append({"line": idx, "text": raw.strip()[:120]})
+    return hits
 
 
 def _load_program_mod():
@@ -79,11 +96,11 @@ def inspect_project(project_dir: Path | None = None) -> dict:
         legacy_statuses = roll["legacy_statuses"]
 
     goal_p = root / "GOAL.md"
-    goal_gate_lines: list[dict] = []
-    if goal_p.is_file():
-        for idx, raw in enumerate(goal_p.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
-            if GOAL_GATE_LINE_RE.search(raw):
-                goal_gate_lines.append({"line": idx, "text": raw.strip()[:120]})
+    goal_gate_lines: list[dict] = (
+        find_goal_gate_lines(goal_p.read_text(encoding="utf-8-sig", errors="replace"))
+        if goal_p.is_file()
+        else []
+    )
 
     cards_dir = root / "cards"
     legacy_cards = sorted(p.name for p in cards_dir.glob("*.md") if p.name.upper() != "TEMPLATE.MD") if cards_dir.is_dir() else []
