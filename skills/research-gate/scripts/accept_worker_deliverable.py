@@ -46,12 +46,13 @@ def accept_deliverable(
     allow: list[str] | None = None,
     protected_before: dict[str, str] | None = None,
     pytest_targets: list[str] | None = None,
+    read_only: bool = False,
 ) -> dict:
     repo = repo.resolve()
     errors: list[str] = []
     changed = git_changed_files(repo)
 
-    if allow:
+    if allow and not read_only:
         allow_norm = [a.replace("\\", "/").rstrip("/") for a in allow]
         for rel in changed:
             if not any(rel == a or rel.startswith(a + "/") for a in allow_norm):
@@ -65,13 +66,14 @@ def accept_deliverable(
             elif hashlib.sha256(p.read_bytes()).hexdigest() != sha_before:
                 errors.append(f"protected file modified: {rel}")
 
-    residue = [
-        p.relative_to(repo).as_posix()
-        for p in repo.rglob("*")
-        if ".git" not in p.parts and (p.name in _CACHE_DIRS or p.suffix == ".pyc")
-    ]
-    if residue:
-        errors.append(f"cache/.pyc residue left behind: {residue[:5]}")
+    if not read_only:
+        residue = [
+            p.relative_to(repo).as_posix()
+            for p in repo.rglob("*")
+            if ".git" not in p.parts and (p.name in _CACHE_DIRS or p.suffix == ".pyc")
+        ]
+        if residue:
+            errors.append(f"cache/.pyc residue left behind: {residue[:5]}")
 
     pytest_ok = True
     pytest_out = ""

@@ -24,6 +24,8 @@ import accept_worker_deliverable as awd  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
 
 def _append_ledger(ledger: Path | None, record: dict) -> None:
     if ledger is None:
@@ -45,12 +47,42 @@ def dispatch_worker(
     protect: list[str] | None = None,
     pytest_targets: list[str] | None = None,
     verify_cmd: str = "",
-    timeout: int = 360,
+    timeout: float | int = rds_profile.DEFAULT_EXEC_TIMEOUT,
+    idle_timeout: float | int = rds_profile.DEFAULT_IDLE_TIMEOUT,
+    allow_dirty: bool = False,
     ledger: Path | None = None,
     runner=None,
 ) -> dict:
     repo = repo.resolve()
     eff_model = model or rds_profile.role_model("engineering-worker")
+    preexisting_dirty = awd.git_changed_files(repo)
+
+    # Read-only workers tolerate parallel-session dirty trees; write workers fail fast unless explicitly allowed.
+    if sandbox != "read-only" and not allow_dirty and preexisting_dirty:
+        msg = (
+            f"workspace-write refused on dirty tree (parallel session edits: {preexisting_dirty[:5]}). "
+            "Use read-only mode, isolate a branch/worktree, commit/stash first, or pass --allow-dirty."
+        )
+        result = {
+            "ok": False,
+            "task_id": task_id,
+            "model": eff_model,
+            "sandbox": sandbox,
+            "returncode": 2,
+            "reply": "",
+            "stderr": msg,
+            "gate": {"ok": False, "changed": preexisting_dirty, "pytest_ok": True, "pytest_tail": "", "errors": [msg]},
+            "verify_ok": True,
+            "verify_tail": "",
+            "timeout": timeout,
+            "idle_timeout": idle_timeout,
+            "timed_out_reason": "",
+            "preexisting_dirty": preexisting_dirty[:20],
+            "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
+        return result
+
     protected_before = awd.hash_paths(repo, protect or [])
     taste = rds_taste.build_taste_block(query=prompt[:200], project_root=repo, compact=True, anchor_limit=2)
     full_prompt = (f"{taste}\n\n" if taste else "") + prompt
@@ -60,6 +92,8 @@ def dispatch_worker(
         full_prompt += f"\nProtected (DO NOT MODIFY): {', '.join(protect)}"
 
     backend = rds_profile.detect_provider_backend()
+    eff_runner = runner if runner is not None else (None if subprocess.run is _REAL_SUBPROCESS_RUN else subprocess.run)
+    timed_out_reason = ""
     with tempfile.TemporaryDirectory(prefix=f"rds_disp_{task_id}_") as td:
         out_file = Path(td) / "reply.txt"
         cmd = rds_profile.build_codex_exec_cmd(
@@ -69,14 +103,18 @@ def dispatch_worker(
         try:
             proc = rds_profile.run_agent_exec(
                 cmd, prompt=full_prompt, cwd=repo, model=eff_model, effort=effort, sandbox=sandbox,
-                out_file=out_file, timeout=timeout, runner=(subprocess.run if runner is None else runner), backend=backend,
+                out_file=out_file, timeout=timeout, idle_timeout=idle_timeout, runner=eff_runner, backend=backend,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), **win_kw,
             )
             rc = proc.returncode
             reply = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
             stderr = (proc.stderr or "").strip()[:500]
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except rds_profile.IdleTimeoutExpired as exc:
+            rc, reply, stderr, timed_out_reason = 1, "", f"{type(exc).__name__}: {exc}", "idle_timeout"
+        except subprocess.TimeoutExpired as exc:
+            rc, reply, stderr, timed_out_reason = 1, "", f"{type(exc).__name__}: {exc}", "wall_timeout"
+        except OSError as exc:
             rc, reply, stderr = 1, "", f"{type(exc).__name__}: {exc}"
 
     gate = awd.accept_deliverable(
@@ -84,6 +122,7 @@ def dispatch_worker(
         allow=allow if sandbox != "read-only" else None,
         protected_before=protected_before or None,
         pytest_targets=pytest_targets or None,
+        read_only=(sandbox == "read-only"),
     )
     verify_ok = True
     verify_out = ""
@@ -104,6 +143,10 @@ def dispatch_worker(
         "gate": gate,
         "verify_ok": verify_ok,
         "verify_tail": verify_out,
+        "timeout": timeout,
+        "idle_timeout": idle_timeout,
+        "timed_out_reason": timed_out_reason,
+        "preexisting_dirty": preexisting_dirty[:20],
         "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
     }
     _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
@@ -123,7 +166,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--protect", action="append", default=[])
     ap.add_argument("--pytest-target", action="append", default=[])
     ap.add_argument("--verify-cmd", default="")
-    ap.add_argument("--timeout", type=int, default=360)
+    ap.add_argument("--timeout", type=int, default=rds_profile.DEFAULT_EXEC_TIMEOUT, help="Wall-clock cap in seconds (0 = unlimited while streaming)")
+    ap.add_argument("--idle-timeout", type=int, default=rds_profile.DEFAULT_IDLE_TIMEOUT, help="Streaming silence watchdog in seconds (0 = disabled)")
+    ap.add_argument("--allow-dirty", action="store_true", help="Allow workspace-write on a pre-existing dirty git tree")
     ap.add_argument("--ledger", type=Path, default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -134,7 +179,8 @@ def main(argv: list[str] | None = None) -> int:
     res = dispatch_worker(
         repo=args.repo, task_id=args.task_id, prompt=prompt, model=args.model, effort=args.effort,
         sandbox=args.sandbox, allow=args.allow or None, protect=args.protect or None,
-        pytest_targets=args.pytest_target or None, verify_cmd=args.verify_cmd, timeout=args.timeout, ledger=args.ledger,
+        pytest_targets=args.pytest_target or None, verify_cmd=args.verify_cmd,
+        timeout=args.timeout, idle_timeout=args.idle_timeout, allow_dirty=args.allow_dirty, ledger=args.ledger,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
