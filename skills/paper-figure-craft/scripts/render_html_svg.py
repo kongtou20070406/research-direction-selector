@@ -247,6 +247,15 @@ function runProbe() {
     });
   });
   body.setAttribute('data-overflow-count', String(issues.length));
+  const mplCells = {};
+  document.querySelectorAll('[data-mpl]').forEach((el) => {
+    const k = (el.getAttribute('data-mpl') || '').trim();
+    const cr = el.getBoundingClientRect();
+    if (k && cr.width > 1 && cr.height > 1) {
+      mplCells[k] = [+(cr.width * 72 / 96).toFixed(2), +(cr.height * 72 / 96).toFixed(2)];
+    }
+  });
+  body.setAttribute('data-mpl-cells', JSON.stringify(mplCells));
   body.setAttribute('data-overflow', issues.slice(0, 12).join(' | ').replace(/"/g, "'"));
 }
 window.addEventListener('load', function () {
@@ -417,6 +426,43 @@ def inspect_vector_pdf_bytes(
         font_name = cjk.group(0).decode("latin-1", errors="ignore")
         issues.append(f"locale_font_leak: {name} embeds OS CJK fallback font {font_name!r}; use inline SVG shapes")
     return issues
+
+
+def parse_mpl_cells(dom: str) -> dict[str, list[float]]:
+    """Extract `[width_pt, height_pt]` for every `[data-mpl="..."]` cell measured by _PROBE."""
+    m = re.search(r'data-mpl-cells="([^"]*)"', dom)
+    if not m:
+        return {}
+    import html as _html
+    import json as _json
+
+    try:
+        raw = _json.loads(_html.unescape(m.group(1)))
+    except ValueError:
+        return {}
+    out: dict[str, list[float]] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, list) and len(v) == 2:
+                out[str(k)] = [float(v[0]), float(v[1])]
+    return out
+
+
+def measure_mpl_cells_html(
+    html: str,
+    *,
+    browser: str | None = None,
+    min_pt: float = DEFAULT_MIN_PT,
+) -> dict[str, list[float]]:
+    """Measure printed `[width_pt, height_pt]` of all `[data-mpl]` chart cells in `html`."""
+    with tempfile.TemporaryDirectory(prefix="rds_mplcells_", ignore_cleanup_errors=True) as td:
+        tdp = Path(td)
+        src = tdp / "cells.html"
+        script = _probe_script(min_pt)
+        injected = html.replace("</body>", script + "</body>") if "</body>" in html else (html + script)
+        src.write_text(injected, encoding="utf-8")
+        dom = _run_browser(["--dump-dom", src.as_uri()], tdp, browser=browser).stdout
+    return parse_mpl_cells(dom)
 
 
 def parse_probe_dom(dom: str, label: str = "html_figure") -> float:
