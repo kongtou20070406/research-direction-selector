@@ -276,9 +276,15 @@ cleanup() {
     fi
     SESSION_STOPPED=1
   fi
-  if [[ "$NO_NOTIFY" != 1 && -f "$SCRIPT_DIR/command_center.py" ]]; then
+  local notify_script=""
+  if [[ -f "$SCRIPT_DIR/research_hub.py" ]]; then
+    notify_script="$SCRIPT_DIR/research_hub.py"
+  elif [[ -f "$SCRIPT_DIR/command_center.py" ]]; then
+    notify_script="$SCRIPT_DIR/command_center.py"
+  fi
+  if [[ "$NO_NOTIFY" != 1 && -n "$notify_script" ]]; then
     if [[ "$rc" == 0 ]]; then status=ok; fi
-    "$PYTHON_BIN" -E -s -X utf8 -B "$SCRIPT_DIR/command_center.py" --notify-run "${NOTIFY_LABEL:-$SESSION}" \
+    "$PYTHON_BIN" -E -s -X utf8 -B "$notify_script" --notify-run "${NOTIFY_LABEL:-$SESSION}" \
       --run-source colab --run-status "$status" --run-summary "colab_runner exit $rc ($OUT_DIR)" >/dev/null 2>&1 || true
   fi
   rm -rf -- "$TMP_WORK"

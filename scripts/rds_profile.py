@@ -2,24 +2,33 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
-import secrets
 import shutil
-import stat
 import subprocess
 import sys
-import tempfile
-import threading
-import time
 import tomllib
-import urllib.error
-import urllib.request
+import urllib.error  # noqa: F401
+import urllib.request  # noqa: F401
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import rds_exec  # noqa: E402
+from rds_exec import (  # noqa: E402, F401
+    DEFAULT_EXEC_TIMEOUT,
+    DEFAULT_IDLE_TIMEOUT,
+    IdleTimeoutExpired,
+    isolated_temp_dir,
+    make_isolated_dir,
+    run_subprocess_with_watchdog,
+)
+
+_REAL_SUBPROCESS_RUN = rds_exec.REAL_SUBPROCESS_RUN
 
 _CLI_PROFILE: str | None = None
 POINTER_FILE = Path.home() / ".config" / "rds" / "profile_path"
@@ -38,21 +47,6 @@ ROLE_ALIASES = frozenset({
     "monitor",
 })
 VALID_BACKENDS = ("auto", "magpie", "codex", "claude", "openai-http")
-DEFAULT_EXEC_TIMEOUT = 1800
-DEFAULT_IDLE_TIMEOUT = 300
-_REAL_SUBPROCESS_RUN = subprocess.run
-
-
-class IdleTimeoutExpired(subprocess.TimeoutExpired):
-    """Raised when a subprocess produces no stdout/stderr/heartbeat activity for `idle_timeout` seconds."""
-
-    def __init__(self, cmd: Any, idle_timeout: float, *, elapsed: float = 0.0, output: Any = None, stderr: Any = None):
-        super().__init__(cmd, idle_timeout, output=output, stderr=stderr)
-        self.idle_timeout = float(idle_timeout)
-        self.elapsed = float(elapsed)
-
-    def __str__(self) -> str:
-        return f"Command {self.cmd!r} stalled with no output for {self.idle_timeout:g}s (elapsed {self.elapsed:.1f}s)"
 
 
 def set_cli_profile(path: str | Path | None) -> None:
@@ -633,277 +627,15 @@ def _run_openai_http(
     out_file: Path,
     timeout: float | int | None,
 ) -> subprocess.CompletedProcess[str]:
-    if sandbox != "read-only":
-        return subprocess.CompletedProcess(
-            ["openai-http"],
-            2,
-            stdout="",
-            stderr="openai-http backend supports read-only review/audit tasks only; install `codex` or `claude` CLI for workspace-write tasks.",
-        )
-    api_key, base_url, default_model = openai_http_credentials()
-    if not api_key:
-        return subprocess.CompletedProcess(
-            ["openai-http"],
-            2,
-            stdout="",
-            stderr="OPENAI_API_KEY is not set (configure OPENAI_API_KEY, ~/.env, or install `codex` / `claude` CLI).",
-        )
-    chosen = (model or "").strip()
-    if not chosen or is_unmapped_role(chosen):
-        chosen = default_model
-    url = base_url.rstrip("/") + "/chat/completions"
-    body = json.dumps(
-        {"model": chosen, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST",
+    return rds_exec.run_openai_http(
+        prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=timeout,
+        credentials_fn=openai_http_credentials, unmapped_fn=is_unmapped_role,
     )
-    eff_timeout = float(timeout) if (timeout is not None and float(timeout) > 0) else None
-    try:
-        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-        parsed = json.loads(raw)
-        choices = parsed.get("choices") or []
-        msg = (choices[0].get("message") or {}) if choices else {}
-        content = msg.get("content") or ""
-        if isinstance(content, list):
-            content = "\n".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
-        content = str(content)
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(content, encoding="utf-8")
-        return subprocess.CompletedProcess(["openai-http", chosen], 0, stdout=content, stderr="")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500] if hasattr(exc, "read") else str(exc)
-        return subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"HTTP {exc.code}: {detail}")
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        return subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"{type(exc).__name__}: {exc}")
 
 
-def _swap_cmd_model(cmd: list[str], new_model: str) -> list[str]:
-    out = list(cmd)
-    for flag in ("-m", "--model"):
-        if flag in out:
-            idx = out.index(flag)
-            if idx + 1 < len(out):
-                out[idx + 1] = new_model
-                return out
-    return out
-
-
-def _infer_failover_tier(model: str, sandbox: str, profile: dict[str, Any]) -> str:
-    pools = profile.get("quota_pools")
-    if isinstance(pools, dict):
-        for tier_name, cands in pools.items():
-            if isinstance(cands, list) and model in cands:
-                return str(tier_name)
-    return "review" if sandbox == "read-only" else "coding"
-
-
-def _rmtree_quiet(path: Path) -> None:
-    def _chmod_remove(p: str) -> None:
-        try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-            if os.path.isdir(p) and not os.path.islink(p):
-                os.rmdir(p)
-            else:
-                os.unlink(p)
-        except OSError:
-            pass
-
-    try:
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(path, onexc=lambda _f, p, _e: _chmod_remove(p))
-        else:
-            shutil.rmtree(path, onerror=lambda _f, p, _e: _chmod_remove(p))
-    except OSError:
-        shutil.rmtree(path, ignore_errors=True)
-
-
-def make_isolated_dir(prefix: str = "rds_iso_", *, base_dir: Path | None = None) -> Path:
-    """Create a unique isolated directory readable by Windows Codex read-only sandboxes.
-
-    On POSIX, delegates to `tempfile.mkdtemp` (mode 0o700).
-    On Windows (CPython 3.11.9+/3.12+ CVE-2024-4030), `tempfile.mkdtemp` sets a protected
-    0o700 DACL (`SYSTEM`, `Administrators`, `OWNER RIGHTS` only) that strips inherited ACEs
-    such as `CodexSandboxUsers` and `Users`, causing `codex exec -s read-only` to fail with
-    Access Denied inside the directory. Creating the unique directory via `os.mkdir` (default
-    mode, inheriting parent DACL under per-user `%TEMP%` or `base_dir`) keeps blind isolation
-    while allowing the sandboxed reviewer to read staged files.
-    """
-    parent = Path(base_dir).expanduser().resolve() if base_dir is not None else Path(tempfile.gettempdir())
-    parent.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
-    for _ in range(32):
-        cand = parent / f"{prefix}{secrets.token_hex(6)}"
-        try:
-            os.mkdir(cand)
-            return cand
-        except FileExistsError:
-            continue
-    raise FileExistsError(f"could not allocate unique isolated dir under {parent}")
-
-
-@contextlib.contextmanager
-def isolated_temp_dir(prefix: str = "rds_iso_", *, base_dir: Path | None = None):
-    """Context manager around `make_isolated_dir` with Windows read-only-safe cleanup."""
-    d = make_isolated_dir(prefix, base_dir=base_dir)
-    try:
-        yield d
-    finally:
-        _rmtree_quiet(d)
-
-
-def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                capture_output=True,
-                timeout=5,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-            )
-        except OSError:
-            pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=3)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-
-
-def _heartbeat_snapshot(paths: tuple[Path, ...]) -> tuple[tuple[bool, int, int], ...]:
-    snap = []
-    for p in paths:
-        try:
-            st = p.stat()
-            snap.append((True, st.st_size, st.st_mtime_ns))
-        except OSError:
-            snap.append((False, 0, 0))
-    return tuple(snap)
-
-
-def run_subprocess_with_watchdog(
-    cmd: list[str],
-    *,
-    input_text: str = "",
-    timeout: float | int | None = DEFAULT_EXEC_TIMEOUT,
-    idle_timeout: float | int | None = DEFAULT_IDLE_TIMEOUT,
-    heartbeat_files: tuple[Path, ...] = (),
-    poll_interval: float = 0.1,
-    **run_kwargs: Any,
-) -> subprocess.CompletedProcess[str]:
-    """Run a CLI subprocess with streaming stdout/stderr drain and an idle/stall watchdog."""
-    encoding = str(run_kwargs.pop("encoding", None) or "utf-8")
-    errors = str(run_kwargs.pop("errors", None) or "replace")
-    for drop_k in ("capture_output", "text", "universal_newlines", "check"):
-        run_kwargs.pop(drop_k, None)
-
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **run_kwargs)
-    start = time.monotonic()
-    last_act = [start]
-    lock = threading.Lock()
-    out_chunks: list[bytes] = []
-    err_chunks: list[bytes] = []
-
-    def _touch() -> None:
-        with lock:
-            last_act[0] = time.monotonic()
-
-    def _writer() -> None:
-        assert proc.stdin is not None
-        try:
-            if input_text:
-                proc.stdin.write(input_text.encode(encoding, errors=errors))
-            proc.stdin.close()
-        except OSError:
-            pass
-
-    def _reader(stream: Any, bucket: list[bytes]) -> None:
-        read_fn = getattr(stream, "read1", stream.read)
-        try:
-            while True:
-                chunk = read_fn(4096)
-                if not chunk:
-                    break
-                bucket.append(chunk)
-                _touch()
-        except OSError:
-            pass
-        finally:
-            try:
-                stream.close()
-            except OSError:
-                pass
-
-    t_in = threading.Thread(target=_writer, daemon=True)
-    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_chunks), daemon=True)
-    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_chunks), daemon=True)
-    t_in.start()
-    t_out.start()
-    t_err.start()
-
-    hb_paths = tuple(Path(p) for p in heartbeat_files if p is not None)
-    prev_hb = _heartbeat_snapshot(hb_paths) if hb_paths else ()
-    wall_cap = float(timeout) if (timeout is not None and float(timeout) > 0) else None
-    idle_cap = float(idle_timeout) if (idle_timeout is not None and float(idle_timeout) > 0) else None
-    sleep_s = max(0.01, min(float(poll_interval), 0.25))
-
-    try:
-        while proc.poll() is None:
-            time.sleep(sleep_s)
-            now = time.monotonic()
-            if hb_paths:
-                cur_hb = _heartbeat_snapshot(hb_paths)
-                if cur_hb != prev_hb:
-                    prev_hb = cur_hb
-                    _touch()
-            with lock:
-                silent_for = now - last_act[0]
-            if idle_cap is not None and silent_for >= idle_cap:
-                _kill_process_tree(proc)
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
-                raise IdleTimeoutExpired(
-                    cmd,
-                    idle_cap,
-                    elapsed=now - start,
-                    output=b"".join(out_chunks).decode(encoding, errors=errors),
-                    stderr=b"".join(err_chunks).decode(encoding, errors=errors),
-                )
-            if wall_cap is not None and (now - start) >= wall_cap:
-                _kill_process_tree(proc)
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
-                raise subprocess.TimeoutExpired(
-                    cmd,
-                    wall_cap,
-                    output=b"".join(out_chunks).decode(encoding, errors=errors),
-                    stderr=b"".join(err_chunks).decode(encoding, errors=errors),
-                )
-    finally:
-        if proc.poll() is None:
-            _kill_process_tree(proc)
-        t_in.join(timeout=1.0)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-
-    return subprocess.CompletedProcess(
-        cmd,
-        proc.returncode,
-        stdout=b"".join(out_chunks).decode(encoding, errors=errors),
-        stderr=b"".join(err_chunks).decode(encoding, errors=errors),
-    )
+_swap_cmd_model = rds_exec.swap_cmd_model
+_infer_failover_tier = rds_exec.infer_failover_tier
+_rmtree_quiet = rds_exec.rmtree_quiet
 
 
 def run_agent_exec(

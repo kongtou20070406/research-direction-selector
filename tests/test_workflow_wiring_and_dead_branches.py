@@ -38,13 +38,21 @@ import research_hub_view  # noqa: E402
 _STANDALONE_ENTRYPOINTS_ALLOWLIST = frozenset({
     "scripts/rds_cli.py",
     "skills/paper-write/scripts/paper_gate_watch.py",
-    "skills/research-gate/scripts/refresh_overviews.py",
 })
 
 
 def _extract_cli_verbs(cli_path: Path) -> list[str]:
     tree = ast.parse(cli_path.read_text(encoding="utf-8-sig"))
     verbs: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "_ROUTES" for t in targets) and isinstance(node.value, ast.Dict):
+                for k in node.value.keys:
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                        verbs.append(k.value)
+    if verbs:
+        return verbs
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "main":
             for n in ast.walk(node):
