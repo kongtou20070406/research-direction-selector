@@ -50,6 +50,8 @@ def match_skills(prompt: str, *, skills_dir: Path = SKILLS_DIR, max_skills: int 
     hits: list[tuple[int, dict]] = []
     for item in load_skill_triggers(skills_dir):
         cfg = item["cfg"]
+        if any(isinstance(ex, str) and ex and re.search(ex, text, re.I) for ex in (cfg.get("exclude") or [])):
+            continue
         matched_kws: list[str] = []
         for kw in (cfg.get("keywords") or []):
             if isinstance(kw, str) and kw and re.search(kw, text, re.I):
@@ -57,6 +59,8 @@ def match_skills(prompt: str, *, skills_dir: Path = SKILLS_DIR, max_skills: int 
         sub_hits: list[dict] = []
         for sr in (cfg.get("subroutes") or []):
             if not isinstance(sr, dict):
+                continue
+            if sr.get("require_skill") and not matched_kws:
                 continue
             if any(isinstance(k, str) and k and re.search(k, text, re.I) for k in (sr.get("keywords") or [])):
                 sub_hits.append(sr)
@@ -217,6 +221,10 @@ def _build_hook_parts(
                 )
                 new_cache["upgrade_sig"] = upg_sig
 
+    turn_idx = int(prev_cache.get("turn_idx") or 0) + 1
+    new_cache["turn_idx"] = turn_idx
+    sr_last: dict[str, int] = dict(prev_cache.get("subroute_last_turn") or {}) if isinstance(prev_cache.get("subroute_last_turn"), dict) else {}
+
     prompt_norm = (prompt or "").strip()
     prompt_sig = hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:16] if prompt_norm else ""
     same_prompt = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
@@ -227,17 +235,29 @@ def _build_hook_parts(
         hdr = str(prof.get("skill_header") or "[Matched Skills]")
         lines = [hdr]
         for m in matches:
-            refs = [f"skills/{m['skill']}/{r}" for r in m["must_read"]]
+            active_srs: list[dict] = []
             for sr in m["subroutes"]:
+                sr_key = f"{m['skill']}:{sr.get('id') or sr.get('label') or ''}"
+                cd = int(sr.get("cooldown_turns") or 0)
+                last_t = sr_last.get(sr_key)
+                if session_id and cd > 0 and isinstance(last_t, int) and (turn_idx - last_t) < cd:
+                    continue
+                active_srs.append(sr)
+                if session_id and cd > 0:
+                    sr_last[sr_key] = turn_idx
+            refs = [f"skills/{m['skill']}/{r}" for r in m["must_read"]]
+            for sr in active_srs:
                 if sr.get("ref"):
                     refs.append(f"skills/{m['skill']}/{sr['ref']}")
             lines.append(f"- {m['skill']}: " + ", ".join(dict.fromkeys(refs)))
             if m.get("then"):
                 lines.append(f"  -> {m['then']}")
-            for sr in m["subroutes"]:
+            for sr in active_srs:
                 if sr.get("then"):
                     lines.append(f"  -> {sr['then']}")
         parts.append("\n".join(lines))
+    if sr_last:
+        new_cache["subroute_last_turn"] = sr_last
 
     align_block, align_updates = rds_frontier_align.hook_frontier_brain(
         prompt, cwd=cwd, profile=prof, session_cache=new_cache, same_prompt=same_prompt,

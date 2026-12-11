@@ -324,20 +324,76 @@ def extract_pitch_excerpt(text: str, *, max_chars: int = 9000) -> str:
     return cut[:max_chars].strip()
 
 
+_METHOD_ARCH_RE = re.compile(
+    r"\b(?:we\s+(?:propose|introduce|present|design|formulate)\s+(?:a|an|the|\w+[,:])|our\s+(?:method|architecture|operator|loss|reward|algorithm|block)|\\section\*?\{[^}]*(?:method|approach|architecture|formulation|algorithm))\b|本文提出|我们提出",
+    re.I,
+)
+_DISCOVERY_ARCH_RE = re.compile(
+    r"\b(?:we\s+(?:investigate|analyze|study|uncover|identify|characterize|find\s+that|show\s+that\s+[\w\s]{0,20}(?:mirage|artifact|emergent|phenomenon|illusion|fail))|empirical\s+(?:study|analysis|investigation)|scientific\s+finding)\b|本文探究|实证发现|现象机制",
+    re.I,
+)
+
+
+def infer_archetype(text: str) -> str:
+    """Deterministically infer paper archetype (`method`, `discovery`, or `hybrid`) from opening prose."""
+    head = (text or "")[:10000]
+    m_hits = len(_METHOD_ARCH_RE.findall(head))
+    d_hits = len(_DISCOVERY_ARCH_RE.findall(head))
+    if m_hits >= 2 and d_hits == 0:
+        return "method"
+    if d_hits >= 2 and m_hits == 0:
+        return "discovery"
+    if m_hits > d_hits:
+        return "method"
+    if d_hits > m_hits:
+        return "discovery"
+    return "hybrid"
+
+
+def _resolve_archetype(text: str, archetype: str = "auto") -> str:
+    norm = (archetype or "auto").strip().lower()
+    return norm if norm in ("method", "discovery", "hybrid") else infer_archetype(text)
+
+
+def _archetype_rubric_clause(arch: str, *, mode: str) -> str:
+    if arch == "method":
+        if mode == "pitch":
+            return (
+                "Archetype=method (Method-First Pitch): judge this as a Method paper. Put the method name cleanly in the title (`Name: Mechanism...`), "
+                "open with paradigm value -> concrete prior structural failure -> named method flip -> 1-to-1 coupled components. "
+                "NEVER penalize a Method paper for lacking a coined 'empirical law' or Discovery-style framing. "
+                "Flag wooden checklist central questions (>=3 negative/zero constraints stuffed into one question) and internal lab-slogan lecturing in `framing_risks`; keep `exhibit_gaps` minimal and constructive.\n"
+            )
+        return (
+            "Archetype=method (Method-First Review): evaluate this manuscript as a Method paper. "
+            "NEVER penalize it for lacking a coined 'empirical law' or 2-point metric counterexample; set `common_sense_counterexample` to `'none'` unless a claimed mathematical bound/invariance fails a concrete edge case. "
+            "Use `big_discovery_one_liner` for the 1-sentence core technical mechanism & structural root cause solved, and set `patchwork_bloat_flag: true` ONLY if components do not trace 1-to-1 to the diagnosed failure. "
+            "Check: (1) concrete prior structural failure (no strawman), (2) 1-to-1 narrative rope (`failure <-> component <-> ablation`), (3) matched-budget baselines & component ablations, (4) clinical scholarly tone (flag wooden checklist central questions and internal research slogan lecturing). "
+            "In `amplify_moves`, help tighten the method's rope and elevate buried empirical wins.\n"
+        )
+    if arch == "discovery":
+        return "Archetype=discovery: verify the empirical phenomenon, operational measurement, rival-explanation control, and boundary conditions.\n"
+    return "Archetype=hybrid: verify both the diagnosed failure mechanism/control AND the 1-to-1 link to the proposed fix.\n"
+
+
 def _taste_header() -> str:
     block = rds_taste.build_taste_block(compact=True, anchor_limit=2)
     return f"\n\nScientific Taste Constitution (apply rigorously):\n{block}\n" if block else ""
 
 
-def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated", focus: str = "", page_images: list[str] | None = None) -> str:
+def build_prompt(
+    text: str, *, venue: str = "ICML", persona: str = "calibrated", focus: str = "",
+    page_images: list[str] | None = None, archetype: str = "auto",
+) -> str:
+    arch = _resolve_archetype(text, archetype)
     vis_clause = (
         f"Rendered manuscript pages are present in the isolated directory ({', '.join(page_images[:12])}); inspect figures/tables visually before judging.\n"
         if page_images
         else "No compiled PDF page images were available in this bundle; state explicitly if figure clarity could not be verified.\n"
     )
     return (
-        f"You are an independent blind {venue} reviewer (persona={persona}). Evaluate ONLY the manuscript below.\n"
-        f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}"
+        f"You are an independent blind {venue} reviewer (persona={persona}, archetype={arch}). Evaluate ONLY the manuscript below.\n"
+        f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}{_archetype_rubric_clause(arch, mode='review')}"
         "Apply readable clinical precision: flag both hype/overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete 4/6->5-6/6 amplification moves grounded strictly in evidence.\n"
         "Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` (the exact main claim it invalidates) and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
         f"{_taste_header()}"
@@ -345,9 +401,9 @@ def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated",
         "Return STRICT JSON only:\n"
         '{"score_6": 1-6, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
         '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
-        '"big_discovery_one_liner": "1-sentence stripped-down discovery (what genuinely new law/capability is established; flag if fragmented into unrelated small patches)", '
+        '"big_discovery_one_liner": "1-sentence stripped-down core mechanism/discovery (flag patchwork_bloat_flag only if components are disconnected)", '
         '"patchwork_bloat_flag": false, '
-        '"common_sense_counterexample": "construct 1 minimal 2-point numerical or physical counterexample attempting to break the central claim or metric invariance; write \'none\' only if it genuinely survives", '
+        '"common_sense_counterexample": "minimal 2-point counterexample breaking a claimed law/bound/invariance; write \'none\' if none applies or it survives", '
         '"strengths": [...], "weaknesses": [...], '
         '"buried_assets": ["verified result/insight hidden in appendix or weak clause that deserves promotion"], '
         '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
@@ -358,11 +414,12 @@ def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated",
     )
 
 
-def build_pitch_prompt(excerpt: str, *, venue: str = "ICML", image_name: str = "") -> str:
+def build_pitch_prompt(excerpt: str, *, venue: str = "ICML", image_name: str = "", archetype: str = "auto") -> str:
+    arch = _resolve_archetype(excerpt, archetype)
     fig_line = f"Figure 1 image is present in the isolated directory as `{image_name}`; verify it matches the core finding.\n" if image_name else ""
     return (
-        f"Cold-read Gate 1 Pitch Check for {venue}. Read ONLY the Page-1 framing below and return STRICT JSON:\n"
-        f"{_REVIEWER_ENV_BOUNDARY}{fig_line}"
+        f"Cold-read Gate 1 Pitch Check for {venue} (archetype={arch}). Read ONLY the Page-1 framing below and return STRICT JSON:\n"
+        f"{_REVIEWER_ENV_BOUNDARY}{fig_line}{_archetype_rubric_clause(arch, mode='pitch')}"
         f"{_taste_header()}"
         '{"plain_essence": "1-sentence core claim in your own words", "memorable_hook": "1-sentence sharpest counter-intuitive takeaway an AC remembers 24h later", '
         '"strongest_angle": "highest-leverage tension to put on Page 1", "paper_shape": "...", "ready_to_draft": true|false, '
@@ -506,6 +563,7 @@ def run_pitch(
     timeout: int,
     image: Path | None = None,
     author_claim: str = "",
+    archetype: str = "auto",
     runner=None,
     dry_run: bool = False,
 ) -> dict:
@@ -519,10 +577,11 @@ def run_pitch(
             image_name = image.name
             shutil.copy2(image, iso_dir / image_name)
         excerpt = extract_pitch_excerpt(text)
-        prompt = build_pitch_prompt(excerpt, venue=venue, image_name=image_name)
+        eff_arch = _resolve_archetype(excerpt, archetype)
+        prompt = build_pitch_prompt(excerpt, venue=venue, image_name=image_name, archetype=eff_arch)
         if dry_run:
             res = {
-                "mode": "pitch", "dry_run": True, "manuscript_sha": sha, "rw_sha256": rw_sha,
+                "mode": "pitch", "dry_run": True, "archetype": eff_arch, "manuscript_sha": sha, "rw_sha256": rw_sha,
                 "isolated_cwd": True, "image": image_name or None, "author_claim": author_claim or None,
                 "sources": srcs, "prompt_chars": len(prompt),
             }
@@ -533,7 +592,7 @@ def run_pitch(
     pitch = parsed if isinstance(parsed, dict) else {"plain_essence": "", "ready_to_draft": False, "exhibit_gaps": [raw or "invalid JSON"]}
     overlap = _claim_overlap_ratio(author_claim, str(pitch.get("plain_essence") or ""))
     res = {
-        "mode": "pitch", "ok": bool(ok and parsed), "manuscript_sha": sha, "rw_sha256": rw_sha,
+        "mode": "pitch", "ok": bool(ok and parsed), "archetype": eff_arch, "manuscript_sha": sha, "rw_sha256": rw_sha,
         "isolated_cwd": True, "model": model, "image": image_name or None,
         "author_claim": author_claim or None, "claim_overlap": overlap,
         "claim_alignment_warning": (overlap is not None and overlap < 0.25),
@@ -753,7 +812,7 @@ def run_code_audit(
 def run_panel(
     target: Path, *, out_dir: Path, venue: str = "ICML", model: str = "", cross_family: bool = False,
     cross_model: str = "", freeze: bool = False, effort: str = "high", focus: str = "",
-    prior_summary: Path | None = None, timeout: int = 240, runner=None, dry_run: bool = False,
+    prior_summary: Path | None = None, archetype: str = "auto", timeout: int = 240, runner=None, dry_run: bool = False,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     primary = model or rds_profile.role_model("independent-reviewer", skill="paper-write")
@@ -772,9 +831,10 @@ def run_panel(
             text = text[:120_000] + "\n\n[TRUNCATED]"
         sha, rw_sha, fig_sha, srcs = str(manifest["manuscript_sha256"]), str(manifest["rw_sha256"]), str(manifest.get("figures_sha256") or ""), list(manifest["source_files"])
         page_imgs = list(manifest.get("page_images") or [])
+        eff_arch = _resolve_archetype(text, archetype)
         if dry_run:
             res = {
-                "mode": "review", "dry_run": True, "isolated_cwd": True, "manuscript_sha": sha, "rw_sha256": rw_sha,
+                "mode": "review", "dry_run": True, "archetype": eff_arch, "isolated_cwd": True, "manuscript_sha": sha, "rw_sha256": rw_sha,
                 "figures_sha256": fig_sha, "rendered_pages": len(page_imgs),
                 "bib_files": manifest["bib_files"], "sources": srcs, "personas": [p[0] for p in personas], "lineage": lineage_info,
             }
@@ -783,7 +843,7 @@ def run_panel(
 
         reviews = []
         for persona, mdl, slot in personas:
-            prompt = build_prompt(text, venue=venue, persona=persona, focus=focus, page_images=page_imgs)
+            prompt = build_prompt(text, venue=venue, persona=persona, focus=focus, page_images=page_imgs, archetype=eff_arch)
             ok, raw = _call_reviewer(prompt, cwd=iso_dir, model=mdl, effort=effort, out_file=out_dir / f"review_{persona}.json", timeout=timeout, runner=runner)
             parsed = extract_json_payload(raw) if ok else None
             norm = _normalize_review(parsed, persona) if parsed else None
@@ -797,6 +857,7 @@ def run_panel(
     triage = build_triage(reviews, prev_summary=prev_obj)
     res = {
         "mode": "freeze" if freeze else "review",
+        "archetype": eff_arch,
         "ok": bool(ok_scores),
         "isolated_cwd": True,
         "manuscript_sha": sha,
@@ -828,6 +889,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-adaptive", action="store_true", help="Disable automatic 3->5 escalation on inconclusive compare")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--effort", default="high")
+    ap.add_argument("--archetype", choices=("auto", "method", "discovery", "hybrid"), default="auto")
     ap.add_argument("--focus", default="")
     ap.add_argument("--timeout", type=int, default=240)
     ap.add_argument("--blank-bundle", action="store_true")
@@ -889,14 +951,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "pitch":
         res = run_pitch(
             args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort,
-            timeout=args.timeout, image=args.image, author_claim=args.author_claim, dry_run=args.dry_run,
+            timeout=args.timeout, image=args.image, author_claim=args.author_claim,
+            archetype=args.archetype, dry_run=args.dry_run,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if (args.dry_run or res.get("ok")) else 1
     res = run_panel(
         args.target, out_dir=out_dir, venue=args.venue, model=model, cross_family=args.cross_family,
         cross_model=args.cross_model, freeze=(args.mode == "freeze"), effort=args.effort,
-        focus=args.focus, prior_summary=args.prior_summary, timeout=args.timeout, dry_run=args.dry_run,
+        focus=args.focus, prior_summary=args.prior_summary, archetype=args.archetype,
+        timeout=args.timeout, dry_run=args.dry_run,
     )
     if args.skip_pitch:
         res["pitch_bypassed"] = True
