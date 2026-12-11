@@ -19,7 +19,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
-import rds_frontier_align  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
@@ -50,6 +49,33 @@ def _detect_project_root(cwd: Path) -> Path:
         if any((cand / m).exists() for m in ("GOAL.md", "BELIEFS.md", "NOTEBOOK.md", "program.json", ".agents", ".rds")):
             return cand
     return cur
+
+
+def _extract_optin_brief_status(root: Path) -> str:
+    """Honor an explicit `.agents/brief.json` `status` block only when opted in."""
+    bp = root / ".agents" / "brief.json"
+    if not bp.is_file():
+        return ""
+    try:
+        cfg = json.loads(bp.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ""
+    st = cfg.get("status") if isinstance(cfg, dict) else None
+    if not isinstance(st, dict) or not st.get("file"):
+        return ""
+    raw = _read_text(root / str(st["file"]))
+    if not raw:
+        return ""
+    start_m = str(st.get("start") or "")
+    end_m = str(st.get("end") or "")
+    if start_m and start_m in raw:
+        raw = raw.split(start_m, 1)[1]
+        if "\n" in raw:
+            raw = raw.split("\n", 1)[1]
+    if end_m and end_m in raw:
+        raw = raw.split(end_m, 1)[0]
+    lines = [l.rstrip() for l in raw.splitlines() if l.strip()][:6]
+    return "\n".join(lines)[:320]
 
 
 def _extract_focus(root: Path) -> str:
@@ -84,8 +110,9 @@ def build_brief(
 
     sections: list[str] = []
     focus = _extract_focus(root)
-    if focus:
-        sections.append(f"当前焦点：{focus}")
+    optin_status = _extract_optin_brief_status(root)
+    if optin_status:
+        sections.append(optin_status)
 
     fresh = rds_freshness.scan_freshness(root, profile=prof, max_newer=4)
     if fresh.get("stale"):
@@ -110,18 +137,8 @@ def build_brief(
                 dig_line = f"- [异步摘要 · {dig_obj.get('generated_at', '')}] {hl[:140]}"
         except (OSError, ValueError):
             pass
-    align_line = ""
-    if rds_frontier_align.alignment_config(prof).get("enabled"):
-        al_obj = rds_frontier_align._read_json(rds_frontier_align._align_latest_path(root))
-        al_age = rds_frontier_align._age_seconds(str(al_obj.get("generated_at") or ""))
-        al_body = al_obj.get("alignment") or {}
-        lead_txt = str(al_body.get("open_gap_to_win") or al_body.get("sota_horizon") or "").strip()
-        if lead_txt and al_age is not None and al_age <= 24 * 3600:
-            rel = str(al_body.get("field_relation") or "extendable").lower()
-            lbl = rds_frontier_align._REL_LABEL.get(rel, "可叠加延伸")
-            align_line = f"- [前沿借力 · {lbl}] {lead_txt[:130]}"
-    if tl_events or fr_meta.get("stale") or dig_line or align_line:
-        tl_lines = ([align_line] if align_line else []) + ([dig_line] if dig_line else []) + [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
+    if tl_events or fr_meta.get("stale") or dig_line:
+        tl_lines = ([dig_line] if dig_line else []) + [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
         if fr_meta.get("stale"):
             tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan --days 90`")
         sections.append("前沿时间线\n" + "\n".join(tl_lines))

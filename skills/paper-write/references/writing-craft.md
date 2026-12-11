@@ -4,30 +4,27 @@ Craft guide for ICML/NeurIPS/ICLR papers in standalone English and Chinese.
 
 ## 1. Paper Shapes, Openings & Pre-Writing Pitch
 
-Match framing to evidence — never force a `"We propose Method-X"` wrapper onto an empirical finding or invent a strawman opponent (when nobody stated a widespread belief, cite a verifiable count of current practice):
+Match framing to evidence — **reader need beats template, and Discovery rules never penalize Method papers**. Never wrap an empirical finding in a fake `"We propose Method-X"` shell, and never force a Discovery "empirical law" or wooden checklist question onto a Method paper (for method-first papers, also read [method-story-guide.md](method-story-guide.md)):
 
-| Paper Shape | Real Opening (no strawman) | 3-Step Causal Chain | What Counts as Separated |
+| Paper Shape | Real Opening (no strawman) | Core Causal Rope | What Counts as Separated |
 | --- | --- | --- | --- |
-| Discovery | Quoted belief, anomaly, or tension | Phenomenon -> causal control -> boundary | Exceeds 95% CI & beats rival control |
-| Discovery + Fix | Broken setup / anomaly | Phenomenon -> mechanism -> fix testing cause | Fix removes effect on same models |
-| Method | Tension or shared prior root cause | Failure case -> key idea -> matched-budget win | Beats tuned baseline + component ablation |
-| Benchmark / Dataset | What current metrics miss | Measurement gap -> validated metric -> new ranking | Construct validity & model spread |
-| Theory | Open question or tension | Precise question -> bound & tightness -> consequence | Tight example + checked assumptions |
-| Negative Result | Who expects the effect | Reasonable prior -> powered estimate -> ruled-out region | Equivalence bound / tight null |
-| Systems | Bottleneck on realistic workload | Measured bottleneck -> design -> end-to-end gain | Speed/cost gain + component attribution |
+| Method (`W/T/L/R`) | Paradigm value + concrete prior failure | Root cause -> named method flip -> 1-to-1 ablations | Beats tuned baseline at matched budget + component ablation |
+| Discovery / +Fix | Quoted belief, anomaly, or tension | Phenomenon -> rival control / fix -> boundary | Exceeds 95% CI & rules out rival explanation |
+| Benchmark / Theory | Measurement gap or open question | Gap / question -> validated metric or bound -> payoff | Construct validity / tight example + checked assumptions |
+| Negative / Systems | Reasonable prior or measured bottleneck | Prior / bottleneck -> powered test or design -> gain | Tight null / end-to-end gain + component attribution |
 
-- **One question, accurate pitch (`Claim == Evidence`)**: State stakes before math; neither inflate (`Claim > Evidence`) nor undersell 3-seed wins (`Claim < Evidence`). State cross-zero 95% CIs plainly as null.
-- **Gate 1 (Pitch)**: Run `rds pitch [--author-claim "..."] [--image fig1.png]` inside an isolated temp dir before drafting the body; if `claim_alignment_warning` fires or `exhibit_gaps` remain, fix experiments/spine first.
+- **Accurate pitch (`Claim == Evidence`)**: State stakes before math; neither inflate (`Claim > Evidence`) nor undersell verified wins (`Claim < Evidence`). State cross-zero 95% CIs plainly as null.
+- **Gate 1 (Pitch)**: Run `rds pitch --archetype auto [--author-claim "..."] [--image fig1.png]` in an isolated temp dir before drafting the body; close `exhibit_gaps` first.
 
 ## 2. Section-by-Section Craft
 
 Order: `Abstract -> §1 Introduction -> §2 Setup -> §3 Method -> [§4 Theory] -> Experiments -> Related Work -> Discussion & Limitations -> Conclusion -> Appendix`.
 
-- **Abstract (~150–200w)**: (1) problem & bottleneck, (2) plain-language mechanism/discovery, (3) 2–3 round headline anchors (`>90%`, `62%`, `4x`). Zero 4-decimal walls, nested brackets, or workflow labels (`Card N`, `locally archived`). Close on your contribution.
-- **Title (Clinical Guardrail)**: Use plain, clinical nouns naming the load-bearing objects and domain anchor (e.g., *Shared Drift and One-Step Forward Calibration in Counterfactual World Models*); avoid promotional or overbroad framing (`Beyond`, `Towards`, `Rethinking`, `Suffices`) that creates a promise-vs-evidence gap.
-- **Introduction**: Real opening -> structural cause -> mechanism before math -> **3 falsifiable contributions chained as a 3-step causal answer to one question** (`<= 2` sentences each, round anchors only): open each bullet with the concrete decision/domain consequence (*"So what?" before algebra*, never a bare math operation name), never list 3 disconnected drawers, and keep 4-decimal tables and 95% CIs in Experiments.
-- **Setup, Method & Optional Theory**: One symbol per meaning; prose before equations; keep **1–2 numbered equations** without coined parenthetical titles. Theory: 1–2 sentences of intuition, `<= 5` active symbols, `<= 5`-step sketch (omit for purely empirical papers).
-- **Experiments & Limitations**: Matched **3-seed IEEE FP32** in Main Text; mark `↑`/`↓`, denominators, paired 95% CIs, and honest baseline wins. State protocol specs **once** in Setup and scope limits **once** in §7 Limitations — never scatter caveats into Abstract, Conclusion, or captions.
+- **Abstract (~150–200w)**: (1) problem & bottleneck, (2) plain-language mechanism/discovery, (3) 2–4 crisp headline anchors (`98%`, `+4.2%`, `1.7x lower`). Zero 4-decimal walls, raw CIs, or workflow labels (`Card N`). Never blur distinct baseline deltas into one rounded guess (`+4.2%` and `+3.7%` -> state both, not `"about 4% over both"`), and never write ambiguous `"1.7 times less"` (write `"1.7x lower"` or `"41% less"`).
+- **Title (Clinical Guardrail)**: **Method** papers put the method name upfront with plain mechanism nouns (`FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness`, `Mamba: Linear-Time Sequence Modeling with Selective State Spaces`). **Discovery** papers state the finding/tension directly (`Vision Transformers Need Registers`). Ban hype (`Beyond`, `Towards`, `Rethinking`, `Suffices`) in both.
+- **Introduction**: **Method** papers run one tight rope (paradigm value -> concrete prior structural failure -> `We introduce <Name>` as the literal flip -> 1-to-1 coupled components -> matched-budget wins; contribution bullets are optional and must use claim/mechanism headers, never `\textbf{Method.}` / `\textbf{Experiments.}`). **Discovery** papers run belief/anomaly -> operational measure -> causal control -> boundary. **Hard bans**: never stuff `>= 3` negative/zero constraints into a wooden checklist central question (*"Without A, B, and C, can X do Y?"*), and never leak internal lab slogans (*"no longer four patches, a mirroring axiom"*) into prose. Keep 4-decimal tables and 95% CIs in Experiments.
+- **Setup, Method & Optional Theory**: One symbol per meaning; diagnose why prior designs fail before Eq. 1; keep **1–2 numbered equations** without coined parenthetical titles. Theory: 1–2 sentences of intuition, `<= 5` active symbols, `<= 5`-step sketch.
+- **Experiments & Limitations**: Matched **3-seed IEEE FP32** in Main Text; mark `↑`/`↓`, denominators, paired 95% CIs, and honest baseline wins. State protocol **once** in Setup and scope limits **once** in Limitations — never scatter caveats into Abstract, Conclusion, or captions.
 
 ## 3. Direct Sentences & Independent Chinese Prose
 
@@ -42,25 +39,24 @@ One idea per sentence (12–22 EN words / 15–28 Han chars), subject & verb upf
 
 ## 4. Before / After Examples
 
-**A. Abstract De-Stuffing (4-decimal wall -> stakes + magnitude anchors)**
-- *Before*: `We propose DGAN combining RMS-Mod, OrthoProj, and ZeroCancel. In pure FP32 across 3 seeds, DGAN reaches NSE 0.8142 (95% CI [0.8091, 0.8193]) vs ConvLSTM 0.7418 at T=128 (trailing Solver-X by 0.0112, locally archived).`
-- *After*: `Learned flood forecasters drift over multi-week rollouts as per-step errors compound. We trace this drift to nonzero equilibrium updates and introduce a shared cell whose updates vanish at zero residual. Across three basins, this cuts 128-day error by 44% over ConvLSTM and matches physics solvers at 10x lower runtime.`
+**A. Abstract De-Stuffing**:
+- *Before*: `We propose DGAN with RMS-Mod and ZeroCancel. In pure FP32 (3 seeds), DGAN hits NSE 0.8142 (95% CI [0.8091, 0.8193]) vs ConvLSTM 0.7418 at T=128 (locally archived).`
+- *After*: `Learned flood forecasters drift over multi-week rollouts. We trace this drift to nonzero equilibrium updates and introduce a shared cell whose updates vanish at zero residual, cutting 128-day error by 44% over ConvLSTM at 10x lower runtime than physics solvers.`
 
-**B. Finding vs. Forced Wrapper & Intuition Before Math**
-- *Before*: `We propose CleanMLP. Contributions: (1) split, (2) CleanMLP, (3) failures. We define Eq. 1 (Equilibrium Update): $h_{k+1} = h_k + \gamma (g(h_k, r_k) - g(h_k, 0))$.`
-- *After*: `Standard splits leak future covariates, inflating graph models; once cleaned, a two-layer MLP captures >90% of achievable accuracy at 4x lower cost. Subtracting the zero-residual offset fixes every converged state: $h_{k+1} = h_k + \gamma\,[g(h_k, r_k) - g(h_k, 0)]$.`
+**B. Finding vs. Forced Wrapper & Intuition Before Math**:
+- *Before*: `We propose CleanMLP. Contributions: (1) split, (2) CleanMLP. Eq. 1 (Equilibrium Update): $h_{k+1} = h_k + \gamma(g(h_k,r_k)-g(h_k,0))$.`
+- *After*: `Standard splits leak future covariates; once cleaned, a two-layer MLP recovers >90% of accuracy at 4x lower cost. Subtracting the zero-residual offset fixes every converged state: $h_{k+1} = h_k + \gamma[g(h_k,r_k)-g(h_k,0)]$.`
 
-**C. Neutral Trade-Off vs. Apologetic Hedging**
-- *Before*: `Although our exploratory prototype trails Baseline-B by 0.074 dB on single-frame denoising (requiring full frames, see §7), it stays competitive.`
-- *After*: `Across three seeds, the model uses 49% fewer MACs at 256x256 while remaining about 0.07 dB below Baseline-B (Table 2; input limits in §7).`
+**C. Neutral Trade-Off & Amplify-First (vs. Defensive Dilution)**:
+- *Before*: `Restricted to synthetic chains (see §7), our exploratory tweak trails Baseline-B by 0.074 dB while beating baselines (Appendix Table 4).`
+- *After*: `Residual loops freeze beyond depth 4; removing input-echo lifts unseen 10-hop accuracy from 9.4% to 100% across 3 seeds while cutting MACs by 49% (Table 1; ~0.07 dB below Baseline-B; limits in §7).`
 
-**D. Amplify-First vs. Defensive Dilution**
-- *Before*: `We present a lightweight recurrent tweak. Restricted to synthetic chains (see §7), preliminary 3-seed checks beat baselines (Appendix Table 4).`
-- *After*: `Residual loops freeze beyond depth 4; removing input-echo lifts unseen 10-hop accuracy from 9.4% to 100% across 3 seeds (Fig. 1, Table 1; limits in §7).`
+**D. Method Opening: Checklist Question + Internal Slogan -> Landmark One-Rope Flow**:
+- *Before*: `This paper asks one central question: without step clocks, routers, or CoT labels, while keeping O(L) cache, can a recurrent LM reason? Rather than four patches, our framework is a mirroring axiom.`
+- *After*: `Recurrent LMs can scale test-time compute at fixed parameters, yet step-dependent clocks collapse them into fixed-depth circuits that fail past training depth. We introduce <Name>, a time-homogeneous recurrent block whose fixed evidence cache separates lookup from iterative state transition, raising unseen 10-hop accuracy from 9% to 98% at matched parameters.`
 
 ## Calm Revision Discipline
 
-- **Amplify-First (`拉长板先于消短板`)**: Before patching minor defects, (1) promote `buried_assets` (Appendix -> Fig. 1/Table 1), (2) sharpen causal contrast against prior failures, and (3) block defensive dilution (quarantine limits in §7; Gate 3 `revert_contribution_dilution` rejects watered-down drafts).
-- **Three Human Gates (max 2 rounds)**: (1) **Pitch**: `rds pitch --author-claim "..."` (`memorable_hook`/`strongest_angle`); (2) **Review & Code Audit**: `rds review --mode code-audit --code <dir> --with-paper` before freezing `RESULTS.json`, then `rds review` (`rw_sha256`), triaging `amplify_moves` + `[EVIDENCE]` vs. `[STORY/PROSE]` (`--stage science` blocks unbacked caveats); (3) **Stage Lock & 3->5 Ratchet**: `rds verify --stage language` + `rds review --compare [old]` (`wins - losses >= 2`, blocks soundness/dilution regressions, salience/simplicity tie-break at 5; human decides).
-- **Statistical selection hygiene**: Delete knobs/ablations only by paired-difference 95% CIs (same items & seeds), and confirm any swept headline once on held-out data or fresh seeds before freezing tables.
-- **Delete audit scars & keep load-bearing anchors**: Cut `locally archived` / `Card N`; verify rounded prose vs. tables (`0.074` -> `about 0.07 below`, never `within 0.07`); sync EN + ZH, then run a **30-second Page 1–2 cold-read** (central question, 3-step chain, `Claim == Evidence`, zero workflow leaks).
+- **Amplify-First (`拉长板先于消短板`)**: Promote `buried_assets` (Appendix -> Fig. 1/Table 1), sharpen causal contrast, and block defensive dilution (quarantine limits in §7; Gate 3 rejects watered-down drafts).
+- **Three Human Gates (max 2 rounds)**: Pitch (`rds pitch --archetype auto`) -> Code audit + isolated review (`rds review --archetype auto`, triaging `amplify_moves` before blockers) -> Stage lock + 3->5 pairwise compare (`rds review --compare [old]`; human decides).
+- **Selection & anchor hygiene**: Prune ablations only by paired 95% CIs; confirm swept headlines once on held-out seeds; delete audit scars (`Card N`); check rounded prose (`0.074` -> `about 0.07 below`, never `within 0.07`); sync EN + ZH and run a 30s Page 1–2 cold-read.

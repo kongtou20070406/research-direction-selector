@@ -28,6 +28,17 @@
   "then": "先静默跑 `rds status --ai` 看门禁清单（勿让研究者手动敲命令），再读 references/writing-craft.md：缺 Gate 1 先跑 `rds pitch` 并用 5 句大白话与审稿人 plain_essence 对拍；完稿跑 `rds gate --milestone --fix`（封板 `--no-sorry` 会严卡摘要数字墙/套娃括号/超长贡献/中文直译）；盲审跑 `rds review` 硬分流；纯润色前后自动跑 `rds polish-start` 与 `rds polish-check --compare`。",
   "subroutes": [
     {
+      "id": "method-story",
+      "label": "method-first story & rope",
+      "keywords": [
+        "先有方法", "方法论文", "怎么写故事", "搭故事线", "故事线怎么", "引言怎么写", "怎么起标题", "起个标题",
+        "method\\s+paper", "method[- ]first", "story\\s+blueprint", "narrative\\s+rope"
+      ],
+      "ref": "references/method-story-guide.md#method-first-story-and-rope",
+      "then": "Build the 3-step STORY table from verified results, put the method name in a clinical title (`Name: Mechanism...`), open with paradigm value + concrete structural failure + coupled 1-to-1 rope, and ban checklist central questions and internal-slogan lecturing.",
+      "cooldown_turns": 3
+    },
+    {
       "id": "objection",
       "label": "objection",
       "keywords": [
