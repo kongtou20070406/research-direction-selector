@@ -387,6 +387,7 @@ def write_local_profile(
     worker_model: str = "",
     provider_backend: str = "",
     dashboard_format: str = "html",
+    enable_frontier_brain: bool = False,
     force: bool = False,
 ) -> tuple[str, Path]:
     """Create ~/.config/rds/profile.json and pointer file without clobbering an existing profile unless forced."""
@@ -430,8 +431,19 @@ def write_local_profile(
     fw_m, res_pool = _auto_detect_frontier_worker(payload)
     if fw_m:
         payload.setdefault("models", {})["frontier-worker"] = fw_m
+        payload.setdefault("models", {}).setdefault("research-worker", fw_m)
     if res_pool:
         payload.setdefault("quota_pools", {})["research"] = res_pool
+    if enable_frontier_brain:
+        payload["frontier_alignment"] = {
+            "enabled": True,
+            "auto_spawn": True,
+            "days": 365,
+            "max_papers": 10,
+            "cooldown_sec": 300,
+            "ttl_hours": 12,
+            "auto_save_papers": True,
+        }
     profile_path.parent.mkdir(parents=True, exist_ok=True)
     profile_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     pointer_path.parent.mkdir(parents=True, exist_ok=True)
@@ -559,6 +571,7 @@ def run_setup(
     cpu_torch: bool = False,
     profile_out: Path | None = None,
     pointer_path: Path | None = None,
+    enable_frontier_brain: bool = False,
     force_profile: bool = False,
     upgrade: bool = False,
     non_interactive: bool = False,
@@ -627,7 +640,7 @@ def run_setup(
             profile_state, profile_file = write_local_profile(
                 target_profile, pointer_path=ptr, vault=chosen_vault,
                 lead_model=chosen_lead, worker_model=chosen_worker,
-                provider_backend=provider_backend, force=force_profile,
+                provider_backend=provider_backend, enable_frontier_brain=enable_frontier_brain, force=force_profile,
             )
             print(f"profile: {profile_state} ({profile_file})")
 
@@ -789,6 +802,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lead-model", default="", help="optional lead model alias for local profile")
     ap.add_argument("--worker-model", default="", help="optional engineering-worker model name for local profile")
     ap.add_argument("--profile-out", type=Path, default=None, help="custom destination path for local profile.json")
+    ap.add_argument("--enable-frontier-brain", action="store_true", help="opt in to automated External Frontier Brain PreInvocation alignment (default: off)")
     ap.add_argument("--force-profile", action="store_true", help="overwrite existing local profile pointer during setup")
     ap.add_argument("--upgrade", action="store_true", help="non-destructively backfill new guardrails and bump rds_version on existing profile")
     ap.add_argument("--apply", action="store_true")
@@ -811,7 +825,8 @@ def main(argv: list[str] | None = None) -> int:
             preset=args.preset, vault=args.vault, lead_model=args.lead_model,
             worker_model=args.worker_model, provider_backend=args.provider,
             extras=args.extras, companions=args.install_companions, cpu_torch=args.cpu_torch,
-            profile_out=args.profile_out, force_profile=args.force_profile, upgrade=args.upgrade, non_interactive=args.yes,
+            profile_out=args.profile_out, enable_frontier_brain=args.enable_frontier_brain,
+            force_profile=args.force_profile, upgrade=args.upgrade, non_interactive=args.yes,
         )
         rc = subprocess.run([sys.executable, "-B", str(REPO / "scripts/check_routes.py"), "--repo-only"], check=False).returncode
         return 0 if (res["ok"] and rc == 0) else 1

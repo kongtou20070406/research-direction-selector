@@ -156,23 +156,24 @@ def _call_llm_text(
     *,
     cwd: Path,
     timeout: int = 90,
+    max_tokens: int | None = None,
 ) -> tuple[str, str]:
     """Execute one read-only synthesis prompt via resolved transport. Returns `(text, error)`."""
     transport = target.get("transport", "deterministic")
     model = target.get("model", "")
     if transport == "openai_http":
         url = target["base_url"].rstrip("/") + "/chat/completions"
-        payload = json.dumps(
-            {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": "You are a concise, strict scientific literature & research timeline analyst. Output ONLY valid JSON matching the requested schema."},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.1,
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+        req_obj: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "You are a concise, strict scientific literature & research timeline analyst. Keep reasoning brief and output ONLY valid JSON matching the requested schema."},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.1,
+        }
+        if max_tokens is not None and int(max_tokens) > 0:
+            req_obj["max_tokens"] = int(max_tokens)
+        payload = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if target.get("api_key"):
             headers["Authorization"] = f"Bearer {target['api_key']}"
@@ -196,8 +197,10 @@ def _call_llm_text(
         out_p = cwd / ".rds" / "_worker_tmp.txt"
         out_p.parent.mkdir(parents=True, exist_ok=True)
         try:
+            cmd = rds_profile.build_codex_exec_cmd(cwd=cwd, model=model, sandbox="read-only", out_file=out_p, ephemeral=True)
             proc = rds_profile.run_agent_exec(
-                prompt,
+                cmd,
+                prompt=prompt,
                 cwd=cwd,
                 model=model,
                 sandbox="read-only",

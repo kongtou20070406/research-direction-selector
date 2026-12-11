@@ -21,10 +21,29 @@ for _p in (str(SCRIPTS_DIR), str(RG_SCRIPTS)):
         sys.path.insert(0, _p)
 
 import accept_worker_deliverable as awd  # noqa: E402
+import rds_frontier_align  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
 _REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _resolve_default_worker_model(sandbox: str) -> str:
+    """Route read-only deep analysis to research/frontier/reviewer workers; keep write jobs on engineering-worker."""
+    if sandbox != "read-only":
+        return rds_profile.role_model("engineering-worker")
+    prof = rds_profile.load_profile()
+    if prof.get("quota_routing") is True and isinstance(prof.get("quota_pools"), dict) and prof["quota_pools"]:
+        chosen = rds_profile.role_model("research-worker")
+        if chosen and not rds_profile.is_unmapped_role(chosen):
+            return chosen
+    models_map = prof.get("models") if isinstance(prof.get("models"), dict) else {}
+    for role in ("research-worker", "frontier-worker", "independent-reviewer", "engineering-worker"):
+        if models_map.get(role):
+            chosen = rds_profile.role_model(role)
+            if chosen and not rds_profile.is_unmapped_role(chosen):
+                return chosen
+    return rds_profile.role_model("engineering-worker")
 
 
 def _append_ledger(ledger: Path | None, record: dict) -> None:
@@ -54,7 +73,7 @@ def dispatch_worker(
     runner=None,
 ) -> dict:
     repo = repo.resolve()
-    eff_model = model or rds_profile.role_model("engineering-worker")
+    eff_model = model or _resolve_default_worker_model(sandbox)
     preexisting_dirty = awd.git_changed_files(repo)
 
     # Read-only workers tolerate parallel-session dirty trees; write workers fail fast unless explicitly allowed.
@@ -150,6 +169,12 @@ def dispatch_worker(
         "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
     }
     _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
+    rds_frontier_align.record_offload_event(
+        "dispatch_read_only" if sandbox == "read-only" else "dispatch_write",
+        eff_model,
+        transport=backend,
+        meta={"ok": ok},
+    )
     return result
 
 

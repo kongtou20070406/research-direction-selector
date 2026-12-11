@@ -682,6 +682,19 @@ def main_frontier(argv: list[str] | None = None) -> int:
     p_pulse.add_argument("--dry-run", action="store_true")
     p_pulse.add_argument("--json", action="store_true")
 
+    p_align = sub.add_parser("align", help="External Frontier Brain: cross-subfield query expansion + live scan + anti-silo academic alignment.")
+    p_align.add_argument("query", nargs="?", default="", help="Research proposal, bottleneck, or originality claim to align against SOTA")
+    p_align.add_argument("--days", type=int, default=365)
+    p_align.add_argument("--max-papers", type=int, default=10)
+    p_align.add_argument("--model", default="")
+    p_align.add_argument("--async", dest="run_async", action="store_true", help="Launch detached background alignment")
+    p_align.add_argument("--latest", action="store_true", help="Print the latest saved alignment brief for this project")
+    p_align.add_argument("--status", action="store_true", help="Check background alignment worker status")
+    p_align.add_argument("--no-save", action="store_true", help="Do not auto-save newly discovered verified papers into frontier.jsonl")
+    p_align.add_argument("--dry-run", action="store_true")
+    p_align.add_argument("--root", type=Path, default=None)
+    p_align.add_argument("--json", action="store_true")
+
     args = ap.parse_args(argv)
     if args.cmd == "list":
         rows = load_frontier(args.root, track=args.track)[: args.limit]
@@ -758,6 +771,35 @@ def main_frontier(argv: list[str] | None = None) -> int:
         print(f"FRONTIER PULSE [{res['worker_model']}] topics={res['topics_run']} saved={res['papers_saved']} hub={'ok' if res['hub_html'] else 'skip'}")
         if res["timeline_headline"]:
             print(f"  HEADLINE: {res['timeline_headline']}")
+        return 0
+    if args.cmd == "align":
+        import rds_frontier_align as fa
+        root = (args.root or Path.cwd()).resolve()
+        if args.status:
+            st = fa._read_json(fa._align_status_path(root)) or {"status": "idle"}
+            print(json.dumps(st, ensure_ascii=False, indent=2) if args.json else f"FRONTIER ALIGN status={st.get('status','idle')} model={st.get('model','?')} pid={st.get('pid','-')}")
+            return 0
+        if args.latest:
+            rec = fa._read_json(fa._align_latest_path(root))
+            if not rec:
+                print("FRONTIER ALIGN: no saved alignment yet for this project.")
+                return 0
+            print(json.dumps(rec, ensure_ascii=False, indent=2) if args.json else fa.format_compact_brief(rec, max_chars=2400))
+            return 0
+        if not (args.query or "").strip():
+            print("rds frontier align: provide a query or pass --latest / --status", file=sys.stderr)
+            return 2
+        if args.run_async:
+            info = fa.spawn_async_align(args.query, project_root=root, days=args.days, max_papers=args.max_papers, model=args.model, auto_save=not args.no_save)
+            print(json.dumps(info, ensure_ascii=False, indent=2) if args.json else f"FRONTIER ALIGN LAUNCHED (pid={info['pid']}, log={info['log_path']})")
+            return 0
+        rec = fa.align_frontier(args.query, project_root=root, days=args.days, max_papers=args.max_papers, model=args.model, auto_save=not args.no_save, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(rec, ensure_ascii=False, indent=2))
+            return 0
+        print(fa.format_compact_brief(rec, max_chars=2400))
+        if rec.get("saved_ids"):
+            print(f"  AUTO-SAVED -> frontier.jsonl: {', '.join(rec['saved_ids'])}")
         return 0
     res = check_anti_reinvention(args.query, project_root=args.root)
     if args.json:

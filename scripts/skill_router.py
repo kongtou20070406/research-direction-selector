@@ -20,6 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import experience_brief  # noqa: E402
+import rds_frontier_align  # noqa: E402
 import rds_profile  # noqa: E402
 
 
@@ -236,6 +237,14 @@ def _build_hook_parts(
                 if sr.get("then"):
                     lines.append(f"  -> {sr['then']}")
         parts.append("\n".join(lines))
+
+    align_block, align_updates = rds_frontier_align.hook_frontier_brain(
+        prompt, cwd=cwd, profile=prof, session_cache=new_cache, same_prompt=same_prompt,
+    )
+    if align_block:
+        parts.append(align_block)
+    if align_updates:
+        new_cache.update(align_updates)
 
     if cfile is not None and new_cache != prev_cache:
         _save_router_cache(cfile, new_cache)

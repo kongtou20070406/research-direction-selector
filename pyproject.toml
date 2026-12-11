@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "research-direction-selector"
-version = "8.18.1"
+version = "8.19.0"
 description = "Lightweight research operating system and deterministic verification gates for AI-assisted scientific inquiry."
 readme = "README.md"
 license = { file = "LICENSE" }

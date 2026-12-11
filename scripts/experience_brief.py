@@ -19,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
+import rds_frontier_align  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
@@ -109,8 +110,16 @@ def build_brief(
                 dig_line = f"- [异步摘要 · {dig_obj.get('generated_at', '')}] {hl[:140]}"
         except (OSError, ValueError):
             pass
-    if tl_events or fr_meta.get("stale") or dig_line:
-        tl_lines = ([dig_line] if dig_line else []) + [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
+    align_line = ""
+    if rds_frontier_align.alignment_config(prof).get("enabled"):
+        al_obj = rds_frontier_align._read_json(rds_frontier_align._align_latest_path(root))
+        al_age = rds_frontier_align._age_seconds(str(al_obj.get("generated_at") or ""))
+        sota = str(((al_obj.get("alignment") or {}).get("sota_horizon") or "")).strip()
+        if sota and al_age is not None and al_age <= 24 * 3600:
+            risk = str((al_obj.get("alignment") or {}).get("collision_risk") or "medium").upper()
+            align_line = f"- [前沿对齐 · 撞车={risk}] {sota[:130]}"
+    if tl_events or fr_meta.get("stale") or dig_line or align_line:
+        tl_lines = ([align_line] if align_line else []) + ([dig_line] if dig_line else []) + [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
         if fr_meta.get("stale"):
             tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan --days 90`")
         sections.append("前沿时间线\n" + "\n".join(tl_lines))
