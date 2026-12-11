@@ -487,6 +487,37 @@ def align_program(
             })
 
     by_id = {str(p.get("id") or ""): p for p in (prog.get("propositions") or [])}
+
+    # 3. Anti-patchwork fragmentation detector (>=3 disconnected confirmed propositions lacking a unifying parent/mechanism)
+    confirmed_props = [p for p in (prog.get("propositions") or []) if normalize_status(p.get("status")) == "confirmed"]
+    depended_by_confirmed: set[str] = set()
+    for p in confirmed_props:
+        for d in (p.get("depends_on") or []):
+            depended_by_confirmed.add(str(d))
+    independent_confirmed = [
+        str(p.get("id") or "")
+        for p in confirmed_props
+        if not str(p.get("parent") or "").strip() and str(p.get("id") or "") not in depended_by_confirmed
+    ]
+    fragmentation_alert = {
+        "flagged": len(independent_confirmed) >= 3,
+        "independent_confirmed_ids": independent_confirmed,
+        "recommendation": (
+            "pause_incremental_patches_and_synthesize_unifying_discovery"
+            if len(independent_confirmed) >= 3
+            else ""
+        ),
+    }
+
+    # 4. Unexplained failure-boundary detector (out_of_domain/falsified without structural root cause or alternative-regime method)
+    _MECH_KEYS = ("mechanism_reason", "root_cause", "alternative_regime", "failure_mechanism", "boundary_note")
+    unexplained_boundaries: list[str] = []
+    for p in (prog.get("propositions") or []):
+        st = normalize_status(p.get("status"))
+        if st in ("out_of_domain", "falsified"):
+            if not any(str(p.get(k) or "").strip() for k in _MECH_KEYS):
+                unexplained_boundaries.append(str(p.get("id") or ""))
+
     next_lifts = [
         {"id": lid, "statement": str((by_id.get(lid) or {}).get("statement") or (by_id.get(lid) or {}).get("title") or "")[:160]}
         for lid in (roll.get("ready_leaves") or [])[:3]
@@ -500,12 +531,22 @@ def align_program(
         advisories.append(
             f"REVISE_GOAL_PROPOSAL: {len(revision_proposals)} branch(es) accumulated >=2 falsified/out_of_domain leaves; draft an explicit Goal Revision Proposal for the researcher."
         )
+    if fragmentation_alert["flagged"]:
+        advisories.append(
+            f"FRAGMENTATION_ALERT: {len(independent_confirmed)} independent confirmed branches ({', '.join(independent_confirmed[:5])}) are not unified under a common mechanism; pause incremental patches and check if refactoring reveals one stronger unifying discovery."
+        )
+    if unexplained_boundaries:
+        advisories.append(
+            f"UNEXPLAINED_BOUNDARY: {', '.join(unexplained_boundaries[:5])} marked out_of_domain/falsified without a recorded structural root cause or alternative-regime method; probe the underlying mechanism instead of shelving as a passive limitation."
+        )
     return {
         "ok": True,
         "north_star": north_star[:240],
         "proxy_drift": proxy_drift,
         "recent_runs_checked": len(recent_specs),
         "goal_revision_proposals": revision_proposals,
+        "fragmentation_alert": fragmentation_alert,
+        "unexplained_boundaries": unexplained_boundaries,
         "next_ceiling_lifts": next_lifts,
         "advisories": advisories,
     }

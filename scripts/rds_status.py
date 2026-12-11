@@ -135,6 +135,13 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             defects.append(f"program.json invalid: {chk['errors'][0]}")
         if roll["legacy_statuses"]:
             advisories.append(f"{len(roll['legacy_statuses'])} legacy status(es) in program.json; run `rds migrate {root} --report-json`")
+        try:
+            align = prog_mod.align_program(prog_path, runs_dir=root / "runs")
+            for adv in (align.get("advisories") or []):
+                if adv not in advisories:
+                    advisories.append(adv)
+        except Exception:
+            pass
 
     ledger_path = root / "ledger" / "experiments.jsonl"
     if ledger_path.is_file():
