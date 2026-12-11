@@ -47,13 +47,13 @@ DEFAULT_ALIGNMENT_CFG: dict[str, Any] = {
 _TRIGGER_RE = re.compile(
     r"(?:"
     r"新架构|新机制|新方法|新损失|改模型|改架构|设计.{0,6}(?:模块|算子|损失|框架|方法)|"
-    r"立项|开题|换路线|换方向|破局|卡住|瓶颈|怎么提分|没过\d+|"
-    r"学界|前沿|最新进展|闭门造车|先例|撞车|有没有人做过|查文献|找研究|找缺口|邻近领域|流形学习|表征学习|"
+    r"立项|开题|换路线|换方向|破局|卡住|瓶颈|怎么提分|怎么做得更好|没过\d+|"
+    r"学界|前沿|最新进展|闭门造车|先例|撞车|有没有人做过|查文献|找研究|找缺口|邻近领域|流形学习|表征学习|站在.{0,4}肩膀|借鉴|参考.{0,4}论文|"
     r"原创|原创贡献|相关工作|强基线|顶会|大发现|碎片|融合|升维|"
     r"\b(?:new\s+(?:architecture|mechanism|loss|method|framework)|"
     r"propose\s+(?:a|an|our)|state\s+of\s+the\s+art|\bsota\b|prior\s+art|"
     r"recent\s+papers?|related\s+work|literature|novelty|originality|"
-    r"bottleneck|pivot|stuck|baseline|unifying|iclr|icml|neurips|acl|emnlp|cvpr)\b"
+    r"build\s+on|combine\s+with|push\s+further|bottleneck|pivot|stuck|baseline|unifying|iclr|icml|neurips|acl|emnlp|cvpr)\b"
     r")",
     re.I,
 )
@@ -256,20 +256,23 @@ def _deterministic_alignment(query: str, candidates: list[dict[str, Any]], anti_
     top = candidates[:4]
     if top:
         horizon = "; ".join(f"{c['id']} ({c.get('date', '')[:4]}): {c['title'][:75]}" for c in top[:2])
-        risk = "medium" if len(top) >= 3 else "low"
-        baselines = [{"id": c["id"], "title": c["title"][:90], "venue_year": c.get("date", "")[:4] or "recent", "why": "Top lexical match from live scan"} for c in top[:3]]
+        rel = "extendable" if len(top) >= 2 else "complementary"
+        baselines = [{"id": c["id"], "title": c["title"][:90], "venue_year": c.get("date", "")[:4] or "recent", "role": "shoulder", "why": "Top lexical match from live scan"} for c in top[:3]]
+        borrow = [f"Inspect reusable primitive/eval setup from {b['id']} ({b['venue_year']})." for b in baselines[:2]]
     else:
         horizon = "No live candidate papers fetched (offline/empty scan); inspect local frontier ledger."
-        risk = "low"
+        rel = "complementary"
         baselines = []
+        borrow = []
     kb_n = len(anti_re.get("internal_kb_matches") or [])
     return {
         "sota_horizon": horizon,
-        "collision_risk": risk,
-        "originality_audit": f"Offline fallback matched {len(candidates)} live candidates and {kb_n} local KB entries for '{query[:80]}'.",
+        "field_relation": rel,
+        "borrowable_primitives": borrow,
+        "known_traps_to_skip": [],
+        "open_gap_to_win": f"Offline fallback matched {len(candidates)} candidates and {kb_n} local KB entries for '{query[:80]}'.",
         "must_cite_baselines": baselines,
         "unifying_lens": "",
-        "actionable_transfers": [f"Compare against {b['id']} ({b['venue_year']}) before scaling." for b in baselines[:2]],
         "new_papers_to_save": [],
     }
 
@@ -381,20 +384,26 @@ def align_frontier(
             ensure_ascii=False,
         )
         synth_prompt = (
-            "You are an external academic horizon auditor preventing siloed research (闭门造车).\n"
+            "You are a constructive research horizon partner helping a scientist STAND ON THE SHOULDERS OF GIANTS—"
+            "skipping solved sub-problems and known dead ends to build something stronger, NOT issuing defensive panic or telling them to shrink/abandon their ambition.\n"
             f"Researcher Query / Proposal: {query[:700]}\n"
             + (f"Project Context:\n{ctx[:1100]}\n" if ctx else "")
             + f"Expanded Cross-Subfield Queries: {json.dumps(expanded_queries, ensure_ascii=False)}\n"
             f"Verified Retrieved Papers (ONLY cite IDs from this list; if citing background prior not listed, mark '[prior-unverified]'):\n{cand_blob}\n"
             f"Local KB Matches:\n{kb_blob}\n\n"
+            "Focus on: (1) concrete building blocks we can directly borrow/combine to move faster & higher, "
+            "(2) failure modes/traps recent work already exposed so we skip them, "
+            "(3) the exact open boundary where current papers stop and how our direction can push further, "
+            "(4) neutral differentiation & must-cite comparators (use impact='reuse'/'anchor'/'gap'/'dead_end' by default; reserve 'threat' ONLY for near-duplicates).\n"
             "Return ONLY valid JSON matching:\n"
-            '{"sota_horizon": "<1-2 concise sentences citing real IDs + venue/year + concrete result>", '
-            '"collision_risk": "low|medium|high", '
-            '"originality_audit": "<1-2 sentences: what already exists vs genuine novel delta>", '
-            '"must_cite_baselines": [{"id": "<exact candidate ID>", "title": "<short>", "venue_year": "<e.g. ICLR 2025 or arXiv 2025>", "why": "<1 sentence>"}], '
-            '"unifying_lens": "<1 sentence tying scattered project findings to the field open bottleneck>", '
-            '"actionable_transfers": ["<1-2 concrete primitives/benchmarks/falsifiers to borrow or test>"], '
-            '"new_papers_to_save": [{"id": "<exact candidate ID>", "finding": "<1-sentence concrete takeaway>", "impact": "anchor|threat|dead_end|reuse|gap"}]}'
+            '{"sota_horizon": "<1-2 concise sentences citing real IDs + venue/year + what the frontier has unlocked>", '
+            '"field_relation": "extendable|complementary|overlapping", '
+            '"borrowable_primitives": ["<1-3 specific operators/proofs/benchmarks/tricks from retrieved papers we can directly stand on or combine>"], '
+            '"known_traps_to_skip": ["<1-2 concrete failure modes or dead ends already exposed by recent work>"], '
+            '"open_gap_to_win": "<1-2 sentences: where retrieved work stops and how our mechanism can combine with or push past it>", '
+            '"must_cite_baselines": [{"id": "<exact candidate ID>", "title": "<short>", "venue_year": "<e.g. ICLR 2025 or arXiv 2026>", "role": "shoulder|comparator|overlap", "why": "<1 sentence>"}], '
+            '"unifying_lens": "<1 sentence tying scattered project findings to the field open structural question>", '
+            '"new_papers_to_save": [{"id": "<exact candidate ID>", "finding": "<1-sentence concrete takeaway>", "impact": "reuse|anchor|gap|dead_end|threat"}]}'
         )
         fn = caller or fw._call_llm_text
         raw, err = fn(synth_prompt, target, cwd=root, timeout=120, max_tokens=None)
@@ -403,26 +412,32 @@ def align_frontier(
         elif not (raw or "").strip():
             worker_error = "empty_worker_content"
         parsed = fw._extract_json_payload(raw) if raw else None
-        if isinstance(parsed, dict) and parsed.get("sota_horizon"):
-            risk = str(parsed.get("collision_risk") or "medium").lower().strip()
-            if risk not in ("low", "medium", "high"):
-                risk = "medium"
+        if isinstance(parsed, dict) and (parsed.get("sota_horizon") or parsed.get("open_gap_to_win")):
+            rel = str(parsed.get("field_relation") or "").lower().strip()
+            if rel not in ("extendable", "complementary", "overlapping"):
+                old_risk = str(parsed.get("collision_risk") or "").lower().strip()
+                rel = {"high": "overlapping", "medium": "extendable", "low": "complementary"}.get(old_risk, "extendable")
+            borrow_raw = parsed.get("borrowable_primitives") or parsed.get("actionable_transfers") or []
+            traps_raw = parsed.get("known_traps_to_skip") or []
+            gap_raw = parsed.get("open_gap_to_win") or parsed.get("originality_audit") or ""
             alignment = {
                 "sota_horizon": _trim_clean(str(parsed.get("sota_horizon") or ""), 520),
-                "collision_risk": risk,
-                "originality_audit": _trim_clean(str(parsed.get("originality_audit") or ""), 480),
+                "field_relation": rel,
+                "borrowable_primitives": [_trim_clean(str(x), 280) for x in borrow_raw[:3] if str(x).strip()],
+                "known_traps_to_skip": [_trim_clean(str(x), 260) for x in traps_raw[:2] if str(x).strip()],
+                "open_gap_to_win": _trim_clean(str(gap_raw), 480),
                 "must_cite_baselines": [
                     {
                         "id": str(b.get("id") or "")[:40],
                         "title": _trim_clean(str(b.get("title") or ""), 110),
                         "venue_year": str(b.get("venue_year") or "")[:30],
+                        "role": str(b.get("role") or "comparator")[:20],
                         "why": _trim_clean(str(b.get("why") or ""), 200),
                     }
                     for b in (parsed.get("must_cite_baselines") or [])[:4]
                     if isinstance(b, dict) and b.get("id")
                 ],
                 "unifying_lens": _trim_clean(str(parsed.get("unifying_lens") or ""), 340),
-                "actionable_transfers": [_trim_clean(str(x), 280) for x in (parsed.get("actionable_transfers") or [])[:3] if str(x).strip()],
                 "new_papers_to_save": parsed.get("new_papers_to_save") if isinstance(parsed.get("new_papers_to_save"), list) else [],
             }
     if alignment is None:
@@ -530,31 +545,47 @@ def spawn_async_align(
     return info
 
 
-def format_compact_brief(record: dict[str, Any], *, max_chars: int = 760) -> str:
+_REL_LABEL = {
+    "extendable": "可叠加延伸",
+    "complementary": "互补协同",
+    "overlapping": "局部重合·可深化超越",
+}
+
+
+def format_compact_brief(record: dict[str, Any], *, max_chars: int = 860) -> str:
     al = record.get("alignment") or {}
-    if not al.get("sota_horizon"):
+    if not (al.get("sota_horizon") or al.get("open_gap_to_win")):
         return ""
     model = record.get("worker_model") or "frontier-worker"
     gen = str(record.get("generated_at") or "")[:16].replace("T", " ")
-    risk = str(al.get("collision_risk") or "medium").upper()
+    rel = str(al.get("field_relation") or "").lower().strip()
+    if rel not in _REL_LABEL:
+        rel = {"high": "overlapping", "medium": "extendable", "low": "complementary"}.get(str(al.get("collision_risk") or "").lower(), "extendable")
     lines = [
-        f"[外挂前沿大脑 · {model} · {gen} · 撞车风险={risk} · 实检 {record.get('papers_considered', 0)} 篇]",
-        f"- 学界进展：{al['sota_horizon']}",
+        f"[外挂前沿大脑 · {model} · {gen} · 格局={_REL_LABEL[rel]} · 实检 {record.get('papers_considered', 0)} 篇]",
     ]
-    if al.get("originality_audit"):
-        lines.append(f"- 原创边界：{al['originality_audit']}")
+    borrows = al.get("borrowable_primitives") or al.get("actionable_transfers") or []
+    if borrows:
+        lines.append(f"- 可借力积木：{borrows[0]}")
+    traps = al.get("known_traps_to_skip") or []
+    if traps:
+        lines.append(f"- 可绕过暗坑：{traps[0]}")
+    gap = al.get("open_gap_to_win") or al.get("originality_audit") or ""
+    if gap:
+        lines.append(f"- 更进一步切口：{gap}")
+    elif al.get("sota_horizon"):
+        lines.append(f"- 前沿现状：{al['sota_horizon']}")
+    if al.get("unifying_lens"):
+        lines.append(f"- 升维主线：{al['unifying_lens']}")
     bases = al.get("must_cite_baselines") or []
     if bases:
         b_str = "；".join(f"{b['id']}({b.get('venue_year') or 'recent'})" for b in bases[:3])
-        lines.append(f"- 必对照基线：{b_str}")
-    if al.get("unifying_lens"):
-        lines.append(f"- 升维视角：{al['unifying_lens']}")
-    transfers = al.get("actionable_transfers") or []
-    if transfers:
-        lines.append(f"- 可借鉴抓手：{transfers[0]}")
+        lines.append(f"- 参照与肩膀：{b_str}")
     lines.append("（详情：`rds frontier align --latest`；立即重查：`rds frontier align \"<问题>\"`）")
     txt = "\n".join(lines)
-    return txt[: max_chars - 1].rstrip() + "…" if len(txt) > max_chars else txt
+    if len(txt) <= max_chars:
+        return txt
+    return txt[: max_chars - 1].rstrip(" ,;:\n") + "…"
 
 
 def _age_seconds(ts_raw: str) -> float | None:

@@ -114,10 +114,12 @@ def build_brief(
     if rds_frontier_align.alignment_config(prof).get("enabled"):
         al_obj = rds_frontier_align._read_json(rds_frontier_align._align_latest_path(root))
         al_age = rds_frontier_align._age_seconds(str(al_obj.get("generated_at") or ""))
-        sota = str(((al_obj.get("alignment") or {}).get("sota_horizon") or "")).strip()
-        if sota and al_age is not None and al_age <= 24 * 3600:
-            risk = str((al_obj.get("alignment") or {}).get("collision_risk") or "medium").upper()
-            align_line = f"- [前沿对齐 · 撞车={risk}] {sota[:130]}"
+        al_body = al_obj.get("alignment") or {}
+        lead_txt = str(al_body.get("open_gap_to_win") or al_body.get("sota_horizon") or "").strip()
+        if lead_txt and al_age is not None and al_age <= 24 * 3600:
+            rel = str(al_body.get("field_relation") or "extendable").lower()
+            lbl = rds_frontier_align._REL_LABEL.get(rel, "可叠加延伸")
+            align_line = f"- [前沿借力 · {lbl}] {lead_txt[:130]}"
     if tl_events or fr_meta.get("stale") or dig_line or align_line:
         tl_lines = ([align_line] if align_line else []) + ([dig_line] if dig_line else []) + [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
         if fr_meta.get("stale"):

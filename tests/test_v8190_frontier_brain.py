@@ -58,16 +58,17 @@ def test_align_frontier_3step_pipeline_and_anti_hallucination_filter(tmp_path, m
             return json.dumps({"queries": ["looped transformer state tracking", "recurrent depth KV cache"]}), ""
         return json.dumps({
             "sota_horizon": "arXiv:2505.12345 (ICLR 2025) shows looped transformers track NC1 states.",
-            "collision_risk": "medium",
-            "originality_audit": "Fixed KV reuse is known, but zero-clock dual-bank update remains distinct.",
+            "field_relation": "extendable",
+            "borrowable_primitives": ["Adopt S4/A5 permutation benchmark and norm-control trick from arXiv:2505.12345."],
+            "known_traps_to_skip": ["Unbounded depth recurrence drifts radially beyond 16 steps."],
+            "open_gap_to_win": "arXiv:2505.12345 keeps growing KV; our strictly O(L) dual-bank update pushes past that wall.",
             "must_cite_baselines": [
-                {"id": "arXiv:2505.12345", "title": "Looped Transformers", "venue_year": "ICLR 2025", "why": "Direct depth-sharing baseline"}
+                {"id": "arXiv:2505.12345", "title": "Looped Transformers", "venue_year": "ICLR 2025", "role": "shoulder", "why": "Direct depth-sharing shoulder & benchmark"}
             ],
             "unifying_lens": "Fixed-memory state capacity governs long-horizon extrapolation.",
-            "actionable_transfers": ["Adopt S4/A5 permutation benchmark from arXiv:2505.12345."],
             "new_papers_to_save": [
-                {"id": "arXiv:2505.12345", "finding": "Direct NC1 benchmark.", "impact": "high"},
-                {"id": "arXiv:9999.00001", "finding": "Hallucinated paper must be blocked.", "impact": "high"},
+                {"id": "arXiv:2505.12345", "finding": "Direct NC1 benchmark.", "impact": "reuse"},
+                {"id": "arXiv:9999.00001", "finding": "Hallucinated paper must be blocked.", "impact": "anchor"},
             ],
         }), ""
 
@@ -84,6 +85,11 @@ def test_align_frontier_3step_pipeline_and_anti_hallucination_filter(tmp_path, m
     assert rec["expanded_queries"] == ["looped transformer state tracking", "recurrent depth KV cache"]
     assert rec["saved_ids"] == ["arxiv:2505.12345"]
     assert rec["rejected_hallucinated_ids"] == ["arxiv:9999.00001"]
+    assert rec["alignment"]["field_relation"] == "extendable"
+    assert len(rec["alignment"]["borrowable_primitives"]) == 1
+    assert len(rec["alignment"]["known_traps_to_skip"]) == 1
+    brief_txt = fa.format_compact_brief(rec)
+    assert "可借力积木" in brief_txt and "可绕过暗坑" in brief_txt and "更进一步切口" in brief_txt and "撞车风险" not in brief_txt
     assert (tmp_path / ".rds" / "frontier_align_latest.json").is_file()
     saved_entries = rds_frontier.load_frontier(tmp_path, profile=prof)
     saved_ids = {rds_frontier.normalize_paper_id(e["id"]) for e in saved_entries}
