@@ -103,6 +103,17 @@ _THEORY_ENV_RE = re.compile(
     r"\\begin\{(equation|align|gather|multline|theorem|lemma|proposition|corollary|proof|definition)\*?\}.*?\\end\{\1\*?\}",
     re.S,
 )
+_CODE_ENV_RE = re.compile(
+    r"\\begin\{(verbatim|lstlisting|minted|algorithm|algorithmic|tabular\*?|tabularx|longtable)\}.*?\\end\{\1\}",
+    re.S,
+)
+_CODE_PKG_VER_RE = re.compile(r"\\texttt\{[^}]*==[^}]*\}|\b[a-z][a-z0-9_-]{2,}==\d+(?:\.\d+)+")
+_CODE_TT_SNAKE_RE = re.compile(r"\\texttt\{[a-z][a-z0-9]*(?:_[a-z0-9]+)+\}")
+_TABLE_FLOAT_RE = re.compile(r"\\begin\{table\*?\}(.*?)\\end\{table\*?\}", re.S)
+_OURS_VARIANT_RE = re.compile(r"\b(?:Ours|Our\s+method)\s*(?:\([^)]{1,35}\)|[-+]\s*[A-Za-z0-9_/-]{2,24})", re.I)
+_ABLATION_CUE_RE = re.compile(r"(?:ablation|消融|variations\s+on|component\s+(?:analysis|study)|mechanistic\s+control|design\s+choice|sensitivity|架构变体|控制实验)", re.I)
+_COMP_CAP_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{[^}]*(?:comparison|compare|baseline|against|main\s+result|主结果|基线|对比)[^}]*\}", re.I | re.S)
+_METHOD_COL_RE = re.compile(r"(?:\\textbf\{)?(?:Method|Model|Baseline|Approach|System|方法|模型|基线)\}?\s*&", re.I)
 
 
 def _allowed(code: str, allow: set[str], disabled: set[str]) -> bool:
@@ -276,6 +287,15 @@ def check_narrative_texts(
                 _emit(warnings, "NARR-ABS-PVAL", f"{rel}: raw p-value in Abstract (report effect size in Abstract, test stats in Results)")
             if _DEC4_RE.search(abs_raw):
                 _emit(warnings, "NARR-ABS-4DEC", f"{rel}: 4-decimal numeral in Abstract (use concise rounded anchors)")
+            abs_plain = latex_text.latex_to_text(abs_raw)
+            abs_en_w = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", abs_plain))
+            abs_zh_c = len(re.findall(r"[\u4e00-\u9fff]", abs_plain))
+            if abs_en_w > 230 or abs_zh_c > 380:
+                _emit(
+                    warnings,
+                    "NARR-ABSTRACT-OVERLONG",
+                    f"{rel}: Abstract is {abs_en_w}w/{abs_zh_c}zh (>230w/380zh; exceeds half-column target in two-column venues); compress to 150-200 words",
+                )
 
         # Sentence-level checks: 4-dec wall, TOST fallacy, universal overclaim
         for sent in re.split(r"(?<=[.!?。！？])\s+", prose_plain):
@@ -376,6 +396,18 @@ def check_narrative_texts(
                 f"{rel}: pseudo-math inline formula clutter ({', '.join(im_reasons)}); explain in natural language and lift only 1-3 key equations to display blocks",
             )
 
+        # Monospace code identifiers / package pins in running prose (0/8 FP on pre-2023 classics)
+        prose_nocode = _CODE_ENV_RE.sub(" ", clean)
+        pkg_hits = list(dict.fromkeys(_CODE_PKG_VER_RE.findall(prose_nocode)))
+        snake_hits = list(dict.fromkeys(_CODE_TT_SNAKE_RE.findall(prose_nocode)))
+        if pkg_hits or len(snake_hits) >= 2:
+            samples = (pkg_hits + snake_hits)[:5]
+            _emit(
+                warnings,
+                "NARR-CODE-TOKEN-IN-PROSE",
+                f"{rel}: raw code/version tokens in running prose ({', '.join(samples)}); use normal academic prose instead of monospace identifiers",
+            )
+
         # Prose breathing check (empirically calibrated on 8 pre-2023 classics: 0% FP)
         for para in re.split(r"\n\s*\n", prose_no_ref):
             p_tex = para.strip()
@@ -438,6 +470,36 @@ def check_narrative_texts(
                     new_nums.append(m.group(1))
         if new_nums:
             _emit(warnings, "SPINE-CONCLUSION-NEW-NUM", f"Conclusion introduces decimal number(s) never reported in body: {', '.join(new_nums[:6])}")
+
+    # 6. Main-body table discipline: Ours variant fragmentation, uncited baseline comparisons, and explicit ablation separation
+    main_tables = _TABLE_FLOAT_RE.findall(main_body)
+    if main_tables:
+        non_abl_tabs = [t for t in main_tables if not _ABLATION_CUE_RE.search(t)]
+        ours_variants: set[str] = set()
+        for idx_t, tab in enumerate(non_abl_tabs, 1):
+            plain_t = latex_text.latex_to_text(tab)
+            for m in _OURS_VARIANT_RE.finditer(plain_t):
+                ours_variants.add(" ".join(m.group(0).lower().split()))
+            if _COMP_CAP_RE.search(tab) and _METHOD_COL_RE.search(tab) and not latex_text.has_cite(tab):
+                rows = [r for r in re.split(r"\\\\", tab) if "&" in r and not re.search(r"\\multicolumn", r)]
+                if len(rows) >= 5:
+                    _emit(
+                        warnings,
+                        "TAB-UNCITED-BASELINES",
+                        f"main comparison table #{idx_t} lists {len(rows)} rows under a Method/Baseline column with zero \\cite{{}}; cite external baselines or label internal ablations explicitly",
+                    )
+        if len(ours_variants) >= 4:
+            _emit(
+                warnings,
+                "TAB-OURS-FRAGMENTATION",
+                f"{len(ours_variants)} distinct 'Ours' method variants across main tables ({', '.join(sorted(ours_variants)[:5])}); unify the method instead of splitting ad-hoc variants",
+            )
+        if len(main_tables) >= 3 and not _ABLATION_CUE_RE.search(main_body):
+            _emit(
+                warnings,
+                "TAB-NO-DEDICATED-ABLATION",
+                f"manuscript has {len(main_tables)} main-body tables but no table or subsection clearly labeled as Ablation/Control; separate Main Results from Ablations explicitly",
+            )
 
     return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts)}
 

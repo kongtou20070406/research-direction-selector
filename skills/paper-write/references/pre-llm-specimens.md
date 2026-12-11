@@ -17,9 +17,9 @@ Measured directly from arXiv LaTeX sources (excluding panel markers `(a)/(b)/(le
 | **ConvNeXt** (Liu et al., 2022) | 4 | 60 | 71 | 0 | 2 |
 | **FlashAttention** (Dao et al., 2022) | 8 | 18 | 104 | 4 | 1 |
 
-**What separates readable human captions from AI-slop captions**:
-- **0 out of 82** figure captions across all 8 classics have `>= 5` non-panel parenthetical clauses; **median = 0 parens, median = 1 number**.
-- Even longer human captions (MAE 78w, NeRF 85w, ConvNeXt 93w) stay effortless to read because they are **3–5 calm, complete sentences** explaining what the reader sees — never bold-tag bullet soup stuffed with 10+ parenthetical stats, hardware tags (`L4`), `ns`, `+3/-0`, or every bar's value repeated from the plot.
+**Distinguishing features of readable human captions**:
+- **0 out of 82** figure captions across all 8 landmark papers contain `>= 5` non-panel parenthetical clauses (**median = 0 parentheses, median = 1 number**).
+- Longer human captions (MAE 78w, NeRF 85w, ConvNeXt 93w) remain readable because they consist of **3–5 complete, unhurried sentences** explaining the visual layout rather than compressed parenthetical lists reciting bar heights, hardware tags (`L4`), `ns`, or `+3/-0`.
 
 ## 2. Verbatim Pre-2023 Figure Captions (Learn the Breathing Room)
 
@@ -62,9 +62,9 @@ Measured directly from arXiv LaTeX sources (excluding panel markers `(a)/(b)/(le
 - **ResNet (2015)**: **80.7%** zero-math sentences (`0.26 $/sent`; only 2 defining residual display equations in §3).
 - **Rule of thumb**: Never write a PyTorch forward pass as a 6-symbol inline-math sentence. Say it in plain words; reserve display equations for the 1–3 core operators/losses.
 
-## 4. Caption Anti-Slop Contrast (AI Soup -> Pre-2023 Human Standard)
+## 4. Caption Contrast (Over-Compressed Draft -> Standard Academic Caption)
 
-- **AI-Slop Caption (160w, 13 non-panel parens, 26 nums — BLOCKED by `CAPTION-UNREADABLE-SOUP`)**:
+- **Over-Compressed Caption (160w, 13 non-panel parentheses, 26 numbers — blocked by `CAPTION-UNREADABLE-SOUP`)**:
   > *Effective inversion. (a) Real 64-D manifold (official env): Top-3 SVD (99.4% variance) forms a dome (R^2=0.958); baseline floats in 61-D noise (0.31-0.53), whereas Ours (Sub-GN) snaps to 0 (cutting MSE 4x, 0.022->0.006). (b) Matching oracle (n=75), OOD (n=45), fault (n=30): matches ID (86.7% L4) and reverses OOD (61.9% vs. 33.3%) and fault (83.3% vs. 60.0%). (c) Dissection (n=75): baseline (68.0% ns) stalls while bias removal lifts SR (81.3%->85.3%, +3/-0).*
 - **Pre-2023 Human Standard (52w, 0 non-panel parens, 1 num — CLEAN PASS)**:
   > **Subspace physics inversion in frozen world models.** (a) Encoder embeddings float off the 3-D physics manifold, whereas our subspace Gauss-Newton update snaps onto the manifold and moves smoothly along it. (b) Across in-distribution planning, extreme OOD, and motor-fault tests, it matches the privileged oracle in-distribution and outperforms it under shift. (c) Ablating prior-anchor bias and off-manifold noise isolates both sources of gain.

@@ -6,35 +6,35 @@ Instead of instructing an LLM with subjective style adjectives ("be lively", "so
 
 ---
 
-## 1. Plain-Language Chat Protocol (Explain It Plainly / 大白话)
+## 1. Plain-Language Chat Protocol
 
-> Guiding rule: **serve the human researcher, not the template** (一切为了更好地为人服务，不拘泥于形式). Use the 5 slots, compact tables, or 3-line check-ins whenever they speed up human judgment—never contort clear wording or pad sections just to fill a form.
+> Guiding principle: **serve the human researcher rather than the template.** Use structured slots, compact tables, or brief check-ins whenever they clarify judgment; never contort wording or pad sections to satisfy a form.
 
-Used by the main session in chat (never buried in a side file) at direction lock, milestone close, review round end, or full progress alignment. **Hard rules: no coined names, no unexplained private jargon, no raw log dumps.**
+Used by the main session in chat (never buried in an auxiliary file) at direction lock, milestone close, review round end, or full progress alignment. **Core constraints: avoid private coinages, unexplained jargon, and raw log dumps.**
 
-1. **研究的问题**：原来大家以为什么（或者原来测不了、证不了、做不到什么）？实际哪里不对或缺了什么？为什么值得关心？
-2. **我们发现/做了什么**：一句话的核心结论，再用一个具体例子说明。
-3. **亮点**：最强的一两个结果，各用一个读者记得住的数字，并说明比谁好、好多少。
-4. **故事线**：三步，每步一句话（发现型：现象 → 机制 → 解法/边界；方法型：问题痛点 → 核心改动 → 实证收益）。
-5. **逻辑链薄弱处**：哪一步证据最弱，打算怎么补。
+1. **研究的问题**：学界既有假设为何（或原有评测、证明与方法存在何种缺失），实际症结何在，为何具有研究价值。
+2. **我们发现/做了什么**：一句核心结论，配一个具体实例说明。
+3. **核心结果**：最具说服力的一至两项实证指标，标注可核验数字、参照基线及提升幅度。
+4. **叙事主线**：三步陈述（发现型：现象 → 机制 → 解法与边界；方法型：结构性问题 → 核心改动 → 实证收益）。
+5. **逻辑链薄弱处**：当前证据最薄弱的环节及下一步核验计划。
 
-**Blind-reader verification:** compare the plain-language explanation against a blank-context reviewer's 2–3 sentence summary. If the independent reader retells a different main finding, the story itself is not landing—fix the core argument before polishing sentences.
+**Blind-reader verification:** compare this summary against a zero-context reviewer's 2–3 sentence retelling. If an independent reader extracts a different main finding, repair the argument structure before polishing prose.
 
-**Main-session isolation (prevents log-dump prose):**
-- Main session plans, briefs, decides, verifies ground truth via `rds status --ai`, and speaks to the researcher.
-- Subagents do heavy reading, coding, log inspection, and experiments, and return only **a short summary plus file paths (never raw file dumps)**.
-- Each new batch of work goes to a fresh subagent rather than bloating one long thread.
+**Main-session isolation (prevents raw log propagation):**
+- The main session plans, briefs, verifies ground truth via `rds status --ai`, and communicates with the researcher.
+- Subagents execute heavy reading, coding, log analysis, and experiments, returning **a brief summary and file paths (never raw file dumps)**.
+- Assign each distinct batch of work to a fresh subagent rather than extending a bloated thread.
 
-**Concise in-flight density, counter-intuitive-first delta & smart Markdown:**
-- **Counter-intuitive & delta-only (`重点讲反我们认知的 + 只讲增量`):** put findings that contradict our prior belief, hypothesis, or default intuition first (highlight with `>` blockquote or `**bold**`); mention already-built pipelines or shared protocols in at most one phrase (or omit them) instead of lecturing like a textbook.
-- **Visual card boundaries & clean Markdown (no "麻子脸" pill-spam):**
-  - When autonomous updates stack vertically in chat UIs, start each standalone update with `---` followed by **one** concise header (`### HH:MM · 事项 · 暂无需拍板/需拍板`) so consecutive updates stay visually separated.
-  - Put the counter-intuitive finding in a top `>` blockquote, use clean `<= 5`-row tables with plain human labels (never internal script variable names like `v4_ortho` or 3 slash-packed metrics in one cell), and follow with 2–3 short bullets (never two glued 5-line paragraphs).
-  - Reserve inline backticks strictly for commands/file paths—never wrap plain metrics, arrows (`↑/↓`), or variables (`k=2`, `n=256`, `x0`, `KV`) in backticks, which render as noisy gray pills across dark UIs.
-  - **Fixed 3-color semantic highlighting (in UIs supporting inline HTML `<span>`, e.g. Antigravity):** highlight only the few numbers that decide the verdict (never paint the whole table); keep neutral numbers plain:
-    - Green (`<span style="color:#4ade80;font-weight:700">`): passed bar / clear win / breakthrough
-    - Amber (`<span style="color:#fbbf24;font-weight:700">`): borderline / warning / noise / pending
-    - Red (`<span style="color:#f87171">`): failed / collapsed / falsified / shortcut caught
+**Concise incremental reporting & visual clarity:**
+- **Prior-overturning findings & delta-only reporting:** present results that contradict prior assumptions or expectations first (using a `>` blockquote or `**bold**` lead); summarize established pipelines in at most one phrase rather than repeating known background.
+- **Visual boundaries & clean Markdown:**
+  - Separate consecutive standalone updates with `---` followed by **one** concise header (`### HH:MM · 事项 · 暂无需拍板/需拍板`).
+  - Place the primary prior-overturning finding in a top `>` blockquote, use clean `<= 5`-row tables with readable names (no internal script codenames such as `v4_ortho`, and no three slash-packed metrics in one cell), and follow with 2–3 concise bullets.
+  - Reserve inline backticks strictly for commands and file paths; write standard metrics, arrows (`↑/↓`), and variables (`k=2`, `n=256`, `x0`, `KV`) as plain text to avoid visual clutter.
+  - **Fixed 3-color semantic highlighting (in UIs supporting inline HTML `<span>`):** color only the few numbers that govern the conclusion; leave neutral numbers uncolored:
+    - Green (`<span style="color:#4ade80;font-weight:700">`): threshold met / verified win
+    - Amber (`<span style="color:#fbbf24;font-weight:700">`): borderline / warning / within noise / pending
+    - Red (`<span style="color:#f87171">`): failed / collapsed / falsified / shortcut detected
 - When no human decision is needed (`暂无需拍板`), compress the update to **3–5 lines (`<= 180` chars)**: 1-line conclusion + core numbers + what is running and when it reports back.
 - Use standard ML vocabulary (`RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) directly instead of verbose 10-char Chinese translations; ban only private codenames and unexplained jargon.
 
