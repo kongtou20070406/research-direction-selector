@@ -51,6 +51,13 @@ _CHECKLIST_NEG_RE = re.compile(
     r"(?:\b(?:without|zero|no|neither|nor|free\s+of)\b|不使用|不依赖|无需|不用|不借助|无须|零[\u4e00-\u9fffA-Za-z])",
     re.I,
 )
+_ZH_LITERAL_TERMS: tuple[tuple[str, str], ...] = (
+    ("神谕", "oracle"),
+    ("教师强制", "teacher forcing"),
+    ("切除实验", "消融实验"),
+    ("学得表征", "表征"),
+    ("学得权重", "训练得到的权重"),
+)
 _DEFENSIVE_CONTRIB_RE = re.compile(r"^(?:although|despite|while\s+(?:limited|modest|preliminary|not\s+universal))\b", re.I)
 _TOST_CLAIM_RE = re.compile(r"\b(?:equivalent|identical|equal\s+performance|no\s+difference|indistinguishable)\b", re.I)
 _TOST_PVAL_RE = re.compile(r"\bp\s*(?:>|>=|\\ge|\\geq)\s*0?\.0[15]\b", re.I)
@@ -60,6 +67,36 @@ _COINAGE_RE = re.compile(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2}\s+(?:Mechanism|
 _ACRONYM_EXP_RE = re.compile(r"\b([A-Za-z][a-z]+(?:\s+[A-Za-z][a-z]+){1,4})\s*\(([A-Z]{2,4})\)")
 _DISPLAY_EQ_RE = re.compile(r"\\begin\{(?:equation|align|gather|multline)\*?\}|\\\[|\$\$")
 _TABLE_ENV_RE = re.compile(r"\\begin\{(?:tabular\*?|tabularx|tabulary|longtable)\}.*?\\end\{(?:tabular\*?|tabularx|tabulary|longtable)\}", re.S)
+_PANEL_PAREN_RE = re.compile(r"\(\s*(?:[a-h]|left|right|top|bottom|middle|center|inset)\s*\)", re.I)
+_CAP_PAREN_RE = re.compile(r"\([^()]{2,}\)|（[^（）]{2,}）")
+_CAP_NUM_RE = re.compile(r"(?<![A-Za-z_])(?:\d+\.\d+|\d{2,})(?:\s*(?:%|\\\%|x|×|°))?(?![A-Za-z_])")
+_CAP_JARGON_RE = re.compile(r"(?:\b(?:L4|A100|H100|V100|RTX\s*\d+|ns|FP32|BF16)\b|\+\d+\s*/\s*-\d+|\d+\.\d+\s*(?:->|→|\\to)\s*\d+\.\d+)")
+# Empirically calibrated on 8 pre-2023 classics (73,794 words -> 0/8 FP across all 3 AI-slop detectors)
+_AI_SLOP_EN_VOCAB_RE = re.compile(
+    r"\b(?:"
+    r"delve[sd]?|delving|tapestry|testament|beacon|unveil(?:s|ed|ing)?|meticulous(?:ly)?|"
+    r"underscor(?:e|es|ed|ing)|bolster(?:s|ed|ing)?|pivotal|paramount|multifaceted|"
+    r"groundbreaking|revolutioniz(?:e|es|ed|ing)|game-chang(?:er|ing)|unparalleled|"
+    r"seamlessly|effortlessly|spearhead(?:s|ed|ing)?|synerg(?:y|istic)|"
+    r"cutting-edge|paradigm\s+shift|pave\s+the\s+way|shed\s+light\s+on|a\s+myriad\s+of|plethora\s+of|"
+    r"burgeoning|ever-evolving|intricate\s+interplay"
+    r")\b",
+    re.I,
+)
+_AI_SLOP_EN_CLICHE_RE = re.compile(
+    r"(?:"
+    r"\bit\s+is\s+worth\s+noting\s+that\b|"
+    r"\bplays?\s+a\s+(?:crucial|pivotal|vital|paramount)\s+role\b|"
+    r"\bextensive\s+experiments?\s+(?:demonstrate|show|validate|verify|confirm)\b|"
+    r"\bnot\s+only\b[^.!?]{5,90}\bbut\s+also\b|"
+    r"\bserves?\s+as\s+a\s+(?:crucial|pivotal|powerful|robust|comprehensive)\b|"
+    r"\bin\s+the\s+realm\s+of\b"
+    r")",
+    re.I,
+)
+_AI_SLOP_OPENER_RE = re.compile(r"(?:^|[.!?]\s+)(?:Furthermore|Moreover|Additionally|Notably|Importantly|Crucially|Consequently),")
+_AI_SLOP_ZH_HARD_RE = re.compile(r"(?:深度赋能|显著赋能|范式转变|里程碑式|无缝衔接|全方位|打破了.{0,10}瓶颈|开辟了.{0,10}新范式)")
+_AI_SLOP_ZH_SOFT_RE = re.compile(r"(?:不仅如此|尤为重要的是|值得注意的是|总而言之|综上所述|前所未有|精准捕捉)")
 
 
 def _allowed(code: str, allow: set[str], disabled: set[str]) -> bool:
@@ -74,9 +111,9 @@ def _strip_tables_and_math(tex: str) -> str:
     return latex_text.mask_inline_math(no_eq, " MATH ")
 
 
-def _extract_captions(tex: str) -> list[tuple[int, str, bool]]:
-    """Return list of (start_pos, caption_body, is_unclosed)."""
-    out: list[tuple[int, str, bool]] = []
+def _extract_captions(tex: str) -> list[tuple[int, str, bool, bool]]:
+    """Return list of (start_pos, caption_body, is_unclosed, is_table)."""
+    out: list[tuple[int, str, bool, bool]] = []
     for m in _CAPTION_START_RE.finditer(tex):
         depth, pos = 1, m.end()
         while pos < len(tex) and depth > 0:
@@ -88,7 +125,11 @@ def _extract_captions(tex: str) -> list[tuple[int, str, bool]]:
             elif tex[pos] == "}":
                 depth -= 1
             pos += 1
-        out.append((m.start(), tex[m.end() : max(m.end(), pos - (1 if depth == 0 else 0))], depth != 0))
+        before = tex[max(0, m.start() - 1200) : m.start()]
+        last_tab = before.rfind("\\begin{table")
+        last_fig = before.rfind("\\begin{figure")
+        is_table = last_tab > last_fig and last_tab >= 0
+        out.append((m.start(), tex[m.end() : max(m.end(), pos - (1 if depth == 0 else 0))], depth != 0, is_table))
     return out
 
 
@@ -130,10 +171,45 @@ def check_narrative_texts(
 
     for rel, raw in file_texts:
         clean = latex_text.strip_tex_comments(raw)
-        for pos, body, unclosed in _extract_captions(clean):
+        for pos, body, unclosed, is_table in _extract_captions(clean):
             ln = clean.count("\n", 0, pos) + 1
             if unclosed or len(body) > 1200 or re.search(r"\\section\b|\\end\{(?:figure|table)\*?\}", body):
                 _emit(errors, "LEAK-RUNAWAY-CAPTION", f"{rel}:{ln}: caption unclosed, >1200 chars, or swallows section/float end")
+            else:
+                cap_plain = latex_text.latex_to_text(latex_text.strip_cites(body))
+                cap_no_panel = _PANEL_PAREN_RE.sub(" ", cap_plain)
+                en_words = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", cap_no_panel))
+                han_chars = len(re.findall(r"[\u4e00-\u9fff]", cap_no_panel))
+                paren_cnt = len(_CAP_PAREN_RE.findall(cap_no_panel))
+                num_cnt = len(_CAP_NUM_RE.findall(cap_no_panel))
+                jargon_hits = _CAP_JARGON_RE.findall(body)
+                # Empirically calibrated on 82 captions across 8 pre-2023 classics (0% FP on ResNet/ViT/MAE/ConvNeXt/NeRF/DDPM/Transformer/FlashAttention):
+                # blocks extreme length (>135w), parenthesis soup (>=6), figure number-dump (>=10), or compound dense soup (>85w + >=4 parens or >=6 nums).
+                is_soup = (
+                    en_words > 135
+                    or han_chars > 240
+                    or paren_cnt >= 6
+                    or (not is_table and num_cnt >= 10)
+                    or (en_words > 85 and (paren_cnt >= 4 or (not is_table and num_cnt >= 6)))
+                )
+                if is_soup:
+                    _emit(
+                        errors,
+                        "CAPTION-UNREADABLE-SOUP",
+                        f"{rel}:{ln}: unreadable caption ({en_words}w/{han_chars}zh, {paren_cnt} parens, {num_cnt} nums); "
+                        "keep <=60w (<=3 non-panel parens) and never recite plotted numbers or shorthand",
+                    )
+                elif en_words > 75 or han_chars > 140 or paren_cnt >= 4 or (not is_table and num_cnt >= 6) or jargon_hits:
+                    why = []
+                    if en_words > 75 or han_chars > 140:
+                        why.append(f"{en_words}w/{han_chars}zh")
+                    if paren_cnt >= 4:
+                        why.append(f"{paren_cnt} parens")
+                    if not is_table and num_cnt >= 6:
+                        why.append(f"{num_cnt} nums")
+                    if jargon_hits:
+                        why.append(f"shorthand={jargon_hits[:3]}")
+                    _emit(warnings, "CAPTION-DENSE", f"{rel}:{ln}: dense caption ({', '.join(why)}); tighten to <=60w plain takeaway")
             for bad, canon in deprecated_terms:
                 if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])", body):
                     _emit(errors, "CONCEPT-FIG-TEXT-DRIFT", f"{rel}:{ln}: caption uses stale term {bad!r} instead of canonical {canon!r}")
@@ -215,6 +291,62 @@ def check_narrative_texts(
             _emit(warnings, "NARR-PAREN-BOMB", f"{rel}: parenthetical clause >140 chars; promote to a standalone sentence")
         if _TOC_FILLER_RE.search(prose_plain):
             _emit(warnings, "STORY-TOC-CONTRIB-HEADER", f"{rel}: generic paper-organization roadmap filler")
+        for bad_zh, prefer in _ZH_LITERAL_TERMS:
+            if bad_zh in prose_plain:
+                _emit(warnings, "NARR-ZH-LITERAL-TERM", f"{rel}: avoid literal translation '{bad_zh}'; keep/use '{prefer}'")
+
+        # AI-slop vocabulary, Chinese buzzwords & mechanical rhythm checks (0/8 FP on pre-2023 classics)
+        ai_en_vocab = list(dict.fromkeys(m.group(0).lower() for m in _AI_SLOP_EN_VOCAB_RE.finditer(prose_plain)))
+        if ai_en_vocab:
+            _emit(
+                warnings,
+                "NARR-AI-SLOP-VOCAB",
+                f"{rel}: LLM excess-vocabulary tell(s) ({len(ai_en_vocab)}): {', '.join(ai_en_vocab[:6])}; replace with plain technical verbs/nouns",
+            )
+        ai_zh_hard = list(dict.fromkeys(m.group(0) for m in _AI_SLOP_ZH_HARD_RE.finditer(prose_plain)))
+        ai_zh_soft = list(dict.fromkeys(m.group(0) for m in _AI_SLOP_ZH_SOFT_RE.finditer(prose_plain)))
+        if ai_zh_hard or len(ai_zh_soft) >= 2:
+            hits_zh = (ai_zh_hard + ai_zh_soft)[:6]
+            _emit(
+                warnings,
+                "NARR-AI-SLOP-ZH",
+                f"{rel}: Chinese AI-slop phrasing ({len(hits_zh)}): {', '.join(hits_zh)}; rewrite in plain clinical Chinese",
+            )
+        en_words_file = max(1, len(re.findall(r"[A-Za-z]+", prose_plain)))
+        cliche_hits = _AI_SLOP_EN_CLICHE_RE.findall(prose_plain)
+        opener_cnt = len(_AI_SLOP_OPENER_RE.findall(prose_plain))
+        emdash_cnt = len(re.findall(r"(?<!-)-{3}(?!-)|—", prose_tex))
+        rhythm_reasons: list[str] = []
+        if len(cliche_hits) >= (2 if en_words_file < 1500 else 3):
+            rhythm_reasons.append(f"{len(cliche_hits)} AI clichés")
+        if opener_cnt >= 4 and (opener_cnt * 1000.0 / en_words_file) >= 2.5:
+            rhythm_reasons.append(f"{opener_cnt} formulaic openers ({opener_cnt * 1000.0 / en_words_file:.1f}/1k words)")
+        if emdash_cnt >= 5 and (emdash_cnt * 1000.0 / en_words_file) >= 3.0:
+            rhythm_reasons.append(f"{emdash_cnt} em-dashes ({emdash_cnt * 1000.0 / en_words_file:.1f}/1k words)")
+        if rhythm_reasons:
+            _emit(
+                warnings,
+                "NARR-AI-SLOP-RHYTHM",
+                f"{rel}: AI-like prose rhythm ({', '.join(rhythm_reasons)}); vary sentence openings and strip formulaic transitions",
+            )
+
+        # Prose breathing check (empirically calibrated on 8 pre-2023 classics: 0% FP)
+        for para in re.split(r"\n\s*\n", prose_no_ref):
+            p_tex = para.strip()
+            if len(p_tex) < 200 or "\\caption" in p_tex or "\\begin{" in p_tex:
+                continue
+            p_plain = latex_text.latex_to_text(latex_text.strip_cites(p_tex))
+            p_no_pan = _PANEL_PAREN_RE.sub(" ", p_plain)
+            p_pars = len(_CAP_PAREN_RE.findall(p_no_pan))
+            bold_bursts = len(re.findall(r"\\textbf\{[^}]{2,35}\}\s*[:：]", p_tex))
+            sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", p_plain) if len(x.split()) >= 5]
+            avg_wps = (sum(len(x.split()) for x in sents) / len(sents)) if len(sents) >= 3 else 0.0
+            if p_pars >= 7 or bold_bursts >= 4 or avg_wps > 42.0:
+                _emit(
+                    warnings,
+                    "NARR-PROSE-CLUTTER",
+                    f"{rel}: dense AI-compressed paragraph ({p_pars} parens, {bold_bursts} bold tags, {avg_wps:.0f}w/sent): {p_plain[:75]}",
+                )
 
         # Contribution bullets: defensive hedges & missing evidence anchor
         for cm in re.finditer(r"(?:contributions?|summariz\w+\s+as\s+follows)[^\\]*\\begin\{(?:itemize|enumerate)\}(.*?)\\end\{(?:itemize|enumerate)\}", clean, re.S | re.I):

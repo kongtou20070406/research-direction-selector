@@ -395,6 +395,7 @@ def build_prompt(
         f"You are an independent blind {venue} reviewer (persona={persona}, archetype={arch}). Evaluate ONLY the manuscript below.\n"
         f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}{_archetype_rubric_clause(arch, mode='review')}"
         "Apply readable clinical precision: flag both hype/overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete 4/6->5-6/6 amplification moves grounded strictly in evidence.\n"
+        "AI-slop & readability audit: inspect for LLM writing tells (buzzwords like delve/pivotal/seamlessly/paradigm shift, formulaic Furthermore/Moreover/em-dash chains, robotic 3-part symmetry, literal Chinese translations, or dense parenthetical caption walls) and report `ai_slop_risk` (`low|medium|high`) + concrete `ai_slop_tells` quotes.\n"
         "Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` (the exact main claim it invalidates) and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
         f"{_taste_header()}"
         f"{f'Extra focus: {focus}' if focus else ''}\n"
@@ -404,6 +405,7 @@ def build_prompt(
         '"big_discovery_one_liner": "1-sentence stripped-down core mechanism/discovery (flag patchwork_bloat_flag only if components are disconnected)", '
         '"patchwork_bloat_flag": false, '
         '"common_sense_counterexample": "minimal 2-point counterexample breaking a claimed law/bound/invariance; write \'none\' if none applies or it survives", '
+        '"ai_slop_risk": "low|medium|high", "ai_slop_tells": ["exact quote or caption/layout readability tell if medium/high"], '
         '"strengths": [...], "weaknesses": [...], '
         '"buried_assets": ["verified result/insight hidden in appendix or weak clause that deserves promotion"], '
         '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
@@ -435,19 +437,20 @@ def build_compare_prompt(text_a: str, text_b: str, *, venue: str = "ICML", focus
         else "No compiled PDF page images were staged; compare texts only and note that figures were not visually inspected.\n"
     )
     return (
-        f"Blind side-by-side {venue} comparison of Manuscript A vs Manuscript B. Prefer readable clinical precision AND strict factual soundness (penalize both hype and dense jargon).\n"
+        f"Blind side-by-side {venue} comparison of Manuscript A vs Manuscript B. Prefer readable clinical precision AND strict factual soundness (penalize hype, dense jargon, caption walls, and AI-slop phrasing).\n"
         f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}"
-        "Answer four explicit checks regardless of winner:\n"
+        "Answer five explicit checks regardless of winner:\n"
         "- `simpler`: which draft conveys the same findings & evidence with less length, fewer caveats/terms, or fewer side-tables (`A|B|same`; pick `same` if the shorter draft dropped real evidence).\n"
         "- `soundness_regression_in`: which draft lost correctness, dropped a needed control/scope bound, or claimed more than its evidence supports (`none|A|B`).\n"
         "- `contribution_salience_winner`: which draft makes the verified central discovery/contribution sharper and more memorable WITHOUT inflating claims (`A|B|tie`).\n"
         "- `contribution_dilution_in`: which draft diluted or buried its verified core contribution via defensive caveats or timid hedging (`none|A|B`).\n"
+        "- `ai_slop_in`: which draft reads noticeably more AI-generated (buzzword soup, mechanical transitions, caption walls) (`none|A|B`).\n"
         f"{_taste_header()}"
         f"{f'Focus: {focus}' if focus else ''}\n"
         "Return STRICT JSON only:\n"
         '{"winner": "A|B|tie", "soundness_winner": "A|B|tie", "clarity_winner": "A|B|tie", '
         '"contribution_salience_winner": "A|B|tie", "contribution_dilution_in": "none|A|B", '
-        '"soundness_regression_in": "none|A|B", "simpler": "A|B|same", "reasons": [...], "sources_consulted": [...]}\n\n'
+        '"soundness_regression_in": "none|A|B", "ai_slop_in": "none|A|B", "simpler": "A|B|same", "reasons": [...], "sources_consulted": [...]}\n\n'
         f"=== MANUSCRIPT A ===\n{text_a}\n\n=== MANUSCRIPT B ===\n{text_b}\n=== END ==="
     )
 
@@ -727,7 +730,7 @@ def run_code_audit(
 ) -> dict:
     """Isolated blind audit (or incremental --recheck) of experiment code + results."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    primary = model or rds_profile.role_model("independent-reviewer", skill="paper-write")
+    primary = rds_profile.role_model(model, skill="paper-write") if model else rds_profile.role_model("independent-reviewer", skill="paper-write")
     prior_open: list[dict] | None = None
     diff_excerpt = ""
     if recheck_from is not None and recheck_from.is_file():
@@ -815,7 +818,7 @@ def run_panel(
     prior_summary: Path | None = None, archetype: str = "auto", timeout: int = 240, runner=None, dry_run: bool = False,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
-    primary = model or rds_profile.role_model("independent-reviewer", skill="paper-write")
+    primary = rds_profile.role_model(model, skill="paper-write") if model else rds_profile.role_model("independent-reviewer", skill="paper-write")
     personas = [("fair", primary, "primary")]
     lineage_info = None
     if cross_family or freeze:
@@ -920,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(m, ensure_ascii=False, indent=2))
         return 0
     out_dir = args.out_dir or rds_profile.make_isolated_dir("rds_review_")
-    model = args.model or rds_profile.role_model("independent-reviewer", skill="paper-write")
+    model = rds_profile.role_model(args.model, skill="paper-write") if args.model else rds_profile.role_model("independent-reviewer", skill="paper-write")
     if args.mode == "code-audit":
         code_dirs = list(args.code)
         if not code_dirs and args.target is not None:

@@ -329,11 +329,11 @@ def _cmd_cadence(rest: list[str]) -> int:
 
 def _cmd_fig(rest: list[str]) -> int:
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds fig <audit|compose|joint|set|html|tikz|views> [args...]")
+        print("Usage: rds fig <audit|compose|joint|set|readability|html|tikz|views> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
     argv_subs = {"audit": "audit_figure_taste", "tikz": "render_tikz"}
-    main_subs = {"compose": "compose_hybrid_figure", "joint": "joint_figure_audit", "set": "joint_figure_audit", "html": "render_html_svg", "views": "figure_views"}
+    main_subs = {"compose": "compose_hybrid_figure", "joint": "joint_figure_audit", "set": "joint_figure_audit", "readability": "pdf_visual_readability", "html": "render_html_svg", "views": "figure_views"}
     if sub in argv_subs:
         return _run_argv_main(_load_skill("paper-figure-craft", argv_subs[sub]), f"{argv_subs[sub]}.py", tail)
     if sub in main_subs:
@@ -502,16 +502,19 @@ def _cmd_verify(rest: list[str]) -> int:
             checks_run.append("figure_manifest")
             errors.extend(f"figure_manifest: {e}" for e in (fm_res.get("errors") or []))
             warnings.extend(f"figure_manifest: {w}" for w in (fm_res.get("warnings") or []))
+        eff_pdf = target if (target and target.is_file() and target.suffix.lower() == ".pdf") else (Path(ws["pdf"]) if ws.get("pdf") else None)
+        if eff_pdf and eff_pdf.is_file():
+            pr = _load_skill("paper-figure-craft", "pdf_visual_readability").check_pdf_readability(eff_pdf)
+            if not pr.get("skipped"):
+                checks_run.append("pdf_readability")
+                errors.extend(f"pdf_readability: {e}" for e in (pr.get("errors") or []))
+                warnings.extend(f"pdf_readability: {w}" for w in (pr.get("warnings") or []))
         if stage or since_ref or ws.get("polish_snapshot"):
             checks_run.append(f"stage_diff({stage or 'language'})")
             pd = _load_skill("paper-write", "polish_diff")
             try:
-                if since_ref:
-                    dres = pd.compare_git_ref(paper_target, since_ref, stage=stage or "language")
-                elif ws.get("polish_snapshot"):
-                    dres = pd.check_polish_snapshot(paper_target, Path(ws["polish_snapshot"]), stage=stage or "language")
-                else:
-                    dres = pd.compare_git_ref(paper_target, "HEAD", stage=stage or "language")
+                st = stage or "language"
+                dres = pd.compare_git_ref(paper_target, since_ref or "HEAD", stage=st) if (since_ref or not ws.get("polish_snapshot")) else pd.check_polish_snapshot(paper_target, Path(ws["polish_snapshot"]), stage=st)
                 errors.extend(f"diff: {e}" for e in (dres.get("errors") or []))
                 warnings.extend(f"diff: {w}" for w in (dres.get("warnings") or []))
             except (OSError, RuntimeError, ValueError) as exc:
