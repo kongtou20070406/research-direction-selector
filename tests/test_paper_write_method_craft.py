@@ -261,5 +261,24 @@ def test_ai_slop_audit_deterministic_and_triage():
     assert triage["counts"]["ai_slop_flagged"] == 1
     assert "delve into the tapestry" in triage["ai_slop_tells"]
 
+    # 4. Inline-math soup in non-theory DL Method prose fires NARR-INLINE-MATH-SOUP; plain DL prose + theorem env stay clean
+    plain_method = (
+        "\\section{Method}\n"
+        "We divide an image into non-overlapping patches, mask a random subset, and encode only the visible tokens. "
+        "A lightweight decoder reconstructs the missing pixels from the latent representation and mask tokens.\n"
+        "\\begin{theorem}\nFor $a,b,c,d,e,f \\in \\mathbb{R}$, $\\sum_{i=1}^n x_i^2 = \\frac{1}{n}\\arg\\min_w \\|Xw-y\\|_2^2 + \\lambda\\|w\\|_2^2$.\\end{theorem}\n"
+    )
+    res_plain_m = paper_narrative_checks.check_narrative_texts([("plain_m.tex", plain_method)])
+    assert not any("NARR-INLINE-MATH-SOUP" in w for w in res_plain_m["warnings"])
+
+    math_soup_method = (
+        "\\section{Method}\n"
+        "Given $z_t$, $U_r$, $r$, $\\alpha_t$, $\\lambda$, and $J_k$, we project $\\Delta z = U_r \\alpha_t + \\sum_{i=1}^r \\gamma_i u_i$ onto the manifold. "
+        "Next, we evaluate $r_k$, $J_k$, $H_k$, $g_k$, $\\delta_k$, and $\\beta_k$ via $\\alpha^{(k+1)} = \\alpha^{(k)} - (J_k^\\top J_k + \\lambda I)^{-1} J_k^\\top r_k$. "
+        "Finally, we gate $e_k$, $c_k$, and $\\tau_k$ before updating the latent state.\n"
+    )
+    res_soup_m = paper_narrative_checks.check_narrative_texts([("soup_m.tex", math_soup_method)])
+    assert any("NARR-INLINE-MATH-SOUP" in w for w in res_soup_m["warnings"])
+
 
 

@@ -395,7 +395,7 @@ def build_prompt(
         f"You are an independent blind {venue} reviewer (persona={persona}, archetype={arch}). Evaluate ONLY the manuscript below.\n"
         f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}{_archetype_rubric_clause(arch, mode='review')}"
         "Apply readable clinical precision: flag both hype/overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete 4/6->5-6/6 amplification moves grounded strictly in evidence.\n"
-        "AI-slop & readability audit: inspect for LLM writing tells (buzzwords like delve/pivotal/seamlessly/paradigm shift, formulaic Furthermore/Moreover/em-dash chains, robotic 3-part symmetry, literal Chinese translations, or dense parenthetical caption walls) and report `ai_slop_risk` (`low|medium|high`) + concrete `ai_slop_tells` quotes.\n"
+        "AI-slop & readability audit: inspect for LLM writing tells (buzzwords like delve/pivotal/seamlessly/paradigm shift, formulaic Furthermore/Moreover/em-dash chains, robotic 3-part symmetry, pseudo-math prose stuffing inline `$...$` equations where plain DL language + 1-2 display equations read cleaner, literal Chinese translations, or dense parenthetical caption walls) and report `ai_slop_risk` (`low|medium|high`) + concrete `ai_slop_tells` quotes.\n"
         "Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` (the exact main claim it invalidates) and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
         f"{_taste_header()}"
         f"{f'Extra focus: {focus}' if focus else ''}\n"

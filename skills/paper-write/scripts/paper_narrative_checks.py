@@ -97,6 +97,12 @@ _AI_SLOP_EN_CLICHE_RE = re.compile(
 _AI_SLOP_OPENER_RE = re.compile(r"(?:^|[.!?]\s+)(?:Furthermore|Moreover|Additionally|Notably|Importantly|Crucially|Consequently),")
 _AI_SLOP_ZH_HARD_RE = re.compile(r"(?:深度赋能|显著赋能|范式转变|里程碑式|无缝衔接|全方位|打破了.{0,10}瓶颈|开辟了.{0,10}新范式)")
 _AI_SLOP_ZH_SOFT_RE = re.compile(r"(?:不仅如此|尤为重要的是|值得注意的是|总而言之|综上所述|前所未有|精准捕捉)")
+_INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)([^$\n]{1,180})(?<!\\)\$")
+_INLINE_EQ_OP_RE = re.compile(r"(?:=|\\sum|\\prod|\\int|\\frac|\\arg\\min|\\arg\\max|\\min_|\\max_)")
+_THEORY_ENV_RE = re.compile(
+    r"\\begin\{(equation|align|gather|multline|theorem|lemma|proposition|corollary|proof|definition)\*?\}.*?\\end\{\1\*?\}",
+    re.S,
+)
 
 
 def _allowed(code: str, allow: set[str], disabled: set[str]) -> bool:
@@ -328,6 +334,46 @@ def check_narrative_texts(
                 warnings,
                 "NARR-AI-SLOP-RHYTHM",
                 f"{rel}: AI-like prose rhythm ({', '.join(rhythm_reasons)}); vary sentence openings and strip formulaic transitions",
+            )
+
+        # Inline-math soup in non-theory DL prose (0/5 FP on MAE/ViT/ConvNeXt/ResNet/NeRF)
+        math_prose = _THEORY_ENV_RE.sub(" ", _TABLE_ENV_RE.sub(" ", clean))
+        math_prose = re.sub(r"(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]", " ", math_prose)
+        math_prose = re.sub(r"\\caption(?:\[[^\]]*\])?\{[^{}]*\}", " ", math_prose)
+        math_prose = re.sub(r"^\s*\\(?:(?:sub)*section\*?|paragraph\*?|label)\b[^\n]*$", "", math_prose, flags=re.M)
+        heavy6_sents = 0
+        long_eq_sents = 0
+        math_wall_paras = 0
+        for para in re.split(r"\n\s*\n", math_prose):
+            p = para.strip()
+            if len(p) < 160 or p.startswith("\\begin{"):
+                continue
+            sents = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", p) if len(s) >= 24]
+            if not sents:
+                continue
+            heavy3_in_para = 0
+            for s in sents:
+                ms = _INLINE_MATH_RE.findall(s)
+                if len(ms) >= 6:
+                    heavy6_sents += 1
+                if any(len(m) >= 48 and _INLINE_EQ_OP_RE.search(m) for m in ms):
+                    long_eq_sents += 1
+                if len(ms) >= 3:
+                    heavy3_in_para += 1
+            if len(sents) >= 3 and heavy3_in_para >= 3 and (heavy3_in_para / len(sents)) >= 0.65:
+                math_wall_paras += 1
+        im_reasons: list[str] = []
+        if heavy6_sents >= 2:
+            im_reasons.append(f"{heavy6_sents} sentences with >=6 inline $ spans")
+        if long_eq_sents >= 4:
+            im_reasons.append(f"{long_eq_sents} long inline equations (>=48 chars)")
+        if math_wall_paras >= 1:
+            im_reasons.append(f"{math_wall_paras} math-stuffed prose paragraph(s)")
+        if im_reasons:
+            _emit(
+                warnings,
+                "NARR-INLINE-MATH-SOUP",
+                f"{rel}: pseudo-math inline formula clutter ({', '.join(im_reasons)}); explain in natural language and lift only 1-3 key equations to display blocks",
             )
 
         # Prose breathing check (empirically calibrated on 8 pre-2023 classics: 0% FP)

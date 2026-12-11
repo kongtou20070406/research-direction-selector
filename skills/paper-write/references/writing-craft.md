@@ -13,8 +13,8 @@ Match framing to evidence — **reader need beats template, and Discovery rules 
 | Benchmark / Theory | Measurement gap or open question | Gap / question -> validated metric or bound -> payoff | Construct validity / tight example + checked assumptions |
 | Negative / Systems | Reasonable prior or measured bottleneck | Prior / bottleneck -> powered test or design -> gain | Tight null / end-to-end gain + component attribution |
 
-- **Accurate pitch (`Claim == Evidence`)**: State stakes before math; neither inflate (`Claim > Evidence`) nor undersell verified wins (`Claim < Evidence`). State cross-zero 95% CIs plainly as null.
-- **Gate 1 (Pitch)**: Run `rds pitch --archetype auto [--author-claim "..."] [--image fig1.png]` in an isolated temp dir before drafting the body; close `exhibit_gaps` first.
+- **Accurate pitch (`Claim == Evidence`)**: State stakes before math; never inflate or undersell verified wins. State cross-zero 95% CIs plainly as null.
+- **Gate 1 (Pitch)**: Run `rds pitch --archetype auto` in an isolated temp dir before drafting; close `exhibit_gaps` first.
 
 ## 2. Section-by-Section Craft
 
@@ -23,7 +23,7 @@ Order: `Abstract -> §1 Introduction -> §2 Setup -> §3 Method -> [§4 Theory] 
 - **Abstract (~150–200w)**: (1) problem & bottleneck, (2) plain-language mechanism/discovery, (3) 2–4 crisp headline anchors (`98%`, `+4.2%`, `1.7x lower`). Zero 4-decimal walls, raw CIs, or workflow labels (`Card N`). Never blur distinct baseline deltas into one rounded guess (`+4.2%` and `+3.7%` -> state both, not `"about 4% over both"`), and never write ambiguous `"1.7 times less"` (write `"1.7x lower"` or `"41% less"`).
 - **Title (Clinical Guardrail)**: **Method** papers put the method name upfront with plain mechanism nouns (`FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness`, `Mamba: Linear-Time Sequence Modeling with Selective State Spaces`). **Discovery** papers state the finding/tension directly (`Vision Transformers Need Registers`). Ban hype (`Beyond`, `Towards`, `Rethinking`, `Suffices`) in both.
 - **Introduction**: **Method** papers run one tight rope (paradigm value -> concrete prior structural failure -> `We introduce <Name>` as the literal flip -> 1-to-1 coupled components -> matched-budget wins; contribution bullets are optional and must use claim/mechanism headers, never `\textbf{Method.}` / `\textbf{Experiments.}`). **Discovery** papers run belief/anomaly -> operational measure -> causal control -> boundary. **Hard bans**: never stuff `>= 3` negative/zero constraints into a wooden checklist central question (*"Without A, B, and C, can X do Y?"*), and never leak internal lab slogans (*"no longer four patches, a mirroring axiom"*) into prose. Keep 4-decimal tables and 95% CIs in Experiments.
-- **Setup, Method & Optional Theory**: One symbol per meaning; diagnose why prior designs fail before Eq. 1; keep **1–2 numbered equations** without coined parenthetical titles. Theory: 1–2 sentences of intuition, `<= 5` active symbols, `<= 5`-step sketch.
+- **Setup, Method & Optional Theory**: **DL paper, not math monograph** — explain modules in plain words first (MAE 94% / ViT 92% zero-math); lift only **1–3 key equations** to display blocks without coined titles, never stuff inline `$...$` equations into prose. Theory: intuition first, `<= 5` symbols, `<= 5`-step sketch.
 - **Experiments, Captions & Limitations**: Matched **3-seed IEEE FP32** in Main Text; mark `↑`/`↓`, denominators, paired 95% CIs, and honest baseline wins. **Captions (`<= 60`w, `<= 3` non-panel parens)**: 1 bold takeaway + 1 plain clause per panel; never recite plotted bar numbers or dump hardware/stat shorthand (`L4`, `ns`, `+3/-0`, `0.022->0.006`). State protocol **once** in Setup and limits **once** in Limitations.
 
 ## 3. Direct Sentences & Independent Chinese Prose
