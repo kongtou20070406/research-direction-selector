@@ -35,7 +35,7 @@ def _load(rel: str, name: str):
     return mod
 
 
-pp = _load("scripts/proxy_probe.py", "v713_proxy_probe")
+pp = _load("extras/ops/proxy_probe.py", "v713_proxy_probe")
 rds_cli = _load("scripts/rds_cli.py", "v713_rds_cli")
 
 

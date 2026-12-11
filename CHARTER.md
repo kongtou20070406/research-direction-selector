@@ -23,7 +23,7 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 
 ### Rule 2 — Hard Size, Context & Single-Source Budgets (Mechanically Enforced in CI)
 - **Context budgets:** `AGENTS.md <= 60` lines; every `skills/*/SKILL.md <= 60` lines (hard cap `80`); each skill's `triggers.json` `must_read <= 2` files and total UTF-8 size `<= 12 KB` (`12,288` bytes).
-- **Module size budget:** New or refactored Python modules under `scripts/`, `skills/*/scripts/`, and `extras/` target `<= 600` lines and must not exceed `1,000` lines without splitting into cohesive submodules. Legacy exceptions reside solely in the shrinking `_LEGACY_LINE_CAP_ALLOWLIST` in `tests/test_doc_hygiene.py` — never add new entries or raise existing ceilings.
+- **Module size budget:** New or refactored Python modules under `scripts/`, `skills/*/scripts/`, and `extras/` target `<= 600` lines and must not exceed `1,000` lines without splitting into cohesive submodules. `_LEGACY_LINE_CAP_ALLOWLIST` in `tests/test_doc_hygiene.py` is `0` entries — never re-add legacy exceptions.
 - **Single source of truth (zero copy-pasted parsers or regexes):**
   - LaTeX layout & prose preservation -> `skills/latex-typeset/scripts/layout_audit.py`
   - Process/workflow leak scanning -> `skills/paper-write/scripts/process_leak.py`
@@ -71,16 +71,17 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 ## 4. Canonical CLI Reference (Verified in CI by `tests/test_doc_hygiene.py`)
 
 ```bash
-# 0. AI-first tool belt (`rds` CLI — Core 5 Obelisk-style verbs first; all specialist verbs directly callable)
+# 0. AI-first tool belt (global `rds` CLI via `rds ops install-cli` — Core 6 Obelisk-style verbs first; all specialist verbs directly callable)
 rds status --ai [--all]             # 10-second Decision Card pulse synced with `.rds/hub_state.json` (same source as HTML/MD)
 rds frontier <list|add|scan|check|digest|pulse|align> # External frontier timeline, 14d staleness, anti-reinvention check, async digest, pulse & standing-on-shoulders aligner
-rds timeline [show|add|digest]      # Rolling 72h dual-track timeline (external frontier + internal pivots, artifacts, Colab & async digest)
-rds eta <set|done|status> [args...] # First-ETA milestone slip ledger (flags SLIP >10% vs first ETA & OVERDUE)
+rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
 rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit
 rds review [--mode pitch|review|freeze|code-audit] [--compare [old]] [--with-paper] [--blank] # True-isolated blind review & 3->5 ratchet
+rds ops <install-cli|resources|colab|hub|quota|proxy|doctor|sync|…> # Grouped infra/ops entry (global PATH shim + ops routing; all direct aliases stay 100% compatible)
+rds timeline [show|add|digest]      # Rolling 72h dual-track timeline (external frontier + internal pivots, artifacts, Colab & async digest)
+rds eta <set|done|status> [args...] # First-ETA milestone slip ledger (flags SLIP >10% vs first ETA & OVERDUE)
 rds hub [--vault DIR] [--open]      # Compile canonical `.rds/hub_state.json` -> pure-overwrite Obsidian MD (`00-科研总览.md`, per-project `00-总览`) + HTML cockpit
 rds taste [-q QUERY] [--compact]    # Show primary-source Scientific Taste Constitution + un-truncated empirical anchors
-rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (wraps dispatch_gpt; read-only default)
 rds flow <falsify|split|verify|panel|map> # Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
 rds program <check|rollup|split|seal-run|align|calibrate> # 4-state proposition DAG, GOAL split, north-star drift align & sealed run_spec (`--eval-file`)
 rds probe [--train/--eval|--check-stall-history] # Data shortcut, tuning-stall, OOF & TABLE_PLAN probe
@@ -93,7 +94,7 @@ rds share [args...]                 # Export/verify lightweight collaborator sha
 rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)
 rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS alerts, advisory default + 429 failover)
-rds proxy [list|switch|heal] [--ai] # Clash/Mihomo per-domain route tracer & opt-in Selector node switcher/healer
+rds proxy [list|switch|heal] [--ai] # Clash/Mihomo per-domain route tracer & opt-in Selector node switcher/healer (`extras/ops/proxy_probe.py`)
 rds pitch [--author-claim "..."] [--image fig1.png] # Gate 1: Page-1 cold-read pitch alignment check
 rds polish-start && rds polish-check --stage language --compare --json # Stage-locked fact check + 3->5 blind A/B compare
 rds gate [--fix] [--no-sorry]       # Deterministic manuscript, bib, unescaped %, host-path & PDF hygiene gate

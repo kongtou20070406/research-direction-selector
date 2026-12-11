@@ -20,6 +20,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -541,6 +542,58 @@ def upgrade_local_profile(
     return "upgraded", target.resolve(), added
 
 
+def install_global_cli_shim(
+    repo: Path = REPO,
+    bin_dir: Path | None = None,
+    *,
+    home: Path | None = None,
+    platform_name: str | None = None,
+    python_exe: str | None = None,
+) -> dict:
+    """Install a portable global `rds` CLI shim into ~/.local/bin (Windows .cmd / POSIX sh)."""
+    h = Path(home) if home is not None else Path.home()
+    target_dir = Path(bin_dir) if bin_dir is not None else (h / ".local" / "bin")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    is_win = (platform_name if platform_name is not None else os.name) == "nt"
+    py = str(python_exe or sys.executable)
+    cli_path = str((Path(repo).resolve() / "scripts" / "rds_cli.py"))
+    if is_win:
+        shim = target_dir / "rds.cmd"
+        body = f'@echo off\r\nset PYTHONDONTWRITEBYTECODE=1\r\n"{py}" -E -s -X utf8 -B "{cli_path}" %*\r\n'
+        shim.write_bytes(body.encode("utf-8"))
+    else:
+        shim = target_dir / "rds"
+        body = (
+            "#!/usr/bin/env sh\n"
+            "export PYTHONDONTWRITEBYTECODE=1\n"
+            f"exec {shlex.quote(py)} -E -s -X utf8 -B {shlex.quote(cli_path)} \"$@\"\n"
+        )
+        shim.write_text(body, encoding="utf-8", newline="\n")
+        try:
+            shim.chmod(0o755)
+        except OSError:
+            pass
+    raw_path = os.environ.get("PATH", "")
+    norm_target = os.path.normcase(str(target_dir.resolve()))
+    on_path = any(
+        os.path.normcase(str(Path(p).expanduser().resolve())) == norm_target
+        for p in raw_path.split(os.pathsep)
+        if p.strip()
+    )
+    hint = (
+        f"add {target_dir} to your PATH to run `rds` from any directory"
+        if not on_path
+        else f"`rds` is ready on PATH ({shim})"
+    )
+    return {
+        "ok": True,
+        "shim_path": str(shim),
+        "bin_dir": str(target_dir),
+        "on_path": on_path,
+        "hint": hint,
+    }
+
+
 def _bootstrap_default_skill_dirs(home: Path, *, allow_host_cli_probe: bool) -> list[Path]:
     created: list[Path] = []
     targets = [home / d for d in AGENT_DIRS if (home / Path(d).parts[0]).is_dir()]
@@ -655,13 +708,19 @@ def run_setup(
     elif not steps:
         print("skills: no agent skill folder found yet; create e.g. ~/.claude/skills then rerun `python scripts/bootstrap.py setup --yes`")
 
+    cli_shim = None
+    if apply_links:
+        cli_shim = install_global_cli_shim(repo=repo, home=h)
+        status_note = "on PATH" if cli_shim["on_path"] else f"add {cli_shim['bin_dir']} to PATH"
+        print(f"cli: installed {cli_shim['shim_path']} ({status_note})")
+
     if chosen_preset == "full":
         print("optional hooks (add to your agent settings if desired):")
         print(f"  UserPromptSubmit -> python {(repo / 'scripts/skill_router.py').as_posix()} claude")
         print(f"  PreInvocation    -> python {(repo / 'scripts/skill_router.py').as_posix()} agy")
 
     vault_hint = f" --vault {chosen_vault.as_posix()}" if chosen_vault else ""
-    print(f"next: python scripts/bootstrap.py --init-project path/to/your-project --mode probe{vault_hint}")
+    print(f"next: rds init path/to/your-project --mode probe{vault_hint}")
     install_ok = all(r["ok"] for r in extra_results) and all(
         r["ok"] or r["action"] == "skipped-prerequisite" for r in companion_results
     )
@@ -671,6 +730,7 @@ def run_setup(
         "detected_provider": env.get("detected_provider", "codex"),
         "profile_state": profile_state,
         "profile_path": str(profile_file) if profile_file else "",
+        "cli_shim": cli_shim,
         "extras": extra_results,
         "companions": companion_results,
         "steps": len(steps),

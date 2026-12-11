@@ -72,9 +72,13 @@ def _check_taste() -> tuple[str, str]:
 def _check_env(*, detailed: bool = False) -> tuple[str, str]:
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     backend = rds_profile.detect_provider_backend()
-    tools = ("proofline", "obelisk", "cadence", "pi", "xelatex", "gh") if detailed else ("proofline", "obelisk", "cadence", "pi")
+    tools = ("rds", "proofline", "obelisk", "cadence", "pi", "xelatex", "gh") if detailed else ("rds", "proofline", "obelisk", "cadence", "pi")
     statuses = []
     for c in tools:
+        if c == "rds":
+            ok = bool(shutil.which("rds"))
+            statuses.append("rds=OK" if ok else "rds=missing(run `rds ops install-cli`)")
+            continue
         if c == "proofline":
             ok = bool(shutil.which("proofline") or importlib.util.find_spec("proofline"))
         elif c == "cadence":
