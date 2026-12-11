@@ -55,6 +55,13 @@ Measured directly from arXiv LaTeX sources (excluding panel markers `(a)/(b)/(le
 - **ConvNeXt (2022) §2 Ablation Roadmap Opener** — *transparent step-by-step experimental narrative*:
   > In this section, we provide a trajectory going from a ResNet to a ConvNet that bears a resemblance to Transformers... At a high level, our explorations are directed to investigate and follow different levels of designs from a Swin Transformer while maintaining the network's simplicity as a standard ConvNet. Our starting point is a ResNet-50 model.
 
+**Empirical inline-math restraint in landmark DL Methods** (main body outside tables/display equations):
+- **MAE (2021)**: **94.1%** zero-math sentences (`0.06 $/sent`, 0 equations in §3 Approach — Masking, Encoder, Decoder, Target are all pure plain English).
+- **ViT (2020)**: **92.4%** zero-math sentences (`0.16 $/sent`; puts all 4 defining equations in one display block Eq. 1–4 and writes the rest in plain English).
+- **ConvNeXt (2022)**: **86.2%** zero-math sentences (`0.36 $/sent`, 0 long inline formulas).
+- **ResNet (2015)**: **80.7%** zero-math sentences (`0.26 $/sent`; only 2 defining residual display equations in §3).
+- **Rule of thumb**: Never write a PyTorch forward pass as a 6-symbol inline-math sentence. Say it in plain words; reserve display equations for the 1–3 core operators/losses.
+
 ## 4. Caption Anti-Slop Contrast (AI Soup -> Pre-2023 Human Standard)
 
 - **AI-Slop Caption (160w, 13 non-panel parens, 26 nums — BLOCKED by `CAPTION-UNREADABLE-SOUP`)**:

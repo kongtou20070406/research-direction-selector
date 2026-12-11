@@ -37,6 +37,7 @@ Every landmark method paper runs a single tight causal rope from sentence 1 of t
 
 1. **Ban checklist central questions**: Never stuff `>= 3` negative or zero-constraint clauses into a wooden `"Without A, B, and C, can X achieve Y?"` question. Landmark method papers state the structural failure directly and introduce the mechanism.
 2. **Ban internal-insight lecturing & novelty boasting**: Never write `"our design is not a collection of tricks, but a unified axiom"` or `"for the first time / novel framework"` in Abstract, Intro, or Conclusion. Establish novelty by crisp contrast against a named prior assumption, credit borrowed building blocks in the same sentence (*"following ..."*), and attribute empirical gains to the named mechanism (*"We attribute this gain to ..."*).
+3. **Natural-language Method first (no pseudo-math inline soup)**: We write deep learning papers, not math monographs. Across landmark DL papers, 81%–94% of main-body sentences contain **zero** inline math (MAE 94.1%, ViT 92.4%, ConvNeXt 86.2%, ResNet 80.7%). Write design choices, tensor flow, and intuition in plain words; lift ONLY the **1–3 defining update/loss equations** into standalone display blocks (`equation`/`align`) and unpack them calmly underneath. Never cram `>= 5` inline `$...$` fragments or multi-operator equations (`=`, `\sum`, `\frac`, `\arg\min`) inside running prose, and never invent single-use symbols for concepts that plain words name better.
 
 ### Landmark Method Opening Blueprints (Verified Published Patterns)
 
