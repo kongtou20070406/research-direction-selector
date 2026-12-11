@@ -1,0 +1,632 @@
+"""Automated External Frontier Brain: cross-subfield query expansion, live literature grounding, and non-blocking Hook injection.
+
+Portable & opt-in: disabled by default when `profile.json -> frontier_alignment.enabled` is unset/false.
+When enabled, runs the user's configured `frontier-worker` behind a 3-step grounded pipeline:
+  1. Cross-subfield query expansion (translating internal jargon into venue terminology).
+  2. Live arXiv/OpenAlex/S2 retrieval + local frontier/KB anti-reinvention lookup.
+  3. Grounded anti-silo synthesis (SOTA horizon, originality/collision audit, must-cite baselines
+     with venue+year, unifying lens, and actionable transfers) with strict ID anti-hallucination filter.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+sys.dont_write_bytecode = True
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import rds_frontier  # noqa: E402
+import rds_frontier_worker as fw  # noqa: E402
+import rds_profile  # noqa: E402
+
+DEFAULT_ALIGNMENT_CFG: dict[str, Any] = {
+    "enabled": False,
+    "auto_spawn": True,
+    "days": 365,
+    "max_papers": 10,
+    "cooldown_sec": 300,
+    "ttl_hours": 12.0,
+    "auto_save_papers": True,
+}
+
+# Trigger regex covering the 4 core anti-silo moments:
+# (1) new mechanism/architecture/loss, (2) stuck/bottleneck/cross-field search,
+# (3) originality/prior-art/baseline venue-year audit, (4) unifying thesis / paper positioning.
+_TRIGGER_RE = re.compile(
+    r"(?:"
+    r"新架构|新机制|新方法|新损失|改模型|改架构|设计.{0,6}(?:模块|算子|损失|框架|方法)|"
+    r"立项|开题|换路线|换方向|破局|卡住|瓶颈|怎么提分|没过\d+|"
+    r"学界|前沿|最新进展|闭门造车|先例|撞车|有没有人做过|查文献|找研究|找缺口|邻近领域|流形学习|表征学习|"
+    r"原创|原创贡献|相关工作|强基线|顶会|大发现|碎片|融合|升维|"
+    r"\b(?:new\s+(?:architecture|mechanism|loss|method|framework)|"
+    r"propose\s+(?:a|an|our)|state\s+of\s+the\s+art|\bsota\b|prior\s+art|"
+    r"recent\s+papers?|related\s+work|literature|novelty|originality|"
+    r"bottleneck|pivot|stuck|baseline|unifying|iclr|icml|neurips|acl|emnlp|cvpr)\b"
+    r")",
+    re.I,
+)
+_SKIP_NOISE_RE = re.compile(r"^\s*(?:git\s|gh\s|pytest\b|/compact\b|rds\s+sync\b|ok\b|yes\b|no\b|[ab12]\s*$)", re.I)
+
+
+def alignment_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
+    raw = prof.get("frontier_alignment")
+    cfg = dict(DEFAULT_ALIGNMENT_CFG)
+    if isinstance(raw, dict):
+        for k in DEFAULT_ALIGNMENT_CFG:
+            if k in raw and raw[k] is not None:
+                cfg[k] = raw[k]
+    cfg["enabled"] = bool(cfg["enabled"])
+    cfg["auto_spawn"] = bool(cfg["auto_spawn"])
+    cfg["auto_save_papers"] = bool(cfg["auto_save_papers"])
+    try:
+        cfg["days"] = max(7, int(cfg["days"]))
+    except (TypeError, ValueError):
+        cfg["days"] = 365
+    try:
+        cfg["max_papers"] = max(3, min(25, int(cfg["max_papers"])))
+    except (TypeError, ValueError):
+        cfg["max_papers"] = 10
+    try:
+        cfg["cooldown_sec"] = max(10, int(cfg["cooldown_sec"]))
+    except (TypeError, ValueError):
+        cfg["cooldown_sec"] = 300
+    try:
+        cfg["ttl_hours"] = max(0.5, float(cfg["ttl_hours"]))
+    except (TypeError, ValueError):
+        cfg["ttl_hours"] = 12.0
+    return cfg
+
+
+def should_trigger_alignment(prompt: str) -> bool:
+    txt = (prompt or "").strip()
+    if len(txt) < 8 or _SKIP_NOISE_RE.search(txt):
+        return False
+    return bool(_TRIGGER_RE.search(txt))
+
+
+def _offload_stats_path() -> Path:
+    custom = os.environ.get("RDS_QUOTA_CACHE_DIR", "").strip()
+    base = Path(custom).expanduser() if custom else (Path.home() / ".cache" / "rds")
+    return base / "offload_stats.jsonl"
+
+
+def record_offload_event(kind: str, model: str, *, transport: str = "", meta: dict[str, Any] | None = None) -> None:
+    if not model or "PYTEST_CURRENT_TEST" in os.environ and not os.environ.get("RDS_QUOTA_CACHE_DIR"):
+        return
+    p = _offload_stats_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "ts": _dt.datetime.now().isoformat(timespec="seconds"),
+            "kind": kind,
+            "model": model,
+            "transport": transport,
+            **(meta or {}),
+        }
+        with p.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def summarize_offload_stats(days: int = 7) -> dict[str, Any]:
+    p = _offload_stats_path()
+    if not p.is_file():
+        return {"total": 0, "days": days, "by_model": {}, "by_kind": {}}
+    cutoff = _dt.datetime.now() - _dt.timedelta(days=max(1, int(days)))
+    by_model: dict[str, int] = {}
+    by_kind: dict[str, int] = {}
+    total = 0
+    try:
+        for line in p.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            ts_raw = str(obj.get("ts") or "")
+            try:
+                ts = _dt.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                if ts.tzinfo is not None:
+                    ts = ts.astimezone().replace(tzinfo=None)
+                if ts < cutoff:
+                    continue
+            except ValueError:
+                pass
+            m = str(obj.get("model") or "unknown").strip() or "unknown"
+            k = str(obj.get("kind") or "other").strip() or "other"
+            by_model[m] = by_model.get(m, 0) + 1
+            by_kind[k] = by_kind.get(k, 0) + 1
+            total += 1
+    except OSError:
+        pass
+    return {"total": total, "days": days, "by_model": by_model, "by_kind": by_kind}
+
+
+def _trim_clean(text: str, limit: int) -> str:
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if len(s) <= limit:
+        return s
+    cut = s[: limit - 1].rsplit(" ", 1)[0] if " " in s[: limit - 1] else s[: limit - 1]
+    return (cut if len(cut) >= limit // 2 else s[: limit - 1]).rstrip(" ,;:") + "…"
+
+
+def _align_latest_path(root: Path) -> Path:
+    return root / ".rds" / "frontier_align_latest.json"
+
+
+def _align_status_path(root: Path) -> Path:
+    return root / ".rds" / "frontier_align_status.json"
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            code = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return bool(ok and code.value == 259)  # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _fallback_queries(query: str, ctx: str) -> list[str]:
+    q = (query or "").strip()
+    out = [q] if q else []
+    ascii_terms = re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", f"{q} {ctx[:400]}")
+    stop = {"the", "and", "for", "with", "that", "this", "from", "our", "use", "using", "via", "into", "goal", "md"}
+    uniq = [t for t in dict.fromkeys(ascii_terms) if t.lower() not in stop]
+    if len(uniq) >= 3:
+        cand = " ".join(uniq[:6])
+        if cand.lower() != q.lower():
+            out.append(cand)
+    return out[:3] or ["machine learning reasoning"]
+
+
+def _expand_queries(
+    query: str,
+    ctx: str,
+    target: dict[str, str],
+    *,
+    root: Path,
+    caller: Callable[..., tuple[str, str]] | None = None,
+) -> tuple[list[str], str]:
+    """Step 1: Translate internal jargon into 2-3 cross-subfield academic search queries."""
+    if target.get("transport") == "deterministic" and caller is None:
+        return _fallback_queries(query, ctx), ""
+    prompt = (
+        "Translate this research question/bottleneck into 3 concise English academic search queries "
+        "(2-4 keywords each, optimized for arXiv/OpenAlex/Semantic Scholar boolean AND matching). "
+        "Include adjacent subfields that may have studied the same structural problem under different names.\n"
+        f"Question/Mechanism: {query[:600]}\n"
+        + (f"Project Context:\n{ctx[:900]}\n" if ctx else "")
+        + 'Output ONLY JSON: {"queries": ["query 1", "query 2", "query 3"]}'
+    )
+    fn = caller or fw._call_llm_text
+    raw, err = fn(prompt, target, cwd=root, timeout=60, max_tokens=None)
+    parsed = fw._extract_json_payload(raw) if raw else None
+    queries: list[str] = []
+    if isinstance(parsed, dict) and isinstance(parsed.get("queries"), list):
+        for item in parsed["queries"]:
+            s = str(item or "").strip()
+            if s and s not in queries:
+                queries.append(s[:120])
+    if not queries:
+        queries = _fallback_queries(query, ctx)
+    return queries[:3], err
+
+
+def _deterministic_alignment(query: str, candidates: list[dict[str, Any]], anti_re: dict[str, Any]) -> dict[str, Any]:
+    top = candidates[:4]
+    if top:
+        horizon = "; ".join(f"{c['id']} ({c.get('date', '')[:4]}): {c['title'][:75]}" for c in top[:2])
+        risk = "medium" if len(top) >= 3 else "low"
+        baselines = [{"id": c["id"], "title": c["title"][:90], "venue_year": c.get("date", "")[:4] or "recent", "why": "Top lexical match from live scan"} for c in top[:3]]
+    else:
+        horizon = "No live candidate papers fetched (offline/empty scan); inspect local frontier ledger."
+        risk = "low"
+        baselines = []
+    kb_n = len(anti_re.get("internal_kb_matches") or [])
+    return {
+        "sota_horizon": horizon,
+        "collision_risk": risk,
+        "originality_audit": f"Offline fallback matched {len(candidates)} live candidates and {kb_n} local KB entries for '{query[:80]}'.",
+        "must_cite_baselines": baselines,
+        "unifying_lens": "",
+        "actionable_transfers": [f"Compare against {b['id']} ({b['venue_year']}) before scaling." for b in baselines[:2]],
+        "new_papers_to_save": [],
+    }
+
+
+def align_frontier(
+    query: str,
+    *,
+    project_root: Path | None = None,
+    days: int = 365,
+    max_papers: int = 10,
+    model: str = "",
+    auto_save: bool = True,
+    dry_run: bool = False,
+    profile: dict[str, Any] | None = None,
+    fetcher: Callable[..., dict[str, Any]] | None = None,
+    caller: Callable[..., tuple[str, str]] | None = None,
+    allow_network: bool = True,
+) -> dict[str, Any]:
+    """Run 3-step grounded External Frontier Alignment and persist `.rds/frontier_align_latest.json`."""
+    root = (project_root or Path.cwd()).resolve()
+    prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
+    target = fw.resolve_worker_target(model=model, profile=prof, allow_network=allow_network)
+    now_iso = _dt.datetime.now().isoformat(timespec="seconds")
+    st_path = _align_status_path(root)
+    if not dry_run:
+        fw._write_json(st_path, {"kind": "align", "status": "running", "pid": os.getpid(), "started_at": now_iso, "query": query[:200], "model": target["model"]})
+
+    ctx = fw._read_project_context(root)
+    expanded_queries, expand_err = _expand_queries(query, ctx, target, root=root, caller=caller)
+
+    # Step 2: Ground against real papers across expanded cross-subfield queries + local KB/frontier.
+    per_q = max(3, min(8, max_papers))
+    by_id: dict[str, dict[str, Any]] = {}
+
+    def _add_candidate(item: dict[str, Any], eq: str, default_src: str = "arxiv") -> None:
+        pid = rds_frontier.normalize_paper_id(str(item.get("id") or ""))
+        if not pid or pid in by_id:
+            return
+        by_id[pid] = {
+            "id": pid,
+            "title": str(item.get("title") or "")[:180],
+            "date": str(item.get("date") or "")[:10],
+            "summary": str(item.get("abstract") or item.get("summary") or item.get("finding") or "")[:360],
+            "url": str(item.get("url") or ""),
+            "source": str(item.get("source") or default_src),
+            "matched_query": eq,
+        }
+
+    if fetcher is not None:
+        for eq in expanded_queries:
+            try:
+                pack = fetcher(eq, days=days, max_papers=per_q, project_root=root)
+            except Exception:
+                continue
+            for item in (pack.get("unseen") or []) + (pack.get("already_known") or []):
+                _add_candidate(item, eq)
+                if len(by_id) >= max(max_papers, 12):
+                    break
+            if len(by_id) >= max(max_papers, 12):
+                break
+    elif allow_network:
+        def _fast_arxiv(eq: str) -> tuple[str, list[dict[str, Any]]]:
+            try:
+                rows = rds_frontier.fetch_arxiv_recent(eq, days=days, max_results=per_q, timeout=15)
+                if not rows:
+                    short_words = re.findall(r"[A-Za-z0-9_-]{2,}", eq)[:2]
+                    if len(short_words) >= 2 and " ".join(short_words).lower() != eq.lower():
+                        rows = rds_frontier.fetch_arxiv_recent(" ".join(short_words), days=days, max_results=per_q, timeout=15)
+                return eq, rows
+            except Exception:
+                return eq, []
+
+        with ThreadPoolExecutor(max_workers=min(3, max(1, len(expanded_queries)))) as ex:
+            for eq, rows in ex.map(_fast_arxiv, expanded_queries):
+                for item in rows:
+                    _add_candidate(item, eq)
+                    if len(by_id) >= max(max_papers, 12):
+                        break
+        if len(by_id) < 3 and expanded_queries:
+            try:
+                pack = rds_frontier.scan_external_frontier(expanded_queries[0], days=days, max_papers=per_q, project_root=root)
+                for item in (pack.get("unseen") or []) + (pack.get("already_known") or []):
+                    _add_candidate(item, expanded_queries[0])
+            except Exception:
+                pass
+
+    anti_re = rds_frontier.check_anti_reinvention(query, project_root=root)
+    for ext in (anti_re.get("external_matches") or [])[:5]:
+        pid = rds_frontier.normalize_paper_id(str(ext.get("id") or ""))
+        if pid and pid not in by_id:
+            by_id[pid] = {
+                "id": pid,
+                "title": str(ext.get("title") or "")[:180],
+                "date": str(ext.get("date") or "")[:10],
+                "summary": str(ext.get("finding") or "")[:360],
+                "url": str(ext.get("url") or ""),
+                "source": "local_frontier",
+                "matched_query": query,
+            }
+    candidates = list(by_id.values())[: max(max_papers, 12)]
+
+    # Step 3: Grounded anti-silo synthesis via frontier-worker (strict ID allowlist).
+    worker_error = expand_err
+    alignment: dict[str, Any] | None = None
+    if target.get("transport") != "deterministic" or caller is not None:
+        cand_blob = json.dumps(candidates, ensure_ascii=False)
+        kb_blob = json.dumps(
+            [{"id": k.get("id"), "kind": k.get("kind"), "statement": str(k.get("statement") or "")[:180]} for k in (anti_re.get("internal_kb_matches") or [])[:5]],
+            ensure_ascii=False,
+        )
+        synth_prompt = (
+            "You are an external academic horizon auditor preventing siloed research (闭门造车).\n"
+            f"Researcher Query / Proposal: {query[:700]}\n"
+            + (f"Project Context:\n{ctx[:1100]}\n" if ctx else "")
+            + f"Expanded Cross-Subfield Queries: {json.dumps(expanded_queries, ensure_ascii=False)}\n"
+            f"Verified Retrieved Papers (ONLY cite IDs from this list; if citing background prior not listed, mark '[prior-unverified]'):\n{cand_blob}\n"
+            f"Local KB Matches:\n{kb_blob}\n\n"
+            "Return ONLY valid JSON matching:\n"
+            '{"sota_horizon": "<1-2 concise sentences citing real IDs + venue/year + concrete result>", '
+            '"collision_risk": "low|medium|high", '
+            '"originality_audit": "<1-2 sentences: what already exists vs genuine novel delta>", '
+            '"must_cite_baselines": [{"id": "<exact candidate ID>", "title": "<short>", "venue_year": "<e.g. ICLR 2025 or arXiv 2025>", "why": "<1 sentence>"}], '
+            '"unifying_lens": "<1 sentence tying scattered project findings to the field open bottleneck>", '
+            '"actionable_transfers": ["<1-2 concrete primitives/benchmarks/falsifiers to borrow or test>"], '
+            '"new_papers_to_save": [{"id": "<exact candidate ID>", "finding": "<1-sentence concrete takeaway>", "impact": "anchor|threat|dead_end|reuse|gap"}]}'
+        )
+        fn = caller or fw._call_llm_text
+        raw, err = fn(synth_prompt, target, cwd=root, timeout=120, max_tokens=None)
+        if err:
+            worker_error = err
+        elif not (raw or "").strip():
+            worker_error = "empty_worker_content"
+        parsed = fw._extract_json_payload(raw) if raw else None
+        if isinstance(parsed, dict) and parsed.get("sota_horizon"):
+            risk = str(parsed.get("collision_risk") or "medium").lower().strip()
+            if risk not in ("low", "medium", "high"):
+                risk = "medium"
+            alignment = {
+                "sota_horizon": _trim_clean(str(parsed.get("sota_horizon") or ""), 520),
+                "collision_risk": risk,
+                "originality_audit": _trim_clean(str(parsed.get("originality_audit") or ""), 480),
+                "must_cite_baselines": [
+                    {
+                        "id": str(b.get("id") or "")[:40],
+                        "title": _trim_clean(str(b.get("title") or ""), 110),
+                        "venue_year": str(b.get("venue_year") or "")[:30],
+                        "why": _trim_clean(str(b.get("why") or ""), 200),
+                    }
+                    for b in (parsed.get("must_cite_baselines") or [])[:4]
+                    if isinstance(b, dict) and b.get("id")
+                ],
+                "unifying_lens": _trim_clean(str(parsed.get("unifying_lens") or ""), 340),
+                "actionable_transfers": [_trim_clean(str(x), 280) for x in (parsed.get("actionable_transfers") or [])[:3] if str(x).strip()],
+                "new_papers_to_save": parsed.get("new_papers_to_save") if isinstance(parsed.get("new_papers_to_save"), list) else [],
+            }
+    if alignment is None:
+        alignment = _deterministic_alignment(query, candidates, anti_re)
+
+    # Anti-hallucination hard filter: ONLY papers whose IDs were actually retrieved may be saved.
+    saved_ids: list[str] = []
+    rejected_hallucinated: list[str] = []
+    if auto_save and not dry_run:
+        tgt_file = rds_frontier.default_write_target("frontier", project_root=root, scope="auto", profile=prof)
+        for item in (alignment.get("new_papers_to_save") or [])[:5]:
+            if not isinstance(item, dict):
+                continue
+            pid = rds_frontier.normalize_paper_id(str(item.get("id") or ""))
+            if not pid:
+                continue
+            src = by_id.get(pid)
+            if src is None:
+                rejected_hallucinated.append(pid)
+                continue
+            if src.get("source") == "local_frontier":
+                continue
+            finding = str(item.get("finding") or src.get("summary") or "").strip()[:260]
+            raw_imp = str(item.get("impact") or "anchor").lower().strip()
+            imp_alias = {"high": "anchor", "collision": "threat", "medium": "reuse", "low": "reuse"}
+            impact = raw_imp if raw_imp in rds_frontier.VALID_IMPACTS else imp_alias.get(raw_imp, "anchor")
+            rds_frontier.add_frontier_entry(
+                tgt_file,
+                paper_id=pid,
+                title=src["title"],
+                finding=finding,
+                track=root.name,
+                date=src.get("date") or _dt.date.today().isoformat(),
+                impact=impact,
+                url=src.get("url") or "",
+            )
+            saved_ids.append(pid)
+
+    align_id = hashlib.sha256(f"{now_iso}:{query}:{len(candidates)}".encode("utf-8")).hexdigest()[:12]
+    record = {
+        "align_id": align_id,
+        "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "query": query[:300],
+        "query_sig": hashlib.sha256(query.strip().lower().encode("utf-8")).hexdigest()[:16],
+        "expanded_queries": expanded_queries,
+        "worker_model": target["model"],
+        "worker_transport": target["transport"],
+        "worker_reason": target["reason"],
+        "worker_error": worker_error,
+        "papers_considered": len(candidates),
+        "saved_ids": saved_ids,
+        "rejected_hallucinated_ids": rejected_hallucinated,
+        "alignment": alignment,
+    }
+    if not dry_run:
+        fw._write_json(_align_latest_path(root), record)
+        fw._write_json(st_path, {
+            "kind": "align", "status": "done", "pid": os.getpid(),
+            "finished_at": record["generated_at"], "align_id": align_id,
+            "query": query[:200], "model": target["model"], "papers": len(candidates), "saved": len(saved_ids),
+        })
+        record_offload_event("frontier_align", target["model"], transport=target["transport"], meta={"papers": len(candidates), "saved": len(saved_ids)})
+    return record
+
+
+def spawn_async_align(
+    query: str,
+    *,
+    project_root: Path | None = None,
+    days: int = 365,
+    max_papers: int = 10,
+    model: str = "",
+    auto_save: bool = True,
+) -> dict[str, Any]:
+    """Launch detached, windowless background `rds frontier align` (<15ms, never blocks hooks)."""
+    root = (project_root or Path.cwd()).resolve()
+    rds_dir = root / ".rds"
+    rds_dir.mkdir(parents=True, exist_ok=True)
+    log_path = rds_dir / "frontier_align_async.log"
+    cmd = [
+        sys.executable, "-E", "-s", "-X", "utf8", "-B",
+        str(SCRIPTS_DIR / "rds_frontier.py"), "align", query[:320],
+        "--days", str(days), "--max-papers", str(max_papers), "--root", str(root),
+    ]
+    if model:
+        cmd += ["--model", model]
+    if not auto_save:
+        cmd.append("--no-save")
+    kw: dict[str, Any] = {"cwd": str(root), "stdin": subprocess.DEVNULL, "env": dict(os.environ, PYTHONDONTWRITEBYTECODE="1")}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    else:
+        kw["start_new_session"] = True
+    with log_path.open("w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **kw)
+    info = {
+        "kind": "align",
+        "status": "running",
+        "pid": proc.pid,
+        "started_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "query": query[:200],
+        "log_path": str(log_path),
+    }
+    fw._write_json(_align_status_path(root), info)
+    return info
+
+
+def format_compact_brief(record: dict[str, Any], *, max_chars: int = 760) -> str:
+    al = record.get("alignment") or {}
+    if not al.get("sota_horizon"):
+        return ""
+    model = record.get("worker_model") or "frontier-worker"
+    gen = str(record.get("generated_at") or "")[:16].replace("T", " ")
+    risk = str(al.get("collision_risk") or "medium").upper()
+    lines = [
+        f"[外挂前沿大脑 · {model} · {gen} · 撞车风险={risk} · 实检 {record.get('papers_considered', 0)} 篇]",
+        f"- 学界进展：{al['sota_horizon']}",
+    ]
+    if al.get("originality_audit"):
+        lines.append(f"- 原创边界：{al['originality_audit']}")
+    bases = al.get("must_cite_baselines") or []
+    if bases:
+        b_str = "；".join(f"{b['id']}({b.get('venue_year') or 'recent'})" for b in bases[:3])
+        lines.append(f"- 必对照基线：{b_str}")
+    if al.get("unifying_lens"):
+        lines.append(f"- 升维视角：{al['unifying_lens']}")
+    transfers = al.get("actionable_transfers") or []
+    if transfers:
+        lines.append(f"- 可借鉴抓手：{transfers[0]}")
+    lines.append("（详情：`rds frontier align --latest`；立即重查：`rds frontier align \"<问题>\"`）")
+    txt = "\n".join(lines)
+    return txt[: max_chars - 1].rstrip() + "…" if len(txt) > max_chars else txt
+
+
+def _age_seconds(ts_raw: str) -> float | None:
+    if not ts_raw:
+        return None
+    try:
+        dt = _dt.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        return max(0.0, (_dt.datetime.now() - dt).total_seconds())
+    except ValueError:
+        return None
+
+
+def hook_frontier_brain(
+    prompt: str,
+    *,
+    cwd: Path,
+    profile: dict[str, Any] | None = None,
+    session_cache: dict[str, Any] | None = None,
+    same_prompt: bool = False,
+    allow_spawn: bool = True,
+    spawner: Callable[..., dict[str, Any]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Fast (<15ms) PreInvocation sidecar: injects fresh unseen alignment briefs & auto-spawns background refresh."""
+    cfg = alignment_config(profile)
+    if not cfg["enabled"]:
+        return "", {}
+
+    root = Path(cwd).resolve()
+    cache = session_cache if isinstance(session_cache, dict) else {}
+    updates: dict[str, Any] = {}
+    out_parts: list[str] = []
+
+    latest = _read_json(_align_latest_path(root))
+    latest_age = _age_seconds(str(latest.get("generated_at") or ""))
+    if latest and latest_age is not None and latest_age <= cfg["ttl_hours"] * 3600.0:
+        aid = str(latest.get("align_id") or "")
+        if aid and aid != cache.get("seen_align_id"):
+            brief = format_compact_brief(latest)
+            if brief:
+                out_parts.append(brief)
+                updates["seen_align_id"] = aid
+
+    if not same_prompt and should_trigger_alignment(prompt):
+        status = _read_json(_align_status_path(root))
+        st_age = _age_seconds(str(status.get("started_at") or status.get("finished_at") or ""))
+        running_alive = status.get("status") == "running" and _pid_alive(int(status.get("pid") or 0)) and (st_age is None or st_age < 300.0)
+        in_cooldown = st_age is not None and st_age < float(cfg["cooldown_sec"])
+        q_sig = hashlib.sha256(prompt.strip().lower().encode("utf-8")).hexdigest()[:16]
+        already_covered = bool(latest and latest.get("query_sig") == q_sig and latest_age is not None and latest_age <= cfg["ttl_hours"] * 3600.0)
+
+        if not running_alive and not in_cooldown and not already_covered:
+            in_pytest = ("PYTEST_CURRENT_TEST" in os.environ) and (spawner is None)
+            if cfg["auto_spawn"] and allow_spawn and not in_pytest:
+                try:
+                    spawn_fn = spawner or spawn_async_align
+                    spawn_fn(
+                        prompt.strip()[:300],
+                        project_root=root,
+                        days=cfg["days"],
+                        max_papers=cfg["max_papers"],
+                        auto_save=cfg["auto_save_papers"],
+                    )
+                    target = fw.resolve_worker_target(profile=profile, allow_network=False)
+                    out_parts.append(
+                        f"[外挂前沿大脑已后台启动 ({target['model']})] 正自动扩词并检索近 {cfg['days']} 天学界论文，"
+                        "完成后下回合自动注入结论（不阻塞当前回合；随时可 `rds frontier align --latest` 查看）。"
+                    )
+                except OSError:
+                    pass
+            elif not cfg["auto_spawn"]:
+                out_parts.append('[外挂前沿大脑提示] 涉及新机制/破局/原创性定位，建议先跑 `rds frontier align "<当前问题>"` 对齐近 12 月学界进展。')
+
+    return "\n\n".join(p for p in out_parts if p.strip()), updates

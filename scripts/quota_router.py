@@ -816,6 +816,15 @@ def main(argv: list[str] | None = None) -> int:
             print("  COOLDOWN : " + ", ".join(rep["active_cooldowns"]))
         for tier, info in rep["recommended"].items():
             print(f"  opt-in {tier:6s} -> {info['model']}  ({info['reason']})")
+        try:
+            import rds_frontier_align as _fa
+
+            off = _fa.summarize_offload_stats(days=7)
+            if off.get("total", 0) > 0:
+                parts = [f"{m}: {n} ({round(100 * n / off['total'])}%)" for m, n in sorted(off["by_model"].items(), key=lambda kv: -kv[1])[:4]]
+                print(f"  OFFLOAD 7d: {off['total']} runs — " + ", ".join(parts))
+        except Exception:
+            pass
     return 0
 
 
