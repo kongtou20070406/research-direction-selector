@@ -784,7 +784,7 @@ def main_frontier(argv: list[str] | None = None) -> int:
             if not rec:
                 print("FRONTIER ALIGN: no saved alignment yet for this project.")
                 return 0
-            print(json.dumps(rec, ensure_ascii=False, indent=2) if args.json else fa.format_compact_brief(rec, max_chars=2400))
+            print(json.dumps(rec, ensure_ascii=False, indent=2) if args.json else fa.format_compact_brief(rec, max_chars=3600))
             return 0
         if not (args.query or "").strip():
             print("rds frontier align: provide a query or pass --latest / --status", file=sys.stderr)
@@ -797,7 +797,7 @@ def main_frontier(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(rec, ensure_ascii=False, indent=2))
             return 0
-        print(fa.format_compact_brief(rec, max_chars=2400))
+        print(fa.format_compact_brief(rec, max_chars=3600))
         if rec.get("saved_ids"):
             print(f"  AUTO-SAVED -> frontier.jsonl: {', '.join(rec['saved_ids'])}")
         return 0

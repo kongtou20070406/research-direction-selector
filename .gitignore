@@ -10,3 +10,4 @@ dist/
 .agents/sessions.json
 .agents/.sessions.*.tmp
 .gate_cache/
+.rds/

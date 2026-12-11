@@ -270,6 +270,7 @@ def _deterministic_alignment(query: str, candidates: list[dict[str, Any]], anti_
         "field_relation": rel,
         "borrowable_primitives": borrow,
         "known_traps_to_skip": [],
+        "prior_weaknesses_and_our_edge": [],
         "open_gap_to_win": f"Offline fallback matched {len(candidates)} candidates and {kb_n} local KB entries for '{query[:80]}'.",
         "must_cite_baselines": baselines,
         "unifying_lens": "",
@@ -393,13 +394,15 @@ def align_frontier(
             f"Local KB Matches:\n{kb_blob}\n\n"
             "Focus on: (1) concrete building blocks we can directly borrow/combine to move faster & higher, "
             "(2) failure modes/traps recent work already exposed so we skip them, "
-            "(3) the exact open boundary where current papers stop and how our direction can push further, "
-            "(4) neutral differentiation & must-cite comparators (use impact='reuse'/'anchor'/'gap'/'dead_end' by default; reserve 'threat' ONLY for near-duplicates).\n"
+            "(3) concrete structural weaknesses or unmet assumptions in the retrieved papers and how our work can measurably beat them, "
+            "(4) the exact open boundary where current papers stop and how our direction can push further, "
+            "(5) neutral differentiation & must-cite comparators (use impact='reuse'/'anchor'/'gap'/'dead_end' by default; reserve 'threat' ONLY for near-duplicates).\n"
             "Return ONLY valid JSON matching:\n"
             '{"sota_horizon": "<1-2 concise sentences citing real IDs + venue/year + what the frontier has unlocked>", '
             '"field_relation": "extendable|complementary|overlapping", '
             '"borrowable_primitives": ["<1-3 specific operators/proofs/benchmarks/tricks from retrieved papers we can directly stand on or combine>"], '
             '"known_traps_to_skip": ["<1-2 concrete failure modes or dead ends already exposed by recent work>"], '
+            '"prior_weaknesses_and_our_edge": [{"paper_id": "<exact candidate ID>", "weakness": "<concrete structural limitation or failure regime>", "how_we_beat_it": "<exact mechanism or experiment by which we can do measurably better>"}], '
             '"open_gap_to_win": "<1-2 sentences: where retrieved work stops and how our mechanism can combine with or push past it>", '
             '"must_cite_baselines": [{"id": "<exact candidate ID>", "title": "<short>", "venue_year": "<e.g. ICLR 2025 or arXiv 2026>", "role": "shoulder|comparator|overlap", "why": "<1 sentence>"}], '
             '"unifying_lens": "<1 sentence tying scattered project findings to the field open structural question>", '
@@ -419,12 +422,22 @@ def align_frontier(
                 rel = {"high": "overlapping", "medium": "extendable", "low": "complementary"}.get(old_risk, "extendable")
             borrow_raw = parsed.get("borrowable_primitives") or parsed.get("actionable_transfers") or []
             traps_raw = parsed.get("known_traps_to_skip") or []
+            weak_raw = parsed.get("prior_weaknesses_and_our_edge") or []
             gap_raw = parsed.get("open_gap_to_win") or parsed.get("originality_audit") or ""
             alignment = {
                 "sota_horizon": _trim_clean(str(parsed.get("sota_horizon") or ""), 520),
                 "field_relation": rel,
                 "borrowable_primitives": [_trim_clean(str(x), 280) for x in borrow_raw[:3] if str(x).strip()],
                 "known_traps_to_skip": [_trim_clean(str(x), 260) for x in traps_raw[:2] if str(x).strip()],
+                "prior_weaknesses_and_our_edge": [
+                    {
+                        "paper_id": str(w.get("paper_id") or w.get("id") or "")[:40],
+                        "weakness": _trim_clean(str(w.get("weakness") or ""), 200),
+                        "how_we_beat_it": _trim_clean(str(w.get("how_we_beat_it") or ""), 220),
+                    }
+                    for w in weak_raw[:3]
+                    if isinstance(w, dict) and str(w.get("weakness") or "").strip() and str(w.get("how_we_beat_it") or "").strip()
+                ],
                 "open_gap_to_win": _trim_clean(str(gap_raw), 480),
                 "must_cite_baselines": [
                     {
@@ -570,6 +583,12 @@ def format_compact_brief(record: dict[str, Any], *, max_chars: int = 860) -> str
     traps = al.get("known_traps_to_skip") or []
     if traps:
         lines.append(f"- 可绕过暗坑：{traps[0]}")
+    weaks = al.get("prior_weaknesses_and_our_edge") or []
+    if weaks:
+        w_lim = 3 if max_chars >= 1500 else 1
+        for w in weaks[:w_lim]:
+            pid = f"{w['paper_id']} " if w.get("paper_id") else ""
+            lines.append(f"- 他人短板与超越：{pid}短板={w['weakness']} → 可做得更好={w['how_we_beat_it']}")
     gap = al.get("open_gap_to_win") or al.get("originality_audit") or ""
     if gap:
         lines.append(f"- 更进一步切口：{gap}")

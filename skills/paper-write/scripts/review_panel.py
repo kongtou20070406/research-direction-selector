@@ -345,6 +345,9 @@ def build_prompt(text: str, *, venue: str = "ICML", persona: str = "calibrated",
         "Return STRICT JSON only:\n"
         '{"score_6": 1-6, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
         '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
+        '"big_discovery_one_liner": "1-sentence stripped-down discovery (what genuinely new law/capability is established; flag if fragmented into unrelated small patches)", '
+        '"patchwork_bloat_flag": false, '
+        '"common_sense_counterexample": "construct 1 minimal 2-point numerical or physical counterexample attempting to break the central claim or metric invariance; write \'none\' only if it genuinely survives", '
         '"strengths": [...], "weaknesses": [...], '
         '"buried_assets": ["verified result/insight hidden in appendix or weak clause that deserves promotion"], '
         '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
