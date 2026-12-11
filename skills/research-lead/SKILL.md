@@ -1,35 +1,35 @@
 ---
 name: research-lead
-description: Direct main-session project supervision, plain-language progress check-ins, cross-track prioritization, and anti-AI-habit text checks adapted from mizorewww/ml-paper-audit. 面向主会话的项目主管对话与大白话汇报机制（直接沿用 ml-paper-audit 的禁造词/禁缩写/禁公式、固定大白话槽位、主会话隔离与机器坏习惯排查）。Do NOT use for pre-coding architecture/loss/recipe vetting (-> research-gate), paper prose drafting (-> paper-write), figure drawing (-> paper-figure-craft), LaTeX typesetting (-> latex-typeset), or recovering lost session context (-> obelisk).
+description: Direct main-session project supervision, concise plain-language progress check-ins, cross-track prioritization, and automated writing-habit checks adapted from mizorewww/ml-paper-audit. 面向主会话的项目主管汇报、跨支线优先级决策与文本规范核查（遵循 ml-paper-audit 的固定结构化槽位、主会话隔离与机器写作习惯排查）。Do NOT use for pre-coding architecture/loss/recipe vetting (-> research-gate), paper prose drafting (-> paper-write), figure drawing (-> paper-figure-craft), LaTeX typesetting (-> latex-typeset), or recovering lost session context (-> obelisk).
 ---
 
-# Research Lead: Plain-Language Supervision (`ml-paper-audit` mechanism)
+# Research Lead: Plain-Language Supervision (`ml-paper-audit` Protocol)
 
-**First principle: serve the human researcher, never form-policing (一切为了更好地为人服务，不拘泥于形式).** Every slot, table, or length guide below exists solely to make judgment faster and keep technical auditability—never pad sections or twist clear wording just to satisfy a template.
+**Primary principle: serve the human researcher rather than formal templates.** Every reporting slot, compact table, or brevity limit exists strictly to accelerate judgment and preserve technical auditability—never pad prose or distort clarity to satisfy a checklist.
 
-Adapted directly from `mizorewww/ml-paper-audit` (`AGENTS.md`, `prose.md`, `concepts.md`, `check_paper.py`; MIT License). Replaces subjective tone adjectives with structural plain-language slots, main-session context isolation, and deterministic machine-habit checks.
+Adapted from `mizorewww/ml-paper-audit` (`AGENTS.md`, `prose.md`, `concepts.md`, `check_paper.py`; MIT License). Replaces vague style advice with fixed clarity slots, main-session context isolation, and deterministic writing-habit checks.
 
-## 1. Explain It Plainly (大白话) in Chat
+## 1. Plain-Language Reporting in Chat
 
-Put plain-language explanations in the chat reply—never bury them in a new markdown file. Use Chinese unless the user writes otherwise: **no coined names, no unexplained acronyms, no raw formulas, no file dumps**.
+Present plain-language summaries directly in chat rather than burying them in auxiliary markdown files. Write in Chinese unless the user uses English: **avoid private coinages, unexplained acronyms, raw equations, and raw log dumps**.
 
-At direction lock, milestone close, review round end, or when asked for a full alignment, report in these 5 fixed slots:
-1. **研究的问题**：原来大家以为什么（或测不了、证不了、做不到什么）？实际哪里不对或缺了什么？为什么值得关心？
-2. **我们发现/做了什么**：一句话的核心结论，配一个具体例子说明。
-3. **亮点**：最强的一两个结果，各用一个读者记得住的数字，并说明比谁好、好多少。
-4. **故事线**：三步，每步一句话（发现型：现象 → 机制 → 解法/边界；方法型：问题痛点 → 核心改动 → 实证收益）。
-5. **逻辑链薄弱处**：哪一步证据最弱，打算怎么补。
+At direction lock, milestone close, review round end, or full alignment, structure the update in five fixed slots:
+1. **研究的问题**：学界既有假设为何（或原有评测、证明与方法存在何种缺失），实际症结何在，为何具有研究价值。
+2. **我们发现/做了什么**：一句核心结论，配一个具体实例说明。
+3. **核心结果**：最具说服力的一至两项实证指标，标注可核验数字、参照基线及提升幅度。
+4. **叙事主线**：三步陈述（发现型：现象 → 机制 → 解法与边界；方法型：结构性问题 → 核心改动 → 实证收益）。
+5. **逻辑链薄弱处**：当前证据最薄弱的环节及下一步核验计划。
 
-**Blind-reader alignment check:** compare this plain summary with an independent/blank-context reviewer's 2–3 sentence retelling. If the reader retells a different main finding, fix the story spine first, not wording.
+**Blind-reader alignment check:** compare this summary with an independent zero-context reviewer's 2–3 sentence retelling. If the retelling diverges on the main finding, revise the argument structure before polishing sentences.
 
-## 2. Main Session Orchestrates; Subagents Return Short Summaries
+## 2. Main Session Orchestration & Concise Visual Formatting
 
-- **Verify ground truth silently first:** inspect `rds status --ai` (including `v8.7` freshness lag alerts and newer primary artifacts) before summarizing progress. Never repeat an outdated `STATUS.md`.
-- **Keep main-session context clean:** send heavy code reading, log combing, scripting, and experiments to fresh subagents that return **a short summary + paths (never raw file dumps)** so tool logs do not drag the supervisor into report-dump prose.
-- **In-flight updates (`暂无需拍板`) stay ultra-short (3–5 lines, <=180 chars):** 1-line verdict + key numbers + what is running and next check time. Never dump unchanged job percentages or `###` report walls; hide engineering noise, **never** hide load-bearing technical details.
-- **Delta-only & highlight what overturns our prior (`只讲增量，重点讲反我们认知的`):** lead with anything that contradicts our expectations, prior hypothesis, or default intuition (often the highest-leverage signal). Compress already-built components or shared conventions into one phrase or drop them—never re-lecture like a textbook.
-- **Visual card boundary & 3-second scanning (`善用 Markdown` + 卡片分界线 + 三色关键数):** start every standalone/stacked progress update with a horizontal rule `---` plus **one** concise card header (`### HH:MM · topic · status`) so multiple consecutive updates never melt into one dark wall. Use `>` blockquote at top for the counter-intuitive takeaway, clean `<=5`-row tables (plain readable names—never script codenames like `v4_ortho`, never pack 3 slash-separated metrics into one cell), and 2–3 airy bullets with bold lead-ins. **No backtick pill-spam ("麻子脸"):** reserve inline backticks strictly for commands/paths; write plain metrics, variables, and arrows (`k=2`, `n=256`, `RoPE`, `x0`, `KV`, `↑/↓`) as plain text. **Fixed 3-color highlight (where HTML `<span>` renders):** sparingly color only verdict-deciding numbers—green `#4ade80` (pass/win), amber `#fbbf24` (borderline/warning/noise), red `#f87171` (fail/collapse/shortcut); leave neutral numbers plain.
-- **Keep 5 load-bearing technical details (防黑箱牵着走):** (1) exact mechanism/tensor op changed (never vague "improved update"), (2) eval setup, denominator `n`, baseline & `↑/↓` direction, (3) counter-evidence, uncrossed bars & open rival hypotheses, (4) explicit `A:` / `B:` decision options (1 line each: exact technical lever + time/GPU cost + pass/falsify number; never "建议选 A" without defining both A and B), and (5) after reading papers, key cognitive insights (original assumptions/conditions, anti-default findings or failure boundaries, and falsifiable implications for our track).
+- **Verify ground truth silently first:** inspect `rds status --ai` (including freshness lag alerts and recent primary artifacts) before summarizing progress; never repeat an outdated `STATUS.md`.
+- **Keep main-session context clean:** delegate heavy code inspection, log analysis, scripting, and experiments to fresh subagents returning **a brief summary and file paths (no raw file dumps)**.
+- **Routine in-flight updates (`暂无需拍板`) remain concise (3–5 lines, <=180 chars):** one-line verdict, key numbers, active background task, and next reporting point. Omit engineering noise without omitting auditable facts.
+- **Delta-only reporting & prior-overturning findings first:** lead with evidence that contradicts prior expectations or default assumptions. Mention established pipelines in at most one phrase rather than repeating known context.
+- **Clear visual boundaries & restrained formatting:** separate consecutive standalone updates with `---` and one concise header (`### HH:MM · 事项 · 状态`). Place the key prior-overturning finding in a top `>` blockquote, use clean `<=5`-row tables (human-readable row names, never internal script identifiers or three slash-packed numbers in one cell), and follow with 2–3 concise bullets. Reserve inline backticks strictly for commands and file paths; write standard metrics, variables, and arrows (`k=2`, `n=256`, `RoPE`, `x0`, `KV`, `↑/↓`) as plain text. Where inline HTML `<span>` renders, color only verdict-deciding figures sparingly—green `#4ade80` (pass/win), amber `#fbbf24` (borderline/warning/noise), red `#f87171` (fail/falsified).
+- **Retain 5 load-bearing technical details:** (1) exact mechanism or tensor operation modified, (2) evaluation split, denominator `n`, baseline, and `↑/↓` direction, (3) counter-evidence, unmet thresholds, and open rival hypotheses, (4) explicit `A:` / `B:` decision options (exact technical lever, compute/time cost, and confirmation/falsification threshold), and (5) after reading papers, key cognitive insights (original assumptions, failure boundaries, and falsifiable implications for the current track).
 
 ## 3. Plain Words, No Coinage, Deterministic Habit Check
 

@@ -281,4 +281,193 @@ def test_ai_slop_audit_deterministic_and_triage():
     assert any("NARR-INLINE-MATH-SOUP" in w for w in res_soup_m["warnings"])
 
 
+def test_review_regression_brake_and_blind_sandbox_isolation(tmp_path):
+    import json
+    import review_panel
+    import review_triage_lib as rtl
+
+    # 1. Blind bundle creates sandbox AGENTS.md and prompt enforces neutral language / no personal handles
+    pdir = tmp_path / "paper"
+    pdir.mkdir()
+    (pdir / "main.tex").write_text("\\section{Method}\nPlain English method description.\n", encoding="utf-8")
+    manifest = review_panel.prepare_blank_bundle(pdir, out_dir=tmp_path / "bundle")
+    agents_md = (Path(manifest["bundle_dir"]) / "AGENTS.md").read_text(encoding="utf-8")
+    assert "anonymous conference reviewer" in agents_md.lower()
+    assert "Ignore any global user nickname" in agents_md
+    prompt = review_panel.build_prompt("Plain English method.", venue="ICML")
+    assert "Blind-review neutrality" in prompt and "personal nickname" in prompt
+
+    # 2. Automatic cross-round score regression brake (5.0 -> 4.0) without explicit --prior-summary
+    hdir = tmp_path / "hist"
+    scores = iter([5.0, 4.0])
+
+    def fake_runner(cmd, **kw):
+        sc = next(scores)
+        out_p = Path(cmd[cmd.index("-o") + 1])
+        out_p.write_text(json.dumps({"score_6": sc, "summary": f"Score {sc}.", "blockers": []}), encoding="utf-8")
+        return __import__("subprocess").CompletedProcess(cmd, 0, "", "")
+
+    r1 = review_panel.run_panel(pdir, out_dir=tmp_path / "r1", runner=fake_runner, history_dir=hdir)
+    assert r1["consensus_score_6"] == 5.0 and r1["review_round"] == 1
+    assert r1["triage"]["regression_guard"]["regression"] is False
+
+    r2 = review_panel.run_panel(pdir, out_dir=tmp_path / "r2", runner=fake_runner, history_dir=hdir)
+    rg2 = r2["triage"]["regression_guard"]
+    assert rg2["regression"] is True and rg2["code"] == "SCORE_REGRESSION_REVERT"
+    assert r2["triage"]["recommended_gate"] == "revert_or_compare_baseline"
+    assert "--compare" in rg2["advice"]
+
+    # 3. Round-cap brake (>=3 consecutive single-review rounds without +0.5 gain) and reset after compare
+    prev2 = {"best_score_6": 4.5, "consensus_score_6": 4.5, "best_manuscript_sha": "aaa", "review_round": 2}
+    t3 = rtl.build_triage([{"ok": True, "score_6": 4.5, "blockers": [{"severity": "minor", "kind": "presentation", "issue": "polish"}]}], prev_summary=prev2)
+    assert t3["regression_guard"]["round_cap_exceeded"] is True
+    assert t3["regression_guard"]["code"] == "REVIEW_ROUND_CAP"
+    assert t3["recommended_gate"] == "compare_against_best_before_editing"
+
+    rtl.reset_review_round_on_compare(pdir, history_dir=hdir)
+    reloaded = rtl.load_review_history(pdir, history_dir=hdir)
+    assert reloaded is not None and reloaded["review_round"] == 0
+
+    # 4. Raw monospace code identifiers / package pins in running prose fire NARR-CODE-TOKEN-IN-PROSE
+    code_prose = "\\section{Setup}\nWe evaluate in \\texttt{mujoco==3.2.7} tracking \\texttt{block_xy} and \\texttt{proj_warm}.\n"
+    clean_prose = "\\section{Setup}\nWe evaluate in MuJoCo 3.2.7 tracking block position and warm-start calibration.\n"
+    assert any("NARR-CODE-TOKEN-IN-PROSE" in w for w in pnc.check_narrative_texts([("c.tex", code_prose)])["warnings"])
+    assert not any("NARR-CODE-TOKEN-IN-PROSE" in w for w in pnc.check_narrative_texts([("ok.tex", clean_prose)])["warnings"])
+
+
+def test_tiered_blind_review_prompts_and_three_track_routing():
+    import review_panel
+    import review_triage_lib as rtl
+
+    # 1. Staged review tiers isolate method, novelty, exposition, and combined evaluations
+    pm = review_panel.build_prompt("Method text.", venue="ICML", tier="method")
+    pn = review_panel.build_prompt("Method text.", venue="ICML", tier="novelty")
+    pe = review_panel.build_prompt("Method text.", venue="ICML", tier="exposition")
+    pa = review_panel.build_prompt("Method text.", venue="ICML", tier="all")
+    assert "Review Tier=method" in pm and "IGNORE prose style" in pm
+    assert "Review Tier=novelty" in pn and "IGNORE sentence-level copyediting" in pn
+    assert "Review Tier=exposition" in pe and "Do NOT prescribe new experiments" in pe
+    assert "Review Tier=all" in pa and '"subscores"' in pa
+
+    # 2. Subscores automatically route existing manuscripts to Track 1 / Track 2 / Track 3 / Freeze
+    def _mk(m: float, n: float, e: float) -> dict:
+        norm = rtl.normalize_review(
+            {"score_6": min(m, n, e), "subscores": {"method": m, "novelty": n, "exposition": e}, "summary": "ok", "blockers": []},
+            persona="fair",
+        )
+        assert norm is not None
+        norm["ok"] = True
+        return norm
+
+    t1 = rtl.build_triage([_mk(3.8, 5.0, 5.0)])
+    assert t1["recommended_track"] == "track1_method_upgrade" and t1["subscores"]["method"] == 3.8
+
+    t2 = rtl.build_triage([_mk(5.0, 3.8, 5.0)])
+    assert t2["recommended_track"] == "track2_structural_refactor" and t2["subscores"]["novelty"] == 3.8
+
+    t3 = rtl.build_triage([_mk(5.0, 5.0, 3.8)])
+    assert t3["recommended_track"] == "track3_bounded_polish" and t3["subscores"]["exposition"] == 3.8
+
+    t4 = rtl.build_triage([_mk(5.0, 5.0, 5.0)])
+    assert t4["recommended_track"] == "ready_to_freeze"
+
+
+def test_automated_tier_progression_scoreboard_and_tier3_rollback(tmp_path):
+    import review_triage_lib as rtl
+
+    # 1. Automated progression Tier 1 -> Tier 2 -> Tier 3 -> Stage 3 with unified 1-6 scoreboard
+    t1_rev = rtl.normalize_review({"score_6": 5.0, "subscores": {"method": 5.0}, "summary": "Sound.", "blockers": []}, "fair")
+    t1_rev["ok"] = True
+    tri1 = rtl.build_triage([t1_rev], cur_score=5.0, tier="method")
+    sb1 = tri1["scoreboard"]
+    assert sb1["loop_decision"] == "advance_next_tier" and sb1["next_tier"] == "novelty"
+    assert sb1["overall_score_6"] == 5.0 and sb1["method"] == 5.0
+
+    prev1 = {"best_score_6": 5.0, "consensus_score_6": 5.0, "current_tier": "method", "tier_scores": {"method": 5.0}, "review_round": 1}
+    t2_rev = rtl.normalize_review({"score_6": 4.8, "subscores": {"novelty": 4.8}, "summary": "Clear.", "blockers": []}, "fair")
+    t2_rev["ok"] = True
+    tri2 = rtl.build_triage([t2_rev], prev_summary=prev1, cur_score=4.8, tier="novelty")
+    sb2 = tri2["scoreboard"]
+    assert sb2["loop_decision"] == "advance_next_tier" and sb2["next_tier"] == "exposition"
+    assert sb2["composite_score_6"] == 4.9 and sb2["method"] == 5.0 and sb2["novelty"] == 4.8
+
+    prev2 = {"best_score_6": 5.0, "consensus_score_6": 4.8, "current_tier": "novelty", "tier_scores": {"method": 5.0, "novelty": 4.8}, "review_round": 1}
+    t3_ok = rtl.normalize_review({"score_6": 4.6, "subscores": {"exposition": 4.6}, "ai_slop_risk": "low", "summary": "Clean.", "blockers": []}, "fair")
+    t3_ok["ok"] = True
+    tri3 = rtl.build_triage([t3_ok], prev_summary=prev2, cur_score=4.6, tier="exposition")
+    sb3 = tri3["scoreboard"]
+    assert sb3["loop_decision"] == "ready_for_stage3_final" and sb3["next_tier"] == "stage3_final"
+    assert sb3["composite_score_6"] == 4.8 and sb3["overall_score_6"] == 4.6
+
+    # 2. Controlled Tier 3 rollback escalation pauses cleanly for author decision
+    t3_esc = rtl.normalize_review(
+        {
+            "score_6": 4.2,
+            "subscores": {"exposition": 4.2},
+            "escalation_needed": "rollback_to_tier1",
+            "escalation_reason": "Section 3 cannot be stated cleanly because the method still requires two ad-hoc regime switches.",
+            "summary": "Exposes method switch.",
+            "blockers": [],
+        },
+        "fair",
+    )
+    t3_esc["ok"] = True
+    tri_esc = rtl.build_triage([t3_esc], prev_summary=prev2, cur_score=4.2, tier="exposition")
+    assert tri_esc["recommended_gate"] == "pause_for_human_rollback"
+    assert tri_esc["scoreboard"]["loop_decision"] == "pause_for_human_rollback"
+    assert tri_esc["scoreboard"]["next_tier"] == "method"
+    assert tri_esc["scoreboard"]["escalation_needed"] == "rollback_to_tier1"
+
+    # 3. Explicit author manual rollback resets current_tier and review_round while preserving best_score_6
+    hdir = tmp_path / "hist"
+    pdir = tmp_path / "paper"
+    pdir.mkdir()
+    rtl.save_review_history(pdir, {"consensus_score_6": 4.8, "best_score_6": 5.0, "review_round": 2, "scoreboard": sb2}, history_dir=hdir)
+    rb = rtl.record_manual_rollback(pdir, "tier1", reason="unify algorithm before final polish", history_dir=hdir)
+    assert rb["ok"] is True and rb["current_tier"] == "method" and rb["best_score_6"] == 5.0
+    loaded = rtl.load_review_history(pdir, history_dir=hdir)
+    assert loaded is not None and loaded["review_round"] == 0 and loaded["current_tier"] == "method"
+
+
+def test_table_discipline_and_abstract_length_checks():
+    # Positive: concise abstract, cited main comparison table, single Ours row, dedicated Ablation table -> 0 warnings
+    clean_tex = (
+        "\\begin{abstract}" + " ".join(["word"] * 150) + "\\end{abstract}\n"
+        "\\section{Experiments}\n"
+        "\\begin{table}\\caption{Main comparison against baselines.}\\label{tab:main}\n"
+        "\\begin{tabular}{lc} Method & Acc \\\\ Alpha~\\cite{a} & 70 \\\\ Beta~\\cite{b} & 72 \\\\ "
+        "Gamma~\\cite{c} & 74 \\\\ Delta~\\cite{d} & 75 \\\\ Ours & 85 \\\\ \\end{tabular}\\end{table}\n"
+        "\\begin{table}\\caption{Ablation study of components.}\\label{tab:abl}\n"
+        "\\begin{tabular}{lc} Variant & Acc \\\\ Full & 85 \\\\ w/o A & 79 \\\\ \\end{tabular}\\end{table}\n"
+        "\\begin{table}\\caption{Runtime scaling.}\\label{tab:rt}\n"
+        "\\begin{tabular}{lc} Length & ms \\\\ 128 & 2.1 \\\\ \\end{tabular}\\end{table}\n"
+        "See Tables~\\ref{tab:main}, \\ref{tab:abl}, and \\ref{tab:rt}.\n"
+    )
+    r_ok = pnc.check_narrative_texts([("ok.tex", clean_tex)])
+    assert not any(w.startswith(("NARR-ABSTRACT-OVERLONG", "TAB-")) for w in r_ok["warnings"])
+
+    # Negative: 260-word abstract, uncited comparison table, 4 fragmented Ours variants, 3 tables with zero Ablation label
+    bad_tex = (
+        "\\begin{abstract}" + " ".join(["word"] * 260) + "\\end{abstract}\n"
+        "\\section{Experiments}\n"
+        "\\begin{table}\\caption{Main comparison against baselines.}\\label{tab:t1}\n"
+        "\\begin{tabular}{lc} Method & Acc \\\\ Alpha & 70 \\\\ Beta & 72 \\\\ "
+        "Ours (Warm) & 81 \\\\ Ours (Cold) & 85 \\\\ Ours + V-Opt & 86 \\\\ Ours (1-step) & 82 \\\\ \\end{tabular}\\end{table}\n"
+        "\\begin{table}\\caption{Additional benchmarks.}\\label{tab:t2}\n"
+        "\\begin{tabular}{lc} Task & Acc \\\\ B1 & 80 \\\\ \\end{tabular}\\end{table}\n"
+        "\\begin{table}\\caption{Latency summary.}\\label{tab:t3}\n"
+        "\\begin{tabular}{lc} Model & ms \\\\ Ours & 3.1 \\\\ \\end{tabular}\\end{table}\n"
+        "See Tables~\\ref{tab:t1}, \\ref{tab:t2}, and \\ref{tab:t3}.\n"
+    )
+    r_bad = pnc.check_narrative_texts([("bad.tex", bad_tex)])
+    wb = "\n".join(r_bad["warnings"])
+    assert "NARR-ABSTRACT-OVERLONG" in wb
+    assert "TAB-UNCITED-BASELINES" in wb
+    assert "TAB-OURS-FRAGMENTATION" in wb
+    assert "TAB-NO-DEDICATED-ABLATION" in wb
+
+
+
+
+
 

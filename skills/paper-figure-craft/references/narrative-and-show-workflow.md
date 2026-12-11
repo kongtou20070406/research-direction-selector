@@ -4,7 +4,7 @@
 
 ## Four Universal Axioms
 
-1. **Discipline Over Style Dogma**: Unconstrained LLMs regress to PPT card grids and rounded text boxes. Lock one paper-wide design system before coding—one warm/primary accent for *Ours*, one cool partner for the main baseline, neutrals for everything else.
+1. **Discipline Over Style Dogma**: Unconstrained LLMs regress to slide-deck card grids and rounded text boxes. Lock one paper-wide design system before coding—one warm/primary accent for *Ours*, one cool partner for the main baseline, neutrals for everything else.
 2. **1:1 Print Coordinate Space**: Author at final column width (`3.3–3.5 in` / `8.25–8.5 cm` 1-col; `6.7–7.2 in` / `14.0–17.2 cm` 2-col) with **`1 SVG unit == 1 pt`** (`viewBox="0 0 486 H"` for `17.15 cm`). Never draw a `1040`-unit `viewBox` with `font-size="8"` that shrinks to `3.8 pt` in print.
 3. **Redundant Encoding & Monotonic $L^*$**: Pair hue with luminance plus linestyle, marker, or direct label; keep continuous fields monotonic.
 4. **Message Trumps Beauty**: Subtract *chartjunk* (frames, shadows, redundant legends, prose paragraphs inside boxes), never outliers, discontinuities, or load-bearing scientific detail.
@@ -15,7 +15,7 @@
 - **Figure 1 Default = Composite Payoff**: Across recent NeurIPS/ICLR/ICML/ACL award papers, `8/9` Figure 1s show a decisive empirical result (`5/9` pair a compact mechanism or real example panel with the result panel) and `0/9` are pure boxes-and-arrows pipelines. Put full architecture schematics in §3 unless Figure 1 pairs a compact mechanism contrast with the headline payoff (`templates/html_composite_payoff.html`).
 - **Archetype & Height (`fig_spec.md <= 24` lines)**:
   - **Type I (Mechanism / Training Topology)**: Object-first—show tensors, routing, trajectories, timeline strips, and stop-gradient cuts in action.
-  - **Type II (Math / Field Geometry)**: Exact numerical densities, vector fields, and trajectories (forbid concentric-bullseye caricatures).
+  - **Type II (Math / Field Geometry)**: Exact numerical densities, vector fields, and trajectories (forbid hand-drawn schematic approximations).
   - **Type III (Empirical / Multimodal)**: Real frames or benchmark results paired with diagnostic observables under a reproducible slice rule.
   - Lock height upfront: **`Compact Strip` (`<= 2.6 in`)** for mid-paper figures vs. **`Full Anchor` (`3.2–4.2 in`, `<= 5` units)** for teasers. Draft the 2–3 sentence caption first so prose and figure symbols match 1-to-1.
 
@@ -23,7 +23,7 @@
 
 Before coding any Type I figure, write a **Topology Contract** matching `forward()` and run a **Box-to-Object Audit** (**plain text boxes `<= 25%` of active area; `<= 1–3` words or italic serif math symbols inside any shape**, moving all explanatory sentences to the caption):
 
-| Instead of a PPT Text Box… | Draw This Geometric Object |
+| Instead of a Generic Text Box… | Draw This Geometric Object |
 |---|---|
 | `"Thick Prelude"` vs. `"Thin Core"` | **Physical height / width contrast** showing `4.5d` vs. `0.5d` capacity directly + **dashed zoom lines** expanding the core into a micro view (`templates/html_macro_micro_mechanism.html`) |
 | `"Frozen KV Cache"` / `"Token Sequence"` | **Capsule tensor strips** with colored RoPE/header caps or **oblique 3D stacked head slices** |
@@ -34,15 +34,15 @@ Before coding any Type I figure, write a **Topology Contract** matching `forward
 
 ## Stage 3: Hard Tool Split & Pure-Vector HTML/SVG Safety
 
-- **Type I -> HTML/SVG (`scripts/render_html_svg.py`) or LaTeX Ti*k*Z (`scripts/render_tikz.py`)**: Never Matplotlib `FancyBboxPatch`. Start from `templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html` and obey **5 pure-vector HTML/SVG red lines**:
+- **Type I -> HTML/SVG (`scripts/render_html_svg.py`) or LaTeX Ti*k*Z (`scripts/render_tikz.py`)**: Never Matplotlib `FancyBboxPatch`. Start from `templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html` and enforce **5 mandatory vector constraints**:
   1. **1:1 `pt` `viewBox`**: Keep printed text `>= 7.0 pt` primary (`>= 5.5 pt` subscripts/dense micro-labels); `render_html_svg.py` probes `getScreenCTM()` printed sizes.
   2. **Zero PDF rasterizers**: Ban SVG `<pattern>` (use `<clipPath>` + parallel `<line>` elements), CSS `opacity < 1`, `box-shadow`, `text-shadow`, and `filter`—all force Chromium Skia to emit raster `/Image` streams.
   3. **Zero Type-3 bitmap fonts**: Ban SVG `paint-order: stroke` on `<text>`; put a solid white `<rect>` behind labels crossing lines (tag `data-rds-halo="1"`).
   4. **Zero raw code identifiers or ASCII math**: Replace `W_kv`, `L_CE`, `grad_accum`, `<=`, `->` with typeset italic serif math (`<tspan class="m">` / `--katex`) or concise English nouns.
-  5. **De-AI visual hygiene**: `0` text/KPI stickers inside RGB frames, `<= 1` legend (prefer direct labels or a frameless bottom swatch bar), `0` icons/emojis/shadows/card-in-card nesting, `<= 3` hue families, white ground (`>= 72%` white on clean schematics).
+  5. **Visual cleanliness**: `0` text/KPI stickers inside RGB frames, `<= 1` legend (prefer direct labels or a frameless bottom swatch bar), `0` decorative icons/emojis/shadows/card-in-card nesting, `<= 3` hue families, white ground (`>= 72%` white on clean schematics).
 - **Type II / III -> Matplotlib (`templates/mpl_nature_style.py`)**: `pdf.fonttype=42`, `save_clean_pdf()` overlap assertion, never `DejaVu Sans`, pure `#000000` ink, one card from [palettes-and-typography.md](palettes-and-typography.md).
 
 ## Stage 4: Closed Loop (`v1 -> v2 -> v3`, Stop Early Once Clean)
 
 1. **`v1 -> v2` (Deterministic Gate)**: Pass `render_html_svg.py` (`0` probe issues: overflow, `getScreenCTM()` font floor, `text_on_mark`, `text_overlap`, raster/Type-3) and `audit_figure_taste.py <img.png> --source <src> --views <dir>` until `blocking_issues == []` ([criteria](taste-rubric-and-benchmarks.md)).
-2. **`v2 -> v3` (Subtractive Visual Sign-Off)**: Inspect the passing PNG together with `squint.png` (`1.2 mm` blur: does *Ours* pop first?) and `panel_*.png` crops (`Model="flash"` if context `>= 150k`); strip remaining clutter and stop once clean.
+2. **`v2 -> v3` (Subtractive Visual Sign-Off)**: Inspect the passing PNG together with `squint.png` (`1.2 mm` blur: does the primary series establish immediate visual hierarchy?) and `panel_*.png` crops (`Model="flash"` if context `>= 150k`); remove remaining clutter and stop once clean.
