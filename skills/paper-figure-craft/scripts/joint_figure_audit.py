@@ -35,11 +35,14 @@ You are given the paper's Abstract/Introduction prose (plus optional caption) AN
 First play a busy reviewer who read the Abstract and jumped straight to this figure:
 - Rate `self_explanatory` (0-100): the share understood from the figure and a short caption alone WITHOUT hunting the body text (<80 is a blocking defect; fix it inside the figure via direct labels/title-as-finding/annotations, never by writing a 150-word caption).
 - Decide `action`: `"patch"` (local fix: label, tick, arrow, font) OR `"redraw"` (structural failure: wrong message, chart type, encoding, comparison, or panel split—rebuild from scratch instead of patching).
-Audit 4 objective narrative defect flags:
+Audit 7 objective visual-readability & narrative defect flags:
 1. HOOK_WASTE: true ONLY if the paper's sharpest counter-intuitive discovery/contrast from Abstract/Intro is absent from Figure 1.
 2. WEIGHT_MISMATCH: true ONLY if a secondary detail given <=1-2 sentences in Abstract/Intro hogs >=30% of Figure 1's visual area.
 3. NAMELESS_METRIC: true ONLY if headline numerical values inside the figure lack an explicit metric name or unit on their panel/axis.
 4. MISSING_CAUSAL_HINT: true ONLY if Abstract/Intro attributes the main effect to a concrete visualizable cause/mechanism yet the figure omits any visual pointer, arrow, or structural contrast to that cause.
+5. CAPTION_UNREADABLE: true ONLY if the rendered caption visible on the page is an unreadable wall of text (>6 full-width lines, >=6 non-panel parens, or reciting every plotted bar number/hardware shorthand such as L4/ns/+3/-0).
+6. FACT_OR_AXIS_CONFLICT: true ONLY if any plotted axis label, bar value, unit, or significance star (`*` vs `ns`) conflicts with the text or mixes incompatible metrics on the same axis.
+7. BADGE_OR_VISUAL_CLUTTER: true ONLY if the figure is crowded with redundant callout stickers (`BEST`, `=Oracle` spam), overlapping text labels, or unreadable tiny typography.
 
 Be strictly calibrated: do NOT raise false alarms when a panel is a legitimate graphical abstract matching Intro emphasis.
 Return STRICT JSON ONLY:
@@ -53,7 +56,10 @@ Return STRICT JSON ONLY:
     "HOOK_WASTE": true/false,
     "WEIGHT_MISMATCH": true/false,
     "NAMELESS_METRIC": true/false,
-    "MISSING_CAUSAL_HINT": true/false
+    "MISSING_CAUSAL_HINT": true/false,
+    "CAPTION_UNREADABLE": true/false,
+    "FACT_OR_AXIS_CONFLICT": true/false,
+    "BADGE_OR_VISUAL_CLUTTER": true/false
   },
   "findings": ["2-4 concise findings citing BOTH image elements and Abstract/Intro text"],
   "minimal_fix": "If REVISE, 1-2 concrete sentences on what to patch or redraw; if PASS, 'None needed.'"
@@ -208,6 +214,15 @@ def _parse_json_obj(raw: str) -> dict[str, Any]:
     return json.loads(text)
 
 
+def _open_url_json(req: urllib.request.Request, *, url: str, timeout_sec: int) -> dict[str, Any]:
+    if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request" and ("127.0.0.1" in url or "localhost" in url):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def _resolve_vision_endpoint(model: str | None, base_url: str | None) -> tuple[str, str, str]:
     """Resolve OpenAI-compatible vision endpoint from CLI flags, profile, or environment (zero vendor lock-in)."""
     eff_url = base_url or os.environ.get("RDS_VISION_BASE_URL") or DEFAULT_GATEWAY_URL
@@ -222,7 +237,13 @@ def _resolve_vision_endpoint(model: str | None, base_url: str | None) -> tuple[s
 
             prof = rds_profile.load_profile() or {}
             models = prof.get("models") if isinstance(prof.get("models"), dict) else {}
-            eff_model = str(models.get("vision-reviewer") or models.get("reviewer") or models.get("default") or "").strip()
+            eff_model = str(
+                models.get("vision-reviewer")
+                or models.get("cross-family-reviewer")
+                or models.get("reviewer")
+                or models.get("default")
+                or ""
+            ).strip()
         except Exception:
             eff_model = ""
     if not eff_model:
@@ -271,8 +292,7 @@ def run_joint_vision_audit(
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    body = _open_url_json(req, url=url, timeout_sec=timeout_sec)
     raw = (body["choices"][0]["message"].get("content") or "").strip()
     parsed = _parse_json_obj(raw)
     parsed["model"] = eff_model
@@ -374,8 +394,7 @@ def run_figure_set_audit(
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    body = _open_url_json(req, url=url, timeout_sec=timeout_sec)
     raw = (body["choices"][0]["message"].get("content") or "").strip()
     parsed = _parse_json_obj(raw)
     parsed["model"] = eff_model
@@ -390,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--paper", type=Path, required=True, help="Paper directory or Abstract/Intro .tex/.md file.")
     ap.add_argument("--image", type=Path, default=None, help="Rendered figure PNG/JPG for context-coupled vision audit.")
+    ap.add_argument("--pdf", type=Path, default=None, help="Compiled PDF manuscript: runs L1 PDF readability check and renders --page for L2 page-level vision audit.")
+    ap.add_argument("--page", type=int, default=1, help="1-based page number to render from --pdf for L2 vision audit (default 1).")
     ap.add_argument("--images", nargs="+", type=Path, default=None, help="Ordered main-body figure PNGs for whole-set contact-sheet review.")
     ap.add_argument("--contact-sheet", type=Path, default=None, help="Output PNG path for generated contact sheet (defaults beside first image).")
     ap.add_argument("--caption", type=str, default=None, help="Optional caption file or raw caption text for 0-token word-budget check.")
@@ -416,11 +437,29 @@ def main(argv: list[str] | None = None) -> int:
     cap_warnings = check_caption_budget(cap_src, max_words=args.max_caption_words)
     sync_res.setdefault("warnings", []).extend(cap_warnings)
 
+    pdf_res: dict[str, Any] | None = None
+    eff_image = args.image
+    tmp_page_png: Path | None = None
+    if args.pdf and args.pdf.is_file():
+        here_s = str(Path(__file__).resolve().parent)
+        if here_s not in sys.path:
+            sys.path.insert(0, here_s)
+        import pdf_visual_readability as pvr
+
+        pdf_res = pvr.check_pdf_readability(args.pdf)
+        if eff_image is None and not args.offline:
+            import tempfile
+            tmp_page_png = Path(tempfile.mkdtemp(prefix="rds_page_vis_")) / f"page-{args.page:02d}.png"
+            eff_image = pvr.render_pdf_page(args.pdf, args.page, tmp_page_png, dpi=150)
+
     vision_res: dict[str, Any] | None = None
-    if args.image and not args.offline:
+    if eff_image and not args.offline:
         vision_res = run_joint_vision_audit(
-            args.image, prose, manifest=manifest_obj, model=args.model, base_url=args.base_url
+            eff_image, prose, manifest=manifest_obj, model=args.model, base_url=args.base_url
         )
+    if tmp_page_png is not None:
+        import shutil
+        shutil.rmtree(tmp_page_png.parent, ignore_errors=True)
 
     set_res: dict[str, Any] | None = None
     if args.images:
@@ -439,13 +478,14 @@ def main(argv: list[str] | None = None) -> int:
     set_ok = (set_res or {}).get("verdict", "PASS") == "PASS"
     ok = (
         bool(sync_res.get("ok", True))
+        and bool((pdf_res or {}).get("ok", True))
         and not any_flag
         and not low_self_exp
         and not need_redraw
         and ((vision_res or {}).get("verdict", "PASS") == "PASS")
         and set_ok
     )
-    payload = {"ok": ok, "manifest_sync": sync_res, "vision_audit": vision_res, "figure_set_audit": set_res}
+    payload = {"ok": ok, "manifest_sync": sync_res, "pdf_readability": pdf_res, "vision_audit": vision_res, "figure_set_audit": set_res}
 
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

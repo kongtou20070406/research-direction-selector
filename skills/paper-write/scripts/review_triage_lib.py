@@ -117,6 +117,9 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
     patchwork_bloat = bool(obj.get("patchwork_bloat_flag") is True)
     cs_raw = str(obj.get("common_sense_counterexample") or "").strip()
     cs_counter = "" if cs_raw.lower() in ("", "none", "n/a", "null", "na") else cs_raw
+    ai_risk_raw = str(obj.get("ai_slop_risk") or "low").strip().lower()
+    ai_slop_risk = ai_risk_raw if ai_risk_raw in ("low", "medium", "high") else "low"
+    ai_slop_tells = as_str_list(obj.get("ai_slop_tells"))
     buried = as_str_list(obj.get("buried_assets"))
     amplifies = []
     for a in (obj.get("amplify_moves") or []):
@@ -140,6 +143,8 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
         "big_discovery_one_liner": big_disc,
         "patchwork_bloat_flag": patchwork_bloat,
         "common_sense_counterexample": cs_counter,
+        "ai_slop_risk": ai_slop_risk,
+        "ai_slop_tells": ai_slop_tells,
         "strengths": strengths,
         "weaknesses": weaknesses,
         "buried_assets": buried,
@@ -192,9 +197,12 @@ def detect_repeated_claim_stall(prev_summary: dict | None, cur_triage: dict) -> 
 
 def build_triage(reviews: list[dict], *, prev_summary: dict | None = None) -> dict:
     """Split defects (`[EVIDENCE]` vs `[STORY/PROSE]`), surface amplification moves & cheapest-fix priority."""
-    ev, prose, amplifies, buried, big_discs, cs_counters = [], [], [], [], [], []
+    ev, prose, amplifies, buried, big_discs, cs_counters, ai_tells = [], [], [], [], [], [], []
     undersold = 0
     patchwork_bloat_votes = 0
+    ai_risk_rank = {"low": 0, "medium": 1, "high": 2}
+    max_ai_risk = "low"
+    ai_slop_votes = 0
     for r in reviews:
         if not r.get("ok"):
             continue
@@ -202,6 +210,12 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None) -> di
             undersold += 1
         if r.get("patchwork_bloat_flag") is True:
             patchwork_bloat_votes += 1
+        r_ai = str(r.get("ai_slop_risk") or "low").lower()
+        if ai_risk_rank.get(r_ai, 0) > ai_risk_rank[max_ai_risk]:
+            max_ai_risk = r_ai
+        if r_ai in ("medium", "high"):
+            ai_slop_votes += 1
+        ai_tells.extend(as_str_list(r.get("ai_slop_tells")))
         if str(r.get("big_discovery_one_liner") or "").strip():
             big_discs.append(str(r["big_discovery_one_liner"]).strip())
         if str(r.get("common_sense_counterexample") or "").strip():
@@ -216,7 +230,7 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None) -> di
     if fatal_ev:
         gate = "claim_before_code_triage" if len(non_exp_fixes) == len(fatal_ev) and non_exp_fixes else "return_to_experiment_loop"
     else:
-        gate = "prose_polish" if (prose or has_amp) else "ready_to_freeze"
+        gate = "prose_polish" if (prose or has_amp or ai_slop_votes > 0) else "ready_to_freeze"
     triage = {
         "recommended_gate": gate,
         "revision_order": ["amplify_first", "fix_blockers"] if has_amp else ["fix_blockers"],
@@ -227,6 +241,8 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None) -> di
         "big_discovery_one_liners": list(dict.fromkeys(big_discs)),
         "patchwork_bloat_flagged": patchwork_bloat_votes > 0,
         "common_sense_counterexamples": list(dict.fromkeys(cs_counters)),
+        "ai_slop_risk": max_ai_risk,
+        "ai_slop_tells": list(dict.fromkeys(ai_tells)),
         "counts": {
             "evidence": len(ev),
             "prose": len(prose),
@@ -236,6 +252,7 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None) -> di
             "undersold": undersold,
             "patchwork_bloat": patchwork_bloat_votes,
             "common_sense_counterexamples": len(cs_counters),
+            "ai_slop_flagged": ai_slop_votes,
         },
     }
     stall = detect_repeated_claim_stall(prev_summary, triage)

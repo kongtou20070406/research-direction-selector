@@ -77,6 +77,44 @@ def test_narrative_checks_toc_contrib_label_and_checklist_question():
     assert len(toc_warns) == 2
     assert len(q_warns) == 2
 
+    # Literal-translated ML proper nouns in Chinese prose (`神谕` -> `oracle`, etc.)
+    zh_bad = r"\section{实验} 我们在测试中对比了神谕上界与教师强制基线，并报告学得表征。"
+    zh_good = r"\section{实验} 我们在测试中对比了 oracle 上界与 teacher forcing 基线，并报告表征。"
+    w_bad = [w for w in pnc.check_narrative_texts([("zh_bad.tex", zh_bad)])["warnings"] if w.startswith("NARR-ZH-LITERAL-TERM")]
+    w_good = [w for w in pnc.check_narrative_texts([("zh_good.tex", zh_good)])["warnings"] if w.startswith("NARR-ZH-LITERAL-TERM")]
+    assert len(w_bad) == 3 and w_good == []
+
+    # Caption readability hard gate: crisp 3-panel caption passes; dense/shorthand warns; soup blocks as ERROR
+    good_cap = (
+        r"\begin{figure}\caption{\textbf{Subspace physics inversion in frozen world models.} "
+        r"(a) Encoder embeddings float off the 3-D manifold, whereas our subspace update snaps onto it. "
+        r"(b) It matches the oracle in-distribution and outperforms it under shift. "
+        r"(c) Removing anchor bias and off-manifold noise isolates both gains.}\label{fig:main}\end{figure}"
+        r" See Fig.~\ref{fig:main}."
+    )
+    r_ok = pnc.check_narrative_texts([("good_cap.tex", good_cap)])
+    assert not any("CAPTION-" in x for x in r_ok["errors"] + r_ok["warnings"])
+
+    dense_cap = (
+        r"\begin{figure}\caption{\textbf{Main result.} (a) On L4 hardware our model hits 86.7\% (68.0\% ns, +3/-0).}\label{fig:d}\end{figure}"
+        r" See Fig.~\ref{fig:d}."
+    )
+    r_dense = pnc.check_narrative_texts([("dense.tex", dense_cap)])
+    assert r_dense["errors"] == []
+    assert any(w.startswith("CAPTION-DENSE") for w in r_dense["warnings"])
+
+    soup_cap = (
+        r"\begin{figure}\caption{\textbf{Effective inversion.} "
+        r"(a) Real 64-D manifold (official env): Top-3 SVD (99.4\% variance) forms a dome ($R^2=0.958$); "
+        r"baseline floats in 61-D noise ($0.31$--$0.53$), whereas Ours (Sub-GN) cuts MSE 4x (0.022->0.006). "
+        r"(b) Matching oracle (n=75), extreme OOD (n=45), and 50\% fault (n=30): matches on ID (86.7\% L4) "
+        r"and reverses on OOD (61.9\% vs. 33.3\%) and fault (83.3\% vs. 60.0\%). "
+        r"(c) Dissection (n=75): baseline (68.0\% ns) stalls while bias removal lifts SR (81.3\%->85.3\%, +3/-0).}"
+        r"\label{fig:soup}\end{figure} See Fig.~\ref{fig:soup}."
+    )
+    r_soup = pnc.check_narrative_texts([("soup.tex", soup_cap)])
+    assert any(e.startswith("CAPTION-UNREADABLE-SOUP") for e in r_soup["errors"])
+
 
 def test_hook_drops_focus_and_enforces_exclude_require_skill_and_cooldown(tmp_path):
     # 1. experience_brief drops stale single-track `当前焦点：` line
@@ -105,3 +143,123 @@ def test_hook_drops_focus_and_enforces_exclude_require_skill_and_cooldown(tmp_pa
     out2, _ = skill_router._build_hook_parts("方法论文引言怎么写故事线？", cwd=proj, session_id="s_cd_test")
     assert "method-story-guide.md" in out1
     assert "method-story-guide.md" not in out2
+
+
+def test_dispatch_gpt_resolves_auto_model_and_surfaces_stderr(tmp_path):
+    import subprocess as sp
+    import dispatch_gpt
+
+    seen_cmd: list[list[str]] = []
+
+    def fake_runner(cmd, **kw):
+        seen_cmd.append(list(cmd))
+        return sp.CompletedProcess(cmd, 1, "", "WARN noisy preamble\nERROR actual model failure")
+
+    # Works cleanly in a non-git temp dir and resolves `auto:review` (never passing literal `auto:review` to CLI)
+    res = dispatch_gpt.dispatch_worker(
+        repo=tmp_path, task_id="t_auto", prompt="hello", model="auto:review", sandbox="read-only", runner=fake_runner,
+    )
+    assert res["ok"] is False
+    assert res["model"] != "auto:review"
+    assert seen_cmd and "auto:review" not in seen_cmd[0]
+    assert "ERROR actual model failure" in res["stderr"]
+    assert "WARN noisy preamble" not in res["stderr"]
+
+
+def test_pdf_visual_readability_gate_positive_and_negative(tmp_path):
+    fitz = __import__("pytest").importorskip("fitz")
+    pfc = str(ROOT / "skills" / "paper-figure-craft" / "scripts")
+    if pfc not in sys.path:
+        sys.path.insert(0, pfc)
+    import pdf_visual_readability as pvr
+
+    # 1. Clean human-style page (short 3-line caption, clean margins, normal labels) -> PASS (0 errors, 0 warnings)
+    clean_pdf = tmp_path / "clean.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_textbox(
+        fitz.Rect(72, 260, 540, 320),
+        "Figure 1. Subspace physics inversion in frozen world models. (a) Encoder embeddings float off the 3-D "
+        "manifold while our update snaps onto it. (b) It matches the oracle in-distribution and outperforms under shift.",
+        fontsize=9,
+    )
+    doc.save(clean_pdf)
+    doc.close()
+    res_ok = pvr.check_pdf_readability(clean_pdf)
+    assert res_ok["ok"] is True and res_ok["errors"] == []
+
+    # 2. Negative mutation: full-width 9-line caption soup + 4 BEST badges + margin overflow -> FAIL
+    bad_pdf = tmp_path / "bad.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    for x in (100, 180, 260, 340):
+        page.insert_text((x, 120), "BEST", fontsize=9)
+    page.insert_text((605, 160), "OVERFLOW_LABEL", fontsize=9)
+    page.insert_textbox(
+        fitz.Rect(50, 220, 560, 390),
+        "Figure 1. Effective inversion. (a) Real 64-D manifold (official env): Top-3 SVD (99.4% variance) forms a dome "
+        "(R2=0.958); baseline floats in 61-D noise (0.31-0.53), whereas Ours (Sub-GN) cuts MSE 4x (0.022->0.006). "
+        "(b) Matching oracle (n=75), OOD (n=45), fault (n=30): matches ID (86.7% L4) and reverses OOD (61.9% vs. 33.3%) "
+        "and fault (83.3% vs. 60.0%). (c) Dissection (n=75): baseline (68.0% ns) stalls while bias removal lifts SR "
+        "(81.3%->85.3%, +3/-0) and noise removal sharpens accuracy (42.7%->52.0%, +17.3%* over baseline).",
+        fontsize=9,
+    )
+    doc.save(bad_pdf)
+    doc.close()
+    res_bad = pvr.check_pdf_readability(bad_pdf)
+    assert res_bad["ok"] is False
+    assert any("PDF_CAPTION_WALL" in e for e in res_bad["errors"])
+    assert any("PDF_MARGIN_OVERFLOW" in e for e in res_bad["errors"])
+    assert any("PDF_BADGE_CLUTTER" in w for w in res_bad["warnings"])
+
+
+def test_ai_slop_audit_deterministic_and_triage():
+    import paper_narrative_checks
+
+    # 1. Clean pre-2023 human prose passes with zero AI-slop warnings
+    clean_tex = (
+        "\\section{Introduction}\n"
+        "We split an image into fixed-size patches, linearly embed each patch, add position embeddings, "
+        "and feed the sequence to a standard Transformer encoder. Experiments on ImageNet show competitive accuracy.\n"
+    )
+    res_clean = paper_narrative_checks.check_narrative_texts([("clean.tex", clean_tex)])
+    assert not any("NARR-AI-SLOP" in w for w in res_clean["warnings"])
+
+    # 2. English AI-slop vocab + formulaic rhythm + Chinese buzzwords all fire cleanly
+    slop_en = (
+        "\\section{Introduction}\n"
+        "We delve into the intricate interplay of latent dynamics and unveil a groundbreaking paradigm shift that "
+        "seamlessly bolsters accuracy. It is worth noting that this plays a pivotal role in the realm of world models. "
+        "Furthermore, our method works. Moreover, it scales. Additionally, it transfers. Notably, it converges. "
+        "Extensive experiments demonstrate that it not only improves speed but also cuts error---yielding gains---across tasks---everywhere---consistently---reliably.\n"
+    )
+    res_en = paper_narrative_checks.check_narrative_texts([("slop_en.tex", slop_en)])
+    assert any("NARR-AI-SLOP-VOCAB" in w for w in res_en["warnings"])
+    assert any("NARR-AI-SLOP-RHYTHM" in w for w in res_en["warnings"])
+
+    slop_zh = "\\section{引言}\n本文提出的方法深度赋能长程推理，实现范式转变。不仅如此，尤为重要的是，实验结果全方位超越基线。\n"
+    res_zh = paper_narrative_checks.check_narrative_texts([("slop_zh.tex", slop_zh)])
+    assert any("NARR-AI-SLOP-ZH" in w for w in res_zh["warnings"])
+
+    # 3. Review triage blocks `ready_to_freeze` -> `prose_polish` when reviewer flags medium/high AI-slop risk
+    import review_triage_lib as rtl
+    norm = rtl.normalize_review(
+        {
+            "score_6": 4.5,
+            "summary": "Solid experiments but heavy LLM phrasing.",
+            "ai_slop_risk": "high",
+            "ai_slop_tells": ["delve into the tapestry", "9-line Fig 1 caption wall"],
+            "blockers": [],
+        },
+        persona="calibrated",
+    )
+    assert norm is not None and norm["ai_slop_risk"] == "high"
+    norm["ok"] = True
+    triage = rtl.build_triage([norm])
+    assert triage["recommended_gate"] == "prose_polish"
+    assert triage["ai_slop_risk"] == "high"
+    assert triage["counts"]["ai_slop_flagged"] == 1
+    assert "delve into the tapestry" in triage["ai_slop_tells"]
+
+
+

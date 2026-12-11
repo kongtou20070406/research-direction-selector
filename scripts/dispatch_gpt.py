@@ -73,7 +73,7 @@ def dispatch_worker(
     runner=None,
 ) -> dict:
     repo = repo.resolve()
-    eff_model = model or _resolve_default_worker_model(sandbox)
+    eff_model = rds_profile.role_model(model) if model else _resolve_default_worker_model(sandbox)
     preexisting_dirty = awd.git_changed_files(repo)
 
     # Read-only workers tolerate parallel-session dirty trees; write workers fail fast unless explicitly allowed.
@@ -128,7 +128,9 @@ def dispatch_worker(
             )
             rc = proc.returncode
             reply = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
-            stderr = (proc.stderr or "").strip()[:500]
+            raw_err = (proc.stderr or "").strip()
+            err_lines = [ln for ln in raw_err.splitlines() if "WARN " not in ln]
+            stderr = ("\n".join(err_lines) if err_lines else raw_err)[-600:]
         except rds_profile.IdleTimeoutExpired as exc:
             rc, reply, stderr, timed_out_reason = 1, "", f"{type(exc).__name__}: {exc}", "idle_timeout"
         except subprocess.TimeoutExpired as exc:
@@ -213,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"DISPATCH [{res['task_id']}] {'PASS' if res['ok'] else 'FAIL'} model={res['model']} rc={res['returncode']}")
         if res["reply"]:
             print(res["reply"])
+        if not res["ok"] and res.get("stderr"):
+            print(f"  STDERR: {res['stderr']}", file=sys.stderr)
         for e in (res["gate"].get("errors") or []):
             print(f"  GATE_ERR: {e}", file=sys.stderr)
     return 0 if res["ok"] else 1

@@ -24,14 +24,15 @@ Order: `Abstract -> §1 Introduction -> §2 Setup -> §3 Method -> [§4 Theory] 
 - **Title (Clinical Guardrail)**: **Method** papers put the method name upfront with plain mechanism nouns (`FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness`, `Mamba: Linear-Time Sequence Modeling with Selective State Spaces`). **Discovery** papers state the finding/tension directly (`Vision Transformers Need Registers`). Ban hype (`Beyond`, `Towards`, `Rethinking`, `Suffices`) in both.
 - **Introduction**: **Method** papers run one tight rope (paradigm value -> concrete prior structural failure -> `We introduce <Name>` as the literal flip -> 1-to-1 coupled components -> matched-budget wins; contribution bullets are optional and must use claim/mechanism headers, never `\textbf{Method.}` / `\textbf{Experiments.}`). **Discovery** papers run belief/anomaly -> operational measure -> causal control -> boundary. **Hard bans**: never stuff `>= 3` negative/zero constraints into a wooden checklist central question (*"Without A, B, and C, can X do Y?"*), and never leak internal lab slogans (*"no longer four patches, a mirroring axiom"*) into prose. Keep 4-decimal tables and 95% CIs in Experiments.
 - **Setup, Method & Optional Theory**: One symbol per meaning; diagnose why prior designs fail before Eq. 1; keep **1–2 numbered equations** without coined parenthetical titles. Theory: 1–2 sentences of intuition, `<= 5` active symbols, `<= 5`-step sketch.
-- **Experiments & Limitations**: Matched **3-seed IEEE FP32** in Main Text; mark `↑`/`↓`, denominators, paired 95% CIs, and honest baseline wins. State protocol **once** in Setup and scope limits **once** in Limitations — never scatter caveats into Abstract, Conclusion, or captions.
+- **Experiments, Captions & Limitations**: Matched **3-seed IEEE FP32** in Main Text; mark `↑`/`↓`, denominators, paired 95% CIs, and honest baseline wins. **Captions (`<= 60`w, `<= 3` non-panel parens)**: 1 bold takeaway + 1 plain clause per panel; never recite plotted bar numbers or dump hardware/stat shorthand (`L4`, `ns`, `+3/-0`, `0.022->0.006`). State protocol **once** in Setup and limits **once** in Limitations.
 
 ## 3. Direct Sentences & Independent Chinese Prose
 
-One idea per sentence (12–22 EN words / 15–28 Han chars), subject & verb upfront, no backticks around numbers or model names. Draft `sections_en/` and `sections_zh/` **independently**:
+One idea per sentence (12–22 EN words / 15–28 Han chars), subject & verb upfront, no backticks around numbers or model names. Draft `sections_en/` and `sections_zh/` **independently**, and **keep standard ML proper terms in English** (`oracle`, `token`, `logits`, `backbone`, `rollout`, `KV cache`, `teacher forcing`, `RoPE`, `LoRA`) — never literal-translate them:
 
 | Translationese (Avoid) | Natural Academic Chinese (Write) |
 | --- | --- |
+| `神谕` / `令牌` / `教师强制` / `切除实验` | `oracle`（或 `理想参考`）/ `token` / `teacher forcing` / `消融实验` |
 | `学得表征` / `学得权重` | `表征` / `训练得到的权重` |
 | `零点门控机制` / `用于稳定训练的新颖架构` | `残差为零时停止更新的门控` / `引入……以稳定训练` |
 | `在被测试的检查点上展现出具有竞争力的性能` | `该方法在三个基准上均超过强基线（平均 +2.4%）` |
@@ -58,5 +59,5 @@ One idea per sentence (12–22 EN words / 15–28 Han chars), subject & verb upf
 ## Calm Revision Discipline
 
 - **Amplify-First (`拉长板先于消短板`)**: Promote `buried_assets` (Appendix -> Fig. 1/Table 1), sharpen causal contrast, and block defensive dilution (quarantine limits in §7; Gate 3 rejects watered-down drafts).
-- **Three Human Gates (max 2 rounds)**: Pitch (`rds pitch --archetype auto`) -> Code audit + isolated review (`rds review --archetype auto`, triaging `amplify_moves` before blockers) -> Stage lock + 3->5 pairwise compare (`rds review --compare [old]`; human decides).
+- **Three Human Gates (max 2 rounds, zero-memory only)**: Pitch (`rds pitch --archetype auto`) -> Code audit + fresh cold review (`rds review --archetype auto`, never reuse a prior reviewer subagent via `send_message`, triaging `amplify_moves` before blockers) -> Stage lock + 3->5 pairwise compare (`rds review --compare [old]`; human decides).
 - **Selection & anchor hygiene**: Prune ablations only by paired 95% CIs; confirm swept headlines once on held-out seeds; delete audit scars (`Card N`); check rounded prose (`0.074` -> `about 0.07 below`, never `within 0.07`); sync EN + ZH and run a 30s Page 1–2 cold-read.
