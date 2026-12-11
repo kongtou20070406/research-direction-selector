@@ -150,29 +150,29 @@ def detect_tunnel_vision(
     if "FRAGMENTATION_ALERT" in adv_blob or _PATCHWORK_RE.search(p_text):
         _add(
             "FRAGMENTATION_ALERT",
-            "Multiple disconnected findings/branches detected without one unifying mechanism.",
-            "这几条发现看起来彼此独立——它们背后是否指向同一个更深层的统一原理/低维结构，能融成 1 个大发现？",
+            "Multiple independent findings/branches accumulated without one unifying mechanism.",
+            "思考建议：这几条结论彼此独立，背后是否存在同一个更底层的统一机制或低维结构，可以将碎片收束为单一发现？",
         )
 
     if "UNEXPLAINED_BOUNDARY" in adv_blob or (_UNIFIED_WRAPPER_RE.search(p_text) and _DOWNSTREAM_STUCK_RE.search(p_text)):
         _add(
             "UNEXPLAINED_BOUNDARY",
-            "Failure regime may be wrapped in a heavier operator or left without first-principles root cause.",
-            "先停一下更重的统一封装：在当前失效边界上，导致方法崩掉的第一性物理/机制原因到底是什么？",
+            "Failure regime may be wrapped in a heavier operator before isolating its first-principles root cause.",
+            "思考建议：在引入更重的统一封装前，先用 5 分钟切片核实：当前失效边界的第一性物理或机制原因是什么？",
         )
 
     if (isinstance(stall_info, dict) and stall_info.get("flagged")) or _STACKING_RE.search(p_text):
         _add(
             "STACKING_OR_STALL",
             "Stacking extra backbones/constraints or tuning stall detected before testing simpler premises.",
-            "先停手叠模块/加约束：如果剥掉当前最重的预设前提（或先拿已落盘单模跑完端到端错因拆解），瓶颈还在不在？",
+            "思考建议：在继续叠加模块或约束前，若去掉当前最重的前提假设（或先完成现有单模端到端错因拆解），瓶颈是否仍然存在？",
         )
 
     if _UPSTREAM_SAT_RE.search(p_text) and _DOWNSTREAM_STUCK_RE.search(p_text):
         _add(
             "UPSTREAM_DOWNSTREAM_SPLIT",
             "Upstream proxy metric looks near ceiling while downstream end-to-end target remains stuck.",
-            "上游指标已逼近上限但下游仍卡死——上游预训练/训练目标是不是从一开始就漏掉了下游真正要解的结构问题？",
+            "思考建议：上游代理指标接近上限而下游指标停滞，上游训练或预训练目标是否漏掉了下游真正要解的结构问题？",
         )
 
     goal_snip = _short_file(root / "GOAL.md", 300)
@@ -242,18 +242,19 @@ def run_cold_read_challenge(
     challenge: dict[str, Any] | None = None
     if target.get("transport") != "deterministic" or caller is not None:
         cold_prompt = (
-            "You are an independent, zero-context Research PI performing a 30-second COLD READ to break an executing AI's sunk-cost tunnel vision.\n"
+            "You are a thoughtful, zero-context Research Peer performing a 30-second COLD READ to help a scientist avoid sunk-cost tunnel vision.\n"
+            "Your tone is collegial and helpful—give sharp thinking prompts that lift cognitive load, never bossy orders.\n"
             "You have NO prior history with this project—judge strictly from the sterile card below:\n\n"
             f"{det['digest']}\n\n"
-            "Identify: (1) the single sharpest sunk-cost blind spot or patchwork inertia, "
-            "(2) one hidden assumption or heavy constraint worth questioning/dropping, and "
-            "(3) at most 2 crisp, plain-language PI questions the researcher should ask before burning compute or freezing a draft.\n"
+            "Offer: (1) the single sharpest sunk-cost blind spot worth checking, "
+            "(2) one hidden assumption or heavy constraint worth questioning, and "
+            "(3) at most 2 concise, plain-language thinking prompts to help the researcher decide their next move.\n"
             "Write all JSON string values in the SAME language as the Current Proposal/Report (concise Chinese if Chinese, English if English).\n"
             "Return ONLY valid JSON matching:\n"
             '{"verdict": "proceed|challenge|stop_and_diagnose", '
-            '"sunk_cost_blind_spot": "<1 sharp sentence>", '
-            '"hidden_assumption_to_drop": "<1 sharp sentence>", '
-            '"pi_questions_for_user": ["<question 1>", "<question 2>"]}'
+            '"sunk_cost_blind_spot": "<1 concise sentence>", '
+            '"hidden_assumption_to_drop": "<1 concise sentence>", '
+            '"pi_questions_for_user": ["<thinking prompt 1>", "<thinking prompt 2>"]}'
         )
         fn = caller or fw._call_llm_text
         raw, err = fn(cold_prompt, target, cwd=root, timeout=90, max_tokens=None)
@@ -427,16 +428,16 @@ def hook_cold_read_challenge(
             qs = [str(q) for q in (ch.get("pi_questions_for_user") or [])[:2]]
             lines = [
                 f"[RDS Cold-Read PI Challenge · {verdict} · worker={latest.get('worker_model')}]",
-                f"- Blind spot: {ch.get('sunk_cost_blind_spot', '')}",
-                f"- Hidden assumption to question: {ch.get('hidden_assumption_to_drop', '')}",
-                "- Directive: Address or falsify this before stacking patches/compute; if it affects direction, surface the PI questions below to the researcher.",
+                f"- Possible blind spot: {ch.get('sunk_cost_blind_spot', '')}",
+                f"- Assumption worth questioning: {ch.get('hidden_assumption_to_drop', '')}",
+                "- Suggestion: Self-check or falsify this before committing more patches/compute, and share the thinking prompts below with the researcher if direction is affected.",
             ]
             for idx, q in enumerate(qs, 1):
                 lines.append(f"  Q{idx}: {q}")
             ctx_parts.append("\n".join(lines))
             if qs:
                 user_lines.append(
-                    f"> **[RDS Cold-Read PI · {verdict}]** {ch.get('sunk_cost_blind_spot', '')} — 建议先追问：{' / '.join(qs)}"
+                    f"> **[RDS Cold-Read PI · 辅助思考建议]** {ch.get('sunk_cost_blind_spot', '')} — 可供参考的角度：{' / '.join(qs)}"
                 )
             updates["cold_read_injected_ts"] = gen_ts
 
@@ -451,13 +452,13 @@ def hook_cold_read_challenge(
             qs = det["pi_questions"][:2]
             alert_lines = [
                 f"[RDS Auto Tunnel-Vision Alert · {codes}]",
-                "- Self-check before coding or running GPU: pause sunk-cost inertia and verify the questions below (or surface them to the researcher).",
+                "- Quick sanity check before stacking code or GPU runs — verify these angles or share them with the researcher to assist thinking:",
             ]
             for idx, q in enumerate(qs, 1):
                 alert_lines.append(f"  Q{idx}: {q}")
             ctx_parts.append("\n".join(alert_lines))
             if qs and not user_lines:
-                user_lines.append(f"> **[RDS 自动防惯性提醒 · {codes}]** 建议追问：{qs[0]}")
+                user_lines.append(f"> **[RDS 辅助思考 · {codes}]** {qs[0]}")
             updates["cold_read_sig"] = det["signature"]
             if cfg["auto_spawn_llm"]:
                 spawn_cold_read_async(root, proposal=scan_text, profile=profile, spawner=spawner)
