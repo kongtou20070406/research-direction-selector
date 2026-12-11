@@ -14,61 +14,58 @@ English · [简体中文](README.zh-CN.md)
 [![stars](https://img.shields.io/github/stars/kongtou20070406/research-direction-selector?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/stargazers)
 [![v6-legacy](https://img.shields.io/badge/v6%20archive-legacy%2Fv6-lightgrey.svg?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6)
 
-**A low-friction research workflow and 0-token verification tool belt that offloads engineering plumbing, literature tracking, and blind-spot auditing—leaving researchers free to focus on hypotheses, mechanisms, and experiments.**
+**A low-friction research workflow for coding agents: offload repetitive plumbing, literature checks, and submission verification so your time stays on actual science.**
 
 </div>
 
-RDS pairs one researcher and a **Lead model** (hypothesis design, mechanism modeling, prose, figures) with parallel engineering workers, a live literature aligner, and a zero-context Cold-Read reviewer across Claude Code, Codex, Antigravity, Cursor, or any CLI agent.
+RDS sits quietly behind Claude Code, Codex, Antigravity, Cursor, or any CLI agent. You keep deciding what problem to work on, which assumptions to challenge, and which direction to take; RDS handles worker isolation, GPU/storage safety, recent-paper checks, and 0-token verification before you burn compute or submit a paper.
 
-> **Scope & non-goals (30-second fit check):** RDS is **not** an unattended AutoResearch loop that mutates hyperparameters overnight and auto-generates papers. Direction, problem selection, and assumption-breaking stay with the researcher; RDS handles isolation, literature alignment, compute safety, and deterministic verification.
+> **Scope (30-second fit check):** RDS is **not** an unattended AutoResearch bot that sweeps hyperparameters overnight and writes papers for you. It is a lightweight support layer for researchers who want less operational overhead without handing away scientific judgment.
 
-## What RDS handles for you
+## Why use RDS
 
-1. **Offload engineering & operational overhead:** Human-facing project state stays in 3 files (`GOAL.md`, `BELIEFS.md`, `RESULTS.json`). Worker isolation behind locked test hashes, conflict-free local/SSH GPU leases, and OS-drive scratch caps (`<= 5 GB`) run silently in the background.
-2. **Zero-context Cold-Read thinking prompts:** Long sessions lock executing agents into sunk-cost inertia. RDS scans project state and the agent's latest report (0 tokens, `<5 ms`) for 4 structural failure modes—*fragmented patchwork*, *unexplained failure boundaries*, *stacking on a plateau*, and *upstream-vs-downstream metric splits*—and optionally spawns a zero-history Cold-Read worker (`rds review --mode challenge`) that surfaces 1–2 concise angles for both the Lead model and the researcher.
-3. **Grounded literature alignment (`rds frontier align`):** Before introducing a new loss or module, RDS cross-expands queries, retrieves recent papers with strict ID allowlist checks, extracts prior limitations, and identifies reusable primitives and known dead ends.
-4. **0-token verification prior to compute or submission:** Numeric provenance, pure-vector printed-size figure gates, prose-locked LaTeX layout audits, and claim-before-code checks execute deterministically before GPU hours or review tokens are spent.
+1. **Low friction by default:** Talk to your agent normally—human-facing project state stays in 3 plain files (`GOAL.md`, `BELIEFS.md`, `RESULTS.json`), and the global `rds` CLI boils down to 6 core verbs (`status`, `frontier`, `ask`, `verify`, `review`, `ops`). Background hooks are optional.
+2. **Less operational babysitting:** Locks test files before delegating code edits, checks local/SSH GPUs with FIFO leases so runs do not collide, and keeps OS-drive scratch under 5 GB.
+3. **Less reinvention & fewer blind spots:** `rds frontier align` pulls recent papers with strict ID checks before you build a new module, and optional zero-context checks (`rds review --mode challenge`) surface 1–2 concise angles when a track stalls or fragments.
+4. **0-token verification before compute or submission:** Plain Python scripts catch numeric drift, broken citations, vector figure font defects, and LaTeX overflow before you spend GPU hours or review quota.
 
 ## What it looks like in practice
 
-You interact with your Lead model in plain language; RDS exposes **6 Core CLI Verbs** (`status`, `frontier`, `ask`, `verify`, `review`, `ops`, with all specialist aliases preserved):
+Most of the time you do not type commands—your agent calls `rds` behind the scenes and shows you results and decision options:
 
-| Research task | Background execution | Deterministic check |
+| What you are doing | What runs quietly | 0-token check |
 |---|---|---|
-| Review cross-track status | `rds status --ai` compiles one canonical state pulse with staleness alerts and A/B decision options | Stale-ledger radar + A/B & machine-draft habit checks (`rds plain`) |
-| Counter sunk-cost drift | 0-token trap scan + optional zero-context Cold-Read worker (`rds review --mode challenge`) | Deduplicated 1–2 thinking prompts to both Lead model and researcher |
-| Vet a new mechanism or loss | `rds frontier align` retrieves recent papers, dissects prior weaknesses, and queries local notes | Candidate-ID anti-hallucination filter + anti-reinvention pre-check |
-| Delegate code or launch GPU runs | `rds ask` isolates workers behind test hashes; `rds resources preflight` coordinates local/SSH GPUs | Conflict-free `(host, gpu)` FIFO lease + scratch cap (`<= 5 GB`) + idle watchdog |
-| Draft, polish, or freeze a manuscript | Three human gates: Page-1 Pitch -> Evidence/Amplification Triage -> Blind A/B Compare (`rds review`) | `rds verify` (citations, numeric provenance, prose-locked fact diff, layout) |
-| Produce publication figures | 2-pass auto-cell HTML/SVG + Matplotlib compositor (`rds fig compose`) + joint audit (`rds fig joint`) | Pure-vector DOM/PDF printed font floor, anonymity, and manifest-prose sync |
+| Checking progress across tasks | `rds status --ai` reads one state file and flags stale notes or stalled runs | Ledger staleness + plain-language A/B checks (`rds plain`) |
+| Vetting a new idea or loss | `rds frontier align` fetches recent papers, lists prior limitations, and checks local notes | Strict paper-ID allowlist + duplicate-work check |
+| Delegating code or launching GPU runs | `rds ask` isolates workers behind test hashes; `rds resources preflight` coordinates local/SSH GPUs | Conflict-free `(host, gpu)` lease + scratch cap (`<= 5 GB`) + idle watchdog |
+| Drafting, revising, or freezing a paper | Page-1 pitch check, evidence-vs-prose triage, blind A/B compare, and optional cold-read prompts (`rds review`) | `rds verify` (citations, numeric provenance, prose-locked diff, layout) |
+| Making conference figures | Hybrid HTML/SVG + Matplotlib compositor (`rds fig compose`) and caption/prose check (`rds fig joint`) | Pure-vector printed font floor, anonymity, and manifest-prose sync |
 
-Direct CLI or CI invocation (globally available after `rds setup`):
+When you want to run commands directly from a terminal or CI (available globally after `rds setup`):
 
 ```bash
-rds status --ai                                              # 10-second state pulse + thinking prompts when traps fire
-rds frontier align "recurrent latent reasoning"              # Live paper alignment, reusable primitives & prior weaknesses
-rds review --mode challenge                                  # Zero-context Cold-Read review of hidden assumptions
-rds verify paper/ --stage language --code src/ --with-paper  # One-shot deterministic audit (numbers, narrative, layout, code)
+rds status --ai                                              # 10-second project pulse
+rds frontier align "recurrent latent reasoning"              # Check recent papers & prior limitations
+rds verify paper/ --stage language --code src/ --with-paper  # One-shot deterministic audit
+rds review --mode challenge                                  # Optional zero-context second look on current plan
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf
-rds ops install-cli                                          # Install/refresh portable global `rds` shim in ~/.local/bin
+rds ops install-cli                                          # Install or refresh ~/.local/bin/rds
 ```
 
 ## Quickstart
 
-RDS runs out of the box with the global `rds` CLI and standard agent skills; background hooks are **optional**.
-
 ### Option A: Paste this prompt to your Coding Agent (recommended)
 
-Paste into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. The agent probes the environment first (zero edits), confirms options in one message, and completes setup non-interactively:
+Paste into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI. The agent checks your machine first without changing files, confirms choices in one short message, and finishes setup:
 
 ```text
 Install and configure Research Direction Selector (https://github.com/kongtou20070406/research-direction-selector) in my local tools folder:
-1. Clone the repo (if not already cloned) and run `python scripts/bootstrap.py setup --report-json` to auto-probe CPU/RAM/GPU, SSD/HDD storage tiers, Python environment, agent skill folders, model backend, and missing optional packages without changing any files.
-2. Summarize what is already present (including recommended CPU/GPU everyday-use guardrails and hot-SSD / cold-HDD storage tiers keeping OS-drive scratch <= 5 GB) and ask me in one short message:
+1. Clone the repo (if not already cloned) and run `python scripts/bootstrap.py setup --report-json` to inspect CPU/RAM/GPU, SSD/HDD storage tiers, Python environment, agent skill folders, model backend, and missing optional packages without changing any files.
+2. Summarize what is already present (including recommended CPU/GPU guardrails and hot-SSD / cold-HDD storage tiers keeping OS-drive scratch <= 5 GB) and ask me in one short message:
    - Confirm the auto-probed CPU/GPU/storage guardrails and which optional Python extras to install (`paper`, `formal`, or `all`)?
    - Which optional companions to install: Proofline, Obelisk (Node >=22.13), and/or Cadence (`paper-ai-detector`)?
    - Whether to link an Obsidian/notes folder (`--vault`), enable the automatic External Frontier Brain (`--enable-frontier-brain`), and initialize my first project (`probe`, `paper`, or `program`).
-3. After I confirm, run `python scripts/bootstrap.py setup --yes` with my chosen flags (which also installs the global `rds` CLI shim into `~/.local/bin`), then verify with `rds doctor --env --no-tasks`.
+3. After I confirm, run `python scripts/bootstrap.py setup --yes` with my chosen flags (which also installs `~/.local/bin/rds`), then verify with `rds doctor --env --no-tasks`.
 ```
 
 ### Option B: Install from your terminal
@@ -83,29 +80,29 @@ rds init path/to/your-project --mode probe   # Modes: probe | paper | program
 rds doctor --env --no-tasks
 ```
 
-Prerequisites, multi-backend routing (`codex` / `claude` / `openai-http` / `magpie`), legacy migration (`rds migrate`), and optional hook snippets are documented in [DEPLOY.md](DEPLOY.md).
+Prerequisites, multi-backend routing (`codex` / `claude` / `openai-http` / `magpie`), legacy migration (`rds migrate`), and optional hooks are in [DEPLOY.md](DEPLOY.md).
 
 ## Core design principles
 
-1. **Independent verification & zero-context review:** The Lead model forms a mechanism-grounded prior before inspecting worker outputs, requires reproducible raw evidence (tests, counterexamples, Z3/Lean certificates), and pairs with a zero-context Cold-Read reviewer to counter sunk-cost drift.
-2. **Reference vs. engine separation:** Core models remain in minimal native PyTorch under `reference/` (1:1 with paper equations); `Triton`/`CUDA`/`torch.compile` kernels live in `engine/` behind forward+backward numerical parity gates.
-3. **Provenance, vector figure gates & clinical epistemology:** Reported numbers bind to `RESULTS.json` / `number_provenance.json`, figures pass pure-vector printed-size gates before visual review, and agents share the 3-anchor Clinical Epistemic Core (Popper, Campbell & Stanley, Feynman) via `rds taste`.
-4. **Single source of truth:** Human-facing state stays in `GOAL.md`, `BELIEFS.md`, and `RESULTS.json`. `rds hub` compiles one canonical `.rds/hub_state.json` into Obsidian Markdown, the 6-tab HTML dashboard, and `rds status --ai`.
+1. **Evidence over verbal verdicts:** The Lead model forms its own mechanism prior first, requires verifiable outputs (tests, counterexamples, Z3/Lean certificates) from workers, and keeps human judgment in charge.
+2. **Clean `reference/` vs. fast `engine/`:** Core models stay in minimal native PyTorch under `reference/` (1:1 with paper equations); `Triton`/`CUDA`/`torch.compile` kernels live in `engine/` behind forward+backward numerical parity tests.
+3. **Deterministic gates before review:** Reported numbers bind to `RESULTS.json` / `number_provenance.json`, figures pass pure-vector printed-size checks before visual review, and agents share concise scientific taste rules (`rds taste`).
+4. **One source of truth:** Human-facing state stays in `GOAL.md`, `BELIEFS.md`, and `RESULTS.json`. `rds hub` projects `.rds/hub_state.json` cleanly to Obsidian Markdown, the 6-tab HTML dashboard, and `rds status --ai`.
 
-Layer boundaries (`scripts/` vs. `skills/` vs. `extras/`), CI module budgets (`<= 1,000` lines, 0 legacy exceptions), and the full CLI surface are specified in [CHARTER.md](CHARTER.md).
+Layer boundaries (`scripts/` vs. `skills/` vs. `extras/`), CI module budgets (`<= 1,000` lines, 0 legacy exceptions), and the full CLI surface live in [CHARTER.md](CHARTER.md).
 
 ## Recommended companion tools
 
-RDS integrates with three optional open-source companions:
+RDS works alongside three optional open-source tools:
 
-- **[Proofline](https://github.com/kongtou20070406/proofline)** — Zero-GPU PyTorch Roofline profiler with machine-checked Z3 + Lean 4 latency-bound certificates between `reference/` and `engine/`.
-- **[Obelisk](https://github.com/tommy0103/obelisk)** — Queryable local SQLite index over past coding-agent sessions and subagents for cross-session and post-compaction evidence recall.
+- **[Proofline](https://github.com/kongtou20070406/proofline)** — Zero-GPU PyTorch Roofline profiler with Z3 + Lean 4 latency-bound certificates between `reference/` and `engine/`.
+- **[Obelisk](https://github.com/tommy0103/obelisk)** — Local SQLite index over past coding-agent sessions for cross-session and post-compaction evidence recall.
 - **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — Pure-CPU (~0.12 s/paper), lexicon-blind 1D wavelet paragraph cadence analyzer mounted non-blockingly as `rds cadence`.
 
 ## Upgrading & v6 archive
 
 - **Upgrades:** Safe minor updates auto-apply via `post-merge` hooks and `rds sync` without overwriting custom settings; major version jumps or new guardrails prompt once via `rds setup --upgrade` (see [DEPLOY.md](DEPLOY.md)).
-- **Legacy v6 archive:** The `v6.3.0` codebase (`native/`, `rds_models/`, `schemas/`) is preserved on [`legacy/v6`](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6).
+- **Legacy v6 archive:** The `v6.3.0` codebase (`native/`, `rds_models/`, `schemas/`) stays on [`legacy/v6`](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6).
 
 ## Contributing
 
