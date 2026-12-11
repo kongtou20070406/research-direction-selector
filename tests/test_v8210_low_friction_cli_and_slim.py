@@ -36,7 +36,7 @@ def test_install_global_cli_shim_windows_and_posix(tmp_path: Path, monkeypatch: 
     # Negative PATH check: bin_posix not on PATH -> on_path=False with actionable hint
     bin_posix = tmp_path / "posix_bin"
     res_p = bootstrap.install_global_cli_shim(
-        repo=REPO_ROOT, bin_dir=bin_posix, platform_name="posix", python_exe="/usr/bin/python3",
+        repo=REPO_ROOT, bin_dir=bin_posix, platform_name="posix", python_exe=sys.executable,
     )
     assert res_p["ok"] is True
     assert res_p["on_path"] is False
@@ -44,14 +44,14 @@ def test_install_global_cli_shim_windows_and_posix(tmp_path: Path, monkeypatch: 
     shim_p = Path(res_p["shim_path"])
     assert shim_p.name == "rds" and shim_p.is_file()
     body_p = shim_p.read_text(encoding="utf-8")
-    assert body_p.startswith("#!/usr/bin/env sh") and "rds_cli.py" in body_p
+    assert body_p.startswith("#!/bin/sh") and "rds_cli.py" in body_p
 
     # Live execution smoke on host OS
     if os.name == "nt":
         proc = subprocess.run(["cmd", "/c", str(shim_w), "--help"], capture_output=True, text=True, check=False)
     else:
         proc = subprocess.run([str(shim_p), "--help"], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0
+    assert proc.returncode == 0, f"shim failed: rc={proc.returncode} stderr={proc.stderr!r}"
     assert "Core 6 Verbs" in proc.stdout
 
 

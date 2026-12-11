@@ -564,7 +564,7 @@ def install_global_cli_shim(
     else:
         shim = target_dir / "rds"
         body = (
-            "#!/usr/bin/env sh\n"
+            "#!/bin/sh\n"
             "export PYTHONDONTWRITEBYTECODE=1\n"
             f"exec {shlex.quote(py)} -E -s -X utf8 -B {shlex.quote(cli_path)} \"$@\"\n"
         )
