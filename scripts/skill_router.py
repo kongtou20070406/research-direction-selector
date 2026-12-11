@@ -20,6 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import experience_brief  # noqa: E402
+import rds_cold_read  # noqa: E402
 import rds_frontier_align  # noqa: E402
 import rds_profile  # noqa: E402
 
@@ -246,15 +247,26 @@ def _build_hook_parts(
     if align_updates:
         new_cache.update(align_updates)
 
+    cr_block, cr_user_md, cr_updates = rds_cold_read.hook_cold_read_challenge(
+        prompt, cwd=cwd, profile=prof, session_cache=new_cache, same_prompt=same_prompt, transcript_path=transcript_path,
+    )
+    if cr_block:
+        parts.append(cr_block)
+    if cr_updates:
+        new_cache.update(cr_updates)
+
     if cfile is not None and new_cache != prev_cache:
         _save_router_cache(cfile, new_cache)
 
     limit = int(prof.get("compact_warn_tokens") or 250_000)
     est = estimate_transcript_tokens(transcript_path)
-    user_md = ""
+    user_banners: list[str] = []
+    if cr_user_md:
+        user_banners.append(cr_user_md)
     if limit > 0 and est >= limit:
         banner = str(prof.get("compact_user_banner") or "> Context watermark: ~{active_k}k / {limit_k}k tokens. Consider `/compact`.")
-        user_md = banner.format(active_k=est // 1000, limit_k=limit // 1000)
+        user_banners.append(banner.format(active_k=est // 1000, limit_k=limit // 1000))
+    user_md = "\n".join(user_banners)
 
     return "\n\n".join(p for p in parts if p.strip()), user_md
 

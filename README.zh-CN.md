@@ -14,57 +14,72 @@
 [![stars](https://img.shields.io/github/stars/kongtou20070406/research-direction-selector?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/stargazers)
 [![v6-legacy](https://img.shields.io/badge/v6%20archive-legacy%2Fv6-lightgrey.svg?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6)
 
-**面向“一人即科研舰队”的轻量化科研工作流与零 token 确定性验收系统。**
+**面向“一人即科研舰队”的低摩擦科研外骨骼与零 token 确定性验收系统——为推进真实学术边界而生，拒绝量产 AutoResearch 学术垃圾。**
 
 </div>
 
-RDS 让一位研究者与**主模型**（负责假说设计、机理建模、论文正文与图表审美）并肩调度工程与只读审稿代理（支持 Claude Code、Codex、Antigravity、Cursor 等任意命令行 agent），并用确定性 Python 门禁在烧算力或投稿前拦住代码漏洞、数值漂移和视觉硬伤。
+RDS 让一位研究者与**主模型**（负责假说设计、机理建模、论文正文与图表审美）并肩调度工程代理、外挂前沿大脑与自动零上下文冷眼 PI（支持 Claude Code、Codex、Antigravity、Cursor 等任意命令行 agent）。
 
-> **劝退与边界说明：** RDS v8 面向开放性科学探索、机器学习架构/理论迭代以及 LaTeX + Python 科研流。它**不是**无人值守的自动调参器或刷榜循环——每次开跑前都需要先和模型共同定义可证伪假说与公平基线。
+> **劝退与边界说明：** RDS **不是**无人值守的 AutoResearch 调参刷榜水文机。选题、科研品味与推翻公设由人掌舵；RDS 负责自动把关前沿对齐、打断 AI 沉没成本盲区、防算力冲突与执行投稿级确定性门禁。
+
+## RDS 主打什么
+
+1. **科研外骨骼，而不是量产垃圾的自动机：** 人类掌握方向判断与突破直觉；AI 负责在锁定测试哈希保护下并行写工程、跑对照、拿原始证据。
+2. **自动零上下文“冷眼 PI”（专门治 AI 沉没成本盲区）：** 干活久了的主对话 AI 极易被 100k 历史锁死在局部打补丁。RDS 自动以零 token（`<5 ms`）扫描项目状态与 **AI 自己刚发出的最新汇报**，捕获 4 类真实科研陷阱——*四项发现碎片拼盘*、*失败边界硬套重壳*、*平台期盲目叠骨干/加约束*、*上游代理见顶而下游卡死*——并在后台静默拉起零历史包袱的独立冷眼 PI（`rds review --mode challenge`），自动向**主模型与研究者双方**递上 1–2 句一针见血的反问，无需用户自己会提问。
+3. **站在巨人肩膀上加速（`rds frontier align`）：** 提新机制、新损失或破局方案前，自动跨子域扩词、实时检索近一年论文并严查真实 ID（零幻觉），直接拆解前人论文的弱点、可借力积木与可绕过的暗坑。
+4. **烧卡与投稿前的零 token 硬门禁：** 数值溯源（`RESULTS.json` / `number_provenance.json`）、纯矢量真实印刷字号图表门禁、锁词 LaTeX 排版审计、先论证后改码审计，以及本地/远程 SSH 防撞卡 GPU 租约全部确定性运行。
+
+## 按需选用三档入口（低摩擦起步）
+
+挑最轻的一档起步，用不到的模块完全隐身不打扰：
+
+| 使用档位 | 适合谁 | 实际用到的命令（全局 `rds` CLI） |
+|---|---|---|
+| **1. 纯写论文与画图** | 只要审稿、数字核验、顶会纯矢量图与 LaTeX 压页 | `rds verify`、`rds review`、`rds fig <compose\|audit\|joint>`、`rds typeset`（免钩子、免 Vault） |
+| **2. 单课题实验攻关（`probe` / `paper`）** | 假说验证、前沿防撞车、跳出调参停滞 | 叠加 `rds status`、`rds frontier align`、`rds ask`、自动冷眼 PI 与 `rds resources preflight` |
+| **3. 多线舰队指挥台（`program`）** | 长期开放难题、多课题与本地/远程多卡调度 | 叠加 `program.json` 四态命题树、6 标签 HTML/Obsidian 指挥台（`rds hub`）与可选钩子 |
 
 ## 实际使用方式
 
-日常科研中无需手敲命令，直接用自然语言和主模型对话即可。RDS 作为**面向 AI 的后台工具带**（`rds` CLI + 标准 agent skills，零强制钩子），由 AI 静默运行校验，只把结论、原始证据和需要你拍板的选项呈出来：
+日常科研直接用大白话和主模型对话即可。RDS 收敛为 **Obelisk 风格核心 6 动词**（`status`、`frontier`、`ask`、`verify`、`review`、`ops`，全部 40 个专精旧动词保持 100% 直调兼容）：
 
-| 你在对话里提的需求 | 后台静默流转的动作 | 零 token 确定性门禁 |
+| 科研流中的真实场景 | 后台自动流转的动作 | 零 token 确定性门禁 |
 |---|---|---|
-| “用大白话盘一下各条线进展” | `research-lead` 静默跑 `rds status --ai`（含 `v8.7` 过期雷达），沿用 `ml-paper-audit` 的五槽位大白话汇报协议、显式 A/B 拍板选项与主会话隔离（禁自造名、禁缩写、禁公式、禁标题墙与日志倾倒） | 顶层台账滞后雷达 + 同仓支线知识库汇聚 + `rds plain`（孤立 A/B 选项、对话大白话与 27 条机器坏习惯检测） |
-| “上卡验证这个新机制” | `research-gate` 先过 60 秒反重复发明预检（`rds frontier check` / `rds frontier scan` + `rds kb` + 已有脚本复用）；`reference/` 写纯净 PyTorch，可选用 Proofline 算理论下界，有空间再进 `engine/` 写算子 | 外界前沿与内部禁区预检 + AST 纯净度 + 前反向数值等价 + 同配方多随机种子基线 |
-| “让独立审稿人核一下这条证明” | 并发拉起只读审稿代理，只收可复现原始证据（不收口头结论） | Lean 4 / SymPy / Python 反例或纯 CPU 探针复核 |
-| “写第 3 节 / 准备顶会封板” | `paper-write` 三道人审闸门：首屏 Pitch → `[EVIDENCE]`/`[PROSE]` 分流 → 纯润色（盲审自动附带渲染页图与 `figures_sha256`；code-audit 核查论文公式与打分对称性） | `paper_gate.py --milestone`（`paper_narrative_checks.py` 缩写冲突/孤立图表/TOST 谬误、`manuscript_formal.py` `number_provenance.json` + `ci_of`、`polish_diff.py` 排版参数免误报事实锁、`verify_bib.py` arXiv/Crossref/OpenAlex/Semantic Scholar + `CITE-UNCHECKED`） |
-| “画一张主图” | 主模型用 `1:1 pt` 纯矢量 HTML/SVG（`templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html`）、Ti*k*Z 或 Matplotlib 直接出图并绑定 `RESULTS.json` | `render_html_svg.py` DOM/SVG 探针（`getScreenCTM()` 真实印刷字号、`text_on_mark`、禁 `<pattern>`/`paint-order`）+ `audit_figure_taste.py --views`（`.html` 审计、`squint.png` 眯眼层次、XY 切分面板图、PDF Type-3/双盲） |
-| “修双栏溢出并按 ICML 压页” | 先用 `layout_audit.py --snapshot-prose` 锁正文词序，成批修完 `.tex` 溢出后再验零改词 | `layout_audit.py` 行号定位 + PDF 撞框/孤立标题检查 + `--verify-prose` |
-| “并行拉代理干活但别卡死本机” | `rds resources` 按本机硬件落实 CPU/GPU 与 SSD/HDD 存储分层红线；`scripts/quota_router.py` 监控配速并自动 `429` 降级；`scripts/sessions.py` 登记并行 worktree | 路径/GPU 冲突拦截 + 系统盘 scratch 上限（`<=5 GB`）+ 先验收集成再清理 |
+| 盘进展或需要拍板 | `rds status --ai` 同步 `.rds/hub_state.json`、滞后雷达与 `research-lead` 大白话 A/B 卡 | 顶层台账过期雷达 + `rds plain`（孤立 A/B 与 27 条机器坏习惯检测） |
+| AI 陷入拼盘、停滞或硬套重壳 | `rds_cold_read.py` 自动扫描项目状态与 AI 最新汇报，静默拉起零上下文冷眼 PI | 双通道提醒（主模型 `additionalContext` + 用户端 1–2 句 PI 反问卡片） |
+| 提出新机制、新损失或破局点 | `rds frontier align` 扩词检索实时最新论文，拆出可借力积木与前人结构弱点 | 严格候选 ID 防幻觉白名单 + 本地知识库防重复发明检查 |
+| 派发 GPU 训练或并行写代码 | `rds resources preflight` 以 FIFO 互斥队列防撞卡；`rds ask` 锁测试哈希隔离工程代理 | 无冲突 `(host, gpu)` 租约 + 系统盘 scratch 上限（`<= 5 GB`）+ 流式静默看门狗 |
+| 起草、润色或顶会封板 | `rds review`（首屏 Pitch → 证据/贡献强化分流 → 盲评 A/B）+ 先论证后改码审计 | `rds verify`（`paper_gate`、`manuscript_formal`、`polish_diff` 事实锁、`verify_bib`、`layout_audit`） |
+| 制作顶会出版级主图 | 两遍自动格子测量 HTML/SVG + Matplotlib 混合排版（`rds fig compose`）+ 图文联合审计（`rds fig joint`） | 纯矢量 DOM/PDF 门禁（`getScreenCTM()` 印刷字号底线、禁 Type-3/匿名泄密、清单正文同步） |
 
-如果你习惯在终端或 CI 里直接调用，核心命令同样开箱即用：
+终端或 CI 中同样可全局直调（`rds setup` 后任意目录可用）：
 
 ```bash
-rds status --ai                                          # 读取唯一真源 .rds/hub_state.json 输出 10 秒决策脉冲
-rds frontier check --query "recurrent latent reasoning"  # 60 秒反重复发明预检（外界最新论文 + 内部知识库 + 仓内可复用脚本）
-rds timeline --hours 72                                  # 过去 72 小时双轨时间线（外界前沿论文 × 内部转向、实验结果与云端作业）
-rds verify paper/ --stage language --code src/ --with-paper  # 一键确定性总检（溯源、叙事、排版、代码核查）
-rds fig html fig1.html --out fig1.pdf --venue icml --span full --png
-rds fig audit fig1.png --source fig1.html --views views/ # 物理/HTML/PDF 门禁 + 1.2mm 眯眼图与面板裁切
-rds hub --vault ~/notes/research                         # 编译 .rds/hub_state.json -> Obsidian 原生 MD（含 GOAL C0-C3）与 HTML 指挥台
+rds status --ai                                          # 10 秒决策脉冲 + 自动附带 PI 防惯性反问
+rds frontier align "recurrent latent reasoning"          # 站在巨人肩膀上对齐最新论文与前人弱点
+rds review --mode challenge                              # 零上下文冷眼 PI 专门抓沉没成本盲区
+rds verify paper/ --stage language --code src/ --with-paper  # 一键确定性总检（溯源、叙事、排版、代码）
+rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf # 两遍自动测格纯矢量混合出图
+rds ops install-cli                                      # 在 ~/.local/bin 安装/刷新跨平台全局 `rds` 命令
 ```
 
 ## 快速上手
 
-RDS 核心技能与校验脚本均可独立运行，后台提示钩子**完全可选且默认温和不打扰**。
+RDS 核心技能与全局命令行均可开箱即用，后台钩子**可选且默认克制不打扰**。
 
 ### 方式 A：复制提示词交给编程 Agent 引导安装（推荐）
 
-直接发给 Claude Code、Codex、Antigravity、Cursor 或 Gemini CLI——Agent 会先做零改动体检，用一条短消息向你确认选项，再自动跑完非交互配置与自检：
+直接发给 Claude Code、Codex、Antigravity、Cursor 或 Gemini CLI——Agent 会先做零改动体检，用一条短消息向你确认选项，再自动跑完配置与验收：
 
 ```text
 请帮我把 Research Direction Selector（https://github.com/kongtou20070406/research-direction-selector）安装并配置到本地工具目录：
 1. 若本地尚未克隆则先 git clone，然后运行 `python scripts/bootstrap.py setup --report-json`，在不修改任何文件的前提下自动嗅探本机 CPU/RAM/GPU、SSD/HDD 存储分层、Python 环境、Agent 技能目录、模型后端及缺失依赖。
 2. 简要汇总现状（含自动计算的 CPU/GPU 日常防卡顿红线，以及热权重放固态盘、冷归档放机械盘、系统盘 scratch <= 5 GB 的存储分层建议），在同一条回复里向我确认：
-   - 是否把自动嗅探出的 CPU、GPU 与存储分层保护红线写入本地配置（或调整上限）？
-   - 要安装哪些可选 Python 依赖组：`paper`（PyMuPDF/Matplotlib/Pillow）、`formal`（Z3/SymPy/Hypothesis）还是 `all`？
+   - 想用哪一档：纯写论文与画图（`minimal`）、单课题实验攻关（`standard`），还是多线全栈指挥台（`full`）？
+   - 确认自动嗅探的 CPU/GPU/存储红线，以及要装哪些 Python 依赖组（`paper`、`formal` 或 `all`）？
    - 要安装哪些可选配套工具：Proofline、Obelisk（需 Node >=22.13）以及/或 Cadence（`paper-ai-detector`）？
-   - 是否关联 Obsidian/笔记目录（`--vault`）、初始化第一个项目（`probe` / `paper` / `program`），以及保持免钩子（`standard`）还是打印可选钩子片段（`full`）？
-3. 等我确认后，带所选参数运行 `python scripts/bootstrap.py setup --yes`（如需建项目一并传 `--init-project`），最后运行 `python scripts/doctor.py --env --no-tasks` 完成验收。
+   - 是否关联 Obsidian/笔记目录（`--vault`）、开启自动外挂前沿大脑（`--enable-frontier-brain`），并初始化第一个项目（`probe` / `paper` / `program`）。
+3. 等我确认后，带所选参数运行 `python scripts/bootstrap.py setup --yes`（会一并在 `~/.local/bin` 安装全局 `rds` 命令），最后运行 `rds doctor --env --no-tasks` 完成验收。
 ```
 
 ### 方式 B：终端手动安装
@@ -73,41 +88,34 @@ RDS 核心技能与校验脚本均可独立运行，后台提示钩子**完全�
 git clone https://github.com/kongtou20070406/research-direction-selector.git
 cd research-direction-selector
 
-python scripts/bootstrap.py setup        # 交互式首次引导（自动识别 codex/claude/OpenAI/magpie 后端并链接技能）
-pip install -e ".[all]"                  # 注册 `rds` 命令行（`rds status` / `rds verify` / `rds review` / `rds fig` / `rds hub` 等）
-python scripts/bootstrap.py --init-project path/to/your-project --mode probe
+python scripts/bootstrap.py setup        # 自动识别后端、链接技能，并在 `~/.local/bin` 安装全局 `rds` 命令
+pip install -e ".[all]"                  # 可选：补齐论文与形式化检查依赖
+rds init path/to/your-project --mode probe
+rds doctor --env --no-tasks
 ```
 
-完整环境前提、多后端自适应路由（`codex` / `claude` / `openai-http` / `magpie`）、非交互参数、旧项目平滑迁移（`rds migrate`）及可选钩子接入均集中在 [DEPLOY.md](DEPLOY.md)。
-
-## 三档探索模式（`probe` / `paper` / `program`）
-
-| 模式 | 适用场景 | 轻量配置 |
-|---|---|---|
-| **`probe`（灵感探针）** | 用纯 CPU 或原生 PyTorch 快速检验一个核心直觉 | 零胶水配置，单目录即跑 |
-| **`paper`（专题成文）** | 单篇论文从初稿打磨到顶会定稿 | `.agents/brief.json` + `paper_gate.json`；待补数字用 `% gate-sorry` 追踪，定稿 `--no-sorry` 清零 |
-| **`program`（长期探索）** | 围绕开放性难题推进多篇论文与持续积累 | `program.json` 四态命题树 + `GOAL.md` 判据 + 跨课题 Obsidian / HTML 指挥台 |
+完整环境前提、多后端自适应路由（`codex` / `claude` / `openai-http` / `magpie`）、非交互参数、旧项目平滑迁移（`rds migrate`）及可选钩子接入见 [DEPLOY.md](DEPLOY.md)。
 
 ## 核心设计原则
 
-1. **主模型独立判断（反迎合）：** 主模型先基于物理与数学机理形成先验，再审阅协作者产物；协作者只交可复现原始证据（单测、反例、Z3/Lean 证书），不替主模型拍板；方案违背已证实禁区或简洁性时直接指出。
-2. **代码纯净度与数值等价（`reference/` 与 `engine/` 分离）：** 核心模型用极简原生 PyTorch 留在 `reference/`（逐行对齐论文公式）；`Triton`/`CUDA`/`torch.compile` 等设备加速隔离进 `engine/`，并卡死前反向数值等价门禁。
-3. **数值溯源、视觉硬门禁与原典品味：** 文稿数字绑定 `RESULTS.json` / `number_provenance.json`，图表在视觉签收前先过纯矢量与真实印刷字号门禁，全舰队共享名人原典品味宪法（`rds taste`）。
-4. **极低认知负担与人机同源工作台：** 人类可见项目面压在 3 个文件（`GOAL.md`、`BELIEFS.md`、`RESULTS.json`）。`rds hub` 编译唯一真源 `.rds/hub_state.json`，纯覆盖投影为 Obsidian 原生 Markdown（`00-科研总览.md`、各课题 `00-总览（先看这页）.md`、`GOAL.md` 镜像）、四标签 HTML 指挥台（`00-科研指挥台.html`，含 `C0–C3` 实时进度卡）与 `rds status --ai`。
+1. **主模型独立判断与冷眼反迎合：** 主模型先基于机理形成先验再审阅协作者产物，只收可复现原始证据（单测、反例、Z3/Lean 证书）；出现沉没成本陷阱时由零上下文冷眼 PI 自动提醒双方。
+2. **代码纯净度与数值等价（`reference/` 与 `engine/` 分离）：** 核心模型用极简原生 PyTorch 留在 `reference/`（1:1 对齐论文公式）；`Triton`/`CUDA`/`torch.compile` 加速隔离进 `engine/` 并卡死前反向数值等价门禁。
+3. **数值溯源、纯矢量审美与临床原典品味：** 文稿数字绑定 `RESULTS.json` / `number_provenance.json`，图表在视觉签收前先过纯矢量与真实印刷字号门禁，全舰队共享三锚点临床原典内核（Popper、Campbell & Stanley、Feynman，`rds taste`）。
+4. **人机同源极简工作台：** 人类可见项目面压在 3 个文件（`GOAL.md`、`BELIEFS.md`、`RESULTS.json`）。`rds hub` 编译唯一真源 `.rds/hub_state.json`，纯覆盖投影为 Obsidian 原生 Markdown、6 标签 HTML 指挥台（`00-科研指挥台.html`）与 `rds status --ai`。
 
-三层架构边界（`scripts/`、`skills/`、`extras/`）、CI 体积预算与全量命令速查见 [CHARTER.md](CHARTER.md)。
+三层架构边界（`scripts/`、`skills/`、`extras/`）、CI 体积预算（单文件 `<= 1,000` 行、零历史例外）与全量命令速查见 [CHARTER.md](CHARTER.md)。
 
 ## 推荐搭配的开源工具
 
-RDS v8 可与以下三个专精开源工具按需组合（均为可选）：
+RDS 可与以下三个专精开源工具按需组合（均为可选）：
 
-- **[Proofline](https://github.com/kongtou20070406/proofline)** — 零 GPU PyTorch Roofline 预算器，在显式理想化调度模型下给出 Z3 + Lean 4 机器核验时延下界证书；卡在 `reference/` 与 `engine/` 之间，确认真有优化空间再写内核。
+- **[Proofline](https://github.com/kongtou20070406/proofline)** — 零 GPU PyTorch Roofline 预算器，在 `reference/` 与 `engine/` 之间给出 Z3 + Lean 4 机器核验时延下界证书。
 - **[Obelisk](https://github.com/tommy0103/obelisk)** — 跨会话、跨代理的本地 SQLite 原始证据检索引擎，在上下文压缩或换窗口后快速找回历史讨论与实验记录。
-- **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — 纯 CPU（约 0.12 秒/篇）、100% 词盲的一维小波段落韵律检测器，仅以非阻断 `rds cadence` 建议工具挂载在 `rds polish-check` 事实锁之后。
+- **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — 纯 CPU（约 0.12 秒/篇）、词盲的一维小波段落韵律检测器，作为非阻断 `rds cadence` 建议工具挂载。
 
 ## 升级与 v6 归档
 
-- **版本升级（如 `v8.8 -> v8.9`）：** 同主版本小升级由 `post-merge` 钩子与 `rds sync` 静默自动同步（无损保留自定义配置、不再在聊天里打扰确认）；仅跨大版本或缺少新保护红线时提示一次 `bootstrap.py setup --upgrade`（完整升级与旧项目 `rds migrate` 指南见 [DEPLOY.md](DEPLOY.md)）。
+- **无感升级：** 安全小版本通过 `post-merge` 钩子与 `rds sync` 静默自动同步（无损保留自定义配置、不在聊天里反复打扰）；仅跨大版本或缺少新红线时提示一次 `rds setup --upgrade`（详见 [DEPLOY.md](DEPLOY.md)）。
 - **v6 历史归档：** 早期 `v6.3.0` 代码库（含 `native/`、`rds_models/`、`schemas/`）完整保留在 [`legacy/v6`](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6) 分支。
 
 ## 参与贡献

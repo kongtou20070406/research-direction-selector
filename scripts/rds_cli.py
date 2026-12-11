@@ -29,7 +29,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
   ask / flow                          Single worker (`rds ask "..."`) or bounded multi-agent workflow (`rds flow <…>`)
   verify [target] [flags]             One-shot deterministic audit (program + paper_gate + formal + stage diff + --code)
-  review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|code-audit`, `--compare`, `--blank`)
+  review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|code-audit|challenge`, `--compare`, `--blank`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
@@ -106,6 +106,12 @@ def _cmd_pitch(rest: list[str]) -> int:
 
 
 def _cmd_review(rest: list[str]) -> int:
+    # Support `rds review --mode challenge [...]` (Zero-context Cold-Read PI) without adding a top-level verb
+    if "--mode" in rest:
+        mi = rest.index("--mode")
+        if mi + 1 < len(rest) and rest[mi + 1] == "challenge":
+            tail = rest[:mi] + rest[mi + 2:]
+            return _load_script("rds_cold_read").main(tail)
     if _is_help(rest):
         return _load_skill("paper-write", "review_panel").main(["--help"])
     target, flags = _pop_target(rest)

@@ -16,6 +16,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_cold_read  # noqa: E402
 import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
 import rds_migrate  # noqa: E402
@@ -215,6 +216,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             f"RDS upgrade ({upg['reason']}): guide researcher through delta re-init (`{upg['apply_cmd']}`)",
         )
 
+    cold_read_summary = rds_cold_read.summarize_for_status(root, advisories=advisories, stall_info=stall_info)
     return {
         "project_root": str(root),
         "paper_dir": str(pdir) if pdir else None,
@@ -226,6 +228,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         },
         "program": prog_summary,
         "stall": stall_info if stall_info.get("flagged") else None,
+        "cold_read": cold_read_summary,
         "gates": {
             "pitch_ready": bool((pitch or {}).get("pitch", {}).get("ready_to_draft")) if pitch else None,
             "review_score_6": (panel or {}).get("consensus_score_6"),
@@ -284,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
         print("Defects : " + "; ".join(st["top_defects"]))
     if st["advisories"]:
         print("Hints   : " + "; ".join(st["advisories"]))
+    if st.get("cold_read") and st["cold_read"].get("pi_questions"):
+        print("PI Ask  : " + " | ".join(st["cold_read"]["pi_questions"]))
     print(f"Next    : {st['next_cmd']}  (requires_human={st['requires_human']})")
     return 0
 
