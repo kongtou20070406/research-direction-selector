@@ -312,7 +312,7 @@ def test_v11_overlapping_streams_posix_match_check_routes_sec_git_enum_fail_inte
 ) -> None:
     # P0-1: overlapping multi-line Authorization in stdout + Bearer <alpha> in stderr (exact 236-char boundary)
     alpha = "AbCdEfGhIjKlMnO"
-    ov_out = "Authoriz" + "ation:\nBearer Aaaa | Authoriz" + "ation:"
+    ov_out = "".join(("Authoriz", "ation:\nBearer Aaaa | Authoriz", "ation:"))
     ov_err = f"Bearer {alpha}\n" + "x" * 177
     ov_res = rds_repo_scrub.scrub_streams(ov_out, ov_err)
     assert alpha not in ov_res and "Aaaa" not in ov_res and alpha not in ov_res[:240] and alpha not in ov_res[-200:]

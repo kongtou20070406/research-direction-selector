@@ -1,19 +1,15 @@
 """Deterministic 0-token whole-repository health & risk scanner (stdlib only; Confirmed / Suspicions / Unchecked)."""
-
 from __future__ import annotations
-
 import argparse, ast, bisect, hashlib, io, json, os, re, subprocess, sys, tempfile, tokenize  # noqa: E401
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
-
 sys.dont_write_bytecode = True
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path: sys.path.insert(0, _HERE)
 import rds_repo_pack, rds_repo_scrub  # noqa: E401, E402
-
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv", "env", "node_modules", "dist", "build", ".gate_cache", ".worktrees", "checkpoints", "wandb", ".rds", ".egg-info"})
 _SNAPSHOT_DIRS = frozenset({"experiments", "archive", "archives", "backup", "backups", "vendor", "third_party"})
 _TEXT_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".ps1", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".md", ".tex", ".bib", ".txt", ".csv", ".tsv", ".lean", ".sql", ".html", ".css"})
@@ -26,16 +22,14 @@ _LEGACY_HELP_RE = re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|
 _GENERIC_FN_NAMES = frozenset({"main", "run", "cli", "setup", "load", "save", "parse", "check", "status", "format", "render", "build", "init", "clean", "reset", "help", "version", "get", "set", "read", "write", "update", "delete", "list", "show", "export"})
 _PARITY_FILE_HINTS = ("guard", "parity", "causal", "eval", "verify", "check", "gate", "audit")
 _PARSE_METHODS = frozenset({"parse_args", "parse_known_args", "parse_intermixed_args", "parse_known_intermixed_args"})
-_KNOWN_METHODS = frozenset({"parse_known_args", "parse_known_intermixed_args"})
+_KNOWN_METHODS, _SUB_METHODS = frozenset({"parse_known_args", "parse_known_intermixed_args"}), frozenset({"add_argument_group", "add_mutually_exclusive_group", "add_subparsers", "add_parser"})
 _safe_rel_key, _has_real_secret = rds_repo_scrub.safe_rel_key, rds_repo_scrub.has_secret_raw
 _path_stays_inside, _has_link_below, _scrub_streams = rds_repo_scrub.path_stays_inside, rds_repo_scrub.has_link_below, rds_repo_scrub.scrub_streams
 def _disp_id(s: str) -> str: return "<REDACTED_SECRET>" if _has_real_secret(s, is_test=False) else s
 def _usage_err(msg: str, **extra: Any) -> dict[str, Any]: return {"ok": False, "usage_error": rds_repo_scrub.scrub_secrets(msg)[0], "confirmed": [], "suspicions": [], "unchecked": [], **extra}
-
 def _safe_rel(p: Path, root: Path) -> tuple[str | None, str]:
     try: raw_rel = p.relative_to(root).as_posix(); return _safe_rel_key(raw_rel), raw_rel
     except ValueError: return None, ""
-
 def _has_ancestor_git(repo: Path) -> bool:
     if os.environ.get("GIT_DIR"): return True
     for d in (repo, *repo.parents):
@@ -43,7 +37,6 @@ def _has_ancestor_git(repo: Path) -> bool:
         except FileNotFoundError: continue
         except OSError: return True
     return False
-
 def _git_info(repo: Path) -> tuple[str, list[Path] | None, str | None]:
     is_git = _has_ancestor_git(repo)
     try:
@@ -172,11 +165,21 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
     ln_idx, sec_sorted = (rds_repo_scrub.line_index(text), sorted(eff_sec)) if eff_sec else (None, None)
     if not is_test:
         for fn in fns:
-            arg_vars, flag_defs, parse_calls, tracked_calls, dynamic_or_forwarded = set(), [], [], set(), False
+            arg_vars, flag_defs, parse_calls, tracked_calls, grp_p, parsed_p, dynamic_or_forwarded = set(), [], [], set(), {}, set(), False
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr in _SUB_METHODS and isinstance(n.value.func.value, ast.Name):
+                    for t in n.targets:
+                        if isinstance(t, ast.Name): grp_p[t.id] = n.value.func.value.id
+            def _p_owner(call: ast.Call) -> str | None:
+                if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)): return None
+                cur = call.func.value.id
+                for _ in range(4): cur = grp_p.get(cur, cur)
+                return cur
             for n in ast.walk(fn):
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _PARSE_METHODS:
                     parse_calls.append(n)
-                    if len(n.args) >= 2 or any(isinstance(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dynamic_or_forwarded = True
+                    if (po := _p_owner(n)) is None or len(n.args) >= 2 or any(isinstance(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dynamic_or_forwarded = True
+                    else: parsed_p.add(po)
                 if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr in _PARSE_METHODS:
                     tracked_calls.add(id(n.value)); is_known = n.value.func.attr in _KNOWN_METHODS
                     if len(n.targets) > 1: dynamic_or_forwarded = True
@@ -193,32 +196,28 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     if n.value.func.attr in _KNOWN_METHODS or not isinstance(n.target, ast.Name): dynamic_or_forwarded = True
                     if isinstance(n.target, ast.Name): arg_vars.add(n.target.id)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument":
-                    if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted): flag_defs.append((extracted[0], extracted[1], n.lineno))
+                    if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted): flag_defs.append((extracted[0], extracted[1], n.lineno, _p_owner(n)))
             if any(id(c) not in tracked_calls for c in parse_calls): dynamic_or_forwarded = True
-            if not (arg_vars and flag_defs) or dynamic_or_forwarded: continue
+            if not (arg_vars and flag_defs and parsed_p) or dynamic_or_forwarded: continue
             safe_name_ids: set[int] = set()
             for _ in range(2):
                 for n in ast.walk(fn):
-                    if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in arg_vars and all(isinstance(t, ast.Name) for t in n.targets):
-                        safe_name_ids.add(id(n.value)); arg_vars.update(t.id for t in n.targets)
-                    elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
-                        safe_name_ids.add(id(n.value)); arg_vars.add(n.target.id)
+                    if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in arg_vars and all(isinstance(t, ast.Name) for t in n.targets): safe_name_ids.add(id(n.value)); arg_vars.update(t.id for t in n.targets)
+                    elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and isinstance(n.value, ast.Name) and n.value.id in arg_vars: safe_name_ids.add(id(n.value)); arg_vars.add(n.target.id)
             used_attrs: set[str] = set()
             for n in ast.walk(fn):
                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
                     if n.attr == "__dict__": dynamic_or_forwarded = True; break
                     safe_name_ids.add(id(n.value))
                     if isinstance(n.ctx, ast.Load): used_attrs.add(n.attr)
-                elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id in arg_vars:
-                    used_attrs.add(n.target.attr)
+                elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id in arg_vars: used_attrs.add(n.target.attr)
+            if not dynamic_or_forwarded and any(isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in ast.walk(fn)): dynamic_or_forwarded = True
             if not dynamic_or_forwarded:
-                for n in ast.walk(fn):
-                    if isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids:
-                        dynamic_or_forwarded = True; break
-            if not dynamic_or_forwarded:
+                p_attr_ids = {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in parsed_p}
+                escaped_p = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id in parsed_p and isinstance(n.ctx, ast.Load) and id(n) not in p_attr_ids}
                 disp_fn = _disp_id(fn.name)
-                for dest, is_sec_d, ln in flag_defs:
-                    if dest not in used_attrs:
+                for dest, is_sec_d, ln, po in flag_defs:
+                    if po in parsed_p and po not in escaped_p and dest not in used_attrs:
                         confirmed.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
 
     if any(h in rel.lower() for h in _PARITY_FILE_HINTS):
@@ -423,7 +422,6 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
         try: report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
         except (OSError, ValueError) as exc: return _usage_err(f"failed to write pack dossier: {exc}")
     return report
-
 def format_report_text(rep: dict[str, Any]) -> str:
     if rep.get("usage_error"): return rds_repo_pack.scrub_secrets(f"rds verify --repo: {rep['usage_error']}")[0]
     cs = rep.get("checked_summary") or {}

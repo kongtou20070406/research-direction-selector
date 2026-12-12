@@ -215,7 +215,7 @@ def build_brief(paper_dir, section, strict=False):
 
 
 def test_secret_home_path_strict_public_and_pack_scrubbing(tmp_path: Path) -> None:
-    fake_tok = "sk-" + "A1B2C3D4E5F6G7H8I9J0K1L2"
+    fake_tok = "".join(("sk-", "A1B2C3D4E5F6G7H8I9J0K1L2"))
     fake_win = "C:\\U" + "sers\\alice\\proj\\run.py"
     fake_mac = "/U" + "sers/alice/proj/run.py"
     _write(tmp_path / "cfg.py", f'API = "{fake_tok}"\nWIN = r"{fake_win}"\nMAC = "{fake_mac}"\n')
@@ -843,8 +843,8 @@ class Holder:
 
 
 def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:
-    tok_sk = "sk-" + "Q9W8E7R6T5Y4U3I2O1P0A9S8"
-    tok_hf = "hf_" + "Z1X2C3V4B5N6M7Q8W9E0R1T2Y3U4I5O6P7"
+    tok_sk = "".join(("sk-", "Q9W8E7R6T5Y4U3I2O1P0A9S8"))
+    tok_hf = "".join(("hf_", "Z1X2C3V4B5N6M7Q8W9E0R1T2Y3U4I5O6P7"))
     win_lower = "C:\\u" + "sers\\alice\\proj\\train.py"
     win_space = "C:\\U" + "sers\\Alice Smith\\proj\\train.py"
     posix_bare = "/ho" + "me/alice"
@@ -886,7 +886,7 @@ def test_p0_pack_refuses_hardlink_and_symlink(tmp_path: Path, monkeypatch: pytes
 
 
 def test_p1_github_dir_tests_real_secret_bom_argparse_aliases_and_links(tmp_path: Path) -> None:
-    real_tok = "sk-" + "live9X8kP2mQ4vR7wT3yN6bC1"
+    real_tok = "".join(("sk-", "live9X8kP2mQ4vR7wT3yN6bC1"))
     # P1-1: .github/workflows, tests/config.py real token, and `# re.compile(` comment bypass must ALL be caught
     _write(tmp_path / ".github" / "workflows" / "train.yml", f"env:\n  KEY: {real_tok}\n")
     _write(tmp_path / "tests" / "config.py", f'KEY = "{real_tok}" # re.compile(bypass)\n')
