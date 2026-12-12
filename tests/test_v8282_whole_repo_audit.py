@@ -578,7 +578,7 @@ def test_v5_encoded_filename_partial_bearer_dotdot_hardlink_kwargs_error_node_an
     out_md = pack_p.read_text(encoding="utf-8")
     out_txt = rds_repo_audit.format_report_text(rds_repo_audit.run_repo_audit(repo))
     for channel in (out_md, unquote(out_md), out_json, unquote(out_json), out_txt, unquote(out_txt)):
-        assert tail not in channel and "sk%2D" not in channel and f"sk-{tail}" not in channel
+        assert tail not in channel and "sk%2D" not in channel and f"sk-{tail}" not in channel and "AbCd" not in channel
     assert "'sub dir/my audit.md'" in out_md
 
     # P1-2: nonexistent intermediate + `..` resolving to existing hardlink must be rejected
@@ -615,6 +615,76 @@ def test_v5_encoded_filename_partial_bearer_dotdot_hardlink_kwargs_error_node_an
     monkeypatch.undo()
     monkeypatch.setattr(rds_repo_pack, "write_audit_context", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
     assert rds_cli.main(["verify", "--repo", str(repo_kw), "--pack", str(tmp_path / "fail.md"), "--json"]) == 2
+    assert "usage_error" in json.loads(capsys.readouterr().out)
+
+
+def test_v6_dual_mixed_secret_decode_boundary_quoted_auth_junit_skip_local_import_dynamic_pos_and_comma_pack(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import unquote
+
+    # P0-1, P0-2, P0-3: mixed encoded+raw secrets in path, %41sk- decode boundary, quoted Authorization dict
+    a_tail, b_tail = "Z9" * 13, "K7" * 13
+    q_tok = "sk-" + "Q8" * 13
+    alpha = "AbCdEfGhIjKlMnO"
+    auth_k = "Authoriz" + "ation"
+    repo = tmp_path / "v6_sec"
+    _write(repo / f"sk%2D{a_tail}" / f"Bearer {b_tail}.py", "X = 1\n")
+    _write(repo / "README.md", f"[doc](%41{q_tok}.md)\n")
+    _write(repo / "dict_hdr.py", f'headers = {{"{auth_k}": "Bearer {alpha}"}}\ndef broken(:\n    pass\n')
+    pack_p = repo / "audit,context.md"
+    assert rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--json"]) == 1
+    out_json = capsys.readouterr().out
+    out_md = pack_p.read_text(encoding="utf-8")
+    out_txt = rds_repo_audit.format_report_text(rds_repo_audit.run_repo_audit(repo))
+    for ch in (out_md, unquote(out_md), out_json, unquote(out_json), out_txt, unquote(out_txt)):
+        for secret_part in (a_tail, b_tail, q_tok, "Q8Q8Q8Q8", alpha):
+            assert secret_part not in ch
+    # P1-4: comma pack omits copy-paste `--context` command; external path preserves full path
+    assert "Copy-paste command omitted" in out_md
+    ext_md, _ = rds_repo_pack.build_audit_context_markdown({"checked_summary": {}, "confirmed": [], "suspicions": [], "unchecked": []}, repo, context_name="/tmp/review/audit.md")
+    assert "--context /tmp/review/audit.md" in ext_md
+
+    # P1-1 & P1-2: local root import passes under `-I`; all-skipped test goes to unchecked; rc=0 + XML failures=1 fails; rc=4 goes to unchecked
+    repo_imp = tmp_path / "v6_imp"
+    _write(repo_imp / "local_metric.py", "def score():\n    return 1\n")
+    _write(repo_imp / "tests" / "test_metric_invariant.py", "from local_metric import score\ndef test_score():\n    assert score() == 1\n")
+    rep_imp = rds_repo_audit.run_repo_audit(repo_imp, run_invariants=True)
+    assert rep_imp["ok"] is True and rep_imp["checked_summary"]["invariants_executed"][0]["rc"] == 0
+
+    repo_skip = tmp_path / "v6_skip"
+    _write(repo_skip / "tests" / "test_skip_invariant.py", "import pytest\n@pytest.mark.skip(reason='x')\ndef test_s():\n    assert False\n")
+    rep_skip = rds_repo_audit.run_repo_audit(repo_skip, run_invariants=True)
+    assert rep_skip["ok"] is True and rep_skip["checked_summary"]["invariants_executed"] == []
+    assert any("0 executed non-skipped tests" in u for u in rep_skip["unchecked"])
+
+    orig_run = subprocess.run
+    def _rc0_xml_fail(cmd, *a, **kw):
+        for tok in cmd:
+            if isinstance(tok, str) and tok.startswith("--junitxml="):
+                Path(tok.split("=", 1)[1]).write_text('<testsuites><testsuite tests="1" failures="1" errors="0" skipped="0"/></testsuites>', encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _rc0_xml_fail)
+    rep_conf = rds_repo_audit.run_repo_audit(repo_imp, run_invariants=True)
+    assert rep_conf["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_conf["confirmed"])
+
+    def _rc4_usage(cmd, *a, **kw):
+        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd):
+            return subprocess.CompletedProcess(cmd, 4, stdout="", stderr="ERROR: usage error")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _rc4_usage)
+    rep_rc4 = rds_repo_audit.run_repo_audit(repo_imp, run_invariants=True)
+    assert rep_rc4["ok"] is True and any("rc=4" in u for u in rep_rc4["unchecked"])
+    monkeypatch.undo()
+
+    # P1-3: dynamic positional arg & `*aliases` must not raise Confirmed UNUSED-ARGPARSE-FLAG
+    repo_pos = tmp_path / "v6_pos"
+    _write(repo_pos / "cli_pos.py", "import argparse\ndef main(argv=None):\n    ap = argparse.ArgumentParser()\n    primary = '--width'\n    aliases = ('--height',)\n    ap.add_argument(primary, '--cols')\n    ap.add_argument(*aliases)\n    args = ap.parse_args(argv)\n    return args.width, args.height\n")
+    assert rds_repo_audit.run_repo_audit(repo_pos)["ok"] is True
+
+    # P2: JSON structured error on duplicate --repo
+    assert rds_cli.main(["verify", "--repo", str(repo_pos), "--repo", str(repo_pos), "--json"]) == 2
     assert "usage_error" in json.loads(capsys.readouterr().out)
 
 

@@ -16,14 +16,13 @@ SECRET_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2}))(?:sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}"
     r"|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}"
-    r"|(?i:Authorization\s*[:=]\s*Bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]{4,}"
+    r"|(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]{4,}"
     r"|(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-]))"
 )
 HOME_PATH_RE = re.compile(
     r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)]+))"
     r"|(?:/U" + r"sers/|/ho" + r"me/)[A-Za-z0-9._-]+/?"
 )
-_SPAN_RE = re.compile(r"[^\s\"'`<>()\[\]{}]+")
 
 
 def _esc_char(c: str) -> str:
@@ -67,29 +66,18 @@ def _repl_home(m: re.Match[str]) -> str:
 
 
 def scrub_secrets(text: str) -> tuple[str, int]:
-    """Redact both raw and URL-encoded secrets uniformly across all output channels."""
-    s, n = text, 0
-    if "%" in s and SECRET_RE.search(unquote(s)):
-        def _rep(m: re.Match[str]) -> str:
-            nonlocal n
-            tok = m.group(0)
-            if "%" in tok and SECRET_RE.search(unquote(tok)):
-                n += 1
-                return "<REDACTED_SECRET>"
-            return tok
-
-        s = _SPAN_RE.sub(_rep, s)
-        if "%" in s and SECRET_RE.search(unquote(s)):
-            out_lns = []
-            for ln in s.splitlines(keepends=True):
-                if "%" in ln and SECRET_RE.search(unquote(ln)):
-                    n += 1
-                    out_lns.append("<REDACTED_SECRET>" + ("\n" if ln.endswith("\n") else ""))
-                else:
-                    out_lns.append(ln)
-            s = "".join(out_lns)
-    s, n2 = SECRET_RE.subn("<REDACTED_SECRET>", s)
-    return s, (n + n2)
+    """Redact both raw and URL-encoded secrets uniformly without partial scrub destroying neighbor tokens."""
+    if "%" not in text:
+        return SECRET_RE.subn("<REDACTED_SECRET>", text)
+    out_lns, n_enc = [], 0
+    for ln in text.splitlines(keepends=True):
+        if "%" in ln and (SECRET_RE.search(ln) or SECRET_RE.search(unquote(ln))):
+            n_enc += 1
+            out_lns.append("<REDACTED_SECRET>" + ("\n" if ln.endswith("\n") else ""))
+        else:
+            out_lns.append(ln)
+    s, n_raw = SECRET_RE.subn("<REDACTED_SECRET>", "".join(out_lns))
+    return s, (n_enc + n_raw)
 
 
 def scrub_text(text: str) -> tuple[str, int]:

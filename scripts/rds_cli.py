@@ -449,14 +449,14 @@ def _cmd_verify(rest: list[str]) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
     want_json, target = bool(args.as_json or args.ai), args.target
-    if len(args.repo) > 1 or len(args.pack) > 1:
-        print("rds verify: duplicate --repo or --pack flag is not allowed", file=sys.stderr); return 2
+    def _usage_err(msg: str) -> int:
+        print(json.dumps({"ok": False, "usage_error": msg, "confirmed": [], "suspicions": [], "unchecked": []}, ensure_ascii=False, separators=(",", ":")) if want_json else f"rds verify: {msg}", file=sys.stdout if want_json else sys.stderr)
+        return 2
+    if len(args.repo) > 1 or len(args.pack) > 1: return _usage_err("duplicate --repo or --pack flag is not allowed")
     repo_dir, pack_out = (args.repo[0] if args.repo else None), (args.pack[0] if args.pack else None)
-    if (pack_out is not None or args.run_invariants or args.strict_public) and repo_dir is None:
-        print("rds verify: --pack/--run-invariants/--strict-public require --repo <DIR>", file=sys.stderr); return 2
+    if (pack_out is not None or args.run_invariants or args.strict_public) and repo_dir is None: return _usage_err("--pack/--run-invariants/--strict-public require --repo <DIR>")
     if repo_dir is not None:
-        if any((target is not None, args.code, args.stage is not None, args.since is not None, args.no_sorry, args.with_paper, args.dry_run)):
-            print("rds verify: --repo cannot be combined with manuscript/code-audit flags", file=sys.stderr); return 2
+        if any((target is not None, args.code, args.stage is not None, args.since is not None, args.no_sorry, args.with_paper, args.dry_run)): return _usage_err("--repo cannot be combined with manuscript/code-audit flags")
         ra = _load_script("rds_repo_audit")
         rep = ra.run_repo_audit(repo_dir, pack_out=pack_out, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public))
         out_s = json.dumps(ra.rds_repo_pack.scrub_json_obj(rep), ensure_ascii=False, separators=(",", ":")) if want_json else ra.format_report_text(rep)

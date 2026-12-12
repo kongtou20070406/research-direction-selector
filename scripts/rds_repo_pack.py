@@ -52,7 +52,7 @@ def _snippet(
     lo, hi, out, n_red = max(0, line_no - 1 - radius), min(len(raw_lines), line_no + radius), [], 0
     for i in range(lo, hi):
         raw_ln = raw_lines[i]
-        if "%" in raw_ln and SECRET_RE.search(unquote(raw_ln)):
+        if "%" in raw_ln and (SECRET_RE.search(raw_ln) or SECRET_RE.search(unquote(raw_ln))):
             clean_ln, n = "<REDACTED_LINE_WITH_ENCODED_SECRET>", 1
         else:
             clean_ln, n = scrub_text(raw_ln)
@@ -128,12 +128,12 @@ def build_audit_context_markdown(
     parts.extend(f"- {u}" for u in unchecked)
     if skipped_sample := (report.get("skipped_files") or []):
         parts.append("- Sample skipped files: " + ", ".join(f"`{s['path']}` ({s['reason']})" for s in skipped_sample[:12]))
-    ctx_arg = shlex.quote(safe_utf8(context_name))
-    parts.extend([
-        "", "## 5. Suggested External Review Command", "", "```bash",
-        f'rds ask --pure --model codex/gpt-6.3-astra --context {ctx_arg} "Challenge each finding and identify missed architectural/scientific risks."',
-        "```",
-    ])
+    safe_ctx = safe_utf8(context_name)
+    parts.extend(["", "## 5. Suggested External Review Command", ""])
+    if "," in safe_ctx or HOME_PATH_RE.search(safe_ctx) or ("%" in safe_ctx and SECRET_RE.search(unquote(safe_ctx))) or SECRET_RE.search(safe_ctx):
+        parts.append("- Copy-paste command omitted because the pack path contains `,` (splits `--context` in `rds ask`) or sensitive path/token text; pass the dossier path explicitly.")
+    else:
+        parts.extend(["```bash", f'rds ask --pure --model codex/gpt-6.3-astra --context {shlex.quote(safe_ctx)} "Challenge each finding and identify missed architectural/scientific risks."', "```"])
     scrubbed, n_doc = scrub_text(safe_utf8("\n".join(parts) + "\n"))
     budget = max(2000, int(max_chars))
     if len(scrubbed) > budget:
@@ -153,7 +153,7 @@ def write_audit_context(
     try:
         ctx_disp = safe_out.relative_to(repo_root.resolve()).as_posix()
     except ValueError:
-        ctx_disp = safe_out.name
+        ctx_disp = str(safe_out)
     md, redacted_n = build_audit_context_markdown(report, repo_root, max_chars=max_chars, context_name=ctx_disp, text_cache=text_cache)
     safe_out.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = ""

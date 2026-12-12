@@ -129,6 +129,7 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
 
 def _extract_argparse_dest(call: ast.Call) -> str | None:
     if any(kw.arg is None for kw in call.keywords): return None
+    if any(not (isinstance(a, ast.Constant) and isinstance(a.value, str)) for a in call.args): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
     act, h_kw = kws.get("action"), kws.get("help")
     if isinstance(act, ast.Constant) and str(act.value) in ("help", "version"): return None
@@ -259,7 +260,7 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
                 target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
                 if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
-                safe_t, _ = rds_repo_pack.scrub_text(target_rel)
+                safe_t = "<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else rds_repo_pack.scrub_text(target_rel)[0]
                 if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel):
                     confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Malformed or external Markdown link `{safe_t[:80]}` escapes repository boundary"}); continue
                 base = repo_root if target_rel.startswith("/") else item["abs"].parent
@@ -274,13 +275,14 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     return confirmed, suspicions
 
 
-def _junit_counts(xml_p: Path) -> tuple[int, int]:
-    """Return (tests_ran, failures_plus_errors) parsed from pytest JUnit XML."""
+def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
+    """Return (tests, skipped, failures_plus_errors) parsed from pytest JUnit XML."""
     root = ET.parse(xml_p).getroot()
     suites = list(root.iter("testsuite")) if root.tag == "testsuites" else [root]
     tests = sum(int(s.attrib.get("tests", "0")) for s in suites)
+    skipped = sum(int(s.attrib.get("skipped", "0")) for s in suites)
     bad = sum(int(s.attrib.get("failures", "0")) + int(s.attrib.get("errors", "0")) for s in suites)
-    return tests, bad
+    return tests, skipped, bad
 
 
 def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
@@ -299,30 +301,32 @@ def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[d
     if len(inv_tests) < len(raw_invs): notes.append("Skipped invariant test file(s) symlinked outside repository boundary.")
     if inv_tests:
         py_iso = [sys.executable, "-I", "-X", "utf8", "-B"]
+        runner = "import sys, pytest; sys.path.insert(0, sys.argv[1]); raise SystemExit(pytest.main(sys.argv[2:]))"
         try:
             probe = subprocess.run([*py_iso, "-c", "import pytest; assert hasattr(pytest, 'main')"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             if probe.returncode != 0:
                 perr = _scrub_streams(probe.stdout, probe.stderr)
-                last_ln = perr.splitlines()[-1] if perr else ""
-                is_missing = "ModuleNotFoundError: No module named 'pytest'" in last_ln or "No module named pytest" in last_ln
+                last_ln = perr.splitlines()[-1].strip() if perr else ""
+                is_missing = last_ln == "ModuleNotFoundError: No module named 'pytest'"
                 notes.append("Invariant tests skipped: pytest is not installed in isolated Python environment." if is_missing else f"Invariant tests skipped: pytest import failed in isolated environment ({perr[-180:]}).")
             else:
                 with tempfile.TemporaryDirectory(prefix="rds_inv_") as td:
                     xml_p = Path(td) / "junit.xml"
-                    cp = subprocess.run([*py_iso, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+                    cp = subprocess.run([*py_iso, "-c", runner, str(repo_root), "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
                     clean_msg = _scrub_streams(cp.stdout, cp.stderr)
-                    tests_ran, xml_bad = _junit_counts(xml_p) if xml_p.is_file() else (0, 0)
+                    tests_ran, skipped_n, xml_bad = _junit_counts(xml_p) if xml_p.is_file() else (0, 0, 0)
+                    eff_tests = max(0, tests_ran - skipped_n)
                     if cp.returncode == 5: notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
                     elif cp.returncode in (2, 3, 4) and xml_bad == 0: notes.append(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {clean_msg[-180:]}")
-                    elif cp.returncode == 0 and tests_ran == 0: notes.append("Invariant pytest exited 0 without JUnit test execution evidence; verify runner isolation.")
+                    elif cp.returncode == 0 and xml_bad == 0 and eff_tests == 0: notes.append(f"Invariant pytest exited 0 with 0 executed non-skipped tests (tests={tests_ran}, skipped={skipped_n}).")
                     else:
                         executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
-                        if cp.returncode != 0:
+                        if cp.returncode != 0 or xml_bad > 0:
                             inv_rels = [_safe_rel_key(p.relative_to(repo_root).as_posix()) for p in inv_tests]
                             summary = clean_msg.rsplit("short test summary info", 1)[-1] if "short test summary info" in clean_msg else ""
                             failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)", summary, re.M)]
                             hit_rel = next((r for fn in failed_nodes for r in inv_rels if fn == r or fn.endswith("/" + Path(r).name) or fn == Path(r).name), inv_rels[0] if len(inv_rels) == 1 else "tests/")
-                            confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": clean_msg[-240:]})
+                            confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": (clean_msg[-240:] or f"JUnit XML reported {xml_bad} failure(s)/error(s) despite rc={cp.returncode}")})
         except (subprocess.TimeoutExpired, OSError, ET.ParseError, ValueError) as exc: notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
     if not executed and not notes: notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
     return confirmed, executed, notes
@@ -338,12 +342,14 @@ def run_repo_audit(
         return {"ok": False, "usage_error": f"repo directory does not exist: {repo}", "confirmed": [], "suspicions": [], "unchecked": []}
     ex_abs, ex_ino = set(), set()
     if pack_out is not None:
-        safe_pack, pack_err = rds_repo_pack.validate_pack_target(pack_out, repo_root=root, repo_raw=repo)
-        if pack_err or safe_pack is None:
-            return {"ok": False, "usage_error": pack_err or f"invalid pack target: {pack_out}", "confirmed": [], "suspicions": [], "unchecked": []}
-        ex_abs.add(safe_pack)
-        if safe_pack.exists():
-            st = safe_pack.stat(); ex_ino.add((st.st_dev, st.st_ino))
+        try:
+            safe_pack, pack_err = rds_repo_pack.validate_pack_target(pack_out, repo_root=root, repo_raw=repo)
+            if pack_err or safe_pack is None:
+                return {"ok": False, "usage_error": pack_err or f"invalid pack target: {pack_out}", "confirmed": [], "suspicions": [], "unchecked": []}
+            ex_abs.add(safe_pack)
+            if safe_pack.exists(): st = safe_pack.stat(); ex_ino.add((st.st_dev, st.st_ino))
+        except OSError as exc:
+            return {"ok": False, "usage_error": f"invalid pack target: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
 
     inv = _collect_inventory(root, exclude_inodes=ex_ino, exclude_abs=ex_abs)
     files, py_files = inv["files"], [f for f in inv["files"] if f["ext"] == ".py"]
