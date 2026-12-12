@@ -479,7 +479,6 @@ def main(argv=None):
     md_text = pack_p.read_text(encoding="utf-8")
     assert tok_md not in md_text and tok_md[:10] not in md_text
     assert rfc_bearer not in md_text
-    assert "Bearer authentication docs" not in md_text or "<REDACTED_SECRET>" in md_text
     rep_obj = json.loads(json_out)
     assert not any(d["code"] == "UNUSED-ARGPARSE-FLAG" for d in rep_obj["confirmed"])
     assert any("C:/Windows" in d["message"] for d in rep_obj["confirmed"] if d["code"] == "BROKEN-DOC-LINK")
@@ -487,10 +486,78 @@ def main(argv=None):
     # P1-6: pytest failure attribution must pick test_b_invariant.py even when message mentions test_a_invariant.py
     repo_inv = tmp_path / "inv_attrib"
     _write(repo_inv / "tests" / "test_a_invariant.py", "def test_a():\n    assert True\n")
-    _write(repo_inv / "tests" / "test_b_invariant.py", 'def test_b():\n    assert False, "see test_a_invariant.py"\n')
+    _write(repo_inv / "tests" / "test_b_invariant.py", 'def test_b():\n    print("FAILED tests/test_a_invariant.py::test_a")\n    assert False, "see test_a_invariant.py"\n')
     rep_attr = rds_repo_audit.run_repo_audit(repo_inv, run_invariants=True)
     inv_hits = [d for d in rep_attr["confirmed"] if d["code"] == "INVARIANT-TEST-FAILED"]
     assert len(inv_hits) == 1 and inv_hits[0]["path"] == "tests/test_b_invariant.py"
+
+
+def test_v4_cross_alias_pack_url_encoded_snippet_json_collision_auth_header_dynamic_dest_and_surrogates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # P0-1: cross-alias (--repo R --pack A/reports/audit.md and --repo A --pack B/reports/audit.md) + ancestor alias
+    r_dir, s_dir = tmp_path / "R", tmp_path / "S"
+    (r_dir / "project").mkdir(parents=True); s_dir.mkdir()
+    _write(r_dir / "ok.py", "X = 1\n")
+    _write(r_dir / "project" / "app.py", "Y = 2\n")
+    sentinel = _write(s_dir / "audit.md", "KEEP_SENTINEL")
+    a_alias, b_alias, reports_link = tmp_path / "A", tmp_path / "B", r_dir / "reports"
+    if os.name == "nt":
+        for lk, tgt in ((a_alias, r_dir), (b_alias, r_dir), (reports_link, s_dir)):
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(lk), str(tgt)], check=True, capture_output=True)
+    else:
+        for lk, tgt in ((a_alias, r_dir), (b_alias, r_dir), (reports_link, s_dir)):
+            os.symlink(tgt, lk, target_is_directory=True)
+    assert rds_cli.main(["verify", "--repo", str(r_dir), "--pack", str(a_alias / "reports" / "audit.md")]) == 2
+    capsys.readouterr()
+    assert rds_cli.main(["verify", "--repo", str(a_alias), "--pack", str(b_alias / "reports" / "audit.md")]) == 2
+    capsys.readouterr()
+    assert sentinel.read_text(encoding="utf-8") == "KEEP_SENTINEL"
+    # Valid pack inside cross-alias, ancestor alias, and explicit outside dir must succeed
+    assert rds_cli.main(["verify", "--repo", str(r_dir), "--pack", str(a_alias / "ok_a.md")]) == 0
+    capsys.readouterr()
+    assert rds_cli.main(["verify", "--repo", str(a_alias / "project"), "--pack", str(a_alias / "project" / "ok_anc.md")]) == 0
+    capsys.readouterr()
+    assert rds_cli.main(["verify", "--repo", str(r_dir), "--pack", str(s_dir / "explicit_out.md")]) == 0
+    capsys.readouterr()
+
+    # P0-2 + P1-2: URL-encoded Bearer%20 and %2Fsk- must never leak in snippet/MD/JSON/text; Authorization header caught; English prose untouched
+    repo_e = tmp_path / "enc_repo"
+    b_tok = "mF_9.B5f-4.1JqM"
+    sk_tok = "sk-" + "Z9" * 13
+    alpha_hdr = "AbCdEfGhIjKlMnO"
+    _write(repo_e / "README.md", f"[bad1](//docs/Bearer%20{b_tok})\n[bad2](//x%2F{sk_tok})\n")
+    _write(repo_e / "hdr.py", f"# Authorization: Bearer {alpha_hdr}\ndef broken(:\n    pass\n")
+    pack_e = tmp_path / "enc_dossier.md"
+    assert rds_cli.main(["verify", "--repo", str(repo_e), "--pack", str(pack_e), "--json"]) == 1
+    out_json = capsys.readouterr().out
+    out_md = pack_e.read_text(encoding="utf-8")
+    for leak in (b_tok, b_tok[:8], sk_tok, sk_tok[:10], alpha_hdr):
+        assert leak not in out_md and leak not in out_json
+    prose, n_prose = rds_repo_pack.scrub_text("See Bearer authentication. Also Bearer documentation.")
+    assert prose == "See Bearer authentication. Also Bearer documentation." and n_prose == 0
+
+    # P1-1: JSON key scrubbing must preserve colliding secret-named entries
+    coll = rds_repo_pack.scrub_json_obj({f"a_{'sk-' + 'A'*24}.py": ["m1"], f"a_{'sk-' + 'B'*24}.py": ["m2"]})
+    assert len(coll) == 2 and sorted(coll.values()) == [["m1"], ["m2"]]
+
+    # P1-3: dynamic argparse dest=field must not raise Confirmed UNUSED-ARGPARSE-FLAG
+    repo_d = tmp_path / "dyn_dest"
+    _write(repo_d / "cli_dyn.py", "import argparse\ndef main(argv=None):\n    ap = argparse.ArgumentParser()\n    field = 'width'\n    ap.add_argument('--cols', dest=field)\n    args = ap.parse_args(argv)\n    return args.width\n")
+    rep_d = rds_repo_audit.run_repo_audit(repo_d)
+    assert rep_d["ok"] is True and not rep_d["confirmed"]
+
+    # P1-5: shadowed broken pytest import surfaces import error instead of claiming not installed
+    repo_sh = tmp_path / "shadow_pytest"
+    _write(repo_sh / "pytest.py", "raise RuntimeError('broken_local_shadow')\n")
+    _write(repo_sh / "tests" / "test_x_invariant.py", "def test_x():\n    assert True\n")
+    rep_sh = rds_repo_audit.run_repo_audit(repo_sh, run_invariants=True)
+    assert any("import failed" in u and "broken_local_shadow" in u for u in rep_sh["unchecked"])
+
+    # P1-6: full U+D800..U+DFFF surrogate safety + injective safe_rel_key
+    for cp in (0xD800, 0xDBFF, 0xDC00, 0xDC80, 0xDFFF):
+        assert rds_repo_pack.safe_utf8(chr(cp)).encode("utf-8")
+    assert rds_repo_pack.safe_rel_key("a\ud800.py") != rds_repo_pack.safe_rel_key(r"a\ud800.py")
 
 
 def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:

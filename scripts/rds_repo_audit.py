@@ -140,11 +140,12 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
 
 def _extract_argparse_dest(call: ast.Call) -> str | None:
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
-    act, h_kw, dest_kw = kws.get("action"), kws.get("help"), kws.get("dest")
+    act, h_kw = kws.get("action"), kws.get("help")
     if isinstance(act, ast.Constant) and str(act.value) in ("help", "version"): return None
     if isinstance(h_kw, ast.Constant) and isinstance(h_kw.value, str) and _LEGACY_HELP_RE.search(h_kw.value): return None
-    if isinstance(dest_kw, ast.Constant) and isinstance(dest_kw.value, str): return dest_kw.value.strip() or None
-    if isinstance(dest_kw, ast.Attribute) and dest_kw.attr == "SUPPRESS": return None
+    if "dest" in kws:
+        dest_kw = kws["dest"]
+        return dest_kw.value.strip() or None if (isinstance(dest_kw, ast.Constant) and isinstance(dest_kw.value, str)) else None
     opt_names = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("-")]
     if not opt_names: return None
     long_opts = [o for o in opt_names if o.startswith("--")]
@@ -240,7 +241,10 @@ def _scan_python_ast(
 
 
 def _has_real_secret(s: str, *, is_test: bool) -> bool:
-    return any(not (is_test and _TEST_PLACEHOLDER_RE.search(m.group(0))) for m in _SECRET_RE.finditer(s))
+    for cand in (s, unquote(s)) if "%" in s else (s,):
+        if any(not (is_test and _TEST_PLACEHOLDER_RE.search(m.group(0))) for m in _SECRET_RE.finditer(cand)):
+            return True
+    return False
 
 
 def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -287,45 +291,39 @@ def _scrub_streams(stdout: str | None, stderr: str | None) -> str:
 
 
 def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    confirmed, executed, notes = [], [], []
-    py_base = [sys.executable, "-E", "-s", "-X", "utf8", "-B"]
+    confirmed, executed, notes, py_base = [], [], [], [sys.executable, "-E", "-s", "-X", "utf8", "-B"]
     cr = repo_root / "scripts" / "check_routes.py"
     if cr.is_file():
-        if not _path_stays_inside(cr, repo_root):
-            notes.append("Skipped scripts/check_routes.py because it resolves outside repository boundary.")
+        if not _path_stays_inside(cr, repo_root): notes.append("Skipped scripts/check_routes.py because it resolves outside repository boundary.")
         else:
             try:
                 cp = subprocess.run([*py_base, str(cr), "--repo-only"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
                 executed.append({"name": "scripts/check_routes.py --repo-only", "rc": cp.returncode})
-                if cp.returncode != 0:
-                    confirmed.append({"code": "INVARIANT-CHECK-FAILED", "path": "scripts/check_routes.py", "line": 1, "message": _scrub_streams(cp.stdout, cp.stderr)[:240]})
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                notes.append(f"scripts/check_routes.py did not complete ({type(exc).__name__}).")
+                if cp.returncode != 0: confirmed.append({"code": "INVARIANT-CHECK-FAILED", "path": "scripts/check_routes.py", "line": 1, "message": _scrub_streams(cp.stdout, cp.stderr)[:240]})
+            except (subprocess.TimeoutExpired, OSError) as exc: notes.append(f"scripts/check_routes.py did not complete ({type(exc).__name__}).")
     raw_invs = sorted((repo_root / "tests").glob("*invariant*.py")) if (repo_root / "tests").is_dir() else []
     inv_tests = [p for p in raw_invs if _path_stays_inside(p, repo_root)]
-    if len(inv_tests) < len(raw_invs):
-        notes.append("Skipped invariant test file(s) symlinked outside repository boundary.")
+    if len(inv_tests) < len(raw_invs): notes.append("Skipped invariant test file(s) symlinked outside repository boundary.")
     if inv_tests:
         try:
             probe = subprocess.run([*py_base, "-c", "import pytest"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             if probe.returncode != 0:
-                notes.append("Invariant tests skipped: pytest is not installed in isolated Python environment.")
+                perr = _scrub_streams(probe.stdout, probe.stderr)
+                notes.append("Invariant tests skipped: pytest is not installed in isolated Python environment." if ("No module named 'pytest'" in perr or "No module named pytest" in perr) else f"Invariant tests skipped: pytest import failed in isolated environment ({perr[-180:]}).")
             else:
-                cp = subprocess.run([*py_base, "-m", "pytest", "-p", "no:cacheprovider", "-q", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
-                if cp.returncode == 5:
-                    notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
+                cp = subprocess.run([*py_base, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-r", "fE", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+                if cp.returncode == 5: notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
                 else:
                     executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
                     if cp.returncode != 0:
                         clean_msg = _scrub_streams(cp.stdout, cp.stderr)
-                        inv_rels = [_safe_utf8(p.relative_to(repo_root).as_posix()) for p in inv_tests]
-                        failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^FAILED\s+([^\s:]+)::", clean_msg, re.M)]
+                        inv_rels = [_safe_rel_key(p.relative_to(repo_root).as_posix()) for p in inv_tests]
+                        summary = clean_msg.rsplit("short test summary info", 1)[-1] if "short test summary info" in clean_msg else ""
+                        failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^FAILED\s+([^\s:]+)::", summary, re.M)]
                         hit_rel = next((r for fn in failed_nodes for r in inv_rels if fn == r or fn.endswith("/" + Path(r).name) or fn == Path(r).name), inv_rels[0] if len(inv_rels) == 1 else "tests/")
                         confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": clean_msg[-240:]})
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
-    if not executed and not notes:
-        notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
+        except (subprocess.TimeoutExpired, OSError) as exc: notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
+    if not executed and not notes: notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
     return confirmed, executed, notes
 
 
