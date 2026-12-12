@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
 import tempfile
 from collections import Counter
@@ -15,10 +16,10 @@ sys.dont_write_bytecode = True
 SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{24,})"
+    r"|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{24,})"
 )
 HOME_PATH_RE = re.compile(
-    r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]+[/\\]|[^\s/\\\"'`:,;\]>)]+))"
+    r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)]+))"
     r"|(?:/U" + r"sers/|/ho" + r"me/)[A-Za-z0-9._-]+/?"
 )
 _CONFIRMED_PRIO = {
@@ -33,6 +34,18 @@ _SUSPICION_PRIO = {
 }
 
 
+def is_link_or_junction(p: Path) -> bool:
+    """Return True for POSIX/Windows symlinks and Windows directory junctions/reparse points."""
+    try:
+        if p.is_symlink():
+            return True
+        st = os.lstat(p)
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        return bool(reparse and (getattr(st, "st_file_attributes", 0) & reparse))
+    except OSError:
+        return False
+
+
 def _repl_home(m: re.Match[str]) -> str:
     return "<REDACTED_HOME>/" if m.group(0).endswith(("/", "\\")) else "<REDACTED_HOME>"
 
@@ -45,10 +58,10 @@ def scrub_text(text: str) -> tuple[str, int]:
 
 
 def validate_pack_target(out_path: Path, repo_root: Path | None = None) -> tuple[Path | None, str | None]:
-    """Validate `--pack` destination without following symlinks or overwriting directories/hardlinks."""
+    """Validate `--pack` destination without following symlinks/junctions or overwriting dirs/hardlinks."""
     raw = out_path.expanduser()
-    if raw.is_symlink():
-        return None, f"pack target refuses symlink: {out_path}"
+    if is_link_or_junction(raw): return None, f"pack target refuses symlink/junction: {out_path}"
+    if is_link_or_junction(raw.parent) and not raw.parent.exists(): return None, f"pack parent is a dangling symlink: {out_path}"
     if not raw.exists(): pass
     elif not raw.is_file(): return None, f"pack target is not a regular file: {out_path}"
     else:
@@ -58,37 +71,38 @@ def validate_pack_target(out_path: Path, repo_root: Path | None = None) -> tuple
     anc = raw.parent
     while not anc.exists() and anc.parent != anc: anc = anc.parent
     if anc.exists() and not anc.is_dir(): return None, f"pack parent is not a directory: {out_path}"
+    real_parent = raw.parent.resolve()
     if repo_root is not None:
-        rr, r_abs, syn_abs = repo_root.expanduser().resolve(), Path(os.path.abspath(str(repo_root.expanduser()))), Path(os.path.abspath(str(raw)))
-        if syn_abs.is_relative_to(r_abs) or syn_abs.is_relative_to(rr):
-            cur = r_abs if syn_abs.is_relative_to(r_abs) else rr
-            for part in syn_abs.relative_to(cur).parts[:-1]:
-                cur = cur / part
-                if cur.is_symlink() and not cur.resolve().is_relative_to(rr):
-                    return None, f"pack parent symlink escapes repository: {out_path}"
-    return raw.parent.resolve() / raw.name, None
+        rr, r_abs = repo_root.expanduser().resolve(), Path(os.path.abspath(str(repo_root.expanduser())))
+        syn_abs, raw_full = Path(os.path.abspath(str(raw))), (raw if raw.is_absolute() else (Path.cwd() / raw))
+        enters_repo = syn_abs.is_relative_to(r_abs) or syn_abs.is_relative_to(rr)
+        cur = Path(raw_full.anchor) if raw_full.anchor else Path(".")
+        for part in raw_full.parts[1 if raw_full.anchor else 0 : -1]:
+            cur = cur / part
+            if Path(os.path.normpath(str(cur))) in (r_abs, rr): enters_repo = True
+            if enters_repo and is_link_or_junction(cur) and not cur.resolve().is_relative_to(rr):
+                return None, f"pack parent link/junction escapes repository: {out_path}"
+        if enters_repo and not real_parent.is_relative_to(rr):
+            return None, f"pack resolved parent escapes repository: {out_path}"
+    return real_parent / raw.name, None
 
 
 def _snippet(repo_root: Path, rel_path: str, line_no: int, *, radius: int = 2, text_cache: dict[str, str] | None = None) -> tuple[str, int]:
     raw_text = text_cache.get(rel_path) if text_cache is not None else None
     if raw_text is None:
         root, p = repo_root.resolve(), repo_root / rel_path
-        if p.is_symlink() or not p.is_file():
-            return "", 0
+        if is_link_or_junction(p) or not p.is_file(): return "", 0
         try:
             rp = p.resolve()
-            if not rp.is_relative_to(root):
-                return "", 0
+            if not rp.is_relative_to(root): return "", 0
             raw_text = rp.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return "", 0
+        except OSError: return "", 0
     raw_lines = raw_text.splitlines()
     lo, hi = max(0, line_no - 1 - radius), min(len(raw_lines), line_no + radius)
     out, n_red = [], 0
     for i in range(lo, hi):
         clean_ln, n = scrub_text(raw_lines[i])
-        n_red += n
-        out.append(f"{i + 1:>4d}: {clean_ln[:140]}")
+        n_red += n; out.append(f"{i + 1:>4d}: {clean_ln[:140]}")
     return "\n".join(out), n_red
 
 
@@ -126,18 +140,15 @@ def build_audit_context_markdown(
     ]
     code_paths = {x["path"] for x in largest_code[:10]}
     big_data = [x for x in largest_all if x["path"] not in code_paths and x["lines"] >= 2000][:4]
-    if big_data:
-        parts.extend(["", "**Largest non-code data/doc files**: " + ", ".join(f"`{x['path']}` ({x['lines']}L)" for x in big_data)])
-    if fan_in:
-        parts.extend(["", "**Top local import hubs (fan-in)**: " + ", ".join(f"`{m}` ({c})" for m, c in fan_in.most_common(10))])
+    if big_data: parts.extend(["", "**Largest non-code data/doc files**: " + ", ".join(f"`{x['path']}` ({x['lines']}L)" for x in big_data)])
+    if fan_in: parts.extend(["", "**Top local import hubs (fan-in)**: " + ", ".join(f"`{m}` ({c})" for m, c in fan_in.most_common(10))])
 
     for title, items, prio, lim, skip_snips in (
         (f"## 2. Confirmed Defects ({len(confirmed)})", confirmed, _CONFIRMED_PRIO, 24, {"SECRET-TOKEN-LEAK"}),
         (f"## 3. Suspicions & Architectural Hotspots ({len(suspicions)})", suspicions, _SUSPICION_PRIO, 28, {"FILE-BLOAT-HOTSPOT", "SECRET-TOKEN-LEAK"}),
     ):
         parts.extend(["", title, ""])
-        if not items:
-            parts.append("- None flagged."); continue
+        if not items: parts.append("- None flagged."); continue
         by_code = Counter(x["code"] for x in items)
         parts.extend(["Summary by rule: " + ", ".join(f"`{k}`={v}" for k, v in by_code.most_common()), ""])
         snips: Counter[str] = Counter()
@@ -146,22 +157,18 @@ def build_audit_context_markdown(
             if it["code"] not in skip_snips and snips[it["code"]] < 3:
                 snip, n_red = _snippet(repo_root, it["path"], int(it.get("line") or 1), text_cache=text_cache)
                 snip_redactions += n_red
-                if snip:
-                    parts.append(f"```text\n{snip}\n```"); snips[it["code"]] += 1
+                if snip: parts.append(f"```text\n{snip}\n```"); snips[it["code"]] += 1
 
     parts.extend(["", "## 4. Unchecked Blind Spots (Focus External Review Here)", ""])
-    if inv_exec:
-        parts.append("- Executed invariants: " + ", ".join(f"`{x['name']}` (rc={x['rc']})" for x in inv_exec))
+    if inv_exec: parts.append("- Executed invariants: " + ", ".join(f"`{x['name']}` (rc={x['rc']})" for x in inv_exec))
     parts.extend(f"- {u}" for u in unchecked)
-    skipped_sample = report.get("skipped_files") or []
-    if skipped_sample:
+    if skipped_sample := (report.get("skipped_files") or []):
         parts.append("- Sample skipped files: " + ", ".join(f"`{s['path']}` ({s['reason']})" for s in skipped_sample[:12]))
     parts.extend([
         "", "## 5. Suggested External Review Command", "", "```bash",
         f'rds ask --pure --model codex/gpt-6.3-astra --context {context_name} "Challenge each finding and identify missed architectural/scientific risks."',
         "```",
     ])
-
     scrubbed, n_doc = scrub_text("\n".join(parts) + "\n")
     budget = max(2000, int(max_chars))
     if len(scrubbed) > budget:
@@ -176,8 +183,7 @@ def write_audit_context(
 ) -> dict[str, Any]:
     """Atomically write secret-scrubbed Markdown dossier to validated `out_path` and return metadata."""
     safe_out, err = validate_pack_target(out_path, repo_root=repo_root)
-    if err or safe_out is None:
-        raise ValueError(err or "invalid pack target")
+    if err or safe_out is None: raise ValueError(err or "invalid pack target")
     md, redacted_n = build_audit_context_markdown(report, repo_root, max_chars=max_chars, context_name=safe_out.name, text_cache=text_cache)
     safe_out.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = ""

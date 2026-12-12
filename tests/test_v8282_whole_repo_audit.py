@@ -330,10 +330,102 @@ def test_rds_cli_verify_repo_contract_and_guards(tmp_path: Path, capsys: pytest.
     # Duplicate --repo or --pack must fail with exit 2
     assert rds_cli.main(["verify", "--repo", str(tmp_path), "--repo", str(tmp_path)]) == 2
     capsys.readouterr()
+    assert rds_cli.main(["verify", "--repo", str(tmp_path), "--pack", str(tmp_path / "a.md"), "--pack", str(tmp_path / "b.md")]) == 2
+    capsys.readouterr()
 
     # --pack pointing to an existing directory must fail cleanly with exit 2
     assert rds_cli.main(["verify", "--repo", str(tmp_path), "--pack", str(tmp_path)]) == 2
     capsys.readouterr()
+
+
+def test_p0_v2_stream_concat_bearer_and_dir_link_dotdot_escape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # P0-A: separate stdout/stderr scrubbing prevents `ok` + `sk-...` boundary bypass
+    tok_stream = "sk-" + "Q" * 25
+    repo_inv = tmp_path / "inv_repo"
+    _write(repo_inv / "scripts" / "check_routes.py", "raise SystemExit(1)\n")
+
+    def _fake_run(*_a, **_kw):
+        return subprocess.CompletedProcess(["py"], 1, stdout="ok", stderr=tok_stream)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    pack_inv = tmp_path / "inv_pack.md"
+    rep_inv = rds_repo_audit.run_repo_audit(repo_inv, run_invariants=True, pack_out=pack_inv)
+    assert rep_inv["ok"] is False
+    assert tok_stream not in json.dumps(rep_inv)
+    assert tok_stream not in pack_inv.read_text(encoding="utf-8")
+    monkeypatch.undo()
+
+    # P0-B: case-insensitive Bearer + RFC 6750 charset (+ / ~ =) next to syntax error
+    bearer_lo = "Q" * 32
+    bearer_rfc = "Ab+Cd/Ef~Gh=1234567890123456"
+    repo_b = tmp_path / "bearer_repo"
+    _write(repo_b / "auth.py", f"# Authorization: bearer {bearer_lo}\n# Bearer {bearer_rfc}\ndef broken(:\n    pass\n")
+    pack_b = tmp_path / "bearer_pack.md"
+    rep_b = rds_repo_audit.run_repo_audit(repo_b, pack_out=pack_b)
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" for d in rep_b["confirmed"])
+    md_b = pack_b.read_text(encoding="utf-8")
+    assert bearer_lo not in md_b and bearer_rfc not in md_b and "<REDACTED_SECRET>" in md_b
+
+    # P0-C: real directory link/junction + `..` traversal must not overwrite outside sentinel
+    r_dir = tmp_path / "R"
+    s_dir = tmp_path / "S"
+    (s_dir / "sub").mkdir(parents=True)
+    sentinel = _write(s_dir / "sentinel.md", "KEEP_INTACT")
+    _write(r_dir / "app.py", "X = 1\n")
+    link_dir = r_dir / "link_to_sub"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link_dir), str(s_dir / "sub")], check=True, capture_output=True)
+    else:
+        os.symlink(s_dir / "sub", link_dir, target_is_directory=True)
+    escape_pack = link_dir / ".." / "sentinel.md"
+    rep_esc = rds_repo_audit.run_repo_audit(r_dir, pack_out=escape_pack)
+    assert rep_esc["ok"] is False and "usage_error" in rep_esc
+    assert sentinel.read_text(encoding="utf-8") == "KEEP_INTACT"
+
+
+def test_p1_v2_pytest_real_fail_idna_codec_multi_token_annassign_and_utf8_escape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # P1-5: real pytest failure containing "No module named pytest" MUST be Confirmed, never PASS
+    repo_p = tmp_path / "pytest_repo"
+    _write(repo_p / "tests" / "test_real_invariant.py", 'def test_demo():\n    assert False, "No module named pytest"\n')
+    rep_p = rds_repo_audit.run_repo_audit(repo_p, run_invariants=True)
+    assert rep_p["ok"] is False
+    assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_p["confirmed"])
+    assert rep_p["checked_summary"]["invariants_executed"][0]["rc"] == 1
+
+    # P1-1 / P1-2 / P1-3 / P1-4 / CLI scrubbing
+    repo_m = tmp_path / "mix_repo"
+    real_tok = "sk-" + "Q9" * 15
+    _write(repo_m / "tests" / "config.py", f'A = "{"sk-dummy" + "0"*20}"; B = "{real_tok}"\n')
+    (repo_m / ("blob_" + real_tok + ".bin")).write_bytes(b"\x00\x01binary")
+    _write(repo_m / "idna_file.py", "# coding: idna\nx = 1\n")
+    _write(repo_m / "docs" / "idx.md", "[unc](%2f%2fserver/share)\n[nul](foo%00bar.md)\n")
+    _write(
+        repo_m / "cli_ann.py",
+        """import argparse
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--used", default="a")
+    ap.add_argument("--write-only", default="b")
+    args = ap.parse_args(argv)
+    ns: argparse.Namespace = args
+    ns.write_only = "mutated"
+    return ns.used
+""",
+    )
+    rep_m = rds_repo_audit.run_repo_audit(repo_m)
+    sec_paths = {d["path"] for d in rep_m["confirmed"] if d["code"] == "SECRET-TOKEN-LEAK"}
+    assert "tests/config.py" in sec_paths
+    assert any(p.startswith("blob_") for p in sec_paths)
+    unused_msgs = [d["message"] for d in rep_m["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+    assert len(unused_msgs) == 1 and "`write_only`" in unused_msgs[0]
+    assert len([d for d in rep_m["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]) == 2
+    assert real_tok not in rds_repo_audit.format_report_text(rep_m)
+
+    # P1-7: reversible collision-free UTF-8 escaping of POSIX surrogates
+    s1 = rds_repo_audit._safe_utf8("caf\udce9.py")
+    s2 = rds_repo_audit._safe_utf8("caf\udcfa.py")
+    ext = rds_repo_audit._safe_utf8(".\udcff")
+    assert s1 != s2 and s1.encode("utf-8") and ext.encode("utf-8")
 
 
 def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:
