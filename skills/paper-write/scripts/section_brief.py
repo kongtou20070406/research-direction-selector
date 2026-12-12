@@ -1,0 +1,188 @@
+"""Pre-write one-shot Section Craft Cards (`rds brief <section>`) grounded in verified pre-2023 classics (0 LLM tokens).
+
+Injects 1 short pre-AI positive exemplar, 1 concrete LLM anti-pattern, 3 structural drafting moves,
+and hard numeric ceilings BEFORE drafting each section so generation shifts upstream rather than
+relying purely on post-hoc linter patches.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+_VENUE_CUES: dict[str, str] = {
+    "icml": "ICML/NeurIPS/ICLR: establish the unresolved learning discrepancy, cleanest competing baseline, and generalization boundary.",
+    "neurips": "ICML/NeurIPS/ICLR: establish the unresolved learning discrepancy, cleanest competing baseline, and generalization boundary.",
+    "iclr": "ICML/NeurIPS/ICLR: establish the unresolved learning discrepancy, cleanest competing baseline, and generalization boundary.",
+    "acl": "ACL/EMNLP/TACL: foreground the linguistic/computational question, data provenance, error analysis, and a clean dedicated Limitations section.",
+    "cvpr": "CVPR/ICCV/ECCV: pair observable visual failure modes with matched-budget controls and explicit qualitative failure cases.",
+    "mlsys": "MLSys/Systems: quantify the real hardware bottleneck, matched wall-clock/memory baselines, and regimes where speedup vanishes.",
+    "nature": "Nature/Science: lead with broad scientific consequence independent of model naming, converging independent tests, and explicit scope.",
+}
+
+SECTION_CARDS: dict[str, dict[str, Any]] = {
+    "abstract": {
+        "title": "Abstract One-Shot Card",
+        "moves": [
+            "1. Sentence 1-2: state the concrete unresolved difficulty or mismatch directly (no 'In recent years').",
+            "2. Middle: name the single operation and the exact variable/property it changes in plain English.",
+            "3. End: report only 1-3 decisive measurements (or 0 for theory/analysis papers) plus scope/boundary; STOP without trailing ', demonstrating/highlighting...' commentary.",
+        ],
+        "ceilings": "120-210 words | 0-3 decisive result scalars (never a 10+ number scorecard) | 0 blog prompts | 0 participial commentary tails.",
+        "good_exemplar": (
+            "[He et al., CVPR 2016 (ResNet)] Deeper neural networks are more difficult to train. "
+            "We present a residual learning framework to ease the training of networks that are substantially deeper than those used previously. "
+            "We explicitly reformulate the layers as learning residual functions with reference to the layer inputs, instead of learning unreferenced functions. "
+            "On the ImageNet dataset we evaluate residual nets with a depth of up to 152 layers---8x deeper than VGG nets but still having lower complexity. "
+            "An ensemble of these residual nets achieves 3.57% error on the ImageNet test set."
+        ),
+        "bad_antipattern": (
+            "[LLM Scorecard + Commentary] In recent years, deep models have achieved remarkable breakthroughs. "
+            "We propose Unified X (UX) and Dynamic Y (DY), achieving 31.8 dB (+0.62 dB), 32.1 dB (+0.45 dB), 30.9 dB, 0.942 SSIM, 3.88x reach, and 1.24x speed, "
+            "demonstrating the effectiveness of our framework and underscoring its robustness."
+        ),
+    },
+    "intro": {
+        "title": "Introduction One-Shot Card",
+        "moves": [
+            "1. Open with a concrete phenomenon or sharp contradiction between two expectations—never generic field history.",
+            "2. Show the smallest controlled contrast establishing why existing approaches fail before naming your method.",
+            "3. Summarize the method in plain operational terms (<= 2 new acronyms total), explicitly cite Figure~\\ref{fig:1} in prose, and replace rigid 'First/Second/Third' contribution templates with 2-3 specific findings or design consequences.",
+        ],
+        "ceilings": "<= 2 newly coined acronyms | 0 'In recent years' clichés | 0 full test leaderboards | 0 staged blog questions | 0 meta-audit jargon ('falsifiable boundary', 'discriminating control') in prose.",
+        "good_exemplar": (
+            "[Dao et al., NeurIPS 2022 (FlashAttention)] Transformers are slow and memory-hungry on long sequences, since the time and memory complexity "
+            "of self-attention are quadratic in sequence length. Approximate attention methods have attempted to address this problem by trading off model quality "
+            "to reduce the compute complexity, but often do not achieve wall-clock speedup. We argue that a missing principle is making attention algorithms IO-aware."
+        ),
+        "bad_antipattern": (
+            "[LLM Template Intro] In recent years, foundation models have played an increasingly vital role across a wide range of tasks. "
+            "Let's pause and ask ourselves why they fail. First, we propose ACR. Second, we introduce DMA. Third, extensive experiments confirm our superiority."
+        ),
+    },
+    "method": {
+        "title": "Method One-Shot Card",
+        "moves": [
+            "1. Walk the input-to-output data flow in plain natural language first; use concrete tensor/operator subjects ('Three Gauss-Newton steps project z onto U_r', not 'Our framework facilitates...').",
+            "2. Put only 1-3 defining equations in standalone display blocks without coined equation titles, unpacking symbols immediately underneath.",
+            "3. State explicit assumptions, preconditions, and the regime where the mechanism is expected to fail; keep final benchmark scorecards out of Method.",
+        ],
+        "ceilings": ">= 80% of sentences free of inline math | 1-3 standalone display equations | 0 raw code tokens (`grad_accum`, `block_xy`) | 0 test-set scoreboards.",
+        "good_exemplar": (
+            "[He et al., CVPR 2022 (MAE)] Our MAE approach is simple: we mask random patches of the input image and reconstruct the missing pixels. "
+            "First, we develop an asymmetric encoder-decoder architecture, with an encoder that operates only on the visible subset of patches (without mask tokens), "
+            "along with a lightweight decoder that reconstructs the original image from the latent representation and mask tokens."
+        ),
+        "bad_antipattern": (
+            "[LLM Math Soup + Code Tokens] Given z_0 \\in \\mathbb{R}^{d} with \\|z_0^\\perp\\|_2 \\le \\epsilon, our block computes g(c_k,e_k) via `sub_fd_gn_step` "
+            "with `lr=1e-2`, achieving 85.3% SR@10 and significantly outperforming prior baselines."
+        ),
+    },
+    "experiments": {
+        "title": "Experiments One-Shot Card",
+        "moves": [
+            "1. Organize each subsection around one discriminating question (Question -> Matched Control -> Finding -> Mechanism Interpretation -> Exception/Failure).",
+            "2. Let tables carry COMPLETE verified grids (all tasks including negative/failure regimes, 3-seed mean, CI/std, sample size n, per-checkpoint heterogeneity, arrows); prose states ONLY the decisive contrast and explicitly cites Table~\\ref{tab:main} so brevity NEVER drops verifiable numbers.",
+            "3. Report negative regimes, baseline wins, and cross-zero CIs plainly without evasive spin ('slightly lower yet competitive'); pair 'significantly' strictly with p < 0.05 / non-overlapping 95% CI.",
+        ],
+        "ceilings": "Never recite >= 4 cells from the same table row | 0 unsupported 'significantly' | 0 evasive spin | separate Main Results from Ablations.",
+        "good_exemplar": (
+            "[Khandelwal et al., ACL 2018] On Penn Treebank and WikiText-2, the model uses about 200 tokens of context on average, "
+            "but sharply distinguishes nearby context (recent 50 tokens) from distant history. Shuffling word order within the most recent sentence raises perplexity sharply, "
+            "whereas shuffling beyond 50 tokens has little effect, indicating that distant history acts mainly as a coarse topic field."
+        ),
+        "bad_antipattern": (
+            "[LLM Table Readback + Spin] As shown in Table 1, our model gets 31.84, 32.15, 30.92, 34.01, and 33.74 across the five datasets, "
+            "significantly outperforming every baseline. On Dataset D, accuracy is slightly lower yet competitive, demonstrating negligible degradation."
+        ),
+    },
+    "conclusion": {
+        "title": "Conclusion & Limitations One-Shot Card",
+        "moves": [
+            "1. State in 2-3 sentences what the study resolved and the exact condition under which the mechanism holds.",
+            "2. State the primary remaining boundary or failure regime concretely (in ACL ARR, put limitations in a clean dedicated \\section{Limitations} with 0 figures/tables).",
+            "3. Never replay the Abstract's scorecard or introduce unverified new decimal numbers.",
+        ],
+        "ceilings": "0 Abstract number replays | 0 new decimal numbers absent from body | 0 generic future-work filler ('explore scaling to more modalities').",
+        "good_exemplar": (
+            "[Hahn, TACL 2020] Across both soft and hard attention, self-attention cannot model periodic finite-state languages or hierarchical structure "
+            "unless layers or heads grow with input length. Given its practical success on natural language, these bounds suggest that natural language "
+            "can be approximated well by models weaker than the formal grammars typically assumed in theoretical linguistics."
+        ),
+        "bad_antipattern": (
+            "[LLM Abstract Replay] In summary, we proposed Method X, which achieves 31.84 dB, 32.15 dB, 30.92 dB, and 3.88x reach across five datasets, "
+            "paving the way for future work on broader tasks and larger scales."
+        ),
+    },
+    "figure1": {
+        "title": "Figure 1 Aesthetic & Contract One-Shot Card",
+        "moves": [
+            "1. Lock `figure_manifest.json` FIRST: set `role` strictly to one of `motivation | mechanism | evidence | boundary | reference`, assign 1 dominant visual Hero (`>= 45-55%` area, e.g., left 55% 3D manifold / spatial scene + right 45% two stacked quantitative controls), and lock `hero_medium` (`3d_manifold | spatial_scene | real_rgb | comparative_field`).",
+            "2. Encode contrast via physical geometry, directional LightSource 3D shading (`shade_surface_3d`), elevation drop-lines, and value-saturation hierarchy (muted cool gray baselines vs 1 focal hue)—delete floating prose callout boxes and BEST/=Oracle stickers.",
+            "3. Draft caption <= 60 words and <= 3 non-panel parentheses: 1 bold takeaway + minimal panel reading guide, zero bar recitation or hardware shorthand.",
+        ],
+        "ceilings": "Hero area >= 45% | locked `hero_medium` | caption <= 60w, <= 3 parens | 0 BEST/SOTA/=Oracle spam | font >= 7.0 pt | 3-tier stroke ladder.",
+        "good_exemplar": (
+            "[AlphaFold 2 (Nature 2021) / NeRF (ECCV 2020)] Real 3D physical object occupies >= 50% of the canvas with continuous color/shading carrying "
+            "the core scientific variable directly; minimal 2-4 word direct labels replace callout boxes; supporting quantitative proof sits cleanly beside it."
+        ),
+        "bad_antipattern": (
+            "[LLM Flat Dashboard + Sticker Spam] Three equal 33% subplots with tab10 saturated bars, 6 green 'BEST'/'=Oracle' badges, "
+            "two red floating callout boxes explaining the plot in prose, and a 120-word caption reciting every bar value and GPU model."
+        ),
+    },
+}
+
+
+def build_brief(section: str, *, venue: str = "icml") -> dict[str, Any]:
+    sec = (section or "all").strip().lower()
+    alias = {"introduction": "intro", "results": "experiments", "exp": "experiments", "fig1": "figure1", "figure": "figure1", "limitations": "conclusion"}
+    sec = alias.get(sec, sec)
+    v_key = (venue or "icml").strip().lower()
+    v_cue = next((msg for k, msg in _VENUE_CUES.items() if k in v_key), _VENUE_CUES["icml"])
+    if sec == "all":
+        cards = [dict(SECTION_CARDS[k], section=k) for k in ("abstract", "intro", "method", "experiments", "conclusion", "figure1")]
+    elif sec in SECTION_CARDS:
+        cards = [dict(SECTION_CARDS[sec], section=sec)]
+    else:
+        raise ValueError(f"Unknown section {section!r}; expected one of {', '.join(SECTION_CARDS)} or 'all'")
+    return {"venue": venue, "venue_cue": v_cue, "cards": cards}
+
+
+def format_brief_markdown(payload: dict[str, Any]) -> str:
+    lines = [f"# One-Shot Drafting Brief ({payload['venue'].upper()})", f"> {payload['venue_cue']}", ""]
+    for c in payload["cards"]:
+        lines.append(f"## {c['title']}")
+        lines.append(f"- **Hard ceilings**: {c['ceilings']}")
+        for m in c["moves"]:
+            lines.append(f"- {m}")
+        lines.append(f"- **Pre-AI anchor (emulate)**: {c['good_exemplar']}")
+        lines.append(f"- **LLM anti-pattern (avoid)**: {c['bad_antipattern']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Emit compact pre-write One-Shot Section Craft Cards grounded in pre-2023 classics.")
+    ap.add_argument("section", nargs="?", default="all", help="Section: abstract|intro|method|experiments|conclusion|figure1|all")
+    ap.add_argument("--venue", default="icml", help="Target venue tradition (icml|neurips|iclr|acl|cvpr|mlsys|nature)")
+    ap.add_argument("--json", action="store_true", help="Emit JSON payload")
+    args = ap.parse_args(argv)
+    try:
+        payload = build_brief(args.section, venue=args.venue)
+    except ValueError as exc:
+        print(f"section_brief: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(format_brief_markdown(payload), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

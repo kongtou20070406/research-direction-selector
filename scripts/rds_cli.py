@@ -27,13 +27,13 @@ USAGE = """Usage: rds <command> [args...]
 Core 6 Verbs (Obelisk-style low-friction entry; start here):
   status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/program/stall/frontier & next step
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
-  ask / flow                          Single worker (`rds ask "..."`) or bounded multi-agent workflow (`rds flow <…>`)
+  ask / peer / flow                   Worker (`rds ask`), stateful peer (`rds peer` / `peer-mcp`), or bounded flow (`rds flow`)
   verify [target] [flags]             One-shot deterministic audit (program + paper_gate + formal + stage diff + --code)
   review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|code-audit|challenge`, `--compare`, `--blank`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
-  Paper    : pitch | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | plain
+  Paper    : pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | bilingual | plain
   Research : program | formal | efficiency | probe | timeline | eta | resources | taste | kb | recall | session | handoff
   Infra    : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | sync
 """
@@ -148,20 +148,25 @@ def _cmd_review(rest: list[str]) -> int:
             norm.append(tok)
         i += 1
 
-    is_code_audit = "--mode" in norm and (norm.index("--mode") + 1 < len(norm)) and norm[norm.index("--mode") + 1] == "code-audit"
-    is_full_gate2 = not (want_blank or is_code_audit or "--compare" in norm or "--dry-run" in norm or "--mode" in norm)
+    if norm.count("--mode") > 1:
+        print("rds review: duplicate --mode flag is not allowed.", file=sys.stderr)
+        return 2
+    eff_mode = norm[norm.index("--mode") + 1] if ("--mode" in norm and norm.index("--mode") + 1 < len(norm)) else "review"
+    is_full_gate2 = (eff_mode in ("review", "freeze")) and not (want_blank or "--compare" in norm or "--dry-run" in norm)
     if is_full_gate2 and not skip_pitch:
         pitch_p = Path(ws["latest_pitch"]) if ws.get("latest_pitch") else None
         if pitch_p is None or not pitch_p.is_file():
             print("GATE 1 REQUIRED: no Gate 1 pitch receipt (pitch_summary.json) found. Run `rds pitch` first or pass `--skip-pitch`.", file=sys.stderr)
             return 2
         try:
-            p_inner = json.loads(pitch_p.read_text(encoding="utf-8-sig")).get("pitch")
+            p_raw = json.loads(pitch_p.read_text(encoding="utf-8-sig"))
+            p_inner = p_raw.get("pitch") if isinstance(p_raw, dict) else None
         except (OSError, ValueError, AttributeError):
-            p_inner = None
-        if isinstance(p_inner, dict) and not p_inner.get("ready_to_draft", False) and (p_inner.get("exhibit_gaps") or []):
-            gaps = len(p_inner.get("exhibit_gaps") or [])
-            print(f"GATE 1 OPEN: latest pitch marked ready_to_draft=false with {gaps} unresolved exhibit gap(s). Close gaps and re-run `rds pitch`, or pass `--skip-pitch`.", file=sys.stderr)
+            p_raw, p_inner = None, None
+        p_ok = isinstance(p_raw, dict) and (p_raw.get("ok") is not False) and isinstance(p_inner, dict) and (p_inner.get("ready_to_draft") is True)
+        if not p_ok:
+            gaps = len(p_inner.get("exhibit_gaps") or []) if isinstance(p_inner, dict) else 0
+            print(f"GATE 1 OPEN: latest pitch invalid/failed or ready_to_draft!=true ({gaps} gap(s)). Re-run `rds pitch` or pass `--skip-pitch`.", file=sys.stderr)
             return 2
 
     argv = [str(eff), *norm]
@@ -204,9 +209,7 @@ def _cmd_polish_done(rest: list[str]) -> int:
     snap = pdir / ".gate_cache" / "polish_snapshot.json"
     if snap.is_file():
         snap.unlink()
-        print(f"POLISH SNAPSHOT CLEARED -> {snap}")
-    else:
-        print(f"No active polish snapshot under {pdir}")
+    print(f"POLISH SNAPSHOT CLEARED -> {snap}" if not snap.exists() else f"No active polish snapshot under {pdir}")
     return 0
 
 
@@ -224,20 +227,17 @@ def _cmd_polish_check(rest: list[str]) -> int:
     i = 0
     while i < len(flags):
         tok = flags[i]
-        if tok == "--since" and i + 1 < len(flags):
-            since_ref, i = flags[i + 1], i + 2
-        elif tok == "--stage" and i + 1 < len(flags):
-            stage, i = flags[i + 1], i + 2
-        elif tok == "--scope-allowance" and i + 1 < len(flags):
-            scope_allowance, i = int(flags[i + 1]), i + 2
-        elif tok in ("--n", "--max-rounds", "--venue", "--seed", "--model", "--effort", "--focus") and i + 1 < len(flags):
-            compare_flags.extend([tok, flags[i + 1]])
+        if tok in ("--since", "--stage", "--scope-allowance") and i + 1 < len(flags):
+            if tok == "--since": since_ref = flags[i + 1]
+            elif tok == "--stage": stage = flags[i + 1]
+            else: scope_allowance = int(flags[i + 1])
             i += 2
+        elif tok in ("--n", "--max-rounds", "--venue", "--seed", "--model", "--effort", "--focus") and i + 1 < len(flags):
+            compare_flags.extend([tok, flags[i + 1]]); i += 2
         elif tok in ("--json", "--compare", "--dry-run", "--allow-cite-changes", "--allow-math-changes"):
             i += 1
         else:
-            compare_flags.append(tok)
-            i += 1
+            compare_flags.append(tok); i += 1
 
     pd = _load_skill("paper-write", "polish_diff")
     kw = dict(stage=stage, scope_allowance=scope_allowance, allow_cite_changes=allow_cite, allow_math_changes=allow_math)
@@ -255,28 +255,29 @@ def _cmd_polish_check(rest: list[str]) -> int:
 
     fact_ok = bool(diff_res.get("passed"))
     out: dict = {
-        "ok": fact_ok, "fact_lock_ok": fact_ok,
-        "errors": diff_res.get("errors") or [], "warnings": diff_res.get("warnings") or [],
+        "ok": fact_ok, "fact_lock_ok": fact_ok, "errors": diff_res.get("errors") or [], "warnings": diff_res.get("warnings") or [],
         "compare": None, "requires_human": False, "human_prompt": None,
-        "ai_action": (
-            "Fix the unintended table/math/cite/number drift silently before showing the draft to the researcher."
-            if not fact_ok else "Fact lock passed; summarize polish improvements concisely for the researcher."
-        ),
+        "ai_action": "Fact lock passed; summarize polish improvements concisely for the researcher." if fact_ok else "Fix the unintended table/math/cite/number drift silently before showing the draft to the researcher.",
     }
     rc = 0 if fact_ok else 1
 
     if fact_ok and want_compare:
+        import contextlib, io
         cmp_out = rds_workspace.make_run_dir(pdir, "compare")
         cmp_args = [str(eff), "--compare", "--out-dir", str(cmp_out), *compare_flags, *(["--dry-run"] if dry_run else [])]
-        rc = _cmd_review(cmp_args)
+        with (contextlib.redirect_stdout(io.StringIO()) if want_json else contextlib.nullcontext()):
+            rc = _cmd_review(cmp_args)
         out["ok"] = rc == 0
         if not dry_run and (cmp_out / "compare_summary.json").is_file():
             cs = json.loads((cmp_out / "compare_summary.json").read_text(encoding="utf-8-sig"))
             act = cs.get("verdict") or cs.get("recommended_action")
-            out["compare"] = {"counts": cs.get("counts") or cs.get("votes"), "verdict": act, "recommended_action": act}
-            out["requires_human"] = True
-            out["ai_action"] = "Present the side-by-side summary and blind A/B recommendation in plain language; let the researcher decide keep/revert."
-            out["human_prompt"] = f"Pairwise blind review recommends `{act}`; confirm whether to keep or revert the polish pass."
+            completed = bool(cs.get("completed", act not in ("incomplete", "need_more")))
+            cand_acc = bool(cs.get("candidate_accepted", act == "keep_candidate"))
+            out["ok"] = (rc == 0) and completed
+            out["compare"] = {"counts": cs.get("counts") or cs.get("votes"), "verdict": act, "recommended_action": act, "completed": completed, "candidate_accepted": cand_acc}
+            out["requires_human"] = completed
+            out["ai_action"] = "Present the side-by-side summary and blind A/B recommendation in plain language; let the researcher decide keep/revert." if completed else "Blind A/B comparison did not collect enough valid votes; re-run before accepting changes."
+            out["human_prompt"] = f"Pairwise blind review recommends `{act}`; confirm whether to keep or revert the polish pass." if completed else None
         elif dry_run:
             out["compare"] = {"dry_run": True, "out_dir": str(cmp_out)}
 
@@ -367,10 +368,7 @@ def _cmd_kb(rest: list[str]) -> int:
     kb_files: list[str] = []
     if brief_p.is_file():
         try:
-            for raw in json.loads(brief_p.read_text(encoding="utf-8-sig")).get("knowledge") or []:
-                cand = Path(raw) if Path(raw).is_absolute() else (root / raw)
-                if cand.is_file():
-                    kb_files.append(str(cand))
+            kb_files = [str(c) for raw in (json.loads(brief_p.read_text(encoding="utf-8-sig")).get("knowledge") or []) for c in [Path(raw) if Path(raw).is_absolute() else (root / raw)] if c.is_file()]
         except (OSError, ValueError):
             pass
     if not kb_files:
@@ -387,116 +385,95 @@ def _cmd_sync(rest: list[str] | None = None) -> int:
         return 0
     sync_mod = _load_script("sync_skills")
     sync_mod.auto_upgrade_local_profile()
-    if shutil.which("magpie"):
-        subprocess.run(["magpie", "library", "sync"], check=False)
-    else:
-        sync_mod.sync_copies()
+    subprocess.run(["magpie", "library", "sync"], check=False) if shutil.which("magpie") else sync_mod.sync_copies()
     return sync_mod.main([])
 
 
 def _cmd_init(rest: list[str]) -> int:
     if not rest or rest[0] in ("-h", "--help"):
         return _load_script("bootstrap").main(["--help"])
-    if rest[0].startswith("-"):
-        return _load_script("bootstrap").main(rest)
-    return _load_script("bootstrap").main(["--init-project", rest[0], *rest[1:]])
+    return _load_script("bootstrap").main(rest if rest[0].startswith("-") else ["--init-project", rest[0], *rest[1:]])
 
 
 def _cmd_ask(rest: list[str]) -> int:
-    """One-shot low-friction wrapper over dispatch_gpt.py (inline prompt, auto repo, read-only default)."""
+    """One-shot or stateful `--thread` external peer/worker dispatch (read-only default)."""
     if not rest or rest[0] in ("-h", "--help"):
-        print('Usage: rds ask [--model auto:coding|auto:review|...] [--write path1,path2] [--verify "cmd"] [--repo DIR] [--timeout SEC] [--idle-timeout SEC] [--allow-dirty] "<prompt>"')
+        print('Usage: rds ask [--thread ID] [--purpose discuss|challenge|independent] [--handoff M] [--model M] [--pure] [--context f1,f2] [--write p1,p2] [--verify "cmd"] [--repo DIR] [--timeout SEC] [--allow-dirty] "<prompt>"')
         return 0
-    opts: dict[str, str] = {}
-    writes: list[str] = []
-    prompt_parts: list[str] = []
-    allow_dirty = False
-    val_flags = {"-m": "model", "--model": "model", "--verify": "verify", "--repo": "repo", "--timeout": "timeout", "--idle-timeout": "idle_timeout"}
+    opts, writes, contexts, prompt_parts, bflags = {}, [], [], [], set()
+    val_flags = {"-m": "model", "--model": "model", "--effort": "effort", "--out": "out", "--verify": "verify", "--repo": "repo", "--timeout": "timeout", "--idle-timeout": "idle_timeout", "--thread": "thread", "--purpose": "purpose", "--handoff": "handoff", "--max-turns": "max_turns"}
     i = 0
     while i < len(rest):
         tok = rest[i]
-        if tok in val_flags and i + 1 < len(rest):
-            opts[val_flags[tok]], i = rest[i + 1], i + 2
-        elif tok == "--write" and i + 1 < len(rest):
-            writes.extend(p.strip() for p in rest[i + 1].split(",") if p.strip())
-            i += 2
-        elif tok == "--allow-dirty":
-            allow_dirty, i = True, i + 1
-        else:
-            prompt_parts.append(tok)
-            i += 1
+        if tok in val_flags and i + 1 < len(rest): opts[val_flags[tok]], i = rest[i + 1], i + 2
+        elif tok in ("--write", "--context") and i + 1 < len(rest):
+            (writes if tok == "--write" else contexts).extend(p.strip() for p in rest[i + 1].split(",") if p.strip()); i += 2
+        elif tok in ("--allow-dirty", "--pure", "--no-browse", "--async", "--json"):
+            bflags.add(tok); i += 1
+        else: prompt_parts.append(tok); i += 1
+    allow_dirty, pure_mode, is_async, as_json = "--allow-dirty" in bflags, bool(bflags & {"--pure", "--no-browse"}), "--async" in bflags, "--json" in bflags
+    if (pure_mode or opts.get("thread")) and writes:
+        print("rds ask: --pure / --thread cannot be combined with --write", file=sys.stderr)
+        return 2
     prompt_text = " ".join(prompt_parts).strip()
-    if not prompt_text:
+    if not prompt_text and not opts.get("handoff"):
         print("rds ask: missing prompt text", file=sys.stderr)
         return 2
     repo_root = Path(rds_workspace.discover_workspace(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
+    if opts.get("thread"):
+        return _load_script("rds_peer").dispatch_ask_thread(
+            thread_id=opts["thread"], project_root=repo_root, question=prompt_text, model=opts.get("model", ""),
+            handoff_model=opts.get("handoff", ""), purpose=opts.get("purpose", "challenge"), pure_mode=pure_mode,
+            contexts=contexts, max_turns=int(opts.get("max_turns") or 4), timeout=int(opts.get("timeout") or 600),
+            is_async=is_async, as_json=as_json,
+        )
     td = Path(tempfile.mkdtemp(prefix="rds_ask_"))
-    pfile = td / "prompt.md"
-    pfile.write_text(prompt_text + "\n", encoding="utf-8")
-    argv = ["--repo", str(repo_root), "--task-id", f"ask-{td.name[-6:]}", "--prompt-file", str(pfile),
-            "--sandbox", "workspace-write" if writes else "read-only"]
-    if writes:
-        argv.extend(["--allow", *writes])
-    for key, cli_flag in (("model", "--model"), ("verify", "--verify-cmd"), ("timeout", "--timeout"), ("idle_timeout", "--idle-timeout")):
-        if opts.get(key):
-            argv.extend([cli_flag, opts[key]])
-    if allow_dirty:
-        argv.append("--allow-dirty")
-    try:
-        return _load_script("dispatch_gpt").main(argv)
-    finally:
-        shutil.rmtree(td, ignore_errors=True)
+    (td / "prompt.md").write_text(prompt_text + "\n", encoding="utf-8")
+    argv = ["--repo", str(repo_root), "--task-id", f"ask-{td.name[-6:]}", "--prompt-file", str(td / "prompt.md"), "--sandbox", "workspace-write" if writes else "read-only"]
+    argv.extend(x for w in writes for x in ("--allow", w))
+    argv.extend(x for c in contexts for x in ("--context", c))
+    if pure_mode: argv.append("--pure")
+    if allow_dirty: argv.append("--allow-dirty")
+    for k, f in (("model", "--model"), ("effort", "--effort"), ("out", "--out"), ("verify", "--verify-cmd"), ("timeout", "--timeout"), ("idle_timeout", "--idle-timeout")):
+        if opts.get(k) not in (None, ""): argv.extend([f, opts[k]])
+    try: return _load_script("dispatch_gpt").main(argv)
+    finally: shutil.rmtree(td, ignore_errors=True)
 
 
 def _cmd_verify(rest: list[str]) -> int:
     """Obelisk-style one-shot deterministic verifier auto-orchestrating program, paper, formal/CI, stage diff, and optional code-audit."""
-    if rest and rest[0] in ("-h", "--help"):
-        print("Usage: rds verify [target] [--stage science|story|language|visual] [--since REF] [--code DIR] [--with-paper] [--no-sorry] [--dry-run] [--json|--ai]")
-        return 0
-    target, flags = _pop_target(rest)
+    import argparse
+    ap = argparse.ArgumentParser(prog="rds verify", description="One-shot deterministic verifier.", allow_abbrev=False)
+    for flg, kw in (
+        ("target", {"nargs": "?", "type": Path, "default": None}), ("--stage", {"choices": ("science", "story", "language", "visual"), "default": None}),
+        ("--since", {"default": None}), ("--code", {"action": "append", "type": Path, "default": []}),
+        ("--with-paper", {"action": "store_true"}), ("--no-sorry", {"action": "store_true"}),
+        ("--dry-run", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}),
+        ("--ai", {"action": "store_true"}),
+    ):
+        ap.add_argument(flg, **kw)
+    try:
+        args = ap.parse_args(rest)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    want_json, target = bool(args.as_json or args.ai), args.target
+    if target is not None and not target.exists():
+        msg = f"verify target does not exist: {target}"
+        print(json.dumps({"ok": False, "error": msg, "checks_run": [], "errors": [msg], "warnings": []}, ensure_ascii=False, separators=(",", ":")) if want_json else f"rds verify: {msg}", file=sys.stdout if want_json else sys.stderr)
+        return 2
     pdir, ws = _resolve_paper_dir(target)
-    root = Path(ws["project_root"])
-    want_json = ("--json" in flags) or ("--ai" in flags)
-    no_sorry, with_paper, dry_run = "--no-sorry" in flags, "--with-paper" in flags, "--dry-run" in flags
-    stage = since_ref = None
-    code_dirs: list[Path] = []
-    i = 0
-    while i < len(flags):
-        tok = flags[i]
-        if tok == "--stage" and i + 1 < len(flags):
-            stage, i = flags[i + 1], i + 2
-        elif tok == "--since" and i + 1 < len(flags):
-            since_ref, i = flags[i + 1], i + 2
-        elif tok == "--code" and i + 1 < len(flags):
-            code_dirs.append(Path(flags[i + 1]))
-            i += 2
-        else:
-            i += 1
-
-    checks_run: list[str] = []
-    errors: list[str] = []
-    warnings: list[str] = []
-    prog_p = root / "program.json"
-    if prog_p.is_file():
+    root, no_sorry, with_paper, dry_run, stage, since_ref, code_dirs = Path(ws["project_root"]), bool(args.no_sorry), bool(args.with_paper), bool(args.dry_run), args.stage, args.since, list(args.code)
+    checks_run, errors, warnings = [], [], []
+    if (root / "program.json").is_file():
         checks_run.append("program")
-        chk = _load_skill("research-gate", "program").check_program(prog_p, root=root)
+        chk = _load_skill("research-gate", "program").check_program(root / "program.json", root=root)
         if not chk.get("ok"):
             errors.extend(f"program: {e}" for e in (chk.get("errors") or []))
-
     paper_target = (target.parent if (target and target.is_file()) else target) or (Path(ws["paper_dir"]) if ws.get("paper_dir") else None)
     if paper_target and paper_target.is_dir() and any(paper_target.rglob("*.tex")):
         checks_run.extend(["paper_gate", "manuscript_formal"])
-        pg = _load_skill("paper-write", "paper_gate")
-        cfg = pg.load_config(paper_target)
-        srcs, rep = pg.load_sources(paper_target, cfg), pg.Report()
-        pg.check_refs_and_cites(paper_target, srcs, rep)
-        pg.check_tex_syntax_and_host_leaks(srcs, rep)
-        pg.check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not no_sorry)
-        errors.extend(f"gate: {e}" for e in rep.errors)
-        warnings.extend(f"gate: {w}" for w in rep.warnings)
-        f_errs, f_stats = _load_skill("paper-write", "manuscript_formal").verify_manuscript(paper_target, allow_placeholders=not no_sorry, no_sorry=no_sorry)
-        errors.extend(f"formal: {e}" for e in f_errs)
-        warnings.extend(f"formal: {w}" for w in (f_stats.get("warnings") or []))
+        pg_errs, pg_warns, _ = _load_skill("paper-write", "paper_gate").run_readonly_checks(paper_target, no_sorry=no_sorry)
+        errors.extend(pg_errs); warnings.extend(pg_warns)
         fm_res = _load_skill("paper-figure-craft", "joint_figure_audit").check_paper_manifests(paper_target)
         if fm_res.get("found", 0) > 0:
             checks_run.append("figure_manifest")
@@ -518,7 +495,7 @@ def _cmd_verify(rest: list[str]) -> int:
                 errors.extend(f"diff: {e}" for e in (dres.get("errors") or []))
                 warnings.extend(f"diff: {w}" for w in (dres.get("warnings") or []))
             except (OSError, RuntimeError, ValueError) as exc:
-                warnings.append(f"stage_diff skipped: {exc}")
+                (errors if (stage or since_ref) else warnings).append(f"stage_diff failed: {exc}" if (stage or since_ref) else f"stage_diff skipped: {exc}")
 
     code_audit_info = None
     if code_dirs:
@@ -527,8 +504,14 @@ def _cmd_verify(rest: list[str]) -> int:
         code_audit_info = _load_skill("paper-write", "review_panel").run_code_audit(
             code_dirs, out_dir=ca_out, paper_target=(paper_target if with_paper else None), dry_run=dry_run,
         )
-        if not dry_run and code_audit_info.get("blocking_count", 0) > 0:
-            warnings.append(f"code-audit flagged {code_audit_info['blocking_count']} critical/major issue(s) -> {ca_out / 'code_audit_summary.json'}")
+        if not dry_run and not code_audit_info.get("ok"):
+            errors.append(f"code_audit: {code_audit_info.get('error') or 'audit failed or incomplete'}")
+        elif not dry_run and (code_audit_info.get("blocking_count", 0) > 0 or not code_audit_info.get("clean", True)):
+            errors.append(f"code_audit: {code_audit_info.get('blocking_count', 0)} critical/major issue(s) -> {ca_out / 'code_audit_summary.json'}")
+    if (no_sorry or stage or since_ref) and "paper_gate" not in checks_run:
+        errors.append("requested manuscript check (--no-sorry/--stage/--since) but no LaTeX sources were found")
+    if not checks_run:
+        errors.append("no applicable checks ran (missing program.json, .tex sources, or --code target)")
 
     payload = {
         "ok": not errors, "project_root": str(root),
@@ -572,12 +555,15 @@ _ROUTES: dict[str, tuple] = {
     "status": ("script", "rds_status", "main", (), None),
     "frontier": ("script", "rds_frontier", "main_frontier", (), None),
     "ask": ("fn", _cmd_ask),
+    "peer": ("script", "rds_peer", "main", (), None),
+    "peer-mcp": ("script", "rds_peer_mcp", "main", (), None),
     "flow": ("path", "rds_pi_flow", "extras/ops/pi_flow.py", None),
     "verify": ("fn", _cmd_verify),
     "review": ("fn", _cmd_review),
     "ops": ("fn", _cmd_ops),
     # Paper specialist verbs
     "pitch": ("fn", _cmd_pitch),
+    "brief": ("skill", "paper-write", "section_brief", "main"),
     "polish-start": ("fn", _cmd_polish_start),
     "polish-check": ("fn", _cmd_polish_check),
     "polish-done": ("fn", _cmd_polish_done),
@@ -586,6 +572,7 @@ _ROUTES: dict[str, tuple] = {
     "fig": ("fn", _cmd_fig),
     "bib": ("fn", _cmd_bib),
     "cadence": ("fn", _cmd_cadence),
+    "bilingual": ("skill", "paper-write", "bilingual_html", "main"),
     "plain": ("skill", "research-lead", "plain_check", "main"),
     # Research specialist verbs
     "program": ("skill", "research-gate", "program", "main"),

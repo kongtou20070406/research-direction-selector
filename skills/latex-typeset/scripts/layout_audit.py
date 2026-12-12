@@ -364,8 +364,8 @@ def _normalize_prose(text: str) -> list[str]:
     cleaned = re.sub(r"\\resizebox\{[^}]*\}\{[^}]*\}", " ", cleaned)
     cleaned = re.sub(r"\\scalebox\{[^}]*\}(?:\[[^\]]*\])?", " ", cleaned)
     cleaned = cleaned.replace("\\\\", " ").replace("&", " ")
-    # Collapse pure-layout whitespace differences while preserving prose words, math operators, kana/hangul/greek, & numbers.
-    tokens = re.findall(r"[A-Za-z0-9_.\-%]+|[<>=≠≤≥±+\-*/]+|[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0370-\u03ff]+", cleaned)
+    # Collapse pure-layout whitespace differences while preserving prose words, math operators (including ^), kana/hangul/greek, & numbers.
+    tokens = re.findall(r"[A-Za-z0-9_.\-%]+|[<>=≠≤≥±+\-*/^]+|[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0370-\u03ff]+", cleaned)
     return tokens
 
 

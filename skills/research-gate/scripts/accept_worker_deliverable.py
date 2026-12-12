@@ -28,16 +28,44 @@ def hash_paths(repo: Path, rel_paths: list[str]) -> dict[str, str]:
     return out
 
 
-def git_changed_files(repo: Path) -> list[str]:
-    proc = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-    out = []
-    for line in (proc.stdout or "").splitlines():
-        if len(line) >= 4:
-            rel = line[3:].strip().strip('"')
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1].strip('"')
-            out.append(rel.replace("\\", "/"))
+def git_changed_files(repo: Path, *, strict: bool = False) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain", "-z", "-uall"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    if proc.returncode != 0:
+        if strict:
+            raise RuntimeError(f"git status failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:160]}")
+        return []
+    out: list[str] = []
+    entries = (proc.stdout or "").split("\0")
+    i = 0
+    while i < len(entries):
+        ent = entries[i]
+        if len(ent) >= 4:
+            code, rel = ent[:2], ent[3:].replace("\\", "/")
+            out.append(rel)
+            if ("R" in code or "C" in code) and i + 1 < len(entries) and entries[i + 1]:
+                out.append(entries[i + 1].replace("\\", "/"))
+                i += 1
+        i += 1
     return sorted(set(out))
+
+
+def snapshot_dirty_hashes(repo: Path) -> dict[str, str]:
+    """Capture SHA-256 content digests of all currently dirty files so `--allow-dirty` attributes only new/modified edits."""
+    repo = repo.resolve()
+    out: dict[str, str] = {}
+    for rel in git_changed_files(repo):
+        p = repo / rel
+        if p.is_file():
+            try:
+                out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+            except OSError:
+                out[rel] = "__unreadable__"
+        else:
+            out[rel] = "__deleted__"
+    return out
 
 
 def accept_deliverable(
@@ -45,16 +73,35 @@ def accept_deliverable(
     *,
     allow: list[str] | None = None,
     protected_before: dict[str, str] | None = None,
+    baseline_dirty_hashes: dict[str, str] | None = None,
     pytest_targets: list[str] | None = None,
     read_only: bool = False,
 ) -> dict:
     repo = repo.resolve()
     errors: list[str] = []
-    changed = git_changed_files(repo)
+    try:
+        changed = git_changed_files(repo, strict=not read_only)
+    except RuntimeError as exc:
+        changed = []
+        if not read_only:
+            errors.append(str(exc))
+
+    effective_changed = changed
+    if baseline_dirty_hashes is not None:
+        changed_set = set(changed)
+        effective_changed = []
+        for rel in sorted(changed_set | set(baseline_dirty_hashes.keys())):
+            if rel not in baseline_dirty_hashes:
+                effective_changed.append(rel)
+                continue
+            p = repo / rel
+            cur_h = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "__deleted__"
+            if cur_h != baseline_dirty_hashes[rel] or rel not in changed_set:
+                effective_changed.append(rel)
 
     if allow and not read_only:
         allow_norm = [a.replace("\\", "/").rstrip("/") for a in allow]
-        for rel in changed:
+        for rel in effective_changed:
             if not any(rel == a or rel.startswith(a + "/") for a in allow_norm):
                 errors.append(f"out-of-scope edit: {rel} (allowed: {allow_norm})")
 
@@ -86,7 +133,7 @@ def accept_deliverable(
         if not pytest_ok:
             errors.append(f"pytest failed (rc={proc.returncode})")
 
-    return {"ok": not errors, "changed": changed, "pytest_ok": pytest_ok, "pytest_tail": pytest_out, "errors": errors}
+    return {"ok": not errors, "changed": effective_changed, "all_changed": changed, "pytest_ok": pytest_ok, "pytest_tail": pytest_out, "errors": errors}
 
 
 def main(argv: list[str] | None = None) -> int:

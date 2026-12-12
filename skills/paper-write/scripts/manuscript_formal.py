@@ -156,26 +156,49 @@ def render_results_latex(
 
 
 def check_algebraic_claims(text: str, bindings: list[dict]) -> list[str]:
-    """Catch prose overclaims that contradict cross-zero 95% CIs or misstate numeric ratios."""
+    """Catch prose overclaims that contradict cross-zero 95% CIs, numeric values, or ratios."""
     errors: list[str] = []
-    sents = re.split(r"(?<=[.!?。！？])\s+", latex_text.latex_to_text(text))
+    clean_txt = latex_text.latex_to_text(latex_text.strip_tex_comments(text))
+    sents = [s for s in re.split(r"(?<=[.!?。！？])\s+|\n+", clean_txt) if s.strip()]
+    clauses = [c for c in re.split(r"(?:(?<!\bvs)\.(?!\d)|[;!?\n。！？；,]|\\\\|\b(?:and|while|whereas)\b|(?<![A-Za-z0-9_])(?=[A-Za-z][A-Za-z0-9_]{1,20}\s*(?:=|:|\bis\b\s*[-+]?\d)))", clean_txt, flags=re.I) if c.strip()]
     for b in bindings:
         if not isinstance(b, dict):
             continue
         ci = b.get("ci95")
         val = b.get("value")
-        method = str(b.get("method") or "").strip()
+        method = str(b.get("method") or b.get("model") or "").strip()
         metric = str(b.get("metric") or "").strip()
-        if isinstance(ci, list) and len(ci) == 2:
+        if ci is not None:
+            if not isinstance(ci, list) or len(ci) != 2:
+                errors.append(f"Invalid bindings schema: {method or '?'}/{metric or '?'} ci95 must be a 2-element numeric list")
+                continue
             try:
                 lo, hi = float(ci[0]), float(ci[1])
             except (TypeError, ValueError):
+                errors.append(f"Invalid bindings schema: {method or '?'}/{metric or '?'} ci95 contains non-numeric bound")
+                continue
+            if lo > hi:
+                errors.append(f"Invalid bindings schema: {method or '?'}/{metric or '?'} ci95 has inverted bounds [{lo}, {hi}]")
                 continue
             if lo <= 0.0 <= hi and method:
                 for s in sents:
                     if method.lower() in s.lower() and (not metric or metric.lower() in s.lower()):
                         if _STRONG_WIN_RE.search(s) and not _NULL_RE.search(s):
                             errors.append(f"Algebraic CI contradiction: {method}/{metric} has cross-zero CI [{lo}, {hi}] but prose claims significance: {s[:110]}")
+        if val is not None and str(val).strip() != "" and (method or metric):
+            val_s = str(val).strip()
+            matched_clauses = [
+                c for c in clauses
+                if (not method or re.search(rf"(?<![a-z0-9_]){re.escape(method.lower())}(?![a-z0-9_])", c.lower()))
+                and (not metric or re.search(rf"(?<![a-z0-9_]){re.escape(metric.lower())}(?![a-z0-9_])", c.lower()))
+            ]
+            if matched_clauses:
+                numeric_clauses = [
+                    c for c in matched_clauses
+                    if latex_text.extract_numeric_tokens(re.sub(r"\b(?:Table|Fig\.?|Figure|Section|Sec\.?|Eq\.?|Equation)\s+\d+|\b95%", "", c, flags=re.I))
+                ]
+                if numeric_clauses and not any(latex_text.match_numeric_token_in_text(val_s, c) for c in numeric_clauses):
+                    errors.append(f"Binding value mismatch: {method or '?'}/{metric or '?'} expects {val_s} but prose states: {numeric_clauses[0][:110]}")
         if isinstance(b.get("ratio"), (int, float)) and method:
             expected = float(b["ratio"])
             for s in sents:
@@ -381,9 +404,12 @@ def check_number_provenance(paper_dir: Path) -> tuple[list[str], list[str], int]
                         errors.append(f"PROV-DRIFT {key}: declared {decl} differs from {src_rel}::{jpath} ({expected:.6g}, tol={tol})")
         tex_str = ent.get("formatted") or (str(ent["tex_value"]) if "tex_value" in ent and ent["tex_value"] is not None else "")
         if tex_str:
-            bound_vals.add(str(tex_str).strip())
-            if tex_corpus and str(tex_str).strip() not in tex_corpus:
-                errors.append(f"PROV-DRIFT {key}: bound manuscript value {tex_str!r} not found in .tex sources")
+            tok = str(tex_str).strip()
+            bound_vals.add(tok)
+            if tex_corpus:
+                found = latex_text.match_numeric_token_in_text(tok, tex_corpus)
+                if not found:
+                    errors.append(f"PROV-DRIFT {key}: bound manuscript value {tex_str!r} not found in .tex sources")
 
     # Advisory unbound-number scan when a non-empty provenance manifest is maintained
     if checked > 0 and tex_corpus:
@@ -439,6 +465,140 @@ def check_results_provenance(paper_dir: Path) -> tuple[list[str], list[str], dic
     return errors, warnings, {"result_jsons": len(json_files), "ci_intervals_checked": ci_checked, "provenance_bound": p_bound}
 
 
+def discover_bindings_path(draft_dir: Path, *, cfg: dict | None = None) -> tuple[Path | None, str | None]:
+    """Resolve bindings JSON from explicit paper_gate.json config or standard manuscript filenames."""
+    conf = cfg
+    if conf is None:
+        cfg_p = draft_dir / "paper_gate.json"
+        if cfg_p.is_file():
+            try:
+                loaded = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+                conf = loaded if isinstance(loaded, dict) else {}
+            except (OSError, ValueError):
+                conf = {}
+        else:
+            conf = {}
+    raw_decl = conf.get("bindings_path") or conf.get("ledger_bindings")
+    if isinstance(raw_decl, str) and raw_decl.strip():
+        p = Path(raw_decl.strip())
+        cand = p if p.is_absolute() else (draft_dir / p)
+        if cand.is_file():
+            return cand, None
+        return None, f"configured bindings_path not found: {raw_decl}"
+    for rel in ("results/bindings.json", "bindings.json", "results_bindings.json", "ledger_bindings.json"):
+        cand = draft_dir / rel
+        if cand.is_file():
+            return cand, None
+    return None, None
+
+
+def _load_validated_bindings(eff_bindings: Path) -> tuple[list[dict], list[str]]:
+    errs: list[str] = []
+    try:
+        raw = json.loads(eff_bindings.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return [], [f"bindings JSON unreadable ({eff_bindings.name}): {exc}"]
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        if "bindings" not in raw or not isinstance(raw["bindings"], list):
+            return [], [f"malformed bindings schema in {eff_bindings.name}: `bindings` must be a list of objects"]
+        items = raw["bindings"]
+    else:
+        return [], [f"malformed bindings schema in {eff_bindings.name}: expected JSON list or object with `bindings` list"]
+    out: list[dict] = []
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            errs.append(f"malformed bindings entry #{idx} in {eff_bindings.name}: expected object, got {type(it).__name__}")
+            continue
+        has_id = bool(str(it.get("method") or it.get("model") or it.get("metric") or it.get("run_id") or "").strip())
+        has_fact = any(it.get(k) is not None and str(it.get(k)).strip() != "" for k in ("value", "ci95", "ratio", "expected", "mean"))
+        if not has_id or not has_fact:
+            errs.append(f"malformed bindings entry #{idx} in {eff_bindings.name}: requires non-empty method/metric and value/ci95/ratio")
+            continue
+        out.append(it)
+    return out, errs
+
+
+def check_experiment_table_coverage(
+    draft_dir: Path, bindings: list[dict], full_text: str, *, strict: bool = False
+) -> tuple[list[str], list[str], int]:
+    """Reverse coverage check: flag completed runs in experiment_coverage.json missing from bindings/tables."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    cov_path = next((p for p in (draft_dir / "results" / "experiment_coverage.json", draft_dir / "experiment_coverage.json") if p.is_file()), None)
+    entries: list[dict] = []
+    if cov_path is not None:
+        try:
+            raw = json.loads(cov_path.read_text(encoding="utf-8-sig"))
+            items = raw if isinstance(raw, list) else (raw.get("runs") if isinstance(raw, dict) else None)
+            if not isinstance(items, list):
+                errors.append(f"COVERAGE-BAD-SCHEMA: {cov_path.name} must be a list or {{runs: list}}")
+                return errors, warnings, 0
+            entries.extend(it for it in items if isinstance(it, dict))
+        except (OSError, ValueError) as exc:
+            errors.append(f"COVERAGE-BAD-JSON: {cov_path.name}: {exc}")
+            return errors, warnings, 0
+    uncommented_tex = latex_text.strip_tex_comments(full_text)
+    low_tex = uncommented_tex.lower()
+    tex_units = [u for u in re.split(r"(?<!\bvs)\.(?!\d)|[\n!?。！？]|\\\\", low_tex) if u.strip()]
+    table_blocks = [m.group(0).lower() for m in re.finditer(r"\\begin\{table\*?\}.*?\\end\{table\*?\}", uncommented_tex, flags=re.S | re.I)]
+    def _tok_in(tok: str, hay: str) -> bool:
+        return bool(tok and re.search(rf"(?<![a-z0-9_]){re.escape(tok.lower())}(?![a-z0-9_])", hay))
+    def _cooccurs(*toks: str) -> bool:
+        req = [t for t in toks if t]
+        if not req:
+            return False
+        if any(all(_tok_in(t, u) for t in req) for u in tex_units):
+            return True
+        return any(all(_tok_in(t, tb) for t in req) for tb in table_blocks)
+    checked = 0
+    for ent in entries:
+        status = str(ent.get("status") or "completed").strip().lower()
+        if status != "completed":
+            continue
+        checked += 1
+        disp = str(ent.get("table_disposition") or ent.get("disposition") or "").strip().lower()
+        rid = str(ent.get("run_id") or "").strip()
+        model = str(ent.get("model") or ent.get("method") or "").strip()
+        dataset = str(ent.get("dataset") or "").strip()
+        protocol = str(ent.get("protocol") or "").strip()
+        reason = str(ent.get("reason") or ent.get("superseded_by") or "").strip()
+        if disp in ("excluded", "superseded"):
+            if not reason:
+                msg = f"COVERAGE-MISSING-REASON: {rid or model} marked `{disp}` without reason/superseded_by"
+                (errors if strict else warnings).append(msg)
+            continue
+        matched_binding = False
+        for b in bindings:
+            b_rid = str(b.get("run_id") or "").strip().lower()
+            b_mod = str(b.get("method") or b.get("model") or "").strip().lower()
+            b_ds = str(b.get("dataset") or "").strip().lower()
+            b_pr = str(b.get("protocol") or "").strip().lower()
+            if dataset and b_ds and b_ds != dataset.lower():
+                continue
+            if protocol and b_pr and b_pr != protocol.lower():
+                continue
+            if rid and b_rid:
+                if b_rid == rid.lower():
+                    matched_binding = True; break
+                continue
+            if model and b_mod == model.lower() and (not rid or not b_rid):
+                missing_id_toks = [t for t, bv in ((dataset, b_ds), (protocol, b_pr)) if t and not bv]
+                if missing_id_toks and not _cooccurs(model, *missing_id_toks):
+                    continue
+                matched_binding = True; break
+        matched_text = bool(model and _cooccurs(model, dataset, protocol))
+        covered = matched_binding or (matched_text and not (rid and any(str(b.get("run_id") or "").strip() for b in bindings)))
+        if disp == "included" and not covered:
+            msg = f"COVERAGE-NOT-FOUND: {rid or model} marked `included` but absent from bindings and manuscript text"
+            (errors if strict else warnings).append(msg)
+        elif not covered:
+            msg = f"UNCOVERED-COMPLETED-RUN: completed run {rid or model} ({dataset or '?'}/{protocol or '?'}) is neither in tables/bindings nor marked excluded/superseded"
+            (errors if strict else warnings).append(msg)
+    return errors, warnings, checked
+
+
 def verify_manuscript(
     draft_dir: Path,
     bindings_path: Path | None = None,
@@ -465,14 +625,27 @@ def verify_manuscript(
     if pending and not allow_placeholders:
         errors.append(f"Found {pending} unresolved placeholder(s) (TODO/TBD/???/待补)")
 
+    eff_bindings = bindings_path
+    if eff_bindings is not None and not eff_bindings.is_file():
+        errors.append(f"explicit bindings file not found: {eff_bindings}")
+        eff_bindings = None
+    elif eff_bindings is None:
+        eff_bindings, bind_err = discover_bindings_path(draft_dir)
+        if bind_err:
+            errors.append(bind_err)
     bindings: list[dict] = []
-    if bindings_path and bindings_path.is_file():
-        raw = json.loads(bindings_path.read_text(encoding="utf-8-sig"))
-        bindings = raw if isinstance(raw, list) else (raw.get("bindings") or [])
+    if eff_bindings and eff_bindings.is_file():
+        bindings, b_schema_errs = _load_validated_bindings(eff_bindings)
+        errors.extend(b_schema_errs)
         errors.extend(check_algebraic_claims(full_text, bindings))
+
+    cov_errs, cov_warns, cov_checked = check_experiment_table_coverage(draft_dir, bindings, full_text, strict=no_sorry)
+    errors.extend(cov_errs)
+    warnings.extend(cov_warns)
 
     stats.update({
         "bindings": len(bindings),
+        "coverage_checked": cov_checked,
         "pending_markers": pending,
         "errors": len(errors),
         "warnings": warnings,

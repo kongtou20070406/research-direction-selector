@@ -1,0 +1,149 @@
+"""Clinical blind-review rubric constants, 3-stage blind reconstruction prompts & venue calibration (0 LLM tokens).
+
+Pure-constant helper module imported by `review_triage_lib.py` and `review_panel.py`.
+"""
+
+from __future__ import annotations
+
+import re
+import tempfile
+from pathlib import Path
+from typing import Any
+
+EVIDENCE_PLACEMENT_CONSTITUTION = (
+    "Evidence placement & voice constitution: Every claim must be supported; every number must earn its place in the prose. "
+    "Do NOT penalize an Abstract for having 0-2 empirical numbers when Tables/Results carry full measurements, and do NOT force Conclusion to replay Abstract numbers. "
+    "Penalize result-ledger abstracts, prose reciting table rows cell-by-cell, premature Page-1 caveats, performative blog/lecture register "
+    "('Let us pause', 'Here is the catch', 'You might think... But', staged Q&A), and unsupported simplifications that hide reversals or drop scope bounds. "
+    "Route each fix to its proper `destination` (`abstract|introduction|method|setup|results|table|limitations|conclusion|appendix|track1_method`) rather than piling qualifiers onto Page 1.\n"
+)
+
+COMPARE_EVIDENCE_PRESERVATION = (
+    "Evidence-placement tie-break: When verified claims, scope bounds, and negative results are preserved equally, prefer the draft with clearer structural tension, "
+    "cleaner evidence placement (fewer redundant table recitations or Page-1 scorecards), and restrained academic voice over denser numbers, defensive hedging, or blog-style prose. "
+    "Flag `soundness_regression_in` whenever a shorter draft drops a real failure regime, baseline win, cross-zero CI, or required precondition.\n"
+)
+
+EXPOSITION_ISSUES = frozenset({
+    "SCORECARD_ABSTRACT",
+    "TABLE_RECITATION",
+    "INSIDER_OPENING",
+    "PREMATURE_CAVEAT",
+    "IMPLEMENTATION_FIRST",
+    "CONCLUSION_REPLAY",
+    "BLOG_REGISTER",
+    "UNSUPPORTED_SIMPLIFICATION",
+    "SHALLOW_SURFACE_PATCH",
+})
+
+BLIND_READ_PROMPTS: tuple[str, str, str] = (
+    (
+        "Stage A (First-Read Reconstruction): Read ONLY the title, abstract, and supplied opening figure.\n"
+        "Reconstruct the unresolved question, proposed operation, and principal claim in your own words.\n"
+        "Identify the stated conditions, quote the shortest supporting passage per point, mark missing items unknown, and do NOT propose revisions."
+    ),
+    (
+        "Stage B (Independent Prediction): Read the introduction, method, and evaluation design (before results).\n"
+        "Reconstruct the operation, assumptions, expected consequence, closest competing explanation, and the discriminating comparison that would weaken the account.\n"
+        "Record any outcome already disclosed in the supplied material; do NOT invent missing results."
+    ),
+    (
+        "Stage C (Evidence Audit vs Frozen Reconstructions): Read the full manuscript alongside the frozen Stage A/B reconstructions.\n"
+        "Trace each principal claim to supporting evidence, compare predicted discriminating tests against actual controls, "
+        "and flag scope shifts, unsupported attribution (`motivates` written as `supports`), or gaps between intended and recovered arguments."
+    ),
+)
+
+REVIEW_RUBRIC = (
+    "Five-dimension clinical anchors (1-6 independently; mark NA if required material is inaccessible; never average away a contradiction or missing decisive control):\n"
+    "- QUESTION & STRUCTURAL TENSION: 1 absent | 2 topic only | 3 gap asserted | 4 gap grounded in prior evidence | 5 competing expectations identified | 6 decisive distinction & scope recoverable.\n"
+    "- MECHANISM & FIDELITY: 1 contradictory | 2 operation unspecified | 3 incomplete | 4 computation reproducible | 5 assumptions/consequences traceable | 6 derivation, implementation & mechanism agree.\n"
+    "- NOVELTY & POSITIONING: 1 prior work misrepresented | 2 difference unspecified | 3 asserted | 4 closest prior identified | 5 operational difference established | 6 distinct contribution supported fairly.\n"
+    "- EVIDENCE & VALIDITY: 1 claim contradicted | 2 decisive evidence absent | 3 partial support | 4 main comparison interpretable | 5 key alternatives & uncertainty addressed | 6 internal & external validity established.\n"
+    "- EXPOSITION & RECONSTRUCTION: 1 claim unrecoverable | 2 major ambiguity | 3 heavy inference needed | 4 main argument recoverable | 5 evidence & figure roles clear | 6 independent reconstructions agree on claim, mechanism & limits.\n"
+    "Anti-Goodhart & Human-Eye Uncanny guard: Do NOT reward emotional intensity, benchmark count, or rhetorical novelty; distinguish legitimate research questions from staged blog dialogue; "
+    "do NOT penalize restrained prose, first-person clarity, or candid negative findings. Flag drafts that pass lexical wordlists yet keep an LLM template skeleton "
+    "(trailing `, demonstrating/highlighting/underscoring that...` commentary, metronome antithesis chains, abstract-noun subjects) or flatten a domain-native 3D/spatial Figure 1 into a generic 2D textbook dashboard.\n"
+)
+
+REVIEW_ROUTING = (
+    "Issue routing & method-paper co-evolution: Route each issue to the smallest effective fix (`method` | `novelty` | `exposition` | `code-audit` | `research`). "
+    "If writing cannot be stated cleanly because the method relies on ad-hoc switches, A+B+C patchwork, or unresolved cross-environment reversals, "
+    "escalate (`rollback_to_tier1` / `rollback_to_tier2`) and propose the cheapest discriminating probe instead of patching prose.\n"
+)
+
+_VENUE_PROFILES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("acl", "emnlp", "naacl", "eacl", "tacl", "arr"),
+     "Venue tradition (Language Research / ACL ARR): prioritize linguistic/computational question clarity, data provenance, construct validity, concrete error analysis, and a clean dedicated Limitations section (no figures/tables inside Limitations)."),
+    (("cvpr", "iccv", "eccv", "tpami", "ijcv"),
+     "Venue tradition (Computer Vision): prioritize observable failure clarity, matched-budget visual/quantitative comparisons, figure readability, and explicit visual failure cases."),
+    (("mlsys", "osdi", "sosp", "asplos", "nsdi", "systems"),
+     "Venue tradition (Systems & Efficiency): prioritize real workload bottlenecks, matched implementation baselines, end-to-end wall-clock/memory accounting, and regimes where speedup disappears."),
+    (("nature", "science", "nmi"),
+     "Venue tradition (General Science / Archival): prioritize broad scientific significance independent of model naming, multiple converging lines of evidence, rival explanations, and explicit scope boundaries."),
+    (("jmlr",),
+     "Venue tradition (Archival ML / JMLR): prioritize complete formal definitions, tight proof conditions, counterexamples, and thorough systematic empirical boundaries."),
+)
+
+
+def venue_tradition_clause(venue: str) -> str:
+    """Return a 1-line clinical calibration cue for the target venue family."""
+    v = (venue or "ICML").strip().lower()
+    for keys, msg in _VENUE_PROFILES:
+        if any(k in v for k in keys):
+            return msg + "\n"
+    return (
+        "Venue tradition (General ML / ICML-NeurIPS-ICLR): prioritize the unresolved learning discrepancy, "
+        "discriminating controls against the closest competing explanation, assumptions, and generalization boundaries.\n"
+    )
+
+
+_STAGE_A_SPLIT_RE = re.compile(
+    r"(?:\\section\*?(?:\[[^\]]*\])?\{|^\s*#{1,3}\s+(?:\d+\.?\s+)?(?:Introduction|Background|Related\s+Work|Preliminaries|Method|Approach|Experiments?|Results?|引言|方法|实验)\b|^\s*(?:1\.?\s+)?(?:Introduction|Background|Related\s+Work|Method|Approach|Experiments?|Results?)\s*$)",
+    re.I | re.M,
+)
+_STAGE_B_SPLIT_RE = re.compile(
+    r"(?:\\(?:sub){0,2}section\*?\s*(?:\[[^\]]*\])?\s*\{[^}\n]*(?:experiments?|results?|main\s+results?|evaluation|empirical|ablation|benchmark|实验|结果)[^}\n]*\}"
+    r"|^\s*#{1,4}\s+[^\n]*(?:experiments?|results?|main\s+results?|evaluation|empirical|ablation|benchmark|实验|结果)"
+    r"|^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:Main\s+Results?|Experiments?|Results?|Empirical\s+Evaluation|Evaluation)\s*$)",
+    re.I | re.M,
+)
+
+
+def build_blind_reconstruction_prompts(text: str, *, venue: str = "ICML") -> dict[str, Any]:
+    """Slice isolated Stage A (title/abstract/fig1), Stage B (before results), and Stage C (full); mark `not_blind` if boundaries cannot isolate results."""
+    m_a = _STAGE_A_SPLIT_RE.search(text)
+    stage_a_isolated = bool(m_a is not None and m_a.start() > 0)
+    stage_a_txt = text[: m_a.start()].strip()[:6000] if stage_a_isolated else ""
+
+    m_b = _STAGE_B_SPLIT_RE.search(text)
+    stage_b_isolated = bool(m_b is not None and m_b.start() > 0)
+    stage_b_txt = text[: m_b.start()].strip()[:18000] if stage_b_isolated else ""
+
+    v_line = venue_tradition_clause(venue)
+    blind_status = "isolated" if (stage_a_isolated and stage_b_isolated) else "not_blind"
+    return {
+        "stage_a": f"{v_line}{BLIND_READ_PROMPTS[0]}\n\n--- EXCERPT A ---\n{stage_a_txt}\n--- END ---" if stage_a_isolated else "",
+        "stage_b": f"{v_line}{BLIND_READ_PROMPTS[1]}\n\n--- EXCERPT B ---\n{stage_b_txt}\n--- END ---" if stage_b_isolated else "",
+        "stage_c": f"{v_line}{BLIND_READ_PROMPTS[2]}\n{REVIEW_RUBRIC}\n--- FULL MANUSCRIPT ---\n{text[:90000]}\n--- END ---",
+        "stage_a_isolated": stage_a_isolated,
+        "stage_b_isolated": stage_b_isolated,
+        "blind_status": blind_status,
+    }
+
+
+def run_blind_reconstruction(
+    text: str, *, venue: str, iso_dir: Path, out_dir: Path, model: str, effort: str, timeout: int, call_fn, runner=None
+) -> dict[str, Any]:
+    """Execute isolated Stage A & B blind reconstructions in an empty scratch cwd (zero manuscript files on disk)."""
+    st = build_blind_reconstruction_prompts(text, venue=venue)
+    if st["blind_status"] != "isolated":
+        return {"blind_status": "not_blind", "stage_a_isolated": st["stage_a_isolated"], "stage_b_isolated": st["stage_b_isolated"], "stage_a": "", "stage_b": "", "focus_addon": ""}
+    with tempfile.TemporaryDirectory(prefix="rds_blind_empty_") as blind_cwd:
+        empty_dir = Path(blind_cwd)
+        ok_a, raw_a, _ = call_fn(st["stage_a"], cwd=empty_dir, model=model, effort=effort, out_file=out_dir / "stage_a_recon.txt", timeout=timeout, runner=runner)
+        ok_b, raw_b, _ = call_fn(st["stage_b"], cwd=empty_dir, model=model, effort=effort, out_file=out_dir / "stage_b_recon.txt", timeout=timeout, runner=runner)
+    if not (ok_a and ok_b):
+        return {"blind_status": "not_blind", "stage_a_isolated": ok_a, "stage_b_isolated": ok_b, "stage_a": raw_a[:1500] if ok_a else "", "stage_b": raw_b[:1500] if ok_b else "", "focus_addon": ""}
+    addon = f"\nFrozen Stage A/B independent blind reconstructions:\n[Stage A]\n{raw_a[:1500]}\n[Stage B]\n{raw_b[:1500]}\n"
+    return {"blind_status": "isolated", "stage_a_isolated": True, "stage_b_isolated": True, "stage_a": raw_a[:1500], "stage_b": raw_b[:1500], "focus_addon": addon}

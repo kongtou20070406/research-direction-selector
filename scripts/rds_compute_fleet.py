@@ -33,9 +33,25 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_compute_leases as _cl  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
 import sessions  # noqa: E402
+
+CorruptLeaseStoreError = _cl.CorruptLeaseStoreError
+_default_lease_path = _cl._default_lease_path
+_default_queue_path = _cl._default_queue_path
+_compute_lock = _cl._compute_lock
+_pid_alive = _cl._pid_alive
+_load_raw_leases = _cl._load_raw_leases
+_save_raw_leases = _cl._save_raw_leases
+host_reserved_compute = _cl.host_reserved_compute
+load_leases = _cl.load_leases
+bind_lease_pid = _cl.bind_lease_pid
+reserve_slot = _cl.reserve_slot
+release_slot = _cl.release_slot
+load_queue = _cl.load_queue
+cancel_ticket = _cl.cancel_ticket
 
 # Architecture peak reference specs (BF16/FP16 dense TFLOP/s, FP32 TFLOP/s, HBM GB/s) — overridden by measured bench when present.
 _GPU_ARCH_SPECS: tuple[tuple[str, float, float, float], ...] = (
@@ -75,244 +91,21 @@ def estimate_gpu_perf(name: str) -> dict[str, Any]:
     return {"fp16_tflops": 30.0, "fp32_tflops": 10.0, "hbm_gb_s": 250.0, "source": "unknown_gpu_fallback"}
 
 
-def _default_lease_path() -> Path:
-    custom = os.environ.get("RDS_COMPUTE_LEASE_FILE", "").strip()
-    return Path(custom).expanduser() if custom else (Path.home() / ".cache" / "rds" / "compute_leases.json")
-
-
-def _default_queue_path(lease_path: Path | None = None) -> Path:
-    lp = lease_path or _default_lease_path()
-    return lp.with_name("compute_queue.json")
-
-
-@contextlib.contextmanager
-def _compute_lock(lease_path: Path, *, timeout_sec: float = 10.0, stale_sec: float = 30.0):
-    """Cross-platform kernel-atomic directory mutex protecting lease + queue critical sections."""
-    lock_dir = lease_path.with_name(f"{lease_path.name}.lock")
-    lock_dir.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.5, float(timeout_sec))
-    acquired = False
-    while time.monotonic() < deadline:
-        try:
-            os.mkdir(lock_dir)
-            acquired = True
-            break
-        except FileExistsError:
-            try:
-                age = time.time() - lock_dir.stat().st_mtime
-                owner_p = lock_dir / "owner.json"
-                dead = False
-                if owner_p.is_file():
-                    meta = json.loads(owner_p.read_text(encoding="utf-8-sig"))
-                    if meta.get("pid") and not _pid_alive(int(meta["pid"])):
-                        dead = True
-                if dead or age > stale_sec:
-                    shutil.rmtree(lock_dir, ignore_errors=True)
-                    continue
-            except (OSError, ValueError):
-                pass
-            time.sleep(0.02)
-    if not acquired:
-        raise TimeoutError(f"timed out waiting for compute lock: {lock_dir}")
-    try:
-        try:
-            (lock_dir / "owner.json").write_text(
-                json.dumps({"pid": os.getpid(), "ts": time.time()}), encoding="utf-8"
-            )
-        except OSError:
-            pass
-        yield
-    finally:
-        shutil.rmtree(lock_dir, ignore_errors=True)
-
-
-def _pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
+def _host_matches(h: dict[str, Any], want_host: str) -> bool:
+    wh = (want_host or "auto").strip()
+    if wh in ("auto", ""):
         return True
-    if os.name == "nt":
-        try:
-            import ctypes
-            k32 = ctypes.windll.kernel32
-            h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not h:
-                return ctypes.GetLastError() == 5  # ERROR_ACCESS_DENIED => alive
-            try:
-                code = ctypes.c_ulong(0)
-                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return int(code.value) == 259  # STILL_ACTIVE
-                return True
-            finally:
-                k32.CloseHandle(h)
-        except Exception:
-            return True
-    try:
-        os.kill(int(pid), 0)
+    hname = str(h.get("name") or "unknown")
+    if hname == wh or str(h.get("ssh") or "") == wh:
         return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return wh == "gpuhub" and h.get("transport") == "gpuhub"
 
 
-def _load_raw_leases(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
-    except (OSError, ValueError):
-        return []
-
-
-def _save_raw_leases(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
-
-
-def load_leases(*, lease_path: Path | None = None, now_ts: float | None = None) -> list[dict[str, Any]]:
-    """Return active non-expired compute leases (pruning expired TTLs and dead local PIDs)."""
-    path = lease_path or _default_lease_path()
-    now = time.time() if now_ts is None else now_ts
-    raw = _load_raw_leases(path)
-    alive: list[dict[str, Any]] = []
-    changed = False
-    for r in raw:
-        exp = float(r.get("expires_ts") or 0.0)
-        if exp <= now:
-            changed = True
-            continue
-        if r.get("host") == "local" and r.get("pid") and not _pid_alive(int(r["pid"])):
-            changed = True
-            continue
-        alive.append(r)
-    if changed and path.is_file():
-        try:
-            _save_raw_leases(path, alive)
-        except OSError:
-            pass
-    return alive
-
-
-def reserve_slot(
-    host: str,
-    gpu_index: int | None,
-    *,
-    task: str = "",
-    owner: str = "",
-    vram_gb: float = 0.0,
-    ttl_min: int = 180,
-    pid: int | None = None,
-    lease_path: Path | None = None,
-    now_ts: float | None = None,
-    _locked: bool = False,
-) -> dict[str, Any]:
-    """Atomically claim a `(host, gpu_index)` compute lease; fails closed on active conflict."""
-    path = lease_path or _default_lease_path()
-
-    def _do() -> dict[str, Any]:
-        now = time.time() if now_ts is None else now_ts
-        cur = load_leases(lease_path=path, now_ts=now)
-        eff_owner = (owner or f"agent-{os.getpid()}").strip()
-        conflicts: list[str] = []
-        kept: list[dict[str, Any]] = []
-        for r in cur:
-            same_slot = (r.get("host") == host and r.get("gpu_index") == gpu_index)
-            if same_slot and r.get("owner") != eff_owner:
-                conflicts.append(
-                    f"{host}:gpu{gpu_index} already reserved by {r.get('owner')} (task={r.get('task') or '-'}, expires {r.get('expires_at')})"
-                )
-                kept.append(r)
-            elif not same_slot:
-                kept.append(r)
-        if conflicts:
-            return {"ok": False, "conflicts": conflicts, "lease": None}
-        exp_ts = now + max(1, int(ttl_min)) * 60.0
-        lease = {
-            "lease_id": f"lease-{uuid.uuid4().hex[:8]}",
-            "host": host,
-            "gpu_index": gpu_index,
-            "owner": eff_owner,
-            "task": (task or "experiment").strip()[:120],
-            "vram_gb": round(float(vram_gb), 2),
-            "pid": pid,
-            "created_at": _dt.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
-            "expires_at": _dt.datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d %H:%M:%S"),
-            "expires_ts": exp_ts,
-        }
-        kept.append(lease)
-        _save_raw_leases(path, kept)
-        return {"ok": True, "conflicts": [], "lease": lease}
-
-    if _locked:
-        return _do()
-    with _compute_lock(path):
-        return _do()
-
-
-def release_slot(lease_id_or_owner: str, *, lease_path: Path | None = None) -> dict[str, Any]:
-    path = lease_path or _default_lease_path()
-    key = (lease_id_or_owner or "").strip()
-    with _compute_lock(path):
-        cur = load_leases(lease_path=path)
-        kept = [r for r in cur if r.get("lease_id") != key and r.get("owner") != key]
-        removed = len(cur) - len(kept)
-        if removed > 0 or path.is_file():
-            _save_raw_leases(path, kept)
-    return {"ok": True, "released": removed, "key": key}
-
-
-def load_queue(
-    *,
-    queue_path: Path | None = None,
-    lease_path: Path | None = None,
-    now_ts: float | None = None,
-    stale_heartbeat_sec: float = 120.0,
-) -> list[dict[str, Any]]:
-    """Load FIFO wait queue, auto-evicting dead local PIDs, stale heartbeats, and expired deadlines."""
-    qpath = queue_path or _default_queue_path(lease_path)
-    now = time.time() if now_ts is None else now_ts
-    raw = _load_raw_leases(qpath)
-    alive: list[dict[str, Any]] = []
-    changed = False
-    for t in raw:
-        dl = float(t.get("deadline_ts") or 0.0)
-        hb = float(t.get("heartbeat_ts") or t.get("enqueued_ts") or 0.0)
-        pid = t.get("pid")
-        if (dl and dl <= now) or (hb and (now - hb) > stale_heartbeat_sec) or (pid and not _pid_alive(int(pid))):
-            changed = True
-            continue
-        alive.append(t)
-    alive.sort(key=lambda x: (float(x.get("enqueued_ts") or 0.0), str(x.get("ticket_id") or "")))
-    if changed and qpath.is_file():
-        try:
-            _save_raw_leases(qpath, alive)
-        except OSError:
-            pass
-    return alive
-
-
-def cancel_ticket(ticket_id_or_owner: str, *, queue_path: Path | None = None, lease_path: Path | None = None) -> dict[str, Any]:
-    lpath = lease_path or _default_lease_path()
-    qpath = queue_path or _default_queue_path(lpath)
-    key = (ticket_id_or_owner or "").strip()
-    with _compute_lock(lpath):
-        cur = load_queue(queue_path=qpath)
-        kept = [t for t in cur if t.get("ticket_id") != key and t.get("owner") != key]
-        removed = len(cur) - len(kept)
-        if removed > 0 or qpath.is_file():
-            _save_raw_leases(qpath, kept)
-    return {"ok": True, "cancelled": removed, "key": key}
-
-
-def _colab_hub_local_running(colab_hub_home: Path | None = None) -> list[str]:
-    """Read-only check for active LOCAL jobs in ~/.colab-hub/hub.db to avoid colliding with colab_hub daemon."""
-    if colab_hub_home is None and "PYTEST_CURRENT_TEST" in os.environ:
-        return []
-    base = colab_hub_home or Path(os.environ.get("COLAB_HUB_HOME") or (Path.home() / ".colab-hub"))
+def _colab_hub_local_running(colab_hub_home: Path | None = None, *, profile: dict[str, Any] | None = None) -> list[str]:
+    """Read-only check for active LOCAL jobs in Colab Hub SQLite DB using unified hub-dir resolution."""
+    base = rds_profile.resolve_colab_hub_dir(colab_hub_home, profile=profile) if colab_hub_home is not None else (
+        rds_profile.resolve_colab_hub_dir(profile=profile) if (os.environ.get("COLAB_HUB_DIR") or os.environ.get("COLAB_HUB_HOME") or (isinstance(profile, dict) and profile.get("colab_hub_dir"))) else (Path.home() / ".colab-hub")
+    )
     db_path = base / "hub.db"
     if not db_path.is_file():
         return []
@@ -331,25 +124,58 @@ def check_hardware_feasibility(
     *,
     min_vram_gb: float = 0.0,
     min_ram_gb: float = 0.0,
+    min_cpu: int = 0,
     gpus_needed: int = 1,
     host: str = "auto",
 ) -> tuple[bool, str]:
-    """Fail-fast check: can ANY reachable host fit this job even when 100% idle? Prevents impossible queue deadlocks."""
+    """Fail-fast check: can ANY matching reachable host fit this job even when idle? Prevents impossible queue deadlocks."""
     want_host = (host or "auto").strip()
     reasons: list[str] = []
     for h in fleet:
         hname = str(h.get("name") or "unknown")
-        if want_host not in ("auto", "") and hname != want_host and str(h.get("ssh") or "") != want_host:
+        if not _host_matches(h, want_host):
             continue
         if not h.get("reachable"):
             reasons.append(f"{hname}: unreachable")
             continue
-        ram_tot = h.get("ram_total_gb")
-        if min_ram_gb > 0 and ram_tot is not None and float(ram_tot) < min_ram_gb:
-            reasons.append(f"{hname}: total RAM {ram_tot} GB < {min_ram_gb} GB")
+        if h.get("transport") == "gpuhub" and h.get("storage_over_quota"):
+            reasons.append(f"{hname}: storage_over_quota")
             continue
+        ram_tot = h.get("ram_total_gb")
+        if min_ram_gb > 0:
+            if ram_tot is None:
+                reasons.append(f"{hname}: total RAM unknown (< required {min_ram_gb} GB)")
+                continue
+            if float(ram_tot) < min_ram_gb:
+                reasons.append(f"{hname}: total RAM {ram_tot} GB < {min_ram_gb} GB")
+                continue
+        if min_cpu > 0 and h.get("transport") != "gpuhub":
+            cpu_tot = int(h.get("cpu_logical") or 0)
+            cpu_cap = max(1, int(cpu_tot * 0.85)) if cpu_tot > 2 else cpu_tot
+            if cpu_cap < min_cpu:
+                reasons.append(f"{hname}: usable CPU budget {cpu_cap} cores < {min_cpu}")
+                continue
         if gpus_needed <= 0:
+            if h.get("transport") == "gpuhub":
+                cs = h.get("cpu_slots")
+                c_tot = (cs.get("total") if isinstance(cs, dict) else cs) if cs is not None else 0
+                if not c_tot or int(c_tot) <= 0:
+                    reasons.append(f"{hname}: no CPU-only slots reported")
+                    continue
             return True, ""
+        if h.get("transport") == "gpuhub":
+            if min_vram_gb > 0 and h.get("vram_known") is False:
+                reasons.append(f"{hname}: VRAM unknown for class")
+                continue
+            tot_cap = int(h.get("static_total_gpus") if h.get("static_total_gpus") is not None else min(int(h.get("total_slots") or 0), int(h.get("max_gpus_per_job") or 1)))
+            gvram = float(h.get("gpu_vram_gb") or (h["gpus"][0].get("total_vram_gb", 0.0) if h.get("gpus") else 0.0))
+            if tot_cap == 0 and h.get("gpus"):
+                tot_cap = len(h["gpus"])
+            usable_cap = round(min(max(0.0, gvram - 1.0), gvram * 0.95), 2) if gvram > 0 else 0.0
+            if tot_cap >= gpus_needed and usable_cap >= min_vram_gb:
+                return True, ""
+            reasons.append(f"{hname}: static capacity {tot_cap}/{gpus_needed} GPUs @ usable {usable_cap} GB < {min_vram_gb} GB")
+            continue
         guard = h.get("guard") or {}
         is_local = (hname == "local" and not h.get("dedicated"))
         min_free_res = float(guard.get("min_free_vram_gb", 6.0)) if is_local else 1.0
@@ -405,7 +231,7 @@ def _parse_gpu_and_app_lines(lines: list[str]) -> tuple[list[dict[str, Any]], in
                     tot = round(float(parts[3]) / 1024.0, 2)
                     used = round(float(parts[4]) / 1024.0, 2)
                     free = round(float(parts[5]) / 1024.0, 2)
-                    util = float(parts[6]) if parts[6].replace(".", "", 1).isdigit() else 0.0
+                    util = round(float(parts[6]), 1) if parts[6].replace(".", "", 1).isdigit() else None
                     raw_gpus.append({
                         "index": idx,
                         "uuid": uuid_s,
@@ -413,7 +239,7 @@ def _parse_gpu_and_app_lines(lines: list[str]) -> tuple[list[dict[str, Any]], in
                         "total_vram_gb": tot,
                         "used_vram_gb": used,
                         "free_vram_gb": free,
-                        "util_pct": round(util, 1),
+                        "util_pct": util,
                         "perf": estimate_gpu_perf(name),
                         "active_apps": [],
                     })
@@ -423,12 +249,14 @@ def _parse_gpu_and_app_lines(lines: list[str]) -> tuple[list[dict[str, Any]], in
             parts = [p.strip() for p in s.split("=", 1)[1].split(",")]
             if len(parts) >= 3:
                 try:
-                    apps_by_uuid.setdefault(parts[0], []).append({
-                        "pid": int(parts[1]),
-                        "used_vram_gb": round(float(parts[2]) / 1024.0, 2),
-                    })
+                    pid_val = int(parts[1])
                 except ValueError:
                     continue
+                try:
+                    mem_gb: float | None = round(float(parts[2]) / 1024.0, 2)
+                except ValueError:
+                    mem_gb = None
+                apps_by_uuid.setdefault(parts[0], []).append({"pid": pid_val, "used_vram_gb": mem_gb})
 
     for g in raw_gpus:
         g["active_apps"] = apps_by_uuid.get(g.get("uuid", ""), [])
@@ -436,10 +264,11 @@ def _parse_gpu_and_app_lines(lines: list[str]) -> tuple[list[dict[str, Any]], in
     return raw_gpus, cpu_cores, load_1m, ram_total_gb, ram_avail_gb
 
 
-def probe_local_host(*, runner=subprocess.run) -> dict[str, Any]:
+def probe_local_host(*, profile: dict[str, Any] | None = None, runner=subprocess.run) -> dict[str, Any]:
     """Probe local CPU/RAM and live per-GPU VRAM, utilization, and active compute processes."""
-    res = rds_resources.probe_machine_resources()
-    guard = rds_resources.compute_resource_guard(res)
+    prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
+    info = rds_resources.resolve_active_guard(prof, include_storage=False)
+    res, guard = info["resources"], info["guard"]
     lines: list[str] = []
     if shutil.which("nvidia-smi"):
         try:
@@ -538,19 +367,34 @@ def probe_fleet(
     profile: dict[str, Any] | None = None,
     extra_hosts: list[str] | None = None,
     include_local: bool = True,
+    include_gpuhub: bool = True,
+    project_root: Path | None = None,
     runner=subprocess.run,
 ) -> list[dict[str, Any]]:
-    """Concurrently probe local machine + configured/explicit SSH compute hosts."""
+    """Concurrently probe local machine, configured/explicit SSH hosts, and optional GPU Hub (`gpuctl`) classes."""
     ssh_cfgs = configured_ssh_hosts(profile=profile, extra_hosts=extra_hosts)
     results: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(6, len(ssh_cfgs) + 1))) as ex:
-        futs = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(ssh_cfgs) + 2))) as ex:
+        futs: list[tuple[str, concurrent.futures.Future]] = []
         if include_local:
-            futs.append(ex.submit(probe_local_host, runner=runner))
+            futs.append(("local", ex.submit(probe_local_host, profile=profile, runner=runner)))
         for cfg in ssh_cfgs:
-            futs.append(ex.submit(probe_ssh_host, cfg, runner=runner))
-        for f in futs:
-            results.append(f.result())
+            futs.append((str(cfg.get("name") or cfg.get("ssh") or "ssh"), ex.submit(probe_ssh_host, cfg, runner=runner)))
+        gh_fut = None
+        if include_gpuhub:
+            import rds_gpuhub
+
+            gh_fut = ex.submit(rds_gpuhub.probe_gpuhub_as_fleet_hosts, project_root=project_root, profile=profile, runner=runner)
+        for label, f in futs:
+            try:
+                results.append(f.result())
+            except Exception as exc:
+                results.append({"name": label, "transport": "local" if label == "local" else "ssh", "reachable": False, "error": str(exc)[:180], "gpus": []})
+        if gh_fut is not None:
+            try:
+                results.extend(gh_fut.result())
+            except Exception as exc:
+                results.append({"name": "gpuhub", "transport": "gpuhub", "dedicated": True, "reachable": False, "error": str(exc)[:180], "gpus": []})
     return results
 
 
@@ -569,6 +413,7 @@ def preflight_compute(
     *,
     min_vram_gb: float = 0.0,
     min_ram_gb: float = 0.0,
+    min_cpu: int = 0,
     gpus_needed: int = 1,
     host: str = "auto",
     extra_hosts: list[str] | None = None,
@@ -585,51 +430,111 @@ def preflight_compute(
     now_ts: float | None = None,
     _locked: bool = False,
 ) -> dict[str, Any]:
-    """Check real capacity & active leases BEFORE launching an experiment; optionally reserve winning slot(s)."""
+    """Check real capacity (GPU + CPU cores + RAM) & active leases BEFORE launching; optionally reserve winning slot(s)."""
     want_host = (host or "auto").strip()
     if fleet_override is not None:
         fleet = fleet_override
     else:
         inc_local = want_host in ("auto", "local")
+        inc_gpuhub = want_host == "auto" or want_host.startswith("gpuhub")
         ex_hosts = list(extra_hosts or [])
-        if want_host not in ("auto", "local"):
+        if want_host not in ("auto", "local") and not want_host.startswith("gpuhub"):
             ex_hosts.append(want_host)
-        fleet = probe_fleet(profile=profile, extra_hosts=ex_hosts, include_local=inc_local)
+        fleet = probe_fleet(profile=profile, extra_hosts=ex_hosts, include_local=inc_local, include_gpuhub=inc_gpuhub, project_root=repo_root)
 
     lpath = lease_path or _default_lease_path()
-    colab_local_jobs = _colab_hub_local_running(colab_hub_home=colab_hub_home)
+    colab_local_jobs = _colab_hub_local_running(colab_hub_home=colab_hub_home, profile=profile)
 
     def _eval_and_reserve() -> dict[str, Any]:
-        active_leases = load_leases(lease_path=lpath, now_ts=now_ts)
+        try:
+            active_leases = load_leases(lease_path=lpath, now_ts=now_ts, strict=True)
+        except CorruptLeaseStoreError as exc:
+            return {
+                "ok": False, "reservation_status": "corrupt_lease_store",
+                "selected": [], "lease_ids": [], "conflicts": [str(exc)], "reason": str(exc),
+            }
         leased_map = {(r.get("host"), r.get("gpu_index")): r for r in active_leases}
         sess_claims = _session_gpu_claims(repo_root)
         eff_owner = (owner or f"agent-{os.getpid()}").strip()
 
         conflicts: list[str] = []
-        host_candidates: list[tuple[float, dict[str, Any], list[dict[str, Any]]]] = []
+        host_candidates: list[tuple[float, dict[str, Any], list[dict[str, Any]], int | None, float | None]] = []
 
         for h in fleet:
             hname = str(h.get("name") or "unknown")
-            if want_host not in ("auto", "") and hname != want_host and str(h.get("ssh") or "") != want_host:
+            if not _host_matches(h, want_host):
                 continue
             if not h.get("reachable"):
                 conflicts.append(f"{hname}: unreachable ({h.get('error') or 'ssh failed'})")
                 continue
-            ram_avail = h.get("ram_avail_gb")
-            if min_ram_gb > 0 and ram_avail is not None and float(ram_avail) < min_ram_gb:
-                conflicts.append(f"{hname}: free RAM {ram_avail} GB < required {min_ram_gb} GB")
+            if h.get("transport") == "gpuhub" and h.get("storage_over_quota"):
+                conflicts.append(f"{hname}: storage_over_quota (free cluster storage before launching)")
                 continue
+            if h.get("transport") == "gpuhub" and h.get("error"):
+                conflicts.append(f"{hname}: {h['error']} (queued={h.get('queued', 0)})")
+                continue
+            res_cpu, res_ram = host_reserved_compute(active_leases, hname)
+            ram_avail_raw = h.get("ram_avail_gb")
+            eff_ram_avail: float | None = None
+            ram_cap_for_lease: float | None = None
+            ram_avail_snap: float | None = None
+            if ram_avail_raw is not None:
+                live_avail = float(ram_avail_raw)
+                ram_avail_snap = live_avail
+                lease_baselines = [
+                    float(r["host_ram_avail_gb"])
+                    for r in active_leases
+                    if r.get("host") == hname and float(r.get("ram_gb") or 0.0) > 0.0 and r.get("host_ram_avail_gb") is not None
+                ]
+                if lease_baselines:
+                    peak_avail = max(live_avail, max(lease_baselines))
+                    absorbed = max(0.0, peak_avail - live_avail)
+                    unmaterialized = max(0.0, res_ram - absorbed)
+                    eff_ram_avail = max(0.0, round(live_avail - unmaterialized, 2))
+                    ram_cap_for_lease = round(min(peak_avail, live_avail + res_ram), 2)
+                else:
+                    eff_ram_avail = max(0.0, round(live_avail - res_ram, 2))
+                    ram_cap_for_lease = round(live_avail, 2)
+            if min_ram_gb > 0:
+                if eff_ram_avail is None:
+                    conflicts.append(f"{hname}: free RAM unknown (< required {min_ram_gb} GB)")
+                    continue
+                if eff_ram_avail < min_ram_gb:
+                    conflicts.append(f"{hname}: free RAM {eff_ram_avail} GB (raw={ram_avail_raw}, reserved={res_ram}) < required {min_ram_gb} GB")
+                    continue
+            cpu_tot = int(h.get("cpu_logical") or 0)
+            load = float(h.get("load_1m") or 0.0)
+            cpu_budget = (max(1, int(cpu_tot * 0.85)) if cpu_tot > 2 else cpu_tot) if cpu_tot > 0 else None
+            eff_cpu_avail = max(0.0, round(float(cpu_budget) - max(load, float(res_cpu)), 2)) if cpu_budget is not None else None
+            if min_cpu > 0 and h.get("transport") != "gpuhub":
+                if eff_cpu_avail is None or eff_cpu_avail < min_cpu:
+                    conflicts.append(f"{hname}: free CPU {eff_cpu_avail}/{cpu_budget} cores (load={load}, reserved={res_cpu}) < required {min_cpu}")
+                    continue
 
             if gpus_needed <= 0:
-                cpu = int(h.get("cpu_logical") or 0)
-                load = float(h.get("load_1m") or 0.0)
-                if cpu > 0 and load >= cpu * 0.85:
-                    conflicts.append(f"{hname}: CPU saturated (load {load}/{cpu})")
+                if h.get("transport") == "gpuhub":
+                    cs = h.get("cpu_slots")
+                    c_free = (cs.get("free") if isinstance(cs, dict) else cs) if cs is not None else 0
+                    if not c_free or int(c_free) <= 0:
+                        conflicts.append(f"{hname}: no free CPU-only slots")
+                        continue
+                    host_candidates.append((float(c_free) + 10.0, h, [{"host": hname, "gpu_index": None, "name": "CPU", "usable_vram_gb": 0.0, "fp16_tflops": 0.0, "avail_cpu_cores": c_free, "avail_ram_gb": eff_ram_avail}], None, None))
                     continue
-                score = float(cpu) - load + (10.0 if h.get("dedicated") else 0.0)
-                host_candidates.append((score, h, [{"host": hname, "gpu_index": None, "name": "CPU", "usable_vram_gb": 0.0, "fp16_tflops": 0.0}]))
+                if min_cpu <= 0 and min_ram_gb <= 0:
+                    cpu_lease = leased_map.get((hname, None))
+                    if cpu_lease and cpu_lease.get("owner") != eff_owner and not (int(cpu_lease.get("cpu_cores") or 0) > 0 or float(cpu_lease.get("ram_gb") or 0.0) > 0.0):
+                        conflicts.append(f"{hname}:CPU reserved by {cpu_lease.get('owner')} ({cpu_lease.get('task')})")
+                        continue
+                if cpu_tot > 0 and load >= cpu_tot * 0.85:
+                    conflicts.append(f"{hname}: CPU saturated (load {load}/{cpu_tot})")
+                    continue
+                score = float(eff_cpu_avail if eff_cpu_avail is not None else cpu_tot) + (10.0 if h.get("dedicated") else 0.0)
+                host_candidates.append((score, h, [{"host": hname, "gpu_index": None, "name": "CPU", "usable_vram_gb": 0.0, "fp16_tflops": 0.0, "avail_cpu_cores": eff_cpu_avail, "reserved_cpu_cores": res_cpu, "avail_ram_gb": eff_ram_avail, "reserved_ram_gb": res_ram}], cpu_budget, (ram_cap_for_lease, ram_avail_snap)))
                 continue
 
+            if h.get("transport") == "gpuhub" and min_vram_gb > 0 and h.get("vram_known") is False:
+                conflicts.append(f"{hname}: VRAM unknown for class")
+                continue
             guard = h.get("guard") or {}
             is_local = (hname == "local" and not h.get("dedicated"))
             min_free_res = float(guard.get("min_free_vram_gb", 6.0)) if is_local else 1.0
@@ -642,20 +547,21 @@ def preflight_compute(
                     conflicts.append(f"{hname}:gpu{gidx} occupied by colab_hub LOCAL job {', '.join(colab_local_jobs[:2])}")
                     continue
                 lease = leased_map.get((hname, gidx))
-                if lease and lease.get("owner") != eff_owner:
+                if lease:
                     conflicts.append(f"{hname}:gpu{gidx} reserved by {lease.get('owner')} ({lease.get('task')})")
                     continue
-                if is_local and any(tok in sess_claims for tok in (f"local:gpu{gidx}", f"gpu{gidx}", "local", "rtx5090")):
+                if is_local and any(tok in sess_claims for tok in (f"local:gpu{gidx}", f"gpu{gidx}", "local")):
                     conflicts.append(f"{hname}:gpu{gidx} claimed in .rds/sessions.json")
                     continue
+                raw_util = g.get("util_pct")
                 foreign_busy = (not allow_shared) and (
                     float(g.get("used_vram_gb") or 0.0) > 1.5
-                    or float(g.get("util_pct") or 0.0) > 25.0
+                    or (raw_util is not None and float(raw_util) > 25.0)
                     or bool(g.get("active_apps"))
                 )
                 if foreign_busy:
                     conflicts.append(
-                        f"{hname}:gpu{gidx} busy (used={g.get('used_vram_gb')}GB, util={g.get('util_pct')}%, apps={len(g.get('active_apps') or [])})"
+                        f"{hname}:gpu{gidx} busy (used={g.get('used_vram_gb')}GB, util={raw_util}%, apps={len(g.get('active_apps') or [])})"
                     )
                     continue
                 usable_vram = round(min(max(0.0, float(g["free_vram_gb"]) - min_free_res), float(g["total_vram_gb"]) * vram_frac), 2)
@@ -677,40 +583,53 @@ def preflight_compute(
             clean_gpus.sort(key=lambda x: (float(x.get("fp16_tflops") or 0.0), float(x.get("usable_vram_gb") or 0.0)), reverse=True)
             if len(clean_gpus) >= gpus_needed:
                 chosen = clean_gpus[:gpus_needed]
-                score = sum(float(x.get("fp16_tflops") or 0.0) for x in chosen) + (50.0 if h.get("dedicated") else 0.0)
-                host_candidates.append((score, h, chosen))
+                q_pen = 2.0 * float(h.get("queued") or 0) if h.get("transport") == "gpuhub" else 0.0
+                score = sum(float(x.get("fp16_tflops") or 0.0) for x in chosen) + (50.0 if h.get("dedicated") else 0.0) - q_pen
+                host_candidates.append((score, h, chosen, cpu_budget, (ram_cap_for_lease, ram_avail_snap)))
 
         host_candidates.sort(key=lambda x: x[0], reverse=True)
         if not host_candidates:
             return {
                 "ok": False,
+                "reservation_status": "blocked",
                 "selected": [],
                 "lease_ids": [],
                 "conflicts": conflicts,
                 "reason": "no conflict-free compute slot meets requirements",
             }
 
-        _, best_host, selected = host_candidates[0]
+        _, best_host, selected, h_cpu_cap, h_ram_info = host_candidates[0]
+        h_ram_cap, h_ram_snap = h_ram_info if isinstance(h_ram_info, tuple) else (h_ram_info, None)
         lease_ids: list[str] = []
-        if reserve:
-            for slot in selected:
+        is_gpuhub_win = best_host.get("transport") == "gpuhub"
+        if reserve and not is_gpuhub_win:
+            for idx_s, slot in enumerate(selected):
                 rres = reserve_slot(
                     slot["host"],
                     slot["gpu_index"],
                     task=task,
                     owner=eff_owner,
                     vram_gb=min_vram_gb or float(slot.get("usable_vram_gb") or 0.0),
+                    cpu_cores=(min_cpu if idx_s == 0 else 0),
+                    ram_gb=(min_ram_gb if idx_s == 0 else 0.0),
+                    host_cpu_cap=(h_cpu_cap if (idx_s == 0 and min_cpu > 0) else None),
+                    host_ram_cap_gb=(h_ram_cap if (idx_s == 0 and min_ram_gb > 0) else None),
+                    host_ram_avail_gb=(h_ram_snap if (idx_s == 0 and min_ram_gb > 0) else None),
                     ttl_min=ttl_min,
-                    pid=os.getpid() if slot["host"] == "local" else None,
+                    pid=None,
                     lease_path=lpath,
                     now_ts=now_ts,
                     _locked=True,
                 )
                 if not rres["ok"]:
-                    return {"ok": False, "selected": [], "lease_ids": lease_ids, "conflicts": conflicts + rres["conflicts"], "reason": "race conflict during reservation"}
+                    for lid in lease_ids:
+                        release_slot(lid, lease_path=lpath, _locked=True)
+                    return {"ok": False, "reservation_status": "blocked", "selected": [], "lease_ids": [], "conflicts": conflicts + rres["conflicts"], "reason": "race conflict during reservation"}
                 lease_ids.append(rres["lease"]["lease_id"])
-        return {
+        res_status = "reserved" if lease_ids else ("advisory_central_scheduler" if is_gpuhub_win else "available")
+        out_res = {
             "ok": True,
+            "reservation_status": res_status,
             "host": best_host.get("name"),
             "transport": best_host.get("transport"),
             "selected": selected,
@@ -718,6 +637,18 @@ def preflight_compute(
             "conflicts_avoided": conflicts,
             "reason": f"selected {len(selected)} clean slot(s) on {best_host.get('name')}",
         }
+        if is_gpuhub_win:
+            cls_k = str(best_host.get("gpuhub_class") or "")
+            gbin = str(best_host.get("gpuctl_bin") or "gpuctl")
+            hint = f'"{gbin}" run --gpus 0 --json -- <CMD>' if gpus_needed <= 0 else f'"{gbin}" run --gpus {gpus_needed} --class {cls_k} --json -- <CMD>'
+            out_res["gpuhub"] = {
+                "class": cls_k,
+                "portal_url": best_host.get("portal_url", ""),
+                "gpuctl_bin": gbin,
+                "reserved_remotely": False,
+                "dispatch_hint": hint,
+            }
+        return out_res
 
     if _locked or not reserve:
         return _eval_and_reserve()
@@ -729,6 +660,7 @@ def wait_for_compute(
     *,
     min_vram_gb: float = 0.0,
     min_ram_gb: float = 0.0,
+    min_cpu: int = 0,
     gpus_needed: int = 1,
     host: str = "auto",
     extra_hosts: list[str] | None = None,
@@ -746,7 +678,7 @@ def wait_for_compute(
     colab_hub_home: Path | None = None,
     fleet_fn: Any = None,
 ) -> dict[str, Any]:
-    """Thundering-herd-proof FIFO wait queue: fail-fast on impossible VRAM, promote only head-of-line eligible ticket."""
+    """Thundering-herd-proof FIFO wait queue: fail-fast on impossible capacity, promote only head-of-line eligible ticket."""
     lpath = lease_path or _default_lease_path()
     qpath = queue_path or _default_queue_path(lpath)
     eff_owner = (owner or f"agent-{os.getpid()}-{uuid.uuid4().hex[:4]}").strip()
@@ -756,23 +688,20 @@ def wait_for_compute(
         if fleet_fn is not None:
             return list(fleet_fn())
         inc_local = want_host in ("auto", "local")
+        inc_gpuhub = want_host == "auto" or want_host.startswith("gpuhub")
         ex_hosts = list(extra_hosts or [])
-        if want_host not in ("auto", "local"):
+        if want_host not in ("auto", "local") and not want_host.startswith("gpuhub"):
             ex_hosts.append(want_host)
-        return probe_fleet(profile=profile, extra_hosts=ex_hosts, include_local=inc_local)
+        return probe_fleet(profile=profile, extra_hosts=ex_hosts, include_local=inc_local, include_gpuhub=inc_gpuhub, project_root=repo_root)
 
-    # 1. Fail-fast BEFORE enqueueing if no reachable host can EVER fit this job even when idle
     first_fleet = _get_fleet()
     feasible, feas_err = check_hardware_feasibility(
-        first_fleet, min_vram_gb=min_vram_gb, min_ram_gb=min_ram_gb, gpus_needed=gpus_needed, host=want_host
+        first_fleet, min_vram_gb=min_vram_gb, min_ram_gb=min_ram_gb, min_cpu=min_cpu, gpus_needed=gpus_needed, host=want_host
     )
     if not feasible:
         return {
-            "ok": False,
-            "error_code": "IMPOSSIBLE_HARDWARE_CAP",
-            "selected": [],
-            "lease_ids": [],
-            "conflicts": [feas_err],
+            "ok": False, "error_code": "IMPOSSIBLE_HARDWARE_CAP",
+            "selected": [], "lease_ids": [], "conflicts": [feas_err],
             "reason": f"impossible request rejected before queueing: {feas_err}",
         }
 
@@ -786,22 +715,33 @@ def wait_for_compute(
         while True:
             cur_fleet = first_fleet if waited_polls == 0 else _get_fleet()
             now = time.time()
+            need_settle = False
             with _compute_lock(lpath):
-                queue = load_queue(queue_path=qpath, now_ts=now)
+                queue = load_queue(queue_path=qpath, now_ts=now, prune=True)
                 my_idx = next((i for i, t in enumerate(queue) if t.get("ticket_id") == ticket_id), -1)
+                if enqueued_once and now >= deadline_ts:
+                    if my_idx >= 0:
+                        queue = [t for t in queue if t.get("ticket_id") != ticket_id]
+                        _save_raw_leases(qpath, queue)
+                    return {
+                        "ok": False, "error_code": "WAIT_TIMEOUT", "ticket_id": ticket_id,
+                        "selected": [], "lease_ids": [],
+                        "conflicts": [f"timed out after {wait_timeout_min} min waiting in FIFO queue"],
+                        "reason": "wait queue timeout", "waited_polls": waited_polls,
+                    }
                 if my_idx < 0:
+                    if enqueued_once:
+                        return {
+                            "ok": False, "error_code": "CANCELLED", "ticket_id": ticket_id,
+                            "selected": [], "lease_ids": [],
+                            "conflicts": ["queue ticket was cancelled or evicted before slot acquisition"],
+                            "reason": "queue ticket cancelled", "waited_polls": waited_polls,
+                        }
                     ticket = {
-                        "ticket_id": ticket_id,
-                        "owner": eff_owner,
-                        "task": (task or "experiment").strip()[:120],
-                        "host": want_host,
-                        "gpus": gpus_needed,
-                        "min_vram_gb": min_vram_gb,
-                        "min_ram_gb": min_ram_gb,
-                        "pid": os.getpid(),
-                        "enqueued_ts": now,
-                        "heartbeat_ts": now,
-                        "deadline_ts": deadline_ts,
+                        "ticket_id": ticket_id, "owner": eff_owner, "task": (task or "experiment").strip()[:120],
+                        "host": want_host, "gpus": gpus_needed, "min_vram_gb": min_vram_gb,
+                        "min_ram_gb": min_ram_gb, "min_cpu": min_cpu, "pid": os.getpid(),
+                        "enqueued_ts": now, "heartbeat_ts": now, "deadline_ts": deadline_ts,
                     }
                     queue.append(ticket)
                     my_idx = len(queue) - 1
@@ -809,22 +749,19 @@ def wait_for_compute(
                 else:
                     queue[my_idx]["heartbeat_ts"] = now
 
-                # Check whether any earlier ticket ahead of us can already take a slot; if so, yield FIFO priority!
                 earlier_can_run = False
                 for earlier in queue[:my_idx]:
+                    e_gpus = int(earlier["gpus"]) if earlier.get("gpus") is not None else 1
                     chk_e = preflight_compute(
                         min_vram_gb=float(earlier.get("min_vram_gb") or 0.0),
                         min_ram_gb=float(earlier.get("min_ram_gb") or 0.0),
-                        gpus_needed=int(earlier.get("gpus") or 1),
+                        min_cpu=int(earlier.get("min_cpu") or 0),
+                        gpus_needed=e_gpus,
                         host=str(earlier.get("host") or "auto"),
                         owner=str(earlier.get("owner") or ""),
-                        reserve=False,
-                        allow_shared=allow_shared,
-                        lease_path=lpath,
-                        repo_root=repo_root,
-                        fleet_override=cur_fleet,
-                        colab_hub_home=colab_hub_home,
-                        _locked=True,
+                        reserve=False, allow_shared=allow_shared, lease_path=lpath,
+                        repo_root=repo_root, fleet_override=cur_fleet, colab_hub_home=colab_hub_home,
+                        profile=profile, _locked=True,
                     )
                     if chk_e["ok"]:
                         earlier_can_run = True
@@ -832,23 +769,23 @@ def wait_for_compute(
 
                 if not earlier_can_run:
                     probe_ok = preflight_compute(
-                        min_vram_gb=min_vram_gb, min_ram_gb=min_ram_gb, gpus_needed=gpus_needed,
+                        min_vram_gb=min_vram_gb, min_ram_gb=min_ram_gb, min_cpu=min_cpu, gpus_needed=gpus_needed,
                         host=want_host, task=task, owner=eff_owner, ttl_min=ttl_min,
                         reserve=False, allow_shared=allow_shared, lease_path=lpath,
                         repo_root=repo_root, fleet_override=cur_fleet, colab_hub_home=colab_hub_home,
-                        _locked=True,
+                        profile=profile, _locked=True,
                     )
                     if probe_ok["ok"]:
                         if waited_polls > 0 and settle_sec > 0:
-                            # Release lock briefly to let CUDA teardown finish, then re-verify atomically
+                            need_settle = True
                             _save_raw_leases(qpath, queue)
                         else:
                             res = preflight_compute(
-                                min_vram_gb=min_vram_gb, min_ram_gb=min_ram_gb, gpus_needed=gpus_needed,
+                                min_vram_gb=min_vram_gb, min_ram_gb=min_ram_gb, min_cpu=min_cpu, gpus_needed=gpus_needed,
                                 host=want_host, task=task, owner=eff_owner, ttl_min=ttl_min,
                                 reserve=True, allow_shared=allow_shared, lease_path=lpath,
                                 repo_root=repo_root, fleet_override=cur_fleet, colab_hub_home=colab_hub_home,
-                                _locked=True,
+                                profile=profile, _locked=True,
                             )
                             if res["ok"]:
                                 queue = [t for t in queue if t.get("ticket_id") != ticket_id]
@@ -858,20 +795,17 @@ def wait_for_compute(
                                 return res
                 _save_raw_leases(qpath, queue)
 
-            if waited_polls > 0 and settle_sec > 0:
+            if need_settle:
                 time.sleep(min(float(settle_sec), max(0.0, deadline_ts - time.time())))
                 settle_sec = 0.0
                 continue
             if time.time() >= deadline_ts:
                 cancel_ticket(ticket_id, queue_path=qpath, lease_path=lpath)
                 return {
-                    "ok": False,
-                    "error_code": "WAIT_TIMEOUT",
-                    "ticket_id": ticket_id,
-                    "selected": [],
-                    "lease_ids": [],
+                    "ok": False, "error_code": "WAIT_TIMEOUT", "ticket_id": ticket_id,
+                    "selected": [], "lease_ids": [],
                     "conflicts": [f"timed out after {wait_timeout_min} min waiting in FIFO queue"],
-                    "reason": "wait queue timeout",
+                    "reason": "wait queue timeout", "waited_polls": waited_polls,
                 }
             waited_polls += 1
             time.sleep(min(max(0.02, float(poll_sec)), max(0.02, deadline_ts - time.time())))

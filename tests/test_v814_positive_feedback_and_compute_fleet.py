@@ -203,7 +203,7 @@ def test_compute_fleet_ssh_probe_and_prelaunch_conflict_prevention(tmp_path: Pat
         },
     ]
     pre1 = cf.preflight_compute(
-        min_vram_gb=20.0, gpus_needed=1, task="fern_train", owner="worker-1",
+        min_vram_gb=20.0, gpus_needed=1, task="proj_a_train", owner="worker-1",
         reserve=True, lease_path=lease_file, fleet_override=fleet,
     )
     assert pre1["ok"] is True

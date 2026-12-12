@@ -105,18 +105,16 @@ def _bash(command):
     prefix = ['export PATH="$HOME/.local/bin:$PATH"']
     for var, executable in (("COLAB", "colab"), ("COLAB_POOL", "colab-pool"), ("COLAB_ACCOUNT_CLI", "colab-account")):
         prefix.append(f'export {var}="${{{var}:-$HOME/.local/bin/{executable}}}"')
-    proxy = (
-        os.environ.get("COLAB_PROXY")
-        or rds_profile.profile_str("colab_proxy", "")
-        or rds_profile.profile_str("http_proxy", "")
-    )
-    for key in ("HTTP_PROXY", "HTTPS_PROXY"):
-        if value := os.environ.get(key) or proxy:
-            prefix.append(f"export {key}={shlex.quote(value)}")
+    proxy = colab_runtime.resolve_colab_proxy_url()
+    if proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY"):
+            prefix.append(f"export {key}={shlex.quote(proxy)}")
     script = "; ".join([*prefix, command])
     if os.name == "nt" and not os.environ.get("COLAB_HUB_BASH"):
         encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
-        return ["wsl", "-d", "Ubuntu", "--", "bash", "-c", f"printf %s {encoded} | base64 -d | bash"]
+        distro = (os.environ.get("COLAB_HUB_WSL_DISTRO") or rds_profile.profile_str("colab_wsl_distro", "")).strip()
+        wsl_cmd = ["wsl", "-d", distro, "--"] if distro else ["wsl", "--"]
+        return [*wsl_cmd, "bash", "-c", f"printf %s {encoded} | base64 -d | bash"]
     bash = ["bash"] if os.name != "nt" else [os.environ["COLAB_HUB_BASH"]]
     return [*bash, "-c", script]
 
@@ -193,52 +191,53 @@ def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
     return data
 
 
-def _finish(db, job, rc, count, note, *, owner_pid=None):
-    status = "done" if rc == 0 else "salvaged" if count else "failed"
-    if owner_pid is not None:
-        cur_row = db.execute("SELECT status, runner_pid FROM jobs WHERE id=?", (job["id"],)).fetchone()
-        if not cur_row:
-            return None
-        observed_pid = cur_row["runner_pid"]
-        if not guard_watcher_cas(
-            status_is_running=(cur_row["status"] == "running"),
-            current_pid_is_null=(observed_pid is None),
-            current_pid_eq_actor=(observed_pid == owner_pid),
-            is_initial_claim=False,
-        ):
-            return None
-        cur = db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
-                            runner_pid=NULL, reattach_pending=0,
-                            exit_code=?, salvaged_count=?, finished_at=?, last_note=?
-                            WHERE id=? AND status='running' AND runner_pid IS ?""",
-                         (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"], observed_pid))
-        return status if cur.rowcount else None
-    db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
-                  runner_pid=NULL, reattach_pending=0,
-                  exit_code=?, salvaged_count=?, finished_at=?, last_note=?
-                  WHERE id=? AND status='running'""", (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"]))
-    return status
+def _local_pool_owner(db, hub_dir=None):
+    hd = Path(hub_dir) if hub_dir is not None else None
+    if hd is None:
+        try: row = db.execute("PRAGMA database_list").fetchone(); hd = Path(row[2]).parent if (row and row[2]) else None
+        except Exception: hd = None
+    return f"colab_hub:local_pool:{hashlib.sha256(str(hd.resolve()).lower().encode('utf-8')).hexdigest()[:10]}" if hd else "colab_hub:local_pool"
+
+
+def _release_local_pool_if_idle(db, alloc_gpu, hub_dir=None):
+    if alloc_gpu == "LOCAL" and not db.execute("SELECT 1 FROM jobs WHERE allocated_gpu='LOCAL' AND status='running' LIMIT 1").fetchone():
+        fl, lpath = _fleet_lease_ctx()
+        if fl: fl.release_slot(_local_pool_owner(db, hub_dir), lease_path=lpath)
 
 
 def _check_repeat_crash_breaker(hub_dir: Path, repo: Path, script: str, script_args: str, script_sha256: str):
-    if not script_sha256 or not (hub_dir / "hub.db").is_file():
-        return False, "", 0
+    if not script_sha256 or not (hub_dir / "hub.db").is_file(): return False, "", 0
     with _db(hub_dir) as db:
         rows = db.execute(
-            """SELECT status, script_sha256, last_note FROM jobs
-               WHERE repo_root=? AND script=? AND script_args=?
-                 AND status IN ('done', 'failed', 'salvaged')
-               ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC LIMIT 2""",
+            """SELECT status, script_sha256, last_note FROM jobs WHERE repo_root=? AND script=? AND script_args=?
+               AND status IN ('done', 'failed', 'salvaged') ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC LIMIT 2""",
             (str(repo), script, script_args),
         ).fetchall()
-    if len(rows) < 2:
-        return False, "", 0
-    if any(r["status"] != "failed" or r["script_sha256"] != script_sha256 for r in rows):
-        return False, "", 0
+    if len(rows) < 2 or any(r["status"] != "failed" or r["script_sha256"] != script_sha256 for r in rows): return False, "", 0
     sigs = [_root_error_signature(r["last_note"]) for r in rows]
-    if not sigs[0] or sigs[0] != sigs[1]:
-        return False, "", 0
-    return True, sigs[0], len(rows)
+    return (True, sigs[0], len(rows)) if (sigs[0] and sigs[0] == sigs[1]) else (False, "", 0)
+
+
+def _finish(db, job, rc, count, note, *, owner_pid=None):
+    status = "done" if rc == 0 else "salvaged" if count else "failed"
+    cur_row = db.execute("SELECT status, runner_pid, allocated_gpu FROM jobs WHERE id=?", (job["id"],)).fetchone()
+    alloc_gpu = (cur_row["allocated_gpu"] if cur_row else None) or (job.get("allocated_gpu") if isinstance(job, dict) else None)
+    if owner_pid is not None:
+        if not cur_row: return None
+        observed_pid = cur_row["runner_pid"]
+        if not guard_watcher_cas(status_is_running=(cur_row["status"] == "running"), current_pid_is_null=(observed_pid is None), current_pid_eq_actor=(observed_pid == owner_pid), is_initial_claim=False):
+            return None
+        cur = db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
+                            runner_pid=NULL, reattach_pending=0, exit_code=?, salvaged_count=?, finished_at=?, last_note=?
+                            WHERE id=? AND status='running' AND runner_pid IS ?""",
+                         (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"], observed_pid))
+        if cur.rowcount: _release_local_pool_if_idle(db, alloc_gpu)
+        return status if cur.rowcount else None
+    db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
+                  runner_pid=NULL, reattach_pending=0, exit_code=?, salvaged_count=?, finished_at=?, last_note=?
+                  WHERE id=? AND status='running'""", (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"]))
+    _release_local_pool_if_idle(db, alloc_gpu)
+    return status
 
 
 def probe_session_alive(session, remote_dir=""):
@@ -394,10 +393,10 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True, pool=None, n
                    WHERE id=? AND status='running' AND runner_pid IS ?""",
                 (end_status, cnt, _now(), end_note, job["id"], old_pid),
             )
+            if cur.rowcount and is_local:
+                _release_local_pool_if_idle(db, "LOCAL", hub_dir=hub_dir)
             if cur.rowcount and has_session and not is_local:
-                other_running = bool(
-                    db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)).fetchone()
-                )
+                other_running = bool(db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)).fetchone())
                 if guard_session_stop_or_retire(other_running=other_running):
                     db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
 
@@ -674,7 +673,21 @@ def _keep_gpu(job, gpu):
     return job["keep_session"] == 1 or (job["keep_session"] == -1 and gpu in RETAIN_TIERS)
 
 
-def _try_local_allocation(db, job, live_local):
+def _fleet_lease_ctx():
+    try:
+        import rds_compute_leases  # noqa: PLC0415
+    except Exception:
+        return None, None
+    return rds_compute_leases, rds_compute_leases._default_lease_path()
+
+
+def _try_local_allocation(db, job, live_local, hub_dir=None):
+    fl, lpath = _fleet_lease_ctx()
+    if fl is not None:
+        own_pool = _local_pool_owner(db, hub_dir)
+        ext = [l for l in fl.load_leases(lease_path=lpath) if l.get("host") == "local" and l.get("gpu_index") is not None and l.get("owner") != own_pool]
+        if ext:
+            return False, f"local GPU reserved by fleet lease ({ext[0].get('owner')})"
     existing = [dict(json.loads(row["workload_json"]), exclusive=bool(row["exclusive"]))
                 for row in db.execute("SELECT workload_json, exclusive FROM jobs WHERE allocated_gpu='LOCAL' AND status='running'")]
     candidate = dict(json.loads(job["workload_json"]), exclusive=bool(job["exclusive"]))
@@ -703,12 +716,21 @@ def _record_copack_overlap(db, session, new_job_id):
 
 
 def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers, *, reuse=False):
-    stop_fresh = False
+    stop_fresh, acquired_pool = False, False
+    fl, lpath = _fleet_lease_ctx() if gpu == "LOCAL" else (None, None)
+    pool_owner = _local_pool_owner(db, hub_dir) if gpu == "LOCAL" else ""
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if reuse and not db.execute("SELECT 1 FROM leases WHERE session=? AND (idle_since IS NULL OR idle_since>=0)",
-                                    (session,)).fetchone():
+        cur_row = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+        if not cur_row or cur_row["status"] != "queued":
             return False
+        if reuse and not db.execute("SELECT 1 FROM leases WHERE session=? AND (idle_since IS NULL OR idle_since>=0)", (session,)).fetchone():
+            return False
+        if fl is not None and not db.execute("SELECT 1 FROM jobs WHERE allocated_gpu='LOCAL' AND status='running' LIMIT 1").fetchone():
+            if not any(l.get("host") == "local" and l.get("gpu_index") == 0 and l.get("owner") == pool_owner for l in fl.load_leases(lease_path=lpath)):
+                if not fl.reserve_slot("local", 0, task=job["name"], owner=pool_owner, ttl_min=240, lease_path=lpath).get("ok"):
+                    return False
+                acquired_pool = True
         changed = db.execute("""UPDATE jobs SET status='running', session=?, account=?, allocated_gpu=?,
                                 started_at=?, attempts=attempts+1, last_note=? WHERE id=? AND status='queued'""",
                              (session, account, gpu, _now(), note, job["id"])).rowcount
@@ -733,6 +755,8 @@ def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_worker
                     changed = 0
             else:
                 db.execute("UPDATE jobs SET runner_pid=? WHERE id=?", (pid, job["id"]))
+        if not changed and acquired_pool and fl is not None:
+            fl.release_slot(pool_owner, lease_path=lpath)
         if not changed and not reuse and gpu != "LOCAL":
             other_running = bool(db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (session,)).fetchone())
             stop_fresh = guard_session_stop_or_retire(other_running=other_running)
@@ -798,6 +822,13 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
         failed_allocs_in_tick = 0
         max_failed_allocs = int(os.environ.get("COLAB_HUB_MAX_FAILED_ALLOC_PER_TICK", "0" if "PYTEST_CURRENT_TEST" in os.environ else "2"))
         for job in queued_jobs:
+            wait = job["max_wait_sec"]
+            age = (datetime.now() - datetime.fromisoformat(job["created_at"])).total_seconds()
+            if 0 < wait < age:
+                with db:
+                    db.execute("UPDATE jobs SET status='failed', finished_at=?, last_note=? WHERE id=? AND status='queued'",
+                               (_now(), f"exceeded max_wait_sec ({wait}s)", job["id"]))
+                continue
             dep_kind, dep_note = _dependency_state(db, job)
             if dep_kind == "wait":
                 with db:
@@ -808,19 +839,12 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                     db.execute("UPDATE jobs SET status='failed', finished_at=?, last_note=? WHERE id=? AND status='queued'",
                                (_now(), dep_note, job["id"]))
                 continue
-            wait = job["max_wait_sec"]
-            age = (datetime.now() - datetime.fromisoformat(job["created_at"])).total_seconds()
-            if 0 < wait < age:
-                with db:
-                    db.execute("UPDATE jobs SET status='failed', finished_at=?, last_note=? WHERE id=? AND status='queued'",
-                               (_now(), f"exceeded max_wait_sec ({wait}s)", job["id"]))
-                continue
             tiers = job["gpus"].split(",")
             wants_local = "LOCAL" in tiers
             colab_tiers = [t for t in tiers if t != "LOCAL"]
             # Local-first when LOCAL is explicitly first in --gpus (or local-only).
             if wants_local and tiers[0] == "LOCAL":
-                admits, lnote = _try_local_allocation(db, job, local_metrics)
+                admits, lnote = _try_local_allocation(db, job, local_metrics, hub_dir=hub_dir)
                 if admits and _activate(db, hub_dir, vault, job, LOCAL_SESSION, LOCAL_ACCOUNT, "LOCAL",
                                         lnote, spawn_workers):
                     local_metrics = probe_local_gpu()
@@ -854,7 +878,7 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                 note = "waiting for local GPU"
             # Fallback to local GPU if LOCAL was listed after Colab tiers (e.g. H100,A100,LOCAL).
             if wants_local and tiers[0] != "LOCAL":
-                admits, lnote = _try_local_allocation(db, job, local_metrics)
+                admits, lnote = _try_local_allocation(db, job, local_metrics, hub_dir=hub_dir)
                 if admits and _activate(db, hub_dir, vault, job, LOCAL_SESSION, LOCAL_ACCOUNT, "LOCAL",
                                         lnote, spawn_workers):
                     local_metrics = probe_local_gpu()

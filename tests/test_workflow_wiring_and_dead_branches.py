@@ -235,12 +235,18 @@ def test_end_to_end_project_lifecycle_cli(tmp_path: Path, monkeypatch: pytest.Mo
     tl = json.loads(capsys.readouterr().out)
     assert any("E2E smoke passed" in e["summary"] for e in tl["events"])
 
-    # 3. plain chat checker + verify --json + doctor --env --no-tasks
+    # 3. plain chat checker + verify --json (rejects empty project, passes once program.json exists) + doctor --json
     chat_f = tmp_path / "reply.md"
     chat_f.write_text("结论：已通过验证，继续执行。\n", encoding="utf-8")
     assert rds_cli.main(["plain", str(chat_f), "--mode", "chat", "--json"]) == 0
     capsys.readouterr()
+    assert rds_cli.main(["verify", str(proj), "--json"]) == 1
+    ver_empty = json.loads(capsys.readouterr().out)
+    assert ver_empty["ok"] is False and ver_empty["checks_run"] == []
+    (proj / "program.json").write_text(json.dumps({"goal": "e2e", "propositions": [{"id": "P1", "claim": "smoke", "status": "unproven"}]}), encoding="utf-8")
     assert rds_cli.main(["verify", str(proj), "--json"]) == 0
     ver = json.loads(capsys.readouterr().out)
-    assert ver["ok"] is True
-    assert rds_cli.main(["doctor", "--env", "--no-tasks"]) in (0, 1)
+    assert ver["ok"] is True and "program" in ver["checks_run"]
+    assert rds_cli.main(["doctor", "--env", "--no-tasks", "--json"]) in (0, 1)
+    doc_rows = json.loads(capsys.readouterr().out)
+    assert isinstance(doc_rows, list) and any(r["check"] == "routes" for r in doc_rows)

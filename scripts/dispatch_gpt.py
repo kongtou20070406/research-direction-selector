@@ -54,6 +54,34 @@ def _append_ledger(ledger: Path | None, record: dict) -> None:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _pack_context_files(repo: Path, context_files: list[Path] | None, *, per_file_cap: int = 48_000, total_cap: int = 180_000) -> tuple[str, list[str]]:
+    """Inline requested files into the prompt so deep-reasoning workers do not waste minutes crawling the repo."""
+    if not context_files:
+        return "", []
+    blocks: list[str] = []
+    missing: list[str] = []
+    used = 0
+    for raw_p in context_files:
+        p = Path(raw_p)
+        cand = p if p.is_absolute() else (repo / p)
+        if not cand.is_file():
+            missing.append(str(raw_p))
+            continue
+        txt = cand.read_text(encoding="utf-8-sig", errors="replace")
+        label = cand.relative_to(repo).as_posix() if cand.resolve().is_relative_to(repo.resolve()) else cand.name
+        if len(txt) > per_file_cap:
+            txt = txt[:per_file_cap] + f"\n... [TRUNCATED at {per_file_cap} chars]"
+        if used + len(txt) > total_cap:
+            rem = max(0, total_cap - used)
+            if rem < 200:
+                blocks.append(f"=== FILE OMITTED (total context cap {total_cap} chars reached): {label} ===")
+                continue
+            txt = txt[:rem] + "\n... [TRUNCATED by total context cap]"
+        used += len(txt)
+        blocks.append(f"=== FILE: {label} ===\n{txt.rstrip()}\n=== END FILE: {label} ===")
+    return "\n\n".join(blocks), missing
+
+
 def dispatch_worker(
     *,
     repo: Path,
@@ -64,17 +92,52 @@ def dispatch_worker(
     sandbox: str = "read-only",
     allow: list[str] | None = None,
     protect: list[str] | None = None,
+    context_files: list[Path] | None = None,
+    pure_reasoning: bool = False,
     pytest_targets: list[str] | None = None,
     verify_cmd: str = "",
     timeout: float | int = rds_profile.DEFAULT_EXEC_TIMEOUT,
-    idle_timeout: float | int = rds_profile.DEFAULT_IDLE_TIMEOUT,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
     allow_dirty: bool = False,
+    out_path: Path | None = None,
     ledger: Path | None = None,
     runner=None,
 ) -> dict:
     repo = repo.resolve()
     eff_model = rds_profile.role_model(model) if model else _resolve_default_worker_model(sandbox)
-    preexisting_dirty = awd.git_changed_files(repo)
+    if pure_reasoning and (sandbox != "read-only" or allow or verify_cmd):
+        msg = "invalid mode combination: --pure requires read-only mode without --write/--allow/--verify-cmd"
+        return {
+            "ok": False, "task_id": task_id, "model": eff_model, "requested_model": eff_model, "actual_model": eff_model,
+            "sandbox": sandbox, "returncode": 2, "reply": "", "out_path": "", "stderr": msg,
+            "gate": {"ok": False, "changed": [], "pytest_ok": True, "pytest_tail": "", "errors": [msg]},
+            "verify_ok": True, "verify_tail": "", "timeout": timeout, "idle_timeout": None, "timed_out_reason": "",
+            "preexisting_dirty": [], "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
+        }
+    packed_ctx, missing_ctx = _pack_context_files(repo, context_files)
+    if missing_ctx:
+        msg = f"explicit --context file(s) not found: {', '.join(missing_ctx)}"
+        return {
+            "ok": False, "task_id": task_id, "model": eff_model, "requested_model": eff_model, "actual_model": eff_model,
+            "sandbox": sandbox, "returncode": 2, "reply": "", "out_path": "", "stderr": msg,
+            "gate": {"ok": False, "changed": [], "pytest_ok": True, "pytest_tail": "", "errors": [msg]},
+            "verify_ok": True, "verify_tail": "", "timeout": timeout, "idle_timeout": None, "timed_out_reason": "",
+            "preexisting_dirty": [], "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
+        }
+    if sandbox != "read-only":
+        chk_git = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True, check=False)
+        if chk_git.returncode != 0 or chk_git.stdout.strip().lower() != "true":
+            msg = f"workspace-write refused on non-git directory (cannot audit modifications): {repo}"
+            return {
+                "ok": False, "task_id": task_id, "model": eff_model, "requested_model": eff_model, "actual_model": eff_model,
+                "sandbox": sandbox, "returncode": 2, "reply": "", "out_path": "", "stderr": msg,
+                "gate": {"ok": False, "changed": [], "pytest_ok": True, "pytest_tail": "", "errors": [msg]},
+                "verify_ok": True, "verify_tail": "", "timeout": timeout,
+                "idle_timeout": None if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout,
+                "timed_out_reason": "", "preexisting_dirty": [], "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
+            }
+    preexisting_dirty = [] if pure_reasoning else awd.git_changed_files(repo)
+    baseline_dirty_hashes = awd.snapshot_dirty_hashes(repo) if (allow_dirty and preexisting_dirty and not pure_reasoning) else None
 
     # Read-only workers tolerate parallel-session dirty trees; write workers fail fast unless explicitly allowed.
     if sandbox != "read-only" and not allow_dirty and preexisting_dirty:
@@ -94,7 +157,7 @@ def dispatch_worker(
             "verify_ok": True,
             "verify_tail": "",
             "timeout": timeout,
-            "idle_timeout": idle_timeout,
+            "idle_timeout": None if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout,
             "timed_out_reason": "",
             "preexisting_dirty": preexisting_dirty[:20],
             "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
@@ -102,9 +165,24 @@ def dispatch_worker(
         _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
         return result
 
-    protected_before = awd.hash_paths(repo, protect or [])
-    taste = rds_taste.build_taste_block(query=prompt[:200], project_root=repo, compact=True, anchor_limit=2)
-    full_prompt = (f"{taste}\n\n" if taste else "") + prompt
+    protected_before = {} if pure_reasoning else awd.hash_paths(repo, protect or [])
+    isolate_no_browse = (sandbox == "read-only") and (bool(pure_reasoning) or bool(context_files))
+    taste = "" if pure_reasoning else rds_taste.build_taste_block(query=prompt[:200], project_root=repo, compact=True, anchor_limit=2)
+    if isolate_no_browse:
+        browse_rule = (
+            "Execution discipline (pure-reasoning / inlined context): ALL required equations, data, and source excerpts are inlined below. "
+            "Do NOT invoke shell/file-browsing commands; reason directly from the provided material and deliver your complete analysis.\n\n"
+        )
+    elif sandbox == "read-only":
+        browse_rule = (
+            "Execution discipline: if all required equations/data are already in the prompt, reason directly without browsing files; "
+            "if repo inspection is necessary, batch reads in <=3 targeted commands rather than serial file-by-file traversal.\n\n"
+        )
+    else:
+        browse_rule = ""
+    full_prompt = (f"{taste}\n\n" if taste else "") + browse_rule + prompt
+    if packed_ctx:
+        full_prompt += f"\n\n--- INLINED CONTEXT ---\n{packed_ctx}\n--- END CONTEXT ---"
     if allow:
         full_prompt += f"\n\nWrite scope (ONLY touch): {', '.join(allow)}"
     if protect:
@@ -115,18 +193,29 @@ def dispatch_worker(
     timed_out_reason = ""
     with tempfile.TemporaryDirectory(prefix=f"rds_disp_{task_id}_") as td:
         out_file = Path(td) / "reply.txt"
+        run_cwd = repo
+        if isolate_no_browse:
+            run_cwd = Path(td) / "pure_ctx"
+            run_cwd.mkdir(parents=True, exist_ok=True)
+            (run_cwd / "AGENTS.md").write_text(
+                "# Pure Reasoning Sandbox\nAll equations, empirical tables, and code excerpts are already inlined in the prompt. Reason directly without running shell or directory-browsing commands.\n",
+                encoding="utf-8",
+            )
         cmd = rds_profile.build_codex_exec_cmd(
-            cwd=repo, model=eff_model, effort=effort, sandbox=sandbox, out_file=out_file, ephemeral=True, backend=backend,
+            cwd=run_cwd, model=eff_model, effort=effort, sandbox=sandbox, out_file=out_file,
+            ephemeral=True, backend=backend, pure_reasoning=isolate_no_browse,
         )
         win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
+        actual_model = eff_model
         try:
             proc = rds_profile.run_agent_exec(
-                cmd, prompt=full_prompt, cwd=repo, model=eff_model, effort=effort, sandbox=sandbox,
+                cmd, prompt=full_prompt, cwd=run_cwd, model=eff_model, effort=effort, sandbox=sandbox,
                 out_file=out_file, timeout=timeout, idle_timeout=idle_timeout, runner=eff_runner, backend=backend,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), **win_kw,
             )
             rc = proc.returncode
+            actual_model = str(getattr(proc, "actual_model", "") or eff_model)
             reply = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
             raw_err = (proc.stderr or "").strip()
             err_lines = [ln for ln in raw_err.splitlines() if "WARN " not in ln]
@@ -134,16 +223,22 @@ def dispatch_worker(
         except rds_profile.IdleTimeoutExpired as exc:
             rc, reply, stderr, timed_out_reason = 1, "", f"{type(exc).__name__}: {exc}", "idle_timeout"
         except subprocess.TimeoutExpired as exc:
-            rc, reply, stderr, timed_out_reason = 1, "", f"{type(exc).__name__}: {exc}", "wall_timeout"
+            hint = " | HINT: retry with --pure / --context <file> (eliminates repo file-browsing overhead) or --timeout 0" if (sandbox == "read-only" and not isolate_no_browse) else ""
+            rc, reply, stderr, timed_out_reason = 1, "", f"{type(exc).__name__}: {exc}{hint}", "wall_timeout"
         except OSError as exc:
             rc, reply, stderr = 1, "", f"{type(exc).__name__}: {exc}"
 
-    gate = awd.accept_deliverable(
-        repo,
-        allow=allow if sandbox != "read-only" else None,
-        protected_before=protected_before or None,
-        pytest_targets=pytest_targets or None,
-        read_only=(sandbox == "read-only"),
+    gate = (
+        {"ok": True, "changed": [], "all_changed": [], "pytest_ok": True, "pytest_tail": "", "errors": []}
+        if pure_reasoning
+        else awd.accept_deliverable(
+            repo,
+            allow=allow if sandbox != "read-only" else None,
+            protected_before=protected_before or None,
+            baseline_dirty_hashes=baseline_dirty_hashes,
+            pytest_targets=pytest_targets or None,
+            read_only=(sandbox == "read-only"),
+        )
     )
     verify_ok = True
     verify_out = ""
@@ -151,21 +246,36 @@ def dispatch_worker(
         vproc = subprocess.run(verify_cmd, cwd=repo, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False)
         verify_ok = vproc.returncode == 0
         verify_out = ((vproc.stdout or "") + "\n" + (vproc.stderr or "")).strip()[-800:]
-
+        if verify_ok:
+            post_gate = awd.accept_deliverable(
+                repo, allow=(allow if sandbox != "read-only" else None), protected_before=protected_before or None,
+                baseline_dirty_hashes=baseline_dirty_hashes, read_only=(sandbox == "read-only"),
+            )
+            if not post_gate["ok"]:
+                gate = post_gate
+    idle_report = rds_profile.DEFAULT_IDLE_TIMEOUT if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout
     ok = (rc == 0) and gate["ok"] and verify_ok
+    full_reply = reply.strip()
+    if out_path is not None and full_reply:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(full_reply + "\n", encoding="utf-8")
+    reply_cap = 24000 if sandbox == "read-only" else 4000
     result = {
         "ok": ok,
         "task_id": task_id,
-        "model": eff_model,
+        "model": actual_model,
+        "requested_model": eff_model,
+        "actual_model": actual_model,
         "sandbox": sandbox,
         "returncode": rc,
-        "reply": reply.strip()[:4000],
+        "reply": full_reply[:reply_cap],
+        "out_path": str(out_path) if out_path is not None else "",
         "stderr": stderr,
         "gate": gate,
         "verify_ok": verify_ok,
         "verify_tail": verify_out,
         "timeout": timeout,
-        "idle_timeout": idle_timeout,
+        "idle_timeout": idle_report,
         "timed_out_reason": timed_out_reason,
         "preexisting_dirty": preexisting_dirty[:20],
         "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
@@ -173,9 +283,9 @@ def dispatch_worker(
     _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
     rds_frontier_align.record_offload_event(
         "dispatch_read_only" if sandbox == "read-only" else "dispatch_write",
-        eff_model,
+        actual_model,
         transport=backend,
-        meta={"ok": ok},
+        meta={"ok": ok, "requested_model": eff_model},
     )
     return result
 
@@ -191,11 +301,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sandbox", choices=("read-only", "workspace-write"), default="workspace-write")
     ap.add_argument("--allow", action="append", default=[])
     ap.add_argument("--protect", action="append", default=[])
+    ap.add_argument("--context", action="append", type=Path, default=[], help="Inline file(s) into prompt and isolate worker in empty sandbox (zero repo browsing)")
+    ap.add_argument("--pure", "--no-browse", dest="pure", action="store_true", help="Run read-only worker in empty isolated dir with zero repo file browsing (fast pure math/analysis)")
     ap.add_argument("--pytest-target", action="append", default=[])
     ap.add_argument("--verify-cmd", default="")
     ap.add_argument("--timeout", type=int, default=rds_profile.DEFAULT_EXEC_TIMEOUT, help="Wall-clock cap in seconds (0 = unlimited while streaming)")
-    ap.add_argument("--idle-timeout", type=int, default=rds_profile.DEFAULT_IDLE_TIMEOUT, help="Streaming silence watchdog in seconds (0 = disabled)")
+    ap.add_argument("--idle-timeout", type=int, default=None, help="Streaming silence watchdog in seconds (0 = disabled)")
     ap.add_argument("--allow-dirty", action="store_true", help="Allow workspace-write on a pre-existing dirty git tree")
+    ap.add_argument("--out", type=Path, default=None, help="Optional file path to save the full untruncated worker reply")
     ap.add_argument("--ledger", type=Path, default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -203,11 +316,14 @@ def main(argv: list[str] | None = None) -> int:
     prompt = args.prompt_file.read_text(encoding="utf-8-sig") if args.prompt_file else args.prompt
     if not prompt.strip():
         ap.error("provide --prompt or --prompt-file")
+    eff_idle = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if args.idle_timeout is None else args.idle_timeout
     res = dispatch_worker(
         repo=args.repo, task_id=args.task_id, prompt=prompt, model=args.model, effort=args.effort,
         sandbox=args.sandbox, allow=args.allow or None, protect=args.protect or None,
+        context_files=args.context or None, pure_reasoning=bool(args.pure),
         pytest_targets=args.pytest_target or None, verify_cmd=args.verify_cmd,
-        timeout=args.timeout, idle_timeout=args.idle_timeout, allow_dirty=args.allow_dirty, ledger=args.ledger,
+        timeout=args.timeout, idle_timeout=eff_idle, allow_dirty=args.allow_dirty,
+        out_path=args.out, ledger=args.ledger,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

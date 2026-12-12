@@ -103,6 +103,8 @@ def test_hook_auto_injects_once_and_respects_cooldown_and_triggers(tmp_path):
     assert fa.should_trigger_alignment("这确定是我们的原创贡献吗？查下先例和基线") is True
     assert fa.should_trigger_alignment("A") is False
     assert fa.should_trigger_alignment("git status") is False
+    assert fa.should_trigger_alignment("去AI味和科研图艺术美感怎么优化？工作流还有哪些摩擦？") is False
+    assert fa.DEFAULT_ALIGNMENT_CFG["auto_spawn"] is False and fa.DEFAULT_ALIGNMENT_CFG["auto_save_papers"] is False
 
     prof = {
         "models": {"frontier-worker": "mock/reasoner-x"},

@@ -245,8 +245,8 @@ def _load_colab(vault: Path) -> dict:
         "failed": 0,
     }
 
-    # Augment counts and historical jobs from ~/.colab-hub/hub.db when available (read-only)
-    hub_home = Path(os.environ.get("COLAB_HUB_HOME") or (Path.home() / ".colab-hub"))
+    # Augment counts and historical jobs from Colab Hub DB when available (read-only)
+    hub_home = rds_profile.resolve_colab_hub_dir()
     db_path = hub_home / "hub.db"
     db_used = False
     if db_path.is_file() and "PYTEST_CURRENT_TEST" not in os.environ:

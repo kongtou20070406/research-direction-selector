@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 import urllib.error  # noqa: F401
 import urllib.request  # noqa: F401
@@ -585,6 +586,7 @@ def build_codex_exec_cmd(
     out_file: Path,
     ephemeral: bool = True,
     backend: str | None = None,
+    pure_reasoning: bool = False,
 ) -> list[str]:
     """Build a portable CLI command list for codex/magpie/claude execution."""
     active = backend or detect_provider_backend()
@@ -595,7 +597,7 @@ def build_codex_exec_cmd(
         if chosen:
             cmd += ["--model", chosen]
         if sandbox == "read-only":
-            cmd += ["--tools", "Read,Grep,Glob"]
+            cmd += ["--tools", ""] if pure_reasoning else ["--tools", "Read,Grep,Glob"]
         else:
             cmd += ["--permission-mode", "acceptEdits"]
         return cmd
@@ -615,6 +617,8 @@ def build_codex_exec_cmd(
             cmd += ["-c", f'model_provider="{custom_prov}"']
     if effort:
         cmd += ["-c", f'model_reasoning_effort="{effort}"']
+    if pure_reasoning and sandbox == "read-only":
+        cmd += ["--disable", "shell_tool", "--disable", "apps"]
     cmd += ["-s", sandbox, "-o", str(out_file), "-"]
     return cmd
 
@@ -638,6 +642,29 @@ _infer_failover_tier = rds_exec.infer_failover_tier
 _rmtree_quiet = rds_exec.rmtree_quiet
 
 
+def resolve_colab_hub_dir(override: Path | str | None = None, *, profile: dict[str, Any] | None = None) -> Path:
+    """Single source of truth for Colab Hub state dir across colab_hub, compute_fleet, doctor, and research_hub."""
+    if override:
+        return Path(override).expanduser().resolve()
+    env_dir = (os.environ.get("COLAB_HUB_DIR") or os.environ.get("COLAB_HUB_HOME") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    prof = profile if isinstance(profile, dict) else load_profile()
+    prof_dir = str((prof or {}).get("colab_hub_dir") or "").strip()
+    if prof_dir:
+        return Path(prof_dir).expanduser().resolve()
+    return (Path.home() / ".colab-hub").resolve()
+
+
+def _attach_exec_meta(proc: subprocess.CompletedProcess[str], *, requested_model: str, actual_model: str, attempts: int, backend: str) -> subprocess.CompletedProcess[str]:
+    for k, v in (("requested_model", requested_model), ("actual_model", actual_model), ("attempts", attempts), ("backend", backend)):
+        try:
+            setattr(proc, k, v)
+        except Exception:
+            pass
+    return proc
+
+
 def run_agent_exec(
     cmd: list[str],
     *,
@@ -648,7 +675,7 @@ def run_agent_exec(
     sandbox: str = "read-only",
     out_file: Path,
     timeout: float | int | None = DEFAULT_EXEC_TIMEOUT,
-    idle_timeout: float | int | None = DEFAULT_IDLE_TIMEOUT,
+    idle_timeout: Any = rds_exec.UNSET_IDLE_TIMEOUT,
     runner=None,
     backend: str | None = None,
     max_failovers: int = 2,
@@ -657,35 +684,55 @@ def run_agent_exec(
     """Execute a prepared CLI command or OpenAI-compatible HTTP fallback with streaming idle watchdog & 429 failover."""
     eff_runner = subprocess.run if runner is None else runner
     active = backend or detect_provider_backend()
+    req_model = (model or "").strip()
     if active == "openai-http" and eff_runner is subprocess.run:
+        idle_explicit_http = idle_timeout is not rds_exec.UNSET_IDLE_TIMEOUT
         http_to = (
-            timeout
+            float(timeout)
             if (timeout is not None and float(timeout) > 0)
-            else (idle_timeout if (idle_timeout is not None and float(idle_timeout) > 0) else None)
+            else rds_exec.effective_idle_timeout(req_model, idle_timeout, timeout, explicit=idle_explicit_http)
         )
-        return _run_openai_http(prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=http_to)
+        proc = _run_openai_http(prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=http_to)
+        actual_http = str(getattr(proc, "actual_model", "") or req_model)
+        return _attach_exec_meta(proc, requested_model=req_model, actual_model=actual_http, attempts=1, backend=active)
     call_kwargs = dict(run_kwargs)
     if cwd and Path(cwd).is_dir():
         call_kwargs.setdefault("cwd", str(cwd))
 
-    cur_cmd, cur_model = list(cmd), (model or "").strip()
+    cur_cmd, cur_model = list(cmd), req_model
     tried: set[str] = {cur_model.lower()} if cur_model else set()
     qr = _quota_router_mod()
     prof = load_profile()
     use_watchdog = eff_runner is _REAL_SUBPROCESS_RUN
+    has_wall = timeout is not None and float(timeout) > 0
+    deadline = (time.monotonic() + float(timeout)) if has_wall else None
+    idle_explicit = idle_timeout is not rds_exec.UNSET_IDLE_TIMEOUT
+    executed_attempts = 0
+    last_executed_model = req_model
+    proc: subprocess.CompletedProcess[str] | None = None
 
     for attempt in range(max(0, int(max_failovers)) + 1):
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0 and executed_attempts > 0:
+                break
+            att_timeout: float | int | None = max(0.05, rem)
+        else:
+            att_timeout = timeout
+        executed_attempts += 1
+        last_executed_model = cur_model
         if use_watchdog:
+            eff_idle = rds_exec.effective_idle_timeout(cur_model, idle_timeout, att_timeout, explicit=idle_explicit)
             proc = run_subprocess_with_watchdog(
                 cur_cmd,
                 input_text=prompt,
-                timeout=timeout,
-                idle_timeout=idle_timeout,
+                timeout=att_timeout,
+                idle_timeout=eff_idle,
                 heartbeat_files=(out_file,),
                 **call_kwargs,
             )
         else:
-            eff_to = None if (timeout is not None and float(timeout) <= 0) else timeout
+            eff_to = None if (att_timeout is not None and float(att_timeout) <= 0) else att_timeout
             proc = eff_runner(cur_cmd, input=prompt, timeout=eff_to, **call_kwargs)
         if active == "claude" and proc.returncode == 0 and not out_file.is_file():
             stdout_txt = getattr(proc, "stdout", None) or ""
@@ -693,18 +740,20 @@ def run_agent_exec(
                 out_file.parent.mkdir(parents=True, exist_ok=True)
                 out_file.write_text(stdout_txt, encoding="utf-8")
         if proc.returncode == 0 or qr is None or attempt >= max_failovers:
-            return proc
+            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
         err_text = f"{getattr(proc, 'stderr', '') or ''}\n{getattr(proc, 'stdout', '') or ''}"
         if not qr.is_rate_limit_error(err_text):
-            return proc
+            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
         if cur_model:
             qr.record_rate_limit(cur_model, reason=err_text.strip()[:120])
         if not isinstance(prof.get("quota_pools"), dict) or not prof["quota_pools"]:
-            return proc
+            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
+        if deadline is not None and (deadline - time.monotonic()) <= 0.1:
+            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
         tier = _infer_failover_tier(cur_model, sandbox, prof)
         nxt = qr.select_model(f"auto:{tier}", exclude=tried, profile=prof, allow_network=False).get("selected")
-        if not nxt or nxt.lower() in tried:
-            return proc
+        if not nxt or nxt.lower() in tried or (deadline is not None and (deadline - time.monotonic()) <= 0.1):
+            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
         print(f"[quota-failover] {cur_model or 'default'} -> {nxt} (rate limit/429)", file=sys.stderr)
         tried.add(nxt.lower())
         cur_model = nxt
@@ -713,4 +762,5 @@ def run_agent_exec(
             out_file.unlink(missing_ok=True)
         except OSError:
             pass
-    return proc
+    assert proc is not None
+    return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)

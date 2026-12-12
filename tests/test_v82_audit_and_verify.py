@@ -239,7 +239,7 @@ def test_audit_figure_excess_margin_and_seal_eval_hash_and_stage_timer(tmp_path)
         tmp_path / "run1", run_id="r1", proposition="P1", pass_line="r2>=0.9", falsify_line="r2<0.7",
         repo_root=tmp_path, eval_files=[ev],
     )
-    assert sealed["payload"]["eval_hash"] and len(sealed["payload"]["eval_hash"]) == 16
+    assert sealed["payload"]["eval_hash"] and len(sealed["payload"]["eval_hash"]) == 64
     assert program.verify_run_spec(tmp_path / "run1")["ok"] is True
 
     # 3. stage_timer & summarize_stage_timings + micro bench

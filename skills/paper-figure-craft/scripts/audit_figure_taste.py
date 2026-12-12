@@ -219,7 +219,28 @@ def _parse_svg_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 _HTML_PAGE_W_RE = re.compile(r"(?:@page\s*\{[^}]*size\s*:|body\s*\{[^}]*width\s*:)\s*([0-9]+(?:\.[0-9]+)?)\s*(cm|mm|in|pt|px)", re.I)
 _HTML_SVG_BLOCK_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.I)
-_HTML_RASTER_CSS_RE = re.compile(r"(?:box-shadow|text-shadow|filter)\s*:\s*(?!none\b)[^;\"}]+|opacity\s*:\s*0(?:\.[0-8]\d*|\.9[0-8]\d*)?\b", re.I)
+_HTML_SHADOW_FILTER_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:box-shadow|text-shadow|filter)\s*:\s*(?!none(?:\s*!important)?\s*(?:[;\"'}]|$))[^\s;\"'}][^;\"'}]*",
+    re.I,
+)
+_HTML_OPACITY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])opacity\s*:\s*([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*(%?)",
+    re.I,
+)
+
+
+def _has_raster_css(no_html_cmt: str) -> bool:
+    cleaned = re.sub(r"/\*[\s\S]*?\*/", "", no_html_cmt)
+    if _HTML_SHADOW_FILTER_RE.search(cleaned):
+        return True
+    for raw_v, pct in _HTML_OPACITY_RE.findall(cleaned):
+        try:
+            v = float(raw_v) / (100.0 if pct else 1.0)
+        except ValueError:
+            continue
+        if 0.0 <= v < 1.0 - 1e-9:
+            return True
+    return False
 _HTML_PAINT_ORDER_RE = re.compile(r"paint-order\s*[:=]\s*[\"']?[^;\"'>]*stroke", re.I)
 
 
@@ -245,7 +266,7 @@ def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     svg_scales: list[float] = []
     has_pattern = False
     has_paint_order = bool(_HTML_PAINT_ORDER_RE.search(no_cmt))
-    has_raster_css = bool(_HTML_RASTER_CSS_RE.search(no_cmt))
+    has_raster_css = _has_raster_css(no_cmt)
     has_gray_text = False
     first_svg_stats: dict[str, Any] = {}
     for m in _HTML_SVG_BLOCK_RE.finditer(no_cmt):
@@ -468,6 +489,84 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
                     placed.append((ast.unparse(node.func.value) if isinstance(node.func, ast.Attribute) else "", float(xv), float(yv), str(_eval_py_val(kws.get("ha") or kws.get("horizontalalignment"), sc) or "left"), str(_eval_py_val(kws.get("va") or kws.get("verticalalignment"), sc) or "baseline"), ast.unparse(kws["transform"]) if "transform" in kws else "", tv.strip()))
             for i, (r1, x1, y1, ha1, va1, tf1, t1) in enumerate(placed):
                 issues.extend(f"overlap: coincident text '{t1[:24]}' <-> '{t2[:24]}' at ({x1:g}, {y1:g})" for r2, x2, y2, ha2, va2, tf2, t2 in placed[i + 1:] if (r1, ha1, va1, tf1) == (r2, ha2, va2, tf2) and abs(x1 - x2) < 1e-6 and abs(y1 - y2) < 1e-6)
+            # AST-based 3D plot_surface zorder gate (immune to comments, strings, unused imports, uncalled defs, and dead branches like `if False:`)
+            zorder_helpers: set[str] = set()
+            def _walk_live_stmts(stmts: list[ast.stmt]):
+                for st in stmts:
+                    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    if isinstance(st, ast.If):
+                        if isinstance(st.test, ast.Constant):
+                            yield from _walk_live_stmts(st.body if bool(st.test.value) else st.orelse)
+                        else:
+                            yield st.test
+                            yield from _walk_live_stmts(st.body)
+                            yield from _walk_live_stmts(st.orelse)
+                        continue
+                    if isinstance(st, ast.While):
+                        if isinstance(st.test, ast.Constant) and not bool(st.test.value):
+                            yield from _walk_live_stmts(st.orelse)
+                        else:
+                            yield st.test
+                            yield from _walk_live_stmts(st.body)
+                            yield from _walk_live_stmts(st.orelse)
+                        continue
+                    if isinstance(st, (ast.For, ast.AsyncFor)):
+                        yield st.iter
+                        yield from _walk_live_stmts(st.body)
+                        yield from _walk_live_stmts(st.orelse)
+                        continue
+                    if isinstance(st, (ast.With, ast.AsyncWith)):
+                        for it in st.items:
+                            yield it.context_expr
+                        yield from _walk_live_stmts(st.body)
+                        continue
+                    if isinstance(st, ast.Try):
+                        yield from _walk_live_stmts(st.body)
+                        for h in st.handlers:
+                            yield from _walk_live_stmts(h.body)
+                        yield from _walk_live_stmts(st.orelse)
+                        yield from _walk_live_stmts(st.finalbody)
+                        continue
+                    yield st
+            def _stmts_fix_zorder(stmts: list[ast.stmt], helpers: set[str]) -> bool:
+                for live_node in _walk_live_stmts(stmts):
+                    for n in ast.walk(live_node):
+                        if isinstance(n, ast.Call):
+                            c = n.func.attr if isinstance(n.func, ast.Attribute) else (n.func.id if isinstance(n.func, ast.Name) else "")
+                            if c == "style_3d_manifold_axes" or c in helpers:
+                                return True
+                            if any(kw.arg == "computed_zorder" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in n.keywords):
+                                return True
+                        elif isinstance(n, ast.Assign):
+                            if isinstance(n.value, ast.Constant) and n.value.value is False and any(isinstance(t, ast.Attribute) and t.attr == "computed_zorder" for t in n.targets):
+                                return True
+                return False
+            fn_defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            for _ in range(3):
+                for fd in fn_defs:
+                    if fd.name not in zorder_helpers and _stmts_fix_zorder(fd.body, zorder_helpers):
+                        zorder_helpers.add(fd.name)
+            def _stmts_has_3d_surface(stmts: list[ast.stmt]) -> tuple[bool, bool]:
+                h3 = hs = False
+                for live_node in _walk_live_stmts(stmts):
+                    for n in ast.walk(live_node):
+                        if isinstance(n, ast.Call):
+                            c = n.func.attr if isinstance(n.func, ast.Attribute) else (n.func.id if isinstance(n.func, ast.Name) else "")
+                            if c == "plot_surface":
+                                hs = True
+                            if c == "Axes3D" or any(kw.arg == "projection" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() == "3d" for kw in n.keywords):
+                                h3 = True
+                return h3, hs
+            mod_3d, mod_surf = _stmts_has_3d_surface(tree.body)
+            any_3d = mod_3d or any(_stmts_has_3d_surface(fd.body)[0] for fd in fn_defs)
+            unfixed_3d = (mod_surf and any_3d and not _stmts_fix_zorder(tree.body, zorder_helpers))
+            for fd in fn_defs:
+                f3, fs = _stmts_has_3d_surface(fd.body)
+                if fs and (f3 or any_3d) and not _stmts_fix_zorder(fd.body, zorder_helpers):
+                    unfixed_3d = True
+            if unfixed_3d:
+                issues.append("mplot3d_zorder_occlusion: 3D plot_surface without computed_zorder=False buries foreground curves/labels behind the surface; call style_3d_manifold_axes(ax) or set ax.computed_zorder = False")
     elif suffix == ".svg":
         if (sizes := [float(n["explicit_font_size"]) for n in nodes if _is_num(n.get("explicit_font_size"))]) and min(sizes) < 7.0:
             issues.append(f"tiny_font_pt: SVG font-size={min(sizes):g} < 7pt print legibility floor")
@@ -544,6 +643,142 @@ def _inspect_png_pixels(arr: Any) -> tuple[dict[str, Any], list[str], list[str]]
     return {"width": int(w), "height": int(h), "aspect": round(w / max(1, h), 3), "ink_ratio": round(float((~is_white).mean()), 4), "border_white_ratio": round(border_white, 4), "rim_ink_max": round(rim_ink, 4)}, blocking, warnings
 
 
+def _detect_pdf_text_occlusion(sib_pdf: Path | None, arr: Any) -> list[str]:
+    """Detect text spans partially buried behind 3D surfaces or intersecting marks via sibling PDF bboxes on rendered PNG."""
+    if sib_pdf is None or not sib_pdf.is_file():
+        return []
+    try:
+        import fitz  # type: ignore
+    except ImportError:
+        return []
+    _np, _ = _ensure_img_deps()
+    if _np is None:
+        return []
+    issues: list[str] = []
+    rgb = arr[:, :, :3].astype(_np.float32) / 255.0
+    h, w, _ = rgb.shape
+    try:
+        doc = fitz.open(str(sib_pdf))
+        if len(doc) == 0:
+            doc.close()
+            return []
+        page = doc[0]
+        pr = page.rect
+        if pr.width <= 0 or pr.height <= 0:
+            doc.close()
+            return []
+        sx, sy = w / float(pr.width), h / float(pr.height)
+        for b in page.get_text("dict").get("blocks", []):
+            for line in b.get("lines", []):
+                for sp in line.get("spans", []):
+                    txt = str(sp.get("text") or "").strip()
+                    if len(txt) < 4:
+                        continue
+                    x0, y0, x1, y1 = sp["bbox"]
+                    px0, py0 = max(0, int(x0 * sx) - 2), max(0, int(y0 * sy) - 2)
+                    px1, py1 = min(w, int(x1 * sx) + 2), min(h, int(y1 * sy) + 2)
+                    if px1 - px0 < 12 or py1 - py0 < 6:
+                        continue
+                    patch = rgb[py0:py1, px0:px1]
+                    ring = _np.concatenate([patch[0, :], patch[-1, :], patch[:, 0], patch[:, -1]], axis=0)
+                    rlum = 0.2126 * ring[:, 0] + 0.7152 * ring[:, 1] + 0.0722 * ring[:, 2]
+                    rcmax = ring.max(axis=1)
+                    rsat = _np.divide(rcmax - ring.min(axis=1), rcmax, out=_np.zeros(len(ring)), where=rcmax > 1e-6)
+                    ring_nonwhite = float(((rlum < 0.92) | (rsat > 0.12)).mean())
+                    lum = 0.2126 * patch[:, :, 0] + 0.7152 * patch[:, :, 1] + 0.0722 * patch[:, :, 2]
+                    ph, pw = lum.shape
+                    best_bg, best_ink, obliterated = 0.0, 0.0, False
+                    # Detect inverted polarity (clean light text on uniform dark background/bar -> 0% FP on white-on-black labels; requires BOTH axes dark-uniform so left/right black covers stay normal polarity)
+                    is_inv_dark = (
+                        float(_np.median(lum)) < 0.45
+                        and float(_np.percentile(lum, 10, axis=1).max() - _np.percentile(lum, 10, axis=1).min()) < 0.14
+                        and float(_np.percentile(lum, 10, axis=0).max() - _np.percentile(lum, 10, axis=0).min()) < 0.14
+                    )
+                    bg_q, ink_q = (8, 99) if is_inv_dark else (92, 1)
+                    # 1. Translucent ink-washout: filter strictly to rows/cols carrying actual ink (excludes i-dot/ascender gaps -> 0% FP on gradients)
+                    row_has_ink = _np.abs(_np.percentile(lum, bg_q, axis=1) - _np.percentile(lum, ink_q, axis=1)) > 0.10
+                    col_has_ink = _np.abs(_np.percentile(lum, bg_q, axis=0) - _np.percentile(lum, ink_q, axis=0)) > 0.10
+                    for axis, mask_ink, min_cnt in ((1, row_has_ink, 3), (0, col_has_ink, 6)):
+                        sub = lum[mask_ink, :] if axis == 1 else lum[:, mask_ink]
+                        if sub.shape[0 if axis == 1 else 1] < 2 * min_cnt:
+                            continue
+                        bg_prof = _np.percentile(sub, bg_q, axis=axis)
+                        if float(bg_prof.max() - bg_prof.min()) < 0.16:
+                            continue
+                        mid = 0.5 * float(bg_prof.max() + bg_prof.min())
+                        m_lo, m_hi = bg_prof < mid, bg_prof >= mid
+                        if int(m_lo.sum()) < min_cnt or int(m_hi.sum()) < min_cnt:
+                            continue
+                        lo = sub[m_lo, :] if axis == 1 else sub[:, m_lo]
+                        hi = sub[m_hi, :] if axis == 1 else sub[:, m_hi]
+                        d_bg = abs(float(_np.percentile(hi, bg_q)) - float(_np.percentile(lo, bg_q)))
+                        d_ink = abs(float(_np.percentile(hi, ink_q)) - float(_np.percentile(lo, ink_q)))
+                        if d_bg >= 0.16:
+                            best_bg = max(best_bg, d_bg)
+                            best_ink = max(best_ink, d_ink)
+                    # 2. Opaque slab obliteration with 0px surviving-row contact + heavy x-height core-swallow (skip uniform dark inverted-polarity cards)
+                    if not is_inv_dark:
+                        w0, w1 = max(0, int(0.04 * pw)), min(pw, max(int(0.96 * pw), int(0.04 * pw) + 8))
+                        body_sub = lum[:, w0:w1]
+                        h_slab_min = max(6, int(0.12 * body_sub.shape[1]))
+                        xc0, xc1 = int(0.44 * ph), max(int(0.72 * ph), int(0.44 * ph) + 3)
+                        uc0, uc1 = int(0.29 * ph), max(int(0.41 * ph), int(0.29 * ph) + 2)
+                        has_upper = bool(re.search(r"[A-Z0-9bdfhijklt%!?]", txt))
+                        for axis, slab_min in ((1, 2), (0, h_slab_min)):
+                            n = body_sub.shape[0 if axis == 1 else 1]
+                            if n < slab_min + 3:
+                                continue
+                            ob_bg = _np.percentile(body_sub, 92, axis=axis)
+                            d1 = _np.abs(ob_bg[1:] - ob_bg[:-1])
+                            for k_edge in _np.flatnonzero(d1 >= 0.14):
+                                ki = int(k_edge)
+                                cands = (
+                                    (ki, "after", ki + 1, min(n, ki + 1 + slab_min) if axis == 1 else n, ki + 2, min(n, ki + 2 + slab_min) if axis == 1 else n, 0, ki + 1),
+                                    (ki + 1, "before", max(0, ki + 1 - slab_min) if axis == 1 else 0, ki + 1, max(0, ki - slab_min) if axis == 1 else 0, ki, ki + 1, n),
+                                )
+                                for s_idx, sdir, sl0, sl1, al0, al1, ss0, ss1 in cands:
+                                    surv_touch = body_sub[s_idx : s_idx + 1, :] if axis == 1 else body_sub[:, max(0, s_idx - 1) : min(n, s_idx + 2)]
+                                    surv_all = body_sub[ss0:ss1, :] if axis == 1 else body_sub[:, ss0:ss1]
+                                    if surv_all.size == 0:
+                                        continue
+                                    touch_has_ink = float(_np.percentile(surv_touch, 95) - _np.percentile(surv_touch, 1)) >= 0.35
+                                    core_swallowed = False
+                                    if axis == 1 and not touch_has_ink and float(_np.percentile(surv_all, 95) - float(surv_all.min())) >= 0.35:
+                                        slab_span = (ki + 1, n) if sdir == "after" else (0, ki + 1)
+                                        bands = [(xc0, xc1)] + ([(uc0, uc1)] if (has_upper and sdir == "before") else [])
+                                        for b_lo, b_hi in bands:
+                                            ov = max(0, min(slab_span[1], b_hi) - max(slab_span[0], b_lo))
+                                            if ov >= 0.70 * max(1, b_hi - b_lo):
+                                                core_reg = body_sub[max(slab_span[0], b_lo) : min(slab_span[1], b_hi), :]
+                                                if core_reg.size and float(_np.percentile(core_reg, 92)) < 0.90 and float(_np.percentile(core_reg, 95) - _np.percentile(core_reg, 5)) < 0.08:
+                                                    core_swallowed = True
+                                                    break
+                                    if not (touch_has_ink or core_swallowed):
+                                        continue
+                                    surv_bg = float(_np.percentile(surv_all, 92))
+                                    surv_med = float(_np.median(surv_all))
+                                    for b0, b1 in ((sl0, sl1), (al0, al1)):
+                                        if (b1 - b0) < slab_min:
+                                            continue
+                                        slab = body_sub[b0:b1, :] if axis == 1 else body_sub[:, b0:b1]
+                                        slab_flat = float(_np.percentile(slab, 95) - _np.percentile(slab, 5))
+                                        slab_bg = float(_np.percentile(slab, 92))
+                                        if slab_bg < 0.90 and slab_flat < 0.08 and abs(surv_bg - slab_bg) >= 0.16 and abs(surv_med - slab_bg) >= 0.16:
+                                            best_bg = max(best_bg, abs(surv_bg - slab_bg))
+                                            obliterated = True
+                                            break
+                                    if obliterated:
+                                        break
+                                if obliterated:
+                                    break
+                    if best_bg >= 0.16 and (best_ink >= 0.14 or obliterated):
+                        issues.append(f"text_occluded_by_mark: label {txt[:28]!r} is partially buried behind a surface/mark (ring={ring_nonwhite:.2f}, bg_delta={best_bg:.2f}, ink_delta={best_ink:.2f}); raise zorder or add white halo")
+        doc.close()
+    except Exception:
+        return []
+    return issues
+
+
 def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False, views_dir: str | Path | None = None) -> dict[str, Any]:
     """Run deterministic physical & contract defect checks on a figure PNG + optional source."""
     img_p = Path(image_path)
@@ -564,7 +799,7 @@ def audit_figure(image_path: str | Path, source_path: str | Path | None = None, 
     ascii_hits = _detect_ascii_math(nodes)
     sib_pdf = img_p.with_suffix(".pdf") if img_p.with_suffix(".pdf").is_file() else None
     pdf_byte_issues = _inspect_pdf_bytes(sib_pdf, allow_cjk=allow_cjk)
-    geom_issues = (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else []) + (_detect_pdf_geometry_issues(sib_pdf) if sib_pdf else []) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages, src_stats=src_stats)
+    geom_issues = (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else []) + (_detect_pdf_geometry_issues(sib_pdf) if sib_pdf else []) + _detect_pdf_text_occlusion(sib_pdf, arr) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages, src_stats=src_stats)
     if src_p is None:
         warnings.append("no_source: no --source or sibling .py/.tex/.svg/.html found; ran PNG pixel checks only")
     elif src_p.suffix.lower() == ".py" and "savefig" in (py_txt := src_p.read_text(encoding="utf-8", errors="ignore")) and not re.search(r"font\.(?:sans-serif|serif|family)|apply_nature_rcparams|rcParams|style", py_txt):

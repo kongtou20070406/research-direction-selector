@@ -123,7 +123,7 @@ def check_pdf_readability(
                     is_wall = (
                         equiv_lines > 7.5
                         or parens >= 6
-                        or (not is_table and nums >= 10)
+                        or (not is_table and nums >= 10 and equiv_lines > 2.5)
                         or (equiv_lines > 5.0 and (parens >= 4 or (not is_table and nums >= 6)))
                     )
                     if is_wall:
@@ -154,7 +154,7 @@ def check_pdf_readability(
                             if _BADGE_RE.match(st):
                                 badge_hits.append(st)
                             sz = float(sp.get("size", 10.0))
-                            if len(st) >= 4 and re.search(r"[A-Za-z]{3,}", st) and not st.startswith("http"):
+                            if len(st) >= 3 and re.search(r"[A-Za-z]{3,}", st) and not st.startswith("http"):
                                 if sz < 4.0:
                                     micro_50 += 1
                                 elif sz < 5.0:

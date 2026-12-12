@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -42,12 +45,9 @@ def _load_gate_mod(name: str):
 
 def _check_skills() -> tuple[str, str]:
     try:
-        old_argv = sys.argv
-        try:
-            sys.argv = ["sync_skills.py", "status"]
-            rc = int(sync_skills.main() or 0)
-        finally:
-            sys.argv = old_argv
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = int(sync_skills.status() or 0)
         return ("OK", "installed links and copies match") if rc == 0 else ("WARN", "skill mirrors out of sync; run `rds sync`")
     except SystemExit as exc:
         return ("OK", "installed links and copies match") if int(exc.code or 0) == 0 else ("WARN", "skill mirrors out of sync")
@@ -57,8 +57,8 @@ def _check_skills() -> tuple[str, str]:
 
 def _check_routes() -> tuple[str, str]:
     try:
-        rc = check_routes.main(["--repo-only"])
-        return ("OK", "repo link and path checks passed") if rc == 0 else ("FAIL", "route/contract check failed")
+        errs = check_routes.run_checks()
+        return ("OK", "repo link and path checks passed") if not errs else ("FAIL", f"{len(errs)} route/contract error(s): {errs[0][:90]}")
     except Exception as exc:
         return ("FAIL", str(exc))
 
@@ -111,7 +111,6 @@ def _check_frontier() -> tuple[str, str]:
 
 
 def _check_upgrade() -> tuple[str, str]:
-    rds_profile.auto_upgrade_profile_if_safe()
     upg = rds_profile.check_upgrade_reinit()
     if upg.get("requires_human"):
         return ("WARN", f"{upg['reason']} — guide user through delta re-init (`{upg['apply_cmd']}`)")
@@ -120,12 +119,35 @@ def _check_upgrade() -> tuple[str, str]:
     return ("OK", f"v{upg['installed_version']} (profile={upg['profile_version'] or 'none'})")
 
 
-def _check_tasks(*, skip: bool = False) -> tuple[str, str]:
+def _check_tasks(*, skip: bool = False, probe_gpuhub_fn=None) -> tuple[str, str]:
     if skip:
         return ("OK", "skipped (--no-tasks)")
-    hub_dir = Path(rds_profile.profile_str("colab_hub_dir", "") or (Path.home() / ".colab-hub"))
+    hub_dir = rds_profile.resolve_colab_hub_dir()
     pid_file = hub_dir / "daemon.pid"
-    return ("OK", f"colab hub dir={hub_dir.name}, daemon_pid={'present' if pid_file.is_file() else 'none'}")
+    parts = [f"colab hub dir={hub_dir.name}, daemon_pid={'present' if pid_file.is_file() else 'none'}"]
+    status = "OK"
+    try:
+        import rds_gpuhub
+
+        gh_bin = rds_gpuhub.find_gpuctl()
+        gh_cfg = rds_gpuhub.resolve_gpuhub_config()
+        if probe_gpuhub_fn is not None or gh_bin or gh_cfg["url"]:
+            st = (probe_gpuhub_fn or rds_gpuhub.probe_gpuhub)()
+            if st.get("authenticated") and st.get("reachable"):
+                free_tot = sum(int(c.get("free") or 0) for c in (st.get("classes") or []) if c.get("window_open"))
+                spct = st.get("storage_used_pct")
+                sp = f", storage {spct}%" if isinstance(spct, (int, float)) else ""
+                parts.append(f"gpuhub=OK ({st.get('user') or 'signed-in'}, {free_tot} free GPUs{sp})")
+            elif st.get("installed") and not st.get("authenticated"):
+                status = "WARN"
+                parts.append(f"gpuhub=LOGIN_REQUIRED (`gpuctl login --url {gh_cfg['url'] or '<URL>'}`)")
+            else:
+                status = "WARN"
+                parts.append(f"gpuhub=UNREACHABLE ({str(st.get('error') or 'probe failed')[:60]})")
+    except Exception as exc:
+        status = "WARN"
+        parts.append(f"gpuhub=ERROR ({str(exc)[:60]})")
+    return (status, " | ".join(parts))
 
 
 def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> list[tuple[str, str, str]]:

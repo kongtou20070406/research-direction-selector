@@ -17,8 +17,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -194,24 +196,17 @@ def _call_llm_text(
         except (OSError, ValueError, urllib.error.URLError) as exc:
             return "", f"{type(exc).__name__}: {exc}"
     if transport == "agent_cli":
-        out_p = cwd / ".rds" / "_worker_tmp.txt"
-        out_p.parent.mkdir(parents=True, exist_ok=True)
         try:
-            cmd = rds_profile.build_codex_exec_cmd(cwd=cwd, model=model, sandbox="read-only", out_file=out_p, ephemeral=True)
-            proc = rds_profile.run_agent_exec(
-                cmd,
-                prompt=prompt,
-                cwd=cwd,
-                model=model,
-                sandbox="read-only",
-                out_file=out_p,
-                timeout=timeout,
-            )
-            txt = out_p.read_text(encoding="utf-8-sig", errors="replace") if out_p.is_file() else (proc.stdout or "")
-            out_p.unlink(missing_ok=True)
-            if proc.returncode == 0 and txt.strip():
-                return txt, ""
-            return "", (proc.stderr or f"exit {proc.returncode}")[:300]
+            with tempfile.TemporaryDirectory(prefix="rds_fw_") as td:
+                out_p = Path(td) / "worker_reply.txt"
+                cmd = rds_profile.build_codex_exec_cmd(cwd=cwd, model=model, sandbox="read-only", out_file=out_p, ephemeral=True)
+                proc = rds_profile.run_agent_exec(
+                    cmd, prompt=prompt, cwd=cwd, model=model, sandbox="read-only", out_file=out_p, timeout=timeout,
+                )
+                txt = out_p.read_text(encoding="utf-8-sig", errors="replace") if out_p.is_file() else (proc.stdout or "")
+                if proc.returncode == 0 and txt.strip():
+                    return txt, ""
+                return "", (proc.stderr or f"exit {proc.returncode}")[:300]
         except Exception as exc:
             return "", str(exc)[:300]
     return "", ""
@@ -241,7 +236,7 @@ def _last_path(root: Path, kind: str) -> Path:
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     os.replace(tmp, path)
 
@@ -331,26 +326,36 @@ def digest_frontier(
             parsed = parsed["papers"]
         if isinstance(parsed, list):
             by_id = {rds_frontier.normalize_paper_id(str(p.get("id") or "")): p for p in unseen}
+            def _clean_ids(txt: str) -> str:
+                return rds_frontier._ARXIV_ID_RE.sub(
+                    lambda m: m.group(0) if f"arxiv:{m.group(1)}" in by_id else "[unverified-ref]",
+                    txt or "",
+                )
+            seen_dig: set[str] = set()
             for item in parsed:
                 if not isinstance(item, dict):
                     continue
                 pid = str(item.get("id") or "").strip()
-                orig = by_id.get(rds_frontier.normalize_paper_id(pid), {})
-                title = str(item.get("title") or orig.get("title") or "").strip()
-                finding = str(item.get("finding") or "").strip()
+                norm_pid = rds_frontier.normalize_paper_id(pid)
+                orig = by_id.get(norm_pid)
+                if orig is None or norm_pid in seen_dig:
+                    continue
+                seen_dig.add(norm_pid)
+                title = str(orig.get("title") or "").strip()
+                finding = _clean_ids(str(item.get("finding") or "").strip())
                 if not title or not finding:
                     continue
                 impact = str(item.get("impact") or "anchor").strip().lower()
                 if impact not in rds_frontier.VALID_IMPACTS:
                     impact = "anchor"
                 digested.append({
-                    "id": pid or str(orig.get("id") or title[:40]),
+                    "id": str(orig.get("id") or norm_pid),
                     "title": title,
-                    "date": str(item.get("date") or orig.get("date") or _dt.date.today().isoformat())[:10],
-                    "url": str(item.get("url") or orig.get("url") or ""),
+                    "date": str(orig.get("date") or _dt.date.today().isoformat())[:10],
+                    "url": str(orig.get("url") or ""),
                     "track": eff_track,
                     "impact": impact,
-                    "mechanism": str(item.get("mechanism") or "")[:120],
+                    "mechanism": _clean_ids(str(item.get("mechanism") or ""))[:120],
                     "finding": finding[:240],
                 })
         else:
@@ -434,14 +439,25 @@ def digest_timeline(
     }
     llm_error = ""
     if events:
+        ext_papers = [e for e in events if e.get("source") == "external_frontier"]
+        int_events = [e for e in events if e.get("source") != "external_frontier"]
         prompt = (
-            "Synthesize this rolling dual-track research timeline (external papers + internal results/pivots).\n"
+            "Synthesize this rolling dual-track research timeline with STRICT separation between "
+            "external_papers (other authors' arXiv papers) and internal_events (our own milestones/jobs/artifacts).\n"
+            "Strict anti-hallucination rules:\n"
+            "  1. NEVER report external_papers as our project's own pivot, shift, or experimental finding; "
+            "label external findings explicitly as external papers.\n"
+            "  2. Colab job rows (`source: \"colab\"`) only contain queue status / exit codes (`runner exited 0`, `salvaged`, `queued`), "
+            "NOT evaluation metrics. NEVER claim runs are \"unvalidated\" or invent metric failures solely from exit codes.\n"
+            "  3. Do NOT conflate distinct job/track families (e.g. Track-A language runs vs Track-B control runs) "
+            "even if they share a repository label.\n"
             "Return ONLY a JSON object with exact keys:\n"
-            "  \"headline\": 1-sentence <=120-char summary of the single biggest shift;\n"
-            "  \"counter_intuitive\": array of <=3 concise bullets highlighting prior-overturning findings;\n"
-            "  \"collisions\": array of <=3 concise alerts on external paper overlap or internal reinvention risks;\n"
-            "  \"next_checks\": array of <=3 concrete falsifiable next checks.\n\n"
-            f"Events:\n{json.dumps(events, ensure_ascii=False, indent=2)}\n"
+            "  \"headline\": 1-sentence <=120-char summary grounded ONLY in internal_events if present, otherwise explicitly prefixed with `[External]`;\n"
+            "  \"counter_intuitive\": array of <=3 concise bullets highlighting verified prior-overturning findings (mark `[External]` if from external_papers);\n"
+            "  \"collisions\": array of <=3 concise alerts on genuine mechanism-level overlap between external_papers and internal_events (empty if none);\n"
+            "  \"next_checks\": array of <=3 concrete falsifiable next checks grounded in actual open gaps.\n\n"
+            f"internal_events:\n{json.dumps(int_events, ensure_ascii=False, indent=2)}\n\n"
+            f"external_papers:\n{json.dumps(ext_papers, ensure_ascii=False, indent=2)}\n"
         )
         raw_txt = ""
         if llm_caller is not None:

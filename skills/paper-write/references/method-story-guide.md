@@ -6,7 +6,7 @@ On-demand guide for manuscripts presenting a concrete method (architecture, oper
 
 Every exposition rule carries an explicit scope so discovery-oriented criteria never distort a method paper:
 - **`[all]` (universal)**: Open from a concrete technical bottleneck (never a strawman), explain mechanisms in plain prose before equations, match claims strictly to verified evidence (`Claim == Evidence`), and isolate each component's causal role.
-- **`[method]` (method papers)**: Place the method name in a concise clinical title (`Name: Mechanism for Domain`), open with paradigm value and a verifiable structural failure, anchor the Abstract with 2–4 rounded headline figures, and map every component 1-to-1 to the diagnosed failure.
+- **`[method]` (method papers)**: Place the method name in a concise clinical title (`Name: Mechanism for Domain`), open with paradigm value and a verifiable structural failure, select only the abstract evidence needed to establish the central answer (no numeric quota), and map every component 1-to-1 to the diagnosed failure.
 - **`[discovery]` (discovery papers)**: Empirical-law framing, number-free abstracts, and rival-hypothesis controls govern discovery papers and must not be imposed on method papers.
 - **Scholarly register**: Exclude internal laboratory slogans, colloquialisms, and defensive self-commentary (*"not a collection of patches, but a unified axiom"*, *"zero-A, zero-B, zero-C"*). Demonstrate unity through clean structure and unified notation rather than meta-commentary.
 
@@ -20,7 +20,19 @@ When revising an existing manuscript rather than drafting from scratch, never ap
 | **Track 2 · Structural Refactor** | Method unified, but fragmented arc, mixed-purpose tables, or `subscores.novelty < 4.5` | Rebuild the Stage 0 blueprint from `RESULTS.json`; prune legacy exhibits and rewrite affected sections; clear `rds review --tier novelty` | Do not stitch local edits onto cluttered tables or legacy section structures |
 | **Track 3 · Bounded Polish** | Method & structure locked (`>= 4.5 / 6.0` baseline) and `subscores.exposition < 4.5` | Max 2 rounds of `rds review --tier exposition`; verify against archived high-score PDF via `rds review --compare <baseline>` | Never trigger new experiments or insert defensive switches into Page 1 |
 
-**Using the Blueprint to Improve the Method**: Compressing the method into `<= 4` switch-free sentences and a 1-question-per-table exhibit skeleton exposes design bloat immediately. Any rule that requires special-case footnotes or auxiliary columns belongs in Track 1 (algorithmic simplification or removal), not prose workarounds.
+**Using the Blueprint to Improve the Method (Clean Subtraction & Method–Paper Co-Evolution)**:
+- Compressing the method into `<= 4` switch-free sentences and a 1-question-per-table exhibit skeleton exposes design bloat immediately. Default to **clean subtraction**: if an auxiliary trick or regularizer does not clearly pay its rent on the main question, remove it cleanly from the paper (keep the run in local archive/rebuttal notes rather than giving a dead scratchpad trick a main-text ablation row).
+- **Writing as a method diagnostic**: When a sentence requires an unsupported inference, identify the missing scientific link. Check first whether a narrower claim, an existing control, or a corrected derivation resolves it. If the proposed mechanism remains indistinguishable from a simpler explanation, formulate the cheapest valid discriminating probe (recording prediction, competing prediction, controlled variables, and decision line), obtain authorization before changing objectives/sampling/budgets, and update method and manuscript together.
+
+### Five Insight & Method-Diagnostic Probes
+
+| Probe | Intervention | Interpretation of Failure |
+| --- | --- | --- |
+| **Minimal counterexample** | Construct the smallest admissible case that violates the claimed implication (e.g., matched-init linear map). | Restrict the claim or revise the mechanism explanation. |
+| **Mechanism isolation** | Remove or replace the proposed operation while preserving inputs and capacity. | Reconsider whether the operation actually explains the effect; cut dead pieces outright. |
+| **Competing explanation** | Match information, resources, and protocol against the strongest simpler account (e.g., 1st-order in same subspace). | Withdraw the unsupported attribution if the accounts remain indistinguishable. |
+| **Boundary prediction** | Vary the condition that the mechanism predicts should reverse or alter its effect. | Revise the proposed dependence when the predicted pattern fails; never bury reversals in a one-line caveat. |
+| **External validity** | Repeat the decisive comparison under the intended real task conditions (checking synthetic tasks for 0-training CPU shortcuts first). | Restrict transfer claims to the exact conditions supported by evidence. |
 
 **Automated Progression, Unified Scoreboard & Controlled Rollback**: Within an approved tier, the workflow advances automatically (`revise -> verify -> page self-audit -> cold review -> compare`) and tracks a unified 1–6 `scoreboard` (`overall_score_6`, `composite_score_6`, `best_score_6`, plus separated `method` / `novelty` / `exposition` scores) across `~/.rds/review_history/`. Clearing `>= 4.5` with zero major blockers advances automatically (`method -> novelty -> exposition -> stage3_final`). If Tier 2 or Tier 3 uncovers a deeper structural or methodological flaw (`escalation_needed != none`), the loop pauses immediately (`pause_for_human_rollback`) so the author can keep the current tier or roll back explicitly (`rds review <target> --rollback tier1|tier2`).
 
@@ -106,4 +118,4 @@ Landmark method papers trace one unbroken causal line from the opening paragraph
 
 - **Optional contribution list**: A concise prose summary at the end of §1 is often cleaner than bullet items. When bullets are used, keep `<= 3` items opening with concrete claims or mechanisms (`\item \textbf{Selective state transitions.} ... (Sec. 3.1)`), never empty structural labels (`\textbf{Method.}`, `\textbf{Experiments.}`).
 - **Quarantine caveats**: Do not end the Abstract, Introduction, or Method overview with defensive disclaimers (*"However, ... remains unclear"*). State scope boundaries once in Limitations; frame open empirical questions as explicit hypotheses.
-- **Conclusion mirrors Abstract**: Three to four past-tense sentences following the Abstract's exact sequence and qualifier strength, introducing zero new numerical claims.
+- **Conclusion synthesizes resolution and boundary (never replays Abstract)**: State what the work resolves, the conditions under which that resolution holds, and any material remaining uncertainty or open question—do not replay the abstract's result inventory or introduce untested explanations.

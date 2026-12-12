@@ -64,7 +64,7 @@
         "\\b(?:polish|tighten|de-?scar|over-?defen\\w*|camera[- ]ready|final\\s+pass|read[- ]through)\\b"
       ],
       "ref": "references/writing-craft.md#calm-revision-discipline",
-      "then": "run `polish-start` silently before pure prose edits, then `polish-check --compare --json` after editing so tables/math/cites/numbers stay locked (valid rounding/ratio-to-% allowed) and present only the plain-language comparison to the researcher; never ask them to type commands.",
+      "then": "For an existing manuscript, FIRST classify into Three-Track Entry Triage via `rds review --tier all` (Track 1 method/evidence -> freeze LaTeX & clear `--tier method`; Track 2 structural -> rebuild Stage 0 blueprint & clear `--tier novelty`; Track 3 bounded polish -> only after Track 1 & 2 clear >= 4.5, run `polish-start` silently before prose edits and `polish-check --compare --json` after). Present only plain-language findings; never ask the researcher to type commands.",
       "state_trigger": "populated_manuscript",
       "cooldown_turns": 3
     }

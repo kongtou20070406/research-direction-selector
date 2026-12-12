@@ -106,7 +106,7 @@ def test_narrative_checks_toc_contrib_label_and_checklist_question():
     soup_cap = (
         r"\begin{figure}\caption{\textbf{Effective inversion.} "
         r"(a) Real 64-D manifold (official env): Top-3 SVD (99.4\% variance) forms a dome ($R^2=0.958$); "
-        r"baseline floats in 61-D noise ($0.31$--$0.53$), whereas Ours (Sub-GN) cuts MSE 4x (0.022->0.006). "
+        r"baseline floats in 61-D noise ($0.31$--$0.53$), whereas Ours (Method-X) cuts MSE 4x (0.022->0.006). "
         r"(b) Matching oracle (n=75), extreme OOD (n=45), and 50\% fault (n=30): matches on ID (86.7\% L4) "
         r"and reverses on OOD (61.9\% vs. 33.3\%) and fault (83.3\% vs. 60.0\%). "
         r"(c) Dissection (n=75): baseline (68.0\% ns) stalls while bias removal lifts SR (81.3\%->85.3\%, +3/-0).}"
@@ -198,7 +198,7 @@ def test_pdf_visual_readability_gate_positive_and_negative(tmp_path):
     page.insert_textbox(
         fitz.Rect(50, 220, 560, 390),
         "Figure 1. Effective inversion. (a) Real 64-D manifold (official env): Top-3 SVD (99.4% variance) forms a dome "
-        "(R2=0.958); baseline floats in 61-D noise (0.31-0.53), whereas Ours (Sub-GN) cuts MSE 4x (0.022->0.006). "
+        "(R2=0.958); baseline floats in 61-D noise (0.31-0.53), whereas Ours (Method-X) cuts MSE 4x (0.022->0.006). "
         "(b) Matching oracle (n=75), OOD (n=45), fault (n=30): matches ID (86.7% L4) and reverses OOD (61.9% vs. 33.3%) "
         "and fault (83.3% vs. 60.0%). (c) Dissection (n=75): baseline (68.0% ns) stalls while bias removal lifts SR "
         "(81.3%->85.3%, +3/-0) and noise removal sharpens accuracy (42.7%->52.0%, +17.3%* over baseline).",

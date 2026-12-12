@@ -114,12 +114,12 @@ def test_dev_branch_detection_and_router_session_dedup(tmp_path: Path):
 def test_chat_orphan_option_gate_positive_and_negative(tmp_path: Path):
     pc = _load_plain_check()
 
-    # Negative 1 (real-world FERN bug): "建议选 A" with zero A/B options listed -> CHAT-ORPHAN-OPTION
-    fern_bug = (
+    # Negative 1 (real-world orphan option bug): "建议选 A" with zero A/B options listed -> CHAT-ORPHAN-OPTION
+    chat_bug = (
         "第四版下一步（建议选 A，先打穿小模型再上 50M）\n"
         "- 建议：暂不急着把第四版推上 50M 烧卡，先用本地 5090 花约 6 分钟把小模型加训到 6000 步。"
     )
-    res_bug = pc.check_chat(fern_bug, max_chars=800)
+    res_bug = pc.check_chat(chat_bug, max_chars=800)
     assert any(f["code"] == "CHAT-ORPHAN-OPTION" for f in res_bug["findings"]), res_bug
 
     # Negative 2 (English): "recommend option A" with only A defined and no B -> CHAT-ORPHAN-OPTION

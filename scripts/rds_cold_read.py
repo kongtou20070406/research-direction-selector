@@ -46,17 +46,24 @@ _STACKING_RE = re.compile(
     r"(?:第二(?:互补)?骨干|再(?:加|叠)一个(?:门控|分支|模块|骨干)|256-?D\s*融合|second\s+backbone|stack\s+another\s+(?:gate|module|branch)|双流球面|球面切向门控)",
     re.I,
 )
-_UPSTREAM_SAT_RE = re.compile(r"(?:auc[^\n]{0,20}0\.99|0\.99\d\d|100\.0%[^\n]{0,40}(?:卡|停|未过|随机|0\.[012]))", re.I)
+_NEGATION_RE = re.compile(
+    r"(?:\b(?:do\s+not|don't|never|avoid|without|not\s+to|stop|refuse\s+to)\b|不要|切勿|避免|不再|拒绝|别再?)",
+    re.I,
+)
+_UPSTREAM_SAT_RE = re.compile(
+    r"(?:(?:auc|acc(?:uracy)?|f1|r\^?2|score|iou|sr|top-?1|precision|recall|上游|准确率|精度|成功率|胜率)[^\n]{0,24}0\.99\d*|100\.0%[^\n]{0,40}(?:卡|停|未过|随机|0\.[012]))",
+    re.I,
+)
+_HPARAM_NUM_RE = re.compile(r"\b(?:beta\d*|gamma|decay|momentum|ema|rho|alpha|eps(?:ilon)?)\s*=\s*0\.99\d*", re.I)
 _DOWNSTREAM_STUCK_RE = re.compile(r"(?:卡死|没过|离\s*\d+\s*目标|负增益|停滞|plateau|stuck|still\s+fails|bottleneck|失效)", re.I)
 
 
 def cold_read_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
     prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
     raw = prof.get("cold_read_challenge") if isinstance(prof.get("cold_read_challenge"), dict) else {}
-    fa = prof.get("frontier_alignment") if isinstance(prof.get("frontier_alignment"), dict) else {}
-    # 0-token deterministic trap alerts default ON; detached LLM calls default opt-in (or follow frontier_alignment).
+    # 0-token deterministic trap alerts default ON; detached LLM calls are an independent opt-in toggle.
     enabled = bool(raw.get("enabled", True))
-    auto_spawn_llm = bool(raw.get("auto_spawn_llm", fa.get("enabled", False)))
+    auto_spawn_llm = bool(raw.get("auto_spawn_llm", False))
     return {
         "enabled": enabled,
         "auto_spawn_llm": auto_spawn_llm,
@@ -161,14 +168,22 @@ def detect_tunnel_vision(
             "思考建议：在引入更重的统一封装前，先用 5 分钟切片核实：当前失效边界的第一性物理或机制原因是什么？",
         )
 
-    if (isinstance(stall_info, dict) and stall_info.get("flagged")) or _STACKING_RE.search(p_text):
+    def _match_non_negated(pat: re.Pattern[str], text: str) -> bool:
+        for m in pat.finditer(text):
+            prefix = text[max(0, m.start() - 32) : m.start()]
+            if not _NEGATION_RE.search(prefix):
+                return True
+        return False
+
+    if (isinstance(stall_info, dict) and stall_info.get("flagged")) or _match_non_negated(_STACKING_RE, p_text):
         _add(
             "STACKING_OR_STALL",
             "Stacking extra backbones/constraints or tuning stall detected before testing simpler premises.",
             "思考建议：在继续叠加模块或约束前，若去掉当前最重的前提假设（或先完成现有单模端到端错因拆解），瓶颈是否仍然存在？",
         )
 
-    if _UPSTREAM_SAT_RE.search(p_text) and _DOWNSTREAM_STUCK_RE.search(p_text):
+    p_no_hparam = _HPARAM_NUM_RE.sub(" ", p_text)
+    if _UPSTREAM_SAT_RE.search(p_no_hparam) and _DOWNSTREAM_STUCK_RE.search(p_text):
         _add(
             "UPSTREAM_DOWNSTREAM_SPLIT",
             "Upstream proxy metric looks near ceiling while downstream end-to-end target remains stuck.",
@@ -226,13 +241,18 @@ def run_cold_read_challenge(
     profile: dict[str, Any] | None = None,
     caller: Callable[..., tuple[str, str]] | None = None,
     allow_network: bool = True,
+    offline: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run a strictly zero-context Cold-Read PI review on a sterile <=1,200-char digest."""
     root = (project_root or Path.cwd()).resolve()
     prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
     det = detect_tunnel_vision(root, prompt=proposal, advisories=advisories, stall_info=stall_info)
-    target = fw.resolve_worker_target(model=model, profile=prof, allow_network=allow_network)
+    force_deterministic = bool(offline) or (not allow_network and caller is None)
+    if force_deterministic:
+        target = {"transport": "deterministic", "model": "deterministic-offline"}
+    else:
+        target = fw.resolve_worker_target(model=model, profile=prof, allow_network=allow_network)
     now_iso = _dt.datetime.now().isoformat(timespec="seconds")
     st_path = _status_path(root)
     if not dry_run:
@@ -240,7 +260,7 @@ def run_cold_read_challenge(
 
     worker_error = ""
     challenge: dict[str, Any] | None = None
-    if target.get("transport") != "deterministic" or caller is not None:
+    if not force_deterministic and (caller is not None or target.get("transport") != "deterministic"):
         cold_prompt = (
             "You are a thoughtful, zero-context Research Peer performing a 30-second COLD READ to help a scientist avoid sunk-cost tunnel vision.\n"
             "Your tone is collegial and helpful—give sharp thinking prompts that lift cognitive load, never bossy orders.\n"
@@ -302,6 +322,7 @@ def spawn_cold_read_async(
     *,
     proposal: str = "",
     profile: dict[str, Any] | None = None,
+    offline: bool = False,
     spawner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     root = (project_root or Path.cwd()).resolve()
@@ -314,6 +335,8 @@ def spawn_cold_read_async(
         return {"spawned": False, "reason": "cooldown"}
 
     cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(Path(__file__).resolve()), "--root", str(root)]
+    if offline:
+        cmd.append("--offline")
     if proposal.strip():
         cmd.extend(["--proposal", proposal.strip()[:700]])
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
@@ -495,11 +518,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"COLD READ STATUS: {out['status'].get('status', 'idle')} (verdict={out['latest'].get('challenge', {}).get('verdict', 'none')})")
         return 0
     if args.run_async:
-        res = spawn_cold_read_async(root, proposal=proposal_text)
+        res = spawn_cold_read_async(root, proposal=proposal_text, offline=bool(args.offline))
         print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"COLD READ ASYNC: spawned={res['spawned']} ({res.get('reason') or res.get('pid')})")
         return 0
 
-    res = run_cold_read_challenge(root, proposal=proposal_text, model=args.model, allow_network=not args.offline)
+    res = run_cold_read_challenge(root, proposal=proposal_text, model=args.model, allow_network=not args.offline, offline=bool(args.offline))
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:

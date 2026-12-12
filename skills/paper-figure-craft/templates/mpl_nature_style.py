@@ -154,7 +154,17 @@ def assert_no_text_overlaps(
         fs = float(txt_obj.get_fontsize())
         if fs < min_pt - 1e-6:
             raise AssertionError(f"[{name}] Text {label!r} fontsize={fs:.1f}pt < {min_pt:g}pt print legibility floor")
-        bb = txt_obj.get_window_extent(renderer=renderer)
+        # Matplotlib Text3D.get_window_extent uses unprojected 2D transData; project via proj3d first
+        if hasattr(txt_obj, "get_position_3d") and txt_obj.axes is not None and hasattr(txt_obj.axes, "get_proj"):
+            from mpl_toolkits.mplot3d import proj3d
+            from matplotlib.transforms import Bbox
+            x3, y3, z3 = txt_obj.get_position_3d()
+            x2d, y2d, _ = proj3d.proj_transform(x3, y3, z3, txt_obj.axes.get_proj())
+            disp_x, disp_y = txt_obj.axes.transData.transform((x2d, y2d))
+            raw_bb = txt_obj.get_window_extent(renderer=renderer)
+            bb = Bbox.from_bounds(disp_x, disp_y, raw_bb.width, raw_bb.height)
+        else:
+            bb = txt_obj.get_window_extent(renderer=renderer)
         if bb.width < 1.0 or bb.height < 1.0:
             continue
         if (
@@ -216,3 +226,72 @@ def add_direct_label(ax, x: float, y: float, text: str, color: str, ha: str = "l
 
 def add_panel_letter(ax, letter: str, x: float = -0.14, y: float = 1.07, fontsize: float = 9.5) -> None:
     ax.text(x, y, letter, transform=ax.transAxes, fontsize=fontsize, fontweight="bold", color="#000000", va="top", ha="left")
+
+
+def shade_surface_3d(
+    Z,
+    cmap_name: str = "iclr_glacier_field",
+    *,
+    azdeg: float = 315.0,
+    altdeg: float = 45.0,
+    vert_exag: float = 0.6,
+    blend_mode: str = "soft",
+):
+    """Return directional LightSource-shaded RGBA facecolors for Rougier/Nature-grade 3D manifolds."""
+    from matplotlib.colors import LightSource
+
+    cmap = make_field_cmap(cmap_name)
+    ls = LightSource(azdeg=azdeg, altdeg=altdeg)
+    return ls.shade(Z, cmap=cmap, vert_exag=vert_exag, blend_mode=blend_mode)
+
+
+def style_3d_manifold_axes(ax, *, elev: float = 24.0, azim: float = -55.0, labelpad: float = 6.0) -> None:
+    """Apply clean editorial 3D styling: disable painter-algorithm zorder override, invisible panes, hairline 0.4pt axes."""
+    if hasattr(ax, "computed_zorder"):
+        ax.computed_zorder = False
+    ax.view_init(elev=elev, azim=azim)
+    ax.grid(False)
+    for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+        axis.pane.fill = False
+        axis.pane.set_edgecolor((1.0, 1.0, 1.0, 0.0))
+        axis.line.set_color("#333333")
+        axis.line.set_linewidth(0.40)
+        axis.labelpad = labelpad
+    ax.tick_params(pad=1.5, labelsize=7.0, colors="#000000")
+
+
+def add_3d_direct_label(
+    ax,
+    x: float,
+    y: float,
+    z: float,
+    text: str,
+    color: str,
+    *,
+    offset: tuple[float, float] = (10.0, 8.0),
+    fontsize: float = 7.0,
+    bold: bool = True,
+    ha: str = "left",
+    va: str = "bottom",
+    leader: bool = True,
+    zorder: float = 25.0,
+):
+    """Place a 2D projected direct label with white halo on a 3D axes so surfaces can never occlude text."""
+    from mpl_toolkits.mplot3d import proj3d
+
+    x2d, y2d, _ = proj3d.proj_transform(x, y, z, ax.get_proj())
+    arrow = dict(arrowstyle="-", color=color, lw=0.65, shrinkA=1.5, shrinkB=2.5) if leader else None
+    return ax.annotate(
+        text,
+        xy=(x2d, y2d),
+        xytext=offset,
+        textcoords="offset points",
+        color=color,
+        fontsize=fontsize,
+        fontweight=("bold" if bold else "normal"),
+        ha=ha,
+        va=va,
+        zorder=zorder,
+        arrowprops=arrow,
+        bbox=dict(facecolor="#FFFFFF", alpha=0.88, edgecolor="none", pad=1.0),
+    )

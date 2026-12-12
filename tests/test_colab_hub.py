@@ -13,6 +13,11 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _isolate_compute_leases(tmp_path, monkeypatch):
+    monkeypatch.setenv("RDS_COMPUTE_LEASE_FILE", str(tmp_path / "_test_compute_leases.json"))
+
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "extras/ops"
 SHIM_SCRIPTS = REPO_ROOT / "skills/research-gate/scripts"
@@ -343,6 +348,7 @@ def test_local_gpu_safety_admission_exclusive_lock_and_execution(tmp_path, monke
     )
     local_json = tmp_path / "local_gpu.json"
     monkeypatch.setenv("COLAB_HUB_LOCAL_GPU_JSON_FILE", str(local_json))
+    monkeypatch.setenv("RDS_COMPUTE_LEASE_FILE", str(tmp_path / "compute_leases.json"))
 
     def _sub(name):
         return hub["main"]([
