@@ -99,7 +99,7 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
             if f_ch and bq_d < f_bq: f_ch, f_len, f_bq = "", 0, 0
             if mf := re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", rest):
                 if not f_ch and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len, f_bq = mf.group(1)[0], len(mf.group(1)), bq_d; continue
-                if f_ch and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len, f_bq = "", 0, 0; continue
+                if f_ch and bq_d == f_bq and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len, f_bq = "", 0, 0; continue
             if f_ch: continue
             for href in _sc.iter_md_links(re.sub(r"`[^`]*`", "", raw)):
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue

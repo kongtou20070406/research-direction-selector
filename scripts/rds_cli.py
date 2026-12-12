@@ -524,18 +524,18 @@ def _cmd_verify(rest: list[str]) -> int:
     if not checks_run:
         errors.append("no applicable checks ran (missing program.json, .tex sources, or --code target)")
 
-    payload = {
+    payload = _load_script("rds_repo_scrub").scrub_json_obj({
         "ok": not errors, "project_root": str(root),
         "paper_dir": str(paper_target) if paper_target else None,
         "checks_run": checks_run, "errors": errors, "warnings": warnings, "code_audit": code_audit_info,
-    }
+    })
     if want_json:
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     else:
-        print(f"RDS VERIFY [{'PASS' if payload['ok'] else 'FAIL'}] checks={','.join(checks_run) or 'none'} errors={len(errors)} warnings={len(warnings)}")
-        for e in errors[:20]:
+        print(f"RDS VERIFY [{'PASS' if payload['ok'] else 'FAIL'}] checks={','.join(checks_run) or 'none'} errors={len(payload['errors'])} warnings={len(payload['warnings'])}")
+        for e in payload["errors"][:20]:
             print(f"  ERROR: {e}")
-        for w in warnings[:15]:
+        for w in payload["warnings"][:15]:
             print(f"  WARN : {w}")
     return 0 if payload["ok"] else 1
 

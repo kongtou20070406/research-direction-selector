@@ -41,7 +41,12 @@ def is_link_or_junction(p: Path, *, raise_oserror: bool = False) -> bool:
     except OSError as exc: return _rethrow(exc) if raise_oserror else False
 def phys_pos_to_sp(text: str, ln: int, col: int = 0, *, phys_lines: list[str] | None = None, idx: tuple[list[int], list[int]] | None = None, bcache: dict[Any, Any] | None = None, is_char_col: bool = False, is_end: bool = False) -> int:
     ss, ps = line_index(text) if idx is None else idx
-    r = max(0, min(ln - 1, len(ps) - 1)); lo, hi = phys_to_sp_bounds(text, r + 1, r + 1, idx=(ss, ps))
+    r = max(0, min(ln - 1, len(ps) - 1)); lhk = ("lh", r)
+    lh = bcache.get(lhk) if bcache is not None else None
+    if lh is None:
+        lh = phys_to_sp_bounds(text, r + 1, r + 1, idx=(ss, ps))
+        if bcache is not None: bcache[lhk] = lh
+    lo, hi = lh
     if lo == hi or col <= 0: return lo
     if is_char_col: return bisect.bisect_right(ss, ps[r] + min(max(0, col - (1 if is_end else 0)), max(0, (ps[r + 1] if r + 1 < len(ps) else len(text)) - ps[r] - 1)))
     key = ("b", r); bs = bcache.get(key) if bcache is not None else None
@@ -65,9 +70,9 @@ def iter_md_links(line: str) -> list[str]:
         if j < n and line[j] == "<":
             if no_gt: i = pos + 2; last_lb = -1; continue
             k0 = j = j + 1
-            while j < n and line[j] != ">": j += 2 if (line[j] == "\\" and j + 1 < n) else 1
+            while j < n and line[j] not in "><": j += 2 if (line[j] == "\\" and j + 1 < n) else 1
             if j < n and line[j] == ">": ang, j = line[k0:j], j + 1
-            else: no_gt, i, last_lb = True, pos + 2, -1; continue
+            else: (no_gt := no_gt or j >= n); i, last_lb = pos + 2, -1; continue
         while j < n and depth > 0: ch = line[j]; in_q, depth, j = (in_q, depth, j + 2) if (ch == "\\" and j + 1 < n) else ((("" if ch == in_q else in_q) if in_q else (ch if (ch in ('"', "'") and j > pos + 2 and line[j - 1].isspace()) else "")), (depth + (0 if in_q else (1 if ch == "(" else (-1 if ch == ")" else 0)))), j + 1)
         if depth == 0:
             if ang: out.append(_MD_ESC_RE.sub(r"\1", ang))

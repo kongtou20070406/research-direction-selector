@@ -22,50 +22,64 @@ def _dec_py_str(tok_s: str) -> str:
 def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], phys_starts: list[int], *, line_base: int = 0, is_test: bool) -> set[int] | None:
     try: tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError): return None
-    idx, hit_ivs, is_c, const_s, truth_v, ch_map, mix_n, absorbed, order, stk, n_pl, chk_a, bcache, jhe, flat_v, diff_ln = (sp_starts, phys_starts), set(), {}, {}, {}, {}, set(), set(), [], [(tree, False)], len(phys_lines), {}, {}, {}, {}, (len(sp_starts) != len(phys_starts))
+    idx, hit_ivs, is_c, const_s, const_b, truth_v, fv_val, ch_map, mix_n, absorbed, order, stk, n_pl, chk_a, bcache, jhe, flat_v, eq_c, diff_ln = (sp_starts, phys_starts), set(), {}, {}, {}, {}, {}, {}, set(), set(), [], [(tree, False)], len(phys_lines), {}, {}, {}, {}, {}, (len(sp_starts) != len(phys_starts))
     while stk: nd, seen = stk.pop(); (order.append(nd) if seen else (stk.append((nd, True)), stk.extend((ch, False) for ch in ast.iter_child_nodes(nd) if not (isinstance(nd, ast.JoinedStr) and isinstance(ch, ast.Constant)))))
-    def _fv_ok(nd: ast.AST) -> bool:
-        if not isinstance(nd, ast.FormattedValue) or nd.conversion not in (-1, 115): return False
-        if nd.format_spec is None: return True
-        if (sp := const_s.get(id(nd.format_spec))) is None or not (m := _STR_FMT_RE.match(sp)): return False
+    def _fv_eval(nd: ast.AST) -> tuple[bool, str | None]:
+        if not isinstance(nd, ast.FormattedValue) or nd.conversion not in (-1, 115): return False, None
+        val = const_s.get(id(nd.value))
+        if nd.format_spec is None: return True, val
+        if (sp := const_s.get(id(nd.format_spec))) is None or not (m := _STR_FMT_RE.match(sp)): return False, None
         w, p = int(m.group(1) or 0), (int(m.group(2)) if m.group(2) else None)
-        return True if (w == 0 and p is None) else ((val := const_s.get(id(nd.value))) is not None and w <= len(val) and (p is None or p >= len(val)))
-    _fv_go = lambda nd: _fv_ok(nd) and (bool(is_c.get(id(nd.value))) or id(nd.value) in mix_n)
-    def _copy_meta(dst: int, src: int) -> None:
-        if src in is_c: is_c[dst] = is_c[src]
-        if src in const_s: const_s[dst] = const_s[src]
-        if src in truth_v: truth_v[dst] = truth_v[src]
+        if w == 0 and p is None: return True, val
+        try: return (True, format(val, sp)) if (val is not None and w <= 4096) else (False, None)
+        except (ValueError, TypeError): return False, None
+    _fv_ok, _fv_go = (lambda nd: _fv_eval(nd)[0]), (lambda nd: _fv_eval(nd)[0] and (bool(is_c.get(id(nd.value))) or id(nd.value) in mix_n))
+    _cond_key = lambda e: (e.id, True) if isinstance(e, ast.Name) else ((e.operand.id, False) if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not) and isinstance(e.operand, ast.Name) else None)
+    _copy_meta = lambda dst, src: (is_c.__setitem__(dst, is_c[src]) if src in is_c else None, const_s.__setitem__(dst, const_s[src]) if src in const_s else None, const_b.__setitem__(dst, const_b[src]) if src in const_b else None, truth_v.__setitem__(dst, truth_v[src]) if src in truth_v else None)
     for nd in order:
         nid = id(nd)
         if isinstance(nd, ast.Constant):
             truth_v[nid] = bool(nd.value)
-            if isinstance(nd.value, (str, bytes)): is_c[nid] = "s" if isinstance(nd.value, str) else "b"; (const_s.__setitem__(nid, nd.value) if isinstance(nd.value, str) and len(nd.value) <= 4096 else None)
+            if isinstance(nd.value, (str, bytes)): is_c[nid] = "s" if isinstance(nd.value, str) else "b"; ((const_s if isinstance(nd.value, str) else const_b).__setitem__(nid, nd.value) if len(nd.value) <= 4096 else None)
         elif isinstance(nd, ast.UnaryOp) and isinstance(nd.op, ast.Not) and id(nd.operand) in truth_v: truth_v[nid] = not truth_v[id(nd.operand)]
-        elif _fv_go(nd): (_copy_meta(nid, id(nd.value)) if is_c.get(id(nd.value)) == "s" else None); absorbed.add(id(nd.value))
+        elif isinstance(nd, ast.FormattedValue) and (fe := _fv_eval(nd))[0] and (bool(is_c.get(id(nd.value))) or id(nd.value) in mix_n):
+            absorbed.add(id(nd.value))
+            if fe[1] is not None: is_c[nid], const_s[nid], truth_v[nid], fv_val[nid] = "s", fe[1], bool(fe[1]), fe[1]
+            elif is_c.get(id(nd.value)) == "s": _copy_meta(nid, id(nd.value))
         elif isinstance(nd, ast.JoinedStr):
             mix_n.add(nid); absorbed.update(id(v) for v in nd.values if _fv_ok(v))
-            if nd.values and all((isinstance(v, ast.Constant) and isinstance(v.value, str)) or (isinstance(v, ast.FormattedValue) and is_c.get(id(v)) == "s") for v in nd.values):
+            if all((isinstance(v, ast.Constant) and isinstance(v.value, str)) or (isinstance(v, ast.FormattedValue) and is_c.get(id(v)) == "s") for v in nd.values):
                 is_c[nid] = "s"; ps = [v.value if isinstance(v, ast.Constant) else const_s.get(id(v)) for v in nd.values]
                 if all(p is not None for p in ps) and sum(len(p) for p in ps) <= 4096: const_s[nid] = (s := "".join(ps)); truth_v[nid] = bool(s)
             if nid not in truth_v and any(isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value for v in nd.values): truth_v[nid] = True
         elif isinstance(nd, ast.BinOp) and isinstance(nd.op, ast.Add):
             mix_n.add(nid); absorbed.update((id(nd.left), id(nd.right)))
             if (ct := is_c.get(id(nd.left))) and ct == is_c.get(id(nd.right)):
-                is_c[nid] = ct
-                if ct == "s" and (sl := const_s.get(id(nd.left))) is not None and (sr := const_s.get(id(nd.right))) is not None and len(sl) + len(sr) <= 4096: const_s[nid] = (s := sl + sr); truth_v[nid] = bool(s)
+                is_c[nid] = ct; cm = const_s if ct == "s" else const_b
+                if id(nd.left) in truth_v and id(nd.right) in truth_v: truth_v[nid] = bool(truth_v[id(nd.left)] or truth_v[id(nd.right)])
+                if (sl := cm.get(id(nd.left))) is not None and (sr := cm.get(id(nd.right))) is not None and len(sl) + len(sr) <= 4096: cm[nid] = sl + sr
+        elif isinstance(nd, ast.BinOp) and isinstance(nd.op, ast.Mult):
+            a_, b_ = nd.left, nd.right
+            pair = (a_, b_.value) if (isinstance(b_, ast.Constant) and isinstance(b_.value, int)) else ((b_, a_.value) if (isinstance(a_, ast.Constant) and isinstance(a_.value, int)) else None)
+            if pair is not None and pair[1] <= 4096:
+                s_nd, cnt = pair; n_eff = max(0, cnt)
+                if (sv := const_s.get(id(s_nd))) is not None and len(sv) * n_eff <= 4096: is_c[nid], const_s[nid], truth_v[nid] = "s", (r := sv * cnt), bool(r); mix_n.add(nid); absorbed.add(id(s_nd))
+                elif (bv := const_b.get(id(s_nd))) is not None and len(bv) * n_eff <= 4096: is_c[nid], const_b[nid], truth_v[nid] = "b", (rb := bv * cnt), bool(rb); mix_n.add(nid); absorbed.add(id(s_nd))
+                elif (ct := is_c.get(id(s_nd))) and id(s_nd) in truth_v: is_c[nid], truth_v[nid] = ct, bool(truth_v[id(s_nd)] and cnt > 0)
         elif isinstance(nd, ast.NamedExpr):
             _copy_meta(nid, id(nd.value))
             if is_c.get(id(nd.value)) or id(nd.value) in mix_n: mix_n.add(nid); absorbed.add(id(nd.value))
         elif isinstance(nd, (ast.IfExp, ast.BoolOp)):
             if isinstance(nd, ast.IfExp): tv = truth_v.get(id(nd.test)); chs = [nd.body] if tv is True else ([nd.orelse] if tv is False else [nd.body, nd.orelse])
             else:
-                chs, is_and, n_vs = [], isinstance(nd.op, ast.And), len(nd.values)
+                chs, is_and, n_vs, saw_unk = [], isinstance(nd.op, ast.And), len(nd.values), False
                 for vi, v in enumerate(nd.values):
                     tv = truth_v.get(id(v))
                     if (is_and and tv is False) or ((not is_and) and tv is True): chs.append(v); break
                     if (is_and and tv is True) or ((not is_and) and tv is False): (chs.append(v) if vi == n_vs - 1 else None)
-                    else: chs.append(v)
-            ch_map[nid] = chs
+                    elif is_c.get(id(v)) or id(v) in mix_n: chs.append(v)
+                    elif not saw_unk: saw_unk = True; chs.append(v)
+            ch_map[nid] = chs; absorbed.update(id(c) for c in chs)
             if len(chs) == 1: _copy_meta(nid, id(chs[0])); (mix_n.add(nid) if id(chs[0]) in mix_n else None)
             else:
                 if chs and all(is_c.get(id(c)) == is_c.get(id(chs[0])) and is_c.get(id(c)) for c in chs): is_c[nid] = is_c[id(chs[0])]
@@ -83,9 +97,9 @@ def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], ph
         try: return (ps, True) if (seg.count('"') + seg.count("'") >= 4 and not (seg[:3] in ('"""', "'''") and seg.endswith(seg[:3]) and seg.count(seg[:3]) == 2) and len(ps := [_dec_py_str(t.string) for t in tokenize.generate_tokens(io.StringIO(seg).readline) if t.type == tokenize.STRING]) >= 2) else ([val], ("\\" in seg))
         except (tokenize.TokenError, IndentationError, ValueError): return [val], ("\\" in seg)
     def _runs(root: ast.AST) -> list[tuple[list[tuple[list[str], list[ast.AST], bool]], bool]]:
-        out_br, active, n_sp = [], [([(root, False)], [], [], [], False, "", False, False)], 1
+        out_br, active, n_sp = [], [([(root, False)], [], [], [], False, "", False, False, {})], 1
         while active:
-            st, runs, chunks, nds, esc, rct, lead_ok, saw_any = active.pop()
+            st, runs, chunks, nds, esc, rct, lead_ok, saw_any, env = active.pop()
             def _cut() -> None: nonlocal chunks, nds, esc, rct; (runs.append((chunks, nds, esc)) if chunks else None); chunks, nds, esc, rct = [], [], False, ""
             while st:
                 cur, in_js = st.pop()
@@ -94,14 +108,22 @@ def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], ph
                     ct, ch, sn, he = cur if isinstance(cur, tuple) else ("s" if isinstance(cur.value, str) else "b", (cp := _cparts(cur))[0], cur, cp[1])
                     (_cut() if (rct and ct != rct) else None); lead_ok, saw_any, rct, esc = lead_ok or ((not saw_any) and not (in_js and ct != "s")), True, ct, esc or he; chunks.extend(ch); nds.append(sn)
                 elif isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add): st.extend(((cur.right, in_js), (cur.left, in_js)))
+                elif isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Mult) and ((mv := const_s.get(id(cur))) is not None or (mb := const_b.get(id(cur))) is not None): st.append((("s", [mv], cur, True) if mv is not None else ("b", [mb.decode("latin-1")], cur, True), in_js))
                 elif isinstance(cur, ast.NamedExpr) and (is_c.get(id(cur.value)) or id(cur.value) in mix_n): (((_cut() if (rct and ct != rct) else None), nds.append(cur)) if (ct := is_c.get(id(cur.value))) else None); st.append((cur.value, in_js))
+                elif isinstance(cur, ast.FormattedValue) and (fv := fv_val.get(id(cur))) is not None: (_cut() if rct == "b" else None); st.append((("s", [fv], cur, True), True))
                 elif _fv_go(cur): (_cut() if rct == "b" else None); st.extend(((None, True), (cur.value, True)))
                 elif isinstance(cur, ast.JoinedStr): jk = (cur.lineno, cur.col_offset, getattr(cur, "end_lineno", cur.lineno) or cur.lineno, getattr(cur, "end_col_offset", -1) or -1); he = jhe[jk] if jk in jhe else jhe.setdefault(jk, ("\\" in (seg := _nsrc(cur))) or (seg.count('"') + seg.count("'") >= 4)); st.extend((("s", [v.value], v, he), True) if (isinstance(v, ast.Constant) and isinstance(v.value, str)) else (v, True) for v in reversed(cur.values))
                 elif (chs := ch_map.get(id(cur))) is not None:
                     if not chs: _cut(); saw_any = True
+                    elif isinstance(cur, ast.IfExp) and len(chs) == 2 and (ck := _cond_key(cur.test)) is not None:
+                        nm, ps_ = ck
+                        if nm in env: st.append((cur.body if env[nm] == ps_ else cur.orelse, in_js))
+                        else:
+                            if n_sp < 32: n_sp += 1; active.append(([*st, (cur.orelse, in_js)], list(runs), list(chunks), list(nds), esc, rct, lead_ok, saw_any, {**env, nm: not ps_}))
+                            env = {**env, nm: ps_}; st.append((cur.body, in_js))
                     else:
                         for ex in chs[1:]:
-                            if n_sp < 8: n_sp += 1; active.append(([*st, (ex, in_js)], list(runs), list(chunks), list(nds), esc, rct, lead_ok, saw_any))
+                            if n_sp < 32: n_sp += 1; active.append(([*st, (ex, in_js)], list(runs), list(chunks), list(nds), esc, rct, lead_ok, saw_any, dict(env)))
                         st.append((chs[0], in_js))
                 else: _cut(); saw_any = True
             _cut(); out_br.append((runs, lead_ok))
@@ -128,19 +150,26 @@ def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], ph
         return flat_v[vid]
     def _pair_assign(t0: ast.AST, v0: ast.AST) -> None:
         if id(t0) not in has_atgt: return
-        st: list[tuple[ast.AST, ast.AST | None, list[ast.AST] | None, int, int, list[int] | None, list[ast.AST] | None]] = [(t0, v0, None, 0, 0, None, None)]
+        st: list[tuple[ast.AST, ast.AST | None, list[ast.AST] | None, int, int, list[int] | None, list[ast.AST] | None, bool]] = [(t0, v0, None, 0, 0, None, None, True)]
         while st:
-            t, v, ve, lo, hi, va, vc = st.pop()
+            t, v, ve, lo, hi, va, vc, exl = st.pop()
             while v is not None and isinstance(v, ast.NamedExpr): v = v.value
             if _is_atgt(t): (_chk_auth([t], v) if v is not None else None); continue
             if not isinstance(t, (ast.Tuple, ast.List)) or (ve is None and not isinstance(v, (ast.Tuple, ast.List))): continue
             if ve is None: ve, va, vc = _fv_elts(v); lo, hi, i0, i1 = 0, len(ve), 0, len(va)
             else: i0, i1 = bisect.bisect_left(va, lo), bisect.bisect_left(va, hi)
             ti, m, nt = [i for i, e in enumerate(t.elts) if isinstance(e, ast.Starred)], hi - lo, len(t.elts)
-            if i0 == i1 and not ti and nt == m: st.extend((e, ve[lo + j], None, 0, 0, None, None) for j, e in enumerate(t.elts) if id(e) in has_atgt)
-            elif i0 == i1 and len(ti) == 1 and m >= nt - 1: k, tl = ti[0], nt - 1 - ti[0]; st.extend((*((t.elts[j], ve[lo + j], None, 0, 0, None, None) for j in range(k) if id(t.elts[j]) in has_atgt), *((t.elts[k + 1 + j], ve[hi - tl + j], None, 0, 0, None, None) for j in range(tl) if id(t.elts[k + 1 + j]) in has_atgt), *(((t.elts[k].value, None, ve, lo + k, hi - tl, va, vc),) if id(t.elts[k].value) in has_atgt else ())))
-            elif i0 != i1 and not ti and m - (i1 - i0) == nt: st.extend((e, vc[lo - i0 + j], None, 0, 0, None, None) for j, e in enumerate(t.elts) if id(e) in has_atgt)
-            elif i0 != i1 and len(ti) <= 1 and (ti or m - (i1 - i0) < nt): r0, r1, k, tl = va[i0] - lo, hi - 1 - va[i1 - 1], (ti[0] if ti else nt), ((nt - 1 - ti[0]) if ti else nt); p, s = min(r0, k), min(r1, tl); st.extend((*((t.elts[j], ve[lo + j], None, 0, 0, None, None) for j in range(p) if id(t.elts[j]) in has_atgt), *((t.elts[nt - s + j], ve[hi - s + j], None, 0, 0, None, None) for j in range(s) if id(t.elts[nt - s + j]) in has_atgt), *(((t.elts[k].value, None, ve, lo + min(k, r0), hi - min(tl, r1), va, vc),) if (ti and id(t.elts[k].value) in has_atgt) else ())))
+            if i0 == i1 and not ti and nt == m: st.extend((e, ve[lo + j], None, 0, 0, None, None, True) for j, e in enumerate(t.elts) if id(e) in has_atgt)
+            elif i0 == i1 and len(ti) == 1 and m >= nt - 1: k, tl = ti[0], nt - 1 - ti[0]; st.extend((*((t.elts[j], ve[lo + j], None, 0, 0, None, None, True) for j in range(k) if id(t.elts[j]) in has_atgt), *((t.elts[k + 1 + j], ve[hi - tl + j], None, 0, 0, None, None, True) for j in range(tl) if id(t.elts[k + 1 + j]) in has_atgt), *(((t.elts[k].value, None, ve, lo + k, hi - tl, va, vc, True),) if id(t.elts[k].value) in has_atgt else ())))
+            elif i0 != i1 and not ti and exl and m - (i1 - i0) == nt: st.extend((e, vc[lo - i0 + j], None, 0, 0, None, None, True) for j, e in enumerate(t.elts) if id(e) in has_atgt)
+            elif i0 != i1 and not ti and exl and (n_st := i1 - i0) > 0 and (rem := nt - (m - n_st)) > 0 and rem % n_st == 0 and all(isinstance(ve[si].value, ast.Name) for si in va[i0:i1]) and len({ve[si].value.id for si in va[i0:i1]}) == 1:
+                ek = (id(ve), lo, hi, nt)
+                if ek not in eq_c:
+                    em, tj, s_len = {}, 0, rem // n_st
+                    for qi in range(lo, hi): (tj := tj + s_len) if isinstance(ve[qi], ast.Starred) else (em.__setitem__(tj, ve[qi]), (tj := tj + 1))
+                    eq_c[ek] = em
+                em = eq_c[ek]; st.extend((e, em[j], None, 0, 0, None, None, True) for j, e in enumerate(t.elts) if id(e) in has_atgt and j in em)
+            elif i0 != i1 and len(ti) <= 1 and (ti or m - (i1 - i0) < nt): r0, r1, k, tl = va[i0] - lo, hi - 1 - va[i1 - 1], (ti[0] if ti else nt), ((nt - 1 - ti[0]) if ti else nt); p, s = min(r0, k), min(r1, tl); st.extend((*((t.elts[j], ve[lo + j], None, 0, 0, None, None, True) for j in range(p) if id(t.elts[j]) in has_atgt), *((t.elts[nt - s + j], ve[hi - s + j], None, 0, 0, None, None, True) for j in range(s) if id(t.elts[nt - s + j]) in has_atgt), *(((t.elts[k].value, None, ve, lo + min(k, r0), hi - min(tl, r1), va, vc, exl and k <= r0 and tl <= r1),) if (ti and id(t.elts[k].value) in has_atgt) else ())))
     for nd in order:
         if id(nd) not in absorbed and (is_c.get(id(nd)) or id(nd) in mix_n): [([hit_ivs.add(_span_iv(s)) for s in nds] if ((len(ch) >= 2 or he) and _sc._buf_has_secret(ch, is_test=is_test)) else None) for rs, _ in _runs(nd) for ch, nds, he in rs]
         if isinstance(nd, ast.Assign): [_pair_assign(t, nd.value) for t in nd.targets]
@@ -186,7 +215,7 @@ def _ast_recover(phys_lines: list[str], text: str, sp_starts: list[int], phys_st
         except SyntaxError as exc: e = max(1, min(int(exc.lineno or 1), hi - lo)); [seen.add(iv) or q.append(iv) for iv in ((lo + e, hi), (lo + e - 1, hi) if e > 1 else (0, 0), (lo, lo + e - 1)) if iv[0] < iv[1] and iv != (lo, hi) and iv not in seen]; continue
         except (ValueError, RecursionError, MemoryError): continue
         if bh := _ast_secret_lines(seg, _sc._line_starts(seg), *_sc._phys_split(seg), is_test=is_test): _add_bh(lo, bh)
-    _bdel = lambda s: (lambda c: sum(c.count(x) for x in "([{") - sum(c.count(x) for x in ")]}"))(_Q_STRIP_RE.sub("", s))
+    _bdel = lambda s: (lambda c: sum(c.count(x) for x in "([{") - sum(c.count(x) for x in ")]}"))(_Q_STRIP_RE.sub("", s).split("#", 1)[0])
     for i in range(n_p):
         if i < ok_hi or (w_bud <= 0 and i < n_p - 64): continue
         d, j = _bdel(phys_lines[i]), i + 1
