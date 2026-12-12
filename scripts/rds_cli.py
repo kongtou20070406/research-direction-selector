@@ -28,7 +28,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/program/stall/frontier & next step
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
   ask / peer / flow                   Worker (`rds ask`), stateful peer (`rds peer` / `peer-mcp`), or bounded flow (`rds flow`)
-  verify [target] [flags]             One-shot deterministic audit (program + paper_gate + formal + stage diff + --code)
+  verify [target|--repo DIR] [flags]  One-shot deterministic audit (manuscript + --code + --repo whole-repo scan & --pack)
   review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|code-audit|challenge`, `--compare`, `--blank`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
@@ -48,8 +48,7 @@ OPS_SUBCOMMANDS = frozenset({
 
 def _load_path(mod_name: str, path: Path):
     parent = str(path.parent)
-    if parent not in sys.path:
-        sys.path.insert(0, parent)
+    if parent not in sys.path: sys.path.insert(0, parent)
     spec = importlib.util.spec_from_file_location(mod_name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -58,34 +57,22 @@ def _load_path(mod_name: str, path: Path):
     return mod
 
 
-def _load_script(stem: str):
-    return _load_path(f"rds_{stem}", SCRIPTS_DIR / f"{stem}.py")
-
-
-def _load_skill(skill: str, script: str):
-    return _load_path(f"rds_{skill.replace('-', '_')}_{script}", REPO_ROOT / "skills" / skill / "scripts" / f"{script}.py")
+def _load_script(stem: str): return _load_path(f"rds_{stem}", SCRIPTS_DIR / f"{stem}.py")
+def _load_skill(skill: str, script: str): return _load_path(f"rds_{skill.replace('-', '_')}_{script}", REPO_ROOT / "skills" / skill / "scripts" / f"{script}.py")
+def _is_help(rest: list[str]) -> bool: return bool(rest) and any(tok in ("-h", "--help") for tok in rest)
 
 
 def _run_argv_main(mod, prog: str, argv: list[str]) -> int:
-    old_argv = sys.argv
+    old = sys.argv
     try:
         sys.argv = [prog, *argv]
         return int(mod.main() or 0)
-    except SystemExit as exc:
-        return int(exc.code or 0)
-    finally:
-        sys.argv = old_argv
-
-
-def _is_help(rest: list[str]) -> bool:
-    return bool(rest) and any(tok in ("-h", "--help") for tok in rest)
+    except SystemExit as exc: return int(exc.code or 0)
+    finally: sys.argv = old
 
 
 def _pop_target(rest: list[str]) -> tuple[Path | None, list[str]]:
-    if rest and not rest[0].startswith("-"):
-        p = Path(rest[0])
-        if p.exists():
-            return p, rest[1:]
+    if rest and not rest[0].startswith("-") and Path(rest[0]).exists(): return Path(rest[0]), rest[1:]
     return None, list(rest)
 
 
@@ -451,9 +438,10 @@ def _cmd_verify(rest: list[str]) -> int:
     for flg, kw in (
         ("target", {"nargs": "?", "type": Path, "default": None}), ("--stage", {"choices": ("science", "story", "language", "visual"), "default": None}),
         ("--since", {"default": None}), ("--code", {"action": "append", "type": Path, "default": []}),
+        ("--repo", {"type": Path, "default": None}), ("--pack", {"type": Path, "default": None}),
+        ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}),
         ("--with-paper", {"action": "store_true"}), ("--no-sorry", {"action": "store_true"}),
-        ("--dry-run", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}),
-        ("--ai", {"action": "store_true"}),
+        ("--dry-run", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}), ("--ai", {"action": "store_true"}),
     ):
         ap.add_argument(flg, **kw)
     try:
@@ -461,6 +449,17 @@ def _cmd_verify(rest: list[str]) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
     want_json, target = bool(args.as_json or args.ai), args.target
+    if (args.pack or args.run_invariants or args.strict_public) and args.repo is None:
+        print("rds verify: --pack/--run-invariants/--strict-public require --repo <DIR>", file=sys.stderr)
+        return 2
+    if args.repo is not None:
+        if any((target is not None, args.code, args.stage, args.since, args.no_sorry, args.with_paper, args.dry_run)):
+            print("rds verify: --repo cannot be combined with manuscript/code-audit flags", file=sys.stderr)
+            return 2
+        ra = _load_script("rds_repo_audit")
+        rep = ra.run_repo_audit(args.repo, pack_out=args.pack, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public))
+        print(json.dumps(rep, ensure_ascii=False, separators=(",", ":")) if want_json else ra.format_report_text(rep))
+        return 0 if rep.get("ok") else 1
     if target is not None and not target.exists():
         msg = f"verify target does not exist: {target}"
         print(json.dumps({"ok": False, "error": msg, "checks_run": [], "errors": [msg], "warnings": []}, ensure_ascii=False, separators=(",", ":")) if want_json else f"rds verify: {msg}", file=sys.stdout if want_json else sys.stderr)
