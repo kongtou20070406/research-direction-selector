@@ -244,13 +244,14 @@ def test_timeline_cli_colab_merge_and_hub_markdown(tmp_path: Path, capsys: pytes
     profile = {"vault": None}
 
     # CLI add with explicit --ts + exact duplicate suppression
+    now_iso = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     rc1 = rds_cli.main([
         "timeline", "add", "Killed safe 350M scaling pivot",
-        "--track", "demo", "--kind", "pivot", "--ts", "2026-12-10 07:21", "--scope", "project", "--root", str(proj),
+        "--track", "demo", "--kind", "pivot", "--ts", now_iso, "--scope", "project", "--root", str(proj),
     ])
     rc2 = rds_cli.main([
         "timeline", "add", "Killed safe 350M scaling pivot",
-        "--track", "demo", "--kind", "pivot", "--ts", "2026-12-10 07:21", "--scope", "project", "--root", str(proj),
+        "--track", "demo", "--kind", "pivot", "--ts", now_iso, "--scope", "project", "--root", str(proj),
     ])
     assert rc1 == 0 and rc2 == 0
     tl_rows = rds_frontier.load_jsonl([proj / ".rds" / "timeline.jsonl"])
@@ -265,7 +266,6 @@ def test_timeline_cli_colab_merge_and_hub_markdown(tmp_path: Path, capsys: pytes
         "CREATE TABLE jobs (id TEXT, name TEXT, project TEXT, status TEXT, allocated_gpu TEXT, "
         "gpus TEXT, finished_at TEXT, started_at TEXT, created_at TEXT, last_note TEXT)"
     )
-    now_iso = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     con.execute(
         "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ("j1", "exp_probe_l4", "demo", "done", "L4", "L4", now_iso, now_iso, now_iso, "eval ok"),
