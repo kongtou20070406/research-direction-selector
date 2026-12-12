@@ -421,11 +421,76 @@ def main(argv=None):
     assert len([d for d in rep_m["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]) == 2
     assert real_tok not in rds_repo_audit.format_report_text(rep_m)
 
-    # P1-7: reversible collision-free UTF-8 escaping of POSIX surrogates
-    s1 = rds_repo_audit._safe_utf8("caf\udce9.py")
-    s2 = rds_repo_audit._safe_utf8("caf\udcfa.py")
-    ext = rds_repo_audit._safe_utf8(".\udcff")
-    assert s1 != s2 and s1.encode("utf-8") and ext.encode("utf-8")
+    # P1-7: injective collision-free UTF-8 escaping (surrogate vs literal backslash)
+    s1 = rds_repo_pack.safe_rel_key("caf\udce9.py")
+    s2 = rds_repo_pack.safe_rel_key("caf\udcfa.py")
+    s_lit = rds_repo_pack.safe_rel_key(r"caf\xe9.py")
+    ext = rds_repo_pack.safe_rel_key(".\udcff")
+    assert len({s1, s2, s_lit}) == 3 and s1.encode("utf-8") and ext.encode("utf-8")
+
+
+def test_v3_repo_alias_escape_md_scrub_before_trunc_json_scrub_bearer15_dict_and_pytest_attrib(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # P0-1: repo root alias A -> R, R/reports -> S; --repo A --pack A/reports/audit.md must reject with exit 2
+    r_dir, s_dir = tmp_path / "R", tmp_path / "S"
+    r_dir.mkdir(); s_dir.mkdir()
+    _write(r_dir / "ok.py", "X = 1\n")
+    sentinel = _write(s_dir / "audit.md", "OUTSIDE_SENTINEL")
+    a_alias = tmp_path / "A_alias"
+    reports_link = r_dir / "reports"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(a_alias), str(r_dir)], check=True, capture_output=True)
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(reports_link), str(s_dir)], check=True, capture_output=True)
+    else:
+        os.symlink(r_dir, a_alias, target_is_directory=True)
+        os.symlink(s_dir, reports_link, target_is_directory=True)
+    assert rds_cli.main(["verify", "--repo", str(a_alias), "--pack", str(a_alias / "reports" / "audit.md")]) == 2
+    capsys.readouterr()
+    assert sentinel.read_text(encoding="utf-8") == "OUTSIDE_SENTINEL"
+    # Valid pack inside aliased repo A itself must still succeed
+    ok_pack = a_alias / "clean_audit.md"
+    assert rds_cli.main(["verify", "--repo", str(a_alias), "--pack", str(ok_pack)]) == 0
+    capsys.readouterr()
+    assert ok_pack.is_file()
+
+    # P0-2 + P1-1 + P1-3 + P1-5 + Win drive link:
+    repo = tmp_path / "sec_repo"
+    tok_md = "sk-" + "Q" * 25
+    rfc_bearer = "mF_9.B5f-4.1JqM"
+    _write(repo / "README.md", f"[bad](//{'a'*64}/{tok_md})\n[win](C:/Windows/System32/cmd.exe)\nBearer authentication docs.\n")
+    _write(repo / "short_b.py", f"# Authorization: Bearer {rfc_bearer}\ndef bad(:\n    pass\n")
+    (repo / ("bin_" + tok_md + ".bin")).write_bytes(b"\x00\x01")
+    _write(
+        repo / "cli_dict.py",
+        """import argparse
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--width", type=int, default=8)
+    args = ap.parse_args(argv)
+    return args.__dict__["width"]
+""",
+    )
+    pack_p = tmp_path / "sec_dossier.md"
+    rc = rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--json"])
+    assert rc == 1
+    json_out = capsys.readouterr().out
+    assert tok_md not in json_out and rfc_bearer not in json_out
+    md_text = pack_p.read_text(encoding="utf-8")
+    assert tok_md not in md_text and tok_md[:10] not in md_text
+    assert rfc_bearer not in md_text
+    assert "Bearer authentication docs" not in md_text or "<REDACTED_SECRET>" in md_text
+    rep_obj = json.loads(json_out)
+    assert not any(d["code"] == "UNUSED-ARGPARSE-FLAG" for d in rep_obj["confirmed"])
+    assert any("C:/Windows" in d["message"] for d in rep_obj["confirmed"] if d["code"] == "BROKEN-DOC-LINK")
+
+    # P1-6: pytest failure attribution must pick test_b_invariant.py even when message mentions test_a_invariant.py
+    repo_inv = tmp_path / "inv_attrib"
+    _write(repo_inv / "tests" / "test_a_invariant.py", "def test_a():\n    assert True\n")
+    _write(repo_inv / "tests" / "test_b_invariant.py", 'def test_b():\n    assert False, "see test_a_invariant.py"\n')
+    rep_attr = rds_repo_audit.run_repo_audit(repo_inv, run_invariants=True)
+    inv_hits = [d for d in rep_attr["confirmed"] if d["code"] == "INVARIANT-TEST-FAILED"]
+    assert len(inv_hits) == 1 and inv_hits[0]["path"] == "tests/test_b_invariant.py"
 
 
 def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:

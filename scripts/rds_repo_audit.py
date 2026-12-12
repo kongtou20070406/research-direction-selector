@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -49,7 +48,7 @@ _SKIP_LINK_DOCS = frozenset({"NOTICE.md", "LICENSE.md", "THIRD_PARTY.md", "CHANG
 _MAX_SCAN_BYTES = 512 * 1024
 _SECRET_RE, _HOME_PATH_RE = rds_repo_pack.SECRET_RE, rds_repo_pack.HOME_PATH_RE
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:")
 _WIN_DRIVE_RE = re.compile(r"^[a-zA-Z]:")
 _LEGACY_HELP_RE = re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|ignored|unused)\b", re.I)
 _TEST_PLACEHOLDER_RE = re.compile(r"(?:1234567890|abcdefghij|placeholder|00000000|^(?:sk|hf|gh[pous])[-_](?:test|fake|dummy|example))", re.I)
@@ -61,13 +60,11 @@ _GENERIC_FN_NAMES = frozenset({
 _PARITY_FILE_HINTS = ("guard", "parity", "causal", "eval", "verify", "check", "gate", "audit")
 
 
-def _safe_utf8(s: str) -> str:
-    try: s.encode("utf-8"); return s
-    except UnicodeEncodeError: return "".join(f"\\x{ord(c) - 0xDC00:02x}" if 0xDC80 <= ord(c) <= 0xDCFF else c for c in s)
+_safe_utf8, _safe_rel_key = rds_repo_pack.safe_utf8, rds_repo_pack.safe_rel_key
 
 
 def _safe_rel(p: Path, root: Path) -> str | None:
-    try: return _safe_utf8(p.relative_to(root).as_posix())
+    try: return _safe_rel_key(p.relative_to(root).as_posix())
     except ValueError: return None
 
 
@@ -122,7 +119,7 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
             if resolved in ex_abs or (st.st_dev, st.st_ino) in ex_ino: continue
             sz = st.st_size
         except OSError as exc: unreadable.append({"path": rel, "error": str(exc)}); continue
-        ext = _safe_utf8(p.suffix.lower()) or "(no_ext)"
+        ext = _safe_rel_key(p.suffix.lower()) or "(no_ext)"
         ext_counts[ext] += 1
         if sz > max_bytes: skipped.append({"path": rel, "reason": f"oversized ({sz // 1024} KB > {max_bytes // 1024} KB)"}); continue
         if ext not in _TEXT_EXTS and p.name not in ("Makefile", "Dockerfile", "LICENSE"): skipped.append({"path": rel, "reason": f"non_text_ext ({ext})"}); continue
@@ -219,6 +216,7 @@ def _scan_python_ast(
             dynamic_or_forwarded, used_attrs = False, set()
             for n in ast.walk(fn):
                 if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
+                    if n.attr == "__dict__": dynamic_or_forwarded = True; break
                     used_attrs.add(n.attr)
                 elif isinstance(n, ast.Return) and ((isinstance(n.value, ast.Name) and n.value.id in arg_vars) or (isinstance(n.value, (ast.Tuple, ast.List)) and any(isinstance(e, ast.Name) and e.id in arg_vars for e in n.value.elts))):
                     dynamic_or_forwarded = True; break
@@ -267,17 +265,18 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
                 target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
                 if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
+                safe_t, _ = rds_repo_pack.scrub_text(target_rel)
                 if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel):
-                    confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Malformed or external Markdown link `{target_rel[:80]}` escapes repository boundary"}); continue
+                    confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Malformed or external Markdown link `{safe_t[:80]}` escapes repository boundary"}); continue
                 base = repo_root if target_rel.startswith("/") else item["abs"].parent
                 cand = Path(os.path.normpath(os.path.join(str(base), target_rel.lstrip("/"))))
                 if not cand.is_relative_to(repo_root):
-                    confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{target_rel}` escapes repository root"}); continue
+                    confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` escapes repository root"}); continue
                 if not (_path_stays_inside(cand, repo_root) and cand.exists()):
                     if in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS:
-                        suspicions.append({"code": "STALE-ARTIFACT-OR-ARCHIVE-LINK", "path": rel, "line": lineno, "message": f"Relative link `{target_rel}` missing locally (archived artifact or backup doc)"})
+                        suspicions.append({"code": "STALE-ARTIFACT-OR-ARCHIVE-LINK", "path": rel, "line": lineno, "message": f"Relative link `{safe_t[:80]}` missing locally (archived artifact or backup doc)"})
                     else:
-                        confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{target_rel}` does not exist in repository"})
+                        confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` does not exist in repository"})
     return confirmed, suspicions
 
 
@@ -307,10 +306,11 @@ def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[d
     if len(inv_tests) < len(raw_invs):
         notes.append("Skipped invariant test file(s) symlinked outside repository boundary.")
     if inv_tests:
-        if importlib.util.find_spec("pytest") is None:
-            notes.append("Invariant tests skipped: pytest is not installed in current Python environment.")
-        else:
-            try:
+        try:
+            probe = subprocess.run([*py_base, "-c", "import pytest"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+            if probe.returncode != 0:
+                notes.append("Invariant tests skipped: pytest is not installed in isolated Python environment.")
+            else:
                 cp = subprocess.run([*py_base, "-m", "pytest", "-p", "no:cacheprovider", "-q", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
                 if cp.returncode == 5:
                     notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
@@ -318,11 +318,12 @@ def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[d
                     executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
                     if cp.returncode != 0:
                         clean_msg = _scrub_streams(cp.stdout, cp.stderr)
-                        inv_rels = [p.relative_to(repo_root).as_posix() for p in inv_tests]
-                        hit_rel = next((r for r in inv_rels if Path(r).name in clean_msg), inv_rels[0] if len(inv_rels) == 1 else "tests/")
+                        inv_rels = [_safe_utf8(p.relative_to(repo_root).as_posix()) for p in inv_tests]
+                        failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^FAILED\s+([^\s:]+)::", clean_msg, re.M)]
+                        hit_rel = next((r for fn in failed_nodes for r in inv_rels if fn == r or fn.endswith("/" + Path(r).name) or fn == Path(r).name), inv_rels[0] if len(inv_rels) == 1 else "tests/")
                         confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": clean_msg[-240:]})
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
     if not executed and not notes:
         notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
     return confirmed, executed, notes
@@ -338,7 +339,7 @@ def run_repo_audit(
         return {"ok": False, "usage_error": f"repo directory does not exist: {repo}", "confirmed": [], "suspicions": [], "unchecked": []}
     ex_abs, ex_ino = set(), set()
     if pack_out is not None:
-        safe_pack, pack_err = rds_repo_pack.validate_pack_target(pack_out, repo_root=root)
+        safe_pack, pack_err = rds_repo_pack.validate_pack_target(pack_out, repo_root=root, repo_raw=repo)
         if pack_err or safe_pack is None:
             return {"ok": False, "usage_error": pack_err or f"invalid pack target: {pack_out}", "confirmed": [], "suspicions": [], "unchecked": []}
         ex_abs.add(safe_pack)
@@ -392,7 +393,7 @@ def run_repo_audit(
 
     code_files = [f for f in files if f["ext"] in _CODE_EXTS]
     report: dict[str, Any] = {
-        "ok": not confirmed, "repo_root": str(root), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"],
+        "ok": not confirmed, "repo_root": _safe_utf8(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"],
         "checked_summary": {
             "files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok,
             "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]),
@@ -404,7 +405,7 @@ def run_repo_audit(
         "skipped_files": inv["skipped"][:40], "unreadable_files": inv["unreadable"][:20],
     }
     if pack_out is not None:
-        report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files})
+        report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
     return report
 
 
@@ -437,9 +438,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     rep = run_repo_audit(args.repo, pack_out=args.pack, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public), soft_lines=args.soft_lines, max_lines=args.max_lines, max_pack_chars=args.max_pack_chars)
     if rep.get("usage_error"):
-        print(json.dumps(rep, ensure_ascii=False, indent=2) if args.json else format_report_text(rep), file=sys.stdout if args.json else sys.stderr)
+        print(json.dumps(rds_repo_pack.scrub_json_obj(rep), ensure_ascii=False, indent=2) if args.json else format_report_text(rep), file=sys.stdout if args.json else sys.stderr)
         return 2
-    print(json.dumps(rep, ensure_ascii=False, indent=2) if args.json else format_report_text(rep))
+    print(json.dumps(rds_repo_pack.scrub_json_obj(rep), ensure_ascii=False, indent=2) if args.json else format_report_text(rep))
     return 0 if rep.get("ok") else 1
 
 

@@ -459,9 +459,10 @@ def _cmd_verify(rest: list[str]) -> int:
             print("rds verify: --repo cannot be combined with manuscript/code-audit flags", file=sys.stderr); return 2
         ra = _load_script("rds_repo_audit")
         rep = ra.run_repo_audit(repo_dir, pack_out=pack_out, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public))
+        out_s = json.dumps(ra.rds_repo_pack.scrub_json_obj(rep), ensure_ascii=False, separators=(",", ":")) if want_json else ra.format_report_text(rep)
         if rep.get("usage_error"):
-            print(json.dumps(rep, ensure_ascii=False, separators=(",", ":")) if want_json else ra.format_report_text(rep), file=sys.stdout if want_json else sys.stderr); return 2
-        print(json.dumps(rep, ensure_ascii=False, separators=(",", ":")) if want_json else ra.format_report_text(rep))
+            print(out_s, file=sys.stdout if want_json else sys.stderr); return 2
+        print(out_s)
         return 0 if rep.get("ok") else 1
     if target is not None and not target.exists():
         msg = f"verify target does not exist: {target}"

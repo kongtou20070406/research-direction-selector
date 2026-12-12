@@ -16,38 +16,41 @@ sys.dont_write_bytecode = True
 SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{24,})"
+    r"|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|(?i:Bearer)\s+(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{12,}))"
 )
 HOME_PATH_RE = re.compile(
     r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)]+))"
     r"|(?:/U" + r"sers/|/ho" + r"me/)[A-Za-z0-9._-]+/?"
 )
-_CONFIRMED_PRIO = {
-    "PYTHON-SYNTAX-ERROR": 0, "SECRET-TOKEN-LEAK": 1, "INVARIANT-CHECK-FAILED": 2,
-    "INVARIANT-TEST-FAILED": 2, "FILE-OVER-MAX-LINES": 3, "UNUSED-ARGPARSE-FLAG": 4,
-    "LOCAL-HOME-PATH": 5, "BROKEN-DOC-LINK": 6,
-}
-_SUSPICION_PRIO = {
-    "CAUSAL-UNWEIGHTED-SUM": 0, "PARITY-SILENT-DETACH-SKIP": 1, "SWALLOWED-EXCEPT": 2,
-    "DUPLICATE-HELPER": 3, "LOCAL-HOME-PATH": 4, "STALE-ARTIFACT-OR-ARCHIVE-LINK": 5,
-    "FILE-BLOAT-HOTSPOT": 6,
-}
+_CONFIRMED_PRIO = {"PYTHON-SYNTAX-ERROR": 0, "SECRET-TOKEN-LEAK": 1, "INVARIANT-CHECK-FAILED": 2, "INVARIANT-TEST-FAILED": 2, "FILE-OVER-MAX-LINES": 3, "UNUSED-ARGPARSE-FLAG": 4, "LOCAL-HOME-PATH": 5, "BROKEN-DOC-LINK": 6}
+_SUSPICION_PRIO = {"CAUSAL-UNWEIGHTED-SUM": 0, "PARITY-SILENT-DETACH-SKIP": 1, "SWALLOWED-EXCEPT": 2, "DUPLICATE-HELPER": 3, "LOCAL-HOME-PATH": 4, "STALE-ARTIFACT-OR-ARCHIVE-LINK": 5, "FILE-BLOAT-HOTSPOT": 6}
+
+
+def safe_utf8(s: str) -> str:
+    """Replace POSIX surrogateescape code points so string is strictly UTF-8 encodable."""
+    try: s.encode("utf-8"); return s
+    except UnicodeEncodeError: return "".join(f"\\x{ord(c) - 0xDC00:02x}" if 0xDC80 <= ord(c) <= 0xDCFF else c for c in s)
+
+
+def safe_rel_key(s: str) -> str:
+    """Injectively encode POSIX relative paths/exts (escaping literal `\\` and surrogates) with zero collision."""
+    if "\\" not in s:
+        try: s.encode("utf-8"); return s
+        except UnicodeEncodeError: pass
+    return "".join("\\\\" if c == "\\" else (f"\\x{ord(c) - 0xDC00:02x}" if 0xDC80 <= ord(c) <= 0xDCFF else c) for c in s)
 
 
 def is_link_or_junction(p: Path) -> bool:
     """Return True for POSIX/Windows symlinks and Windows directory junctions/reparse points."""
     try:
-        if p.is_symlink():
-            return True
+        if p.is_symlink(): return True
         st = os.lstat(p)
         reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
         return bool(reparse and (getattr(st, "st_file_attributes", 0) & reparse))
-    except OSError:
-        return False
+    except OSError: return False
 
 
-def _repl_home(m: re.Match[str]) -> str:
-    return "<REDACTED_HOME>/" if m.group(0).endswith(("/", "\\")) else "<REDACTED_HOME>"
+def _repl_home(m: re.Match[str]) -> str: return "<REDACTED_HOME>/" if m.group(0).endswith(("/", "\\")) else "<REDACTED_HOME>"
 
 
 def scrub_text(text: str) -> tuple[str, int]:
@@ -57,14 +60,21 @@ def scrub_text(text: str) -> tuple[str, int]:
     return out, (n1 + n2)
 
 
-def validate_pack_target(out_path: Path, repo_root: Path | None = None) -> tuple[Path | None, str | None]:
+def scrub_json_obj(obj: Any) -> Any:
+    """Recursively redact secret tokens from strings and dict keys for machine-readable CLI output."""
+    if isinstance(obj, str): return SECRET_RE.sub("<REDACTED_SECRET>", safe_utf8(obj))
+    if isinstance(obj, list): return [scrub_json_obj(x) for x in obj]
+    if isinstance(obj, dict): return {scrub_json_obj(str(k)): scrub_json_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def validate_pack_target(out_path: Path, repo_root: Path | None = None, repo_raw: Path | None = None) -> tuple[Path | None, str | None]:
     """Validate `--pack` destination without following symlinks/junctions or overwriting dirs/hardlinks."""
     raw = out_path.expanduser()
     if is_link_or_junction(raw): return None, f"pack target refuses symlink/junction: {out_path}"
     if is_link_or_junction(raw.parent) and not raw.parent.exists(): return None, f"pack parent is a dangling symlink: {out_path}"
-    if not raw.exists(): pass
-    elif not raw.is_file(): return None, f"pack target is not a regular file: {out_path}"
-    else:
+    if raw.exists():
+        if not raw.is_file(): return None, f"pack target is not a regular file: {out_path}"
         try:
             if os.lstat(raw).st_nlink > 1: return None, f"pack target has multiple hardlinks (refusing shared inode): {out_path}"
         except OSError as exc: return None, f"pack target unreadable: {exc}"
@@ -73,13 +83,15 @@ def validate_pack_target(out_path: Path, repo_root: Path | None = None) -> tuple
     if anc.exists() and not anc.is_dir(): return None, f"pack parent is not a directory: {out_path}"
     real_parent = raw.parent.resolve()
     if repo_root is not None:
-        rr, r_abs = repo_root.expanduser().resolve(), Path(os.path.abspath(str(repo_root.expanduser())))
+        rr = repo_root.expanduser().resolve()
+        bases = {rr, Path(os.path.abspath(str(repo_root.expanduser())))}
+        if repo_raw is not None: bases.add(Path(os.path.abspath(str(repo_raw.expanduser()))))
         syn_abs, raw_full = Path(os.path.abspath(str(raw))), (raw if raw.is_absolute() else (Path.cwd() / raw))
-        enters_repo = syn_abs.is_relative_to(r_abs) or syn_abs.is_relative_to(rr)
+        enters_repo = any(syn_abs.is_relative_to(b) for b in bases)
         cur = Path(raw_full.anchor) if raw_full.anchor else Path(".")
         for part in raw_full.parts[1 if raw_full.anchor else 0 : -1]:
             cur = cur / part
-            if Path(os.path.normpath(str(cur))) in (r_abs, rr): enters_repo = True
+            if Path(os.path.normpath(str(cur))) in bases: enters_repo = True; continue
             if enters_repo and is_link_or_junction(cur) and not cur.resolve().is_relative_to(rr):
                 return None, f"pack parent link/junction escapes repository: {out_path}"
         if enters_repo and not real_parent.is_relative_to(rr):
@@ -98,8 +110,7 @@ def _snippet(repo_root: Path, rel_path: str, line_no: int, *, radius: int = 2, t
             raw_text = rp.read_text(encoding="utf-8", errors="replace")
         except OSError: return "", 0
     raw_lines = raw_text.splitlines()
-    lo, hi = max(0, line_no - 1 - radius), min(len(raw_lines), line_no + radius)
-    out, n_red = [], 0
+    lo, hi, out, n_red = max(0, line_no - 1 - radius), min(len(raw_lines), line_no + radius), [], 0
     for i in range(lo, hi):
         clean_ln, n = scrub_text(raw_lines[i])
         n_red += n; out.append(f"{i + 1:>4d}: {clean_ln[:140]}")
@@ -124,14 +135,11 @@ def build_audit_context_markdown(
     """Build a fixed-budget, secret-scrubbed Markdown dossier suitable for `rds ask --pure --context`."""
     cs = report.get("checked_summary") or {}
     confirmed, suspicions, unchecked = report.get("confirmed") or [], report.get("suspicions") or [], report.get("unchecked") or []
-    largest_code = report.get("largest_code_files") or report.get("largest_files") or []
-    largest_all, inv_exec = report.get("largest_files") or [], cs.get("invariants_executed") or []
-    fan_in: Counter[str] = Counter(d for deps in (report.get("import_graph") or {}).values() for d in deps)
-    snip_redactions = 0
-
+    largest_code, largest_all = report.get("largest_code_files") or report.get("largest_files") or [], report.get("largest_files") or []
+    inv_exec, fan_in, snip_red = cs.get("invariants_executed") or [], Counter(d for deps in (report.get("import_graph") or {}).values() for d in deps), 0
     parts: list[str] = [
         "# Whole-Repository Audit Context Dossier", "",
-        f"- **Repository**: `{repo_root.name}` (git rev `{report.get('git_rev') or 'nogit'}`, mode `{report.get('source_mode')}`)",
+        f"- **Repository**: `{safe_utf8(repo_root.name)}` (git rev `{report.get('git_rev') or 'nogit'}`, mode `{report.get('source_mode')}`)",
         f"- **Scanned**: {cs.get('files_scanned', 0)} text files ({cs.get('python_ast_parsed', 0)}/{cs.get('python_files', cs.get('python_ast_parsed', 0))} Python AST parsed, {cs.get('total_lines', 0)} total lines; skipped={cs.get('skipped_count', 0)}, unreadable={cs.get('unreadable_count', 0)})",
         f"- **Extension mix**: {', '.join(f'{k}:{v}' for k, v in (cs.get('ext_counts') or {}).items())}",
         f"- **Triage counts**: Confirmed={len(confirmed)} | Suspicions={len(suspicions)} | Unchecked={len(unchecked)}", "",
@@ -139,50 +147,43 @@ def build_audit_context_markdown(
         *[f"| `{lf['path']}` | {lf['lines']} | {lf['bytes']} |" for lf in largest_code[:10]],
     ]
     code_paths = {x["path"] for x in largest_code[:10]}
-    big_data = [x for x in largest_all if x["path"] not in code_paths and x["lines"] >= 2000][:4]
-    if big_data: parts.extend(["", "**Largest non-code data/doc files**: " + ", ".join(f"`{x['path']}` ({x['lines']}L)" for x in big_data)])
+    if big_data := [x for x in largest_all if x["path"] not in code_paths and x["lines"] >= 2000][:4]:
+        parts.extend(["", "**Largest non-code data/doc files**: " + ", ".join(f"`{x['path']}` ({x['lines']}L)" for x in big_data)])
     if fan_in: parts.extend(["", "**Top local import hubs (fan-in)**: " + ", ".join(f"`{m}` ({c})" for m, c in fan_in.most_common(10))])
-
     for title, items, prio, lim, skip_snips in (
         (f"## 2. Confirmed Defects ({len(confirmed)})", confirmed, _CONFIRMED_PRIO, 24, {"SECRET-TOKEN-LEAK"}),
         (f"## 3. Suspicions & Architectural Hotspots ({len(suspicions)})", suspicions, _SUSPICION_PRIO, 28, {"FILE-BLOAT-HOTSPOT", "SECRET-TOKEN-LEAK"}),
     ):
         parts.extend(["", title, ""])
         if not items: parts.append("- None flagged."); continue
-        by_code = Counter(x["code"] for x in items)
-        parts.extend(["Summary by rule: " + ", ".join(f"`{k}`={v}" for k, v in by_code.most_common()), ""])
+        parts.extend(["Summary by rule: " + ", ".join(f"`{k}`={v}" for k, v in Counter(x["code"] for x in items).most_common()), ""])
         snips: Counter[str] = Counter()
         for it in _select_balanced(items, prio, max_total=lim, max_per_rule=6):
             parts.append(f"- **{it['code']}** `{it['path']}:{it['line']}` — {it['message']}")
             if it["code"] not in skip_snips and snips[it["code"]] < 3:
                 snip, n_red = _snippet(repo_root, it["path"], int(it.get("line") or 1), text_cache=text_cache)
-                snip_redactions += n_red
+                snip_red += n_red
                 if snip: parts.append(f"```text\n{snip}\n```"); snips[it["code"]] += 1
-
     parts.extend(["", "## 4. Unchecked Blind Spots (Focus External Review Here)", ""])
     if inv_exec: parts.append("- Executed invariants: " + ", ".join(f"`{x['name']}` (rc={x['rc']})" for x in inv_exec))
     parts.extend(f"- {u}" for u in unchecked)
     if skipped_sample := (report.get("skipped_files") or []):
         parts.append("- Sample skipped files: " + ", ".join(f"`{s['path']}` ({s['reason']})" for s in skipped_sample[:12]))
-    parts.extend([
-        "", "## 5. Suggested External Review Command", "", "```bash",
-        f'rds ask --pure --model codex/gpt-6.3-astra --context {context_name} "Challenge each finding and identify missed architectural/scientific risks."',
-        "```",
-    ])
-    scrubbed, n_doc = scrub_text("\n".join(parts) + "\n")
+    parts.extend(["", "## 5. Suggested External Review Command", "", "```bash", f'rds ask --pure --model codex/gpt-6.3-astra --context {safe_utf8(context_name)} "Challenge each finding and identify missed architectural/scientific risks."', "```"])
+    scrubbed, n_doc = scrub_text(safe_utf8("\n".join(parts) + "\n"))
     budget = max(2000, int(max_chars))
     if len(scrubbed) > budget:
         tail = "\n\n... [truncated to context budget]\n"
         scrubbed = scrubbed[: budget - len(tail)].rstrip() + tail
-    return scrubbed, (snip_redactions + n_doc)
+    return scrubbed, (snip_red + n_doc)
 
 
 def write_audit_context(
     report: dict[str, Any], repo_root: Path, out_path: Path, *, max_chars: int = 24000,
-    text_cache: dict[str, str] | None = None,
+    text_cache: dict[str, str] | None = None, repo_raw: Path | None = None,
 ) -> dict[str, Any]:
     """Atomically write secret-scrubbed Markdown dossier to validated `out_path` and return metadata."""
-    safe_out, err = validate_pack_target(out_path, repo_root=repo_root)
+    safe_out, err = validate_pack_target(out_path, repo_root=repo_root, repo_raw=repo_raw)
     if err or safe_out is None: raise ValueError(err or "invalid pack target")
     md, redacted_n = build_audit_context_markdown(report, repo_root, max_chars=max_chars, context_name=safe_out.name, text_cache=text_cache)
     safe_out.parent.mkdir(parents=True, exist_ok=True)
@@ -194,4 +195,4 @@ def write_audit_context(
     except Exception:
         if tmp_name and os.path.exists(tmp_name): os.unlink(tmp_name)
         raise
-    return {"out_path": str(safe_out), "chars": len(md), "redacted_count": redacted_n}
+    return {"out_path": safe_utf8(str(safe_out)), "chars": len(md), "redacted_count": redacted_n}
