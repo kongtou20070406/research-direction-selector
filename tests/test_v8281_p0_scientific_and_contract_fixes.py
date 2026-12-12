@@ -184,7 +184,9 @@ def test_cli_ask_flags_sessions_flags_brief_beliefs_delta_and_unified_routing(tm
     assert sr.match_trigger_patterns([r"\blatex\b"], "帮我改latex排版")
     assert check_routes.check_trigger_non_collisions(ROOT / "skills") == []
 
-    # 5. Version metadata >= 8.28.1
+    # 5. Version metadata synced with pyproject.toml and >= 8.28.1
+    import tomllib
     rds_profile.current_rds_version.cache_clear()
     ver = rds_profile.current_rds_version(str(ROOT))
-    assert tuple(int(x) for x in ver.split(".")[:3]) >= (8, 28, 1)
+    pyproj_ver = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    assert ver == pyproj_ver and tuple(int(x) for x in ver.split(".")[:3]) >= (8, 28, 1)

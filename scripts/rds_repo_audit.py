@@ -15,11 +15,13 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tokenize
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
+from xml.etree import ElementTree as ET
 
 sys.dont_write_bytecode = True
 _HERE = str(Path(__file__).resolve().parent)
@@ -27,6 +29,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import rds_repo_pack  # noqa: E402
+import rds_repo_scrub  # noqa: E402
 
 _SKIP_DIRS = frozenset({
     ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -60,27 +63,13 @@ _GENERIC_FN_NAMES = frozenset({
 _PARITY_FILE_HINTS = ("guard", "parity", "causal", "eval", "verify", "check", "gate", "audit")
 
 
-_safe_utf8, _safe_rel_key = rds_repo_pack.safe_utf8, rds_repo_pack.safe_rel_key
+_safe_utf8, _safe_rel_key = rds_repo_scrub.safe_utf8, rds_repo_scrub.safe_rel_key
+_path_stays_inside, _scrub_streams = rds_repo_scrub.path_stays_inside, rds_repo_scrub.scrub_streams
 
 
 def _safe_rel(p: Path, root: Path) -> str | None:
     try: return _safe_rel_key(p.relative_to(root).as_posix())
     except ValueError: return None
-
-
-def _path_stays_inside(p: Path, root: Path) -> bool:
-    """Verify every component below `root` does not escape via symlink/junction before stat/read."""
-    try: rel_parts = p.relative_to(root).parts
-    except ValueError: return False
-    cur = root
-    for part in rel_parts:
-        cur = cur / part
-        if rds_repo_pack.is_link_or_junction(cur):
-            try:
-                if not cur.resolve().is_relative_to(root): return False
-            except (OSError, ValueError): return False
-    try: return p.resolve().is_relative_to(root)
-    except (OSError, ValueError): return False
 
 
 def _git_info(repo: Path) -> tuple[str, list[Path] | None]:
@@ -139,6 +128,7 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
 
 
 def _extract_argparse_dest(call: ast.Call) -> str | None:
+    if any(kw.arg is None for kw in call.keywords): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
     act, h_kw = kws.get("action"), kws.get("help")
     if isinstance(act, ast.Constant) and str(act.value) in ("help", "version"): return None
@@ -284,10 +274,13 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     return confirmed, suspicions
 
 
-def _scrub_streams(stdout: str | None, stderr: str | None) -> str:
-    s1, _ = rds_repo_pack.scrub_text((stdout or "").strip())
-    s2, _ = rds_repo_pack.scrub_text((stderr or "").strip())
-    return "\n".join(x for x in (s1, s2) if x)
+def _junit_counts(xml_p: Path) -> tuple[int, int]:
+    """Return (tests_ran, failures_plus_errors) parsed from pytest JUnit XML."""
+    root = ET.parse(xml_p).getroot()
+    suites = list(root.iter("testsuite")) if root.tag == "testsuites" else [root]
+    tests = sum(int(s.attrib.get("tests", "0")) for s in suites)
+    bad = sum(int(s.attrib.get("failures", "0")) + int(s.attrib.get("errors", "0")) for s in suites)
+    return tests, bad
 
 
 def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
@@ -305,24 +298,32 @@ def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[d
     inv_tests = [p for p in raw_invs if _path_stays_inside(p, repo_root)]
     if len(inv_tests) < len(raw_invs): notes.append("Skipped invariant test file(s) symlinked outside repository boundary.")
     if inv_tests:
+        py_iso = [sys.executable, "-I", "-X", "utf8", "-B"]
         try:
-            probe = subprocess.run([*py_base, "-c", "import pytest"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+            probe = subprocess.run([*py_iso, "-c", "import pytest; assert hasattr(pytest, 'main')"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             if probe.returncode != 0:
                 perr = _scrub_streams(probe.stdout, probe.stderr)
-                notes.append("Invariant tests skipped: pytest is not installed in isolated Python environment." if ("No module named 'pytest'" in perr or "No module named pytest" in perr) else f"Invariant tests skipped: pytest import failed in isolated environment ({perr[-180:]}).")
+                last_ln = perr.splitlines()[-1] if perr else ""
+                is_missing = "ModuleNotFoundError: No module named 'pytest'" in last_ln or "No module named pytest" in last_ln
+                notes.append("Invariant tests skipped: pytest is not installed in isolated Python environment." if is_missing else f"Invariant tests skipped: pytest import failed in isolated environment ({perr[-180:]}).")
             else:
-                cp = subprocess.run([*py_base, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-r", "fE", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
-                if cp.returncode == 5: notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
-                else:
-                    executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
-                    if cp.returncode != 0:
-                        clean_msg = _scrub_streams(cp.stdout, cp.stderr)
-                        inv_rels = [_safe_rel_key(p.relative_to(repo_root).as_posix()) for p in inv_tests]
-                        summary = clean_msg.rsplit("short test summary info", 1)[-1] if "short test summary info" in clean_msg else ""
-                        failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^FAILED\s+([^\s:]+)::", summary, re.M)]
-                        hit_rel = next((r for fn in failed_nodes for r in inv_rels if fn == r or fn.endswith("/" + Path(r).name) or fn == Path(r).name), inv_rels[0] if len(inv_rels) == 1 else "tests/")
-                        confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": clean_msg[-240:]})
-        except (subprocess.TimeoutExpired, OSError) as exc: notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
+                with tempfile.TemporaryDirectory(prefix="rds_inv_") as td:
+                    xml_p = Path(td) / "junit.xml"
+                    cp = subprocess.run([*py_iso, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+                    clean_msg = _scrub_streams(cp.stdout, cp.stderr)
+                    tests_ran, xml_bad = _junit_counts(xml_p) if xml_p.is_file() else (0, 0)
+                    if cp.returncode == 5: notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
+                    elif cp.returncode in (2, 3, 4) and xml_bad == 0: notes.append(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {clean_msg[-180:]}")
+                    elif cp.returncode == 0 and tests_ran == 0: notes.append("Invariant pytest exited 0 without JUnit test execution evidence; verify runner isolation.")
+                    else:
+                        executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
+                        if cp.returncode != 0:
+                            inv_rels = [_safe_rel_key(p.relative_to(repo_root).as_posix()) for p in inv_tests]
+                            summary = clean_msg.rsplit("short test summary info", 1)[-1] if "short test summary info" in clean_msg else ""
+                            failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)", summary, re.M)]
+                            hit_rel = next((r for fn in failed_nodes for r in inv_rels if fn == r or fn.endswith("/" + Path(r).name) or fn == Path(r).name), inv_rels[0] if len(inv_rels) == 1 else "tests/")
+                            confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": clean_msg[-240:]})
+        except (subprocess.TimeoutExpired, OSError, ET.ParseError, ValueError) as exc: notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
     if not executed and not notes: notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
     return confirmed, executed, notes
 
@@ -392,23 +393,22 @@ def run_repo_audit(
     code_files = [f for f in files if f["ext"] in _CODE_EXTS]
     report: dict[str, Any] = {
         "ok": not confirmed, "repo_root": _safe_utf8(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"],
-        "checked_summary": {
-            "files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok,
-            "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]),
-            "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": invariants_run,
-        },
+        "checked_summary": {"files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok, "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]), "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": invariants_run},
         "largest_code_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(code_files, key=lambda x: -x["lines"])[:10]],
         "largest_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(files, key=lambda x: -x["lines"])[:10]],
         "import_graph": import_graph, "confirmed": confirmed, "suspicions": suspicions, "unchecked": unchecked,
         "skipped_files": inv["skipped"][:40], "unreadable_files": inv["unreadable"][:20],
     }
     if pack_out is not None:
-        report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
+        try:
+            report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "usage_error": f"failed to write pack dossier: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
     return report
 
 
 def format_report_text(rep: dict[str, Any]) -> str:
-    if rep.get("usage_error"): return _SECRET_RE.sub("<REDACTED_SECRET>", f"rds verify --repo: {rep['usage_error']}")
+    if rep.get("usage_error"): return rds_repo_pack.scrub_secrets(f"rds verify --repo: {rep['usage_error']}")[0]
     cs = rep.get("checked_summary") or {}
     lines = [
         f"REPO AUDIT [{'PASS' if rep.get('ok') else 'FAIL'}] root={rep.get('repo_root')} rev={rep.get('git_rev') or 'nogit'}",
@@ -418,21 +418,19 @@ def format_report_text(rep: dict[str, Any]) -> str:
         *[f"  [SUSPICION] {s['code']} {s['path']}:{s['line']} — {s['message']}" for s in (rep.get("suspicions") or [])[:15]],
         *[f"  [UNCHECKED] {u}" for u in (rep.get("unchecked") or [])[:8]],
     ]
-    if pk := rep.get("pack"):
-        lines.append(f"  [PACKED]    {pk['out_path']} ({pk['chars']} chars, redacted={pk['redacted_count']})")
-    return _SECRET_RE.sub("<REDACTED_SECRET>", "\n".join(lines))
+    if pk := rep.get("pack"): lines.append(f"  [PACKED]    {pk['out_path']} ({pk['chars']} chars, redacted={pk['redacted_count']})")
+    return rds_repo_pack.scrub_secrets("\n".join(lines))[0]
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="0-token whole-repository health & risk audit.")
-    ap.add_argument("repo", nargs="?", type=Path, default=Path("."))
-    ap.add_argument("--pack", type=Path, default=None, help="Write secret-scrubbed structured Markdown dossier for `rds ask --pure --context`")
-    ap.add_argument("--run-invariants", action="store_true", help="Explicitly execute discovered repo invariant checks/tests")
-    ap.add_argument("--strict-public", action="store_true", help="Treat local user-home paths as Confirmed defects (for public release)")
-    ap.add_argument("--soft-lines", type=int, default=600)
-    ap.add_argument("--max-lines", type=int, default=1000)
-    ap.add_argument("--max-pack-chars", type=int, default=24000)
-    ap.add_argument("--json", action="store_true")
+    for k, flag_kw in (
+        ("repo", {"nargs": "?", "type": Path, "default": Path(".")}), ("--pack", {"type": Path, "default": None}),
+        ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}),
+        ("--soft-lines", {"type": int, "default": 600}), ("--max-lines", {"type": int, "default": 1000}),
+        ("--max-pack-chars", {"type": int, "default": 24000}), ("--json", {"action": "store_true"}),
+    ):
+        ap.add_argument(k, **flag_kw)
     args = ap.parse_args(argv)
     rep = run_repo_audit(args.repo, pack_out=args.pack, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public), soft_lines=args.soft_lines, max_lines=args.max_lines, max_pack_chars=args.max_pack_chars)
     if rep.get("usage_error"):

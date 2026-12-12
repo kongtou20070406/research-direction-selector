@@ -547,17 +547,75 @@ def test_v4_cross_alias_pack_url_encoded_snippet_json_collision_auth_header_dyna
     rep_d = rds_repo_audit.run_repo_audit(repo_d)
     assert rep_d["ok"] is True and not rep_d["confirmed"]
 
-    # P1-5: shadowed broken pytest import surfaces import error instead of claiming not installed
+    # P1-5: local `pytest.py` with `VALUE = 1` cannot spoof rc=0 under `-I` isolated runner
     repo_sh = tmp_path / "shadow_pytest"
-    _write(repo_sh / "pytest.py", "raise RuntimeError('broken_local_shadow')\n")
-    _write(repo_sh / "tests" / "test_x_invariant.py", "def test_x():\n    assert True\n")
+    _write(repo_sh / "pytest.py", "VALUE = 1\n")
+    _write(repo_sh / "tests" / "test_x_invariant.py", "def test_x():\n    assert False\n")
     rep_sh = rds_repo_audit.run_repo_audit(repo_sh, run_invariants=True)
-    assert any("import failed" in u and "broken_local_shadow" in u for u in rep_sh["unchecked"])
+    assert rep_sh["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_sh["confirmed"])
 
     # P1-6: full U+D800..U+DFFF surrogate safety + injective safe_rel_key
     for cp in (0xD800, 0xDBFF, 0xDC00, 0xDC80, 0xDFFF):
         assert rds_repo_pack.safe_utf8(chr(cp)).encode("utf-8")
     assert rds_repo_pack.safe_rel_key("a\ud800.py") != rds_repo_pack.safe_rel_key(r"a\ud800.py")
+
+
+def test_v5_encoded_filename_partial_bearer_dotdot_hardlink_kwargs_error_node_and_probe_classify(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import unquote
+
+    # P0-1 & P0-2: URL-encoded filename (`sk%2D...py`) and partial-match encoded Bearer (`AbCd%2F...`) across MD/JSON/text
+    tail = "Z9" * 13
+    repo = tmp_path / "v5_enc"
+    _write(repo / f"sk%2D{tail}.py", "X = 1\n")
+    hdr = "Authoriz" + "ation: Bearer "
+    _write(repo / "partial.py", f"# {hdr}AbCd%2F{tail}\ndef broken(:\n    pass\n")
+    pack_p = repo / "sub dir" / "my audit.md"
+    rc = rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--json"])
+    assert rc == 1
+    out_json = capsys.readouterr().out
+    out_md = pack_p.read_text(encoding="utf-8")
+    out_txt = rds_repo_audit.format_report_text(rds_repo_audit.run_repo_audit(repo))
+    for channel in (out_md, unquote(out_md), out_json, unquote(out_json), out_txt, unquote(out_txt)):
+        assert tail not in channel and "sk%2D" not in channel and f"sk-{tail}" not in channel
+    assert "'sub dir/my audit.md'" in out_md
+
+    # P1-2: nonexistent intermediate + `..` resolving to existing hardlink must be rejected
+    repo_hl = tmp_path / "v5_hl"
+    readme = _write(repo_hl / "README.md", "KEEP_README")
+    hl = repo_hl / "target_hl.md"
+    os.link(readme, hl)
+    rep_hl = rds_repo_audit.run_repo_audit(repo_hl, pack_out=repo_hl / "ghost_dir" / ".." / "target_hl.md")
+    assert rep_hl["ok"] is False and "hardlink" in rep_hl.get("usage_error", "")
+    assert readme.read_text(encoding="utf-8") == "KEEP_README"
+
+    # P1-3: argparse `**opts` unpacking must not raise Confirmed UNUSED-ARGPARSE-FLAG
+    repo_kw = tmp_path / "v5_kw"
+    _write(repo_kw / "cli_kw.py", "import argparse\ndef main(argv=None):\n    ap = argparse.ArgumentParser()\n    opts = {'dest': 'width'}\n    ap.add_argument('--cols', **opts)\n    args = ap.parse_args(argv)\n    return args.width\n")
+    assert rds_repo_audit.run_repo_audit(repo_kw)["ok"] is True
+
+    # P1-4: fixture setup ERROR attribution picks exact failing file
+    repo_err = tmp_path / "v5_err"
+    _write(repo_err / "tests" / "test_a_invariant.py", "def test_a():\n    assert True\n")
+    _write(repo_err / "tests" / "test_err_invariant.py", "import pytest\n@pytest.fixture\ndef boom():\n    raise RuntimeError('setup_boom')\ndef test_e(boom):\n    pass\n")
+    rep_err = rds_repo_audit.run_repo_audit(repo_err, run_invariants=True)
+    hits = [d for d in rep_err["confirmed"] if d["code"] == "INVARIANT-TEST-FAILED"]
+    assert len(hits) == 1 and hits[0]["path"] == "tests/test_err_invariant.py"
+
+    # P1-4 / P1-5: broken import probe surfaces import failure (not 'not installed') & rc=4 goes to unchecked
+    def _broken_probe(*_a, **_kw):
+        return subprocess.CompletedProcess(["py"], 1, stdout="", stderr="Traceback...\nRuntimeError: broken_dep_init")
+
+    monkeypatch.setattr(subprocess, "run", _broken_probe)
+    rep_bp = rds_repo_audit.run_repo_audit(repo_err, run_invariants=True)
+    assert rep_bp["ok"] is True and any("import failed" in u and "broken_dep_init" in u for u in rep_bp["unchecked"])
+
+    # P2: pack write OSError yields structured JSON usage_error + exit 2
+    monkeypatch.undo()
+    monkeypatch.setattr(rds_repo_pack, "write_audit_context", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    assert rds_cli.main(["verify", "--repo", str(repo_kw), "--pack", str(tmp_path / "fail.md"), "--json"]) == 2
+    assert "usage_error" in json.loads(capsys.readouterr().out)
 
 
 def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:
@@ -664,6 +722,7 @@ def test_p1_invariants_zero_tests_and_timeout_go_to_unchecked(tmp_path: Path, mo
 def test_charter_line_caps_and_zero_fp_on_fixed_torch_guard() -> None:
     assert len((SCRIPTS_DIR / "rds_repo_audit.py").read_text(encoding="utf-8").splitlines()) <= 450
     assert len((SCRIPTS_DIR / "rds_repo_pack.py").read_text(encoding="utf-8").splitlines()) <= 200
+    assert len((SCRIPTS_DIR / "rds_repo_scrub.py").read_text(encoding="utf-8").splitlines()) <= 210
     assert len((SCRIPTS_DIR / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
 
     tg_path = REPO_ROOT / "skills" / "research-gate" / "scripts" / "torch_guard.py"
