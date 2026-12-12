@@ -61,38 +61,38 @@ def _walk_pruned(root: Path) -> tuple[list[Path], list[str]]:
 def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_inodes: set[tuple[int, int]] | None = None, exclude_abs: set[Path] | None = None) -> dict[str, Any]:
     root = repo.expanduser().resolve(); git_rev, listed, git_err = _git_info(root)
     if git_err: return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files_failed", "git_error": git_err, "files": [], "skipped": [], "unreadable": [], "decode_notes": [], "walk_errors": [], "raw_to_pub": {}, "secret_rels": [], "ext_counts": {}, "total_lines": 0}
-    candidates, walk_errs = (listed, []) if listed is not None else _walk_pruned(root)
-    ex_abs, ex_ino, files, skipped, unreadable, decode_notes, secret_rels, ext_counts, raw_to_pub, total_lines, sec_idx = exclude_abs or set(), exclude_inodes or set(), [], [], [], [], [], Counter(), {}, 0, 0
+    cands, walk_errs = (listed, []) if listed is not None else _walk_pruned(root)
+    ex_a, ex_i, files, skipped, unr, dec_n, sec_r, ext_c, r2p, tot_l, sec_i = exclude_abs or set(), exclude_inodes or set(), [], [], [], [], [], Counter(), {}, 0, 0
     _sk = lambda p_, r_, s_: skipped.append({"path": p_, "reason": r_, "secret_name": s_})
-    _unr = lambda p_, e_, s_: unreadable.append({"path": p_, "error": type(e_).__name__ if s_ else _sc.scrub_secrets(str(e_))[0], "secret_name": s_})
-    for p in candidates:
+    _unr = lambda p_, e_, s_: unr.append({"path": p_, "error": type(e_).__name__ if s_ else _sc.scrub_secrets(str(e_))[0], "secret_name": s_})
+    for p in cands:
         rel, raw_rel = _safe_rel(p, root)
         if not rel or any(part in _SKIP_DIRS for part in Path(rel).parts[:-1]): continue
-        is_test_p, secret_name = (raw_rel.startswith("tests/") or "/tests/" in raw_rel), _has_real_secret(raw_rel, is_test=False)
-        pub_rel = (f"<REDACTED_SECRET_PATH#{sec_idx}>" if (sec_idx := sec_idx + 1) else rel) if secret_name else rel; raw_to_pub[raw_rel] = pub_rel
-        if secret_name: secret_rels.append(raw_rel)
-        if not _path_stays_inside(p, root): _sk(pub_rel, "symlink_outside_repo", secret_name); continue
-        if _has_link_below(p, root): _sk(pub_rel, "symlink_skipped", secret_name); continue
+        is_t, sec_n = (raw_rel.startswith("tests/") or "/tests/" in raw_rel), _has_real_secret(raw_rel, is_test=False)
+        pub = (f"<REDACTED_SECRET_PATH#{sec_i}>" if (sec_i := sec_i + 1) else rel) if sec_n else rel; r2p[raw_rel] = pub
+        if sec_n: sec_r.append(raw_rel)
+        if not _path_stays_inside(p, root): _sk(pub, "symlink_outside_repo", sec_n); continue
+        if _has_link_below(p, root): _sk(pub, "symlink_skipped", sec_n); continue
         try:
-            if not p.exists(): _sk(pub_rel, "deleted_in_worktree", secret_name); continue
+            if not p.exists(): _sk(pub, "deleted_in_worktree", sec_n); continue
             if not p.is_file(): continue
-            resolved = p.resolve(); st = resolved.stat()
-            if resolved in ex_abs or (st.st_dev, st.st_ino) in ex_ino: continue
+            res = p.resolve(); st = res.stat()
+            if res in ex_a or (st.st_dev, st.st_ino) in ex_i: continue
             sz = st.st_size
-        except OSError as exc: _unr(pub_rel, exc, secret_name); continue
-        real_ext = _safe_rel_key(p.suffix.lower()) or "(no_ext)"; disp_ext = "(redacted_ext)" if (secret_name and real_ext not in _TEXT_EXTS) else real_ext; ext_counts[disp_ext] += 1
-        if sz > max_bytes: _sk(pub_rel, f"oversized ({sz // 1024} KB > {max_bytes // 1024} KB)", secret_name); continue
-        if real_ext not in _TEXT_EXTS and p.name not in ("Makefile", "Dockerfile", "LICENSE"): _sk(pub_rel, f"non_text_ext ({disp_ext})", secret_name); continue
-        try: raw = resolved.read_bytes()
-        except OSError as exc: _unr(pub_rel, exc, secret_name); continue
-        if b"\x00" in raw[:4096]: _sk(pub_rel, "binary_content", secret_name); continue
-        if real_ext == ".py":
+        except OSError as exc: _unr(pub, exc, sec_n); continue
+        rext = _safe_rel_key(p.suffix.lower()) or "(no_ext)"; dext = "(redacted_ext)" if (sec_n and rext not in _TEXT_EXTS) else rext; ext_c[dext] += 1
+        if sz > max_bytes: _sk(pub, f"oversized ({sz // 1024} KB > {max_bytes // 1024} KB)", sec_n); continue
+        if rext not in _TEXT_EXTS and p.name not in ("Makefile", "Dockerfile", "LICENSE"): _sk(pub, f"non_text_ext ({dext})", sec_n); continue
+        try: raw = res.read_bytes()
+        except OSError as exc: _unr(pub, exc, sec_n); continue
+        if b"\x00" in raw[:4096]: _sk(pub, "binary_content", sec_n); continue
+        if rext == ".py":
             try: enc, _ = tokenize.detect_encoding(io.BytesIO(raw).readline); text = raw.decode(enc, errors="replace")
-            except (SyntaxError, LookupError, UnicodeError, ValueError) as exc: decode_notes.append(f"{pub_rel}: Python codec decode fallback ({type(exc).__name__})"); text = raw.decode("utf-8-sig", errors="replace")
+            except (SyntaxError, LookupError, UnicodeError, ValueError) as exc: dec_n.append(f"{pub}: Python codec decode fallback ({type(exc).__name__})"); text = raw.decode("utf-8-sig", errors="replace")
         else: text = raw.decode("utf-8", errors="replace")
-        n_lines = len(text.splitlines()); total_lines += n_lines
-        files.append({"path": pub_rel, "abs": resolved, "ext": real_ext, "bytes": sz, "lines": n_lines, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if real_ext == ".py" else b"", "secret_name": secret_name, "is_test": is_test_p or p.name.startswith("test_")})
-    return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unreadable, "decode_notes": decode_notes, "walk_errors": walk_errs, "raw_to_pub": raw_to_pub, "secret_rels": secret_rels, "ext_counts": dict(ext_counts.most_common(12)), "total_lines": total_lines}
+        nl = len(text.splitlines()); tot_l += nl
+        files.append({"path": pub, "abs": res, "ext": rext, "bytes": sz, "lines": nl, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if rext == ".py" else b"", "secret_name": sec_n, "is_test": is_t or p.name.startswith("test_")})
+    return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unr, "decode_notes": dec_n, "walk_errors": walk_errs, "raw_to_pub": r2p, "secret_rels": sec_r, "ext_counts": dict(ext_c.most_common(12)), "total_lines": tot_l}
 def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] | None = None, ln_idx: tuple[list[int], list[int]] | None = None, sec_sorted: list[int] | None = None) -> tuple[str, bool] | None:
     if any(kw.arg is None for kw in call.keywords) or any(not (_isa(a, ast.Constant) and _isa(a.value, str)) for a in call.args): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}; act, h_kw = kws.get("action"), kws.get("help")
@@ -124,7 +124,7 @@ def _tgt_names(t: ast.AST) -> set[str]:
         elif _isa(x, (ast.Tuple, ast.List)): st.extend(x.elts)
         elif _isa(x, ast.Starred): st.append(x.value)
     return out
-_is_dyn_loc = lambda n: _isa(n, ast.Call) and _isa(n.func, ast.Name) and n.func.id in ("locals", "vars") and not n.args and not n.keywords
+_is_dyn_loc = lambda n: _isa(n, ast.Call) and not n.args and not n.keywords and ((_isa(n.func, ast.Name) and n.func.id in ("locals", "vars")) or (_isa(n.func, ast.Attribute) and n.func.attr in ("locals", "vars")))
 def _nested_free(sub_scopes: list[ast.AST]) -> tuple[set[str], bool]:
     out, dyn_l = set(), False
     def _scan_expr(expr: ast.AST, bound: frozenset[str], *, lw: bool = False, in_outer: bool = False, ch_b: frozenset[str] | None = None) -> None:
@@ -159,46 +159,47 @@ def _nested_free(sub_scopes: list[ast.AST]) -> tuple[set[str], bool]:
         inner: list[ast.AST] = []; bnodes = list(_walk_scope(sc, inner))
         hdrs = (*sc.args.defaults, *(x for x in sc.args.kw_defaults if x is not None), *getattr(sc, "decorator_list", ()), *getattr(sc, "type_params", ()), *(a.annotation for a in (*sc.args.posonlyargs, *sc.args.args, *sc.args.kwonlyargs, sc.args.vararg, sc.args.kwarg) if a and a.annotation), *((sc.returns,) if getattr(sc, "returns", None) else ()))
         hids = {id(n) for e in hdrs for n in ast.walk(e)}; gn = {nm for n in bnodes if id(n) not in hids and _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}
-        locs = ({n.id for n in bnodes if id(n) not in hids and _isa(n, ast.Name) and _isa(n.ctx, ast.Store)} | _fn_param_names(sc.args) | {nm for n in bnodes if id(n) not in hids and _isa(n, _BIND_N) and _isa((nm := getattr(n, "name", None)), str)}) - gn
+        locs = ({n.id for n in bnodes if id(n) not in hids and _isa(n, ast.Name) and _isa(n.ctx, ast.Store)} | _fn_param_names(sc.args) | {nm for n in bnodes if id(n) not in hids and _isa(n, _BIND_N) and _isa((nm := getattr(n, "name", None)), str)} | {(a.asname or a.name.split(".")[0]) for n in bnodes if id(n) not in hids and _isa(n, (ast.Import, ast.ImportFrom)) for a in n.names if a.name != "*"} | {ch.name for ch in inner if id(ch) not in hids and _isa(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}) - gn
         out.update((gn - outer_b) | ({n.target.id for n in bnodes if id(n) in hids and _isa(n, ast.NamedExpr) and _isa(n.target, ast.Name)} - hb))
         if in_outer and any(id(n) in hids and _is_dyn_loc(n) for n in bnodes): dyn_l = True
         body_b = outer_b | locs; out.update(n.id for n in bnodes if _isa(n, ast.Name) and _isa(n.ctx, ast.Load) and n.id not in (hb if id(n) in hids else body_b))
-        for ch in inner: _scan_sub(ch, hb if id(ch) in hids else body_b, in_outer=(in_outer and id(ch) in hids))
+        for ch in inner: _scan_sub(ch, outer_b if id(ch) in hids else body_b, hdr_b=(hb if id(ch) in hids else None), in_outer=(in_outer and id(ch) in hids))
     for sc in sub_scopes: _scan_sub(sc, frozenset(), in_outer=True)
     return out, dyn_l
 def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_test: bool, soft_lines: int, max_lines: int, repo_stems: set[str], sec_lines: set[int] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[tuple[str, int, int, frozenset[str]]], bool, str | None]:
-    confirmed, suspicions, local_imports, top_funcs, lines = [], [], [], [], text.splitlines()
-    n_lines, in_snapshot = len(lines), bool(set(Path(rel).parts[:-1]) & _SNAPSHOT_DIRS)
+    conf, susp, imps, top_funcs, lines, phys_lns = [], [], [], [], text.splitlines(), _sc._phys_split(text)[0]
+    n_lines, in_snapshot, eff_idx = len(lines), bool(set(Path(rel).parts[:-1]) & _SNAPSHOT_DIRS), (_sc.line_index(text) if len(lines) != len(phys_lns) else None)
+    _sp_ln = (lambda ln: _sc.phys_to_sp_bounds(text, ln, ln, idx=eff_idx)[0]) if eff_idx is not None else (lambda ln: ln)
     if not is_test:
-        if n_lines > max_lines: confirmed.append({"code": "FILE-OVER-MAX-LINES", "path": rel, "line": 1, "message": f"{n_lines} lines exceeds hard ceiling {max_lines}"})
-        elif n_lines > soft_lines: suspicions.append({"code": "FILE-BLOAT-HOTSPOT", "path": rel, "line": 1, "message": f"{n_lines} lines exceeds recommended {soft_lines}-line target"})
+        if n_lines > max_lines: conf.append({"code": "FILE-OVER-MAX-LINES", "path": rel, "line": 1, "message": f"{n_lines} lines exceeds hard ceiling {max_lines}"})
+        elif n_lines > soft_lines: susp.append({"code": "FILE-BLOAT-HOTSPOT", "path": rel, "line": 1, "message": f"{n_lines} lines exceeds recommended {soft_lines}-line target"})
     try: tree = ast.parse(raw_bytes if raw_bytes else text, filename=rel)
     except SyntaxError as exc:
-        confirmed.append({"code": "PYTHON-SYNTAX-ERROR", "path": rel, "line": int(exc.lineno or 1), "message": f"SyntaxError: {_sc.scrub_secrets(str(exc.msg))[0]}"})
-        return confirmed, suspicions, local_imports, top_funcs, False, None
+        conf.append({"code": "PYTHON-SYNTAX-ERROR", "path": rel, "line": _sp_ln(int(exc.lineno or 1)), "message": f"SyntaxError: {_sc.scrub_secrets(str(exc.msg))[0]}"})
+        return conf, susp, imps, top_funcs, False, None
     except (RecursionError, ValueError, MemoryError, UnicodeError, LookupError) as exc:
-        return confirmed, suspicions, local_imports, top_funcs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
+        return conf, susp, imps, top_funcs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
     for node in tree.body:
-        if _isa(node, ast.Import): local_imports.extend(s for a in node.names if (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
-        elif _isa(node, ast.ImportFrom) and node.module and (s := node.module.split(".")[0]) in repo_stems and s != Path(rel).stem: local_imports.append(s)
-        elif _isa(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not is_test and not in_snapshot and not node.name.startswith("_") and node.name not in _GENERIC_FN_NAMES and ((getattr(node, "end_lineno", node.lineno) or node.lineno) - node.lineno) >= 6: top_funcs.append((node.name, node.lineno, len(node.args.args) + len(node.args.kwonlyargs), _fn_structural_tokens(node)))
+        if _isa(node, ast.Import): imps.extend(s for a in node.names if (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
+        elif _isa(node, ast.ImportFrom) and node.module and (s := node.module.split(".")[0]) in repo_stems and s != Path(rel).stem: imps.append(s)
+        elif _isa(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not is_test and not in_snapshot and not node.name.startswith("_") and node.name not in _GENERIC_FN_NAMES and ((getattr(node, "end_lineno", node.lineno) or node.lineno) - node.lineno) >= 6: top_funcs.append((node.name, _sp_ln(node.lineno), len(node.args.args) + len(node.args.kwonlyargs), _fn_structural_tokens(node)))
     for node in ast.walk(tree):
-        if _isa(node, ast.ExceptHandler) and not is_test and _is_broad_exc(node.type) and len(node.body) == 1 and (_isa(node.body[0], ast.Pass) or (_isa(node.body[0], ast.Expr) and _isa(node.body[0].value, ast.Constant))): suspicions.append({"code": "SWALLOWED-EXCEPT", "path": rel, "line": node.lineno, "message": "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"})
+        if _isa(node, ast.ExceptHandler) and not is_test and _is_broad_exc(node.type) and len(node.body) == 1 and (_isa(node.body[0], ast.Pass) or (_isa(node.body[0], ast.Expr) and _isa(node.body[0].value, ast.Constant))): susp.append({"code": "SWALLOWED-EXCEPT", "path": rel, "line": _sp_ln(node.lineno), "message": "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"})
     fns = [n for n in ast.walk(tree) if _isa(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     eff_sec = _sc.secret_lines_in_text(text, is_test=False) if sec_lines is None else sec_lines
-    ln_idx, sec_sorted = (_sc.line_index(text), sorted(eff_sec)) if eff_sec else (None, None)
+    ln_idx, sec_sorted = (eff_idx or _sc.line_index(text), sorted(eff_sec)) if eff_sec else (eff_idx, None)
     if not is_test:
         for fn in fns:
             sub_scopes: list[ast.AST] = []; snodes = list(_walk_scope(fn, sub_scopes))
-            arg_vars, flag_defs, parse_calls, tracked_calls, tracked_b, ctor_p, safe_st, grp_p, sub_p, child_p, parsed_p, dyn = set(), [], [], set(), set(), set(), set(), {}, {}, {}, set(), False
+            arg_src, flag_defs, parse_calls, tr_c, tr_b, ctor_p, safe_st, grp_p, sub_p, child_p, parsed_p, dyn = defaultdict(set), [], [], set(), set(), set(), set(), {}, {}, {}, set(), False
             for n in snodes:
                 if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Call) and len(raw_ts := (n.targets if _isa(n, ast.Assign) else [n.target])) == 1 and _isa(tgt := raw_ts[0], ast.Name):
                     fn_c, tn = n.value.func, tgt.id
                     if (_isa(fn_c, ast.Name) and fn_c.id == "ArgumentParser") or (_isa(fn_c, ast.Attribute) and fn_c.attr == "ArgumentParser"): ctor_p.add(tn); safe_st.add(id(tgt))
-                    elif _isa(fn_c, ast.Attribute) and fn_c.attr in _GRP_METHODS and _isa(fn_c.value, ast.Name): grp_p[tn] = fn_c.value.id; tracked_b.add(id(n.value)); safe_st.add(id(tgt))
-                    elif _isa(fn_c, ast.Attribute) and fn_c.attr == "add_subparsers" and _isa(fn_c.value, ast.Name): sub_p[tn] = fn_c.value.id; tracked_b.add(id(n.value)); safe_st.add(id(tgt))
+                    elif _isa(fn_c, ast.Attribute) and fn_c.attr in _GRP_METHODS and _isa(fn_c.value, ast.Name): grp_p[tn] = fn_c.value.id; tr_b.add(id(n.value)); safe_st.add(id(tgt))
+                    elif _isa(fn_c, ast.Attribute) and fn_c.attr == "add_subparsers" and _isa(fn_c.value, ast.Name): sub_p[tn] = fn_c.value.id; tr_b.add(id(n.value)); safe_st.add(id(tgt))
                     elif _isa(fn_c, ast.Attribute) and fn_c.attr == "add_parser" and (par := fn_c.value.id if _isa(fn_c.value, ast.Name) else (fn_c.value.func.value.id if _isa(fn_c.value, ast.Call) and _isa(fn_c.value.func, ast.Attribute) and fn_c.value.func.attr == "add_subparsers" and _isa(fn_c.value.func.value, ast.Name) else None)):
-                        child_p[tn] = sub_p.get(par, par); tracked_b.add(id(n.value)); safe_st.add(id(tgt)); (tracked_b.add(id(fn_c.value)) if _isa(fn_c.value, ast.Call) else None)
+                        child_p[tn] = sub_p.get(par, par); tr_b.add(id(n.value)); safe_st.add(id(tgt)); (tr_b.add(id(fn_c.value)) if _isa(fn_c.value, ast.Call) else None)
             def _groot_n(name: str) -> str:
                 for _ in range(4): name = grp_p.get(name, name)
                 return name
@@ -215,69 +216,71 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     if (po := _groot(n)) is None or len(n.args) >= 2 or any(_isa(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dyn = True
                     else: parsed_p.add(po)
                 if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Call) and _isa(n.value.func, ast.Attribute) and n.value.func.attr in _PARSE_METHODS:
-                    tracked_calls.add(id(n.value)); is_known = n.value.func.attr in _KNOWN_METHODS; ts = n.targets if _isa(n, ast.Assign) else [n.target]; dyn = dyn or len(ts) > 1
+                    tr_c.add(id(n.value)); is_known, po_v, ts = n.value.func.attr in _KNOWN_METHODS, _groot(n.value), (n.targets if _isa(n, ast.Assign) else [n.target]); dyn = dyn or len(ts) > 1 or po_v is None
                     for t in ts:
-                        if _isa(t, ast.Name): dyn = dyn or is_known; arg_vars.add(t.id)
-                        elif _isa(n, ast.Assign) and _isa(t, ast.Tuple) and t.elts and _isa(t.elts[0], ast.Name): dyn = dyn or (not is_known or len(t.elts) != 2 or not _isa(t.elts[1], ast.Name)); arg_vars.add(t.elts[0].id)
+                        if _isa(t, ast.Name): dyn = dyn or is_known; (arg_src[t.id].add(po_v) if po_v else None)
+                        elif _isa(n, ast.Assign) and _isa(t, ast.Tuple) and t.elts and _isa(t.elts[0], ast.Name): dyn = dyn or (not is_known or len(t.elts) != 2 or not _isa(t.elts[1], ast.Name)); (arg_src[t.elts[0].id].add(po_v) if po_v else None)
                         else: dyn = True
                 if _isa(n, ast.Call) and _isa(n.func, ast.Attribute) and n.func.attr == "add_argument":
-                    if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted): flag_defs.append((extracted[0], extracted[1], n.lineno, _groot(n)))
-            if any(id(c) not in tracked_calls for c in parse_calls) or not (arg_vars and flag_defs and parsed_p) or dyn: continue
-            safe_name_ids: set[int] = set()
+                    if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted): flag_defs.append((extracted[0], extracted[1], _sp_ln(n.lineno), _groot(n)))
+            if any(id(c) not in tr_c for c in parse_calls) or not (arg_src and flag_defs and parsed_p) or dyn: continue
+            safe_n: set[int] = set()
             for _ in range(2):
                 for n in snodes:
-                    if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Name) and n.value.id in arg_vars and (ts := n.targets if _isa(n, ast.Assign) else [n.target]) and all(_isa(t, ast.Name) for t in ts): safe_name_ids.add(id(n.value)); arg_vars.update(t.id for t in ts)
-            used_attrs, gl_nl, (free_sub, dyn_sub) = set(), {nm for n in snodes if _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}, _nested_free(sub_scopes)
-            if dyn_sub or (arg_vars & (gl_nl | free_sub)) or any(_is_dyn_loc(n) for n in snodes): dyn = True
+                    if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Name) and n.value.id in arg_src and (ts := n.targets if _isa(n, ast.Assign) else [n.target]) and all(_isa(t, ast.Name) for t in ts): safe_n.add(id(n.value)); [arg_src[t.id].update(arg_src[n.value.id]) for t in ts]
+            used_by, gl_nl, (free_sub, dyn_sub) = defaultdict(set), {nm for n in snodes if _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}, _nested_free(sub_scopes)
+            if dyn_sub or (set(arg_src) & (gl_nl | free_sub)) or any(_is_dyn_loc(n) for n in snodes): dyn = True
             for n in snodes:
-                if _isa(n, ast.Attribute) and _isa(n.value, ast.Name) and n.value.id in arg_vars:
+                if _isa(n, ast.Attribute) and _isa(n.value, ast.Name) and n.value.id in arg_src:
                     if n.attr == "__dict__": dyn = True; break
-                    safe_name_ids.add(id(n.value)); (used_attrs.add(n.attr) if _isa(n.ctx, ast.Load) else None)
-                elif _isa(n, ast.AugAssign) and _isa(n.target, ast.Attribute) and _isa(n.target.value, ast.Name) and n.target.value.id in arg_vars: used_attrs.add(n.target.attr)
-            if not dyn and any(_isa(n, ast.Name) and n.id in arg_vars and _isa(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in snodes): dyn = True
+                    safe_n.add(id(n.value)); ([used_by[p_].add(n.attr) for p_ in arg_src[n.value.id]] if _isa(n.ctx, ast.Load) else None)
+                elif _isa(n, ast.AugAssign) and _isa(n.target, ast.Attribute) and _isa(n.target.value, ast.Name) and n.target.value.id in arg_src: [used_by[p_].add(n.target.attr) for p_ in arg_src[n.target.value.id]]
+            if not dyn and any(_isa(n, ast.Name) and n.id in arg_src and _isa(n.ctx, ast.Load) and id(n) not in safe_n for n in snodes): dyn = True
             if not dyn:
                 child_p = {k: sub_p.get(v, v) for k, v in child_p.items()}; all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
                 owner, local_p = {**{p: p for p in all_p}, **{g: _groot_n(g) for g in grp_p}, **{s: _groot_n(par) for s, par in sub_p.items()}}, (ctor_p | set(grp_p) | set(sub_p) | set(child_p))
-                safe_c = tracked_calls | tracked_b | {id(n.value) for n in snodes if _isa(n, ast.Expr) and _isa(n.value, ast.Call)}
+                safe_c = tr_c | tr_b | {id(n.value) for n in snodes if _isa(n, ast.Expr) and _isa(n.value, ast.Call)}
                 p_call_ids = {id(n.func.value) for n in snodes if _isa(n, ast.Call) and id(n) in safe_c and _isa(n.func, ast.Attribute) and _isa(n.func.value, ast.Name) and (vn := n.func.value.id) in owner and ((vn in all_p) or (vn in sub_p and n.func.attr == "add_parser") or (vn in grp_p and (n.func.attr == "add_argument" or n.func.attr in _GRP_METHODS)))}
                 dirty_p = {n.id for n in snodes if _isa(n, ast.Name) and _isa(n.ctx, ast.Store) and id(n) not in safe_st} | _fn_param_names(fn.args) | gl_nl | free_sub | {nm for n in snodes if _isa(n, _BIND_N) and _isa((nm := getattr(n, "name", None)), str)} | {n.name for n in sub_scopes if _isa(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
                 escaped_p = {owner[n.id] for n in snodes if _isa(n, ast.Name) and n.id in owner and _isa(n.ctx, ast.Load) and id(n) not in p_call_ids} | {owner[k] for k in owner if k not in local_p or k in dirty_p}
                 disp_fn = _disp_id(fn.name)
                 for dest, is_sec_d, ln, po in flag_defs:
-                    if po and (anc := _ancs(po)) and any(a in parsed_p for a in anc) and not any(a in escaped_p for a in anc) and dest not in used_attrs: confirmed.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
+                    if po and (anc := _ancs(po)) and any(a in parsed_p for a in anc) and not any(a in escaped_p for a in anc) and not any(dest in used_by.get(a, ()) for a in anc): conf.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
     if any(h in rel.lower() for h in _PARITY_FILE_HINTS):
         for fn in fns:
             low_fn = fn.name.lower()
             if not any(k in low_fn for k in ("parity", "causal", "blind", "grad", "backward")): continue
-            src_seg = "\n".join(lines[fn.lineno - 1 : getattr(fn, "end_lineno", fn.lineno)])
+            src_seg = "".join(phys_lns[fn.lineno - 1 : getattr(fn, "end_lineno", fn.lineno)])
             if "causal" in low_fn and re.search(r"\.sum\(\)\s*(?:\.\s*backward\(|\n[\s\S]{0,120}\.backward\()", src_seg) and "randn" not in src_seg:
-                suspicions.append({"code": "CAUSAL-UNWEIGHTED-SUM", "path": rel, "line": fn.lineno, "message": f"`{_disp_id(fn.name)}()` uses unweighted `.sum()` before `.backward()`; signed leaks [a, -a] can cancel to 0"})
+                susp.append({"code": "CAUSAL-UNWEIGHTED-SUM", "path": rel, "line": _sp_ln(fn.lineno), "message": f"`{_disp_id(fn.name)}()` uses unweighted `.sum()` before `.backward()`; signed leaks [a, -a] can cancel to 0"})
             if "parity" in low_fn and re.search(r"(?:if|elif)\s+.*requires_grad\s+and\s+.*requires_grad\s*:", src_seg) and not re.search(r"requires_grad\s*(?:!=|==)|(?:!=|==)\s*[\w.]+\.requires_grad", src_seg):
-                suspicions.append({"code": "PARITY-SILENT-DETACH-SKIP", "path": rel, "line": fn.lineno, "message": f"`{_disp_id(fn.name)}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"})
-    return confirmed, suspicions, sorted(set(local_imports)), top_funcs, True, None
+                susp.append({"code": "PARITY-SILENT-DETACH-SKIP", "path": rel, "line": _sp_ln(fn.lineno), "message": f"`{_disp_id(fn.name)}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"})
+    return conf, susp, sorted(set(imps)), top_funcs, True, None
 def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    confirmed, suspicions, link_notes, rel, text, is_test = [], [], [], item["path"], item["text"], bool(item.get("is_test"))
+    conf, susp, link_notes, rel, text, is_test = [], [], [], item["path"], item["text"], bool(item.get("is_test"))
     _rec = lambda dst, cd, ln, msg: dst.append({"code": cd, "path": rel, "line": ln, "message": msg})
-    if item.get("secret_name"): _rec(confirmed, "SECRET-TOKEN-LEAK", 1, "Potential API/auth secret token embedded in filename")
-    [_rec(confirmed, "SECRET-TOKEN-LEAK", ln, "Potential API/auth secret token committed in file") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test))]
-    if not is_test: [_rec(confirmed if strict_public else suspicions, "LOCAL-HOME-PATH", ln, "Hardcoded local user-home path reduces portability / leaks username") for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw)]
+    if item.get("secret_name"): _rec(conf, "SECRET-TOKEN-LEAK", 1, "Potential API/auth secret token embedded in filename")
+    [_rec(conf, "SECRET-TOKEN-LEAK", ln, "Potential API/auth secret token committed in file") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test))]
+    if not is_test: [_rec(conf if strict_public else susp, "LOCAL-HOME-PATH", ln, "Hardcoded local user-home path reduces portability / leaks username") for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw)]
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
-        in_arc, in_fence = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), False
+        in_arc, f_ch, f_len = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0
         for lineno, raw in enumerate(text.splitlines(), 1):
-            if raw.strip().startswith("```"): in_fence = not in_fence; continue
-            if in_fence: continue
+            if mf := re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", raw):
+                if not f_ch and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len = mf.group(1)[0], len(mf.group(1)); continue
+                if f_ch and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len = "", 0; continue
+            if f_ch: continue
             for href in _sc.iter_md_links(re.sub(r"`[^`]*`", "", raw)):
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
                 target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
                 if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
                 safe_t = ("<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else _pk.scrub_text(target_rel)[0])[:80]
-                if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel): _rec(confirmed, "BROKEN-DOC-LINK", lineno, f"Malformed or external Markdown link `{safe_t}` escapes repository boundary"); continue
+                if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Malformed or external Markdown link `{safe_t}` escapes repository boundary"); continue
                 cand = Path(os.path.normpath(os.path.join(str(repo_root if target_rel.startswith("/") else item["abs"].parent), target_rel.lstrip("/"))))
-                if not cand.is_relative_to(repo_root): _rec(confirmed, "BROKEN-DOC-LINK", lineno, f"Relative Markdown link `{safe_t}` escapes repository root"); continue
+                if not cand.is_relative_to(repo_root): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Relative Markdown link `{safe_t}` escapes repository root"); continue
                 try: cand_ok = _path_stays_inside(cand, repo_root, raise_oserror=True) and cand.exists()
                 except OSError as exc: link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t}`: {type(exc).__name__})."); continue
-                if not cand_ok: is_arc = in_arc or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS; _rec(suspicions if is_arc else confirmed, "STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK", lineno, f"Relative link `{safe_t}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{safe_t}` does not exist in repository")
-    return confirmed, suspicions, link_notes
+                if not cand_ok: is_arc = in_arc or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS; _rec(susp if is_arc else conf, "STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK", lineno, f"Relative link `{safe_t}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{safe_t}` does not exist in repository")
+    return conf, susp, link_notes
 def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
     root = ET.parse(xml_p).getroot()
     if root.tag == "testsuites":
@@ -302,16 +305,16 @@ def _match_inv_node(fn: str, raw_r: str, safe_r: str) -> bool:
     cands = {raw_r, safe_r, raw_r.replace("/", "\\"), safe_r.replace("/", "\\"), b_raw, b_safe}
     return bool(norms & cands) or any(x.endswith(sep + b) for x in norms for sep in ("/", "\\") for b in (b_raw, b_safe))
 def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None = None, has_repo_secret_names: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    confirmed, executed, notes, py_base = [], [], [], [sys.executable, "-E", "-s", "-X", "utf8", "-B"]
+    conf, exd, notes, py_base = [], [], [], [sys.executable, "-E", "-s", "-X", "utf8", "-B"]
     try: raw_invs = sorted((repo_root / "tests").glob("*invariant*.py")) if (repo_root / "tests").is_dir() else []
     except OSError as exc: notes.append(f"tests/ invariant discovery failed ({type(exc).__name__})."); raw_invs = []
-    inv_tests = [p for p in raw_invs if _path_stays_inside(p, repo_root) and not _has_link_below(p, repo_root)]
-    if len(inv_tests) < len(raw_invs): notes.append("Skipped invariant test file(s) symlinked or escaping repository boundary.")
-    r2p, inv_ents = raw_to_pub or {}, []
-    for p in inv_tests:
-        rr = p.relative_to(repo_root).as_posix(); sr, is_sec = _safe_rel_key(rr), _has_real_secret(rr, is_test=False)
-        inv_ents.append((rr, sr, r2p[rr] if (rr in r2p and (not is_sec or r2p[rr].startswith("<REDACTED_SECRET"))) else ("<REDACTED_SECRET>" if is_sec else sr), is_sec))
-    has_sec, cr = has_repo_secret_names or any(e[3] for e in inv_ents), repo_root / "scripts" / "check_routes.py"
+    invs = [p for p in raw_invs if _path_stays_inside(p, repo_root) and not _has_link_below(p, repo_root)]
+    if len(invs) < len(raw_invs): notes.append("Skipped invariant test file(s) symlinked or escaping repository boundary.")
+    r2p, inv_e = raw_to_pub or {}, []
+    for p in invs:
+        rr = p.relative_to(repo_root).as_posix(); sr, is_s = _safe_rel_key(rr), _has_real_secret(rr, is_test=False)
+        inv_e.append((rr, sr, r2p[rr] if (rr in r2p and (not is_s or r2p[rr].startswith("<REDACTED_SECRET"))) else ("<REDACTED_SECRET>" if is_s else sr), is_s))
+    has_sec, cr = has_repo_secret_names or any(e[3] for e in inv_e), repo_root / "scripts" / "check_routes.py"
     try: cr_ok = cr.is_file()
     except OSError as exc: notes.append(f"scripts/check_routes.py unreadable ({type(exc).__name__})."); cr_ok = False
     _run_sp = lambda cmd, to: subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=to)
@@ -319,10 +322,10 @@ def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None 
         if not _path_stays_inside(cr, repo_root) or _has_link_below(cr, repo_root): notes.append("Skipped scripts/check_routes.py because it is a symlink or resolves outside repository boundary.")
         else:
             try:
-                cp = _run_sp([*py_base, str(cr), "--repo-only"], 60); executed.append({"name": "scripts/check_routes.py --repo-only", "rc": cp.returncode})
-                if cp.returncode != 0: confirmed.append({"code": "INVARIANT-CHECK-FAILED", "path": "scripts/check_routes.py", "line": 1, "message": f"scripts/check_routes.py failed (rc={cp.returncode}); raw output suppressed because repository contains secret-named files" if has_sec else _scrub_streams(cp.stdout, cp.stderr)[:240]})
+                cp = _run_sp([*py_base, str(cr), "--repo-only"], 60); exd.append({"name": "scripts/check_routes.py --repo-only", "rc": cp.returncode})
+                if cp.returncode != 0: conf.append({"code": "INVARIANT-CHECK-FAILED", "path": "scripts/check_routes.py", "line": 1, "message": f"scripts/check_routes.py failed (rc={cp.returncode}); raw output suppressed because repository contains secret-named files" if has_sec else _scrub_streams(cp.stdout, cp.stderr)[:240]})
             except (subprocess.TimeoutExpired, OSError) as exc: notes.append(f"scripts/check_routes.py did not complete ({type(exc).__name__}).")
-    if inv_tests:
+    if invs:
         py_iso, runner = [sys.executable, "-I", "-X", "utf8", "-B"], "import sys, pytest; sys.path.insert(0, sys.argv[1]); raise SystemExit(pytest.main(sys.argv[2:]))"
         try:
             probe = _run_sp([*py_iso, "-c", "import pytest; assert hasattr(pytest, 'main')"], 15)
@@ -332,70 +335,70 @@ def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None 
             else:
                 with tempfile.TemporaryDirectory(prefix="rds_inv_") as td:
                     xml_p = Path(td) / "junit.xml"
-                    cp = _run_sp([*py_iso, "-c", runner, str(repo_root), "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in inv_tests]], 90)
-                    clean_msg, xml_ok, tests_ran, skipped_n, xml_bad = _scrub_streams(cp.stdout, cp.stderr), False, 0, 0, 0
+                    cp = _run_sp([*py_iso, "-c", runner, str(repo_root), "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in invs]], 90)
+                    cmsg, x_ok, n_t, n_sk, x_bad = _scrub_streams(cp.stdout, cp.stderr), False, 0, 0, 0
                     try:
-                        if xml_p.is_file(): tests_ran, skipped_n, xml_bad = _junit_counts(xml_p); xml_ok = True
+                        if xml_p.is_file(): n_t, n_sk, x_bad = _junit_counts(xml_p); x_ok = True
                     except (ET.ParseError, OSError, ValueError, LookupError) as xexc: notes.append(f"Invariant JUnit XML unreadable ({type(xexc).__name__}).")
-                    safe_diag = f"rc={cp.returncode}, tests={tests_ran}, skipped={skipped_n}, bad={xml_bad} (raw output suppressed: secret filename in repo)" if has_sec else clean_msg[-200:]
-                    if cp.returncode == 1 or xml_bad > 0 or cp.returncode not in (0, 2, 3, 4, 5):
-                        executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
-                        raw_out = f"{cp.stdout or ''}\n{cp.stderr or ''}"; summary = raw_out.rsplit("short test summary info", 1)[-1] if "short test summary info" in raw_out else ""
-                        hit_rel = next((pub for fn in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)", summary, re.M) for raw_r, safe_r, pub, _ in inv_ents if _match_inv_node(fn, raw_r, safe_r)), inv_ents[0][2] if len(inv_ents) == 1 else "tests/")
-                        prefix = f"JUnit XML reported {xml_bad} failure(s)/error(s) despite rc={cp.returncode}: " if (cp.returncode in (0, 5) and xml_bad > 0) else ""
-                        confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": (prefix + safe_diag).strip()[:240]})
-                    elif cp.returncode == 5: notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
-                    elif cp.returncode in (2, 3, 4): notes.append(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {safe_diag[:180]}")
-                    elif not xml_ok: notes.append("Invariant pytest exited 0 without readable JUnit XML evidence; executed test count unverified.")
-                    elif max(0, tests_ran - skipped_n) == 0: notes.append(f"Invariant pytest exited 0 with 0 executed non-skipped tests (tests={tests_ran}, skipped={skipped_n}).")
-                    else: executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": 0})
+                    sdiag = f"rc={cp.returncode}, tests={n_t}, skipped={n_sk}, bad={x_bad} (raw output suppressed: secret filename in repo)" if has_sec else cmsg[-200:]
+                    if cp.returncode == 1 or x_bad > 0 or cp.returncode not in (0, 2, 3, 4, 5):
+                        exd.append({"name": f"pytest ({len(invs)} invariant test file(s))", "rc": cp.returncode})
+                        raw_o = f"{cp.stdout or ''}\n{cp.stderr or ''}"; summ = raw_o.rsplit("short test summary info", 1)[-1] if "short test summary info" in raw_o else ""
+                        h_rel = next((pub for fn in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)", summ, re.M) for rr, sr, pub, _ in inv_e if _match_inv_node(fn, rr, sr)), inv_e[0][2] if len(inv_e) == 1 else "tests/")
+                        pfx = f"JUnit XML reported {x_bad} failure(s)/error(s) despite rc={cp.returncode}: " if (cp.returncode in (0, 5) and x_bad > 0) else ""
+                        conf.append({"code": "INVARIANT-TEST-FAILED", "path": h_rel, "line": 1, "message": (pfx + sdiag).strip()[:240]})
+                    elif cp.returncode == 5: notes.append(f"Invariant test files found ({len(invs)}), but pytest collected 0 tests.")
+                    elif cp.returncode in (2, 3, 4): notes.append(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {sdiag[:180]}")
+                    elif not x_ok: notes.append("Invariant pytest exited 0 without readable JUnit XML evidence; executed test count unverified.")
+                    elif max(0, n_t - n_sk) == 0: notes.append(f"Invariant pytest exited 0 with 0 executed non-skipped tests (tests={n_t}, skipped={n_sk}).")
+                    else: exd.append({"name": f"pytest ({len(invs)} invariant test file(s))", "rc": 0})
         except (subprocess.TimeoutExpired, OSError) as exc: notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
-    if not executed and not notes: notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
-    return confirmed, executed, notes
+    if not exd and not notes: notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
+    return conf, exd, notes
 def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: bool = False, strict_public: bool = False, soft_lines: int = 600, max_lines: int = 1000, max_pack_chars: int = 24000) -> dict[str, Any]:
     try:
         root = repo.expanduser().resolve()
         if not root.is_dir(): return _usage_err(f"repo directory does not exist: {repo}")
     except (OSError, RuntimeError) as exc: return _usage_err(f"invalid repo path: {exc}")
-    ex_abs, ex_ino = set(), set()
+    ex_a, ex_i = set(), set()
     if pack_out is not None:
         try:
-            safe_pack, pack_err = _pk.validate_pack_target(pack_out, repo_root=root, repo_raw=repo)
-            if pack_err or safe_pack is None: return _usage_err(pack_err or f"invalid pack target: {pack_out}")
-            ex_abs.add(safe_pack); (ex_ino.add(((st := safe_pack.stat()).st_dev, st.st_ino)) if safe_pack.exists() else None)
+            sp, pe = _pk.validate_pack_target(pack_out, repo_root=root, repo_raw=repo)
+            if pe or sp is None: return _usage_err(pe or f"invalid pack target: {pack_out}")
+            ex_a.add(sp); (ex_i.add(((st := sp.stat()).st_dev, st.st_ino)) if sp.exists() else None)
         except (OSError, RuntimeError) as exc: return _usage_err(f"invalid pack target: {exc}")
-    inv = _collect_inventory(root, exclude_inodes=ex_ino, exclude_abs=ex_abs)
+    inv = _collect_inventory(root, exclude_inodes=ex_i, exclude_abs=ex_a)
     if inv.get("git_error"): return _usage_err(inv["git_error"], source_mode=inv["source_mode"], unchecked=[_sc.scrub_secrets(inv["git_error"])[0]])
-    files, py_files = inv["files"], [f for f in inv["files"] if f["ext"] == ".py"]
-    repo_stems, confirmed, suspicions, import_graph, parse_notes, py_parsed_ok = {Path(f["path"]).stem for f in py_files}, [], [], {}, list(inv.get("decode_notes") or []), 0
-    func_registry: dict[str, list[tuple[str, int, int, frozenset[str]]]] = defaultdict(list)
-    confirmed.extend({"code": "SECRET-TOKEN-LEAK", "path": e["path"], "line": 1, "message": "Potential API/auth secret token embedded in filename"} for e in (*inv["skipped"], *inv["unreadable"]) if e.get("secret_name"))
+    files, py_f = inv["files"], [f for f in inv["files"] if f["ext"] == ".py"]
+    stems, conf, susp, imp_g, p_notes, py_ok = {Path(f["path"]).stem for f in py_f}, [], [], {}, list(inv.get("decode_notes") or []), 0
+    f_reg: dict[str, list[tuple[str, int, int, frozenset[str]]]] = defaultdict(list)
+    conf.extend({"code": "SECRET-TOKEN-LEAK", "path": e["path"], "line": 1, "message": "Potential API/auth secret token embedded in filename"} for e in (*inv["skipped"], *inv["unreadable"]) if e.get("secret_name"))
     for f in files:
-        c_t, s_t, l_notes = _scan_text_privacy_and_links(root, f, strict_public=strict_public); confirmed.extend(c_t); suspicions.extend(s_t); parse_notes.extend(l_notes)
+        ct, st_, ln_ = _scan_text_privacy_and_links(root, f, strict_public=strict_public); conf.extend(ct); susp.extend(st_); p_notes.extend(ln_)
         if f["ext"] == ".py":
-            c_p, s_p, imps, tfs, parsed_ok, p_note = _scan_python_ast(f["path"], f["text"], raw_bytes=f.get("raw"), is_test=bool(f.get("is_test")), soft_lines=soft_lines, max_lines=max_lines, repo_stems=repo_stems)
-            confirmed.extend(c_p); suspicions.extend(s_p); py_parsed_ok += int(parsed_ok); (parse_notes.append(p_note) if p_note else None); (import_graph.__setitem__(f["path"], imps) if imps else None)
-            for fn_name, ln, n_args, toks in tfs: func_registry[fn_name].append((f["path"], ln, n_args, toks))
-    for fn_name, entries in sorted(func_registry.items()):
-        if len(entries) < 2: continue
-        matched, first_loc, lim = set(), None, min(len(entries), 24)
+            cp_, sp_, imps, tfs, pok, pn = _scan_python_ast(f["path"], f["text"], raw_bytes=f.get("raw"), is_test=bool(f.get("is_test")), soft_lines=soft_lines, max_lines=max_lines, repo_stems=stems)
+            conf.extend(cp_); susp.extend(sp_); py_ok += int(pok); (p_notes.append(pn) if pn else None); (imp_g.__setitem__(f["path"], imps) if imps else None)
+            for fn_n, ln, na, toks in tfs: f_reg[fn_n].append((f["path"], ln, na, toks))
+    for fn_n, ents in sorted(f_reg.items()):
+        if len(ents) < 2: continue
+        mt, floc, lim = set(), None, min(len(ents), 24)
         for i in range(lim):
-            p1, ln1, a1, t1 = entries[i]
+            p1, ln1, a1, t1 = ents[i]
             for j in range(i + 1, lim):
-                p2, _ln2, a2, t2 = entries[j]
-                if p1 != p2 and a1 == a2 and (len(t1 & t2) / max(1, len(t1 | t2))) >= 0.65: matched.update((p1, p2)); first_loc = first_loc or (p1, ln1)
-        if len(matched) >= 2 and first_loc is not None: suspicions.append({"code": "DUPLICATE-HELPER", "path": first_loc[0], "line": first_loc[1], "message": f"Structurally similar helper `{_disp_id(fn_name)}` duplicated across {len(matched)} files: {', '.join(sorted(matched)[:4])}"})
-    invariants_run, unchecked = [], ["Static analysis cannot certify runtime numerical/gradient parity, GPU kernel behavior, or dataset train/val split independence.", *parse_notes, *(inv.get("walk_errors") or [])]
-    if run_invariants: c_inv, invariants_run, extra_un = _run_optin_invariants(root, raw_to_pub=inv.get("raw_to_pub"), has_repo_secret_names=bool(inv.get("secret_rels"))); confirmed.extend(c_inv); unchecked.extend(extra_un)
-    else: unchecked.append("Runtime invariants and full unit test suite were NOT executed (pass --run-invariants or run pytest).")
-    if inv["skipped"]: unchecked.append(f"{len(inv['skipped'])} file(s) skipped (binary, non-text extension, oversized >512KB, deleted, or external symlink).")
-    if inv["unreadable"]: unchecked.append(f"{len(inv['unreadable'])} file(s) were unreadable on disk.")
+                p2, _, a2, t2 = ents[j]
+                if p1 != p2 and a1 == a2 and (len(t1 & t2) / max(1, len(t1 | t2))) >= 0.65: mt.update((p1, p2)); floc = floc or (p1, ln1)
+        if len(mt) >= 2 and floc is not None: susp.append({"code": "DUPLICATE-HELPER", "path": floc[0], "line": floc[1], "message": f"Structurally similar helper `{_disp_id(fn_n)}` duplicated across {len(mt)} files: {', '.join(sorted(mt)[:4])}"})
+    inv_r, unchk = [], ["Static analysis cannot certify runtime numerical/gradient parity, GPU kernel behavior, or dataset train/val split independence.", *p_notes, *(inv.get("walk_errors") or [])]
+    if run_invariants: ci, inv_r, eu = _run_optin_invariants(root, raw_to_pub=inv.get("raw_to_pub"), has_repo_secret_names=bool(inv.get("secret_rels"))); conf.extend(ci); unchk.extend(eu)
+    else: unchk.append("Runtime invariants and full unit test suite were NOT executed (pass --run-invariants or run pytest).")
+    if inv["skipped"]: unchk.append(f"{len(inv['skipped'])} file(s) skipped (binary, non-text extension, oversized >512KB, deleted, or external symlink).")
+    if inv["unreadable"]: unchk.append(f"{len(inv['unreadable'])} file(s) were unreadable on disk.")
     _top10 = lambda xs: [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(xs, key=lambda x: -x["lines"])[:10]]
-    report: dict[str, Any] = {"ok": not confirmed, "repo_root": _sc.public_path(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"], "checked_summary": {"files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok, "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]), "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": invariants_run}, "largest_code_files": _top10([f for f in files if f["ext"] in _CODE_EXTS]), "largest_files": _top10(files), "import_graph": import_graph, "confirmed": confirmed, "suspicions": suspicions, "unchecked": unchecked, "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]], "unreadable_files": [{"path": u["path"], "error": u["error"]} for u in inv["unreadable"][:20]]}
+    rep: dict[str, Any] = {"ok": not conf, "repo_root": _sc.public_path(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"], "checked_summary": {"files_scanned": len(files), "python_files": len(py_f), "python_ast_parsed": py_ok, "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]), "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": inv_r}, "largest_code_files": _top10([f for f in files if f["ext"] in _CODE_EXTS]), "largest_files": _top10(files), "import_graph": imp_g, "confirmed": conf, "suspicions": susp, "unchecked": unchk, "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]], "unreadable_files": [{"path": u["path"], "error": u["error"]} for u in inv["unreadable"][:20]]}
     if pack_out is not None:
-        try: report["pack"] = _pk.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
+        try: rep["pack"] = _pk.write_audit_context(rep, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
         except (OSError, ValueError) as exc: return _usage_err(f"failed to write pack dossier: {exc}")
-    return report
+    return rep
 def format_report_text(rep: dict[str, Any]) -> str:
     if rep.get("usage_error"): return _pk.scrub_secrets(f"rds verify --repo: {rep['usage_error']}")[0]
     cs = rep.get("checked_summary") or {}

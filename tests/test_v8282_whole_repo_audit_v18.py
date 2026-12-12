@@ -225,4 +225,59 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     assert rds_repo_audit._scan_python_ast("big_ap.py", big_ap, is_test=False, soft_lines=5000, max_lines=5000, repo_stems=set())[0] == []
     assert rds_repo_scrub.secret_lines_in_text("xs = [" + "'é'," * 15000 + "]\n") == set()
     assert rds_repo_scrub.secret_lines_in_text('s = f"""é' + "{x:02d}" * 5000 + '"""\n') == set()
+    assert rds_repo_scrub.py_concat_secret_lines("a, *b = " * 1024 + "['x', 'y'," + "0," * 1024 + "]\n") == set()
+    assert rds_repo_scrub.py_concat_secret_lines(f"{hdr_k.lower()}, *b = " * 1024 + "['x', 'y'," + "0," * 1024 + "]\n") == set()
     assert (time.perf_counter() - t0) < 2.5
+
+
+def test_v32_astra_v31_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hdr_k, b_pfx, q24, tok = "Authoriz" + "ation", "Be" + "arer ", "Q" * 24, "AbCd"
+    # P0-1..3 end-to-end pack redaction + 0-FP guards
+    for idx, (src, marker) in enumerate((
+        (f'key = f"sk-{{\'{q24}\':s}}"\n', q24),
+        (f'tail = ()\n*[{hdr_k.lower()}, *rest], = ("{b_pfx}" + "{tok}", *tail)\n', tok),
+        (f'use_basic = False\nh = {{"{hdr_k}": "Basic local" if use_basic else "{b_pfx}{tok}"}}\n', tok),
+    )):
+        repo = tmp_path / f"v32_p0_{idx}"; _write(repo / "demo.py", src + "try: pass\nexcept Exception: pass\n")
+        pack = tmp_path / f"v32_p0_{idx}.md"; rep = rds_repo_audit.run_repo_audit(repo, pack_out=pack)
+        assert rep["ok"] is False and any(d["code"] == "SECRET-TOKEN-LEAK" for d in rep["confirmed"]); _assert_4out(rep, pack, marker)
+    assert rds_repo_scrub.secret_lines_in_text(f'key = f"sk-{{\'{q24}\':>30s}}"\n') == set()
+    assert rds_repo_scrub.secret_lines_in_text(f'a, *[*init, {hdr_k.lower()}], z = (*xs, "{b_pfx}" + "{tok}", 9)\n') == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f'*[*a, {hdr_k.lower()}], z = (*xs, "{b_pfx}{tok}")\n') == set()
+    assert rds_repo_scrub.secret_lines_in_text(f'h = {{"{hdr_k}": tok or ("{b_pfx}" + "{tok}")}}\n') == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f'h = {{"{hdr_k}": flag and ("{b_pfx}" + token)}}\n') == set()
+    # P0-4 multiline E block with AssertionError prefix (+ bracketed variant)
+    for m_i, msg in enumerate((
+        f'E       AssertionError: bad value\nE       key = ("sk-" +\nE              (saved := "{q24}"))\n',
+        f'E       AssertionError: [\nE       key = ("sk-" +\nE              (saved := "{q24}"))\nE       ]\n',
+    )):
+        assert rds_repo_scrub.secret_lines_in_text(msg) == {2, 3} and q24 not in rds_repo_scrub.scrub_streams("", msg)
+        repo_e = tmp_path / f"v32_p04_{m_i}"; _write(repo_e / "tests" / "test_e_invariant.py", "def test_ok():\n    assert True\n")
+        _mock_pytest_stderr(monkeypatch, msg)
+        pack_e = tmp_path / f"v32_p04_{m_i}.md"; rep_e = rds_repo_audit.run_repo_audit(repo_e, run_invariants=True, pack_out=pack_e); monkeypatch.undo()
+        assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_e["confirmed"]); _assert_4out(rep_e, pack_e, q24)
+    # P1-1 separate bytes FormattedValues must not merge
+    assert rds_repo_scrub.secret_lines_in_text(f'key = f"{{b\'sk-\'}}{{b\'{q24}\'}}"\n') == set()
+    # P1-2/3, P2-1/2 argparse scoping & per-parser isolation
+    repo_ap = tmp_path / "v32_ap"
+    _write(repo_ap / "p12_cls_defarg.py", "import argparse\ndef build():\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', default=7)\n    ns = p.parse_args([])\n    class Box:\n        ns = None\n        def get(self, fn=lambda: ns.width):\n            return fn()\n    return Box().get()\n")
+    _write(repo_ap / "p13_builtins_loc.py", "import argparse, builtins\ndef build():\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', default=7)\n    ns = p.parse_args([])\n    return builtins.locals()['ns'].width\n")
+    _write(repo_ap / "p13_builtins_vars.py", "import argparse, builtins\ndef build():\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', default=7)\n    ns = p.parse_args([])\n    return builtins.vars()['ns'].width\n")
+    _write(repo_ap / "p21_two_parsers.py", "import argparse\ndef build():\n    a = argparse.ArgumentParser()\n    b = argparse.ArgumentParser()\n    a.add_argument('--width')\n    b.add_argument('--width')\n    first = a.parse_args([])\n    second = b.parse_args([])\n    return first.width\n")
+    _write(repo_ap / "p22_import_alias.py", "import argparse\ndef build():\n    p = argparse.ArgumentParser()\n    p.add_argument('--width')\n    ns = p.parse_args([])\n    def inner():\n        import math as ns\n        return ns.pi\n    return inner()\n")
+    rep_ap = rds_repo_audit.run_repo_audit(repo_ap)
+    assert sorted((d["path"], d["code"]) for d in rep_ap["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG") == [("p21_two_parsers.py", "UNUSED-ARGPARSE-FLAG"), ("p22_import_alias.py", "UNUSED-ARGPARSE-FLAG")]
+    # P1-5 tilde fenced code blocks & P2-3 apostrophe in Markdown link path
+    assert rds_repo_scrub.iter_md_links("[Guide](what's-new.md) [Other](missing.md)") == ["what's-new.md", "missing.md"]
+    assert rds_repo_scrub.iter_md_links('[Guide](a.md "title with ) paren")') == ["a.md"]
+    repo_md = tmp_path / "v32_md"
+    _write(repo_md / "what's-new.md", "# ok\n")
+    _write(repo_md / "README.md", "~~~markdown\n[Example](example-only.md)\n~~~\n[Guide](what's-new.md) [Other](missing.md)\n")
+    rep_md = rds_repo_audit.run_repo_audit(repo_md)
+    assert [(d["code"], d["line"]) for d in rep_md["confirmed"] if d["code"] == "BROKEN-DOC-LINK"] == [("BROKEN-DOC-LINK", 4)]
+    # P2-4 U+2028 AST finding line aligns with _snippet()
+    u_src = "banner = '''a\u2028b\u2028c\u2028d'''\ntry: pass\nexcept Exception: pass\n"
+    _, u_susp, *_ = rds_repo_audit._scan_python_ast("demo.py", u_src, is_test=False, soft_lines=600, max_lines=1000, repo_stems=set())
+    assert u_susp[0]["line"] == 6
+    u_snip, _ = rds_repo_audit.rds_repo_pack._snippet(tmp_path, "demo.py", u_susp[0]["line"], text_cache={"demo.py": u_src})
+    assert "except Exception" in u_snip
