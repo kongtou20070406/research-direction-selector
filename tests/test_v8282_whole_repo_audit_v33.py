@@ -1,6 +1,6 @@
-"""v8.28.2 audit v33-v37 regressions + linear scaling."""
+"""v8.28.2 audit v33-v38 regressions + linear scaling."""
 from __future__ import annotations
-import ast, builtins, json, subprocess, sys, time  # noqa: E401
+import ast, builtins, io, json, re, subprocess, sys, time, tokenize  # noqa: E401
 from pathlib import Path
 import pytest
 
@@ -54,7 +54,7 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
     assert callable(ps.py_concat_secret_lines) and callable(pa._scan_python_ast)
     mp, tp, hk, bp, q24, tok, q20, rd, b, g, e7 = monkeypatch, tmp_path, "Authoriz" + "ation", "Be" + "arer ", "Q" * 24, "AbCd", "QWERTYUIOPASDFGHJKLZ", "<REDACTED_SECRET>", "Basic ", "guide", "E       "
     hl, q24s, j6 = hk.lower(), q20 + "XCVB", lambda pat: " + ".join(pat % v for v in "abcdef")
-    sp6, or6, ab6, bc6, bb6 = j6('(" " if %s else "")'), j6('(%s or "")'), j6('("a" if %s else "b")'), j6('("a" if %s else "bc")'), j6('("a" if %s else "bbbb")')
+    sp6, or6, ab6, bc6, bb6, x6 = j6('(" " if %s else "")'), j6('(%s or "")'), j6('("a" if %s else "b")'), j6('("a" if %s else "bc")'), j6('("a" if %s else "bbbb")'), j6("('x' if %s else '')")
     ne, hd, unp, kf = (lambda m: f'flag = True\nkey = ("sk-" if flag else "") + {m} + ("" if flag else "{q20}")\n'), (lambda v, k='"X"': f'h = {{("{hk}" if flag else {k}): {v}}}\n'), (lambda xs, l: f'xs = {xs}\n{l} = (*xs, "{bp}{tok}", *xs)\n'), (lambda e, sp: 'key = f"sk-{' + e + ':' + sp + '}"\n')
     for i, (src, mk) in enumerate((
         (kf("'Q' * 24", "{'s'}"), "'Q' * 24"), (kf("'Q' * 24", ">1s"), "'Q' * 24"), ("key = b'sk-' + b'Q' * 24\n", "b'Q' * 24"), ('key = "sk-ABCDE12345" * 2\n', "sk-ABCDE12345"),
@@ -66,8 +66,11 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         ('key = "sk-" + "QWERTYUIOP" * (2 if flag else 1)\n', "QWERTYUIOP"), ('key = "sk-" + (2 if flag else 1) * "QWERTYUIOP"\n', "QWERTYUIOP"),
         ('key = f"sk-{7:020d}"\n', "020d"), ('key = fr"sk-{7:020d}"\n', "020d"), ('key = f"sk-{\'Q\':Q>{20}}"\n', "Q>{20}"),
         ('key = f"sk-{\'Q\':Q>{20 if flag else 10}}"\n', "20 if flag"), ('key = f"sk-{(7 if flag else 8):020d}"\n', "020d"),
+        ('key = f"sk-{(12345 if flag else 67890):020d}"\n', "12345"), ('key = f"sk-{(\'ABCDEFGHIJKLMNOPQRST\' if flag else 1)}"\n', "ABCDEFGHIJ"),
+        (f'h = {{"{hk}": f"{bp}' + "{('AbCd' if flag else 0)}" + '"}\n', tok),
         (f'h = {{}}\nflag = False\nh["{hk}" if flag else "X"] = (flag := "{bp}{tok}")\n', tok),
         (f'{hl}, other = (("{bp}{tok}", 0) if flag else ("{b}", 0))\n', tok), (f'{hl}, other = (flag and ("{bp}{tok}", 0) or ("{b}", 0))\n', tok),
+        (f'{hl}, other = (a and ("{b}", 0) or b and ("{bp}{tok}", 0) or ("{b}", 0))\n', tok), (f'{hl} = ("{b}" if [*()] else "{bp}{tok}")\n', tok),
         (f'flag = True\n{hl} = ("{bp}" if flag else "{b}") + (("a" + (flag := "")) and "") + ("" if flag else "{tok}")\n', tok),
     )):
         rp, pk = tp / f"p{i}", tp / f"p{i}.md"; _wr(rp / "d.py", src + _SW); rep = au.run_repo_audit(rp, pack_out=pk)
@@ -82,10 +85,17 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         hd(f'("{b}" if flag and True else "{bp}{g}")'), f'h = {{f"{hk}{{1}}": "{bp}{g}"}}\n', f'h = {{f"{hk}{{unknown}}": "{bp}{g}"}}\n',
         'key = f"sk-{\'Q\':Q>{unknown}}"\n', f'h = {{}}\nh["{hk}" if not flag else "X"] = (flag := "{bp}{g}")\n',
         f'h = {{}}\nh["{hk}" if flag else "X"], other = (("{bp}{g}", 0) if not flag else ("{b}", 0))\n',
+        f'{hl} = ("{bp}{g}" if [*()] else "{b}")\n', f'{hl}, other = (("{b}" if flag else "{bp}{g}", 0) if flag else ("{b}", 0))\n',
+        f'h = {{}}\nh["{hk}" if not flag else "X"], other = (flag and ("{bp}{g}", 0) or ("{b}", 0))\n',
+        f'{hl} = ("{bp}{g}" if flag and False else "{b}")\n', f'{hl} = ("{b}" if flag or True else "{bp}{g}")\n',
+        'key = f"{7:' + "1" * 4301 + 'd}"\n', f'x = "ta" + "s" + {x6} + "k-" + "Q" * 20\n',
     ): assert sc.secret_lines_in_text(safe) == set(), safe
+    p03 = f"{hl}, other = (" + "".join(f"(0, 0) if f{i} else " for i in range(16)) + f'\n("{bp}{tok}", 0))\n'
     for tn, tsrc, tmk in (
         ("tr", f'x = "sk-" + {bb6}\n', "bbbb"), ("tr5", f'x = "s" + "k-" + {bb6}\n', "bbbb"),
-        ("tr6", f'h = {{{j6("(\'x\' if %s else \'\')")} + ("X" if flag else "{hk}"): "{bp}{tok}"}}\n', tok),
+        ("tr5b", f'x = "s" + {x6} + "k-" + "Q" * 20\n', "k-"), ("tr6", f'h = {{{x6} + ("X" if flag else "{hk}"): "{bp}{tok}"}}\n', tok),
+        ("trp3", p03, tok), ("trm1", 'key = "sk-" + "Q" * 2049 * 2\n', "2049"), ("trm2", 'key = "sk-" + "Q" * 5000\n', "5000"),
+        ("trm3", 'key = "sk-" + "Q" * (5000 if flag else 1)\n', "5000"), ("trf1", 'key = f"sk-{\'Q\':Q>5000}"\n', "5000"),
     ):
         rt, pt = tp / tn, tp / f"{tn}.md"; _wr(rt / "t.py", tsrc + _SW); rep_t = au.run_repo_audit(rt, pack_out=pt)
         assert rep_t["ok"] and not rep_t["confirmed"] and any(s["code"] == "TRUNCATED-SECRET-EXPRESSION" for s in rep_t["suspicions"]) and tmk not in pt.read_text(encoding="utf-8"), (tn, rep_t)
@@ -109,20 +119,21 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         ("t.py", _AP + "    from builtins import locals as r; here = r; " + rw), ("cl.py", _AP + "    here = locals; w = here()['ns'].width; here = None; return w\n"),
         ("a.py", _AP + "    here = other = locals; " + rw), ("bi.py", _AP + "    box = [0]; here = box[0] = locals; " + rw), ("s.py", _AP + sp + " ns = 1 / 0\n    return ns.width\n"), ("b.py", _AP + sp + "\n        tmp = ns; tmp = 1 / 0\n    return tmp.width\n"),
         ("ws.py", _AP + "    from contextlib import nullcontext\n    with suppress(ZeroDivisionError), nullcontext(1 / 0) as ns:\n        pass\n    return ns.width\n"),
-        ("l.py", _AP + f"    b = c = {_P}().{_PA}([])\n    for _ in range(3): a = b; b = c; c = ns\n    return a.width\n"), ("n.py", _AP + "    ns: object; return ns.width\n"),
-        ("po.py", pfx + f"    p.{_AA}('-w', '++width'); p.{_AA}('++dead'); ns = p.{_PA}([]); return ns.width\n"), ("ps.py", pfx + f"    c = p.add_subparsers().add_parser('go'); c.{_AA}('-w', '-+width'); c.{_AA}('--dead'); ns = p.{_PA}(['go']); return ns.w\n"),
-        ("gp.py", _AP0 + f"    p = {_P}(); g = p.add_argument_group('g', prefix_chars='-+'); g.{_AA}('-w', '++width'); g.{_AA}('++dead'); ns = p.{_PA}([]); return ns.width\n"),
-        ("mx.py", _AP0 + f"    p = {_P}(); g = p.add_argument_group('g', prefix_chars='-+'); m = g.add_mutually_exclusive_group(); m.{_AA}('-w', '++width'); m.{_AA}('++dead'); ns = p.{_PA}([]); return ns.width\n"),
+        ("wov.py", _AP + f"    from contextlib import nullcontext\n    p.{_AA}('--dead')\n    buf = [0]\n    with nullcontext(1) as buf[ns.width]:\n        pass\n    return buf\n"),
+        ("l.py", _AP + f"    p2 = {_P}(); p2.{_AA}('--dead')\n    b = p2.{_PA}([]); c = b\n    for _ in range(3): a = b; b = c; c = ns\n    return a.width\n"), ("n.py", _AP + "    ns: object; return ns.width\n"),
+        ("po.py", pfx + f"    p.{_AA}('-w', '++width')\n    p.{_AA}('++dead')\n    ns = p.{_PA}([]); return ns.width\n"), ("ps.py", pfx + f"    c = p.add_subparsers().add_parser('go'); c.{_AA}('-w', '-+width')\n    c.{_AA}('--dead')\n    ns = p.{_PA}(['go']); return ns.w\n"),
+        ("gp.py", _AP0 + f"    p = {_P}(); g = p.add_argument_group('g', prefix_chars='-+'); g.{_AA}('-w', '++width')\n    g.{_AA}('++dead')\n    ns = p.{_PA}([]); return ns.width\n"),
+        ("mx.py", _AP0 + f"    p = {_P}(); g = p.add_argument_group('g', prefix_chars='-+'); m = g.add_mutually_exclusive_group(); m.{_AA}('-w', '++width')\n    m.{_AA}('++dead')\n    ns = p.{_PA}([]); return ns.width\n"),
         ("pd.py", pfx + f"    p.{_AA}('-w', '++dead'); ns = p.{_PA}([]); return 0\n"), ("ir.py", _AP0 + f"    a = {_P}(); b = {_P}(); a.{_AA}('--w'); b.{_AA}('--w')\n    if True: ns = a.{_PA}([]); ns = b.{_PA}([]); return ns.w\n"),
         ("mm.py", _AP + "    def f():\n        match {}:\n            case {**ns}: return ns\n    return f()\n"), ("lv.py", _AP0 + f"    def vars(): return 0\n    p = {_P}(); p.{_AA}('--w'); ns = p.{_PA}([]); return vars()\n"),
     ): _wr(rap / fn, s)
-    exp = [("gp.py", 3), ("ir.py", 3), ("lv.py", 4), ("mm.py", 4), ("mx.py", 3), ("pd.py", 4), ("po.py", 4), ("ps.py", 4)]
+    exp = [("gp.py", 4, "dead"), ("ir.py", 3, "w"), ("l.py", 5, "dead"), ("lv.py", 4, "w"), ("mm.py", 4, "width"), ("mx.py", 4, "dead"), ("pd.py", 4, "dead"), ("po.py", 5, "dead"), ("ps.py", 5, "dead"), ("wov.py", 6, "dead")]
     if sys.version_info >= (3, 12):
-        _wr(rap / "pf.py", _AP + "    def f[ns](x: ns): return x\n    return f(1)\n"); _wr(rap / "pc.py", _AP + "    class B[ns](list[ns]): x: ns\n    return B\n"); exp.extend([("pc.py", 4), ("pf.py", 4)])
-    assert sorted((d["path"], d["line"]) for d in au.run_repo_audit(rap)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG") == sorted(exp)
-    for raw, w in (("[A](<a 'b.md>) [B](m.md)", ["a 'b.md", "m.md"]), ("[A](<u) [B](<m.md>)", ["m.md"]), ("[A](<b > [B](<m.md>)", ["m.md"]), ('[A](<b> "[B](<m.md>)', ["m.md"]), ('[A](<m.md>"t")', []), ('[A](<a> "oops [B](<b.md> "t")', ["b.md"]), ('[A](<a> (oops [B](<b.md> "t"))', ["b.md"])): assert sc.iter_md_links(raw) == w
-    rmd = tp / "md"; _wr(rmd / "README.md", "> ~~~\n> > ~~~\n> [x](a.md)\n> ~~~\n> [r](b.md)\n>\t~~~\n> [t](c.md)\n>\t~~~\n> - ~~~\n>   [l](d.md)\n>   ~~~\n> - ~~~\n>   [i](e.md)\n> [o](f.md)\n- ~~~\n  > text\n  [x](g.md)\n  ~~~\n> [ok](h.md)\n")
-    rm = au.run_repo_audit(rmd); assert [(d["code"], d["line"]) for d in rm["confirmed"] if d["code"] == "BROKEN-DOC-LINK"] == [("BROKEN-DOC-LINK", 5), ("BROKEN-DOC-LINK", 14), ("BROKEN-DOC-LINK", 19)] and any("single-expression" in u for u in rm["unchecked"])
+        _wr(rap / "pf.py", _AP + "    def f[ns](x: ns): return x\n    return f(1)\n"); _wr(rap / "pc.py", _AP + "    class B[ns](list[ns]): x: ns\n    return B\n"); exp.extend([("pc.py", 4, "width"), ("pf.py", 4, "width")])
+    assert sorted((d["path"], d["line"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(rap)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG") == sorted(exp)
+    for raw, w in (("[A](<a 'b.md>) [B](m.md)", ["a 'b.md", "m.md"]), ("[A](<u) [B](<m.md>)", ["m.md"]), ("[A](<b > [B](<m.md>)", ["m.md"]), ('[A](<b> "[B](<m.md>)', ["m.md"]), ('[A](<m.md>"t")', []), ('[A](<a> "oops [B](<b.md> "t")', ["b.md"]), ('[A](<a> (oops [B](<b.md> "t"))', ["b.md"]), ('[A](a "oops [B](b.md)', ["b.md"]), ('[A](a "oops [B](b.md "t")', ["b.md"])): assert sc.iter_md_links(raw) == w
+    rmd = tp / "md"; _wr(rmd / "README.md", "> ~~~\n> > ~~~\n> [x](a.md)\n> ~~~\n> [r](b.md)\n>\t~~~\n> [t](c.md)\n>\t~~~\n> - ~~~\n>   [l](d.md)\n>   ~~~\n> - ~~~\n>   [i](e.md)\n> [o](f.md)\n- ~~~\n  > text\n  [x](g.md)\n  ~~~\n> [ok](h.md)\n- > ~~~\n  > [x](i.md)\n  > ~~~\n``[x](j.md)``\n[end](k.md)\n")
+    rm = au.run_repo_audit(rmd); assert [(d["code"], d["line"]) for d in rm["confirmed"] if d["code"] == "BROKEN-DOC-LINK"] == [("BROKEN-DOC-LINK", 5), ("BROKEN-DOC-LINK", 14), ("BROKEN-DOC-LINK", 19), ("BROKEN-DOC-LINK", 24)] and any("single-expression" in u for u in rm["unchecked"])
     ff = "try: pass\n\f\f\fexcept Exception: pass\n"; assert _ast("d.py", ff)[1][0]["line"] == 5 and "except Exception" in au.rds_repo_pack._snippet(tp, "d.py", 5, text_cache={"d.py": ff})[0]
     assert [d["code"] for d in _ast("parity.py", "def check_parity(a, b):\n    if a.requires_grad == True and b.requires_grad == True: a.backward(); b.backward()\n")[1]] == ["PARITY-SILENT-DETACH-SKIP"]
     for p_, s_, st_, w_ in (("s.py", "def f():\n    import p\n    return p\n", {"s", "p"}, ["p"]), ("k/c.py", "def f():\n    from . import h\n    return h\n", {"c", "h"}, ["h"]), ("k/c.py", "from .m import h\n", {"c", "m", "h"}, ["m"])): assert _ast(p_, s_, st_)[2] == w_
@@ -134,8 +145,11 @@ def test_v36_linear_scaling(monkeypatch, tmp_path):
     for fn, ns, kw in (
         (lambda n: pcs('x = f"' + "{('a' if flag else 'b'):.1s}" * n + '"\n'), n1, {}), (lambda n: _ast("h.py", _AP + jn("    v%d = ns\n", n) + "    for _ in (): pass\n" * n + "    return ns.width\n"), n1, {}),
         (lambda n: _ast("i.py", jn("import builtins as b%d\n", n) + jn("def f%d(): pass\n", n)), n1, {}), (lambda n: iml('[A](<b> "' * n), n2, {}), (lambda n: iml("](" * (n * 4)), n2, {}), (lambda n: iml("[A](<b> " * n), n2, {}),
-        (lambda n: iml('[A](<a> (' * n + 'x' * n + ')'), n2, {}), (lambda n: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "-  " * n + "text\n", "is_test": False}, strict_public=False), n2, {}),
+        (lambda n: iml('[A](<a> (' * n + 'x' * n + ')'), n2, {}), (lambda n: iml('[A](a "' * n), n2, {}), (lambda n: iml('[A]((' * n + 'x](y)' * n), n2, {}),
+        (lambda n: sc._strip_md_code_spans("``" * n + "`" * n), n2, {}), (lambda n: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "-  " * n + "text\n", "is_test": False}, strict_public=False), n2, {}),
         (lambda n: pcs('x = "a"' + "".join(f" * (1 if v{i} else 2)" for i in range(n)) + "\n"), (16, 32, 64), {}),
+        (lambda n: pcs(f"{hl}, b = " * n + "('ab' if f else '') or " * n + "(0, 0)\n"), (16, 32, 64), {}),
+        (lambda n: pcs(f"{hl}, b = " * n + "".join(f"(0, 0) if f{i} else " for i in range(16)) + f'("{bp}{tok}", 0)\n'), (16, 32, 64), {}),
         (lambda n: pcs(f"{hl}, *b = " * n + f'["{bp}{tok}", "' + "\u2028" * n + '"]\n'), n1, {}), (lambda n: pcs(f"{hl}, *b = " * n + "['x', 'y'," + "*xs," * n + "]\n"), n1, {}),
         (lambda n: pcs(f'h["{hk}"] = ' * n + f'f"{bp}' + "{'Q'}" * n + '"\n'), (16, 32, 64), {}), (lambda n: pcs('x = "a" + (' + " or ".join(f"v{i}" for i in range(n)) + ' or "")\n'), n1, {}),
         (lambda n: pcs("x = " + " + ".join(f'(v{i} or "")' for i in range(n)) + "\n"), n2, {}), (lambda n: pcs("x = " + "'a' if False else " * n + "'b'\n"), n1, {}),
@@ -145,4 +159,14 @@ def test_v36_linear_scaling(monkeypatch, tmp_path):
         (lambda n: _ast("ef.py", f"from argparse import {_P}\ndef f(k):\n    p = {_P}(); p.{_AA}('--w'); ns = p.{_PA}([])\n    if k == 0: v0 = 0\n" + "".join(f"    elif k == {i}: v{i} = {i}\n" for i in range(1, n)) + "    return ns.w\n"), n1, {}),
         (lambda n: sc.scrub_json_obj({f"sk-{q24}_{i}": i for i in range(n)}), n1, {}), (lambda n: _ast("pa.py", "def check_parity():\n    # " + "if x.requires_grad and " * (n * 2) + "end\n    pass\n"), n2, {}),
     ): _lin(monkeypatch, fn, ns, **kw)
+    ts7 = []
+    for n in (2000, 4000, 8000):
+        s7 = '\\"' * n + "\\\n"; t0 = time.perf_counter(); pcs(s7); ts7.append(time.perf_counter() - t0)
+    assert ts7[2] < 0.25 and ts7[2] <= max(ts7[1], 0.005) * 4.5, ts7
     if sys.version_info >= (3, 12): _lin(monkeypatch, lambda n: _ast("cl.py", _AP + "    class B:\n" + jn("        def m%d[T](self): pass\n", n)), n1)
+    for fp in (Path(__file__), *(SCRIPTS / f for f in ("rds_repo_scrub.py", "rds_repo_pysec.py", "rds_repo_pack.py", "rds_repo_pyast.py", "rds_repo_audit.py", "rds_cli.py"))):
+        txt = fp.read_text(encoding="utf-8"); ast.parse(txt, str(fp), feature_version=(3, 11)); fd = 0
+        for tk in tokenize.generate_tokens(io.StringIO(txt).readline):
+            if tk.type == getattr(tokenize, "FSTRING_START", -1): fd += 1
+            elif tk.type == getattr(tokenize, "FSTRING_END", -1): fd = max(0, fd - 1)
+            elif fd > 0 and tk.type not in (getattr(tokenize, "FSTRING_MIDDLE", -1), tokenize.NL, tokenize.NEWLINE): assert "\\" not in tk.string, (fp.name, tk.start, tk.string)

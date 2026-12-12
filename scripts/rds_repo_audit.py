@@ -95,21 +95,29 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     [_rec(susp, "TRUNCATED-SECRET-EXPRESSION", ln, "Complex branching expression with secret prefix hit branch cap; conservatively redacted in packs") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test, redact_trunc=True) - conf_sec)]
     if not is_test: [_rec(conf if strict_public else susp, "LOCAL-HOME-PATH", ln, "Hardcoded local user-home path reduces portability / leaks username") for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw)]
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
-        in_arc, f_ch, f_len, f_bq, f_col, bq_re, lm_re, fn_re = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, 0, 0, re.compile(r"[ ]{0,3}>[ ]?"), re.compile(r"[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ ]{1,4}"), re.compile(r"[ ]{0,3}(`{3,}|~{3,})(.*)$")
+        in_arc, f_ch, f_len, f_seq, bq_re, lm_re, fn_re = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, [], re.compile(r"[ ]{0,3}>[ ]?"), re.compile(r"[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ ]{1,4}"), re.compile(r"[ ]{0,3}(`{3,}|~{3,})(.*)$")
         for lineno, raw in enumerate(text.splitlines(), 1):
-            exp, pos, bq_d = raw.expandtabs(4), 0, 0
-            while (not f_ch or bq_d < f_bq) and (mb := bq_re.match(exp, pos)): pos, bq_d = mb.end(), bq_d + 1
-            rest = exp[pos:]
-            if f_ch and (bq_d < f_bq or (f_col > 0 and rest.strip() and (len(rest) - len(rest.lstrip(" "))) < f_col)): f_ch, f_len, f_bq, f_col = "", 0, 0, 0
+            exp, pos = raw.expandtabs(4), 0
             if f_ch:
-                r_eff = rest[f_col:] if (f_col > 0 and not rest[:f_col].strip()) else rest
-                if (mf := fn_re.match(r_eff)) and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len, f_bq, f_col = "", 0, 0, 0
-                continue
-            while mb := bq_re.match(exp, pos): pos, bq_d = mb.end(), bq_d + 1
-            l_pos = pos
-            while ml := lm_re.match(exp, l_pos): l_pos = ml.end()
-            if (mf := fn_re.match(exp, l_pos)) and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len, f_bq, f_col = mf.group(1)[0], len(mf.group(1)), bq_d, l_pos - pos; continue
-            for href in _sc.iter_md_links(re.sub(r"`[^`]*`", "", raw)):
+                ok_f = True
+                for kind, w in f_seq:
+                    if kind == "bq":
+                        if mb := bq_re.match(exp, pos): pos = mb.end()
+                        else: ok_f = False; break
+                    elif exp[pos:].strip():
+                        if len(exp) - pos >= w and not exp[pos : pos + w].strip(): pos += w
+                        else: ok_f = False; break
+                if ok_f:
+                    if (mf := fn_re.match(exp, pos)) and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len, f_seq = "", 0, []
+                    continue
+                f_ch, f_len, f_seq, pos = "", 0, [], 0
+            seq: list[tuple[str, int]] = []
+            while True:
+                if mb := bq_re.match(exp, pos): seq.append(("bq", 0)); pos = mb.end()
+                elif ml := lm_re.match(exp, pos): seq.append(("ind", ml.end() - pos)); pos = ml.end()
+                else: break
+            if (mf := fn_re.match(exp, pos)) and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len, f_seq = mf.group(1)[0], len(mf.group(1)), seq; continue
+            for href in _sc.iter_md_links(_sc._strip_md_code_spans(raw)):
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
                 target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
                 if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue

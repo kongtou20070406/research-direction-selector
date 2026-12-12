@@ -205,7 +205,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                             if len(cur.orelse) == 1 and _isa(cur.orelse[0], ast.If): cur = cur.orelse[0]
                             else: brs.append(_run_br(cur.orelse) if cur.orelse else {}); break
                         _join(brs)
-                    elif _isa(st, (ast.With, ast.AsyncWith)): w_mu: dict[str, set[int]] = defaultdict(set); bu_w: list[tuple[str, set[int] | None]] = []; [(_scan_reads([it_.context_expr, *_walk_scope(it_.context_expr)]), ([_set_vv(nm, None, bu_w, w_mu) for nm in _tgt_names(it_.optional_vars)] if it_.optional_vars is not None else None)) for it_ in st.items]; _walk_stmts(st.body, bu_w, w_mu); df_w = {k: var_vid.get(k) for k, _ in bu_w}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_w)]; _join([df_w, {}, w_mu])
+                    elif _isa(st, (ast.With, ast.AsyncWith)): w_mu: dict[str, set[int]] = defaultdict(set); bu_w: list[tuple[str, set[int] | None]] = []; [(_scan_reads([it_.context_expr, *_walk_scope(it_.context_expr)]), ((_scan_reads([it_.optional_vars, *_walk_scope(it_.optional_vars)]) if not _isa(it_.optional_vars, ast.Name) else None), [_set_vv(nm, None, bu_w, w_mu) for nm in _tgt_names(it_.optional_vars)]) if it_.optional_vars is not None else None) for it_ in st.items]; _walk_stmts(st.body, bu_w, w_mu); df_w = {k: var_vid.get(k) for k, _ in bu_w}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_w)]; _join([df_w, {}, w_mu])
                     elif _isa(st, _COMPOUND_ST):
                         cnodes, adj = [st, *_walk_scope(st)], defaultdict(list)
                         for x in cnodes:

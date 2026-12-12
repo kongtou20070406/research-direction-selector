@@ -1,6 +1,6 @@
 """Shared secret/path scrubbing, UTF-8 key encoding, Markdown link parsing, and safe target validation (stdlib only)."""
 from __future__ import annotations
-import bisect, os, re, stat, sys  # noqa: E401
+import ast, bisect, keyword, os, re, stat, sys, tokenize  # noqa: E401
 from pathlib import Path; from typing import Any; from urllib.parse import unquote; sys.dont_write_bytecode = True  # noqa: E401, E702
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path: sys.path.insert(0, _HERE)
@@ -11,6 +11,85 @@ _AUTH_HDR_RE, _B64_RE, _AKIA_RE, _BEARER_RE = re.compile(r"(?i:Authorization[\"'
 _TOK_SPECS = (("sk-", re.compile(r"sk-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("hf_", re.compile(r"hf_"), re.compile(r"[A-Za-z0-9]+"), 20), ("gh_", re.compile(r"gh[pous]_"), re.compile(r"[A-Za-z0-9]+"), 20), ("ghp", re.compile(r"github_pat_"), re.compile(r"[A-Za-z0-9_]+"), 20), ("glp", re.compile(r"glpat-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("xox", re.compile(r"xox[baprs]-"), re.compile(r"[A-Za-z0-9-]+"), 16), ("aiz", re.compile(r"AIza"), re.compile(r"[0-9A-Za-z_-]+"), 30))
 HOME_PATH_RE = re.compile(r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
 _ENC_TOK_RE, _MD_ESC_RE, _HEX, _PHYS_LN_RE = re.compile(r"[^\s\"'`<>()\[\]{}]+"), re.compile(r"\\([()\[\] ])"), frozenset("0123456789abcdefABCDEF"), re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+_STR_FMT_RE, _NUM_FMT_RE, _Q_STRIP_RE = re.compile(r"^(?:.?[<>^])?0?(\d*)(?:\.(\d+))?s?$"), re.compile(r"^(?:.?[<>^=])?[+\- ]?#?0?(\d*)[,_]?(?:\.(\d+))?[bcdeEfFgGnosxX%]?$"), re.compile(r'"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])*(?:\'|\\?$)|#.*$')
+_FS_START, _FS_MID, _FS_END = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "FSTRING_END", -1)
+_ANCHORS_MAIN = (("sk-", False), ("hf_", False), ("ghp_", False), ("gho_", False), ("ghu_", False), ("ghs_", False), ("github_pat_", False), ("glpat-", False), ("xoxb-", False), ("xoxa-", False), ("xoxp-", False), ("xoxr-", False), ("xoxs-", False), ("AIza", False), ("AKIA", False), ("bearer", True), ("authorization", True))
+_fmt_num_cap = lambda g: (0 if not (s := (g or "").lstrip("0")) else (4097 if len(s) > 4 else int(s)))
+def _fmt_spec_check(sp: str, is_str: bool) -> tuple[int, int, int | None]:
+    if not (m := (_STR_FMT_RE if is_str else _NUM_FMT_RE).match(sp)): return 0, 0, None
+    w, p = _fmt_num_cap(m.group(1)), (_fmt_num_cap(m.group(2)) if m.group(2) is not None else None); return (2, w, p) if (w > 4096 or (p is not None and p > 4096)) else (1, w, p)
+def _fmt_val(v: Any, sp: str, conv: int = -1) -> tuple[str | None, bool]:
+    try: v0 = str(v) if conv == 115 else (repr(v) if conv == 114 else (ascii(v) if conv == 97 else v)); return (None, st == 2) if (st := _fmt_spec_check(sp, isinstance(v0, str))[0]) != 1 else ((r, False) if len(r := format(v0, sp)) <= 4096 else (None, True))
+    except (ValueError, TypeError, OverflowError): return None, False
+def _dec_fmid(mid: str, q: str, is_raw: bool) -> str:
+    try: return mid if (is_raw or "\\" not in mid) else (v if isinstance((v := ast.literal_eval(q + mid + q)), str) else mid)
+    except (SyntaxError, ValueError): return mid
+def _dec_py_str(tok_s: str) -> str:
+    try: v = ast.literal_eval(tok_s); return v.decode("latin-1") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
+    except (SyntaxError, ValueError):
+        try:
+            if isinstance((nd := ast.parse(tok_s, mode="eval").body), ast.JoinedStr) and all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in nd.values): return "".join(x.value for x in nd.values)
+        except SyntaxError: pass
+        return next(((s := tok_s.lstrip("rRfFbBuU"))[len(q) : -len(q)] for q in ('"""', "'''", '"', "'") if len(s := tok_s.lstrip("rRfFbBuU")) >= 2 * len(q) and s.startswith(q) and s.endswith(q)), "")
+def _strip_md_code_spans(raw: str) -> str:
+    if "`" not in raw: return raw
+    runs, by_k, i, n = [], {}, 0, len(raw)
+    while (j := raw.find("`", i)) >= 0:
+        e = j + 1
+        while e < n and raw[e] == "`": e += 1
+        by_k.setdefault(e - j, []).append(len(runs)); runs.append((j, e, e - j)); i = e
+    out, pos, ptr, ri, nr = [], 0, {k: 0 for k in by_k}, 0, len(runs)
+    while ri < nr:
+        s, e, k = runs[ri]; ks, p = by_k[k], ptr[k]
+        while p < len(ks) and ks[p] <= ri: p += 1
+        ptr[k] = p
+        if p < len(ks): out.append(raw[pos:s]); pos, ri = runs[ks[p]][1], ks[p] + 1
+        else: ri += 1
+    return ("".join(out) + raw[pos:]) if out else raw
+def _nfa_mul(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    out = []
+    for row in a:
+        m = 0
+        while row: lb = row & -row; m |= b[lb.bit_length() - 1]; row ^= lb
+        out.append(m)
+    return tuple(out)
+def _nfa_str(s: str, p: str, ci: bool) -> tuple[int, ...]:
+    L, N = len(p), len(p) + 2; acc = 1 << (L + 1)
+    if not s: return tuple(1 << i for i in range(N))
+    def _step(seg: str) -> tuple[int, ...]:
+        rows = [1 << i for i in range(N)]
+        for ch in seg:
+            c, b01 = (ch.lower() if ci else ch), (2 if ch.isalnum() else 1)
+            for st in range(N):
+                rm = rows[st]; nm = (acc if rm & acc else 0) | ((b01 | (4 if c == p[0] else 0)) if rm & 1 else 0) | (b01 if rm & 2 else 0)
+                for k in range(2, L + 1):
+                    if (rm & (1 << k)) and c == p[k - 1]: nm |= 1 << (k + 1)
+                rows[st] = nm
+        return tuple(rows)
+    if len(s) <= 2 * L + 2: return _step(s)
+    m_pre, m_suf, mid_b, mid_hit = _step(s[:L]), _step(s[-L:]), (2 if s[-L - 1].isalnum() else 1), bool(re.search((r"(?i)" if ci else "") + r"[^A-Za-z0-9]" + re.escape(p), s))
+    return _nfa_mul(_nfa_mul(m_pre, tuple((acc if i == L + 1 else ((mid_b | (acc if mid_hit else 0)) if i <= 1 else 0)) for i in range(N))), m_suf)
+def _ast_may_match_anchor(nd: ast.AST, mode: str, lits: list[str] | None = None) -> bool:
+    anchors, ls = (("authorization", True),) if mode == "key" else ((("bearer", True),) if mode == "auth" else _ANCHORS_MAIN), (lits if lits is not None else [c.value.decode("latin-1") if isinstance(c.value, bytes) else c.value for c in ast.walk(nd) if isinstance(c, ast.Constant) and isinstance(c.value, (str, bytes))])
+    if mode == "auth" and any("%" in s for s in ls): return True
+    all_s = "".join(ls); all_l = all_s.lower()
+    if not (cands := [(p, ci) for p, ci in anchors if set(p) <= set(all_l if ci else all_s)]): return False
+    order, stk = [], [(nd, False)]
+    while stk: u, seen = stk.pop(); (order.append(u) if seen else (stk.append((u, True)), stk.extend((c, False) for c in ast.iter_child_nodes(u))))
+    for p, ci in cands:
+        L, N = len(p), len(p) + 2; acc, id_m = 1 << (L + 1), tuple(1 << i for i in range(N)); unk_m = tuple(acc if i == L + 1 else 3 for i in range(N)); dp: dict[int, tuple[int, ...]] = {}
+        for u in order:
+            uid = id(u)
+            if isinstance(u, ast.Constant) and isinstance(u.value, (str, bytes)): dp[uid] = _nfa_str(u.value.decode("latin-1") if isinstance(u.value, bytes) else u.value, p, ci)
+            elif isinstance(u, ast.BinOp) and isinstance(u.op, ast.Add): dp[uid] = _nfa_mul(dp.get(id(u.left), unk_m), dp.get(id(u.right), unk_m))
+            elif isinstance(u, ast.JoinedStr): m = id_m; [m := _nfa_mul(m, dp.get(id(v), unk_m)) for v in u.values]; dp[uid] = m
+            elif isinstance(u, ast.FormattedValue): dp[uid] = dp.get(id(u.value), unk_m) if u.format_spec is None else tuple(acc if i == L + 1 else (dp.get(id(u.value), unk_m)[i] | 3) for i in range(N))
+            elif isinstance(u, (ast.NamedExpr, ast.Starred)): dp[uid] = dp.get(id(u.value), unk_m)
+            elif isinstance(u, ast.BinOp) and isinstance(u.op, ast.Mult): sm = dp.get(id(u.left)) or dp.get(id(u.right)); dp[uid] = unk_m if sm is None else (lambda sm2: tuple(sm[i] | sm2[i] | id_m[i] for i in range(N)))(_nfa_mul(sm, sm))
+            elif isinstance(u, (ast.IfExp, ast.BoolOp, ast.Tuple, ast.List)): vs_, acc_m = ((u.body, u.orelse) if isinstance(u, ast.IfExp) else (u.values if isinstance(u, ast.BoolOp) else u.elts)), [0] * N; [[acc_m.__setitem__(i, acc_m[i] | vm[i]) for i in range(N)] for v in vs_ for vm in (dp.get(id(v), unk_m),)]; dp[uid] = tuple(acc_m) if vs_ else id_m
+            elif not (isinstance(u, ast.Constant) and isinstance(u.value, (int, float))): dp[uid] = unk_m
+        if dp.get(id(nd), (0,))[0] & acc: return True
+    return False
 _phys_split, _has_py_secret_cand = (lambda text: (lambda ms: ([m.group(0) for m in ms] or [""], [m.start() for m in ms] or [0]))(list(_PHYS_LN_RE.finditer(text)))), (lambda s: (qc := s.count('"') + s.count("'")) >= 4 or (qc >= 2 and ("\\" in s or "*" in s or ("{" in s and any(p in (sl := s.lower()) for p in ("f'", 'f"', "fr'", 'fr"'))) or ("authorization" in s.lower() and ("bearer" in s.lower() or "%" in s)))))
 def _iter_secret_matches(vs: str, v_offs: set[int] | None, *, is_test: bool):
     fam_state: dict[str, tuple[int, int, bool]] = {}
@@ -25,10 +104,26 @@ def _iter_secret_matches(vs: str, v_offs: set[int] | None, *, is_test: bool):
 def _buf_has_secret(buf: list[str], *, is_test: bool) -> bool:
     j, pos = "".join(buf), 0; bo = {0, *(pos := pos + len(c) for c in buf)}; sp = _surrogates_to_space(j); u = _unquote_mapped(sp) if "%" in sp else None
     return any(next(_iter_secret_matches(vs, vo, is_test=is_test), None) is not None for vs, vo in [(j, bo)] + ([(sp, bo)] if sp != j else []) + ([(u[0], {k for k, oi in enumerate(u[1]) if oi in bo and (k == 0 or u[1][k - 1] != oi)})] if u else []))
-def _pysec(): import rds_repo_pysec; return rds_repo_pysec
-def _dec_py_str(tok_s: str) -> str: return _pysec()._dec_py_str(tok_s)
-def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, sp_starts: list[int], *, is_test: bool) -> tuple[set[int], int | None, bool]: return _pysec()._tok_concat_hits(phys_lines, phys_starts, base, sp_starts, is_test=is_test)
-def py_concat_secret_lines(text: str, *, is_test: bool = False, _in_blk: bool = False, redact_trunc: bool = True) -> set[int]: return _pysec().py_concat_secret_lines(text, is_test=is_test, _in_blk=_in_blk, redact_trunc=redact_trunc)
+def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, sp_starts: list[int], *, is_test: bool) -> tuple[set[int], int | None, bool]:
+    hits, buf, span, has_esc, f_stack, plus_p, closed_p, str_d, prev_call, auth_ctx, auth_span, last_row, err_row, is_ind, n_p, it = set(), [], [], False, [], False, False, 0, False, 0, [], 0, None, False, len(phys_lines), iter(range(base, len(phys_lines)))
+    _trng = lambda tok: range(bisect.bisect_right(sp_starts, o0 := phys_starts[min(base + tok.start[0] - 1, n_p - 1)] + tok.start[1]), bisect.bisect_right(sp_starts, max(o0, phys_starts[min(base + tok.end[0] - 1, n_p - 1)] + tok.end[1] - 1)) + 1)
+    def _flush() -> tuple[bool, list[int]]:
+        nonlocal has_esc
+        if not buf: return False, []
+        hits.update(span) if (((len(buf) >= 2 or has_esc) and _buf_has_secret(buf, is_test=is_test)) or (auth_ctx == 2 and _buf_has_secret(["Authorization: ", *buf], is_test=is_test) and (hits.update(auth_span) or True))) else None; was_a, prev_s = (auth_ctx != 2) and bool(_AUTH_KEY_RE.search("".join(buf).strip())), list(span); buf.clear(); span.clear(); has_esc = False; return was_a, prev_s
+    try:
+        for tok in tokenize.generate_tokens(lambda: phys_lines[i] if (i := next(it, -1)) >= 0 else ""):
+            last_row = max(last_row, tok.end[0])
+            if tok.type in (tokenize.STRING, _FS_START): (_flush() if closed_p else None); closed_p, str_d, plus_p, prev_call, (auth_ctx, auth_span) = False, (0 if closed_p else str_d), False, False, ((0, []) if auth_ctx == 1 else (auth_ctx, auth_span)); (((has_esc := has_esc or ("\\" in tok.string)), buf.append(_dec_py_str(tok.string)), span.extend(_trng(tok))) if tok.type == tokenize.STRING else ((q := tok.string.lstrip("fFrRuUbB")), f_stack.append((q or '"', "r" in tok.string[: len(tok.string) - len(q)].lower()))))
+            elif tok.type in (_FS_MID, _FS_END): (f_stack.pop() if f_stack else None) if tok.type == _FS_END else ((q := (f_stack[-1] if f_stack else ('"', False))), (has_esc := has_esc or ((not q[1]) and "\\" in tok.string)), buf.append(_dec_fmid(tok.string, q[0], q[1])), span.extend(_trng(tok)))
+            elif tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING): continue
+            elif tok.type == tokenize.OP and not f_stack and ((tok.string == "+" and buf) or (tok.string == "(" and not prev_call and (not buf or plus_p)) or (tok.string == ")" and buf and str_d > 0)): plus_p, closed_p, prev_call, str_d = (True, False, False, str_d) if tok.string == "+" else ((plus_p, closed_p, prev_call, str_d + 1) if tok.string == "(" else (plus_p, True, True, str_d - 1))
+            else: plus_p, closed_p, str_d = False, False, 0; was_a, prev_s = _flush(); op = tok.string if tok.type == tokenize.OP else ""; prev_call = (tok.type == tokenize.NAME and not keyword.iskeyword(tok.string)) or op in (")", "]"); auth_ctx, auth_span = ((2, prev_s) if op in (":", "=", ",") else ((1, prev_s) if op in (")", "]") else (0, []))) if was_a else ((1, list(_trng(tok))) if (tok.type == tokenize.NAME and _AUTH_KEY_RE.search(tok.string)) else ((2, auth_span) if (auth_ctx == 1 and op in (":", "=", ",")) else ((auth_ctx, auth_span) if (auth_ctx == 1 and op in (")", "]")) else (0, []))))
+    except IndentationError as exc: err_row, is_ind = int(getattr(exc, "lineno", 0) or (last_row + 1)), True
+    except (tokenize.TokenError, ValueError) as exc: err_row = None if (isinstance(exc, tokenize.TokenError) and "multi-line statement" in str(exc)) else (int(exc.args[1][0]) if (isinstance(exc, tokenize.TokenError) and len(exc.args) > 1 and isinstance(exc.args[1], tuple)) else (last_row + 1))
+    finally: _flush()
+    return hits, err_row, is_ind
+def py_concat_secret_lines(text: str, *, is_test: bool = False, _in_blk: bool = False, redact_trunc: bool = True) -> set[int]: import rds_repo_pysec; return rds_repo_pysec.py_concat_secret_lines(text, is_test=is_test, _in_blk=_in_blk, redact_trunc=redact_trunc)
 line_index, phys_to_sp_bounds, phys_to_sp_lines = (lambda t: (_line_starts(t), _phys_split(t)[1])), (lambda t, r0, r1, *, idx=None: (lambda ss, ps: (lambda o0: (bisect.bisect_right(ss, o0), bisect.bisect_right(ss, max(o0, (ps[r1] - 1) if r1 < len(ps) else max(o0, len(t) - 1)))))(ps[max(0, min(r0 - 1, len(ps) - 1))]))(*(line_index(t) if idx is None else idx))), (lambda t, r0, r1, *, idx=None: set(range((b := phys_to_sp_bounds(t, r0, r1, idx=idx))[0], b[1] + 1)))
 _esc_char, _surrogates_to_space, _line_starts, safe_rel_key = (lambda c: f"\\x{o - 0xDC00:02x}" if 0xDC80 <= (o := ord(c)) <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)), (lambda s: "".join(" " if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)), (lambda t: (lambda p: [p[0] - len(ln) for ln in t.splitlines(keepends=True) if not p.__setitem__(0, p[0] + len(ln))] or [0])([0])), (lambda s: safe_utf8(s) if "\\" not in s else "".join("\\\\" if c == "\\" else _esc_char(c) for c in s))
 def safe_utf8(s: str) -> str:
@@ -40,63 +135,59 @@ def is_link_or_junction(p: Path, *, raise_oserror: bool = False) -> bool:
     except FileNotFoundError: return False
     except OSError as exc: return _rethrow(exc) if raise_oserror else False
 def phys_pos_to_sp(text: str, ln: int, col: int = 0, *, phys_lines: list[str] | None = None, idx: tuple[list[int], list[int]] | None = None, bcache: dict[Any, Any] | None = None, is_char_col: bool = False, is_end: bool = False) -> int:
-    ss, ps = line_index(text) if idx is None else idx
-    r = max(0, min(ln - 1, len(ps) - 1)); lhk = ("lh", r)
-    lh = bcache.get(lhk) if bcache is not None else None
-    if lh is None:
-        lh = phys_to_sp_bounds(text, r + 1, r + 1, idx=(ss, ps))
-        if bcache is not None: bcache[lhk] = lh
-    lo, hi = lh
-    if lo == hi or col <= 0: return lo
+    ss, ps = line_index(text) if idx is None else idx; r = max(0, min(ln - 1, len(ps) - 1)); lhk = ("lh", r)
+    if (lh := (bcache.get(lhk) if bcache is not None else None)) is None: lh = phys_to_sp_bounds(text, r + 1, r + 1, idx=(ss, ps)); (bcache.__setitem__(lhk, lh) if bcache is not None else None)
+    if (lo := lh[0]) == (hi := lh[1]) or col <= 0: return lo
     if is_char_col: return bisect.bisect_right(ss, ps[r] + min(max(0, col - (1 if is_end else 0)), max(0, (ps[r + 1] if r + 1 < len(ps) else len(text)) - ps[r] - 1)))
-    key = ("b", r); bs = bcache.get(key) if bcache is not None else None
-    if bs is None:
+    if (bs := (bcache.get(key := ("b", r)) if bcache is not None else None)) is None:
         pl = phys_lines[r] if phys_lines is not None else text[ps[r] : (ps[r + 1] if r + 1 < len(ps) else len(text))]
         if pl.isascii(): bs = [s - ps[r] for s in ss[lo - 1 : hi]]
-        else:
-            bs, pc, ab = [], 0, 0
-            for s in ss[lo - 1 : hi]: nc = s - ps[r]; ab += len(pl[pc:nc].encode("utf-8")); bs.append(ab); pc = nc
+        else: bs, pc, ab = [], 0, 0; [((ab := ab + len(pl[pc : (nc := s - ps[r])].encode("utf-8"))), bs.append(ab), (pc := nc)) for s in ss[lo - 1 : hi]]
         if bcache is not None: bcache[key] = bs
-    c_eff = max(0, col - 1) if is_end else col
-    return lo if (len(bs) <= 1 or c_eff < bs[1]) else (lo + bisect.bisect_right(bs, c_eff) - 1)
+    return lo if (len(bs) <= 1 or (c_eff := max(0, col - 1) if is_end else col) < bs[1]) else (lo + bisect.bisect_right(bs, c_eff) - 1)
 def iter_md_links(line: str) -> list[str]:
     out, i, n, lb_scan, last_lb, no_gt, no_tc, rp_lo, rp_hi = [], 0, len(line), 0, -1, False, set(), -1, -1
     while (pos := line.find("](", i)) >= 0:
         if (flb := line.rfind("[", lb_scan, pos)) >= 0: last_lb = flb
         lb_scan = pos + 2
         if (pos > 0 and line[pos - 1] == "\\") or last_lb < 0 or (last_lb > 0 and line[last_lb - 1] == "!"): i = pos + 2; (last_lb := -1) if not (pos > 0 and line[pos - 1] == "\\") else None; continue
-        j, depth, in_q, ang = pos + 2, 1, "", ""
+        j = pos + 2
         while j < n and line[j].isspace(): j += 1
+        dest, ok_d = "", False
         if j < n and line[j] == "<":
             if no_gt: i = pos + 2; last_lb = -1; continue
             k0 = j = j + 1
             while j < n and line[j] not in "><": j += 2 if (line[j] == "\\" and j + 1 < n) else 1
-            if j < n and line[j] == ">":
-                ang, j = line[k0:j], j + 1; j_gt = j
-                while j < n and line[j].isspace(): j += 1
-                had_ws, rew = j > j_gt, -1
-                if had_ws and j < n and line[j] in ('"', "'", "("):
-                    tc, j_t = (")" if line[j] == "(" else line[j]), j + 1
-                    if tc in no_tc: i = lb_scan = j_t; last_lb = -1; continue
-                    if tc == ")" and rp_lo <= j_t <= rp_hi: j = rp_hi
-                    else:
-                        j = j_t
-                        while j < n and line[j] != tc and not (tc == ")" and line[j] == "("): j += 2 if (line[j] == "\\" and j + 1 < n) else 1
-                        if tc == ")": rp_lo, rp_hi = j_t, j
-                    if j >= n or line[j] != tc: (no_tc.add(tc) if j >= n else None); i = lb_scan = j_t; last_lb = -1; continue
-                    rew, j = j_t, j + 1
-                    while j < n and line[j].isspace(): j += 1
-                if j < n and line[j] == ")": out.append(_MD_ESC_RE.sub(r"\1", ang)); i = lb_scan = j + 1; last_lb = -1; continue
-                i = lb_scan = (rew if rew >= 0 else max(pos + 2, j)); last_lb = -1; continue
-            no_gt = no_gt or j >= n; i, last_lb = pos + 2, -1; continue
-        while j < n and depth > 0: ch = line[j]; in_q, depth, j = (in_q, depth, j + 2) if (ch == "\\" and j + 1 < n) else ((("" if ch == in_q else in_q) if in_q else (ch if (ch in ('"', "'") and j > pos + 2 and line[j - 1].isspace()) else "")), (depth + (0 if in_q else (1 if ch == "(" else (-1 if ch == ")" else 0)))), j + 1)
-        if depth == 0:
-            if ang: out.append(_MD_ESC_RE.sub(r"\1", ang))
-            elif body := line[pos + 2 : j - 1].strip():
-                k = 0
-                while k < len(body) and not body[k].isspace(): k += 2 if (body[k] == "\\" and k + 1 < len(body)) else 1
-                out.append(_MD_ESC_RE.sub(r"\1", body[:k]))
-        i = lb_scan = j; last_lb = -1
+            if j < n and line[j] == ">": dest, j, ok_d = line[k0:j], j + 1, True
+            else: no_gt = no_gt or j >= n; i, last_lb = pos + 2, -1; continue
+        else:
+            k0, p_d = j, 0
+            while j < n and not line[j].isspace():
+                if (ch := line[j]) == "\\" and j + 1 < n: j += 2; continue
+                if ch == "(":
+                    if (p_d := p_d + 1) > 8: break
+                elif ch == ")":
+                    if p_d == 0: break
+                    p_d -= 1
+                j += 1
+            if p_d == 0 and j > k0: dest, ok_d = line[k0:j], True
+            else: i, last_lb = pos + 2, -1; continue
+        j_d = j
+        while j < n and line[j].isspace(): j += 1
+        had_ws, rew = j > j_d, -1
+        if had_ws and j < n and line[j] in ('"', "'", "("):
+            tc, j_t = (")" if line[j] == "(" else line[j]), j + 1
+            if tc in no_tc: i = lb_scan = j_t; last_lb = -1; continue
+            if tc == ")" and rp_lo <= j_t <= rp_hi: j = rp_hi
+            else:
+                j = j_t
+                while j < n and line[j] != tc and not (tc == ")" and line[j] == "("): j += 2 if (line[j] == "\\" and j + 1 < n) else 1
+                if tc == ")": rp_lo, rp_hi = j_t, j
+            if j >= n or line[j] != tc: (no_tc.add(tc) if j >= n else None); i = lb_scan = j_t; last_lb = -1; continue
+            rew, j = j_t, j + 1
+            while j < n and line[j].isspace(): j += 1
+        if ok_d and j < n and line[j] == ")": out.append(_MD_ESC_RE.sub(r"\1", dest)); i = lb_scan = j + 1; last_lb = -1; continue
+        i = lb_scan = (rew if rew >= 0 else max(pos + 2, j)); last_lb = -1
     return out
 def _unquote_mapped(text: str) -> tuple[str, list[int]]:
     chars, idx_map, i, n = [], [], 0, len(text)
