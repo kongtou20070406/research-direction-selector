@@ -63,7 +63,7 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
 
     q24 = "Q" * 24
     bad_tok = f'x = """unclosed\nap.add_argument("--x" "sk-"\n                "{q24}")\n'
-    _h0, err_r0, is_ind0 = rds_repo_scrub._tok_concat_hits(bad_tok, [0, 16, 44], [0, 16, 44], is_test=False)
+    _h0, err_r0, is_ind0 = rds_repo_scrub._tok_concat_hits(bad_tok.splitlines(keepends=True), [0, 16, 44], 0, [0, 16, 44], is_test=False)
     assert err_r0 == 1 and is_ind0 is False and rds_repo_scrub.py_concat_secret_lines(bad_tok, is_test=False) == {2, 3}
     repo_te = tmp_path / "v18_te"; _write(repo_te / "bad_tok.py", bad_tok)
     pack_te = tmp_path / "v18_te.md"; rep_te = rds_repo_audit.run_repo_audit(repo_te, pack_out=pack_te)
@@ -83,19 +83,22 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     _assert_4out(rep_fn, pack_fn, q24, r24, s24, t24, u24)
 
     sub_src = f'headers["{hdr_k}"] = "{b_pfx}" "{tok_a}"\n'
+    sub_ann = f'headers["{hdr_k}"]: str = "{b_pfx}" "{tok_a}"\n'
     assert rds_repo_scrub.secret_lines_in_text(sub_src) == {1} and tok_a not in rds_repo_scrub.scrub_secrets(sub_src)[0]
-    for case in (f'{hdr_k}: str = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Optional[str] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: "str" = "{b_pfx}" "{tok_a}"\n', f'{hdr_k} = ("{b_pfx}{tok_a}")\n', f'headers["{hdr_k}"] = ("{b_pfx}{tok_a}")\n'):
+    assert rds_repo_scrub.secret_lines_in_text(sub_ann) == {1} and tok_a not in rds_repo_scrub.scrub_secrets(sub_ann)[0]
+    for case in (f'{hdr_k}: str = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Optional[str] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Optional["str"] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: "str" | None = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Annotated[str, "m"] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k} = ("{b_pfx}{tok_a}")\n', f'{hdr_k} = ("Be\\x61rer {tok_a}")\n', f'headers["{hdr_k}"] = ("{b_pfx}{tok_a}")\n'):
         assert rds_repo_scrub.secret_lines_in_text(case) == {1}, case
-    for benign in (f'{hdr_k}: int = 1\nother = "{b_pfx}" "{tok_a}"\n', f'headers = {{"{hdr_k}": get_auth(), "other": "{b_pfx}" "{tok_a}"}}\n', f'headers["{hdr_k}"] = "{b_pfx}" + token\n'):
+    for benign in (f'{hdr_k}: int = 1\nother = "{b_pfx}" "{tok_a}"\n', f'headers = {{"{hdr_k}": get_auth(), "other": "{b_pfx}" "{tok_a}"}}\n', f'headers["{hdr_k}"] = "{b_pfx}" + token\n', f'def f({hdr_k}: str, note="{b_pfx}authentication."):\n    pass\n', f'def f({hdr_k}: Union[str, None], note="{b_pfx}authentication."):\n    pass\n', f'def f({hdr_k}: "str", note="{b_pfx}authentication."):\n    pass\n'):
         assert rds_repo_scrub.secret_lines_in_text(benign) == set(), benign
     repo_sub = tmp_path / "v19_sub"; _write(repo_sub / "auth.py", f"headers = {{}}\n{sub_src}try: pass\nexcept Exception: pass\n")
     pack_sub = tmp_path / "v19_sub.md"; rep_sub = rds_repo_audit.run_repo_audit(repo_sub, pack_out=pack_sub)
     assert rep_sub["ok"] is False and ("SECRET-TOKEN-LEAK", "auth.py", 2) in {(d["code"], d["path"], d["line"]) for d in rep_sub["confirmed"]}
     _assert_4out(rep_sub, pack_sub, tok_a)
-    msg_sub = sub_src + "x" * 183
-    assert msg_sub[-200:].startswith(tok_a) and tok_a not in rds_repo_scrub.scrub_streams("", msg_sub)[-200:]
+    for m_src in (sub_src, sub_ann):
+        msg_sub = m_src + "x" * (198 - len(tok_a))
+        assert msg_sub[-200:].startswith(tok_a) and tok_a not in rds_repo_scrub.scrub_streams("", msg_sub)[-200:]
     repo_si = tmp_path / "v19_si"; _write(repo_si / "tests" / "test_si_invariant.py", "def test_ok():\n    assert True\n")
-    _mock_pytest_stderr(monkeypatch, msg_sub)
+    _mock_pytest_stderr(monkeypatch, sub_ann + "x" * 183)
     pack_si = tmp_path / "v19_si.md"; rep_si = rds_repo_audit.run_repo_audit(repo_si, run_invariants=True, pack_out=pack_si); monkeypatch.undo()
     assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_si["confirmed"]); _assert_4out(rep_si, pack_si, tok_a)
 
@@ -121,4 +124,6 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     assert rds_repo_scrub.secret_lines_in_text("sk-" * 2000 + "0" * 20, is_test=False) == {1}
     assert not rds_repo_scrub.secret_lines_in_text(f"{hdr_k}={b_pfx.strip()}+" * 1000 + "0" * 20, is_test=True)
     assert rds_repo_scrub.secret_lines_in_text(f"{hdr_k}={b_pfx.strip()}+" * 1000 + "0" * 20, is_test=False) == {1}
-    assert (time.perf_counter() - t0) < 1.5
+    assert rds_repo_scrub.secret_lines_in_text(b_pfx.strip() + "\n" * 4000 + ("AKIA" + "Q" * 16 + "/") * 4000) == set(range(1, 4002))
+    assert rds_repo_scrub.py_concat_secret_lines('if True:\n    pass\n  pass\n' * 2000 + 'x = "a" "b"\n') == set()
+    assert (time.perf_counter() - t0) < 2.0
