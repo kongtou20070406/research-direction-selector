@@ -154,7 +154,17 @@ def assert_no_text_overlaps(
         fs = float(txt_obj.get_fontsize())
         if fs < min_pt - 1e-6:
             raise AssertionError(f"[{name}] Text {label!r} fontsize={fs:.1f}pt < {min_pt:g}pt print legibility floor")
-        bb = txt_obj.get_window_extent(renderer=renderer)
+        # Matplotlib Text3D.get_window_extent uses unprojected 2D transData; project via proj3d first
+        if hasattr(txt_obj, "get_position_3d") and txt_obj.axes is not None and hasattr(txt_obj.axes, "get_proj"):
+            from mpl_toolkits.mplot3d import proj3d
+            from matplotlib.transforms import Bbox
+            x3, y3, z3 = txt_obj.get_position_3d()
+            x2d, y2d, _ = proj3d.proj_transform(x3, y3, z3, txt_obj.axes.get_proj())
+            disp_x, disp_y = txt_obj.axes.transData.transform((x2d, y2d))
+            raw_bb = txt_obj.get_window_extent(renderer=renderer)
+            bb = Bbox.from_bounds(disp_x, disp_y, raw_bb.width, raw_bb.height)
+        else:
+            bb = txt_obj.get_window_extent(renderer=renderer)
         if bb.width < 1.0 or bb.height < 1.0:
             continue
         if (

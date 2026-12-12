@@ -45,7 +45,7 @@ def resolve_gpuhub_config(profile: dict[str, Any] | None = None) -> dict[str, st
     """Return configured gpuhub portal URL and binary path from env + local profile.json."""
     prof = profile if isinstance(profile, dict) else (rds_profile.load_profile() or {})
     raw = prof.get("gpuhub") if isinstance(prof.get("gpuhub"), dict) else {}
-    url = str(os.environ.get("GPUHUB_URL") or raw.get("url") or "").strip().rstrip("/")
+    url = str(os.environ.get("GPUCTL_URL") or os.environ.get("GPUHUB_URL") or raw.get("url") or "").strip().rstrip("/")
     bin_p = str(os.environ.get("GPUHUB_BIN") or raw.get("bin") or "").strip()
     return {"url": url, "bin": bin_p}
 

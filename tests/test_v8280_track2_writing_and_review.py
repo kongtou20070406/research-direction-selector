@@ -392,3 +392,73 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
         js_f.write_text(m_js.group(1), encoding="utf-8")
         chk = _sp.run(["node", "--check", str(js_f)], capture_output=True, text=True)
         assert chk.returncode == 0, chk.stderr
+
+
+def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual(tmp_path: Path):
+    import json
+    import bilingual_html as bh
+    import section_brief as sb
+
+    # 1. Pre-write One-Shot Section Craft Cards (`rds brief`)
+    for sec in ("abstract", "intro", "method", "experiments", "conclusion", "figure1", "all"):
+        b = sb.build_brief(sec, venue="icml")
+        assert b["cards"]
+        md = sb.format_brief_markdown(b)
+        assert "Pre-AI anchor" in md and "LLM anti-pattern" in md
+    assert sb.main(["abstract", "--venue", "acl", "--json"]) == 0
+
+    # 2. Cross-checker single-voice diagnostic deduplication
+    narr_d = [
+        pnp.make_diagnostic("NARR-AI-SLOP-VOCAB", "warning", "delve"),
+        pnp.make_diagnostic("NARR-AI-SLOP-RHYTHM", "warning", "rhythm"),
+    ]
+    plain_f = [
+        {"code": "RHET-AI-VOCAB", "severity": "warn", "line": 3, "prefer": "replace buzzword", "rewrite": "Replace buzzword with exact verb.", "samples": [{"snippet": "delve"}]},
+        {"code": "RHYTHM-SYMMETRY-CRUTCH", "severity": "warn", "line": 4, "prefer": "break symmetry", "rewrite": "Break repetitive antithesis seesaws.", "samples": [{"snippet": "Rather than"}]},
+    ]
+    merged = pnp.dedupe_cross_checker_diagnostics(narr_d, plain_f)
+    assert len(merged) == 2
+    assert set(merged[0]["merged_codes"]) == {"NARR-AI-SLOP-VOCAB", "RHET-AI-VOCAB"}
+    assert set(merged[1]["merged_codes"]) == {"NARR-AI-SLOP-RHYTHM", "RHYTHM-SYMMETRY-CRUTCH"}
+
+    # 3. Cross-version hero_medium lock blocks silent 3d_manifold -> 2d_curves downgrade
+    prev_m = {"figure_id": "fig1", "role": "evidence", "hero_medium": "3d_manifold", "hook": {"statement": "dome"}}
+    flat_m = {"figure_id": "fig1", "role": "evidence", "hero_medium": "2d_curves", "hook": {"statement": "dome"}}
+    res_down = jfa.check_manifest_prose_sync(flat_m, "Intro.", prev_manifest=prev_m)
+    assert res_down["ok"] is False and any("FIG-HERO-MEDIUM-DOWNGRADE" in e for e in res_down["errors"])
+    keep_m = {"figure_id": "fig1", "role": "evidence", "hero_medium": "3d_manifold", "locked_hero_medium": "3d_manifold", "hook": {"statement": "dome"}}
+    assert jfa.check_manifest_prose_sync(keep_m, "Intro.")["ok"] is True
+
+    # 4. Single-Source EN -> SHA-1 zh_cache.json + .bib author-year + \newcommand expansion + partial invalidation on edit
+    sdir = tmp_path / "single_src"
+    sdir.mkdir()
+    (sdir / "refs.bib").write_text(
+        "@inproceedings{he2016resnet,\n  author={He, Kaiming and Zhang, Xiangyu and Ren, Shaoqing and Sun, Jian},\n  title={Deep Residual Learning},\n  year={2016}\n}\n",
+        encoding="utf-8",
+    )
+    en_tex = sdir / "main.tex"
+    en_tex.write_text(
+        "\\documentclass{article}\n\\newcommand{\\ours}{Method-X}\n\\begin{document}\n"
+        "\\title{Geometry of \\ours}\n"
+        "\\begin{abstract}We project latent states via \\ours~\\cite{he2016resnet}.\\end{abstract}\n"
+        "\\section{Introduction}\nFirst paragraph stays unchanged.\n\nSecond paragraph will be edited.\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    pend_f = sdir / "pending.json"
+    assert bh.main([str(sdir), "--export-pending", str(pend_f)]) == 0
+    pend = json.loads(pend_f.read_text(encoding="utf-8"))
+    assert pend["pending_count"] >= 4
+    trans = {u["hash"]: f"中文译文({u['kind']}): {u['en']}" for u in pend["pending"]}
+    tr_f = sdir / "zh_batch.json"
+    tr_f.write_text(json.dumps(trans, ensure_ascii=False), encoding="utf-8")
+    assert bh.main([str(sdir), "--apply-zh", str(tr_f), "--json"]) == 0
+    h1 = (sdir / "paper_bilingual_zh_en.html").read_text(encoding="utf-8")
+    assert "(He et al., 2016)" in h1 and "Method-X" in h1 and "待补中文" not in h1
+
+    # Edit ONLY paragraph 2 -> paragraph 1 stays translated (0 drift), ONLY paragraph 2 becomes pending!
+    en_tex.write_text(en_tex.read_text(encoding="utf-8").replace("Second paragraph will be edited.", "Second paragraph was revised cleanly."), encoding="utf-8")
+    pend2_f = sdir / "pending2.json"
+    assert bh.main([str(sdir), "--export-pending", str(pend2_f)]) == 0
+    pend2 = json.loads(pend2_f.read_text(encoding="utf-8"))
+    assert pend2["pending_count"] == 1 and "revised cleanly" in pend2["pending"][0]["en"]

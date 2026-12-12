@@ -270,7 +270,13 @@ def check_prose_and_leaks(srcs: list[Src], cfg: dict, rep: Report, *, allow_sorr
     # Delegate narrative, concept-hygiene, overclaim & structural-spine checks to paper_narrative_checks.py
     narr = paper_narrative_checks.check_narrative_texts([(s.rel, s.text) for s in srcs], cfg=cfg)
     rep.errors.extend(f"narrative: {e}" for e in narr["errors"])
-    rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
+    deduped = paper_narrative_checks.pnp.dedupe_cross_checker_diagnostics(narr.get("diagnostics") or [])
+    if deduped:
+        for d in deduped:
+            if str(d.get("severity", "")).lower() not in ("error", "blocker"):
+                rep.warnings.append(f"narrative: {d['code']}: {d['observed']} -> {d['rewrite_move']}")
+    else:
+        rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
 
 
 def check_rebuttal_text(text: str) -> list[str]:

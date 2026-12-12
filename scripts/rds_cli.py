@@ -33,7 +33,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
-  Paper    : pitch | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | bilingual | plain
+  Paper    : pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | bilingual | plain
   Research : program | formal | efficiency | probe | timeline | eta | resources | taste | kb | recall | session | handoff
   Infra    : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | sync
 """
@@ -563,6 +563,7 @@ _ROUTES: dict[str, tuple] = {
     "ops": ("fn", _cmd_ops),
     # Paper specialist verbs
     "pitch": ("fn", _cmd_pitch),
+    "brief": ("skill", "paper-write", "section_brief", "main"),
     "polish-start": ("fn", _cmd_polish_start),
     "polish-check": ("fn", _cmd_polish_check),
     "polish-done": ("fn", _cmd_polish_done),

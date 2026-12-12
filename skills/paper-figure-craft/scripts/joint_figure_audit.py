@@ -119,6 +119,9 @@ def _load_latex_text():
 
 _METRIC_STOPWORDS = {"pct", "rate", "score", "val", "value", "num", "ms", "sec", "gb", "mb", "pt", "px"}
 VALID_FIGURE_ROLES = frozenset({"motivation", "mechanism", "evidence", "boundary", "reference"})
+VALID_HERO_MEDIA = frozenset({"3d_manifold", "spatial_scene", "real_rgb", "vector_mechanism", "comparative_field", "2d_curves", "box_flowchart", "flat_schematic"})
+_RICH_HERO_MEDIA = frozenset({"3d_manifold", "spatial_scene", "real_rgb", "comparative_field"})
+_FLAT_HERO_MEDIA = frozenset({"2d_curves", "box_flowchart", "flat_schematic"})
 _EVAL_BADGE_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_-])(?:BEST|SOTA|WINNER|CHAMPION)(?![A-Za-z0-9_-])"
     r"|(?i:\b(?:ours\s+is\s+(?:best|better|superior)|superior\s+(?:method|performance)|powerful\s+method)\b|=\s*Oracle\b))"
@@ -161,7 +164,12 @@ def check_caption_prose_echo(prose: str) -> list[dict[str, Any]]:
     return hits
 
 
-def check_manifest_prose_sync(manifest: dict[str, Any], prose: str) -> dict[str, Any]:
+def check_manifest_prose_sync(
+    manifest: dict[str, Any],
+    prose: str,
+    *,
+    prev_manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """0-token deterministic check: verify figure_manifest.json against Abstract/Intro prose."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -271,6 +279,31 @@ def check_manifest_prose_sync(manifest: dict[str, Any], prose: str) -> dict[str,
                 "guardrail": "Keep supporting controls legible at >=7 pt without shrinking axis units.",
             })
 
+    # 5. Cross-version hero medium preservation lock (blocks silent 3D/spatial -> flat 2D textbook downgrade)
+    cur_med = str(manifest.get("hero_medium") or "").strip().lower()
+    locked_med = str(
+        manifest.get("locked_hero_medium")
+        or manifest.get("expected_hero_medium")
+        or (prev_manifest.get("hero_medium") if isinstance(prev_manifest, dict) else "")
+        or ""
+    ).strip().lower()
+    if cur_med and cur_med not in VALID_HERO_MEDIA:
+        msg = f"MANIFEST_INVALID_HERO_MEDIUM: hero_medium={cur_med!r} not in {sorted(VALID_HERO_MEDIA)}"
+        warnings.append(msg)
+        diagnostics.append({
+            "code": "MANIFEST_INVALID_HERO_MEDIUM", "severity": "warning", "observed": msg,
+            "move_to": "in_place", "rewrite_move": f"Set hero_medium to one of {sorted(VALID_HERO_MEDIA)}.",
+            "guardrail": "Declare the actual primary visual medium accurately.",
+        })
+    if locked_med in _RICH_HERO_MEDIA and (cur_med in _FLAT_HERO_MEDIA or (cur_med and cur_med != locked_med and cur_med not in _RICH_HERO_MEDIA) or not cur_med):
+        msg = f"FIG-HERO-MEDIUM-DOWNGRADE: locked hero_medium={locked_med!r} was downgraded to {cur_med or 'unspecified'!r}; preserve the rich spatial/3D hero instead of flattening to 2D textbook plots"
+        errors.append(msg)
+        diagnostics.append({
+            "code": "FIG-HERO-MEDIUM-DOWNGRADE", "severity": "error", "observed": msg,
+            "move_to": "in_place", "rewrite_move": f"Restore hero_medium={locked_med!r} (e.g. directional-lit 3D manifold or real spatial scene) and fix label overlaps/stickers in place instead of flattening.",
+            "guardrail": "Keep axes legible at >=7 pt and remove promotional badges without dropping the physical visual anchor.",
+        })
+
     return {"ok": not errors, "errors": errors, "warnings": warnings, "diagnostics": diagnostics}
 
 
@@ -303,11 +336,21 @@ def check_paper_manifests(paper_dir: Path) -> dict[str, Any]:
             all_err.append(f"{mp.name}: invalid JSON ({exc})")
             continue
         entries = obj if isinstance(obj, list) else [obj]
+        prev_by_id: dict[str, dict[str, Any]] = {}
+        prev_p = mp.with_name(mp.stem + ".prev.json")
+        if prev_p.is_file():
+            try:
+                pobj = json.loads(prev_p.read_text(encoding="utf-8-sig"))
+                for pe in (pobj if isinstance(pobj, list) else [pobj]):
+                    if isinstance(pe, dict) and pe.get("figure_id"):
+                        prev_by_id[str(pe["figure_id"])] = pe
+            except (OSError, ValueError):
+                pass
         for idx, entry in enumerate(entries):
             if not isinstance(entry, dict):
                 all_err.append(f"{mp.name}: malformed manifest entry #{idx} (expected object, got {type(entry).__name__})")
                 continue
-            res = check_manifest_prose_sync(entry, prose)
+            res = check_manifest_prose_sync(entry, prose, prev_manifest=prev_by_id.get(str(entry.get("figure_id") or "")))
             tag = str(entry.get("figure_id") or mp.stem)
             all_err.extend(f"{tag}: {e}" for e in res["errors"])
             all_warn.extend(f"{tag}: {w}" for w in res["warnings"])

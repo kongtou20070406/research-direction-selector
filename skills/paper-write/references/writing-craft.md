@@ -39,13 +39,13 @@ Route by central contribution (e.g., an IO-aware attention paper at NeurIPS foll
 
 ## 4. Figures, Tables & Revision Examples
 
-- Assign each major figure one primary role (`motivation | mechanism | evidence | boundary | reference`). Visuals carry the contrast, units, and operational labels (omit promotional `BEST`/`SOTA` stickers and unjustified `=Oracle` badges); captions (`<= 60` words, `<= 3` non-panel parens) remain self-explanatory without reciting bars or shorthand (`L4`, `ns`, `+3/-0`); surrounding prose states the supported inference.
-- **One question per table**: Separate Main Results from Ablations; report matched 3-seed IEEE FP32 results, `↑`/`↓`, sample sizes, paired 95% CIs, and baseline wins in tables without duplicating every cell in prose.
-- **Logical rewrites (no fabricated outcomes)**: Replace *"The key insight is surprisingly simple"* with *"An identity skip preserves the input when the residual branch is zero."* Replace *"You might think deeper always helps. Here's the catch..."* with *"Identity construction establishes representability of the shallower mapping, leaving optimization accessibility unresolved."* Replace *"clearly demonstrates superiority"* with *"isolates the update rule under fixed initialization"* (only when controlled).
+- Assign each major figure one primary role (`motivation | mechanism | evidence | boundary | reference`). Visuals carry contrast, units, and operational labels (omit `BEST`/`SOTA`/`=Oracle` spam); captions (`<= 60` words, `<= 3` non-panel parens) stay self-explanatory without reciting bars or shorthand (`L4`, `ns`, `+3/-0`); prose states the supported inference.
+- **One question per table**: Separate Main Results from Ablations; report 3-seed IEEE FP32 results, `↑`/`↓`, sample sizes, paired 95% CIs, and baseline wins without duplicating cells in prose.
+- **Rewrites (no fabricated outcomes)**: *"The key insight is surprisingly simple"* -> *"An identity skip preserves the input when the residual branch is zero."* *"You might think deeper helps. Here's the catch..."* -> *"Identity construction shows representability but leaves optimization unresolved."* *"clearly demonstrates superiority"* -> *"isolates the update rule under fixed initialization"* (only when controlled).
 
-## 5. Bilingual Collapsible Chinese Edition (PDF-Faithful HTML)
+## 5. Single-Source Bilingual HTML (Default; No Standalone ZH PDF)
 
-Draft `sections_zh/*.tex` independently in Stage 3 from shared evidence, then build `paper_bilingual_zh_en.html` via `rds bilingual <paper_dir>` (PDF two-column layout, booktabs tables, embedded figures, KaTeX math, with collapsible `<details>` EN originals under each paragraph, abstract, and caption). Keep standard ML nouns in English (`oracle`, `token`, `logits`, `backbone`, `rollout`, `KV cache`, `teacher forcing`, `RoPE`, `LoRA`); avoid `神谕`/`令牌`/`教师强制`/`切除实验`/`学得表征`.
+Keep English `.tex` as the sole authoritative source and build `paper_bilingual_zh_en.html` at any stage via `rds bilingual <paper_dir>` (SHA-1 hash-bound `zh_cache.json` + collapsible `<details>` EN originals, `.bib` author-year citations, booktabs tables, embedded figures, KaTeX). Skip standalone Chinese PDF unless submitting to a Chinese venue. Keep ML nouns in English (`oracle`, `token`, `logits`, `backbone`, `rollout`, `KV cache`, `RoPE`, `LoRA`); avoid `神谕`/`令牌`/`教师强制`/`切除实验`/`学得表征`.
 
 ## Calm Revision Discipline
 

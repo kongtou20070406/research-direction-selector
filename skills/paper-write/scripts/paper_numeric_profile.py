@@ -109,6 +109,83 @@ def make_diagnostic(
     return diag
 
 
+_CANONICAL_ISSUE_GROUPS: dict[str, str] = {
+    "NARR-AI-SLOP-VOCAB": "ai_vocab",
+    "RHET-AI-VOCAB": "ai_vocab",
+    "NARR-AI-SLOP-RHYTHM": "ai_rhythm",
+    "RHYTHM-UNIFORM-CADENCE": "ai_rhythm",
+    "RHYTHM-SYMMETRY-CRUTCH": "ai_rhythm",
+    "RHYTHM-LONG-RUN": "ai_rhythm",
+    "NARR-ABSTRACT-LEDGER": "abstract_density",
+    "NARR-ABS-NUMWALL": "abstract_density",
+    "CAPTION-UNREADABLE-SOUP": "caption_density",
+    "CAPTION_TOO_LONG": "caption_density",
+    "RHET-EVASIVE-SPIN": "evasive_overclaim",
+    "RHET-UNSUPPORTED-SIGNIFICANT": "evasive_overclaim",
+    "OVERCLAIM-UNQUALIFIED": "evasive_overclaim",
+}
+_SEV_RANK = {"nit": 0, "info": 0, "warn": 1, "warning": 1, "error": 2, "blocker": 3}
+
+
+def dedupe_cross_checker_diagnostics(
+    narr_diags: list[dict[str, Any]],
+    plain_findings: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Merge same-source findings across `paper_narrative_checks` & `plain_check` into 1 single-voice directive per issue."""
+    normalized: list[dict[str, Any]] = []
+    for d in narr_diags or []:
+        if isinstance(d, dict) and d.get("code"):
+            normalized.append(dict(d))
+    for f in plain_findings or []:
+        if not isinstance(f, dict) or not f.get("code"):
+            continue
+        sev = str(f.get("severity") or "warn").lower()
+        if sev == "nit":
+            continue
+        code = str(f["code"])
+        obs = str(f.get("prefer") or code)
+        if f.get("samples"):
+            snip = str(f["samples"][0].get("snippet") or "")
+            if snip:
+                obs = f"line {f.get('line', 1)}: {snip} ({obs})"
+        normalized.append({
+            "code": code,
+            "severity": "error" if sev == "blocker" else "warning",
+            "observed": obs,
+            "move_to": "in_place",
+            "rewrite_move": str(f.get("rewrite") or "Revise the flagged passage directly to address the observed defect without adding filler."),
+            "guardrail": "Preserve verified numerical values, comparison scope, negative findings, and qualifiers.",
+            "location": f"line:{f.get('line', 1)}",
+        })
+
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
+    for item in normalized:
+        code = str(item["code"])
+        grp = _CANONICAL_ISSUE_GROUPS.get(code, code)
+        loc = "" if grp in ("ai_vocab", "ai_rhythm", "abstract_density") else str(item.get("location") or "")
+        key = (grp, loc)
+        if key not in by_key:
+            entry = dict(item)
+            entry["merged_codes"] = [code]
+            by_key[key] = entry
+            order.append(key)
+        else:
+            prev = by_key[key]
+            codes = list(prev.get("merged_codes") or [prev["code"]])
+            if code not in codes:
+                codes.append(code)
+            prev_rank = (_SEV_RANK.get(str(prev.get("severity", "")).lower(), 1), len(str(prev.get("rewrite_move") or "")))
+            cur_rank = (_SEV_RANK.get(str(item.get("severity", "")).lower(), 1), len(str(item.get("rewrite_move") or "")))
+            if cur_rank > prev_rank:
+                winner = dict(item)
+                winner["merged_codes"] = codes
+                by_key[key] = winner
+            else:
+                prev["merged_codes"] = codes
+    return [by_key[k] for k in order]
+
+
 # ── Shared Semantic Numeric Classifier (zero-Goodhart) ───────────────────────
 
 _NUM_EXPR_RE = re.compile(
