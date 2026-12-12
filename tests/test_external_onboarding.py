@@ -221,7 +221,7 @@ def test_external_en_user_gets_explicit_only_boost_and_capped_routing(tmp_path, 
         "knowledge": [],
     }), encoding="utf-8")
     brief = eb.build_brief(proj, prompt="start probe")
-    assert "Step 1 active" in brief
+    assert "Step 1 active" not in brief
     assert "STATUS 自动区" not in brief
 
     routed = sr.match_skills("Revise abstract, draw a figure diagram, fix overfull hbox table overflow, and run an experiment")

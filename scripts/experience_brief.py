@@ -48,33 +48,6 @@ def _detect_project_root(cwd: Path) -> Path:
     return Path(rds_workspace.discover_workspace(cwd)["project_root"])
 
 
-def _extract_optin_brief_status(root: Path) -> str:
-    """Honor an explicit `.agents/brief.json` `status` block only when opted in."""
-    bp = root / ".agents" / "brief.json"
-    if not bp.is_file():
-        return ""
-    try:
-        cfg = json.loads(bp.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return ""
-    st = cfg.get("status") if isinstance(cfg, dict) else None
-    if not isinstance(st, dict) or not st.get("file"):
-        return ""
-    raw = _read_text(root / str(st["file"]))
-    if not raw:
-        return ""
-    start_m = str(st.get("start") or "")
-    end_m = str(st.get("end") or "")
-    if start_m and start_m in raw:
-        raw = raw.split(start_m, 1)[1]
-        if "\n" in raw:
-            raw = raw.split("\n", 1)[1]
-    if end_m and end_m in raw:
-        raw = raw.split(end_m, 1)[0]
-    lines = [l.rstrip() for l in raw.splitlines() if l.strip()][:6]
-    return "\n".join(lines)[:320]
-
-
 def _extract_focus(root: Path) -> str:
     for fn in ("BELIEFS.md", "STATUS.md", "NOTEBOOK.md", "GOAL.md"):
         txt = _read_text(root / fn)
@@ -107,9 +80,6 @@ def build_brief(
 
     sections: list[str] = []
     focus = _extract_focus(root)
-    optin_status = _extract_optin_brief_status(root)
-    if optin_status:
-        sections.append(optin_status)
 
     fresh = rds_freshness.scan_freshness(root, profile=prof, max_newer=4)
     if fresh.get("stale"):
