@@ -1,6 +1,6 @@
 """Shared secret/path scrubbing, UTF-8 key encoding, Markdown link parsing, and safe target validation (stdlib only)."""
 from __future__ import annotations
-import ast, bisect, io, keyword, os, re, stat, sys, tokenize  # noqa: E401
+import ast, bisect, collections, io, keyword, os, re, stat, sys, tokenize  # noqa: E401
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -15,11 +15,10 @@ _BEARER_RE = re.compile(r"(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A
 _TOK_SPECS = (("sk-", re.compile(r"sk-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("hf_", re.compile(r"hf_"), re.compile(r"[A-Za-z0-9]+"), 20), ("gh_", re.compile(r"gh[pous]_"), re.compile(r"[A-Za-z0-9]+"), 20), ("ghp", re.compile(r"github_pat_"), re.compile(r"[A-Za-z0-9_]+"), 20), ("glp", re.compile(r"glpat-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("xox", re.compile(r"xox[baprs]-"), re.compile(r"[A-Za-z0-9-]+"), 16), ("aiz", re.compile(r"AIza"), re.compile(r"[0-9A-Za-z_-]+"), 30))
 HOME_PATH_RE = re.compile(r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
 _ENC_TOK_RE, _MD_ESC_RE, _HEX = re.compile(r"[^\s\"'`<>()\[\]{}]+"), re.compile(r"\\([()\[\] ])"), frozenset("0123456789abcdefABCDEF")
-_FS_START, _FS_MID, _FS_END = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "FSTRING_END", -1)
+_FS_START, _FS_MID, _FS_END, _CLOSE = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "FSTRING_END", -1), {"(": ")", "[": "]", "{": "}"}
 def _has_py_secret_cand(s: str) -> bool: return (qc := s.count('"') + s.count("'")) >= 4 or (qc >= 2 and ("\\" in s or ("authorization" in s.lower() and ("bearer" in s.lower() or "%" in s))))
 def _dec_fmid(mid: str, q: str, is_raw: bool) -> str:
-    if is_raw or "\\" not in mid: return mid
-    try: return v if isinstance((v := ast.literal_eval(q + mid + q)), str) else mid
+    try: return mid if (is_raw or "\\" not in mid) else (v if isinstance((v := ast.literal_eval(q + mid + q)), str) else mid)
     except (SyntaxError, ValueError): return mid
 def _dec_py_str(tok_s: str) -> str:
     try: v = ast.literal_eval(tok_s); return v.decode("latin-1") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
@@ -40,23 +39,30 @@ def _iter_secret_matches(vs: str, v_offs: set[int] | None, *, is_test: bool):
         fk, h_end, bre, mb = spec; end, lph, emitted = fam_state.get(fk, (-1, -1, False))
         if h_end > end:
             bm = bre.match(vs, h_end); end, lph, emitted = (bm.end() if bm else h_end), -1, False
-            if is_test and (end - h_end) >= mb:
-                for phm in _UNANCHORED_PH_RE.finditer(vs, p, end): lph = phm.start()
+            if is_test and (end - h_end) >= mb: lph = max((phm.start() for phm in _UNANCHORED_PH_RE.finditer(vs, p, end)), default=-1)
             fam_state[fk] = (end, lph, False)
         if emitted or (end - h_end) < mb or (is_test and (p <= lph or _PREFIX_PH_RE.match(vs, p))): continue
         fam_state[fk] = (end, lph, True); yield p, end
 def _buf_has_secret(buf: list[str], *, is_test: bool) -> bool:
-    joined, b_offs, pos = "".join(buf), {0}, 0
-    for c in buf: b_offs.add(pos := pos + len(c))
+    joined, pos = "".join(buf), 0; b_offs = {0, *(pos := pos + len(c) for c in buf)}
     sp = _surrogates_to_space(joined); views: list[tuple[str, set[int]]] = [(joined, b_offs)] + ([(sp, b_offs)] if sp != joined else [])
     if "%" in sp: dec, imap = _unquote_mapped(sp); views.append((dec, {j for j, oi in enumerate(imap) if oi in b_offs and (j == 0 or imap[j - 1] != oi)}))
     return any(next(_iter_secret_matches(vs, v_offs, is_test=is_test), None) is not None for vs, v_offs in views)
 def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, sp_starts: list[int], *, is_test: bool) -> tuple[set[int], int | None, bool]:
     hits, buf, span, has_esc, f_stack, plus_p, closed_p, str_d, prev_call, at_stmt = set(), [], [], False, [], False, False, 0, False, True
-    auth_ctx, auth_span, ann_ok, auth_sep, ann_d, last_row, err_row, is_ind, n_p, it = 0, [], False, "", 0, 0, None, False, len(phys_lines), iter(range(base, len(phys_lines)))
+    auth_ctx, auth_span, ann_ok, auth_sep, ann_stk, last_row, err_row, is_ind, n_p, it = 0, [], False, "", [], 0, None, False, len(phys_lines), iter(range(base, len(phys_lines)))
+    tok_gen, pend, pend_err = tokenize.generate_tokens(lambda: phys_lines[i] if (i := next(it, -1)) >= 0 else ""), collections.deque(), None
     def _trng(tok: tokenize.TokenInfo) -> range:
-        o0 = phys_starts[min(base + tok.start[0] - 1, n_p - 1)] + tok.start[1]; o1 = max(o0, phys_starts[min(base + tok.end[0] - 1, n_p - 1)] + tok.end[1] - 1)
-        return range(bisect.bisect_right(sp_starts, o0), bisect.bisect_right(sp_starts, o1) + 1)
+        o0 = phys_starts[min(base + tok.start[0] - 1, n_p - 1)] + tok.start[1]; return range(bisect.bisect_right(sp_starts, o0), bisect.bisect_right(sp_starts, max(o0, phys_starts[min(base + tok.end[0] - 1, n_p - 1)] + tok.end[1] - 1)) + 1)
+    def _has_stmt_colon() -> bool:
+        nonlocal last_row, pend_err; d, saw_c = 0, False
+        try:
+            for nt in tok_gen:
+                pend.append(nt); last_row = max(last_row, nt.end[0])
+                if nt.type == tokenize.OP: d, saw_c = (d + 1 if nt.string in _CLOSE else (max(0, d - 1) if nt.string in ")]}" else d)), (saw_c or (d == 0 and nt.string == ":"))
+                if nt.type in (tokenize.NEWLINE, tokenize.ENDMARKER): break
+        except (IndentationError, tokenize.TokenError, ValueError) as exc: pend_err = exc
+        return saw_c
     def _flush() -> tuple[bool, list[int], bool]:
         nonlocal has_esc
         if not buf: return False, [], False
@@ -65,40 +71,39 @@ def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, s
         was_a, prev_s = (auth_ctx not in (2, 3, 4)) and bool(_AUTH_KEY_RE.search("".join(buf).strip())), list(span)
         buf.clear(); span.clear(); has_esc = False; return was_a, prev_s, True
     try:
-        for tok in tokenize.generate_tokens(lambda: phys_lines[i] if (i := next(it, -1)) >= 0 else ""):
-            last_row = max(last_row, tok.end[0])
+        while pend or pend_err is not None or (nt := next(tok_gen, None)) is not None:
+            if not pend and pend_err is not None: raise pend_err
+            tok = pend.popleft() if pend else nt; last_row = max(last_row, tok.end[0])
             if tok.type in (tokenize.STRING, _FS_START):
                 if closed_p: _flush(); closed_p, str_d = False, 0
                 plus_p, prev_call, at_stmt = False, False, False
-                if auth_ctx == 1 or (auth_ctx == 4 and ann_d == 0): auth_ctx, auth_span, ann_ok, auth_sep, ann_d = 0, [], False, "", 0
+                if auth_ctx == 1 or (auth_ctx == 4 and not ann_stk): auth_ctx, auth_span, ann_ok, auth_sep, ann_stk = 0, [], False, "", []
                 if tok.type == tokenize.STRING: has_esc = has_esc or ("\\" in tok.string); buf.append(_dec_py_str(tok.string)); span.extend(_trng(tok))
                 else: q = tok.string.lstrip("fFrRuUbB"); f_stack.append((q or '"', "r" in tok.string[: len(tok.string) - len(q)].lower()))
             elif tok.type == _FS_MID: q, is_r = f_stack[-1] if f_stack else ('"', False); has_esc = has_esc or ((not is_r) and "\\" in tok.string); buf.append(_dec_fmid(tok.string, q, is_r)); span.extend(_trng(tok))
             elif tok.type == _FS_END: f_stack.pop() if f_stack else None
             elif tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING): continue
             elif tok.type == tokenize.OP and tok.string == "+" and buf and not f_stack: plus_p, closed_p, prev_call, at_stmt = True, False, False, False
-            elif tok.type == tokenize.OP and tok.string == "(" and not f_stack and auth_ctx not in (3, 4) and not prev_call and (not buf or plus_p): str_d += 1; ann_d += 1 if (auth_ctx == 2 and not buf) else 0; at_stmt = False
-            elif tok.type == tokenize.OP and tok.string == ")" and buf and not f_stack and str_d > 0: str_d -= 1; closed_p, prev_call, at_stmt = True, True, False; ann_d -= 1 if (auth_ctx == 2 and ann_d > 0) else 0
+            elif tok.type == tokenize.OP and tok.string == "(" and not f_stack and not prev_call and (not buf or plus_p): str_d += 1; at_stmt = False; ann_stk.append(")") if auth_ctx in (2, 3, 4) else None
+            elif tok.type == tokenize.OP and tok.string == ")" and buf and not f_stack and str_d > 0: str_d -= 1; closed_p, prev_call, at_stmt = True, True, False; ann_stk.pop() if (auth_ctx in (2, 3, 4) and ann_stk and ann_stk[-1] == ")") else None
             else:
                 plus_p, closed_p, str_d = False, False, 0; was_a, prev_s, had_b = _flush(); op = tok.string if tok.type == tokenize.OP else ""
-                prev_call = (tok.type == tokenize.NAME and not keyword.iskeyword(tok.string) and not (at_stmt and tok.string in ("match", "case"))) or op in (")", "]")
-                at_stmt = tok.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT) or op in (";", ":")
-                if was_a: auth_ctx, auth_span, ann_ok, auth_sep, ann_d = (2, prev_s, False, op, 0) if op in (":", "=", ",") else ((1, prev_s, op == "]", "", 0) if op in (")", "]") else (0, [], False, "", 0))
-                elif tok.type == tokenize.NAME and _AUTH_KEY_RE.search(tok.string) and auth_ctx not in (3, 4): auth_ctx, auth_span, ann_ok, auth_sep, ann_d = 1, list(_trng(tok)), True, "", 0
+                is_soft = at_stmt and tok.type == tokenize.NAME and tok.string in ("match", "case") and _has_stmt_colon()
+                prev_call = (tok.type == tokenize.NAME and not keyword.iskeyword(tok.string) and not is_soft) or op in (")", "]")
+                at_stmt = tok.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT) or (at_stmt and op in (">", ">>", "...", "+", "-"))
+                if was_a: auth_ctx, auth_span, ann_ok, auth_sep, ann_stk = (2, prev_s, False, op, []) if op in (":", "=", ",") else ((1, prev_s, op == "]", "", []) if op in (")", "]") else (0, [], False, "", []))
+                elif tok.type == tokenize.NAME and _AUTH_KEY_RE.search(tok.string) and auth_ctx not in (3, 4): auth_ctx, auth_span, ann_ok, auth_sep, ann_stk = 1, list(_trng(tok)), True, "", []
                 elif auth_ctx == 1 and op in (")", "]"): ann_ok = ann_ok or (op == "]")
-                elif auth_ctx == 1 and op in (":", "=", ","): auth_ctx, auth_sep, ann_d = 2, op, 0
+                elif auth_ctx == 1 and op in (":", "=", ","): auth_ctx, auth_sep, ann_stk = 2, op, []
                 elif auth_ctx == 2 and auth_sep == "=" and not had_b and tok.type == tokenize.NAME and not keyword.iskeyword(tok.string): auth_ctx = 4
-                elif auth_ctx == 2 and ann_ok and auth_sep == ":" and had_b and op in ("=", "|"): auth_ctx, auth_sep, ann_d = (2, "=", 0) if op == "=" else (3, ":", ann_d)
-                elif auth_ctx == 2 and ann_ok and auth_sep == ":" and had_b and op == ")" and ann_d > 0: auth_ctx, ann_d = 3, ann_d - 1
-                elif auth_ctx == 2 and ann_ok and auth_sep == ":" and not had_b and (tok.type == tokenize.NAME or op == "["): auth_ctx, ann_d = 3, (ann_d + 1 if op == "[" else ann_d)
-                elif auth_ctx in (3, 4) and op == "=" and ann_d == 0: auth_ctx, auth_sep = 2, "="
-                elif auth_ctx == 3 and op in ("(", "[", "{"): ann_d += 1
-                elif auth_ctx == 3 and op in (")", "]", "}") and ann_d > 0: ann_d -= 1
-                elif auth_ctx == 3 and ((ann_d > 0 and tok.type not in (tokenize.NEWLINE, tokenize.ENDMARKER, tokenize.ERRORTOKEN)) or tok.type == tokenize.NAME or op in ("|", ".")): pass
-                elif auth_ctx == 4 and op == "[": ann_d += 1
-                elif auth_ctx == 4 and (op in (")", "]") and ann_d > 0): ann_d -= 1
-                elif auth_ctx == 4 and ((ann_d > 0 and tok.type not in (tokenize.NEWLINE, tokenize.ENDMARKER, tokenize.ERRORTOKEN)) or tok.type == tokenize.NAME or op == "."): pass
-                else: auth_ctx, auth_span, ann_ok, auth_sep, ann_d = 0, [], False, "", 0
+                elif auth_ctx == 2 and ann_ok and auth_sep == ":" and had_b and op in ("=", "|"): auth_ctx, auth_sep, ann_stk = (2, "=", []) if op == "=" else (3, ":", ann_stk)
+                elif auth_ctx == 2 and ann_ok and auth_sep == ":" and had_b and ann_stk and op == ann_stk[-1]: auth_ctx = 3; ann_stk.pop()
+                elif auth_ctx == 2 and ann_ok and auth_sep == ":" and not had_b and (tok.type == tokenize.NAME or op == "["): auth_ctx = 3; ann_stk.append("]") if op == "[" else None
+                elif auth_ctx in (3, 4) and op == "=" and not ann_stk: auth_ctx, auth_sep = 2, "="
+                elif auth_ctx in (3, 4) and op in _CLOSE: ann_stk.append(_CLOSE[op])
+                elif auth_ctx in (3, 4) and ann_stk and op == ann_stk[-1]: ann_stk.pop()
+                elif auth_ctx in (3, 4) and ((ann_stk and tok.type not in (tokenize.NEWLINE, tokenize.ENDMARKER, tokenize.ERRORTOKEN)) or tok.type == tokenize.NAME or op == "." or (auth_ctx == 3 and op == "|")): pass
+                else: auth_ctx, auth_span, ann_ok, auth_sep, ann_stk = 0, [], False, "", []
     except IndentationError as exc: err_row, is_ind = int(getattr(exc, "lineno", 0) or (last_row + 1)), True
     except tokenize.TokenError as exc: err_row = int(exc.args[1][0]) if (len(exc.args) > 1 and isinstance(exc.args[1], tuple)) else (last_row + 1)
     except ValueError: err_row = last_row + 1
@@ -108,8 +113,7 @@ def py_concat_secret_lines(text: str, *, is_test: bool = False) -> set[int]:
     if not text or not _has_py_secret_cand(text): return set()
     sp_starts, phys_lines, phys_starts, pos, rd = _line_starts(text), [], [], 0, io.StringIO(text).readline
     while ln := rd(): phys_lines.append(ln); phys_starts.append(pos); pos += len(ln)
-    if not (n_p := len(phys_lines)): return set()
-    suf_q, suf_a, suf_b, suf_bs, rq, ra, rb, rbs = [0] * n_p, [False] * n_p, [False] * n_p, [False] * n_p, 0, False, False, False
+    n_p = len(phys_lines); suf_q, suf_a, suf_b, suf_bs, rq, ra, rb, rbs = [0] * n_p, [False] * n_p, [False] * n_p, [False] * n_p, 0, False, False, False
     for i in range(n_p - 1, -1, -1):
         low = phys_lines[i].lower(); rq += phys_lines[i].count('"') + phys_lines[i].count("'"); ra, rb, rbs = ra or ("authorization" in low), rb or ("bearer" in low or "%" in phys_lines[i]), rbs or ("\\" in phys_lines[i]); suf_q[i], suf_a[i], suf_b[i], suf_bs[i] = rq, ra, rb, rbs
     hits, cur = set(), 0
@@ -137,9 +141,7 @@ def is_link_or_junction(p: Path, *, raise_oserror: bool = False) -> bool:
         if raise_oserror: raise
         return False
 def _line_starts(text: str) -> list[int]:
-    starts, pos = [], 0
-    for ln in text.splitlines(keepends=True): starts.append(pos); pos += len(ln)
-    return starts or [0]
+    pos = 0; return [pos - len(ln) for ln in text.splitlines(keepends=True) if (pos := pos + len(ln)) >= 0] or [0]
 def iter_md_links(line: str) -> list[str]:
     out, i, n = [], 0, len(line)
     while (pos := line.find("](", i)) >= 0:
@@ -220,14 +222,13 @@ def scrub_text(text: str) -> tuple[str, int]:
 def scrub_json_obj(obj: Any) -> Any:
     if isinstance(obj, str): return ("<REDACTED_SECRET>" if has_secret_raw(obj, is_test=False) else safe_utf8(obj)) if any(0xD800 <= ord(c) <= 0xDFFF for c in obj) else scrub_secrets(obj)[0]
     if isinstance(obj, list): return [scrub_json_obj(x) for x in obj]
-    if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            base_k, idx = scrub_json_obj(str(k)), 2; nk = base_k
-            while nk in out: nk, idx = f"{base_k}#{idx}", idx + 1
-            out[nk] = scrub_json_obj(v)
-        return out
-    return obj
+    if not isinstance(obj, dict): return obj
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        base_k, idx = scrub_json_obj(str(k)), 2; nk = base_k
+        while nk in out: nk, idx = f"{base_k}#{idx}", idx + 1
+        out[nk] = scrub_json_obj(v)
+    return out
 def _res_inside(p: Path, root: Path, raise_oserror: bool) -> bool:
     try: return p.resolve().is_relative_to(root)
     except (FileNotFoundError, ValueError, RuntimeError): return False
@@ -249,9 +250,8 @@ def scrub_streams(stdout: str | None, stderr: str | None) -> str:
     return scrub_text(joined)[0] if (joined := "\n".join(x for x in (s1, s2) if x)) else ""
 def _check_target_file(p: Path, label: Path) -> str | None:
     if is_link_or_junction(p): return f"pack target refuses symlink/junction: {label}"
-    if not p.exists(): return None
-    if not p.is_file(): return f"pack target is not a regular file: {label}"
-    try: return f"pack target has multiple hardlinks (refusing shared inode): {label}" if os.lstat(p).st_nlink > 1 else None
+    if p.exists() and not p.is_file(): return f"pack target is not a regular file: {label}"
+    try: return f"pack target has multiple hardlinks (refusing shared inode): {label}" if (p.exists() and os.lstat(p).st_nlink > 1) else None
     except OSError as exc: return f"pack target unreadable: {exc}"
 def validate_pack_target(out_path: Path, repo_root: Path | None = None, repo_raw: Path | None = None) -> tuple[Path | None, str | None]:
     try:

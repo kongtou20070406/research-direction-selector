@@ -165,18 +165,18 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
     ln_idx, sec_sorted = (rds_repo_scrub.line_index(text), sorted(eff_sec)) if eff_sec else (None, None)
     if not is_test:
         for fn in fns:
-            arg_vars, flag_defs, parse_calls, tracked_calls, grp_p, sub_p, child_p, parsed_p, dynamic_or_forwarded = set(), [], [], set(), {}, {}, {}, set(), False
+            arg_vars, flag_defs, parse_calls, tracked_calls, tracked_b, grp_p, sub_p, child_p, parsed_p, dynamic_or_forwarded = set(), [], [], set(), set(), {}, {}, {}, set(), False
             for n in ast.walk(fn):
-                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute):
-                    at, val, tns = n.value.func.attr, n.value.func.value, [t.id for t in n.targets if isinstance(t, ast.Name)]
-                    if at in _GRP_METHODS and isinstance(val, ast.Name): grp_p.update((tn, val.id) for tn in tns)
-                    elif at == "add_subparsers" and isinstance(val, ast.Name): sub_p.update((tn, val.id) for tn in tns)
-                    elif at == "add_parser" and (par := val.id if isinstance(val, ast.Name) else (val.func.value.id if isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute) and val.func.attr == "add_subparsers" and isinstance(val.func.value, ast.Name) else None)): child_p.update((tn, sub_p.get(par, par)) for tn in tns)
-            def _groot(call: ast.Call) -> str | None:
-                if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)): return None
-                cur = call.func.value.id
-                for _ in range(4): cur = grp_p.get(cur, cur)
-                return cur
+                if isinstance(n, (ast.Assign, ast.AnnAssign)) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute):
+                    at, val, raw_ts = n.value.func.attr, n.value.func.value, (n.targets if isinstance(n, ast.Assign) else [n.target]); tns = [t.id for t in raw_ts] if (raw_ts and all(isinstance(t, ast.Name) for t in raw_ts)) else []
+                    if at in _GRP_METHODS and isinstance(val, ast.Name) and tns: grp_p.update((tn, val.id) for tn in tns); tracked_b.add(id(n.value))
+                    elif at == "add_subparsers" and isinstance(val, ast.Name) and tns: sub_p.update((tn, val.id) for tn in tns); tracked_b.add(id(n.value))
+                    elif at == "add_parser" and tns and (par := val.id if isinstance(val, ast.Name) else (val.func.value.id if isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute) and val.func.attr == "add_subparsers" and isinstance(val.func.value, ast.Name) else None)):
+                        child_p.update((tn, sub_p.get(par, par)) for tn in tns); tracked_b.add(id(n.value)); tracked_b.add(id(val)) if isinstance(val, ast.Call) else None
+            def _groot_n(name: str) -> str:
+                for _ in range(4): name = grp_p.get(name, name)
+                return name
+            def _groot(call: ast.Call) -> str | None: return _groot_n(call.func.value.id) if (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)) else None
             def _ancs(name: str) -> list[str]:
                 out, cur = [name], name
                 for _ in range(4):
@@ -216,9 +216,12 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                 elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id in arg_vars: used_attrs.add(n.target.attr)
             if not dynamic_or_forwarded and any(isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in ast.walk(fn)): dynamic_or_forwarded = True
             if not dynamic_or_forwarded:
-                all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
-                p_call_ids = {id(n.func.value) for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.value.id in all_p}
-                escaped_p = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id in all_p and isinstance(n.ctx, ast.Load) and id(n) not in p_call_ids}
+                child_p = {k: sub_p.get(v, v) for k, v in child_p.items()}; all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
+                owner = {**{p: p for p in all_p}, **{g: _groot_n(g) for g in grp_p}, **{s: _groot_n(par) for s, par in sub_p.items()}}
+                safe_c = tracked_calls | tracked_b | {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)}
+                p_call_ids = {id(n.func.value) for n in ast.walk(fn) if isinstance(n, ast.Call) and id(n) in safe_c and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and (vn := n.func.value.id) in owner and ((vn in all_p) or (vn in sub_p and n.func.attr == "add_parser") or (vn in grp_p and (n.func.attr == "add_argument" or n.func.attr in _GRP_METHODS)))}
+                stored_p = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+                escaped_p = {owner[n.id] for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id in owner and isinstance(n.ctx, ast.Load) and id(n) not in p_call_ids} | {owner[k] for k in owner if k not in stored_p}
                 disp_fn = _disp_id(fn.name)
                 for dest, is_sec_d, ln, po in flag_defs:
                     if po and (anc := _ancs(po)) and any(a in parsed_p for a in anc) and not any(a in escaped_p for a in anc) and dest not in used_attrs: confirmed.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
@@ -434,7 +437,6 @@ def format_report_text(rep: dict[str, Any]) -> str:
     ]
     if pk := rep.get("pack"): lines.append(f"  [PACKED]    {pk['out_path']} ({pk['chars']} chars, redacted={pk['redacted_count']})")
     return rds_repo_pack.scrub_secrets("\n".join(lines))[0]
-
 class _ScrubParser(argparse.ArgumentParser):
     def error(self, message: str) -> None: self.exit(2, f"{self.prog}: error: {rds_repo_scrub.scrub_secrets(message)[0]}\n")
 def main(argv: list[str] | None = None) -> int:
@@ -445,5 +447,4 @@ def main(argv: list[str] | None = None) -> int:
     if rep.get("usage_error"): print(json.dumps(rds_repo_pack.scrub_json_obj(rep), ensure_ascii=False, indent=2) if args.json else format_report_text(rep), file=sys.stdout if args.json else sys.stderr); return 2
     print(json.dumps(rds_repo_pack.scrub_json_obj(rep), ensure_ascii=False, indent=2) if args.json else format_report_text(rep))
     return 0 if rep.get("ok") else 1
-
 if __name__ == "__main__": raise SystemExit(main())
