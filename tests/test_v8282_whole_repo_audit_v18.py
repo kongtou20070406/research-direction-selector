@@ -96,19 +96,23 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     pack_sub = tmp_path / "v19_sub.md"; rep_sub = rds_repo_audit.run_repo_audit(repo_sub, pack_out=pack_sub)
     assert rep_sub["ok"] is False and ("SECRET-TOKEN-LEAK", "auth.py", 2) in {(d["code"], d["path"], d["line"]) for d in rep_sub["confirmed"]}
     _assert_4out(rep_sub, pack_sub, tok_a)
-    for idx_m, m_src in enumerate((sub_src, sub_ann, sub_paren_ann, esc_single, f'header = f"{hdr_k}: Be\\x61rer {tok_a}"\n', f'header = f"{{{{}}}} {hdr_k}: Be\\x61rer {tok_a}"\n', f'{hdr_k}: str = "Be%61rer {tok_a}"\n', f'headers["{hdr_k}"] = "{b_pfx}" + "{tok_a}"\n', f'headers["{hdr_k}"] = ("{b_pfx}") + "{tok_a}"\n', f'headers["{hdr_k}"] = saved = ("{b_pfx}") + "{tok_a}"\n')):
+    for idx_m, m_src in enumerate((sub_src, sub_ann, sub_paren_ann, esc_single, f'header = f"{hdr_k}: Be\\x61rer {tok_a}"\n', f'header = f"{{{{}}}} {hdr_k}: Be\\x61rer {tok_a}"\n', f'{hdr_k}: str = "Be%61rer {tok_a}"\n', f'headers["{hdr_k}"] = "{b_pfx}" + "{tok_a}"\n', f'headers["{hdr_k}"] = ("{b_pfx}") + "{tok_a}"\n', f'headers["{hdr_k}"] = saved = ("{b_pfx}") + "{tok_a}"\n', f'headers["{hdr_k}"] = (saved) = ("{b_pfx}") + "{tok_a}"\n')):
         msg_sub = m_src + "x" * 183
         assert msg_sub[-200:].startswith(tok_a) and tok_a not in rds_repo_scrub.scrub_streams("", msg_sub)[-200:]
         repo_si = tmp_path / f"v22_si_{idx_m}"; _write(repo_si / "tests" / "test_si_invariant.py", "def test_ok():\n    assert True\n")
         _mock_pytest_stderr(monkeypatch, msg_sub)
         pack_si = tmp_path / f"v22_si_{idx_m}.md"; rep_si = rds_repo_audit.run_repo_audit(repo_si, run_invariants=True, pack_out=pack_si); monkeypatch.undo()
         assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_si["confirmed"]); _assert_4out(rep_si, pack_si, tok_a)
-    yf_src = f'def gen(): yield from ("sk-") + "{q24}"\n'
-    assert rds_repo_scrub.secret_lines_in_text(yf_src) == {1} and q24 not in rds_repo_scrub.scrub_streams("", yf_src + "x" * 174)[-200:]
-    repo_yf = tmp_path / "v24_yf"; _write(repo_yf / "tests" / "test_yf_invariant.py", "def test_ok():\n    assert True\n")
-    _mock_pytest_stderr(monkeypatch, yf_src + "x" * 174)
-    pack_yf = tmp_path / "v24_yf.md"; rep_yf = rds_repo_audit.run_repo_audit(repo_yf, run_invariants=True, pack_out=pack_yf); monkeypatch.undo()
-    assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_yf["confirmed"]); _assert_4out(rep_yf, pack_yf, q24)
+    for k_i, (k_src, pad) in enumerate(((f'def gen(): yield from ("sk-") + "{q24}"\n', 174), (f'match ("sk-") + "{q24}":\n    case _: pass\n', 156))):
+        k_msg = k_src + "x" * pad
+        assert k_msg[-200:].startswith(q24) and rds_repo_scrub.secret_lines_in_text(k_src) == {1} and q24 not in rds_repo_scrub.scrub_streams("", k_msg)[-200:]
+        repo_k = tmp_path / f"v25_k_{k_i}"; _write(repo_k / "tests" / "test_k_invariant.py", "def test_ok():\n    assert True\n")
+        _mock_pytest_stderr(monkeypatch, k_msg)
+        pack_k = tmp_path / f"v25_k_{k_i}.md"; rep_k = rds_repo_audit.run_repo_audit(repo_k, run_invariants=True, pack_out=pack_k); monkeypatch.undo()
+        assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_k["confirmed"]); _assert_4out(rep_k, pack_k, q24)
+    assert rds_repo_scrub.secret_lines_in_text(f'tok = match("sk-") + "{q24}"\n') == set()
+    assert rds_repo_scrub.secret_lines_in_text(f'headers["{hdr_k}"] = (saved)\nother = "{b_pfx}" "{tok_a}"\n') == set()
+    assert rds_repo_scrub.secret_lines_in_text(f'headers["{hdr_k}"] = (saved) = ("{b_pfx}") + token\n') == set()
     assert rds_repo_scrub._dec_py_str(f'f"{{{{}}}} {hdr_k}: Be\\x61rer {tok_a}"') == f"{{}} {hdr_k}: {b_pfx}{tok_a}"
     assert rds_repo_scrub._dec_py_str(f'f"{b_pfx}{{tok}}"') == f"{b_pfx}{{tok}}"
     assert rds_repo_scrub._dec_py_str(r'"\x"') == r"\x" and rds_repo_scrub.secret_lines_in_text('x = "\\x"\n') == set()
@@ -131,6 +135,7 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     _write(repo_mp / "mp_parent.py", "import argparse\ndef build2(argv):\n    pre = argparse.ArgumentParser(add_help=False)\n    pre.add_argument('--config')\n    pre.add_argument('--verbose', action='store_true')\n    args, rest = pre.parse_known_args(argv)\n    main = argparse.ArgumentParser(parents=[pre])\n    return args.config, main, rest\n")
     _write(repo_mp / "mp_child.py", "import argparse\ndef build():\n    root = argparse.ArgumentParser()\n    subs = root.add_subparsers()\n    a = subs.add_parser('a')\n    b = subs.add_parser('b')\n    b.add_argument('--width')\n    ns = a.parse_args([])\n    return b\n")
     _write(repo_mp / "mp_root_esc.py", "import argparse\ndef build():\n    root = argparse.ArgumentParser()\n    sub = root.add_subparsers().add_parser('run')\n    sub.add_argument('--width', type=int)\n    ns = sub.parse_args([])\n    return root\n")
+    _write(repo_mp / "mp_bound_esc.py", "import argparse\ndef build():\n    root = argparse.ArgumentParser()\n    sub = root.add_subparsers().add_parser('run')\n    sub.add_argument('--width', type=int)\n    ns = sub.parse_args([])\n    return root.parse_args\n")
     _write(repo_mp / "mp_grp.py", "import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    g = ap.add_argument_group('io')\n    g.add_argument('--dead')\n    args = ap.parse_args()\n    return 0\n")
     _write(repo_mp / "mp_sub_dead.py", "import argparse\ndef main():\n    root = argparse.ArgumentParser()\n    sub = root.add_subparsers().add_parser('run')\n    sub.add_argument('--dead')\n    args = root.parse_args()\n    return 0\n")
     rep_mp = rds_repo_audit.run_repo_audit(repo_mp)

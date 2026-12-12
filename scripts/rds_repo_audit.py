@@ -217,8 +217,8 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
             if not dynamic_or_forwarded and any(isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in ast.walk(fn)): dynamic_or_forwarded = True
             if not dynamic_or_forwarded:
                 all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
-                p_attr_ids = {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in all_p}
-                escaped_p = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id in all_p and isinstance(n.ctx, ast.Load) and id(n) not in p_attr_ids}
+                p_call_ids = {id(n.func.value) for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.value.id in all_p}
+                escaped_p = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id in all_p and isinstance(n.ctx, ast.Load) and id(n) not in p_call_ids}
                 disp_fn = _disp_id(fn.name)
                 for dest, is_sec_d, ln, po in flag_defs:
                     if po and (anc := _ancs(po)) and any(a in parsed_p for a in anc) and not any(a in escaped_p for a in anc) and dest not in used_attrs: confirmed.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
