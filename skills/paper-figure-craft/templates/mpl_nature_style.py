@@ -245,8 +245,10 @@ def shade_surface_3d(
     return ls.shade(Z, cmap=cmap, vert_exag=vert_exag, blend_mode=blend_mode)
 
 
-def style_3d_manifold_axes(ax, *, elev: float = 24.0, azim: float = -55.0, labelpad: float = 4.0) -> None:
-    """Apply clean editorial 3D styling: invisible panes, hairline 0.35pt axes, and unobstructed labels."""
+def style_3d_manifold_axes(ax, *, elev: float = 24.0, azim: float = -55.0, labelpad: float = 6.0) -> None:
+    """Apply clean editorial 3D styling: disable painter-algorithm zorder override, invisible panes, hairline 0.4pt axes."""
+    if hasattr(ax, "computed_zorder"):
+        ax.computed_zorder = False
     ax.view_init(elev=elev, azim=azim)
     ax.grid(False)
     for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
@@ -256,3 +258,40 @@ def style_3d_manifold_axes(ax, *, elev: float = 24.0, azim: float = -55.0, label
         axis.line.set_linewidth(0.40)
         axis.labelpad = labelpad
     ax.tick_params(pad=1.5, labelsize=7.0, colors="#000000")
+
+
+def add_3d_direct_label(
+    ax,
+    x: float,
+    y: float,
+    z: float,
+    text: str,
+    color: str,
+    *,
+    offset: tuple[float, float] = (10.0, 8.0),
+    fontsize: float = 7.0,
+    bold: bool = True,
+    ha: str = "left",
+    va: str = "bottom",
+    leader: bool = True,
+    zorder: float = 25.0,
+):
+    """Place a 2D projected direct label with white halo on a 3D axes so surfaces can never occlude text."""
+    from mpl_toolkits.mplot3d import proj3d
+
+    x2d, y2d, _ = proj3d.proj_transform(x, y, z, ax.get_proj())
+    arrow = dict(arrowstyle="-", color=color, lw=0.65, shrinkA=1.5, shrinkB=2.5) if leader else None
+    return ax.annotate(
+        text,
+        xy=(x2d, y2d),
+        xytext=offset,
+        textcoords="offset points",
+        color=color,
+        fontsize=fontsize,
+        fontweight=("bold" if bold else "normal"),
+        ha=ha,
+        va=va,
+        zorder=zorder,
+        arrowprops=arrow,
+        bbox=dict(facecolor="#FFFFFF", alpha=0.88, edgecolor="none", pad=1.0),
+    )

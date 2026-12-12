@@ -268,13 +268,30 @@ def check_prose_and_leaks(srcs: list[Src], cfg: dict, rep: Report, *, allow_sorr
                 rep.warnings.append(f"clarity {s.rel}: p90 sentence length={p90} chars (consider splitting long clauses)")
 
     # Delegate narrative, concept-hygiene, overclaim & structural-spine checks to paper_narrative_checks.py
+    # and deduplicate overlapping diagnostics with plain_check.py into 1 single-voice directive per issue.
     narr = paper_narrative_checks.check_narrative_texts([(s.rel, s.text) for s in srcs], cfg=cfg)
     rep.errors.extend(f"narrative: {e}" for e in narr["errors"])
-    deduped = paper_narrative_checks.pnp.dedupe_cross_checker_diagnostics(narr.get("diagnostics") or [])
+    plain_findings: list[dict] = []
+    try:
+        lead_scripts = REPO_ROOT / "skills" / "research-lead" / "scripts"
+        if str(lead_scripts) not in sys.path:
+            sys.path.insert(0, str(lead_scripts))
+        import plain_check as _plain_check
+        venue = str(cfg.get("venue") or "auto")
+        combined_tex = "\n".join(s.text for s in srcs)
+        plain_findings = list(_plain_check.check_prose(combined_tex, venue=venue, include_nits=False).get("findings") or [])
+        allow_narr = [a for a in (cfg.get("narrative_checks_allow") or []) if isinstance(a, str) and a.strip()]
+        if allow_narr:
+            plain_findings = [f for f in plain_findings if not any(a in str(f.get("code") or "") for a in allow_narr)]
+    except Exception:
+        plain_findings = []
+    deduped = paper_narrative_checks.pnp.dedupe_cross_checker_diagnostics(narr.get("diagnostics") or [], plain_findings)
     if deduped:
         for d in deduped:
             if str(d.get("severity", "")).lower() not in ("error", "blocker"):
                 rep.warnings.append(f"narrative: {d['code']}: {d['observed']} -> {d['rewrite_move']}")
+            elif d.get("code") and not any(d["code"] in e for e in rep.errors):
+                rep.warnings.append(f"narrative: [{d['code']}] {d['observed']} -> {d['rewrite_move']}")
     else:
         rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
 

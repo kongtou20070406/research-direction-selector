@@ -439,14 +439,25 @@ def digest_timeline(
     }
     llm_error = ""
     if events:
+        ext_papers = [e for e in events if e.get("source") == "external_frontier"]
+        int_events = [e for e in events if e.get("source") != "external_frontier"]
         prompt = (
-            "Synthesize this rolling dual-track research timeline (external papers + internal results/pivots).\n"
+            "Synthesize this rolling dual-track research timeline with STRICT separation between "
+            "external_papers (other authors' arXiv papers) and internal_events (our own milestones/jobs/artifacts).\n"
+            "Strict anti-hallucination rules:\n"
+            "  1. NEVER report external_papers as our project's own pivot, shift, or experimental finding; "
+            "label external findings explicitly as external papers.\n"
+            "  2. Colab job rows (`source: \"colab\"`) only contain queue status / exit codes (`runner exited 0`, `salvaged`, `queued`), "
+            "NOT evaluation metrics. NEVER claim runs are \"unvalidated\" or invent metric failures solely from exit codes.\n"
+            "  3. Do NOT conflate distinct job/track families (e.g. Track-A language runs vs Track-B control runs) "
+            "even if they share a repository label.\n"
             "Return ONLY a JSON object with exact keys:\n"
-            "  \"headline\": 1-sentence <=120-char summary of the single biggest shift;\n"
-            "  \"counter_intuitive\": array of <=3 concise bullets highlighting prior-overturning findings;\n"
-            "  \"collisions\": array of <=3 concise alerts on external paper overlap or internal reinvention risks;\n"
-            "  \"next_checks\": array of <=3 concrete falsifiable next checks.\n\n"
-            f"Events:\n{json.dumps(events, ensure_ascii=False, indent=2)}\n"
+            "  \"headline\": 1-sentence <=120-char summary grounded ONLY in internal_events if present, otherwise explicitly prefixed with `[External]`;\n"
+            "  \"counter_intuitive\": array of <=3 concise bullets highlighting verified prior-overturning findings (mark `[External]` if from external_papers);\n"
+            "  \"collisions\": array of <=3 concise alerts on genuine mechanism-level overlap between external_papers and internal_events (empty if none);\n"
+            "  \"next_checks\": array of <=3 concrete falsifiable next checks grounded in actual open gaps.\n\n"
+            f"internal_events:\n{json.dumps(int_events, ensure_ascii=False, indent=2)}\n\n"
+            f"external_papers:\n{json.dumps(ext_papers, ensure_ascii=False, indent=2)}\n"
         )
         raw_txt = ""
         if llm_caller is not None:

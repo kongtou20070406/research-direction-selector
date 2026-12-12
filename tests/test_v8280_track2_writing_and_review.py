@@ -407,10 +407,10 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
         assert "Pre-AI anchor" in md and "LLM anti-pattern" in md
     assert sb.main(["abstract", "--venue", "acl", "--json"]) == 0
 
-    # 2. Cross-checker single-voice diagnostic deduplication
+    # 2. Cross-checker single-voice diagnostic deduplication (merges true duplicates; preserves disjoint lines/tokens/sub-defects)
     narr_d = [
         pnp.make_diagnostic("NARR-AI-SLOP-VOCAB", "warning", "delve"),
-        pnp.make_diagnostic("NARR-AI-SLOP-RHYTHM", "warning", "rhythm"),
+        pnp.make_diagnostic("NARR-AI-SLOP-RHYTHM", "warning", "repetitive symmetry crutch: Rather than"),
     ]
     plain_f = [
         {"code": "RHET-AI-VOCAB", "severity": "warn", "line": 3, "prefer": "replace buzzword", "rewrite": "Replace buzzword with exact verb.", "samples": [{"snippet": "delve"}]},
@@ -421,9 +421,30 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
     assert set(merged[0]["merged_codes"]) == {"NARR-AI-SLOP-VOCAB", "RHET-AI-VOCAB"}
     assert set(merged[1]["merged_codes"]) == {"NARR-AI-SLOP-RHYTHM", "RHYTHM-SYMMETRY-CRUTCH"}
 
-    # 3. Cross-version hero_medium lock blocks silent 3d_manifold -> 2d_curves downgrade
+    # 2b. Disjoint-line, same-line-different-token, distinct-rhythm, and cross-line abstract findings MUST stay separate; paper_gate wires both checkers
+    same_line_diff_tok = [
+        {"code": "RHET-AI-VOCAB", "severity": "warn", "line": 3, "prefer": "replace buzzword", "rewrite": "Replace delve.", "samples": [{"snippet": "delve"}]},
+        {"code": "RHET-AI-VOCAB", "severity": "warn", "line": 3, "prefer": "replace buzzword", "rewrite": "Replace tapestry.", "samples": [{"snippet": "tapestry"}]},
+    ]
+    assert len(pnp.dedupe_cross_checker_diagnostics([], same_line_diff_tok)) == 2
+    assert len(pnp.dedupe_cross_checker_diagnostics([pnp.make_diagnostic("NARR-AI-SLOP-VOCAB", "warning", "avoid delve", location="line:3")], [{"code": "RHET-AI-VOCAB", "severity": "warn", "line": 3, "prefer": "avoid leverage", "rewrite": "Replace leverage."}])) == 2
+    assert len(pnp.dedupe_cross_checker_diagnostics([pnp.make_diagnostic("NARR-AI-SLOP-VOCAB", "warning", "tapestry")], [same_line_diff_tok[0]])) == 2
+    assert len(pnp.dedupe_cross_checker_diagnostics([pnp.make_diagnostic("NARR-AI-SLOP-RHYTHM", "warning", "7 em-dashes")], [plain_f[1]])) == 2
+    assert len(pnp.dedupe_cross_checker_diagnostics([
+        pnp.make_diagnostic("NARR-ABSTRACT-LEDGER", "warning", "12 scalars", location="line:5"),
+        pnp.make_diagnostic("NARR-ABS-NUMWALL", "warning", "12 scalars", location="line:20"),
+    ])) == 2
+    import paper_gate as pg
+    gate_rep = pg.Report()
+    gate_txt = "\\section{Intro}\nWe delve into manifold drift, and it is slightly lower yet competitive.\n"
+    gate_src = pg.Src(rel="m.tex", path=tmp_path / "m.tex", text=gate_txt, orig=gate_txt)
+    pg.check_prose_and_leaks([gate_src], {}, gate_rep, allow_sorry=True)
+    assert any("RHET-EVASIVE-SPIN" in w for w in gate_rep.warnings), gate_rep.warnings
+    assert sum(1 for w in gate_rep.warnings if ("NARR-AI-SLOP-VOCAB" in w or "RHET-AI-VOCAB" in w)) == 1, gate_rep.warnings
+
+    # 3. Cross-version hero_medium lock blocks silent 3d_manifold -> 2d_curves downgrade even if current manifest overrides expected_hero_medium
     prev_m = {"figure_id": "fig1", "role": "evidence", "hero_medium": "3d_manifold", "hook": {"statement": "dome"}}
-    flat_m = {"figure_id": "fig1", "role": "evidence", "hero_medium": "2d_curves", "hook": {"statement": "dome"}}
+    flat_m = {"figure_id": "fig1", "role": "evidence", "hero_medium": "2d_curves", "expected_hero_medium": "2d_curves", "hook": {"statement": "dome"}}
     res_down = jfa.check_manifest_prose_sync(flat_m, "Intro.", prev_manifest=prev_m)
     assert res_down["ok"] is False and any("FIG-HERO-MEDIUM-DOWNGRADE" in e for e in res_down["errors"])
     keep_m = {"figure_id": "fig1", "role": "evidence", "hero_medium": "3d_manifold", "locked_hero_medium": "3d_manifold", "hook": {"statement": "dome"}}
@@ -462,3 +483,174 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
     assert bh.main([str(sdir), "--export-pending", str(pend2_f)]) == 0
     pend2 = json.loads(pend2_f.read_text(encoding="utf-8"))
     assert pend2["pending_count"] == 1 and "revised cleanly" in pend2["pending"][0]["en"]
+
+    # Edit macro (\ours) or refs.bib (year 2016 -> 2024) -> ONLY affected blocks become pending (no stale ZH cache!)
+    (sdir / "refs.bib").write_text(
+        "@inproceedings{he2016resnet,\n  author={He, Kaiming and Zhang, Xiangyu and Ren, Shaoqing and Sun, Jian},\n  title={Deep Residual Learning},\n  year={2024}\n}\n",
+        encoding="utf-8",
+    )
+    pend_bib_f = sdir / "pending_bib.json"
+    assert bh.main([str(sdir), "--export-pending", str(pend_bib_f)]) == 0
+    pend_bib = json.loads(pend_bib_f.read_text(encoding="utf-8"))
+    assert any(u["kind"] == "abstract" for u in pend_bib["pending"]), pend_bib
+    assert not any("First paragraph stays unchanged" in u["en"] for u in pend_bib["pending"])
+
+    en_tex.write_text(en_tex.read_text(encoding="utf-8").replace("\\newcommand{\\ours}{Method-X}", "\\newcommand{\\ours}{Method-Y}"), encoding="utf-8")
+    pend_mac_f = sdir / "pending_mac.json"
+    assert bh.main([str(sdir), "--export-pending", str(pend_mac_f)]) == 0
+    pend_mac = json.loads(pend_mac_f.read_text(encoding="utf-8"))
+    assert any(u["kind"] == "title" and "Method-Y" in u["en"] for u in pend_mac["pending"]), pend_mac
+
+    # 5. 3D occlusion guards (AST gate blocks comment/string/unused-import/uncalled-def bypasses; pixel gate catches opaque top/bot + 0% FP on vertical gradient)
+    import audit_figure_taste as aft
+    for idx, bypass_code in enumerate([
+        "from mpl_nature_style import style_3d_manifold_axes\nax = fig.add_subplot(111, projection='3d')\nax.plot_surface(U, V, Z)\n",
+        "ax = fig.add_subplot(111, projection='3d')\nax.plot_surface(U, V, Z)  # computed_zorder=False\n",
+        "ax = fig.add_subplot(111, projection='3d')\nnote = 'style_3d_manifold_axes(ax)'\nax.plot_surface(U, V, Z)\n",
+        "def style_3d_manifold_axes(ax):\n    ax.computed_zorder = False\nax = fig.add_subplot(111, projection='3d')\nax.plot_surface(U, V, Z)\n",
+        "ax = fig.add_subplot(111, projection='3d')\nif False:\n    ax.computed_zorder = False\nax.plot_surface(U, V, Z)\n",
+    ]):
+        bp = tmp_path / f"bad3d_{idx}.py"
+        bp.write_text(bypass_code, encoding="utf-8")
+        src_iss = aft._detect_source_quality_issues(bp, [])
+        assert any("mplot3d_zorder_occlusion" in x for x in src_iss), (idx, src_iss)
+    good3d_py = tmp_path / "good3d.py"
+    good3d_py.write_text("ax = fig.add_subplot(111, projection='3d')\nstyle_3d_manifold_axes(ax)\nax.plot_surface(U, V, Z, zorder=1)\n", encoding="utf-8")
+    assert not any("mplot3d_zorder_occlusion" in x for x in aft._detect_source_quality_issues(good3d_py, []))
+
+    # 4-direction translucent + opaque top/bottom/left black occlusion vs lowercase steep vertical gradient (0% FP)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.patches import Rectangle
+    from PIL import Image
+    for mode, should_flag in (
+        ("top_buried", True), ("bottom_buried", True), ("left_buried", True), ("right_buried", True),
+        ("top_black", True), ("bottom_black", True), ("bottom_black_16pt_tight", True), ("left_black", True),
+        ("clean_h_grad", False), ("clean_v_grad", False), ("clean_v_grad_lower", False), ("clean_straddle", False), ("clean_tight_bar", False),
+    ):
+        fig_t, ax_t = plt.subplots(figsize=(3.0, 1.4), dpi=180)
+        ax_t.set_xlim(0, 1); ax_t.set_ylim(0, 1); ax_t.axis("off")
+        if mode == "clean_h_grad":
+            grad = np.linspace(0.35, 0.98, 120)[None, :]
+            ax_t.imshow(np.repeat(grad, 40, axis=0), cmap="Blues_r", vmin=0.0, vmax=1.0, extent=[0.05, 0.95, 0.2, 0.8], aspect="auto", zorder=1)
+            ax_t.text(0.5, 0.5, "Crisp Label", ha="center", va="center", fontsize=12, fontweight="bold", color="#000000", zorder=10)
+        elif mode == "clean_v_grad":
+            grad = np.linspace(0.35, 0.98, 60)[:, None]
+            ax_t.imshow(np.repeat(grad, 120, axis=1), cmap="Blues_r", vmin=0.0, vmax=1.0, extent=[0.05, 0.95, 0.2, 0.8], aspect="auto", zorder=1)
+            ax_t.text(0.5, 0.5, "Crisp Label", ha="center", va="center", fontsize=12, fontweight="bold", color="#000000", zorder=10)
+        elif mode == "clean_v_grad_lower":
+            grad = np.linspace(0.22, 1.0, 80)[:, None]
+            ax_t.imshow(np.repeat(grad, 120, axis=1), cmap="gray", vmin=0.0, vmax=1.0, extent=[0.05, 0.95, 0.25, 0.75], aspect="auto", zorder=1)
+            ax_t.text(0.5, 0.5, "minimum", ha="center", va="center", fontsize=16, fontfamily="serif", color="#000000", zorder=10)
+        elif mode == "clean_straddle":
+            ax_t.add_patch(Rectangle((0.05, 0.20), 0.45, 0.60, facecolor="#5DADE2", alpha=1.0, edgecolor="none", zorder=1))
+            ax_t.text(0.5, 0.5, "Crisp Label", ha="center", va="center", fontsize=12, color="#000000", zorder=10)
+        elif mode == "clean_tight_bar":
+            ax_t.add_patch(Rectangle((0.20, 0.10), 0.60, 0.30, facecolor="#1f5a8f", alpha=1.0, edgecolor="none", zorder=1))
+            ax_t.text(0.5, 0.5, "85.3%", ha="center", va="center", fontsize=12, color="#000000", zorder=10)
+        elif mode == "top_buried":
+            ax_t.text(0.5, 0.5, "Top Buried", ha="center", va="center", fontsize=12, fontweight="bold", color="#111111", zorder=1)
+            ax_t.add_patch(Rectangle((0.1, 0.50), 0.8, 0.35, facecolor="#5DADE2", alpha=0.68, edgecolor="none", zorder=5))
+        elif mode == "bottom_buried":
+            ax_t.text(0.5, 0.5, "Bottom Buried", ha="center", va="center", fontsize=12, fontweight="bold", color="#111111", zorder=1)
+            ax_t.add_patch(Rectangle((0.1, 0.15), 0.8, 0.35, facecolor="#5DADE2", alpha=0.68, edgecolor="none", zorder=5))
+        elif mode == "left_buried":
+            ax_t.text(0.5, 0.5, "Left Buried", ha="center", va="center", fontsize=12, fontweight="bold", color="#111111", zorder=1)
+            ax_t.add_patch(Rectangle((0.1, 0.20), 0.40, 0.60, facecolor="#5DADE2", alpha=0.68, edgecolor="none", zorder=5))
+        elif mode == "right_buried":
+            ax_t.text(0.5, 0.5, "Right Buried", ha="center", va="center", fontsize=12, fontweight="bold", color="#111111", zorder=1)
+            ax_t.add_patch(Rectangle((0.50, 0.20), 0.40, 0.60, facecolor="#5DADE2", alpha=0.68, edgecolor="none", zorder=5))
+        elif mode == "top_black":
+            ax_t.text(0.5, 0.5, "Opaque Top", ha="center", va="center", fontsize=12, fontweight="bold", color="#111111", zorder=1)
+            ax_t.add_patch(Rectangle((0.05, 0.50), 0.90, 0.40, facecolor="#050505", alpha=1.0, edgecolor="none", zorder=5))
+        elif mode == "bottom_black":
+            ax_t.text(0.5, 0.5, "Opaque Bot", ha="center", va="center", fontsize=12, fontweight="bold", color="#111111", zorder=1)
+            ax_t.add_patch(Rectangle((0.05, 0.10), 0.90, 0.40, facecolor="#050505", alpha=1.0, edgecolor="none", zorder=5))
+        elif mode == "bottom_black_16pt_tight":
+            ax_t.text(0.5, 0.5, "minimum", ha="center", va="center", fontsize=16, color="#111111", zorder=1)
+            ax_t.add_patch(Rectangle((0.25, 0.40), 0.50, 0.13, facecolor="#000000", alpha=1.0, edgecolor="none", zorder=5))
+        else:
+            ax_t.text(0.5, 0.5, "Dark Cover", ha="center", va="center", fontsize=12, fontweight="bold", color="#111111", zorder=1)
+            ax_t.add_patch(Rectangle((0.1, 0.20), 0.40, 0.60, facecolor="#141414", alpha=1.0, edgecolor="none", zorder=5))
+        p_pdf, p_png = tmp_path / f"{mode}.pdf", tmp_path / f"{mode}.png"
+        fig_t.savefig(p_pdf, bbox_inches="tight", pad_inches=0.05)
+        fig_t.savefig(p_png, dpi=180, bbox_inches="tight", pad_inches=0.05)
+        plt.close(fig_t)
+        arr_t = np.asarray(Image.open(p_png).convert("RGB"))
+        occ = aft._detect_pdf_text_occlusion(p_pdf, arr_t)
+        assert bool(occ) is should_flag, f"{mode}: {occ}"
+
+    # Verify 0% FP on 1px-gap non-overlapping bar above/below "85.3%" at both 180 & 300 DPI
+    for dpi in (180, 300):
+        fig_r, ax_r = plt.subplots(figsize=(3.0, 1.4), dpi=dpi)
+        ax_r.set_xlim(0, 1); ax_r.set_ylim(0, 1); ax_r.axis("off")
+        ax_r.text(0.5, 0.5, "85.3%", ha="center", va="center", fontsize=12, color="#000000", zorder=1)
+        rp = tmp_path / f"ref_gap_{dpi}.png"; fig_r.savefig(rp, dpi=dpi)
+        al = (0.2126 * np.asarray(Image.open(rp).convert("RGB"))[:, :, 0] + 0.7152 * np.asarray(Image.open(rp).convert("RGB"))[:, :, 1] + 0.0722 * np.asarray(Image.open(rp).convert("RGB"))[:, :, 2]) / 255.0
+        iy = np.flatnonzero(al.min(axis=1) < 0.5)
+        inv = ax_r.transData.inverted()
+        _, dy_bot = inv.transform((0, al.shape[0] - 1 - int(iy[-1])))
+        _, dy_top = inv.transform((0, al.shape[0] - 1 - int(iy[0])))
+        px_d = inv.transform((0, 1))[1] - inv.transform((0, 0))[1]
+        plt.close(fig_r)
+        for side in ("below", "above"):
+            fig_g, ax_g = plt.subplots(figsize=(3.0, 1.4), dpi=dpi)
+            ax_g.set_xlim(0, 1); ax_g.set_ylim(0, 1); ax_g.axis("off")
+            ax_g.text(0.5, 0.5, "85.3%", ha="center", va="center", fontsize=12, color="#000000", zorder=1)
+            ye = (dy_bot - 1.6 * px_d) if side == "below" else (dy_top + 1.6 * px_d)
+            ax_g.add_patch(Rectangle((0.2, ye - (0.25 if side == "below" else 0.0)), 0.6, 0.25, facecolor="#1f5a8f", alpha=1.0, edgecolor="none", zorder=5))
+            gp_pdf, gp_png = tmp_path / f"gap1_{dpi}_{side}.pdf", tmp_path / f"gap1_{dpi}_{side}.png"
+            fig_g.savefig(gp_pdf); fig_g.savefig(gp_png, dpi=dpi); plt.close(fig_g)
+            assert aft._detect_pdf_text_occlusion(gp_pdf, np.asarray(Image.open(gp_png).convert("RGB"))) == [], (dpi, side)
+
+    # Verify 0% FP on clean white-on-black / white-on-navy inverted-polarity labels AND catch native PDF Times-Roman bottom 70%
+    import fitz as _fitz
+    for fn, bgc in (("helv", (0, 0, 0)), ("tiro", (0.12, 0.35, 0.56))):
+        d_inv = _fitz.open(); p_inv = d_inv.new_page(width=200, height=80)
+        p_inv.draw_rect(_fitz.Rect(10, 10, 190, 70), color=None, fill=bgc)
+        p_inv.insert_text((40, 50), "White Label 85%", fontname=fn, fontsize=14, color=(1, 1, 1))
+        ipdf = tmp_path / f"inv_{fn}.pdf"; d_inv.save(str(ipdf))
+        ipix = p_inv.get_pixmap(dpi=180)
+        iarr = np.frombuffer(ipix.samples, dtype=np.uint8).reshape(ipix.height, ipix.width, ipix.n)[:, :, :3]
+        d_inv.close()
+        assert aft._detect_pdf_text_occlusion(ipdf, iarr) == [], fn
+
+    d_ref = _fitz.open(); p_ref = d_ref.new_page(width=200, height=80)
+    p_ref.insert_text((40, 50), "minimum", fontname="tiro", fontsize=16, color=(0, 0, 0))
+    rpix = p_ref.get_pixmap(dpi=180)
+    rarr = np.frombuffer(rpix.samples, dtype=np.uint8).reshape(rpix.height, rpix.width, rpix.n)[:, :, :3]
+    rlum = (0.2126 * rarr[:, :, 0] + 0.7152 * rarr[:, :, 1] + 0.0722 * rarr[:, :, 2]) / 255.0
+    riy = np.flatnonzero(rlum.min(axis=1) < 0.5); rix = np.flatnonzero(rlum.min(axis=0) < 0.5)
+    rsx, rsy = rpix.width / 200.0, rpix.height / 80.0
+    ry0, ry1, rx0, rx1 = riy[0] / rsy, (riy[-1] + 1) / rsy, rix[0] / rsx, (rix[-1] + 1) / rsx
+    d_ref.close()
+    d_b70 = _fitz.open(); p_b70 = d_b70.new_page(width=200, height=80)
+    p_b70.insert_text((40, 50), "minimum", fontname="tiro", fontsize=16, color=(0, 0, 0))
+    p_b70.draw_rect(_fitz.Rect(rx0 - 2, ry1 - 0.70 * (ry1 - ry0), rx1 + 2, ry1 + 4), color=None, fill=(0, 0, 0))
+    b70_pdf = tmp_path / "tiro_b70.pdf"; d_b70.save(str(b70_pdf))
+    b70_pix = p_b70.get_pixmap(dpi=180)
+    b70_arr = np.frombuffer(b70_pix.samples, dtype=np.uint8).reshape(b70_pix.height, b70_pix.width, b70_pix.n)[:, :, :3]
+    d_b70.close()
+    assert aft._detect_pdf_text_occlusion(b70_pdf, b70_arr), "tiro 16pt bottom 70% must be caught"
+
+    d_t30 = _fitz.open(); p_t30 = d_t30.new_page(width=200, height=80)
+    p_t30.insert_text((40, 50), "minimum", fontname="tiro", fontsize=16, color=(0, 0, 0))
+    p_t30.draw_rect(_fitz.Rect(rx0 - 2, ry0 - 4, rx1 + 2, ry0 + 0.30 * (ry1 - ry0)), color=None, fill=(0, 0, 0))
+    t30_pdf = tmp_path / "tiro_t30.pdf"; d_t30.save(str(t30_pdf))
+    t30_pix = p_t30.get_pixmap(dpi=300)
+    t30_arr = np.frombuffer(t30_pix.samples, dtype=np.uint8).reshape(t30_pix.height, t30_pix.width, t30_pix.n)[:, :, :3]
+    d_t30.close()
+    assert aft._detect_pdf_text_occlusion(t30_pdf, t30_arr), "tiro 16pt top 30% @ 300 DPI must be caught"
+
+    # 6. Meta-chat skip guard blocks workflow/tooling meta-chat while preserving scientific research prompts mentioning writing style
+    import rds_frontier_align as rfa
+    assert rfa.should_trigger_alignment("帮我优化一下写作风格和科研图美学，减少工作流摩擦") is False
+    assert rfa.should_trigger_alignment("improve our paper writing style and figure aesthetics") is False
+    assert rfa.should_trigger_alignment("propose a new method to study how writing style affects transformer calibration") is True
+    assert rfa.should_trigger_alignment("研究写作风格对 Transformer 校准的影响") is True
+    assert rfa.should_trigger_alignment("how does writing style affect transformer calibration?") is True
+    pw_trig = json.loads((ROOT / "skills" / "paper-write" / "triggers.json").read_text(encoding="utf-8"))
+    rev_sub = next(sr for sr in pw_trig["subroutes"] if sr["id"] == "revise")
+    assert "Three-Track" in rev_sub["then"] and "Track 1" in rev_sub["then"] and "Track 2" in rev_sub["then"] and "Track 3" in rev_sub["then"]

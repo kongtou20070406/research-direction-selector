@@ -115,16 +115,31 @@ _CANONICAL_ISSUE_GROUPS: dict[str, str] = {
     "NARR-AI-SLOP-RHYTHM": "ai_rhythm",
     "RHYTHM-UNIFORM-CADENCE": "ai_rhythm",
     "RHYTHM-SYMMETRY-CRUTCH": "ai_rhythm",
-    "RHYTHM-LONG-RUN": "ai_rhythm",
     "NARR-ABSTRACT-LEDGER": "abstract_density",
     "NARR-ABS-NUMWALL": "abstract_density",
     "CAPTION-UNREADABLE-SOUP": "caption_density",
     "CAPTION_TOO_LONG": "caption_density",
-    "RHET-EVASIVE-SPIN": "evasive_overclaim",
-    "RHET-UNSUPPORTED-SIGNIFICANT": "evasive_overclaim",
-    "OVERCLAIM-UNQUALIFIED": "evasive_overclaim",
+    "RHET-EVASIVE-SPIN": "evasive_spin",
+    "RHET-UNSUPPORTED-SIGNIFICANT": "unsupported_significance",
+    "OVERCLAIM-UNQUALIFIED": "unqualified_overclaim",
 }
 _SEV_RANK = {"nit": 0, "info": 0, "warn": 1, "warning": 1, "error": 2, "blocker": 3}
+_BOILERPLATE_TOKS = frozenset({
+    "line", "warn", "warning", "error", "replace", "rewrite", "buzzword", "break", "passage",
+    "manuscript", "plain", "prose", "tell", "tells", "word", "words", "sentence", "sentences",
+    "formulaic", "excess", "vocabulary", "technical", "verbs", "nouns", "vary", "strip", "with",
+    "avoid", "remove", "drop", "overuse", "prefer", "consider", "using", "used", "instead",
+    "without", "found", "should", "must", "could", "would", "please", "direct", "directly",
+    "phrase", "phrases", "term", "terms", "style", "tone", "paper", "section", "cliche",
+    "cliches", "generic", "filler", "empty", "vague", "weak", "strong", "claim", "claims",
+    "check", "flag", "flagged", "issue", "issues", "defect", "defects", "from", "that", "this",
+    "into", "more", "less", "very", "like", "such", "does", "keep", "make", "only", "also",
+    "repetitive", "openers", "transitions",
+})
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z]{4,}", (text or "").lower()) if t not in _BOILERPLATE_TOKS}
 
 
 def dedupe_cross_checker_diagnostics(
@@ -132,10 +147,10 @@ def dedupe_cross_checker_diagnostics(
     plain_findings: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge same-source findings across `paper_narrative_checks` & `plain_check` into 1 single-voice directive per issue."""
-    normalized: list[dict[str, Any]] = []
+    normalized: list[tuple[str, dict[str, Any], str]] = []
     for d in narr_diags or []:
         if isinstance(d, dict) and d.get("code"):
-            normalized.append(dict(d))
+            normalized.append(("narr", dict(d), str(d.get("observed") or "")))
     for f in plain_findings or []:
         if not isinstance(f, dict) or not f.get("code"):
             continue
@@ -143,35 +158,54 @@ def dedupe_cross_checker_diagnostics(
         if sev == "nit":
             continue
         code = str(f["code"])
-        obs = str(f.get("prefer") or code)
-        if f.get("samples"):
-            snip = str(f["samples"][0].get("snippet") or "")
-            if snip:
-                obs = f"line {f.get('line', 1)}: {snip} ({obs})"
-        normalized.append({
+        prefer = str(f.get("prefer") or code)
+        obs = prefer
+        snips = [str(s.get("snippet") or "").strip() for s in (f.get("samples") or []) if isinstance(s, dict) and str(s.get("snippet") or "").strip()]
+        if snips:
+            obs = f"line {f.get('line', 1)}: {snips[0]} ({prefer})"
+        match_basis = " ".join(snips) if snips else prefer
+        normalized.append(("plain", {
             "code": code,
             "severity": "error" if sev == "blocker" else "warning",
             "observed": obs,
             "move_to": "in_place",
             "rewrite_move": str(f.get("rewrite") or "Revise the flagged passage directly to address the observed defect without adding filler."),
             "guardrail": "Preserve verified numerical values, comparison scope, negative findings, and qualifiers.",
-            "location": f"line:{f.get('line', 1)}",
-        })
+            "location": str(f.get("location") or f"line:{f.get('line', 1)}"),
+        }, match_basis))
 
-    by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str]] = []
-    for item in normalized:
+    merged_rows: list[dict[str, Any]] = []
+    merged_meta: list[tuple[str, str, set[str], set[str], set[str]]] = []  # (grp, loc, sources, codes, tokens)
+    for src, item, match_basis in normalized:
         code = str(item["code"])
         grp = _CANONICAL_ISSUE_GROUPS.get(code, code)
-        loc = "" if grp in ("ai_vocab", "ai_rhythm", "abstract_density") else str(item.get("location") or "")
-        key = (grp, loc)
-        if key not in by_key:
+        loc = str(item.get("location") or "")
+        toks = _content_tokens(match_basis)
+        match_idx: int | None = None
+        for idx, (m_grp, m_loc, m_srcs, m_codes, m_toks) in enumerate(merged_meta):
+            if m_grp != grp:
+                continue
+            cross_src = src not in m_srcs
+            # Never merge distinct codes from the same checker; never merge across explicit different locations.
+            if not cross_src and code not in m_codes:
+                continue
+            if loc and m_loc and loc != m_loc:
+                continue
+            if not loc or not m_loc:
+                if not cross_src:
+                    continue
+            has_tok_overlap = bool(toks and m_toks and (toks & m_toks))
+            is_summary_group = grp in ("abstract_density", "caption_density") and cross_src
+            if has_tok_overlap or is_summary_group:
+                match_idx = idx
+                break
+        if match_idx is None:
             entry = dict(item)
             entry["merged_codes"] = [code]
-            by_key[key] = entry
-            order.append(key)
+            merged_rows.append(entry)
+            merged_meta.append((grp, loc, {src}, {code}, set(toks)))
         else:
-            prev = by_key[key]
+            prev = merged_rows[match_idx]
             codes = list(prev.get("merged_codes") or [prev["code"]])
             if code not in codes:
                 codes.append(code)
@@ -180,10 +214,19 @@ def dedupe_cross_checker_diagnostics(
             if cur_rank > prev_rank:
                 winner = dict(item)
                 winner["merged_codes"] = codes
-                by_key[key] = winner
+                if not winner.get("location") and prev.get("location"):
+                    winner["location"] = prev["location"]
+                merged_rows[match_idx] = winner
             else:
                 prev["merged_codes"] = codes
-    return [by_key[k] for k in order]
+                if not prev.get("location") and loc:
+                    prev["location"] = loc
+            m_grp, m_loc, m_srcs, m_codes, m_toks = merged_meta[match_idx]
+            m_srcs.add(src)
+            m_codes.add(code)
+            m_toks.update(toks)
+            merged_meta[match_idx] = (m_grp, m_loc or loc, m_srcs, m_codes, m_toks)
+    return merged_rows
 
 
 # ── Shared Semantic Numeric Classifier (zero-Goodhart) ───────────────────────

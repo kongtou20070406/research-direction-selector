@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sup = sub.add_parser("supersede")
     p_sup.add_argument("file", type=Path)
     p_sup.add_argument("entry_id", help="Existing ID to retire (e.g. K-077)")
-    p_sup.add_argument("--by", required=True, help="Superseding entry ID (e.g. FERN:K-013)")
+    p_sup.add_argument("--by", required=True, help="Superseding entry ID (e.g. PROJ-A:K-013)")
     p_sup.add_argument("--reason", default="", help="Brief reason for supersession")
     args = ap.parse_args(argv)
 

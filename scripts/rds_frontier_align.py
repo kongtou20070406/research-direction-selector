@@ -34,12 +34,12 @@ import rds_workspace  # noqa: E402
 
 DEFAULT_ALIGNMENT_CFG: dict[str, Any] = {
     "enabled": False,
-    "auto_spawn": True,
+    "auto_spawn": False,
     "days": 365,
     "max_papers": 10,
     "cooldown_sec": 300,
     "ttl_hours": 12.0,
-    "auto_save_papers": True,
+    "auto_save_papers": False,
 }
 
 # Trigger regex covering the 4 core anti-silo moments:
@@ -49,10 +49,11 @@ _TRIGGER_RE = re.compile(
     r"(?:"
     r"新架构|新机制|新方法|新损失|改模型|改架构|设计.{0,6}(?:模块|算子|损失|框架|方法)|"
     r"立项|开题|换路线|换方向|破局|卡住|瓶颈|怎么提分|怎么做得更好|没过\d+|"
+    r"研究.{0,22}(?:影响|机制|效应|边界|原理|泛化|校准|关系)|探讨.{0,14}(?:机制|影响|边界)|"
     r"学界|前沿|最新进展|闭门造车|先例|撞车|有没有人做过|查文献|找研究|找缺口|邻近领域|流形学习|表征学习|站在.{0,4}肩膀|借鉴|参考.{0,4}论文|"
     r"原创|原创贡献|相关工作|强基线|顶会|大发现|碎片|融合|升维|"
     r"\b(?:new\s+(?:architecture|mechanism|loss|method|framework)|"
-    r"propose\s+(?:a|an|our)|state\s+of\s+the\s+art|\bsota\b|prior\s+art|"
+    r"propose\s+(?:a|an|our)|study\s+how|investigate\s+(?:how|whether)|how\s+does\b.{1,40}\baffect|state\s+of\s+the\s+art|\bsota\b|prior\s+art|"
     r"recent\s+papers?|related\s+work|literature|novelty|originality|"
     r"build\s+on|combine\s+with|push\s+further|bottleneck|pivot|stuck|unifying|"
     r"(?:strong|missing|compare|beat|must-cite)\s+baselines?|"
@@ -64,6 +65,23 @@ _SKIP_NOISE_RE = re.compile(
     r"^(?:\s*(?:git\s|gh\s|pytest\b|/compact\b|rds\s+sync\b)|"
     r"\s*(?:ok|yes|no|好的|收到|行|可以|[ab12])[.,!。！\s]*$|"
     r"\s*(?:please\s+)?(?:format|indent|lint|rename|fix\s+typo|reformat)\b)",
+    re.I,
+)
+_TOOLING_META_SKIP_RE = re.compile(
+    r"(?:双语\s*HTML|中文\s*PDF|折叠.*英文|(?:工作流|门禁|钩子).*(?:优化|改进|摩擦|升级|清理)|"
+    r"\b(?:readme|changelog|pull\s+request|git\s+pr|plain_check|section_brief|bilingual_html|skill\.md|"
+    r"workflow\s+(?:polish|friction|upgrade|hook)|rds\s+(?:brief|bilingual|plain|sync|pr))\b)",
+    re.I,
+)
+_SOFT_STYLE_META_SKIP_RE = re.compile(
+    r"(?:去\s*AI\s*味|艺术美感|"
+    r"(?:优化|改进|调整|修复|检查).{0,10}(?:写作(?:风格|润色|规范|习惯|摩擦|框架)|论文(?:润色|排版|画图|美学)|科研图(?:美学|构图|遮挡|规范))|"
+    r"\b(?:fix|improve|audit|polish|tune)\s+(?:our\s+|my\s+|the\s+)?(?:paper\s+)?(?:writing\s+style|figure\s+aesthetics|prose\s+polish|latex\s+layout)\b)",
+    re.I,
+)
+_SCI_RESEARCH_OBJECT_RE = re.compile(
+    r"(?:\b(?:transformer|llm|calibration|world\s+model|loss\s+function|gradient|manifold|generalization|ablation|benchmark|theorem|convergence|optimizer|encoder|decoder|latent|ood)\b|"
+    r"校准|损失函数|梯度|流形|泛化|消融|收敛|优化器|表征|世界模型|分布外)",
     re.I,
 )
 
@@ -101,7 +119,9 @@ def alignment_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
 def should_trigger_alignment(prompt: str) -> bool:
     txt = (prompt or "").strip()
     min_len = 2 if re.search(r"[\u4e00-\u9fff]", txt) else 8
-    if len(txt) < min_len or _SKIP_NOISE_RE.search(txt):
+    if len(txt) < min_len or _SKIP_NOISE_RE.search(txt) or _TOOLING_META_SKIP_RE.search(txt):
+        return False
+    if _SOFT_STYLE_META_SKIP_RE.search(txt) and not _SCI_RESEARCH_OBJECT_RE.search(txt):
         return False
     return bool(_TRIGGER_RE.search(txt))
 

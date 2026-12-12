@@ -152,7 +152,7 @@ def test_colab_hub_local_crosscheck_and_queue_cli_help(tmp_path: Path) -> None:
     hub_dir.mkdir()
     con = sqlite3.connect(str(hub_dir / "hub.db"))
     con.execute("CREATE TABLE jobs (id TEXT, name TEXT, allocated_gpu TEXT, status TEXT)")
-    con.execute("INSERT INTO jobs VALUES ('j9', 'fern_local_run', 'LOCAL', 'running')")
+    con.execute("INSERT INTO jobs VALUES ('j9', 'proj_a_local_run', 'LOCAL', 'running')")
     con.commit()
     con.close()
 

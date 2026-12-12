@@ -53,8 +53,16 @@ def _strip_comments(tex: str) -> str:
     return re.sub(r"(?<!\\)%[^\n]*", "", tex)
 
 
-def _block_hash(raw_en: str) -> str:
-    norm = re.sub(r"\s+", " ", raw_en.strip())
+def _block_hash(
+    raw_en: str,
+    *,
+    bib_map: dict[str, str] | None = None,
+    m0: dict[str, str] | None = None,
+    m1: dict[str, str] | None = None,
+) -> str:
+    """Hash canonical post-macro, post-bib rendered English so macro or .bib edits invalidate stale ZH cache entries."""
+    rendered = _render_inline_tex(raw_en, bib_map=bib_map, m0=m0, m1=m1)
+    norm = re.sub(r"\s+", " ", rendered.strip())
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
 
 
@@ -321,7 +329,7 @@ def _extract_blocks(section_body: str, *, bib_map: dict[str, str], m0: dict[str,
                 else:
                     rendered = _render_inline_tex(ps, bib_map=bib_map, m0=m0, m1=m1)
                     if rendered:
-                        tokens.append({"kind": "para", "html": rendered, "raw": ps, "hash": _block_hash(ps)})
+                        tokens.append({"kind": "para", "html": rendered, "raw": ps, "hash": _block_hash(ps, bib_map=bib_map, m0=m0, m1=m1)})
     return tokens
 
 
@@ -361,6 +369,7 @@ def _parse_document(tex: str, *, bib_map: dict[str, str]) -> dict[str, Any]:
         "author": _render_inline_tex(author_m.group(1), bib_map=bib_map, m0=m0, m1=m1) if author_m else "",
         "abstract": abstract,
         "sections": sections,
+        "bib_map": bib_map,
         "m0": m0,
         "m1": m1,
     }
@@ -384,23 +393,26 @@ def _save_zh_cache(cache_path: Path, blocks: dict[str, dict[str, str]]) -> None:
 
 def collect_translatable_units(en_doc: dict[str, Any]) -> list[dict[str, str]]:
     """Return ordered content-hashed translatable units from the authoritative English document."""
+    bm = en_doc.get("bib_map")
+    m0 = en_doc.get("m0") or {}
+    m1 = en_doc.get("m1") or {}
     units: list[dict[str, str]] = []
     if en_doc["title_raw"]:
-        units.append({"hash": _block_hash(en_doc["title_raw"]), "kind": "title", "en": en_doc["title_raw"]})
+        units.append({"hash": _block_hash(en_doc["title_raw"], bib_map=bm, m0=m0, m1=m1), "kind": "title", "en": _expand_macros(en_doc["title_raw"], m0, m1)})
     if en_doc["abstract"]:
-        units.append({"hash": _block_hash(en_doc["abstract"]), "kind": "abstract", "en": en_doc["abstract"]})
+        units.append({"hash": _block_hash(en_doc["abstract"], bib_map=bm, m0=m0, m1=m1), "kind": "abstract", "en": _expand_macros(en_doc["abstract"], m0, m1)})
     for s_idx, sec in enumerate(en_doc["sections"], 1):
         if sec["title_raw"]:
-            units.append({"hash": _block_hash(sec["title_raw"]), "kind": f"section_{s_idx}", "en": sec["title_raw"]})
+            units.append({"hash": _block_hash(sec["title_raw"], bib_map=bm, m0=m0, m1=m1), "kind": f"section_{s_idx}", "en": _expand_macros(sec["title_raw"], m0, m1)})
         for blk in sec["blocks"]:
             k = blk["kind"]
             if k in ("para", "theorem", "list"):
-                units.append({"hash": _block_hash(blk["raw"]), "kind": k, "en": blk["raw"]})
+                units.append({"hash": _block_hash(blk["raw"], bib_map=bm, m0=m0, m1=m1), "kind": k, "en": _expand_macros(blk["raw"], m0, m1)})
             elif k in ("figure", "table"):
                 cm = _CAPTION_RE.search(blk["raw"])
                 if cm:
                     raw_c = cm.group(1).strip()
-                    units.append({"hash": _block_hash(raw_c), "kind": f"{k}_caption", "en": raw_c})
+                    units.append({"hash": _block_hash(raw_c, bib_map=bm, m0=m0, m1=m1), "kind": f"{k}_caption", "en": _expand_macros(raw_c, m0, m1)})
     return units
 
 
@@ -539,7 +551,7 @@ def build_bilingual_html(
 
     def _lookup_zh(raw_en: str) -> tuple[str | None, bool]:
         nonlocal pending_count
-        h = _block_hash(raw_en)
+        h = _block_hash(raw_en, bib_map=bib_map, m0=m0, m1=m1)
         ent = cache.get(h)
         zh_txt = str(ent.get("zh") or "").strip() if isinstance(ent, dict) else (str(ent).strip() if isinstance(ent, str) else "")
         if zh_txt:
@@ -600,7 +612,7 @@ def build_bilingual_html(
             en_li = "".join(f"<li>{_render_inline_tex(it, bib_map=bib_map, m0=m0, m1=m1)}</li>" for it in eitems)
             zh_h, is_pend = _lookup_zh(eb["raw"])
             if zh_h:
-                zitems = [it.strip() for it in re.split(r"\\item\b|\n+", str(cache.get(_block_hash(eb["raw"]), {}).get("zh", ""))) if it.strip()]
+                zitems = [it.strip() for it in re.split(r"\\item\b|\n+", str(cache.get(_block_hash(eb["raw"], bib_map=bib_map, m0=m0, m1=m1), {}).get("zh", ""))) if it.strip()]
                 li_h = "".join(f"<li>{_render_inline_tex(it, bib_map=bib_map, m0=m0, m1=m1)}</li>" for it in zitems) if len(zitems) > 1 else f"<li>{zh_h}</li>"
                 return f'<div class="block-list"><{tag}>{li_h}</{tag}>{_en_fold_html(f"<{tag}>{en_li}</{tag}>")}</div>'
             return f'<div class="block-list"><{tag}>{en_li}</{tag}></div>'

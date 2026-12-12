@@ -42,7 +42,7 @@ Audit 8 objective visual-readability, narrative & craft defect flags:
 4. MISSING_CAUSAL_HINT: true ONLY if Abstract/Intro attributes the main effect to a concrete visualizable cause/mechanism yet the figure omits any visual pointer, arrow, or structural contrast to that cause.
 5. CAPTION_UNREADABLE: true ONLY if the rendered caption visible on the page is an unreadable wall of text (>6 full-width lines, >=6 non-panel parens, or reciting every plotted bar number/hardware shorthand such as L4/ns/+3/-0).
 6. FACT_OR_AXIS_CONFLICT: true ONLY if any plotted axis label, bar value, unit, or significance star (`*` vs `ns`) conflicts with the text or mixes incompatible metrics on the same axis.
-7. BADGE_OR_VISUAL_CLUTTER: true ONLY if the figure is crowded with redundant callout stickers (`BEST`, `=Oracle` spam), overlapping text labels, or unreadable tiny typography.
+7. BADGE_OR_VISUAL_CLUTTER: true ONLY if the figure is crowded with redundant callout stickers (`BEST`, `=Oracle` spam), overlapping text labels, unreadable tiny typography, or 3D occlusion where foreground trajectories/markers/labels are half-buried behind a 3D surface.
 8. VISUAL_FLATNESS_OR_AI_SLOP: true ONLY if the figure collapses a spatial/3D/physical hero into a flat 2D box-and-arrow textbook diagram or equal-weight cramped dashboard (no dominant hero >=45% visual mass), uses saturated default tab10/neon colors, or relies on floating prose callout boxes instead of direct geometric/elevation/color-temperature contrast.
 
 Also rate `visual_craft_0_100` (independent of defect-free legibility: editorial composition, dominant visual hero, figure-ground value-saturation hierarchy, line-weight craft, materiality/depth, and whitespace balance).
@@ -281,12 +281,15 @@ def check_manifest_prose_sync(
 
     # 5. Cross-version hero medium preservation lock (blocks silent 3D/spatial -> flat 2D textbook downgrade)
     cur_med = str(manifest.get("hero_medium") or "").strip().lower()
-    locked_med = str(
-        manifest.get("locked_hero_medium")
-        or manifest.get("expected_hero_medium")
-        or (prev_manifest.get("hero_medium") if isinstance(prev_manifest, dict) else "")
-        or ""
-    ).strip().lower()
+    prev_med = str(prev_manifest.get("hero_medium") or "").strip().lower() if isinstance(prev_manifest, dict) else ""
+    prev_lock = str(prev_manifest.get("locked_hero_medium") or "").strip().lower() if isinstance(prev_manifest, dict) else ""
+    cand_locks = [
+        prev_med,
+        prev_lock,
+        str(manifest.get("locked_hero_medium") or "").strip().lower(),
+        str(manifest.get("expected_hero_medium") or "").strip().lower(),
+    ]
+    locked_med = next((m for m in cand_locks if m in _RICH_HERO_MEDIA), next((m for m in cand_locks if m), ""))
     if cur_med and cur_med not in VALID_HERO_MEDIA:
         msg = f"MANIFEST_INVALID_HERO_MEDIUM: hero_medium={cur_med!r} not in {sorted(VALID_HERO_MEDIA)}"
         warnings.append(msg)
