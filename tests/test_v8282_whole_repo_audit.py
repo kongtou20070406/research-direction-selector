@@ -761,6 +761,87 @@ def f3(argv=None):
     assert "usage_error" in json.loads(capsys.readouterr().out)
 
 
+def test_v8_multiline_url_cr_only_surrogate_outputs_junit_perm_container_assign_escaped_md_unreadable_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import unquote
+
+    alpha = "AbCdEfGhIjKlMnO"
+    auth_k = "Authoriz" + "ation"
+    repo = tmp_path / "v8_sec"
+    ml_src = f'headers = {{"{auth_k}":\n           "Be%61rer {alpha}"}}\ntry: pass\nexcept Exception: pass\n'
+    assert rds_repo_scrub.has_secret_raw(ml_src) is True
+    assert rds_repo_scrub.secret_lines_in_text(ml_src) == {1, 2}
+    _write(repo / "auth.py", ml_src)
+    (repo / "README.md").write_bytes(f"{auth_k}:\rBearer {alpha}\r[x](missing.md)\r".encode("utf-8"))
+    _write(repo / "guide(v2).md", "# ok\n")
+    _write(repo / "docs.md", "[Guide](guide\\(v2\\).md)\n")
+    pack_p = repo / "dossier.md"
+    assert rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--json"]) == 1
+    out_json = capsys.readouterr().out
+    out_md = pack_p.read_text(encoding="utf-8")
+    for ch in (out_md, unquote(out_md), out_json, unquote(out_json)):
+        assert alpha not in ch
+    rep_j = json.loads(out_json)
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["path"] == "auth.py" for d in rep_j["confirmed"])
+    assert not any(d["code"] == "BROKEN-DOC-LINK" and "guide" in d["message"] for d in rep_j["confirmed"])
+
+    sur_sec = "\udc80" + "sk-" + "R4" * 13 + ".md"
+    assert rds_repo_scrub.public_path(sur_sec) == "<REDACTED_SECRET>"
+    dual_sur = sur_sec + " Bearer " + "K7" * 13
+    assert "R4R4" not in rds_repo_scrub.scrub_json_obj(dual_sur) and "K7K7" not in rds_repo_scrub.scrub_json_obj(dual_sur)
+    md_sur, _ = rds_repo_pack.build_audit_context_markdown({"checked_summary": {}, "confirmed": [], "suspicions": [], "unchecked": []}, Path(sur_sec), context_name=sur_sec)
+    assert "R4R4" not in md_sur and "Copy-paste command omitted" in md_sur
+
+    repo_j = tmp_path / "v8_junit"
+    _write(repo_j / "tests" / "test_j_invariant.py", "def test_ok():\n    assert True\n")
+    orig_run, orig_is_file = subprocess.run, Path.is_file
+    def _bad_enc_rc1(cmd, *a, **kw):
+        for tok in cmd:
+            if isinstance(tok, str) and tok.startswith("--junitxml="):
+                Path(tok.split("=", 1)[1]).write_text('<?xml version="1.0" encoding="unknown-bogus-enc"?><testsuites/>', encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 1, stdout="FAILED tests/test_j_invariant.py::test_ok", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _bad_enc_rc1)
+    r_enc = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
+    assert r_enc["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in r_enc["confirmed"])
+    monkeypatch.setattr(Path, "is_file", lambda self: (_ for _ in ()).throw(PermissionError("denied")) if self.name == "junit.xml" else orig_is_file(self))
+    r_perm = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
+    assert r_perm["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in r_perm["confirmed"])
+    monkeypatch.undo()
+
+    repo_ct = tmp_path / "v8_ct"
+    _write(
+        repo_ct / "cli_ct.py",
+        """import argparse
+class Holder:
+    def run(self, argv=None):
+        ap = argparse.ArgumentParser(); ap.add_argument("--width", type=int); ap.add_argument("--height", type=int)
+        args = ap.parse_args(argv); state = {}; state["cfg"] = args; self.cfg = args
+        return state["cfg"].width, self.cfg.height
+""",
+    )
+    assert rds_repo_audit.run_repo_audit(repo_ct)["ok"] is True
+
+    repo_un = tmp_path / "v8_un"
+    u_tok = "sk-" + "U8" * 13
+    u_file = _write(repo_un / f"{u_tok}.py", "X = 1\n")
+    orig_rb = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError(f"denied: {self}")) if self == u_file.resolve() else orig_rb(self))
+    r_un = rds_repo_audit.run_repo_audit(repo_un)
+    monkeypatch.undo()
+    assert r_un["ok"] is False and any(d["code"] == "SECRET-TOKEN-LEAK" for d in r_un["confirmed"])
+    assert u_tok not in json.dumps(rds_repo_scrub.scrub_json_obj(r_un))
+
+    assert rds_cli.main(["verify", "--repo", str(repo_ct), "--json", "--unknown-flag"]) == 2
+    assert "usage_error" in json.loads(capsys.readouterr().out)
+    assert rds_cli.main(["verify", "--repo=", "--json"]) == 2
+    assert "usage_error" in json.loads(capsys.readouterr().out)
+    uni_hp = "/ho" + "me/研究者/project/run.py"
+    assert rds_repo_scrub.has_home_path(uni_hp) is True
+    assert "研究者" not in rds_repo_scrub.scrub_text(uni_hp)[0]
+
+
 def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:
     tok_sk = "sk-" + "Q9W8E7R6T5Y4U3I2O1P0A9S8"
     tok_hf = "hf_" + "Z1X2C3V4B5N6M7Q8W9E0R1T2Y3U4I5O6P7"

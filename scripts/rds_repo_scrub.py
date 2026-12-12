@@ -6,25 +6,13 @@ import ast, bisect, io, os, re, stat, sys, tokenize  # noqa: E401
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
-
 sys.dont_write_bytecode = True
 
-SECRET_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\x[0-9A-Fa-f]{2})|(?<=\\u[0-9A-Fa-f]{4}))(?:sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}"
-    r"|(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]{4,}"
-    r"|(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-]))"
-)
+SECRET_RE = re.compile(r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\x[0-9A-Fa-f]{2})|(?<=\\u[0-9A-Fa-f]{4}))(?:sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]{4,}|(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-]))")
 _OVERLAP_ANCHOR_RE = re.compile(r"(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA")
-HOME_PATH_RE = re.compile(
-    r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))"
-    r"|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?"
-)
+HOME_PATH_RE = re.compile(r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
 _TEST_PLACEHOLDER_RE = re.compile(r"(?:1234567890|abcdefghij|placeholder|00000000|^(?:sk|hf|gh[pous])[-_](?:test|fake|dummy|example))", re.I)
-_ENC_TOK_RE = re.compile(r"[^\s\"'`<>()\[\]{}]+")
-_MD_ESC_RE = re.compile(r"\\([()\[\] ])")
-_HEX = frozenset("0123456789abcdefABCDEF")
+_ENC_TOK_RE, _MD_ESC_RE, _HEX = re.compile(r"[^\s\"'`<>()\[\]{}]+"), re.compile(r"\\([()\[\] ])"), frozenset("0123456789abcdefABCDEF")
 
 
 def _dec_py_str(tok_s: str) -> str:
@@ -35,13 +23,23 @@ def _dec_py_str(tok_s: str) -> str:
         for q in ('"""', "'''", '"', "'"):
             if len(s) >= 2 * len(q) and s.startswith(q) and s.endswith(q): return s[len(q) : -len(q)]
         return ""
-def _tok_concat_hits(src: str, phys_starts: list[int], sp_starts: list[int], *, is_test: bool) -> set[int]:
-    hits, buf, span = set(), [], []
+def _buf_has_secret(buf: list[str], *, is_test: bool) -> bool:
+    joined, b_offs, pos = "".join(buf), {0}, 0
+    for c in buf: pos += len(c); b_offs.add(pos)
+    for am in _OVERLAP_ANCHOR_RE.finditer(joined):
+        m = SECRET_RE.match(joined, am.start()) or (SECRET_RE.match(joined[am.start():]) if am.start() in b_offs else None)
+        if m and not (is_test and _TEST_PLACEHOLDER_RE.search(m.group(0))): return True
+    if "%" in joined or any(0xD800 <= ord(c) <= 0xDFFF for c in joined):
+        return any(_secret_line_flags(joined[o:], is_test=is_test, _py=False)[0] for o in b_offs if o < len(joined))
+    return False
+def _tok_concat_hits(src: str, phys_starts: list[int], sp_starts: list[int], *, is_test: bool) -> tuple[set[int], int | None, bool]:
+    hits, buf, span, last_row, err_row, is_ind = set(), [], [], 0, None, False
     def _flush() -> None:
-        if len(buf) >= 2 and any(_secret_line_flags("".join(buf[k:]), is_test=is_test, _py=False)[0] for k in range(len(buf))): hits.update(span)
+        if len(buf) >= 2 and _buf_has_secret(buf, is_test=is_test): hits.update(span)
         buf.clear(); span.clear()
     try:
         for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            last_row = max(last_row, tok.end[0])
             if tok.type == tokenize.STRING:
                 buf.append(_dec_py_str(tok.string))
                 o0 = phys_starts[min(tok.start[0] - 1, len(phys_starts) - 1)] + tok.start[1]
@@ -49,16 +47,24 @@ def _tok_concat_hits(src: str, phys_starts: list[int], sp_starts: list[int], *, 
                 span.extend(range(bisect.bisect_right(sp_starts, o0), bisect.bisect_right(sp_starts, o1) + 1))
             elif tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING): continue
             else: _flush()
-    except (tokenize.TokenError, IndentationError, ValueError): pass
+    except IndentationError as exc: err_row, is_ind = int(getattr(exc, "lineno", 0) or (last_row + 1)), True
+    except tokenize.TokenError as exc: err_row = int(exc.args[1][0]) if (len(exc.args) > 1 and isinstance(exc.args[1], tuple)) else (last_row + 1)
+    except ValueError: err_row = last_row + 1
     finally: _flush()
-    return hits
+    return hits, err_row, is_ind
 def py_concat_secret_lines(text: str, *, is_test: bool = False) -> set[int]:
-    if not text or (text.count('"') < 4 and text.count("'") < 4): return set()
+    if not text or (text.count('"') + text.count("'")) < 4: return set()
     sp_starts, phys_starts, pos, rd = _line_starts(text), [], 0, io.StringIO(text).readline
     while ln := rd(): phys_starts.append(pos); pos += len(ln)
-    hits = _tok_concat_hits(text, phys_starts or [0], sp_starts, is_test=is_test)
+    phys_starts, hits, cur = phys_starts or [0], set(), 0
+    while cur < len(phys_starts):
+        if ((sub := text[phys_starts[cur]:]).count('"') + sub.count("'")) < 4: break
+        h, err_r, is_ind = _tok_concat_hits(sub, phys_starts[cur:], sp_starts, is_test=is_test)
+        hits.update(h)
+        if err_r is None: break
+        cur += max(1, (err_r - 1) if is_ind else err_r)
     for idx, ln in enumerate(text.splitlines(), 1):
-        if idx not in hits and (ln.count('"') >= 4 or ln.count("'") >= 4) and _tok_concat_hits(ln.lstrip(), [0], [0], is_test=is_test): hits.add(idx)
+        if idx not in hits and (ln.count('"') + ln.count("'")) >= 4 and _tok_concat_hits(ln.lstrip(), [0], [0], is_test=is_test)[0]: hits.add(idx)
     return hits
 def phys_to_sp_lines(text: str, r0: int, r1: int) -> set[int]:
     sp_starts, p_starts = _line_starts(text), [0, *(m.end() for m in re.finditer(r"\r\n|\n|\r", text))]
@@ -147,7 +153,7 @@ def _secret_line_flags(text: str, *, is_test: bool = False, _py: bool = True) ->
             if m.start() < max_end: full.update(prev_rng); full.update(rng)
             elif (not is_raw) or ln_lo != ln_hi: full.update(rng)
             if m.end() > max_end: max_end, prev_rng = m.end(), rng
-    if _py and (text.count('"') >= 4 or text.count("'") >= 4): py_h = py_concat_secret_lines(text, is_test=is_test); hits.update(py_h); full.update(py_h)
+    if _py and (text.count('"') + text.count("'")) >= 4: py_h = py_concat_secret_lines(text, is_test=is_test); hits.update(py_h); full.update(py_h)
     return hits, full
 
 def secret_lines_in_text(text: str, *, is_test: bool = False) -> set[int]: return _secret_line_flags(text, is_test=is_test)[0]
@@ -158,7 +164,6 @@ def _repl_home(m: re.Match[str]) -> str: return "<REDACTED_HOME>/" if m.group(0)
 def _eol(ln: str) -> str: return "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))
 
 def scrub_secrets(text: str) -> tuple[str, int]:
-    """Redact single-line, multi-line, surrogate-adjacent, and URL-encoded secrets with post-scrub zero-hit guarantee."""
     if not text: return text, 0
     sec_lns, full_lns = _secret_line_flags(text, is_test=False)
     if not sec_lns: return text, 0
@@ -246,7 +251,6 @@ def _check_target_file(p: Path, label: Path) -> str | None:
         except OSError as exc: return f"pack target unreadable: {exc}"
     return None
 def validate_pack_target(out_path: Path, repo_root: Path | None = None, repo_raw: Path | None = None) -> tuple[Path | None, str | None]:
-    """Validate `--pack` destination on both raw and resolved paths without following links/hardlinks."""
     try:
         raw = out_path.expanduser()
         if raw.name in ("", ".", ".."): return None, f"pack target is not a regular file: {out_path}"
@@ -255,25 +259,20 @@ def validate_pack_target(out_path: Path, repo_root: Path | None = None, repo_raw
         anc = raw.parent
         while not anc.exists() and anc.parent != anc: anc = anc.parent
         if anc.exists() and not anc.is_dir(): return None, f"pack parent is not a directory: {out_path}"
-        real_parent = raw.parent.resolve()
-        final_target = real_parent / raw.name
+        real_parent = raw.parent.resolve(); final_target = real_parent / raw.name
         if err := _check_target_file(final_target, out_path): return None, err
         if repo_root is not None:
-            rr = repo_root.expanduser().resolve()
-            bases = {rr, Path(os.path.abspath(str(repo_root.expanduser())))}
+            rr = repo_root.expanduser().resolve(); bases = {rr, Path(os.path.abspath(str(repo_root.expanduser())))}
             if repo_raw is not None: bases.add(Path(os.path.abspath(str(repo_raw.expanduser()))))
             syn_abs, raw_full = Path(os.path.abspath(str(raw))), (raw if raw.is_absolute() else (Path.cwd() / raw))
-            lexical_inside, entered = any(syn_abs.is_relative_to(b) for b in bases), False
-            cur = Path(raw_full.anchor) if raw_full.anchor else Path(".")
+            lexical_inside, entered, cur = any(syn_abs.is_relative_to(b) for b in bases), False, (Path(raw_full.anchor) if raw_full.anchor else Path("."))
             for part in raw_full.parts[1 if raw_full.anchor else 0 : -1]:
                 cur, cur_res = cur / part, None
                 try: cur_res = cur.resolve()
                 except (OSError, RuntimeError): pass
                 if Path(os.path.normpath(str(cur))) in bases or (cur_res is not None and cur_res == rr): entered = True; continue
                 if cur_res is not None and cur_res.is_relative_to(rr): entered = True
-                if entered and is_link_or_junction(cur) and (cur_res is None or not cur_res.is_relative_to(rr)):
-                    return None, f"pack parent link/junction escapes repository: {out_path}"
+                if entered and is_link_or_junction(cur) and (cur_res is None or not cur_res.is_relative_to(rr)): return None, f"pack parent link/junction escapes repository: {out_path}"
             if (entered or lexical_inside) and not real_parent.is_relative_to(rr): return None, f"pack resolved parent escapes repository: {out_path}"
         return final_target, None
-    except (OSError, RuntimeError, ValueError) as exc:
-        return None, f"invalid pack target: {exc}"
+    except (OSError, RuntimeError, ValueError) as exc: return None, f"invalid pack target: {exc}"

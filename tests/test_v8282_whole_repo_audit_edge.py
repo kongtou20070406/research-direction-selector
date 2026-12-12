@@ -1,4 +1,4 @@
-"""Extended adversarial regression tests (v8-v15) for v8.28.2 whole-repository audit (`rds verify --repo`)."""
+"""Extended adversarial regression tests (v9-v17) for v8.28.2 whole-repository audit (`rds verify --repo`)."""
 
 from __future__ import annotations
 
@@ -26,85 +26,6 @@ def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
-
-
-def test_v8_multiline_url_cr_only_surrogate_outputs_junit_perm_container_assign_escaped_md_unreadable_and_cli(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    alpha = "AbCdEfGhIjKlMnO"
-    auth_k = "Authoriz" + "ation"
-    repo = tmp_path / "v8_sec"
-    ml_src = f'headers = {{"{auth_k}":\n           "Be%61rer {alpha}"}}\ntry: pass\nexcept Exception: pass\n'
-    assert rds_repo_scrub.has_secret_raw(ml_src) is True
-    assert rds_repo_scrub.secret_lines_in_text(ml_src) == {1, 2}
-    _write(repo / "auth.py", ml_src)
-    (repo / "README.md").write_bytes(f"{auth_k}:\rBearer {alpha}\r[x](missing.md)\r".encode("utf-8"))
-    _write(repo / "guide(v2).md", "# ok\n")
-    _write(repo / "docs.md", "[Guide](guide\\(v2\\).md)\n")
-    pack_p = repo / "dossier.md"
-    assert rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--json"]) == 1
-    out_json = capsys.readouterr().out
-    out_md = pack_p.read_text(encoding="utf-8")
-    for ch in (out_md, unquote(out_md), out_json, unquote(out_json)):
-        assert alpha not in ch
-    rep_j = json.loads(out_json)
-    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["path"] == "auth.py" for d in rep_j["confirmed"])
-    assert not any(d["code"] == "BROKEN-DOC-LINK" and "guide" in d["message"] for d in rep_j["confirmed"])
-
-    sur_sec = "\udc80" + "sk-" + "R4" * 13 + ".md"
-    assert rds_repo_scrub.public_path(sur_sec) == "<REDACTED_SECRET>"
-    dual_sur = sur_sec + " Bearer " + "K7" * 13
-    assert "R4R4" not in rds_repo_scrub.scrub_json_obj(dual_sur) and "K7K7" not in rds_repo_scrub.scrub_json_obj(dual_sur)
-    md_sur, _ = rds_repo_pack.build_audit_context_markdown({"checked_summary": {}, "confirmed": [], "suspicions": [], "unchecked": []}, Path(sur_sec), context_name=sur_sec)
-    assert "R4R4" not in md_sur and "Copy-paste command omitted" in md_sur
-
-    repo_j = tmp_path / "v8_junit"
-    _write(repo_j / "tests" / "test_j_invariant.py", "def test_ok():\n    assert True\n")
-    orig_run, orig_is_file = subprocess.run, Path.is_file
-    def _bad_enc_rc1(cmd, *a, **kw):
-        for tok in cmd:
-            if isinstance(tok, str) and tok.startswith("--junitxml="):
-                Path(tok.split("=", 1)[1]).write_text('<?xml version="1.0" encoding="unknown-bogus-enc"?><testsuites/>', encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 1, stdout="FAILED tests/test_j_invariant.py::test_ok", stderr="")
-        return orig_run(cmd, *a, **kw)
-    monkeypatch.setattr(subprocess, "run", _bad_enc_rc1)
-    r_enc = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
-    assert r_enc["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in r_enc["confirmed"])
-    monkeypatch.setattr(Path, "is_file", lambda self: (_ for _ in ()).throw(PermissionError("denied")) if self.name == "junit.xml" else orig_is_file(self))
-    r_perm = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
-    assert r_perm["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in r_perm["confirmed"])
-    monkeypatch.undo()
-
-    repo_ct = tmp_path / "v8_ct"
-    _write(
-        repo_ct / "cli_ct.py",
-        """import argparse
-class Holder:
-    def run(self, argv=None):
-        ap = argparse.ArgumentParser(); ap.add_argument("--width", type=int); ap.add_argument("--height", type=int)
-        args = ap.parse_args(argv); state = {}; state["cfg"] = args; self.cfg = args
-        return state["cfg"].width, self.cfg.height
-""",
-    )
-    assert rds_repo_audit.run_repo_audit(repo_ct)["ok"] is True
-
-    repo_un = tmp_path / "v8_un"
-    u_tok = "sk-" + "U8" * 13
-    u_file = _write(repo_un / f"{u_tok}.py", "X = 1\n")
-    orig_rb = Path.read_bytes
-    monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError(f"denied: {self}")) if self == u_file.resolve() else orig_rb(self))
-    r_un = rds_repo_audit.run_repo_audit(repo_un)
-    monkeypatch.undo()
-    assert r_un["ok"] is False and any(d["code"] == "SECRET-TOKEN-LEAK" for d in r_un["confirmed"])
-    assert u_tok not in json.dumps(rds_repo_scrub.scrub_json_obj(r_un))
-
-    assert rds_cli.main(["verify", "--repo", str(repo_ct), "--json", "--unknown-flag"]) == 2
-    assert "usage_error" in json.loads(capsys.readouterr().out)
-    assert rds_cli.main(["verify", "--repo=", "--json"]) == 2
-    assert "usage_error" in json.loads(capsys.readouterr().out)
-    uni_hp = "/ho" + "me/研究者/project/run.py"
-    assert rds_repo_scrub.has_home_path(uni_hp) is True
-    assert "研究者" not in rds_repo_scrub.scrub_text(uni_hp)[0]
 
 
 def test_v9_mixed_multiline_scrub_surrogate_inv_path_snippet_boundary_chained_argparse_meta_errors_and_cr_md(
@@ -748,3 +669,54 @@ def test_v16_triple_concat_boundary_formfeed_line_map_traceback_scrub_and_standa
     assert any(d["code"] == "INVARIANT-CHECK-FAILED" for d in rep_tb["confirmed"])
     for ch in (json.dumps(rep_tb), json.dumps(rds_repo_scrub.scrub_json_obj(rep_tb)), rds_repo_audit.format_report_text(rep_tb), pack_tb.read_text(encoding="utf-8")):
         assert q_tail not in ch
+
+
+def test_v17_mixed_quote_concat_200_tail_indent_err_recovery_and_formfeed_valid_ast_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P0-1: mixed double+single quote implicit concat (`"sk-" 'QQQ...'`) & exact 200-char pytest tail truncation
+    tail = "Q" * 24
+    assert rds_repo_scrub.secret_lines_in_text(f'TOK = "sk-" \'{tail}\'\n') == {1}
+    msg_200 = f"AssertionError: can't\n> TOK = \"sk-\" '{tail}'\n" + "x" * 174
+    assert tail not in rds_repo_scrub.scrub_streams("", msg_200)
+
+    repo_mq = tmp_path / "v17_mq"
+    _write(repo_mq / "tests" / "test_mq_invariant.py", "def test_ok():\n    assert True\n")
+    orig_run = subprocess.run
+    def _mq_run(cmd, *a, **kw):
+        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=msg_200)
+        if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _mq_run)
+    pack_mq = tmp_path / "v17_mq.md"
+    rep_mq = rds_repo_audit.run_repo_audit(repo_mq, run_invariants=True, pack_out=pack_mq)
+    monkeypatch.undo()
+    assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_mq["confirmed"])
+    for ch in (json.dumps(rep_mq), json.dumps(rds_repo_scrub.scrub_json_obj(rep_mq)), rds_repo_audit.format_report_text(rep_mq), pack_mq.read_text(encoding="utf-8")):
+        assert tail not in ch
+
+    # P0-2: IndentationError on line 3 MUST NOT prevent multi-line implicit concat redaction on lines 4-5 in dossier
+    repo_ie = tmp_path / "v17_ie"
+    _write(
+        repo_ie / "bad_ind.py",
+        f'if True:\n    pass\n  pass\nap.add_argument("--x" "sk-"\n                "{tail}")\n',
+    )
+    pack_ie = tmp_path / "v17_ie.md"
+    rep_ie = rds_repo_audit.run_repo_audit(repo_ie, pack_out=pack_ie)
+    assert any(d["code"] == "PYTHON-SYNTAX-ERROR" and d["line"] == 3 for d in rep_ie["confirmed"])
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["line"] in (4, 5) for d in rep_ie["confirmed"])
+    for ch in (json.dumps(rep_ie), rds_repo_audit.format_report_text(rep_ie), pack_ie.read_text(encoding="utf-8")):
+        assert tail not in ch
+
+    # Discriminating AST form-feed control: `\f` + valid argparse file (AST line 4 vs splitlines line 5)
+    ff_valid = f'\fimport argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--x" "sk-" "{tail}")\n    args = ap.parse_args()\n    return 0\n'
+    c_ff, *_ = rds_repo_audit._scan_python_ast("ff_ok.py", ff_valid, is_test=False, soft_lines=600, max_lines=1000, repo_stems=set())
+    assert len(c_ff) == 1 and c_ff[0]["code"] == "UNUSED-ARGPARSE-FLAG" and c_ff[0]["line"] == 4 and "<REDACTED_SECRET>" in c_ff[0]["message"] and tail not in c_ff[0]["message"]
+    repo_ff = tmp_path / "v17_ff"
+    _write(repo_ff / "ff_ok.py", ff_valid)
+    pack_ff = tmp_path / "v17_ff.md"
+    rep_ff = rds_repo_audit.run_repo_audit(repo_ff, pack_out=pack_ff)
+    triples_ff = {(d["code"], d["path"], d["line"]) for d in rep_ff["confirmed"]}
+    assert ("SECRET-TOKEN-LEAK", "ff_ok.py", 5) in triples_ff and ("UNUSED-ARGPARSE-FLAG", "ff_ok.py", 4) in triples_ff
+    for ch in (json.dumps(rep_ff), json.dumps(rds_repo_scrub.scrub_json_obj(rep_ff)), rds_repo_audit.format_report_text(rep_ff), pack_ff.read_text(encoding="utf-8")):
+        assert tail not in ch
