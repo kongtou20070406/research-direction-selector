@@ -14,7 +14,7 @@ _AUTH_HDR_RE, _B64_RE, _AKIA_RE = re.compile(r"(?i:Authorization[\"']?\s*[:=]\s*
 _BEARER_RE = re.compile(r"(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-])")
 _TOK_SPECS = (("sk-", re.compile(r"sk-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("hf_", re.compile(r"hf_"), re.compile(r"[A-Za-z0-9]+"), 20), ("gh_", re.compile(r"gh[pous]_"), re.compile(r"[A-Za-z0-9]+"), 20), ("ghp", re.compile(r"github_pat_"), re.compile(r"[A-Za-z0-9_]+"), 20), ("glp", re.compile(r"glpat-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("xox", re.compile(r"xox[baprs]-"), re.compile(r"[A-Za-z0-9-]+"), 16), ("aiz", re.compile(r"AIza"), re.compile(r"[0-9A-Za-z_-]+"), 30))
 HOME_PATH_RE = re.compile(r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
-_ENC_TOK_RE, _MD_ESC_RE, _HEX = re.compile(r"[^\s\"'`<>()\[\]{}]+"), re.compile(r"\\([()\[\] ])"), frozenset("0123456789abcdefABCDEF")
+_ENC_TOK_RE, _MD_ESC_RE, _HEX, _PY_KWS = re.compile(r"[^\s\"'`<>()\[\]{}]+"), re.compile(r"\\([()\[\] ])"), frozenset("0123456789abcdefABCDEF"), frozenset({"return", "yield", "if", "elif", "while", "assert", "and", "or", "not", "in", "is", "else", "raise", "await", "del"})
 _FS_START, _FS_MID, _FS_END = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "FSTRING_END", -1)
 def _has_py_secret_cand(s: str) -> bool: return (qc := s.count('"') + s.count("'")) >= 4 or (qc >= 2 and ("\\" in s or ("authorization" in s.lower() and ("bearer" in s.lower() or "%" in s))))
 def _dec_fmid(mid: str, q: str, is_raw: bool) -> str:
@@ -24,11 +24,10 @@ def _dec_fmid(mid: str, q: str, is_raw: bool) -> str:
 def _dec_py_str(tok_s: str) -> str:
     try: v = ast.literal_eval(tok_s); return v.decode("latin-1") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
     except (SyntaxError, ValueError):
-        s = tok_s.lstrip("rRfFbBuU")
-        if "f" in (pfx := tok_s[: len(tok_s) - len(s)].lower()) and "r" not in pfx and "{" not in s:
-            try: return v if isinstance((v := ast.literal_eval(s)), str) else ""
-            except (SyntaxError, ValueError): pass
-        return next((s[len(q) : -len(q)] for q in ('"""', "'''", '"', "'") if len(s) >= 2 * len(q) and s.startswith(q) and s.endswith(q)), "")
+        try:
+            if isinstance((nd := ast.parse(tok_s, mode="eval").body), ast.JoinedStr) and all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in nd.values): return "".join(x.value for x in nd.values)
+        except SyntaxError: pass
+        return next(((s := tok_s.lstrip("rRfFbBuU"))[len(q) : -len(q)] for q in ('"""', "'''", '"', "'") if len(s) >= 2 * len(q) and s.startswith(q) and s.endswith(q)), "")
 def _iter_secret_matches(vs: str, v_offs: set[int] | None, *, is_test: bool):
     fam_state: dict[str, tuple[int, int, bool]] = {}
     for am in _OVERLAP_ANCHOR_RE.finditer(vs):
@@ -54,8 +53,8 @@ def _buf_has_secret(buf: list[str], *, is_test: bool) -> bool:
     if "%" in sp: dec, imap = _unquote_mapped(sp); views.append((dec, {j for j, oi in enumerate(imap) if oi in b_offs and (j == 0 or imap[j - 1] != oi)}))
     return any(next(_iter_secret_matches(vs, v_offs, is_test=is_test), None) is not None for vs, v_offs in views)
 def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, sp_starts: list[int], *, is_test: bool) -> tuple[set[int], int | None, bool]:
-    hits, buf, span, has_esc, f_stack, plus_p, auth_ctx, auth_span, ann_ok, auth_sep, ann_d = set(), [], [], False, [], False, 0, [], False, "", 0
-    last_row, err_row, is_ind, n_p, it = 0, None, False, len(phys_lines), iter(range(base, len(phys_lines)))
+    hits, buf, span, has_esc, f_stack, plus_p, closed_p, str_d, prev_call = set(), [], [], False, [], False, False, 0, False
+    auth_ctx, auth_span, ann_ok, auth_sep, ann_d, last_row, err_row, is_ind, n_p, it = 0, [], False, "", 0, 0, None, False, len(phys_lines), iter(range(base, len(phys_lines)))
     def _trng(tok: tokenize.TokenInfo) -> range:
         o0 = phys_starts[min(base + tok.start[0] - 1, n_p - 1)] + tok.start[1]; o1 = max(o0, phys_starts[min(base + tok.end[0] - 1, n_p - 1)] + tok.end[1] - 1)
         return range(bisect.bisect_right(sp_starts, o0), bisect.bisect_right(sp_starts, o1) + 1)
@@ -70,21 +69,24 @@ def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, s
         for tok in tokenize.generate_tokens(lambda: phys_lines[i] if (i := next(it, -1)) >= 0 else ""):
             last_row = max(last_row, tok.end[0])
             if tok.type in (tokenize.STRING, _FS_START):
-                plus_p = False
+                if closed_p: _flush(); closed_p, str_d = False, 0
+                plus_p, prev_call = False, False
                 if auth_ctx == 1: auth_ctx, auth_span, ann_ok, auth_sep, ann_d = 0, [], False, "", 0
                 if tok.type == tokenize.STRING: has_esc = has_esc or ("\\" in tok.string); buf.append(_dec_py_str(tok.string)); span.extend(_trng(tok))
                 else: q = tok.string.lstrip("fFrRuUbB"); f_stack.append((q or '"', "r" in tok.string[: len(tok.string) - len(q)].lower()))
             elif tok.type == _FS_MID: q, is_r = f_stack[-1] if f_stack else ('"', False); has_esc = has_esc or ((not is_r) and "\\" in tok.string); buf.append(_dec_fmid(tok.string, q, is_r)); span.extend(_trng(tok))
             elif tok.type == _FS_END: f_stack.pop() if f_stack else None
-            elif tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING) or (tok.type == tokenize.OP and tok.string == "(" and plus_p): continue
-            elif tok.type == tokenize.OP and tok.string == "+" and buf and not f_stack: plus_p = True
+            elif tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING): continue
+            elif tok.type == tokenize.OP and tok.string == "+" and buf and not f_stack: plus_p, closed_p, prev_call = True, False, False
+            elif tok.type == tokenize.OP and tok.string == "(" and not f_stack and auth_ctx != 3 and not prev_call and (not buf or plus_p): str_d += 1; ann_d += 1 if (auth_ctx == 2 and not buf) else 0
+            elif tok.type == tokenize.OP and tok.string == ")" and buf and not f_stack and str_d > 0: str_d -= 1; closed_p, prev_call = True, True; ann_d -= 1 if (auth_ctx == 2 and ann_d > 0) else 0
             else:
-                plus_p = False; was_a, prev_s, had_b = _flush(); op = tok.string if tok.type == tokenize.OP else ""
+                plus_p, closed_p, str_d = False, False, 0; was_a, prev_s, had_b = _flush(); op = tok.string if tok.type == tokenize.OP else ""
+                prev_call = (tok.type == tokenize.NAME and tok.string not in _PY_KWS) or op in (")", "]")
                 if was_a: auth_ctx, auth_span, ann_ok, auth_sep, ann_d = (2, prev_s, False, op, 0) if op in (":", "=", ",") else ((1, prev_s, op == "]", "", 0) if op in (")", "]") else (0, [], False, "", 0))
                 elif tok.type == tokenize.NAME and _AUTH_KEY_RE.search(tok.string) and auth_ctx != 3: auth_ctx, auth_span, ann_ok, auth_sep, ann_d = 1, list(_trng(tok)), True, "", 0
                 elif auth_ctx == 1 and op in (")", "]"): ann_ok = ann_ok or (op == "]")
                 elif auth_ctx == 1 and op in (":", "=", ","): auth_ctx, auth_sep, ann_d = 2, op, 0
-                elif auth_ctx == 2 and op == "(" and not had_b: ann_d += 1
                 elif auth_ctx == 2 and ann_ok and auth_sep == ":" and had_b and op in ("=", "|"): auth_ctx, auth_sep, ann_d = (2, "=", 0) if op == "=" else (3, ":", ann_d)
                 elif auth_ctx == 2 and ann_ok and auth_sep == ":" and had_b and op == ")" and ann_d > 0: auth_ctx, ann_d = 3, ann_d - 1
                 elif auth_ctx == 2 and ann_ok and auth_sep == ":" and not had_b and (tok.type == tokenize.NAME or op == "["): auth_ctx, ann_d = 3, (ann_d + 1 if op == "[" else ann_d)
@@ -105,15 +107,13 @@ def py_concat_secret_lines(text: str, *, is_test: bool = False) -> set[int]:
     if not (n_p := len(phys_lines)): return set()
     suf_q, suf_a, suf_b, suf_bs, rq, ra, rb, rbs = [0] * n_p, [False] * n_p, [False] * n_p, [False] * n_p, 0, False, False, False
     for i in range(n_p - 1, -1, -1):
-        low = phys_lines[i].lower(); rq += phys_lines[i].count('"') + phys_lines[i].count("'"); ra = ra or ("authorization" in low); rb = rb or ("bearer" in low or "%" in phys_lines[i]); rbs = rbs or ("\\" in phys_lines[i])
-        suf_q[i], suf_a[i], suf_b[i], suf_bs[i] = rq, ra, rb, rbs
+        low = phys_lines[i].lower(); rq += phys_lines[i].count('"') + phys_lines[i].count("'"); ra, rb, rbs = ra or ("authorization" in low), rb or ("bearer" in low or "%" in phys_lines[i]), rbs or ("\\" in phys_lines[i]); suf_q[i], suf_a[i], suf_b[i], suf_bs[i] = rq, ra, rb, rbs
     hits, cur = set(), 0
     while cur < n_p and (suf_q[cur] >= 4 or (suf_q[cur] >= 2 and (suf_bs[cur] or (suf_a[cur] and suf_b[cur])))):
         h, err_r, is_ind = _tok_concat_hits(phys_lines, phys_starts, cur, sp_starts, is_test=is_test); hits.update(h)
         if err_r is None: break
         cur += max(1, (err_r - 1) if is_ind else err_r)
-    for idx, ln in enumerate(text.splitlines(), 1):
-        if idx not in hits and _has_py_secret_cand(ln) and _tok_concat_hits([ln.lstrip()], [0], 0, [0], is_test=is_test)[0]: hits.add(idx)
+    hits.update(idx for idx, ln in enumerate(text.splitlines(), 1) if idx not in hits and _has_py_secret_cand(ln) and _tok_concat_hits([ln.lstrip()], [0], 0, [0], is_test=is_test)[0])
     return hits
 def line_index(text: str) -> tuple[list[int], list[int]]: return _line_starts(text), [0, *(m.end() for m in re.finditer(r"\r\n|\n|\r", text))]
 def phys_to_sp_bounds(text: str, r0: int, r1: int, *, idx: tuple[list[int], list[int]] | None = None) -> tuple[int, int]:
@@ -179,8 +179,7 @@ def _secret_line_flags(text: str, *, is_test: bool = False, _py: bool = True) ->
         max_end, prev_iv, prev_full = -1, (0, -1), False
         for ms, me in _iter_secret_matches(view_s, None, is_test=is_test):
             lo_i, hi_i = (imap[ms], imap[max(ms, me - 1)]) if imap is not None else (ms, max(ms, me - 1))
-            ln_lo, ln_hi = bisect.bisect_right(starts, lo_i), bisect.bisect_right(starts, hi_i)
-            iv, is_f = (ln_lo, ln_hi), False; hit_ivs.append(iv)
+            iv, is_f = (ln_lo := bisect.bisect_right(starts, lo_i), ln_hi := bisect.bisect_right(starts, hi_i)), False; hit_ivs.append(iv)
             if ms < max_end:
                 if not prev_full and prev_iv[0] <= prev_iv[1]: full_ivs.append(prev_iv); prev_full = True
                 full_ivs.append(iv); is_f = True
@@ -220,7 +219,7 @@ def scrub_json_obj(obj: Any) -> Any:
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
-            base_k = scrub_json_obj(str(k)); nk, idx = base_k, 2
+            base_k, idx = scrub_json_obj(str(k)), 2; nk = base_k
             while nk in out: nk, idx = f"{base_k}#{idx}", idx + 1
             out[nk] = scrub_json_obj(v)
         return out
