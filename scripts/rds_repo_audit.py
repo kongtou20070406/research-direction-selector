@@ -42,7 +42,7 @@ _LEGACY_HELP_RE = re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|
 _GENERIC_FN_NAMES = frozenset({"main", "run", "cli", "setup", "load", "save", "parse", "check", "status", "format", "render", "build", "init", "clean", "reset", "help", "version", "get", "set", "read", "write", "update", "delete", "list", "show", "export"})
 _PARITY_FILE_HINTS = ("guard", "parity", "causal", "eval", "verify", "check", "gate", "audit")
 _safe_utf8, _safe_rel_key = rds_repo_scrub.safe_utf8, rds_repo_scrub.safe_rel_key
-_path_stays_inside, _scrub_streams = rds_repo_scrub.path_stays_inside, rds_repo_scrub.scrub_streams
+_path_stays_inside, _has_link_below, _scrub_streams = rds_repo_scrub.path_stays_inside, rds_repo_scrub.has_link_below, rds_repo_scrub.scrub_streams
 _has_real_secret = rds_repo_scrub.has_secret_raw
 
 
@@ -87,10 +87,11 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
         rel, raw_rel = _safe_rel(p, root)
         if not rel or any(part in _SKIP_DIRS for part in Path(rel).parts[:-1]): continue
         is_test_p = raw_rel.startswith("tests/") or "/tests/" in raw_rel
-        secret_name = _has_real_secret(raw_rel, is_test=is_test_p)
+        secret_name = _has_real_secret(raw_rel, is_test=False)
         pub_rel = (f"<REDACTED_SECRET_PATH#{sec_idx}>" if (sec_idx := sec_idx + 1) else rel) if secret_name else rel
         raw_to_pub[raw_rel] = pub_rel
         if not _path_stays_inside(p, root): skipped.append({"path": pub_rel, "reason": "symlink_outside_repo", "secret_name": secret_name}); continue
+        if _has_link_below(p, root): skipped.append({"path": pub_rel, "reason": "symlink_skipped", "secret_name": secret_name}); continue
         try:
             if not p.exists(): skipped.append({"path": pub_rel, "reason": "deleted_in_worktree", "secret_name": secret_name}); continue
             if not p.is_file(): continue
@@ -177,12 +178,13 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
     fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     if not is_test:
         for fn in fns:
-            arg_vars, flag_defs, dynamic_or_forwarded = set(), [], False
+            arg_vars, flag_defs, parse_calls, tracked_calls, dynamic_or_forwarded = set(), [], [], set(), False
             for n in ast.walk(fn):
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("parse_args", "parse_known_args"):
+                    parse_calls.append(n)
                     if len(n.args) >= 2 or any(isinstance(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dynamic_or_forwarded = True
                 if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr in ("parse_args", "parse_known_args"):
-                    is_known = n.value.func.attr == "parse_known_args"
+                    tracked_calls.add(id(n.value)); is_known = n.value.func.attr == "parse_known_args"
                     if len(n.targets) > 1: dynamic_or_forwarded = True
                     for t in n.targets:
                         if isinstance(t, ast.Name):
@@ -193,10 +195,12 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                             arg_vars.add(t.elts[0].id)
                         else: dynamic_or_forwarded = True
                 elif isinstance(n, ast.AnnAssign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr in ("parse_args", "parse_known_args"):
+                    tracked_calls.add(id(n.value))
                     if n.value.func.attr == "parse_known_args" or not isinstance(n.target, ast.Name): dynamic_or_forwarded = True
                     if isinstance(n.target, ast.Name): arg_vars.add(n.target.id)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument":
                     if dest := _extract_argparse_dest(n): flag_defs.append((dest, n.lineno))
+            if any(id(c) not in tracked_calls for c in parse_calls): dynamic_or_forwarded = True
             if not (arg_vars and flag_defs) or dynamic_or_forwarded: continue
             safe_name_ids: set[int] = set()
             for _ in range(2):
@@ -234,8 +238,8 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
     return confirmed, suspicions, sorted(set(local_imports)), top_funcs, True, None
 
 
-def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    confirmed, suspicions = [], []
+def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    confirmed, suspicions, link_notes = [], [], []
     rel, text, is_test = item["path"], item["text"], bool(item.get("is_test"))
     if item.get("secret_name"):
         confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": 1, "message": "Potential API/auth secret token embedded in filename"})
@@ -262,48 +266,54 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
                 cand = Path(os.path.normpath(os.path.join(str(base), target_rel.lstrip("/"))))
                 if not cand.is_relative_to(repo_root):
                     confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` escapes repository root"}); continue
-                if not (_path_stays_inside(cand, repo_root) and cand.exists()):
+                try: cand_ok = _path_stays_inside(cand, repo_root) and cand.exists()
+                except OSError as exc:
+                    link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t[:80]}`: {type(exc).__name__})."); continue
+                if not cand_ok:
                     if in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS:
                         suspicions.append({"code": "STALE-ARTIFACT-OR-ARCHIVE-LINK", "path": rel, "line": lineno, "message": f"Relative link `{safe_t[:80]}` missing locally (archived artifact or backup doc)"})
-                    else:
-                        confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` does not exist in repository"})
-    return confirmed, suspicions
-
+                    else: confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` does not exist in repository"})
+    return confirmed, suspicions, link_notes
 
 def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
-    """Return (tests, skipped, failures_plus_errors) parsed from pytest JUnit XML."""
+    """Return (tests, skipped, failures_plus_errors) strictly from JUnit `<testsuite>`/`<testsuites>` XML."""
     root = ET.parse(xml_p).getroot()
-    suites = list(root.iter("testsuite")) if root.tag == "testsuites" else [root]
-    return (
-        sum(int(s.attrib.get("tests", "0")) for s in suites),
-        sum(int(s.attrib.get("skipped", "0")) for s in suites),
-        sum(int(s.attrib.get("failures", "0")) + int(s.attrib.get("errors", "0")) for s in suites),
-    )
-
+    suites = [c for c in root if c.tag == "testsuite"] if root.tag == "testsuites" else ([root] if root.tag == "testsuite" else [])
+    if not suites or any("tests" not in s.attrib for s in suites): raise ValueError("non-JUnit XML or missing tests count")
+    vals = (sum(int(s.attrib["tests"]) for s in suites), sum(int(s.attrib.get("skipped", "0")) for s in suites), sum(int(s.attrib.get("failures", "0")) + int(s.attrib.get("errors", "0")) for s in suites))
+    if any(v < 0 for v in vals): raise ValueError("negative JUnit counts")
+    return vals
 
 def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     confirmed, executed, notes, py_base = [], [], [], [sys.executable, "-E", "-s", "-X", "utf8", "-B"]
     cr = repo_root / "scripts" / "check_routes.py"
-    if cr.is_file():
-        if not _path_stays_inside(cr, repo_root): notes.append("Skipped scripts/check_routes.py because it resolves outside repository boundary.")
+    try: cr_ok = cr.is_file()
+    except OSError as exc: notes.append(f"scripts/check_routes.py unreadable ({type(exc).__name__})."); cr_ok = False
+    if cr_ok:
+        if not _path_stays_inside(cr, repo_root) or _has_link_below(cr, repo_root): notes.append("Skipped scripts/check_routes.py because it is a symlink or resolves outside repository boundary.")
         else:
             try:
                 cp = subprocess.run([*py_base, str(cr), "--repo-only"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
                 executed.append({"name": "scripts/check_routes.py --repo-only", "rc": cp.returncode})
                 if cp.returncode != 0: confirmed.append({"code": "INVARIANT-CHECK-FAILED", "path": "scripts/check_routes.py", "line": 1, "message": _scrub_streams(cp.stdout, cp.stderr)[:240]})
             except (subprocess.TimeoutExpired, OSError) as exc: notes.append(f"scripts/check_routes.py did not complete ({type(exc).__name__}).")
-    raw_invs = sorted((repo_root / "tests").glob("*invariant*.py")) if (repo_root / "tests").is_dir() else []
-    inv_tests = [p for p in raw_invs if _path_stays_inside(p, repo_root)]
-    if len(inv_tests) < len(raw_invs): notes.append("Skipped invariant test file(s) symlinked outside repository boundary.")
+    try: raw_invs = sorted((repo_root / "tests").glob("*invariant*.py")) if (repo_root / "tests").is_dir() else []
+    except OSError as exc: notes.append(f"tests/ invariant discovery failed ({type(exc).__name__})."); raw_invs = []
+    inv_tests = [p for p in raw_invs if _path_stays_inside(p, repo_root) and not _has_link_below(p, repo_root)]
+    if len(inv_tests) < len(raw_invs): notes.append("Skipped invariant test file(s) symlinked or escaping repository boundary.")
     if inv_tests:
-        py_iso = [sys.executable, "-I", "-X", "utf8", "-B"]
+        r2p, py_iso, inv_ents = raw_to_pub or {}, [sys.executable, "-I", "-X", "utf8", "-B"], []
+        for p in inv_tests:
+            rr = p.relative_to(repo_root).as_posix(); sr = _safe_rel_key(rr); is_sec = _has_real_secret(rr, is_test=False)
+            pub = r2p[rr] if (rr in r2p and (not is_sec or r2p[rr].startswith("<REDACTED_SECRET"))) else ("<REDACTED_SECRET>" if is_sec else sr)
+            inv_ents.append((rr, sr, pub, is_sec))
+        has_sec_inv = any(e[3] for e in inv_ents)
         runner = "import sys, pytest; sys.path.insert(0, sys.argv[1]); raise SystemExit(pytest.main(sys.argv[2:]))"
         try:
             probe = subprocess.run([*py_iso, "-c", "import pytest; assert hasattr(pytest, 'main')"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             if probe.returncode != 0:
                 perr = _scrub_streams(probe.stdout, probe.stderr)
-                last_ln = perr.splitlines()[-1].strip() if perr else ""
-                is_missing = last_ln == "ModuleNotFoundError: No module named 'pytest'"
+                is_missing = (perr.splitlines()[-1].strip() if perr else "") == "ModuleNotFoundError: No module named 'pytest'"
                 notes.append("Invariant tests skipped: pytest is not installed in isolated Python environment." if is_missing else f"Invariant tests skipped: pytest import failed in isolated environment ({perr[-180:]}).")
             else:
                 with tempfile.TemporaryDirectory(prefix="rds_inv_") as td:
@@ -313,21 +323,19 @@ def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None 
                     xml_ok, tests_ran, skipped_n, xml_bad = False, 0, 0, 0
                     try:
                         if xml_p.is_file(): tests_ran, skipped_n, xml_bad = _junit_counts(xml_p); xml_ok = True
-                    except (ET.ParseError, OSError, ValueError, LookupError) as xexc:
-                        notes.append(f"Invariant JUnit XML unreadable ({type(xexc).__name__}).")
+                    except (ET.ParseError, OSError, ValueError, LookupError) as xexc: notes.append(f"Invariant JUnit XML unreadable ({type(xexc).__name__}).")
                     eff_tests = max(0, tests_ran - skipped_n)
+                    safe_diag = f"rc={cp.returncode}, tests={tests_ran}, skipped={skipped_n}, bad={xml_bad} (raw output suppressed: secret invariant filename)" if has_sec_inv else clean_msg[-200:]
                     if cp.returncode == 1 or xml_bad > 0 or cp.returncode not in (0, 2, 3, 4, 5):
                         executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
-                        r2p = raw_to_pub or {}
-                        inv_ents = [(rr := p.relative_to(repo_root).as_posix(), _safe_rel_key(rr), r2p.get(rr) or ("<REDACTED_SECRET>" if _has_real_secret(rr, is_test=False) else _safe_rel_key(rr))) for p in inv_tests]
                         raw_out = f"{cp.stdout or ''}\n{cp.stderr or ''}"
                         summary = raw_out.rsplit("short test summary info", 1)[-1] if "short test summary info" in raw_out else ""
                         failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)", summary, re.M)]
-                        hit_rel = next((pub for fn in failed_nodes for raw_r, safe_r, pub in inv_ents if fn in (raw_r, safe_r, Path(raw_r).name, Path(safe_r).name) or fn.endswith("/" + Path(raw_r).name)), inv_ents[0][2] if len(inv_ents) == 1 else "tests/")
+                        hit_rel = next((pub for fn in failed_nodes for raw_r, safe_r, pub, _ in inv_ents if fn in (raw_r, safe_r, Path(raw_r).name, Path(safe_r).name) or fn.endswith("/" + Path(raw_r).name) or fn.endswith("/" + Path(safe_r).name)), inv_ents[0][2] if len(inv_ents) == 1 else "tests/")
                         prefix = f"JUnit XML reported {xml_bad} failure(s)/error(s) despite rc={cp.returncode}: " if (cp.returncode in (0, 5) and xml_bad > 0) else ""
-                        confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": (prefix + clean_msg[-200:]).strip()[:240]})
+                        confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": (prefix + safe_diag).strip()[:240]})
                     elif cp.returncode == 5: notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
-                    elif cp.returncode in (2, 3, 4): notes.append(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {clean_msg[-180:]}")
+                    elif cp.returncode in (2, 3, 4): notes.append(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {safe_diag[:180]}")
                     elif not xml_ok: notes.append("Invariant pytest exited 0 without readable JUnit XML evidence; executed test count unverified.")
                     elif eff_tests == 0: notes.append(f"Invariant pytest exited 0 with 0 executed non-skipped tests (tests={tests_ran}, skipped={skipped_n}).")
                     else: executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": 0})
@@ -335,12 +343,12 @@ def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None 
     if not executed and not notes: notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
     return confirmed, executed, notes
 
-
 def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: bool = False, strict_public: bool = False, soft_lines: int = 600, max_lines: int = 1000, max_pack_chars: int = 24000) -> dict[str, Any]:
     """Run deterministic 0-token whole-repo audit returning Confirmed / Suspicion / Unchecked buckets."""
-    try: root = repo.expanduser().resolve()
+    try:
+        root = repo.expanduser().resolve()
+        if not root.is_dir(): return {"ok": False, "usage_error": f"repo directory does not exist: {repo}", "confirmed": [], "suspicions": [], "unchecked": []}
     except (OSError, RuntimeError) as exc: return {"ok": False, "usage_error": f"invalid repo path: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
-    if not root.is_dir(): return {"ok": False, "usage_error": f"repo directory does not exist: {repo}", "confirmed": [], "suspicions": [], "unchecked": []}
     ex_abs, ex_ino = set(), set()
     if pack_out is not None:
         try:
@@ -361,8 +369,8 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
             confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": entry["path"], "line": 1, "message": "Potential API/auth secret token embedded in filename"})
 
     for f in files:
-        c_t, s_t = _scan_text_privacy_and_links(root, f, strict_public=strict_public)
-        confirmed.extend(c_t); suspicions.extend(s_t)
+        c_t, s_t, l_notes = _scan_text_privacy_and_links(root, f, strict_public=strict_public)
+        confirmed.extend(c_t); suspicions.extend(s_t); parse_notes.extend(l_notes)
         if f["ext"] == ".py":
             c_p, s_p, imps, tfs, parsed_ok, p_note = _scan_python_ast(f["path"], f["text"], raw_bytes=f.get("raw"), is_test=bool(f.get("is_test")), soft_lines=soft_lines, max_lines=max_lines, repo_stems=repo_stems)
             confirmed.extend(c_p); suspicions.extend(s_p)

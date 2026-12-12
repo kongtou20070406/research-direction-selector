@@ -206,6 +206,16 @@ def scrub_json_obj(obj: Any) -> Any:
     return obj
 
 
+def has_link_below(p: Path, root: Path) -> bool:
+    """Return True if `p` or any path component strictly below `root` is a symlink/junction."""
+    try: rel_parts = p.relative_to(root).parts
+    except ValueError: return True
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        if is_link_or_junction(cur): return True
+    return False
+
 def path_stays_inside(p: Path, root: Path) -> bool:
     """Verify every component below `root` does not escape via symlink/junction before stat/read."""
     try: rel_parts = p.relative_to(root).parts
@@ -220,13 +230,10 @@ def path_stays_inside(p: Path, root: Path) -> bool:
     try: return p.resolve().is_relative_to(root)
     except (OSError, ValueError, RuntimeError): return False
 
-
 def scrub_streams(stdout: str | None, stderr: str | None) -> str:
-    """Scrub stdout and stderr separately before joining so concatenation cannot mask token boundaries."""
-    s1, _ = scrub_text((stdout or "").strip())
-    s2, _ = scrub_text((stderr or "").strip())
-    return "\n".join(x for x in (s1, s2) if x)
-
+    """Scrub stdout and stderr individually AND across the joined newline boundary before any truncation."""
+    joined = "\n".join(x for x in (scrub_text((stdout or "").strip())[0], scrub_text((stderr or "").strip())[0]) if x)
+    return scrub_text(joined)[0] if joined else ""
 
 def _check_target_file(p: Path, label: Path) -> str | None:
     if is_link_or_junction(p): return f"pack target refuses symlink/junction: {label}"
@@ -236,7 +243,6 @@ def _check_target_file(p: Path, label: Path) -> str | None:
             if os.lstat(p).st_nlink > 1: return f"pack target has multiple hardlinks (refusing shared inode): {label}"
         except OSError as exc: return f"pack target unreadable: {exc}"
     return None
-
 
 def validate_pack_target(out_path: Path, repo_root: Path | None = None, repo_raw: Path | None = None) -> tuple[Path | None, str | None]:
     """Validate `--pack` destination on both raw and resolved paths without following links/hardlinks."""

@@ -17,9 +17,9 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from rds_repo_scrub import (  # noqa: E402, F401
-    HOME_PATH_RE, SECRET_RE, has_home_path, has_secret_raw, is_link_or_junction,
-    path_stays_inside, public_path, safe_rel_key, safe_utf8, scrub_json_obj,
-    scrub_secrets, scrub_text, secret_lines_in_text, validate_pack_target,
+    HOME_PATH_RE, SECRET_RE, has_home_path, has_link_below, has_secret_raw,
+    is_link_or_junction, path_stays_inside, public_path, safe_rel_key, safe_utf8,
+    scrub_json_obj, scrub_secrets, scrub_text, secret_lines_in_text, validate_pack_target,
 )
 
 _CONFIRMED_PRIO = {
@@ -43,7 +43,7 @@ def _snippet(
         raw_text = text_cache[rel_path]
     else:
         root, p = repo_root.resolve(), repo_root / rel_path
-        if not path_stays_inside(p, root):
+        if has_link_below(p, root) or not path_stays_inside(p, root):
             return "", 0
         try:
             if not p.is_file():
