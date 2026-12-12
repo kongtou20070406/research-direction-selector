@@ -83,7 +83,12 @@ def iter_md_links(line: str) -> list[str]:
         if depth == 0:
             body = line[pos + 2 : j - 1].strip()
             if body:
-                raw_t = body[1:].split(">", 1)[0] if body.startswith("<") else body.split()[0]
+                if body.startswith("<"): raw_t = body[1:].split(">", 1)[0]
+                else:
+                    k = 0
+                    while k < len(body) and not body[k].isspace():
+                        k += 2 if (body[k] == "\\" and k + 1 < len(body)) else 1
+                    raw_t = body[:k]
                 out.append(_MD_ESC_RE.sub(r"\1", raw_t))
         i = j
     return out
@@ -110,61 +115,62 @@ def _unquote_mapped(text: str) -> tuple[str, list[int]]:
     return "".join(chars), idx_map
 
 
-def secret_lines_in_text(text: str, *, is_test: bool = False) -> set[int]:
-    """Return 1-based physical line numbers (`splitlines` semantics, incl. CR-only) hit by raw or URL-encoded secrets."""
-    if not text: return set()
-    starts, hits = _line_starts(text), set()
-    sp = _surrogates_to_space(text)
-    views: list[tuple[str, list[int] | None]] = [(text, None)]
-    if sp != text: views.append((sp, None))
-    if "%" in sp:
-        dec, imap = _unquote_mapped(sp)
-        views.append((dec, imap))
-    for view_s, imap in views:
+def _secret_line_flags(text: str, *, is_test: bool = False) -> tuple[set[int], set[int]]:
+    """Return (all_hit_lines, full_redact_lines) using 1-based `splitlines` line indices (incl. CR-only)."""
+    if not text: return set(), set()
+    starts, hits, full, sp = _line_starts(text), set(), set(), _surrogates_to_space(text)
+    views: list[tuple[str, list[int] | None, bool]] = [(text, None, True)]
+    if sp != text: views.append((sp, None, False))
+    if "%" in sp: dec, imap = _unquote_mapped(sp); views.append((dec, imap, False))
+    for view_s, imap, is_raw in views:
         for m in SECRET_RE.finditer(view_s):
             if is_test and _TEST_PLACEHOLDER_RE.search(m.group(0)): continue
             lo_i = imap[m.start()] if imap is not None else m.start()
             hi_i = imap[max(m.start(), m.end() - 1)] if imap is not None else max(m.start(), m.end() - 1)
-            hits.update(range(bisect.bisect_right(starts, lo_i), bisect.bisect_right(starts, hi_i) + 1))
-    return hits
+            ln_lo, ln_hi = bisect.bisect_right(starts, lo_i), bisect.bisect_right(starts, hi_i)
+            rng = range(ln_lo, ln_hi + 1); hits.update(rng)
+            if (not is_raw) or ln_lo != ln_hi: full.update(rng)
+    return hits, full
 
+def secret_lines_in_text(text: str, *, is_test: bool = False) -> set[int]:
+    return _secret_line_flags(text, is_test=is_test)[0]
 
 def has_secret_raw(s: str, *, is_test: bool = False) -> bool:
-    """Detect secrets identically to `secret_lines_in_text` on raw, surrogate-separated, and URL-decoded views."""
     return bool(secret_lines_in_text(s, is_test=is_test))
 
-
 def public_path(raw_s: str) -> str:
-    """Check sensitivity on the raw path BEFORE `safe_utf8()` escaping so surrogates never mask secrets."""
-    if has_secret_raw(raw_s, is_test=False): return "<REDACTED_SECRET>"
-    return safe_utf8(raw_s)
-
+    return "<REDACTED_SECRET>" if has_secret_raw(raw_s, is_test=False) else safe_utf8(raw_s)
 
 def has_home_path(s: str) -> bool:
     return bool(HOME_PATH_RE.search(s) or ("%" in s and HOME_PATH_RE.search(unquote(s))))
-
 
 def _repl_home(m: re.Match[str]) -> str:
     return "<REDACTED_HOME>/" if m.group(0).endswith(("/", "\\")) else "<REDACTED_HOME>"
 
 
+def _eol(ln: str) -> str:
+    return "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))
+
+
 def scrub_secrets(text: str) -> tuple[str, int]:
-    """Redact single-line, multi-line, surrogate-adjacent, and URL-encoded secrets uniformly across all channels."""
+    """Redact single-line, multi-line, surrogate-adjacent, and URL-encoded secrets with post-scrub zero-hit guarantee."""
     if not text: return text, 0
-    sec_lns = secret_lines_in_text(text, is_test=False)
+    sec_lns, full_lns = _secret_line_flags(text, is_test=False)
     if not sec_lns: return text, 0
     out_lns, n_red = [], 0
     for idx, ln in enumerate(text.splitlines(keepends=True), 1):
-        if idx in sec_lns:
-            eol = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))
-            body = ln[: len(ln) - len(eol)] if eol else ln
-            if "%" not in body and SECRET_RE.search(body) and not SECRET_RE.search(SECRET_RE.sub("", body)):
-                clean, n = SECRET_RE.subn("<REDACTED_SECRET>", body)
-                out_lns.append(clean + eol); n_red += n
-            else:
-                out_lns.append("<REDACTED_SECRET>" + eol); n_red += 1
-        else: out_lns.append(ln)
-    return "".join(out_lns), n_red
+        if idx not in sec_lns: out_lns.append(ln); continue
+        eol = _eol(ln); body = ln[: len(ln) - len(eol)] if eol else ln
+        if idx not in full_lns and "%" not in body and SECRET_RE.search(body):
+            clean, n = SECRET_RE.subn("<REDACTED_SECRET>", body)
+            if n > 0 and not has_secret_raw(clean, is_test=False): out_lns.append(clean + eol); n_red += n; continue
+        out_lns.append("<REDACTED_SECRET>" + eol); n_red += 1
+    res = "".join(out_lns)
+    if rem := secret_lines_in_text(res, is_test=False):
+        res = "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in rem else ln for i, ln in enumerate(res.splitlines(keepends=True), 1))
+        n_red += len(rem)
+        if has_secret_raw(res, is_test=False): return "<REDACTED_SECRET>", n_red + 1
+    return res, n_red
 
 
 def scrub_text(text: str) -> tuple[str, int]:

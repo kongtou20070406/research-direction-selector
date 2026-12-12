@@ -18,8 +18,8 @@ if _HERE not in sys.path:
 
 from rds_repo_scrub import (  # noqa: E402, F401
     HOME_PATH_RE, SECRET_RE, has_home_path, has_secret_raw, is_link_or_junction,
-    public_path, safe_rel_key, safe_utf8, scrub_json_obj, scrub_secrets, scrub_text,
-    secret_lines_in_text, validate_pack_target,
+    path_stays_inside, public_path, safe_rel_key, safe_utf8, scrub_json_obj,
+    scrub_secrets, scrub_text, secret_lines_in_text, validate_pack_target,
 )
 
 _CONFIRMED_PRIO = {
@@ -37,18 +37,26 @@ _SUSPICION_PRIO = {
 def _snippet(
     repo_root: Path, rel_path: str, line_no: int, *, radius: int = 2, text_cache: dict[str, str] | None = None,
 ) -> tuple[str, int]:
-    raw_text = text_cache.get(rel_path) if text_cache is not None else None
-    if raw_text is None:
+    if text_cache is not None:
+        if rel_path not in text_cache:
+            return "", 0
+        raw_text = text_cache[rel_path]
+    else:
         root, p = repo_root.resolve(), repo_root / rel_path
-        if is_link_or_junction(p) or not p.is_file():
+        if not path_stays_inside(p, root):
             return "", 0
         try:
-            rp = p.resolve()
-            if not rp.is_relative_to(root):
+            if not p.is_file():
                 return "", 0
-            raw_text = rp.read_text(encoding="utf-8", errors="replace")
+            rp = p.resolve()
+            if not rp.is_relative_to(root) or rp.stat().st_size > 512 * 1024:
+                return "", 0
+            raw_bytes = rp.read_bytes()
         except OSError:
             return "", 0
+        if b"\x00" in raw_bytes[:4096]:
+            return "", 0
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
     raw_lines = raw_text.splitlines()
     sec_lines = secret_lines_in_text(raw_text, is_test=False)
     lo, hi, out, n_red = max(0, line_no - 1 - radius), min(len(raw_lines), line_no + radius), [], 0
