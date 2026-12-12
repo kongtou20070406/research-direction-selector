@@ -17,8 +17,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -194,24 +196,17 @@ def _call_llm_text(
         except (OSError, ValueError, urllib.error.URLError) as exc:
             return "", f"{type(exc).__name__}: {exc}"
     if transport == "agent_cli":
-        out_p = cwd / ".rds" / "_worker_tmp.txt"
-        out_p.parent.mkdir(parents=True, exist_ok=True)
         try:
-            cmd = rds_profile.build_codex_exec_cmd(cwd=cwd, model=model, sandbox="read-only", out_file=out_p, ephemeral=True)
-            proc = rds_profile.run_agent_exec(
-                cmd,
-                prompt=prompt,
-                cwd=cwd,
-                model=model,
-                sandbox="read-only",
-                out_file=out_p,
-                timeout=timeout,
-            )
-            txt = out_p.read_text(encoding="utf-8-sig", errors="replace") if out_p.is_file() else (proc.stdout or "")
-            out_p.unlink(missing_ok=True)
-            if proc.returncode == 0 and txt.strip():
-                return txt, ""
-            return "", (proc.stderr or f"exit {proc.returncode}")[:300]
+            with tempfile.TemporaryDirectory(prefix="rds_fw_") as td:
+                out_p = Path(td) / "worker_reply.txt"
+                cmd = rds_profile.build_codex_exec_cmd(cwd=cwd, model=model, sandbox="read-only", out_file=out_p, ephemeral=True)
+                proc = rds_profile.run_agent_exec(
+                    cmd, prompt=prompt, cwd=cwd, model=model, sandbox="read-only", out_file=out_p, timeout=timeout,
+                )
+                txt = out_p.read_text(encoding="utf-8-sig", errors="replace") if out_p.is_file() else (proc.stdout or "")
+                if proc.returncode == 0 and txt.strip():
+                    return txt, ""
+                return "", (proc.stderr or f"exit {proc.returncode}")[:300]
         except Exception as exc:
             return "", str(exc)[:300]
     return "", ""
@@ -241,7 +236,7 @@ def _last_path(root: Path, kind: str) -> Path:
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     os.replace(tmp, path)
 
@@ -331,26 +326,36 @@ def digest_frontier(
             parsed = parsed["papers"]
         if isinstance(parsed, list):
             by_id = {rds_frontier.normalize_paper_id(str(p.get("id") or "")): p for p in unseen}
+            def _clean_ids(txt: str) -> str:
+                return rds_frontier._ARXIV_ID_RE.sub(
+                    lambda m: m.group(0) if f"arxiv:{m.group(1)}" in by_id else "[unverified-ref]",
+                    txt or "",
+                )
+            seen_dig: set[str] = set()
             for item in parsed:
                 if not isinstance(item, dict):
                     continue
                 pid = str(item.get("id") or "").strip()
-                orig = by_id.get(rds_frontier.normalize_paper_id(pid), {})
-                title = str(item.get("title") or orig.get("title") or "").strip()
-                finding = str(item.get("finding") or "").strip()
+                norm_pid = rds_frontier.normalize_paper_id(pid)
+                orig = by_id.get(norm_pid)
+                if orig is None or norm_pid in seen_dig:
+                    continue
+                seen_dig.add(norm_pid)
+                title = str(orig.get("title") or "").strip()
+                finding = _clean_ids(str(item.get("finding") or "").strip())
                 if not title or not finding:
                     continue
                 impact = str(item.get("impact") or "anchor").strip().lower()
                 if impact not in rds_frontier.VALID_IMPACTS:
                     impact = "anchor"
                 digested.append({
-                    "id": pid or str(orig.get("id") or title[:40]),
+                    "id": str(orig.get("id") or norm_pid),
                     "title": title,
-                    "date": str(item.get("date") or orig.get("date") or _dt.date.today().isoformat())[:10],
-                    "url": str(item.get("url") or orig.get("url") or ""),
+                    "date": str(orig.get("date") or _dt.date.today().isoformat())[:10],
+                    "url": str(orig.get("url") or ""),
                     "track": eff_track,
                     "impact": impact,
-                    "mechanism": str(item.get("mechanism") or "")[:120],
+                    "mechanism": _clean_ids(str(item.get("mechanism") or ""))[:120],
                     "finding": finding[:240],
                 })
         else:

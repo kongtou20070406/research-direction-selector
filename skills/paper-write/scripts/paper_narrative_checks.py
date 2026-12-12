@@ -25,6 +25,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import latex_text  # noqa: E402
+import paper_numeric_profile as pnp  # noqa: E402
 
 _AMBIGUOUS_ACRONYMS = frozenset({"LR", "CE", "CI", "EM", "HT", "ZS", "KL", "RL", "LM", "QA", "KD", "PE"})
 _SECTION_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}")
@@ -97,7 +98,7 @@ _AI_SLOP_EN_CLICHE_RE = re.compile(
 _AI_SLOP_OPENER_RE = re.compile(r"(?:^|[.!?]\s+)(?:Furthermore|Moreover|Additionally|Notably|Importantly|Crucially|Consequently),")
 _AI_SLOP_ZH_HARD_RE = re.compile(r"(?:深度赋能|显著赋能|范式转变|里程碑式|无缝衔接|全方位|打破了.{0,10}瓶颈|开辟了.{0,10}新范式)")
 _AI_SLOP_ZH_SOFT_RE = re.compile(r"(?:不仅如此|尤为重要的是|值得注意的是|总而言之|综上所述|前所未有|精准捕捉)")
-_INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)([^$\n]{1,180})(?<!\\)\$")
+_INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)([^$\n]{1,180})(?<!\\)\$|(?<!\\)\\\(([^\n]{1,180}?)(?<!\\)\\\)")
 _INLINE_EQ_OP_RE = re.compile(r"(?:=|\\sum|\\prod|\\int|\\frac|\\arg\\min|\\arg\\max|\\min_|\\max_)")
 _THEORY_ENV_RE = re.compile(
     r"\\begin\{(equation|align|gather|multline|theorem|lemma|proposition|corollary|proof|definition)\*?\}.*?\\end\{\1\*?\}",
@@ -118,7 +119,7 @@ _METHOD_COL_RE = re.compile(r"(?:\\textbf\{)?(?:Method|Model|Baseline|Approach|S
 
 def _allowed(code: str, allow: set[str], disabled: set[str]) -> bool:
     cl = code.lower()
-    return any(cl.startswith(x) for x in allow | disabled)
+    return any(x and cl.startswith(x) for x in allow | disabled)
 
 
 def _strip_tables_and_math(tex: str) -> str:
@@ -163,16 +164,22 @@ def check_narrative_texts(
     """Run deterministic narrative, concept-hygiene, overclaim & structural-spine checks."""
     conf = cfg or {}
     if conf.get("disable_narrative_checks") is True:
-        return {"errors": [], "warnings": [], "checked_files": len(file_texts)}
-    disabled = {str(x).strip().lower() for x in (conf.get("disable_narrative_checks") or []) if isinstance(x, str)} if isinstance(conf.get("disable_narrative_checks"), list) else set()
-    allow = {str(x).strip().lower() for x in (conf.get("narrative_checks_allow") or []) if isinstance(x, str)}
+        return {"errors": [], "warnings": [], "diagnostics": [], "parse_coverage": {}, "checked_files": len(file_texts)}
+    disabled = {str(x).strip().lower() for x in (conf.get("disable_narrative_checks") or []) if isinstance(x, str) and str(x).strip()} if isinstance(conf.get("disable_narrative_checks"), list) else set()
+    allow = {str(x).strip().lower() for x in (conf.get("narrative_checks_allow") or []) if isinstance(x, str) and str(x).strip()}
 
     errors: list[str] = []
     warnings: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
 
-    def _emit(bucket: list[str], code: str, msg: str) -> None:
+    def _emit(bucket: list[str], code: str, msg: str, *, diag: dict[str, Any] | None = None) -> None:
         if not _allowed(code, allow, disabled):
             bucket.append(f"{code} {msg}")
+            if diag is not None:
+                diagnostics.append(diag)
+            else:
+                sev = "error" if bucket is errors else "warning"
+                diagnostics.append(pnp.make_diagnostic(code, sev, msg))
 
     combined_clean = "\n\n".join(latex_text.strip_tex_comments(t) for _, t in file_texts)
     main_body, _ = _split_main_and_appendix(combined_clean)
@@ -206,7 +213,7 @@ def check_narrative_texts(
                     en_words > 135
                     or han_chars > 240
                     or paren_cnt >= 6
-                    or (not is_table and num_cnt >= 10)
+                    or (not is_table and num_cnt >= 10 and en_words > 35)
                     or (en_words > 85 and (paren_cnt >= 4 or (not is_table and num_cnt >= 6)))
                 )
                 if is_soup:
@@ -277,26 +284,6 @@ def check_narrative_texts(
         prose_no_ref = re.sub(r"\\(?:ref|cref|Cref|autoref|eqref)\{[^}]+\}\s*\([a-zA-Z0-9]+\)", "REF", prose_tex)
         prose_plain = latex_text.latex_to_text(prose_no_ref)
 
-        # Abstract hygiene: raw CI, p-values, and 4-decimal precision noise
-        if abs_m := _ABS_RE.search(clean):
-            abs_raw = latex_text.strip_cites(abs_m.group(1))
-            abs_clean = _UNIT_RANGE_RE.sub("[RANGE]", abs_raw)
-            if _ABS_CI_RE.search(abs_clean):
-                _emit(warnings, "NARR-ABS-CI", f"{rel}: raw CI interval in Abstract (keep headline anchor in Abstract, full CI in Results)")
-            if _ABS_PVAL_RE.search(abs_raw):
-                _emit(warnings, "NARR-ABS-PVAL", f"{rel}: raw p-value in Abstract (report effect size in Abstract, test stats in Results)")
-            if _DEC4_RE.search(abs_raw):
-                _emit(warnings, "NARR-ABS-4DEC", f"{rel}: 4-decimal numeral in Abstract (use concise rounded anchors)")
-            abs_plain = latex_text.latex_to_text(abs_raw)
-            abs_en_w = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", abs_plain))
-            abs_zh_c = len(re.findall(r"[\u4e00-\u9fff]", abs_plain))
-            if abs_en_w > 230 or abs_zh_c > 380:
-                _emit(
-                    warnings,
-                    "NARR-ABSTRACT-OVERLONG",
-                    f"{rel}: Abstract is {abs_en_w}w/{abs_zh_c}zh (>230w/380zh; exceeds half-column target in two-column venues); compress to 150-200 words",
-                )
-
         # Sentence-level checks: 4-dec wall, TOST fallacy, universal overclaim
         for sent in re.split(r"(?<=[.!?。！？])\s+", prose_plain):
             s = sent.strip()
@@ -321,7 +308,7 @@ def check_narrative_texts(
             if bad_zh in prose_plain:
                 _emit(warnings, "NARR-ZH-LITERAL-TERM", f"{rel}: avoid literal translation '{bad_zh}'; keep/use '{prefer}'")
 
-        # AI-slop vocabulary, Chinese buzzwords & mechanical rhythm checks (0/8 FP on pre-2023 classics)
+        # AI-slop vocabulary & Chinese buzzwords (rhythm aggregated document-wide below so `\input{}` splits cannot reset it)
         ai_en_vocab = list(dict.fromkeys(m.group(0).lower() for m in _AI_SLOP_EN_VOCAB_RE.finditer(prose_plain)))
         if ai_en_vocab:
             _emit(
@@ -338,23 +325,8 @@ def check_narrative_texts(
                 "NARR-AI-SLOP-ZH",
                 f"{rel}: Chinese AI-slop phrasing ({len(hits_zh)}): {', '.join(hits_zh)}; rewrite in plain clinical Chinese",
             )
-        en_words_file = max(1, len(re.findall(r"[A-Za-z]+", prose_plain)))
-        cliche_hits = _AI_SLOP_EN_CLICHE_RE.findall(prose_plain)
-        opener_cnt = len(_AI_SLOP_OPENER_RE.findall(prose_plain))
-        emdash_cnt = len(re.findall(r"(?<!-)-{3}(?!-)|—", prose_tex))
-        rhythm_reasons: list[str] = []
-        if len(cliche_hits) >= (2 if en_words_file < 1500 else 3):
-            rhythm_reasons.append(f"{len(cliche_hits)} AI clichés")
-        if opener_cnt >= 4 and (opener_cnt * 1000.0 / en_words_file) >= 2.5:
-            rhythm_reasons.append(f"{opener_cnt} formulaic openers ({opener_cnt * 1000.0 / en_words_file:.1f}/1k words)")
-        if emdash_cnt >= 5 and (emdash_cnt * 1000.0 / en_words_file) >= 3.0:
-            rhythm_reasons.append(f"{emdash_cnt} em-dashes ({emdash_cnt * 1000.0 / en_words_file:.1f}/1k words)")
-        if rhythm_reasons:
-            _emit(
-                warnings,
-                "NARR-AI-SLOP-RHYTHM",
-                f"{rel}: AI-like prose rhythm ({', '.join(rhythm_reasons)}); vary sentence openings and strip formulaic transitions",
-            )
+        for bdiag in pnp.check_blog_tone(clean, rel=rel):
+            _emit(warnings, bdiag["code"], f"{rel}: {bdiag['observed']} -> {bdiag['rewrite_move']}", diag=bdiag)
 
         # Inline-math soup in non-theory DL prose (0/5 FP on MAE/ViT/ConvNeXt/ResNet/NeRF)
         math_prose = _THEORY_ENV_RE.sub(" ", _TABLE_ENV_RE.sub(" ", clean))
@@ -373,7 +345,7 @@ def check_narrative_texts(
                 continue
             heavy3_in_para = 0
             for s in sents:
-                ms = _INLINE_MATH_RE.findall(s)
+                ms = [m.group(1) if m.group(1) is not None else m.group(2) for m in _INLINE_MATH_RE.finditer(s)]
                 if len(ms) >= 6:
                     heavy6_sents += 1
                 if any(len(m) >= 48 and _INLINE_EQ_OP_RE.search(m) for m in ms):
@@ -436,9 +408,9 @@ def check_narrative_texts(
                     _emit(warnings, "STORY-TOC-CONTRIB-LABEL", f"{rel}: contribution bullet opens with zero-info section label instead of claim/mechanism: {it_plain[:85]}")
                 if _DEFENSIVE_CONTRIB_RE.search(it_plain) and "a simple fix" not in it_plain.lower():
                     _emit(warnings, "STORY-DEFENSIVE-CONTRIB", f"{rel}: contribution bullet opens defensively: {it_plain[:85]}")
-                has_anchor = bool(_REF_KEYS_RE.search(item) or latex_text.has_cite(item) or re.search(r"\b(?:Section|Sec\.|Table|Figure|Fig\.|Theorem|Proposition|Lemma)\s*\d|\d+(?:\.\d+)?\s*(?:%|\\\%|x|×)", item, re.I))
+                has_anchor = bool(_REF_KEYS_RE.search(item) or latex_text.has_cite(item) or re.search(r"\b(?:Section|Sec\.|Table|Figure|Fig\.|Theorem|Proposition|Lemma|Corollary|Equation|Eq\.|Algorithm|Appendix)\s*[~.\d]|\d+(?:\.\d+)?\s*(?:%|\\\%|x|×)", item, re.I))
                 if not has_anchor and len(it_plain) >= 35:
-                    _emit(warnings, "SPINE-CONTRIB-NO-EVIDENCE", f"{rel}: contribution bullet lacks section/table/figure/numeric anchor: {it_plain[:85]}")
+                    _emit(warnings, "SPINE-CONTRIB-NO-EVIDENCE", f"{rel}: contribution bullet lacks section/theorem/table/figure anchor: {it_plain[:85]}")
 
         # Method opening with raw display math or "Let $x$..." before motivating consequence
         for sm in _SECTION_RE.finditer(clean):
@@ -453,6 +425,52 @@ def check_narrative_texts(
                         lead_words = len(latex_text.latex_to_text(after[: eq_m.start()]).split())
                         if lead_words < 15:
                             _emit(warnings, "SPINE-MATH-FIRST", f"{rel}: section '{title}' opens with display math after only {lead_words} words")
+
+    # 4a. Document-wide Abstract hygiene (survives `\input{}` splits; 250w ceiling matches NeurIPS/ICLR/ICML/FlashAttention)
+    if abs_m := _ABS_RE.search(combined_clean):
+        abs_raw = latex_text.strip_cites(abs_m.group(1))
+        abs_clean = _UNIT_RANGE_RE.sub("[RANGE]", abs_raw)
+        if _ABS_CI_RE.search(abs_clean):
+            _emit(warnings, "NARR-ABS-CI", "abstract: raw CI interval in Abstract (keep headline anchor in Abstract, full CI in Results)")
+        if _ABS_PVAL_RE.search(abs_raw):
+            _emit(warnings, "NARR-ABS-PVAL", "abstract: raw p-value in Abstract (report effect size in Abstract, test stats in Results)")
+        if _DEC4_RE.search(abs_raw):
+            _emit(warnings, "NARR-ABS-4DEC", "abstract: 4-decimal numeral in Abstract (use concise rounded anchors)")
+        abs_plain = latex_text.latex_to_text(abs_raw)
+        abs_en_w = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", abs_plain))
+        abs_zh_c = len(re.findall(r"[\u4e00-\u9fff]", abs_plain))
+        if abs_en_w > 250 or abs_zh_c > 380:
+            _emit(
+                warnings,
+                "NARR-ABSTRACT-OVERLONG",
+                f"abstract: Abstract is {abs_en_w}w/{abs_zh_c}zh (>250w/380zh venue ceiling); compress toward 150-200 words",
+            )
+
+    # 4b. Document-wide AI rhythm aggregation (invariant to `\input{}` multi-file splitting)
+    comb_prose_tex = _strip_tables_and_math(combined_clean)
+    comb_prose_plain = latex_text.latex_to_text(re.sub(r"\\(?:ref|cref|Cref|autoref|eqref)\{[^}]+\}\s*\([a-zA-Z0-9]+\)", "REF", comb_prose_tex))
+    en_words_all = max(1, len(re.findall(r"[A-Za-z]+", comb_prose_plain)))
+    cliche_all = _AI_SLOP_EN_CLICHE_RE.findall(comb_prose_plain)
+    opener_all = len(_AI_SLOP_OPENER_RE.findall(comb_prose_plain))
+    emdash_all = len(re.findall(r"(?<!-)-{3}(?!-)|—", comb_prose_tex))
+    rhythm_all: list[str] = []
+    if len(cliche_all) >= (2 if en_words_all < 1500 else 3):
+        rhythm_all.append(f"{len(cliche_all)} AI clichés")
+    if opener_all >= 4 and (opener_all * 1000.0 / en_words_all) >= 2.5:
+        rhythm_all.append(f"{opener_all} formulaic openers ({opener_all * 1000.0 / en_words_all:.1f}/1k words)")
+    if emdash_all >= 5 and (emdash_all * 1000.0 / en_words_all) >= 3.0:
+        rhythm_all.append(f"{emdash_all} em-dashes ({emdash_all * 1000.0 / en_words_all:.1f}/1k words)")
+    if rhythm_all:
+        _emit(
+            warnings,
+            "NARR-AI-SLOP-RHYTHM",
+            f"manuscript: AI-like prose rhythm ({', '.join(rhythm_all)}); vary sentence openings and strip formulaic transitions",
+        )
+
+    # 4c. Chapter-aware Evidence-Placement detectors (5 zero-Goodhart checks) & parse coverage
+    ep_diags, parse_coverage = pnp.check_evidence_placement(combined_clean, main_body)
+    for epd in ep_diags:
+        _emit(warnings, epd["code"], f"{epd.get('location') or 'body'}: {epd['observed']} -> {epd['rewrite_move']}", diag=epd)
 
     # 5. Conclusion introducing new decimal numbers absent from body/tables/captions
     concl_m = _CONCLUSION_SEC_RE.search(main_body)
@@ -501,11 +519,51 @@ def check_narrative_texts(
                 f"manuscript has {len(main_tables)} main-body tables but no table or subsection clearly labeled as Ablation/Control; separate Main Results from Ablations explicitly",
             )
 
-    return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts)}
+    return {
+        "errors": errors,
+        "warnings": warnings,
+        "diagnostics": diagnostics,
+        "parse_coverage": parse_coverage,
+        "checked_files": len(file_texts),
+    }
+
+
+def _expand_local_inputs(path: Path, seen: set[Path] | None = None, *, root_dir: Path | None = None) -> str:
+    visited = seen if seen is not None else set()
+    rp = path.resolve()
+    if rp in visited or not rp.is_file():
+        return ""
+    visited.add(rp)
+    base_root = (root_dir or rp.parent).resolve()
+    raw = rp.read_text(encoding="utf-8-sig", errors="replace")
+    def _repl(m: re.Match[str]) -> str:
+        rel = m.group(1).strip()
+        for cand in (rp.parent / rel, rp.parent / f"{rel}.tex", base_root / rel, base_root / f"{rel}.tex"):
+            if cand.is_file():
+                return "\n" + _expand_local_inputs(cand, visited, root_dir=base_root) + "\n"
+        return m.group(0)
+    return re.sub(r"\\(?:input|include)\{([^}]+)\}", _repl, raw)
 
 
 def check_paper_dir(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     texs = sorted(p for p in paper_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
+    root_texs = [
+        p for p in sorted(paper_dir.glob("*.tex"))
+        if not p.name.endswith("_zh.tex") and "\\begin{document}" in p.read_text(encoding="utf-8-sig", errors="replace")
+    ]
+    if not root_texs:
+        root_texs = [
+            p for p in sorted(paper_dir.glob("*.tex"))
+            if not p.name.endswith("_zh.tex") and re.search(r"\\(?:input|include)\{", p.read_text(encoding="utf-8-sig", errors="replace"))
+        ]
+    if root_texs:
+        seen: set[Path] = set()
+        expanded = _expand_local_inputs(root_texs[0], seen, root_dir=paper_dir)
+        pairs = [(root_texs[0].relative_to(paper_dir).as_posix(), expanded)]
+        for p in texs:
+            if p.resolve() not in seen:
+                pairs.append((p.relative_to(paper_dir).as_posix(), p.read_text(encoding="utf-8-sig", errors="replace")))
+        return check_narrative_texts(pairs, cfg=cfg)
     pairs = [(p.relative_to(paper_dir).as_posix(), p.read_text(encoding="utf-8-sig", errors="replace")) for p in texs]
     return check_narrative_texts(pairs, cfg=cfg)
 

@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -20,7 +21,44 @@ from typing import Any, Callable
 
 DEFAULT_EXEC_TIMEOUT = 1800
 DEFAULT_IDLE_TIMEOUT = 300
+REASONING_IDLE_TIMEOUT = 900
+UNSET_IDLE_TIMEOUT = object()
+_REASONING_MODEL_TOKENS = ("astra", "step-5", "reasoner", "thinking", "deep-think", "opus", "/o1", "/o3", "/o4", "-o1", "-o3", "-o4", "-r1", "/r1")
 REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def is_deep_reasoning_model(model: str) -> bool:
+    ml = (model or "").strip().lower()
+    if not ml:
+        return False
+    if ml in ("o1", "o3", "o4", "o3-mini", "o4-mini", "r1"):
+        return True
+    return any(tok in ml for tok in _REASONING_MODEL_TOKENS)
+
+
+def effective_idle_timeout(
+    model: str,
+    idle_timeout: Any,
+    timeout: float | int | None,
+    *,
+    explicit: bool = False,
+) -> float | None:
+    """Resolve streaming silence cap without prematurely killing silent deep-reasoning models or `--timeout 0` runs."""
+    is_unset = idle_timeout is UNSET_IDLE_TIMEOUT
+    if not is_unset and (idle_timeout is None or float(idle_timeout) <= 0):
+        return None
+    idle_val = float(DEFAULT_IDLE_TIMEOUT) if is_unset else float(idle_timeout)
+    if explicit and not is_unset:
+        return idle_val
+    if not is_unset and idle_val != float(DEFAULT_IDLE_TIMEOUT):
+        return idle_val
+    # Caller left idle_timeout unset/default: honor unlimited `--timeout 0` and protect deep-reasoning models.
+    if timeout is not None and float(timeout) <= 0:
+        return None
+    if is_deep_reasoning_model(model):
+        wall_val = float(timeout) if (timeout is not None and float(timeout) > 0) else 0.0
+        return max(float(REASONING_IDLE_TIMEOUT), wall_val) if wall_val > 0 else float(REASONING_IDLE_TIMEOUT)
+    return idle_val
 
 
 class IdleTimeoutExpired(subprocess.TimeoutExpired):
@@ -95,6 +133,11 @@ def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
             )
         except OSError:
             pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, AttributeError):
+            pass
     try:
         proc.kill()
     except OSError:
@@ -132,6 +175,8 @@ def run_subprocess_with_watchdog(
     for drop_k in ("capture_output", "text", "universal_newlines", "check"):
         run_kwargs.pop(drop_k, None)
 
+    if os.name != "nt":
+        run_kwargs.setdefault("start_new_session", True)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **run_kwargs)
     start = time.monotonic()
     last_act = [start]
@@ -269,12 +314,18 @@ def run_openai_http(
         content = str(content)
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(content, encoding="utf-8")
-        return subprocess.CompletedProcess(["openai-http", chosen], 0, stdout=content, stderr="")
+        proc = subprocess.CompletedProcess(["openai-http", chosen], 0, stdout=content, stderr="")
+        setattr(proc, "actual_model", chosen)
+        return proc
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:500] if hasattr(exc, "read") else str(exc)
-        return subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"HTTP {exc.code}: {detail}")
+        proc = subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"HTTP {exc.code}: {detail}")
+        setattr(proc, "actual_model", chosen)
+        return proc
     except (OSError, ValueError, urllib.error.URLError) as exc:
-        return subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"{type(exc).__name__}: {exc}")
+        proc = subprocess.CompletedProcess(["openai-http", chosen], 1, stdout="", stderr=f"{type(exc).__name__}: {exc}")
+        setattr(proc, "actual_model", chosen)
+        return proc
 
 
 def swap_cmd_model(cmd: list[str], new_model: str) -> list[str]:
@@ -285,7 +336,11 @@ def swap_cmd_model(cmd: list[str], new_model: str) -> list[str]:
             if idx + 1 < len(out):
                 out[idx + 1] = new_model
                 return out
-    return out
+    if any("claude" in str(tok).lower() for tok in out[:2]):
+        return [*out, "--model", new_model]
+    if out and out[-1] == "-":
+        return [*out[:-1], "-m", new_model, "-"]
+    return [*out, "-m", new_model]
 
 
 def infer_failover_tier(model: str, sandbox: str, profile: dict[str, Any]) -> str:

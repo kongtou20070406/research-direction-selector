@@ -30,6 +30,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import rds_frontier  # noqa: E402
 import rds_frontier_worker as fw  # noqa: E402
 import rds_profile  # noqa: E402
+import rds_workspace  # noqa: E402
 
 DEFAULT_ALIGNMENT_CFG: dict[str, Any] = {
     "enabled": False,
@@ -53,11 +54,18 @@ _TRIGGER_RE = re.compile(
     r"\b(?:new\s+(?:architecture|mechanism|loss|method|framework)|"
     r"propose\s+(?:a|an|our)|state\s+of\s+the\s+art|\bsota\b|prior\s+art|"
     r"recent\s+papers?|related\s+work|literature|novelty|originality|"
-    r"build\s+on|combine\s+with|push\s+further|bottleneck|pivot|stuck|baseline|unifying|iclr|icml|neurips|acl|emnlp|cvpr)\b"
+    r"build\s+on|combine\s+with|push\s+further|bottleneck|pivot|stuck|unifying|"
+    r"(?:strong|missing|compare|beat|must-cite)\s+baselines?|"
+    r"(?:iclr|icml|neurips|acl|emnlp|cvpr)\s+(?:202\d|papers?|baselines?|prior|work|submission|review))\b"
     r")",
     re.I,
 )
-_SKIP_NOISE_RE = re.compile(r"^\s*(?:git\s|gh\s|pytest\b|/compact\b|rds\s+sync\b|ok\b|yes\b|no\b|[ab12]\s*$)", re.I)
+_SKIP_NOISE_RE = re.compile(
+    r"^(?:\s*(?:git\s|gh\s|pytest\b|/compact\b|rds\s+sync\b)|"
+    r"\s*(?:ok|yes|no|好的|收到|行|可以|[ab12])[.,!。！\s]*$|"
+    r"\s*(?:please\s+)?(?:format|indent|lint|rename|fix\s+typo|reformat)\b)",
+    re.I,
+)
 
 
 def alignment_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -92,7 +100,8 @@ def alignment_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
 
 def should_trigger_alignment(prompt: str) -> bool:
     txt = (prompt or "").strip()
-    if len(txt) < 8 or _SKIP_NOISE_RE.search(txt):
+    min_len = 2 if re.search(r"[\u4e00-\u9fff]", txt) else 8
+    if len(txt) < min_len or _SKIP_NOISE_RE.search(txt):
         return False
     return bool(_TRIGGER_RE.search(txt))
 
@@ -305,10 +314,13 @@ def align_frontier(
     expanded_queries, expand_err = _expand_queries(query, ctx, target, root=root, caller=caller)
 
     # Step 2: Ground against real papers across expanded cross-subfield queries + local KB/frontier.
-    per_q = max(3, min(8, max_papers))
+    max_cap = max(0, int(max_papers))
+    per_q = max(1, min(8, max_cap)) if max_cap > 0 else 0
     by_id: dict[str, dict[str, Any]] = {}
 
     def _add_candidate(item: dict[str, Any], eq: str, default_src: str = "arxiv") -> None:
+        if len(by_id) >= max_cap:
+            return
         pid = rds_frontier.normalize_paper_id(str(item.get("id") or ""))
         if not pid or pid in by_id:
             return
@@ -322,17 +334,29 @@ def align_frontier(
             "matched_query": eq,
         }
 
+    def _pack_items(pack: dict[str, Any] | None) -> list[dict[str, Any]]:
+        if not isinstance(pack, dict):
+            return []
+        return [
+            x for x in (
+                list(pack.get("new_papers") or [])
+                + list(pack.get("unseen") or [])
+                + list(pack.get("already_known") or [])
+            )
+            if isinstance(x, dict)
+        ]
+
     if fetcher is not None:
         for eq in expanded_queries:
             try:
                 pack = fetcher(eq, days=days, max_papers=per_q, project_root=root)
             except Exception:
                 continue
-            for item in (pack.get("unseen") or []) + (pack.get("already_known") or []):
+            for item in _pack_items(pack):
                 _add_candidate(item, eq)
-                if len(by_id) >= max(max_papers, 12):
+                if len(by_id) >= max_cap:
                     break
-            if len(by_id) >= max(max_papers, 12):
+            if len(by_id) >= max_cap:
                 break
     elif allow_network:
         def _fast_arxiv(eq: str) -> tuple[str, list[dict[str, Any]]]:
@@ -350,18 +374,20 @@ def align_frontier(
             for eq, rows in ex.map(_fast_arxiv, expanded_queries):
                 for item in rows:
                     _add_candidate(item, eq)
-                    if len(by_id) >= max(max_papers, 12):
+                    if len(by_id) >= max_cap:
                         break
-        if len(by_id) < 3 and expanded_queries:
+        if len(by_id) < min(3, max_cap) and expanded_queries:
             try:
                 pack = rds_frontier.scan_external_frontier(expanded_queries[0], days=days, max_papers=per_q, project_root=root)
-                for item in (pack.get("unseen") or []) + (pack.get("already_known") or []):
+                for item in _pack_items(pack):
                     _add_candidate(item, expanded_queries[0])
             except Exception:
                 pass
 
     anti_re = rds_frontier.check_anti_reinvention(query, project_root=root)
     for ext in (anti_re.get("external_matches") or [])[:5]:
+        if len(by_id) >= max_cap:
+            break
         pid = rds_frontier.normalize_paper_id(str(ext.get("id") or ""))
         if pid and pid not in by_id:
             by_id[pid] = {
@@ -373,7 +399,7 @@ def align_frontier(
                 "source": "local_frontier",
                 "matched_query": query,
             }
-    candidates = list(by_id.values())[: max(max_papers, 12)]
+    candidates = list(by_id.values())[:max_cap]
 
     # Step 3: Grounded anti-silo synthesis via frontier-worker (strict ID allowlist).
     worker_error = expand_err
@@ -424,41 +450,98 @@ def align_frontier(
             traps_raw = parsed.get("known_traps_to_skip") or []
             weak_raw = parsed.get("prior_weaknesses_and_our_edge") or []
             gap_raw = parsed.get("open_gap_to_win") or parsed.get("originality_audit") or ""
+            rejected_pre: list[str] = []
+
+            def _sanitize_text_ids(txt: str) -> str:
+                def _rep(m: re.Match[str]) -> str:
+                    nid = f"arxiv:{m.group(1)}"
+                    if nid not in by_id:
+                        rejected_pre.append(nid)
+                        return "[unverified-ref]"
+                    return m.group(0)
+                return rds_frontier._ARXIV_ID_RE.sub(_rep, txt or "")
+
+            verified_weaks: list[dict[str, str]] = []
+            for w in weak_raw[:5]:
+                if not (isinstance(w, dict) and str(w.get("weakness") or "").strip() and str(w.get("how_we_beat_it") or "").strip()):
+                    continue
+                raw_wpid = str(w.get("paper_id") or w.get("id") or "").strip()
+                all_ids = [f"arxiv:{m}" for m in rds_frontier._ARXIV_ID_RE.findall(raw_wpid)]
+                if all_ids:
+                    bad_ids = [x for x in all_ids if x not in by_id]
+                    if bad_ids or len(set(all_ids)) != 1:
+                        rejected_pre.extend(bad_ids or all_ids)
+                        continue
+                    wpid = all_ids[0]
+                else:
+                    wpid = rds_frontier.normalize_paper_id(raw_wpid)
+                    if not wpid or wpid not in by_id:
+                        if wpid:
+                            rejected_pre.append(wpid)
+                        continue
+                disp_pid = raw_wpid if (all_ids and raw_wpid.lower().startswith("arxiv:")) else wpid
+                verified_weaks.append({
+                    "paper_id": disp_pid[:40],
+                    "weakness": _trim_clean(_sanitize_text_ids(str(w.get("weakness") or "")), 200),
+                    "how_we_beat_it": _trim_clean(_sanitize_text_ids(str(w.get("how_we_beat_it") or "")), 220),
+                })
+                if len(verified_weaks) >= 3:
+                    break
+            verified_bases: list[dict[str, str]] = []
+            for b in (parsed.get("must_cite_baselines") or [])[:6]:
+                if not (isinstance(b, dict) and b.get("id")):
+                    continue
+                bpid = rds_frontier.normalize_paper_id(str(b.get("id") or ""))
+                src_b = by_id.get(bpid)
+                if src_b is None:
+                    if bpid:
+                        rejected_pre.append(bpid)
+                    continue
+                verified_bases.append({
+                    "id": bpid[:40],
+                    "title": _trim_clean(_sanitize_text_ids(str(src_b.get("title") or b.get("title") or "")), 110),
+                    "venue_year": _trim_clean(_sanitize_text_ids(str(b.get("venue_year") or (src_b.get("date") or "")[:4] or "recent")), 30),
+                    "role": _trim_clean(_sanitize_text_ids(str(b.get("role") or "comparator")), 20),
+                    "why": _trim_clean(_sanitize_text_ids(str(b.get("why") or "")), 200),
+                })
+                if len(verified_bases) >= 4:
+                    break
+            verified_to_save: list[dict[str, Any]] = []
+            seen_save_ids: set[str] = set()
+            for item in (parsed.get("new_papers_to_save") or []):
+                if not isinstance(item, dict):
+                    continue
+                spid = rds_frontier.normalize_paper_id(str(item.get("id") or ""))
+                if not spid or spid not in by_id:
+                    if spid:
+                        rejected_pre.append(spid)
+                    continue
+                if spid in seen_save_ids:
+                    continue
+                seen_save_ids.add(spid)
+                clean_item = {
+                    k: (_sanitize_text_ids(v) if isinstance(v, str) else v)
+                    for k, v in item.items()
+                }
+                verified_to_save.append({**clean_item, "id": spid, "title": _sanitize_text_ids(str(by_id[spid]["title"]))})
             alignment = {
-                "sota_horizon": _trim_clean(str(parsed.get("sota_horizon") or ""), 520),
+                "sota_horizon": _trim_clean(_sanitize_text_ids(str(parsed.get("sota_horizon") or "")), 520),
                 "field_relation": rel,
-                "borrowable_primitives": [_trim_clean(str(x), 280) for x in borrow_raw[:3] if str(x).strip()],
-                "known_traps_to_skip": [_trim_clean(str(x), 260) for x in traps_raw[:2] if str(x).strip()],
-                "prior_weaknesses_and_our_edge": [
-                    {
-                        "paper_id": str(w.get("paper_id") or w.get("id") or "")[:40],
-                        "weakness": _trim_clean(str(w.get("weakness") or ""), 200),
-                        "how_we_beat_it": _trim_clean(str(w.get("how_we_beat_it") or ""), 220),
-                    }
-                    for w in weak_raw[:3]
-                    if isinstance(w, dict) and str(w.get("weakness") or "").strip() and str(w.get("how_we_beat_it") or "").strip()
-                ],
-                "open_gap_to_win": _trim_clean(str(gap_raw), 480),
-                "must_cite_baselines": [
-                    {
-                        "id": str(b.get("id") or "")[:40],
-                        "title": _trim_clean(str(b.get("title") or ""), 110),
-                        "venue_year": str(b.get("venue_year") or "")[:30],
-                        "role": str(b.get("role") or "comparator")[:20],
-                        "why": _trim_clean(str(b.get("why") or ""), 200),
-                    }
-                    for b in (parsed.get("must_cite_baselines") or [])[:4]
-                    if isinstance(b, dict) and b.get("id")
-                ],
-                "unifying_lens": _trim_clean(str(parsed.get("unifying_lens") or ""), 340),
-                "new_papers_to_save": parsed.get("new_papers_to_save") if isinstance(parsed.get("new_papers_to_save"), list) else [],
+                "borrowable_primitives": [_trim_clean(_sanitize_text_ids(str(x)), 280) for x in borrow_raw[:3] if str(x).strip()],
+                "known_traps_to_skip": [_trim_clean(_sanitize_text_ids(str(x)), 260) for x in traps_raw[:2] if str(x).strip()],
+                "prior_weaknesses_and_our_edge": verified_weaks,
+                "open_gap_to_win": _trim_clean(_sanitize_text_ids(str(gap_raw)), 480),
+                "must_cite_baselines": verified_bases,
+                "unifying_lens": _trim_clean(_sanitize_text_ids(str(parsed.get("unifying_lens") or "")), 340),
+                "new_papers_to_save": verified_to_save,
+                "_rejected_pre": rejected_pre,
             }
     if alignment is None:
         alignment = _deterministic_alignment(query, candidates, anti_re)
 
-    # Anti-hallucination hard filter: ONLY papers whose IDs were actually retrieved may be saved.
+    # Anti-hallucination hard filter: ONLY papers whose IDs were actually retrieved may be shown or saved.
     saved_ids: list[str] = []
-    rejected_hallucinated: list[str] = []
+    rejected_hallucinated: list[str] = list(dict.fromkeys(alignment.pop("_rejected_pre", [])))
     if auto_save and not dry_run:
         tgt_file = rds_frontier.default_write_target("frontier", project_root=root, scope="auto", profile=prof)
         for item in (alignment.get("new_papers_to_save") or [])[:5]:
@@ -634,7 +717,7 @@ def hook_frontier_brain(
     if not cfg["enabled"]:
         return "", {}
 
-    root = Path(cwd).resolve()
+    root = Path(rds_workspace.discover_workspace(cwd)["project_root"])
     cache = session_cache if isinstance(session_cache, dict) else {}
     updates: dict[str, Any] = {}
     out_parts: list[str] = []
@@ -643,7 +726,13 @@ def hook_frontier_brain(
     latest_age = _age_seconds(str(latest.get("generated_at") or ""))
     if latest and latest_age is not None and latest_age <= cfg["ttl_hours"] * 3600.0:
         aid = str(latest.get("align_id") or "")
-        if aid and aid != cache.get("seen_align_id"):
+        # Scope + relevance guard: inject cached frontier brief only on research-relevant or continuation prompts (never formatting/VCS/unrelated).
+        q_toks = {t.lower() for t in rds_frontier._TOKEN_RE.findall(str(latest.get("query") or "")) if len(t) >= 3}
+        p_toks = {t.lower() for t in rds_frontier._TOKEN_RE.findall(prompt or "") if len(t) >= 3}
+        unrelated = bool(re.search(r"\b(git\s+(?:status|diff|log|commit|push|pull|add)|typo|spelling|format(?:ting)?|indent|lint|whitespace|rename)\b|(错别字|排版|格式|缩进)", prompt or "", re.I)) and not should_trigger_alignment(prompt)
+        continuation = bool(re.search(r"^\s*(?:继续|下一步|(?:continue|next|proceed|go\s+on)\b)", prompt or "", re.I))
+        relevant = (not unrelated) and (should_trigger_alignment(prompt) or continuation or (bool(q_toks and p_toks) and bool(q_toks & p_toks)))
+        if aid and aid != cache.get("seen_align_id") and relevant:
             brief = format_compact_brief(latest)
             if brief:
                 out_parts.append(brief)

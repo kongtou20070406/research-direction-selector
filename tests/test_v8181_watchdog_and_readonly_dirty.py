@@ -175,6 +175,20 @@ def test_defaults_cli_forwarding_and_openai_http_zero_timeout(tmp_path, monkeypa
     assert rds_profile.DEFAULT_EXEC_TIMEOUT == 1800
     assert rds_profile.DEFAULT_IDLE_TIMEOUT == 300
 
+    # Deep-reasoning models (e.g. o3-pro, deepseek-reasoner, claude-opus-4) must not be sniped at 300s silent CoT,
+    # and explicit `--timeout 0` with default idle_timeout must disable silent kill cleanly.
+    import rds_exec
+    assert rds_exec.is_deep_reasoning_model("openai/o3-pro") is True
+    assert rds_exec.is_deep_reasoning_model("deepseek/deepseek-reasoner") is True
+    assert rds_exec.is_deep_reasoning_model("anthropic/claude-opus-4") is True
+    assert rds_exec.is_deep_reasoning_model("openai/gpt-5-mini") is False
+    assert rds_exec.effective_idle_timeout("openai/o3-pro", 300, 1800) == 1800.0
+    assert rds_exec.effective_idle_timeout("openai/o3-pro", 300, 600) == 900.0
+    assert rds_exec.effective_idle_timeout("openai/o3-pro", 300, 0) is None
+    assert rds_exec.effective_idle_timeout("openai/gpt-5-mini", 300, 0) is None
+    assert rds_exec.effective_idle_timeout("openai/gpt-5-mini", 300, 1800) == 300.0
+    assert rds_exec.effective_idle_timeout("openai/o3-pro", 120, 0) == 120.0
+
     # Verify openai-http converts timeout=0 to idle_timeout instead of passing 0s socket timeout.
     seen_timeouts: list[float | int | None] = []
 

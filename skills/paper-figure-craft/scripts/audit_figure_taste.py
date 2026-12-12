@@ -219,7 +219,28 @@ def _parse_svg_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 _HTML_PAGE_W_RE = re.compile(r"(?:@page\s*\{[^}]*size\s*:|body\s*\{[^}]*width\s*:)\s*([0-9]+(?:\.[0-9]+)?)\s*(cm|mm|in|pt|px)", re.I)
 _HTML_SVG_BLOCK_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.I)
-_HTML_RASTER_CSS_RE = re.compile(r"(?:box-shadow|text-shadow|filter)\s*:\s*(?!none\b)[^;\"}]+|opacity\s*:\s*0(?:\.[0-8]\d*|\.9[0-8]\d*)?\b", re.I)
+_HTML_SHADOW_FILTER_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:box-shadow|text-shadow|filter)\s*:\s*(?!none(?:\s*!important)?\s*(?:[;\"'}]|$))[^\s;\"'}][^;\"'}]*",
+    re.I,
+)
+_HTML_OPACITY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])opacity\s*:\s*([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*(%?)",
+    re.I,
+)
+
+
+def _has_raster_css(no_html_cmt: str) -> bool:
+    cleaned = re.sub(r"/\*[\s\S]*?\*/", "", no_html_cmt)
+    if _HTML_SHADOW_FILTER_RE.search(cleaned):
+        return True
+    for raw_v, pct in _HTML_OPACITY_RE.findall(cleaned):
+        try:
+            v = float(raw_v) / (100.0 if pct else 1.0)
+        except ValueError:
+            continue
+        if 0.0 <= v < 1.0 - 1e-9:
+            return True
+    return False
 _HTML_PAINT_ORDER_RE = re.compile(r"paint-order\s*[:=]\s*[\"']?[^;\"'>]*stroke", re.I)
 
 
@@ -245,7 +266,7 @@ def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     svg_scales: list[float] = []
     has_pattern = False
     has_paint_order = bool(_HTML_PAINT_ORDER_RE.search(no_cmt))
-    has_raster_css = bool(_HTML_RASTER_CSS_RE.search(no_cmt))
+    has_raster_css = _has_raster_css(no_cmt)
     has_gray_text = False
     first_svg_stats: dict[str, Any] = {}
     for m in _HTML_SVG_BLOCK_RE.finditer(no_cmt):

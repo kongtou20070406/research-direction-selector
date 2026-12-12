@@ -194,8 +194,9 @@ def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
                             (detach_note, job_id, observed_pid),
                         )
         return rc
-    if rc == PRELAUNCH_RETRY_CODE and int(job["attempts"] or 0) <= MAX_PRELAUNCH_RETRIES:
-        requeue_note = f"prelaunch transport/start failed ({rc}); auto-requeued ({job['attempts']}/{MAX_PRELAUNCH_RETRIES}): {note}"[:240]
+    prelaunch_fails = int(job["prelaunch_failures"] or 0) if "prelaunch_failures" in job.keys() else 0
+    if rc == PRELAUNCH_RETRY_CODE and prelaunch_fails < MAX_PRELAUNCH_RETRIES:
+        requeue_note = f"prelaunch transport/start failed ({rc}); auto-requeued ({prelaunch_fails + 1}/{MAX_PRELAUNCH_RETRIES}): {note}"[:240]
         stop_broken = False
         with _db(hub_dir) as db:
             with db:
@@ -209,7 +210,7 @@ def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
                 ):
                     changed = db.execute(
                         "UPDATE jobs SET status='queued', session=NULL, account=NULL, allocated_gpu=NULL, "
-                        "runner_pid=NULL, reattach_pending=0, started_at=NULL, last_note=? "
+                        "runner_pid=NULL, reattach_pending=0, started_at=NULL, prelaunch_failures=prelaunch_failures+1, last_note=? "
                         "WHERE id=? AND status='running' AND runner_pid IS ?",
                         (requeue_note, job_id, cur_row["runner_pid"]),
                     ).rowcount
@@ -434,6 +435,8 @@ def _cancel(hub_dir, vault, job_id):
                 "UPDATE jobs SET status='cancelled', runner_pid=NULL, reattach_pending=0, finished_at=?, last_note='cancelled by user' WHERE id=?",
                 (_now(), job_id),
             )
+            if job["allocated_gpu"] == "LOCAL":
+                _release_local_pool_if_idle(db, "LOCAL", hub_dir=hub_dir)
             if act["mark_idle"]:
                 _mark_lease_idle(db, job["session"])
             elif act["retire_lease"]:
@@ -736,9 +739,7 @@ def _warm(args, hub_dir, vault):
 
 def main(argv=None):
     args = _parser().parse_args(argv)
-    root = (getattr(args, "hub_dir", None) or os.environ.get("COLAB_HUB_DIR")
-            or rds_profile.profile_str("colab_hub_dir", "") or Path.home() / ".colab-hub")
-    hub_dir = Path(root).expanduser().resolve()
+    hub_dir = rds_profile.resolve_colab_hub_dir(getattr(args, "hub_dir", None))
     _redirect_log_file(hub_dir, args)
     vault = _resolve_vault(getattr(args, "vault", None))
     try:

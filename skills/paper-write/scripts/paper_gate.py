@@ -345,6 +345,34 @@ def save_autofixes(paper: Path, changed: list[Src], edits: list[dict]) -> Path:
     return receipt
 
 
+def run_readonly_checks(paper: Path, *, no_sorry: bool = False) -> tuple[list[str], list[str], dict]:
+    """Run read-only deterministic gate + formal checks for `rds verify` (shared SSOT with `run_gate`)."""
+    paper = paper.resolve()
+    cfg = load_config(paper)
+    srcs, rep = load_sources(paper, cfg), Report()
+    disc_tex = len([p for p in paper.rglob("*.tex") if ".gate_cache" not in p.parts])
+    if not srcs:
+        rep.errors.append(
+            f"no LaTeX source files matched default scope under {paper} "
+            f"(discovered {disc_tex} nested .tex; pass the manuscript dir or configure paper_gate.json)"
+        )
+    check_refs_and_cites(paper, srcs, rep)
+    check_tex_syntax_and_host_leaks(srcs, rep)
+    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not no_sorry)
+    errors = [f"gate: {e}" for e in rep.errors]
+    warnings = [f"gate: {w}" for w in rep.warnings]
+    b_path, b_err = manuscript_formal.discover_bindings_path(paper, cfg=cfg)
+    if b_err:
+        errors.append(f"formal: {b_err}")
+    f_errs, f_stats = manuscript_formal.verify_manuscript(paper, b_path, allow_placeholders=not no_sorry, no_sorry=no_sorry)
+    errors.extend(f"formal: {e}" for e in f_errs)
+    warnings.extend(f"formal: {w}" for w in (f_stats.get("warnings") or []))
+    f_stats = dict(f_stats)
+    f_stats["checked_files"] = len(srcs)
+    f_stats["discovered_tex"] = disc_tex
+    return errors, warnings, f_stats
+
+
 def run_gate(paper: Path, args: argparse.Namespace) -> int:
     paper = paper.resolve()
     cfg = load_config(paper, args.config)
@@ -364,7 +392,12 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
     check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not args.no_sorry)
 
     if args.no_sorry or args.milestone:
-        f_errs, f_stats = manuscript_formal.verify_manuscript(paper, allow_placeholders=not args.milestone, no_sorry=bool(args.no_sorry))
+        b_path, b_err = manuscript_formal.discover_bindings_path(paper, cfg=cfg)
+        if b_err:
+            rep.errors.append(f"formal: {b_err}")
+        f_errs, f_stats = manuscript_formal.verify_manuscript(
+            paper, b_path, allow_placeholders=not args.milestone, no_sorry=bool(args.no_sorry),
+        )
         rep.errors.extend(f"formal: {e}" for e in f_errs)
         rep.warnings.extend(f"formal: {w}" for w in (f_stats.get("warnings") or []))
 
@@ -377,13 +410,36 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
             try:
                 import layout_audit
 
-                lres = layout_audit.audit_pdf(main_pdf, render_dir=(paper / ".gate_cache" / "layout_preview") if args.render_pages else None)
-                for err in (lres.get("errors") or []):
-                    rep.errors.append(f"layout: {err}")
-                for w in (lres.get("warnings") or []):
-                    rep.warnings.append(f"layout: {w}")
+                lres = layout_audit.audit_pdf(
+                    main_pdf,
+                    venue=str(cfg.get("venue") or "arxiv"),
+                    page_limit=cfg.get("page_limit"),
+                    render_dir=(paper / ".gate_cache" / "layout_preview") if args.render_pages else None,
+                )
+                if isinstance(lres, list):
+                    for idx, item in enumerate(lres):
+                        if not isinstance(item, dict):
+                            rep.errors.append(f"layout check returned malformed item #{idx}: {type(item).__name__}")
+                            continue
+                        sev = str(item.get("severity") or "warning").lower()
+                        kind = str(item.get("kind") or "LAYOUT").strip()
+                        msg = str(item.get("message") or "").strip()
+                        line = f"layout: {kind} {msg}".strip()
+                        (rep.errors if sev == "error" else rep.warnings).append(line)
+                elif isinstance(lres, dict):
+                    errs = list(lres.get("errors") or [])
+                    for err in errs:
+                        rep.errors.append(f"layout: {err}")
+                    for w in (lres.get("warnings") or []):
+                        rep.warnings.append(f"layout: {w}")
+                    if lres.get("ok") is False and not errs:
+                        rep.errors.append("layout check returned ok=false without details")
+                else:
+                    rep.errors.append(f"layout check returned unexpected type: {type(lres).__name__}")
             except Exception as exc:
-                rep.warnings.append(f"layout check skipped: {exc}")
+                rep.errors.append(f"layout check failed (incomplete): {exc}")
+        else:
+            rep.errors.append(f"layout check requested/milestone requires compiled PDF but not found: {main_pdf.name}")
 
     if (args.verify_bib or (args.milestone and not args.no_verify_bib)):
         bibs = [b for b in sorted(paper.rglob("*.bib")) if ".gate_cache" not in b.parts]
@@ -424,8 +480,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--render-pages", action="store_true")
     ap.add_argument("--verify-bib", action="store_true")
     ap.add_argument("--no-verify-bib", action="store_true")
-    ap.add_argument("--no-chktex", action="store_true")
-    ap.add_argument("--no-deliver", action="store_true")
     ap.add_argument("--check-bundle", type=Path, default=None)
     ap.add_argument("--polish-diff", default=None, metavar="GIT_REF")
     ap.add_argument("--rebuttal", type=Path, default=None, help="Run deterministic QA on a rebuttal Markdown/text file")

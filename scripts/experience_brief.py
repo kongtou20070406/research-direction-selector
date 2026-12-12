@@ -21,6 +21,7 @@ import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
+import rds_workspace  # noqa: E402
 
 MAX_CHARS = 1800
 _KB_STATEMENT_LIMIT = 340
@@ -44,11 +45,7 @@ def _first_lines(path: Path, max_lines: int = 8, max_chars: int = 420) -> str:
 
 
 def _detect_project_root(cwd: Path) -> Path:
-    cur = cwd.resolve()
-    for cand in (cur, *cur.parents):
-        if any((cand / m).exists() for m in ("GOAL.md", "BELIEFS.md", "NOTEBOOK.md", "program.json", ".agents", ".rds")):
-            return cand
-    return cur
+    return Path(rds_workspace.discover_workspace(cwd)["project_root"])
 
 
 def _extract_optin_brief_status(root: Path) -> str:
@@ -143,9 +140,10 @@ def build_brief(
             tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan --days 90`")
         sections.append("前沿时间线\n" + "\n".join(tl_lines))
 
-    # 3-file human surface (GOAL.md / BELIEFS.md or NOTEBOOK.md / RESULTS.json)
+    # 3-file human surface (GOAL.md / BELIEFS.md + NOTEBOOK.md / RESULTS.json)
     belief_file = root / "BELIEFS.md" if (root / "BELIEFS.md").is_file() else root / "NOTEBOOK.md"
     nb = _first_lines(belief_file, max_lines=6, max_chars=360)
+    nb_secondary = _first_lines(root / "NOTEBOOK.md", max_lines=4, max_chars=240) if (root / "BELIEFS.md").is_file() and (root / "NOTEBOOK.md").is_file() else ""
     if nb:
         lbl = str(prof.get("notebook_label") or "BELIEFS / NOTEBOOK")
         sections.append(f"{lbl}\n{nb}")
@@ -189,24 +187,38 @@ def build_brief(
             except ValueError:
                 prev = {}
         cur_sig = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
-        anchor_sigs = [f"{a.get('source','')}:{a['id']}" for a in anchors]
+        anchor_sigs = [
+            f"{a.get('source','')}:{a['id']}:{hashlib.sha256(str(a.get('statement') or '').encode('utf-8')).hexdigest()[:8]}"
+            for a in anchors
+        ]
         fresh_sig = fresh.get("summary_line") or ""
-        if delta_only and prev.get("sig") == cur_sig:
+        nb_combined = f"{nb}\n---\n{nb_secondary}" if nb_secondary else nb
+        nb_sig = hashlib.sha256(nb_combined.encode("utf-8")).hexdigest()[:12] if nb_combined else ""
+        tl_blob = "\n".join(tl_lines) if (tl_events or fr_meta.get("stale") or dig_line) else ""
+        tl_sig = hashlib.sha256(tl_blob.encode("utf-8")).hexdigest()[:12] if tl_blob else ""
+        cache_obj = {"sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig, "nb_sig": nb_sig, "tl_sig": tl_sig}
+        if delta_only and prev.get("sig") == cur_sig and prev.get("nb_sig") == nb_sig and prev.get("anchors") == anchor_sigs:
             return ""
         if delta_only and prev:
             delta_parts: list[str] = []
             if fresh_sig and fresh_sig != prev.get("fresh_sig"):
                 delta_parts.append(f"- [台账过期告警] {fresh_sig}")
-            new_anchors = [a for a in anchors if f"{a.get('source','')}:{a['id']}" not in set(prev.get("anchors") or [])]
+            if nb_sig and nb_sig != prev.get("nb_sig"):
+                shown_nb = (nb_secondary or nb)[:260]
+                delta_parts.append(f"- [BELIEFS/NOTEBOOK 更新] {shown_nb}")
+            if tl_sig and tl_sig != prev.get("tl_sig"):
+                delta_parts.append(f"- [前沿时间线更新] {tl_blob.splitlines()[0][:200]}")
+            prev_anc_set = set(prev.get("anchors") or [])
+            new_anchors = [a for a, sig in zip(anchors, anchor_sigs) if sig not in prev_anc_set]
             for a in new_anchors:
                 src_pfx = f"{a['source']}:" if a.get("source") else ""
                 meta = f"{a['kind']} · {a['date']}" if a.get("date") else a["kind"]
                 delta_parts.append(f"- {src_pfx}{a['id']} [{meta}] {a['statement']}")
-            cfile.write_text(json.dumps({"sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig}, ensure_ascii=False), encoding="utf-8")
+            cfile.write_text(json.dumps(cache_obj, ensure_ascii=False), encoding="utf-8")
             if not delta_parts:
                 return ""
             return delta_hdr + "\n" + "\n".join(delta_parts)
-        cfile.write_text(json.dumps({"sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig}, ensure_ascii=False), encoding="utf-8")
+        cfile.write_text(json.dumps(cache_obj, ensure_ascii=False), encoding="utf-8")
 
     return f"{title}\n\n{body}"
 

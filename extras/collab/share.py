@@ -12,6 +12,7 @@ from datetime import date
 from hashlib import file_digest, sha256
 import json
 import os
+import re
 from pathlib import Path
 
 
@@ -20,6 +21,24 @@ TEXT_SUFFIXES = {".md", ".json", ".jsonl", ".lean", ".csv", ".txt",
 MANIFEST = "MANIFEST.json"
 CHANGELOG = "CHANGES.md"
 TITLE = "# 共享进展"
+_PRIVACY_PATTERNS = (
+    ("local_home_path", re.compile(r"(?:[A-Za-z]:[/\\]{1,4}U" + r"sers[/\\]{1,4}[^/\s\\\"']+|/U" + r"sers/[A-Za-z0-9._-]+/|/ho" + r"me/[A-Za-z0-9._-]+/)")),
+    ("api_secret_token", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._-]{24,})\b")),
+)
+
+
+def scan_privacy_leaks(name: str, data: bytes) -> list[str]:
+    """Detect local host home paths (including JSON-escaped backslashes) or secret tokens before publishing."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    variants = (text, text.replace("\\\\", "\\"))
+    hits: list[str] = []
+    for label, rx in _PRIVACY_PATTERNS:
+        if any(rx.search(v) for v in variants):
+            hits.append(f"{name}: privacy leak ({label})")
+    return hits
 
 
 def changes(old, new) -> list[str]:
@@ -137,20 +156,33 @@ def export(program_path, project_root, shared_dir, today, max_bytes=1_000_000,
     seen = set()
     evidence_dir = destination / "evidence"
     keep = set()
-    for claim in current.get("claims", []):
-        if claim["status"] not in {"supported", "refuted"}:
-            continue
-        for reference in (*claim.get("evidence", []), *claim.get("refuted_by", [])):
-            relative = _relative_path(reference)
-            if relative is None or relative in seen:
+    def _iter_evidence_refs():
+        for claim in current.get("claims", []):
+            if str(claim.get("status") or "").lower() not in {"supported", "refuted"}:
                 continue
-            seen.add(relative)
-            data, reason = _evidence(root, relative, max_bytes)
-            if reason:
-                skipped.append({"path": reference, "reason": reason})
-            else:
-                files[Path("evidence") / relative] = data
-                keep.add(evidence_dir / relative)
+            yield from (*claim.get("evidence", []), *claim.get("refuted_by", []))
+        for prop in current.get("propositions", []):
+            if str(prop.get("status") or "").lower() not in {"confirmed", "falsified"}:
+                continue
+            ev = prop.get("evidence") or []
+            if isinstance(ev, str):
+                ev = [ev]
+            elif isinstance(ev, dict):
+                ev = [ev.get("path", "")]
+            for item in ev:
+                yield item.get("path", "") if isinstance(item, dict) else item
+
+    for reference in _iter_evidence_refs():
+        relative = _relative_path(reference)
+        if relative is None or relative in seen:
+            continue
+        seen.add(relative)
+        data, reason = _evidence(root, relative, max_bytes)
+        if reason:
+            skipped.append({"path": reference, "reason": reason})
+        else:
+            files[Path("evidence") / relative] = data
+            keep.add(evidence_dir / relative)
 
     log_path = destination / CHANGELOG
     old_log = log_path.read_text(encoding="utf-8-sig") if log_path.exists() else ""
@@ -161,6 +193,22 @@ def export(program_path, project_root, shared_dir, today, max_bytes=1_000_000,
     if old_log:
         log += "\n\n" + old_log
 
+    manifest = {
+        "date": str(today), "program": current["program"], "max_bytes": max_bytes,
+        "files": {path.as_posix(): sha256(data).hexdigest() for path, data in files.items()},
+        "skipped": skipped,
+    }
+    larger_files = {path.as_posix(): len(data) for path, data in files.items() if len(data) > max_bytes}
+    if larger_files:
+        manifest["file_size_limits"] = larger_files
+    manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2)
+
+    privacy_hits = [hit for rel, data in files.items() for hit in scan_privacy_leaks(rel.as_posix(), data)]
+    privacy_hits.extend(scan_privacy_leaks(CHANGELOG, (log + "\n").encode("utf-8")))
+    privacy_hits.extend(scan_privacy_leaks(MANIFEST, (manifest_text + "\n").encode("utf-8")))
+    if privacy_hits:
+        raise ValueError("Refusing share export due to privacy leaks: " + "; ".join(privacy_hits[:5]))
+
     _prune_evidence(evidence_dir, keep)
     destination.mkdir(parents=True, exist_ok=True)
     for relative, data in files.items():
@@ -169,17 +217,7 @@ def export(program_path, project_root, shared_dir, today, max_bytes=1_000_000,
             raise ValueError(f"Linked output path: {relative.as_posix()}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-
-    manifest = {
-        "date": str(today), "program": current["program"], "max_bytes": max_bytes,
-        "files": {path.as_posix(): sha256(data).hexdigest() for path, data in files.items()},
-        "skipped": skipped,
-    }
-    # Program and extra files are copied whole, even when they exceed the evidence cap.
-    larger_files = {path.as_posix(): len(data) for path, data in files.items() if len(data) > max_bytes}
-    if larger_files:
-        manifest["file_size_limits"] = larger_files
-    for name, contents in ((CHANGELOG, log), (MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))):
+    for name, contents in ((CHANGELOG, log), (MANIFEST, manifest_text)):
         target = destination / name
         if _linked(target):
             raise ValueError(f"Linked output path: {name}")
@@ -215,7 +253,12 @@ def check_shared(shared_dir) -> list[str]:
                 problems.append(f"{name}: too large")
             if file_digest(stream, "sha256").hexdigest() != expected:
                 problems.append(f"{name}: sha256 mismatch")
+        problems.extend(scan_privacy_leaks(name, path.read_bytes()))
 
+    for meta_name in (MANIFEST, CHANGELOG):
+        meta_path = destination / meta_name
+        if meta_path.is_file():
+            problems.extend(scan_privacy_leaks(meta_name, meta_path.read_bytes()))
     allowed = set(files) | {MANIFEST, CHANGELOG}
     for directory, filenames in _tree(destination, ignore_git=True):
         for filename in sorted(filenames):

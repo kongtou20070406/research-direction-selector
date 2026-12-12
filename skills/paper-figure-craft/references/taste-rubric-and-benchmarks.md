@@ -11,7 +11,7 @@
 | 3 | `overlap:` / `text_on_mark:` | Colliding text bboxes (`.svg` / `.html` / sibling `.pdf`), coincident `.tex`/`.py` placements, or strokes/shapes crossing un-haloed labels in `render_html_svg.py` |
 | 4 | `ascii_math:` | Raw `<=`, `>=`, `!=`, `->`, `<-`, `=>`, `R^2`, `W_kv`, `L_CE`, `h_t`, `z_hat` outside math mode in `.py`/`.tex`/`.svg`/`.html` |
 | 5 | `aspect_mismatch:` / `dejavu_font:` / `low_contrast_gray_text:` | `imshow(..., aspect="auto")` on non-heatmap images; explicit `DejaVu Sans`; washed-out `#64748B` / `#5C6573` gray text |
-| 6 | `svg_pattern_raster:` / `svg_paint_order_type3:` / `raster_css:` | `.html`/`.svg` using `<pattern>` (rasterizes in PDF), `paint-order: stroke` on `<text>` (Type 3 font), or `box-shadow`/`filter`/`opacity<1` |
+| 6 | `svg_pattern_raster:` / `svg_paint_order_type3:` / `raster_css:` | `.html`/`.svg` using `<pattern>` (rasterizes in PDF), `paint-order: stroke` on `<text>` (Type 3 font), or HTML CSS `box-shadow`/`filter`/group `opacity<1` (native vector SVG `fill-opacity`/`stroke-opacity` and gradients are allowed) |
 | 7 | `topology_missing:` / `blank_canvas:` | Required `# @topology:` / `% @topology:` / `<!-- @topology: -->` / `--topology-spec` stage absent from labels, or blank PNG (`std < 1.0`) |
 | 8 | `type3_font:` / `multipage_pdf:` / `pdf_metadata_leak:` / `locale_font_leak:` | Sibling `.pdf` has `>1` page, Type 3 bitmap fonts, leaked generator/`Author`/host-path metadata, or OS CJK fallback font on English figures (`--allow-cjk` exempts Chinese figures) |
 

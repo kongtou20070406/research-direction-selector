@@ -239,9 +239,11 @@ def run_cache_dir(base_dir: Path) -> Path:
 
 
 def make_run_dir(base_dir: Path, prefix: str) -> Path:
-    """Create a timestamped output directory under `.gate_cache/rds_runs/`."""
+    """Create a collision-free timestamped output directory under `.gate_cache/rds_runs/`."""
+    import uuid
+
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    out = run_cache_dir(base_dir) / f"{prefix}_{ts}"
+    out = run_cache_dir(base_dir) / f"{prefix}_{ts}_{uuid.uuid4().hex[:6]}"
     out.mkdir(parents=True, exist_ok=True)
     return out
 

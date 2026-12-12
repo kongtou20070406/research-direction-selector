@@ -36,11 +36,11 @@ Before coding any Type I figure, write a **Topology Contract** matching `forward
 
 - **Type I -> HTML/SVG (`scripts/render_html_svg.py`) or LaTeX Ti*k*Z (`scripts/render_tikz.py`)**: Never Matplotlib `FancyBboxPatch`. Start from `templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html` and enforce **5 mandatory vector constraints**:
   1. **1:1 `pt` `viewBox`**: Keep printed text `>= 7.0 pt` primary (`>= 5.5 pt` subscripts/dense micro-labels); `render_html_svg.py` probes `getScreenCTM()` printed sizes.
-  2. **Zero PDF rasterizers**: Ban SVG `<pattern>` (use `<clipPath>` + parallel `<line>` elements), CSS `opacity < 1`, `box-shadow`, `text-shadow`, and `filter`—all force Chromium Skia to emit raster `/Image` streams.
+  2. **Zero PDF rasterizers (keep native vector depth)**: Ban SVG `<pattern>` (use `<clipPath>` + parallel `<line>` elements), HTML CSS group `opacity < 1`, `box-shadow`, `text-shadow`, and `filter`—all force Chromium Skia to emit raster `/Image` streams. Native SVG `fill-opacity`/`stroke-opacity` and vector `<linearGradient>`/`<radialGradient>` remain pure vectors and are encouraged for subtle figure-ground depth (see [scientific-aesthetics-and-exemplars.md](scientific-aesthetics-and-exemplars.md)).
   3. **Zero Type-3 bitmap fonts**: Ban SVG `paint-order: stroke` on `<text>`; put a solid white `<rect>` behind labels crossing lines (tag `data-rds-halo="1"`).
   4. **Zero raw code identifiers or ASCII math**: Replace `W_kv`, `L_CE`, `grad_accum`, `<=`, `->` with typeset italic serif math (`<tspan class="m">` / `--katex`) or concise English nouns.
   5. **Visual cleanliness**: `0` text/KPI stickers inside RGB frames, `<= 1` legend (prefer direct labels or a frameless bottom swatch bar), `0` decorative icons/emojis/shadows/card-in-card nesting, `<= 3` hue families, white ground (`>= 72%` white on clean schematics).
-- **Type II / III -> Matplotlib (`templates/mpl_nature_style.py`)**: `pdf.fonttype=42`, `save_clean_pdf()` overlap assertion, never `DejaVu Sans`, pure `#000000` ink, one card from [palettes-and-typography.md](palettes-and-typography.md).
+- **Type II / III -> Matplotlib (`templates/mpl_nature_style.py`)**: `pdf.fonttype=42`, `save_clean_pdf()` overlap assertion, never `DejaVu Sans`, pure `#000000` ink, one card from [palettes-and-typography.md](palettes-and-typography.md). For 3D physical manifolds or spatial surfaces, preserve the 3D Hero with `shade_surface_3d()` + `style_3d_manifold_axes()` (`rasterized=True, dpi=450` on the shaded surface only; vector axes, drop-lines, trajectories, and text) rather than flattening into 2D curves.
 
 ## Stage 4: Closed Loop (`v1 -> v2 -> v3`, Stop Early Once Clean)
 

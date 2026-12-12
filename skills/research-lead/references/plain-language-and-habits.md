@@ -38,7 +38,9 @@ Used by the main session in chat (never buried in an auxiliary file) at directio
 - When no human decision is needed (`暂无需拍板`), compress the update to **3–5 lines (`<= 180` chars)**: 1-line conclusion + core numbers + what is running and when it reports back.
 - Use standard ML vocabulary (`RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) directly instead of verbose 10-char Chinese translations; ban only private codenames and unexplained jargon.
 
-**Decision-option contract (no phantom "建议选 A"):**
+**Decision-option contract & proactive judgment (no phantom "建议选 A", no sunk-cost hoarding):**
+- Lead with your clearest substantive call and rationale before being asked—including recommending deleting an unnecessary component or experiment outright from the paper instead of parking dead tricks in an ablation table. Push back with data when you disagree; never hedge into timid menus waiting for the researcher to make the tough cut.
+- Drop empty agreement openers, pitch-deck/marketing copy (e.g., `主视觉 C 位`, `1 秒看懂`, `彻底撑开`), uniform bold-colon bullet templates, and defensive parenthetical glosses at the end of every sentence; state geometry, mechanism, and numbers directly.
 - Whenever asking the researcher to decide, list every concrete option (`A:` / `B:`, 1 line each: exact technical lever, compute/time cost, and pass/falsify number or tradeoff) and mark which one you recommend.
 - Bad: `下一步（建议选 A，先加训小模型）` with no `A:` or `B:` listed.
 - Good: `下一步二选一（建议选 A）：A：本地 5090 补局部短卷积并把小模型加训到 6000 步（约 6 分钟），看 8/12 跳能否过 85% 且 σ_max > 1.0；B：直接上 50M 跑 L4 对照（约 2 小时），承担底层瓶颈未清的风险。`
@@ -110,9 +112,9 @@ Plain language cuts **engineering noise** (terminal logs, retries, path hunting,
 
 ---
 
-## 4. Machine-Draft Habits to Avoid
+## 4. Three-Tier Prose Audit & Machine-Draft Habits (`scripts/plain_check.py`)
 
-Derived in `ml-paper-audit` by diffing a 24,000-word machine-written draft against human ML papers, and checked mechanically by `scripts/plain_check.py --mode prose`:
+`scripts/plain_check.py --mode prose` builds 4 line-preserving views (prose, stat, link, sections; auto-detecting LaTeX vs plain/Markdown so plain `%` is never stripped) and separates **actionable blockers/warnings** (structure clichés, rigid contribution templates, acronym inflation, cadence runs, AI buzzwords, booster density, unsupported `significantly`, evasive spin, ACL ARR `Limitations` & anonymity) from **advisory `nit` habits (`H01–H28`)** derived in `ml-paper-audit` by diffing a 24,000-word machine-written draft against human ML papers:
 
 | # | Avoid | Use instead |
 |---|---|---|

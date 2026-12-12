@@ -101,26 +101,44 @@ def rollup_propositions(prog: dict) -> dict:
                 "reason": str(pr.get("unproven_reason") or ("legacy_partial" if raw_st == "partial" else "untested")),
                 "next_probe": str(pr.get("next_probe") or "run minimal diagnostic probe or increase n"),
             })
-        if norm_st in ("open", "active") and not children[pid]:
-            deps = [str(d) for d in (pr.get("depends_on") or [])]
-            if all(normalize_status((by_id.get(d) or {}).get("status")) == "confirmed" for d in deps):
-                ready_leaves.append(pid)
 
     parent_rollups: dict[str, str] = {}
-    for pid, ch in children.items():
-        if not ch:
-            continue
-        ch_states = {normalize_status(by_id[c].get("status")) for c in ch}
+
+    def _eff_state(pid: str, seen: set[str]) -> str:
+        if pid in parent_rollups:
+            return parent_rollups[pid]
+        ch = children.get(pid) or []
+        if not ch or pid in seen:
+            return normalize_status((by_id.get(pid) or {}).get("status"))
+        nxt_seen = seen | {pid}
+        ch_states = {_eff_state(c, nxt_seen) for c in ch if c in by_id}
+        if not ch_states:
+            return normalize_status((by_id.get(pid) or {}).get("status"))
         if ch_states == {"confirmed"}:
-            parent_rollups[pid] = "confirmed"
+            res_st = "confirmed"
         elif "falsified" in ch_states and not (ch_states & {"open", "active", "unproven"}):
-            parent_rollups[pid] = "falsified"
+            res_st = "falsified"
         elif "unproven" in ch_states or ("confirmed" in ch_states and (ch_states & {"open", "active"})):
-            parent_rollups[pid] = "unproven"
+            res_st = "unproven"
+        elif ch_states & {"open", "active"}:
+            res_st = "open"
         elif ch_states == {"out_of_domain"}:
-            parent_rollups[pid] = "out_of_domain"
+            res_st = "out_of_domain"
         else:
-            parent_rollups[pid] = normalize_status(by_id[pid].get("status"))
+            res_st = normalize_status(by_id[pid].get("status"))
+        parent_rollups[pid] = res_st
+        return res_st
+
+    for pid in sorted(children):
+        if children[pid]:
+            _eff_state(pid, set())
+
+    for pid, pr in by_id.items():
+        norm_st = normalize_status(pr.get("status"))
+        if norm_st in ("open", "active") and not children[pid]:
+            deps = [str(d) for d in (pr.get("depends_on") or [])]
+            if all(_eff_state(d, set()) == "confirmed" for d in deps):
+                ready_leaves.append(pid)
 
     return {
         "north_star": extract_north_star_text(prog),
@@ -172,11 +190,22 @@ def propose_claim(
     return "added", f"{cid} -> {target}", new
 
 
+_EVIDENCE_FILE_EXTS = (".json", ".jsonl", ".md", ".csv", ".tsv", ".tex", ".pdf", ".py", ".log", ".yaml", ".yml", ".txt")
+
+
+def _looks_like_file_ref(ev: str) -> bool:
+    s = (ev or "").strip()
+    if not s or s.startswith(("http://", "https://", "arxiv:", "doi:")):
+        return False
+    low = s.lower()
+    return low.endswith(_EVIDENCE_FILE_EXTS) or s.startswith(("./", "../", ".\\", "..\\"))
+
+
 def check_program(path: Path, *, root: Path | None = None) -> dict:
-    """Validate program.json north star, four-state statuses (with legacy compatibility), DAG, and evidence refs."""
-    del root
+    """Validate program.json north star, four-state statuses, parent tree & depends_on DAG, and file evidence refs."""
     if not path.is_file():
         return {"ok": False, "errors": [f"program file not found: {path}"]}
+    eff_root = (root or path.parent).expanduser().resolve()
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except ValueError as exc:
@@ -194,6 +223,7 @@ def check_program(path: Path, *, root: Path | None = None) -> dict:
 
     ids: set[str] = set()
     deps: dict[str, list[str]] = {}
+    parents: dict[str, str] = {}
     for idx, pr in enumerate(props):
         if not isinstance(pr, dict):
             errors.append(f"propositions[{idx}] must be an object")
@@ -212,31 +242,79 @@ def check_program(path: Path, *, root: Path | None = None) -> dict:
             norm_st = normalize_status(raw_st)
             if raw_st in LEGACY_STATUS_MAP:
                 warnings.append(f"{pid}: legacy status {raw_st!r} (migrate to {norm_st!r} via `rds migrate`)")
-            if norm_st in ("confirmed", "falsified") and not (pr.get("evidence") or pr.get("result") or pr.get("claims")):
+            raw_ev_field = pr.get("evidence")
+            ev_items: list[str] = []
+            if isinstance(raw_ev_field, list):
+                for item in raw_ev_field:
+                    s_it = str(item.get("path") or "").strip() if isinstance(item, dict) else ("" if item is None else str(item).strip())
+                    if not s_it:
+                        errors.append(f"{pid}: empty evidence item in `evidence` list")
+                    else:
+                        ev_items.append(s_it)
+            elif isinstance(raw_ev_field, dict):
+                s_it = str(raw_ev_field.get("path") or "").strip()
+                if not s_it:
+                    errors.append(f"{pid}: evidence object missing non-empty `path`")
+                else:
+                    ev_items.append(s_it)
+            elif isinstance(raw_ev_field, str) and raw_ev_field.strip():
+                ev_items.append(raw_ev_field.strip())
+            if norm_st in ("confirmed", "falsified") and not (ev_items or pr.get("result") or pr.get("claims")):
                 errors.append(f"{pid}: status={raw_st} requires non-empty `evidence`, `result`, or `claims`")
+            for ev_s in ev_items:
+                if _looks_like_file_ref(ev_s):
+                    ep = Path(ev_s)
+                    found_ev = ep.exists() if ep.is_absolute() else ((eff_root / ep).exists() or (path.parent / ep).exists())
+                    if not found_ev:
+                        errors.append(f"{pid}: missing evidence file {ev_s!r} under {eff_root}")
         deps[pid] = [str(d) for d in (pr.get("depends_on") or [])]
+        par = str(pr.get("parent") or "").strip()
+        if par:
+            parents[pid] = par
+
+    for pid, par in parents.items():
+        if par not in ids:
+            errors.append(f"{pid}: unknown parent proposition {par!r}")
+    for pid in sorted(parents):
+        ancestors: set[str] = set()
+        seen_p: set[str] = {pid}
+        cur = parents.get(pid)
+        while cur:
+            if cur in seen_p:
+                errors.append(f"parent cycle involving {pid} -> {cur}")
+                break
+            ancestors.add(cur)
+            seen_p.add(cur)
+            cur = parents.get(cur)
+        for d in deps.get(pid, []):
+            if d in ancestors:
+                errors.append(f"mixed parent/depends_on deadlock: child {pid} depends_on ancestor {d}")
 
     for pid, dlist in deps.items():
         for d in dlist:
             if d not in ids:
                 errors.append(f"{pid}: unknown depends_on target {d!r}")
+    unified: dict[str, list[str]] = {pid: list(deps.get(pid, [])) for pid in ids}
+    for child_id, par_id in parents.items():
+        if par_id in unified and child_id not in unified[par_id]:
+            unified[par_id].append(child_id)
     visiting: set[str] = set()
     visited: set[str] = set()
 
     def _dfs(node: str) -> None:
         if node in visiting:
-            errors.append(f"dependency cycle involving {node}")
+            errors.append(f"dependency/hierarchy cycle deadlock involving {node}")
             return
         if node in visited:
             return
         visiting.add(node)
-        for nxt in deps.get(node, []):
-            if nxt in deps:
+        for nxt in unified.get(node, []):
+            if nxt in unified:
                 _dfs(nxt)
         visiting.remove(node)
         visited.add(node)
 
-    for pid in sorted(deps):
+    for pid in sorted(unified):
         _dfs(pid)
 
     return {"ok": not errors, "propositions": len(ids), "errors": errors, "warnings": warnings}
@@ -337,17 +415,16 @@ def _compute_eval_hashes(eval_files: list[Path] | None, root: Path) -> tuple[dic
     if not eval_files:
         return {}, None
     hashes: dict[str, str] = {}
-    parts: list[str] = []
     for ef in eval_files:
         p = ef if ef.is_absolute() else (root / ef)
         p = p.resolve()
         if not p.is_file():
             raise FileNotFoundError(f"eval_file not found: {p}")
-        rel = p.relative_to(root).as_posix() if root in p.parents else p.name
-        h = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
-        hashes[rel] = h
-        parts.append(f"{rel}:{h}")
-    combined = hashlib.sha256("+".join(sorted(parts)).encode("utf-8")).hexdigest()[:16]
+        rel = p.relative_to(root).as_posix() if root in p.parents else p.as_posix()
+        if rel not in hashes:
+            hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    parts = [f"{rel}:{h}" for rel, h in sorted(hashes.items())]
+    combined = hashlib.sha256("+".join(parts).encode("utf-8")).hexdigest()
     return hashes, combined
 
 
@@ -368,13 +445,16 @@ def seal_run_spec(
     goal_link: str = "",
     intent: str = "ceiling_lift",
     expected_lift: str = "",
+    force: bool = False,
 ) -> dict:
-    """Write an immutable pre-run contract (`run_spec.sealed.json` + SHA-256), replacing manual markdown cards."""
+    """Write an immutable pre-run contract (`run_spec.sealed.json` + SHA-256), refusing silent overwrite unless `force=True`."""
     if not pass_line.strip() or not falsify_line.strip():
         raise ValueError("seal_run_spec requires non-empty pass_line and falsify_line")
     eff_intent = (intent or "ceiling_lift").strip().lower()
     if eff_intent not in VALID_RUN_INTENTS:
         raise ValueError(f"invalid intent {intent!r}; expected one of {VALID_RUN_INTENTS}")
+    spec_path = out_dir / "run_spec.sealed.json"
+    sha_path = out_dir / "run_spec.sealed.json.sha256"
     root = (repo_root or Path.cwd()).resolve()
     commit, dirty = _git_head_info(root)
     eval_map, eval_hash = _compute_eval_hashes(eval_files, root)
@@ -385,6 +465,7 @@ def seal_run_spec(
         "sealed_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": commit,
         "git_dirty": dirty,
+        "repo_root": str(root),
         "eval_hash": eval_hash,
         "eval_files": eval_map,
         "pass_line": pass_line.strip(),
@@ -398,15 +479,46 @@ def seal_run_spec(
     blob = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
     out_dir.mkdir(parents=True, exist_ok=True)
-    spec_path = out_dir / "run_spec.sealed.json"
-    sha_path = out_dir / "run_spec.sealed.json.sha256"
-    spec_path.write_text(blob, encoding="utf-8")
-    sha_path.write_text(digest + "\n", encoding="utf-8")
+    import os
+    if force:
+        spec_path.write_text(blob, encoding="utf-8")
+        sha_path.write_text(digest + "\n", encoding="utf-8")
+    else:
+        if sha_path.exists():
+            raise FileExistsError(f"run_spec already sealed at {spec_path}; use a new run directory or pass force=True")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        try:
+            fd = os.open(str(spec_path), flags, 0o644)
+        except FileExistsError as exc:
+            raise FileExistsError(f"run_spec already sealed at {spec_path}; use a new run directory or pass force=True") from exc
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(blob)
+        sha_path.write_text(digest + "\n", encoding="utf-8")
     return {"ok": True, "spec": str(spec_path), "sha256": digest, "payload": payload}
 
 
-def verify_run_spec(out_dir_or_spec: Path) -> dict:
-    """Verify a sealed pre-run contract has not been modified after launch."""
+def _locate_eval_file(rel: str, *, spec_dir: Path, root: Path | None) -> Path | None:
+    rp = Path(rel)
+    if rp.is_absolute():
+        return rp if rp.is_file() else None
+    if root is not None:
+        # Strict identity space: when repo root is declared, NEVER substitute a same-name copy in run dir or cwd.
+        cand = root.expanduser().resolve() / rp
+        return cand if cand.is_file() else None
+    bases: list[Path] = [spec_dir, *list(spec_dir.parents)[:4], Path.cwd()]
+    seen: set[Path] = set()
+    for b in bases:
+        if b in seen:
+            continue
+        seen.add(b)
+        cand = b / rp
+        if cand.is_file():
+            return cand
+    return None
+
+
+def verify_run_spec(out_dir_or_spec: Path, *, root: Path | None = None) -> dict:
+    """Verify a sealed pre-run contract AND re-hash any sealed eval_files on disk."""
     spec_path = out_dir_or_spec / "run_spec.sealed.json" if out_dir_or_spec.is_dir() else out_dir_or_spec
     sha_path = spec_path.with_name(spec_path.name + ".sha256")
     errors: list[str] = []
@@ -425,6 +537,27 @@ def verify_run_spec(out_dir_or_spec: Path) -> dict:
         return {"ok": False, "errors": [f"invalid JSON in {spec_path}: {exc}"]}
     if not str(payload.get("pass_line") or "").strip() or not str(payload.get("falsify_line") or "").strip():
         errors.append("sealed run_spec missing pass_line or falsify_line")
+    eval_files = payload.get("eval_files") if isinstance(payload.get("eval_files"), dict) else {}
+    eff_root = root if root is not None else (Path(payload["repo_root"]) if payload.get("repo_root") else None)
+    if eval_files:
+        parts: list[str] = []
+        for rel, exp_h in sorted(eval_files.items()):
+            found_p = _locate_eval_file(str(rel), spec_dir=spec_path.parent.resolve(), root=eff_root)
+            if found_p is None:
+                errors.append(f"sealed eval_file missing on disk: {rel}")
+                continue
+            full_h = hashlib.sha256(found_p.read_bytes()).hexdigest()
+            exp_s = str(exp_h)
+            cur_h = full_h[: len(exp_s)] if len(exp_s) in (16, 64) else full_h
+            parts.append(f"{rel}:{cur_h}")
+            if cur_h != exp_s:
+                errors.append(f"sealed eval_file tampered after sealing: {rel} ({cur_h[:16]} != {exp_s[:16]})")
+        if len(parts) == len(eval_files) and payload.get("eval_hash"):
+            exp_comb = str(payload["eval_hash"])
+            cur_comb_full = hashlib.sha256("+".join(sorted(parts)).encode("utf-8")).hexdigest()
+            cur_comb = cur_comb_full[: len(exp_comb)] if len(exp_comb) in (16, 64) else cur_comb_full
+            if cur_comb != exp_comb:
+                errors.append(f"sealed eval_hash mismatch: {cur_comb[:16]} != {exp_comb[:16]}")
     return {"ok": not errors, "sha256": actual, "payload": payload, "errors": errors}
 
 
@@ -445,18 +578,20 @@ def align_program(
     else:
         north_star = extract_north_star_text(prog)
 
-    # 1. Inspect recent sealed runs for defensive/proxy drift
+    # 1. Inspect recent sealed runs for defensive/proxy drift (verifying seal integrity first)
     rdir = runs_dir if runs_dir is not None else (program_path.parent / "runs")
     recent_specs: list[dict] = []
+    tampered_specs: list[str] = []
     if rdir.is_dir():
         found: list[tuple[float, dict]] = []
         for sp in rdir.rglob("run_spec.sealed.json"):
-            try:
-                obj = json.loads(sp.read_text(encoding="utf-8-sig"))
-                if isinstance(obj, dict):
-                    found.append((sp.stat().st_mtime, obj))
-            except (OSError, ValueError):
+            ver = verify_run_spec(sp, root=program_path.parent)
+            if not ver.get("ok"):
+                tampered_specs.append(f"{sp.parent.name}: {'; '.join(ver.get('errors') or [])[:120]}")
                 continue
+            obj = ver.get("payload")
+            if isinstance(obj, dict):
+                found.append((sp.stat().st_mtime, obj))
         found.sort(key=lambda x: (str(x[1].get("sealed_at") or ""), x[0]), reverse=True)
         recent_specs = [x[1] for x in found[: max(4, drift_window)]]
 
@@ -488,17 +623,42 @@ def align_program(
 
     by_id = {str(p.get("id") or ""): p for p in (prog.get("propositions") or [])}
 
-    # 3. Anti-patchwork fragmentation detector (>=3 disconnected confirmed propositions lacking a unifying parent/mechanism)
+    # 3. Anti-patchwork fragmentation detector (>=3 disconnected confirmed components lacking shared parent/dependency)
     confirmed_props = [p for p in (prog.get("propositions") or []) if normalize_status(p.get("status")) == "confirmed"]
-    depended_by_confirmed: set[str] = set()
-    for p in confirmed_props:
+    adj: dict[str, set[str]] = {}
+    for p in (prog.get("propositions") or []):
+        pid = str(p.get("id") or "").strip()
+        if not pid:
+            continue
+        adj.setdefault(pid, set())
+        par = str(p.get("parent") or "").strip()
+        if par:
+            adj[pid].add(par)
+            adj.setdefault(par, set()).add(pid)
         for d in (p.get("depends_on") or []):
-            depended_by_confirmed.add(str(d))
-    independent_confirmed = [
-        str(p.get("id") or "")
-        for p in confirmed_props
-        if not str(p.get("parent") or "").strip() and str(p.get("id") or "") not in depended_by_confirmed
-    ]
+            ds = str(d).strip()
+            if ds:
+                adj[pid].add(ds)
+                adj.setdefault(ds, set()).add(pid)
+    seen_comp: set[str] = set()
+    independent_confirmed: list[str] = []
+    confirmed_ids = {str(p.get("id") or "").strip() for p in confirmed_props if str(p.get("id") or "").strip()}
+    for pid in sorted(confirmed_ids):
+        if pid in seen_comp:
+            continue
+        stack = [pid]
+        comp: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in comp:
+                continue
+            comp.add(cur)
+            stack.extend(adj.get(cur, ()))
+        seen_comp |= comp
+        comp_confirmed = sorted(n for n in comp if n in confirmed_ids)
+        roots = [n for n in comp_confirmed if not str((by_id.get(n) or {}).get("parent") or "").strip()]
+        rep = roots[0] if roots else comp_confirmed[0]
+        independent_confirmed.append(rep)
     fragmentation_alert = {
         "flagged": len(independent_confirmed) >= 3,
         "independent_confirmed_ids": independent_confirmed,
@@ -523,6 +683,8 @@ def align_program(
         for lid in (roll.get("ready_leaves") or [])[:3]
     ]
     advisories: list[str] = []
+    if tampered_specs:
+        advisories.append(f"TAMPERED_RUN_SPEC: {len(tampered_specs)} sealed run(s) failed integrity verification ({tampered_specs[0]})")
     if proxy_drift:
         advisories.append(
             f"PROXY_DRIFT: last {drift_window} sealed runs lacked a ceiling_lift goal_link while {unproven_n} north-star leaves remain unproven; re-anchor on GOAL.md."

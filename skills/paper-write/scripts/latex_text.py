@@ -343,3 +343,49 @@ def latex_to_text(source: str, *, for_checks: bool = False) -> str:
 def read_section(path: Path, *, for_checks: bool = False) -> str:
     raw = path.read_text(encoding="utf-8-sig")
     return latex_to_text(raw, for_checks=for_checks) if path.suffix == ".tex" else raw
+
+
+_NUM_VAL_RE = re.compile(r"^([+\-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)(%?)$")
+_TEXT_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])([+\-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)(%?)(?![0-9]|\.\d|[eE][+\-]?\d)"
+)
+
+
+def extract_numeric_tokens(text: str) -> list[tuple[object, bool]]:
+    """Extract complete signed Decimal numeric tokens + percent flags from prose/LaTeX (SSOT)."""
+    from decimal import Decimal, InvalidOperation
+
+    norm = (text or "").replace(r"\%", "%").replace("\u2212", "-")
+    norm = re.sub(r"(?<=\d)\s*(?:--+|[\u2013\u2014])\s*(?=\d)", " ", norm)
+    out: list[tuple[object, bool]] = []
+    for m in _TEXT_NUM_RE.finditer(norm):
+        raw_num, pct = m.group(1).replace(",", ""), bool(m.group(2))
+        try:
+            out.append((Decimal(raw_num), pct))
+        except InvalidOperation:
+            continue
+    return out
+
+
+def match_numeric_token_in_text(token: str, text: str) -> bool:
+    """Match a numeric token by exact Decimal value and sign (rejecting -2.5 vs 2.5, 41.9 vs 41, 0.75 vs 0, 2.5e-4 vs 2.5)."""
+    from decimal import Decimal, InvalidOperation
+
+    norm_tok = (token or "").strip().replace(r"\%", "%").replace("\u2212", "-")
+    if not norm_tok:
+        return False
+    m = _NUM_VAL_RE.fullmatch(norm_tok)
+    if not m:
+        norm_text = (text or "").replace(r"\%", "%").replace("\u2212", "-")
+        return norm_tok in norm_text
+    try:
+        target_dec = Decimal(m.group(1).replace(",", ""))
+    except InvalidOperation:
+        return False
+    target_pct = bool(m.group(2))
+    for cand_dec, cand_pct in extract_numeric_tokens(text):
+        if target_pct != cand_pct:
+            continue
+        if cand_dec == target_dec:
+            return True
+    return False

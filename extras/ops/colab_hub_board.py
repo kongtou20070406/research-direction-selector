@@ -51,7 +51,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
     extra_pack TEXT NOT NULL DEFAULT '', setup_cmd TEXT NOT NULL DEFAULT '',
     depends_on TEXT NOT NULL DEFAULT '', script_sha256 TEXT NOT NULL DEFAULT '',
     inputs_sha256 TEXT NOT NULL DEFAULT '', reattach_pending INTEGER NOT NULL DEFAULT 0,
-    stage TEXT NOT NULL DEFAULT 'explore', copacked_siblings TEXT NOT NULL DEFAULT '[]'
+    stage TEXT NOT NULL DEFAULT 'explore', copacked_siblings TEXT NOT NULL DEFAULT '[]',
+    prelaunch_failures INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS leases (
     session TEXT PRIMARY KEY, account TEXT NOT NULL, gpu TEXT NOT NULL,
@@ -95,6 +96,8 @@ def _db(hub_dir):
             db.execute("ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'explore'")
         if "copacked_siblings" not in cols:
             db.execute("ALTER TABLE jobs ADD COLUMN copacked_siblings TEXT NOT NULL DEFAULT '[]'")
+        if "prelaunch_failures" not in cols:
+            db.execute("ALTER TABLE jobs ADD COLUMN prelaunch_failures INTEGER NOT NULL DEFAULT 0")
         lease_cols = {row[1] for row in db.execute("PRAGMA table_info(leases)")}
         if "ephemeral" not in lease_cols:
             db.execute("ALTER TABLE leases ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
@@ -196,9 +199,7 @@ def _trigger_scheduled_daemon(hub_dir: Path, *, task_name: str = "RDS_ColabHub_D
     """Wake an existing independent Task Scheduler daemon on Windows (outside any caller JobObject)."""
     if os.name != "nt" or "PYTEST_CURRENT_TEST" in os.environ:
         return None
-    default_hub = Path(
-        os.environ.get("COLAB_HUB_DIR") or rds_profile.profile_str("colab_hub_dir", "") or (Path.home() / ".colab-hub")
-    ).expanduser().resolve()
+    default_hub = rds_profile.resolve_colab_hub_dir()
     if Path(hub_dir).expanduser().resolve() != default_hub:
         return None
     try:

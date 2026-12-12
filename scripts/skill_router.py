@@ -42,7 +42,32 @@ def load_skill_triggers(skills_dir: Path = SKILLS_DIR) -> list[dict]:
     return out
 
 
-def match_skills(prompt: str, *, skills_dir: Path = SKILLS_DIR, max_skills: int = 2) -> list[dict]:
+def _state_predicate_matches(state_name: str, cwd: Path | None) -> bool:
+    """Evaluate bounded declarative `state_trigger` predicates (neutral True when cwd is unavailable)."""
+    st = (state_name or "").strip().lower()
+    if not st or cwd is None:
+        return True
+    if st == "populated_manuscript":
+        try:
+            ws = experience_brief.rds_workspace.discover_workspace(cwd)
+            pdir = Path(ws["paper_dir"]) if ws.get("paper_dir") else Path(cwd)
+            if pdir.is_dir():
+                return any(p.is_file() and p.stat().st_size >= 200 for p in pdir.rglob("*.tex") if ".gate_cache" not in p.parts)
+        except OSError:
+            return False
+        return False
+    return False
+
+
+def match_skills(
+    prompt: str,
+    *,
+    skills_dir: Path = SKILLS_DIR,
+    max_skills: int = 2,
+    cwd: Path | None = None,
+    cooldown_state: dict[str, int] | None = None,
+    turn_idx: int = 0,
+) -> list[dict]:
     """Declaratively match up to `max_skills` skills & subroutes from `skills/*/triggers.json` (zero hardcoded regexes)."""
     text = prompt or ""
     if not text.strip():
@@ -62,6 +87,14 @@ def match_skills(prompt: str, *, skills_dir: Path = SKILLS_DIR, max_skills: int 
                 continue
             if sr.get("require_skill") and not matched_kws:
                 continue
+            if sr.get("state_trigger") and not _state_predicate_matches(str(sr.get("state_trigger")), cwd):
+                continue
+            if cooldown_state is not None:
+                sr_key = f"{item['skill']}:{sr.get('id') or sr.get('label') or ''}"
+                cd = int(sr.get("cooldown_turns") or 0)
+                last_t = cooldown_state.get(sr_key)
+                if cd > 0 and isinstance(last_t, int) and (turn_idx - last_t) < cd:
+                    continue
             if any(isinstance(k, str) and k and re.search(k, text, re.I) for k in (sr.get("keywords") or [])):
                 sub_hits.append(sr)
         if matched_kws or sub_hits:
@@ -228,7 +261,9 @@ def _build_hook_parts(
     prompt_norm = (prompt or "").strip()
     prompt_sig = hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:16] if prompt_norm else ""
     same_prompt = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
-    matches = [] if same_prompt else match_skills(prompt)
+    matches = [] if same_prompt else match_skills(
+        prompt, cwd=cwd, cooldown_state=(sr_last if session_id else None), turn_idx=turn_idx,
+    )
     if prompt_sig:
         new_cache["prompt_sig"] = prompt_sig
     if matches:
@@ -376,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.client == "test":
         prompt = args.prompt or " ".join(args.words)
-        matches = match_skills(prompt)
+        matches = match_skills(prompt, cwd=args.cwd)
         print("\n".join(f"- {m['skill']}: {', '.join(m['matched'])}" for m in matches) or "(no skill matched)")
         return 0
 

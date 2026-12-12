@@ -83,15 +83,26 @@ def _probe_gpu() -> dict[str, Any]:
             if proc.returncode == 0:
                 lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
                 if lines:
-                    name, _, mib_s = lines[0].rpartition(",")
-                    vram_gb = round(float(mib_s.strip()) / 1024.0, 2)
-                    return {"vendor": "nvidia", "name": name.strip(), "vram_gb": vram_gb, "count": len(lines)}
+                    per_gpu: list[tuple[str, float]] = []
+                    for ln in lines:
+                        nm, _, mib_s = ln.rpartition(",")
+                        try:
+                            per_gpu.append((nm.strip(), round(float(mib_s.strip()) / 1024.0, 2)))
+                        except ValueError:
+                            continue
+                    if per_gpu:
+                        vrams = [v for _, v in per_gpu]
+                        return {
+                            "vendor": "nvidia", "backend": "cuda", "name": per_gpu[0][0],
+                            "vram_gb": min(vrams), "max_vram_gb": max(vrams),
+                            "per_gpu_vram_gb": vrams, "count": len(per_gpu),
+                        }
         except Exception:
             pass
     if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
         tot, _ = _probe_ram_gb()
-        return {"vendor": "apple", "name": "Apple Silicon Unified", "vram_gb": tot, "count": 1, "unified": True}
-    return {"vendor": "none", "name": "none", "vram_gb": 0.0, "count": 0}
+        return {"vendor": "apple", "backend": "mps", "name": "Apple Silicon Unified", "vram_gb": tot, "count": 1, "unified": True, "mps_fleet_supported": False}
+    return {"vendor": "none", "backend": "cpu", "name": "none", "vram_gb": 0.0, "count": 0}
 
 
 def probe_machine_resources() -> dict[str, Any]:
@@ -448,9 +459,10 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
                 print(f"  {l['lease_id']} {l['host']}:gpu{l['gpu_index']} owner={l['owner']} task={l['task']} exp={l['expires_at']}")
         return 0
     if cmd == "preflight":
-        ap = argparse.ArgumentParser(prog="rds resources preflight", description="Pre-launch conflict-free compute slot check & optional reservation (local + SSH).")
+        ap = argparse.ArgumentParser(prog="rds resources preflight", description="Pre-launch conflict-free GPU/CPU/RAM compute slot check & reservation.")
         ap.add_argument("--min-vram-gb", type=float, default=0.0)
         ap.add_argument("--min-ram-gb", type=float, default=0.0)
+        ap.add_argument("--min-cpu", type=int, default=0, help="Required logical CPU cores (additive concurrency accounting)")
         ap.add_argument("--gpus", type=int, default=1)
         ap.add_argument("--host", default="auto", help="'auto', 'local', configured host name, or SSH user@host")
         ap.add_argument("--task", default="")
@@ -467,14 +479,14 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
         a = ap.parse_args(rest)
         if a.wait:
             res = cf.wait_for_compute(
-                min_vram_gb=a.min_vram_gb, min_ram_gb=a.min_ram_gb, gpus_needed=a.gpus,
+                min_vram_gb=a.min_vram_gb, min_ram_gb=a.min_ram_gb, min_cpu=a.min_cpu, gpus_needed=a.gpus,
                 host=a.host, task=a.task, owner=a.owner, ttl_min=a.ttl_min,
                 wait_timeout_min=a.wait_timeout_min, poll_sec=a.poll_sec, settle_sec=a.settle_sec,
                 allow_shared=a.allow_shared, repo_root=a.repo,
             )
         else:
             res = cf.preflight_compute(
-                min_vram_gb=a.min_vram_gb, min_ram_gb=a.min_ram_gb, gpus_needed=a.gpus,
+                min_vram_gb=a.min_vram_gb, min_ram_gb=a.min_ram_gb, min_cpu=a.min_cpu, gpus_needed=a.gpus,
                 host=a.host, task=a.task, owner=a.owner, ttl_min=a.ttl_min,
                 reserve=a.reserve, allow_shared=a.allow_shared, repo_root=a.repo,
             )
@@ -485,9 +497,52 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
             print(f"COMPUTE PREFLIGHT [{tag}] {res['reason']}")
             for s in res.get("selected") or []:
                 print(f"  + {s['host']}:gpu{s['gpu_index']} ({s['name']}) usable={s['usable_vram_gb']}GB ~{s['fp16_tflops']}T FP16")
+            if isinstance(res.get("gpuhub"), dict):
+                print(f"  > dispatch: {res['gpuhub'].get('dispatch_hint')}")
             for c in (res.get("conflicts") or res.get("conflicts_avoided") or [])[:6]:
                 print(f"  ! {c}")
         return 0 if res["ok"] else 1
+    if cmd == "gpuhub":
+        import rds_gpuhub
+
+        sub = rest[0] if (rest and not rest[0].startswith("-")) else "status"
+        srest = rest[1:] if (rest and not rest[0].startswith("-")) else rest
+        if sub == "install":
+            ap = argparse.ArgumentParser(prog="rds resources gpuhub install", description="Download & verify signed gpuctl binary and save portal config to local profile.")
+            ap.add_argument("--url", required=True, help="GPU Hub portal URL")
+            ap.add_argument("--project", type=Path, default=None, help="Target project directory (default cwd)")
+            ap.add_argument("--no-profile", action="store_true")
+            ap.add_argument("--json", action="store_true")
+            a = ap.parse_args(srest)
+            out = rds_gpuhub.install_gpuctl(a.url, project_root=a.project, save_profile=not a.no_profile)
+            print(json.dumps(out, ensure_ascii=False, indent=2) if a.json else f"GPUHUB INSTALLED: {out['bin']} (portal={out['portal_url']})")
+            return 0
+        if sub == "exec":
+            gbin = rds_gpuhub.find_gpuctl()
+            if not gbin:
+                print("ERROR: gpuctl not found; run `rds resources gpuhub install --url <PORTAL_URL>`", file=sys.stderr)
+                return 2
+            pass_args = srest[1:] if (srest and srest[0] == "--") else srest
+            return subprocess.run([gbin, *pass_args], check=False).returncode
+        ap = argparse.ArgumentParser(prog="rds resources gpuhub", description="Inspect GPU Hub (`gpuctl`) authentication, per-class free GPUs, windows, and jobs.")
+        ap.add_argument("--jobs", action="store_true", help="Also list active/recent jobs via `gpuctl ls --json`")
+        ap.add_argument("--project", type=Path, default=None)
+        ap.add_argument("--json", action="store_true")
+        a = ap.parse_args(srest)
+        st = rds_gpuhub.probe_gpuhub(project_root=a.project, include_jobs=(a.jobs or sub == "jobs"))
+        if a.json:
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        else:
+            tag = "OK" if (st["authenticated"] and st["reachable"]) else ("AUTH_NEEDED" if st["installed"] else "NOT_INSTALLED")
+            print(f"GPUHUB [{tag}] portal={st.get('portal_url') or 'unset'} bin={st.get('bin') or 'none'}")
+            if st.get("error"):
+                print(f"  ! {st['error']}")
+            for c in st.get("classes") or []:
+                win = "open" if c["window_open"] else "window_closed"
+                print(f"  {c['class']}: {c['gpu_name']} ({c['vram_gb']}GB) free={c['free']}/{c['total']} queued={c['queued']} max/job={c['max_gpus_per_job']} [{win}]")
+            if st.get("jobs"):
+                print(f"  jobs ({len(st['jobs'])}): " + ", ".join(f"#{j.get('id')}:{j.get('state')}" for j in st["jobs"][:8]))
+        return 0 if (st["authenticated"] and st["reachable"]) else (3 if st["installed"] and not st["authenticated"] else 1)
     if cmd == "release":
         ap = argparse.ArgumentParser(prog="rds resources release", description="Release a compute reservation lease by lease_id or owner.")
         ap.add_argument("key")
@@ -523,7 +578,7 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
-    if raw and raw[0] in ("fleet", "preflight", "release", "leases", "queue"):
+    if raw and raw[0] in ("fleet", "preflight", "release", "leases", "queue", "gpuhub"):
         return _main_fleet_subcommand(raw)
     ap = argparse.ArgumentParser(description="Auto-probe device hardware, multi-host SSH fleet preflight (`fleet|preflight|release|leases`), optional throughput bench, and stage timing summary.")
     ap.add_argument("--json", action="store_true")
@@ -546,7 +601,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{r['name']:18s} bound={r['bound_s']:.2f}s meas={r['measured_s']} ratio={r['ratio']} flags={r['flags']}")
         return 0  # strictly advisory, never a gate
 
-    info = resolve_active_guard()
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import rds_profile  # noqa: PLC0415
+
+    info = resolve_active_guard(rds_profile.load_profile())
     if args.bench:
         info["bench"] = {
             "matmul": probe_matmul_tflops(seconds=2.0),

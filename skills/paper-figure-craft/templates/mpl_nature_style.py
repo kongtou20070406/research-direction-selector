@@ -216,3 +216,33 @@ def add_direct_label(ax, x: float, y: float, text: str, color: str, ha: str = "l
 
 def add_panel_letter(ax, letter: str, x: float = -0.14, y: float = 1.07, fontsize: float = 9.5) -> None:
     ax.text(x, y, letter, transform=ax.transAxes, fontsize=fontsize, fontweight="bold", color="#000000", va="top", ha="left")
+
+
+def shade_surface_3d(
+    Z,
+    cmap_name: str = "iclr_glacier_field",
+    *,
+    azdeg: float = 315.0,
+    altdeg: float = 45.0,
+    vert_exag: float = 0.6,
+    blend_mode: str = "soft",
+):
+    """Return directional LightSource-shaded RGBA facecolors for Rougier/Nature-grade 3D manifolds."""
+    from matplotlib.colors import LightSource
+
+    cmap = make_field_cmap(cmap_name)
+    ls = LightSource(azdeg=azdeg, altdeg=altdeg)
+    return ls.shade(Z, cmap=cmap, vert_exag=vert_exag, blend_mode=blend_mode)
+
+
+def style_3d_manifold_axes(ax, *, elev: float = 24.0, azim: float = -55.0, labelpad: float = 4.0) -> None:
+    """Apply clean editorial 3D styling: invisible panes, hairline 0.35pt axes, and unobstructed labels."""
+    ax.view_init(elev=elev, azim=azim)
+    ax.grid(False)
+    for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+        axis.pane.fill = False
+        axis.pane.set_edgecolor((1.0, 1.0, 1.0, 0.0))
+        axis.line.set_color("#333333")
+        axis.line.set_linewidth(0.40)
+        axis.labelpad = labelpad
+    ax.tick_params(pad=1.5, labelsize=7.0, colors="#000000")

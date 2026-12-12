@@ -182,20 +182,38 @@ def add_frontier_entry(
         "url": url.strip(),
         "recorded_at": today,
     }
-    existing = load_jsonl([target])
-    norm_new = normalize_paper_id(norm_id)
-    updated: list[dict[str, Any]] = []
-    replaced = False
-    for row in existing:
-        if normalize_paper_id(str(row.get("id") or "")) == norm_new and norm_new:
-            updated.append(entry)
-            replaced = True
-        else:
-            updated.append(row)
-    if not replaced:
-        updated.append(entry)
+    import uuid
+    import rds_compute_leases as _cl
+
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in updated), encoding="utf-8", newline="\n")
+    with _cl._compute_lock(target):
+        existing: list[dict[str, Any]] = []
+        if target.is_file():
+            for lineno, raw_ln in enumerate(target.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+                s = raw_ln.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError as exc:
+                    raise ValueError(f"corrupt JSONL in {target}:{lineno} ({exc}); refusing to overwrite") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(f"corrupt JSONL in {target}:{lineno} (expected object, got {type(obj).__name__}); refusing to overwrite")
+                existing.append(obj)
+        norm_new = normalize_paper_id(norm_id)
+        updated: list[dict[str, Any]] = []
+        replaced = False
+        for row in existing:
+            if normalize_paper_id(str(row.get("id") or "")) == norm_new and norm_new:
+                updated.append(entry)
+                replaced = True
+            else:
+                updated.append(row)
+        if not replaced:
+            updated.append(entry)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in updated), encoding="utf-8", newline="\n")
+        os.replace(tmp, target)
     return entry
 
 
@@ -218,17 +236,35 @@ def add_timeline_entry(
         "summary": summary.strip(),
         "ref": ref.strip(),
     }
-    existing = load_jsonl([target])
-    if any(
-        str(r.get("ts") or "") == now_s
-        and str(r.get("track") or "") == entry["track"]
-        and str(r.get("summary") or "") == entry["summary"]
-        for r in existing
-    ):
-        return entry
+    import uuid
+    import rds_compute_leases as _cl
+
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with _cl._compute_lock(target):
+        existing: list[dict[str, Any]] = []
+        if target.is_file():
+            for idx, ln in enumerate(target.read_text(encoding="utf-8-sig").splitlines(), 1):
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError as exc:
+                    raise ValueError(f"corrupt JSONL in {target} line {idx}: {exc}") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(f"corrupt JSONL in {target} line {idx}: expected JSON object")
+                existing.append(obj)
+        if any(
+            str(r.get("ts") or "") == now_s
+            and str(r.get("track") or "") == entry["track"]
+            and str(r.get("summary") or "") == entry["summary"]
+            for r in existing
+        ):
+            return entry
+        existing.append(entry)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in existing), encoding="utf-8", newline="\n")
+        os.replace(tmp, target)
     return entry
 
 
@@ -441,9 +477,7 @@ def scan_external_frontier(
 
 
 def _recent_colab_events(hours: int = 48, *, hub_home: Path | None = None) -> list[dict[str, Any]]:
-    if hub_home is None and "PYTEST_CURRENT_TEST" in os.environ:
-        return []
-    base = hub_home or Path(os.environ.get("COLAB_HUB_HOME") or (Path.home() / ".colab-hub"))
+    base = rds_profile.resolve_colab_hub_dir(hub_home)
     db_path = base / "hub.db"
     if not db_path.is_file():
         return []

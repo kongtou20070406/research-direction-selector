@@ -35,7 +35,7 @@ You are given the paper's Abstract/Introduction prose (plus optional caption) AN
 First play a busy reviewer who read the Abstract and jumped straight to this figure:
 - Rate `self_explanatory` (0-100): the share understood from the figure and a short caption alone WITHOUT hunting the body text (<80 is a blocking defect; fix it inside the figure via direct labels/title-as-finding/annotations, never by writing a 150-word caption).
 - Decide `action`: `"patch"` (local fix: label, tick, arrow, font) OR `"redraw"` (structural failure: wrong message, chart type, encoding, comparison, or panel split—rebuild from scratch instead of patching).
-Audit 7 objective visual-readability & narrative defect flags:
+Audit 8 objective visual-readability, narrative & craft defect flags:
 1. HOOK_WASTE: true ONLY if the paper's sharpest counter-intuitive discovery/contrast from Abstract/Intro is absent from Figure 1.
 2. WEIGHT_MISMATCH: true ONLY if a secondary detail given <=1-2 sentences in Abstract/Intro hogs >=30% of Figure 1's visual area.
 3. NAMELESS_METRIC: true ONLY if headline numerical values inside the figure lack an explicit metric name or unit on their panel/axis.
@@ -43,12 +43,15 @@ Audit 7 objective visual-readability & narrative defect flags:
 5. CAPTION_UNREADABLE: true ONLY if the rendered caption visible on the page is an unreadable wall of text (>6 full-width lines, >=6 non-panel parens, or reciting every plotted bar number/hardware shorthand such as L4/ns/+3/-0).
 6. FACT_OR_AXIS_CONFLICT: true ONLY if any plotted axis label, bar value, unit, or significance star (`*` vs `ns`) conflicts with the text or mixes incompatible metrics on the same axis.
 7. BADGE_OR_VISUAL_CLUTTER: true ONLY if the figure is crowded with redundant callout stickers (`BEST`, `=Oracle` spam), overlapping text labels, or unreadable tiny typography.
+8. VISUAL_FLATNESS_OR_AI_SLOP: true ONLY if the figure collapses a spatial/3D/physical hero into a flat 2D box-and-arrow textbook diagram or equal-weight cramped dashboard (no dominant hero >=45% visual mass), uses saturated default tab10/neon colors, or relies on floating prose callout boxes instead of direct geometric/elevation/color-temperature contrast.
 
+Also rate `visual_craft_0_100` (independent of defect-free legibility: editorial composition, dominant visual hero, figure-ground value-saturation hierarchy, line-weight craft, materiality/depth, and whitespace balance).
 Be strictly calibrated: do NOT raise false alarms when a panel is a legitimate graphical abstract matching Intro emphasis.
 Return STRICT JSON ONLY:
 {
   "score_0_100": 0-100,
   "self_explanatory": 0-100,
+  "visual_craft_0_100": 0-100,
   "action": "patch" | "redraw",
   "verdict": "PASS" | "REVISE",
   "could_not_work_out": ["list any symbol/axis/comparison unclear without body text; empty if self-explanatory"],
@@ -59,7 +62,8 @@ Return STRICT JSON ONLY:
     "MISSING_CAUSAL_HINT": true/false,
     "CAPTION_UNREADABLE": true/false,
     "FACT_OR_AXIS_CONFLICT": true/false,
-    "BADGE_OR_VISUAL_CLUTTER": true/false
+    "BADGE_OR_VISUAL_CLUTTER": true/false,
+    "VISUAL_FLATNESS_OR_AI_SLOP": true/false
   },
   "findings": ["2-4 concise findings citing BOTH image elements and Abstract/Intro text"],
   "minimal_fix": "If REVISE, 1-2 concrete sentences on what to patch or redraw; if PASS, 'None needed.'"
@@ -104,29 +108,104 @@ def _read_prose_bundle(paper_path: Path) -> str:
     return "\n\n".join(chunks)
 
 
+def _load_latex_text():
+    pw = str(Path(__file__).resolve().parents[2] / "paper-write" / "scripts")
+    if pw not in sys.path:
+        sys.path.insert(0, pw)
+    import latex_text
+
+    return latex_text
+
+
+_METRIC_STOPWORDS = {"pct", "rate", "score", "val", "value", "num", "ms", "sec", "gb", "mb", "pt", "px"}
+VALID_FIGURE_ROLES = frozenset({"motivation", "mechanism", "evidence", "boundary", "reference"})
+_EVAL_BADGE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_-])(?:BEST|SOTA|WINNER|CHAMPION)(?![A-Za-z0-9_-])"
+    r"|(?i:\b(?:ours\s+is\s+(?:best|better|superior)|superior\s+(?:method|performance)|powerful\s+method)\b|=\s*Oracle\b))"
+)
+
+
+def check_caption_prose_echo(prose: str) -> list[dict[str, Any]]:
+    """Detect large verbatim caption-vs-running-prose echo with >=3 shared result numbers (excludes separate tables)."""
+    if not prose:
+        return []
+    caps = list(_CAPTION_RE.finditer(prose))
+    if not caps:
+        return []
+    body_only = _CAPTION_RE.sub(" ", prose)
+    body_only = re.sub(r"\\begin\{(?:table\*?|tabular\*?|tabularx|longtable)\}.*?\\end\{(?:table\*?|tabular\*?|tabularx|longtable)\}", " ", body_only, flags=re.S | re.I)
+    body_low = re.sub(r"\s+", " ", body_only.lower())
+    hits: list[dict[str, Any]] = []
+    for idx, m in enumerate(caps, 1):
+        cap_txt = re.sub(r"\\[a-zA-Z]+\*?\{([^{}]*)\}", r"\1", m.group(1))
+        cap_words = re.findall(r"[a-z0-9.%+-]+", cap_txt.lower())
+        if len(cap_words) < 12:
+            continue
+        shared_chunk = ""
+        for i in range(0, len(cap_words) - 9):
+            chunk = " ".join(cap_words[i : i + 10])
+            if chunk in body_low:
+                shared_chunk = chunk
+                break
+        cap_nums = set(re.findall(r"\d+\.\d+%?", cap_txt))
+        body_nums = set(re.findall(r"\d+\.\d+%?", body_only))
+        if shared_chunk and len(cap_nums & body_nums) >= 3:
+            hits.append({
+                "code": "FIG-CAPTION-ECHO",
+                "severity": "warning",
+                "observed": f"caption #{idx} repeats body wording ('{shared_chunk[:70]}...') with {len(cap_nums & body_nums)} identical values",
+                "move_to": "in_place",
+                "rewrite_move": "Keep standalone figure-reading conditions in the caption and use surrounding prose to explain the scientific inference.",
+                "guardrail": "Preserve units, conditions, and comparison scope required for standalone figure reading.",
+            })
+    return hits
+
+
 def check_manifest_prose_sync(manifest: dict[str, Any], prose: str) -> dict[str, Any]:
     """0-token deterministic check: verify figure_manifest.json against Abstract/Intro prose."""
     errors: list[str] = []
     warnings: list[str] = []
     norm_prose = prose.replace(r"\%", "%")
+    low_prose = norm_prose.lower()
+    lt = _load_latex_text()
 
-    # 1. Headline numbers & explicit metric names
+    # 1. Headline numbers & explicit metric names (Decimal token equality + metric token check)
     missing_nums: list[str] = []
     nameless_metrics: list[str] = []
+    metric_drifts: list[str] = []
     for item in manifest.get("headline_numbers") or []:
         if not isinstance(item, dict):
+            errors.append(f"MANIFEST_BAD_SCHEMA: headline_numbers entry must be object, got {type(item).__name__}")
             continue
-        val = str(item.get("value") or "").strip()
+        raw_val = item.get("value")
+        val = "" if raw_val is None else str(raw_val).strip()
         label = str(item.get("label") or val or "?").strip()
         metric = str(item.get("metric") or "").strip()
         if not metric:
             nameless_metrics.append(label)
-        if val and norm_prose and val not in norm_prose:
-            missing_nums.append(f"{label}={val}")
+        if val != "":
+            if not norm_prose.strip():
+                missing_nums.append(f"{label}={val}")
+            else:
+                if not lt.match_numeric_token_in_text(val, norm_prose):
+                    missing_nums.append(f"{label}={val}")
+                elif metric:
+                    m_toks = [t.lower() for t in re.findall(r"[A-Za-z][A-Za-z0-9_]*", metric) if len(t) >= 2 and t.lower() not in _METRIC_STOPWORDS]
+                    if m_toks:
+                        clauses = [c for c in re.split(r"(?:(?<!\bvs)\.(?!\d)|[;!?\n。！？；,]|\\\\|\b(?:and|while|whereas)\b|(?<![A-Za-z0-9_])(?=[A-Za-z][A-Za-z0-9_]{1,20}\s*(?:=|:|\bis\b\s*[-+]?\d)))", norm_prose, flags=re.I) if c.strip()]
+                        paired = any(
+                            lt.match_numeric_token_in_text(val, cl)
+                            and any(re.search(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])", cl.lower()) for t in m_toks)
+                            for cl in clauses
+                        )
+                        if not paired:
+                            metric_drifts.append(f"{label}:{metric}={val}")
     if nameless_metrics:
         errors.append(f"MANIFEST_NAMELESS_METRIC: headline_numbers missing explicit metric name -> {nameless_metrics}")
     if missing_nums:
         errors.append(f"MANIFEST_NUMBER_DRIFT: figure numbers absent from prose -> {missing_nums}")
+    if metric_drifts:
+        errors.append(f"MANIFEST_METRIC_DRIFT: metric name(s) absent from prose -> {metric_drifts}")
 
     # 2. Required figure symbols defined in prose
     missing_syms: list[str] = []
@@ -138,26 +217,61 @@ def check_manifest_prose_sync(manifest: dict[str, Any], prose: str) -> dict[str,
     if missing_syms:
         warnings.append(f"MANIFEST_SYMBOL_DRIFT: figure symbols absent from prose -> {missing_syms}")
 
-    # 3. Figure-1 hook contract
+    # 3. Figure-1 hook contract & optional narrative role + evaluative badge audit
+    diagnostics: list[dict[str, Any]] = []
+    role = str(manifest.get("role") or "").strip().lower()
+    if role and role not in VALID_FIGURE_ROLES:
+        msg = f"MANIFEST_INVALID_ROLE: role={role!r} not in {sorted(VALID_FIGURE_ROLES)}"
+        warnings.append(msg)
+        diagnostics.append({
+            "code": "MANIFEST_INVALID_ROLE", "severity": "warning", "observed": msg,
+            "move_to": "in_place", "rewrite_move": f"Set manifest role to one of {sorted(VALID_FIGURE_ROLES)}.",
+            "guardrail": "Match the role to the single primary inference the figure establishes.",
+        })
     fig_id = str(manifest.get("figure_id") or "").lower()
     if fig_id in ("fig1", "figure1", "fig_1"):
         hook = manifest.get("hook")
         if not isinstance(hook, dict) or not str(hook.get("statement") or "").strip():
             warnings.append("MANIFEST_MISSING_HOOK: fig1 manifest has no hook.statement tying figure to paper's core contrast")
+    eval_labels: list[str] = []
+    for key in ("labels", "badges", "annotations", "callouts"):
+        for val in (manifest.get(key) or []):
+            s = str(val or "").strip()
+            if s and _EVAL_BADGE_RE.search(s):
+                eval_labels.append(s)
+    if eval_labels:
+        msg = f"FIG-EVALUATIVE-LABEL: promotional/unjustified visual badge(s) {eval_labels[:4]}; replace with operational labels, units, or controlled deltas"
+        warnings.append(msg)
+        diagnostics.append({
+            "code": "FIG-EVALUATIVE-LABEL", "severity": "warning", "observed": ", ".join(eval_labels[:4]),
+            "move_to": "in_place", "rewrite_move": "Replace evaluative stickers (BEST/SOTA/=Oracle) with direct measurements, axis labels, and uncertainty.",
+            "guardrail": "Retain legitimate baseline names (e.g. 'Oracle') and verified equivalence bounds.",
+        })
+    for echo in check_caption_prose_echo(prose):
+        warnings.append(f"{echo['code']}: {echo['observed']} -> {echo['rewrite_move']}")
+        diagnostics.append(echo)
 
-    # 4. Panel visual area vs Intro emphasis weight mismatch
+    # 4. Panel visual area vs Intro emphasis weight mismatch & Figure-1 hero anchor dominance
     panels = [p for p in (manifest.get("panels") or []) if isinstance(p, dict)]
     if panels:
         tot_lines = sum(max(1, int(p.get("intro_lines", 1))) for p in panels) or 1
-        for p in panels:
-            area = float(p.get("area_share") or 0.0)
+        areas = [float(p.get("area_share") or 0.0) for p in panels]
+        for p, area in zip(panels, areas):
             prose_share = max(1, int(p.get("intro_lines", 1))) / tot_lines
             if area >= 0.30 and prose_share <= 0.12:
                 errors.append(
                     f"MANIFEST_WEIGHT_MISMATCH: panel ({p.get('id', '?')}) takes {area:.0%} area vs {prose_share:.0%} Intro emphasis"
                 )
+        if fig_id in ("fig1", "figure1", "fig_1") and len(panels) >= 3 and max(areas, default=0.0) > 0.0 and max(areas) < 0.42:
+            msg = f"FIG-NO-HERO-ANCHOR: Figure 1 splits {len(panels)} panels evenly (max area {max(areas):.0%} < 42%); assign >=45-55% mass to one dominant hero panel"
+            warnings.append(msg)
+            diagnostics.append({
+                "code": "FIG-NO-HERO-ANCHOR", "severity": "warning", "observed": msg,
+                "move_to": "in_place", "rewrite_move": "Use an asymmetric split (e.g., 55% Hero geometry left + 45% stacked quantitative panels right) instead of equal-weight dashboard tiles.",
+                "guardrail": "Keep supporting controls legible at >=7 pt without shrinking axis units.",
+            })
 
-    return {"ok": not errors, "errors": errors, "warnings": warnings}
+    return {"ok": not errors, "errors": errors, "warnings": warnings, "diagnostics": diagnostics}
 
 
 def discover_manifests(paper_dir: Path) -> list[Path]:
@@ -189,8 +303,9 @@ def check_paper_manifests(paper_dir: Path) -> dict[str, Any]:
             all_err.append(f"{mp.name}: invalid JSON ({exc})")
             continue
         entries = obj if isinstance(obj, list) else [obj]
-        for entry in entries:
+        for idx, entry in enumerate(entries):
             if not isinstance(entry, dict):
+                all_err.append(f"{mp.name}: malformed manifest entry #{idx} (expected object, got {type(entry).__name__})")
                 continue
             res = check_manifest_prose_sync(entry, prose)
             tag = str(entry.get("figure_id") or mp.stem)
@@ -265,7 +380,7 @@ def run_joint_vision_audit(
     mime = "image/jpeg" if image_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
     b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
     manifest_note = ""
-    if manifest and isinstance(manifest.get("hook"), dict):
+    if isinstance(manifest, dict) and isinstance(manifest.get("hook"), dict):
         manifest_note = f"\nDeclared Figure Hook: {manifest['hook'].get('statement', '')}\n"
     user_text = (
         f"Paper Abstract & Introduction:\n{prose[:16000]}\n{manifest_note}\n"
@@ -423,12 +538,36 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     prose = _read_prose_bundle(args.paper)
-    manifest_obj = json.loads(args.manifest.read_text(encoding="utf-8-sig")) if (args.manifest and args.manifest.is_file()) else None
-    sync_res = (
-        check_manifest_prose_sync(manifest_obj, prose)
-        if isinstance(manifest_obj, dict)
-        else (check_paper_manifests(args.paper) if args.paper.is_dir() else {"ok": True, "errors": [], "warnings": []})
-    )
+    manifest_obj = None
+    manifest_missing_err = ""
+    if args.manifest is not None:
+        if not args.manifest.is_file():
+            manifest_missing_err = f"MANIFEST_NOT_FOUND: explicit manifest does not exist: {args.manifest}"
+        else:
+            manifest_obj = json.loads(args.manifest.read_text(encoding="utf-8-sig"))
+    if manifest_missing_err:
+        sync_res = {"ok": False, "errors": [manifest_missing_err], "warnings": []}
+        vision_manifest = None
+    elif isinstance(manifest_obj, list):
+        all_e, all_w = [], []
+        for idx, ent in enumerate(manifest_obj):
+            if not isinstance(ent, dict):
+                all_e.append(f"MANIFEST_BAD_SCHEMA: list entry #{idx} must be object, got {type(ent).__name__}")
+                continue
+            r = check_manifest_prose_sync(ent, prose)
+            all_e.extend(r["errors"])
+            all_w.extend(r["warnings"])
+        sync_res = {"ok": not all_e, "errors": all_e, "warnings": all_w}
+        vision_manifest = next((e for e in manifest_obj if isinstance(e, dict)), None)
+    elif isinstance(manifest_obj, dict):
+        sync_res = check_manifest_prose_sync(manifest_obj, prose)
+        vision_manifest = manifest_obj
+    elif manifest_obj is not None:
+        sync_res = {"ok": False, "errors": [f"MANIFEST_BAD_SCHEMA: expected object/list, got {type(manifest_obj).__name__}"], "warnings": []}
+        vision_manifest = None
+    else:
+        sync_res = check_paper_manifests(args.paper) if args.paper.is_dir() else {"ok": True, "errors": [], "warnings": []}
+        vision_manifest = None
 
     cap_src = prose
     if args.caption:
@@ -440,22 +579,25 @@ def main(argv: list[str] | None = None) -> int:
     pdf_res: dict[str, Any] | None = None
     eff_image = args.image
     tmp_page_png: Path | None = None
-    if args.pdf and args.pdf.is_file():
-        here_s = str(Path(__file__).resolve().parent)
-        if here_s not in sys.path:
-            sys.path.insert(0, here_s)
-        import pdf_visual_readability as pvr
+    if args.pdf is not None:
+        if not args.pdf.is_file():
+            pdf_res = {"ok": False, "errors": [f"PDF_NOT_FOUND: explicit PDF does not exist: {args.pdf}"], "warnings": []}
+        else:
+            here_s = str(Path(__file__).resolve().parent)
+            if here_s not in sys.path:
+                sys.path.insert(0, here_s)
+            import pdf_visual_readability as pvr
 
-        pdf_res = pvr.check_pdf_readability(args.pdf)
-        if eff_image is None and not args.offline:
-            import tempfile
-            tmp_page_png = Path(tempfile.mkdtemp(prefix="rds_page_vis_")) / f"page-{args.page:02d}.png"
-            eff_image = pvr.render_pdf_page(args.pdf, args.page, tmp_page_png, dpi=150)
+            pdf_res = pvr.check_pdf_readability(args.pdf)
+            if eff_image is None and not args.offline:
+                import tempfile
+                tmp_page_png = Path(tempfile.mkdtemp(prefix="rds_page_vis_")) / f"page-{args.page:02d}.png"
+                eff_image = pvr.render_pdf_page(args.pdf, args.page, tmp_page_png, dpi=150)
 
     vision_res: dict[str, Any] | None = None
     if eff_image and not args.offline:
         vision_res = run_joint_vision_audit(
-            eff_image, prose, manifest=manifest_obj, model=args.model, base_url=args.base_url
+            eff_image, prose, manifest=vision_manifest, model=args.model, base_url=args.base_url
         )
     if tmp_page_png is not None:
         import shutil
@@ -470,19 +612,38 @@ def main(argv: list[str] | None = None) -> int:
         else:
             set_res = run_figure_set_audit(args.images, prose, sheet_out, model=args.model, base_url=args.base_url)
 
+    import math
     flags = (vision_res or {}).get("flags") or {}
     any_flag = any(bool(v) for v in flags.values())
     self_exp = (vision_res or {}).get("self_explanatory")
-    low_self_exp = isinstance(self_exp, (int, float)) and self_exp < SELF_EXPLANATORY_FLOOR
+    vision_ok = True
+    low_self_exp = False
+    if vision_res is not None:
+        v_verdict = str(vision_res.get("verdict") or "").strip().upper()
+        if v_verdict not in ("PASS", "REVISE", "FAIL"):
+            vision_ok = False
+        elif v_verdict != "PASS":
+            vision_ok = False
+        if self_exp is not None:
+            try:
+                se_num = float(self_exp) if not isinstance(self_exp, bool) else float("nan")
+                if not math.isfinite(se_num):
+                    vision_ok = False
+                elif se_num < SELF_EXPLANATORY_FLOOR:
+                    low_self_exp = True
+            except (TypeError, ValueError):
+                vision_ok = False
+        elif v_verdict == "PASS":
+            vision_ok = False
     need_redraw = str((vision_res or {}).get("action") or "").lower() == "redraw"
-    set_ok = (set_res or {}).get("verdict", "PASS") == "PASS"
+    set_ok = True if set_res is None else (str(set_res.get("verdict") or "").strip().upper() == "PASS")
     ok = (
         bool(sync_res.get("ok", True))
         and bool((pdf_res or {}).get("ok", True))
         and not any_flag
         and not low_self_exp
         and not need_redraw
-        and ((vision_res or {}).get("verdict", "PASS") == "PASS")
+        and vision_ok
         and set_ok
     )
     payload = {"ok": ok, "manifest_sync": sync_res, "pdf_readability": pdf_res, "vision_audit": vision_res, "figure_set_audit": set_res}

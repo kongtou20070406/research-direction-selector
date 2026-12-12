@@ -5,34 +5,40 @@ description: Draft, revise, frame, review, or finalize top-venue ML/AI papers (I
 
 # Manuscript Writing (`Entry Triage -> Blueprint -> Draft -> Tiered Revision -> Final Edition`)
 
-Draft and revise prose directly for human readers (`Claim == Evidence`: clinical exposition grounded in `skills/research-gate/references/scientific-taste.md`). Run `rds status --ai`, `rds verify --json`, and `rds review` silently; report only verified findings and decisions.
+Draft for human peers under three standards: **evidence integrity**, **narrative economy**, and **structural clarity** (clinical prose; `skills/research-gate/references/scientific-taste.md`). Run `rds status --ai`, `rds verify --json`, and `rds review` silently; report only verified findings and decisions.
 
 ## Existing-Manuscript Entry Protocol (Three-Track Routing)
 
-For an existing draft, classify the primary bottleneck before editing `.tex` (or follow `recommended_track` from `rds review`; details in [method-story-guide.md](references/method-story-guide.md)):
-- **Track 1 (Method & Evidence Upgrade)**: Ad-hoc switches, legacy tasks, or missing controls -> freeze LaTeX (archive baseline), unify the algorithm and run decisive controls, then clear `rds review --tier method`.
-- **Track 2 (Structural Refactoring)**: Method converged, but narrative or table hierarchy is fragmented -> rebuild the Stage 0 blueprint from `RESULTS.json`, rewrite affected sections, then clear `rds review --tier novelty`.
-- **Track 3 (Bounded Polish)**: Method and structure locked (`>= 4.5 / 6.0` baseline) -> run at most 2 rounds of `rds review --tier exposition` verified by `rds review --compare <baseline>`.
+Classify the bottleneck before editing `.tex` (or follow `recommended_track` from `rds review`; [method-story-guide.md](references/method-story-guide.md)):
+- **Track 1 (Method & Evidence Upgrade)**: Unsupported inference, ad-hoc switches, dead tricks, or missing controls -> freeze LaTeX, simplify/unify mechanism or run a minimal discriminating test, clear `rds review --tier method`.
+- **Track 2 (Structural Refactoring)**: Mechanism converged, but narrative, evidence placement, or table hierarchy is fragmented -> rebuild Stage 0 blueprint from `RESULTS.json`, rewrite affected sections, clear `rds review --tier novelty`.
+- **Track 3 (Bounded Polish)**: Mechanism and structure locked (`>= 4.5 / 6.0`) -> max 2 rounds of `rds review --tier exposition` verified by `rds review --compare <baseline>`.
+Do not change research objective, data protocol, or experiment budget without authorization.
 
 ## Stage 0 — Bilingual Scope Blueprint (EN + ZH in One Markdown; Approval Required)
 
-Before writing LaTeX or figures, submit a single **bilingual (Chinese + English) Markdown blueprint** ([method-story-guide.md](references/method-story-guide.md)) locking: (1) core claim and switch-free unified method (`<= 4` plain sentences); (2) preconditions and failure scope; (3) exclusion list of superseded experiments and variants; (4) exhibit skeleton (Figure 1, one Main Results table, one Ablation table, optional Efficiency/Scaling table — one question per table); (5) one-sentence thesis per section. Await author approval and run `rds pitch --archetype auto` on Page 1.
+Before LaTeX or figures, submit one bilingual (ZH + EN) blueprint ([method-story-guide.md](references/method-story-guide.md)) and run `rds pitch --archetype auto`:
+- State the unresolved discrepancy, switch-free operation, expected consequence, nearest competing explanation, preconditions, failure scope, and explicit exclusion list cutting dead tricks cleanly out of the paper.
+- Define one exhibit skeleton (one question per table; primary role per major figure) and one-sentence section theses. Await approval.
 
 ## Stage 1 — Primary-Language Draft & Compiled-Page Self-Audit
 
-Read [writing-craft.md](references/writing-craft.md) and [pre-llm-specimens.md](references/pre-llm-specimens.md). Draft English from `RESULTS.json`; defer venue page squeezing and the standalone Chinese edition to Stage 3. Before sharing or blind review, run `rds verify --json` and `rds fig joint --paper <tex> --pdf <paper.pdf> --page 1`, then render and inspect all main-body PDF pages as a first-time reader.
+Read [writing-craft.md](references/writing-craft.md) and [pre-llm-specimens.md](references/pre-llm-specimens.md). Draft English from verified evidence; defer page squeezing and Chinese to Stage 3.
+- Express tension via incompatible predictions and observed evidence in restrained academic prose; exclude blog/lecture tone, staged dialogue, promotional badges, and result ledgers.
+- Keep the abstract selective (no numeric quota); let the conclusion state the supported resolution and residual boundary without replaying the abstract.
+- Run `rds verify --json` and `rds fig joint --paper <tex> --pdf <paper.pdf> --page 1`, then inspect every compiled main-body page.
 
 ## Stage 2 — Automated Tiered Loop & Rollback (Max 2 Rounds/Tier)
 
-Advance automatically inside an approved tier (`revise -> verify -> page self-audit -> cold rds review --tier <active>`), reporting a unified 1–6 **`scoreboard`** (`overall_score_6` / `composite_score_6` vs. `best_score_6` plus `method`, `novelty`, `exposition`):
-- **Tier 1 (`--tier method`) -> Tier 2** when `method >= 4.5` with zero major blockers (run `--mode code-audit --code <dir> --with-paper` once, then `--recheck`).
-- **Tier 2 (`--tier novelty`) -> Tier 3** when `novelty >= 4.5` with zero structural blockers.
-- **Tier 3 (`--tier exposition`) -> Stage 3** when `exposition >= 4.5`, `ai_slop_risk == low`, and `--compare <baseline>` clears. Quarantine caveats in Limitations/Appendix; rewrite paragraphs cleanly rather than swapping punctuation.
-- **Controlled Rollback**: Tier 3 never runs ad-hoc experiments alone; if `escalation_needed` (`rollback_to_tier2|rollback_to_tier1`), `SCORE_REGRESSION_REVERT`, or `REVIEW_ROUND_CAP` fires, halt for author decision (`rds review <target> --rollback tier1|tier2`). Preserve drafts `>= 4.5` for `--compare`.
+Advance inside an approved tier (`revise -> verify -> page self-audit -> cold rds review --tier <active>`), freezing independent blind reconstructions before author-intent comparison and tracking the 1–6 `scoreboard`:
+- **Tier 1 (`--tier method`) -> Tier 2** (`method >= 4.5`, 0 major blockers; run `--mode code-audit --code <dir> --with-paper` once, then `--recheck`).
+- **Tier 2 (`--tier novelty`) -> Tier 3** (`novelty >= 4.5`, 0 structural blockers).
+- **Tier 3 (`--tier exposition`) -> Stage 3** (`exposition >= 4.5`, `ai_slop_risk == low`, `--compare <baseline>` clears without diluting claims or counterevidence).
+- **Controlled Rollback**: On `escalation_needed != none`, `SCORE_REGRESSION_REVERT`, or `REVIEW_ROUND_CAP`, halt for decision (`rds review <target> --rollback tier1|tier2`).
 
-## Stage 3 — Final Typesetting & Standalone Chinese Edition
+## Stage 3 — Final Typesetting & Bilingual Collapsible ZH/EN HTML
 
-After all three tiers clear (`--tier all` / `--mode freeze`): run `rds verify --no-sorry` and `rds bib --fix-dblp`; finalize layout via `latex-typeset`; then draft `latex/sections_zh/*.tex` independently in formal academic Chinese (retaining standard ML terms in English). Rebuttals: [rebuttal.md](references/rebuttal.md).
+After all tiers clear (`--tier all` / `--mode freeze`): run `rds verify --no-sorry` and `rds bib --fix-dblp`; polish layout via `latex-typeset`; draft `latex/sections_zh/*.tex` independently (retaining standard ML nouns in English) and build the PDF-layout-faithful bilingual HTML with collapsible English originals via `rds bilingual <paper_dir>`. Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand
 
