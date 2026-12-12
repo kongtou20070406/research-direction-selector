@@ -216,7 +216,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                 elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id in arg_vars: used_attrs.add(n.target.attr)
             if not dynamic_or_forwarded and any(isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in ast.walk(fn)): dynamic_or_forwarded = True
             if not dynamic_or_forwarded:
-                all_p = parsed_p | set(child_p) | {po for *_, po in flag_defs if po}
+                all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
                 p_attr_ids = {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in all_p}
                 escaped_p = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id in all_p and isinstance(n.ctx, ast.Load) and id(n) not in p_attr_ids}
                 disp_fn = _disp_id(fn.name)
