@@ -318,10 +318,123 @@ def test_rds_cli_verify_repo_contract_and_guards(tmp_path: Path, capsys: pytest.
     assert rds_cli.main(["verify", "--repo", str(tmp_path), "--stage", "language"]) == 2
     capsys.readouterr()
 
-    # Missing repo dir fails with exit 1
-    assert rds_cli.main(["verify", "--repo", str(tmp_path / "does_not_exist"), "--json"]) == 1
+    # Missing repo dir -> exit 2 (usage error, not repo defect)
+    assert rds_cli.main(["verify", "--repo", str(tmp_path / "does_not_exist"), "--json"]) == 2
     err_payload = json.loads(capsys.readouterr().out)
-    assert err_payload["ok"] is False
+    assert err_payload["ok"] is False and "usage_error" in err_payload
+
+    # Empty --since= must still be rejected as conflicting with --repo
+    assert rds_cli.main(["verify", "--repo", str(tmp_path), "--since="]) == 2
+    capsys.readouterr()
+
+    # Duplicate --repo or --pack must fail with exit 2
+    assert rds_cli.main(["verify", "--repo", str(tmp_path), "--repo", str(tmp_path)]) == 2
+    capsys.readouterr()
+
+    # --pack pointing to an existing directory must fail cleanly with exit 2
+    assert rds_cli.main(["verify", "--repo", str(tmp_path), "--pack", str(tmp_path)]) == 2
+    capsys.readouterr()
+
+
+def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:
+    tok_sk = "sk-" + "Q9W8E7R6T5Y4U3I2O1P0A9S8"
+    tok_hf = "hf_" + "Z1X2C3V4B5N6M7Q8W9E0R1T2Y3U4I5O6P7"
+    win_lower = "C:\\u" + "sers\\alice\\proj\\train.py"
+    win_space = "C:\\U" + "sers\\Alice Smith\\proj\\train.py"
+    posix_bare = "/ho" + "me/alice"
+    # P0-1: secret starts at col 120 right next to a syntax error (truncation at 140 must not leak prefix)
+    _write(tmp_path / "long_secret.py", "#" + " " * 119 + tok_sk + "\ndef broken(:\n    pass\n")
+    # P0-2: secret in filename with leading underscore + HF token + Windows/POSIX path variants
+    _write(tmp_path / ("run_" + tok_sk + ".py"), f'HF = "{tok_hf}"\nA = r"{win_lower}"\nB = r"{win_space}"\nC = "{posix_bare}"\n')
+
+    pack_path = tmp_path / "scrubbed.md"
+    rep = rds_repo_audit.run_repo_audit(tmp_path, pack_out=pack_path)
+    assert rep["ok"] is False
+    codes = {d["code"] for d in rep["confirmed"]}
+    assert {"PYTHON-SYNTAX-ERROR", "SECRET-TOKEN-LEAK"} <= codes
+    assert sum(1 for s in rep["suspicions"] if s["code"] == "LOCAL-HOME-PATH") >= 3
+
+    md = pack_path.read_text(encoding="utf-8")
+    for leak in (tok_sk, tok_sk[:10], tok_hf, tok_hf[:10], "alice", "Alice", "Smith"):
+        assert leak not in md, f"Leaked {leak!r} into dossier"
+    assert "<REDACTED_SECRET>" in md
+    assert "<REDACTED_HOME>" in md
+
+
+def test_p0_pack_refuses_hardlink_and_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    readme = _write(repo / "README.md", "# Important README\n")
+    hardlink_pack = repo / "audit-context.md"
+    os.link(readme, hardlink_pack)
+
+    rep_hl = rds_repo_audit.run_repo_audit(repo, pack_out=hardlink_pack)
+    assert rep_hl["ok"] is False and "hardlink" in rep_hl.get("usage_error", "")
+    assert readme.read_text(encoding="utf-8") == "# Important README\n"
+
+    # Symlink rejection (works on all platforms including non-admin Windows via Path.is_symlink)
+    sym_pack = repo / "sym_pack.md"
+    orig_is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: True if self == sym_pack else orig_is_symlink(self))
+    rep_sym = rds_repo_audit.run_repo_audit(repo, pack_out=sym_pack)
+    assert rep_sym["ok"] is False and "symlink" in rep_sym.get("usage_error", "")
+
+
+def test_p1_github_dir_tests_real_secret_bom_argparse_aliases_and_links(tmp_path: Path) -> None:
+    real_tok = "sk-" + "live9X8kP2mQ4vR7wT3yN6bC1"
+    # P1-1: .github/workflows, tests/config.py real token, and `# re.compile(` comment bypass must ALL be caught
+    _write(tmp_path / ".github" / "workflows" / "train.yml", f"env:\n  KEY: {real_tok}\n")
+    _write(tmp_path / "tests" / "config.py", f'KEY = "{real_tok}" # re.compile(bypass)\n')
+    # P1-2: argparse first long option + simple alias `ns = args` must have 0 FP
+    _write(
+        tmp_path / "cli_ok.py",
+        """import argparse
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lr", "--learning-rate", type=float, default=1e-3)
+    args = ap.parse_args(argv)
+    ns = args
+    return ns.lr
+""",
+    )
+    # P1-3: UTF-8 BOM valid Python file must parse with 0 syntax errors
+    (tmp_path / "bom_ok.py").write_bytes(b"\xef\xbb\xbfx = 42\n")
+    # P1-4: URL-encoded spaces, doc-relative resolution (no root fallback), and repo escape
+    _write(tmp_path / "docs" / "My File.md", "# OK\n")
+    _write(tmp_path / "guide.md", "# Root guide\n")
+    _write(
+        tmp_path / "docs" / "index.md",
+        "[spaced](My%20File.md)\n[wrong_rel](guide.md)\n[escape](../../../outside.md)\n",
+    )
+    # Tuple broad except caught
+    _write(tmp_path / "exc.py", "def f():\n    try:\n        return 1\n    except (Exception,):\n        pass\n")
+
+    rep = rds_repo_audit.run_repo_audit(tmp_path)
+    sec_paths = {d["path"] for d in rep["confirmed"] if d["code"] == "SECRET-TOKEN-LEAK"}
+    assert ".github/workflows/train.yml" in sec_paths
+    assert "tests/config.py" in sec_paths
+    assert not any(d["code"] == "UNUSED-ARGPARSE-FLAG" for d in rep["confirmed"])
+    assert not any(d["code"] == "PYTHON-SYNTAX-ERROR" for d in rep["confirmed"])
+
+    broken = [d["message"] for d in rep["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    assert not any("My File.md" in m for m in broken)
+    assert any("guide.md" in m for m in broken)
+    assert any("escapes repository root" in m for m in broken)
+    assert any(s["code"] == "SWALLOWED-EXCEPT" and s["path"] == "exc.py" for s in rep["suspicions"])
+
+
+def test_p1_invariants_zero_tests_and_timeout_go_to_unchecked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(tmp_path / "tests" / "test_empty_invariant.py", "VAL = 1\n")
+    rep_empty = rds_repo_audit.run_repo_audit(tmp_path, run_invariants=True)
+    assert rep_empty["ok"] is True
+    assert any("collected 0 tests" in u for u in rep_empty["unchecked"])
+
+    def _boom(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd=["pytest"], timeout=1)
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    rep_to = rds_repo_audit.run_repo_audit(tmp_path, run_invariants=True)
+    assert rep_to["ok"] is True
+    assert any("TimeoutExpired" in u for u in rep_to["unchecked"])
 
 
 def test_charter_line_caps_and_zero_fp_on_fixed_torch_guard() -> None:
@@ -330,10 +443,10 @@ def test_charter_line_caps_and_zero_fp_on_fixed_torch_guard() -> None:
     assert len((SCRIPTS_DIR / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
 
     tg_path = REPO_ROOT / "skills" / "research-gate" / "scripts" / "torch_guard.py"
-    c, s, _, _ = rds_repo_audit._scan_python_ast(
+    c, s, _, _, ok, _ = rds_repo_audit._scan_python_ast(
         "skills/research-gate/scripts/torch_guard.py",
         tg_path.read_text(encoding="utf-8"),
         is_test=False, soft_lines=600, max_lines=1000, repo_stems=set(),
     )
-    assert c == []
+    assert ok is True and c == []
     assert not any(x["code"] in ("PARITY-SILENT-DETACH-SKIP", "CAUSAL-UNWEIGHTED-SUM") for x in s)

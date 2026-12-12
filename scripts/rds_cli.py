@@ -438,7 +438,7 @@ def _cmd_verify(rest: list[str]) -> int:
     for flg, kw in (
         ("target", {"nargs": "?", "type": Path, "default": None}), ("--stage", {"choices": ("science", "story", "language", "visual"), "default": None}),
         ("--since", {"default": None}), ("--code", {"action": "append", "type": Path, "default": []}),
-        ("--repo", {"type": Path, "default": None}), ("--pack", {"type": Path, "default": None}),
+        ("--repo", {"action": "append", "type": Path, "default": []}), ("--pack", {"action": "append", "type": Path, "default": []}),
         ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}),
         ("--with-paper", {"action": "store_true"}), ("--no-sorry", {"action": "store_true"}),
         ("--dry-run", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}), ("--ai", {"action": "store_true"}),
@@ -449,15 +449,18 @@ def _cmd_verify(rest: list[str]) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
     want_json, target = bool(args.as_json or args.ai), args.target
-    if (args.pack or args.run_invariants or args.strict_public) and args.repo is None:
-        print("rds verify: --pack/--run-invariants/--strict-public require --repo <DIR>", file=sys.stderr)
-        return 2
-    if args.repo is not None:
-        if any((target is not None, args.code, args.stage, args.since, args.no_sorry, args.with_paper, args.dry_run)):
-            print("rds verify: --repo cannot be combined with manuscript/code-audit flags", file=sys.stderr)
-            return 2
+    if len(args.repo) > 1 or len(args.pack) > 1:
+        print("rds verify: duplicate --repo or --pack flag is not allowed", file=sys.stderr); return 2
+    repo_dir, pack_out = (args.repo[0] if args.repo else None), (args.pack[0] if args.pack else None)
+    if (pack_out is not None or args.run_invariants or args.strict_public) and repo_dir is None:
+        print("rds verify: --pack/--run-invariants/--strict-public require --repo <DIR>", file=sys.stderr); return 2
+    if repo_dir is not None:
+        if any((target is not None, args.code, args.stage is not None, args.since is not None, args.no_sorry, args.with_paper, args.dry_run)):
+            print("rds verify: --repo cannot be combined with manuscript/code-audit flags", file=sys.stderr); return 2
         ra = _load_script("rds_repo_audit")
-        rep = ra.run_repo_audit(args.repo, pack_out=args.pack, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public))
+        rep = ra.run_repo_audit(repo_dir, pack_out=pack_out, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public))
+        if rep.get("usage_error"):
+            print(json.dumps(rep, ensure_ascii=False, separators=(",", ":")) if want_json else ra.format_report_text(rep), file=sys.stdout if want_json else sys.stderr); return 2
         print(json.dumps(rep, ensure_ascii=False, separators=(",", ":")) if want_json else ra.format_report_text(rep))
         return 0 if rep.get("ok") else 1
     if target is not None and not target.exists():
