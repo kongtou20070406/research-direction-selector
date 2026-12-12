@@ -84,23 +84,25 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
 
     sub_src = f'headers["{hdr_k}"] = "{b_pfx}" "{tok_a}"\n'
     sub_ann = f'headers["{hdr_k}"]: str = "{b_pfx}" "{tok_a}"\n'
+    sub_paren_ann = f'headers["{hdr_k}"]: (str) = "{b_pfx}" "{tok_a}"\n'
+    esc_single = f'header = "{hdr_k}: Be\\x61rer {tok_a}"\n'
     assert rds_repo_scrub.secret_lines_in_text(sub_src) == {1} and tok_a not in rds_repo_scrub.scrub_secrets(sub_src)[0]
     assert rds_repo_scrub.secret_lines_in_text(sub_ann) == {1} and tok_a not in rds_repo_scrub.scrub_secrets(sub_ann)[0]
-    for case in (f'{hdr_k}: str = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Optional[str] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Optional["str"] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: "str" | None = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Annotated[str, "m"] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k} = ("{b_pfx}{tok_a}")\n', f'{hdr_k} = ("Be\\x61rer {tok_a}")\n', f'headers["{hdr_k}"] = ("{b_pfx}{tok_a}")\n'):
+    for case in (sub_paren_ann, esc_single, f'tok = "sk\\x2d{q24}"\n', f'{hdr_k}: str = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Optional[str] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Optional["str"] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: ("str") = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: "str" | None = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Annotated[str, Field(repr=False)] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k} = ("{b_pfx}{tok_a}")\n', f'{hdr_k} = ("Be\\x61rer {tok_a}")\n', f'headers["{hdr_k}"] = ("{b_pfx}{tok_a}")\n'):
         assert rds_repo_scrub.secret_lines_in_text(case) == {1}, case
-    for benign in (f'{hdr_k}: int = 1\nother = "{b_pfx}" "{tok_a}"\n', f'headers = {{"{hdr_k}": get_auth(), "other": "{b_pfx}" "{tok_a}"}}\n', f'headers["{hdr_k}"] = "{b_pfx}" + token\n', f'def f({hdr_k}: str, note="{b_pfx}authentication."):\n    pass\n', f'def f({hdr_k}: Union[str, None], note="{b_pfx}authentication."):\n    pass\n', f'def f({hdr_k}: "str", note="{b_pfx}authentication."):\n    pass\n'):
+    for benign in (f'{hdr_k}: int = 1\nother = "{b_pfx}" "{tok_a}"\n', f'headers = {{"{hdr_k}": get_auth(), "other": "{b_pfx}" "{tok_a}"}}\n', f'headers["{hdr_k}"] = "{b_pfx}" + token\n', f'def f({hdr_k}: str, note="{b_pfx}authentication."):\n    pass\n', f'def f({hdr_k}: (str), note="{b_pfx}authentication."):\n    pass\n', f'def f({hdr_k}: Annotated[str, Field(repr=False)], note="{b_pfx}authentication."):\n    pass\n', f'def f({hdr_k}: Union[str, None], note="{b_pfx}authentication."):\n    pass\n', f'def f({hdr_k}: "str", note="{b_pfx}authentication."):\n    pass\n', 'msg = "See Be\\x61rer authentication."\n'):
         assert rds_repo_scrub.secret_lines_in_text(benign) == set(), benign
     repo_sub = tmp_path / "v19_sub"; _write(repo_sub / "auth.py", f"headers = {{}}\n{sub_src}try: pass\nexcept Exception: pass\n")
     pack_sub = tmp_path / "v19_sub.md"; rep_sub = rds_repo_audit.run_repo_audit(repo_sub, pack_out=pack_sub)
     assert rep_sub["ok"] is False and ("SECRET-TOKEN-LEAK", "auth.py", 2) in {(d["code"], d["path"], d["line"]) for d in rep_sub["confirmed"]}
     _assert_4out(rep_sub, pack_sub, tok_a)
-    for m_src in (sub_src, sub_ann):
-        msg_sub = m_src + "x" * (198 - len(tok_a))
+    for idx_m, m_src in enumerate((sub_src, sub_ann, sub_paren_ann, esc_single)):
+        msg_sub = m_src + "x" * 183
         assert msg_sub[-200:].startswith(tok_a) and tok_a not in rds_repo_scrub.scrub_streams("", msg_sub)[-200:]
-    repo_si = tmp_path / "v19_si"; _write(repo_si / "tests" / "test_si_invariant.py", "def test_ok():\n    assert True\n")
-    _mock_pytest_stderr(monkeypatch, sub_ann + "x" * 183)
-    pack_si = tmp_path / "v19_si.md"; rep_si = rds_repo_audit.run_repo_audit(repo_si, run_invariants=True, pack_out=pack_si); monkeypatch.undo()
-    assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_si["confirmed"]); _assert_4out(rep_si, pack_si, tok_a)
+        repo_si = tmp_path / f"v21_si_{idx_m}"; _write(repo_si / "tests" / "test_si_invariant.py", "def test_ok():\n    assert True\n")
+        _mock_pytest_stderr(monkeypatch, msg_sub)
+        pack_si = tmp_path / f"v21_si_{idx_m}.md"; rep_si = rds_repo_audit.run_repo_audit(repo_si, run_invariants=True, pack_out=pack_si); monkeypatch.undo()
+        assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_si["confirmed"]); _assert_4out(rep_si, pack_si, tok_a)
 
     sec_dir_tok = f"hf_{t24}"
     rep_miss = rds_repo_audit.run_repo_audit(tmp_path / sec_dir_tok)
@@ -126,4 +128,6 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     assert rds_repo_scrub.secret_lines_in_text(f"{hdr_k}={b_pfx.strip()}+" * 1000 + "0" * 20, is_test=False) == {1}
     assert rds_repo_scrub.secret_lines_in_text(b_pfx.strip() + "\n" * 4000 + ("AKIA" + "Q" * 16 + "/") * 4000) == set(range(1, 4002))
     assert rds_repo_scrub.py_concat_secret_lines('if True:\n    pass\n  pass\n' * 2000 + 'x = "a" "b"\n') == set()
-    assert (time.perf_counter() - t0) < 2.0
+    big_ap = f"# sk-{q24}\ndef f(p):\n" + "".join(f'    p.add_argument("--x{i:05d}")\n' for i in range(2500)) + "    return p.parse_args()\n"
+    assert rds_repo_audit._scan_python_ast("big_ap.py", big_ap, is_test=False, soft_lines=5000, max_lines=5000, repo_stems=set())[0] == []
+    assert (time.perf_counter() - t0) < 2.5

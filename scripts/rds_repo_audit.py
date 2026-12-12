@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import argparse, ast, hashlib, io, json, os, re, subprocess, sys, tempfile, tokenize  # noqa: E401
+import argparse, ast, bisect, hashlib, io, json, os, re, subprocess, sys, tempfile, tokenize  # noqa: E401
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -114,7 +114,7 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
         files.append({"path": pub_rel, "abs": resolved, "ext": real_ext, "bytes": sz, "lines": n_lines, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if real_ext == ".py" else b"", "secret_name": secret_name, "is_test": is_test_p or p.name.startswith("test_")})
     return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unreadable, "decode_notes": decode_notes, "walk_errors": walk_errs, "raw_to_pub": raw_to_pub, "secret_rels": secret_rels, "ext_counts": dict(ext_counts.most_common(12)), "total_lines": total_lines}
 
-def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] | None = None) -> tuple[str, bool] | None:
+def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] | None = None, ln_idx: tuple[list[int], list[int]] | None = None, sec_sorted: list[int] | None = None) -> tuple[str, bool] | None:
     if any(kw.arg is None for kw in call.keywords) or any(not (isinstance(a, ast.Constant) and isinstance(a.value, str)) for a in call.args): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
     act, h_kw = kws.get("action"), kws.get("help")
@@ -122,8 +122,10 @@ def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] |
     if isinstance(h_kw, ast.Constant) and isinstance(h_kw.value, str) and _LEGACY_HELP_RE.search(h_kw.value): return None
     raw_opts = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
     end_ln = getattr(call, "end_lineno", None) or call.lineno
-    sp_lns = rds_repo_scrub.phys_to_sp_lines(text, call.lineno, end_ln) if (sec_lines and text) else set(range(call.lineno, end_ln + 1))
-    in_sec_ln = bool(sec_lines and (sp_lns & sec_lines))
+    if sec_lines:
+        lo, hi = rds_repo_scrub.phys_to_sp_bounds(text, call.lineno, end_ln, idx=ln_idx) if text else (call.lineno, end_ln)
+        in_sec_ln = (bisect.bisect_left(sec_sorted, lo) < bisect.bisect_right(sec_sorted, hi)) if sec_sorted is not None else any(lo <= ln <= hi for ln in sec_lines)
+    else: in_sec_ln = False
     if "dest" in kws:
         dk = kws["dest"]
         if not (isinstance(dk, ast.Constant) and isinstance(dk.value, str) and dk.value.strip()): return None
@@ -167,6 +169,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                 suspicions.append({"code": "SWALLOWED-EXCEPT", "path": rel, "line": node.lineno, "message": "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"})
     fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     eff_sec = rds_repo_scrub.secret_lines_in_text(text, is_test=False) if sec_lines is None else sec_lines
+    ln_idx, sec_sorted = (rds_repo_scrub.line_index(text), sorted(eff_sec)) if eff_sec else (None, None)
     if not is_test:
         for fn in fns:
             arg_vars, flag_defs, parse_calls, tracked_calls, dynamic_or_forwarded = set(), [], [], set(), False
@@ -190,7 +193,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     if n.value.func.attr in _KNOWN_METHODS or not isinstance(n.target, ast.Name): dynamic_or_forwarded = True
                     if isinstance(n.target, ast.Name): arg_vars.add(n.target.id)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument":
-                    if extracted := _extract_argparse_dest(n, text, eff_sec): flag_defs.append((extracted[0], extracted[1], n.lineno))
+                    if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted): flag_defs.append((extracted[0], extracted[1], n.lineno))
             if any(id(c) not in tracked_calls for c in parse_calls): dynamic_or_forwarded = True
             if not (arg_vars and flag_defs) or dynamic_or_forwarded: continue
             safe_name_ids: set[int] = set()
