@@ -30,6 +30,7 @@ _KNOWN_METHODS = frozenset({"parse_known_args", "parse_known_intermixed_args"})
 _safe_rel_key, _has_real_secret = rds_repo_scrub.safe_rel_key, rds_repo_scrub.has_secret_raw
 _path_stays_inside, _has_link_below, _scrub_streams = rds_repo_scrub.path_stays_inside, rds_repo_scrub.has_link_below, rds_repo_scrub.scrub_streams
 def _disp_id(s: str) -> str: return "<REDACTED_SECRET>" if _has_real_secret(s, is_test=False) else s
+def _usage_err(msg: str, **extra: Any) -> dict[str, Any]: return {"ok": False, "usage_error": rds_repo_scrub.scrub_secrets(msg)[0], "confirmed": [], "suspicions": [], "unchecked": [], **extra}
 
 def _safe_rel(p: Path, root: Path) -> tuple[str | None, str]:
     try: raw_rel = p.relative_to(root).as_posix(); return _safe_rel_key(raw_rel), raw_rel
@@ -95,14 +96,14 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
             resolved = p.resolve(); st = resolved.stat()
             if resolved in ex_abs or (st.st_dev, st.st_ino) in ex_ino: continue
             sz = st.st_size
-        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else str(exc), "secret_name": secret_name}); continue
+        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else rds_repo_scrub.scrub_secrets(str(exc))[0], "secret_name": secret_name}); continue
         real_ext = _safe_rel_key(p.suffix.lower()) or "(no_ext)"
         disp_ext = "(redacted_ext)" if (secret_name and real_ext not in _TEXT_EXTS) else real_ext
         ext_counts[disp_ext] += 1
         if sz > max_bytes: skipped.append({"path": pub_rel, "reason": f"oversized ({sz // 1024} KB > {max_bytes // 1024} KB)", "secret_name": secret_name}); continue
         if real_ext not in _TEXT_EXTS and p.name not in ("Makefile", "Dockerfile", "LICENSE"): skipped.append({"path": pub_rel, "reason": f"non_text_ext ({disp_ext})", "secret_name": secret_name}); continue
         try: raw = resolved.read_bytes()
-        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else str(exc), "secret_name": secret_name}); continue
+        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else rds_repo_scrub.scrub_secrets(str(exc))[0], "secret_name": secret_name}); continue
         if b"\x00" in raw[:4096]: skipped.append({"path": pub_rel, "reason": "binary_content", "secret_name": secret_name}); continue
         if real_ext == ".py":
             try: enc, _ = tokenize.detect_encoding(io.BytesIO(raw).readline); text = raw.decode(enc, errors="replace")
@@ -361,20 +362,18 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
     """Run deterministic 0-token whole-repo audit returning Confirmed / Suspicion / Unchecked buckets."""
     try:
         root = repo.expanduser().resolve()
-        if not root.is_dir(): return {"ok": False, "usage_error": f"repo directory does not exist: {repo}", "confirmed": [], "suspicions": [], "unchecked": []}
-    except (OSError, RuntimeError) as exc: return {"ok": False, "usage_error": f"invalid repo path: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
+        if not root.is_dir(): return _usage_err(f"repo directory does not exist: {repo}")
+    except (OSError, RuntimeError) as exc: return _usage_err(f"invalid repo path: {exc}")
     ex_abs, ex_ino = set(), set()
     if pack_out is not None:
         try:
             safe_pack, pack_err = rds_repo_pack.validate_pack_target(pack_out, repo_root=root, repo_raw=repo)
-            if pack_err or safe_pack is None: return {"ok": False, "usage_error": pack_err or f"invalid pack target: {pack_out}", "confirmed": [], "suspicions": [], "unchecked": []}
+            if pack_err or safe_pack is None: return _usage_err(pack_err or f"invalid pack target: {pack_out}")
             ex_abs.add(safe_pack)
             if safe_pack.exists(): st = safe_pack.stat(); ex_ino.add((st.st_dev, st.st_ino))
-        except (OSError, RuntimeError) as exc: return {"ok": False, "usage_error": f"invalid pack target: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
-
+        except (OSError, RuntimeError) as exc: return _usage_err(f"invalid pack target: {exc}")
     inv = _collect_inventory(root, exclude_inodes=ex_ino, exclude_abs=ex_abs)
-    if inv.get("git_error"):
-        return {"ok": False, "usage_error": inv["git_error"], "source_mode": inv["source_mode"], "confirmed": [], "suspicions": [], "unchecked": [inv["git_error"]]}
+    if inv.get("git_error"): return _usage_err(inv["git_error"], source_mode=inv["source_mode"], unchecked=[rds_repo_scrub.scrub_secrets(inv["git_error"])[0]])
     files, py_files = inv["files"], [f for f in inv["files"] if f["ext"] == ".py"]
     repo_stems = {Path(f["path"]).stem for f in py_files}
     confirmed, suspicions, import_graph, parse_notes, py_parsed_ok = [], [], {}, list(inv.get("decode_notes") or []), 0
@@ -419,7 +418,7 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
     }
     if pack_out is not None:
         try: report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
-        except (OSError, ValueError) as exc: return {"ok": False, "usage_error": f"failed to write pack dossier: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
+        except (OSError, ValueError) as exc: return _usage_err(f"failed to write pack dossier: {exc}")
     return report
 
 def format_report_text(rep: dict[str, Any]) -> str:

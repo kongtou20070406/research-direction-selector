@@ -19,92 +19,106 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _assert_4out(rep: dict, pack_p: Path, *toks: str) -> None:
+    for ch in (json.dumps(rep), json.dumps(rds_repo_scrub.scrub_json_obj(rep)), rds_repo_audit.format_report_text(rep), pack_p.read_text(encoding="utf-8")):
+        for tok in toks: assert tok not in ch
+
+
+def _mock_pytest_stderr(monkeypatch: pytest.MonkeyPatch, msg: str) -> None:
+    orig_run = subprocess.run
+    def _run(cmd, *a, **kw):
+        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=msg)
+        if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _run)
+
+
 def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_perf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # P0-1: Overlapping anchors (`["AKI", "AIza", Q*30]`) + exact 200-char tail truncation across all 4 outputs
     tail30 = "Q" * 30
     assert rds_repo_scrub._buf_has_secret(["AKI", "AIza", tail30], is_test=False)
     assert not rds_repo_scrub._buf_has_secret(["AKI", "AIza", "1234567890" + "Q" * 20], is_test=True)
     assert rds_repo_scrub._buf_has_secret(["%41", "%73%6b%2d", "Q" * 24], is_test=False)
     msg_200 = f"AssertionError: can't\n> TOK = \"AKI\" \"AIza\" '{tail30}'\n" + "x" * 168
-    assert msg_200[-200:].startswith(tail30)
-    assert tail30 not in rds_repo_scrub.scrub_streams("", msg_200)
+    assert msg_200[-200:].startswith(tail30) and tail30 not in rds_repo_scrub.scrub_streams("", msg_200)
+    repo_ov = tmp_path / "v18_ov"; _write(repo_ov / "tests" / "test_ov_invariant.py", "def test_ok():\n    assert True\n")
+    _mock_pytest_stderr(monkeypatch, msg_200)
+    pack_ov = tmp_path / "v18_ov.md"; rep_ov = rds_repo_audit.run_repo_audit(repo_ov, run_invariants=True, pack_out=pack_ov); monkeypatch.undo()
+    assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_ov["confirmed"]); _assert_4out(rep_ov, pack_ov, tail30)
 
-    repo_ov = tmp_path / "v18_ov"
-    _write(repo_ov / "tests" / "test_ov_invariant.py", "def test_ok():\n    assert True\n")
-    orig_run = subprocess.run
-    def _ov_run(cmd, *a, **kw):
-        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=msg_200)
-        if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return orig_run(cmd, *a, **kw)
-    monkeypatch.setattr(subprocess, "run", _ov_run)
-    pack_ov = tmp_path / "v18_ov.md"
-    rep_ov = rds_repo_audit.run_repo_audit(repo_ov, run_invariants=True, pack_out=pack_ov)
-    monkeypatch.undo()
-    assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_ov["confirmed"])
-    for ch in (json.dumps(rep_ov), json.dumps(rds_repo_scrub.scrub_json_obj(rep_ov)), rds_repo_audit.format_report_text(rep_ov), pack_ov.read_text(encoding="utf-8")):
-        assert tail30 not in ch
-
-    # P0-2: Authorization dict key / multi-line parenthesized / assignment + implicit string-concat Bearer value + negative controls
-    hdr_k, b_pfx = "Authoriz" + "ation", "Be" + "arer "
-    tok_a, tok_b = "AbCdEfGhIjKlMnO", "ZyXwVuTsRqPoNmL"
+    hdr_k, b_pfx, tok_a, tok_b = "Authoriz" + "ation", "Be" + "arer ", "AbCdEfGhIjKlMnO", "ZyXwVuTsRqPoNmL"
     repo_au = tmp_path / "v18_auth"
-    _write(
-        repo_au / "auth_concat.py",
-        f'headers = {{"{hdr_k}": "{b_pfx}" \'{tok_a}\'}}\ntry: pass\nexcept Exception: pass\n',
-    )
-    _write(
-        repo_au / "auth_ml.py",
-        f'headers = {{\n    "{hdr_k}": (\n        "{b_pfx}"\n        \'{tok_b}\'\n    )\n}}\ntry: pass\nexcept Exception: pass\n',
-    )
+    _write(repo_au / "auth_concat.py", f'headers = {{"{hdr_k}": "{b_pfx}" \'{tok_a}\'}}\ntry: pass\nexcept Exception: pass\n')
+    _write(repo_au / "auth_ml.py", f'headers = {{\n    "{hdr_k}": (\n        "{b_pfx}"\n        \'{tok_b}\'\n    )\n}}\ntry: pass\nexcept Exception: pass\n')
     _write(repo_au / "prose_ok.py", f'msg = "See {b_pfx}authentication. " "Also {b_pfx}documentation."\nheaders = {{"{hdr_k}": "{b_pfx}" + token}}\nother = {{"{hdr_k}": "Basic " "{tok_a}"}}\n')
-    pack_au = tmp_path / "v18_auth.md"
-    rep_au = rds_repo_audit.run_repo_audit(repo_au, pack_out=pack_au)
+    pack_au = tmp_path / "v18_auth.md"; rep_au = rds_repo_audit.run_repo_audit(repo_au, pack_out=pack_au)
     triples_au = {(d["code"], d["path"], d["line"]) for d in rep_au["confirmed"]}
     assert ("SECRET-TOKEN-LEAK", "auth_concat.py", 1) in triples_au
     assert {("SECRET-TOKEN-LEAK", "auth_ml.py", 2), ("SECRET-TOKEN-LEAK", "auth_ml.py", 3), ("SECRET-TOKEN-LEAK", "auth_ml.py", 4)} <= triples_au
     assert not any(d["path"] == "prose_ok.py" for d in rep_au["confirmed"])
     assert rds_repo_scrub.secret_lines_in_text(f'{hdr_k} = "{b_pfx}" \'{tok_a}\'\n') == {1}
     assert rds_repo_scrub.secret_lines_in_text(f'headers = {{"{hdr_k}": "{b_pfx}" "placeholder"}}\n', is_test=True) == set()
-    for ch in (json.dumps(rep_au), json.dumps(rds_repo_scrub.scrub_json_obj(rep_au)), rds_repo_audit.format_report_text(rep_au), pack_au.read_text(encoding="utf-8")):
-        assert tok_a not in ch and tok_b not in ch
+    _assert_4out(rep_au, pack_au, tok_a, tok_b)
 
-    # Standalone TokenError multi-line recovery
     q24 = "Q" * 24
-    bad_tok = f'x = \'unclosed\nap.add_argument("--x" "sk-"\n                "{q24}")\n'
-    assert rds_repo_scrub.py_concat_secret_lines(bad_tok, is_test=False) == {2, 3}
-    repo_te = tmp_path / "v18_te"
-    _write(repo_te / "bad_tok.py", bad_tok)
-    pack_te = tmp_path / "v18_te.md"
-    rep_te = rds_repo_audit.run_repo_audit(repo_te, pack_out=pack_te)
-    triples_te = {(d["code"], d["path"], d["line"]) for d in rep_te["confirmed"]}
-    assert {("SECRET-TOKEN-LEAK", "bad_tok.py", 2), ("SECRET-TOKEN-LEAK", "bad_tok.py", 3)} <= triples_te
-    for ch in (json.dumps(rep_te), json.dumps(rds_repo_scrub.scrub_json_obj(rep_te)), rds_repo_audit.format_report_text(rep_te), pack_te.read_text(encoding="utf-8")):
-        assert q24 not in ch
+    bad_tok = f'x = """unclosed\nap.add_argument("--x" "sk-"\n                "{q24}")\n'
+    _h0, err_r0, is_ind0 = rds_repo_scrub._tok_concat_hits(bad_tok, [0, 16, 44], [0, 16, 44], is_test=False)
+    assert err_r0 == 1 and is_ind0 is False and rds_repo_scrub.py_concat_secret_lines(bad_tok, is_test=False) == {2, 3}
+    repo_te = tmp_path / "v18_te"; _write(repo_te / "bad_tok.py", bad_tok)
+    pack_te = tmp_path / "v18_te.md"; rep_te = rds_repo_audit.run_repo_audit(repo_te, pack_out=pack_te)
+    assert {(d["code"], d["path"], d["line"]) for d in rep_te["confirmed"] if d["path"] == "bad_tok.py"} == {("PYTHON-SYNTAX-ERROR", "bad_tok.py", 1), ("SECRET-TOKEN-LEAK", "bad_tok.py", 2), ("SECRET-TOKEN-LEAK", "bad_tok.py", 3)}
+    _assert_4out(rep_te, pack_te, q24)
 
-    # P1-2: Raw report function-name sanitization across PARITY, CAUSAL, DUPLICATE-HELPER, and SyntaxError msg
-    r24, s24, t24 = "R" * 24, "S" * 24, "T" * 24
-    fn_p, fn_c, fn_d, arg_t = f"check_parity_hf_{q24}", f"check_causal_hf_{r24}", f"dup_helper_hf_{s24}", f"hf_{t24}"
+    r24, s24, t24, u24 = "R" * 24, "S" * 24, "T" * 24, "U" * 24
+    fn_p, fn_c, fn_d, arg_t, fn_u = f"check_parity_hf_{q24}", f"check_causal_hf_{r24}", f"dup_helper_hf_{s24}", f"hf_{t24}", f"parse_hf_{u24}"
     dup_body = f"def {fn_d}(a, b):\n    x = a + b\n    y = x * 2\n    z = y - 1\n    w = z + a\n    u = w * b\n    return u\n"
     repo_fn = tmp_path / "v18_fn"
-    _write(
-        repo_fn / "parity_guard.py",
-        f"def {fn_p}(yr, yc):\n    if yr.requires_grad and yc.requires_grad:\n        return 0\n    return 1\n\n"
-        f"def {fn_c}(y):\n    y.sum().backward()\n    return 0\n\n" + dup_body,
-    )
-    _write(repo_fn / "parity_guard2.py", dup_body)
-    _write(repo_fn / "dup_arg_syn.py", f"# coding: {arg_t}\nx = 1\n")
-    pack_fn = tmp_path / "v18_fn.md"
-    rep_fn = rds_repo_audit.run_repo_audit(repo_fn, pack_out=pack_fn)
-    susp_codes = {s["code"] for s in rep_fn["suspicions"]}
-    assert {"PARITY-SILENT-DETACH-SKIP", "CAUSAL-UNWEIGHTED-SUM", "DUPLICATE-HELPER"} <= susp_codes
+    _write(repo_fn / "parity_guard.py", f"import argparse\ndef {fn_p}(yr, yc):\n    if yr.requires_grad and yc.requires_grad:\n        return 0\n    return 1\n\ndef {fn_c}(y):\n    y.sum().backward()\n    return 0\n\ndef {fn_u}():\n    ap = argparse.ArgumentParser()\n    ap.add_argument('--unused')\n    args = ap.parse_args()\n    return 0\n\n" + dup_body)
+    _write(repo_fn / "parity_guard2.py", dup_body); _write(repo_fn / "dup_arg_syn.py", f"# coding: {arg_t}\nx = 1\n")
+    pack_fn = tmp_path / "v18_fn.md"; rep_fn = rds_repo_audit.run_repo_audit(repo_fn, pack_out=pack_fn)
+    assert {"PARITY-SILENT-DETACH-SKIP", "CAUSAL-UNWEIGHTED-SUM", "DUPLICATE-HELPER"} <= {s["code"] for s in rep_fn["suspicions"]}
+    assert any(d["code"] == "UNUSED-ARGPARSE-FLAG" and "<REDACTED_SECRET>" in d["message"] for d in rep_fn["confirmed"])
     assert any(d["code"] == "PYTHON-SYNTAX-ERROR" and "<REDACTED_SECRET>" in d["message"] for d in rep_fn["confirmed"])
-    for ch in (json.dumps(rep_fn), json.dumps(rds_repo_scrub.scrub_json_obj(rep_fn)), rds_repo_audit.format_report_text(rep_fn), pack_fn.read_text(encoding="utf-8")):
-        for tok in (q24, r24, s24, t24): assert tok not in ch
+    _assert_4out(rep_fn, pack_fn, q24, r24, s24, t24, u24)
 
-    # P1-1: O(N) linear-time sanity check on both former quadratic counterexamples
+    sub_src = f'headers["{hdr_k}"] = "{b_pfx}" "{tok_a}"\n'
+    assert rds_repo_scrub.secret_lines_in_text(sub_src) == {1} and tok_a not in rds_repo_scrub.scrub_secrets(sub_src)[0]
+    for case in (f'{hdr_k}: str = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: Optional[str] = "{b_pfx}" "{tok_a}"\n', f'{hdr_k}: "str" = "{b_pfx}" "{tok_a}"\n', f'{hdr_k} = ("{b_pfx}{tok_a}")\n', f'headers["{hdr_k}"] = ("{b_pfx}{tok_a}")\n'):
+        assert rds_repo_scrub.secret_lines_in_text(case) == {1}, case
+    for benign in (f'{hdr_k}: int = 1\nother = "{b_pfx}" "{tok_a}"\n', f'headers = {{"{hdr_k}": get_auth(), "other": "{b_pfx}" "{tok_a}"}}\n', f'headers["{hdr_k}"] = "{b_pfx}" + token\n'):
+        assert rds_repo_scrub.secret_lines_in_text(benign) == set(), benign
+    repo_sub = tmp_path / "v19_sub"; _write(repo_sub / "auth.py", f"headers = {{}}\n{sub_src}try: pass\nexcept Exception: pass\n")
+    pack_sub = tmp_path / "v19_sub.md"; rep_sub = rds_repo_audit.run_repo_audit(repo_sub, pack_out=pack_sub)
+    assert rep_sub["ok"] is False and ("SECRET-TOKEN-LEAK", "auth.py", 2) in {(d["code"], d["path"], d["line"]) for d in rep_sub["confirmed"]}
+    _assert_4out(rep_sub, pack_sub, tok_a)
+    msg_sub = sub_src + "x" * 183
+    assert msg_sub[-200:].startswith(tok_a) and tok_a not in rds_repo_scrub.scrub_streams("", msg_sub)[-200:]
+    repo_si = tmp_path / "v19_si"; _write(repo_si / "tests" / "test_si_invariant.py", "def test_ok():\n    assert True\n")
+    _mock_pytest_stderr(monkeypatch, msg_sub)
+    pack_si = tmp_path / "v19_si.md"; rep_si = rds_repo_audit.run_repo_audit(repo_si, run_invariants=True, pack_out=pack_si); monkeypatch.undo()
+    assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_si["confirmed"]); _assert_4out(rep_si, pack_si, tok_a)
+
+    sec_dir_tok = f"hf_{t24}"
+    rep_miss = rds_repo_audit.run_repo_audit(tmp_path / sec_dir_tok)
+    assert rep_miss["ok"] is False and t24 not in json.dumps(rep_miss)
+    clean_r, bad_pk = tmp_path / "v19_clean", tmp_path / sec_dir_tok; clean_r.mkdir(); bad_pk.mkdir()
+    rep_bp = rds_repo_audit.run_repo_audit(clean_r, pack_out=bad_pk)
+    assert rep_bp["ok"] is False and t24 not in json.dumps(rep_bp)
+    sec_root = tmp_path / f"root_{sec_dir_tok}"; _write(sec_root / "a.py", "x = 1\n")
+    orig_rb = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError(f"denied: {self}")) if (self.name == "a.py" and sec_dir_tok in str(self)) else orig_rb(self))
+    rep_unr = rds_repo_audit.run_repo_audit(sec_root); monkeypatch.undo()
+    assert rep_unr["unreadable_files"] and t24 not in json.dumps(rep_unr)
+
+    assert rds_repo_scrub.secret_lines_in_text(f"sk-00000000-sk-{q24}", is_test=True) == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f"sk-test-sk-{q24}", is_test=True) == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f"{hdr_k}={b_pfx.strip()}+1234567890+{hdr_k}={b_pfx.strip()}+ABCD", is_test=True) == {1}
     t0 = time.perf_counter()
     assert not rds_repo_scrub._buf_has_secret(["a", "sk-!"] * 2000, is_test=False)
     assert not rds_repo_scrub._buf_has_secret(["a"] * 2000 + ["%"], is_test=False)
+    assert not rds_repo_scrub._buf_has_secret(["sk-"] * 2000 + ["0" * 20], is_test=True)
+    assert rds_repo_scrub.secret_lines_in_text("sk-" * 2000 + "0" * 20, is_test=False) == {1}
+    assert not rds_repo_scrub.secret_lines_in_text(f"{hdr_k}={b_pfx.strip()}+" * 1000 + "0" * 20, is_test=True)
+    assert rds_repo_scrub.secret_lines_in_text(f"{hdr_k}={b_pfx.strip()}+" * 1000 + "0" * 20, is_test=False) == {1}
     assert (time.perf_counter() - t0) < 1.5
