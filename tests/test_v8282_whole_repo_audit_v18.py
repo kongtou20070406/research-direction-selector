@@ -154,6 +154,16 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     assert rds_repo_scrub.secret_lines_in_text(f'tok = f"{{dyn}} sk-{{\'{q24}\'}}"\n') == {1}
     assert rds_repo_scrub.secret_lines_in_text(f'headers["{hdr_k}"] = f"{b_pfx}{{\'{tok_a}\'}}{{sfx}}"\n') == {1}
     assert rds_repo_scrub.secret_lines_in_text(f'headers["{hdr_k}"] = "{b_pfx}" + "{tok_a}" + sfx\n') == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f'tail = ""\nkey = (saved := f"sk-{{\'{q24}\'}}{{tail}}")\n') == {2}
+    assert rds_repo_scrub.secret_lines_in_text(f'base = b""\nkey = f"{{base + (b\'sk-\' + b\'{q24}\')}}"\n') == {2}
+    assert rds_repo_scrub.secret_lines_in_text(f'key = f"sk-{{b\'{q24}\'}}"\n') == set()
+    for uc in (f'_, {hdr_k.lower()} = (*[0], "{b_pfx}" + "{tok_a}")\n', f'*[{hdr_k.lower()}], = ["{b_pfx}" + "{tok_a}"]\n', f'_, {hdr_k.lower()} = (*[0, "{b_pfx}" + "{tok_a}"],)\n'):
+        assert rds_repo_scrub.secret_lines_in_text(uc) == {1} and tok_a not in rds_repo_scrub.scrub_secrets(uc)[0]
+    fstr_q = 'f"sk-{\'%s\'}"' % q24
+    for dm in (f"E       elif key == {fstr_q}: # c", f"Traceback (most recent call last):\n    key = {fstr_q}", f'E       key = ("sk-"\nE              "{q24}")'):
+        assert rds_repo_scrub.secret_lines_in_text(dm) and q24 not in rds_repo_scrub.scrub_streams("", dm)
+    assert rds_repo_scrub.secret_lines_in_text(f'x=0\rk="sk\\x2d{q24}"\ny=0\n') == {2}
+    assert rds_repo_scrub.secret_lines_in_text(f'x=0\rk="sk-" + "{q24}"\ny=0\n') == {2}
     assert rds_repo_scrub.secret_lines_in_text(f'tok = f"sk\\x2d{q24}"\n') == {1}
     repo_mp = tmp_path / "v22_mp"
     _write(repo_mp / "mp.py", "import argparse\ndef build(argv):\n    pre = argparse.ArgumentParser(add_help=False)\n    pre.add_argument('--config')\n    args, rest = pre.parse_known_args(argv)\n    main = argparse.ArgumentParser()\n    main.add_argument('--width')\n    return args.config, main, rest\n\ndef run(argv):\n    config, parser, rest = build(argv)\n    return config, parser.parse_args(rest).width\n")
@@ -174,10 +184,15 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     _write(repo_mp / "mp_comp_multi.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    return [ns.width for x in (1,) for ns in (ns,)]\n")
     _write(repo_mp / "mp_class_shadow.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    class Box:\n        ns = None\n        def get(self):\n            return ns.width\n    return Box().get()\n")
     _write(repo_mp / "mp_comp_sub.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    a = {}\n    return [0 for a[ns] in (1,)]\n")
+    _write(repo_mp / "mp_comp_gen_tgt.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    a = {}\n    return [ns.width for a[tuple(ns for ns in (1,))] in (0,)]\n")
+    _write(repo_mp / "mp_defarg_walrus.py", "import argparse\ndef build(argv):\n    def get(_=(ns := None)):\n        return ns.width\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    return get()\n")
+    _write(repo_mp / "mp_comp_locals.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    return [x.width for x in (locals()['ns'],)]\n")
+    _write(repo_mp / "mp_class_del.py", "import argparse\ndef build(argv, cond):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    class Box:\n        ns = 9\n        if cond:\n            del ns\n        size = ns.width\n    return Box.size\n")
+    _write(repo_mp / "mp_class_local_dead.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    class Box:\n        ns = 9\n        size = ns\n    return Box.size\n")
     _write(repo_mp / "mp_grp.py", "import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    g = ap.add_argument_group('io')\n    g.add_argument('--dead')\n    args = ap.parse_args()\n    return 0\n")
     _write(repo_mp / "mp_sub_dead.py", "import argparse\ndef main():\n    root = argparse.ArgumentParser()\n    sub = root.add_subparsers().add_parser('run')\n    sub.add_argument('--dead')\n    args = root.parse_args()\n    return 0\n")
     rep_mp = rds_repo_audit.run_repo_audit(repo_mp)
-    assert sorted((d["path"], d["code"]) for d in rep_mp["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG") == [("mp_grp.py", "UNUSED-ARGPARSE-FLAG"), ("mp_sub_dead.py", "UNUSED-ARGPARSE-FLAG")]
+    assert sorted((d["path"], d["code"]) for d in rep_mp["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG") == [("mp_class_local_dead.py", "UNUSED-ARGPARSE-FLAG"), ("mp_grp.py", "UNUSED-ARGPARSE-FLAG"), ("mp_sub_dead.py", "UNUSED-ARGPARSE-FLAG")]
     cli_tok = "".join(("sk-", q24))
     with pytest.raises(SystemExit) as se: rds_repo_audit.main(["--json", "--max-lines", cli_tok])
     assert se.value.code == 2 and q24 not in capsys.readouterr().err
@@ -209,4 +224,5 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     big_ap = f"# sk-{q24}\ndef f(p):\n" + "".join(f'    p.add_argument("--x{i:05d}")\n' for i in range(2500)) + "    return p.parse_args()\n"
     assert rds_repo_audit._scan_python_ast("big_ap.py", big_ap, is_test=False, soft_lines=5000, max_lines=5000, repo_stems=set())[0] == []
     assert rds_repo_scrub.secret_lines_in_text("xs = [" + "'é'," * 15000 + "]\n") == set()
+    assert rds_repo_scrub.secret_lines_in_text('s = f"""é' + "{x:02d}" * 5000 + '"""\n') == set()
     assert (time.perf_counter() - t0) < 2.5
