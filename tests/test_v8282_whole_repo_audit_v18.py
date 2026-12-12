@@ -105,16 +105,24 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
         pack_si = tmp_path / f"v22_si_{idx_m}.md"; rep_si = rds_repo_audit.run_repo_audit(repo_si, run_invariants=True, pack_out=pack_si); monkeypatch.undo()
         assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_si["confirmed"]); _assert_4out(rep_si, pack_si, tok_a)
     e_brk = f'E       AssertionError: [\nE       match ("sk-") + "{q24}":\n    case _: pass\n]\n'
-    for k_i, (k_src, pad, exp_ln) in enumerate(((f'def gen(): yield from ("sk-") + "{q24}"\n', 174, 1), (f'match ("sk-") + "{q24}":\n    case _: pass\n', 156, 1), (f'> match ("sk-") + "{q24}":\n    case _: pass\n', 156, 1), (f'E       match ("sk-") + "{q24}":\n    case _: pass\n', 156, 1), (f'key = "sk-" + (saved := "{q24}")\n', 173, 1), (e_brk, 154, 2))):
+    e_cmt = f'E       AssertionError: [\nE       match ("sk-") + "{q24}": # c\n    case _: pass\n]\n'
+    for k_i, (k_src, pad, exp_ln) in enumerate(((f'def gen(): yield from ("sk-") + "{q24}"\n', 174, 1), (f'match ("sk-") + "{q24}":\n    case _: pass\n', 156, 1), (f'> match ("sk-") + "{q24}":\n    case _: pass\n', 156, 1), (f'E       match ("sk-") + "{q24}":\n    case _: pass\n', 156, 1), (f'key = "sk-" + (saved := "{q24}")\n', 173, 1), (e_brk, 154, 2), (e_cmt, 150, 2))):
         k_msg = k_src + "x" * pad
         assert k_msg[-200:].startswith(q24) and rds_repo_scrub.secret_lines_in_text(k_src) == {exp_ln} and q24 not in rds_repo_scrub.scrub_streams("", k_msg)[-200:]
         repo_k = tmp_path / f"v25_k_{k_i}"; _write(repo_k / "tests" / "test_k_invariant.py", "def test_ok():\n    assert True\n")
         _mock_pytest_stderr(monkeypatch, k_msg)
         pack_k = tmp_path / f"v25_k_{k_i}.md"; rep_k = rds_repo_audit.run_repo_audit(repo_k, run_invariants=True, pack_out=pack_k); monkeypatch.undo()
         assert any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_k["confirmed"]); _assert_4out(rep_k, pack_k, q24)
-    repo_e2e = tmp_path / "v29_e2e"; _write(repo_e2e / "auth.py", f'headers = {{}}\nheaders["{hdr_k}"] = "{b_pfx}" + (saved := "{tok_b}")\ntry: pass\nexcept Exception: pass\n')
-    pack_e2e = tmp_path / "v29_e2e.md"; rep_e2e = rds_repo_audit.run_repo_audit(repo_e2e, pack_out=pack_e2e)
-    assert rep_e2e["ok"] is False and ("SECRET-TOKEN-LEAK", "auth.py", 2) in {(d["code"], d["path"], d["line"]) for d in rep_e2e["confirmed"]}; _assert_4out(rep_e2e, pack_e2e, tok_b)
+    fstr_line = 'key = f"sk-{\'%s\'}"\n' % q24
+    unpack_line = f'_, ({hdr_k.lower()},) = 0, ("{b_pfx}" + "{tok_a}",)\n'
+    for e_i, (e_src, e_tok, e_ln) in enumerate(((f'headers = {{}}\nheaders["{hdr_k}"] = "{b_pfx}" + (saved := "{tok_b}")\ntry: pass\nexcept Exception: pass\n', tok_b, 2), (fstr_line + "try: pass\nexcept Exception: pass\n", q24, 1), (unpack_line + "try: pass\nexcept Exception: pass\n", tok_a, 1))):
+        repo_e2e = tmp_path / f"v30_e2e_{e_i}"; _write(repo_e2e / "auth.py", e_src)
+        pack_e2e = tmp_path / f"v30_e2e_{e_i}.md"; rep_e2e = rds_repo_audit.run_repo_audit(repo_e2e, pack_out=pack_e2e)
+        assert rep_e2e["ok"] is False and ("SECRET-TOKEN-LEAK", "auth.py", e_ln) in {(d["code"], d["path"], d["line"]) for d in rep_e2e["confirmed"]}; _assert_4out(rep_e2e, pack_e2e, e_tok)
+    for ok_v30 in (f'headers["{hdr_k}"] = f"{b_pfx}{{\'{tok_a}\'}}"\n', f'key = f"sk-{{\'{q24}\'!s}}"\n', f'_, *rest, {hdr_k.lower()} = 0, 1, ("{b_pfx}" + "{tok_a}")\n'):
+        assert rds_repo_scrub.secret_lines_in_text(ok_v30) == {1}, ok_v30
+    for neg_v30 in (f'key = f"sk-{{\'{q24}\'!r}}"\n', f'E       match("sk-") + "{q24}" # :\n'):
+        assert rds_repo_scrub.secret_lines_in_text(neg_v30) == set(), neg_v30
     map_src = f'mapping = {{\n    match("sk-") + "{q24}": 0,\n}}\n'
     assert rds_repo_scrub.secret_lines_in_text(map_src) == set() and rds_repo_scrub.secret_lines_in_text(map_src[:-2]) == set()
     snip_m, red_m = rds_repo_audit.rds_repo_pack._snippet(tmp_path, "a.py", 2, text_cache={"a.py": map_src})
@@ -142,6 +150,10 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     assert rds_repo_scrub.secret_lines_in_text(f'headers["{hdr_k}"] = f"{b_pfx}{{tok}}"\n') == set()
     assert rds_repo_scrub.secret_lines_in_text(f'header = rf"{hdr_k}: Be\\x61rer {tok_a}"\n') == set()
     assert rds_repo_scrub.secret_lines_in_text(f'tok = "sk-" + "{q24}"\n') == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f'tok = dyn + "sk-" + "{q24}"\n') == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f'tok = f"{{dyn}} sk-{{\'{q24}\'}}"\n') == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f'headers["{hdr_k}"] = f"{b_pfx}{{\'{tok_a}\'}}{{sfx}}"\n') == {1}
+    assert rds_repo_scrub.secret_lines_in_text(f'headers["{hdr_k}"] = "{b_pfx}" + "{tok_a}" + sfx\n') == {1}
     assert rds_repo_scrub.secret_lines_in_text(f'tok = f"sk\\x2d{q24}"\n') == {1}
     repo_mp = tmp_path / "v22_mp"
     _write(repo_mp / "mp.py", "import argparse\ndef build(argv):\n    pre = argparse.ArgumentParser(add_help=False)\n    pre.add_argument('--config')\n    args, rest = pre.parse_known_args(argv)\n    main = argparse.ArgumentParser()\n    main.add_argument('--width')\n    return args.config, main, rest\n\ndef run(argv):\n    config, parser, rest = build(argv)\n    return config, parser.parse_args(rest).width\n")
@@ -158,6 +170,10 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     _write(repo_mp / "mp_global_ns.py", "import argparse\ndef parse(argv):\n    global args\n    ap = argparse.ArgumentParser()\n    ap.add_argument('--width')\n    args = ap.parse_args(argv)\n")
     _write(repo_mp / "mp_closure_ns.py", "import argparse\ndef build():\n    ap = argparse.ArgumentParser()\n    ap.add_argument('--width')\n    ns = ap.parse_args([])\n    return lambda: ns.width\n")
     _write(repo_mp / "mp_defarg_esc.py", "import argparse\ndef build():\n    p = argparse.ArgumentParser()\n    p.add_argument('--width')\n    ns = p.parse_args([])\n    def h(p=p):\n        return p\n    return h\n")
+    _write(repo_mp / "mp_comp_lambda.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    return lambda: [ns.width for ns in (ns,)]\n")
+    _write(repo_mp / "mp_comp_multi.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    return [ns.width for x in (1,) for ns in (ns,)]\n")
+    _write(repo_mp / "mp_class_shadow.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    class Box:\n        ns = None\n        def get(self):\n            return ns.width\n    return Box().get()\n")
+    _write(repo_mp / "mp_comp_sub.py", "import argparse\ndef build(argv):\n    p = argparse.ArgumentParser()\n    p.add_argument('--width', type=int)\n    ns = p.parse_args(argv)\n    a = {}\n    return [0 for a[ns] in (1,)]\n")
     _write(repo_mp / "mp_grp.py", "import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    g = ap.add_argument_group('io')\n    g.add_argument('--dead')\n    args = ap.parse_args()\n    return 0\n")
     _write(repo_mp / "mp_sub_dead.py", "import argparse\ndef main():\n    root = argparse.ArgumentParser()\n    sub = root.add_subparsers().add_parser('run')\n    sub.add_argument('--dead')\n    args = root.parse_args()\n    return 0\n")
     rep_mp = rds_repo_audit.run_repo_audit(repo_mp)
@@ -192,4 +208,5 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     assert rds_repo_scrub.py_concat_secret_lines('if True:\n    pass\n  pass\n' * 2000 + 'x = "a" "b"\n') == set()
     big_ap = f"# sk-{q24}\ndef f(p):\n" + "".join(f'    p.add_argument("--x{i:05d}")\n' for i in range(2500)) + "    return p.parse_args()\n"
     assert rds_repo_audit._scan_python_ast("big_ap.py", big_ap, is_test=False, soft_lines=5000, max_lines=5000, repo_stems=set())[0] == []
+    assert rds_repo_scrub.secret_lines_in_text("xs = [" + "'é'," * 15000 + "]\n") == set()
     assert (time.perf_counter() - t0) < 2.5

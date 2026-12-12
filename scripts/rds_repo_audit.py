@@ -9,7 +9,7 @@ from xml.etree import ElementTree as ET
 sys.dont_write_bytecode = True
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path: sys.path.insert(0, _HERE)
-import rds_repo_pack, rds_repo_scrub  # noqa: E401, E402
+import rds_repo_pack, rds_repo_scrub; _pk, _sc = rds_repo_pack, rds_repo_scrub  # noqa: E401, E402
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv", "env", "node_modules", "dist", "build", ".gate_cache", ".worktrees", "checkpoints", "wandb", ".rds", ".egg-info"})
 _SNAPSHOT_DIRS = frozenset({"experiments", "archive", "archives", "backup", "backups", "vendor", "third_party"})
 _TEXT_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".ps1", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".md", ".tex", ".bib", ".txt", ".csv", ".tsv", ".lean", ".sql", ".html", ".css"})
@@ -23,10 +23,10 @@ _GENERIC_FN_NAMES = frozenset({"main", "run", "cli", "setup", "load", "save", "p
 _PARITY_FILE_HINTS = ("guard", "parity", "causal", "eval", "verify", "check", "gate", "audit")
 _PARSE_METHODS = frozenset({"parse_args", "parse_known_args", "parse_intermixed_args", "parse_known_intermixed_args"})
 _KNOWN_METHODS, _GRP_METHODS = frozenset({"parse_known_args", "parse_known_intermixed_args"}), frozenset({"add_argument_group", "add_mutually_exclusive_group"})
-_safe_rel_key, _has_real_secret = rds_repo_scrub.safe_rel_key, rds_repo_scrub.has_secret_raw
-_path_stays_inside, _has_link_below, _scrub_streams = rds_repo_scrub.path_stays_inside, rds_repo_scrub.has_link_below, rds_repo_scrub.scrub_streams
+_safe_rel_key, _has_real_secret = _sc.safe_rel_key, _sc.has_secret_raw
+_path_stays_inside, _has_link_below, _scrub_streams = _sc.path_stays_inside, _sc.has_link_below, _sc.scrub_streams
 def _disp_id(s: str) -> str: return "<REDACTED_SECRET>" if _has_real_secret(s, is_test=False) else s
-def _usage_err(msg: str, **extra: Any) -> dict[str, Any]: return {"ok": False, "usage_error": rds_repo_scrub.scrub_secrets(msg)[0], "confirmed": [], "suspicions": [], "unchecked": [], **extra}
+def _usage_err(msg: str, **extra: Any) -> dict[str, Any]: return {"ok": False, "usage_error": _sc.scrub_secrets(msg)[0], "confirmed": [], "suspicions": [], "unchecked": [], **extra}
 def _safe_rel(p: Path, root: Path) -> tuple[str | None, str]:
     try: raw_rel = p.relative_to(root).as_posix(); return _safe_rel_key(raw_rel), raw_rel
     except ValueError: return None, ""
@@ -38,20 +38,14 @@ def _has_ancestor_git(repo: Path) -> bool:
         except OSError: return True
     return False
 def _git_info(repo: Path) -> tuple[str, list[Path] | None, str | None]:
-    is_git = _has_ancestor_git(repo)
-    try:
-        if subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], text=True, stderr=subprocess.DEVNULL, timeout=10).strip().lower() == "true": is_git = True
+    is_git, rev = _has_ancestor_git(repo), ""
+    try: is_git = is_git or subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], text=True, stderr=subprocess.DEVNULL, timeout=10).strip().lower() == "true"
     except (subprocess.SubprocessError, OSError): pass
     if not is_git: return "", None, None
-    try:
-        r = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL, timeout=10).strip()
-        rev = r if re.fullmatch(r"[0-9a-fA-F]{4,40}", r) else ""
-    except (subprocess.SubprocessError, OSError): rev = ""
-    try:
-        raw = subprocess.check_output(["git", "-C", str(repo), "ls-files", "-z", "--cached", "--others", "--exclude-standard"], stderr=subprocess.DEVNULL, timeout=15)
-        return rev, [repo / p for p in dict.fromkeys(os.fsdecode(part) for part in raw.split(b"\0") if part)], None
-    except (subprocess.SubprocessError, OSError) as exc:
-        return rev, None, f"git ls-files failed in git repository ({type(exc).__name__}); refused unfiltered filesystem walk to protect .gitignore boundary"
+    try: r = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL, timeout=10).strip(); rev = r if re.fullmatch(r"[0-9a-fA-F]{4,40}", r) else ""
+    except (subprocess.SubprocessError, OSError): pass
+    try: return rev, [repo / p for p in dict.fromkeys(os.fsdecode(part) for part in subprocess.check_output(["git", "-C", str(repo), "ls-files", "-z", "--cached", "--others", "--exclude-standard"], stderr=subprocess.DEVNULL, timeout=15).split(b"\0") if part)], None
+    except (subprocess.SubprocessError, OSError) as exc: return rev, None, f"git ls-files failed in git repository ({type(exc).__name__}); refused unfiltered filesystem walk to protect .gitignore boundary"
 def _walk_pruned(root: Path) -> tuple[list[Path], list[str]]:
     out, walk_errs = [], []
     def _on_err(exc: OSError) -> None:
@@ -60,7 +54,7 @@ def _walk_pruned(root: Path) -> tuple[list[Path], list[str]]:
         walk_errs.append(f"Directory unreadable during filesystem walk ({lbl}: {type(exc).__name__}).")
     for dp, dns, fns in os.walk(root, followlinks=False, onerror=_on_err):
         base = Path(dp)
-        dns[:] = [d for d in sorted(dns) if d not in _SKIP_DIRS and not rds_repo_pack.is_link_or_junction(base / d)]
+        dns[:] = [d for d in sorted(dns) if d not in _SKIP_DIRS and not _pk.is_link_or_junction(base / d)]
         out.extend(base / fn for fn in sorted(fns))
     return out, walk_errs
 def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_inodes: set[tuple[int, int]] | None = None, exclude_abs: set[Path] | None = None) -> dict[str, Any]:
@@ -87,14 +81,14 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
             resolved = p.resolve(); st = resolved.stat()
             if resolved in ex_abs or (st.st_dev, st.st_ino) in ex_ino: continue
             sz = st.st_size
-        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else rds_repo_scrub.scrub_secrets(str(exc))[0], "secret_name": secret_name}); continue
+        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else _sc.scrub_secrets(str(exc))[0], "secret_name": secret_name}); continue
         real_ext = _safe_rel_key(p.suffix.lower()) or "(no_ext)"
         disp_ext = "(redacted_ext)" if (secret_name and real_ext not in _TEXT_EXTS) else real_ext
         ext_counts[disp_ext] += 1
         if sz > max_bytes: skipped.append({"path": pub_rel, "reason": f"oversized ({sz // 1024} KB > {max_bytes // 1024} KB)", "secret_name": secret_name}); continue
         if real_ext not in _TEXT_EXTS and p.name not in ("Makefile", "Dockerfile", "LICENSE"): skipped.append({"path": pub_rel, "reason": f"non_text_ext ({disp_ext})", "secret_name": secret_name}); continue
         try: raw = resolved.read_bytes()
-        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else rds_repo_scrub.scrub_secrets(str(exc))[0], "secret_name": secret_name}); continue
+        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else _sc.scrub_secrets(str(exc))[0], "secret_name": secret_name}); continue
         if b"\x00" in raw[:4096]: skipped.append({"path": pub_rel, "reason": "binary_content", "secret_name": secret_name}); continue
         if real_ext == ".py":
             try: enc, _ = tokenize.detect_encoding(io.BytesIO(raw).readline); text = raw.decode(enc, errors="replace")
@@ -112,42 +106,46 @@ def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] |
     if isinstance(h_kw, ast.Constant) and isinstance(h_kw.value, str) and _LEGACY_HELP_RE.search(h_kw.value): return None
     raw_opts = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
     end_ln = getattr(call, "end_lineno", None) or call.lineno
-    if sec_lines:
-        lo, hi = rds_repo_scrub.phys_to_sp_bounds(text, call.lineno, end_ln, idx=ln_idx) if text else (call.lineno, end_ln)
-        in_sec_ln = (bisect.bisect_left(sec_sorted, lo) < bisect.bisect_right(sec_sorted, hi)) if sec_sorted is not None else any(lo <= ln <= hi for ln in sec_lines)
-    else: in_sec_ln = False
+    lo, hi = _sc.phys_to_sp_bounds(text, call.lineno, end_ln, idx=ln_idx) if (sec_lines and text) else (call.lineno, end_ln)
+    in_sec_ln = bool(sec_lines) and ((bisect.bisect_left(sec_sorted, lo) < bisect.bisect_right(sec_sorted, hi)) if sec_sorted is not None else any(lo <= ln <= hi for ln in sec_lines))
     if "dest" in kws:
-        dk = kws["dest"]
-        if not (isinstance(dk, ast.Constant) and isinstance(dk.value, str) and dk.value.strip()): return None
+        if not (isinstance(dk := kws["dest"], ast.Constant) and isinstance(dk.value, str) and dk.value.strip()): return None
         return (dest := dk.value.strip()), (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*raw_opts, dest)))
-    opt_names = [o for o in raw_opts if o.startswith("-")]
-    if not opt_names: return None
+    if not (opt_names := [o for o in raw_opts if o.startswith("-")]): return None
     dest = next((o for o in opt_names if o.startswith("--")), opt_names[0]).lstrip("-").replace("-", "_")
     return dest, (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*opt_names, dest)))
-
 def _fn_structural_tokens(node: ast.AST) -> frozenset[str]: return frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node))
 def _is_broad_exc(exc_type: ast.expr | None) -> bool: return exc_type is None or (isinstance(exc_type, ast.Name) and exc_type.id in ("Exception", "BaseException")) or (isinstance(exc_type, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in ("Exception", "BaseException") for e in exc_type.elts))
+_COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_COMPS)
+_BIND_N = (ast.ExceptHandler, getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()))
 def _walk_scope(root: ast.AST, nested: list[ast.AST] | None = None):
     stk = list(ast.iter_child_nodes(root))
     while stk:
         nd = stk.pop()
-        if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            if nested is not None: nested.append(nd)
-            continue
+        if isinstance(nd, _SCOPES): (nested.append(nd) if nested is not None else None); continue
         yield nd; stk.extend(ast.iter_child_nodes(nd))
 def _fn_param_names(args: ast.arguments) -> set[str]: return {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)} | ({args.vararg.arg} if args.vararg else set()) | ({args.kwarg.arg} if args.kwarg else set())
 def _nested_free(sub_scopes: list[ast.AST]) -> set[str]:
     out: set[str] = set()
+    def _scan_expr(expr: ast.AST, bound: frozenset[str], *, lw: bool = False) -> None:
+        inner: list[ast.AST] = []
+        for n in (inner.append(expr) or ()) if isinstance(expr, _SCOPES) else [expr, *_walk_scope(expr, inner)]:
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in bound: out.add(n.id)
+            elif lw and isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id not in bound: out.add(n.target.id)
+        for ch in inner: _scan_sub(ch, bound)
     def _scan_sub(sc: ast.AST, outer_b: frozenset[str]) -> None:
-        inner: list[ast.AST] = []; bnodes = list(_walk_scope(sc, inner))
-        gn = {nm for n in bnodes if isinstance(n, (ast.Global, ast.Nonlocal)) for nm in n.names}
-        is_f = isinstance(sc, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
-        locs = ({n.id for n in bnodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} | (_fn_param_names(sc.args) if is_f else set())) - gn
-        hdrs = (*sc.args.defaults, *(x for x in sc.args.kw_defaults if x is not None), *getattr(sc, "decorator_list", ()), *(a.annotation for a in (*sc.args.posonlyargs, *sc.args.args, *sc.args.kwonlyargs) if a.annotation), *((sc.returns,) if getattr(sc, "returns", None) else ())) if is_f else (*sc.bases, *(kw.value for kw in sc.keywords), *sc.decorator_list)
-        hids = {id(n) for e in hdrs for n in ast.walk(e)}; out.update(gn - outer_b)
-        for n in bnodes:
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in (outer_b if id(n) in hids else (outer_b | locs)): out.add(n.id)
-        for ch in inner: _scan_sub(ch, outer_b if id(ch) in hids else (outer_b | locs))
+        if isinstance(sc, _COMPS):
+            cur_b = outer_b
+            for g in sc.generators: _scan_expr(g.iter, cur_b, lw=True); _scan_expr(g.target, cur_b); cur_b |= {n.id for n in ast.walk(g.target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}; [_scan_expr(ife, cur_b, lw=True) for ife in g.ifs]
+            [_scan_expr(e, cur_b, lw=True) for e in ((sc.key, sc.value) if isinstance(sc, ast.DictComp) else (sc.elt,))]
+            return
+        inner: list[ast.AST] = []; bnodes = list(_walk_scope(sc, inner)); gn = {nm for n in bnodes if isinstance(n, (ast.Global, ast.Nonlocal)) for nm in n.names}; is_f = isinstance(sc, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+        locs = (({n.id for n in bnodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} | _fn_param_names(sc.args) | {nm for n in bnodes if isinstance(n, _BIND_N) and isinstance((nm := getattr(n, "name", None)), str)}) - gn) if is_f else set()
+        hdrs = (*sc.args.defaults, *(x for x in sc.args.kw_defaults if x is not None), *getattr(sc, "decorator_list", ()), *getattr(sc, "type_params", ()), *(a.annotation for a in (*sc.args.posonlyargs, *sc.args.args, *sc.args.kwonlyargs, sc.args.vararg, sc.args.kwarg) if a and a.annotation), *((sc.returns,) if getattr(sc, "returns", None) else ())) if is_f else (*sc.bases, *(kw.value for kw in sc.keywords), *sc.decorator_list, *getattr(sc, "type_params", ()))
+        hids = {id(n) for e in hdrs for n in ast.walk(e)}; out.update(gn - outer_b); body_b = (outer_b | locs) if is_f else outer_b
+        out.update(n.id for n in bnodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in (outer_b if id(n) in hids else body_b))
+        for ch in inner: _scan_sub(ch, outer_b if id(ch) in hids else body_b)
     for sc in sub_scopes: _scan_sub(sc, frozenset())
     return out
 def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_test: bool, soft_lines: int, max_lines: int, repo_stems: set[str], sec_lines: set[int] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[tuple[str, int, int, frozenset[str]]], bool, str | None]:
@@ -158,7 +156,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
         elif n_lines > soft_lines: suspicions.append({"code": "FILE-BLOAT-HOTSPOT", "path": rel, "line": 1, "message": f"{n_lines} lines exceeds recommended {soft_lines}-line target"})
     try: tree = ast.parse(raw_bytes if raw_bytes else text, filename=rel)
     except SyntaxError as exc:
-        confirmed.append({"code": "PYTHON-SYNTAX-ERROR", "path": rel, "line": int(exc.lineno or 1), "message": f"SyntaxError: {rds_repo_scrub.scrub_secrets(str(exc.msg))[0]}"})
+        confirmed.append({"code": "PYTHON-SYNTAX-ERROR", "path": rel, "line": int(exc.lineno or 1), "message": f"SyntaxError: {_sc.scrub_secrets(str(exc.msg))[0]}"})
         return confirmed, suspicions, local_imports, top_funcs, False, None
     except (RecursionError, ValueError, MemoryError, UnicodeError, LookupError) as exc:
         return confirmed, suspicions, local_imports, top_funcs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
@@ -175,12 +173,12 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
             if len(node.body) == 1 and (isinstance(node.body[0], ast.Pass) or (isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant))):
                 suspicions.append({"code": "SWALLOWED-EXCEPT", "path": rel, "line": node.lineno, "message": "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"})
     fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    eff_sec = rds_repo_scrub.secret_lines_in_text(text, is_test=False) if sec_lines is None else sec_lines
-    ln_idx, sec_sorted = (rds_repo_scrub.line_index(text), sorted(eff_sec)) if eff_sec else (None, None)
+    eff_sec = _sc.secret_lines_in_text(text, is_test=False) if sec_lines is None else sec_lines
+    ln_idx, sec_sorted = (_sc.line_index(text), sorted(eff_sec)) if eff_sec else (None, None)
     if not is_test:
         for fn in fns:
             sub_scopes: list[ast.AST] = []; snodes = list(_walk_scope(fn, sub_scopes))
-            arg_vars, flag_defs, parse_calls, tracked_calls, tracked_b, ctor_p, safe_st, grp_p, sub_p, child_p, parsed_p, dynamic_or_forwarded = set(), [], [], set(), set(), set(), set(), {}, {}, {}, set(), False
+            arg_vars, flag_defs, parse_calls, tracked_calls, tracked_b, ctor_p, safe_st, grp_p, sub_p, child_p, parsed_p, dyn = set(), [], [], set(), set(), set(), set(), {}, {}, {}, set(), False
             for n in snodes:
                 if isinstance(n, (ast.Assign, ast.AnnAssign)) and isinstance(n.value, ast.Call) and len(raw_ts := (n.targets if isinstance(n, ast.Assign) else [n.target])) == 1 and isinstance(tgt := raw_ts[0], ast.Name):
                     fn_c, tn = n.value.func, tgt.id
@@ -192,7 +190,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
             def _groot_n(name: str) -> str:
                 for _ in range(4): name = grp_p.get(name, name)
                 return name
-            def _groot(call: ast.Call) -> str | None: return _groot_n(call.func.value.id) if (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)) else None
+            _groot = lambda call: _groot_n(call.func.value.id) if (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)) else None
             def _ancs(name: str) -> list[str]:
                 out, cur = [name], name
                 for _ in range(4):
@@ -202,42 +200,40 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
             for n in snodes:
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _PARSE_METHODS:
                     parse_calls.append(n)
-                    if (po := _groot(n)) is None or len(n.args) >= 2 or any(isinstance(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dynamic_or_forwarded = True
+                    if (po := _groot(n)) is None or len(n.args) >= 2 or any(isinstance(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dyn = True
                     else: parsed_p.add(po)
                 if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr in _PARSE_METHODS:
-                    tracked_calls.add(id(n.value)); is_known = n.value.func.attr in _KNOWN_METHODS
-                    if len(n.targets) > 1: dynamic_or_forwarded = True
+                    tracked_calls.add(id(n.value)); is_known = n.value.func.attr in _KNOWN_METHODS; dyn = dyn or len(n.targets) > 1
                     for t in n.targets:
-                        if isinstance(t, ast.Name): dynamic_or_forwarded = dynamic_or_forwarded or is_known; arg_vars.add(t.id)
-                        elif isinstance(t, ast.Tuple) and t.elts and isinstance(t.elts[0], ast.Name): dynamic_or_forwarded = dynamic_or_forwarded or (not is_known or len(t.elts) != 2 or not isinstance(t.elts[1], ast.Name)); arg_vars.add(t.elts[0].id)
-                        else: dynamic_or_forwarded = True
+                        if isinstance(t, ast.Name): dyn = dyn or is_known; arg_vars.add(t.id)
+                        elif isinstance(t, ast.Tuple) and t.elts and isinstance(t.elts[0], ast.Name): dyn = dyn or (not is_known or len(t.elts) != 2 or not isinstance(t.elts[1], ast.Name)); arg_vars.add(t.elts[0].id)
+                        else: dyn = True
                 elif isinstance(n, ast.AnnAssign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr in _PARSE_METHODS:
-                    tracked_calls.add(id(n.value)); dynamic_or_forwarded = dynamic_or_forwarded or (n.value.func.attr in _KNOWN_METHODS or not isinstance(n.target, ast.Name))
+                    tracked_calls.add(id(n.value)); dyn = dyn or (n.value.func.attr in _KNOWN_METHODS or not isinstance(n.target, ast.Name))
                     if isinstance(n.target, ast.Name): arg_vars.add(n.target.id)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument":
                     if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted): flag_defs.append((extracted[0], extracted[1], n.lineno, _groot(n)))
-            if any(id(c) not in tracked_calls for c in parse_calls): dynamic_or_forwarded = True
-            if not (arg_vars and flag_defs and parsed_p) or dynamic_or_forwarded: continue
+            if any(id(c) not in tracked_calls for c in parse_calls) or not (arg_vars and flag_defs and parsed_p) or dyn: continue
             safe_name_ids: set[int] = set()
             for _ in range(2):
                 for n in snodes:
                     if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in arg_vars and all(isinstance(t, ast.Name) for t in n.targets): safe_name_ids.add(id(n.value)); arg_vars.update(t.id for t in n.targets)
                     elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and isinstance(n.value, ast.Name) and n.value.id in arg_vars: safe_name_ids.add(id(n.value)); arg_vars.add(n.target.id)
             used_attrs, gl_nl, free_sub = set(), {nm for n in snodes if isinstance(n, (ast.Global, ast.Nonlocal)) for nm in n.names}, _nested_free(sub_scopes)
-            if arg_vars & (gl_nl | free_sub) or any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("locals", "vars") and not n.args and not n.keywords for n in snodes): dynamic_or_forwarded = True
+            if arg_vars & (gl_nl | free_sub) or any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("locals", "vars") and not n.args and not n.keywords for n in snodes): dyn = True
             for n in snodes:
                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
-                    if n.attr == "__dict__": dynamic_or_forwarded = True; break
+                    if n.attr == "__dict__": dyn = True; break
                     safe_name_ids.add(id(n.value))
                     if isinstance(n.ctx, ast.Load): used_attrs.add(n.attr)
                 elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id in arg_vars: used_attrs.add(n.target.attr)
-            if not dynamic_or_forwarded and any(isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in snodes): dynamic_or_forwarded = True
-            if not dynamic_or_forwarded:
+            if not dyn and any(isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in snodes): dyn = True
+            if not dyn:
                 child_p = {k: sub_p.get(v, v) for k, v in child_p.items()}; all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
                 owner, local_p = {**{p: p for p in all_p}, **{g: _groot_n(g) for g in grp_p}, **{s: _groot_n(par) for s, par in sub_p.items()}}, (ctor_p | set(grp_p) | set(sub_p) | set(child_p))
                 safe_c = tracked_calls | tracked_b | {id(n.value) for n in snodes if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)}
                 p_call_ids = {id(n.func.value) for n in snodes if isinstance(n, ast.Call) and id(n) in safe_c and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and (vn := n.func.value.id) in owner and ((vn in all_p) or (vn in sub_p and n.func.attr == "add_parser") or (vn in grp_p and (n.func.attr == "add_argument" or n.func.attr in _GRP_METHODS)))}
-                dirty_p = {n.id for n in snodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and id(n) not in safe_st} | _fn_param_names(fn.args) | gl_nl | free_sub | {nm for n in snodes if isinstance(n, (ast.ExceptHandler, getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()))) and isinstance((nm := getattr(n, "name", None)), str)}
+                dirty_p = {n.id for n in snodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and id(n) not in safe_st} | _fn_param_names(fn.args) | gl_nl | free_sub | {nm for n in snodes if isinstance(n, _BIND_N) and isinstance((nm := getattr(n, "name", None)), str)} | {n.name for n in sub_scopes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
                 escaped_p = {owner[n.id] for n in snodes if isinstance(n, ast.Name) and n.id in owner and isinstance(n.ctx, ast.Load) and id(n) not in p_call_ids} | {owner[k] for k in owner if k not in local_p or k in dirty_p}
                 disp_fn = _disp_id(fn.name)
                 for dest, is_sec_d, ln, po in flag_defs:
@@ -252,31 +248,29 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
             if "parity" in low_fn and re.search(r"(?:if|elif)\s+.*requires_grad\s+and\s+.*requires_grad\s*:", src_seg) and not re.search(r"requires_grad\s*(?:!=|==)|(?:!=|==)\s*[\w.]+\.requires_grad", src_seg):
                 suspicions.append({"code": "PARITY-SILENT-DETACH-SKIP", "path": rel, "line": fn.lineno, "message": f"`{_disp_id(fn.name)}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"})
     return confirmed, suspicions, sorted(set(local_imports)), top_funcs, True, None
-
 def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     confirmed, suspicions, link_notes, rel, text, is_test = [], [], [], item["path"], item["text"], bool(item.get("is_test"))
     if item.get("secret_name"): confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": 1, "message": "Potential API/auth secret token embedded in filename"})
-    confirmed.extend({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": ln, "message": "Potential API/auth secret token committed in file"} for ln in sorted(rds_repo_scrub.secret_lines_in_text(text, is_test=is_test)))
-    if not is_test: (confirmed if strict_public else suspicions).extend({"code": "LOCAL-HOME-PATH", "path": rel, "line": ln, "message": "Hardcoded local user-home path reduces portability / leaks username"} for ln, raw in enumerate(text.splitlines(), 1) if rds_repo_scrub.has_home_path(raw))
+    confirmed.extend({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": ln, "message": "Potential API/auth secret token committed in file"} for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test)))
+    if not is_test: (confirmed if strict_public else suspicions).extend({"code": "LOCAL-HOME-PATH", "path": rel, "line": ln, "message": "Hardcoded local user-home path reduces portability / leaks username"} for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw))
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
         in_archive, in_fence = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), False
         for lineno, raw in enumerate(text.splitlines(), 1):
             if raw.strip().startswith("```"): in_fence = not in_fence; continue
             if in_fence: continue
-            for href in rds_repo_scrub.iter_md_links(re.sub(r"`[^`]*`", "", raw)):
+            for href in _sc.iter_md_links(re.sub(r"`[^`]*`", "", raw)):
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
                 target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
                 if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
-                safe_t = "<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else rds_repo_pack.scrub_text(target_rel)[0]
+                safe_t = "<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else _pk.scrub_text(target_rel)[0]
                 if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel): confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Malformed or external Markdown link `{safe_t[:80]}` escapes repository boundary"}); continue
                 cand = Path(os.path.normpath(os.path.join(str(repo_root if target_rel.startswith("/") else item["abs"].parent), target_rel.lstrip("/"))))
                 if not cand.is_relative_to(repo_root): confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` escapes repository root"}); continue
                 try: cand_ok = _path_stays_inside(cand, repo_root, raise_oserror=True) and cand.exists()
                 except OSError as exc: link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t[:80]}`: {type(exc).__name__})."); continue
-                if not cand_ok: (suspicions if (in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS) else confirmed).append({"code": "STALE-ARTIFACT-OR-ARCHIVE-LINK" if (in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS) else "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative link `{safe_t[:80]}` missing locally (archived artifact or backup doc)" if (in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS) else f"Relative Markdown link `{safe_t[:80]}` does not exist in repository"})
+                if not cand_ok: is_arc = in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS; (suspicions if is_arc else confirmed).append({"code": "STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative link `{safe_t[:80]}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{safe_t[:80]}` does not exist in repository"})
     return confirmed, suspicions, link_notes
 def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
-    """Return (tests, skipped, failures_plus_errors) strictly from flat, self-consistent JUnit XML."""
     root = ET.parse(xml_p).getroot()
     if root.tag == "testsuites":
         if any(c.tag != "testsuite" for c in root): raise ValueError("unexpected child under testsuites")
@@ -318,21 +312,18 @@ def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None 
     cr = repo_root / "scripts" / "check_routes.py"
     try: cr_ok = cr.is_file()
     except OSError as exc: notes.append(f"scripts/check_routes.py unreadable ({type(exc).__name__})."); cr_ok = False
+    _run_sp = lambda cmd, to: subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=to)
     if cr_ok:
         if not _path_stays_inside(cr, repo_root) or _has_link_below(cr, repo_root): notes.append("Skipped scripts/check_routes.py because it is a symlink or resolves outside repository boundary.")
         else:
             try:
-                cp = subprocess.run([*py_base, str(cr), "--repo-only"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-                executed.append({"name": "scripts/check_routes.py --repo-only", "rc": cp.returncode})
-                if cp.returncode != 0:
-                    cr_msg = f"scripts/check_routes.py failed (rc={cp.returncode}); raw output suppressed because repository contains secret-named files" if has_sec_any else _scrub_streams(cp.stdout, cp.stderr)[:240]
-                    confirmed.append({"code": "INVARIANT-CHECK-FAILED", "path": "scripts/check_routes.py", "line": 1, "message": cr_msg})
+                cp = _run_sp([*py_base, str(cr), "--repo-only"], 60); executed.append({"name": "scripts/check_routes.py --repo-only", "rc": cp.returncode})
+                if cp.returncode != 0: confirmed.append({"code": "INVARIANT-CHECK-FAILED", "path": "scripts/check_routes.py", "line": 1, "message": f"scripts/check_routes.py failed (rc={cp.returncode}); raw output suppressed because repository contains secret-named files" if has_sec_any else _scrub_streams(cp.stdout, cp.stderr)[:240]})
             except (subprocess.TimeoutExpired, OSError) as exc: notes.append(f"scripts/check_routes.py did not complete ({type(exc).__name__}).")
     if inv_tests:
-        py_iso = [sys.executable, "-I", "-X", "utf8", "-B"]
-        runner = "import sys, pytest; sys.path.insert(0, sys.argv[1]); raise SystemExit(pytest.main(sys.argv[2:]))"
+        py_iso, runner = [sys.executable, "-I", "-X", "utf8", "-B"], "import sys, pytest; sys.path.insert(0, sys.argv[1]); raise SystemExit(pytest.main(sys.argv[2:]))"
         try:
-            probe = subprocess.run([*py_iso, "-c", "import pytest; assert hasattr(pytest, 'main')"], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+            probe = _run_sp([*py_iso, "-c", "import pytest; assert hasattr(pytest, 'main')"], 15)
             if probe.returncode != 0:
                 perr = _scrub_streams(probe.stdout, probe.stderr)
                 is_missing = (perr.splitlines()[-1].strip() if perr else "") == "ModuleNotFoundError: No module named 'pytest'"
@@ -341,7 +332,7 @@ def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None 
             else:
                 with tempfile.TemporaryDirectory(prefix="rds_inv_") as td:
                     xml_p = Path(td) / "junit.xml"
-                    cp = subprocess.run([*py_iso, "-c", runner, str(repo_root), "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+                    cp = _run_sp([*py_iso, "-c", runner, str(repo_root), "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in inv_tests]], 90)
                     clean_msg = _scrub_streams(cp.stdout, cp.stderr)
                     xml_ok, tests_ran, skipped_n, xml_bad = False, 0, 0, 0
                     try:
@@ -374,13 +365,13 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
     ex_abs, ex_ino = set(), set()
     if pack_out is not None:
         try:
-            safe_pack, pack_err = rds_repo_pack.validate_pack_target(pack_out, repo_root=root, repo_raw=repo)
+            safe_pack, pack_err = _pk.validate_pack_target(pack_out, repo_root=root, repo_raw=repo)
             if pack_err or safe_pack is None: return _usage_err(pack_err or f"invalid pack target: {pack_out}")
             ex_abs.add(safe_pack)
             if safe_pack.exists(): st = safe_pack.stat(); ex_ino.add((st.st_dev, st.st_ino))
         except (OSError, RuntimeError) as exc: return _usage_err(f"invalid pack target: {exc}")
     inv = _collect_inventory(root, exclude_inodes=ex_ino, exclude_abs=ex_abs)
-    if inv.get("git_error"): return _usage_err(inv["git_error"], source_mode=inv["source_mode"], unchecked=[rds_repo_scrub.scrub_secrets(inv["git_error"])[0]])
+    if inv.get("git_error"): return _usage_err(inv["git_error"], source_mode=inv["source_mode"], unchecked=[_sc.scrub_secrets(inv["git_error"])[0]])
     files, py_files = inv["files"], [f for f in inv["files"] if f["ext"] == ".py"]
     repo_stems = {Path(f["path"]).stem for f in py_files}
     confirmed, suspicions, import_graph, parse_notes, py_parsed_ok = [], [], {}, list(inv.get("decode_notes") or []), 0
@@ -414,13 +405,13 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
     if inv["skipped"]: unchecked.append(f"{len(inv['skipped'])} file(s) skipped (binary, non-text extension, oversized >512KB, deleted, or external symlink).")
     if inv["unreadable"]: unchecked.append(f"{len(inv['unreadable'])} file(s) were unreadable on disk.")
     code_files = [f for f in files if f["ext"] in _CODE_EXTS]
-    report: dict[str, Any] = {"ok": not confirmed, "repo_root": rds_repo_scrub.public_path(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"], "checked_summary": {"files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok, "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]), "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": invariants_run}, "largest_code_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(code_files, key=lambda x: -x["lines"])[:10]], "largest_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(files, key=lambda x: -x["lines"])[:10]], "import_graph": import_graph, "confirmed": confirmed, "suspicions": suspicions, "unchecked": unchecked, "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]], "unreadable_files": [{"path": u["path"], "error": u["error"]} for u in inv["unreadable"][:20]]}
+    report: dict[str, Any] = {"ok": not confirmed, "repo_root": _sc.public_path(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"], "checked_summary": {"files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok, "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]), "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": invariants_run}, "largest_code_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(code_files, key=lambda x: -x["lines"])[:10]], "largest_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(files, key=lambda x: -x["lines"])[:10]], "import_graph": import_graph, "confirmed": confirmed, "suspicions": suspicions, "unchecked": unchecked, "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]], "unreadable_files": [{"path": u["path"], "error": u["error"]} for u in inv["unreadable"][:20]]}
     if pack_out is not None:
-        try: report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
+        try: report["pack"] = _pk.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
         except (OSError, ValueError) as exc: return _usage_err(f"failed to write pack dossier: {exc}")
     return report
 def format_report_text(rep: dict[str, Any]) -> str:
-    if rep.get("usage_error"): return rds_repo_pack.scrub_secrets(f"rds verify --repo: {rep['usage_error']}")[0]
+    if rep.get("usage_error"): return _pk.scrub_secrets(f"rds verify --repo: {rep['usage_error']}")[0]
     cs = rep.get("checked_summary") or {}
     lines = [
         f"REPO AUDIT [{'PASS' if rep.get('ok') else 'FAIL'}] root={rep.get('repo_root')} rev={rep.get('git_rev') or 'nogit'}",
@@ -431,15 +422,15 @@ def format_report_text(rep: dict[str, Any]) -> str:
         *[f"  [UNCHECKED] {u}" for u in (rep.get("unchecked") or [])[:8]],
     ]
     if pk := rep.get("pack"): lines.append(f"  [PACKED]    {pk['out_path']} ({pk['chars']} chars, redacted={pk['redacted_count']})")
-    return rds_repo_pack.scrub_secrets("\n".join(lines))[0]
+    return _pk.scrub_secrets("\n".join(lines))[0]
 class _ScrubParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None: self.exit(2, f"{self.prog}: error: {rds_repo_scrub.scrub_secrets(message)[0]}\n")
+    def error(self, message: str) -> None: self.exit(2, f"{self.prog}: error: {_sc.scrub_secrets(message)[0]}\n")
 def main(argv: list[str] | None = None) -> int:
     ap = _ScrubParser(description="0-token whole-repository health & risk audit.")
     for k, flag_kw in (("repo", {"nargs": "?", "type": Path, "default": Path(".")}), ("--pack", {"type": Path, "default": None}), ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}), ("--soft-lines", {"type": int, "default": 600}), ("--max-lines", {"type": int, "default": 1000}), ("--max-pack-chars", {"type": int, "default": 24000}), ("--json", {"action": "store_true"})): ap.add_argument(k, **flag_kw)
     args = ap.parse_args(argv)
     rep = run_repo_audit(args.repo, pack_out=args.pack, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public), soft_lines=args.soft_lines, max_lines=args.max_lines, max_pack_chars=args.max_pack_chars)
-    if rep.get("usage_error"): print(json.dumps(rds_repo_pack.scrub_json_obj(rep), ensure_ascii=False, indent=2) if args.json else format_report_text(rep), file=sys.stdout if args.json else sys.stderr); return 2
-    print(json.dumps(rds_repo_pack.scrub_json_obj(rep), ensure_ascii=False, indent=2) if args.json else format_report_text(rep))
+    if rep.get("usage_error"): print(json.dumps(_pk.scrub_json_obj(rep), ensure_ascii=False, indent=2) if args.json else format_report_text(rep), file=sys.stdout if args.json else sys.stderr); return 2
+    print(json.dumps(_pk.scrub_json_obj(rep), ensure_ascii=False, indent=2) if args.json else format_report_text(rep))
     return 0 if rep.get("ok") else 1
 if __name__ == "__main__": raise SystemExit(main())
