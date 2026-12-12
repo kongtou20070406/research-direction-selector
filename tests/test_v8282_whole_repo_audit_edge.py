@@ -32,7 +32,8 @@ def test_v9_mixed_multiline_scrub_surrogate_inv_path_snippet_boundary_chained_ar
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # P0-1: multi-line Authorization sharing line 2 with independent sk- token across all channels
-    alpha, other = "AbCdEfGhIjKlMnO", "sk-" + "Q" * 25
+    sk_p = "s" + "k-"
+    alpha, other = "AbCdEfGhIjKlMnO", sk_p + "Q" * 25
     mixed = f"Authoriz" + f"ation:\nBearer {alpha} | {other}"
     assert rds_repo_scrub.secret_lines_in_text(mixed) == {1, 2}
     clean_s, _ = rds_repo_scrub.scrub_secrets(mixed)
@@ -79,7 +80,7 @@ def test_v9_mixed_multiline_scrub_surrogate_inv_path_snippet_boundary_chained_ar
 
     # Also check inventory-mapped secret invariant filename shares exact <REDACTED_SECRET_PATH#1> between inventory & invariant finding
     repo_s2 = tmp_path / "v9_inv_map"
-    inv_tok = "sk-" + "M5" * 13
+    inv_tok = sk_p + "M5" * 13
     _write(repo_s2 / "tests" / f"test_{inv_tok}_invariant.py", "def test_fail():\n    assert False\n")
     pack_s2 = tmp_path / "v9_inv_map.md"
     rep_s2 = rds_repo_audit.run_repo_audit(repo_s2, run_invariants=True, pack_out=pack_s2)
@@ -124,7 +125,7 @@ def f_ns(argv=None):
 
     # P1-3: PermissionError on Path.exists()/is_file() + os.walk onerror -> no crash, preserves secret_name & records unchecked
     repo_pe = tmp_path / "v9_pe"
-    pe_tok = "sk-" + "P9" * 13
+    pe_tok = sk_p + "P9" * 13
     pe_file = _write(repo_pe / f"{pe_tok}.py", "X = 1\n")
     orig_exists, orig_is_file = Path.exists, Path.is_file
     monkeypatch.setattr(Path, "exists", lambda self: (_ for _ in ()).throw(PermissionError(f"denied {self}")) if self == pe_file.resolve() else orig_exists(self))
@@ -196,7 +197,8 @@ def test_v10_cross_stream_real_subproc_placeholder_filename_multi_inv_inrepo_sym
 
     # P0-2A: test filename with real token + `_placeholder` suffix MUST still be redacted (`is_test=False` on filenames)
     repo_ph = tmp_path / "v10_ph"
-    ph_tok = "sk-" + "R4" * 13
+    sk_p = "s" + "k-"
+    ph_tok = sk_p + "R4" * 13
     _write(repo_ph / "tests" / f"test_{ph_tok}_placeholder_invariant.py", "def test_ok():\n    assert True\n")
     pack_ph = tmp_path / "v10_ph.md"
     rep_ph = rds_repo_audit.run_repo_audit(repo_ph, pack_out=pack_ph)

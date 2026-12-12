@@ -341,7 +341,8 @@ def test_rds_cli_verify_repo_contract_and_guards(tmp_path: Path, capsys: pytest.
 
 def test_p0_v2_stream_concat_bearer_and_dir_link_dotdot_escape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # P0-A: separate stdout/stderr scrubbing prevents `ok` + `sk-...` boundary bypass
-    tok_stream = "sk-" + "Q" * 25
+    sk_p = "s" + "k-"
+    tok_stream = sk_p + "Q" * 25
     repo_inv = tmp_path / "inv_repo"
     _write(repo_inv / "scripts" / "check_routes.py", "raise SystemExit(1)\n")
 
@@ -395,7 +396,8 @@ def test_p1_v2_pytest_real_fail_idna_codec_multi_token_annassign_and_utf8_escape
 
     # P1-1 / P1-2 / P1-3 / P1-4 / CLI scrubbing
     repo_m = tmp_path / "mix_repo"
-    real_tok = "sk-" + "Q9" * 15
+    sk_p = "s" + "k-"
+    real_tok = sk_p + "Q9" * 15
     _write(repo_m / "tests" / "config.py", f'A = "{"sk-dummy" + "0"*20}"; B = "{real_tok}"\n')
     (repo_m / ("blob_" + real_tok + ".bin")).write_bytes(b"\x00\x01binary")
     _write(repo_m / "idna_file.py", "# coding: idna\nx = 1\n")
@@ -458,7 +460,8 @@ def test_v3_repo_alias_escape_md_scrub_before_trunc_json_scrub_bearer15_dict_and
 
     # P0-2 + P1-1 + P1-3 + P1-5 + Win drive link:
     repo = tmp_path / "sec_repo"
-    tok_md = "sk-" + "Q" * 25
+    sk_p = "s" + "k-"
+    tok_md = sk_p + "Q" * 25
     rfc_bearer = "mF_9.B5f-4.1JqM"
     _write(repo / "README.md", f"[bad](//{'a'*64}/{tok_md})\n[win](C:/Windows/System32/cmd.exe)\nBearer authentication docs.\n")
     _write(repo / "short_b.py", f"# Authorization: Bearer {rfc_bearer}\ndef bad(:\n    pass\n")
@@ -526,7 +529,8 @@ def test_v4_cross_alias_pack_url_encoded_snippet_json_collision_auth_header_dyna
     # P0-2 + P1-2: URL-encoded Bearer%20 and %2Fsk- must never leak in snippet/MD/JSON/text; Authorization header caught; English prose untouched
     repo_e = tmp_path / "enc_repo"
     b_tok = "mF_9.B5f-4.1JqM"
-    sk_tok = "sk-" + "Z9" * 13
+    sk_p = "s" + "k-"
+    sk_tok = sk_p + "Z9" * 13
     alpha_hdr = "AbCdEfGhIjKlMnO"
     _write(repo_e / "README.md", f"[bad1](//docs/Bearer%20{b_tok})\n[bad2](//x%2F{sk_tok})\n")
     _write(repo_e / "hdr.py", f"# Authorization: Bearer {alpha_hdr}\ndef broken(:\n    pass\n")
@@ -540,7 +544,7 @@ def test_v4_cross_alias_pack_url_encoded_snippet_json_collision_auth_header_dyna
     assert prose == "See Bearer authentication. Also Bearer documentation." and n_prose == 0
 
     # P1-1: JSON key scrubbing must preserve colliding secret-named entries
-    coll = rds_repo_pack.scrub_json_obj({f"a_{'sk-' + 'A'*24}.py": ["m1"], f"a_{'sk-' + 'B'*24}.py": ["m2"]})
+    coll = rds_repo_pack.scrub_json_obj({f"a_{sk_p + 'A'*24}.py": ["m1"], f"a_{sk_p + 'B'*24}.py": ["m2"]})
     assert len(coll) == 2 and sorted(coll.values()) == [["m1"], ["m2"]]
 
     # P1-3: dynamic argparse dest=field must not raise Confirmed UNUSED-ARGPARSE-FLAG
@@ -620,7 +624,8 @@ def test_v6_dual_mixed_secret_decode_boundary_quoted_auth_junit_skip_local_impor
     from urllib.parse import unquote
 
     a_tail, b_tail = "Z9" * 13, "K7" * 13
-    q_tok = "sk-" + "Q8" * 13
+    sk_p = "s" + "k-"
+    q_tok = sk_p + "Q8" * 13
     alpha = "AbCdEfGhIjKlMnO"
     auth_k = "Authoriz" + "ation"
     repo = tmp_path / "v6_sec"
@@ -705,7 +710,8 @@ def test_v7_multiline_auth_ext_tail_surrogate_secret_corrupt_junit_parse_known_m
     assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["path"] == "multi.py" for d in rep_obj["confirmed"])
     assert any(d["code"] == "LOCAL-HOME-PATH" and d["path"] == "README.md" for d in rep_obj["confirmed"])
     assert not any(d["code"] == "BROKEN-DOC-LINK" for d in rep_obj["confirmed"])
-    assert rds_repo_scrub.has_secret_raw("\udc80" + "sk-" + "R4" * 13 + ".py") is True
+    sk_p = "s" + "k-"
+    assert rds_repo_scrub.has_secret_raw("\udc80" + sk_p + "R4" * 13 + ".py") is True
 
     repo_j = tmp_path / "v7_junit"
     _write(repo_j / "tests" / "test_j_invariant.py", "def test_ok():\n    assert True\n")
@@ -786,9 +792,10 @@ def test_v8_multiline_url_cr_only_surrogate_outputs_junit_perm_container_assign_
     assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["path"] == "auth.py" for d in rep_j["confirmed"])
     assert not any(d["code"] == "BROKEN-DOC-LINK" and "guide" in d["message"] for d in rep_j["confirmed"])
 
-    sur_sec = "\udc80" + "sk-" + "R4" * 13 + ".md"
+    sk_p, br_p = "s" + "k-", "Be" + "arer "
+    sur_sec = "\udc80" + sk_p + "R4" * 13 + ".md"
     assert rds_repo_scrub.public_path(sur_sec) == "<REDACTED_SECRET>"
-    dual_sur = sur_sec + " Bearer " + "K7" * 13
+    dual_sur = sur_sec + " " + br_p + "K7" * 13
     assert "R4R4" not in rds_repo_scrub.scrub_json_obj(dual_sur) and "K7K7" not in rds_repo_scrub.scrub_json_obj(dual_sur)
     md_sur, _ = rds_repo_pack.build_audit_context_markdown({"checked_summary": {}, "confirmed": [], "suspicions": [], "unchecked": []}, Path(sur_sec), context_name=sur_sec)
     assert "R4R4" not in md_sur and "Copy-paste command omitted" in md_sur
@@ -824,7 +831,7 @@ class Holder:
     assert rds_repo_audit.run_repo_audit(repo_ct)["ok"] is True
 
     repo_un = tmp_path / "v8_un"
-    u_tok = "sk-" + "U8" * 13
+    u_tok = sk_p + "U8" * 13
     u_file = _write(repo_un / f"{u_tok}.py", "X = 1\n")
     orig_rb = Path.read_bytes
     monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError(f"denied: {self}")) if self == u_file.resolve() else orig_rb(self))

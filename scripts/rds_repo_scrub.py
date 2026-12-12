@@ -11,7 +11,7 @@ _AUTH_HDR_RE, _B64_RE, _AKIA_RE, _BEARER_RE = re.compile(r"(?i:Authorization[\"'
 _TOK_SPECS = (("sk-", re.compile(r"sk-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("hf_", re.compile(r"hf_"), re.compile(r"[A-Za-z0-9]+"), 20), ("gh_", re.compile(r"gh[pous]_"), re.compile(r"[A-Za-z0-9]+"), 20), ("ghp", re.compile(r"github_pat_"), re.compile(r"[A-Za-z0-9_]+"), 20), ("glp", re.compile(r"glpat-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("xox", re.compile(r"xox[baprs]-"), re.compile(r"[A-Za-z0-9-]+"), 16), ("aiz", re.compile(r"AIza"), re.compile(r"[0-9A-Za-z_-]+"), 30))
 HOME_PATH_RE = re.compile(r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
 _ENC_TOK_RE, _MD_ESC_RE, _HEX, _PHYS_LN_RE = re.compile(r"[^\s\"'`<>()\[\]{}]+"), re.compile(r"\\([()\[\] ])"), frozenset("0123456789abcdefABCDEF"), re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
-_phys_split, _has_py_secret_cand = (lambda text: (lambda ms: ([m.group(0) for m in ms] or [""], [m.start() for m in ms] or [0]))(list(_PHYS_LN_RE.finditer(text)))), (lambda s: (qc := s.count('"') + s.count("'")) >= 4 or (qc >= 2 and ("\\" in s or "*" in s or ("authorization" in s.lower() and ("bearer" in s.lower() or "%" in s)))))
+_phys_split, _has_py_secret_cand = (lambda text: (lambda ms: ([m.group(0) for m in ms] or [""], [m.start() for m in ms] or [0]))(list(_PHYS_LN_RE.finditer(text)))), (lambda s: (qc := s.count('"') + s.count("'")) >= 4 or (qc >= 2 and ("\\" in s or "*" in s or ("{" in s and any(p in (sl := s.lower()) for p in ("f'", 'f"', "fr'", 'fr"'))) or ("authorization" in s.lower() and ("bearer" in s.lower() or "%" in s)))))
 def _iter_secret_matches(vs: str, v_offs: set[int] | None, *, is_test: bool):
     fam_state: dict[str, tuple[int, int, bool]] = {}
     for am in _OVERLAP_ANCHOR_RE.finditer(vs):
@@ -60,7 +60,7 @@ def phys_pos_to_sp(text: str, ln: int, col: int = 0, *, phys_lines: list[str] | 
     c_eff = max(0, col - 1) if is_end else col
     return lo if (len(bs) <= 1 or c_eff < bs[1]) else (lo + bisect.bisect_right(bs, c_eff) - 1)
 def iter_md_links(line: str) -> list[str]:
-    out, i, n, lb_scan, last_lb, no_gt, no_tc = [], 0, len(line), 0, -1, False, set()
+    out, i, n, lb_scan, last_lb, no_gt, no_tc, rp_lo, rp_hi = [], 0, len(line), 0, -1, False, set(), -1, -1
     while (pos := line.find("](", i)) >= 0:
         if (flb := line.rfind("[", lb_scan, pos)) >= 0: last_lb = flb
         lb_scan = pos + 2
@@ -74,17 +74,20 @@ def iter_md_links(line: str) -> list[str]:
             if j < n and line[j] == ">":
                 ang, j = line[k0:j], j + 1; j_gt = j
                 while j < n and line[j].isspace(): j += 1
-                had_ws = j > j_gt
+                had_ws, rew = j > j_gt, -1
                 if had_ws and j < n and line[j] in ('"', "'", "("):
                     tc, j_t = (")" if line[j] == "(" else line[j]), j + 1
                     if tc in no_tc: i = lb_scan = j_t; last_lb = -1; continue
-                    j = j_t
-                    while j < n and line[j] != tc: j += 2 if (line[j] == "\\" and j + 1 < n) else 1
-                    if j >= n: no_tc.add(tc); i = lb_scan = j_t; last_lb = -1; continue
-                    j += 1
+                    if tc == ")" and rp_lo <= j_t <= rp_hi: j = rp_hi
+                    else:
+                        j = j_t
+                        while j < n and line[j] != tc and not (tc == ")" and line[j] == "("): j += 2 if (line[j] == "\\" and j + 1 < n) else 1
+                        if tc == ")": rp_lo, rp_hi = j_t, j
+                    if j >= n or line[j] != tc: (no_tc.add(tc) if j >= n else None); i = lb_scan = j_t; last_lb = -1; continue
+                    rew, j = j_t, j + 1
                     while j < n and line[j].isspace(): j += 1
                 if j < n and line[j] == ")": out.append(_MD_ESC_RE.sub(r"\1", ang)); i = lb_scan = j + 1; last_lb = -1; continue
-                i = lb_scan = max(pos + 2, j); last_lb = -1; continue
+                i = lb_scan = (rew if rew >= 0 else max(pos + 2, j)); last_lb = -1; continue
             no_gt = no_gt or j >= n; i, last_lb = pos + 2, -1; continue
         while j < n and depth > 0: ch = line[j]; in_q, depth, j = (in_q, depth, j + 2) if (ch == "\\" and j + 1 < n) else ((("" if ch == in_q else in_q) if in_q else (ch if (ch in ('"', "'") and j > pos + 2 and line[j - 1].isspace()) else "")), (depth + (0 if in_q else (1 if ch == "(" else (-1 if ch == ")" else 0)))), j + 1)
         if depth == 0:

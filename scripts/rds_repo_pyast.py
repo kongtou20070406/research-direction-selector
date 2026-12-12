@@ -40,11 +40,9 @@ def _collect_bi(nodes, bm: tuple[set[str], set[str], set[str]], bf: tuple[set[st
         elif _isa(n, ast.ImportFrom): [(_bi_add(nm, bf, add_f) if (n.module == "builtins" and n.level == 0 and a.name in ("locals", "vars")) else (_bi_del(nm, bm), _bi_del(nm, bf))) for a in n.names if a.name != "*" for nm in (a.asname or a.name,)]
         elif _isa(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)): _bi_del(n.name, bm); _bi_del(n.name, bf)
         elif _isa(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
-            ts = n.targets if _isa(n, ast.Assign) else [n.target]
-            if all(_isa(t, ast.Name) for t in ts):
-                v = n.value; is_f = (_isa(v, ast.Name) and _bi_in(v.id, bf)) or (_isa(v, ast.Attribute) and v.attr in ("locals", "vars") and _isa(v.value, ast.Name) and _bi_in(v.value.id, bm)); is_m = (not is_f) and _isa(v, ast.Name) and _bi_in(v.id, bm)
-                [_bi_add(t.id, bf, add_f) if is_f else (_bi_add(t.id, bm, add_m) if is_m else (_bi_del(t.id, bm), _bi_del(t.id, bf))) for t in ts]
-            else: [(_bi_del(nm, bm), _bi_del(nm, bf)) for t in ts for nm in _tgt_names(t)]
+            ts, v = (n.targets if _isa(n, ast.Assign) else [n.target]), n.value
+            is_f = (_isa(v, ast.Name) and _bi_in(v.id, bf)) or (_isa(v, ast.Attribute) and v.attr in ("locals", "vars") and _isa(v.value, ast.Name) and _bi_in(v.value.id, bm)); is_m = (not is_f) and _isa(v, ast.Name) and _bi_in(v.id, bm)
+            [(_bi_add(t.id, bf, add_f) if is_f else (_bi_add(t.id, bm, add_m) if is_m else (_bi_del(t.id, bm), _bi_del(t.id, bf)))) if _isa(t, ast.Name) else [(_bi_del(nm, bm), _bi_del(nm, bf)) for nm in _tgt_names(t)] for t in ts]
     return (hit or (chk_dyn and bool(add_m or add_f) and any(_is_dyn_loc(n, (set(), add_m, set()), (set(), add_f, set())) for n in nodes))), add_m, add_f
 _is_dyn_loc = lambda n, bm, bf: _isa(n, ast.Call) and not n.args and not n.keywords and ((_isa(n.func, ast.Name) and _bi_in(n.func.id, bf)) or (_isa(n.func, ast.Attribute) and n.func.attr in ("locals", "vars") and _isa(n.func.value, ast.Name) and _bi_in(n.func.value.id, bm)))
 def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] | None = None, ln_idx: tuple[list[int], list[int]] | None = None, sec_sorted: list[int] | None = None, pfx: str = "-") -> tuple[str, bool] | None:
@@ -142,6 +140,11 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
             def _groot_n(nm: str) -> str:
                 for _ in range(4): nm = grp_p.get(nm, nm)
                 return nm
+            def _gpfx(nm: str) -> str:
+                for _ in range(5):
+                    if nm in pfx_m: return pfx_m[nm]
+                    nm = grp_p.get(nm, nm)
+                return "-"
             _groot, child_p = (lambda call: _groot_n(call.func.value.id) if (_isa(call.func, ast.Attribute) and _isa(call.func.value, ast.Name)) else None), {k: sub_p.get(v, v) for k, v in child_p.items()}
             def _ancs(nm: str) -> list[str]:
                 out, cur = [nm], nm
@@ -160,7 +163,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                         elif _isa(n, ast.Assign) and _isa(t, ast.Tuple) and t.elts and _isa(t.elts[0], ast.Name): dyn = dyn or (not is_known or len(t.elts) != 2 or not _isa(t.elts[1], ast.Name)); (parse_asgn.__setitem__(id(n), (t.elts[0].id, po_v)) if po_v else None)
                         else: dyn = True
                 if _isa(n, ast.Call) and _isa(n.func, ast.Attribute) and n.func.attr == "add_argument":
-                    po_a = _groot(n); raw_p = n.func.value.id if _isa(n.func.value, ast.Name) else ""; pfx_a = pfx_m.get(raw_p, pfx_m.get(po_a, "-")) if po_a else "-"
+                    po_a = _groot(n); pfx_a = _gpfx(n.func.value.id) if (_isa(n.func.value, ast.Name) and po_a) else "-"
                     if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted, pfx=pfx_a): flag_defs.append((extracted[0], extracted[1], _sp_pos(n.lineno, n.col_offset), po_a))
             if any(id(c) not in tr_c for c in parse_calls) or not (parse_asgn and flag_defs and parsed_p) or dyn: continue
             var_vid, cf_vid, v_parsers, attr_vids, all_av, safe_n, nv = {}, {}, defaultdict(set), defaultdict(set), set(), set(), 0
@@ -202,7 +205,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                             if len(cur.orelse) == 1 and _isa(cur.orelse[0], ast.If): cur = cur.orelse[0]
                             else: brs.append(_run_br(cur.orelse) if cur.orelse else {}); break
                         _join(brs)
-                    elif _isa(st, (ast.With, ast.AsyncWith)): [(_scan_reads([it_.context_expr, *_walk_scope(it_.context_expr)]), ([_set_vv(nm, None, undo, may_u) for nm in _tgt_names(it_.optional_vars)] if it_.optional_vars is not None else None)) for it_ in st.items]; w_mu: dict[str, set[int]] = defaultdict(set); df_w = _run_br(st.body, w_mu); _join([df_w, {}, w_mu])
+                    elif _isa(st, (ast.With, ast.AsyncWith)): w_mu: dict[str, set[int]] = defaultdict(set); bu_w: list[tuple[str, set[int] | None]] = []; [(_scan_reads([it_.context_expr, *_walk_scope(it_.context_expr)]), ([_set_vv(nm, None, bu_w, w_mu) for nm in _tgt_names(it_.optional_vars)] if it_.optional_vars is not None else None)) for it_ in st.items]; _walk_stmts(st.body, bu_w, w_mu); df_w = {k: var_vid.get(k) for k, _ in bu_w}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_w)]; _join([df_w, {}, w_mu])
                     elif _isa(st, _COMPOUND_ST):
                         cnodes, adj = [st, *_walk_scope(st)], defaultdict(list)
                         for x in cnodes:
