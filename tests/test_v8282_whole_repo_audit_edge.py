@@ -703,8 +703,8 @@ def test_v17_mixed_quote_concat_200_tail_indent_err_recovery_and_formfeed_valid_
     )
     pack_ie = tmp_path / "v17_ie.md"
     rep_ie = rds_repo_audit.run_repo_audit(repo_ie, pack_out=pack_ie)
-    assert any(d["code"] == "PYTHON-SYNTAX-ERROR" and d["line"] == 3 for d in rep_ie["confirmed"])
-    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["line"] in (4, 5) for d in rep_ie["confirmed"])
+    triples_ie = {(d["code"], d["path"], d["line"]) for d in rep_ie["confirmed"]}
+    assert {("PYTHON-SYNTAX-ERROR", "bad_ind.py", 3), ("SECRET-TOKEN-LEAK", "bad_ind.py", 4), ("SECRET-TOKEN-LEAK", "bad_ind.py", 5)} <= triples_ie
     for ch in (json.dumps(rep_ie), rds_repo_audit.format_report_text(rep_ie), pack_ie.read_text(encoding="utf-8")):
         assert tail not in ch
 

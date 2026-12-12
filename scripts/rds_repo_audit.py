@@ -29,6 +29,7 @@ _PARSE_METHODS = frozenset({"parse_args", "parse_known_args", "parse_intermixed_
 _KNOWN_METHODS = frozenset({"parse_known_args", "parse_known_intermixed_args"})
 _safe_rel_key, _has_real_secret = rds_repo_scrub.safe_rel_key, rds_repo_scrub.has_secret_raw
 _path_stays_inside, _has_link_below, _scrub_streams = rds_repo_scrub.path_stays_inside, rds_repo_scrub.has_link_below, rds_repo_scrub.scrub_streams
+def _disp_id(s: str) -> str: return "<REDACTED_SECRET>" if _has_real_secret(s, is_test=False) else s
 
 def _safe_rel(p: Path, root: Path) -> tuple[str | None, str]:
     try: raw_rel = p.relative_to(root).as_posix(); return _safe_rel_key(raw_rel), raw_rel
@@ -112,7 +113,6 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
         files.append({"path": pub_rel, "abs": resolved, "ext": real_ext, "bytes": sz, "lines": n_lines, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if real_ext == ".py" else b"", "secret_name": secret_name, "is_test": is_test_p or p.name.startswith("test_")})
     return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unreadable, "decode_notes": decode_notes, "walk_errors": walk_errs, "raw_to_pub": raw_to_pub, "secret_rels": secret_rels, "ext_counts": dict(ext_counts.most_common(12)), "total_lines": total_lines}
 
-
 def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] | None = None) -> tuple[str, bool] | None:
     if any(kw.arg is None for kw in call.keywords) or any(not (isinstance(a, ast.Constant) and isinstance(a.value, str)) for a in call.args): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
@@ -147,7 +147,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
         elif n_lines > soft_lines: suspicions.append({"code": "FILE-BLOAT-HOTSPOT", "path": rel, "line": 1, "message": f"{n_lines} lines exceeds recommended {soft_lines}-line target"})
     try: tree = ast.parse(raw_bytes if raw_bytes else text, filename=rel)
     except SyntaxError as exc:
-        confirmed.append({"code": "PYTHON-SYNTAX-ERROR", "path": rel, "line": int(exc.lineno or 1), "message": f"SyntaxError: {exc.msg}"})
+        confirmed.append({"code": "PYTHON-SYNTAX-ERROR", "path": rel, "line": int(exc.lineno or 1), "message": f"SyntaxError: {rds_repo_scrub.scrub_secrets(str(exc.msg))[0]}"})
         return confirmed, suspicions, local_imports, top_funcs, False, None
     except (RecursionError, ValueError, MemoryError, UnicodeError, LookupError) as exc:
         return confirmed, suspicions, local_imports, top_funcs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
@@ -212,7 +212,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     if isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids:
                         dynamic_or_forwarded = True; break
             if not dynamic_or_forwarded:
-                disp_fn = "<REDACTED_SECRET>" if _has_real_secret(fn.name, is_test=False) else fn.name
+                disp_fn = _disp_id(fn.name)
                 for dest, is_sec_d, ln in flag_defs:
                     if dest not in used_attrs:
                         confirmed.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
@@ -223,11 +223,10 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
             if not any(k in low_fn for k in ("parity", "causal", "blind", "grad", "backward")): continue
             src_seg = "\n".join(lines[fn.lineno - 1 : getattr(fn, "end_lineno", fn.lineno)])
             if "causal" in low_fn and re.search(r"\.sum\(\)\s*(?:\.\s*backward\(|\n[\s\S]{0,120}\.backward\()", src_seg) and "randn" not in src_seg:
-                suspicions.append({"code": "CAUSAL-UNWEIGHTED-SUM", "path": rel, "line": fn.lineno, "message": f"`{fn.name}()` uses unweighted `.sum()` before `.backward()`; signed leaks [a, -a] can cancel to 0"})
+                suspicions.append({"code": "CAUSAL-UNWEIGHTED-SUM", "path": rel, "line": fn.lineno, "message": f"`{_disp_id(fn.name)}()` uses unweighted `.sum()` before `.backward()`; signed leaks [a, -a] can cancel to 0"})
             if "parity" in low_fn and re.search(r"(?:if|elif)\s+.*requires_grad\s+and\s+.*requires_grad\s*:", src_seg) and not re.search(r"requires_grad\s*(?:!=|==)|(?:!=|==)\s*[\w.]+\.requires_grad", src_seg):
-                suspicions.append({"code": "PARITY-SILENT-DETACH-SKIP", "path": rel, "line": fn.lineno, "message": f"`{fn.name}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"})
+                suspicions.append({"code": "PARITY-SILENT-DETACH-SKIP", "path": rel, "line": fn.lineno, "message": f"`{_disp_id(fn.name)}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"})
     return confirmed, suspicions, sorted(set(local_imports)), top_funcs, True, None
-
 
 def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     confirmed, suspicions, link_notes = [], [], []
@@ -400,7 +399,7 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
             for j in range(i + 1, lim):
                 p2, _ln2, a2, t2 = entries[j]
                 if p1 != p2 and a1 == a2 and (len(t1 & t2) / max(1, len(t1 | t2))) >= 0.65: matched.update((p1, p2)); first_loc = first_loc or (p1, ln1)
-        if len(matched) >= 2 and first_loc is not None: suspicions.append({"code": "DUPLICATE-HELPER", "path": first_loc[0], "line": first_loc[1], "message": f"Structurally similar helper `{fn_name}` duplicated across {len(matched)} files: {', '.join(sorted(matched)[:4])}"})
+        if len(matched) >= 2 and first_loc is not None: suspicions.append({"code": "DUPLICATE-HELPER", "path": first_loc[0], "line": first_loc[1], "message": f"Structurally similar helper `{_disp_id(fn_name)}` duplicated across {len(matched)} files: {', '.join(sorted(matched)[:4])}"})
     invariants_run, unchecked = [], ["Static analysis cannot certify runtime numerical/gradient parity, GPU kernel behavior, or dataset train/val split independence.", *parse_notes, *(inv.get("walk_errors") or [])]
     if run_invariants:
         c_inv, invariants_run, extra_un = _run_optin_invariants(root, raw_to_pub=inv.get("raw_to_pub"), has_repo_secret_names=bool(inv.get("secret_rels")))
