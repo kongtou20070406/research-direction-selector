@@ -26,6 +26,7 @@ for _p in (str(HERE), str(SCRIPTS_DIR)):
 import latex_text  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
+import review_rubric_lib as _rrl  # noqa: E402
 import review_triage_lib as _rtl  # noqa: E402
 
 _TEX_INPUT_RE = re.compile(r"\\(?:input|include)\{([^}]+)\}")
@@ -240,62 +241,13 @@ def prepare_code_bundle(code_paths: list[Path], *, paper_target: Path | None = N
     bundle_dir = out_dir.expanduser().resolve() if out_dir else rds_profile.make_isolated_dir("rds_code_audit_")
     code_root = bundle_dir / "code"
     code_root.mkdir(parents=True, exist_ok=True)
-    hasher = hashlib.sha256()
-    copied: list[str] = []
-    skipped_too_big: list[dict] = []
-    missing_paths: list[str] = []
-
-    for src in code_paths:
-        sp = src.expanduser().resolve()
-        if not sp.exists():
-            missing_paths.append(str(src))
-            continue
-        if sp.is_file():
-            sz = sp.stat().st_size
-            if sz > _CODE_MAX_BYTES:
-                skipped_too_big.append({"path": sp.name, "size_mb": round(sz / 1048576.0, 2)})
-                continue
-            dst = code_root / sp.name
-            shutil.copy2(sp, dst)
-            raw = sp.read_bytes()
-            hasher.update(sp.name.encode("utf-8") + b"\0" + raw)
-            copied.append(sp.name)
-            continue
-        for p in sorted(sp.rglob("*")):
-            if not p.is_file():
-                continue
-            rel = p.relative_to(sp)
-            if any(part in _CODE_SKIP_DIRS or part.startswith(".git") for part in rel.parts[:-1]):
-                continue
-            if p.suffix.lower() not in _CODE_EXTS:
-                continue
-            sz = p.stat().st_size
-            dest_rel = Path(sp.name) / rel
-            if sz > _CODE_MAX_BYTES:
-                skipped_too_big.append({"path": dest_rel.as_posix(), "size_mb": round(sz / 1048576.0, 2)})
-                continue
-            dst = code_root / dest_rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, dst)
-            raw = p.read_bytes()
-            hasher.update(dest_rel.as_posix().encode("utf-8") + b"\0" + raw)
-            copied.append(dest_rel.as_posix())
-
-    paper_sha = None
-    if paper_target is not None:
-        m = prepare_blank_bundle(paper_target, out_dir=bundle_dir, dpi=72)
-        paper_sha = str(m["manuscript_sha256"])
-
-    code_sha = hasher.hexdigest()[:16]
+    staged = _rrl.stage_code_files(code_paths, code_root, skip_dirs=_CODE_SKIP_DIRS, exts=_CODE_EXTS, max_bytes=_CODE_MAX_BYTES)
+    paper_sha = str(prepare_blank_bundle(paper_target, out_dir=bundle_dir, dpi=72)["manuscript_sha256"]) if paper_target is not None else None
     manifest = {
-        "bundle_dir": str(bundle_dir),
-        "code_sha256": code_sha,
-        "paper_sha256": paper_sha,
-        "with_paper": paper_target is not None,
-        "file_count": len(copied),
-        "files": copied[:200],
-        "missing_paths": missing_paths,
-        "skipped_too_big": skipped_too_big,
+        "bundle_dir": str(bundle_dir), "code_sha256": staged["code_sha256"], "paper_sha256": paper_sha,
+        "with_paper": paper_target is not None, "file_count": len(staged["copied"]), "files": staged["copied"][:200],
+        "missing_paths": staged["missing_paths"], "skipped_too_big": staged["skipped_too_big"],
+        "skipped_outside": staged["skipped_outside"], "redacted_files": staged["redacted_files"],
     }
     (bundle_dir / "code_audit_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return manifest
@@ -676,6 +628,7 @@ def run_code_audit(
     primary = rds_profile.role_model(model, skill="paper-write") if model else rds_profile.role_model("independent-reviewer", skill="paper-write")
     prior_open: list[dict] | None = None
     diff_excerpt = ""
+    diff_warnings: list[str] = []
     base_rev = "HEAD~1"
     if recheck_from is not None:
         def _broken_chain_res(err_msg: str, carry_items: list[dict] | None = None) -> dict:
@@ -712,6 +665,7 @@ def run_code_audit(
         if prev_obj.get("dry_run") or prev_obj.get("broken_audit_chain") or "PRIOR_AUDIT_UNAVAILABLE" in seen_pids or untrusted_empty:
             return _broken_chain_res("prior audit summary is dry-run, empty, or incomplete; re-run full code audit or pass last valid summary", prior_open or None)
         diffs: list[str] = []
+        diff_warnings: list[str] = []
         for cp in code_paths:
             if not cp.exists():
                 continue
@@ -719,13 +673,13 @@ def run_code_audit(
                 base_dir = cp if cp.is_dir() else cp.parent
                 d = subprocess.check_output(
                     ["git", "-C", str(base_dir), "diff", base_rev, "--", "."],
-                    text=True, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", stderr=subprocess.PIPE,
                 )
                 if d.strip():
                     diffs.append(d)
-            except Exception:
-                pass
-        diff_excerpt = "\n".join(diffs)[:8000]
+            except Exception as exc:
+                diff_warnings.append(f"git diff {base_rev} failed for {cp.name}: {exc}")
+        diff_excerpt = _rrl.scrub_bundle_bytes("\n".join(diffs).encode("utf-8"))[0].decode("utf-8", errors="replace")[:8000]
     git_rev = ""
     if code_paths and code_paths[0].exists():
         try:
@@ -744,6 +698,7 @@ def run_code_audit(
             "code_sha256": m.get("code_sha256", ""), "paper_sha256": m.get("paper_sha256", ""),
             "with_paper": m.get("with_paper", paper_target is not None), "file_count": m.get("file_count", 0),
             "missing_paths": m.get("missing_paths", []), "skipped_too_big": m.get("skipped_too_big", []),
+            "diff_warnings": diff_warnings,
             "soundness_5": None, "summary": err_msg, "blocking_count": len(carry_ids) or len(carry),
             "resolved_ids": [], "still_open_ids": carry_ids, "missing_prior_ids": [], "issues": carry, "later": [],
             **(extra or {}),
@@ -775,6 +730,7 @@ def run_code_audit(
                 "dry_run": True, "ok": False, "clean": False, "isolated_cwd": True, "git_rev": git_rev,
                 "code_sha256": manifest["code_sha256"], "paper_sha256": manifest["paper_sha256"], "with_paper": manifest["with_paper"],
                 "file_count": manifest["file_count"], "missing_paths": manifest.get("missing_paths", []), "skipped_too_big": manifest.get("skipped_too_big", []),
+                "diff_warnings": diff_warnings,
                 "prior_open_count": len(carry), "blocking_count": len(cids) or len(carry), "still_open_ids": cids, "issues": carry, "prompt_chars": len(prompt),
             }
             (out_dir / "code_audit_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -793,6 +749,7 @@ def run_code_audit(
         "recheck": prior_open is not None,
         "ok": True,
         "clean": bool(not blocking and not still_open and not missing_prior),
+        "diff_warnings": diff_warnings,
         "error": "",
         "isolated_cwd": True, "model": actual_mdl, "requested_model": primary, "git_rev": git_rev,
         "code_sha256": manifest["code_sha256"], "paper_sha256": manifest["paper_sha256"], "with_paper": manifest["with_paper"],

@@ -59,6 +59,27 @@ def _state_predicate_matches(state_name: str, cwd: Path | None) -> bool:
     return False
 
 
+_CJK_LEFT_RE = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9_])")
+_CJK_RIGHT_RE = re.compile(r"([A-Za-z0-9_])([\u4e00-\u9fff])")
+
+
+def match_trigger_patterns(patterns: list[str] | None, text: str) -> list[str]:
+    """Single source of truth for trigger regex matching (shared by runtime router & CI check_routes)."""
+    matched: list[str] = []
+    spaced: str | None = None
+    for pat in patterns or []:
+        if not isinstance(pat, str) or not pat:
+            continue
+        target = text
+        if r"\b" in pat:
+            if spaced is None:
+                spaced = _CJK_RIGHT_RE.sub(r"\1 \2", _CJK_LEFT_RE.sub(r"\1 \2", text))
+            target = spaced
+        if re.search(pat, target, re.I):
+            matched.append(pat)
+    return matched
+
+
 def match_skills(
     prompt: str,
     *,
@@ -75,12 +96,9 @@ def match_skills(
     hits: list[tuple[int, dict]] = []
     for item in load_skill_triggers(skills_dir):
         cfg = item["cfg"]
-        if any(isinstance(ex, str) and ex and re.search(ex, text, re.I) for ex in (cfg.get("exclude") or [])):
+        if match_trigger_patterns(cfg.get("exclude"), text):
             continue
-        matched_kws: list[str] = []
-        for kw in (cfg.get("keywords") or []):
-            if isinstance(kw, str) and kw and re.search(kw, text, re.I):
-                matched_kws.append(kw)
+        matched_kws = match_trigger_patterns(cfg.get("keywords"), text) + match_trigger_patterns(cfg.get("paths"), text)
         sub_hits: list[dict] = []
         for sr in (cfg.get("subroutes") or []):
             if not isinstance(sr, dict):
@@ -95,7 +113,7 @@ def match_skills(
                 last_t = cooldown_state.get(sr_key)
                 if cd > 0 and isinstance(last_t, int) and (turn_idx - last_t) < cd:
                     continue
-            if any(isinstance(k, str) and k and re.search(k, text, re.I) for k in (sr.get("keywords") or [])):
+            if match_trigger_patterns(sr.get("keywords"), text):
                 sub_hits.append(sr)
         if matched_kws or sub_hits:
             score = len(matched_kws) * 2 + len(sub_hits) * 3

@@ -107,7 +107,7 @@ def build_brief(
     if tl_events or fr_meta.get("stale") or dig_line:
         tl_lines = ([dig_line] if dig_line else []) + [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
         if fr_meta.get("stale"):
-            tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan --days 90`")
+            tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan \"<topic>\" --days 90`")
         sections.append("前沿时间线\n" + "\n".join(tl_lines))
 
     # 3-file human surface (GOAL.md / BELIEFS.md + NOTEBOOK.md / RESULTS.json)
@@ -162,11 +162,16 @@ def build_brief(
             for a in anchors
         ]
         fresh_sig = fresh.get("summary_line") or ""
+        nb_primary_sig = hashlib.sha256(nb.encode("utf-8")).hexdigest()[:12] if nb else ""
+        nb_sec_sig = hashlib.sha256(nb_secondary.encode("utf-8")).hexdigest()[:12] if nb_secondary else ""
         nb_combined = f"{nb}\n---\n{nb_secondary}" if nb_secondary else nb
         nb_sig = hashlib.sha256(nb_combined.encode("utf-8")).hexdigest()[:12] if nb_combined else ""
         tl_blob = "\n".join(tl_lines) if (tl_events or fr_meta.get("stale") or dig_line) else ""
         tl_sig = hashlib.sha256(tl_blob.encode("utf-8")).hexdigest()[:12] if tl_blob else ""
-        cache_obj = {"sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig, "nb_sig": nb_sig, "tl_sig": tl_sig}
+        cache_obj = {
+            "sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig,
+            "nb_sig": nb_sig, "nb_primary_sig": nb_primary_sig, "nb_sec_sig": nb_sec_sig, "tl_sig": tl_sig,
+        }
         if delta_only and prev.get("sig") == cur_sig and prev.get("nb_sig") == nb_sig and prev.get("anchors") == anchor_sigs:
             return ""
         if delta_only and prev:
@@ -174,7 +179,12 @@ def build_brief(
             if fresh_sig and fresh_sig != prev.get("fresh_sig"):
                 delta_parts.append(f"- [台账过期告警] {fresh_sig}")
             if nb_sig and nb_sig != prev.get("nb_sig"):
-                shown_nb = (nb_secondary or nb)[:260]
+                if nb_primary_sig and nb_primary_sig != prev.get("nb_primary_sig"):
+                    shown_nb = nb[:260]
+                elif nb_sec_sig and nb_sec_sig != prev.get("nb_sec_sig"):
+                    shown_nb = nb_secondary[:260]
+                else:
+                    shown_nb = (nb or nb_secondary)[:260]
                 delta_parts.append(f"- [BELIEFS/NOTEBOOK 更新] {shown_nb}")
             if tl_sig and tl_sig != prev.get("tl_sig"):
                 delta_parts.append(f"- [前沿时间线更新] {tl_blob.splitlines()[0][:200]}")
