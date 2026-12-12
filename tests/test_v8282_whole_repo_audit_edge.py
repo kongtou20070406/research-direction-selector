@@ -649,7 +649,7 @@ def test_v16_triple_concat_boundary_formfeed_line_map_traceback_scrub_and_standa
     assert ("SECRET-TOKEN-LEAK", "cli_c.py", 4) in triples
     assert ("UNUSED-ARGPARSE-FLAG", "cli_c.py", 4) in triples
     assert ("SECRET-TOKEN-LEAK", "ff_syn.py", 2) in triples
-    assert ("PYTHON-SYNTAX-ERROR", "ff_syn.py", 2) in triples
+    assert ("PYTHON-SYNTAX-ERROR", "ff_syn.py", 3) in triples
     md_c = pack_c.read_text(encoding="utf-8")
     for ch in (json.dumps(rep_c), json.dumps(rds_repo_scrub.scrub_json_obj(rep_c)), rds_repo_audit.format_report_text(rep_c), md_c):
         assert q_tail not in ch and r_tail not in ch
@@ -708,15 +708,15 @@ def test_v17_mixed_quote_concat_200_tail_indent_err_recovery_and_formfeed_valid_
     for ch in (json.dumps(rep_ie), rds_repo_audit.format_report_text(rep_ie), pack_ie.read_text(encoding="utf-8")):
         assert tail not in ch
 
-    # Discriminating AST form-feed control: `\f` + valid argparse file (AST line 4 vs splitlines line 5)
+    # Discriminating AST form-feed control: `\f` + valid argparse file (unified splitlines line 5 matches _snippet)
     ff_valid = f'\fimport argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--x" "sk-" "{tail}")\n    args = ap.parse_args()\n    return 0\n'
     c_ff, *_ = rds_repo_audit._scan_python_ast("ff_ok.py", ff_valid, is_test=False, soft_lines=600, max_lines=1000, repo_stems=set())
-    assert len(c_ff) == 1 and c_ff[0]["code"] == "UNUSED-ARGPARSE-FLAG" and c_ff[0]["line"] == 4 and "<REDACTED_SECRET>" in c_ff[0]["message"] and tail not in c_ff[0]["message"]
+    assert len(c_ff) == 1 and c_ff[0]["code"] == "UNUSED-ARGPARSE-FLAG" and c_ff[0]["line"] == 5 and "<REDACTED_SECRET>" in c_ff[0]["message"] and tail not in c_ff[0]["message"]
     repo_ff = tmp_path / "v17_ff"
     _write(repo_ff / "ff_ok.py", ff_valid)
     pack_ff = tmp_path / "v17_ff.md"
     rep_ff = rds_repo_audit.run_repo_audit(repo_ff, pack_out=pack_ff)
     triples_ff = {(d["code"], d["path"], d["line"]) for d in rep_ff["confirmed"]}
-    assert ("SECRET-TOKEN-LEAK", "ff_ok.py", 5) in triples_ff and ("UNUSED-ARGPARSE-FLAG", "ff_ok.py", 4) in triples_ff
+    assert ("SECRET-TOKEN-LEAK", "ff_ok.py", 5) in triples_ff and ("UNUSED-ARGPARSE-FLAG", "ff_ok.py", 5) in triples_ff
     for ch in (json.dumps(rep_ff), json.dumps(rds_repo_scrub.scrub_json_obj(rep_ff)), rds_repo_audit.format_report_text(rep_ff), pack_ff.read_text(encoding="utf-8")):
         assert tail not in ch

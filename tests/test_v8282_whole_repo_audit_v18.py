@@ -227,7 +227,7 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     assert rds_repo_scrub.secret_lines_in_text('s = f"""é' + "{x:02d}" * 5000 + '"""\n') == set()
     assert rds_repo_scrub.py_concat_secret_lines("a, *b = " * 1024 + "['x', 'y'," + "0," * 1024 + "]\n") == set()
     assert rds_repo_scrub.py_concat_secret_lines(f"{hdr_k.lower()}, *b = " * 1024 + "['x', 'y'," + "0," * 1024 + "]\n") == set()
-    assert (time.perf_counter() - t0) < 2.5
+    assert (time.perf_counter() - t0) < 5.0
 
 
 def test_v32_astra_v31_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -945,8 +945,10 @@ def test_p1_invariants_zero_tests_and_timeout_go_to_unchecked(tmp_path: Path, mo
 
 def test_charter_line_caps_and_zero_fp_on_fixed_torch_guard() -> None:
     assert len((SCRIPTS_DIR / "rds_repo_audit.py").read_text(encoding="utf-8").splitlines()) <= 450
+    assert len((SCRIPTS_DIR / "rds_repo_pyast.py").read_text(encoding="utf-8").splitlines()) <= 250
     assert len((SCRIPTS_DIR / "rds_repo_pack.py").read_text(encoding="utf-8").splitlines()) <= 200
     assert len((SCRIPTS_DIR / "rds_repo_scrub.py").read_text(encoding="utf-8").splitlines()) <= 280
+    assert len((SCRIPTS_DIR / "rds_repo_pysec.py").read_text(encoding="utf-8").splitlines()) <= 250
     assert len((SCRIPTS_DIR / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
 
     tg_path = REPO_ROOT / "skills" / "research-gate" / "scripts" / "torch_guard.py"

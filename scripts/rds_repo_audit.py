@@ -1,6 +1,6 @@
 """Deterministic 0-token whole-repository health & risk scanner (stdlib only; Confirmed / Suspicions / Unchecked)."""
 from __future__ import annotations
-import argparse, ast, bisect, hashlib, io, json, os, re, subprocess, sys, tempfile, tokenize  # noqa: E401
+import argparse, hashlib, io, json, os, re, subprocess, sys, tempfile, tokenize  # noqa: E401
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -9,24 +9,17 @@ from xml.etree import ElementTree as ET
 sys.dont_write_bytecode = True
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path: sys.path.insert(0, _HERE)
-import rds_repo_pack, rds_repo_scrub; _pk, _sc = rds_repo_pack, rds_repo_scrub  # noqa: E401, E402
+import rds_repo_pack, rds_repo_pyast, rds_repo_scrub; _pk, _pa, _sc = rds_repo_pack, rds_repo_pyast, rds_repo_scrub  # noqa: E401, E402
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv", "env", "node_modules", "dist", "build", ".gate_cache", ".worktrees", "checkpoints", "wandb", ".rds", ".egg-info"})
-_SNAPSHOT_DIRS = frozenset({"experiments", "archive", "archives", "backup", "backups", "vendor", "third_party"})
 _TEXT_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".ps1", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".md", ".tex", ".bib", ".txt", ".csv", ".tsv", ".lean", ".sql", ".html", ".css"})
 _CODE_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".ps1", ".lean", ".tex", ".sql"})
 _ARTIFACT_EXTS = frozenset({".pt", ".pth", ".ckpt", ".safetensors", ".npz", ".npy", ".tar", ".gz", ".zip", ".bin", ".parquet", ".h5", ".onnx", ".png", ".jpg", ".jpeg", ".pdf", ".svg"})
 _SKIP_LINK_DOCS = frozenset({"NOTICE.md", "LICENSE.md", "THIRD_PARTY.md", "CHANGELOG.md"})
 _MAX_SCAN_BYTES = 512 * 1024
 _SCHEME_RE, _WIN_DRIVE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:"), re.compile(r"^[a-zA-Z]:")
-_LEGACY_HELP_RE = re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|ignored|unused)\b", re.I)
-_GENERIC_FN_NAMES = frozenset({"main", "run", "cli", "setup", "load", "save", "parse", "check", "status", "format", "render", "build", "init", "clean", "reset", "help", "version", "get", "set", "read", "write", "update", "delete", "list", "show", "export"})
-_PARITY_FILE_HINTS = ("guard", "parity", "causal", "eval", "verify", "check", "gate", "audit")
-_PARSE_METHODS = frozenset({"parse_args", "parse_known_args", "parse_intermixed_args", "parse_known_intermixed_args"})
-_KNOWN_METHODS, _GRP_METHODS = frozenset({"parse_known_args", "parse_known_intermixed_args"}), frozenset({"add_argument_group", "add_mutually_exclusive_group"})
-_isa = isinstance
+_f, _disp_id, _scan_python_ast = _pa._f, _pa._disp_id, _pa._scan_python_ast
 _safe_rel_key, _has_real_secret = _sc.safe_rel_key, _sc.has_secret_raw
 _path_stays_inside, _has_link_below, _scrub_streams = _sc.path_stays_inside, _sc.has_link_below, _sc.scrub_streams
-def _disp_id(s: str) -> str: return "<REDACTED_SECRET>" if _has_real_secret(s, is_test=False) else s
 def _usage_err(msg: str, **extra: Any) -> dict[str, Any]: return {"ok": False, "usage_error": _sc.scrub_secrets(msg)[0], "confirmed": [], "suspicions": [], "unchecked": [], **extra}
 def _safe_rel(p: Path, root: Path) -> tuple[str | None, str]:
     try: raw_rel = p.relative_to(root).as_posix(); return _safe_rel_key(raw_rel), raw_rel
@@ -93,181 +86,20 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
         nl = len(text.splitlines()); tot_l += nl
         files.append({"path": pub, "abs": res, "ext": rext, "bytes": sz, "lines": nl, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if rext == ".py" else b"", "secret_name": sec_n, "is_test": is_t or p.name.startswith("test_")})
     return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unr, "decode_notes": dec_n, "walk_errors": walk_errs, "raw_to_pub": r2p, "secret_rels": sec_r, "ext_counts": dict(ext_c.most_common(12)), "total_lines": tot_l}
-def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] | None = None, ln_idx: tuple[list[int], list[int]] | None = None, sec_sorted: list[int] | None = None) -> tuple[str, bool] | None:
-    if any(kw.arg is None for kw in call.keywords) or any(not (_isa(a, ast.Constant) and _isa(a.value, str)) for a in call.args): return None
-    kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}; act, h_kw = kws.get("action"), kws.get("help")
-    if (_isa(act, ast.Constant) and str(act.value) in ("help", "version")) or (_isa(h_kw, ast.Constant) and _isa(h_kw.value, str) and _LEGACY_HELP_RE.search(h_kw.value)): return None
-    raw_opts, end_ln = [a.value for a in call.args if _isa(a, ast.Constant) and _isa(a.value, str)], (getattr(call, "end_lineno", None) or call.lineno)
-    lo, hi = _sc.phys_to_sp_bounds(text, call.lineno, end_ln, idx=ln_idx) if (sec_lines and text) else (call.lineno, end_ln)
-    in_sec_ln = bool(sec_lines) and ((bisect.bisect_left(sec_sorted, lo) < bisect.bisect_right(sec_sorted, hi)) if sec_sorted is not None else any(lo <= ln <= hi for ln in sec_lines))
-    if "dest" in kws:
-        if not (_isa(dk := kws["dest"], ast.Constant) and _isa(dk.value, str) and dk.value.strip()): return None
-        return (dest := dk.value.strip()), (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*raw_opts, dest)))
-    if not (opt_names := [o for o in raw_opts if o.startswith("-")]): return None
-    dest = next((o for o in opt_names if o.startswith("--")), opt_names[0]).lstrip("-").replace("-", "_")
-    return dest, (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*opt_names, dest)))
-_fn_structural_tokens = lambda node: frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node))
-_is_broad_exc = lambda e: e is None or (_isa(e, ast.Name) and e.id in ("Exception", "BaseException")) or (_isa(e, ast.Tuple) and any(_isa(x, ast.Name) and x.id in ("Exception", "BaseException") for x in e.elts))
-_COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_COMPS)
-_BIND_N = (ast.ExceptHandler, getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()))
-def _walk_scope(root: ast.AST, nested: list[ast.AST] | None = None):
-    stk = list(ast.iter_child_nodes(root))
-    while stk:
-        if _isa(nd := stk.pop(), _SCOPES): (nested.append(nd) if nested is not None else None); continue
-        yield nd; stk.extend(ast.iter_child_nodes(nd))
-_fn_param_names = lambda a: {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs)} | ({a.vararg.arg} if a.vararg else set()) | ({a.kwarg.arg} if a.kwarg else set())
-def _tgt_names(t: ast.AST) -> set[str]:
-    out, st = set(), [t]
-    while st:
-        if _isa(x := st.pop(), ast.Name): out.add(x.id)
-        elif _isa(x, (ast.Tuple, ast.List)): st.extend(x.elts)
-        elif _isa(x, ast.Starred): st.append(x.value)
-    return out
-_is_dyn_loc = lambda n: _isa(n, ast.Call) and not n.args and not n.keywords and ((_isa(n.func, ast.Name) and n.func.id in ("locals", "vars")) or (_isa(n.func, ast.Attribute) and n.func.attr in ("locals", "vars")))
-def _nested_free(sub_scopes: list[ast.AST]) -> tuple[set[str], bool]:
-    out, dyn_l = set(), False
-    def _scan_expr(expr: ast.AST, bound: frozenset[str], *, lw: bool = False, in_outer: bool = False, ch_b: frozenset[str] | None = None) -> None:
-        nonlocal dyn_l; inner: list[ast.AST] = []; cb = bound if ch_b is None else ch_b
-        for n in (inner.append(expr) or ()) if _isa(expr, _SCOPES) else [expr, *_walk_scope(expr, inner)]:
-            if _isa(n, ast.Name) and _isa(n.ctx, ast.Load) and n.id not in bound: out.add(n.id)
-            elif lw and _isa(n, ast.NamedExpr) and _isa(n.target, ast.Name) and n.target.id not in bound: out.add(n.target.id)
-            if in_outer and _is_dyn_loc(n): dyn_l = True
-        for ch in inner: _scan_sub(ch, cb, hdr_b=bound, in_outer=in_outer)
-    def _scan_sub(sc: ast.AST, outer_b: frozenset[str], *, hdr_b: frozenset[str] | None = None, in_outer: bool = False) -> None:
-        nonlocal dyn_l; hb = outer_b if hdr_b is None else hdr_b
-        if _isa(sc, _COMPS):
-            cur_b = outer_b
-            for i, g in enumerate(sc.generators): _scan_expr(g.iter, hb if i == 0 else cur_b, lw=True, in_outer=in_outer); _scan_expr(g.target, cur_b, lw=True, in_outer=in_outer); cur_b |= _tgt_names(g.target); [_scan_expr(ife, cur_b, lw=True, in_outer=in_outer) for ife in g.ifs]
-            [_scan_expr(e, cur_b, lw=True, in_outer=in_outer) for e in ((sc.key, sc.value) if _isa(sc, ast.DictComp) else (sc.elt,))]
-            return
-        if _isa(sc, ast.ClassDef):
-            [_scan_expr(e, hb, lw=in_outer, in_outer=in_outer) for e in (*sc.bases, *(kw.value for kw in sc.keywords), *sc.decorator_list, *getattr(sc, "type_params", ()))]
-            cls_gn = {nm for n in _walk_scope(sc) if _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}; cls_b = set(outer_b) - cls_gn; out.update(cls_gn - outer_b)
-            for st in sc.body:
-                fb = frozenset(cls_b)
-                if _isa(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                    if getattr(st, "value", None) is not None: _scan_expr(st.value, fb, ch_b=outer_b)
-                    if _isa(st, ast.AnnAssign): _scan_expr(st.annotation, fb, ch_b=outer_b)
-                    ts = st.targets if _isa(st, ast.Assign) else [st.target]; [_scan_expr(t, fb, ch_b=outer_b) for t in ts]
-                    if not _isa(st, ast.AugAssign) and getattr(st, "value", None) is not None: [cls_b.update(_tgt_names(t) - cls_gn) for t in ts]
-                elif _isa(st, ast.Delete): [_scan_expr(t, fb, ch_b=outer_b) for t in st.targets]; [cls_b.difference_update(_tgt_names(t)) for t in st.targets]
-                elif _isa(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)): _scan_sub(st, outer_b, hdr_b=fb); (cls_b.add(st.name) if st.name not in cls_gn else None)
-                elif _isa(st, (ast.Import, ast.ImportFrom)): cls_b.update({(a.asname or a.name.split(".")[0]) for a in st.names if a.name != "*"} - cls_gn)
-                elif not _isa(st, (ast.Global, ast.Nonlocal)): _scan_expr(st, fb, ch_b=outer_b); [cls_b.difference_update(_tgt_names(t)) for n in _walk_scope(st) if _isa(n, ast.Delete) for t in n.targets]
-            return
-        inner: list[ast.AST] = []; bnodes = list(_walk_scope(sc, inner))
-        hdrs = (*sc.args.defaults, *(x for x in sc.args.kw_defaults if x is not None), *getattr(sc, "decorator_list", ()), *getattr(sc, "type_params", ()), *(a.annotation for a in (*sc.args.posonlyargs, *sc.args.args, *sc.args.kwonlyargs, sc.args.vararg, sc.args.kwarg) if a and a.annotation), *((sc.returns,) if getattr(sc, "returns", None) else ()))
-        hids = {id(n) for e in hdrs for n in ast.walk(e)}; gn = {nm for n in bnodes if id(n) not in hids and _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}
-        locs = ({n.id for n in bnodes if id(n) not in hids and _isa(n, ast.Name) and _isa(n.ctx, ast.Store)} | _fn_param_names(sc.args) | {nm for n in bnodes if id(n) not in hids and _isa(n, _BIND_N) and _isa((nm := getattr(n, "name", None)), str)} | {(a.asname or a.name.split(".")[0]) for n in bnodes if id(n) not in hids and _isa(n, (ast.Import, ast.ImportFrom)) for a in n.names if a.name != "*"} | {ch.name for ch in inner if id(ch) not in hids and _isa(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}) - gn
-        out.update((gn - outer_b) | ({n.target.id for n in bnodes if id(n) in hids and _isa(n, ast.NamedExpr) and _isa(n.target, ast.Name)} - hb))
-        if in_outer and any(id(n) in hids and _is_dyn_loc(n) for n in bnodes): dyn_l = True
-        body_b = outer_b | locs; out.update(n.id for n in bnodes if _isa(n, ast.Name) and _isa(n.ctx, ast.Load) and n.id not in (hb if id(n) in hids else body_b))
-        for ch in inner: _scan_sub(ch, outer_b if id(ch) in hids else body_b, hdr_b=(hb if id(ch) in hids else None), in_outer=(in_outer and id(ch) in hids))
-    for sc in sub_scopes: _scan_sub(sc, frozenset(), in_outer=True)
-    return out, dyn_l
-def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_test: bool, soft_lines: int, max_lines: int, repo_stems: set[str], sec_lines: set[int] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[tuple[str, int, int, frozenset[str]]], bool, str | None]:
-    conf, susp, imps, top_funcs, lines, phys_lns = [], [], [], [], text.splitlines(), _sc._phys_split(text)[0]
-    n_lines, in_snapshot, eff_idx = len(lines), bool(set(Path(rel).parts[:-1]) & _SNAPSHOT_DIRS), (_sc.line_index(text) if len(lines) != len(phys_lns) else None)
-    _sp_ln = (lambda ln: _sc.phys_to_sp_bounds(text, ln, ln, idx=eff_idx)[0]) if eff_idx is not None else (lambda ln: ln)
-    if not is_test:
-        if n_lines > max_lines: conf.append({"code": "FILE-OVER-MAX-LINES", "path": rel, "line": 1, "message": f"{n_lines} lines exceeds hard ceiling {max_lines}"})
-        elif n_lines > soft_lines: susp.append({"code": "FILE-BLOAT-HOTSPOT", "path": rel, "line": 1, "message": f"{n_lines} lines exceeds recommended {soft_lines}-line target"})
-    try: tree = ast.parse(raw_bytes if raw_bytes else text, filename=rel)
-    except SyntaxError as exc:
-        conf.append({"code": "PYTHON-SYNTAX-ERROR", "path": rel, "line": _sp_ln(int(exc.lineno or 1)), "message": f"SyntaxError: {_sc.scrub_secrets(str(exc.msg))[0]}"})
-        return conf, susp, imps, top_funcs, False, None
-    except (RecursionError, ValueError, MemoryError, UnicodeError, LookupError) as exc:
-        return conf, susp, imps, top_funcs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
-    for node in tree.body:
-        if _isa(node, ast.Import): imps.extend(s for a in node.names if (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
-        elif _isa(node, ast.ImportFrom) and node.module and (s := node.module.split(".")[0]) in repo_stems and s != Path(rel).stem: imps.append(s)
-        elif _isa(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not is_test and not in_snapshot and not node.name.startswith("_") and node.name not in _GENERIC_FN_NAMES and ((getattr(node, "end_lineno", node.lineno) or node.lineno) - node.lineno) >= 6: top_funcs.append((node.name, _sp_ln(node.lineno), len(node.args.args) + len(node.args.kwonlyargs), _fn_structural_tokens(node)))
-    for node in ast.walk(tree):
-        if _isa(node, ast.ExceptHandler) and not is_test and _is_broad_exc(node.type) and len(node.body) == 1 and (_isa(node.body[0], ast.Pass) or (_isa(node.body[0], ast.Expr) and _isa(node.body[0].value, ast.Constant))): susp.append({"code": "SWALLOWED-EXCEPT", "path": rel, "line": _sp_ln(node.lineno), "message": "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"})
-    fns = [n for n in ast.walk(tree) if _isa(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    eff_sec = _sc.secret_lines_in_text(text, is_test=False) if sec_lines is None else sec_lines
-    ln_idx, sec_sorted = (eff_idx or _sc.line_index(text), sorted(eff_sec)) if eff_sec else (eff_idx, None)
-    if not is_test:
-        for fn in fns:
-            sub_scopes: list[ast.AST] = []; snodes = list(_walk_scope(fn, sub_scopes))
-            arg_src, flag_defs, parse_calls, tr_c, tr_b, ctor_p, safe_st, grp_p, sub_p, child_p, parsed_p, dyn = defaultdict(set), [], [], set(), set(), set(), set(), {}, {}, {}, set(), False
-            for n in snodes:
-                if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Call) and len(raw_ts := (n.targets if _isa(n, ast.Assign) else [n.target])) == 1 and _isa(tgt := raw_ts[0], ast.Name):
-                    fn_c, tn = n.value.func, tgt.id
-                    if (_isa(fn_c, ast.Name) and fn_c.id == "ArgumentParser") or (_isa(fn_c, ast.Attribute) and fn_c.attr == "ArgumentParser"): ctor_p.add(tn); safe_st.add(id(tgt))
-                    elif _isa(fn_c, ast.Attribute) and fn_c.attr in _GRP_METHODS and _isa(fn_c.value, ast.Name): grp_p[tn] = fn_c.value.id; tr_b.add(id(n.value)); safe_st.add(id(tgt))
-                    elif _isa(fn_c, ast.Attribute) and fn_c.attr == "add_subparsers" and _isa(fn_c.value, ast.Name): sub_p[tn] = fn_c.value.id; tr_b.add(id(n.value)); safe_st.add(id(tgt))
-                    elif _isa(fn_c, ast.Attribute) and fn_c.attr == "add_parser" and (par := fn_c.value.id if _isa(fn_c.value, ast.Name) else (fn_c.value.func.value.id if _isa(fn_c.value, ast.Call) and _isa(fn_c.value.func, ast.Attribute) and fn_c.value.func.attr == "add_subparsers" and _isa(fn_c.value.func.value, ast.Name) else None)):
-                        child_p[tn] = sub_p.get(par, par); tr_b.add(id(n.value)); safe_st.add(id(tgt)); (tr_b.add(id(fn_c.value)) if _isa(fn_c.value, ast.Call) else None)
-            def _groot_n(name: str) -> str:
-                for _ in range(4): name = grp_p.get(name, name)
-                return name
-            _groot = lambda call: _groot_n(call.func.value.id) if (_isa(call.func, ast.Attribute) and _isa(call.func.value, ast.Name)) else None
-            def _ancs(name: str) -> list[str]:
-                out, cur = [name], name
-                for _ in range(4):
-                    if (nxt := child_p.get(cur)) and nxt not in out: out.append(nxt); cur = nxt
-                    else: break
-                return out
-            for n in snodes:
-                if _isa(n, ast.Call) and _isa(n.func, ast.Attribute) and n.func.attr in _PARSE_METHODS:
-                    parse_calls.append(n)
-                    if (po := _groot(n)) is None or len(n.args) >= 2 or any(_isa(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dyn = True
-                    else: parsed_p.add(po)
-                if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Call) and _isa(n.value.func, ast.Attribute) and n.value.func.attr in _PARSE_METHODS:
-                    tr_c.add(id(n.value)); is_known, po_v, ts = n.value.func.attr in _KNOWN_METHODS, _groot(n.value), (n.targets if _isa(n, ast.Assign) else [n.target]); dyn = dyn or len(ts) > 1 or po_v is None
-                    for t in ts:
-                        if _isa(t, ast.Name): dyn = dyn or is_known; (arg_src[t.id].add(po_v) if po_v else None)
-                        elif _isa(n, ast.Assign) and _isa(t, ast.Tuple) and t.elts and _isa(t.elts[0], ast.Name): dyn = dyn or (not is_known or len(t.elts) != 2 or not _isa(t.elts[1], ast.Name)); (arg_src[t.elts[0].id].add(po_v) if po_v else None)
-                        else: dyn = True
-                if _isa(n, ast.Call) and _isa(n.func, ast.Attribute) and n.func.attr == "add_argument":
-                    if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted): flag_defs.append((extracted[0], extracted[1], _sp_ln(n.lineno), _groot(n)))
-            if any(id(c) not in tr_c for c in parse_calls) or not (arg_src and flag_defs and parsed_p) or dyn: continue
-            safe_n: set[int] = set()
-            for _ in range(2):
-                for n in snodes:
-                    if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Name) and n.value.id in arg_src and (ts := n.targets if _isa(n, ast.Assign) else [n.target]) and all(_isa(t, ast.Name) for t in ts): safe_n.add(id(n.value)); [arg_src[t.id].update(arg_src[n.value.id]) for t in ts]
-            used_by, gl_nl, (free_sub, dyn_sub) = defaultdict(set), {nm for n in snodes if _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}, _nested_free(sub_scopes)
-            if dyn_sub or (set(arg_src) & (gl_nl | free_sub)) or any(_is_dyn_loc(n) for n in snodes): dyn = True
-            for n in snodes:
-                if _isa(n, ast.Attribute) and _isa(n.value, ast.Name) and n.value.id in arg_src:
-                    if n.attr == "__dict__": dyn = True; break
-                    safe_n.add(id(n.value)); ([used_by[p_].add(n.attr) for p_ in arg_src[n.value.id]] if _isa(n.ctx, ast.Load) else None)
-                elif _isa(n, ast.AugAssign) and _isa(n.target, ast.Attribute) and _isa(n.target.value, ast.Name) and n.target.value.id in arg_src: [used_by[p_].add(n.target.attr) for p_ in arg_src[n.target.value.id]]
-            if not dyn and any(_isa(n, ast.Name) and n.id in arg_src and _isa(n.ctx, ast.Load) and id(n) not in safe_n for n in snodes): dyn = True
-            if not dyn:
-                child_p = {k: sub_p.get(v, v) for k, v in child_p.items()}; all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
-                owner, local_p = {**{p: p for p in all_p}, **{g: _groot_n(g) for g in grp_p}, **{s: _groot_n(par) for s, par in sub_p.items()}}, (ctor_p | set(grp_p) | set(sub_p) | set(child_p))
-                safe_c = tr_c | tr_b | {id(n.value) for n in snodes if _isa(n, ast.Expr) and _isa(n.value, ast.Call)}
-                p_call_ids = {id(n.func.value) for n in snodes if _isa(n, ast.Call) and id(n) in safe_c and _isa(n.func, ast.Attribute) and _isa(n.func.value, ast.Name) and (vn := n.func.value.id) in owner and ((vn in all_p) or (vn in sub_p and n.func.attr == "add_parser") or (vn in grp_p and (n.func.attr == "add_argument" or n.func.attr in _GRP_METHODS)))}
-                dirty_p = {n.id for n in snodes if _isa(n, ast.Name) and _isa(n.ctx, ast.Store) and id(n) not in safe_st} | _fn_param_names(fn.args) | gl_nl | free_sub | {nm for n in snodes if _isa(n, _BIND_N) and _isa((nm := getattr(n, "name", None)), str)} | {n.name for n in sub_scopes if _isa(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-                escaped_p = {owner[n.id] for n in snodes if _isa(n, ast.Name) and n.id in owner and _isa(n.ctx, ast.Load) and id(n) not in p_call_ids} | {owner[k] for k in owner if k not in local_p or k in dirty_p}
-                disp_fn = _disp_id(fn.name)
-                for dest, is_sec_d, ln, po in flag_defs:
-                    if po and (anc := _ancs(po)) and any(a in parsed_p for a in anc) and not any(a in escaped_p for a in anc) and not any(dest in used_by.get(a, ()) for a in anc): conf.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
-    if any(h in rel.lower() for h in _PARITY_FILE_HINTS):
-        for fn in fns:
-            low_fn = fn.name.lower()
-            if not any(k in low_fn for k in ("parity", "causal", "blind", "grad", "backward")): continue
-            src_seg = "".join(phys_lns[fn.lineno - 1 : getattr(fn, "end_lineno", fn.lineno)])
-            if "causal" in low_fn and re.search(r"\.sum\(\)\s*(?:\.\s*backward\(|\n[\s\S]{0,120}\.backward\()", src_seg) and "randn" not in src_seg:
-                susp.append({"code": "CAUSAL-UNWEIGHTED-SUM", "path": rel, "line": _sp_ln(fn.lineno), "message": f"`{_disp_id(fn.name)}()` uses unweighted `.sum()` before `.backward()`; signed leaks [a, -a] can cancel to 0"})
-            if "parity" in low_fn and re.search(r"(?:if|elif)\s+.*requires_grad\s+and\s+.*requires_grad\s*:", src_seg) and not re.search(r"requires_grad\s*(?:!=|==)|(?:!=|==)\s*[\w.]+\.requires_grad", src_seg):
-                susp.append({"code": "PARITY-SILENT-DETACH-SKIP", "path": rel, "line": _sp_ln(fn.lineno), "message": f"`{_disp_id(fn.name)}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"})
-    return conf, susp, sorted(set(imps)), top_funcs, True, None
 def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     conf, susp, link_notes, rel, text, is_test = [], [], [], item["path"], item["text"], bool(item.get("is_test"))
-    _rec = lambda dst, cd, ln, msg: dst.append({"code": cd, "path": rel, "line": ln, "message": msg})
+    _rec = lambda dst, cd, ln, msg: dst.append(_f(cd, rel, ln, msg))
     if item.get("secret_name"): _rec(conf, "SECRET-TOKEN-LEAK", 1, "Potential API/auth secret token embedded in filename")
     [_rec(conf, "SECRET-TOKEN-LEAK", ln, "Potential API/auth secret token committed in file") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test))]
     if not is_test: [_rec(conf if strict_public else susp, "LOCAL-HOME-PATH", ln, "Hardcoded local user-home path reduces portability / leaks username") for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw)]
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
-        in_arc, f_ch, f_len = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0
+        in_arc, f_ch, f_len, f_bq = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, 0
         for lineno, raw in enumerate(text.splitlines(), 1):
-            if mf := re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", raw):
-                if not f_ch and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len = mf.group(1)[0], len(mf.group(1)); continue
-                if f_ch and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len = "", 0; continue
+            bq = re.match(r"^(?:[ ]{0,3}>[ ]?)*", raw).group(0); rest, bq_d = raw[len(bq):], bq.count(">")
+            if f_ch and bq_d < f_bq: f_ch, f_len, f_bq = "", 0, 0
+            if mf := re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", rest):
+                if not f_ch and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len, f_bq = mf.group(1)[0], len(mf.group(1)), bq_d; continue
+                if f_ch and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len, f_bq = "", 0, 0; continue
             if f_ch: continue
             for href in _sc.iter_md_links(re.sub(r"`[^`]*`", "", raw)):
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue

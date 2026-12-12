@@ -466,7 +466,7 @@ def _cmd_verify(rest: list[str]) -> int:
         print(out_s)
         return 0 if rep.get("ok") else 1
     if target is not None and not target.exists():
-        msg = f"verify target does not exist: {target}"
+        msg = _load_script("rds_repo_scrub").scrub_secrets(f"verify target does not exist: {target}")[0]
         print(json.dumps({"ok": False, "error": msg, "checks_run": [], "errors": [msg], "warnings": []}, ensure_ascii=False, separators=(",", ":")) if want_json else f"rds verify: {msg}", file=sys.stdout if want_json else sys.stderr)
         return 2
     pdir, ws = _resolve_paper_dir(target)
