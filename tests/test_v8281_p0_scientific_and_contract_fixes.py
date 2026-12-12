@@ -72,6 +72,15 @@ def test_torch_guard_blocks_detached_grad_tuple_divergence_and_signed_causal_can
     assert c_mix["ok"] is False and c_mix["max_future_grad_leak"] > 0.1, c_mix
     assert any("Detached time-indexed output[1]" in e for e in c_mix["errors"]), c_mix
 
+    # P0-2c: int/bool threshold future leaks on zero actions MUST FAIL without crashing (paired +/- perturbation + float32 cast)
+    a_zero = torch.zeros(1, 2, 1)
+    c_int_leak = torch_guard.check_causal_blindness(lambda _st, act: (act, (act.roll(-1, 1) > 0).long()), s[:1], a_zero)
+    assert c_int_leak["ok"] is False and c_int_leak["max_future_grad_leak"] >= 1.0, c_int_leak
+    c_bool_leak = torch_guard.check_causal_blindness(lambda _st, act: (act, act.roll(-1, 1) > 0), s[:1], a_zero)
+    assert c_bool_leak["ok"] is False and c_bool_leak["max_future_grad_leak"] >= 1.0, c_bool_leak
+    c_bool_ok = torch_guard.check_causal_blindness(lambda _st, act: (act, act > 0), s[:1], a_zero)
+    assert c_bool_ok["ok"] is True, c_bool_ok
+
     # Causal multi-output tuple remains ok=True
     c_ok = torch_guard.check_causal_blindness(lambda _st, act: (torch.cumsum(act, dim=1), act * 2.0), s, a)
     assert c_ok["ok"] is True, c_ok

@@ -181,20 +181,22 @@ def check_causal_blindness(fn: Callable, state, actions, *, tol: float = 1e-6, n
                 leak = float(a.grad[:, t + 1 :].abs().max().item())
                 max_leak = max(max_leak, leak)
 
-    # Forward perturbation check across ALL time-indexed outputs (catches detached/non-differentiable future leaks too)
+    # Forward perturbation check across ALL time-indexed outputs (paired +/- signs + float32 cast catches int/bool/threshold/detached leaks)
     base_snaps = [yt.detach().clone() for _, yt in all_time_outs]
     p_gen = torch.Generator()
     p_gen.manual_seed(4242)
     with torch.no_grad():
         for t in range(T - 1):
-            a_pert = actions.detach().clone()
-            delta = torch.randn(a_pert[:, t + 1 :].shape, generator=p_gen, dtype=torch.float32).to(device=a_pert.device, dtype=a_pert.dtype)
-            a_pert[:, t + 1 :] = a_pert[:, t + 1 :] + 0.5 * delta
-            pert_outs = [yt for yt in _collect_tensors(fn(state, a_pert), torch) if yt.ndim >= 2 and int(yt.shape[1]) == T]
-            for b_yt, p_yt in zip(base_snaps, pert_outs):
-                if tuple(b_yt.shape) == tuple(p_yt.shape) and b_yt.numel():
-                    f_leak = float((p_yt[:, : t + 1] - b_yt[:, : t + 1]).abs().max().item())
-                    max_leak = max(max_leak, f_leak)
+            raw_d = torch.randn(actions[:, t + 1 :].shape, generator=p_gen, dtype=torch.float32).to(device=actions.device, dtype=actions.dtype)
+            step = torch.where(raw_d >= 0, raw_d.abs().clamp(min=0.5), -raw_d.abs().clamp(min=0.5))
+            for sign in (1.0, -1.0):
+                a_pert = actions.detach().clone()
+                a_pert[:, t + 1 :] = a_pert[:, t + 1 :] + sign * step
+                pert_outs = [yt for yt in _collect_tensors(fn(state, a_pert), torch) if yt.ndim >= 2 and int(yt.shape[1]) == T]
+                for b_yt, p_yt in zip(base_snaps, pert_outs):
+                    if tuple(b_yt.shape) == tuple(p_yt.shape) and b_yt.numel():
+                        f_leak = float((p_yt[:, : t + 1].to(torch.float32) - b_yt[:, : t + 1].to(torch.float32)).abs().max().item())
+                        max_leak = max(max_leak, f_leak)
 
     if not math.isfinite(max_leak) or max_leak > tol:
         errors.append(f"Causal leak d(y_t)/d(a_>t)={max_leak:.3e} > {tol:.3e}")
