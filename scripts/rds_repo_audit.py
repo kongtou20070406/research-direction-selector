@@ -95,7 +95,7 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
         in_arc, f_ch, f_len, f_bq = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, 0
         for lineno, raw in enumerate(text.splitlines(), 1):
-            bq = re.match(r"^(?:[ ]{0,3}>[ ]?)*", raw).group(0); rest, bq_d = raw[len(bq):], bq.count(">")
+            exp = raw.expandtabs(4); bq = re.match(r"^(?:[ ]{0,3}>[ ]?)*", exp).group(0); rest, bq_d = exp[len(bq):], bq.count(">")
             if f_ch and bq_d < f_bq: f_ch, f_len, f_bq = "", 0, 0
             if mf := re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", rest):
                 if not f_ch and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len, f_bq = mf.group(1)[0], len(mf.group(1)), bq_d; continue
@@ -220,7 +220,7 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
                 p2, _, a2, t2 = ents[j]
                 if p1 != p2 and a1 == a2 and (len(t1 & t2) / max(1, len(t1 | t2))) >= 0.65: mt.update((p1, p2)); floc = floc or (p1, ln1)
         if len(mt) >= 2 and floc is not None: susp.append({"code": "DUPLICATE-HELPER", "path": floc[0], "line": floc[1], "message": f"Structurally similar helper `{_disp_id(fn_n)}` duplicated across {len(mt)} files: {', '.join(sorted(mt)[:4])}"})
-    inv_r, unchk = [], ["Static analysis cannot certify runtime numerical/gradient parity, GPU kernel behavior, or dataset train/val split independence.", *p_notes, *(inv.get("walk_errors") or [])]
+    inv_r, unchk = [], ["Static analysis cannot certify runtime numerical/gradient parity, GPU kernel behavior, or dataset train/val split independence.", "Static secret scanning covers literals and single-expression Python concatenations; secrets assembled across statements, loops, files, or runtime calls are not tracked.", *p_notes, *(inv.get("walk_errors") or [])]
     if run_invariants: ci, inv_r, eu = _run_optin_invariants(root, raw_to_pub=inv.get("raw_to_pub"), has_repo_secret_names=bool(inv.get("secret_rels"))); conf.extend(ci); unchk.extend(eu)
     else: unchk.append("Runtime invariants and full unit test suite were NOT executed (pass --run-invariants or run pytest).")
     if inv["skipped"]: unchk.append(f"{len(inv['skipped'])} file(s) skipped (binary, non-text extension, oversized >512KB, deleted, or external symlink).")
