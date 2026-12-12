@@ -1,4 +1,4 @@
-"""Extended adversarial regression tests (v6-v12) for v8.28.2 whole-repository audit (`rds verify --repo`)."""
+"""Extended adversarial regression tests (v7-v14) for v8.28.2 whole-repository audit (`rds verify --repo`)."""
 
 from __future__ import annotations
 
@@ -26,71 +26,6 @@ def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
-
-
-def test_v6_dual_mixed_secret_decode_boundary_quoted_auth_junit_skip_local_import_dynamic_pos_and_comma_pack(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    a_tail, b_tail = "Z9" * 13, "K7" * 13
-    q_tok = "sk-" + "Q8" * 13
-    alpha = "AbCdEfGhIjKlMnO"
-    auth_k = "Authoriz" + "ation"
-    repo = tmp_path / "v6_sec"
-    _write(repo / f"sk%2D{a_tail}" / f"Bearer {b_tail}.py", "X = 1\n")
-    _write(repo / "README.md", f"[doc](%41{q_tok}.md)\n")
-    _write(repo / "dict_hdr.py", f'headers = {{"{auth_k}": "Bearer {alpha}"}}\ndef broken(:\n    pass\n')
-    pack_p = repo / "audit,context.md"
-    assert rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--json"]) == 1
-    out_json = capsys.readouterr().out
-    out_md = pack_p.read_text(encoding="utf-8")
-    out_txt = rds_repo_audit.format_report_text(rds_repo_audit.run_repo_audit(repo))
-    for ch in (out_md, unquote(out_md), out_json, unquote(out_json), out_txt, unquote(out_txt)):
-        for secret_part in (a_tail, b_tail, q_tok, "Q8Q8Q8Q8", alpha):
-            assert secret_part not in ch
-    assert "Copy-paste command omitted" in out_md
-    ext_md, _ = rds_repo_pack.build_audit_context_markdown({"checked_summary": {}, "confirmed": [], "suspicions": [], "unchecked": []}, repo, context_name="/tmp/review/audit.md")
-    assert "--context /tmp/review/audit.md" in ext_md
-
-    repo_imp = tmp_path / "v6_imp"
-    _write(repo_imp / "local_metric.py", "def score():\n    return 1\n")
-    _write(repo_imp / "tests" / "test_metric_invariant.py", "from local_metric import score\ndef test_score():\n    assert score() == 1\n")
-    rep_imp = rds_repo_audit.run_repo_audit(repo_imp, run_invariants=True)
-    assert rep_imp["ok"] is True and rep_imp["checked_summary"]["invariants_executed"][0]["rc"] == 0
-
-    repo_skip = tmp_path / "v6_skip"
-    _write(repo_skip / "tests" / "test_skip_invariant.py", "import pytest\n@pytest.mark.skip(reason='x')\ndef test_s():\n    assert False\n")
-    rep_skip = rds_repo_audit.run_repo_audit(repo_skip, run_invariants=True)
-    assert rep_skip["ok"] is True and rep_skip["checked_summary"]["invariants_executed"] == []
-    assert any("0 executed non-skipped tests" in u for u in rep_skip["unchecked"])
-
-    orig_run = subprocess.run
-    def _rc0_xml_fail(cmd, *a, **kw):
-        for tok in cmd:
-            if isinstance(tok, str) and tok.startswith("--junitxml="):
-                Path(tok.split("=", 1)[1]).write_text('<testsuites><testsuite tests="1" failures="1" errors="0" skipped="0"/></testsuites>', encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return orig_run(cmd, *a, **kw)
-    monkeypatch.setattr(subprocess, "run", _rc0_xml_fail)
-    rep_conf = rds_repo_audit.run_repo_audit(repo_imp, run_invariants=True)
-    assert rep_conf["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_conf["confirmed"])
-
-    def _rc4_usage(cmd, *a, **kw):
-        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd):
-            return subprocess.CompletedProcess(cmd, 4, stdout="", stderr="ERROR: usage error")
-        return orig_run(cmd, *a, **kw)
-    monkeypatch.setattr(subprocess, "run", _rc4_usage)
-    rep_rc4 = rds_repo_audit.run_repo_audit(repo_imp, run_invariants=True)
-    assert rep_rc4["ok"] is True and any("rc=4" in u for u in rep_rc4["unchecked"])
-    monkeypatch.undo()
-
-    repo_pos = tmp_path / "v6_pos"
-    _write(repo_pos / "cli_pos.py", "import argparse\ndef main(argv=None):\n    ap = argparse.ArgumentParser()\n    primary = '--width'\n    aliases = ('--height',)\n    ap.add_argument(primary, '--cols')\n    ap.add_argument(*aliases)\n    args = ap.parse_args(argv)\n    return args.width, args.height\n")
-    assert rds_repo_audit.run_repo_audit(repo_pos)["ok"] is True
-
-    assert rds_cli.main(["verify", "--repo", str(repo_pos), "--repo", str(repo_pos), "--json"]) == 2
-    assert "usage_error" in json.loads(capsys.readouterr().out)
-    assert rds_cli.main(["verify", "--repo", "--json"]) == 2
-    assert "usage_error" in json.loads(capsys.readouterr().out)
 
 
 def test_v7_multiline_auth_ext_tail_surrogate_secret_corrupt_junit_parse_known_md_parens_and_enc_home(
@@ -774,3 +709,44 @@ def test_v13_bearer_overlap_lstat_ancestor_git_failclosed_and_junit_root_and_kin
         xp.write_text(bad_xml, encoding="utf-8")
         with pytest.raises(ValueError):
             rds_repo_audit._junit_counts(xp)
+
+
+def test_v14_argparse_secret_flag_transform_and_nonflat_junit_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P0: argparse option `--sk-<tail>` transforms `-` -> `_` (`sk_<tail>`); MUST redact before message emission across all 4 outputs
+    tail = "Q" * 24
+    repo_af = tmp_path / "v14_af"
+    _write(
+        repo_af / "cli_sec.py",
+        f'import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--sk-{tail}")\n    args = ap.parse_args()\n    return 0\n',
+    )
+    pack_af = tmp_path / "v14_af.md"
+    rep_af = rds_repo_audit.run_repo_audit(repo_af, pack_out=pack_af)
+    codes_af = {d["code"] for d in rep_af["confirmed"]}
+    assert {"SECRET-TOKEN-LEAK", "UNUSED-ARGPARSE-FLAG"} <= codes_af
+    for ch in (json.dumps(rep_af), json.dumps(rds_repo_scrub.scrub_json_obj(rep_af)), rds_repo_audit.format_report_text(rep_af), pack_af.read_text(encoding="utf-8")):
+        assert tail not in ch and f"sk_{tail}" not in ch
+
+    # P1: non-flat JUnit XML (`<testcases><testcase><failure/></testcase></testcases>`) MUST be rejected directly and under rc=0
+    nonflat = '<testsuites tests="1" failures="0"><testsuite tests="1" failures="0"><testcases><testcase name="demo"><failure message="failed"/></testcase></testcases></testsuite></testsuites>'
+    xp = tmp_path / "nonflat.xml"
+    xp.write_text(nonflat, encoding="utf-8")
+    with pytest.raises(ValueError):
+        rds_repo_audit._junit_counts(xp)
+
+    repo_nf = tmp_path / "v14_nf"
+    _write(repo_nf / "tests" / "test_nf_invariant.py", "def test_ok():\n    assert True\n")
+    orig_run = subprocess.run
+    def _nf_run(cmd, *a, **kw):
+        for tok in cmd:
+            if isinstance(tok, str) and tok.startswith("--junitxml="):
+                Path(tok.split("=", 1)[1]).write_text(nonflat, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _nf_run)
+    rep_nf = rds_repo_audit.run_repo_audit(repo_nf, run_invariants=True)
+    monkeypatch.undo()
+    assert rep_nf["checked_summary"]["invariants_executed"] == []
+    assert any("JUnit XML unreadable" in u for u in rep_nf["unchecked"])

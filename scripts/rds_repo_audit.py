@@ -113,19 +113,21 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
     return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unreadable, "decode_notes": decode_notes, "walk_errors": walk_errs, "raw_to_pub": raw_to_pub, "secret_rels": secret_rels, "ext_counts": dict(ext_counts.most_common(12)), "total_lines": total_lines}
 
 
-def _extract_argparse_dest(call: ast.Call) -> str | None:
+def _extract_argparse_dest(call: ast.Call) -> tuple[str, bool] | None:
     if any(kw.arg is None for kw in call.keywords) or any(not (isinstance(a, ast.Constant) and isinstance(a.value, str)) for a in call.args): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
     act, h_kw = kws.get("action"), kws.get("help")
     if isinstance(act, ast.Constant) and str(act.value) in ("help", "version"): return None
     if isinstance(h_kw, ast.Constant) and isinstance(h_kw.value, str) and _LEGACY_HELP_RE.search(h_kw.value): return None
+    raw_opts = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
     if "dest" in kws:
         dk = kws["dest"]
-        return dk.value.strip() or None if (isinstance(dk, ast.Constant) and isinstance(dk.value, str)) else None
-    opt_names = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("-")]
+        if not (isinstance(dk, ast.Constant) and isinstance(dk.value, str) and dk.value.strip()): return None
+        return (dest := dk.value.strip()), any(_has_real_secret(s, is_test=False) for s in (*raw_opts, dest))
+    opt_names = [o for o in raw_opts if o.startswith("-")]
     if not opt_names: return None
-    long_opts = [o for o in opt_names if o.startswith("--")]
-    return (long_opts[0] if long_opts else opt_names[0]).lstrip("-").replace("-", "_")
+    dest = next((o for o in opt_names if o.startswith("--")), opt_names[0]).lstrip("-").replace("-", "_")
+    return dest, any(_has_real_secret(s, is_test=False) for s in (*opt_names, dest))
 
 def _fn_structural_tokens(node: ast.AST) -> frozenset[str]: return frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node))
 
@@ -148,20 +150,17 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
         return confirmed, suspicions, local_imports, top_funcs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
 
     for node in tree.body:
-        if isinstance(node, ast.Import):
-            local_imports.extend(s for a in node.names if (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
+        if isinstance(node, ast.Import): local_imports.extend(s for a in node.names if (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
         elif isinstance(node, ast.ImportFrom) and node.module:
             if (s := node.module.split(".")[0]) in repo_stems and s != Path(rel).stem: local_imports.append(s)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not is_test and not in_snapshot:
             end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
             if not node.name.startswith("_") and node.name not in _GENERIC_FN_NAMES and (end_ln - node.lineno) >= 6:
                 top_funcs.append((node.name, node.lineno, len(node.args.args) + len(node.args.kwonlyargs), _fn_structural_tokens(node)))
-
     for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler) and not is_test and _is_broad_exc(node.type):
             if len(node.body) == 1 and (isinstance(node.body[0], ast.Pass) or (isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant))):
                 suspicions.append({"code": "SWALLOWED-EXCEPT", "path": rel, "line": node.lineno, "message": "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"})
-
     fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     if not is_test:
         for fn in fns:
@@ -186,7 +185,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     if n.value.func.attr in _KNOWN_METHODS or not isinstance(n.target, ast.Name): dynamic_or_forwarded = True
                     if isinstance(n.target, ast.Name): arg_vars.add(n.target.id)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument":
-                    if dest := _extract_argparse_dest(n): flag_defs.append((dest, n.lineno))
+                    if extracted := _extract_argparse_dest(n): flag_defs.append((extracted[0], extracted[1], n.lineno))
             if any(id(c) not in tracked_calls for c in parse_calls): dynamic_or_forwarded = True
             if not (arg_vars and flag_defs) or dynamic_or_forwarded: continue
             safe_name_ids: set[int] = set()
@@ -209,9 +208,10 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     if isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids:
                         dynamic_or_forwarded = True; break
             if not dynamic_or_forwarded:
-                for dest, ln in flag_defs:
+                disp_fn = "<REDACTED_SECRET>" if _has_real_secret(fn.name, is_test=False) else fn.name
+                for dest, is_sec_d, ln in flag_defs:
                     if dest not in used_attrs:
-                        confirmed.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{dest}` is parsed by argparse in `{fn.name}()` but never read"})
+                        confirmed.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
 
     if any(h in rel.lower() for h in _PARITY_FILE_HINTS):
         for fn in fns:
@@ -273,10 +273,12 @@ def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
     if not suites or any(ch is not s and ch.tag == "testsuite" for s in suites for ch in s.iter()): raise ValueError("missing or nested testsuite")
     tot_t = tot_s = tot_f = tot_e = 0
     for s in suites:
-        if "tests" not in s.attrib: raise ValueError("missing tests count")
+        if "tests" not in s.attrib or any(c.tag not in ("testcase", "properties", "system-out", "system-err") for c in s): raise ValueError("invalid JUnit testsuite structure")
         t, sk, fl, er = int(s.attrib["tests"]), int(s.attrib.get("skipped", "0")), int(s.attrib.get("failures", "0")), int(s.attrib.get("errors", "0"))
         if min(t, sk, fl, er) < 0 or sk > t: raise ValueError("invalid JUnit counts")
-        if tcs := [c for c in s if c.tag == "testcase"]:
+        tcs = [c for c in s if c.tag == "testcase"]
+        if len(list(s.iter("testcase"))) != len(tcs) or any(len(list(s.iter(tg))) != sum(len(c.findall(tg)) for c in tcs) for tg in ("failure", "error", "skipped")): raise ValueError("non-flat JUnit testcase/outcome structure")
+        if tcs:
             tc_f, tc_e, tc_sk = sum(len(c.findall("failure")) for c in tcs), sum(len(c.findall("error")) for c in tcs), sum(1 for c in tcs if c.find("skipped") is not None)
             if len(tcs) != t or tc_f != fl or tc_e != er or tc_sk != sk: raise ValueError("JUnit testcase details contradict suite counts")
         tot_t += t; tot_s += sk; tot_f += fl; tot_e += er
