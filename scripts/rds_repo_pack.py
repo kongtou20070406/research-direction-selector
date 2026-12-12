@@ -69,7 +69,7 @@ def _snippet(
         elif "%" in raw_ln and (SECRET_RE.search(raw_ln) or SECRET_RE.search(unquote(raw_ln))):
             clean_ln, n = "<REDACTED_SECRET> (encoded line redacted)", 1
         else:
-            clean_ln, n = scrub_text(raw_ln)
+            clean_ln, n = scrub_text(raw_ln, _py=False)
         n_red += n
         out.append(f"{i + 1:>4d}: {clean_ln[:140]}")
     return "\n".join(out), n_red

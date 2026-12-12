@@ -52,7 +52,6 @@ def _git_info(repo: Path) -> tuple[str, list[Path] | None, str | None]:
         return rev, [repo / p for p in dict.fromkeys(os.fsdecode(part) for part in raw.split(b"\0") if part)], None
     except (subprocess.SubprocessError, OSError) as exc:
         return rev, None, f"git ls-files failed in git repository ({type(exc).__name__}); refused unfiltered filesystem walk to protect .gitignore boundary"
-
 def _walk_pruned(root: Path) -> tuple[list[Path], list[str]]:
     out, walk_errs = [], []
     def _on_err(exc: OSError) -> None:
@@ -64,7 +63,6 @@ def _walk_pruned(root: Path) -> tuple[list[Path], list[str]]:
         dns[:] = [d for d in sorted(dns) if d not in _SKIP_DIRS and not rds_repo_pack.is_link_or_junction(base / d)]
         out.extend(base / fn for fn in sorted(fns))
     return out, walk_errs
-
 def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_inodes: set[tuple[int, int]] | None = None, exclude_abs: set[Path] | None = None) -> dict[str, Any]:
     root = repo.expanduser().resolve()
     git_rev, listed, git_err = _git_info(root)
@@ -106,7 +104,6 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
         n_lines = len(text.splitlines()); total_lines += n_lines
         files.append({"path": pub_rel, "abs": resolved, "ext": real_ext, "bytes": sz, "lines": n_lines, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if real_ext == ".py" else b"", "secret_name": secret_name, "is_test": is_test_p or p.name.startswith("test_")})
     return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unreadable, "decode_notes": decode_notes, "walk_errors": walk_errs, "raw_to_pub": raw_to_pub, "secret_rels": secret_rels, "ext_counts": dict(ext_counts.most_common(12)), "total_lines": total_lines}
-
 def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] | None = None, ln_idx: tuple[list[int], list[int]] | None = None, sec_sorted: list[int] | None = None) -> tuple[str, bool] | None:
     if any(kw.arg is None for kw in call.keywords) or any(not (isinstance(a, ast.Constant) and isinstance(a.value, str)) for a in call.args): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
@@ -129,12 +126,30 @@ def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] |
     return dest, (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*opt_names, dest)))
 
 def _fn_structural_tokens(node: ast.AST) -> frozenset[str]: return frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node))
-
-def _is_broad_exc(exc_type: ast.expr | None) -> bool:
-    if exc_type is None: return True
-    if isinstance(exc_type, ast.Name): return exc_type.id in ("Exception", "BaseException")
-    return isinstance(exc_type, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in ("Exception", "BaseException") for e in exc_type.elts)
-
+def _is_broad_exc(exc_type: ast.expr | None) -> bool: return exc_type is None or (isinstance(exc_type, ast.Name) and exc_type.id in ("Exception", "BaseException")) or (isinstance(exc_type, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in ("Exception", "BaseException") for e in exc_type.elts))
+def _walk_scope(root: ast.AST, nested: list[ast.AST] | None = None):
+    stk = list(ast.iter_child_nodes(root))
+    while stk:
+        nd = stk.pop()
+        if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if nested is not None: nested.append(nd)
+            continue
+        yield nd; stk.extend(ast.iter_child_nodes(nd))
+def _fn_param_names(args: ast.arguments) -> set[str]: return {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)} | ({args.vararg.arg} if args.vararg else set()) | ({args.kwarg.arg} if args.kwarg else set())
+def _nested_free(sub_scopes: list[ast.AST]) -> set[str]:
+    out: set[str] = set()
+    def _scan_sub(sc: ast.AST, outer_b: frozenset[str]) -> None:
+        inner: list[ast.AST] = []; bnodes = list(_walk_scope(sc, inner))
+        gn = {nm for n in bnodes if isinstance(n, (ast.Global, ast.Nonlocal)) for nm in n.names}
+        is_f = isinstance(sc, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+        locs = ({n.id for n in bnodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} | (_fn_param_names(sc.args) if is_f else set())) - gn
+        hdrs = (*sc.args.defaults, *(x for x in sc.args.kw_defaults if x is not None), *getattr(sc, "decorator_list", ()), *(a.annotation for a in (*sc.args.posonlyargs, *sc.args.args, *sc.args.kwonlyargs) if a.annotation), *((sc.returns,) if getattr(sc, "returns", None) else ())) if is_f else (*sc.bases, *(kw.value for kw in sc.keywords), *sc.decorator_list)
+        hids = {id(n) for e in hdrs for n in ast.walk(e)}; out.update(gn - outer_b)
+        for n in bnodes:
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in (outer_b if id(n) in hids else (outer_b | locs)): out.add(n.id)
+        for ch in inner: _scan_sub(ch, outer_b if id(ch) in hids else (outer_b | locs))
+    for sc in sub_scopes: _scan_sub(sc, frozenset())
+    return out
 def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_test: bool, soft_lines: int, max_lines: int, repo_stems: set[str], sec_lines: set[int] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[tuple[str, int, int, frozenset[str]]], bool, str | None]:
     confirmed, suspicions, local_imports, top_funcs, lines = [], [], [], [], text.splitlines()
     n_lines, in_snapshot = len(lines), bool(set(Path(rel).parts[:-1]) & _SNAPSHOT_DIRS)
@@ -164,8 +179,9 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
     ln_idx, sec_sorted = (rds_repo_scrub.line_index(text), sorted(eff_sec)) if eff_sec else (None, None)
     if not is_test:
         for fn in fns:
+            sub_scopes: list[ast.AST] = []; snodes = list(_walk_scope(fn, sub_scopes))
             arg_vars, flag_defs, parse_calls, tracked_calls, tracked_b, ctor_p, safe_st, grp_p, sub_p, child_p, parsed_p, dynamic_or_forwarded = set(), [], [], set(), set(), set(), set(), {}, {}, {}, set(), False
-            for n in ast.walk(fn):
+            for n in snodes:
                 if isinstance(n, (ast.Assign, ast.AnnAssign)) and isinstance(n.value, ast.Call) and len(raw_ts := (n.targets if isinstance(n, ast.Assign) else [n.target])) == 1 and isinstance(tgt := raw_ts[0], ast.Name):
                     fn_c, tn = n.value.func, tgt.id
                     if (isinstance(fn_c, ast.Name) and fn_c.id == "ArgumentParser") or (isinstance(fn_c, ast.Attribute) and fn_c.attr == "ArgumentParser"): ctor_p.add(tn); safe_st.add(id(tgt))
@@ -183,7 +199,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     if (nxt := child_p.get(cur)) and nxt not in out: out.append(nxt); cur = nxt
                     else: break
                 return out
-            for n in ast.walk(fn):
+            for n in snodes:
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _PARSE_METHODS:
                     parse_calls.append(n)
                     if (po := _groot(n)) is None or len(n.args) >= 2 or any(isinstance(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dynamic_or_forwarded = True
@@ -204,24 +220,25 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
             if not (arg_vars and flag_defs and parsed_p) or dynamic_or_forwarded: continue
             safe_name_ids: set[int] = set()
             for _ in range(2):
-                for n in ast.walk(fn):
+                for n in snodes:
                     if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in arg_vars and all(isinstance(t, ast.Name) for t in n.targets): safe_name_ids.add(id(n.value)); arg_vars.update(t.id for t in n.targets)
                     elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and isinstance(n.value, ast.Name) and n.value.id in arg_vars: safe_name_ids.add(id(n.value)); arg_vars.add(n.target.id)
-            used_attrs: set[str] = set()
-            for n in ast.walk(fn):
+            used_attrs, gl_nl, free_sub = set(), {nm for n in snodes if isinstance(n, (ast.Global, ast.Nonlocal)) for nm in n.names}, _nested_free(sub_scopes)
+            if arg_vars & (gl_nl | free_sub) or any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("locals", "vars") and not n.args and not n.keywords for n in snodes): dynamic_or_forwarded = True
+            for n in snodes:
                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
                     if n.attr == "__dict__": dynamic_or_forwarded = True; break
                     safe_name_ids.add(id(n.value))
                     if isinstance(n.ctx, ast.Load): used_attrs.add(n.attr)
                 elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id in arg_vars: used_attrs.add(n.target.attr)
-            if not dynamic_or_forwarded and any(isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in ast.walk(fn)): dynamic_or_forwarded = True
+            if not dynamic_or_forwarded and any(isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids for n in snodes): dynamic_or_forwarded = True
             if not dynamic_or_forwarded:
                 child_p = {k: sub_p.get(v, v) for k, v in child_p.items()}; all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
                 owner, local_p = {**{p: p for p in all_p}, **{g: _groot_n(g) for g in grp_p}, **{s: _groot_n(par) for s, par in sub_p.items()}}, (ctor_p | set(grp_p) | set(sub_p) | set(child_p))
-                safe_c = tracked_calls | tracked_b | {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)}
-                p_call_ids = {id(n.func.value) for n in ast.walk(fn) if isinstance(n, ast.Call) and id(n) in safe_c and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and (vn := n.func.value.id) in owner and ((vn in all_p) or (vn in sub_p and n.func.attr == "add_parser") or (vn in grp_p and (n.func.attr == "add_argument" or n.func.attr in _GRP_METHODS)))}
-                dirty_p = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and id(n) not in safe_st} | {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)} | ({fn.args.vararg.arg} if fn.args.vararg else set()) | ({fn.args.kwarg.arg} if fn.args.kwarg else set()) | {nm for n in ast.walk(fn) if isinstance(n, (ast.Global, ast.Nonlocal)) for nm in n.names}
-                escaped_p = {owner[n.id] for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id in owner and isinstance(n.ctx, ast.Load) and id(n) not in p_call_ids} | {owner[k] for k in owner if k not in local_p or k in dirty_p}
+                safe_c = tracked_calls | tracked_b | {id(n.value) for n in snodes if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)}
+                p_call_ids = {id(n.func.value) for n in snodes if isinstance(n, ast.Call) and id(n) in safe_c and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and (vn := n.func.value.id) in owner and ((vn in all_p) or (vn in sub_p and n.func.attr == "add_parser") or (vn in grp_p and (n.func.attr == "add_argument" or n.func.attr in _GRP_METHODS)))}
+                dirty_p = {n.id for n in snodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and id(n) not in safe_st} | _fn_param_names(fn.args) | gl_nl | free_sub | {nm for n in snodes if isinstance(n, (ast.ExceptHandler, getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()))) and isinstance((nm := getattr(n, "name", None)), str)}
+                escaped_p = {owner[n.id] for n in snodes if isinstance(n, ast.Name) and n.id in owner and isinstance(n.ctx, ast.Load) and id(n) not in p_call_ids} | {owner[k] for k in owner if k not in local_p or k in dirty_p}
                 disp_fn = _disp_id(fn.name)
                 for dest, is_sec_d, ln, po in flag_defs:
                     if po and (anc := _ancs(po)) and any(a in parsed_p for a in anc) and not any(a in escaped_p for a in anc) and dest not in used_attrs: confirmed.append({"code": "UNUSED-ARGPARSE-FLAG", "path": rel, "line": ln, "message": f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"})
@@ -237,18 +254,12 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
     return confirmed, suspicions, sorted(set(local_imports)), top_funcs, True, None
 
 def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    confirmed, suspicions, link_notes = [], [], []
-    rel, text, is_test = item["path"], item["text"], bool(item.get("is_test"))
-    if item.get("secret_name"):
-        confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": 1, "message": "Potential API/auth secret token embedded in filename"})
-    for lineno in sorted(rds_repo_scrub.secret_lines_in_text(text, is_test=is_test)): confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": lineno, "message": "Potential API/auth secret token committed in file"})
-    if not is_test:
-        for lineno, raw in enumerate(text.splitlines(), 1):
-            if rds_repo_scrub.has_home_path(raw):
-                (confirmed if strict_public else suspicions).append({"code": "LOCAL-HOME-PATH", "path": rel, "line": lineno, "message": "Hardcoded local user-home path reduces portability / leaks username"})
+    confirmed, suspicions, link_notes, rel, text, is_test = [], [], [], item["path"], item["text"], bool(item.get("is_test"))
+    if item.get("secret_name"): confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": 1, "message": "Potential API/auth secret token embedded in filename"})
+    confirmed.extend({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": ln, "message": "Potential API/auth secret token committed in file"} for ln in sorted(rds_repo_scrub.secret_lines_in_text(text, is_test=is_test)))
+    if not is_test: (confirmed if strict_public else suspicions).extend({"code": "LOCAL-HOME-PATH", "path": rel, "line": ln, "message": "Hardcoded local user-home path reduces portability / leaks username"} for ln, raw in enumerate(text.splitlines(), 1) if rds_repo_scrub.has_home_path(raw))
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
-        in_archive = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1])
-        in_fence = False
+        in_archive, in_fence = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), False
         for lineno, raw in enumerate(text.splitlines(), 1):
             if raw.strip().startswith("```"): in_fence = not in_fence; continue
             if in_fence: continue
@@ -257,19 +268,12 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
                 target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
                 if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
                 safe_t = "<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else rds_repo_pack.scrub_text(target_rel)[0]
-                if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel):
-                    confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Malformed or external Markdown link `{safe_t[:80]}` escapes repository boundary"}); continue
-                base = repo_root if target_rel.startswith("/") else item["abs"].parent
-                cand = Path(os.path.normpath(os.path.join(str(base), target_rel.lstrip("/"))))
-                if not cand.is_relative_to(repo_root):
-                    confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` escapes repository root"}); continue
+                if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel): confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Malformed or external Markdown link `{safe_t[:80]}` escapes repository boundary"}); continue
+                cand = Path(os.path.normpath(os.path.join(str(repo_root if target_rel.startswith("/") else item["abs"].parent), target_rel.lstrip("/"))))
+                if not cand.is_relative_to(repo_root): confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` escapes repository root"}); continue
                 try: cand_ok = _path_stays_inside(cand, repo_root, raise_oserror=True) and cand.exists()
-                except OSError as exc:
-                    link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t[:80]}`: {type(exc).__name__})."); continue
-                if not cand_ok:
-                    if in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS:
-                        suspicions.append({"code": "STALE-ARTIFACT-OR-ARCHIVE-LINK", "path": rel, "line": lineno, "message": f"Relative link `{safe_t[:80]}` missing locally (archived artifact or backup doc)"})
-                    else: confirmed.append({"code": "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative Markdown link `{safe_t[:80]}` does not exist in repository"})
+                except OSError as exc: link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t[:80]}`: {type(exc).__name__})."); continue
+                if not cand_ok: (suspicions if (in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS) else confirmed).append({"code": "STALE-ARTIFACT-OR-ARCHIVE-LINK" if (in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS) else "BROKEN-DOC-LINK", "path": rel, "line": lineno, "message": f"Relative link `{safe_t[:80]}` missing locally (archived artifact or backup doc)" if (in_archive or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS) else f"Relative Markdown link `{safe_t[:80]}` does not exist in repository"})
     return confirmed, suspicions, link_notes
 def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
     """Return (tests, skipped, failures_plus_errors) strictly from flat, self-consistent JUnit XML."""
@@ -410,15 +414,7 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
     if inv["skipped"]: unchecked.append(f"{len(inv['skipped'])} file(s) skipped (binary, non-text extension, oversized >512KB, deleted, or external symlink).")
     if inv["unreadable"]: unchecked.append(f"{len(inv['unreadable'])} file(s) were unreadable on disk.")
     code_files = [f for f in files if f["ext"] in _CODE_EXTS]
-    report: dict[str, Any] = {
-        "ok": not confirmed, "repo_root": rds_repo_scrub.public_path(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"],
-        "checked_summary": {"files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok, "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]), "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": invariants_run},
-        "largest_code_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(code_files, key=lambda x: -x["lines"])[:10]],
-        "largest_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(files, key=lambda x: -x["lines"])[:10]],
-        "import_graph": import_graph, "confirmed": confirmed, "suspicions": suspicions, "unchecked": unchecked,
-        "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]],
-        "unreadable_files": [{"path": u["path"], "error": u["error"]} for u in inv["unreadable"][:20]],
-    }
+    report: dict[str, Any] = {"ok": not confirmed, "repo_root": rds_repo_scrub.public_path(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"], "checked_summary": {"files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok, "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]), "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": invariants_run}, "largest_code_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(code_files, key=lambda x: -x["lines"])[:10]], "largest_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(files, key=lambda x: -x["lines"])[:10]], "import_graph": import_graph, "confirmed": confirmed, "suspicions": suspicions, "unchecked": unchecked, "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]], "unreadable_files": [{"path": u["path"], "error": u["error"]} for u in inv["unreadable"][:20]]}
     if pack_out is not None:
         try: report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
         except (OSError, ValueError) as exc: return _usage_err(f"failed to write pack dossier: {exc}")
