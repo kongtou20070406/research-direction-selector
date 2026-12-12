@@ -195,7 +195,10 @@ def check_causal_blindness(fn: Callable, state, actions, *, tol: float = 1e-6, n
                 pert_outs = [yt for yt in _collect_tensors(fn(state, a_pert), torch) if yt.ndim >= 2 and int(yt.shape[1]) == T]
                 for b_yt, p_yt in zip(base_snaps, pert_outs):
                     if tuple(b_yt.shape) == tuple(p_yt.shape) and b_yt.numel():
-                        f_leak = float((p_yt[:, : t + 1].to(torch.float32) - b_yt[:, : t + 1].to(torch.float32)).abs().max().item())
+                        if b_yt.is_floating_point() or p_yt.is_floating_point():
+                            f_leak = float((p_yt[:, : t + 1] - b_yt[:, : t + 1]).abs().max().item())
+                        else:
+                            f_leak = 1.0 if bool((p_yt[:, : t + 1] != b_yt[:, : t + 1]).any().item()) else 0.0
                         max_leak = max(max_leak, f_leak)
 
     if not math.isfinite(max_leak) or max_leak > tol:

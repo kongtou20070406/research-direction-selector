@@ -76,6 +76,8 @@ def test_torch_guard_blocks_detached_grad_tuple_divergence_and_signed_causal_can
     a_zero = torch.zeros(1, 2, 1)
     c_int_leak = torch_guard.check_causal_blindness(lambda _st, act: (act, (act.roll(-1, 1) > 0).long()), s[:1], a_zero)
     assert c_int_leak["ok"] is False and c_int_leak["max_future_grad_leak"] >= 1.0, c_int_leak
+    c_int64_leak = torch_guard.check_causal_blindness(lambda _st, act: (act, (1 << 24) + (act.roll(-1, 1) > 0).long()), s[:1], a_zero)
+    assert c_int64_leak["ok"] is False and c_int64_leak["max_future_grad_leak"] >= 1.0, c_int64_leak
     c_bool_leak = torch_guard.check_causal_blindness(lambda _st, act: (act, act.roll(-1, 1) > 0), s[:1], a_zero)
     assert c_bool_leak["ok"] is False and c_bool_leak["max_future_grad_leak"] >= 1.0, c_bool_leak
     c_bool_ok = torch_guard.check_causal_blindness(lambda _st, act: (act, act > 0), s[:1], a_zero)
