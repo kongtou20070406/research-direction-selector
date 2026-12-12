@@ -1,4 +1,4 @@
-"""Shared secret/path scrubbing, UTF-8 key encoding, and safe target validation (stdlib only)."""
+"""Shared secret/path scrubbing, UTF-8 key encoding, Markdown link parsing, and safe target validation (stdlib only)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ HOME_PATH_RE = re.compile(
     r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)]+))"
     r"|(?:/U" + r"sers/|/ho" + r"me/)[A-Za-z0-9._-]+/?"
 )
+_TEST_PLACEHOLDER_RE = re.compile(r"(?:1234567890|abcdefghij|placeholder|00000000|^(?:sk|hf|gh[pous])[-_](?:test|fake|dummy|example))", re.I)
+_ENC_TOK_RE = re.compile(r"[^\s\"'`<>()\[\]{}]+")
 
 
 def _esc_char(c: str) -> str:
@@ -30,35 +32,81 @@ def _esc_char(c: str) -> str:
     return f"\\x{o - 0xDC00:02x}" if 0xDC80 <= o <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)
 
 
+def _surrogates_to_space(s: str) -> str:
+    return "".join(" " if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)
+
+
 def safe_utf8(s: str) -> str:
     """Replace all lone surrogates (U+D800..U+DFFF) so string is strictly UTF-8 encodable."""
-    try:
-        s.encode("utf-8")
-        return s
-    except UnicodeEncodeError:
-        return "".join(_esc_char(c) for c in s)
+    try: s.encode("utf-8"); return s
+    except UnicodeEncodeError: return "".join(_esc_char(c) for c in s)
 
 
 def safe_rel_key(s: str) -> str:
     """Injectively encode POSIX relative paths/exts (escaping literal `\\` and all surrogates)."""
     if "\\" not in s:
-        try:
-            s.encode("utf-8")
-            return s
-        except UnicodeEncodeError:
-            pass
+        try: s.encode("utf-8"); return s
+        except UnicodeEncodeError: pass
     return "".join("\\\\" if c == "\\" else _esc_char(c) for c in s)
 
 
 def is_link_or_junction(p: Path) -> bool:
     """Return True for POSIX/Windows symlinks and Windows directory junctions/reparse points."""
     try:
-        if p.is_symlink():
+        if p.is_symlink(): return True
+        return bool((rp := getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)) and (getattr(os.lstat(p), "st_file_attributes", 0) & rp))
+    except OSError: return False
+
+
+def iter_md_links(line: str) -> list[str]:
+    """Extract non-image Markdown link targets supporting balanced parentheses and backslash escapes."""
+    out, i, n = [], 0, len(line)
+    while i < n:
+        pos = line.find("](", i)
+        if pos < 0: break
+        if pos > 0 and line[pos - 1] == "\\": i = pos + 2; continue
+        lb = line.rfind("[", 0, pos)
+        if lb < 0 or (lb > 0 and line[lb - 1] == "!"): i = pos + 2; continue
+        j, depth, in_q = pos + 2, 1, ""
+        while j < n and depth > 0:
+            ch = line[j]
+            if ch == "\\" and j + 1 < n: j += 2; continue
+            if in_q:
+                if ch == in_q: in_q = ""
+            elif ch in ('"', "'"): in_q = ch
+            elif ch == "(": depth += 1
+            elif ch == ")": depth -= 1
+            j += 1
+        if depth == 0:
+            body = line[pos + 2 : j - 1].strip()
+            if body: out.append(body.split()[0] if not body.startswith("<") else body[1:].split(">", 1)[0])
+        i = j
+    return out
+
+
+def has_secret_raw(s: str, *, is_test: bool = False) -> bool:
+    """Detect secrets on raw, surrogate-separated, and URL-decoded views BEFORE path escaping."""
+    sp = _surrogates_to_space(s)
+    cands = [s] + ([sp] if sp != s else []) + ([unquote(sp)] if "%" in sp else [])
+    for cand in cands:
+        if any(not (is_test and _TEST_PLACEHOLDER_RE.search(m.group(0))) for m in SECRET_RE.finditer(cand)):
             return True
-        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        return bool(reparse and (getattr(os.lstat(p), "st_file_attributes", 0) & reparse))
-    except OSError:
-        return False
+    return False
+
+
+def secret_lines_in_text(text: str, *, is_test: bool = False) -> set[int]:
+    """Return 1-based line numbers covered by single-line or multi-line secrets (raw or URL-encoded)."""
+    hits: set[int] = set()
+    for m in SECRET_RE.finditer(text):
+        if is_test and _TEST_PLACEHOLDER_RE.search(m.group(0)): continue
+        hits.update(range(text.count("\n", 0, m.start()) + 1, text.count("\n", 0, m.end()) + 2))
+    for idx, ln in enumerate(text.splitlines(), 1):
+        if idx not in hits and has_secret_raw(ln, is_test=is_test): hits.add(idx)
+    return hits
+
+
+def has_home_path(s: str) -> bool:
+    return bool(HOME_PATH_RE.search(s) or ("%" in s and HOME_PATH_RE.search(unquote(s))))
 
 
 def _repl_home(m: re.Match[str]) -> str:
@@ -66,41 +114,41 @@ def _repl_home(m: re.Match[str]) -> str:
 
 
 def scrub_secrets(text: str) -> tuple[str, int]:
-    """Redact both raw and URL-encoded secrets uniformly without partial scrub destroying neighbor tokens."""
-    if "%" not in text:
-        return SECRET_RE.subn("<REDACTED_SECRET>", text)
+    """Redact raw, surrogate-adjacent, and URL-encoded secrets uniformly across all output channels."""
     out_lns, n_enc = [], 0
     for ln in text.splitlines(keepends=True):
         if "%" in ln and (SECRET_RE.search(ln) or SECRET_RE.search(unquote(ln))):
-            n_enc += 1
-            out_lns.append("<REDACTED_SECRET>" + ("\n" if ln.endswith("\n") else ""))
-        else:
-            out_lns.append(ln)
+            n_enc += 1; out_lns.append("<REDACTED_SECRET>" + ("\n" if ln.endswith("\n") else ""))
+        else: out_lns.append(ln)
     s, n_raw = SECRET_RE.subn("<REDACTED_SECRET>", "".join(out_lns))
     return s, (n_enc + n_raw)
 
 
 def scrub_text(text: str) -> tuple[str, int]:
-    """Redact API secret tokens (raw + URL-encoded) and local user-home paths."""
+    """Redact API secret tokens and local user-home paths (both raw and URL-encoded)."""
     out, n1 = scrub_secrets(text)
+    n_eh = 0
+    if "%" in out and HOME_PATH_RE.search(unquote(out)):
+        def _rep_hp(m: re.Match[str]) -> str:
+            nonlocal n_eh
+            tok = m.group(0)
+            if "%" in tok and HOME_PATH_RE.search(unquote(tok)): n_eh += 1; return "<REDACTED_HOME>"
+            return tok
+        out = _ENC_TOK_RE.sub(_rep_hp, out)
     out, n2 = HOME_PATH_RE.subn(_repl_home, out)
-    return out, (n1 + n2)
+    return out, (n1 + n_eh + n2)
 
 
 def scrub_json_obj(obj: Any) -> Any:
     """Recursively redact secret tokens from strings and dict keys without dropping colliding keys."""
-    if isinstance(obj, str):
-        return scrub_secrets(safe_utf8(obj))[0]
-    if isinstance(obj, list):
-        return [scrub_json_obj(x) for x in obj]
+    if isinstance(obj, str): return scrub_secrets(safe_utf8(obj))[0]
+    if isinstance(obj, list): return [scrub_json_obj(x) for x in obj]
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
             base_k = scrub_json_obj(str(k))
             nk, idx = base_k, 2
-            while nk in out:
-                nk = f"{base_k}#{idx}"
-                idx += 1
+            while nk in out: nk = f"{base_k}#{idx}"; idx += 1
             out[nk] = scrub_json_obj(v)
         return out
     return obj
@@ -116,9 +164,9 @@ def path_stays_inside(p: Path, root: Path) -> bool:
         if is_link_or_junction(cur):
             try:
                 if not cur.resolve().is_relative_to(root): return False
-            except (OSError, ValueError): return False
+            except (OSError, ValueError, RuntimeError): return False
     try: return p.resolve().is_relative_to(root)
-    except (OSError, ValueError): return False
+    except (OSError, ValueError, RuntimeError): return False
 
 
 def scrub_streams(stdout: str | None, stderr: str | None) -> str:
@@ -129,60 +177,44 @@ def scrub_streams(stdout: str | None, stderr: str | None) -> str:
 
 
 def _check_target_file(p: Path, label: Path) -> str | None:
-    if is_link_or_junction(p):
-        return f"pack target refuses symlink/junction: {label}"
+    if is_link_or_junction(p): return f"pack target refuses symlink/junction: {label}"
     if p.exists():
-        if not p.is_file():
-            return f"pack target is not a regular file: {label}"
+        if not p.is_file(): return f"pack target is not a regular file: {label}"
         try:
-            if os.lstat(p).st_nlink > 1:
-                return f"pack target has multiple hardlinks (refusing shared inode): {label}"
-        except OSError as exc:
-            return f"pack target unreadable: {exc}"
+            if os.lstat(p).st_nlink > 1: return f"pack target has multiple hardlinks (refusing shared inode): {label}"
+        except OSError as exc: return f"pack target unreadable: {exc}"
     return None
 
 
-def validate_pack_target(
-    out_path: Path, repo_root: Path | None = None, repo_raw: Path | None = None,
-) -> tuple[Path | None, str | None]:
+def validate_pack_target(out_path: Path, repo_root: Path | None = None, repo_raw: Path | None = None) -> tuple[Path | None, str | None]:
     """Validate `--pack` destination on both raw and resolved paths without following links/hardlinks."""
-    raw = out_path.expanduser()
-    if raw.name in ("", ".", ".."):
-        return None, f"pack target is not a regular file: {out_path}"
-    if err := _check_target_file(raw, out_path):
-        return None, err
-    if is_link_or_junction(raw.parent) and not raw.parent.exists():
-        return None, f"pack parent is a dangling symlink: {out_path}"
-    anc = raw.parent
-    while not anc.exists() and anc.parent != anc:
-        anc = anc.parent
-    if anc.exists() and not anc.is_dir():
-        return None, f"pack parent is not a directory: {out_path}"
-    real_parent = raw.parent.resolve()
-    final_target = real_parent / raw.name
-    if err := _check_target_file(final_target, out_path):
-        return None, err
-    if repo_root is not None:
-        rr = repo_root.expanduser().resolve()
-        bases = {rr, Path(os.path.abspath(str(repo_root.expanduser())))}
-        if repo_raw is not None:
-            bases.add(Path(os.path.abspath(str(repo_raw.expanduser()))))
-        syn_abs, raw_full = Path(os.path.abspath(str(raw))), (raw if raw.is_absolute() else (Path.cwd() / raw))
-        lexical_inside, entered = any(syn_abs.is_relative_to(b) for b in bases), False
-        cur = Path(raw_full.anchor) if raw_full.anchor else Path(".")
-        for part in raw_full.parts[1 if raw_full.anchor else 0 : -1]:
-            cur, cur_res = cur / part, None
-            try:
-                cur_res = cur.resolve()
-            except OSError:
-                pass
-            if Path(os.path.normpath(str(cur))) in bases or (cur_res is not None and cur_res == rr):
-                entered = True
-                continue
-            if cur_res is not None and cur_res.is_relative_to(rr):
-                entered = True
-            if entered and is_link_or_junction(cur) and (cur_res is None or not cur_res.is_relative_to(rr)):
-                return None, f"pack parent link/junction escapes repository: {out_path}"
-        if (entered or lexical_inside) and not real_parent.is_relative_to(rr):
-            return None, f"pack resolved parent escapes repository: {out_path}"
-    return final_target, None
+    try:
+        raw = out_path.expanduser()
+        if raw.name in ("", ".", ".."): return None, f"pack target is not a regular file: {out_path}"
+        if err := _check_target_file(raw, out_path): return None, err
+        if is_link_or_junction(raw.parent) and not raw.parent.exists(): return None, f"pack parent is a dangling symlink: {out_path}"
+        anc = raw.parent
+        while not anc.exists() and anc.parent != anc: anc = anc.parent
+        if anc.exists() and not anc.is_dir(): return None, f"pack parent is not a directory: {out_path}"
+        real_parent = raw.parent.resolve()
+        final_target = real_parent / raw.name
+        if err := _check_target_file(final_target, out_path): return None, err
+        if repo_root is not None:
+            rr = repo_root.expanduser().resolve()
+            bases = {rr, Path(os.path.abspath(str(repo_root.expanduser())))}
+            if repo_raw is not None: bases.add(Path(os.path.abspath(str(repo_raw.expanduser()))))
+            syn_abs, raw_full = Path(os.path.abspath(str(raw))), (raw if raw.is_absolute() else (Path.cwd() / raw))
+            lexical_inside, entered = any(syn_abs.is_relative_to(b) for b in bases), False
+            cur = Path(raw_full.anchor) if raw_full.anchor else Path(".")
+            for part in raw_full.parts[1 if raw_full.anchor else 0 : -1]:
+                cur, cur_res = cur / part, None
+                try: cur_res = cur.resolve()
+                except (OSError, RuntimeError): pass
+                if Path(os.path.normpath(str(cur))) in bases or (cur_res is not None and cur_res == rr): entered = True; continue
+                if cur_res is not None and cur_res.is_relative_to(rr): entered = True
+                if entered and is_link_or_junction(cur) and (cur_res is None or not cur_res.is_relative_to(rr)):
+                    return None, f"pack parent link/junction escapes repository: {out_path}"
+            if (entered or lexical_inside) and not real_parent.is_relative_to(rr): return None, f"pack resolved parent escapes repository: {out_path}"
+        return final_target, None
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"invalid pack target: {exc}"

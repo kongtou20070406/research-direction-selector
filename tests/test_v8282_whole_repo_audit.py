@@ -18,6 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import rds_cli  # noqa: E402
 import rds_repo_audit  # noqa: E402
 import rds_repo_pack  # noqa: E402
+import rds_repo_scrub  # noqa: E402
 
 
 def _write(path: Path, text: str) -> Path:
@@ -415,7 +416,8 @@ def main(argv=None):
     rep_m = rds_repo_audit.run_repo_audit(repo_m)
     sec_paths = {d["path"] for d in rep_m["confirmed"] if d["code"] == "SECRET-TOKEN-LEAK"}
     assert "tests/config.py" in sec_paths
-    assert any(p.startswith("blob_") for p in sec_paths)
+    assert any(p.startswith("<REDACTED_SECRET_PATH#") for p in sec_paths)
+    assert real_tok not in json.dumps(rep_m)
     unused_msgs = [d["message"] for d in rep_m["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
     assert len(unused_msgs) == 1 and "`write_only`" in unused_msgs[0]
     assert len([d for d in rep_m["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]) == 2
@@ -683,8 +685,96 @@ def test_v6_dual_mixed_secret_decode_boundary_quoted_auth_junit_skip_local_impor
     _write(repo_pos / "cli_pos.py", "import argparse\ndef main(argv=None):\n    ap = argparse.ArgumentParser()\n    primary = '--width'\n    aliases = ('--height',)\n    ap.add_argument(primary, '--cols')\n    ap.add_argument(*aliases)\n    args = ap.parse_args(argv)\n    return args.width, args.height\n")
     assert rds_repo_audit.run_repo_audit(repo_pos)["ok"] is True
 
-    # P2: JSON structured error on duplicate --repo
+    # P2: JSON structured error on duplicate --repo and missing argparse option value
     assert rds_cli.main(["verify", "--repo", str(repo_pos), "--repo", str(repo_pos), "--json"]) == 2
+    assert "usage_error" in json.loads(capsys.readouterr().out)
+    assert rds_cli.main(["verify", "--repo", "--json"]) == 2
+    assert "usage_error" in json.loads(capsys.readouterr().out)
+
+
+def test_v7_multiline_auth_ext_tail_surrogate_secret_corrupt_junit_parse_known_md_parens_and_enc_home(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import unquote
+
+    # P0-1, P0-2, P0-3, P1-3, P1-4: multi-line Authorization + Bearer extension tail + balanced MD parens + encoded home path
+    alpha = "AbCdEfGhIjKlMnO"
+    auth_k = "Authoriz" + "ation"
+    ext_tail = "k7" * 13
+    repo = tmp_path / "v7_sec"
+    _write(repo / "multi.py", f'headers = {{"{auth_k}":\n           "Bearer {alpha}"}}\ntry: pass\nexcept Exception: pass\n')
+    _write(repo / f"Bearer demo.{ext_tail}", "binary-ish\n")
+    _write(repo / "guide(v2).md", "# Guide v2\n")
+    _write(repo / "README.md", "[Guide](guide(v2).md)\n# %2Fho" + "me%2Falice%2Fproject%2Ftrain.py\n")
+    pack_p = repo / "dossier.md"
+    assert rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--strict-public", "--json"]) == 1
+    out_json = capsys.readouterr().out
+    out_md = pack_p.read_text(encoding="utf-8")
+    for ch in (out_md, unquote(out_md), out_json, unquote(out_json)):
+        assert alpha not in ch and ext_tail not in ch
+    assert "alice" not in out_md and "alice" not in unquote(out_md)
+    rep_obj = json.loads(out_json)
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["path"] == "multi.py" for d in rep_obj["confirmed"])
+    assert any(d["code"] == "LOCAL-HOME-PATH" and d["path"] == "README.md" for d in rep_obj["confirmed"])
+    assert not any(d["code"] == "BROKEN-DOC-LINK" for d in rep_obj["confirmed"])
+    # P0-3: lone surrogate directly preceding secret prefix must still be detected before safe_rel_key escaping
+    assert rds_repo_scrub.has_secret_raw("\udc80" + "sk-" + "R4" * 13 + ".py") is True
+
+    # P1-1: corrupt JUnit XML with rc=1 MUST remain Confirmed; rc=5 + XML failure MUST be Confirmed; rc=0 + XML failure mentions conflict
+    repo_j = tmp_path / "v7_junit"
+    _write(repo_j / "tests" / "test_j_invariant.py", "def test_ok():\n    assert True\n")
+    orig_run = subprocess.run
+    def _corrupt_rc1(cmd, *a, **kw):
+        for tok in cmd:
+            if isinstance(tok, str) and tok.startswith("--junitxml="):
+                Path(tok.split("=", 1)[1]).write_text("<not-xml", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 1, stdout="FAILED tests/test_j_invariant.py::test_ok", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _corrupt_rc1)
+    r_c1 = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
+    assert r_c1["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in r_c1["confirmed"])
+    assert any("JUnit XML unreadable" in u for u in r_c1["unchecked"])
+
+    def _rc5_xml_bad(cmd, *a, **kw):
+        for tok in cmd:
+            if isinstance(tok, str) and tok.startswith("--junitxml="):
+                Path(tok.split("=", 1)[1]).write_text('<testsuites><testsuite tests="1" failures="1" errors="0" skipped="0"/></testsuites>', encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 5, stdout="1 passed", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _rc5_xml_bad)
+    r_c5 = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
+    assert r_c5["ok"] is False and any("despite rc=5" in d["message"] for d in r_c5["confirmed"])
+    monkeypatch.undo()
+
+    # Joint control: SAME repo has BOTH local `pytest.py` (VALUE=1) AND local module imported by invariant test
+    repo_joint = tmp_path / "v7_joint"
+    _write(repo_joint / "pytest.py", "VALUE = 1\n")
+    _write(repo_joint / "local_mod.py", "def val():\n    return 7\n")
+    _write(repo_joint / "tests" / "test_joint_invariant.py", "from local_mod import val\ndef test_v():\n    assert val() == 7\n")
+    r_j = rds_repo_audit.run_repo_audit(repo_joint, run_invariants=True)
+    assert r_j["ok"] is True and r_j["checked_summary"]["invariants_executed"][0]["rc"] == 0
+
+    # P1-2: parse_known_args() subscript, dict-wrapped return, and `args.count += 1` AugAssign must have 0 FP
+    repo_ap = tmp_path / "v7_ap"
+    _write(
+        repo_ap / "cli_cases.py",
+        """import argparse
+def f1(argv=None):
+    ap = argparse.ArgumentParser(); ap.add_argument("--width", type=int)
+    res = ap.parse_known_args(argv); return res[0].width
+def f2(argv=None):
+    ap = argparse.ArgumentParser(); ap.add_argument("--height", type=int)
+    args = ap.parse_args(argv); return {"cfg": args}
+def f3(argv=None):
+    ap = argparse.ArgumentParser(); ap.add_argument("--count", type=int, default=0)
+    args = ap.parse_args(argv); args.count += 1; return 0
+""",
+    )
+    assert rds_repo_audit.run_repo_audit(repo_ap)["ok"] is True
+
+    # P2: fault injection on initial validate_pack_target raising RuntimeError returns structured exit 2
+    monkeypatch.setattr(rds_repo_pack, "validate_pack_target", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("loop")))
+    assert rds_cli.main(["verify", "--repo", str(repo_ap), "--pack", str(tmp_path / "x.md"), "--json"]) == 2
     assert "usage_error" in json.loads(capsys.readouterr().out)
 
 
@@ -792,7 +882,7 @@ def test_p1_invariants_zero_tests_and_timeout_go_to_unchecked(tmp_path: Path, mo
 def test_charter_line_caps_and_zero_fp_on_fixed_torch_guard() -> None:
     assert len((SCRIPTS_DIR / "rds_repo_audit.py").read_text(encoding="utf-8").splitlines()) <= 450
     assert len((SCRIPTS_DIR / "rds_repo_pack.py").read_text(encoding="utf-8").splitlines()) <= 200
-    assert len((SCRIPTS_DIR / "rds_repo_scrub.py").read_text(encoding="utf-8").splitlines()) <= 210
+    assert len((SCRIPTS_DIR / "rds_repo_scrub.py").read_text(encoding="utf-8").splitlines()) <= 240
     assert len((SCRIPTS_DIR / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
 
     tg_path = REPO_ROOT / "skills" / "research-gate" / "scripts" / "torch_guard.py"

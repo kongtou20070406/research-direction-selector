@@ -434,7 +434,7 @@ def _cmd_ask(rest: list[str]) -> int:
 def _cmd_verify(rest: list[str]) -> int:
     """Obelisk-style one-shot deterministic verifier auto-orchestrating program, paper, formal/CI, stage diff, and optional code-audit."""
     import argparse
-    ap = argparse.ArgumentParser(prog="rds verify", description="One-shot deterministic verifier.", allow_abbrev=False)
+    ap = argparse.ArgumentParser(prog="rds verify", description="One-shot deterministic verifier.", allow_abbrev=False, exit_on_error=False)
     for flg, kw in (
         ("target", {"nargs": "?", "type": Path, "default": None}), ("--stage", {"choices": ("science", "story", "language", "visual"), "default": None}),
         ("--since", {"default": None}), ("--code", {"action": "append", "type": Path, "default": []}),
@@ -444,14 +444,14 @@ def _cmd_verify(rest: list[str]) -> int:
         ("--dry-run", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}), ("--ai", {"action": "store_true"}),
     ):
         ap.add_argument(flg, **kw)
-    try:
-        args = ap.parse_args(rest)
-    except SystemExit as exc:
-        return int(exc.code or 0)
-    want_json, target = bool(args.as_json or args.ai), args.target
+    raw_json = any(tok in ("--json", "--ai") for tok in rest)
     def _usage_err(msg: str) -> int:
-        print(json.dumps({"ok": False, "usage_error": msg, "confirmed": [], "suspicions": [], "unchecked": []}, ensure_ascii=False, separators=(",", ":")) if want_json else f"rds verify: {msg}", file=sys.stdout if want_json else sys.stderr)
+        print(json.dumps({"ok": False, "usage_error": msg, "confirmed": [], "suspicions": [], "unchecked": []}, ensure_ascii=False, separators=(",", ":")) if raw_json else f"rds verify: {msg}", file=sys.stdout if raw_json else sys.stderr)
         return 2
+    try: args = ap.parse_args(rest)
+    except argparse.ArgumentError as exc: return _usage_err(str(exc))
+    except SystemExit as exc: return int(exc.code or 0)
+    want_json, target = bool(args.as_json or args.ai), args.target
     if len(args.repo) > 1 or len(args.pack) > 1: return _usage_err("duplicate --repo or --pack flag is not allowed")
     repo_dir, pack_out = (args.repo[0] if args.repo else None), (args.pack[0] if args.pack else None)
     if (pack_out is not None or args.run_invariants or args.strict_public) and repo_dir is None: return _usage_err("--pack/--run-invariants/--strict-public require --repo <DIR>")

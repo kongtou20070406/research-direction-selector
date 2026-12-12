@@ -17,8 +17,9 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from rds_repo_scrub import (  # noqa: E402, F401
-    HOME_PATH_RE, SECRET_RE, is_link_or_junction, safe_rel_key, safe_utf8,
-    scrub_json_obj, scrub_secrets, scrub_text, validate_pack_target,
+    HOME_PATH_RE, SECRET_RE, has_home_path, has_secret_raw, is_link_or_junction,
+    safe_rel_key, safe_utf8, scrub_json_obj, scrub_secrets, scrub_text,
+    secret_lines_in_text, validate_pack_target,
 )
 
 _CONFIRMED_PRIO = {
@@ -49,11 +50,14 @@ def _snippet(
         except OSError:
             return "", 0
     raw_lines = raw_text.splitlines()
+    sec_lines = secret_lines_in_text(raw_text, is_test=False)
     lo, hi, out, n_red = max(0, line_no - 1 - radius), min(len(raw_lines), line_no + radius), [], 0
     for i in range(lo, hi):
         raw_ln = raw_lines[i]
-        if "%" in raw_ln and (SECRET_RE.search(raw_ln) or SECRET_RE.search(unquote(raw_ln))):
-            clean_ln, n = "<REDACTED_LINE_WITH_ENCODED_SECRET>", 1
+        if (i + 1) in sec_lines:
+            clean_ln, n = "<REDACTED_SECRET> (line redacted)", 1
+        elif "%" in raw_ln and (SECRET_RE.search(raw_ln) or SECRET_RE.search(unquote(raw_ln))):
+            clean_ln, n = "<REDACTED_SECRET> (encoded line redacted)", 1
         else:
             clean_ln, n = scrub_text(raw_ln)
         n_red += n
@@ -130,8 +134,8 @@ def build_audit_context_markdown(
         parts.append("- Sample skipped files: " + ", ".join(f"`{s['path']}` ({s['reason']})" for s in skipped_sample[:12]))
     safe_ctx = safe_utf8(context_name)
     parts.extend(["", "## 5. Suggested External Review Command", ""])
-    if "," in safe_ctx or HOME_PATH_RE.search(safe_ctx) or ("%" in safe_ctx and SECRET_RE.search(unquote(safe_ctx))) or SECRET_RE.search(safe_ctx):
-        parts.append("- Copy-paste command omitted because the pack path contains `,` (splits `--context` in `rds ask`) or sensitive path/token text; pass the dossier path explicitly.")
+    if "," in safe_ctx or has_home_path(safe_ctx) or has_secret_raw(safe_ctx):
+        parts.append("- Copy-paste command omitted because the pack path contains `,` (splits `--context` in `rds ask`) or sensitive path/token text; rename/copy to a comma-free path before passing to `--context`.")
     else:
         parts.extend(["```bash", f'rds ask --pure --model codex/gpt-6.3-astra --context {shlex.quote(safe_ctx)} "Challenge each finding and identify missed architectural/scientific risks."', "```"])
     scrubbed, n_doc = scrub_text(safe_utf8("\n".join(parts) + "\n"))

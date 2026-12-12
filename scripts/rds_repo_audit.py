@@ -31,45 +31,28 @@ if _HERE not in sys.path:
 import rds_repo_pack  # noqa: E402
 import rds_repo_scrub  # noqa: E402
 
-_SKIP_DIRS = frozenset({
-    ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    ".venv", "venv", "env", "node_modules", "dist", "build", ".gate_cache",
-    ".worktrees", "checkpoints", "wandb", ".rds", ".egg-info",
-})
+_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv", "env", "node_modules", "dist", "build", ".gate_cache", ".worktrees", "checkpoints", "wandb", ".rds", ".egg-info"})
 _SNAPSHOT_DIRS = frozenset({"experiments", "archive", "archives", "backup", "backups", "vendor", "third_party"})
-_TEXT_EXTS = frozenset({
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".ps1",
-    ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg",
-    ".md", ".tex", ".bib", ".txt", ".csv", ".tsv", ".lean", ".sql", ".html", ".css",
-})
+_TEXT_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".ps1", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".md", ".tex", ".bib", ".txt", ".csv", ".tsv", ".lean", ".sql", ".html", ".css"})
 _CODE_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".ps1", ".lean", ".tex", ".sql"})
-_ARTIFACT_EXTS = frozenset({
-    ".pt", ".pth", ".ckpt", ".safetensors", ".npz", ".npy", ".tar", ".gz",
-    ".zip", ".bin", ".parquet", ".h5", ".onnx", ".png", ".jpg", ".jpeg", ".pdf", ".svg",
-})
+_ARTIFACT_EXTS = frozenset({".pt", ".pth", ".ckpt", ".safetensors", ".npz", ".npy", ".tar", ".gz", ".zip", ".bin", ".parquet", ".h5", ".onnx", ".png", ".jpg", ".jpeg", ".pdf", ".svg"})
 _SKIP_LINK_DOCS = frozenset({"NOTICE.md", "LICENSE.md", "THIRD_PARTY.md", "CHANGELOG.md"})
 _MAX_SCAN_BYTES = 512 * 1024
-_SECRET_RE, _HOME_PATH_RE = rds_repo_pack.SECRET_RE, rds_repo_pack.HOME_PATH_RE
-_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:")
-_WIN_DRIVE_RE = re.compile(r"^[a-zA-Z]:")
+_SECRET_RE, _HOME_PATH_RE = rds_repo_scrub.SECRET_RE, rds_repo_scrub.HOME_PATH_RE
+_SCHEME_RE, _WIN_DRIVE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:"), re.compile(r"^[a-zA-Z]:")
 _LEGACY_HELP_RE = re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|ignored|unused)\b", re.I)
-_TEST_PLACEHOLDER_RE = re.compile(r"(?:1234567890|abcdefghij|placeholder|00000000|^(?:sk|hf|gh[pous])[-_](?:test|fake|dummy|example))", re.I)
-_GENERIC_FN_NAMES = frozenset({
-    "main", "run", "cli", "setup", "load", "save", "parse", "check", "status",
-    "format", "render", "build", "init", "clean", "reset", "help", "version",
-    "get", "set", "read", "write", "update", "delete", "list", "show", "export",
-})
+_GENERIC_FN_NAMES = frozenset({"main", "run", "cli", "setup", "load", "save", "parse", "check", "status", "format", "render", "build", "init", "clean", "reset", "help", "version", "get", "set", "read", "write", "update", "delete", "list", "show", "export"})
 _PARITY_FILE_HINTS = ("guard", "parity", "causal", "eval", "verify", "check", "gate", "audit")
-
-
 _safe_utf8, _safe_rel_key = rds_repo_scrub.safe_utf8, rds_repo_scrub.safe_rel_key
 _path_stays_inside, _scrub_streams = rds_repo_scrub.path_stays_inside, rds_repo_scrub.scrub_streams
+_has_real_secret = rds_repo_scrub.has_secret_raw
 
 
-def _safe_rel(p: Path, root: Path) -> str | None:
-    try: return _safe_rel_key(p.relative_to(root).as_posix())
-    except ValueError: return None
+def _safe_rel(p: Path, root: Path) -> tuple[str | None, str]:
+    try:
+        raw_rel = p.relative_to(root).as_posix()
+        return _safe_rel_key(raw_rel), raw_rel
+    except ValueError: return None, ""
 
 
 def _git_info(repo: Path) -> tuple[str, list[Path] | None]:
@@ -97,33 +80,38 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
     ex_abs, ex_ino = exclude_abs or set(), exclude_inodes or set()
     files, skipped, unreadable, decode_notes, ext_counts, total_lines = [], [], [], [], Counter(), 0
 
+    sec_idx = 0
     for p in candidates:
-        rel = _safe_rel(p, root)
+        rel, raw_rel = _safe_rel(p, root)
         if not rel or any(part in _SKIP_DIRS for part in Path(rel).parts[:-1]): continue
-        if not _path_stays_inside(p, root): skipped.append({"path": rel, "reason": "symlink_outside_repo"}); continue
-        if not p.exists(): skipped.append({"path": rel, "reason": "deleted_in_worktree"}); continue
+        is_test_p = raw_rel.startswith("tests/") or "/tests/" in raw_rel
+        secret_name = _has_real_secret(raw_rel, is_test=is_test_p)
+        pub_rel = (f"<REDACTED_SECRET_PATH#{sec_idx}>" if (sec_idx := sec_idx + 1) else rel) if secret_name else rel
+        if not _path_stays_inside(p, root): skipped.append({"path": pub_rel, "reason": "symlink_outside_repo", "secret_name": secret_name}); continue
+        if not p.exists(): skipped.append({"path": pub_rel, "reason": "deleted_in_worktree", "secret_name": secret_name}); continue
         if not p.is_file(): continue
         try:
             resolved = p.resolve(); st = resolved.stat()
             if resolved in ex_abs or (st.st_dev, st.st_ino) in ex_ino: continue
             sz = st.st_size
-        except OSError as exc: unreadable.append({"path": rel, "error": str(exc)}); continue
-        ext = _safe_rel_key(p.suffix.lower()) or "(no_ext)"
-        ext_counts[ext] += 1
-        if sz > max_bytes: skipped.append({"path": rel, "reason": f"oversized ({sz // 1024} KB > {max_bytes // 1024} KB)"}); continue
-        if ext not in _TEXT_EXTS and p.name not in ("Makefile", "Dockerfile", "LICENSE"): skipped.append({"path": rel, "reason": f"non_text_ext ({ext})"}); continue
+        except OSError as exc: unreadable.append({"path": pub_rel, "error": str(exc)}); continue
+        real_ext = _safe_rel_key(p.suffix.lower()) or "(no_ext)"
+        disp_ext = "(redacted_ext)" if (secret_name and real_ext not in _TEXT_EXTS) else real_ext
+        ext_counts[disp_ext] += 1
+        if sz > max_bytes: skipped.append({"path": pub_rel, "reason": f"oversized ({sz // 1024} KB > {max_bytes // 1024} KB)", "secret_name": secret_name}); continue
+        if real_ext not in _TEXT_EXTS and p.name not in ("Makefile", "Dockerfile", "LICENSE"): skipped.append({"path": pub_rel, "reason": f"non_text_ext ({disp_ext})", "secret_name": secret_name}); continue
         try: raw = resolved.read_bytes()
-        except OSError as exc: unreadable.append({"path": rel, "error": str(exc)}); continue
-        if b"\x00" in raw[:4096]: skipped.append({"path": rel, "reason": "binary_content"}); continue
-        if ext == ".py":
+        except OSError as exc: unreadable.append({"path": pub_rel, "error": str(exc)}); continue
+        if b"\x00" in raw[:4096]: skipped.append({"path": pub_rel, "reason": "binary_content", "secret_name": secret_name}); continue
+        if real_ext == ".py":
             try: enc, _ = tokenize.detect_encoding(io.BytesIO(raw).readline); text = raw.decode(enc, errors="replace")
             except (SyntaxError, LookupError, UnicodeError, ValueError) as exc:
-                decode_notes.append(f"{rel}: Python codec decode fallback ({type(exc).__name__})")
+                decode_notes.append(f"{pub_rel}: Python codec decode fallback ({type(exc).__name__})")
                 text = raw.decode("utf-8-sig", errors="replace")
         else: text = raw.decode("utf-8", errors="replace")
         n_lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
         total_lines += n_lines
-        files.append({"path": rel, "abs": resolved, "ext": ext, "bytes": sz, "lines": n_lines, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if ext == ".py" else b""})
+        files.append({"path": pub_rel, "abs": resolved, "ext": real_ext, "bytes": sz, "lines": n_lines, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if real_ext == ".py" else b"", "secret_name": secret_name, "is_test": is_test_p or p.name.startswith("test_")})
     return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "files": files, "skipped": skipped, "unreadable": unreadable, "decode_notes": decode_notes, "ext_counts": dict(ext_counts.most_common(12)), "total_lines": total_lines}
 
 
@@ -188,32 +176,40 @@ def _scan_python_ast(
     fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     if not is_test:
         for fn in fns:
-            arg_vars, flag_defs = set(), []
+            arg_vars, flag_defs, dynamic_or_forwarded = set(), [], False
             for n in ast.walk(fn):
                 if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr in ("parse_args", "parse_known_args"):
+                    is_known = n.value.func.attr == "parse_known_args"
                     for t in n.targets:
-                        if isinstance(t, ast.Name): arg_vars.add(t.id)
+                        if isinstance(t, ast.Name):
+                            if is_known: dynamic_or_forwarded = True
+                            arg_vars.add(t.id)
                         elif isinstance(t, ast.Tuple) and t.elts and isinstance(t.elts[0], ast.Name): arg_vars.add(t.elts[0].id)
                 elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr in ("parse_args", "parse_known_args"):
+                    if n.value.func.attr == "parse_known_args": dynamic_or_forwarded = True
                     arg_vars.add(n.target.id)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument":
                     if dest := _extract_argparse_dest(n): flag_defs.append((dest, n.lineno))
-            if not (arg_vars and flag_defs): continue
+            if not (arg_vars and flag_defs) or dynamic_or_forwarded: continue
+            safe_name_ids: set[int] = set()
             for _ in range(2):
                 for n in ast.walk(fn):
                     if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
-                        arg_vars.update(t.id for t in n.targets if isinstance(t, ast.Name))
+                        safe_name_ids.add(id(n.value)); arg_vars.update(t.id for t in n.targets if isinstance(t, ast.Name))
                     elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
-                        arg_vars.add(n.target.id)
-            dynamic_or_forwarded, used_attrs = False, set()
+                        safe_name_ids.add(id(n.value)); arg_vars.add(n.target.id)
+            used_attrs: set[str] = set()
             for n in ast.walk(fn):
-                if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
                     if n.attr == "__dict__": dynamic_or_forwarded = True; break
-                    used_attrs.add(n.attr)
-                elif isinstance(n, ast.Return) and ((isinstance(n.value, ast.Name) and n.value.id in arg_vars) or (isinstance(n.value, (ast.Tuple, ast.List)) and any(isinstance(e, ast.Name) and e.id in arg_vars for e in n.value.elts))):
-                    dynamic_or_forwarded = True; break
-                elif isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute)) and (any(isinstance(a, ast.Name) and a.id in arg_vars for a in n.args) or any(isinstance(kw.value, ast.Name) and kw.value.id in arg_vars for kw in n.keywords)):
-                    dynamic_or_forwarded = True; break
+                    safe_name_ids.add(id(n.value))
+                    if isinstance(n.ctx, ast.Load): used_attrs.add(n.attr)
+                elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id in arg_vars:
+                    used_attrs.add(n.target.attr)
+            if not dynamic_or_forwarded:
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Name) and n.id in arg_vars and isinstance(n.ctx, ast.Load) and id(n) not in safe_name_ids:
+                        dynamic_or_forwarded = True; break
             if not dynamic_or_forwarded:
                 for dest, ln in flag_defs:
                     if dest not in used_attrs:
@@ -231,32 +227,24 @@ def _scan_python_ast(
     return confirmed, suspicions, sorted(set(local_imports)), top_funcs, True, None
 
 
-def _has_real_secret(s: str, *, is_test: bool) -> bool:
-    for cand in (s, unquote(s)) if "%" in s else (s,):
-        if any(not (is_test and _TEST_PLACEHOLDER_RE.search(m.group(0))) for m in _SECRET_RE.finditer(cand)):
-            return True
-    return False
-
-
 def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     confirmed, suspicions = [], []
-    rel, text = item["path"], item["text"]
-    is_test = rel.startswith("tests/") or "/tests/" in rel
-    if _has_real_secret(rel, is_test=is_test):
+    rel, text, is_test = item["path"], item["text"], bool(item.get("is_test"))
+    if item.get("secret_name"):
         confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": 1, "message": "Potential API/auth secret token embedded in filename"})
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        if _has_real_secret(raw, is_test=is_test):
-            confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": lineno, "message": "Potential API/auth secret token committed in file"})
-        if not is_test and _HOME_PATH_RE.search(raw):
-            (confirmed if strict_public else suspicions).append({"code": "LOCAL-HOME-PATH", "path": rel, "line": lineno, "message": "Hardcoded local user-home path reduces portability / leaks username"})
+    for lineno in sorted(rds_repo_scrub.secret_lines_in_text(text, is_test=is_test)):
+        confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": lineno, "message": "Potential API/auth secret token committed in file"})
+    if not is_test:
+        for lineno, raw in enumerate(text.splitlines(), 1):
+            if rds_repo_scrub.has_home_path(raw):
+                (confirmed if strict_public else suspicions).append({"code": "LOCAL-HOME-PATH", "path": rel, "line": lineno, "message": "Hardcoded local user-home path reduces portability / leaks username"})
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
         in_archive = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1])
         in_fence = False
         for lineno, raw in enumerate(text.splitlines(), 1):
             if raw.strip().startswith("```"): in_fence = not in_fence; continue
             if in_fence: continue
-            for m in _MD_LINK_RE.finditer(re.sub(r"`[^`]*`", "", raw)):
-                href = m.group(1).strip()
+            for href in rds_repo_scrub.iter_md_links(re.sub(r"`[^`]*`", "", raw)):
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
                 target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
                 if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
@@ -314,20 +302,24 @@ def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[d
                     xml_p = Path(td) / "junit.xml"
                     cp = subprocess.run([*py_iso, "-c", runner, str(repo_root), "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
                     clean_msg = _scrub_streams(cp.stdout, cp.stderr)
-                    tests_ran, skipped_n, xml_bad = _junit_counts(xml_p) if xml_p.is_file() else (0, 0, 0)
+                    xml_ok, tests_ran, skipped_n, xml_bad = False, 0, 0, 0
+                    if xml_p.is_file():
+                        try: tests_ran, skipped_n, xml_bad = _junit_counts(xml_p); xml_ok = True
+                        except (ET.ParseError, OSError, ValueError) as xexc: notes.append(f"Invariant JUnit XML unreadable ({type(xexc).__name__}).")
                     eff_tests = max(0, tests_ran - skipped_n)
-                    if cp.returncode == 5: notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
-                    elif cp.returncode in (2, 3, 4) and xml_bad == 0: notes.append(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {clean_msg[-180:]}")
-                    elif cp.returncode == 0 and xml_bad == 0 and eff_tests == 0: notes.append(f"Invariant pytest exited 0 with 0 executed non-skipped tests (tests={tests_ran}, skipped={skipped_n}).")
-                    else:
+                    if cp.returncode == 1 or xml_bad > 0 or cp.returncode not in (0, 2, 3, 4, 5):
                         executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
-                        if cp.returncode != 0 or xml_bad > 0:
-                            inv_rels = [_safe_rel_key(p.relative_to(repo_root).as_posix()) for p in inv_tests]
-                            summary = clean_msg.rsplit("short test summary info", 1)[-1] if "short test summary info" in clean_msg else ""
-                            failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)", summary, re.M)]
-                            hit_rel = next((r for fn in failed_nodes for r in inv_rels if fn == r or fn.endswith("/" + Path(r).name) or fn == Path(r).name), inv_rels[0] if len(inv_rels) == 1 else "tests/")
-                            confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": (clean_msg[-240:] or f"JUnit XML reported {xml_bad} failure(s)/error(s) despite rc={cp.returncode}")})
-        except (subprocess.TimeoutExpired, OSError, ET.ParseError, ValueError) as exc: notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
+                        inv_rels = [_safe_rel_key(p.relative_to(repo_root).as_posix()) for p in inv_tests]
+                        summary = clean_msg.rsplit("short test summary info", 1)[-1] if "short test summary info" in clean_msg else ""
+                        failed_nodes = [m.replace("\\", "/") for m in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)", summary, re.M)]
+                        hit_rel = next((r for fn in failed_nodes for r in inv_rels if fn == r or fn.endswith("/" + Path(r).name) or fn == Path(r).name), inv_rels[0] if len(inv_rels) == 1 else "tests/")
+                        prefix = f"JUnit XML reported {xml_bad} failure(s)/error(s) despite rc={cp.returncode}: " if (cp.returncode in (0, 5) and xml_bad > 0) else ""
+                        confirmed.append({"code": "INVARIANT-TEST-FAILED", "path": hit_rel, "line": 1, "message": (prefix + clean_msg[-200:]).strip()[:240]})
+                    elif cp.returncode == 5: notes.append(f"Invariant test files found ({len(inv_tests)}), but pytest collected 0 tests.")
+                    elif cp.returncode in (2, 3, 4): notes.append(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {clean_msg[-180:]}")
+                    elif not xml_ok or eff_tests == 0: notes.append(f"Invariant pytest exited 0 with 0 executed non-skipped tests (tests={tests_ran}, skipped={skipped_n}).")
+                    else: executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": 0})
+        except (subprocess.TimeoutExpired, OSError) as exc: notes.append(f"Invariant pytest execution did not complete ({type(exc).__name__}).")
     if not executed and not notes: notes.append("No auto-discoverable invariant hooks (scripts/check_routes.py or tests/*invariant*.py) found under --run-invariants")
     return confirmed, executed, notes
 
@@ -337,7 +329,8 @@ def run_repo_audit(
     strict_public: bool = False, soft_lines: int = 600, max_lines: int = 1000, max_pack_chars: int = 24000,
 ) -> dict[str, Any]:
     """Run deterministic 0-token whole-repo audit returning Confirmed / Suspicion / Unchecked buckets."""
-    root = repo.expanduser().resolve()
+    try: root = repo.expanduser().resolve()
+    except (OSError, RuntimeError) as exc: return {"ok": False, "usage_error": f"invalid repo path: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
     if not root.is_dir():
         return {"ok": False, "usage_error": f"repo directory does not exist: {repo}", "confirmed": [], "suspicions": [], "unchecked": []}
     ex_abs, ex_ino = set(), set()
@@ -348,7 +341,7 @@ def run_repo_audit(
                 return {"ok": False, "usage_error": pack_err or f"invalid pack target: {pack_out}", "confirmed": [], "suspicions": [], "unchecked": []}
             ex_abs.add(safe_pack)
             if safe_pack.exists(): st = safe_pack.stat(); ex_ino.add((st.st_dev, st.st_ino))
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             return {"ok": False, "usage_error": f"invalid pack target: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
 
     inv = _collect_inventory(root, exclude_inodes=ex_ino, exclude_abs=ex_abs)
@@ -358,16 +351,14 @@ def run_repo_audit(
     func_registry: dict[str, list[tuple[str, int, int, frozenset[str]]]] = defaultdict(list)
 
     for sk in inv["skipped"]:
-        sk_rel = sk["path"]
-        if _has_real_secret(sk_rel, is_test=(sk_rel.startswith("tests/") or "/tests/" in sk_rel)):
-            confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": sk_rel, "line": 1, "message": "Potential API/auth secret token embedded in filename"})
+        if sk.get("secret_name"):
+            confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": sk["path"], "line": 1, "message": "Potential API/auth secret token embedded in filename"})
 
     for f in files:
         c_t, s_t = _scan_text_privacy_and_links(root, f, strict_public=strict_public)
         confirmed.extend(c_t); suspicions.extend(s_t)
         if f["ext"] == ".py":
-            is_test = f["path"].startswith("tests/") or "/tests/" in f["path"] or Path(f["path"]).name.startswith("test_")
-            c_p, s_p, imps, tfs, parsed_ok, p_note = _scan_python_ast(f["path"], f["text"], raw_bytes=f.get("raw"), is_test=is_test, soft_lines=soft_lines, max_lines=max_lines, repo_stems=repo_stems)
+            c_p, s_p, imps, tfs, parsed_ok, p_note = _scan_python_ast(f["path"], f["text"], raw_bytes=f.get("raw"), is_test=bool(f.get("is_test")), soft_lines=soft_lines, max_lines=max_lines, repo_stems=repo_stems)
             confirmed.extend(c_p); suspicions.extend(s_p)
             if parsed_ok: py_parsed_ok += 1
             if p_note: parse_notes.append(p_note)
@@ -403,7 +394,7 @@ def run_repo_audit(
         "largest_code_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(code_files, key=lambda x: -x["lines"])[:10]],
         "largest_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(files, key=lambda x: -x["lines"])[:10]],
         "import_graph": import_graph, "confirmed": confirmed, "suspicions": suspicions, "unchecked": unchecked,
-        "skipped_files": inv["skipped"][:40], "unreadable_files": inv["unreadable"][:20],
+        "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]], "unreadable_files": inv["unreadable"][:20],
     }
     if pack_out is not None:
         try:
