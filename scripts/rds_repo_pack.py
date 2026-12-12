@@ -18,7 +18,7 @@ if _HERE not in sys.path:
 
 from rds_repo_scrub import (  # noqa: E402, F401
     HOME_PATH_RE, SECRET_RE, has_home_path, has_secret_raw, is_link_or_junction,
-    safe_rel_key, safe_utf8, scrub_json_obj, scrub_secrets, scrub_text,
+    public_path, safe_rel_key, safe_utf8, scrub_json_obj, scrub_secrets, scrub_text,
     secret_lines_in_text, validate_pack_target,
 )
 
@@ -94,7 +94,7 @@ def build_audit_context_markdown(
 
     parts: list[str] = [
         "# Whole-Repository Audit Context Dossier", "",
-        f"- **Repository**: `{safe_utf8(repo_root.name)}` (git rev `{report.get('git_rev') or 'nogit'}`, mode `{report.get('source_mode')}`)",
+        f"- **Repository**: `{public_path(repo_root.name)}` (git rev `{report.get('git_rev') or 'nogit'}`, mode `{report.get('source_mode')}`)",
         f"- **Scanned**: {cs.get('files_scanned', 0)} text files ({cs.get('python_ast_parsed', 0)}/{cs.get('python_files', cs.get('python_ast_parsed', 0))} Python AST parsed, {cs.get('total_lines', 0)} total lines; skipped={cs.get('skipped_count', 0)}, unreadable={cs.get('unreadable_count', 0)})",
         f"- **Extension mix**: {', '.join(f'{k}:{v}' for k, v in (cs.get('ext_counts') or {}).items())}",
         f"- **Triage counts**: Confirmed={len(confirmed)} | Suspicions={len(suspicions)} | Unchecked={len(unchecked)}", "",
@@ -132,9 +132,10 @@ def build_audit_context_markdown(
     parts.extend(f"- {u}" for u in unchecked)
     if skipped_sample := (report.get("skipped_files") or []):
         parts.append("- Sample skipped files: " + ", ".join(f"`{s['path']}` ({s['reason']})" for s in skipped_sample[:12]))
-    safe_ctx = safe_utf8(context_name)
+    ctx_has_sec = has_secret_raw(context_name, is_test=False)
+    safe_ctx = "<REDACTED_SECRET>" if ctx_has_sec else safe_utf8(context_name)
     parts.extend(["", "## 5. Suggested External Review Command", ""])
-    if "," in safe_ctx or has_home_path(safe_ctx) or has_secret_raw(safe_ctx):
+    if ctx_has_sec or "," in safe_ctx or has_home_path(context_name):
         parts.append("- Copy-paste command omitted because the pack path contains `,` (splits `--context` in `rds ask`) or sensitive path/token text; rename/copy to a comma-free path before passing to `--context`.")
     else:
         parts.extend(["```bash", f'rds ask --pure --model codex/gpt-6.3-astra --context {shlex.quote(safe_ctx)} "Challenge each finding and identify missed architectural/scientific risks."', "```"])
@@ -170,4 +171,4 @@ def write_audit_context(
         if tmp_name and os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
-    return {"out_path": safe_utf8(str(safe_out)), "chars": len(md), "redacted_count": redacted_n}
+    return {"out_path": public_path(str(safe_out)), "chars": len(md), "redacted_count": redacted_n}

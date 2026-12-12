@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import os
 import re
 import stat
@@ -20,11 +21,13 @@ SECRET_RE = re.compile(
     r"|(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-]))"
 )
 HOME_PATH_RE = re.compile(
-    r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)]+))"
-    r"|(?:/U" + r"sers/|/ho" + r"me/)[A-Za-z0-9._-]+/?"
+    r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))"
+    r"|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?"
 )
 _TEST_PLACEHOLDER_RE = re.compile(r"(?:1234567890|abcdefghij|placeholder|00000000|^(?:sk|hf|gh[pous])[-_](?:test|fake|dummy|example))", re.I)
 _ENC_TOK_RE = re.compile(r"[^\s\"'`<>()\[\]{}]+")
+_MD_ESC_RE = re.compile(r"\\([()\[\] ])")
+_HEX = frozenset("0123456789abcdefABCDEF")
 
 
 def _esc_char(c: str) -> str:
@@ -59,7 +62,7 @@ def is_link_or_junction(p: Path) -> bool:
 
 
 def iter_md_links(line: str) -> list[str]:
-    """Extract non-image Markdown link targets supporting balanced parentheses and backslash escapes."""
+    """Extract non-image Markdown link targets supporting balanced parentheses and escaped delimiters."""
     out, i, n = [], 0, len(line)
     while i < n:
         pos = line.find("](", i)
@@ -79,30 +82,62 @@ def iter_md_links(line: str) -> list[str]:
             j += 1
         if depth == 0:
             body = line[pos + 2 : j - 1].strip()
-            if body: out.append(body.split()[0] if not body.startswith("<") else body[1:].split(">", 1)[0])
+            if body:
+                raw_t = body[1:].split(">", 1)[0] if body.startswith("<") else body.split()[0]
+                out.append(_MD_ESC_RE.sub(r"\1", raw_t))
         i = j
     return out
 
 
-def has_secret_raw(s: str, *, is_test: bool = False) -> bool:
-    """Detect secrets on raw, surrogate-separated, and URL-decoded views BEFORE path escaping."""
-    sp = _surrogates_to_space(s)
-    cands = [s] + ([sp] if sp != s else []) + ([unquote(sp)] if "%" in sp else [])
-    for cand in cands:
-        if any(not (is_test and _TEST_PLACEHOLDER_RE.search(m.group(0))) for m in SECRET_RE.finditer(cand)):
-            return True
-    return False
+def _line_starts(text: str) -> list[int]:
+    starts, pos = [], 0
+    for ln in text.splitlines(keepends=True):
+        starts.append(pos); pos += len(ln)
+    return starts or [0]
+
+
+def _unquote_mapped(text: str) -> tuple[str, list[int]]:
+    chars, idx_map, i, n = [], [], 0, len(text)
+    while i < n:
+        if text[i] == "%" and i + 2 < n and text[i + 1] in _HEX and text[i + 2] in _HEX:
+            start_i, bs = i, bytearray()
+            while i + 2 < n and text[i] == "%" and text[i + 1] in _HEX and text[i + 2] in _HEX:
+                bs.append(int(text[i + 1 : i + 3], 16)); i += 3
+            dec = bs.decode("utf-8", errors="replace")
+            chars.append(dec); idx_map.extend([start_i] * len(dec))
+        else:
+            chars.append(text[i]); idx_map.append(i); i += 1
+    return "".join(chars), idx_map
 
 
 def secret_lines_in_text(text: str, *, is_test: bool = False) -> set[int]:
-    """Return 1-based line numbers covered by single-line or multi-line secrets (raw or URL-encoded)."""
-    hits: set[int] = set()
-    for m in SECRET_RE.finditer(text):
-        if is_test and _TEST_PLACEHOLDER_RE.search(m.group(0)): continue
-        hits.update(range(text.count("\n", 0, m.start()) + 1, text.count("\n", 0, m.end()) + 2))
-    for idx, ln in enumerate(text.splitlines(), 1):
-        if idx not in hits and has_secret_raw(ln, is_test=is_test): hits.add(idx)
+    """Return 1-based physical line numbers (`splitlines` semantics, incl. CR-only) hit by raw or URL-encoded secrets."""
+    if not text: return set()
+    starts, hits = _line_starts(text), set()
+    sp = _surrogates_to_space(text)
+    views: list[tuple[str, list[int] | None]] = [(text, None)]
+    if sp != text: views.append((sp, None))
+    if "%" in sp:
+        dec, imap = _unquote_mapped(sp)
+        views.append((dec, imap))
+    for view_s, imap in views:
+        for m in SECRET_RE.finditer(view_s):
+            if is_test and _TEST_PLACEHOLDER_RE.search(m.group(0)): continue
+            lo_i = imap[m.start()] if imap is not None else m.start()
+            hi_i = imap[max(m.start(), m.end() - 1)] if imap is not None else max(m.start(), m.end() - 1)
+            hits.update(range(bisect.bisect_right(starts, lo_i), bisect.bisect_right(starts, hi_i) + 1))
     return hits
+
+
+def has_secret_raw(s: str, *, is_test: bool = False) -> bool:
+    """Detect secrets identically to `secret_lines_in_text` on raw, surrogate-separated, and URL-decoded views."""
+    return bool(secret_lines_in_text(s, is_test=is_test))
+
+
+def public_path(raw_s: str) -> str:
+    """Check sensitivity on the raw path BEFORE `safe_utf8()` escaping so surrogates never mask secrets."""
+    if has_secret_raw(raw_s, is_test=False): return "<REDACTED_SECRET>"
+    return safe_utf8(raw_s)
 
 
 def has_home_path(s: str) -> bool:
@@ -114,14 +149,22 @@ def _repl_home(m: re.Match[str]) -> str:
 
 
 def scrub_secrets(text: str) -> tuple[str, int]:
-    """Redact raw, surrogate-adjacent, and URL-encoded secrets uniformly across all output channels."""
-    out_lns, n_enc = [], 0
-    for ln in text.splitlines(keepends=True):
-        if "%" in ln and (SECRET_RE.search(ln) or SECRET_RE.search(unquote(ln))):
-            n_enc += 1; out_lns.append("<REDACTED_SECRET>" + ("\n" if ln.endswith("\n") else ""))
+    """Redact single-line, multi-line, surrogate-adjacent, and URL-encoded secrets uniformly across all channels."""
+    if not text: return text, 0
+    sec_lns = secret_lines_in_text(text, is_test=False)
+    if not sec_lns: return text, 0
+    out_lns, n_red = [], 0
+    for idx, ln in enumerate(text.splitlines(keepends=True), 1):
+        if idx in sec_lns:
+            eol = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))
+            body = ln[: len(ln) - len(eol)] if eol else ln
+            if "%" not in body and SECRET_RE.search(body) and not SECRET_RE.search(SECRET_RE.sub("", body)):
+                clean, n = SECRET_RE.subn("<REDACTED_SECRET>", body)
+                out_lns.append(clean + eol); n_red += n
+            else:
+                out_lns.append("<REDACTED_SECRET>" + eol); n_red += 1
         else: out_lns.append(ln)
-    s, n_raw = SECRET_RE.subn("<REDACTED_SECRET>", "".join(out_lns))
-    return s, (n_enc + n_raw)
+    return "".join(out_lns), n_red
 
 
 def scrub_text(text: str) -> tuple[str, int]:
@@ -140,8 +183,11 @@ def scrub_text(text: str) -> tuple[str, int]:
 
 
 def scrub_json_obj(obj: Any) -> Any:
-    """Recursively redact secret tokens from strings and dict keys without dropping colliding keys."""
-    if isinstance(obj, str): return scrub_secrets(safe_utf8(obj))[0]
+    """Recursively redact secrets (checking raw string BEFORE UTF-8 escaping) without dropping colliding keys."""
+    if isinstance(obj, str):
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in obj):
+            return "<REDACTED_SECRET>" if has_secret_raw(obj, is_test=False) else safe_utf8(obj)
+        return scrub_secrets(obj)[0]
     if isinstance(obj, list): return [scrub_json_obj(x) for x in obj]
     if isinstance(obj, dict):
         out: dict[str, Any] = {}

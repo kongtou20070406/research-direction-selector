@@ -367,9 +367,7 @@ def _cmd_kb(rest: list[str]) -> int:
 
 
 def _cmd_sync(rest: list[str] | None = None) -> int:
-    if rest and _is_help(rest):
-        print("Usage: rds sync  (auto-upgrades local profile and syncs skills across agents)")
-        return 0
+    if rest and _is_help(rest): print("Usage: rds sync  (auto-upgrades local profile and syncs skills across agents)"); return 0
     sync_mod = _load_script("sync_skills")
     sync_mod.auto_upgrade_local_profile()
     subprocess.run(["magpie", "library", "sync"], check=False) if shutil.which("magpie") else sync_mod.sync_copies()
@@ -377,8 +375,7 @@ def _cmd_sync(rest: list[str] | None = None) -> int:
 
 
 def _cmd_init(rest: list[str]) -> int:
-    if not rest or rest[0] in ("-h", "--help"):
-        return _load_script("bootstrap").main(["--help"])
+    if not rest or rest[0] in ("-h", "--help"): return _load_script("bootstrap").main(["--help"])
     return _load_script("bootstrap").main(rest if rest[0].startswith("-") else ["--init-project", rest[0], *rest[1:]])
 
 
@@ -434,11 +431,13 @@ def _cmd_ask(rest: list[str]) -> int:
 def _cmd_verify(rest: list[str]) -> int:
     """Obelisk-style one-shot deterministic verifier auto-orchestrating program, paper, formal/CI, stage diff, and optional code-audit."""
     import argparse
-    ap = argparse.ArgumentParser(prog="rds verify", description="One-shot deterministic verifier.", allow_abbrev=False, exit_on_error=False)
+    class _QuietParser(argparse.ArgumentParser):
+        def error(self, msg: str): raise argparse.ArgumentError(None, msg)
+    ap = _QuietParser(prog="rds verify", description="One-shot deterministic verifier.", allow_abbrev=False, exit_on_error=False)
     for flg, kw in (
         ("target", {"nargs": "?", "type": Path, "default": None}), ("--stage", {"choices": ("science", "story", "language", "visual"), "default": None}),
         ("--since", {"default": None}), ("--code", {"action": "append", "type": Path, "default": []}),
-        ("--repo", {"action": "append", "type": Path, "default": []}), ("--pack", {"action": "append", "type": Path, "default": []}),
+        ("--repo", {"action": "append", "default": []}), ("--pack", {"action": "append", "default": []}),
         ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}),
         ("--with-paper", {"action": "store_true"}), ("--no-sorry", {"action": "store_true"}),
         ("--dry-run", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}), ("--ai", {"action": "store_true"}),
@@ -446,14 +445,16 @@ def _cmd_verify(rest: list[str]) -> int:
         ap.add_argument(flg, **kw)
     raw_json = any(tok in ("--json", "--ai") for tok in rest)
     def _usage_err(msg: str) -> int:
-        print(json.dumps({"ok": False, "usage_error": msg, "confirmed": [], "suspicions": [], "unchecked": []}, ensure_ascii=False, separators=(",", ":")) if raw_json else f"rds verify: {msg}", file=sys.stdout if raw_json else sys.stderr)
+        safe_msg = _load_script("rds_repo_scrub").scrub_secrets(msg)[0]
+        print(json.dumps({"ok": False, "usage_error": safe_msg, "confirmed": [], "suspicions": [], "unchecked": []}, ensure_ascii=False, separators=(",", ":")) if raw_json else f"rds verify: {safe_msg}", file=sys.stdout if raw_json else sys.stderr)
         return 2
     try: args = ap.parse_args(rest)
     except argparse.ArgumentError as exc: return _usage_err(str(exc))
     except SystemExit as exc: return int(exc.code or 0)
     want_json, target = bool(args.as_json or args.ai), args.target
     if len(args.repo) > 1 or len(args.pack) > 1: return _usage_err("duplicate --repo or --pack flag is not allowed")
-    repo_dir, pack_out = (args.repo[0] if args.repo else None), (args.pack[0] if args.pack else None)
+    if (args.repo and not str(args.repo[0]).strip()) or (args.pack and not str(args.pack[0]).strip()): return _usage_err("--repo and --pack paths cannot be empty")
+    repo_dir, pack_out = (Path(args.repo[0]) if args.repo else None), (Path(args.pack[0]) if args.pack else None)
     if (pack_out is not None or args.run_invariants or args.strict_public) and repo_dir is None: return _usage_err("--pack/--run-invariants/--strict-public require --repo <DIR>")
     if repo_dir is not None:
         if any((target is not None, args.code, args.stage is not None, args.since is not None, args.no_sorry, args.with_paper, args.dry_run)): return _usage_err("--repo cannot be combined with manuscript/code-audit flags")

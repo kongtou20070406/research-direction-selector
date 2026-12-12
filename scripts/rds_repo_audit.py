@@ -94,14 +94,14 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
             resolved = p.resolve(); st = resolved.stat()
             if resolved in ex_abs or (st.st_dev, st.st_ino) in ex_ino: continue
             sz = st.st_size
-        except OSError as exc: unreadable.append({"path": pub_rel, "error": str(exc)}); continue
+        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else str(exc), "secret_name": secret_name}); continue
         real_ext = _safe_rel_key(p.suffix.lower()) or "(no_ext)"
         disp_ext = "(redacted_ext)" if (secret_name and real_ext not in _TEXT_EXTS) else real_ext
         ext_counts[disp_ext] += 1
         if sz > max_bytes: skipped.append({"path": pub_rel, "reason": f"oversized ({sz // 1024} KB > {max_bytes // 1024} KB)", "secret_name": secret_name}); continue
         if real_ext not in _TEXT_EXTS and p.name not in ("Makefile", "Dockerfile", "LICENSE"): skipped.append({"path": pub_rel, "reason": f"non_text_ext ({disp_ext})", "secret_name": secret_name}); continue
         try: raw = resolved.read_bytes()
-        except OSError as exc: unreadable.append({"path": pub_rel, "error": str(exc)}); continue
+        except OSError as exc: unreadable.append({"path": pub_rel, "error": type(exc).__name__ if secret_name else str(exc), "secret_name": secret_name}); continue
         if b"\x00" in raw[:4096]: skipped.append({"path": pub_rel, "reason": "binary_content", "secret_name": secret_name}); continue
         if real_ext == ".py":
             try: enc, _ = tokenize.detect_encoding(io.BytesIO(raw).readline); text = raw.decode(enc, errors="replace")
@@ -194,8 +194,8 @@ def _scan_python_ast(
             safe_name_ids: set[int] = set()
             for _ in range(2):
                 for n in ast.walk(fn):
-                    if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
-                        safe_name_ids.add(id(n.value)); arg_vars.update(t.id for t in n.targets if isinstance(t, ast.Name))
+                    if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in arg_vars and all(isinstance(t, ast.Name) for t in n.targets):
+                        safe_name_ids.add(id(n.value)); arg_vars.update(t.id for t in n.targets)
                     elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and isinstance(n.value, ast.Name) and n.value.id in arg_vars:
                         safe_name_ids.add(id(n.value)); arg_vars.add(n.target.id)
             used_attrs: set[str] = set()
@@ -303,9 +303,10 @@ def _run_optin_invariants(repo_root: Path) -> tuple[list[dict[str, Any]], list[d
                     cp = subprocess.run([*py_iso, "-c", runner, str(repo_root), "-p", "no:cacheprovider", "-q", "-r", "fE", f"--junitxml={xml_p}", *[str(p) for p in inv_tests]], cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
                     clean_msg = _scrub_streams(cp.stdout, cp.stderr)
                     xml_ok, tests_ran, skipped_n, xml_bad = False, 0, 0, 0
-                    if xml_p.is_file():
-                        try: tests_ran, skipped_n, xml_bad = _junit_counts(xml_p); xml_ok = True
-                        except (ET.ParseError, OSError, ValueError) as xexc: notes.append(f"Invariant JUnit XML unreadable ({type(xexc).__name__}).")
+                    try:
+                        if xml_p.is_file(): tests_ran, skipped_n, xml_bad = _junit_counts(xml_p); xml_ok = True
+                    except (ET.ParseError, OSError, ValueError, LookupError) as xexc:
+                        notes.append(f"Invariant JUnit XML unreadable ({type(xexc).__name__}).")
                     eff_tests = max(0, tests_ran - skipped_n)
                     if cp.returncode == 1 or xml_bad > 0 or cp.returncode not in (0, 2, 3, 4, 5):
                         executed.append({"name": f"pytest ({len(inv_tests)} invariant test file(s))", "rc": cp.returncode})
@@ -350,9 +351,9 @@ def run_repo_audit(
     confirmed, suspicions, import_graph, parse_notes, py_parsed_ok = [], [], {}, list(inv.get("decode_notes") or []), 0
     func_registry: dict[str, list[tuple[str, int, int, frozenset[str]]]] = defaultdict(list)
 
-    for sk in inv["skipped"]:
-        if sk.get("secret_name"):
-            confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": sk["path"], "line": 1, "message": "Potential API/auth secret token embedded in filename"})
+    for entry in (*inv["skipped"], *inv["unreadable"]):
+        if entry.get("secret_name"):
+            confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": entry["path"], "line": 1, "message": "Potential API/auth secret token embedded in filename"})
 
     for f in files:
         c_t, s_t = _scan_text_privacy_and_links(root, f, strict_public=strict_public)
@@ -389,12 +390,13 @@ def run_repo_audit(
 
     code_files = [f for f in files if f["ext"] in _CODE_EXTS]
     report: dict[str, Any] = {
-        "ok": not confirmed, "repo_root": _safe_utf8(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"],
+        "ok": not confirmed, "repo_root": rds_repo_scrub.public_path(str(root)), "git_rev": inv["git_rev"], "source_mode": inv["source_mode"],
         "checked_summary": {"files_scanned": len(files), "python_files": len(py_files), "python_ast_parsed": py_parsed_ok, "total_lines": inv["total_lines"], "skipped_count": len(inv["skipped"]), "unreadable_count": len(inv["unreadable"]), "ext_counts": inv["ext_counts"], "invariants_executed": invariants_run},
         "largest_code_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(code_files, key=lambda x: -x["lines"])[:10]],
         "largest_files": [{"path": f["path"], "lines": f["lines"], "bytes": f["bytes"]} for f in sorted(files, key=lambda x: -x["lines"])[:10]],
         "import_graph": import_graph, "confirmed": confirmed, "suspicions": suspicions, "unchecked": unchecked,
-        "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]], "unreadable_files": inv["unreadable"][:20],
+        "skipped_files": [{"path": s["path"], "reason": s["reason"]} for s in inv["skipped"][:40]],
+        "unreadable_files": [{"path": u["path"], "error": u["error"]} for u in inv["unreadable"][:20]],
     }
     if pack_out is not None:
         try:
