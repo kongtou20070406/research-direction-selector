@@ -681,6 +681,86 @@ def test_v6_dual_mixed_secret_decode_boundary_quoted_auth_junit_skip_local_impor
     assert "usage_error" in json.loads(capsys.readouterr().out)
 
 
+def test_v7_multiline_auth_ext_tail_surrogate_secret_corrupt_junit_parse_known_md_parens_and_enc_home(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import unquote
+
+    alpha = "AbCdEfGhIjKlMnO"
+    auth_k = "Authoriz" + "ation"
+    ext_tail = "k7" * 13
+    repo = tmp_path / "v7_sec"
+    _write(repo / "multi.py", f'headers = {{"{auth_k}":\n           "Bearer {alpha}"}}\ntry: pass\nexcept Exception: pass\n')
+    _write(repo / f"Bearer demo.{ext_tail}", "binary-ish\n")
+    _write(repo / "guide(v2).md", "# Guide v2\n")
+    _write(repo / "README.md", "[Guide](guide(v2).md)\n# %2Fho" + "me%2Falice%2Fproject%2Ftrain.py\n")
+    pack_p = repo / "dossier.md"
+    assert rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--strict-public", "--json"]) == 1
+    out_json = capsys.readouterr().out
+    out_md = pack_p.read_text(encoding="utf-8")
+    for ch in (out_md, unquote(out_md), out_json, unquote(out_json)):
+        assert alpha not in ch and ext_tail not in ch
+    assert "alice" not in out_md and "alice" not in unquote(out_md)
+    rep_obj = json.loads(out_json)
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["path"] == "multi.py" for d in rep_obj["confirmed"])
+    assert any(d["code"] == "LOCAL-HOME-PATH" and d["path"] == "README.md" for d in rep_obj["confirmed"])
+    assert not any(d["code"] == "BROKEN-DOC-LINK" for d in rep_obj["confirmed"])
+    assert rds_repo_scrub.has_secret_raw("\udc80" + "sk-" + "R4" * 13 + ".py") is True
+
+    repo_j = tmp_path / "v7_junit"
+    _write(repo_j / "tests" / "test_j_invariant.py", "def test_ok():\n    assert True\n")
+    orig_run = subprocess.run
+    def _corrupt_rc1(cmd, *a, **kw):
+        for tok in cmd:
+            if isinstance(tok, str) and tok.startswith("--junitxml="):
+                Path(tok.split("=", 1)[1]).write_text("<not-xml", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 1, stdout="FAILED tests/test_j_invariant.py::test_ok", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _corrupt_rc1)
+    r_c1 = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
+    assert r_c1["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in r_c1["confirmed"])
+    assert any("JUnit XML unreadable" in u for u in r_c1["unchecked"])
+
+    def _rc5_xml_bad(cmd, *a, **kw):
+        for tok in cmd:
+            if isinstance(tok, str) and tok.startswith("--junitxml="):
+                Path(tok.split("=", 1)[1]).write_text('<testsuites><testsuite tests="1" failures="1" errors="0" skipped="0"/></testsuites>', encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 5, stdout="1 passed", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _rc5_xml_bad)
+    r_c5 = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
+    assert r_c5["ok"] is False and any("despite rc=5" in d["message"] for d in r_c5["confirmed"])
+    monkeypatch.undo()
+
+    repo_joint = tmp_path / "v7_joint"
+    _write(repo_joint / "pytest.py", "VALUE = 1\n")
+    _write(repo_joint / "local_mod.py", "def val():\n    return 7\n")
+    _write(repo_joint / "tests" / "test_joint_invariant.py", "from local_mod import val\ndef test_v():\n    assert val() == 7\n")
+    r_j = rds_repo_audit.run_repo_audit(repo_joint, run_invariants=True)
+    assert r_j["ok"] is True and r_j["checked_summary"]["invariants_executed"][0]["rc"] == 0
+
+    repo_ap = tmp_path / "v7_ap"
+    _write(
+        repo_ap / "cli_cases.py",
+        """import argparse
+def f1(argv=None):
+    ap = argparse.ArgumentParser(); ap.add_argument("--width", type=int)
+    res = ap.parse_known_args(argv); return res[0].width
+def f2(argv=None):
+    ap = argparse.ArgumentParser(); ap.add_argument("--height", type=int)
+    args = ap.parse_args(argv); return {"cfg": args}
+def f3(argv=None):
+    ap = argparse.ArgumentParser(); ap.add_argument("--count", type=int, default=0)
+    args = ap.parse_args(argv); args.count += 1; return 0
+""",
+    )
+    assert rds_repo_audit.run_repo_audit(repo_ap)["ok"] is True
+
+    monkeypatch.setattr(rds_repo_pack, "validate_pack_target", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("loop")))
+    assert rds_cli.main(["verify", "--repo", str(repo_ap), "--pack", str(tmp_path / "x.md"), "--json"]) == 2
+    assert "usage_error" in json.loads(capsys.readouterr().out)
+
+
 def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:
     tok_sk = "sk-" + "Q9W8E7R6T5Y4U3I2O1P0A9S8"
     tok_hf = "hf_" + "Z1X2C3V4B5N6M7Q8W9E0R1T2Y3U4I5O6P7"

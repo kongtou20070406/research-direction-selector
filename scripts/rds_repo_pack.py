@@ -18,8 +18,9 @@ if _HERE not in sys.path:
 
 from rds_repo_scrub import (  # noqa: E402, F401
     HOME_PATH_RE, SECRET_RE, has_home_path, has_link_below, has_secret_raw,
-    is_link_or_junction, path_stays_inside, public_path, safe_rel_key, safe_utf8,
-    scrub_json_obj, scrub_secrets, scrub_text, secret_lines_in_text, validate_pack_target,
+    is_link_or_junction, path_stays_inside, public_path, py_concat_secret_lines,
+    safe_rel_key, safe_utf8, scrub_json_obj, scrub_secrets, scrub_text,
+    secret_lines_in_text, validate_pack_target,
 )
 
 _CONFIRMED_PRIO = {
@@ -35,7 +36,8 @@ _SUSPICION_PRIO = {
 
 
 def _snippet(
-    repo_root: Path, rel_path: str, line_no: int, *, radius: int = 2, text_cache: dict[str, str] | None = None,
+    repo_root: Path, rel_path: str, line_no: int, *, radius: int = 2,
+    text_cache: dict[str, str] | None = None, extra_sec_lines: set[int] | None = None,
 ) -> tuple[str, int]:
     if text_cache is not None:
         if rel_path not in text_cache:
@@ -58,7 +60,8 @@ def _snippet(
             return "", 0
         raw_text = raw_bytes.decode("utf-8", errors="replace")
     raw_lines = raw_text.splitlines()
-    sec_lines = secret_lines_in_text(raw_text, is_test=False)
+    py_sec = extra_sec_lines if extra_sec_lines is not None else (py_concat_secret_lines(raw_text, is_test=False) if rel_path.endswith(".py") else set())
+    sec_lines = secret_lines_in_text(raw_text, is_test=False) | py_sec
     lo, hi, out, n_red = max(0, line_no - 1 - radius), min(len(raw_lines), line_no + radius), [], 0
     for i in range(lo, hi):
         raw_ln = raw_lines[i]
@@ -91,6 +94,7 @@ def _select_balanced(
 def build_audit_context_markdown(
     report: dict[str, Any], repo_root: Path, *, max_chars: int = 24000,
     context_name: str = "audit-context.md", text_cache: dict[str, str] | None = None,
+    extra_sec_lines: dict[str, set[int]] | None = None,
 ) -> tuple[str, int]:
     """Build a fixed-budget, secret-scrubbed Markdown dossier suitable for `rds ask --pure --context`."""
     cs = report.get("checked_summary") or {}
@@ -128,7 +132,8 @@ def build_audit_context_markdown(
         for it in _select_balanced(items, prio, max_total=lim, max_per_rule=6):
             parts.append(f"- **{it['code']}** `{it['path']}:{it['line']}` — {it['message']}")
             if it["code"] not in skip_snips and snips[it["code"]] < 3:
-                snip, n_red = _snippet(repo_root, it["path"], int(it.get("line") or 1), text_cache=text_cache)
+                ex_lns = extra_sec_lines.get(it["path"]) if extra_sec_lines is not None else None
+                snip, n_red = _snippet(repo_root, it["path"], int(it.get("line") or 1), text_cache=text_cache, extra_sec_lines=ex_lns)
                 snip_red += n_red
                 if snip:
                     parts.append(f"```text\n{snip}\n```")
@@ -158,6 +163,7 @@ def build_audit_context_markdown(
 def write_audit_context(
     report: dict[str, Any], repo_root: Path, out_path: Path, *, max_chars: int = 24000,
     text_cache: dict[str, str] | None = None, repo_raw: Path | None = None,
+    extra_sec_lines: dict[str, set[int]] | None = None,
 ) -> dict[str, Any]:
     """Atomically write secret-scrubbed Markdown dossier to validated `out_path` and return metadata."""
     safe_out, err = validate_pack_target(out_path, repo_root=repo_root, repo_raw=repo_raw)
@@ -167,7 +173,7 @@ def write_audit_context(
         ctx_disp = safe_out.relative_to(repo_root.resolve()).as_posix()
     except ValueError:
         ctx_disp = str(safe_out)
-    md, redacted_n = build_audit_context_markdown(report, repo_root, max_chars=max_chars, context_name=ctx_disp, text_cache=text_cache)
+    md, redacted_n = build_audit_context_markdown(report, repo_root, max_chars=max_chars, context_name=ctx_disp, text_cache=text_cache, extra_sec_lines=extra_sec_lines)
     safe_out.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = ""
     try:

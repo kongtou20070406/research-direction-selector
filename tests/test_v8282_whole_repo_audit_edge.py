@@ -1,4 +1,4 @@
-"""Extended adversarial regression tests (v7-v14) for v8.28.2 whole-repository audit (`rds verify --repo`)."""
+"""Extended adversarial regression tests (v8-v15) for v8.28.2 whole-repository audit (`rds verify --repo`)."""
 
 from __future__ import annotations
 
@@ -26,84 +26,6 @@ def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
-
-
-def test_v7_multiline_auth_ext_tail_surrogate_secret_corrupt_junit_parse_known_md_parens_and_enc_home(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    alpha = "AbCdEfGhIjKlMnO"
-    auth_k = "Authoriz" + "ation"
-    ext_tail = "k7" * 13
-    repo = tmp_path / "v7_sec"
-    _write(repo / "multi.py", f'headers = {{"{auth_k}":\n           "Bearer {alpha}"}}\ntry: pass\nexcept Exception: pass\n')
-    _write(repo / f"Bearer demo.{ext_tail}", "binary-ish\n")
-    _write(repo / "guide(v2).md", "# Guide v2\n")
-    _write(repo / "README.md", "[Guide](guide(v2).md)\n# %2Fho" + "me%2Falice%2Fproject%2Ftrain.py\n")
-    pack_p = repo / "dossier.md"
-    assert rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--strict-public", "--json"]) == 1
-    out_json = capsys.readouterr().out
-    out_md = pack_p.read_text(encoding="utf-8")
-    for ch in (out_md, unquote(out_md), out_json, unquote(out_json)):
-        assert alpha not in ch and ext_tail not in ch
-    assert "alice" not in out_md and "alice" not in unquote(out_md)
-    rep_obj = json.loads(out_json)
-    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["path"] == "multi.py" for d in rep_obj["confirmed"])
-    assert any(d["code"] == "LOCAL-HOME-PATH" and d["path"] == "README.md" for d in rep_obj["confirmed"])
-    assert not any(d["code"] == "BROKEN-DOC-LINK" for d in rep_obj["confirmed"])
-    assert rds_repo_scrub.has_secret_raw("\udc80" + "sk-" + "R4" * 13 + ".py") is True
-
-    repo_j = tmp_path / "v7_junit"
-    _write(repo_j / "tests" / "test_j_invariant.py", "def test_ok():\n    assert True\n")
-    orig_run = subprocess.run
-    def _corrupt_rc1(cmd, *a, **kw):
-        for tok in cmd:
-            if isinstance(tok, str) and tok.startswith("--junitxml="):
-                Path(tok.split("=", 1)[1]).write_text("<not-xml", encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 1, stdout="FAILED tests/test_j_invariant.py::test_ok", stderr="")
-        return orig_run(cmd, *a, **kw)
-    monkeypatch.setattr(subprocess, "run", _corrupt_rc1)
-    r_c1 = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
-    assert r_c1["ok"] is False and any(d["code"] == "INVARIANT-TEST-FAILED" for d in r_c1["confirmed"])
-    assert any("JUnit XML unreadable" in u for u in r_c1["unchecked"])
-
-    def _rc5_xml_bad(cmd, *a, **kw):
-        for tok in cmd:
-            if isinstance(tok, str) and tok.startswith("--junitxml="):
-                Path(tok.split("=", 1)[1]).write_text('<testsuites><testsuite tests="1" failures="1" errors="0" skipped="0"/></testsuites>', encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 5, stdout="1 passed", stderr="")
-        return orig_run(cmd, *a, **kw)
-    monkeypatch.setattr(subprocess, "run", _rc5_xml_bad)
-    r_c5 = rds_repo_audit.run_repo_audit(repo_j, run_invariants=True)
-    assert r_c5["ok"] is False and any("despite rc=5" in d["message"] for d in r_c5["confirmed"])
-    monkeypatch.undo()
-
-    repo_joint = tmp_path / "v7_joint"
-    _write(repo_joint / "pytest.py", "VALUE = 1\n")
-    _write(repo_joint / "local_mod.py", "def val():\n    return 7\n")
-    _write(repo_joint / "tests" / "test_joint_invariant.py", "from local_mod import val\ndef test_v():\n    assert val() == 7\n")
-    r_j = rds_repo_audit.run_repo_audit(repo_joint, run_invariants=True)
-    assert r_j["ok"] is True and r_j["checked_summary"]["invariants_executed"][0]["rc"] == 0
-
-    repo_ap = tmp_path / "v7_ap"
-    _write(
-        repo_ap / "cli_cases.py",
-        """import argparse
-def f1(argv=None):
-    ap = argparse.ArgumentParser(); ap.add_argument("--width", type=int)
-    res = ap.parse_known_args(argv); return res[0].width
-def f2(argv=None):
-    ap = argparse.ArgumentParser(); ap.add_argument("--height", type=int)
-    args = ap.parse_args(argv); return {"cfg": args}
-def f3(argv=None):
-    ap = argparse.ArgumentParser(); ap.add_argument("--count", type=int, default=0)
-    args = ap.parse_args(argv); args.count += 1; return 0
-""",
-    )
-    assert rds_repo_audit.run_repo_audit(repo_ap)["ok"] is True
-
-    monkeypatch.setattr(rds_repo_pack, "validate_pack_target", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("loop")))
-    assert rds_cli.main(["verify", "--repo", str(repo_ap), "--pack", str(tmp_path / "x.md"), "--json"]) == 2
-    assert "usage_error" in json.loads(capsys.readouterr().out)
 
 
 def test_v8_multiline_url_cr_only_surrogate_outputs_junit_perm_container_assign_escaped_md_unreadable_and_cli(
@@ -750,3 +672,40 @@ def test_v14_argparse_secret_flag_transform_and_nonflat_junit_rejection(
     monkeypatch.undo()
     assert rep_nf["checked_summary"]["invariants_executed"] == []
     assert any("JUnit XML unreadable" in u for u in rep_nf["unchecked"])
+
+
+def test_v15_implicit_string_concat_argparse_and_snippet_redaction_plus_junit_subtree_checks(
+    tmp_path: Path,
+) -> None:
+    # P0 Counterexample A & B: Python implicit string concatenation (`"--x" "sk-..."` & `"--sk-" "RRR..."`) + neighbor snippet
+    q_tail, r_tail = "Q" * 24, "R" * 24
+    repo = tmp_path / "v15_concat"
+    _write(
+        repo / "cli_concat.py",
+        "import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n"
+        f'    ap.add_argument("--x" "sk-{q_tail}")\n'
+        f'    ap.add_argument("--sk-" "{r_tail}")\n'
+        "    args = ap.parse_args()\n    return 0\n",
+    )
+    # Also test implicit concat next to a SyntaxError so tokenize fallback redacts the snippet even when ast.parse fails
+    _write(repo / "syn_concat.py", f'TOK = "sk-" "{r_tail}"\ndef broken(:\n    pass\n')
+    pack_p = tmp_path / "v15_concat.md"
+    rep = rds_repo_audit.run_repo_audit(repo, pack_out=pack_p)
+    assert rep["ok"] is False
+    assert {"SECRET-TOKEN-LEAK", "UNUSED-ARGPARSE-FLAG", "PYTHON-SYNTAX-ERROR"} <= {d["code"] for d in rep["confirmed"]}
+    md = pack_p.read_text(encoding="utf-8")
+    for ch in (json.dumps(rep), json.dumps(rds_repo_scrub.scrub_json_obj(rep)), rds_repo_audit.format_report_text(rep), md):
+        assert q_tail not in ch and r_tail not in ch
+    # Standalone _snippet without extra_sec_lines must also redact implicit concat
+    snip_s, _ = rds_repo_pack._snippet(repo, "cli_concat.py", 5, text_cache=None)
+    assert r_tail not in snip_s and "<REDACTED_SECRET>" in snip_s
+
+    # P1 extra coverage: hidden <testcase> inside <properties> & nested <failure> inside <testcase><system-out>
+    for hidden_xml in (
+        '<testsuite tests="1" failures="0"><properties><testcase name="h"><failure message="x"/></testcase></properties><testcase name="ok"/></testsuite>',
+        '<testsuite tests="1" failures="0"><testcase name="ok"><system-out><failure message="x"/></system-out></testcase></testsuite>',
+    ):
+        xp = tmp_path / "hidden_junit.xml"
+        xp.write_text(hidden_xml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            rds_repo_audit._junit_counts(xp)

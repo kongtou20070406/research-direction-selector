@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import bisect, os, re, stat, sys  # noqa: E401
+import ast, bisect, io, os, re, stat, sys, tokenize  # noqa: E401
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -27,27 +27,45 @@ _MD_ESC_RE = re.compile(r"\\([()\[\] ])")
 _HEX = frozenset("0123456789abcdefABCDEF")
 
 
+def _dec_py_str(tok_s: str) -> str:
+    try:
+        v = ast.literal_eval(tok_s)
+        return v.decode("latin-1") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
+    except (SyntaxError, ValueError):
+        s = tok_s.lstrip("rRfFbBuU")
+        for q in ('"""', "'''", '"', "'"):
+            if len(s) >= 2 * len(q) and s.startswith(q) and s.endswith(q): return s[len(q) : -len(q)]
+        return ""
+
+def py_concat_secret_lines(text: str, *, is_test: bool = False) -> set[int]:
+    """Return 1-based line numbers of Python implicit adjacent string-literal concatenations containing secrets."""
+    if not text or not ("'" in text or '"' in text): return set()
+    hits, buf, span = set(), [], []
+    def _flush() -> None:
+        if len(buf) >= 2 and has_secret_raw("".join(buf), is_test=is_test): hits.update(span)
+        buf.clear(); span.clear()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.STRING: buf.append(_dec_py_str(tok.string)); span.extend(range(tok.start[0], tok.end[0] + 1))
+            elif tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING): continue
+            else: _flush()
+    except (tokenize.TokenError, IndentationError, ValueError): pass
+    finally: _flush()
+    return hits
+
 def _esc_char(c: str) -> str:
-    o = ord(c)
-    return f"\\x{o - 0xDC00:02x}" if 0xDC80 <= o <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)
-
-def _surrogates_to_space(s: str) -> str:
-    return "".join(" " if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)
-
+    o = ord(c); return f"\\x{o - 0xDC00:02x}" if 0xDC80 <= o <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)
+def _surrogates_to_space(s: str) -> str: return "".join(" " if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)
 def safe_utf8(s: str) -> str:
-    """Replace all lone surrogates (U+D800..U+DFFF) so string is strictly UTF-8 encodable."""
     try: s.encode("utf-8"); return s
     except UnicodeEncodeError: return "".join(_esc_char(c) for c in s)
-
 def safe_rel_key(s: str) -> str:
-    """Injectively encode POSIX relative paths/exts (escaping literal `\\` and all surrogates)."""
     if "\\" not in s:
         try: s.encode("utf-8"); return s
         except UnicodeEncodeError: pass
     return "".join("\\\\" if c == "\\" else _esc_char(c) for c in s)
 
 def is_link_or_junction(p: Path, *, raise_oserror: bool = False) -> bool:
-    """Return True for POSIX/Windows symlinks and Windows directory junctions/reparse points."""
     try:
         if p.is_symlink(): return True
         return bool((rp := getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)) and (getattr(os.lstat(p), "st_file_attributes", 0) & rp))
@@ -55,9 +73,7 @@ def is_link_or_junction(p: Path, *, raise_oserror: bool = False) -> bool:
     except OSError:
         if raise_oserror: raise
         return False
-
 def iter_md_links(line: str) -> list[str]:
-    """Extract non-image Markdown link targets supporting balanced parentheses and escaped delimiters."""
     out, i, n = [], 0, len(line)
     while i < n:
         pos = line.find("](", i)
@@ -86,12 +102,10 @@ def iter_md_links(line: str) -> list[str]:
                 out.append(_MD_ESC_RE.sub(r"\1", raw_t))
         i = j
     return out
-
 def _line_starts(text: str) -> list[int]:
     starts, pos = [], 0
     for ln in text.splitlines(keepends=True): starts.append(pos); pos += len(ln)
     return starts or [0]
-
 def _unquote_mapped(text: str) -> tuple[str, list[int]]:
     chars, idx_map, i, n = [], [], 0, len(text)
     while i < n:
@@ -183,9 +197,7 @@ def scrub_json_obj(obj: Any) -> Any:
 def _redact_lns(s: str, hit_lns: set[int]) -> str:
     if not s or not hit_lns: return s
     return "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in hit_lns else ln for i, ln in enumerate(s.splitlines(keepends=True), 1))
-
 def has_link_below(p: Path, root: Path) -> bool:
-    """Return True if `p` or any path component strictly below `root` is a symlink/junction."""
     try: rel_parts = p.relative_to(root).parts
     except ValueError: return True
     cur = root
@@ -193,9 +205,7 @@ def has_link_below(p: Path, root: Path) -> bool:
         cur = cur / part
         if is_link_or_junction(cur): return True
     return False
-
 def path_stays_inside(p: Path, root: Path, *, raise_oserror: bool = False) -> bool:
-    """Verify every component below `root` does not escape via symlink/junction before stat/read."""
     try: rel_parts = p.relative_to(root).parts
     except ValueError: return False
     cur = root
@@ -215,9 +225,7 @@ def path_stays_inside(p: Path, root: Path, *, raise_oserror: bool = False) -> bo
         if raise_oserror: raise
         return False
     except (ValueError, RuntimeError): return False
-
 def scrub_streams(stdout: str | None, stderr: str | None) -> str:
-    """Scrub stdout/stderr individually AND union with raw pre-scrub joined secret lines before any truncation."""
     a, b = (stdout or "").strip(), (stderr or "").strip()
     j_hits = secret_lines_in_text(f"{a}\n{b}", is_test=False) if (a and b) else set()
     n_a, n_b = len(a.splitlines()), len(b.splitlines())
@@ -228,7 +236,6 @@ def scrub_streams(stdout: str | None, stderr: str | None) -> str:
         if any(i > n_a for i in j_hits): s2 = "<REDACTED_SECRET>"
     joined = "\n".join(x for x in (s1, s2) if x)
     return scrub_text(joined)[0] if joined else ""
-
 def _check_target_file(p: Path, label: Path) -> str | None:
     if is_link_or_junction(p): return f"pack target refuses symlink/junction: {label}"
     if p.exists():
@@ -237,7 +244,6 @@ def _check_target_file(p: Path, label: Path) -> str | None:
             if os.lstat(p).st_nlink > 1: return f"pack target has multiple hardlinks (refusing shared inode): {label}"
         except OSError as exc: return f"pack target unreadable: {exc}"
     return None
-
 def validate_pack_target(out_path: Path, repo_root: Path | None = None, repo_raw: Path | None = None) -> tuple[Path | None, str | None]:
     """Validate `--pack` destination on both raw and resolved paths without following links/hardlinks."""
     try:

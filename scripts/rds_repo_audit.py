@@ -113,21 +113,22 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
     return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unreadable, "decode_notes": decode_notes, "walk_errors": walk_errs, "raw_to_pub": raw_to_pub, "secret_rels": secret_rels, "ext_counts": dict(ext_counts.most_common(12)), "total_lines": total_lines}
 
 
-def _extract_argparse_dest(call: ast.Call) -> tuple[str, bool] | None:
+def _extract_argparse_dest(call: ast.Call, sec_lines: set[int] | None = None) -> tuple[str, bool] | None:
     if any(kw.arg is None for kw in call.keywords) or any(not (isinstance(a, ast.Constant) and isinstance(a.value, str)) for a in call.args): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
     act, h_kw = kws.get("action"), kws.get("help")
     if isinstance(act, ast.Constant) and str(act.value) in ("help", "version"): return None
     if isinstance(h_kw, ast.Constant) and isinstance(h_kw.value, str) and _LEGACY_HELP_RE.search(h_kw.value): return None
     raw_opts = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+    in_sec_ln = bool(sec_lines and any(ln in sec_lines for ln in range(call.lineno, (getattr(call, "end_lineno", None) or call.lineno) + 1)))
     if "dest" in kws:
         dk = kws["dest"]
         if not (isinstance(dk, ast.Constant) and isinstance(dk.value, str) and dk.value.strip()): return None
-        return (dest := dk.value.strip()), any(_has_real_secret(s, is_test=False) for s in (*raw_opts, dest))
+        return (dest := dk.value.strip()), (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*raw_opts, dest)))
     opt_names = [o for o in raw_opts if o.startswith("-")]
     if not opt_names: return None
     dest = next((o for o in opt_names if o.startswith("--")), opt_names[0]).lstrip("-").replace("-", "_")
-    return dest, any(_has_real_secret(s, is_test=False) for s in (*opt_names, dest))
+    return dest, (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*opt_names, dest)))
 
 def _fn_structural_tokens(node: ast.AST) -> frozenset[str]: return frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node))
 
@@ -136,7 +137,7 @@ def _is_broad_exc(exc_type: ast.expr | None) -> bool:
     if isinstance(exc_type, ast.Name): return exc_type.id in ("Exception", "BaseException")
     return isinstance(exc_type, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in ("Exception", "BaseException") for e in exc_type.elts)
 
-def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_test: bool, soft_lines: int, max_lines: int, repo_stems: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[tuple[str, int, int, frozenset[str]]], bool, str | None]:
+def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_test: bool, soft_lines: int, max_lines: int, repo_stems: set[str], sec_lines: set[int] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[tuple[str, int, int, frozenset[str]]], bool, str | None]:
     confirmed, suspicions, local_imports, top_funcs, lines = [], [], [], [], text.splitlines()
     n_lines, in_snapshot = len(lines), bool(set(Path(rel).parts[:-1]) & _SNAPSHOT_DIRS)
     if not is_test:
@@ -185,7 +186,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     if n.value.func.attr in _KNOWN_METHODS or not isinstance(n.target, ast.Name): dynamic_or_forwarded = True
                     if isinstance(n.target, ast.Name): arg_vars.add(n.target.id)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument":
-                    if extracted := _extract_argparse_dest(n): flag_defs.append((extracted[0], extracted[1], n.lineno))
+                    if extracted := _extract_argparse_dest(n, sec_lines): flag_defs.append((extracted[0], extracted[1], n.lineno))
             if any(id(c) not in tracked_calls for c in parse_calls): dynamic_or_forwarded = True
             if not (arg_vars and flag_defs) or dynamic_or_forwarded: continue
             safe_name_ids: set[int] = set()
@@ -230,8 +231,8 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     rel, text, is_test = item["path"], item["text"], bool(item.get("is_test"))
     if item.get("secret_name"):
         confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": 1, "message": "Potential API/auth secret token embedded in filename"})
-    for lineno in sorted(rds_repo_scrub.secret_lines_in_text(text, is_test=is_test)):
-        confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": lineno, "message": "Potential API/auth secret token committed in file"})
+    sec_hits = rds_repo_scrub.secret_lines_in_text(text, is_test=is_test) | (rds_repo_scrub.py_concat_secret_lines(text, is_test=is_test) if item["ext"] == ".py" else set())
+    for lineno in sorted(sec_hits): confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": rel, "line": lineno, "message": "Potential API/auth secret token committed in file"})
     if not is_test:
         for lineno, raw in enumerate(text.splitlines(), 1):
             if rds_repo_scrub.has_home_path(raw):
@@ -375,16 +376,16 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
         return {"ok": False, "usage_error": inv["git_error"], "source_mode": inv["source_mode"], "confirmed": [], "suspicions": [], "unchecked": [inv["git_error"]]}
     files, py_files = inv["files"], [f for f in inv["files"] if f["ext"] == ".py"]
     repo_stems = {Path(f["path"]).stem for f in py_files}
-    confirmed, suspicions, import_graph, parse_notes, py_parsed_ok = [], [], {}, list(inv.get("decode_notes") or []), 0
+    confirmed, suspicions, import_graph, parse_notes, py_parsed_ok, extra_sec = [], [], {}, list(inv.get("decode_notes") or []), 0, {}
     func_registry: dict[str, list[tuple[str, int, int, frozenset[str]]]] = defaultdict(list)
-
     for entry in (*inv["skipped"], *inv["unreadable"]):
         if entry.get("secret_name"): confirmed.append({"code": "SECRET-TOKEN-LEAK", "path": entry["path"], "line": 1, "message": "Potential API/auth secret token embedded in filename"})
     for f in files:
         c_t, s_t, l_notes = _scan_text_privacy_and_links(root, f, strict_public=strict_public)
         confirmed.extend(c_t); suspicions.extend(s_t); parse_notes.extend(l_notes)
         if f["ext"] == ".py":
-            c_p, s_p, imps, tfs, parsed_ok, p_note = _scan_python_ast(f["path"], f["text"], raw_bytes=f.get("raw"), is_test=bool(f.get("is_test")), soft_lines=soft_lines, max_lines=max_lines, repo_stems=repo_stems)
+            py_concat = rds_repo_scrub.py_concat_secret_lines(f["text"], is_test=False); extra_sec[f["path"]] = py_concat
+            c_p, s_p, imps, tfs, parsed_ok, p_note = _scan_python_ast(f["path"], f["text"], raw_bytes=f.get("raw"), is_test=bool(f.get("is_test")), soft_lines=soft_lines, max_lines=max_lines, repo_stems=repo_stems, sec_lines=rds_repo_scrub.secret_lines_in_text(f["text"], is_test=False) | py_concat)
             confirmed.extend(c_p); suspicions.extend(s_p)
             if parsed_ok: py_parsed_ok += 1
             if p_note: parse_notes.append(p_note)
@@ -417,7 +418,7 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
         "unreadable_files": [{"path": u["path"], "error": u["error"]} for u in inv["unreadable"][:20]],
     }
     if pack_out is not None:
-        try: report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo)
+        try: report["pack"] = rds_repo_pack.write_audit_context(report, root, pack_out, max_chars=max_pack_chars, text_cache={f["path"]: f["text"] for f in files}, repo_raw=repo, extra_sec_lines=extra_sec)
         except (OSError, ValueError) as exc: return {"ok": False, "usage_error": f"failed to write pack dossier: {exc}", "confirmed": [], "suspicions": [], "unchecked": []}
     return report
 
