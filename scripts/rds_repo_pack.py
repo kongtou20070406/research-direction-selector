@@ -60,8 +60,7 @@ def _snippet(
             return "", 0
         raw_text = raw_bytes.decode("utf-8", errors="replace")
     raw_lines = raw_text.splitlines()
-    py_sec = extra_sec_lines if extra_sec_lines is not None else (py_concat_secret_lines(raw_text, is_test=False) if rel_path.endswith(".py") else set())
-    sec_lines = secret_lines_in_text(raw_text, is_test=False) | py_sec
+    sec_lines = secret_lines_in_text(raw_text, is_test=False) | (extra_sec_lines or set())
     lo, hi, out, n_red = max(0, line_no - 1 - radius), min(len(raw_lines), line_no + radius), [], 0
     for i in range(lo, hi):
         raw_ln = raw_lines[i]

@@ -29,29 +29,42 @@ _HEX = frozenset("0123456789abcdefABCDEF")
 
 def _dec_py_str(tok_s: str) -> str:
     try:
-        v = ast.literal_eval(tok_s)
-        return v.decode("latin-1") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
+        v = ast.literal_eval(tok_s); return v.decode("latin-1") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
     except (SyntaxError, ValueError):
         s = tok_s.lstrip("rRfFbBuU")
         for q in ('"""', "'''", '"', "'"):
             if len(s) >= 2 * len(q) and s.startswith(q) and s.endswith(q): return s[len(q) : -len(q)]
         return ""
-
-def py_concat_secret_lines(text: str, *, is_test: bool = False) -> set[int]:
-    """Return 1-based line numbers of Python implicit adjacent string-literal concatenations containing secrets."""
-    if not text or not ("'" in text or '"' in text): return set()
+def _tok_concat_hits(src: str, phys_starts: list[int], sp_starts: list[int], *, is_test: bool) -> set[int]:
     hits, buf, span = set(), [], []
     def _flush() -> None:
-        if len(buf) >= 2 and has_secret_raw("".join(buf), is_test=is_test): hits.update(span)
+        if len(buf) >= 2 and any(_secret_line_flags("".join(buf[k:]), is_test=is_test, _py=False)[0] for k in range(len(buf))): hits.update(span)
         buf.clear(); span.clear()
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-            if tok.type == tokenize.STRING: buf.append(_dec_py_str(tok.string)); span.extend(range(tok.start[0], tok.end[0] + 1))
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.STRING:
+                buf.append(_dec_py_str(tok.string))
+                o0 = phys_starts[min(tok.start[0] - 1, len(phys_starts) - 1)] + tok.start[1]
+                o1 = max(o0, phys_starts[min(tok.end[0] - 1, len(phys_starts) - 1)] + tok.end[1] - 1)
+                span.extend(range(bisect.bisect_right(sp_starts, o0), bisect.bisect_right(sp_starts, o1) + 1))
             elif tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING): continue
             else: _flush()
     except (tokenize.TokenError, IndentationError, ValueError): pass
     finally: _flush()
     return hits
+def py_concat_secret_lines(text: str, *, is_test: bool = False) -> set[int]:
+    if not text or (text.count('"') < 4 and text.count("'") < 4): return set()
+    sp_starts, phys_starts, pos, rd = _line_starts(text), [], 0, io.StringIO(text).readline
+    while ln := rd(): phys_starts.append(pos); pos += len(ln)
+    hits = _tok_concat_hits(text, phys_starts or [0], sp_starts, is_test=is_test)
+    for idx, ln in enumerate(text.splitlines(), 1):
+        if idx not in hits and (ln.count('"') >= 4 or ln.count("'") >= 4) and _tok_concat_hits(ln.lstrip(), [0], [0], is_test=is_test): hits.add(idx)
+    return hits
+def phys_to_sp_lines(text: str, r0: int, r1: int) -> set[int]:
+    sp_starts, p_starts = _line_starts(text), [0, *(m.end() for m in re.finditer(r"\r\n|\n|\r", text))]
+    o0 = p_starts[max(0, min(r0 - 1, len(p_starts) - 1))]
+    o1 = (p_starts[r1] - 1) if r1 < len(p_starts) else max(o0, len(text) - 1)
+    return set(range(bisect.bisect_right(sp_starts, o0), bisect.bisect_right(sp_starts, max(o0, o1)) + 1))
 
 def _esc_char(c: str) -> str:
     o = ord(c); return f"\\x{o - 0xDC00:02x}" if 0xDC80 <= o <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)
@@ -116,8 +129,7 @@ def _unquote_mapped(text: str) -> tuple[str, list[int]]:
         else: chars.append(text[i]); idx_map.append(i); i += 1
     return "".join(chars), idx_map
 
-def _secret_line_flags(text: str, *, is_test: bool = False) -> tuple[set[int], set[int]]:
-    """Return (all_hit_lines, full_redact_lines) using 1-based `splitlines` line indices (incl. CR-only)."""
+def _secret_line_flags(text: str, *, is_test: bool = False, _py: bool = True) -> tuple[set[int], set[int]]:
     if not text: return set(), set()
     starts, hits, full, sp = _line_starts(text), set(), set(), _surrogates_to_space(text)
     views: list[tuple[str, list[int] | None, bool]] = [(text, None, True)]
@@ -135,6 +147,7 @@ def _secret_line_flags(text: str, *, is_test: bool = False) -> tuple[set[int], s
             if m.start() < max_end: full.update(prev_rng); full.update(rng)
             elif (not is_raw) or ln_lo != ln_hi: full.update(rng)
             if m.end() > max_end: max_end, prev_rng = m.end(), rng
+    if _py and (text.count('"') >= 4 or text.count("'") >= 4): py_h = py_concat_secret_lines(text, is_test=is_test); hits.update(py_h); full.update(py_h)
     return hits, full
 
 def secret_lines_in_text(text: str, *, is_test: bool = False) -> set[int]: return _secret_line_flags(text, is_test=is_test)[0]
@@ -164,39 +177,39 @@ def scrub_secrets(text: str) -> tuple[str, int]:
     return res, n_red
 
 def scrub_text(text: str) -> tuple[str, int]:
-    """Redact API secret tokens and local user-home paths (both raw and URL-encoded)."""
     out, n1 = scrub_secrets(text); n_eh = 0
     if "%" in out and HOME_PATH_RE.search(unquote(out)):
         def _rep_hp(m: re.Match[str]) -> str:
             nonlocal n_eh
-            tok = m.group(0)
-            if "%" in tok and HOME_PATH_RE.search(unquote(tok)): n_eh += 1; return "<REDACTED_HOME>"
+            if "%" in (tok := m.group(0)) and HOME_PATH_RE.search(unquote(tok)): n_eh += 1; return "<REDACTED_HOME>"
             return tok
         out = _ENC_TOK_RE.sub(_rep_hp, out)
     out, n2 = HOME_PATH_RE.subn(_repl_home, out)
     return out, (n1 + n_eh + n2)
-
 def scrub_json_obj(obj: Any) -> Any:
-    """Recursively redact secrets (checking raw string BEFORE UTF-8 escaping) without dropping colliding keys."""
     if isinstance(obj, str):
-        if any(0xD800 <= ord(c) <= 0xDFFF for c in obj):
-            return "<REDACTED_SECRET>" if has_secret_raw(obj, is_test=False) else safe_utf8(obj)
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in obj): return "<REDACTED_SECRET>" if has_secret_raw(obj, is_test=False) else safe_utf8(obj)
         return scrub_secrets(obj)[0]
     if isinstance(obj, list): return [scrub_json_obj(x) for x in obj]
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
-            base_k = scrub_json_obj(str(k))
-            nk, idx = base_k, 2
+            base_k = scrub_json_obj(str(k)); nk, idx = base_k, 2
             while nk in out: nk = f"{base_k}#{idx}"; idx += 1
             out[nk] = scrub_json_obj(v)
         return out
     return obj
 
 
+def _res_inside(p: Path, root: Path, raise_oserror: bool) -> bool:
+    try: return p.resolve().is_relative_to(root)
+    except FileNotFoundError: return False
+    except OSError:
+        if raise_oserror: raise
+        return False
+    except (ValueError, RuntimeError): return False
 def _redact_lns(s: str, hit_lns: set[int]) -> str:
-    if not s or not hit_lns: return s
-    return "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in hit_lns else ln for i, ln in enumerate(s.splitlines(keepends=True), 1))
+    return "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in hit_lns else ln for i, ln in enumerate(s.splitlines(keepends=True), 1)) if (s and hit_lns) else s
 def has_link_below(p: Path, root: Path) -> bool:
     try: rel_parts = p.relative_to(root).parts
     except ValueError: return True
@@ -211,20 +224,8 @@ def path_stays_inside(p: Path, root: Path, *, raise_oserror: bool = False) -> bo
     cur = root
     for part in rel_parts:
         cur = cur / part
-        if (is_link_or_junction(cur, raise_oserror=True) if raise_oserror else is_link_or_junction(cur)):
-            try:
-                if not cur.resolve().is_relative_to(root): return False
-            except FileNotFoundError: return False
-            except OSError:
-                if raise_oserror: raise
-                return False
-            except (ValueError, RuntimeError): return False
-    try: return p.resolve().is_relative_to(root)
-    except FileNotFoundError: return False
-    except OSError:
-        if raise_oserror: raise
-        return False
-    except (ValueError, RuntimeError): return False
+        if (is_link_or_junction(cur, raise_oserror=True) if raise_oserror else is_link_or_junction(cur)) and not _res_inside(cur, root, raise_oserror): return False
+    return _res_inside(p, root, raise_oserror)
 def scrub_streams(stdout: str | None, stderr: str | None) -> str:
     a, b = (stdout or "").strip(), (stderr or "").strip()
     j_hits = secret_lines_in_text(f"{a}\n{b}", is_test=False) if (a and b) else set()

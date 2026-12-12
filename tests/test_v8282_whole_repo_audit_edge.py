@@ -709,3 +709,42 @@ def test_v15_implicit_string_concat_argparse_and_snippet_redaction_plus_junit_su
         xp.write_text(hidden_xml, encoding="utf-8")
         with pytest.raises(ValueError):
             rds_repo_audit._junit_counts(xp)
+
+
+def test_v16_triple_concat_boundary_formfeed_line_map_traceback_scrub_and_standalone_ast(
+    tmp_path: Path,
+) -> None:
+    # P0 Counterexample C: 3-part implicit concat (`"--x" "sk-" "QQQ..."`) across all 4 outputs + per-file/line/rule assertions
+    q_tail, r_tail = "Q" * 24, "R" * 24
+    repo_c = tmp_path / "v16_c"
+    c_src = f'import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--x" "sk-" "{q_tail}")\n    args = ap.parse_args()\n    return 0\n'
+    _write(repo_c / "cli_c.py", c_src)
+    # Path 1: U+000C form-feed before implicit concat next to SyntaxError (splitlines line 2 vs tokenize line 1)
+    ff_src = f'\fTOK = "sk-" "{r_tail}"\ndef broken(:\n    pass\n'
+    _write(repo_c / "ff_syn.py", ff_src)
+    pack_c = tmp_path / "v16_c.md"
+    rep_c = rds_repo_audit.run_repo_audit(repo_c, pack_out=pack_c)
+    triples = {(d["code"], d["path"], d["line"]) for d in rep_c["confirmed"]}
+    assert ("SECRET-TOKEN-LEAK", "cli_c.py", 4) in triples
+    assert ("UNUSED-ARGPARSE-FLAG", "cli_c.py", 4) in triples
+    assert ("SECRET-TOKEN-LEAK", "ff_syn.py", 2) in triples
+    assert ("PYTHON-SYNTAX-ERROR", "ff_syn.py", 2) in triples
+    md_c = pack_c.read_text(encoding="utf-8")
+    for ch in (json.dumps(rep_c), json.dumps(rds_repo_scrub.scrub_json_obj(rep_c)), rds_repo_audit.format_report_text(rep_c), md_c):
+        assert q_tail not in ch and r_tail not in ch
+    # Standalone _scan_python_ast (sec_lines=None) also redacts Counterexample C
+    c_solo, *_ = rds_repo_audit._scan_python_ast("cli_c.py", c_src, is_test=False, soft_lines=600, max_lines=1000, repo_stems=set())
+    assert c_solo and all(q_tail not in d["message"] for d in c_solo)
+
+    # Path 2: REAL invariant traceback echoing implicit-concat source line (after unmatched quote `can't`) -> 0 leak across 4 outputs
+    hx_q = q_tail.encode("utf-8").hex()
+    repo_tb = tmp_path / "v16_tb"
+    _write(
+        repo_tb / "scripts" / "check_routes.py",
+        f'import sys\nq = bytes.fromhex("{hx_q}").decode()\nsys.stderr.write("AssertionError: can\'t\\n  >   ap.add_argument(\\"--x\\" \\"sk-\\" \\"" + q + "\\")\\n")\nraise SystemExit(1)\n',
+    )
+    pack_tb = tmp_path / "v16_tb.md"
+    rep_tb = rds_repo_audit.run_repo_audit(repo_tb, run_invariants=True, pack_out=pack_tb)
+    assert any(d["code"] == "INVARIANT-CHECK-FAILED" for d in rep_tb["confirmed"])
+    for ch in (json.dumps(rep_tb), json.dumps(rds_repo_scrub.scrub_json_obj(rep_tb)), rds_repo_audit.format_report_text(rep_tb), pack_tb.read_text(encoding="utf-8")):
+        assert q_tail not in ch
