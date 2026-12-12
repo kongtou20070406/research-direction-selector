@@ -16,8 +16,7 @@ SECRET_RE = re.compile(
     r"|(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]{4,}"
     r"|(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-]))"
 )
-_AUTH_ANCHOR_RE = re.compile(r"(?i:Authorization)")
-_AUTH_HDR_RE = re.compile(r"(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]{4,}")
+_OVERLAP_ANCHOR_RE = re.compile(r"(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA")
 HOME_PATH_RE = re.compile(
     r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))"
     r"|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?"
@@ -111,16 +110,17 @@ def _secret_line_flags(text: str, *, is_test: bool = False) -> tuple[set[int], s
     if sp != text: views.append((sp, None, False))
     if "%" in sp: dec, imap = _unquote_mapped(sp); views.append((dec, imap, False))
     for view_s, imap, is_raw in views:
-        def _mark(m: re.Match[str], force_full: bool) -> None:
-            if is_test and _TEST_PLACEHOLDER_RE.search(m.group(0)): return
+        max_end, prev_rng = -1, range(0)
+        for am in _OVERLAP_ANCHOR_RE.finditer(view_s):
+            m = SECRET_RE.match(view_s, am.start())
+            if not m or (is_test and _TEST_PLACEHOLDER_RE.search(m.group(0))): continue
             lo_i = imap[m.start()] if imap is not None else m.start()
             hi_i = imap[max(m.start(), m.end() - 1)] if imap is not None else max(m.start(), m.end() - 1)
             ln_lo, ln_hi = bisect.bisect_right(starts, lo_i), bisect.bisect_right(starts, hi_i)
             rng = range(ln_lo, ln_hi + 1); hits.update(rng)
-            if force_full or (not is_raw) or ln_lo != ln_hi: full.update(rng)
-        for m in SECRET_RE.finditer(view_s): _mark(m, False)
-        for am in _AUTH_ANCHOR_RE.finditer(view_s):
-            if m := _AUTH_HDR_RE.match(view_s, am.start()): _mark(m, True)
+            if m.start() < max_end: full.update(prev_rng); full.update(rng)
+            elif (not is_raw) or ln_lo != ln_hi: full.update(rng)
+            if m.end() > max_end: max_end, prev_rng = m.end(), rng
     return hits, full
 
 def secret_lines_in_text(text: str, *, is_test: bool = False) -> set[int]: return _secret_line_flags(text, is_test=is_test)[0]

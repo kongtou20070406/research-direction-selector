@@ -672,15 +672,16 @@ def test_v12_slash_overlap_gitignored_inv_probe_subdir_revparse_intermixed_contr
     _write(repo_gi / "tests" / f"test_sk-{sur_tok}_invariant.py", "def test_x():\n    assert True\n")
     orig_run = subprocess.run
     def _gi_run(cmd, *a, **kw):
-        if any("check_routes.py" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout=f"leak {safe_r}", stderr="")
-        if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"ImportError {safe_r}")
+        if any("check_routes.py" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout=f"PLAIN_CR_DIAG {safe_r}", stderr="")
+        if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"PLAIN_PROBE_DIAG {safe_r}")
         return orig_run(cmd, *a, **kw)
     monkeypatch.setattr(subprocess, "run", _gi_run)
     pack_gi = tmp_path / "v12_gi.md"
     rep_gi = rds_repo_audit.run_repo_audit(repo_gi, run_invariants=True, pack_out=pack_gi)
     monkeypatch.undo()
     for ch in (json.dumps(rep_gi), rds_repo_audit.format_report_text(rep_gi), pack_gi.read_text(encoding="utf-8")):
-        assert sur_tok not in ch and "R4R4" not in ch and "\\x80sk-" not in ch
+        assert sur_tok not in ch and "R4R4" not in ch and "\\x80sk-" not in ch and "PLAIN_CR_DIAG" not in ch and "PLAIN_PROBE_DIAG" not in ch
+    assert sur_tok not in rds_repo_scrub.scrub_secrets(f"path=\\udc80sk-{sur_tok}")[0]
 
     # P0-3: Git SUBDIRECTORY (`R/pkg`) with rev-parse timeout (and full git failure) MUST NOT walk gitignored `private/local.py`
     repo_top = tmp_path / "v12_sub"
@@ -727,6 +728,49 @@ def test_v12_slash_overlap_gitignored_inv_probe_subdir_revparse_intermixed_contr
         '<testsuite tests="1" skipped="2" failures="0" errors="0"/>',
     ):
         xp = tmp_path / "contra_junit.xml"
+        xp.write_text(bad_xml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            rds_repo_audit._junit_counts(xp)
+
+
+def test_v13_bearer_overlap_lstat_ancestor_git_failclosed_and_junit_root_and_kind_consistency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P0-1: overlapping standalone bearer token across direct + 4 real-subproc outputs
+    b_tok, hdr_k, b_kw = "Q" * 24, "Authoriz" + "ation", "Be" + "arer"
+    a_ov = f"{hdr_k}: {b_kw} Aaaa/{b_kw}"
+    assert rds_repo_scrub.secret_lines_in_text(f"{a_ov}\n{b_tok}") == {1, 2}
+    assert b_tok not in rds_repo_scrub.scrub_streams(a_ov, b_tok)
+    hx_b, hx_a = b_tok.encode("utf-8").hex(), b"Aaaa".hex()
+    repo_bo = tmp_path / "v13_bo"
+    _write(
+        repo_bo / "scripts" / "check_routes.py",
+        f'import sys\nb, a = bytes.fromhex("{hx_b}").decode(), bytes.fromhex("{hx_a}").decode()\nsys.stdout.write("Authoriz" + "ation: Be" + "arer " + a + "/Be" + "arer")\nsys.stderr.write(b)\nraise SystemExit(1)\n',
+    )
+    pack_bo = tmp_path / "v13_bo.md"
+    rep_bo = rds_repo_audit.run_repo_audit(repo_bo, run_invariants=True, pack_out=pack_bo)
+    for ch in (json.dumps(rep_bo), json.dumps(rds_repo_scrub.scrub_json_obj(rep_bo)), rds_repo_audit.format_report_text(rep_bo), pack_bo.read_text(encoding="utf-8")):
+        assert b_tok not in ch and "Aaaa" not in ch
+
+    # P0-3: os.lstat PermissionError on ancestor `.git` MUST fail-closed (never invoke _walk_pruned, no dossier)
+    repo_lg = tmp_path / "v13_lgit"
+    _write(repo_lg / "ok.py", "X = 1\n")
+    walk_called = []
+    orig_lstat, orig_walk = os.lstat, rds_repo_audit._walk_pruned
+    monkeypatch.setattr(rds_repo_audit, "_walk_pruned", lambda r: (walk_called.append(r), orig_walk(r))[1])
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")) if str(p).endswith(".git") else orig_lstat(p, *a, **kw))
+    monkeypatch.setattr(subprocess, "check_output", lambda cmd, *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 10)))
+    pack_lg = tmp_path / "v13_lgit.md"
+    rep_lg = rds_repo_audit.run_repo_audit(repo_lg, pack_out=pack_lg)
+    monkeypatch.undo()
+    assert not walk_called and rep_lg["ok"] is False and rep_lg.get("source_mode") == "git_ls_files_failed" and not pack_lg.exists()
+
+    # P1-4: <testsuites> root count contradiction & failure/error swap MUST raise ValueError
+    for bad_xml in (
+        '<testsuites tests="1" failures="1" errors="0"><testsuite tests="1" failures="0" errors="0"><testcase name="demo"/></testsuite></testsuites>',
+        '<testsuite tests="1" skipped="0" failures="1" errors="0"><testcase name="x"><error message="e"/></testcase></testsuite>',
+    ):
+        xp = tmp_path / "bad_v13.xml"
         xp.write_text(bad_xml, encoding="utf-8")
         with pytest.raises(ValueError):
             rds_repo_audit._junit_counts(xp)

@@ -37,8 +37,8 @@ def _safe_rel(p: Path, root: Path) -> tuple[str | None, str]:
 def _has_ancestor_git(repo: Path) -> bool:
     if os.environ.get("GIT_DIR"): return True
     for d in (repo, *repo.parents):
-        try:
-            if (d / ".git").exists(): return True
+        try: os.lstat(d / ".git"); return True
+        except FileNotFoundError: continue
         except OSError: return True
     return False
 
@@ -114,23 +114,20 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
 
 
 def _extract_argparse_dest(call: ast.Call) -> str | None:
-    if any(kw.arg is None for kw in call.keywords): return None
-    if any(not (isinstance(a, ast.Constant) and isinstance(a.value, str)) for a in call.args): return None
+    if any(kw.arg is None for kw in call.keywords) or any(not (isinstance(a, ast.Constant) and isinstance(a.value, str)) for a in call.args): return None
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
     act, h_kw = kws.get("action"), kws.get("help")
     if isinstance(act, ast.Constant) and str(act.value) in ("help", "version"): return None
     if isinstance(h_kw, ast.Constant) and isinstance(h_kw.value, str) and _LEGACY_HELP_RE.search(h_kw.value): return None
     if "dest" in kws:
-        dest_kw = kws["dest"]
-        return dest_kw.value.strip() or None if (isinstance(dest_kw, ast.Constant) and isinstance(dest_kw.value, str)) else None
+        dk = kws["dest"]
+        return dk.value.strip() or None if (isinstance(dk, ast.Constant) and isinstance(dk.value, str)) else None
     opt_names = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("-")]
     if not opt_names: return None
     long_opts = [o for o in opt_names if o.startswith("--")]
     return (long_opts[0] if long_opts else opt_names[0]).lstrip("-").replace("-", "_")
 
-
-def _fn_structural_tokens(node: ast.AST) -> frozenset[str]:
-    return frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node))
+def _fn_structural_tokens(node: ast.AST) -> frozenset[str]: return frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node))
 
 def _is_broad_exc(exc_type: ast.expr | None) -> bool:
     if exc_type is None: return True
@@ -274,18 +271,19 @@ def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
     elif root.tag == "testsuite": suites = [root]
     else: raise ValueError(f"unexpected JUnit root: {root.tag}")
     if not suites or any(ch is not s and ch.tag == "testsuite" for s in suites for ch in s.iter()): raise ValueError("missing or nested testsuite")
-    tot_t = tot_s = tot_b = 0
+    tot_t = tot_s = tot_f = tot_e = 0
     for s in suites:
         if "tests" not in s.attrib: raise ValueError("missing tests count")
         t, sk, fl, er = int(s.attrib["tests"]), int(s.attrib.get("skipped", "0")), int(s.attrib.get("failures", "0")), int(s.attrib.get("errors", "0"))
         if min(t, sk, fl, er) < 0 or sk > t: raise ValueError("invalid JUnit counts")
-        tcs = [c for c in s if c.tag == "testcase"]
-        if tcs:
-            tc_bad = sum(len(c.findall("failure")) + len(c.findall("error")) for c in tcs)
-            tc_skip = sum(1 for c in tcs if c.find("skipped") is not None)
-            if len(tcs) != t or tc_bad != (fl + er) or tc_skip != sk: raise ValueError("JUnit testcase details contradict suite counts")
-        tot_t += t; tot_s += sk; tot_b += fl + er
-    return tot_t, tot_s, tot_b
+        if tcs := [c for c in s if c.tag == "testcase"]:
+            tc_f, tc_e, tc_sk = sum(len(c.findall("failure")) for c in tcs), sum(len(c.findall("error")) for c in tcs), sum(1 for c in tcs if c.find("skipped") is not None)
+            if len(tcs) != t or tc_f != fl or tc_e != er or tc_sk != sk: raise ValueError("JUnit testcase details contradict suite counts")
+        tot_t += t; tot_s += sk; tot_f += fl; tot_e += er
+    if root.tag == "testsuites":
+        for k, exp in (("tests", tot_t), ("skipped", tot_s), ("failures", tot_f), ("errors", tot_e)):
+            if k in root.attrib and int(root.attrib[k]) != exp: raise ValueError(f"JUnit root {k} contradicts suites")
+    return tot_t, tot_s, tot_f + tot_e
 
 def _match_inv_node(fn: str, raw_r: str, safe_r: str) -> bool:
     norms, b_raw, b_safe = {fn, fn.replace("\\", "/")}, raw_r.rsplit("/", 1)[-1], safe_r.rsplit("/", 1)[-1]
