@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import bisect
-import os
-import re
-import stat
-import sys
+import bisect, os, re, stat, sys  # noqa: E401
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -34,16 +30,13 @@ def _esc_char(c: str) -> str:
     o = ord(c)
     return f"\\x{o - 0xDC00:02x}" if 0xDC80 <= o <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)
 
-
 def _surrogates_to_space(s: str) -> str:
     return "".join(" " if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)
-
 
 def safe_utf8(s: str) -> str:
     """Replace all lone surrogates (U+D800..U+DFFF) so string is strictly UTF-8 encodable."""
     try: s.encode("utf-8"); return s
     except UnicodeEncodeError: return "".join(_esc_char(c) for c in s)
-
 
 def safe_rel_key(s: str) -> str:
     """Injectively encode POSIX relative paths/exts (escaping literal `\\` and all surrogates)."""
@@ -52,14 +45,15 @@ def safe_rel_key(s: str) -> str:
         except UnicodeEncodeError: pass
     return "".join("\\\\" if c == "\\" else _esc_char(c) for c in s)
 
-
-def is_link_or_junction(p: Path) -> bool:
+def is_link_or_junction(p: Path, *, raise_oserror: bool = False) -> bool:
     """Return True for POSIX/Windows symlinks and Windows directory junctions/reparse points."""
     try:
         if p.is_symlink(): return True
         return bool((rp := getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)) and (getattr(os.lstat(p), "st_file_attributes", 0) & rp))
-    except OSError: return False
-
+    except FileNotFoundError: return False
+    except OSError:
+        if raise_oserror: raise
+        return False
 
 def iter_md_links(line: str) -> list[str]:
     """Extract non-image Markdown link targets supporting balanced parentheses and escaped delimiters."""
@@ -86,34 +80,26 @@ def iter_md_links(line: str) -> list[str]:
                 if body.startswith("<"): raw_t = body[1:].split(">", 1)[0]
                 else:
                     k = 0
-                    while k < len(body) and not body[k].isspace():
-                        k += 2 if (body[k] == "\\" and k + 1 < len(body)) else 1
+                    while k < len(body) and not body[k].isspace(): k += 2 if (body[k] == "\\" and k + 1 < len(body)) else 1
                     raw_t = body[:k]
                 out.append(_MD_ESC_RE.sub(r"\1", raw_t))
         i = j
     return out
 
-
 def _line_starts(text: str) -> list[int]:
     starts, pos = [], 0
-    for ln in text.splitlines(keepends=True):
-        starts.append(pos); pos += len(ln)
+    for ln in text.splitlines(keepends=True): starts.append(pos); pos += len(ln)
     return starts or [0]
-
 
 def _unquote_mapped(text: str) -> tuple[str, list[int]]:
     chars, idx_map, i, n = [], [], 0, len(text)
     while i < n:
         if text[i] == "%" and i + 2 < n and text[i + 1] in _HEX and text[i + 2] in _HEX:
             start_i, bs = i, bytearray()
-            while i + 2 < n and text[i] == "%" and text[i + 1] in _HEX and text[i + 2] in _HEX:
-                bs.append(int(text[i + 1 : i + 3], 16)); i += 3
-            dec = bs.decode("utf-8", errors="replace")
-            chars.append(dec); idx_map.extend([start_i] * len(dec))
-        else:
-            chars.append(text[i]); idx_map.append(i); i += 1
+            while i + 2 < n and text[i] == "%" and text[i + 1] in _HEX and text[i + 2] in _HEX: bs.append(int(text[i + 1 : i + 3], 16)); i += 3
+            dec = bs.decode("utf-8", errors="replace"); chars.append(dec); idx_map.extend([start_i] * len(dec))
+        else: chars.append(text[i]); idx_map.append(i); i += 1
     return "".join(chars), idx_map
-
 
 def _secret_line_flags(text: str, *, is_test: bool = False) -> tuple[set[int], set[int]]:
     """Return (all_hit_lines, full_redact_lines) using 1-based `splitlines` line indices (incl. CR-only)."""
@@ -151,7 +137,6 @@ def _repl_home(m: re.Match[str]) -> str:
 def _eol(ln: str) -> str:
     return "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))
 
-
 def scrub_secrets(text: str) -> tuple[str, int]:
     """Redact single-line, multi-line, surrogate-adjacent, and URL-encoded secrets with post-scrub zero-hit guarantee."""
     if not text: return text, 0
@@ -167,16 +152,13 @@ def scrub_secrets(text: str) -> tuple[str, int]:
         out_lns.append("<REDACTED_SECRET>" + eol); n_red += 1
     res = "".join(out_lns)
     if rem := secret_lines_in_text(res, is_test=False):
-        res = "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in rem else ln for i, ln in enumerate(res.splitlines(keepends=True), 1))
-        n_red += len(rem)
+        res = _redact_lns(res, rem); n_red += len(rem)
         if has_secret_raw(res, is_test=False): return "<REDACTED_SECRET>", n_red + 1
     return res, n_red
 
-
 def scrub_text(text: str) -> tuple[str, int]:
     """Redact API secret tokens and local user-home paths (both raw and URL-encoded)."""
-    out, n1 = scrub_secrets(text)
-    n_eh = 0
+    out, n1 = scrub_secrets(text); n_eh = 0
     if "%" in out and HOME_PATH_RE.search(unquote(out)):
         def _rep_hp(m: re.Match[str]) -> str:
             nonlocal n_eh
@@ -186,7 +168,6 @@ def scrub_text(text: str) -> tuple[str, int]:
         out = _ENC_TOK_RE.sub(_rep_hp, out)
     out, n2 = HOME_PATH_RE.subn(_repl_home, out)
     return out, (n1 + n_eh + n2)
-
 
 def scrub_json_obj(obj: Any) -> Any:
     """Recursively redact secrets (checking raw string BEFORE UTF-8 escaping) without dropping colliding keys."""
@@ -206,6 +187,10 @@ def scrub_json_obj(obj: Any) -> Any:
     return obj
 
 
+def _redact_lns(s: str, hit_lns: set[int]) -> str:
+    if not s or not hit_lns: return s
+    return "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in hit_lns else ln for i, ln in enumerate(s.splitlines(keepends=True), 1))
+
 def has_link_below(p: Path, root: Path) -> bool:
     """Return True if `p` or any path component strictly below `root` is a symlink/junction."""
     try: rel_parts = p.relative_to(root).parts
@@ -216,23 +201,39 @@ def has_link_below(p: Path, root: Path) -> bool:
         if is_link_or_junction(cur): return True
     return False
 
-def path_stays_inside(p: Path, root: Path) -> bool:
+def path_stays_inside(p: Path, root: Path, *, raise_oserror: bool = False) -> bool:
     """Verify every component below `root` does not escape via symlink/junction before stat/read."""
     try: rel_parts = p.relative_to(root).parts
     except ValueError: return False
     cur = root
     for part in rel_parts:
         cur = cur / part
-        if is_link_or_junction(cur):
+        if (is_link_or_junction(cur, raise_oserror=True) if raise_oserror else is_link_or_junction(cur)):
             try:
                 if not cur.resolve().is_relative_to(root): return False
-            except (OSError, ValueError, RuntimeError): return False
+            except FileNotFoundError: return False
+            except OSError:
+                if raise_oserror: raise
+                return False
+            except (ValueError, RuntimeError): return False
     try: return p.resolve().is_relative_to(root)
-    except (OSError, ValueError, RuntimeError): return False
+    except FileNotFoundError: return False
+    except OSError:
+        if raise_oserror: raise
+        return False
+    except (ValueError, RuntimeError): return False
 
 def scrub_streams(stdout: str | None, stderr: str | None) -> str:
-    """Scrub stdout and stderr individually AND across the joined newline boundary before any truncation."""
-    joined = "\n".join(x for x in (scrub_text((stdout or "").strip())[0], scrub_text((stderr or "").strip())[0]) if x)
+    """Scrub stdout/stderr individually AND union with raw pre-scrub joined secret lines before any truncation."""
+    a, b = (stdout or "").strip(), (stderr or "").strip()
+    j_hits = secret_lines_in_text(f"{a}\n{b}", is_test=False) if (a and b) else set()
+    n_a, n_b = len(a.splitlines()), len(b.splitlines())
+    s1 = _redact_lns(scrub_text(a)[0], {i for i in j_hits if i <= n_a}) if a else ""
+    s2 = _redact_lns(scrub_text(b)[0], {i - n_a for i in j_hits if i > n_a}) if b else ""
+    if a and b and j_hits and (len(s1.splitlines()) != n_a or len(s2.splitlines()) != n_b):
+        if any(i <= n_a for i in j_hits): s1 = "<REDACTED_SECRET>"
+        if any(i > n_a for i in j_hits): s2 = "<REDACTED_SECRET>"
+    joined = "\n".join(x for x in (s1, s2) if x)
     return scrub_text(joined)[0] if joined else ""
 
 def _check_target_file(p: Path, label: Path) -> str | None:

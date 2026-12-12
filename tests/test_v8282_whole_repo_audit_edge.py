@@ -520,7 +520,7 @@ def test_v10_cross_stream_real_subproc_placeholder_filename_multi_inv_inrepo_sym
     subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-q", "-m", "init"], cwd=str(repo_sl), check=True)
     if not used_real_symlink:
         orig_isl = rds_repo_scrub.is_link_or_junction
-        monkeypatch.setattr(rds_repo_scrub, "is_link_or_junction", lambda p: True if p.resolve() == vis_f.resolve() else orig_isl(p))
+        monkeypatch.setattr(rds_repo_scrub, "is_link_or_junction", lambda p, **_kw: True if p.resolve() == vis_f.resolve() else orig_isl(p, **_kw))
     pack_sl = tmp_path / "v10_sl.md"
     rep_sl = rds_repo_audit.run_repo_audit(repo_sl, pack_out=pack_sl)
     monkeypatch.undo()
@@ -577,3 +577,111 @@ def main(argv=None):
     assert rep_nj["checked_summary"]["invariants_executed"] == []
     assert any("JUnit XML unreadable" in u for u in rep_nj["unchecked"])
     assert any("without readable JUnit XML evidence" in u for u in rep_nj["unchecked"])
+
+
+def test_v11_overlapping_streams_posix_match_check_routes_sec_git_enum_fail_intermixed_resolve_perm_and_junit_neg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P0-1: overlapping multi-line Authorization in stdout + Bearer <alpha> in stderr (exact 236-char boundary)
+    alpha = "AbCdEfGhIjKlMnO"
+    ov_out = "Authoriz" + "ation:\nBearer Aaaa | Authoriz" + "ation:"
+    ov_err = f"Bearer {alpha}\n" + "x" * 177
+    ov_res = rds_repo_scrub.scrub_streams(ov_out, ov_err)
+    assert alpha not in ov_res and "Aaaa" not in ov_res and alpha not in ov_res[:240] and alpha not in ov_res[-200:]
+    hx, hx_a = alpha.encode("utf-8").hex(), b"Aaaa".hex()
+    repo_ov = tmp_path / "v11_ov"
+    _write(
+        repo_ov / "scripts" / "check_routes.py",
+        f'import sys\nt, a = bytes.fromhex("{hx}").decode(), bytes.fromhex("{hx_a}").decode()\nsys.stdout.write("Authoriz" + "ation:\\nBearer " + a + " | Authoriz" + "ation:")\nsys.stderr.write("Bearer " + t + "\\n" + "x" * 177)\nraise SystemExit(1)\n',
+    )
+    pack_ov = tmp_path / "v11_ov.md"
+    rep_ov = rds_repo_audit.run_repo_audit(repo_ov, run_invariants=True, pack_out=pack_ov)
+    for ch in (json.dumps(rep_ov), json.dumps(rds_repo_scrub.scrub_json_obj(rep_ov)), rds_repo_audit.format_report_text(rep_ov), pack_ov.read_text(encoding="utf-8")):
+        assert alpha not in ch and "Aaaa" not in ch
+
+    # P0-2B: POSIX-safe node matching on escaped `\x80sk-...` AND check_routes output suppression when repo has secret filename
+    sur_tok = "R4" * 13
+    raw_r = f"tests/\udc80sk-{sur_tok}_placeholder_invariant.py"
+    safe_r = rds_repo_scrub.safe_rel_key(raw_r)
+    assert rds_repo_audit._match_inv_node(safe_r, raw_r, safe_r) is True
+    assert rds_repo_audit._match_inv_node(safe_r.replace("/", "\\"), raw_r, safe_r) is True
+
+    repo_cr = tmp_path / "v11_cr_sec"
+    _write(repo_cr / "tests" / f"test_sk-{sur_tok}_placeholder_invariant.py", "def test_ok():\n    assert True\n")
+    _write(repo_cr / "scripts" / "check_routes.py", "raise SystemExit(1)\n")
+    orig_run = subprocess.run
+    def _cr_escaped(cmd, *a, **kw):
+        if any("check_routes.py" in str(t) for t in cmd):
+            return subprocess.CompletedProcess(cmd, 1, stdout=f"broken ref in {safe_r}", stderr="")
+        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd):
+            return subprocess.CompletedProcess(cmd, 2, stdout=f"ERROR collecting {safe_r}", stderr="")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _cr_escaped)
+    pack_cr = tmp_path / "v11_cr_sec.md"
+    rep_cr = rds_repo_audit.run_repo_audit(repo_cr, run_invariants=True, pack_out=pack_cr)
+    monkeypatch.undo()
+    for ch in (json.dumps(rep_cr), rds_repo_audit.format_report_text(rep_cr), pack_cr.read_text(encoding="utf-8")):
+        assert sur_tok not in ch and "R4R4" not in ch and "\\x80sk-" not in ch
+
+    # P0-3 & P1-1 uncached _snippet: git ls-files failure in confirmed git repo MUST NOT walk private/ into dossier
+    repo_gf = tmp_path / "v11_gitfail"
+    repo_gf.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_gf), check=True)
+    _write(repo_gf / ".gitignore", "private/\n")
+    _write(repo_gf / "ok.py", "X = 1\n")
+    priv_f = _write(repo_gf / "private" / "local.py", "# PRIVATE_GITIGNORED_BODY\ndef broken(:\n")
+    subprocess.run(["git", "add", ".gitignore", "ok.py"], cwd=str(repo_gf), check=True)
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-q", "-m", "init"], cwd=str(repo_gf), check=True)
+    orig_co = subprocess.check_output
+    monkeypatch.setattr(subprocess, "check_output", lambda cmd, *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 15)) if "ls-files" in cmd else orig_co(cmd, *a, **kw))
+    pack_gf = tmp_path / "v11_gitfail.md"
+    rep_gf = rds_repo_audit.run_repo_audit(repo_gf, pack_out=pack_gf)
+    monkeypatch.undo()
+    assert rep_gf["ok"] is False and rep_gf.get("source_mode") == "git_ls_files_failed" and "usage_error" in rep_gf
+    assert not pack_gf.exists()
+    # Direct uncached _snippet rejection on in-repo symlink
+    vis_f = repo_gf / "visible.py"
+    try:
+        os.symlink(priv_f, vis_f)
+    except OSError:
+        _write(vis_f, "# PRIVATE_GITIGNORED_BODY\n")
+        orig_isl = rds_repo_scrub.is_link_or_junction
+        monkeypatch.setattr(rds_repo_scrub, "is_link_or_junction", lambda p, **_kw: True if p.resolve() == vis_f.resolve() else orig_isl(p, **_kw))
+    assert rds_repo_pack._snippet(repo_gf, "visible.py", 1, text_cache=None) == ("", 0)
+    monkeypatch.undo()
+
+    # P1-2: parse_intermixed_args() multi-parser -> 0 Confirmed FP
+    repo_im = tmp_path / "v11_im"
+    _write(
+        repo_im / "cli_im.py",
+        """import argparse
+def main(argv=None):
+    pre = argparse.ArgumentParser(add_help=False); pre.add_argument("--config")
+    args, rest = pre.parse_known_intermixed_args(argv)
+    ap = argparse.ArgumentParser(); ap.add_argument("--width", type=int)
+    return args.config, ap.parse_intermixed_args(rest).width
+""",
+    )
+    assert rds_repo_audit.run_repo_audit(repo_im)["ok"] is True
+
+    # P1-3: PermissionError during Path.resolve() inside path_stays_inside -> Unchecked, NOT Confirmed BROKEN-DOC-LINK
+    repo_rp = tmp_path / "v11_rp"
+    tgt = _write(repo_rp / "docs" / "target.md", "# ok\n")
+    _write(repo_rp / "README.md", "[T](docs/target.md)\n")
+    orig_res = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda self, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")) if str(self).endswith("target.md") else orig_res(self, *a, **kw))
+    rep_rp = rds_repo_audit.run_repo_audit(repo_rp)
+    monkeypatch.undo()
+    assert not any(d["code"] == "BROKEN-DOC-LINK" for d in rep_rp["confirmed"])
+    assert any("Markdown link target unreadable" in u for u in rep_rp["unchecked"])
+
+    # P1-4: negative JUnit counts canceling across suites/attrs and nested <testsuite> MUST be rejected
+    for bad_xml in (
+        '<testsuites><testsuite tests="-1"/><testsuite tests="2"/></testsuites>',
+        '<testsuite tests="1" failures="1" errors="-1"/>',
+        '<testsuites><testsuite tests="1"><testsuite tests="1"/></testsuite></testsuites>',
+    ):
+        xp = tmp_path / "bad_junit.xml"
+        xp.write_text(bad_xml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            rds_repo_audit._junit_counts(xp)
