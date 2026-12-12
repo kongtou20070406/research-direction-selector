@@ -489,28 +489,15 @@ def check_trigger_non_collisions(repo_skills: Path) -> list[str]:
             return []  # synthetic single-skill fixture dirs skip full-repo trigger matrix
         triggers[name] = json.loads(trig.read_text(encoding="utf-8-sig"))
 
-    cjk_l = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9_])")
-    cjk_r = re.compile(r"([A-Za-z0-9_])([\u4e00-\u9fff])")
-
-    def _matches(patterns: list[str], text: str) -> bool:
-        spaced: str | None = None
-        for pat in patterns:
-            target = text
-            if r"\b" in pat:
-                if spaced is None:
-                    spaced = cjk_r.sub(r"\1 \2", cjk_l.sub(r"\1 \2", text))
-                target = spaced
-            if re.search(pat, target, re.I):
-                return True
-        return False
+    import skill_router as _sr
 
     errors: list[str] = []
     for prompt, required, forbidden in TRIGGER_NON_COLLISION_FIXTURES:
         fired: set[str] = set()
         for name, cfg in triggers.items():
-            if _matches(cfg.get("exclude", []), prompt):
+            if _sr.match_trigger_patterns(cfg.get("exclude", []), prompt):
                 continue
-            if _matches(cfg.get("keywords", []), prompt) or _matches(cfg.get("paths", []), prompt):
+            if _sr.match_trigger_patterns(cfg.get("keywords", []), prompt) or _sr.match_trigger_patterns(cfg.get("paths", []), prompt):
                 fired.add(name)
         missing = [s for s in required if s not in fired]
         collided = [s for s in forbidden if s in fired]

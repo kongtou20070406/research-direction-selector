@@ -147,3 +147,110 @@ def run_blind_reconstruction(
         return {"blind_status": "not_blind", "stage_a_isolated": ok_a, "stage_b_isolated": ok_b, "stage_a": raw_a[:1500] if ok_a else "", "stage_b": raw_b[:1500] if ok_b else "", "focus_addon": ""}
     addon = f"\nFrozen Stage A/B independent blind reconstructions:\n[Stage A]\n{raw_a[:1500]}\n[Stage B]\n{raw_b[:1500]}\n"
     return {"blind_status": "isolated", "stage_a_isolated": True, "stage_b_isolated": True, "stage_a": raw_a[:1500], "stage_b": raw_b[:1500], "focus_addon": addon}
+
+
+_BUNDLE_SECRET_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|Bearer\s+[A-Za-z0-9._-]{24,})\b"
+)
+_BUNDLE_HOME_RE = re.compile(
+    r"(?:[A-Za-z]:[/\\]{1,4}U" + r"sers[/\\]{1,4}[^/\s\\\"']+|/U" + r"sers/[A-Za-z0-9._-]+/|/ho" + r"me/[A-Za-z0-9._-]+/)"
+)
+
+
+def scrub_bundle_bytes(raw: bytes) -> tuple[bytes, int]:
+    """Redact API tokens and local user-home paths from UTF-8 text before staging into an isolated audit bundle."""
+    try:
+        txt = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw, 0
+    hits = 0
+    txt, n1 = _BUNDLE_SECRET_RE.subn("<REDACTED_SECRET>", txt)
+    txt, n2 = _BUNDLE_HOME_RE.subn("<REDACTED_HOME>/", txt)
+    hits = n1 + n2
+    return (txt.encode("utf-8"), hits) if hits else (raw, 0)
+
+
+def stage_code_files(
+    code_paths: list[Path],
+    code_root: Path,
+    *,
+    skip_dirs: frozenset[str],
+    exts: frozenset[str],
+    max_bytes: int,
+) -> dict[str, Any]:
+    """Copy code files into an isolated bundle with collision-free paths, symlink containment, and secret scrubbing."""
+    import hashlib
+
+    hasher = hashlib.sha256()
+    copied: list[str] = []
+    seen_dest: set[str] = set()
+    skipped_too_big: list[dict[str, Any]] = []
+    skipped_outside: list[str] = []
+    missing_paths: list[str] = []
+    redacted_files: list[str] = []
+
+    def _unique_rel(cand: str, parent_hint: str) -> str:
+        if cand not in seen_dest:
+            return cand
+        p = Path(cand)
+        hinted = (Path(f"{parent_hint}__{p.parts[0]}") / Path(*p.parts[1:])).as_posix() if parent_hint else cand
+        if hinted not in seen_dest:
+            return hinted
+        idx = 2
+        while True:
+            alt = f"{p.parent.as_posix()}/{p.stem}__{idx}{p.suffix}".lstrip("./") if str(p.parent) != "." else f"{p.stem}__{idx}{p.suffix}"
+            if alt not in seen_dest:
+                return alt
+            idx += 1
+
+    def _emit_file(sp_file: Path, dest_rel: str, parent_hint: str) -> None:
+        sz = sp_file.stat().st_size
+        if sz > max_bytes:
+            skipped_too_big.append({"path": dest_rel, "size_mb": round(sz / 1048576.0, 2)})
+            return
+        safe_rel = _unique_rel(dest_rel, parent_hint)
+        seen_dest.add(safe_rel)
+        raw, red_n = scrub_bundle_bytes(sp_file.read_bytes())
+        if red_n:
+            redacted_files.append(safe_rel)
+        dst = code_root / safe_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(raw)
+        hasher.update(safe_rel.encode("utf-8") + b"\0" + raw)
+        copied.append(safe_rel)
+
+    for src in code_paths:
+        sp = src.expanduser().resolve()
+        if not sp.exists():
+            missing_paths.append(str(src))
+            continue
+        if sp.is_file():
+            _emit_file(sp, sp.name, sp.parent.name)
+            continue
+        root_label = _unique_rel(sp.name, sp.parent.name) if any(c.startswith(sp.name + "/") for c in seen_dest) else sp.name
+        for p in sorted(sp.rglob("*")):
+            if not p.is_file():
+                continue
+            try:
+                resolved = p.resolve()
+                if not resolved.is_relative_to(sp):
+                    skipped_outside.append(str(p))
+                    continue
+            except OSError:
+                skipped_outside.append(str(p))
+                continue
+            rel = p.relative_to(sp)
+            if any(part in skip_dirs or part.startswith(".git") for part in rel.parts[:-1]):
+                continue
+            if p.suffix.lower() not in exts:
+                continue
+            _emit_file(resolved, (Path(root_label) / rel).as_posix(), sp.parent.name)
+
+    return {
+        "code_sha256": hasher.hexdigest()[:16],
+        "copied": copied,
+        "missing_paths": missing_paths,
+        "skipped_too_big": skipped_too_big,
+        "skipped_outside": skipped_outside,
+        "redacted_files": redacted_files,
+    }

@@ -29,6 +29,22 @@ def _import_torch():
         raise RuntimeError("PyTorch is required for torch_guard checks.") from exc
 
 
+def _collect_tensors(obj, torch) -> list:
+    if isinstance(obj, torch.Tensor):
+        return [obj]
+    if isinstance(obj, (tuple, list)):
+        out = []
+        for item in obj:
+            out.extend(_collect_tensors(item, torch))
+        return out
+    if isinstance(obj, dict):
+        out = []
+        for k in sorted(obj.keys(), key=str):
+            out.extend(_collect_tensors(obj[k], torch))
+        return out
+    return []
+
+
 def check_parity(
     ref_fn: Callable,
     cand_fn: Callable,
@@ -39,69 +55,156 @@ def check_parity(
     min_signal: float = 1e-3,
     check_backward: bool = True,
 ) -> dict:
-    """Verify forward & backward numerical parity while rejecting near-zero degenerate outputs/grads."""
+    """Verify forward & backward numerical parity across all output tensors while rejecting detached/degenerate grads."""
     torch = _import_torch()
     ref_in = tuple(x.detach().clone().requires_grad_(check_backward and x.is_floating_point()) if isinstance(x, torch.Tensor) else x for x in inputs)
     cand_in = tuple(x.detach().clone().requires_grad_(check_backward and x.is_floating_point()) if isinstance(x, torch.Tensor) else x for x in inputs)
 
-    y_ref = ref_fn(*ref_in)
-    y_cand = cand_fn(*cand_in)
-    if isinstance(y_ref, (tuple, list)):
-        y_ref = y_ref[0]
-    if isinstance(y_cand, (tuple, list)):
-        y_cand = y_cand[0]
+    y_ref_raw = ref_fn(*ref_in)
+    y_cand_raw = cand_fn(*cand_in)
+    ref_ts = _collect_tensors(y_ref_raw, torch)
+    cand_ts = _collect_tensors(y_cand_raw, torch)
 
     errors: list[str] = []
-    if not torch.isfinite(y_ref).all() or not torch.isfinite(y_cand).all():
-        errors.append("Non-finite (NaN/Inf) value in forward output")
-    sig_fwd = float(y_ref.detach().abs().max().item()) if y_ref.numel() else 0.0
-    if sig_fwd < min_signal:
+    if not ref_ts:
+        errors.append("Reference function returned no tensor outputs")
+    if len(ref_ts) != len(cand_ts):
+        errors.append(f"Output tensor count mismatch: ref={len(ref_ts)} vs cand={len(cand_ts)}")
+
+    sig_fwd = 0.0
+    fwd_diff = 0.0
+    paired = list(zip(ref_ts, cand_ts))
+    for k, (yr, yc) in enumerate(paired):
+        if tuple(yr.shape) != tuple(yc.shape):
+            errors.append(f"Forward shape mismatch on output[{k}]: ref={tuple(yr.shape)} vs cand={tuple(yc.shape)}")
+            continue
+        if not torch.isfinite(yr).all() or not torch.isfinite(yc).all():
+            errors.append(f"Non-finite (NaN/Inf) value in forward output[{k}]")
+        if yr.numel():
+            sig_fwd = max(sig_fwd, float(yr.detach().abs().max().item()))
+            diff_k = float((yr.detach() - yc.detach()).abs().max().item())
+            fwd_diff = max(fwd_diff, diff_k)
+            if not torch.allclose(yr.detach(), yc.detach(), atol=atol, rtol=rtol):
+                errors.append(f"Forward parity failed on output[{k}]: max_abs_diff={diff_k:.3e} (atol={atol}, rtol={rtol})")
+    if paired and sig_fwd < min_signal:
         errors.append(f"Degenerate near-zero forward signal: max|y_ref|={sig_fwd:.3e} < min_signal={min_signal:.3e}")
-    fwd_diff = float((y_ref.detach() - y_cand.detach()).abs().max().item()) if y_ref.numel() else 0.0
-    if not torch.allclose(y_ref.detach(), y_cand.detach(), atol=atol, rtol=rtol):
-        errors.append(f"Forward parity failed: max_abs_diff={fwd_diff:.3e} (atol={atol}, rtol={rtol})")
 
     bwd_diff = 0.0
-    if check_backward and y_ref.requires_grad and y_cand.requires_grad:
-        w = torch.randn_like(y_ref)
-        (y_ref * w).sum().backward()
-        (y_cand * w).sum().backward()
-        for idx, (xr, xc) in enumerate(zip(ref_in, cand_in)):
-            if not isinstance(xr, torch.Tensor) or not xr.requires_grad:
+    has_diff_inputs = any(isinstance(x, torch.Tensor) and x.requires_grad for x in ref_in)
+    if check_backward and paired:
+        diff_pairs: list[tuple[int, object, object]] = []
+        for k, (yr, yc) in enumerate(paired):
+            if tuple(yr.shape) != tuple(yc.shape) or not yr.is_floating_point():
                 continue
-            if xr.grad is None or xc.grad is None:
-                errors.append(f"Missing gradient on input[{idx}]")
-                continue
-            gsig = float(xr.grad.abs().max().item())
-            if gsig < min_signal:
-                errors.append(f"Degenerate near-zero grad on input[{idx}]: max|grad|={gsig:.3e} < {min_signal:.3e}")
-            gdiff = float((xr.grad - xc.grad).abs().max().item())
-            bwd_diff = max(bwd_diff, gdiff)
-            if not torch.allclose(xr.grad, xc.grad, atol=atol, rtol=rtol):
-                errors.append(f"Backward parity failed on input[{idx}]: max_abs_diff={gdiff:.3e}")
+            if yr.requires_grad != yc.requires_grad:
+                errors.append(f"Detached/mismatched gradient on output[{k}]: ref.requires_grad={yr.requires_grad} vs cand.requires_grad={yc.requires_grad}")
+            elif yr.requires_grad and yc.requires_grad:
+                diff_pairs.append((k, yr, yc))
+        if not diff_pairs:
+            if not any("Detached/mismatched gradient" in e for e in errors):
+                errors.append("No differentiable output tensors for backward parity check (check_backward=True)")
+        else:
+            gen = torch.Generator()
+            gen.manual_seed(2026)
+            loss_r = None
+            loss_c = None
+            for _, yr, yc in diff_pairs:
+                w = torch.randn(yr.shape, generator=gen, dtype=torch.float32).to(device=yr.device, dtype=yr.dtype)
+                tr = (yr * w).sum()
+                tc = (yc * w.to(device=yc.device, dtype=yc.dtype)).sum()
+                loss_r = tr if loss_r is None else (loss_r + tr)
+                loss_c = tc if loss_c is None else (loss_c + tc)
+            loss_r.backward()
+            loss_c.backward()
+            if has_diff_inputs:
+                for idx, (xr, xc) in enumerate(zip(ref_in, cand_in)):
+                    if not isinstance(xr, torch.Tensor) or not xr.requires_grad:
+                        continue
+                    if xr.grad is None and xc.grad is None:
+                        errors.append(f"Missing gradient on input[{idx}] (both ref and cand)")
+                        continue
+                    if xr.grad is None or xc.grad is None:
+                        errors.append(f"Missing gradient on input[{idx}]: ref_grad={xr.grad is not None}, cand_grad={xc.grad is not None}")
+                        continue
+                    gsig = float(xr.grad.abs().max().item())
+                    if gsig < min_signal:
+                        errors.append(f"Degenerate near-zero grad on input[{idx}]: max|grad|={gsig:.3e} < {min_signal:.3e}")
+                    gdiff = float((xr.grad - xc.grad).abs().max().item())
+                    bwd_diff = max(bwd_diff, gdiff)
+                    if not torch.allclose(xr.grad, xc.grad, atol=atol, rtol=rtol):
+                        errors.append(f"Backward parity failed on input[{idx}]: max_abs_diff={gdiff:.3e}")
 
     return {"ok": not errors, "fwd_max_diff": fwd_diff, "bwd_max_diff": bwd_diff, "fwd_signal": sig_fwd, "errors": errors}
 
 
-def check_causal_blindness(fn: Callable, state, actions, *, tol: float = 1e-6) -> dict:
-    """Verify strict future-action blindness: d(y_t)/d(a_{>t}) == 0 along time axis 1."""
+def check_causal_blindness(fn: Callable, state, actions, *, tol: float = 1e-6, num_probes: int = 3) -> dict:
+    """Verify strict future-action blindness: d(y_t)/d(a_{>t}) == 0 via multi-probe autograd + forward future perturbation."""
     torch = _import_torch()
     a = actions.detach().clone().requires_grad_(True)
-    y = fn(state, a)
-    if isinstance(y, (tuple, list)):
-        y = y[0]
+    y_raw = fn(state, a)
+    outs = _collect_tensors(y_raw, torch)
     T = int(a.shape[1])
+    all_time_outs = [(idx, yt) for idx, yt in enumerate(outs) if yt.ndim >= 2 and int(yt.shape[1]) == T]
+    errors: list[str] = []
+    if not all_time_outs:
+        return {
+            "ok": False,
+            "max_future_grad_leak": float("nan"),
+            "tol": tol,
+            "errors": [f"No time-indexed (dim 1 == {T}) output tensor; cannot certify causal blindness"],
+        }
+    detached_idxs = [idx for idx, yt in all_time_outs if yt.is_floating_point() and not yt.requires_grad]
+    for idx in detached_idxs:
+        errors.append(f"Detached time-indexed output[{idx}] cannot be certified causally blind via autograd")
+    time_outs = [yt for _, yt in all_time_outs if yt.requires_grad]
     max_leak = 0.0
-    for t in range(T - 1):
-        if a.grad is not None:
-            a.grad.zero_()
-        loss = y[:, t].sum()
-        loss.backward(retain_graph=(t < T - 2))
-        if a.grad is not None:
-            leak = float(a.grad[:, t + 1 :].abs().max().item())
-            max_leak = max(max_leak, leak)
-    ok = math.isfinite(max_leak) and max_leak <= tol
-    return {"ok": ok, "max_future_grad_leak": max_leak, "tol": tol, "errors": [] if ok else [f"Causal leak d(y_t)/d(a_>t)={max_leak:.3e} > {tol:.3e}"]}
+    probes = max(1, int(num_probes))
+    for p_idx in range(probes):
+        gen = torch.Generator()
+        gen.manual_seed(1337 + p_idx * 997)
+        for t in range(T - 1):
+            terms = []
+            for yt in time_outs:
+                sl = yt[:, t]
+                w = torch.randn(sl.shape, generator=gen, dtype=torch.float32).to(device=sl.device, dtype=sl.dtype)
+                terms.append((sl * w).sum())
+            if not terms:
+                continue
+            if a.grad is not None:
+                a.grad.zero_()
+            loss = terms[0]
+            for tr in terms[1:]:
+                loss = loss + tr
+            keep_graph = (p_idx < probes - 1) or (t < T - 2)
+            loss.backward(retain_graph=keep_graph)
+            if a.grad is not None:
+                leak = float(a.grad[:, t + 1 :].abs().max().item())
+                max_leak = max(max_leak, leak)
+
+    # Forward perturbation check across ALL time-indexed outputs (paired +/- signs + float32 cast catches int/bool/threshold/detached leaks)
+    base_snaps = [yt.detach().clone() for _, yt in all_time_outs]
+    p_gen = torch.Generator()
+    p_gen.manual_seed(4242)
+    with torch.no_grad():
+        for t in range(T - 1):
+            raw_d = torch.randn(actions[:, t + 1 :].shape, generator=p_gen, dtype=torch.float32).to(device=actions.device, dtype=actions.dtype)
+            step = torch.where(raw_d >= 0, raw_d.abs().clamp(min=0.5), -raw_d.abs().clamp(min=0.5))
+            for sign in (1.0, -1.0):
+                a_pert = actions.detach().clone()
+                a_pert[:, t + 1 :] = a_pert[:, t + 1 :] + sign * step
+                pert_outs = [yt for yt in _collect_tensors(fn(state, a_pert), torch) if yt.ndim >= 2 and int(yt.shape[1]) == T]
+                for b_yt, p_yt in zip(base_snaps, pert_outs):
+                    if tuple(b_yt.shape) == tuple(p_yt.shape) and b_yt.numel():
+                        if b_yt.is_floating_point() or p_yt.is_floating_point():
+                            f_leak = float((p_yt[:, : t + 1] - b_yt[:, : t + 1]).abs().max().item())
+                        else:
+                            f_leak = 1.0 if bool((p_yt[:, : t + 1] != b_yt[:, : t + 1]).any().item()) else 0.0
+                        max_leak = max(max_leak, f_leak)
+
+    if not math.isfinite(max_leak) or max_leak > tol:
+        errors.append(f"Causal leak d(y_t)/d(a_>t)={max_leak:.3e} > {tol:.3e}")
+    ok = not errors
+    return {"ok": ok, "max_future_grad_leak": max_leak, "tol": tol, "errors": errors}
 
 
 def check_zero_residual_fixed_point(step_fn: Callable, c, *, zero_e=None, tol: float = 1e-6) -> dict:

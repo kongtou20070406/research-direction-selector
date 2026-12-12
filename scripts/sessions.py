@@ -37,7 +37,17 @@ def _save(repo: Path, data: dict[str, dict]) -> None:
     os.replace(tmp, p)
 
 
-def claim(repo: Path, session_id: str, *, scopes: list[str] | None = None, gpu: str = "", note: str = "") -> dict:
+def claim(
+    repo: Path,
+    session_id: str,
+    *,
+    scopes: list[str] | None = None,
+    gpu: str = "",
+    note: str = "",
+    project: str = "",
+    task: str = "",
+    owner: str = "",
+) -> dict:
     data = _load(repo)
     want = {s.replace("\\", "/").strip("/") for s in (scopes or []) if s.strip()}
     conflicts: list[str] = []
@@ -52,22 +62,38 @@ def claim(repo: Path, session_id: str, *, scopes: list[str] | None = None, gpu: 
             conflicts.append(f"{sid}: GPU {gpu} already claimed")
     if conflicts:
         return {"ok": False, "session": session_id, "conflicts": conflicts}
-    data[session_id] = {
+    rec_out = {
         "scopes": sorted(want),
         "gpu": gpu,
         "note": note,
         "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
     }
+    if project:
+        rec_out["project"] = project
+    if task:
+        rec_out["task"] = task
+    if owner:
+        rec_out["owner"] = owner
+    data[session_id] = rec_out
     _save(repo, data)
     return {"ok": True, "session": session_id, "record": data[session_id]}
 
 
-def release(repo: Path, session_id: str) -> dict:
+def release(repo: Path, session_id: str, *, cascade: bool = False) -> dict:
     data = _load(repo)
     existed = session_id in data
-    data.pop(session_id, None)
+    released_ids: list[str] = []
+    if existed:
+        data.pop(session_id, None)
+        released_ids.append(session_id)
+    if cascade:
+        prefix = f"{session_id}:"
+        children = [sid for sid, rec in list(data.items()) if sid.startswith(prefix) or rec.get("owner") == session_id]
+        for cid in sorted(children):
+            data.pop(cid, None)
+            released_ids.append(cid)
     _save(repo, data)
-    return {"ok": True, "session": session_id, "released": existed}
+    return {"ok": True, "session": session_id, "released": bool(released_ids), "released_ids": released_ids}
 
 
 def list_sessions(repo: Path) -> list[dict]:
@@ -95,9 +121,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "list":
         res = {"ok": True, "sessions": list_sessions(args.repo)}
     elif args.cmd == "claim":
-        res = claim(args.repo, args.session_id, scopes=args.scope, gpu=args.gpu, note=args.note)
+        res = claim(
+            args.repo, args.session_id, scopes=args.scope, gpu=args.gpu, note=args.note,
+            project=args.project, task=args.task, owner=args.owner,
+        )
     else:
-        res = release(args.repo, args.session_id)
+        res = release(args.repo, args.session_id, cascade=bool(args.cascade))
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
 

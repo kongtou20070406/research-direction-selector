@@ -427,6 +427,9 @@ def _cmd_ask(rest: list[str]) -> int:
             contexts=contexts, max_turns=int(opts.get("max_turns") or 4), timeout=int(opts.get("timeout") or 600),
             is_async=is_async, as_json=as_json,
         )
+    if is_async:
+        print("rds ask: --async requires --thread <ID>", file=sys.stderr)
+        return 2
     td = Path(tempfile.mkdtemp(prefix="rds_ask_"))
     (td / "prompt.md").write_text(prompt_text + "\n", encoding="utf-8")
     argv = ["--repo", str(repo_root), "--task-id", f"ask-{td.name[-6:]}", "--prompt-file", str(td / "prompt.md"), "--sandbox", "workspace-write" if writes else "read-only"]
@@ -434,6 +437,7 @@ def _cmd_ask(rest: list[str]) -> int:
     argv.extend(x for c in contexts for x in ("--context", c))
     if pure_mode: argv.append("--pure")
     if allow_dirty: argv.append("--allow-dirty")
+    if as_json: argv.append("--json")
     for k, f in (("model", "--model"), ("effort", "--effort"), ("out", "--out"), ("verify", "--verify-cmd"), ("timeout", "--timeout"), ("idle_timeout", "--idle-timeout")):
         if opts.get(k) not in (None, ""): argv.extend([f, opts[k]])
     try: return _load_script("dispatch_gpt").main(argv)
@@ -504,7 +508,10 @@ def _cmd_verify(rest: list[str]) -> int:
         code_audit_info = _load_skill("paper-write", "review_panel").run_code_audit(
             code_dirs, out_dir=ca_out, paper_target=(paper_target if with_paper else None), dry_run=dry_run,
         )
-        if not dry_run and not code_audit_info.get("ok"):
+        if code_audit_info.get("missing_paths") or (dry_run and code_audit_info.get("file_count", 0) == 0):
+            miss = code_audit_info.get("missing_paths") or []
+            errors.append(f"code_audit: missing code path(s): {', '.join(miss)}" if miss else "code_audit: empty code bundle (0 auditable files found)")
+        elif not dry_run and not code_audit_info.get("ok"):
             errors.append(f"code_audit: {code_audit_info.get('error') or 'audit failed or incomplete'}")
         elif not dry_run and (code_audit_info.get("blocking_count", 0) > 0 or not code_audit_info.get("clean", True)):
             errors.append(f"code_audit: {code_audit_info.get('blocking_count', 0)} critical/major issue(s) -> {ca_out / 'code_audit_summary.json'}")

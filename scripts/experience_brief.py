@@ -48,33 +48,6 @@ def _detect_project_root(cwd: Path) -> Path:
     return Path(rds_workspace.discover_workspace(cwd)["project_root"])
 
 
-def _extract_optin_brief_status(root: Path) -> str:
-    """Honor an explicit `.agents/brief.json` `status` block only when opted in."""
-    bp = root / ".agents" / "brief.json"
-    if not bp.is_file():
-        return ""
-    try:
-        cfg = json.loads(bp.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return ""
-    st = cfg.get("status") if isinstance(cfg, dict) else None
-    if not isinstance(st, dict) or not st.get("file"):
-        return ""
-    raw = _read_text(root / str(st["file"]))
-    if not raw:
-        return ""
-    start_m = str(st.get("start") or "")
-    end_m = str(st.get("end") or "")
-    if start_m and start_m in raw:
-        raw = raw.split(start_m, 1)[1]
-        if "\n" in raw:
-            raw = raw.split("\n", 1)[1]
-    if end_m and end_m in raw:
-        raw = raw.split(end_m, 1)[0]
-    lines = [l.rstrip() for l in raw.splitlines() if l.strip()][:6]
-    return "\n".join(lines)[:320]
-
-
 def _extract_focus(root: Path) -> str:
     for fn in ("BELIEFS.md", "STATUS.md", "NOTEBOOK.md", "GOAL.md"):
         txt = _read_text(root / fn)
@@ -107,9 +80,6 @@ def build_brief(
 
     sections: list[str] = []
     focus = _extract_focus(root)
-    optin_status = _extract_optin_brief_status(root)
-    if optin_status:
-        sections.append(optin_status)
 
     fresh = rds_freshness.scan_freshness(root, profile=prof, max_newer=4)
     if fresh.get("stale"):
@@ -137,7 +107,7 @@ def build_brief(
     if tl_events or fr_meta.get("stale") or dig_line:
         tl_lines = ([dig_line] if dig_line else []) + [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
         if fr_meta.get("stale"):
-            tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan --days 90`")
+            tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan \"<topic>\" --days 90`")
         sections.append("前沿时间线\n" + "\n".join(tl_lines))
 
     # 3-file human surface (GOAL.md / BELIEFS.md + NOTEBOOK.md / RESULTS.json)
@@ -192,11 +162,16 @@ def build_brief(
             for a in anchors
         ]
         fresh_sig = fresh.get("summary_line") or ""
+        nb_primary_sig = hashlib.sha256(nb.encode("utf-8")).hexdigest()[:12] if nb else ""
+        nb_sec_sig = hashlib.sha256(nb_secondary.encode("utf-8")).hexdigest()[:12] if nb_secondary else ""
         nb_combined = f"{nb}\n---\n{nb_secondary}" if nb_secondary else nb
         nb_sig = hashlib.sha256(nb_combined.encode("utf-8")).hexdigest()[:12] if nb_combined else ""
         tl_blob = "\n".join(tl_lines) if (tl_events or fr_meta.get("stale") or dig_line) else ""
         tl_sig = hashlib.sha256(tl_blob.encode("utf-8")).hexdigest()[:12] if tl_blob else ""
-        cache_obj = {"sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig, "nb_sig": nb_sig, "tl_sig": tl_sig}
+        cache_obj = {
+            "sig": cur_sig, "anchors": anchor_sigs, "fresh_sig": fresh_sig,
+            "nb_sig": nb_sig, "nb_primary_sig": nb_primary_sig, "nb_sec_sig": nb_sec_sig, "tl_sig": tl_sig,
+        }
         if delta_only and prev.get("sig") == cur_sig and prev.get("nb_sig") == nb_sig and prev.get("anchors") == anchor_sigs:
             return ""
         if delta_only and prev:
@@ -204,7 +179,12 @@ def build_brief(
             if fresh_sig and fresh_sig != prev.get("fresh_sig"):
                 delta_parts.append(f"- [台账过期告警] {fresh_sig}")
             if nb_sig and nb_sig != prev.get("nb_sig"):
-                shown_nb = (nb_secondary or nb)[:260]
+                if nb_primary_sig and nb_primary_sig != prev.get("nb_primary_sig"):
+                    shown_nb = nb[:260]
+                elif nb_sec_sig and nb_sec_sig != prev.get("nb_sec_sig"):
+                    shown_nb = nb_secondary[:260]
+                else:
+                    shown_nb = (nb or nb_secondary)[:260]
                 delta_parts.append(f"- [BELIEFS/NOTEBOOK 更新] {shown_nb}")
             if tl_sig and tl_sig != prev.get("tl_sig"):
                 delta_parts.append(f"- [前沿时间线更新] {tl_blob.splitlines()[0][:200]}")
