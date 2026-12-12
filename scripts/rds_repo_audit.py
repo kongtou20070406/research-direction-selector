@@ -90,16 +90,20 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     conf, susp, link_notes, rel, text, is_test = [], [], [], item["path"], item["text"], bool(item.get("is_test"))
     _rec = lambda dst, cd, ln, msg: dst.append(_f(cd, rel, ln, msg))
     if item.get("secret_name"): _rec(conf, "SECRET-TOKEN-LEAK", 1, "Potential API/auth secret token embedded in filename")
-    [_rec(conf, "SECRET-TOKEN-LEAK", ln, "Potential API/auth secret token committed in file") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test))]
+    conf_sec = _sc.secret_lines_in_text(text, is_test=is_test, redact_trunc=False)
+    [_rec(conf, "SECRET-TOKEN-LEAK", ln, "Potential API/auth secret token committed in file") for ln in sorted(conf_sec)]
+    [_rec(susp, "TRUNCATED-SECRET-EXPRESSION", ln, "Complex branching expression with secret prefix hit branch cap; conservatively redacted in packs") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test, redact_trunc=True) - conf_sec)]
     if not is_test: [_rec(conf if strict_public else susp, "LOCAL-HOME-PATH", ln, "Hardcoded local user-home path reduces portability / leaks username") for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw)]
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
-        in_arc, f_ch, f_len, f_bq = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, 0
+        in_arc, f_ch, f_len, f_bq, f_col = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, 0, 0
         for lineno, raw in enumerate(text.splitlines(), 1):
             exp = raw.expandtabs(4); bq = re.match(r"^(?:[ ]{0,3}>[ ]?)*", exp).group(0); rest, bq_d = exp[len(bq):], bq.count(">")
-            if f_ch and bq_d < f_bq: f_ch, f_len, f_bq = "", 0, 0
-            if mf := re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", rest):
-                if not f_ch and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len, f_bq = mf.group(1)[0], len(mf.group(1)), bq_d; continue
-                if f_ch and bq_d == f_bq and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len, f_bq = "", 0, 0; continue
+            if f_ch and (bq_d < f_bq or (f_col > 0 and rest.strip() and (len(rest) - len(rest.lstrip(" "))) < f_col)): f_ch, f_len, f_bq, f_col = "", 0, 0, 0
+            r_eff = rest[f_col:] if (f_ch and f_col > 0 and not rest[:f_col].strip()) else rest
+            if mf := (re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", r_eff) or (None if f_ch else re.match(r"^((?:[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ ]{1,4})+)[ ]{0,3}(`{3,}|~{3,})(.*)$", rest))):
+                g_m, g_i, g_c = (mf.group(2), mf.group(3), len(mf.group(1))) if mf.lastindex == 3 else (mf.group(1), mf.group(2), 0)
+                if not f_ch and (g_m[0] == "~" or "`" not in g_i): f_ch, f_len, f_bq, f_col = g_m[0], len(g_m), bq_d, g_c; continue
+                if f_ch and bq_d == f_bq and g_m[0] == f_ch and len(g_m) >= f_len and not g_i.strip(): f_ch, f_len, f_bq, f_col = "", 0, 0, 0; continue
             if f_ch: continue
             for href in _sc.iter_md_links(re.sub(r"`[^`]*`", "", raw)):
                 if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue

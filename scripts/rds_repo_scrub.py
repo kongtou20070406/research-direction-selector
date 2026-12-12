@@ -28,7 +28,7 @@ def _buf_has_secret(buf: list[str], *, is_test: bool) -> bool:
 def _pysec(): import rds_repo_pysec; return rds_repo_pysec
 def _dec_py_str(tok_s: str) -> str: return _pysec()._dec_py_str(tok_s)
 def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, sp_starts: list[int], *, is_test: bool) -> tuple[set[int], int | None, bool]: return _pysec()._tok_concat_hits(phys_lines, phys_starts, base, sp_starts, is_test=is_test)
-def py_concat_secret_lines(text: str, *, is_test: bool = False, _in_blk: bool = False) -> set[int]: return _pysec().py_concat_secret_lines(text, is_test=is_test, _in_blk=_in_blk)
+def py_concat_secret_lines(text: str, *, is_test: bool = False, _in_blk: bool = False, redact_trunc: bool = True) -> set[int]: return _pysec().py_concat_secret_lines(text, is_test=is_test, _in_blk=_in_blk, redact_trunc=redact_trunc)
 line_index, phys_to_sp_bounds, phys_to_sp_lines = (lambda t: (_line_starts(t), _phys_split(t)[1])), (lambda t, r0, r1, *, idx=None: (lambda ss, ps: (lambda o0: (bisect.bisect_right(ss, o0), bisect.bisect_right(ss, max(o0, (ps[r1] - 1) if r1 < len(ps) else max(o0, len(t) - 1)))))(ps[max(0, min(r0 - 1, len(ps) - 1))]))(*(line_index(t) if idx is None else idx))), (lambda t, r0, r1, *, idx=None: set(range((b := phys_to_sp_bounds(t, r0, r1, idx=idx))[0], b[1] + 1)))
 _esc_char, _surrogates_to_space, _line_starts, safe_rel_key = (lambda c: f"\\x{o - 0xDC00:02x}" if 0xDC80 <= (o := ord(c)) <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)), (lambda s: "".join(" " if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)), (lambda t: (lambda p: [p[0] - len(ln) for ln in t.splitlines(keepends=True) if not p.__setitem__(0, p[0] + len(ln))] or [0])([0])), (lambda s: safe_utf8(s) if "\\" not in s else "".join("\\\\" if c == "\\" else _esc_char(c) for c in s))
 def safe_utf8(s: str) -> str:
@@ -60,7 +60,7 @@ def phys_pos_to_sp(text: str, ln: int, col: int = 0, *, phys_lines: list[str] | 
     c_eff = max(0, col - 1) if is_end else col
     return lo if (len(bs) <= 1 or c_eff < bs[1]) else (lo + bisect.bisect_right(bs, c_eff) - 1)
 def iter_md_links(line: str) -> list[str]:
-    out, i, n, lb_scan, last_lb, no_gt = [], 0, len(line), 0, -1, False
+    out, i, n, lb_scan, last_lb, no_gt, no_tc = [], 0, len(line), 0, -1, False, set()
     while (pos := line.find("](", i)) >= 0:
         if (flb := line.rfind("[", lb_scan, pos)) >= 0: last_lb = flb
         lb_scan = pos + 2
@@ -72,12 +72,16 @@ def iter_md_links(line: str) -> list[str]:
             k0 = j = j + 1
             while j < n and line[j] not in "><": j += 2 if (line[j] == "\\" and j + 1 < n) else 1
             if j < n and line[j] == ">":
-                ang, j = line[k0:j], j + 1
+                ang, j = line[k0:j], j + 1; j_gt = j
                 while j < n and line[j].isspace(): j += 1
-                if j < n and line[j] in ('"', "'", "("):
-                    tc, j = (")" if line[j] == "(" else line[j]), j + 1
+                had_ws = j > j_gt
+                if had_ws and j < n and line[j] in ('"', "'", "("):
+                    tc, j_t = (")" if line[j] == "(" else line[j]), j + 1
+                    if tc in no_tc: i = lb_scan = j_t; last_lb = -1; continue
+                    j = j_t
                     while j < n and line[j] != tc: j += 2 if (line[j] == "\\" and j + 1 < n) else 1
-                    if j < n: j += 1
+                    if j >= n: no_tc.add(tc); i = lb_scan = j_t; last_lb = -1; continue
+                    j += 1
                     while j < n and line[j].isspace(): j += 1
                 if j < n and line[j] == ")": out.append(_MD_ESC_RE.sub(r"\1", ang)); i = lb_scan = j + 1; last_lb = -1; continue
                 i = lb_scan = max(pos + 2, j); last_lb = -1; continue
@@ -107,7 +111,7 @@ def _expand_ivs(ivs: list[tuple[int, int]]) -> set[int]:
     out, (s_lo, s_hi) = set(), (s := sorted(ivs))[0]
     for lo, hi in s[1:]: (s_hi := max(s_hi, hi)) if lo <= s_hi + 1 else (out.update(range(s_lo, s_hi + 1)), (s_lo := lo), (s_hi := hi))
     return out | set(range(s_lo, s_hi + 1))
-def _secret_line_flags(text: str, *, is_test: bool = False, _py: bool = True) -> tuple[set[int], set[int]]:
+def _secret_line_flags(text: str, *, is_test: bool = False, _py: bool = True, redact_trunc: bool = True) -> tuple[set[int], set[int]]:
     if not text: return set(), set()
     starts, hit_ivs, full_ivs, sp = _line_starts(text), [], [], _surrogates_to_space(text)
     for view_s, imap, is_raw in [(text, None, True)] + ([(sp, None, False)] if sp != text else []) + ([(u[0], u[1], False)] if ("%" in sp and (u := _unquote_mapped(sp))) else []):
@@ -117,8 +121,8 @@ def _secret_line_flags(text: str, *, is_test: bool = False, _py: bool = True) ->
             if ms < max_end: full_ivs.extend(([prev_iv] if (not prev_full and prev_iv[0] <= prev_iv[1]) else []) + [iv]); prev_full = is_f = True
             elif (not is_raw) or ln_lo != ln_hi: full_ivs.append(iv); is_f = True
             if me > max_end: max_end, prev_iv, prev_full = me, iv, is_f
-    py_h = py_concat_secret_lines(text, is_test=is_test) if (_py and _has_py_secret_cand(text)) else set(); return (_expand_ivs(hit_ivs) | py_h), (_expand_ivs(full_ivs) | py_h)
-secret_lines_in_text, has_secret_raw, public_path, has_home_path, _repl_home, _eol, _redact_lns = (lambda t, *, is_test=False, _py=True: _secret_line_flags(t, is_test=is_test, _py=_py)[0]), (lambda s, *, is_test=False, _py=True: bool(secret_lines_in_text(s, is_test=is_test, _py=_py))), (lambda r: "<REDACTED_SECRET>" if has_secret_raw(r, is_test=False) else safe_utf8(r)), (lambda s: bool(HOME_PATH_RE.search(s) or ("%" in s and HOME_PATH_RE.search(unquote(s))))), (lambda m: "<REDACTED_HOME>/" if m.group(0).endswith(("/", "\\")) else "<REDACTED_HOME>"), (lambda ln: "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))), (lambda s, hit_lns: "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in hit_lns else ln for i, ln in enumerate(s.splitlines(keepends=True), 1)) if (s and hit_lns) else s)
+    py_h = py_concat_secret_lines(text, is_test=is_test, redact_trunc=redact_trunc) if (_py and _has_py_secret_cand(text)) else set(); return (_expand_ivs(hit_ivs) | py_h), (_expand_ivs(full_ivs) | py_h)
+secret_lines_in_text, has_secret_raw, public_path, has_home_path, _repl_home, _eol, _redact_lns = (lambda t, *, is_test=False, _py=True, redact_trunc=True: _secret_line_flags(t, is_test=is_test, _py=_py, redact_trunc=redact_trunc)[0]), (lambda s, *, is_test=False, _py=True: bool(secret_lines_in_text(s, is_test=is_test, _py=_py))), (lambda r: "<REDACTED_SECRET>" if has_secret_raw(r, is_test=False) else safe_utf8(r)), (lambda s: bool(HOME_PATH_RE.search(s) or ("%" in s and HOME_PATH_RE.search(unquote(s))))), (lambda m: "<REDACTED_HOME>/" if m.group(0).endswith(("/", "\\")) else "<REDACTED_HOME>"), (lambda ln: "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))), (lambda s, hit_lns: "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in hit_lns else ln for i, ln in enumerate(s.splitlines(keepends=True), 1)) if (s and hit_lns) else s)
 def scrub_secrets(text: str, *, _py: bool = True) -> tuple[str, int]:
     if not text or not (sec_lns := (sf := _secret_line_flags(text, is_test=False, _py=_py))[0]): return text, 0
     full_lns, out_lns, n_red = sf[1], [], 0
