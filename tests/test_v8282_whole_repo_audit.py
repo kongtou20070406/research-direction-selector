@@ -562,6 +562,58 @@ def test_v4_cross_alias_pack_url_encoded_snippet_json_collision_auth_header_dyna
     assert rds_repo_pack.safe_rel_key("a\ud800.py") != rds_repo_pack.safe_rel_key(r"a\ud800.py")
 
 
+def test_v5_encoded_filename_partial_bearer_dotdot_hardlink_kwargs_error_node_and_probe_classify(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import unquote
+
+    tail = "Z9" * 13
+    repo = tmp_path / "v5_enc"
+    _write(repo / f"sk%2D{tail}.py", "X = 1\n")
+    hdr = "Authoriz" + "ation: Bearer "
+    _write(repo / "partial.py", f"# {hdr}AbCd%2F{tail}\ndef broken(:\n    pass\n")
+    pack_p = repo / "sub dir" / "my audit.md"
+    rc = rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--json"])
+    assert rc == 1
+    out_json = capsys.readouterr().out
+    out_md = pack_p.read_text(encoding="utf-8")
+    out_txt = rds_repo_audit.format_report_text(rds_repo_audit.run_repo_audit(repo))
+    for channel in (out_md, unquote(out_md), out_json, unquote(out_json), out_txt, unquote(out_txt)):
+        assert tail not in channel and "sk%2D" not in channel and f"sk-{tail}" not in channel and "AbCd" not in channel
+    assert "'sub dir/my audit.md'" in out_md
+
+    repo_hl = tmp_path / "v5_hl"
+    readme = _write(repo_hl / "README.md", "KEEP_README")
+    hl = repo_hl / "target_hl.md"
+    os.link(readme, hl)
+    rep_hl = rds_repo_audit.run_repo_audit(repo_hl, pack_out=repo_hl / "ghost_dir" / ".." / "target_hl.md")
+    assert rep_hl["ok"] is False and "hardlink" in rep_hl.get("usage_error", "")
+    assert readme.read_text(encoding="utf-8") == "KEEP_README"
+
+    repo_kw = tmp_path / "v5_kw"
+    _write(repo_kw / "cli_kw.py", "import argparse\ndef main(argv=None):\n    ap = argparse.ArgumentParser()\n    opts = {'dest': 'width'}\n    ap.add_argument('--cols', **opts)\n    args = ap.parse_args(argv)\n    return args.width\n")
+    assert rds_repo_audit.run_repo_audit(repo_kw)["ok"] is True
+
+    repo_err = tmp_path / "v5_err"
+    _write(repo_err / "tests" / "test_a_invariant.py", "def test_a():\n    assert True\n")
+    _write(repo_err / "tests" / "test_err_invariant.py", "import pytest\n@pytest.fixture\ndef boom():\n    raise RuntimeError('setup_boom')\ndef test_e(boom):\n    pass\n")
+    rep_err = rds_repo_audit.run_repo_audit(repo_err, run_invariants=True)
+    hits = [d for d in rep_err["confirmed"] if d["code"] == "INVARIANT-TEST-FAILED"]
+    assert len(hits) == 1 and hits[0]["path"] == "tests/test_err_invariant.py"
+
+    def _broken_probe(*_a, **_kw):
+        return subprocess.CompletedProcess(["py"], 1, stdout="", stderr="Traceback...\nRuntimeError: broken_dep_init")
+
+    monkeypatch.setattr(subprocess, "run", _broken_probe)
+    rep_bp = rds_repo_audit.run_repo_audit(repo_err, run_invariants=True)
+    assert rep_bp["ok"] is True and any("import failed" in u and "broken_dep_init" in u for u in rep_bp["unchecked"])
+
+    monkeypatch.undo()
+    monkeypatch.setattr(rds_repo_pack, "write_audit_context", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    assert rds_cli.main(["verify", "--repo", str(repo_kw), "--pack", str(tmp_path / "fail.md"), "--json"]) == 2
+    assert "usage_error" in json.loads(capsys.readouterr().out)
+
+
 def test_p0_scrub_before_truncation_ml_tokens_and_cross_platform_paths(tmp_path: Path) -> None:
     tok_sk = "sk-" + "Q9W8E7R6T5Y4U3I2O1P0A9S8"
     tok_hf = "hf_" + "Z1X2C3V4B5N6M7Q8W9E0R1T2Y3U4I5O6P7"

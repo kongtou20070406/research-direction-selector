@@ -1,4 +1,4 @@
-"""Extended adversarial regression tests (v5-v9) for v8.28.2 whole-repository audit (`rds verify --repo`)."""
+"""Extended adversarial regression tests (v6-v12) for v8.28.2 whole-repository audit (`rds verify --repo`)."""
 
 from __future__ import annotations
 
@@ -26,56 +26,6 @@ def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
-
-
-def test_v5_encoded_filename_partial_bearer_dotdot_hardlink_kwargs_error_node_and_probe_classify(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tail = "Z9" * 13
-    repo = tmp_path / "v5_enc"
-    _write(repo / f"sk%2D{tail}.py", "X = 1\n")
-    hdr = "Authoriz" + "ation: Bearer "
-    _write(repo / "partial.py", f"# {hdr}AbCd%2F{tail}\ndef broken(:\n    pass\n")
-    pack_p = repo / "sub dir" / "my audit.md"
-    rc = rds_cli.main(["verify", "--repo", str(repo), "--pack", str(pack_p), "--json"])
-    assert rc == 1
-    out_json = capsys.readouterr().out
-    out_md = pack_p.read_text(encoding="utf-8")
-    out_txt = rds_repo_audit.format_report_text(rds_repo_audit.run_repo_audit(repo))
-    for channel in (out_md, unquote(out_md), out_json, unquote(out_json), out_txt, unquote(out_txt)):
-        assert tail not in channel and "sk%2D" not in channel and f"sk-{tail}" not in channel and "AbCd" not in channel
-    assert "'sub dir/my audit.md'" in out_md
-
-    repo_hl = tmp_path / "v5_hl"
-    readme = _write(repo_hl / "README.md", "KEEP_README")
-    hl = repo_hl / "target_hl.md"
-    os.link(readme, hl)
-    rep_hl = rds_repo_audit.run_repo_audit(repo_hl, pack_out=repo_hl / "ghost_dir" / ".." / "target_hl.md")
-    assert rep_hl["ok"] is False and "hardlink" in rep_hl.get("usage_error", "")
-    assert readme.read_text(encoding="utf-8") == "KEEP_README"
-
-    repo_kw = tmp_path / "v5_kw"
-    _write(repo_kw / "cli_kw.py", "import argparse\ndef main(argv=None):\n    ap = argparse.ArgumentParser()\n    opts = {'dest': 'width'}\n    ap.add_argument('--cols', **opts)\n    args = ap.parse_args(argv)\n    return args.width\n")
-    assert rds_repo_audit.run_repo_audit(repo_kw)["ok"] is True
-
-    repo_err = tmp_path / "v5_err"
-    _write(repo_err / "tests" / "test_a_invariant.py", "def test_a():\n    assert True\n")
-    _write(repo_err / "tests" / "test_err_invariant.py", "import pytest\n@pytest.fixture\ndef boom():\n    raise RuntimeError('setup_boom')\ndef test_e(boom):\n    pass\n")
-    rep_err = rds_repo_audit.run_repo_audit(repo_err, run_invariants=True)
-    hits = [d for d in rep_err["confirmed"] if d["code"] == "INVARIANT-TEST-FAILED"]
-    assert len(hits) == 1 and hits[0]["path"] == "tests/test_err_invariant.py"
-
-    def _broken_probe(*_a, **_kw):
-        return subprocess.CompletedProcess(["py"], 1, stdout="", stderr="Traceback...\nRuntimeError: broken_dep_init")
-
-    monkeypatch.setattr(subprocess, "run", _broken_probe)
-    rep_bp = rds_repo_audit.run_repo_audit(repo_err, run_invariants=True)
-    assert rep_bp["ok"] is True and any("import failed" in u and "broken_dep_init" in u for u in rep_bp["unchecked"])
-
-    monkeypatch.undo()
-    monkeypatch.setattr(rds_repo_pack, "write_audit_context", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
-    assert rds_cli.main(["verify", "--repo", str(repo_kw), "--pack", str(tmp_path / "fail.md"), "--json"]) == 2
-    assert "usage_error" in json.loads(capsys.readouterr().out)
 
 
 def test_v6_dual_mixed_secret_decode_boundary_quoted_auth_junit_skip_local_import_dynamic_pos_and_comma_pack(
@@ -682,6 +632,101 @@ def main(argv=None):
         '<testsuites><testsuite tests="1"><testsuite tests="1"/></testsuite></testsuites>',
     ):
         xp = tmp_path / "bad_junit.xml"
+        xp.write_text(bad_xml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            rds_repo_audit._junit_counts(xp)
+
+
+def test_v12_slash_overlap_gitignored_inv_probe_subdir_revparse_intermixed_controls_lstat_and_junit_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P0-1: slash-overlapping auth header both same-line and cross-stream (236 chars)
+    alpha, hdr_k, b_kw = "AbCdEfGhIjKlMnO", "Authoriz" + "ation", "Be" + "arer"
+    same_ln = f"{hdr_k}: {b_kw} Aaaa/{hdr_k}: {b_kw} {alpha}"
+    assert alpha not in rds_repo_scrub.scrub_secrets(same_ln)[0]
+    a_ov, b_ov = f"{hdr_k}:\n{b_kw} Aaaa/{hdr_k}:", f"{b_kw} {alpha}\n" + "x" * 177
+    res_ov = rds_repo_scrub.scrub_streams(a_ov, b_ov)
+    assert alpha not in res_ov and "Aaaa" not in res_ov and alpha not in res_ov[:240] and alpha not in res_ov[-200:]
+    hx, hx_a = alpha.encode("utf-8").hex(), b"Aaaa".hex()
+    repo_sl = tmp_path / "v12_slash"
+    _write(
+        repo_sl / "scripts" / "check_routes.py",
+        f'import sys\nt, a = bytes.fromhex("{hx}").decode(), bytes.fromhex("{hx_a}").decode()\nsys.stdout.write("Authoriz" + "ation:\\nBearer " + a + "/Authoriz" + "ation:")\nsys.stderr.write("Bearer " + t + "\\n" + "x" * 177)\nraise SystemExit(1)\n',
+    )
+    pack_sl = tmp_path / "v12_slash.md"
+    rep_sl = rds_repo_audit.run_repo_audit(repo_sl, run_invariants=True, pack_out=pack_sl)
+    for ch in (json.dumps(rep_sl), json.dumps(rds_repo_scrub.scrub_json_obj(rep_sl)), rds_repo_audit.format_report_text(rep_sl), pack_sl.read_text(encoding="utf-8")):
+        assert alpha not in ch and "Aaaa" not in ch
+
+    # P0-2B: gitignored secret invariant file triggers check_routes AND pytest probe suppression + `\x80sk-` lexical scrub
+    sur_tok = "R4" * 13
+    safe_r = rds_repo_scrub.safe_rel_key(f"tests/\udc80sk-{sur_tok}_invariant.py")
+    assert sur_tok not in rds_repo_scrub.scrub_secrets(f"err in {safe_r}")[0]
+    repo_gi = tmp_path / "v12_gi"
+    repo_gi.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_gi), check=True)
+    _write(repo_gi / ".gitignore", "tests/\n")
+    _write(repo_gi / "scripts" / "check_routes.py", "raise SystemExit(1)\n")
+    subprocess.run(["git", "add", ".gitignore", "scripts/check_routes.py"], cwd=str(repo_gi), check=True)
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-q", "-m", "init"], cwd=str(repo_gi), check=True)
+    _write(repo_gi / "tests" / f"test_sk-{sur_tok}_invariant.py", "def test_x():\n    assert True\n")
+    orig_run = subprocess.run
+    def _gi_run(cmd, *a, **kw):
+        if any("check_routes.py" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout=f"leak {safe_r}", stderr="")
+        if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"ImportError {safe_r}")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", _gi_run)
+    pack_gi = tmp_path / "v12_gi.md"
+    rep_gi = rds_repo_audit.run_repo_audit(repo_gi, run_invariants=True, pack_out=pack_gi)
+    monkeypatch.undo()
+    for ch in (json.dumps(rep_gi), rds_repo_audit.format_report_text(rep_gi), pack_gi.read_text(encoding="utf-8")):
+        assert sur_tok not in ch and "R4R4" not in ch and "\\x80sk-" not in ch
+
+    # P0-3: Git SUBDIRECTORY (`R/pkg`) with rev-parse timeout (and full git failure) MUST NOT walk gitignored `private/local.py`
+    repo_top = tmp_path / "v12_sub"
+    repo_top.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_top), check=True)
+    _write(repo_top / ".gitignore", "pkg/private/\n")
+    _write(repo_top / "pkg" / "ok.py", "X = 1\n")
+    _write(repo_top / "pkg" / "private" / "local.py", "# PRIVATE_SUBDIR_BODY\ndef broken(:\n")
+    subprocess.run(["git", "add", ".gitignore", "pkg/ok.py"], cwd=str(repo_top), check=True)
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-q", "-m", "init"], cwd=str(repo_top), check=True)
+    orig_co = subprocess.check_output
+    monkeypatch.setattr(subprocess, "check_output", lambda cmd, *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 10)) if "rev-parse" in cmd else orig_co(cmd, *a, **kw))
+    pack_sub1 = tmp_path / "v12_sub1.md"
+    rep_sub1 = rds_repo_audit.run_repo_audit(repo_top / "pkg", pack_out=pack_sub1)
+    assert rep_sub1["ok"] is True and rep_sub1["source_mode"] == "git_ls_files" and "PRIVATE_SUBDIR_BODY" not in pack_sub1.read_text(encoding="utf-8")
+    monkeypatch.setattr(subprocess, "check_output", lambda cmd, *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 10)))
+    pack_sub2 = tmp_path / "v12_sub2.md"
+    rep_sub2 = rds_repo_audit.run_repo_audit(repo_top / "pkg", pack_out=pack_sub2)
+    monkeypatch.undo()
+    assert rep_sub2["ok"] is False and rep_sub2.get("source_mode") == "git_ls_files_failed" and not pack_sub2.exists()
+
+    # P1-2: discriminating intermixed controls (parse_known_args + inline parse_intermixed_args -> 0 FP; unused parse_intermixed_args -> 1 Confirmed)
+    repo_ic = tmp_path / "v12_ic"
+    _write(repo_ic / "ok_mix.py", "import argparse\ndef f(argv=None):\n    p1 = argparse.ArgumentParser(add_help=False); p1.add_argument('--cfg')\n    a, rest = p1.parse_known_args(argv)\n    p2 = argparse.ArgumentParser(); p2.add_argument('--width', type=int)\n    return a.cfg, p2.parse_intermixed_args(rest).width\n")
+    _write(repo_ic / "bad_mix.py", "import argparse\ndef f(argv=None):\n    ap = argparse.ArgumentParser(); ap.add_argument('--used'); ap.add_argument('--width', type=int)\n    args = ap.parse_intermixed_args(argv); return args.used\n")
+    rep_ic = rds_repo_audit.run_repo_audit(repo_ic)
+    unused_ic = [(d["path"], d["message"]) for d in rep_ic["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+    assert len(unused_ic) == 1 and unused_ic[0][0] == "bad_mix.py" and "`width`" in unused_ic[0][1]
+
+    # P1-3 symmetry: lstat PermissionError on Markdown link target -> Unchecked, NOT Confirmed BROKEN-DOC-LINK
+    repo_ls = tmp_path / "v12_lstat"
+    _write(repo_ls / "docs" / "target.md", "# ok\n")
+    _write(repo_ls / "README.md", "[T](docs/target.md)\n")
+    orig_lstat = os.lstat
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")) if str(p).endswith("target.md") else orig_lstat(p, *a, **kw))
+    rep_ls = rds_repo_audit.run_repo_audit(repo_ls)
+    monkeypatch.undo()
+    assert not any(d["code"] == "BROKEN-DOC-LINK" for d in rep_ls["confirmed"])
+    assert any("Markdown link target unreadable" in u for u in rep_ls["unchecked"])
+
+    # P1-4: contradictory JUnit XML (`failures="0"` with `<testcase><failure/></testcase>`, and `skipped > tests`) MUST raise ValueError
+    for bad_xml in (
+        '<testsuite tests="1" skipped="0" failures="0" errors="0"><testcase name="t"><failure message="x"/></testcase></testsuite>',
+        '<testsuite tests="1" skipped="2" failures="0" errors="0"/>',
+    ):
+        xp = tmp_path / "contra_junit.xml"
         xp.write_text(bad_xml, encoding="utf-8")
         with pytest.raises(ValueError):
             rds_repo_audit._junit_counts(xp)
