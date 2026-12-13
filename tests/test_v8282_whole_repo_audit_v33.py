@@ -648,3 +648,55 @@ def test_v49_p1_regressions_and_counters(tmp_path, monkeypatch):
     # P1-O: exact numeric equality correlation (`n == -1` vs `n == -1.0` 0 FP; `n is 1` vs `n is True` remains distinct)
     assert not sc.secret_lines_in_text(f'def f(n):\n    return {{("{hk}" if n == -1 else "X"): ("ok" if n == -1.0 else "{bp}demo")}}\n', redact_trunc=False)
     assert sc.secret_lines_in_text(f'def f(n):\n    return {{("{hk}" if n is True else "X"): ("{bp}demo" if n is not 1 else "ok")}}\n', redact_trunc=False)
+
+
+def test_v50_p1_closures_and_scaling(tmp_path, monkeypatch):
+    # P1-C1 (0 FP): return path keeps pre-try Namespace in finally even when break clears a = 0
+    assert not _ast("c1.py", f"from argparse import {_P}\ndef f(flag):\n    p = {_P}(); p.{_AA}('--real')\n    a = p.{_PA}(['--real', 'yes'])\n    while True:\n        try:\n            if flag: return\n            a = 0; break\n        finally: print(a.real)\n")[0]
+    # P1-C2 (TP): fallthrough path (which hits return) must NOT leak Namespace into break's finally df_bk
+    assert [d["code"] for d in _ast("c2.py", f"from argparse import {_P}\ndef f(flag):\n    p = {_P}(); p.{_AA}('--real')\n    a = p.{_PA}(['--real', 'yes'])\n    while True:\n        try:\n            if flag: a = 0; break\n        finally: b = a\n        return\n    return b.real\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-D1 (0 FP): with nullcontext(): break stops loop body cleanly without contaminating for-else
+    assert not _ast("d1.py", f"from argparse import {_P}\nfrom contextlib import nullcontext\ndef f(xs):\n    p = {_P}()\n    for _ in xs:\n        p.{_AA}('--x')\n        with nullcontext(): break\n    else: a = p.{_PA}([])\n")[0]
+    # P1-D2 (TP): for-else breaking outer loop preserves inner-loop fallthrough registration via bl_o
+    assert [d["code"] for d in _ast("d2.py", f"from argparse import {_P}\ndef f(xs):\n    p = {_P}()\n    while True:\n        for x in xs:\n            if x: break\n            p.{_AA}('--x')\n        else: break\n        return\n    a = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-E1: fin_bud exhaustion (>8 distinct try..finally clean passes) discloses precision budget in unchecked
+    r_e1 = tmp_path / "e1"
+    _wr(r_e1 / "fin9.py", f"from argparse import {_P}\ndef f():\n    p = {_P}(); p.{_AA}('--real'); ns = p.{_PA}([])\n" + "    x = ns\n    try: x = 0\n    finally: y = x\n" * 9 + "    return y.real\n")
+    rep_e1 = au.run_repo_audit(r_e1)
+    assert any("precision budget" in u and "f()" in u for u in rep_e1["unchecked"]), rep_e1["unchecked"]
+    # P1-E2: >8 budget-hitting functions in one file never silently dropped (includes `(+N more)` count)
+    r_e2 = tmp_path / "e2"
+    _wr(r_e2 / "ten.py", f"from argparse import {_P}\n" + "".join(f"def f{i}(c):\n    p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n" + "".join(f"    if c == {j}: a = p.{_PA}([])\n" for j in range(5)) + "    return a.x\n" for i in range(10)))
+    rep_e2 = au.run_repo_audit(r_e2)
+    assert any("(+2 more)" in u for u in rep_e2["unchecked"]), rep_e2["unchecked"]
+    # P1-F (0 FP): dead if-False ArgumentParser(prefix_chars='-') must NOT shadow reachable prefix_chars='-+'
+    assert not _ast("f_dead.py", f"from argparse import {_P}\ndef f():\n    if False: p = {_P}(prefix_chars='-')\n    p = {_P}(prefix_chars='-+')\n    p.{_AA}('-x', '++long')\n    a = p.{_PA}(['++long', 'ok'])\n    return a.long\n")[0]
+    # P1-G (TP): nested try -> while -> try: return propagates directly along tf_stk to outer finally
+    assert [d["code"] for d in _ast("g_nest.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try:\n        while True:\n            try:\n                p.{_AA}('--x'); return\n            finally: pass\n    finally: a = p.{_PA}(['--x', '1'])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-H: O(L + N) scaling for class name length L with N private calls __q() and module builtins alias _l
+    _lin(monkeypatch, lambda n: _ast("h_ln.py", f"from argparse import {_P}\nfrom builtins import locals as _l\nclass {'A' * (n * 4)}:\n    def f(self):\n        p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n" + "        __q()\n" * n + "        return a.x\n"), (32, 64, 128))
+    # P1-J: O(D + N) scaling for depth-D package with N repeated `from . import b`
+    def _rel_ln(n):
+        dp = "/".join(["a"] * n)
+        mt = {}; u = mt
+        for _ in range(n): u = u.setdefault("a", {"": ""})
+        u["b"] = {"": f"{dp}/b.py"}
+        _, _, imps, *_ = _ast(f"{dp}/m.py", "from . import b\n" * n, mt)
+        assert imps == [".".join(["a"] * n) + ".b"]
+    _lin(monkeypatch, _rel_ln, (64, 128, 256))
+    # P1-M: O(N + L) scaling for N repeated `[r]` referencing length-L `[r]: README.md?aaaa...` + 0 redundant _hrs calls
+    hrs_calls = [0]
+    orig_hrs = au._hrs
+    def _cnt_hrs(s, **kw):
+        if "README.md?" in s: hrs_calls[0] += 1
+        return orig_hrs(s, **kw)
+    r_m = tmp_path / "m_ln"; _wr(r_m / "README.md", "[r] " * 200 + "\n\n[r]: README.md?" + "a" * 4000 + "\n")
+    monkeypatch.setattr(au, "_hrs", _cnt_hrs)
+    assert au.run_repo_audit(r_m)["ok"]
+    monkeypatch.undo()
+    assert hrs_calls[0] <= 1, hrs_calls
+    def _md_ln(n):
+        d_ = tmp_path / f"m_{n}"
+        _wr(d_ / "README.md", "[r] " * n + "\n\n[r]: README.md?" + "a" * (n * 16) + "\n")
+        assert au.run_repo_audit(d_)["ok"]
+    _lin(monkeypatch, _md_ln, (64, 128, 256))
