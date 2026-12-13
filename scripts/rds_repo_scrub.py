@@ -7,6 +7,7 @@ if _HERE not in sys.path: sys.path.insert(0, _HERE)
 _SECRET_BODY = r"(?:sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]{4,}|(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-]))"
 SECRET_RE, _OVERLAP_ANCHOR_RE = re.compile(r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\x[0-9A-Fa-f]{2})|(?<=\\u[0-9A-Fa-f]{4}))" + _SECRET_BODY), re.compile(r"(?=(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA)")
 _LEFT_OK_RE, _AUTH_KEY_RE, _UNANCHORED_PH_RE, _PREFIX_PH_RE = re.compile(r"(?:^|[^A-Za-z0-9]|%[0-9A-Fa-f]{2}|\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4})$"), re.compile(r"(?:^|[^A-Za-z0-9])authorization$", re.I), re.compile(r"(?:1234567890|abcdefghij|placeholder|00000000)", re.I), re.compile(r"(?:sk|hf|gh[pous])[-_](?:test|fake|dummy|example)", re.I)
+_is_auth_key = lambda s: bool(_AUTH_KEY_RE.search(st := s.strip()) or ("%" in st and _AUTH_KEY_RE.search(_unquote_mapped(st)[0].strip())))
 _AUTH_HDR_RE, _B64_RE, _AKIA_RE, _BEARER_RE = re.compile(r"(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))"), re.compile(r"[A-Za-z0-9._~+/=-]+"), re.compile(r"AKIA[0-9A-Z]{16}"), re.compile(r"(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-])")
 _TOK_SPECS = (("sk-", re.compile(r"sk-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("hf_", re.compile(r"hf_"), re.compile(r"[A-Za-z0-9]+"), 20), ("gh_", re.compile(r"gh[pous]_"), re.compile(r"[A-Za-z0-9]+"), 20), ("ghp", re.compile(r"github_pat_"), re.compile(r"[A-Za-z0-9_]+"), 20), ("glp", re.compile(r"glpat-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("xox", re.compile(r"xox[baprs]-"), re.compile(r"[A-Za-z0-9-]+"), 16), ("aiz", re.compile(r"AIza"), re.compile(r"[0-9A-Za-z_-]+"), 30))
 HOME_PATH_RE = re.compile(r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
@@ -106,7 +107,7 @@ def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, s
     def _flush() -> tuple[bool, list[int]]:
         nonlocal has_esc
         if not buf: return False, []
-        hits.update(span) if (((len(buf) >= 2 or has_esc) and _buf_has_secret(buf, is_test=is_test)) or (auth_ctx == 2 and _buf_has_secret(["Authorization: ", *buf], is_test=is_test) and (hits.update(auth_span) or True))) else None; was_a, prev_s = (auth_ctx != 2) and bool(_AUTH_KEY_RE.search("".join(buf).strip())), list(span); buf.clear(); span.clear(); has_esc = False; return was_a, prev_s
+        hits.update(span) if (((len(buf) >= 2 or has_esc) and _buf_has_secret(buf, is_test=is_test)) or (auth_ctx == 2 and _buf_has_secret(["Authorization: ", *buf], is_test=is_test) and (hits.update(auth_span) or True))) else None; was_a, prev_s = (auth_ctx != 2) and _is_auth_key("".join(buf)), list(span); buf.clear(); span.clear(); has_esc = False; return was_a, prev_s
     try:
         for tok in tokenize.generate_tokens(lambda: phys_lines[i] if (i := next(it, -1)) >= 0 else ""):
             last_row = max(last_row, tok.end[0])
@@ -239,7 +240,7 @@ def scrub_json_obj(obj: Any) -> Any:
     for k, v in obj.items():
         ks = str(k); bk = scrub_json_obj(ks); idx = seen_k.get(bk, 1)
         while (nk := bk if idx == 1 else f"{bk}#{idx}") in out: idx += 1
-        seen_k[bk] = idx + 1; is_ak = bool(_AUTH_KEY_RE.search(ks.strip()) or ("%" in ks and _AUTH_KEY_RE.search(_unquote_mapped(ks)[0].strip()))); out[nk] = "<REDACTED_SECRET>" if (is_ak and isinstance(v, str) and has_secret_raw(f"Authorization: {v}", is_test=False)) else scrub_json_obj(v)
+        seen_k[bk] = idx + 1; out[nk] = "<REDACTED_SECRET>" if (_is_auth_key(ks) and isinstance(v, str) and has_secret_raw(f"Authorization: {v}", is_test=False)) else scrub_json_obj(v)
     return out
 def _res_inside(p: Path, root: Path, raise_oserror: bool) -> bool:
     try: return p.resolve().is_relative_to(root)

@@ -10,7 +10,8 @@ _dec_py_str, _tok_concat_hits, _env_set, _env_with, _isa = _sc._dec_py_str, _sc.
 _C, _N, _T, _L, _S, _B, _U, _I, _BO, _NE, _FV, _JS = ast.Constant, ast.Name, ast.Tuple, ast.List, ast.Starred, ast.BinOp, ast.UnaryOp, ast.IfExp, ast.BoolOp, ast.NamedExpr, ast.FormattedValue, ast.JoinedStr
 _NUM_OPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
 _rep_seq = lambda s, n: ("" if _isa(s, str) else b"") if n <= 0 else (s if not s else s * n)
-_rep_s = lambda rv, n: (lambda sv: (sv * min(n, max(2, 256 // len(sv) + 1)))[:512] if sv else "")(rv.decode("latin-1") if _isa(rv, bytes) else str(rv))
+_safe_samp = lambda v: ((f"0x{abs(v) >> (bl - 1024):x}" if (bl := v.bit_length()) > 1024 else hex(v))[:256] if (_isa(v, int) and v.bit_length() > 1000) else (v.decode("latin-1")[:256] if _isa(v, bytes) else str(v)[:256]))
+_rep_s = lambda rv, n: (lambda sv: (sv * min(n, max(2, 256 // len(sv) + 1)))[:512] if sv else "")(_safe_samp(rv))
 def _num_bin(op: ast.AST, a: Any, b: Any) -> tuple[Any, bool]:
     if not (_isa(a, (int, float)) and _isa(b, (int, float))): return None, False
     if _isa(op, (ast.FloorDiv, ast.Mod)) and b == 0: return None, False
@@ -54,17 +55,19 @@ def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], ph
             mix_n.add(nid); absorbed.update(id(v) for v in nd.values if _fv_ok(v)); max_len[nid] = min(4096, sum(len(v.value) if (_isa(v, _C) and _isa(v.value, str)) else max_len.get(id(v), 0) for v in nd.values))
             if all((_isa(v, _C) and _isa(v.value, str)) or (_isa(v, _FV) and is_c.get(id(v)) == "s") for v in nd.values): is_c[nid], ps = "s", [v.value if _isa(v, _C) else const_s.get(id(v)) for v in nd.values]; ((const_s.__setitem__(nid, s := "".join(ps)), truth_v.__setitem__(nid, bool(s))) if (nid not in has_ne and all(p is not None for p in ps) and sum(len(p) for p in ps) <= 4096) else None)
             if nid not in truth_v and any(_isa(v, _C) and _isa(v.value, str) and v.value for v in nd.values): truth_v[nid] = True
-        elif _isa(nd, _B) and _isa(nd.op, _NUM_OPS) and id(nd.left) in num_n and id(nd.right) in num_n:
-            num_n.add(nid); lid, rid = id(nd.left), id(nd.right)
-            if lid in int_n and rid in int_n: int_n.add(nid); int_max[nid] = min(4097, int_max.get(lid, 4097) + int_max.get(rid, 4097)) if _isa(nd.op, ast.Add) else (min(4097, int_max.get(lid, 4097) * int_max.get(rid, 4097)) if _isa(nd.op, ast.Mult) else 4097)
-            if nid not in has_ne and lid in const_n and rid in const_n and (nv_ := _num_bin(nd.op, const_n[lid], const_n[rid])[0]) is not None: const_n[nid], truth_v[nid] = nv_, bool(nv_); (int_max.__setitem__(nid, min(4097, max(0, int(nv_)))) if _isa(nv_, int) else None)
-        elif _isa(nd, _B) and _isa(nd.op, ast.Add) and (is_c.get(id(nd.left)) or id(nd.left) in mix_n or is_c.get(id(nd.right)) or id(nd.right) in mix_n):
-            mix_n.add(nid); absorbed.update((id(nd.left), id(nd.right))); max_len[nid] = min(4096, max_len.get(id(nd.left), 0) + max_len.get(id(nd.right), 0)); ((is_c.__setitem__(nid, ct), (truth_v.__setitem__(nid, bool(truth_v[id(nd.left)] or truth_v[id(nd.right)])) if (id(nd.left) in truth_v and id(nd.right) in truth_v) else None), ((const_s if ct == "s" else const_b).__setitem__(nid, sl + sr) if (nid not in has_ne and (sl := (const_s if ct == "s" else const_b).get(id(nd.left))) is not None and (sr := (const_s if ct == "s" else const_b).get(id(nd.right))) is not None and len(sl) + len(sr) <= 4096) else None)) if ((ct := is_c.get(id(nd.left))) and ct == is_c.get(id(nd.right))) else None)
-        elif _isa(nd, _B) and _isa(nd.op, ast.Mult) and (((ls_ := (bool(is_c.get(id(nd.left))) or id(nd.left) in mix_n)) and (ri_ := id(nd.right) in int_n)) or ((bool(is_c.get(id(nd.right))) or id(nd.right) in mix_n) and id(nd.left) in int_n)):
-            s_nd, m_nd, s_first = (nd.left, nd.right, True) if (ls_ and ri_) else (nd.right, nd.left, False); max_len[nid] = min(4096, max_len.get(id(s_nd), 0) * int_max.get(id(m_nd), 0)); cnt_c = const_n.get(id(m_nd)) if _isa(const_n.get(id(m_nd)), int) else None
-            if nid not in has_ne and cnt_c is not None and (sv := const_s.get(id(s_nd))) is not None and (cnt_c <= 0 or not sv or len(sv) * cnt_c <= 4096): is_c[nid], const_s[nid], truth_v[nid] = "s", (r := _rep_seq(sv, cnt_c)), bool(r); mix_n.add(nid); absorbed.add(id(s_nd))
-            elif nid not in has_ne and cnt_c is not None and (bv := const_b.get(id(s_nd))) is not None and (cnt_c <= 0 or not bv or len(bv) * cnt_c <= 4096): is_c[nid], const_b[nid], truth_v[nid] = "b", (rb := _rep_seq(bv, cnt_c)), bool(rb); mix_n.add(nid); absorbed.add(id(s_nd))
-            else: mult_op[nid] = (s_nd, m_nd, s_first); mix_n.add(nid); absorbed.add(id(s_nd)); ((is_c.__setitem__(nid, ct), (truth_v.__setitem__(nid, bool(truth_v[id(s_nd)] and cnt_c > 0)) if (cnt_c is not None and id(s_nd) in truth_v) else None)) if (ct := is_c.get(id(s_nd))) else None)
+        elif _isa(nd, _B):
+            lid, rid = id(nd.left), id(nd.right); l_str, r_str = (bool(is_c.get(lid)) or lid in mix_n), (bool(is_c.get(rid)) or rid in mix_n)
+            if _isa(nd.op, _NUM_OPS) and lid in num_n and rid in num_n:
+                num_n.add(nid)
+                if lid in int_n and rid in int_n: int_n.add(nid); int_max[nid] = min(4097, int_max.get(lid, 4097) + int_max.get(rid, 4097)) if _isa(nd.op, ast.Add) else (min(4097, int_max.get(lid, 4097) * int_max.get(rid, 4097)) if _isa(nd.op, ast.Mult) else 4097)
+                if nid not in has_ne and not (l_str or r_str) and lid in const_n and rid in const_n and (nv_ := _num_bin(nd.op, const_n[lid], const_n[rid])[0]) is not None: const_n[nid], truth_v[nid] = nv_, bool(nv_); (int_max.__setitem__(nid, min(4097, max(0, int(nv_)))) if _isa(nv_, int) else None)
+            if _isa(nd.op, ast.Add) and (l_str or r_str):
+                mix_n.add(nid); absorbed.update((lid, rid)); max_len[nid] = min(4096, max_len.get(lid, 0) + max_len.get(rid, 0)); ((is_c.__setitem__(nid, ct), (truth_v.__setitem__(nid, bool(truth_v[lid] or truth_v[rid])) if (lid in truth_v and rid in truth_v) else None), ((const_s if ct == "s" else const_b).__setitem__(nid, sl + sr) if (nid not in has_ne and (sl := (const_s if ct == "s" else const_b).get(lid)) is not None and (sr := (const_s if ct == "s" else const_b).get(rid)) is not None and len(sl) + len(sr) <= 4096) else None)) if ((ct := is_c.get(lid)) and ct == is_c.get(rid)) else None)
+            elif _isa(nd.op, ast.Mult) and ((l_str and rid in int_n) or (r_str and lid in int_n)):
+                s_nd, m_nd, s_first = (nd.left, nd.right, True) if (l_str and rid in int_n) else (nd.right, nd.left, False); max_len[nid] = min(4096, max_len.get(id(s_nd), 0) * int_max.get(id(m_nd), 0)); cnt_c = const_n.get(id(m_nd)) if _isa(const_n.get(id(m_nd)), int) else None; pure_s = id(s_nd) not in num_n
+                if pure_s and nid not in has_ne and cnt_c is not None and (sv := const_s.get(id(s_nd))) is not None and (cnt_c <= 0 or not sv or len(sv) * cnt_c <= 4096): is_c[nid], const_s[nid], truth_v[nid] = "s", (r := _rep_seq(sv, cnt_c)), bool(r); mix_n.add(nid); absorbed.add(id(s_nd))
+                elif pure_s and nid not in has_ne and cnt_c is not None and (bv := const_b.get(id(s_nd))) is not None and (cnt_c <= 0 or not bv or len(bv) * cnt_c <= 4096): is_c[nid], const_b[nid], truth_v[nid] = "b", (rb := _rep_seq(bv, cnt_c)), bool(rb); mix_n.add(nid); absorbed.add(id(s_nd))
+                else: mult_op[nid] = (s_nd, m_nd, s_first); mix_n.add(nid); absorbed.add(id(s_nd)); ((is_c.__setitem__(nid, ct), (truth_v.__setitem__(nid, bool(truth_v[id(s_nd)] and cnt_c > 0)) if (cnt_c is not None and id(s_nd) in truth_v) else None)) if (pure_s and (ct := is_c.get(id(s_nd)))) else None)
         elif _isa(nd, _NE): _copy_meta(nid, id(nd.value)); ((mix_n.add(nid), absorbed.add(id(nd.value))) if (is_c.get(id(nd.value)) or id(nd.value) in mix_n) else None); (num_n.add(nid) if id(nd.value) in num_n else None); ((int_n.add(nid), int_max.__setitem__(nid, int_max.get(id(nd.value), 0))) if id(nd.value) in int_n else None); (tup_n.add(nid) if id(nd.value) in tup_n else None)
         elif _isa(nd, (_I, _BO)):
             if _isa(nd, _I): tv = truth_v.get(id(nd.test)); chs, force_tv = ([nd.body] if tv is True else ([nd.orelse] if tv is False else [nd.body, nd.orelse])), None
@@ -119,27 +122,49 @@ def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], ph
             def _fork(items: list[tuple[Any, dict[str, bool]]], ij: int) -> None:
                 nonlocal env, n_sp, trunc; [(active.append(([*st, (it_, ij)], list(runs), list(chunks), list(nds), esc, rct, lead_ok, saw_any, saw_cut, dict(ev_), _cp_fst(f_st))), (n_sp := n_sp + 1), bud.__setitem__(0, bud[0] + 1)) if (n_sp < 32 and bud[0] < 64) else (trunc := True) for it_, ev_ in items[1:]]; env = dict(items[0][1]); st.append((items[0][0], ij))
             _fmt_one = lambda rv, sp_s, cv_, is_ni: ((_sc._fmt_val(rv[: cs[2]], sp_s, cv_) if ((cs := (_sc._fmt_spec_check(sp_s, True) if cv_ in (-1, 115) else (0, 0, None)))[0] == 1 and cs[2] is not None) else (None, True)) if ((not is_ni) and len(rv) > 4096) else _sc._fmt_val(rv, sp_s, cv_))
-            def _tr_smp(smp: str, opfx: str) -> None:
-                nonlocal trunc; trunc = True; _add_ts(smp); (_add_ts(opfx + smp[:256]) if opfx else None)
+            def _tr_smp(smp: str, opfx: str) -> None: nonlocal trunc; trunc = True; _add_ts(smp); (_add_ts(opfx + smp[:256]) if opfx else None)
             while st:
                 cur, ij = st.pop()
                 if cur is None: (_cut() if rct == "b" else None)
                 elif _isa(cur, tuple) and cur[0] == "BIND": tv_b = _btv(cur[2], env) if _isa(cur[2], ast.AST) else cur[2]; (_env_set(env, cur[1], tv_b) if tv_b is not None else env.pop(cur[1], None))
                 elif _isa(cur, tuple) and cur[0] == "n": (_cut() if rct else None); lead_ok, saw_any, rct = (not saw_any), True, "n"; chunks.append(cur[1]); nds.append(cur[2])
                 elif _isa(cur, tuple) and cur[0] in ("END_FMT", "END_MULT", "END_UN"):
-                    tag, arg, fnd = cur; is_n_in = (rct == "n" and len(chunks) == 1); raw_v = chunks[0] if is_n_in else "".join(chunks); ok_s, ct_in = (lead_ok and not saw_cut and not runs and ((rct in ("s", "n")) if tag == "END_FMT" else ((rct == "n" and is_n_in) if tag == "END_UN" else (rct in ("s", "b"))))), rct; in_r, in_c = runs, chunks; opfx = "".join(str(x) for x in f_st[-1][1][-4:])[-64:] if f_st else ""; runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut = f_st.pop()
-                    if not ok_s: ((tag != "END_UN") and ([_add_ts("".join(str(x) for x in c)) for c, _, _ in in_r], (_add_ts(raw_v) if (in_c and ct_in == "s" and _isa(raw_v, str)) else None))); _cut(); saw_any = True
+                    tag, arg, fnd = cur; is_n_in = (rct == "n" and len(chunks) == 1); raw_v = chunks[0] if is_n_in else "".join(chunks); ok_s, ct_in = (lead_ok and not saw_cut and not runs and ((rct in ("s", "n")) if tag == "END_FMT" else ((rct == "n" and is_n_in) if tag == "END_UN" else (rct in ("s", "b") or (rct == "n" and is_n_in and id(fnd) in num_n))))), rct; in_r, in_c, in_ns, in_es, in_lk = runs, chunks, nds, esc, lead_ok; opfx = "".join(_safe_samp(x) for x in f_st[-1][1][-4:])[-64:] if f_st else ""; runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut = f_st.pop()
+                    if not ok_s:
+                        _cut(); saw_pres = ((tag == "END_MULT" and not (_isa(arg, int) and arg <= 0) and not (_isa(arg, ast.AST) and _isa(const_n.get(id(arg)), int) and const_n[id(arg)] <= 0)) or (tag == "END_FMT" and _isa(arg[0], str) and arg[1] in (-1, 115) and ((cs_p := _sc._fmt_spec_check(arg[0], True))[2] is None or cs_p[2] >= 20)))
+                        if tag != "END_UN":
+                            [_add_ts("".join(_safe_samp(x) for x in c)) for c, _, _ in in_r]; (_add_ts(raw_v) if (in_c and ct_in == "s" and _isa(raw_v, str)) else None)
+                            if saw_pres:
+                                if (not saw_any) and in_lk and in_r: lead_ok = True
+                                runs.extend(in_r)
+                                if in_c and ct_in in ("s", "b"): runs.append((in_c, in_ns, in_es))
+                        saw_any = True
                     elif tag == "END_UN": (_cut() if rct else None); lead_ok, saw_any, rct = (not saw_any), True, "n"; chunks.append(-raw_v if arg else +raw_v); nds.append(fnd)
                     elif tag == "END_MULT":
-                        if _isa(arg, int): (st.append(((ct_in, [_rep_seq(raw_v, arg)], fnd, True), ij)) if (arg <= 0 or not raw_v or len(raw_v) * arg <= 4096) else (_tr_smp(_rep_s(raw_v, arg), opfx), _cut(), (saw_any := True)))
-                        else: ibrs, itr, _ = _runs(arg, env, 2, bud, tsamps); trunc = trunc or itr; ivs_ = [(iv, ev_i) for s_rs, _, ev_i, s_f in ibrs if s_f and len(s_rs[0][0]) == 1 and _isa(iv := s_rs[0][0][0], int)]; cm = []; [cm.append(((ct_in, [_rep_seq(raw_v, iv)], fnd, True), ev_i)) if (iv <= 0 or not raw_v or len(raw_v) * iv <= 4096) else _tr_smp(_rep_s(raw_v, iv), opfx) for iv, ev_i in ivs_]; (_fork(cm, ij) if cm else (_cut(), (saw_any := True)))
+                        def _m_step(iv_: int) -> tuple[Any, bool]:
+                            if ct_in == "n": nv_, ov_ = _num_bin(ast.Mult(), raw_v, iv_); (_tr_smp(_safe_samp(raw_v), opfx) if ov_ else None); return (("n", nv_, fnd), False) if nv_ is not None else (None, ov_)
+                            if iv_ <= 0 or not raw_v or len(raw_v) * iv_ <= 4096: return ((ct_in, [_rep_seq(raw_v, iv_)], fnd, True), False)
+                            _tr_smp(_rep_s(raw_v, iv_), opfx); return None, True
+                        if _isa(arg, int): it_m, _ = _m_step(arg); (st.append((it_m, ij)) if it_m is not None else (_cut(), (saw_any := True)))
+                        else: ibrs, itr, _ = _runs(arg, env, 2, bud, tsamps); trunc = trunc or itr; ivs_ = [(iv, ev_i) for s_rs, _, ev_i, s_f in ibrs if s_f and len(s_rs[0][0]) == 1 and _isa(iv := s_rs[0][0][0], int)]; cm = [(it_m, ev_i) for iv, ev_i in ivs_ if (it_m := _m_step(iv)[0]) is not None]; (_fork(cm, ij) if cm else (_cut(), (saw_any := True)))
                     else:
                         sp_a, cv_, _ = arg
-                        if _isa(sp_a, str): fs_, tr_f = _fmt_one(raw_v, sp_a, cv_, is_n_in); (_tr_smp(str(raw_v)[:256], opfx) if tr_f else None); (st.append((("s", [fs_], fnd, True), 1)) if fs_ is not None else (_cut(), (saw_any := True)))
-                        else: sbrs, str_, _ = _runs(sp_a, env, 1, bud, tsamps); trunc = trunc or str_; fms = [(_fmt_one(raw_v, "".join(s_rs[0][0]), cv_, is_n_in), s_ev) for s_rs, _, s_ev, s_f in sbrs if s_f]; (_tr_smp(str(raw_v)[:256], opfx) if any(fr_[1] for fr_, _ in fms) else None); cs = [(("s", [fr_[0]], fnd, True), s_ev) for fr_, s_ev in fms if fr_[0] is not None]; (_fork(cs, 1) if cs else (_cut(), (saw_any := True)))
+                        if _isa(sp_a, str): fs_, tr_f = _fmt_one(raw_v, sp_a, cv_, is_n_in); (_tr_smp(_safe_samp(raw_v), opfx) if tr_f else None); (st.append((("s", [fs_], fnd, True), 1)) if fs_ is not None else (_cut(), (saw_any := True)))
+                        else: sbrs, str_, _ = _runs(sp_a, env, 1, bud, tsamps); trunc = trunc or str_; fms = [(_fmt_one(raw_v, "".join(s_rs[0][0]), cv_, is_n_in), s_ev) for s_rs, _, s_ev, s_f in sbrs if s_f]; (_tr_smp(_safe_samp(raw_v), opfx) if any(fr_[1] for fr_, _ in fms) else None); cs = [(("s", [fr_[0]], fnd, True), s_ev) for fr_, s_ev in fms if fr_[0] is not None]; (_fork(cs, 1) if cs else (_cut(), (saw_any := True)))
                 elif ij in (2, 3) and id(cur) in const_n and id(cur) not in has_ne: (_cut() if rct else None); lead_ok, saw_any, rct = (not saw_any), True, "n"; chunks.append(const_n[id(cur)]); nds.append(cur)
                 elif ij in (2, 3) and _isa(cur, _U) and _isa(cur.op, (ast.UAdd, ast.USub)) and id(cur) in num_n: _push_f(); st.extend(((("END_UN", _isa(cur.op, ast.USub), cur), ij), (cur.operand, 2)))
-                elif ij in (2, 3) and _isa(cur, _B) and _isa(cur.op, _NUM_OPS) and id(cur) in num_n:
+                elif ij == 3 and _isa(cur, _B) and _isa(cur.op, ast.Add) and id(cur) in num_n and id(cur) in mix_n:
+                    lbrs, ltr, _ = _runs(cur.left, env, 3, bud, tsamps); trunc = trunc or ltr; cm_a = []
+                    for s_rs, _, ev_l, s_f in lbrs:
+                        if not s_f: continue
+                        l_is_n = (len(s_rs[0][0]) == 1 and _isa(s_rs[0][0][0], (int, float))); lv = s_rs[0][0][0] if l_is_n else "".join(s_rs[0][0]); rbrs, rtr, _ = _runs(cur.right, ev_l, 3, bud, tsamps); trunc = trunc or rtr
+                        for r_rs, _, ev_r, r_f in rbrs:
+                            if not r_f: continue
+                            r_is_n = (len(r_rs[0][0]) == 1 and _isa(r_rs[0][0][0], (int, float))); rv = r_rs[0][0][0] if r_is_n else "".join(r_rs[0][0])
+                            if l_is_n and r_is_n: nv_, ov_ = _num_bin(cur.op, lv, rv); trunc = trunc or ov_; (cm_a.append((("n", nv_, cur), ev_r)) if nv_ is not None else None)
+                            elif (not l_is_n) and (not r_is_n): (cm_a.append((("s", [lv + rv], cur, True), ev_r)) if len(lv) + len(rv) <= 4096 else _tr_smp((lv + rv)[:512], ""))
+                    (_fork(cm_a, ij) if cm_a else (_cut(), (saw_any := True)))
+                elif (ij == 2 or (ij == 3 and id(cur) not in mix_n)) and _isa(cur, _B) and _isa(cur.op, _NUM_OPS) and id(cur) in num_n:
                     lbrs, ltr, _ = _runs(cur.left, env, 2, bud, tsamps); trunc = trunc or ltr; cnb = []
                     for s_rs, _, ev_l, s_f in lbrs:
                         if s_f and len(s_rs[0][0]) == 1 and _isa(lv := s_rs[0][0][0], (int, float)):

@@ -1,4 +1,4 @@
-"""v8.28.2 audit v33-v40 regressions + linear scaling."""
+"""v8.28.2 audit v33-v41 regressions + linear scaling."""
 from __future__ import annotations
 import ast, builtins, io, json, re, subprocess, sys, time, tokenize, tracemalloc  # noqa: E401
 from pathlib import Path
@@ -7,7 +7,7 @@ import pytest
 sys.dont_write_bytecode = True
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path: sys.path.insert(0, str(SCRIPTS))
-import rds_cli, rds_repo_audit as au, rds_repo_pyast as pa, rds_repo_pysec as ps, rds_repo_pyunp as pu, rds_repo_scrub as sc  # noqa: E401, E402
+import rds_cli, rds_repo_audit as au, rds_repo_pyarg as pg, rds_repo_pyast as pa, rds_repo_pysec as ps, rds_repo_pyunp as pu, rds_repo_scrub as sc  # noqa: E401, E402
 
 _P, _AA, _PA, _SW = "ArgumentParser", "add_argument", "parse_args", "try: pass\nexcept Exception: pass\n"
 _AP0 = f"from argparse import {_P}\ndef build():\n"
@@ -41,7 +41,8 @@ def _lin(mp, fn, ns, *, ms_=2.35, r4=6.0):
         finally: tracemalloc.stop()
         pks.append(pk_)
     for m_ in (ps, pu): mp.setattr(m_, "list", _cl, raising=False); mp.setattr(m_, "dict", _cd, raising=False)
-    mp.setattr(pa, "set", _CS, raising=False); res = []
+    for m_ in (pa, pg): mp.setattr(m_, "set", _CS, raising=False)
+    res = []
     def _tr(f, ev, a):
         if ev == "line": w[0] += 1
         return _tr
@@ -62,7 +63,7 @@ def _lin(mp, fn, ns, *, ms_=2.35, r4=6.0):
 
 def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
     assert callable(ps.py_concat_secret_lines) and callable(pa._scan_python_ast)
-    mp, tp, hk, bp, q24, tok, q20, rd, b, g, e7 = monkeypatch, tmp_path, "Authoriz" + "ation", "Be" + "arer ", "Q" * 24, "AbCd", "QWERTYUIOPASDFGHJKLZ", "<REDACTED_SECRET>", "Basic ", "guide", "E       "
+    mp, tp, hk, bp, q24, tok, q20, rd, b, g, e7, sk_p = monkeypatch, tmp_path, "Authoriz" + "ation", "Be" + "arer ", "Q" * 24, "AbCd", "QWERTYUIOPASDFGHJKLZ", "<REDACTED_SECRET>", "Basic ", "guide", "E       ", "s" + "k-"
     hl, q24s, j6 = hk.lower(), q20 + "XCVB", lambda pat: " + ".join(pat % v for v in "abcdef")
     sp6, or6, ab6, bc6, bb6, x6 = j6('(" " if %s else "")'), j6('(%s or "")'), j6('("a" if %s else "b")'), j6('("a" if %s else "bc")'), j6('("a" if %s else "bbbb")'), j6("('x' if %s else '')")
     ne, hd, unp, kf = (lambda m: f'flag = True\nkey = ("sk-" if flag else "") + {m} + ("" if flag else "{q20}")\n'), (lambda v, k='"X"': f'h = {{("{hk}" if flag else {k}): {v}}}\n'), (lambda xs, l: f'xs = {xs}\n{l} = (*xs, "{bp}{tok}", *xs)\n'), (lambda e, sp: 'key = f"sk-{' + e + ':' + sp + '}"\n')
@@ -92,6 +93,12 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         (f'f, h = False, {{}}\nf, h["{hk}" if f else "X"] = ((True, "{bp}{tok}") if not f else (False, ""))\n', tok),
         (f'f, h = False, {{}}\nf = h["{hk}" if f else "X"] = ("{bp}{tok}" if not f else "")\n', tok),
         (f'f = True\n{hl}, = ((*(() if (f := False) else ()), "" if f else "{bp}{tok}") if f else ("",))\n', tok),
+        ('flag = True\nx = f"sk-{(\'QWERTYUIOP\' if flag else 1) * 2}"\n', "QWERTYUIOP"),
+        ('flag = True\nx = f"sk-{2 * (\'QWERTYUIOP\' if flag else 1)}"\n', "QWERTYUIOP"),
+        ('flag = True\nx = f"sk-{(\'QWERTYUIOP\' if flag else 1) + (\'ASDFGHJKLZ\' if flag else 2)}"\n', "QWERTYUIOP"),
+        ('x = f"sk-{\'Q\' * 20}{None}" * 2\n', "'Q' * 20"),
+        (f'h = {{}}\nh["{hk}" if f else "X"], _ = (f := ("{bp}{tok}", (f := False)))\n', tok),
+        (r'x = {"%41uthorization": "Be\u0061rer ' + tok + '"}\n', tok),
     )):
         rp, pk = tp / f"p{i}", tp / f"p{i}.md"; _wr(rp / "d.py", src + _SW + "SAFE_NEIGHBOR_MARKER = 1\n"); rep = au.run_repo_audit(rp, pack_out=pk)
         md = pk.read_text(encoding="utf-8"); assert not rep["ok"] and any(d["code"] == "SECRET-TOKEN-LEAK" for d in rep["confirmed"]) and "SAFE_NEIGHBOR_MARKER" in md and rd in md, (i, src); _a4(rep, pk, mk)
@@ -114,7 +121,13 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         f'f, h = False, {{}}\nf, h["{hk}" if not f else "X"] = ((True, "{bp}{tok}") if not f else (False, ""))\n',
         f'f, h = False, {{}}\nf = h["{hk}" if not f else "X"] = ("{bp}{tok}" if not f else "")\n',
         f'x, *{hl} = ((f := ""),)\n',
+        f'h = {{}}\nh["{hk}" if not f else "X"], _ = (f := ("{bp}{tok}", (f := False)))\n',
+        f'h = {{}}\nf, _ = x, h["{hk}" if f else "X"] = (False, "{bp}{tok}")\n',
+        'x = f"sk-{\'Q\' * 20}{None}" * 0\n',
     ): assert sc.secret_lines_in_text(safe) == set(), safe
+    assert sc.scrub_secrets(f"{bp}QWERTYUIOPA7TAIL") == (rd, 1)
+    j6s = r'{"%41uthorization":"Be\u0061rer ' + tok + '"}'
+    assert sc.secret_lines_in_text(j6s) == {1} and tok not in sc.scrub_secrets(j6s)[0]
     p03 = f"{hl}, other = (" + "".join(f"(0, 0) if f{i} else " for i in range(16)) + f'\n("{bp}{tok}", 0))\n'
     for tn, tsrc, tmk in (
         ("tr", f'x = "sk-" + {bb6}\n', "bbbb"), ("tr5", f'x = "s" + "k-" + {bb6}\n', "bbbb"),
@@ -126,6 +139,7 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         ("trun", 'x = "\u00e9s" + "k-" * 4097\n', "4097"), ("trst", f'{hl}, = (*(("{bp}{tok}",) if flag else ()),)\n', tok),
         ("trc1", f'x = f"{{115:c}}k-{q20}" * 200\n', q20), ("trc2", f'x = 200 * f"{{115:c}}k-{q20}"\n', q20),
         ("trpc2", f'x = "%7" + "3" + "k-" + 205 * "{q20}"\n', q20),
+        ("trhx", f'x = f"{sk_p}{{0x' + 'f' * 4097 + ':x}"\n', "fffff"),
     ):
         rt, pt = tp / tn, tp / f"{tn}.md"; _wr(rt / "t.py", tsrc + _SW + "SAFE_NEIGHBOR_MARKER = 1\n"); rep_t = au.run_repo_audit(rt, pack_out=pt)
         mdt = pt.read_text(encoding="utf-8"); assert rep_t["ok"] and not rep_t["confirmed"] and any(s["code"] == "TRUNCATED-SECRET-EXPRESSION" for s in rep_t["suspicions"]) and "SAFE_NEIGHBOR_MARKER" in mdt and rd in mdt and tmk not in mdt, (tn, rep_t)
@@ -156,6 +170,9 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         ("iret.py", f"from argparse import {_P}\ndef build(flag):\n    p = {_P}()\n    if flag: p.{_AA}('--late'); return\n    ns = p.{_PA}([])\n"),
         ("wret.py", f"from argparse import {_P}\nfrom contextlib import nullcontext\ndef build(flag):\n    p = {_P}()\n    if flag:\n        with nullcontext(): p.{_AA}('--late'); return\n    ns = p.{_PA}([])\n"),
         ("trf.py", f"{_AP0}    p = {_P}(); p.{_AA}('--width')\n    try: ns = p.{_PA}([]); return\n    finally: return ns.width\n"),
+        ("wsr.py", _AP + "    with suppress(ZeroDivisionError):\n        return 1 // 0\n    return ns.width\n"),
+        ("frt.py", f"from argparse import {_P}\ndef build(xs):\n    p = {_P}()\n    for _ in xs:\n        p.{_AA}('--late')\n        return\n    ns = p.{_PA}([])\n    return 0\n"),
+        ("frd.py", f"from argparse import {_P}\ndef build(xs):\n    p = {_P}()\n    for _ in xs:\n        p.{_AA}('--dead')\n        ns = p.{_PA}([])\n    return 0\n"),
         ("l.py", _AP + f"    p2 = {_P}(); p2.{_AA}('--dead')\n    b = p2.{_PA}([]); c = b\n    for _ in range(3): a = b; b = c; c = ns\n    return a.width\n"), ("n.py", _AP + "    ns: object; return ns.width\n"),
         ("po.py", pfx + f"    p.{_AA}('-w', '++width')\n    p.{_AA}('++dead')\n    ns = p.{_PA}([]); return ns.width\n"), ("ps.py", pfx + f"    c = p.add_subparsers().add_parser('go'); c.{_AA}('-w', '-+width')\n    c.{_AA}('--dead')\n    ns = p.{_PA}(['go']); return ns.w\n"),
         ("gp.py", _AP0 + f"    p = {_P}(); g = p.add_argument_group('g', prefix_chars='-+'); g.{_AA}('-w', '++width')\n    g.{_AA}('++dead')\n    ns = p.{_PA}([]); return ns.width\n"),
@@ -163,17 +180,18 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         ("pd.py", pfx + f"    p.{_AA}('-w', '++dead'); ns = p.{_PA}([]); return 0\n"), ("ir.py", _AP0 + f"    a = {_P}(); b = {_P}(); a.{_AA}('--w'); b.{_AA}('--w')\n    if True: ns = a.{_PA}([]); ns = b.{_PA}([]); return ns.w\n"),
         ("mm.py", _AP + "    def f():\n        match {}:\n            case {**ns}: return ns\n    return f()\n"), ("lv.py", _AP0 + f"    def vars(): return 0\n    p = {_P}(); p.{_AA}('--w'); ns = p.{_PA}([]); return vars()\n"),
     ): _wr(rap / fn, s)
-    exp = [("ann.py", 4, "dead"), ("gp.py", 4, "dead"), ("ir.py", 3, "w"), ("l.py", 5, "dead"), ("lv.py", 4, "w"), ("mm.py", 4, "width"), ("mx.py", 4, "dead"), ("pd.py", 4, "dead"), ("po.py", 5, "dead"), ("ps.py", 5, "dead"), ("wov.py", 5, "dead")]
+    exp = [("ann.py", 4, "dead"), ("frd.py", 5, "dead"), ("gp.py", 4, "dead"), ("ir.py", 3, "w"), ("l.py", 5, "dead"), ("lv.py", 4, "w"), ("mm.py", 4, "width"), ("mx.py", 4, "dead"), ("pd.py", 4, "dead"), ("po.py", 5, "dead"), ("ps.py", 5, "dead"), ("wov.py", 5, "dead")]
     if sys.version_info >= (3, 12):
         _wr(rap / "pf.py", _AP + "    def f[ns](x: ns): return x\n    return f(1)\n"); _wr(rap / "pc.py", _AP + "    class B[ns](list[ns]): x: ns\n    return B\n"); exp.extend([("pc.py", 4, "width"), ("pf.py", 4, "width")])
     assert sorted((d["path"], d["line"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(rap)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG") == sorted(exp)
     assert not sc.has_secret_raw(json.dumps(sc.scrub_json_obj({hk: f"{bp}{tok}"})))
     assert not sc.has_secret_raw(json.dumps(sc.scrub_json_obj({"%41uthorization": f"{bp}{tok}"})))
-    xp = tp / "empty_ts.xml"; xp.write_text('<testsuite tests="1"/>', encoding="utf-8")
-    with pytest.raises(ValueError): au._junit_counts(xp)
+    for bad_x in ('<testsuite tests="1"/>', '<testsuite tests="1"><testcase name="t"><failurex/></testcase></testsuite>'):
+        xp = tp / "empty_ts.xml"; xp.write_text(bad_x, encoding="utf-8")
+        with pytest.raises(ValueError): au._junit_counts(xp)
     for raw, w in (("[A](<a 'b.md>) [B](m.md)", ["a 'b.md", "m.md"]), ("[A](<u) [B](<m.md>)", ["m.md"]), ("[A](<b > [B](<m.md>)", ["m.md"]), ('[A](<b> "[B](<m.md>)', ["m.md"]), ('[A](<m.md>"t")', []), ('[A](<a> "oops [B](<b.md> "t")', ["b.md"]), ('[A](<a> (oops [B](<b.md> "t"))', ["b.md"]), ('[A](a "oops [B](b.md)', ["b.md"]), ('[A](a "oops [B](b.md "t")', ["b.md"]), ("[A](a[B](b.md)", ["b.md"]), (r"\[x](a.md) \\[y](b.md)", ["b.md"]), (r"[x\](a.md) [y\\](b.md)", ["b.md"])): assert sc.iter_md_links(raw) == w
-    rmd = tp / "md"; _wr(rmd / "README.md", "    [ind](i0.md)\n\n\\[esc](i1.md)\n\n> ~~~\n> > ~~~\n> [x](a.md)\n> ~~~\n> [r](b.md)\n>\t~~~\n> [t](c.md)\n>\t~~~\n> - ~~~\n>   [l](d.md)\n>   ~~~\n> - ~~~\n>   [i](e.md)\n> [o](f.md)\n- ~~~\n  > text\n  [x](g.md)\n  ~~~\n> [ok](h.md)\n- > ~~~\n  > [x](i.md)\n  > ~~~\n``[x](j.md)``\n[x]`lit`(j2.md)\n\n`ml\n[x](j3.md)`\n\nPara\n    [cont](k0.md)\n\n[end](k.md)\n")
-    rm = au.run_repo_audit(rmd); assert [(d["code"], d["line"]) for d in rm["confirmed"] if d["code"] == "BROKEN-DOC-LINK"] == [("BROKEN-DOC-LINK", 9), ("BROKEN-DOC-LINK", 18), ("BROKEN-DOC-LINK", 23), ("BROKEN-DOC-LINK", 34), ("BROKEN-DOC-LINK", 36)] and any("single-expression" in u for u in rm["unchecked"])
+    rmd = tp / "md"; _wr(rmd / "README.md", "    [ind](i0.md)\n\n\\[esc](i1.md)\n\n> Example\n>\n>     [bq_ind](i2.md)\n\n-     [lst_ind](i3.md)\n\n> ~~~\n> > ~~~\n> [x](a.md)\n> ~~~\n> [r](b.md)\n>\t~~~\n> [t](c.md)\n>\t~~~\n> - ~~~\n>   [l](d.md)\n>   ~~~\n> - ~~~\n>   [i](e.md)\n> [o](f.md)\n- ~~~\n  > text\n  [x](g.md)\n  ~~~\n> [ok](h.md)\n- > ~~~\n  > [x](i.md)\n  > ~~~\n``[x](j.md)``\n[x]`lit`(j2.md)\n\n`ml\n[x](j3.md)`\n\nPara\n    [cont](k0.md)\n\n[end](k.md)\n")
+    rm = au.run_repo_audit(rmd); assert [(d["code"], d["line"]) for d in rm["confirmed"] if d["code"] == "BROKEN-DOC-LINK"] == [("BROKEN-DOC-LINK", 15), ("BROKEN-DOC-LINK", 24), ("BROKEN-DOC-LINK", 29), ("BROKEN-DOC-LINK", 40), ("BROKEN-DOC-LINK", 42)] and any("single-expression" in u for u in rm["unchecked"])
     ff = "try: pass\n\f\f\fexcept Exception: pass\n"; assert _ast("d.py", ff)[1][0]["line"] == 5 and "except Exception" in au.rds_repo_pack._snippet(tp, "d.py", 5, text_cache={"d.py": ff})[0]
     assert [d["code"] for d in _ast("parity.py", "def check_parity(a, b):\n    if a.requires_grad == True and b.requires_grad == True: a.backward(); b.backward()\n")[1]] == ["PARITY-SILENT-DETACH-SKIP"]
     for p_, s_, st_, w_ in (("s.py", "def f():\n    import p\n    return p\n", {"s", "p"}, ["p"]), ("k/c.py", "def f():\n    from . import h\n    return h\n", {"c", "h"}, ["h"]), ("k/c.py", "from .m import h\n", {"c", "m", "h"}, ["m"])): assert _ast(p_, s_, st_)[2] == w_
@@ -195,6 +213,8 @@ def test_v36_linear_scaling(monkeypatch, tmp_path):
         (lambda n: pcs(f"{hl}, *b = " * n + f'["{bp}{tok}", "' + "\u2028" * n + '"]\n'), n1, {}), (lambda n: pcs(f"{hl}, *b = " * n + "['x', 'y'," + "*xs," * n + "]\n"), n1, {}),
         (lambda n: pcs(f"{hl}," * n + "= ((f := '')," + "0," * (n - 1) + ")\n"), n2, {}),
         (lambda n: pcs(f'h["{hk}"], ' * n + "= ((f := '')," + "0," * (n - 1) + ")\n"), n2, {}),
+        (lambda n: pcs("h = {}\n" + f'h["{hk}"],' * n + " = (" + f'(f := "{bp}{tok}"),' * n + ")\n"), n2, {}),
+        (lambda n: _ast("tf.py", _AP + "    try:\n" + jn("        v%d = ns\n", n) + "    except ValueError: pass\n" * n + "    return ns.width\n"), n1, {}),
         (lambda n: pcs(f'h["{hk}"] = ' * n + f'f"{bp}' + "{'Q'}" * n + '"\n'), (16, 32, 64), {}), (lambda n: pcs('x = "a" + (' + " or ".join(f"v{i}" for i in range(n)) + ' or "")\n'), n1, {}),
         (lambda n: pcs("x = " + " + ".join(f'(v{i} or "")' for i in range(n)) + "\n"), n2, {}), (lambda n: pcs("x = " + "'a' if False else " * n + "'b'\n"), n1, {}),
         (lambda n: pcs('x = f"' + jn("{'' if v%d else ''}", n) + '"\n'), n2, {}),
@@ -210,7 +230,7 @@ def test_v36_linear_scaling(monkeypatch, tmp_path):
     with pytest.raises(AssertionError): _lin(monkeypatch, lambda n: "x" * (n * n), (256, 512, 1024))
     if sys.version_info >= (3, 12): _lin(monkeypatch, lambda n: _ast("cl.py", _AP + "    class B:\n" + jn("        def m%d[T](self): pass\n", n)), n1)
     FS, FM, FE = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "FSTRING_END", -1)
-    for fp in (Path(__file__), *(SCRIPTS / f for f in ("rds_repo_scrub.py", "rds_repo_pysec.py", "rds_repo_pyunp.py", "rds_repo_pack.py", "rds_repo_pyast.py", "rds_repo_audit.py", "rds_cli.py"))):
+    for fp in (Path(__file__), *(SCRIPTS / f for f in ("rds_repo_scrub.py", "rds_repo_pysec.py", "rds_repo_pyunp.py", "rds_repo_pack.py", "rds_repo_pyast.py", "rds_repo_pyarg.py", "rds_repo_audit.py", "rds_cli.py"))):
         txt = fp.read_text(encoding="utf-8"); ast.parse(txt, str(fp), feature_version=(3, 11)); compile(txt, str(fp), "exec"); q_stk = []
         for tk in tokenize.generate_tokens(io.StringIO(txt).readline):
             if tk.type == FS:

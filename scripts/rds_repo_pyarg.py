@@ -1,0 +1,204 @@
+"""Python AST argparse unused-flag control-flow analyzer (stdlib only; companion to rds_repo_pyast)."""
+from __future__ import annotations
+import ast, bisect, re, sys  # noqa: E401
+from collections import defaultdict; from pathlib import Path; from typing import Any; sys.dont_write_bytecode = True  # noqa: E401, E702
+if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path: sys.path.insert(0, _HERE)
+import rds_repo_scrub as _sc  # noqa: E402
+_LEGACY_HELP_RE = re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|ignored|unused)\b", re.I)
+_PARSE_METHODS, _KNOWN_METHODS, _GRP_METHODS = frozenset({"parse_args", "parse_known_args", "parse_intermixed_args", "parse_known_intermixed_args"}), frozenset({"parse_known_args", "parse_known_intermixed_args"}), frozenset({"add_argument_group", "add_mutually_exclusive_group"})
+_COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_COMPS)
+_BIND_N = (ast.ExceptHandler, getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()), getattr(ast, "MatchMapping", ()))
+_LOOP_ST, _TRY_ST, _MATCH_ST = (ast.For, ast.AsyncFor, ast.While), (ast.Try, getattr(ast, "TryStar", ())), getattr(ast, "Match", ())
+_isa, _has_real_secret = isinstance, _sc.has_secret_raw
+_f, _disp_id, _bind_nm = (lambda cd, p, ln, msg: {"code": cd, "path": p, "line": ln, "message": msg}), (lambda s: "<REDACTED_SECRET>" if _has_real_secret(s, is_test=False) else s), (lambda n: getattr(n, "name", None) or getattr(n, "rest", None))
+_fn_param_names = lambda a: {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs)} | ({a.vararg.arg} if a.vararg else set()) | ({a.kwarg.arg} if a.kwarg else set())
+
+
+def _extract_argparse_dest(call: ast.Call, text: str = "", sec_lines: set[int] | None = None, ln_idx: tuple[list[int], list[int]] | None = None, sec_sorted: list[int] | None = None, pfx: str = "-") -> tuple[str, bool] | None:
+    if any(kw.arg is None for kw in call.keywords) or any(not (_isa(a, ast.Constant) and _isa(a.value, str)) for a in call.args): return None
+    kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}; act, h_kw = kws.get("action"), kws.get("help")
+    if (_isa(act, ast.Constant) and str(act.value) in ("help", "version")) or (_isa(h_kw, ast.Constant) and _isa(h_kw.value, str) and _LEGACY_HELP_RE.search(h_kw.value)): return None
+    raw_opts, end_ln = [a.value for a in call.args if _isa(a, ast.Constant) and _isa(a.value, str)], (getattr(call, "end_lineno", None) or call.lineno)
+    lo, hi = _sc.phys_to_sp_bounds(text, call.lineno, end_ln, idx=ln_idx) if (sec_lines and text) else (call.lineno, end_ln)
+    in_sec_ln = bool(sec_lines) and ((bisect.bisect_left(sec_sorted, lo) < bisect.bisect_right(sec_sorted, hi)) if sec_sorted is not None else any(lo <= ln <= hi for ln in sec_lines))
+    if "dest" in kws: return ((dest := dk.value.strip()), (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*raw_opts, dest)))) if (_isa(dk := kws["dest"], ast.Constant) and _isa(dk.value, str) and dk.value.strip()) else None
+    if not (opt_names := [o for o in raw_opts if o and o[0] in pfx]): return None
+    dest = next((o for o in opt_names if len(o) > 1 and o[1] in pfx), opt_names[0]).lstrip(pfx).replace("-", "_")
+    return dest, (in_sec_ln or any(_has_real_secret(s, is_test=False) for s in (*opt_names, dest)))
+
+
+def scan_unused_argparse(rel: str, text: str, fns: list[ast.AST], mod_bm: set[str], mod_bf: set[str], eff_sec: set[int], ln_idx: tuple[list[int], list[int]] | None, sec_sorted: list[int] | None, _sp_pos, helpers: tuple[Any, ...]) -> list[dict[str, Any]]:
+    _walk_scope, _tgt_names, _collect_bi, _nested_free = helpers
+    conf: list[dict[str, Any]] = []
+    for fn in fns:
+        sub_scopes: list[ast.AST] = []; snodes = list(_walk_scope(fn, sub_scopes))
+        fn_sh = _fn_param_names(fn.args) | {n.name for n in sub_scopes if _isa(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))} | {nm for n in snodes if _isa(n, _BIND_N) and _isa((nm := _bind_nm(n)), str)}
+        fn_bm, fn_bf = (mod_bm, set(), set(fn_sh)), (mod_bf, set(), set(fn_sh)); dyn_bi, add_m, add_f = _collect_bi(snodes, fn_bm, fn_bf, chk_dyn=True)
+        flag_defs, parse_calls, tr_c, tr_b, ctor_p, safe_st, grp_p, sub_p, child_p, parsed_p, pfx_m, dyn_p, dyn = [], [], set(), set(), set(), set(), {}, {}, {}, set(), {}, set(), dyn_bi
+        def _reg_pfx(call: ast.Call, tn: str) -> None:
+            if len(call.args) >= 7 or any(_isa(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords): dyn_p.add(tn); return
+            [(pfx_m.__setitem__(tn, kw.value.value) if (_isa(kw.value, ast.Constant) and _isa(kw.value.value, str) and kw.value.value) else dyn_p.add(tn)) for kw in call.keywords if kw.arg == "prefix_chars"]
+        for n in snodes:
+            if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Call) and len(raw_ts := (n.targets if _isa(n, ast.Assign) else [n.target])) == 1 and _isa(tgt := raw_ts[0], ast.Name):
+                fn_c, tn = n.value.func, tgt.id
+                if (_isa(fn_c, ast.Name) and fn_c.id == "ArgumentParser") or (_isa(fn_c, ast.Attribute) and fn_c.attr == "ArgumentParser"): ctor_p.add(tn); safe_st.add(id(tgt)); _reg_pfx(n.value, tn)
+                elif _isa(fn_c, ast.Attribute) and fn_c.attr in _GRP_METHODS and _isa(fn_c.value, ast.Name): grp_p[tn] = fn_c.value.id; tr_b.add(id(n.value)); safe_st.add(id(tgt)); _reg_pfx(n.value, tn)
+                elif _isa(fn_c, ast.Attribute) and fn_c.attr == "add_subparsers" and _isa(fn_c.value, ast.Name): sub_p[tn] = fn_c.value.id; tr_b.add(id(n.value)); safe_st.add(id(tgt))
+                elif _isa(fn_c, ast.Attribute) and fn_c.attr == "add_parser" and (par := fn_c.value.id if _isa(fn_c.value, ast.Name) else (fn_c.value.func.value.id if _isa(fn_c.value, ast.Call) and _isa(fn_c.value.func, ast.Attribute) and fn_c.value.func.attr == "add_subparsers" and _isa(fn_c.value.func.value, ast.Name) else None)): child_p[tn] = sub_p.get(par, par); tr_b.add(id(n.value)); safe_st.add(id(tgt)); _reg_pfx(n.value, tn); (tr_b.add(id(fn_c.value)) if _isa(fn_c.value, ast.Call) else None)
+        def _groot_n(nm: str) -> str:
+            for _ in range(4): nm = grp_p.get(nm, nm)
+            return nm
+        def _gpfx(nm: str) -> str:
+            for _ in range(5):
+                if nm in pfx_m: return pfx_m[nm]
+                nm = grp_p.get(nm, nm)
+            return "-"
+        _groot, child_p = (lambda call: _groot_n(call.func.value.id) if (_isa(call.func, ast.Attribute) and _isa(call.func.value, ast.Name)) else None), {k: sub_p.get(v, v) for k, v in child_p.items()}
+        _ancs = lambda nm: (lambda out, cur: ([out.append(cur := nxt) for _ in range(4) if (nxt := child_p.get(cur)) and nxt not in out], out)[1])([nm], nm)
+        parse_asgn, arg_ids = {}, {}
+        for n in snodes:
+            if _isa(n, ast.Call) and _isa(n.func, ast.Attribute) and n.func.attr in _PARSE_METHODS:
+                parse_calls.append(n)
+                if (po := _groot(n)) is None or len(n.args) >= 2 or any(_isa(a, ast.Starred) for a in n.args) or any(kw.arg in ("namespace", None) for kw in n.keywords): dyn = True
+                else: parsed_p.add(po)
+            if _isa(n, (ast.Assign, ast.AnnAssign)) and _isa(n.value, ast.Call) and _isa(n.value.func, ast.Attribute) and n.value.func.attr in _PARSE_METHODS:
+                tr_c.add(id(n.value)); is_known, po_v, ts = n.value.func.attr in _KNOWN_METHODS, _groot(n.value), (n.targets if _isa(n, ast.Assign) else [n.target]); dyn = dyn or len(ts) > 1 or po_v is None
+                for t in ts:
+                    if _isa(t, ast.Name): dyn = dyn or is_known; (parse_asgn.__setitem__(id(n), (t.id, po_v)) if po_v else None)
+                    elif _isa(n, ast.Assign) and _isa(t, ast.Tuple) and t.elts and _isa(t.elts[0], ast.Name): dyn = dyn or (not is_known or len(t.elts) != 2 or not _isa(t.elts[1], ast.Name)); (parse_asgn.__setitem__(id(n), (t.elts[0].id, po_v)) if po_v else None)
+                    else: dyn = True
+            if _isa(n, ast.Call) and _isa(n.func, ast.Attribute) and n.func.attr == "add_argument":
+                po_a = _groot(n); pfx_a = _gpfx(n.func.value.id) if (_isa(n.func.value, ast.Name) and po_a) else "-"
+                if extracted := _extract_argparse_dest(n, text, eff_sec, ln_idx, sec_sorted, pfx=pfx_a): arg_ids[id(n)] = len(flag_defs); flag_defs.append((extracted[0], extracted[1], _sp_pos(n.lineno, n.col_offset), po_a))
+        if any(id(c) not in tr_c for c in parse_calls) or not (parse_asgn and flag_defs and parsed_p) or dyn: continue
+        var_vid, cf_vid, v_parsers, attr_vids, all_av, safe_n, nv, reg_fi, parsed_fi, unp_a, r_stk, brk_stk = {}, {}, defaultdict(set), defaultdict(set), set(), set(), 0, set(), set(), defaultdict(list), [], []
+        def _reg_add(fi: int) -> None:
+            if fi not in reg_fi: reg_fi.add(fi); (r_stk[-1].append(fi) if r_stk else None); ([unp_a[a].append(fi) for a in _ancs(flag_defs[fi][3])] if (fi not in parsed_fi and flag_defs[fi][3]) else None)
+        def _scan_reads(nodes, *, reg: bool = True) -> None:
+            nonlocal dyn
+            for x in nodes:
+                if reg and (fi := arg_ids.get(id(x))) is not None: _reg_add(fi)
+                if _isa(x, ast.Attribute) and _isa(x.value, ast.Name) and (vs := var_vid.get(x.value.id)):
+                    if x.attr == "__dict__": dyn = True; return
+                    safe_n.add(id(x.value)); (attr_vids[x.attr].update(vs) if _isa(x.ctx, ast.Load) else None)
+                elif _isa(x, ast.AugAssign) and _isa(x.target, ast.Attribute) and _isa(x.target.value, ast.Name) and (vs := var_vid.get(x.target.value.id)): attr_vids[x.target.attr].update(vs)
+            if not dyn and any(_isa(x, ast.Name) and x.id in var_vid and _isa(x.ctx, ast.Load) and id(x) not in safe_n for x in nodes): dyn = True
+        def _set_vv(k: str, val: set[int] | None, undo: list[tuple[str, set[int] | None]] | None, may_u: dict[str, set[int]] | None = None) -> None:
+            if val is not None and may_u is not None: may_u[k].update(val)
+            if val is None and k not in var_vid: return
+            (undo.append((k, var_vid.get(k))) if undo is not None else None); (var_vid.pop(k, None) if val is None else var_vid.__setitem__(k, val))
+        def _walk_stmts(stmts, undo: list[tuple[str, set[int] | None]] | None = None, may_u: dict[str, set[int]] | None = None) -> int:
+            nonlocal dyn, nv
+            def _run_br(bs, mu: dict[str, set[int]] | None = None):
+                bu: list[tuple[str, set[int] | None]] = []; ex = _walk_stmts(bs, bu, mu if mu is not None else may_u); df = {k: var_vid.get(k) for k, _ in bu}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu)]; return df, ex
+            def _join_acc(acc_u: dict[str, set[int]], acc_c: dict[str, int], n_live: int, extra_mu: dict[str, set[int]] | None = None) -> None:
+                nonlocal dyn
+                keys = (set(acc_c) | set(extra_mu)) if extra_mu else set(acc_c)
+                for k in keys:
+                    u = set(acc_u.get(k, ())) | (var_vid[k] if acc_c.get(k, 0) < n_live and k in var_vid else set()) | (extra_mu[k] if (extra_mu and k in extra_mu) else set())
+                    if len(u) > 4: dyn = True
+                    else: _set_vv(k, u if u else None, undo, may_u)
+            for st in stmts:
+                if dyn: break
+                if (pa := parse_asgn.get(id(st))) is not None: _scan_reads([st.value, *_walk_scope(st.value)]); (_scan_reads([st.annotation, *_walk_scope(st.annotation)]) if _isa(st, ast.AnnAssign) else None); vn, po_v = pa; [parsed_fi.add(fi) for fi in unp_a.pop(po_v, ()) if fi in reg_fi]; nv += 1; [_set_vv(nm, None, undo, may_u) for t in (st.targets if _isa(st, ast.Assign) else [st.target]) for nm in _tgt_names(t) if nm != vn]; _set_vv(vn, {nv}, undo, may_u); v_parsers[nv].add(po_v); all_av.add(vn)
+                elif _isa(st, (ast.Assign, ast.AnnAssign)) and _isa(st.value, ast.Name) and (vs := var_vid.get(st.value.id)) and (ts := st.targets if _isa(st, ast.Assign) else [st.target]) and all(_isa(t, ast.Name) for t in ts): (_scan_reads([st.annotation, *_walk_scope(st.annotation)]) if _isa(st, ast.AnnAssign) else None); safe_n.add(id(st.value)); [_set_vv(t.id, set(vs), undo, may_u) or all_av.add(t.id) for t in ts]
+                elif _isa(st, (ast.Assign, ast.AnnAssign, ast.Delete)):
+                    (getattr(st, "value", None) is not None and _scan_reads([st.value, *_walk_scope(st.value)])); (_isa(st, ast.AnnAssign) and _scan_reads([st.annotation, *_walk_scope(st.annotation)]))
+                    for t in (st.targets if not _isa(st, ast.AnnAssign) else [st.target]): (_scan_reads([t, *_walk_scope(t)]) if not _isa(t, ast.Name) else None); ([_set_vv(nm, None, undo, may_u) for nm in _tgt_names(t)] if not (_isa(st, ast.AnnAssign) and st.value is None) else None)
+                elif _isa(st, (ast.Return, ast.Raise)): _scan_reads([st, *_walk_scope(st)]); return 1 if _isa(st, ast.Return) else 2
+                elif _isa(st, ast.Break):
+                    if brk_stk: [brk_stk[-1].extend(fr) for fr in r_stk[brk_stk[-1][0] :]]
+                    return 3
+                elif _isa(st, ast.Continue): return 4
+                elif _isa(st, ast.If):
+                    acc_u, acc_c, n_live, cur, br_adds, has_el, ex_k = defaultdict(set), defaultdict(int), 0, st, [], False, 1
+                    while True:
+                        _scan_reads([cur.test, *_walk_scope(cur.test)]); bl: list[int] = []; r_stk.append(bl); df, ex = _run_br(cur.body); r_stk.pop(); [reg_fi.discard(fi) for fi in bl]
+                        if not ex: n_live += 1; br_adds.extend(bl); ex_k = 0; [(acc_c.__setitem__(k, acc_c[k] + 1), (acc_u[k].update(v_) if v_ else None)) for k, v_ in df.items()]
+                        else: ex_k = max(ex_k, ex) if ex_k else 0
+                        if len(cur.orelse) == 1 and _isa(cur.orelse[0], ast.If): cur = cur.orelse[0]
+                        else:
+                            has_el = bool(cur.orelse); bl2: list[int] = []; r_stk.append(bl2); df2, ex2 = _run_br(cur.orelse) if cur.orelse else ({}, 0); r_stk.pop(); [reg_fi.discard(fi) for fi in bl2]
+                            if not ex2: n_live += 1; br_adds.extend(bl2); ex_k = 0; [(acc_c.__setitem__(k, acc_c[k] + 1), (acc_u[k].update(v_) if v_ else None)) for k, v_ in df2.items()]
+                            else: ex_k = max(ex_k, ex2) if ex_k else 0
+                            break
+                    if has_el and ex_k: return ex_k
+                    [_reg_add(fi) for fi in br_adds]; (_join_acc(acc_u, acc_c, n_live) if n_live else None)
+                elif _isa(st, (ast.With, ast.AsyncWith)):
+                    w_mu: dict[str, set[int]] = defaultdict(set); bu_w: list[tuple[str, set[int] | None]] = []; bl_w: list[int] = []; r_stk.append(bl_w)
+                    [(_scan_reads([it_.context_expr, *_walk_scope(it_.context_expr)]), ((_scan_reads([it_.optional_vars, *_walk_scope(it_.optional_vars)]) if not _isa(it_.optional_vars, ast.Name) else None), [_set_vv(nm, None, bu_w, w_mu) for nm in _tgt_names(it_.optional_vars)]) if it_.optional_vars is not None else None) for it_ in st.items]
+                    ex_w = _walk_stmts(st.body, bu_w, w_mu); r_stk.pop()
+                    if ex_w: [reg_fi.discard(fi) for fi in bl_w]
+                    elif r_stk: r_stk[-1].extend(bl_w)
+                    df_w = {k: var_vid.get(k) for k, _ in bu_w}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_w)]
+                    acc_w, cnt_w = defaultdict(set), defaultdict(int); [(cnt_w.__setitem__(k, cnt_w[k] + 1), (acc_w[k].update(v_) if v_ else None)) for k, v_ in df_w.items()]; _join_acc(acc_w, cnt_w, 2, w_mu)
+                elif _isa(st, _TRY_ST):
+                    t_mu: dict[str, set[int]] = defaultdict(set); acc_u, acc_c, n_live, adds_t, ex_k = defaultdict(set), defaultdict(int), 0, [], 1
+                    bl_b: list[int] = []; r_stk.append(bl_b); bu_b: list[tuple[str, set[int] | None]] = []; ex_b = _walk_stmts(st.body, bu_b, t_mu)
+                    if not ex_b and st.orelse: ex_b = _walk_stmts(st.orelse, bu_b, may_u)
+                    df_b = {k: var_vid.get(k) for k, _ in bu_b}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_b)]; r_stk.pop(); [reg_fi.discard(fi) for fi in bl_b]
+                    if not ex_b: n_live += 1; adds_t.extend(bl_b); ex_k = 0; [(acc_c.__setitem__(k, acc_c[k] + 1), (acc_u[k].update(v_) if v_ else None)) for k, v_ in df_b.items()]
+                    else: ex_k = max(ex_k, ex_b)
+                    if st.handlers:
+                        pre_s = {k: var_vid.get(k) for k in t_mu}; h_u, h_c, n_hl, h_mu = defaultdict(set), defaultdict(int), 0, defaultdict(set)
+                        for k, v_ in t_mu.items():
+                            u_t = var_vid.get(k, set()) | v_
+                            if len(u_t) > 4: dyn = True
+                            else: var_vid[k] = u_t
+                        for h in st.handlers:
+                            if dyn: break
+                            if h.type is not None: _scan_reads([h.type, *_walk_scope(h.type)])
+                            bl_h: list[int] = []; r_stk.append(bl_h); bu_h: list[tuple[str, set[int] | None]] = []; (_set_vv(h.name, None, bu_h, h_mu) if h.name else None); ex_h = _walk_stmts(h.body, bu_h, h_mu); df_h = {k: var_vid.get(k) for k, _ in bu_h}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_h)]; r_stk.pop(); [reg_fi.discard(fi) for fi in bl_h]
+                            if not ex_h: n_hl += 1; adds_t.extend(bl_h); ex_k = 0; [(h_c.__setitem__(k, h_c[k] + 1), (h_u[k].update(v_) if v_ else None)) for k, v_ in df_h.items()]
+                            else: ex_k = max(ex_k, ex_h) if ex_k else 0
+                        h_ent = {k: var_vid.get(k) for k in (set(t_mu) | set(h_c))}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in pre_s.items()]
+                        if n_hl:
+                            n_live += n_hl
+                            for k in h_ent: acc_c[k] += n_hl; (acc_u[k].update(h_u[k]) if k in h_u else None); (acc_u[k].update(h_ent[k]) if (h_c[k] < n_hl and h_ent[k]) else None)
+                        for k, v_ in h_mu.items(): t_mu[k].update(v_)
+                    if may_u is not None: [may_u[k].update(v_) for k, v_ in t_mu.items()]
+                    if n_live or (st.finalbody and t_mu): _join_acc(acc_u, acc_c, n_live, t_mu if st.finalbody else None)
+                    [_reg_add(fi) for fi in adds_t]
+                    if (ex_f := (_walk_stmts(st.finalbody, undo, may_u) if st.finalbody else 0)) or ex_k: return ex_f or ex_k
+                elif _MATCH_ST and _isa(st, _MATCH_ST):
+                    _scan_reads([st.subject, *_walk_scope(st.subject)]); acc_u, acc_c, n_live, adds_m = defaultdict(set), defaultdict(int), 0, []
+                    for cs in st.cases:
+                        bl_c: list[int] = []; r_stk.append(bl_c); bu_c: list[tuple[str, set[int] | None]] = []
+                        if cs.guard is not None: _scan_reads([cs.guard, *_walk_scope(cs.guard)])
+                        ex_c = _walk_stmts(cs.body, bu_c, may_u); df_c = {k: var_vid.get(k) for k, _ in bu_c}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_c)]; r_stk.pop(); [reg_fi.discard(fi) for fi in bl_c]
+                        if not ex_c: n_live += 1; adds_m.extend(bl_c); [(acc_c.__setitem__(k, acc_c[k] + 1), (acc_u[k].update(v_) if v_ else None)) for k, v_ in df_c.items()]
+                    [_reg_add(fi) for fi in adds_m]; (_join_acc(acc_u, acc_c, n_live + 1) if n_live else None)
+                elif _isa(st, _LOOP_ST):
+                    if _isa(st, ast.While): _scan_reads([st.test, *_walk_scope(st.test)])
+                    else: _scan_reads([st.iter, *_walk_scope(st.iter)]); (_scan_reads([st.target, *_walk_scope(st.target)]) if not _isa(st.target, ast.Name) else None); [_set_vv(nm, None, undo, may_u) for nm in _tgt_names(st.target)]
+                    bl_lp: list[int] = []; brk_l: list[int] = [len(r_stk)]; r_stk.append(bl_lp); brk_stk.append(brk_l); _, ex_lp = _run_br(st.body); r_stk.pop(); brk_stk.pop(); [reg_fi.discard(fi) for fi in bl_lp]
+                    cnodes, adj = [st, *_walk_scope(st)], defaultdict(list)
+                    for x in cnodes:
+                        if (pa := parse_asgn.get(id(x))) is not None: vn, po_v = pa; [parsed_fi.add(fi) for fi in unp_a.pop(po_v, ()) if fi in reg_fi]; nv += (vn not in cf_vid); cv = cf_vid.setdefault(vn, nv); v_parsers[cv].add(po_v); _set_vv(vn, var_vid.get(vn, set()) | {cv}, undo, may_u); all_av.add(vn); (dyn := True) if len(v_parsers[cv]) > 4 else None
+                        elif _isa(x, (ast.Assign, ast.AnnAssign)) and _isa(x.value, ast.Name) and (ts := x.targets if _isa(x, ast.Assign) else [x.target]) and all(_isa(t, ast.Name) for t in ts): [adj[x.value.id].append((t.id, id(x.value))) for t in ts]
+                    wl = [k for k in adj if k in var_vid]
+                    while wl and not dyn:
+                        if not (sv := var_vid.get(src := wl.pop())): continue
+                        for dst, vn_i in adj.get(src, ()):
+                            safe_n.add(vn_i); old = var_vid.get(dst, set()); u = old | sv
+                            if len(u) > 4: dyn = True; break
+                            if len(u) > len(old): _set_vv(dst, u, undo, may_u); all_av.add(dst); (wl.append(dst) if dst in adj else None)
+                    _scan_reads(cnodes, reg=False)
+                    if ex_lp in (0, 4): [_reg_add(fi) for fi in bl_lp]
+                    if len(brk_l) > 1: [_reg_add(fi) for fi in brk_l[1:]]
+                    if st.orelse: _walk_stmts(st.orelse, undo, may_u)
+                elif not _isa(st, _SCOPES): _scan_reads([st, *_walk_scope(st)])
+            return 0
+        _walk_stmts(fn.body)
+        gl_nl, (free_sub, dyn_sub) = {nm for n in snodes if _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}, _nested_free(sub_scopes, (mod_bm, fn_bm[1] | add_m, fn_bm[2] - add_m), (mod_bf, fn_bf[1] | add_f, fn_bf[2] - add_f))
+        if dyn or dyn_sub or (all_av & (gl_nl | free_sub)): continue
+        all_p = parsed_p | set(child_p) | set(child_p.values()) | set(sub_p.values()) | {po for *_, po in flag_defs if po}
+        owner, local_p = {**{p: p for p in all_p}, **{g: _groot_n(g) for g in grp_p}, **{s: _groot_n(par) for s, par in sub_p.items()}}, (ctor_p | set(grp_p) | set(sub_p) | set(child_p))
+        safe_c = tr_c | tr_b | {id(n.value) for n in snodes if _isa(n, ast.Expr) and _isa(n.value, ast.Call)}
+        p_call_ids = {id(n.func.value) for n in snodes if _isa(n, ast.Call) and id(n) in safe_c and _isa(n.func, ast.Attribute) and _isa(n.func.value, ast.Name) and (vn := n.func.value.id) in owner and ((vn in all_p) or (vn in sub_p and n.func.attr == "add_parser") or (vn in grp_p and (n.func.attr == "add_argument" or n.func.attr in _GRP_METHODS)))}
+        dirty_p = dyn_p | {n.id for n in snodes if _isa(n, ast.Name) and _isa(n.ctx, ast.Store) and id(n) not in safe_st} | _fn_param_names(fn.args) | gl_nl | free_sub | {nm for n in snodes if _isa(n, _BIND_N) and _isa((nm := _bind_nm(n)), str)} | {(a.asname or a.name.split(".")[0]) for n in snodes if _isa(n, (ast.Import, ast.ImportFrom)) for a in n.names if a.name != "*"} | {n.name for n in sub_scopes if _isa(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        escaped_p, disp_fn, used_pa = {owner[n.id] for n in snodes if _isa(n, ast.Name) and n.id in owner and _isa(n.ctx, ast.Load) and id(n) not in p_call_ids} | {owner[k] for k in owner if k not in local_p or k in dirty_p}, _disp_id(fn.name), {(p, d) for d, vs in attr_vids.items() for v in vs for p in v_parsers[v]}
+        for fi, (dest, is_sec_d, ln, po) in enumerate(flag_defs):
+            if fi in parsed_fi and po and (anc := _ancs(po)) and any(a in parsed_p for a in anc) and not any(a in escaped_p for a in anc) and not any((a, dest) in used_pa for a in anc): conf.append(_f("UNUSED-ARGPARSE-FLAG", rel, ln, f"CLI flag destination `{'<REDACTED_SECRET>' if is_sec_d else dest}` is parsed by argparse in `{disp_fn}()` but never read"))
+    return conf
