@@ -141,49 +141,49 @@ def phys_pos_to_sp(text,ln,col=0,*,phys_lines=None,idx=None,bcache=None,is_char_
   if bcache is not None:bcache[key] =bs
  return lo if(len(bs) <=1 or(c_eff:=max(0,col-1)if is_end else col) <bs[1])else(lo+_br(bs,c_eff) -1)
 _LBL_WS,_bs_odd=_rc(r"[ \t\r\n]+"),(lambda s,p:((p-1-next((k for k in range(p-1,-1,-1)if s[k] !="\\"),-1)) &1) ==1)
-def iter_md_links_pos(s,ref_defs=None,raw_s=None):
- out,stk,ep,i,n,no_gt,no_tc,rp_lo,rp_hi,_nl,rs_= [],[],0,0,len(s),False,set(),-1,-1,(lambda raw:_LBL_WS.sub(" ",raw.strip()).casefold()),(raw_s if(raw_s is not None and len(raw_s) ==len(s))else s)
- while m:=_BRK_RE.search(s,i):
-  if _bs_odd(s,pos:=m.start())or(s[pos] =="]" and not stk):i=pos+1;continue
-  if s[pos] =="[":stk.append((pos,pos>0 and s[pos-1] =="!" and not _bs_odd(s,pos-1),ep));i=pos+1;continue
-  op_pos,is_img,ep0=stk.pop()
-  if op_pos<0 or((not is_img)and ep0<ep):i=pos+1;continue
-  if pos+1>=n or s[pos+1] !="(":
-   if ref_defs and pos+1<n and s[pos+1] =="[":
-    j,lim=pos+2,min(n,pos+1002)
-    while j<lim and rs_[j]not in "[]":j+=2 if(rs_[j] =="\\" and j+1<lim and rs_[j+1]in _MD_PUNCT)else 1
-    if j<lim and rs_[j] =="]" and j-pos-2<=999 and(raw_l:= (rs_[pos+2:j]if j>pos+2 else(rs_[op_pos+1:pos]if pos-op_pos-1<=999 else None)))and(nl_:=_nl(raw_l))in ref_defs:(((out.append((op_pos,rd))if(_isa(ref_defs,dict)and(rd:=ref_defs.get(nl_)))else None),(ep:=ep+1))if not is_img else None);i=j+1;continue
-   elif ref_defs and pos-op_pos-1<=999 and(nl_:=_nl(rs_[op_pos+1:pos]))in ref_defs:(((out.append((op_pos,rd))if(_isa(ref_defs,dict)and(rd:=ref_defs.get(nl_)))else None),(ep:=ep+1))if not is_img else None)
-   i=pos+1;continue
-  j,dest,ok_d=pos+2,"",False;(j:=next((k for k in range(j,n)if not s[k].isspace()),n))
-  if j<n and s[j] =="<":
-   if no_gt:i=pos+2;continue
-   k0=j=j+1
-   while j<n and s[j]not in "><\r\n":j+=2 if(s[j] =="\\" and j+1<n and s[j+1]in _MD_PUNCT)else 1
-   if j<n and s[j] ==">":dest,j,ok_d=s[k0:j],j+1,True
-   else:no_gt=no_gt or j>=n;i=pos+2;continue
-  else:
-   k0,p_d=j,0
-   while j<n and not s[j].isspace()and ord(s[j]) >0x20 and ord(s[j]) !=0x7F:
-    if(ch:=s[j]) =="\\" and j+1<n and s[j+1]in _MD_PUNCT:j+=2;continue
-    if(ch=="(" and(p_d:=p_d+1) >8)or(ch==")" and p_d==0):break
-    p_d-=int(ch==")");j+=1
-   if p_d==0 and(j>k0 or(j<n and s[j] ==")")):dest,ok_d=s[k0:j],True
-   else:i=pos+2;continue
-  j_d,rew=j,-1
-  while j<n and s[j].isspace():j+=1
+def _match_md_link(s,op_pos,pos,ref_defs,rs_,sc_):
+ n,_nl=len(s),(lambda raw:_LBL_WS.sub(" ",raw.strip()).casefold());_sh=lambda:((True,pos+1,(ref_defs.get(nl_,"")if _isa(ref_defs,dict)else""))if(ref_defs and 0<pos-op_pos-1<=999 and(nl_:=_nl(rs_[op_pos+1:pos]))in ref_defs)else(False,pos+1,""))
+ if pos+1>=n or s[pos+1]!="(":
+  if ref_defs and pos+1<n and s[pos+1]=="[":
+   j,lim=pos+2,min(n,pos+1002)
+   while j<lim and rs_[j]not in "[]":j+=2 if(rs_[j]=="\\" and j+1<lim and rs_[j+1]in _MD_PUNCT)else 1
+   if j<lim and rs_[j]=="]" and j-pos-2<=999:
+    if(raw_l:=rs_[pos+2:j]if j>pos+2 else(rs_[op_pos+1:pos]if pos-op_pos-1<=999 else ""))and(nl_:=_nl(raw_l))in ref_defs:return True,j+1,(ref_defs.get(nl_,"")if _isa(ref_defs,dict)else"")
+    if j==pos+2 or rs_[pos+2:j].strip():return False,pos+1,""
+  return _sh()
+ j,dest,ok_d,rew=next((k for k in range(pos+2,n)if not s[k].isspace()),n),"",False,-1
+ if j<n and s[j]=="<" and not sc_[0]:
+  k0=j=j+1
+  while j<n and s[j]not in "><\r\n":j+=2 if(s[j]=="\\" and j+1<n and s[j+1]in _MD_PUNCT)else 1
+  dest,j,ok_d,sc_[0]=(s[k0:j],j+1,True,sc_[0])if(j<n and s[j]==">")else("",j,False,sc_[0]or j>=n)
+ elif not(j<n and s[j]=="<"):
+  k0,p_d=j,0
+  while j<n and not s[j].isspace()and ord(s[j])>0x20 and ord(s[j])!=0x7F:
+   if(ch:=s[j])=="\\" and j+1<n and s[j+1]in _MD_PUNCT:j+=2;continue
+   if(ch=="(" and(p_d:=p_d+1)>8)or(ch==")" and p_d==0):break
+   p_d-=int(ch==")");j+=1
+  if p_d==0 and(j>k0 or(j<n and s[j]==")")):dest,ok_d=s[k0:j],True
+ if ok_d:
+  j_d=j;j=next((k for k in range(j,n)if not s[k].isspace()),n)
   if j>j_d and j<n and s[j]in('"',"'","("):
-   tc,j= (")" if s[j] =="(" else s[j]),j+1;j_t=j
-   if tc in no_tc:i=j_t;continue
-   if tc==")" and rp_lo<=j_t<=rp_hi:j=rp_hi
+   tc,j=(")" if s[j]=="(" else s[j]),j+1;j_t=j
+   if tc in sc_[1]:ok_d,rew=False,j_t
    else:
-    while j<n and s[j] !=tc and not(tc==")" and s[j] =="("):j+=2 if(s[j] =="\\" and j+1<n and s[j+1]in _MD_PUNCT)else 1
-    if tc==")":rp_lo,rp_hi=j_t,j
-   if j>=n or s[j] !=tc:(no_tc.add(tc)if j>=n else None);i=j_t;continue
-   rew,j=j_t,j+1
-   while j<n and s[j].isspace():j+=1
-  if ok_d and j<n and s[j] ==")":((out.append((op_pos,_unesc_md(dest)))if dest else None),(ep:=ep+1))if not is_img else None;i=j+1;continue
-  i=rew if rew>=0 else pos+2
+    if tc==")" and sc_[2]<=j_t<=sc_[3]:j=sc_[3]
+    else:
+     while j<n and s[j]!=tc and not(tc==")" and s[j]=="("):j+=2 if(s[j]=="\\" and j+1<n and s[j+1]in _MD_PUNCT)else 1
+     if tc==")":sc_[2],sc_[3]=j_t,j
+    rew,j,ok_d=(j_t,next((k for k in range(j+1,n)if not s[k].isspace()),n),True)if(j<n and s[j]==tc)else((sc_[1].add(tc)if j>=n else None)and None or j_t,j,False)
+  if ok_d and j<n and s[j]==")":return True,j+1,(_unesc_md(dest)if dest else"")
+ return sh if(sh:=_sh())[0]else(False,(rew if rew>=0 else pos+2),"")
+def iter_md_links_pos(s,ref_defs=None,raw_s=None):
+ out,stk,ep,i,sc_,rs_=[],[],0,0,[False,set(),-1,-1],(raw_s if(raw_s is not None and len(raw_s)==len(s))else s)
+ while m:=_BRK_RE.search(s,i):
+  if _bs_odd(s,pos:=m.start())or(s[pos]=="]" and not stk):i=pos+1;continue
+  if s[pos]=="[":stk.append((pos,pos>0 and s[pos-1]=="!" and not _bs_odd(s,pos-1),ep));i=pos+1;continue
+  op_pos,is_img,ep0=stk.pop()
+  if op_pos>=0 and(is_img or ep0==ep):ok,i,dest=_match_md_link(s,op_pos,pos,ref_defs,rs_,sc_);(((out.append((op_pos,dest))if dest else None),(ep:=ep+1))if(ok and not is_img)else None)
+  else:i=pos+1
  return out
 iter_md_links=lambda line:[d for _,d in iter_md_links_pos(line)]
 def _unquote_mapped(text):

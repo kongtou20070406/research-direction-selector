@@ -197,7 +197,7 @@ def _scan_python_ast(rel,text,*,raw_bytes=None,is_test,soft_lines,max_lines,repo
  fns,fn_cls,ex_sh,st_c=[],{},set(),[(tree,None)]
  while st_c:
   nd_,ci_=st_c.pop()
-  if(s_:=((nd_.id,)if(_isa(nd_,_N)and _isa(nd_.ctx,_St))else((nd_.arg,)if _isa(nd_,ast.arg)else((nd_.name,)if _isa(nd_,(_Fn,_AFn,_Cl))else((("@errno" if(a.name=="errno" and a.asname is None)else(a.asname or a.name.split(".")[0]))for a in nd_.names)if _isa(nd_,_Im)else((("*" if a.name=="*" else(a.asname or a.name))for a in nd_.names)if _isa(nd_,_IF)else(((bn_,)if _isa(bn_:=_bind_nm(nd_),str)else())if _isa(nd_,_BIND_N)else()))))))):[ex_sh.add(x_)for x_ in s_ if x_ in("*","errno","@errno")or x_ in _parg._BI_EXC]
+  if(s_:=((nd_.id,)if(_isa(nd_,_N)and _isa(nd_.ctx,(_St,ast.Del)))else((nd_.arg,)if _isa(nd_,ast.arg)else((nd_.name,)if _isa(nd_,(_Fn,_AFn,_Cl))else((("@errno" if(a.name=="errno" and a.asname is None)else(a.asname or a.name.split(".")[0]))for a in nd_.names)if _isa(nd_,_Im)else((("*" if a.name=="*" else(a.asname or a.name))for a in nd_.names)if _isa(nd_,_IF)else(((bn_,)if _isa(bn_:=_bind_nm(nd_),str)else())if _isa(nd_,_BIND_N)else()))))))):[ex_sh.add(x_)for x_ in s_ if x_ in("*","errno","@errno")or x_ in _parg._BI_EXC]
   if _isa(nd_,(_Fn,_AFn)):fns.append(nd_);fn_cls[id(nd_)]=ci_
   elif _isa(nd_,_Im):
    for a in nd_.names:

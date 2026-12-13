@@ -991,6 +991,69 @@ def test_v59_astra_nine_closures(tmp_path, monkeypatch):
     _lin(monkeypatch, lambda n: sc.py_concat_secret_lines("h = {}\nx = y = False\n" + tgt * n + "(z := 1), " + " or ".join(["x"] * n) + "\n" + warm * 512), (32, 64, 128))
 
 
+def test_v60_astra_seven_closures(tmp_path, monkeypatch):
+    sk_p, hk = "s" + "k-", "Authoriz" + "ation"
+    # P1-1: built-in OSError subclass constructors with >=3 args (e.g. BlockingIOError overflow) degrade safely -> 0 FP
+    assert not _ast("v60_p1_1a.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n    try: raise BlockingIOError(11, 'e', 9223372036854775808)\n    except (ValueError, OverflowError): return a.x\n")[0]
+    assert not _ast("v60_p1_1b.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n    try: raise OSError(11, 'e', 9223372036854775808)\n    except (ValueError, OverflowError): return a.x\n")[0]
+    assert not _ast("v60_p1_1c.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n    try: raise FileNotFoundError(1, 'e', 'f', 1 << 65)\n    except OverflowError: return a.x\n")[0]
+    # P1-2: `del ValueError` binds ValueError as local (UnboundLocalError <: NameError) -> 0 FP
+    assert not _ast("v60_p1_2.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n    try: raise ValueError\n    except NameError: return a.x\n    del ValueError\n")[0]
+    # P1-3: walrus value vs side-effect separation in chained Compare & If test
+    s_3a = f'0 == (not (x := 0)) == ("{sk_p}" + "A" * 20)\n'
+    s_3b = f'if (x := 0) == 1:\n    marker = "{sk_p}" + "A" * 20\n'
+    s_3c = f'0 == ((x := 0) + 1) == ("{sk_p}" + "A" * 20)\n'
+    s_3d = f'val = "{sk_p}" + ("" if ((x := 1) == 2) else ("ABCDEFGHIJKLMNOPQRST" if not x else ""))\n'
+    for src_3 in (s_3a, s_3b, s_3c):
+        assert not sc.secret_lines_in_text(src_3, redact_trunc=False) and sc.secret_lines_in_text(src_3, redact_trunc=True)
+    assert not sc.secret_lines_in_text(s_3d, redact_trunc=False)
+    # P1-4: failed inline link falls back to shortcut ref in both scrub & pack; valid undefined label blocks shortcut
+    for tag, md_txt, want_hit in (
+        ("4a", "[i]: #ok\n\n[[i](a b)](missing.md) `code`\n", False),
+        ("4b", "[i]: #ok\n\n[[i](a b)](missing.md)\n", False),
+        ("4c", "[i]: #ok\n\n[[i][a [b]]](missing.md) `code`\n", False),
+        ("4d", "[i]: #ok\n\n[[i][notdef]](missing.md) `code`\n", True),
+    ):
+        r4 = tmp_path / f"p60_{tag}"; _wr(r4 / "README.md", md_txt)
+        got = any(d["code"] == "BROKEN-DOC-LINK" for d in au.run_repo_audit(r4)["confirmed"])
+        assert got is want_hit, (tag, got, want_hit)
+    # P1-5: pytest.exit(returncode=1) and os._exit(1) in pytest_sessionstart -> unchecked + UNVERIFIED in pack, 0 confirmed
+    for tag, cf_body in (
+        ("5a", "import pytest\ndef pytest_sessionstart(session):\n    pytest.exit('env unavailable', returncode=1)\n"),
+        ("5b", "import os\ndef pytest_sessionstart(session):\n    os._exit(1)\n"),
+    ):
+        r5, pk5 = tmp_path / f"p60_{tag}", tmp_path / f"p60_{tag}.md"
+        _wr(r5 / "tests" / "test_invariant.py", "def test_ok():\n    pass\n")
+        _wr(r5 / "tests" / "conftest.py", cf_body)
+        rep5 = au.run_repo_audit(r5, run_invariants=True, pack_out=pk5)
+        assert rep5["ok"] is True and not any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep5["confirmed"])
+        assert any("rc=1" in u for u in rep5["unchecked"]) and "UNVERIFIED" in pk5.read_text(encoding="utf-8")
+    # P1-6 Path A (unsorted cached lmod key) & Path B (2-tier rhs_c evaluates shared RHS once)
+    px = "p" * 400
+    _lin(monkeypatch, lambda n: sc.py_concat_secret_lines(f"{px}a = {px}b = " + f'h["{hk}"] = ' * n + '"ok"\n'), (32, 64, 128))
+    calls = [0]
+    orig_bhs = sc._buf_has_secret
+    def _cnt_bhs(*a, **kw): calls[0] += 1; return orig_bhs(*a, **kw)
+    monkeypatch.setattr(sc, "_buf_has_secret", _cnt_bhs)
+    k_pb = 24
+    lhs_pb = " = ".join(f'h["{hk}"], ' + "y, " * i + "x, *r" for i in range(k_pb))
+    sc.py_concat_secret_lines(lhs_pb + ' = ("' + "plain" * 200 + '", ' + ", ".join(["a"] * (k_pb + 2)) + ")\n")
+    monkeypatch.undo()
+    assert calls[0] <= 2, f"expected O(1) RHS scan calls, got {calls[0]}"
+    # P1-7: nested 2-branch MI exception handlers hit explicit <=16 state budget cleanly into unchecked, 0 FP
+    excs = [("ValueError", "LookupError"), ("TypeError", "ArithmeticError"), ("RuntimeError", "BufferError"), ("SyntaxError", "SystemError"), ("EOFError", "MemoryError"), ("ImportError", "AssertionError")]
+    src7 = [f"from argparse import {_P}", "def f(work):", f"    p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])", "    try: work()"]
+    ind = "    "
+    for e1, e2 in excs:
+        src7.append(f"{ind}except ({e1}, {e2}):")
+        ind += "    "
+        src7.append(f"{ind}try: raise")
+    src7.append(f"{ind}except KeyError: return a.x")
+    conf7, _, _, _, _, note7 = _ast("v60_p1_7.py", "\n".join(src7) + "\n")
+    assert not conf7 and note7 and "precision budget" in note7
+
+
+
 
 
 

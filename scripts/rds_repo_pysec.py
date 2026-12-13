@@ -15,10 +15,7 @@ def _cond_key(e):
  inv=False
  while _isa(e,_U)and _isa(e.op,_Nt):inv,e=not inv,e.operand
  if _isa(e,_N):return(e.id,not inv)
- if _isa(e,ast.Compare)and len(e.ops) ==1 and len(e.comparators) ==1 and(eq_:=not _isa(op:=e.ops[0],(ast.Is,ast.IsNot)))is not None and(la:=_ca(e.left,eq=eq_))and(ra:=_ca(e.comparators[0],eq=eq_))and(la[0] =="N" or ra[0] =="N"):
-  k,p= (("is" if not eq_ else "eq",*sorted((la,ra))),_isa(op,(ast.Is,ast.Eq)))if _isa(op,(ast.Is,ast.IsNot,ast.Eq,ast.NotEq))else((("in",la,ra),_isa(op,ast.In))if _isa(op,(ast.In,ast.NotIn))else(((type(op).__name__,la,ra),True)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else(None,False)))
-  if k is not None:return(k,(not p)if inv else p)
- return None
+ return((k,(not p)if inv else p)if(_isa(e,ast.Compare)and len(e.ops)==1 and len(e.comparators)==1 and(eq_:=not _isa(op:=e.ops[0],(ast.Is,ast.IsNot)))is not None and(la:=_ca(e.left,eq=eq_))and(ra:=_ca(e.comparators[0],eq=eq_))and(la[0]=="N" or ra[0]=="N")and(kp:=(("is" if not eq_ else "eq",*sorted((la,ra))),_isa(op,(ast.Is,ast.Eq)))if _isa(op,(ast.Is,ast.IsNot,ast.Eq,ast.NotEq))else((("in",la,ra),_isa(op,ast.In))if _isa(op,(ast.In,ast.NotIn))else(((type(op).__name__,la,ra),True)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else(None,False))))[0]is not None and((k:=kp[0])is not None)and((p:=kp[1])is not None))else None)
 def _num_bin(op,a,b):
  if not(_isa(a,(int,float))and _isa(b,(int,float)))or(_isa(op,(_FD,ast.Mod))and b==0):return None,False
  if _isa(a,int)and _isa(b,int)and((_isa(op,_M)and a and b and a.bit_length() +b.bit_length() >60)or(not _isa(op,_M)and max(a.bit_length(),b.bit_length()) >60)):return None,True
@@ -104,11 +101,12 @@ def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
  def _apply_ne(e,ev):
   st_= [e]if id(e)in hn_ else[]
   while st_:
-   if _isa(x:=st_.pop(),tuple):(None if(_isa(x[1],_N)and x[1].id==x[0])else(_env_mut(ev,x[0],tv_)if(tv_:=_btv(x[1],ev))is not None else _env_pop(ev,x[0])));continue
+   if _isa(x:=st_.pop(),tuple):(None if(_isa(x[1],_N)and x[1].id==x[0])else(_env_mut(ev,x[0],tb_)if(tb_:=_btv(x[1],ev))is not None else _env_pop(ev,x[0])));continue
    if id(x)not in hn_:continue
    if _isa(x,_NE):(st_.append((x.target.id,x.value))if _isa(x.target,_N)else None);st_.append(x.value)
    elif _isa(x,(_B,_U,_JS,_T,_L,_FV)):st_.extend((x.right,x.left)if _isa(x,_B)else((x.operand,)if _isa(x,_U)else(([x.format_spec,x.value]if x.format_spec else[x.value])if _isa(x,_FV)else reversed(x.values if _isa(x,_JS)else x.elts))))
    elif _isa(x,_I)and(bt:=_btv(x.test,ev))is not None:st_.extend((x.body if bt else x.orelse,x.test))
+   elif _isa(x,ast.Compare)and id(x)in tv_:st_.extend(c for c in reversed(x.comparators)if id(c)not in cmp_d);st_.append(x.left)
    else:ev.clear();return
  _bo_ck,_cp_fst,_ok_m= (lambda e:_cond_key(e)or((_cond_key(e.values[0])if(_isa(e,_BO)and _isa(e.op,_An)and len(e.values) ==2 and tv_.get(id(e.values[1]))is True)else None))),(lambda fs_:[(list(r),list(c),list(ns),e,rt,l,s,sc_)for r,c,ns,e,rt,l,s,sc_ in fs_]),(lambda v,ij:(id(v)in nn_ or id(v)in cn_)if ij==2 else(bool(is_c.get(id(v)))or id(v)in mn_ or(ij==3 and(id(v)in cn_ or id(v)in nn_))))
  def _runs(root,iev=None,mode=0):

@@ -55,52 +55,18 @@ def _strip_md_code_spans(s,ref_defs=None):
   e=j+1
   while e<n and s[e] =="`":e+=1
   bk.setdefault(e-j,[]).append((j,e));i=e
- out,pos,ptr,nm,nq,lg,no_rp,no_gt,no_tc,rp_lo,rp_hi,lw,st,ep,rb,rb_im,i= [],0,{k:0 for k in bk},[False] *4,[False,False],s.rfind(">"),s.rfind(")"),False,set(),-1,-1,-1,[],0,-1,False,0
+ out,pos,ptr,nm,nq,lg,sc_,lw,st,ep,i= [],0,{k:0 for k in bk},[False] *4,[False,False],s.rfind(">"),[False,set(),-1,-1],-1,[],0,0
  _sp=lambda a,b:(out.append(s[pos:a]),out.append("".join("\n" if c=="\n" else "\x01" for c in s[a:b])))
  while i<n:
   ch=s[i]
   if ch=="\\" and i+1<n and s[i+1]in pm:lw,i=-1,i+2;continue
   if ch=="[":st.append((i,i>0 and s[i-1]=="!" and lw==i-1,ep));lw,i=i,i+1;continue
   if ch=="]":
-   rb=-1
    if st:
-    oi,im_,oe_=st.pop();nxt=s[i+1]if i+1<n else ""
-    if(im_ or oe_==ep)and nxt=="(":rb,rb_im=i,im_
-    elif(im_ or oe_==ep)and ref_defs and nxt=="[":
-     j,lim=i+2,min(n,i+1002)
-     while j<lim and s[j]not in "[]":j+=2 if(s[j]=="\\" and j+1<lim and s[j+1]in pm)else 1
-     if j<lim and s[j]=="]" and j-i-2<=999 and(rl_:=s[i+2:j]if j>i+2 else(s[oi+1:i]if i-oi-1<=999 else ""))and _WS_RE.sub(" ",rl_.strip()).casefold()in ref_defs:ep+=(0 if im_ else 1);lw,i=j,j+1;continue
-    elif(im_ or oe_==ep)and ref_defs and 0<i-oi-1<=999 and _WS_RE.sub(" ",s[oi+1:i].strip()).casefold()in ref_defs:ep+=(0 if im_ else 1)
-   lw,i=i,i+1;continue
-  if ch=="(":
-   if rb>=0 and i-1==rb:
-    if i<no_rp:
-     j,ok_d=next((k for k in range(i+1,n)if not s[k].isspace()),n),False
-     if j<n and s[j] =="<":
-      if not no_gt:
-       j+=1
-       while j<n and s[j]not in "><\r\n":j+=2 if(s[j] =="\\" and j+1<n and s[j+1]in pm)else 1
-       ok_d,no_gt= (j<n and s[j] ==">"),(no_gt or j>=n);j+=int(ok_d)
-     else:
-      k0,pd=j,0
-      while j<n and not s[j].isspace()and ord(s[j]) >0x20 and ord(s[j]) !=0x7F:
-       if(c_:=s[j]) =="\\" and j+1<n and s[j+1]in pm:j+=2;continue
-       if(c_=="(" and(pd:=pd+1) >8)or(c_==")" and pd==0):break
-       pd-=int(c_==")");j+=1
-      ok_d= (pd==0)and(j>k0 or(j<n and s[j] ==")"))
-     if ok_d:
-      j_d=j;j=next((k for k in range(j,n)if not s[k].isspace()),n)
-      if j>j_d and j<n and s[j]in('"',"'","("):
-       tc,j= (")" if s[j] =="(" else s[j]),j+1;jt=j
-       if tc in no_tc:ok_d=False
-       else:
-        if tc==")" and rp_lo<=jt<=rp_hi:j=rp_hi
-        else:
-         while j<n and s[j] !=tc and not(tc==")" and s[j] =="("):j+=2 if(s[j] =="\\" and j+1<n and s[j+1]in pm)else 1
-         if tc==")":rp_lo,rp_hi=jt,j
-        if j<n and s[j] ==tc:j=next((k for k in range(j+1,n)if not s[k].isspace()),n)
-        else:(no_tc.add(tc)if j>=n else None);ok_d=False
-      if ok_d and j<n and s[j] ==")":(ep:=ep+(0 if rb_im else 1));lw,i,rb=j,j+1,-1;continue
+    oi,im_,oe_=st.pop()
+    if im_ or oe_==ep:
+     ok,ni,_=_sc._match_md_link(s,oi,i,ref_defs,s,sc_)
+     if ok:ep+=(0 if im_ else 1);lw,i=ni-1,ni;continue
    lw,i=i,i+1;continue
   if ch=="<":
    hh= -1
@@ -175,7 +141,7 @@ def build_audit_context_markdown(report:dict[str,Any],repo_root:Path,*,max_chars
    pa(f"- **{it['code']}** `{it['path']}:{it['line']}` — {it['message']}")
    if it["code"]not in ss and snips[it["code"]] <3:snip,n_red=_snippet(repo_root,it["path"],int(it.get("line")or 1),text_cache=text_cache,extra_sec_lines=(extra_sec_lines.get(it["path"])if extra_sec_lines is not None else None));sred+=n_red;((pa(f"```text\n{snip}\n```"),snips.__setitem__(it["code"],snips[it["code"]]+1))if snip else None)
  pe(["","## 4. Unchecked Blind Spots (Focus External Review Here)",""])
- if ix:pa("- Executed invariants: "+", ".join(f"`{x['name']}` ({'PASS' if x.get('verified',x['rc'] ==0)else 'FAIL'}, rc={x['rc']}"+ (f", passed={x['passed']}, failures={x['reported_failures']}" if "reported_failures" in x else "") +")" for x in ix))
+ if ix:pa("- Executed invariants: "+", ".join(f"`{x['name']}` ({'PASS' if x.get('verified',x['rc']==0)else('FAIL' if x.get('reported_failures',1)>0 else 'UNVERIFIED')}, rc={x['rc']}"+ (f", passed={x['passed']}, failures={x['reported_failures']}" if "reported_failures" in x else "") +")" for x in ix))
  pe(f"- {u}" for u in uc)
  if sks:= (rg("skipped_files")or[]):pa("- Sample skipped files: "+", ".join(f"`{s['path']}` ({s['reason']})" for s in sks[:12]))
  chs=has_secret_raw(context_name,is_test=False);sctx="<REDACTED_SECRET>" if chs else safe_utf8(context_name)

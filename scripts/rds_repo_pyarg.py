@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast as _a,bisect,builtins as _bi,errno as _en,hashlib,re,sys;from collections import defaultdict as _dd;from pathlib import Path;sys.dont_write_bytecode=True
 if(_HERE:=str(Path(__file__).resolve().parent))not in sys.path:sys.path.insert(0,_HERE)
 import rds_repo_scrub as _sc;_fs,_BE,_OE,_ga,_i,_s=frozenset,BaseException,OSError,getattr,isinstance,issubclass;_fs0=_fs();_LEG_RE,_KM,_GM=re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|ignored|unused)\b",re.I),_fs({"parse_known_args","parse_known_intermixed_args"}),_fs({"add_argument_group","add_mutually_exclusive_group"});_PM,_N,_At,_As,_AA,_Ca,_Co,_Ld,_St,_Fn,_AFn,_Cl,_Tu=_KM|{"parse_args","parse_intermixed_args"},_a.Name,_a.Attribute,_a.Assign,_a.AnnAssign,_a.Call,_a.Constant,_a.Load,_a.Store,_a.FunctionDef,_a.AsyncFunctionDef,_a.ClassDef,_a.Tuple
-_COMPS,_SCOPES,_BIND_N,_TS=(_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_Fn,_AFn,_Cl,_a.Lambda,_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_a.ExceptHandler,_ga(_a,"MatchAs",()),_ga(_a,"MatchStar",()),_ga(_a,"MatchMapping",())),_ga(_a,"TryStar",());_LOOP_ST,_TRY_ST,_MATCH_ST,_MC_T,_MA,_MO=(_a.For,_a.AsyncFor,_a.While),(_a.Try,_TS),_ga(_a,"Match",()),_ga(_a,"match_case",()),_ga(_a,"MatchAs",()),_ga(_a,"MatchOr",())
+_COMPS,_SCOPES,_BIND_N,_TS=(_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_Fn,_AFn,_Cl,_a.Lambda,_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_a.ExceptHandler,_ga(_a,"MatchAs",()),_ga(_a,"MatchStar",()),_ga(_a,"MatchMapping",()),_ga(_a,"TypeVar",()),_ga(_a,"ParamSpec",()),_ga(_a,"TypeVarTuple",())),_ga(_a,"TryStar",());_LOOP_ST,_TRY_ST,_MATCH_ST,_MC_T,_MA,_MO=(_a.For,_a.AsyncFor,_a.While),(_a.Try,_TS),_ga(_a,"Match",()),_ga(_a,"match_case",()),_ga(_a,"MatchAs",()),_ga(_a,"MatchOr",())
 _ic,_put,_Wh,_Sr,_Im,_IF,_hrs=_a.iter_child_nodes,(lambda d,k,v:d.__setitem__(k,v)),_a.While,_a.Starred,_a.Import,_a.ImportFrom,_sc.has_secret_raw;_p=_put
 _BI_EXC,_EG_T={k:v for k,v in vars(_bi).items()if _i(v,type)and _s(v,_BE)},tuple(v for k in("BaseExceptionGroup","ExceptionGroup")if _i((v:=_ga(_bi,k,None)),type)and _s(v,_BE));_Z_EXC=_fs(c for c in _BI_EXC.values()if not(_EG_T and _s(c,_EG_T))and not(_s(c,UnicodeError)and c is not UnicodeError))
 _cap_id,_f,_disp_id,_bind_nm,_fn_param_names=(lambda s:s if len(s)<=80 else f"{s[:48]}...#{hashlib.sha256(s.encode('utf-8','replace')).hexdigest()[:8]}"),(lambda cd,p,ln,msg:{"code":cd,"path":p,"line":ln,"message":msg}),(lambda s:"<REDACTED_SECRET>" if _hrs(s,is_test=False)else _cap_id(s)),(lambda n:_ga(n,"name",None)or _ga(n,"rest",None)),(lambda a:{x.arg for x in(*a.posonlyargs,*a.args,*a.kwonlyargs)}|({a.vararg.arg}if a.vararg else set())|({a.kwarg.arg}if a.kwarg else set()))
@@ -29,7 +29,7 @@ def _pe(ss):
   else:return False
  return False
 def _oc(e,sh):
- if len(e.args)in(2,3)and not e.keywords and type(ev:=e.args[0].value if(_i(e.args[0],_Co)and type(e.args[0].value)is int)else(_ga(_en,e.args[0].attr,None)if(_i(e.args[0],_At)and _i(e.args[0].value,_N)and e.args[0].value.id=="errno" and "@errno" in sh and "errno" not in sh)else None))is int:
+ if len(e.args)==2 and not e.keywords and type(ev:=e.args[0].value if(_i(e.args[0],_Co)and type(e.args[0].value)is int)else(_ga(_en,e.args[0].attr,None)if(_i(e.args[0],_At)and _i(e.args[0].value,_N)and e.args[0].value.id=="errno" and "@errno" in sh and "errno" not in sh)else None))is int:
   try:return sc if(sc:=type(_OE(ev,"")))is not _OE else(_OE,_fs0)
   except _BE:return None
  return(_OE,_fs0)
@@ -37,7 +37,7 @@ def _ec(e,sh):
  if "*" in sh or e is None:return None
  if _i(e,_N):return c if(e.id not in sh and(c:=_BI_EXC.get(e.id))in _Z_EXC)else None
  if not(_i(e,_Ca)and _i(e.func,_N))or e.func.id in sh or(c:=_BI_EXC.get(e.func.id))not in _Z_EXC:return None
- return c if(not e.args and not e.keywords)else(None if(e.keywords or any(_i(a,_Sr)for a in e.args))else(_oc(e,sh)if(c is _OE and len(e.args)>=2)else(None if(_s(c,SyntaxError)and len(e.args)>=2)else c)))
+ return c if(not e.args and not e.keywords)else(None if(e.keywords or any(_i(a,_Sr)for a in e.args))else(_oc(e,sh)if(c is _OE and len(e.args)==2)else(None if((_s(c,_OE)and len(e.args)>=3)or(_s(c,SyntaxError)and len(e.args)>=2))else c)))
 def _ptb(ss,sh,br=False):
  stk=[[iter(ss),0,0]]
  def _uw():
@@ -52,14 +52,10 @@ def _ptb(ss,sh,br=False):
   elif _i(s_,_a.Try)and not s_.handlers and not s_.orelse:stk.extend(([iter(s_.finalbody),3,0],[iter(s_.body),2,0]))
   else:return False
  return True
-def _ht(h,sh):
- if "*" in sh and h.type is not None:return None
- if h.type is None:return(_BE,)
- return()if not(ns:=h.type.elts if _i(h.type,_Tu)else(h.type,))else(tuple(dict.fromkeys(out))if len(out:=[c for x in ns if _i(x,_N)and x.id not in sh and(c:=_BI_EXC.get(x.id))is not None and not(_EG_T and _s(c,_EG_T))])==len(ns)else None)
+_ht=lambda h,sh:None if("*" in sh and h.type is not None)else((_BE,)if h.type is None else(()if not(ns:=h.type.elts if _i(h.type,_Tu)else(h.type,))else(tuple(dict.fromkeys(out))if len(out:=[c for x in ns if _i(x,_N)and x.id not in sh and(c:=_BI_EXC.get(x.id))is not None and not(_EG_T and _s(c,_EG_T))])==len(ns)else None)))
 _em,_er,_nr=(lambda t,ht:False if ht==()else(True if(t is None or ht is None)else((any(_s(r,ht)for r in t[0])or any(not(t[1]and _s(x,tuple(t[1])))for x in ht))if(_i(t,tuple)and len(t)==3)else((_s(t[0],ht)or any(_s(x,t[0])and not(t[1]and _s(x,tuple(t[1])))for x in ht))if _i(t,tuple)else _s(t,ht))))),(lambda t,ht:(t,)if(ht is None or ht==())else((()if _BE in ht else((_fs((_BE,)),_fs(ht),1),))if t is None else((()if any(_s(r,ht)for r in t[0])else((t[0],t[1]|_fs(ht),1),))if(_i(t,tuple)and len(t)==3)else((()if _s(t[0],ht)else(((t[0],t[1]|ss),)if(ss:=_fs(x for x in ht if _s(x,t[0])))else(t,)))if _i(t,tuple)else(()if _s(t,ht)else(t,)))))),(lambda t,ht:(t,)if(ht is None or ht==())else(tuple((_fs((_BE,x)),_fs0,1)for x in ht)if t is None else(((t,)if any(_s(r,ht)for r in t[0])else tuple((t[0]|{x},t[1],1)for x in ht if not(t[1]and _s(x,tuple(t[1])))))if(_i(t,tuple)and len(t)==3)else(((t,)if _s(t[0],ht)else tuple((x,_fs(e for e in t[1]if _s(e,x)))for x in ht if _s(x,t[0])and not(t[1]and _s(x,tuple(t[1])))))if _i(t,tuple)else((t,)if _s(t,ht)else())))))
 def _is_irref(cs):
- if cs.guard is not None:return False
- q_=[cs.pattern]
+ q_=[]if cs.guard is not None else[cs.pattern]
  while q_:
   if _MA and _i(u_:=q_.pop(),_MA):
    if u_.pattern is None:return True
@@ -97,11 +93,12 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
   if bp_ or not(pa_m and fd and pp_)or any(id(c)not in tr_c for c in p_cs):continue
   vv,vp,av,aa,sn,nv,rf,pf,ua,rs,bs,tf,es,ea,ef,sv_m,ml,lp_b,fn_b={},_dd(set),_dd(set),set(),set(),0,set(),set(),_dd(set),[],[],[],[],[],[],{},[],[64],[8];_ra=lambda fi,tr=True:(rf.add(fi),(rs[-1].append(fi)if(tr and rs)else None),([ua[a].add(fi)for a in _ancs(fd[fi][3])]if(fi not in pf and fd[fi][3])else None))if fi not in rf else None;_dr,_de=(lambda b,ki,dst:[(dst.update(bl_[p_:]),_p(b[7][ki],id(bl_),ln_))for bl_ in rs[b[0]:]if(p_:=b[7][ki].get(id(bl_),0))<(ln_:=len(bl_))]),(lambda r0,em,ec,t_:((d_:=em.setdefault(t_,set())),(c_:=ec.setdefault(t_,{})),[(d_.update(bl_[p_:]),_p(c_,id(bl_),ln_))for bl_ in rs[r0:]if(p_:=c_.get(id(bl_),0))<(ln_:=len(bl_))]));_ot=lambda o:next((_fs0.union(*(hi[6][t_][id(o)]for t_ in hi[1]if t_ in hi[6]and id(o)in hi[6][t_]))if hi is not o else o[1]for hi in reversed(ea)if hi is o or(hi[8]and hi[1])),o[1]);_ud,_ad=(lambda bu_:[((vv.pop(k,None)if old is None else _p(vv,k,old)),ml.append(k))for k,old in reversed(bu_)]),(lambda df_,ac,au:[(_p(ac,k,ac[k]+1),(au[k].update(v_)if v_ else None))for k,v_ in df_.items()])
   def _px(tfs_,xa=(),ur=True):
-   if not tfs_:return
-   if es and len(tf)==es[-1][3]:e=es[-1];em,ec,el,ep,r0,ie=e[1],e[2],e[4],e[5],e[0],True
-   elif tf:t=tf[-1];em,ec,el,ep,r0,ie=t[16],t[17],t[18],t[19],t[0],False
-   else:return
-   for t_,fs_,pr_ in tfs_:(_de(r0,em,ec,t_)if ur else em.setdefault(t_,set()));(em[t_].update(fs_)if fs_ else None);(em[t_].update(xa)if xa else None);el.append(t_);[(o[5][3][t_].update(st_)if(not ie or len(es)==o[4])and len(tf)==o[3]else((d_:=ep.setdefault(t_,{})),d_.setdefault(id(o),set()).update(st_),((d_.setdefault(-id(o),set()).add(1))if(pr_ is None or -id(o)in pr_)else None)))for o in ea for st_ in((pr_.get(id(o),_ot(o))if pr_ is not None else _ot(o)),)]
+   nonlocal dyn,hc_
+   if not tfs_ or not((es and len(tf)==es[-1][3])or tf):return
+   em,ec,el,ep,r0,ie=(e[1],e[2],e[4],e[5],e[0],True)if(es and len(tf)==es[-1][3]and(e:=es[-1]))else((t:=tf[-1])[16],t[17],t[18],t[19],t[0],False)
+   for t_,fs_,pr_ in tfs_:
+    if t_ not in em and len(em)>=16:dyn=hc_=True;return
+    (_de(r0,em,ec,t_)if ur else em.setdefault(t_,set()));(em[t_].update(fs_)if fs_ else None);(em[t_].update(xa)if xa else None);el.append(t_);[(o[5][3][t_].update(st_)if(not ie or len(es)==o[4])and len(tf)==o[3]else((d_:=ep.setdefault(t_,{})),d_.setdefault(id(o),set()).update(st_),((d_.setdefault(-id(o),set()).add(1))if(pr_ is None or -id(o)in pr_)else None)))for o in ea for st_ in((pr_.get(id(o),_ot(o))if pr_ is not None else _ot(o)),)]
   def _me(b,di,hi,ci):
    nonlocal dyn,hc_;dm,had,org=b[di],b[hi],b[12];[((dm.setdefault(k,set(org.get(k)or())if had else set())),((((dyn:=True),(hc_:=True))if len(u_:=dm[k]|cv_)>4 else _p(dm,k,u_))if(cv_:=vv.get(k))else None))for k in ml[b[ci]:]];b[ci],b[hi]=len(ml),True
   def _sr(ns_,*,reg=True):
@@ -163,10 +160,13 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
        if dyn:break
        ht=_ht(h,xs);mc=[ct_ for ct_ in lv if _em(ct_,ht)];mt=_fs0.union(*(lv[ct_]for ct_ in mc));cht=tuple(ch)if ch else()
        if ht==()or(ht is not None and cht and all(_s(c_,cht)for c_ in ht))or(pb and not mt):continue
-       o[1]=_fs0;o[7]={};(h.type is not None and _sr([h.type,*_ws(h.type)]));o[1]=mt;rm=_dd(set);[rm[nt_].update(lv[ct_])for ct_ in mc for nt_ in _nr(ct_,ht)];(not pb and[rm[nt_]for nt_ in _nr((_fs((_BE,)),_fs(ch),1),ht)]);o[7]=dict(rm);blh,buh,ooh=[],[],{};rs.append(blh);(_sv(_mi(h.name),None,buh,hm)if h.name else None);exh=_wm(h.body,buh,hm,ooh);ooh.pop(id(o),None);dfh={k:vv.get(k)for k,_ in buh};_ud(buh);rs.pop();[rf.discard(fi)for fi in blh]
+       o[1]=_fs0;o[7]={};(h.type is not None and _sr([h.type,*_ws(h.type)]));o[1]=mt;rm=_dd(set);[rm[nt_].update(lv[ct_])for ct_ in mc for nt_ in _nr(ct_,ht)];(not pb and[rm[nt_]for nt_ in _nr((_fs((_BE,)),_fs(ch),1),ht)])
+       if len(rm)>16:dyn=hc_=True;break
+       o[7]=dict(rm);blh,buh,ooh=[],[],{};rs.append(blh);(_sv(_mi(h.name),None,buh,hm)if h.name else None);exh=_wm(h.body,buh,hm,ooh);ooh.pop(id(o),None);dfh={k:vv.get(k)for k,_ in buh};_ud(buh);rs.pop();[rf.discard(fi)for fi in blh]
        if not exh:nh+=1;adt.update(blh);fl.update(mt);ek=0;_ad(dfh,hc,hu);oos.append(ooh);(pb and exb!=0 and[((ht1:=_ot(o_)),(h7:={}),[([h7.setdefault(nt_,set()).update(set().union(*(eh[5][k_][id(o_)]for k_ in os_)))for nt_ in _nr(ct_,ht)]if all(k_ in eh[5]and id(o_)in eh[5][k_]and -id(o_)not in eh[5][k_]for k_ in os_)else[h7.setdefault(k7,set()).update(iv_)for k7,v7 in o_[7].items()if(iv_:=v7&ht1)or not v7])for ct_ in mc for os_ in(lv[ct_],)],(h7 and _p(ooh,id(o_),(o_,ooh[id(o_)][1]&ht1,{k7:v7&ht1 for k7,v7 in ooh[id(o_)][2].items()if not v7 or(v7&ht1)})if id(o_)in ooh else(o_,ht1,h7))))for o_ in ea[:-1]])
        else:ek=max(ek,exh)if ek else 0
        nl_=_dd(set);[nl_[nt_].update(os_)for ct_,os_ in lv.items()for nt_ in _er(ct_,ht)];lv=nl_;(ch.update(ht)if ht is not None else None)
+       if len(lv)>16:dyn=hc_=True;break
       ea.pop();[adt.update(eh[1].get(t_,()))for t_ in fl];(bs and([bs[-1][1].update(eh[1].get(t_,()))for t_ in o[5][0]],[bs[-1][3].update(eh[1].get(t_,()))for t_ in o[5][1]]));(tf and[tf[-1][5].update(eh[1].get(t_,()))for t_ in o[5][2]]);(o[5][3]and(te:=es[-1][1]if(es and len(tf)==es[-1][3])else(tf[-1][16]if tf else None))is not None and[te.setdefault(rt_,set()).update(eh[1].get(t_,()))for rt_,ss_ in o[5][3].items()for t_ in ss_]);_mp=lambda os_:{oi:set().union(*(eh[5][o_][oi]for o_ in os_ if o_ in eh[5]and oi in eh[5][o_]))for oi in{k_ for o_ in os_ for k_ in eh[5].get(o_,())}}or None
       (lv and _px([(ct_,set().union(*(eh[1][o_]for o_ in os_)),(_mp(os_)if pb else None))for ct_,os_ in lv.items()],ur=(sb is None)));hent={k:vv.get(k)for k in(set(tm)|set(hc))};_ud(list(prs.items()));(nh and((nl:=nl+nh),[(_p(ac,k,ac[k]+nh),(au[k].update(hu[k])if k in hu else None),(au[k].update(hent[k])if(hc[k]<nh and hent[k])else None))for k in hent]));[tm[k].update(v_)for k,v_ in hm.items()]
      ((bs.pop(),tf.pop())if sb is not None else None);[tm[k].update(v_)for k,v_ in em_.items()];(mu is not None and[mu[k].update(v_)for k,v_ in tm.items()]);ksf=(set(ac)|set(tm)|set(sb[8])|set(sb[9]))if st.finalbody else set();prf={k:vv.get(k)for k in ksf};(nl and _ja(au,ac,nl));exf=0
