@@ -55,21 +55,20 @@ def _strip_md_code_spans(s,ref_defs=None):
   e=j+1
   while e<n and s[e] =="`":e+=1
   bk.setdefault(e-j,[]).append((j,e));i=e
- out,pos,ptr,nm,nq,lg,no_rp,no_gt,no_tc,rp_lo,rp_hi,lw,bd,rb,lp,i= [],0,{k:0 for k in bk},[False] *4,[False,False],s.rfind(">"),s.rfind(")"),False,set(),-1,-1,-1,0,-1,-1,0
+ out,pos,ptr,nm,nq,lg,no_rp,no_gt,no_tc,rp_lo,rp_hi,lw,st,ep,rb,rb_im,i= [],0,{k:0 for k in bk},[False] *4,[False,False],s.rfind(">"),s.rfind(")"),False,set(),-1,-1,-1,[],0,-1,False,0
  _sp=lambda a,b:(out.append(s[pos:a]),out.append("".join("\n" if c=="\n" else "\x01" for c in s[a:b])))
  while i<n:
   ch=s[i]
-  if ch=="\\" and i+1<n and s[i+1]in("`","<","\\","[","]","("):lw,i=i+1,i+2;continue
+  if ch=="\\" and i+1<n and s[i+1]in("`","<","\\","[","]","(","!"):lw,i=i+1,i+2;continue
   if ch=="[":
    if ref_defs and rb>=0 and i-1==rb:
     j,lim=i+1,min(n,i+1001)
     while j<lim and s[j]not in "[]":j+=2 if(s[j] =="\\" and j+1<lim and s[j+1]in pm)else 1
-    if j<lim and s[j] =="]" and 0<j-i-1<=999 and _WS_RE.sub(" ",s[i+1:j].strip()).casefold()in ref_defs:lw,i,rb=j,j+1,-1;continue
-   bd,lw,i=bd+1,i,i+1;continue
-  if ch=="]":((bd:=bd-1),(rb:=i))if bd>0 else None;lw,i=i,i+1;continue
+    if j<lim and s[j] =="]" and 0<j-i-1<=999 and _WS_RE.sub(" ",s[i+1:j].strip()).casefold()in ref_defs:(ep:=ep+(0 if rb_im else 1));lw,i,rb=j,j+1,-1;continue
+   st.append((i>0 and s[i-1]=="!" and lw==i-1,ep));lw,i=i,i+1;continue
+  if ch=="]":((t_:=st.pop()),(((rb:=i),(rb_im:=t_[0]))if(t_[0]or t_[1]==ep)else(rb:=-1)))if st else None;lw,i=i,i+1;continue
   if ch=="(":
    if rb>=0 and i-1==rb:
-    lp=i
     if i<no_rp:
      j,ok_d=next((k for k in range(i+1,n)if not s[k].isspace()),n),False
      if j<n and s[j] =="<":
@@ -96,7 +95,7 @@ def _strip_md_code_spans(s,ref_defs=None):
          if tc==")":rp_lo,rp_hi=jt,j
         if j<n and s[j] ==tc:j=next((k for k in range(j+1,n)if not s[k].isspace()),n)
         else:(no_tc.add(tc)if j>=n else None);ok_d=False
-      if ok_d and j<n and s[j] ==")":lw,i,rb=j,j+1,-1;continue
+      if ok_d and j<n and s[j] ==")":(ep:=ep+(0 if rb_im else 1));lw,i,rb=j,j+1,-1;continue
    lw,i=i,i+1;continue
   if ch=="<":
    hh= -1

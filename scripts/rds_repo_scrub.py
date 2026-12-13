@@ -30,13 +30,13 @@ def _fmt_val(v,sp,conv=-1):
  except(ValueError,TypeError,OverflowError):return None,False
 def _dec_fmid(mid,q,is_raw):
  try:return mid if(is_raw or "\\" not in mid)else(v if _isa((v:=ast.literal_eval(q+mid+q)),str)else mid)
- except(SyntaxError,ValueError):return mid
+ except(SyntaxError,ValueError,RecursionError,MemoryError):return mid
 def _dec_py_str(tok_s):
  try:v=ast.literal_eval(tok_s);return v.decode("latin-1")if _isa(v,bytes)else(v if _isa(v,str)else "")
- except(SyntaxError,ValueError):
+ except(SyntaxError,ValueError,RecursionError,MemoryError):
   try:
    if _isa((nd:=ast.parse(tok_s,mode="eval").body),_JS)and all(_isa(x,_C)and _isa(x.value,str)for x in nd.values):return "".join(x.value for x in nd.values)
-  except SyntaxError:pass
+  except(SyntaxError,ValueError,RecursionError,MemoryError):pass
   return next(((s:=tok_s.lstrip("rRfFbBuU"))[len(q):-len(q)]for q in('"""',"'''",'"',"'")if len(s:=tok_s.lstrip("rRfFbBuU")) >=2*len(q)and s.startswith(q)and s.endswith(q)),"")
 def _nfa_mul(a,b):
  out= []

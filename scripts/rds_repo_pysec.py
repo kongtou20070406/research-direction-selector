@@ -19,7 +19,6 @@ def _cond_key(e):
   k,p= (("is" if not eq_ else "eq",*sorted((la,ra))),_isa(op,(ast.Is,ast.Eq)))if _isa(op,(ast.Is,ast.IsNot,ast.Eq,ast.NotEq))else((("in",la,ra),_isa(op,ast.In))if _isa(op,(ast.In,ast.NotIn))else(((type(op).__name__,la,ra),True)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else(None,False)))
   if k is not None:return(k,(not p)if inv else p)
  return None
-_cmp_op=lambda op,a,b:(a==b)if _isa(op,ast.Eq)else((a!=b)if _isa(op,ast.NotEq)else((((a is b)if _isa(op,ast.Is)else(a is not b))if(type(a)is not type(b)or a is None or _isa(a,bool))else None)if _isa(op,(ast.Is,ast.IsNot))else((((a<b)if _isa(op,ast.Lt)else((a<=b)if _isa(op,ast.LtE)else((a>b)if _isa(op,ast.Gt)else(a>=b))))if((_isa(a,(int,float))and _isa(b,(int,float)))or(type(a)is type(b)and _isa(a,(str,bytes))))else None)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else((((a in b)if _isa(op,ast.In)else(a not in b))if(type(a)is type(b)and _isa(a,(str,bytes)))else None)if _isa(op,(ast.In,ast.NotIn))else None))))
 def _num_bin(op,a,b):
  if not(_isa(a,(int,float))and _isa(b,(int,float)))or(_isa(op,(_FD,ast.Mod))and b==0):return None,False
  if _isa(a,int)and _isa(b,int)and((_isa(op,_M)and a and b and a.bit_length() +b.bit_length() >60)or(not _isa(op,_M)and max(a.bit_length(),b.bit_length()) >60)):return None,True
@@ -29,7 +28,7 @@ def _num_bin(op,a,b):
 def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
  try:tree=ast.parse(text)
  except(SyntaxError,ValueError,RecursionError,MemoryError):return None
- idx,hvs,is_c,cs_,cb_,cn_,nn_,in_,im_,tn,tv_,fvv,fvs,mop,ml_,cm_,mn_,ab_,hn_,od_,stk,n_pl,tr_c,nfa_c,bc,jhe,dln= (ss,ps),set(),{},{},{},{},set(),set(),{},set(),{},{},{},set(),{},{},set(),set(),set(),[],[(tree,False)],len(pl),{},{},{},{},(len(ss) !=len(ps))
+ idx,hvs,is_c,cs_,cb_,cn_,nn_,in_,im_,tn,tv_,fvv,fvs,mop,ml_,cm_,mn_,ab_,hn_,od_,stk,n_pl,tr_c,nfa_c,bc,jhe,dln,cmp_d,btv_c= (ss,ps),set(),{},{},{},{},set(),set(),{},set(),{},{},{},set(),{},{},set(),set(),set(),[],[(tree,False)],len(pl),{},{},{},{},(len(ss) !=len(ps)),set(),{}
  while stk:nd,seen=stk.pop();(od_.append(nd)if seen else(stk.append((nd,True)),stk.extend((ch,False)for ch in _ic(nd)if not(_isa(nd,_JS)and _isa(ch,_C)))))
  def _fv_eval(nd):
   if not _isa(nd,_FV)or nd.conversion not in(-1,115,114,97):return False,None,None
@@ -70,7 +69,7 @@ def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
     if ps0 and nid not in hn_ and cnt_c is not None and(sv:=cs_.get(id(s_nd)))is not None and(cnt_c<=0 or not sv or len(sv) *cnt_c<=4096):is_c[nid],cs_[nid],tv_[nid] ="s",(r:=_rep_seq(sv,cnt_c)),bool(r);mn_.add(nid);ab_.add(id(s_nd))
     elif ps0 and nid not in hn_ and cnt_c is not None and(bv:=cb_.get(id(s_nd)))is not None and(cnt_c<=0 or not bv or len(bv) *cnt_c<=4096):is_c[nid],cb_[nid],tv_[nid] ="b",(rb:=_rep_seq(bv,cnt_c)),bool(rb);mn_.add(nid);ab_.add(id(s_nd))
     else:mop.add(nid);mn_.add(nid);(ab_.add(lid)if lr_m else None);(ab_.add(rid)if rl_m else None);((_put(is_c,nid,ct),(_put(tv_,nid,bool(tv_[id(s_nd)]and cnt_c>0))if(cnt_c is not None and id(s_nd)in tv_)else None))if(ps0 and(ct:=is_c.get(id(s_nd))))else None)
-  elif _isa(nd,ast.Compare)and nid not in hn_:_cv=lambda x:(True,cs_[id(x)])if id(x)in cs_ else((True,cb_[id(x)])if id(x)in cb_ else((True,cn_[id(x)])if id(x)in cn_ else((True,None)if(_isa(x,_C)and x.value is None)else((True,tv_[id(x)])if(_isa(x,_U)and _isa(x.op,_Nt)and id(x)in tv_)else(False,None)))));vs_=[_cv(x)for x in(nd.left,*nd.comparators)];(None if not all(ok for ok,_ in vs_)else(((tv_.__setitem__(nid,rv_),_put(cn_,nid,rv_),nn_.add(nid),in_.add(nid),_put(im_,nid,int(rv_)))if(rv_:=(False if any(r is False for r in rs_)else(True if all(r is True for r in rs_)else None)))is not None else None)if(rs_:=[_cmp_op(op,vs_[i][1],vs_[i+1][1])for i,op in enumerate(nd.ops)])else None))
+  elif _isa(nd,ast.Compare)and nid not in hn_:_unp.eval_cmp(nd,nid,cs_,cb_,cn_,tv_,nn_,in_,im_,cmp_d)
   elif _isa(nd,_NE):_copy_meta(nid,id(nd.value));((mn_.add(nid),ab_.add(id(nd.value)))if(is_c.get(id(nd.value))or id(nd.value)in mn_)else None);(nn_.add(nid)if id(nd.value)in nn_ else None);((in_.add(nid),_put(im_,nid,im_.get(id(nd.value),0)))if id(nd.value)in in_ else None);(tn.add(nid)if id(nd.value)in tn else None)
   elif _isa(nd,(_I,_BO)):
    if _isa(nd,_I):tv=tv_.get(id(nd.test));chs,ftv= ([nd.body]if tv is True else([nd.orelse]if tv is False else[nd.body,nd.orelse])),None
@@ -92,15 +91,16 @@ def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
   except(_tk.TokenError,IndentationError,ValueError):return[val],True
  def _btv(e,env,d=0):
   if(tv:=tv_.get(id(e)))is not None or not env or d>12:return tv
-  if(ck:=_cond_key(e))is not None and ck[0]in env:return env[ck[0]] ==ck[1]
-  if _isa(e,_U)and _isa(e.op,_Nt):return(not t)if(t:=_btv(e.operand,env,d+1))is not None else None
-  if _isa(e,_I):return _btv(e.body,env,d+1)if(t:=_btv(e.test,env,d+1))is True else(_btv(e.orelse,env,d+1)if t is False else None)
-  if not _isa(e,_BO):return None
-  ia,sn=_isa(e.op,_An),False
-  for v in e.values:
-   if((t:=_btv(v,env,d+1))is False and ia)or(t is True and not ia):return t
-   sn=sn or(t is None)
-  return None if sn else ia
+  ck_k=(id(e),frozenset(env.items()))if(d==0 and _isa(e,(_BO,_I,_U)))else None
+  if ck_k is not None and ck_k in btv_c:return btv_c[ck_k]
+  res=(env[ck[0]]==ck[1])if((ck:=_cond_key(e))is not None and ck[0]in env)else(((not t)if(t:=_btv(e.operand,env,d+1))is not None else None)if(_isa(e,_U)and _isa(e.op,_Nt))else((_btv(e.body,env,d+1)if(t:=_btv(e.test,env,d+1))is True else(_btv(e.orelse,env,d+1)if t is False else None))if _isa(e,_I)else None))
+  if _isa(e,_BO):
+   ia,sn=_isa(e.op,_An),False
+   for v in e.values:
+    if((t:=_btv(v,env,d+1))is False and ia)or(t is True and not ia):res=t;break
+    sn=sn or(t is None)
+   else:res=None if sn else ia
+  (ck_k is not None and len(btv_c)<512 and _put(btv_c,ck_k,res));return res
  def _apply_ne(e,ev):
   st_= [e]if id(e)in hn_ else[]
   while st_:
@@ -208,7 +208,7 @@ def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
   if not rt:return False
   ls,bs0=_nd_lits(nd),["".join(ch)for rs,_,_,_ in(brs or())for ch,_,_,ct in rs if ct in("s","b")] +list(ts or());bs= [*bs0,*(_sc._uqm(s)[0]for s in bs0 if "%" in s)]
   return(any("bearer" in s.lower()or "%" in s for s in bs)or _nfa_hit(nd,"auth"))if auth else(ml_.get(id(nd),4096) >=19 and(any(_sc._TRUNC_ANCHOR_RE.search(s)for s in bs)or _nfa_hit(nd,"main"))and not(it and any(_sc._PREFIX_PH_RE.search(s)or _sc._UNANCHORED_PH_RE.search(s)for s in(*ls,*bs))))
- dead=set()if rt else _unp.dead_ids(tree,tv_)
+ dead=set()if rt else _unp.dead_ids(tree,tv_,cmp_d)
  for nd in od_:
   if id(nd)not in ab_ and id(nd)not in dead and(is_c.get(id(nd))or id(nd)in mn_):brs,tr,ts=_runs(nd);[[hvs.add(_span_iv(s))for s in nds]for rs,_,_,_ in brs for ch,nds,he,ct in rs if ct in("s","b")and(len(ch) >=2 or he)and _bhs(ch,is_test=it)];(hvs.add(_span_iv(nd))if(tr and _trunc_hit(nd,False,brs,ts))else None)
  return(_unp.scan_auth_assigns(od_,{"is_c":is_c,"mix_n":mn_,"tup_n":tn,"ch_map":cm_,"has_ne":hn_,"runs":_runs,"btv":_btv,"apply_ne":_apply_ne,"bo_ck":_bo_ck,"trunc_hit":_trunc_hit,"nfa_hit":_nfa_hit,"span_iv":_span_iv,"hit_ivs":hvs,"is_test":it,"redact_trunc":rt,"dead":dead})or _sc._expand_ivs(list(hvs)))

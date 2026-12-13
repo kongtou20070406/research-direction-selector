@@ -914,4 +914,39 @@ def test_v57_astra_ten_closures(tmp_path, monkeypatch):
     assert not err10 and len(out10) == 1 and out10[0].name == "leaf.py"
 
 
+def test_v58_astra_ten_closures(tmp_path, monkeypatch):
+    # P1-1a: implicit work() except FileNotFoundError then except OSError excludes FileNotFoundError -> 0 FP
+    assert not _ast("v58_p1a.py", f"from argparse import {_P}\ndef f(work):\n    p = {_P}()\n    try: work()\n    except FileNotFoundError: return\n    except OSError:\n        try: raise\n        except FileNotFoundError:\n            p.{_AA}('--x'); ns = p.{_PA}([])\n")[0]
+    # P1-1b: multiple-inheritance Both(ValueError, LookupError) on implicit work() -> LookupError NOT skipped -> 0 FP
+    assert not _ast("v58_p1b.py", f"from argparse import {_P}\nclass Both(ValueError, LookupError): pass\ndef work(): raise Both()\ndef f():\n    p = {_P}(); p.{_AA}('--x'); ns = p.{_PA}(['--x', 'ok'])\n    try: work()\n    except ValueError:\n        try: raise\n        except LookupError: return ns.x\n")[0]
+    # P1-2: impure inner() before bare raise in while True must NOT transfer FileNotFoundError onto outer OSError -> 0 FP
+    assert not _ast("v58_p2.py", f"from argparse import {_P}\ndef outer(): raise PermissionError()\ndef inner(): raise FileNotFoundError()\ndef f():\n    p = {_P}(); p.{_AA}('--x'); ns = p.{_PA}(['--x', 'ok'])\n    try: outer()\n    except OSError:\n        while True:\n            try:\n                inner(); raise\n            except FileNotFoundError: break\n            finally: pass\n        try: raise\n        except PermissionError: return ns.x\n")[0]
+    # P1-3: chained comparison short-circuit `1 == 2 == ("sk-" + "Z"*20)` -> 0 confirmed FP, still redacted for pack
+    sk_p, hk = "s" + "k-", "Authoriz" + "ation"
+    s_ch = f'result = 1 == 2 == ("{sk_p}" + "Z" * 20)\n'
+    assert not sc.secret_lines_in_text(s_ch, redact_trunc=False) and sc.secret_lines_in_text(s_ch, redact_trunc=True) == {1}
+    # P1-4: constant int-in-bytes `(65 in b"A") * ...` & scalar-in-tuple `(1 in (1, 2)) * ...` caught & redacted in pack
+    r4, pk4 = tmp_path / "p58_4", tmp_path / "p58_4.md"
+    _wr(r4 / "m.py", f'try: pass\nexcept Exception: pass\nkey = "{sk_p}" + (65 in b"A") * "ABCDEFGHIJKLMNOPQRST"\n')
+    rep4 = au.run_repo_audit(r4, pack_out=pk4)
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" for d in rep4["confirmed"]) and "ABCDEFGHIJKLMNOPQRST" not in pk4.read_text(encoding="utf-8")
+    assert sc.secret_lines_in_text(f'key = "{sk_p}" + (1 in (1, 2)) * "ABCDEFGHIJKLMNOPQRST"\n', redact_trunc=False) == {1}
+    # P1-5: inactive outer link `[[a](#)](<https://...>)` still masks inner URI autolink -> 0 FP
+    r5 = tmp_path / "p58_5"; _wr(r5 / "README.md", "[[a](#)](<https://example.org/?q=[label](missing.md)>)\n")
+    assert not [d for d in au.run_repo_audit(r5)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    # P1-6: all-skipped invariant test + conftest exitstatus=1 -> unchecked runner exit, NOT confirmed INVARIANT-TEST-FAILED
+    r6 = tmp_path / "p58_6"; _wr(r6 / "tests" / "test_skip_invariant.py", "import pytest\n@pytest.mark.skip(reason='opt')\ndef test_s(): pass\n")
+    _wr(r6 / "tests" / "conftest.py", "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 1\n")
+    rep6 = au.run_repo_audit(r6, run_invariants=True)
+    assert rep6["ok"] is True and not any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep6["confirmed"]) and any("rc=1" in u for u in rep6["unchecked"])
+    # P1-8: 600-deep nested body lambdas in iterative _nested_free -> no RecursionError
+    src8 = f"from argparse import {_P}\ndef f():\n    p = {_P}(); p.{_AA}('--x'); ns = p.{_PA}([])\n    g = " + "lambda: " * 600 + "0\n    return ns.x\n"
+    assert not _ast("v58_lam600.py", src8)[0]
+    # P1-tok: deeply nested f-string addition -> _dec_py_str catches RecursionError cleanly without crashing audit
+    assert sc.py_concat_secret_lines('f"{' + "+".join(["0"] * 6000) + '}"\n') == set()
+    # P1-quad: memoized _btv keeps chained assignment with flat BoolOp strictly O(n) linear
+    _lin(monkeypatch, lambda n: sc.py_concat_secret_lines(f'x, h["{hk}"] = ' * n + "(" + "a or " * n + "a, 0) if flag else (0, 0)\n"), (32, 64, 128))
+
+
+
 

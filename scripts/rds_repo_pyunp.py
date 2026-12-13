@@ -8,11 +8,31 @@ _isa,_env_set,_env_mut,_env_with,_env_pop,_merge_ev=isinstance,_sc._env_set,_sc.
 _bl,_aks,_N,_T,_L,_S,_I,_BO,_NE,_SUB,_AT,_ic=bisect.bisect_left,_sc._AUTH_KEY_RE.search,ast.Name,ast.Tuple,ast.List,ast.Starred,ast.IfExp,ast.BoolOp,ast.NamedExpr,ast.Subscript,ast.AST,ast.iter_child_nodes
 
 
-def dead_ids(tree,tv_):
+_cmp_op=lambda op,a,b:(a==b)if _isa(op,ast.Eq)else((a!=b)if _isa(op,ast.NotEq)else((((a is b)if _isa(op,ast.Is)else(a is not b))if(type(a)is not type(b)or a is None or _isa(a,bool))else None)if _isa(op,(ast.Is,ast.IsNot))else((((a<b)if _isa(op,ast.Lt)else((a<=b)if _isa(op,ast.LtE)else((a>b)if _isa(op,ast.Gt)else(a>=b))))if((_isa(a,(int,float))and _isa(b,(int,float)))or(type(a)is type(b)and _isa(a,(str,bytes))))else None)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else((((a in b)if _isa(op,ast.In)else(a not in b))if((type(a)is type(b)and _isa(a,(str,bytes)))or(_isa(b,bytes)and _isa(a,int)and 0<=a<=255)or _isa(b,tuple))else None)if _isa(op,(ast.In,ast.NotIn))else None))))
+def eval_cmp(nd,nid,cs_,cb_,cn_,tv_,nn_,in_,im_,cmp_d):
+ def _cv(x):
+  ix=id(x)
+  if ix in cs_:return True,cs_[ix]
+  if ix in cb_:return True,cb_[ix]
+  if ix in cn_:return True,cn_[ix]
+  if _isa(x,ast.Constant)and x.value is None:return True,None
+  if _isa(x,ast.UnaryOp)and _isa(x.op,ast.Not)and ix in tv_:return True,tv_[ix]
+  if _isa(x,(_T,_L)):
+   xs_=[_cv(e)for e in x.elts]
+   if all(ok for ok,_ in xs_):return True,tuple(v for _,v in xs_)
+  return False,None
+ pv,ak=_cv(nd.left),True
+ for i_,(op_,cp_)in enumerate(zip(nd.ops,nd.comparators)):
+  cv_=_cv(cp_);r_=_cmp_op(op_,pv[1],cv_[1])if(pv[0]and cv_[0])else None
+  if r_ is False:tv_[nid]=cn_[nid]=False;nn_.add(nid);in_.add(nid);im_[nid]=0;cmp_d.update(id(x_)for x_ in nd.comparators[i_+1:]);return
+  if r_ is not True:ak=False
+  pv=cv_
+ if ak and nd.ops:tv_[nid]=cn_[nid]=True;nn_.add(nid);in_.add(nid);im_[nid]=1
+def dead_ids(tree,tv_,cd=()):
  dead,stk=set(),[(tree,False)]
  while stk:
   nd_,dd_=stk.pop()
-  if dd_:dead.add(id(nd_));stk.extend((c_,True)for c_ in _ic(nd_));continue
+  if dd_ or id(nd_)in cd:dead.add(id(nd_));stk.extend((c_,True)for c_ in _ic(nd_));continue
   if _isa(nd_,_I)and(tv:=tv_.get(id(nd_.test)))is not None:stk.extend(((nd_.test,False),(nd_.body,tv is False),(nd_.orelse,tv is True)))
   elif _isa(nd_,ast.If)and(tv:=tv_.get(id(nd_.test)))is not None:stk.extend([(nd_.test,False),*((c_,tv is False)for c_ in nd_.body),*((c_,tv is True)for c_ in nd_.orelse)])
   elif _isa(nd_,_BO):
