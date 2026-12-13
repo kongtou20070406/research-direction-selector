@@ -1145,6 +1145,29 @@ def test_v63_astra_five_closures(tmp_path):
     assert not _ast("v63_h_elif.py", f"from argparse import {_P}, Namespace\ndef main(cond):\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'cli'])\n    if cond:\n        pass\n    elif (args := Namespace(flag='local')):\n        return args.flag\n    return args.flag\n")[0]
 
 
+def test_v64_astra_three_closures(tmp_path):
+    # P1-1a: conditional `And` walrus rebind clears old alias inside if-body (0 FN) while keeping post-if false path (0 FP)
+    c_1a = _ast("v64_1a.py", f"import argparse\ndef train(argv, load_saved):\n    p = argparse.{_P}()\n    p.{_AA}('--resume')\n    p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}(argv)\n    if cfg.resume and (cfg := load_saved(cfg.resume)):\n        return cfg.epochs\n    return 10\n")[0]
+    assert len(c_1a) == 1 and "`epochs`" in c_1a[0]["message"]
+    assert not _ast("v64_1a_fp.py", f"import argparse\ndef train(argv, load_saved):\n    p = argparse.{_P}()\n    p.{_AA}('--resume')\n    p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}(argv)\n    if cfg.resume and (cfg := load_saved(cfg.resume)):\n        pass\n    return cfg.epochs\n")[0]
+    c_1a_chain = _ast("v64_1a_ch.py", f"import argparse\ndef train(argv, load_saved, ok):\n    p = argparse.{_P}()\n    p.{_AA}('--resume')\n    p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}(argv)\n    if cfg.resume and (cfg := load_saved(cfg.resume)) and ok(cfg.epochs):\n        return 1\n    return 0\n")[0]
+    assert len(c_1a_chain) == 1 and "`epochs`" in c_1a_chain[0]["message"]
+    # P1-1b: ast.Dict interleaved key/value eval order (0 FP on `{"cli": cfg.lr, (cfg := saved).name: cfg.lr}`)
+    assert not _ast("v64_1b.py", f"import argparse\ndef compare(argv, saved):\n    p = argparse.{_P}()\n    p.{_AA}('--lr', type=float)\n    cfg = p.{_PA}(argv)\n    return {{'cli': cfg.lr, (cfg := saved).name: cfg.lr}}\n")[0]
+    # P1-2: module top-level `if __name__ == "__main__":` training entry catches unread `--seed`, degrades safely on closure/`globals()`
+    c_2 = _ast("train.py", f"import argparse\nif __name__ == '__main__':\n    p = argparse.{_P}()\n    p.{_AA}('--epochs', type=int)\n    p.{_AA}('--seed', type=int)\n    args = p.{_PA}()\n    print(args.epochs)\n")[0]
+    assert len(c_2) == 1 and "`seed`" in c_2[0]["message"] and c_2[0]["line"] == 5
+    assert not _ast("train_cl.py", f"import argparse\ndef helper(): return args.seed\nif __name__ == '__main__':\n    p = argparse.{_P}()\n    p.{_AA}('--seed', type=int)\n    args = p.{_PA}()\n    print(helper())\n")[0]
+    assert not _ast("train_gl.py", f"import argparse\nif __name__ == '__main__':\n    p = argparse.{_P}()\n    p.{_AA}('--seed', type=int)\n    args = p.{_PA}()\n    print(globals()['args'].seed)\n")[0]
+    # P1-3: UTF-8 BOM on Markdown must NOT invert opening code fence; findings match no-BOM identically
+    r_bom, r_nob = tmp_path / "bom", tmp_path / "nobom"
+    body_md = "```md\n[demo](example.md)\n```\n\n[train](train.md)\n"
+    (r_bom / "README.md").parent.mkdir(parents=True, exist_ok=True); (r_bom / "README.md").write_bytes(b"\xef\xbb\xbf" + body_md.encode("utf-8"))
+    _wr(r_nob / "README.md", body_md)
+    fb, fn = [(d["code"], d["line"], d["message"]) for d in au.run_repo_audit(r_bom)["confirmed"]], [(d["code"], d["line"], d["message"]) for d in au.run_repo_audit(r_nob)["confirmed"]]
+    assert fb == fn and len(fb) == 1 and fb[0][1] == 5 and "train.md" in fb[0][2]
+
+
 
 
 

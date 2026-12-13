@@ -79,7 +79,7 @@ def _collect_inventory(repo,*,max_bytes=_MAX_SCAN_BYTES,ex_in=None,ex_ab=None):
   if rext==".py":
    try:enc,_=tokenize.detect_encoding(io.BytesIO(raw).readline);text=raw.decode(enc,errors="replace")
    except(SyntaxError,LookupError,UnicodeError,ValueError)as exc:dn.append(f"{pub}: Python codec decode fallback ({_tn(exc)})");text=raw.decode("utf-8-sig",errors="replace")
-  else:text=raw.decode("utf-8",errors="replace")
+  else:text=raw.decode("utf-8-sig" if rext==".md" else "utf-8",errors="replace")
   nl=len(text.splitlines());tl+=nl
   files.append({"path":pub,"abs":res,"ext":rext,"bytes":sz,"lines":nl,"sha256":hashlib.sha256(raw).hexdigest()[:12],"text":text,"raw":raw if rext==".py" else b"","secret_name":sn,"is_test":is_t or p.name.startswith("test_")})
  return{"repo_root":str(root),"git_rev":git_rev,"source_mode":"git_ls_files" if listed is not None else "filesystem_walk","git_error":None,"files":files,"skipped":sk_l,"unreadable":unr,"decode_notes":dn,"walk_errors":we,"raw_to_pub":r2p,"secret_rels":sr_l,"ext_counts":dict(ec.most_common(12)),"total_lines":tl}
@@ -167,7 +167,7 @@ def _scan_text_privacy_and_links(repo_root,item,*,strict_public,trie=None):
   nonlocal pbq
   if not pl:pbq=0;return
   paras.append((list(pl),_strip_ref_defs("\n".join(r for _,r in pl),rdefs)));pl.clear();pbq=0
- for ln,raw in enumerate(text.splitlines(),1):
+ for ln,raw in enumerate((text[1:]if text.startswith("\ufeff")else text).splitlines(),1):
   exp,pos=raw.expandtabs(4),0;nw=len(exp.rstrip(" "))
   if f_ch:
    if nw==0 and not fbq:continue

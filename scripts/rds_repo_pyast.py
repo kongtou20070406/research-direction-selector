@@ -224,7 +224,7 @@ def _scan_python_ast(rel,text,*,raw_bytes=None,is_test,soft_lines,max_lines,repo
   nc_= (_mk_cls(cn_,_walk_tr(bm_tr,f"_{cn_}")if bm_tr else None,_walk_tr(bf_tr,f"_{cn_}")if bf_tr else None)if(cn_:=nd_.name.lstrip("_"))else None)if _isa(nd_,_Cl)else ci_
   st_c.extend((ch,nc_)for ch in _ic(nd_))
  eff_sec=_sc.secret_lines_in_text(text,is_test=False)if sec_lines is None else sec_lines;ln_idx,sec_sorted,arg_nts= (eff_idx or _sc.line_index(text),sorted(eff_sec),[])if eff_sec else(eff_idx,None,[])
- if not is_test:conf.extend(_parg.scan_unused_argparse(rel,text,fns,mod_bm,mod_bf,eff_sec,ln_idx,sec_sorted,_sp_pos,(_walk_scope,_tgt_names,_collect_bi,_nested_free,fn_cls,_match_priv_trie,_reach_ids,ex_sh),notes=arg_nts))
+ if not is_test:conf.extend(_parg.scan_unused_argparse(rel,text,[*fns,*([ast.FunctionDef(name="<module>",args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[]),body=tree.body,decorator_list=[])]if tree.body else[])],mod_bm,mod_bf,eff_sec,ln_idx,sec_sorted,_sp_pos,(_walk_scope,_tgt_names,_collect_bi,_nested_free,fn_cls,_match_priv_trie,_reach_ids,ex_sh),notes=arg_nts))
  if any(h in rel.lower()for h in _PARITY_FILE_HINTS):
   for fn in fns:
    if not any(k in(low_fn:=fn.name.lower())for k in("parity","causal","blind","grad","backward")):continue
