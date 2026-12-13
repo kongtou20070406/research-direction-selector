@@ -770,7 +770,30 @@ def test_v53_astra_four_closures():
     # P1-C: unreachable handlers (pure try body consumed + subsumed handler) cannot leak finally regs -> 0 FP
     assert not _ast("c53_pure.py", f"from argparse import {_P}\ndef f(c):\n    p = {_P}()\n    try:\n        try:\n            if c: p.{_AA}('--r'); return\n            p.{_AA}('--n')\n        finally:\n            try: raise KeyError\n            except KeyError: pass\n            except Exception: raise TypeError\n    except TypeError: a = p.{_PA}([])\n")[0]
     assert not _ast("c53_sub.py", f"from argparse import {_P}\ndef f(c, g):\n    p = {_P}()\n    try:\n        try:\n            if c: p.{_AA}('--r'); return\n            p.{_AA}('--n')\n        finally:\n            try: g()\n            except Exception: pass\n            except ValueError: raise TypeError\n    except TypeError: a = p.{_PA}([])\n")[0]
-    # P1-D: OSError(2, ...) & dynamic OSError(err, ...) caught by FileNotFoundError do not leak to OSError -> 0 FP; direct OSError TP stays
+    # P1-D: OSError(2, ...) & errno.ENOENT caught by FileNotFoundError do not leak to OSError -> 0 FP; direct OSError TP stays
     assert not _ast("d53_os2.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try: p.{_AA}('--x'); raise OSError(2, 'missing')\n    except FileNotFoundError: return\n    except OSError: a = p.{_PA}([])\n")[0]
-    assert not _ast("d53_osdyn.py", f"from argparse import {_P}\ndef f(err):\n    p = {_P}()\n    try: p.{_AA}('--x'); raise OSError(err, 'missing')\n    except FileNotFoundError: return\n    except OSError: a = p.{_PA}([])\n")[0]
+    assert not _ast("d53_oseno.py", f"import errno\nfrom argparse import {_P}\ndef f():\n    p = {_P}()\n    try: p.{_AA}('--x'); raise OSError(errno.ENOENT, 'missing')\n    except FileNotFoundError: return\n    except OSError: a = p.{_PA}([])\n")[0]
     assert [d["code"] for d in _ast("d53_ostp.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try: p.{_AA}('--x'); raise OSError(2, 'missing')\n    except OSError: a = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+
+
+def test_v54_astra_five_closures(monkeypatch):
+    # 1. No KeyError(None) crash on dynamic OSError + bare raise + finally; k=2 path preserved
+    assert [d["code"] for d in _ast("v54_os_crash.py", f"from argparse import {_P}\ndef f(k):\n    p = {_P}()\n    try: raise OSError(k, 'missing')\n    except PermissionError: return\n    except FileNotFoundError:\n        p.{_AA}('--x'); ns = p.{_PA}([]); raise\n    finally: pass\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # Also bare raise in empty-mt_ handler (implicit raise only) never crashes
+    assert not _ast("v54_bare_empty.py", f"from argparse import {_P}\ndef f(g):\n    p = {_P}()\n    try: g()\n    except TypeError: raise\n    finally: pass\n")[0]
+    # 2. Nested except TypeError inside except (ValueError, TypeError) honors exact per-tag provenance at parse_args -> 0 FP
+    assert not _ast("v54_prov_parse.py", f"from argparse import {_P}\ndef f(k):\n    p = {_P}()\n    try:\n        if k: p.{_AA}('--x'); raise ValueError\n        raise TypeError\n    except (ValueError, TypeError):\n        try:\n            try: raise\n            finally: pass\n        except TypeError: ns = p.{_PA}([])\n")[0]
+    # 3. Unreachable print(0) after try: return finally: pass does NOT defeat _pure_try_body -> 0 FP
+    assert not _ast("v54_unreach.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try:\n        try: return\n        finally: pass\n        print(0)\n    except TypeError: p.{_AA}('--x')\n    ns = p.{_PA}([])\n")[0]
+    # 4. O(K) linear scaling for repeated ValueError tuples in except handlers (deduped ht + set cht)
+    def _tup_lin(n):
+        t = ", ".join(["ValueError"] * n)
+        src = f"from argparse import {_P}\ndef f():\n    p = {_P}(); p.{_AA}('--x'); ns = p.{_PA}([])\n    try: raise ValueError\n    except ({t}): pass\n    except ({t}): pass\n    return ns.x\n"
+        assert not _ast(f"v54_t_{n}.py", src)[0]
+    _lin(monkeypatch, _tup_lin, (128, 256, 512))
+    # 5. Namespace alias captured by nested closure enters aav and suppresses FP
+    assert not _ast("v54_alias_clos.py", f"from argparse import {_P}\ndef f():\n    p = {_P}(); p.{_AA}('--x'); ns = p.{_PA}([])\n    alias = ns\n    def read(): return alias.x\n    return read()\n")[0]
+    # 6. 3-level nested handler with empty-mt_ innermost handler still honors middle handler narrowing -> 0 FP
+    assert not _ast("v54_3lvl.py", f"from argparse import {_P}\ndef f(k, g):\n    p = {_P}()\n    try:\n        if k: p.{_AA}('--x'); raise ValueError\n        raise TypeError\n    except (ValueError, TypeError):\n        try:\n            try: raise\n            finally: pass\n        except TypeError:\n            try: g()\n            except KeyError: ns = p.{_PA}([])\n")[0]
+    # 7. Unimported errno.ENOENT does not falsely specialize as FileNotFoundError (NameError possible) -> 0 FP
+    assert not _ast("v54_no_errno.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try: p.{_AA}('--x'); raise OSError(errno.ENOENT, 'missing')\n    except FileNotFoundError: return\n    except NameError: return\n")[0]
