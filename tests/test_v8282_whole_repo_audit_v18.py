@@ -27,7 +27,8 @@ def _assert_4out(rep: dict, pack_p: Path, *toks: str) -> None:
 def _mock_pytest_stderr(monkeypatch: pytest.MonkeyPatch, msg: str) -> None:
     orig_run = subprocess.run
     def _run(cmd, *a, **kw):
-        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=msg)
+        for t in cmd:
+            if isinstance(t, str) and t.startswith("--junitxml="): (Path(t.split("=", 1)[1]).parent / "inv_ev.json").write_text('{"ran":[],"bad":1}', encoding="utf-8"); return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=msg)
         if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return orig_run(cmd, *a, **kw)
     monkeypatch.setattr(subprocess, "run", _run)

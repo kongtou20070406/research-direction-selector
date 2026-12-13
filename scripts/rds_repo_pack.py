@@ -27,7 +27,7 @@ def _strip_ref_defs(s,defs=None):
    d1,j=j,j+1
   else:
    d0,pd=j,0
-   while j<n and not s[j].isspace()and ord(s[j]) >0x20 and ord(s[j]) !=0x7F:
+   while j<n and ord(s[j]) >0x20 and ord(s[j]) !=0x7F:
     if s[j] =="\\" and j+1<n and s[j+1]in pm:j+=2;continue
     if s[j] ==")" and pd==0:pd= -1;break
     pd+= (1 if s[j] =="(" else(-1 if s[j] ==")" else 0));j+=1

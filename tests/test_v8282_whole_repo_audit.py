@@ -719,7 +719,7 @@ def test_v7_multiline_auth_ext_tail_surrogate_secret_corrupt_junit_parse_known_m
     def _corrupt_rc1(cmd, *a, **kw):
         for tok in cmd:
             if isinstance(tok, str) and tok.startswith("--junitxml="):
-                Path(tok.split("=", 1)[1]).write_text("<not-xml", encoding="utf-8")
+                xp = Path(tok.split("=", 1)[1]); xp.write_text("<not-xml", encoding="utf-8"); (xp.parent / "inv_ev.json").write_text('{"ran":[],"bad":1}', encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 1, stdout="FAILED tests/test_j_invariant.py::test_ok", stderr="")
         return orig_run(cmd, *a, **kw)
     monkeypatch.setattr(subprocess, "run", _corrupt_rc1)
@@ -806,7 +806,7 @@ def test_v8_multiline_url_cr_only_surrogate_outputs_junit_perm_container_assign_
     def _bad_enc_rc1(cmd, *a, **kw):
         for tok in cmd:
             if isinstance(tok, str) and tok.startswith("--junitxml="):
-                Path(tok.split("=", 1)[1]).write_text('<?xml version="1.0" encoding="unknown-bogus-enc"?><testsuites/>', encoding="utf-8")
+                xp = Path(tok.split("=", 1)[1]); xp.write_text('<?xml version="1.0" encoding="unknown-bogus-enc"?><testsuites/>', encoding="utf-8"); (xp.parent / "inv_ev.json").write_text('{"ran":[],"bad":1}', encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 1, stdout="FAILED tests/test_j_invariant.py::test_ok", stderr="")
         return orig_run(cmd, *a, **kw)
     monkeypatch.setattr(subprocess, "run", _bad_enc_rc1)

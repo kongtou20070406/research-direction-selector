@@ -6,31 +6,35 @@ if(_HERE:=str(Path(__file__).resolve().parent))not in sys.path:sys.path.insert(0
 import rds_repo_scrub as _sc
 _isa,_env_set,_env_mut,_env_with,_env_pop,_merge_ev=isinstance,_sc._env_set,_sc._env_mut,_sc._env_with,_sc._env_pop,_sc._merge_ev
 _bl,_aks,_N,_T,_L,_S,_I,_BO,_NE,_SUB,_AT,_ic=bisect.bisect_left,_sc._AUTH_KEY_RE.search,ast.Name,ast.Tuple,ast.List,ast.Starred,ast.IfExp,ast.BoolOp,ast.NamedExpr,ast.Subscript,ast.AST,ast.iter_child_nodes
+_NUM_OPS=(ast.Add,ast.Sub,ast.Mult,ast.FloorDiv,ast.Mod)
+def num_bin(op,a,b):
+ if not(_isa(a,(int,float))and _isa(b,(int,float)))or(_isa(op,(ast.FloorDiv,ast.Mod))and b==0):return None,False
+ if(_isa(a,int)and _isa(b,int)and((_isa(op,ast.Mult)and a and b and a.bit_length()+b.bit_length()>60)or(not _isa(op,ast.Mult)and max(a.bit_length(),b.bit_length())>60)))or((_isa(a,int)and a.bit_length()>1000)or(_isa(b,int)and b.bit_length()>1000)):return None,True
+ try:r=(a+b)if _isa(op,ast.Add)else((a-b)if _isa(op,ast.Sub)else((a*b)if _isa(op,ast.Mult)else((a//b)if _isa(op,ast.FloorDiv)else(a%b))))
+ except(OverflowError,ZeroDivisionError):return None,True
+ return(r,False)if(_isa(a,int)and _isa(b,int))or(r==r and abs(r)<1e18)else(None,True)
 _cmp_op=lambda op,a,b:(a==b)if _isa(op,ast.Eq)else((a!=b)if _isa(op,ast.NotEq)else((((a is b)if _isa(op,ast.Is)else(a is not b))if(type(a)is not type(b)or a is None or _isa(a,bool))else None)if _isa(op,(ast.Is,ast.IsNot))else((((a<b)if _isa(op,ast.Lt)else((a<=b)if _isa(op,ast.LtE)else((a>b)if _isa(op,ast.Gt)else(a>=b))))if((_isa(a,(int,float))and _isa(b,(int,float)))or(type(a)is type(b)and _isa(a,(str,bytes))))else None)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else((((a in b)if _isa(op,ast.In)else(a not in b))if((type(a)is type(b)and _isa(a,(str,bytes)))or(_isa(b,bytes)and _isa(a,int)and 0<=a<=255)or _isa(b,(tuple,list)))else None)if _isa(op,(ast.In,ast.NotIn))else None))))
-def eval_cmp(nd,nid,cs_,cb_,cn_,tv_,nn_,in_,im_,cmp_d,hn_):
+def eval_cmp(nd,nid,cs_,cb_,cn_,tv_,nn_,in_,im_,cmp_d,cmp_ok,hn_):
  bud=[256]
  def _cv(x,d=0):
   while _isa(x,_NE)and d<8:x,d=x.value,d+1
   ix=id(x)
-  if ix in cs_:return True,cs_[ix]
-  if ix in cb_ or ix in cn_:return True,(cb_[ix]if ix in cb_ else cn_[ix])
+  if ix in cs_ or ix in cb_ or ix in cn_:return True,(cs_[ix]if ix in cs_ else(cb_[ix]if ix in cb_ else cn_[ix]))
   if(_isa(x,ast.Constant)and x.value is None)or(_isa(x,ast.UnaryOp)and _isa(x.op,ast.Not)and ix in tv_):return True,(None if _isa(x,ast.Constant)else tv_[ix])
-  if _isa(x,ast.UnaryOp)and _isa(x.op,(ast.UAdd,ast.USub))and d<8 and bud[0]>0:
-   bud[0]-=1;ok,v=_cv(x.operand,d+1);return(True,(-v if _isa(x.op,ast.USub)else+v))if(ok and _isa(v,(int,float)))else(False,None)
-  if _isa(x,ast.BinOp)and _isa(x.op,(ast.Add,ast.Sub,ast.Mult))and d<8 and bud[0]>0:
+  if _isa(x,ast.UnaryOp)and _isa(x.op,(ast.UAdd,ast.USub))and d<8 and bud[0]>0:bud[0]-=1;ok,v=_cv(x.operand,d+1);return(True,(-v if _isa(x.op,ast.USub)else+v))if(ok and _isa(v,(int,float)))else(False,None)
+  if _isa(x,ast.BinOp)and _isa(x.op,_NUM_OPS)and d<8 and bud[0]>0:
    bud[0]-=1;ol,vl=_cv(x.left,d+1);or_,vr=_cv(x.right,d+1)
-   if ol and or_ and _isa(vl,(int,float))and _isa(vr,(int,float))and not(_isa(vl,int)and _isa(vr,int)and max(vl.bit_length(),vr.bit_length())>30):r=(vl+vr)if _isa(x.op,ast.Add)else((vl-vr)if _isa(x.op,ast.Sub)else(vl*vr));return(True,r)if(_isa(vl,int)and _isa(vr,int))or(r==r and abs(r)<1e18)else(False,None)
+   if ol and or_ and _isa(vl,(int,float))and _isa(vr,(int,float)):nv_,_=num_bin(x.op,vl,vr);return(True,nv_)if nv_ is not None else(False,None)
    if ol and or_ and _isa(x.op,ast.Add)and type(vl)is type(vr)and _isa(vl,(str,bytes))and len(vl)+len(vr)<=4096:return True,vl+vr
-  if _isa(x,(_T,_L))and d<8 and len(x.elts)<=64 and bud[0]>0:
-   bud[0]-=len(x.elts)+1;xs_=[_cv(e,d+1)for e in x.elts];return(True,(tuple(v for _,v in xs_)if _isa(x,_T)else[v for _,v in xs_]))if all(ok for ok,_ in xs_)else(False,None)
+  if _isa(x,(_T,_L))and d<8 and len(x.elts)<=64 and bud[0]>0:bud[0]-=len(x.elts)+1;xs_=[_cv(e,d+1)for e in x.elts];return(True,(tuple(v for _,v in xs_)if _isa(x,_T)else[v for _,v in xs_]))if all(ok for ok,_ in xs_)else(False,None)
   return False,None
  pv,ak=_cv(nd.left),True
  for i_,(op_,cp_)in enumerate(zip(nd.ops,nd.comparators)):
   cv_=_cv(cp_);r_=_cmp_op(op_,pv[1],cv_[1])if(pv[0]and cv_[0])else None
-  if r_ is False:cmp_d.update(id(x_)for x_ in nd.comparators[i_+1:]);tv_[nid]=False;((cn_.__setitem__(nid,False),nn_.add(nid),in_.add(nid),im_.__setitem__(nid,0))if nid not in hn_ else None);return
+  if r_ is False:cmp_d.update(id(x_)for x_ in nd.comparators[i_+1:]);tv_[nid]=False;(cmp_ok.add(nid)if ak else None);((cn_.__setitem__(nid,False),nn_.add(nid),in_.add(nid),im_.__setitem__(nid,0))if nid not in hn_ else None);return
   if r_ is not True:ak=False
   pv=cv_
- if ak and nd.ops:tv_[nid]=True;((cn_.__setitem__(nid,True),nn_.add(nid),in_.add(nid),im_.__setitem__(nid,1))if nid not in hn_ else None)
+ if ak and nd.ops:tv_[nid]=True;cmp_ok.add(nid);((cn_.__setitem__(nid,True),nn_.add(nid),in_.add(nid),im_.__setitem__(nid,1))if nid not in hn_ else None)
 def dead_ids(tree,tv_,cd=()):
  dead,stk=set(),[(tree,False)]
  while stk:

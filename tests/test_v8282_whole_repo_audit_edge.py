@@ -686,7 +686,8 @@ def test_v17_mixed_quote_concat_200_tail_indent_err_recovery_and_formfeed_valid_
     _write(repo_mq / "tests" / "test_mq_invariant.py", "def test_ok():\n    assert True\n")
     orig_run = subprocess.run
     def _mq_run(cmd, *a, **kw):
-        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=msg_200)
+        for t in cmd:
+            if isinstance(t, str) and t.startswith("--junitxml="): (Path(t.split("=", 1)[1]).parent / "inv_ev.json").write_text('{"ran":[],"bad":1}', encoding="utf-8"); return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=msg_200)
         if any("import pytest" in str(t) for t in cmd): return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return orig_run(cmd, *a, **kw)
     monkeypatch.setattr(subprocess, "run", _mq_run)

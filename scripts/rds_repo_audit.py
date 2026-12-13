@@ -337,7 +337,7 @@ def _run_optin_invariants(repo_root,*,raw_to_pub=None,has_repo_secret_names=Fals
      if ev_p.is_file()and isinstance(ed:=json.loads(ev_p.read_text(encoding="utf-8")),dict)and isinstance(er:=ed.get("ran"),list)and all(isinstance(x,str)for x in er)and isinstance(eb:=ed.get("bad"),int)and not isinstance(eb,bool)and eb>=0:ev_ran,ev_bad,ev_ok=sum(1 for fp in er if os.path.normcase(fp)in inv_abs),eb,True
     except(OSError,ValueError,TypeError):pass
     t_bad,raw_o,sd=max(x_bad,ev_bad),f"{cp.stdout or ''}\n{cp.stderr or ''}",(f"rc={cp.returncode}, target_passed={ev_ran}, tests={n_t}, skipped={n_sk}, bad={max(x_bad,ev_bad)} (raw output suppressed: secret filename in repo)" if hsec else cm[-200:])
-    if t_bad>0 or(cp.returncode==1 and not ev_ok and not x_ok and bool(re.search(r"^(?:FAILED|ERROR)\s+\S+",raw_o,re.M))):
+    if t_bad>0:
      exd.append({"name": f"pytest ({len(invs)} invariant test file(s))","rc":cp.returncode,"verified":False,"passed":ev_ran,"reported_failures":t_bad});summ=raw_o.rsplit("short test summary info",1)[-1]if "short test summary info" in raw_o else ""
      h_rel=next((pub for fn in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)",summ,re.M)for rr,sr,pub,_ in inv_e if _match_inv_node(fn,rr,sr)),inv_e[0][2]if len(inv_e) ==1 else "tests/")
      pfx=f"JUnit/hook reported {t_bad} failure(s)/error(s) despite rc={cp.returncode}: " if(cp.returncode!=1 and t_bad>0)else ""
@@ -345,7 +345,7 @@ def _run_optin_invariants(repo_root,*,raw_to_pub=None,has_repo_secret_names=Fals
     elif cp.returncode==5:_an(f"Invariant test files found ({len(invs)}), but pytest collected 0 tests.")
     elif cp.returncode!=0:exd.append({"name": f"pytest ({len(invs)} invariant test file(s))","rc":cp.returncode,"verified":False,"passed":ev_ran,"reported_failures":0});_an(f"Invariant pytest stopped before test completion or exited abnormally without reported test failures (rc={cp.returncode}): {sd[:180]}")
     elif not(x_ok and ev_ok):_an("Invariant pytest exited 0 without readable JUnit XML evidence or hook evidence; executed test count unverified.")
-    elif ev_ran==0 or max(0,n_t-n_sk)==0 or n_t<ev_ran:_an(f"Invariant pytest exited 0 with 0 executed non-skipped or inconsistent tests (target_passed={ev_ran}, tests={n_t}, skipped={n_sk}).")
+    elif ev_ran==0 or max(0,n_t-n_sk)==0 or n_t<ev_ran:_an(f"Invariant pytest exited 0 with 0 executed non-skipped tests (target_passed={ev_ran}, tests={n_t}, skipped={n_sk}).")
     else:exd.append({"name": f"pytest ({len(invs)} invariant test file(s))","rc":0,"verified":True,"passed":ev_ran,"reported_failures":0})
  except(_sp.TimeoutExpired,OSError)as exc:_an(f"Invariant pytest execution did not complete ({_tn(exc)}).")
  if not exd and not nts:_an(_NO_HOOK)

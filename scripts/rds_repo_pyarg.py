@@ -3,9 +3,9 @@ from __future__ import annotations
 import ast as _a,bisect,builtins as _bi,errno as _en,hashlib,re,sys;from collections import defaultdict as _dd;from pathlib import Path;sys.dont_write_bytecode=True
 if(_HERE:=str(Path(__file__).resolve().parent))not in sys.path:sys.path.insert(0,_HERE)
 import rds_repo_scrub as _sc;_fs,_BE,_OE,_ga,_i,_s=frozenset,BaseException,OSError,getattr,isinstance,issubclass;_fs0=_fs();_LEG_RE,_KM,_GM=re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|ignored|unused)\b",re.I),_fs({"parse_known_args","parse_known_intermixed_args"}),_fs({"add_argument_group","add_mutually_exclusive_group"});_PM,_N,_At,_As,_AA,_Ca,_Co,_Ld,_St,_Fn,_AFn,_Cl,_Tu=_KM|{"parse_args","parse_intermixed_args"},_a.Name,_a.Attribute,_a.Assign,_a.AnnAssign,_a.Call,_a.Constant,_a.Load,_a.Store,_a.FunctionDef,_a.AsyncFunctionDef,_a.ClassDef,_a.Tuple
-_COMPS,_SCOPES,_BIND_N,_TS=(_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_Fn,_AFn,_Cl,_a.Lambda,_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_a.ExceptHandler,_ga(_a,"MatchAs",()),_ga(_a,"MatchStar",()),_ga(_a,"MatchMapping",()),_ga(_a,"TypeVar",()),_ga(_a,"ParamSpec",()),_ga(_a,"TypeVarTuple",())),_ga(_a,"TryStar",());_LOOP_ST,_TRY_ST,_MATCH_ST,_MC_T,_MA,_MO=(_a.For,_a.AsyncFor,_a.While),(_a.Try,_TS),_ga(_a,"Match",()),_ga(_a,"match_case",()),_ga(_a,"MatchAs",()),_ga(_a,"MatchOr",())
+_COMPS,_SCOPES,_BIND_N,_TS=(_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_Fn,_AFn,_Cl,_a.Lambda,_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_a.ExceptHandler,_ga(_a,"MatchAs",()),_ga(_a,"MatchStar",()),_ga(_a,"MatchMapping",())),_ga(_a,"TryStar",());_LOOP_ST,_TRY_ST,_MATCH_ST,_MC_T,_MA,_MO=(_a.For,_a.AsyncFor,_a.While),(_a.Try,_TS),_ga(_a,"Match",()),_ga(_a,"match_case",()),_ga(_a,"MatchAs",()),_ga(_a,"MatchOr",())
 _ic,_put,_Wh,_Sr,_Im,_IF,_hrs=_a.iter_child_nodes,(lambda d,k,v:d.__setitem__(k,v)),_a.While,_a.Starred,_a.Import,_a.ImportFrom,_sc.has_secret_raw;_p=_put
-_BI_EXC,_EG_T={k:v for k,v in vars(_bi).items()if _i(v,type)and _s(v,_BE)},tuple(v for k in("BaseExceptionGroup","ExceptionGroup")if _i((v:=_ga(_bi,k,None)),type)and _s(v,_BE));_Z_EXC=_fs(c for c in _BI_EXC.values()if not(_EG_T and _s(c,_EG_T))and not(_s(c,UnicodeError)and c is not UnicodeError))
+_BI_EXC,_EG_T,_DYN_AT={k:v for k,v in vars(_bi).items()if _i(v,type)and _s(v,_BE)},tuple(v for k in("BaseExceptionGroup","ExceptionGroup")if _i((v:=_ga(_bi,k,None)),type)and _s(v,_BE)),_fs(("__dict__","__getattribute__","__getattr__","__getstate__","__reduce__","__reduce_ex__","__repr__","__str__","__eq__","__ne__","__contains__","_get_kwargs","_get_args"));_Z_EXC=_fs(c for c in _BI_EXC.values()if not(_EG_T and _s(c,_EG_T))and not(_s(c,UnicodeError)and c is not UnicodeError))
 _cap_id,_f,_disp_id,_bind_nm,_fn_param_names=(lambda s:s if len(s)<=80 else f"{s[:48]}...#{hashlib.sha256(s.encode('utf-8','replace')).hexdigest()[:8]}"),(lambda cd,p,ln,msg:{"code":cd,"path":p,"line":ln,"message":msg}),(lambda s:"<REDACTED_SECRET>" if _hrs(s,is_test=False)else _cap_id(s)),(lambda n:_ga(n,"name",None)or _ga(n,"rest",None)),(lambda a:{x.arg for x in(*a.posonlyargs,*a.args,*a.kwonlyargs)}|({a.vararg.arg}if a.vararg else set())|({a.kwarg.arg}if a.kwarg else set()))
 def _ead(c,tx="",slns=None,lidx=None,ssrt=None,pfx=_fs("-")):
  if any(kw.arg is None for kw in c.keywords)or any(not(_i(a,_Co)and _i(a.value,str))for a in c.args):return None
@@ -36,8 +36,7 @@ def _oc(e,sh):
 def _ec(e,sh):
  if "*" in sh or e is None:return None
  if _i(e,_N):return c if(e.id not in sh and(c:=_BI_EXC.get(e.id))in _Z_EXC)else None
- if not(_i(e,_Ca)and _i(e.func,_N))or e.func.id in sh or(c:=_BI_EXC.get(e.func.id))not in _Z_EXC:return None
- return c if(not e.args and not e.keywords)else(None if(e.keywords or any(_i(a,_Sr)for a in e.args))else(_oc(e,sh)if(c is _OE and len(e.args)==2)else(None if((_s(c,_OE)and len(e.args)>=3)or(_s(c,SyntaxError)and len(e.args)>=2))else c)))
+ return None if(not(_i(e,_Ca)and _i(e.func,_N))or e.func.id in sh or(c:=_BI_EXC.get(e.func.id))not in _Z_EXC)else(c if(not e.args and not e.keywords)else(None if(e.keywords or any(_i(a,_Sr)for a in e.args))else(_oc(e,sh)if(c is _OE and len(e.args)==2)else(None if((_s(c,_OE)and len(e.args)>=3)or(_s(c,SyntaxError)and len(e.args)>=2))else c))))
 def _ptb(ss,sh,br=False):
  stk=[[iter(ss),0,0]]
  def _uw():
@@ -105,8 +104,11 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
    nonlocal dyn
    for x in ns_:
     if reg and(fi:=aid.get(id(x)))is not None:_ra(fi)
-    if _i(x,_At)and _i(x.value,_N)and(vs:=vv.get(_mi(x.value.id))):
-     if x.attr=="__dict__":dyn=True;return
+    if _i(x,_Ca)and _i(x.func,_At)and x.func.attr=="__getattribute__" and _i(x.func.value,_N)and(vs:=vv.get(_mi(x.func.value.id))):
+     if len(x.args)==1 and not x.keywords and _i(x.args[0],_Co)and _i(x.args[0].value,str):sn.add(id(x.func.value));sn.add(id(x.func));av[_mi(x.args[0].value)].update(vs)
+     else:dyn=True;return
+    elif _i(x,_At)and id(x)not in sn and _i(x.value,_N)and(vs:=vv.get(_mi(x.value.id))):
+     if x.attr in _DYN_AT:dyn=True;return
      sn.add(id(x.value));(av[_mi(x.attr)].update(vs)if _i(x.ctx,_Ld)else None)
     elif _i(x,_a.AugAssign)and _i(x.target,_At)and _i(x.target.value,_N)and(vs:=vv.get(_mi(x.target.value.id))):av[_mi(x.target.attr)].update(vs)
    if not dyn and any(_i(x,_N)and _mi(x.id)in vv and _i(x.ctx,_Ld)and id(x)not in sn for x in ns_):dyn=True
@@ -118,8 +120,7 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
    def _ja(au,ac,nl,emu=None):
     nonlocal dyn,hc_;[(((dyn:=True),(hc_:=True))if len(v:=set(au.get(k,()))|(vv[k]if ac.get(k,0)<nl and k in vv else set())|(emu[k]if(emu and k in emu)else set()))>4 else _sv(k,v if v else None,u,mu))for k in((set(ac)|set(emu))if emu else set(ac))]
    def _jo(oos,nl):
-    if not any(oos):return
-    ei={id(o)for o in ea};[(((u1:=set()),(u7:={}),[(u1.update(t1),[u7.setdefault(k7,set()).update(v7)for k7,v7 in t7.items()])for m_ in oos for t1,t7 in((m_[oi][1:]if oi in m_ else(o[1],o[7])),)],(nl>len(oos)and(u1.update(o[1]),[u7.setdefault(k7,set()).update(v7)for k7,v7 in o[7].items()])),(((ou.append((o,o[1],o[7])),_p(o,1,u1),_p(o,7,u7))if(u1:=_fs(u1))!=o[1]or u7!=o[7]else None))))for oi,o in{oi:v[0]for m_ in oos for oi,v in m_.items()if oi in ei}.items()]
+    if any(oos):ei={id(o)for o in ea};[(((u1:=set()),(u7:={}),[(u1.update(t1),[u7.setdefault(k7,set()).update(v7)for k7,v7 in t7.items()])for m_ in oos for t1,t7 in((m_[oi][1:]if oi in m_ else(o[1],o[7])),)],(nl>len(oos)and(u1.update(o[1]),[u7.setdefault(k7,set()).update(v7)for k7,v7 in o[7].items()])),(((ou.append((o,o[1],o[7])),_p(o,1,u1),_p(o,7,u7))if(u1:=_fs(u1))!=o[1]or u7!=o[7]else None))))for oi,o in{oi:v[0]for m_ in oos for oi,v in m_.items()if oi in ei}.items()]
    _mb=lambda dst,src:[(_p(dst,oi,(o,set(t1),{k:set(v)for k,v in t7.items()}))if oi not in dst else(dst[oi][1].update(t1),[dst[oi][2].setdefault(k,set()).update(v)for k,v in t7.items()]))for oi,(o,t1,t7)in src.items()];_co=lambda o:((t1:=_ot(o)),(o[7]if o is ea[-1]else({nt_:set().union(*(ea[-1][6][k_][id(o)]for k_ in os_))for nt_,os_ in ea[-1][7].items()}if(ea[-1][8]and ea[-1][7]and all(k_ in ea[-1][6]and id(o)in ea[-1][6][k_]and -id(o)not in ea[-1][6][k_]for os_ in ea[-1][7].values()for k_ in os_)and any(ea[-1][7].values()))else{k7:v7&t1 for k7,v7 in o[7].items()if not v7 or(v7&t1)})))
    for st in ss:
     if dyn:break

@@ -19,7 +19,11 @@ _a4 = lambda r, pk, *ts: [None for ch in (json.dumps(r), json.dumps(sc.scrub_jso
 
 def _mock_err(mp, msg: str) -> None:
     o = subprocess.run
-    mp.setattr(subprocess, "run", lambda c, *a, **kw: subprocess.CompletedProcess(c, 1, "", msg) if any(isinstance(t, str) and t.startswith("--junitxml=") for t in c) else (subprocess.CompletedProcess(c, 0, "", "") if any("import pytest" in str(t) for t in c) else o(c, *a, **kw)))
+    def _run(c, *a, **kw):
+        for t in c:
+            if isinstance(t, str) and t.startswith("--junitxml="): (Path(t.split("=", 1)[1]).parent / "inv_ev.json").write_text('{"ran":[],"bad":1}', encoding="utf-8"); return subprocess.CompletedProcess(c, 1, "", msg)
+        return subprocess.CompletedProcess(c, 0, "", "") if any("import pytest" in str(t) for t in c) else o(c, *a, **kw)
+    mp.setattr(subprocess, "run", _run)
 
 
 def _lin(mp, fn, ns, *, ms_=2.35, r4=6.0):
@@ -1051,6 +1055,41 @@ def test_v60_astra_seven_closures(tmp_path, monkeypatch):
     src7.append(f"{ind}except KeyError: return a.x")
     conf7, _, _, _, _, note7 = _ast("v60_p1_7.py", "\n".join(src7) + "\n")
     assert not conf7 and note7 and "precision budget" in note7
+
+
+def test_v61_astra_seven_closures(tmp_path, monkeypatch):
+    hk, bp = "Authoriz" + "ation", "Be" + "arer "
+    # P1-A: huge int + float inside Compare must NEVER raise OverflowError
+    assert sc.secret_lines_in_text('x = "ok" if True else ("no", ' + "1" + "0" * 309 + " + 1.0 == 0)\n", redact_trunc=False) == set()
+    # P1-B: chained compare conditional walrus: 0-FP when short-circuited & TP preserved when second compare executes
+    s_b_fp = f'h = {{}}\nh["{hk}" if x else "Other"] = ("ok" if (x := 0) // 1 > 1 > (x := 1) else "{bp}abcd")\n'
+    s_b_tp = f'h = {{}}\nh["{hk}" if x else "Other"] = ("ok" if (x := 0) // 1 < 1 > (x := 1) else "{bp}abcd")\n'
+    s_b_unk = f'h = {{}}\nh["{hk}" if x else "Other"] = ("ok" if ((x := 0) | y) > 1 > 2 else "{bp}abcd")\n'
+    assert not sc.secret_lines_in_text(s_b_fp, redact_trunc=False) and not sc.secret_lines_in_text(s_b_unk, redact_trunc=False)
+    assert sc.secret_lines_in_text(s_b_tp, redact_trunc=False)
+    # P1-C: Python 3.12+ PEP 695 `type Box[args] = list[args]` does NOT bind outer `args` in enclosing scope -> 0 FP
+    if sys.version_info >= (3, 12):
+        assert not _ast("v61_p1c.py", f"from argparse import {_P}\ndef f():\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'yes'])\n    def g():\n        type Box[args] = list[args]\n        return args.flag\n    return g()\n")[0]
+        assert [d["code"] for d in _ast("v61_p1c_tp.py", f"from argparse import {_P}\ndef f():\n    p = {_P}(); p.{_AA}('--flag'); p.{_AA}('--dead'); args = p.{_PA}(['--flag', 'yes'])\n    type Box[T] = list[T]\n    return args.flag\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-D: CommonMark bare link destination allows U+00A0 NBSP; does NOT fall back to missing shortcut ref
+    r_d = tmp_path / "p61_d"; _wr(r_d / "a\u00a0b.md", "# ok\n"); _wr(r_d / "README.md", "[x]: missing.md\n\n[x](a\u00a0b.md)\n")
+    assert not [d for d in au.run_repo_audit(r_d)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    (r_d / "a\u00a0b.md").unlink()
+    assert any(d["code"] == "BROKEN-DOC-LINK" and "a\u00a0b.md" in d["message"] for d in au.run_repo_audit(r_d)["confirmed"])
+    # P1-E: stderr `ERROR configuration unavailable` + os._exit(1) -> unchecked + UNVERIFIED, NEVER confirmed
+    r_e, pk_e = tmp_path / "p61_e", tmp_path / "p61_e.md"
+    _wr(r_e / "tests" / "test_invariant.py", "def test_ok():\n    pass\n")
+    _wr(r_e / "tests" / "conftest.py", "import os, sys\ndef pytest_sessionstart(session):\n    print('ERROR configuration unavailable', file=sys.stderr, flush=True)\n    os._exit(1)\n")
+    rep_e = au.run_repo_audit(r_e, run_invariants=True, pack_out=pk_e)
+    assert rep_e["ok"] is True and not any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_e["confirmed"]) and "UNVERIFIED" in pk_e.read_text(encoding="utf-8")
+    # P1-F: repeated `* 1` and `* 2` over n-interpolation f-string stays strictly O(n + m) linear
+    _lin(monkeypatch, lambda n: sc.py_concat_secret_lines('def f(x):\n    return f"' + "a{x}" * n + '"' + " * 1" * n + "\n"), (32, 64, 128))
+    _lin(monkeypatch, lambda n: sc.py_concat_secret_lines('def f(x):\n    return f"' + "a{x}" * n + '"' + " * 2" * n + "\n"), (32, 64, 128))
+    # P1-G: args.__getattribute__("flag") marks only `flag` used (preserves TP on unread `--dead`); dynamic degrades safely
+    assert not _ast("v61_p1g1.py", f"from argparse import {_P}\ndef f():\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'yes'])\n    return args.__getattribute__('flag')\n")[0]
+    assert [d["code"] for d in _ast("v61_p1g2.py", f"from argparse import {_P}\ndef f():\n    p = {_P}(); p.{_AA}('--flag'); p.{_AA}('--dead'); args = p.{_PA}(['--flag', 'yes'])\n    return args.__getattribute__('flag')\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    assert not _ast("v61_p1g3.py", f"from argparse import {_P}\ndef f(k):\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'yes'])\n    return args.__getattribute__(k)\n")[0]
+
 
 
 

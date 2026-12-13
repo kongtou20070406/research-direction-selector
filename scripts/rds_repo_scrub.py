@@ -11,7 +11,7 @@ _is_auth_key=lambda s:bool(_AUTH_KEY_RE.search(st:=s.strip())or("%" in st and _A
 _AUTH_HDR_RE,_B64_RE,_AKIA_RE,_BEARER_RE=_rc(r"(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))"),_rc(r"[A-Za-z0-9._~+/=-]+"),_rc(r"AKIA[0-9A-Z]{16}"),_rc(r"(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-])")
 _TOK_SPECS= (("sk-",_rc(r"sk-"),_rc(r"[A-Za-z0-9_-]+"),20),("hf_",_rc(r"hf_"),_rc(r"[A-Za-z0-9]+"),20),("gh_",_rc(r"gh[pous]_"),_rc(r"[A-Za-z0-9]+"),20),("ghp",_rc(r"github_pat_"),_rc(r"[A-Za-z0-9_]+"),20),("glp",_rc(r"glpat-"),_rc(r"[A-Za-z0-9_-]+"),20),("xox",_rc(r"xox[baprs]-"),_rc(r"[A-Za-z0-9-]+"),16),("aiz",_rc(r"AIza"),_rc(r"[0-9A-Za-z_-]+"),30))
 HOME_PATH_RE=_rc(r"(?i:[A-Za-z]:[/\\]{1,4}u"+r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U"+r"sers/|/ho"+r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
-_MD_PUNCT=frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
+_MD_PUNCT,_MD_WS=frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"""),frozenset(" \t\n\r\f\v")
 _ENC_TOK_RE,_MD_ENT_RE,_BRK_RE,_HEX,_PHYS_LN_RE,_ANSI_RE=_rc(r"[^\s\"'`<>()\[\]{}]+"),_rc(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])|(&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});)'),_rc(r"[\[\]]"),frozenset("0123456789abcdefABCDEF"),_rc(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+"),_rc(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _dec_ent,_unesc_md= (lambda e:(chr(cp)if(1<= (cp:=int(e[3:-1],16)if e[2]in "xX" else int(e[2:-1])) <=0x10FFFF and not(0xD800<=cp<=0xDFFF))else "\ufffd")if e[1] =="#" else _HTML5.get(e[1:],e)),(lambda s:_MD_ENT_RE.sub(lambda m:m.group(1)if m.group(1)is not None else _dec_ent(m.group(2)),s))
 _STR_FMT_RE,_NUM_FMT_RE,_Q_STRIP_RE,_TRUNC_ANCHOR_RE=_rc(r"^(?:.?[<>^])?0?(\d*)(?:\.(\d+))?s?$"),_rc(r"^(?:.?[<>^=])?[+\- ]?z?#?0?(\d*)[,_]?(?:\.(\d+))?[bcdeEfFgGnosxX%]?$"),_rc(r'"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])*(?:\'|\\?$)|#.*$'),_rc(r"(?:^|[^A-Za-z0-9])(?:(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA)")
@@ -151,20 +151,20 @@ def _match_md_link(s,op_pos,pos,ref_defs,rs_,sc_):
     if(raw_l:=rs_[pos+2:j]if j>pos+2 else(rs_[op_pos+1:pos]if pos-op_pos-1<=999 else ""))and(nl_:=_nl(raw_l))in ref_defs:return True,j+1,(ref_defs.get(nl_,"")if _isa(ref_defs,dict)else"")
     if j==pos+2 or rs_[pos+2:j].strip():return False,pos+1,""
   return _sh()
- j,dest,ok_d,rew=next((k for k in range(pos+2,n)if not s[k].isspace()),n),"",False,-1
+ j,dest,ok_d,rew=next((k for k in range(pos+2,n)if s[k]not in _MD_WS),n),"",False,-1
  if j<n and s[j]=="<" and not sc_[0]:
   k0=j=j+1
   while j<n and s[j]not in "><\r\n":j+=2 if(s[j]=="\\" and j+1<n and s[j+1]in _MD_PUNCT)else 1
   dest,j,ok_d,sc_[0]=(s[k0:j],j+1,True,sc_[0])if(j<n and s[j]==">")else("",j,False,sc_[0]or j>=n)
  elif not(j<n and s[j]=="<"):
   k0,p_d=j,0
-  while j<n and not s[j].isspace()and ord(s[j])>0x20 and ord(s[j])!=0x7F:
+  while j<n and ord(s[j])>0x20 and ord(s[j])!=0x7F:
    if(ch:=s[j])=="\\" and j+1<n and s[j+1]in _MD_PUNCT:j+=2;continue
    if(ch=="(" and(p_d:=p_d+1)>8)or(ch==")" and p_d==0):break
    p_d-=int(ch==")");j+=1
   if p_d==0 and(j>k0 or(j<n and s[j]==")")):dest,ok_d=s[k0:j],True
  if ok_d:
-  j_d=j;j=next((k for k in range(j,n)if not s[k].isspace()),n)
+  j_d=j;j=next((k for k in range(j,n)if s[k]not in _MD_WS),n)
   if j>j_d and j<n and s[j]in('"',"'","("):
    tc,j=(")" if s[j]=="(" else s[j]),j+1;j_t=j
    if tc in sc_[1]:ok_d,rew=False,j_t
@@ -173,7 +173,7 @@ def _match_md_link(s,op_pos,pos,ref_defs,rs_,sc_):
     else:
      while j<n and s[j]!=tc and not(tc==")" and s[j]=="("):j+=2 if(s[j]=="\\" and j+1<n and s[j+1]in _MD_PUNCT)else 1
      if tc==")":sc_[2],sc_[3]=j_t,j
-    rew,j,ok_d=(j_t,next((k for k in range(j+1,n)if not s[k].isspace()),n),True)if(j<n and s[j]==tc)else((sc_[1].add(tc)if j>=n else None)and None or j_t,j,False)
+    rew,j,ok_d=(j_t,next((k for k in range(j+1,n)if s[k]not in _MD_WS),n),True)if(j<n and s[j]==tc)else((sc_[1].add(tc)if j>=n else None)and None or j_t,j,False)
   if ok_d and j<n and s[j]==")":return True,j+1,(_unesc_md(dest)if dest else"")
  return sh if(sh:=_sh())[0]else(False,(rew if rew>=0 else pos+2),"")
 def iter_md_links_pos(s,ref_defs=None,raw_s=None):

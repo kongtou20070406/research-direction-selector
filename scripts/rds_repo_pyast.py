@@ -8,6 +8,7 @@ _SNAPSHOT_DIRS,_PARITY_FILE_HINTS=frozenset({"experiments","archive","archives",
 _GENERIC_FN_NAMES=frozenset({"main","run","cli","setup","load","save","parse","check","status","format","render","build","init","clean","reset","help","version","get","set","read","write","update","delete","list","show","export"})
 _COMPS,_SCOPES,_BIND_N,_N,_At,_As,_AA,_Ca,_Co,_Ld,_St,_Fn,_AFn,_Cl,_Tu=_parg._COMPS,_parg._SCOPES,_parg._BIND_N,_parg._N,_parg._At,_parg._As,_parg._AA,_parg._Ca,_parg._Co,_parg._Ld,_parg._St,_parg._Fn,_parg._AFn,_parg._Cl,_parg._Tu
 _Im,_IF,_ic,_ga,_isa,_has_real_secret,_f,_disp_id,_bind_nm,_fn_param_names=ast.Import,ast.ImportFrom,ast.iter_child_nodes,getattr,isinstance,_sc.has_secret_raw,_parg._f,_parg._disp_id,_parg._bind_nm,_parg._fn_param_names
+_EX_BIND=(*_BIND_N,_ga(ast,"TypeVar",()),_ga(ast,"ParamSpec",()),_ga(ast,"TypeVarTuple",()))
 _fn_structural_tokens=lambda node:frozenset(f"{type(n).__name__}:{_ga(n,'attr','')}" for n in ast.walk(node))
 _is_broad_exc=lambda e:e is None or(_isa(e,_N)and e.id in("Exception","BaseException"))or(_isa(e,_Tu)and any(_isa(x,_N)and x.id in("Exception","BaseException")for x in e.elts))
 def _walk_scope(root,nested=None):
@@ -197,7 +198,7 @@ def _scan_python_ast(rel,text,*,raw_bytes=None,is_test,soft_lines,max_lines,repo
  fns,fn_cls,ex_sh,st_c=[],{},set(),[(tree,None)]
  while st_c:
   nd_,ci_=st_c.pop()
-  if(s_:=((nd_.id,)if(_isa(nd_,_N)and _isa(nd_.ctx,(_St,ast.Del)))else((nd_.arg,)if _isa(nd_,ast.arg)else((nd_.name,)if _isa(nd_,(_Fn,_AFn,_Cl))else((("@errno" if(a.name=="errno" and a.asname is None)else(a.asname or a.name.split(".")[0]))for a in nd_.names)if _isa(nd_,_Im)else((("*" if a.name=="*" else(a.asname or a.name))for a in nd_.names)if _isa(nd_,_IF)else(((bn_,)if _isa(bn_:=_bind_nm(nd_),str)else())if _isa(nd_,_BIND_N)else()))))))):[ex_sh.add(x_)for x_ in s_ if x_ in("*","errno","@errno")or x_ in _parg._BI_EXC]
+  if(s_:=((nd_.id,)if(_isa(nd_,_N)and _isa(nd_.ctx,(_St,ast.Del)))else((nd_.arg,)if _isa(nd_,ast.arg)else((nd_.name,)if _isa(nd_,(_Fn,_AFn,_Cl))else((("@errno" if(a.name=="errno" and a.asname is None)else(a.asname or a.name.split(".")[0]))for a in nd_.names)if _isa(nd_,_Im)else((("*" if a.name=="*" else(a.asname or a.name))for a in nd_.names)if _isa(nd_,_IF)else(((bn_,)if _isa(bn_:=_bind_nm(nd_),str)else())if _isa(nd_,_EX_BIND)else()))))))):[ex_sh.add(x_)for x_ in s_ if x_ in("*","errno","@errno")or x_ in _parg._BI_EXC]
   if _isa(nd_,(_Fn,_AFn)):fns.append(nd_);fn_cls[id(nd_)]=ci_
   elif _isa(nd_,_Im):
    for a in nd_.names:
