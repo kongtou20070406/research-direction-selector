@@ -141,11 +141,9 @@ def f_ns(argv=None):
     monkeypatch.undo()
     assert rep_pe2["ok"] is False and rep_pe2["checked_summary"]["unreadable_count"] == 1
 
-    def _fake_walk(root, followlinks=False, onerror=None):
-        if onerror is not None:
-            onerror(PermissionError(13, "denied", str(Path(root) / f"dir_{pe_tok}")))
-        yield str(root), [], []
-    monkeypatch.setattr(os, "walk", _fake_walk)
+    def _fake_scandir(p):
+        raise PermissionError(13, "denied", str(Path(p) / f"dir_{pe_tok}"))
+    monkeypatch.setattr(os, "scandir", _fake_scandir)
     rep_wk = rds_repo_audit.run_repo_audit(repo_ap)
     monkeypatch.undo()
     assert any("Directory unreadable during filesystem walk" in u for u in rep_wk["unchecked"])
