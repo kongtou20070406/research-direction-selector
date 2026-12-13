@@ -822,3 +822,51 @@ def test_v55_astra_two_closures():
     assert [d["code"] for d in _ast("v55_p2f1.py", f"from argparse import {_P}\ndef f(b, c):\n    p = {_P}()\n    while True:\n        try:\n            if b: p.{_AA}('--x'); raise ValueError\n            raise TypeError\n        except (ValueError, TypeError):\n            try: raise\n            except TypeError: break\n            finally:\n                if c: break\n    ns = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
     assert [d["code"] for d in _ast("v55_p2f2.py", f"from argparse import {_P}\ndef f(b):\n    p = {_P}()\n    try:\n        if b: p.{_AA}('--x'); raise ValueError\n        raise TypeError\n    except (ValueError, TypeError):\n        try: raise TypeError\n        except TypeError: pass\n        ns = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
 
+
+def test_v56_astra_eight_closures(tmp_path, monkeypatch):
+    # P1-1 Counterexample A: nested bare-raise narrowing updates outer o[7] so subsequent bare raise drops PermissionError -> 0 FP
+    assert not _ast("v56_ca.py", f"from argparse import {_P}\ndef cli(n):\n    p = {_P}()\n    try:\n        try: p.{_AA}('--x'); raise OSError(n, 'e')\n        except OSError:\n            try: raise\n            except PermissionError: return\n            except OSError: pass\n            raise\n    except PermissionError: ns = p.{_PA}([])\n")[0]
+    # Explicit raise TypeError inside except OSError must NOT clobber outer OSError -> TP preserved
+    assert [d["code"] for d in _ast("v56_ca_tp.py", f"from argparse import {_P}\ndef cli(n):\n    p = {_P}()\n    try:\n        try: p.{_AA}('--x'); raise OSError(n, 'e')\n        except OSError:\n            try: raise TypeError\n            except TypeError: pass\n            raise\n    except PermissionError: ns = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # Remaining subclass FileNotFoundError after inner PermissionError exclusion -> TP preserved
+    assert [d["code"] for d in _ast("v56_ca_tp2.py", f"from argparse import {_P}\ndef cli(n):\n    p = {_P}()\n    try:\n        try: p.{_AA}('--x'); raise OSError(n, 'e')\n        except OSError:\n            try: raise\n            except PermissionError: return\n            except OSError: pass\n            raise\n    except FileNotFoundError: ns = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-2 Counterexample B: if True narrowing survives _wm exit before break/continue through finally -> 0 FP
+    assert not _ast("v56_cb_brk.py", f"from argparse import {_P}\ndef cli(c):\n    p = {_P}()\n    while True:\n        try:\n            if c: p.{_AA}('--x'); raise ValueError\n            raise KeyError\n        except Exception:\n            try:\n                if True:\n                    try: raise\n                    except ValueError: return\n                    except KeyError: pass\n                break\n            finally: pass\n    ns = p.{_PA}([])\n")[0]
+    assert not _ast("v56_cb_cnt.py", f"from argparse import {_P}\ndef cli(c):\n    p = {_P}()\n    for _ in (0, 1):\n        if c == 2: ns = p.{_PA}([])\n        try:\n            if c == 1: p.{_AA}('--x'); raise ValueError\n            raise KeyError\n        except Exception:\n            try:\n                if True:\n                    try: raise\n                    except ValueError: return\n                    except KeyError: pass\n                continue\n            finally: pass\n")[0]
+    # P1-3: Python 3.11 except* sequential alias assignment & unreachable except* parse -> 0 FP
+    assert not _ast("v56_star1.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); ns = p.{_PA}(['--x', 'ok'])\n    try: raise ExceptionGroup('g', [ValueError(), TypeError()])\n    except* ValueError: alias = ns\n    except* TypeError: print(alias.x)\n")[0]
+    assert not _ast("v56_star2.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}()\n    try: p.{_AA}('--x'); raise ExceptionGroup('g', [ValueError()])\n    except* TypeError: ns = p.{_PA}([])\n")[0]
+    # P1-4: constant comparison 1 == 2 dead branch in IfExp does not synthesize confirmed SECRET-TOKEN-LEAK -> 0 FP; 1 == 1 TP preserved
+    hk, b_p, r_p = "Authoriz" + "ation", "Be" + "a", "rer demo"
+    assert not sc.secret_lines_in_text(f'headers = {{"{hk}": "{b_p}" + ("{r_p}" if 1 == 2 else "gle")}}\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'headers = {{"{hk}": "{b_p}" + ("{r_p}" if 1 == 1 else "gle")}}\n', redact_trunc=False) == {1}
+    assert not sc.secret_lines_in_text(f'headers = {{"{hk}": "{b_p}" + ("{r_p}" if 1 + 1 == 3 else "gle")}}\n', redact_trunc=False)
+    # P1-5: CommonMark URI/email autolink masked before Markdown link parsing -> 0 FP; real link TP preserved
+    rm = tmp_path / "md56"; _wr(rm / "README.md", "<https://example.org/?q=[label](missing.md)>\n\n<user@example.org>\n\n[real](missing_real.md)\n")
+    got_m = [(d["line"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(rm)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    assert got_m == [(5, "missing_real.md")], got_m
+    # P1-6: pytest non-standard exit code (rc=7) with 0 test failures -> unchecked, NOT confirmed INVARIANT-TEST-FAILED
+    r6 = tmp_path / "inv56"; _wr(r6 / "tests" / "test_ok_invariant.py", "def test_ok():\n    assert True\n")
+    _wr(r6 / "tests" / "conftest.py", "def pytest_sessionfinish(session):\n    session.exitstatus = 7\n")
+    rep6 = au.run_repo_audit(r6, run_invariants=True)
+    assert rep6["ok"] is True and not any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep6["confirmed"])
+    assert any("rc=7" in u for u in rep6["unchecked"]) and rep6["checked_summary"]["invariants_executed"][0]["verified"] is False
+    # P1-7: strict ASCII stdout does not raise UnicodeEncodeError in text or JSON mode (both audit.main and rds_cli)
+    r7 = tmp_path / "asc56"; _wr(r7 / "README.md", "[guide](missing.md)\n")
+    for args_ in ([str(r7)], [str(r7), "--json"]):
+        buf = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
+        monkeypatch.setattr(sys, "stdout", buf)
+        rc7 = au.main(args_); buf.flush(); out7 = buf.buffer.getvalue().decode("ascii"); monkeypatch.undo()
+        assert rc7 == 1 and ("BROKEN-DOC-LINK" in out7)
+        if "--json" in args_: assert json.loads(out7)["ok"] is False
+    buf_c = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", buf_c)
+    rc_c = rds_cli.main(["verify", "--repo", str(r7)]); buf_c.flush(); out_c = buf_c.buffer.getvalue().decode("ascii"); monkeypatch.undo()
+    assert rc_c == 1 and "BROKEN-DOC-LINK" in out_c
+    # Complexity: nested default-arg lambdas in _nested_free scale linearly O(d), not Θ(d^2)
+    def _lam_lin(n):
+        src = _AP + "    f = " + "".join(f"lambda a{i}=(" for i in range(n)) + "ns.width" + "".join("): 0" for _ in range(n)) + "\n    return f\n"
+        assert not _ast(f"l56_{n}.py", src)[0]
+    _lin(monkeypatch, _lam_lin, (16, 32, 64))
+
+

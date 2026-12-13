@@ -5,7 +5,7 @@ from collections import Counter;from pathlib import Path;from typing import Any;
 if(_HERE:=str(Path(__file__).resolve().parent))not in sys.path:sys.path.insert(0,_HERE)
 import rds_repo_scrub as _sc
 from rds_repo_scrub import(HOME_PATH_RE,SECRET_RE,has_home_path,has_link_below,has_secret_raw,is_link_or_junction,path_stays_inside,public_path,py_concat_secret_lines,safe_rel_key,safe_utf8,scrub_json_obj,scrub_secrets,scrub_text,secret_lines_in_text,validate_pack_target)
-_TAG_NM,_ATTR_NM,_ATTR_UV,_WS_RE=re.compile(r"[A-Za-z][A-Za-z0-9-]*"),re.compile(r"[A-Za-z_:][A-Za-z0-9_.:-]*"),re.compile(r"[^\s\"'=<>`]+"),re.compile(r"[ \t\r\n]+")
+_TAG_NM,_ATTR_NM,_ATTR_UV,_WS_RE,_AUTO_RE=re.compile(r"[A-Za-z][A-Za-z0-9-]*"),re.compile(r"[A-Za-z_:][A-Za-z0-9_.:-]*"),re.compile(r"[^\s\"'=<>`]+"),re.compile(r"[ \t\r\n]+"),re.compile(r"<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)>")
 def _strip_ref_defs(s,defs=None):
  p,n,pm=0,len(s),_sc._MD_PUNCT
  while p<n:
@@ -104,6 +104,7 @@ def _strip_md_code_spans(s,ref_defs=None):
     if not nm[ix]and s.startswith(op_,i):(hh:=ce+len(cl_))if(ce:=s.find(cl_,i+sk_)) >=0 else nm.__setitem__(ix,True);break
    else:
     if not nm[3]and i+2<n and s[i+1] =="!" and s[i+2].isalpha():(hh:=ce+1)if(ce:=s.find(">",i+3)) >=0 else nm.__setitem__(3,True)
+    elif i<lg and(ma_:=_AUTO_RE.match(s,i)):hh=ma_.end()
     elif i<lg and i+1<n and s[i+1] =="/" and(mt:=_TAG_NM.match(s,i+2)):j=next((k for k in range(mt.end(),n)if not s[k].isspace()),n);hh= (j+1)if(j<n and s[j] ==">")else-1
     elif i<lg and i+1<n and s[i+1].isalpha()and(mt:=_TAG_NM.match(s,i+1)):
      j=mt.end()

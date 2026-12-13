@@ -333,13 +333,13 @@ def _run_optin_invariants(repo_root,*,raw_to_pub=None,has_repo_secret_names=Fals
      if ev_p.is_file()and isinstance(ed:=json.loads(ev_p.read_text(encoding="utf-8")),dict)and isinstance(er:=ed.get("ran"),list)and all(isinstance(x,str)for x in er)and isinstance(eb:=ed.get("bad"),int)and not isinstance(eb,bool)and eb>=0:ev_ran,ev_bad,ev_ok=sum(1 for fp in er if os.path.normcase(fp)in inv_abs),eb,True
     except(OSError,ValueError,TypeError):pass
     t_bad,sd=max(x_bad,ev_bad),(f"rc={cp.returncode}, target_passed={ev_ran}, tests={n_t}, skipped={n_sk}, bad={max(x_bad,ev_bad)} (raw output suppressed: secret filename in repo)" if hsec else cm[-200:])
-    if cp.returncode==1 or t_bad>0 or cp.returncode not in(0,2,3,4,5):
+    if cp.returncode==1 or t_bad>0:
      exd.append({"name": f"pytest ({len(invs)} invariant test file(s))","rc":cp.returncode,"verified":False,"passed":ev_ran,"reported_failures":t_bad});raw_o=f"{cp.stdout or ''}\n{cp.stderr or ''}";summ=raw_o.rsplit("short test summary info",1)[-1]if "short test summary info" in raw_o else ""
      h_rel=next((pub for fn in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)",summ,re.M)for rr,sr,pub,_ in inv_e if _match_inv_node(fn,rr,sr)),inv_e[0][2]if len(inv_e) ==1 else "tests/")
-     pfx=f"JUnit/hook reported {t_bad} failure(s)/error(s) despite rc={cp.returncode}: " if(cp.returncode in(0,5)and t_bad>0)else ""
+     pfx=f"JUnit/hook reported {t_bad} failure(s)/error(s) despite rc={cp.returncode}: " if(cp.returncode!=1 and t_bad>0)else ""
      cf.append({"code":"INVARIANT-TEST-FAILED","path":h_rel,"line":1,"message":(pfx+sd).strip()[:240]})
     elif cp.returncode==5:_an(f"Invariant test files found ({len(invs)}), but pytest collected 0 tests.")
-    elif cp.returncode in(2,3,4):_an(f"Invariant pytest stopped before test completion (rc={cp.returncode}): {sd[:180]}")
+    elif cp.returncode!=0:exd.append({"name": f"pytest ({len(invs)} invariant test file(s))","rc":cp.returncode,"verified":False,"passed":ev_ran,"reported_failures":0});_an(f"Invariant pytest stopped before test completion or exited abnormally without reported test failures (rc={cp.returncode}): {sd[:180]}")
     elif not(x_ok and ev_ok):_an("Invariant pytest exited 0 without readable JUnit XML evidence or hook evidence; executed test count unverified.")
     elif ev_ran==0 or max(0,n_t-n_sk) ==0:_an(f"Invariant pytest exited 0 with 0 executed non-skipped tests (target_passed={ev_ran}, tests={n_t}, skipped={n_sk}).")
     else:exd.append({"name": f"pytest ({len(invs)} invariant test file(s))","rc":0,"verified":True,"passed":ev_ran,"reported_failures":0})
@@ -416,15 +416,33 @@ def format_report_text(rep):
  ]
  if pk:=rep.get("pack"):lines.append(f"  [PACKED]    {pk['out_path']} ({pk['chars']} chars, redacted={pk['redacted_count']})")
  return _sc.safe_utf8(_sbs("\n".join(lines))[0])
+def _safe_out(s,dst):
+ s=_sc.safe_utf8(s);enc=getattr(dst,"encoding",None)or "utf-8"
+ try:s.encode(enc,"strict");return s
+ except(UnicodeEncodeError,LookupError):
+  try:return s.encode(enc,"replace").decode(enc,"replace")
+  except LookupError:return s.encode("ascii","replace").decode("ascii")
+def _emit_report(rep,*,want_json=False,compact=False):
+ dst=sys.stderr if(rep.get("usage_error")and not want_json)else sys.stdout
+ if want_json:
+  obj,kw=_pk.scrub_json_obj(rep),({"separators":(",",":")}if compact else{"indent":2})
+  out_s=json.dumps(obj,ensure_ascii=False,**kw);enc=getattr(dst,"encoding",None)or "utf-8"
+  try:out_s.encode(enc,"strict")
+  except(UnicodeEncodeError,LookupError):out_s=json.dumps(obj,ensure_ascii=True,**kw)
+ else:out_s=_safe_out(format_report_text(rep),dst)
+ try:print(out_s,file=dst)
+ except UnicodeEncodeError:print(json.dumps(obj,ensure_ascii=True,**kw)if want_json else out_s.encode("ascii","replace").decode("ascii"),file=dst)
+ return 2 if rep.get("usage_error")else(0 if rep.get("ok")else 1)
 class _ScrubParser(argparse.ArgumentParser):
  def _print_message(self,message,file=None):
-  if message:(file or sys.stderr).write(_sc.safe_utf8(_sbs(message)[0]))
+  if message:
+   dst=file or sys.stderr
+   try:dst.write(_safe_out(_sbs(message)[0],dst))
+   except UnicodeEncodeError:dst.write(_sc.safe_utf8(_sbs(message)[0]).encode("ascii","replace").decode("ascii"))
 def main(argv=None):
  ap=_ScrubParser(description="0-token whole-repository health & risk audit.")
  for k,flag_kw in(("repo",{"nargs":"?","type":Path,"default":Path(".")}),("--pack",{"type":Path}),("--run-invariants",{"action":"store_true"}),("--strict-public",{"action":"store_true"}),("--soft-lines",{"type":int,"default":600}),("--max-lines",{"type":int,"default":1000}),("--max-pack-chars",{"type":int,"default":24000}),("--json",{"action":"store_true"})):ap.add_argument(k,**flag_kw)
  args=ap.parse_args(argv)
  rep=run_repo_audit(args.repo,pack_out=args.pack,run_invariants=bool(args.run_invariants),strict_public=bool(args.strict_public),soft_lines=args.soft_lines,max_lines=args.max_lines,max_pack_chars=args.max_pack_chars)
- out_s=json.dumps(_pk.scrub_json_obj(rep),ensure_ascii=False,indent=2)if args.json else format_report_text(rep)
- print(out_s,file=sys.stderr if(rep.get("usage_error")and not args.json)else sys.stdout)
- return 2 if rep.get("usage_error")else(0 if rep.get("ok")else 1)
+ return _emit_report(rep,want_json=bool(args.json))
 if __name__=="__main__":raise SystemExit(main())

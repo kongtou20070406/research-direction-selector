@@ -131,7 +131,7 @@ def _nested_free(subs,bm,bf,cls_info=None):
   inner= [];bnodes=list(_walk_scope(sc,inner))
   tps= {_norm_nm(tp.name,ci)for tp in _ga(sc,"type_params",())if _isa(_ga(tp,"name",None),str)}
   ohdrs,thdrs= (*sc.args.defaults,*(x for x in sc.args.kw_defaults if x is not None),*_ga(sc,"decorator_list",())),(*_ga(sc,"type_params",()),*(a.annotation for a in(*sc.args.posonlyargs,*sc.args.args,*sc.args.kwonlyargs,sc.args.vararg,sc.args.kwarg)if a and a.annotation),*((sc.returns,)if _ga(sc,"returns",None)else()))
-  oids,tids= {id(n)for e in ohdrs for n in ast.walk(e)},{id(n)for e in thdrs for n in ast.walk(e)};hids=oids|tids
+  _wsh=lambda e:(e,)if _isa(e,_SCOPES)else(e,*_walk_scope(e,hi_:=[]),*hi_);oids,tids={id(n)for e in ohdrs for n in _wsh(e)},{id(n)for e in thdrs for n in _wsh(e)};hids=oids|tids
   gn= {_norm_nm(nm,ci)for n in bnodes if id(n)not in hids and _isa(n,(ast.Global,ast.Nonlocal))for nm in n.names}
   locs= ({_norm_nm(n.id,ci)for n in bnodes if id(n)not in hids and _isa(n,_N)and _isa(n.ctx,_St)} | {_norm_nm(nm,ci)for nm in _fn_param_names(sc.args)} | {_norm_nm(nm,ci)for n in bnodes if id(n)not in hids and _isa(n,_BIND_N)and _isa((nm:=_bind_nm(n)),str)} | {_norm_nm(a.asname or a.name.split(".")[0],ci)for n in bnodes if id(n)not in hids and _isa(n,(_Im,_IF))for a in n.names if a.name!="*"} | {_norm_nm(ch.name,ci)for ch in inner if id(ch)not in hids and _isa(ch,(_Fn,_AFn,_Cl))} |tps) -gn
   hb_t,ob_t,body_b=_add_b(hb,tps),_add_b(ob,tps),_add_b(ob,locs)

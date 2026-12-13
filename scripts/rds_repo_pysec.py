@@ -1,11 +1,9 @@
 """Python AST concatenated secret scanner (stdlib only; companion to rds_repo_scrub)."""
 from __future__ import annotations
-import ast,io,math,re,sys,textwrap as _tw,tokenize
-from pathlib import Path;sys.dont_write_bytecode=True
+import ast,io,math,re,sys,textwrap as _tw,tokenize;from pathlib import Path;sys.dont_write_bytecode=True
 if(_HERE:=str(Path(__file__).resolve().parent))not in sys.path:sys.path.insert(0,_HERE)
 import rds_repo_pyunp as _unp,rds_repo_scrub as _sc
-_PYTEST_DIAG_RE,_DIAG_MK_RE,_SKIP_TK=re.compile(r"^[ \t]*(?:E[ \t]+(?:>[ \t]+)?|>{1,3}[ \t]+|\.{3}[ \t]+)"),re.compile(r"^[ \t]*(?:E(?:[ \t]+>)?|>{1,3}|\.{3})(?=[ \t])"),frozenset({tokenize.COMMENT,tokenize.NL,tokenize.NEWLINE,tokenize.ENCODING,tokenize.ENDMARKER,tokenize.INDENT,tokenize.DEDENT})
-_DIAG_WRAP= {**{k:("if 0: pass\n","\n    pass\n")for k in("elif","else")},**{k:("try: pass\n","\n    pass\n")for k in("except","finally")},"match":("","\n    case _: pass\n"),"case":("match 0:\n    ","\n        pass\n")}
+_PYTEST_DIAG_RE,_DIAG_MK_RE,_SKIP_TK,_DIAG_WRAP=re.compile(r"^[ \t]*(?:E[ \t]+(?:>[ \t]+)?|>{1,3}[ \t]+|\.{3}[ \t]+)"),re.compile(r"^[ \t]*(?:E(?:[ \t]+>)?|>{1,3}|\.{3})(?=[ \t])"),frozenset({tokenize.COMMENT,tokenize.NL,tokenize.NEWLINE,tokenize.ENCODING,tokenize.ENDMARKER,tokenize.INDENT,tokenize.DEDENT}),{**{k:("if 0: pass\n","\n    pass\n")for k in("elif","else")},**{k:("try: pass\n","\n    pass\n")for k in("except","finally")},"match":("","\n    case _: pass\n"),"case":("match 0:\n    ","\n        pass\n")}
 _hpc,_dec_py_str,_tok_concat_hits,_env_set,_env_mut,_env_with,_env_pop,_fsc,_fmv,_bhs,_p2s,_isa,_NUM_OPS=_sc._has_py_secret_cand,_sc._dec_py_str,_sc._tok_concat_hits,_sc._env_set,_sc._env_mut,_sc._env_with,_sc._env_pop,_sc._fmt_spec_check,_sc._fmt_val,_sc._buf_has_secret,_sc.phys_pos_to_sp,isinstance,(ast.Add,ast.Sub,ast.Mult,ast.FloorDiv,ast.Mod)
 _C,_N,_T,_L,_S,_B,_U,_I,_BO,_NE,_FV,_JS,_A,_M,_US,_FD,_An,_Nt,_AT,_ic,_ga,_tk=ast.Constant,ast.Name,ast.Tuple,ast.List,ast.Starred,ast.BinOp,ast.UnaryOp,ast.IfExp,ast.BoolOp,ast.NamedExpr,ast.FormattedValue,ast.JoinedStr,ast.Add,ast.Mult,ast.USub,ast.FloorDiv,ast.And,ast.Not,ast.AST,ast.iter_child_nodes,getattr,tokenize
 _put,_rep_seq,_ssmp,_asl= (lambda d,k,v:d.__setitem__(k,v)),(lambda s,n:("" if _isa(s,str)else b"")if n<=0 else(s if not s else s*n)),(lambda v:((f"0x{abs(v) >> (bl-1024):x}" if(bl:=v.bit_length()) >1024 else hex(v))[:256]if(_isa(v,int)and v.bit_length() >1000)else(v.decode("latin-1")[:256]if _isa(v,bytes)else str(v)[:256]))),(lambda s,it,rt:_ast_secret_lines(s,_sc._line_starts(s),*_sc._phys_split(s),is_test=it,redact_trunc=rt))
@@ -22,6 +20,7 @@ def _cond_key(e):
   k,p= (("is" if not eq_ else "eq",*sorted((la,ra))),_isa(op,(ast.Is,ast.Eq)))if _isa(op,(ast.Is,ast.IsNot,ast.Eq,ast.NotEq))else((("in",la,ra),_isa(op,ast.In))if _isa(op,(ast.In,ast.NotIn))else(((type(op).__name__,la,ra),True)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else(None,False)))
   if k is not None:return(k,(not p)if inv else p)
  return None
+_cmp_op=lambda op,a,b:(a==b)if _isa(op,ast.Eq)else((a!=b)if _isa(op,ast.NotEq)else((((a is b)if _isa(op,ast.Is)else(a is not b))if(type(a)is not type(b)or a is None or _isa(a,bool))else None)if _isa(op,(ast.Is,ast.IsNot))else((((a<b)if _isa(op,ast.Lt)else((a<=b)if _isa(op,ast.LtE)else((a>b)if _isa(op,ast.Gt)else(a>=b))))if((_isa(a,(int,float))and _isa(b,(int,float)))or(type(a)is type(b)and _isa(a,(str,bytes))))else None)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else((((a in b)if _isa(op,ast.In)else(a not in b))if(type(a)is type(b)and _isa(a,(str,bytes)))else None)if _isa(op,(ast.In,ast.NotIn))else None))))
 def _num_bin(op,a,b):
  if not(_isa(a,(int,float))and _isa(b,(int,float)))or(_isa(op,(_FD,ast.Mod))and b==0):return None,False
  if _isa(a,int)and _isa(b,int)and((_isa(op,_M)and a and b and a.bit_length() +b.bit_length() >60)or(not _isa(op,_M)and max(a.bit_length(),b.bit_length()) >60)):return None,True
@@ -72,6 +71,7 @@ def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
     if ps0 and nid not in hn_ and cnt_c is not None and(sv:=cs_.get(id(s_nd)))is not None and(cnt_c<=0 or not sv or len(sv) *cnt_c<=4096):is_c[nid],cs_[nid],tv_[nid] ="s",(r:=_rep_seq(sv,cnt_c)),bool(r);mn_.add(nid);ab_.add(id(s_nd))
     elif ps0 and nid not in hn_ and cnt_c is not None and(bv:=cb_.get(id(s_nd)))is not None and(cnt_c<=0 or not bv or len(bv) *cnt_c<=4096):is_c[nid],cb_[nid],tv_[nid] ="b",(rb:=_rep_seq(bv,cnt_c)),bool(rb);mn_.add(nid);ab_.add(id(s_nd))
     else:mop.add(nid);mn_.add(nid);(ab_.add(lid)if lr_m else None);(ab_.add(rid)if rl_m else None);((_put(is_c,nid,ct),(_put(tv_,nid,bool(tv_[id(s_nd)]and cnt_c>0))if(cnt_c is not None and id(s_nd)in tv_)else None))if(ps0 and(ct:=is_c.get(id(s_nd))))else None)
+  elif _isa(nd,ast.Compare)and nid not in hn_:_cv=lambda x:(True,cs_[id(x)])if id(x)in cs_ else((True,cb_[id(x)])if id(x)in cb_ else((True,cn_[id(x)])if id(x)in cn_ else((True,None)if(_isa(x,_C)and x.value is None)else((True,tv_[id(x)])if(_isa(x,_U)and _isa(x.op,_Nt)and id(x)in tv_)else(False,None)))));vs_=[_cv(x)for x in(nd.left,*nd.comparators)];(None if not all(ok for ok,_ in vs_)else((tv_.__setitem__(nid,False)if any(r is False for r in rs_)else(tv_.__setitem__(nid,True)if all(r is True for r in rs_)else None))if(rs_:=[_cmp_op(op,vs_[i][1],vs_[i+1][1])for i,op in enumerate(nd.ops)])else None))
   elif _isa(nd,_NE):_copy_meta(nid,id(nd.value));((mn_.add(nid),ab_.add(id(nd.value)))if(is_c.get(id(nd.value))or id(nd.value)in mn_)else None);(nn_.add(nid)if id(nd.value)in nn_ else None);((in_.add(nid),_put(im_,nid,im_.get(id(nd.value),0)))if id(nd.value)in in_ else None);(tn.add(nid)if id(nd.value)in tn else None)
   elif _isa(nd,(_I,_BO)):
    if _isa(nd,_I):tv=tv_.get(id(nd.test));chs,ftv= ([nd.body]if tv is True else([nd.orelse]if tv is False else[nd.body,nd.orelse])),None
