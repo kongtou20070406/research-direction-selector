@@ -1,6 +1,6 @@
 """Deterministic 0-token whole-repository health & risk scanner (stdlib only; Confirmed / Suspicions / Unchecked)."""
 from __future__ import annotations
-import argparse, hashlib, io, json, os, re, subprocess, sys, tempfile, tokenize  # noqa: E401
+import argparse, bisect, hashlib, io, json, os, re, subprocess, sys, tempfile, tokenize  # noqa: E401
 from collections import Counter, defaultdict; from pathlib import Path; from typing import Any; from urllib.parse import unquote; from xml.etree import ElementTree as ET; sys.dont_write_bytecode = True  # noqa: E401, E702
 if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path: sys.path.insert(0, _HERE)
 import rds_repo_pack, rds_repo_pyast, rds_repo_scrub; _pk, _pa, _sc = rds_repo_pack, rds_repo_pyast, rds_repo_scrub  # noqa: E401, E402
@@ -14,8 +14,8 @@ _SCHEME_RE, _WIN_DRIVE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:"), re.compile
 _f, _disp_id, _scan_python_ast = _pa._f, _pa._disp_id, _pa._scan_python_ast
 _safe_rel_key, _has_real_secret = _sc.safe_rel_key, _sc.has_secret_raw
 _path_stays_inside, _has_link_below, _scrub_streams = _sc.path_stays_inside, _sc.has_link_below, _sc.scrub_streams
-def _usage_err(msg: str, **extra: Any) -> dict[str, Any]: return {"ok": False, "usage_error": _sc.scrub_secrets(msg)[0], "confirmed": [], "suspicions": [], "unchecked": [], **extra}
-def _safe_rel(p: Path, root: Path) -> tuple[str | None, str]:
+def _usage_err(msg: str, **extra): return {"ok": False, "usage_error": _sc.scrub_secrets(msg)[0], "confirmed": [], "suspicions": [], "unchecked": [], **extra}
+def _safe_rel(p: Path, root: Path):
     try: raw_rel = p.relative_to(root).as_posix(); return _safe_rel_key(raw_rel), raw_rel
     except ValueError: return None, ""
 def _has_ancestor_git(repo: Path) -> bool:
@@ -25,7 +25,7 @@ def _has_ancestor_git(repo: Path) -> bool:
         except FileNotFoundError: continue
         except OSError: return True
     return False
-def _git_info(repo: Path) -> tuple[str, list[Path] | None, str | None]:
+def _git_info(repo: Path):
     is_git, rev = _has_ancestor_git(repo), ""
     try: is_git = is_git or subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], text=True, stderr=subprocess.DEVNULL, timeout=10).strip().lower() == "true"
     except (subprocess.SubprocessError, OSError): pass
@@ -34,9 +34,9 @@ def _git_info(repo: Path) -> tuple[str, list[Path] | None, str | None]:
     except (subprocess.SubprocessError, OSError): pass
     try: return rev, [repo / p for p in dict.fromkeys(os.fsdecode(part) for part in subprocess.check_output(["git", "-C", str(repo), "ls-files", "-z", "--cached", "--others", "--exclude-standard"], stderr=subprocess.DEVNULL, timeout=15).split(b"\0") if part)], None
     except (subprocess.SubprocessError, OSError) as exc: return rev, None, f"git ls-files failed in git repository ({type(exc).__name__}); refused unfiltered filesystem walk to protect .gitignore boundary"
-def _walk_pruned(root: Path) -> tuple[list[Path], list[str]]:
+def _walk_pruned(root: Path):
     out, walk_errs = [], []
-    def _on_err(exc: OSError) -> None:
+    def _on_err(exc):
         fn = str(getattr(exc, "filename", "") or "")
         lbl = "<REDACTED_SECRET>" if (fn and _has_real_secret(fn, is_test=False)) else ((_safe_rel(Path(fn), root)[0] if fn else None) or type(exc).__name__)
         walk_errs.append(f"Directory unreadable during filesystem walk ({lbl}: {type(exc).__name__}).")
@@ -45,7 +45,7 @@ def _walk_pruned(root: Path) -> tuple[list[Path], list[str]]:
         dns[:] = [d for d in sorted(dns) if d not in _SKIP_DIRS and not _pk.is_link_or_junction(base / d)]
         out.extend(base / fn for fn in sorted(fns))
     return out, walk_errs
-def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_inodes: set[tuple[int, int]] | None = None, exclude_abs: set[Path] | None = None) -> dict[str, Any]:
+def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_inodes=None, exclude_abs=None):
     root = repo.expanduser().resolve(); git_rev, listed, git_err = _git_info(root)
     if git_err: return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files_failed", "git_error": git_err, "files": [], "skipped": [], "unreadable": [], "decode_notes": [], "walk_errors": [], "raw_to_pub": {}, "secret_rels": [], "ext_counts": {}, "total_lines": 0}
     cands, walk_errs = (listed, []) if listed is not None else _walk_pruned(root)
@@ -105,7 +105,7 @@ def _strip_md_code_spans(para: str) -> str:
             i = e; continue
         i += 1
     return ("".join(out) + para[pos:]) if out else para
-def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+def _scan_text_privacy_and_links(repo_root: Path, item, *, strict_public: bool):
     conf, susp, link_notes, rel, text, is_test = [], [], [], item["path"], item["text"], bool(item.get("is_test"))
     _rec = lambda dst, cd, ln, msg: dst.append(_f(cd, rel, ln, msg))
     if item.get("secret_name"): _rec(conf, "SECRET-TOKEN-LEAK", 1, "Potential API/auth secret token embedded in filename")
@@ -114,28 +114,26 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     [_rec(susp, "TRUNCATED-SECRET-EXPRESSION", ln, "Complex expression with secret prefix hit static evaluation budget (branch/length/numeric cap); conservatively redacted in packs") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test, redact_trunc=True) - conf_sec)]
     if not is_test: [_rec(conf if strict_public else susp, "LOCAL-HOME-PATH", ln, "Hardcoded local user-home path reduces portability / leaks username") for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw)]
     if is_test or item["ext"] != ".md" or item["abs"].name in _SKIP_LINK_DOCS: return conf, susp, link_notes
-    in_arc, f_ch, f_len, f_seq, f_has_bq, list_ind, para_bq, in_hc, bq_re, lm_re, fn_re, para_lns = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, [], False, 0, 0, False, re.compile(r"[ ]{0,3}>[ ]?"), re.compile(r"[ ]{0,3}(?:[-+*]|\d{1,9}[.)])([ ]+)"), re.compile(r"[ ]{0,3}(`{3,}|~{3,})(.*)$"), []
+    in_arc, f_ch, f_len, f_seq, f_has_bq, list_ind, para_bq, html_end, html_bq, bq_re, lm_re, fn_re, h1_s, h4_s, atx_re, setx_re, para_lns = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, [], False, 0, 0, "", 0, re.compile(r"[ ]{0,3}>[ ]?"), re.compile(r"[ ]{0,3}(?:[-+*]|\d{1,9}[.)])([ ]+)"), re.compile(r"[ ]{0,3}(`{3,}|~{3,})(.*)$"), re.compile(r"<(pre|script|style|textarea)(?=[ \t>]|$)", re.I), re.compile(r"<![A-Za-z]"), re.compile(r"#{1,6}(?:[ \t]|$)"), re.compile(r"(?:=+|-+)[ \t]*$"), []
     def _flush_para() -> None:
         nonlocal para_bq
         if not para_lns: para_bq = 0; return
-        for (lineno, _), clean_ln in zip(para_lns, _strip_md_code_spans("\n".join(r for _, r in para_lns)).split("\n")):
-            for href in _sc.iter_md_links(clean_ln):
-                if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
-                target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
-                if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
-                safe_t = ("<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else _pk.scrub_text(target_rel)[0])[:80]
-                if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Malformed or external Markdown link `{safe_t}` escapes repository boundary"); continue
-                cand = Path(os.path.normpath(os.path.join(str(repo_root if target_rel.startswith("/") else item["abs"].parent), target_rel.lstrip("/"))))
-                if not cand.is_relative_to(repo_root): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Relative Markdown link `{safe_t}` escapes repository root"); continue
-                try: cand_ok = _path_stays_inside(cand, repo_root, raise_oserror=True) and cand.exists()
-                except OSError as exc: link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t}`: {type(exc).__name__})."); continue
-                if not cand_ok: is_arc = in_arc or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS; _rec(susp if is_arc else conf, "STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK", lineno, f"Relative link `{safe_t}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{safe_t}` does not exist in repository")
+        clean_p = _strip_md_code_spans("\n".join(r for _, r in para_lns)); l_offs = _sc._line_starts(clean_p)
+        for op_pos, href in _sc.iter_md_links_pos(clean_p):
+            lineno = para_lns[min(bisect.bisect_right(l_offs, op_pos) - 1, len(para_lns) - 1)][0]
+            if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
+            target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
+            if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
+            safe_t = ("<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else _pk.scrub_text(target_rel)[0])[:80]
+            if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Malformed or external Markdown link `{safe_t}` escapes repository boundary"); continue
+            cand = Path(os.path.normpath(os.path.join(str(repo_root if target_rel.startswith("/") else item["abs"].parent), target_rel.lstrip("/"))))
+            if not cand.is_relative_to(repo_root): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Relative Markdown link `{safe_t}` escapes repository root"); continue
+            try: cand_ok = _path_stays_inside(cand, repo_root, raise_oserror=True) and cand.exists()
+            except OSError as exc: link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t}`: {type(exc).__name__})."); continue
+            if not cand_ok: is_arc = in_arc or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS; _rec(susp if is_arc else conf, "STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK", lineno, f"Relative link `{safe_t}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{safe_t}` does not exist in repository")
         para_lns.clear(); para_bq = 0
     for lineno, raw in enumerate(text.splitlines(), 1):
         exp, pos = raw.expandtabs(4), 0; non_ws = len(exp.rstrip(" \t"))
-        if in_hc:
-            if "-->" in exp: in_hc = False
-            continue
         if f_ch:
             if non_ws == 0 and not f_has_bq: continue
             ok_f = True
@@ -155,18 +153,31 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
             if mb := bq_re.match(exp, pos): seq.append(("bq", 0)); pos = mb.end()
             elif ml := lm_re.match(exp, pos): n_pos = (ml.start(1) + 1) if len(ml.group(1)) >= 5 else ml.end(); dw = n_pos - pos; (seq.__setitem__(-1, ("ind", seq[-1][1] + dw)) if (seq and seq[-1][0] == "ind") else seq.append(("ind", dw))); pos = n_pos
             else: break
+        lead, cur_bq, rest = len(exp) - len(exp.lstrip(" ")), sum(1 for k, _ in seq if k == "bq"), exp[pos:]
+        if html_end:
+            if cur_bq >= html_bq:
+                if (html_end in rest.lower()) if html_end.startswith("</") else (html_end in rest): html_end = ""
+                continue
+            html_end = ""
         if (mf := fn_re.match(exp, pos)) and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): _flush_para(); f_ch, f_len, f_seq, f_has_bq = mf.group(1)[0], len(mf.group(1)), seq, any(k == "bq" for k, _ in seq); (list_ind := 0) if not seq else None; continue
-        if not exp[pos:].strip(): _flush_para(); continue
-        lead, cur_bq = len(exp) - len(exp.lstrip(" ")), sum(1 for k, _ in seq if k == "bq")
+        if not rest.strip(): _flush_para(); continue
         if seq and seq[0][0] == "ind": list_ind = seq[0][1]
         elif lead < list_ind: list_ind = 0
         if (seq and seq[-1][0] == "ind") or (para_lns and cur_bq > para_bq): _flush_para()
-        rest = exp[pos:]; lp = len(rest) - len(rest.lstrip(" "))
-        if lp < 4 and rest[lp:].startswith("<!--") and "-->" not in rest[lp + 2 :]: _flush_para(); in_hc = True; continue
+        lp = len(rest) - len(rest.lstrip(" ")); rl = rest[lp:]
+        if lp < 4 and rl.startswith("<"):
+            hend = (f"</{m1.group(1).lower()}>" if (m1 := h1_s.match(rl)) else ("-->" if rl.startswith("<!--") else ("?>" if rl.startswith("<?") else ("]]>" if rl.startswith("<![CDATA[") else (">" if h4_s.match(rl) else "")))))
+            if hend:
+                _flush_para(); tail_h = rl[2:] if hend == "-->" else rl
+                if not ((hend in tail_h.lower()) if hend.startswith("</") else (hend in tail_h)): html_end, html_bq = hend, cur_bq
+                continue
+        if para_lns and lp < 4 and setx_re.match(rl): _flush_para(); continue
         if not para_lns and ((not seq and lead >= list_ind + 4) or (seq and rest.startswith("    "))): continue
+        is_atx = lp < 4 and bool(atx_re.match(rl))
+        if is_atx: _flush_para()
         if not para_lns: para_bq = cur_bq
-        para_lns.append((lineno, raw))
-        if not seq and lead < 4 and re.match(r"#{1,6}(?:[ \t]|$)", exp[lead:]): _flush_para()
+        para_lns.append((lineno, rest))
+        if is_atx: _flush_para()
     _flush_para(); return conf, susp, link_notes
 def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
     root = ET.parse(xml_p).getroot()
@@ -191,7 +202,7 @@ def _match_inv_node(fn: str, raw_r: str, safe_r: str) -> bool:
     norms, b_raw, b_safe = {fn, fn.replace("\\", "/")}, raw_r.rsplit("/", 1)[-1], safe_r.rsplit("/", 1)[-1]
     cands = {raw_r, safe_r, raw_r.replace("/", "\\"), safe_r.replace("/", "\\"), b_raw, b_safe}
     return bool(norms & cands) or any(x.endswith(sep + b) for x in norms for sep in ("/", "\\") for b in (b_raw, b_safe))
-def _run_optin_invariants(repo_root: Path, *, raw_to_pub: dict[str, str] | None = None, has_repo_secret_names: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+def _run_optin_invariants(repo_root: Path, *, raw_to_pub=None, has_repo_secret_names: bool = False):
     conf, exd, notes, py_base = [], [], [], [sys.executable, "-E", "-s", "-X", "utf8", "-B"]
     tdir, raw_invs, sym_sk, invs = repo_root / "tests", [], False, []
     try:
@@ -295,7 +306,7 @@ def run_repo_audit(repo: Path, *, pack_out: Path | None = None, run_invariants: 
         except (OSError, ValueError) as exc: return _usage_err(f"failed to write pack dossier: {exc}")
     return rep
 def format_report_text(rep: dict[str, Any]) -> str:
-    if rep.get("usage_error"): return _pk.scrub_secrets(f"rds verify --repo: {rep['usage_error']}")[0]
+    if rep.get("usage_error"): return _sc.safe_utf8(_pk.scrub_secrets(f"rds verify --repo: {rep['usage_error']}")[0])
     cs = rep.get("checked_summary") or {}
     lines = [
         f"REPO AUDIT [{'PASS' if rep.get('ok') else 'FAIL'}] root={rep.get('repo_root')} rev={rep.get('git_rev') or 'nogit'}",
@@ -306,9 +317,9 @@ def format_report_text(rep: dict[str, Any]) -> str:
         *[f"  [UNCHECKED] {u}" for u in (rep.get("unchecked") or [])[:8]],
     ]
     if pk := rep.get("pack"): lines.append(f"  [PACKED]    {pk['out_path']} ({pk['chars']} chars, redacted={pk['redacted_count']})")
-    return _pk.scrub_secrets("\n".join(lines))[0]
+    return _sc.safe_utf8(_pk.scrub_secrets("\n".join(lines))[0])
 class _ScrubParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None: self.exit(2, f"{self.prog}: error: {_sc.scrub_secrets(message)[0]}\n")
+    def error(self, message: str) -> None: self.exit(2, f"{self.prog}: error: {_sc.safe_utf8(_sc.scrub_secrets(message)[0])}\n")
 def main(argv: list[str] | None = None) -> int:
     ap = _ScrubParser(description="0-token whole-repository health & risk audit.")
     for k, flag_kw in (("repo", {"nargs": "?", "type": Path, "default": Path(".")}), ("--pack", {"type": Path}), ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}), ("--soft-lines", {"type": int, "default": 600}), ("--max-lines", {"type": int, "default": 1000}), ("--max-pack-chars", {"type": int, "default": 24000}), ("--json", {"action": "store_true"})): ap.add_argument(k, **flag_kw)

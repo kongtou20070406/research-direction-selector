@@ -65,7 +65,7 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
     assert callable(ps.py_concat_secret_lines) and callable(pa._scan_python_ast)
     mp, tp, hk, bp, q24, tok, q20, rd, b, g, e7, sk_p = monkeypatch, tmp_path, "Authoriz" + "ation", "Be" + "arer ", "Q" * 24, "AbCd", "QWERTYUIOPASDFGHJKLZ", "<REDACTED_SECRET>", "Basic ", "guide", "E       ", "s" + "k-"
     hl, q24s, j6 = hk.lower(), q20 + "XCVB", lambda pat: " + ".join(pat % v for v in "abcdef")
-    sp6, or6, ab6, bc6, bb6, x6 = j6('(" " if %s else "")'), j6('(%s or "")'), j6('("a" if %s else "b")'), j6('("a" if %s else "bc")'), j6('("a" if %s else "bbbb")'), j6("('x' if %s else '')")
+    sp6, or6, ab6, bc6, bb6, bb7, x6 = j6('(" " if %s else "")'), j6('(%s or "")'), j6('("a" if %s else "b")'), j6('("a" if %s else "bc")'), j6('("a" if %s else "bbbb")'), " + ".join('("a" if %s else "bbb")' % v for v in "abcdefg"), j6("('x' if %s else '')")
     ne, hd, unp, kf = (lambda m: f'flag = True\nkey = ("sk-" if flag else "") + {m} + ("" if flag else "{q20}")\n'), (lambda v, k='"X"': f'h = {{("{hk}" if flag else {k}): {v}}}\n'), (lambda xs, l: f'xs = {xs}\n{l} = (*xs, "{bp}{tok}", *xs)\n'), (lambda e, sp: 'key = f"sk-{' + e + ':' + sp + '}"\n')
     for i, (src, mk) in enumerate((
         (kf("'Q' * 24", "{'s'}"), "'Q' * 24"), (kf("'Q' * 24", ">1s"), "'Q' * 24"), ("key = b'sk-' + b'Q' * 24\n", "b'Q' * 24"), ('key = "sk-ABCDE12345" * 2\n', "sk-ABCDE12345"),
@@ -99,6 +99,7 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
         ('x = f"sk-{\'Q\' * 20}{None}" * 2\n', "'Q' * 20"),
         (f'h = {{}}\nh["{hk}" if f else "X"], _ = (f := ("{bp}{tok}", (f := False)))\n', tok),
         (r'x = {"%41uthorization": "Be\u0061rer ' + tok + '"}\n', tok),
+        (f'x = "sk-" + {bb6}\n', "bbbb"),
     )):
         rp, pk = tp / f"p{i}", tp / f"p{i}.md"; _wr(rp / "d.py", src + _SW + "SAFE_NEIGHBOR_MARKER = 1\n"); rep = au.run_repo_audit(rp, pack_out=pk)
         md = pk.read_text(encoding="utf-8"); assert not rep["ok"] and any(d["code"] == "SECRET-TOKEN-LEAK" for d in rep["confirmed"]) and "SAFE_NEIGHBOR_MARKER" in md and rd in md, (i, src); _a4(rep, pk, mk)
@@ -130,7 +131,7 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
     assert sc.secret_lines_in_text(j6s) == {1} and tok not in sc.scrub_secrets(j6s)[0]
     p03 = f"{hl}, other = (" + "".join(f"(0, 0) if f{i} else " for i in range(16)) + f'\n("{bp}{tok}", 0))\n'
     for tn, tsrc, tmk in (
-        ("tr", f'x = "sk-" + {bb6}\n', "bbbb"), ("tr5", f'x = "s" + "k-" + {bb6}\n', "bbbb"),
+        ("tr", f'x = "sk-" + {bb7}\n', "bbb"), ("tr5", f'x = "s" + "k-" + {bb7}\n', "bbb"),
         ("tr5b", f'x = "s" + {x6} + "k-" + "Q" * 20\n', "k-"), ("tr6", f'h = {{{x6} + ("X" if flag else "{hk}"): "{bp}{tok}"}}\n', tok),
         ("trp3", p03, tok), ("trm1", 'key = "sk-" + "Q" * 2049 * 2\n', "2049"), ("trm2", 'key = "sk-" + "Q" * 5000\n', "5000"),
         ("trm3", 'key = "sk-" + "Q" * (5000 if flag else 1)\n', "5000"), ("trf1", 'key = f"sk-{\'Q\':Q>5000}"\n', "5000"),
@@ -143,8 +144,8 @@ def test_v33_v36_regressions(tmp_path, monkeypatch, capsys):
     ):
         rt, pt = tp / tn, tp / f"{tn}.md"; _wr(rt / "t.py", tsrc + _SW + "SAFE_NEIGHBOR_MARKER = 1\n"); rep_t = au.run_repo_audit(rt, pack_out=pt)
         mdt = pt.read_text(encoding="utf-8"); assert rep_t["ok"] and not rep_t["confirmed"] and any(s["code"] == "TRUNCATED-SECRET-EXPRESSION" for s in rep_t["suspicions"]) and "SAFE_NEIGHBOR_MARKER" in mdt and rd in mdt and tmk not in mdt, (tn, rep_t)
-    r7, p7 = tp / "tr7", tp / "tr7.md"; _wr(r7 / "t.py", f'x = (\n    "sk-" + "{q20}"\n    if flag else\n    "sk-" + {bb6}\n)\n' + _SW); rep7 = au.run_repo_audit(r7, pack_out=p7)
-    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["line"] == 2 for d in rep7["confirmed"]) and any(s["code"] == "TRUNCATED-SECRET-EXPRESSION" for s in rep7["suspicions"]); _a4(rep7, p7, q20, "bbbb")
+    r7, p7 = tp / "tr7", tp / "tr7.md"; _wr(r7 / "t.py", f'x = (\n    "sk-" + "{q20}"\n    if flag else\n    "sk-" + {bb7}\n)\n' + _SW); rep7 = au.run_repo_audit(r7, pack_out=p7)
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" and d["line"] == 2 for d in rep7["confirmed"]) and any(s["code"] == "TRUNCATED-SECRET-EXPRESSION" for s in rep7["suspicions"]); _a4(rep7, p7, q20, "bbb")
     m04 = f"{e7}err\n" * 12 + f'{e7}key = ("sk-" +  # )\n{e7}       (saved := "{q24}"))\n' + "x" * 172
     assert m04[-200:].startswith(q24) and sc.secret_lines_in_text(m04) == {13, 14} and q24 not in sc.scrub_streams("", m04)
     for i, (em, mk) in enumerate(((m04, q24), (f'{e7}key = "sk-ABCDE12345" * 2\n', "sk-ABCDE12345"), (e7 + hd(f'"{bp}{tok}"', "None"), tok))):
@@ -304,3 +305,39 @@ def test_v42_security_cf_and_scaling(monkeypatch, tmp_path):
     # Verify identifier truncation preserves short hash & stays bounded
     rep_l = _long_rep(10)
     assert all(len(d["message"]) < 200 and "...#" in d["message"] for d in rep_l["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+
+
+def test_v43_p1_regressions_and_scaling(monkeypatch, tmp_path):
+    hk, bp, tok = "Authoriz" + "ation", "Be" + "arer ", "AbCd"
+    # P1-01: strict UTF-8 text output on lone-surrogate dest literal
+    r1 = tmp_path / "p01"; _wr(r1 / "a.py", f'from argparse import {_P}\ndef f():\n    p = {_P}()\n    p.{_AA}("--x", dest="\\ud800")\n    ns = p.{_PA}([])\n')
+    assert au.format_report_text(au.run_repo_audit(r1)).encode("utf-8", "strict")
+    # P1-02: cumulative precision budget across discontinuous known runs (0-FP vs exact positive)
+    assert not sc.secret_lines_in_text(f'def f(t):\n    return f"{{(\'x\' + t + \'{bp}\' + \'1\' * 12):.19s}}"\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def f(t):\n    return f"{{(t + \'{bp}\' + \'1\' * 12):.19s}}"\n', redact_trunc=False) == {2}
+    # P1-03: identity rebinding `flag = flag` preserves RHS condition env (0-FP & positive)
+    assert not sc.secret_lines_in_text(f'def f(flag):\n    h = {{}}\n    flag, h["{hk}" if flag else "X"] = (flag, "{bp}{tok}" if not flag else "")\n    return h\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def f(flag):\n    h = {{}}\n    flag, h["{hk}" if flag else "X"] = (flag, "{bp}{tok}" if flag else "")\n    return h\n', redact_trunc=False) == {3}
+    # P1-04..08 + compile() check for module-level `return 1`
+    pre = f"from argparse import {_P}, Namespace\nfrom contextlib import suppress, nullcontext\ndef f():\n    p = {_P}()\n    p.{_AA}('--width', default=7)\n"
+    rap = tmp_path / "ap43"
+    for fn, src in (
+        ("w2.py", pre + f"    ns = p.{_PA}([])\n    with suppress(ZeroDivisionError), nullcontext(1 // 0):\n        return 0\n    return ns.width\n"),
+        ("be.py", pre + f"    ns = p.{_PA}([])\n    for _ in (0,):\n        break\n    else:\n        ns = None\n    return ns.width\n"),
+        ("fs.py", pre + f"    ns = p.{_PA}([])\n    for ns in (Namespace(width=9),):\n        return ns.width\n"),
+        ("ma.py", pre + f"    match None:\n        case _ as value:\n            return 0\n    ns = p.{_PA}([])\n"),
+        ("if0.py", pre + f"    if False:\n        ns = p.{_PA}([])\n"),
+        ("wh0.py", pre + f"    while False:\n        ns = p.{_PA}([])\n"),
+        ("ret.py", "return 1\n"),
+    ): _wr(rap / fn, src)
+    got43 = sorted((d["path"], d["code"]) for d in au.run_repo_audit(rap)["confirmed"])
+    assert got43 == [("fs.py", "UNUSED-ARGPARSE-FLAG"), ("ret.py", "PYTHON-SYNTAX-ERROR")], got43
+    # P1-09..13: nested image-in-link, multi-line link text, HTML blocks, ATX heading code-span break, HTML entities
+    rmd = tmp_path / "md43"; _wr(rmd / "a&b.md", "ok\n")
+    _wr(rmd / "README.md", "[![badge](badge.svg)](gone1.md)\n\n[one\ntwo](gone2.md)\n\n<pre>\n[x](skip1.md)\n</pre>\n\n<!-- ok --> [x](skip2.md)\n\nHello <!-- ok --> [x](gone3.md)\n\nIntro `\n# [x](gone4.md) `\n\n[x](a&amp;b.md)\n")
+    got_md = sorted((d["line"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(rmd)["confirmed"] if d["code"] == "BROKEN-DOC-LINK")
+    assert got_md == [(1, "gone1.md"), (3, "gone2.md"), (12, "gone3.md"), (15, "gone4.md")], got_md
+    # P1-14, P1-15 + O(1) link-epoch deactivation linear scaling
+    _lin(monkeypatch, lambda n: sc.iter_md_links("[x](a)" * n), (128, 256, 512))
+    _lin(monkeypatch, lambda n: sc.iter_md_links("![" * n + "[x](a)" * n), (128, 256, 512))
+    _lin(monkeypatch, lambda n: _ast("px.py", f"from argparse import {_P}\ndef f():\n    p = {_P}(prefix_chars={'+' * n + '-'!r}, conflict_handler='resolve')\n" + f"    p.{_AA}('--x')\n" * n + f"    ns = p.{_PA}([])\n"), (32, 64, 128))

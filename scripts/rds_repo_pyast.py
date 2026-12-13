@@ -1,6 +1,6 @@
 """Python AST static risk analyzer for whole-repo audit (stdlib only; companion to rds_repo_audit)."""
 from __future__ import annotations
-import ast, re, sys  # noqa: E401
+import ast, re, sys, warnings  # noqa: E401
 from pathlib import Path; from typing import Any; sys.dont_write_bytecode = True  # noqa: E401, E702
 if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path: sys.path.insert(0, _HERE)
 import rds_repo_pyarg as _parg, rds_repo_scrub as _sc  # noqa: E401, E402
@@ -83,7 +83,8 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
     _sp_pos = (lambda ln, col=0, *, ch=False: _sc.phys_pos_to_sp(text, ln, col, phys_lines=phys_lns, idx=eff_idx, bcache=eff_bc, is_char_col=ch)) if eff_idx is not None else (lambda ln, col=0, *, ch=False: ln)
     if not is_test and n_lines > max_lines: conf.append(_f("FILE-OVER-MAX-LINES", rel, 1, f"{n_lines} lines exceeds hard ceiling {max_lines}"))
     elif not is_test and n_lines > soft_lines: susp.append(_f("FILE-BLOAT-HOTSPOT", rel, 1, f"{n_lines} lines exceeds recommended {soft_lines}-line target"))
-    try: tree = ast.parse(raw_bytes if raw_bytes else text, filename=rel)
+    try:
+        with warnings.catch_warnings(): warnings.simplefilter("ignore", SyntaxWarning); tree = ast.parse(raw_bytes if raw_bytes else text, filename=rel); compile(tree, rel, "exec")
     except SyntaxError as exc: conf.append(_f("PYTHON-SYNTAX-ERROR", rel, _sp_pos(int(exc.lineno or 1), max(0, int(exc.offset or 1) - 1), ch=True), f"SyntaxError: {_sc.scrub_secrets(str(exc.msg))[0]}")); return conf, susp, imps, top_funcs, False, None
     except (RecursionError, ValueError, MemoryError, UnicodeError, LookupError) as exc: return conf, susp, imps, top_funcs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
     mod_bm, mod_bf, md_m, md_f = set(), {"locals", "vars"}, set(), set(); _collect_bi(tree.body, (set(), mod_bm, md_m), (set(), mod_bf, md_f)); mod_bm -= md_m; mod_bf -= md_f

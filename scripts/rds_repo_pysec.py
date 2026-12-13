@@ -18,12 +18,12 @@ def _num_bin(op: ast.AST, a: Any, b: Any) -> tuple[Any, bool]:
     try: r = (a + b) if _isa(op, ast.Add) else ((a - b) if _isa(op, ast.Sub) else ((a * b) if _isa(op, ast.Mult) else ((a // b) if _isa(op, ast.FloorDiv) else (a % b))))
     except (OverflowError, ZeroDivisionError): return None, True
     return (r, False) if (r == r and abs(r) < 1e18) else (None, True)
-def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], phys_starts: list[int], *, line_base: int = 0, is_test: bool, redact_trunc: bool = True) -> set[int] | None:
+def _ast_secret_lines(text: str, sp_starts, phys_lines, phys_starts, *, line_base: int = 0, is_test: bool, redact_trunc: bool = True):
     try: tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError): return None
     idx, hit_ivs, is_c, const_s, const_b, const_n, num_n, int_n, int_max, tup_n, truth_v, fv_val, fv_sp, mult_op, max_len, ch_map, mix_n, absorbed, has_ne, order, stk, n_pl, tr_c, nfa_c, bcache, jhe, diff_ln = (sp_starts, phys_starts), set(), {}, {}, {}, {}, set(), set(), {}, set(), {}, {}, {}, set(), {}, {}, set(), set(), set(), [], [(tree, False)], len(phys_lines), {}, {}, {}, {}, (len(sp_starts) != len(phys_starts))
     while stk: nd, seen = stk.pop(); (order.append(nd) if seen else (stk.append((nd, True)), stk.extend((ch, False) for ch in ast.iter_child_nodes(nd) if not (_isa(nd, _JS) and _isa(ch, _C)))))
-    def _fv_eval(nd: ast.AST) -> tuple[bool, str | None, Any]:
+    def _fv_eval(nd):
         if not _isa(nd, _FV) or nd.conversion not in (-1, 115, 114, 97): return False, None, None
         ne, vid, sp_n = (id(nd) in has_ne), id(nd.value), nd.format_spec; has_num, has_str, is_ra = (vid in const_n or vid in num_n), (is_c.get(vid) == "s" or vid in mix_n), nd.conversion in (114, 97); val = const_n[vid] if (vid in const_n and not has_str) else (const_s.get(vid) if not has_num else None)
         if sp_n is None: return ((True, r, None) if ((not ne) and val is not None and (r := _sc._fmt_val(val, "", nd.conversion)[0]) is not None) else (True, None, ("", nd.conversion, True))) if (has_num or is_ra) else (True, (None if ne else val), None)
@@ -80,11 +80,11 @@ def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], ph
     _span_iv = lambda nd: (((r0, r1) if not diff_ln else (_sc.phys_pos_to_sp(text, r0, getattr(nd, "col_offset", 0), phys_lines=phys_lines, idx=idx, bcache=bcache), (_sc.phys_pos_to_sp(text, r1, ec, phys_lines=phys_lines, idx=idx, bcache=bcache, is_end=True) if (ec := getattr(nd, "end_col_offset", None)) is not None else _sc.phys_to_sp_bounds(text, r1, r1, idx=idx)[1]))) if ((r0 := line_base + nd.lineno) or True) and ((r1 := line_base + (getattr(nd, "end_lineno", None) or nd.lineno)) or True) else (1, 1))
     _slc = lambda r, a, b: phys_lines[r][a:b] if phys_lines[r].isascii() else (bcache[r] if r in bcache else bcache.setdefault(r, phys_lines[r].encode("utf-8")))[a:b].decode("utf-8", errors="replace")
     _nsrc = lambda nd: _slc(r0, nd.col_offset, getattr(nd, "end_col_offset", None)) if (r0 := min(nd.lineno - 1, n_pl - 1)) == (r1 := min((getattr(nd, "end_lineno", None) or nd.lineno) - 1, n_pl - 1)) else (_slc(r0, nd.col_offset, None) + "".join(phys_lines[r0 + 1 : r1]) + _slc(r1, None, getattr(nd, "end_col_offset", None)))
-    def _cparts(nd: ast.Constant) -> tuple[list[str], bool]:
+    def _cparts(nd):
         val, seg = (nd.value.decode("latin-1") if _isa(nd.value, bytes) else nd.value), _nsrc(nd)
         try: return (ps, True) if (seg.count('"') + seg.count("'") >= 4 and not (seg[:3] in ('"""', "'''") and seg.endswith(seg[:3]) and seg.count(seg[:3]) == 2) and len(ps := [_dec_py_str(t.string) for t in tokenize.generate_tokens(io.StringIO(f"(\n{seg}\n)").readline) if t.type == tokenize.STRING]) >= 2) else ([val], ("\\" in seg))
         except (tokenize.TokenError, IndentationError, ValueError): return [val], True
-    def _btv(e: ast.AST, env: dict[str, bool], d: int = 0) -> bool | None:
+    def _btv(e, env, d=0):
         if (tv := truth_v.get(id(e))) is not None or not env or d > 12: return tv
         if (ck := _cond_key(e)) is not None and ck[0] in env: return env[ck[0]] == ck[1]
         if _isa(e, _U) and _isa(e.op, ast.Not): return (not t) if (t := _btv(e.operand, env, d + 1)) is not None else None
@@ -95,9 +95,9 @@ def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], ph
             if ((t := _btv(v, env, d + 1)) is False and ia) or (t is True and not ia): return t
             sn = sn or (t is None)
         return None if sn else ia
-    def _apply_ne(e: ast.AST, ev: dict[str, bool]) -> None:
+    def _apply_ne(e, ev):
         if id(e) not in has_ne: return
-        st_: list[Any] = [e]
+        st_ = [e]
         while st_:
             if _isa(x := st_.pop(), tuple): (_env_set(ev, x[0], tv_) if (tv_ := _btv(x[1], ev)) is not None else ev.pop(x[0], None)); continue
             if id(x) not in has_ne: continue
@@ -106,35 +106,35 @@ def _ast_secret_lines(text: str, sp_starts: list[int], phys_lines: list[str], ph
             elif _isa(x, _I) and (bt := _btv(x.test, ev)) is not None: st_.extend((x.body if bt else x.orelse, x.test))
             else: ev.clear(); return
     _bo_ck, _cp_fst, _ok_m = (lambda e: _cond_key(e) or ((_cond_key(e.values[0]) if (_isa(e, _BO) and _isa(e.op, ast.And) and len(e.values) == 2 and truth_v.get(id(e.values[1])) is True) else None))), (lambda fs_: [(list(r), list(c), list(ns), e, rt, l, s, sc_) for r, c, ns, e, rt, l, s, sc_ in fs_]), (lambda v, ij: (id(v) in num_n or id(v) in const_n) if ij == 2 else (bool(is_c.get(id(v))) or id(v) in mix_n or (ij == 3 and (id(v) in const_n or id(v) in num_n))))
-    def _runs(root: ast.AST, init_env: dict[str, bool] | None = None, mode: int = 0) -> tuple[list[tuple[list[tuple[list[Any], list[ast.AST], bool, str]], bool, dict[str, bool], bool]], bool, list[str]]:
-        bud, tsamps, steps = [1], [], 0
-        _add_ts = lambda s: tsamps.append(s[:512]) if (s and len(tsamps) < 16) else None
+    def _runs(root, init_env=None, mode=0):
+        bud, tsamps, steps = [1], [], 0; _add_ts = lambda s: tsamps.append(s[:512]) if (s and len(tsamps) < 16) else None
         out_br, active, n_sp, trunc = [], [([(root, mode)], [], [], [], False, "", False, False, False, dict(init_env) if init_env else {}, [])], 1, False
         while active:
             st, runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut, env, f_st = active.pop(0); yielded = False
-            def _cut(err: bool = True) -> None: nonlocal chunks, nds, esc, rct, saw_cut; (runs.append((chunks, nds, esc, rct)) if chunks else None); chunks, nds, esc, rct, saw_cut = [], [], False, "", (saw_cut or err)
-            def _rst_f() -> None: nonlocal runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut; runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut = [], [], [], False, "", False, False, False
-            def _pop_f() -> None: nonlocal runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut; runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut = f_st.pop()
-            def _push_f() -> None: f_st.append((runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut)); _rst_f()
-            def _fork(items: list[tuple[Any, dict[str, bool]]], ij: int) -> bool:
+            def _cut(err=True): nonlocal chunks, nds, esc, rct, saw_cut; (runs.append((chunks, nds, esc, rct)) if chunks else None); chunks, nds, esc, rct, saw_cut = [], [], False, "", (saw_cut or err)
+            def _rst_f(): nonlocal runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut; runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut = [], [], [], False, "", False, False, False
+            def _pop_f(): nonlocal runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut; runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut = f_st.pop()
+            def _push_f(): f_st.append((runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut)); _rst_f()
+            def _fork(items, ij):
                 nonlocal env, n_sp, trunc
                 if len(items) == 1 or n_sp >= 32 or bud[0] >= 64: trunc = trunc or len(items) > 1; env = items[0][1]; st.append((items[0][0], ij)); return False
                 active.append(([*st, (items[0][0], ij)], runs, chunks, nds, esc, rct, lead_ok, saw_any, saw_cut, items[0][1], f_st)); [(active.append(([*st, (it_, ij)], list(runs), list(chunks), list(nds), esc, rct, lead_ok, saw_any, saw_cut, dict(ev_), _cp_fst(f_st))), (n_sp := n_sp + 1), bud.__setitem__(0, bud[0] + 1)) if (n_sp < 32 and bud[0] < 64) else (trunc := True) for it_, ev_ in items[1:]]; return True
             _fmt_one, _opfx, _sr_of = (lambda rv, sp_s, cv_, is_ni: ((_sc._fmt_val(rv[: cs[2]], sp_s, cv_) if ((cs := (_sc._fmt_spec_check(sp_s, True) if cv_ in (-1, 115) else (0, 0, None)))[0] == 1 and cs[2] is not None) else (None, True)) if ((not is_ni) and len(rv) > 4096) else _sc._fmt_val(rv, sp_s, cv_))), (lambda: "".join(_safe_samp(x) for x in f_st[-1][1][-4:])[-64:] if f_st else ""), (lambda: ([r for r in runs if r[3] in ("s", "b")] + ([(chunks, nds, esc, rct)] if (chunks and rct in ("s", "b")) else []), lead_ok and bool((runs and runs[0][3] in ("s", "b")) or (not runs and chunks and rct in ("s", "b")))))
-            def _glue(rs_: list[Any], lk_: bool) -> None:
+            def _glue(rs_, lk_):
                 nonlocal chunks, nds, esc, rct, lead_ok, saw_any
                 if rs_ and lk_ and (not rct or rct == rs_[0][3]): ch0, ns0, es0, ct0 = rs_[0]; lead_ok, saw_any, rct, esc = lead_ok or (not saw_any), True, ct0, esc or es0; chunks.extend(ch0); nds.extend(ns0); _cut(); runs.extend(rs_[1:])
                 else: _cut(); runs.extend(rs_)
-            def _tr_smp(smp: str, opfx: str) -> None: nonlocal trunc; trunc = True; _add_ts(smp); (_add_ts(opfx + smp[:256]) if opfx else None)
-            def _apply_prec(in_r_: list[Any], in_c_: list[Any], in_ns_: list[ast.AST], in_es_: bool, ct_i: str, in_lk_: bool, sp_s: str, cv_: int, opfx_: str) -> tuple[list[Any], bool]:
+            def _tr_smp(smp, opfx): nonlocal trunc; trunc = True; _add_ts(smp); (_add_ts(opfx + smp[:256]) if opfx else None)
+            def _apply_prec(in_r_, in_c_, in_ns_, in_es_, ct_i, in_lk_, sp_s, cv_, opfx_):
                 if not _isa(sp_s, str) or cv_ not in (-1, 115) or (cs_p := _sc._fmt_spec_check(sp_s, True))[0] != 1 or (p := cs_p[2]) == 0 or not (all_s := [r for r in in_r_ if r[3] == "s"] + ([(in_c_, in_ns_, in_es_, "s")] if (in_c_ and ct_i == "s") else [])): return [], False
                 if (lead_s := in_lk_ and bool((in_r_ and in_r_[0][3] == "s") or (not in_r_ and in_c_ and ct_i == "s"))) and p is None: return all_s, True
                 if p is None: return all_s, False
-                out_r = []
+                out_r, rem = [], p
                 for ki, (ch_, ns_, es_, _) in enumerate(all_s):
+                    if rem <= 0: break
                     js_ = "".join(ch_)
                     if ki == 0 and lead_s and len(js_) >= p: fs_, tr_f = _fmt_one(js_[:p], sp_s, cv_, False); (_tr_smp(js_[:p], opfx_) if tr_f else None); (out_r.append(([fs_], ns_, es_ or len(ch_) >= 2, "s")) if fs_ is not None else None); break
-                    if st_ := js_[:p]: out_r.append(([st_], ns_, es_ or len(ch_) >= 2, "s"))
+                    (out_r.append(([st_], ns_, es_ or len(ch_) >= 2, "s")) if (st_ := js_[:rem]) else None); rem -= len(js_)
                 return out_r, lead_s and bool(out_r)
             while st:
                 if (steps := steps + 1) > 65536: trunc = True; break
