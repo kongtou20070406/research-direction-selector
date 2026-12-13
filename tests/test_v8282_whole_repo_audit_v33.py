@@ -730,3 +730,31 @@ def test_v51_p1_final_closures(tmp_path, monkeypatch):
         _wr(d_ / "README.md", f"[s]: {u}\n[r]: {u}\n\n[s] " + "[r] " * n + "\n")
         assert au.run_repo_audit(d_)["ok"]
     _lin(monkeypatch, _md_dup_ref, (64, 128, 256))
+
+
+def test_v52_p1_closures_and_linear_scaling(monkeypatch):
+    # P1-G1a/1b: inner try/finally return & fallthrough registrations must NOT leak into outer except handler -> 0 FP
+    assert not _ast("g52_ret.py", f"from argparse import {_P}\ndef f(fail):\n    p = {_P}()\n    try:\n        try:\n            if fail: raise ValueError\n            p.{_AA}('--x')\n            return\n        finally: pass\n    except ValueError: a = p.{_PA}([])\n")[0]
+    assert not _ast("g52_fall.py", f"from argparse import {_P}\ndef f(fail):\n    p = {_P}()\n    try:\n        try:\n            if fail: raise ValueError\n            p.{_AA}('--x')\n        finally: pass\n    except ValueError: a = p.{_PA}([])\n")[0]
+    # P1-G2: disjoint built-in exception handlers + earlier handler consumption + bare re-raise preservation -> 0 FP, TP preserved
+    assert not _ast("g52_exc.py", f"from argparse import {_P}\ndef f(flag):\n    p = {_P}()\n    try:\n        if flag: p.{_AA}('--x'); raise ValueError\n        raise TypeError\n    except ValueError: return\n    except TypeError: a = p.{_PA}([])\n")[0]
+    assert not _ast("g52_cons.py", f"from argparse import {_P}\ndef f(flag):\n    p = {_P}()\n    try:\n        if flag: p.{_AA}('--x'); raise ValueError\n        raise TypeError\n    except ValueError: return\n    except Exception: a = p.{_PA}([])\n")[0]
+    assert not _ast("g52_reraise.py", f"from argparse import {_P}\ndef f(flag):\n    p = {_P}()\n    try:\n        try:\n            if flag: p.{_AA}('--x'); raise ValueError\n            raise TypeError\n        except (ValueError, TypeError): raise\n    except TypeError: a = p.{_PA}([])\n")[0]
+    assert [d["code"] for d in _ast("g52_sub_tp.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try: p.{_AA}('--x'); raise KeyError\n    except LookupError: a = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-D: pure constant `if False:` fallthrough continues scanning suffix `return 0` -> 0 FP; impure `if True: foo()` stays conservative
+    assert not _ast("d52_fall.py", f"from argparse import {_P}\nfrom contextlib import nullcontext\ndef f():\n    p = {_P}(); p.{_AA}('--x')\n    with nullcontext():\n        if False: return 1\n        return 0\n    a = p.{_PA}([])\n")[0]
+    assert [d["code"] for d in _ast("d52_impure.py", f"from argparse import {_P}\nfrom contextlib import nullcontext\ndef f(g):\n    p = {_P}(); p.{_AA}('--x')\n    with nullcontext():\n        if True: g()\n        return 0\n    a = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # New P1-C: O(K + H) scaling for K aliases + H flat conditional try/break/finally blocks (no Θ(KH) ob_[8] rescan)
+    def _prop_lin(n):
+        aliases = " = ".join(f"a{i}" for i in range(n)) + " = ns"
+        blocks = "".join("        if test():\n            try: break\n            finally: pass\n" for _ in range(n))
+        src = f"from argparse import {_P}\ndef f(test):\n    p = {_P}(); p.{_AA}('--x'); ns = p.{_PA}([])\n    while True:\n        {aliases}\n{blocks}        break\n    return ns.x\n"
+        assert not _ast(f"c52_{n}.py", src)[0]
+    _lin(monkeypatch, _prop_lin, (32, 64, 128))
+    # New P1-G: O(R + H) time & space for R add_arguments + H handlers (both dynamic & alternating non-matching)
+    def _hdl_lin(n):
+        adds = "".join(f"        p.{_AA}('--x')\n" for _ in range(n))
+        hdls = "".join("    except next(kinds): pass\n    except KeyError: pass\n" for _ in range(n // 2))
+        src = f"from argparse import {_P}\ndef f(kinds):\n    p = {_P}(conflict_handler='resolve')\n    try:\n{adds}        raise ValueError\n{hdls}    a = p.{_PA}([])\n    return a.x\n"
+        assert not _ast(f"g52h_{n}.py", src)[0]
+    _lin(monkeypatch, _hdl_lin, (64, 128, 256))

@@ -206,9 +206,10 @@ def _scan_python_ast(rel,text,*,raw_bytes=None,is_test,soft_lines,max_lines,repo
   elif nb and not bk and sib_fb is not None and("S",mps[0])not in seen_best:
    seen_best.add(("S",mps[0]))
    if m:=_ok_hit(sib_fb[0],sib_fb[1]):imps.append(m)
- fns,fn_cls,st_c=[],{},[(tree,None)]
+ fns,fn_cls,ex_sh,st_c=[],{},set(),[(tree,None)]
  while st_c:
   nd_,ci_=st_c.pop()
+  if(s_:=((nd_.id,)if(_isa(nd_,_N)and _isa(nd_.ctx,_St))else((nd_.arg,)if _isa(nd_,ast.arg)else((nd_.name,)if _isa(nd_,(_Fn,_AFn,_Cl))else(((a.asname or a.name.split(".")[0])for a in nd_.names)if _isa(nd_,_Im)else((("*" if a.name=="*" else(a.asname or a.name))for a in nd_.names)if _isa(nd_,_IF)else(((bn_,)if _isa(bn_:=_bind_nm(nd_),str)else())if _isa(nd_,_BIND_N)else()))))))):[ex_sh.add(x_)for x_ in s_ if x_=="*" or x_ in _parg._BI_EXC]
   if _isa(nd_,(_Fn,_AFn)):fns.append(nd_);fn_cls[id(nd_)]=ci_
   elif _isa(nd_,_Im):
    for a in nd_.names:
@@ -231,7 +232,7 @@ def _scan_python_ast(rel,text,*,raw_bytes=None,is_test,soft_lines,max_lines,repo
   nc_= (_mk_cls(cn_,_walk_tr(bm_tr,f"_{cn_}")if bm_tr else None,_walk_tr(bf_tr,f"_{cn_}")if bf_tr else None)if(cn_:=nd_.name.lstrip("_"))else None)if _isa(nd_,_Cl)else ci_
   st_c.extend((ch,nc_)for ch in _ic(nd_))
  eff_sec=_sc.secret_lines_in_text(text,is_test=False)if sec_lines is None else sec_lines;ln_idx,sec_sorted,arg_nts= (eff_idx or _sc.line_index(text),sorted(eff_sec),[])if eff_sec else(eff_idx,None,[])
- if not is_test:conf.extend(_parg.scan_unused_argparse(rel,text,fns,mod_bm,mod_bf,eff_sec,ln_idx,sec_sorted,_sp_pos,(_walk_scope,_tgt_names,_collect_bi,_nested_free,fn_cls,_match_priv_trie,_reach_ids),notes=arg_nts))
+ if not is_test:conf.extend(_parg.scan_unused_argparse(rel,text,fns,mod_bm,mod_bf,eff_sec,ln_idx,sec_sorted,_sp_pos,(_walk_scope,_tgt_names,_collect_bi,_nested_free,fn_cls,_match_priv_trie,_reach_ids,ex_sh),notes=arg_nts))
  if any(h in rel.lower()for h in _PARITY_FILE_HINTS):
   for fn in fns:
    if not any(k in(low_fn:=fn.name.lower())for k in("parity","causal","blind","grad","backward")):continue
