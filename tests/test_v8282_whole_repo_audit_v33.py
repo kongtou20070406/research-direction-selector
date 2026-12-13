@@ -1185,9 +1185,23 @@ def test_v65_astra_three_closures():
     assert len(c_c_fn) == 1 and "`epochs`" in c_c_fn[0]["message"]
 
 
-
-
-
-
+def test_v66_astra_three_closures():
+    # P1-1: `not (cfg.resume and (cfg := load_saved(cfg.resume)) is not None)` in `if` and `while` propagates negated polarity into `fb` (0 FN)
+    c1_if = _ast("v66_1a.py", f"import argparse\ndef load_saved(path): return argparse.Namespace(epochs=12)\ndef main():\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    if not (cfg.resume and (cfg := load_saved(cfg.resume)) is not None):\n        return 0\n    return cfg.epochs\n")[0]
+    assert len(c1_if) == 1 and "`epochs`" in c1_if[0]["message"]
+    c1_wh = _ast("v66_1b.py", f"import argparse\ndef main(ready, load_saved, wait):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    path = cfg.resume\n    while not (ready() and (cfg := load_saved(path)) is not None):\n        wait()\n    return cfg.epochs\n")[0]
+    assert len(c1_wh) == 1 and "`epochs`" in c1_wh[0]["message"]
+    assert not _ast("v66_1_fp.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    if not (cfg.resume and (cfg := load_saved(cfg.resume)) is not None):\n        return cfg.epochs\n    return 0\n")[0]
+    # P1-2: `IfExp` establishes branch state for body vs orelse (0 FN when only body reads replaced cfg; 0 FP when orelse reads CLI cfg)
+    c2_fn = _ast("v66_2a.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    return cfg.epochs if cfg.resume and (cfg := load_saved(cfg.resume)) is not None else 0\n")[0]
+    assert len(c2_fn) == 1 and "`epochs`" in c2_fn[0]["message"]
+    assert not _ast("v66_2b_fp.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    return cfg.epochs if cfg.resume and (cfg := load_saved(cfg.resume)) is not None else cfg.epochs\n")[0]
+    # P1-3: sibling functions do NOT share mutated `globals` alias exclude sets (definition-order independent, 0 FP both orders)
+    d_fn = "def describe(mod):\n    module_vars = vars(mod)\n    return sorted(module_vars)\n"
+    r_fn = "def read_epochs():\n    return module_vars()['cfg'].epochs\n"
+    hdr = f"import argparse\nfrom builtins import globals as module_vars\np = argparse.{_P}(); p.{_AA}('--epochs', type=int)\ncfg = p.{_PA}()\n"
+    assert not _ast("v66_3a.py", hdr + d_fn + r_fn + "print(read_epochs())\n")[0]
+    assert not _ast("v66_3b.py", hdr + r_fn + d_fn + "print(read_epochs())\n")[0]
+    assert not _ast("v66_3c_hdr.py", hdr + "def capture(snap=module_vars(), module_vars=1):\n    return snap['cfg'].epochs\nprint(capture())\n")[0]
 
 

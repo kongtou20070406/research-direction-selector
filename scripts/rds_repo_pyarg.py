@@ -1,7 +1,6 @@
 """Python AST argparse unused-flag control-flow analyzer (stdlib only; companion to rds_repo_pyast)."""
 from __future__ import annotations
-import ast as _a,bisect,builtins as _bi,errno as _en,hashlib,re,sys;from collections import defaultdict as _dd;from pathlib import Path;sys.dont_write_bytecode=True
-if(_HERE:=str(Path(__file__).resolve().parent))not in sys.path:sys.path.insert(0,_HERE)
+import ast as _a,bisect,builtins as _bi,errno as _en,hashlib,re,sys;from collections import defaultdict as _dd;from pathlib import Path;sys.dont_write_bytecode=True;((_HERE:=str(Path(__file__).resolve().parent))not in sys.path and sys.path.insert(0,_HERE))
 import rds_repo_scrub as _sc;_fs,_BE,_OE,_ga,_i,_s=frozenset,BaseException,OSError,getattr,isinstance,issubclass;_fs0=_fs();_LEG_RE,_KM,_GM=re.compile(r"\b(legacy|compat|compatibility|deprecated|no-?op|ignored|unused)\b",re.I),_fs({"parse_known_args","parse_known_intermixed_args"}),_fs({"add_argument_group","add_mutually_exclusive_group"});_PM,_N,_At,_As,_AA,_Ca,_Co,_Ld,_St,_Fn,_AFn,_Cl,_Tu=_KM|{"parse_args","parse_intermixed_args"},_a.Name,_a.Attribute,_a.Assign,_a.AnnAssign,_a.Call,_a.Constant,_a.Load,_a.Store,_a.FunctionDef,_a.AsyncFunctionDef,_a.ClassDef,_a.Tuple
 _TA=_ga(_a,"TypeAlias",());_COMPS,_SCOPES,_BIND_N,_TS=(_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp),(_Fn,_AFn,_Cl,_a.Lambda,_a.ListComp,_a.SetComp,_a.DictComp,_a.GeneratorExp,_TA),(_a.ExceptHandler,_ga(_a,"MatchAs",()),_ga(_a,"MatchStar",()),_ga(_a,"MatchMapping",())),_ga(_a,"TryStar",());_LOOP_ST,_TRY_ST,_MATCH_ST,_MC_T,_MA,_MO=(_a.For,_a.AsyncFor,_a.While),(_a.Try,_TS),_ga(_a,"Match",()),_ga(_a,"match_case",()),_ga(_a,"MatchAs",()),_ga(_a,"MatchOr",())
 _ic,_put,_Wh,_Sr,_Im,_IF,_hrs=_a.iter_child_nodes,(lambda d,k,v:d.__setitem__(k,v)),_a.While,_a.Starred,_a.Import,_a.ImportFrom,_sc.has_secret_raw;_p=_put
@@ -76,12 +75,7 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
   _groot_n,_gpfx=(lambda nm:(lambda c:([c:=gp.get(c,c)for _ in range(4)],c)[1])(nm)),(lambda nm:(lambda c:next((pm[c]for _ in range(5)if c in pm or((c:=gp.get(c,c))and False)),_fs("-")))(nm));_groot,cp_,_ancs,pa_m,aid=(lambda c:_groot_n(_mi(c.func.value.id))if(_i(c.func,_At)and _i(c.func.value,_N))else None),{k:sp.get(v,v)for k,v in cp_.items()},(lambda nm:(lambda out,cur:([out.append(cur:=nxt)for _ in range(4)if(nxt:=cp_.get(cur))and nxt not in out],out)[1])([nm],nm)),{},{}
   for n in rnd:
    if _i(n,_Ca)and _i(n.func,_At)and n.func.attr in _PM:p_cs.append(n);((bp_:=True)if((po:=_groot(n))is None or len(n.args)>=2 or any(_i(a,_Sr)for a in n.args)or any(kw.arg in("namespace",None)for kw in n.keywords))else pp_.add(po))
-   if _i(n,(_As,_AA))and _i(n.value,_Ca)and _i(n.value.func,_At)and n.value.func.attr in _PM:
-    tr_c.add(id(n.value));ik,po_v,ts=n.value.func.attr in _KM,_groot(n.value),(n.targets if _i(n,_As)else[n.target]);((bp_:=True)if(len(ts)>1 or po_v is None)else None)
-    for t in ts:
-     if _i(t,_N):(bp_:=True)if ik else(_p(pa_m,id(n),(_mi(t.id),po_v))if po_v else None)
-     elif _i(n,_As)and _i(t,_Tu)and t.elts and _i(t.elts[0],_N):(bp_:=True)if(not ik or len(t.elts)!=2 or not _i(t.elts[1],_N))else(_p(pa_m,id(n),(_mi(t.elts[0].id),po_v))if po_v else None)
-     else:bp_=True
+   if _i(n,(_As,_AA))and _i(n.value,_Ca)and _i(n.value.func,_At)and n.value.func.attr in _PM:tr_c.add(id(n.value));ik,po_v,ts=n.value.func.attr in _KM,_groot(n.value),(n.targets if _i(n,_As)else[n.target]);((bp_:=True)if(len(ts)>1 or po_v is None)else None);[(((bp_:=True)if ik else(_p(pa_m,id(n),(_mi(t.id),po_v))if po_v else None))if _i(t,_N)else(((bp_:=True)if(not ik or len(t.elts)!=2 or not _i(t.elts[1],_N))else(_p(pa_m,id(n),(_mi(t.elts[0].id),po_v))if po_v else None))if(_i(n,_As)and _i(t,_Tu)and t.elts and _i(t.elts[0],_N))else(bp_:=True)))for t in ts]
    if _i(n,_Ca)and _i(n.func,_At)and n.func.attr=="add_argument":po_a=_groot(n);pfx_a=_gpfx(_mi(n.func.value.id))if(_i(n.func.value,_N)and po_a)else _fs("-");(ex_:=_ead(n,tx,esec,lidx,ssrt,pfx=pfx_a))and(_p(aid,id(n),len(fd)),fd.append((ex_[0],ex_[1],_sp_pos(n.lineno,n.col_offset),po_a)))
   if bp_ or not(pa_m and fd and pp_)or any(id(c)not in tr_c for c in p_cs):continue
   vv,vp,av,aa,sn,nv,rf,pf,ua,rs,bs,tf,es,ea,ef,sv_m,ml,lp_b,fn_b={},_dd(set),_dd(set),set(),set(),0,set(),set(),_dd(set),[],[],[],[],[],[],{},[],[64],[8];_ra=lambda fi,tr=True:(rf.add(fi),(rs[-1].append(fi)if(tr and rs)else None),([ua[a].add(fi)for a in _ancs(fd[fi][3])]if(fi not in pf and fd[fi][3])else None))if fi not in rf else None;_dr,_de=(lambda b,ki,dst:[(dst.update(bl_[p_:]),_p(b[7][ki],id(bl_),ln_))for bl_ in rs[b[0]:]if(p_:=b[7][ki].get(id(bl_),0))<(ln_:=len(bl_))]),(lambda r0,em,ec,t_:((d_:=em.setdefault(t_,set())),(c_:=ec.setdefault(t_,{})),[(d_.update(bl_[p_:]),_p(c_,id(bl_),ln_))for bl_ in rs[r0:]if(p_:=c_.get(id(bl_),0))<(ln_:=len(bl_))]));_ot=lambda o:next((_fs0.union(*(hi[6][t_][id(o)]for t_ in hi[1]if t_ in hi[6]and id(o)in hi[6][t_]))if hi is not o else o[1]for hi in reversed(ea)if hi is o or(hi[8]and hi[1])),o[1]);_ud,_ad=(lambda bu_:[((vv.pop(k,None)if old is None else _p(vv,k,old)),ml.append(k))for k,old in reversed(bu_)]),(lambda df_,ac,au:[(_p(ac,k,ac[k]+1),(au[k].update(v_)if v_ else None))for k,v_ in df_.items()])
@@ -95,21 +89,27 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
   def _me(b,di,hi,ci):
    nonlocal dyn,hc_;dm,had,org=b[di],b[hi],b[12];[((dm.setdefault(k,set(org.get(k)or())if had else set())),((((dyn:=True),(hc_:=True))if len(u_:=dm[k]|cv_)>4 else _p(dm,k,u_))if(cv_:=vv.get(k))else None))for k in ml[b[ci]:]];b[ci],b[hi]=len(ml),True
   def _sr(rt_,*,reg=True,u_=None,mu_=None,mut=False,tb=None,fb=None):
-   nonlocal dyn;stk=[(rt_,(1 if mut else 0)|(10 if tb is not None else 0)|(12 if fb is not None else 0))]if rt_ is not None else[];ts_,fs_=set(),set();_gv=lambda nm:None if(nm in ts_ or nm in fs_)else vv.get(nm)
+   nonlocal dyn;stk=[(rt_,mut,None,tb,fb)]if rt_ is not None else[];ds_={};_gv=lambda nm,ed:None if(ed is not None and nm in ds_.get(id(ed),()))else vv.get(nm)
    while stk and not dyn:
-    x,fl=stk.pop();ec,uc,tt,ff=fl&7,fl&1,fl&2,fl&4
-    if _i(x,tuple):((_sv(kn,None,u_,mu_)if uc else((tb.append(kn),ts_.add(kn))if tt else((fb.append(kn),fs_.add(kn))if ff else None)))if(_i(x[0],_N)and(kn:=_mi(x[0].id)))else None);continue
+    x,uc,ed,td,fd_=stk.pop()
+    if _i(x,tuple):((_sv(kn,None,u_,mu_)if uc else((ed.append(kn),ds_.setdefault(id(ed),set()).add(kn))if ed is not None else None))if(_i(x[0],_N)and(kn:=_mi(x[0].id)))else None);continue
     if _i(x,_SCOPES):continue
     if reg and(fi:=aid.get(id(x)))is not None:_ra(fi)
-    if _i(x,_Ca)and _i(x.func,_At)and x.func.attr=="__getattribute__" and _i(x.func.value,_N)and(vs:=_gv(_mi(x.func.value.id))):
+    if _i(x,_Ca)and _i(x.func,_At)and x.func.attr=="__getattribute__" and _i(x.func.value,_N)and(vs:=_gv(_mi(x.func.value.id),ed)):
      if len(x.args)==1 and not x.keywords and _i(x.args[0],_Co)and _i((anm:=x.args[0].value),str)and anm not in _DYN_AT:sn.add(id(x.func.value));sn.add(id(x.func));av[_md(anm)].update(vs)
      else:dyn=True;return
-    elif _i(x,_At)and id(x)not in sn and _i(x.value,_N)and(vs:=_gv(_mi(x.value.id))):
+    elif _i(x,_At)and id(x)not in sn and _i(x.value,_N)and(vs:=_gv(_mi(x.value.id),ed)):
      if x.attr in _DYN_AT:dyn=True;return
      sn.add(id(x.value));(av[_mi(x.attr)].update(vs)if _i(x.ctx,_Ld)else None)
-    elif _i(x,_a.AugAssign)and _i(x.target,_At)and _i(x.target.value,_N)and(vs:=_gv(_mi(x.target.value.id))):av[_mi(x.target.attr)].update(vs)
-    elif _i(x,_N)and _i(x.ctx,_Ld)and id(x)not in sn and _gv(_mi(x.id)):dyn=True;return
-    stk.extend((((x.target,),ec),(x.value,fl))if _i(x,_a.NamedExpr)else((((v,(((fl&11 if tt else ec)if i==0 else(10 if tt else 0))if _i(x.op,_a.And)else((fl&13 if ff else ec)if i==0 else(12 if ff else 0)))if(fl&8)else(ec if i==0 else 0))for i,v in reversed(list(enumerate(x.values))))if _i(x,_a.BoolOp)else(((x.orelse,0),(x.body,0),(x.test,ec))if _i(x,_a.IfExp)else((*((c,ec if i==0 else 0)for i,c in reversed(list(enumerate(x.comparators)))),(x.left,ec))if _i(x,_a.Compare)else(((e,ec)for k,v in reversed(list(zip(x.keys,x.values)))for e in((v,k)if k is not None else(v,)))if _i(x,_a.Dict)else((ch,ec)for ch in reversed(list(_ic(x))))))))))
+    elif _i(x,_a.AugAssign)and _i(x.target,_At)and _i(x.target.value,_N)and(vs:=_gv(_mi(x.target.value.id),ed)):av[_mi(x.target.attr)].update(vs)
+    elif _i(x,_N)and _i(x.ctx,_Ld)and id(x)not in sn and _gv(_mi(x.id),ed):dyn=True;return
+    elif _i(x,_a.IfExp):
+     ti_,fi_,bt_i,bf_i,bte,db_,do_=[],[],[],[],(u_ if uc else[]),{},{}
+     (not uc and ed is not None and[_sv(k,None,bte)for k in ds_.get(id(ed),())]);_sr(x.test,reg=reg,u_=bte,mu_=mu_,mut=True,tb=ti_,fb=fi_);tvi=_cb(x.test);dbt=({k:vv.get(k)for k,_ in bte}if not uc else{})
+     if tvi is not False:[_sv(k,None,bt_i,mu_)for k in ti_];_sr(x.body,reg=reg,u_=bt_i,mu_=mu_,mut=True);db_={k:vv.get(k)for k,_ in bt_i};_ud(bt_i)
+     if tvi is not True:[_sv(k,None,bf_i,mu_)for k in fi_];_sr(x.orelse,reg=reg,u_=bf_i,mu_=mu_,mut=True);do_={k:vv.get(k)for k,_ in bf_i};_ud(bf_i)
+     (not uc and _ud(bte));[(_sv(k,None,u_,mu_)if uc else((ed.append(k),ds_.setdefault(id(ed),set()).add(k))if ed is not None else None))for k in((set(dbt)|set(db_))if tvi is True else((set(dbt)|set(do_))if tvi is False else(set(dbt)|(set(db_)&set(do_)))))if not((db_.get(k)if k in db_ else dbt.get(k))if tvi is True else((do_.get(k)if k in do_ else dbt.get(k))if tvi is False else(dbt.get(k)if(k in dbt and not dbt[k])else(db_.get(k)or do_.get(k)))))];continue
+    stk.extend((((x.target,),uc,ed,None,None),(x.value,uc,ed,td,fd_))if _i(x,_a.NamedExpr)else(((x.operand,uc,ed,fd_,td),)if(_i(x,_a.UnaryOp)and _i(x.op,_a.Not))else((((v,uc if i==0 else False,ed if i==0 else td,td,None)if _i(x.op,_a.And)else(v,uc if i==0 else False,ed if i==0 else fd_,None,fd_))for i,v in reversed(list(enumerate(x.values))))if _i(x,_a.BoolOp)else((*((c,uc if i==0 else False,ed if i==0 else td,None,None)for i,c in reversed(list(enumerate(x.comparators)))),(x.left,uc,ed,None,None))if _i(x,_a.Compare)else(((e,uc,ed,None,None)for k,v in reversed(list(zip(x.keys,x.values)))for e in((v,k)if k is not None else(v,)))if _i(x,_a.Dict)else((ch,uc,ed,None,None)for ch in reversed(list(_ic(x)))))))))
   _sv=lambda k,val,u,mu=None:None if(val is None and k not in vv)else((mu[k].update(val)if(val is not None and mu is not None)else None),(old:=vv.get(k)),(u.append((k,old))if u is not None else None),(vv.pop(k,None)if val is None else _p(vv,k,val)),ml.append(k),[b[12].setdefault(k,old)for b in bs])
   def _wm(ss,u=None,mu=None,oo=None):ou=[];r=_w1(ss,u,mu,ou);(ou and((oo is not None and not r and[_p(oo,id(o),(o,o[1],o[7]))for o,_,_ in ou]),[(_p(o,1,t1),_p(o,7,t7))for o,t1,t7 in reversed(ou)]));return r
   def _w1(ss,u,mu,ou):
