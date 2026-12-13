@@ -1,279 +1,279 @@
 """Shared secret/path scrubbing, UTF-8 key encoding, Markdown link parsing, and safe target validation (stdlib only)."""
 from __future__ import annotations
-import ast, bisect, keyword, os, re, stat, sys, tokenize
-from html.entities import html5 as _HTML5; from pathlib import Path; from urllib.parse import unquote; sys.dont_write_bytecode = True
-if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path: sys.path.insert(0, _HERE)
-_isa, _rc, _tk, _br, _C, _JS, _FV, _BO, _IC = isinstance, re.compile, tokenize, bisect.bisect_right, ast.Constant, ast.JoinedStr, ast.FormattedValue, ast.BinOp, ast.iter_child_nodes
+import ast,bisect,keyword,os,re,stat,sys,tokenize
+from html.entities import html5 as _HTML5;from pathlib import Path;from urllib.parse import unquote;sys.dont_write_bytecode = True
+if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path:sys.path.insert(0,_HERE)
+_isa,_rc,_tk,_br,_C,_JS,_FV,_BO,_IC = isinstance,re.compile,tokenize,bisect.bisect_right,ast.Constant,ast.JoinedStr,ast.FormattedValue,ast.BinOp,ast.iter_child_nodes
 _SECRET_BODY = r"(?:sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))[A-Za-z0-9._~+/=-]{4,}|(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-]))"
-SECRET_RE, _OVERLAP_ANCHOR_RE = _rc(r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\x[0-9A-Fa-f]{2})|(?<=\\u[0-9A-Fa-f]{4}))" + _SECRET_BODY), _rc(r"(?=(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA)")
-_LEFT_OK_RE, _AUTH_KEY_RE, _UNANCHORED_PH_RE, _PREFIX_PH_RE = _rc(r"(?:^|[^A-Za-z0-9]|%[0-9A-Fa-f]{2}|\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4})$"), _rc(r"(?:^|[^A-Za-z0-9])authorization$", re.I), _rc(r"(?:1234567890|abcdefghij|placeholder|00000000)", re.I), _rc(r"(?:sk|hf|gh[pous])[-_](?:test|fake|dummy|example)", re.I)
-_is_auth_key = lambda s: bool(_AUTH_KEY_RE.search(st := s.strip()) or ("%" in st and _AUTH_KEY_RE.search(_uqm(st)[0].strip())))
-_AUTH_HDR_RE, _B64_RE, _AKIA_RE, _BEARER_RE = _rc(r"(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))"), _rc(r"[A-Za-z0-9._~+/=-]+"), _rc(r"AKIA[0-9A-Z]{16}"), _rc(r"(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-])")
-_TOK_SPECS = (("sk-", _rc(r"sk-"), _rc(r"[A-Za-z0-9_-]+"), 20), ("hf_", _rc(r"hf_"), _rc(r"[A-Za-z0-9]+"), 20), ("gh_", _rc(r"gh[pous]_"), _rc(r"[A-Za-z0-9]+"), 20), ("ghp", _rc(r"github_pat_"), _rc(r"[A-Za-z0-9_]+"), 20), ("glp", _rc(r"glpat-"), _rc(r"[A-Za-z0-9_-]+"), 20), ("xox", _rc(r"xox[baprs]-"), _rc(r"[A-Za-z0-9-]+"), 16), ("aiz", _rc(r"AIza"), _rc(r"[0-9A-Za-z_-]+"), 30))
+SECRET_RE,_OVERLAP_ANCHOR_RE = _rc(r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\x[0-9A-Fa-f]{2})|(?<=\\u[0-9A-Fa-f]{4}))" + _SECRET_BODY),_rc(r"(?=(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA)")
+_LEFT_OK_RE,_AUTH_KEY_RE,_UNANCHORED_PH_RE,_PREFIX_PH_RE = _rc(r"(?:^|[^A-Za-z0-9]|%[0-9A-Fa-f]{2}|\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4})$"),_rc(r"(?:^|[^A-Za-z0-9])authorization$",re.I),_rc(r"(?:1234567890|abcdefghij|placeholder|00000000)",re.I),_rc(r"(?:sk|hf|gh[pous])[-_](?:test|fake|dummy|example)",re.I)
+_is_auth_key = lambda s:bool(_AUTH_KEY_RE.search(st := s.strip()) or ("%" in st and _AUTH_KEY_RE.search(_uqm(st)[0].strip())))
+_AUTH_HDR_RE,_B64_RE,_AKIA_RE,_BEARER_RE = _rc(r"(?i:Authorization[\"']?\s*[:=]\s*[\"']?Bearer(?:\s+|%20|\+))"),_rc(r"[A-Za-z0-9._~+/=-]+"),_rc(r"AKIA[0-9A-Z]{16}"),_rc(r"(?i:Bearer)(?:\s+|%20)(?:[A-Za-z0-9._~+/=-]{24,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{11,}[A-Za-z0-9_~+/=-])")
+_TOK_SPECS = (("sk-",_rc(r"sk-"),_rc(r"[A-Za-z0-9_-]+"),20),("hf_",_rc(r"hf_"),_rc(r"[A-Za-z0-9]+"),20),("gh_",_rc(r"gh[pous]_"),_rc(r"[A-Za-z0-9]+"),20),("ghp",_rc(r"github_pat_"),_rc(r"[A-Za-z0-9_]+"),20),("glp",_rc(r"glpat-"),_rc(r"[A-Za-z0-9_-]+"),20),("xox",_rc(r"xox[baprs]-"),_rc(r"[A-Za-z0-9-]+"),16),("aiz",_rc(r"AIza"),_rc(r"[0-9A-Za-z_-]+"),30))
 HOME_PATH_RE = _rc(r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
 _MD_PUNCT = frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
-_ENC_TOK_RE, _MD_ENT_RE, _BRK_RE, _HEX, _PHYS_LN_RE, _ANSI_RE = _rc(r"[^\s\"'`<>()\[\]{}]+"), _rc(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])|(&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});)'), _rc(r"[\[\]]"), frozenset("0123456789abcdefABCDEF"), _rc(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+"), _rc(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
-_dec_ent, _unesc_md = (lambda e: (chr(cp) if (1 <= (cp := int(e[3:-1], 16) if e[2] in "xX" else int(e[2:-1])) <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF)) else "\ufffd") if e[1] == "#" else _HTML5.get(e[1:], e)), (lambda s: _MD_ENT_RE.sub(lambda m: m.group(1) if m.group(1) is not None else _dec_ent(m.group(2)), s))
-_STR_FMT_RE, _NUM_FMT_RE, _Q_STRIP_RE, _TRUNC_ANCHOR_RE = _rc(r"^(?:.?[<>^])?0?(\d*)(?:\.(\d+))?s?$"), _rc(r"^(?:.?[<>^=])?[+\- ]?z?#?0?(\d*)[,_]?(?:\.(\d+))?[bcdeEfFgGnosxX%]?$"), _rc(r'"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])*(?:\'|\\?$)|#.*$'), _rc(r"(?:^|[^A-Za-z0-9])(?:(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA)")
-_FS_START, _FS_MID, _FS_END = getattr(_tk, "FSTRING_START", -1), getattr(_tk, "FSTRING_MIDDLE", -1), getattr(_tk, "FSTRING_END", -1)
-_ANCHORS_MAIN = (("sk-", False), ("hf_", False), ("ghp_", False), ("gho_", False), ("ghu_", False), ("ghs_", False), ("github_pat_", False), ("glpat-", False), ("xoxb-", False), ("xoxa-", False), ("xoxp-", False), ("xoxr-", False), ("xoxs-", False), ("AIza", False), ("AKIA", False), ("bearer", True), ("authorization", True))
-_fmt_num_cap, _is_asc_an = (lambda g: (0 if not (s := (g or "").lstrip("0")) else (4097 if len(s) > 4 else int(s)))), (lambda c: ("0" <= c <= "9") or ("A" <= c <= "Z") or ("a" <= c <= "z"))
-_env_drop_c = lambda d, k: ([d.pop(ck, None) for ck in list(d) if _isa(ck, tuple) and ("N", k) in ck] if _isa(k, str) else None)
-_env_pop, _env_set, _env_mut, _env_with = (lambda d, k: (d.pop(k, None), _env_drop_c(d, k))), (lambda d, k, v: (d.__setitem__(k, v) if (k in d or len(d) < 32) else None)), (lambda d, k, v: (_env_drop_c(d, k), (d.__setitem__(k, v) if (k in d or len(d) < 32) else None))), (lambda ev, k, v: (d := dict(ev), _env_set(d, k, v))[0])
-def _merge_ev(a, b): return dict(b if not a else a) if (not a or not b) else (None if any(a[k] != b[k] for k in a if k in b) else (d := dict(a), [_env_set(d, k, v) for k, v in b.items()])[0])
-def _fmt_spec_check(sp, is_str):
- if not (m := (_STR_FMT_RE if is_str else _NUM_FMT_RE).match(sp)): return 0, 0, None
- w, p = _fmt_num_cap(m.group(1)), (_fmt_num_cap(m.group(2)) if m.group(2) is not None else None); return (2, w, p) if (w > 4096 or (p is not None and p > 4096)) else (1, w, p)
-def _fmt_val(v, sp, conv=-1):
- if _isa(v, int) and v.bit_length() > 16384: return None, True
- try: v0 = str(v) if conv == 115 else (repr(v) if conv == 114 else (ascii(v) if conv == 97 else v)); return (None, st == 2) if (st := _fmt_spec_check(sp, _isa(v0, str))[0]) != 1 else ((r, False) if len(r := format(v0, sp)) <= 4096 else (None, True))
- except (ValueError, TypeError, OverflowError): return None, False
-def _dec_fmid(mid, q, is_raw):
- try: return mid if (is_raw or "\\" not in mid) else (v if _isa((v := ast.literal_eval(q + mid + q)), str) else mid)
- except (SyntaxError, ValueError): return mid
+_ENC_TOK_RE,_MD_ENT_RE,_BRK_RE,_HEX,_PHYS_LN_RE,_ANSI_RE = _rc(r"[^\s\"'`<>()\[\]{}]+"),_rc(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])|(&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});)'),_rc(r"[\[\]]"),frozenset("0123456789abcdefABCDEF"),_rc(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+"),_rc(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_dec_ent,_unesc_md = (lambda e:(chr(cp) if (1 <= (cp := int(e[3:-1],16) if e[2] in "xX" else int(e[2:-1])) <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF)) else "\ufffd") if e[1] == "#" else _HTML5.get(e[1:],e)),(lambda s:_MD_ENT_RE.sub(lambda m:m.group(1) if m.group(1) is not None else _dec_ent(m.group(2)),s))
+_STR_FMT_RE,_NUM_FMT_RE,_Q_STRIP_RE,_TRUNC_ANCHOR_RE = _rc(r"^(?:.?[<>^])?0?(\d*)(?:\.(\d+))?s?$"),_rc(r"^(?:.?[<>^=])?[+\- ]?z?#?0?(\d*)[,_]?(?:\.(\d+))?[bcdeEfFgGnosxX%]?$"),_rc(r'"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])*(?:\'|\\?$)|#.*$'),_rc(r"(?:^|[^A-Za-z0-9])(?:(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA)")
+_FS_START,_FS_MID,_FS_END = getattr(_tk,"FSTRING_START",-1),getattr(_tk,"FSTRING_MIDDLE",-1),getattr(_tk,"FSTRING_END",-1)
+_ANCHORS_MAIN = (("sk-",False),("hf_",False),("ghp_",False),("gho_",False),("ghu_",False),("ghs_",False),("github_pat_",False),("glpat-",False),("xoxb-",False),("xoxa-",False),("xoxp-",False),("xoxr-",False),("xoxs-",False),("AIza",False),("AKIA",False),("bearer",True),("authorization",True))
+_fmt_num_cap,_is_asc_an = (lambda g:(0 if not (s := (g or "").lstrip("0")) else (4097 if len(s) > 4 else int(s)))),(lambda c:("0" <= c <= "9") or ("A" <= c <= "Z") or ("a" <= c <= "z"))
+_env_drop_c = lambda d,k:([d.pop(ck,None) for ck in list(d) if _isa(ck,tuple) and ("N",k) in ck] if _isa(k,str) else None)
+_env_pop,_env_set,_env_mut,_env_with = (lambda d,k:(d.pop(k,None),_env_drop_c(d,k))),(lambda d,k,v:(d.__setitem__(k,v) if (k in d or len(d) < 32) else None)),(lambda d,k,v:(_env_drop_c(d,k),(d.__setitem__(k,v) if (k in d or len(d) < 32) else None))),(lambda ev,k,v:(d := dict(ev),_env_set(d,k,v))[0])
+def _merge_ev(a,b):return dict(b if not a else a) if (not a or not b) else (None if any(a[k] != b[k] for k in a if k in b) else (d := dict(a),[_env_set(d,k,v) for k,v in b.items()])[0])
+def _fmt_spec_check(sp,is_str):
+ if not (m := (_STR_FMT_RE if is_str else _NUM_FMT_RE).match(sp)):return 0,0,None
+ w,p = _fmt_num_cap(m.group(1)),(_fmt_num_cap(m.group(2)) if m.group(2) is not None else None);return (2,w,p) if (w > 4096 or (p is not None and p > 4096)) else (1,w,p)
+def _fmt_val(v,sp,conv=-1):
+ if _isa(v,int) and v.bit_length() > 16384:return None,True
+ try:v0 = str(v) if conv == 115 else (repr(v) if conv == 114 else (ascii(v) if conv == 97 else v));return (None,st == 2) if (st := _fmt_spec_check(sp,_isa(v0,str))[0]) != 1 else ((r,False) if len(r := format(v0,sp)) <= 4096 else (None,True))
+ except (ValueError,TypeError,OverflowError):return None,False
+def _dec_fmid(mid,q,is_raw):
+ try:return mid if (is_raw or "\\" not in mid) else (v if _isa((v := ast.literal_eval(q + mid + q)),str) else mid)
+ except (SyntaxError,ValueError):return mid
 def _dec_py_str(tok_s):
- try: v = ast.literal_eval(tok_s); return v.decode("latin-1") if _isa(v, bytes) else (v if _isa(v, str) else "")
- except (SyntaxError, ValueError):
+ try:v = ast.literal_eval(tok_s);return v.decode("latin-1") if _isa(v,bytes) else (v if _isa(v,str) else "")
+ except (SyntaxError,ValueError):
   try:
-   if _isa((nd := ast.parse(tok_s, mode="eval").body), _JS) and all(_isa(x, _C) and _isa(x.value, str) for x in nd.values): return "".join(x.value for x in nd.values)
-  except SyntaxError: pass
-  return next(((s := tok_s.lstrip("rRfFbBuU"))[len(q) : -len(q)] for q in ('"""', "'''", '"', "'") if len(s := tok_s.lstrip("rRfFbBuU")) >= 2 * len(q) and s.startswith(q) and s.endswith(q)), "")
-def _nfa_mul(a, b):
+   if _isa((nd := ast.parse(tok_s,mode="eval").body),_JS) and all(_isa(x,_C) and _isa(x.value,str) for x in nd.values):return "".join(x.value for x in nd.values)
+  except SyntaxError:pass
+  return next(((s := tok_s.lstrip("rRfFbBuU"))[len(q):-len(q)] for q in ('"""',"'''",'"',"'") if len(s := tok_s.lstrip("rRfFbBuU")) >= 2 * len(q) and s.startswith(q) and s.endswith(q)),"")
+def _nfa_mul(a,b):
  out = []
  for row in a:
   m = 0
-  while row: m |= b[(lb := row & -row).bit_length() - 1]; row ^= lb
+  while row:m |= b[(lb := row & -row).bit_length() - 1];row ^= lb
   out.append(m)
  return tuple(out)
-def _nfa_str(s, p, ci):
- L, N, acc = len(p), len(p) + 2, 1 << (len(p) + 1)
- if not s: return tuple(1 << i for i in range(N))
+def _nfa_str(s,p,ci):
+ L,N,acc = len(p),len(p) + 2,1 << (len(p) + 1)
+ if not s:return tuple(1 << i for i in range(N))
  def _step(seg):
   rows = [1 << i for i in range(N)]
   for ch in seg:
-   c, b01 = (ch.lower() if ci else ch), (2 if _is_asc_an(ch) else 1)
+   c,b01 = (ch.lower() if ci else ch),(2 if _is_asc_an(ch) else 1)
    for st in range(N):
-    rm = rows[st]; nm = (acc if rm & acc else 0) | ((b01 | (4 if c == p[0] else 0)) if rm & 1 else 0) | (b01 if rm & 2 else 0)
-    for k in range(2, L + 1): nm |= (1 << (k + 1)) if ((rm & (1 << k)) and c == p[k - 1]) else 0
+    rm = rows[st];nm = (acc if rm & acc else 0) | ((b01 | (4 if c == p[0] else 0)) if rm & 1 else 0) | (b01 if rm & 2 else 0)
+    for k in range(2,L + 1):nm |= (1 << (k + 1)) if ((rm & (1 << k)) and c == p[k - 1]) else 0
     rows[st] = nm
   return tuple(rows)
- if len(s) <= 2 * L + 2: return _step(s)
- m_pre, m_suf, mid_b, mid_hit = _step(s[:L]), _step(s[-L:]), (2 if _is_asc_an(s[-L - 1]) else 1), bool(re.search((r"(?i)" if ci else "") + r"[^A-Za-z0-9]" + re.escape(p), s))
- return _nfa_mul(_nfa_mul(m_pre, tuple((acc if i == L + 1 else ((mid_b | (acc if mid_hit else 0)) if i <= 1 else 0)) for i in range(N))), m_suf)
-def _ast_may_match_anchor(nd, mode, lits=None):
- _A, _Sb, _Mu, _FD, _UA, _US, _UO, _NE, _Sr, _IE, _BL, _Tu, _Li = ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.UAdd, ast.USub, ast.UnaryOp, ast.NamedExpr, ast.Starred, ast.IfExp, ast.BoolOp, ast.Tuple, ast.List
- anc, ls = (("authorization", True),) if mode == "key" else ((("bearer", True),) if mode == "auth" else _ANCHORS_MAIN), (lits if lits is not None else [c.value.decode("latin-1") if _isa(c.value, bytes) else c.value for c in ast.walk(nd) if _isa(c, _C) and _isa(c.value, (str, bytes))])
- if mode == "auth" and any("%" in s for s in ls): return True
- hp, order, stk = any("%" in s for s in ls), [], [(nd, False)]
- while stk: u, seen = stk.pop(); (order.append(u) if seen else (stk.append((u, True)), stk.extend((c, False) for c in reversed(list(_IC(u))))))
- ls_o = [c.value.decode("latin-1") if _isa(c.value, bytes) else c.value for c in order if _isa(c, _C) and _isa(c.value, (str, bytes))]
- fv_d = {id(u): fv_r for u in order if _isa(u, _FV) and _isa(u.value, _C) and (u.format_spec is None or (_isa(u.format_spec, _JS) and all(_isa(x, _C) and _isa(x.value, str) for x in u.format_spec.values))) and (fv_r := _fmt_val(u.value.value, "" if u.format_spec is None else "".join(x.value for x in u.format_spec.values), u.conversion)[0]) is not None}
- for dec in ([False, True] if hp else [False]):
-  v_ls = [_uqm(s)[0] if (dec and "%" in s) else s for s in (*ls_o, *fv_d.values())]; all_s = "".join(v_ls); all_l = all_s.lower()
-  if dec and mode == "main" and (u_all := _uqm("".join(ls_o))[0]) != "".join(ls_o) and _TRUNC_ANCHOR_RE.search(u_all): return True
-  for p, ci in [(p, ci) for p, ci in anc if set(p) <= set(all_l if ci else all_s)]:
-   L, N = len(p), len(p) + 2; acc, id_m = 1 << (L + 1), tuple(1 << i for i in range(N)); unk_m = tuple(acc if i == L + 1 else 3 for i in range(N)); dp: dict[int, tuple[int, ...]] = {}
+ if len(s) <= 2 * L + 2:return _step(s)
+ m_pre,m_suf,mid_b,mid_hit = _step(s[:L]),_step(s[-L:]),(2 if _is_asc_an(s[-L - 1]) else 1),bool(re.search((r"(?i)" if ci else "") + r"[^A-Za-z0-9]" + re.escape(p),s))
+ return _nfa_mul(_nfa_mul(m_pre,tuple((acc if i == L + 1 else ((mid_b | (acc if mid_hit else 0)) if i <= 1 else 0)) for i in range(N))),m_suf)
+def _ast_may_match_anchor(nd,mode,lits=None):
+ _A,_Sb,_Mu,_FD,_UA,_US,_UO,_NE,_Sr,_IE,_BL,_Tu,_Li = ast.Add,ast.Sub,ast.Mult,ast.FloorDiv,ast.UAdd,ast.USub,ast.UnaryOp,ast.NamedExpr,ast.Starred,ast.IfExp,ast.BoolOp,ast.Tuple,ast.List
+ anc,ls = (("authorization",True),) if mode == "key" else ((("bearer",True),) if mode == "auth" else _ANCHORS_MAIN),(lits if lits is not None else [c.value.decode("latin-1") if _isa(c.value,bytes) else c.value for c in ast.walk(nd) if _isa(c,_C) and _isa(c.value,(str,bytes))])
+ if mode == "auth" and any("%" in s for s in ls):return True
+ hp,order,stk = any("%" in s for s in ls),[],[(nd,False)]
+ while stk:u,seen = stk.pop();(order.append(u) if seen else (stk.append((u,True)),stk.extend((c,False) for c in reversed(list(_IC(u))))))
+ ls_o = [c.value.decode("latin-1") if _isa(c.value,bytes) else c.value for c in order if _isa(c,_C) and _isa(c.value,(str,bytes))]
+ fv_d = {id(u):fv_r for u in order if _isa(u,_FV) and _isa(u.value,_C) and (u.format_spec is None or (_isa(u.format_spec,_JS) and all(_isa(x,_C) and _isa(x.value,str) for x in u.format_spec.values))) and (fv_r := _fmt_val(u.value.value,"" if u.format_spec is None else "".join(x.value for x in u.format_spec.values),u.conversion)[0]) is not None}
+ for dec in ([False,True] if hp else [False]):
+  v_ls = [_uqm(s)[0] if (dec and "%" in s) else s for s in (*ls_o,*fv_d.values())];all_s = "".join(v_ls);all_l = all_s.lower()
+  if dec and mode == "main" and (u_all := _uqm("".join(ls_o))[0]) != "".join(ls_o) and _TRUNC_ANCHOR_RE.search(u_all):return True
+  for p,ci in [(p,ci) for p,ci in anc if set(p) <= set(all_l if ci else all_s)]:
+   L,N = len(p),len(p) + 2;acc,id_m = 1 << (L + 1),tuple(1 << i for i in range(N));unk_m = tuple(acc if i == L + 1 else 3 for i in range(N));dp:dict[int,tuple[int,...]] = {}
    for u in order:
     uid = id(u)
-    if _isa(u, _C) and _isa(u.value, (str, bytes)): s0 = u.value.decode("latin-1") if _isa(u.value, bytes) else u.value; dp[uid] = _nfa_str(_uqm(s0)[0] if (dec and "%" in s0) else s0, p, ci)
-    elif _isa(u, _BO) and _isa(u.op, _A) and (id(u.left) in dp or id(u.right) in dp): dp[uid] = _nfa_mul(dp.get(id(u.left), unk_m), dp.get(id(u.right), unk_m))
-    elif _isa(u, _JS): m = id_m; [m := _nfa_mul(m, dp.get(id(v), unk_m)) for v in u.values]; dp[uid] = m
-    elif _isa(u, _FV): dp[uid] = _nfa_str(_uqm(fv_d[uid])[0] if (dec and "%" in fv_d[uid]) else fv_d[uid], p, ci) if uid in fv_d else (dp.get(id(u.value), unk_m) if u.format_spec is None else tuple(acc if i == L + 1 else (dp.get(id(u.value), unk_m)[i] | 3) for i in range(N)))
-    elif _isa(u, (_NE, _Sr)): (dp.__setitem__(uid, dp[id(u.value)]) if id(u.value) in dp else None)
-    elif _isa(u, _BO) and _isa(u.op, _Mu):
-     ml, mr = dp.get(id(u.left)), dp.get(id(u.right)); sm = tuple(ml[i] | mr[i] for i in range(N)) if (ml is not None and mr is not None) else (ml if ml is not None else mr)
-     if sm is not None: sm2 = _nfa_mul(sm, sm); dp[uid] = tuple(sm[i] | sm2[i] | id_m[i] for i in range(N))
-    elif _isa(u, (_IE, _BL, _Tu, _Li)):
-     vs_ = (u.body, u.orelse) if _isa(u, _IE) else (u.values if _isa(u, _BL) else u.elts); ms = [dp[id(v)] for v in vs_ if id(v) in dp]
-     if ms: acc_m = [0] * N; [[acc_m.__setitem__(i, acc_m[i] | vm[i]) for i in range(N)] for vm in ms]; dp[uid] = tuple(acc_m)
-    elif not ((_isa(u, _C) and _isa(u.value, (int, float))) or (_isa(u, _UO) and _isa(u.op, (_UA, _US)) and id(u.operand) not in dp) or (_isa(u, _BO) and _isa(u.op, (_A, _Sb, _FD)) and id(u.left) not in dp and id(u.right) not in dp)): dp[uid] = unk_m
-   if dp.get(id(nd), (0,))[0] & acc: return True
+    if _isa(u,_C) and _isa(u.value,(str,bytes)):s0 = u.value.decode("latin-1") if _isa(u.value,bytes) else u.value;dp[uid] = _nfa_str(_uqm(s0)[0] if (dec and "%" in s0) else s0,p,ci)
+    elif _isa(u,_BO) and _isa(u.op,_A) and (id(u.left) in dp or id(u.right) in dp):dp[uid] = _nfa_mul(dp.get(id(u.left),unk_m),dp.get(id(u.right),unk_m))
+    elif _isa(u,_JS):m = id_m;[m := _nfa_mul(m,dp.get(id(v),unk_m)) for v in u.values];dp[uid] = m
+    elif _isa(u,_FV):dp[uid] = _nfa_str(_uqm(fv_d[uid])[0] if (dec and "%" in fv_d[uid]) else fv_d[uid],p,ci) if uid in fv_d else (dp.get(id(u.value),unk_m) if u.format_spec is None else tuple(acc if i == L + 1 else (dp.get(id(u.value),unk_m)[i] | 3) for i in range(N)))
+    elif _isa(u,(_NE,_Sr)):(dp.__setitem__(uid,dp[id(u.value)]) if id(u.value) in dp else None)
+    elif _isa(u,_BO) and _isa(u.op,_Mu):
+     ml,mr = dp.get(id(u.left)),dp.get(id(u.right));sm = tuple(ml[i] | mr[i] for i in range(N)) if (ml is not None and mr is not None) else (ml if ml is not None else mr)
+     if sm is not None:sm2 = _nfa_mul(sm,sm);dp[uid] = tuple(sm[i] | sm2[i] | id_m[i] for i in range(N))
+    elif _isa(u,(_IE,_BL,_Tu,_Li)):
+     vs_ = (u.body,u.orelse) if _isa(u,_IE) else (u.values if _isa(u,_BL) else u.elts);ms = [dp[id(v)] for v in vs_ if id(v) in dp]
+     if ms:acc_m = [0] * N;[[acc_m.__setitem__(i,acc_m[i] | vm[i]) for i in range(N)] for vm in ms];dp[uid] = tuple(acc_m)
+    elif not ((_isa(u,_C) and _isa(u.value,(int,float))) or (_isa(u,_UO) and _isa(u.op,(_UA,_US)) and id(u.operand) not in dp) or (_isa(u,_BO) and _isa(u.op,(_A,_Sb,_FD)) and id(u.left) not in dp and id(u.right) not in dp)):dp[uid] = unk_m
+   if dp.get(id(nd),(0,))[0] & acc:return True
  return False
-_phys_split, _has_py_secret_cand = (lambda text: (lambda ms: ([m.group(0) for m in ms] or [""], [m.start() for m in ms] or [0]))(list(_PHYS_LN_RE.finditer(text)))), (lambda s: (qc := s.count('"') + s.count("'")) >= 4 or (qc >= 2 and ("\\" in s or "*" in s or ("{" in s and any(p in (sl := s.lower()) for p in ("f'", 'f"', "fr'", 'fr"'))) or ("authorization" in s.lower() and ("bearer" in s.lower() or "%" in s)))))
-def _iter_secret_matches(vs, v_offs, *, is_test):
+_phys_split,_has_py_secret_cand = (lambda text:(lambda ms:([m.group(0) for m in ms] or [""],[m.start() for m in ms] or [0]))(list(_PHYS_LN_RE.finditer(text)))),(lambda s:(qc := s.count('"') + s.count("'")) >= 4 or (qc >= 2 and ("\\" in s or "*" in s or ("{" in s and any(p in (sl := s.lower()) for p in ("f'",'f"',"fr'",'fr"'))) or ("authorization" in s.lower() and ("bearer" in s.lower() or "%" in s)))))
+def _iter_secret_matches(vs,v_offs,*,is_test):
  fs_ = {}
  for am in _OVERLAP_ANCHOR_RE.finditer(vs):
-  p, c0 = am.start(), vs[am.start()]
-  if not ((v_offs is not None and p in v_offs) or _LEFT_OK_RE.search(vs, max(0, p - 6), p)): continue
-  if (c0 in "Bb" or (c0 == "A" and vs.startswith("AKIA", p))) and (m := (_BEARER_RE if c0 in "Bb" else _AKIA_RE).match(vs, p)) and not (is_test and _UNANCHORED_PH_RE.search(vs, p, m.end())): yield p, m.end()
-  elif not (c0 in "Bb" or (c0 == "A" and vs.startswith("AKIA", p))) and (spec := ("auth", hm.end(), _B64_RE, 4) if (c0 in "Aa" and (hm := _AUTH_HDR_RE.match(vs, p))) else next(((fk, pm.end(), bre, mb) for fk, pre, bre, mb in _TOK_SPECS if (pm := pre.match(vs, p))), None)) is not None:
-   fk, h_end, bre, mb = spec; end, lph, emitted = fs_.get(fk, (-1, -1, False))
-   if h_end > end: bm = bre.match(vs, h_end); end, emitted = (bm.end() if bm else h_end), False; lph = max((phm.start() for phm in _UNANCHORED_PH_RE.finditer(vs, p, end)), default=-1) if (is_test and (end - h_end) >= mb) else -1; fs_[fk] = (end, lph, False)
-   if not (emitted or (end - h_end) < mb or (is_test and (p <= lph or _PREFIX_PH_RE.match(vs, p)))): fs_[fk] = (end, lph, True); yield p, end
-def _buf_has_secret(buf, *, is_test): j = "".join(buf); sp = _surrogates_to_space(j); cands = [j] + ([sp] if sp != j else []) + ([_ANSI_RE.sub(" ", sp), _ANSI_RE.sub("", sp)] if "\x1b" in sp else []); return any(next(_iter_secret_matches(vs, None, is_test=is_test), None) is not None for vs in cands + [_uqm(s0)[0] for s0 in cands if "%" in s0])
-def _tok_concat_hits(pl, ps, base, ss, *, is_test):
- hits, buf, span, he, fst, plp, clp, sd, pcl, acx, asp, lr, er, ii, n_p, it = set(), [], [], False, [], False, False, 0, False, 0, [], 0, None, False, len(pl), iter(range(base, len(pl)))
- _trng = lambda t: range(_br(ss, o0 := ps[min(base + t.start[0] - 1, n_p - 1)] + t.start[1]), _br(ss, max(o0, ps[min(base + t.end[0] - 1, n_p - 1)] + t.end[1] - 1)) + 1)
+  p,c0 = am.start(),vs[am.start()]
+  if not ((v_offs is not None and p in v_offs) or _LEFT_OK_RE.search(vs,max(0,p - 6),p)):continue
+  if (c0 in "Bb" or (c0 == "A" and vs.startswith("AKIA",p))) and (m := (_BEARER_RE if c0 in "Bb" else _AKIA_RE).match(vs,p)) and not (is_test and _UNANCHORED_PH_RE.search(vs,p,m.end())):yield p,m.end()
+  elif not (c0 in "Bb" or (c0 == "A" and vs.startswith("AKIA",p))) and (spec := ("auth",hm.end(),_B64_RE,4) if (c0 in "Aa" and (hm := _AUTH_HDR_RE.match(vs,p))) else next(((fk,pm.end(),bre,mb) for fk,pre,bre,mb in _TOK_SPECS if (pm := pre.match(vs,p))),None)) is not None:
+   fk,h_end,bre,mb = spec;end,lph,emitted = fs_.get(fk,(-1,-1,False))
+   if h_end > end:bm = bre.match(vs,h_end);end,emitted = (bm.end() if bm else h_end),False;lph = max((phm.start() for phm in _UNANCHORED_PH_RE.finditer(vs,p,end)),default=-1) if (is_test and (end - h_end) >= mb) else -1;fs_[fk] = (end,lph,False)
+   if not (emitted or (end - h_end) < mb or (is_test and (p <= lph or _PREFIX_PH_RE.match(vs,p)))):fs_[fk] = (end,lph,True);yield p,end
+def _buf_has_secret(buf,*,is_test):j = "".join(buf);sp = _surrogates_to_space(j);cands = [j] + ([sp] if sp != j else []) + ([_ANSI_RE.sub(" ",sp),_ANSI_RE.sub("",sp)] if "\x1b" in sp else []);return any(next(_iter_secret_matches(vs,None,is_test=is_test),None) is not None for vs in cands + [_uqm(s0)[0] for s0 in cands if "%" in s0])
+def _tok_concat_hits(pl,ps,base,ss,*,is_test):
+ hits,buf,span,he,fst,plp,clp,sd,pcl,acx,asp,lr,er,ii,n_p,it = set(),[],[],False,[],False,False,0,False,0,[],0,None,False,len(pl),iter(range(base,len(pl)))
+ _trng = lambda t:range(_br(ss,o0 := ps[min(base + t.start[0] - 1,n_p - 1)] + t.start[1]),_br(ss,max(o0,ps[min(base + t.end[0] - 1,n_p - 1)] + t.end[1] - 1)) + 1)
  def _flush():
   nonlocal he
-  if not buf: return False, []
-  hits.update(span) if (((len(buf) >= 2 or he) and _buf_has_secret(buf, is_test=is_test)) or (acx == 2 and _buf_has_secret(["Authorization: ", *buf], is_test=is_test) and (hits.update(asp) or True))) else None; wa, ps0 = (acx != 2) and _is_auth_key("".join(buf)), list(span); buf.clear(); span.clear(); he = False; return wa, ps0
+  if not buf:return False,[]
+  hits.update(span) if (((len(buf) >= 2 or he) and _buf_has_secret(buf,is_test=is_test)) or (acx == 2 and _buf_has_secret(["Authorization: ",*buf],is_test=is_test) and (hits.update(asp) or True))) else None;wa,ps0 = (acx != 2) and _is_auth_key("".join(buf)),list(span);buf.clear();span.clear();he = False;return wa,ps0
  try:
-  for t in _tk.generate_tokens(lambda: pl[i] if (i := next(it, -1)) >= 0 else ""):
-   lr = max(lr, t.end[0])
-   if t.type in (_tk.STRING, _FS_START): (_flush() if clp else None); clp, sd, plp, pcl, (acx, asp) = False, (0 if clp else sd), False, False, ((0, []) if acx == 1 else (acx, asp)); (((he := he or ("\\" in t.string)), buf.append(_dec_py_str(t.string)), span.extend(_trng(t))) if t.type == _tk.STRING else ((q := t.string.lstrip("fFrRuUbB")), fst.append((q or '"', "r" in t.string[: len(t.string) - len(q)].lower()))))
-   elif t.type in (_FS_MID, _FS_END): (fst.pop() if fst else None) if t.type == _FS_END else ((q := (fst[-1] if fst else ('"', False))), (he := he or ((not q[1]) and "\\" in t.string)), buf.append(_dec_fmid(t.string, q[0], q[1])), span.extend(_trng(t)))
-   elif t.type in (_tk.NL, _tk.COMMENT, _tk.ENCODING): continue
-   elif t.type == _tk.OP and not fst and ((t.string == "+" and buf) or (t.string == "(" and not pcl and (not buf or plp)) or (t.string == ")" and buf and sd > 0)): plp, clp, pcl, sd = (True, False, False, sd) if t.string == "+" else ((plp, clp, pcl, sd + 1) if t.string == "(" else (plp, True, True, sd - 1))
-   else: plp, clp, sd = False, False, 0; wa, ps0 = _flush(); op = t.string if t.type == _tk.OP else ""; pcl = (t.type == _tk.NAME and not keyword.iskeyword(t.string)) or op in (")", "]"); acx, asp = ((2, ps0) if op in (":", "=", ",") else ((1, ps0) if op in (")", "]") else (0, []))) if wa else ((1, list(_trng(t))) if (t.type == _tk.NAME and _AUTH_KEY_RE.search(t.string)) else ((2, asp) if (acx == 1 and op in (":", "=", ",")) else ((acx, asp) if (acx == 1 and op in (")", "]")) else (0, []))))
- except IndentationError as exc: er, ii = int(getattr(exc, "lineno", 0) or (lr + 1)), True
- except (_tk.TokenError, ValueError) as exc: er = None if (_isa(exc, _tk.TokenError) and "multi-line statement" in str(exc)) else (int(exc.args[1][0]) if (_isa(exc, _tk.TokenError) and len(exc.args) > 1 and _isa(exc.args[1], tuple)) else (lr + 1))
- finally: _flush()
- return hits, er, ii
-def py_concat_secret_lines(text, *, is_test=False, _in_blk=False, redact_trunc=True): import rds_repo_pysec; return rds_repo_pysec.py_concat_secret_lines(text, is_test=is_test, _in_blk=_in_blk, redact_trunc=redact_trunc)
-line_index, phys_to_sp_bounds, phys_to_sp_lines = (lambda t: (_line_starts(t), _phys_split(t)[1])), (lambda t, r0, r1, *, idx=None: (lambda ss, ps: (lambda o0: (_br(ss, o0), _br(ss, max(o0, (ps[r1] - 1) if r1 < len(ps) else max(o0, len(t) - 1)))))(ps[max(0, min(r0 - 1, len(ps) - 1))]))(*(line_index(t) if idx is None else idx))), (lambda t, r0, r1, *, idx=None: set(range((b := phys_to_sp_bounds(t, r0, r1, idx=idx))[0], b[1] + 1)))
-_esc_char, _surrogates_to_space, _line_starts, safe_rel_key = (lambda c: f"\\x{o - 0xDC00:02x}" if 0xDC80 <= (o := ord(c)) <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)), (lambda s: "".join(" " if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)), (lambda t: (lambda p: [p[0] - len(ln) for ln in t.splitlines(keepends=True) if not p.__setitem__(0, p[0] + len(ln))] or [0])([0])), (lambda s: safe_utf8(s) if "\\" not in s else "".join("\\\\" if c == "\\" else _esc_char(c) for c in s))
+  for t in _tk.generate_tokens(lambda:pl[i] if (i := next(it,-1)) >= 0 else ""):
+   lr = max(lr,t.end[0])
+   if t.type in (_tk.STRING,_FS_START):(_flush() if clp else None);clp,sd,plp,pcl,(acx,asp) = False,(0 if clp else sd),False,False,((0,[]) if acx == 1 else (acx,asp));(((he := he or ("\\" in t.string)),buf.append(_dec_py_str(t.string)),span.extend(_trng(t))) if t.type == _tk.STRING else ((q := t.string.lstrip("fFrRuUbB")),fst.append((q or '"',"r" in t.string[:len(t.string) - len(q)].lower()))))
+   elif t.type in (_FS_MID,_FS_END):(fst.pop() if fst else None) if t.type == _FS_END else ((q := (fst[-1] if fst else ('"',False))),(he := he or ((not q[1]) and "\\" in t.string)),buf.append(_dec_fmid(t.string,q[0],q[1])),span.extend(_trng(t)))
+   elif t.type in (_tk.NL,_tk.COMMENT,_tk.ENCODING):continue
+   elif t.type == _tk.OP and not fst and ((t.string == "+" and buf) or (t.string == "(" and not pcl and (not buf or plp)) or (t.string == ")" and buf and sd > 0)):plp,clp,pcl,sd = (True,False,False,sd) if t.string == "+" else ((plp,clp,pcl,sd + 1) if t.string == "(" else (plp,True,True,sd - 1))
+   else:plp,clp,sd = False,False,0;wa,ps0 = _flush();op = t.string if t.type == _tk.OP else "";pcl = (t.type == _tk.NAME and not keyword.iskeyword(t.string)) or op in (")","]");acx,asp = ((2,ps0) if op in (":","=",",") else ((1,ps0) if op in (")","]") else (0,[]))) if wa else ((1,list(_trng(t))) if (t.type == _tk.NAME and _AUTH_KEY_RE.search(t.string)) else ((2,asp) if (acx == 1 and op in (":","=",",")) else ((acx,asp) if (acx == 1 and op in (")","]")) else (0,[]))))
+ except IndentationError as exc:er,ii = int(getattr(exc,"lineno",0) or (lr + 1)),True
+ except (_tk.TokenError,ValueError) as exc:er = None if (_isa(exc,_tk.TokenError) and "multi-line statement" in str(exc)) else (int(exc.args[1][0]) if (_isa(exc,_tk.TokenError) and len(exc.args) > 1 and _isa(exc.args[1],tuple)) else (lr + 1))
+ finally:_flush()
+ return hits,er,ii
+def py_concat_secret_lines(text,*,is_test=False,_in_blk=False,redact_trunc=True):import rds_repo_pysec;return rds_repo_pysec.py_concat_secret_lines(text,is_test=is_test,_in_blk=_in_blk,redact_trunc=redact_trunc)
+line_index,phys_to_sp_bounds,phys_to_sp_lines = (lambda t:(_line_starts(t),_phys_split(t)[1])),(lambda t,r0,r1,*,idx=None:(lambda ss,ps:(lambda o0:(_br(ss,o0),_br(ss,max(o0,(ps[r1] - 1) if r1 < len(ps) else max(o0,len(t) - 1)))))(ps[max(0,min(r0 - 1,len(ps) - 1))]))(*(line_index(t) if idx is None else idx))),(lambda t,r0,r1,*,idx=None:set(range((b := phys_to_sp_bounds(t,r0,r1,idx=idx))[0],b[1] + 1)))
+_esc_char,_surrogates_to_space,_line_starts,safe_rel_key = (lambda c: f"\\x{o - 0xDC00:02x}" if 0xDC80 <= (o := ord(c)) <= 0xDCFF else (f"\\u{o:04x}" if 0xD800 <= o <= 0xDFFF else c)),(lambda s:"".join(" " if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)),(lambda t:(lambda p:[p[0] - len(ln) for ln in t.splitlines(keepends=True) if not p.__setitem__(0,p[0] + len(ln))] or [0])([0])),(lambda s:safe_utf8(s) if "\\" not in s else "".join("\\\\" if c == "\\" else _esc_char(c) for c in s))
 def safe_utf8(s):
- try: return s if (s.encode("utf-8") or True) else s
- except UnicodeEncodeError: return "".join(_esc_char(c) for c in s)
-def is_link_or_junction(p, *, raise_oserror=False):
- try: return True if p.is_symlink() else bool((rp := getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)) and (getattr(os.lstat(p), "st_file_attributes", 0) & rp))
- except FileNotFoundError: return False
- except OSError as exc: return _rethrow(exc) if raise_oserror else False
-def phys_pos_to_sp(text, ln, col=0, *, phys_lines=None, idx=None, bcache=None, is_char_col=False, is_end=False):
- ss, ps = line_index(text) if idx is None else idx; r = max(0, min(ln - 1, len(ps) - 1)); lhk = ("lh", r)
- if (lh := (bcache.get(lhk) if bcache is not None else None)) is None: lh = phys_to_sp_bounds(text, r + 1, r + 1, idx=(ss, ps)); (bcache.__setitem__(lhk, lh) if bcache is not None else None)
- if (lo := lh[0]) == (hi := lh[1]) or col <= 0: return lo
- if is_char_col: return _br(ss, ps[r] + min(max(0, col - (1 if is_end else 0)), max(0, (ps[r + 1] if r + 1 < len(ps) else len(text)) - ps[r] - 1)))
- if (bs := (bcache.get(key := ("b", r)) if bcache is not None else None)) is None:
-  pl = phys_lines[r] if phys_lines is not None else text[ps[r] : (ps[r + 1] if r + 1 < len(ps) else len(text))]
-  bs = [s - ps[r] for s in ss[lo - 1 : hi]] if pl.isascii() else (lambda pc, ab, res: [((ab := ab + len(pl[pc : (nc := s - ps[r])].encode("utf-8"))), res.append(ab), (pc := nc)) for s in ss[lo - 1 : hi]] and res or res)(0, 0, [])
-  if bcache is not None: bcache[key] = bs
- return lo if (len(bs) <= 1 or (c_eff := max(0, col - 1) if is_end else col) < bs[1]) else (lo + _br(bs, c_eff) - 1)
-_LBL_WS, _bs_odd = _rc(r"[ \t\r\n]+"), (lambda s, p: ((p - 1 - next((k for k in range(p - 1, -1, -1) if s[k] != "\\"), -1)) & 1) == 1)
-def iter_md_links_pos(s, ref_defs=None, raw_s=None):
- out, stk, ep, i, n, no_gt, no_tc, rp_lo, rp_hi, _nl, rs_ = [], [], 0, 0, len(s), False, set(), -1, -1, (lambda raw: _LBL_WS.sub(" ", raw.strip()).casefold()), (raw_s if (raw_s is not None and len(raw_s) == len(s)) else s)
- while m := _BRK_RE.search(s, i):
-  if _bs_odd(s, pos := m.start()) or (s[pos] == "]" and not stk): i = pos + 1; continue
-  if s[pos] == "[": stk.append((pos, pos > 0 and s[pos - 1] == "!" and not _bs_odd(s, pos - 1), ep)); i = pos + 1; continue
-  op_pos, is_img, ep0 = stk.pop()
-  if op_pos < 0 or ((not is_img) and ep0 < ep): i = pos + 1; continue
+ try:return s if (s.encode("utf-8") or True) else s
+ except UnicodeEncodeError:return "".join(_esc_char(c) for c in s)
+def is_link_or_junction(p,*,raise_oserror=False):
+ try:return True if p.is_symlink() else bool((rp := getattr(stat,"FILE_ATTRIBUTE_REPARSE_POINT",0)) and (getattr(os.lstat(p),"st_file_attributes",0) & rp))
+ except FileNotFoundError:return False
+ except OSError as exc:return _rethrow(exc) if raise_oserror else False
+def phys_pos_to_sp(text,ln,col=0,*,phys_lines=None,idx=None,bcache=None,is_char_col=False,is_end=False):
+ ss,ps = line_index(text) if idx is None else idx;r = max(0,min(ln - 1,len(ps) - 1));lhk = ("lh",r)
+ if (lh := (bcache.get(lhk) if bcache is not None else None)) is None:lh = phys_to_sp_bounds(text,r + 1,r + 1,idx=(ss,ps));(bcache.__setitem__(lhk,lh) if bcache is not None else None)
+ if (lo := lh[0]) == (hi := lh[1]) or col <= 0:return lo
+ if is_char_col:return _br(ss,ps[r] + min(max(0,col - (1 if is_end else 0)),max(0,(ps[r + 1] if r + 1 < len(ps) else len(text)) - ps[r] - 1)))
+ if (bs := (bcache.get(key := ("b",r)) if bcache is not None else None)) is None:
+  pl = phys_lines[r] if phys_lines is not None else text[ps[r]:(ps[r + 1] if r + 1 < len(ps) else len(text))]
+  bs = [s - ps[r] for s in ss[lo - 1:hi]] if pl.isascii() else (lambda pc,ab,res:[((ab := ab + len(pl[pc:(nc := s - ps[r])].encode("utf-8"))),res.append(ab),(pc := nc)) for s in ss[lo - 1:hi]] and res or res)(0,0,[])
+  if bcache is not None:bcache[key] = bs
+ return lo if (len(bs) <= 1 or (c_eff := max(0,col - 1) if is_end else col) < bs[1]) else (lo + _br(bs,c_eff) - 1)
+_LBL_WS,_bs_odd = _rc(r"[ \t\r\n]+"),(lambda s,p:((p - 1 - next((k for k in range(p - 1,-1,-1) if s[k] != "\\"),-1)) & 1) == 1)
+def iter_md_links_pos(s,ref_defs=None,raw_s=None):
+ out,stk,ep,i,n,no_gt,no_tc,rp_lo,rp_hi,_nl,rs_ = [],[],0,0,len(s),False,set(),-1,-1,(lambda raw:_LBL_WS.sub(" ",raw.strip()).casefold()),(raw_s if (raw_s is not None and len(raw_s) == len(s)) else s)
+ while m := _BRK_RE.search(s,i):
+  if _bs_odd(s,pos := m.start()) or (s[pos] == "]" and not stk):i = pos + 1;continue
+  if s[pos] == "[":stk.append((pos,pos > 0 and s[pos - 1] == "!" and not _bs_odd(s,pos - 1),ep));i = pos + 1;continue
+  op_pos,is_img,ep0 = stk.pop()
+  if op_pos < 0 or ((not is_img) and ep0 < ep):i = pos + 1;continue
   if pos + 1 >= n or s[pos + 1] != "(":
    if ref_defs and pos + 1 < n and s[pos + 1] == "[":
-    j, lim = pos + 2, min(n, pos + 1002)
-    while j < lim and rs_[j] not in "[]": j += 2 if (rs_[j] == "\\" and j + 1 < lim and rs_[j + 1] in _MD_PUNCT) else 1
-    if j < lim and rs_[j] == "]" and j - pos - 2 <= 999 and (raw_l := (rs_[pos + 2 : j] if j > pos + 2 else (rs_[op_pos + 1 : pos] if pos - op_pos - 1 <= 999 else None))) and _nl(raw_l) in ref_defs: (ep := ep + 1) if not is_img else None; i = j + 1; continue
-   elif ref_defs and pos - op_pos - 1 <= 999 and _nl(rs_[op_pos + 1 : pos]) in ref_defs: (ep := ep + 1) if not is_img else None
-   i = pos + 1; continue
-  j, dest, ok_d = pos + 2, "", False; (j := next((k for k in range(j, n) if not s[k].isspace()), n))
+    j,lim = pos + 2,min(n,pos + 1002)
+    while j < lim and rs_[j] not in "[]":j += 2 if (rs_[j] == "\\" and j + 1 < lim and rs_[j + 1] in _MD_PUNCT) else 1
+    if j < lim and rs_[j] == "]" and j - pos - 2 <= 999 and (raw_l := (rs_[pos + 2:j] if j > pos + 2 else (rs_[op_pos + 1:pos] if pos - op_pos - 1 <= 999 else None))) and (nl_ := _nl(raw_l)) in ref_defs:(((out.append((op_pos,rd)) if (_isa(ref_defs,dict) and (rd := ref_defs.get(nl_))) else None),(ep := ep + 1)) if not is_img else None);i = j + 1;continue
+   elif ref_defs and pos - op_pos - 1 <= 999 and (nl_ := _nl(rs_[op_pos + 1:pos])) in ref_defs:(((out.append((op_pos,rd)) if (_isa(ref_defs,dict) and (rd := ref_defs.get(nl_))) else None),(ep := ep + 1)) if not is_img else None)
+   i = pos + 1;continue
+  j,dest,ok_d = pos + 2,"",False;(j := next((k for k in range(j,n) if not s[k].isspace()),n))
   if j < n and s[j] == "<":
-   if no_gt: i = pos + 2; continue
+   if no_gt:i = pos + 2;continue
    k0 = j = j + 1
-   while j < n and s[j] not in "><\r\n": j += 2 if (s[j] == "\\" and j + 1 < n and s[j + 1] in _MD_PUNCT) else 1
-   if j < n and s[j] == ">": dest, j, ok_d = s[k0:j], j + 1, True
-   else: no_gt = no_gt or j >= n; i = pos + 2; continue
+   while j < n and s[j] not in "><\r\n":j += 2 if (s[j] == "\\" and j + 1 < n and s[j + 1] in _MD_PUNCT) else 1
+   if j < n and s[j] == ">":dest,j,ok_d = s[k0:j],j + 1,True
+   else:no_gt = no_gt or j >= n;i = pos + 2;continue
   else:
-   k0, p_d = j, 0
+   k0,p_d = j,0
    while j < n and not s[j].isspace() and ord(s[j]) > 0x20 and ord(s[j]) != 0x7F:
-    if (ch := s[j]) == "\\" and j + 1 < n and s[j + 1] in _MD_PUNCT: j += 2; continue
-    if (ch == "(" and (p_d := p_d + 1) > 8) or (ch == ")" and p_d == 0): break
-    p_d -= int(ch == ")"); j += 1
-   if p_d == 0 and (j > k0 or (j < n and s[j] == ")")): dest, ok_d = s[k0:j], True
-   else: i = pos + 2; continue
-  j_d, rew = j, -1
-  while j < n and s[j].isspace(): j += 1
-  if j > j_d and j < n and s[j] in ('"', "'", "("):
-   tc, j = (")" if s[j] == "(" else s[j]), j + 1; j_t = j
-   if tc in no_tc: i = j_t; continue
-   if tc == ")" and rp_lo <= j_t <= rp_hi: j = rp_hi
+    if (ch := s[j]) == "\\" and j + 1 < n and s[j + 1] in _MD_PUNCT:j += 2;continue
+    if (ch == "(" and (p_d := p_d + 1) > 8) or (ch == ")" and p_d == 0):break
+    p_d -= int(ch == ")");j += 1
+   if p_d == 0 and (j > k0 or (j < n and s[j] == ")")):dest,ok_d = s[k0:j],True
+   else:i = pos + 2;continue
+  j_d,rew = j,-1
+  while j < n and s[j].isspace():j += 1
+  if j > j_d and j < n and s[j] in ('"',"'","("):
+   tc,j = (")" if s[j] == "(" else s[j]),j + 1;j_t = j
+   if tc in no_tc:i = j_t;continue
+   if tc == ")" and rp_lo <= j_t <= rp_hi:j = rp_hi
    else:
-    while j < n and s[j] != tc and not (tc == ")" and s[j] == "("): j += 2 if (s[j] == "\\" and j + 1 < n and s[j + 1] in _MD_PUNCT) else 1
-    if tc == ")": rp_lo, rp_hi = j_t, j
-   if j >= n or s[j] != tc: (no_tc.add(tc) if j >= n else None); i = j_t; continue
-   rew, j = j_t, j + 1
-   while j < n and s[j].isspace(): j += 1
-  if ok_d and j < n and s[j] == ")": ((out.append((op_pos, _unesc_md(dest))) if dest else None), (ep := ep + 1)) if not is_img else None; i = j + 1; continue
+    while j < n and s[j] != tc and not (tc == ")" and s[j] == "("):j += 2 if (s[j] == "\\" and j + 1 < n and s[j + 1] in _MD_PUNCT) else 1
+    if tc == ")":rp_lo,rp_hi = j_t,j
+   if j >= n or s[j] != tc:(no_tc.add(tc) if j >= n else None);i = j_t;continue
+   rew,j = j_t,j + 1
+   while j < n and s[j].isspace():j += 1
+  if ok_d and j < n and s[j] == ")":((out.append((op_pos,_unesc_md(dest))) if dest else None),(ep := ep + 1)) if not is_img else None;i = j + 1;continue
   i = rew if rew >= 0 else pos + 2
  return out
-iter_md_links = lambda line: [d for _, d in iter_md_links_pos(line)]
+iter_md_links = lambda line:[d for _,d in iter_md_links_pos(line)]
 def _unquote_mapped(text):
- chars, imap, i, n = [], [], 0, len(text)
+ chars,imap,i,n = [],[],0,len(text)
  while i < n:
   if text[i] == "%" and i + 2 < n and text[i + 1] in _HEX and text[i + 2] in _HEX:
-   b0, si, i = int(text[i + 1 : i + 3], 16), i, i + 3
-   if b0 < 0x80: chars.append(chr(b0)); imap.append(si); continue
+   b0,si,i = int(text[i + 1:i + 3],16),i,i + 3
+   if b0 < 0x80:chars.append(chr(b0));imap.append(si);continue
    bs = bytearray([b0])
-   while i + 2 < n and text[i] == "%" and text[i + 1] in _HEX and text[i + 2] in _HEX and (bx := int(text[i + 1 : i + 3], 16)) >= 0x80: bs.append(bx); i += 3
-   dec = bs.decode("utf-8", errors="replace"); chars.append(dec); imap.extend([si] * len(dec))
-  else: chars.append(text[i]); imap.append(i); i += 1
- return "".join(chars), imap
-def _strip_ansi_mapped(text, repl=""):
- out, imap, pos = [], [], 0
- for m in _ANSI_RE.finditer(text): (out.append(text[pos : m.start()]), imap.extend(range(pos, m.start()))) if m.start() > pos else None; ((out.append(repl), imap.append(m.start())) if repl else None); pos = m.end()
- return ("".join(out) + text[pos:], imap + list(range(pos, len(text)))) if pos < len(text) else ("".join(out), imap)
+   while i + 2 < n and text[i] == "%" and text[i + 1] in _HEX and text[i + 2] in _HEX and (bx := int(text[i + 1:i + 3],16)) >= 0x80:bs.append(bx);i += 3
+   dec = bs.decode("utf-8",errors="replace");chars.append(dec);imap.extend([si] * len(dec))
+  else:chars.append(text[i]);imap.append(i);i += 1
+ return "".join(chars),imap
+def _strip_ansi_mapped(text,repl=""):
+ out,imap,pos = [],[],0
+ for m in _ANSI_RE.finditer(text):(out.append(text[pos:m.start()]),imap.extend(range(pos,m.start()))) if m.start() > pos else None;((out.append(repl),imap.append(m.start())) if repl else None);pos = m.end()
+ return ("".join(out) + text[pos:],imap + list(range(pos,len(text)))) if pos < len(text) else ("".join(out),imap)
 def _unescape_json_mapped(text):
- chars, imap, i, n = [], [], 0, len(text)
+ chars,imap,i,n = [],[],0,len(text)
  while i < n:
-  if text[i] == "\\" and i + 1 < n and (c1 := text[i + 1]) in ("\\", "/", '"', "t"): chars.append("\t" if c1 == "t" else c1); imap.append(i); i += 2; continue
-  if text[i] == "\\" and i + 5 < n and text[i + 1] == "u" and all(ch in _HEX for ch in text[i + 2 : i + 6]): cp = int(text[i + 2 : i + 6], 16); sp2 = 0xD800 <= cp <= 0xDBFF and i + 11 < n and text[i + 6 : i + 8] == "\\u" and all(ch in _HEX for ch in text[i + 8 : i + 12]) and 0xDC00 <= (lo := int(text[i + 8 : i + 12], 16)) <= 0xDFFF; chars.append(chr(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)) if sp2 else (" " if 0xD800 <= cp <= 0xDFFF else chr(cp))); imap.append(i); i += (12 if sp2 else 6); continue
-  chars.append(text[i]); imap.append(i); i += 1
- return "".join(chars), imap
-def _expand_ivs(ivs): return set() if not ivs else (lambda s: (out := set(), (lo_ := s[0][0]), (hi_ := s[0][1]), [((hi_ := max(hi_, hi)) if lo <= hi_ + 1 else (out.update(range(lo_, hi_ + 1)), (lo_ := lo), (hi_ := hi))) for lo, hi in s[1:]], out | set(range(lo_, hi_ + 1)))[-1])(sorted(ivs))
-def _secret_line_flags(text, *, is_test=False, _py=True, redact_trunc=True):
- if not text: return set(), set()
- st, hi_, fi_, sp = _line_starts(text), [], [], _surrogates_to_space(text)
- vs, bs0 = ([(text, None, True)] + ([(sp, None, False)] if sp != text else [])), [(sp, None)]
- if "\x1b" in sp: [((a := _strip_ansi_mapped(sp, r)), vs.append((a[0], a[1], False)), bs0.append(a)) for r in (" ", "")]
- [(cm := ([bm[k] for k in jm[1]] if bm is not None else jm[1]), vs.append((js, cm, False)), bs0.append((js, cm))) for bs, bm in list(bs0) if "\\" in bs and (js := (jm := _unescape_json_mapped(bs))[0]) != bs]
- [(us := (um := _uqm(bs))[0], vs.append((us, [bm[k] for k in um[1]] if bm is not None else um[1], False))) for bs, bm in bs0 if "%" in bs]
- for v_, imap, is_raw in vs:
-  max_end, prev_iv, prev_full = -1, (0, -1), False
-  for ms, me in _iter_secret_matches(v_, None, is_test=is_test):
-   lo_i, hi_i = (imap[ms], imap[max(ms, me - 1)]) if imap is not None else (ms, max(ms, me - 1)); iv, is_f = (ln_lo := _br(st, lo_i), ln_hi := _br(st, hi_i)), False; hi_.append(iv)
-   if ms < max_end: fi_.extend(([prev_iv] if (not prev_full and prev_iv[0] <= prev_iv[1]) else []) + [iv]); prev_full = is_f = True
-   elif (not is_raw) or ln_lo != ln_hi: fi_.append(iv); is_f = True
-   if me > max_end: max_end, prev_iv, prev_full = me, iv, is_f
- py_h = py_concat_secret_lines(text, is_test=is_test, redact_trunc=redact_trunc) if (_py and _has_py_secret_cand(text)) else set(); return (_expand_ivs(hi_) | py_h), (_expand_ivs(fi_) | py_h)
-_uqm = _unquote_mapped; secret_lines_in_text, has_secret_raw, public_path, has_home_path, _repl_home, _eol, _redact_lns = (lambda t, *, is_test=False, _py=True, redact_trunc=True: _secret_line_flags(t, is_test=is_test, _py=_py, redact_trunc=redact_trunc)[0]), (lambda s, *, is_test=False, _py=True: bool(secret_lines_in_text(s, is_test=is_test, _py=_py))), (lambda r: "<REDACTED_SECRET>" if has_secret_raw(r, is_test=False) else safe_utf8(r)), (lambda s: bool(HOME_PATH_RE.search(s) or ("%" in s and HOME_PATH_RE.search(unquote(s))))), (lambda m: "<REDACTED_HOME>/" if m.group(0).endswith(("/", "\\")) else "<REDACTED_HOME>"), (lambda ln: "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))), (lambda s, hit_lns: "".join(("<REDACTED_SECRET>" + _eol(ln)) if i in hit_lns else ln for i, ln in enumerate(s.splitlines(keepends=True), 1)) if (s and hit_lns) else s)
-_hsr, _slit = has_secret_raw, secret_lines_in_text; _rethrow = lambda e: (_ for _ in ()).throw(e)
-def scrub_secrets(text, *, _py=True):
- if not text or not (sec_lns := (sf := _secret_line_flags(text, is_test=False, _py=_py))[0]): return text, 0
- full_lns, out_lns, n_red = sf[1], [], 0
- for idx, ln in enumerate(text.splitlines(keepends=True), 1):
-  if idx not in sec_lns: out_lns.append(ln); continue
-  eol, body = (e := _eol(ln)), (ln[: len(ln) - len(e)] if e else ln); ok_p = idx not in full_lns and "%" not in body and SECRET_RE.search(body) and (cn := SECRET_RE.subn("<REDACTED_SECRET>", body))[1] > 0 and not _hsr(cn[0], is_test=False, _py=_py); out_lns.append((cn[0] if ok_p else "<REDACTED_SECRET>") + eol); n_red += (cn[1] if ok_p else 1)
- res = "".join(out_lns); rem = _slit(res, is_test=False, _py=_py); res, n_red = (_redact_lns(res, rem), n_red + len(rem)) if rem else (res, n_red); return ("<REDACTED_SECRET>", n_red + 1) if (rem and _hsr(res, is_test=False, _py=_py)) else (res, n_red)
-def scrub_text(text, *, _py=True): out, n1, c = *scrub_secrets(text, _py=_py), [0]; out = _ENC_TOK_RE.sub(lambda m: "<REDACTED_HOME>" if ("%" in (t := m.group(0)) and HOME_PATH_RE.search(unquote(t)) and not c.__setitem__(0, c[0] + 1)) else m.group(0), out) if ("%" in out and HOME_PATH_RE.search(unquote(out))) else out; out, n2 = HOME_PATH_RE.subn(_repl_home, out); return out, (n1 + c[0] + n2)
+  if text[i] == "\\" and i + 1 < n and (c1 := text[i + 1]) in ("\\","/",'"',"t"):chars.append("\t" if c1 == "t" else c1);imap.append(i);i += 2;continue
+  if text[i] == "\\" and i + 5 < n and text[i + 1] == "u" and all(ch in _HEX for ch in text[i + 2:i + 6]):cp = int(text[i + 2:i + 6],16);sp2 = 0xD800 <= cp <= 0xDBFF and i + 11 < n and text[i + 6:i + 8] == "\\u" and all(ch in _HEX for ch in text[i + 8:i + 12]) and 0xDC00 <= (lo := int(text[i + 8:i + 12],16)) <= 0xDFFF;chars.append(chr(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)) if sp2 else (" " if 0xD800 <= cp <= 0xDFFF else chr(cp)));imap.append(i);i += (12 if sp2 else 6);continue
+  chars.append(text[i]);imap.append(i);i += 1
+ return "".join(chars),imap
+def _expand_ivs(ivs):return set() if not ivs else (lambda s:(out := set(),(lo_ := s[0][0]),(hi_ := s[0][1]),[((hi_ := max(hi_,hi)) if lo <= hi_ + 1 else (out.update(range(lo_,hi_ + 1)),(lo_ := lo),(hi_ := hi))) for lo,hi in s[1:]],out | set(range(lo_,hi_ + 1)))[-1])(sorted(ivs))
+def _secret_line_flags(text,*,is_test=False,_py=True,redact_trunc=True):
+ if not text:return set(),set()
+ st,hi_,fi_,sp = _line_starts(text),[],[],_surrogates_to_space(text)
+ vs,bs0 = ([(text,None,True)] + ([(sp,None,False)] if sp != text else [])),[(sp,None)]
+ if "\x1b" in sp:[((a := _strip_ansi_mapped(sp,r)),vs.append((a[0],a[1],False)),bs0.append(a)) for r in (" ","")]
+ [(cm := ([bm[k] for k in jm[1]] if bm is not None else jm[1]),vs.append((js,cm,False)),bs0.append((js,cm))) for bs,bm in list(bs0) if "\\" in bs and (js := (jm := _unescape_json_mapped(bs))[0]) != bs]
+ [(us := (um := _uqm(bs))[0],vs.append((us,[bm[k] for k in um[1]] if bm is not None else um[1],False))) for bs,bm in bs0 if "%" in bs]
+ for v_,imap,is_raw in vs:
+  max_end,prev_iv,prev_full = -1,(0,-1),False
+  for ms,me in _iter_secret_matches(v_,None,is_test=is_test):
+   lo_i,hi_i = (imap[ms],imap[max(ms,me - 1)]) if imap is not None else (ms,max(ms,me - 1));iv,is_f = (ln_lo := _br(st,lo_i),ln_hi := _br(st,hi_i)),False;hi_.append(iv)
+   if ms < max_end:fi_.extend(([prev_iv] if (not prev_full and prev_iv[0] <= prev_iv[1]) else []) + [iv]);prev_full = is_f = True
+   elif (not is_raw) or ln_lo != ln_hi:fi_.append(iv);is_f = True
+   if me > max_end:max_end,prev_iv,prev_full = me,iv,is_f
+ py_h = py_concat_secret_lines(text,is_test=is_test,redact_trunc=redact_trunc) if (_py and _has_py_secret_cand(text)) else set();return (_expand_ivs(hi_) | py_h),(_expand_ivs(fi_) | py_h)
+_uqm = _unquote_mapped;secret_lines_in_text,has_secret_raw,public_path,has_home_path,_repl_home,_eol,_redact_lns = (lambda t,*,is_test=False,_py=True,redact_trunc=True:_secret_line_flags(t,is_test=is_test,_py=_py,redact_trunc=redact_trunc)[0]),(lambda s,*,is_test=False,_py=True:bool(secret_lines_in_text(s,is_test=is_test,_py=_py))),(lambda r:"<REDACTED_SECRET>" if has_secret_raw(r,is_test=False) else safe_utf8(r)),(lambda s:bool(HOME_PATH_RE.search(s) or ("%" in s and HOME_PATH_RE.search(unquote(s))))),(lambda m:"<REDACTED_HOME>/" if m.group(0).endswith(("/","\\")) else "<REDACTED_HOME>"),(lambda ln:"\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else ("\r" if ln.endswith("\r") else ""))),(lambda s,hit_lns:"".join(("<REDACTED_SECRET>" + _eol(ln)) if i in hit_lns else ln for i,ln in enumerate(s.splitlines(keepends=True),1)) if (s and hit_lns) else s)
+_hsr,_slit = has_secret_raw,secret_lines_in_text;_rethrow = lambda e:(_ for _ in ()).throw(e)
+def scrub_secrets(text,*,_py=True):
+ if not text or not (sec_lns := (sf := _secret_line_flags(text,is_test=False,_py=_py))[0]):return text,0
+ full_lns,out_lns,n_red = sf[1],[],0
+ for idx,ln in enumerate(text.splitlines(keepends=True),1):
+  if idx not in sec_lns:out_lns.append(ln);continue
+  eol,body = (e := _eol(ln)),(ln[:len(ln) - len(e)] if e else ln);ok_p = idx not in full_lns and "%" not in body and SECRET_RE.search(body) and (cn := SECRET_RE.subn("<REDACTED_SECRET>",body))[1] > 0 and not _hsr(cn[0],is_test=False,_py=_py);out_lns.append((cn[0] if ok_p else "<REDACTED_SECRET>") + eol);n_red += (cn[1] if ok_p else 1)
+ res = "".join(out_lns);rem = _slit(res,is_test=False,_py=_py);res,n_red = (_redact_lns(res,rem),n_red + len(rem)) if rem else (res,n_red);return ("<REDACTED_SECRET>",n_red + 1) if (rem and _hsr(res,is_test=False,_py=_py)) else (res,n_red)
+def scrub_text(text,*,_py=True):out,n1,c = *scrub_secrets(text,_py=_py),[0];out = _ENC_TOK_RE.sub(lambda m:"<REDACTED_HOME>" if ("%" in (t := m.group(0)) and HOME_PATH_RE.search(unquote(t)) and not c.__setitem__(0,c[0] + 1)) else m.group(0),out) if ("%" in out and HOME_PATH_RE.search(unquote(out))) else out;out,n2 = HOME_PATH_RE.subn(_repl_home,out);return out,(n1 + c[0] + n2)
 def scrub_json_obj(obj):
- if _isa(obj, str): return ("<REDACTED_SECRET>" if _hsr(obj, is_test=False) else safe_utf8(obj)) if any(0xD800 <= ord(c) <= 0xDFFF for c in obj) else scrub_secrets(obj)[0]
- if not _isa(obj, dict): return [scrub_json_obj(x) for x in obj] if _isa(obj, list) else obj
- out, seen_k = {}, {}
- for k, v in obj.items():
-  ks, bk = str(k), scrub_json_obj(str(k)); idx = seen_k.get(bk, 1)
-  while (nk := bk if idx == 1 else f"{bk}#{idx}") in out: idx += 1
-  seen_k[bk], out[nk] = idx + 1, ("<REDACTED_SECRET>" if (_is_auth_key(ks) and _isa(v, str) and _hsr(f"Authorization: {v}", is_test=False)) else scrub_json_obj(v))
+ if _isa(obj,str):return ("<REDACTED_SECRET>" if _hsr(obj,is_test=False) else safe_utf8(obj)) if any(0xD800 <= ord(c) <= 0xDFFF for c in obj) else scrub_secrets(obj)[0]
+ if not _isa(obj,dict):return [scrub_json_obj(x) for x in obj] if _isa(obj,list) else obj
+ out,seen_k = {},{}
+ for k,v in obj.items():
+  ks,bk = str(k),scrub_json_obj(str(k));idx = seen_k.get(bk,1)
+  while (nk := bk if idx == 1 else f"{bk}#{idx}") in out:idx += 1
+  seen_k[bk],out[nk] = idx + 1,("<REDACTED_SECRET>" if (_is_auth_key(ks) and _isa(v,str) and _hsr(f"Authorization: {v}",is_test=False)) else scrub_json_obj(v))
  return out
-def _res_inside(p, root, ro):
- try: return p.resolve().is_relative_to(root)
- except (FileNotFoundError, ValueError, RuntimeError): return False
- except OSError as exc: return _rethrow(exc) if ro else False
-def has_link_below(p, root):
- try: cur = root; return any(is_link_or_junction(cur := cur / part) for part in p.relative_to(root).parts)
- except ValueError: return True
-def path_stays_inside(p, root, *, raise_oserror=False):
- try: cur = root; return _res_inside(p, root, raise_oserror) if not any((is_link_or_junction(cur := cur / part, raise_oserror=True) if raise_oserror else is_link_or_junction(cur)) and not _res_inside(cur, root, raise_oserror) for part in p.relative_to(root).parts) else False
- except ValueError: return False
-def scrub_streams(stdout, stderr):
- a, b = (stdout or "").strip(), (stderr or "").strip(); j_hits, n_a, n_b = (_slit(f"{a}\n{b}", is_test=False) if (a and b) else set()), len(a.splitlines()), len(b.splitlines()); s1, s2 = (_redact_lns(scrub_text(a)[0], {i for i in j_hits if i <= n_a}) if a else ""), (_redact_lns(scrub_text(b)[0], {i - n_a for i in j_hits if i > n_a}) if b else "")
- if a and b and j_hits and (len(s1.splitlines()) != n_a or len(s2.splitlines()) != n_b): s1, s2 = ("<REDACTED_SECRET>" if any(i <= n_a for i in j_hits) else s1), ("<REDACTED_SECRET>" if any(i > n_a for i in j_hits) else s2)
- return scrub_text(joined)[0] if (joined := "\n".join(x for x in (s1, s2) if x)) else ""
-def _check_target_file(p, label):
- try: return f"pack target refuses symlink/junction: {label}" if is_link_or_junction(p) else (f"pack target is not a regular file: {label}" if (p.exists() and not p.is_file()) else (f"pack target has multiple hardlinks (refusing shared inode): {label}" if (p.exists() and os.lstat(p).st_nlink > 1) else None))
- except OSError as exc: return f"pack target unreadable: {exc}"
+def _res_inside(p,root,ro):
+ try:return p.resolve().is_relative_to(root)
+ except (FileNotFoundError,ValueError,RuntimeError):return False
+ except OSError as exc:return _rethrow(exc) if ro else False
+def has_link_below(p,root):
+ try:cur = root;return any(is_link_or_junction(cur := cur / part) for part in p.relative_to(root).parts)
+ except ValueError:return True
+def path_stays_inside(p,root,*,raise_oserror=False):
+ try:cur = root;return _res_inside(p,root,raise_oserror) if not any((is_link_or_junction(cur := cur / part,raise_oserror=True) if raise_oserror else is_link_or_junction(cur)) and not _res_inside(cur,root,raise_oserror) for part in p.relative_to(root).parts) else False
+ except ValueError:return False
+def scrub_streams(stdout,stderr):
+ a,b = (stdout or "").strip(),(stderr or "").strip();j_hits,n_a,n_b = (_slit(f"{a}\n{b}",is_test=False) if (a and b) else set()),len(a.splitlines()),len(b.splitlines());s1,s2 = (_redact_lns(scrub_text(a)[0],{i for i in j_hits if i <= n_a}) if a else ""),(_redact_lns(scrub_text(b)[0],{i - n_a for i in j_hits if i > n_a}) if b else "")
+ if a and b and j_hits and (len(s1.splitlines()) != n_a or len(s2.splitlines()) != n_b):s1,s2 = ("<REDACTED_SECRET>" if any(i <= n_a for i in j_hits) else s1),("<REDACTED_SECRET>" if any(i > n_a for i in j_hits) else s2)
+ return scrub_text(joined)[0] if (joined := "\n".join(x for x in (s1,s2) if x)) else ""
+def _check_target_file(p,label):
+ try:return f"pack target refuses symlink/junction: {label}" if is_link_or_junction(p) else (f"pack target is not a regular file: {label}" if (p.exists() and not p.is_file()) else (f"pack target has multiple hardlinks (refusing shared inode): {label}" if (p.exists() and os.lstat(p).st_nlink > 1) else None))
+ except OSError as exc:return f"pack target unreadable: {exc}"
 def _safe_res(p):
- try: return p.resolve()
- except (OSError, RuntimeError): return None
-def validate_pack_target(out_path, repo_root=None, repo_raw=None):
+ try:return p.resolve()
+ except (OSError,RuntimeError):return None
+def validate_pack_target(out_path,repo_root=None,repo_raw=None):
  try:
-  raw, anc = out_path.expanduser(), out_path.expanduser().parent
-  if err := ((f"pack target is not a regular file: {out_path}" if raw.name in ("", ".", "..") else None) or _check_target_file(raw, out_path) or (f"pack parent is a dangling symlink: {out_path}" if (is_link_or_junction(anc) and not anc.exists()) else None)): return None, err
-  while not anc.exists() and anc.parent != anc: anc = anc.parent
-  if (anc.exists() and not anc.is_dir()) or (err := _check_target_file(ft_ := (rp_ := raw.parent.resolve()) / raw.name, out_path)): return None, (f"pack parent is not a directory: {out_path}" if (anc.exists() and not anc.is_dir()) else err)
+  raw,anc = out_path.expanduser(),out_path.expanduser().parent
+  if err := ((f"pack target is not a regular file: {out_path}" if raw.name in ("",".","..") else None) or _check_target_file(raw,out_path) or (f"pack parent is a dangling symlink: {out_path}" if (is_link_or_junction(anc) and not anc.exists()) else None)):return None,err
+  while not anc.exists() and anc.parent != anc:anc = anc.parent
+  if (anc.exists() and not anc.is_dir()) or (err := _check_target_file(ft_ := (rp_ := raw.parent.resolve()) / raw.name,out_path)):return None,(f"pack parent is not a directory: {out_path}" if (anc.exists() and not anc.is_dir()) else err)
   if repo_root is not None:
-   rr, sa_, rf_ = repo_root.expanduser().resolve(), Path(os.path.abspath(str(raw))), (raw if raw.is_absolute() else (Path.cwd() / raw)); bases, entered, cur = {rr, Path(os.path.abspath(str(repo_root.expanduser())))} | ({Path(os.path.abspath(str(repo_raw.expanduser())))} if repo_raw is not None else set()), False, (Path(rf_.anchor) if rf_.anchor else Path("."))
-   for part in rf_.parts[1 if rf_.anchor else 0 : -1]:
-    if Path(os.path.normpath(str(cur := cur / part))) in bases or ((cur_res := _safe_res(cur)) is not None and cur_res == rr): entered = True; continue
-    if (entered := entered or (cur_res is not None and cur_res.is_relative_to(rr))) and is_link_or_junction(cur) and (cur_res is None or not cur_res.is_relative_to(rr)): return None, f"pack parent link/junction escapes repository: {out_path}"
-   if (entered or any(sa_.is_relative_to(b) for b in bases)) and not rp_.is_relative_to(rr): return None, f"pack resolved parent escapes repository: {out_path}"
-  return ft_, None
- except (OSError, RuntimeError, ValueError) as exc: return None, f"invalid pack target: {exc}"
+   rr,sa_,rf_ = repo_root.expanduser().resolve(),Path(os.path.abspath(str(raw))),(raw if raw.is_absolute() else (Path.cwd() / raw));bases,entered,cur = {rr,Path(os.path.abspath(str(repo_root.expanduser())))} | ({Path(os.path.abspath(str(repo_raw.expanduser())))} if repo_raw is not None else set()),False,(Path(rf_.anchor) if rf_.anchor else Path("."))
+   for part in rf_.parts[1 if rf_.anchor else 0:-1]:
+    if Path(os.path.normpath(str(cur := cur / part))) in bases or ((cur_res := _safe_res(cur)) is not None and cur_res == rr):entered = True;continue
+    if (entered := entered or (cur_res is not None and cur_res.is_relative_to(rr))) and is_link_or_junction(cur) and (cur_res is None or not cur_res.is_relative_to(rr)):return None,f"pack parent link/junction escapes repository: {out_path}"
+   if (entered or any(sa_.is_relative_to(b) for b in bases)) and not rp_.is_relative_to(rr):return None,f"pack resolved parent escapes repository: {out_path}"
+  return ft_,None
+ except (OSError,RuntimeError,ValueError) as exc:return None,f"invalid pack target: {exc}"

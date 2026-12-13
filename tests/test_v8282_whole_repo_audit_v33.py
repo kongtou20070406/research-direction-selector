@@ -550,3 +550,101 @@ def test_v48_p0_p1_regressions_and_scaling(tmp_path, monkeypatch):
         assert not pa._match_priv_trie(fp, "", tgs)
     _lin(monkeypatch, _priv_case, (32, 64, 128))
     _lin(monkeypatch, lambda n: _ast("ct.py", f"from argparse import {_P}\ndef cli(bs):\n    for b in bs:\n        p = {_P}()\n" + "".join(f"        p.{_AA}('--x{i}')\n" for i in range(n)) + "".join(f"        if b.a{i}: continue\n" for i in range(n)) + f"        args = p.{_PA}([])\n"), (32, 64, 128))
+
+
+def test_v49_p1_regressions_and_counters(tmp_path, monkeypatch):
+    import os, subprocess
+    hk, bp = "Authoriz" + "ation", "Be" + "arer "
+    # P1-A: failed invariant with rc=0 + JUnit/hook failure emits verified=False & dossier shows FAIL (not PASS)
+    r_a, p_a = tmp_path / "p1a", tmp_path / "p1a.md"
+    _wr(r_a / "tests" / "test_only_invariant.py", "def test_inv():\n    assert True\n")
+    orig_run = subprocess.run
+    def _fake_rc0_fail(cmd, *a, **kw):
+        if any(str(x).startswith("--junitxml=") for x in cmd):
+            xp = Path(next(str(x).split("=", 1)[1] for x in cmd if str(x).startswith("--junitxml=")))
+            ep = Path(cmd[cmd.index("-c") + 3])
+            xp.write_text('<testsuite tests="1" failures="1" errors="0" skipped="0"><testcase classname="tests.test_only_invariant" name="test_inv"><failure message="boom"/></testcase></testsuite>', encoding="utf-8")
+            ep.write_text(json.dumps({"ran": [], "bad": 1}), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "short test summary info\nFAILED tests/test_only_invariant.py::test_inv\n", "")
+        return orig_run(cmd, *a, **kw)
+    monkeypatch.setattr(au._sp, "run", _fake_rc0_fail)
+    rep_a = au.run_repo_audit(r_a, run_invariants=True, pack_out=p_a)
+    monkeypatch.undo()
+    ix_a = rep_a["checked_summary"]["invariants_executed"]
+    assert not rep_a["ok"] and len(ix_a) == 1 and ix_a[0]["rc"] == 0 and ix_a[0]["verified"] is False and ix_a[0]["reported_failures"] == 1
+    assert "(FAIL, rc=0, passed=0, failures=1)" in p_a.read_text(encoding="utf-8")
+    # P1-B: try adds flag + returns -> finally parses must see flag and report UNUSED-ARGPARSE-FLAG
+    assert [d["code"] for d in _ast("p1b.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}()\n    try:\n        p.{_AA}('--x'); return\n    finally:\n        args = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-C: finally clean-exit isolation (pre-try p does not bleed onto break path; exception path in finally still sees p)
+    c_c = _ast("p1c.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n    q = {_P}(); q.{_AA}('--x')\n    while True:\n        try:\n            a = q.{_PA}([]); break\n        finally:\n            b = a\n    return b.x\n")[0]
+    assert len(c_c) == 1 and c_c[0]["line"] == 3
+    assert not _ast("p1c_ex.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n    q = {_P}(); q.{_AA}('--x')\n    try:\n        a = q.{_PA}([]); return\n    finally:\n        return a.x\n")[0]
+    # P1-D: break-registered flag must NOT contaminate loop else (0 FP); fallthrough-registered flag in else still flagged
+    assert not _ast("p1d_fp.py", f"from argparse import {_P}\ndef cli(xs):\n    p = {_P}()\n    for _ in xs:\n        p.{_AA}('--x'); break\n    else:\n        args = p.{_PA}([])\n")[0]
+    assert [d["code"] for d in _ast("p1d_tp.py", f"from argparse import {_P}\ndef cli(xs):\n    p = {_P}()\n    for _ in xs:\n        p.{_AA}('--x')\n    else:\n        args = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-E: 9-step shift register converges and flags --x; 20-step hits budget and reports precision note in unchecked
+    s9 = f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); a0 = p.{_PA}([])\n    " + " = ".join(f"a{i}" for i in range(1, 9)) + " = None\n    for _ in range(9):\n" + "".join(f"        a{i} = a{i - 1}\n" for i in range(8, 0, -1))
+    assert [d["code"] for d in _ast("p1e9.py", s9)[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    s20 = f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); a0 = p.{_PA}([])\n    " + " = ".join(f"a{i}" for i in range(1, 20)) + " = None\n    for _ in range(20):\n" + "".join(f"        a{i} = a{i - 1}\n" for i in range(19, 0, -1))
+    r_e = tmp_path / "p1e"; _wr(r_e / "shift.py", s20)
+    rep_e = au.run_repo_audit(r_e)
+    assert rep_e["ok"] and any("precision budget" in u and "cli()" in u for u in rep_e["unchecked"])
+    # P1-F: unreachable bare parse_args / parser rebind after return must NOT suppress unused flag
+    assert [d["code"] for d in _ast("p1f1.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([]); return 0\n    p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    assert [d["code"] for d in _ast("p1f2.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([]); return 0\n    p = None\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-G: return inside nested while-True drains directly to enclosing try..finally -> outer break
+    assert [d["code"] for d in _ast("p1g.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}()\n    while True:\n        try:\n            while True:\n                p.{_AA}('--x'); return\n        finally:\n            break\n    args = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-H: O(B + C + F) builtins alias lookup with zero per-class set rebuilds (structured counter + linear scaling)
+    bi_calls = [0]
+    orig_bi = pa._bi_in
+    def _cnt_bi(nm, s):
+        bi_calls[0] += 1; return orig_bi(nm, s)
+    monkeypatch.setattr(pa, "_bi_in", _cnt_bi)
+    _ast("p1h.py", "".join(f"import builtins as _C0__b{i}\n" for i in range(40)) + "".join(f"class C{c}:\n    def f(self): return {c}\n" for c in range(20)))
+    monkeypatch.undo()
+    assert bi_calls[0] < 40, bi_calls
+    _lin(monkeypatch, lambda n: _ast("p1h_s.py", "".join(f"import builtins as b{i}\n" for i in range(n)) + "".join(f"class C{i}:\n    def f(self):\n        p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([]); return a.x\n" for i in range(n))), (16, 32, 64))
+    # P1-I: O(D + M) lazy continuation under deep ordered list (no per-line O(D) rescan)
+    _lin(monkeypatch, lambda n: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "1. " * n + "p\n" + "q\n" * (n * 2), "is_test": False}, strict_public=False), (64, 128, 256))
+    # P1-J & P1-K: O(D + A) deep directory trie + sibling import, and mixed `from pkg import helper, VERSION` keeps BOTH
+    def _trie_case(n):
+        dp = "/".join(f"d{i}" for i in range(n))
+        mt = {}; u = mt
+        for i in range(n): u = u.setdefault(f"d{i}", {"": ""})
+        u.setdefault("\x00", {})["sib"] = (f"{'.'.join(f'd{i}' for i in range(n))}.sib", f"{dp}/sib.py")
+        _, _, imps, *_ = _ast(f"{dp}/m.py", "from sib import " + ", ".join(f"v{i}" for i in range(n)) + "\n", mt)
+        assert imps == [f"{'.'.join(f'd{i}' for i in range(n))}.sib"]
+    _lin(monkeypatch, _trie_case, (64, 128, 256))
+    r_k = tmp_path / "p1k"
+    _wr(r_k / "pkg" / "__init__.py", "VERSION = 1\n")
+    _wr(r_k / "pkg" / "helper.py", "def f(): return 1\n")
+    _wr(r_k / "main.py", "from pkg import helper, VERSION\n")
+    ig_k = au.run_repo_audit(r_k)["import_graph"]
+    assert "pkg" in ig_k.get("main.py", []) and "pkg.helper" in ig_k.get("main.py", []), ig_k
+    # P1-L: cross-class private mangling collisions both directions (A/__B__args <-> A__B/__args) + non-colliding still flagged
+    assert not _ast("p1l1.py", f"from argparse import {_P}\nclass A:\n    def cli(self):\n        p = {_P}(); p.{_AA}('--x'); __B__args = p.{_PA}([])\n        class A__B:\n            def read(self): return __args.x\n        return A__B().read()\n")[0]
+    assert not _ast("p1l2.py", f"from argparse import {_P}\nclass A__B:\n    def cli(self):\n        p = {_P}(); p.{_AA}('--x'); __args = p.{_PA}([])\n        class A:\n            def read(self): return __B__args.x\n        return A().read()\n")[0]
+    assert [d["code"] for d in _ast("p1l3.py", f"from argparse import {_P}\nclass A:\n    def cli(self):\n        p = {_P}(); p.{_AA}('--x'); __B__args = p.{_PA}([])\n        class C:\n            def read(self): return __args.x\n        return C().read()\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-M: ref label with backtick, link dest with backticks, broken ref-style link + O(N) scaling
+    r_m = tmp_path / "p1m"
+    _wr(r_m / "ok.md", "# ok\n")
+    _wr(r_m / "README.md", "[text][`] [other](missing1.md) `\n\n[doc](missing`v`.md)\n\n[manual][guide]\n\n[`]: ok.md\n[guide]: missing2.md\n")
+    got_m = sorted(re.search(r"link `(.+)` does not", d["message"]).group(1) for d in au.run_repo_audit(r_m)["confirmed"] if d["code"] == "BROKEN-DOC-LINK")
+    assert got_m == ["missing1.md", "missing2.md", "missing`v`.md"], got_m
+    _lin(monkeypatch, lambda n: au._strip_md_code_spans("[a](<" * n + ")`x`" + '[a](x "' * n + '")'), (64, 128, 256))
+    # P1-N: dangling symlink child-before-parent cache must NOT pass parent (deterministic mocked check + real symlink if permitted)
+    r_n = tmp_path / "p1n"; (r_n / "D").mkdir(parents=True)
+    d_link = r_n / "D" / "link"
+    orig_lstat, orig_stat, orig_isl = os.lstat, os.stat, sc.is_link_or_junction
+    monkeypatch.setattr(au, "_USE_DFD", False)
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **kw: orig_lstat(r_n) if Path(p) == d_link else orig_lstat(p, *a, **kw))
+    monkeypatch.setattr(os, "stat", lambda p, *a, **kw: (_ for _ in ()).throw(FileNotFoundError("dangling")) if Path(p) == d_link else orig_stat(p, *a, **kw))
+    monkeypatch.setattr(sc, "is_link_or_junction", lambda p, **kw: True if Path(p) == d_link else orig_isl(p, **kw))
+    monkeypatch.setattr(sc, "_res_inside", lambda p, rt, ro: True if Path(p) == d_link else (p.resolve().is_relative_to(rt)))
+    tr_n = [True, True, {}]
+    assert au._path_inside_cached(d_link / "child.md", r_n.resolve(), tr_n) is False
+    assert au._path_inside_cached(d_link, r_n.resolve(), tr_n) is False
+    monkeypatch.undo()
+    # P1-O: exact numeric equality correlation (`n == -1` vs `n == -1.0` 0 FP; `n is 1` vs `n is True` remains distinct)
+    assert not sc.secret_lines_in_text(f'def f(n):\n    return {{("{hk}" if n == -1 else "X"): ("ok" if n == -1.0 else "{bp}demo")}}\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def f(n):\n    return {{("{hk}" if n is True else "X"): ("{bp}demo" if n is not 1 else "ok")}}\n', redact_trunc=False)
