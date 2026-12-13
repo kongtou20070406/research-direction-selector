@@ -1263,5 +1263,25 @@ def test_v68_astra_three_closures(tmp_path):
     assert c3 == [("m_bool.py", "epochs"), ("m_ifexp.py", "epochs"), ("m_irref_fall.py", "epochs")], c3
 
 
+def test_v69_astra_final_p1_and_p2(tmp_path):
+    # P1-1: conditional RHS (`override if override is not None else ns` and `override or ns`) preserves globals alias -> 0 FP; dict controls stay 0 FN
+    r1 = tmp_path / "v69_p1"
+    hdr = f"import argparse\np = argparse.{_P}(); p.{_AA}('--epochs', type=int, default=10)\ncfg = p.{_PA}()\n"
+    _wr(r1 / "ifexp_ns.py", hdr + "def read_epochs(ns=globals, override=None):\n    ns = override if override is not None else ns\n    return ns()['cfg'].epochs\nprint(read_epochs())\n")
+    _wr(r1 / "or_ns.py", hdr + "def read_epochs(ns=globals, override=None):\n    ns = override or ns\n    return ns()['cfg'].epochs\nprint(read_epochs())\n")
+    _wr(r1 / "def_or.py", hdr + "def read_epochs(ns=(None or globals)):\n    return ns()['cfg'].epochs\nprint(read_epochs())\n")
+    _wr(r1 / "overwrite_dict.py", hdr + "def read_epochs(ns=globals):\n    ns = dict\n    return ns().get('epochs', 0)\nprint(read_epochs())\n")
+    _wr(r1 / "dict_cond.py", hdr + "def read_epochs(ns=dict, override=None):\n    ns = override if override is not None else ns\n    return ns().get('epochs', 0)\nprint(read_epochs())\n")
+    _wr(r1 / "dict_or.py", hdr + "def read_epochs(ns=dict, override=None):\n    ns = override or ns\n    return ns().get('epochs', 0)\nprint(read_epochs())\n")
+    c1 = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r1)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert c1 == [("dict_cond.py", "epochs"), ("dict_or.py", "epochs"), ("overwrite_dict.py", "epochs")], c1
+    # P2: dead `match` guard (`if False`) prunes nested comprehension in `_reach_ids` so unused --epochs is caught (0 FN)
+    r2 = tmp_path / "v69_p2"
+    _wr(r2 / "dead_guard.py", hdr + "match 'train':\n    case 'train' if False:\n        print([i for i in range(cfg.epochs)])\n")
+    c2 = [(d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r2)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+    assert c2 == [("dead_guard.py", "epochs")], c2
+
+
+
 
 
