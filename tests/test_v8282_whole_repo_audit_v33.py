@@ -1304,6 +1304,76 @@ def test_v70_astra_seven_closures(tmp_path):
     assert got == [("neg_and.py", "epochs"), ("neg_over.py", "epochs")], got
 
 
+def test_v71_astra_cfg_sweepline_and_scaling(tmp_path):
+    # All 8 new Astra v70 cases (3 positive 0-FP + 5 negative 0-FN) + extra CFG/class/try-finally + O(A+S) & O(D) linear scaling
+    hdr = f"from argparse import {_P}\np = {_P}(); p.{_AA}('--epochs', type=int)\nargs = p.{_PA}(['--epochs', '3'])\n"
+    r = tmp_path / "v71"
+    # 3 Positive (0 FP): loop back-edge + post-loop overwrite; native globals default + later overwrite; walrus in `and` left mutating tail
+    _wr(r / "pos_loop_over.py", hdr + "ns = dict\nfor i in (0, 1):\n    if i:\n        print(ns()['args'].epochs)\n    ns = globals\nns = dict\n")
+    _wr(r / "pos_def_native_over.py", hdr + "def read_epochs(ns=(None or globals)):\n    return ns()['args'].epochs\nglobals = dict\nprint(read_epochs())\n")
+    _wr(r / "pos_walrus_and_tail.py", hdr + "ns = dict\ngetter = (ns := globals) and ns\nprint(getter()['args'].epochs)\n")
+    # Extra positive CFG cases: try/finally on continue, class attr lambda closure over module ns, comp walrus
+    _wr(r / "pos_try_fin_cont.py", hdr + "ns = dict\nfor i in (0, 1):\n    if i:\n        print(ns()['args'].epochs)\n    try:\n        continue\n    finally:\n        ns = globals\nns = dict\n")
+    _wr(r / "pos_cls_lam.py", hdr + "ns = globals\nclass C:\n    ns = dict\n    fn = lambda: ns()['args'].epochs\nprint(C.fn())\n")
+    _wr(r / "pos_comp_walrus.py", hdr + "ns = dict\n_ = [ns := globals for _ in (0,)]\nprint(ns()['args'].epochs)\n")
+    # 5 Negative (0 FN): straight-line call before later bind; overwrite before def; False-short walrus; if True definite overwrite; main guard overwrite
+    _wr(r / "neg_straight_after.py", hdr + "ns = dict\nprint(ns())\nns = globals\n")
+    _wr(r / "neg_over_before_def.py", hdr + "ns = None or globals\nns = dict\ndef read(ns=(None or ns)):\n    return ns()\nprint(read())\n")
+    _wr(r / "neg_false_short_walrus.py", hdr + "ns = dict\nFalse and (ns := globals)\nprint(ns())\n")
+    _wr(r / "neg_if_true_over.py", hdr + "ns = globals\nif True:\n    ns = dict\nprint(ns())\n")
+    _wr(r / "neg_main_guard_over.py", hdr + "if __name__ == '__main__':\n    ns = None or globals\n    ns = dict\n    print(ns())\n")
+    _wr(r / "neg_cls_direct_over.py", hdr + "ns = globals\nclass C:\n    ns = dict\n    x = ns()\n")
+    _wr(r / "neg_comp_false_walrus.py", hdr + "ns = dict\n_ = [x for x in (0,) if False and (ns := globals)]\nprint(ns())\n")
+    got = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert got == [
+        ("neg_cls_direct_over.py", "epochs"),
+        ("neg_comp_false_walrus.py", "epochs"),
+        ("neg_false_short_walrus.py", "epochs"),
+        ("neg_if_true_over.py", "epochs"),
+        ("neg_main_guard_over.py", "epochs"),
+        ("neg_over_before_def.py", "epochs"),
+        ("neg_straight_after.py", "epochs"),
+    ], got
+    # P1-4 linear scaling: O(A + S) on A aliases x S sibling lambdas (module & nested fn) + O(D) on D default params
+    import time
+    def _mk_as(n):
+        b1 = " = ".join(f"a{i}" for i in range(n)) + " = globals\n"
+        b2 = " = ".join(f"a{i}" for i in range(n)) + " = dict\n"
+        cb = "cbs = [" + ",".join("lambda:0" for _ in range(n)) + "]\n"
+        return hdr + b1 + b2 + cb
+    t_s = []
+    for n in (400, 800):
+        rd = tmp_path / f"sc_as_{n}"
+        _wr(rd / "mod_as.py", _mk_as(n))
+        t0 = time.perf_counter()
+        c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+        t_s.append(time.perf_counter() - t0)
+        assert len(c_) == 1, (n, c_)
+    assert t_s[1] < max(0.35, t_s[0] * 3.2), f"non-linear A*S scaling: {t_s}"
+    # Nested function O(A + S) scaling too
+    t_fn = []
+    for n in (400, 800):
+        rd = tmp_path / f"sc_fn_as_{n}"
+        body = "    " + " = ".join(f"a{i}" for i in range(n)) + " = globals\n" + "    " + " = ".join(f"a{i}" for i in range(n)) + " = dict\n    cbs = [" + ",".join("lambda:0" for _ in range(n)) + "]\n"
+        _wr(rd / "fn_as.py", hdr + "def outer():\n" + body + "outer()\n")
+        t0 = time.perf_counter()
+        c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+        t_fn.append(time.perf_counter() - t0)
+        assert len(c_) == 1, (n, c_)
+    assert t_fn[1] < max(0.35, t_fn[0] * 3.2), f"non-linear nested A*S scaling: {t_fn}"
+    # D default params scaling
+    t_d = []
+    for d_n in (200, 400):
+        rd = tmp_path / f"sc_d_{d_n}"
+        d_sig = "req," + ",".join(f"x{i}=0" for i in range(d_n))
+        _wr(rd / "mod_d.py", hdr + f"def f({d_sig}):\n    return req\n")
+        t0 = time.perf_counter()
+        c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+        t_d.append(time.perf_counter() - t0)
+        assert len(c_) == 1, (d_n, c_)
+    assert t_d[1] < max(0.35, t_d[0] * 3.2), f"non-linear D-defaults scaling: {t_d}"
+
+
 
 
 
