@@ -1233,4 +1233,35 @@ def test_v67_astra_three_closures():
     assert len(c_c5) == 1 and "`epochs`" in c_c5[0]["message"]
 
 
+def test_v68_astra_three_closures(tmp_path):
+    # P1-1: globals default param called on RHS of self-rebind `ns = ns() if callable(ns) else ns` (and conditional override) -> 0 FP; dict stays 0 FN
+    r1 = tmp_path / "v68_p1"
+    hdr = f"from argparse import {_P}\np = {_P}(); p.{_AA}('--epochs', type=int)\ncfg = p.{_PA}()\n"
+    _wr(r1 / "same_rebind.py", hdr + "def read_epochs(ns=globals):\n    ns = ns() if callable(ns) else ns\n    return ns['cfg'].epochs\nprint(read_epochs())\n")
+    _wr(r1 / "cond_override.py", hdr + "def read_epochs(ns=globals, override=None):\n    if override is not None:\n        ns = override\n    return ns()['cfg'].epochs\nprint(read_epochs())\n")
+    _wr(r1 / "diff_name.py", hdr + "def read_epochs(ns=globals):\n    mapping = ns()\n    return mapping['cfg'].epochs\nprint(read_epochs())\n")
+    _wr(r1 / "dict_default.py", hdr + "def read_epochs(ns=dict):\n    ns = ns() if callable(ns) else ns\n    return ns.get('epochs', 0)\nprint(read_epochs())\n")
+    c1 = [(d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r1)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+    assert c1 == [("dict_default.py", "epochs")], c1
+    # P1-2: BoolOp rebinding on BOTH short-circuit & fallthrough exits commits unconditional rebind (0 FN); CLI-reading fallback keeps 0 FP
+    r2 = tmp_path / "v68_p2"
+    pre2 = f"from argparse import {_P}, Namespace\np = {_P}(); p.{_AA}('--resume', action='store_true'); p.{_AA}('--epochs', type=int)\ncfg = p.{_PA}()\n"
+    _wr(r2 / "both_or.py", pre2 + "selected = (cfg.resume and (cfg := Namespace(epochs=20))) or (cfg := Namespace(epochs=5))\nprint(cfg.epochs)\n")
+    _wr(r2 / "both_and.py", pre2 + "selected = (cfg.resume or (cfg := Namespace(epochs=5))) and (cfg := Namespace(epochs=20))\nprint(cfg.epochs)\n")
+    _wr(r2 / "keep_cli.py", pre2 + "selected = (cfg.resume and (cfg := Namespace(epochs=20))) or cfg.epochs\n")
+    c2 = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r2)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert c2 == [("both_and.py", "epochs"), ("both_or.py", "epochs")], c2
+    # P1-3: match guard consumes truthy rebind before case body (IfExp & BoolOp -> 0 FN); irrefutable falsy guard propagates, refutable keeps 0 FP
+    r3 = tmp_path / "v68_p3"
+    pre3 = f"from argparse import {_P}, Namespace\np = {_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\ncfg = p.{_PA}()\n"
+    _wr(r3 / "m_ifexp.py", pre3 + "match cfg.resume:\n    case path if ((cfg := Namespace(epochs=20)) if path else None) is not None:\n        print(cfg.epochs)\n")
+    _wr(r3 / "m_bool.py", pre3 + "match cfg.resume:\n    case path if path and (cfg := Namespace(epochs=20)) is not None:\n        print(cfg.epochs)\n")
+    _wr(r3 / "m_irref_fall.py", pre3 + "match cfg.resume:\n    case path if not (path and (cfg := Namespace(epochs=20)) is not None):\n        pass\n    case _:\n        print(cfg.epochs)\n")
+    _wr(r3 / "m_ref_fp.py", pre3 + "match cfg.resume:\n    case str(path) if (cfg := Namespace(epochs=20)) is None:\n        pass\n    case _:\n        print(cfg.epochs)\n")
+    _wr(r3 / "m_short_fp.py", pre3 + "match cfg.resume:\n    case path if path and (cfg := Namespace(epochs=20)) is not None:\n        pass\n    case _:\n        print(cfg.epochs)\n")
+    c3 = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r3)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert c3 == [("m_bool.py", "epochs"), ("m_ifexp.py", "epochs"), ("m_irref_fall.py", "epochs")], c3
+
+
+
 

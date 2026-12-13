@@ -82,17 +82,19 @@ def _reach_ids(stmts):
     elif st.orelse and(ex_o:=_r(st.orelse))and not lb[0]:return ex_o
   return 0
  _r(stmts);return rids
-def _collect_bi(nodes,bm,bf,*,chk_dyn=False,mi=None,gn=("locals","vars")):
+def _collect_bi(nodes,bm,bf,*,chk_dyn=False,mi=None,gn=("locals","vars"),top_ids=None):
  hit,add_m,add_f,_m=False,set(),set(),(mi or(lambda a:a))
  for n in nodes:
   if chk_dyn and _is_dyn_loc(n,bm,bf,_m,gn):hit=True
-  if _isa(n,_Im):[_bi_add(nm,bm,add_m)if a.name=="builtins" else(_bi_del(nm,bm),_bi_del(nm,bf))for a in n.names for nm in(_m(a.asname or a.name.split(".")[0]),)]
-  elif _isa(n,_IF):[(_bi_add(nm,bf,add_f)if(n.module=="builtins" and n.level==0 and a.name in gn)else(_bi_del(nm,bm),_bi_del(nm,bf)))for a in n.names if a.name!="*" for nm in(_m(a.asname or a.name),)]
-  elif _isa(n,(_Fn,_AFn,_Cl)):mn=_m(n.name);_bi_del(mn,bm);_bi_del(mn,bf)
+  can_del=(top_ids is None or id(n)in top_ids)
+  if _isa(n,_Im):[_bi_add(nm,bm,add_m)if a.name=="builtins" else(can_del and(_bi_del(nm,bm),_bi_del(nm,bf)))for a in n.names for nm in(_m(a.asname or a.name.split(".")[0]),)]
+  elif _isa(n,_IF):[(_bi_add(nm,bf,add_f)if(n.module=="builtins" and n.level==0 and a.name in gn)else(can_del and(_bi_del(nm,bm),_bi_del(nm,bf))))for a in n.names if a.name!="*" for nm in(_m(a.asname or a.name),)]
+  elif _isa(n,(_Fn,_AFn,_Cl)):mn=_m(n.name);(can_del and(_bi_del(mn,bm),_bi_del(mn,bf)))
   elif _isa(n,(_As,_AA))and n.value is not None:
    ts,v= (n.targets if _isa(n,_As)else[n.target]),n.value
+   if chk_dyn and any(_is_dyn_loc(x,bm,bf,_m,gn)for x in(v,*_walk_scope(v))):hit=True
    is_f= (_isa(v,_N)and _bi_in(_m(v.id),bf))or(_isa(v,_At)and v.attr in gn and _isa(v.value,_N)and _bi_in(_m(v.value.id),bm));is_m= (not is_f)and _isa(v,_N)and _bi_in(_m(v.id),bm)
-   [(_bi_add(tn,bf,add_f)if is_f else(_bi_add(tn,bm,add_m)if is_m else(_bi_del(tn,bm),_bi_del(tn,bf))))if(_isa(t,_N)and(tn:=_m(t.id))is not None)else[(_bi_del(_m(nm),bm),_bi_del(_m(nm),bf))for nm in _tgt_names(t)]for t in ts]
+   [(_bi_add(tn,bf,add_f)if is_f else(_bi_add(tn,bm,add_m)if is_m else(can_del and(_bi_del(tn,bm),_bi_del(tn,bf)))))if(_isa(t,_N)and(tn:=_m(t.id))is not None)else[(can_del and(_bi_del(_m(nm),bm),_bi_del(_m(nm),bf)))for nm in _tgt_names(t)]for t in ts]
  return(hit or(chk_dyn and bool(add_m or add_f)and any(_is_dyn_loc(n,(set(),add_m,set()),(set(),add_f,set()),_m,gn)for n in nodes))),add_m,add_f
 _is_dyn_loc=lambda n,bm,bf,_m=(lambda a:a),gn=("locals","vars"):_isa(n,_Ca)and not n.args and not n.keywords and((_isa(n.func,_N)and _bi_in(_m(n.func.id),bf))or(_isa(n.func,_At)and n.func.attr in gn and _isa(n.func.value,_N)and _bi_in(_m(n.func.value.id),bm)))
 def _nested_free(subs,bm,bf,cls_info=None,gbf=None):
@@ -134,7 +136,7 @@ def _nested_free(subs,bm,bf,cls_info=None,gbf=None):
     if gs_:
      dm_,df_,gpns=set(),set(),{_m(nm)for nm in _fn_param_names(sc.args)};pa_=(*sc.args.posonlyargs,*sc.args.args);d_p=[*((pa_[len(pa_)-len(sc.args.defaults):][i].arg,dv)for i,dv in enumerate(sc.args.defaults)),*((a.arg,dv)for a,dv in zip(sc.args.kwonlyargs,sc.args.kw_defaults)if dv is not None)];d_bf={_m(pn)for pn,dv in d_p if(_isa(dv,_N)and _m(dv.id)in gs_[1])or(_isa(dv,_At)and dv.attr=="globals" and _isa(dv.value,_N)and _m(dv.value.id)in gs_[0])};d_bm={_m(pn)for pn,dv in d_p if _isa(dv,_N)and _m(dv.id)in gs_[0]};gb0,gf0=(gs_[0]-gpns)|d_bm,(gs_[1]-gpns)|d_bf
      if any(id(n)in hids and _is_dyn_loc(n,(gs_[0],set(),set(),None),(gs_[1],set(),set(),None),_m,("globals",))for n in bnodes):dyn_l=True
-     gh,gam,gaf=_collect_bi([n for n in bnodes if id(n)not in hids],(gb0,set(),dm_,None),(gf0,set(),df_,None),chk_dyn=True,mi=_m,gn=("globals",));(gh and(dyn_l:=True));g_in=((gb0|gam)-dm_,(gf0|gaf)-df_)
+     gh,gam,gaf=_collect_bi([n for n in bnodes if id(n)not in hids],(gb0,set(),dm_,None),(gf0,set(),df_,None),chk_dyn=True,mi=_m,gn=("globals",),top_ids=({id(s)for s in sc.body}if _isa(sc.body,list)else None));(gh and(dyn_l:=True));g_in=((gb0|gam)-dm_,(gf0|gaf)-df_)
     [_emit(nm)for nm in gn if not _in_b(nm)];(io and any(id(n)in hids and _is_dyn_loc(n,bm,bf,_m)for n in bnodes)and(dyn_l:=True));[_emit(k)for n in bnodes if id(n)in oids and((_isa(n,_N)and _isa(n.ctx,_Ld)and not _in_b(k:=_norm_nm(n.id,ci),ex))or(_isa(n,ast.NamedExpr)and _isa(n.target,_N)and not _in_b(k:=_norm_nm(n.target.id,ci),ex)))]
     stk.append(("P",locs));stk.extend(("SS",ch,None,False,ci,g_in)for ch in reversed(inner)if id(ch)not in hids);stk.append(("FB",bnodes,hids,locs,ci));stk.append(("P",tps));stk.extend(("SS",ch,ex,io,ci,gs_)for ch in reversed(inner)if id(ch)in tids);stk.append(("FT",bnodes,tids,tps,ex,ci));stk.extend(("SS",ch,ex,io,ci,gs_)for ch in reversed(inner)if id(ch)in oids)
  return out,priv,dyn_l
