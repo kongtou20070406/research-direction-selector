@@ -1205,3 +1205,32 @@ def test_v66_astra_three_closures():
     assert not _ast("v66_3c_hdr.py", hdr + "def capture(snap=module_vars(), module_vars=1):\n    return snap['cfg'].epochs\nprint(capture())\n")[0]
 
 
+def test_v67_astra_three_closures():
+    # P1-A1: value-expression `return cfg.resume and (cfg := load_saved(...)) is not None and cfg.epochs > 0` catches unused --epochs (0 FN)
+    c_a1 = _ast("v67_a1.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int, default=10)\n    cfg = p.{_PA}()\n    return cfg.resume and (cfg := load_saved(cfg.resume)) is not None and cfg.epochs > 0\n")[0]
+    assert len(c_a1) == 1 and "`epochs`" in c_a1[0]["message"]
+    # P1-A2: nested `Or` after `And` rebind inherits hidden cfg binding (0 FN); sibling `Or` without prior rebind keeps 0 FP
+    c_a2 = _ast("v67_a2.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int, default=10)\n    cfg = p.{_PA}()\n    if cfg.resume and (cfg := load_saved(cfg.resume)) is not None and (cfg.debug or cfg.epochs > 0):\n        return True\n    return False\n")[0]
+    assert len(c_a2) == 1 and "`epochs`" in c_a2[0]["message"]
+    assert not _ast("v67_a2_fp.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int, default=10)\n    cfg = p.{_PA}()\n    if (cfg.resume and (cfg := load_saved(cfg.resume)) is not None) or cfg.epochs > 0:\n        return True\n    return False\n")[0]
+    # P1-B: `IfExp` with falsy `orelse` (`None`/`[]`) propagates truthy rebind into outer `if` (0 FN) while keeping `else` 0 FP
+    c_b1 = _ast("v67_b1.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int, default=10)\n    cfg = p.{_PA}()\n    if ((cfg := load_saved(cfg.resume)) if cfg.resume else None):\n        return cfg.epochs\n    return 0\n")[0]
+    assert len(c_b1) == 1 and "`epochs`" in c_b1[0]["message"]
+    c_b2 = _ast("v67_b2.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int, default=10)\n    cfg = p.{_PA}()\n    if not ((cfg := load_saved(cfg.resume)) if cfg.resume else []):\n        return 0\n    return cfg.epochs\n")[0]
+    assert len(c_b2) == 1 and "`epochs`" in c_b2[0]["message"]
+    c_b_isn = _ast("v67_b_isn.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int, default=10)\n    cfg = p.{_PA}()\n    if ((cfg := load_saved(cfg.resume)) if cfg.resume else None) is not None:\n        return cfg.epochs\n    return 0\n")[0]
+    assert len(c_b_isn) == 1 and "`epochs`" in c_b_isn[0]["message"]
+    c_b_is = _ast("v67_b_is.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int, default=10)\n    cfg = p.{_PA}()\n    if ((cfg := load_saved(cfg.resume)) if cfg.resume else None) is None:\n        return 0\n    return cfg.epochs\n")[0]
+    assert len(c_b_is) == 1 and "`epochs`" in c_b_is[0]["message"]
+    assert not _ast("v67_b3_fp.py", f"import argparse\ndef main(load_saved):\n    p = argparse.{_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int, default=10)\n    cfg = p.{_PA}()\n    if ((cfg := load_saved(cfg.resume)) if cfg.resume else None):\n        return 1\n    return cfg.epochs\n")[0]
+    # P1-C: default-arg callable `get_namespace=globals` (pos/kwonly/builtins.globals) degrades safely (0 FP); `get_namespace=dict` stays 0 FN
+    hdr_c = f"import argparse\np = argparse.{_P}(); p.{_AA}('--epochs', type=int, default=10)\ncfg = p.{_PA}()\n"
+    assert not _ast("v67_c1.py", hdr_c + "def read_epochs(get_namespace=globals):\n    return get_namespace()['cfg'].epochs\nprint(read_epochs())\n")[0]
+    assert not _ast("v67_c2.py", hdr_c + "def read_epochs(*, get_namespace=globals):\n    return get_namespace()['cfg'].epochs\nprint(read_epochs())\n")[0]
+    assert not _ast("v67_c3.py", "import builtins\n" + hdr_c + "def read_epochs(get_ns=builtins.globals):\n    return get_ns()['cfg'].epochs\nprint(read_epochs())\n")[0]
+    assert not _ast("v67_c4.py", hdr_c + "def read_epochs(ns=globals()):\n    return ns['cfg'].epochs\nprint(read_epochs())\n")[0]
+    c_c5 = _ast("v67_c5_fn.py", hdr_c + "def read_epochs(get_namespace=dict):\n    return get_namespace().get('epochs', 0)\nprint(read_epochs())\n")[0]
+    assert len(c_c5) == 1 and "`epochs`" in c_c5[0]["message"]
+
+
+
