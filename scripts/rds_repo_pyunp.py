@@ -1,10 +1,10 @@
 """Python AST unpacking & auth-header assignment analyzer (stdlib only; companion to rds_repo_pysec)."""
 from __future__ import annotations
 import ast, bisect, sys  # noqa: E401
-from pathlib import Path; from typing import Any; sys.dont_write_bytecode = True  # noqa: E401, E702
+from pathlib import Path; sys.dont_write_bytecode = True  # noqa: E401, E702
 if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path: sys.path.insert(0, _HERE)
 import rds_repo_scrub as _sc  # noqa: E402
-_isa, _env_set, _env_with, _merge_ev = isinstance, _sc._env_set, _sc._env_with, _sc._merge_ev
+_isa, _env_set, _env_with, _env_pop, _merge_ev = isinstance, _sc._env_set, _sc._env_with, _sc._env_pop, _sc._merge_ev
 _N, _T, _L, _S, _I, _BO, _NE, _SUB = ast.Name, ast.Tuple, ast.List, ast.Starred, ast.IfExp, ast.BoolOp, ast.NamedExpr, ast.Subscript
 
 
@@ -14,13 +14,13 @@ def _tgt_names(t):
         if _isa(x := st.pop(), _N): out.append(x.id)
         elif _isa(x, (_T, _L, _S)): st.extend(x.elts if not _isa(x, _S) else (x.value,))
     return out
-def scan_auth_assigns(order, ctx) -> None:
+def scan_auth_assigns(order, ctx):
     is_c, mix_n, tup_n, ch_map, has_ne = ctx["is_c"], ctx["mix_n"], ctx["tup_n"], ctx["ch_map"], ctx["has_ne"]
     _runs, _btv, _apply_ne, _bo_ck = ctx["runs"], ctx["btv"], ctx["apply_ne"], ctx["bo_ck"]
     _trunc_hit, _nfa_hit, _span_iv, hit_ivs = ctx["trunc_hit"], ctx["nfa_hit"], ctx["span_iv"], ctx["hit_ivs"]
-    is_test, redact_trunc = ctx["is_test"], ctx["redact_trunc"]
+    it, rt = ctx["is_test"], ctx["redact_trunc"]
     chk_a, ak_c, sub_c, sub_done, pb_c, flat_v, eq_c, sn_c, tail_memo, tail_bud = {}, {}, {}, set(), {}, {}, {}, {}, {}, [4096]
-    _run_fx = lambda it_, ev: ((_env_set(ev, it_[1], tv_) if (tv_ := _btv(it_[2], ev)) is not None else ev.pop(it_[1], None)) if (_isa(it_, tuple) and it_[0] == "BIND") else _apply_ne(it_, ev))
+    _run_fx = lambda it_, ev: ((_env_set(ev, it_[1], tv_) if (tv_ := _btv(it_[2], ev)) is not None else _env_pop(ev, it_[1])) if (_isa(it_, tuple) and it_[0] == "BIND") else _apply_ne(it_, ev))
     def _auth_k_envs(nd, init_env=None):
         if not (is_c.get(id(nd)) or id(nd) in mix_n): return [], False
         if (ak_k := (id(nd), frozenset(init_env.items()) if init_env else ())) not in ak_c: brs, tr, ts = _runs(nd, init_env); out, seen = [], set(); [seen.add(fk) or out.append(ev) for rs, _, ev, full_ok in brs if full_ok and rs and rs[0][3] in ("s", "b") and _sc._is_auth_key("".join(rs[0][0])) and (fk := frozenset(ev.items())) not in seen]; bs_k = ["".join(ch) for rs, _, _, _ in brs for ch, _, _, ct in rs if ct in ("s", "b")] + ts; ak_c[ak_k] = (out, tr and (any("authorization" in s.lower() or ("%" in s and "authorization" in _sc._unquote_mapped(s)[0].lower()) for s in bs_k) or _nfa_hit(nd, "key")))
@@ -39,7 +39,7 @@ def scan_auth_assigns(order, ctx) -> None:
         return tuple(ks)
     def _apply_tail(stail, ev_e):
         while stail is not None:
-            if len(stail) == 4: _, nm_, vn_, stail = stail; (_env_set(ev_e, nm_, tv_) if (tv_ := _btv(vn_, ev_e)) is not None else ev_e.pop(nm_, None)); continue
+            if len(stail) == 4: _, nm_, vn_, stail = stail; (_env_set(ev_e, nm_, tv_) if (tv_ := _btv(vn_, ev_e)) is not None else _env_pop(ev_e, nm_)); continue
             ve_, fx_, np_, ia_, ib_, exp_ev_, end_ev_, stail = stail
             if ev_e == exp_ev_: ev_e.clear(); ev_e.update(end_ev_); continue
             idx_p, path = ia_, []
@@ -52,15 +52,22 @@ def scan_auth_assigns(order, ctx) -> None:
                 if q_ < len(ve_) and id(ve_[q_]) in has_ne: _apply_ne(ve_[q_], ev_e)
                 idx_p += 1
             if path: fin_ev = dict(ev_e); [tail_memo.__setitem__(mk, fin_ev) for mk in path]
+    def _apply_lmod(ev_e, lmod, lclr):
+        if lclr: ev_e.clear(); return
+        if not lmod: return
+        ev_pre = dict(ev_e)
+        for k_, v_ in lmod.items():
+            rv_ = _btv(v_, ev_pre) if _isa(v_, ast.AST) else v_
+            _env_pop(ev_e, k_) if rv_ is None else _env_set(ev_e, k_, rv_)
     def _chk_auth(snodes, vnd, k_envs=None, sub_sl=None, k_trunc=False, base_env=None, sub_tail=None, lmod=None, lclr=False):
         if sub_sl is not None:
-            sc_k = (id(vnd), frozenset(base_env.items()) if base_env else (), _st_key(sub_tail), lclr, frozenset(lmod.items()) if (lmod and not lclr) else ())
-            if sc_k not in sub_c: brs, tr, ts = _runs(vnd, base_env); sub_c[sc_k] = ([(bi, (ev_e := dict(ev_v), _apply_tail(sub_tail, ev_e), (ev_e.clear() if lclr else ([(ev_e.pop(k_, None) if v_ is None else _env_set(ev_e, k_, v_)) for k_, v_ in lmod.items()] if lmod else None)))[0], rs[0][1]) for bi, (rs, lok, ev_v, _) in enumerate(brs) if lok and rs and rs[0][3] in ("s", "b") and _sc._buf_has_secret(["Authorization: ", *rs[0][0]], is_test=is_test)], tr, _trunc_hit(vnd, True, brs, ts) if tr else False)
-            matches, tr, th = sub_c[sc_k]; hit = th; [(hit := True, ((sub_done.add((sc_k, bi)), hit_ivs.update(_span_iv(s) for s in nds_b)) if (sc_k, bi) not in sub_done else None)) for bi, ev_v, nds_b in matches if (ke_s := _auth_k_envs(sub_sl, ev_v))[0] or (ke_s[1] and redact_trunc)]
+            sc_k = (id(vnd), frozenset(base_env.items()) if base_env else (), _st_key(sub_tail), lclr, tuple((k, id(v) if _isa(v, ast.AST) else v) for k, v in sorted(lmod.items())) if (lmod and not lclr) else ())
+            if sc_k not in sub_c: brs, tr, ts = _runs(vnd, base_env); sub_c[sc_k] = ([(bi, (ev_e := dict(ev_v), _apply_tail(sub_tail, ev_e), _apply_lmod(ev_e, lmod, lclr))[0], rs[0][1]) for bi, (rs, lok, ev_v, _) in enumerate(brs) if lok and rs and rs[0][3] in ("s", "b") and _sc._buf_has_secret(["Authorization: ", *rs[0][0]], is_test=it)], tr, _trunc_hit(vnd, True, brs, ts) if tr else False)
+            matches, tr, th = sub_c[sc_k]; hit = th; [(hit := True, ((sub_done.add((sc_k, bi)), hit_ivs.update(_span_iv(s) for s in nds_b)) if (sc_k, bi) not in sub_done else None)) for bi, ev_v, nds_b in matches if (ke_s := _auth_k_envs(sub_sl, ev_v))[0] or (ke_s[1] and rt)]
             (hit_ivs.add(_span_iv(vnd)) if th else None); (hit_ivs.update(_span_iv(s) for s in snodes if hasattr(s, "lineno")) if hit else None); return
         any_h, bev = False, base_env or {}
-        for ke in (([m for ke0 in (k_envs or ()) if (m := _merge_ev(bev, ke0)) is not None] + ([bev] if (k_trunc and redact_trunc) else [])) if k_envs is not None else [bev]):
-            if (ck := (id(vnd), frozenset(ke.items()))) not in chk_a: hit, (brs, tr, ts) = False, _runs(vnd, ke); [((hit := True), hit_ivs.update(_span_iv(s) for s in rs[0][1])) for rs, lok, _, _ in brs if lok and rs and rs[0][3] in ("s", "b") and _sc._buf_has_secret(["Authorization: ", *rs[0][0]], is_test=is_test)]; (((hit := True), hit_ivs.add(_span_iv(vnd))) if (tr and _trunc_hit(vnd, True, brs, ts)) else None); chk_a[ck] = hit
+        for ke in (([m for ke0 in (k_envs or ()) if (m := _merge_ev(bev, ke0)) is not None] + ([bev] if (k_trunc and rt) else [])) if k_envs is not None else [bev]):
+            if (ck := (id(vnd), frozenset(ke.items()))) not in chk_a: hit, (brs, tr, ts) = False, _runs(vnd, ke); [((hit := True), hit_ivs.update(_span_iv(s) for s in rs[0][1])) for rs, lok, _, _ in brs if lok and rs and rs[0][3] in ("s", "b") and _sc._buf_has_secret(["Authorization: ", *rs[0][0]], is_test=it)]; (((hit := True), hit_ivs.add(_span_iv(vnd))) if (tr and _trunc_hit(vnd, True, brs, ts)) else None); chk_a[ck] = hit
             any_h = any_h or chk_a[ck]
         if any_h: hit_ivs.update(_span_iv(s) for s in snodes if hasattr(s, "lineno"))
     def _fv_elts(v):
@@ -87,9 +94,9 @@ def scan_auth_assigns(order, ctx) -> None:
         while _isa(ve_, _NE): ve_ = ve_.value
         if _isa(ve_, _I) and (bt_ := _btv(ve_.test, pe_ or {})) is not None: ve_ = ve_.body if bt_ else ve_.orelse
         if _isa(te_, _N):
-            if no_ne and st_tv is None and _isa(ve_, _N) and ve_.id == te_.id: cur_lm.pop(te_.id, None); return
             tv_ = st_tv if st_tv is not None else (True if (direct_str_truthy and _isa(ve_, ast.AST) and (is_c.get(id(ve_)) == "s" or id(ve_) in mix_n)) else (_btv(ve_, pe_ or {}) if _isa(ve_, ast.AST) else None))
-            if te_.id in cur_lm or len(cur_lm) < 32: cur_lm[te_.id] = tv_
+            val_s = ve_ if (tv_ is None and no_ne and st_tv is None and not direct_str_truthy and _isa(ve_, ast.AST)) else tv_
+            if te_.id in cur_lm or len(cur_lm) < 32: cur_lm[te_.id] = val_s
             else: clr[0] = True; cur_lm.clear()
         elif _isa(te_, _S): _ulhs_into(te_.value, None, pe_, cur_lm, clr, st_tv=st_tv)
         elif _isa(te_, (_T, _L)) and _isa(ve_, (_T, _L)):
@@ -136,7 +143,7 @@ def scan_auth_assigns(order, ctx) -> None:
         st, b_cnt, p_tr, v0_clean = [(t0, v0, None, 0, 0, None, None, None, None, True, None, None, init_lm, init_clr)], 1, False, (id(v0) not in has_ne)
         while st:
             t, v, ve, lo, hi, va, vc, fx, ne_pos, exl, pev, stail, lmod, lclr = st.pop()
-            if (ke_tr := _atgt_envs(t))[0] or (ke_tr[1] and redact_trunc): (_chk_auth([t], v, ke_tr[0], sub_sl=(t.slice if _isa(t, _SUB) else None), k_trunc=ke_tr[1], base_env=pev, sub_tail=stail, lmod=lmod, lclr=lclr) if v is not None else None); continue
+            if (ke_tr := _atgt_envs(t))[0] or (ke_tr[1] and rt): (_chk_auth([t], v, ke_tr[0], sub_sl=(t.slice if _isa(t, _SUB) else None), k_trunc=ke_tr[1], base_env=pev, sub_tail=stail, lmod=lmod, lclr=lclr) if v is not None else None); continue
             while v is not None and _isa(v, _NE): stail = (("BIND", v.target.id, v.value, stail) if (id(t) in has_asub and _isa(v.target, _N)) else stail); v = v.value
             if _isa(t, (_T, _L)) and ve is None and _isa(v, (_I, _BO)) and id(v) in tup_n: b_l, tr_b = _pair_br(v, pev); p_tr = p_tr or tr_b; [(st.append((t, bc, None, 0, 0, None, None, None, None, True, be, stail, lmod, lclr)), (b_cnt := b_cnt + 1)) if b_cnt < 32 else (p_tr := True) for bc, be in b_l]; continue
             if not _isa(t, (_T, _L)) or (ve is None and not _isa(v, (_T, _L))): continue
@@ -161,7 +168,7 @@ def scan_auth_assigns(order, ctx) -> None:
             _tl = lambda q, e_: (ve, fx, ne_pos, ia, np1, _post_ev(q), sn_post[-1], stail) if (id(e_) in has_asub and np0 < np1 and q + 1 <= hi and (ia := bisect.bisect_left(ne_pos, q + 1, np0, np1)) < np1) else stail
             cur_lm, lm_clr = (dict(lmod) if (any_sub and lmod and not lclr) else ({} if any_sub else None)), [lclr]
             _lm_s = lambda e_: (dict(cur_lm) if (cur_lm and not lm_clr[0] and id(e_) in has_asub) else None, lm_clr[0] if id(e_) in has_asub else False)
-            def _pe(e_: ast.AST, v_: ast.AST | None, ev_: dict[str, bool] | None, tl_: Any) -> None:
+            def _pe(e_, v_, ev_, tl_):
                 if id(e_) in has_atgt and v_ is not None: st.append((e_, v_, None, 0, 0, None, None, None, None, True, ev_, tl_, *_lm_s(e_)))
                 if any_sub: _ulhs_into(e_, v_, ev_, cur_lm, lm_clr, no_ne=v0_clean)
             if i0 == i1 and not ti and nt == m: [_pe(e, ve[lo + j], _pev(lo + j), _tl(lo + j, e)) for j, e in enumerate(te)]
@@ -184,9 +191,9 @@ def scan_auth_assigns(order, ctx) -> None:
     for nd in order:
         if _isa(nd, ast.Assign):
             if len(nd.targets) > 1 and any(id(t) in has_asub for t in nd.targets):
-                alm: dict[str, bool | None] = {}; aclr, has_direct_sub = [False], any(_isa(ot, _SUB) for ot in nd.targets)
+                alm = {}; aclr, has_direct_sub = [False], any(_isa(ot, _SUB) for ot in nd.targets)
                 for t in nd.targets: _pair_assign(t, nd.value, dict(alm) if (alm and not aclr[0]) else None, aclr[0]); _ulhs_into(t, nd.value, {}, alm, aclr, direct_str_truthy=has_direct_sub, no_ne=(id(nd.value) not in has_ne))
             else: [_pair_assign(t, nd.value) for t in nd.targets]
-        elif (_isa(nd, (ast.AnnAssign, _NE)) and nd.value is not None and ((ke_tr := _atgt_envs(nd.target))[0] or (ke_tr[1] and redact_trunc))) or (_isa(nd, ast.keyword) and nd.arg and _sc._AUTH_KEY_RE.search(nd.arg) and (ke_tr := ([{}], False))): tgt = nd.target if hasattr(nd, "target") else nd; _chk_auth([tgt], nd.value, ke_tr[0], sub_sl=(tgt.slice if _isa(tgt, _SUB) else None), k_trunc=ke_tr[1])
-        elif _isa(nd, ast.Dict) or (_isa(nd, (_T, _L)) and len(nd.elts) == 2): [_chk_auth([k], v, ke_tr[0], k_trunc=ke_tr[1]) for k, v in (zip(nd.keys, nd.values) if _isa(nd, ast.Dict) else [(nd.elts[0], nd.elts[1])]) if k is not None and ((ke_tr := _auth_k_envs(k))[0] or (ke_tr[1] and redact_trunc))]
+        elif (_isa(nd, (ast.AnnAssign, _NE)) and nd.value is not None and ((ke_tr := _atgt_envs(nd.target))[0] or (ke_tr[1] and rt))) or (_isa(nd, ast.keyword) and nd.arg and _sc._AUTH_KEY_RE.search(nd.arg) and (ke_tr := ([{}], False))): tgt = nd.target if hasattr(nd, "target") else nd; _chk_auth([tgt], nd.value, ke_tr[0], sub_sl=(tgt.slice if _isa(tgt, _SUB) else None), k_trunc=ke_tr[1])
+        elif _isa(nd, ast.Dict) or (_isa(nd, (_T, _L)) and len(nd.elts) == 2): [_chk_auth([k], v, ke_tr[0], k_trunc=ke_tr[1]) for k, v in (zip(nd.keys, nd.values) if _isa(nd, ast.Dict) else [(nd.elts[0], nd.elts[1])]) if k is not None and ((ke_tr := _auth_k_envs(k))[0] or (ke_tr[1] and rt))]
         elif _isa(nd, ast.arguments): pos = [*nd.posonlyargs, *nd.args]; [_chk_auth([a], d) for a, d in (*zip(pos[len(pos) - len(nd.defaults) :], nd.defaults), *zip(nd.kwonlyargs, nd.kw_defaults)) if d is not None and _sc._AUTH_KEY_RE.search(a.arg)]

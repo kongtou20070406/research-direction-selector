@@ -1,6 +1,6 @@
 """v8.28.2 audit v33-v41 regressions + linear scaling."""
 from __future__ import annotations
-import ast, builtins, io, json, re, subprocess, sys, time, tokenize, tracemalloc  # noqa: E401
+import ast, builtins, gc, io, json, re, subprocess, sys, time, tokenize, tracemalloc  # noqa: E401
 from pathlib import Path
 import pytest
 
@@ -36,7 +36,7 @@ def _lin(mp, fn, ns, *, ms_=2.35, r4=6.0):
     fn(ns[0]); t0 = time.perf_counter(); fn(ns[2]); dt = time.perf_counter() - t0
     pks = []
     for n in ns:
-        tracemalloc.start()
+        gc.collect(); tracemalloc.start()
         try: fn(n); _, pk_ = tracemalloc.get_traced_memory()
         finally: tracemalloc.stop()
         pks.append(pk_)
@@ -341,3 +341,44 @@ def test_v43_p1_regressions_and_scaling(monkeypatch, tmp_path):
     _lin(monkeypatch, lambda n: sc.iter_md_links("[x](a)" * n), (128, 256, 512))
     _lin(monkeypatch, lambda n: sc.iter_md_links("![" * n + "[x](a)" * n), (128, 256, 512))
     _lin(monkeypatch, lambda n: _ast("px.py", f"from argparse import {_P}\ndef f():\n    p = {_P}(prefix_chars={'+' * n + '-'!r}, conflict_handler='resolve')\n" + f"    p.{_AA}('--x')\n" * n + f"    ns = p.{_PA}([])\n"), (32, 64, 128))
+
+
+def test_v44_p1_regressions_and_deep_link_cache(monkeypatch, tmp_path):
+    hk, bp, tok = "Authoriz" + "ation", "Be" + "arer ", "AbCd"
+    # P1-01: compile(dont_inherit=True) allows walrus annotation without file-level future annotations
+    r1 = tmp_path / "p01"; _wr(r1 / "ok.py", "def f(x: (T := int)):\n    return x\n"); _wr(r1 / "bad.py", "return 1\n")
+    assert sorted((d["path"], d["code"]) for d in au.run_repo_audit(r1)["confirmed"]) == [("bad.py", "PYTHON-SYNTAX-ERROR")]
+    # P1-02: _ScrubParser._print_message handles surrogate prog & help/error on strict UTF-8
+    ap = au._ScrubParser(prog="audit\udcff")
+    for txt in (ap.format_help(), "audit\udcff: error: bad\n"):
+        buf = io.StringIO(); ap._print_message(txt, buf); buf.getvalue().encode("utf-8", "strict")
+    # P1-03..05: finally early-return preservation, break+else dual-kill, loop fixed-point reachability + elif reachability
+    pre = f"import argparse\ndef main(flag):\n    p = argparse.{_P}(); p.{_AA}('--width')\n"
+    r3 = tmp_path / "p03"
+    for fn, b in (
+        ("fin.py", f"    ns = p.{_PA}()\n    try:\n        if flag: return 0\n        ns = argparse.Namespace(width=9)\n    finally:\n        print(ns.width)\n"),
+        ("be_kill.py", f"    ns = p.{_PA}()\n    for w in flag:\n        ns = argparse.Namespace(width=w); break\n    else:\n        ns = argparse.Namespace(width=0)\n    return ns.width\n"),
+        ("be_tgt.py", f"    ns = p.{_PA}()\n    for ns in flag:\n        break\n    else:\n        ns = argparse.Namespace(width=0)\n    return ns.width\n"),
+        ("be_keep.py", f"    ns = p.{_PA}()\n    for w in flag:\n        break\n    else:\n        ns = argparse.Namespace(width=0)\n    return ns.width\n"),
+        ("lp_dead.py", f"    while flag:\n        if False: ns = p.{_PA}()\n        break\n"),
+        ("lp_elif.py", f"    ns = p.{_PA}()\n    a = None\n    for _ in range(2):\n        if flag: pass\n        elif True: a = ns\n    return a.width\n"),
+    ): _wr(r3 / fn, pre + b)
+    assert sorted((d["path"], d["code"]) for d in au.run_repo_audit(r3)["confirmed"]) == [("be_kill.py", "UNUSED-ARGPARSE-FLAG"), ("be_tgt.py", "UNUSED-ARGPARSE-FLAG")]
+    # P1-06 & P1-07: pure Compare branch correlation & unpacking boolean negation `flag = not flag`
+    assert not sc.secret_lines_in_text(f'def f(x):\n    return ("Be" + "ar" if x is None else "Post") + ("!" if x is None else "er " + "1" * 12)\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def f(x):\n    return ("Be" + "ar" if x is None else "Post") + ("er " + "1" * 12 if x is None else "!")\n', redact_trunc=False) == {2}
+    assert not sc.secret_lines_in_text(f'def f(flag):\n    h = {{}}\n    flag, h["{hk}" if flag else "X"] = (not flag, "{bp}{tok}" if flag else "ok")\n    return h\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def f(flag):\n    h = {{}}\n    flag, h["{hk}" if not flag else "X"] = (not flag, "{bp}{tok}" if flag else "ok")\n    return h\n', redact_trunc=False) == {3}
+    # P1-08..11: thematic breaks, strict html5 entities, HTML Type 6 div block, container-scoped list <pre>
+    rm = tmp_path / "md44"; _wr(rm / "a&copycat;.md", "ok\n"); _wr(rm / "a&b.md", "ok\n")
+    _wr(rm / "README.md", "[one\n***\ntwo](g0.md)\n\n[one\n___\ntwo](g1.md)\n\n[one\n- - -\ntwo](g2.md)\n\n[x](a&copycat;.md)\n[x](a&amp;b.md)\n\n<div>\n[x](skip_div.md)\n</div>\n\n- <pre>\n\n[x](after_list_pre.md)\n")
+    got_m = [(d["line"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(rm)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    assert got_m == [(22, "after_list_pre.md")], got_m
+    # P1-12: deep directory repeated/distinct links cache keeps lstat calls O(d + m), never O(d * m)
+    rd = tmp_path / "deep44"; cur = rd
+    for _ in range(30): cur = cur / "a"
+    _wr(cur / "ok.md", "ok\n"); _wr(cur / "README.md", "[x](ok.md)\n" * 60)
+    calls, orig = [0], sc.is_link_or_junction
+    monkeypatch.setattr(sc, "is_link_or_junction", lambda p, **kw: (calls.__setitem__(0, calls[0] + 1), orig(p, **kw))[1])
+    rep_d = au.run_repo_audit(rd); monkeypatch.undo()
+    assert rep_d["ok"] and calls[0] < 180, calls[0]
