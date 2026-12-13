@@ -4,7 +4,7 @@ import ast, bisect, sys  # noqa: E401
 from pathlib import Path; sys.dont_write_bytecode = True  # noqa: E401, E702
 if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path: sys.path.insert(0, _HERE)
 import rds_repo_scrub as _sc  # noqa: E402
-_isa, _env_set, _env_with, _env_pop, _merge_ev = isinstance, _sc._env_set, _sc._env_with, _sc._env_pop, _sc._merge_ev
+_isa, _env_set, _env_mut, _env_with, _env_pop, _merge_ev = isinstance, _sc._env_set, _sc._env_mut, _sc._env_with, _sc._env_pop, _sc._merge_ev
 _N, _T, _L, _S, _I, _BO, _NE, _SUB = ast.Name, ast.Tuple, ast.List, ast.Starred, ast.IfExp, ast.BoolOp, ast.NamedExpr, ast.Subscript
 
 
@@ -20,7 +20,7 @@ def scan_auth_assigns(order, ctx):
     _trunc_hit, _nfa_hit, _span_iv, hit_ivs = ctx["trunc_hit"], ctx["nfa_hit"], ctx["span_iv"], ctx["hit_ivs"]
     it, rt = ctx["is_test"], ctx["redact_trunc"]
     chk_a, ak_c, sub_c, sub_done, pb_c, flat_v, eq_c, sn_c, tail_memo, tail_bud = {}, {}, {}, set(), {}, {}, {}, {}, {}, [4096]
-    _run_fx = lambda it_, ev: ((_env_set(ev, it_[1], tv_) if (tv_ := _btv(it_[2], ev)) is not None else _env_pop(ev, it_[1])) if (_isa(it_, tuple) and it_[0] == "BIND") else _apply_ne(it_, ev))
+    _run_fx = lambda it_, ev: ((None if (_isa(it_[2], _N) and it_[2].id == it_[1]) else (_env_mut(ev, it_[1], tv_) if (tv_ := _btv(it_[2], ev)) is not None else _env_pop(ev, it_[1]))) if (_isa(it_, tuple) and it_[0] == "BIND") else _apply_ne(it_, ev))
     def _auth_k_envs(nd, init_env=None):
         if not (is_c.get(id(nd)) or id(nd) in mix_n): return [], False
         if (ak_k := (id(nd), frozenset(init_env.items()) if init_env else ())) not in ak_c: brs, tr, ts = _runs(nd, init_env); out, seen = [], set(); [seen.add(fk) or out.append(ev) for rs, _, ev, full_ok in brs if full_ok and rs and rs[0][3] in ("s", "b") and _sc._is_auth_key("".join(rs[0][0])) and (fk := frozenset(ev.items())) not in seen]; bs_k = ["".join(ch) for rs, _, _, _ in brs for ch, _, _, ct in rs if ct in ("s", "b")] + ts; ak_c[ak_k] = (out, tr and (any("authorization" in s.lower() or ("%" in s and "authorization" in _sc._unquote_mapped(s)[0].lower()) for s in bs_k) or _nfa_hit(nd, "key")))
@@ -39,7 +39,7 @@ def scan_auth_assigns(order, ctx):
         return tuple(ks)
     def _apply_tail(stail, ev_e):
         while stail is not None:
-            if len(stail) == 4: _, nm_, vn_, stail = stail; (_env_set(ev_e, nm_, tv_) if (tv_ := _btv(vn_, ev_e)) is not None else _env_pop(ev_e, nm_)); continue
+            if len(stail) == 4: _, nm_, vn_, stail = stail; (None if (_isa(vn_, _N) and vn_.id == nm_) else (_env_mut(ev_e, nm_, tv_) if (tv_ := _btv(vn_, ev_e)) is not None else _env_pop(ev_e, nm_))); continue
             ve_, fx_, np_, ia_, ib_, exp_ev_, end_ev_, stail = stail
             if ev_e == exp_ev_: ev_e.clear(); ev_e.update(end_ev_); continue
             idx_p, path = ia_, []
@@ -57,8 +57,9 @@ def scan_auth_assigns(order, ctx):
         if not lmod: return
         ev_pre = dict(ev_e)
         for k_, v_ in lmod.items():
+            if _isa(v_, _N) and v_.id == k_: continue
             rv_ = _btv(v_, ev_pre) if _isa(v_, ast.AST) else v_
-            _env_pop(ev_e, k_) if rv_ is None else _env_set(ev_e, k_, rv_)
+            _env_pop(ev_e, k_) if rv_ is None else _env_mut(ev_e, k_, rv_)
     def _chk_auth(snodes, vnd, k_envs=None, sub_sl=None, k_trunc=False, base_env=None, sub_tail=None, lmod=None, lclr=False):
         if sub_sl is not None:
             sc_k = (id(vnd), frozenset(base_env.items()) if base_env else (), _st_key(sub_tail), lclr, tuple((k, id(v) if _isa(v, ast.AST) else v) for k, v in sorted(lmod.items())) if (lmod and not lclr) else ())

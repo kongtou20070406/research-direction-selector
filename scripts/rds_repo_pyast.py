@@ -89,17 +89,20 @@ def _scan_python_ast(rel, text, *, raw_bytes=None, is_test, soft_lines, max_line
     except (RecursionError, ValueError, MemoryError, UnicodeError, LookupError) as exc: return conf, susp, imps, top_funcs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
     mod_bm, mod_bf, md_m, md_f = set(), {"locals", "vars"}, set(), set(); _collect_bi(tree.body, (set(), mod_bm, md_m), (set(), mod_bf, md_f)); mod_bm -= md_m; mod_bf -= md_f
     top_funcs = [(nd.name, _sp_pos(nd.lineno, nd.col_offset), len(nd.args.args) + len(nd.args.kwonlyargs), _fn_structural_tokens(nd)) for nd in tree.body if _isa(nd, (ast.FunctionDef, ast.AsyncFunctionDef)) and not is_test and not in_snapshot and not nd.name.startswith("_") and nd.name not in _GENERIC_FN_NAMES and ((getattr(nd, "end_lineno", nd.lineno) or nd.lineno) - nd.lineno) >= 6]
-    fns = []
-    for node in ast.walk(tree):
-        if _isa(node, (ast.FunctionDef, ast.AsyncFunctionDef)): fns.append(node)
-        elif _isa(node, ast.Import): imps.extend(s for a in node.names if (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
-        elif _isa(node, ast.ImportFrom):
-            if node.module and (s := node.module.split(".")[0]) in repo_stems and s != Path(rel).stem: imps.append(s)
-            elif not node.module and node.level: imps.extend(s for a in node.names if a.name != "*" and (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
-        elif _isa(node, ast.ExceptHandler) and not is_test and _is_broad_exc(node.type) and len(node.body) == 1 and (_isa(node.body[0], ast.Pass) or (_isa(node.body[0], ast.Expr) and _isa(node.body[0].value, ast.Constant))): susp.append(_f("SWALLOWED-EXCEPT", rel, _sp_pos(node.lineno, node.col_offset), "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"))
+    fns, fn_cls, st_c = [], {}, [(tree, "")]
+    while st_c:
+        nd_, cn_ = st_c.pop()
+        if _isa(nd_, (ast.FunctionDef, ast.AsyncFunctionDef)): fns.append(nd_); fn_cls[id(nd_)] = cn_
+        elif _isa(nd_, ast.Import): imps.extend(s for a in nd_.names if (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
+        elif _isa(nd_, ast.ImportFrom):
+            if nd_.module and (s := nd_.module.split(".")[0]) in repo_stems and s != Path(rel).stem: imps.append(s)
+            elif not nd_.module and nd_.level: imps.extend(s for a in nd_.names if a.name != "*" and (s := a.name.split(".")[0]) in repo_stems and s != Path(rel).stem)
+        elif _isa(nd_, ast.ExceptHandler) and not is_test and _is_broad_exc(nd_.type) and len(nd_.body) == 1 and (_isa(nd_.body[0], ast.Pass) or (_isa(nd_.body[0], ast.Expr) and _isa(nd_.body[0].value, ast.Constant))): susp.append(_f("SWALLOWED-EXCEPT", rel, _sp_pos(nd_.lineno, nd_.col_offset), "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"))
+        nc_ = nd_.name.lstrip("_") if _isa(nd_, ast.ClassDef) else cn_
+        st_c.extend((ch, nc_) for ch in ast.iter_child_nodes(nd_))
     eff_sec = _sc.secret_lines_in_text(text, is_test=False) if sec_lines is None else sec_lines
     ln_idx, sec_sorted = (eff_idx or _sc.line_index(text), sorted(eff_sec)) if eff_sec else (eff_idx, None)
-    if not is_test: conf.extend(_parg.scan_unused_argparse(rel, text, fns, mod_bm, mod_bf, eff_sec, ln_idx, sec_sorted, _sp_pos, (_walk_scope, _tgt_names, _collect_bi, _nested_free)))
+    if not is_test: conf.extend(_parg.scan_unused_argparse(rel, text, fns, mod_bm, mod_bf, eff_sec, ln_idx, sec_sorted, _sp_pos, (_walk_scope, _tgt_names, _collect_bi, _nested_free, fn_cls)))
     if any(h in rel.lower() for h in _PARITY_FILE_HINTS):
         for fn in fns:
             if not any(k in (low_fn := fn.name.lower()) for k in ("parity", "causal", "blind", "grad", "backward")): continue

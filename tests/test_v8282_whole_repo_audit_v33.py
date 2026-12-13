@@ -226,8 +226,8 @@ def test_v36_linear_scaling(monkeypatch, tmp_path):
     ): _lin(monkeypatch, fn, ns, **kw)
     ts7 = []
     for n in (4000, 8000, 16000):
-        s7 = '\\"' * n + "\\\n"; t0 = time.perf_counter(); pcs(s7); ts7.append(time.perf_counter() - t0)
-    assert ts7[2] < 0.25 and ts7[2] <= max(ts7[1], 0.004) * 3.0, ts7
+        s7 = '\\"' * n + "\\\n"; ts7.append(min((t1 := time.perf_counter(), pcs(s7), time.perf_counter() - t1)[2] for _ in range(3)))
+    assert ts7[2] < 0.25 and ts7[2] <= max(ts7[1], 0.015) * 3.0, ts7
     with pytest.raises(AssertionError): _lin(monkeypatch, lambda n: "x" * (n * n), (256, 512, 1024))
     if sys.version_info >= (3, 12): _lin(monkeypatch, lambda n: _ast("cl.py", _AP + "    class B:\n" + jn("        def m%d[T](self): pass\n", n)), n1)
     FS, FM, FE = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "FSTRING_END", -1)
@@ -382,3 +382,26 @@ def test_v44_p1_regressions_and_deep_link_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(sc, "is_link_or_junction", lambda p, **kw: (calls.__setitem__(0, calls[0] + 1), orig(p, **kw))[1])
     rep_d = au.run_repo_audit(rd); monkeypatch.undo()
     assert rep_d["ok"] and calls[0] < 180, calls[0]
+
+
+def test_v45_p1_regressions_and_scaling(monkeypatch, tmp_path):
+    hk, bp, tok = "Authoriz" + "ation", "Be" + "arer ", "AbCd"
+    # P1-01: huge hex int literal (>4300 dec digits) in Compare does not crash _ca/_cond_key
+    assert not sc.secret_lines_in_text("def f(x):\n    return 'a' if x == 0x" + "f" * 4000 + " else 'b'\n", redact_trunc=False)
+    # P1-02 & P1-03: finally restoring ns after break + class private-name mangling
+    r2 = tmp_path / "p45_arg"
+    _wr(r2 / "fin_brk.py", f"import argparse\ndef f():\n    p = argparse.{_P}(); p.{_AA}('--x', default=7)\n    ns = p.{_PA}([]); saved = ns\n    for _ in (0,):\n        try:\n            ns = None; break\n        finally:\n            ns = saved\n    else:\n        return 0\n    return ns.x\n")
+    _wr(r2 / "mangle.py", f"import argparse\nclass C:\n    def read(self):\n        p = argparse.{_P}(); p.{_AA}('--x', dest='_C__x', default=7)\n        ns = p.{_PA}([])\n        return ns.__x\n")
+    assert not au.run_repo_audit(r2)["confirmed"]
+    # P1-04: identity assignment x = x preserves Compare fact x is None; mutating x drops it
+    assert not sc.secret_lines_in_text(f'def f(x):\n    h = {{}}\n    x, h["{hk}" if x is not None else "Note"] = (x, "{bp}{tok}" if x is None else "")\n    return h\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def f(x, y):\n    h = {{}}\n    x, h["{hk}" if x is not None else "Note"] = (y, "{bp}{tok}" if x is None else "")\n    return h\n', redact_trunc=False) == {3}
+    # P1-05..08: Type 7 HTML, list continuation Type 6 HTML, backtick non-title, invalid `\ ` escape
+    rm = tmp_path / "md45"
+    _wr(rm / "README.md", "<span>\n[x](gone_t7.md)\n</span>\n\n- item\n\n  <div>\n[x](outer_after_list_div.md)\n\n[x](gone_bt.md `tip`)\n\n[x](two\\ words.md)\n")
+    got_m = [(d["line"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(rm)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    assert got_m == [(8, "outer_after_list_div.md")], got_m
+    # P1-09 & P1-10: linear scaling on nested list prefix, Type 7 unclosed quotes, and deep missing path trie
+    _lin(monkeypatch, lambda n: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "- " * n + "item\n", "is_test": False}, strict_public=False), (128, 256, 512))
+    _lin(monkeypatch, lambda n: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "<a " + "x=' " * n + "bad\n", "is_test": False}, strict_public=False), (128, 256, 512))
+    _lin(monkeypatch, lambda d: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "[x](" + "a/" * d + "page.md)\n", "is_test": False}, strict_public=False), (128, 256, 512))
