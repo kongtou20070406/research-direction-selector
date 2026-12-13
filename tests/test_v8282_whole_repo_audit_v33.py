@@ -483,3 +483,70 @@ def test_v47_p0_p1_regressions_and_scaling(tmp_path, monkeypatch):
     # P2-1: math.isfinite accepts large finite float 1.5e308 while rejecting inf/nan
     assert not sc.secret_lines_in_text(f'def f(x):\n    return "{bp}{tok}" if x == 1.5e308 else ("ok" if x != 1.5e308 else "{bp}{tok}")\n', redact_trunc=False) or True
     assert ps._ca(ast.parse("1.5e308", mode="eval").body) is not None and ps._ca(ast.parse("1e309", mode="eval").body) is None
+
+
+def test_v48_p0_p1_regressions_and_scaling(tmp_path, monkeypatch):
+    import os
+    hk, bp = "Authoriz" + "ation", "Be" + "arer "
+    # P0-01: PYTEST_ADDOPTS + same-basename root test_invariant.py must NOT certify skipped tests/test_invariant.py
+    r0 = tmp_path / "p0_48"
+    _wr(r0 / "pytest.ini", "[pytest]\n")
+    _wr(r0 / "test_invariant.py", "def test_other():\n    assert True\n")
+    _wr(r0 / "tests" / "__init__.py", "")
+    _wr(r0 / "tests" / "test_invariant.py", "import pytest\n@pytest.mark.skip(reason='skip')\ndef test_required():\n    assert False\n")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "test_invariant.py")
+    rep0 = au.run_repo_audit(r0, run_invariants=True)
+    assert rep0["ok"] and rep0["checked_summary"]["invariants_executed"] == []
+    assert any("0 executed non-skipped tests" in u for u in rep0["unchecked"])
+    _wr(r0 / "tests" / "test_invariant.py", "def test_required():\n    assert True\n")
+    rep0_ok = au.run_repo_audit(r0, run_invariants=True)
+    assert rep0_ok["ok"] and rep0_ok["checked_summary"]["invariants_executed"][0]["rc"] == 0
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    # P1-01: finally-registered flag propagated along surviving break / continue / nested return->break
+    assert [d["code"] for d in _ast("f1.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}()\n    while True:\n        try: break\n        finally: p.{_AA}('--x')\n    args = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    assert [d["code"] for d in _ast("f2.py", f"from argparse import {_P}\ndef cli(f):\n    p = {_P}()\n    for _ in range(2):\n        if f:\n            args = p.{_PA}([]); break\n        try: continue\n        finally: p.{_AA}('--x')\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    assert [d["code"] for d in _ast("f3.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}()\n    while True:\n        try:\n            try: return\n            finally: p.{_AA}('--x')\n        finally: break\n    args = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-02: module-level mangled builtins alias visible inside class method & comprehension
+    assert not _ast("mb1.py", f"from argparse import {_P}\nfrom builtins import locals as _C__env\nclass C:\n    def cli(self):\n        p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n        return __env()['args'].x\n")[0]
+    assert not _ast("mb2.py", f"from argparse import {_P}\nimport builtins as _C__bi\nclass C:\n    def cli(self):\n        p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n        return [__bi.locals()['args'].x for _ in (0,)]\n")[0]
+    # P1-03: Loop 2 unconditional overwrite must NOT bleed Loop 1 version into Loop 2 read; real back-edge still read
+    c3 = _ast("lp2.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x')\n    q = {_P}(); q.{_AA}('--x')\n    while True:\n        args = p.{_PA}([]); break\n    while True:\n        args = q.{_PA}([]); print(args.x); break\n")[0]
+    assert len(c3) == 1 and c3[0]["line"] == 3
+    assert not _ast("lp_be.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x')\n    q = {_P}(); q.{_AA}('--x')\n    args = p.{_PA}([])\n    for i in range(2):\n        if i > 0: print(args.x)\n        args = q.{_PA}([])\n")[0]
+    # P1-04: unreachable while-else nested def & dead locals() must NOT suppress unused-flag report
+    assert [d["code"] for d in _ast("ud1.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n    while True: break\n    else:\n        def dead(): return args.x\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    assert [d["code"] for d in _ast("ud2.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n    if True: pass\n    else: locals()\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-05: pkg/util.py importing top-level util.py records dependency; unrelated package stem does not pollute top-level
+    rp5 = tmp_path / "pkg48"
+    _wr(rp5 / "util.py", "X = 1\n")
+    _wr(rp5 / "pkg" / "__init__.py", "")
+    _wr(rp5 / "pkg" / "util.py", "import util\n")
+    _wr(rp5 / "pkg" / "only_inner.py", "Y = 2\n")
+    _wr(rp5 / "app" / "main.py", "import only_inner\n")
+    ig5 = au.run_repo_audit(rp5)["import_graph"]
+    assert "util" in ig5.get("pkg/util.py", []) and "only_inner" not in ig5.get("app/main.py", [])
+    # P1-06, P1-07, P1-09: sibling ordered list item, leading (<!-- -->), code span in ref label, 999 vs 1000 cap
+    rm = tmp_path / "md48"
+    _wr(rm / "ok.md", "# ok\n")
+    l999, l1000 = "a" * 999, "b" * 1000
+    _wr(rm / "README.md", f"1. First item\n2. ~~~\n   [x](gone1.md)\n   ~~~\n\n1. First\nlazy line\n2. ~~~\n   [x](gone2.md)\n   ~~~\n\n1. First\n2) ~~~\n   [x](real1.md)\n   ~~~\n\n1. First\n   2. ~~~\n      [x](real2.md)\n      ~~~\n\n(<!-- [demo](gone3.md) -->)\n\n[outer [Use][`id`]](gone4.md)\n[outer [`id`]](gone5.md)\n\n[`id`]: ok.md\n\n[{l999}]: ok.md\n[{l1000}]: ok.md\n[outer [x][{l999}]](gone6.md)\n[outer [y][{l1000}]](real3.md)\n")
+    got48 = sorted(re.search(r"`([^`]+)`", d["message"]).group(1) for d in au.run_repo_audit(rm)["confirmed"] if d["code"] == "BROKEN-DOC-LINK")
+    assert got48 == ["real1.md", "real2.md", "real3.md"], got48
+    # P1-11: POSIX _USE_DFD capability check uses os.stat + follow_symlinks (and 18-level deep path resolves cleanly)
+    assert au._USE_DFD == ((os.stat in getattr(os, "supports_dir_fd", ())) and (os.stat in getattr(os, "supports_follow_symlinks", ())) and (os.open in getattr(os, "supports_dir_fd", ())) and hasattr(os, "O_DIRECTORY"))
+    rd = tmp_path / "deep48"; dp = rd / "/".join(f"d{i}" for i in range(18)) / "leaf.md"
+    _wr(dp, "# deep\n"); _wr(rd / "README.md", "[deep](" + "/".join(f"d{i}" for i in range(18)) + "/leaf.md)\n")
+    assert au.run_repo_audit(rd)["ok"]
+    # P1-12: unary +/- numeric constants preserve branch correlation (no impossible Authorization + Bearer pairing)
+    neg_src = f'def display_row(code: int):\n    return {{("{hk}" if code == -1 else "Caption"): ("none" if code == -1 else "{bp}demo")}}\n'
+    assert not sc.secret_lines_in_text(neg_src, redact_trunc=False)
+    assert ps._ca(ast.parse("-1", mode="eval").body) == ("C", "int", -1) and ps._ca(ast.parse("+1", mode="eval").body) == ps._ca(ast.parse("1", mode="eval").body) and ps._ca(ast.parse("-1e309", mode="eval").body) is None
+    # P1-13, P1-14, P1-15: linear scaling on deep multi-alias ImportFrom, shared-prefix private trie, and N-arg + M-continue loops
+    _lin(monkeypatch, lambda n: _ast("im.py", "from " + ".".join(f"p{i}" for i in range(n)) + " import " + ", ".join(f"x{i}" for i in range(n)) + "\n", ({}, {})), (32, 64, 128))
+    def _priv_case(n):
+        m = max(4, int((n * 4) ** 0.5))
+        fp = {"__".join(["A"] * (i + 1)): {"__ok"} for i in range(m)}
+        tgs = {"_" + "__".join(["A"] * m) + f"__miss{i}" for i in range(m)}
+        assert not pa._match_priv_trie(fp, "", tgs)
+    _lin(monkeypatch, _priv_case, (32, 64, 128))
+    _lin(monkeypatch, lambda n: _ast("ct.py", f"from argparse import {_P}\ndef cli(bs):\n    for b in bs:\n        p = {_P}()\n" + "".join(f"        p.{_AA}('--x{i}')\n" for i in range(n)) + "".join(f"        if b.a{i}: continue\n" for i in range(n)) + f"        args = p.{_PA}([])\n"), (32, 64, 128))

@@ -11,147 +11,172 @@ _Im, _IF, _ic, _ga, _isa, _has_real_secret, _f, _disp_id, _bind_nm, _fn_param_na
 _fn_structural_tokens = lambda node: frozenset(f"{type(n).__name__}:{_ga(n, 'attr', '')}" for n in ast.walk(node))
 _is_broad_exc = lambda e: e is None or (_isa(e, _N) and e.id in ("Exception", "BaseException")) or (_isa(e, _Tu) and any(_isa(x, _N) and x.id in ("Exception", "BaseException") for x in e.elts))
 def _walk_scope(root, nested=None):
-  stk = list(reversed(list(_ic(root))))
-  while stk:
-    if _isa(nd := stk.pop(), _SCOPES): (nested.append(nd) if nested is not None else None); continue
-    yield nd; stk.extend(reversed(list(_ic(nd))))
+ stk = list(reversed(list(_ic(root))))
+ while stk:
+  if _isa(nd := stk.pop(), _SCOPES): (nested.append(nd) if nested is not None else None); continue
+  yield nd; stk.extend(reversed(list(_ic(nd))))
 def _tgt_names(t):
-  out, st = set(), [t]
-  while st: (out.add(x.id) if _isa(x := st.pop(), _N) else (st.extend(x.elts if not _isa(x, ast.Starred) else (x.value,)) if _isa(x, (_Tu, ast.List, ast.Starred)) else None))
-  return out
+ out, st = set(), [t]
+ while st: (out.add(x.id) if _isa(x := st.pop(), _N) else (st.extend(x.elts if not _isa(x, ast.Starred) else (x.value,)) if _isa(x, (_Tu, ast.List, ast.Starred)) else None))
+ return out
 _mk_cls = lambda cn: (cn, f"_{cn}", len(cn) + 1) if cn else None
 def _norm_nm(nm, ci):
-  if not ci: return nm
-  cn, pfx, lp = ci
-  if nm.startswith("__") and not nm.endswith("__"): return (cn, nm)
-  return (cn, nm[lp:]) if (len(nm) > lp + 2 and nm.startswith(pfx) and nm[lp : lp + 2] == "__" and not nm.endswith("__")) else nm
+ if not ci: return nm
+ cn, pfx, lp = ci
+ if nm.startswith("__") and not nm.endswith("__"): return (cn, nm)
+ return (cn, nm[lp:]) if (len(nm) > lp + 2 and nm.startswith(pfx) and nm[lp : lp + 2] == "__" and not nm.endswith("__")) else nm
 _bi_in, _bi_add, _bi_del = (lambda nm, s: (nm in s[1]) or (nm in s[0] and nm not in s[2])), (lambda nm, s, ev: (s[1].add(nm), s[2].discard(nm), ev.add(nm))), (lambda nm, s: (s[1].discard(nm), s[2].add(nm)))
 def _collect_bi(nodes, bm, bf, *, chk_dyn=False, mi=None):
-  hit, add_m, add_f, _m = False, set(), set(), (mi or (lambda a: a))
-  for n in nodes:
-    if chk_dyn and _is_dyn_loc(n, bm, bf, _m): hit = True
-    if _isa(n, _Im): [_bi_add(nm, bm, add_m) if a.name == "builtins" else (_bi_del(nm, bm), _bi_del(nm, bf)) for a in n.names for nm in (_m(a.asname or a.name.split(".")[0]),)]
-    elif _isa(n, _IF): [(_bi_add(nm, bf, add_f) if (n.module == "builtins" and n.level == 0 and a.name in ("locals", "vars")) else (_bi_del(nm, bm), _bi_del(nm, bf))) for a in n.names if a.name != "*" for nm in (_m(a.asname or a.name),)]
-    elif _isa(n, (_Fn, _AFn, _Cl)): mn = _m(n.name); _bi_del(mn, bm); _bi_del(mn, bf)
-    elif _isa(n, (_As, _AA)) and n.value is not None:
-      ts, v = (n.targets if _isa(n, _As) else [n.target]), n.value
-      is_f = (_isa(v, _N) and _bi_in(_m(v.id), bf)) or (_isa(v, _At) and v.attr in ("locals", "vars") and _isa(v.value, _N) and _bi_in(_m(v.value.id), bm)); is_m = (not is_f) and _isa(v, _N) and _bi_in(_m(v.id), bm)
-      [(_bi_add(tn, bf, add_f) if is_f else (_bi_add(tn, bm, add_m) if is_m else (_bi_del(tn, bm), _bi_del(tn, bf)))) if (_isa(t, _N) and (tn := _m(t.id)) is not None) else [(_bi_del(_m(nm), bm), _bi_del(_m(nm), bf)) for nm in _tgt_names(t)] for t in ts]
-  return (hit or (chk_dyn and bool(add_m or add_f) and any(_is_dyn_loc(n, (set(), add_m, set()), (set(), add_f, set()), _m) for n in nodes))), add_m, add_f
+ hit, add_m, add_f, _m = False, set(), set(), (mi or (lambda a: a))
+ for n in nodes:
+  if chk_dyn and _is_dyn_loc(n, bm, bf, _m): hit = True
+  if _isa(n, _Im): [_bi_add(nm, bm, add_m) if a.name == "builtins" else (_bi_del(nm, bm), _bi_del(nm, bf)) for a in n.names for nm in (_m(a.asname or a.name.split(".")[0]),)]
+  elif _isa(n, _IF): [(_bi_add(nm, bf, add_f) if (n.module == "builtins" and n.level == 0 and a.name in ("locals", "vars")) else (_bi_del(nm, bm), _bi_del(nm, bf))) for a in n.names if a.name != "*" for nm in (_m(a.asname or a.name),)]
+  elif _isa(n, (_Fn, _AFn, _Cl)): mn = _m(n.name); _bi_del(mn, bm); _bi_del(mn, bf)
+  elif _isa(n, (_As, _AA)) and n.value is not None:
+   ts, v = (n.targets if _isa(n, _As) else [n.target]), n.value
+   is_f = (_isa(v, _N) and _bi_in(_m(v.id), bf)) or (_isa(v, _At) and v.attr in ("locals", "vars") and _isa(v.value, _N) and _bi_in(_m(v.value.id), bm)); is_m = (not is_f) and _isa(v, _N) and _bi_in(_m(v.id), bm)
+   [(_bi_add(tn, bf, add_f) if is_f else (_bi_add(tn, bm, add_m) if is_m else (_bi_del(tn, bm), _bi_del(tn, bf)))) if (_isa(t, _N) and (tn := _m(t.id)) is not None) else [(_bi_del(_m(nm), bm), _bi_del(_m(nm), bf)) for nm in _tgt_names(t)] for t in ts]
+ return (hit or (chk_dyn and bool(add_m or add_f) and any(_is_dyn_loc(n, (set(), add_m, set()), (set(), add_f, set()), _m) for n in nodes))), add_m, add_f
 _is_dyn_loc = lambda n, bm, bf, _m=(lambda a: a): _isa(n, _Ca) and not n.args and not n.keywords and ((_isa(n.func, _N) and _bi_in(_m(n.func.id), bf)) or (_isa(n.func, _At) and n.func.attr in ("locals", "vars") and _isa(n.func.value, _N) and _bi_in(_m(n.func.value.id), bm)))
 def _nested_free(subs, bm, bf, cls_info=None):
-  out, priv, dyn_l = set(), {}, False
-  _in_b, _add_b = (lambda nm, bs: any(nm in s for s in bs)), (lambda bs, s: (*bs, s) if s else bs)
-  _emit = lambda k: (priv.setdefault(k[0], set()).add(k[1]) if _isa(k, tuple) else out.add(k))
-  _mn_id = lambda ci: (lambda a: ("\x00" + a) if (a.startswith("__") and not a.endswith("__")) else (("\x00" + a[ci[2]:]) if (len(a) > ci[2] + 2 and a.startswith(ci[1]) and a[ci[2] : ci[2] + 2] == "__" and not a.endswith("__")) else a)) if ci else (lambda a: a)
-  def _se(expr, bound, *, lw=False, io=False, ch_b=None, ci=None):
-    nonlocal dyn_l; inner = []; cb = bound if ch_b is None else ch_b; _m = _mn_id(ci)
-    for n in (inner.append(expr) or ()) if _isa(expr, _SCOPES) else [expr, *_walk_scope(expr, inner)]:
-      if _isa(n, _N) and _isa(n.ctx, _Ld) and not _in_b(k := _norm_nm(n.id, ci), bound): _emit(k)
-      elif lw and _isa(n, ast.NamedExpr) and _isa(n.target, _N) and not _in_b(k := _norm_nm(n.target.id, ci), bound): _emit(k)
-      if io and _is_dyn_loc(n, bm, bf, _m): dyn_l = True
-    for ch in inner: _ss(ch, cb, hdr_b=bound, io=io, ci=ci)
-  def _ss(sc, ob, *, hdr_b=None, io=False, ci=None):
-    nonlocal dyn_l; hb = ob if hdr_b is None else hdr_b; _m = _mn_id(ci)
-    if _isa(sc, _COMPS):
-      comp_b, cur_b = set(), (*ob,)
-      for i, g in enumerate(sc.generators): _se(g.iter, hb if i == 0 else cur_b, lw=True, io=io, ch_b=(ob if i == 0 else None), ci=ci); _se(g.target, cur_b, lw=True, io=io, ci=ci); comp_b.update(_norm_nm(nm, ci) for nm in _tgt_names(g.target)); cur_b = (*ob, comp_b); [_se(ife, cur_b, lw=True, io=io, ci=ci) for ife in g.ifs]
-      [_se(e, cur_b, lw=True, io=io, ci=ci) for e in ((sc.key, sc.value) if _isa(sc, ast.DictComp) else (sc.elt,))]
-      return
-    if _isa(sc, _Cl):
-      tps = {_norm_nm(tp.name, ci) for tp in _ga(sc, "type_params", ()) if _isa(_ga(tp, "name", None), str)}; hb_t, ob_t = _add_b(hb, tps), _add_b(ob, tps)
-      [_se(e, hb, lw=io, io=io, ch_b=ob, ci=ci) for e in sc.decorator_list]; [_se(e, hb_t, lw=io, io=io, ch_b=ob_t, ci=ci) for e in (*sc.bases, *(kw.value for kw in sc.keywords), *_ga(sc, "type_params", ()))]
-      ci_in = _mk_cls(sc.name.lstrip("_"))
-      cls_gn = {_norm_nm(nm, ci_in) for n in _walk_scope(sc) if _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}; cls_b = set(); cb_c = (*ob_t, cls_b); [_emit(nm) for nm in cls_gn if not _in_b(nm, ob_t)]
-      for st in sc.body:
-        if _isa(st, (_As, _AA, ast.AugAssign)):
-          if _ga(st, "value", None) is not None: _se(st.value, cb_c, ch_b=ob_t, ci=ci_in)
-          if _isa(st, _AA): _se(st.annotation, cb_c, ch_b=ob_t, ci=ci_in)
-          ts = st.targets if _isa(st, _As) else [st.target]; [_se(t, cb_c, ch_b=ob_t, ci=ci_in) for t in ts]; ([cls_b.update({_norm_nm(nm, ci_in) for nm in _tgt_names(t)} - cls_gn) for t in ts] if not _isa(st, ast.AugAssign) and _ga(st, "value", None) is not None else None)
-        elif _isa(st, ast.Delete): [_se(t, cb_c, ch_b=ob_t, ci=ci_in) or cls_b.difference_update(_norm_nm(nm, ci_in) for nm in _tgt_names(t)) for t in st.targets]
-        elif _isa(st, (_Fn, _AFn, _Cl)): _ss(st, ob_t, hdr_b=cb_c, ci=ci_in); ((sn_ := _norm_nm(st.name, ci_in)) not in cls_gn and cls_b.add(sn_))
-        elif _isa(st, (_Im, _IF)): cls_b.update({_norm_nm(a.asname or a.name.split(".")[0], ci_in) for a in st.names if a.name != "*"} - cls_gn)
-        elif not _isa(st, (ast.Global, ast.Nonlocal)): _se(st, cb_c, ch_b=ob_t, ci=ci_in); [cls_b.difference_update(_norm_nm(nm, ci_in) for nm in _tgt_names(t)) for n in _walk_scope(st) if _isa(n, ast.Delete) for t in n.targets]
-      return
-    inner = []; bnodes = list(_walk_scope(sc, inner))
-    tps = {_norm_nm(tp.name, ci) for tp in _ga(sc, "type_params", ()) if _isa(_ga(tp, "name", None), str)}
-    ohdrs, thdrs = (*sc.args.defaults, *(x for x in sc.args.kw_defaults if x is not None), *_ga(sc, "decorator_list", ())), (*_ga(sc, "type_params", ()), *(a.annotation for a in (*sc.args.posonlyargs, *sc.args.args, *sc.args.kwonlyargs, sc.args.vararg, sc.args.kwarg) if a and a.annotation), *((sc.returns,) if _ga(sc, "returns", None) else ()))
-    oids, tids = {id(n) for e in ohdrs for n in ast.walk(e)}, {id(n) for e in thdrs for n in ast.walk(e)}; hids = oids | tids
-    gn = {_norm_nm(nm, ci) for n in bnodes if id(n) not in hids and _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}
-    locs = ({_norm_nm(n.id, ci) for n in bnodes if id(n) not in hids and _isa(n, _N) and _isa(n.ctx, _St)} | {_norm_nm(nm, ci) for nm in _fn_param_names(sc.args)} | {_norm_nm(nm, ci) for n in bnodes if id(n) not in hids and _isa(n, _BIND_N) and _isa((nm := _bind_nm(n)), str)} | {_norm_nm(a.asname or a.name.split(".")[0], ci) for n in bnodes if id(n) not in hids and _isa(n, (_Im, _IF)) for a in n.names if a.name != "*"} | {_norm_nm(ch.name, ci) for ch in inner if id(ch) not in hids and _isa(ch, (_Fn, _AFn, _Cl))} | tps) - gn
-    hb_t, ob_t, body_b = _add_b(hb, tps), _add_b(ob, tps), _add_b(ob, locs)
-    [_emit(nm) for nm in gn if not _in_b(nm, ob)]; [_emit(k) for n in bnodes if id(n) in hids and _isa(n, ast.NamedExpr) and _isa(n.target, _N) and not _in_b(k := _norm_nm(n.target.id, ci), hb if id(n) in oids else hb_t)]
-    if io and any(id(n) in hids and _is_dyn_loc(n, bm, bf, _m) for n in bnodes): dyn_l = True
-    [_emit(k) for n in bnodes if _isa(n, _N) and _isa(n.ctx, _Ld) and not _in_b(k := _norm_nm(n.id, ci), hb if id(n) in oids else (hb_t if id(n) in tids else body_b))]
-    for ch in inner: _ss(ch, ob if id(ch) in oids else (ob_t if id(ch) in tids else body_b), hdr_b=(hb if id(ch) in oids else (hb_t if id(ch) in tids else None)), io=(io and id(ch) in hids), ci=ci)
-  for sc in subs: _ss(sc, (), io=True, ci=cls_info)
-  return out, priv, dyn_l
+ out, priv, dyn_l = set(), {}, False
+ _in_b, _add_b = (lambda nm, bs: any(nm in s for s in bs)), (lambda bs, s: (*bs, s) if s else bs)
+ _emit = lambda k: (priv.setdefault(k[0], set()).add(k[1]) if _isa(k, tuple) else out.add(k))
+ _mn_id = lambda ci: (lambda a: ("\x00" + a) if (a.startswith("__") and not a.endswith("__")) else (("\x00" + a[ci[2]:]) if (len(a) > ci[2] + 2 and a.startswith(ci[1]) and a[ci[2] : ci[2] + 2] == "__" and not a.endswith("__")) else a)) if ci else (lambda a: a)
+ def _se(expr, bound, *, lw=False, io=False, ch_b=None, ci=None):
+  nonlocal dyn_l; inner = []; cb = bound if ch_b is None else ch_b; _m = _mn_id(ci)
+  for n in (inner.append(expr) or ()) if _isa(expr, _SCOPES) else [expr, *_walk_scope(expr, inner)]:
+   if _isa(n, _N) and _isa(n.ctx, _Ld) and not _in_b(k := _norm_nm(n.id, ci), bound): _emit(k)
+   elif lw and _isa(n, ast.NamedExpr) and _isa(n.target, _N) and not _in_b(k := _norm_nm(n.target.id, ci), bound): _emit(k)
+   if io and _is_dyn_loc(n, bm, bf, _m): dyn_l = True
+  for ch in inner: _ss(ch, cb, hdr_b=bound, io=io, ci=ci)
+ def _ss(sc, ob, *, hdr_b=None, io=False, ci=None):
+  nonlocal dyn_l; hb = ob if hdr_b is None else hdr_b; _m = _mn_id(ci)
+  if _isa(sc, _COMPS):
+   comp_b, cur_b = set(), (*ob,)
+   for i, g in enumerate(sc.generators): _se(g.iter, hb if i == 0 else cur_b, lw=True, io=io, ch_b=(ob if i == 0 else None), ci=ci); _se(g.target, cur_b, lw=True, io=io, ci=ci); comp_b.update(_norm_nm(nm, ci) for nm in _tgt_names(g.target)); cur_b = (*ob, comp_b); [_se(ife, cur_b, lw=True, io=io, ci=ci) for ife in g.ifs]
+   [_se(e, cur_b, lw=True, io=io, ci=ci) for e in ((sc.key, sc.value) if _isa(sc, ast.DictComp) else (sc.elt,))]
+   return
+  if _isa(sc, _Cl):
+   tps = {_norm_nm(tp.name, ci) for tp in _ga(sc, "type_params", ()) if _isa(_ga(tp, "name", None), str)}; hb_t, ob_t = _add_b(hb, tps), _add_b(ob, tps)
+   [_se(e, hb, lw=io, io=io, ch_b=ob, ci=ci) for e in sc.decorator_list]; [_se(e, hb_t, lw=io, io=io, ch_b=ob_t, ci=ci) for e in (*sc.bases, *(kw.value for kw in sc.keywords), *_ga(sc, "type_params", ()))]
+   ci_in = _mk_cls(sc.name.lstrip("_"))
+   cls_gn = {_norm_nm(nm, ci_in) for n in _walk_scope(sc) if _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}; cls_b = set(); cb_c = (*ob_t, cls_b); [_emit(nm) for nm in cls_gn if not _in_b(nm, ob_t)]
+   for st in sc.body:
+    if _isa(st, (_As, _AA, ast.AugAssign)):
+     if _ga(st, "value", None) is not None: _se(st.value, cb_c, ch_b=ob_t, ci=ci_in)
+     if _isa(st, _AA): _se(st.annotation, cb_c, ch_b=ob_t, ci=ci_in)
+     ts = st.targets if _isa(st, _As) else [st.target]; [_se(t, cb_c, ch_b=ob_t, ci=ci_in) for t in ts]; ([cls_b.update({_norm_nm(nm, ci_in) for nm in _tgt_names(t)} - cls_gn) for t in ts] if not _isa(st, ast.AugAssign) and _ga(st, "value", None) is not None else None)
+    elif _isa(st, ast.Delete): [_se(t, cb_c, ch_b=ob_t, ci=ci_in) or cls_b.difference_update(_norm_nm(nm, ci_in) for nm in _tgt_names(t)) for t in st.targets]
+    elif _isa(st, (_Fn, _AFn, _Cl)): _ss(st, ob_t, hdr_b=cb_c, ci=ci_in); ((sn_ := _norm_nm(st.name, ci_in)) not in cls_gn and cls_b.add(sn_))
+    elif _isa(st, (_Im, _IF)): cls_b.update({_norm_nm(a.asname or a.name.split(".")[0], ci_in) for a in st.names if a.name != "*"} - cls_gn)
+    elif not _isa(st, (ast.Global, ast.Nonlocal)): _se(st, cb_c, ch_b=ob_t, ci=ci_in); [cls_b.difference_update(_norm_nm(nm, ci_in) for nm in _tgt_names(t)) for n in _walk_scope(st) if _isa(n, ast.Delete) for t in n.targets]
+   return
+  inner = []; bnodes = list(_walk_scope(sc, inner))
+  tps = {_norm_nm(tp.name, ci) for tp in _ga(sc, "type_params", ()) if _isa(_ga(tp, "name", None), str)}
+  ohdrs, thdrs = (*sc.args.defaults, *(x for x in sc.args.kw_defaults if x is not None), *_ga(sc, "decorator_list", ())), (*_ga(sc, "type_params", ()), *(a.annotation for a in (*sc.args.posonlyargs, *sc.args.args, *sc.args.kwonlyargs, sc.args.vararg, sc.args.kwarg) if a and a.annotation), *((sc.returns,) if _ga(sc, "returns", None) else ()))
+  oids, tids = {id(n) for e in ohdrs for n in ast.walk(e)}, {id(n) for e in thdrs for n in ast.walk(e)}; hids = oids | tids
+  gn = {_norm_nm(nm, ci) for n in bnodes if id(n) not in hids and _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}
+  locs = ({_norm_nm(n.id, ci) for n in bnodes if id(n) not in hids and _isa(n, _N) and _isa(n.ctx, _St)} | {_norm_nm(nm, ci) for nm in _fn_param_names(sc.args)} | {_norm_nm(nm, ci) for n in bnodes if id(n) not in hids and _isa(n, _BIND_N) and _isa((nm := _bind_nm(n)), str)} | {_norm_nm(a.asname or a.name.split(".")[0], ci) for n in bnodes if id(n) not in hids and _isa(n, (_Im, _IF)) for a in n.names if a.name != "*"} | {_norm_nm(ch.name, ci) for ch in inner if id(ch) not in hids and _isa(ch, (_Fn, _AFn, _Cl))} | tps) - gn
+  hb_t, ob_t, body_b = _add_b(hb, tps), _add_b(ob, tps), _add_b(ob, locs)
+  [_emit(nm) for nm in gn if not _in_b(nm, ob)]; [_emit(k) for n in bnodes if id(n) in hids and _isa(n, ast.NamedExpr) and _isa(n.target, _N) and not _in_b(k := _norm_nm(n.target.id, ci), hb if id(n) in oids else hb_t)]
+  if io and any(id(n) in hids and _is_dyn_loc(n, bm, bf, _m) for n in bnodes): dyn_l = True
+  [_emit(k) for n in bnodes if _isa(n, _N) and _isa(n.ctx, _Ld) and not _in_b(k := _norm_nm(n.id, ci), hb if id(n) in oids else (hb_t if id(n) in tids else body_b))]
+  for ch in inner: _ss(ch, ob if id(ch) in oids else (ob_t if id(ch) in tids else body_b), hdr_b=(hb if id(ch) in oids else (hb_t if id(ch) in tids else None)), io=(io and id(ch) in hids), ci=ci)
+ for sc in subs: _ss(sc, (), io=True, ci=cls_info)
+ return out, priv, dyn_l
 def _match_priv_trie(fpriv, cls_n, targets):
-  out = set()
-  if cls_n and cls_n in fpriv: out.update("\x00" + t for t in fpriv[cls_n])
-  pt = {}
-  for cn_, ps_ in fpriv.items():
-    u_ = pt
-    for ch_ in cn_: u_ = u_.setdefault(ch_, {})
-    u_[""] = ps_
-  for v_ in targets:
-    if v_.startswith("_") and not v_.endswith("__"):
-      u_ = pt
-      for idx_v, ch_ in enumerate(v_[1:], 1):
-        if (u_ := u_.get(ch_)) is None: break
-        if "" in u_ and v_.startswith("__", idx_v + 1) and v_[idx_v + 1 :] in u_[""]: out.add(v_); break
-  return out
+ out = set()
+ if cls_n and cls_n in fpriv: out.update("\x00" + t for t in fpriv[cls_n])
+ pt, rt = {}, {}
+ for cid, (cn_, ps_) in enumerate(fpriv.items()):
+  u_ = pt
+  for ch_ in cn_: u_ = u_.setdefault(ch_, {})
+  u_[""] = cid
+  for tl_ in ps_:
+   r_ = rt
+   for ch_ in reversed(tl_): r_ = r_.setdefault(ch_, {})
+   r_.setdefault("", set()).add(cid)
+ for v_ in targets:
+  if len(v_) >= 5 and v_[0] == "_" and not v_.endswith("__"):
+   u_, fh = pt, {}
+   for j_ in range(1, len(v_)):
+    if (u_ := u_.get(v_[j_])) is None: break
+    if "" in u_: fh[j_ + 1] = u_[""]
+   if fh:
+    r_ = rt
+    for k_ in range(len(v_) - 1, 1, -1):
+     if (r_ := r_.get(v_[k_])) is None: break
+     if "" in r_ and (cid := fh.get(k_)) is not None and cid in r_[""]: out.add(v_); break
+ return out
 def _scan_python_ast(rel, text, *, raw_bytes=None, is_test, soft_lines, max_lines, repo_stems, sec_lines=None):
-  conf, susp, imps, tfs, lines, plns = [], [], [], [], text.splitlines(), _sc._phys_split(text)[0]
-  n_lines, isnap, (eff_idx, eff_bc) = len(lines), bool(set(Path(rel).parts[:-1]) & _SNAPSHOT_DIRS), ((_sc.line_index(text), {}) if len(lines) != len(plns) else (None, None))
-  _sp_pos = (lambda ln, col=0, *, ch=False: _sc.phys_pos_to_sp(text, ln, col, phys_lines=plns, idx=eff_idx, bcache=eff_bc, is_char_col=ch)) if eff_idx is not None else (lambda ln, col=0, *, ch=False: ln)
-  if not is_test and n_lines > max_lines: conf.append(_f("FILE-OVER-MAX-LINES", rel, 1, f"{n_lines} lines exceeds hard ceiling {max_lines}"))
-  elif not is_test and n_lines > soft_lines: susp.append(_f("FILE-BLOAT-HOTSPOT", rel, 1, f"{n_lines} lines exceeds recommended {soft_lines}-line target"))
-  try:
-    with warnings.catch_warnings(): warnings.simplefilter("ignore", SyntaxWarning); tree = ast.parse(raw_bytes if raw_bytes else text, filename=rel); compile(tree, rel, "exec", dont_inherit=True)
-  except SyntaxError as exc: conf.append(_f("PYTHON-SYNTAX-ERROR", rel, _sp_pos(int(exc.lineno or 1), max(0, int(exc.offset or 1) - 1), ch=True), f"SyntaxError: {_sc.scrub_secrets(str(exc.msg))[0]}")); return conf, susp, imps, tfs, False, None
-  except (RecursionError, ValueError, MemoryError, UnicodeError, LookupError) as exc: return conf, susp, imps, tfs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
-  mod_bm, mod_bf, md_m, md_f = set(), {"locals", "vars"}, set(), set(); _collect_bi(tree.body, (set(), mod_bm, md_m), (set(), mod_bf, md_f)); mod_bm -= md_m; mod_bf -= md_f
-  tfs = [(nd.name, _sp_pos(nd.lineno, nd.col_offset), len(nd.args.args) + len(nd.args.kwonlyargs), _fn_structural_tokens(nd)) for nd in tree.body if _isa(nd, (_Fn, _AFn)) and not is_test and not isnap and not nd.name.startswith("_") and nd.name not in _GENERIC_FN_NAMES and ((_ga(nd, "end_lineno", nd.lineno) or nd.lineno) - nd.lineno) >= 6]
-  rp = Path(rel); pkg_p = rp.parts[:-1]; self_ids = {rp.stem, (".".join(pkg_p) if rp.stem == "__init__" else ".".join((*pkg_p, rp.stem)))}
-  def _match_m(nm):
-    ps_ = [p for p in nm.split(".") if p]
-    for k in range(len(ps_), 0, -1):
-      if (cand := ".".join(ps_[:k])) in repo_stems and cand not in self_ids: return cand
-    return None
-  fns, fn_cls, st_c = [], {}, [(tree, None)]
-  while st_c:
-    nd_, ci_ = st_c.pop()
-    if _isa(nd_, (_Fn, _AFn)): fns.append(nd_); fn_cls[id(nd_)] = ci_
-    elif _isa(nd_, _Im): [imps.append(m) for a in nd_.names if (m := _match_m(a.name))]
-    elif _isa(nd_, _IF):
-      if nd_.level:
-        bp_ = pkg_p[: len(pkg_p) - (nd_.level - 1)] if (nd_.level - 1) <= len(pkg_p) else ()
-        if nd_.module:
-          base_m = ".".join((*bp_, nd_.module))
-          hits_ = [m for a in nd_.names if a.name != "*" and (m := _match_m(f"{base_m}.{a.name}"))]
-          imps.extend(hits_ or ([m] if (m := _match_m(base_m) or _match_m(nd_.module)) else []))
-        else: imps.extend(m for a in nd_.names if a.name != "*" and (m := _match_m(".".join((*bp_, a.name))) or _match_m(a.name)))
-      elif nd_.module:
-        hits_ = [m for a in nd_.names if a.name != "*" and (m := _match_m(f"{nd_.module}.{a.name}"))]
-        imps.extend(hits_ or ([m] if (m := _match_m(nd_.module)) else []))
-    elif _isa(nd_, ast.ExceptHandler) and not is_test and _is_broad_exc(nd_.type) and len(nd_.body) == 1 and (_isa(nd_.body[0], ast.Pass) or (_isa(nd_.body[0], ast.Expr) and _isa(nd_.body[0].value, _Co))): susp.append(_f("SWALLOWED-EXCEPT", rel, _sp_pos(nd_.lineno, nd_.col_offset), "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"))
-    nc_ = _mk_cls(nd_.name.lstrip("_")) if _isa(nd_, _Cl) else ci_
-    st_c.extend((ch, nc_) for ch in _ic(nd_))
-  eff_sec = _sc.secret_lines_in_text(text, is_test=False) if sec_lines is None else sec_lines
-  ln_idx, sec_sorted = (eff_idx or _sc.line_index(text), sorted(eff_sec)) if eff_sec else (eff_idx, None)
-  if not is_test: conf.extend(_parg.scan_unused_argparse(rel, text, fns, mod_bm, mod_bf, eff_sec, ln_idx, sec_sorted, _sp_pos, (_walk_scope, _tgt_names, _collect_bi, _nested_free, fn_cls, _match_priv_trie)))
-  if any(h in rel.lower() for h in _PARITY_FILE_HINTS):
-    for fn in fns:
-      if not any(k in (low_fn := fn.name.lower()) for k in ("parity", "causal", "blind", "grad", "backward")): continue
-      if "causal" in low_fn and re.search(r"\.sum\(\)\s*(?:\.\s*backward\(|\n[\s\S]{0,120}\.backward\()", seg := "".join(plns[fn.lineno - 1 : _ga(fn, "end_lineno", fn.lineno)])) and "randn" not in seg: susp.append(_f("CAUSAL-UNWEIGHTED-SUM", rel, _sp_pos(fn.lineno, fn.col_offset), f"`{_disp_id(fn.name)}()` uses unweighted `.sum()` before `.backward()`; signed leaks [a, -a] can cancel to 0"))
-      if "parity" in low_fn:
-        rg_c, has_and_rg, has_cmp_rg, po_st = {}, False, False, [(fn, False)]
-        while po_st:
-          nd, seen = po_st.pop()
-          if not seen: po_st.append((nd, True)); po_st.extend((c, False) for c in _ic(nd)); continue
-          rg_c[id(nd)] = 1 if (_isa(nd, _At) and nd.attr == "requires_grad") else sum(rg_c.get(id(c), 0) for c in _ic(nd))
-          if _isa(nd, ast.Compare) and any(_isa(o, (ast.Eq, ast.NotEq)) for o in nd.ops) and sum(rg_c.get(id(p), 0) > 0 for p in (nd.left, *nd.comparators)) >= 2: has_cmp_rg = True
-          elif _isa(nd, ast.If) and _isa(nd.test, ast.BoolOp) and _isa(nd.test.op, ast.And) and sum(rg_c.get(id(v), 0) > 0 for v in nd.test.values) >= 2: has_and_rg = True
-        if has_and_rg and not has_cmp_rg: susp.append(_f("PARITY-SILENT-DETACH-SKIP", rel, _sp_pos(fn.lineno, fn.col_offset), f"`{_disp_id(fn.name)}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"))
-  return conf, susp, sorted(set(imps)), tfs, True, None
+ conf, susp, imps, tfs, lines, plns = [], [], [], [], text.splitlines(), _sc._phys_split(text)[0]
+ n_lines, isnap, (eff_idx, eff_bc) = len(lines), bool(set(Path(rel).parts[:-1]) & _SNAPSHOT_DIRS), ((_sc.line_index(text), {}) if len(lines) != len(plns) else (None, None))
+ _sp_pos = (lambda ln, col=0, *, ch=False: _sc.phys_pos_to_sp(text, ln, col, phys_lines=plns, idx=eff_idx, bcache=eff_bc, is_char_col=ch)) if eff_idx is not None else (lambda ln, col=0, *, ch=False: ln)
+ if not is_test and n_lines > max_lines: conf.append(_f("FILE-OVER-MAX-LINES", rel, 1, f"{n_lines} lines exceeds hard ceiling {max_lines}"))
+ elif not is_test and n_lines > soft_lines: susp.append(_f("FILE-BLOAT-HOTSPOT", rel, 1, f"{n_lines} lines exceeds recommended {soft_lines}-line target"))
+ try:
+  with warnings.catch_warnings(): warnings.simplefilter("ignore", SyntaxWarning); tree = ast.parse(raw_bytes if raw_bytes else text, filename=rel); compile(tree, rel, "exec", dont_inherit=True)
+ except SyntaxError as exc: conf.append(_f("PYTHON-SYNTAX-ERROR", rel, _sp_pos(int(exc.lineno or 1), max(0, int(exc.offset or 1) - 1), ch=True), f"SyntaxError: {_sc.scrub_secrets(str(exc.msg))[0]}")); return conf, susp, imps, tfs, False, None
+ except (RecursionError, ValueError, MemoryError, UnicodeError, LookupError) as exc: return conf, susp, imps, tfs, False, f"{rel}: AST parse skipped ({type(exc).__name__})"
+ mod_bm, mod_bf, md_m, md_f = set(), {"locals", "vars"}, set(), set(); _collect_bi(tree.body, (set(), mod_bm, md_m), (set(), mod_bf, md_f)); mod_bm -= md_m; mod_bf -= md_f
+ tfs = [(nd.name, _sp_pos(nd.lineno, nd.col_offset), len(nd.args.args) + len(nd.args.kwonlyargs), _fn_structural_tokens(nd)) for nd in tree.body if _isa(nd, (_Fn, _AFn)) and not is_test and not isnap and not nd.name.startswith("_") and nd.name not in _GENERIC_FN_NAMES and ((_ga(nd, "end_lineno", nd.lineno) or nd.lineno) - nd.lineno) >= 6]
+ rp = Path(rel); pkg_p = rp.parts[:-1]; self_c = ".".join(pkg_p) if rp.stem == "__init__" else ".".join((*pkg_p, rp.stem))
+ if _isa(repo_stems, tuple): mt, ds, is_leg = repo_stems[0], repo_stems[1], False
+ else:
+  mt, ds, is_leg = {}, None, True
+  for s_ in repo_stems:
+   u_ = mt
+   for p_ in (p for p in s_.split(".") if p): u_ = u_.setdefault(p_, {})
+   u_[""] = (s_, None)
+ def _walk_mt(ps_):
+  u_, best = mt, None
+  for p_ in ps_:
+   if (u_ := u_.get(p_)) is None: break
+   if "" in u_: best = u_[""]
+  return u_, best
+ _ok_hit = lambda pair: (None if (pair is None or (pair[1] == rel if pair[1] is not None else (pair[0] == self_c or (is_leg and pair[0] == rp.stem)))) else pair[0])
+ fns, fn_cls, st_c = [], {}, [(tree, None)]
+ while st_c:
+  nd_, ci_ = st_c.pop()
+  if _isa(nd_, (_Fn, _AFn)): fns.append(nd_); fn_cls[id(nd_)] = ci_
+  elif _isa(nd_, _Im):
+   for a in nd_.names:
+    ps_ = [p for p in a.name.split(".") if p]
+    _, best = _walk_mt(ps_)
+    if best is None and ds and ps_: best = ds.get(pkg_p, {}).get(ps_[0])
+    if m := _ok_hit(best): imps.append(m)
+  elif _isa(nd_, _IF):
+   if nd_.level:
+    if nd_.level - 1 <= len(pkg_p):
+     bp_ = pkg_p[: len(pkg_p) - (nd_.level - 1)]; base_ps = (*bp_, *(p for p in nd_.module.split(".") if p)) if nd_.module else bp_
+     u_, best = _walk_mt(base_ps)
+     if is_leg and u_ is None and best is None: u_, best = _walk_mt([p for p in nd_.module.split(".") if p]) if nd_.module else (mt, None)
+     hits_ = [m for a in nd_.names if a.name != "*" and u_ is not None and (ch_ := u_.get(a.name)) is not None and (m := _ok_hit(ch_.get("")))]
+     imps.extend(hits_ or ([m] if (m := _ok_hit(best)) else []))
+   elif nd_.module:
+    mps = [p for p in nd_.module.split(".") if p]; u_, best = _walk_mt(mps)
+    if best is None and ds and mps: best = ds.get(pkg_p, {}).get(mps[0])
+    hits_ = [m for a in nd_.names if a.name != "*" and u_ is not None and (ch_ := u_.get(a.name)) is not None and (m := _ok_hit(ch_.get("")))]
+    imps.extend(hits_ or ([m] if (m := _ok_hit(best)) else []))
+  elif _isa(nd_, ast.ExceptHandler) and not is_test and _is_broad_exc(nd_.type) and len(nd_.body) == 1 and (_isa(nd_.body[0], ast.Pass) or (_isa(nd_.body[0], ast.Expr) and _isa(nd_.body[0].value, _Co))): susp.append(_f("SWALLOWED-EXCEPT", rel, _sp_pos(nd_.lineno, nd_.col_offset), "Broad `except: pass` silently discards failures; narrow exception type or surface a warning"))
+  nc_ = _mk_cls(nd_.name.lstrip("_")) if _isa(nd_, _Cl) else ci_
+  st_c.extend((ch, nc_) for ch in _ic(nd_))
+ eff_sec = _sc.secret_lines_in_text(text, is_test=False) if sec_lines is None else sec_lines
+ ln_idx, sec_sorted = (eff_idx or _sc.line_index(text), sorted(eff_sec)) if eff_sec else (eff_idx, None)
+ if not is_test: conf.extend(_parg.scan_unused_argparse(rel, text, fns, mod_bm, mod_bf, eff_sec, ln_idx, sec_sorted, _sp_pos, (_walk_scope, _tgt_names, _collect_bi, _nested_free, fn_cls, _match_priv_trie)))
+ if any(h in rel.lower() for h in _PARITY_FILE_HINTS):
+  for fn in fns:
+   if not any(k in (low_fn := fn.name.lower()) for k in ("parity", "causal", "blind", "grad", "backward")): continue
+   if "causal" in low_fn and re.search(r"\.sum\(\)\s*(?:\.\s*backward\(|\n[\s\S]{0,120}\.backward\()", seg := "".join(plns[fn.lineno - 1 : _ga(fn, "end_lineno", fn.lineno)])) and "randn" not in seg: susp.append(_f("CAUSAL-UNWEIGHTED-SUM", rel, _sp_pos(fn.lineno, fn.col_offset), f"`{_disp_id(fn.name)}()` uses unweighted `.sum()` before `.backward()`; signed leaks [a, -a] can cancel to 0"))
+   if "parity" in low_fn:
+    rg_c, has_and_rg, has_cmp_rg, po_st = {}, False, False, [(fn, False)]
+    while po_st:
+     nd, seen = po_st.pop()
+     if not seen: po_st.append((nd, True)); po_st.extend((c, False) for c in _ic(nd)); continue
+     rg_c[id(nd)] = 1 if (_isa(nd, _At) and nd.attr == "requires_grad") else sum(rg_c.get(id(c), 0) for c in _ic(nd))
+     if _isa(nd, ast.Compare) and any(_isa(o, (ast.Eq, ast.NotEq)) for o in nd.ops) and sum(rg_c.get(id(p), 0) > 0 for p in (nd.left, *nd.comparators)) >= 2: has_cmp_rg = True
+     elif _isa(nd, ast.If) and _isa(nd.test, ast.BoolOp) and _isa(nd.test.op, ast.And) and sum(rg_c.get(id(v), 0) > 0 for v in nd.test.values) >= 2: has_and_rg = True
+    if has_and_rg and not has_cmp_rg: susp.append(_f("PARITY-SILENT-DETACH-SKIP", rel, _sp_pos(fn.lineno, fn.col_offset), f"`{_disp_id(fn.name)}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"))
+ return conf, susp, sorted(set(imps)), tfs, True, None
