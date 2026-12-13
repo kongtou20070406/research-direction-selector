@@ -72,7 +72,7 @@ def _reach_ids(stmts):
      if _ir(cs):hir=True;break
     if hir and ek:return ek
    elif _isa(st,_parg._LOOP_ST):
-    if(wtv:= (_cb(st.test)if _isa(st,_parg._Wh)else None))is False:
+    if(wtv:=(_cb(st.test)if _isa(st,_parg._Wh)else(False if(_isa(st,ast.For)and _parg._is_empty_iter(st.iter))else None)))is False:
      if st.orelse and(ex_o:=_r(st.orelse)):return ex_o
      continue
     lb= [False];r_bsk.append(lb);ex_l=_r(st.body);r_bsk.pop()
@@ -203,18 +203,19 @@ def _scan_python_ast(rel,text,*,raw_bytes=None,is_test,soft_lines,max_lines,repo
   if nb and bk and(bk_k:= (("R",bk)if bk<=d0 else("M",d0,tuple(mps[:bk-d0]))))not in seen_best:
    seen_best.add(bk_k)
    if m:=_ok_hit(_anc_s(bk)if bk<=d0 else(f"{p0}.{'.'.join(mps[:bk-d0])}" if(p0:=_anc_s(d0))else ".".join(mps[:bk-d0])),bf or None):imps.append(m)
-  elif nb and not bk and sib_fb is not None and("S",sib_fb[0])not in seen_best:
-   seen_best.add(("S",sib_fb[0]))
+  elif nb and not bk and sib_fb is not None and("S",mps[0])not in seen_best:
+   seen_best.add(("S",mps[0]))
    if m:=_ok_hit(sib_fb[0],sib_fb[1]):imps.append(m)
- fns,fn_cls,st_c= [],{},[(tree,None)]
+ fns,fn_cls,st_c=[],{},[(tree,None)]
  while st_c:
   nd_,ci_=st_c.pop()
-  if _isa(nd_,(_Fn,_AFn)):fns.append(nd_);fn_cls[id(nd_)] =ci_
+  if _isa(nd_,(_Fn,_AFn)):fns.append(nd_);fn_cls[id(nd_)]=ci_
   elif _isa(nd_,_Im):
    for a in nd_.names:
     if a.name in imp_s:continue
-    imp_s.add(a.name);ps_= [p for p in a.name.split(".")if p];_,bk,bf=_walk_from(mt,0,(0,None),ps_);best= (".".join(ps_[:bk]),bf or None)if bk else(sib.get(ps_[0])if(sib and ps_)else None)
-    if best and(m:=_ok_hit(best[0],best[1])):imps.append(m)
+    imp_s.add(a.name);ps_=[p for p in a.name.split(".")if p];_,bk,bf=_walk_from(mt,0,(0,None),ps_)
+    if bk and(bk_k:=("M",0,tuple(ps_[:bk])))not in seen_best:seen_best.add(bk_k);((imps.append(m))if(m:=_ok_hit(".".join(ps_[:bk]),bf or None))else None)
+    elif not bk and sib and ps_ and("S",ps_[0])not in seen_best and(sf_:=sib.get(ps_[0]))is not None:seen_best.add(("S",ps_[0]));((imps.append(m))if(m:=_ok_hit(sf_[0],sf_[1]))else None)
   elif _isa(nd_,_IF):
    if nd_.level:
     if nd_.level-1<=len(pkg_p):

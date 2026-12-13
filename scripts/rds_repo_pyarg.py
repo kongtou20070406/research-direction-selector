@@ -29,10 +29,17 @@ def _const_bool(e):
  inv=False
  while _isa(e,ast.UnaryOp)and _isa(e.op,ast.Not):inv,e=not inv,e.operand
  return((not bool(e.value))if inv else bool(e.value))if _isa(e,_Co)else None
-_w_pure=lambda st:len(st.items) ==1 and(st.items[0].optional_vars is None or _isa(st.items[0].optional_vars,_N))and next((_isa(s_,(ast.Break,ast.Continue))or(_isa(s_,ast.Return)and(s_.value is None or _isa(s_.value,_Co)))for s_ in st.body if not(_isa(s_,ast.Pass)or(_isa(s_,ast.Expr)and _isa(s_.value,_Co)))),False)
+_is_empty_iter=lambda e:(_isa(e,(ast.Tuple,ast.List,ast.Set))and not e.elts)or(_isa(e,ast.Dict)and not e.keys)or(_isa(e,_Co)and _isa(e.value,(str,bytes))and not e.value)
+def _pure_exit(ss):
+ for s_ in ss:
+  if _isa(s_,ast.Pass)or(_isa(s_,ast.Expr)and _isa(s_.value,_Co)):continue
+  if _isa(s_,(ast.Break,ast.Continue))or(_isa(s_,ast.Return)and(s_.value is None or _isa(s_.value,_Co))):return True
+  return _pure_exit(s_.body if tv else s_.orelse)if(_isa(s_,ast.If)and(tv:=_const_bool(s_.test))is not None)else False
+ return False
+_w_pure=lambda st:len(st.items)==1 and(st.items[0].optional_vars is None or _isa(st.items[0].optional_vars,_N))and _pure_exit(st.body)
 def _is_irref(cs):
  if cs.guard is not None:return False
- q_= [cs.pattern]
+ q_=[cs.pattern]
  while q_:
   if _MA and _isa(u_:=q_.pop(),_MA):
    if u_.pattern is None:return True
@@ -75,15 +82,11 @@ def scan_unused_argparse(rel,text,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,helpe
     po_a=_groot(n);pfx_a=_gpfx(_mi(n.func.value.id))if(_isa(n.func.value,_N)and po_a)else frozenset("-")
     if extracted:=_extract_argparse_dest(n,text,esec,lidx,ssrt,pfx=pfx_a):arg_ids[id(n)] =len(fd);fd.append((extracted[0],extracted[1],_sp_pos(n.lineno,n.col_offset),po_a))
   if bad_p or not(pa_m and fd and pp_)or any(id(c)not in tr_c for c in p_cs):continue
-  vv,vp,av,aav,sn,nv,rf,pf,ua_,rs,bsk,tf_stk,site_v,mlog,lp_bud,fin_bud= {},_dd(set),_dd(set),set(),set(),0,set(),set(),_dd(list),[],[],[],{},[],[64],[8]
+  vv,vp,av,aav,sn,nv,rf,pf,ua_,rs,bsk,tf_stk,eh_stk,site_v,mlog,lp_bud,fin_bud={},_dd(set),_dd(set),set(),set(),0,set(),set(),_dd(list),[],[],[],[],{},[],[64],[8]
   _reg_add=lambda fi,to_rs=True:(rf.add(fi),(rs[-1].append(fi)if(to_rs and rs)else None),([ua_[a].append(fi)for a in _ancs(fd[fi][3])]if(fi not in pf and fd[fi][3])else None))if fi not in rf else None
-  _drain=lambda b,ki,dst:[(dst.update(bl_[p_:]),_put(b[7][ki],id(bl_),ln_))for bl_ in rs[b[0]:]if(p_:=b[7][ki].get(id(bl_),0)) < (ln_:=len(bl_))]
+  _drain,_drain_e=(lambda b,ki,dst:[(dst.update(bl_[p_:]),_put(b[7][ki],id(bl_),ln_))for bl_ in rs[b[0]:]if(p_:=b[7][ki].get(id(bl_),0))<(ln_:=len(bl_))]),(lambda e:[(e[1].update(bl_[p_:]),_put(e[2],id(bl_),ln_))for bl_ in rs[e[0]:]if(p_:=e[2].get(id(bl_),0))<(ln_:=len(bl_))])
   def _m_exit(b,d_i,h_i,c_i):
-   nonlocal dyn,hit_cap;dm,had,org=b[d_i],b[h_i],b[12]
-   for k in mlog[b[c_i]:]:
-    if k not in dm:dm[k] =set(org.get(k)or())if had else set()
-    if(cv_:=vv.get(k)):(((dyn:=True),(hit_cap:=True))if len(u_:=dm[k] |cv_) >4 else _put(dm,k,u_))
-   b[c_i],b[h_i] =len(mlog),True
+   nonlocal dyn,hit_cap;dm,had,org=b[d_i],b[h_i],b[12];[((dm.setdefault(k,set(org.get(k)or())if had else set())),((((dyn:=True),(hit_cap:=True))if len(u_:=dm[k]|cv_)>4 else _put(dm,k,u_))if(cv_:=vv.get(k))else None))for k in mlog[b[c_i]:]];b[c_i],b[h_i]=len(mlog),True
   def _sr(nodes,*,reg=True):
    nonlocal dyn
    for x in nodes:
@@ -105,7 +108,7 @@ def scan_unused_argparse(rel,text,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,helpe
     if(pa:=pa_m.get(id(st)))is not None:_sr([st.value,*_ws(st.value)]);(_sr([st.annotation,*_ws(st.annotation)])if _isa(st,_AA)else None);vn,po_v=pa;[pf.add(fi)for fi in ua_.pop(po_v,())if fi in rf];sv_=site_v[id(st)]if id(st)in site_v else site_v.setdefault(id(st),nv:=nv+1);[_sv(nm,None,undo,mu)for t in(st.targets if _isa(st,_As)else[st.target])for nm in _tn(t)if nm!=vn];_sv(vn,{sv_},undo,mu);vp[sv_].add(po_v);aav.add(vn)
     elif _isa(st,(_As,_AA))and _isa(st.value,_N)and(vs:=vv.get(_mi(st.value.id)))and(ts:=st.targets if _isa(st,_As)else[st.target])and all(_isa(t,_N)for t in ts):(_sr([st.annotation,*_ws(st.annotation)])if _isa(st,_AA)else None);sn.add(id(st.value));[_sv(nt_,set(vs),undo,mu)or aav.add(nt_)for t in ts for nt_ in(_mi(t.id),)]
     elif _isa(st,(_As,_AA,ast.Delete)):(_ga(st,"value",None)is not None and _sr([st.value,*_ws(st.value)]));(_isa(st,_AA)and _sr([st.annotation,*_ws(st.annotation)]));[((_sr([t,*_ws(t)])if not _isa(t,_N)else None),([_sv(nm,None,undo,mu)for nm in _tn(t)]if not(_isa(st,_AA)and st.value is None)else None))for t in(st.targets if not _isa(st,_AA)else[st.target])]
-    elif _isa(st,(ast.Return,ast.Raise)):_sr([st,*_ws(st)]);((_drain(tf_stk[-1],2,tf_stk[-1][5]),_put(tf_stk[-1],6,True))if tf_stk else None);return 1 if _isa(st,ast.Return)else 2
+    elif _isa(st,(ast.Return,ast.Raise)):_sr([st,*_ws(st)]);ir_=_isa(st,ast.Return);((_drain(tf_stk[-1],2,tf_stk[-1][5]),_put(tf_stk[-1],6,tf_stk[-1][6]|(1 if ir_ else 2)),_put(tf_stk[-1],15,tf_stk[-1][15]+1))if tf_stk else None);((_drain_e(eh_stk[-1]),_put(eh_stk[-1],4,eh_stk[-1][4]+1))if(not ir_ and eh_stk and len(tf_stk)==eh_stk[-1][3])else None);return 1 if ir_ else 2
     elif _isa(st,ast.Break):(bsk and(_drain(b:=bsk[-1],0,b[1]),_m_exit(b,8,2,10),_put(b,13,b[13] +1)));return 3
     elif _isa(st,ast.Continue):(bsk and(_drain(b:=bsk[-1],1,b[3]),_m_exit(b,9,4,11),_put(b,14,b[14] +1)));return 4
     elif _isa(st,ast.If):
@@ -131,53 +134,55 @@ def scan_unused_argparse(rel,text,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,helpe
      if ex_w in(1,3,4)and _w_pure(st):return ex_w
      acc_w,cnt_w=_dd(set),_dd(int);_add_df(df_w,cnt_w,acc_w);_join_acc(acc_w,cnt_w,2,w_mu)
     elif _isa(st,_TRY_ST):
-     tm0=len(mlog);sub_b= [len(rs),set(),False,set(),False,set(),False,[{},{},{}],{},{},tm0,tm0,{},0,0]if st.finalbody else None;((bsk.append(sub_b),tf_stk.append(sub_b))if sub_b is not None else None)
-     t_mu,el_mu,au,ac,nl,adt,ek,bl_b,bu_b=_dd(set),_dd(set),_dd(set),_dd(int),0,[],1,[],[];rs.append(bl_b);ex_b=_wm(st.body,bu_b,t_mu)
+     tm0=len(mlog);sub_b=[len(rs),set(),False,set(),False,set(),0,[{},{},{}],{},{},tm0,tm0,{},0,0,0]if st.finalbody else None;((bsk.append(sub_b),tf_stk.append(sub_b))if sub_b is not None else None);eh_=[len(rs),set(),{},len(tf_stk),0]if st.handlers else None;(eh_stk.append(eh_)if eh_ is not None else None)
+     t_mu,el_mu,au,ac,nl,adt,ek,bl_b,bu_b=_dd(set),_dd(set),_dd(set),_dd(int),0,[],1,[],[];rs.append(bl_b);ex_b=_wm(st.body,bu_b,t_mu);(eh_stk.pop()if eh_ is not None else None)
      if not ex_b and st.orelse:ex_b=_wm(st.orelse,bu_b,el_mu)
-     df_b= {k:vv.get(k)for k,_ in bu_b};_undo(bu_b);rs.pop();[rf.discard(fi)for fi in bl_b]
+     df_b={k:vv.get(k)for k,_ in bu_b};_undo(bu_b);rs.pop();[rf.discard(fi)for fi in bl_b]
      if not ex_b:nl+=1;adt.extend(bl_b);ek=0;_add_df(df_b,ac,au)
      else:ek=max(ek,ex_b)
      if st.handlers:
-      pre_s,h_u,h_c,n_hl,h_mu= {k:vv.get(k)for k in t_mu},_dd(set),_dd(int),0,_dd(set);[(((dyn:=True),(hit_cap:=True))if len(u_t:=vv.get(k,set()) |v_) >4 else _put(vv,k,u_t))for k,v_ in t_mu.items()]
+      pre_s,h_u,h_c,n_hl,h_mu={k:vv.get(k)for k in t_mu},_dd(set),_dd(int),0,_dd(set);[(((dyn:=True),(hit_cap:=True))if len(u_t:=vv.get(k,set())|v_)>4 else _put(vv,k,u_t))for k,v_ in t_mu.items()]
       for h in st.handlers:
        if dyn:break
-       (h.type is not None and _sr([h.type,*_ws(h.type)]));bl_h,bu_h= [],[];rs.append(bl_h);(_sv(_mi(h.name),None,bu_h,h_mu)if h.name else None);ex_h=_wm(h.body,bu_h,h_mu);df_h= {k:vv.get(k)for k,_ in bu_h};_undo(bu_h);rs.pop();[rf.discard(fi)for fi in bl_h]
+       (h.type is not None and _sr([h.type,*_ws(h.type)]));bl_h,bu_h=[],[];rs.append(bl_h);[_reg_add(fi)for fi in eh_[1]if fi not in rf];(_sv(_mi(h.name),None,bu_h,h_mu)if h.name else None);ex_h=_wm(h.body,bu_h,h_mu);df_h={k:vv.get(k)for k,_ in bu_h};_undo(bu_h);rs.pop();[rf.discard(fi)for fi in bl_h]
        if not ex_h:n_hl+=1;adt.extend(bl_h);ek=0;_add_df(df_h,h_c,h_u)
        else:ek=max(ek,ex_h)if ek else 0
-      h_ent= {k:vv.get(k)for k in(set(t_mu) |set(h_c))};_undo(list(pre_s.items()))
-      if n_hl:nl+=n_hl;[(_put(ac,k,ac[k] +n_hl),(au[k].update(h_u[k])if k in h_u else None),(au[k].update(h_ent[k])if(h_c[k] <n_hl and h_ent[k])else None))for k in h_ent]
+      h_ent={k:vv.get(k)for k in(set(t_mu)|set(h_c))};_undo(list(pre_s.items()))
+      if n_hl:nl+=n_hl;[(_put(ac,k,ac[k]+n_hl),(au[k].update(h_u[k])if k in h_u else None),(au[k].update(h_ent[k])if(h_c[k]<n_hl and h_ent[k])else None))for k in h_ent]
       [t_mu[k].update(v_)for k,v_ in h_mu.items()]
      ((bsk.pop(),tf_stk.pop())if sub_b is not None else None);[t_mu[k].update(v_)for k,v_ in el_mu.items()];(mu is not None and[mu[k].update(v_)for k,v_ in t_mu.items()])
-     ks_f= (set(ac) |set(t_mu) |set(sub_b[8]) |set(sub_b[9]))if st.finalbody else set();pre_f= {k:vv.get(k)for k in ks_f}
+     ks_f=(set(ac)|set(t_mu)|set(sub_b[8])|set(sub_b[9]))if st.finalbody else set();pre_f={k:vv.get(k)for k in ks_f}
      if nl:_join_acc(au,ac,nl)
      [_reg_add(fi)for fi in adt];ex_f=0
      if st.finalbody:
-      f_mu,pf_bc,pf_cc,pf_rc=_dd(set),(bsk[-1][13]if bsk else 0),(bsk[-1][14]if bsk else 0),(bool(tf_stk[-1][6])if tf_stk else False)
-      f_ent= [fi for fi in(sub_b[1] |sub_b[3] |sub_b[5])if fi not in rf];[_reg_add(fi,False)for fi in f_ent]
-      ft_m,bk_m,ct_m= ({k:vv.get(k,set())for k in ks_f}if nl else None),({k:(sub_b[8][k]if k in sub_b[8]else(pre_f.get(k)or set()))for k in ks_f}if sub_b[2]else None),({k:(sub_b[9][k]if k in sub_b[9]else(pre_f.get(k)or set()))for k in ks_f}if sub_b[4]else None)
-      ex_m= {k:(pre_f.get(k)or set()) |t_mu.get(k,set()) | (ft_m[k]if ft_m else set()) | (bk_m[k]if bk_m else set()) | (ct_m[k]if ct_m else set())for k in ks_f}
-      if any(len(v_) >4 for v_ in ex_m.values()):dyn=hit_cap=True
-      f_res,ex_k= {},tuple((k,frozenset(v_))for k,v_ in sorted(ex_m.items())if v_)
+      f_mu,pf_bc,pf_cc,pf_c0,pf_c1,pf_rc,pf_ec=_dd(set),(bsk[-1][13]if bsk else 0),(bsk[-1][14]if bsk else 0),(bsk[-1][10]if bsk else 0),(bsk[-1][11]if bsk else 0),(tf_stk[-1][15]if tf_stk else 0),(eh_stk[-1][4]if(eh_stk and len(tf_stk)==eh_stk[-1][3])else 0)
+      f_ent=[fi for fi in(sub_b[1]|sub_b[3]|sub_b[5])if fi not in rf];[_reg_add(fi,False)for fi in f_ent]
+      ft_m,bk_m,ct_m=({k:vv.get(k,set())for k in ks_f}if nl else None),({k:(sub_b[8][k]if k in sub_b[8]else(pre_f.get(k)or set()))for k in ks_f}if sub_b[2]else None),({k:(sub_b[9][k]if k in sub_b[9]else(pre_f.get(k)or set()))for k in ks_f}if sub_b[4]else None)
+      ex_m={k:(pre_f.get(k)or set())|t_mu.get(k,set())|(ft_m[k]if ft_m else set())|(bk_m[k]if bk_m else set())|(ct_m[k]if ct_m else set())for k in ks_f}
+      if any(len(v_)>4 for v_ in ex_m.values()):dyn=hit_cap=True
+      f_res,ex_k={},tuple((k,frozenset(v_))for k,v_ in sorted(ex_m.items())if v_)
       def _eval_f(vm,is_ex=False):
        nonlocal hit_cap
        if(fk_:=tuple((k,frozenset(v_))for k,v_ in sorted(vm.items())if v_))in f_res:return f_res[fk_]
        if not is_ex:
-        if fin_bud[0] <=0:hit_cap=True;return f_res[ex_k]
-        fin_bud[0] -=1
-       fs_,bu_,bl_= [],[],[];[_sv(k,v_ or None,fs_)for k,v_ in vm.items()if(v_ or None) !=vv.get(k)];rs.append(bl_);er=_wm(st.finalbody,bu_,f_mu);dr= {k:vv.get(k)for k,_ in bu_};_undo(bu_);_undo(fs_);rs.pop();[rf.discard(fi)for fi in bl_];f_res[fk_] = (er,dr,bl_);return f_res[fk_]
-      (ex_f,df_ex,bl_ex),(_,df_ft,bl_ft),(_,df_bk,bl_bk),(_,df_ct,bl_ct) = (_eval_f(ex_m,True)if not dyn else(0,{},[])),(_eval_f(ft_m)if(not dyn and ft_m is not None)else(0,{},[])),(_eval_f(bk_m)if(not dyn and bk_m is not None)else(0,{},[])),(_eval_f(ct_m)if(not dyn and ct_m is not None)else(0,{},[]))
+        if fin_bud[0]<=0:hit_cap=True;return f_res[ex_k]
+        fin_bud[0]-=1
+       fs_,bu_,bl_=[],[],[];[_sv(k,v_ or None,fs_)for k,v_ in vm.items()if(v_ or None)!=vv.get(k)];rs.append(bl_);er=_wm(st.finalbody,bu_,f_mu);dr={k:vv.get(k)for k,_ in bu_};_undo(bu_);_undo(fs_);rs.pop();[rf.discard(fi)for fi in bl_];f_res[fk_]=(er,dr,bl_);return f_res[fk_]
+      (ex_f,df_ex,bl_ex),(_,df_ft,bl_ft),(_,df_bk,bl_bk),(_,df_ct,bl_ct)=(_eval_f(ex_m,True)if not dyn else(0,{},[])),(_eval_f(ft_m)if(not dyn and ft_m is not None)else(0,{},[])),(_eval_f(bk_m)if(not dyn and bk_m is not None)else(0,{},[])),(_eval_f(ct_m)if(not dyn and ct_m is not None)else(0,{},[]))
       [rf.discard(fi)for fi in f_ent];(mu is not None and[mu[k].update(v_)for k,v_ in f_mu.items()])
-      all_s,f_brk,f_cnt,f_ret=sub_b[1] |sub_b[3] |sub_b[5],(bool(bsk)and bsk[-1][13] >pf_bc),(bool(bsk)and bsk[-1][14] >pf_cc),(bool(tf_stk)and tf_stk[-1][6]and not pf_rc)
+      all_s,f_brk,f_cnt,f_ret,f_eh=sub_b[1]|sub_b[3]|sub_b[5],(bool(bsk)and bsk[-1][13]>pf_bc),(bool(bsk)and bsk[-1][14]>pf_cc),(bool(tf_stk)and tf_stk[-1][15]>pf_rc),(bool(eh_stk)and len(tf_stk)==eh_stk[-1][3]and eh_stk[-1][4]>pf_ec)
       if bsk:
        ob_=bsk[-1];(ob_[1].update(all_s)if f_brk else None);(ob_[3].update(all_s)if f_cnt else None)
        if ex_f==0:
-        def _prop(ai_,hi_,di_,ci_,ki_,df_,bl_):
-         nonlocal dyn,hit_cap;_drain(ob_,ki_,ob_[ai_]);ob_[ai_].update(sub_b[ai_]);ob_[ai_].update(bl_);[((vo_:= (df_[k_]or set())if k_ in df_ else(sub_b[di_][k_]if k_ in sub_b[di_]else((pre_f[k_]if k_ in pre_f else vv.get(k_))or set()))),ob_[di_].setdefault(k_,set(ob_[12].get(k_)or())if ob_[hi_]else set()),(((dyn:=True),(hit_cap:=True))if len(u_:=ob_[di_][k_] |vo_) >4 else _put(ob_[di_],k_,u_)))for k_ in(set(mlog[ob_[ci_]:tm0]) |set(sub_b[di_]) |set(df_))];ob_[hi_],ob_[ci_] =True,tm0
-        (_prop(1,2,8,10,0,df_bk,bl_bk),_put(ob_,13,ob_[13] +1))if sub_b[2]else None;(_prop(3,4,9,11,1,df_ct,bl_ct),_put(ob_,14,ob_[14] +1))if sub_b[4]else None
+        def _prop(ai_,hi_,di_,ci_,ki_,df_,bl_,c_pre):
+         nonlocal dyn,hit_cap;_drain(ob_,ki_,ob_[ai_]);ob_[ai_].update(sub_b[ai_]);ob_[ai_].update(bl_);[((vo_:=(df_[k_]or set())if k_ in df_ else(sub_b[di_][k_]if k_ in sub_b[di_]else((pre_f[k_]if k_ in pre_f else vv.get(k_))or set()))),ob_[di_].setdefault(k_,set(ob_[12].get(k_)or())if ob_[hi_]else set()),(((dyn:=True),(hit_cap:=True))if len(u_:=ob_[di_][k_]|vo_)>4 else _put(ob_[di_],k_,u_)))for k_ in(set(mlog[c_pre:tm0])|set(sub_b[di_])|set(df_)|set(ob_[di_]))];ob_[hi_],ob_[ci_]=True,max(ob_[ci_],tm0)
+        (_prop(1,2,8,10,0,df_bk,bl_bk,pf_c0),_put(ob_,13,ob_[13]+1))if sub_b[2]else None;(_prop(3,4,9,11,1,df_ct,bl_ct,pf_c1),_put(ob_,14,ob_[14]+1))if sub_b[4]else None
       if tf_stk:
        otf=tf_stk[-1];(otf[5].update(all_s)if f_ret else None)
-       if ex_f==0 and(sub_b[6]or ek in(1,2)):_drain(otf,2,otf[5]);otf[5].update(sub_b[5]);otf[5].update(bl_ex);otf[6] =True
-       elif ex_f in(1,2)and not f_brk and not f_cnt:otf[5].update(all_s);otf[6] =True
+       if ex_f==0 and(sub_b[6]or ek in(1,2)):_drain(otf,2,otf[5]);otf[5].update(sub_b[5]);otf[5].update(bl_ex);otf[6]|=sub_b[6]|(1 if ek==1 else(2 if ek==2 else 0));otf[15]+=1
+       elif ex_f in(1,2)and not f_brk and not f_cnt:otf[5].update(all_s);otf[6]|=(1 if ex_f==1 else 2);otf[15]+=1
+      if eh_stk and len(tf_stk)==eh_stk[-1][3]:
+       oeh=eh_stk[-1];(oeh[1].update(all_s)if f_eh else None);((_drain_e(oeh),oeh[1].update(sub_b[5]),oeh[1].update(bl_ex),_put(oeh,4,oeh[4]+1))if(ex_f==0 and((sub_b[6]&2)or ek==2))else((oeh[1].update(all_s),_put(oeh,4,oeh[4]+1))if(ex_f==2 and not f_brk and not f_cnt)else None))
       if ex_f==0 and nl:[_reg_add(fi)for fi in bl_ft];[_sv(k,v_,undo,mu)for k,v_ in df_ft.items()]
      if ex_f or ek:return ex_f or ek
     elif _MATCH_ST and _isa(st,_MATCH_ST):
@@ -191,14 +196,14 @@ def scan_unused_argparse(rel,text,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,helpe
      if hir and ek:return ek
      [_reg_add(fi)for fi in adm];(_join_acc(au,ac,nl if hir else(nl+1))if nl else None)
     elif _isa(st,_LOOP_ST):
-     if(wtv:= (_const_bool(st.test)if _isa(st,_Wh)else None))is False:
-      _sr([st.test,*_ws(st.test)])
+     if(wtv:=(_const_bool(st.test)if _isa(st,_Wh)else(False if(_isa(st,ast.For)and _is_empty_iter(st.iter))else None)))is False:
+      (_sr([st.test,*_ws(st.test)])if _isa(st,_Wh)else None)
       if st.orelse and(ex_o:=_wm(st.orelse,undo,mu)):return ex_o
       continue
-     (not _isa(st,_Wh)and _sr([st.iter,*_ws(st.iter)]));in_ov,back_rf,it_n= {},set(),0
+     (not _isa(st,_Wh)and _sr([st.iter,*_ws(st.iter)]));in_ov,back_rf,it_n={},set(),0
      while not dyn:
-      bu_in,bu_bd,bl_bk,bl_lp= [],[],[],[];[_sv(k_,u_,bu_in)for k_,u_ in in_ov.items()];m0=len(mlog);rs.append(bl_bk);[_reg_add(fi)for fi in back_rf];rs.append(bl_lp)
-      brk_l= [len(rs) -2,set(),False,set(),False,None,False,[{},{},{}],{},{},m0,m0,{},0,0];bsk.append(brk_l)
+      bu_in,bu_bd,bl_bk,bl_lp=[],[],[],[];[_sv(k_,u_,bu_in)for k_,u_ in in_ov.items()];m0=len(mlog);rs.append(bl_bk);[_reg_add(fi)for fi in back_rf];rs.append(bl_lp)
+      brk_l=[len(rs)-2,set(),False,set(),False,None,0,[{},{},{}],{},{},m0,m0,{},0,0,0];bsk.append(brk_l)
       (_sr([st.test,*_ws(st.test)])if _isa(st,_Wh)else((_sr([st.target,*_ws(st.target)])if not _isa(st.target,_N)else None),[_sv(nm,None,bu_bd)for nm in _tn(st.target)]))
       ex_lp=_wm(st.body,bu_bd,mu);bsk.pop();end_k= {k_:vv.get(k_)for k_ in brk_l[12]}if ex_lp==0 else{};rs.pop();rs.pop();_undo(bu_bd);_undo(bu_in);[rf.discard(fi)for fi in bl_lp];[rf.discard(fi)for fi in bl_bk]
       chg=False

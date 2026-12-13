@@ -233,25 +233,28 @@ def _scan_text_privacy_and_links(repo_root,item,*,strict_public,trie=None):
   pl.append((ln,rest))
   if is_atx:_flush_para()
  _flush_para()
- href_c= {}
+ href_c,href_id_c={},{}
  for pl_,raw_p in paras:
   clean_p=_strip_md_code_spans(raw_p,ref_defs=rdefs);l_offs=_sc._line_starts(clean_p)
   for op_pos,href in _sc.iter_md_links_pos(clean_p,ref_defs=rdefs,raw_s=raw_p):
-   if href not in href_c:
-    if not href or href.startswith(("#","<"))or _SCHEME_RE.match(href):href_c[href] =None
-    elif not(tr:=unquote(href.split("#",1)[0].split("?",1)[0].strip()))or any(ch in tr for ch in("*","{","}","<",">","\x01")):href_c[href] =None
-    else:
-     _mk_st=lambda:("<REDACTED_SECRET>" if(_hrs(href,is_test=False)or _hrs(tr,is_test=False))else _pk.scrub_text(tr)[0])[:80]
-     if "\x00" in tr or tr.startswith(("\\\\","//"))or _WIN_DRIVE_RE.match(tr):href_c[href] = ("cf","BROKEN-DOC-LINK",f"Malformed or external Markdown link `{_mk_st()}` escapes repository boundary")
-     elif not(cand:=Path(os.path.normpath(os.path.join(str(repo_root if tr.startswith("/")else item["abs"].parent),tr.lstrip("/"))))).is_relative_to(repo_root):href_c[href] = ("cf","BROKEN-DOC-LINK",f"Relative Markdown link `{_mk_st()}` escapes repository root")
+   if(hid:=id(href))in href_id_c:res=href_id_c[hid][1]
+   else:
+    if href not in href_c:
+     if not href or href.startswith(("#","<"))or _SCHEME_RE.match(href):href_c[href]=None
+     elif not(tr:=unquote(href.split("#",1)[0].split("?",1)[0].strip()))or any(ch in tr for ch in("*","{","}","<",">","\x01")):href_c[href]=None
      else:
-      try:cand_ok=_path_inside_cached(cand,repo_root,tr_c)
-      except OSError as exc:href_c[href] = ("ln",_mk_st(),_tn(exc))
-      else:href_c[href] =None if cand_ok else(("sp" if(is_arc:=in_arc or Path(tr).suffix.lower()in _ARTIFACT_EXTS)else "cf"),("STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK"),(f"Relative link `{(st_:=_mk_st())}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{(st_:=_mk_st())}` does not exist in repository"))
-   if(res:=href_c[href])is not None:
-    ln=pl_[min(bisect.bisect_right(l_offs,op_pos) -1,len(pl_) -1)][0]
-    if res[0] =="ln":lns.append(f"Markdown link target unreadable in `{rel}:{ln}` (`{res[1]}`: {res[2]}).")
-    else:_rec(cf if res[0] =="cf" else sp,res[1],ln,res[2])
+      _mk_st=lambda:("<REDACTED_SECRET>" if(_hrs(href,is_test=False)or _hrs(tr,is_test=False))else _pk.scrub_text(tr)[0])[:80]
+      if "\x00" in tr or tr.startswith(("\\\\","//"))or _WIN_DRIVE_RE.match(tr):href_c[href]=("cf","BROKEN-DOC-LINK",f"Malformed or external Markdown link `{_mk_st()}` escapes repository boundary")
+      elif not(cand:=Path(os.path.normpath(os.path.join(str(repo_root if tr.startswith("/")else item["abs"].parent),tr.lstrip("/"))))).is_relative_to(repo_root):href_c[href]=("cf","BROKEN-DOC-LINK",f"Relative Markdown link `{_mk_st()}` escapes repository root")
+      else:
+       try:cand_ok=_path_inside_cached(cand,repo_root,tr_c)
+       except OSError as exc:href_c[href]=("ln",_mk_st(),_tn(exc))
+       else:href_c[href]=None if cand_ok else(("sp" if(is_arc:=in_arc or Path(tr).suffix.lower()in _ARTIFACT_EXTS)else "cf"),("STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK"),(f"Relative link `{(st_:=_mk_st())}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{(st_:=_mk_st())}` does not exist in repository"))
+    res=href_c[href];href_id_c[hid]=(href,res)
+   if res is not None:
+    ln=pl_[min(bisect.bisect_right(l_offs,op_pos)-1,len(pl_)-1)][0]
+    if res[0]=="ln":lns.append(f"Markdown link target unreadable in `{rel}:{ln}` (`{res[1]}`: {res[2]}).")
+    else:_rec(cf if res[0]=="cf" else sp,res[1],ln,res[2])
  return cf,sp,lns
 def _junit_counts(xml_p,inv_mods=None):
  root=ET.parse(xml_p).getroot()

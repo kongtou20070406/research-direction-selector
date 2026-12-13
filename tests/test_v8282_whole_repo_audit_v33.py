@@ -700,3 +700,33 @@ def test_v50_p1_closures_and_scaling(tmp_path, monkeypatch):
         _wr(d_ / "README.md", "[r] " * n + "\n\n[r]: README.md?" + "a" * (n * 16) + "\n")
         assert au.run_repo_audit(d_)["ok"]
     _lin(monkeypatch, _md_ln, (64, 128, 256))
+
+
+def test_v51_p1_final_closures(tmp_path, monkeypatch):
+    # P1-C: finally conditional break clobbering outer ob_[10] cursor (both inside-loop & outside-loop parse) -> 0 FP
+    assert not _ast("c51_in.py", f"from argparse import {_P}\ndef f(flag):\n    p = {_P}(); p.{_AA}('--real', default=1)\n    while True:\n        a = p.{_PA}([])\n        try: break\n        finally:\n            if flag: a = 0; break\n    print(a.real)\n")[0]
+    assert not _ast("c51_out.py", f"from argparse import {_P}\ndef f(flag):\n    p = {_P}(); p.{_AA}('--real', default=1); a = p.{_PA}([])\n    while True:\n        try: break\n        finally:\n            if flag: a = 0; break\n    print(a.real)\n")[0]
+    # P1-D: with nullcontext(): if True: break -> 0 FP (does not contaminate for-else)
+    assert not _ast("d51.py", f"from argparse import {_P}\nfrom contextlib import nullcontext\ndef f():\n    p = {_P}()\n    for _ in (0,):\n        p.{_AA}('--x')\n        with nullcontext():\n            if True: break\n    else: a = p.{_PA}([])\n")[0]
+    # P1-F: empty iterable literals `()`, `[]`, `""` -> dead body, 0 FP
+    for lit in ("()", "[]", '""', "{}"):
+        assert not _ast("f51.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    for _ in {lit}:\n        p.{_AA}('--dead')\n    a = p.{_PA}([])\n")[0]
+    # P1-G: inner try/raise/finally propagates registration to outer except handler; raise-before-add & finally:return swallow stay 0 FP
+    assert [d["code"] for d in _ast("g51_tp.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try:\n        try:\n            p.{_AA}('--x'); raise ValueError\n        finally: pass\n    except ValueError: a = p.{_PA}([])\n    finally: pass\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    assert not _ast("g51_fp1.py", f"from argparse import {_P}\ndef f(cond):\n    p = {_P}()\n    try:\n        if cond: raise ValueError\n        p.{_AA}('--x')\n    except ValueError: a = p.{_PA}([])\n")[0]
+    assert not _ast("g51_fp2.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try:\n        try:\n            p.{_AA}('--x'); raise ValueError\n        finally: return\n    except ValueError: a = p.{_PA}([])\n")[0]
+    # P1-J: O(D + N log N) scaling for N distinct `import b.x{i}` falling back to same sibling b.py at depth D
+    def _sib_imp(n):
+        dp = "/".join(["p"] * n)
+        mt = {}; u = mt
+        for _ in range(n): u = u.setdefault("p", {"": ""})
+        u.setdefault("\x00", {})["b"] = (".".join(["p"] * n) + ".b", f"{dp}/b.py")
+        _, _, imps, *_ = _ast(f"{dp}/a.py", "".join(f"import b.x{i}\n" for i in range(n)), mt)
+        assert imps == [".".join(["p"] * n) + ".b"]
+    _lin(monkeypatch, _sib_imp, (64, 128, 256))
+    # P1-M: two distinct ref defs `[s]: u` and `[r]: u` (distinct str objects) stay O(L + N) via id-keyed cache
+    def _md_dup_ref(n):
+        d_ = tmp_path / f"md51_{n}"; u = "README.md?" + "a" * (n * 16)
+        _wr(d_ / "README.md", f"[s]: {u}\n[r]: {u}\n\n[s] " + "[r] " * n + "\n")
+        assert au.run_repo_audit(d_)["ok"]
+    _lin(monkeypatch, _md_dup_ref, (64, 128, 256))
