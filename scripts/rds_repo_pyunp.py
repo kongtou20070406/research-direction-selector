@@ -53,6 +53,14 @@ def _tgt_names(t):
   if _isa(x:=st.pop(),_N):out.append(x.id)
   elif _isa(x,(_T,_L,_S)):st.extend(x.elts if not _isa(x,_S)else(x.value,))
  return out
+def ne_tgts(v,hn,tc):
+ if id(v)not in hn:return frozenset()
+ if(vid:=id(v))not in tc:
+  out,q=set(),[v]
+  while q:
+   if id(u:=q.pop())in hn:(_isa(u,_NE)and _isa(u.target,_N)and out.add(u.target.id));q.extend(_ic(u))
+  tc[vid]=frozenset(out)
+ return tc[vid]
 def scan_auth_assigns(order,ctx):
  is_c,mn,tn,cm,hn=ctx["is_c"],ctx["mix_n"],ctx["tup_n"],ctx["ch_map"],ctx["has_ne"]
  _runs,_btv,_ane,_bck=ctx["runs"],ctx["btv"],ctx["apply_ne"],ctx["bo_ck"]
@@ -61,16 +69,7 @@ def scan_auth_assigns(order,ctx):
  chk_a,ak_c,rhs_c,sub_c,sub_done,pb_c,flat_v,eq_c,sn_c,nt_c,tm,tb= {},{},{},{},set(),{},{},{},{},{},{},[4096]
  _lm_v=lambda v:(("N",v.id)if _isa(v,_N)else(("~N",v.operand.id)if(_isa(v,ast.UnaryOp)and _isa(v.op,ast.Not)and _isa(v.operand,_N))else id(v)))if _isa(v,_AT)else v
  _lm_key=lambda d:frozenset((k,_lm_v(v))for k,v in d.items())if d else()
- def _ne_tgts(v):
-  if id(v)not in hn:return frozenset()
-  if(vid:=id(v))not in nt_c:
-   out,q=set(),[v]
-   while q:
-    if id(x:=q.pop())not in hn:continue
-    if _isa(x,_NE)and _isa(x.target,_N):out.add(x.target.id)
-    q.extend(_ic(x))
-   nt_c[vid] =frozenset(out)
-  return nt_c[vid]
+ _ne_tgts=lambda v:ne_tgts(v,hn,nt_c)
  _run_fx=lambda it_,ev:((None if(_isa(it_[2],_N)and it_[2].id==it_[1])else(_env_mut(ev,it_[1],tv_)if(tv_:=_btv(it_[2],ev))is not None else _env_pop(ev,it_[1])))if(_isa(it_,tuple)and it_[0] =="BIND")else _ane(it_,ev))
  def _ake(nd,iev=None):
   if not(is_c.get(id(nd))or id(nd)in mn):return[],False

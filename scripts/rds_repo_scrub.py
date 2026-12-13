@@ -142,7 +142,7 @@ def phys_pos_to_sp(text,ln,col=0,*,phys_lines=None,idx=None,bcache=None,is_char_
  return lo if(len(bs) <=1 or(c_eff:=max(0,col-1)if is_end else col) <bs[1])else(lo+_br(bs,c_eff) -1)
 _LBL_WS,_bs_odd=_rc(r"[ \t\r\n]+"),(lambda s,p:((p-1-next((k for k in range(p-1,-1,-1)if s[k] !="\\"),-1)) &1) ==1)
 def _match_md_link(s,op_pos,pos,ref_defs,rs_,sc_):
- n,_nl=len(s),(lambda raw:_LBL_WS.sub(" ",raw.strip()).casefold());_sh=lambda:((True,pos+1,(ref_defs.get(nl_,"")if _isa(ref_defs,dict)else""))if(ref_defs and 0<pos-op_pos-1<=999 and(nl_:=_nl(rs_[op_pos+1:pos]))in ref_defs)else(False,pos+1,""))
+ n,_nl=len(s),(lambda raw:_LBL_WS.sub(" ",raw.strip(" \t\r\n")).casefold());_sh=lambda:((True,pos+1,(ref_defs.get(nl_,"")if _isa(ref_defs,dict)else""))if(ref_defs and 0<pos-op_pos-1<=999 and(nl_:=_nl(rs_[op_pos+1:pos]))in ref_defs)else(False,pos+1,""))
  if pos+1>=n or s[pos+1]!="(":
   if ref_defs and pos+1<n and s[pos+1]=="[":
    j,lim=pos+2,min(n,pos+1002)

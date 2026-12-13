@@ -1091,6 +1091,35 @@ def test_v61_astra_seven_closures(tmp_path, monkeypatch):
     assert not _ast("v61_p1g3.py", f"from argparse import {_P}\ndef f(k):\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'yes'])\n    return args.__getattribute__(k)\n")[0]
 
 
+def test_v62_astra_five_closures(tmp_path, monkeypatch):
+    hk, bp = "Authoriz" + "ation", "Be" + "arer "
+    # P1-B: conditional walrus in Compare pops ONLY its own targets (preserves unrelated `flag` correlation) -> 0 FP
+    s_b1 = f'flag = number = 0\n{hk} = ("{bp[:4]}" if flag else "") + ("" if number < 0 > (marker := 1) else "") + ("" if flag else "{bp[4:]}demo")\n'
+    assert not sc.secret_lines_in_text(s_b1, redact_trunc=False)
+    s_b2 = f'h = {{}}\nh["{hk}" if x else "Other"] = ("ok" if (x := 0) < y > (x := 1) else "{bp}abcd")\n'
+    assert sc.secret_lines_in_text(s_b2, redact_trunc=False)
+    # P1-C: Python 3.12+ TypeAlias creates own type-param scope: internal `list[args]` is NOT free (0 FN), external `args.flag` IS free (0 FP)
+    if sys.version_info >= (3, 12):
+        assert [d["code"] for d in _ast("v62_p1c_fn.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--unused'); args = p.{_PA}([])\n    def nested():\n        type Box[args] = list[args]\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+        assert not _ast("v62_p1c_free.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'ok'])\n    def nested():\n        type Box[T] = list[args]\n")[0]
+    # P1-D: leading U+00A0 NBSP filename preserved identically for raw NBSP and percent-encoded %C2%A0
+    r_d = tmp_path / "p62_d"; _wr(r_d / "\u00a0guide.md", "# ok\n")
+    _wr(r_d / "README.md", "[g1](\u00a0guide.md)\n[g2](%C2%A0guide.md)\n")
+    assert not [d for d in au.run_repo_audit(r_d)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    (r_d / "\u00a0guide.md").unlink()
+    assert len([d for d in au.run_repo_audit(r_d)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]) == 2
+    # P1-F (F1 forked piece-copy + F2 empty-piece sampling): strictly O(n + m) linear
+    _lin(monkeypatch, lambda n: sc.py_concat_secret_lines('result = (' + '"a" ' * n + '+ (left if choose else right))' + ' * 2' * n + '\n'), (32, 64, 128))
+    _lin(monkeypatch, lambda n: sc.py_concat_secret_lines('result = (' + '"" ' * n + '+ unknown)' + ' * 2' * n + '\n'), (32, 64, 128))
+    # P1-G (G1 static reflective __getattribute__("__dict__") + G2 class method non-mangled __getattribute__("__flag"))
+    assert not _ast("v62_g1.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'ok'])\n    return args.__getattribute__('__dict__')['flag']\n")[0]
+    assert not _ast("v62_g2.py", f"from argparse import {_P}\nclass Runner:\n    def run(self):\n        p = {_P}(); p.{_AA}('--__flag'); args = p.{_PA}(['--__flag', 'ok'])\n        return args.__getattribute__('__flag')\n")[0]
+    assert [d["code"] for d in _ast("v62_g2_tp.py", f"from argparse import {_P}\nclass Runner:\n    def run(self):\n        p = {_P}(); p.{_AA}('--__flag'); p.{_AA}('--dead'); args = p.{_PA}(['--__flag', 'ok'])\n        return args.__getattribute__('__flag')\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-A literal huge 310-digit int + float inside Compare
+    assert sc.secret_lines_in_text('x = "ok" if True else ("no", ' + "1" + "0" * 309 + " + 1.0 == 0)\n", redact_trunc=False) == set()
+
+
+
 
 
 

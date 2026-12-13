@@ -45,7 +45,7 @@ def _strip_ref_defs(s,defs=None):
     if jt==n or s[jt] =="\n":ok_p=jt+ (jt<n)
   if ok_p<0 and(je==n or s[je] =="\n"):ok_p=je+ (je<n)
   if ok_p<0:break
-  if defs is not None:lbl_=_WS_RE.sub(" ",s[i+1:j_lbl].strip()).casefold();(defs.setdefault(lbl_,_sc._unesc_md(s[d0:d1]))if isinstance(defs,dict)else defs.add(lbl_))
+  if defs is not None:lbl_=_WS_RE.sub(" ",s[i+1:j_lbl].strip(" \t\r\n")).casefold();(defs.setdefault(lbl_,_sc._unesc_md(s[d0:d1]))if isinstance(defs,dict)else defs.add(lbl_))
   p=ok_p
  return("".join("\n" if c=="\n" else " " for c in s[:p]) +s[p:])if p else s
 def _strip_md_code_spans(s,ref_defs=None):

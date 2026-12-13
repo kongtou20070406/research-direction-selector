@@ -65,8 +65,10 @@ def test_v9_mixed_multiline_scrub_surrogate_inv_path_snippet_boundary_chained_ar
     monkeypatch.setattr(rds_repo_audit, "_path_stays_inside", lambda p, r: True if p == sur_path else orig_stay(p, r))
     monkeypatch.setattr(Path, "is_file", lambda self: True if self == sur_path else orig_isfile(self))
     def _sur_run(cmd, *a, **kw):
-        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd):
-            return subprocess.CompletedProcess(cmd, 1, stdout=f"FAILED tests/{sur_name}::test_x\n", stderr="")
+        for t in cmd:
+            if isinstance(t, str) and t.startswith("--junitxml="):
+                (Path(t.split("=", 1)[1]).parent / "inv_ev.json").write_text('{"ran":[],"bad":1}', encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 1, stdout=f"FAILED tests/{sur_name}::test_x\n", stderr="")
         if any("import pytest" in str(t) for t in cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return orig_run(cmd, *a, **kw)
@@ -218,8 +220,10 @@ def test_v10_cross_stream_real_subproc_placeholder_filename_multi_inv_inrepo_sym
     monkeypatch.setattr(rds_repo_audit, "_has_link_below", lambda p, r: False if p == sur_path else orig_hlb(p, r))
     monkeypatch.setattr(Path, "is_file", lambda self: True if self == sur_path else orig_isfile(self))
     def _mc_run(cmd, *a, **kw):
-        if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd):
-            return subprocess.CompletedProcess(cmd, 1, stdout=f"short test summary info\nFAILED {safe_rel}::test_x\n", stderr="")
+        for t in cmd:
+            if isinstance(t, str) and t.startswith("--junitxml="):
+                (Path(t.split("=", 1)[1]).parent / "inv_ev.json").write_text('{"ran":[],"bad":1}', encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 1, stdout=f"short test summary info\nFAILED {safe_rel}::test_x\n", stderr="")
         if any("import pytest" in str(t) for t in cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return orig_run(cmd, *a, **kw)

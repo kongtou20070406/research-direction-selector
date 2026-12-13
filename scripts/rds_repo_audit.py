@@ -245,7 +245,7 @@ def _scan_text_privacy_and_links(repo_root,item,*,strict_public,trie=None):
    else:
     if href not in href_c:
      if not href or href.startswith(("#","<"))or _SCHEME_RE.match(href):href_c[href]=None
-     elif not(tr:=unquote(href.split("#",1)[0].split("?",1)[0].strip()))or any(ch in tr for ch in("*","{","}","<",">","\x01")):href_c[href]=None
+     elif not(tr:=unquote(href.split("#",1)[0].split("?",1)[0].strip(" \t\n\r\f\v")))or any(ch in tr for ch in("*","{","}","<",">","\x01")):href_c[href]=None
      else:
       _mk_st=lambda:("<REDACTED_SECRET>" if(_hrs(href,is_test=False)or _hrs(tr,is_test=False))else _pk.scrub_text(tr)[0])[:80]
       if "\x00" in tr or tr.startswith(("\\\\","//"))or _WIN_DRIVE_RE.match(tr):href_c[href]=("cf","BROKEN-DOC-LINK",f"Malformed or external Markdown link `{_mk_st()}` escapes repository boundary")
