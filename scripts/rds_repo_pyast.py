@@ -82,21 +82,21 @@ def _reach_ids(stmts):
     elif st.orelse and(ex_o:=_r(st.orelse))and not lb[0]:return ex_o
   return 0
  _r(stmts);return rids
-def _collect_bi(nodes,bm,bf,*,chk_dyn=False,mi=None):
+def _collect_bi(nodes,bm,bf,*,chk_dyn=False,mi=None,gn=("locals","vars")):
  hit,add_m,add_f,_m=False,set(),set(),(mi or(lambda a:a))
  for n in nodes:
-  if chk_dyn and _is_dyn_loc(n,bm,bf,_m):hit=True
+  if chk_dyn and _is_dyn_loc(n,bm,bf,_m,gn):hit=True
   if _isa(n,_Im):[_bi_add(nm,bm,add_m)if a.name=="builtins" else(_bi_del(nm,bm),_bi_del(nm,bf))for a in n.names for nm in(_m(a.asname or a.name.split(".")[0]),)]
-  elif _isa(n,_IF):[(_bi_add(nm,bf,add_f)if(n.module=="builtins" and n.level==0 and a.name in("locals","vars"))else(_bi_del(nm,bm),_bi_del(nm,bf)))for a in n.names if a.name!="*" for nm in(_m(a.asname or a.name),)]
+  elif _isa(n,_IF):[(_bi_add(nm,bf,add_f)if(n.module=="builtins" and n.level==0 and a.name in gn)else(_bi_del(nm,bm),_bi_del(nm,bf)))for a in n.names if a.name!="*" for nm in(_m(a.asname or a.name),)]
   elif _isa(n,(_Fn,_AFn,_Cl)):mn=_m(n.name);_bi_del(mn,bm);_bi_del(mn,bf)
   elif _isa(n,(_As,_AA))and n.value is not None:
    ts,v= (n.targets if _isa(n,_As)else[n.target]),n.value
-   is_f= (_isa(v,_N)and _bi_in(_m(v.id),bf))or(_isa(v,_At)and v.attr in("locals","vars")and _isa(v.value,_N)and _bi_in(_m(v.value.id),bm));is_m= (not is_f)and _isa(v,_N)and _bi_in(_m(v.id),bm)
+   is_f= (_isa(v,_N)and _bi_in(_m(v.id),bf))or(_isa(v,_At)and v.attr in gn and _isa(v.value,_N)and _bi_in(_m(v.value.id),bm));is_m= (not is_f)and _isa(v,_N)and _bi_in(_m(v.id),bm)
    [(_bi_add(tn,bf,add_f)if is_f else(_bi_add(tn,bm,add_m)if is_m else(_bi_del(tn,bm),_bi_del(tn,bf))))if(_isa(t,_N)and(tn:=_m(t.id))is not None)else[(_bi_del(_m(nm),bm),_bi_del(_m(nm),bf))for nm in _tgt_names(t)]for t in ts]
- return(hit or(chk_dyn and bool(add_m or add_f)and any(_is_dyn_loc(n,(set(),add_m,set()),(set(),add_f,set()),_m)for n in nodes))),add_m,add_f
-_is_dyn_loc=lambda n,bm,bf,_m=(lambda a:a):_isa(n,_Ca)and not n.args and not n.keywords and((_isa(n.func,_N)and _bi_in(_m(n.func.id),bf))or(_isa(n.func,_At)and n.func.attr in("locals","vars")and _isa(n.func.value,_N)and _bi_in(_m(n.func.value.id),bm)))
-def _nested_free(subs,bm,bf,cls_info=None):
- out,priv,dyn_l,bc=set(),{},False,{};_in_b,_ps,_pp,_emit,_wsh=(lambda nm,ex=None:(nm in bc)or(ex is not None and nm in ex)),(lambda s:[bc.__setitem__(k,bc.get(k,0)+1)for k in s]),(lambda s:[bc.pop(k)if bc[k]==1 else bc.__setitem__(k,bc[k]-1)for k in s]),(lambda k:(priv.setdefault(k[0],set()).add(k[1])if _isa(k,tuple)else out.add(k))),(lambda e:(e,)if _isa(e,_SCOPES)else(e,*_walk_scope(e,hi_:=[]),*hi_))
+ return(hit or(chk_dyn and bool(add_m or add_f)and any(_is_dyn_loc(n,(set(),add_m,set()),(set(),add_f,set()),_m,gn)for n in nodes))),add_m,add_f
+_is_dyn_loc=lambda n,bm,bf,_m=(lambda a:a),gn=("locals","vars"):_isa(n,_Ca)and not n.args and not n.keywords and((_isa(n.func,_N)and _bi_in(_m(n.func.id),bf))or(_isa(n.func,_At)and n.func.attr in gn and _isa(n.func.value,_N)and _bi_in(_m(n.func.value.id),bm)))
+def _nested_free(subs,bm,bf,cls_info=None,gbf=None):
+ out,priv,dyn_l,bc=set(),{},False,{};_in_b,_ps,_pp,_emit,_wsh=(lambda nm,ex=None:(nm in bc)or(ex is not None and nm in ex)),(lambda s:[bc.__setitem__(k,bc.get(k,0)+1)for k in s]),(lambda s:[bc.pop(k)if bc[k]==1 else bc.__setitem__(k,bc[k]-1)for k in s]),(lambda k:(priv.setdefault(k[0],set()).add(k[1])if _isa(k,tuple)else out.add(k))),(lambda e:(e,)if _isa(e,_SCOPES)else(e,*_walk_scope(e,hi_:=[]),*hi_));gbm,gbf_=((gbf[0],set(),set(),None),(gbf[1],set(),set(),None))if gbf else(None,None)
  _mn_id=lambda ci:(lambda a:("\x00"+a)if(a.startswith("__")and not a.endswith("__"))else(("\x00"+a[ci[2]:])if(len(a)>ci[2]+2 and a.startswith(ci[1])and a[ci[2]:ci[2]+2]=="__" and not a.endswith("__"))else a))if ci else(lambda a:a)
  stk=[("SS",sc,None,True,cls_info)for sc in reversed(subs)]
  while stk:
@@ -111,7 +111,7 @@ def _nested_free(subs,bm,bf,cls_info=None):
   elif tg=="CE":[it[2].difference_update(_norm_nm(nm,it[3])for nm in _tgt_names(t))for n in _walk_scope(it[1])if _isa(n,ast.Delete)for t in n.targets]
   elif tg=="FT":_ps(it[3]);[_emit(k)for n in it[1]if id(n)in it[2]and((_isa(n,_N)and _isa(n.ctx,_Ld)and not _in_b(k:=_norm_nm(n.id,it[5]),it[4]))or(_isa(n,ast.NamedExpr)and _isa(n.target,_N)and not _in_b(k:=_norm_nm(n.target.id,it[5]),it[4])))]
   elif tg=="FB":_ps(it[3]);[_emit(k)for n in it[1]if id(n)not in it[2]and _isa(n,_N)and _isa(n.ctx,_Ld)and not _in_b(k:=_norm_nm(n.id,it[4]))]
-  elif tg=="SE":_,expr,ex,lw,io,ci=it;inner=[];_m=_mn_id(ci);[((_emit(k)if(_isa(n,_N)and _isa(n.ctx,_Ld)and not _in_b(k:=_norm_nm(n.id,ci),ex))else(_emit(k)if(lw and _isa(n,ast.NamedExpr)and _isa(n.target,_N)and not _in_b(k:=_norm_nm(n.target.id,ci),ex))else None)),(dyn_l:=True)if(io and _is_dyn_loc(n,bm,bf,_m))else None)for n in((inner.append(expr)or())if _isa(expr,_SCOPES)else[expr,*_walk_scope(expr,inner)])];stk.extend(("SS",ch,ex,io,ci)for ch in reversed(inner))
+  elif tg=="SE":_,expr,ex,lw,io,ci=it;inner=[];_m=_mn_id(ci);[((_emit(k)if(_isa(n,_N)and _isa(n.ctx,_Ld)and not _in_b(k:=_norm_nm(n.id,ci),ex))else(_emit(k)if(lw and _isa(n,ast.NamedExpr)and _isa(n.target,_N)and not _in_b(k:=_norm_nm(n.target.id,ci),ex))else None)),(dyn_l:=True)if((io and _is_dyn_loc(n,bm,bf,_m))or(gbf and _is_dyn_loc(n,gbm,gbf_,_m,("globals",))))else None)for n in((inner.append(expr)or())if _isa(expr,_SCOPES)else[expr,*_walk_scope(expr,inner)])];stk.extend(("SS",ch,ex,io,ci)for ch in reversed(inner))
   elif tg=="CG":_,sc,ix,comp_b,ex,io,ci=it;((stk.append(("P",comp_b)),stk.extend(("SE",e,None,True,io,ci)for e in reversed((sc.key,sc.value)if _isa(sc,ast.DictComp)else(sc.elt,))))if ix==len(sc.generators)else((g:=sc.generators[ix]),stk.append(("CG",sc,ix+1,comp_b,ex,io,ci)),stk.extend(("SE",ife,None,True,io,ci)for ife in reversed(g.ifs)),stk.extend((("CB",g.target,comp_b,ci),("SE",g.target,None,True,io,ci),("SE",g.iter,ex if ix==0 else None,True,io,ci)))))
   elif tg=="CS":
    _,st,cls_b,cls_gn,ci_in,cls_ta=it
@@ -130,7 +130,7 @@ def _nested_free(subs,bm,bf,cls_info=None):
    else:
     inner=[];bnodes=list(_walk_scope(sc,inner));tps={_norm_nm(tp.name,ci)for tp in _ga(sc,"type_params",())if _isa(_ga(tp,"name",None),str)};ohdrs,thdrs=(*sc.args.defaults,*(x for x in sc.args.kw_defaults if x is not None),*_ga(sc,"decorator_list",())),(*_ga(sc,"type_params",()),*(a.annotation for a in(*sc.args.posonlyargs,*sc.args.args,*sc.args.kwonlyargs,sc.args.vararg,sc.args.kwarg)if a and a.annotation),*((sc.returns,)if _ga(sc,"returns",None)else()));oids,tids={id(n)for e in ohdrs for n in _wsh(e)},{id(n)for e in thdrs for n in _wsh(e)};hids=oids|tids
     gn={_norm_nm(nm,ci)for n in bnodes if id(n)not in hids and _isa(n,(ast.Global,ast.Nonlocal))for nm in n.names};locs=({_norm_nm(n.id,ci)for n in bnodes if id(n)not in hids and _isa(n,_N)and _isa(n.ctx,_St)}|{_norm_nm(nm,ci)for nm in _fn_param_names(sc.args)}|{_norm_nm(nm,ci)for n in bnodes if id(n)not in hids and _isa(n,_BIND_N)and _isa((nm:=_bind_nm(n)),str)}|{_norm_nm(a.asname or a.name.split(".")[0],ci)for n in bnodes if id(n)not in hids and _isa(n,(_Im,_IF))for a in n.names if a.name!="*"}|{_norm_nm(ch.name,ci)for ch in inner if id(ch)not in hids and _isa(ch,(_Fn,_AFn,_Cl))}|{_norm_nm(ch.name.id,ci)for ch in inner if id(ch)not in hids and _TA and _isa(ch,_TA)and _isa(ch.name,_N)}|tps)-gn
-    [_emit(nm)for nm in gn if not _in_b(nm)];(io and any(id(n)in hids and _is_dyn_loc(n,bm,bf,_m)for n in bnodes)and(dyn_l:=True));[_emit(k)for n in bnodes if id(n)in oids and((_isa(n,_N)and _isa(n.ctx,_Ld)and not _in_b(k:=_norm_nm(n.id,ci),ex))or(_isa(n,ast.NamedExpr)and _isa(n.target,_N)and not _in_b(k:=_norm_nm(n.target.id,ci),ex)))]
+    [_emit(nm)for nm in gn if not _in_b(nm)];(((io and any(id(n)in hids and _is_dyn_loc(n,bm,bf,_m)for n in bnodes))or(gbf and _collect_bi(bnodes,gbm,gbf_,chk_dyn=True,mi=_m,gn=("globals",))[0]))and(dyn_l:=True));[_emit(k)for n in bnodes if id(n)in oids and((_isa(n,_N)and _isa(n.ctx,_Ld)and not _in_b(k:=_norm_nm(n.id,ci),ex))or(_isa(n,ast.NamedExpr)and _isa(n.target,_N)and not _in_b(k:=_norm_nm(n.target.id,ci),ex)))]
     stk.append(("P",locs));stk.extend(("SS",ch,None,False,ci)for ch in reversed(inner)if id(ch)not in hids);stk.append(("FB",bnodes,hids,locs,ci));stk.append(("P",tps));stk.extend(("SS",ch,ex,io,ci)for ch in reversed(inner)if id(ch)in tids);stk.append(("FT",bnodes,tids,tps,ex,ci));stk.extend(("SS",ch,ex,io,ci)for ch in reversed(inner)if id(ch)in oids)
  return out,priv,dyn_l
 def _match_priv_trie(fpriv,cls_n,targets):

@@ -1168,6 +1168,23 @@ def test_v64_astra_three_closures(tmp_path):
     assert fb == fn and len(fb) == 1 and fb[0][1] == 5 and "train.md" in fb[0][2]
 
 
+def test_v65_astra_three_closures():
+    # P1-A: `And` + walrus wrapped in `is not None` Compare clears old alias in if-body (0 FN), while `Call(a and (cfg := ...))` keeps 0 FP
+    c_a = _ast("v65_a.py", f"from argparse import {_P}\ndef run(load_saved):\n    p = {_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    if cfg.resume and (cfg := load_saved(cfg.resume)) is not None:\n        return cfg.epochs\n")[0]
+    assert len(c_a) == 1 and "`epochs`" in c_a[0]["message"]
+    assert not _ast("v65_a_fp.py", f"from argparse import {_P}\ndef run(load_saved, f, a):\n    p = {_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    if cfg.resume and f(a and (cfg := load_saved(cfg.resume))):\n        return cfg.epochs\n")[0]
+    # P1-B: `while (cfg := load_saved(path)) is None:` applies final falsy test rebind on normal exit (0 FN), while `or` + `break` preserves reachable read (0 FP)
+    c_b1 = _ast("v65_b1.py", f"from argparse import {_P}\ndef run(load_saved, wait):\n    p = {_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    path = cfg.resume\n    while (cfg := load_saved(path)) is None:\n        wait()\n    return cfg.epochs\n")[0]
+    assert len(c_b1) == 1 and "`epochs`" in c_b1[0]["message"]
+    c_b2 = _ast("v65_b2.py", f"from argparse import {_P}\ndef run(load_saved, wait, early):\n    p = {_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    path = cfg.resume\n    while (cfg := load_saved(path)) is None:\n        if early: break\n        wait()\n    return cfg.epochs\n")[0]
+    assert len(c_b2) == 1 and "`epochs`" in c_b2[0]["message"]
+    assert not _ast("v65_b3_fp.py", f"from argparse import {_P}\ndef run(load_saved, cond, early):\n    p = {_P}(); p.{_AA}('--resume'); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    while cond or (cfg := load_saved(cfg.resume)) is None:\n        if early: break\n    return cfg.epochs\n")[0]
+    # P1-C: module-level `from builtins import globals as module_vars` alias degrades safely (0 FP) while regular def `globals()` stays 0 FN
+    assert not _ast("v65_c_fp.py", f"from argparse import {_P}\nfrom builtins import globals as module_vars\ndef train():\n    return module_vars()['cfg'].epochs\nif __name__ == '__main__':\n    p = {_P}(); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    print(train())\n")[0]
+    c_c_fn = _ast("v65_c_fn.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--epochs', type=int)\n    cfg = p.{_PA}()\n    _ = globals()\n    return 0\n")[0]
+    assert len(c_c_fn) == 1 and "`epochs`" in c_c_fn[0]["message"]
+
+
 
 
 
