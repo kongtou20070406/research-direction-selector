@@ -74,17 +74,20 @@ def _reach_ids(stmts):
   return 0
  _r(stmts);return rids
 def _bi_expr_k(e,bm,bf,_m,gn):
- k,q=0,[e]
+ k,q=0,[(e,0)]
  while q:
-  if _isa(u:=q.pop(),_N):k|=(1 if _bi_in(_m(u.id),bf)else 0)|(2 if _bi_in(_m(u.id),bm)else 0)
-  elif _isa(u,_At)and u.attr in gn and _isa(u.value,_N)and _bi_in(_m(u.value.id),bm):k|=1
-  elif _isa(u,ast.NamedExpr):q.append(u.value)
-  elif _isa(u,ast.IfExp):q.extend((u.body,u.orelse)if(tv:=_parg._const_bool(u.test))is None else((u.body,)if tv else(u.orelse,)))
+  u,md=q.pop()
+  if _isa(u,_N):k|=(1 if _bi_in(_m(u.id),bm)else 0)if md else((1 if _bi_in(_m(u.id),bf)else 0)|(2 if _bi_in(_m(u.id),bm)else 0))
+  elif not md and _isa(u,_At)and u.attr in gn:q.append((u.value,1))
+  elif _isa(u,ast.NamedExpr):q.append((u.value,md))
+  elif _isa(u,ast.IfExp):q.extend(((u.body,md),(u.orelse,md))if(tv:=_parg._const_bool(u.test))is None else(((u.body,md),)if tv else((u.orelse,md),)))
   elif _isa(u,ast.BoolOp):
-   scv,ctv=(False,True)if _isa(u.op,ast.And)else(True,False)
-   for v in u.values:
-    if(cv:=_parg._const_bool(v))is not ctv:q.append(v)
-    if cv is scv:break
+   if _isa(u.op,ast.And):
+    if all(_parg._const_bool(v)is not False for v in u.values[:-1]):q.append((u.values[-1],md))
+   else:
+    for v in u.values:
+     if(cv:=_parg._const_bool(v))is not False:q.append((v,md))
+     if cv is True:break
  return k
 def _collect_bi(nodes,bm,bf,*,chk_dyn=False,mi=None,gn=("locals","vars"),top_ids=None):
  hit,add_m,add_f,_m=False,set(),set(),(mi or(lambda a:a))
@@ -94,13 +97,13 @@ def _collect_bi(nodes,bm,bf,*,chk_dyn=False,mi=None,gn=("locals","vars"),top_ids
   if _isa(n,_Im):[_bi_add(nm,bm,add_m)if a.name=="builtins" else(can_del and(_bi_del(nm,bm),_bi_del(nm,bf)))for a in n.names for nm in(_m(a.asname or a.name.split(".")[0]),)]
   elif _isa(n,_IF):[(_bi_add(nm,bf,add_f)if(n.module=="builtins" and n.level==0 and a.name in gn)else(can_del and(_bi_del(nm,bm),_bi_del(nm,bf))))for a in n.names if a.name!="*" for nm in(_m(a.asname or a.name),)]
   elif _isa(n,(_Fn,_AFn,_Cl)):mn=_m(n.name);(can_del and(_bi_del(mn,bm),_bi_del(mn,bf)))
+  elif _isa(n,ast.NamedExpr)and _isa(n.target,_N):ek,tn=_bi_expr_k(n.value,bm,bf,_m,gn),_m(n.target.id);((ek&1)and _bi_add(tn,bf,add_f));((ek&2)and _bi_add(tn,bm,add_m))
   elif _isa(n,(_As,_AA))and n.value is not None:
    ts,v=(n.targets if _isa(n,_As)else[n.target]),n.value
    if chk_dyn and any(_is_dyn_loc(x,bm,bf,_m,gn)for x in(v,*_walk_scope(v))):hit=True
-   ek=_bi_expr_k(v,bm,bf,_m,gn)
-   [(((_bi_add(tn,bf,add_f)if(ek&1)else(can_del and _bi_del(tn,bf))),(_bi_add(tn,bm,add_m)if(ek&2)else(can_del and _bi_del(tn,bm))))if(_isa(t,_N)and(tn:=_m(t.id))is not None)else[(can_del and(_bi_del(_m(nm),bm),_bi_del(_m(nm),bf)))for nm in _tgt_names(t)])for t in ts]
- return(hit or(chk_dyn and bool(add_m or add_f)and any(_is_dyn_loc(n,(set(),add_m,set()),(set(),add_f,set()),_m,gn)for n in nodes))),add_m,add_f
-_is_dyn_loc=lambda n,bm,bf,_m=(lambda a:a),gn=("locals","vars"):_isa(n,_Ca)and not n.args and not n.keywords and((_isa(n.func,_N)and _bi_in(_m(n.func.id),bf))or(_isa(n.func,_At)and n.func.attr in gn and _isa(n.func.value,_N)and _bi_in(_m(n.func.value.id),bm)))
+   ek=_bi_expr_k(v,bm,bf,_m,gn);[(((_bi_add(tn,bf,add_f)if(ek&1)else(can_del and _bi_del(tn,bf))),(_bi_add(tn,bm,add_m)if(ek&2)else(can_del and _bi_del(tn,bm))))if(_isa(t,_N)and(tn:=_m(t.id))is not None)else[(can_del and(_bi_del(_m(nm),bm),_bi_del(_m(nm),bf)))for nm in _tgt_names(t)])for t in ts]
+ return(hit or(chk_dyn and bool(bm[1]or bf[1])and any(_is_dyn_loc(n,(set(),bm[1],set()),(set(),bf[1],set()),_m,gn)for n in nodes))),add_m,add_f
+_is_dyn_loc=lambda n,bm,bf,_m=(lambda a:a),gn=("locals","vars"):_isa(n,_Ca)and not n.args and not n.keywords and bool(_bi_expr_k(n.func,bm,bf,_m,gn)&1)
 def _nested_free(subs,bm,bf,cls_info=None,gbf=None):
  out,priv,dyn_l,bc=set(),{},False,{};_in_b,_ps,_pp,_emit,_wsh=(lambda nm,ex=None:(nm in bc)or(ex is not None and nm in ex)),(lambda s:[bc.__setitem__(k,bc.get(k,0)+1)for k in s]),(lambda s:[bc.pop(k)if bc[k]==1 else bc.__setitem__(k,bc[k]-1)for k in s]),(lambda k:(priv.setdefault(k[0],set()).add(k[1])if _isa(k,tuple)else out.add(k))),(lambda e:(e,)if _isa(e,_SCOPES)else(e,*_walk_scope(e,hi_:=[]),*hi_))
  _mn_id=lambda ci:(lambda a:("\x00"+a)if(a.startswith("__")and not a.endswith("__"))else(("\x00"+a[ci[2]:])if(len(a)>ci[2]+2 and a.startswith(ci[1])and a[ci[2]:ci[2]+2]=="__" and not a.endswith("__"))else a))if ci else(lambda a:a)
@@ -140,7 +143,7 @@ def _nested_free(subs,bm,bf,cls_info=None,gbf=None):
     if gs_:
      dm_,df_,gpns,gmb_,gfb_=set(),set(),{_m(nm)for nm in _fn_param_names(sc.args)},(gs_[0],set(),set(),None),(gs_[1],set(),set(),None);pa_=(*sc.args.posonlyargs,*sc.args.args);d_p=[*((pa_[len(pa_)-len(sc.args.defaults):][i].arg,dv)for i,dv in enumerate(sc.args.defaults)),*((a.arg,dv)for a,dv in zip(sc.args.kwonlyargs,sc.args.kw_defaults)if dv is not None)];d_k=[(_m(pn),_bi_expr_k(dv,gmb_,gfb_,_m,("globals",)))for pn,dv in d_p];gb0,gf0=(gs_[0]-gpns)|{pn for pn,ek in d_k if ek&2},(gs_[1]-gpns)|{pn for pn,ek in d_k if ek&1}
      if any(id(n)in hids and _is_dyn_loc(n,gmb_,gfb_,_m,("globals",))for n in bnodes):dyn_l=True
-     gh,gam,gaf=_collect_bi([n for n in bnodes if id(n)not in hids],(gb0,set(),dm_,None),(gf0,set(),df_,None),chk_dyn=True,mi=_m,gn=("globals",),top_ids=({id(s)for s in sc.body}if _isa(sc.body,list)else None));(gh and(dyn_l:=True));g_in=((gb0|gam)-dm_,(gf0|gaf)-df_)
+     gh,gam,gaf=_collect_bi([n for n in bnodes if id(n)not in hids],(gb0,set(),dm_,None),(gf0,set(),df_,None),chk_dyn=True,mi=_m,gn=("globals",),top_ids=({id(s)for s in sc.body}if _isa(sc.body,list)else None));(gh and(dyn_l:=True));g_in=((gb0-dm_)|gam,(gf0-df_)|gaf)
     [_emit(nm)for nm in gn if not _in_b(nm)];(io and any(id(n)in hids and _is_dyn_loc(n,bm,bf,_m)for n in bnodes)and(dyn_l:=True));[_emit(k)for n in bnodes if id(n)in oids and((_isa(n,_N)and _isa(n.ctx,_Ld)and not _in_b(k:=_norm_nm(n.id,ci),ex))or(_isa(n,ast.NamedExpr)and _isa(n.target,_N)and not _in_b(k:=_norm_nm(n.target.id,ci),ex)))]
     stk.append(("P",locs));stk.extend(("SS",ch,None,False,ci,g_in)for ch in reversed(inner)if id(ch)not in hids);stk.append(("FB",bnodes,hids,locs,ci));stk.append(("P",tps));stk.extend(("SS",ch,ex,io,ci,gs_)for ch in reversed(inner)if id(ch)in tids);stk.append(("FT",bnodes,tids,tps,ex,ci));stk.extend(("SS",ch,ex,io,ci,gs_)for ch in reversed(inner)if id(ch)in oids)
  return out,priv,dyn_l
@@ -238,12 +241,10 @@ def _scan_python_ast(rel,text,*,raw_bytes=None,is_test,soft_lines,max_lines,repo
    if not any(k in(low_fn:=fn.name.lower())for k in("parity","causal","blind","grad","backward")):continue
    if "causal" in low_fn and re.search(r"\.sum\(\)\s*(?:\.\s*backward\(|\n[\s\S]{0,120}\.backward\()",seg:="".join(plns[fn.lineno-1:_ga(fn,"end_lineno",fn.lineno)]))and "randn" not in seg:susp.append(_f("CAUSAL-UNWEIGHTED-SUM",rel,_sp_pos(fn.lineno,fn.col_offset),f"`{_disp_id(fn.name)}()` uses unweighted `.sum()` before `.backward()`; signed leaks [a, -a] can cancel to 0"))
    if "parity" in low_fn:
-    rg_c,has_and_rg,has_cmp_rg,po_st= {},False,False,[(fn,False)]
+    rg_c,has_and_rg,has_cmp_rg,po_st={},False,False,[(fn,False)]
     while po_st:
      nd,seen=po_st.pop()
      if not seen:po_st.append((nd,True));po_st.extend((c,False)for c in _ic(nd));continue
-     rg_c[id(nd)] =1 if(_isa(nd,_At)and nd.attr=="requires_grad")else sum(rg_c.get(id(c),0)for c in _ic(nd))
-     if _isa(nd,ast.Compare)and any(_isa(o,(ast.Eq,ast.NotEq))for o in nd.ops)and sum(rg_c.get(id(p),0) >0 for p in(nd.left,*nd.comparators)) >=2:has_cmp_rg=True
-     elif _isa(nd,ast.If)and _isa(nd.test,ast.BoolOp)and _isa(nd.test.op,ast.And)and sum(rg_c.get(id(v),0) >0 for v in nd.test.values) >=2:has_and_rg=True
+     rg_c[id(nd)]=1 if(_isa(nd,_At)and nd.attr=="requires_grad")else sum(rg_c.get(id(c),0)for c in _ic(nd));(_isa(nd,ast.Compare)and any(_isa(o,(ast.Eq,ast.NotEq))for o in nd.ops)and sum(rg_c.get(id(p),0)>0 for p in(nd.left,*nd.comparators))>=2 and(has_cmp_rg:=True));(_isa(nd,ast.If)and _isa(nd.test,ast.BoolOp)and _isa(nd.test.op,ast.And)and sum(rg_c.get(id(v),0)>0 for v in nd.test.values)>=2 and(has_and_rg:=True))
     if has_and_rg and not has_cmp_rg:susp.append(_f("PARITY-SILENT-DETACH-SKIP",rel,_sp_pos(fn.lineno,fn.col_offset),f"`{_disp_id(fn.name)}()` gates backward parity on `both requires_grad` without mismatch rejection; a detached candidate can silently pass"))
  return conf,susp,sorted(set(imps)),tfs,True,("; ".join(arg_nts[:8]) + (f" (+{len(arg_nts) -8} more)" if len(arg_nts) >8 else "")if arg_nts else None)

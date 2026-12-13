@@ -1282,6 +1282,29 @@ def test_v69_astra_final_p1_and_p2(tmp_path):
     assert c2 == [("dead_guard.py", "epochs")], c2
 
 
+def test_v70_astra_seven_closures(tmp_path):
+    # All 7 independent full-repo cases requested by Astra v69 (5 positive 0-FP A-E + 2 negative 0-FN P2 controls)
+    hdr = f"import argparse\np = argparse.{_P}(); p.{_AA}('--epochs', type=int, default=3)\ncfg = p.{_PA}([])\n"
+    r = tmp_path / "v70"
+    # Reproducer A: module-level default arg binds globals before later `ns = dict` -> 0 FP
+    _wr(r / "rep_a.py", hdr + "ns = globals\ndef read_epochs(ns=(None or ns)):\n    return ns()['cfg'].epochs\nns = dict\nprint(read_epochs())\n")
+    # Reproducer B: module-level `if override is not None: ns = override` does not kill `ns` -> 0 FP
+    _wr(r / "rep_b.py", hdr + "ns = globals\noverride = None\nif override is not None:\n    ns = override\ndef read_epochs():\n    return ns()['cfg'].epochs\nprint(read_epochs())\n")
+    # Reproducer C: direct call on conditional expression `(None or globals)()` -> 0 FP
+    _wr(r / "rep_c.py", hdr + "print((None or globals)()['cfg'].epochs)\n")
+    # Reproducer D: conditional builtins module receiver `(None or builtins).globals` -> 0 FP
+    _wr(r / "rep_d.py", hdr + "import builtins\nns = (None or builtins).globals\nprint(ns()['cfg'].epochs)\n")
+    # Reproducer E: walrus `if (ns := override or globals):` binds `ns` -> 0 FP
+    _wr(r / "rep_e.py", hdr + "def read_epochs(override=None):\n    if (ns := override or globals):\n        return ns()['cfg'].epochs\nprint(read_epochs())\n")
+    # P2-1 negative control: `ns = globals and dict` (truthy globals cannot be returned by And) -> flags epochs
+    _wr(r / "neg_and.py", hdr + "ns = globals and dict\nprint(ns())\n")
+    # P2-2 negative control: `ns = None or globals; ns = dict; print(ns())` -> flags epochs
+    _wr(r / "neg_over.py", hdr + "ns = None or globals\nns = dict\nprint(ns())\n")
+    got = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert got == [("neg_and.py", "epochs"), ("neg_over.py", "epochs")], got
+
+
+
 
 
 
