@@ -6,28 +6,31 @@ if(_HERE:=str(Path(__file__).resolve().parent))not in sys.path:sys.path.insert(0
 import rds_repo_scrub as _sc
 _isa,_env_set,_env_mut,_env_with,_env_pop,_merge_ev=isinstance,_sc._env_set,_sc._env_mut,_sc._env_with,_sc._env_pop,_sc._merge_ev
 _bl,_aks,_N,_T,_L,_S,_I,_BO,_NE,_SUB,_AT,_ic=bisect.bisect_left,_sc._AUTH_KEY_RE.search,ast.Name,ast.Tuple,ast.List,ast.Starred,ast.IfExp,ast.BoolOp,ast.NamedExpr,ast.Subscript,ast.AST,ast.iter_child_nodes
-
-
-_cmp_op=lambda op,a,b:(a==b)if _isa(op,ast.Eq)else((a!=b)if _isa(op,ast.NotEq)else((((a is b)if _isa(op,ast.Is)else(a is not b))if(type(a)is not type(b)or a is None or _isa(a,bool))else None)if _isa(op,(ast.Is,ast.IsNot))else((((a<b)if _isa(op,ast.Lt)else((a<=b)if _isa(op,ast.LtE)else((a>b)if _isa(op,ast.Gt)else(a>=b))))if((_isa(a,(int,float))and _isa(b,(int,float)))or(type(a)is type(b)and _isa(a,(str,bytes))))else None)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else((((a in b)if _isa(op,ast.In)else(a not in b))if((type(a)is type(b)and _isa(a,(str,bytes)))or(_isa(b,bytes)and _isa(a,int)and 0<=a<=255)or _isa(b,tuple))else None)if _isa(op,(ast.In,ast.NotIn))else None))))
-def eval_cmp(nd,nid,cs_,cb_,cn_,tv_,nn_,in_,im_,cmp_d):
- def _cv(x):
+_cmp_op=lambda op,a,b:(a==b)if _isa(op,ast.Eq)else((a!=b)if _isa(op,ast.NotEq)else((((a is b)if _isa(op,ast.Is)else(a is not b))if(type(a)is not type(b)or a is None or _isa(a,bool))else None)if _isa(op,(ast.Is,ast.IsNot))else((((a<b)if _isa(op,ast.Lt)else((a<=b)if _isa(op,ast.LtE)else((a>b)if _isa(op,ast.Gt)else(a>=b))))if((_isa(a,(int,float))and _isa(b,(int,float)))or(type(a)is type(b)and _isa(a,(str,bytes))))else None)if _isa(op,(ast.Lt,ast.LtE,ast.Gt,ast.GtE))else((((a in b)if _isa(op,ast.In)else(a not in b))if((type(a)is type(b)and _isa(a,(str,bytes)))or(_isa(b,bytes)and _isa(a,int)and 0<=a<=255)or _isa(b,(tuple,list)))else None)if _isa(op,(ast.In,ast.NotIn))else None))))
+def eval_cmp(nd,nid,cs_,cb_,cn_,tv_,nn_,in_,im_,cmp_d,hn_):
+ bud=[256]
+ def _cv(x,d=0):
+  while _isa(x,_NE)and d<8:x,d=x.value,d+1
   ix=id(x)
   if ix in cs_:return True,cs_[ix]
   if ix in cb_:return True,cb_[ix]
   if ix in cn_:return True,cn_[ix]
   if _isa(x,ast.Constant)and x.value is None:return True,None
-  if _isa(x,ast.UnaryOp)and _isa(x.op,ast.Not)and ix in tv_:return True,tv_[ix]
-  if _isa(x,(_T,_L)):
-   xs_=[_cv(e)for e in x.elts]
-   if all(ok for ok,_ in xs_):return True,tuple(v for _,v in xs_)
+  if _isa(x,ast.UnaryOp)and _isa(x.op,ast.Not)and ix in tv_ and ix not in hn_:return True,tv_[ix]
+  if _isa(x,(_T,_L))and d<8 and len(x.elts)<=64 and bud[0]>0:
+   bud[0]-=len(x.elts)+1;xs_=[_cv(e,d+1)for e in x.elts]
+   if all(ok for ok,_ in xs_):return True,(tuple(v for _,v in xs_)if _isa(x,_T)else[v for _,v in xs_])
   return False,None
- pv,ak=_cv(nd.left),True
+ pv,ak,sn=_cv(nd.left),True,id(nd.left)in hn_
  for i_,(op_,cp_)in enumerate(zip(nd.ops,nd.comparators)):
-  cv_=_cv(cp_);r_=_cmp_op(op_,pv[1],cv_[1])if(pv[0]and cv_[0])else None
-  if r_ is False:tv_[nid]=cn_[nid]=False;nn_.add(nid);in_.add(nid);im_[nid]=0;cmp_d.update(id(x_)for x_ in nd.comparators[i_+1:]);return
+  sn=sn or(id(cp_)in hn_);cv_=_cv(cp_);r_=_cmp_op(op_,pv[1],cv_[1])if(pv[0]and cv_[0])else None
+  if r_ is False:
+   cmp_d.update(id(x_)for x_ in nd.comparators[i_+1:])
+   if not sn:tv_[nid]=False;((cn_.__setitem__(nid,False),nn_.add(nid),in_.add(nid),im_.__setitem__(nid,0))if nid not in hn_ else None)
+   return
   if r_ is not True:ak=False
   pv=cv_
- if ak and nd.ops:tv_[nid]=cn_[nid]=True;nn_.add(nid);in_.add(nid);im_[nid]=1
+ if ak and nd.ops and not sn:tv_[nid]=True;((cn_.__setitem__(nid,True),nn_.add(nid),in_.add(nid),im_.__setitem__(nid,1))if nid not in hn_ else None)
 def dead_ids(tree,tv_,cd=()):
  dead,stk=set(),[(tree,False)]
  while stk:
@@ -232,14 +235,15 @@ def scan_auth_assigns(order,ctx):
     if ti and id(te[k].value)in ha and(slo:=lo+min(k,r0)) < (shi:=hi-min(tl,r1)):st.append((te[k].value,None,ve,slo,shi,va,vc,fx,ne_pos,exl and k<=r0 and tl<=r1,_pev(slo),_tl(shi-1,te[k].value),*_lm_s(te[k].value)))
     [_pe(te[nt-s+j],ve[hi-s+j],_pev(hi-s+j),_tl(hi-s+j,te[nt-s+j]))for j in range(s)]
   if p_tr and _th(v0,True):hvs.add(_siv(t0));hvs.add(_siv(v0))
- dead=ctx.get("dead")or set()
+ dead,btv_c=ctx.get("dead")or set(),ctx.get("btv_c")
  for nd in order:
   if id(nd)in dead:continue
   if _isa(nd,ast.Assign):
+   (btv_c.clear()if btv_c is not None else None)
    if len(nd.targets) >1 and any(id(t)in hs for t in nd.targets):
     alm= {};aclr,has_direct_sub,v_nt= [False],any(_isa(ot,_SUB)for ot in nd.targets),_ne_tgts(nd.value)
     for t in nd.targets:_pair_assign(t,nd.value,dict(alm)if(alm and not aclr[0])else None,aclr[0]);_ulhs(t,nd.value,{},alm,aclr,dst=has_direct_sub,ntg=v_nt)
    else:[_pair_assign(t,nd.value)for t in nd.targets]
-  elif(_isa(nd,(ast.AnnAssign,_NE))and nd.value is not None and((ke_tr:=_ate(nd.target))[0]or(ke_tr[1]and rt)))or(_isa(nd,ast.keyword)and nd.arg and _aks(nd.arg)and(ke_tr:= ([{}],False))):tgt=nd.target if hasattr(nd,"target")else nd;_chka([tgt],nd.value,ke_tr[0],ssl=(tgt.slice if _isa(tgt,_SUB)else None),kt=ke_tr[1])
-  elif _isa(nd,ast.Dict)or(_isa(nd,(_T,_L))and len(nd.elts) ==2):[_chka([k],v,ke_tr[0],kt=ke_tr[1])for k,v in(zip(nd.keys,nd.values)if _isa(nd,ast.Dict)else[(nd.elts[0],nd.elts[1])])if k is not None and((ke_tr:=_ake(k))[0]or(ke_tr[1]and rt))]
+  elif(_isa(nd,(ast.AnnAssign,_NE))and nd.value is not None and((ke_tr:=_ate(nd.target))[0]or(ke_tr[1]and rt)))or(_isa(nd,ast.keyword)and nd.arg and _aks(nd.arg)and(ke_tr:= ([{}],False))):(btv_c.clear()if(btv_c is not None and len(btv_c)>512)else None);tgt=nd.target if hasattr(nd,"target")else nd;_chka([tgt],nd.value,ke_tr[0],ssl=(tgt.slice if _isa(tgt,_SUB)else None),kt=ke_tr[1])
+  elif _isa(nd,ast.Dict)or(_isa(nd,(_T,_L))and len(nd.elts) ==2):(btv_c.clear()if(btv_c is not None and len(btv_c)>512)else None);[_chka([k],v,ke_tr[0],kt=ke_tr[1])for k,v in(zip(nd.keys,nd.values)if _isa(nd,ast.Dict)else[(nd.elts[0],nd.elts[1])])if k is not None and((ke_tr:=_ake(k))[0]or(ke_tr[1]and rt))]
   elif _isa(nd,ast.arguments):pos= [*nd.posonlyargs,*nd.args];[_chka([a],d)for a,d in(*zip(pos[len(pos) -len(nd.defaults):],nd.defaults),*zip(nd.kwonlyargs,nd.kw_defaults))if d is not None and _aks(a.arg)]

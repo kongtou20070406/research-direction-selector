@@ -948,5 +948,49 @@ def test_v58_astra_ten_closures(tmp_path, monkeypatch):
     _lin(monkeypatch, lambda n: sc.py_concat_secret_lines(f'x, h["{hk}"] = ' * n + "(" + "a or " * n + "a, 0) if flag else (0, 0)\n"), (32, 64, 128))
 
 
+def test_v59_astra_nine_closures(tmp_path, monkeypatch):
+    sk_p, hk = "s" + "k-", "Authoriz" + "ation"
+    # P1-A: unknown `raise err` preserves excluded FileNotFoundError across except OSError + inner bare raise -> 0 FP
+    assert not _ast("v59_p1a.py", f"from argparse import {_P}\ndef f(err):\n    p = {_P}(); p.{_AA}('--x')\n    try: raise err\n    except FileNotFoundError: return\n    except OSError:\n        try: raise\n        except FileNotFoundError: args = p.{_PA}([])\n")[0]
+    # P1-B: multi-level nested bare raise on implicit work() preserves Both(ValueError, LookupError) -> 0 FP
+    assert not _ast("v59_p1b.py", f"from argparse import {_P}\ndef f(work):\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n    try: work()\n    except ValueError:\n        try: raise\n        except ValueError:\n            try: raise\n            except LookupError: return args.x\n")[0]
+    # P1-B bonus: mixed explicit raise ValueError + implicit work() still preserves Both(ValueError, LookupError) -> 0 FP
+    assert not _ast("v59_p1b2.py", f"from argparse import {_P}\ndef f(cond, work):\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n    try:\n        if cond: raise ValueError\n        work()\n    except ValueError:\n        try: raise\n        except LookupError: return args.x\n")[0]
+    # P1-C: impure `work(); raise` inside while-break (1-level & 2-level) must NOT strip outer PermissionError -> 0 FP
+    assert not _ast("v59_p1c.py", f"from argparse import {_P}\ndef f(flag, work):\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n    try:\n        if flag: raise FileNotFoundError\n        raise PermissionError\n    except OSError:\n        while True:\n            try:\n                work(); raise\n            except FileNotFoundError: break\n        try: raise\n        except PermissionError: return args.x\n")[0]
+    assert not _ast("v59_p1c2.py", f"from argparse import {_P}\ndef f(flag, work):\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n    try:\n        if flag: raise FileNotFoundError\n        raise PermissionError\n    except OSError:\n        while True:\n            try:\n                work(); raise\n            except FileNotFoundError:\n                try: raise\n                except FileNotFoundError: break\n        try: raise\n        except PermissionError: return args.x\n")[0]
+    # P1-D: chained compare short-circuit before trailing NamedExpr -> 0 confirmed FP, still redacted for pack
+    s_d1 = f'result = 1 > 2 == (v := "{sk_p}" + "A" * 20)\n'
+    s_d2 = f'result = (v := 1) > 2 == (w := "{sk_p}" + "A" * 20)\n'
+    assert not sc.secret_lines_in_text(s_d1, redact_trunc=False) and sc.secret_lines_in_text(s_d1, redact_trunc=True) == {1}
+    assert not sc.secret_lines_in_text(s_d2, redact_trunc=False) and sc.secret_lines_in_text(s_d2, redact_trunc=True) == {1}
+    # P1-E: list vs tuple type distinction (confirmed 0 FP on `[] in [()]` + pack redaction on `[] not in [()]`)
+    assert not sc.secret_lines_in_text(f'if [] in [()]:\n    value = "{sk_p}" + "A" * 20\n', redact_trunc=False)
+    assert not sc.secret_lines_in_text(f'if [] == ():\n    value = "{sk_p}" + "A" * 20\n', redact_trunc=False)
+    r_e, pk_e = tmp_path / "p59_e", tmp_path / "p59_e.md"
+    _wr(r_e / "m.py", f'try: pass\nexcept Exception: pass\nval = ("{sk_p}" if ([] not in [()]) else "") + "ABCDEFGHIJKLMNOPQRST"\n')
+    rep_e = au.run_repo_audit(r_e, pack_out=pk_e)
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" for d in rep_e["confirmed"]) and "ABCDEFGHIJKLMNOPQRST" not in pk_e.read_text(encoding="utf-8")
+    # P1-F & P1-G: escaped bang `[\![a](#)]`, shortcut `[[a]]`, collapsed `[[a][]]` deactivate outer link; `\\![a](#)` stays image
+    for tag, md_txt in (
+        ("f", "[\\![a](#)](<https://example.org/?q=[label](missing.md)>)\n"),
+        ("g1", "[[a]](<https://example.org/?q=[label](missing.md)>)\n\n[a]: #\n"),
+        ("g2", "[[a][]](<https://example.org/?q=[label](missing.md)>)\n\n[a]: #\n"),
+    ):
+        r_m = tmp_path / f"p59_{tag}"; _wr(r_m / "README.md", md_txt)
+        assert not [d for d in au.run_repo_audit(r_m)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"], tag
+    r_img = tmp_path / "p59_img"; _wr(r_img / "README.md", "[\\\\![a](#)](missing_img_link.md)\n")
+    assert any(d["code"] == "BROKEN-DOC-LINK" for d in au.run_repo_audit(r_img)["confirmed"])
+    # P1-H: empty test_invariant.py + conftest exitstatus=1 -> unchecked abnormal runner exit, NOT confirmed failure
+    r_h = tmp_path / "p59_h"; _wr(r_h / "tests" / "test_invariant.py", ""); _wr(r_h / "tests" / "conftest.py", "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 1\n")
+    rep_h = au.run_repo_audit(r_h, run_invariants=True)
+    assert rep_h["ok"] is True and not any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep_h["confirmed"]) and any("rc=1" in u for u in rep_h["unchecked"])
+    # P1-I: 512-warmup expressions at EOF + n-target chained assignment with n-operand BoolOp stays O(n) linear
+    tgt = f'h["{hk}"], a = '
+    warm = tgt + "(z := 1), x or y\n"
+    _lin(monkeypatch, lambda n: sc.py_concat_secret_lines("h = {}\nx = y = False\n" + tgt * n + "(z := 1), " + " or ".join(["x"] * n) + "\n" + warm * 512), (32, 64, 128))
+
+
+
 
 

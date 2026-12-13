@@ -59,14 +59,19 @@ def _strip_md_code_spans(s,ref_defs=None):
  _sp=lambda a,b:(out.append(s[pos:a]),out.append("".join("\n" if c=="\n" else "\x01" for c in s[a:b])))
  while i<n:
   ch=s[i]
-  if ch=="\\" and i+1<n and s[i+1]in("`","<","\\","[","]","(","!"):lw,i=i+1,i+2;continue
-  if ch=="[":
-   if ref_defs and rb>=0 and i-1==rb:
-    j,lim=i+1,min(n,i+1001)
-    while j<lim and s[j]not in "[]":j+=2 if(s[j] =="\\" and j+1<lim and s[j+1]in pm)else 1
-    if j<lim and s[j] =="]" and 0<j-i-1<=999 and _WS_RE.sub(" ",s[i+1:j].strip()).casefold()in ref_defs:(ep:=ep+(0 if rb_im else 1));lw,i,rb=j,j+1,-1;continue
-   st.append((i>0 and s[i-1]=="!" and lw==i-1,ep));lw,i=i,i+1;continue
-  if ch=="]":((t_:=st.pop()),(((rb:=i),(rb_im:=t_[0]))if(t_[0]or t_[1]==ep)else(rb:=-1)))if st else None;lw,i=i,i+1;continue
+  if ch=="\\" and i+1<n and s[i+1]in pm:lw,i=-1,i+2;continue
+  if ch=="[":st.append((i,i>0 and s[i-1]=="!" and lw==i-1,ep));lw,i=i,i+1;continue
+  if ch=="]":
+   rb=-1
+   if st:
+    oi,im_,oe_=st.pop();nxt=s[i+1]if i+1<n else ""
+    if(im_ or oe_==ep)and nxt=="(":rb,rb_im=i,im_
+    elif(im_ or oe_==ep)and ref_defs and nxt=="[":
+     j,lim=i+2,min(n,i+1002)
+     while j<lim and s[j]not in "[]":j+=2 if(s[j]=="\\" and j+1<lim and s[j+1]in pm)else 1
+     if j<lim and s[j]=="]" and j-i-2<=999 and(rl_:=s[i+2:j]if j>i+2 else(s[oi+1:i]if i-oi-1<=999 else ""))and _WS_RE.sub(" ",rl_.strip()).casefold()in ref_defs:ep+=(0 if im_ else 1);lw,i=j,j+1;continue
+    elif(im_ or oe_==ep)and ref_defs and 0<i-oi-1<=999 and _WS_RE.sub(" ",s[oi+1:i].strip()).casefold()in ref_defs:ep+=(0 if im_ else 1)
+   lw,i=i,i+1;continue
   if ch=="(":
    if rb>=0 and i-1==rb:
     if i<no_rp:
@@ -165,13 +170,10 @@ def build_audit_context_markdown(report:dict[str,Any],repo_root:Path,*,max_chars
  for title,items,prio,lim,ss in((f"## 2. Confirmed Defects ({len(cf)})",cf,_CONFIRMED_PRIO,24,{"SECRET-TOKEN-LEAK"}),(f"## 3. Suspicions & Architectural Hotspots ({len(sp)})",sp,_SUSPICION_PRIO,28,{"FILE-BLOAT-HOTSPOT","SECRET-TOKEN-LEAK"})):
   pe(["",title,""])
   if not items:pa("- None flagged.");continue
-  pe(["Summary by rule: "+", ".join(f"`{k}`={v}" for k,v in Counter(x["code"]for x in items).most_common()),""])
-  snips=Counter()
+  pe(["Summary by rule: "+", ".join(f"`{k}`={v}" for k,v in Counter(x["code"]for x in items).most_common()),""]);snips=Counter()
   for it in _select_balanced(items,prio,max_total=lim,max_per_rule=6):
    pa(f"- **{it['code']}** `{it['path']}:{it['line']}` — {it['message']}")
-   if it["code"]not in ss and snips[it["code"]] <3:
-    snip,n_red=_snippet(repo_root,it["path"],int(it.get("line")or 1),text_cache=text_cache,extra_sec_lines=(extra_sec_lines.get(it["path"])if extra_sec_lines is not None else None));sred+=n_red
-    if snip:pa(f"```text\n{snip}\n```");snips[it["code"]] +=1
+   if it["code"]not in ss and snips[it["code"]] <3:snip,n_red=_snippet(repo_root,it["path"],int(it.get("line")or 1),text_cache=text_cache,extra_sec_lines=(extra_sec_lines.get(it["path"])if extra_sec_lines is not None else None));sred+=n_red;((pa(f"```text\n{snip}\n```"),snips.__setitem__(it["code"],snips[it["code"]]+1))if snip else None)
  pe(["","## 4. Unchecked Blind Spots (Focus External Review Here)",""])
  if ix:pa("- Executed invariants: "+", ".join(f"`{x['name']}` ({'PASS' if x.get('verified',x['rc'] ==0)else 'FAIL'}, rc={x['rc']}"+ (f", passed={x['passed']}, failures={x['reported_failures']}" if "reported_failures" in x else "") +")" for x in ix))
  pe(f"- {u}" for u in uc)
@@ -191,8 +193,5 @@ def write_audit_context(report:dict[str,Any],repo_root:Path,out_path:Path,*,max_
  md,rn=build_audit_context_markdown(report,repo_root,max_chars=max_chars,context_name=cdis,text_cache=text_cache,extra_sec_lines=extra_sec_lines);sout.parent.mkdir(parents=True,exist_ok=True);tmp_name=""
  try:
   with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=str(sout.parent),prefix=".rds_pack_",suffix=".tmp",delete=False)as tf:tmp_name=tf.name;tf.write(md)
-  os.replace(tmp_name,sout)
- except Exception:
-  if tmp_name and os.path.exists(tmp_name):os.unlink(tmp_name)
-  raise
- return{"out_path":public_path(str(sout)),"chars":len(md),"redacted_count":rn}
+  os.replace(tmp_name,sout);return{"out_path":public_path(str(sout)),"chars":len(md),"redacted_count":rn}
+ except Exception:(os.unlink(tmp_name)if tmp_name and os.path.exists(tmp_name)else None);raise
