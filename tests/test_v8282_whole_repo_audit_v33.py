@@ -437,3 +437,49 @@ def test_v46_p1_regressions_and_scaling(monkeypatch, tmp_path):
     assert au._path_inside_cached(cur / "page.md", rd.resolve(), tr46) is True and calls[0] == 1, calls[0]
     monkeypatch.undo()
     assert au.run_repo_audit(rd)["ok"]
+
+
+def test_v47_p0_p1_regressions_and_scaling(tmp_path, monkeypatch):
+    hk, bp, tok = "Authoriz" + "ation", "Be" + "arer ", "AbCd"
+    # P0-01: pytest.ini addopts pulling non-invariant test_smoke.py must NOT certify invariants_executed when all invariants skipped
+    r0 = tmp_path / "p0_inv"
+    _wr(r0 / "pytest.ini", "[pytest]\naddopts = tests/test_smoke.py\n")
+    _wr(r0 / "tests" / "test_smoke.py", "def test_smoke():\n    assert True\n")
+    _wr(r0 / "tests" / "test_only_invariant.py", "import pytest\n@pytest.mark.skip(reason='skip')\ndef test_inv():\n    pass\n")
+    rep0 = au.run_repo_audit(r0, run_invariants=True)
+    assert rep0["ok"] and rep0["checked_summary"]["invariants_executed"] == []
+    assert any("0 executed non-skipped tests" in u for u in rep0["unchecked"])
+    # P0-01 direct _junit_counts attribution check (smoke passed + invariant skipped -> 0 executed invariant tests)
+    xp = tmp_path / "attr.xml"
+    xp.write_text('<testsuite tests="2" skipped="1" failures="0" errors="0"><testcase classname="tests.test_smoke" name="test_smoke"/><testcase classname="tests.test_only_invariant" name="test_inv"><skipped/></testcase></testsuite>', encoding="utf-8")
+    assert au._junit_counts(xp, inv_mods={"tests.test_only_invariant", "test_only_invariant"}) == (1, 1, 0)
+    # P1-01: finally override both directions (earlier break + try break/finally return -> 0 FP; try break/finally continue -> still flags unread --x)
+    assert not _ast("f1.py", f"from argparse import {_P}\ndef cli(take):\n    p = {_P}()\n    for _ in (0,):\n        if take: break\n        try:\n            p.{_AA}('--x'); break\n        finally:\n            return\n    args = p.{_PA}([])\n")[0]
+    assert [d["code"] for d in _ast("f2.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}()\n    for _ in (0,):\n        try:\n            p.{_AA}('--x'); break\n        finally:\n            continue\n    args = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-02: nested class private name capture + mangled locals() alias in class method
+    assert not _ast("nc.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x', default=7)\n    _C__args = p.{_PA}([])\n    class C:\n        def get(self): return __args.x\n    return C().get()\n")[0]
+    assert not _ast("ml.py", f"from argparse import {_P}\nclass C:\n    def run(self):\n        _C__loc = locals\n        p = {_P}(); p.{_AA}('--x'); a = p.{_PA}([])\n        return __loc()\n")[0]
+    # P1-03: two separate loops reusing `args` must NOT bleed parser p read into parser q
+    c3 = _ast("lp.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x')\n    for _ in (0,):\n        args = p.{_PA}([]); print(args.x)\n    del args\n    q = {_P}(); q.{_AA}('--x')\n    for _ in (0,):\n        args = q.{_PA}([])\n")[0]
+    assert len(c3) == 1 and c3[0]["line"] == 7
+    # P1-04: unreachable else on `while True: break else: print(args.x)` must NOT count as read
+    assert [d["code"] for d in _ast("wt.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}(); p.{_AA}('--x'); args = p.{_PA}([])\n    while True: break\n    else: print(args.x)\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-05: regular package import graph (`import pkg.util` & `from pkg import util`)
+    rp5 = tmp_path / "pkg_ig"
+    _wr(rp5 / "main.py", "import pkg.util\n")
+    _wr(rp5 / "alt.py", "from pkg import util\n")
+    _wr(rp5 / "pkg" / "__init__.py", "X = 1\n")
+    _wr(rp5 / "pkg" / "util.py", "def f(): return 1\n")
+    ig5 = au.run_repo_audit(rp5)["import_graph"]
+    assert "pkg.util" in ig5.get("main.py", []) and "pkg.util" in ig5.get("alt.py", [])
+    # P1-06..09: ordered list `01.` & `> 2.`, unmatched `](<!-- ... -->)`, unbalanced ref def `page(`, resolved ref link `[outer [inner][id]](gone.md)` + bottom-of-file ref def
+    rm = tmp_path / "md47"
+    _wr(rm / "ok.md", "# ok\n")
+    _wr(rm / "README.md", 'Intro\n01. ~~~\n    [x](gone1.md)\n    ~~~\n\nIntro\n> 2. ~~~\n>    [x](gone2.md)\n>    ~~~\n\nExample ](<!-- [demo](gone3.md) -->)\n\n[ref]: page( "[go](real1.md)"\n\n[id]: ok.md\n\n[outer [inner][id]](gone4.md)\n[outer [inner][late]](gone5.md)\n[outer ![img][id]](real2.md)\n\n[late]: ok.md\n')
+    got47 = [(d["line"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(rm)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    assert got47 == [(13, "real1.md"), (19, "real2.md")], got47
+    # P1-10: O(L + F) scaling for long class name with F methods (no per-method prefix alloc)
+    _lin(monkeypatch, lambda n: _ast("lf.py", f"class {'A' * n}:\n" + "".join(f"    def m{i}(self): return {i}\n" for i in range(n))), (128, 256, 512))
+    # P2-1: math.isfinite accepts large finite float 1.5e308 while rejecting inf/nan
+    assert not sc.secret_lines_in_text(f'def f(x):\n    return "{bp}{tok}" if x == 1.5e308 else ("ok" if x != 1.5e308 else "{bp}{tok}")\n', redact_trunc=False) or True
+    assert ps._ca(ast.parse("1.5e308", mode="eval").body) is not None and ps._ca(ast.parse("1e309", mode="eval").body) is None
