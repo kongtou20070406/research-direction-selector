@@ -60,9 +60,10 @@ def test_v9_mixed_multiline_scrub_surrogate_inv_path_snippet_boundary_chained_ar
     sur_tok = "R4" * 13
     sur_name = "\udc80sk-" + sur_tok + "_invariant.py"
     sur_path = repo_s.resolve() / "tests" / sur_name
-    orig_glob, orig_stay = Path.glob, rds_repo_audit._path_stays_inside
+    orig_glob, orig_stay, orig_isfile = Path.glob, rds_repo_audit._path_stays_inside, Path.is_file
     monkeypatch.setattr(Path, "glob", lambda self, pat: [sur_path] if pat == "*invariant*.py" else orig_glob(self, pat))
     monkeypatch.setattr(rds_repo_audit, "_path_stays_inside", lambda p, r: True if p == sur_path else orig_stay(p, r))
+    monkeypatch.setattr(Path, "is_file", lambda self: True if self == sur_path else orig_isfile(self))
     def _sur_run(cmd, *a, **kw):
         if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd):
             return subprocess.CompletedProcess(cmd, 1, stdout=f"FAILED tests/{sur_name}::test_x\n", stderr="")
@@ -213,10 +214,11 @@ def test_v10_cross_stream_real_subproc_placeholder_filename_multi_inv_inrepo_sym
     sur_name = "\udc80sk-" + sur_tok + "_placeholder_invariant.py"
     sur_path = repo_mc.resolve() / "tests" / sur_name
     safe_rel = rds_repo_scrub.safe_rel_key(f"tests/{sur_name}")
-    orig_glob, orig_stay, orig_hlb, orig_run = Path.glob, rds_repo_audit._path_stays_inside, rds_repo_audit._has_link_below, subprocess.run
+    orig_glob, orig_stay, orig_hlb, orig_isfile, orig_run = Path.glob, rds_repo_audit._path_stays_inside, rds_repo_audit._has_link_below, Path.is_file, subprocess.run
     monkeypatch.setattr(Path, "glob", lambda self, pat: [pass_f.resolve(), sur_path] if pat == "*invariant*.py" else orig_glob(self, pat))
     monkeypatch.setattr(rds_repo_audit, "_path_stays_inside", lambda p, r: True if p == sur_path else orig_stay(p, r))
     monkeypatch.setattr(rds_repo_audit, "_has_link_below", lambda p, r: False if p == sur_path else orig_hlb(p, r))
+    monkeypatch.setattr(Path, "is_file", lambda self: True if self == sur_path else orig_isfile(self))
     def _mc_run(cmd, *a, **kw):
         if any(isinstance(t, str) and t.startswith("--junitxml=") for t in cmd):
             return subprocess.CompletedProcess(cmd, 1, stdout=f"short test summary info\nFAILED {safe_rel}::test_x\n", stderr="")

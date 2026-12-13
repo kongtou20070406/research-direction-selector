@@ -239,3 +239,68 @@ def test_v36_linear_scaling(monkeypatch, tmp_path):
             elif q_stk and tk.type not in (FM, tokenize.NL, tokenize.NEWLINE):
                 assert "\\" not in tk.string, (fp.name, tk.start, tk.string)
                 if tk.type == tokenize.STRING: sq = tk.string.lstrip("fFrRuUbB"); assert (sq[:3] if sq[:3] in ('"""', "'''") else sq[:1]) not in q_stk, (fp.name, tk.start, tk.string)
+
+
+def test_v42_security_cf_and_scaling(monkeypatch, tmp_path):
+    hk, bp, sk_p, q10, q20, tok = "Authoriz" + "ation", "Be" + "arer ", "s" + "k-", "QWERTYUIOP", "Q" * 20, "AbCd"
+    # P0-1: symmetric mixed-type Mult + mutually exclusive 0-FP + pack leak guard
+    s01a = f'def k(f):\n    return "{sk_p}" + ((2 if f else "x") * ("{q10}" if f else 1))\n'
+    s01b = f'h["{hk}"] = (1 if f else "x") * ("{bp}{tok}" if f else 1)\n'
+    s01fp = f'h["{hk}"] = (1 if f else "x") * ("{bp}{tok}" if not f else 1)\n'
+    assert sc.secret_lines_in_text(s01a, redact_trunc=False) and sc.secret_lines_in_text(s01b, redact_trunc=False) and not sc.secret_lines_in_text(s01fp, redact_trunc=True)
+    # P0-2: exact precision bounds (.10s / .11s / .12s), glued outer prefix (.3s / .4s), dynamic spec
+    for np_, exp in ((10, False), (11, True), (12, True)):
+        assert bool(sc.secret_lines_in_text(f'def c(t):\n    {hk} = f"{{(\'{bp}{tok}\' + t):.{np_}s}}"\n', redact_trunc=False)) == exp
+    assert not sc.secret_lines_in_text(f'def c(t):\n    {hk} = f"{bp}{{("{tok}" + t):.3s}}"\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def c(t):\n    {hk} = f"{bp}{{("{tok}" + t):.4s}}"\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def c(t, fl):\n    {hk} = f"{{(\'{bp}{tok}\' + t):{{\'.11s\' if fl else \'.12s\'}}}}"\n', redact_trunc=False)
+    # P0-3: starred RHS shortcut preserves subsequent walrus side effects (+ eq_c + 0-FP)
+    assert sc.secret_lines_in_text(f'h = {{}}\nf = False\nh["{hk}" if f else "X"], _ = (*"", "{bp}{tok}" if not f else "", (f := True))\n', redact_trunc=False)
+    assert not sc.secret_lines_in_text(f'h = {{}}\nf = False\nh["{hk}" if not f else "X"], _ = (*"", "{bp}{tok}" if not f else "", (f := True))\n', redact_trunc=True)
+    assert sc.secret_lines_in_text(f'h = {{}}\nf = False\n_, h["{hk}" if f else "X"], _ = (*xs, "{bp}{tok}" if not f else "", (f := True))\n', redact_trunc=False)
+    # P0-4: ANSI-colored diagnostic output redacted in scrub_streams & scrub_secrets
+    tok_sk = sk_p + q20; colored = "\x1b[31m" + tok_sk + "\x1b[0m"
+    assert tok_sk not in sc.scrub_streams(colored, "") and "<REDACTED_SECRET>" in sc.scrub_streams(colored, "")
+    assert tok_sk not in sc.scrub_secrets(colored)[0]
+    # P0-5: JSON \/ and \u002f escapes consistent + double-backslash \\/ 0-FP
+    for rj in (f'{{"{hk}":"{bp}Ab/Cd"}}', f'{{"{hk}":"{bp}Ab\\/Cd"}}', f'{{"{hk}":"{bp}Ab\\u002fCd"}}'):
+        assert sc.secret_lines_in_text(rj, redact_trunc=False) == {1} and "Ab" not in sc.scrub_secrets(rj)[0]
+    assert not sc.secret_lines_in_text(f'{{"{hk}":"{bp}Ab\\\\/Cd"}}', redact_trunc=False)
+    # P1-1..3: numeric run in END_FMT (no TypeError), huge-int action (no ValueError), deep numeric chain (no RecursionError)
+    assert sc.secret_lines_in_text(f'def c(f):\n    t = 2 if f else "b"\n    {hk} = f"{{(1 if f else \'a\') + t:>8}}"\n', redact_trunc=True) == set()
+    _ast("hi.py", f"def f(p):\n    p.{_AA}('--x', action=0x" + "f" * 4097 + ")\n")
+    assert sc.secret_lines_in_text(f't = "{sk_p}" + "Q" * ((1 if f else 2)' + " + 1" * 400 + ")\n", redact_trunc=True) == {1}
+    # P1-7..10: argparse Match value pattern, zero-iter For, reconstructed parser, deterministic With return + exhaustive Match
+    rap = tmp_path / "ap42"
+    for fn, body in (
+        ("mv.py", f"    ns = p.{_PA}(['--width', '3'])\n    match x:\n        case ns.width: return True\n    return False\n"),
+        ("fz.py", f"    ns = p.{_PA}([])\n    for ns in (): pass\n    return ns.width\n"),
+        ("rc.py", f"    p = {_P}()\n    ns = p.{_PA}([])\n"),
+        ("wr.py", f"    from contextlib import nullcontext\n    with nullcontext(): return 0\n    ns = p.{_PA}([])\n"),
+        ("me.py", f"    match x:\n        case 1: return 1\n        case _: return 2\n    ns = p.{_PA}([])\n"),
+        ("wu.py", f"    from contextlib import suppress\n    ns = p.{_PA}([])\n    with suppress(TypeError) as (a, b): return 0\n    return ns.width\n"),
+    ):
+        _wr(rap / fn, f"from argparse import {_P}\ndef main(x):\n    p = {_P}()\n    p.{_AA}('--width', type=int)\n" + body)
+    assert not [d for d in au.run_repo_audit(rap)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+    # P1-11, P1-12: blockquote container switch, HTML comments (inline & multi-line), escaped backtick
+    rmd = tmp_path / "md42"
+    _wr(rmd / "README.md", "Para\n>     [code](missing.md)\n\n<!-- [draft](missing.md) -->\n\n\\`literal` [hidden](missing.md) `end`\n\n<!--\nline1\n\n[ml](missing.md)\n-->\n\n`<!--` [real](missing.md) `-->`\n")
+    assert [(d["code"], d["line"]) for d in au.run_repo_audit(rmd)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"] == [("BROKEN-DOC-LINK", 14)]
+    # P1-13: contradictory JUnit XML rejected to Unchecked
+    for bx in ('<testsuite tests="0" failures="1"/>', '<testsuite tests="1" skipped="1" failures="1"><testcase name="a"><skipped/><failure/></testcase></testsuite>', '<testsuite tests="1" skipped="1"><testcase name="a"><skipped/><skipped/></testcase></testsuite>'):
+        xp = tmp_path / "bad_j.xml"; xp.write_text(bx, encoding="utf-8")
+        with pytest.raises(ValueError): au._junit_counts(xp)
+    # P1-14: directory matching *invariant*.py ignored
+    ri = tmp_path / "invdir"; _wr(ri / "tests" / "local_invariant.py" / "test_unrelated.py", "def test_u(): assert False\n")
+    ci, exdi, _ = au._run_optin_invariants(ri); assert not ci and not exdi
+    # P1-4, P1-5, P1-6: linear time & memory scaling (incl. full report construction for long_function_report)
+    n1 = (32, 64, 128)
+    _lin(monkeypatch, lambda n: _ast("bf.py", f"from argparse import {_P}\ndef main(stop):\n    p = {_P}()\n    for _ in (0,):\n" + "".join(f"        p.{_AA}('--x{i}')\n" for i in range(n)) + "        if stop: break\n" * n + f"    ns = p.{_PA}([])\n"), n1)
+    _lin(monkeypatch, lambda n: sc.py_concat_secret_lines(f'h["{hk}"], *r = ' * n + f'("{bp}{tok}",' + "(f:=0)," * n + ")\n"), n1)
+    def _long_rep(n):
+        d_ = tmp_path / f"lf_{n}"; _wr(d_ / "a.py", f"from argparse import {_P}\ndef " + "f" * (25 * n) + f"():\n    p = {_P}()\n" + "".join(f"    p.{_AA}('--x{i}')\n" for i in range(n)) + f"    ns = p.{_PA}([])\n")
+        return au.run_repo_audit(d_, soft_lines=99999, max_lines=99999)
+    _lin(monkeypatch, _long_rep, (32, 64, 128))
+    # Verify identifier truncation preserves short hash & stays bounded
+    rep_l = _long_rep(10)
+    assert all(len(d["message"]) < 200 and "...#" in d["message"] for d in rep_l["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
