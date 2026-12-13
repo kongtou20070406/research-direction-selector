@@ -75,11 +75,12 @@ def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
  def _btv(e,env,d=0):
   if(tv:=tv_.get(id(e)))is not None or not env or d>12:return tv
   if(ck_k:=(id(e),frozenset(env.items()))if(d==0 and _isa(e,(_BO,_I,_U)))else None)is not None and ck_k in btv_c:return btv_c[ck_k]
-  res=(env[ck[0]]==ck[1])if((ck:=_cond_key(e))is not None and ck[0]in env)else(((not t)if(t:=_btv(e.operand,env,d+1))is not None else None)if(_isa(e,_U)and _isa(e.op,_Nt))else((_btv(e.body,env,d+1)if(t:=_btv(e.test,env,d+1))is True else(_btv(e.orelse,env,d+1)if t is False else None))if _isa(e,_I)else None))
+  res=(env[ck[0]]==ck[1])if((ck:=_cond_key(e))is not None and ck[0]in env)else((_btv(e.value,env,d+1)if _isa(e,_NE)else(((not t)if(t:=_btv(e.operand,env,d+1))is not None else None)if(_isa(e,_U)and _isa(e.op,_Nt))else((None if id(e.test)in hn_ else(_btv(e.body,env,d+1)if(t:=_btv(e.test,env,d+1))is True else(_btv(e.orelse,env,d+1)if t is False else None)))if _isa(e,_I)else None))))
   if _isa(e,_BO):
    ia,sn=_isa(e.op,_An),False
    for v in e.values:
     if((t:=_btv(v,env,d+1))is False and ia)or(t is True and not ia):res=t;break
+    if id(v)in hn_:res=None;break
     sn=sn or(t is None)
    else:res=None if sn else ia
   (ck_k is not None and _put(btv_c,ck_k,res));return res
@@ -87,11 +88,14 @@ def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
  def _apply_ne(e,ev):
   st_= [e]if id(e)in hn_ else[]
   while st_:
-   if _isa(x:=st_.pop(),tuple):(_env_pop(ev,x[1])if x[0]is None else(None if(_isa(x[1],_N)and x[1].id==x[0])else(_env_mut(ev,x[0],tb_)if(tb_:=_btv(x[1],ev))is not None else _env_pop(ev,x[0]))))
+   if _isa(x:=st_.pop(),tuple):
+    if len(x)==4:_,ia,vs,ix=x;v=vs[ix];bt=_btv(v,ev);(st_.extend((None,nm)for r in vs[ix+1:]if id(r)in hn_ for nm in _ne_tgs(r))if bt is None else(st_.append((0,ia,vs,ix+1))if(ix+1<len(vs)and not((bt is False and ia)or(bt is True and not ia)))else None));st_.append(v)
+    else:(_env_pop(ev,x[1])if x[0]is None else(None if(_isa(x[1],_N)and x[1].id==x[0])else(_env_mut(ev,x[0],tb_)if(tb_:=_btv(x[1],ev))is not None else _env_pop(ev,x[0]))))
    elif id(x)not in hn_:continue
    elif _isa(x,_NE):(st_.append((x.target.id,x.value))if _isa(x.target,_N)else None);st_.append(x.value)
    elif _isa(x,(_B,_U,_JS,_T,_L,_FV)):st_.extend((x.right,x.left)if _isa(x,_B)else((x.operand,)if _isa(x,_U)else(([x.format_spec,x.value]if x.format_spec else[x.value])if _isa(x,_FV)else reversed(x.values if _isa(x,_JS)else x.elts))))
-   elif _isa(x,_I)and(bt:=_btv(x.test,ev))is not None:st_.extend((x.body if bt else x.orelse,x.test))
+   elif _isa(x,_I):st_.extend(((x.body if bt else x.orelse),x.test)if(bt:=_btv(x.test,ev))is not None else(*((None,nm)for br in(x.body,x.orelse)if id(br)in hn_ for nm in _ne_tgs(br)),x.test))
+   elif _isa(x,_BO):(st_.append((0,_isa(x.op,_An),x.values,0))if x.values else None)
    elif _isa(x,ast.Compare):(st_.extend(c for c in reversed(x.comparators)if id(c)not in cmp_d),st_.append(x.left))if id(x)in cmp_ok else(st_.extend((None,nm)for c in x.comparators[1:]if id(c)in hn_ and id(c)not in cmp_d for nm in _ne_tgs(c)),(st_.append(x.comparators[0])if x.comparators else None),st_.append(x.left))
    else:[_env_pop(ev,nm)for nm in _ne_tgs(x)]
  _bo_ck,_cp_fst,_ok_m= (lambda e:_cond_key(e)or((_cond_key(e.values[0])if(_isa(e,_BO)and _isa(e.op,_An)and len(e.values) ==2 and tv_.get(id(e.values[1]))is True)else None))),(lambda fs_:[(list(r),list(c),list(ns),e,rt,l,s,sc_,h)for r,c,ns,e,rt,l,s,sc_,h in fs_]),(lambda v,ij:(id(v)in nn_ or id(v)in cn_)if ij==2 else(bool(is_c.get(id(v)))or id(v)in mn_ or(ij==3 and(id(v)in cn_ or id(v)in nn_))))

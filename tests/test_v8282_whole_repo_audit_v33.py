@@ -1119,6 +1119,32 @@ def test_v62_astra_five_closures(tmp_path, monkeypatch):
     assert sc.secret_lines_in_text('x = "ok" if True else ("no", ' + "1" + "0" * 309 + " + 1.0 == 0)\n", redact_trunc=False) == set()
 
 
+def test_v63_astra_five_closures(tmp_path):
+    hk, bp = "Authoriz" + "ation", "Be" + "arer "
+    # P1-B2: unreachable short-circuited walrus in BoolOp must NOT erase `flag` correlation (0 FP)
+    s_b2 = f'def demo(flag: bool):\n    return {{("{hk}" if flag else "X-Note"): ("ok" if False and (flag := False) else "ok" if flag else "{bp}demo")}}\n'
+    assert sc.secret_lines_in_text(s_b2, redact_trunc=False) == set()
+    # P1-C2: class-body TypeAlias accesses enclosing class namespace (both before & after `type`) -> 0 FN, while missing attr still 0 FP
+    if sys.version_info >= (3, 12):
+        assert [d["code"] for d in _ast("v63_c2a.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--unused'); args = p.{_PA}([])\n    class C:\n        args = int\n        type Box = list[args]\n    return C.Box.__value__\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+        assert [d["code"] for d in _ast("v63_c2b.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--unused'); args = p.{_PA}([])\n    class C:\n        type Box = list[args]\n        args = int\n    return C.Box.__value__\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+        assert not _ast("v63_c2fp.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'ok'])\n    class C:\n        type Box = list[args]\n    return C.Box.__value__\n")[0]
+    # P1-D2: HTML entity leading space &#32; and %20 resolve identically to leading-space filename
+    r_d = tmp_path / "p63_d"; _wr(r_d / " guide.md", "# ok\n")
+    _wr(r_d / "README.md", "[entity](&#32;guide.md)\n[percent](%20guide.md)\n")
+    assert not [d for d in au.run_repo_audit(r_d)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    (r_d / " guide.md").unlink(); _wr(r_d / "guide.md", "# plain\n")
+    assert len([d for d in au.run_repo_audit(r_d)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]) == 2
+    # P1-G2: explicit dest=" mode" preserved verbatim (0 FP with __getattribute__(" mode"), 0 FN when unread)
+    assert not _ast("v63_g2_ok.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--mode', dest=' mode'); args = p.{_PA}(['--mode', 'fast'])\n    return args.__getattribute__(' mode')\n")[0]
+    assert [d["code"] for d in _ast("v63_g2_fn.py", f"from argparse import {_P}\ndef main():\n    p = {_P}(); p.{_AA}('--mode', dest=' mode'); args = p.{_PA}(['--mode', 'fast'])\n    return args.__getattribute__('mode')\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-H: NamedExpr rebinding in `if (args := Namespace(...)):` clears old alias (0 FN), while read-before-rebind & conditional rebind stay 0 FP
+    assert [d["code"] for d in _ast("v63_h_fn.py", f"from argparse import {_P}, Namespace\ndef main():\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'cli'])\n    if (args := Namespace(flag='local')):\n        return args.flag\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    assert not _ast("v63_h_rbr.py", f"from argparse import {_P}, Namespace\ndef main():\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'cli'])\n    if (args := args.flag):\n        return args\n")[0]
+    assert not _ast("v63_h_cond.py", f"from argparse import {_P}, Namespace\ndef main(cond):\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'cli'])\n    if cond and (args := Namespace(flag='local')):\n        pass\n    return args.flag\n")[0]
+    assert not _ast("v63_h_elif.py", f"from argparse import {_P}, Namespace\ndef main(cond):\n    p = {_P}(); p.{_AA}('--flag'); args = p.{_PA}(['--flag', 'cli'])\n    if cond:\n        pass\n    elif (args := Namespace(flag='local')):\n        return args.flag\n    return args.flag\n")[0]
+
+
 
 
 

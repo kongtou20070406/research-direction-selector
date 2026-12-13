@@ -12,10 +12,9 @@ def _ead(c,tx="",slns=None,lidx=None,ssrt=None,pfx=_fs("-")):
  kws={kw.arg:kw.value for kw in c.keywords if kw.arg};act,hk=kws.get("action"),kws.get("help")
  if(_i(act,_Co)and _i(act.value,str)and act.value in("help","version"))or(_i(hk,_Co)and _i(hk.value,str)and _LEG_RE.search(hk.value)):return None
  ropt,el=[a.value for a in c.args if _i(a,_Co)and _i(a.value,str)],(_ga(c,"end_lineno",None)or c.lineno);lo,hi=_sc.phys_to_sp_bounds(tx,c.lineno,el,idx=lidx)if(slns and tx)else(c.lineno,el);isl=bool(slns)and((bisect.bisect_left(ssrt,lo)<bisect.bisect_right(ssrt,hi))if ssrt is not None else any(lo<=ln<=hi for ln in slns))
- if "dest" in kws:return((d:=dk.value.strip()),(isl or any(_hrs(x,is_test=False)for x in(*ropt,d))))if(_i(dk:=kws["dest"],_Co)and _i(dk.value,str)and dk.value.strip())else None
+ if "dest" in kws:return((d:=dk.value),(isl or any(_hrs(x,is_test=False)for x in(*ropt,d))))if(_i(dk:=kws["dest"],_Co)and _i(dk.value,str)and dk.value)else None
  return None if not(onm:=[o for o in ropt if o and o[0]in pfx])else((o0:=next((o for o in onm if len(o)>1 and o[1]in pfx),onm[0])),(d:=o0[next((k for k,ch in enumerate(o0)if ch not in pfx),len(o0)):].replace("-","_")),(isl or any(_hrs(x,is_test=False)for x in(*onm,d))))[1:]
-def _const_bool(e):
- inv=False
+def _const_bool(e,inv=False):
  while _i(e,_a.UnaryOp)and _i(e.op,_a.Not):inv,e=not inv,e.operand
  return((not bool(e.value))if inv else bool(e.value))if _i(e,_Co)else None
 _cb=_const_bool;_is_empty_iter,_w_pure,_np,_px0=(lambda e:(_i(e,(_Tu,_a.List,_a.Set))and not e.elts)or(_i(e,_a.Dict)and not e.keys)or(_i(e,_Co)and _i(e.value,(str,bytes))and not e.value)),(lambda st:len(st.items)==1 and((ov_:=st.items[0].optional_vars)is None or _i(ov_,_N))and _pe(st.body)),(lambda s:_i(s,_a.Pass)or(_i(s,_a.Expr)and _i(s.value,_Co))),(lambda s:_i(s,(_a.Break,_a.Continue))or(_i(s,_a.Return)and(s.value is None or _i(s.value,_Co))))
@@ -33,15 +32,12 @@ def _oc(e,sh):
   try:return sc if(sc:=type(_OE(ev,"")))is not _OE else(_OE,_fs0)
   except _BE:return None
  return(_OE,_fs0)
-def _ec(e,sh):
- if "*" in sh or e is None:return None
- if _i(e,_N):return c if(e.id not in sh and(c:=_BI_EXC.get(e.id))in _Z_EXC)else None
- return None if(not(_i(e,_Ca)and _i(e.func,_N))or e.func.id in sh or(c:=_BI_EXC.get(e.func.id))not in _Z_EXC)else(c if(not e.args and not e.keywords)else(None if(e.keywords or any(_i(a,_Sr)for a in e.args))else(_oc(e,sh)if(c is _OE and len(e.args)==2)else(None if((_s(c,_OE)and len(e.args)>=3)or(_s(c,SyntaxError)and len(e.args)>=2))else c))))
+def _ec(e,sh):return None if("*" in sh or e is None)else((c if(e.id not in sh and(c:=_BI_EXC.get(e.id))in _Z_EXC)else None)if _i(e,_N)else(None if(not(_i(e,_Ca)and _i(e.func,_N))or e.func.id in sh or(c:=_BI_EXC.get(e.func.id))not in _Z_EXC)else(c if(not e.args and not e.keywords)else(None if(e.keywords or any(_i(a,_Sr)for a in e.args))else(_oc(e,sh)if(c is _OE and len(e.args)==2)else(None if((_s(c,_OE)and len(e.args)>=3)or(_s(c,SyntaxError)and len(e.args)>=2))else c))))))
 def _ptb(ss,sh,br=False):
  stk=[[iter(ss),0,0]]
  def _uw():
-  while stk:
-   if stk.pop()[1]==2:stk[-1][2]=1;break
+  while stk and stk.pop()[1]!=2:pass
+  if stk:stk[-1][2]=1
  while stk:
   if(s_:=next(stk[-1][0],None))is None:
    if(f:=stk.pop())[1]==3 and f[2]:_uw()
@@ -100,9 +96,12 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
     (_de(r0,em,ec,t_)if ur else em.setdefault(t_,set()));(em[t_].update(fs_)if fs_ else None);(em[t_].update(xa)if xa else None);el.append(t_);[(o[5][3][t_].update(st_)if(not ie or len(es)==o[4])and len(tf)==o[3]else((d_:=ep.setdefault(t_,{})),d_.setdefault(id(o),set()).update(st_),((d_.setdefault(-id(o),set()).add(1))if(pr_ is None or -id(o)in pr_)else None)))for o in ea for st_ in((pr_.get(id(o),_ot(o))if pr_ is not None else _ot(o)),)]
   def _me(b,di,hi,ci):
    nonlocal dyn,hc_;dm,had,org=b[di],b[hi],b[12];[((dm.setdefault(k,set(org.get(k)or())if had else set())),((((dyn:=True),(hc_:=True))if len(u_:=dm[k]|cv_)>4 else _p(dm,k,u_))if(cv_:=vv.get(k))else None))for k in ml[b[ci]:]];b[ci],b[hi]=len(ml),True
-  def _sr(ns_,*,reg=True):
-   nonlocal dyn
-   for x in ns_:
+  def _sr(rt_,*,reg=True,u_=None,mu_=None,mut=False):
+   nonlocal dyn;stk=[(rt_,mut)]if rt_ is not None else[]
+   while stk and not dyn:
+    x,uc=stk.pop()
+    if _i(x,tuple):(_sv(_mi(x[0].id),None,u_,mu_)if(uc and _i(x[0],_N))else None);continue
+    if _i(x,_SCOPES):continue
     if reg and(fi:=aid.get(id(x)))is not None:_ra(fi)
     if _i(x,_Ca)and _i(x.func,_At)and x.func.attr=="__getattribute__" and _i(x.func.value,_N)and(vs:=vv.get(_mi(x.func.value.id))):
      if len(x.args)==1 and not x.keywords and _i(x.args[0],_Co)and _i((anm:=x.args[0].value),str)and anm not in _DYN_AT:sn.add(id(x.func.value));sn.add(id(x.func));av[_md(anm)].update(vs)
@@ -111,7 +110,8 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
      if x.attr in _DYN_AT:dyn=True;return
      sn.add(id(x.value));(av[_mi(x.attr)].update(vs)if _i(x.ctx,_Ld)else None)
     elif _i(x,_a.AugAssign)and _i(x.target,_At)and _i(x.target.value,_N)and(vs:=vv.get(_mi(x.target.value.id))):av[_mi(x.target.attr)].update(vs)
-   if not dyn and any(_i(x,_N)and _mi(x.id)in vv and _i(x.ctx,_Ld)and id(x)not in sn for x in ns_):dyn=True
+    elif _i(x,_N)and _mi(x.id)in vv and _i(x.ctx,_Ld)and id(x)not in sn:dyn=True;return
+    stk.extend((((x.target,),uc),(x.value,uc))if _i(x,_a.NamedExpr)else(((v,uc and i==0)for i,v in reversed(list(enumerate(x.values))))if _i(x,_a.BoolOp)else(((x.orelse,False),(x.body,False),(x.test,uc))if _i(x,_a.IfExp)else((*((c,uc and i==0)for i,c in reversed(list(enumerate(x.comparators)))),(x.left,uc))if _i(x,_a.Compare)else((ch,uc)for ch in reversed(list(_ic(x))))))))
   _sv=lambda k,val,u,mu=None:None if(val is None and k not in vv)else((mu[k].update(val)if(val is not None and mu is not None)else None),(old:=vv.get(k)),(u.append((k,old))if u is not None else None),(vv.pop(k,None)if val is None else _p(vv,k,val)),ml.append(k),[b[12].setdefault(k,old)for b in bs])
   def _wm(ss,u=None,mu=None,oo=None):ou=[];r=_w1(ss,u,mu,ou);(ou and((oo is not None and not r and[_p(oo,id(o),(o,o[1],o[7]))for o,_,_ in ou]),[(_p(o,1,t1),_p(o,7,t7))for o,t1,t7 in reversed(ou)]));return r
   def _w1(ss,u,mu,ou):
@@ -124,32 +124,33 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
    _mb=lambda dst,src:[(_p(dst,oi,(o,set(t1),{k:set(v)for k,v in t7.items()}))if oi not in dst else(dst[oi][1].update(t1),[dst[oi][2].setdefault(k,set()).update(v)for k,v in t7.items()]))for oi,(o,t1,t7)in src.items()];_co=lambda o:((t1:=_ot(o)),(o[7]if o is ea[-1]else({nt_:set().union(*(ea[-1][6][k_][id(o)]for k_ in os_))for nt_,os_ in ea[-1][7].items()}if(ea[-1][8]and ea[-1][7]and all(k_ in ea[-1][6]and id(o)in ea[-1][6][k_]and -id(o)not in ea[-1][6][k_]for os_ in ea[-1][7].values()for k_ in os_)and any(ea[-1][7].values()))else{k7:v7&t1 for k7,v7 in o[7].items()if not v7 or(v7&t1)})))
    for st in ss:
     if dyn:break
-    if(pa:=pa_m.get(id(st)))is not None:_sr([st.value,*_ws(st.value)]);(_sr([(an_:=st.annotation),*_ws(an_)])if _i(st,_AA)else None);vn,po_v=pa;[pf.add(fi)for fi in ua.pop(po_v,())if fi in rf];[pf.update(fs_)for o in ea if(pm_:=o[0].get(po_v))is not None for t_ in _ot(o)if(fs_:=pm_.pop(t_,None))];sv_=sv_m[id(st)]if id(st)in sv_m else sv_m.setdefault(id(st),nv:=nv+1);[_sv(nm,None,u,mu)for t in(st.targets if _i(st,_As)else[st.target])for nm in _tn(t)if nm!=vn];_sv(vn,{sv_},u,mu);vp[sv_].add(po_v);aa.add(vn)
-    elif _i(st,(_As,_AA))and _i(st.value,_N)and(vs:=vv.get(_mi(st.value.id)))and(ts:=st.targets if _i(st,_As)else[st.target])and all(_i(t,_N)for t in ts):(_sr([(an_:=st.annotation),*_ws(an_)])if _i(st,_AA)else None);sn.add(id(st.value));[(_sv(nt_,set(vs),u,mu),aa.add(nt_))for t in ts for nt_ in(_mi(t.id),)]
-    elif _i(st,(_As,_AA,_a.Delete)):(_ga(st,"value",None)is not None and _sr([st.value,*_ws(st.value)]));(_i(st,_AA)and _sr([(an_:=st.annotation),*_ws(an_)]));[((_sr([t,*_ws(t)])if not _i(t,_N)else None),([_sv(nm,None,u,mu)for nm in _tn(t)]if not(_i(st,_AA)and st.value is None)else None))for t in(st.targets if not _i(st,_AA)else[st.target])]
-    elif _i(st,_a.Return):_sr([st,*_ws(st)]);(tf and(_dr(tf[-1],2,tf[-1][5]),_p(tf[-1],6,True),_p(tf[-1],15,tf[-1][15]+1),[o[5][2].update(st_)if len(tf)==o[3]else(tf[-1][20][2][id(o)].update(st_)if len(tf)>o[3]else None)for o in ea for st_ in(_ot(o),)]));return 1
-    elif _i(st,_a.Raise):_sr([st,*_ws(st)]);bo=ea[-1]if(st.exc is None and ea and(not ef or len(ea)>ef[-1]))else None;rp=bo[7].items()if(bo is not None and bo[7])else((_ec(st.exc,xs),None),);_px([(nt_,(),{k_:v_ for o in ea for k_,v_ in(((id(o),set(os_)),)if(os_ is not None and bo is not None and o is bo)else(((id(o),set().union(*(bo[6][q_][id(o)]for q_ in os_ if q_ in bo[6]and id(o)in bo[6][q_]))),*((((-id(o),{1}),)if any(-id(o)in bo[6].get(q_,())for q_ in os_)else())))if(os_ is not None and bo is not None and bo[8]and any(q_ in bo[6]and id(o)in bo[6][q_]for q_ in os_))else((id(o),set(_ot(o))),(-id(o),{1}))))})for nt_,os_ in rp],ur=True);return 2
+    if(pa:=pa_m.get(id(st)))is not None:_sr(st.value,u_=u,mu_=mu,mut=True);(_sr(st.annotation)if _i(st,_AA)else None);vn,po_v=pa;[pf.add(fi)for fi in ua.pop(po_v,())if fi in rf];[pf.update(fs_)for o in ea if(pm_:=o[0].get(po_v))is not None for t_ in _ot(o)if(fs_:=pm_.pop(t_,None))];sv_=sv_m[id(st)]if id(st)in sv_m else sv_m.setdefault(id(st),nv:=nv+1);[_sv(nm,None,u,mu)for t in(st.targets if _i(st,_As)else[st.target])for nm in _tn(t)if nm!=vn];_sv(vn,{sv_},u,mu);vp[sv_].add(po_v);aa.add(vn)
+    elif _i(st,(_As,_AA))and _i(st.value,_N)and(vs:=vv.get(_mi(st.value.id)))and(ts:=st.targets if _i(st,_As)else[st.target])and all(_i(t,_N)for t in ts):(_sr(st.annotation)if _i(st,_AA)else None);sn.add(id(st.value));[(_sv(nt_,set(vs),u,mu),aa.add(nt_))for t in ts for nt_ in(_mi(t.id),)]
+    elif _i(st,(_As,_AA,_a.Delete)):(_ga(st,"value",None)is not None and _sr(st.value,u_=u,mu_=mu,mut=True));(_i(st,_AA)and _sr(st.annotation));[((_sr(t,u_=u,mu_=mu,mut=True)if not _i(t,_N)else None),([_sv(nm,None,u,mu)for nm in _tn(t)]if not(_i(st,_AA)and st.value is None)else None))for t in(st.targets if not _i(st,_AA)else[st.target])]
+    elif _i(st,_a.Return):_sr(st,u_=u,mu_=mu,mut=True);(tf and(_dr(tf[-1],2,tf[-1][5]),_p(tf[-1],6,True),_p(tf[-1],15,tf[-1][15]+1),[o[5][2].update(st_)if len(tf)==o[3]else(tf[-1][20][2][id(o)].update(st_)if len(tf)>o[3]else None)for o in ea for st_ in(_ot(o),)]));return 1
+    elif _i(st,_a.Raise):_sr(st,u_=u,mu_=mu,mut=True);bo=ea[-1]if(st.exc is None and ea and(not ef or len(ea)>ef[-1]))else None;rp=bo[7].items()if(bo is not None and bo[7])else((_ec(st.exc,xs),None),);_px([(nt_,(),{k_:v_ for o in ea for k_,v_ in(((id(o),set(os_)),)if(os_ is not None and bo is not None and o is bo)else(((id(o),set().union(*(bo[6][q_][id(o)]for q_ in os_ if q_ in bo[6]and id(o)in bo[6][q_]))),*((((-id(o),{1}),)if any(-id(o)in bo[6].get(q_,())for q_ in os_)else())))if(os_ is not None and bo is not None and bo[8]and any(q_ in bo[6]and id(o)in bo[6][q_]for q_ in os_))else((id(o),set(_ot(o))),(-id(o),{1}))))})for nt_,os_ in rp],ur=True);return 2
     elif _i(st,_a.Break):(bs and(_dr(b:=bs[-1],0,b[1]),_me(b,8,2,10),_p(b,13,b[13]+1),[o[5][0].update(st_)if len(bs)==o[2]else(b[20][0][id(o)].update(st_)if(len(bs)>o[2]and len(b)>20)else None)for o in ea for st_ in(_ot(o),)],_mb(b[21]if len(b)>20 else b[16],{id(o):(o,*_co(o))for o in ea if len(bs)>o[2]})));return 3
     elif _i(st,_a.Continue):(bs and(_dr(b:=bs[-1],1,b[3]),_me(b,9,4,11),_p(b,14,b[14]+1),[o[5][1].update(st_)if len(bs)==o[2]else(b[20][1][id(o)].update(st_)if(len(bs)>o[2]and len(b)>20)else None)for o in ea for st_ in(_ot(o),)]));return 4
     elif _i(st,_a.If):
-     au,ac,nl,cur,badd,hel,ek,oos=_dd(set),_dd(int),0,st,[],False,1,[]
+     au,ac,nl,cur,badd,hel,ek,oos,bue=_dd(set),_dd(int),0,st,[],False,1,[],[]
      while True:
-      _sr([cur.test,*_ws(cur.test)]);tv=_cb(cur.test)
+      _sr(cur.test,u_=(u if cur is st else bue),mu_=mu,mut=True);tv=_cb(cur.test);edf={k:vv.get(k)for k,_ in bue}
       if tv is not False:
        bl=[];rs.append(bl);df,ex,oo=_rb(cur.body);rs.pop();[rf.discard(fi)for fi in bl]
-       if not ex:nl+=1;badd.extend(bl);ek=0;_ad(df,ac,au);oos.append(oo)
+       if not ex:nl+=1;badd.extend(bl);ek=0;_ad({**edf,**df}if edf else df,ac,au);oos.append(oo)
        else:ek=max(ek,ex)if ek else 0
        if tv is True:hel=True;break
       if len(cur.orelse)==1 and _i(cur.orelse[0],_a.If):cur=cur.orelse[0]
       else:
        hel,bl2=bool(cur.orelse),[];rs.append(bl2);df2,ex2,oo2=_rb(cur.orelse)if cur.orelse else({},0,{});rs.pop();[rf.discard(fi)for fi in bl2]
-       if not ex2:nl+=1;badd.extend(bl2);ek=0;_ad(df2,ac,au);oos.append(oo2)
+       if not ex2:nl+=1;badd.extend(bl2);ek=0;_ad({**edf,**df2}if edf else df2,ac,au);oos.append(oo2)
        else:ek=max(ek,ex2)if ek else 0
        break
+     _ud(bue)
      if hel and ek:return ek
      [_ra(fi)for fi in badd];(nl and(_ja(au,ac,nl),_jo(oos,nl)))
     elif _i(st,(_a.With,_a.AsyncWith)):
-     wm,bw,blw=_dd(set),[],[];rs.append(blw);[(_sr([it_.context_expr,*_ws(it_.context_expr)]),((_sr([ov_,*_ws(ov_)])if not _i(ov_,_N)else None),[_sv(nm,None,bw,wm)for nm in _tn(ov_)])if(ov_:=it_.optional_vars)is not None else None)for it_ in st.items];exw=_wm(st.body,bw,wm);rs.pop();([rf.discard(fi)for fi in blw]if exw else(rs[-1].extend(blw)if rs else None));dfw={k:vv.get(k)for k,_ in bw};_ud(bw)
+     wm,bw,blw=_dd(set),[],[];rs.append(blw);[(_sr(it_.context_expr,u_=bw,mu_=wm,mut=True),((_sr(ov_,u_=bw,mu_=wm,mut=True)if not _i(ov_,_N)else None),[_sv(nm,None,bw,wm)for nm in _tn(ov_)])if(ov_:=it_.optional_vars)is not None else None)for it_ in st.items];exw=_wm(st.body,bw,wm);rs.pop();([rf.discard(fi)for fi in blw]if exw else(rs[-1].extend(blw)if rs else None));dfw={k:vv.get(k)for k,_ in bw};_ud(bw)
      if exw in(1,3,4)and _w_pure(st):return exw
      acw,cnw=_dd(set),_dd(int);_ad(dfw,cnw,acw);_ja(acw,cnw,2,wm)
     elif _i(st,_TRY_ST):
@@ -161,7 +162,7 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
        if dyn:break
        ht=_ht(h,xs);mc=[ct_ for ct_ in lv if _em(ct_,ht)];mt=_fs0.union(*(lv[ct_]for ct_ in mc));cht=tuple(ch)if ch else()
        if ht==()or(ht is not None and cht and all(_s(c_,cht)for c_ in ht))or(pb and not mt):continue
-       o[1]=_fs0;o[7]={};(h.type is not None and _sr([h.type,*_ws(h.type)]));o[1]=mt;rm=_dd(set);[rm[nt_].update(lv[ct_])for ct_ in mc for nt_ in _nr(ct_,ht)];(not pb and[rm[nt_]for nt_ in _nr((_fs((_BE,)),_fs(ch),1),ht)])
+       o[1]=_fs0;o[7]={};(h.type is not None and _sr(h.type));o[1]=mt;rm=_dd(set);[rm[nt_].update(lv[ct_])for ct_ in mc for nt_ in _nr(ct_,ht)];(not pb and[rm[nt_]for nt_ in _nr((_fs((_BE,)),_fs(ch),1),ht)])
        if len(rm)>16:dyn=hc_=True;break
        o[7]=dict(rm);blh,buh,ooh=[],[],{};rs.append(blh);(_sv(_mi(h.name),None,buh,hm)if h.name else None);exh=_wm(h.body,buh,hm,ooh);ooh.pop(id(o),None);dfh={k:vv.get(k)for k,_ in buh};_ud(buh);rs.pop();[rf.discard(fi)for fi in blh]
        if not exh:nh+=1;adt.update(blh);fl.update(mt);ek=0;_ad(dfh,hc,hu);oos.append(ooh);(pb and exb!=0 and[((ht1:=_ot(o_)),(h7:={}),[([h7.setdefault(nt_,set()).update(set().union(*(eh[5][k_][id(o_)]for k_ in os_)))for nt_ in _nr(ct_,ht)]if all(k_ in eh[5]and id(o_)in eh[5][k_]and -id(o_)not in eh[5][k_]for k_ in os_)else[h7.setdefault(k7,set()).update(iv_)for k7,v7 in o_[7].items()if(iv_:=v7&ht1)or not v7])for ct_ in mc for os_ in(lv[ct_],)],(h7 and _p(ooh,id(o_),(o_,ooh[id(o_)][1]&ht1,{k7:v7&ht1 for k7,v7 in ooh[id(o_)][2].items()if not v7 or(v7&ht1)})if id(o_)in ooh else(o_,ht1,h7))))for o_ in ea[:-1]])
@@ -178,10 +179,8 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
       def _ef(vm,ix=False):
        nonlocal hc_
        if(fk:=tuple((k,_fs(v_))for k,v_ in sorted(vm.items())if v_))in fres:return fres[fk]
-       if not ix:
-        if fn_b[0]<=0:hc_=True;return fres[exk]
-        fn_b[0]-=1
-       fs_,bu_,bl_=[],[],[];[_sv(k,v_ or None,fs_)for k,v_ in vm.items()if(v_ or None)!=vv.get(k)];rs.append(bl_);ef.append(len(ea));er=_wm(st.finalbody,bu_,fm);ef.pop();dr={k:vv.get(k)for k,_ in bu_};_ud(bu_);_ud(fs_);rs.pop();[rf.discard(fi)for fi in bl_];fres[fk]=(er,dr,bl_);return fres[fk]
+       if not ix and fn_b[0]<=0:hc_=True;return fres[exk]
+       (None if ix else fn_b.__setitem__(0,fn_b[0]-1));fs_,bu_,bl_=[],[],[];[_sv(k,v_ or None,fs_)for k,v_ in vm.items()if(v_ or None)!=vv.get(k)];rs.append(bl_);ef.append(len(ea));er=_wm(st.finalbody,bu_,fm);ef.pop();dr={k:vv.get(k)for k,_ in bu_};_ud(bu_);_ud(fs_);rs.pop();[rf.discard(fi)for fi in bl_];fres[fk]=(er,dr,bl_);return fres[fk]
       (exf,dfex,blex),(_,dfft,blft),(_,dfbk,blbk),(_,dfct,blct)=(_ef(exm,True)if not dyn else(0,{},[])),(_ef(ftm)if(not dyn and ftm is not None)else(0,{},[])),(_ef(bkm)if(not dyn and bkm is not None)else(0,{},[])),(_ef(ctm)if(not dyn and ctm is not None)else(0,{},[]));[rf.discard(fi)for fi in fent];(mu is not None and[mu[k].update(v_)for k,v_ in fm.items()]);fbrk,fcnt,fret=(bool(bs)and bs[-1][13]>pbc),(bool(bs)and bs[-1][14]>pcc),(bool(tf)and tf[-1][15]>prc)
       if bs:
        ob=bs[-1];(ob[1].update(alls)if fbrk else None);(ob[3].update(alls)if fcnt else None)
@@ -194,9 +193,9 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
      if exf or ek:return exf or ek
      (nl and _jo(oos,nl))
     elif _MATCH_ST and _i(st,_MATCH_ST):
-     _sr([st.subject,*_ws(st.subject)]);au,ac,nl,adm,hir,ek,oos=_dd(set),_dd(int),0,[],False,1,[]
+     _sr(st.subject,u_=u,mu_=mu,mut=True);au,ac,nl,adm,hir,ek,oos=_dd(set),_dd(int),0,[],False,1,[]
      for cs in st.cases:
-      blc,buc,ooc=[],[],{};rs.append(blc);pnds=[cs.pattern,*_ws(cs.pattern)];_sr(pnds,reg=False);[_sv(_mi(nm),None,buc,mu)for n_ in pnds if _i(n_,_BIND_N)and _i((nm:=_bind_nm(n_)),str)];(cs.guard is not None and _sr([cs.guard,*_ws(cs.guard)]))
+      blc,buc,ooc=[],[],{};rs.append(blc);pnds=[cs.pattern,*_ws(cs.pattern)];_sr(cs.pattern,reg=False);[_sv(_mi(nm),None,buc,mu)for n_ in pnds if _i(n_,_BIND_N)and _i((nm:=_bind_nm(n_)),str)];(cs.guard is not None and _sr(cs.guard,u_=buc,mu_=mu,mut=True))
       exc=_wm(cs.body,buc,mu,ooc);dfc={k:vv.get(k)for k,_ in buc};_ud(buc);rs.pop();[rf.discard(fi)for fi in blc]
       if not exc:nl+=1;adm.extend(blc);ek=0;_ad(dfc,ac,au);oos.append(ooc)
       else:ek=max(ek,exc)if ek else 0
@@ -205,14 +204,14 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
      [_ra(fi)for fi in adm];(nl and(_ja(au,ac,nl if hir else(nl+1)),_jo(oos,nl if hir else(nl+1))))
     elif _i(st,_LOOP_ST):
      if(wtv:=(_cb(st.test)if _i(st,_Wh)else(False if(_i(st,_a.For)and _is_empty_iter(st.iter))else None)))is False:
-      (_sr([st.test,*_ws(st.test)])if _i(st,_Wh)else None)
+      (_sr(st.test,u_=u,mu_=mu,mut=True)if _i(st,_Wh)else None)
       if st.orelse and(exo:=_wm(st.orelse,u,mu,(oow:={}))):return exo
       (st.orelse and _jo([oow],1));continue
-     (not _i(st,_Wh)and _sr([st.iter,*_ws(st.iter)]));iov,brf,itn={},set(),0
+     (not _i(st,_Wh)and _sr(st.iter,u_=u,mu_=mu,mut=True));iov,brf,itn={},set(),0
      while not dyn:
       bui,bub,blb,bll=[],[],[],[];[_sv(k_,u_,bui)for k_,u_ in iov.items()];m0=len(ml);rs.append(blb);[_ra(fi)for fi in brf];rs.append(bll)
       bk=[len(rs)-2,set(),False,set(),False,None,0,[{},{},{}],{},{},m0,m0,{},0,0,0,{}];bs.append(bk)
-      (_sr([st.test,*_ws(st.test)])if _i(st,_Wh)else((_sr([st.target,*_ws(st.target)])if not _i(st.target,_N)else None),[_sv(nm,None,bub)for nm in _tn(st.target)]))
+      (_sr(st.test,u_=bub,mu_=mu,mut=True)if _i(st,_Wh)else((_sr(st.target,u_=bub,mu_=mu,mut=True)if not _i(st.target,_N)else None),[_sv(nm,None,bub)for nm in _tn(st.target)]))
       exl=_wm(st.body,bub,mu);bs.pop();endk={k_:vv.get(k_)for k_ in bk[12]}if exl==0 else{};rs.pop();rs.pop();_ud(bub);_ud(bui);[rf.discard(fi)for fi in bll];[rf.discard(fi)for fi in blb]
       chg=False
       for k_ in(set(endk)|set(bk[9])):
@@ -237,7 +236,7 @@ def scan_unused_argparse(rel,tx,fns,mod_bm,mod_bf,esec,lidx,ssrt,_sp_pos,hp,note
       if exo!=0:[_ra(fi)for fi in bk[1]];[_sv(k_,(bk[8][k_]if k_ in bk[8]else iov[k_])or None,u,mu)for k_ in(set(iov)|set(bk[8]))];(bk[16]and _jo([{oi:(o,_fs(t1),t7)for oi,(o,t1,t7)in bk[16].items()}],1))
       else:[_ra(fi)for fi in(bk[1]|brf|set(blo))];_mk(set(iov)|set(bk[8])|set(dfo),lambda k_,c_:(bk[8][k_]if k_ in bk[8]else(c_ or set()))|((dfo[k_]or set())if k_ in dfo else(c_ or set())))
      else:[_ra(fi)for fi in(bk[1]|brf)];_mk(set(iov)|set(bk[8]),lambda k_,c_:(c_ or set())|(bk[8].get(k_,set())if bk[2]else set()))
-    elif not _i(st,_SCOPES):_sr([st,*_ws(st)])
+    elif not _i(st,_SCOPES):_sr(st,u_=u,mu_=mu,mut=True)
    return 0
   _wm(fn.body);(hc_ and notes is not None and notes.append(f"{rel}: unused-argparse static analysis hit precision budget in `{_disp_id(fn.name)}()` (skipped/degraded conservatively)"))
   fbm,fbf=(mod_bm,set(),set(fsh),um_c),(mod_bf,set(),set(fsh),uf_c);dbi,add_m,add_f=_collect_bi(rnd,fbm,fbf,chk_dyn=True,mi=_mi);dyn=dyn or dbi;gl_nl,(fs0,fpriv,dsub)={_mi(nm)for n in snds if _i(n,(_a.Global,_a.Nonlocal))for nm in n.names},_nested_free(rsb,(mod_bm,fbm[1]|add_m,fbm[2]-add_m,um_c),(mod_bf,fbf[1]|add_f,fbf[2]-add_f,uf_c),cls_info=ci_);fsub={_mi(nm)for nm in fs0}
