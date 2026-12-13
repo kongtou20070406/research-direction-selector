@@ -8,6 +8,18 @@ _isa,_env_set,_env_mut,_env_with,_env_pop,_merge_ev=isinstance,_sc._env_set,_sc.
 _bl,_aks,_N,_T,_L,_S,_I,_BO,_NE,_SUB,_AT,_ic=bisect.bisect_left,_sc._AUTH_KEY_RE.search,ast.Name,ast.Tuple,ast.List,ast.Starred,ast.IfExp,ast.BoolOp,ast.NamedExpr,ast.Subscript,ast.AST,ast.iter_child_nodes
 
 
+def dead_ids(tree,tv_):
+ dead,stk=set(),[(tree,False)]
+ while stk:
+  nd_,dd_=stk.pop()
+  if dd_:dead.add(id(nd_));stk.extend((c_,True)for c_ in _ic(nd_));continue
+  if _isa(nd_,_I)and(tv:=tv_.get(id(nd_.test)))is not None:stk.extend(((nd_.test,False),(nd_.body,tv is False),(nd_.orelse,tv is True)))
+  elif _isa(nd_,ast.If)and(tv:=tv_.get(id(nd_.test)))is not None:stk.extend([(nd_.test,False),*((c_,tv is False)for c_ in nd_.body),*((c_,tv is True)for c_ in nd_.orelse)])
+  elif _isa(nd_,_BO):
+   ia,kl=_isa(nd_.op,ast.And),False
+   for v_ in nd_.values:stk.append((v_,kl));kl=kl or((tv:=tv_.get(id(v_)))is False and ia)or(tv is True and not ia)
+  else:stk.extend((c_,False)for c_ in _ic(nd_))
+ return dead
 def _tgt_names(t):
  out,st= [],[t]
  while st:
@@ -200,7 +212,9 @@ def scan_auth_assigns(order,ctx):
     if ti and id(te[k].value)in ha and(slo:=lo+min(k,r0)) < (shi:=hi-min(tl,r1)):st.append((te[k].value,None,ve,slo,shi,va,vc,fx,ne_pos,exl and k<=r0 and tl<=r1,_pev(slo),_tl(shi-1,te[k].value),*_lm_s(te[k].value)))
     [_pe(te[nt-s+j],ve[hi-s+j],_pev(hi-s+j),_tl(hi-s+j,te[nt-s+j]))for j in range(s)]
   if p_tr and _th(v0,True):hvs.add(_siv(t0));hvs.add(_siv(v0))
+ dead=ctx.get("dead")or set()
  for nd in order:
+  if id(nd)in dead:continue
   if _isa(nd,ast.Assign):
    if len(nd.targets) >1 and any(id(t)in hs for t in nd.targets):
     alm= {};aclr,has_direct_sub,v_nt= [False],any(_isa(ot,_SUB)for ot in nd.targets),_ne_tgts(nd.value)

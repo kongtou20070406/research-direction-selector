@@ -34,15 +34,19 @@ def _git_info(repo):
  try:return rev,[repo / p for p in dict.fromkeys(os.fsdecode(part)for part in _sp.check_output(["git","-C",str(repo),"ls-files","-z","--cached","--others","--exclude-standard"],stderr=_sp.DEVNULL,timeout=15).split(b"\0")if part)],None
  except(_sp.SubprocessError,OSError)as exc:return rev,None,f"git ls-files failed in git repository ({_tn(exc)}); refused unfiltered filesystem walk to protect .gitignore boundary"
 def _walk_pruned(root):
- out,werr= [],[]
- def _on_err(exc):
-  fn=str(getattr(exc,"filename","")or "")
-  lbl="<REDACTED_SECRET>" if(fn and _hrs(fn,is_test=False))else((_safe_rel(Path(fn),root)[0]if fn else None)or _tn(exc))
-  werr.append(f"Directory unreadable during filesystem walk ({lbl}: {_tn(exc)}).")
- for dp,dns,fns in os.walk(root,followlinks=False,onerror=_on_err):
-  base=Path(dp)
-  dns[:] = [d for d in sorted(dns)if d not in _SKIP_DIRS and not _pk.is_link_or_junction(base / d)]
-  out.extend(base / fn for fn in sorted(fns))
+ out,werr,stk=[],[],[root];_on_err=lambda exc,p=None:werr.append(f"Directory unreadable during filesystem walk ({'<REDACTED_SECRET>' if((fn:=str(getattr(exc,'filename','')or p or ''))and _hrs(fn,is_test=False))else((_safe_rel(Path(fn),root)[0]if fn else None)or _tn(exc))}: {_tn(exc)}).")
+ while stk:
+  base=stk.pop()
+  try:
+   with os.scandir(base)as it:ents=list(it)
+  except OSError as exc:_on_err(exc,base);continue
+  dns,fns=[],[]
+  for e in ents:
+   p_=Path(e.path)
+   try:is_d=e.is_dir(follow_symlinks=True)
+   except OSError:is_d=False
+   (dns.append(p_)if(e.name not in _SKIP_DIRS and not _pk.is_link_or_junction(p_))else None)if is_d else fns.append(p_)
+  out.extend(sorted(fns));stk.extend(reversed(sorted(dns)))
  return out,werr
 def _collect_inventory(repo,*,max_bytes=_MAX_SCAN_BYTES,ex_in=None,ex_ab=None):
  root=repo.expanduser().resolve();git_rev,listed,git_err=_git_info(root)
@@ -333,7 +337,7 @@ def _run_optin_invariants(repo_root,*,raw_to_pub=None,has_repo_secret_names=Fals
      if ev_p.is_file()and isinstance(ed:=json.loads(ev_p.read_text(encoding="utf-8")),dict)and isinstance(er:=ed.get("ran"),list)and all(isinstance(x,str)for x in er)and isinstance(eb:=ed.get("bad"),int)and not isinstance(eb,bool)and eb>=0:ev_ran,ev_bad,ev_ok=sum(1 for fp in er if os.path.normcase(fp)in inv_abs),eb,True
     except(OSError,ValueError,TypeError):pass
     t_bad,sd=max(x_bad,ev_bad),(f"rc={cp.returncode}, target_passed={ev_ran}, tests={n_t}, skipped={n_sk}, bad={max(x_bad,ev_bad)} (raw output suppressed: secret filename in repo)" if hsec else cm[-200:])
-    if cp.returncode==1 or t_bad>0:
+    if t_bad>0 or(cp.returncode==1 and not(x_ok and ev_ok and ev_ran>0 and n_t>=ev_ran)):
      exd.append({"name": f"pytest ({len(invs)} invariant test file(s))","rc":cp.returncode,"verified":False,"passed":ev_ran,"reported_failures":t_bad});raw_o=f"{cp.stdout or ''}\n{cp.stderr or ''}";summ=raw_o.rsplit("short test summary info",1)[-1]if "short test summary info" in raw_o else ""
      h_rel=next((pub for fn in re.findall(r"^(?:FAILED|ERROR)\s+([^\s:]+)(?:::|\s|$)",summ,re.M)for rr,sr,pub,_ in inv_e if _match_inv_node(fn,rr,sr)),inv_e[0][2]if len(inv_e) ==1 else "tests/")
      pfx=f"JUnit/hook reported {t_bad} failure(s)/error(s) despite rc={cp.returncode}: " if(cp.returncode!=1 and t_bad>0)else ""
@@ -424,11 +428,7 @@ def _safe_out(s,dst):
   except LookupError:return s.encode("ascii","replace").decode("ascii")
 def _emit_report(rep,*,want_json=False,compact=False):
  dst=sys.stderr if(rep.get("usage_error")and not want_json)else sys.stdout
- if want_json:
-  obj,kw=_pk.scrub_json_obj(rep),({"separators":(",",":")}if compact else{"indent":2})
-  out_s=json.dumps(obj,ensure_ascii=False,**kw);enc=getattr(dst,"encoding",None)or "utf-8"
-  try:out_s.encode(enc,"strict")
-  except(UnicodeEncodeError,LookupError):out_s=json.dumps(obj,ensure_ascii=True,**kw)
+ if want_json:obj,kw,enc=_pk.scrub_json_obj(rep),({"separators":(",",":")}if compact else{"indent":2}),(getattr(dst,"encoding",None)or "utf-8");out_s=json.dumps(obj,ensure_ascii=(enc.lower().replace("_","-")not in("utf-8","utf8","utf-8-sig")),**kw)
  else:out_s=_safe_out(format_report_text(rep),dst)
  try:print(out_s,file=dst)
  except UnicodeEncodeError:print(json.dumps(obj,ensure_ascii=True,**kw)if want_json else out_s.encode("ascii","replace").decode("ascii"),file=dst)

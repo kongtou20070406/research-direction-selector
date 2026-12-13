@@ -98,7 +98,7 @@ def _strip_md_code_spans(s,ref_defs=None):
         else:(no_tc.add(tc)if j>=n else None);ok_d=False
       if ok_d and j<n and s[j] ==")":lw,i,rb=j,j+1,-1;continue
    lw,i=i,i+1;continue
-  if ch=="<" and not(lp>=0 and lw==lp):
+  if ch=="<":
    hh= -1
    for ix,(op_,cl_,sk_)in enumerate((("<!--","-->",2),("<?","?>",2),("<![CDATA[","]]>",9))):
     if not nm[ix]and s.startswith(op_,i):(hh:=ce+len(cl_))if(ce:=s.find(cl_,i+sk_)) >=0 else nm.__setitem__(ix,True);break

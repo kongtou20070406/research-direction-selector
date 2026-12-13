@@ -870,3 +870,48 @@ def test_v56_astra_eight_closures(tmp_path, monkeypatch):
     _lin(monkeypatch, _lam_lin, (16, 32, 64))
 
 
+def test_v57_astra_ten_closures(tmp_path, monkeypatch):
+    # P1-1: implicit work() OSError -> inner try/raise excludes PermissionError -> outer PermissionError 0 FP; FileNotFoundError TP
+    assert not _ast("v57_p1_fp.py", f"import argparse\ndef f(work):\n    p = argparse.{_P}()\n    try:\n        try: work()\n        except OSError:\n            p.{_AA}('--x')\n            try: raise\n            except PermissionError: return\n            except OSError: pass\n            raise\n    except PermissionError: ns = p.{_PA}([])\n")[0]
+    assert [d["code"] for d in _ast("v57_p1_tp.py", f"import argparse\ndef f(work):\n    p = argparse.{_P}()\n    try:\n        try: work()\n        except OSError:\n            p.{_AA}('--x')\n            try: raise\n            except PermissionError: return\n            except OSError: pass\n            raise\n    except FileNotFoundError: ns = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-2: while True break-only loop exit preserves narrowed outer exception state across finally -> 0 FP; ValueError break TP preserved
+    assert not _ast("v57_p2_fp.py", f"import argparse\ndef f(b):\n    p = argparse.{_P}()\n    try:\n        try:\n            if b: raise ValueError\n            raise KeyError\n        except (ValueError, KeyError):\n            p.{_AA}('--x')\n            while True:\n                try:\n                    if True:\n                        try: raise\n                        except ValueError: return\n                        except KeyError: pass\n                    break\n                finally: pass\n            raise\n    except ValueError: ns = p.{_PA}([])\n")[0]
+    assert [d["code"] for d in _ast("v57_p2_tp.py", f"import argparse\ndef f(b, c):\n    p = argparse.{_P}()\n    try:\n        try:\n            if b: raise ValueError\n            raise KeyError\n        except (ValueError, KeyError):\n            p.{_AA}('--x')\n            while True:\n                try:\n                    if c: break\n                    try: raise\n                    except ValueError: return\n                    except KeyError: pass\n                    break\n                finally: pass\n            raise\n    except ValueError: ns = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
+    # P1-3: dead IfExp / BoolOp branch skipped in confirmed scan (redact_trunc=False), still redacted for pack (redact_trunc=True)
+    sk_p, hk, bp = "s" + "k-", "Authoriz" + "ation", "Be" + "arer "
+    s_dead_sk = f'x = ("{sk_p}" + "Z" * 20) if 1 == 2 else ""\n'
+    s_dead_ah = f'h = {{"{hk}": "{bp}" + "zzzz"}} if 1 == 2 else {{}}\n'
+    assert not sc.secret_lines_in_text(s_dead_sk, redact_trunc=False) and sc.secret_lines_in_text(s_dead_sk, redact_trunc=True) == {1}
+    assert not sc.secret_lines_in_text(s_dead_ah, redact_trunc=False) and sc.secret_lines_in_text(s_dead_ah, redact_trunc=True) == {1}
+    # P1-4: constant Compare bool retains int semantics in mult -> caught & redacted in pack dossier
+    r4, pk4 = tmp_path / "p57_4", tmp_path / "p57_4.md"
+    _wr(r4 / "m.py", f'try: pass\nexcept Exception: pass\ntoken = "{sk_p}" + (1 == 1) * "ZZZZZZZZZZZZZZZZZZZZ"\n')
+    rep4 = au.run_repo_audit(r4, pack_out=pk4)
+    assert any(d["code"] == "SECRET-TOKEN-LEAK" for d in rep4["confirmed"]) and "ZZZZZZZZZZZZZZZZZZZZ" not in pk4.read_text(encoding="utf-8")
+    assert not sc.secret_lines_in_text(f'token = "{sk_p}" + (1 == 2) * "ZZZZZZZZZZZZZZZZZZZZ"\n', redact_trunc=False)
+    # P1-5: failed outer Markdown link `[a](<https://...` still masks inner URI autolink -> 0 FP
+    r5 = tmp_path / "p57_5"; _wr(r5 / "README.md", "[a](<https://example.org/?q=[label](missing.md)>\n")
+    assert not [d for d in au.run_repo_audit(r5)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    # P1-6: pytest explicit JUnit+hook 0-failure pass evidence not overridden into confirmed INVARIANT-TEST-FAILED by conftest exitstatus=1
+    r6 = tmp_path / "p57_6"; _wr(r6 / "tests" / "test_ok_invariant.py", "def test_ok():\n    pass\n")
+    _wr(r6 / "tests" / "conftest.py", "def pytest_sessionfinish(session):\n    session.exitstatus = 1\n")
+    rep6 = au.run_repo_audit(r6, run_invariants=True)
+    assert rep6["ok"] is True and not any(d["code"] == "INVARIANT-TEST-FAILED" for d in rep6["confirmed"]) and any("rc=1" in u for u in rep6["unchecked"])
+    # P1-7: Shift_JIS stream uses ensure_ascii=True so U+00A5 never corrupts JSON into invalid `\.` escape
+    r7 = tmp_path / "p57_7"; _wr(r7 / "\u00a5.txt", "ok\n")
+    buf7 = io.TextIOWrapper(io.BytesIO(), encoding="shift_jis", errors="strict")
+    monkeypatch.setattr(sys, "stdout", buf7)
+    rc7 = au.main([str(r7), "--json"]); buf7.flush(); raw7 = buf7.buffer.getvalue().decode("shift_jis"); monkeypatch.undo()
+    assert rc7 == 0 and json.loads(raw7)["ok"] is True
+    # P1-8 & P1-9: linear scaling O(d) for nested body lambdas (`_nested_free`) and O(n+m) for large shared `prefix_chars`
+    _lin(monkeypatch, lambda n: _ast(f"b57_{n}.py", _AP + "    g = " + "lambda x: " * n + "0\n    return g\n"), (16, 32, 64))
+    _lin(monkeypatch, lambda n: _ast(f"px57_{n}.py", f"{_AP0}    p = {_P}(prefix_chars={('-' + ''.join(chr(0x2500 + i) for i in range(n)))!r}, conflict_handler='resolve')\n" + f"    p.{_AA}('--x')\n" * n + f"    ns = p.{_PA}([])\n"), (32, 64, 128))
+    # P1-10: iterative _walk_pruned handles deep directories without recursion (mocked deep tree or 40-level real dir)
+    r10 = tmp_path / "p57_10"; cur10 = r10
+    for _ in range(30): cur10 = cur10 / "a"
+    _wr(cur10 / "leaf.py", "x = 1\n")
+    out10, err10 = au._walk_pruned(r10)
+    assert not err10 and len(out10) == 1 and out10[0].name == "leaf.py"
+
+
+
