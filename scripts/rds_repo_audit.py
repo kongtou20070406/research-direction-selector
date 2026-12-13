@@ -110,7 +110,7 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     [_rec(susp, "TRUNCATED-SECRET-EXPRESSION", ln, "Complex branching expression with secret prefix hit branch cap; conservatively redacted in packs") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test, redact_trunc=True) - conf_sec)]
     if not is_test: [_rec(conf if strict_public else susp, "LOCAL-HOME-PATH", ln, "Hardcoded local user-home path reduces portability / leaks username") for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw)]
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
-        in_arc, f_ch, f_len, f_seq, f_has_bq, bq_re, lm_re, fn_re, para_lns = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, [], False, re.compile(r"[ ]{0,3}>[ ]?"), re.compile(r"[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ ]{1,4}"), re.compile(r"[ ]{0,3}(`{3,}|~{3,})(.*)$"), []
+        in_arc, f_ch, f_len, f_seq, f_has_bq, list_ind, bq_re, lm_re, fn_re, para_lns = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, [], False, 0, re.compile(r"[ ]{0,3}>[ ]?"), re.compile(r"[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ ]{1,4}"), re.compile(r"[ ]{0,3}(`{3,}|~{3,})(.*)$"), []
         def _flush_para() -> None:
             if not para_lns: return
             stripped = _strip_md_code_spans("\n".join(r for _, r in para_lns)).split("\n")
@@ -152,9 +152,14 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
                     else: seq.append(("ind", dw))
                     pos = ml.end()
                 else: break
-            if (mf := fn_re.match(exp, pos)) and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): _flush_para(); f_ch, f_len, f_seq, f_has_bq = mf.group(1)[0], len(mf.group(1)), seq, any(k == "bq" for k, _ in seq); continue
-            if not raw.strip(): _flush_para()
-            else: para_lns.append((lineno, raw))
+            if (mf := fn_re.match(exp, pos)) and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): _flush_para(); f_ch, f_len, f_seq, f_has_bq = mf.group(1)[0], len(mf.group(1)), seq, any(k == "bq" for k, _ in seq); (list_ind := 0) if not seq else None; continue
+            if not raw.strip(): _flush_para(); continue
+            lead = len(exp) - len(exp.lstrip(" "))
+            if seq and seq[0][0] == "ind": list_ind = seq[0][1]
+            elif lead < list_ind: list_ind = 0
+            if not para_lns and ((not seq and lead >= list_ind + 4) or (seq and exp[pos:].startswith("    "))): continue
+            para_lns.append((lineno, raw))
+            if not seq and lead < 4 and re.match(r"#{1,6}(?:[ \t]|$)", exp[lead:]): _flush_para()
         _flush_para()
     return conf, susp, link_notes
 def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
@@ -172,7 +177,7 @@ def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
         if min(t, sk, fl, er) < 0 or sk > t: raise ValueError("invalid JUnit counts")
         tcs = [c for c in s if c.tag == "testcase"]
         if len(list(s.iter("testcase"))) != len(tcs) or any(len(list(s.iter(tg))) != sum(len(c.findall(tg)) for c in tcs) for tg in ("failure", "error", "skipped")): raise ValueError("non-flat JUnit testcase/outcome structure")
-        if tcs and (len(tcs) != t or sum(len(c.findall("failure")) for c in tcs) != fl or sum(len(c.findall("error")) for c in tcs) != er or sum(1 for c in tcs if c.find("skipped") is not None) != sk): raise ValueError("JUnit testcase details contradict suite counts")
+        if (not tcs and t > 0 and fl + er == 0) or (tcs and (len(tcs) != t or sum(len(c.findall("failure")) for c in tcs) != fl or sum(len(c.findall("error")) for c in tcs) != er or sum(1 for c in tcs if c.find("skipped") is not None) != sk)): raise ValueError("JUnit testcase details contradict suite counts")
         tot_t += t; tot_s += sk; tot_f += fl; tot_e += er
     if root.tag == "testsuites" and any(k in root.attrib and int(root.attrib[k]) != exp for k, exp in (("tests", tot_t), ("skipped", tot_s), ("failures", tot_f), ("errors", tot_e))): raise ValueError("JUnit root counts contradict suites")
     return tot_t, tot_s, tot_f + tot_e

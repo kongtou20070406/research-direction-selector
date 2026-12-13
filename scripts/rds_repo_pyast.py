@@ -1,10 +1,7 @@
 """Python AST static risk analyzer for whole-repo audit (stdlib only; companion to rds_repo_audit)."""
 from __future__ import annotations
 import ast, bisect, re, sys  # noqa: E401
-from collections import defaultdict
-from pathlib import Path
-from typing import Any
-sys.dont_write_bytecode = True
+from collections import defaultdict; from pathlib import Path; from typing import Any; sys.dont_write_bytecode = True  # noqa: E401, E702
 if (_HERE := str(Path(__file__).resolve().parent)) not in sys.path: sys.path.insert(0, _HERE)
 import rds_repo_scrub as _sc  # noqa: E402
 _SNAPSHOT_DIRS, _PARITY_FILE_HINTS = frozenset({"experiments", "archive", "archives", "backup", "backups", "vendor", "third_party"}), ("guard", "parity", "causal", "eval", "verify", "check", "gate", "audit")
@@ -16,10 +13,8 @@ _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_CO
 _BIND_N = (ast.ExceptHandler, getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()), getattr(ast, "MatchMapping", ()))
 _COMPOUND_ST = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, getattr(ast, "TryStar", ()), ast.With, ast.AsyncWith, getattr(ast, "Match", ()))
 _isa, _has_real_secret = isinstance, _sc.has_secret_raw
-_f, _disp_id, _bind_nm = (lambda cd, p, ln, msg: {"code": cd, "path": p, "line": ln, "message": msg}), (lambda s: "<REDACTED_SECRET>" if _has_real_secret(s, is_test=False) else s), (lambda n: getattr(n, "name", None) or getattr(n, "rest", None))
-_fn_structural_tokens = lambda node: frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node))
-_is_broad_exc = lambda e: e is None or (_isa(e, ast.Name) and e.id in ("Exception", "BaseException")) or (_isa(e, ast.Tuple) and any(_isa(x, ast.Name) and x.id in ("Exception", "BaseException") for x in e.elts))
-_fn_param_names = lambda a: {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs)} | ({a.vararg.arg} if a.vararg else set()) | ({a.kwarg.arg} if a.kwarg else set())
+_f, _disp_id, _bind_nm, _fn_structural_tokens = (lambda cd, p, ln, msg: {"code": cd, "path": p, "line": ln, "message": msg}), (lambda s: "<REDACTED_SECRET>" if _has_real_secret(s, is_test=False) else s), (lambda n: getattr(n, "name", None) or getattr(n, "rest", None)), (lambda node: frozenset(f"{type(n).__name__}:{getattr(n, 'attr', '')}" for n in ast.walk(node)))
+_is_broad_exc, _fn_param_names = (lambda e: e is None or (_isa(e, ast.Name) and e.id in ("Exception", "BaseException")) or (_isa(e, ast.Tuple) and any(_isa(x, ast.Name) and x.id in ("Exception", "BaseException") for x in e.elts))), (lambda a: {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs)} | ({a.vararg.arg} if a.vararg else set()) | ({a.kwarg.arg} if a.kwarg else set()))
 def _walk_scope(root: ast.AST, nested: list[ast.AST] | None = None):
     stk = list(reversed(list(ast.iter_child_nodes(root))))
     while stk:
@@ -29,9 +24,7 @@ def _tgt_names(t: ast.AST) -> set[str]:
     out, st = set(), [t]
     while st: (out.add(x.id) if _isa(x := st.pop(), ast.Name) else (st.extend(x.elts if not _isa(x, ast.Starred) else (x.value,)) if _isa(x, (ast.Tuple, ast.List, ast.Starred)) else None))
     return out
-_bi_in = lambda nm, s: (nm in s[1]) or (nm in s[0] and nm not in s[2])
-_bi_add = lambda nm, s, ev: (s[1].add(nm), s[2].discard(nm), ev.add(nm))
-_bi_del = lambda nm, s: (s[1].discard(nm), s[2].add(nm))
+_bi_in, _bi_add, _bi_del = (lambda nm, s: (nm in s[1]) or (nm in s[0] and nm not in s[2])), (lambda nm, s, ev: (s[1].add(nm), s[2].discard(nm), ev.add(nm))), (lambda nm, s: (s[1].discard(nm), s[2].add(nm)))
 def _collect_bi(nodes, bm: tuple[set[str], set[str], set[str]], bf: tuple[set[str], set[str], set[str]], *, chk_dyn: bool = False) -> tuple[bool, set[str], set[str]]:
     hit, add_m, add_f = False, set(), set()
     for n in nodes:
@@ -146,10 +139,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     nm = grp_p.get(nm, nm)
                 return "-"
             _groot, child_p = (lambda call: _groot_n(call.func.value.id) if (_isa(call.func, ast.Attribute) and _isa(call.func.value, ast.Name)) else None), {k: sub_p.get(v, v) for k, v in child_p.items()}
-            def _ancs(nm: str) -> list[str]:
-                out, cur = [nm], nm
-                while len(out) < 5 and (nxt := child_p.get(cur)) and nxt not in out: out.append(nxt); cur = nxt
-                return out
+            _ancs = lambda nm: (lambda out, cur: ([out.append(cur := nxt) for _ in range(4) if (nxt := child_p.get(cur)) and nxt not in out], out)[1])([nm], nm)
             parse_asgn, arg_ids = {}, {}
             for n in snodes:
                 if _isa(n, ast.Call) and _isa(n.func, ast.Attribute) and n.func.attr in _PARSE_METHODS:
@@ -182,10 +172,10 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                 if val is not None and may_u is not None: may_u[k].update(val)
                 if val is None and k not in var_vid: return
                 (undo.append((k, var_vid.get(k))) if undo is not None else None); (var_vid.pop(k, None) if val is None else var_vid.__setitem__(k, val))
-            def _walk_stmts(stmts, undo: list[tuple[str, set[int] | None]] | None = None, may_u: dict[str, set[int]] | None = None) -> None:
+            def _walk_stmts(stmts, undo: list[tuple[str, set[int] | None]] | None = None, may_u: dict[str, set[int]] | None = None) -> int:
                 nonlocal dyn, nv
                 def _run_br(bs, mu: dict[str, set[int]] | None = None):
-                    bu: list[tuple[str, set[int] | None]] = []; _walk_stmts(bs, bu, mu if mu is not None else may_u); df = {k: var_vid.get(k) for k, _ in bu}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu)]; return df
+                    bu: list[tuple[str, set[int] | None]] = []; ex = _walk_stmts(bs, bu, mu if mu is not None else may_u); df = {k: var_vid.get(k) for k, _ in bu}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu)]; return df, ex
                 def _join(dfs):
                     nonlocal dyn; n_d, u_m, c_m = len(dfs), defaultdict(set), defaultdict(int)
                     for d in dfs:
@@ -200,16 +190,25 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                     elif _isa(st, (ast.Assign, ast.AnnAssign, ast.Delete)):
                         (getattr(st, "value", None) is not None and _scan_reads([st.value, *_walk_scope(st.value)])); (_isa(st, ast.AnnAssign) and _scan_reads([st.annotation, *_walk_scope(st.annotation)]))
                         for t in (st.targets if not _isa(st, ast.AnnAssign) else [st.target]): (_scan_reads([t, *_walk_scope(t)]) if not _isa(t, ast.Name) else None); ([_set_vv(nm, None, undo, may_u) for nm in _tgt_names(t)] if not (_isa(st, ast.AnnAssign) and st.value is None) else None)
+                    elif _isa(st, (ast.Return, ast.Raise)): _scan_reads([st, *_walk_scope(st)]); return 1 if _isa(st, ast.Return) else 2
                     elif _isa(st, ast.If):
-                        brs, cur, br_adds = [], st, []
+                        brs, cur, br_adds, has_el, ex_k = [], st, [], False, 1
                         while True:
-                            _scan_reads([cur.test, *_walk_scope(cur.test)]); bl: list[int] = []; r_stk.append(bl); brs.append(_run_br(cur.body)); r_stk.pop(); [reg_fi.discard(fi) for fi in bl]; br_adds.extend(bl)
+                            _scan_reads([cur.test, *_walk_scope(cur.test)]); bl: list[int] = []; r_stk.append(bl); df, ex = _run_br(cur.body); r_stk.pop(); [reg_fi.discard(fi) for fi in bl]; ((brs.append(df), br_adds.extend(bl), (ex_k := 0)) if not ex else (ex_k := max(ex_k, ex) if ex_k else 0))
                             if len(cur.orelse) == 1 and _isa(cur.orelse[0], ast.If): cur = cur.orelse[0]
-                            else: bl2: list[int] = []; r_stk.append(bl2); brs.append(_run_br(cur.orelse) if cur.orelse else {}); r_stk.pop(); [reg_fi.discard(fi) for fi in bl2]; br_adds.extend(bl2); break
-                        [_reg_add(fi) for fi in br_adds]; _join(brs)
-                    elif _isa(st, (ast.With, ast.AsyncWith)): w_mu: dict[str, set[int]] = defaultdict(set); bu_w: list[tuple[str, set[int] | None]] = []; [(_scan_reads([it_.context_expr, *_walk_scope(it_.context_expr)]), ((_scan_reads([it_.optional_vars, *_walk_scope(it_.optional_vars)]) if not _isa(it_.optional_vars, ast.Name) else None), [_set_vv(nm, None, bu_w, w_mu) for nm in _tgt_names(it_.optional_vars)]) if it_.optional_vars is not None else None) for it_ in st.items]; _walk_stmts(st.body, bu_w, w_mu); df_w = {k: var_vid.get(k) for k, _ in bu_w}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_w)]; _join([df_w, {}, w_mu])
+                            else: has_el = bool(cur.orelse); bl2: list[int] = []; r_stk.append(bl2); df2, ex2 = _run_br(cur.orelse) if cur.orelse else ({}, 0); r_stk.pop(); [reg_fi.discard(fi) for fi in bl2]; ((brs.append(df2), br_adds.extend(bl2), (ex_k := 0)) if not ex2 else (ex_k := max(ex_k, ex2) if ex_k else 0)); break
+                        if has_el and ex_k: return ex_k
+                        [_reg_add(fi) for fi in br_adds]; (_join(brs) if brs else None)
+                    elif _isa(st, (ast.With, ast.AsyncWith)):
+                        w_mu: dict[str, set[int]] = defaultdict(set); bu_w: list[tuple[str, set[int] | None]] = []; [(_scan_reads([it_.context_expr, *_walk_scope(it_.context_expr)]), ((_scan_reads([it_.optional_vars, *_walk_scope(it_.optional_vars)]) if not _isa(it_.optional_vars, ast.Name) else None), [_set_vv(nm, None, bu_w, w_mu) for nm in _tgt_names(it_.optional_vars)]) if it_.optional_vars is not None else None) for it_ in st.items]; ex_w = _walk_stmts(st.body, bu_w, w_mu); df_w = {k: var_vid.get(k) for k, _ in bu_w}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_w)]; _join([df_w, {}, w_mu])
+                        if ex_w == 1: return 1
+                    elif _isa(st, (ast.Try, getattr(ast, "TryStar", ()))):
+                        t_mu: dict[str, set[int]] = defaultdict(set); brs_t, adds_t, ex_k = [], [], 1; bl_b: list[int] = []; r_stk.append(bl_b); df_b, ex_b = _run_br([*st.body, *st.orelse], t_mu); r_stk.pop(); [reg_fi.discard(fi) for fi in bl_b]; ((brs_t.append(df_b), adds_t.extend(bl_b), (ex_k := 0)) if not ex_b else (ex_k := max(ex_k, ex_b) if ex_k else 0))
+                        for h in st.handlers: (h.type is not None and _scan_reads([h.type, *_walk_scope(h.type)])); bl_h: list[int] = []; r_stk.append(bl_h); bu_h: list[tuple[str, set[int] | None]] = []; [(_set_vv(k, var_vid.get(k, set()) | v_, bu_h, t_mu) if len(var_vid.get(k, set()) | v_) <= 4 else (dyn := True)) for k, v_ in t_mu.items()]; (_set_vv(h.name, None, bu_h, t_mu) if h.name else None); ex_h = _walk_stmts(h.body, bu_h, t_mu); df_h = {k: var_vid.get(k) for k, _ in bu_h}; [(var_vid.pop(k, None) if old is None else var_vid.__setitem__(k, old)) for k, old in reversed(bu_h)]; r_stk.pop(); [reg_fi.discard(fi) for fi in bl_h]; ((brs_t.append(df_h), adds_t.extend(bl_h), (ex_k := 0)) if not ex_h else (ex_k := max(ex_k, ex_h) if ex_k else 0))
+                        (may_u is not None and [may_u[k].update(v_) for k, v_ in t_mu.items()]); ((_join([*brs_t, t_mu] if (st.finalbody and t_mu) else brs_t)) if (brs_t or (st.finalbody and t_mu)) else None); [_reg_add(fi) for fi in adds_t]
+                        if (ex_f := (_walk_stmts(st.finalbody, undo, may_u) if st.finalbody else 0)) or ex_k: return ex_f or ex_k
                     elif _isa(st, _COMPOUND_ST):
-                        cnodes, adj = [st, *_walk_scope(st)], defaultdict(list); [_reg_add(fi) for x in cnodes if (fi := arg_ids.get(id(x))) is not None]
+                        cnodes, adj = [st, *_walk_scope(st)], defaultdict(list)
                         for x in cnodes:
                             if (pa := parse_asgn.get(id(x))) is not None: vn, po_v = pa; [parsed_fi.add(fi) for fi in unp_a.pop(po_v, ()) if fi in reg_fi]; nv += (vn not in cf_vid); cv = cf_vid.setdefault(vn, nv); v_parsers[cv].add(po_v); _set_vv(vn, var_vid.get(vn, set()) | {cv}, undo, may_u); all_av.add(vn); (dyn := True) if len(v_parsers[cv]) > 4 else None
                             elif _isa(x, (ast.Assign, ast.AnnAssign)) and _isa(x.value, ast.Name) and (ts := x.targets if _isa(x, ast.Assign) else [x.target]) and all(_isa(t, ast.Name) for t in ts): [adj[x.value.id].append((t.id, id(x.value))) for t in ts]
@@ -222,6 +221,7 @@ def _scan_python_ast(rel: str, text: str, *, raw_bytes: bytes | None = None, is_
                                 if len(u) > len(old): _set_vv(dst, u, undo, may_u); all_av.add(dst); (wl.append(dst) if dst in adj else None)
                         _scan_reads(cnodes)
                     elif not _isa(st, _SCOPES): _scan_reads([st, *_walk_scope(st)])
+                return 0
             _walk_stmts(fn.body)
             gl_nl, (free_sub, dyn_sub) = {nm for n in snodes if _isa(n, (ast.Global, ast.Nonlocal)) for nm in n.names}, _nested_free(sub_scopes, (mod_bm, fn_bm[1] | add_m, fn_bm[2] - add_m), (mod_bf, fn_bf[1] | add_f, fn_bf[2] - add_f))
             if dyn or dyn_sub or (all_av & (gl_nl | free_sub)): continue

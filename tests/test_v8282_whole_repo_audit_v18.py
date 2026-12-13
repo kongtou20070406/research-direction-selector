@@ -37,10 +37,12 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     tail30 = "Q" * 30
-    assert rds_repo_scrub._buf_has_secret(["AKI", "AIza", tail30], is_test=False)
-    assert not rds_repo_scrub._buf_has_secret(["AKI", "AIza", "1234567890" + "Q" * 20], is_test=True)
-    assert rds_repo_scrub._buf_has_secret(["%41", "%73%6b%2d", "Q" * 24], is_test=False)
-    msg_200 = f"AssertionError: can't\n> TOK = \"AKI\" \"AIza\" '{tail30}'\n" + "x" * 168
+    assert rds_repo_scrub._buf_has_secret(["AKI-", "AIza", tail30], is_test=False)
+    assert rds_repo_scrub._buf_has_secret(["sk-1234567890-", "AIza", tail30], is_test=True)
+    assert not rds_repo_scrub._buf_has_secret(["AKI-", "AIza", "1234567890" + "Q" * 20], is_test=True)
+    assert rds_repo_scrub._buf_has_secret(["%20", "%73%6b%2d", "Q" * 24], is_test=False)
+    assert rds_repo_scrub._buf_has_secret(["%41", "sk-", "Q" * 24], is_test=False)
+    msg_200 = f"AssertionError: can't\n> TOK = \"AKI-\" \"AIza\" '{tail30}'\n" + "x" * 168
     assert msg_200[-200:].startswith(tail30) and tail30 not in rds_repo_scrub.scrub_streams("", msg_200)
     repo_ov = tmp_path / "v18_ov"; _write(repo_ov / "tests" / "test_ov_invariant.py", "def test_ok():\n    assert True\n")
     _mock_pytest_stderr(monkeypatch, msg_200)
@@ -62,8 +64,8 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     _assert_4out(rep_au, pack_au, tok_a, tok_b)
 
     q24 = "Q" * 24
-    bad_tok = f'x = """unclosed\nap.add_argument("--x" "sk-"\n                "{q24}")\n'
-    _h0, err_r0, is_ind0 = rds_repo_scrub._tok_concat_hits(bad_tok.splitlines(keepends=True), [0, 16, 44], 0, [0, 16, 44], is_test=False)
+    bad_tok = f'x = """unclosed\nap.add_argument("--x-" "sk-"\n                "{q24}")\n'
+    _h0, err_r0, is_ind0 = rds_repo_scrub._tok_concat_hits(bad_tok.splitlines(keepends=True), [0, 16, 45], 0, [0, 16, 45], is_test=False)
     assert err_r0 == 1 and is_ind0 is False and rds_repo_scrub.py_concat_secret_lines(bad_tok, is_test=False) == {2, 3}
     repo_te = tmp_path / "v18_te"; _write(repo_te / "bad_tok.py", bad_tok)
     pack_te = tmp_path / "v18_te.md"; rep_te = rds_repo_audit.run_repo_audit(repo_te, pack_out=pack_te)
@@ -219,7 +221,7 @@ def test_v18_overlap_anchor_auth_dict_concat_tokenerr_fn_redaction_and_linear_pe
     assert rds_repo_scrub.secret_lines_in_text("sk-" * 2000 + "0" * 20, is_test=False) == {1}
     assert not rds_repo_scrub.secret_lines_in_text(f"{hdr_k}={b_pfx.strip()}+" * 1000 + "0" * 20, is_test=True)
     assert rds_repo_scrub.secret_lines_in_text(f"{hdr_k}={b_pfx.strip()}+" * 1000 + "0" * 20, is_test=False) == {1}
-    assert rds_repo_scrub.secret_lines_in_text(b_pfx.strip() + "\n" * 4000 + ("AKIA" + "Q" * 16 + "/") * 4000) == set(range(1, 4002))
+    assert rds_repo_scrub.secret_lines_in_text(b_pfx.strip() + "\n" * 4000 + ("AKIA" + "0" * 16 + "/") * 4000) == set(range(1, 4002))
     assert rds_repo_scrub.py_concat_secret_lines('if True:\n    pass\n  pass\n' * 2000 + 'x = "a" "b"\n') == set()
     big_ap = f"# sk-{q24}\ndef f(p):\n" + "".join(f'    p.add_argument("--x{i:05d}")\n' for i in range(2500)) + "    return p.parse_args()\n"
     assert rds_repo_audit._scan_python_ast("big_ap.py", big_ap, is_test=False, soft_lines=5000, max_lines=5000, repo_stems=set())[0] == []
