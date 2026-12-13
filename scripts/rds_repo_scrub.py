@@ -11,10 +11,14 @@ _AUTH_HDR_RE, _B64_RE, _AKIA_RE, _BEARER_RE = re.compile(r"(?i:Authorization[\"'
 _TOK_SPECS = (("sk-", re.compile(r"sk-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("hf_", re.compile(r"hf_"), re.compile(r"[A-Za-z0-9]+"), 20), ("gh_", re.compile(r"gh[pous]_"), re.compile(r"[A-Za-z0-9]+"), 20), ("ghp", re.compile(r"github_pat_"), re.compile(r"[A-Za-z0-9_]+"), 20), ("glp", re.compile(r"glpat-"), re.compile(r"[A-Za-z0-9_-]+"), 20), ("xox", re.compile(r"xox[baprs]-"), re.compile(r"[A-Za-z0-9-]+"), 16), ("aiz", re.compile(r"AIza"), re.compile(r"[0-9A-Za-z_-]+"), 30))
 HOME_PATH_RE = re.compile(r"(?i:[A-Za-z]:[/\\]{1,4}u" + r"sers[/\\]{1,4}(?:[^/\\:*?\"<>|\r\n]{1,40}[/\\]|[^\s/\\\"'`:,;\]>)|\[{}*?<]+))|(?:/U" + r"sers/|/ho" + r"me/)[^\s/\\\"'`:,;\]>)|\[{}*?<]+/?")
 _ENC_TOK_RE, _MD_ESC_RE, _HEX, _PHYS_LN_RE = re.compile(r"[^\s\"'`<>()\[\]{}]+"), re.compile(r"\\([()\[\] ])"), frozenset("0123456789abcdefABCDEF"), re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
-_STR_FMT_RE, _NUM_FMT_RE, _Q_STRIP_RE = re.compile(r"^(?:.?[<>^])?0?(\d*)(?:\.(\d+))?s?$"), re.compile(r"^(?:.?[<>^=])?[+\- ]?#?0?(\d*)[,_]?(?:\.(\d+))?[bcdeEfFgGnosxX%]?$"), re.compile(r'"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])*(?:\'|\\?$)|#.*$')
+_STR_FMT_RE, _NUM_FMT_RE, _Q_STRIP_RE, _TRUNC_ANCHOR_RE = re.compile(r"^(?:.?[<>^])?0?(\d*)(?:\.(\d+))?s?$"), re.compile(r"^(?:.?[<>^=])?[+\- ]?z?#?0?(\d*)[,_]?(?:\.(\d+))?[bcdeEfFgGnosxX%]?$"), re.compile(r'"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])*(?:\'|\\?$)|#.*$'), re.compile(r"(?:^|[^A-Za-z0-9])(?:(?i:Authorization|Bearer)|sk-|hf_|gh[pous]_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA)")
 _FS_START, _FS_MID, _FS_END = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "FSTRING_END", -1)
 _ANCHORS_MAIN = (("sk-", False), ("hf_", False), ("ghp_", False), ("gho_", False), ("ghu_", False), ("ghs_", False), ("github_pat_", False), ("glpat-", False), ("xoxb-", False), ("xoxa-", False), ("xoxp-", False), ("xoxr-", False), ("xoxs-", False), ("AIza", False), ("AKIA", False), ("bearer", True), ("authorization", True))
-_fmt_num_cap = lambda g: (0 if not (s := (g or "").lstrip("0")) else (4097 if len(s) > 4 else int(s)))
+_fmt_num_cap, _is_asc_an = (lambda g: (0 if not (s := (g or "").lstrip("0")) else (4097 if len(s) > 4 else int(s)))), (lambda c: ("0" <= c <= "9") or ("A" <= c <= "Z") or ("a" <= c <= "z"))
+_env_set, _env_with = (lambda d, k, v: (d.__setitem__(k, v) if (k in d or len(d) < 32) else None)), (lambda ev, k, v: (d := dict(ev), _env_set(d, k, v))[0])
+def _merge_ev(a: dict[str, bool], b: dict[str, bool]) -> dict[str, bool] | None:
+    if not a or not b: return dict(b if not a else a)
+    return None if any(a[k] != b[k] for k in a if k in b) else (d := dict(a), [_env_set(d, k, v) for k, v in b.items()])[0]
 def _fmt_spec_check(sp: str, is_str: bool) -> tuple[int, int, int | None]:
     if not (m := (_STR_FMT_RE if is_str else _NUM_FMT_RE).match(sp)): return 0, 0, None
     w, p = _fmt_num_cap(m.group(1)), (_fmt_num_cap(m.group(2)) if m.group(2) is not None else None); return (2, w, p) if (w > 4096 or (p is not None and p > 4096)) else (1, w, p)
@@ -31,21 +35,6 @@ def _dec_py_str(tok_s: str) -> str:
             if isinstance((nd := ast.parse(tok_s, mode="eval").body), ast.JoinedStr) and all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in nd.values): return "".join(x.value for x in nd.values)
         except SyntaxError: pass
         return next(((s := tok_s.lstrip("rRfFbBuU"))[len(q) : -len(q)] for q in ('"""', "'''", '"', "'") if len(s := tok_s.lstrip("rRfFbBuU")) >= 2 * len(q) and s.startswith(q) and s.endswith(q)), "")
-def _strip_md_code_spans(raw: str) -> str:
-    if "`" not in raw: return raw
-    runs, by_k, i, n = [], {}, 0, len(raw)
-    while (j := raw.find("`", i)) >= 0:
-        e = j + 1
-        while e < n and raw[e] == "`": e += 1
-        by_k.setdefault(e - j, []).append(len(runs)); runs.append((j, e, e - j)); i = e
-    out, pos, ptr, ri, nr = [], 0, {k: 0 for k in by_k}, 0, len(runs)
-    while ri < nr:
-        s, e, k = runs[ri]; ks, p = by_k[k], ptr[k]
-        while p < len(ks) and ks[p] <= ri: p += 1
-        ptr[k] = p
-        if p < len(ks): out.append(raw[pos:s]); pos, ri = runs[ks[p]][1], ks[p] + 1
-        else: ri += 1
-    return ("".join(out) + raw[pos:]) if out else raw
 def _nfa_mul(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
     out = []
     for row in a:
@@ -59,7 +48,7 @@ def _nfa_str(s: str, p: str, ci: bool) -> tuple[int, ...]:
     def _step(seg: str) -> tuple[int, ...]:
         rows = [1 << i for i in range(N)]
         for ch in seg:
-            c, b01 = (ch.lower() if ci else ch), (2 if ch.isalnum() else 1)
+            c, b01 = (ch.lower() if ci else ch), (2 if _is_asc_an(ch) else 1)
             for st in range(N):
                 rm = rows[st]; nm = (acc if rm & acc else 0) | ((b01 | (4 if c == p[0] else 0)) if rm & 1 else 0) | (b01 if rm & 2 else 0)
                 for k in range(2, L + 1):
@@ -67,28 +56,34 @@ def _nfa_str(s: str, p: str, ci: bool) -> tuple[int, ...]:
                 rows[st] = nm
         return tuple(rows)
     if len(s) <= 2 * L + 2: return _step(s)
-    m_pre, m_suf, mid_b, mid_hit = _step(s[:L]), _step(s[-L:]), (2 if s[-L - 1].isalnum() else 1), bool(re.search((r"(?i)" if ci else "") + r"[^A-Za-z0-9]" + re.escape(p), s))
+    m_pre, m_suf, mid_b, mid_hit = _step(s[:L]), _step(s[-L:]), (2 if _is_asc_an(s[-L - 1]) else 1), bool(re.search((r"(?i)" if ci else "") + r"[^A-Za-z0-9]" + re.escape(p), s))
     return _nfa_mul(_nfa_mul(m_pre, tuple((acc if i == L + 1 else ((mid_b | (acc if mid_hit else 0)) if i <= 1 else 0)) for i in range(N))), m_suf)
 def _ast_may_match_anchor(nd: ast.AST, mode: str, lits: list[str] | None = None) -> bool:
     anchors, ls = (("authorization", True),) if mode == "key" else ((("bearer", True),) if mode == "auth" else _ANCHORS_MAIN), (lits if lits is not None else [c.value.decode("latin-1") if isinstance(c.value, bytes) else c.value for c in ast.walk(nd) if isinstance(c, ast.Constant) and isinstance(c.value, (str, bytes))])
     if mode == "auth" and any("%" in s for s in ls): return True
-    all_s = "".join(ls); all_l = all_s.lower()
-    if not (cands := [(p, ci) for p, ci in anchors if set(p) <= set(all_l if ci else all_s)]): return False
+    has_pct = any("%" in s for s in ls); views = [False, True] if has_pct else [False]
     order, stk = [], [(nd, False)]
     while stk: u, seen = stk.pop(); (order.append(u) if seen else (stk.append((u, True)), stk.extend((c, False) for c in ast.iter_child_nodes(u))))
-    for p, ci in cands:
-        L, N = len(p), len(p) + 2; acc, id_m = 1 << (L + 1), tuple(1 << i for i in range(N)); unk_m = tuple(acc if i == L + 1 else 3 for i in range(N)); dp: dict[int, tuple[int, ...]] = {}
-        for u in order:
-            uid = id(u)
-            if isinstance(u, ast.Constant) and isinstance(u.value, (str, bytes)): dp[uid] = _nfa_str(u.value.decode("latin-1") if isinstance(u.value, bytes) else u.value, p, ci)
-            elif isinstance(u, ast.BinOp) and isinstance(u.op, ast.Add): dp[uid] = _nfa_mul(dp.get(id(u.left), unk_m), dp.get(id(u.right), unk_m))
-            elif isinstance(u, ast.JoinedStr): m = id_m; [m := _nfa_mul(m, dp.get(id(v), unk_m)) for v in u.values]; dp[uid] = m
-            elif isinstance(u, ast.FormattedValue): dp[uid] = dp.get(id(u.value), unk_m) if u.format_spec is None else tuple(acc if i == L + 1 else (dp.get(id(u.value), unk_m)[i] | 3) for i in range(N))
-            elif isinstance(u, (ast.NamedExpr, ast.Starred)): dp[uid] = dp.get(id(u.value), unk_m)
-            elif isinstance(u, ast.BinOp) and isinstance(u.op, ast.Mult): sm = dp.get(id(u.left)) or dp.get(id(u.right)); dp[uid] = unk_m if sm is None else (lambda sm2: tuple(sm[i] | sm2[i] | id_m[i] for i in range(N)))(_nfa_mul(sm, sm))
-            elif isinstance(u, (ast.IfExp, ast.BoolOp, ast.Tuple, ast.List)): vs_, acc_m = ((u.body, u.orelse) if isinstance(u, ast.IfExp) else (u.values if isinstance(u, ast.BoolOp) else u.elts)), [0] * N; [[acc_m.__setitem__(i, acc_m[i] | vm[i]) for i in range(N)] for v in vs_ for vm in (dp.get(id(v), unk_m),)]; dp[uid] = tuple(acc_m) if vs_ else id_m
-            elif not (isinstance(u, ast.Constant) and isinstance(u.value, (int, float))): dp[uid] = unk_m
-        if dp.get(id(nd), (0,))[0] & acc: return True
+    for dec in views:
+        v_ls = [_unquote_mapped(s)[0] if (dec and "%" in s) else s for s in ls]; all_s = "".join(v_ls); all_l = all_s.lower()
+        if dec and mode == "main" and (u_all := _unquote_mapped("".join(ls))[0]) != "".join(ls) and _TRUNC_ANCHOR_RE.search(u_all): return True
+        for p, ci in [(p, ci) for p, ci in anchors if set(p) <= set(all_l if ci else all_s)]:
+            L, N = len(p), len(p) + 2; acc, id_m = 1 << (L + 1), tuple(1 << i for i in range(N)); unk_m = tuple(acc if i == L + 1 else 3 for i in range(N)); dp: dict[int, tuple[int, ...]] = {}
+            for u in order:
+                uid = id(u)
+                if isinstance(u, ast.Constant) and isinstance(u.value, (str, bytes)): s0 = u.value.decode("latin-1") if isinstance(u.value, bytes) else u.value; dp[uid] = _nfa_str(_unquote_mapped(s0)[0] if (dec and "%" in s0) else s0, p, ci)
+                elif isinstance(u, ast.BinOp) and isinstance(u.op, ast.Add): dp[uid] = _nfa_mul(dp.get(id(u.left), unk_m), dp.get(id(u.right), unk_m))
+                elif isinstance(u, ast.JoinedStr): m = id_m; [m := _nfa_mul(m, dp.get(id(v), unk_m)) for v in u.values]; dp[uid] = m
+                elif isinstance(u, ast.FormattedValue): dp[uid] = dp.get(id(u.value), unk_m) if u.format_spec is None else tuple(acc if i == L + 1 else (dp.get(id(u.value), unk_m)[i] | 3) for i in range(N))
+                elif isinstance(u, (ast.NamedExpr, ast.Starred)): (dp.__setitem__(uid, dp[id(u.value)]) if id(u.value) in dp else None)
+                elif isinstance(u, ast.BinOp) and isinstance(u.op, ast.Mult):
+                    ml, mr = dp.get(id(u.left)), dp.get(id(u.right)); sm = tuple(ml[i] | mr[i] for i in range(N)) if (ml is not None and mr is not None) else (ml if ml is not None else mr)
+                    if sm is not None: sm2 = _nfa_mul(sm, sm); dp[uid] = tuple(sm[i] | sm2[i] | id_m[i] for i in range(N))
+                elif isinstance(u, (ast.IfExp, ast.BoolOp, ast.Tuple, ast.List)):
+                    vs_ = (u.body, u.orelse) if isinstance(u, ast.IfExp) else (u.values if isinstance(u, ast.BoolOp) else u.elts); ms = [dp[id(v)] for v in vs_ if id(v) in dp]
+                    if ms: acc_m = [0] * N; [[acc_m.__setitem__(i, acc_m[i] | vm[i]) for i in range(N)] for vm in ms]; dp[uid] = tuple(acc_m)
+                elif not (isinstance(u, ast.Constant) and isinstance(u.value, (int, float))) and not (isinstance(u, ast.UnaryOp) and isinstance(u.op, (ast.UAdd, ast.USub)) and id(u.operand) not in dp): dp[uid] = unk_m
+            if dp.get(id(nd), (0,))[0] & acc: return True
     return False
 _phys_split, _has_py_secret_cand = (lambda text: (lambda ms: ([m.group(0) for m in ms] or [""], [m.start() for m in ms] or [0]))(list(_PHYS_LN_RE.finditer(text)))), (lambda s: (qc := s.count('"') + s.count("'")) >= 4 or (qc >= 2 and ("\\" in s or "*" in s or ("{" in s and any(p in (sl := s.lower()) for p in ("f'", 'f"', "fr'", 'fr"'))) or ("authorization" in s.lower() and ("bearer" in s.lower() or "%" in s)))))
 def _iter_secret_matches(vs: str, v_offs: set[int] | None, *, is_test: bool):
@@ -102,8 +97,8 @@ def _iter_secret_matches(vs: str, v_offs: set[int] | None, *, is_test: bool):
             if h_end > end: bm = bre.match(vs, h_end); end, emitted = (bm.end() if bm else h_end), False; lph = max((phm.start() for phm in _UNANCHORED_PH_RE.finditer(vs, p, end)), default=-1) if (is_test and (end - h_end) >= mb) else -1; fam_state[fk] = (end, lph, False)
             if not (emitted or (end - h_end) < mb or (is_test and (p <= lph or _PREFIX_PH_RE.match(vs, p)))): fam_state[fk] = (end, lph, True); yield p, end
 def _buf_has_secret(buf: list[str], *, is_test: bool) -> bool:
-    j, pos = "".join(buf), 0; bo = {0, *(pos := pos + len(c) for c in buf)}; sp = _surrogates_to_space(j); u = _unquote_mapped(sp) if "%" in sp else None
-    return any(next(_iter_secret_matches(vs, vo, is_test=is_test), None) is not None for vs, vo in [(j, bo)] + ([(sp, bo)] if sp != j else []) + ([(u[0], {k for k, oi in enumerate(u[1]) if oi in bo and (k == 0 or u[1][k - 1] != oi)})] if u else []))
+    j = "".join(buf); sp = _surrogates_to_space(j); u = _unquote_mapped(sp) if "%" in sp else None
+    return any(next(_iter_secret_matches(vs, None, is_test=is_test), None) is not None for vs in [j] + ([sp] if sp != j else []) + ([u[0]] if u else []))
 def _tok_concat_hits(phys_lines: list[str], phys_starts: list[int], base: int, sp_starts: list[int], *, is_test: bool) -> tuple[set[int], int | None, bool]:
     hits, buf, span, has_esc, f_stack, plus_p, closed_p, str_d, prev_call, auth_ctx, auth_span, last_row, err_row, is_ind, n_p, it = set(), [], [], False, [], False, False, 0, False, 0, [], 0, None, False, len(phys_lines), iter(range(base, len(phys_lines)))
     _trng = lambda tok: range(bisect.bisect_right(sp_starts, o0 := phys_starts[min(base + tok.start[0] - 1, n_p - 1)] + tok.start[1]), bisect.bisect_right(sp_starts, max(o0, phys_starts[min(base + tok.end[0] - 1, n_p - 1)] + tok.end[1] - 1)) + 1)
@@ -187,7 +182,7 @@ def iter_md_links(line: str) -> list[str]:
             rew, j = j_t, j + 1
             while j < n and line[j].isspace(): j += 1
         if ok_d and j < n and line[j] == ")": out.append(_MD_ESC_RE.sub(r"\1", dest)); i = lb_scan = j + 1; last_lb = -1; continue
-        i = lb_scan = (rew if rew >= 0 else max(pos + 2, j)); last_lb = -1
+        i = lb_scan = (rew if rew >= 0 else pos + 2); last_lb = -1
     return out
 def _unquote_mapped(text: str) -> tuple[str, list[int]]:
     chars, idx_map, i, n = [], [], 0, len(text)
@@ -234,9 +229,9 @@ def scrub_json_obj(obj: Any) -> Any:
     if not isinstance(obj, dict): return [scrub_json_obj(x) for x in obj] if isinstance(obj, list) else obj
     out, seen_k = {}, {}
     for k, v in obj.items():
-        bk = scrub_json_obj(str(k)); idx = seen_k.get(bk, 1)
+        ks = str(k); bk = scrub_json_obj(ks); idx = seen_k.get(bk, 1)
         while (nk := bk if idx == 1 else f"{bk}#{idx}") in out: idx += 1
-        seen_k[bk] = idx + 1; out[nk] = scrub_json_obj(v)
+        seen_k[bk] = idx + 1; out[nk] = "<REDACTED_SECRET>" if (_AUTH_KEY_RE.search(ks.strip()) and isinstance(v, str) and has_secret_raw(f"Authorization: {v}", is_test=False)) else scrub_json_obj(v)
     return out
 def _res_inside(p: Path, root: Path, raise_oserror: bool) -> bool:
     try: return p.resolve().is_relative_to(root)

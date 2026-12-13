@@ -640,7 +640,7 @@ def test_v16_triple_concat_boundary_formfeed_line_map_traceback_scrub_and_standa
     # P0 Counterexample C: 3-part implicit concat (`"--x" "sk-" "QQQ..."`) across all 4 outputs + per-file/line/rule assertions
     q_tail, r_tail = "Q" * 24, "R" * 24
     repo_c = tmp_path / "v16_c"
-    c_src = f'import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--x" "sk-" "{q_tail}")\n    args = ap.parse_args()\n    return 0\n'
+    c_src = f'import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--x-" "sk-" "{q_tail}")\n    args = ap.parse_args()\n    return 0\n'
     _write(repo_c / "cli_c.py", c_src)
     # Path 1: U+000C form-feed before implicit concat next to SyntaxError (splitlines line 2 vs tokenize line 1)
     ff_src = f'\fTOK = "sk-" "{r_tail}"\ndef broken(:\n    pass\n'
@@ -664,7 +664,7 @@ def test_v16_triple_concat_boundary_formfeed_line_map_traceback_scrub_and_standa
     repo_tb = tmp_path / "v16_tb"
     _write(
         repo_tb / "scripts" / "check_routes.py",
-        f'import sys\nq = bytes.fromhex("{hx_q}").decode()\nsys.stderr.write("AssertionError: can\'t\\n  >   ap.add_argument(\\"--x\\" \\"sk-\\" \\"" + q + "\\")\\n")\nraise SystemExit(1)\n',
+        f'import sys\nq = bytes.fromhex("{hx_q}").decode()\nsys.stderr.write("AssertionError: can\'t\\n  >   ap.add_argument(\\"--x-\\" \\"sk-\\" \\"" + q + "\\")\\n")\nraise SystemExit(1)\n',
     )
     pack_tb = tmp_path / "v16_tb.md"
     rep_tb = rds_repo_audit.run_repo_audit(repo_tb, run_invariants=True, pack_out=pack_tb)
@@ -701,7 +701,7 @@ def test_v17_mixed_quote_concat_200_tail_indent_err_recovery_and_formfeed_valid_
     repo_ie = tmp_path / "v17_ie"
     _write(
         repo_ie / "bad_ind.py",
-        f'if True:\n    pass\n  pass\nap.add_argument("--x" "sk-"\n                "{tail}")\n',
+        f'if True:\n    pass\n  pass\nap.add_argument("--x-" "sk-"\n                "{tail}")\n',
     )
     pack_ie = tmp_path / "v17_ie.md"
     rep_ie = rds_repo_audit.run_repo_audit(repo_ie, pack_out=pack_ie)
@@ -711,7 +711,7 @@ def test_v17_mixed_quote_concat_200_tail_indent_err_recovery_and_formfeed_valid_
         assert tail not in ch
 
     # Discriminating AST form-feed control: `\f` + valid argparse file (unified splitlines line 5 matches _snippet)
-    ff_valid = f'\fimport argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--x" "sk-" "{tail}")\n    args = ap.parse_args()\n    return 0\n'
+    ff_valid = f'\fimport argparse\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--x-" "sk-" "{tail}")\n    args = ap.parse_args()\n    return 0\n'
     c_ff, *_ = rds_repo_audit._scan_python_ast("ff_ok.py", ff_valid, is_test=False, soft_lines=600, max_lines=1000, repo_stems=set())
     assert len(c_ff) == 1 and c_ff[0]["code"] == "UNUSED-ARGPARSE-FLAG" and c_ff[0]["line"] == 5 and "<REDACTED_SECRET>" in c_ff[0]["message"] and tail not in c_ff[0]["message"]
     repo_ff = tmp_path / "v17_ff"

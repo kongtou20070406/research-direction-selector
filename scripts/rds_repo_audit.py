@@ -86,6 +86,21 @@ def _collect_inventory(repo: Path, *, max_bytes: int = _MAX_SCAN_BYTES, exclude_
         nl = len(text.splitlines()); tot_l += nl
         files.append({"path": pub, "abs": res, "ext": rext, "bytes": sz, "lines": nl, "sha256": hashlib.sha256(raw).hexdigest()[:12], "text": text, "raw": raw if rext == ".py" else b"", "secret_name": sec_n, "is_test": is_t or p.name.startswith("test_")})
     return {"repo_root": str(root), "git_rev": git_rev, "source_mode": "git_ls_files" if listed is not None else "filesystem_walk", "git_error": None, "files": files, "skipped": skipped, "unreadable": unr, "decode_notes": dec_n, "walk_errors": walk_errs, "raw_to_pub": r2p, "secret_rels": sec_r, "ext_counts": dict(ext_c.most_common(12)), "total_lines": tot_l}
+def _strip_md_code_spans(para: str) -> str:
+    if "`" not in para: return para
+    runs, by_k, i, n = [], {}, 0, len(para)
+    while (j := para.find("`", i)) >= 0:
+        e = j + 1
+        while e < n and para[e] == "`": e += 1
+        by_k.setdefault(e - j, []).append(len(runs)); runs.append((j, e, e - j)); i = e
+    out, pos, ptr, ri, nr = [], 0, {k: 0 for k in by_k}, 0, len(runs)
+    while ri < nr:
+        s, e, k = runs[ri]; ks, p = by_k[k], ptr[k]
+        while p < len(ks) and ks[p] <= ri: p += 1
+        ptr[k] = p
+        if p < len(ks): ce = runs[ks[p]][1]; out.append(para[pos:s]); out.append(" " + ("\n" * para[s:ce].count("\n")) + " "); pos, ri = ce, ks[p] + 1
+        else: ri += 1
+    return ("".join(out) + para[pos:]) if out else para
 def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, strict_public: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     conf, susp, link_notes, rel, text, is_test = [], [], [], item["path"], item["text"], bool(item.get("is_test"))
     _rec = lambda dst, cd, ln, msg: dst.append(_f(cd, rel, ln, msg))
@@ -95,39 +110,52 @@ def _scan_text_privacy_and_links(repo_root: Path, item: dict[str, Any], *, stric
     [_rec(susp, "TRUNCATED-SECRET-EXPRESSION", ln, "Complex branching expression with secret prefix hit branch cap; conservatively redacted in packs") for ln in sorted(_sc.secret_lines_in_text(text, is_test=is_test, redact_trunc=True) - conf_sec)]
     if not is_test: [_rec(conf if strict_public else susp, "LOCAL-HOME-PATH", ln, "Hardcoded local user-home path reduces portability / leaks username") for ln, raw in enumerate(text.splitlines(), 1) if _sc.has_home_path(raw)]
     if not is_test and item["ext"] == ".md" and item["abs"].name not in _SKIP_LINK_DOCS:
-        in_arc, f_ch, f_len, f_seq, bq_re, lm_re, fn_re = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, [], re.compile(r"[ ]{0,3}>[ ]?"), re.compile(r"[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ ]{1,4}"), re.compile(r"[ ]{0,3}(`{3,}|~{3,})(.*)$")
+        in_arc, f_ch, f_len, f_seq, f_has_bq, bq_re, lm_re, fn_re, para_lns = any(any(k in part.lower() for k in ("backup", "archive")) for part in Path(rel).parts[:-1]), "", 0, [], False, re.compile(r"[ ]{0,3}>[ ]?"), re.compile(r"[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ ]{1,4}"), re.compile(r"[ ]{0,3}(`{3,}|~{3,})(.*)$"), []
+        def _flush_para() -> None:
+            if not para_lns: return
+            stripped = _strip_md_code_spans("\n".join(r for _, r in para_lns)).split("\n")
+            for (lineno, _), clean_ln in zip(para_lns, stripped):
+                for href in _sc.iter_md_links(clean_ln):
+                    if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
+                    target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
+                    if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
+                    safe_t = ("<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else _pk.scrub_text(target_rel)[0])[:80]
+                    if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Malformed or external Markdown link `{safe_t}` escapes repository boundary"); continue
+                    cand = Path(os.path.normpath(os.path.join(str(repo_root if target_rel.startswith("/") else item["abs"].parent), target_rel.lstrip("/"))))
+                    if not cand.is_relative_to(repo_root): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Relative Markdown link `{safe_t}` escapes repository root"); continue
+                    try: cand_ok = _path_stays_inside(cand, repo_root, raise_oserror=True) and cand.exists()
+                    except OSError as exc: link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t}`: {type(exc).__name__})."); continue
+                    if not cand_ok: is_arc = in_arc or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS; _rec(susp if is_arc else conf, "STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK", lineno, f"Relative link `{safe_t}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{safe_t}` does not exist in repository")
+            para_lns.clear()
         for lineno, raw in enumerate(text.splitlines(), 1):
-            exp, pos = raw.expandtabs(4), 0
+            exp, pos = raw.expandtabs(4), 0; non_ws = len(exp.rstrip(" \t"))
             if f_ch:
+                if non_ws == 0 and not f_has_bq: continue
                 ok_f = True
                 for kind, w in f_seq:
                     if kind == "bq":
                         if mb := bq_re.match(exp, pos): pos = mb.end()
                         else: ok_f = False; break
-                    elif exp[pos:].strip():
-                        if len(exp) - pos >= w and not exp[pos : pos + w].strip(): pos += w
+                    elif pos < non_ws:
+                        if non_ws - pos >= w and not exp[pos : pos + w].strip(): pos += w
                         else: ok_f = False; break
                 if ok_f:
-                    if (mf := fn_re.match(exp, pos)) and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len, f_seq = "", 0, []
+                    if (mf := fn_re.match(exp, pos)) and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_len and not mf.group(2).strip(): f_ch, f_len, f_seq, f_has_bq = "", 0, [], False
                     continue
-                f_ch, f_len, f_seq, pos = "", 0, [], 0
+                f_ch, f_len, f_seq, f_has_bq, pos = "", 0, [], False, 0
             seq: list[tuple[str, int]] = []
             while True:
                 if mb := bq_re.match(exp, pos): seq.append(("bq", 0)); pos = mb.end()
-                elif ml := lm_re.match(exp, pos): seq.append(("ind", ml.end() - pos)); pos = ml.end()
+                elif ml := lm_re.match(exp, pos):
+                    dw = ml.end() - pos
+                    if seq and seq[-1][0] == "ind": seq[-1] = ("ind", seq[-1][1] + dw)
+                    else: seq.append(("ind", dw))
+                    pos = ml.end()
                 else: break
-            if (mf := fn_re.match(exp, pos)) and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): f_ch, f_len, f_seq = mf.group(1)[0], len(mf.group(1)), seq; continue
-            for href in _sc.iter_md_links(_sc._strip_md_code_spans(raw)):
-                if not href or href.startswith(("#", "<")) or _SCHEME_RE.match(href): continue
-                target_rel = unquote(href.split("#", 1)[0].split("?", 1)[0].strip())
-                if not target_rel or any(ch in target_rel for ch in ("*", "{", "}", "<", ">")): continue
-                safe_t = ("<REDACTED_SECRET>" if (_has_real_secret(href, is_test=False) or _has_real_secret(target_rel, is_test=False)) else _pk.scrub_text(target_rel)[0])[:80]
-                if "\x00" in target_rel or target_rel.startswith(("\\\\", "//")) or _WIN_DRIVE_RE.match(target_rel): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Malformed or external Markdown link `{safe_t}` escapes repository boundary"); continue
-                cand = Path(os.path.normpath(os.path.join(str(repo_root if target_rel.startswith("/") else item["abs"].parent), target_rel.lstrip("/"))))
-                if not cand.is_relative_to(repo_root): _rec(conf, "BROKEN-DOC-LINK", lineno, f"Relative Markdown link `{safe_t}` escapes repository root"); continue
-                try: cand_ok = _path_stays_inside(cand, repo_root, raise_oserror=True) and cand.exists()
-                except OSError as exc: link_notes.append(f"Markdown link target unreadable in `{rel}:{lineno}` (`{safe_t}`: {type(exc).__name__})."); continue
-                if not cand_ok: is_arc = in_arc or Path(target_rel).suffix.lower() in _ARTIFACT_EXTS; _rec(susp if is_arc else conf, "STALE-ARTIFACT-OR-ARCHIVE-LINK" if is_arc else "BROKEN-DOC-LINK", lineno, f"Relative link `{safe_t}` missing locally (archived artifact or backup doc)" if is_arc else f"Relative Markdown link `{safe_t}` does not exist in repository")
+            if (mf := fn_re.match(exp, pos)) and (mf.group(1)[0] == "~" or "`" not in mf.group(2)): _flush_para(); f_ch, f_len, f_seq, f_has_bq = mf.group(1)[0], len(mf.group(1)), seq, any(k == "bq" for k, _ in seq); continue
+            if not raw.strip(): _flush_para()
+            else: para_lns.append((lineno, raw))
+        _flush_para()
     return conf, susp, link_notes
 def _junit_counts(xml_p: Path) -> tuple[int, int, int]:
     root = ET.parse(xml_p).getroot()
