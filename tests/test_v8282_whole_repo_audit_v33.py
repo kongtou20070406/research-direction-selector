@@ -758,3 +758,19 @@ def test_v52_p1_closures_and_linear_scaling(monkeypatch):
         src = f"from argparse import {_P}\ndef f(kinds):\n    p = {_P}(conflict_handler='resolve')\n    try:\n{adds}        raise ValueError\n{hdls}    a = p.{_PA}([])\n    return a.x\n"
         assert not _ast(f"g52h_{n}.py", src)[0]
     _lin(monkeypatch, _hdl_lin, (64, 128, 256))
+
+
+def test_v53_astra_four_closures():
+    # P1-A: handler-entry namespace mutation logs to mlog so nested finally _prop preserves q -> 0 FP
+    assert not _ast("a53.py", f"from argparse import {_P}, Namespace\ndef f(c):\n    p = {_P}(); p.{_AA}('--x'); q = Namespace(x=0)\n    while True:\n        try:\n            if c: q = p.{_PA}([]); raise ValueError\n            break\n        except ValueError:\n            try: break\n            finally: pass\n    return q.x\n")[0]
+    # P1-B: bare re-raise preserves per-tag provenance across intermediate finally, try/except, and double-nested except -> 0 FP
+    assert not _ast("b53_fin.py", f"from argparse import {_P}\ndef f(c):\n    p = {_P}()\n    try:\n        try:\n            if c: p.{_AA}('--x'); raise ValueError\n            raise TypeError\n        except Exception:\n            try: raise\n            finally: pass\n    except TypeError: a = p.{_PA}([])\n    except ValueError: return\n")[0]
+    assert not _ast("b53_exc.py", f"from argparse import {_P}\ndef f(c):\n    p = {_P}()\n    try:\n        try:\n            if c: p.{_AA}('--x'); raise ValueError\n            raise TypeError\n        except Exception:\n            try: raise\n            except KeyError: pass\n    except TypeError: a = p.{_PA}([])\n    except ValueError: return\n")[0]
+    assert not _ast("b53_dbl.py", f"from argparse import {_P}\ndef f(c):\n    p = {_P}()\n    try:\n        try:\n            if c: p.{_AA}('--x'); raise ValueError\n            raise TypeError\n        except Exception:\n            try: raise\n            except Exception: raise\n    except TypeError: a = p.{_PA}([])\n    except ValueError: return\n")[0]
+    # P1-C: unreachable handlers (pure try body consumed + subsumed handler) cannot leak finally regs -> 0 FP
+    assert not _ast("c53_pure.py", f"from argparse import {_P}\ndef f(c):\n    p = {_P}()\n    try:\n        try:\n            if c: p.{_AA}('--r'); return\n            p.{_AA}('--n')\n        finally:\n            try: raise KeyError\n            except KeyError: pass\n            except Exception: raise TypeError\n    except TypeError: a = p.{_PA}([])\n")[0]
+    assert not _ast("c53_sub.py", f"from argparse import {_P}\ndef f(c, g):\n    p = {_P}()\n    try:\n        try:\n            if c: p.{_AA}('--r'); return\n            p.{_AA}('--n')\n        finally:\n            try: g()\n            except Exception: pass\n            except ValueError: raise TypeError\n    except TypeError: a = p.{_PA}([])\n")[0]
+    # P1-D: OSError(2, ...) & dynamic OSError(err, ...) caught by FileNotFoundError do not leak to OSError -> 0 FP; direct OSError TP stays
+    assert not _ast("d53_os2.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try: p.{_AA}('--x'); raise OSError(2, 'missing')\n    except FileNotFoundError: return\n    except OSError: a = p.{_PA}([])\n")[0]
+    assert not _ast("d53_osdyn.py", f"from argparse import {_P}\ndef f(err):\n    p = {_P}()\n    try: p.{_AA}('--x'); raise OSError(err, 'missing')\n    except FileNotFoundError: return\n    except OSError: a = p.{_PA}([])\n")[0]
+    assert [d["code"] for d in _ast("d53_ostp.py", f"from argparse import {_P}\ndef f():\n    p = {_P}()\n    try: p.{_AA}('--x'); raise OSError(2, 'missing')\n    except OSError: a = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
