@@ -405,3 +405,35 @@ def test_v45_p1_regressions_and_scaling(monkeypatch, tmp_path):
     _lin(monkeypatch, lambda n: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "- " * n + "item\n", "is_test": False}, strict_public=False), (128, 256, 512))
     _lin(monkeypatch, lambda n: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "<a " + "x=' " * n + "bad\n", "is_test": False}, strict_public=False), (128, 256, 512))
     _lin(monkeypatch, lambda d: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "[x](" + "a/" * d + "page.md)\n", "is_test": False}, strict_public=False), (128, 256, 512))
+
+
+def test_v46_p1_regressions_and_scaling(monkeypatch, tmp_path):
+    hk, bp, tok = "Authoriz" + "ation", "Be" + "arer ", "AbCd"
+    # P1-01: tail AST recovery on form-feed file must not IndexError
+    assert sc.secret_lines_in_text('"""\ns = "' + hk + '" * 5000  #\fabcdefghij\n', redact_trunc=True) == {2}
+    # P1-02 & P1-03: finally own break/continue + class private local variable mangling
+    r2 = tmp_path / "p46_arg"
+    _wr(r2 / "fin_own.py", f"import argparse\ndef run(take):\n    p = argparse.{_P}(); p.{_AA}('--x'); a = p.{_PA}(['--x', 'read'])\n    for _ in (0,):\n        try: pass\n        finally:\n            if take: break\n            else: continue\n    else: return None\n    return a.x\n")
+    _wr(r2 / "priv_var.py", f"import argparse\nclass C:\n    def run(self):\n        p = argparse.{_P}(); p.{_AA}('--x'); __args = p.{_PA}(['--x', 'read'])\n        return _C__args.x\n")
+    assert not au.run_repo_audit(r2)["confirmed"]
+    # P1-04: unrelated walrus in same tuple must not discard x == 1 comparison fact on x = x
+    assert not sc.secret_lines_in_text(f'def build(x):\n    h = {{}}\n    x, h["{hk}" if x == 1 else "Note"], _ = (x, "ok" if x == 1 else "{bp}{tok}", (y := 0))\n    return h\n', redact_trunc=False)
+    assert sc.secret_lines_in_text(f'def build(x):\n    h = {{}}\n    x, h["{hk}" if x == 1 else "Note"], _ = (x, "ok" if x == 1 else "{bp}{tok}", (x := 0))\n    return h\n', redact_trunc=False) == {3}
+    # P1-05..08: ordered list !=1, inline HTML tag attr, empty inner link (), link ref def title
+    rm = tmp_path / "md46"
+    _wr(rm / "README.md", 'intro\n2. example\n\n    [x](gone1.md)\n\nText <span title="[x](gone2.md)">example</span>\n\n[outer [inner]()](gone3.md)\n\n[ref]: https://example.org "[x](gone4.md)"\n[ok](real_gone.md)\n')
+    got_m = [(d["line"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(rm)["confirmed"] if d["code"] == "BROKEN-DOC-LINK"]
+    assert got_m == [(11, "real_gone.md")], got_m
+    # P1-09 & P1-10 & P1-11: linear scaling on bq blank lines in nested list fence, long class name private attr reads, and existing deep dirs
+    _lin(monkeypatch, lambda n: au._scan_text_privacy_and_links(tmp_path, {"path": "README.md", "abs": tmp_path / "README.md", "ext": ".md", "text": "> " + "- " * n + "~~~\n" + ">\n" * n + "> " + "  " * n + "~~~\n", "is_test": False}, strict_public=False), (128, 256, 512))
+    _lin(monkeypatch, lambda n: _ast("mg.py", f"import argparse\nclass {'A' * n}:\n    def run(self):\n        p = argparse.{_P}(); p.{_AA}('--x', dest='_{'A' * n}__x'); a = p.{_PA}([])\n        return (" + "a.__x," * n + ")\n"), (64, 128, 256))
+    rd = tmp_path / "deep46"; cur = rd
+    for _ in range(30): cur = cur / "a"
+    _wr(cur / "page.md", "ok\n"); _wr(rd / "README.md", "[x](" + "a/" * 30 + "page.md)\n")
+    calls, orig = [0], sc.is_link_or_junction
+    monkeypatch.setattr(sc, "is_link_or_junction", lambda p, **kw: (calls.__setitem__(0, calls[0] + 1), orig(p, **kw))[1])
+    tr46 = [True, True, {}]
+    assert au._path_inside_cached(cur / "missing.md", rd.resolve(), tr46) is False
+    assert au._path_inside_cached(cur / "page.md", rd.resolve(), tr46) is True and calls[0] == 1, calls[0]
+    monkeypatch.undo()
+    assert au.run_repo_audit(rd)["ok"]
