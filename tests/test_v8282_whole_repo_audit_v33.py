@@ -1334,44 +1334,56 @@ def test_v71_astra_cfg_sweepline_and_scaling(tmp_path):
         ("neg_over_before_def.py", "epochs"),
         ("neg_straight_after.py", "epochs"),
     ], got
-    # P1-4 linear scaling: O(A + S) on A aliases x S sibling lambdas (module & nested fn) + O(D) on D default params
-    import time
+    # P1-4 linear scaling: deterministic O(A + S) and O(D) work count (immune to CI wall-clock jitter)
+    import sys
+    from pathlib import Path as _Path
+    sdir = _Path(au.__file__).resolve().parent
+    tracked = {str(sdir / "rds_repo_pyast.py").lower(), str(sdir / "rds_repo_pyarg.py").lower()}
+    def _count_work(rd):
+        cnt = [0]
+        def _tr(frame, event, arg):
+            if event == "line" and frame.f_code.co_filename.lower() in tracked:
+                cnt[0] += 1
+            return _tr
+        sys.settrace(_tr)
+        try:
+            c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+        finally:
+            sys.settrace(None)
+        return cnt[0], c_
     def _mk_as(n):
         b1 = " = ".join(f"a{i}" for i in range(n)) + " = globals\n"
         b2 = " = ".join(f"a{i}" for i in range(n)) + " = dict\n"
         cb = "cbs = [" + ",".join("lambda:0" for _ in range(n)) + "]\n"
         return hdr + b1 + b2 + cb
     t_s = []
-    for n in (400, 800):
+    for n in (150, 300):
         rd = tmp_path / f"sc_as_{n}"
         _wr(rd / "mod_as.py", _mk_as(n))
-        t0 = time.perf_counter()
-        c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
-        t_s.append(time.perf_counter() - t0)
+        w_, c_ = _count_work(rd)
+        t_s.append(w_)
         assert len(c_) == 1, (n, c_)
-    assert t_s[1] < max(0.35, t_s[0] * 3.2), f"non-linear A*S scaling: {t_s}"
+    assert t_s[1] < t_s[0] * 2.35, f"non-linear A*S scaling: {t_s}"
     # Nested function O(A + S) scaling too
     t_fn = []
-    for n in (400, 800):
+    for n in (150, 300):
         rd = tmp_path / f"sc_fn_as_{n}"
         body = "    " + " = ".join(f"a{i}" for i in range(n)) + " = globals\n" + "    " + " = ".join(f"a{i}" for i in range(n)) + " = dict\n    cbs = [" + ",".join("lambda:0" for _ in range(n)) + "]\n"
         _wr(rd / "fn_as.py", hdr + "def outer():\n" + body + "outer()\n")
-        t0 = time.perf_counter()
-        c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
-        t_fn.append(time.perf_counter() - t0)
+        w_, c_ = _count_work(rd)
+        t_fn.append(w_)
         assert len(c_) == 1, (n, c_)
-    assert t_fn[1] < max(0.35, t_fn[0] * 3.2), f"non-linear nested A*S scaling: {t_fn}"
+    assert t_fn[1] < t_fn[0] * 2.35, f"non-linear nested A*S scaling: {t_fn}"
     # D default params scaling
     t_d = []
-    for d_n in (200, 400):
+    for d_n in (100, 200):
         rd = tmp_path / f"sc_d_{d_n}"
         d_sig = "req," + ",".join(f"x{i}=0" for i in range(d_n))
         _wr(rd / "mod_d.py", hdr + f"def f({d_sig}):\n    return req\n")
-        t0 = time.perf_counter()
-        c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
-        t_d.append(time.perf_counter() - t0)
+        w_, c_ = _count_work(rd)
+        t_d.append(w_)
         assert len(c_) == 1, (d_n, c_)
-    assert t_d[1] < max(0.35, t_d[0] * 3.2), f"non-linear D-defaults scaling: {t_d}"
+    assert t_d[1] < t_d[0] * 2.35, f"non-linear D-defaults scaling: {t_d}"
 
 
 def test_v72_astra_p1_abcd_and_sparse_merge(tmp_path):
@@ -1660,6 +1672,53 @@ def test_v75_astra_v74_all_15_closures(tmp_path):
         ops.append(cnt[0])
         assert len(c_) == 1, (n, c_)
     assert ops[1] < ops[0] * 2.35, f"non-linear BoolOp work count: {ops}"
+
+
+def test_v76_astra_v75_closures(tmp_path):
+    """Close Astra v75 items A-M: comp/set/match-dict/class-global/nested-fb/live-root/local-ann/exc-type/nonempty-for/O(N)-mangle."""
+    import tracemalloc
+    from textwrap import indent
+    hdr = f"from argparse import {_P}\np = {_P}()\np.{_AA}('--foo', default='ok')\nargs = p.{_PA}([])\nns = dict\n"
+    r = tmp_path / "r_v76"
+    # A-G (0 FP)
+    _wr(r / "pos_a_comp_unpack.py", hdr + "print([getter()['args'].foo for (getter,) in ((globals,),)])\n")
+    _wr(r / "pos_b_comp_attr.py", hdr + "import builtins\nprint([getter()['args'].foo for getter in (builtins.globals,)])\n")
+    _wr(r / "pos_c_set_iter.py", hdr + "for getter in {globals}:\n    print(getter()['args'].foo)\n")
+    _wr(r / "pos_d_match_map.py", hdr + "match {'getter': globals}:\n    case {'getter': ns} if not ns:\n        pass\n    case _:\n        print(ns()['args'].foo)\n")
+    _wr(r / "pos_e_cls_global.py", hdr + "class C:\n    global ns\n    ns = globals\nprint(ns()['args'].foo)\n")
+    _wr(r / "pos_f_nested_glob_none.py", hdr + "here = globals\nglobals = None\ndef read():\n    ns = here\n    globals and (ns := dict)\n    return ns()['args'].foo\nprint(read())\n")
+    _wr(r / "pos_g_nested_pt_closure.py", hdr + "def outer():\n    def read():\n        ns = dict\n        while True:\n            try:\n                ns = globals\n                tmp = list\n                ns = dict\n            finally:\n                break\n        return ns()['args'].foo\n    result = read()\n    list = ()\n    return result\nprint(outer())\n")
+    # H-L (all must flag --foo)
+    _wr(r / "neg_h_comp_short_circuit.py", hdr + "[False and args.foo for _ in (0,)]\n")
+    _wr(r / "neg_i_local_ann.py", hdr + "def read():\n    x: args.foo\nread()\n")
+    _wr(r / "neg_i2_local_ann_fut.py", "from __future__ import annotations\n" + hdr + "def read():\n    x: args.foo\nread()\n")
+    _wr(r / "neg_j_exc_type_overwrite.py", hdr + "ns = globals\ntry:\n    raise TypeError\nexcept ((ns := dict) and ValueError):\n    pass\nexcept TypeError:\n    print(ns())\n")
+    _wr(r / "neg_k_exc_type_ns_overwrite.py", hdr + "from types import SimpleNamespace\ntry:\n    raise TypeError\nexcept ((args := SimpleNamespace(foo=1)) and ValueError):\n    pass\nexcept TypeError:\n    print(args.foo)\n")
+    _wr(r / "neg_l_nonempty_for.py", hdr + "from types import SimpleNamespace\nfor args in (SimpleNamespace(foo=1),):\n    pass\nprint(args.foo)\n")
+    got = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert got == [
+        ("neg_h_comp_short_circuit.py", "foo"),
+        ("neg_i2_local_ann_fut.py", "foo"),
+        ("neg_i_local_ann.py", "foo"),
+        ("neg_j_exc_type_overwrite.py", "foo"),
+        ("neg_k_exc_type_ns_overwrite.py", "foo"),
+        ("neg_l_nonempty_for.py", "foo"),
+    ], got
+    # M: O(N) private-name mangling memory under long class name
+    peaks = []
+    for n in (200, 800):
+        rd = tmp_path / f"sc_v76_mangle_{n}"
+        _wr(rd / "m.py", "class " + "C" * n + ":\n    def cli(self):\n" + indent(hdr, "        ") + ("        __x = 0\n" * n))
+        tracemalloc.start()
+        try:
+            c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(c_) == 1, (n, c_)
+        peaks.append(peak)
+    assert peaks[1] < peaks[0] * 5.0, f"non-linear private-name mangling peak memory: {peaks}"
+
 
 
 
