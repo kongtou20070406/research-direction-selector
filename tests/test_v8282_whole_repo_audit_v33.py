@@ -37,7 +37,7 @@ def _lin(mp, fn, ns, *, ms_=2.35, r4=6.0):
         def copy(self): w[2] += len(self); return _CS(self)
         def update(self, *xs):
             for it in xs: b = ol(it); w[2] += len(b); os_.update(self, b)
-    fn(ns[0]); t0 = time.perf_counter(); fn(ns[2]); dt = time.perf_counter() - t0
+    fn(ns[0]); t0 = time.process_time(); fn(ns[2]); dt = time.process_time() - t0
     pks = []
     for n in ns:
         gc.collect(); tracemalloc.start()
@@ -230,7 +230,7 @@ def test_v36_linear_scaling(monkeypatch, tmp_path):
     ): _lin(monkeypatch, fn, ns, **kw)
     ts7 = []
     for n in (4000, 8000, 16000):
-        s7 = '\\"' * n + "\\\n"; ts7.append(min((t1 := time.perf_counter(), pcs(s7), time.perf_counter() - t1)[2] for _ in range(3)))
+        s7 = '\\"' * n + "\\\n"; ts7.append(min((t1 := time.process_time(), pcs(s7), time.process_time() - t1)[2] for _ in range(3)))
     assert ts7[2] < 0.25 and ts7[2] <= max(ts7[1], 0.015) * 3.0, ts7
     with pytest.raises(AssertionError): _lin(monkeypatch, lambda n: "x" * (n * n), (256, 512, 1024))
     if sys.version_info >= (3, 12): _lin(monkeypatch, lambda n: _ast("cl.py", _AP + "    class B:\n" + jn("        def m%d[T](self): pass\n", n)), n1)
@@ -1440,9 +1440,9 @@ def test_v72_astra_p1_abcd_and_sparse_merge(tmp_path):
             sys.settrace(None)
         ops_m.append(cnt[0])
         assert len(c_) == 1, (n, c_)
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         c2 = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
-        t_m.append(time.perf_counter() - t0)
+        t_m.append(time.process_time() - t0)
         assert len(c2) == 1
     assert ops_m[1] < ops_m[0] * 2.4, f"non-linear deterministic pyast work count on match merge: {ops_m}"
     assert t_m[1] < max(0.4, t_m[0] * 3.0), f"non-linear match merge scaling: {t_m}"
