@@ -27,6 +27,7 @@ if str(_HERE) not in sys.path:
 import latex_text  # noqa: E402
 import paper_body_hygiene as pbh  # noqa: E402
 import paper_numeric_profile as pnp  # noqa: E402
+import paper_prose_ratchet as ppr  # noqa: E402
 
 _mask_math_preserve = pbh.mask_math_preserve
 _extract_body_paragraphs = pbh.extract_body_paragraphs
@@ -509,8 +510,9 @@ def check_narrative_texts(
             f"manuscript: AI-like prose rhythm ({', '.join(rhythm_all)}); vary sentence openings and strip formulaic transitions",
         )
 
-    # 4c. Chapter-aware Evidence-Placement detectors (5 zero-Goodhart checks) & parse coverage
+    # 4c. Chapter-aware Evidence-Placement detectors + Anti-regression prose detectors & parse coverage
     ep_diags, parse_coverage = pnp.check_evidence_placement(combined_clean, main_body)
+    ar_diags, ratchet_profile = ppr.check_anti_regression_prose(file_texts)
     parse_coverage["body_parenthetical_profile"] = {
         "word_units": body_profile["word_units"],
         "eligible_count": body_profile["count"],
@@ -518,7 +520,8 @@ def check_narrative_texts(
         "types": body_profile["types"],
         "positions": body_profile["positions"][:20],
     }
-    for epd in ep_diags:
+    parse_coverage["prose_ratchet_profile"] = ratchet_profile
+    for epd in [*ep_diags, *ar_diags]:
         _emit(warnings, epd["code"], f"{epd.get('location') or 'body'}: {epd['observed']} -> {epd['rewrite_move']}", diag=epd)
 
     # 5. Conclusion introducing new decimal numbers absent from body/tables/captions
@@ -577,6 +580,10 @@ def check_narrative_texts(
     }
 
 
+_VERBATIM_MASK_RE = re.compile(r"\\begin\{(verbatim\*?|lstlisting|minted)\}.*?\\end\{\1\}", re.S)
+_COMMENT_ENV_RE = re.compile(r"\\begin\{comment\}.*?\\end\{comment\}", re.S)
+
+
 def _expand_local_inputs(path: Path, seen: set[Path] | None = None, *, root_dir: Path | None = None) -> str:
     visited = seen if seen is not None else set()
     rp = path.resolve()
@@ -585,35 +592,88 @@ def _expand_local_inputs(path: Path, seen: set[Path] | None = None, *, root_dir:
     visited.add(rp)
     base_root = (root_dir or rp.parent).resolve()
     raw = rp.read_text(encoding="utf-8-sig", errors="replace")
+    saved_verbs: list[str] = []
+
+    def _stash_verb(m: re.Match[str]) -> str:
+        saved_verbs.append(m.group(0))
+        return f"\x00VERB{len(saved_verbs) - 1}\x00"
+
+    masked = _VERBATIM_MASK_RE.sub(_stash_verb, raw)
+    masked = _COMMENT_ENV_RE.sub(lambda m: "\n" * m.group(0).count("\n"), masked)
+    masked = latex_text.strip_tex_comments(masked)
+
     def _repl(m: re.Match[str]) -> str:
         rel = m.group(1).strip()
         for cand in (rp.parent / rel, rp.parent / f"{rel}.tex", base_root / rel, base_root / f"{rel}.tex"):
-            if cand.is_file():
-                return "\n" + _expand_local_inputs(cand, visited, root_dir=base_root) + "\n"
+            if not cand.is_file():
+                continue
+            cr = cand.resolve()
+            try:
+                rel_parts = cr.relative_to(base_root).parts
+            except ValueError:
+                continue
+            if _EXCLUDED_SCAN_DIRS & set(rel_parts):
+                continue
+            return "\n" + _expand_local_inputs(cr, visited, root_dir=base_root) + "\n"
         return m.group(0)
-    return re.sub(r"\\(?:input|include)\{([^}]+)\}", _repl, raw)
+
+    expanded = re.sub(r"\\(?:input|include)\{([^}]+)\}", _repl, masked)
+    for idx, blk in enumerate(saved_verbs):
+        expanded = expanded.replace(f"\x00VERB{idx}\x00", blk)
+    return expanded
+
+
+_EXCLUDED_SCAN_DIRS = frozenset({".gate_cache", ".gate_backup", "reviews", "review_out", ".git", "build", "dist", "archive"})
+
+
+def _is_standalone_tikz(raw: str) -> bool:
+    return "\\begin{tikzpicture}" in raw and not _SECTION_RE.search(raw) and "\\begin{abstract}" not in raw
 
 
 def check_paper_dir(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    texs = sorted(p for p in paper_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
-    root_texs = [
-        p for p in sorted(paper_dir.glob("*.tex"))
-        if not p.name.endswith("_zh.tex") and "\\begin{document}" in p.read_text(encoding="utf-8-sig", errors="replace")
-    ]
+    texs = sorted(p for p in paper_dir.rglob("*.tex") if not (_EXCLUDED_SCAN_DIRS & set(p.relative_to(paper_dir).parts)))
+    cfg_main = str((cfg or {}).get("main_tex") or "").strip()
+    root_texs: list[Path] = []
+    if cfg_main and (paper_dir / cfg_main).is_file():
+        root_texs = [paper_dir / cfg_main]
+    def _top_roots(allow_zh: bool) -> list[Path]:
+        cands: list[tuple[int, int, str, Path]] = []
+        for p in sorted(paper_dir.glob("*.tex")):
+            if not allow_zh and p.name.endswith("_zh.tex"):
+                continue
+            txt = p.read_text(encoding="utf-8-sig", errors="replace")
+            if _is_standalone_tikz(txt):
+                continue
+            has_doc = "\\begin{document}" in txt
+            has_inp = bool(re.search(r"\\(?:input|include)\{", txt))
+            if not (has_doc or has_inp):
+                continue
+            pref = 0 if p.stem.lower() in {"main", "paper", "manuscript"} else 1
+            cands.append((0 if has_doc else 1, pref, p.name, p))
+        cands.sort()
+        return [item[3] for item in cands]
+
     if not root_texs:
-        root_texs = [
-            p for p in sorted(paper_dir.glob("*.tex"))
-            if not p.name.endswith("_zh.tex") and re.search(r"\\(?:input|include)\{", p.read_text(encoding="utf-8-sig", errors="replace"))
-        ]
+        root_texs = _top_roots(allow_zh=False) or _top_roots(allow_zh=True)
     if root_texs:
+        explicit_main = bool(cfg_main and (paper_dir / cfg_main).is_file())
         seen: set[Path] = set()
         expanded = _expand_local_inputs(root_texs[0], seen, root_dir=paper_dir)
         pairs = [(root_texs[0].relative_to(paper_dir).as_posix(), expanded)]
-        for p in texs:
-            if p.resolve() not in seen:
-                pairs.append((p.relative_to(paper_dir).as_posix(), p.read_text(encoding="utf-8-sig", errors="replace")))
+        if not explicit_main and len(seen) <= 1:
+            for p in texs:
+                rel_parts = p.relative_to(paper_dir).parts
+                if p.resolve() in seen or p.name.endswith("_zh.tex") or "sections_zh" in rel_parts:
+                    continue
+                txt = p.read_text(encoding="utf-8-sig", errors="replace")
+                if "\\begin{document}" not in txt and not _is_standalone_tikz(txt):
+                    pairs.append((p.relative_to(paper_dir).as_posix(), txt))
         return check_narrative_texts(pairs, cfg=cfg)
-    pairs = [(p.relative_to(paper_dir).as_posix(), p.read_text(encoding="utf-8-sig", errors="replace")) for p in texs]
+    pairs = []
+    for p in texs:
+        txt = p.read_text(encoding="utf-8-sig", errors="replace")
+        if not _is_standalone_tikz(txt):
+            pairs.append((p.relative_to(paper_dir).as_posix(), txt))
     return check_narrative_texts(pairs, cfg=cfg)
 
 

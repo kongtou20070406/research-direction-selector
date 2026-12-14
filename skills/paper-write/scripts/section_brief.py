@@ -73,9 +73,9 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "1. Walk the input-to-output data flow in plain natural language first; use concrete tensor/operator subjects ('Three Gauss-Newton steps project z onto U_r', not 'Our framework facilitates...').",
             "2. Put only 1-3 defining equations in standalone display blocks without coined equation titles, unpacking symbols immediately underneath.",
             "3. State explicit assumptions, preconditions, and the regime where the mechanism is expected to fail; keep final benchmark scorecards out of Method.",
-            "4. Layering: keep definitions, assumptions, and data flow in Method; move software pins, GPU SKUs, tensor-shape stacks, and reproducibility details to Setup/Implementation Details/Appendix.",
+            "4. Layering: keep definitions, assumptions, and data flow in Method; move software pins, GPU SKUs, tensor-shape stacks, and reproducibility details to Setup/Implementation Details/Appendix, and avoid stacking Appendix~\\ref escape pointers or inline math soup (>55 spans/1k outside theory subsections).",
         ],
-        "ceilings": ">= 80% of sentences free of inline math | 1-3 standalone display equations | 0 raw code tokens (`grad_accum`, `block_xy`) | 0 test-set scoreboards.",
+        "ceilings": ">= 80% of sentences free of inline math (<= 55 inline $ spans/1k outside theory) | 1-3 standalone display equations | < 5 Appendix~\\ref pointers | 0 raw code tokens.",
         "good_exemplar": (
             "[He et al., CVPR 2022 (MAE)] Our MAE approach is simple: we mask random patches of the input image and reconstruct the missing pixels. "
             "First, we develop an asymmetric encoder-decoder architecture, with an encoder that operates only on the visible subset of patches (without mask tokens), "
@@ -92,9 +92,9 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "1. Organize each subsection around one discriminating question (Question -> Matched Control -> Finding -> Mechanism Interpretation -> Exception/Failure).",
             "2. Let tables carry COMPLETE verified grids (all tasks including negative/failure regimes, 3-seed mean, CI/std, sample size n, per-checkpoint heterogeneity, arrows); prose states ONLY the decisive contrast and explicitly cites Table~\\ref{tab:main} so brevity NEVER drops verifiable numbers.",
             "3. Report negative regimes, baseline wins, and cross-zero CIs plainly without evasive spin ('slightly lower yet competitive'); pair 'significantly' strictly with p < 0.05 / non-overlapping 95% CI.",
-            "4. Layering: let prose interpret decisive contrasts while tables carry complete grids, sample sizes, CIs, and negative/failure boundaries; keep versions, hardware, and run tallies in Setup.",
+            "4. Layering: keep Audit-Layer trails (complete grids, paired bootstrap 95% CIs, win/loss tallies, worst-case seeds, matched-recipe caveats) in Tables & Appendix first; write Prose-Layer analysis conclusion-first (<= 45 result numbers/1k words, < 6 numbers/sentence, no audit-speak or em-dash caveat dumps).",
         ],
-        "ceilings": "Never recite >= 4 cells from the same table row | 0 unsupported 'significantly' | 0 evasive spin | separate Main Results from Ablations.",
+        "ceilings": "<= 45 result numbers/1k words | < 6 numbers/sentence | Never recite >= 4 cells from the same table row | 0 audit-speak dumps or unsupported 'significantly' | separate Main Results from Ablations.",
         "good_exemplar": (
             "[Khandelwal et al., ACL 2018] On Penn Treebank and WikiText-2, the model uses about 200 tokens of context on average, "
             "but sharply distinguishes nearby context (recent 50 tokens) from distant history. Shuffling word order within the most recent sentence raises perplexity sharply, "

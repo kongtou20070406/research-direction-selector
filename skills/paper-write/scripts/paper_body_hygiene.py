@@ -17,7 +17,7 @@ _SECTION_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{[
 _BODY_ENV_RE = re.compile(
     r"\\begin\{(?P<env>figure\*?|table\*?|tabular\*?|tabularx|tabulary|longtable|"
     r"equation\*?|align\*?|gather\*?|multline\*?|theorem\*?|lemma\*?|proposition\*?|"
-    r"corollary\*?|proof\*?|definition\*?|algorithm\*?|algorithmic|verbatim|lstlisting|minted|thebibliography)\}"
+    r"corollary\*?|proof\*?|definition\*?|algorithm\*?|algorithmic|verbatim|lstlisting|minted|thebibliography|tikzpicture)\}"
     r".*?\\end\{(?P=env)\}",
     re.S,
 )
