@@ -648,6 +648,24 @@ def preflight_compute(
                 "reserved_remotely": False,
                 "dispatch_hint": hint,
             }
+        eff_prof = profile
+        if eff_prof is None:
+            try:
+                import rds_profile as _rp
+                eff_prof = _rp.load_profile()
+            except Exception:
+                eff_prof = {}
+        if gpus_needed <= 0 and isinstance(eff_prof, dict):
+            lrg = eff_prof.get("local_resource_guard") if isinstance(eff_prof.get("local_resource_guard"), dict) else {}
+            co = str(lrg.get("cpu_offload") or "local").strip().lower()
+            if co in ("colab_cpu", "colab_cpu_highmem"):
+                tiers_s = "CPU_HIGHMEM,CPU" if co == "colab_cpu_highmem" else "CPU"
+                out_res["cpu_offload"] = {
+                    "target": co,
+                    "min_duration_sec": max(0, int(lrg.get("cpu_offload_min_sec", 120))),
+                    "dispatch_hint": f"rds colab submit --gpus {tiers_s} --script <script.py> --out-dir <out_dir>",
+                    "local_only_hint": "keep <30s pytest/verify/xelatex and multi-GB local-disk jobs local",
+                }
         return out_res
 
     if _locked or not reserve:

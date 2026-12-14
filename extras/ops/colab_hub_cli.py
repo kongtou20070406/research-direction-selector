@@ -550,9 +550,18 @@ def _submit(args, hub_dir, vault):
     pack = args.pack or script
     if os.name == "nt":
         pack, args.data_files = pack.replace("\\", "/"), args.data_files.replace("\\", "/")
-    tiers = [tier.strip() for tier in args.gpus.split(",")]
+    if getattr(args, "cpu", False):
+        if args.gpus is None:
+            tiers = ["CPU_HIGHMEM", "CPU"]
+        else:
+            tiers = [tier.strip().upper() for tier in args.gpus.split(",") if tier.strip()]
+            if not tiers or any(t not in (CPU_TIERS | {"LOCAL"}) for t in tiers):
+                raise ValueError("cannot combine --cpu with GPU tiers in --gpus")
+    else:
+        tiers = [tier.strip().upper() for tier in (args.gpus or "L4,T4").split(",") if tier.strip()]
+    args.gpus = ",".join(tiers)
     max_pack_mb = float(getattr(args, "max_pack_mb", DEFAULT_MAX_PACK_MB))
-    if any(tier not in GPUS for tier in tiers) or args.timeout < 0 or max_pack_mb < 0:
+    if not tiers or any(tier not in GPUS for tier in tiers) or args.timeout < 0 or max_pack_mb < 0:
         raise ValueError("invalid --gpus, --timeout, or --max-pack-mb")
     raw_plan = getattr(args, "table_plan", None)
     if getattr(args, "stage", "explore") == "stage2" or raw_plan is not None:
@@ -698,7 +707,15 @@ def _submit(args, hub_dir, vault):
 
 
 def _warm(args, hub_dir, vault):
-    tiers = [t.strip() for t in args.gpus.split(",") if t.strip()]
+    if getattr(args, "cpu", False):
+        if args.gpus is None:
+            tiers = ["CPU_HIGHMEM", "CPU"]
+        else:
+            tiers = [t.strip().upper() for t in args.gpus.split(",") if t.strip()]
+            if not tiers or any(t not in CPU_TIERS for t in tiers):
+                raise ValueError("cannot combine --cpu with GPU tiers in --gpus")
+    else:
+        tiers = [t.strip().upper() for t in (args.gpus or "H100,A100,G4").split(",") if t.strip()]
     if not tiers or any(t not in (GPUS - {"LOCAL"}) for t in tiers):
         raise ValueError(f"invalid --gpus for warm lease: {args.gpus}")
     if args.idle_lease_sec <= 0:

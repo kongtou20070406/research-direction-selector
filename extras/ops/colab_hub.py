@@ -2,21 +2,10 @@
 
 from __future__ import annotations
 
-import base64
+import base64, hashlib, json, os, re, runpy, shlex, signal, sqlite3, subprocess, sys, time
 from collections import Counter, deque
 from datetime import datetime
-import hashlib
-import json
-import os
 from pathlib import Path
-import re
-import runpy
-import shlex
-import signal
-import sqlite3
-import subprocess
-import sys
-import time
 from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
@@ -32,10 +21,10 @@ _lock = ops_common.file_lock
 
 import colab_runtime  # noqa: E402
 from colab_hub_planning import (  # noqa: E402
-    COOLDOWN_ENTITLEMENT_SEC, COOLDOWN_NOGPU_BASE_SEC, COOLDOWN_SEVERE_BASE_SEC, CU_RATES,
+    COOLDOWN_ENTITLEMENT_SEC, COOLDOWN_NOGPU_BASE_SEC, COOLDOWN_SEVERE_BASE_SEC, CPU_TIERS, CU_RATES,
     DEFAULT_IDLE_LEASE_SEC, DEFAULT_MAX_ALLOC_PER_HOUR, DEFAULT_MAX_PACK_MB, GPU_LIMITS,
     GPU_RANK, LOCAL_IDLE_MAX_MEM_MIB, LOCAL_IDLE_MAX_UTIL, LOCAL_MAX_TEMP_C, LOCAL_VRAM_RESERVE_MIB,
-    MAX_PRELAUNCH_RETRIES, PRELAUNCH_RETRY_CODE,
+    MAX_PRELAUNCH_RETRIES, PRELAUNCH_RETRY_CODE, build_colab_alloc_args,
     PROOFLINE_FIELDS, RETAIN_TIERS, STRATEGIES, _DETACH_NOTE_TOKENS, _PACK_IGNORE_DIRS,
     _alloc_rate_limited, _append_train_out_extra_pack, _check_launch_input_drift,
     _clean_cli_text, _compute_inputs_sha256, _estimate, _estimate_pack_bytes,
@@ -72,7 +61,7 @@ def _install_daemon(args, hub_dir, vault):
 
 
 HUB_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error)
-GPUS = {"H100", "A100", "G4", "L4", "T4", "LOCAL"}
+GPUS = {"H100", "A100", "G4", "L4", "T4", "CPU_HIGHMEM", "CPU", "LOCAL"}
 LOCAL_ACCOUNT = "local"
 LOCAL_SESSION = "local_gpu"
 HEARTBEAT_INTERVAL_SEC = 480
@@ -431,10 +420,9 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
             if limited:
                 skipped_cd.append(f"{account}/{tier}(rate-cap {used}/{limit}/h)")
                 continue
-            args = ["new", session, "--if-missing", "--cached", "--account", account,
-                    "--allow-other-account", "--", "--gpu", tier]
-            if bool(job["high_mem"]) if "high_mem" in job.keys() else False:
-                args.append("--high-mem")
+            args = build_colab_alloc_args(
+                session, account, tier, high_mem=(bool(job["high_mem"]) if "high_mem" in job.keys() else False),
+            )
             command = f"{POOL} {shlex.join(args)}"
             _record_alloc_attempt(db, account, tier, now_ts)
             try:
@@ -645,15 +633,15 @@ def _find_lease(db, job, accounts):
                                           (session,))]
         admits, note = evaluate_lease_packing(gpu, existing, candidate)
         if admits:
-            live_metrics = probe_remote_gpu(session)
-            live_ok, live_note = _live_packing_headroom(candidate, live_metrics, require_live=True)
-            if not live_ok:
-                admits, note = False, live_note
-                if live_metrics is None and not existing and probe_session_alive(session) is False:
-                    if guard_session_stop_or_retire(other_running=bool(existing)):
-                        with db:
-                            db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, session))
-            elif existing:
+            live_metrics = None if gpu in CPU_TIERS else probe_remote_gpu(session)
+            live_ok, live_note = (True, note) if gpu in CPU_TIERS else _live_packing_headroom(candidate, live_metrics, require_live=True)
+            dead_cpu = gpu in CPU_TIERS and probe_session_alive(session) is False
+            if dead_cpu or not live_ok:
+                admits, note = False, ("CPU lease session vanished; retiring" if dead_cpu else live_note)
+                if (dead_cpu or (live_metrics is None and probe_session_alive(session) is False)) and not existing and guard_session_stop_or_retire(other_running=False):
+                    with db:
+                        db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, session))
+            elif existing and gpu not in CPU_TIERS:
                 note = live_note
         if admits:
             return lease, note
@@ -670,7 +658,7 @@ def _mark_lease_idle(db, session):
 def _keep_gpu(job, gpu):
     if gpu == "LOCAL":
         return False
-    return job["keep_session"] == 1 or (job["keep_session"] == -1 and gpu in RETAIN_TIERS)
+    return job["keep_session"] == 1 or (job["keep_session"] == -1 and gpu in (RETAIN_TIERS | CPU_TIERS))
 
 
 def _fleet_lease_ctx():
@@ -859,7 +847,12 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                 if lease and _activate(db, hub_dir, vault, job, lease["session"], lease["account"], lease["gpu"],
                                        note, spawn_workers, reuse=True):
                     continue
-                if total < cap:
+                is_cpu_only = all(t in CPU_TIERS for t in colab_tiers)
+                max_cpu = max(1, int(os.environ.get("COLAB_HUB_MAX_CPU_LEASES", "1")))
+                cur_cpu = db.execute("SELECT COUNT(*) FROM leases WHERE gpu IN ('CPU','CPU_HIGHMEM') AND (idle_since IS NULL OR idle_since>=0)").fetchone()[0] if is_cpu_only else 0
+                if is_cpu_only and cur_cpu >= max_cpu:
+                    note = f"waiting for reusable CPU lease ({cur_cpu}/{max_cpu} active; set COLAB_HUB_MAX_CPU_LEASES to scale)"
+                elif total < cap:
                     if max_failed_allocs > 0 and failed_allocs_in_tick >= max_failed_allocs:
                         note = f"deferred to next tick after {failed_allocs_in_tick} failed alloc probe(s)"
                     else:

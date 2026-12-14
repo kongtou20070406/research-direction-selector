@@ -360,7 +360,7 @@ def _build_colab_runner_args(
         args.extend(["--train-out-remote", train_out_remote])
     if cleanup_handoff:
         args.extend(["--cleanup-handoff", cleanup_handoff])
-    if bool(job["high_mem"]) if "high_mem" in job.keys() else False:
+    if (bool(job["high_mem"]) if "high_mem" in job.keys() else False) or job["allocated_gpu"] == "CPU_HIGHMEM":
         args.append("--high-mem")
     extra_pack_raw = job["extra_pack"] if "extra_pack" in job.keys() else ""
     if parent_dep is not None and not same_session_dep and parent_dep["out_dir"]:
@@ -736,7 +736,9 @@ def _parser():
     submit.add_argument("--then-eval-name", default="", help="optional job name for chained --then-eval job")
     submit.add_argument("--then-eval-out-dir", type=Path, default=None,
                         help="optional output dir for chained --then-eval job (defaults to <out-dir>/eval)")
-    submit.add_argument("--gpus", default="L4,T4")
+    submit.add_argument("--gpus", default=None, help="comma-separated tiers (default L4,T4; or CPU_HIGHMEM,CPU with --cpu)")
+    submit.add_argument("--cpu", action="store_true",
+                        help="shorthand for --gpus CPU_HIGHMEM,CPU (reusable Colab CPU runtime)")
     for flag, default in (("--vram-gb", 6.0), ("--compute-pct", 30.0), ("--bw-pct", 30.0), ("--max-slowdown", 1.20)):
         submit.add_argument(flag, type=float, default=default)
     submit.add_argument("--exclusive", action="store_true")
@@ -783,7 +785,9 @@ def _parser():
     inst.add_argument("--tick-sec", type=float, default=30.0)
     inst.add_argument("--dry-run", action="store_true")
     warm = sub["warm"]
-    warm.add_argument("--gpus", default="H100,A100,G4")
+    warm.add_argument("--gpus", default=None, help="comma-separated tiers (default H100,A100,G4; or CPU_HIGHMEM,CPU with --cpu)")
+    warm.add_argument("--cpu", action="store_true",
+                      help="shorthand for --gpus CPU_HIGHMEM,CPU (warm reusable Colab CPU runtime)")
     warm.add_argument("--account", default="")
     warm.add_argument("--session", default="")
     warm.add_argument("--strategy", choices=STRATEGIES, default=STRATEGIES[0])

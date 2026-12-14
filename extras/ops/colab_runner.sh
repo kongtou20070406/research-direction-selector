@@ -30,7 +30,7 @@ usage() {
 Usage: colab_runner.sh --script <relative.py> --out-dir <dir> [options]
   --repo-root <dir> --script-args "<args>" --pack <csv> --extra-pack <src:dest,...>
   --data-files <csv> --pip "<packages>" --setup-cmd "<shell cmd>"
-  --gpu <H100|A100|G4|L4|T4> --high-mem --strict-gpu --snipe-gpus <csv>
+  --gpu <H100|A100|G4|L4|T4|CPU_HIGHMEM|CPU> --high-mem --strict-gpu --snipe-gpus <csv>
   --snipe-wait-sec <sec> --snipe-interval-sec <sec>
   --smoke | --no-smoke   --smoke-args "<args>" --expect-ckpt --expect-json
   --timeout <sec> --poll-sec <sec> --session <name>
@@ -408,18 +408,27 @@ PY
 
 alloc_gpu_tier() {
   local tier=$1 rc pool_json accounts acct err_file detail
-  local gpu_flags=(--gpu "$tier")
-  if [[ "$HIGH_MEM" == 1 ]]; then gpu_flags+=(--high-mem); fi
+  local gpu_flags=()
+  if [[ "$tier" == "CPU_HIGHMEM" ]]; then
+    gpu_flags=(--high-mem)
+  elif [[ "$tier" == "CPU" ]]; then
+    if [[ "$HIGH_MEM" == 1 ]]; then gpu_flags=(--high-mem); fi
+  else
+    gpu_flags=(--gpu "$tier")
+    if [[ "$HIGH_MEM" == 1 ]]; then gpu_flags+=(--high-mem); fi
+  fi
+  local tail_args=()
+  if (( ${#gpu_flags[@]} )); then tail_args=(-- "${gpu_flags[@]}"); fi
   if [[ "$USE_POOL" == 0 ]]; then
     run_session_with_timeout 120 new "${gpu_flags[@]}"
     return
   fi
   if [[ -n "$TARGET_ACCOUNT" ]]; then
-    run_session_with_timeout 120 new --if-missing --account "$TARGET_ACCOUNT" --allow-other-account -- "${gpu_flags[@]}"
+    run_session_with_timeout 120 new --if-missing --account "$TARGET_ACCOUNT" --allow-other-account "${tail_args[@]}"
     return
   fi
   err_file="$TMP_WORK/alloc_err.log"
-  if run_session_with_timeout 120 new --if-missing -- "${gpu_flags[@]}" 2>"$err_file"; then
+  if run_session_with_timeout 120 new --if-missing "${tail_args[@]}" 2>"$err_file"; then
     rm -f "$err_file"
     return 0
   else
@@ -442,7 +451,7 @@ alloc_gpu_tier() {
   accounts=$(select_overflow_accounts "$pool_json") || return "$rc"
   while IFS= read -r acct; do
     [[ -n "$acct" ]] || continue
-    if run_session_with_timeout 120 new --if-missing --account "$acct" --allow-other-account -- "${gpu_flags[@]}"; then
+    if run_session_with_timeout 120 new --if-missing --account "$acct" --allow-other-account "${tail_args[@]}"; then
       return 0
     fi
   done <<< "$accounts"
@@ -455,6 +464,8 @@ case "$GPU" in
   G4) tiers=(G4 L4 T4) ;;
   L4) tiers=(L4 T4) ;;
   T4) tiers=(T4) ;;
+  CPU_HIGHMEM) tiers=(CPU_HIGHMEM CPU) ;;
+  CPU) tiers=(CPU) ;;
   *) fail "invalid GPU tier: $GPU" ;;
 esac
 if [[ -n "$SNIPE_GPUS" ]]; then
@@ -464,7 +475,7 @@ elif [[ "$STRICT_GPU" == 1 ]]; then
 fi
 (( ${#tiers[@]} )) || fail "no GPU tiers specified"
 for tier in "${tiers[@]}"; do
-  case "$tier" in H100|A100|G4|L4|T4) ;; *) fail "invalid GPU tier: $tier" ;; esac
+  case "$tier" in H100|A100|G4|L4|T4|CPU_HIGHMEM|CPU) ;; *) fail "invalid GPU tier: $tier" ;; esac
 done
 if [[ "$USE_POOL" == 1 ]]; then command -v "$COLAB_POOL" >/dev/null || fail "colab-pool not found"
 else command -v "$COLAB" >/dev/null || fail "colab not found"; fi
