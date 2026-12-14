@@ -6,10 +6,12 @@ import argparse
 import datetime as _dt
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -26,6 +28,9 @@ import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
 _REAL_SUBPROCESS_RUN = subprocess.run
+DEFAULT_CONTEXT_FILE_CAP = 200_000
+DEFAULT_CONTEXT_TOTAL_CAP = 480_000
+_RANGE_RE = re.compile(r"^(.*):(-?\d+)-(-?\d+)$")
 
 
 def _resolve_default_worker_model(sandbox: str) -> str:
@@ -50,35 +55,207 @@ def _append_ledger(ledger: Path | None, record: dict) -> None:
     if ledger is None:
         return
     ledger.parent.mkdir(parents=True, exist_ok=True)
+    record.setdefault("context_truncations", [])
     with ledger.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def _pack_context_files(repo: Path, context_files: list[Path] | None, *, per_file_cap: int = 48_000, total_cap: int = 180_000) -> tuple[str, list[str]]:
-    """Inline requested files into the prompt so deep-reasoning workers do not waste minutes crawling the repo."""
+def _error_result(
+    *,
+    task_id: str,
+    model: str,
+    requested_model: str,
+    sandbox: str,
+    returncode: int,
+    msg: str,
+    timeout: float | int,
+    idle_timeout: Any,
+    context_truncations: list[dict] | None = None,
+    preexisting_dirty: list[str] | None = None,
+    changed: list[str] | None = None,
+    actual_model: str | None = None,
+    ledger: Path | None = None,
+) -> dict:
+    actual = actual_model or model
+    result = {
+        "ok": False,
+        "task_id": task_id,
+        "model": actual,
+        "requested_model": requested_model,
+        "actual_model": actual,
+        "sandbox": sandbox,
+        "returncode": returncode,
+        "reply": "",
+        "out_path": "",
+        "stderr": msg,
+        "gate": {
+            "ok": False,
+            "changed": changed or [],
+            "pytest_ok": True,
+            "pytest_tail": "",
+            "errors": [msg],
+        },
+        "verify_ok": True,
+        "verify_tail": "",
+        "timeout": timeout,
+        "idle_timeout": None if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout,
+        "timed_out_reason": "",
+        "preexisting_dirty": preexisting_dirty or [],
+        "context_truncations": list(context_truncations or []),
+        "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
+    return result
+
+
+def _split_range_token(raw: str) -> tuple[str, int | None, int | None, bool]:
+    m = _RANGE_RE.match(raw)
+    if m:
+        return m.group(1), int(m.group(2)), int(m.group(3)), True
+    return raw, None, None, False
+
+
+def _resolve_context_candidate(
+    repo_res: Path, raw: str
+) -> tuple[Path | None, int | None, int | None, str | None, bool]:
+    try:
+        literal = Path(raw)
+        cand = literal if literal.is_absolute() else repo_res / literal
+        if cand.is_file():
+            return cand.resolve(), None, None, None, False
+        base, start, end, has_range = _split_range_token(raw)
+        if has_range:
+            if start is None or end is None or start < 1 or end < start:
+                return None, start, end, f"invalid line range: {raw}", False
+            bp = Path(base)
+            cand = bp if bp.is_absolute() else repo_res / bp
+            if not cand.is_file():
+                return None, start, end, None, True
+            return cand.resolve(), start, end, None, False
+        head, sep, suffix = raw.rpartition(":")
+        if sep and head and suffix and "/" not in suffix and "\\" not in suffix and "-" in suffix:
+            hp = Path(head)
+            cand = hp if hp.is_absolute() else repo_res / hp
+            if cand.is_file():
+                return None, None, None, f"malformed line range: {raw}", False
+        return None, None, None, None, True
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, None, None, f"cannot resolve context path {raw}: {exc}", False
+
+
+def resolve_context_tokens(repo: Path, raw_tokens: list[str]) -> list[str]:
+    """Resolve raw --context tokens: whole token (with optional :start-end) wins before comma splitting."""
+    if not raw_tokens:
+        return []
+    try:
+        repo_res = Path(repo).resolve()
+    except (OSError, RuntimeError, ValueError):
+        repo_res = Path(repo)
+    resolved: list[str] = []
+    for raw_tok in raw_tokens:
+        raw = str(raw_tok).strip()
+        if not raw:
+            continue
+        _, _, _, err, is_missing = _resolve_context_candidate(repo_res, raw)
+        if err or not is_missing:
+            resolved.append(raw)
+        elif "," in raw:
+            resolved.extend(part.strip() for part in raw.split(",") if part.strip())
+        else:
+            resolved.append(raw)
+    return resolved
+
+
+def _pack_context_files(
+    repo: Path,
+    context_files: list[Path | str] | None,
+    *,
+    per_file_cap: int = DEFAULT_CONTEXT_FILE_CAP,
+    total_cap: int = DEFAULT_CONTEXT_TOTAL_CAP,
+    truncations_out: list[dict] | None = None,
+    invalid_out: list[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Inline requested files with content-only char accounting (excluding headers/footers and truncation markers)."""
+    truncations = truncations_out if truncations_out is not None else []
+    invalid = invalid_out if invalid_out is not None else []
     if not context_files:
+        return "", []
+    if per_file_cap < 0 or total_cap < 0:
+        invalid.append(f"negative context cap(s): per_file_cap={per_file_cap}, total_cap={total_cap}")
+        return "", []
+    try:
+        repo_res = repo.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        invalid.append(f"cannot resolve repo {repo}: {exc}")
         return "", []
     blocks: list[str] = []
     missing: list[str] = []
     used = 0
     for raw_p in context_files:
-        p = Path(raw_p)
-        cand = p if p.is_absolute() else (repo / p)
-        if not cand.is_file():
-            missing.append(str(raw_p))
+        raw = str(raw_p)
+        cand_res, start, end, err, is_missing = _resolve_context_candidate(repo_res, raw)
+        if err:
+            invalid.append(err)
             continue
-        txt = cand.read_text(encoding="utf-8-sig", errors="replace")
-        label = cand.relative_to(repo).as_posix() if cand.resolve().is_relative_to(repo.resolve()) else cand.name
-        if len(txt) > per_file_cap:
-            txt = txt[:per_file_cap] + f"\n... [TRUNCATED at {per_file_cap} chars]"
-        if used + len(txt) > total_cap:
-            rem = max(0, total_cap - used)
-            if rem < 200:
-                blocks.append(f"=== FILE OMITTED (total context cap {total_cap} chars reached): {label} ===")
+        if is_missing or cand_res is None:
+            missing.append(raw)
+            continue
+        try:
+            label = (
+                cand_res.relative_to(repo_res).as_posix()
+                if cand_res.is_relative_to(repo_res)
+                else f"[external:{cand_res.name}]"
+            )
+            if start is not None and end is not None:
+                label = f"{label}:{start}-{end}"
+            raw_bytes = cand_res.read_bytes()
+        except (OSError, RuntimeError, ValueError) as exc:
+            invalid.append(f"cannot read context file {raw}: {exc}")
+            continue
+        if b"\x00" in raw_bytes:
+            invalid.append(f"binary context file contains NUL byte: {label}")
+            continue
+        try:
+            txt = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        except UnicodeDecodeError as exc:
+            invalid.append(f"context file is not valid UTF-8: {label}: {exc}")
+            continue
+        if start is not None and end is not None:
+            lines = txt.splitlines(keepends=True)
+            if not lines:
+                invalid.append(f"cannot slice empty context file: {label}")
                 continue
-            txt = txt[:rem] + "\n... [TRUNCATED by total context cap]"
-        used += len(txt)
-        blocks.append(f"=== FILE: {label} ===\n{txt.rstrip()}\n=== END FILE: {label} ===")
+            if start < 1 or end < start or end > len(lines):
+                invalid.append(f"line range out of bounds: {label} (file has {len(lines)} lines)")
+                continue
+            txt = "".join(lines[start - 1 : end])
+        orig_chars = len(txt)
+        content = txt
+        reason: str | None = None
+        if per_file_cap > 0 and len(content) > per_file_cap:
+            content = content[:per_file_cap]
+            reason = "per_file_cap"
+        if total_cap > 0:
+            rem = max(0, total_cap - used)
+            if len(content) > rem:
+                if rem == 0:
+                    content = ""
+                    reason = "omitted_total_cap"
+                    blocks.append(f"=== FILE OMITTED (total context cap {total_cap} chars reached): {label} ===")
+                else:
+                    content = content[:rem]
+                    reason = "total_cap"
+        if reason is not None:
+            truncations.append({"path": str(label), "kept_chars": len(content), "orig_chars": orig_chars, "reason": reason})
+        used += len(content)
+        if reason == "omitted_total_cap":
+            continue
+        body = content
+        if reason == "per_file_cap":
+            body += f"\n... [TRUNCATED at {per_file_cap} chars]"
+        elif reason == "total_cap":
+            body += "\n... [TRUNCATED by total context cap]"
+        blocks.append(f"=== FILE: {label} ===\n{body.rstrip()}\n=== END FILE: {label} ===")
     return "\n\n".join(blocks), missing
 
 
@@ -92,8 +269,11 @@ def dispatch_worker(
     sandbox: str = "read-only",
     allow: list[str] | None = None,
     protect: list[str] | None = None,
-    context_files: list[Path] | None = None,
+    context_files: list[Path | str] | None = None,
     pure_reasoning: bool = False,
+    per_file_cap: int = DEFAULT_CONTEXT_FILE_CAP,
+    total_cap: int = DEFAULT_CONTEXT_TOTAL_CAP,
+    strict_context: bool = False,
     pytest_targets: list[str] | None = None,
     verify_cmd: str = "",
     timeout: float | int = rds_profile.DEFAULT_EXEC_TIMEOUT,
@@ -103,39 +283,63 @@ def dispatch_worker(
     ledger: Path | None = None,
     runner=None,
 ) -> dict:
-    repo = repo.resolve()
     eff_model = rds_profile.role_model(model) if model else _resolve_default_worker_model(sandbox)
+    truncations: list[dict] = []
+    invalid_ctx: list[str] = []
+    if per_file_cap < 0 or total_cap < 0:
+        msg = f"context caps must be non-negative (0 disables a cap): per_file_cap={per_file_cap}, total_cap={total_cap}"
+        return _error_result(
+            task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+            returncode=2, msg=msg, timeout=timeout, idle_timeout=idle_timeout,
+            context_truncations=truncations, ledger=ledger,
+        )
     if pure_reasoning and (sandbox != "read-only" or allow or verify_cmd):
         msg = "invalid mode combination: --pure requires read-only mode without --write/--allow/--verify-cmd"
-        return {
-            "ok": False, "task_id": task_id, "model": eff_model, "requested_model": eff_model, "actual_model": eff_model,
-            "sandbox": sandbox, "returncode": 2, "reply": "", "out_path": "", "stderr": msg,
-            "gate": {"ok": False, "changed": [], "pytest_ok": True, "pytest_tail": "", "errors": [msg]},
-            "verify_ok": True, "verify_tail": "", "timeout": timeout, "idle_timeout": None, "timed_out_reason": "",
-            "preexisting_dirty": [], "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
-        }
-    packed_ctx, missing_ctx = _pack_context_files(repo, context_files)
+        return _error_result(
+            task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+            returncode=2, msg=msg, timeout=timeout, idle_timeout=idle_timeout,
+            context_truncations=truncations, ledger=ledger,
+        )
+    try:
+        repo = repo.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _error_result(
+            task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+            returncode=2, msg=f"cannot resolve repo {repo}: {exc}", timeout=timeout,
+            idle_timeout=idle_timeout, context_truncations=truncations, ledger=ledger,
+        )
+    packed_ctx, missing_ctx = _pack_context_files(
+        repo, context_files, per_file_cap=per_file_cap, total_cap=total_cap,
+        truncations_out=truncations, invalid_out=invalid_ctx,
+    )
+    if invalid_ctx:
+        return _error_result(
+            task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+            returncode=2, msg=f"invalid --context input: {'; '.join(invalid_ctx)}", timeout=timeout,
+            idle_timeout=idle_timeout, context_truncations=truncations, ledger=ledger,
+        )
     if missing_ctx:
-        msg = f"explicit --context file(s) not found: {', '.join(missing_ctx)}"
-        return {
-            "ok": False, "task_id": task_id, "model": eff_model, "requested_model": eff_model, "actual_model": eff_model,
-            "sandbox": sandbox, "returncode": 2, "reply": "", "out_path": "", "stderr": msg,
-            "gate": {"ok": False, "changed": [], "pytest_ok": True, "pytest_tail": "", "errors": [msg]},
-            "verify_ok": True, "verify_tail": "", "timeout": timeout, "idle_timeout": None, "timed_out_reason": "",
-            "preexisting_dirty": [], "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
-        }
+        return _error_result(
+            task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+            returncode=2, msg=f"explicit --context file(s) not found: {', '.join(missing_ctx)}", timeout=timeout,
+            idle_timeout=idle_timeout, context_truncations=truncations, ledger=ledger,
+        )
+    if strict_context and truncations:
+        details = ", ".join(f"{t['path']} ({t['kept_chars']}/{t['orig_chars']}, {t['reason']})" for t in truncations)
+        return _error_result(
+            task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+            returncode=2, msg=f"strict context refused truncated file(s): {details}", timeout=timeout,
+            idle_timeout=idle_timeout, context_truncations=truncations, ledger=ledger,
+        )
     if sandbox != "read-only":
         chk_git = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True, check=False)
         if chk_git.returncode != 0 or chk_git.stdout.strip().lower() != "true":
             msg = f"workspace-write refused on non-git directory (cannot audit modifications): {repo}"
-            return {
-                "ok": False, "task_id": task_id, "model": eff_model, "requested_model": eff_model, "actual_model": eff_model,
-                "sandbox": sandbox, "returncode": 2, "reply": "", "out_path": "", "stderr": msg,
-                "gate": {"ok": False, "changed": [], "pytest_ok": True, "pytest_tail": "", "errors": [msg]},
-                "verify_ok": True, "verify_tail": "", "timeout": timeout,
-                "idle_timeout": None if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout,
-                "timed_out_reason": "", "preexisting_dirty": [], "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
-            }
+            return _error_result(
+                task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+                returncode=2, msg=msg, timeout=timeout, idle_timeout=idle_timeout,
+                context_truncations=truncations, ledger=ledger,
+            )
     preexisting_dirty = [] if pure_reasoning else awd.git_changed_files(repo)
     baseline_dirty_hashes = awd.snapshot_dirty_hashes(repo) if (allow_dirty and preexisting_dirty and not pure_reasoning) else None
 
@@ -145,25 +349,12 @@ def dispatch_worker(
             f"workspace-write refused on dirty tree (parallel session edits: {preexisting_dirty[:5]}). "
             "Use read-only mode, isolate a branch/worktree, commit/stash first, or pass --allow-dirty."
         )
-        result = {
-            "ok": False,
-            "task_id": task_id,
-            "model": eff_model,
-            "sandbox": sandbox,
-            "returncode": 2,
-            "reply": "",
-            "stderr": msg,
-            "gate": {"ok": False, "changed": preexisting_dirty, "pytest_ok": True, "pytest_tail": "", "errors": [msg]},
-            "verify_ok": True,
-            "verify_tail": "",
-            "timeout": timeout,
-            "idle_timeout": None if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout,
-            "timed_out_reason": "",
-            "preexisting_dirty": preexisting_dirty[:20],
-            "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
-        }
-        _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
-        return result
+        return _error_result(
+            task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+            returncode=2, msg=msg, timeout=timeout, idle_timeout=idle_timeout,
+            context_truncations=truncations, preexisting_dirty=preexisting_dirty[:20],
+            changed=preexisting_dirty, ledger=ledger,
+        )
 
     protected_before = {} if pure_reasoning else awd.hash_paths(repo, protect or [])
     isolate_no_browse = (sandbox == "read-only") and (bool(pure_reasoning) or bool(context_files))
@@ -278,6 +469,7 @@ def dispatch_worker(
         "idle_timeout": idle_report,
         "timed_out_reason": timed_out_reason,
         "preexisting_dirty": preexisting_dirty[:20],
+        "context_truncations": truncations,
         "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
     }
     _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
@@ -301,7 +493,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sandbox", choices=("read-only", "workspace-write"), default="workspace-write")
     ap.add_argument("--allow", action="append", default=[])
     ap.add_argument("--protect", action="append", default=[])
-    ap.add_argument("--context", action="append", type=Path, default=[], help="Inline file(s) into prompt and isolate worker in empty sandbox (zero repo browsing)")
+    ap.add_argument("--context", action="append", type=str, default=[], help="Inline file(s) (with optional :start-end line slice) into prompt and isolate worker")
+    ap.add_argument("--max-context-file-chars", type=int, default=DEFAULT_CONTEXT_FILE_CAP, help="Per-file content cap in chars (0 disables)")
+    ap.add_argument("--max-context-chars", type=int, default=DEFAULT_CONTEXT_TOTAL_CAP, help="Total content cap in chars (0 disables)")
+    ap.add_argument("--strict-context", action="store_true", help="Fail with rc=2 before dispatch if any context file is truncated or omitted")
     ap.add_argument("--pure", "--no-browse", dest="pure", action="store_true", help="Run read-only worker in empty isolated dir with zero repo file browsing (fast pure math/analysis)")
     ap.add_argument("--pytest-target", action="append", default=[])
     ap.add_argument("--verify-cmd", default="")
@@ -321,10 +516,15 @@ def main(argv: list[str] | None = None) -> int:
         repo=args.repo, task_id=args.task_id, prompt=prompt, model=args.model, effort=args.effort,
         sandbox=args.sandbox, allow=args.allow or None, protect=args.protect or None,
         context_files=args.context or None, pure_reasoning=bool(args.pure),
+        per_file_cap=args.max_context_file_chars, total_cap=args.max_context_chars,
+        strict_context=bool(args.strict_context),
         pytest_targets=args.pytest_target or None, verify_cmd=args.verify_cmd,
         timeout=args.timeout, idle_timeout=eff_idle, allow_dirty=args.allow_dirty,
         out_path=args.out, ledger=args.ledger,
     )
+    if res["returncode"] == 0 and res.get("context_truncations"):
+        paths = ", ".join(str(item.get("path", "")) for item in res["context_truncations"])
+        print(f"[WARN] context truncated: {paths}", file=sys.stderr)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
@@ -335,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  STDERR: {res['stderr']}", file=sys.stderr)
         for e in (res["gate"].get("errors") or []):
             print(f"  GATE_ERR: {e}", file=sys.stderr)
-    return 0 if res["ok"] else 1
+    return 0 if res["ok"] else (int(res["returncode"]) if res.get("returncode") else 1)
 
 
 if __name__ == "__main__":

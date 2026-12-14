@@ -382,20 +382,23 @@ def _cmd_init(rest: list[str]) -> int:
 def _cmd_ask(rest: list[str]) -> int:
     """One-shot or stateful `--thread` external peer/worker dispatch (read-only default)."""
     if not rest or rest[0] in ("-h", "--help"):
-        print('Usage: rds ask [--thread ID] [--purpose discuss|challenge|independent] [--handoff M] [--model M] [--pure] [--context f1,f2] [--write p1,p2] [--verify "cmd"] [--repo DIR] [--timeout SEC] [--allow-dirty] "<prompt>"')
+        print('Usage: rds ask [--thread ID] [--purpose discuss|challenge|independent] [--handoff M] [--model M] [--pure] [--context f1,f2] [--max-context-file-chars N] [--max-context-chars N] [--strict-context] [--write p1,p2] [--verify "cmd"] [--repo DIR] [--timeout SEC] [--allow-dirty] "<prompt>"')
         return 0
     opts, writes, contexts, prompt_parts, bflags = {}, [], [], [], set()
-    val_flags = {"-m": "model", "--model": "model", "--effort": "effort", "--out": "out", "--verify": "verify", "--repo": "repo", "--timeout": "timeout", "--idle-timeout": "idle_timeout", "--thread": "thread", "--purpose": "purpose", "--handoff": "handoff", "--max-turns": "max_turns"}
+    val_flags = {"-m": "model", "--model": "model", "--effort": "effort", "--out": "out", "--verify": "verify", "--repo": "repo", "--timeout": "timeout", "--idle-timeout": "idle_timeout", "--thread": "thread", "--purpose": "purpose", "--handoff": "handoff", "--max-turns": "max_turns", "--max-context-file-chars": "max_context_file_chars", "--max-context-chars": "max_context_chars"}
+    bool_flags = {"--allow-dirty", "--pure", "--no-browse", "--async", "--json", "--strict-context"}
+    all_flags = set(val_flags) | bool_flags | {"--write", "--context"}
     i = 0
     while i < len(rest):
         tok = rest[i]
-        if tok in val_flags and i + 1 < len(rest): opts[val_flags[tok]], i = rest[i + 1], i + 2
-        elif tok in ("--write", "--context") and i + 1 < len(rest):
-            (writes if tok == "--write" else contexts).extend(p.strip() for p in rest[i + 1].split(",") if p.strip()); i += 2
-        elif tok in ("--allow-dirty", "--pure", "--no-browse", "--async", "--json"):
-            bflags.add(tok); i += 1
+        if tok in val_flags or tok in ("--write", "--context"):
+            if i + 1 >= len(rest) or rest[i + 1] in all_flags: print(f"rds ask: {tok} requires a value", file=sys.stderr); return 2
+            (opts.__setitem__(val_flags[tok], rest[i + 1]) if tok in val_flags else (writes.extend(p.strip() for p in rest[i + 1].split(",") if p.strip()) if tok == "--write" else contexts.append(rest[i + 1]))); i += 2
+        elif tok in bool_flags: bflags.add(tok); i += 1
         else: prompt_parts.append(tok); i += 1
-    allow_dirty, pure_mode, is_async, as_json = "--allow-dirty" in bflags, bool(bflags & {"--pure", "--no-browse"}), "--async" in bflags, "--json" in bflags
+    allow_dirty, pure_mode, is_async, as_json, strict_context = "--allow-dirty" in bflags, bool(bflags & {"--pure", "--no-browse"}), "--async" in bflags, "--json" in bflags, "--strict-context" in bflags
+    if opts.get("thread") and (strict_context or "max_context_file_chars" in opts or "max_context_chars" in opts):
+        print("rds ask: --max-context-file-chars / --max-context-chars / --strict-context cannot be combined with --thread", file=sys.stderr); return 2
     if (pure_mode or opts.get("thread")) and writes:
         print("rds ask: --pure / --thread cannot be combined with --write", file=sys.stderr)
         return 2
@@ -404,6 +407,7 @@ def _cmd_ask(rest: list[str]) -> int:
         print("rds ask: missing prompt text", file=sys.stderr)
         return 2
     repo_root = Path(rds_workspace.discover_workspace(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
+    contexts = _load_script("dispatch_gpt").resolve_context_tokens(repo_root, contexts) if contexts else []
     if opts.get("thread"):
         return _load_script("rds_peer").dispatch_ask_thread(
             thread_id=opts["thread"], project_root=repo_root, question=prompt_text, model=opts.get("model", ""),
@@ -419,10 +423,9 @@ def _cmd_ask(rest: list[str]) -> int:
     argv = ["--repo", str(repo_root), "--task-id", f"ask-{td.name[-6:]}", "--prompt-file", str(td / "prompt.md"), "--sandbox", "workspace-write" if writes else "read-only"]
     argv.extend(x for w in writes for x in ("--allow", w))
     argv.extend(x for c in contexts for x in ("--context", c))
-    if pure_mode: argv.append("--pure")
-    if allow_dirty: argv.append("--allow-dirty")
-    if as_json: argv.append("--json")
-    for k, f in (("model", "--model"), ("effort", "--effort"), ("out", "--out"), ("verify", "--verify-cmd"), ("timeout", "--timeout"), ("idle_timeout", "--idle-timeout")):
+    for flag_on, flag_nm in ((pure_mode, "--pure"), (strict_context, "--strict-context"), (allow_dirty, "--allow-dirty"), (as_json, "--json")):
+        if flag_on: argv.append(flag_nm)
+    for k, f in (("model", "--model"), ("effort", "--effort"), ("out", "--out"), ("verify", "--verify-cmd"), ("timeout", "--timeout"), ("idle_timeout", "--idle-timeout"), ("max_context_file_chars", "--max-context-file-chars"), ("max_context_chars", "--max-context-chars")):
         if opts.get(k) not in (None, ""): argv.extend([f, opts[k]])
     try: return _load_script("dispatch_gpt").main(argv)
     finally: shutil.rmtree(td, ignore_errors=True)
