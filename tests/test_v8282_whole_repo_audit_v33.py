@@ -1461,7 +1461,7 @@ def test_v73_astra_v72_all_11_closures(tmp_path):
     # #8: pure try body -> finally break does NOT inherit exception-only tm -> 0 FN (flags foo)
     _wr(r / "neg_08_finally_brk.py", hdr + "while True:\n    try:\n        ns = globals\n        ns = dict\n    finally:\n        break\nprint(ns())\n")
     # Control for #8: raising call inside try -> finally break CAN suppress with ns=globals -> 0 FP
-    _wr(r / "pos_08_finally_call.py", hdr + "def may_fail(): return 0\nwhile True:\n    try:\n        ns = globals\n        may_fail()\n        ns = dict\n    finally:\n        break\nprint(ns()['args'].foo)\n")
+    _wr(r / "pos_08_finally_call.py", hdr + "def may_fail(): raise RuntimeError\nwhile True:\n    try:\n        ns = globals\n        may_fail()\n        ns = dict\n    finally:\n        break\nprint(ns()['args'].foo)\n")
     # #9: dead comprehension direct call skips element -> 0 FN (flags foo)
     _wr(r / "neg_09_dead_comp_call.py", hdr + "[globals()['args'].foo for _ in ()]\n")
     _wr(r / "neg_09b_dead_comp_if.py", hdr + "[globals()['args'].foo for _ in (0,) if False]\n")
@@ -1506,6 +1506,87 @@ def test_v73_astra_v72_all_11_closures(tmp_path):
             ops.append(cnt[0])
             assert len(c_) == 1, (kind, n, c_)
         assert ops[1] < ops[0] * 2.3, f"non-linear {kind} work count: {ops}"
+
+
+def test_v74_astra_v73_all_closures(tmp_path):
+    # All Astra v73 items A-M + all 5 Precision items + combined pyast+pyarg deterministic O(N) scaling
+    hdr = f"from argparse import {_P}\np = {_P}(); p.{_AA}('--foo', default='ok')\nargs = p.{_PA}([])\nns = dict\n"
+    r = tmp_path / "v74"
+    # C: `global args` skips outer parameter `args` -> 0 FP
+    _wr(r / "pos_c_global_args.py", hdr + "def outer(args=None):\n    def inner():\n        global args\n        return args.foo\n    return inner()\nprint(outer())\n")
+    # D: `global globals` keeps unmodified native builtin -> 0 FP
+    _wr(r / "pos_d_global_globals.py", hdr + "def read():\n    global globals\n    return globals()['args'].foo\nprint(read())\n")
+    # E: `match globals: case ns:` capture pattern preserves alias -> 0 FP
+    _wr(r / "pos_e_match_cap.py", hdr + "match globals:\n    case ns:\n        print(ns()['args'].foo)\n")
+    _wr(r / "pos_e2_match_seq.py", hdr + "match (globals, 0):\n    case (ns, other):\n        print(ns()['args'].foo)\n")
+    # F: nested comprehension walrus propagates to outer scope -> 0 FP
+    _wr(r / "pos_f_nested_comp.py", hdr + "[[(ns := globals) for j in (0,)] for i in (0,)]\nprint(ns()['args'].foo)\n")
+    # G: multi-level literal starred RHS unpacking -> 0 FP
+    _wr(r / "pos_g_deep_star.py", hdr + "ns, other = [*[*[globals, 0]]]\nprint(ns()['args'].foo)\n")
+    # H: sequential tuple delete target evaluation order -> 0 FP
+    _wr(r / "pos_h_del_order.py", hdr + "globals = dict\nbox = {'ok': 1}\ndel (globals, box[globals()['args'].foo])\n")
+    # I: `except ValueError as globals:` implicit delete restores builtin -> 0 FP
+    _wr(r / "pos_i_exc_del.py", hdr + "try:\n    raise ValueError\nexcept ValueError as globals:\n    pass\nprint(globals()['args'].foo)\n")
+    # J: conditionally-bound `maybe` is NOT guaranteed pure -> 0 FP
+    _wr(r / "pos_j_cond_maybe.py", hdr + "flag = False\nif flag:\n    maybe = globals\nwhile True:\n    try:\n        ns = globals\n        tmp = maybe\n        ns = dict\n    finally:\n        break\nprint(ns()['args'].foo)\n")
+    # K: module AnnAssign binds target BEFORE evaluating annotation -> 0 FP
+    _wr(r / "pos_k_ann_order.py", f"from argparse import {_P}\np = {_P}(); p.{_AA}('--foo', default='ok')\nargs: type(args.foo) = p.{_PA}([])\n")
+    # Self-audit control: conditionally-bound alias is NOT treated as definitely truthy -> 0 FP
+    _wr(r / "pos_ctrl_cond_truthy.py", hdr + "cond = False\nns2 = 0\nif cond:\n    ns2 = globals\nother = globals\nns2 and (other := dict)\nprint(other()['args'].foo)\n")
+    # Precision #1-#5 (all MUST flag `--foo`):
+    _wr(r / "neg_p1_nonempty_star.py", hdr + "print(vars(*(object,)))\n")
+    _wr(r / "neg_p2_truthy_globals.py", hdr + "(ns := globals) and (ns := dict)\nprint(ns())\n")
+    _wr(r / "neg_p3_const_cmp.py", hdr + "1 == 0 == (ns := globals)\nprint(ns())\n")
+    _wr(r / "neg_p4_short_comp.py", hdr + "False and [args.foo for _ in (0,)]\n")
+    _wr(r / "neg_p5_future_ann.py", "from __future__ import annotations\n" + hdr + "x: args.foo\n")
+    got = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert got == [
+        ("neg_p1_nonempty_star.py", "foo"),
+        ("neg_p2_truthy_globals.py", "foo"),
+        ("neg_p3_const_cmp.py", "foo"),
+        ("neg_p4_short_comp.py", "foo"),
+        ("neg_p5_future_ann.py", "foo"),
+    ], got
+    # L: module pre-analysis depth exhaustion degrades cli() conservatively AND discloses precision budget
+    r_l = tmp_path / "v74_l"
+    _wr(r_l / "mod_bud.py", "here = " + "dict if False else " * 65 + "locals\ndef cli():\n    " + hdr.replace("\n", "\n    ") + "print(here()['args'].foo)\ncli()\n")
+    rep_l = au.run_repo_audit(r_l)
+    assert not [d for d in rep_l["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"], rep_l["confirmed"]
+    assert any("precision budget" in u and "cli()" in u for u in rep_l["unchecked"]), rep_l["unchecked"]
+    # M: class body depth exhaustion discloses precision budget in unchecked
+    r_m = tmp_path / "v74_m"
+    _wr(r_m / "cls_bud.py", hdr + "class C:\n    x = " + "int(" * 66 + "0" + ")" * 66 + "\n")
+    rep_m = au.run_repo_audit(r_m)
+    assert any("precision budget" in u for u in rep_m["unchecked"]), rep_m["unchecked"]
+    # A & B: combined pyast+pyarg deterministic O(N) work count on aliased match_guard, aliased elif_walrus, AND N-handler try/except
+    import sys
+    from pathlib import Path as _Path
+    sdir = _Path(au.__file__).resolve().parent
+    tracked = {str(sdir / "rds_repo_pyast.py").lower(), str(sdir / "rds_repo_pyarg.py").lower()}
+    for kind in ("match_alias", "elif_alias", "try_handlers"):
+        ops = []
+        for n in (100, 200):
+            rd = tmp_path / f"sc_v74_{kind}_{n}"
+            if kind == "match_alias":
+                src = hdr + " = ".join(f"a{i}" for i in range(n)) + " = args\nmatch 0:\n" + "".join(f"    case _ if not (a{i} := locals): pass\n" for i in range(n))
+            elif kind == "elif_alias":
+                src = hdr + " = ".join(f"a{i}" for i in range(n)) + " = args\nif (a0 := locals): pass\n" + "".join(f"elif (a{i} := locals): pass\n" for i in range(1, n))
+            else:
+                src = hdr + "try: pass\n" + "".join(f"except ValueError: a{i} = locals\n" for i in range(n))
+            _wr(rd / "m.py", src)
+            cnt = [0]
+            def _tr(frame, event, arg):
+                if event == "line" and frame.f_code.co_filename.lower() in tracked:
+                    cnt[0] += 1
+                return _tr
+            sys.settrace(_tr)
+            try:
+                c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+            finally:
+                sys.settrace(None)
+            ops.append(cnt[0])
+            assert len(c_) == 1, (kind, n, c_)
+        assert ops[1] < ops[0] * 2.35, f"non-linear combined pyast+pyarg {kind} work count: {ops}"
 
 
 
