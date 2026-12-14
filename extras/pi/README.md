@@ -11,12 +11,28 @@ Dual-mode multi-agent orchestration built on top of [`@earendil-works/pi-coding-
    - Runs isolated `pi -p --mode json --no-session` workers from Python (`extras/ops/pi_flow.py`)
    - Deterministic barriers, JSON extraction, code-level test gates, randomized AB/BA slot de-mapping, and resumable run directories (`.gate_cache/pi_flows/<run_id>/`)
 
+3. **User-triggered Swarm orchestration (`rds swarm` / `rds swarm mcp` / `extensions/swarm/`)**:
+   - Explicitly user-triggered `wave1 -> prune tombstone -> wave2 expand -> verify & re-prune` workflow backed by SQLite WAL (`.gate_cache/pi_swarm/swarm.db`) and isolated `pi -p --mode json` workers (defaults to `swarm-worker` -> `pi-worker` -> `stepthesis/step-5`).
+   - Workspace modes: `inherit` (read-only), `share` (shared worktree), and `branch` (per-worker Git worktree + `.rds-swarm/parents/<name>.patch` for multi-parent waves + archive zip cleanup).
+   - Cross-agent MCP support via `rds swarm mcp` (`rds-swarm`, 12 `swarm_*` tools) or `rds peer-mcp --with-swarm` (shared backend).
+
 ## Install into `~/.pi/agent/`
 
 ```bash
 rds flow install-pi
-# or directly:
-python extras/ops/pi_flow.py install-pi
+# or:
+rds swarm install-pi
+```
+
+## Swarm Workflow Example (Explore -> Prune Tombstone -> Wave-2 Expand)
+
+```bash
+rds swarm init --title "Hypothesis Hunt" --project-root . --workspace-mode branch --verify-cmd "pytest -q"
+rds swarm add <swarm_id> --name hunt --n 2 --task "Probe hypothesis A" --task "Probe hypothesis B" --write
+rds swarm status <swarm_id>
+rds swarm prune <swarm_id> --worker hunt-2 --reason "Shortcut fails OOD" --evidence "val_r2=0.11" --cleanup
+rds swarm expand <swarm_id> --from hunt --name wave2 --brief "Build on hunt without repeating pruned shortcuts" --write
+rds swarm finalize <swarm_id> --cleanup
 ```
 
 ## Headless Workflow Examples

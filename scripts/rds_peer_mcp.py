@@ -20,6 +20,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import rds_peer  # noqa: E402
+import rds_swarm_mcp  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "rds-peer", "version": "1.0.0"}
@@ -143,6 +144,11 @@ def dispatch_tool(
     db_path: Path | None = None,
     runner=None,
 ) -> dict[str, Any]:
+    if name.startswith("swarm_"):
+        try:
+            return rds_swarm_mcp.dispatch_tool(name, arguments, db_path=db_path, runner=runner)
+        except rds_swarm_mcp._InvalidToolArgError as exc:
+            raise _InvalidToolArgError(str(exc)) from exc
     args = arguments if isinstance(arguments, dict) else {}
     limits = args.get("limits") if isinstance(args.get("limits"), dict) else {}
     if name == "peer_start":
@@ -214,7 +220,7 @@ def dispatch_tool(
 
 
 def handle_jsonrpc_message(
-    msg: Any, *, db_path: Path | None = None, runner=None
+    msg: Any, *, db_path: Path | None = None, runner=None, include_swarm: bool = False
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 request/notification; return response dict or None for notifications."""
     if not isinstance(msg, dict):
@@ -238,7 +244,8 @@ def handle_jsonrpc_message(
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_SPECS}}
+        tools = [*TOOL_SPECS, *rds_swarm_mcp.TOOL_SPECS] if include_swarm else TOOL_SPECS
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
     if method == "tools/call":
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         tname = str(params.get("name") or "")
@@ -296,7 +303,7 @@ def _write_message(stream, msg: dict[str, Any], *, framed: bool) -> None:
     stream.flush()
 
 
-def serve_stdio(*, db_path: Path | None = None) -> int:
+def serve_stdio(*, db_path: Path | None = None, include_swarm: bool = False) -> int:
     in_b = sys.stdin.buffer
     out_b = sys.stdout.buffer
     while True:
@@ -310,7 +317,7 @@ def serve_stdio(*, db_path: Path | None = None) -> int:
                 break
             continue
         try:
-            resp = handle_jsonrpc_message(msg, db_path=db_path)
+            resp = handle_jsonrpc_message(msg, db_path=db_path, include_swarm=include_swarm)
         except Exception as exc:
             print(f"[rds-peer-mcp] handler error: {type(exc).__name__}", file=sys.stderr)
             resp = {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None, "error": {"code": -32603, "message": "Internal error"}}
@@ -320,10 +327,11 @@ def serve_stdio(*, db_path: Path | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if argv and any(tok in ("-h", "--help") for tok in argv):
+    args = list(argv or [])
+    if any(tok in ("-h", "--help") for tok in args):
         print("rds-peer stdio MCP server (reads JSON-RPC 2.0 on stdin, writes exclusively to stdout).", file=sys.stderr)
         return 0
-    return serve_stdio()
+    return serve_stdio(include_swarm="--with-swarm" in args)
 
 
 if __name__ == "__main__":

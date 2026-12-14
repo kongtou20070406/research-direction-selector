@@ -27,7 +27,7 @@ USAGE = """Usage: rds <command> [args...]
 Core 6 Verbs (Obelisk-style low-friction entry; start here):
   status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/program/stall/frontier & next step
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
-  ask / peer / flow                   Worker (`rds ask`), stateful peer (`rds peer` / `peer-mcp`), or bounded flow (`rds flow`)
+  ask / peer / flow / swarm           Worker (`rds ask`), peer (`rds peer` / `peer-mcp`), flow (`rds flow`), or swarm (`rds swarm`)
   verify [target|--repo DIR] [flags]  One-shot deterministic audit (manuscript + --code + --repo whole-repo scan & --pack)
   review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|code-audit|challenge`, `--compare`, `--blank`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
@@ -568,6 +568,7 @@ _ROUTES: dict[str, tuple] = {
     "peer": ("script", "rds_peer", "main", (), None),
     "peer-mcp": ("script", "rds_peer_mcp", "main", (), None),
     "flow": ("path", "rds_pi_flow", "extras/ops/pi_flow.py", None),
+    "swarm": ("script", "rds_swarm", "main", (), None),
     "verify": ("fn", _cmd_verify),
     "review": ("fn", _cmd_review),
     "ops": ("fn", _cmd_ops),
