@@ -17,8 +17,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +32,7 @@ sys.dont_write_bytecode = True
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
+import rds_model_freshness as _mf  # noqa: E402
 import rds_profile  # noqa: E402
 
 DEFAULT_GATEWAY = "http://127.0.0.1:3425"
@@ -109,6 +112,13 @@ def provider_of_model(model: str) -> str:
         if raw.startswith(prefixes):
             return prov
     return ""
+
+
+resolve_latest_in_family = _mf.resolve_latest_in_family
+
+
+def _excluded_model(model: str, excluded: set[str]) -> bool:
+    return _mf.is_excluded_model(model, excluded, provider_of_model)
 
 
 def _parse_iso(ts: str | None) -> dt.datetime | None:
@@ -434,9 +444,9 @@ def _unwrap_quota_payload(raw: Any) -> list[dict[str, Any]] | None:
     return None
 
 
-def fetch_gateway_state(*, refresh: bool = False, allow_network: bool = True, timeout: float = 2.5) -> tuple[list[dict[str, Any]], set[str]]:
+def fetch_gateway_state(*, refresh: bool = False, allow_network: bool = True, timeout: float = 2.5, fresh_only: bool = False) -> tuple[list[dict[str, Any]], set[str]]:
     """Return `(quota_entries, online_model_ids)` from cache or local Magpie gateway."""
-    if "PYTEST_CURRENT_TEST" in os.environ and not os.environ.get("RDS_QUOTA_LIVE_IN_TEST"):
+    if "PYTEST_CURRENT_TEST" in os.environ and not os.environ.get("RDS_QUOTA_LIVE_IN_TEST") and (allow_network or not os.environ.get("RDS_QUOTA_CACHE_DIR", "").strip()):
         return [], set()
     cache_p, now = _quota_cache_path(), time.time()
     stale_q: list[dict[str, Any]] = []
@@ -453,7 +463,7 @@ def fetch_gateway_state(*, refresh: bool = False, allow_network: bool = True, ti
         except (OSError, ValueError):
             pass
     if not allow_network:
-        return stale_q, stale_m
+        return ([], set()) if fresh_only else (stale_q, stale_m)
 
     base = _gateway_base()
     quotas = _unwrap_quota_payload(_http_get_json(f"{base}/v1/magpie/quotas", timeout=timeout))
@@ -663,13 +673,23 @@ def select_model(
         online_models = m_live if online_models is None else online_models
     cd = cooldowns if cooldowns is not None else load_cooldowns()
     provs = summarize_providers(quotas, cooldowns=cd, now=now, snapshots=snapshots)["providers"]
-    excl = {e.strip().lower() for e in exclude}
+    excl = {str(e).strip().lower() for e in exclude if str(e).strip()}
+    eligible: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for idx, model in enumerate(cands):
+        target = resolve_latest_in_family(model, online_models)
+        if _excluded_model(model, excl) or _excluded_model(target, excl):
+            continue
+        if target.lower() in seen:
+            continue
+        if online_models and target not in online_models and target.partition("@")[0] not in online_models:
+            continue
+        seen.add(target.lower())
+        eligible.append((idx, target))
 
     ranked: list[dict[str, Any]] = []
-    for idx, model in enumerate(cands):
+    for idx, model in eligible:
         m_low, prov = model.lower(), provider_of_model(model)
-        if m_low in excl or (prov and prov in excl) or (online_models and model not in online_models):
-            continue
         if m_low in cd or (prov and prov in cd):
             ranked.append({"model": model, "provider": prov, "available": False, "pace_status": "EXHAUSTED", "score": -100.0, "summary": "429 cooldown", "order": idx})
             continue
@@ -684,8 +704,87 @@ def select_model(
     if avail:
         c = avail[0]
         return {"selected": c["model"], "tier": tier, "fallbacks": [r["model"] for r in avail[1:]], "reason": f"{c['provider'] or 'gateway'} [{c['pace_status']}] ({c['summary']}, score={c['score']})", "ranked": ranked}
-    fb = next((c for c in cands if c.lower() not in excl), cands[0])
-    return {"selected": fb, "tier": tier, "fallbacks": [c for c in cands if c != fb and c.lower() not in excl], "reason": "all_candidates_exhausted_or_cooled", "ranked": ranked}
+    selected = eligible[0][1] if eligible else ""
+    return {"selected": selected, "tier": tier, "fallbacks": [m for _, m in eligible[1:]], "reason": "all_candidates_exhausted_or_cooled", "ranked": ranked}
+
+
+def _atomic_write_profile(path: Path, payload: str) -> None:
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or (int(getattr(info, "st_file_attributes", 0)) & 0x0400) or int(getattr(info, "st_reparse_tag", 0)) or int(info.st_nlink) > 1:
+        raise OSError("unsafe profile target")
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as h:
+            temp_path = Path(h.name)
+            h.write(payload)
+            h.flush()
+            os.fsync(h.fileno())
+        os.replace(temp_path, path)
+    except BaseException:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _is_alias_token(token: str) -> bool:
+    return _mf.is_alias_token(token, rds_profile.ROLE_ALIASES)
+
+
+def sync_profile_models(*, apply: bool = False, online_models: set[str] | None = None) -> dict[str, Any]:
+    """Preview or atomically apply same-family model freshness upgrades to profile.json."""
+    res: dict[str, Any] = {"ok": False, "applied": False, "changed": 0, "writes": 0, "changes": []}
+    if online_models is None:
+        raw = _http_get_json(f"{_gateway_base()}/v1/models", timeout=2.5)
+        rows = raw.get("data") if isinstance(raw, dict) else None
+        online_models = {str(i["id"]).strip() for i in (rows or []) if isinstance(i, dict) and i.get("id")}
+    online = {str(m).strip() for m in online_models if str(m).strip()}
+    path = rds_profile.resolve_profile_path() if online else None
+    if not online or path is None:
+        return res
+    try:
+        profile = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return res
+    if not isinstance(profile, dict):
+        return res
+    res["ok"], changes, updated = True, [], dict(profile)
+    if isinstance(profile.get("models"), dict):
+        nm = dict(profile["models"])
+        for k, v in nm.items():
+            if isinstance(v, str) and v.strip() and not _is_alias_token(str(k)) and not _is_alias_token(v):
+                t = resolve_latest_in_family(v, online)
+                if t != v:
+                    changes.append({"alias": k, "from": v, "to": t})
+                    nm[k] = t
+        updated["models"] = nm
+    if isinstance(profile.get("quota_pools"), dict):
+        np = dict(profile["quota_pools"])
+        for tier, items in np.items():
+            if not isinstance(items, list):
+                continue
+            ni = list(items)
+            for idx, v in enumerate(ni):
+                if isinstance(v, str) and v.strip() and not _is_alias_token(v):
+                    t = resolve_latest_in_family(v, online)
+                    if t != v:
+                        changes.append({"pool": tier, "index": idx, "from": v, "to": t})
+                        ni[idx] = t
+            np[tier] = ni
+        updated["quota_pools"] = np
+    res["changed"], res["changes"] = len(changes), changes
+    if not apply or not changes:
+        return res
+    try:
+        _atomic_write_profile(path, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
+    except OSError as exc:
+        res["ok"], res["error"] = False, str(exc)
+        return res
+    rds_profile._load_cached.cache_clear()
+    res.update(applied=True, writes=1)
+    return res
 
 
 def build_quota_report(
@@ -790,8 +889,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--refresh", action="store_true", help="Bypass 60s cache and query gateway/CLI live")
     ap.add_argument("--history", action="store_true", help="Include `magpie quota history` for short-term velocity")
     ap.add_argument("--clear-cooldowns", action="store_true", help="Clear recorded 429 provider cooldowns")
+    ap.add_argument("--sync-models", action="store_true", help="Preview or apply profile model-family freshness upgrades")
+    ap.add_argument("--apply", action="store_true", help="Apply --sync-models changes atomically")
     ap.add_argument("--ai", "--json", dest="as_json", action="store_true", help="Emit compact machine-readable JSON")
     args = ap.parse_args(argv)
+    if args.apply and not args.sync_models:
+        ap.error("--apply requires --sync-models")
+    if args.sync_models:
+        report = sync_profile_models(apply=args.apply)
+        if args.as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(f"sync_models ok={report['ok']} changed={report['changed']} applied={report['applied']} writes={report['writes']}")
+            for ch in report["changes"]:
+                loc = ch["alias"] if "alias" in ch else f"quota_pools.{ch['pool']}[{ch['index']}]"
+                print(f"  {loc}: {ch['from']} -> {ch['to']}")
+        return 0 if report["ok"] else 1
     if args.clear_cooldowns:
         clear_cooldowns()
     if args.tier:

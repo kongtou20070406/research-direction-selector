@@ -49,6 +49,7 @@ rds frontier align "recurrent latent reasoning"              # 查近期相关�
 rds verify paper/ --stage language --code src/ --with-paper  # 一键跑完数值、叙事、版面与代码检查
 rds review --mode challenge                                  # 可选：跳过历史上下文，换个角度审视当前方案
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf
+rds quota --sync-models                                      # 预览模型族自动刷新升级（加 --apply 原子写回）
 rds ops install-cli                                          # 安装或刷新 ~/.local/bin/rds 全局命令
 ```
 
