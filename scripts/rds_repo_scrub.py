@@ -109,7 +109,7 @@ def _tok_concat_hits(pl,ps,base,ss,*,is_test):
   if not buf:return False,[]
   hits.update(span)if(((len(buf) >=2 or he)and _buf_has_secret(buf,is_test=is_test))or(acx==2 and _buf_has_secret(["Authorization: ",*buf],is_test=is_test)and(hits.update(asp)or True)))else None;wa,ps0= (acx!=2)and _is_auth_key("".join(buf)),list(span);buf.clear();span.clear();he=False;return wa,ps0
  try:
-  for t in _tk.generate_tokens(lambda:pl[i]if(i:=next(it,-1)) >=0 else ""):
+  for t in _tk.generate_tokens(lambda:("" if(i:=next(it,-1))<0 else(_rethrow(ValueError("py311_redos"))if(sys.version_info<(3,12)and len(pl[i])>2048 and pl[i].count("\\")>256)else pl[i]))):
    lr=max(lr,t.end[0])
    if t.type in(_tk.STRING,_FS_START):(_flush()if clp else None);clp,sd,plp,pcl,(acx,asp) =False,(0 if clp else sd),False,False,((0,[])if acx==1 else(acx,asp));(((he:=he or("\\" in t.string)),buf.append(_dec_py_str(t.string)),span.extend(_trng(t)))if t.type==_tk.STRING else((q:=t.string.lstrip("fFrRuUbB")),fst.append((q or '"',"r" in t.string[:len(t.string) -len(q)].lower()))))
    elif t.type in(_FS_MID,_FS_END):(fst.pop()if fst else None)if t.type==_FS_END else((q:= (fst[-1]if fst else('"',False))),(he:=he or((not q[1])and "\\" in t.string)),buf.append(_dec_fmid(t.string,q[0],q[1])),span.extend(_trng(t)))

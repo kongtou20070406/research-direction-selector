@@ -215,7 +215,7 @@ def _ast_secret_lines(text,ss,pl,ps,*,is_test,redact_trunc=True):
  return(_unp.scan_auth_assigns(od_,{"is_c":is_c,"mix_n":mn_,"tup_n":tn,"ch_map":cm_,"has_ne":hn_,"runs":_runs,"btv":_btv,"btv_c":btv_c,"apply_ne":_apply_ne,"bo_ck":_bo_ck,"trunc_hit":_trunc_hit,"nfa_hit":_nfa_hit,"span_iv":_span_iv,"hit_ivs":hvs,"is_test":it,"redact_trunc":rt,"dead":dead})or _sc._expand_ivs(list(hvs)))
 def _diag_line_has_secret(body,*,is_test,redact_trunc=True):
  b0,ts=body.rstrip("\r\n"),[]
- try:ts= [t for t in _tk.generate_tokens(io.StringIO(b0).readline)if t.type not in _SKIP_TK]
+ try:ts=[]if(sys.version_info<(3,12)and len(b0)>2048 and b0.count("\\")>256)else[t for t in _tk.generate_tokens(io.StringIO(b0).readline)if t.type not in _SKIP_TK]
  except(_tk.TokenError,IndentationError,ValueError):pass
  ends_c,(pre,suf) =bool(ts and ts[-1].type==_tk.OP and ts[-1].string==":"),_DIAG_WRAP.get(ts[0].string if(ts and ts[0].type==_tk.NAME)else "",("","\n    pass\n"));return res if(res:=next((bool(bh)for c in([b0,pre+b0+suf]if ends_c else[b0])if(bh:=_asl(c,is_test,redact_trunc))is not None),None))is not None else bool(_tok_concat_hits([b0],[0],0,[0],is_test=is_test)[0])
 def _ast_recover(pl,text,ss,ps,*,is_test,redact_trunc=True):
