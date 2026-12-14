@@ -197,6 +197,20 @@ def resolve_active_guard(profile: dict[str, Any] | None = None, *, include_stora
         guard["max_cpu_threads"] = capped
         for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "TORCH_NUM_THREADS", "RDS_MAX_CPU_THREADS"):
             guard["env_overrides"][k] = str(capped)
+    cpu_offload = str(cfg.get("cpu_offload") or "local").strip().lower()
+    if cpu_offload not in ("local", "colab_cpu", "colab_cpu_highmem", "gpuhub"):
+        cpu_offload = "local"
+    cpu_offload_min_sec = max(0, int(cfg.get("cpu_offload_min_sec", 120)))
+    guard["cpu_offload"] = cpu_offload
+    guard["cpu_offload_min_sec"] = cpu_offload_min_sec
+    if cpu_offload == "colab_cpu_highmem":
+        guard["cpu_offload_hint"] = "rds colab submit --gpus CPU_HIGHMEM,CPU --script <script.py> --out-dir <out_dir>"
+    elif cpu_offload == "colab_cpu":
+        guard["cpu_offload_hint"] = "rds colab submit --gpus CPU --script <script.py> --out-dir <out_dir>"
+    elif cpu_offload == "gpuhub":
+        guard["cpu_offload_hint"] = "gpuctl run --gpus 0 --json -- <CMD>"
+    else:
+        guard["cpu_offload_hint"] = ""
     out: dict[str, Any] = {"resources": res, "guard": guard}
     if include_storage:
         try:
@@ -216,9 +230,11 @@ def resolve_active_guard(profile: dict[str, Any] | None = None, *, include_stora
 def format_guard_summary(res: dict[str, Any], guard: dict[str, Any]) -> str:
     gpu_str = f"{guard['gpu_name']} ({guard['gpu_vram_gb']:.1f} GiB -> cap {guard['vram_fraction']:.2f}, reserve >= {guard['min_free_vram_gb']:.0f} GB)" if guard["gpu_vram_gb"] > 0 else "CPU-only"
     ram_str = f"{guard['ram_total_gb']:.1f} GiB (reserve >= {guard['min_free_ram_gb']:.1f} GB)" if guard["ram_total_gb"] > 0 else "unknown"
+    off = str(guard.get("cpu_offload") or "local")
+    off_str = f" | Heavy CPU (>{guard.get('cpu_offload_min_sec', 120)}s) -> {off}" if off != "local" else ""
     return (
         f"CPU {guard['cpu_logical']} threads -> cap {guard['max_cpu_threads']} ({guard['process_priority']}) | "
-        f"RAM {ram_str} | GPU {gpu_str}"
+        f"RAM {ram_str} | GPU {gpu_str}{off_str}"
     )
 
 
@@ -499,6 +515,9 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
                 print(f"  + {s['host']}:gpu{s['gpu_index']} ({s['name']}) usable={s['usable_vram_gb']}GB ~{s['fp16_tflops']}T FP16")
             if isinstance(res.get("gpuhub"), dict):
                 print(f"  > dispatch: {res['gpuhub'].get('dispatch_hint')}")
+            if isinstance(res.get("cpu_offload"), dict):
+                co = res["cpu_offload"]
+                print(f"  > cpu_offload (>{co.get('min_duration_sec', 120)}s): {co.get('dispatch_hint')} ({co.get('local_only_hint')})")
             for c in (res.get("conflicts") or res.get("conflicts_avoided") or [])[:6]:
                 print(f"  ! {c}")
         return 0 if res["ok"] else 1

@@ -28,6 +28,8 @@ STRATEGIES = ("primary-first", "balanced")
 
 RETAIN_TIERS = {"H100", "A100", "G4"}
 
+CPU_TIERS = {"CPU", "CPU_HIGHMEM"}
+
 GPU_RANK = {"H100": 5, "A100": 4, "G4": 3, "L4": 2, "T4": 1}
 
 PRELAUNCH_RETRY_CODE = 74
@@ -87,7 +89,30 @@ GPU_LIMITS = {"H100": (80.0, 989e12, 3.35e12), "A100": (40.0, 312e12, 1.555e12),
               "G4": (48.0, 200e12, 800e9), "L4": (22.5, 121e12, 300e9), "T4": (15.0, 65e12, 300e9)}
 
 # Approximate Google Colab compute-unit burn rate per hour (for cost planning only).
-CU_RATES = {"H100": 15.0, "A100": 8.5, "G4": 5.5, "L4": 3.5, "T4": 1.5, "LOCAL": 0.0}
+CU_RATES = {
+    "H100": 15.0, "A100": 8.5, "G4": 5.5, "L4": 3.5, "T4": 1.5,
+    "CPU_HIGHMEM": 0.5, "CPU": 0.1, "LOCAL": 0.0,
+}
+
+
+def build_colab_alloc_args(session: str, account: str, tier: str, *, high_mem: bool = False) -> list[str]:
+    """Build `colab-pool new` arguments for GPU or CPU tiers (never passes `--gpu` for CPU tiers)."""
+    t = str(tier or "").strip().upper()
+    args = ["new", session, "--if-missing", "--cached", "--account", account, "--allow-other-account"]
+    extra: list[str] = []
+    if t == "CPU_HIGHMEM":
+        extra.append("--high-mem")
+    elif t == "CPU":
+        if high_mem:
+            extra.append("--high-mem")
+    else:
+        extra.extend(["--gpu", t])
+        if high_mem:
+            extra.append("--high-mem")
+    if extra:
+        args.append("--")
+        args.extend(extra)
+    return args
 
 PROOFLINE_FIELDS = {"W_tc_flops", "W_alu_flops", "W_sfu_flops", "Q_hbm_cold_bytes",
                     "Q_l2_reused_bytes", "l2_working_set_bytes", "peak_vram_bytes",
@@ -256,6 +281,16 @@ def _workload_vram(workload):
 
 
 def evaluate_lease_packing(gpu_tier, existing_workloads, candidate_workload, *, live_metrics=None):
+    if gpu_tier in CPU_TIERS:
+        if not existing_workloads:
+            return True, "reused warm idle CPU lease"
+        workloads = [*existing_workloads, candidate_workload]
+        if any(w.get("exclusive") for w in workloads):
+            return False, "CPU lease cannot be shared with an exclusive job"
+        max_conc = 2 if gpu_tier == "CPU_HIGHMEM" else 1
+        if len(workloads) > max_conc:
+            return False, f"CPU lease concurrency cap reached ({max_conc})"
+        return True, f"co-packed on warm {gpu_tier} lease ({len(workloads)}/{max_conc})"
     capacity, _, _ = GPU_LIMITS[gpu_tier]
     candidate_vram = _workload_vram(candidate_workload)
     if not existing_workloads:
@@ -314,9 +349,11 @@ def evaluate_lease_packing(gpu_tier, existing_workloads, candidate_workload, *, 
 
 
 def lease_tier_admits(lease_gpu: str, requested_tiers: list[str], *, pack_high_gpu: bool = True) -> bool:
-    """Allow exact tier match or upward packing onto a higher-or-equal RETAIN_TIERS lease (never downgrade)."""
+    """Allow exact tier match, CPU_HIGHMEM->CPU reuse, or upward GPU packing onto RETAIN_TIERS (strict CPU/GPU isolation)."""
     if lease_gpu in requested_tiers:
         return True
+    if lease_gpu in CPU_TIERS:
+        return lease_gpu == "CPU_HIGHMEM" and "CPU" in requested_tiers
     if not (pack_high_gpu and lease_gpu in RETAIN_TIERS):
         return False
     req_ranks = [GPU_RANK[t] for t in requested_tiers if t in GPU_RANK]
