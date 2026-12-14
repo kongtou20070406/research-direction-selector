@@ -74,6 +74,31 @@ _DEFAULT_GUIDANCE: dict[str, tuple[str, str, str]] = {
         "Move any new quantitative measurement out of Conclusion into Experiments/Tables, or remove it from Conclusion.",
         "Ensure every numeric claim in Conclusion traces directly to an earlier Results table or body section.",
     ),
+    "NARR-PAREN-SEMICOLON-STUFF": (
+        "in_place",
+        "Unpack semicolon-separated parenthetical clauses into plain prose sentences or move detailed breakdowns to a Table/Appendix.",
+        "Preserve multi-citations, mathematical shorthand, sample size n, 95% CIs, and negative/failure boundaries.",
+    ),
+    "NARR-PAREN-PARA-STACK": (
+        "in_place",
+        "Keep at most 1-2 essential inline parentheticals per paragraph; promote defensive qualifiers and side-by-side numbers into sentences or tables.",
+        "Preserve acronym definitions, cross-references, citations, n, 95% CIs, and failure boundaries.",
+    ),
+    "NARR-PAREN-DENSE-BODY": (
+        "in_place",
+        "Reduce document-wide explanatory parenthetical density below 15/1k word-units by promoting parenthetical clauses into direct prose or Appendix tables.",
+        "Preserve mathematical shorthand, multi-citations, acronym definitions, sample size n, 95% CIs, and negative/failure boundaries.",
+    ),
+    "NARR-PROSE-SPEC-CLUTTER": (
+        "experiments",
+        "Move software pins, GPU SKUs, tensor-shape stacks, and per-run win/loss tallies to Experimental Setup, Implementation Details, or Appendix tables; keep only the decisive contrast in prose.",
+        "Never remove sample size n, key 95% CIs, negative results, failure boundaries, or conditions needed to interpret a comparison.",
+    ),
+    "NARR-CONTRIB-BOUNDARY-HEADLINE": (
+        "introduction",
+        "If the lead-in says contributions, retitle the bullet around the positive mechanism or reframe the list as findings/observations; keep the boundary in the item body.",
+        "If the thesis diagnoses prior methods, preserve that diagnosis and its evidence; do not delete the failure mode or operating boundary.",
+    ),
 }
 
 
@@ -122,7 +147,23 @@ _CANONICAL_ISSUE_GROUPS: dict[str, str] = {
     "RHET-EVASIVE-SPIN": "evasive_spin",
     "RHET-UNSUPPORTED-SIGNIFICANT": "unsupported_significance",
     "OVERCLAIM-UNQUALIFIED": "unqualified_overclaim",
+    "NARR-PAREN-DENSE-BODY": "body_parenthetical_density",
+    "NARR-PAREN-SEMICOLON-STUFF": "body_parenthetical_density",
+    "NARR-PAREN-PARA-STACK": "body_parenthetical_density",
+    "NARR-NESTED-BRACKETS": "body_parenthetical_density",
+    "NARR-PAREN-BOMB": "body_parenthetical_density",
+    "NARR-PROSE-CLUTTER": "prose_clutter",
+    "NARR-PROSE-SPEC-CLUTTER": "prose_clutter",
+    "NARR-CONTRIB-BOUNDARY-HEADLINE": "contrib_boundary_headline",
 }
+_EXACT_SPAN_MERGE_GROUPS = frozenset({"body_parenthetical_density", "prose_clutter", "contrib_boundary_headline"})
+_SPECIFIC_DEDUPE_CODES = frozenset({
+    "NARR-PAREN-DENSE-BODY",
+    "NARR-PAREN-SEMICOLON-STUFF",
+    "NARR-PAREN-PARA-STACK",
+    "NARR-PROSE-SPEC-CLUTTER",
+    "NARR-CONTRIB-BOUNDARY-HEADLINE",
+})
 _SEV_RANK = {"nit": 0, "info": 0, "warn": 1, "warning": 1, "error": 2, "blocker": 3}
 _BOILERPLATE_TOKS = frozenset({
     "line", "warn", "warning", "error", "replace", "rewrite", "buzzword", "break", "passage",
@@ -186,17 +227,19 @@ def dedupe_cross_checker_diagnostics(
             if m_grp != grp:
                 continue
             cross_src = src not in m_srcs
-            # Never merge distinct codes from the same checker; never merge across explicit different locations.
-            if not cross_src and code not in m_codes:
+            same_exact_span = bool(loc and m_loc and loc == m_loc)
+            # Merge distinct codes from the same checker ONLY on identical exact spans within exact-span merge groups.
+            if not cross_src and code not in m_codes and not (same_exact_span and grp in _EXACT_SPAN_MERGE_GROUPS):
                 continue
             if loc and m_loc and loc != m_loc:
                 continue
-            if not loc or not m_loc:
+            if not same_exact_span and (not loc or not m_loc):
                 if not cross_src:
                     continue
             has_tok_overlap = bool(toks and m_toks and (toks & m_toks))
             is_summary_group = grp in ("abstract_density", "caption_density") and cross_src
-            if has_tok_overlap or is_summary_group:
+            exact_group_match = same_exact_span and grp in _EXACT_SPAN_MERGE_GROUPS
+            if has_tok_overlap or is_summary_group or exact_group_match:
                 match_idx = idx
                 break
         if match_idx is None:
@@ -209,13 +252,25 @@ def dedupe_cross_checker_diagnostics(
             codes = list(prev.get("merged_codes") or [prev["code"]])
             if code not in codes:
                 codes.append(code)
-            prev_rank = (_SEV_RANK.get(str(prev.get("severity", "")).lower(), 1), len(str(prev.get("rewrite_move") or "")))
-            cur_rank = (_SEV_RANK.get(str(item.get("severity", "")).lower(), 1), len(str(item.get("rewrite_move") or "")))
+            prev_rank = (
+                _SEV_RANK.get(str(prev.get("severity", "")).lower(), 1),
+                1 if str(prev.get("code")) in _SPECIFIC_DEDUPE_CODES else 0,
+                len(str(prev.get("rewrite_move") or "")) + len(str(prev.get("guardrail") or "")),
+            )
+            cur_rank = (
+                _SEV_RANK.get(str(item.get("severity", "")).lower(), 1),
+                1 if str(item.get("code")) in _SPECIFIC_DEDUPE_CODES else 0,
+                len(str(item.get("rewrite_move") or "")) + len(str(item.get("guardrail") or "")),
+            )
             if cur_rank > prev_rank:
                 winner = dict(item)
                 winner["merged_codes"] = codes
                 if not winner.get("location") and prev.get("location"):
                     winner["location"] = prev["location"]
+                if not winner.get("rewrite_move") and prev.get("rewrite_move"):
+                    winner["rewrite_move"] = prev["rewrite_move"]
+                if not winner.get("guardrail") and prev.get("guardrail"):
+                    winner["guardrail"] = prev["guardrail"]
                 merged_rows[match_idx] = winner
             else:
                 prev["merged_codes"] = codes

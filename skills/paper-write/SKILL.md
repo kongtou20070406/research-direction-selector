@@ -25,7 +25,7 @@ Before LaTeX or figures, submit one bilingual (ZH + EN) blueprint ([method-story
 
 Read [writing-craft.md](references/writing-craft.md) and [pre-llm-specimens.md](references/pre-llm-specimens.md); before drafting each section, pull its compact one-shot card via `rds brief <abstract|intro|method|experiments|conclusion|figure1>`. Draft English as the sole authoritative `.tex` source (generate a collapsible ZH/EN review HTML anytime via `rds bilingual <paper_dir>`); defer page squeezing to Stage 3.
 - Express tension via incompatible predictions and observed evidence in restrained academic prose; exclude blog/lecture tone, staged dialogue, promotional badges, and result ledgers.
-- Keep the abstract selective (no numeric quota); let the conclusion state the supported resolution and residual boundary without replaying the abstract.
+- Keep the abstract selective (no numeric quota); let the conclusion state the resolution and residual boundary without replaying the abstract. Keep body parens `< 15/1k`, route spec inventories to Setup/Appendix, and check `contributions` vs `findings` lead-ins ([gates-and-freeze.md](references/gates-and-freeze.md)).
 - Run `rds verify --json` and `rds fig joint --paper <tex> --pdf <paper.pdf> --page 1`, then inspect every compiled main-body page.
 
 ## Stage 2 — Automated Tiered Loop & Rollback (Max 2 Rounds/Tier)

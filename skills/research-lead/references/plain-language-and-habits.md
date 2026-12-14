@@ -146,3 +146,8 @@ Plain language cuts **engineering noise** (terminal logs, retries, path hunting,
 | 26 | `flag / flagged` for data | `mark(ed)` |
 | 27 | `put into context` | `serves as a reference for` |
 | + | foreign connectives (`Ideally,`, `Nor ...`, `likewise`, `is not free`, `empirical question`, `As a direct corollary`) | `Intuitively`, `It also does not`, `Moreover,`, `requires additional`, `we test whether`, `Based on Proposition ...` |
+
+## 4. Source-Framing & Anti-Flip-Flop Discipline
+
+- **Read exact lead-in before critiquing**: Before recommending a rewrite of any manuscript section, list headline, or experimental conclusion, inspect the exact lead-in sentence and surrounding paragraph on disk (e.g., verify whether an Introduction list is framed as `contributions` vs `findings` / `observations` / `takeaways`).
+- **Clinical updates only**: When a user corrects framing or points to missed context, report only the verified delta, the revised judgment, and any residual risk. Do not reverse an evidence-backed technical stance without new data, and do not pad corrections with flattering agreement.

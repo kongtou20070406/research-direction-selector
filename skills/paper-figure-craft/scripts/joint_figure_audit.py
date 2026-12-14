@@ -23,6 +23,10 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+from figure_eye_flow import check_manifest_eye_flow  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:3425/v1/chat/completions"
@@ -227,6 +231,9 @@ def check_manifest_prose_sync(
 
     # 3. Figure-1 hook contract & optional narrative role + evaluative badge audit
     diagnostics: list[dict[str, Any]] = []
+    for ef_diag in check_manifest_eye_flow(manifest):
+        warnings.append(f"{ef_diag['code']}: {ef_diag['observed']} -> {ef_diag['rewrite_move']}")
+        diagnostics.append(ef_diag)
     role = str(manifest.get("role") or "").strip().lower()
     if role and role not in VALID_FIGURE_ROLES:
         msg = f"MANIFEST_INVALID_ROLE: role={role!r} not in {sorted(VALID_FIGURE_ROLES)}"

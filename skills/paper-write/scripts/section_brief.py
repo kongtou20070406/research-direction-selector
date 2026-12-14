@@ -31,6 +31,7 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "1. Sentence 1-2: state the concrete unresolved difficulty or mismatch directly (no 'In recent years').",
             "2. Middle: name the single operation and the exact variable/property it changes in plain English.",
             "3. End: report only 1-3 decisive measurements (or 0 for theory/analysis papers) plus scope/boundary; STOP without trailing ', demonstrating/highlighting...' commentary.",
+            "4. Layering: keep the problem, mechanism, scope, and 1-3 decisive results in the Abstract; leave version pins, hardware SKUs, tensor stacks, and per-run tallies to Setup/Results.",
         ],
         "ceilings": "120-210 words | 0-3 decisive result scalars (never a 10+ number scorecard) | 0 blog prompts | 0 participial commentary tails.",
         "good_exemplar": (
@@ -52,6 +53,8 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "1. Open with a concrete phenomenon or sharp contradiction between two expectations—never generic field history.",
             "2. Show the smallest controlled contrast establishing why existing approaches fail before naming your method.",
             "3. Summarize the method in plain operational terms (<= 2 new acronyms total), explicitly cite Figure~\\ref{fig:1} in prose, and replace rigid 'First/Second/Third' contribution templates with 2-3 specific findings or design consequences.",
+            "4. Layering: keep the unresolved discrepancy and smallest motivating contrast in the Introduction; move full leaderboards and implementation inventories to Experiments/Setup.",
+            "5. Contributions vs findings: read the exact lead-in before the list. Use contribution headlines only for contributions; findings/observations/takeaways may legitimately headline a ranking reversal, failure mode, or operating boundary.",
         ],
         "ceilings": "<= 2 newly coined acronyms | 0 'In recent years' clichés | 0 full test leaderboards | 0 staged blog questions | 0 meta-audit jargon ('falsifiable boundary', 'discriminating control') in prose.",
         "good_exemplar": (
@@ -70,6 +73,7 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "1. Walk the input-to-output data flow in plain natural language first; use concrete tensor/operator subjects ('Three Gauss-Newton steps project z onto U_r', not 'Our framework facilitates...').",
             "2. Put only 1-3 defining equations in standalone display blocks without coined equation titles, unpacking symbols immediately underneath.",
             "3. State explicit assumptions, preconditions, and the regime where the mechanism is expected to fail; keep final benchmark scorecards out of Method.",
+            "4. Layering: keep definitions, assumptions, and data flow in Method; move software pins, GPU SKUs, tensor-shape stacks, and reproducibility details to Setup/Implementation Details/Appendix.",
         ],
         "ceilings": ">= 80% of sentences free of inline math | 1-3 standalone display equations | 0 raw code tokens (`grad_accum`, `block_xy`) | 0 test-set scoreboards.",
         "good_exemplar": (
@@ -88,6 +92,7 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "1. Organize each subsection around one discriminating question (Question -> Matched Control -> Finding -> Mechanism Interpretation -> Exception/Failure).",
             "2. Let tables carry COMPLETE verified grids (all tasks including negative/failure regimes, 3-seed mean, CI/std, sample size n, per-checkpoint heterogeneity, arrows); prose states ONLY the decisive contrast and explicitly cites Table~\\ref{tab:main} so brevity NEVER drops verifiable numbers.",
             "3. Report negative regimes, baseline wins, and cross-zero CIs plainly without evasive spin ('slightly lower yet competitive'); pair 'significantly' strictly with p < 0.05 / non-overlapping 95% CI.",
+            "4. Layering: let prose interpret decisive contrasts while tables carry complete grids, sample sizes, CIs, and negative/failure boundaries; keep versions, hardware, and run tallies in Setup.",
         ],
         "ceilings": "Never recite >= 4 cells from the same table row | 0 unsupported 'significantly' | 0 evasive spin | separate Main Results from Ablations.",
         "good_exemplar": (
@@ -124,6 +129,7 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "1. Lock `figure_manifest.json` FIRST: set `role` strictly to one of `motivation | mechanism | evidence | boundary | reference`, assign 1 dominant visual Hero (`>= 45-55%` area, e.g., left 55% 3D manifold / spatial scene + right 45% two stacked quantitative controls), and lock `hero_medium` (`3d_manifold | spatial_scene | real_rgb | comparative_field`).",
             "2. Encode contrast via physical geometry, directional LightSource 3D shading (`shade_surface_3d`), elevation drop-lines, and value-saturation hierarchy (muted cool gray baselines vs 1 focal hue)—delete floating prose callout boxes and BEST/=Oracle stickers.",
             "3. Draft caption <= 60 words and <= 3 non-panel parentheses: 1 bold takeaway + minimal panel reading guide, zero bar recitation or hardware shorthand.",
+            "4. Eye-flow: declare `eye_flow` (`ltr | ttb | z_pattern | hero_left_stack_right`) and `reading_path` (`entry -> mechanism -> payoff`) in `figure_manifest.json` before drawing so panel labels, centers, and primary arrows match.",
         ],
         "ceilings": "Hero area >= 45% | locked `hero_medium` | caption <= 60w, <= 3 parens | 0 BEST/SOTA/=Oracle spam | font >= 7.0 pt | 3-tier stroke ladder.",
         "good_exemplar": (
