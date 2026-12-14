@@ -1589,6 +1589,79 @@ def test_v74_astra_v73_all_closures(tmp_path):
         assert ops[1] < ops[0] * 2.35, f"non-linear combined pyast+pyarg {kind} work count: {ops}"
 
 
+def test_v75_astra_v74_all_15_closures(tmp_path):
+    # All 15 Astra v74 reproducers (9 FPs, 1 BoolOp O(N^2), 5 Precisions)
+    hdr = f"from argparse import {_P}\np = {_P}(); p.{_AA}('--foo', default='ok')\nargs = p.{_PA}([])\nns = dict\n"
+    r = tmp_path / "v75"
+    # #1: match refutable pattern capture survives failed guard -> 0 FP
+    _wr(r / "pos_01_match_cap_guard.py", hdr + "match (globals, 0):\n    case (ns, 0) if not ns:\n        pass\n    case _:\n        print(ns()['args'].foo)\n")
+    # #2: except ... as globals: break still runs implicit delete restoring builtin -> 0 FP
+    _wr(r / "pos_02_exc_brk_del.py", hdr + "globals = dict\nwhile True:\n    try:\n        raise ValueError\n    except ValueError as globals:\n        break\nprint(globals()['args'].foo)\n")
+    # #3: conditional rebind of builtin `globals` disables definite-truthy shortcut -> 0 FP
+    _wr(r / "pos_03_cond_globals.py", hdr + "ns = globals\nflag = False\nglobals = globals if flag else None\nglobals and (ns := dict)\nprint(ns()['args'].foo)\n")
+    # #4: value-less annotated subscript target still evaluates subscript -> 0 FP
+    _wr(r / "pos_04_ann_sub.py", hdr + "box = {}\nbox[globals()['args'].foo]: int\n")
+    # #5: 33-level nested literal starred RHS keeps alias -> 0 FP
+    rhs33 = "[globals, 0]"
+    for _ in range(33):
+        rhs33 = f"[*{rhs33}]"
+    _wr(r / "pos_05_star33.py", hdr + f"ns, other = {rhs33}\nprint(ns()['args'].foo)\n")
+    # #6: nested comprehension iter variable carries alias -> 0 FP
+    _wr(r / "pos_06_comp_iter_alias.py", hdr + "[[(ns := getter) for j in (0,)] for getter in (globals,)]\nprint(ns()['args'].foo)\n")
+    _wr(r / "pos_06b_comp_direct_iter.py", hdr + "[getter()['args'].foo for getter in (globals,)]\n")
+    _wr(r / "pos_06c_for_iter_alias.py", hdr + "for getter in (globals,):\n    print(getter()['args'].foo)\n")
+    # #7: class body `global globals` skips outer parameter -> 0 FP
+    _wr(r / "pos_07_cls_global.py", hdr + "def outer(globals=None):\n    class C:\n        global globals\n        value = globals()['args'].foo\n    return C.value\nprint(outer())\n")
+    _wr(r / "pos_07b_cls_global_locals.py", f"from argparse import {_P}\ndef outer(locals=None):\n    class C:\n        global locals\n        here = locals\n        def cli(self, ns=here):\n            p = {_P}(); p.{_AA}('--foo', default='ok')\n            args = p.{_PA}([])\n            print(ns()['args'].foo)\n    C().cli()\nouter()\n")
+    # #8: nested function `_pt` does NOT trust outer closure builtin `list` -> 0 FP
+    _wr(r / "pos_08_closure_unbound.py", f"from argparse import {_P}\ndef outer():\n    def cli():\n        p = {_P}(); p.{_AA}('--foo', default='ok')\n        args = p.{_PA}([])\n        ns = dict\n        while True:\n            try:\n                ns = locals\n                tmp = list\n                ns = dict\n            finally:\n                break\n        print(ns()['args'].foo)\n    cli()\n    list = ()\nouter()\n")
+    # #9: prior except type expression side-effect propagates to next handler -> 0 FP
+    _wr(r / "pos_09_exc_type_se.py", hdr + "try:\n    raise TypeError\nexcept ((ns := globals) and ValueError):\n    pass\nexcept TypeError:\n    print(ns()['args'].foo)\n")
+    # #11-#15 (all MUST flag `--foo`):
+    _wr(r / "neg_11a_if_clear.py", hdr + "from types import SimpleNamespace\nif True:\n    args = SimpleNamespace(foo=1)\nprint(args.foo)\n")
+    _wr(r / "neg_11b_match_clear.py", hdr + "from types import SimpleNamespace\nmatch 0:\n    case _:\n        args = SimpleNamespace(foo=1)\nprint(args.foo)\n")
+    _wr(r / "neg_12_nested_star_call.py", hdr + "print(vars(*(object, *())))\n")
+    _wr(r / "neg_13_true_cmp_walrus.py", hdr + "from types import SimpleNamespace\n1 == 1 == (args := SimpleNamespace(foo=1))\nprint(args.foo)\n")
+    _wr(r / "neg_14_nested_dead_comp.py", hdr + "def read():\n    False and [args.foo for _ in (0,)]\nread()\n")
+    _wr(r / "neg_14b_nested_dead_if.py", hdr + "def read():\n    if False:\n        [args.foo for _ in (0,)]\nread()\n")
+    _wr(r / "neg_15_future_fn_ann.py", "from __future__ import annotations\n" + hdr + "def read(x: args.foo):\n    pass\n")
+    got = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert got == [
+        ("neg_11a_if_clear.py", "foo"),
+        ("neg_11b_match_clear.py", "foo"),
+        ("neg_12_nested_star_call.py", "foo"),
+        ("neg_13_true_cmp_walrus.py", "foo"),
+        ("neg_14_nested_dead_comp.py", "foo"),
+        ("neg_14b_nested_dead_if.py", "foo"),
+        ("neg_15_future_fn_ann.py", "foo"),
+    ], got
+    # #10: BoolOp O(N) deterministic combined pyast+pyarg work count
+    import sys
+    from pathlib import Path as _Path
+    sdir = _Path(au.__file__).resolve().parent
+    tracked = {str(sdir / "rds_repo_pyast.py").lower(), str(sdir / "rds_repo_pyarg.py").lower()}
+    ops = []
+    for n in (100, 200):
+        rd = tmp_path / f"sc_v75_boolop_{n}"
+        names = [f"a{i}" for i in range(n)]
+        br = "(" + ",".join(f"({a} := 0)" for a in names) + ")"
+        src = hdr + "flag = True\n" + " = ".join(names) + " = args\n" + f"({br} if flag else {br})" + " and flag" * n + "\n"
+        _wr(rd / "m.py", src)
+        cnt = [0]
+        def _tr(frame, event, arg):
+            if event == "line" and frame.f_code.co_filename.lower() in tracked:
+                cnt[0] += 1
+            return _tr
+        sys.settrace(_tr)
+        try:
+            c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+        finally:
+            sys.settrace(None)
+        ops.append(cnt[0])
+        assert len(c_) == 1, (n, c_)
+    assert ops[1] < ops[0] * 2.35, f"non-linear BoolOp work count: {ops}"
+
+
 
 
 
