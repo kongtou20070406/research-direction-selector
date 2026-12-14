@@ -444,7 +444,7 @@ def _cmd_verify(rest: list[str]) -> int:
         ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}),
         ("--with-paper", {"action": "store_true"}), ("--no-sorry", {"action": "store_true"}),
         ("--ratchet", {"type": Path, "default": None}), ("--save-ratchet", {"type": Path, "default": None}),
-        ("--dry-run", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}), ("--ai", {"action": "store_true"}),
+        ("--dry-run", {"action": "store_true"}), ("--compact", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}), ("--ai", {"action": "store_true"}),
     ):
         ap.add_argument(flg, **kw)
     raw_json = any(tok in ("--json", "--ai") for tok in rest)
@@ -531,7 +531,9 @@ def _cmd_verify(rest: list[str]) -> int:
         "paper_dir": str(paper_target) if paper_target else None,
         "checks_run": checks_run, "errors": errors, "warnings": warnings, "code_audit": code_audit_info,
     })
-    if want_json:
+    if args.compact:
+        _load_skill("paper-write", "paper_subagent_pack").emit_verify_compact(payload, paper_dir=paper_target, root=root, want_json=want_json)
+    elif want_json:
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     else:
         print(f"RDS VERIFY [{'PASS' if payload['ok'] else 'FAIL'}] checks={','.join(checks_run) or 'none'} errors={len(payload['errors'])} warnings={len(payload['warnings'])}")

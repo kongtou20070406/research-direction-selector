@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -173,11 +174,57 @@ def format_brief_markdown(payload: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Emit compact pre-write One-Shot Section Craft Cards grounded in pre-2023 classics.")
-    ap.add_argument("section", nargs="?", default="all", help="Section: abstract|intro|method|experiments|conclusion|figure1|all")
+    ap = argparse.ArgumentParser(description="Emit pre-write One-Shot Section Cards, subagent section work-packets, or cross-window handoff cards.")
+    ap.add_argument("section", nargs="?", default="all", help="Section: abstract|intro|method|experiments|analysis|conclusion|figure1|all|<slug>")
     ap.add_argument("--venue", default="icml", help="Target venue tradition (icml|neurips|iclr|acl|cvpr|mlsys|nature)")
+    ap.add_argument("--paper", type=Path, default=None, help="Manuscript directory to pack a self-contained subagent section work-packet")
+    ap.add_argument("--all-dirty", action="store_true", help="With --paper, pack one work-packet per dirty section into --out dir (default <paper>/.rds/packets)")
+    ap.add_argument("--handoff", type=Path, default=None, help="Emit a <=40-line cross-window Manuscript Handoff Card for <paper_dir>")
+    ap.add_argument("--ratchet", type=Path, default=None, help="Optional prose_ratchet baseline JSON path to embed in packet/handoff")
+    ap.add_argument("--review-summary", type=Path, default=None, help="Optional panel_summary.json path to scope review blockers into packet/handoff")
+    ap.add_argument("--out", type=Path, default=None, help="Output file path (or directory for --all-dirty)")
+    ap.add_argument("--max-chars", type=int, default=16000, help="Hard character cap for generated section work-packet (default 16000)")
     ap.add_argument("--json", action="store_true", help="Emit JSON payload")
     args = ap.parse_args(argv)
+    if args.handoff is not None:
+        import paper_subagent_pack as psp
+        res = psp.build_handoff_card(args.handoff, ratchet_path=args.ratchet, review_summary=args.review_summary, out_path=args.out)
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else res["card_md"], end="" if not args.json else "\n")
+        return 0 if res.get("ok") else 1
+    if args.paper is not None:
+        import paper_subagent_pack as psp
+        if args.all_dirty:
+            info = psp.list_dirty_sections(args.paper)
+            out_dir = args.out or (args.paper.resolve() / ".rds" / "packets")
+            packed = []
+            for ds in info["dirty_sections"]:
+                r = psp.build_section_packet(
+                    args.paper, ds["key"], venue=args.venue, ratchet_path=args.ratchet,
+                    review_summary=args.review_summary, out_path=out_dir / f"{ds['key']}.md", max_chars=args.max_chars,
+                )
+                packed.append({k: v for k, v in r.items() if k != "packet_md"})
+            summary = {"ok": True, "paper_dir": str(args.paper.resolve()), "parallel_batch": info["parallel_batch"], "serial_queue": info["serial_queue"], "packets": packed}
+            if args.json:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            else:
+                print(f"PACKED {len(packed)} dirty section(s) -> {out_dir} | parallel=[{','.join(info['parallel_batch']) or '-'}] serial=[{','.join(info['serial_queue']) or '-'}]")
+                for p in packed:
+                    print(f"  - {p['section']} ({p['file']}:L{p['line_range'][0]}-{p['line_range'][1]}, {p['packet_chars']} chars, diags={p['diagnostic_count']}) -> {p['out_path']}")
+            return 0
+        res = psp.build_section_packet(
+            args.paper, args.section, venue=args.venue, ratchet_path=args.ratchet,
+            review_summary=args.review_summary, out_path=args.out, max_chars=args.max_chars,
+        )
+        if not res.get("ok"):
+            print(f"section_brief: {res.get('error')}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({k: v for k, v in res.items() if (args.out is None or k != "packet_md")}, ensure_ascii=False, indent=2))
+        elif args.out is not None:
+            print(f"PACKET_WRITTEN section={res['section']} file={res['file']}:L{res['line_range'][0]}-{res['line_range'][1]} parallel_safe={res['parallel_safe']} chars={res['packet_chars']} diags={res['diagnostic_count']} -> {res['out_path']}")
+        else:
+            print(res["packet_md"], end="")
+        return 0
     try:
         payload = build_brief(args.section, venue=args.venue)
     except ValueError as exc:
