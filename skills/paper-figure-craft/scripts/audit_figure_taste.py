@@ -15,6 +15,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 import figure_views  # noqa: E402
+from figure_eye_flow import check_manifest_eye_flow  # noqa: E402
 
 # Lazy-loaded heavy image/PDF deps so `--help` and pure source audits start ~4x faster.
 np: Any = None
@@ -779,7 +780,7 @@ def _detect_pdf_text_occlusion(sib_pdf: Path | None, arr: Any) -> list[str]:
     return issues
 
 
-def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False, views_dir: str | Path | None = None) -> dict[str, Any]:
+def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False, views_dir: str | Path | None = None, manifest_path: str | Path | None = None) -> dict[str, Any]:
     """Run deterministic physical & contract defect checks on a figure PNG + optional source."""
     img_p = Path(image_path)
     src_p = Path(source_path) if source_path else next((c for ext in (".py", ".tex", ".svg", ".html") if (c := img_p.with_suffix(ext)).is_file()), None)
@@ -813,14 +814,24 @@ def audit_figure(image_path: str | Path, source_path: str | Path | None = None, 
             warnings.append(f"too_many_hue_families: {cstats['hue_families']} hue families (> 3 target; trim palette)")
         if cstats["earthy_share"] > 0.05:
             warnings.append(f"earthy_cast: earthy_share={cstats['earthy_share']:.2f} (> 0.05 target)")
+    eye_flow_diags: list[dict[str, str]] = []
+    if manifest_path is not None:
+        mp = Path(manifest_path)
+        mdata = json.loads(mp.read_text(encoding="utf-8-sig"))
+        for entry in (mdata if isinstance(mdata, list) else [mdata]):
+            if isinstance(entry, dict):
+                eye_flow_diags.extend(check_manifest_eye_flow(entry, location=f"{mp.name}:panels"))
+        for ef in eye_flow_diags:
+            warnings.append(f"{ef['code']}: {ef['observed']} -> {ef['rewrite_move']}")
     views_info = figure_views.emit_diagnostic_views(img_p, views_dir) if views_dir else None
-    return {"image": str(img_p), "source": str(src_p) if src_p else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "views": views_info, "metrics": {**px_metrics, **cstats, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8], "pdf_byte_issues": len(pdf_byte_issues)}}
+    return {"image": str(img_p), "source": str(src_p) if src_p else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "diagnostics": eye_flow_diags, "views": views_info, "metrics": {**px_metrics, **cstats, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8], "pdf_byte_issues": len(pdf_byte_issues)}}
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Deterministic physical & contract defect gate for publication figures.")
     p.add_argument("images", nargs="+")
     p.add_argument("--source", default=None)
+    p.add_argument("--manifest", type=Path, default=None, help="Optional figure_manifest.json for 0-token eye-flow verification.")
     p.add_argument("--kind", choices=("auto", "diagram", "plot", "reference"), default="auto")
     p.add_argument("--topology-spec", default="")
     p.add_argument("--allow-cjk", action="store_true", help="Allow OS CJK fonts inside sibling PDF (for Chinese figures)")
@@ -829,7 +840,7 @@ def main() -> None:
     p.add_argument("--json-out", default=None)
     args = p.parse_args()
     stages = [s.strip() for s in args.topology_spec.split(",") if s.strip()] if args.topology_spec else None
-    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages, allow_cjk=args.allow_cjk, views_dir=args.views) for im in args.images]
+    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages, allow_cjk=args.allow_cjk, views_dir=args.views, manifest_path=args.manifest) for im in args.images]
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if args.json_stdout:

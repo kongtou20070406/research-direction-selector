@@ -25,7 +25,17 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import latex_text  # noqa: E402
+import paper_body_hygiene as pbh  # noqa: E402
 import paper_numeric_profile as pnp  # noqa: E402
+
+_mask_math_preserve = pbh.mask_math_preserve
+_extract_body_paragraphs = pbh.extract_body_paragraphs
+_scan_parentheticals = pbh.scan_parentheticals
+_paren_kind = pbh.paren_kind
+_is_multi_citation_paren = pbh.is_multi_citation_paren
+_profile_body_parentheticals = pbh.profile_body_parentheticals
+_spec_clutter_hits = pbh.spec_clutter_hits
+_contribution_boundary_hits = pbh.contribution_boundary_hits
 
 _AMBIGUOUS_ACRONYMS = frozenset({"LR", "CE", "CI", "EM", "HT", "ZS", "KL", "RL", "LM", "QA", "KD", "PE"})
 _SECTION_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}")
@@ -183,6 +193,8 @@ def check_narrative_texts(
 
     combined_clean = "\n\n".join(latex_text.strip_tex_comments(t) for _, t in file_texts)
     main_body, _ = _split_main_and_appendix(combined_clean)
+    body_by_file = [(rel, pbh.extract_body_paragraphs(raw, rel)) for rel, raw in file_texts]
+    main_body_paragraphs = [p for _, ps in body_by_file for p in ps if not p["in_appendix"]]
 
     # 1. Runaway captions (objective error) + caption-vs-term drift
     deprecated_terms: list[tuple[str, str]] = []
@@ -277,7 +289,7 @@ def check_narrative_texts(
         _emit(warnings, "CONCEPT-TITLECASE-COINAGE", f"{len(coinages)} coined framework names (>4): {', '.join(sorted(coinages)[:6])}")
 
     # 4. Per-file prose, abstract, overclaim, contribution & math-first checks
-    for rel, raw in file_texts:
+    for (rel, raw), (_, body_paragraphs) in zip(file_texts, body_by_file):
         clean = latex_text.strip_tex_comments(raw)
         prose_tex = _strip_tables_and_math(clean)
         # Remove \ref{...}(b) panel sub-references before nested-paren check
@@ -298,10 +310,27 @@ def check_narrative_texts(
             if s.endswith(("?", "？")) and len(_CHECKLIST_NEG_RE.findall(s)) >= 3:
                 _emit(warnings, "NARR-CHECKLIST-QUESTION", f"{rel}: question packs >=3 negative/zero constraints into a checklist sentence: {s[:100]}")
 
-        if _NESTED_PAREN_RE.search(prose_plain):
-            _emit(warnings, "NARR-NESTED-BRACKETS", f"{rel}: nested parentheticals in prose; split into plain sentences")
-        if _PAREN_CLAUSE_RE.search(prose_plain):
-            _emit(warnings, "NARR-PAREN-BOMB", f"{rel}: parenthetical clause >140 chars; promote to a standalone sentence")
+        for para in body_paragraphs:
+            if para["in_appendix"]:
+                continue
+            clutter_parens: list[dict[str, Any]] = []
+            for paren in pbh.scan_parentheticals(para["text"]):
+                if pbh.paren_kind(paren["inner"]) != "clutter" or pbh.is_multi_citation_paren(paren["inner"]):
+                    continue
+                clutter_parens.append(paren)
+                ploc = f"{para['location']}#paren:{paren['start']}-{paren['end']}"
+                if paren["nested"]:
+                    obs = f"nested parenthetical: {paren['inner'][:80]}"
+                    _emit(warnings, "NARR-NESTED-BRACKETS", f"{ploc}: {obs}", diag=pnp.make_diagnostic("NARR-NESTED-BRACKETS", "warning", obs, location=ploc))
+                if len(paren["inner"]) >= 140:
+                    obs = f"parenthetical clause >140 chars: {paren['inner'][:80]}"
+                    _emit(warnings, "NARR-PAREN-BOMB", f"{ploc}: {obs}", diag=pnp.make_diagnostic("NARR-PAREN-BOMB", "warning", obs, location=ploc))
+                if pbh.is_semicolon_stuffed(paren["inner"]):
+                    obs = f"semicolon-stuffed parenthetical: {paren['inner'][:85]}"
+                    _emit(warnings, "NARR-PAREN-SEMICOLON-STUFF", f"{ploc}: {obs}", diag=pnp.make_diagnostic("NARR-PAREN-SEMICOLON-STUFF", "warning", obs, location=ploc))
+            if len(clutter_parens) >= 4:
+                obs = f"paragraph stacks {len(clutter_parens)} explanatory parentheticals: {para['text'][:75]}"
+                _emit(warnings, "NARR-PAREN-PARA-STACK", f"{para['location']}: {obs}", diag=pnp.make_diagnostic("NARR-PAREN-PARA-STACK", "warning", obs, location=para["location"]))
         if _TOC_FILLER_RE.search(prose_plain):
             _emit(warnings, "STORY-TOC-CONTRIB-HEADER", f"{rel}: generic paper-organization roadmap filler")
         for bad_zh, prefer in _ZH_LITERAL_TERMS:
@@ -380,25 +409,27 @@ def check_narrative_texts(
                 f"{rel}: raw code/version tokens in running prose ({', '.join(samples)}); use normal academic prose instead of monospace identifiers",
             )
 
-        # Prose breathing check (empirically calibrated on 8 pre-2023 classics: 0% FP)
-        for para in re.split(r"\n\s*\n", prose_no_ref):
-            p_tex = para.strip()
-            if len(p_tex) < 200 or "\\caption" in p_tex or "\\begin{" in p_tex:
+        # Prose breathing & engineering spec-clutter checks (main-body paragraphs only)
+        for para in body_paragraphs:
+            if para["in_appendix"]:
                 continue
-            p_plain = latex_text.latex_to_text(latex_text.strip_cites(p_tex))
-            p_no_pan = _PANEL_PAREN_RE.sub(" ", p_plain)
-            p_pars = len(_CAP_PAREN_RE.findall(p_no_pan))
+            p_plain, p_tex = para["text"], para["tex"]
+            p_pars = len(_CAP_PAREN_RE.findall(_PANEL_PAREN_RE.sub(" ", p_plain)))
             bold_bursts = len(re.findall(r"\\textbf\{[^}]{2,35}\}\s*[:：]", p_tex))
             sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", p_plain) if len(x.split()) >= 5]
             avg_wps = (sum(len(x.split()) for x in sents) / len(sents)) if len(sents) >= 3 else 0.0
             if p_pars >= 7 or bold_bursts >= 4 or avg_wps > 42.0:
-                _emit(
-                    warnings,
-                    "NARR-PROSE-CLUTTER",
-                    f"{rel}: dense AI-compressed paragraph ({p_pars} parens, {bold_bursts} bold tags, {avg_wps:.0f}w/sent): {p_plain[:75]}",
-                )
+                obs = f"dense paragraph ({p_pars} parens, {bold_bursts} bold tags, {avg_wps:.0f}w/sent): {p_plain[:75]}"
+                _emit(warnings, "NARR-PROSE-CLUTTER", f"{para['location']}: {obs}", diag=pnp.make_diagnostic("NARR-PROSE-CLUTTER", "warning", obs, location=para["location"]))
+            if not pbh.is_spec_exempt_section(para["section_path"]):
+                spec_hits = pbh.spec_clutter_hits(p_plain)
+                if len(spec_hits) >= 2:
+                    cats = ", ".join(sorted({h[0] for h in spec_hits}))
+                    samps = ", ".join(h[1] for h in spec_hits[:5])
+                    obs = f"{len(spec_hits)} implementation-spec items ({cats}): {samps}"
+                    _emit(warnings, "NARR-PROSE-SPEC-CLUTTER", f"{para['location']}: {obs}", diag=pnp.make_diagnostic("NARR-PROSE-SPEC-CLUTTER", "warning", obs, location=para["location"]))
 
-        # Contribution bullets: defensive hedges & missing evidence anchor
+        # Contribution bullets: defensive hedges, missing evidence anchor & boundary-headline framing check
         for cm in re.finditer(r"(?:contributions?|summariz\w+\s+as\s+follows)[^\\]*\\begin\{(?:itemize|enumerate)\}(.*?)\\end\{(?:itemize|enumerate)\}", clean, re.S | re.I):
             for item in re.split(r"\\item\b", cm.group(1))[1:]:
                 it_plain = latex_text.latex_to_text(item).strip()
@@ -411,6 +442,9 @@ def check_narrative_texts(
                 has_anchor = bool(_REF_KEYS_RE.search(item) or latex_text.has_cite(item) or re.search(r"\b(?:Section|Sec\.|Table|Figure|Fig\.|Theorem|Proposition|Lemma|Corollary|Equation|Eq\.|Algorithm|Appendix)\s*[~.\d]|\d+(?:\.\d+)?\s*(?:%|\\\%|x|×)", item, re.I))
                 if not has_anchor and len(it_plain) >= 35:
                     _emit(warnings, "SPINE-CONTRIB-NO-EVIDENCE", f"{rel}: contribution bullet lacks section/theorem/table/figure anchor: {it_plain[:85]}")
+        for hit in pbh.contribution_boundary_hits(clean, rel):
+            obs = f"contribution-framed list headline promotes a boundary/limitation: {hit['headline']}"
+            _emit(warnings, "NARR-CONTRIB-BOUNDARY-HEADLINE", f"{hit['location']}: {obs}", diag=pnp.make_diagnostic("NARR-CONTRIB-BOUNDARY-HEADLINE", "warning", obs, location=hit["location"]))
 
         # Method opening with raw display math or "Let $x$..." before motivating consequence
         for sm in _SECTION_RE.finditer(clean):
@@ -425,6 +459,14 @@ def check_narrative_texts(
                         lead_words = len(latex_text.latex_to_text(after[: eq_m.start()]).split())
                         if lead_words < 15:
                             _emit(warnings, "SPINE-MATH-FIRST", f"{rel}: section '{title}' opens with display math after only {lead_words} words")
+
+    # 4a0. Document-level main-body parenthetical density (invariant to `\input{}` splits)
+    body_profile = pbh.profile_body_parentheticals(main_body_paragraphs)
+    if body_profile["count"] >= 8 and body_profile["density_per_1k"] >= 15.0:
+        type_text = ", ".join(f"{k}={v}" for k, v in body_profile["types"].items() if v)
+        pos_text = ", ".join(body_profile["positions"][:5])
+        obs = f"{body_profile['count']} eligible parentheticals/{body_profile['word_units']} word-units = {body_profile['density_per_1k']:.1f}/1k ({type_text}); positions: {pos_text}"
+        _emit(warnings, "NARR-PAREN-DENSE-BODY", f"manuscript: {obs}", diag=pnp.make_diagnostic("NARR-PAREN-DENSE-BODY", "warning", obs, location="body"))
 
     # 4a. Document-wide Abstract hygiene (survives `\input{}` splits; 250w ceiling matches NeurIPS/ICLR/ICML/FlashAttention)
     if abs_m := _ABS_RE.search(combined_clean):
@@ -469,6 +511,13 @@ def check_narrative_texts(
 
     # 4c. Chapter-aware Evidence-Placement detectors (5 zero-Goodhart checks) & parse coverage
     ep_diags, parse_coverage = pnp.check_evidence_placement(combined_clean, main_body)
+    parse_coverage["body_parenthetical_profile"] = {
+        "word_units": body_profile["word_units"],
+        "eligible_count": body_profile["count"],
+        "density_per_1k": round(body_profile["density_per_1k"], 3),
+        "types": body_profile["types"],
+        "positions": body_profile["positions"][:20],
+    }
     for epd in ep_diags:
         _emit(warnings, epd["code"], f"{epd.get('location') or 'body'}: {epd['observed']} -> {epd['rewrite_move']}", diag=epd)
 

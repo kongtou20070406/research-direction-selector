@@ -46,3 +46,9 @@ Before coding any Type I figure, write a **Topology Contract** matching `forward
 
 1. **`v1 -> v2` (Deterministic Gate)**: Pass `render_html_svg.py` (`0` probe issues: overflow, `getScreenCTM()` font floor, `text_on_mark`, `text_overlap`, raster/Type-3) and `audit_figure_taste.py <img.png> --source <src> --views <dir>` until `blocking_issues == []` ([criteria](taste-rubric-and-benchmarks.md)).
 2. **`v2 -> v3` (Subtractive Visual Sign-Off)**: Inspect the passing PNG together with `squint.png` (`1.2 mm` blur: does the primary series establish immediate visual hierarchy?) and `panel_*.png` crops (`Model="flash"` if context `>= 150k`); remove remaining clutter and stop once clean.
+
+## Pre-Draw Eye-Flow Planning
+
+For multi-panel and mechanism figures, record `eye_flow` and `reading_path` (`entry -> mechanism -> payoff`) in `figure_manifest.json` before drawing. The 0-token gate (`FIG-EYEFLOW-ORDER`, `FIG-EYEFLOW-UNDECLARED`) checks panel-label order against bounding-box centers without inferring narrative quality.
+
+Use `ltr` for a horizontal causal chain, `ttb` for column-major evidence, `z_pattern` for row-major comparisons, and `hero_left_stack_right` for a dominant left hero with stacked supporting panels. Primary arrows follow this path; feedback loops stay visually subordinate and never cut backward through the primary focal sequence.

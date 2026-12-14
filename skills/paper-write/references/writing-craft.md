@@ -14,7 +14,7 @@ Express tension through incompatible expectations, operational constraints, and 
 - Use declarative sentences for verified observations and conditional language for untested explanations; state expected behavior before a departure from it.
 - **Exclude blog/lecture register**: Remove prompts to pause/imagine/guess (*"Let's pause"*, *"Have you ever wondered"*), staged reveals (*"Here's the catch"*, *"hiding in plain sight"*), casual recaps (*"In a nutshell"*), mind-reading pivots (*"You might think... But"*), and staged Q&A cascades. Keep a single direct question only when it organizes the paper.
 - Replace evaluative adjectives with concrete properties or conditions. Use physical/tensor subjects (`Three steps project...`, not `Our framework facilitates...`), stop after verified facts without trailing participial commentary (`, demonstrating/highlighting/underscoring that...`), and avoid metronome antithesis chains (`Rather than/While/Not only`). Use first person when clarifying responsibility.
-- **Natural-language Method first**: Landmark pre-2023 DL papers keep 81%–94% of body sentences free of inline math. Explain data flow in plain prose; place only **1–3 defining equations** in standalone display blocks without coined titles, and unpack symbols underneath. Exclude code tokens and package pins (`\texttt{mujoco==3.2.7}`, `block_xy`) from running prose.
+- **Natural-language Method first**: Landmark pre-2023 DL papers keep 81%–94% of body sentences free of inline math. Explain data flow in plain prose; lift only **1–3 defining equations** to standalone display blocks (no coined titles) and unpack symbols below. Keep code tokens and version pins out of prose.
 
 ## 3. Venue Traditions & Section Evidence Placement
 
@@ -45,10 +45,10 @@ Route by central contribution (e.g., an IO-aware attention paper at NeurIPS foll
 
 ## 5. Single-Source Bilingual HTML (Default; No Standalone ZH PDF)
 
-Keep English `.tex` as the sole authoritative source and build `paper_bilingual_zh_en.html` at any stage via `rds bilingual <paper_dir>` (SHA-1 hash-bound `zh_cache.json` + collapsible `<details>` EN originals, `.bib` author-year citations, booktabs tables, embedded figures, KaTeX). Skip standalone Chinese PDF unless submitting to a Chinese venue. Keep ML nouns in English (`oracle`, `token`, `logits`, `backbone`, `rollout`, `KV cache`, `RoPE`, `LoRA`); avoid `神谕`/`令牌`/`教师强制`/`切除实验`/`学得表征`.
+Keep English `.tex` as sole source and build `paper_bilingual_zh_en.html` via `rds bilingual <paper_dir>` (SHA-1 `zh_cache.json`, collapsible EN `<details>`, `.bib` citations, booktabs, figures, KaTeX). Skip standalone ZH PDF unless targeting a Chinese venue. Keep ML terms in English (`oracle`, `token`, `logits`, `backbone`, `rollout`, `KV cache`, `RoPE`, `LoRA`); avoid `神谕`/`令牌`/`教师强制`/`切除实验`/`学得表征`.
 
 ## Calm Revision Discipline
 
 - **Fix science before style**: Resolve factual errors, missing controls, and unsupported causal leaps before tuning rhythm. Route reviewer issues to their proper destination (Tables, Setup, Limitations, Appendix, or Track 1) instead of stacking caveats onto Page 1.
-- **Preserve evidence**: Keep qualifications, negative results, and cross-zero CIs intact when tightening prose; never convert `motivates` into `supports`.
-- **Tiered cold review & snapshot compare (max 2 rounds/tier)**: Run `rds review --archetype auto --tier method|novelty|exposition|all` with independent blind reconstructions frozen before author-intent comparison. Keep drafts `>= 4.5 / 6.0` and verify revisions via `rds review --compare <baseline>` (halting on `SCORE_REGRESSION_REVERT` or `REVIEW_ROUND_CAP`; use `--rollback` on regressions). Inspect rendered pages at publication size after every substantive edit.
+- **Preserve evidence**: Keep qualifications, negative results, and cross-zero CIs intact; never turn `motivates` into `supports`. Check exact lead-ins (`contributions` vs `findings`), move spec clutter to Setup/Appendix, and keep body parens `< 15/1k` ([gates-and-freeze.md](gates-and-freeze.md)).
+- **Tiered cold review (max 2 rounds/tier)**: Run `rds review --archetype auto --tier method|novelty|exposition|all` with blind reconstructions frozen first. Keep drafts `>= 4.5/6.0`, verify via `--compare <baseline>` (halt on `SCORE_REGRESSION_REVERT`/`REVIEW_ROUND_CAP`; use `--rollback`), and inspect rendered pages after substantive edits.

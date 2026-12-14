@@ -38,3 +38,16 @@ Passing physical defect checks (`0` overlaps, `0` clips, `0` stickers) only guar
 | **MAE** (He et al., 2022) | CVPR | Visual contrast of 75% masked real image patches entering a large encoder vs. a tiny decoder communicates asymmetric efficiency in 2 seconds with ~8 words total. | Express architectural asymmetry via literal physical size/area contrast and real visual inputs instead of labeled rectangles. |
 | **FlashAttention** (Dao et al., 2022) | NeurIPS | Contrasts physical GPU SRAM vs. HBM capacity/bandwidth geometry beside tiled attention blocks and clean wall-clock bars—zero hype text. | Pair a concrete hardware/physical bottleneck diagram with the single decisive systems measurement. |
 | **Distill.pub** (Olah et al., 2017–2020) | Distill | Generous margins, calm muted neutral backgrounds, sharp figure-ground separation, and direct inline labels instead of disconnected legends. | Use whitespace as structure; keep labels touching the curve or feature they name. |
+
+## Pre-Draw Eye-Flow Contract
+
+Declare one gaze path in `figure_manifest.json` before composing multi-panel or mechanism figures:
+
+| `eye_flow` | Required center geometry |
+|---|---|
+| `ltr` | Panel centers move strictly left-to-right in label order. |
+| `ttb` | Columns run left-to-right; panels within each column run strictly top-to-bottom. |
+| `z_pattern` | Rows run top-to-bottom; panels within each row move strictly left-to-right. |
+| `hero_left_stack_right` | Primary hero is left of every supporting panel; supporting panels form one right column stacked top-to-bottom. |
+
+Labels, `reading_path`, caption references, and primary arrows must follow the same `entry -> mechanism -> payoff` sequence. Keep feedback arrows muted and route them around—not backward through—the primary focal path.
