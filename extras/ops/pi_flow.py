@@ -92,6 +92,43 @@ def _taste_system_prefix(query: str = "", project_root: Path | None = None) -> s
     return f"Active Scientific Taste Constitution (apply rigorously):\n{block}\n\n" if block else ""
 
 
+def build_pi_cmd(
+    prompt: str, *, model: str = "", tools: str = "read,grep,find,ls", system_prompt: str = ""
+) -> tuple[list[str], str, bool]:
+    """Construct `pi -p --mode json` argv, resolved model, and whether prompt must pipe over stdin."""
+    pi_cmd = rds_profile.pi_executable()
+    eff_model = model or rds_profile.role_model("pi-worker")
+    cmd = [*pi_cmd, "-p", "--mode", "json", "--no-session", "--no-extensions", "--tools", tools]
+    if eff_model and eff_model != "pi-worker":
+        cmd.extend(["--model", eff_model])
+    if system_prompt:
+        cmd.extend(["--append-system-prompt", system_prompt])
+    use_stdin = len(prompt.encode("utf-8")) > _LARGE_PROMPT_BYTES
+    if not use_stdin:
+        cmd.append(prompt)
+    return cmd, eff_model, use_stdin
+
+
+def _terminate_proc_tree(proc: subprocess.Popen) -> None:
+    pid = getattr(proc, "pid", None)
+    if not pid:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, stdin=subprocess.DEVNULL, shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000), timeout=10, check=False,
+            )
+        else:
+            os.killpg(pid, 15)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def run_pi_worker(
     prompt: str,
     *,
@@ -103,46 +140,65 @@ def run_pi_worker(
     system_prompt: str = "",
     timeout: int = 300,
     runner=None,
+    on_spawn=None,
 ) -> dict:
     """Invoke one isolated `pi -p --mode json --no-session` worker cleanly on Windows and POSIX."""
     role = worker_id or role
     t0 = time.perf_counter()
-    pi_cmd = rds_profile.pi_executable()
-    eff_model = model or rds_profile.role_model("pi-worker")
-    cmd = [*pi_cmd, "-p", "--mode", "json", "--no-session", "--no-extensions", "--tools", tools]
-    if eff_model and eff_model != "pi-worker":
-        cmd.extend(["--model", eff_model])
-    if system_prompt:
-        cmd.extend(["--append-system-prompt", system_prompt])
-
-    use_stdin = len(prompt.encode("utf-8")) > _LARGE_PROMPT_BYTES
-    if not use_stdin:
-        cmd.append(prompt)
-
+    cmd, eff_model, use_stdin = build_pi_cmd(prompt, model=model, tools=tools, system_prompt=system_prompt)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
-    run_fn = runner or subprocess.run
     try:
-        kw = dict(cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env, **win_kw)
-        if use_stdin:
-            proc = run_fn(cmd, input=prompt, **kw)
+        if runner is not None:
+            kw = dict(cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env, **win_kw)
+            proc = runner(cmd, input=prompt, **kw) if use_stdin else runner(cmd, stdin=subprocess.DEVNULL, **kw)
+            stdout, stderr, rc = proc.stdout or "", proc.stderr or "", proc.returncode
         else:
-            proc = run_fn(cmd, stdin=subprocess.DEVNULL, **kw)
+            popen_kw = dict(
+                cwd=str(cwd),
+                stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                env=env,
+                **win_kw,
+            )
+            if os.name != "nt":
+                popen_kw["start_new_session"] = True
+            p = subprocess.Popen(cmd, **popen_kw)
+            if on_spawn is not None and p.pid:
+                try:
+                    on_spawn(int(p.pid))
+                except Exception:
+                    pass
+            try:
+                stdout, stderr = p.communicate(input=prompt if use_stdin else None, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_proc_tree(p)
+                try:
+                    p.communicate(timeout=5)
+                except Exception:
+                    pass
+                return {"role": role, "ok": False, "elapsed_sec": round(time.perf_counter() - t0, 2), "error": f"TimeoutExpired: exceeded {timeout}s", "text": ""}
+            rc = p.returncode
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"role": role, "ok": False, "elapsed_sec": round(time.perf_counter() - t0, 2), "error": f"{type(exc).__name__}: {exc}", "text": ""}
 
-    parsed = parse_pi_jsonl(proc.stdout or "")
-    ok = proc.returncode == 0 and bool(parsed["text"])
+    parsed = parse_pi_jsonl(stdout)
+    ok = rc == 0 and bool(parsed["text"])
     return {
         "role": role,
         "ok": ok,
-        "returncode": proc.returncode,
+        "returncode": rc,
         "model": eff_model,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "text": parsed["text"],
         "json": extract_json(parsed["text"]),
         "usage": parsed["usage"],
-        "stderr": (proc.stderr or "").strip()[:400],
+        "stderr": (stderr or "").strip()[:400],
     }
 
 
@@ -330,7 +386,7 @@ def install_pi_pack(dest_root: Path | None = None) -> dict:
     src_pi = REPO_ROOT / "extras" / "pi"
     dest = (dest_root or (Path.home() / ".pi" / "agent")).resolve()
     copied: list[str] = []
-    for sub in ("extensions/subagent", "agents"):
+    for sub in ("extensions/subagent", "extensions/swarm", "agents"):
         sdir = src_pi / sub
         if not sdir.is_dir():
             continue

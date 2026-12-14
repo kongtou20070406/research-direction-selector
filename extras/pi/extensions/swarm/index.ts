@@ -1,0 +1,302 @@
+/**
+ * RDS User-Triggered Swarm Extension for pi
+ *
+ * Exposes 12 explicit `swarm_*` tools and the `/swarm` slash command backed by
+ * `rds swarm _rpc <cmd>` (UTF-8 JSON over stdin; zero untrusted text on shell argv).
+ * Performs zero I/O or background spawning when loaded.
+ */
+
+import { spawn } from "node:child_process";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+const str = Type.String();
+const optStr = Type.Optional(Type.String());
+const optBool = Type.Optional(Type.Boolean());
+const optInt = (min: number, max?: number) =>
+	Type.Optional(Type.Integer(max !== undefined ? { minimum: min, maximum: max } : { minimum: min }));
+const optStrs = Type.Optional(Type.Array(Type.String()));
+const optMode = Type.Optional(Type.Union([Type.Literal("inherit"), Type.Literal("share"), Type.Literal("branch")]));
+
+interface ToolDef {
+	name: string;
+	cmd: string;
+	description: string;
+	parameters: ReturnType<typeof Type.Object>;
+}
+
+const TOOL_DEFS: ToolDef[] = [
+	{
+		name: "swarm_init",
+		cmd: "init",
+		description: "Initialize a user-triggered RDS Swarm (SQLite WAL + pi workers).",
+		parameters: Type.Object(
+			{
+				title: str,
+				project_root: optStr,
+				model: optStr,
+				workspace_mode: optMode,
+				base_ref: optStr,
+				max_parallel: optInt(1, 32),
+				max_workers: optInt(1, 256),
+				timeout_sec: optInt(1, 7200),
+				verify_cmd: optStr,
+				request_id: optStr,
+			},
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_add",
+		cmd: "add",
+		description: "Add one or more wave-1 (or --from) workers to a swarm.",
+		parameters: Type.Object(
+			{
+				swarm_id: str,
+				name: str,
+				n: optInt(1, 32),
+				brief: optStr,
+				tasks: optStrs,
+				from: optStrs,
+				write: optBool,
+				model: optStr,
+				workspace_mode: optMode,
+				verify_cmd: optStr,
+				timeout_sec: optInt(1, 7200),
+				request_id: optStr,
+				project_root: optStr,
+			},
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_expand",
+		cmd: "expand",
+		description: "Expand next-wave workers from verified done parents with active tombstones injected.",
+		parameters: Type.Object(
+			{
+				swarm_id: str,
+				name: str,
+				from: Type.Array(Type.String(), { minItems: 1 }),
+				n: optInt(1, 32),
+				brief: optStr,
+				tasks: optStrs,
+				write: optBool,
+				allow_unverified: optBool,
+				model: optStr,
+				workspace_mode: optMode,
+				verify_cmd: optStr,
+				timeout_sec: optInt(1, 7200),
+				request_id: optStr,
+				project_root: optStr,
+			},
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_status",
+		cmd: "status",
+		description: "Reap dead supervisors and return compact swarm status, counts, and tombstones.",
+		parameters: Type.Object(
+			{ swarm_id: str, wave: optInt(1), request_id: optStr, project_root: optStr },
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_board",
+		cmd: "board",
+		description: "Read cursor-paginated swarm board posts.",
+		parameters: Type.Object(
+			{ swarm_id: str, after: optInt(0), limit: optInt(1, 100), request_id: optStr, project_root: optStr },
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_post",
+		cmd: "post",
+		description: "Post to the swarm board; @mentioning a done worker wakes it once.",
+		parameters: Type.Object(
+			{ swarm_id: str, body: str, author: optStr, artifacts: optStrs, request_id: optStr, project_root: optStr },
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_prune",
+		cmd: "prune",
+		description: "Prune a branch and record an active tombstone (reason + evidence) for future waves.",
+		parameters: Type.Object(
+			{
+				swarm_id: str,
+				worker: str,
+				reason: Type.String({ minLength: 1 }),
+				evidence: Type.String({ minLength: 1 }),
+				do_not_retry: optBool,
+				cleanup: optBool,
+				request_id: optStr,
+				project_root: optStr,
+			},
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_kill",
+		cmd: "kill",
+		description: "Terminate an active worker (child process tree first, then supervisor).",
+		parameters: Type.Object(
+			{ swarm_id: str, worker: str, reason: optStr, request_id: optStr, project_root: optStr },
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_verify",
+		cmd: "verify",
+		description: "Run or re-run the trusted local verifier command on a worker.",
+		parameters: Type.Object(
+			{ swarm_id: str, worker: str, cmd: optStr, request_id: optStr, project_root: optStr },
+			{ additionalProperties: false },
+		),
+	},
+	{
+		name: "swarm_summary",
+		cmd: "summary",
+		description: "Return compact synthesis of wave winners, pruned tombstones, and metrics.",
+		parameters: Type.Object({ swarm_id: str, request_id: optStr, project_root: optStr }, { additionalProperties: false }),
+	},
+	{
+		name: "swarm_model",
+		cmd: "model",
+		description: "Read or update the swarm default model.",
+		parameters: Type.Object({ swarm_id: str, model: optStr, request_id: optStr, project_root: optStr }, { additionalProperties: false }),
+	},
+	{
+		name: "swarm_finalize",
+		cmd: "finalize",
+		description: "Finalize a swarm and optionally archive and remove worktrees.",
+		parameters: Type.Object({ swarm_id: str, cleanup: optBool, request_id: optStr, project_root: optStr }, { additionalProperties: false }),
+	},
+];
+
+function tokenizeArgs(raw: string): string[] {
+	const tokens: string[] = [];
+	let cur = "";
+	let quote: "'" | '"' | null = null;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i];
+		if (quote) {
+			if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+				cur += raw[++i];
+			} else if (ch === quote) {
+				quote = null;
+			} else {
+				cur += ch;
+			}
+		} else if (ch === "'" || ch === '"') {
+			quote = ch;
+		} else if (/\s/.test(ch)) {
+			if (cur) {
+				tokens.push(cur);
+				cur = "";
+			}
+		} else {
+			cur += ch;
+		}
+	}
+	if (cur) tokens.push(cur);
+	return tokens;
+}
+
+function spawnRdsRpc(cmd: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+	return new Promise((resolve, reject) => {
+		if (!/^[a-z_]+$/.test(cmd)) {
+			reject(new Error(`invalid swarm rpc verb: ${cmd}`));
+			return;
+		}
+		const isWin = process.platform === "win32";
+		const exe = isWin ? process.env.ComSpec || "cmd.exe" : "rds";
+		const argv = isWin ? ["/d", "/s", "/c", "rds", "swarm", "_rpc", cmd] : ["swarm", "_rpc", cmd];
+		const child = spawn(exe, argv, { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk.toString("utf8");
+			if (stdout.length > 1_000_000) child.kill();
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+		});
+		const onAbort = () => child.kill();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		child.on("error", reject);
+		child.on("close", (code) => {
+			signal?.removeEventListener("abort", onAbort);
+			const trimmed = stdout.trim();
+			if (trimmed) {
+				resolve(trimmed);
+			} else if (code !== 0) {
+				reject(new Error(stderr.trim() || `rds swarm exited ${code}`));
+			} else {
+				resolve("{}");
+			}
+		});
+		child.stdin.write(JSON.stringify(payload), "utf8");
+		child.stdin.end();
+	});
+}
+
+function spawnRdsCli(args: string[], signal?: AbortSignal): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const isWin = process.platform === "win32";
+		const exe = isWin ? process.env.ComSpec || "cmd.exe" : "rds";
+		const argv = isWin ? ["/d", "/s", "/c", "rds", "swarm", ...args] : ["swarm", ...args];
+		const child = spawn(exe, argv, { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk.toString("utf8");
+			if (stdout.length > 1_000_000) child.kill();
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+		});
+		const onAbort = () => child.kill();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		child.on("error", reject);
+		child.on("close", (code) => {
+			signal?.removeEventListener("abort", onAbort);
+			const out = stdout.trim() || stderr.trim();
+			if (code !== 0 && !out) reject(new Error(`rds swarm exited ${code}`));
+			else resolve(out);
+		});
+	});
+}
+
+export default function registerSwarm(pi: ExtensionAPI): void {
+	for (const def of TOOL_DEFS) {
+		pi.registerTool({
+			name: def.name,
+			label: def.name,
+			description: `${def.description} Explicit user-triggered orchestration only.`,
+			parameters: def.parameters,
+			async execute(_toolCallId, params, signal) {
+				const raw = await spawnRdsRpc(def.cmd, (params || {}) as Record<string, unknown>, signal);
+				let details: unknown;
+				try {
+					details = JSON.parse(raw);
+				} catch {
+					details = { ok: false, error_code: "INVALID_JSON", error: "invalid rds swarm response" };
+				}
+				return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+			},
+		});
+	}
+
+	pi.registerCommand("swarm", {
+		description: "Explicit user-triggered RDS Swarm control: init|add|expand|status|board|post|prune|kill|verify|summary|finalize",
+		handler: async (args, ctx) => {
+			const tokens = tokenizeArgs(args || "");
+			const finalArgs = tokens.length > 0 ? tokens : ["--help"];
+			const result = await spawnRdsCli(finalArgs, undefined);
+			ctx.ui.notify(result || "ok", "info");
+		},
+	});
+}
