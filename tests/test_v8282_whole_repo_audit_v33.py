@@ -1436,6 +1436,78 @@ def test_v72_astra_p1_abcd_and_sparse_merge(tmp_path):
     assert t_m[1] < max(0.4, t_m[0] * 3.0), f"non-linear match merge scaling: {t_m}"
 
 
+def test_v73_astra_v72_all_11_closures(tmp_path):
+    # All 11 Astra v72 reproducers (6 P1 FPs, 4 precisions, 1 O(N^2) guarded-wildcard match + elif chain)
+    hdr = f"from argparse import {_P}\np = {_P}(); p.{_AA}('--foo', default='ok')\nargs = p.{_PA}([])\nns = dict\n"
+    r = tmp_path / "v73"
+    # #1: match refutable pattern guard side-effect survives failed guard -> 0 FP
+    _wr(r / "pos_01_match_guard.py", hdr + "match 0:\n    case 0 if not (ns := globals):\n        pass\n    case _:\n        print(ns()['args'].foo)\n")
+    # #2: comprehension filter early-exit binding survives element overwrite -> 0 FP
+    _wr(r / "pos_02_comp_filter.py", hdr + "[(ns := dict) for _ in (0,) if not (ns := globals)]\nprint(ns()['args'].foo)\n")
+    # #3: `global` skips outer local binding to read module-level alias (both locals and 2-level globals) -> 0 FP
+    _wr(r / "pos_03_global_locals.py", f"from argparse import {_P}\nhere = locals\ndef outer():\n    here = dict\n    def cli():\n        global here\n        p = {_P}(); p.{_AA}('--foo', default='ok')\n        args = p.{_PA}([])\n        print(here()['args'].foo)\n    cli()\nouter()\n")
+    _wr(r / "pos_03b_global_globals.py", f"from argparse import {_P}\np = {_P}(); p.{_AA}('--foo', default='ok')\nargs = p.{_PA}([])\nhere = globals\ndef outer():\n    here = dict\n    def inner():\n        global here\n        print(here()['args'].foo)\n    inner()\nouter()\n")
+    # #4: tuple/list/starred unpacking preserves namespace alias -> 0 FP
+    _wr(r / "pos_04_tuple_unpack.py", hdr + "ns, other = globals, 0\nprint(ns()['args'].foo)\n")
+    _wr(r / "pos_04b_star_unpack.py", hdr + "ns, *rest, end = globals, 0, 1, dict\nprint(ns()['args'].foo)\n")
+    # #5: del globals (and del (globals, other)) at module level restores builtin -> 0 FP
+    _wr(r / "pos_05_del_globals.py", hdr + "globals = dict\ndel globals\nprint(globals()['args'].foo)\n")
+    _wr(r / "pos_05b_del_tuple.py", hdr + "globals = dict\nother = 1\ndel (globals, other)\nprint(globals()['args'].foo)\n")
+    # #6: empty arg unpacking zero-arg call globals(*()) and globals(**{}) -> 0 FP
+    _wr(r / "pos_06_star_call.py", hdr + "print(globals(*())['args'].foo)\n")
+    _wr(r / "pos_06b_kw_call.py", hdr + "print(globals(**{})['args'].foo)\n")
+    # #7: BoolOp intra-operand overwrite does NOT leak intermediate alias -> 0 FN (flags foo)
+    _wr(r / "neg_07_bool_intra.py", hdr + "enabled = True\nenabled and ((ns := globals), (ns := dict))\nprint(ns())\n")
+    # #8: pure try body -> finally break does NOT inherit exception-only tm -> 0 FN (flags foo)
+    _wr(r / "neg_08_finally_brk.py", hdr + "while True:\n    try:\n        ns = globals\n        ns = dict\n    finally:\n        break\nprint(ns())\n")
+    # Control for #8: raising call inside try -> finally break CAN suppress with ns=globals -> 0 FP
+    _wr(r / "pos_08_finally_call.py", hdr + "def may_fail(): return 0\nwhile True:\n    try:\n        ns = globals\n        may_fail()\n        ns = dict\n    finally:\n        break\nprint(ns()['args'].foo)\n")
+    # #9: dead comprehension direct call skips element -> 0 FN (flags foo)
+    _wr(r / "neg_09_dead_comp_call.py", hdr + "[globals()['args'].foo for _ in ()]\n")
+    _wr(r / "neg_09b_dead_comp_if.py", hdr + "[globals()['args'].foo for _ in (0,) if False]\n")
+    # #10a: 25 trivial try/finally blocks reuse memoized _ef without exhausting fnb -> 0 FN (flags foo)
+    _wr(r / "neg_10_many_trivial_fin.py", hdr + "try:\n    pass\nfinally:\n    pass\n" * 25)
+    got = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert got == [
+        ("neg_07_bool_intra.py", "foo"),
+        ("neg_08_finally_brk.py", "foo"),
+        ("neg_09_dead_comp_call.py", "foo"),
+        ("neg_09b_dead_comp_if.py", "foo"),
+        ("neg_10_many_trivial_fin.py", "foo"),
+    ], got
+    # #10b: genuine fnb exhaustion (>16 distinct non-trivial try/finally with exm != ftm) discloses precision budget in unchecked
+    r_bud = tmp_path / "v73_bud"
+    _wr(r_bud / "many_real_fin.py", hdr + "def f(): pass\n" + "try:\n    ns = globals\n    f()\n    ns = dict\nfinally:\n    x = 1\n" * 18 + "print(ns())\n")
+    rep_b = au.run_repo_audit(r_bud)
+    assert any("precision budget" in u for u in rep_b["unchecked"]), rep_b["unchecked"]
+    # #11: deterministic O(N) work-count on N guarded wildcard match cases AND N walrus elif chain
+    import sys
+    from pathlib import Path as _Path
+    pyast_file = str(_Path(au.__file__).resolve().parent / "rds_repo_pyast.py").lower()
+    for kind in ("match_guard", "elif_walrus"):
+        ops = []
+        for n in (100, 200):
+            rd = tmp_path / f"sc_v73_{kind}_{n}"
+            if kind == "match_guard":
+                body = "match 0:\n" + "".join(f"    case _ if not (a{i} := locals): pass\n" for i in range(n))
+            else:
+                body = "if (a0 := locals): pass\n" + "".join(f"elif (a{i} := locals): pass\n" for i in range(1, n))
+            _wr(rd / "m.py", hdr + body)
+            cnt = [0]
+            def _tr(frame, event, arg):
+                if event == "line" and frame.f_code.co_filename.lower() == pyast_file:
+                    cnt[0] += 1
+                return _tr
+            sys.settrace(_tr)
+            try:
+                c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+            finally:
+                sys.settrace(None)
+            ops.append(cnt[0])
+            assert len(c_) == 1, (kind, n, c_)
+        assert ops[1] < ops[0] * 2.3, f"non-linear {kind} work count: {ops}"
+
+
 
 
 
