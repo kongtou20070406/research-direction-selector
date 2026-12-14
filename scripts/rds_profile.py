@@ -352,6 +352,13 @@ def role_model(role_or_model: str, *, skill: str = "") -> str:
                 target = nxt.strip()
             else:
                 break
+    if target != raw and (prof.get("auto_model_freshness") is True or prof.get("auto_upgrade_models") is True):
+        qr = _quota_router_mod()
+        if qr is not None:
+            _, online = qr.fetch_gateway_state(allow_network=False, fresh_only=True)
+            upgraded = qr.resolve_latest_in_family(target, online)
+            if upgraded != target:
+                return upgraded
     return target
 
 

@@ -51,6 +51,7 @@ rds verify --repo . --pack audit-context.md                  # 0-token whole-rep
 rds verify --code src/ --with-paper                          # Isolated external-model experiment code audit
 rds review --mode challenge                                  # Optional zero-context second look on current plan
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf
+rds quota --sync-models                                      # Preview model-family freshness upgrades (--apply to save)
 rds ops install-cli                                          # Install or refresh ~/.local/bin/rds
 ```
 
