@@ -443,6 +443,7 @@ def _cmd_verify(rest: list[str]) -> int:
         ("--repo", {"action": "append", "default": []}), ("--pack", {"action": "append", "default": []}),
         ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}),
         ("--with-paper", {"action": "store_true"}), ("--no-sorry", {"action": "store_true"}),
+        ("--ratchet", {"type": Path, "default": None}), ("--save-ratchet", {"type": Path, "default": None}),
         ("--dry-run", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}), ("--ai", {"action": "store_true"}),
     ):
         ap.add_argument(flg, **kw)
@@ -460,7 +461,7 @@ def _cmd_verify(rest: list[str]) -> int:
     repo_dir, pack_out = (Path(args.repo[0]) if args.repo else None), (Path(args.pack[0]) if args.pack else None)
     if (pack_out is not None or args.run_invariants or args.strict_public) and repo_dir is None: return _usage_err("--pack/--run-invariants/--strict-public require --repo <DIR>")
     if repo_dir is not None:
-        if any((target is not None, args.code, args.stage is not None, args.since is not None, args.no_sorry, args.with_paper, args.dry_run)): return _usage_err("--repo cannot be combined with manuscript/code-audit flags")
+        if any((target is not None, args.code, args.stage is not None, args.since is not None, args.no_sorry, args.with_paper, args.dry_run, args.ratchet is not None, args.save_ratchet is not None)): return _usage_err("--repo cannot be combined with manuscript/code-audit flags")
         ra = _load_script("rds_repo_audit")
         rep = ra.run_repo_audit(repo_dir, pack_out=pack_out, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public))
         return ra._emit_report(rep, want_json=want_json, compact=True)
@@ -474,8 +475,7 @@ def _cmd_verify(rest: list[str]) -> int:
     if (root / "program.json").is_file():
         checks_run.append("program")
         chk = _load_skill("research-gate", "program").check_program(root / "program.json", root=root)
-        if not chk.get("ok"):
-            errors.extend(f"program: {e}" for e in (chk.get("errors") or []))
+        if not chk.get("ok"): errors.extend(f"program: {e}" for e in (chk.get("errors") or []))
     paper_target = (target.parent if (target and target.is_file()) else target) or (Path(ws["paper_dir"]) if ws.get("paper_dir") else None)
     if paper_target and paper_target.is_dir() and any(paper_target.rglob("*.tex")):
         checks_run.extend(["paper_gate", "manuscript_formal"])
@@ -493,6 +493,9 @@ def _cmd_verify(rest: list[str]) -> int:
                 checks_run.append("pdf_readability")
                 errors.extend(f"pdf_readability: {e}" for e in (pr.get("errors") or []))
                 warnings.extend(f"pdf_readability: {w}" for w in (pr.get("warnings") or []))
+        if args.ratchet is not None or args.save_ratchet is not None:
+            checks_run.append("prose_ratchet")
+            errors.extend(f"ratchet: {e}" for e in (_load_skill("paper-write", "paper_prose_ratchet").run_ratchet_cli(paper_target, baseline_path=args.ratchet, save_path=args.save_ratchet).get("errors") or []))
         if stage or since_ref or ws.get("polish_snapshot"):
             checks_run.append(f"stage_diff({stage or 'language'})")
             pd = _load_skill("paper-write", "polish_diff")
@@ -518,8 +521,8 @@ def _cmd_verify(rest: list[str]) -> int:
             errors.append(f"code_audit: {code_audit_info.get('error') or 'audit failed or incomplete'}")
         elif not dry_run and (code_audit_info.get("blocking_count", 0) > 0 or not code_audit_info.get("clean", True)):
             errors.append(f"code_audit: {code_audit_info.get('blocking_count', 0)} critical/major issue(s) -> {ca_out / 'code_audit_summary.json'}")
-    if (no_sorry or stage or since_ref) and "paper_gate" not in checks_run:
-        errors.append("requested manuscript check (--no-sorry/--stage/--since) but no LaTeX sources were found")
+    if (no_sorry or stage or since_ref or args.ratchet is not None or args.save_ratchet is not None) and "paper_gate" not in checks_run:
+        errors.append("requested manuscript check (--no-sorry/--stage/--since/--ratchet) but no LaTeX sources were found")
     if not checks_run:
         errors.append("no applicable checks ran (missing program.json, .tex sources, or --code target)")
 
@@ -532,10 +535,8 @@ def _cmd_verify(rest: list[str]) -> int:
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     else:
         print(f"RDS VERIFY [{'PASS' if payload['ok'] else 'FAIL'}] checks={','.join(checks_run) or 'none'} errors={len(payload['errors'])} warnings={len(payload['warnings'])}")
-        for e in payload["errors"][:20]:
-            print(f"  ERROR: {e}")
-        for w in payload["warnings"][:15]:
-            print(f"  WARN : {w}")
+        for e in payload["errors"][:20]: print(f"  ERROR: {e}")
+        for w in payload["warnings"][:15]: print(f"  WARN : {w}")
     return 0 if payload["ok"] else 1
 
 
@@ -549,8 +550,7 @@ def _cmd_ops(rest: list[str]) -> int:
         res = _load_script("bootstrap").install_global_cli_shim()
         print(f"RDS CLI SHIM: {res['shim_path']} ({res['hint']})")
         return 0 if res.get("ok") else 1
-    if sub in OPS_SUBCOMMANDS and sub in _ROUTES:
-        return _dispatch(sub, tail)
+    if sub in OPS_SUBCOMMANDS and sub in _ROUTES: return _dispatch(sub, tail)
     print(f"rds ops: unknown subcommand {sub!r} (expected one of: {', '.join(sorted(OPS_SUBCOMMANDS))})", file=sys.stderr)
     return 2
 

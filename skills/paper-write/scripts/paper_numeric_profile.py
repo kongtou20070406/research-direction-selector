@@ -99,6 +99,26 @@ _DEFAULT_GUIDANCE: dict[str, tuple[str, str, str]] = {
         "If the lead-in says contributions, retitle the bullet around the positive mechanism or reframe the list as findings/observations; keep the boundary in the item body.",
         "If the thesis diagnoses prior methods, preserve that diagnosis and its evidence; do not delete the failure mode or operating boundary.",
     ),
+    "NARR-PROSE-NUM-WALL": (
+        "table",
+        "Keep prose conclusion-driven with 1-2 anchor numbers per paragraph; move dense multi-metric breakdowns, per-dataset deltas, and auxiliary margins into Tables or Appendix.",
+        "Preserve all verified measurements in Tables/Appendix and retain the decisive comparison direction and any material reversal.",
+    ),
+    "NARR-AUDIT-SPEAK-IN-PROSE": (
+        "appendix",
+        "Move rebuttal/audit phrasing (per-clip/scene/image win tallies, 2-df t-CI, worst scene--seed, bootstrap protocol caveats, 'within noise'/'do not prove') to Tables or Appendix; state the scientific conclusion and 1-sentence scope cleanly in prose.",
+        "Never delete statistical uncertainty or failure boundaries from the paper—relocate full CIs and worst-case audits to Tables/Appendix and cite them once.",
+    ),
+    "NARR-WHACKAMOLE-DEFENSE": (
+        "appendix",
+        "Replace repeated inline Appendix~\\ref escape pointers and stacked em-dash caveat clauses with one clean section-level pointer to Setup/Appendix and plain declarative sentences.",
+        "Keep every required reproducibility pointer and assumption verifiable in Appendix without fragmenting main-body reading flow.",
+    ),
+    "NARR-SECTION-MATH-DENSITY": (
+        "method",
+        "Explain tensor operations and empirical contrasts in plain natural language; lift only 1-3 defining equations into standalone display blocks and move auxiliary symbol specs to Appendix.",
+        "Keep symbol definitions exact and consistent with displayed equations and implementation.",
+    ),
 }
 
 
@@ -385,6 +405,8 @@ def _split_sections_map(tex: str) -> dict[str, str]:
             key = "experiments"
         elif any(k in title for k in ("conclusion", "concluding", "summary", "结论", "总结")):
             key = "conclusion"
+        elif any(k in title for k in ("analysis", "ablation", "mechanism", "discussion", "diagnostic", "trade-off", "trade off", "study", "消融", "分析", "机理", "讨论")):
+            key = "analysis"
         if key:
             out[key] = (out.get(key, "") + "\n\n" + body).strip()
     return out
@@ -462,24 +484,27 @@ def check_evidence_placement(combined_clean: str, main_body: str) -> tuple[list[
                 ))
                 break
 
-    # 4. NARR-RESULTS-READBACK (Experiments prose recites table cells row-by-row; abstains if 0 tables)
-    if "experiments" in secs and table_nums:
-        exp_txt = _strip_tables_and_math_light(secs["experiments"])
-        for para in re.split(r"\n\s*\n", exp_txt):
-            if len(para.strip()) < 100:
+    # 4. NARR-RESULTS-READBACK (Experiments/Analysis prose recites table cells row-by-row; abstains if 0 tables)
+    if table_nums:
+        for sec_key in ("experiments", "analysis"):
+            if sec_key not in secs:
                 continue
-            p_nums = re.findall(r"(?<![A-Za-z0-9_])(\d+\.\d+)(?![A-Za-z0-9_])", para)
-            matched = [n for n in p_nums if n in table_nums]
-            if len(matched) >= 4 and (len(matched) / max(1, len(p_nums))) >= 0.60:
-                diags.append(make_diagnostic(
-                    "NARR-RESULTS-READBACK", "warning",
-                    f"Experiments paragraph repeats {len(matched)}/{len(p_nums)} table numbers ({', '.join(matched[:6])})",
-                    move_to="table",
-                    rewrite_move="Organize the paragraph around one scientific question: keep the discriminating contrast, explain what it teaches, and cite the table for full cells.",
-                    guardrail="Preserve any baseline win, cross-dataset reversal, or uncertainty interval that alters the conclusion.",
-                    location="experiments",
-                ))
-                break
+            exp_txt = _strip_tables_and_math_light(secs[sec_key])
+            for para in re.split(r"\n\s*\n", exp_txt):
+                if len(para.strip()) < 100:
+                    continue
+                p_nums = re.findall(r"(?<![A-Za-z0-9_])(\d+\.\d+)(?![A-Za-z0-9_])", para)
+                matched = [n for n in p_nums if n in table_nums]
+                if len(matched) >= 4 and (len(matched) / max(1, len(p_nums))) >= 0.60:
+                    diags.append(make_diagnostic(
+                        "NARR-RESULTS-READBACK", "warning",
+                        f"{sec_key.capitalize()} paragraph repeats {len(matched)}/{len(p_nums)} table numbers ({', '.join(matched[:6])})",
+                        move_to="table",
+                        rewrite_move="Organize the paragraph around one scientific question: keep the discriminating contrast, explain what it teaches, and cite the table for full cells.",
+                        guardrail="Preserve any baseline win, cross-dataset reversal, or uncertainty interval that alters the conclusion.",
+                        location=sec_key,
+                    ))
+                    break
 
     # 5. NARR-CONCLUSION-REPLAY (Conclusion replays Abstract result inventory / scorecard)
     if "conclusion" in secs:
