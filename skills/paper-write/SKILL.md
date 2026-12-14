@@ -17,28 +17,25 @@ Do not change research objective, data protocol, or experiment budget without au
 
 ## Stage 0 — Bilingual Scope Blueprint (EN + ZH in One Markdown; Approval Required)
 
-Before LaTeX or figures, submit one bilingual (ZH + EN) blueprint ([method-story-guide.md](references/method-story-guide.md)) and run `rds pitch --archetype auto`:
-- State the unresolved discrepancy, switch-free operation, expected consequence, nearest competing explanation, preconditions, failure scope, and explicit exclusion list cutting dead tricks cleanly out of the paper.
-- Define one exhibit skeleton (one question per table; primary role per major figure) and one-sentence section theses. Await approval.
+Submit one bilingual (ZH + EN) blueprint ([method-story-guide.md](references/method-story-guide.md)) and run `rds pitch --archetype auto`: state the unresolved discrepancy, switch-free operation, expected consequence, nearest rival, preconditions, failure scope, exclusion list, exhibit skeleton (1 question/table; 1 role/major figure), and section theses. Await approval.
 
 ## Stage 1 — Primary-Language Draft & Compiled-Page Self-Audit
 
-Read [writing-craft.md](references/writing-craft.md) and [pre-llm-specimens.md](references/pre-llm-specimens.md); before drafting each section, pull its compact one-shot card via `rds brief <abstract|intro|method|experiments|conclusion|figure1>`. Draft English as the sole authoritative `.tex` source (generate a collapsible ZH/EN review HTML anytime via `rds bilingual <paper_dir>`); defer page squeezing to Stage 3.
-- Express tension via incompatible predictions and observed evidence in restrained academic prose; exclude blog/lecture tone, staged dialogue, promotional badges, and result ledgers.
-- Keep the abstract selective (no numeric quota); let the conclusion state the resolution and residual boundary without replaying the abstract. Keep body parens `< 15/1k`, route spec inventories to Setup/Appendix, and check `contributions` vs `findings` lead-ins ([gates-and-freeze.md](references/gates-and-freeze.md)).
-- Run `rds verify --json` and `rds fig joint --paper <tex> --pdf <paper.pdf> --page 1`, then inspect every compiled main-body page.
+Read [writing-craft.md](references/writing-craft.md) and [pre-llm-specimens.md](references/pre-llm-specimens.md); pull section cards via `rds brief <section>`. Draft English as sole authoritative `.tex` source (`rds bilingual <dir>` builds collapsible ZH/EN HTML anytime); defer page squeezing to Stage 3.
+- Keep prose clinical (zero blog tone, badges, or result ledgers); keep abstract selective, body parens `< 15/1k`, spec clutter in Setup/Appendix, and exact `contributions` vs `findings` lead-ins ([gates-and-freeze.md](references/gates-and-freeze.md)).
+- Run `rds verify --compact` and `rds fig joint --paper <tex> --pdf <paper.pdf> --page 1`, then inspect compiled pages via a read-only `flash` visual subagent (<=300-word defect table).
 
-## Stage 2 — Automated Tiered Loop & Rollback (Max 2 Rounds/Tier)
+## Stage 2 — Automated Tiered Loop, Subagent Revision & Rollback (Max 2 Rounds/Tier)
 
-Advance inside an approved tier (`revise -> verify -> page self-audit -> cold rds review --tier <active>`), freezing independent blind reconstructions before author-intent comparison and tracking the 1–6 `scoreboard`:
+Advance inside an approved tier (`revise -> verify --compact -> flash page audit -> cold rds review --tier <active> --compact`), freezing blind reconstructions first and tracking the 1–6 `scoreboard`:
 - **Tier 1 (`--tier method`) -> Tier 2** (`method >= 4.5`, 0 major blockers; run `--mode code-audit --code <dir> --with-paper` once, then `--recheck`).
 - **Tier 2 (`--tier novelty`) -> Tier 3** (`novelty >= 4.5`, 0 structural blockers).
-- **Tier 3 (`--tier exposition`) -> Stage 3** (`exposition >= 4.5`, `ai_slop_risk == low`, `--compare <baseline>` clears without diluting claims or counterevidence).
-- **Controlled Rollback**: On `escalation_needed != none`, `SCORE_REGRESSION_REVERT`, or `REVIEW_ROUND_CAP`, halt for decision (`rds review <target> --rollback tier1|tier2`).
+- **Tier 3 (`--tier exposition`) -> Stage 3** (`exposition >= 4.5`, `ai_slop_risk == low`, `--compare <baseline>` passes without diluting counterevidence).
+- **Subagent Isolation & Rollback**: Keep the main session as chief editor—pack dirty sections via `rds brief <sec> --paper <dir> --out` for same-tier (`self`/`inherit`) section subagents (parallel on disjoint `.tex` files, serial on shared files), hand off windows via `rds brief --handoff <dir>`, and halt on `escalation_needed != none` / `SCORE_REGRESSION_REVERT` / `REVIEW_ROUND_CAP` (`--rollback tier1|tier2`).
 
 ## Stage 3 — Final Typesetting & Single-Source Bilingual HTML
 
-After all tiers clear (`--tier all` / `--mode freeze`): run `rds verify --no-sorry` and `rds bib --fix-dblp`; polish layout via `latex-typeset`; refresh `paper_bilingual_zh_en.html` from English `.tex` via `rds bilingual <paper_dir>` (SHA-1 hash-cached ZH + collapsible EN; skip standalone Chinese PDF unless submitting to a Chinese journal/thesis). Rebuttals: [rebuttal.md](references/rebuttal.md).
+After all tiers clear (`--tier all` / `--mode freeze`): run `rds verify --no-sorry --compact` and `rds bib --fix-dblp`; polish layout via `latex-typeset`; refresh `paper_bilingual_zh_en.html` via `rds bilingual <dir>` (skip standalone ZH PDF unless targeting a Chinese venue). Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand
 

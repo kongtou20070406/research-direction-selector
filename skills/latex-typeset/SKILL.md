@@ -11,7 +11,7 @@ Run final page-limit layout and visual typesetting in **Stage 3 (after claims, t
 
 1. Capture a prose-token snapshot: `python skills/latex-typeset/scripts/layout_audit.py MAIN_TEX --snapshot-prose SNAP.json`.
 2. Collect all overfull boxes, float collisions, and margin violations once (`layout_audit.py MAIN_TEX --log LOG --pdf PDF --json [--render-annotated]` or `paper_gate.py PAPER_ROOT --fix --layout-check [--render-pages]`), apply layout fixes in one batch, recompile, and verify prose invariance (`--verify-prose`).
-3. Render and visually inspect preview PNGs (`.gate_cache/typeset_preview/` or `.gate_cache/layout_preview/page_*.png`) on template changes, strict page limits, and final delivery (`Model="flash"` subagent when context `>= 150k`).
+3. Render and visually inspect preview PNGs (`.gate_cache/typeset_preview/` or `.gate_cache/layout_preview/page_*.png`) on template changes, strict page limits, and final delivery: offload multi-page PNG inspection to a read-only `Model="flash"` visual subagent returning a <=300-word text defect table (`Page | Region | Defect | Fix`) so bulk images never bloat main context (inspect 1–2 focal pages directly only on final sign-off or contested visuals).
 
 ## Typography Standards & Prohibited Shortcuts
 

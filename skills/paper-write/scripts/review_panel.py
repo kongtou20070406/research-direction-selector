@@ -884,8 +884,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check-rw-reuse", type=Path, default=None, help="Check if prior summary's related-work audit is reusable by rw_sha256")
     ap.add_argument("--skip-pitch", action="store_true", help="Record explicit Gate-1 bypass in summary metadata")
     ap.add_argument("--blind-reconstruct", action="store_true", help="Run isolated Stage A/B blind reconstruction before Stage C")
+    ap.add_argument("--compact", action="store_true", help="Print <=20-line chief-editor digest envelope (full JSON stays in out-dir)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
+
+    def _emit_res(payload: dict[str, Any], odir: Path | None = None) -> None:
+        if args.compact:
+            import paper_subagent_pack as psp
+            print(psp.format_review_compact(payload, out_dir=odir), end="")
+        else:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
 
     if args.check_rw_reuse is not None:
         if args.target is None:
@@ -912,7 +920,7 @@ def main(argv: list[str] | None = None) -> int:
             code_dirs, out_dir=out_dir, paper_target=paper_tgt, recheck_from=args.recheck, venue=args.venue,
             model=model, effort=args.effort, timeout=args.timeout, dry_run=args.dry_run,
         )
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _emit_res(res, out_dir)
         if args.dry_run:
             return 0
         if args.require_clean:
@@ -929,7 +937,7 @@ def main(argv: list[str] | None = None) -> int:
             rounds=args.n, max_rounds=args.max_rounds, adaptive=not args.no_adaptive, seed=args.seed,
             focus=args.focus, timeout=args.timeout, dry_run=args.dry_run,
         )
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _emit_res(res, out_dir)
         return 1 if res.get("verdict") in ("revert_soundness_regression", "revert_contribution_dilution", "incomplete") else 0
     if args.mode == "pitch":
         res = run_pitch(
@@ -937,7 +945,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout, image=args.image, author_claim=args.author_claim,
             archetype=args.archetype, dry_run=args.dry_run,
         )
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _emit_res(res, out_dir)
         return 0 if (args.dry_run or res.get("ok")) else 1
     res = run_panel(
         args.target, out_dir=out_dir, venue=args.venue, model=model, cross_family=args.cross_family,
@@ -948,7 +956,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.skip_pitch:
         res["pitch_bypassed"] = True
         (out_dir / "panel_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+    _emit_res(res, out_dir)
     return 0 if (args.dry_run or res.get("ok")) else 1
 
 
