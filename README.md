@@ -47,6 +47,7 @@ When you want to run commands directly from a terminal or CI (available globally
 rds status --ai                                              # 10-second project pulse
 rds frontier align "recurrent latent reasoning"              # Check recent papers & prior limitations
 rds verify paper/ --stage language                           # 0-token offline deterministic audit
+rds verify --repo . --pack audit-context.md                  # 0-token whole-repo health scan + scrubbed review pack
 rds verify --code src/ --with-paper                          # Isolated external-model experiment code audit
 rds review --mode challenge                                  # Optional zero-context second look on current plan
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf
