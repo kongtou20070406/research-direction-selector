@@ -600,10 +600,10 @@ def test_v49_p1_regressions_and_counters(tmp_path, monkeypatch):
     assert [d["code"] for d in _ast("p1g.py", f"from argparse import {_P}\ndef cli():\n    p = {_P}()\n    while True:\n        try:\n            while True:\n                p.{_AA}('--x'); return\n        finally:\n            break\n    args = p.{_PA}([])\n")[0]] == ["UNUSED-ARGPARSE-FLAG"]
     # P1-H: O(B + C + F) builtins alias lookup with zero per-class set rebuilds (structured counter + linear scaling)
     bi_calls = [0]
-    orig_bi = pa._bi_in
-    def _cnt_bi(nm, s):
-        bi_calls[0] += 1; return orig_bi(nm, s)
-    monkeypatch.setattr(pa, "_bi_in", _cnt_bi)
+    orig_bi = pa._fb_lookup
+    def _cnt_bi(fb, k):
+        bi_calls[0] += 1; return orig_bi(fb, k)
+    monkeypatch.setattr(pa, "_fb_lookup", _cnt_bi)
     _ast("p1h.py", "".join(f"import builtins as _C0__b{i}\n" for i in range(40)) + "".join(f"class C{c}:\n    def f(self): return {c}\n" for c in range(20)))
     monkeypatch.undo()
     assert bi_calls[0] < 40, bi_calls
@@ -1372,6 +1372,68 @@ def test_v71_astra_cfg_sweepline_and_scaling(tmp_path):
         t_d.append(time.perf_counter() - t0)
         assert len(c_) == 1, (d_n, c_)
     assert t_d[1] < max(0.35, t_d[0] * 3.2), f"non-linear D-defaults scaling: {t_d}"
+
+
+def test_v72_astra_p1_abcd_and_sparse_merge(tmp_path):
+    # All Astra v71 P1 reproducers (A1, A2, B1, B2, reverse-B2, P1-C nested cli, P1-D sparse match merge, comp if False)
+    hdr = f"from argparse import {_P}\np = {_P}(); p.{_AA}('--foo', default='ok')\nargs = p.{_PA}([])\nns = dict\n"
+    r = tmp_path / "v72"
+    # P1-A1: intermediate short-circuit exit preserves `ns = globals` before later `ns = dict` -> 0 FP
+    _wr(r / "pos_a1_bool_mid.py", hdr + "enabled = True\nreset = False\nenabled and (ns := globals) and reset and (ns := dict)\nprint(ns()['args'].foo)\n")
+    # P1-A2: Dict interleaved key/value eval order -> 0 FP
+    _wr(r / "pos_a2_dict_order.py", hdr + "table = {0: (ns := globals), ns()['args'].foo: 1}\n")
+    _wr(r / "pos_a2_dict_nested.py", hdr + "table = [{0: (ns := globals), ns()['args'].foo: 1}]\n")
+    # P1-B1: while final falsy test evaluation side-effect -> 0 FP
+    _wr(r / "pos_b1_while_exit.py", hdr + "while not (ns := globals):\n    ns = dict\nprint(ns()['args'].foo)\n")
+    # P1-B2: partial branch break through finally -> 0 FP
+    _wr(r / "pos_b2_fin_brk.py", hdr + "for stop in (True,):\n    try:\n        if stop:\n            break\n    finally:\n        ns = globals\n    ns = dict\nprint(ns()['args'].foo)\n")
+    # Reverse B2: finally overwrites break-path globals with dict -> 0 FN (flags foo)
+    _wr(r / "neg_b2_fin_over.py", hdr + "while True:\n    try:\n        ns = globals\n        break\n    finally:\n        ns = dict\nprint(ns())\n")
+    # P1-C: nested function cli(ns=locals) + enclosing local alias + shadow controls
+    _wr(r / "pos_c_nested_cli.py", f"from argparse import {_P}\ndef outer():\n    def cli(ns=locals):\n        p = {_P}(); p.{_AA}('--foo', default='ok')\n        args = p.{_PA}([])\n        print(ns()['args'].foo)\n    cli()\nouter()\n")
+    _wr(r / "pos_c_outer_alias.py", f"from argparse import {_P}\ndef outer():\n    here = locals\n    def cli(ns=here):\n        p = {_P}(); p.{_AA}('--foo', default='ok')\n        args = p.{_PA}([])\n        print(ns()['args'].foo)\n    here = dict\n    cli()\nouter()\n")
+    _wr(r / "pos_c_cls_default.py", f"from argparse import {_P}\nclass C:\n    here = locals\n    def cli(self, ns=here):\n        p = {_P}(); p.{_AA}('--foo', default='ok')\n        args = p.{_PA}([])\n        print(ns()['args'].foo)\n")
+    _wr(r / "pos_c_two_level_closure.py", f"from argparse import {_P}\ndef outer():\n    here = locals\n    def mid():\n        def cli():\n            p = {_P}(); p.{_AA}('--foo', default='ok')\n            args = p.{_PA}([])\n            print(here()['args'].foo)\n        cli()\n    mid()\nouter()\n")
+    _wr(r / "neg_c_outer_over.py", f"from argparse import {_P}\ndef outer():\n    here = locals\n    here = dict\n    def cli(ns=here):\n        p = {_P}(); p.{_AA}('--foo', default='ok')\n        args = p.{_PA}([])\n        print(ns())\n    cli()\nouter()\n")
+    _wr(r / "neg_c_locals_shadow.py", f"from argparse import {_P}\ndef outer():\n    locals = dict\n    def cli(ns=locals):\n        p = {_P}(); p.{_AA}('--foo', default='ok')\n        args = p.{_PA}([])\n        print(ns())\n    cli()\nouter()\n")
+    # Extra precision: comprehension with static `if False` or empty iter skips element walrus -> 0 FN (flags foo)
+    _wr(r / "neg_comp_if_false.py", hdr + "[(ns := globals) for _ in (0,) if False]\nprint(ns())\n")
+    _wr(r / "neg_comp_empty_iter.py", hdr + "[(ns := globals) for _ in ()]\nprint(ns())\n")
+    got = sorted((d["path"], re.search(r"`([^`]+)`", d["message"]).group(1)) for d in au.run_repo_audit(r)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG")
+    assert got == [
+        ("neg_b2_fin_over.py", "foo"),
+        ("neg_c_locals_shadow.py", "foo"),
+        ("neg_c_outer_over.py", "foo"),
+        ("neg_comp_empty_iter.py", "foo"),
+        ("neg_comp_if_false.py", "foo"),
+    ], got
+    # P1-D: N-case match sparse merge deterministic O(N) work-count + wall-clock scaling
+    import sys, time
+    from pathlib import Path as _Path
+    pyast_file = str(_Path(au.__file__).resolve().parent / "rds_repo_pyast.py").lower()
+    ops_m, t_m = [], []
+    for n in (100, 200):
+        rd = tmp_path / f"sc_match_{n}"
+        cases = "".join(f"        case {i}:\n            a{i} = globals\n            f{i} = lambda: 0\n" for i in range(n))
+        _wr(rd / "m_route.py", hdr + "def route(mode):\n    match mode:\n" + cases + "route(0)\n")
+        cnt = [0]
+        def _tr(frame, event, arg):
+            if event == "line" and frame.f_code.co_filename.lower() == pyast_file:
+                cnt[0] += 1
+            return _tr
+        sys.settrace(_tr)
+        try:
+            c_ = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+        finally:
+            sys.settrace(None)
+        ops_m.append(cnt[0])
+        assert len(c_) == 1, (n, c_)
+        t0 = time.perf_counter()
+        c2 = [d for d in au.run_repo_audit(rd)["confirmed"] if d["code"] == "UNUSED-ARGPARSE-FLAG"]
+        t_m.append(time.perf_counter() - t0)
+        assert len(c2) == 1
+    assert ops_m[1] < ops_m[0] * 2.4, f"non-linear deterministic pyast work count on match merge: {ops_m}"
+    assert t_m[1] < max(0.4, t_m[0] * 3.0), f"non-linear match merge scaling: {t_m}"
 
 
 
