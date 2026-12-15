@@ -43,6 +43,12 @@ Before writing LaTeX or generating figures, prepare a single **bilingual (Chines
 ```markdown
 # Stage 0 Scope Blueprint / 范围蓝图 — <Working Title / 暂定题目>
 
+## 0. Four-Beat Abstract Skeleton / 摘要四拍骨架（先锁逻辑再写正文）
+- **Beat 1 · Problem (~15%, 1 sent) / 这个问题是什么**: <ZH> | <EN>
+- **Beat 2 · Causal Motivation (~25–30%, 1–2 sents) / 为什么现有方法在根因上行不通**: <ZH> | <EN>
+- **Beat 3 · Method (~30–35%, 2 sents) / 我们做了什么（顶层核心机制，不堆超参/核函数/消融控件）**: <ZH> | <EN>
+- **Beat 4 · Compact Results (<=25–30%, 1–2 sents, 0–3 nums) / 实验结果怎么样（精炼主线结论，次要消融与统计区间留正文/局限）**: <ZH> | <EN>
+
 ## 1. Core Essence & Unified Method / 核心本质与统一方法
 - **ZH**: <不超过 2 句自然语言，说明方法实际执行的运算与统一机制，不含特设开关>
 - **EN**: <= 2 plain sentences stating what the method actually does; zero optional switches or auxiliary modes.

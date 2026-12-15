@@ -27,14 +27,15 @@ _VENUE_CUES: dict[str, str] = {
 
 SECTION_CARDS: dict[str, dict[str, Any]] = {
     "abstract": {
-        "title": "Abstract One-Shot Card",
+        "title": "Abstract One-Shot Card (4-Beat Contract)",
         "moves": [
-            "1. Sentence 1-2: state the concrete unresolved difficulty or mismatch directly (no 'In recent years').",
-            "2. Middle: name the single operation and the exact variable/property it changes in plain English.",
-            "3. End: report only 1-3 decisive measurements (or 0 for theory/analysis papers) plus scope/boundary; STOP without trailing ', demonstrating/highlighting...' commentary.",
-            "4. Layering: keep the problem, mechanism, scope, and 1-3 decisive results in the Abstract; leave version pins, hardware SKUs, tensor stacks, and per-run tallies to Setup/Results.",
+            "1. Beat 1 — Problem (~15%, 1 sent): state what the problem/task is and why it matters directly (zero 'In recent years'; never open Sentence 1 with your model's parameter count, latency, or score).",
+            "2. Beat 2 — Causal Motivation (~25-30%, 1-2 sents): explain WHY existing approaches fail or hit a structural trade-off at the mechanism level—not just a symptom label.",
+            "3. Beat 3 — What You Do (~30-35%, 2 sents): state the unified top-level mechanism and the core property it changes in plain English; keep hyperparameters, kernel flags, and ablation-control names out of the Abstract.",
+            "4. Beat 4 — Compact Results (<=25-30%, 1-2 sents): report only the headline takeaway with 0-3 decisive numbers and stop cleanly without ', demonstrating/highlighting...' commentary tails.",
+            "5. Layering: keep problem, causal motivation, mechanism, and 0-3 headline results in the Abstract; move secondary ablations, paired-interval/seed disclaimers, cross-task sub-splits, version pins, and GPU/kernel specs to Experiments, Setup, Tables, and Limitations.",
         ],
-        "ceilings": "120-210 words | 0-3 decisive result scalars (never a 10+ number scorecard) | 0 blog prompts | 0 participial commentary tails.",
+        "ceilings": "120-210 words | 4 beats (Problem -> Causal Motivation -> Method -> Compact Results <=30% words) | 0-3 decisive result numbers | 0 ablation/paired-interval/GPU-spec clutter | 0 blog prompts or participial tails.",
         "good_exemplar": (
             "[He et al., CVPR 2016 (ResNet)] Deeper neural networks are more difficult to train. "
             "We present a residual learning framework to ease the training of networks that are substantially deeper than those used previously. "
@@ -43,9 +44,9 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "An ensemble of these residual nets achieves 3.57% error on the ImageNet test set."
         ),
         "bad_antipattern": (
-            "[LLM Scorecard + Commentary] In recent years, deep models have achieved remarkable breakthroughs. "
-            "We propose Unified X (UX) and Dynamic Y (DY), achieving 31.8 dB (+0.62 dB), 32.1 dB (+0.45 dB), 30.9 dB, 0.942 SSIM, 3.88x reach, and 1.24x speed, "
-            "demonstrating the effectiveness of our framework and underscoring its robustness."
+            "[LLM Inverted / Mini-Rebuttal Abstract] We show a 2.01M model segments 8.2MP images in 234 ms on L4 under CUDA Graph. "
+            "A 297-offset shell-shuffled control shows disrupting continuity retains most gains and remains unresolved on held-out DRIVE with wide paired intervals, "
+            "while under the same scaffold matched-recipe Method A leads Task 1 and Method B leads Task 2, achieving 31.8 dB, 32.1 dB, 0.942 SSIM, and 2.08x speedup."
         ),
     },
     "intro": {

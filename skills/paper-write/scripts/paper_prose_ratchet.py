@@ -103,11 +103,27 @@ def _count_audit_speak(text: str) -> list[str]:
     return hits
 
 
+_ABSTRACT_ENV_RE = re.compile(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", re.S)
+
+
 def compute_prose_profile(file_texts: list[tuple[str, str]]) -> dict[str, Any]:
-    """Compute a deterministic 6-axis readability profile across all main-body sections."""
+    """Compute a deterministic 6-axis readability profile across all main-body sections plus Abstract metrics."""
     combined = "\n\n".join(latex_text.strip_tex_comments(t) for _, t in file_texts)
     app_m = pbh._APPENDIX_RE.search(combined)
     main_body = combined[: app_m.start()] if app_m else combined
+    abs_m = _ABSTRACT_ENV_RE.search(main_body)
+    abs_summary: dict[str, Any] | None = None
+    if abs_m:
+        ap = pnp.profile_abstract_text(abs_m.group(1))
+        abs_summary = {
+            "words": ap["words"],
+            "sentences": ap["sentences"],
+            "result_count": ap["result_count"],
+            "result_per_1k": ap["result_per_1k"],
+            "result_word_share": ap["result_word_share"],
+            "audit_strong_count": ap["audit_strong_count"],
+            "audit_clutter_count": ap["audit_clutter_count"],
+        }
 
     body_paras = [p for rel, raw in file_texts for p in pbh.extract_body_paragraphs(raw, rel) if not p["in_appendix"]]
     paren_prof = pbh.profile_body_parentheticals(body_paras)
@@ -201,6 +217,7 @@ def compute_prose_profile(file_texts: list[tuple[str, str]]) -> dict[str, Any]:
         "main_word_units": tot_words,
         "totals": totals,
         "composite_clutter_index": composite,
+        "abstract": abs_summary,
         "sections": sections_out,
     }
 
@@ -332,6 +349,24 @@ def compare_ratchet(baseline: dict[str, Any], current: dict[str, Any]) -> dict[s
             if float(csec["inline_math_per_1k"]) > 55.0:
                 errors.append(f"RATCHET-SECTION-REGRESSION [{key} (unmatched)]: inline_math_per_1k={csec['inline_math_per_1k']} exceeds 55.0/1k")
 
+    b_abs = baseline.get("abstract")
+    c_abs = current.get("abstract")
+    if isinstance(b_abs, dict) and int(b_abs.get("words", 0)) >= 30 and not isinstance(c_abs, dict):
+        errors.append(
+            f"RATCHET-ABSTRACT-REMOVED: baseline contained a {b_abs.get('words')}w Abstract that disappeared in current draft"
+        )
+    elif isinstance(b_abs, dict) and isinstance(c_abs, dict):
+        d_abs_num = int(c_abs.get("result_count", 0)) - int(b_abs.get("result_count", 0))
+        d_abs_clutter = int(c_abs.get("audit_clutter_count", 0)) - int(b_abs.get("audit_clutter_count", 0))
+        d_abs_strong = int(c_abs.get("audit_strong_count", 0)) - int(b_abs.get("audit_strong_count", 0))
+        d_abs_share = float(c_abs.get("result_word_share", 0.0)) - float(b_abs.get("result_word_share", 0.0))
+        if d_abs_num >= 3 and int(c_abs.get("result_count", 0)) >= 5:
+            errors.append(f"RATCHET-ABSTRACT-REGRESSION: abstract result_count jumped {b_abs.get('result_count')} -> {c_abs.get('result_count')} ({d_abs_num:+d})")
+        if d_abs_clutter >= 2 or (int(b_abs.get("audit_strong_count", 0)) == 0 and d_abs_strong >= 1):
+            errors.append(f"RATCHET-ABSTRACT-REGRESSION: abstract audit/ablation clutter jumped {b_abs.get('audit_clutter_count')} -> {c_abs.get('audit_clutter_count')} (strong={c_abs.get('audit_strong_count')})")
+        if d_abs_share >= 0.15 and float(c_abs.get("result_word_share", 0.0)) >= 0.55:
+            errors.append(f"RATCHET-ABSTRACT-REGRESSION: abstract result_word_share jumped {b_abs.get('result_word_share')} -> {c_abs.get('result_word_share')}")
+
     return {
         "ok": not errors,
         "errors": errors,
@@ -377,6 +412,13 @@ def _validate_baseline_profile(obj: Any) -> str | None:
     for k in _REQUIRED_TOTAL_KEYS:
         if not _is_finite_nonneg(totals.get(k)):
             return f"invalid totals.{k} (expected finite non-negative number)"
+    abs_obj = obj.get("abstract")
+    if abs_obj is not None:
+        if not isinstance(abs_obj, dict):
+            return "abstract field must be an object or null"
+        for fk in ("words", "sentences", "result_count", "result_per_1k", "result_word_share", "audit_strong_count", "audit_clutter_count"):
+            if fk in abs_obj and not _is_finite_nonneg(abs_obj[fk]):
+                return f"invalid abstract.{fk}"
     secs = obj.get("sections")
     if secs is not None and not isinstance(secs, dict):
         return "sections field must be an object"

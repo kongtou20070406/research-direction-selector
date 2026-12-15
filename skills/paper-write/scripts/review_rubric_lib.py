@@ -12,20 +12,25 @@ from typing import Any
 
 EVIDENCE_PLACEMENT_CONSTITUTION = (
     "Evidence placement & voice constitution: Every claim must be supported; every number must earn its place in the prose. "
+    "Require a clean 4-beat Abstract (Problem -> Causal Motivation explaining why prior work fails -> Top-Level Mechanism -> Compact Results <=25-30% of words, 0-3 numbers). "
     "Do NOT penalize an Abstract for having 0-2 empirical numbers when Tables/Results carry full measurements, and do NOT force Conclusion to replay Abstract numbers. "
-    "Penalize result-ledger abstracts, prose reciting table rows cell-by-cell, premature Page-1 caveats, performative blog/lecture register "
-    "('Let us pause', 'Here is the catch', 'You might think... But', staged Q&A), and unsupported simplifications that hide reversals or drop scope bounds. "
+    "Penalize result-ledger or mini-rebuttal abstracts (dumping ablation controls, paired-interval caveats, seed/recipe disclaimers, or GPU/kernel specs into the Abstract), "
+    "prose reciting table rows cell-by-cell, premature Page-1 caveats, performative blog/lecture register "
+    "('Let us pause', 'Here is the catch', 'You might think... But', staged Q&A), and unsupported simplifications that hide reversals or drop scope bounds from the manuscript. "
     "Route each fix to its proper `destination` (`abstract|introduction|method|setup|results|table|limitations|conclusion|appendix|track1_method`) rather than piling qualifiers onto Page 1.\n"
 )
 
 COMPARE_EVIDENCE_PRESERVATION = (
-    "Evidence-placement tie-break: When verified claims, scope bounds, and negative results are preserved equally, prefer the draft with clearer structural tension, "
-    "cleaner evidence placement (fewer redundant table recitations or Page-1 scorecards), and restrained academic voice over denser numbers, defensive hedging, or blog-style prose. "
-    "Flag `soundness_regression_in` whenever a shorter draft drops a real failure regime, baseline win, cross-zero CI, or required precondition.\n"
+    "Evidence-placement tie-break: When verified claims, scope bounds, and negative results are preserved equally across the full manuscript, prefer the draft with clearer 4-beat Abstract flow, "
+    "cleaner evidence placement (fewer redundant table recitations or Page-1 scorecards/rebuttal clutter), and restrained academic voice over denser numbers, defensive hedging, or blog-style prose. "
+    "Relocating secondary ablations, paired-interval caveats, seed/recipe qualifiers, or low-level kernel specs OUT of the Abstract into Experiments/Tables/Limitations is proper layering—NEVER flag it as `soundness_regression_in`. "
+    "Flag `soundness_regression_in` ONLY when a shorter draft drops a real failure regime, baseline win, cross-zero CI, or required precondition from the manuscript as a whole.\n"
 )
 
 EXPOSITION_ISSUES = frozenset({
     "SCORECARD_ABSTRACT",
+    "ABSTRACT_MISSING_MOTIVATION",
+    "ABSTRACT_REBUTTAL_BLOAT",
     "TABLE_RECITATION",
     "INSIDER_OPENING",
     "PREMATURE_CAVEAT",
@@ -39,8 +44,9 @@ EXPOSITION_ISSUES = frozenset({
 BLIND_READ_PROMPTS: tuple[str, str, str] = (
     (
         "Stage A (First-Read Reconstruction): Read ONLY the title, abstract, and supplied opening figure.\n"
-        "Reconstruct the unresolved question, proposed operation, and principal claim in your own words.\n"
-        "Identify the stated conditions, quote the shortest supporting passage per point, mark missing items unknown, and do NOT propose revisions."
+        "Reconstruct the 4 Abstract beats in your own words: (1) Problem, (2) Causal Motivation (why existing approaches fail), "
+        "(3) Proposed Method (top-level operation), and (4) Principal Claim & Compact Outcome.\n"
+        "Identify the stated conditions, quote the shortest supporting passage per beat, mark missing/weak beats unknown, flag if results or ablation chatter overwhelm motivation, and do NOT propose revisions."
     ),
     (
         "Stage B (Independent Prediction): Read the introduction, method, and evaluation design (before results).\n"

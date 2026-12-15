@@ -354,8 +354,9 @@ def build_pitch_prompt(excerpt: str, *, venue: str = "ICML", image_name: str = "
         f"{_REVIEWER_ENV_BOUNDARY}{fig_line}{_rtl._rubric.venue_tradition_clause(venue)}{_archetype_rubric_clause(arch, mode='pitch')}"
         f"{_taste_header()}"
         '{"plain_essence": "1-sentence core claim in your own words", "memorable_hook": "1-sentence sharpest counter-intuitive takeaway an AC remembers 24h later", '
+        '"abstract_four_beats": {"problem": "ok|weak|missing", "motivation": "ok|weak|missing", "method": "ok|weak|missing", "compact_results": "ok|bloated|missing"}, '
         '"strongest_angle": "highest-leverage tension to put on Page 1", "paper_shape": "...", "ready_to_draft": true|false, '
-        '"exhibit_gaps": ["missing core proof/ablation/table"], "framing_risks": [...], "sources_consulted": [...]}\n\n'
+        '"exhibit_gaps": ["missing core proof/ablation/table"], "framing_risks": ["flag missing causal motivation or results/ablation bloat in Abstract"], "sources_consulted": [...]}\n\n'
         f"--- PAGE 1 ---\n{excerpt}\n--- END ---"
     )
 
