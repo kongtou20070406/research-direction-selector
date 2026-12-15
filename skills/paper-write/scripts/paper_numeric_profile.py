@@ -41,8 +41,18 @@ _DEFAULT_GUIDANCE: dict[str, tuple[str, str, str]] = {
     ),
     "NARR-ABSTRACT-OVERLONG": (
         "abstract",
-        "Compress the Abstract toward 150-200 words by removing secondary variants and protocol details.",
+        "Compress the Abstract toward 150-200 words in 4 beats (Problem ~15% -> Causal Motivation ~25-30% -> Mechanism ~30-35% -> Compact Results <=25-30%).",
         "Preserve the core discrepancy, mechanism, primary outcome, and holding condition.",
+    ),
+    "NARR-ABSTRACT-AUDIT-CLUTTER": (
+        "results",
+        "Move ablation control names, paired-interval/seed disclaimers, and GPU/kernel implementation specs out of the Abstract into Experiments, Setup, or Limitations; keep the Abstract focused on Problem -> Causal Motivation -> Mechanism -> Compact Results.",
+        "Keep every control, statistical interval, and negative/failure boundary intact in Experiments, Tables, and Limitations—never delete them from the manuscript.",
+    ),
+    "NARR-ABSTRACT-STRUCTURE": (
+        "abstract",
+        "Structure the Abstract in 4 beats: (1) what the problem is (1 sent), (2) why existing methods fail / causal motivation (1-2 sents), (3) what your method does at the mechanism level (2 sents), and (4) compact headline results (1-2 sents, <=30% of words).",
+        "Keep concrete mechanism naming and verified claims; never fabricate motivation or inflate novelty.",
     ),
     "NARR-CHECKLIST-QUESTION": (
         "introduction",
@@ -162,6 +172,8 @@ _CANONICAL_ISSUE_GROUPS: dict[str, str] = {
     "RHYTHM-SYMMETRY-CRUTCH": "ai_rhythm",
     "NARR-ABSTRACT-LEDGER": "abstract_density",
     "NARR-ABS-NUMWALL": "abstract_density",
+    "NARR-ABSTRACT-AUDIT-CLUTTER": "abstract_audit_clutter",
+    "NARR-ABSTRACT-STRUCTURE": "abstract_structure",
     "CAPTION-UNREADABLE-SOUP": "caption_density",
     "CAPTION_TOO_LONG": "caption_density",
     "RHET-EVASIVE-SPIN": "evasive_spin",
@@ -331,6 +343,7 @@ _WORD_MULT_RE = re.compile(r"\b(?:twofold|threefold|fourfold|fivefold|tenfold)\b
 def classify_numeric_spans(text: str) -> dict[str, Any]:
     """Classify numeric expressions into empirical result scalars vs non-result structural/protocol numerals."""
     clean = re.sub(r"\\(?:cite[a-z*]*|ref|eqref|label)\{[^}]*\}", " ", text)
+    clean = re.sub(r"\\[,;:!]|(?<!\d)~|~(?!\d)", " ", clean)
     # Strip math subscripts/superscripts like r_{90}, 256^2, g \le 4, 16x16 before result counting
     masked = re.sub(r"[A-Za-z]_\{?\d+\}?|\b\d+\^\d+|\b\d+\s*[x×]\s*\d+\b|\b\d+-?D\b|\b(?:FP|BF|INT)\d+\b|\b[A-Za-z]\s*(?:\\le|\\ge|<=|>=)\s*\d+", " ", clean)
     result_scalars: list[str] = []
@@ -426,25 +439,203 @@ def _strip_floats_and_code_only(tex: str) -> str:
     )
 
 
+_ABS_AUDIT_STRONG_RE = re.compile(
+    r"(?:"
+    r"\b(?:wide\s+)?paired\s+(?:confidence\s+)?intervals?\b"
+    r"|\bmatched[-\s]+recipe\b"
+    r"|\b(?:shell[-\s]+shuffled|fixed[-\s]+union|retrained|ablation|shuffled[-\s]+signal)\s+(?:[A-Za-z0-9_-]+\s+){0,2}controls?\b"
+    r"|\b(?:remains?|statistically)\s+unresolved\s+on\s+held[-\s]+out\b"
+    r"|\b(?:under\s+the\s+same|inside\s+(?:the\s+same|our)\s+decoupled)\s+scaffold\b"
+    r"|\bscaffold[-\s]+matched\b"
+    r"|\b(?:across\s+(?:three|3|five|5|\d+)\s+seeds?|[35]-seed|per[-\s]+seed)\b"
+    r"|\b\d+-offset\b"
+    r"|\b(?:bootstrap|paired)\s+95\s*\\?%\s*CI\b"
+    r"|\bworst\s+(?:scene|seed|clip|case|trajectory)\b"
+    r"|\bwithin\s+noise\b"
+    r"|配对置信区间|统计未分胜负|多种子(?:重训)?对照|同配方|同一脚手架下|消融对照|留出集"
+    r")",
+    re.I,
+)
+_ABS_SPEC_CLUTTER_RE = re.compile(
+    r"(?:"
+    r"\bCUDA\s+Graph\b"
+    r"|\bfused\s+(?:CUDA|Triton)\s+kernels?\b"
+    r"|\bFlexAttention\b"
+    r"|\b(?:L4|A100|H100|V100|RTX\s*\d+)\b"
+    r"|\b(?:FP32|BF16|FP16|INT8)\b"
+    r"|融合\s*(?:CUDA|Triton)\s*核|纯\s*FP32|单卡低显存"
+    r")",
+    re.I,
+)
+_ABS_THESIS_FIRST_RE = re.compile(
+    r"^\s*(?:this\s+(?:paper|work)\s+(?:shows|demonstrates|investigates|studies|proves|examines)|we\s+(?:show|prove|investigate|study)\s+that\b|本文(?:研究|表明|证明))",
+    re.I,
+)
+_ABS_MOTIVATION_CUE_RE = re.compile(
+    r"(?:"
+    r"\b(?:however|yet|but|although|despite|whereas|unlike|instead(?:\s+of)?|rather\s+than|without|nevertheless|nonetheless|"
+    r"complex|dispens\w*|attenuat\w*|detours?|difficult|hard|challenging|limit(?:ed|s|ation|ations)?|"
+    r"slow|memory-hungry|expensive|costly|overhead|bottleneck|fail(?:s|ed|ure)?|scarce|strain(?:s|ed)?|"
+    r"break(?:s|ing)?|suffer(?:s|ing)?|struggle(?:s|ing)?|lack(?:s|ing)?|cannot|unable|myopic|bias(?:ed)?|"
+    r"degrad(?:e|es|ation)|quadratic|trade[-\s]?off|rel(?:y|ies)\s+on|not\s+necessary|rarely|in\s+practice|"
+    r"gap|open\s+problem|unsolved|unresolved|know\s+very\s+little|miss(?:ing)?\s+principle|ignored?|overlook(?:ed)?|"
+    r"conflict|drift|flip(?:s|ping)?|stitching\s+artifacts?)\b"
+    r"|然而|但是|但|却|受限于|稀缺|瓶颈|难以|失效|平方级|破坏|局限|偏置|短浅|漂移|翻转|很少|接缝|无法|代价|开销|退化|不足|困难"
+    r")",
+    re.I,
+)
+_ABS_METHOD_VERB_RE = re.compile(
+    r"(?:\b(?:we\s+(?:propose|introduce|present|develop|design|formulate|combine|replace|adopt|construct)|"
+    r"(?:in\s+this\s+(?:paper|work),?\s+we|this\s+(?:paper|work))\s+(?:proposes?|introduces?|presents?|develops?|designs?))\b|"
+    r"本文提出|我们提出|本文结合|本文引入|本文设计)",
+    re.I,
+)
+_ABS_RESULT_SENT_CUE_RE = re.compile(
+    r"(?:"
+    r"\b(?:outperform\w*|improv\w*|achiev\w*|attain\w*|obtain\w*|reach\w*|surpass\w*|lead(?:s|ing)?\s+on|"
+    r"cuts?\b|reduc\w*|speeds?\s+up|faster|speedup|accelerat\w*|retain\w*|transfers?\s+directly|"
+    r"PSNR|SSIM|BLEU|F1|AP\b|MACs|perplexity|accuracy|error\s+on|top-1|latenc\w*|experiments?\s+on|"
+    r"(?:on|across)\s+(?:three|four|five|multiple|\d+)\s+(?:datasets?|benchmarks?|splits?|backbones?))\b"
+    r"|优于|领先|提升|减少|提速|改善|在.{1,25}上.{0,20}(?:F1|PSNR|MACs|精度|外推|延迟)"
+    r")",
+    re.I,
+)
+_ABS_ABBREV_DOT_RE = re.compile(
+    r"\b(e\.g|i\.e|vs|cf|etc|et\s+al|Fig|Figs|Tab|Sec|Eq|App|seq|approx|Dr|Prof)\.",
+    re.I,
+)
+_ABS_INVERTED_OPEN_RE = re.compile(
+    r"(?:"
+    r"\b(?:we\s+show\s+(?:that\s+)?a\s+\d+(?:\.\d+)?[MBK]\b|"
+    r"achieves?\s+\d+(?:\.\d+)?\s*(?:%|\\\%|dB|BLEU|PSNR|F1)|"
+    r"outperforms?\s+.{0,40}\bby\s+\d|"
+    r"reduces?\s+.{0,35}\bby\s+\d|"
+    r"in\s+one\s+\d+(?:\.\d+)?\s*(?:ms|s)\b)"
+    r"|在.{1,20}上(?:达到|取得|提升|降低)\s*[-+]?\d+(?:\.\d+)?\s*(?:%|\\\%|dB|点|倍)"
+    r")",
+    re.I,
+)
+
+
+def _strip_abs_latex_to_plain(raw: str) -> str:
+    txt = re.sub(r"\\(?:cite[a-z*]*|ref|eqref|label)\{[^}]*\}", " ", raw)
+    txt = re.sub(r"\\[,;:!]|~", " ", txt)
+    txt = re.sub(r"\\%", "%", txt)
+    txt = re.sub(r"\\(?:textbf|emph|textit|textrm|texttt|mathrm|text)\{([^{}]*)\}", r"\1", txt)
+    txt = re.sub(r"\\(?:times|\\times)", "x", txt)
+    txt = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", txt)
+    txt = re.sub(r"[{}]", "", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _split_abs_sentences(plain: str) -> list[str]:
+    protected = _ABS_ABBREV_DOT_RE.sub(lambda m: m.group(1) + "\x00", plain)
+    raw_sents = re.split(r"(?<=[.!?。！？])\s+|(?<=[。！？])", protected)
+    return [
+        s.replace("\x00", ".").strip()
+        for s in raw_sents
+        if len(s.split()) >= 4 or len(re.findall(r"[\u4e00-\u9fff]", s)) >= 12
+    ]
+
+
+def profile_abstract_text(abs_tex: str) -> dict[str, Any]:
+    """Compute 4-beat structure, result share, numeric density & audit-clutter metrics for an Abstract (0/12 FP on pre-AI classics)."""
+    abs_txt = _strip_floats_and_code_only(abs_tex)
+    plain = _strip_abs_latex_to_plain(abs_txt)
+    sents = _split_abs_sentences(plain)
+    words = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", plain)) + len(re.findall(r"[\u4e00-\u9fff]", plain))
+    num_prof = classify_numeric_spans(abs_txt)
+    res_count = int(num_prof["result_count"])
+    res_per_1k = round(res_count * 1000.0 / max(1, words), 2)
+
+    method_idx = next((i for i, s in enumerate(sents) if _ABS_METHOD_VERB_RE.search(s)), None)
+    start_res = (method_idx + 1) if method_idx is not None else max(1, len(sents) // 2)
+    res_sents = 0
+    res_words = 0
+    for i, s in enumerate(sents):
+        if i >= start_res:
+            sp = classify_numeric_spans(s)
+            if sp["result_count"] > 0 or _ABS_RESULT_SENT_CUE_RE.search(s) or _ABS_AUDIT_STRONG_RE.search(s):
+                res_sents += 1
+                res_words += len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", s)) + len(re.findall(r"[\u4e00-\u9fff]", s))
+    res_share = round(res_words / max(1, words), 3)
+
+    strong_hits = list(dict.fromkeys(m.group(0).strip() for m in _ABS_AUDIT_STRONG_RE.finditer(plain)))
+    spec_hits = list(dict.fromkeys(m.group(0).strip() for m in _ABS_SPEC_CLUTTER_RE.finditer(plain)))
+    inverted_open = bool(sents and _ABS_INVERTED_OPEN_RE.search(sents[0]))
+    thesis_first = bool(sents and _ABS_THESIS_FIRST_RE.search(sents[0]))
+    mot_span_end = max(2, method_idx + 1) if method_idx is not None else 0
+    up_to_method = " ".join(sents[:mot_span_end]) if method_idx is not None else ""
+    missing_mot = bool(
+        len(sents) >= 4
+        and not thesis_first
+        and method_idx is not None
+        and not _ABS_MOTIVATION_CUE_RE.search(up_to_method)
+    )
+    return {
+        "words": words,
+        "sentences": len(sents),
+        "result_count": res_count,
+        "result_events": int(num_prof["result_events"]),
+        "result_scalars": list(num_prof["result_scalars"]),
+        "result_per_1k": res_per_1k,
+        "result_sents": res_sents,
+        "result_word_share": res_share,
+        "audit_strong_hits": strong_hits,
+        "audit_spec_hits": spec_hits,
+        "audit_strong_count": len(strong_hits),
+        "audit_clutter_count": len(strong_hits) + len(spec_hits),
+        "inverted_opening": inverted_open,
+        "missing_motivation": missing_mot,
+        "method_sent_idx": method_idx,
+    }
+
+
 def check_evidence_placement(combined_clean: str, main_body: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Run the 5 chapter-aware evidence-placement detectors + return parse coverage summary."""
+    """Run the chapter-aware evidence-placement & 4-beat Abstract detectors + return parse coverage summary."""
     secs = _split_sections_map(main_body)
     table_nums = extract_table_numbers(combined_clean)
     diags: list[dict[str, Any]] = []
     abs_prof: dict[str, Any] = {}
 
-    # 1. NARR-ABSTRACT-LEDGER (0/12 FP on ResNet, Transformer, ViT, MAE, ConvNeXt, FlashAttention, ACL classics)
+    # 1. Abstract 4-beat discipline (0/12 FP on ResNet, Transformer, ViT, MAE, ConvNeXt, FlashAttention, ACL/TACL/UMAP classics)
     if "abstract" in secs:
-        abs_txt = _strip_floats_and_code_only(secs["abstract"])
-        abs_prof = classify_numeric_spans(abs_txt)
-        abs_sents = [x for x in re.split(r"(?<=[.!?。！？])\s+", abs_txt.strip()) if len(x.split()) >= 4]
-        if abs_prof["result_count"] >= 9 or (abs_prof["result_count"] >= 7 and len(abs_sents) <= 4):
+        abs_prof = profile_abstract_text(secs["abstract"])
+        rc = abs_prof["result_count"]
+        ns = abs_prof["sentences"]
+        p1k = abs_prof["result_per_1k"]
+        r_sents = abs_prof["result_sents"]
+        r_share = abs_prof["result_word_share"]
+        if rc >= 8 or (rc >= 5 and p1k >= 34.0) or (rc >= 5 and ns <= 5) or (r_sents >= 4 and r_share >= 0.58):
+            reason = (
+                f"{rc} empirical result numbers ({p1k}/1k, {abs_prof['result_events']} events): {', '.join(abs_prof['result_scalars'][:6])}"
+                if rc >= 5
+                else f"{r_sents}/{ns} sentences ({int(round(r_share * 100))}% of words) recite experimental results"
+            )
             diags.append(make_diagnostic(
                 "NARR-ABSTRACT-LEDGER", "warning",
-                f"Abstract packs {abs_prof['result_count']} empirical result numbers ({abs_prof['result_events']} events): {', '.join(abs_prof['result_scalars'][:6])}",
+                f"Abstract overloads results ({reason})",
                 move_to="results",
-                rewrite_move="Keep only the 1-3 decisive measurements that establish the central answer; move per-dataset breakdowns, seeds, and auxiliary deltas to Results/Tables.",
-                guardrail="Preserve the primary comparison direction, evaluation scope, and any material exception.",
+                rewrite_move="Keep results to <=25-30% of the Abstract (1-2 sentences, 0-3 decisive numbers); move per-dataset breakdowns, seeds, and auxiliary deltas to Results/Tables.",
+                guardrail="Preserve the primary comparison direction, evaluation scope, and any material exception in Results/Limitations.",
+                location="abstract",
+            ))
+        if abs_prof["audit_strong_count"] >= 1 or len(abs_prof["audit_spec_hits"]) >= 2:
+            samps = ", ".join((abs_prof["audit_strong_hits"] + abs_prof["audit_spec_hits"])[:5])
+            diags.append(make_diagnostic(
+                "NARR-ABSTRACT-AUDIT-CLUTTER", "warning",
+                f"Abstract leaks ablation/audit caveats or low-level GPU/kernel specs ({samps})",
+                location="abstract",
+            ))
+        if abs_prof["inverted_opening"] or abs_prof["missing_motivation"]:
+            why_struct = (
+                "Sentence 1 reports benchmark/runtime/parameter numbers before establishing the problem and motivation"
+                if abs_prof["inverted_opening"]
+                else "jumps from topic intro to 'We propose...' without stating why prior approaches fail (missing causal motivation)"
+            )
+            diags.append(make_diagnostic(
+                "NARR-ABSTRACT-STRUCTURE", "warning",
+                f"Abstract breaks 4-beat flow: {why_struct}",
                 location="abstract",
             ))
 
@@ -527,6 +718,14 @@ def check_evidence_placement(combined_clean: str, main_body: str) -> tuple[list[
         "tables_indexed": len(re.findall(r"\\begin\{tabular\*?\}", combined_clean)),
         "table_numbers_indexed": len(table_nums),
         "abstract_result_count": abs_prof.get("result_count", 0) if abs_prof else None,
+        "abstract_profile": {
+            "words": abs_prof["words"],
+            "sentences": abs_prof["sentences"],
+            "result_count": abs_prof["result_count"],
+            "result_per_1k": abs_prof["result_per_1k"],
+            "result_word_share": abs_prof["result_word_share"],
+            "audit_clutter_count": abs_prof["audit_clutter_count"],
+        } if abs_prof else None,
     }
     return diags, coverage
 

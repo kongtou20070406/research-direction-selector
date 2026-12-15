@@ -479,7 +479,15 @@ def build_section_packet(
         "",
         "## 3. Section Diagnostics & Prose-Ratchet Baseline",
     ]
-    if sec_metrics:
+    if sec["key"] == "abstract" and isinstance(ratchet_prof.get("abstract"), dict):
+        am = ratchet_prof["abstract"]
+        lines.append(
+            f"- **Current Abstract metrics**: words={am.get('words')} | sents={am.get('sentences')} | "
+            f"result_nums={am.get('result_count')} ({am.get('result_per_1k')}/1k, target 0-3, hard cap <5) | "
+            f"result_word_share={int(round(float(am.get('result_word_share') or 0.0) * 100))}% (target <=30%, cap <58%) | "
+            f"audit_clutter={am.get('audit_clutter_count')} (cap 0)"
+        )
+    elif sec_metrics:
         lines.append(
             f"- **Current metrics**: words={sec_metrics.get('words')} | "
             f"result_nums={sec_metrics.get('result_num_per_1k')}/1k (cap <=45, max/sent={sec_metrics.get('max_sent_result_nums')} <6) | "

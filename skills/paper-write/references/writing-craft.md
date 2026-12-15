@@ -30,7 +30,7 @@ Route by central contribution (e.g., an IO-aware attention paper at NeurIPS foll
 
 | Section | Reader Inference | Evidence Placement |
 | --- | --- | --- |
-| **Title / Abstract** | What changed & under what conditions? | State concrete mechanism/finding (omit `Beyond`/`Towards`). Abstract selects only essential answers (**no numeric quota**; pre-AI ICML median = 0). |
+| **Title / Abstract** | Problem, motivation, method, outcome? | Concrete mechanism/finding (no `Beyond`/`Towards`). Follow 4 beats (**Problem ~15% -> Causal Motivation ~25-30% -> Method ~30-35% -> Compact Results <=30%**, 0-3 numbers); keep ablations, paired CIs, and GPU/kernel specs in Results/Limitations. |
 | **Intro / Related** | Why is the question open & closest prior? | Smallest contrast establishing the gap; avoid checklist questions and empty `\textbf{Method.}` bullets; compare prior assumptions fairly. |
 | **Method** | What operation produces the effect? | Define variables, computation, assumptions, and testable consequences; omit final test leaderboards. |
 | **Experiments** | Which explanation survives controls? | Organize by question (Question -> Control -> Finding -> Interpretation -> Exception); never recite table rows. |
