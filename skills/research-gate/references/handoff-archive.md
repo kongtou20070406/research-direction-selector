@@ -24,3 +24,11 @@ Use [program.py](../scripts/program.py) when archiving a stage or transferring a
 python skills/research-gate/scripts/program.py freeze PLAN.json --out PLAN.frozen.json
 python skills/research-gate/scripts/program.py verify PLAN.frozen.json
 ```
+
+## Upstream Obelisk memory & evidence bridge (`rds recall`)
+
+`scripts/obelisk_bridge.py` bridges local cognitive Markdown files (project `GOAL/BELIEFS/NOTEBOOK/DECISIONS` and Vault notes) directly to upstream `@obelisk-apps/cli` (`--search`, `--query`, `--attune`) without opening SQLite directly or maintaining a second database:
+
+- **Read-only retrieval & evidence provenance**: `rds recall [query]` (sessions), `rds recall memories [english query]` (`memories()` FTS5 over English `summary` + `path`), `rds recall context <uuid>` (`context()` + optional `--raw-offset`), and `rds recall file-history <path>`.
+- **Controlled `--attune` writes (dry-run by default)**: `rds recall remember <file.md> --summary "<pure English summary>" [--anchor A ...] [--apply]` and `rds recall forget <id> --reason "<why>" [--apply]`. Always validates file existence and pure-English `summary` (upstream Obelisk rejects CJK in `summary`; place CJK/ID tokens in `--anchor`) and never mutates without explicit `--apply`.
+- **Read-only reconciliation**: `rds recall sync-plan [--vault DIR] [--json]` partitions local cognitive Markdown files into `synced`, `unregistered`, and `stale_memories` (missing on disk) with zero writes.

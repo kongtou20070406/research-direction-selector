@@ -91,7 +91,7 @@ rds cadence [target] [--json]       # Optional HoloCadence-1D non-blocking parag
 rds plain [file] [--mode chat|prose] [--json] # 0-token plain-language chat (A/B options) & 27 machine-draft habits checker
 rds migrate [dir] [--report-json|--apply] # Inspect or safely migrate a legacy project to RDS v8.2
 rds share [args...]                 # Export/verify lightweight collaborator share repo
-rds recall [query] [--ai]           # Project-scoped Obelisk cross-session recall (recent sessions or FTS search)
+rds recall [query|memories|remember|forget|context|file-history|sync-plan] [--ai] # Upstream Obelisk CLI bridge (sessions, native memories/--attune, causal context & read-only cognitive-MD sync plan)
 rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub (wraps colab_hub.py; 503/412 fallback)
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS alerts, advisory default + 429 failover)
 rds proxy [list|switch|heal] [--ai] # Clash/Mihomo per-domain route tracer & opt-in Selector node switcher/healer (`extras/ops/proxy_probe.py`)
