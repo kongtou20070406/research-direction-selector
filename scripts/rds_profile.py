@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -273,36 +272,11 @@ def active_gpt_boost(today: object = None) -> dict[str, Any]:
     }
 
 
-def profile_id() -> str:
-    p = resolve_profile_path()
-    if p is None:
-        return "public"
-    sha = hashlib.sha256(str(p.resolve()).encode("utf-8")).hexdigest()[:8]
-    prof = load_profile()
-    pid = prof.get("id")
-    if isinstance(pid, str) and pid.strip():
-        slug = "".join(c if (c.isalnum() or c in "-_") else "_" for c in pid.strip())[:16]
-        return f"{slug}_{sha}"
-    return sha
-
-
 def profile_str(key: str, default: str, *, allow_empty: bool = False) -> str:
     val = load_profile().get(key)
     if isinstance(val, str) and (allow_empty or val != ""):
         return val
     return default
-
-
-def profile_int(key: str, default: int) -> int:
-    val = load_profile().get(key)
-    if isinstance(val, bool):
-        return default
-    if isinstance(val, int):
-        return val
-    try:
-        return int(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
 
 
 def _quota_router_mod():
@@ -360,28 +334,6 @@ def role_model(role_or_model: str, *, skill: str = "") -> str:
             if upgraded != target:
                 return upgraded
     return target
-
-
-def skill_extra_refs(skill: str) -> list[Path]:
-    p_path = resolve_profile_path()
-    if p_path is None or not skill:
-        return []
-    prof = load_profile()
-    extra = prof.get("skill_extra_refs")
-    if not isinstance(extra, dict):
-        return []
-    rels = extra.get(skill)
-    if not isinstance(rels, list):
-        return []
-    base = p_path.resolve().parent
-    out: list[Path] = []
-    for rel in rels:
-        if not isinstance(rel, str) or not rel.strip():
-            continue
-        cand = Path(rel) if Path(rel).is_absolute() else (base / rel)
-        if cand.is_file():
-            out.append(cand.resolve())
-    return out
 
 
 def workflow_updates_files() -> list[Path]:
@@ -646,7 +598,6 @@ def _run_openai_http(
 
 _swap_cmd_model = rds_exec.swap_cmd_model
 _infer_failover_tier = rds_exec.infer_failover_tier
-_rmtree_quiet = rds_exec.rmtree_quiet
 
 
 def resolve_colab_hub_dir(override: Path | str | None = None, *, profile: dict[str, Any] | None = None) -> Path:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 _TOKEN = re.compile(r"\\([A-Za-z@]+\*?|[\s\S])|\$\$?|[{}&]")
 TEX_COMMENT_RE = re.compile(r"(?<!\\)(?:\\\\)*(?P<cmt>%[^\n]*)")
@@ -112,47 +111,6 @@ _LITERALS = {"%": "%", "&": "&", "#": "#", "_": "_", "{": "{", "}": "}", "$": "$
              ",": " ", ";": " ", ":": " ", " ": " ", "enspace": " ", "quad": " ", "qquad": " "}
 
 
-def draft_format(draft_dir: Path, fmt: str | None = None) -> str:
-    if fmt is not None:
-        if fmt not in ("md", "tex"):
-            raise ValueError(f"Unknown draft format: {fmt!r}")
-        return fmt
-    if (draft_dir / "latex" / "sections_en").is_dir() or (draft_dir / "latex" / "sections_zh").is_dir():
-        return "tex"
-    for sub in ("sections_en", "sections_zh"):
-        sec_dir = draft_dir / sub
-        if sec_dir.is_dir() and any(sec_dir.glob("*.tex")):
-            return "tex"
-    return "md"
-
-
-def section_dirs(draft_dir: Path, fmt: str) -> tuple[Path, Path]:
-    if fmt == "tex":
-        if (draft_dir / "latex" / "sections_en").is_dir() or (draft_dir / "latex" / "sections_zh").is_dir():
-            root = draft_dir / "latex"
-        elif (draft_dir / "sections_en").is_dir() or (draft_dir / "sections_zh").is_dir():
-            root = draft_dir
-        else:
-            root = draft_dir / "latex"
-    else:
-        root = draft_dir
-    return root / "sections_en", root / "sections_zh"
-
-
-def binding_section_path(file: str, fmt: str, draft_dir: Path | None = None) -> Path:
-    """Resolve a legacy section binding to its current LaTeX source."""
-    path = Path(file.replace("\\", "/"))
-    if fmt == "tex" and len(path.parts) == 2 and path.parts[0] in ("sections_en", "sections_zh"):
-        if (
-            draft_dir is not None
-            and not (draft_dir / "latex" / path.parts[0]).is_dir()
-            and (draft_dir / path.parts[0]).is_dir()
-        ):
-            return path.with_suffix(".tex")
-        path = Path("latex") / path.with_suffix(".tex")
-    return path
-
-
 def _group(text: str, pos: int, opener: str) -> tuple[str, int] | None:
     while pos < len(text) and text[pos].isspace():
         pos += 1
@@ -210,10 +168,6 @@ def _without_references(source: str) -> tuple[str, set[str]]:
         start = stop
     chunks.append(text[start:])
     return "".join(chunks), labels
-
-
-def section_labels(source: str) -> set[str]:
-    return _without_references(source)[1]
 
 
 def _end_pattern(delimiter: str) -> re.Pattern:
@@ -338,11 +292,6 @@ def latex_to_text(source: str, *, for_checks: bool = False) -> str:
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     text, _ = _without_references(source)
     return _render(text, for_checks).strip()
-
-
-def read_section(path: Path, *, for_checks: bool = False) -> str:
-    raw = path.read_text(encoding="utf-8-sig")
-    return latex_to_text(raw, for_checks=for_checks) if path.suffix == ".tex" else raw
 
 
 _NUM_VAL_RE = re.compile(r"^([+\-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)(%?)$")

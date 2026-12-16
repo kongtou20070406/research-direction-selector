@@ -2,15 +2,13 @@
 
 Single source of truth for:
 - Windows Toast notifications (``notify_windows``)
-- Local NVIDIA GPU queries via ``nvidia-smi`` (``probe_local_gpu``, ``query_gpu_brief``, ``query_gpu_metrics``)
+- Local NVIDIA GPU queries via ``nvidia-smi`` (``probe_local_gpu``)
 - Proofline zero-GPU profiler discovery/loading (``candidate_proofline_roots``, ``load_proofline``)
-- Research-program focus scope & Markdown table helpers (``focus_set``, ``md_cell``, ``md_table_rows``, ``md_table``)
 - Atomic file writes, advisory locks, and process-liveness checks
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 import errno
 import importlib
@@ -57,14 +55,6 @@ def resolve_ops_or_gate(name: str) -> Path | None:
         if cand.is_file():
             return cand
     return None
-
-
-def load_ops_or_gate(name: str, *, prefix: str = "ops"):
-    """Load a sibling module from extras/ops/ or skills/research-gate/scripts/."""
-    path = resolve_ops_or_gate(name)
-    if path is None:
-        return None
-    return load_module(path, f"{prefix}_{name}")
 
 
 def write_atomic(path: Path, content: str) -> None:
@@ -159,57 +149,6 @@ def probe_local_gpu(*, fixture_env: str = "COLAB_HUB_LOCAL_GPU_JSON_FILE", runne
         return None
 
 
-def query_gpu_brief(*, runner=None) -> str:
-    """Return a concise single-line local GPU summary from nvidia-smi, or '' when unavailable."""
-    run_fn = subprocess.run if runner is None else runner
-    extra = WIN_NO_WINDOW if (os.name == "nt" and (runner is None or runner is subprocess.run)) else {}
-    try:
-        res = run_fn(
-            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            **extra,
-        )
-        if res.returncode == 0 and (res.stdout or "").strip():
-            return " ".join(res.stdout.strip().splitlines()[0].split())[:60]
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return ""
-
-
-def query_gpu_metrics(*, runner=None) -> list[tuple[int, int]] | None:
-    """Return [(gpu_util_pct, mem_used_mib), ...] for all local GPUs, or None if unavailable."""
-    run_fn = subprocess.run if runner is None else runner
-    extra = WIN_NO_WINDOW if (os.name == "nt" and (runner is None or runner is subprocess.run)) else {}
-    try:
-        result = run_fn(
-            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            **extra,
-        )
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode or not (result.stdout or "").strip():
-        return None
-    rows: list[tuple[int, int]] = []
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            continue
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 2:
-            continue
-        try:
-            rows.append((int(float(parts[0])), int(float(parts[1]))))
-        except ValueError:
-            continue
-    return rows
-
-
 def candidate_proofline_roots(repo_root: Path | None = None) -> tuple[list[Path], bool]:
     """Return (candidate_roots, is_explicit) for discovering an optional Proofline checkout."""
     profile_root = ""
@@ -279,54 +218,6 @@ def load_proofline(
         if warn_prefix:
             print(f"{warn_prefix}: {first_exc}", file=sys.stderr)
         return None
-
-
-def focus_set(prog: dict) -> set[str] | None:
-    """Return active focus node IDs plus all descendant proposition IDs, or None when unfocused."""
-    focus = prog.get("focus") if isinstance(prog, dict) else None
-    active = focus.get("active") if isinstance(focus, dict) else None
-    if not isinstance(active, list):
-        return None
-    seeds = {str(x).strip() for x in active if isinstance(x, str) and x.strip()}
-    if not seeds:
-        return None
-    children: dict[str, list[str]] = {}
-    for node in prog.get("propositions") or []:
-        if isinstance(node, dict) and node.get("parent") and node.get("id"):
-            children.setdefault(str(node["parent"]), []).append(str(node["id"]))
-    seen = set(seeds)
-    stack = list(seeds)
-    while stack:
-        cur = stack.pop()
-        for child in children.get(cur, ()):
-            if child not in seen:
-                seen.add(child)
-                stack.append(child)
-    return seen
-
-
-def md_cell(text: object, *, pipe: str = r"\|", collapse_ws: bool = True) -> str:
-    """Sanitize a value for a Markdown pipe-table cell."""
-    raw = "" if text is None else str(text)
-    if collapse_ws:
-        return " ".join(raw.split()).replace("|", pipe)
-    return raw.replace("\r", " ").replace("\n", " ").replace("|", pipe).strip()
-
-
-def md_table_rows(text: str) -> Iterator[list[str]]:
-    """Yield stripped cells for every pipe-delimited Markdown table row in ``text``."""
-    for line in text.splitlines():
-        if line.startswith("|") and line.endswith("|"):
-            yield [value.strip() for value in line[1:-1].split("|")]
-
-
-def md_table(headers: Sequence[str], rows: Sequence[Sequence[object]], *, align: Sequence[str] | None = None) -> list[str]:
-    """Build a Markdown pipe table as a list of lines."""
-    sep = list(align) if align is not None else ["---"] * len(headers)
-    lines = ["| " + " | ".join(headers) + " |", "|" + "|".join(sep) + "|"]
-    for row in rows:
-        lines.append("| " + " | ".join(str(cell) for cell in row) + " |")
-    return lines
 
 
 def pid_alive(pid) -> bool:

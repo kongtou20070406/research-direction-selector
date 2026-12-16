@@ -25,7 +25,7 @@
     "SKILL.md",
     "references/writing-craft.md"
   ],
-  "then": "先静默执行 `rds status --ai` 检查状态：若已有旧稿，先按三轨定性（Track 1 方法与证据升级先冻结 LaTeX 补强算法并过 `--tier method`；Track 2 结构重组退回 Stage 0 重建同文档中英文范围蓝图并过 `--tier novelty`；Track 3 局部精修锁定高分快照走 `--tier exposition` 与 `--compare`）。新稿按四阶段推进：Stage 0（输出同文档中英文对照的 1 页 Markdown 范围蓝图、生效前提与删减清单，经作者确认后再写 LaTeX）→ Stage 1（单语英文初稿 + `rds verify --json` + 渲染页面读者自检）→ Stage 2（分级冷审 `--tier method/novelty/exposition`，每级上限 2 轮，输出统一 1–6 计分板并支持第三阶梯向初级回退）→ Stage 3（三项均通过后封板排版并独立撰写中文稿）。",
+  "then": "先静默执行 `rds status --ai` 检查状态：若已有旧稿，先按三轨定性（Track 1 方法与证据升级先冻结 LaTeX 补强算法并过 `--tier method`；Track 2 结构重组退回 Stage 0 重建同文档中英文范围蓝图并过 `--tier novelty`；Track 3 局部精修锁定高分快照走 `--tier exposition` 与 `--compare`）。新稿按四阶段推进：Stage 0（输出同文档中英文对照的 1 页 Markdown 范围蓝图、生效前提与删减清单，经作者确认后再写 LaTeX）→ Stage 1（单语英文初稿 + `rds verify --json` + 渲染页面读者自检）→ Stage 2（分级冷审 `--tier method/novelty/exposition`，每级上限 2 轮，输出统一 1–6 计分板并支持第三阶梯向初级回退）→ Stage 3（三项均通过后封板排版并经 `rds bilingual <dir>` 刷新单源中英对照 HTML，仅投中文期刊/会议时另出独立中文稿）。",
   "subroutes": [
     {
       "id": "method-story",

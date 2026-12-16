@@ -1639,7 +1639,7 @@ def test_ansi_rich_error_matchers_and_null_pid_orphan_dead_session_reaping(tmp_p
     assert {u["session"] for u in tick_state["unmanaged_vms"]} == {"c080_iso_vm1_1206", "motip_vm1_1206"}
 
 
-def test_compatibility_shims_forward_cli_and_imports(tmp_path, monkeypatch):
+def test_compatibility_shims_forward_cli_and_imports(tmp_path):
     """Regression: skills/research-gate/scripts/{colab_hub,command_center}.py shims delegate cleanly to extras/ops/."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
 
