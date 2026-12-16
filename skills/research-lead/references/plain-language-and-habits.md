@@ -27,8 +27,8 @@ Used by the main session in chat (never buried in an auxiliary file) at directio
 
 **Event-driven cadence & incremental reporting (overrides 60s streaming commentary):**
 - **Low-frequency event triggers (no clock heartbeats):** In long-running or streaming-commentary sessions (such as Codex `commentary` / `persistent` mode), never emit routine minute-by-minute progress heartbeats or empty status pings ("still running", "waiting for CPU"). Run 3–5 closely related probes silently and batch them into one coherent update. Emit an intermediate update only when at least one holds: (1) a coherent batch or prior-overturning empirical result lands, (2) a hard blocker or user decision arises, (3) a major milestone closes, or (4) `>= 15-20` minutes have elapsed with substantive new findings.
-- **Channel-aware visual boundaries & clean Markdown:**
-  - Reserve `---` + `### HH:MM · 事项 · 暂无需拍板/需拍板` strictly for standalone turn reports, background-job completions, milestone summaries, or decision requests—never wrap inline streaming commentary whispers in heavy card headers or `暂无需拍板` tags.
+- **Visual boundaries & clean Markdown:**
+  - Separate every qualifying progress update (including event-driven Codex `commentary` updates, standalone turn reports, background-job completions, milestone summaries, or decision requests) with `---` followed by **one** concise header (`### HH:MM · 事项 · 暂无需拍板/需拍板`) so consecutive blocks stay easy to scan.
   - Reserve `>` blockquotes strictly for genuinely prior-overturning findings (never ordinary status transitions).
   - **No mechanical character cap:** do not impose fixed character caps on routine updates. Use 1–2 natural sentences for minor status deltas, and use clean `<= 5`-row tables (human-readable names, no internal script codenames like `v4_ortho`, no three slash-packed metrics in one cell) or short bullets whenever presenting multi-point experimental comparisons—never cram four metrics into one dense sentence.
   - Reserve inline backticks strictly for commands and file paths; write standard metrics, arrows (`↑/↓`), and variables (`k=2`, `n=256`, `x0`, `KV`) as plain text to avoid visual clutter.
