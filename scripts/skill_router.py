@@ -322,7 +322,14 @@ def _build_hook_parts(
     cfile, prev_cache = _load_router_cache(cwd, session_id)
     new_cache = dict(prev_cache)
 
-    brief = experience_brief.build_brief(cwd, prompt=prompt, profile_path=profile_path, session_id=session_id, delta_only=bool(session_id))
+    prompt_norm = (prompt or "").strip()
+    prompt_sig = hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:16] if prompt_norm else ""
+    same_prompt = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
+
+    brief = experience_brief.build_brief(
+        cwd, prompt=prompt, profile_path=profile_path, session_id=session_id,
+        delta_only=bool(session_id), same_prompt=same_prompt,
+    )
     if brief:
         parts.append(brief)
 
@@ -375,9 +382,6 @@ def _build_hook_parts(
     new_cache["turn_idx"] = turn_idx
     sr_last: dict[str, int] = dict(prev_cache.get("subroute_last_turn") or {}) if isinstance(prev_cache.get("subroute_last_turn"), dict) else {}
 
-    prompt_norm = (prompt or "").strip()
-    prompt_sig = hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:16] if prompt_norm else ""
-    same_prompt = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
     matches = [] if same_prompt else match_skills(
         prompt, cwd=cwd, cooldown_state=(sr_last if session_id else None), turn_idx=turn_idx,
     )

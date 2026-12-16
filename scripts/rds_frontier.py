@@ -612,7 +612,9 @@ def check_anti_reinvention(
             ext_hits.append((sc, f))
     ext_hits.sort(key=lambda x: (x[0], str(x[1].get("date") or "")), reverse=True)
 
-    kb_hits = rds_taste.select_empirical_anchors(query=query, project_root=root, profile=profile, limit=5, max_chars=260)
+    kb_hits = rds_taste.select_empirical_anchors(
+        query=query, project_root=root, profile=profile, limit=5, max_chars=260, mode="search"
+    )
 
     reusable_scripts: list[tuple[int, str]] = []
     scan_dirs: list[Path] = []
