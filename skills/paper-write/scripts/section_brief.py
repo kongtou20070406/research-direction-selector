@@ -76,6 +76,20 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "2. Put only 1-3 defining equations in standalone display blocks without coined equation titles, unpacking symbols immediately underneath.",
             "3. State explicit assumptions, preconditions, and the regime where the mechanism is expected to fail; keep final benchmark scorecards out of Method.",
             "4. Layering: keep definitions, assumptions, and data flow in Method; move software pins, GPU SKUs, tensor-shape stacks, and reproducibility details to Setup/Implementation Details/Appendix, and avoid stacking Appendix~\\ref escape pointers or inline math soup (>55 spans/1k outside theory subsections).",
+            (
+                "5. Selective Observation -> Inference -> Parameterization: Find the weakest consequential design move. "
+                "Where its rationale is missing, connect the observation to the inference and then to the parameterization. "
+                "Apply this selectively, without repeating a motivation template for every component. "
+                "ResNet example: "
+                "Observation. In the reported plain-network comparison, the deeper network had higher training error. "
+                "Inference. If the added layers can realize identity, the deeper model can represent the shallower solution. "
+                "Representability alone does not ensure that optimization will recover it. "
+                "Parameterization. For matching dimensions, fixing an identity shortcut and learning an additive correction "
+                "gives H(x) = x + F(x). Setting F(x) = 0 recovers the identity mapping at the addition. Whether learning "
+                "this correction is easier remains an empirical question. "
+                "Use the actual argument and evidence of the manuscript. Do not imply that an observation uniquely determines "
+                "a design when alternatives remain possible."
+            ),
         ],
         "ceilings": ">= 80% of sentences free of inline math (<= 55 inline $ spans/1k outside theory) | 1-3 standalone display equations | < 5 Appendix~\\ref pointers | 0 raw code tokens.",
         "good_exemplar": (

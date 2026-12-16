@@ -21,7 +21,7 @@ When revising an existing manuscript rather than drafting from scratch, never ap
 | **Track 3 · Bounded Polish** | Method & structure locked (`>= 4.5 / 6.0` baseline) and `subscores.exposition < 4.5` | Max 2 rounds of `rds review --tier exposition`; verify against archived high-score PDF via `rds review --compare <baseline>` | Never trigger new experiments or insert defensive switches into Page 1 |
 
 **Using the Blueprint to Improve the Method (Clean Subtraction & Method–Paper Co-Evolution)**:
-- Compressing the method into `<= 4` switch-free sentences and a 1-question-per-table exhibit skeleton exposes design bloat immediately. Default to **clean subtraction**: if an auxiliary trick or regularizer does not clearly pay its rent on the main question, remove it cleanly from the paper (keep the run in local archive/rebuttal notes rather than giving a dead scratchpad trick a main-text ablation row).
+- Identify the smallest set of ideas needed to establish the contribution. Retain distinctions that change the claim, assumptions, or evidence. Default to **clean subtraction**: if an auxiliary trick or regularizer does not clearly pay its rent on the main question, remove it cleanly from the paper (keep the run in local archive/rebuttal notes rather than giving a dead scratchpad trick a main-text ablation row).
 - **Writing as a method diagnostic**: When a sentence requires an unsupported inference, identify the missing scientific link. Check first whether a narrower claim, an existing control, or a corrected derivation resolves it. If the proposed mechanism remains indistinguishable from a simpler explanation, formulate the cheapest valid discriminating probe (recording prediction, competing prediction, controlled variables, and decision line), obtain authorization before changing objectives/sampling/budgets, and update method and manuscript together.
 
 ### Five Insight & Method-Diagnostic Probes
@@ -43,19 +43,21 @@ Before writing LaTeX or generating figures, prepare a single **bilingual (Chines
 ```markdown
 # Stage 0 Scope Blueprint / 范围蓝图 — <Working Title / 暂定题目>
 
-## 0. Four-Beat Abstract Skeleton / 摘要四拍骨架（先锁逻辑再写正文）
-- **Beat 1 · Problem (~15%, 1 sent) / 这个问题是什么**: <ZH> | <EN>
-- **Beat 2 · Causal Motivation (~25–30%, 1–2 sents) / 为什么现有方法在根因上行不通**: <ZH> | <EN>
-- **Beat 3 · Method (~30–35%, 2 sents) / 我们做了什么（顶层核心机制，不堆超参/核函数/消融控件）**: <ZH> | <EN>
-- **Beat 4 · Compact Results (<=25–30%, 1–2 sents, 0–3 nums) / 实验结果怎么样（精炼主线结论，次要消融与统计区间留正文/局限）**: <ZH> | <EN>
+## 0. Four Questions for the Abstract / 摘要论证四问
+Use these questions to inspect the argument. Sentence counts, order, and emphasis follow the contribution.
 
-## 1. Core Essence & Unified Method / 核心本质与统一方法
-- **ZH**: <不超过 2 句自然语言，说明方法实际执行的运算与统一机制，不含特设开关>
-- **EN**: <= 2 plain sentences stating what the method actually does; zero optional switches or auxiliary modes.
+- **Beat 1 · Open question / 在什么条件下，什么问题仍未解决**: <ZH> | <EN>
+- **Beat 2 · Key observation / 哪条观察、反例、约束或前提改变了认识**: <ZH> | <EN>
+- **Beat 3 · Intellectual advance / 本文提出、发现、排除或证明了什么**: <ZH> | <EN>
+- **Beat 4 · Established consequence / 在证据或假设允许的范围内，现在能得出什么结论**: <ZH> | <EN>
 
-## 2. Preconditions & Failure Scope / 生效前提与失效边界
-- **ZH**: <2–3 条成立条件 + 明确失效场景>
-- **EN**: 2–3 concrete conditions required for the method to hold, plus the exact failure regime.
+## 1. Central Claim & Reasoning / 核心主张与推理依据
+- **ZH**: <不超过 2 句自然语言，陈述核心主张及其推理链（方法、发现、负结果或理论均可）>
+- **EN**: <= 2 plain sentences stating the central claim and the reasoning that connects observation/assumptions to it.
+
+## 2. Conditions & Limits / 成立条件与适用边界
+- **ZH**: <2–3 条成立条件 + 明确失效场景或适用边界>
+- **EN**: 2–3 concrete conditions required for the claim to hold, plus the exact failure regime or scope boundary.
 
 ## 3. Exclusion List / 删减清单
 - **ZH**: <明确从正文移除或移入附录的旧实验、历史支线与次要变体>

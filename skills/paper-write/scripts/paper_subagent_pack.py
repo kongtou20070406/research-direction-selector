@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +35,24 @@ _REF_RE = re.compile(r"\\(?:c|C|auto|eq)?ref\{([^}]+)\}")
 _FLOAT_BLOCK_RE = re.compile(r"\\begin\{(table\*?|figure\*?)\}(.*?)\\end\{\1\}", re.S)
 _LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
 _CAPTION_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}", re.S)
-_ABSTRACT_RE = re.compile(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", re.S)
+_ABSTRACT_RE = re.compile(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", re.I | re.S)
+_TITLE_RE = re.compile(r"\\title(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}", re.S)
 _APPENDIX_RE = re.compile(r"(?m)^\s*\\appendix\b")
+_SCI_CTX_MAX_BYTES = 1200
+_BLUEPRINT_HDR_RE = re.compile(r"^#{1,3}\s+.*(?:stage\s*0\b.*blueprint|scope\s*blueprint|范围蓝图)", re.I)
+_BEAT_LINE_RE = re.compile(r"^\s*[-*]\s*(?:\*\*)?Beat\s*([1-4])\b([^:\n：]*?)(?:\*\*)?\s*[:：]\s*(.+)$", re.I)
+_SCOPE_HDR_RE = re.compile(r"^#{2,3}\s+(?:2\.\s*)?(?:Conditions\s*&\s*Limits|Preconditions\s*&\s*Failure\s*Scope|Scope|Limitations|成立条件|适用边界)", re.I)
+_LANG_BULLET_RE = re.compile(r"^\s*[-*]\s*(?:\*\*)?(ZH|EN)(?:\*\*)?\s*[:：]\s*(.+)$", re.I)
+_PLACEHOLDER_RE = re.compile(r"^(?:<[^>]+>|\[(?:todo|tbd|placeholder)\]|todo\b|tbd\b|\.\.\.|<=?\s*2\s+plain\s+sentences\s+stating|2[–-]3\s+concrete\s+conditions\s+required)", re.I)
+_ABBREV_RE = re.compile(r"\b(?:e\.g|i\.e|vs|et\s+al|Fig|Figs|Tab|Sec|Eq|Eqs|Prof|Dr|No)\.", re.I)
+_PITCH_SLOTS = (
+    ("Open question", ("open_question", "problem")),
+    ("Key observation", ("key_observation", "observation", "memorable_hook", "strongest_angle")),
+    ("Intellectual advance", ("intellectual_advance", "advance", "plain_essence")),
+    ("Established consequence", ("established_consequence", "results")),
+    ("Scope", ("scope", "limitations")),
+)
+_SEV_RANK = {"fatal": 4, "critical": 4, "blocker": 4, "major": 3, "moderate": 2, "minor": 1, "info": 0}
 
 _CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
     "abstract": ("abstract",),
@@ -365,26 +382,254 @@ def _load_review_blockers(review_summary: Path | None, sec: dict[str, Any]) -> l
         return []
     if not isinstance(data, dict):
         return []
-    tokens = {
-        sec["key"].lower(),
-        *[w for w in re.findall(r"[a-z]{4,}", sec["title"].lower())],
-        *[Path(wf).stem.lower() for wf in (sec.get("write_files") or [sec["file"]])],
-    }
+    role = _canonical_section_role(sec["key"], sec["title"])
+    tokens = {sec["key"].lower(), *([role] if role else []), *re.findall(r"[a-z]{4,}", sec["title"].lower()),
+              *(Path(wf).stem.lower() for wf in (sec.get("write_files") or [sec["file"]]))}
     tok_pats = [re.compile(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])") for t in tokens if t]
-    out: list[str] = []
-    for item in (data.get("major_issues") or data.get("blockers") or data.get("findings") or []):
+    primary = [x for k in ("major_issues", "blockers") if isinstance(data.get(k), list) for x in data[k]]
+    raw_items = primary if primary else (data.get("findings") if isinstance(data.get("findings"), list) else [])
+    dedup: dict[tuple[str, str], tuple[int, str, str, str, str]] = {}
+    for item in raw_items:
         if isinstance(item, dict):
-            loc_fields = " ".join(str(item.get(k) or "") for k in ("location", "section", "file")).lower().strip()
-            target_text = loc_fields if loc_fields else " ".join(str(item.get(k) or "") for k in ("issue", "summary")).lower()
-            if any(p.search(target_text) for p in tok_pats):
-                sev = item.get("severity") or "major"
-                loc = item.get("location") or ""
-                iss = str(item.get("issue") or item.get("summary") or "")[:160]
-                fix = str(item.get("fix") or "")[:120]
-                out.append(f"[{sev}] {loc}: {iss}" + (f" -> {fix}" if fix else ""))
+            loc_f = " ".join(str(item.get(k) or "") for k in ("location", "section", "file")).lower().strip()
+            tgt = loc_f or " ".join(str(item.get(k) or "") for k in ("issue", "summary")).lower()
+            if not any(p.search(tgt) for p in tok_pats):
+                continue
+            sev = str(item.get("severity") or "major").strip()
+            rank = _SEV_RANK.get(sev.lower(), 3)
+            loc = str(item.get("location") or item.get("section") or "").strip()
+            iss = str(item.get("issue") or item.get("summary") or "").strip()[:240]
+            fix = str(item.get("fix") or "").strip()[:140]
+            dkey = (re.sub(r"\s+", " ", loc).lower(), re.sub(r"\s+", " ", iss).lower())
+            prev = dedup.get(dkey)
+            if prev is None or rank > prev[0]:
+                dedup[dkey] = (rank, sev, loc, iss, fix or (prev[4] if prev else ""))
+            elif not prev[4] and fix:
+                dedup[dkey] = (*prev[:4], fix)
         elif isinstance(item, str) and any(p.search(item.lower()) for p in tok_pats):
-            out.append(item[:200])
-    return out[:6]
+            s = item.strip()[:200]
+            dedup.setdefault(("", re.sub(r"\s+", " ", s).lower()), (3, "", "", s, ""))
+    return [f"[{sev}] {loc}: {iss}" + (f" -> {fix}" if fix else "") if sev else iss for _, sev, loc, iss, fix in list(dedup.values())[:6]]
+
+
+def _norm_copy(text: str) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text or "")).strip().lower()
+
+
+def _iter_md_lines(text: str) -> list[tuple[int, str]]:
+    out, in_fence, in_comment = [], False, False
+    for idx, raw in enumerate(text.splitlines(), 1):
+        if raw.strip().startswith(("```", "~~~")):
+            in_fence = not in_fence; continue
+        if in_fence: continue
+        ln = raw
+        if in_comment:
+            if "-->" not in ln: continue
+            ln, in_comment = ln.split("-->", 1)[1], False
+        ln = re.sub(r"<!--.*?-->", "", ln)
+        if "<!--" in ln: ln, in_comment = ln.split("<!--", 1)[0], True
+        out.append((idx, ln))
+    return out
+
+
+def _clean_ctx_val(val: str) -> str:
+    s = re.sub(r"\s+", " ", (val or "").strip()).strip("*_` ")
+    if not s or _PLACEHOLDER_RE.match(s) or "<ZH>" in s or "<EN>" in s or (len(s) < 8 and not re.search(r"[\u4e00-\u9fff]", s)):
+        return ""
+    return s
+
+
+def _pick_bilingual(val: str, target_lang: str) -> str:
+    if "|" not in val: return _clean_ctx_val(val)
+    cl, cr = (_clean_ctx_val(p) for p in val.split("|", 1))
+    if not cl or not cr: return cl or cr
+    dl = len(re.findall(r"[\u4e00-\u9fff]", cl)) / max(len(cl), 1)
+    dr = len(re.findall(r"[\u4e00-\u9fff]", cr)) / max(len(cr), 1)
+    if (dl > 0) == (dr > 0) and not (max(dl, dr) >= 0.15 and max(dl, dr) >= 2.0 * min(dl, dr)):
+        return _clean_ctx_val(val)
+    zh_side, en_side = (cl, cr) if dl > dr else (cr, cl)
+    return zh_side if target_lang == "zh" else en_side
+
+
+def _split_sentences(text: str) -> list[str]:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean: return []
+    masked = re.sub(r"(?<=\d)\.(?=\d)", "\x00", _ABBREV_RE.sub(lambda m: m.group(0).replace(".", "\x00"), clean))
+    return [p.replace("\x00", ".").strip() for p in re.split(r"(?<=[.!?])\s+|(?<=[。！？])\s*", masked) if p.strip()]
+
+
+def _fit_sentences_utf8(prefix: str, text: str, max_bytes: int) -> str:
+    acc: list[str] = []
+    for sent in _split_sentences(text):
+        if len((prefix + " ".join([*acc, sent])).encode("utf-8")) <= max_bytes: acc.append(sent)
+        else: break
+    return (prefix + " ".join(acc)) if acc else ""
+
+
+def _infer_project_root(paper_dir: Path) -> Path:
+    p = paper_dir.resolve()
+    for c in (p, p.parent, p.parent.parent):
+        if any((c / m).exists() for m in ("GOAL.md", "BELIEFS.md", "program.json", ".agents/brief.json")): return c
+    return next((c for c in (p, p.parent) if (c / ".git").exists()), p)
+
+
+def _rank_ctx_files(paths: list[Path], paper_root: Path, project_root: Path | None, excluded: set[Path]) -> list[tuple[Path, str]]:
+    seen, ranked = set(), []
+    for raw_p in paths:
+        try:
+            rp = raw_p.resolve()
+            if rp in seen or rp in excluded or not rp.is_file() or (".rds" in rp.parts and "packets" in rp.parts): continue
+            seen.add(rp); mtime = rp.stat().st_mtime_ns
+        except OSError: continue
+        rel = next((rp.relative_to(b).as_posix() for b in (paper_root, project_root) if b is not None and rp.is_relative_to(b)), rp.name)
+        ranked.append((-mtime, rel, rp))
+    ranked.sort(key=lambda t: (t[0], t[1]))
+    return [(rp, rel) for _, rel, rp in ranked]
+
+
+def _parse_blueprint_file(path: Path, rel: str, target_lang: str, filter_fn) -> tuple[str, list[tuple[str, str]]] | None:
+    try: raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError: return None
+    if raw.lstrip().startswith("# Subagent Revision Work-Packet"): return None
+    lines = _iter_md_lines(raw)
+    if not any(_BLUEPRINT_HDR_RE.match(ln.strip()) for _, ln in lines): return None
+    beats, scope_langs, scope_plain, in_scope = {}, {}, [], False
+    beat_labels = {1: "Open question", 3: "Intellectual advance", 4: "Established consequence"}
+    for ln_no, ln in lines:
+        s = ln.strip()
+        if s.startswith("#"): in_scope = bool(_SCOPE_HDR_RE.match(s)); continue
+        if bm := _BEAT_LINE_RE.match(ln):
+            bnum, val = int(bm.group(1)), filter_fn(_pick_bilingual(bm.group(3), target_lang))
+            if val and bnum not in beats:
+                lbl = ("Motivation" if re.search(r"\bmotivation\b", bm.group(2) or "", re.I) else "Key observation") if bnum == 2 else beat_labels[bnum]
+                beats[bnum] = (lbl, val, ln_no)
+        elif in_scope and s:
+            if lm := _LANG_BULLET_RE.match(ln):
+                if val := filter_fn(_clean_ctx_val(lm.group(2))): scope_langs[lm.group(1).lower()] = (val, ln_no)
+            elif val := filter_fn(_pick_bilingual(s.lstrip("-* "), target_lang)): scope_plain.append((ln_no, val))
+    if not beats: return None
+    items, lnos = [(beats[k][0], beats[k][1]) for k in sorted(beats)], [beats[k][2] for k in sorted(beats)]
+    if scope_langs:
+        sc_val, sc_ln = scope_langs.get(target_lang) or scope_langs.get("en") or scope_langs.get("zh")
+        items.append(("Scope", sc_val)); lnos.append(sc_ln)
+    elif scope_plain:
+        items.append(("Scope", " ".join(v for _, v in scope_plain))); lnos.extend(n for n, _ in scope_plain)
+    return f"[Blueprint | {rel}#L{min(lnos)}-L{max(lnos)}]", items
+
+
+def _parse_pitch_file(path: Path, rel: str, filter_fn) -> tuple[str, list[tuple[str, str]]] | None:
+    try: data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError): return None
+    if not isinstance(data, dict): return None
+    all_k = {k for _, ks in _PITCH_SLOTS for k in ks}
+    src, pfx = (data["pitch"], "pitch.") if (not any(isinstance(data.get(k), str) for k in all_k) and isinstance(data.get("pitch"), dict)) else (data, "")
+    items, used = [], []
+    for lbl, keys in _PITCH_SLOTS:
+        for k in keys:
+            if isinstance(src.get(k), str) and (cleaned := filter_fn(_clean_ctx_val(src[k]))):
+                items.append((lbl, cleaned)); used.append(f"{pfx}{k}"); break
+    return (f"[Pitch | {rel} ({', '.join(used)})]", items) if items else None
+
+
+def _parse_first_para_md(path: Path, rel: str, filter_fn) -> tuple[str, str] | None:
+    try: raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError: return None
+    para = []
+    for ln_no, ln in _iter_md_lines(raw):
+        s = ln.strip()
+        if not s or s.startswith(("#", "---")):
+            if para: break
+            continue
+        if cleaned := _clean_ctx_val(s.lstrip("-*> ")): para.append((ln_no, cleaned))
+    joined = filter_fn(" ".join(t for _, t in para)) if para else ""
+    return (f"{rel}#L{para[0][0]}-L{para[-1][0]}", joined) if joined else None
+
+
+def _extract_scientific_context(
+    paper_root: Path, project_root: Path | None, sec: dict[str, Any], draft: str,
+    *, excluded_paths: set[Path] | None = None, target_lang: str = "en",
+) -> str:
+    """Extract <=1,200B Paper Scientific Context with deterministic priority and Abstract anti-circularity."""
+    p_root = Path(paper_root).resolve()
+    r_root = Path(project_root).resolve() if project_root is not None else None
+    sec_wfiles = list(sec.get("write_files") or ([sec["file"]] if sec.get("file") else []))
+    excluded = {p.resolve() for p in (excluded_paths or ())} | {(p_root / wf).resolve() for wf in sec_wfiles}
+
+    is_abs = str(sec.get("key") or "").strip().lower() == "abstract" or bool(_ABSTRACT_RE.search(_strip_inactive_for_scan(str(sec.get("raw_tex") or ""))))
+    abs_chunks = [m.group(1) for txt in (draft or "", str(sec.get("raw_tex") or "")) for m in _ABSTRACT_RE.finditer(_strip_inactive_for_scan(txt))]
+    for wf in sec_wfiles:
+        wp = (p_root / wf).resolve()
+        if wp.is_file():
+            try:
+                w_act = _strip_inactive_for_scan(wp.read_text(encoding="utf-8-sig", errors="replace"))
+            except OSError:
+                continue
+            if _ABSTRACT_RE.search(w_act):
+                is_abs = True
+                abs_chunks.extend(m.group(1) for m in _ABSTRACT_RE.finditer(w_act))
+    abs_plain = latex_text.latex_to_text(" ".join(dict.fromkeys(abs_chunks))).strip() if abs_chunks else ""
+    abs_norm = _norm_copy(abs_plain)
+    abs_sents = [_norm_copy(s) for s in _split_sentences(abs_plain) if len(_norm_copy(s)) >= 25]
+
+    def _flt(val: str) -> str:
+        if not val or not (is_abs and abs_norm):
+            return val
+        nv = _norm_copy(val)
+        if len(abs_norm) >= 20 and ((len(nv) >= 20 and nv in abs_norm) or abs_norm in nv):
+            return ""
+        return " ".join(s for s in _split_sentences(val) if not ((len(_norm_copy(s)) >= 20 and _norm_copy(s) in abs_norm) or any(a in _norm_copy(s) for a in abs_sents))).strip()
+
+    primary_src, items = "", []
+    for fp, rel in _rank_ctx_files([*p_root.glob("*.md"), *(p_root / "blueprints").glob("*.md"), *(p_root / "plans").glob("*.md")], p_root, r_root, excluded):
+        if parsed := _parse_blueprint_file(fp, rel, target_lang, _flt):
+            primary_src, items = parsed
+            break
+    if not primary_src:
+        for fp, rel in _rank_ctx_files([*p_root.glob("pitch*.json"), *(p_root / "pitches").glob("pitch*.json")], p_root, r_root, excluded):
+            if parsed := _parse_pitch_file(fp, rel, _flt):
+                primary_src, items = parsed
+                break
+    goal_hit = next((r for fp, rel in _rank_ctx_files(([r_root / "GOAL.md"] if r_root else []) + [p_root / "GOAL.md"], p_root, r_root, excluded) if (r := _parse_first_para_md(fp, rel, _flt))), None)
+    belief_hit = None if is_abs else next((r for fp, rel in _rank_ctx_files(([r_root / "BELIEFS.md"] if r_root else []) + [p_root / "BELIEFS.md"], p_root, r_root, excluded) if (r := _parse_first_para_md(fp, rel, _flt))), None)
+    sup_tags, have = [], {k for k, _ in items}
+    if goal_hit and "Open question" not in have:
+        primary_src, sup_tags = (f"[GOAL | {goal_hit[0]}]", sup_tags) if not primary_src else (primary_src, [*sup_tags, f"[GOAL | {goal_hit[0]}]"])
+        items.insert(0, ("Research Goal / Open Question", goal_hit[1]))
+    if belief_hit and not ({"Key observation", "Motivation"} & have):
+        primary_src, sup_tags = (f"[BELIEFS | {belief_hit[0]}]", sup_tags) if not primary_src else (primary_src, [*sup_tags, f"[BELIEFS | {belief_hit[0]}]"])
+        items.append(("Working Hypotheses", belief_hit[1]))
+    if not items and not is_abs and draft:
+        tm = _TITLE_RE.search(_strip_inactive_for_scan(draft))
+        if tm and (tt := _clean_ctx_val(latex_text.latex_to_text(tm.group(1)))):
+            items.append(("Title", tt))
+        if abs_plain:
+            items.append(("Abstract", re.sub(r"\s+", " ", abs_plain).strip()))
+        if items:
+            primary_src = "[Draft Text — NOT independent author intent]"
+    if not items or not primary_src:
+        return ""
+
+    hdr = f"## Paper Scientific Context\n{' '.join([primary_src, *sup_tags])}"
+    used = len(hdr.encode("utf-8"))
+    if used >= _SCI_CTX_MAX_BYTES:
+        return ""
+    scope_val = next((v for k, v in items if k == "Scope"), "")
+    others = [(k, v) for k, v in items if k != "Scope"]
+    scope_ln = _fit_sentences_utf8("Scope — ", scope_val, min(_SCI_CTX_MAX_BYTES - used - 1, 420 if others else _SCI_CTX_MAX_BYTES - used - 1)) if scope_val else ""
+    if scope_ln:
+        used += 1 + len(scope_ln.encode("utf-8"))
+    body: list[str] = []
+    for lbl, val in others:
+        if (rem := _SCI_CTX_MAX_BYTES - used - 1) <= 16:
+            break
+        if fitted := _fit_sentences_utf8(f"{lbl} — ", val, rem):
+            body.append(fitted)
+            used += 1 + len(fitted.encode("utf-8"))
+    if scope_ln:
+        scope_ln = _fit_sentences_utf8("Scope — ", scope_val, _SCI_CTX_MAX_BYTES - used + len(scope_ln.encode("utf-8"))) or scope_ln
+        body.append(scope_ln)
+    block = f"{hdr}\n" + "\n".join(body) if body else ""
+    return block if (block and len(block.encode("utf-8")) <= _SCI_CTX_MAX_BYTES) else ""
 
 
 def _number_blocks_utf8(blocks: list[tuple[str, str, int]], byte_budget: int) -> tuple[str, bool]:
@@ -419,15 +664,9 @@ def _number_blocks_utf8(blocks: list[tuple[str, str, int]], byte_budget: int) ->
 
 
 def build_section_packet(
-    paper_dir: Path,
-    section: str,
-    *,
-    venue: str = "icml",
-    ratchet_path: Path | None = None,
-    review_summary: Path | None = None,
-    out_path: Path | None = None,
-    max_chars: int = 16000,
-    cfg: dict[str, Any] | None = None,
+    paper_dir: Path, section: str, *, venue: str = "icml", ratchet_path: Path | None = None,
+    review_summary: Path | None = None, out_path: Path | None = None, max_chars: int = 16000,
+    cfg: dict[str, Any] | None = None, project_root: Path | None = None,
 ) -> dict[str, Any]:
     """Generate a self-contained <=16KB section work-packet for an isolated same-tier (`self`/`inherit`) subagent."""
     import section_brief as sb
@@ -445,6 +684,17 @@ def build_section_packet(
     sec_metrics = (ratchet_prof.get("sections") or {}).get(sec["key"]) or {}
     scoped_diags = [d for d in (narr.get("diagnostics") or []) if _diag_belongs_to_section(d, sec)]
     review_hits = _load_review_blockers(review_summary, sec)
+
+    draft_parts = [(paper_dir / str(disc["root_tex"])).read_text(encoding="utf-8-sig", errors="replace")] if (disc.get("root_tex") and (paper_dir / str(disc["root_tex"])).is_file()) else []
+    abs_sec = next((s for s in disc["sections"] if s["key"] == "abstract"), None)
+    if abs_sec and abs_sec.get("raw_tex") and abs_sec["raw_tex"] not in "\n".join(draft_parts):
+        draft_parts.append(abs_sec["raw_tex"])
+    eff_proj = project_root.resolve() if project_root is not None else _infer_project_root(paper_dir)
+    is_zh = sec["file"].endswith("_zh.tex") or "sections_zh" in sec["file"] or len(re.findall(r"[\u4e00-\u9fff]", sec["raw_tex"])) >= 20
+    sci_ctx = _extract_scientific_context(
+        paper_dir, eff_proj, sec, "\n".join(draft_parts),
+        excluded_paths=({out_path.resolve()} if out_path is not None else None), target_lang="zh" if is_zh else "en",
+    )
 
     card_key = _brief_card_key(sec["key"], sec["title"])
     card = sb.build_brief(card_key, venue=venue)["cards"][0]
@@ -477,8 +727,9 @@ def build_section_packet(
         f"- **Pre-AI anchor**: {card['good_exemplar']}",
         f"- **Avoid**: {card['bad_antipattern']}",
         "",
-        "## 3. Section Diagnostics & Prose-Ratchet Baseline",
     ]
+    ctx_insert_idx = len(lines)
+    lines.append("## 3. Section Diagnostics & Prose-Ratchet Baseline")
     if sec["key"] == "abstract" and isinstance(ratchet_prof.get("abstract"), dict):
         am = ratchet_prof["abstract"]
         lines.append(
@@ -517,8 +768,13 @@ def build_section_packet(
         "3. **Return ONLY a <=250-word Receipt** containing: `files_edited`, `moved_to_table_or_appendix`, `ratchet_before_after`, and `open_scientific_choices`.\n"
     )
     blocks = [(sec["file"], sec["raw_tex"], sec["start_line"]), *[(cf, cr, 1) for cf, cr in sec.get("child_sources") or []]]
-    overhead_bytes = len(header_md.encode("utf-8")) + len(footer_md.encode("utf-8"))
     byte_cap = max(256, int(max_chars))
+    if sci_ctx:
+        cand_lines = [*lines[:ctx_insert_idx], sci_ctx, "", *lines[ctx_insert_idx:]]
+        cand_hdr = "\n".join(cand_lines) + "\n\n## 5. Target Section Source\n```latex\n"
+        if len(cand_hdr.encode("utf-8")) + len(footer_md.encode("utf-8")) + 256 <= byte_cap:
+            header_md = cand_hdr
+    overhead_bytes = len(header_md.encode("utf-8")) + len(footer_md.encode("utf-8"))
     if overhead_bytes + 64 > byte_cap:
         # Hard UTF-8 byte ceiling even on tiny custom caps
         raw_full = (header_md + sec["raw_tex"] + footer_md).encode("utf-8")
@@ -536,21 +792,12 @@ def build_section_packet(
         saved_path = str(out_path)
 
     return {
-        "ok": True,
-        "section": sec["key"],
-        "title": sec["title"],
-        "file": sec["file"],
-        "write_files": list(sec["write_files"]),
-        "line_range": [sec["start_line"], sec["end_line"]],
-        "parallel_safe": sec["parallel_safe"],
-        "shared_file_peers": sec["shared_file_peers"],
-        "diagnostic_count": len(scoped_diags),
-        "review_hit_count": len(review_hits),
-        "packet_chars": len(packet_md),
-        "packet_bytes": len(packet_md.encode("utf-8")),
-        "truncated": truncated,
-        "out_path": saved_path,
-        "packet_md": packet_md,
+        "ok": True, "section": sec["key"], "title": sec["title"], "file": sec["file"],
+        "write_files": list(sec["write_files"]), "line_range": [sec["start_line"], sec["end_line"]],
+        "parallel_safe": sec["parallel_safe"], "shared_file_peers": sec["shared_file_peers"],
+        "diagnostic_count": len(scoped_diags), "review_hit_count": len(review_hits),
+        "packet_chars": len(packet_md), "packet_bytes": len(packet_md.encode("utf-8")),
+        "truncated": truncated, "out_path": saved_path, "packet_md": packet_md,
     }
 
 
@@ -566,22 +813,14 @@ def list_dirty_sections(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -
         hits = [d["code"] for d in diags if _diag_belongs_to_section(d, sec)]
         if hits:
             dirty.append({
-                "key": sec["key"],
-                "title": sec["title"],
-                "file": sec["file"],
-                "line_range": [sec["start_line"], sec["end_line"]],
-                "parallel_safe": sec["parallel_safe"],
-                "codes": sorted(set(hits)),
-                "hit_count": len(hits),
+                "key": sec["key"], "title": sec["title"], "file": sec["file"],
+                "line_range": [sec["start_line"], sec["end_line"]], "parallel_safe": sec["parallel_safe"],
+                "codes": sorted(set(hits)), "hit_count": len(hits),
             })
-    parallel_batch = [d["key"] for d in dirty if d["parallel_safe"]]
-    serial_queue = [d["key"] for d in dirty if not d["parallel_safe"]]
     return {
-        "root_tex": disc["root_tex"],
-        "total_sections": len(disc["sections"]),
-        "dirty_sections": dirty,
-        "parallel_batch": parallel_batch,
-        "serial_queue": serial_queue,
+        "root_tex": disc["root_tex"], "total_sections": len(disc["sections"]), "dirty_sections": dirty,
+        "parallel_batch": [d["key"] for d in dirty if d["parallel_safe"]],
+        "serial_queue": [d["key"] for d in dirty if not d["parallel_safe"]],
         "ratchet_profile": narr["parse_coverage"]["prose_ratchet_profile"],
     }
 
@@ -640,23 +879,17 @@ def emit_verify_compact(
         except OSError:
             full_path = None
     if want_json:
-        errs = list(payload.get("errors") or [])
-        warns = list(payload.get("warnings") or [])
+        errs, warns = list(payload.get("errors") or []), list(payload.get("warnings") or [])
         compact_obj: dict[str, Any] = {
-            "ok": bool(payload.get("ok")),
-            "checks_run": payload.get("checks_run") or [],
-            "error_count": len(errs),
-            "warning_count": len(warns),
-            "errors": [str(e)[:160] for e in errs[:5]],
-            "warnings": [str(w)[:160] for w in warns[:5]],
+            "ok": bool(payload.get("ok")), "checks_run": payload.get("checks_run") or [],
+            "error_count": len(errs), "warning_count": len(warns),
+            "errors": [str(e)[:160] for e in errs[:5]], "warnings": [str(w)[:160] for w in warns[:5]],
             "full_report": str(full_path) if full_path else None,
         }
         if paper_dir is not None and paper_dir.is_dir():
             try:
                 di = list_dirty_sections(paper_dir)
-                compact_obj["ratchet_totals"] = di["ratchet_profile"]["totals"]
-                compact_obj["parallel_batch"] = di["parallel_batch"]
-                compact_obj["serial_queue"] = di["serial_queue"]
+                compact_obj.update({"ratchet_totals": di["ratchet_profile"]["totals"], "parallel_batch": di["parallel_batch"], "serial_queue": di["serial_queue"]})
             except Exception:
                 pass
         print(json.dumps(compact_obj, ensure_ascii=False, separators=(",", ":")))
