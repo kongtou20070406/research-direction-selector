@@ -40,7 +40,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "Keep GOAL.md gate-free; use 4-state calibration (`confirmed/falsified/unproven/out_of_domain`) and automatic `run_spec.sealed.json` on new runs; check Proofline 3x floor (`rds efficiency`) before >=15m runs; auto-probe hardware (`rds resources`) and enforce local CPU (<=50% threads, below-normal priority) + GPU VRAM (`set_per_process_memory_fraction(0.50)`, >=4-6 GB free against WDDM stalls); use `rds program split` for GOAL/stall splits and `rds migrate` for legacy projects; Lead owns reference/, eval/, and engine/ kernels; delegate >20-line scripts via dispatch_gpt.py.",
+  "then": "Keep GOAL.md gate-free. Run `rds status --ai` silently, pre-check frontier/reuse, seal new runs (`rds program seal-run`), calibrate 4-state outcomes, and run compute preflight + Proofline 3x floor (`>=15m`) before GPU jobs.",
   "subroutes": [
     {
       "id": "handoff",
@@ -59,7 +59,7 @@
         "完整.{0,10}展示.{0,16}(?:方法|架构|流程)"
       ],
       "ref": "references/handoff-archive.md#session-handoff-and-white-box-walkthrough",
-      "then": "present full Model + Training + Inference Mermaid diagram with tensor shapes/grad boundaries + plain walkthrough instead of incremental diffs alone, and emit a self-contained 5-part copy-paste handoff prompt.",
+      "then": "Present full Model + Training + Inference Mermaid diagram (tensor shapes/grad cuts) + plain walkthrough instead of diffs alone, and emit a self-contained 5-part handoff prompt.",
       "cooldown_turns": 3
     }
   ]

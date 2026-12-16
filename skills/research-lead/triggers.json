@@ -18,7 +18,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "Check `rds status --ai` (including freshness lag alerts) silently first; serve human clarity rather than templates: separate standalone updates with `---` and one `### HH:MM · topic · status` header, lead with prior-overturning findings (`>` blockquote), report deltas only, use clean <=5-row tables (human-readable labels, no script identifiers, no backticks around plain metrics/variables; sparingly highlight verdict-deciding numbers with fixed 3-color inline `<span>` `#4ade80`/`#fbbf24`/`#f87171`) and short bullets; retain five auditable technical details (modified operation, evaluation n/baseline, counter-evidence, explicit A/B technical levers and falsification lines, literature assumptions/boundaries); delegate heavy execution to subagents.",
+  "then": "Run `rds status --ai` silently first. Report deltas plainly in chat: lead with prior-overturning findings, use <=5-row clean tables, keep the 5 auditable technical details and symmetric A/B options, and delegate heavy work to subagents.",
   "subroutes": [
     {
       "id": "plain-habits",
@@ -32,7 +32,7 @@
         "\\bexplain\\s+it\\s+plainly\\b"
       ],
       "ref": "references/plain-language-and-habits.md#1-plain-language-chat-protocol",
-      "then": "apply the ml-paper-audit plain-language 5-slot protocol, obscure-to-plain & sense-clash tables, and run `skills/research-lead/scripts/plain_check.py` if auditing a draft.",
+      "then": "Apply the 5-slot plain-language protocol and word tables in references/plain-language-and-habits.md; run `rds plain` if auditing a draft.",
       "cooldown_turns": 3
     }
   ]

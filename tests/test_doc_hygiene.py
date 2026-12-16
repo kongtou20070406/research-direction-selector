@@ -21,6 +21,48 @@ CHARTER_MUST_READ_MAX_FILES = 2
 CHARTER_MUST_READ_MAX_BYTES = 12_288
 CHARTER_PYTHON_MAX_LINES = 1_000
 
+# v8.28.15 Round 2 UTF-8 byte hard caps per skill (decoded UTF-8 length for JSON strings).
+SKILL_LEAN_BYTE_CAPS: dict[str, dict[str, object]] = {
+    "research-gate": {
+        "skill_md": 3_584,
+        "must_read": 3_584,
+        "top_then": 256,
+        "subroute_then": 221,
+        "subroute_orig": {"handoff": 208},
+    },
+    "research-lead": {
+        "skill_md": 3_072,
+        "must_read": 3_072,
+        "top_then": 256,
+        "subroute_then": 148,
+        "subroute_orig": {"plain-habits": 170},
+    },
+    "paper-write": {
+        "skill_md": 2_816,
+        "must_read": 7_424,
+        "must_read_required": ("SKILL.md", "references/writing-craft.md"),
+        "file_caps": {"references/writing-craft.md": 4_608},
+        "top_then": 192,
+        "subroute_then": 192,
+        "subroute_orig": {"method-story": 354, "objection": 219, "revise": 475},
+    },
+    "paper-figure-craft": {
+        "skill_md": 2_560,
+        "must_read": 2_560,
+        "top_then": 256,
+        "subroute_then": 256,
+        "subroute_orig": {},
+    },
+    "latex-typeset": {
+        "skill_md": 2_816,
+        "must_read": 2_816,
+        "must_read_forbidden": ("references/venue-recipes.md",),
+        "top_then": 256,
+        "subroute_then": 256,
+        "subroute_orig": {},
+    },
+}
+
 # Shrinking allowlist of legacy Python modules above CHARTER_PYTHON_MAX_LINES (1,000).
 # Rule 2 of CHARTER.md: never add new entries or raise existing ceilings; lower or remove
 # entries as legacy monoliths are split into cohesive submodules.
@@ -246,6 +288,72 @@ def check_skill_context_budgets(repo_root: Path) -> list[str]:
     return errors
 
 
+def check_skill_lean_byte_caps(repo_root: Path) -> list[str]:
+    """Enforce v8.28.15 Round 2 UTF-8 byte caps on SKILL.md, writing-craft.md, must_read totals, and trigger `then`s."""
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for skill, spec in SKILL_LEAN_BYTE_CAPS.items():
+        sdir = skills_dir / skill
+        if not sdir.is_dir():
+            continue
+        sfile = sdir / "SKILL.md"
+        if not sfile.is_file():
+            errors.append(f"Missing SKILL.md for {skill}")
+            continue
+        skill_bytes = len(sfile.read_text(encoding="utf-8-sig").encode("utf-8"))
+        if skill_bytes > int(spec["skill_md"]):
+            errors.append(f"Lean SKILL.md byte cap exceeded for {skill}: {skill_bytes} > {spec['skill_md']}")
+
+        for rel_extra, cap_extra in dict(spec.get("file_caps") or {}).items():
+            epath = sdir / rel_extra
+            if not epath.is_file():
+                errors.append(f"Missing budgeted file {skill}/{rel_extra}")
+                continue
+            ebytes = len(epath.read_text(encoding="utf-8-sig").encode("utf-8"))
+            if ebytes > int(cap_extra):
+                errors.append(f"Lean file byte cap exceeded for {skill}/{rel_extra}: {ebytes} > {cap_extra}")
+
+        trig = sdir / "triggers.json"
+        if not trig.is_file():
+            errors.append(f"Missing triggers.json for {skill}")
+            continue
+        cfg = json.loads(trig.read_text(encoding="utf-8-sig"))
+        must_read = cfg.get("must_read") or []
+        for req in spec.get("must_read_required") or ():
+            if req not in must_read:
+                errors.append(f"Required must_read entry missing in {skill}/triggers.json: {req}")
+        for forb in spec.get("must_read_forbidden") or ():
+            if forb in must_read:
+                errors.append(f"Deferred reference must stay out of {skill} must_read: {forb}")
+        mr_total = sum(
+            len((sdir / rel).read_text(encoding="utf-8-sig").encode("utf-8"))
+            for rel in must_read
+            if isinstance(rel, str) and (sdir / rel).is_file()
+        )
+        if mr_total > int(spec["must_read"]):
+            errors.append(f"Lean must_read byte cap exceeded for {skill}: {mr_total} > {spec['must_read']}")
+
+        top_then_bytes = len(str(cfg.get("then") or "").encode("utf-8"))
+        if top_then_bytes > int(spec["top_then"]):
+            errors.append(f"Lean top-level `then` byte cap exceeded for {skill}: {top_then_bytes} > {spec['top_then']}")
+
+        sub_cap = int(spec["subroute_then"])
+        orig_map: dict[str, int] = dict(spec.get("subroute_orig") or {})
+        for sr in cfg.get("subroutes") or []:
+            if not isinstance(sr, dict):
+                continue
+            sid = str(sr.get("id") or sr.get("label") or "<unnamed>")
+            eff_cap = min(orig_map[sid], sub_cap) if sid in orig_map else sub_cap
+            sr_bytes = len(str(sr.get("then") or "").encode("utf-8"))
+            if sr_bytes > eff_cap:
+                errors.append(
+                    f"Lean subroute `then` byte cap exceeded for {skill}:{sid}: {sr_bytes} > {eff_cap}"
+                )
+    return errors
+
+
 def check_declarative_subroute_anchors(repo_root: Path) -> list[str]:
     """Validate every skills/*/triggers.json declarative subroutes[] schema, regex, file, and #anchor."""
     skills_dir = repo_root / "skills"
@@ -403,6 +511,57 @@ def test_charter_skill_context_budgets(tmp_path):
 
     # Live repo enforcement
     assert check_skill_context_budgets(ROOT) == []
+
+
+def test_v82815_skill_lean_byte_caps(tmp_path):
+    # Synthetic positive + negative mutation checks on all Round 2 byte caps
+    fake = tmp_path / "repo"
+    for skill, spec in SKILL_LEAN_BYTE_CAPS.items():
+        sdir = fake / "skills" / skill
+        (sdir / "references").mkdir(parents=True)
+        (sdir / "SKILL.md").write_text("a" * int(spec["skill_md"]), encoding="utf-8")
+        mr = ["SKILL.md"]
+        for rel_extra, cap_extra in dict(spec.get("file_caps") or {}).items():
+            (sdir / rel_extra).write_text("b" * int(cap_extra), encoding="utf-8")
+            mr.append(rel_extra)
+        subroutes = []
+        for sid, orig_b in dict(spec.get("subroute_orig") or {}).items():
+            subroutes.append({"id": sid, "then": "c" * min(orig_b, int(spec["subroute_then"]))})
+        (sdir / "triggers.json").write_text(
+            json.dumps({"must_read": mr, "then": "t" * int(spec["top_then"]), "subroutes": subroutes}),
+            encoding="utf-8",
+        )
+    assert check_skill_lean_byte_caps(fake) == []
+
+    # Negative mutations: SKILL.md +1B, writing-craft.md +1B, top_then +1B, subroute min(orig, cap) +1B,
+    # forbidden venue-recipes.md re-added to latex-typeset must_read, new subroute > cap
+    (fake / "skills" / "research-gate" / "SKILL.md").write_text("a" * 3_585, encoding="utf-8")
+    (fake / "skills" / "paper-write" / "references" / "writing-craft.md").write_text("b" * 4_609, encoding="utf-8")
+    rg_trig = fake / "skills" / "research-gate" / "triggers.json"
+    rg_cfg = json.loads(rg_trig.read_text(encoding="utf-8"))
+    rg_cfg["then"] = "t" * 257
+    rg_cfg["subroutes"][0]["then"] = "c" * 209  # exceeds min(208, 221)
+    rg_trig.write_text(json.dumps(rg_cfg), encoding="utf-8")
+    lt_dir = fake / "skills" / "latex-typeset"
+    (lt_dir / "references" / "venue-recipes.md").write_text("v", encoding="utf-8")
+    (lt_dir / "triggers.json").write_text(
+        json.dumps({
+            "must_read": ["SKILL.md", "references/venue-recipes.md"],
+            "then": "t",
+            "subroutes": [{"id": "new-sub", "then": "x" * 257}],
+        }),
+        encoding="utf-8",
+    )
+    errs = check_skill_lean_byte_caps(fake)
+    assert any("SKILL.md byte cap exceeded for research-gate" in e for e in errs)
+    assert any("paper-write/references/writing-craft.md" in e for e in errs)
+    assert any("top-level `then` byte cap exceeded for research-gate" in e for e in errs)
+    assert any("research-gate:handoff: 209 > 208" in e for e in errs)
+    assert any("stay out of latex-typeset must_read: references/venue-recipes.md" in e for e in errs)
+    assert any("latex-typeset:new-sub: 257 > 256" in e for e in errs)
+
+    # Live repo enforcement
+    assert check_skill_lean_byte_caps(ROOT) == []
 
 
 def test_charter_declarative_subroute_anchors(tmp_path):

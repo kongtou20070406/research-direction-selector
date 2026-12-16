@@ -23,6 +23,102 @@ import rds_migrate  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
 
+BRIEF_LIMITS: dict[str, int] = {
+    "project": 32,
+    "stage": 16,
+    "state": 16,
+    "next": 88,
+    "blocker": 64,
+}
+BRIEF_MAX_BYTES = 300
+
+
+def byte_bpe_upper_bound(text: str) -> int:
+    """Deterministic UTF-8 byte upper bound for byte-level BPE tokenizers without expanding normalization."""
+    return len(text.encode("utf-8"))
+
+
+def _extract_brief_fields(st: dict) -> dict[str, str]:
+    surface = st.get("surface") if isinstance(st.get("surface"), dict) else {}
+    gates = st.get("gates") if isinstance(st.get("gates"), dict) else {}
+    fresh = st.get("freshness") if isinstance(st.get("freshness"), dict) else {}
+    defects = st.get("top_defects") if isinstance(st.get("top_defects"), list) else []
+
+    if "project" in st:
+        project = "" if st["project"] is None else str(st["project"])
+    else:
+        raw_root = str(st.get("project_root") or "").strip()
+        project = Path(raw_root).name if raw_root else ""
+
+    if "stage" in st:
+        stage = "" if st["stage"] is None else str(st["stage"])
+    elif surface.get("polish_active"):
+        stage = "polish"
+    elif gates.get("review_gate") or gates.get("review_score_6") is not None:
+        stage = "review"
+    elif st.get("paper_dir") and gates.get("pitch_ready") is not None:
+        stage = "paper"
+    elif st.get("paper_dir"):
+        stage = "pitch"
+    elif st.get("program"):
+        stage = "program"
+    elif surface.get("goal"):
+        stage = "explore"
+    else:
+        stage = "init"
+
+    if "state" in st:
+        state = "" if st["state"] is None else str(st["state"])
+    elif st.get("requires_human"):
+        state = "needs_human"
+    elif defects:
+        state = "blocked"
+    elif st.get("stall"):
+        state = "stalled"
+    elif fresh.get("stale"):
+        state = "stale"
+    elif st.get("advisories"):
+        state = "advisory"
+    else:
+        state = "ok"
+
+    if "next" in st:
+        nxt = "" if st["next"] is None else str(st["next"])
+    else:
+        nxt = str(st.get("next_cmd") or "")
+
+    if "blocker" in st:
+        blocker = "" if st["blocker"] is None else str(st["blocker"])
+    else:
+        blocker = str(defects[0]) if defects else ""
+
+    return {"project": project, "stage": stage, "state": state, "next": nxt, "blocker": blocker}
+
+
+def build_status_brief(st: dict) -> str:
+    """Serialize compact status projection <=300 UTF-8 bytes including trailing LF (worst-case 294B)."""
+    fields = _extract_brief_fields(st if isinstance(st, dict) else {})
+    out: dict[str, object] = {}
+    truncated = False
+    for key, limit in BRIEF_LIMITS.items():
+        raw_val = fields.get(key) or ""
+        safe_val = raw_val.encode("utf-8", errors="replace").decode("utf-8")
+        used = 0
+        chars: list[str] = []
+        for ch in safe_val:
+            cost = len(json.dumps(ch, ensure_ascii=False).encode("utf-8")) - 2
+            if used + cost > limit:
+                truncated = True
+                break
+            chars.append(ch)
+            used += cost
+        out[key] = "".join(chars)
+    out["truncated"] = truncated
+    wire = json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if byte_bpe_upper_bound(wire) > BRIEF_MAX_BYTES:
+        raise ValueError(f"Brief output exceeds byte budget: {byte_bpe_upper_bound(wire)} > {BRIEF_MAX_BYTES}")
+    return wire
+
 
 def _load_hub_md_mod():
     ops_dir = REPO_ROOT / "extras" / "ops"
@@ -257,10 +353,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all", action="store_true", help="Include all active RDS projects from canonical `hub_state.json`")
     ap.add_argument("--ai", action="store_true", help="Emit compact JSON pulse synced with `hub_state.json`")
     ap.add_argument("--json", action="store_true", help="Alias for --ai")
+    density = ap.add_mutually_exclusive_group()
+    density.add_argument("--brief", action="store_true", help="With --ai/--json, emit <=300 UTF-8 byte brief JSON")
+    density.add_argument("--verbose", action="store_true", help="With --ai/--json, emit full status JSON")
     args = ap.parse_args(argv)
+    if args.brief and not (args.ai or args.json):
+        ap.error("--brief requires --ai (or --json)")
 
     st = collect_status(args.target, vault=args.vault, include_all=args.all)
     if args.ai or args.json:
+        if args.brief and not args.verbose:
+            wire = build_status_brief(st)
+            buf = getattr(sys.stdout, "buffer", None)
+            if buf is not None:
+                buf.write(wire.encode("utf-8"))
+                buf.flush()
+            else:
+                sys.stdout.write(wire)
+            return 0
         print(json.dumps(st, ensure_ascii=False, separators=(",", ":")))
         return 0
     print(f"Project : {Path(st['project_root']).name}")

@@ -427,18 +427,27 @@ def _build_hook_parts(
     if cr_updates:
         new_cache.update(cr_updates)
 
-    if cfile is not None and new_cache != prev_cache:
-        _save_router_cache(cfile, new_cache)
-
     raw_limit = prof.get("compact_warn_tokens")
     limit = 384_000 if (raw_limit is None or raw_limit == "") else int(raw_limit)
     est = estimate_transcript_tokens(transcript_path)
     user_banners: list[str] = []
     if cr_user_md:
         user_banners.append(cr_user_md)
-    if limit > 0 and est >= limit and not re.match(r"^/compact(?:\s|$)", prompt_norm, re.I):
-        banner = str(prof.get("compact_user_banner") or "> Context watermark: ~{active_k}k / {limit_k}k tokens. Consider `/compact`.")
-        user_banners.append(banner.format(active_k=est // 1000, limit_k=limit // 1000))
+    if limit <= 0 or est < limit:
+        new_cache.pop("compact_warn_tokens", None)
+    elif not re.match(r"^/compact(?:\s|$)", prompt_norm, re.I):
+        suppressed = bool(session_id and (same_prompt or (not prompt_norm and bool(prev_cache))))
+        last_warn = int(prev_cache.get("compact_warn_tokens") or 0)
+        step = max(48_000, limit // 8)
+        if not suppressed and (not session_id or last_warn == 0 or est >= last_warn + step):
+            banner = str(prof.get("compact_user_banner") or "> Context watermark: ~{active_k}k / {limit_k}k tokens. Consider `/compact`.")
+            user_banners.append(banner.format(active_k=est // 1000, limit_k=limit // 1000))
+            if session_id:
+                new_cache["compact_warn_tokens"] = est
+
+    if cfile is not None and new_cache != prev_cache:
+        _save_router_cache(cfile, new_cache)
+
     user_md = "\n".join(user_banners)
 
     return "\n\n".join(p for p in parts if p.strip()), user_md
