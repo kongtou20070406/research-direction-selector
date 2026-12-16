@@ -372,6 +372,54 @@ def test_watermark_384k_default_threshold_profile_override_and_compact_suppressi
     assert "Context watermark" not in user_off
 
 
+def test_watermark_same_prompt_suppression_step_hysteresis_and_post_compact_rearm(tmp_path: Path) -> None:
+    proj = tmp_path / "proj_hyst"
+    proj.mkdir()
+    prof = tmp_path / "profile.json"
+    prof.write_text(json.dumps({"title": "[Test]"}), encoding="utf-8")
+    tr = tmp_path / "session.jsonl"
+    sid = f"wm_hyst_{tmp_path.name}"
+
+    def _set_tokens(toks: int) -> None:
+        _write_jsonl(tr, [{"type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": toks, "cache_read_tokens": 0}])
+
+    # 1. Initial crossing at 386k emits once; repeated invocations with same prompt (same_prompt=True) emit 0 repeats
+    _set_tokens(386_000)
+    _, u1 = skill_router._build_hook_parts("run step A", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "~386k / 384k" in u1
+    for _ in range(3):
+        _, u_rep = skill_router._build_hook_parts("run step A", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+        assert "Context watermark" not in u_rep
+    # Empty prompt continuation on an existing session cache is also suppressed
+    _, u_empty = skill_router._build_hook_parts("", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "Context watermark" not in u_empty
+
+    # 2. New user prompts at 405k and 420k (< 386k + 48k = 434k) emit 0 repeat banners
+    _set_tokens(405_000)
+    _, u2 = skill_router._build_hook_parts("check metric 2", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "Context watermark" not in u2
+    _set_tokens(420_000)
+    _, u3 = skill_router._build_hook_parts("check metric 3", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "Context watermark" not in u3
+
+    # 3. Climbing >= +48k (435k >= 386k + 48k) emits 1 escalated reminder, then stays quiet on same_prompt
+    _set_tokens(435_000)
+    _, u4 = skill_router._build_hook_parts("check metric 4", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "~435k / 384k" in u4
+    _, u4_same = skill_router._build_hook_parts("check metric 4", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "Context watermark" not in u4_same
+
+    # 4. Dropping below 384k after /compact clears cached watermark and cleanly re-arms on next crossing
+    _, u_cmp = skill_router._build_hook_parts("/compact", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "Context watermark" not in u_cmp
+    _write_jsonl(tr, [{"type": "CHECKPOINT", "status": "DONE", "input_tokens": 435_000, "output_tokens": 4_800}])
+    _, u_low = skill_router._build_hook_parts("continue post compact", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "Context watermark" not in u_low
+    _set_tokens(385_000)
+    _, u_rearm = skill_router._build_hook_parts("cross threshold again", cwd=proj, profile_path=prof, session_id=sid, transcript_path=tr)
+    assert "~385k / 384k" in u_rearm
+
+
 # ---------------------------------------------------------------------------
 # 2. Colab Zombie Session Cleanup Regression Suite (colab_hub*.py)
 # ---------------------------------------------------------------------------

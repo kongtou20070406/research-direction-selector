@@ -24,8 +24,21 @@
     "网页|前端|\\bcss\\b|\\bhtml\\b"
   ],
   "must_read": [
-    "SKILL.md",
-    "references/venue-recipes.md"
+    "SKILL.md"
   ],
-  "then": "Lead model edits LaTeX layout directly in one batched pass and invokes `rds typeset --snapshot` / `--verify` (`layout_audit.py`) silently in the background (never ask the researcher to type commands); report only resolved overflows, PDF hygiene, and final page count."
+  "then": "Lead model resolves LaTeX layout in one batched pass, running `rds typeset --snapshot` / `--verify` silently; keep prose invariant and report only resolved overflows, PDF hygiene, and final page count.",
+  "subroutes": [
+    {
+      "id": "venue-recipes",
+      "label": "venue templates, page limits & XeLaTeX CJK",
+      "require_skill": true,
+      "keywords": [
+        "\\b(?:icml|neurips|iclr|cvpr|aaai|arxiv|camera[- ]ready|anonym(?:ity|ous)|xelatex|ctex)\\b",
+        "换模板", "(?:顶会|会议)模板", "页数限制", "压页", "超页", "匿名", "终稿", "中文排版"
+      ],
+      "ref": "references/venue-recipes.md#1-venue-page-limits-column-geometry",
+      "then": "Read references/venue-recipes.md before layout edits; enforce venue page limits, column/caption rules, camera-ready anonymity, and XeLaTeX CJK checks.",
+      "cooldown_turns": 3
+    }
+  ]
 }

@@ -5,20 +5,19 @@ description: Design, render, and audit publication-grade scientific and ML confe
 
 # Publication Figures
 
-The lead model designs, codes, binds (`RESULTS.json` / `figure_manifest.json`), and visually verifies all figures for human readability. Invoke `scripts/rds_cli.py fig <audit|compose|joint|set|readability|html|tikz|views>` silently in the background and present only visual findings or finalized exhibits.
+The lead model designs, codes, binds (`RESULTS.json` / `figure_manifest.json`), and visually verifies all figures, invoking `rds fig <audit|compose|joint|set|readability|html|tikz|views>` silently.
 
-## Four-Stage Visual Protocol ([visual grammar](references/narrative-and-show-workflow.md) · [aesthetics & exemplars](references/scientific-aesthetics-and-exemplars.md))
+## Scientific Visual Comparison Order
 
-1. **Manifest & Hero Alignment (`Stage 0–1`)**: Read the Stage 0 blueprint or Abstract/Introduction first and lock `figure_manifest.json` (`hook`, `role`, `palette`, `symbols`, `headline_numbers` with explicit metric names, `eye_flow` in `ltr | ttb | z_pattern | hero_left_stack_right`, `reading_path` ordered `entry -> mechanism -> payoff`, and `panels` with `[x, y, w, h]` or `{x, y, w, h}` top-left-origin boxes giving one dominant Hero visual `>= 45–55%` area on Figure 1 rather than equal-weight dashboard tiles; never devote `>= 30%` to a one-sentence detail). Author at **1:1 print width** (`3.3–3.5 in` 1-col; `6.7–7.2 in` 2-col) and draft a brief caption (`<= 60` words) before drawing. Primary arrows follow the dominant gaze direction; secondary feedback loops use muted styling and route around rather than backward through the focal path. Never flatten a real 3D/spatial hero into a generic 2D schematic merely to clean stickers or overlaps.
-2. **Schematic Restraint & Data Binding (`Stage 2`)**: Architecture schematics (`Type I`) verify topology against `forward()` and minimize plain text boxes (`<= 25%` boxed prose; 1–3 words or italic math symbols inside shapes, delegating explanation to the caption). Use geometry, elevation drop-lines, and value-saturation contrast rather than floating prose callout boxes or `BEST`/`=Oracle` spam. Quantitative plots (`Type II/III`) bind directly to `numbers/<fig>.json`.
-3. **Pure-Vector Rendering & Earned Depth (`Stage 3`, [palettes & typography](references/palettes-and-typography.md))**:
-   - **Schematics (`Type I`)**: Render via HTML/SVG (`scripts/render_html_svg.py`, `1:1 pt` `viewBox`) or LaTeX Ti*k*Z (`scripts/render_tikz.py`), never Matplotlib box patches. Ban HTML CSS group `opacity < 1`, `box-shadow`, `filter`, `<pattern>`, `paint-order: stroke`, and raw code tokens (`grad_accum`, `block_xy`), while allowing crisp native SVG `fill-opacity`/`stroke-opacity` and vector `<linearGradient>`/`<radialGradient>`.
-   - **Plots, 3D Manifolds & Hybrid Composites (`Type II/III`)**: Export Matplotlib panels with `apply_nature_rcparams(for_svg_composite=True)` (`svg.fonttype='none'`, `pdf.fonttype=42`, pure `#000000` ink); for 3D surfaces use `shade_surface_3d()` + `style_3d_manifold_axes()` (`rasterized=True, dpi=450` on the mesh only, crisp vector trajectories/axes) and compose via `rds fig compose`.
-4. **Compiled-Page Readability & Narrative Verification (`Stage 4`)**: Clear physical defects via `render_html_svg.py` and `audit_figure_taste.py`, then run **`rds fig readability <paper.pdf>`** (0-token PyMuPDF check for caption walls, margin overflow, microscopic `< 4.0 pt` labels, repetitive badge clutter, and excessive ink density) and **`rds fig joint --paper <tex> --pdf <paper.pdf> --page 1`** (zero-memory page-level visual audit requiring `self_explanatory >= 80`). Verify cross-figure coherence via `rds fig set --paper <tex> --images ...`.
+Evaluate every figure strictly in this order ([aesthetics & exemplars](references/scientific-aesthetics-and-exemplars.md)):
+1. **Print-size recognizability**: Is the core scientific relationship readable at final print width (`3.3–3.5 in` 1-col; `6.7–7.2 in` 2-col)?
+2. **Visual hierarchy**: Do the main result and controls form the right figure-ground hierarchy (one Fig-1 Hero `>=45–55%`; never flatten a real 3D/spatial hero into 2D boxes)?
+3. **Reading order**: Do font size, weight, and contrast support `eye_flow` and `reading_path` (`entry -> mechanism -> payoff`)?
+4. **Encoding stability**: Do lines, colors, and spacing carry consistent meaning ([palettes & typography](references/palettes-and-typography.md))?
+5. **Data truthfulness**: Do local refinements preserve truthful data interpretation?
 
-## Deterministic Physical Defect Gate ([criteria](references/taste-rubric-and-benchmarks.md))
+## Rendering & Verification ([visual grammar](references/narrative-and-show-workflow.md))
 
-Run before loading any PNG into context:
-`python skills/paper-figure-craft/scripts/audit_figure_taste.py <img.png> [--source <src>] [--manifest <figure_manifest.json>] [--kind diagram|plot] [--topology-spec "StageA,StageB"] [--views <dir>] [--allow-cjk] [--json]`
-
-Auto-discovers sibling `<stem>.{py,tex,svg,html,pdf}` and `# @topology:` annotations; exits `0` (`PASS`) iff `blocking_issues == []`. Inspect passing PNGs via a `Model="flash"` subagent when session context exceeds 150k tokens.
+- **Spec & restraint**: Lock `figure_manifest.json` + caption (`<=60` words) first. Match Type I topology to `forward()` (`<=25%` boxed prose; no `BEST`/`=Oracle` badges); bind Type II/III directly to `numbers/<fig>.json`.
+- **Pure-vector split**: Type I via HTML/SVG (`render_html_svg.py`, `1:1 pt` `viewBox`) or TikZ (`render_tikz.py`), avoiding rasterizing CSS/SVG patterns and Type-3 stroke text; Type II/III via Matplotlib `mpl_nature_style.py` + `rds fig compose`.
+- **Gate ([criteria](references/taste-rubric-and-benchmarks.md))**: Run `python skills/paper-figure-craft/scripts/audit_figure_taste.py <img.png> --json` (exits `0` iff `blocking_issues == []`), then `rds fig readability`, `rds fig joint`, and `rds fig set`. Inspect passing PNGs via a `Model="flash"` subagent when context `>150k` tokens.
