@@ -46,17 +46,30 @@ BLIND_READ_PROMPTS: tuple[str, str, str] = (
         "Stage A (First-Read Reconstruction): Read ONLY the title, abstract, and supplied opening figure.\n"
         "Reconstruct the 4 Abstract beats in your own words: (1) Problem, (2) Causal Motivation (why existing approaches fail), "
         "(3) Proposed Method (top-level operation), and (4) Principal Claim & Compact Outcome.\n"
-        "Identify the stated conditions, quote the shortest supporting passage per beat, mark missing/weak beats unknown, flag if results or ablation chatter overwhelm motivation, and do NOT propose revisions."
+        "Identify the stated conditions, quote the shortest supporting passage per beat, mark missing/weak beats unknown, flag if results or ablation chatter overwhelm motivation, and do NOT propose revisions.\n"
+        "Using only the manuscript text assigned to this stage, recover the open question, key observation, intellectual advance, and established consequence in your own words. "
+        "State the strongest claim the text itself warrants. Mark anything unrecoverable as unclear. Do not infer author intent or supply a missing contribution. Preserve the existing response format."
     ),
     (
         "Stage B (Independent Prediction): Read the introduction, method, and evaluation design (before results).\n"
         "Reconstruct the operation, assumptions, expected consequence, closest competing explanation, and the discriminating comparison that would weaken the account.\n"
-        "Record any outcome already disclosed in the supplied material; do NOT invent missing results."
+        "Record any outcome already disclosed in the supplied material; do NOT invent missing results.\n"
+        "Using only the manuscript text assigned to this stage, trace the central argument from premise or observation through inference to claim. "
+        "Identify the earliest materially missing step, if any, and give its section and the strongest weaker conclusion a reader can recover without supplying that step. "
+        "If the step is recoverable elsewhere, cite it. Do not invent an intended argument. Preserve the existing response format."
     ),
     (
         "Stage C (Evidence Audit vs Frozen Reconstructions): Read the full manuscript alongside the frozen Stage A/B reconstructions.\n"
         "Trace each principal claim to supporting evidence, compare predicted discriminating tests against actual controls, "
-        "and flag scope shifts, unsupported attribution (`motivates` written as `supports`), or gaps between intended and recovered arguments."
+        "and flag scope shifts, unsupported attribution (`motivates` written as `supports`), or gaps between intended and recovered arguments.\n"
+        "Compare the blind recoveries with the manuscript's explicit claims and supporting evidence. "
+        "If a missing inference materially weakens recovery of the central contribution and meets the existing major-issue threshold, emit at most ONE item in major_issues.\n"
+        "Use the existing fields:\n"
+        "location = explicit section name and subsection, if known\n"
+        "issue = \"[missing_inference] Missing step: ... Blind recovery: ...\"\n"
+        "fix = the smallest evidence-supported inference to state, or the evidence needed, or the claim to narrow.\n"
+        "Do not diagnose a gap solely because wording is vague, a claim is buried, or blind readers disagree. "
+        "Do not promote an unsupported author intention into a finding. If no qualifying gap exists, emit no such item. Preserve all other review criteria and output fields."
     ),
 )
 
