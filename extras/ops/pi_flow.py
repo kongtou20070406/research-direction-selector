@@ -470,12 +470,5 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if res.get("ok") else 1
 
 
-run_falsify = flow_falsify
-run_split = flow_split
-run_verify = flow_verify
-run_panel = flow_panel
-run_map = flow_map
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -37,7 +37,6 @@ import research_hub_view  # noqa: E402
 # Standalone CLI/daemon entrypoints invoked directly by OS/pip/scheduled tasks rather than imported.
 _STANDALONE_ENTRYPOINTS_ALLOWLIST = frozenset({
     "scripts/rds_cli.py",
-    "skills/paper-write/scripts/paper_gate_watch.py",
 })
 
 

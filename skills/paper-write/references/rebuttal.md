@@ -12,7 +12,7 @@ rebuttal/
   ledger.json       one entry per reviewer comment, updated in place
   replies/          one file per reviewer, general response, AC note
   bindings.json     every decimal or percentage in the replies -> ledger value
-  QA.json           written by check_rebuttal.py
+  QA.json           JSON output saved from paper_gate.py --rebuttal
 ```
 
 Ledger entry: `id` (`R1-C2`, `AC-C1`), `source`, verbatim `quote`, `concern`, `status` (`open`, `planned`, `drafted`, `done`, `blocked`, `accepted_limit`), `action` {`kind`: `edit` | `experiment` | `clarify` | `limitation` | `no_change`, `location` as `path#anchor`, `rationale`}, `evidence`.

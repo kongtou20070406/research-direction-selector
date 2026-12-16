@@ -30,13 +30,7 @@ _OPS_DIR = Path(__file__).resolve().parent
 if str(_OPS_DIR) not in sys.path:
     sys.path.insert(0, str(_OPS_DIR))
 import research_hub_md  # noqa: E402
-from research_hub_md_fmt import (  # noqa: E402, F401
-    format_duration_zh as _format_duration_zh,
-    format_finish_clock as _format_finish_clock,
-    parse_job_progress,
-    parse_local_ts as _parse_local_ts,
-    tail_lines as _tail_lines,
-)
+from research_hub_md_fmt import parse_job_progress  # noqa: E402
 from research_hub_view import render_hub_html  # noqa: E402
 
 PAGE_HTML = "00-科研指挥台.html"

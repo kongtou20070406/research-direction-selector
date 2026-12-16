@@ -446,18 +446,6 @@ def fork_or_get_independent_thread(
             raise
 
 
-def get_artifacts(shas: list[str], *, db_path: Path | None = None) -> list[dict[str, Any]]:
-    if not shas:
-        return []
-    with connect_db(db_path) as conn:
-        out: list[dict[str, Any]] = []
-        for s in shas:
-            row = conn.execute("SELECT * FROM artifacts WHERE sha256=?", (s,)).fetchone()
-            if row is not None:
-                out.append(dict(row))
-        return out
-
-
 def list_threads(
     *, project_root: Path | str | None = None, state: str = "", limit: int = 30, db_path: Path | None = None
 ) -> list[dict[str, Any]]:
