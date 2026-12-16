@@ -194,19 +194,6 @@ def _release_local_pool_if_idle(db, alloc_gpu, hub_dir=None):
         if fl: fl.release_slot(_local_pool_owner(db, hub_dir), lease_path=lpath)
 
 
-def _check_repeat_crash_breaker(hub_dir: Path, repo: Path, script: str, script_args: str, script_sha256: str):
-    if not script_sha256 or not (hub_dir / "hub.db").is_file(): return False, "", 0
-    with _db(hub_dir) as db:
-        rows = db.execute(
-            """SELECT status, script_sha256, last_note FROM jobs WHERE repo_root=? AND script=? AND script_args=?
-               AND status IN ('done', 'failed', 'salvaged') ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC LIMIT 2""",
-            (str(repo), script, script_args),
-        ).fetchall()
-    if len(rows) < 2 or any(r["status"] != "failed" or r["script_sha256"] != script_sha256 for r in rows): return False, "", 0
-    sigs = [_root_error_signature(r["last_note"]) for r in rows]
-    return (True, sigs[0], len(rows)) if (sigs[0] and sigs[0] == sigs[1]) else (False, "", 0)
-
-
 def _finish(db, job, rc, count, note, *, owner_pid=None):
     status = "done" if rc == 0 else "salvaged" if count else "failed"
     cur_row = db.execute("SELECT status, runner_pid, allocated_gpu FROM jobs WHERE id=?", (job["id"],)).fetchone()
@@ -252,7 +239,8 @@ def probe_session_alive(session, remote_dir=""):
     return None
 
 
-def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True, pool=None, now_ts=None):
+def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True, pool=None, now_ts=None, stopped_out=None):
+    stop_nonleased: list[str] = []
     for job in db.execute("SELECT * FROM jobs WHERE status='running'").fetchall():
         old_pid = job["runner_pid"]
         raw_note = str(job["last_note"] or "")
@@ -387,7 +375,14 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True, pool=None, n
             if cur.rowcount and has_session and not is_local:
                 other_running = bool(db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (job["session"],)).fetchone())
                 if guard_session_stop_or_retire(other_running=other_running):
-                    db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                    lease_cur = db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, job["session"]))
+                    if lease_cur.rowcount == 0:
+                        stop_nonleased.append(job["session"])
+    for sess in dict.fromkeys(stop_nonleased):
+        other_running = bool(db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (sess,)).fetchone())
+        if guard_session_stop_or_retire(other_running=other_running):
+            if _stop_session(sess) and stopped_out is not None:
+                stopped_out.add(sess)
 
 
 def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_alloc=None):
@@ -559,9 +554,10 @@ def _done_dependency(db, job):
     return None
 
 
-def _maintain_leases(db, *, now_ts=None, pool=None):
+def _maintain_leases(db, *, now_ts=None, pool=None, handled_out=None):
     now_ts = time.time() if now_ts is None else now_ts
     active = _active_by_session(db)
+    vanished_names = _extract_pool_sessions((pool or {}).get("vanished")) if isinstance(pool, dict) else set()
     released = False
     for lease in db.execute("SELECT * FROM leases").fetchall():
         session = lease["session"]
@@ -579,9 +575,14 @@ def _maintain_leases(db, *, now_ts=None, pool=None):
             (lease["idle_since"] == RETIRING_LEASE or lease_age is None or lease_age >= ORPHAN_GRACE_SEC)
             and _session_absent_from_complete_pool(pool, session, lease["account"])
         ):
-            db.execute("DELETE FROM leases WHERE session=?", (session,))
-            db.commit()
-            released = True
+            if session in vanished_names:
+                if handled_out is not None:
+                    handled_out.add(session)
+                released = _retire_lease(db, session) or released
+            else:
+                db.execute("DELETE FROM leases WHERE session=?", (session,))
+                db.commit()
+                released = True
             continue
         if lease["idle_since"] == RETIRING_LEASE:
             released = _retire_lease(db, session) or released
@@ -603,8 +604,7 @@ def _maintain_leases(db, *, now_ts=None, pool=None):
         elif now_ts - lease["last_heartbeat"] >= HEARTBEAT_INTERVAL_SEC:
             alive = _keepalive_session(session)
             if alive is False:
-                db.execute("DELETE FROM leases WHERE session=?", (session,))
-                released = True
+                released = _retire_lease(db, session) or released
             elif alive:
                 db.execute("UPDATE leases SET last_heartbeat=? WHERE session=?", (now_ts, session))
         db.commit()
@@ -682,27 +682,6 @@ def _try_local_allocation(db, job, live_local, hub_dir=None):
     return evaluate_local_admission(existing, candidate, live_local)
 
 
-def _record_copack_overlap(db, session, new_job_id):
-    if not session:
-        return
-    sib_rows = db.execute(
-        "SELECT id, copacked_siblings FROM jobs WHERE session=? AND status='running' AND id != ?",
-        (session, new_job_id),
-    ).fetchall()
-    if not sib_rows:
-        return
-    new_cur = db.execute("SELECT copacked_siblings FROM jobs WHERE id=?", (new_job_id,)).fetchone()
-    own_sibs = set(json.loads((new_cur["copacked_siblings"] if new_cur else "[]") or "[]"))
-    for row in sib_rows:
-        sid = row["id"]
-        own_sibs.add(sid)
-        their_sibs = set(json.loads(row["copacked_siblings"] or "[]"))
-        if new_job_id not in their_sibs:
-            their_sibs.add(new_job_id)
-            db.execute("UPDATE jobs SET copacked_siblings=? WHERE id=?", (json.dumps(sorted(their_sibs)), sid))
-    db.execute("UPDATE jobs SET copacked_siblings=? WHERE id=?", (json.dumps(sorted(own_sibs)), new_job_id))
-
-
 def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers, *, reuse=False):
     stop_fresh, acquired_pool = False, False
     fl, lpath = _fleet_lease_ctx() if gpu == "LOCAL" else (None, None)
@@ -753,22 +732,6 @@ def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_worker
     return bool(changed)
 
 
-def _dependency_state(db, job):
-    deps = parse_depends_on(job["depends_on"] if "depends_on" in job.keys() else "")
-    if not deps:
-        return "ready", ""
-    for mode, dep_id in deps:
-        row = db.execute("SELECT status FROM jobs WHERE id=?", (dep_id,)).fetchone()
-        if row is None:
-            return "blocked", f"dependency {dep_id} not found"
-        st = row["status"]
-        if st in {"queued", "running"}:
-            return "wait", f"waiting on {dep_id} ({st})"
-        if mode == "ok" and st != "done":
-            return "blocked", f"dependency {dep_id} {st}"
-    return "ready", ""
-
-
 def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=False):
     hub_dir, vault = Path(hub_dir), _resolve_vault(vault)
     with _db(hub_dir) as db, _lock(hub_dir / "dispatch.lock", wait=force_refresh) as acquired:
@@ -780,7 +743,7 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
         needs_colab = any(any(t != "LOCAL" for t in j["gpus"].split(",")) for j in queued_jobs) or bool(
             db.execute("SELECT 1 FROM jobs WHERE status='running' AND allocated_gpu!='LOCAL' UNION ALL SELECT 1 FROM leases LIMIT 1").fetchone()
         )
-        if needs_colab or vault is not None:
+        if needs_colab or vault is not None or force_refresh:
             try:
                 pool = fetch_pool_state(hub_dir, force_live_usage=force_refresh or released)
             except HUB_ERRORS:
@@ -797,10 +760,21 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                     "UNION SELECT session, account FROM leases"
                 ).fetchall()
             )
+            reaped_zombies = False
+            handled_vanished: set[str] = set()
             if has_vanished_managed:
-                _reconcile(db, hub_dir=hub_dir, vault=vault, spawn_workers=spawn_workers, pool=pool)
-                _maintain_leases(db, pool=pool)
+                _reconcile(db, hub_dir=hub_dir, vault=vault, spawn_workers=spawn_workers, pool=pool, stopped_out=handled_vanished)
+                if handled_vanished:
+                    reaped_zombies = True
+                reaped_zombies = _maintain_leases(db, pool=pool, handled_out=handled_vanished) or reaped_zombies
                 queued_jobs = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, created_at, rowid").fetchall()
+            if _reap_vanished_hub_sessions(db, pool, skip_sessions=handled_vanished):
+                reaped_zombies = True
+            if reaped_zombies:
+                try:
+                    pool = fetch_pool_state(hub_dir, force_live_usage=True)
+                except HUB_ERRORS:
+                    pass
         running = _vm_counts(db)
         cap = int((pool.get("limits") or {}).get("max_sessions") or 16)
         accounts = {a["name"]: a for a in pool.get("accounts") or []}

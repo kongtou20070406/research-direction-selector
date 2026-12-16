@@ -175,7 +175,18 @@ def detect_tunnel_vision(
                 return True
         return False
 
-    if (isinstance(stall_info, dict) and stall_info.get("flagged")) or _match_non_negated(_STACKING_RE, p_text):
+    has_boomerang = isinstance(stall_info, dict) and bool(stall_info.get("boomerang"))
+    if has_boomerang:
+        fam = str(stall_info.get("family") or "F").strip()
+        chal = str(stall_info.get("challenger") or "C").strip()
+        _add(
+            "ASYMMETRIC_PATIENCE_CHECK",
+            f"{fam} shows limited change on comparable evaluations after returning from a single {chal} attempt.",
+            f"{fam} 近期在可比评测上变化有限，{chal} 仅尝试一次后回到了 {fam}。{chal} 已被有效证伪，还是仍有工程障碍未排除？继续推进 {chal} 和继续投入 {fam} 各需多少成本、还能检验什么、分别在什么条件下停止？",
+        )
+
+    stall_only = isinstance(stall_info, dict) and bool(stall_info.get("flagged")) and not has_boomerang
+    if stall_only or _match_non_negated(_STACKING_RE, p_text):
         _add(
             "STACKING_OR_STALL",
             "Stacking extra backbones/constraints or tuning stall detected before testing simpler premises.",

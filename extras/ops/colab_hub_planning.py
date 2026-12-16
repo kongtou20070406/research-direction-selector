@@ -570,6 +570,8 @@ def _session_absent_from_complete_pool(pool: dict | None, session: str | None, a
     sess = str(session or "").strip()
     if not sess or not _pool_inspection_complete(pool, account):
         return False
+    if sess in _extract_pool_sessions(pool.get("vanished")):
+        return True
     live_sessions = _extract_pool_sessions(pool.get("sessions")) | _extract_pool_sessions(pool.get("server"))
     return sess not in live_sessions
 

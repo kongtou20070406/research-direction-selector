@@ -239,6 +239,12 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
             rows.append(("stall", "WARN", f"stall on `{st['family']}` (span={st['span']}); run `rds program split`"))
         else:
             rows.append(("stall", "OK", f"checked {len(lrows)} ledger row(s), no stall"))
+        if st.get("boomerang"):
+            rows.append((
+                "boomerang",
+                "INFO",
+                f"advisory (ASYMMETRIC_PATIENCE_CHECK): `{st['family']}` flat on comparable evals after 1-shot `{st['challenger']}`; verify falsification vs engineering blocker",
+            ))
 
     import rds_freshness
 

@@ -129,13 +129,112 @@ def match_skills(
     return [h[1] for h in hits[:max_skills]]
 
 
+_USAGE_OR_BOUNDARY_HINTS = (
+    b"input_tokens",
+    b"cache_read_tokens",
+    b"prompt_tokens",
+    b"promptTokenCount",
+    b"last_token_usage",
+    b"CHECKPOINT",
+    b"compact_boundary",
+    b"COMPACT_BOUNDARY",
+    b"microcompact_boundary",
+    b"isCompactSummary",
+    b'"summary"',
+    b'"SUMMARY"',
+)
+
+
+def _pos_int(val: object) -> int:
+    return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 0
+
+
+def _is_compaction_boundary(obj: dict) -> bool:
+    typ = str(obj.get("type") or "").strip().upper()
+    sub = str(obj.get("subtype") or "").strip().lower()
+    return (
+        typ in ("CHECKPOINT", "COMPACT_BOUNDARY", "SUMMARY")
+        or sub in ("compact_boundary", "microcompact_boundary")
+        or obj.get("isCompactSummary") is True
+    )
+
+
+def _extract_usage_tokens(obj: dict) -> int:
+    """Extract active-context input tokens from Antigravity, Claude Code, Codex, or Gemini JSONL entries."""
+    typ = str(obj.get("type") or "").strip().upper()
+    if typ == "ERROR_MESSAGE" or str(obj.get("status") or "").strip().upper() == "ERROR":
+        return 0
+    top_in = _pos_int(obj.get("input_tokens"))
+    top_cr = _pos_int(obj.get("cache_read_tokens"))
+    top_cc = _pos_int(obj.get("cache_creation_tokens"))
+    if top_in or top_cr or top_cc:
+        return top_in + top_cr + top_cc
+    msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+    usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else (msg.get("usage") if isinstance(msg.get("usage"), dict) else None)
+    if isinstance(usage, dict):
+        if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+            tot = _pos_int(usage.get("input_tokens")) + _pos_int(usage.get("cache_read_input_tokens")) + _pos_int(usage.get("cache_creation_input_tokens"))
+            if tot:
+                return tot
+        if "prompt_tokens" in usage:
+            tot = _pos_int(usage.get("prompt_tokens"))
+            if tot:
+                return tot
+        tot = _pos_int(usage.get("input_tokens")) + _pos_int(usage.get("cache_read_tokens")) + _pos_int(usage.get("cache_creation_tokens"))
+        if tot:
+            return tot
+    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+    info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+    last_u = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+    if last_u:
+        tot = _pos_int(last_u.get("input_tokens")) + _pos_int(last_u.get("cache_read_input_tokens")) + _pos_int(last_u.get("cache_creation_input_tokens"))
+        if tot:
+            return tot
+    um = obj.get("usageMetadata") if isinstance(obj.get("usageMetadata"), dict) else {}
+    if um:
+        tot = _pos_int(um.get("promptTokenCount"))
+        if tot:
+            return tot
+    return 0
+
+
 def estimate_transcript_tokens(transcript_path: Path | None) -> int:
-    """O(1) tail-byte estimate of active transcript tokens (no full-file scan)."""
+    """O(1) active-context token estimate from JSONL usage/compaction tail (never sums pre-compact history)."""
     if not transcript_path or not transcript_path.is_file():
         return 0
     try:
         size = transcript_path.stat().st_size
-        return int(size // 4)
+        if size <= 0:
+            return 0
+        with transcript_path.open("rb") as fh:
+            head = fh.read(16)
+            if head.startswith(b"\xef\xbb\xbf"):
+                head = head[3:]
+            if not head.lstrip().startswith(b"{"):
+                return int(size // 4)
+            for tail_cap in (512 * 1024, 4 * 1024 * 1024):
+                pos = max(0, size - tail_cap)
+                fh.seek(pos)
+                lines = fh.read().splitlines()
+                if pos > 0 and lines:
+                    lines = lines[1:]
+                post_boundary_bytes = 0
+                for raw in reversed(lines):
+                    if any(h in raw for h in _USAGE_OR_BOUNDARY_HINTS):
+                        try:
+                            obj = json.loads(raw.decode("utf-8-sig", errors="replace"))
+                        except ValueError:
+                            obj = None
+                        if isinstance(obj, dict):
+                            if _is_compaction_boundary(obj):
+                                return max(int(post_boundary_bytes // 4), _pos_int(obj.get("output_tokens")))
+                            toks = _extract_usage_tokens(obj)
+                            if toks > 0:
+                                return toks
+                    post_boundary_bytes += len(raw) + 1
+                if pos == 0:
+                    return int(size // 4)
+            return int(min(size, 4 * 1024 * 1024) // 4)
     except OSError:
         return 0
 
@@ -331,12 +430,13 @@ def _build_hook_parts(
     if cfile is not None and new_cache != prev_cache:
         _save_router_cache(cfile, new_cache)
 
-    limit = int(prof.get("compact_warn_tokens") or 250_000)
+    raw_limit = prof.get("compact_warn_tokens")
+    limit = 384_000 if (raw_limit is None or raw_limit == "") else int(raw_limit)
     est = estimate_transcript_tokens(transcript_path)
     user_banners: list[str] = []
     if cr_user_md:
         user_banners.append(cr_user_md)
-    if limit > 0 and est >= limit:
+    if limit > 0 and est >= limit and not re.match(r"^/compact(?:\s|$)", prompt_norm, re.I):
         banner = str(prof.get("compact_user_banner") or "> Context watermark: ~{active_k}k / {limit_k}k tokens. Consider `/compact`.")
         user_banners.append(banner.format(active_k=est // 1000, limit_k=limit // 1000))
     user_md = "\n".join(user_banners)

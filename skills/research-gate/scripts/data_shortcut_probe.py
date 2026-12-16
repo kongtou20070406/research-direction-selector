@@ -11,29 +11,257 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 
-def check_stall_history(rows: list[dict], *, window: int = 3, min_gain: float = 0.005) -> dict:
-    """Flag >=window consecutive runs in the same method family with sub-threshold metric gain."""
-    valid = [r for r in rows if isinstance(r, dict) and r.get("metric") is not None]
-    if len(valid) < window:
-        return {"flagged": False, "run": [], "family": ""}
-    tail = valid[-window:]
-    fams = {str(r.get("family") or r.get("method") or "default") for r in tail}
-    if len(fams) != 1:
-        return {"flagged": False, "run": [], "family": ""}
-    vals = []
-    for r in tail:
-        try:
-            vals.append(float(r["metric"]))
-        except (TypeError, ValueError):
-            return {"flagged": False, "run": [], "family": ""}
-    span = max(vals) - min(vals)
-    flagged = math.isfinite(span) and span < min_gain
+_RETURN_EXCLUDED_ROLES = frozenset({
+    "ablation", "control", "diagnostic", "repro", "reproduction",
+    "baseline_check", "defensive_fix", "retest", "recheck",
+})
+_CHALLENGER_EXCLUDED_ROLES = frozenset({
+    "ablation", "control", "diagnostic", "repro", "reproduction",
+    "baseline_check", "sanity", "sanity_check", "defensive_fix",
+})
+_CHALLENGER_ROLES = frozenset({
+    "challenger", "new_route", "new_paradigm", "paradigm_shift",
+    "architecture_switch", "candidate_route", "route_attempt", "alternative",
+})
+_ENG_FAIL_STATUSES = frozenset({
+    "oom", "error", "timeout", "aborted", "crashed", "diverged", "failed_infra", "infra_error",
+})
+
+
+def _is_truthy(val: object) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() not in ("", "0", "false", "no", "none", "null")
+    return bool(val)
+
+
+def _explicit_family(row: dict) -> str:
+    raw = str(row.get("family") or row.get("method") or "").strip()
+    return "" if (not raw or raw.lower() == "default") else raw
+
+
+def _role_tokens(row: dict) -> set[str]:
+    toks: set[str] = set()
+    for key in ("role", "kind", "intent", "run_type", "category"):
+        val = str(row.get(key) or "").strip().lower()
+        if val:
+            toks.add(val)
+    raw_tags = row.get("tags")
+    if isinstance(raw_tags, (list, tuple, set)):
+        for t in raw_tags:
+            s = str(t or "").strip().lower()
+            if s:
+                toks.add(s)
+    elif isinstance(raw_tags, str) and raw_tags.strip():
+        for part in raw_tags.replace(",", " ").split():
+            if part.strip():
+                toks.add(part.strip().lower())
+    for flag_k, tok in (
+        ("ablation", "ablation"),
+        ("is_ablation", "ablation"),
+        ("is_control", "control"),
+        ("is_diagnostic", "diagnostic"),
+        ("is_repro", "repro"),
+        ("challenger", "challenger"),
+        ("is_challenger", "challenger"),
+    ):
+        if _is_truthy(row.get(flag_k)):
+            toks.add(tok)
+    return toks
+
+
+def _is_dynamic_eval(row: dict) -> bool:
+    return _is_truthy(row.get("dynamic_eval")) or str(
+        row.get("distribution") or row.get("eval_distribution") or ""
+    ).strip().lower() == "dynamic"
+
+
+def _finite_metric(row: dict) -> float | None:
+    raw = row.get("metric")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _has_valid_falsification(row: dict) -> bool:
+    st = str(row.get("status") or row.get("outcome") or "").strip().lower()
+    if st not in ("falsified", "refuted"):
+        return False
+    if _is_truthy(row.get("degraded_fallback")) or bool(str(row.get("degraded_from") or "").strip()):
+        return False
+    if _is_truthy(row.get("unmatched_stabilizers")):
+        return False
+    return True
+
+
+def _has_engineering_failure(row: dict) -> bool:
+    st = str(row.get("status") or row.get("outcome") or "").strip().lower()
+    if st in _ENG_FAIL_STATUSES:
+        return True
+    err = str(row.get("error") or "").strip().lower()
+    if err and (
+        err in _ENG_FAIL_STATUSES
+        or any(k in err for k in ("oom", "out of memory", "timeout", "aborted", "crash", "diverg", "error"))
+    ):
+        return True
+    return row.get("metric") is None
+
+
+def _has_explicit_route_identity(row: dict) -> bool:
+    if _role_tokens(row) & _CHALLENGER_ROLES:
+        return True
+    intent = str(row.get("intent") or "").strip().lower()
+    if intent == "ceiling_lift" and bool(str(row.get("goal_link") or row.get("proposition") or "").strip()):
+        return True
+    return _has_engineering_failure(row)
+
+
+def detect_comfort_zone_boomerang(
+    rows: list[dict], *, window: int = 3, min_gain: float = 0.005, lookback: int = 8
+) -> dict:
+    """Detect structured F -> C(1-shot, unfalsified) -> flat F boomerang returns on comparable evals."""
+    empty = {"boomerang": False, "family": "", "challenger": "", "span": None, "run": []}
+    events = [r for r in rows if isinstance(r, dict)]
+    recent = events[-lookback:] if lookback > 0 else list(events)
+    if len(recent) < window + 1:
+        return empty
+    latest = recent[-1]
+    fam_f = _explicit_family(latest)
+    if not fam_f or (_role_tokens(latest) & _RETURN_EXCLUDED_ROLES) or _is_dynamic_eval(latest):
+        return empty
+    if _finite_metric(latest) is None:
+        return empty
+
+    ref_hash = str(latest.get("eval_hash") or "").strip()
+    ref_split = str(latest.get("eval_split") or "").strip()
+    f_vals: list[float] = []
+    f_runs: list[str] = []
+    seen_hashes: set[str] = set()
+    seen_splits: set[str] = set()
+    for idx, r in enumerate(recent):
+        if _explicit_family(r) != fam_f or _is_dynamic_eval(r):
+            continue
+        r_hash = str(r.get("eval_hash") or "").strip()
+        r_split = str(r.get("eval_split") or "").strip()
+        if ref_hash and r_hash != ref_hash:
+            continue
+        if ref_split and r_split != ref_split:
+            continue
+        v = _finite_metric(r)
+        if v is None:
+            continue
+        if r_hash:
+            seen_hashes.add(r_hash)
+        if r_split:
+            seen_splits.add(r_split)
+        f_vals.append(v)
+        f_runs.append(str(r.get("id") or r.get("card") or idx))
+
+    if len(f_vals) < window:
+        return empty
+    if (not ref_hash and len(seen_hashes) > 1) or (not ref_split and len(seen_splits) > 1):
+        return empty
+    span = max(f_vals) - min(f_vals)
+    if not math.isfinite(span) or span >= min_gain:
+        return empty
+    if all(a < b for a, b in zip(f_vals, f_vals[1:])):
+        return empty
+    direction = str(latest.get("direction") or latest.get("metric_direction") or "").strip().lower()
+    if direction in ("down", "lower", "min", "minimize", "↓") and all(a > b for a, b in zip(f_vals, f_vals[1:])):
+        return empty
+
+    first_f_idx = next((i for i, r in enumerate(recent) if _explicit_family(r) == fam_f), len(recent))
+    if first_f_idx >= len(recent) - 1:
+        return empty
+    fam_indices: dict[str, list[int]] = {}
+    for idx, r in enumerate(recent):
+        fm = _explicit_family(r)
+        if fm:
+            fam_indices.setdefault(fm, []).append(idx)
+
+    one_shot_cands: list[tuple[int, str, dict]] = []
+    for idx in range(first_f_idx + 1, len(recent) - 1):
+        row = recent[idx]
+        fam_c = _explicit_family(row)
+        if not fam_c or fam_c == fam_f:
+            continue
+        if fam_indices.get(fam_c) != [idx]:
+            continue
+        if _role_tokens(row) & _CHALLENGER_EXCLUDED_ROLES:
+            continue
+        if _has_valid_falsification(row):
+            continue
+        one_shot_cands.append((idx, fam_c, row))
+
+    if not one_shot_cands:
+        return empty
+    multi_distinct = len({fc for _, fc, _ in one_shot_cands}) >= 2
+    qualified = [(idx, fc, r) for idx, fc, r in one_shot_cands if multi_distinct or _has_explicit_route_identity(r)]
+    if not qualified:
+        return empty
+    _, chal_fam, _ = qualified[-1]
     return {
-        "flagged": flagged,
-        "family": next(iter(fams)),
+        "boomerang": True,
+        "family": fam_f,
+        "challenger": chal_fam,
         "span": round(span, 6),
-        "run": [str(r.get("id") or r.get("card") or i) for i, r in enumerate(tail)],
+        "run": f_runs[-window:],
     }
+
+
+def check_stall_history(
+    rows: list[dict], *, window: int = 3, min_gain: float = 0.005, lookback: int = 8
+) -> dict:
+    """Flag >=window consecutive runs in the same method family with sub-threshold metric gain, plus independent boomerang advisory."""
+    events = [r for r in rows if isinstance(r, dict)]
+    valid = [r for r in events if r.get("metric") is not None]
+    boom = detect_comfort_zone_boomerang(events, window=window, min_gain=min_gain, lookback=lookback)
+
+    consecutive_stall = False
+    stall_fam = ""
+    stall_span: float | None = None
+    stall_run: list[str] = []
+    if len(valid) >= window:
+        tail = valid[-window:]
+        fams = {str(r.get("family") or r.get("method") or "default") for r in tail}
+        if len(fams) == 1:
+            vals: list[float] = []
+            ok_vals = True
+            for r in tail:
+                try:
+                    vals.append(float(r["metric"]))
+                except (TypeError, ValueError):
+                    ok_vals = False
+                    break
+            if ok_vals:
+                span = max(vals) - min(vals)
+                consecutive_stall = math.isfinite(span) and span < min_gain
+                stall_fam = next(iter(fams))
+                stall_span = round(span, 6)
+                stall_run = [str(r.get("id") or r.get("card") or i) for i, r in enumerate(tail)]
+
+    is_boom = bool(boom.get("boomerang"))
+    pattern = "comfort_zone_boomerang" if is_boom else ("consecutive_stall" if consecutive_stall else "")
+    res: dict = {
+        "flagged": consecutive_stall,
+        "boomerang": is_boom,
+        "pattern": pattern,
+        "challenger": str(boom.get("challenger") or "") if is_boom else "",
+        "family": stall_fam or (str(boom.get("family") or "") if is_boom else ""),
+        "run": stall_run if stall_run else (list(boom.get("run") or []) if is_boom else []),
+    }
+    if stall_span is not None:
+        res["span"] = stall_span
+    elif is_boom and boom.get("span") is not None:
+        res["span"] = boom["span"]
+    return res
 
 
 def check_table_plan(plan_path: Path, *, required_dtype: str = "") -> dict:
