@@ -25,18 +25,19 @@ Used by the main session in chat (never buried in an auxiliary file) at directio
 - Subagents execute heavy reading, coding, log analysis, and experiments, returning **a brief summary and file paths (never raw file dumps)**.
 - Assign each distinct batch of work to a fresh subagent rather than extending a bloated thread.
 
-**Concise incremental reporting & visual clarity:**
-- **Prior-overturning findings & delta-only reporting:** present results that contradict prior assumptions or expectations first (using a `>` blockquote or `**bold**` lead); summarize established pipelines in at most one phrase rather than repeating known background.
-- **Visual boundaries & clean Markdown:**
-  - Separate consecutive standalone updates with `---` followed by **one** concise header (`### HH:MM · 事项 · 暂无需拍板/需拍板`).
-  - Place the primary prior-overturning finding in a top `>` blockquote, use clean `<= 5`-row tables with readable names (no internal script codenames such as `v4_ortho`, and no three slash-packed metrics in one cell), and follow with 2–3 concise bullets.
+**Event-driven cadence & incremental reporting (overrides 60s streaming commentary):**
+- **Low-frequency event triggers (no clock heartbeats):** In long-running or streaming-commentary sessions (such as Codex `commentary` / `persistent` mode), never emit routine minute-by-minute progress heartbeats or empty status pings ("still running", "waiting for CPU"). Run 3–5 closely related probes silently and batch them into one coherent update. Emit an intermediate update only when at least one holds: (1) a coherent batch or prior-overturning empirical result lands, (2) a hard blocker or user decision arises, (3) a major milestone closes, or (4) `>= 15-20` minutes have elapsed with substantive new findings.
+- **Channel-aware visual boundaries & clean Markdown:**
+  - Reserve `---` + `### HH:MM · 事项 · 暂无需拍板/需拍板` strictly for standalone turn reports, background-job completions, milestone summaries, or decision requests—never wrap inline streaming commentary whispers in heavy card headers or `暂无需拍板` tags.
+  - Reserve `>` blockquotes strictly for genuinely prior-overturning findings (never ordinary status transitions).
+  - **No mechanical character cap:** do not impose fixed character caps on routine updates. Use 1–2 natural sentences for minor status deltas, and use clean `<= 5`-row tables (human-readable names, no internal script codenames like `v4_ortho`, no three slash-packed metrics in one cell) or short bullets whenever presenting multi-point experimental comparisons—never cram four metrics into one dense sentence.
   - Reserve inline backticks strictly for commands and file paths; write standard metrics, arrows (`↑/↓`), and variables (`k=2`, `n=256`, `x0`, `KV`) as plain text to avoid visual clutter.
-  - **Fixed 3-color semantic highlighting (in UIs supporting inline HTML `<span>`):** color only the few numbers that govern the conclusion; leave neutral numbers uncolored:
+  - **Cross-client emphasis:** in UIs supporting inline HTML `<span>` (e.g. Antigravity), color only the few numbers that govern the conclusion (leave neutral numbers uncolored):
     - Green (`<span style="color:#4ade80;font-weight:700">`): threshold met / verified win
     - Amber (`<span style="color:#fbbf24;font-weight:700">`): borderline / warning / within noise / pending
     - Red (`<span style="color:#f87171">`): failed / collapsed / falsified / shortcut detected
-- When no human decision is needed (`暂无需拍板`), compress the update to **3–5 lines (`<= 180` chars)**: 1-line conclusion + core numbers + what is running and when it reports back.
-- Use standard ML vocabulary (`RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) directly instead of verbose 10-char Chinese translations; ban only private codenames and unexplained jargon.
+    In non-HTML UIs (e.g. Codex Desktop / terminal CLI), bold the 1–2 verdict numbers and rely on clean Markdown tables instead of raw HTML spans.
+- **Anti-over-sinicization (keep standard terms verbatim):** Use established ML/math terms directly in English or standard symbols (`T1/T6`, `linear probe`, `affine head`, `loss >= 1.317`, `Coda`, `RoPE`, `KV`, `NLL`, `σ_max`, `x0`, `tok`, `FP32`) instead of awkward literal Chinese translations; ban only private codenames and unexplained jargon, and prefer natural Chinese phrasing (normal colons and direct contrasts are allowed when they clarify the finding).
 
 **Decision-option contract & proactive judgment (no phantom "建议选 A", no sunk-cost hoarding):**
 - Lead with your clearest substantive call and rationale before being asked—including recommending deleting an unnecessary component or experiment outright from the paper instead of parking dead tricks in an ablation table. Push back with data when you disagree; never hedge into timid menus waiting for the researcher to make the tough cut.
