@@ -17,10 +17,10 @@ Never alter objective, data protocol, or budget without authorization.
 
 ## Four-Stage Pipeline
 
-- **Stage 0**: Emit one ZH+EN Scope Blueprint + `rds pitch --archetype auto`; await approval before LaTeX.
-- **Stage 1**: Follow [writing-craft.md](references/writing-craft.md) & [pre-llm-specimens.md](references/pre-llm-specimens.md); pull cards (`rds brief <sec>`). Draft English as sole `.tex`; run `rds verify --compact`, `rds fig joint`, and a `flash` page audit.
-- **Stage 2**: Freeze blind reconstructions first; clear `method` -> `novelty` -> `exposition` (max 2 rounds/tier, `>=4.5/6.0`, code-audit once in Tier 1). Pack dirty sections via `rds brief <sec> --paper <dir> --out`; halt/rollback on regression ([gates-and-freeze.md](references/gates-and-freeze.md)).
-- **Stage 3**: Run `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`, and `rds bilingual <dir>`. Rebuttals: [rebuttal.md](references/rebuttal.md).
+- **Stage 0**: 1-page `blueprint.md` (Title, 150w Abstract, 5-line Fig 1 Storyboard; 0 `.tex`) + `rds pitch` (45s cold-advisor); get sign-off before LaTeX.
+- **Stage 1**: Follow [writing-craft.md](references/writing-craft.md) & [pre-llm-specimens.md](references/pre-llm-specimens.md); pull cards (`rds brief <sec>`). Draft EN as sole `.tex`; run `rds verify --compact`, `rds fig audit`, and `flash` page audit.
+- **Stage 2**: Single-pass `rds review --compact` (`[missing_inference]` + canonical-method check; code-audit once in Tier 1); rewrite clean-room (no numeric caps), fact-lock via `rds polish-check`. Hard 2-round stop (`exit 2`) -> `--mode freeze` or `--rollback tier1|tier2` ([gates-and-freeze.md](references/gates-and-freeze.md)).
+- **Stage 3**: Run `rds verify --no-sorry --compact` (`single_tex_source`), `rds bib --fix-dblp`, `latex-typeset`, and `rds bilingual <dir>`. Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand
 

@@ -68,6 +68,17 @@ SKILL_LEAN_BYTE_CAPS: dict[str, dict[str, object]] = {
 # entries as legacy monoliths are split into cohesive submodules.
 _LEGACY_LINE_CAP_ALLOWLIST: dict[str, int] = {}
 
+# v8.28.20 one-way ratchet closing the <=1,000L/file sibling-proliferation loophole.
+# Governed 4-skill aggregate LOC (excl. LICENSE & binary assets): lower only, never raise.
+SKILL_TOTAL_LOC_COMBINED_CAP = 12_500
+SKILL_TOTAL_LOC_CAPS: dict[str, int] = {
+    "paper-write": 7_800,
+    "paper-figure-craft": 2_800,
+    "latex-typeset": 1_000,
+    "research-lead": 900,
+}
+_BINARY_ASSET_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".pyc", ".zip", ".gz"}
+
 _SPEC = importlib.util.spec_from_file_location("check_routes", ROOT / "scripts" / "check_routes.py")
 check_routes = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(check_routes)
@@ -411,6 +422,37 @@ def check_python_module_line_budget(
     return errors
 
 
+def check_skill_total_loc_budget(
+    repo_root: Path,
+    per_skill_caps: dict[str, int] | None = None,
+    combined_cap: int = SKILL_TOTAL_LOC_COMBINED_CAP,
+) -> list[str]:
+    """Enforce CHARTER.md Rule 2 one-way aggregate LOC ratchet across governed skills (excl. LICENSE)."""
+    caps = SKILL_TOTAL_LOC_CAPS if per_skill_caps is None else per_skill_caps
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return []
+    errors: list[str] = []
+    combined_loc = 0
+    for skill, cap in sorted(caps.items()):
+        sdir = skills_dir / skill
+        if not sdir.is_dir():
+            continue
+        loc = 0
+        for p in sorted(sdir.rglob("*")):
+            if not p.is_file() or p.name.upper() in {"LICENSE", "LICENSE.TXT", "LICENSE.MD"}:
+                continue
+            if any(part in CACHE_NAMES for part in p.parts) or p.suffix.lower() in _BINARY_ASSET_SUFFIXES:
+                continue
+            loc += len(p.read_text(encoding="utf-8-sig", errors="replace").splitlines())
+        combined_loc += loc
+        if loc > cap:
+            errors.append(f"Charter skill aggregate LOC cap exceeded for {skill}: {loc} > {cap}")
+    if combined_loc > combined_cap:
+        errors.append(f"Charter combined governed-skill LOC cap exceeded: {combined_loc} > {combined_cap}")
+    return errors
+
+
 def test_repo_only_routes_and_skill_contracts_pass_with_negative_mutations(tmp_path):
     # Negative 1: >60-line AGENTS.md, >80-line SKILL.md, >2 must_read, or missing must_read fails
     repo = tmp_path / "r"
@@ -651,6 +693,32 @@ def test_charter_python_module_line_budget(tmp_path):
 
     # Live repo enforcement
     assert check_python_module_line_budget(ROOT) == []
+
+
+def test_v82820_skill_aggregate_loc_budget(tmp_path):
+    fake = tmp_path / "repo"
+    caps = {"paper-write": 400, "paper-figure-craft": 300, "latex-typeset": 200, "research-lead": 200}
+    for skill, cap in caps.items():
+        sdir = fake / "skills" / skill / "scripts"
+        sdir.mkdir(parents=True)
+        (sdir / "mod.py").write_text("x = 1\n" * (cap - 50), encoding="utf-8")
+        # LICENSE files must be excluded from governed LOC accounting
+        (fake / "skills" / skill / "LICENSE").write_text("license\n" * 600, encoding="utf-8")
+    assert check_skill_total_loc_budget(fake, per_skill_caps=caps, combined_cap=900) == []
+
+    # Negative 1: sibling-proliferation loophole (each file <=1,000L and each skill <=cap, but combined sum > cap)
+    (fake / "skills" / "paper-write" / "scripts" / "sibling.py").write_text("y = 2\n" * 40, encoding="utf-8")
+    (fake / "skills" / "paper-figure-craft" / "scripts" / "sibling.py").write_text("y = 2\n" * 40, encoding="utf-8")
+    errs_sum = check_skill_total_loc_budget(fake, per_skill_caps=caps, combined_cap=950)
+    assert any("combined governed-skill LOC cap exceeded" in e for e in errs_sum), errs_sum
+
+    # Negative 2: single skill exceeds its per-skill ceiling (and LICENSE_helpers.py MUST be counted, not exempted!)
+    (fake / "skills" / "research-lead" / "scripts" / "LICENSE_helpers.py").write_text("z = 3\n" * 60, encoding="utf-8")
+    errs_one = check_skill_total_loc_budget(fake, per_skill_caps=caps, combined_cap=2_000)
+    assert any("research-lead: 210 > 200" in e for e in errs_one), errs_one
+
+    # Live repo enforcement (combined <= 12,500 LOC)
+    assert check_skill_total_loc_budget(ROOT) == []
 
 
 def test_documented_cli_scripts_and_flags_exist(tmp_path):

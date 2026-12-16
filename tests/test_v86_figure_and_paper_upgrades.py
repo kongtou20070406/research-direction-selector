@@ -19,7 +19,6 @@ for _p in (
         sys.path.insert(0, _p)
 
 import audit_figure_taste  # noqa: E402
-import figure_views  # noqa: E402
 import latex_text  # noqa: E402
 import manuscript_formal  # noqa: E402
 import paper_narrative_checks  # noqa: E402
@@ -84,10 +83,10 @@ def test_render_html_svg_v86_probe_catches_viewbox_shrink_pattern_paint_order_an
 
 
 # ---------------------------------------------------------------------------
-# A2: audit_figure_taste .html auditing + figure_views colour/squint/crops
+# A2: audit_figure_taste .html auditing & contact sheet
 # ---------------------------------------------------------------------------
-def test_audit_figure_taste_html_source_and_diagnostic_views(tmp_path: Path):
-    PIL = pytest.importorskip("PIL")
+def test_audit_figure_taste_html_source_and_contact_sheet(tmp_path: Path):
+    pytest.importorskip("PIL")
     from PIL import Image, ImageDraw
 
     # Build a clean 2-panel PNG separated by a wide white gutter
@@ -98,7 +97,7 @@ def test_audit_figure_taste_html_source_and_diagnostic_views(tmp_path: Path):
     draw.rectangle([660, 40, 1160, 450], outline=(200, 90, 59), width=4)
     im.save(png, dpi=(300, 300))
 
-    # Negative HTML source: viewBox shrink + <pattern> + paint-order + box-shadow + #64748B + ASCII math
+    # Negative HTML source: viewBox shrink + <pattern> + paint-order + box-shadow + ASCII math
     bad_html = tmp_path / "dual_panel.html"
     bad_html.write_text(
         "<style>@page{size:17.15cm 7cm;} .b{box-shadow:0 2px 4px #000;}</style>"
@@ -106,13 +105,10 @@ def test_audit_figure_taste_html_source_and_diagnostic_views(tmp_path: Path):
         "<text x='20' y='40' font-size='8.0' fill='#64748B' style='paint-order:stroke'>Linear (W_kv) &lt;= 1</text></svg>",
         encoding="utf-8",
     )
-    bad_res = audit_figure_taste.audit_figure(png, views_dir=tmp_path / "views")
+    bad_res = audit_figure_taste.audit_figure(png)
     assert bad_res["status"] == "FAIL" and bad_res["source"] == str(bad_html)
     prefixes = {b.split(":", 1)[0] for b in bad_res["blocking_issues"]}
-    assert {"tiny_font_pt", "svg_pattern_raster", "svg_paint_order_type3", "raster_css", "low_contrast_gray_text", "ascii_math"} <= prefixes
-    assert bad_res["views"] is not None and Path(bad_res["views"]["squint"]).is_file()
-    assert len(bad_res["views"]["panel_crops"]) == 2
-    assert bad_res["metrics"]["white_share"] > 0.90
+    assert {"tiny_font_pt", "svg_pattern_raster", "svg_paint_order_type3", "raster_css", "ascii_math"} <= prefixes
 
     # Positive HTML source: 1:1 pt coordinate space, clean ink, no rasterizers or raw ASCII math
     bad_html.write_text(
@@ -123,7 +119,7 @@ def test_audit_figure_taste_html_source_and_diagnostic_views(tmp_path: Path):
     ok_res = audit_figure_taste.audit_figure(png)
     assert ok_res["status"] == "PASS", ok_res["blocking_issues"]
 
-    sheet = figure_views.contact_sheet([("Fig 1", png), ("Fig 2", png)], tmp_path / "sheet.png")
+    sheet = audit_figure_taste.build_contact_sheet([png, png], tmp_path / "sheet.png")
     assert sheet is not None and sheet.is_file()
 
 
@@ -281,7 +277,7 @@ def test_review_panel_figures_sha_page_staging_and_scientisttwo_code_audit(tmp_p
         reply = json.dumps({"score_6": 4.5, "confidence": 4, "claim_alignment": "supported", "summary": "Ok", "strengths": ["Clear"], "weaknesses": [], "blockers": [], "sources_consulted": []})
         return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
 
-    res = review_panel.run_panel(pdir, out_dir=tmp_path / "out", runner=fake_runner)
+    res = review_panel.run_panel(pdir, out_dir=tmp_path / "out", runner=fake_runner, history_dir=tmp_path / "hist")
     assert res["ok"] is True and res["rendered_pages"] == 1 and len(res["figures_sha256"]) == 16
     assert "pages/page-01.png" in seen_prompts[0]
 

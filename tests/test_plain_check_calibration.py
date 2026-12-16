@@ -208,37 +208,33 @@ def test_zero_false_positives_on_12_pre_ai_classics_and_clean_acl_manuscript():
     assert res_acl["doc_scope"] == "manuscript" and res_acl["audit_risk"] == "low"
 
 
-def test_high_recall_on_all_13_new_rules_and_arr_blockers():
+def test_high_recall_on_surviving_prose_rules_and_arr_blockers():
     pc = _load_plain_check()
 
-    # 1. Intro cliché + rigid contribution + acronym inflation + AI vocab + evasive spin + unsupported significantly
+    # 1. Surviving rhetoric warnings: unsupported significantly + evasive spin (warn==1 -> low, warn>=2 -> medium)
+    one_warn = "\\section{Experiments}\nOur model significantly outperforms every prior baseline on Benchmark X.\n"
+    res_one = pc.check_prose(one_warn)
+    assert res_one["audit_counts"]["warn"] == 1 and res_one["audit_risk"] == "low"
+
     ai_draft = (
-        "\\begin{abstract}In recent years, deep learning has achieved remarkable breakthroughs across a wide range of tasks. "
-        "We delve into a tapestry of methods that seamlessly bridge domains.\\end{abstract}\n"
-        "\\section{Introduction}\n"
-        "In recent years, our system plays an increasingly important role. We introduce Adaptive Context Routing (ACR), "
-        "Dynamic Memory Alignment (DMA), and Unified Spectral Projection (USP). "
-        "First, we propose ACR for scaling. Second, we introduce DMA for memory. Third, extensive experiments validate our method.\n"
         "\\section{Experiments}\n"
         "Our model significantly outperforms every prior baseline on Benchmark X. "
         "On Benchmark Y, our score is slightly lower yet competitive, showing negligible degradation.\n"
     )
     res_ai = pc.check_prose(ai_draft)
     codes = {f["code"] for f in res_ai["findings"]}
-    for must in ("STRUCT-INTRO-CLICHE", "STRUCT-RIGID-CONTRIB", "STRUCT-ACRONYM-INFLATION", "RHET-AI-VOCAB", "RHET-UNSUPPORTED-SIGNIFICANT", "RHET-EVASIVE-SPIN"):
+    for must in ("RHET-UNSUPPORTED-SIGNIFICANT", "RHET-EVASIVE-SPIN"):
         assert must in codes, (must, codes)
+    assert res_ai["audit_risk"] == "medium"
     for f in res_ai["findings"]:
         assert f.get("rewrite") and f.get("line", 0) >= 1
 
-    # 2. Rhythm long-run + uniform cadence + booster density
+    # 2. Rhythm long-run
     long_sent = "Moreover, " + " ".join(["token"] * 33) + "."
-    uniform_text = "\n\n".join([" ".join([long_sent] * 4)] * 5)
-    uniform_text += " Notably, furthermore, crucially, fundamentally, remarkably, compellingly, dramatically we observe gains."
-    res_rhy = pc.check_prose(uniform_text)
+    long_text = " ".join([long_sent] * 4)
+    res_rhy = pc.check_prose(long_text)
     rcodes = {f["code"] for f in res_rhy["findings"]}
     assert "RHYTHM-LONG-RUN" in rcodes
-    assert "RHYTHM-UNIFORM-CADENCE" in rcodes
-    assert "RHET-BOOSTER-DENSITY" in rcodes
 
     # 3. ACL ARR blockers: missing Limitations, contaminated Limitations, anonymity leak, no boundary honesty
     arr_bad = (
@@ -269,20 +265,16 @@ def test_hard_negatives_percent_plain_text_terms_proofs_multifile_and_zh_chat(tm
     pc = _load_plain_check()
 
     # 1. Plain text `90%` must NOT swallow the rest of the line!
-    plain_pct = "Accuracy reaches 90% and we delve into the tapestry of representations."
+    plain_pct = "Accuracy reaches 90% and our model significantly outperforms the baseline."
     res_pct = pc.check_prose(plain_pct)
     assert res_pct["is_latex"] is False
-    assert any(f["code"] == "RHET-AI-VOCAB" for f in res_pct["findings"])
+    assert any(f["code"] == "RHET-UNSUPPORTED-SIGNIFICANT" for f in res_pct["findings"])
 
-    # 2. Standard ML terms (`additive Gaussian noise`, `surrogate loss`, `bandit arm`, `hyperparameter sweep`) exempt from H05/H06
+    # 2. Standard ML terms & theorem/proof environments stay zero-FP
     ml_terms = "We minimize a surrogate loss under additive Gaussian noise using a bandit arm and a hyperparameter sweep."
-    res_ml = pc.check_prose(ml_terms)
-    ml_codes = {f["code"] for f in res_ml["findings"]}
-    assert "H05-coined-label" not in ml_codes and "H06-draft-label" not in ml_codes
-
-    # 3. Theorem/proof environments exempt from H07-proof-register
+    assert pc.check_prose(ml_terms)["findings"] == []
     proof_tex = "\\section{Theory}\n\\begin{proof}This reduces to the identity whenever $x=0$ and recovers the bound.\\end{proof}\n"
-    assert "H07-proof-register" not in {f["code"] for f in pc.check_prose(proof_tex)["findings"]}
+    assert pc.check_prose(proof_tex)["findings"] == []
 
     # 4. Multi-file `\input{}` expansion matches monolithic text identically
     (tmp_path / "sec1.tex").write_text("\\section{Introduction}\n" + " ".join(["word"] * 35) + ". " + " ".join(["word"] * 35) + ".\n", encoding="utf-8")
@@ -316,18 +308,3 @@ def test_hard_negatives_percent_plain_text_terms_proofs_multifile_and_zh_chat(tm
         "\\section{Experiments}\nResults.\n\\section{Limitations}\nFails on OOD inputs.\n\\end{document}\n"
     )
     assert any(f["code"] == "ARR-ANONYMITY-LEAK" for f in pc.check_prose(sneaky_anon, venue="acl")["findings"])
-
-    # 8. Deep anti-AI syntax detectors: RHET-PARTICIPLE-TAIL & RHYTHM-SYMMETRY-CRUTCH (EN + ZH)
-    subtle_ai_en = (
-        "Our model reaches 85.3% on Benchmark A, demonstrating the effectiveness of subspace projection. "
-        "Under shift, error drops 41%, underscoring the importance of geometric priors. "
-        "Rather than optimizing all 64 dimensions, we restrict updates to a 3-D dome. "
-        "While baseline methods drift into ambient noise, our solver remains on the manifold. "
-        "Instead of relying on prior anchors, our solver starts cold. "
-        "Not only does it lower error, but it also halves runtime."
-    )
-    scodes = {f["code"] for f in pc.check_prose(subtle_ai_en)["findings"]}
-    assert "RHET-PARTICIPLE-TAIL" in scodes and "RHYTHM-SYMMETRY-CRUTCH" in scodes
-
-    subtle_ai_zh = "该方法不是依赖大算力，而是利用流形约束。旧版本既保留立体感又兼顾留白。该方案并非工程技巧，而是几何必然。"
-    assert "RHYTHM-SYMMETRY-CRUTCH" in {f["code"] for f in pc.check_prose(subtle_ai_zh)["findings"]}

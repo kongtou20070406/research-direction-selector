@@ -14,8 +14,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -298,6 +296,9 @@ def run_openai_http(
     chosen = (model or "").strip()
     if not chosen or unmapped_fn(chosen):
         chosen = default_model
+    import urllib.error
+    import urllib.request
+
     url = base_url.rstrip("/") + "/chat/completions"
     body = json.dumps({"model": chosen, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, method="POST")

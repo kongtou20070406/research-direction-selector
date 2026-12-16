@@ -18,7 +18,7 @@ description: Direct main-session project supervision, concise plain-language pro
 ## 2. Plain Words & 0-Token Check
 
 - **Borrow first, coin last**: Keep standard ML terms verbatim (`T1/T6`, `linear probe`, `affine head`, `Coda`, `FP32`; no awkward literal translations), avoid sense-clash labels, and put the main finding in the main clause.
-- **Audit**: Run `rds plain --mode chat|prose [--json] [file]` (`plain_check.py`) for chat rules and 27 machine-draft habits.
+- **Audit**: Run `rds plain --mode chat|prose [--json] [file]` (`plain_check.py`) for chat and 4-view prose/honesty/ARR checks.
 
 ## Read on Demand
 

@@ -20,6 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
+import rds_hook_signals  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 import rds_workspace  # noqa: E402
@@ -31,14 +32,9 @@ _KB_STATEMENT_LIMIT = 340
 _CACHE_VERSION = 2
 
 _FOCUS_RE = re.compile(r"^\s*-\s*(?:当前主攻|Current Focus)[:：]\s*(.+)$", re.M)
-_CONFIRM_RE = re.compile(
-    r"(?:选\s*[a-d]|[a-d]|ok(?:ay)?|yes|no|go|done|"
-    r"继续(?:吧)?|好的?|行|可以|确认|收到|执行|"
-    r"去做吧|开始吧|下一步|就这样|没问题)"
-    r"[\s.!。！？~～]*",
-    re.I,
-)
-_COMPACT_RE = re.compile(r"^\s*/compact(?:\s|$)", re.I)
+_CONFIRM_TOK = rds_hook_signals.CONFIRM_TOK
+_CONFIRM_RE = rds_hook_signals.CONFIRM_RE
+_COMPACT_RE = rds_hook_signals.COMPACT_RE
 _RDS_META_HOOK_RE = re.compile(
     r"(?:知识库|反常识|反默认(?:认知)?|经验锚点|anti[-_ ]?default).{0,16}(?:钩子|hook|检索|注入|触发|去重|召回)"
     r"|(?:钩子|hook).{0,16}(?:知识库|反常识|反默认|锚点|注入|检索)",
@@ -84,7 +80,7 @@ def _first_lines(path: Path, max_lines: int = 8, max_chars: int = 420) -> str:
 
 
 def _detect_project_root(cwd: Path) -> Path:
-    return Path(rds_workspace.discover_workspace(cwd)["project_root"])
+    return rds_workspace.find_project_root(cwd)
 
 
 def _extract_focus(root: Path) -> str:
@@ -296,7 +292,7 @@ def build_brief(
         )
         pre_sections.append(hdr + ("\n" + "\n".join(art_lines) if art_lines else ""))
 
-    tl_pack = rds_frontier.build_timeline(root, profile=prof, hours=72, limit=4)
+    tl_pack = rds_frontier.build_timeline(root, profile=prof, hours=72, limit=4, include_artifacts=False)
     tl_events = [e for e in (tl_pack.get("events") or []) if e.get("source") in ("external_frontier", "timeline")][:4]
     fr_meta = tl_pack.get("frontier_freshness") or {}
     dig_line = ""
@@ -435,10 +431,7 @@ def build_brief(
         return delta_hdr + "\n" + "\n".join(delta_parts)
 
     # Turn 1 (or stateless call): assemble within max_chars without mid-sentence chopping anchors
-    reminder = str(
-        prof.get("brief_reminder")
-        or "常驻大白话底线：多条更新顶部加 `---` 与单行 `### HH:MM · 事项 · 状态` 分界；首行 `>` 报反直觉发现、只讲增量；表格用人眼直读短名且指标/变量不套反引号；保留5项承重技术细节与完整A/B；内部文件藏于 .rds/。"
-    )
+    reminder = str(prof.get("brief_reminder") or "")
     post_sections = [reminder] if reminder.strip() else []
     body_budget = max(120, max_chars - len(title) - 2)
 

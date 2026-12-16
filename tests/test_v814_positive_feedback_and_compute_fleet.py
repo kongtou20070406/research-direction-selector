@@ -68,8 +68,9 @@ def test_paper_contribution_amplification_triage_and_dilution_guard() -> None:
     assert tri["counts"]["amplify_moves"] == 1
     assert "Appendix Table 4" in tri["buried_assets"][0]
 
-    # Prompts explicitly expose memorable_hook, undersold, amplify_moves, and contribution_dilution_in
-    assert "memorable_hook" in review_panel.build_pitch_prompt("Abstract")
+    # Prompts explicitly expose 5-key cold-advisor pitch, undersold, amplify_moves, and contribution_dilution_in
+    pitch_p = review_panel.build_pitch_prompt("Abstract")
+    assert "one_change" in pitch_p and "lab_bookkeeping" in pitch_p
     assert "undersold" in review_panel.build_prompt("Body") and "amplify_moves" in review_panel.build_prompt("Body")
     assert "contribution_dilution_in" in review_panel.build_compare_prompt("A", "B")
 

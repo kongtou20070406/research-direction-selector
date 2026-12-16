@@ -1,8 +1,8 @@
 """Unified Tier 1 formal manuscript & theory verifier (0 LLM tokens).
 
 Consolidates RESULTS.json -> booktabs LaTeX rendering, algebraic CI/ratio verification,
-bilingual equation/table parity, cross-file symbol collision detection, and Lean 4
-sorry/axiom + Python AST code_ref verification into one cohesive module.
+cross-file symbol collision detection, and Lean 4 sorry/axiom + Python AST code_ref
+verification into one cohesive module.
 """
 
 from __future__ import annotations
@@ -36,10 +36,6 @@ _THEOREM_RE = re.compile(r"\\begin\{(theorem|lemma|proposition|corollary|definit
 _PENDING_RE = re.compile(r"\b(?:TODO|TBD|FIXME)\b|\?\?\?|待补|待填")
 _STRONG_WIN_RE = re.compile(r"\b(?:significantly\s+(?:outperforms?|improves?|beats?|reduces?)|strictly\s+better|consistently\s+beats?)\b|显著(?:优于|提升|降低)", re.I)
 _NULL_RE = re.compile(r"\b(?:within\s+noise|no\s+significant|indistinguishable|ties?|null\s+effect|overlaps?\s+zero)\b|分不出|无显著|噪声", re.I)
-
-
-def _norm_eq(eq: str) -> str:
-    return re.sub(r"\s+", "", latex_text.strip_tex_comments(eq))
 
 
 def _load_lean_scanner():
@@ -210,31 +206,19 @@ def check_algebraic_claims(text: str, bindings: list[dict]) -> list[str]:
     return errors
 
 
-def check_bilingual_parity(en_dir: Path, zh_dir: Path, ext: str = "tex") -> tuple[list[str], dict]:
-    errors: list[str] = []
-    en_files = sorted(en_dir.glob(f"*.{ext}")) if en_dir.is_dir() else []
-    zh_files = sorted(zh_dir.glob(f"*.{ext}")) if zh_dir.is_dir() else []
-    en_eqs = zh_eqs = en_tabs = zh_tabs = 0
-    zh_map = {p.name: p for p in zh_files}
-    for ef in en_files:
-        et = latex_text.strip_tex_comments(ef.read_text(encoding="utf-8-sig", errors="replace"))
-        ee = [_norm_eq(m.group(2)) for m in _EQ_ENV_RE.finditer(et)]
-        etb = _TABLE_ENV_RE.findall(et)
-        en_eqs += len(ee)
-        en_tabs += len(etb)
-        zf = zh_map.get(ef.name)
-        if zf is None:
-            continue
-        zt = latex_text.strip_tex_comments(zf.read_text(encoding="utf-8-sig", errors="replace"))
-        ze = [_norm_eq(m.group(2)) for m in _EQ_ENV_RE.finditer(zt)]
-        ztb = _TABLE_ENV_RE.findall(zt)
-        zh_eqs += len(ze)
-        zh_tabs += len(ztb)
-        if len(ee) != len(ze):
-            errors.append(f"Bilingual display equation count mismatch in {ef.name}: EN={len(ee)} vs ZH={len(ze)}")
-        if len(etb) != len(ztb):
-            errors.append(f"Bilingual table count mismatch in {ef.name}: EN={len(etb)} vs ZH={len(ztb)}")
-    return errors, {"sections": len(en_files), "display_eqs": en_eqs, "tables": en_tabs}
+def _active_formal_tex_sources(paper_dir: Path) -> list[tuple[Path, Path, str]]:
+    """Load active single-language .tex sources using the shared selector (excluding backups/archives/inactive ZH)."""
+    cfg: dict = {}
+    cfg_p = paper_dir / "paper_gate.json"
+    if cfg_p.is_file():
+        try:
+            loaded = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except (OSError, ValueError):
+            cfg = {}
+    pats = cfg.get("sources") or ["**/*.tex"]
+    return latex_text.select_active_tex_files(paper_dir, patterns=pats, main_tex=str(cfg.get("main") or ""))
 
 
 def check_theory_and_symbols(
@@ -242,11 +226,10 @@ def check_theory_and_symbols(
 ) -> list[str]:
     """Check cross-file macro collisions, unproved theorem stubs, Lean sorry/axioms, and AST code_ref bindings."""
     errors: list[str] = []
-    tex_files = sorted(p for p in paper_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
     defs: dict[str, list[str]] = defaultdict(list)
-    for tf in tex_files:
-        txt = latex_text.strip_tex_comments(tf.read_text(encoding="utf-8-sig", errors="replace"))
-        rel = tf.relative_to(paper_dir).as_posix()
+    for rel_p, _, raw in _active_formal_tex_sources(paper_dir):
+        txt = latex_text.strip_tex_comments(raw)
+        rel = rel_p.as_posix()
         for m in _SYM_DEF_RE.finditer(txt):
             defs[m.group(1)].append(rel)
         if no_sorry and re.search(r"\\text\{TODO\}|proof\s+omitted\s+tbd", txt, re.I):
@@ -363,8 +346,7 @@ def check_number_provenance(paper_dir: Path) -> tuple[list[str], list[str], int]
     if not isinstance(entries, list):
         return [f"PROV-BAD-JSON {prov_path.name}: expected list or {{entries: [...]}}"], warnings, 0
 
-    tex_files = sorted(p for p in paper_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
-    tex_corpus = "\n".join(latex_text.strip_tex_comments(p.read_text(encoding="utf-8-sig", errors="replace")) for p in tex_files)
+    tex_corpus = "\n".join(latex_text.strip_tex_comments(raw) for _, _, raw in _active_formal_tex_sources(paper_dir))
     cache: dict[Path, object] = {}
     bound_vals: set[str] = set()
     checked = 0
@@ -610,17 +592,22 @@ def verify_manuscript(
 ) -> tuple[list[str], dict]:
     errors: list[str] = []
     warnings: list[str] = []
-    en_dir = draft_dir / "sections_en" if (draft_dir / "sections_en").is_dir() else draft_dir
-    zh_dir = draft_dir / "sections_zh"
-    par_errs, stats = check_bilingual_parity(en_dir, zh_dir)
-    errors.extend(par_errs)
     errors.extend(check_theory_and_symbols(draft_dir, lean_paths=lean_paths, code_refs=code_refs, no_sorry=no_sorry))
     prov_errs, prov_warns, prov_stats = check_results_provenance(draft_dir)
     errors.extend(prov_errs)
     warnings.extend(prov_warns)
 
-    tex_files = sorted(p for p in draft_dir.rglob("*.tex") if ".gate_cache" not in p.parts)
-    full_text = "\n\n".join(p.read_text(encoding="utf-8-sig", errors="replace") for p in tex_files)
+    active_srcs = _active_formal_tex_sources(draft_dir)
+    raw_texts = [raw for _, _, raw in active_srcs]
+    clean_texts = [latex_text.strip_tex_comments(t) for t in raw_texts]
+    sec_rels = [rel for rel, _, _ in active_srcs if any(part.lower().startswith("sections") for part in rel.parts[:-1])]
+    stats: dict = {
+        "sections": len(sec_rels) if sec_rels else len(active_srcs),
+        "source_files": len(active_srcs),
+        "display_eqs": sum(len(_EQ_ENV_RE.findall(t)) for t in clean_texts),
+        "tables": sum(len(_TABLE_ENV_RE.findall(t)) for t in clean_texts),
+    }
+    full_text = "\n\n".join(raw_texts)
     pending = len(_PENDING_RE.findall(latex_text.strip_tex_comments(full_text)))
     if pending and not allow_placeholders:
         errors.append(f"Found {pending} unresolved placeholder(s) (TODO/TBD/???/待补)")

@@ -151,7 +151,6 @@ def test_negative_mutations_font_aspect_dejavu_gray_and_topology(tmp_path: Path)
         ("aspect_auto", "ax.imshow(rgb_crop, aspect='auto')\n", "aspect_mismatch:"),
         ("dejavu_rc", "plt.rcParams['font.sans-serif'] = ['DejaVu Sans']\n", "dejavu_font:"),
         ("dejavu_kw", "ax.set_title('Demo', fontfamily='DejaVu Sans', fontsize=8)\n", "dejavu_font:"),
-        ("gray_slate", "ax.set_title('Demo', color='#64748B', fontsize=8)\n", "low_contrast_gray_text:"),
         ("gray_rc", "plt.rcParams['text.color'] = '#5C6573'\n", "low_contrast_gray_text:"),
         ("topo_missing", "# @topology: Encoder, Bottleneck\nax.set_title('Encoder', fontsize=8)\n", "topology_missing:"),
     ]
@@ -161,6 +160,16 @@ def test_negative_mutations_font_aspect_dejavu_gray_and_topology(tmp_path: Path)
         res = audit.audit_figure(img, source_path=src)
         assert res["status"] == "FAIL", f"{name} unexpectedly passed"
         assert any(b.startswith(expected_prefix) for b in res["blocking_issues"]), (name, res["blocking_issues"])
+
+    # Positive (v8.28.20): per-call mpl_nature_style baseline/muted colors in .text()/add_direct_label() PASS
+    per_call_ok = tmp_path / "per_call_gray_ok.py"
+    per_call_ok.write_text(
+        "ax.text(0.5, 0.5, 'Baseline', color='#7A828A', fontsize=8)\n"
+        "add_direct_label(ax, 1.0, 0.2, 'Muted', color='#A0A8B0', fontsize=8)\n",
+        encoding="utf-8",
+    )
+    ok_gray = audit.audit_figure(img, source_path=per_call_ok)
+    assert ok_gray["status"] == "PASS", ok_gray["blocking_issues"]
 
     # TeX negative mutations: \tiny, \fontsize{6}, #64748B, missing % @topology stage
     tex_bad = tmp_path / "diagram.tex"
@@ -174,7 +183,6 @@ def test_negative_mutations_font_aspect_dejavu_gray_and_topology(tmp_path: Path)
     assert tex_res["kind"] == "diagram"
     assert tex_res["status"] == "FAIL"
     assert any(b.startswith("tiny_font_pt:") for b in tex_res["blocking_issues"])
-    assert any(b.startswith("low_contrast_gray_text:") for b in tex_res["blocking_issues"])
     assert any(b.startswith("topology_missing:") and "Decoder" in b for b in tex_res["blocking_issues"])
 
     tex_fs = tmp_path / "diagram_fs.tex"

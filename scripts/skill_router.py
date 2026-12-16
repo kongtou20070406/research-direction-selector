@@ -19,10 +19,210 @@ SKILLS_DIR = REPO_ROOT / "skills"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import experience_brief  # noqa: E402
-import rds_cold_read  # noqa: E402
-import rds_frontier_align  # noqa: E402
-import rds_profile  # noqa: E402
+import rds_hook_signals  # noqa: E402
+
+_PROJECT_MARKERS = (".agents/brief.json", "GOAL.md", "program.json", "NOTEBOOK.md", "STATUS.md", ".git")
+_WATCH_REL_FILES = (
+    "BELIEFS.md",
+    "NOTEBOOK.md",
+    "STATUS.md",
+    "GOAL.md",
+    "program.json",
+    ".agents/brief.json",
+    ".rds/timeline_digest_last.json",
+    ".rds/cold_read_latest.json",
+    ".rds/frontier_align_latest.json",
+)
+_CONFIRM_RE = rds_hook_signals.CONFIRM_RE
+_COMPACT_RE = rds_hook_signals.COMPACT_RE
+
+
+def _find_project_root_fast(start: Path | None) -> Path:
+    cur = (start or Path.cwd()).expanduser().resolve()
+    if cur.is_file():
+        cur = cur.parent
+    probe = cur
+    for _ in range(7):
+        if any((probe / m).exists() for m in _PROJECT_MARKERS):
+            return probe
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    return cur
+
+
+def _resolve_profile_paths_fast(profile_path: Path | None = None) -> tuple[Path | None, Path | None]:
+    """Stdlib-only mirror of rds_profile path resolution for fast-path loading & watch invalidation."""
+    in_pytest = ("PYTEST_CURRENT_TEST" in os.environ) or ("pytest" in sys.modules)
+    p: Path | None = None
+    if profile_path is not None:
+        cand = Path(profile_path).expanduser()
+        p = cand if cand.is_file() else None
+    else:
+        raw = os.environ.get("RDS_PROFILE", "").strip()
+        if not raw and not in_pytest:
+            ptr = Path.home() / ".config" / "rds" / "profile_path"
+            if ptr.is_file():
+                try:
+                    raw = ptr.read_text(encoding="utf-8-sig").strip()
+                except OSError:
+                    raw = ""
+        if raw:
+            cand = Path(raw).expanduser()
+            p = cand if cand.is_file() else None
+    ov_raw = os.environ.get("RDS_LOCAL_OVERRIDES", "").strip()
+    if ov_raw:
+        ov_path: Path | None = Path(ov_raw).expanduser()
+    elif not in_pytest:
+        ov_path = Path.home() / ".config" / "rds" / "local_overrides.json"
+    else:
+        ov_path = None
+    return p, ov_path
+
+
+def _watch_files_sig(root: Path, profile_path: Path | None = None) -> str:
+    stamps: list[str] = []
+    for rel in _WATCH_REL_FILES:
+        p = root / rel
+        try:
+            st = p.stat()
+            stamps.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            pass
+    cards_dir = root / "cards"
+    try:
+        if cards_dir.is_dir():
+            cst = cards_dir.stat()
+            stamps.append(f"cards:{cst.st_mtime_ns}")
+            c_items: list[tuple[str, int, int]] = []
+            with os.scandir(cards_dir) as it:
+                for ent in it:
+                    if ent.is_file(follow_symlinks=False):
+                        est = ent.stat(follow_symlinks=False)
+                        c_items.append((ent.name, est.st_mtime_ns, est.st_size))
+            c_items.sort(key=lambda x: x[0].lower())
+            for nm, mt, sz in c_items:
+                stamps.append(f"card:{nm}:{mt}:{sz}")
+    except OSError:
+        pass
+    prof_p, ov_p = _resolve_profile_paths_fast(profile_path)
+    for label, fp in (("prof", prof_p), ("ov", ov_p)):
+        if fp is not None:
+            try:
+                st = fp.stat()
+                stamps.append(f"{label}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                pass
+    return "|".join(stamps)
+
+
+def _transcript_sig(transcript_path: Path | None) -> str:
+    if transcript_path is None:
+        return ""
+    try:
+        st = transcript_path.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return ""
+
+
+def _read_json_dict(path: Path | None) -> dict:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _load_profile_fast(profile_path: Path | None = None) -> dict:
+    """Stdlib-only mirror of rds_profile.load_profile() for the zero-import fast-path."""
+    p, ov_path = _resolve_profile_paths_fast(profile_path)
+    return {**_read_json_dict(p), **_read_json_dict(ov_path)}
+
+
+def _has_fresh_unseen_frontier(root: Path, prof: dict, prev_cache: dict, prompt_norm: str, *, is_confirm: bool = False) -> bool:
+    fa_cfg = prof.get("frontier_alignment") if isinstance(prof.get("frontier_alignment"), dict) else {}
+    if not bool(fa_cfg.get("enabled", False)):
+        return False
+    if is_confirm and not rds_hook_signals.FRONTIER_CONTINUATION_RE.search(prompt_norm):
+        return False
+    latest = _read_json_dict(root / ".rds" / "frontier_align_latest.json")
+    aid = str(latest.get("align_id") or "")
+    gen_ts = str(latest.get("generated_at") or "")
+    if not aid or not gen_ts or prev_cache.get("seen_align_id") == aid:
+        return False
+    try:
+        import datetime as _dt
+
+        dt = _dt.datetime.fromisoformat(gen_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        ttl_sec = max(1.0, float(fa_cfg.get("ttl_hours", 12.0))) * 3600.0
+        return max(0.0, (_dt.datetime.now() - dt).total_seconds()) <= ttl_sec
+    except (ValueError, TypeError):
+        return False
+
+
+def _has_fresh_unseen_cold_read(root: Path, prof: dict, prev_cache: dict) -> bool:
+    raw_cfg = prof.get("cold_read_challenge") if isinstance(prof.get("cold_read_challenge"), dict) else {}
+    if not bool(raw_cfg.get("enabled", True)):
+        return False
+    latest = _read_json_dict(root / ".rds" / "cold_read_latest.json")
+    if not latest:
+        return False
+    gen_ts = str(latest.get("generated_at") or "")
+    ch = latest.get("challenge") if isinstance(latest.get("challenge"), dict) else {}
+    verdict = str(ch.get("verdict") or "proceed")
+    if not gen_ts or prev_cache.get("cold_read_injected_ts") == gen_ts or verdict not in ("challenge", "stop_and_diagnose"):
+        return False
+    try:
+        import datetime as _dt
+
+        dt = _dt.datetime.fromisoformat(gen_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        ttl_sec = max(1.0, float(raw_cfg.get("ttl_hours", 12.0))) * 3600.0
+        return max(0.0, (_dt.datetime.now() - dt).total_seconds()) <= ttl_sec
+    except (ValueError, TypeError):
+        return False
+
+
+def _transcript_has_cold_read_hint(transcript_path: Path | None, prof: dict) -> bool:
+    raw_cfg = prof.get("cold_read_challenge") if isinstance(prof.get("cold_read_challenge"), dict) else {}
+    if not bool(raw_cfg.get("enabled", True)):
+        return False
+    return rds_hook_signals.transcript_has_cold_read_hint(transcript_path)
+
+
+def _apply_watermark(
+    prof: dict,
+    prompt_norm: str,
+    *,
+    session_id: str,
+    same_prompt: bool,
+    prev_cache: dict,
+    new_cache: dict,
+    transcript_path: Path | None,
+) -> str:
+    raw_limit = prof.get("compact_warn_tokens")
+    limit = 384_000 if (raw_limit is None or raw_limit == "") else int(raw_limit)
+    est = estimate_transcript_tokens(transcript_path)
+    if limit <= 0 or est < limit:
+        new_cache.pop("compact_warn_tokens", None)
+        return ""
+    if _COMPACT_RE.match(prompt_norm):
+        return ""
+    suppressed = bool(session_id and (same_prompt or (not prompt_norm and bool(prev_cache))))
+    last_warn = int(prev_cache.get("compact_warn_tokens") or 0)
+    step = max(48_000, limit // 8)
+    if not suppressed and (not session_id or last_warn == 0 or est >= last_warn + step):
+        banner = str(prof.get("compact_user_banner") or "> Context watermark: ~{active_k}k / {limit_k}k tokens. Consider `/compact`.")
+        if session_id:
+            new_cache["compact_warn_tokens"] = est
+        return banner.format(active_k=est // 1000, limit_k=limit // 1000)
+    return ""
 
 
 def load_skill_triggers(skills_dir: Path = SKILLS_DIR) -> list[dict]:
@@ -49,7 +249,9 @@ def _state_predicate_matches(state_name: str, cwd: Path | None) -> bool:
         return True
     if st == "populated_manuscript":
         try:
-            ws = experience_brief.rds_workspace.discover_workspace(cwd)
+            import rds_workspace
+
+            ws = rds_workspace.discover_workspace(cwd, include_git=False)
             pdir = Path(ws["paper_dir"]) if ws.get("paper_dir") else Path(cwd)
             if pdir.is_dir():
                 return any(p.is_file() and p.stat().st_size >= 200 for p in pdir.rglob("*.tex") if ".gate_cache" not in p.parts)
@@ -316,15 +518,76 @@ def _build_hook_parts(
     session_id: str = "",
     transcript_path: Path | None = None,
     updates_files: list[Path] | None = None,
+    _from_cli: bool = False,
 ) -> tuple[str, str]:
-    prof = rds_profile.load_profile(profile_path) if profile_path else rds_profile.load_profile()
-    parts: list[str] = []
     cfile, prev_cache = _load_router_cache(cwd, session_id)
     new_cache = dict(prev_cache)
 
     prompt_norm = (prompt or "").strip()
     prompt_sig = hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:16] if prompt_norm else ""
-    same_prompt = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
+    cur_tsig = _transcript_sig(transcript_path)
+    prev_tsig = str(prev_cache.get("transcript_sig") or "")
+    transcript_changed = cur_tsig != prev_tsig
+    same_prompt = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig and not transcript_changed)
+    is_fast_confirm = bool(prompt_norm and (_CONFIRM_RE.fullmatch(prompt_norm) or _COMPACT_RE.match(prompt_norm)))
+    fast_root = _find_project_root_fast(cwd)
+    pre_watch = _watch_files_sig(fast_root, profile_path)
+
+    # Stdlib-only pre-import fast-path for stateless confirmations, warm-session confirmations, and unchanged same_prompt
+    if updates_files is None and (is_fast_confirm or same_prompt):
+        has_watch_base = "watch_sig" in prev_cache
+        watch_changed = has_watch_base and (prev_cache.get("watch_sig") != pre_watch)
+        prof_fast = _load_profile_fast(profile_path)
+        unseen_frontier = _has_fresh_unseen_frontier(fast_root, prof_fast, prev_cache, prompt_norm, is_confirm=is_fast_confirm)
+        can_fast_confirm = is_fast_confirm and (not unseen_frontier) and ((not session_id) or (has_watch_base and not watch_changed))
+        unchanged_same = False
+        if same_prompt and has_watch_base and (not watch_changed) and (not unseen_frontier):
+            if is_fast_confirm:
+                unchanged_same = True
+            else:
+                cur_pop = _state_predicate_matches("populated_manuscript", cwd)
+                unchanged_same = ("populated_manuscript" in prev_cache) and (bool(prev_cache.get("populated_manuscript")) == cur_pop)
+        if can_fast_confirm or unchanged_same:
+            need_cr = _has_fresh_unseen_cold_read(fast_root, prof_fast, prev_cache) or (
+                is_fast_confirm and not same_prompt and _transcript_has_cold_read_hint(transcript_path, prof_fast)
+            )
+            cr_block = ""
+            user_banners: list[str] = []
+            if need_cr:
+                import rds_cold_read
+
+                cr_block, cr_user_md, cr_updates = rds_cold_read.hook_cold_read_challenge(
+                    prompt, cwd=cwd, profile=prof_fast, session_cache=new_cache, same_prompt=same_prompt, transcript_path=transcript_path,
+                )
+                if cr_user_md:
+                    user_banners.append(cr_user_md)
+                if cr_updates:
+                    new_cache.update(cr_updates)
+            wm = _apply_watermark(
+                prof_fast, prompt_norm, session_id=session_id, same_prompt=same_prompt,
+                prev_cache=prev_cache, new_cache=new_cache, transcript_path=transcript_path,
+            )
+            if wm:
+                user_banners.append(wm)
+            if session_id:
+                new_cache["turn_idx"] = int(prev_cache.get("turn_idx") or 0) + 1
+                if prompt_sig:
+                    new_cache["prompt_sig"] = prompt_sig
+                if cur_tsig:
+                    new_cache["transcript_sig"] = cur_tsig
+                else:
+                    new_cache.pop("transcript_sig", None)
+                if cfile is not None and new_cache != prev_cache:
+                    _save_router_cache(cfile, new_cache)
+            return cr_block, "\n".join(user_banners)
+
+    import experience_brief
+    import rds_profile
+
+    if _from_cli and profile_path is not None:
+        rds_profile.set_cli_profile(profile_path)
+    prof = rds_profile.load_profile(profile_path) if profile_path else rds_profile.load_profile()
+    parts: list[str] = []
 
     brief = experience_brief.build_brief(
         cwd, prompt=prompt, profile_path=profile_path, session_id=session_id,
@@ -382,7 +645,9 @@ def _build_hook_parts(
     new_cache["turn_idx"] = turn_idx
     sr_last: dict[str, int] = dict(prev_cache.get("subroute_last_turn") or {}) if isinstance(prev_cache.get("subroute_last_turn"), dict) else {}
 
-    matches = [] if same_prompt else match_skills(
+    cur_pop_ms = _state_predicate_matches("populated_manuscript", cwd) if session_id else False
+    pop_ms_changed = ("populated_manuscript" in prev_cache) and (bool(prev_cache.get("populated_manuscript")) != cur_pop_ms)
+    matches = [] if (same_prompt and not pop_ms_changed) else match_skills(
         prompt, cwd=cwd, cooldown_state=(sr_last if session_id else None), turn_idx=turn_idx,
     )
     if prompt_sig:
@@ -415,39 +680,48 @@ def _build_hook_parts(
     if sr_last:
         new_cache["subroute_last_turn"] = sr_last
 
-    align_block, align_updates = rds_frontier_align.hook_frontier_brain(
-        prompt, cwd=cwd, profile=prof, session_cache=new_cache, same_prompt=same_prompt,
-    )
-    if align_block:
-        parts.append(align_block)
-    if align_updates:
-        new_cache.update(align_updates)
+    fa_cfg = prof.get("frontier_alignment") if isinstance(prof.get("frontier_alignment"), dict) else {}
+    if bool(fa_cfg.get("enabled", False)):
+        import rds_frontier_align
 
-    cr_block, cr_user_md, cr_updates = rds_cold_read.hook_cold_read_challenge(
-        prompt, cwd=cwd, profile=prof, session_cache=new_cache, same_prompt=same_prompt, transcript_path=transcript_path,
-    )
-    if cr_block:
-        parts.append(cr_block)
-    if cr_updates:
-        new_cache.update(cr_updates)
+        align_block, align_updates = rds_frontier_align.hook_frontier_brain(
+            prompt, cwd=cwd, profile=prof, session_cache=new_cache, same_prompt=same_prompt,
+        )
+        if align_block:
+            parts.append(align_block)
+        if align_updates:
+            new_cache.update(align_updates)
 
-    raw_limit = prof.get("compact_warn_tokens")
-    limit = 384_000 if (raw_limit is None or raw_limit == "") else int(raw_limit)
-    est = estimate_transcript_tokens(transcript_path)
+    cr_cfg = prof.get("cold_read_challenge") if isinstance(prof.get("cold_read_challenge"), dict) else {}
+    cr_user_md = ""
+    if bool(cr_cfg.get("enabled", True)):
+        import rds_cold_read
+
+        cr_block, cr_user_md, cr_updates = rds_cold_read.hook_cold_read_challenge(
+            prompt, cwd=cwd, profile=prof, session_cache=new_cache, same_prompt=same_prompt, transcript_path=transcript_path,
+        )
+        if cr_block:
+            parts.append(cr_block)
+        if cr_updates:
+            new_cache.update(cr_updates)
+
     user_banners: list[str] = []
     if cr_user_md:
         user_banners.append(cr_user_md)
-    if limit <= 0 or est < limit:
-        new_cache.pop("compact_warn_tokens", None)
-    elif not re.match(r"^/compact(?:\s|$)", prompt_norm, re.I):
-        suppressed = bool(session_id and (same_prompt or (not prompt_norm and bool(prev_cache))))
-        last_warn = int(prev_cache.get("compact_warn_tokens") or 0)
-        step = max(48_000, limit // 8)
-        if not suppressed and (not session_id or last_warn == 0 or est >= last_warn + step):
-            banner = str(prof.get("compact_user_banner") or "> Context watermark: ~{active_k}k / {limit_k}k tokens. Consider `/compact`.")
-            user_banners.append(banner.format(active_k=est // 1000, limit_k=limit // 1000))
-            if session_id:
-                new_cache["compact_warn_tokens"] = est
+    wm = _apply_watermark(
+        prof, prompt_norm, session_id=session_id, same_prompt=same_prompt,
+        prev_cache=prev_cache, new_cache=new_cache, transcript_path=transcript_path,
+    )
+    if wm:
+        user_banners.append(wm)
+
+    if session_id:
+        new_cache["watch_sig"] = pre_watch
+        new_cache["populated_manuscript"] = cur_pop_ms
+        if cur_tsig:
+            new_cache["transcript_sig"] = cur_tsig
+        else:
+            new_cache.pop("transcript_sig", None)
 
     if cfile is not None and new_cache != prev_cache:
         _save_router_cache(cfile, new_cache)
@@ -537,9 +811,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prompt", default="")
     args = ap.parse_args(argv)
 
-    if args.profile is not None:
-        rds_profile.set_cli_profile(args.profile)
-
     if args.client == "test":
         prompt = args.prompt or " ".join(args.words)
         matches = match_skills(prompt, cwd=args.cwd)
@@ -550,7 +821,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = _read_hook_stdin()
         prompt, cwd, session_id, tpath = _extract_hook_fields(payload, cwd_override=args.cwd, prompt_override=args.prompt)
         combined, user_md = _build_hook_parts(
-            prompt, cwd=cwd, profile_path=args.profile, session_id=session_id, transcript_path=tpath
+            prompt, cwd=cwd, profile_path=args.profile, session_id=session_id, transcript_path=tpath, _from_cli=True
         )
         res = format_client_response(args.client, combined, user_md)
     except Exception:

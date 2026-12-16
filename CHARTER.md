@@ -24,6 +24,7 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 ### Rule 2 — Hard Size, Context & Single-Source Budgets (Mechanically Enforced in CI)
 - **Context budgets:** `AGENTS.md <= 60` lines; every `skills/*/SKILL.md <= 60` lines (hard cap `80`); each skill's `triggers.json` `must_read <= 2` files and total UTF-8 size `<= 12 KB` (`12,288` bytes).
 - **Module size budget:** New or refactored Python modules under `scripts/`, `skills/*/scripts/`, and `extras/` target `<= 600` lines and must not exceed `1,000` lines without splitting into cohesive submodules. `_LEGACY_LINE_CAP_ALLOWLIST` in `tests/test_doc_hygiene.py` is `0` entries — never re-add legacy exceptions.
+- **Skill aggregate LOC budget (one-way ratchet):** Combined LOC across the 4 governed writing/figure/typeset/lead skills (`paper-write`, `paper-figure-craft`, `latex-typeset`, `research-lead`, excluding `LICENSE`) is capped in CI (`check_skill_total_loc_budget` in `tests/test_doc_hygiene.py`: combined `<= 12,500 LOC` plus per-skill ceilings) to close the `<= 1,000`-line sibling-proliferation loophole. Ceilings may only be lowered, never raised.
 - **Single source of truth (zero copy-pasted parsers or regexes):**
   - LaTeX layout & prose preservation -> `skills/latex-typeset/scripts/layout_audit.py`
   - Process/workflow leak scanning -> `skills/paper-write/scripts/process_leak.py`
@@ -41,8 +42,9 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 - All triggers and subroutes live declaratively in `skills/*/triggers.json` using `"subroutes": [{"id", "label", "keywords", "ref", "then", "state_trigger?", "cooldown_turns?"}]`. Never hardcode skill-specific regexes in `scripts/skill_router.py` or match `paths` against `cwd`.
 - Never register bare high-frequency prose words (`baseline`, `figure`, `plot`, `architecture`, `parity`) without explicit action intent. Cap concurrent auto-routed skills at `<= 2` per turn. Every trigger edit requires cross-skill non-collision fixtures in `scripts/check_routes.py`.
 
-### Rule 5 — Admission & Pruning Protocol ("Add New -> Prune Old", Dual-Test Gate)
+### Rule 5 — Admission, Dogfood Freeze & Pruning Protocol ("Add New -> Prune Old", Dual-Test Gate)
 - Adding a rule, gate, or doc requires pruning the weaker heuristic or redundant prose it replaces.
+- **1-Paper Dogfood Freeze & `dogfood_ref` discipline:** After subtraction milestones, freeze new workflow features until at least 1 complete paper runs end-to-end; every future gate/rule PR must cite a concrete real-paper failure via a 3-line PR note (`dogfood_ref: <project>/<file>@<date>`).
 - Every new or changed gate requires **both** positive tests (covering valid academic prose, honest negative results, empirical/no-theory papers, and BF16/LLM workflows) **and** negative mutation tests (a deliberate invariant violation must fail).
 - Maintain zero `.pyc`/cache residue (`__pycache__`, `.pytest_cache`, `.hypothesis`), zero personal path leaks, and zero orphan scripts/docs. Before every commit, run `scripts/check_routes.py --repo-only`, `tests/test_doc_hygiene.py`, `tests/test_readme_contract.py`, full `pytest`, and `scripts/sync_skills.py`.
 
@@ -51,10 +53,10 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
 ## 2. 后续开发纲领（中文速览）
 
 1. **严守三层边界**：`scripts/` 仅放跨技能路由/派单/配置/仓库校验；`skills/<name>/` 仅放领域方法、正向范例与确定性门禁；个人运维/看板/Colab 热池/Obsidian 渲染与多人协作统一归入 `extras/ops/` 与 `extras/collab/`。
-2. **硬体积与单源预算（CI 机械拦截）**：`AGENTS.md <= 60` 行、`SKILL.md <= 60` 行（硬顶 80）、`must_read <= 2` 文件且总量 `<= 12 KB`；新建/重构 Python 模块目标 `<= 600` 行且硬顶 `1,000` 行（历史例外只减不增）；LaTeX 排版、过程词泄漏、Lean 绕过扫描与运维公共工具各守唯一真源，禁复制粘贴解析器。
+2. **硬体积、总行上限与单源预算（CI 机械拦截）**：`AGENTS.md <= 60` 行、`SKILL.md <= 60` 行（硬顶 80）、`must_read <= 2` 文件且总量 `<= 12 KB`；新建/重构 Python 模块目标 `<= 600` 行且硬顶 `1,000` 行（历史例外只减不增）；4 个核心写作/作图/排版/主管技能总行数（不含 `LICENSE`）受 `check_skill_total_loc_budget` 单向棘轮锁死 `<= 12,500` 行（只降不升），堵死同目录拆多文件膨胀漏洞；LaTeX 排版、过程词泄漏、Lean 绕过扫描与运维公共工具各守唯一真源，禁复制粘贴解析器。
 3. **形式化门禁优先于词表巡逻**：技能文档用正反示例教好做法，禁用自造流程代号与补丁叠床；Exit-1 仅拦截客观可判定硬缺陷（数值/CI 矛盾、编译/引用错、Lean `sorry`/非标公理、符号冲突、物理字号/裁切缺陷、真实过程泄漏），文风一律建议型；严禁把单项目 GPU/数据集/私有代号硬编码进核心脚本，须经 `>= 2` 项目复现方由 `@rds-patch` 升格。
 4. **声明式路由与零误抢**：所有触发词与子路由声明在 `skills/*/triggers.json`（含 `subroutes` 架构），严禁在 `scripts/skill_router.py` 硬编码技能正则或拿 `cwd` 匹配 `paths`；禁注册无动作意图的裸高频词，单轮并发注入 `<= 2` 技能，改动须补齐跨技能防撞夹具。
-5. **准入与修剪闭环（加新删旧 + 正反双测）**：每条新增/修改门禁必配正例（含规范学术写法、诚实阴性结果、纯实证无定理稿与 BF16/LLM 流程）及反例变异测试；提交前保证零缓存残留、零本地路径泄漏、零孤儿文档并跑通全部 CI 校验与技能同步。
+5. **准入、狗粮期冻结与修剪闭环（加新删旧 + 正反双测）**：完成减法后须先跑通至少 1 篇完整论文狗粮再增新特性，后续任何新增门禁须在 PR 说明附 3 行真实案例引用（`dogfood_ref: <project>/<file>@<date>`）；每条新增/修改门禁必配正例（含规范学术写法、诚实阴性结果、纯实证无定理稿与 BF16/LLM 流程）及反例变异测试；提交前保证零缓存残留、零本地路径泄漏、零孤儿文档并跑通全部 CI 校验与技能同步。
 
 ---
 
@@ -99,7 +101,7 @@ rds pitch [--author-claim "..."] [--image fig1.png] # Gate 1: Page-1 cold-read p
 rds polish-start && rds polish-check --stage language --compare --json # Stage-locked fact check + 3->5 blind A/B compare
 rds gate [--fix] [--no-sorry]       # Deterministic manuscript, bib, unescaped %, host-path & PDF hygiene gate
 rds typeset --snapshot              # Lock prose tokens before batched LaTeX layout pass (--verify after)
-rds fig <audit|compose|joint|set|html|tikz|views> # Pure-vector figure gate, 2-pass hybrid compositor, context-coupled joint & figure-set audit
+rds fig <audit|compose|set|readability|html|tikz> # Pure-vector figure gate, 2-pass hybrid compositor, contact sheet & compiled PDF readability
 rds bib --fix-dblp --offline        # Format .bib to concise DBLP style (drop --offline to verify DOIs)
 rds formal --mode solve             # 4-layer formal verification facade (PyTorch/Z3/Lean/Proofline)
 

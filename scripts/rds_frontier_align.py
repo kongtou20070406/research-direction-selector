@@ -28,9 +28,14 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_frontier  # noqa: E402
-import rds_frontier_worker as fw  # noqa: E402
+import rds_hook_signals  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
+
+
+def _fw():
+    import rds_frontier_worker as fw
+    return fw
 
 DEFAULT_ALIGNMENT_CFG: dict[str, Any] = {
     "enabled": False,
@@ -267,6 +272,7 @@ def _expand_queries(
         + (f"Project Context:\n{ctx[:900]}\n" if ctx else "")
         + 'Output ONLY JSON: {"queries": ["query 1", "query 2", "query 3"]}'
     )
+    fw = _fw()
     fn = caller or fw._call_llm_text
     raw, err = fn(prompt, target, cwd=root, timeout=60, max_tokens=None)
     parsed = fw._extract_json_payload(raw) if raw else None
@@ -324,6 +330,7 @@ def align_frontier(
     """Run 3-step grounded External Frontier Alignment and persist `.rds/frontier_align_latest.json`."""
     root = (project_root or Path.cwd()).resolve()
     prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
+    fw = _fw()
     target = fw.resolve_worker_target(model=model, profile=prof, allow_network=allow_network)
     now_iso = _dt.datetime.now().isoformat(timespec="seconds")
     st_path = _align_status_path(root)
@@ -657,7 +664,7 @@ def spawn_async_align(
         "query": query[:200],
         "log_path": str(log_path),
     }
-    fw._write_json(_align_status_path(root), info)
+    _fw()._write_json(_align_status_path(root), info)
     return info
 
 
@@ -737,7 +744,7 @@ def hook_frontier_brain(
     if not cfg["enabled"]:
         return "", {}
 
-    root = Path(rds_workspace.discover_workspace(cwd)["project_root"])
+    root = rds_workspace.find_project_root(cwd)
     cache = session_cache if isinstance(session_cache, dict) else {}
     updates: dict[str, Any] = {}
     out_parts: list[str] = []
@@ -750,7 +757,7 @@ def hook_frontier_brain(
         q_toks = {t.lower() for t in rds_frontier._TOKEN_RE.findall(str(latest.get("query") or "")) if len(t) >= 3}
         p_toks = {t.lower() for t in rds_frontier._TOKEN_RE.findall(prompt or "") if len(t) >= 3}
         unrelated = bool(re.search(r"\b(git\s+(?:status|diff|log|commit|push|pull|add)|typo|spelling|format(?:ting)?|indent|lint|whitespace|rename)\b|(错别字|排版|格式|缩进)", prompt or "", re.I)) and not should_trigger_alignment(prompt)
-        continuation = bool(re.search(r"^\s*(?:继续|下一步|(?:continue|next|proceed|go\s+on)\b)", prompt or "", re.I))
+        continuation = bool(rds_hook_signals.FRONTIER_CONTINUATION_RE.search(prompt or ""))
         relevant = (not unrelated) and (should_trigger_alignment(prompt) or continuation or (bool(q_toks and p_toks) and bool(q_toks & p_toks)))
         if aid and aid != cache.get("seen_align_id") and relevant:
             brief = format_compact_brief(latest)
@@ -778,7 +785,7 @@ def hook_frontier_brain(
                         max_papers=cfg["max_papers"],
                         auto_save=cfg["auto_save_papers"],
                     )
-                    target = fw.resolve_worker_target(profile=profile, allow_network=False)
+                    target = _fw().resolve_worker_target(profile=profile, allow_network=False)
                     out_parts.append(
                         f"[外挂前沿大脑已后台启动 ({target['model']})] 正自动扩词并检索近 {cfg['days']} 天学界论文，"
                         "完成后下回合自动注入结论（不阻塞当前回合；随时可 `rds frontier align --latest` 查看）。"
@@ -789,3 +796,9 @@ def hook_frontier_brain(
                 out_parts.append('[外挂前沿大脑提示] 涉及新机制/破局/原创性定位，建议先跑 `rds frontier align "<当前问题>"` 对齐近 12 月学界进展。')
 
     return "\n\n".join(p for p in out_parts if p.strip()), updates
+
+
+def __getattr__(name: str) -> Any:
+    if name == "fw":
+        return _fw()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

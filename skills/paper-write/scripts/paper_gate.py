@@ -45,6 +45,12 @@ _LOCAL_PATH_RE = re.compile(
 _URL_LINE_RE = re.compile(r"https?://\S+")
 _CAPTION_START_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{")
 _TABULAR_BLOCK_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|longtable)\}.*?\\end\{\1\}", re.S)
+_SORRY_TOK_RE = re.compile(r"^\s*[:：]?\s*([A-Za-z][A-Za-z0-9_-]*)")
+
+
+def _sorry_check_token(tail: str) -> str:
+    m = _SORRY_TOK_RE.match(tail or "")
+    return m.group(1).lower() if m else ""
 
 
 def _find_unescaped_percent(line: str) -> int:
@@ -151,17 +157,36 @@ def load_config(paper: Path, config_path: Path | None = None) -> dict:
 
 def load_sources(paper: Path, cfg: dict) -> list[Src]:
     patterns = cfg.get("sources") or ["*.tex", "sections*/*.tex"]
-    seen: set[Path] = set()
-    out: list[Src] = []
-    for pat in patterns:
-        for p in sorted(paper.glob(pat)):
-            rp = p.resolve()
-            if not p.is_file() or rp in seen or ".gate_cache" in p.parts:
-                continue
-            seen.add(rp)
-            txt = p.read_text(encoding="utf-8-sig", errors="replace")
-            out.append(Src(p.relative_to(paper).as_posix(), p, txt, txt))
-    return out
+    picked = latex_text.select_active_tex_files(paper, patterns=patterns, main_tex=str(cfg.get("main") or ""))
+    return [Src(rel.as_posix(), p, txt, txt) for rel, p, txt in picked]
+
+
+def check_single_tex_source(paper: Path, srcs: list[Src], cfg: dict, rep: Report, *, allow_sorry: bool) -> set[tuple[str, int]]:
+    """Hard error when distinct EN and ZH .tex content coexist (preserves pure-ZH; strict bool/token deferrals)."""
+    if cfg.get("allow_legacy_zh_tex") is True:
+        return set()
+    cfg_pats = [str(p) for p in (cfg.get("sources") or []) if isinstance(p, str) and p.strip()]
+    patterns = list(dict.fromkeys([*cfg_pats, "**/*.tex"]))
+    cands = latex_text.discover_tex_candidates(paper, patterns)
+    en_rels = [rel.as_posix() for rel, _, _, role in cands if role == "en"]
+    zh_rels = [rel.as_posix() for rel, _, _, role in cands if role == "zh"]
+    if not (en_rels and zh_rels):
+        return set()
+    consumed: set[tuple[str, int]] = set()
+    for s in srcs:
+        for m in _SORRY_RE.finditer(s.text):
+            if _sorry_check_token(m.group(1)) == "single_tex_source":
+                consumed.add((s.rel, _line_of(s.text, m.start())))
+    msg = (
+        f"single_tex_source: parallel ZH LaTeX sources ({', '.join(zh_rels[:5])}) coexist with EN sources; "
+        "keep EN .tex as sole source and use `rds bilingual` for ZH HTML "
+        "(defer via `% gate-sorry: single_tex_source` or `allow_legacy_zh_tex: true`)"
+    )
+    if consumed and allow_sorry:
+        rep.sorries.append(msg)
+    else:
+        rep.errors.append(msg)
+    return consumed
 
 
 def _line_of(text: str, pos: int) -> int:
@@ -230,9 +255,12 @@ def check_refs_and_cites(paper: Path, srcs: list[Src], rep: Report) -> set[str]:
     return labels
 
 
-def check_prose_and_leaks(srcs: list[Src], cfg: dict, rep: Report, *, allow_sorry: bool) -> None:
+def check_prose_and_leaks(
+    srcs: list[Src], cfg: dict, rep: Report, *, allow_sorry: bool, consumed_sorries: set[tuple[str, int]] | None = None
+) -> None:
     """Run process-leak SSOT, gate-sorry markers, and advisory bilingual narrative/clarity checks."""
     allow_pats = [re.compile(p) for p in (cfg.get("process_leak_allow") or []) if isinstance(p, str)]
+    ext_used = consumed_sorries or set()
     for s in srcs:
         sorry_map = {_line_of(s.text, m.start()): m.group(1).strip() for m in _SORRY_RE.finditer(s.text)}
         used_sorry: set[int] = set()
@@ -252,7 +280,7 @@ def check_prose_and_leaks(srcs: list[Src], cfg: dict, rep: Report, *, allow_sorr
             else:
                 rep.errors.append(desc)
         for ln, reason in sorted(sorry_map.items()):
-            if ln in used_sorry:
+            if ln in used_sorry or (s.rel, ln) in ext_used:
                 continue
             msg = f"gate-sorry {s.rel}:{ln} {reason}"
             (rep.sorries if allow_sorry else rep.errors).append(msg)
@@ -266,33 +294,9 @@ def check_prose_and_leaks(srcs: list[Src], cfg: dict, rep: Report, *, allow_sorr
             if p90 > 260:
                 rep.warnings.append(f"clarity {s.rel}: p90 sentence length={p90} chars (consider splitting long clauses)")
 
-    # Delegate narrative, concept-hygiene, overclaim & structural-spine checks to paper_narrative_checks.py
-    # and deduplicate overlapping diagnostics with plain_check.py into 1 single-voice directive per issue.
     narr = paper_narrative_checks.check_narrative_texts([(s.rel, s.text) for s in srcs], cfg=cfg)
     rep.errors.extend(f"narrative: {e}" for e in narr["errors"])
-    plain_findings: list[dict] = []
-    try:
-        lead_scripts = REPO_ROOT / "skills" / "research-lead" / "scripts"
-        if str(lead_scripts) not in sys.path:
-            sys.path.insert(0, str(lead_scripts))
-        import plain_check as _plain_check
-        venue = str(cfg.get("venue") or "auto")
-        combined_tex = "\n".join(s.text for s in srcs)
-        plain_findings = list(_plain_check.check_prose(combined_tex, venue=venue, include_nits=False).get("findings") or [])
-        allow_narr = [a for a in (cfg.get("narrative_checks_allow") or []) if isinstance(a, str) and a.strip()]
-        if allow_narr:
-            plain_findings = [f for f in plain_findings if not any(a in str(f.get("code") or "") for a in allow_narr)]
-    except Exception:
-        plain_findings = []
-    deduped = paper_narrative_checks.pnp.dedupe_cross_checker_diagnostics(narr.get("diagnostics") or [], plain_findings)
-    if deduped:
-        for d in deduped:
-            if str(d.get("severity", "")).lower() not in ("error", "blocker"):
-                rep.warnings.append(f"narrative: {d['code']}: {d['observed']} -> {d['rewrite_move']}")
-            elif d.get("code") and not any(d["code"] in e for e in rep.errors):
-                rep.warnings.append(f"narrative: [{d['code']}] {d['observed']} -> {d['rewrite_move']}")
-    else:
-        rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
+    rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
 
 
 def check_rebuttal_text(text: str) -> list[str]:
@@ -378,9 +382,10 @@ def run_readonly_checks(paper: Path, *, no_sorry: bool = False) -> tuple[list[st
             f"no LaTeX source files matched default scope under {paper} "
             f"(discovered {disc_tex} nested .tex; pass the manuscript dir or configure paper_gate.json)"
         )
+    consumed_sorries = check_single_tex_source(paper, srcs, cfg, rep, allow_sorry=not no_sorry)
     check_refs_and_cites(paper, srcs, rep)
     check_tex_syntax_and_host_leaks(srcs, rep)
-    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not no_sorry)
+    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not no_sorry, consumed_sorries=consumed_sorries)
     errors = [f"gate: {e}" for e in rep.errors]
     warnings = [f"gate: {w}" for w in rep.warnings]
     b_path, b_err = manuscript_formal.discover_bindings_path(paper, cfg=cfg)
@@ -409,9 +414,10 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
         receipt = save_autofixes(paper, changed, rep.edits)
         rep.infos.append(f"autofix applied {len(rep.edits)} edit(s) -> {receipt}")
 
+    consumed_sorries = check_single_tex_source(paper, srcs, cfg, rep, allow_sorry=not args.no_sorry)
     check_refs_and_cites(paper, srcs, rep)
     check_tex_syntax_and_host_leaks(srcs, rep)
-    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not args.no_sorry)
+    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not args.no_sorry, consumed_sorries=consumed_sorries)
 
     if args.no_sorry or args.milestone:
         b_path, b_err = manuscript_formal.discover_bindings_path(paper, cfg=cfg)

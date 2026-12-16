@@ -132,7 +132,7 @@ def test_review_panel_blank_bundle_taste_injection_triage_and_ab_veto(tmp_path):
         })
         return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
 
-    res = review_panel.run_panel(pdir, out_dir=tmp_path / "rev_out", runner=fake_review_runner)
+    res = review_panel.run_panel(pdir, out_dir=tmp_path / "rev_out", runner=fake_review_runner, history_dir=tmp_path / "hist")
     assert res["ok"] is True and res["consensus_score_6"] == 3.5
     assert res["triage"]["recommended_gate"] == "return_to_experiment_loop"
 

@@ -1,4 +1,4 @@
-"""Clinical blind-review rubric constants, 3-stage blind reconstruction prompts & venue calibration (0 LLM tokens).
+"""Clinical blind-review rubric constants & venue calibration (0 LLM tokens).
 
 Pure-constant helper module imported by `review_triage_lib.py` and `review_panel.py`.
 """
@@ -6,7 +6,6 @@ Pure-constant helper module imported by `review_triage_lib.py` and `review_panel
 from __future__ import annotations
 
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -28,50 +27,10 @@ COMPARE_EVIDENCE_PRESERVATION = (
 )
 
 EXPOSITION_ISSUES = frozenset({
-    "SCORECARD_ABSTRACT",
-    "ABSTRACT_MISSING_MOTIVATION",
-    "ABSTRACT_REBUTTAL_BLOAT",
-    "TABLE_RECITATION",
-    "INSIDER_OPENING",
-    "PREMATURE_CAVEAT",
-    "IMPLEMENTATION_FIRST",
-    "CONCLUSION_REPLAY",
-    "BLOG_REGISTER",
-    "UNSUPPORTED_SIMPLIFICATION",
-    "SHALLOW_SURFACE_PATCH",
+    "SCORECARD_ABSTRACT", "ABSTRACT_MISSING_MOTIVATION", "ABSTRACT_REBUTTAL_BLOAT", "TABLE_RECITATION",
+    "INSIDER_OPENING", "PREMATURE_CAVEAT", "IMPLEMENTATION_FIRST", "CONCLUSION_REPLAY",
+    "BLOG_REGISTER", "UNSUPPORTED_SIMPLIFICATION", "SHALLOW_SURFACE_PATCH",
 })
-
-BLIND_READ_PROMPTS: tuple[str, str, str] = (
-    (
-        "Stage A (First-Read Reconstruction): Read ONLY the title, abstract, and supplied opening figure.\n"
-        "Reconstruct the 4 Abstract beats in your own words: (1) Problem, (2) Causal Motivation (why existing approaches fail), "
-        "(3) Proposed Method (top-level operation), and (4) Principal Claim & Compact Outcome.\n"
-        "Identify the stated conditions, quote the shortest supporting passage per beat, mark missing/weak beats unknown, flag if results or ablation chatter overwhelm motivation, and do NOT propose revisions.\n"
-        "Using only the manuscript text assigned to this stage, recover the open question, key observation, intellectual advance, and established consequence in your own words. "
-        "State the strongest claim the text itself warrants. Mark anything unrecoverable as unclear. Do not infer author intent or supply a missing contribution. Preserve the existing response format."
-    ),
-    (
-        "Stage B (Independent Prediction): Read the introduction, method, and evaluation design (before results).\n"
-        "Reconstruct the operation, assumptions, expected consequence, closest competing explanation, and the discriminating comparison that would weaken the account.\n"
-        "Record any outcome already disclosed in the supplied material; do NOT invent missing results.\n"
-        "Using only the manuscript text assigned to this stage, trace the central argument from premise or observation through inference to claim. "
-        "Identify the earliest materially missing step, if any, and give its section and the strongest weaker conclusion a reader can recover without supplying that step. "
-        "If the step is recoverable elsewhere, cite it. Do not invent an intended argument. Preserve the existing response format."
-    ),
-    (
-        "Stage C (Evidence Audit vs Frozen Reconstructions): Read the full manuscript alongside the frozen Stage A/B reconstructions.\n"
-        "Trace each principal claim to supporting evidence, compare predicted discriminating tests against actual controls, "
-        "and flag scope shifts, unsupported attribution (`motivates` written as `supports`), or gaps between intended and recovered arguments.\n"
-        "Compare the blind recoveries with the manuscript's explicit claims and supporting evidence. "
-        "If a missing inference materially weakens recovery of the central contribution and meets the existing major-issue threshold, emit at most ONE item in major_issues.\n"
-        "Use the existing fields:\n"
-        "location = explicit section name and subsection, if known\n"
-        "issue = \"[missing_inference] Missing step: ... Blind recovery: ...\"\n"
-        "fix = the smallest evidence-supported inference to state, or the evidence needed, or the claim to narrow.\n"
-        "Do not diagnose a gap solely because wording is vague, a claim is buried, or blind readers disagree. "
-        "Do not promote an unsupported author intention into a finding. If no qualifying gap exists, emit no such item. Preserve all other review criteria and output fields."
-    ),
-)
 
 REVIEW_RUBRIC = (
     "Five-dimension clinical anchors (1-6 independently; mark NA if required material is inaccessible; never average away a contradiction or missing decisive control):\n"
@@ -83,6 +42,11 @@ REVIEW_RUBRIC = (
     "Anti-Goodhart & Human-Eye Uncanny guard: Do NOT reward emotional intensity, benchmark count, or rhetorical novelty; distinguish legitimate research questions from staged blog dialogue; "
     "do NOT penalize restrained prose, first-person clarity, or candid negative findings. Flag drafts that pass lexical wordlists yet keep an LLM template skeleton "
     "(trailing `, demonstrating/highlighting/underscoring that...` commentary, metronome antithesis chains, abstract-noun subjects) or flatten a domain-native 3D/spatial Figure 1 into a generic 2D textbook dashboard.\n"
+    "Missing-inference & canonical-method audit (single-pass): Trace the central argument from premise/observation through inference to claim, "
+    "and verify one consistent canonical method name across title, abstract, method, tables, and figure legends (flag split method identities). "
+    "If a materially missing inference step weakens recovery of the central contribution (or method identity splits across sections), emit at most ONE major blocker with "
+    "location = explicit section/subsection, issue = \"[missing_inference] Missing step: ... Recovered claim: ...\", and "
+    "fix = smallest evidence-supported inference to state, evidence needed, or claim to narrow (never promote unsupported author intent).\n"
 )
 
 REVIEW_ROUTING = (
@@ -117,57 +81,6 @@ def venue_tradition_clause(venue: str) -> str:
     )
 
 
-_STAGE_A_SPLIT_RE = re.compile(
-    r"(?:\\section\*?(?:\[[^\]]*\])?\{|^\s*#{1,3}\s+(?:\d+\.?\s+)?(?:Introduction|Background|Related\s+Work|Preliminaries|Method|Approach|Experiments?|Results?|引言|方法|实验)\b|^\s*(?:1\.?\s+)?(?:Introduction|Background|Related\s+Work|Method|Approach|Experiments?|Results?)\s*$)",
-    re.I | re.M,
-)
-_STAGE_B_SPLIT_RE = re.compile(
-    r"(?:\\(?:sub){0,2}section\*?\s*(?:\[[^\]]*\])?\s*\{[^}\n]*(?:experiments?|results?|main\s+results?|evaluation|empirical|ablation|benchmark|实验|结果)[^}\n]*\}"
-    r"|^\s*#{1,4}\s+[^\n]*(?:experiments?|results?|main\s+results?|evaluation|empirical|ablation|benchmark|实验|结果)"
-    r"|^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:Main\s+Results?|Experiments?|Results?|Empirical\s+Evaluation|Evaluation)\s*$)",
-    re.I | re.M,
-)
-
-
-def build_blind_reconstruction_prompts(text: str, *, venue: str = "ICML") -> dict[str, Any]:
-    """Slice isolated Stage A (title/abstract/fig1), Stage B (before results), and Stage C (full); mark `not_blind` if boundaries cannot isolate results."""
-    m_a = _STAGE_A_SPLIT_RE.search(text)
-    stage_a_isolated = bool(m_a is not None and m_a.start() > 0)
-    stage_a_txt = text[: m_a.start()].strip()[:6000] if stage_a_isolated else ""
-
-    m_b = _STAGE_B_SPLIT_RE.search(text)
-    stage_b_isolated = bool(m_b is not None and m_b.start() > 0)
-    stage_b_txt = text[: m_b.start()].strip()[:18000] if stage_b_isolated else ""
-
-    v_line = venue_tradition_clause(venue)
-    blind_status = "isolated" if (stage_a_isolated and stage_b_isolated) else "not_blind"
-    return {
-        "stage_a": f"{v_line}{BLIND_READ_PROMPTS[0]}\n\n--- EXCERPT A ---\n{stage_a_txt}\n--- END ---" if stage_a_isolated else "",
-        "stage_b": f"{v_line}{BLIND_READ_PROMPTS[1]}\n\n--- EXCERPT B ---\n{stage_b_txt}\n--- END ---" if stage_b_isolated else "",
-        "stage_c": f"{v_line}{BLIND_READ_PROMPTS[2]}\n{REVIEW_RUBRIC}\n--- FULL MANUSCRIPT ---\n{text[:90000]}\n--- END ---",
-        "stage_a_isolated": stage_a_isolated,
-        "stage_b_isolated": stage_b_isolated,
-        "blind_status": blind_status,
-    }
-
-
-def run_blind_reconstruction(
-    text: str, *, venue: str, iso_dir: Path, out_dir: Path, model: str, effort: str, timeout: int, call_fn, runner=None
-) -> dict[str, Any]:
-    """Execute isolated Stage A & B blind reconstructions in an empty scratch cwd (zero manuscript files on disk)."""
-    st = build_blind_reconstruction_prompts(text, venue=venue)
-    if st["blind_status"] != "isolated":
-        return {"blind_status": "not_blind", "stage_a_isolated": st["stage_a_isolated"], "stage_b_isolated": st["stage_b_isolated"], "stage_a": "", "stage_b": "", "focus_addon": ""}
-    with tempfile.TemporaryDirectory(prefix="rds_blind_empty_") as blind_cwd:
-        empty_dir = Path(blind_cwd)
-        ok_a, raw_a, _ = call_fn(st["stage_a"], cwd=empty_dir, model=model, effort=effort, out_file=out_dir / "stage_a_recon.txt", timeout=timeout, runner=runner)
-        ok_b, raw_b, _ = call_fn(st["stage_b"], cwd=empty_dir, model=model, effort=effort, out_file=out_dir / "stage_b_recon.txt", timeout=timeout, runner=runner)
-    if not (ok_a and ok_b):
-        return {"blind_status": "not_blind", "stage_a_isolated": ok_a, "stage_b_isolated": ok_b, "stage_a": raw_a[:1500] if ok_a else "", "stage_b": raw_b[:1500] if ok_b else "", "focus_addon": ""}
-    addon = f"\nFrozen Stage A/B independent blind reconstructions:\n[Stage A]\n{raw_a[:1500]}\n[Stage B]\n{raw_b[:1500]}\n"
-    return {"blind_status": "isolated", "stage_a_isolated": True, "stage_b_isolated": True, "stage_a": raw_a[:1500], "stage_b": raw_b[:1500], "focus_addon": addon}
-
-
 _BUNDLE_SECRET_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|Bearer\s+[A-Za-z0-9._-]{24,})\b"
 )
@@ -189,17 +102,9 @@ def scrub_bundle_bytes(raw: bytes) -> tuple[bytes, int]:
     return (txt.encode("utf-8"), hits) if hits else (raw, 0)
 
 
-def stage_code_files(
-    code_paths: list[Path],
-    code_root: Path,
-    *,
-    skip_dirs: frozenset[str],
-    exts: frozenset[str],
-    max_bytes: int,
-) -> dict[str, Any]:
+def stage_code_files(code_paths: list[Path], code_root: Path, *, skip_dirs: frozenset[str], exts: frozenset[str], max_bytes: int) -> dict[str, Any]:
     """Copy code files into an isolated bundle with collision-free paths, symlink containment, and secret scrubbing."""
     import hashlib
-
     hasher = hashlib.sha256()
     copied: list[str] = []
     seen_dest: set[str] = set()
@@ -209,29 +114,24 @@ def stage_code_files(
     redacted_files: list[str] = []
 
     def _unique_rel(cand: str, parent_hint: str) -> str:
-        if cand not in seen_dest:
-            return cand
+        if cand not in seen_dest: return cand
         p = Path(cand)
         hinted = (Path(f"{parent_hint}__{p.parts[0]}") / Path(*p.parts[1:])).as_posix() if parent_hint else cand
-        if hinted not in seen_dest:
-            return hinted
+        if hinted not in seen_dest: return hinted
         idx = 2
         while True:
             alt = f"{p.parent.as_posix()}/{p.stem}__{idx}{p.suffix}".lstrip("./") if str(p.parent) != "." else f"{p.stem}__{idx}{p.suffix}"
-            if alt not in seen_dest:
-                return alt
+            if alt not in seen_dest: return alt
             idx += 1
 
     def _emit_file(sp_file: Path, dest_rel: str, parent_hint: str) -> None:
         sz = sp_file.stat().st_size
         if sz > max_bytes:
-            skipped_too_big.append({"path": dest_rel, "size_mb": round(sz / 1048576.0, 2)})
-            return
+            skipped_too_big.append({"path": dest_rel, "size_mb": round(sz / 1048576.0, 2)}); return
         safe_rel = _unique_rel(dest_rel, parent_hint)
         seen_dest.add(safe_rel)
         raw, red_n = scrub_bundle_bytes(sp_file.read_bytes())
-        if red_n:
-            redacted_files.append(safe_rel)
+        if red_n: redacted_files.append(safe_rel)
         dst = code_root / safe_rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(raw)
@@ -240,36 +140,291 @@ def stage_code_files(
 
     for src in code_paths:
         sp = src.expanduser().resolve()
-        if not sp.exists():
-            missing_paths.append(str(src))
-            continue
-        if sp.is_file():
-            _emit_file(sp, sp.name, sp.parent.name)
-            continue
+        if not sp.exists(): missing_paths.append(str(src)); continue
+        if sp.is_file(): _emit_file(sp, sp.name, sp.parent.name); continue
         root_label = _unique_rel(sp.name, sp.parent.name) if any(c.startswith(sp.name + "/") for c in seen_dest) else sp.name
         for p in sorted(sp.rglob("*")):
-            if not p.is_file():
-                continue
+            if not p.is_file(): continue
             try:
                 resolved = p.resolve()
-                if not resolved.is_relative_to(sp):
-                    skipped_outside.append(str(p))
-                    continue
+                if not resolved.is_relative_to(sp): skipped_outside.append(str(p)); continue
             except OSError:
-                skipped_outside.append(str(p))
-                continue
+                skipped_outside.append(str(p)); continue
             rel = p.relative_to(sp)
-            if any(part in skip_dirs or part.startswith(".git") for part in rel.parts[:-1]):
-                continue
-            if p.suffix.lower() not in exts:
-                continue
+            if any(part in skip_dirs or part.startswith(".git") for part in rel.parts[:-1]) or p.suffix.lower() not in exts: continue
             _emit_file(resolved, (Path(root_label) / rel).as_posix(), sp.parent.name)
+    return {"code_sha256": hasher.hexdigest()[:16], "copied": copied, "missing_paths": missing_paths, "skipped_too_big": skipped_too_big, "skipped_outside": skipped_outside, "redacted_files": redacted_files}
 
-    return {
-        "code_sha256": hasher.hexdigest()[:16],
-        "copied": copied,
-        "missing_paths": missing_paths,
-        "skipped_too_big": skipped_too_big,
-        "skipped_outside": skipped_outside,
-        "redacted_files": redacted_files,
-    }
+
+def archetype_rubric_clause(arch: str, *, mode: str = "review") -> str:
+    if arch == "method":
+        return (
+            "Archetype=method (Method-First Review): evaluate this manuscript as a Method paper. "
+            "NEVER penalize it for lacking a coined 'empirical law' or 2-point metric counterexample; set `common_sense_counterexample` to `'none'` unless a claimed mathematical bound/invariance fails a concrete edge case. "
+            "Use `big_discovery_one_liner` for the 1-sentence core technical mechanism & structural root cause solved, and set `patchwork_bloat_flag: true` ONLY if components do not trace 1-to-1 to the diagnosed failure. "
+            "Check: (1) concrete prior structural failure (no strawman), (2) 1-to-1 causal alignment (`failure <-> component <-> ablation`), (3) matched-budget baselines & component ablations, (4) clinical scholarly tone (flag wooden checklist central questions and internal research slogan lecturing). "
+            "In `amplify_moves`, help tighten structural alignment and elevate buried empirical wins.\n"
+        )
+    if arch == "discovery":
+        return "Archetype=discovery: verify the empirical phenomenon, operational measurement, rival-explanation control, and boundary conditions.\n"
+    return "Archetype=hybrid: verify both the diagnosed failure mechanism/control AND the 1-to-1 link to the proposed fix.\n"
+
+
+def tier_rubric_clause(tier: str) -> str:
+    t = (tier or "all").strip().lower()
+    if t == "method":
+        return (
+            "Review Tier=method (Method & Scientific Soundness ONLY): evaluate strictly algorithmic unity (whether the method relies on ad-hoc per-regime switches or optional add-ons), "
+            "causal attribution, matched-budget baselines, 1-to-1 ablations, failure regimes, and numerical consistency. "
+            "IGNORE prose style, punctuation, caption length, and layout polish; score `score_6` and `subscores.method` strictly on methodological soundness.\n"
+        )
+    if t == "novelty":
+        return (
+            "Review Tier=novelty (Novelty, Positioning & Scope Structure ONLY): evaluate differentiation from the closest published work, "
+            "clarity of the central technical advance without strawmanning, contribution salience, exhibit hierarchy (one question per table, pruning superseded legacy tasks), "
+            "and buried high-value evidence. IGNORE sentence-level copyediting and minor layout polish; report overall `score_6` (1-6) and `subscores.novelty`. "
+            "If structural analysis exposes an ununified method or missing decisive control, set `escalation_needed` to `rollback_to_tier1` with a concise `escalation_reason`.\n"
+        )
+    if t == "exposition":
+        return (
+            "Review Tier=exposition (Human Readability, Tables & Presentation ONLY): evaluate plain scholarly prose, natural-language Method exposition "
+            "(flag inline-math clutter and stray monospace code tokens), separation of Main Results vs. Ablation tables, concise captions, visual clarity, AI-slop tells, "
+            "and accurate claim-to-evidence wording. Report overall `score_6` (1-6) and `subscores.exposition`. Do NOT prescribe new experiments directly; "
+            "if a passage cannot be stated cleanly because the underlying framing/table structure or method itself is flawed, set `escalation_needed` to `rollback_to_tier2` or `rollback_to_tier1` with `escalation_reason` so the author can approve rollback.\n"
+        )
+    return (
+        "Review Tier=all (Full Separated Evaluation): score Method & Soundness (`subscores.method`), Novelty & Positioning (`subscores.novelty`), "
+        "and Exposition & Readability (`subscores.exposition`) independently on 1-6 scales alongside overall `score_6`, keeping method defects, novelty gaps, and prose issues strictly separated. "
+        "Set `escalation_needed` (`none|rollback_to_tier2|rollback_to_tier1`) if prose or framing defects stem from deeper structural or methodological flaws.\n"
+    )
+
+
+def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = "") -> str:
+    """Emit strictly tier-scoped instructions and JSON schema so Method/Novelty rounds never mix prose checks."""
+    t = (tier or "all").strip().lower()
+    blocker_rule = (
+        "Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` "
+        "(exact main claim invalidated), `destination` (`abstract|introduction|method|setup|results|table|limitations|conclusion|appendix|track1_method`), "
+        "and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—"
+        "propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
+    )
+    ai_slop_rule = (
+        EVIDENCE_PLACEMENT_CONSTITUTION
+        + "AI-slop & readability audit: inspect for LLM tells (delve/pivotal/seamlessly/paradigm shift, mechanical transitions, "
+        "blog/lecture theatrics, pseudo-math inline `$...$` soup, raw monospace code identifiers, mixed-purpose tables, "
+        "result-ledger abstracts/conclusions, prose reciting tables, literal Chinese translations, dense caption walls) and report `ai_slop_risk` (`low|medium|high`) + concrete `ai_slop_tells` quotes.\n"
+    )
+    focus_line = f"Extra focus: {focus}\n" if focus else ""
+    blocker_schema = (
+        '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "destination": "table|setup|limitations|appendix|in_place|track1_method", '
+        '"threatens": "exact main claim invalidated", "cheapest_fix": "change-premise|narrow|delete|reword-definition|reaggregate|experiment", '
+        '"cheapest_fix_why": "...", "location": "...", "issue": "...", "fix": "..."}], '
+    )
+    if t == "method":
+        return (
+            REVIEW_ROUTING + blocker_rule + taste_header + focus_line
+            + "Return STRICT JSON only:\n"
+            + '{"score_6": 1-6, "subscores": {"method": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+            + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
+            + '"big_discovery_one_liner": "1-sentence core technical mechanism/discovery", "patchwork_bloat_flag": false, '
+            + '"common_sense_counterexample": "minimal 2-point counterexample or \'none\'", '
+            + '"strengths": [...], "weaknesses": [...], ' + blocker_schema + '"sources_consulted": [...]}\n\n'
+        )
+    if t == "novelty":
+        return (
+            REVIEW_ROUTING + "Flag both overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete amplification moves.\n"
+            + blocker_rule + taste_header + focus_line
+            + "Return STRICT JSON only:\n"
+            + '{"score_6": 1-6, "subscores": {"novelty": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+            + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
+            + '"big_discovery_one_liner": "1-sentence core technical mechanism/discovery", "patchwork_bloat_flag": false, '
+            + '"escalation_needed": "none|rollback_to_tier1", "escalation_reason": "empty if none; concrete method defect requiring rollback", '
+            + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
+            + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
+            + blocker_schema + '"sources_consulted": [...]}\n\n'
+        )
+    if t == "exposition":
+        return (
+            ai_slop_rule + REVIEW_ROUTING + blocker_rule + taste_header + focus_line
+            + "Return STRICT JSON only:\n"
+            + '{"score_6": 1-6, "subscores": {"exposition": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+            + '"summary": "...", "ai_slop_risk": "low|medium|high", "ai_slop_tells": ["exact quote or layout tell"], '
+            + '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "empty if none; deeper framing/method root cause", '
+            + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
+            + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
+            + blocker_schema + '"sources_consulted": [...]}\n\n'
+        )
+    return (
+        REVIEW_RUBRIC + REVIEW_ROUTING
+        + "Apply readable clinical precision: flag both hype/overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete 4/6->5-6/6 amplification moves grounded strictly in evidence.\n"
+        + ai_slop_rule + blocker_rule + taste_header + focus_line
+        + "Return STRICT JSON only:\n"
+        + '{"score_6": 1-6, "subscores": {"method": 1-6, "novelty": 1-6, "exposition": 1-6, "question_tension": 1-6, "evidence_validity": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+        + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
+        + '"big_discovery_one_liner": "1-sentence stripped-down core mechanism/discovery (flag patchwork_bloat_flag only if components are disconnected)", '
+        + '"patchwork_bloat_flag": false, "common_sense_counterexample": "minimal 2-point counterexample or \'none\'", '
+        + '"ai_slop_risk": "low|medium|high", "ai_slop_tells": ["exact quote or caption/layout readability tell if medium/high"], '
+        + '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "empty if none; concrete root cause requiring author rollback", '
+        + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
+        + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
+        + blocker_schema + '"sources_consulted": [...]}\n\n'
+    )
+
+
+def build_code_audit_prompt(*, env_boundary: str = "", venue: str = "ICML", with_paper: bool = False, file_list: list[str] | None = None, skipped_too_big: list[dict] | None = None, prior_open_issues: list[dict] | None = None, diff_excerpt: str = "") -> str:
+    files_preview = ", ".join((file_list or [])[:40])
+    sk_list = ", ".join(f"{s['path']} ({s['size_mb']} MB)" for s in (skipped_too_big or [])[:15])
+    skipped_clause = f"SKIPPED OVER-SIZE FILES (not in bundle; never assume clean): {sk_list}\n" if sk_list else ""
+    paper_clause = (
+        "\nAlso inspect `paper.tex` in the current directory and verify the code computes exactly what the paper defines (formulas, metric averaging axis/denominator, baseline budgets/settings, splits, seeds, CI calculation); report each mismatch with both code line and paper section.\n"
+        if with_paper else "\nNo paper is provided; evaluate whether the code and result files are scientifically trustworthy on their own.\n"
+    )
+    if prior_open_issues is not None:
+        prior_lines = "\n".join(f"- [{it.get('id', f'C{i}')}] ({it.get('severity')}) {it.get('where')}: {it.get('summary')}" for i, it in enumerate(prior_open_issues, 1)) or "(none)"
+        diff_block = f"\nRecent diff excerpt:\n{diff_excerpt[:8000]}\n" if diff_excerpt else ""
+        return (
+            f"You are performing an INCREMENTAL CODE-AUDIT RE-CHECK for {venue} under `code/`.\n"
+            f"{env_boundary}Available files (first 40): {files_preview}\n{skipped_clause}"
+            f"Prior open critical/major findings to verify:\n{prior_lines}\n{diff_block}{paper_clause}"
+            "Rules: mark each prior ID as `resolved` or `still_open`; raise NEW critical/major issues ONLY in changed code; put any unrelated discoveries in non-blocking `later`.\n"
+            'Return STRICT JSON only:\n{"soundness_5": 1-5, "summary": "...", "resolved_ids": [...], "still_open_ids": [...], '
+            '"issues": [{"id": "C1", "severity": "critical|major|minor", "fix_type": "code|experiment|paper_mismatch", "where": "code/file.py:line", "summary": "...", "pattern": "...", "smoke_assertion": "..."}], '
+            '"later": [{"where": "...", "summary": "..."}], "sources_consulted": [...]}\n'
+        )
+    return (
+        f"You are auditing the experiment code and result files behind an ML paper for {venue} under `code/` in the current directory.\n"
+        f"{env_boundary}Available files (first 40): {files_preview}\n{skipped_clause}"
+        "Check these 11 high-damage failure classes (most damaging first):\n"
+        "1. Leakage (train/test/tuning overlap, future info, full-dataset preprocessing).\n"
+        "2. Unfair comparison (mismatched budgets/tuning/operating points, missing trivial baseline).\n"
+        "3. Metric errors (wrong averaging axis/denominator, dropped failures, best-of-N reported as mean).\n"
+        "4. Statistics (single seed as trend, wrong CI unit, seeds not actually changing runs).\n"
+        "5. Compute/FLOP/param/token accounting asymmetry across methods.\n"
+        "6. Result provenance (hard-coded numbers, stale unreferenced JSONs, self-certified flags instead of recomputation).\n"
+        "7. Silent failures (caught exceptions dropping samples, NaNs->0, asymmetric truncation).\n"
+        "8. Two paths (`--smoke` mocking/skipping full path; diverging reference vs table-generating code).\n"
+        "9. Hidden winning controls (a baseline/control in results beating the presented main method).\n"
+        "10. Method-to-code parity (every equation, module, and hyperparameter described in paper.tex must map to exact code lines; flag missing or differing implementations).\n"
+        "11. Scoring symmetry (verify main method and every baseline pass through identical scoring scripts, metric settings, judge prompts/inputs, and evaluation splits).\n"
+        f"{paper_clause}For every issue include `pattern` (how to grep for the whole class) and `smoke_assertion` (1-line check).\n"
+        'Return STRICT JSON only:\n{"soundness_5": 1-5, "summary": "...", "issues": [{"id": "C1", "severity": "critical|major|minor", "fix_type": "code|experiment|paper_mismatch", "where": "code/file.py:line", "summary": "...", "pattern": "...", "smoke_assertion": "..."}], "sources_consulted": [...]}\n'
+    )
+
+
+def validate_code_audit_payload(parsed: dict | None, *, prior_open: list[dict] | None = None) -> tuple[bool, list[dict], list[str], list[str], list[str], str]:
+    """Validate structured code-audit response schema and persistent prior-blocker set O_{t+1} = (O_t \\ R_t) U N_t."""
+    sev_rank = {"fatal": 0, "critical": 0, "major": 1, "minor": 2}
+    def _strict_ids(raw: Any, field: str) -> tuple[list[str] | None, str]:
+        if raw is None: return [], ""
+        if not isinstance(raw, list): return None, f"malformed `{field}`: expected list of non-blank IDs"
+        out: list[str] = []
+        for x in raw:
+            if not isinstance(x, str) or not x.strip(): return None, f"blank or non-string ID in `{field}`"
+            s = x.strip()
+            if s in out: return None, f"duplicate ID {s!r} in `{field}`"
+            out.append(s)
+        return out, ""
+    prior_ids: list[str] = []
+    for it in (prior_open or []):
+        pid = str(it.get("id") or "").strip() if isinstance(it, dict) else (it.strip() if isinstance(it, str) else "")
+        if not pid: return False, list(prior_open or []), [], [], [], "ambiguous prior blocker with blank ID"
+        if pid in prior_ids: return False, list(prior_open or []), [], list(dict.fromkeys(prior_ids)), [], f"ambiguous duplicate prior blocker ID: {pid!r}"
+        prior_ids.append(pid)
+    def _fail(msg: str) -> tuple[bool, list[dict], list[str], list[str], list[str], str]:
+        return False, list(prior_open or []), [], list(prior_ids), [], msg
+    if not isinstance(parsed, dict): return _fail("missing or non-JSON code-audit response")
+    if "issues" not in parsed or not isinstance(parsed.get("issues"), list): return _fail("incomplete code-audit schema: missing required `issues` list")
+    s5 = parsed.get("soundness_5")
+    if not isinstance(s5, (int, float)) or isinstance(s5, bool) or not (1.0 <= float(s5) <= 5.0): return _fail("incomplete code-audit schema: missing valid numeric `soundness_5` (1-5)")
+    issues, seen_iids = [], set()
+    for idx, it in enumerate(parsed.get("issues") or [], 1):
+        if not isinstance(it, dict) or not str(it.get("summary") or "").strip(): return _fail(f"malformed code-audit issue #{idx}: expected object with non-empty `summary`")
+        if "id" in it and (not isinstance(it.get("id"), str) or not it["id"].strip()): return _fail(f"malformed code-audit issue #{idx}: blank or non-string finding `id`")
+        raw_id = it["id"].strip() if "id" in it else f"C{idx}"
+        if raw_id in seen_iids: return _fail(f"duplicate code-audit finding `id`: {raw_id!r}")
+        seen_iids.add(raw_id)
+        sev = str(it.get("severity") or "major").lower()
+        issues.append({"id": raw_id, "severity": sev if sev in sev_rank else "major", "fix_type": str(it.get("fix_type") or "code"), "where": str(it.get("where") or "").strip(), "summary": str(it.get("summary") or "").strip(), "pattern": str(it.get("pattern") or "").strip(), "smoke_assertion": str(it.get("smoke_assertion") or "").strip()})
+    resolved_ids, r_err = _strict_ids(parsed.get("resolved_ids"), "resolved_ids")
+    if resolved_ids is None: return _fail(r_err)
+    still_open_raw, s_err = _strict_ids(parsed.get("still_open_ids"), "still_open_ids")
+    if still_open_raw is None: return _fail(s_err)
+    overlap = set(resolved_ids) & set(still_open_raw)
+    if overlap: return _fail(f"contradictory blocker ID(s) in both resolved_ids and still_open_ids: {sorted(overlap)}")
+    if prior_ids:
+        unknown_res = [rid for rid in resolved_ids if rid not in set(prior_ids)]
+        if unknown_res: return _fail(f"unknown resolved blocker ID(s) absent from prior open set: {unknown_res}")
+    elif resolved_ids: return _fail(f"resolved_ids provided without prior open blockers: {resolved_ids}")
+    still_open, missing_prior = list(still_open_raw), []
+    accounted = set(resolved_ids) | set(still_open)
+    for pid in prior_ids:
+        if pid not in accounted: missing_prior.append(pid); still_open.append(pid)
+    return True, issues, resolved_ids, still_open, missing_prior, ""
+
+
+PITCH_KEYS = frozenset({"open_problem", "why_prior_fail", "one_change", "lab_bookkeeping", "ready_to_draft"})
+
+
+def validate_pitch_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
+    """Enforce exact 5-key Stage 0 Cold-Advisor pitch schema and strict value types."""
+    def _fail(err: str) -> tuple[bool, dict[str, Any], str]:
+        return False, {"open_problem": "", "why_prior_fail": "unclear", "one_change": "", "lab_bookkeeping": [err], "ready_to_draft": False}, err
+    if not isinstance(parsed, dict): return _fail("pitch response is not a valid JSON object")
+    keys = set(parsed.keys())
+    if keys != PITCH_KEYS: return _fail(f"pitch JSON keys mismatch (missing={sorted(PITCH_KEYS - keys)}, extra={sorted(keys - PITCH_KEYS)})")
+    cleaned: dict[str, Any] = {}
+    for k in ("open_problem", "why_prior_fail", "one_change"):
+        v = parsed.get(k)
+        if not isinstance(v, str) or not v.strip(): return _fail(f"pitch.{k} must be a non-empty string")
+        cleaned[k] = v.strip()
+    lb, rtd = parsed.get("lab_bookkeeping"), parsed.get("ready_to_draft")
+    if not isinstance(lb, list) or not all(isinstance(x, str) for x in lb): return _fail("pitch.lab_bookkeeping must be a list of strings")
+    if type(rtd) is not bool: return _fail("pitch.ready_to_draft must be a boolean")
+    cleaned["lab_bookkeeping"], cleaned["ready_to_draft"] = [x.strip() for x in lb if x.strip()], rtd
+    return True, cleaned, ""
+
+
+def _one_line(val: Any, limit: int | None = None) -> str:
+    s = " ".join(str("" if val is None else val).splitlines()).strip()
+    return s if limit is None else s[:limit]
+
+
+def _as_list(val: Any) -> list[Any]:
+    return list(val) if isinstance(val, list) else ([] if val in (None, "") else [val])
+
+
+def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = None) -> str:
+    """Render a <=20 physical-line chief-editor digest from real panel/pitch/compare/code-audit JSON."""
+    mode = _one_line(payload.get("mode") or ("compare" if payload.get("verdict") else "review"), 32)
+    ok_lbl = "PASS" if payload.get("ok", True) else "FAIL"
+    if mode == "pitch":
+        p = payload.get("pitch") if isinstance(payload.get("pitch"), dict) else {}
+        lines = [f"PITCH_DIGEST [{ok_lbl}] ready_to_draft={_one_line(p.get('ready_to_draft', 'dry_run' if payload.get('dry_run') else '?'), 16)}"]
+        if payload.get("schema_error"): lines.append(f"  schema_error: {_one_line(payload['schema_error'], 160)}")
+        lines.extend(f"  {k}: {_one_line(p[k], 140)}" for k in ("open_problem", "why_prior_fail", "one_change") if p.get(k))
+        lines.extend(f"  [bookkeeping] {_one_line(x, 130)}" for x in _as_list(p.get("lab_bookkeeping"))[:5])
+    else:
+        sb = payload.get("scoreboard") if isinstance(payload.get("scoreboard"), dict) else {}
+        tri = payload.get("triage") if isinstance(payload.get("triage"), dict) else {}
+        subs = payload.get("subscores") if isinstance(payload.get("subscores"), dict) else ({k: sb[k] for k in ("method", "novelty", "exposition") if k in sb} if sb else {})
+        overall = payload.get("consensus_score_6", sb.get("overall_score_6", payload.get("overall_score_6", "?")))
+        hstop = _one_line(payload.get("hard_stop"), 32) if payload.get("hard_stop") else ""
+        hdr = f"REVIEW_DIGEST [{'STOP' if hstop else ok_lbl}] mode={mode} tier={_one_line(payload.get('tier') or sb.get('current_tier') or 'all', 24)}"
+        if payload.get("review_round") is not None: hdr += f" round={_one_line(payload['review_round'], 12)}"
+        if hstop: hdr += f" hard_stop={hstop}"
+        elif mode in ("review", "freeze"): hdr += f" overall={_one_line(overall, 12)}/6 (method={_one_line(subs.get('method', '?'), 12)} novelty={_one_line(subs.get('novelty', '?'), 12)} exposition={_one_line(subs.get('exposition', '?'), 12)})"
+        elif mode == "compare": hdr += f" verdict={_one_line(payload.get('verdict', '?'), 40)}"
+        elif "code-audit" in mode: hdr += f" clean={_one_line(payload.get('clean', '?'), 12)} blocking={_one_line(payload.get('blocking_count', 0), 12)}"
+        lines = [hdr]
+        esc = sb.get("escalation_needed")
+        meta = [f"{k}={_one_line(v, 48)}" for k, v in (("hard_stop", hstop or None), ("recommended_track", payload.get("recommended_track") or tri.get("recommended_track")), ("ai_slop_risk", tri.get("ai_slop_risk") or payload.get("ai_slop_risk")), ("escalation", esc if esc not in (None, "", "none") else None)) if v not in (None, "")]
+        if meta: lines.append("GATES " + " ".join(meta))
+        if payload.get("message"): lines.append(f"  ACTION: {_one_line(payload['message'], 220)}")
+        raw_blk = _as_list(tri.get("evidence_blockers")) + _as_list(tri.get("prose_blockers")) or _as_list(payload.get("issues")) or _as_list(payload.get("blockers"))
+        for it in raw_blk[:5]:
+            lines.append(f"  [{_one_line(it.get('severity') or 'major', 16)}/{_one_line(it.get('kind') or it.get('fix_type') or 'review', 20)}] {_one_line(it.get('location') or it.get('where') or '-', 48)}: {_one_line(it.get('issue') or it.get('summary') or '', 95)}" if isinstance(it, dict) else f"  - {_one_line(it, 130)}")
+        if len(raw_blk) > 5: lines.append(f"  ... +{len(raw_blk) - 5} more item(s) in full report")
+    footer = f"FULL_REPORT: {_one_line(out_dir)}" if out_dir is not None else None
+    phys = [ln for row in lines for ln in (row.splitlines() or [""])][: (19 if footer else 20)]
+    if footer: phys.append(footer)
+    return "\n".join(phys[:20]) + "\n"

@@ -23,7 +23,6 @@ for sub in (
         sys.path.insert(0, str(sub))
 
 import dispatch_gpt  # noqa: E402
-import joint_figure_audit as jfa  # noqa: E402
 import latex_text  # noqa: E402
 import manuscript_formal as mf  # noqa: E402
 import program  # noqa: E402
@@ -56,19 +55,9 @@ def _fake_peer_runner(payload: dict | str, *, rc: int = 0, stderr: str = "", see
 
 
 def test_p0a_metric_pairing_bindings_coverage_code_audit_conservation_and_rollback(tmp_path: Path) -> None:
-    # 1. Bidirectional % check & clause-paired metric/value check + auto-discover non-dict manifest rejection
+    # 1. Bidirectional % check
     assert latex_text.match_numeric_token_in_text("2.5", "Accuracy is 2.5%.") is False
     assert latex_text.match_numeric_token_in_text("2.5%", "Accuracy is 2.5%.") is True
-    r_pair = jfa.check_manifest_prose_sync(
-        {"headline_numbers": [{"label": "psnr", "metric": "PSNR", "value": 2.5}]},
-        "PSNR=31.0, BLEU=2.5.",
-    )
-    assert r_pair["ok"] is False and any("MANIFEST_METRIC_DRIFT" in e for e in r_pair["errors"])
-    mp = tmp_path / "p_auto"
-    mp.mkdir()
-    (mp / "main.tex").write_text("\\section{Intro}\nPSNR is 31.0.\n", encoding="utf-8")
-    (mp / "figure_manifest.json").write_text(json.dumps(["bad_entry"]), encoding="utf-8")
-    assert jfa.check_paper_manifests(mp)["ok"] is False
 
     # 2. Empty binding {} rejected & value mismatch caught in prose
     bp = tmp_path / "p_bind"
@@ -350,18 +339,7 @@ def test_round4_all_seven_counterexamples(tmp_path: Path, monkeypatch) -> None:
     res3 = rp.run_code_audit([cdir], out_dir=r3_after, recheck_from=r2_miss / "code_audit_summary.json", runner=_fake_peer_runner({"soundness_5": 5.0, "issues": []}))
     assert res3["ok"] is False and res3["clean"] is False and res3["blocking_count"] >= 1
 
-    # 2. P0-A decimal sentence period split (`PSNR=31.0. BLEU=2.5.`) AND `vs` shared-metric preservation + protocol coverage
-    r_dot = jfa.check_manifest_prose_sync(
-        {"headline_numbers": [{"label": "psnr", "metric": "PSNR", "value": 2.5}]},
-        "PSNR=31.0. BLEU=2.5.",
-    )
-    assert r_dot["ok"] is False and any("MANIFEST_METRIC_DRIFT" in e for e in r_dot["errors"])
-    r_vs = jfa.check_manifest_prose_sync(
-        {"headline_numbers": [{"label": "ours", "metric": "Accuracy", "value": "100.0%"}, {"label": "base", "metric": "Accuracy", "value": "5.5%"}]},
-        "Lifts accuracy to 100.0% vs 5.5% baseline.",
-    )
-    assert r_vs["ok"] is True
-
+    # 2. P0-A protocol coverage check
     cp = tmp_path / "p_cov4"
     cp.mkdir()
     (cp / "main.tex").write_text("\\section{Results}\nM1 on D1 under P2 achieves 90.0.\n", encoding="utf-8")
@@ -468,14 +446,8 @@ def test_round5_four_counterexamples(tmp_path: Path) -> None:
     re_emp = rp.run_code_audit([cdir], out_dir=r3_empty, recheck_from=empty_f, runner=_fake_peer_runner({"soundness_5": 5.0, "summary": "ok", "issues": []}))
     assert re_emp["ok"] is False and re_emp["clean"] is False and re_emp["blocking_count"] >= 1
 
-    # 2. P0-A: mismatched pairs rejected (3/3) AND all valid pairs accepted (6/6); cross-sentence protocol borrow rejected
+    # 2. P0-A: mismatched pairs rejected & valid pairs accepted in algebraic claims; cross-sentence protocol borrow rejected
     for prose in ("PSNR=31.0 vs BLEU=2.5.", "PSNR=31.0 (BLEU=2.5).", "PSNR is 31.0 vs BLEU is 2.5."):
-        rr_bad = jfa.check_manifest_prose_sync({"headline_numbers": [{"label": "p", "metric": "PSNR", "value": 2.5}]}, prose)
-        assert rr_bad["ok"] is False and any("MANIFEST_METRIC_DRIFT" in e for e in rr_bad["errors"]), prose
-        rr_psnr = jfa.check_manifest_prose_sync({"headline_numbers": [{"label": "p", "metric": "PSNR", "value": 31.0}]}, prose)
-        assert rr_psnr["ok"] is True, f"valid PSNR=31.0 rejected on {prose}: {rr_psnr}"
-        rr_bleu = jfa.check_manifest_prose_sync({"headline_numbers": [{"label": "b", "metric": "BLEU", "value": 2.5}]}, prose)
-        assert rr_bleu["ok"] is True, f"valid BLEU=2.5 rejected on {prose}: {rr_bleu}"
         assert mf.check_algebraic_claims(prose, [{"method": "", "metric": "PSNR", "value": 31.0}, {"method": "", "metric": "BLEU", "value": 2.5}]) == []
         assert len(mf.check_algebraic_claims(prose, [{"method": "", "metric": "PSNR", "value": 2.5}])) == 1
     cp5 = tmp_path / "p_cov5"

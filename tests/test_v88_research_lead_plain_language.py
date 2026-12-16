@@ -107,15 +107,16 @@ def test_plain_check_prose_and_chat_positive_and_negative(tmp_path: Path):
     ok_p = pc.check_prose(clean_prose)
     assert ok_p["finding_count"] == 0, ok_p
 
-    # Negative prose: machine-draft habits + sense clash + coined hyphenation
+    # Negative prose: unsupported significance + evasive spin + long-run rhythm
+    long_sent = "Moreover, " + " ".join(["token"] * 33) + "."
     bad_prose = (
-        "Every arm beats the baseline, so we claim this headline sweep stays stable. "
-        "Against prior work, the latter pays a one-time cost and relies on seed noise "
-        "with a score-locked, share-aware regime (Appendix~\\ref{app:a})."
+        "Our method significantly outperforms every baseline on Benchmark X. "
+        "On Benchmark Y, the score is slightly lower yet competitive, showing negligible degradation. "
+        + " ".join([long_sent] * 3)
     )
     bad_p = pc.check_prose(bad_prose)
     codes = {f["code"] for f in bad_p["findings"]}
-    for expected in ("H01-so-clause", "H02-every", "H03-motion-verb", "H04-against-compare", "H05-coined-label", "H08-bare-appendix", "H24-latter-former", "CLASH-X-AWARE", "CLASH-X-LOCKED", "CLASH-SEED-NOISE"):
+    for expected in ("RHET-UNSUPPORTED-SIGNIFICANT", "RHET-EVASIVE-SPIN", "RHYTHM-LONG-RUN"):
         assert expected in codes, (expected, codes)
 
     # Positive chat: short plain-language update triggers 0 findings
@@ -152,8 +153,12 @@ def test_brief_reminder_and_broken_subroute_anchor_mutation(tmp_path: Path):
     (proj / "GOAL.md").write_text("# Demo Goal\nVerify clean scaling behavior.\n", encoding="utf-8")
     prof_file = tmp_path / "profile.json"
     prof_file.write_text("{}", encoding="utf-8")
-    brief = experience_brief.build_brief(proj, prompt="check status", profile_path=prof_file)
-    assert "大白话" in brief
+    brief_default = experience_brief.build_brief(proj, prompt="check status", profile_path=prof_file)
+    assert "常驻大白话底线" not in brief_default
+    prof_custom = tmp_path / "profile_custom.json"
+    prof_custom.write_text(json.dumps({"brief_reminder": "Custom explicit reminder."}), encoding="utf-8")
+    brief_custom = experience_brief.build_brief(proj, prompt="check status", profile_path=prof_custom)
+    assert "Custom explicit reminder." in brief_custom
 
     # Negative mutation: broken subroute anchor fails check_repo_skill_contracts
     bad_repo = tmp_path / "bad_repo"
