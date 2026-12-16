@@ -150,6 +150,10 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         stall_info = dsp.check_stall_history(_read_jsonl(ledger_path))
         if stall_info.get("flagged"):
             defects.append(f"Tuning stall detected on `{stall_info['family']}` (span={stall_info['span']}, runs={stall_info['run']})")
+        if stall_info.get("boomerang"):
+            advisories.append(
+                f"ASYMMETRIC_PATIENCE_CHECK: `{stall_info['family']}` shows limited change on comparable evals after a 1-shot `{stall_info['challenger']}` attempt; verify valid falsification vs engineering blocker."
+            )
 
     if goal_path.is_file():
         gtxt = goal_path.read_text(encoding="utf-8-sig", errors="replace")

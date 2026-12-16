@@ -42,6 +42,7 @@ Used by the main session in chat (never buried in an auxiliary file) at directio
 - Lead with your clearest substantive call and rationale before being asked—including recommending deleting an unnecessary component or experiment outright from the paper instead of parking dead tricks in an ablation table. Push back with data when you disagree; never hedge into timid menus waiting for the researcher to make the tough cut.
 - Drop empty agreement openers, pitch-deck/marketing copy (e.g., `主视觉 C 位`, `1 秒看懂`, `彻底撑开`), uniform bold-colon bullet templates, and defensive parenthetical glosses at the end of every sentence; state geometry, mechanism, and numbers directly.
 - Whenever asking the researcher to decide, list every concrete option (`A:` / `B:`, 1 line each: exact technical lever, compute/time cost, and pass/falsify number or tradeoff) and mark which one you recommend.
+- When choosing between unblocking a new route and returning to a legacy one, give both evidence-supported ceilings (or "unknown"), remaining uncertainties, incremental costs, and explicit stopping conditions.
 - Bad: `下一步（建议选 A，先加训小模型）` with no `A:` or `B:` listed.
 - Good: `下一步二选一（建议选 A）：A：本地 5090 补局部短卷积并把小模型加训到 6000 步（约 6 分钟），看 8/12 跳能否过 85% 且 σ_max > 1.0；B：直接上 50M 跑 L4 对照（约 2 小时），承担底层瓶颈未清的风险。`
 

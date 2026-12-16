@@ -13,8 +13,14 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import program_calibration as _cal  # noqa: E402
 
 FOUR_STATE_OUTCOMES = ("confirmed", "falsified", "unproven", "out_of_domain")
+VALID_EVAL_STAGES = _cal.VALID_EVAL_STAGES
 WORK_STATUSES = ("open", "active", "blocked", "retired")
 LEGACY_STATUS_MAP = {
     "proved": "confirmed",
@@ -103,6 +109,7 @@ def rollup_propositions(prog: dict) -> dict:
             })
 
     parent_rollups: dict[str, str] = {}
+    isolation_blocked_parents: list[str] = []
 
     def _eff_state(pid: str, seen: set[str]) -> str:
         if pid in parent_rollups:
@@ -115,7 +122,12 @@ def rollup_propositions(prog: dict) -> dict:
         if not ch_states:
             return normalize_status((by_id.get(pid) or {}).get("status"))
         if ch_states == {"confirmed"}:
-            res_st = "confirmed"
+            if _cal.is_isolation_only_parent(by_id.get(pid) or {}, [by_id[c] for c in ch if c in by_id]):
+                res_st = "unproven"
+                if pid not in isolation_blocked_parents:
+                    isolation_blocked_parents.append(pid)
+            else:
+                res_st = "confirmed"
         elif "falsified" in ch_states and not (ch_states & {"open", "active", "unproven"}):
             res_st = "falsified"
         elif "unproven" in ch_states or ("confirmed" in ch_states and (ch_states & {"open", "active"})):
@@ -132,6 +144,19 @@ def rollup_propositions(prog: dict) -> dict:
     for pid in sorted(children):
         if children[pid]:
             _eff_state(pid, set())
+
+    unproven_by_id = {u["id"]: u for u in unproven_nodes}
+    for pid in isolation_blocked_parents:
+        entry = {
+            "id": pid,
+            "reason": "mechanism_isolation_pending_integration",
+            "next_probe": str((by_id.get(pid) or {}).get("next_probe") or "run matched blind system_integration evaluation"),
+        }
+        if pid in unproven_by_id:
+            unproven_by_id[pid].update(entry)
+        else:
+            unproven_nodes.append(entry)
+            unproven_by_id[pid] = entry
 
     for pid, pr in by_id.items():
         norm_st = normalize_status(pr.get("status"))
@@ -261,6 +286,8 @@ def check_program(path: Path, *, root: Path | None = None) -> dict:
                 ev_items.append(raw_ev_field.strip())
             if norm_st in ("confirmed", "falsified") and not (ev_items or pr.get("result") or pr.get("claims")):
                 errors.append(f"{pid}: status={raw_st} requires non-empty `evidence`, `result`, or `claims`")
+            if norm_st in ("confirmed", "falsified") and _cal.has_degraded_marker(pr):
+                errors.append(f"{pid}: status={raw_st} cannot be confirmed/falsified under degraded_fallback/degraded_from")
             for ev_s in ev_items:
                 if _looks_like_file_ref(ev_s):
                     ep = Path(ev_s)
@@ -329,78 +356,28 @@ def calibrate_result(
     underpowered: bool = False,
     causal_probe_ran: bool = True,
     baseline_compared: bool = True,
+    run_spec: Path | dict | None = None,
+    degraded_fallback: bool = False,
+    degraded_from: str = "",
+    unmatched_stabilizers: bool = False,
+    stage: str = "",
 ) -> dict:
-    """Non-blocking diagnostic calibrator mapping raw observations to strict four-state outcomes.
-
-    Separates observation completeness from falsification so untested/underpowered runs are never
-    misclassified as falsified.
-    """
-    missing_diag: list[str] = []
-    if not causal_probe_ran:
-        missing_diag.append("causal_attribution_probe")
-    if not baseline_compared:
-        missing_diag.append("matched_baseline_comparison")
-
-    if not in_target_domain:
-        return {
-            "ok": True,
-            "status": "out_of_domain",
-            "positive_signal": False,
-            "unproven_reason": None,
-            "missing_diagnostics": missing_diag,
-            "claim_ceiling": "boundary_finding_only",
-            "control_action": "switch_benchmark_or_boundary",
-        }
-    if hit_falsify_line and not ci_crosses_zero and not underpowered:
-        return {
-            "ok": True,
-            "status": "falsified",
-            "positive_signal": False,
-            "unproven_reason": None,
-            "missing_diagnostics": missing_diag,
-            "claim_ceiling": "falsified_record_dead_end",
-            "control_action": "prune_and_split_alternative",
-        }
-    if ci_crosses_zero or underpowered or met_pass_line is None:
-        reason = "underpowered" if (ci_crosses_zero or underpowered) else "untested"
-        return {
-            "ok": True,
-            "status": "unproven",
-            "positive_signal": bool(met_pass_line),
-            "unproven_reason": reason,
-            "missing_diagnostics": missing_diag,
-            "claim_ceiling": "inconclusive_no_verdict",
-            "control_action": "run_minimal_diagnostic_probe",
-        }
-    if met_pass_line:
-        if not missing_diag:
-            return {
-                "ok": True,
-                "status": "confirmed",
-                "positive_signal": True,
-                "unproven_reason": None,
-                "missing_diagnostics": [],
-                "claim_ceiling": "full_causal_claim",
-                "control_action": "lock_asset_and_rollup",
-            }
-        return {
-            "ok": True,
-            "status": "unproven",
-            "positive_signal": True,
-            "unproven_reason": "untested",
-            "missing_diagnostics": missing_diag,
-            "claim_ceiling": "preliminary_signal_pending_attribution",
-            "control_action": "run_minimal_diagnostic_probe",
-        }
-    return {
-        "ok": True,
-        "status": "unproven",
-        "positive_signal": False,
-        "unproven_reason": "neither_pass_nor_falsify_line_crossed",
-        "missing_diagnostics": missing_diag,
-        "claim_ceiling": "no_directional_claim",
-        "control_action": "run_minimal_diagnostic_probe",
-    }
+    """Non-blocking diagnostic calibrator mapping raw observations and sealed spec metadata to four-state outcomes."""
+    return _cal.calibrate_result_impl(
+        met_pass_line=met_pass_line,
+        hit_falsify_line=hit_falsify_line,
+        in_target_domain=in_target_domain,
+        ci_crosses_zero=ci_crosses_zero,
+        underpowered=underpowered,
+        causal_probe_ran=causal_probe_ran,
+        baseline_compared=baseline_compared,
+        run_spec=run_spec,
+        verify_fn=verify_run_spec,
+        degraded_fallback=degraded_fallback,
+        degraded_from=degraded_from,
+        unmatched_stabilizers=unmatched_stabilizers,
+        stage=stage,
+    )
 
 
 def _git_head_info(repo_root: Path) -> tuple[str, bool]:
@@ -445,6 +422,8 @@ def seal_run_spec(
     goal_link: str = "",
     intent: str = "ceiling_lift",
     expected_lift: str = "",
+    degraded_from: str = "",
+    stage: str = "",
     force: bool = False,
 ) -> dict:
     """Write an immutable pre-run contract (`run_spec.sealed.json` + SHA-256), refusing silent overwrite unless `force=True`."""
@@ -453,6 +432,8 @@ def seal_run_spec(
     eff_intent = (intent or "ceiling_lift").strip().lower()
     if eff_intent not in VALID_RUN_INTENTS:
         raise ValueError(f"invalid intent {intent!r}; expected one of {VALID_RUN_INTENTS}")
+    eff_stage = _cal.normalize_eval_stage(stage)
+    eff_degraded_from = str(degraded_from or "").strip()
     spec_path = out_dir / "run_spec.sealed.json"
     sha_path = out_dir / "run_spec.sealed.json.sha256"
     root = (repo_root or Path.cwd()).resolve()
@@ -476,6 +457,10 @@ def seal_run_spec(
         "intent": eff_intent,
         "expected_lift": expected_lift.strip(),
     }
+    if eff_degraded_from:
+        payload["degraded_from"] = eff_degraded_from
+    if eff_stage:
+        payload["stage"] = eff_stage
     blob = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -886,6 +871,8 @@ def main(argv: list[str] | None = None) -> int:
     p_seal.add_argument("--goal-link", default="", help="GOAL.md criterion/clause this run directly advances")
     p_seal.add_argument("--intent", choices=VALID_RUN_INTENTS, default="ceiling_lift", help="Run intent: ceiling_lift, diagnostic, or defensive_fix")
     p_seal.add_argument("--expected-lift", default="", help="What advances GOAL.md if this run passes 100%")
+    p_seal.add_argument("--degraded-from", default="", help="Intended target/paradigm when run falls back to a legacy boundary")
+    p_seal.add_argument("--stage", choices=VALID_EVAL_STAGES, default="", help="Evaluation stage: mechanism_isolation or system_integration")
 
     p_align = sub.add_parser("align", help="Check north-star alignment, detect proxy drift, and surface formal Goal Revision Proposals.")
     p_align.add_argument("program", type=Path)
@@ -904,6 +891,11 @@ def main(argv: list[str] | None = None) -> int:
     p_cal.add_argument("--underpowered", action="store_true")
     p_cal.add_argument("--no-causal-probe", action="store_true")
     p_cal.add_argument("--no-baseline", action="store_true")
+    p_cal.add_argument("--run-spec", type=Path, default=None, help="Optional sealed run_spec.sealed.json (or run dir)")
+    p_cal.add_argument("--degraded-fallback", action="store_true", help="Mark execution as degraded fallback to legacy boundary")
+    p_cal.add_argument("--degraded-from", default="", help="Intended target/paradigm when execution degraded")
+    p_cal.add_argument("--unmatched-stabilizers", action="store_true", help="Unrelated stabilizers differed across comparison")
+    p_cal.add_argument("--stage", choices=VALID_EVAL_STAGES, default="", help="Evaluation stage: mechanism_isolation or system_integration")
 
     p_frz = sub.add_parser("freeze")
     p_frz.add_argument("plan", type=Path)
@@ -930,6 +922,7 @@ def main(argv: list[str] | None = None) -> int:
             falsify_line=args.falsify_line, command=args.command, repo_root=args.repo_root,
             proofline_ratio=args.proofline_ratio, eval_files=args.eval_file or None,
             goal_link=args.goal_link, intent=args.intent, expected_lift=args.expected_lift,
+            degraded_from=args.degraded_from, stage=args.stage,
         )
     elif args.cmd == "align":
         res = align_program(args.program, goal_path=args.goal, runs_dir=args.runs_dir, drift_window=args.drift_window)
@@ -937,11 +930,17 @@ def main(argv: list[str] | None = None) -> int:
         res = verify_run_spec(args.target)
     elif args.cmd == "calibrate":
         mp = None if args.met_pass_line == "unknown" else (args.met_pass_line == "true")
-        res = calibrate_result(
-            met_pass_line=mp, hit_falsify_line=args.hit_falsify_line, in_target_domain=not args.out_of_domain,
-            ci_crosses_zero=args.ci_crosses_zero, underpowered=args.underpowered,
-            causal_probe_ran=not args.no_causal_probe, baseline_compared=not args.no_baseline,
-        )
+        try:
+            res = calibrate_result(
+                met_pass_line=mp, hit_falsify_line=args.hit_falsify_line, in_target_domain=not args.out_of_domain,
+                ci_crosses_zero=args.ci_crosses_zero, underpowered=args.underpowered,
+                causal_probe_ran=not args.no_causal_probe, baseline_compared=not args.no_baseline,
+                run_spec=args.run_spec, degraded_fallback=args.degraded_fallback,
+                degraded_from=args.degraded_from, unmatched_stabilizers=args.unmatched_stabilizers,
+                stage=args.stage,
+            )
+        except ValueError as exc:
+            res = {"ok": False, "errors": [str(exc)]}
     elif args.cmd == "freeze":
         res = freeze_handoff(args.plan, args.out)
     elif args.cmd == "verify":
