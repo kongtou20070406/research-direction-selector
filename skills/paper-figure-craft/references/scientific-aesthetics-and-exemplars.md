@@ -15,7 +15,7 @@ Passing physical defect checks (`0` overlaps, `0` clips, `0` stickers) only guar
 2. **Pre-Attentive Figure-Ground & Value-Saturation Hierarchy (Wong / Christiansen)**:
    - Never render context, baselines, and focal mechanisms at equal saturation or stroke weight.
    - Push background meshes, reference surfaces, and competing baselines into low-saturation cool neutrals (`alpha 0.15–0.35`, thin strokes `0.25–0.45 pt`).
-   - Reserve high chroma and crisp luminance contrast strictly for **1 focal trajectory, mechanism, or failure boundary** (`1.4–2.4 pt` bold stroke). Test on `squint.png` (`1.2 mm` blur): the primary contrast must remain legible when fine text disappears.
+   - Reserve high chroma and crisp luminance contrast strictly for **1 focal trajectory, mechanism, or failure boundary** (`1.4–2.4 pt` bold stroke). Squint at thumbnail size: the primary contrast must remain legible when fine text disappears.
 3. **Earned Materiality & Spatial Depth (Rougier / *Nature*)**:
    - Flat rectangles with uniform fills and `1 px` black borders read immediately as machine-generated diagrams.
    - **3D Data & Manifolds (Matplotlib)**: Apply directional `LightSource` shading (`shade_surface_3d()` + `style_3d_manifold_axes()` in `templates/mpl_nature_style.py`), subtle surface translucency (`alpha=0.72–0.85`), hairline structural mesh (`0.3–0.4 pt`), and **orthogonal projection drop-lines** onto the base plane so off-manifold height is readable without prose. Keep the 3D surface mesh `rasterized=True` (`dpi=450`) while rendering ALL axes, trajectories, markers, and labels as crisp vector paths.
@@ -41,7 +41,7 @@ Passing physical defect checks (`0` overlaps, `0` clips, `0` stickers) only guar
 
 ## Pre-Draw Eye-Flow Contract
 
-Declare one gaze path in `figure_manifest.json` before composing multi-panel or mechanism figures:
+Declare one gaze path in your 5-line chat storyboard before composing multi-panel or mechanism figures:
 
 | `eye_flow` | Required center geometry |
 |---|---|

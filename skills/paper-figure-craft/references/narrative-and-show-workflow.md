@@ -11,7 +11,7 @@
 
 ## Stage 0–1: Storyboard, Figure-1 Payoff & Caption-First Spec
 
-- **`FIGURE_STORYBOARD.md` (Stage 0)**: Assign each figure **one** primary claim, `1–2` reviewer doubts its geometry eliminates, one color card from [palettes-and-typography.md](palettes-and-typography.md), and bound data (`RESULTS.json` / `numbers/<fig>.json`).
+- **5-Line Conceptual Storyboard (Stage 0, 30s chat approval)**: Before coding any figure, propose 5 lines directly in chat—(1) one-sentence takeaway, (2) geometric hero / medium, (3) eye-flow path, (4) `<=6` direct labels, (5) explicit omissions—plus one color card from [palettes-and-typography.md](palettes-and-typography.md) and bound data (`RESULTS.json` / `numbers/<fig>.json`). No JSON manifest file required.
 - **Figure 1 Default = Composite Payoff**: Across recent NeurIPS/ICLR/ICML/ACL award papers, `8/9` Figure 1s show a decisive empirical result (`5/9` pair a compact mechanism or real example panel with the result panel) and `0/9` are pure boxes-and-arrows pipelines. Put full architecture schematics in §3 unless Figure 1 pairs a compact mechanism contrast with the headline payoff (`templates/html_composite_payoff.html`).
 - **Archetype & Height (`fig_spec.md <= 24` lines)**:
   - **Type I (Mechanism / Training Topology)**: Object-first—show tensors, routing, trajectories, timeline strips, and stop-gradient cuts in action.
@@ -39,16 +39,15 @@ Before coding any Type I figure, write a **Topology Contract** matching `forward
   2. **Zero PDF rasterizers (keep native vector depth)**: Ban SVG `<pattern>` (use `<clipPath>` + parallel `<line>` elements), HTML CSS group `opacity < 1`, `box-shadow`, `text-shadow`, and `filter`—all force Chromium Skia to emit raster `/Image` streams. Native SVG `fill-opacity`/`stroke-opacity` and vector `<linearGradient>`/`<radialGradient>` remain pure vectors and are encouraged for subtle figure-ground depth (see [scientific-aesthetics-and-exemplars.md](scientific-aesthetics-and-exemplars.md)).
   3. **Zero Type-3 bitmap fonts**: Ban SVG `paint-order: stroke` on `<text>`; put a solid white `<rect>` behind labels crossing lines (tag `data-rds-halo="1"`).
   4. **Zero raw code identifiers or ASCII math**: Replace `W_kv`, `L_CE`, `grad_accum`, `<=`, `->` with typeset italic serif math (`<tspan class="m">` / `--katex`) or concise English nouns.
-  5. **Visual cleanliness**: `0` text/KPI stickers inside RGB frames, `<= 1` legend (prefer direct labels or a frameless bottom swatch bar), `0` decorative icons/emojis/shadows/card-in-card nesting, `<= 3` hue families, white ground (`>= 72%` white on clean schematics).
+  5. **Visual cleanliness**: `0` text/KPI stickers inside RGB frames, `<= 1` legend (prefer direct labels or a frameless bottom swatch bar), `0` decorative icons/emojis/shadows/card-in-card nesting, restrained palette.
 - **Type II / III -> Matplotlib (`templates/mpl_nature_style.py`)**: `pdf.fonttype=42`, `save_clean_pdf()` overlap assertion, never `DejaVu Sans`, pure `#000000` ink, one card from [palettes-and-typography.md](palettes-and-typography.md). For 3D physical manifolds or spatial surfaces, preserve the 3D Hero with `shade_surface_3d()` + `style_3d_manifold_axes()` (`rasterized=True, dpi=450` on the shaded surface only; vector axes, drop-lines, trajectories, and text) rather than flattening into 2D curves.
 
-## Stage 4: Closed Loop (`v1 -> v2 -> v3`, Stop Early Once Clean)
+## Stage 4: Closed Loop & 2-Reject Visual Circuit Breaker
 
-1. **`v1 -> v2` (Deterministic Gate)**: Pass `render_html_svg.py` (`0` probe issues: overflow, `getScreenCTM()` font floor, `text_on_mark`, `text_overlap`, raster/Type-3) and `audit_figure_taste.py <img.png> --source <src> --views <dir>` until `blocking_issues == []` ([criteria](taste-rubric-and-benchmarks.md)).
-2. **`v2 -> v3` (Subtractive Visual Sign-Off)**: Inspect the passing PNG together with `squint.png` (`1.2 mm` blur: does the primary series establish immediate visual hierarchy?) and `panel_*.png` crops (`Model="flash"` if context `>= 150k`); remove remaining clutter and stop once clean.
+1. **`v1 -> v2` (Deterministic Gate)**: Pass `render_html_svg.py` (`0` probe issues: overflow, `getScreenCTM()` font floor, `text_on_mark`, `text_overlap`, raster/Type-3) and `audit_figure_taste.py <img.png> --source <src>` until `blocking_issues == []` ([criteria](taste-rubric-and-benchmarks.md)).
+2. **`v2 -> v3` (Subtractive Visual Sign-Off)**: Inspect the passing PNG (and `rds fig set` contact sheet across figures; use `Model="flash"` if context `>= 150k`); remove remaining clutter and stop once clean.
+3. **2-Reject Visual Circuit Breaker**: If a figure gets 2 human rejections, stop tweaking palettes, line widths, or margins—step back in chat and reset the composition or medium before writing another script.
 
 ## Pre-Draw Eye-Flow Planning
 
-For multi-panel and mechanism figures, record `eye_flow` and `reading_path` (`entry -> mechanism -> payoff`) in `figure_manifest.json` before drawing. The 0-token gate (`FIG-EYEFLOW-ORDER`, `FIG-EYEFLOW-UNDECLARED`) checks panel-label order against bounding-box centers without inferring narrative quality.
-
-Use `ltr` for a horizontal causal chain, `ttb` for column-major evidence, `z_pattern` for row-major comparisons, and `hero_left_stack_right` for a dominant left hero with stacked supporting panels. Primary arrows follow this path; feedback loops stay visually subordinate and never cut backward through the primary focal sequence.
+Declare one gaze path in your 5-line chat storyboard (`entry -> mechanism -> payoff`): `ltr` for a horizontal causal chain, `ttb` for column-major evidence, `z_pattern` for row-major comparisons, and `hero_left_stack_right` for a dominant left hero with stacked supporting panels. Primary arrows follow this path; feedback loops stay visually subordinate and never cut backward through the primary focal sequence.

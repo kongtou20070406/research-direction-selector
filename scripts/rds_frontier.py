@@ -19,13 +19,8 @@ import datetime as _dt
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -370,6 +365,10 @@ def _parse_paper_search_output(raw: str) -> list[dict[str, Any]]:
 
 def fetch_arxiv_recent(query: str, *, days: int = 90, max_results: int = 10, timeout: int = 20) -> list[dict[str, Any]]:
     """Zero-dependency stdlib arXiv Atom API fallback returning recent papers sorted by submittedDate."""
+    import urllib.parse
+    import urllib.request
+    import xml.etree.ElementTree as ET
+
     cutoff = _dt.date.today() - _dt.timedelta(days=max(1, days))
     words = [w for w in re.findall(r"[A-Za-z0-9_-]+", query or "") if len(w) >= 2][:6]
     q_expr = "+AND+".join(f"all:{urllib.parse.quote(w)}" for w in words) if words else f"all:{urllib.parse.quote(query)}"
@@ -438,6 +437,9 @@ def scan_external_frontier(
             except (OSError, subprocess.SubprocessError) as exc:
                 error = str(exc)
         if not papers:
+            import urllib.error
+            import xml.etree.ElementTree as ET
+
             try:
                 papers = fetch_arxiv_recent(query, days=days, max_results=max_papers)
                 backend = "arxiv_stdlib"
@@ -481,6 +483,8 @@ def _recent_colab_events(hours: int = 48, *, hub_home: Path | None = None) -> li
     db_path = base / "hub.db"
     if not db_path.is_file():
         return []
+    import sqlite3
+
     cutoff = (_dt.datetime.now() - _dt.timedelta(hours=max(1, hours))).strftime("%Y-%m-%d %H:%M")
     out: list[dict[str, Any]] = []
     try:
@@ -538,6 +542,7 @@ def build_timeline(
     frontier_days: int = 90,
     limit: int = 12,
     hub_home: Path | None = None,
+    include_artifacts: bool = True,
 ) -> dict[str, Any]:
     """Zero-token chronological rollup combining external frontier papers, explicit pivots, fresh artifacts, and Colab jobs."""
     root = Path(project_root).expanduser().resolve() if project_root is not None else None
@@ -561,7 +566,7 @@ def build_timeline(
             summary = f"[{tag}] {f.get('id')} {f.get('title')} — {f.get('finding')}"
             events.append({"ts": f"{fdate or rec} 00:00", "source": "external_frontier", "track": str(f.get("track") or "global"), "kind": "paper", "summary": summary[:220], "ref": str(f.get("url") or f.get("id") or "")})
 
-    if root is not None and root.is_dir():
+    if include_artifacts and root is not None and root.is_dir():
         fr = rds_freshness.scan_freshness(root, profile=profile, lag_hours=0.0, max_newer=6)
         for a in fr.get("newer_artifacts") or []:
             iso = str(a.get("mtime_iso") or "")

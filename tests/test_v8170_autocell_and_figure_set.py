@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """v8.17.0 positive & negative mutation tests for:
 1. Auto-cell 2-pass `[data-mpl]` measurement (`render_html_svg.parse_mpl_cells`, `compose_hybrid_figure.figure_for_cell`, `inline_data_mpl_divs`).
-2. Caption word-budget guard (`CAPTION_TOO_LONG`), `self_explanatory < 80` & `action=redraw` blocking, and `contact_sheet.png` figure-set review (`rds fig set`).
+2. `contact_sheet.png` figure-set assembly (`rds fig set` -> `audit_figure_taste.py:build_contact_sheet`).
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ for _p in (ROOT, ROOT / "scripts", ROOT / "skills" / "paper-figure-craft" / "scr
         sys.path.insert(0, str(_p))
 
 import compose_hybrid_figure as chf  # noqa: E402
-import joint_figure_audit as jfa  # noqa: E402
 import rds_cli  # noqa: E402
 import render_html_svg as rhs  # noqa: E402
 
@@ -51,63 +50,15 @@ def test_parse_mpl_cells_figure_for_cell_and_inline_data_mpl(tmp_path: Path):
     assert 'id="c0"' not in inlined
 
 
-def test_caption_budget_self_explanatory_redraw_and_contact_sheet(tmp_path: Path, monkeypatch):
-    # 1. Caption budget guard: <=60 words passes, 75 words warns
-    short_tex = r"\caption{Matrix stepping lifts 10-hop accuracy from 5.5\% to 100.0\% ($n=256$).}"
-    assert jfa.check_caption_budget(short_tex, max_words=60) == []
-    long_cap = r"\caption{" + " ".join(["word"] * 75) + "}"
-    warns = jfa.check_caption_budget(long_cap, max_words=60)
-    assert len(warns) == 1 and "CAPTION_TOO_LONG" in warns[0]
-
-    # 2. Contact sheet generation + offline `rds fig set`
+def test_rds_fig_set_contact_sheet(tmp_path: Path):
     im1, im2 = tmp_path / "fig1.png", tmp_path / "fig2.png"
     Image.new("RGB", (320, 180), (240, 245, 250)).save(im1)
     Image.new("RGB", (320, 180), (250, 240, 240)).save(im2)
-    tex = tmp_path / "abstract.tex"
-    tex.write_text("Abstract text here.\n" + short_tex, encoding="utf-8")
     sheet = tmp_path / "sheet.png"
 
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        rc = rds_cli.main(["fig", "set", "--paper", str(tex), "--images", str(im1), str(im2), "--contact-sheet", str(sheet), "--offline", "--json"])
+        rc = rds_cli.main(["fig", "set", str(im1), str(im2), "--contact-sheet", str(sheet), "--json"])
     assert rc == 0 and sheet.is_file()
     data = json.loads(out.getvalue())
-    assert data["figure_set_audit"]["figure_count"] == 2
-
-    # 3. Negative mutation: self_explanatory < 80 or action == "redraw" MUST exit 1 even if verdict/flags say PASS!
-    class _FakeResp:
-        def __init__(self, body: bytes):
-            self._body = body
-        def read(self) -> bytes:
-            return self._body
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            return False
-
-    def _fake_urlopen(req, timeout=90):
-        resp_obj = {
-            "choices": [{
-                "message": {
-                    "content": json.dumps({
-                        "score_0_100": 75,
-                        "self_explanatory": 65,
-                        "action": "redraw",
-                        "verdict": "PASS",
-                        "could_not_work_out": ["Undefined y-axis"],
-                        "flags": {"HOOK_WASTE": False, "WEIGHT_MISMATCH": False, "NAMELESS_METRIC": False, "MISSING_CAUSAL_HINT": False},
-                        "findings": ["Reader cannot parse chart from abstract alone."],
-                        "minimal_fix": "Redraw with direct labels and title-as-finding.",
-                    })
-                }
-            }]
-        }
-        return _FakeResp(json.dumps(resp_obj).encode("utf-8"))
-
-    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
-    out2 = io.StringIO()
-    with contextlib.redirect_stdout(out2):
-        rc2 = rds_cli.main(["fig", "joint", "--paper", str(tex), "--image", str(im1), "--json"])
-    assert rc2 == 1
-    d2 = json.loads(out2.getvalue())
-    assert d2["ok"] is False and d2["vision_audit"]["self_explanatory"] == 65 and d2["vision_audit"]["action"] == "redraw"
+    assert data["figure_count"] == 2 and data["status"] == "CREATED" and data["audit_performed"] is False

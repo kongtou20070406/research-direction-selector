@@ -41,8 +41,9 @@ def test_review_panel_archetype_inference_and_method_vs_discovery_prompts():
     assert "Method-First Review" not in dp
 
     mpitch = review_panel.build_pitch_prompt(method_tex, venue="ACL")
-    assert "Method-First Pitch" in mpitch
-    assert "method name cleanly in the title" in mpitch
+    assert "Mamba and ViT" in mpitch
+    for key in ("open_problem", "why_prior_fail", "one_change", "lab_bookkeeping", "ready_to_draft"):
+        assert f'"{key}"' in mpitch
 
 
 def test_narrative_checks_toc_contrib_label_and_checklist_question():
@@ -317,16 +318,12 @@ def test_review_regression_brake_and_blind_sandbox_isolation(tmp_path):
     assert r2["triage"]["recommended_gate"] == "revert_or_compare_baseline"
     assert "--compare" in rg2["advice"]
 
-    # 3. Round-cap brake (>=3 consecutive single-review rounds without +0.5 gain) and reset after compare
+    # 3. Round-cap brake (>=3 consecutive single-review rounds without +0.5 gain)
     prev2 = {"best_score_6": 4.5, "consensus_score_6": 4.5, "best_manuscript_sha": "aaa", "review_round": 2}
     t3 = rtl.build_triage([{"ok": True, "score_6": 4.5, "blockers": [{"severity": "minor", "kind": "presentation", "issue": "polish"}]}], prev_summary=prev2)
     assert t3["regression_guard"]["round_cap_exceeded"] is True
     assert t3["regression_guard"]["code"] == "REVIEW_ROUND_CAP"
     assert t3["recommended_gate"] == "compare_against_best_before_editing"
-
-    rtl.reset_review_round_on_compare(pdir, history_dir=hdir)
-    reloaded = rtl.load_review_history(pdir, history_dir=hdir)
-    assert reloaded is not None and reloaded["review_round"] == 0
 
     # 4. Raw monospace code identifiers / package pins in running prose fire NARR-CODE-TOKEN-IN-PROSE
     code_prose = "\\section{Setup}\nWe evaluate in \\texttt{mujoco==3.2.7} tracking \\texttt{block_xy} and \\texttt{proj_warm}.\n"

@@ -30,32 +30,22 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import rds_frontier_worker as fw  # noqa: E402
+import rds_hook_signals  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
 
-_PATCHWORK_RE = re.compile(
-    r"(?:[3-9]\s*(?:项|条|个)(?:独立|并列)?(?:原创)?(?:学术)?发现|发现\s*[34]|4\s+independent\s+findings|patchwork)",
-    re.I,
-)
-_UNIFIED_WRAPPER_RE = re.compile(
-    r"(?:大一统(?:算子|解法|框架)|unified\s+(?:operator|wrapper|framework)|ensemble\s+kalman|uki/eki|bundled\s+gradients)",
-    re.I,
-)
-_STACKING_RE = re.compile(
-    r"(?:第二(?:互补)?骨干|再(?:加|叠)一个(?:门控|分支|模块|骨干)|256-?D\s*融合|second\s+backbone|stack\s+another\s+(?:gate|module|branch)|双流球面|球面切向门控)",
-    re.I,
-)
-_NEGATION_RE = re.compile(
-    r"(?:\b(?:do\s+not|don't|never|avoid|without|not\s+to|stop|refuse\s+to)\b|不要|切勿|避免|不再|拒绝|别再?)",
-    re.I,
-)
-_UPSTREAM_SAT_RE = re.compile(
-    r"(?:(?:auc|acc(?:uracy)?|f1|r\^?2|score|iou|sr|top-?1|precision|recall|上游|准确率|精度|成功率|胜率)[^\n]{0,24}0\.99\d*|100\.0%[^\n]{0,40}(?:卡|停|未过|随机|0\.[012]))",
-    re.I,
-)
-_HPARAM_NUM_RE = re.compile(r"\b(?:beta\d*|gamma|decay|momentum|ema|rho|alpha|eps(?:ilon)?)\s*=\s*0\.99\d*", re.I)
-_DOWNSTREAM_STUCK_RE = re.compile(r"(?:卡死|没过|离\s*\d+\s*目标|负增益|停滞|plateau|stuck|still\s+fails|bottleneck|失效)", re.I)
+
+def _fw():
+    import rds_frontier_worker as fw
+    return fw
+
+_PATCHWORK_RE = rds_hook_signals.PATCHWORK_RE
+_UNIFIED_WRAPPER_RE = rds_hook_signals.UNIFIED_WRAPPER_RE
+_STACKING_RE = rds_hook_signals.STACKING_RE
+_NEGATION_RE = rds_hook_signals.NEGATION_RE
+_UPSTREAM_SAT_RE = rds_hook_signals.UPSTREAM_SAT_RE
+_HPARAM_NUM_RE = rds_hook_signals.HPARAM_NUM_RE
+_DOWNSTREAM_STUCK_RE = rds_hook_signals.DOWNSTREAM_STUCK_RE
 
 
 def cold_read_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -259,6 +249,7 @@ def run_cold_read_challenge(
     root = (project_root or Path.cwd()).resolve()
     prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
     det = detect_tunnel_vision(root, prompt=proposal, advisories=advisories, stall_info=stall_info)
+    fw = _fw()
     force_deterministic = bool(offline) or (not allow_network and caller is None)
     if force_deterministic:
         target = {"transport": "deterministic", "model": "deterministic-offline"}
@@ -362,7 +353,7 @@ def spawn_cold_read_async(
     try:
         proc = (spawner or subprocess.Popen)(cmd, **kw)
         pid = int(getattr(proc, "pid", 0) or 0)
-        fw._write_json(_status_path(root), {
+        _fw()._write_json(_status_path(root), {
             "status": "running", "pid": pid,
             "started_at": _dt.datetime.now().isoformat(timespec="seconds"),
         })
@@ -448,7 +439,7 @@ def hook_cold_read_challenge(
         return "", "", {}
     cache = dict(session_cache or {})
     updates: dict[str, Any] = {}
-    root = Path(rds_workspace.discover_workspace(cwd)["project_root"])
+    root = rds_workspace.find_project_root(cwd)
     ctx_parts: list[str] = []
     user_lines: list[str] = []
 
@@ -522,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
             base_root = base_root or args.target.parent
         elif args.target.is_dir():
             base_root = base_root or args.target
-    root = Path(rds_workspace.discover_workspace(base_root)["project_root"])
+    root = rds_workspace.find_project_root(base_root)
 
     if args.status:
         out = {"latest": _read_json(_latest_path(root)), "status": _read_json(_status_path(root))}
@@ -548,3 +539,9 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def __getattr__(name: str) -> Any:
+    if name == "fw":
+        return _fw()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -2,20 +2,16 @@
 
 Checks PNG framing plus optional .py/.tex/.svg/.pdf sources for objective defects:
 1) <7pt fonts; 2) border/bbox clipping; 3) text overlap; 4) raw ASCII math;
-5) imshow aspect='auto', DejaVu Sans, low-contrast gray (#64748B); 6) @topology stages.
+5) imshow aspect='auto', DejaVu Sans, low-contrast rcParams ink (#64748B); 6) @topology stages.
 """
 
 from __future__ import annotations
 
-import argparse, ast, json, operator, re, sys, xml.etree.ElementTree as ET
+import argparse, ast, json, math, operator, re, sys, xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
-_HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
-import figure_views  # noqa: E402
-from figure_eye_flow import check_manifest_eye_flow  # noqa: E402
+sys.dont_write_bytecode = True
 
 # Lazy-loaded heavy image/PDF deps so `--help` and pure source audits start ~4x faster.
 np: Any = None
@@ -268,7 +264,6 @@ def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     has_pattern = False
     has_paint_order = bool(_HTML_PAINT_ORDER_RE.search(no_cmt))
     has_raster_css = _has_raster_css(no_cmt)
-    has_gray_text = False
     first_svg_stats: dict[str, Any] = {}
     for m in _HTML_SVG_BLOCK_RE.finditer(no_cmt):
         block = m.group(0)
@@ -284,16 +279,12 @@ def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
             if _is_num(n.get("explicit_font_size")):
                 n["printed_font_pt"] = round(float(n["explicit_font_size"]) * scale, 2)
             nodes.append(n)
-        if re.search(r"<text\b[^>]*fill\s*=\s*[\"']#?(?:64748b|5c6573|94a3b8)[\"']", block, re.I):
-            has_gray_text = True
     # Strip <style>, <script>, and <svg> blocks to inspect remaining visible HTML text
     html_only = _HTML_SVG_BLOCK_RE.sub(" ", re.sub(r"<(?:style|script)\b[\s\S]*?</(?:style|script)>", " ", no_cmt, flags=re.I))
     for chunk in re.findall(r">([^<]+)<", html_only):
         clean = " ".join(chunk.split()).strip()
         if len(clean) >= 2:
             nodes.append({"text": clean, "font_size": 8.0})
-    if re.search(r"(?:^|[\s;{])color\s*:\s*#?(?:64748b|5c6573|94a3b8)\b", no_cmt, re.I):
-        has_gray_text = True
     stats = {
         **first_svg_stats,
         "page_w_pt": page_w_pt,
@@ -301,7 +292,6 @@ def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         "has_pattern": has_pattern,
         "has_paint_order": has_paint_order,
         "has_raster_css": has_raster_css,
-        "has_gray_text": has_gray_text,
     }
     return nodes, stats
 
@@ -484,8 +474,6 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
                     issues.append(f"tiny_font_pt: {hit[0]}={hit[1]} < 7pt print legibility floor"); seen.add("tiny")
                 if "dejavu" not in seen and any(fk in kws and _has_dejavu(_eval_py_val(kws[fk], sc)) for fk in ("fontfamily", "fontname", "family")):
                     issues.append("dejavu_font: explicit DejaVu Sans selected; use Arial/Helvetica or STIXGeneral"); seen.add("dejavu")
-                if cn in _PY_TEXT_CALLS and "gray" not in seen and (cv := next((v for ck in ("color", "c") if ck in kws and _is_low_contrast_gray(v := _eval_py_val(kws[ck], sc))), None)) is not None:
-                    issues.append(f"low_contrast_gray_text: avoid washed-out gray text ({cv!r}); use #000000/#222222"); seen.add("gray")
                 if cn in ("text", "figtext") and len(node.args) >= 3 and _is_num(xv := _eval_py_val(node.args[0], sc)) and _is_num(yv := _eval_py_val(node.args[1], sc)) and isinstance(tv := _eval_py_val(node.args[2], sc), str) and tv.strip():
                     placed.append((ast.unparse(node.func.value) if isinstance(node.func, ast.Attribute) else "", float(xv), float(yv), str(_eval_py_val(kws.get("ha") or kws.get("horizontalalignment"), sc) or "left"), str(_eval_py_val(kws.get("va") or kws.get("verticalalignment"), sc) or "baseline"), ast.unparse(kws["transform"]) if "transform" in kws else "", tv.strip()))
             for i, (r1, x1, y1, ha1, va1, tf1, t1) in enumerate(placed):
@@ -591,16 +579,12 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
             issues.append("svg_paint_order_type3: HTML inline <svg> uses paint-order:stroke (Type 3 font); use vector <rect> halo")
         if st.get("has_raster_css"):
             issues.append("raster_css: HTML uses box-shadow/text-shadow/filter/opacity<1 (rasterizes in Chromium PDF)")
-        if st.get("has_gray_text"):
-            issues.append("low_contrast_gray_text: avoid washed-out #64748B/#5C6573 gray ink in HTML/SVG; use #000000")
     elif suffix == ".tex" and src_path is not None:
         raw_tex = _strip_tex_comments(src_path.read_text(encoding="utf-8", errors="ignore"))
         if any(n.get("tiny") for n in nodes) or re.search(r"\\tiny\b", raw_tex):
             issues.append("tiny_font_pt: TikZ \\tiny or <7pt font size violates print legibility floor")
         elif (fs_hit := next((m.group(1) for m in _TIKZ_FS_RE.finditer(raw_tex) if float(m.group(1)) < 7.0), None)):
             issues.append(f"tiny_font_pt: LaTeX \\fontsize{{{fs_hit}}} < 7pt print legibility floor")
-        if re.search(r"\btext\s*=\s*(?:light)?gr[ae]y\b|#?(?:64748b|5c6573)\b", raw_tex, re.I):
-            issues.append("low_contrast_gray_text: avoid washed-out gray/#64748B ink in TikZ; use #000000")
         xy_nodes = [(n["xy"], n["text"]) for n in nodes if n.get("xy") is not None]
         for i, ((x1, y1), t1) in enumerate(xy_nodes):
             issues.extend(f"overlap: TikZ nodes '{t1[:24]}' <-> '{t2[:24]}' coincident at ({x1:g},{y1:g})" for (x2, y2), t2 in xy_nodes[i + 1:] if abs(x1 - x2) < 0.15 and abs(y1 - y2) < 0.15)
@@ -780,7 +764,90 @@ def _detect_pdf_text_occlusion(sib_pdf: Path | None, arr: Any) -> list[str]:
     return issues
 
 
-def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False, views_dir: str | Path | None = None, manifest_path: str | Path | None = None) -> dict[str, Any]:
+def _same_path(a: Path, b: Path) -> bool:
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return a.exists() and b.exists() and a.samefile(b)
+    except OSError:
+        return False
+
+
+def _protected_paths(images: Sequence[str | Path], explicit_source: str | Path | None = None) -> list[Path]:
+    out = [Path(explicit_source)] if explicit_source else []
+    for im in images:
+        ip = Path(im)
+        out.extend([ip, *(c for ext in (".py", ".tex", ".svg", ".html", ".pdf") if (c := ip.with_suffix(ext)).is_file())])
+    return out
+
+
+def _check_safe_output(dst: Path, protected: Sequence[Path], label: str) -> None:
+    if dst.is_symlink() or any(_same_path(dst, q) for q in protected):
+        raise ValueError(f"{label} {dst} must not be a symlink or overwrite an input image, source, or sibling PDF")
+
+
+def _to_white_rgb(im: Any) -> Any:
+    """Convert RGBA/LA/palette-transparent PIL images to RGB composited onto solid white."""
+    from PIL import Image as _PILImage
+    if im.mode in ("RGBA", "LA") or "transparency" in im.info:
+        return _PILImage.alpha_composite(_PILImage.new("RGBA", im.size, (255, 255, 255, 255)), im.convert("RGBA")).convert("RGB")
+    return im.convert("RGB")
+
+
+def _discover_contact_images(raw_inputs: Sequence[str], *, dedupe: bool = True) -> list[Path]:
+    """Expand explicit paths/dirs or auto-discover figure PNGs from figures/, figs/, or cwd."""
+    def _scan_dir(d: Path) -> list[Path]:
+        pngs = [c for c in sorted(d.glob("*.png")) if c.is_file()]
+        ns = [c for c in pngs if c.name.lower() != "contact_sheet.png"]
+        return [c for c in pngs if c.name.lower() != "contact_sheet.png" or c.is_symlink() or any(_same_path(c, x) for x in ns) or getattr(c.stat(), "st_nlink", 1) > 1]
+    cands = [Path(r) for r in raw_inputs] if raw_inputs else next(([d] for d in (Path("figures"), Path("figs"), Path(".")) if d.is_dir() and _scan_dir(d)), [])
+    expanded = [h for p in cands for h in (_scan_dir(p) if p.is_dir() else [p])]
+    if not dedupe:
+        return expanded
+    resolved: list[Path] = []
+    for p in expanded:
+        if not any(_same_path(p, q) for q in resolved):
+            resolved.append(p)
+    return resolved
+
+
+def build_contact_sheet(images: Sequence[str | Path], out_png: str | Path, *, cols: int = 2, thumb_w: int = 900) -> Path:
+    """Assemble main-body figure PNGs onto one labeled white contact sheet for cross-figure set review."""
+    from PIL import Image as _PILImage, ImageDraw
+    if type(cols) is not int or cols < 1 or type(thumb_w) is not int or thumb_w < 1:
+        raise ValueError(f"cols and thumb_w must be ints >= 1, got cols={cols!r}, thumb_w={thumb_w!r}")
+    paths = [Path(p) for p in images]
+    if not paths:
+        raise ValueError("build_contact_sheet requires at least one image")
+    out_p = Path(out_png)
+    _check_safe_output(out_p, _protected_paths(paths), "contact sheet output")
+    loaded: list[tuple[str, Any]] = []
+    for idx, p in enumerate(paths, 1):
+        with _PILImage.open(p) as im:
+            rgb = _to_white_rgb(im)
+            loaded.append((f"Fig {idx}: {p.name}", rgb.resize((thumb_w, max(1, int(round(rgb.height * (thumb_w / max(1, rgb.width)))))))))
+    eff_cols, pad, hdr = max(1, min(cols, len(loaded))), 28, 30
+    rows = math.ceil(len(loaded) / eff_cols)
+    row_h = [max(loaded[r * eff_cols + c][1].height for c in range(eff_cols) if r * eff_cols + c < len(loaded)) for r in range(rows)]
+    canvas = _PILImage.new("RGB", (eff_cols * thumb_w + (eff_cols + 1) * pad, sum(h + hdr for h in row_h) + (rows + 1) * pad), (255, 255, 255))
+    draw, y = ImageDraw.Draw(canvas), pad
+    for r in range(rows):
+        x = pad
+        for c in range(eff_cols):
+            if (idx := r * eff_cols + c) >= len(loaded):
+                break
+            label, thumb = loaded[idx]
+            draw.text((x, y), label, fill=(0, 0, 0))
+            canvas.paste(thumb, (x, y + hdr))
+            draw.rectangle([x - 1, y + hdr - 1, x + thumb.width, y + hdr + thumb.height], outline=(200, 204, 210), width=1)
+            x += thumb_w + pad
+        y += row_h[r] + hdr + pad
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_p, format="PNG")
+    return out_p
+
+
+def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False) -> dict[str, Any]:
     """Run deterministic physical & contract defect checks on a figure PNG + optional source."""
     img_p = Path(image_path)
     src_p = Path(source_path) if source_path else next((c for ext in (".py", ".tex", ".svg", ".html") if (c := img_p.with_suffix(ext)).is_file()), None)
@@ -793,9 +860,8 @@ def audit_figure(image_path: str | Path, source_path: str | Path | None = None, 
     if _Image is None or _np is None:
         raise RuntimeError("audit_figure requires Pillow and NumPy (`pip install pillow numpy`).")
     with _Image.open(img_p) as raw_im:
-        arr = _np.array(_Image.alpha_composite(_Image.new("RGBA", raw_im.size, (255, 255, 255, 255)), raw_im.convert("RGBA")).convert("RGB") if (raw_im.mode in ("RGBA", "LA") or "transparency" in raw_im.info) else raw_im.convert("RGB"))
+        arr = _np.array(_to_white_rgb(raw_im))
     px_metrics, px_blocking, warnings = _inspect_png_pixels(arr)
-    cstats = figure_views.colour_stats(arr)
     nodes, src_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes)
     sib_pdf = img_p.with_suffix(".pdf") if img_p.with_suffix(".pdf").is_file() else None
@@ -807,42 +873,57 @@ def audit_figure(image_path: str | Path, source_path: str | Path | None = None, 
         warnings.append("implicit_default_font: standalone script calls savefig without configuring font; may fall back to DejaVu Sans")
     blocking = [*px_blocking, *pdf_byte_issues, *geom_issues, *(f"ascii_math: raw {h['kind']} {h['token']!r} outside math mode in '{h['context']}'" for h in ascii_hits)]
     resolved_kind = figure_kind if figure_kind != "auto" else ("diagram" if (src_p and src_p.suffix.lower() in (".tex", ".svg", ".html")) else ("plot" if (src_p and src_p.suffix.lower() == ".py") else "figure"))
-    if cstats and px_metrics.get("border_white_ratio", 0.0) >= 0.85 and resolved_kind == "diagram":
-        if cstats["white_share"] < 0.72:
-            warnings.append(f"low_whitespace: white_share={cstats['white_share']:.2f} (< 0.72 target for clean schematics)")
-        if cstats["hue_families"] > 3:
-            warnings.append(f"too_many_hue_families: {cstats['hue_families']} hue families (> 3 target; trim palette)")
-        if cstats["earthy_share"] > 0.05:
-            warnings.append(f"earthy_cast: earthy_share={cstats['earthy_share']:.2f} (> 0.05 target)")
-    eye_flow_diags: list[dict[str, str]] = []
-    if manifest_path is not None:
-        mp = Path(manifest_path)
-        mdata = json.loads(mp.read_text(encoding="utf-8-sig"))
-        for entry in (mdata if isinstance(mdata, list) else [mdata]):
-            if isinstance(entry, dict):
-                eye_flow_diags.extend(check_manifest_eye_flow(entry, location=f"{mp.name}:panels"))
-        for ef in eye_flow_diags:
-            warnings.append(f"{ef['code']}: {ef['observed']} -> {ef['rewrite_move']}")
-    views_info = figure_views.emit_diagnostic_views(img_p, views_dir) if views_dir else None
-    return {"image": str(img_p), "source": str(src_p) if src_p else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "diagnostics": eye_flow_diags, "views": views_info, "metrics": {**px_metrics, **cstats, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8], "pdf_byte_issues": len(pdf_byte_issues)}}
+    return {"image": str(img_p), "source": str(src_p) if src_p else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "metrics": {**px_metrics, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8], "pdf_byte_issues": len(pdf_byte_issues)}}
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Deterministic physical & contract defect gate for publication figures.")
-    p.add_argument("images", nargs="+")
+    p.add_argument("images", nargs="*")
     p.add_argument("--source", default=None)
-    p.add_argument("--manifest", type=Path, default=None, help="Optional figure_manifest.json for 0-token eye-flow verification.")
     p.add_argument("--kind", choices=("auto", "diagram", "plot", "reference"), default="auto")
     p.add_argument("--topology-spec", default="")
     p.add_argument("--allow-cjk", action="store_true", help="Allow OS CJK fonts inside sibling PDF (for Chinese figures)")
-    p.add_argument("--views", default=None, help="Optional output dir for squint blur and XY-cut panel crops")
+    p.add_argument("--contact-sheet", "--out", dest="contact_sheet", type=Path, default=None, help="Assemble images (or auto-discovered PNGs) into a labeled PNG contact sheet and exit")
+    p.add_argument("--cols", type=int, default=2, help="Contact-sheet columns (default 2)")
+    p.add_argument("--thumb-w", type=int, default=900, help="Contact-sheet thumbnail width in px (default 900)")
     p.add_argument("--json", action="store_true", dest="json_stdout")
     p.add_argument("--json-out", default=None)
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    json_out_p = Path(args.json_out) if args.json_out else None
+    if args.contact_sheet is not None:
+        if args.source or args.topology_spec:
+            p.error("--contact-sheet/--out cannot be combined with --source or --topology-spec (contact-sheet mode does not audit)")
+        raw_imgs = _discover_contact_images(args.images, dedupe=False)
+        sheet_imgs: list[Path] = []
+        for p_im in raw_imgs:
+            if not any(_same_path(p_im, q) for q in sheet_imgs):
+                sheet_imgs.append(p_im)
+        if not sheet_imgs:
+            p.error("no figure PNGs found for contact sheet (pass PNG paths or a directory containing .png files)")
+        protected = _protected_paths(raw_imgs)
+        try:
+            _check_safe_output(args.contact_sheet, protected, "contact sheet output")
+            if json_out_p is not None:
+                _check_safe_output(json_out_p, [*protected, args.contact_sheet], "--json-out")
+            sheet = build_contact_sheet(sheet_imgs, args.contact_sheet, cols=args.cols, thumb_w=args.thumb_w)
+        except ValueError as exc:
+            p.error(str(exc))
+        payload = {"contact_sheet": str(sheet), "figure_count": len(sheet_imgs), "status": "CREATED", "audit_performed": False}
+        if json_out_p is not None:
+            json_out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(json.dumps(payload, indent=2, ensure_ascii=False) if args.json_stdout else f"[ok] contact sheet -> {sheet} ({len(sheet_imgs)} figure(s); audit not performed)")
+        return 0
+    if not args.images:
+        p.error("the following arguments are required: images")
+    if json_out_p is not None:
+        try:
+            _check_safe_output(json_out_p, _protected_paths(args.images, args.source), "--json-out")
+        except ValueError as exc:
+            p.error(str(exc))
     stages = [s.strip() for s in args.topology_spec.split(",") if s.strip()] if args.topology_spec else None
-    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages, allow_cjk=args.allow_cjk, views_dir=args.views, manifest_path=args.manifest) for im in args.images]
-    if args.json_out:
-        Path(args.json_out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages, allow_cjk=args.allow_cjk) for im in args.images]
+    if json_out_p is not None:
+        json_out_p.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if args.json_stdout:
         print(json.dumps(results if len(results) > 1 else results[0], indent=2, ensure_ascii=False))
     else:
@@ -852,9 +933,8 @@ def main() -> None:
             for tag, items in (("BLOCK", r["blocking_issues"]), ("WARN ", r["warnings"])):
                 for msg in items:
                     print(f"  - [{tag}] {msg}")
-    if any(r["blocking_issues"] for r in results):
-        raise SystemExit(1)
+    return 1 if any(r["blocking_issues"] for r in results) else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

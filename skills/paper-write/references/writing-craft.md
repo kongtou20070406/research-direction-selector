@@ -37,6 +37,6 @@ Express tension via incompatible expectations, constraints, and counterexamplesâ
 
 ## Calm Revision Discipline
 
-- **Fix science first**: Put CIs/tallies/recipes in Tables/Appendix first; rewrite conclusion-first instead of patching parens or `Appendix~\ref`.
-- **Preserve evidence & ratchet**: Keep negative results/boundaries; check `contributions` vs `findings`, parens `<15/1k`, `rds verify --ratchet` ([gates-and-freeze.md](gates-and-freeze.md)).
-- **Tiered review**: `rds review --tier method|novelty|exposition|all` (`<=2` rounds/tier, blind freeze, `>=4.5/6.0`, `--compare`) + inspect pages.
+- **Fix science first**: Put CIs/tallies/recipes in Tables/Appendix first; rewrite sections clean-room instead of patching parens or `Appendix~\ref`.
+- **Preserve evidence**: Keep negative results/boundaries; check `contributions` vs `findings`, fact-lock via `rds polish-check` ([gates-and-freeze.md](gates-and-freeze.md)).
+- **Hard 2-round stop**: `rds review --compact` (`<=2` rounds/root, then `--mode freeze` or `--rollback tier1|tier2`; `--compare`) + inspect pages.

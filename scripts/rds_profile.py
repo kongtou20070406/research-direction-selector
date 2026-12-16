@@ -9,8 +9,6 @@ import subprocess
 import sys
 import time
 import tomllib
-import urllib.error  # noqa: F401
-import urllib.request  # noqa: F401
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -722,3 +720,11 @@ def run_agent_exec(
             pass
     assert proc is not None
     return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "urllib":
+        import urllib.error  # noqa: F401
+        import urllib.request  # noqa: F401
+        return urllib
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -57,7 +57,7 @@ def test_review_panel_true_isolation_bib_copy_and_rw_reuse(tmp_path):
         return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
 
     out_dir = tmp_path / "rev"
-    res = review_panel.run_panel(pdir, out_dir=out_dir, runner=fake_runner)
+    res = review_panel.run_panel(pdir, out_dir=out_dir, runner=fake_runner, history_dir=tmp_path / "hist")
     assert res["ok"] is True and res["isolated_cwd"] is True and len(seen_cwds) == 1
     assert res["rw_sha256"]
 
@@ -97,8 +97,11 @@ def test_review_panel_pitch_alignment_and_code_audit_with_paper(tmp_path):
         assert cwd != pdir.resolve()
         assert (cwd / "fig1.png").is_file()
         reply = json.dumps({
-            "plain_essence": "Unrelated vision transformer token pruning speeds up ImageNet.",
-            "paper_shape": "Method", "ready_to_draft": True, "exhibit_gaps": [], "framing_risks": [], "sources_consulted": [],
+            "open_problem": "Vision transformer inference is slow on ImageNet.",
+            "why_prior_fail": "Static token dropping discards salient patches.",
+            "one_change": "Unrelated vision transformer token pruning speeds up ImageNet.",
+            "lab_bookkeeping": [],
+            "ready_to_draft": True,
         })
         return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
 

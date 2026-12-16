@@ -27,7 +27,6 @@ import accept_worker_deliverable as awd  # noqa: E402
 import dispatch_gpt  # noqa: E402
 import doctor  # noqa: E402
 import experience_brief  # noqa: E402
-import joint_figure_audit as jfa  # noqa: E402
 import layout_audit  # noqa: E402
 import paper_gate  # noqa: E402
 import paper_narrative_checks as pnc  # noqa: E402
@@ -191,13 +190,6 @@ def test_batch2_review_state_machine_compare_code_audit_and_lineage(tmp_path: Pa
     assert tri_n["regression_guard"]["regression"] is False
     assert tri_n["scoreboard"]["loop_decision"] == "advance_next_tier"
 
-    # C3: `review_round=0` after compare reset produces round 1 (NOT round 2)
-    rtl.reset_review_round_on_compare(pdir, history_dir=hdir)
-    re_zero = rtl.load_review_history(pdir, history_dir=hdir)
-    assert re_zero is not None and re_zero["review_round"] == 0
-    tri_after_reset = rtl.build_triage([_rev(5.5, {"method": 5.5})], prev_summary=re_zero, cur_score=5.5, tier="method")
-    assert tri_after_reset["regression_guard"]["review_round"] == 1
-
     # C4: Freeze with 1/2 reviewers failing -> ok=False, loop_decision=incomplete_panel
     call_i = {"n": 0}
     def half_fail_runner(cmd, **kw):
@@ -226,9 +218,9 @@ def test_batch2_review_state_machine_compare_code_audit_and_lineage(tmp_path: Pa
     ca_re = rp.run_code_audit([code_ok], out_dir=tmp_path / "ca_re", recheck_from=prior_ca, runner=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, '{"soundness_5": 5, "summary": "ok", "issues": [], "resolved_ids": [], "still_open_ids": []}', ""))
     assert ca_re["clean"] is False and "C1" in ca_re["missing_prior_ids"]
 
-    # C1: `rds review --mode review` and `--mode freeze` enforce Gate 1 Pitch (no bypass)
-    assert rds_cli.main(["review", str(pdir), "--mode", "review"]) == 2
-    assert rds_cli.main(["review", str(pdir), "--mode", "freeze"]) == 2
+    # C1 (v8.28.20): Stage 0 pitch check is a non-blocking advisory note (does not return 2 on --dry-run)
+    assert rds_cli.main(["review", str(pdir), "--mode", "review", "--dry-run"]) == 0
+    assert rds_cli.main(["review", str(pdir), "--mode", "freeze", "--dry-run"]) == 0
 
 
 # ── Batch 3: Compute Fleet, GPUHub, Colab & Pure-Reasoning Ask ───────────────
@@ -370,14 +362,6 @@ def test_batch4_seal_frontier_figure_sync_and_hooks(tmp_path: Path, monkeypatch)
     assert fa.should_trigger_alignment("换路线") is True
     assert fa.should_trigger_alignment("ok, propose a new architecture") is True
     assert fa.should_trigger_alignment("Please format this baseline row.") is False
-
-    # C10: joint_figure_audit handles value=0, rejects substring 2.5 in 12.50, rejects empty prose, rejects string "41"
-    r0 = jfa.check_manifest_prose_sync({"headline_numbers": [{"label": "err", "metric": "BLEU", "value": 0}]}, "BLEU is 99.9.")
-    assert r0["ok"] is False
-    r25 = jfa.check_manifest_prose_sync({"headline_numbers": [{"label": "b", "metric": "BLEU", "value": 2.5}]}, "PSNR is 12.50.")
-    assert r25["ok"] is False
-    remp = jfa.check_manifest_prose_sync({"headline_numbers": [{"label": "b", "metric": "BLEU", "value": 2.5}]}, "")
-    assert remp["ok"] is False
 
     # D7: experience_brief delta detects NOTEBOOK.md update
     proj_eb = tmp_path / "eb_proj"

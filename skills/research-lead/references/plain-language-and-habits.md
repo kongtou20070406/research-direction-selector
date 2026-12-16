@@ -114,9 +114,9 @@ Plain language cuts **engineering noise** (terminal logs, retries, path hunting,
 
 ---
 
-## 4. Three-Tier Prose Audit & Machine-Draft Habits (`scripts/plain_check.py`)
+## 4. Prose Honesty Audit & Machine-Draft Habit Reference (`scripts/plain_check.py`)
 
-`scripts/plain_check.py --mode prose` builds 4 line-preserving views (prose, stat, link, sections; auto-detecting LaTeX vs plain/Markdown so plain `%` is never stripped) and separates **actionable blockers/warnings** (structure clichés, rigid contribution templates, acronym inflation, cadence runs, AI buzzwords, booster density, unsupported `significantly`, evasive spin, ACL ARR `Limitations` & anonymity) from **advisory `nit` habits (`H01–H28`)** derived in `ml-paper-audit` by diffing a 24,000-word machine-written draft against human ML papers:
+`scripts/plain_check.py --mode prose` builds 4 line-preserving views (prose, stat, link, sections; auto-detecting LaTeX vs plain/Markdown so plain `%` is never stripped) and checks high-signal **blockers/warnings** (long-sentence runs, unsupported `significantly`, evasive spin, boundary honesty, and ACL ARR `Limitations` & anonymity; AI-slop clichés live in `paper_narrative_checks.py` to avoid duplicate alerts). The 28 empirical habits below (derived in `ml-paper-audit` by diffing a 24,000-word machine-written draft against human ML papers) serve as human editing reference:
 
 | # | Avoid | Use instead |
 |---|---|---|
@@ -147,7 +147,7 @@ Plain language cuts **engineering noise** (terminal logs, retries, path hunting,
 | 25 | `next to` for table columns | `together with` |
 | 26 | `flag / flagged` for data | `mark(ed)` |
 | 27 | `put into context` | `serves as a reference for` |
-| + | foreign connectives (`Ideally,`, `Nor ...`, `likewise`, `is not free`, `empirical question`, `As a direct corollary`) | `Intuitively`, `It also does not`, `Moreover,`, `requires additional`, `we test whether`, `Based on Proposition ...` |
+| 28 | foreign connectives (`Ideally,`, `Nor ...`, `likewise`, `is not free`, `empirical question`, `As a direct corollary`) | `Intuitively`, `It also does not`, `Moreover,`, `requires additional`, `we test whether`, `Based on Proposition ...` |
 
 ## 4. Source-Framing & Anti-Flip-Flop Discipline
 

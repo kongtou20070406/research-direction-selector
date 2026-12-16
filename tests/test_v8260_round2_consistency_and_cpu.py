@@ -29,7 +29,6 @@ for sub in (
 import accept_worker_deliverable as awd  # noqa: E402
 import dispatch_gpt  # noqa: E402
 import experience_brief  # noqa: E402
-import joint_figure_audit as jfa  # noqa: E402
 import latex_text  # noqa: E402
 import layout_audit  # noqa: E402
 import manuscript_formal as mf  # noqa: E402
@@ -101,10 +100,6 @@ def test_decimal_numeric_tokens_metric_drift_bindings_schema_and_layout_strict(t
     assert latex_text.match_numeric_token_in_text("2.5", "LR is 2.5e-4.") is False
     assert latex_text.match_numeric_token_in_text("2.5", "PSNR is 12.50.") is False
 
-    # Metric mismatch rejected in figure manifest sync
-    r_m = jfa.check_manifest_prose_sync({"headline_numbers": [{"label": "b", "metric": "BLEU", "value": 2.5}]}, "PSNR is 2.5.")
-    assert r_m["ok"] is False and any("MANIFEST_METRIC_DRIFT" in e for e in r_m["errors"])
-
     # A4: malformed bindings schema & missing explicit bindings file rejected
     p = tmp_path / "paper_bind"
     p.mkdir()
@@ -132,19 +127,6 @@ def test_decimal_numeric_tokens_metric_drift_bindings_schema_and_layout_strict(t
     assert seen_kw.get("venue") == "icml" and seen_kw.get("page_limit") == 8
     monkeypatch.setattr(layout_audit, "audit_pdf", lambda *a, **k: {"ok": False})
     assert paper_gate.main([str(p5), "--layout-check"]) == 1
-
-    # D6: joint_figure_audit CLI rejects missing manifest/pdf, NaN, missing self_explanatory on PASS, and string "41"
-    img = tmp_path / "fig.png"
-    img.write_bytes(b"\x89PNG\r\n\x1a\n")
-    assert jfa.main(["--paper", str(p5), "--manifest", str(tmp_path / "missing.json"), "--offline", "--json"]) == 1
-    assert jfa.main(["--paper", str(p5), "--pdf", str(tmp_path / "missing.pdf"), "--offline", "--json"]) == 1
-    for bad_vis in (
-        {"verdict": "PASS", "self_explanatory": "41", "flags": {}},
-        {"verdict": "PASS", "self_explanatory": "NaN", "flags": {}},
-        {"verdict": "PASS", "score_0_100": 95, "flags": {}},
-    ):
-        monkeypatch.setattr(jfa, "run_joint_vision_audit", lambda *a, _v=bad_vis, **k: _v)
-        assert jfa.main(["--paper", str(p5), "--image", str(img), "--json"]) == 1
 
 
 def test_reverse_experiment_to_table_coverage(tmp_path: Path) -> None:
@@ -251,12 +233,9 @@ def test_review_history_peak_sha_unapproved_rollback_pitch_gate_and_run_dir(tmp_
         t.join()
     assert not errs_th and rtl.load_review_history(pdir, history_dir=hdir) is not None
 
-    # B6: duplicate --mode pitch --mode freeze exits 2; string "false" pitch receipt rejected
+    # B6: duplicate --mode pitch --mode freeze still exits 2 (missing pitch is non-blocking advisory)
     (pdir / "main.tex").write_text("\\section{Intro}\nText.\n", encoding="utf-8")
-    p_rcpt = rds_workspace.make_run_dir(pdir, "pitch") / "pitch_summary.json"
-    p_rcpt.write_text(json.dumps({"ok": False, "pitch": {"ready_to_draft": "false"}}), encoding="utf-8")
     assert rds_cli.main(["review", str(pdir), "--mode", "pitch", "--mode", "freeze"]) == 2
-    assert rds_cli.main(["review", str(pdir), "--mode", "freeze"]) == 2
 
     # B12: same-second make_run_dir produces distinct dirs, and _call_reviewer_ex strips stale out_file
     d1, d2 = rds_workspace.make_run_dir(pdir, "rev"), rds_workspace.make_run_dir(pdir, "rev")

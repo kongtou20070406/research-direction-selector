@@ -34,48 +34,16 @@ When revising an existing manuscript rather than drafting from scratch, never ap
 | **Boundary prediction** | Vary the condition that the mechanism predicts should reverse or alter its effect. | Revise the proposed dependence when the predicted pattern fails; never bury reversals in a one-line caveat. |
 | **External validity** | Repeat the decisive comparison under the intended real task conditions (checking synthetic tasks for 0-training CPU shortcuts first). | Restrict transfer claims to the exact conditions supported by evidence. |
 
-**Automated Progression, Unified Scoreboard & Controlled Rollback**: Within an approved tier, the workflow advances automatically (`revise -> verify -> page self-audit -> cold review -> compare`) and tracks a unified 1–6 `scoreboard` (`overall_score_6`, `composite_score_6`, `best_score_6`, plus separated `method` / `novelty` / `exposition` scores) across `~/.rds/review_history/`. Clearing `>= 4.5` with zero major blockers advances automatically (`method -> novelty -> exposition -> stage3_final`). If Tier 2 or Tier 3 uncovers a deeper structural or methodological flaw (`escalation_needed != none`), the loop pauses immediately (`pause_for_human_rollback`) so the author can keep the current tier or roll back explicitly (`rds review <target> --rollback tier1|tier2`).
+**Unified Scoreboard, Hard 2-Round Stop & Controlled Rollback**: Within an approved tier, the workflow tracks one unified manuscript-level `review_round` and 1–6 `scoreboard` (`overall_score_6`, `composite_score_6`, `best_score_6`, plus separated `method` / `novelty` / `exposition` scores) across `~/.rds/review_history/` keyed by canonical paper root. Single-pass review checks `[missing_inference]` and single-canonical-method identity with zero extra LLM calls. Attempting a 3rd `--mode review` round hard-stops pre-call (`exit 2`, 0 tokens) and requires either finalizing via `rds review <target> --mode freeze` or explicitly resetting via `rds review <target> --rollback tier1|tier2`. If Tier 2 or Tier 3 uncovers a deeper structural or methodological flaw (`escalation_needed != none`), pause immediately for author rollback approval.
 
 ## Stage 0 Scope Blueprint
 
-Before writing LaTeX or generating figures, prepare a single **bilingual (Chinese + English) Markdown blueprint** in one document so the author can audit logic rapidly in Chinese while locking exact English terminology and exhibit headers upfront:
+Before writing any `.tex` file or generating figures, write a **free-form 1-page `blueprint.md`** (unlinted, 0 `.tex` required) containing:
+- **Working Title & 150-word Abstract** answering the 4 beats (**Open question -> Why prior work fails -> Single core change -> Established consequence**, 0–3 headline numbers).
+- **5-line Figure 1 Storyboard** (1-sentence takeaway, dominant geometric Hero, reading eye-flow, `<= 6` labels using the single canonical method name, explicit omissions).
+- **Conditions, Exclusions & Core Exhibits**: 2–3 validity preconditions/failure regimes, superseded baselines/legacy tracks cut from main text, and a 1-question-per-table exhibit list (Table 1 Main Results, Table 2 Ablations mirroring §3 components 1-to-1).
 
-```markdown
-# Stage 0 Scope Blueprint / 范围蓝图 — <Working Title / 暂定题目>
-
-## 0. Four Questions for the Abstract / 摘要论证四问
-Use these questions to inspect the argument. Sentence counts, order, and emphasis follow the contribution.
-
-- **Beat 1 · Open question / 在什么条件下，什么问题仍未解决**: <ZH> | <EN>
-- **Beat 2 · Key observation / 哪条观察、反例、约束或前提改变了认识**: <ZH> | <EN>
-- **Beat 3 · Intellectual advance / 本文提出、发现、排除或证明了什么**: <ZH> | <EN>
-- **Beat 4 · Established consequence / 在证据或假设允许的范围内，现在能得出什么结论**: <ZH> | <EN>
-
-## 1. Central Claim & Reasoning / 核心主张与推理依据
-- **ZH**: <不超过 2 句自然语言，陈述核心主张及其推理链（方法、发现、负结果或理论均可）>
-- **EN**: <= 2 plain sentences stating the central claim and the reasoning that connects observation/assumptions to it.
-
-## 2. Conditions & Limits / 成立条件与适用边界
-- **ZH**: <2–3 条成立条件 + 明确失效场景或适用边界>
-- **EN**: 2–3 concrete conditions required for the claim to hold, plus the exact failure regime or scope boundary.
-
-## 3. Exclusion List / 删减清单
-- **ZH**: <明确从正文移除或移入附录的旧实验、历史支线与次要变体>
-- **EN**: Superseded baselines, legacy tracks, and optional add-ons removed from main text or moved to Appendix.
-
-## 4. Exhibit Skeleton / 图表骨架（一表一题，外部基线均标出处）
-- **Figure 1**: <ZH 说明> | <EN mechanism / primary visual contrast>
-- **Table 1 (Main Results / 主结果表)**: <columns, cited baselines, & datasets>
-- **Table 2 (Ablations & Controls / 消融与机制对照)**: <rows mirroring §3 components 1-to-1>
-- **Table 3 (Scaling / Efficiency / OOD, optional / 可选)**: <columns & budgets>
-
-## 5. Section Theses / 各节主题句
-- **§1 Intro / 引言**: <ZH> | <EN>
-- **§2 Setup / 设定**: <ZH> | <EN>
-- **§3 Method / 方法**: <ZH> | <EN>
-- **§4 Experiments / 实验**: <ZH> | <EN>
-- **§5 Limitations / 局限性**: <ZH> | <EN>
-```
+Run `rds pitch <dir>` on the 0-`.tex` blueprint directory for a **45-second Cold-Advisor Read** (an ICML/NeurIPS advisor who only knows Mamba/ViT) returning 5 JSON keys (`open_problem`, `why_prior_fail`, `one_change`, `lab_bookkeeping`, `ready_to_draft`), then obtain explicit human sign-off before drafting LaTeX.
 
 Before populating the blueprint, execute three editorial steps on the verified result inventory:
 1. **Plain inventory**: List verified matched-budget main results, ablations, scaling/OOD curves, and observed failure regimes without internal script identifiers.

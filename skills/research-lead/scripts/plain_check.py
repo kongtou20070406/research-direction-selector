@@ -1,11 +1,11 @@
-"""Zero-token plain-language, prose audit & machine-draft habit checker (adapted from mizorewww/ml-paper-audit, MIT License).
+"""Zero-token plain-language, prose honesty & ACL ARR compliance checker (adapted from mizorewww/ml-paper-audit, MIT License).
 
-Four-view zero-token parser (prose, stat, link, sections) + 3-tier diagnostics (`blocker` / `warn` / `nit`):
-- `blocker` / `warn`: structure, cadence rhythm, rhetoric/honesty, and ACL ARR compliance (0% FP on pre-AI classics).
-- `nit`: original 28 machine-draft habits (`H01-H28`), sense clashes, and hyphenated compound rate (never elevates `audit_risk`).
+Four-view zero-token parser (prose, stat, link, sections) + 2-tier prose diagnostics (`blocker` / `warn`, 0% FP on pre-AI classics):
+- `blocker` / `warn`: long-sentence cadence runs, unsupported `significantly` claims, evasive spin, boundary honesty, and ACL ARR compliance.
+- `chat`: plain-language supervisor check (`CHAT-FORMULA`, `CHAT-ACRONYM-LOAD`, `CHAT-REPORT-WALL`, `CHAT-NUMBER-BRICK`, `CHAT-BACKTICK-SPAM`, `CHAT-BOLD-OUTLINE`, `CHAT-HYPE`, `CHAT-ORPHAN-OPTION`).
 
 Usage:
-    python skills/research-lead/scripts/plain_check.py --mode prose path/to/draft.tex [--venue auto|acl|icml|neurips] [--no-nits] [--json]
+    python skills/research-lead/scripts/plain_check.py --mode prose path/to/draft.tex [--venue auto|acl|icml|neurips] [--json]
     python skills/research-lead/scripts/plain_check.py --mode chat path/to/reply.md [--json]
 """
 
@@ -13,71 +13,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
-
-# 28 machine-draft habits + foreign connectives from mizorewww/ml-paper-audit (`check_paper.py`, MIT License).
-# Downgraded to `nit` with context-aware exclusions (proofs/math/citations stripped; standard ML terms exempted).
-HABITS: tuple[tuple[str, str, int, str], ...] = (
-    ("H01-so-clause", r",\s+so\s+(?!that\b|as\b|far\b|on\b|forth\b|much\b|many\b|called\b|-called)[A-Za-z\\$]", 0,
-     "split; 'Therefore,' / 'As a result,' / fronted 'Since ...,' / ', thereby V-ing'"),
-    ("H02-every", r"\bevery\b", re.I, "'each' / 'for each'"),
-    ("H03-motion-verb", r"\b(?:shrinks?|shrinking|grows|beats?|caps|stays|lies within|falls (?:from|to)|lowers|raises)\b", 0,
-     "reduces / decreases / increases / remains / outperforms / is within"),
-    ("H04-against-compare", r"\bAgainst\b|\bagainst\b(?!\s+(?:\S+\s+)?(?:noise|perturbations?|corruptions?|outliers?|threats?|shifts?|adversarial|attacks?))", 0,
-     "compared to / compared with / 'with X as ground truth'"),
-    ("H05-coined-label",
-     r"(?<!bandit\s)(?<!multi-armed\s)\barms?\b"
-     r"|(?<!hyperparameter\s)(?<!grid\s)\bsweep(?:s|ing)?\b"
-     r"|\bsurrogate\b(?!\s+(?:loss|objective|model|gradient|reward|function)s?\b)"
-     r"|\b(?:headline|seed[- ]means?|by construction|catalogue|analogue|stress[- ]tests?)\b",
-     re.I, "main result / average over seeds / baselines / plain description"),
-    ("H06-draft-label",
-     r"\badditiv(?:e|ity)\b(?!\s+(?:Gaussian|white|uniform|Laplace|isotropic|observation|measurement|process|channel)?\s*(?:noise|perturbation|bias|term|offset|constant|model|composition|attention)s?\b)"
-     r"|\b(?:ideali[sz](?:ed|ation|e)|regimes?|resolv(?:e|es|ed|able))\b",
-     re.I, "simplified / setting / detect, distinguish"),
-    ("H07-proof-register", r"\b(?:recovers?|reduces? to|amounts? to|coincides?|speciali[sz](?:ing|ation)|in place of|iterates|inductively|whenever|rests? on)\b", re.I,
-     "is equivalent to / corresponds to / replacing X with Y / relies on / when / yields"),
-    ("H08-bare-appendix", r"\(\s*Appendix\s*~?\s*\\ref", 0, "'(see Appendix~\\ref{})'"),
-    ("H09-needs-extra", r"\bneeds\b|\bextra\b", re.I, "requires / additional / without additional"),
-    ("H10-derivation-gives", r"\b(?:which gives|gives|giving)\b", 0, "'yields:' for derivation steps"),
-    ("H11-metaphor-verb", r"\b(?:pays?|buys?|one-time cost|trades?\b[^.]{0,40}\bagainst|carr(?:y|ies))\b", re.I,
-     "requires / reduces / share the same / contains / improves / affects"),
-    ("H12-prediction-wording", r"\bis (?:expected|predicted) to\b|\b(?:makes|gives|carries) no prediction", re.I,
-     "should / may / is likely to / 'the analysis does not predict'"),
-    ("H13-mid-therefore", r"(?<=[a-z,])\s+therefore\b", 0, "sentence-initial 'Therefore,'"),
-    ("H14-initial-its", r"(?:^|[.!?]\s+)Its\s", re.M, "name the referent explicitly"),
-    ("H15-stance-predicate", r"\bis (?:standard|established)\b|\bstandard practice\b|\bwe claim\b|\bnot a (?:claimed )?contribution\b", re.I,
-     "'is widely adopted' / '..., rather than a contribution of this paper'"),
-    ("H16-table-agent", r"(?:Table|Figure)~?\s*\\ref\{[^}]*\}\s+(?:lists|compares|measures|gives|scores|recomputes)\b", 0,
-     "'We report ... in Table X' / 'Table X reports / summarizes / shows'"),
-    ("H17-theory-subject", r"\b[Tt]he theory (?:checks?|predicts?|does|shows|says)\b|What the theory predicts", 0,
-     "'our analysis ...' / 'we do not predict ...'"),
-    ("H18-scope-limit", r"\bdoes not cover\b|\blies outside\b|\bcovers only\b", re.I, "beyond / 'is (still) limited to'"),
-    ("H19-question-runin", r"\\textbf\{(?:What|Why|How|When|Which|Where)\b[^}]{0,60}\.\}", 0, "noun-phrase heads: 'Impact of X.'"),
-    ("H20-we-write", r"\b[Ww]e write\b", 0, "'..., where X denotes ...' / 'denoted as'"),
-    ("H21-not-y-tail", r",\s+not\s+(?:a|an|the|on|in|by|for|to)\b", 0, "'rather than'"),
-    ("H22-is-called", r"\b(?:is|are) called\b|\bcalls? a tie\b|\btie called\b", 0, "'is considered X if ...'"),
-    ("H23-mid-however", r",\s*however\b", 0, "sentence-initial 'However,'"),
-    ("H24-latter-former", r"\b[Tt]he (?:latter|former)\b", 0, "repeat the noun"),
-    ("H25-next-to", r"\bnext to\b", re.I, "'together with'"),
-    ("H26-flagged", r"\bflag(?:s|ged|ging)?\b", re.I, "'mark(ed)'"),
-    ("H27-into-context", r"\b(?:put|puts|placed?) [^.]{0,40}\binto context\b|\bin context\b", re.I, "'serves as a reference for'"),
-    ("H28-foreign-connective", r"\bIdeally,|(?:^|[.!?]\s+)Nor\s|\blikewise\b|\bis not free\b|\bempirical question\b|\bAs a direct corollary\b", re.M,
-     "'Intuitively' / 'It also does not' / 'Moreover,' / 'requires additional' / 'we test whether'"),
-)
-_TEX_CMD_HABITS = frozenset({"H08-bare-appendix", "H16-table-agent", "H19-question-runin"})
-
-_SENSE_CLASHES: tuple[tuple[str, str, str], ...] = (
-    ("CLASH-X-AWARE", r"\b[a-z]{3,}-aware\b", "state what the step does instead of 'X-aware'"),
-    ("CLASH-X-LOCKED", r"\b[a-z]{3,}-(?:locked|locking|agnostic|neutral)\b", "use a plain phrase ('fixed X', 'that ignores X')"),
-    ("CLASH-SEED-NOISE", r"\bseed\s+noise\b", "use 'run-to-run variation' or 'data-order noise'"),
-)
 
 # ── Four-view LaTeX / Markdown / Plain parser helpers ────────────────────────
 
@@ -103,55 +44,8 @@ _SEC_HEADING_RE = re.compile(
     re.M,
 )
 
-# ── Structural, rhythm, rhetoric, honesty & ACL ARR patterns ─────────────────
+# ── Honesty & ACL ARR patterns ───────────────────────────────────────────────
 
-_INTRO_CLICHE_RE = re.compile(
-    r"\b(?:in recent years|remarkable breakthroughs?|wide range of (?:applications|tasks|domains)|"
-    r"plays? an? increasingly (?:important|vital|crucial) role|has (?:attracted|garnered) (?:increasing|widespread|growing) attention|"
-    r"rapid (?:advancement|development|progress) of)\b",
-    re.I,
-)
-_RIGID_CONTRIB_PROSE_RE = re.compile(
-    r"\bfirst,\s+we\s+(?:propose|introduce|present|design)\b[\s\S]{0,450}?\bsecond,\s+we\s+(?:propose|introduce|present|design|develop)\b[\s\S]{0,450}?\bthird,\s+(?:we\s+(?:conduct|perform)|extensive\s+experiments)\b",
-    re.I,
-)
-_ITEM_RE = re.compile(r"\\item\s+([^\n]{6,140})")
-_ACRONYM_DEF_RE = re.compile(r"\b([A-Z][a-z]+(?:[\s-]+[A-Za-z][a-z]+){1,5})\s*\(([A-Z][A-Z0-9-]{1,7})\)")
-_STANDARD_ACRONYMS = frozenset({
-    "NLP", "ML", "AI", "DL", "RL", "CV", "LLM", "LM", "LSTM", "GRU", "RNN", "CNN", "MLP", "FFN", "GAN", "VAE",
-    "BERT", "GPT", "VIT", "MAE", "CLIP", "BLIP", "T5", "BART", "BLEU", "ROUGE", "METEOR", "GLUE", "SUPERGLUE",
-    "SQuAD", "MMLU", "GSM", "CFG", "PCFG", "POS", "NER", "NLI", "MT", "QA", "ASR", "TTS", "OCR", "IR",
-    "SGD", "ADAM", "KL", "MSE", "RMSE", "PSNR", "SSIM", "LPIPS", "FID", "IOU", "MAP", "AUC", "ROC", "F1", "EM",
-    "GPU", "CPU", "TPU", "RAM", "VRAM", "FLOP", "FLOPS", "FP32", "FP16", "BF16", "INT8", "OOD", "IID", "SVD",
-    "PCA", "EMA", "KV", "ROPE", "LORA", "PEFT", "RLHF", "DPO", "PPO", "MPC", "CEM", "ODE", "PDE", "SDE", "API",
-    "ARR", "ACL", "EMNLP", "NAACL", "TACL", "ICML", "NEURIPS", "ICLR", "CVPR", "ICCV", "ECCV", "JMLR", "TPAMI",
-})
-_AI_VOCAB_RE = re.compile(
-    r"\b(?:delve(?:s|d|ing)?|tapestry|seamlessly|holistically|paradigm shift|intricate interplay|"
-    r"pivotal role|ever[- ]evolving|testament to|meticulously crafted|burgeoning|underscores? the importance|"
-    r"game[- ]changing|groundbreaking|unparalleled performance|revolutioniz(?:e|es|ed|ing))\b",
-    re.I,
-)
-_BOOSTER_RE = re.compile(
-    r"\b(?:notably|moreover|furthermore|crucially|fundamentally|remarkably|compellingly|dramatically|"
-    r"seamlessly|holistically|impressively|substantially|tremendously)\b",
-    re.I,
-)
-_PARTICIPLE_TAIL_RE = re.compile(
-    r"(?:,\s+(?:thereby\s+)?|\band\s+)(?:demonstrating|highlighting|confirming|underscoring|showcasing|revealing|validating|"
-    r"illustrating|reaffirming|substantiating|paving\s+the\s+way(?:\s+for)?)\s+(?:that|the|its|our|this|a|how|why)\b",
-    re.I,
-)
-_HIGH_CONF_TAIL_RE = re.compile(
-    r"(?:,\s+(?:thereby\s+)?|\band\s+)(?:underscoring|showcasing|reaffirming|substantiating|paving\s+the\s+way)\b",
-    re.I,
-)
-_SYMMETRY_EN_RE = re.compile(
-    r"(?:\bnot\s+only\b[^.!?;\n]{3,90}\bbut\s+(?:also\b)?|\brather\s+than\b[^.!?;\n]{3,80},|"
-    r"\binstead\s+of\b[^.!?;\n]{3,80},|(?:^|[.!?]\s+)while\b[^.!?;\n]{5,90},)",
-    re.I,
-)
-_SYMMETRY_ZH_RE = re.compile(r"(?:不是[^。！？\n]{2,35}而是|并非[^。！？\n]{2,35}而是|既[^。！？\n]{2,25}又|不仅[^。！？\n]{2,35}而且)")
 _SIGNIFICANT_CLAIM_RE = re.compile(
     r"\bsignificantly\s+(?:outperforms?|improves?|surpasses?|exceeds?|beats?|reduces?|enhances?|boosts?)\b",
     re.I,
@@ -201,10 +95,6 @@ _BOUNDARY_HONESTY_RE = re.compile(
     r"\b(?:limitation|limitations|fail(?:s|ed|ure|ures)?|degrad(?:e|es|ed|ation)|worse\s+than|underperform|"
     r"negative\s+result|does\s+not\s+(?:generalize|hold|improve|scale)|break(?:s|down)|trade[- ]?off|assumption|"
     r"out[- ]of[- ]distribution|failure\s+(?:mode|case)|boundary|caveat|unresolved)\b",
-    re.I,
-)
-_MONOTONOUS_OPENER_RE = re.compile(
-    r"^(?:moreover|furthermore|additionally|in addition|notably|importantly|consequently)\b",
     re.I,
 )
 _CAMERA_READY_RE = re.compile(
@@ -367,7 +257,6 @@ def build_text_views(text: str, *, is_latex: bool | None = None) -> dict[str, An
         "doc_scope": doc_scope,
         "link_view": link_view,
         "stat_view": stat_view,
-        "prose_tex_cmds": prose_tex_cmds,
         "prose_view": prose_view,
         "sections": sections,
     }
@@ -392,16 +281,6 @@ def _split_sentences_with_lines(text: str, base_line: int = 1) -> list[tuple[int
     if tail:
         out.append((base_line + clean.count("\n", 0, pos), re.sub(r"\s+", " ", tail)))
     return out
-
-
-def _cv(vals: list[int]) -> float:
-    if len(vals) < 2:
-        return 1.0
-    mean = sum(vals) / len(vals)
-    if mean <= 0:
-        return 1.0
-    var = sum((x - mean) ** 2 for x in vals) / len(vals)
-    return math.sqrt(var) / mean
 
 
 def _mk_finding(
@@ -433,96 +312,25 @@ def _detect_venue(link_view: str, venue: str) -> str:
     return "general"
 
 
-def check_prose(text: str, *, venue: str = "auto", include_nits: bool = True) -> dict[str, Any]:
-    """Run 4-view structural/rhythm/rhetoric/honesty/ARR audit + downgraded H01-H28 nits."""
+def check_prose(text: str, *, venue: str = "auto", include_nits: bool = False) -> dict[str, Any]:
+    """Run 4-view rhythm, statistical honesty, evasive-spin & ACL ARR audit (`blocker` / `warn`)."""
+    del include_nits  # preserved for backwards caller compatibility
     views = build_text_views(text)
     prose = views["prose_view"]
     stat = views["stat_view"]
     link = views["link_view"]
-    tex_cmds = views["prose_tex_cmds"]
     sections = views["sections"]
     doc_scope = views["doc_scope"]
     eff_venue = _detect_venue(link, venue)
 
     findings: list[dict[str, Any]] = []
 
-    # 1. STRUCT-INTRO-CLICHE (Abstract + first 2 paragraphs of Introduction, or body snippet if no sections)
-    intro_secs = [s for s in sections if s["key"] in ("abstract", "introduction")]
-    if not intro_secs and doc_scope == "snippet":
-        intro_secs = [s for s in sections if s["key"] == "body"]
-    cliche_hits: list[dict[str, Any]] = []
-    for sec in intro_secs:
-        paras = [p for p in re.split(r"\n\s*\n", sec["prose"]) if p.strip()][:2]
-        head_txt = "\n\n".join(paras)
-        for m in _INTRO_CLICHE_RE.finditer(head_txt):
-            ln = sec["start_line"] + head_txt.count("\n", 0, m.start())
-            cliche_hits.append({"line": ln, "snippet": m.group(0)})
-    if cliche_hits:
-        findings.append(_mk_finding(
-            "STRUCT-INTRO-CLICHE", "warn", "structure", len(cliche_hits),
-            "open with the concrete unresolved problem or tension rather than generic progress clichés",
-            "Delete the opening cliché and state the specific technical constraint or failure in sentence 1.",
-            cliche_hits,
-        ))
-
-    # 2. STRUCT-RIGID-CONTRIB (rigid First/Second/Third or >=3 boilerplate \item openers in Intro)
-    contrib_secs = [s for s in sections if s["key"] in ("introduction", "body")]
-    rigid_hits: list[dict[str, Any]] = []
-    for sec in contrib_secs:
-        for m in _RIGID_CONTRIB_PROSE_RE.finditer(sec["prose"]):
-            ln = sec["start_line"] + sec["prose"].count("\n", 0, m.start())
-            rigid_hits.append({"line": ln, "snippet": re.sub(r"\s+", " ", m.group(0))[:80]})
-        items = list(_ITEM_RE.finditer(sec["raw"]))
-        if len(items) >= 3:
-            openers = [re.sub(r"\\textbf\{|\}|[^a-z\s]", "", it.group(1).lower()).split()[:2] for it in items]
-            tpl_cnt = sum(1 for op in openers if op and op[0] in ("first", "second", "third", "method", "experiments", "theory", "we"))
-            same_first = len({op[0] for op in openers if op}) == 1
-            if (same_first and len(items) >= 3 and openers[0] and openers[0][0] in ("we", "first")) or tpl_cnt >= 3 and any(op and op[0] in ("first", "method") for op in openers):
-                ln = sec["start_line"] + sec["raw"].count("\n", 0, items[0].start())
-                rigid_hits.append({"line": ln, "snippet": items[0].group(1)[:80]})
-    if rigid_hits:
-        findings.append(_mk_finding(
-            "STRUCT-RIGID-CONTRIB", "warn", "structure", len(rigid_hits),
-            "replace formulaic First/Second/Third contribution lists with specific mechanisms or findings",
-            "Merge boilerplate contribution bullets into 1-2 direct sentences or lead each bullet with the concrete mechanism/finding.",
-            rigid_hits,
-        ))
-
-    # 3. STRUCT-ACRONYM-INFLATION (>=3 newly defined custom acronyms in a single section)
-    acr_hits: list[dict[str, Any]] = []
-    for sec in sections:
-        if sec["key"] in ("preamble", "acknowledgments"):
-            continue
-        defined: list[tuple[int, str]] = []
-        seen_acr: set[str] = set()
-        for m in _ACRONYM_DEF_RE.finditer(sec["prose"]):
-            acr = m.group(2).upper()
-            if acr in _STANDARD_ACRONYMS or acr in seen_acr:
-                continue
-            seen_acr.add(acr)
-            ln = sec["start_line"] + sec["prose"].count("\n", 0, m.start())
-            defined.append((ln, f"{m.group(1)} ({acr})"))
-        if len(defined) >= 3:
-            acr_hits.append({"line": defined[0][0], "section": sec["title"], "snippet": ", ".join(x[1] for x in defined[:4])})
-    if acr_hits:
-        findings.append(_mk_finding(
-            "STRUCT-ACRONYM-INFLATION", "warn", "structure", len(acr_hits),
-            "keep newly coined acronyms <=2 per section; refer to secondary modules by plain descriptive phrases",
-            "Keep at most 1-2 central method acronyms and spell out secondary components in plain words.",
-            acr_hits,
-        ))
-
-    # 4 & 5. RHYTHM-LONG-RUN & RHYTHM-UNIFORM-CADENCE (computed across body prose excluding references/acks)
+    # 1. RHYTHM-LONG-RUN (computed across body prose excluding preamble/acks)
     body_sents: list[tuple[int, str]] = []
-    para_word_counts: list[int] = []
     for sec in sections:
         if sec["key"] in ("preamble", "acknowledgments"):
             continue
         body_sents.extend(_split_sentences_with_lines(sec["prose"], sec["start_line"]))
-        for p in re.split(r"\n\s*\n", sec["prose"]):
-            pw = len(re.findall(r"[A-Za-z][A-Za-z'-]*", p))
-            if pw >= 15:
-                para_word_counts.append(pw)
     sent_lens = [len(re.findall(r"[A-Za-z][A-Za-z'-]*", s)) for _, s in body_sents]
     long_runs: list[dict[str, Any]] = []
     run_start = -1
@@ -544,75 +352,10 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = True) ->
             long_runs,
         ))
 
-    valid_sent_lens = [sl for sl in sent_lens if sl >= 4]
-    sent_cv = round(_cv(valid_sent_lens), 3) if len(valid_sent_lens) >= 12 else None
-    para_cv = round(_cv(para_word_counts), 3) if len(para_word_counts) >= 5 else None
-    mono_openers = sum(1 for _, s in body_sents if _MONOTONOUS_OPENER_RE.match(s))
-    has_2_long = any(sent_lens[i] >= 30 and sent_lens[i + 1] >= 30 for i in range(max(0, len(sent_lens) - 1)))
-    secondary_mech = bool(long_runs or has_2_long or mono_openers >= 3)
-    if secondary_mech and ((sent_cv is not None and sent_cv < 0.25) or (para_cv is not None and para_cv < 0.16)):
-        findings.append(_mk_finding(
-            "RHYTHM-UNIFORM-CADENCE", "warn", "rhythm", 1,
-            f"uniform sentence/paragraph cadence (sent_cv={sent_cv}, para_cv={para_cv}) paired with mechanical transitions",
-            "Vary sentence length by letting core findings occupy short 10-16 word sentences and trim repetitive connective openers.",
-            [{"line": body_sents[0][0] if body_sents else 1, "sent_cv": sent_cv, "para_cv": para_cv, "mono_openers": mono_openers}],
-        ))
-
-    # 6. RHET-AI-VOCAB (high-precision pre-2023 0%-FP AI buzzwords)
-    ai_hits = [
-        {"line": prose.count("\n", 0, m.start()) + 1, "snippet": m.group(0)}
-        for m in _AI_VOCAB_RE.finditer(prose)
-    ]
-    if ai_hits:
-        findings.append(_mk_finding(
-            "RHET-AI-VOCAB", "warn", "rhetoric", len(ai_hits),
-            "replace LLM cliché vocabulary with concrete technical verbs and nouns",
-            "Replace each flagged buzzword with the exact mechanism, measurement, or comparison.",
-            ai_hits,
-        ))
-
-    # 7. RHET-BOOSTER-DENSITY (>=4 empty booster adverbs AND >=5.0/1k words on >=120 words)
     words = re.findall(r"[A-Za-z][A-Za-z'-]*", prose)
-    n_words = max(1, len(words))
-    booster_hits = [
-        {"line": prose.count("\n", 0, m.start()) + 1, "snippet": m.group(0)}
-        for m in _BOOSTER_RE.finditer(prose)
-    ]
-    booster_density = round(1000.0 * len(booster_hits) / n_words, 2)
-    if len(words) >= 120 and len(booster_hits) >= 4 and booster_density >= 5.0:
-        findings.append(_mk_finding(
-            "RHET-BOOSTER-DENSITY", "warn", "rhetoric", len(booster_hits),
-            f"empty booster adverb density {booster_density}/1k (>=5.0/1k); cut filler adverbs",
-            "Delete empty transition/emphasis adverbs (notably/moreover/furthermore/crucially) and let the contrast carry the emphasis.",
-            booster_hits,
-        ))
+    valid_sent_lens = [sl for sl in sent_lens if sl >= 4]
 
-    # 7b. RHET-PARTICIPLE-TAIL (trailing participial self-commentary: `, demonstrating/highlighting/underscoring that...`)
-    pt_hits = [{"line": prose.count("\n", 0, m.start()) + 1, "snippet": m.group(0).strip()} for m in _PARTICIPLE_TAIL_RE.finditer(prose)]
-    hc_hits = [{"line": prose.count("\n", 0, m.start()) + 1, "snippet": m.group(0).strip()} for m in _HIGH_CONF_TAIL_RE.finditer(prose)]
-    if len(pt_hits) >= 2 or len(hc_hits) >= 1:
-        merged_pt = pt_hits or hc_hits
-        findings.append(_mk_finding(
-            "RHET-PARTICIPLE-TAIL", "warn", "rhetoric", max(len(pt_hits), len(hc_hits)),
-            "trailing participial self-commentary tells the reader how to interpret a stated observation",
-            "End the sentence after the concrete observation or measurement and drop the trailing `, demonstrating/highlighting/underscoring ...` clause.",
-            merged_pt,
-        ))
-
-    # 7c. RHYTHM-SYMMETRY-CRUTCH (metronome antithesis chains: Rather than/While/Instead of/Not only or 不是…而是/既…又)
-    sym_hits = [{"line": prose.count("\n", 0, m.start()) + 1, "snippet": m.group(0).strip()[:75]} for m in _SYMMETRY_EN_RE.finditer(prose)]
-    sym_hits.extend({"line": prose.count("\n", 0, m.start()) + 1, "snippet": m.group(0).strip()[:75]} for m in _SYMMETRY_ZH_RE.finditer(prose))
-    sym_hits.sort(key=lambda x: x["line"])
-    sym_rate = 1000.0 * len(sym_hits) / n_words
-    if len(sym_hits) >= 3 and (len(words) <= 350 or sym_rate >= 8.0):
-        findings.append(_mk_finding(
-            "RHYTHM-SYMMETRY-CRUTCH", "warn", "rhythm", len(sym_hits),
-            "repeated binary antithesis templates create a mechanical LLM cadence",
-            "Break consecutive `Rather than/While/Not only` or `不是…而是/既…又` seesaws into direct asymmetric declarative sentences.",
-            sym_hits,
-        ))
-
-    # 8. RHET-UNSUPPORTED-SIGNIFICANT (uses stat_view so `$p < 0.01$` & `95% CI` are preserved!)
+    # 2. RHET-UNSUPPORTED-SIGNIFICANT (uses stat_view so `$p < 0.01$` & `95% CI` are preserved!)
     stat_sents = _split_sentences_with_lines(stat, 1)
     unsup_sig: list[dict[str, Any]] = []
     for idx, (ln, s) in enumerate(stat_sents):
@@ -629,7 +372,7 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = True) ->
             unsup_sig,
         ))
 
-    # 9. RHET-EVASIVE-SPIN
+    # 3. RHET-EVASIVE-SPIN
     spin_hits: list[dict[str, Any]] = []
     for ln, s in stat_sents:
         m = _EVASIVE_SPIN_RE.search(s)
@@ -647,7 +390,7 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = True) ->
             spin_hits,
         ))
 
-    # 10–13. ACL 2027 ARR & Manuscript Honesty Checks (manuscript-scoped only!)
+    # 4–7. ACL ARR & Manuscript Honesty Checks (manuscript-scoped only!)
     lim_secs = [s for s in sections if s["key"] == "limitations"]
     if doc_scope == "manuscript":
         if eff_venue == "acl" and not lim_secs:
@@ -694,58 +437,22 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = True) ->
                     anon_hits,
                 ))
 
-    # 14. Downgraded legacy H01-H28 + sense clashes + hyphenated compound rate (`nit`, never raises audit_risk)
-    compounds = [w for w in words if "-" in w and not w.startswith("-") and not w.endswith("-")]
-    compound_rate = round(1000.0 * len(compounds) / n_words, 1)
-    if include_nits:
-        for hid, pat, flags, alt in HABITS:
-            hay = tex_cmds if hid in _TEX_CMD_HABITS else prose
-            hits = []
-            for m in re.finditer(pat, hay, flags=flags):
-                lineno = hay.count("\n", 0, m.start()) + 1
-                snippet = hay[max(0, m.start() - 24) : m.end() + 24].replace("\n", " ").strip()
-                hits.append({"line": lineno, "snippet": snippet})
-            if hits:
-                findings.append(_mk_finding(hid, "nit", "habit", len(hits), alt, f"Prefer {alt}.", hits))
-        for cid, pat, alt in _SENSE_CLASHES:
-            hits = [
-                {"line": prose.count("\n", 0, m.start()) + 1, "match": m.group(0)}
-                for m in re.finditer(pat, prose, flags=re.I)
-            ]
-            if hits:
-                findings.append(_mk_finding(cid, "nit", "clash", len(hits), alt, f"Rewrite: {alt}.", hits))
-        if n_words >= 80 and compound_rate > 41.0:
-            findings.append(_mk_finding(
-                "COIN-HYPHEN-RATE", "nit", "habit", len(compounds),
-                f"hyphenated compound rate {compound_rate}/1k > 41/1k; rewrite one-off compounds as plain phrases",
-                "Unpack ad-hoc hyphenated modifiers into plain noun or prepositional phrases.",
-                [{"line": 1, "match": w} for w in compounds[:6]],
-            ))
-
-    every_n = len(re.findall(r"\bevery\b", prose, re.I))
-    each_n = len(re.findall(r"\beach\b", prose, re.I))
     counts = {
         "blocker": sum(1 for f in findings if f["severity"] == "blocker"),
         "warn": sum(1 for f in findings if f["severity"] == "warn"),
-        "nit": sum(1 for f in findings if f["severity"] == "nit"),
+        "nit": 0,
     }
-    audit_risk = "high" if counts["blocker"] > 0 else ("medium" if counts["warn"] >= 2 else ("low" if counts["warn"] == 0 else "medium"))
+    audit_risk = "high" if counts["blocker"] > 0 else ("medium" if counts["warn"] >= 2 else "low")
     return {
         "mode": "prose",
         "doc_scope": doc_scope,
         "venue": eff_venue,
         "is_latex": views["is_latex"],
         "words": len(words),
-        "compound_rate_per_1k": compound_rate,
-        "every_per_1k": round(1000.0 * every_n / n_words, 2),
-        "each_per_1k": round(1000.0 * each_n / n_words, 2),
         "audit_risk": audit_risk,
         "audit_counts": counts,
         "metrics": {
             "sentences": len(valid_sent_lens),
-            "sent_cv": sent_cv,
-            "para_cv": para_cv,
-            "booster_per_1k": booster_density,
             "sections": [s["key"] for s in sections],
         },
         "finding_count": sum(f["count"] for f in findings),
@@ -824,8 +531,9 @@ def _find_backtick_spam(text: str) -> list[dict[str, Any]]:
     return hits
 
 
-def check_chat(text: str, *, max_chars: int = 450) -> dict[str, Any]:
+def check_chat(text: str, *, max_chars: int | None = None) -> dict[str, Any]:
     """Check a supervisor chat summary against ml-paper-audit's plain-language constraints."""
+    del max_chars  # no mechanical chat length cap; kept for caller compatibility
     findings: list[dict[str, Any]] = []
     if _CHAT_FORMULA_RE.search(text):
         findings.append({"code": "CHAT-FORMULA", "count": len(_CHAT_FORMULA_RE.findall(text)), "prefer": "explain the relation in plain words without inline LaTeX formulas"})
@@ -857,8 +565,6 @@ def check_chat(text: str, *, max_chars: int = 450) -> dict[str, Any]:
             "count": len(ref_opts),
             "prefer": f"referenced option {missing_str} without listing explicit A/B options; write out each option (action + cost/tradeoff) before recommending one",
         })
-    if len(text.strip()) > max_chars:
-        findings.append({"code": "CHAT-TOO-LONG", "count": len(text.strip()), "prefer": f"trim routine chat summary toward <= {max_chars} chars and move detail behind links"})
     return {
         "mode": "chat",
         "chars": len(text.strip()),
@@ -868,28 +574,24 @@ def check_chat(text: str, *, max_chars: int = 450) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Four-view plain-language, prose audit & machine-draft habit checker (0 LLM tokens).")
+    ap = argparse.ArgumentParser(description="Four-view plain-language, prose honesty & ACL ARR compliance checker (0 LLM tokens).")
     ap.add_argument("file", nargs="?", type=Path, default=None, help="File or directory to inspect (reads stdin if omitted).")
     ap.add_argument("--mode", choices=("prose", "chat"), default="prose")
     ap.add_argument("--venue", choices=("auto", "acl", "icml", "neurips", "cvpr", "jmlr", "general"), default="auto")
-    ap.add_argument("--no-nits", action="store_true", help="Suppress low-priority H01-H28 / sense-clash / hyphen nits.")
-    ap.add_argument("--max-chars", type=int, default=450, help="Soft length budget for --mode chat.")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
     raw = load_text_with_inputs(args.file) if args.file else sys.stdin.read()
-    res = check_chat(raw, max_chars=args.max_chars) if args.mode == "chat" else check_prose(raw, venue=args.venue, include_nits=not args.no_nits)
+    res = check_chat(raw) if args.mode == "chat" else check_prose(raw, venue=args.venue)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if res["mode"] == "prose":
         c = res["audit_counts"]
-        print(f"PLAIN_CHECK [prose] risk={res['audit_risk']} scope={res['doc_scope']} venue={res['venue']} blocker={c['blocker']} warn={c['warn']} nit={c['nit']}")
+        print(f"PLAIN_CHECK [prose] risk={res['audit_risk']} scope={res['doc_scope']} venue={res['venue']} blocker={c['blocker']} warn={c['warn']}")
         for f in res["findings"]:
             if f["severity"] in ("blocker", "warn"):
                 print(f"  - [{f['severity'].upper()}][{f['code']}] L{f['line']} ({f['count']}) -> {f['rewrite']}")
-        if c["nit"]:
-            print(f"  + {c['nit']} advisory nit(s) (pass --json for line-level details, or --no-nits to hide)")
     else:
         print(f"PLAIN_CHECK [chat] findings={res['finding_count']}")
         for f in res["findings"]:

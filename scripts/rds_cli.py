@@ -142,19 +142,10 @@ def _cmd_review(rest: list[str]) -> int:
     is_full_gate2 = (eff_mode in ("review", "freeze")) and not (want_blank or "--compare" in norm or "--dry-run" in norm)
     if is_full_gate2 and not skip_pitch:
         pitch_p = Path(ws["latest_pitch"]) if ws.get("latest_pitch") else None
-        if pitch_p is None or not pitch_p.is_file():
-            print("GATE 1 REQUIRED: no Gate 1 pitch receipt (pitch_summary.json) found. Run `rds pitch` first or pass `--skip-pitch`.", file=sys.stderr)
-            return 2
-        try:
-            p_raw = json.loads(pitch_p.read_text(encoding="utf-8-sig"))
-            p_inner = p_raw.get("pitch") if isinstance(p_raw, dict) else None
-        except (OSError, ValueError, AttributeError):
-            p_raw, p_inner = None, None
-        p_ok = isinstance(p_raw, dict) and (p_raw.get("ok") is not False) and isinstance(p_inner, dict) and (p_inner.get("ready_to_draft") is True)
-        if not p_ok:
-            gaps = len(p_inner.get("exhibit_gaps") or []) if isinstance(p_inner, dict) else 0
-            print(f"GATE 1 OPEN: latest pitch invalid/failed or ready_to_draft!=true ({gaps} gap(s)). Re-run `rds pitch` or pass `--skip-pitch`.", file=sys.stderr)
-            return 2
+        p_raw = rds_workspace._read_json_safe(pitch_p) if pitch_p else None
+        p_inner = p_raw.get("pitch") if isinstance(p_raw, dict) else None
+        if not (isinstance(p_raw, dict) and p_raw.get("ok") is not False and isinstance(p_inner, dict) and p_inner.get("ready_to_draft") is True):
+            print("NOTE (Stage 0 advisory): no ready_to_draft pitch receipt found; consider running `rds pitch` on a 1-page blueprint first.", file=sys.stderr)
 
     argv = [str(eff), *norm]
     if not want_blank and "--out-dir" not in norm:
@@ -188,15 +179,11 @@ def _cmd_polish_start(rest: list[str]) -> int:
 
 
 def _cmd_polish_done(rest: list[str]) -> int:
-    if _is_help(rest):
-        print("Usage: rds polish-done [target]  (clears active .gate_cache/polish_snapshot.json)")
-        return 0
+    if _is_help(rest): print("Usage: rds polish-done [target]  (clears active .gate_cache/polish_snapshot.json)"); return 0
     target, _ = _pop_target(rest)
-    pdir, _ = _resolve_paper_dir(target)
-    snap = pdir / ".gate_cache" / "polish_snapshot.json"
-    if snap.is_file():
-        snap.unlink()
-    print(f"POLISH SNAPSHOT CLEARED -> {snap}" if not snap.exists() else f"No active polish snapshot under {pdir}")
+    snap = _resolve_paper_dir(target)[0] / ".gate_cache" / "polish_snapshot.json"
+    if snap.is_file(): snap.unlink()
+    print(f"POLISH SNAPSHOT CLEARED -> {snap}" if not snap.exists() else f"No active polish snapshot under {snap.parents[1]}")
     return 0
 
 
@@ -317,16 +304,19 @@ def _cmd_cadence(rest: list[str]) -> int:
 
 def _cmd_fig(rest: list[str]) -> int:
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds fig <audit|compose|joint|set|readability|html|tikz|views> [args...]")
+        print("Usage: rds fig <audit|compose|set|readability|html|tikz> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
-    argv_subs = {"audit": "audit_figure_taste", "tikz": "render_tikz"}
-    main_subs = {"compose": "compose_hybrid_figure", "joint": "joint_figure_audit", "set": "joint_figure_audit", "readability": "pdf_visual_readability", "html": "render_html_svg", "views": "figure_views"}
-    if sub in argv_subs:
-        return _run_argv_main(_load_skill("paper-figure-craft", argv_subs[sub]), f"{argv_subs[sub]}.py", tail)
+    main_subs = {"audit": "audit_figure_taste", "compose": "compose_hybrid_figure", "readability": "pdf_visual_readability", "html": "render_html_svg"}
+    if sub == "set":
+        has_out = any(t in ("--contact-sheet", "--out") or t.startswith(("--contact-sheet=", "--out=")) for t in tail)
+        args = list(tail) if (_is_help(tail) or has_out) else [*tail, "--contact-sheet", "contact_sheet.png"]
+        return _load_skill("paper-figure-craft", "audit_figure_taste").main(args)
+    if sub == "tikz":
+        return _run_argv_main(_load_skill("paper-figure-craft", "render_tikz"), "render_tikz.py", tail)
     if sub in main_subs:
         return _load_skill("paper-figure-craft", main_subs[sub]).main(tail)
-    print(f"rds fig: unknown subcommand {sub!r} (expected audit, compose, joint, set, html, tikz, or views)", file=sys.stderr)
+    print(f"rds fig: unknown subcommand {sub!r} (expected audit, compose, set, readability, html, or tikz)", file=sys.stderr)
     return 2
 
 
@@ -443,7 +433,6 @@ def _cmd_verify(rest: list[str]) -> int:
         ("--repo", {"action": "append", "default": []}), ("--pack", {"action": "append", "default": []}),
         ("--run-invariants", {"action": "store_true"}), ("--strict-public", {"action": "store_true"}),
         ("--with-paper", {"action": "store_true"}), ("--no-sorry", {"action": "store_true"}),
-        ("--ratchet", {"type": Path, "default": None}), ("--save-ratchet", {"type": Path, "default": None}),
         ("--dry-run", {"action": "store_true"}), ("--compact", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"}), ("--ai", {"action": "store_true"}),
     ):
         ap.add_argument(flg, **kw)
@@ -461,7 +450,7 @@ def _cmd_verify(rest: list[str]) -> int:
     repo_dir, pack_out = (Path(args.repo[0]) if args.repo else None), (Path(args.pack[0]) if args.pack else None)
     if (pack_out is not None or args.run_invariants or args.strict_public) and repo_dir is None: return _usage_err("--pack/--run-invariants/--strict-public require --repo <DIR>")
     if repo_dir is not None:
-        if any((target is not None, args.code, args.stage is not None, args.since is not None, args.no_sorry, args.with_paper, args.dry_run, args.ratchet is not None, args.save_ratchet is not None)): return _usage_err("--repo cannot be combined with manuscript/code-audit flags")
+        if any((target is not None, args.code, args.stage is not None, args.since is not None, args.no_sorry, args.with_paper, args.dry_run)): return _usage_err("--repo cannot be combined with manuscript/code-audit flags")
         ra = _load_script("rds_repo_audit")
         rep = ra.run_repo_audit(repo_dir, pack_out=pack_out, run_invariants=bool(args.run_invariants), strict_public=bool(args.strict_public))
         return ra._emit_report(rep, want_json=want_json, compact=True)
@@ -481,11 +470,6 @@ def _cmd_verify(rest: list[str]) -> int:
         checks_run.extend(["paper_gate", "manuscript_formal"])
         pg_errs, pg_warns, _ = _load_skill("paper-write", "paper_gate").run_readonly_checks(paper_target, no_sorry=no_sorry)
         errors.extend(pg_errs); warnings.extend(pg_warns)
-        fm_res = _load_skill("paper-figure-craft", "joint_figure_audit").check_paper_manifests(paper_target)
-        if fm_res.get("found", 0) > 0:
-            checks_run.append("figure_manifest")
-            errors.extend(f"figure_manifest: {e}" for e in (fm_res.get("errors") or []))
-            warnings.extend(f"figure_manifest: {w}" for w in (fm_res.get("warnings") or []))
         eff_pdf = target if (target and target.is_file() and target.suffix.lower() == ".pdf") else (Path(ws["pdf"]) if ws.get("pdf") else None)
         if eff_pdf and eff_pdf.is_file():
             pr = _load_skill("paper-figure-craft", "pdf_visual_readability").check_pdf_readability(eff_pdf)
@@ -493,9 +477,6 @@ def _cmd_verify(rest: list[str]) -> int:
                 checks_run.append("pdf_readability")
                 errors.extend(f"pdf_readability: {e}" for e in (pr.get("errors") or []))
                 warnings.extend(f"pdf_readability: {w}" for w in (pr.get("warnings") or []))
-        if args.ratchet is not None or args.save_ratchet is not None:
-            checks_run.append("prose_ratchet")
-            errors.extend(f"ratchet: {e}" for e in (_load_skill("paper-write", "paper_prose_ratchet").run_ratchet_cli(paper_target, baseline_path=args.ratchet, save_path=args.save_ratchet).get("errors") or []))
         if stage or since_ref or ws.get("polish_snapshot"):
             checks_run.append(f"stage_diff({stage or 'language'})")
             pd = _load_skill("paper-write", "polish_diff")
@@ -521,8 +502,8 @@ def _cmd_verify(rest: list[str]) -> int:
             errors.append(f"code_audit: {code_audit_info.get('error') or 'audit failed or incomplete'}")
         elif not dry_run and (code_audit_info.get("blocking_count", 0) > 0 or not code_audit_info.get("clean", True)):
             errors.append(f"code_audit: {code_audit_info.get('blocking_count', 0)} critical/major issue(s) -> {ca_out / 'code_audit_summary.json'}")
-    if (no_sorry or stage or since_ref or args.ratchet is not None or args.save_ratchet is not None) and "paper_gate" not in checks_run:
-        errors.append("requested manuscript check (--no-sorry/--stage/--since/--ratchet) but no LaTeX sources were found")
+    if (no_sorry or stage or since_ref) and "paper_gate" not in checks_run:
+        errors.append("requested manuscript check (--no-sorry/--stage/--since) but no LaTeX sources were found")
     if not checks_run:
         errors.append("no applicable checks ran (missing program.json, .tex sources, or --code target)")
 
@@ -532,7 +513,7 @@ def _cmd_verify(rest: list[str]) -> int:
         "checks_run": checks_run, "errors": errors, "warnings": warnings, "code_audit": code_audit_info,
     })
     if args.compact:
-        _load_skill("paper-write", "paper_subagent_pack").emit_verify_compact(payload, paper_dir=paper_target, root=root, want_json=want_json)
+        _emit_verify_compact(payload, base_dir=(paper_target if (paper_target and paper_target.is_dir()) else root), want_json=want_json)
     elif want_json:
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     else:
@@ -542,11 +523,29 @@ def _cmd_verify(rest: list[str]) -> int:
     return 0 if payload["ok"] else 1
 
 
+def _emit_verify_compact(payload: dict, *, base_dir: Path | None = None, want_json: bool = False) -> None:
+    full_path, raw = None, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    if base_dir is not None and base_dir.is_dir():
+        try:
+            p = base_dir / ".rds" / "verify_latest.json"; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(raw, encoding="utf-8"); full_path = p
+        except OSError: full_path = None
+    if full_path is None:
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="rds_verify_", suffix=".json", delete=False) as tf:
+                tf.write(raw); full_path = Path(tf.name)
+        except OSError: full_path = None
+    errs, warns = list(payload.get("errors") or []), list(payload.get("warnings") or [])
+    shown, shown_w = (errs[:5], warns[:5]) if full_path else (errs, warns)
+    if want_json:
+        print(json.dumps({"ok": bool(payload.get("ok")), "checks_run": payload.get("checks_run") or [], "error_count": len(errs), "warning_count": len(warns), "errors": [str(e)[:160] if full_path else str(e) for e in shown], "warnings": [str(w)[:160] if full_path else str(w) for w in shown_w], "full_report": str(full_path) if full_path else None}, ensure_ascii=False, separators=(",", ":"))); return
+    lines = [f"VERIFY_DIGEST [{'PASS' if payload.get('ok') else 'FAIL'}] checks={','.join(payload.get('checks_run') or []) or 'none'} errors={len(errs)} warnings={len(warns)}", *(f"  ERR : {str(e).replace(chr(10), ' ')[:130] if full_path else str(e).replace(chr(10), ' ')}" for e in shown), *(f"  WARN: {str(w).replace(chr(10), ' ')[:130] if full_path else str(w).replace(chr(10), ' ')}" for w in shown_w)]
+    if full_path: lines.append(f"FULL_REPORT: {full_path}")
+    print("\n".join(lines))
+
+
 def _cmd_ops(rest: list[str]) -> int:
     """Grouped low-friction ops entry (`rds ops <subcmd> [args...]`)."""
-    if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds ops <subcmd> [args...]\n  Subcommands: " + ", ".join(sorted(OPS_SUBCOMMANDS)))
-        return 0
+    if not rest or rest[0] in ("-h", "--help"): print("Usage: rds ops <subcmd> [args...]\n  Subcommands: " + ", ".join(sorted(OPS_SUBCOMMANDS))); return 0
     sub, tail = rest[0].lower(), rest[1:]
     if sub == "install-cli":
         res = _load_script("bootstrap").install_global_cli_shim()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
+from typing import Sequence
 
 _TOKEN = re.compile(r"\\([A-Za-z@]+\*?|[\s\S])|\$\$?|[{}&]")
 TEX_COMMENT_RE = re.compile(r"(?<!\\)(?:\\\\)*(?P<cmt>%[^\n]*)")
@@ -338,3 +340,99 @@ def match_numeric_token_in_text(token: str, text: str) -> bool:
         if cand_dec == target_dec:
             return True
     return False
+
+
+EXCLUDED_TEX_DIRS = frozenset({".gate_cache", ".gate_backup", "reviews", "review_out", "archive", ".git"})
+STANDARD_TEX_PATTERNS = ("*.tex", "sections*/*.tex", "latex/*.tex", "latex/sections*/*.tex")
+_ZH_INPUT_RE = re.compile(r"\\(?:input|include)\s*\{[^}]*(?:sections_zh/|_zh(?:\.tex)?\b)", re.I)
+_EN_INPUT_RE = re.compile(r"\\(?:input|include)\s*\{[^}]*(?:sections_en/|_en(?:\.tex)?\b)", re.I)
+_CTEX_CLASS_RE = re.compile(r"\\documentclass(?:\[[^\]]*\])?\{[^}]*ctex[^}]*\}", re.I)
+_CJK_PKG_RE = re.compile(r"\\usepackage(?:\[[^\]]*\])?\{(?:xeCJK|ctex|CJKutf8)\}", re.I)
+_MACRO_CMD_RE = re.compile(
+    r"\\(?:(?:new|renew|provide)command|DeclareRobustCommand|(?:new|renew)environment|DeclareMathOperator|"
+    r"(?:New|Renew|Provide|Declare)(?:Expandable)?Document(?:Command|Environment)|def|edef|gdef|xdef)\b\*?"
+)
+_DECL_LINE_RE = re.compile(r"^\s*\\(?:let|documentclass|usepackage|definecolor|hypersetup|geometry|graphicspath|bibliography|bibliographystyle|pagestyle|thispagestyle|set\w+font|input|include|makeatletter|makeatother)\b.*$", re.M)
+_BODY_MARK_RE = re.compile(r"\\(?:begin\{abstract\}|(?:sub)*section\*?|chapter\*?|paragraph\*?)\b")
+
+
+def _strip_macro_defs(tex: str) -> str:
+    """Remove balanced-brace macro/environment definitions so macro bodies never masquerade as prose."""
+    out, pos, n = [], 0, len(tex)
+    for m in _MACRO_CMD_RE.finditer(tex):
+        if m.start() < pos or (m.start() - len(tex[: m.start()].rstrip("\\"))) % 2 == 1:
+            continue
+        out.append(tex[pos : m.start()])
+        cmd, p = m.group(0)[1:].rstrip("*"), m.end()
+        if cmd in ("def", "edef", "gdef", "xdef"):
+            while p < n and tex[p] != "{":
+                p += 2 if tex[p] == "\\" else 1
+            grp = _group(tex, p, "{")
+            pos = grp[1] if grp else m.end()
+        else:
+            if (g := _group(tex, p, "{")) is not None:
+                p = g[1]
+            elif cm := re.match(r"\s*\\(?:[A-Za-z@]+|.)", tex[p:]):
+                p += cm.end()
+            n_args = 3 if cmd.endswith("DocumentEnvironment") else (2 if (cmd.endswith("DocumentCommand") or cmd.endswith("environment")) else 1)
+            pos = _skip_args(tex, _skip_options(tex, p), n_args)
+    out.append(tex[pos:])
+    return "".join(out)
+
+
+def is_zh_tex(rel_path: Path) -> bool:
+    return rel_path.name.lower().endswith("_zh.tex") or any(p.lower() == "sections_zh" for p in rel_path.parts)
+
+
+def classify_tex_role(rel_path: Path, raw_text: str) -> str:
+    """Classify a .tex file as 'zh', 'en', or 'neutral' (shared macros/preamble/wrapper)."""
+    if is_zh_tex(rel_path):
+        return "zh"
+    if rel_path.name.lower().endswith("_en.tex") or any(p.lower() == "sections_en" for p in rel_path.parts):
+        return "en"
+    clean = _strip_macro_defs(strip_tex_comments(raw_text))
+    has_zh_in, has_en_in = bool(_ZH_INPUT_RE.search(clean)), bool(_EN_INPUT_RE.search(clean))
+    body = clean.split("\\begin{document}", 1)[1] if "\\begin{document}" in clean else clean
+    body = body.split("\\end{document}", 1)[0] if "\\end{document}" in body else body
+    body_clean = _DECL_LINE_RE.sub(" ", body)
+    plain = latex_to_text(body_clean)
+    zh_n, en_n = len(re.findall(r"[\u4e00-\u9fff]", plain)), len(re.findall(r"\b[A-Za-z]{3,}\b", plain))
+    if (zh_n >= 6 and zh_n >= en_n) or (zh_n >= 2 and zh_n > en_n and _BODY_MARK_RE.search(body_clean)):
+        return "zh"
+    if en_n >= 3:
+        return "en"
+    if has_zh_in and not has_en_in:
+        return "zh"
+    if has_en_in and not has_zh_in:
+        return "en"
+    if _BODY_MARK_RE.search(body_clean) and zh_n == 0:
+        return "en"
+    if _CTEX_CLASS_RE.search(clean) or (_CJK_PKG_RE.search(clean) and zh_n > 0 and zh_n >= en_n):
+        return "zh"
+    return "neutral"
+
+
+def discover_tex_candidates(paper_dir: Path, patterns: Sequence[str]) -> list[tuple[Path, Path, str, str]]:
+    """Glob `patterns` under `paper_dir`, excluding backup/cache/archive dirs, returning (rel, abs, raw, role)."""
+    seen: set[Path] = set()
+    out: list[tuple[Path, Path, str, str]] = []
+    for pat in patterns:
+        for p in sorted(paper_dir.glob(pat)):
+            rp = p.resolve()
+            if not p.is_file() or rp in seen or (EXCLUDED_TEX_DIRS & set(p.relative_to(paper_dir).parts[:-1])):
+                continue
+            seen.add(rp)
+            rel, raw = p.relative_to(paper_dir), p.read_text(encoding="utf-8-sig", errors="replace")
+            out.append((rel, p, raw, classify_tex_role(rel, raw)))
+    return out
+
+
+def select_active_tex_files(paper_dir: Path, *, patterns: Sequence[str] | None = None, main_tex: str = "") -> list[tuple[Path, Path, str]]:
+    """Select active single-language .tex files (keeping neutral macros/wrappers, excluding inactive ZH/backups)."""
+    cands = discover_tex_candidates(paper_dir, patterns or ("*.tex", "sections*/*.tex"))
+    if (main_tex or "").lower().endswith("_zh.tex"):
+        picked = [(r, p, t) for r, p, t, role in cands if role in ("zh", "neutral")]
+        return picked or [(r, p, t) for r, p, t, _ in cands]
+    if any(role == "en" for _, _, _, role in cands):
+        return [(r, p, t) for r, p, t, role in cands if role in ("en", "neutral")]
+    return [(r, p, t) for r, p, t, _ in cands]
