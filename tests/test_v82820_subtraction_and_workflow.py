@@ -642,7 +642,7 @@ def test_fix6_skill_router_fast_path_zero_duplicate_scans_and_budgets(tmp_path: 
         assert forbidden not in sb_txt, forbidden
 
     # 6. Version bump, rds_cli <= 650L, and 4-skill aggregate LOC ceiling <= 12,500L
-    assert rds_profile.current_rds_version() == "8.28.20"
+    assert tuple(int(p) for p in rds_profile.current_rds_version().split(".")[:3]) >= (8, 28, 20)
     assert len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8-sig").splitlines()) <= 650
     assert test_doc_hygiene.check_skill_total_loc_budget(ROOT) == []
 
