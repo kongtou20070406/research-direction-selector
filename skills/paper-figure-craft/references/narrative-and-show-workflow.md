@@ -11,7 +11,7 @@
 
 ## Stage 0–1: Storyboard, Figure-1 Payoff & Caption-First Spec
 
-- **5-Line Conceptual Storyboard (Stage 0, 30s chat approval)**: Before coding any figure, propose 5 lines directly in chat—(1) one-sentence takeaway, (2) geometric hero / medium, (3) eye-flow path, (4) `<=6` direct labels, (5) explicit omissions—plus one color card from [palettes-and-typography.md](palettes-and-typography.md) and bound data (`RESULTS.json` / `numbers/<fig>.json`). No JSON manifest file required.
+- **5-Line Storyboard + 3-Layout Picker (Stage 0, 30s chat approval)**: Before coding any figure, get human chat approval on 5 lines—(1) takeaway, (2) geometric hero / medium, (3) eye-flow path, (4) `<=6` direct labels, (5) omissions—plus one color card ([palettes-and-typography.md](palettes-and-typography.md)) and bound data (`RESULTS.json` / `numbers/<fig>.json`). For HTML/SVG diagrams, render **3 parallel layout options in one page** and wait for human selection before polishing.
 - **Figure 1 Default = Composite Payoff**: Across recent NeurIPS/ICLR/ICML/ACL award papers, `8/9` Figure 1s show a decisive empirical result (`5/9` pair a compact mechanism or real example panel with the result panel) and `0/9` are pure boxes-and-arrows pipelines. Put full architecture schematics in §3 unless Figure 1 pairs a compact mechanism contrast with the headline payoff (`templates/html_composite_payoff.html`).
 - **Archetype & Height (`fig_spec.md <= 24` lines)**:
   - **Type I (Mechanism / Training Topology)**: Object-first—show tensors, routing, trajectories, timeline strips, and stop-gradient cuts in action.

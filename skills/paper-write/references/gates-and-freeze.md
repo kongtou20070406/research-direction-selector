@@ -40,7 +40,7 @@ Reference for deterministic checks, blind review, and freeze verification under 
 
 1. Dispatches dual blind reviewers with the active primary-source Scientific Taste Constitution (`rds taste`) and records `manuscript_sha` plus lineage check.
 2. **Finding schema**:
-   - Required blocker fields: `severity` (`fatal` | `major` | `minor`), `kind` (`evidence` | `presentation`), `location`, `issue`, and `fix`.
+   - Required blocker fields: `severity` (`fatal` | `major` | `minor`), `kind` (`evidence` | `presentation`), `location`, `issue`, and `fix`; `search_quote` (exact verbatim Ctrl+F quote) is prompt-required and tracked in `triage.counts.missing_search_quote` (never demotes real scientific blockers so incomplete outputs cannot bypass freeze).
    - Open `fatal` or `major` `[EVIDENCE]` blockers return the manuscript to `research-gate` (`return_to_experiment_loop`); `minor` items remain advisory.
 
 ## 4. Clean-Room Revision & Visual Page-Audit Discipline
