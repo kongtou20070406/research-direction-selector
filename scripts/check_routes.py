@@ -192,6 +192,36 @@ TRIGGER_NON_COLLISION_FIXTURES: tuple[tuple[str, tuple[str, ...], tuple[str, ...
         (),
         ("research-lead", "research-gate", "paper-write", "paper-figure-craft", "latex-typeset"),
     ),
+    (
+        "请润色论文中建立理论框架的段落",
+        ("paper-write",),
+        ("research-gate", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "用 LaTeX 排版定理的形式化证明",
+        ("latex-typeset",),
+        ("research-gate", "paper-write", "paper-figure-craft"),
+    ),
+    (
+        "画一张建立理论框架的流程图",
+        ("paper-figure-craft",),
+        ("research-gate", "paper-write", "latex-typeset"),
+    ),
+    (
+        "Please proofread the theory construction section.",
+        (),
+        ("research-gate", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "What does dual pricing mean?",
+        (),
+        ("research-gate", "paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
+    (
+        "帮我立项推演这套新的数学理论，先做最小反例再定判错线",
+        ("research-gate",),
+        ("paper-write", "paper-figure-craft", "latex-typeset"),
+    ),
 )
 
 _STOP_EN = {

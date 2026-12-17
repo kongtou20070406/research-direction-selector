@@ -36,3 +36,9 @@ Anchor in the unresolved problem, not venue-tier anxiety; match claim strength t
 - **William Osler** (1892): *"Listen to your patient; he is telling you the diagnosis."*
 - **Richard P. Feynman** (1974): *"It's a kind of scientific integrity, a principle of scientific thought that corresponds to a kind of utter honesty—a kind of leaning over backwards. Details that could throw doubt on your interpretation must be given, if you know them."*
 - **E. B. White** (1959): *"Omit needless words. Vigorous writing is concise."*
+
+## 5. Theory Construction & Anti-Degeneration
+- **Imre Lakatos** (1976, *Proofs and Refutations*, p. 5): *"Informal, quasi-empirical, mathematics does not grow through a monotonous increase of the number of indubitably established theorems, but through the incessant improvement of guesses by speculation and criticism, by the logic of proofs and refutations."*
+- **John von Neumann** (1947, *The Mathematician*): *"At a great distance from its empirical source, or after much 'abstract' inbreeding, a mathematical subject is in danger of degeneration... when it shows signs of becoming baroque the danger signal is up... the only remedy seems to me to be the rejuvenating return to the source."*
+- **Vladimir I. Arnold** (1997, *On Teaching Mathematics*): *"Mathematics is a part of physics. Physics is an experimental science, a part of natural science. Mathematics is the part of physics where experiments are cheap."*
+- **William P. Thurston** (1994, *Bull. AMS*): *"What mathematicians are accomplishing is to advance human understanding of mathematics."*

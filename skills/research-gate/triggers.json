@@ -61,6 +61,20 @@
       "ref": "references/handoff-archive.md#session-handoff-and-white-box-walkthrough",
       "then": "Present full Model + Training + Inference Mermaid diagram (tensor shapes/grad cuts) + plain walkthrough instead of diffs alone, and emit a self-contained 5-part handoff prompt.",
       "cooldown_turns": 3
+    },
+    {
+      "id": "theory",
+      "label": "theory construction & anti-degeneration",
+      "require_skill": true,
+      "keywords": [
+        "(?:构造|建立|推演|推进|发明).{0,6}(?:新)?(?:数学理论|数学对象|定理体系|理论框架)",
+        "(?:理论|数学)(?:构造|推演|攻关|破局).{0,6}(?:方法论|路线)",
+        "\\b(?:construct|build|invent)\\s+(?:a\\s+)?(?:new\\s+)?mathematical\\s+theory\\b",
+        "\\btheory\\s+construction\\b"
+      ],
+      "ref": "references/theory-construction.md#1-anchor-on-one-hard-nail-and-minimal-counterexamples",
+      "then": "State the open problem, falsifiable claim, and non-claim scope. Hunt minimal counterexamples and hidden assumptions before long proofs; check prior art; use Lean or empirical probes when relevant.",
+      "cooldown_turns": 4
     }
   ]
 }
