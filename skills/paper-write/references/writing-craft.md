@@ -11,10 +11,10 @@ Clinical exposition for ML/AI papers, grounded in pre-2023 landmarks. **Every cl
 ## 2. Academic Voice (Zero Blog Tone)
 
 Express tension via incompatible expectations, constraints, and counterexamples—never theatrical prose.
-- **Evidence-calibrated force**: State verified facts directly and draw the strongest consequence they warrant within the tested conditions or stated assumptions. Make the decisive inference explicit and qualify the uncertain link precisely. Distinguish observation, causal explanation, and proof; a null result bounds an effect only to the extent justified by the design and uncertainty.
-- **No blog/lecture register**: Cut pause/imagine prompts (*"Let's pause"*, *"Have you ever wondered"*), staged reveals (*"Here's the catch"*), recaps (*"In a nutshell"*), mind-reading pivots (*"You might think... But"*), and Q&A cascades (`<=1` organizing question).
-- Use concrete subjects and precise verbs; remove evaluative adjectives, empty participial conclusions, and repetitive antitheses. When a verified fact has a non-obvious consequence, state it explicitly and give the inference that licenses it.
-- **Readable technical exposition**: Explain the operation, finding, or argument in plain language. Display equations that carry essential definitions or reasoning and define symbols near first use. Let mathematical density follow the contribution; keep implementation tokens and version pins in setup unless they change the scientific claim.
+- **Evidence-calibrated force**: State verified facts directly and draw the strongest consequence warranted under tested conditions or stated assumptions; distinguish observation, causal explanation, and proof, and bound null results by design and uncertainty.
+- **No blog/lecture register**: Cut pause/imagine prompts (*"Let's pause"*, *"Have you ever wondered"*), staged reveals (*"Here's the catch"*), recaps (*"In a nutshell"*), mind-reading pivots, and Q&A cascades (`<=1` question).
+- Use concrete subjects and precise verbs; cut evaluative adjectives, empty participial tails, repetitive antitheses, and uncited `"commonly assumed"`/`"widely believed"` claims. When a verified fact has a non-obvious consequence, state it explicitly and give the inference that licenses it.
+- **Readable technical exposition**: Explain operations, findings, and arguments in plain language; display essential equations, define symbols near first use, and keep implementation tokens/version pins in setup unless they change the claim.
 
 ## 3. Venues & Section Placement
 
@@ -31,7 +31,7 @@ Express tension via incompatible expectations, constraints, and counterexamples�
 
 ## 4. Figures, Tables & Bilingual HTML
 
-- **Figures**: One role (`motivation|mechanism|evidence|boundary|reference`); captions `<=60w` (`<=3` non-panel parens), no `BEST`/`=Oracle`.
+- **Figures**: One role (`motivation|mechanism|evidence|boundary|reference`); main/hero captions self-contained (`<=120w`, clean prose), secondary `<=60w` (`<=3` parens), no `BEST`/`=Oracle`.
 - **Audit vs. Prose**: Put 3-seed FP32 grids, `↑`/`↓`, `n`, 95% CIs, tallies, worst seeds, recipes in Tables/Appendix (1 question/table); prose states conclusions & boundaries.
 - **Bilingual HTML**: English `.tex` is sole source (`rds bilingual <dir>`); keep ML terms in English (`oracle`, `token`, `logits`, `backbone`, `rollout`, `KV cache`, `RoPE`).
 
@@ -39,4 +39,4 @@ Express tension via incompatible expectations, constraints, and counterexamples�
 
 - **Fix science first**: Put CIs/tallies/recipes in Tables/Appendix first; rewrite sections clean-room instead of patching parens or `Appendix~\ref`.
 - **Preserve evidence**: Keep negative results/boundaries; check `contributions` vs `findings`, fact-lock via `rds polish-check` ([gates-and-freeze.md](gates-and-freeze.md)).
-- **Hard 2-round stop**: `rds review --compact` (`<=2` rounds/root, then `--mode freeze` or `--rollback tier1|tier2`; `--compare`) + inspect pages.
+- **Final sweep & 2-round stop**: `rds review --compact` (`<=2` rounds/root, then `--mode freeze` or `--rollback tier1|tier2`; `--compare`); before submit, audit every caption, drop lone single-subsections & 1–3 word widow lines, and strip LaTeX macros from portal abstracts.

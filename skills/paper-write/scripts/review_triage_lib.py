@@ -83,9 +83,11 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
             if (enforce_threatens or has_threatens_key) and not threatens: demote_reason = "empty_threatens"
             elif kept_major_count >= MAX_MAJOR_BLOCKERS: demote_reason = "over_5_cap"
             else: kept_major_count += 1
+        raw_sq = b.get("search_quote") if isinstance(b.get("search_quote"), str) and b.get("search_quote").strip() else b.get("search")
         entry: dict[str, Any] = {
             "severity": "minor" if demote_reason else sev, "severity_given": sev,
             "kind": kind if kind in KIND_RANK else "evidence", "location": str(b.get("location") or "").strip(),
+            "search_quote": raw_sq.strip() if isinstance(raw_sq, str) else "",
             "issue": b["issue"].strip(), "fix": str(b.get("fix") or "").strip(),
             "threatens": threatens, "cheapest_fix": _norm_cheapest_fix(b.get("cheapest_fix")),
             "cheapest_fix_why": str(b.get("cheapest_fix_why") or "").strip(),
@@ -716,6 +718,7 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
         for b in (r.get("blockers") or []): (ev if b.get("kind") == "evidence" else prose).append(b)
         amplifies.extend(r.get("amplify_moves") or []); buried.extend(r.get("buried_assets") or [])
     fatal_ev = [b for b in ev if b.get("severity") in ("fatal", "critical", "major")]
+    missing_sq = sum(1 for b in (ev + prose) if b.get("severity") in ("fatal", "critical", "major") and not b.get("search_quote"))
     non_exp_fixes = [b for b in fatal_ev if b.get("cheapest_fix") in ("change-premise", "narrow", "delete", "reword-definition", "reaggregate")]
     has_amp = bool(amplifies or buried or undersold)
     triage: dict[str, Any] = {
@@ -730,6 +733,7 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
             "claim_first_cheapest_fixes": len(non_exp_fixes), "amplify_moves": len(amplifies),
             "undersold": undersold, "patchwork_bloat": patchwork_bloat_votes,
             "common_sense_counterexamples": len(cs_counters), "ai_slop_flagged": ai_slop_votes,
+            "missing_search_quote": missing_sq,
         },
     }
     has_disk_blk = isinstance(prev_summary, dict) and isinstance(prev_summary.get("triage"), dict) and isinstance(prev_summary["triage"].get("evidence_blockers"), list)

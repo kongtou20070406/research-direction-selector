@@ -214,11 +214,11 @@ def check_narrative_texts(
                         errors,
                         "CAPTION-UNREADABLE-SOUP",
                         f"{rel}:{ln}: unreadable caption ({en_words}w/{han_chars}zh, {paren_cnt} parens, {num_cnt} nums); "
-                        "keep <=60w (<=3 non-panel parens) and never recite plotted numbers or shorthand",
+                        "keep main captions <=120w clean prose (secondary <=60w, <=3 non-panel parens) and never recite plotted numbers or shorthand",
                     )
-                elif en_words > 75 or han_chars > 140 or paren_cnt >= 4 or (not is_table and num_cnt >= 6) or jargon_hits:
+                elif en_words > 120 or han_chars > 220 or paren_cnt >= 4 or (not is_table and num_cnt >= 6) or jargon_hits:
                     why = []
-                    if en_words > 75 or han_chars > 140:
+                    if en_words > 120 or han_chars > 220:
                         why.append(f"{en_words}w/{han_chars}zh")
                     if paren_cnt >= 4:
                         why.append(f"{paren_cnt} parens")
@@ -226,7 +226,7 @@ def check_narrative_texts(
                         why.append(f"{num_cnt} nums")
                     if jargon_hits:
                         why.append(f"shorthand={jargon_hits[:3]}")
-                    _emit(warnings, "CAPTION-DENSE", f"{rel}:{ln}: dense caption ({', '.join(why)}); tighten to <=60w plain takeaway")
+                    _emit(warnings, "CAPTION-DENSE", f"{rel}:{ln}: dense caption ({', '.join(why)}); tighten to crisp takeaway (<=60w secondary; <=120w self-contained hero)")
             for bad, canon in deprecated_terms:
                 if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])", body):
                     _emit(errors, "CONCEPT-FIG-TEXT-DRIFT", f"{rel}:{ln}: caption uses stale term {bad!r} instead of canonical {canon!r}")

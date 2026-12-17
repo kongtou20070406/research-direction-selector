@@ -9,7 +9,7 @@ Lead designs, codes, binds (`RESULTS.json` / `numbers/<fig>.json`), and visually
 
 ## Pre-Plot Human Locks (No JSON Manifest Theater)
 
-- **5-Line Conceptual Storyboard (30s chat approval before plotting)**: Propose 5 lines in chat before coding: (1) takeaway, (2) geometric hero / medium (keep real 3D/spatial heroes; never flatten to 2D boxes), (3) eye-flow (`entry -> mechanism -> payoff`), (4) `<=6` direct labels, (5) explicit omissions (no formula walls or `BEST`/`=Oracle` badges).
+- **5-Line Storyboard + 3-Layout HTML Picker (chat approval before plotting)**: Get 30s human approval on 5 chat lines—(1) takeaway, (2) hero/medium (keep 3D/spatial), (3) eye-flow, (4) `<=6` labels, (5) omissions; for diagrams, compare 3 parallel layouts in one HTML page and await selection before polishing.
 - **2-Reject Visual Circuit Breaker**: After 2 human rejections on one figure, stop tweaking palettes/margins and reset composition or medium in chat instead of grinding iterations.
 
 ## Visual Comparison Order ([aesthetics & exemplars](references/scientific-aesthetics-and-exemplars.md))

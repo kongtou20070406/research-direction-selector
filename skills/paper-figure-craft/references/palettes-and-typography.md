@@ -2,7 +2,7 @@
 
 ## 1. Ink, Saturation & Typography Rules
 
-- **Pure `#000000` Ink**: Use `#000000` for spines (`0.50–0.55 pt`), ticks, labels, and captions—never washed-out `#64748B` / `#5C6573` gray text. Set `axes.grid = False`, `lines.linewidth = 0.95–1.3 pt`, `markersize = 2.6–3.5 pt` (ghost crowded baselines at `alpha = 0.12–0.25`).
+- **Pure `#000000` Ink, Round Ticks & No Diagram Bold**: Use `#000000` for spines (`0.50–0.55 pt`), ticks, labels, and arrows—never washed-out `#64748B`/`#5C6573` gray. Set manual round Y-axis ticks (never auto-decimals like `30.3 / 50.8`) and avoid category-wide bolding in diagrams (bold single emphasis words at most). Keep `axes.grid = False`, `lines.linewidth = 0.95–1.3 pt`, `markersize = 2.6–3.5 pt` (ghost baselines `alpha = 0.12–0.25`).
 - **Mineral-Muted Color**: Avoid clipped `S = 1.00` primaries; keep strokes in `S = 0.35–0.75` and fill ribbons in `S = 0.08–0.18`. Lock **one** card per paper (`templates/mpl_nature_style.py`) and sync *Ours* color/marker/linestyle across all figures.
 - **Ti*k*Z (Type I diagrams; never Matplotlib `FancyBboxPatch`)**: `sourcesanspro` (scale `0.88`) + `newtxmath`, crisp `{Stealth[length=4.2pt,width=2.8pt]}` arrows, `#000000` ink.
 - **Matplotlib (Type II/III plots; never `DejaVu Sans`)**: `Arial / Helvetica` (`7–8 pt`, `mathtext.fontset = "stix"`), or `STIXGeneral` serif + `stix`/`cm` for Type II continuous-field geometry with monotonic-$L^*$ colormaps.
@@ -23,5 +23,5 @@
 ## 3. Truthfulness & Geometry Invariants
 
 - Match every annotated number 1-to-1 with manuscript tables; never truncate baselines or smooth real discontinuities.
-- Enforce `set_aspect("equal", adjustable="box")` on 2D physical/spatial plots (never stretch trajectories or images).
+- Enforce `set_aspect("equal", adjustable="box")` on 2D physical/spatial plots; center the visual gutter and align baselines across side-by-side subfigures (never let left y-labels shove panels off-center).
 - Prefer dot/dumbbell plots or raw trial overlays over arbitrary-baseline log bar charts.

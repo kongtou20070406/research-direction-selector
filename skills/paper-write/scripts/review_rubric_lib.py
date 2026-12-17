@@ -205,6 +205,7 @@ def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = ""
     blocker_rule = (
         "Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` "
         "(exact main claim invalidated), `destination` (`abstract|introduction|method|setup|results|table|limitations|conclusion|appendix|track1_method`), "
+        "`search_quote` (exact verbatim Ctrl+F quote from manuscript—never rely on bare line numbers alone), "
         "and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—"
         "propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
     )
@@ -218,7 +219,7 @@ def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = ""
     blocker_schema = (
         '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "destination": "table|setup|limitations|appendix|in_place|track1_method", '
         '"threatens": "exact main claim invalidated", "cheapest_fix": "change-premise|narrow|delete|reword-definition|reaggregate|experiment", '
-        '"cheapest_fix_why": "...", "location": "...", "issue": "...", "fix": "..."}], '
+        '"cheapest_fix_why": "...", "location": "...", "search_quote": "exact verbatim Ctrl+F quote from manuscript", "issue": "...", "fix": "..."}], '
     )
     if t == "method":
         return (
@@ -422,7 +423,12 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
         if payload.get("message"): lines.append(f"  ACTION: {_one_line(payload['message'], 220)}")
         raw_blk = _as_list(tri.get("evidence_blockers")) + _as_list(tri.get("prose_blockers")) or _as_list(payload.get("issues")) or _as_list(payload.get("blockers"))
         for it in raw_blk[:5]:
-            lines.append(f"  [{_one_line(it.get('severity') or 'major', 16)}/{_one_line(it.get('kind') or it.get('fix_type') or 'review', 20)}] {_one_line(it.get('location') or it.get('where') or '-', 48)}: {_one_line(it.get('issue') or it.get('summary') or '', 95)}" if isinstance(it, dict) else f"  - {_one_line(it, 130)}")
+            if isinstance(it, dict):
+                raw_sq = it.get("search_quote")
+                sq = max((ln.strip() for ln in raw_sq.splitlines() if ln.strip()), key=len, default="")[:56] if isinstance(raw_sq, str) else ""
+                lines.append(f"  [{_one_line(it.get('severity') or 'major', 16)}/{_one_line(it.get('kind') or it.get('fix_type') or 'review', 20)}] {_one_line(it.get('location') or it.get('where') or '-', 48)}: {_one_line(it.get('issue') or it.get('summary') or '', 95)}" + (f' [Search: "{sq}"]' if sq else ""))
+            else:
+                lines.append(f"  - {_one_line(it, 130)}")
         if len(raw_blk) > 5: lines.append(f"  ... +{len(raw_blk) - 5} more item(s) in full report")
     footer = f"FULL_REPORT: {_one_line(out_dir)}" if out_dir is not None else None
     phys = [ln for row in lines for ln in (row.splitlines() or [""])][: (19 if footer else 20)]
