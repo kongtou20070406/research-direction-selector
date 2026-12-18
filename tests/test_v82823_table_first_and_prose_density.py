@@ -22,7 +22,10 @@ def test_destination_routing_preserved_normalized_and_surfaced_in_compact(tmp_pa
     for tier in ("method", "novelty", "exposition", "all"):
         tail = rrl.build_tier_prompt_tail(tier)
         assert "table|appendix" in tail
-        assert "table recitation" in tail.lower()
+        if tier in ("exposition", "all"):
+            assert "table recitation" in tail.lower()
+        else:
+            assert "table recitation" not in tail.lower()
 
     raw = {
         "score_6": 4.3,

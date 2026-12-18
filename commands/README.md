@@ -8,6 +8,7 @@ Dispatched on leading `/<name>` by `scripts/skill_router.py` across Antigravity,
 | `/abstract` | 4-beat abstract funnel audit/rewrite with EN/ZH diff |
 | `/story` | Single-thread narrative spine & field-native terminology alignment |
 | `/unslop` | Cut AI tells, table-recitation number stuffing, defensive parentheses & lab chatter |
+| `/closeread` | Hostile single-section pre-freeze close-read (symbols, grounding, parity, layering) |
 | `/sanity` | Pre-run anti-self-deception check (real graph, 0-train shortcut, isolation, 5-min probe) |
 | `/sharpen` | Push a task, theory, or question deeper (not bigger) via 4 expert prompts |
 | `/handoff` | Single self-contained session handoff code block + plain-language open decisions |

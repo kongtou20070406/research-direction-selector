@@ -10,10 +10,10 @@ Rewrite or audit the target abstract strictly along four beats with one unbroken
 
 1. **Problem:** State the open scientific or technical problem in field-native terminology.
 2. **Motivation / failure of prior work:** Name the core mechanism behind why current approaches fail, not a side survey or bookkeeping list.
-3. **What we do:** Present the single core idea or structural mechanism, stripped of tensor shapes, hardware specs, and implementation trivia.
-4. **Results (minimal):** Keep only 2–3 load-bearing anchor numbers plus the honest operating boundary; leave secondary decimals, multi-seed SDs, and full tables to the body.
+3. **What we do:** Present the single core idea or structural mechanism in zero-math plain verbs—stripped of equations, constants, tensor shapes, inference scheduling modes, and hardware trivia.
+4. **Results (minimal):** Keep only 0–3 load-bearing anchor numbers plus the honest operating boundary; leave secondary decimals, multi-seed SDs, and full tables to the body.
 
 Rules:
-- Never open with lab bookkeeping (clip counts, resampling noise, or script internals).
+- Enforce zero-math plain verbs and established literature terms; ban coined compound jargon, inference scheduling modes, and lab bookkeeping (clip counts, resampling noise, script internals).
 - Keep claims bounded by verified results; never inflate scope or drop negative boundaries.
 - Show clean English and Chinese diffs (and flag any shifted claim) before overwriting files.

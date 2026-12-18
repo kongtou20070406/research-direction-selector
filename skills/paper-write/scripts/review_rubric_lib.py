@@ -16,7 +16,7 @@ EVIDENCE_PLACEMENT_CONSTITUTION = (
     "Penalize result-ledger or mini-rebuttal abstracts (dumping ablation controls, paired-interval caveats, seed/recipe disclaimers, or GPU/kernel specs into the Abstract), "
     "prose reciting table rows cell-by-cell, premature Page-1 caveats, performative blog/lecture register "
     "('Let us pause', 'Here is the catch', 'You might think... But', staged Q&A), and unsupported simplifications that hide reversals or drop scope bounds from the manuscript. "
-    "Route each fix to its proper `destination` (`abstract|introduction|method|setup|results|table|limitations|conclusion|appendix|track1_method`) rather than piling qualifiers onto Page 1.\n"
+    "Route each fix to its proper `destination` (`abstract|introduction|method|setup|results|table|limitations|conclusion|appendix|in_place|track1_method`) rather than piling qualifiers onto Page 1.\n"
 )
 
 COMPARE_EVIDENCE_PRESERVATION = (
@@ -66,38 +66,38 @@ REVIEW_ROUTING = (
     "escalate (`rollback_to_tier1` / `rollback_to_tier2`) and propose the cheapest discriminating probe instead of patching prose.\n"
 )
 
-_VENUE_PROFILES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("acl", "emnlp", "naacl", "eacl", "tacl", "arr"),
-     "Venue tradition (Language Research / ACL ARR): prioritize linguistic/computational question clarity, data provenance, construct validity, concrete error analysis, and a clean dedicated Limitations section (no figures/tables inside Limitations)."),
-    (("cvpr", "iccv", "eccv", "tpami", "ijcv"),
-     "Venue tradition (Computer Vision): prioritize observable failure clarity, matched-budget visual/quantitative comparisons, figure readability, and explicit visual failure cases."),
-    (("mlsys", "osdi", "sosp", "asplos", "nsdi", "systems"),
-     "Venue tradition (Systems & Efficiency): prioritize real workload bottlenecks, matched implementation baselines, end-to-end wall-clock/memory accounting, and regimes where speedup disappears."),
-    (("nature", "science", "nmi"),
-     "Venue tradition (General Science / Archival): prioritize broad scientific significance independent of model naming, multiple converging lines of evidence, rival explanations, and explicit scope boundaries."),
-    (("jmlr",),
-     "Venue tradition (Archival ML / JMLR): prioritize complete formal definitions, tight proof conditions, counterexamples, and thorough systematic empirical boundaries."),
+_VENUE_PROFILES: tuple[tuple[re.Pattern[str], str, str, str], ...] = tuple(
+    (re.compile(r"(?<![a-z])(?:" + "|".join(keys) + r")(?![a-z])", re.I), trad, tag, role)
+    for keys, trad, tag, role in (
+        (("acl", "emnlp", "naacl", "eacl", "tacl", "arr"), "Venue tradition (Language Research / ACL ARR): prioritize linguistic/computational question clarity, data provenance, construct validity, concrete error analysis, and a clean dedicated Limitations section (no figures/tables inside Limitations).", "ACL/EMNLP", "Area Chair who only knows standard models like Transformer, BERT, and Llama"),
+        (("cvpr", "iccv", "eccv", "tpami", "ijcv"), "Venue tradition (Computer Vision): prioritize observable failure clarity, matched-budget visual/quantitative comparisons, figure readability, and explicit visual failure cases.", "CVPR/ECCV", "Area Chair who only knows standard vision backbones like ResNet, ViT, and Diffusion"),
+        (("jmlr",), "Venue tradition (Archival ML / JMLR): prioritize complete formal definitions, tight proof conditions, counterexamples, and thorough systematic empirical boundaries.", "JMLR", "action editor who expects exact formal definitions, tight proof conditions, and clear boundaries"),
+        (("icml", "neurips", "nips", "iclr", "neural information processing systems"), "Venue tradition (General ML / ICML-NeurIPS-ICLR): prioritize the unresolved learning discrepancy, discriminating controls against the closest competing explanation, assumptions, and generalization boundaries.", "ICML/NeurIPS/ICLR", "advisor who only knows standard models like Mamba and ViT"),
+        (("mlsys", "osdi", "sosp", "asplos", "nsdi", "systems"), "Venue tradition (Systems & Efficiency): prioritize real workload bottlenecks, matched implementation baselines, end-to-end wall-clock/memory accounting, and regimes where speedup disappears.", "MLSys/OSDI", "systems chair who only knows standard Transformer training and KV-cache serving workloads"),
+        (("nature", "science", "nmi"), "Venue tradition (General Science / Archival): prioritize broad scientific significance independent of model naming, multiple converging lines of evidence, rival explanations, and explicit scope boundaries.", "Nature/Science", "senior editor reading outside the subfield who expects broad scientific significance without ML jargon"),
+    )
 )
+
+
+def _venue_profile(venue: str) -> tuple[str, str, str, str]:
+    v = " ".join(str(venue or "").split())[:80] or "ICML"
+    trad, tag, role = next(((t, tg, r) for pat, t, tg, r in _VENUE_PROFILES if pat.search(v)), _VENUE_PROFILES[3][1:])
+    return v, trad, tag, role
 
 
 def venue_tradition_clause(venue: str) -> str:
     """Return a 1-line clinical calibration cue for the target venue family."""
-    v = (venue or "ICML").strip().lower()
-    for keys, msg in _VENUE_PROFILES:
-        if any(k in v for k in keys):
-            return msg + "\n"
-    return (
-        "Venue tradition (General ML / ICML-NeurIPS-ICLR): prioritize the unresolved learning discrepancy, "
-        "discriminating controls against the closest competing explanation, assumptions, and generalization boundaries.\n"
-    )
+    return _venue_profile(venue)[1] + "\n"
 
 
-_BUNDLE_SECRET_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|Bearer\s+[A-Za-z0-9._-]{24,})\b"
-)
-_BUNDLE_HOME_RE = re.compile(
-    r"(?:[A-Za-z]:[/\\]{1,4}U" + r"sers[/\\]{1,4}[^/\s\\\"']+|/U" + r"sers/[A-Za-z0-9._-]+/|/ho" + r"me/[A-Za-z0-9._-]+/)"
-)
+def pitch_advisor_clause(venue: str) -> str:
+    """Return a venue-calibrated 45-second cold-advisor persona sentence for Gate 1 pitch."""
+    v, _, tag, role = _venue_profile(venue)
+    return f"You are a busy {v if tag.lower() in v.lower() else f'{v} ({tag})'} {role}."
+
+
+_BUNDLE_SECRET_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|Bearer\s+[A-Za-z0-9._-]{24,})\b")
+_BUNDLE_HOME_RE = re.compile(r"(?:[A-Za-z]:[/\\]{1,4}U" + r"sers[/\\]{1,4}[^/\s\\\"']+|/U" + r"sers/[A-Za-z0-9._-]+/|/ho" + r"me/[A-Za-z0-9._-]+/)")
 
 
 def scrub_bundle_bytes(raw: bytes) -> tuple[bytes, int]:
@@ -199,8 +199,8 @@ def tier_rubric_clause(tier: str) -> str:
     if t == "exposition":
         return (
             "Review Tier=exposition (Human Readability, Tables & Presentation ONLY): evaluate plain scholarly prose, natural-language Method exposition "
-            "(flag inline-math clutter and stray monospace code tokens), separation of Main Results vs. Ablation tables, concise captions, visual clarity, AI-slop tells, "
-            "and accurate claim-to-evidence wording. Report overall `score_6` (1-6) and `subscores.exposition`. Do NOT prescribe new experiments directly; "
+            "(flag inline-math clutter, coined compound jargon, and stray monospace code tokens), 3-layer abstraction discipline, separation of Main Results vs. Ablation tables, concise captions, visual clarity, AI-slop tells, "
+            "and close-read precision (5+ combined cross-section close-read defects—symbols/indices, first-use grounding or coined headings, claim-exhibit mismatches, ghost claims/hidden confounders, or abstraction-layering leaks—aggregate into 1 major presentation blocker). Report overall `score_6` (1-6) and `subscores.exposition`. Do NOT prescribe new experiments directly; "
             "if a passage cannot be stated cleanly because the underlying framing/table structure or method itself is flawed, set `escalation_needed` to `rollback_to_tier2` or `rollback_to_tier1` with `escalation_reason` so the author can approve rollback.\n"
         )
     return (
@@ -213,24 +213,24 @@ def tier_rubric_clause(tier: str) -> str:
 def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = "") -> str:
     """Emit strictly tier-scoped instructions and JSON schema so Method/Novelty rounds never mix prose checks."""
     t = (tier or "all").strip().lower()
+    threat_hint = "exact main claim invalidated (or close-read credibility for an aggregated 5+ close-read blocker)" if t in ("exposition", "all") else "exact main claim invalidated"
     blocker_rule = (
-        "Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` "
-        "(exact main claim invalidated), `destination` (`table|appendix|setup|limitations|abstract|introduction|method|results|conclusion|in_place|track1_method`—"
-        "route multi-seed SD/min, paired CIs/p-values, and hardware/VRAM grids to `table` or `appendix`, NEVER prose; flag cell-by-cell prose table recitation as a `presentation` blocker), "
+        f"Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` ({threat_hint}), "
+        "`destination` (`table|appendix|setup|limitations|abstract|introduction|method|results|conclusion|in_place|track1_method`—route multi-seed SD/min, paired CIs/p-values, and hardware/VRAM grids to `table` or `appendix`, NEVER prose), "
         "`search_quote` (exact verbatim Ctrl+F quote from manuscript—never rely on bare line numbers alone), "
-        "and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—"
-        "propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
+        "and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
     )
     ai_slop_rule = (
         EVIDENCE_PLACEMENT_CONSTITUTION
         + "AI-slop & readability audit: inspect for LLM tells (delve/pivotal/seamlessly/paradigm shift, mechanical transitions, "
         "blog/lecture theatrics, pseudo-math inline `$...$` soup, raw monospace code identifiers, mixed-purpose tables, "
-        "result-ledger abstracts/conclusions, prose reciting tables, literal Chinese translations, dense caption walls) and report `ai_slop_risk` (`low|medium|high`) + concrete `ai_slop_tells` quotes.\n"
+        "result-ledger abstracts/conclusions, prose reciting tables—flag cell-by-cell prose table recitation as a `presentation` blocker, literal Chinese translations, dense caption walls) and report `ai_slop_risk` (`low|medium|high`) + concrete `ai_slop_tells` quotes. "
+        "Close-read & layering aggregation: when 5+ combined cross-section close-read defects occur (summing undefined/overloaded symbols or index mismatches, ungrounded first-use terms or coined compound headings, claim-exhibit mismatches, ghost claims/hidden confounders, and abstraction-layering leaks such as premature equations/constants/scheduling in Abstract/Intro/Conclusion or rebuttal tone/appendix specs in Experiments), emit 1 `major` `presentation` blocker with `threatens=\"close-read credibility\"`, `destination=\"in_place\"`, and whole-paragraph rewrite guidance.\n"
     )
     focus_line = f"Extra focus: {focus}\n" if focus else ""
     blocker_schema = (
         '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "destination": "table|appendix|setup|limitations|abstract|introduction|method|results|conclusion|in_place|track1_method", '
-        '"threatens": "exact main claim invalidated", "cheapest_fix": "change-premise|narrow|delete|reword-definition|reaggregate|experiment", '
+        f'"threatens": "{threat_hint}", "cheapest_fix": "change-premise|narrow|delete|reword-definition|reaggregate|experiment", '
         '"cheapest_fix_why": "...", "location": "...", "search_quote": "exact verbatim Ctrl+F quote from manuscript", "issue": "...", "fix": "..."}], '
     )
     if t == "method":

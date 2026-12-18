@@ -167,7 +167,7 @@ def check_single_tex_source(paper: Path, srcs: list[Src], cfg: dict, rep: Report
         return set()
     cfg_pats = [str(p) for p in (cfg.get("sources") or []) if isinstance(p, str) and p.strip()]
     patterns = list(dict.fromkeys([*cfg_pats, "**/*.tex"]))
-    cands = latex_text.discover_tex_candidates(paper, patterns)
+    cands = [c for c in latex_text.discover_tex_candidates(paper, patterns) if "_easyread" not in c[0].parts[:-1]]
     en_rels = [rel.as_posix() for rel, _, _, role in cands if role == "en"]
     zh_rels = [rel.as_posix() for rel, _, _, role in cands if role == "zh"]
     if not (en_rels and zh_rels):
@@ -179,7 +179,7 @@ def check_single_tex_source(paper: Path, srcs: list[Src], cfg: dict, rep: Report
                 consumed.add((s.rel, _line_of(s.text, m.start())))
     msg = (
         f"single_tex_source: parallel ZH LaTeX sources ({', '.join(zh_rels[:5])}) coexist with EN sources; "
-        "keep EN .tex as sole source and use `rds bilingual` for ZH HTML "
+        "keep EN .tex as sole source and use `rds bilingual` for Easy-Read ZH PDF "
         "(defer via `% gate-sorry: single_tex_source` or `allow_legacy_zh_tex: true`)"
     )
     if consumed and allow_sorry:
