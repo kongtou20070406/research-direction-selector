@@ -37,6 +37,6 @@ Express tension via incompatible expectations, constraints, and counterexamples�
 
 ## Calm Revision Discipline
 
-- **Fix science first**: Put CIs/tallies/recipes in Tables/Appendix first; rewrite sections clean-room instead of patching parens or `Appendix~\ref`.
+- **Table-first remediation**: Route review-requested SD/min/CIs/VRAM into Tables/Appendix first and never double-write table cells into prose parens; rewrite clean-room with <=1–2 anchor numbers per point.
 - **Preserve evidence**: Keep negative results/boundaries; check `contributions` vs `findings`, fact-lock via `rds polish-check` ([gates-and-freeze.md](gates-and-freeze.md)).
 - **Final sweep & 2-round stop**: `rds review --compact` (`<=2` rounds/root, then `--mode freeze` or `--rollback tier1|tier2`; `--compare`); before submit, audit every caption, drop lone single-subsections & 1–3 word widow lines, and strip LaTeX macros from portal abstracts.
