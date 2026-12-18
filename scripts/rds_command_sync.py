@@ -292,6 +292,7 @@ def plan_command_sync(repo_root: Path = _rc.REPO_ROOT, *, home: Path | None = No
 def _target_dir_lock(tdir: Path, timeout_sec: float = 2.0):
     lock_p, deadline = tdir / LOCK_FILENAME, time.monotonic() + timeout_sec
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    token = f"{os.getpid()}:{secrets.token_hex(8)}\n".encode("ascii")
     lock_ident: tuple[int, int] | None = None
     while True:
         if _is_reparse_or_link(lock_p):
@@ -307,7 +308,7 @@ def _target_dir_lock(tdir: Path, timeout_sec: float = 2.0):
             try:
                 fst = os.fstat(fd)
                 lock_ident = (int(fst.st_dev), int(fst.st_ino)) if fst.st_ino else None
-                if not _write_all_fd(fd, f"{os.getpid()}\n".encode("ascii")):
+                if not _write_all_fd(fd, token):
                     raise OSError(f"short lock write: {lock_p}")
             finally:
                 os.close(fd)
@@ -319,7 +320,12 @@ def _target_dir_lock(tdir: Path, timeout_sec: float = 2.0):
     try:
         yield
     finally:
-        if lock_ident is None or _file_identity(lock_p) == lock_ident:
+        same_id = lock_ident is None or _file_identity(lock_p) == lock_ident
+        same_tok = False
+        if same_id and not _is_reparse_or_link(lock_p):
+            with contextlib.suppress(OSError):
+                same_tok = lock_p.read_bytes() == token
+        if same_id and same_tok:
             _unlink_if_real(lock_p)
 
 
