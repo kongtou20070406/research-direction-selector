@@ -518,6 +518,8 @@ def _build_hook_parts(
     session_id: str = "",
     transcript_path: Path | None = None,
     updates_files: list[Path] | None = None,
+    commands_dir: Path | None = None,
+    turn_id: str = "",
     _from_cli: bool = False,
 ) -> tuple[str, str]:
     cfile, prev_cache = _load_router_cache(cwd, session_id)
@@ -528,28 +530,56 @@ def _build_hook_parts(
     cur_tsig = _transcript_sig(transcript_path)
     prev_tsig = str(prev_cache.get("transcript_sig") or "")
     transcript_changed = cur_tsig != prev_tsig
-    same_prompt = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig and not transcript_changed)
+    prompt_eq = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
+    same_prompt = bool(prompt_eq and not transcript_changed)
     is_fast_confirm = bool(prompt_norm and (_CONFIRM_RE.fullmatch(prompt_norm) or _COMPACT_RE.match(prompt_norm)))
+    matched_cmd: tuple[dict[str, object], str] | None = None
+    if prompt_norm.startswith("/") and not is_fast_confirm:
+        import rds_commands
+
+        cdir = commands_dir if commands_dir is not None else None
+        matched_cmd = rds_commands.match_leading_command(prompt_norm, commands_dir=cdir)
+    # Dedicated command-injection watermark prevents empty prompts or intermediate turns from corrupting slash-command dedup.
+    last_cmd = prev_cache.get("last_cmd_inj") if isinstance(prev_cache.get("last_cmd_inj"), dict) else {}
+    cmd_prompt_eq = bool(session_id and prompt_sig and last_cmd.get("prompt_sig") == prompt_sig)
+    if matched_cmd is None:
+        cmd_same_turn = False
+    elif turn_id:
+        cmd_same_turn = bool(cmd_prompt_eq and str(last_cmd.get("turn_id") or "") == turn_id)
+    else:
+        cmd_same_turn = bool(cmd_prompt_eq and bool(cur_tsig) and str(last_cmd.get("transcript_sig") or "") == cur_tsig)
     fast_root = _find_project_root_fast(cwd)
     pre_watch = _watch_files_sig(fast_root, profile_path)
 
     # Stdlib-only pre-import fast-path for stateless confirmations, warm-session confirmations, and unchanged same_prompt
-    if updates_files is None and (is_fast_confirm or same_prompt):
+    if updates_files is None and (is_fast_confirm or same_prompt or cmd_same_turn):
         has_watch_base = "watch_sig" in prev_cache
         watch_changed = has_watch_base and (prev_cache.get("watch_sig") != pre_watch)
         prof_fast = _load_profile_fast(profile_path)
-        unseen_frontier = _has_fresh_unseen_frontier(fast_root, prof_fast, prev_cache, prompt_norm, is_confirm=is_fast_confirm)
+        unseen_frontier = (
+            False
+            if matched_cmd is not None
+            else _has_fresh_unseen_frontier(fast_root, prof_fast, prev_cache, prompt_norm, is_confirm=is_fast_confirm)
+        )
         can_fast_confirm = is_fast_confirm and (not unseen_frontier) and ((not session_id) or (has_watch_base and not watch_changed))
         unchanged_same = False
-        if same_prompt and has_watch_base and (not watch_changed) and (not unseen_frontier):
-            if is_fast_confirm:
-                unchanged_same = True
-            else:
-                cur_pop = _state_predicate_matches("populated_manuscript", cwd)
-                unchanged_same = ("populated_manuscript" in prev_cache) and (bool(prev_cache.get("populated_manuscript")) == cur_pop)
+        if has_watch_base and (not watch_changed) and (not unseen_frontier):
+            if matched_cmd is not None:
+                unchanged_same = cmd_same_turn
+            elif same_prompt:
+                if is_fast_confirm:
+                    unchanged_same = True
+                else:
+                    cur_pop = _state_predicate_matches("populated_manuscript", cwd)
+                    unchanged_same = ("populated_manuscript" in prev_cache) and (bool(prev_cache.get("populated_manuscript")) == cur_pop)
         if can_fast_confirm or unchanged_same:
-            need_cr = _has_fresh_unseen_cold_read(fast_root, prof_fast, prev_cache) or (
-                is_fast_confirm and not same_prompt and _transcript_has_cold_read_hint(transcript_path, prof_fast)
+            need_cr = (
+                False
+                if matched_cmd is not None
+                else (
+                    _has_fresh_unseen_cold_read(fast_root, prof_fast, prev_cache)
+                    or (is_fast_confirm and not same_prompt and _transcript_has_cold_read_hint(transcript_path, prof_fast))
+                )
             )
             cr_block = ""
             user_banners: list[str] = []
@@ -563,16 +593,22 @@ def _build_hook_parts(
                     user_banners.append(cr_user_md)
                 if cr_updates:
                     new_cache.update(cr_updates)
+            wm_same = cmd_same_turn if matched_cmd is not None else same_prompt
             wm = _apply_watermark(
-                prof_fast, prompt_norm, session_id=session_id, same_prompt=same_prompt,
+                prof_fast, prompt_norm, session_id=session_id, same_prompt=wm_same,
                 prev_cache=prev_cache, new_cache=new_cache, transcript_path=transcript_path,
             )
             if wm:
                 user_banners.append(wm)
             if session_id:
-                new_cache["turn_idx"] = int(prev_cache.get("turn_idx") or 0) + 1
+                if not cmd_same_turn:
+                    new_cache["turn_idx"] = int(prev_cache.get("turn_idx") or 0) + 1
                 if prompt_sig:
                     new_cache["prompt_sig"] = prompt_sig
+                if turn_id:
+                    new_cache["turn_id"] = turn_id
+                else:
+                    new_cache.pop("turn_id", None)
                 if cur_tsig:
                     new_cache["transcript_sig"] = cur_tsig
                 else:
@@ -641,15 +677,29 @@ def _build_hook_parts(
                 )
                 new_cache["upgrade_sig"] = upg_sig
 
-    turn_idx = int(prev_cache.get("turn_idx") or 0) + 1
+    prev_turn_idx = int(prev_cache.get("turn_idx") or 0)
+    turn_idx = prev_turn_idx if cmd_same_turn else (prev_turn_idx + 1)
     new_cache["turn_idx"] = turn_idx
     sr_last: dict[str, int] = dict(prev_cache.get("subroute_last_turn") or {}) if isinstance(prev_cache.get("subroute_last_turn"), dict) else {}
 
     cur_pop_ms = _state_predicate_matches("populated_manuscript", cwd) if session_id else False
     pop_ms_changed = ("populated_manuscript" in prev_cache) and (bool(prev_cache.get("populated_manuscript")) != cur_pop_ms)
-    matches = [] if (same_prompt and not pop_ms_changed) else match_skills(
-        prompt, cwd=cwd, cooldown_state=(sr_last if session_id else None), turn_idx=turn_idx,
-    )
+    if matched_cmd is not None:
+        import rds_commands
+
+        if not cmd_same_turn:
+            parts.append(rds_commands.format_command_block(matched_cmd[0], matched_cmd[1]))
+            if session_id:
+                new_cache["last_cmd_inj"] = {
+                    "prompt_sig": prompt_sig,
+                    "turn_id": turn_id,
+                    "transcript_sig": cur_tsig,
+                }
+        matches = []
+    else:
+        matches = [] if (same_prompt and not pop_ms_changed) else match_skills(
+            prompt, cwd=cwd, cooldown_state=(sr_last if session_id else None), turn_idx=turn_idx,
+        )
     if prompt_sig:
         new_cache["prompt_sig"] = prompt_sig
     if matches:
@@ -681,7 +731,7 @@ def _build_hook_parts(
         new_cache["subroute_last_turn"] = sr_last
 
     fa_cfg = prof.get("frontier_alignment") if isinstance(prof.get("frontier_alignment"), dict) else {}
-    if bool(fa_cfg.get("enabled", False)):
+    if matched_cmd is None and bool(fa_cfg.get("enabled", False)):
         import rds_frontier_align
 
         align_block, align_updates = rds_frontier_align.hook_frontier_brain(
@@ -694,7 +744,7 @@ def _build_hook_parts(
 
     cr_cfg = prof.get("cold_read_challenge") if isinstance(prof.get("cold_read_challenge"), dict) else {}
     cr_user_md = ""
-    if bool(cr_cfg.get("enabled", True)):
+    if matched_cmd is None and bool(cr_cfg.get("enabled", True)):
         import rds_cold_read
 
         cr_block, cr_user_md, cr_updates = rds_cold_read.hook_cold_read_challenge(
@@ -708,8 +758,9 @@ def _build_hook_parts(
     user_banners: list[str] = []
     if cr_user_md:
         user_banners.append(cr_user_md)
+    wm_same = cmd_same_turn if matched_cmd is not None else same_prompt
     wm = _apply_watermark(
-        prof, prompt_norm, session_id=session_id, same_prompt=same_prompt,
+        prof, prompt_norm, session_id=session_id, same_prompt=wm_same,
         prev_cache=prev_cache, new_cache=new_cache, transcript_path=transcript_path,
     )
     if wm:
@@ -718,6 +769,10 @@ def _build_hook_parts(
     if session_id:
         new_cache["watch_sig"] = pre_watch
         new_cache["populated_manuscript"] = cur_pop_ms
+        if turn_id:
+            new_cache["turn_id"] = turn_id
+        else:
+            new_cache.pop("turn_id", None)
         if cur_tsig:
             new_cache["transcript_sig"] = cur_tsig
         else:
@@ -738,9 +793,17 @@ def build_hook_output(
     profile_path: Path | None = None,
     session_id: str = "",
     transcript_path: Path | None = None,
+    commands_dir: Path | None = None,
+    turn_id: str = "",
 ) -> str:
     combined, user_md = _build_hook_parts(
-        prompt, cwd=cwd, profile_path=profile_path, session_id=session_id, transcript_path=transcript_path
+        prompt,
+        cwd=cwd,
+        profile_path=profile_path,
+        session_id=session_id,
+        transcript_path=transcript_path,
+        commands_dir=commands_dir,
+        turn_id=turn_id,
     )
     return "\n\n".join(p for p in (combined, user_md) if p.strip())
 
@@ -813,6 +876,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.client == "test":
         prompt = args.prompt or " ".join(args.words)
+        if prompt.lstrip().startswith("/"):
+            import rds_commands
+
+            hit = rds_commands.match_leading_command(prompt)
+            if hit is not None:
+                print(f"- slash-command: /{hit[0]['name']}")
+                return 0
         matches = match_skills(prompt, cwd=args.cwd)
         print("\n".join(f"- {m['skill']}: {', '.join(m['matched'])}" for m in matches) or "(no skill matched)")
         return 0
@@ -820,8 +890,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         payload = _read_hook_stdin()
         prompt, cwd, session_id, tpath = _extract_hook_fields(payload, cwd_override=args.cwd, prompt_override=args.prompt)
+        turn_id = str(payload.get("turnId") or payload.get("turn_id") or payload.get("invocationId") or "")
         combined, user_md = _build_hook_parts(
-            prompt, cwd=cwd, profile_path=args.profile, session_id=session_id, transcript_path=tpath, _from_cli=True
+            prompt, cwd=cwd, profile_path=args.profile, session_id=session_id, transcript_path=tpath, turn_id=turn_id, _from_cli=True
         )
         res = format_client_response(args.client, combined, user_md)
     except Exception:

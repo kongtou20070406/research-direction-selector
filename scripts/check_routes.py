@@ -728,6 +728,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--strict-neighbors", action="store_true", help="Fail on neighbour and full-set warnings.")
     ap.add_argument(
+        "--source-repo",
+        type=Path,
+        default=Path(__file__).resolve().parents[1],
+        help="RDS source repository root whose `commands/*.md` contract is validated.",
+    )
+    ap.add_argument(
         "--repo-only",
         action="store_true",
         help="CI mode: only link and path-privacy checks on this repo; needs no installed skills.",
@@ -737,6 +743,12 @@ def main(argv: list[str] | None = None) -> int:
     this_repo = Path(__file__).resolve().parents[1]
     errors: list[str] = []
     infos: list[str] = []
+    scripts_dir = str(this_repo / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import rds_commands
+
+    errors += rds_commands.validate_commands(args.source_repo)
     if args.mirror and Path(args.mirror).is_dir():
         l_err, l_info = check_markdown_links(Path(args.mirror))
         errors += l_err
