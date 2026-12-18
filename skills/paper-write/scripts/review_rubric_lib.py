@@ -31,6 +31,17 @@ EXPOSITION_ISSUES = frozenset({
     "INSIDER_OPENING", "PREMATURE_CAVEAT", "IMPLEMENTATION_FIRST", "CONCLUSION_REPLAY",
     "BLOG_REGISTER", "UNSUPPORTED_SIMPLIFICATION", "SHALLOW_SURFACE_PATCH",
 })
+DESTINATION_ENUM = frozenset({
+    "abstract", "introduction", "method", "setup", "results", "table", "limitations", "conclusion", "appendix", "in_place", "track1_method",
+})
+_DEST_ALIASES = {"tables": "table", "appendices": "appendix", "intro": "introduction", "exp": "results", "experiments": "results", "track1": "track1_method", "in-place": "in_place"}
+
+
+def norm_destination(raw: Any) -> str:
+    if not isinstance(raw, str): return ""
+    k = raw.strip().lower().replace(" ", "_")
+    val = _DEST_ALIASES.get(k, k)
+    return val if val in DESTINATION_ENUM else ""
 
 REVIEW_RUBRIC = (
     "Five-dimension clinical anchors (1-6 independently; mark NA if required material is inaccessible; never average away a contradiction or missing decisive control):\n"
@@ -204,7 +215,8 @@ def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = ""
     t = (tier or "all").strip().lower()
     blocker_rule = (
         "Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` "
-        "(exact main claim invalidated), `destination` (`abstract|introduction|method|setup|results|table|limitations|conclusion|appendix|track1_method`), "
+        "(exact main claim invalidated), `destination` (`table|appendix|setup|limitations|abstract|introduction|method|results|conclusion|in_place|track1_method`—"
+        "route multi-seed SD/min, paired CIs/p-values, and hardware/VRAM grids to `table` or `appendix`, NEVER prose; flag cell-by-cell prose table recitation as a `presentation` blocker), "
         "`search_quote` (exact verbatim Ctrl+F quote from manuscript—never rely on bare line numbers alone), "
         "and `cheapest_fix` (`change-premise|narrow|delete|reword-definition|reaggregate|experiment`—"
         "propose `experiment` ONLY when no publishable narrowed claim survives without it).\n"
@@ -217,7 +229,7 @@ def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = ""
     )
     focus_line = f"Extra focus: {focus}\n" if focus else ""
     blocker_schema = (
-        '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "destination": "table|setup|limitations|appendix|in_place|track1_method", '
+        '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "destination": "table|appendix|setup|limitations|abstract|introduction|method|results|conclusion|in_place|track1_method", '
         '"threatens": "exact main claim invalidated", "cheapest_fix": "change-premise|narrow|delete|reword-definition|reaggregate|experiment", '
         '"cheapest_fix_why": "...", "location": "...", "search_quote": "exact verbatim Ctrl+F quote from manuscript", "issue": "...", "fix": "..."}], '
     )
@@ -424,9 +436,9 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
         raw_blk = _as_list(tri.get("evidence_blockers")) + _as_list(tri.get("prose_blockers")) or _as_list(payload.get("issues")) or _as_list(payload.get("blockers"))
         for it in raw_blk[:5]:
             if isinstance(it, dict):
-                raw_sq = it.get("search_quote")
+                raw_sq, dst = it.get("search_quote"), norm_destination(it.get("destination"))
                 sq = max((ln.strip() for ln in raw_sq.splitlines() if ln.strip()), key=len, default="")[:56] if isinstance(raw_sq, str) else ""
-                lines.append(f"  [{_one_line(it.get('severity') or 'major', 16)}/{_one_line(it.get('kind') or it.get('fix_type') or 'review', 20)}] {_one_line(it.get('location') or it.get('where') or '-', 48)}: {_one_line(it.get('issue') or it.get('summary') or '', 95)}" + (f' [Search: "{sq}"]' if sq else ""))
+                lines.append(f"  [{_one_line(it.get('severity') or 'major', 16)}/{_one_line(it.get('kind') or it.get('fix_type') or 'review', 20)}{f' -> {dst}' if dst else ''}] {_one_line(it.get('location') or it.get('where') or '-', 48)}: {_one_line(it.get('issue') or it.get('summary') or '', 95)}" + (f' [Search: "{sq}"]' if sq else ""))
             else:
                 lines.append(f"  - {_one_line(it, 130)}")
         if len(raw_blk) > 5: lines.append(f"  ... +{len(raw_blk) - 5} more item(s) in full report")

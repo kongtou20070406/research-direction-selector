@@ -86,7 +86,8 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
         raw_sq = b.get("search_quote") if isinstance(b.get("search_quote"), str) and b.get("search_quote").strip() else b.get("search")
         entry: dict[str, Any] = {
             "severity": "minor" if demote_reason else sev, "severity_given": sev,
-            "kind": kind if kind in KIND_RANK else "evidence", "location": str(b.get("location") or "").strip(),
+            "kind": kind if kind in KIND_RANK else "evidence", "destination": _rubric.norm_destination(b.get("destination")),
+            "location": str(b.get("location") or "").strip(),
             "search_quote": raw_sq.strip() if isinstance(raw_sq, str) else "",
             "issue": b["issue"].strip(), "fix": str(b.get("fix") or "").strip(),
             "threatens": threatens, "cheapest_fix": _norm_cheapest_fix(b.get("cheapest_fix")),
