@@ -1,6 +1,6 @@
 ---
 name: unslop
-description: "Cut AI tells, table-recitation number stuffing, defensive parentheses, and lab-technician chatter."
+description: "Cut AI tells, table recitation, defensive parentheses, and patch grafts via whole-paragraph rewrites."
 disable-model-invocation: true
 ---
 
@@ -10,8 +10,7 @@ Rewrite the target prose (paper section or reply) to cut AI tells and restore di
 
 Cut these patterns:
 - **Table recitation:** Stop reading table rows aloud in prose. Keep 1–2 load-bearing anchor numbers per claim; move secondary decimals, SD/min/CI chains, and raw specs to tables or appendices.
-- **Defensive parentheses:** Remove footnote-like parenthetical caveats and stacked inline statistics.
-- **Lab-technician chatter:** Lead each paragraph with the scientific conclusion and mechanism, not software versions, hardware names, or step-by-step run diaries.
+- **Defensive parentheses & lab chatter:** Lead each paragraph with the scientific conclusion and mechanism—not software versions, hardware names, run diaries, or stacked parenthetical caveats.
 - **AI vocabulary and tics:** Cut puffery (`crucial`, `pivotal`, `delve`, `underscore`, `landscape`, `comprehensive`, `foster`, `tapestry`), `"not just X, but Y"`, forced rules of three, filler `-ing` tails (`highlighting...`, `ensuring...`), synonym cycling, and dash padding.
 
-Vary sentence rhythm, use plain direct verbs (`is`, `has`, `cuts`, `fails`), and state tradeoffs plainly.
+**Whole-paragraph rewrite contract:** Ban `search_quote` grafts, semicolon add-ons, and repeated table-note disclaimers for logic, symbol, or scope fixes. Move appendix specs, grids, confounders, and rebuttal details out to Setup/Tables/Appendix first, then rewrite the entire paragraph fresh with plain direct verbs (`is`, `has`, `cuts`, `fails`).

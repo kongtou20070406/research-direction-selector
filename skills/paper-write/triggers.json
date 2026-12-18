@@ -35,7 +35,7 @@
         "method\\s+paper", "method[- ]first", "story\\s+blueprint", "narrative\\s+rope"
       ],
       "ref": "references/method-story-guide.md#stage-0-scope-blueprint",
-      "then": "Draft a free-form 1-page blueprint.md (Title, 150w Abstract, 5-line Fig 1 Storyboard), run rds pitch (45s cold-advisor read), and get sign-off before LaTeX.",
+      "then": "Calibrate on 2 venue anchor papers, draft 1-page blueprint.md with 3-layer framing (plain Abstract/Intro, clean Method, conclusion-first Exp), run rds pitch, get sign-off.",
       "cooldown_turns": 3
     },
     {
@@ -64,7 +64,7 @@
         "\\b(?:polish|tighten|de-?scar|over-?defen\\w*|camera[- ]ready|final\\s+pass|read[- ]through)\\b"
       ],
       "ref": "references/writing-craft.md#calm-revision-discipline",
-      "then": "Run Three-Track triage (`rds review --compact`): Track 1 method/evidence, Track 2 clean-room rewrite, Track 3 polish (hard 2-round stop -> `--mode freeze` or `--rollback`).",
+      "then": "Three-Track triage (`rds review --compact`): Track 1 evidence, Track 2 whole-paragraph rewrite, Track 3 single-section close-read + polish (2-round stop -> freeze/rollback).",
       "state_trigger": "populated_manuscript",
       "cooldown_turns": 3
     }

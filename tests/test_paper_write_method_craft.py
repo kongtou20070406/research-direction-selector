@@ -41,7 +41,8 @@ def test_review_panel_archetype_inference_and_method_vs_discovery_prompts():
     assert "Method-First Review" not in dp
 
     mpitch = review_panel.build_pitch_prompt(method_tex, venue="ACL")
-    assert "Mamba and ViT" in mpitch
+    assert "ACL/EMNLP" in mpitch and "Mamba and ViT" not in mpitch
+    assert "Mamba and ViT" in review_panel.build_pitch_prompt(method_tex, venue="ICML")
     for key in ("open_problem", "why_prior_fail", "one_change", "lab_bookkeeping", "ready_to_draft"):
         assert f'"{key}"' in mpitch
 

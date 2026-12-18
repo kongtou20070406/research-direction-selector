@@ -7,8 +7,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 for sub in (
+    ROOT / "scripts",
     ROOT / "skills" / "paper-write" / "scripts",
     ROOT / "skills" / "paper-figure-craft" / "scripts",
+    ROOT / "skills" / "research-lead" / "scripts",
 ):
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
@@ -96,53 +98,221 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
         _, st_bad = aft._parse_html_nodes(bad_css)
         assert st_bad["has_raster_css"] is True, bad_css
 
-    # 2. PDF-layout-faithful bilingual ZH+EN collapsible HTML builder
-    pdir = tmp_path / "bilingual_paper"
-    pdir.mkdir()
-    # Tiny valid 1x1 PNG
+    # 2. Single-column Easy-Read ctexart Chinese PDF builder (real external traversal targets, TeX injection defense, multi-dot stems, verbatim/abstract/pmatrix/paragraph preservation, _easyread exclusion)
+    import json as _json, shutil as _shutil, subprocess as _sp
+    from unittest import mock as _mock
+    import paper_gate as _pg
+
+    # Real external files on disk outside pdir so traversal guards are genuinely tested
     png_bytes = (
         b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
-        b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+        b"\x00\x00\x00\x0cIDATx\x9ccP\x0e\xef\x04\x00\x01\xa4\x01\x04\xf0=m\xc8\x00\x00\x00\x00IEND\xaeB`\x82"
     )
+    ext_tex = tmp_path / "outside_secret.tex"
+    ext_tex.write_text("TOP_SECRET_LEAK_TOKEN\n", encoding="utf-8")
+    ext_png = tmp_path / "outside_secret.png"
+    ext_png.write_bytes(png_bytes)
+    (tmp_path / "escape.png").write_bytes(png_bytes)
+
+    pdir = tmp_path / "nested" / "easyread_paper"
+    pdir.mkdir(parents=True)
     (pdir / "fig1.png").write_bytes(png_bytes)
-    (pdir / "main_zh.tex").write_text(
-        "\\title{流形上的稳定更新}\\author{测试作者}\\begin{document}\n"
-        "\\begin{abstract}我们在低维流形上约束状态更新，减少测试期漂移。\\end{abstract}\n"
-        "\\section{引言}\n现有模型在分布外输入下偏离物理流形。\n\n"
-        "\\begin{figure*}\\includegraphics{fig1}\\caption{三维流形上的投影轨迹。}\\end{figure*}\n"
-        "\\begin{table}\\caption{主要对照结果。}\\begin{tabular}{lc}\\toprule 方法 & 精度\\\\\\midrule 基线 & 64.0\\%\\\\ 本方法 & 85.3\\%\\\\\\bottomrule\\end{tabular}\\end{table}\n"
-        "\\end{document}\n",
+    (pdir / "fig1.v2.png").write_bytes(png_bytes)
+    (pdir / "refs.bib").write_text(
+        "@string{cvpr = {CVPR 2016}}\n"
+        "@inproceedings{he2016resnet,\n  author={He, Kaiming and Zhang, Xiangyu},\n  title={Deep Residual Learning},\n  booktitle=cvpr,\n  year={2016}\n}\n",
         encoding="utf-8",
     )
-    (pdir / "main_en.tex").write_text(
-        "\\title{Stable Updates on Manifolds}\\author{Test Author}\\begin{document}\n"
-        "\\begin{abstract}We restrict state updates to a low-dimensional manifold to cut test-time drift.\\end{abstract}\n"
-        "\\section{Introduction}\nExisting models drift off the physical manifold under shifted inputs.\n\n"
-        "\\begin{figure*}\\includegraphics{fig1}\\caption{Projected trajectories on the 3D manifold.}\\end{figure*}\n"
-        "\\begin{table}\\caption{Main comparison results.}\\begin{tabular}{lc}\\toprule Method & Acc\\\\\\midrule Base & 64.0\\%\\\\ Ours & 85.3\\%\\\\\\bottomrule\\end{tabular}\\end{table}\n"
-        "\\end{document}\n",
+    main_tex = pdir / "main.tex"
+    main_tex.write_text(
+        "\\documentclass[twocolumn]{article}\n\\usepackage[review]{icml2025}\n"
+        "\\newcommand{\\baseword}{Manifold}\n\\newcommand{\\ours}{\\baseword Net}\n\\DeclareMathOperator{\\proj}{Proj}\n"
+        "\\title{Stable Updates on Manifolds}\n\\author{Test Author \\And Co Author}\n\\begin{document}\n\\maketitle\n"
+        "\\begin{abstract}Lead abstract text.\n\\begin{equation}\\label{eq:abs}\nE = m c^2\n\\end{equation}\nTail abstract text.\\end{abstract}\n"
+        "\\section{Introduction}\\label{sec:intro}\n"
+        f"\\input {{{ext_tex.as_posix()}}}\n\\input {ext_tex.as_posix()}\n"
+        "\\paragraph{Setup.}\nExisting models drift off the manifold~\\citep{he2016resnet} with $M = \\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}$ in Eq.~\\eqref{eq:upd}.\n"
+        "\\begin{equation}\\label{eq:upd}\nx_{t+1} = \\proj(x_t + \\Delta_t)\n\\end{equation}\n"
+        "\\begin{verbatim}\n% keep verbatim comment \\input{nope} \\includegraphics{nope} \\end{document}\n\\end{verbatim}\n"
+        "\\begin{proposition}[Contraction]\\label{prop:c}\nStep norm stays bounded for all $t \\ge 1$.\n\\end{proposition}\n"
+        "\\begin{itemize}\\item First contribution.\\item Second contribution.\\end{itemize}\n"
+        "\\begin{figure*}\\includegraphics{fig1.v2}\\caption{Multi-dot figure stem test.}\\end{figure*}\n"
+        f"\\begin{{figure}}\\includegraphics {{{ext_png.as_posix()}}}\\includegraphics*{{../../escape.png}}\\includegraphics{{C:secret.png}}\\caption{{Traversal guard test.}}\\end{{figure}}\n"
+        "\\begin{table*}\\caption{Main comparison results.}\\begin{tabular}{lc}\\toprule Method & Acc\\\\\\midrule Base & 64.0\\%\\\\ \\ours & 85.3\\%\\\\\\bottomrule\\end{tabular}\\end{table*}\n"
+        "\\bibliography {refs}\n\\end{document}\n",
         encoding="utf-8",
     )
-    rc = bh.main([str(pdir), "--json"])
-    assert rc == 0
-    out_html = (pdir / "paper_bilingual_zh_en.html").read_text(encoding="utf-8")
-    assert 'class="paper-body two-col"' in out_html
-    assert '<details class="en-fold">' in out_html
-    assert "Existing models drift off the physical manifold" in out_html
-    assert "Projected trajectories on the 3D manifold." in out_html
-    assert "data:image/png;base64," in out_html
-    assert '<table class="booktabs">' in out_html
-    assert "展开全部英文" in out_html and "切换单栏精读" in out_html
-    assert "\x08" not in out_html and "fallbackRenderMath" in out_html
-    # Verify extracted inline <script> parses cleanly in V8 (node --check) if node is available
-    import re as _re, shutil as _shutil, subprocess as _sp
-    m_js = _re.search(r"<script>([\s\S]*?)</script>", out_html)
-    assert m_js and r"[^$\n]+" in m_js.group(1)
-    if _shutil.which("node"):
-        js_f = tmp_path / "check_inline.js"
-        js_f.write_text(m_js.group(1), encoding="utf-8")
-        chk = _sp.run(["node", "--check", str(js_f)], capture_output=True, text=True)
-        assert chk.returncode == 0, chk.stderr
+    # Self-overwrite refusal (--out main.tex, --emit-tex main.tex, --emit-tex refs.bib)
+    orig_main = main_tex.read_text(encoding="utf-8")
+    assert bh.main([str(main_tex), "--no-compile", "--out", str(main_tex)]) == 2
+    assert bh.main([str(pdir), "--no-compile", "--emit-tex", str(main_tex)]) == 2
+    assert bh.main([str(pdir), "--no-compile", "--emit-tex", str(pdir / "refs.bib")]) == 2
+    assert main_tex.read_text(encoding="utf-8") == orig_main
+
+    # --export-pending -> edit JSON in-place (direct round-trip into --apply-zh!) + empty zh stays pending + special chars & TeX injection defense
+    pend_p = tmp_path / "er_pending.json"
+    assert bh.main([str(pdir), "--export-pending", str(pend_p)]) == 0
+    pend_obj = _json.loads(pend_p.read_text(encoding="utf-8"))
+    assert pend_obj["pending_count"] >= 9
+    # Populate Chinese prose with &, #, %, ^, ~, $, {, }, _ AND an injection attempt (\typeout, \input, $\write18$) + empty zh entry
+    pend_obj["pending"][0]["zh"] = "流形上的稳定更新（\\textbf{模型 A & B 在 #1 任务}）"
+    pend_obj["pending"][1]["zh"] = "模型 A & B 在 #1 任务中提升 5%（a_b, x^2, ~100, $3, {k}）\\typeout{PWN_CACHE} $\\write18{calc}$"
+    pend_obj["pending"][2]["zh"] = ""  # Empty string MUST stay pending!
+    # Also translate the \paragraph heading to verify \paragraph{...} survives translated + --bilingual
+    for u in pend_obj["pending"]:
+        if u["kind"] == "paragraph":
+            u["zh"] = "实验设置。"
+    pend_p.write_text(_json.dumps(pend_obj, ensure_ascii=False), encoding="utf-8")
+    assert bh.main([str(pdir), "--apply-zh", str(pend_p), "--bilingual", "--no-compile", "--title", "自定义标题 & #1 \\typeout{PWN_TITLE}", "--json"]) == 0
+    # Default --no-compile MUST write real file to <paper_root>/_easyread/main_ZH_EasyRead.tex!
+    er_tex_path = pdir / "_easyread" / "main_ZH_EasyRead.tex"
+    assert er_tex_path.is_file()
+    er_tex = er_tex_path.read_text(encoding="utf-8")
+    assert "\\documentclass[11pt,a4paper,UTF8]{ctexart}" in er_tex and "\\linespread{1.45}" in er_tex
+    assert "{icml2025}" not in er_tex and "\\begin{figure*}" not in er_tex and "\\begin{table*}" not in er_tex
+    assert "TOP_SECRET_LEAK_TOKEN" not in er_tex and ext_tex.as_posix() not in er_tex
+    assert ext_png.as_posix() not in er_tex and "../../escape.png" not in er_tex and "C:secret.png" not in er_tex
+    assert "\\includegraphics[" in er_tex and "]{fig1.v2}" in er_tex  # multi-dot stem resolved cleanly!
+    assert er_tex.count("图件缺失或路径受限") == 3
+    assert "E = m c^2" in er_tex and "\\label{eq:abs}" in er_tex  # nested equation inside abstract preserved!
+    assert "% keep verbatim comment \\input{nope} \\includegraphics{nope} \\end{document}" in er_tex
+    assert "\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}" in er_tex
+    assert "\\paragraph{实验设置。\\ {\\small\\normalfont\\ergray{(Setup.)}}}" in er_tex
+    assert "模型 A \\& B 在 \\#1 任务中提升 5\\%" in er_tex
+    assert "\\typeout{PWN_CACHE}" not in er_tex and "\\typeout{PWN_TITLE}" not in er_tex and "\\write18{calc}" not in er_tex
+    assert "\\textbackslash{}typeout\\{PWN\\_CACHE\\}" in er_tex and "\\textbackslash{}typeout\\{PWN\\_TITLE\\}" in er_tex
+    # Empty zh stayed pending and --apply-zh did NOT store pending_count/cache_path as fake hashes
+    cache_obj = _json.loads((pdir / "zh_cache.json").read_text(encoding="utf-8"))["blocks"]
+    assert "pending_count" not in cache_obj and "cache_path" not in cache_obj and pend_obj["pending"][2]["hash"] not in cache_obj
+    # _easyread/*.tex MUST NOT trigger paper_gate single_tex_source!
+    cfg_er = _pg.load_config(pdir)
+    rep_er = _pg.Report()
+    _pg.check_single_tex_source(pdir, _pg.load_sources(pdir, cfg_er), cfg_er, rep_er, allow_sorry=False)
+    assert rep_er.errors == [], rep_er.errors
+
+    # CI-always mocked subprocess tests: sandbox flags (-no-shell-escape, openin_any=p, timeout=120), timeout error, bibtex failure & missing bibtex
+    seen_calls: list[tuple[list[str], dict]] = []
+    def _fake_timeout(cmd, **kw):
+        seen_calls.append((cmd, kw))
+        raise _sp.TimeoutExpired(cmd, 120)
+    with _mock.patch.object(bh.shutil, "which", return_value="/usr/bin/fake"), _mock.patch.object(bh.subprocess, "run", side_effect=_fake_timeout):
+        r_to = bh.build_easyread_pdf(main_tex, paper_root=pdir, compile_pdf=True)
+        assert r_to["ok"] is False and r_to["compiled"] is False and "timed out" in r_to["error"]
+        assert "-no-shell-escape" in seen_calls[0][0] and seen_calls[0][1]["timeout"] == 120
+        assert seen_calls[0][1]["env"]["openin_any"] == "p" and seen_calls[0][1]["env"]["openout_any"] == "p"
+    def _fake_bad_bib(cmd, **kw):
+        cwd = Path(kw["cwd"])
+        if cmd[0] == "xelatex":
+            (cwd / "paper.aux").write_text("\\citation{he2016resnet}\n\\bibdata{bib_0}\n", encoding="utf-8")
+            return _sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return _sp.CompletedProcess(cmd, 2, stdout="Bad bib syntax", stderr="")
+    with _mock.patch.object(bh.shutil, "which", return_value="/usr/bin/fake"), _mock.patch.object(bh.subprocess, "run", side_effect=_fake_bad_bib):
+        r_bb = bh.build_easyread_pdf(main_tex, paper_root=pdir, compile_pdf=True)
+        assert r_bb["ok"] is False and r_bb["compiled"] is False and "bibtex failed (rc=2)" in r_bb["error"]
+    with _mock.patch.object(bh.shutil, "which", side_effect=lambda x: None if x == "bibtex" else "/usr/bin/fake"), _mock.patch.object(bh.subprocess, "run", side_effect=_fake_bad_bib):
+        r_mb = bh.build_easyread_pdf(main_tex, paper_root=pdir, compile_pdf=True)
+        assert r_mb["ok"] is False and "bibtex not found" in r_mb["error"]
+
+    # Symlink escape check (via real symlink when OS permits, plus direct outside-path unit check)
+    sym_dir = tmp_path / "sym_paper"
+    sym_dir.mkdir()
+    try:
+        (sym_dir / "main.tex").symlink_to(ext_tex)
+        assert bh.main([str(sym_dir), "--no-compile"]) == 2
+    except OSError:
+        with _mock.patch.object(bh, "_is_within", return_value=False):
+            (sym_dir / "main.tex").write_text("\\begin{document}Hi\\end{document}", encoding="utf-8")
+            assert bh.main([str(sym_dir), "--no-compile"]) == 2
+
+    # R2 HIGHs: --export-pending/--cache/image/hard-link overwrite guards, math injection/currency/allowlist, macro DoS, malformed cache, missing .bib, nested latex/ & parser edge cases
+    import os as _os, time as _time
+    assert bh.main([str(pdir), "--export-pending", str(main_tex)]) == 2
+    assert bh.main([str(pdir), "--export-pending", str(pdir / "refs.bib")]) == 2
+    assert bh.main([str(pdir), "--apply-zh", str(pend_p), "--cache", str(pdir / "refs.bib"), "--no-compile"]) == 2
+    assert bh.main([str(pdir), "--apply-zh", str(pend_p), "--cache", str(pdir / "fig1.v2.png"), "--no-compile"]) == 2
+    assert bh.main([str(pdir), "--no-compile", "--emit-tex", str(pdir / "fig1.v2.png")]) == 2
+    assert main_tex.read_text(encoding="utf-8") == orig_main
+    hard_alias = tmp_path / "hard_alias_main.tex"
+    try:
+        _os.link(main_tex, hard_alias)
+        assert bh.main([str(pdir), "--no-compile", "--emit-tex", str(hard_alias)]) == 2
+        assert main_tex.read_text(encoding="utf-8") == orig_main
+    except OSError:
+        pass
+    with _mock.patch.object(bh, "_is_link", return_value=True):
+        assert bh.main([str(pdir), "--no-compile"]) == 2
+    # Individual TeX math injection, ^^ hex escape, unescaped %, currency $3 & $5, and wildcard *cite* rejection
+    for payload, forbidden in (
+        ("$\\write18{id}$", "\\write18"), ("$\\openin0=secret.tex$", "\\openin0"),
+        ("$\\catcode64=11$", "\\catcode64"), ("$\\@@input{secret}$", "\\@@input"),
+        ("$x\\message{hi}$", "\\message"), ("$x\\everymath{bad}$", "\\everymath"),
+        ("$x\\in^^70ut{secret}$", "^^70"), ("$95%$", "$95%$"),
+        ("$3 & $5", "$3 & $5"), ("\\evilcite{he2016resnet}", "\\evilcite{"),
+    ):
+        san = bh._sanitize_zh_tex(payload)
+        assert forbidden not in san, (payload, san)
+    assert bh._sanitize_zh_tex("\\citep{he2016resnet}") == "\\citep{he2016resnet}"
+    # Exponential macro bomb DoS guard + 8-deep chain invalidation
+    bomb = {f"zz{i}": f"\\zz{i+1}\\zz{i+1}" for i in range(25)}
+    bomb["zz25"] = "XX"
+    t_b0 = _time.monotonic()
+    exp_b = bh._expand_macros("\\zz0", bomb, {})
+    assert (_time.monotonic() - t_b0) < 2.0 and len(exp_b) <= 65_536
+    chain_a = {f"cm{i}": f"\\cm{i+1}" for i in range(8)}
+    chain_a["cm8"] = "ValA"
+    chain_b = {**chain_a, "cm8": "ValB"}
+    assert bh._block_hash("See \\cm0.", m0=chain_a) != bh._block_hash("See \\cm0.", m0=chain_b)
+    # Malformed zh_cache.json MUST fail cleanly without wiping file on --apply-zh
+    bad_cache_dir = tmp_path / "bad_cache_paper"
+    bad_cache_dir.mkdir()
+    (bad_cache_dir / "main.tex").write_text("\\begin{document}Hello world.\\end{document}\n", encoding="utf-8")
+    (bad_cache_dir / "zh_cache.json").write_text("{broken json", encoding="utf-8")
+    assert bh.main([str(bad_cache_dir), "--apply-zh", str(pend_p), "--no-compile"]) == 2
+    assert (bad_cache_dir / "zh_cache.json").read_text(encoding="utf-8") == "{broken json"
+    # Missing .bib when .aux has \citation + \bibdata MUST fail (never silently skip bibtex)
+    miss_bib_dir = tmp_path / "miss_bib_paper"
+    miss_bib_dir.mkdir()
+    (miss_bib_dir / "main.tex").write_text("\\documentclass{article}\\begin{document}Cite~\\cite{ghost}.\\bibliography{missing_db}\\end{document}\n", encoding="utf-8")
+    with _mock.patch.object(bh.shutil, "which", return_value="/usr/bin/fake"), _mock.patch.object(bh.subprocess, "run", side_effect=_fake_bad_bib):
+        r_nobib = bh.build_easyread_pdf(miss_bib_dir / "main.tex", paper_root=miss_bib_dir, compile_pdf=True)
+        assert r_nobib["ok"] is False and "Missing .bib" in r_nobib["error"]
+    # Nested paper/latex/main.tex + paper/latex/refs.bib hash parity, listings, \verb|\end{document}|, \(pmatrix\), repeated \input, center+includegraphics
+    nest = tmp_path / "nested_root"
+    (nest / "latex").mkdir(parents=True)
+    (nest / "latex" / "shared.tex").write_text("Shared block text.", encoding="utf-8")
+    (nest / "latex" / "figx.png").write_bytes(png_bytes)
+    (nest / "latex" / "refs.bib").write_text("@article{k1, author={Ada}, title={T}, year={2025}}\n", encoding="utf-8")
+    (nest / "latex" / "main.tex").write_text(
+        "\\documentclass{article}\\begin{document}\n"
+        "Code \\verb|\\end{document}| keeps going and \\(A=\\begin{pmatrix}1&0\\\\0&1\\end{pmatrix}\\) stays intact~\\cite{k1}.\n\n"
+        "\\input{shared}\n\n\\input{shared}\n\n"
+        "\\begin{center}\\includegraphics{figx}\\end{center}\n"
+        "\\begin{lstlisting}\nx = 1\n\\end{lstlisting}\n"
+        "\\bibliography{refs}\\end{document}\n", encoding="utf-8",
+    )
+    npend = tmp_path / "nest_pend.json"
+    assert bh.main([str(nest), "--export-pending", str(npend)]) == 0
+    np_obj = _json.loads(npend.read_text(encoding="utf-8"))
+    assert not any("includegraphics" in u["en"] for u in np_obj["pending"])
+    assert any("begin{pmatrix}" in u["en"] and "\\end{document}" in u["en"] for u in np_obj["pending"])
+    for u in np_obj["pending"]:
+        u["zh"] = f"译：{u['kind']}"
+    npend.write_text(_json.dumps(np_obj, ensure_ascii=False), encoding="utf-8")
+    assert bh.main([str(nest), "--apply-zh", str(npend), "--no-compile", "--json"]) == 0
+    ntex = (nest / "_easyread" / "main_ZH_EasyRead.tex").read_text(encoding="utf-8")
+    assert "\\usepackage{listings}" in ntex and ntex.count("译：para") >= 3 and "\\includegraphics[" in ntex and "[待译]" not in ntex
+
+    # Live xelatex compilation (when installed): Chinese &/# prose + multi-dot fig1.v2 + verbatim + abstract eq + inline pmatrix + malformed .bib failure
+    if _shutil.which("xelatex"):
+        assert bh.main([str(pdir), "--bilingual", "--json"]) == 0
+        out_pdf = pdir / "_easyread" / "main_ZH_EasyRead.pdf"
+        assert out_pdf.is_file() and out_pdf.stat().st_size > 4000 and out_pdf.read_bytes().startswith(b"%PDF-")
+        # Real malformed .bib MUST fail live compilation (never silently pass!)
+        bad_bib_dir = tmp_path / "bad_bib_live"
+        bad_bib_dir.mkdir()
+        (bad_bib_dir / "refs.bib").write_text("@article{badkey, author={A} year={2020}\n", encoding="utf-8")
+        (bad_bib_dir / "main.tex").write_text("\\documentclass{article}\\begin{document}See~\\cite{badkey}.\\bibliography{refs}\\end{document}\n", encoding="utf-8")
+        assert bh.main([str(bad_bib_dir), "--json"]) == 2
 
 
 def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual(tmp_path: Path):
@@ -192,9 +362,19 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
     trans = {u["hash"]: f"中文译文({u['kind']}): {u['en']}" for u in pend["pending"]}
     tr_f = sdir / "zh_batch.json"
     tr_f.write_text(json.dumps(trans, ensure_ascii=False), encoding="utf-8")
-    assert bh.main([str(sdir), "--apply-zh", str(tr_f), "--json"]) == 0
-    h1 = (sdir / "paper_bilingual_zh_en.html").read_text(encoding="utf-8")
-    assert "(He et al., 2016)" in h1 and "Method-X" in h1 and "待补中文" not in h1
+    er_single_tex = tmp_path / "single_src_easyread.tex"
+    assert bh.main([str(sdir), "--apply-zh", str(tr_f), "--no-compile", "--emit-tex", str(er_single_tex), "--json"]) == 0
+    t1 = er_single_tex.read_text(encoding="utf-8")
+    assert "中文译文(title)" in t1 and "\\cite{he2016resnet}" in t1 and "\\newcommand{\\ours}{Method-X}" in t1 and "[待译]" not in t1
+    import shutil as _shutil2
+    if _shutil2.which("xelatex"):
+        assert bh.main([str(sdir), "--json"]) == 0
+        spdf = sdir / "_easyread" / "main_ZH_EasyRead.pdf"
+        assert spdf.is_file() and spdf.read_bytes().startswith(b"%PDF-")
+    cfg_s = pg.load_config(sdir)
+    rep_s = pg.Report()
+    pg.check_single_tex_source(sdir, pg.load_sources(sdir, cfg_s), cfg_s, rep_s, allow_sorry=False)
+    assert rep_s.errors == [], rep_s.errors
 
     # Edit ONLY paragraph 2 -> paragraph 1 stays translated (0 drift), ONLY paragraph 2 becomes pending!
     en_tex.write_text(en_tex.read_text(encoding="utf-8").replace("Second paragraph will be edited.", "Second paragraph was revised cleanly."), encoding="utf-8")
@@ -203,9 +383,9 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
     pend2 = json.loads(pend2_f.read_text(encoding="utf-8"))
     assert pend2["pending_count"] == 1 and "revised cleanly" in pend2["pending"][0]["en"]
 
-    # Edit macro (\ours) or refs.bib (year 2016 -> 2024) -> ONLY affected blocks become pending (no stale ZH cache!)
+    # Edit macro (\ours) or chained macro or .bib (@string / @entrytype / year) -> ONLY affected blocks become pending!
     (sdir / "refs.bib").write_text(
-        "@inproceedings{he2016resnet,\n  author={He, Kaiming and Zhang, Xiangyu and Ren, Shaoqing and Sun, Jian},\n  title={Deep Residual Learning},\n  year={2024}\n}\n",
+        "@article{he2016resnet,\n  author={He, Kaiming and Zhang, Xiangyu and Ren, Shaoqing and Sun, Jian},\n  title={Deep Residual Learning},\n  year={2016}\n}\n",
         encoding="utf-8",
     )
     pend_bib_f = sdir / "pending_bib.json"
@@ -214,7 +394,10 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
     assert any(u["kind"] == "abstract" for u in pend_bib["pending"]), pend_bib
     assert not any("First paragraph stays unchanged" in u["en"] for u in pend_bib["pending"])
 
-    en_tex.write_text(en_tex.read_text(encoding="utf-8").replace("\\newcommand{\\ours}{Method-X}", "\\newcommand{\\ours}{Method-Y}"), encoding="utf-8")
+    en_tex.write_text(
+        en_tex.read_text(encoding="utf-8").replace("\\newcommand{\\ours}{Method-X}", "\\newcommand{\\base}{Method-Y}\n\\newcommand{\\ours}{\\base}"),
+        encoding="utf-8",
+    )
     pend_mac_f = sdir / "pending_mac.json"
     assert bh.main([str(sdir), "--export-pending", str(pend_mac_f)]) == 0
     pend_mac = json.loads(pend_mac_f.read_text(encoding="utf-8"))

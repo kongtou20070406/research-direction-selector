@@ -1,839 +1,586 @@
-"""PDF-layout-faithful bilingual (ZH primary + collapsible EN) HTML manuscript builder (0 LLM tokens).
+"""Single-column Easy-Read Chinese PDF builder from a single English LaTeX source (0 LLM tokens).
 
-Supports TWO modes cleanly:
-1. Single-Source EN Mode (default & recommended from Stage 1 onward): English `.tex` is the sole
-   authoritative source; every translatable block is bound by content SHA-1 in `zh_cache.json`
-   (`--export-pending` / `--apply-zh`), eliminating parallel `sections_zh/*.tex` drift forever.
-2. Legacy Paired Mode: aligns explicit `--zh` + `--en` (or `main_zh.tex` + `main_en.tex`) with
-   explicit drift warnings if paragraph counts diverge.
-Includes `.bib` author-year citation rendering, preamble `\\newcommand` expansion, embedded figures,
-3-line booktabs tables, KaTeX math + V8-verified offline Unicode fallback, and two-column PDF CSS.
+Keeps EN `.tex` as sole source (`single_tex_source`), binds translatable spans by macro-expanded +
+`.bib`-fingerprinted SHA-1 in `zh_cache.json` (`--export-pending`/`--apply-zh`), preserves equations,
+figures, tables, citations, labels, and `.bib` verbatim, and compiles in an isolated ASCII sandbox.
 """
-
 from __future__ import annotations
 
-import argparse
-import base64
-import hashlib
-import html
-import json
-import mimetypes
-import re
-import sys
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
+if str(_HERE := Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import latex_text  # noqa: E402
 
-_INPUT_RE = re.compile(r"\\(?:input|include)\{([^}]+)\}")
-_TITLE_RE = re.compile(r"\\title(?:\[[^\]]*\])?\{((?:[^{}]|\{[^{}]*\})*)\}", re.S)
-_AUTHOR_RE = re.compile(r"\\author\{((?:[^{}]|\{[^{}]*\})*)\}", re.S)
-_ABS_RE = re.compile(r"\\begin\{abstract\}([\s\S]*?)\\end\{abstract\}", re.I)
-_SEC_SPLIT_RE = re.compile(r"(\\(?:section|subsection)\*?(?:\[[^\]]*\])?\{(?:[^{}]|\{[^{}]*\})*\})")
-_FIG_RE = re.compile(r"\\begin\{(figure\*?)\}([\s\S]*?)\\end\{\1\}", re.I)
-_TAB_RE = re.compile(r"\\begin\{(table\*?)\}([\s\S]*?)\\end\{\1\}", re.I)
-_DISP_MATH_RE = re.compile(
-    r"(\\begin\{(?:equation|align|gather|multline)\*?\}[\s\S]*?\\end\{(?:equation|align|gather|multline)\*?\}|\\\[[\s\S]*?\\\]|\$\$[\s\S]*?\$\$)",
-    re.S,
+_VERB_BLK_RE = re.compile(r"\\begin\{(verbatim\*?|Verbatim|lstlisting|minted)\}[\s\S]*?\\end\{\1\}")
+_VERB_INL_RE = re.compile(r"\\verb\*?(?P<vd>[^\sA-Za-z\r\n])[^\r\n]*?(?P=vd)")
+_VERB_ANY_RE = re.compile(_VERB_BLK_RE.pattern + "|" + _VERB_INL_RE.pattern)
+_INPUT_RE, _LABEL_RE = re.compile(r"\\(?:input|include)(?![A-Za-z@])\s*(?:\{([^}]*)\}|([^\s%\\{}]+))"), re.compile(r"\\label\{[^{}]*\}")
+_IMG_CMD_RE = re.compile(r"\\includegraphics\*?(?![A-Za-z@])\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}")
+_BIB_CMD_RE = re.compile(r"\\(?:bibliography|addbibresource)(?![A-Za-z@])\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
+_SCAN_RE = re.compile(r"(?P<vblk>@@RDSVBLK\d+@@)|\\begin\{(?P<env>[A-Za-z]+\*?)\}|\\(?P<sec>section|subsection|subsubsection|paragraph)\*?(?![A-Za-z@])|(?<!\\)(?:\\\\)*(?P<math>\\\[|\$\$)")
+_MACRO_DECL_RE = re.compile(r"\\(newcommand|renewcommand|providecommand|DeclareMathOperator|newtheorem|definecolor|usetikzlibrary)\*?(?![A-Za-z@])")
+_DANGEROUS_TEX_RE = re.compile(
+    r"\^\^|\\@*(?:input|include|openin|openout|closein|closeout|read|write|immediate|catcode|def|edef|gdef|xdef|let|futurelet|csname|endcsname|"
+    r"typeout|message|errmessage|special|directlua|luaexec|ShellEscape|newwrite|newread|usepackage|documentclass|newcommand|renewcommand|providecommand|"
+    r"loop|repeat|every[a-z]+|output|shipout|lowercase|uppercase|expandafter|noexpand|string|meaning|jobname|font|scantokens|detokenize|unexpanded|XeTeX|pdf[a-z]+)(?![A-Za-z])", re.I)
+_SAFE_REF_RE = re.compile(
+    r"~?(?<!\\)\\(?:label|ref|eqref|cref|Cref|autoref|pageref|cite|citep|citet|citealp|citealt|citeauthor|citeyear|autocite|parencite|textcite)(?![A-Za-z@])(?:\s*\[[A-Za-z0-9_.,:\s~-]*\])*\s*\{[A-Za-z0-9_.:,+/\s-]+\}")
+_SAFE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)(?:\\.|[^$\\])+(?<!\\)\$|(?<!\\)\\\((?:\\.|[^\\])*?\\\)")
+_SAFE_FMT_RE = re.compile(r"(?<!\\)\\(textbf|textit|emph|textsc|texttt|paragraph)(?![A-Za-z@])")
+_STRUCT_TOK_RE = re.compile(
+    r"\\includegraphics\*?(?![A-Za-z@])\s*(?:\[[^\]]*\])?\s*\{[^}]*\}"
+    r"|\\(?:label|bibliography|bibliographystyle|addbibresource|nocite|vspace\*?|hspace\*?|pagestyle|thispagestyle)\{[^{}]*\}"
+    r"|\\(?:setlength|addtolength|setcounter|addtocounter)\{[^{}]*\}\{[^{}]*\}|\\(?:maketitle|clearpage|cleardoublepage|newpage|pagebreak|"
+    r"onecolumn|twocolumn|appendix|tableofcontents|printbibliography|centering|raggedright|small|footnotesize|normalsize|medskip|bigskip|smallskip|par|noindent|hfill)(?![A-Za-z@])"
 )
-_THM_RE = re.compile(
-    r"\\begin\{(theorem|lemma|proposition|corollary|definition|remark)\}(?:\[([^\]]*)\])?([\s\S]*?)\\end\{\1\}",
-    re.I,
+_TEX_ESC = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#", "_": r"\_", "{": r"\{", "}": r"\}", "^": r"\textasciicircum{}", "~": r"\textasciitilde{}"}
+_THM_ENVS = frozenset({"theorem", "lemma", "proposition", "corollary", "definition", "remark", "assumption", "example", "proof"})
+_UNSAFE_MACROS = frozenset({
+    "baselinestretch", "headrulewidth", "footrulewidth", "rmdefault", "sfdefault", "ttdefault", "familydefault", "encodingdefault",
+    "thepage", "thesection", "thesubsection", "figurename", "tablename", "abstractname", "refname", "bibname", "contentsname",
+    "maketitle", "cite", "citep", "citet", "section", "subsection", "subsubsection", "caption", "includegraphics",
+})
+_PENDING_TAG = r"\erpend{[待译]}"
+_PRE_HEAD = (
+    "\\documentclass[11pt,a4paper,UTF8]{ctexart}\n\\usepackage[top=2.5cm,bottom=2.5cm,left=2.6cm,right=2.6cm]{geometry}\n"
+    "\\linespread{1.45}\\setlength{\\parskip}{0.4em}\n\\usepackage{amsmath,amssymb,amsthm,mathtools,booktabs,multirow,array,graphicx,xcolor,enumitem}"
 )
-_LIST_RE = re.compile(r"\\begin\{(itemize|enumerate)\}([\s\S]*?)\\end\{\1\}", re.I)
-_CAPTION_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}", re.S)
-_IMG_RE = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}")
-_TABULAR_RE = re.compile(r"\\begin\{tabular\*?\}(?:\{[^}]*\})?(?:\[[^\]]*\])?\{[^}]*\}([\s\S]*?)\\end\{tabular\*?\}", re.I)
-_NEWCMD0_RE = re.compile(r"\\(?:re)?newcommand\*?\{\\([A-Za-z]+)\}(?:\[0\])?\{((?:[^{}]|\{[^{}]*\})*)\}")
-_NEWCMD1_RE = re.compile(r"\\(?:re)?newcommand\*?\{\\([A-Za-z]+)\}\[1\]\{((?:[^{}]|\{[^{}]*\})*)\}")
-_BIB_ENTRY_RE = re.compile(r"@\w+\s*\{\s*([^,\s]+)\s*,([\s\S]*?)\n\s*\}", re.M)
+_PRE_TAIL = (
+    "\\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=teal!60!black,urlcolor=blue!60!black]{hyperref}\n"
+    "\\theoremstyle{plain}\\newtheorem{theorem}{定理}\\newtheorem{lemma}{引理}\\newtheorem{proposition}{命题}\\newtheorem{corollary}{推论}\n"
+    "\\theoremstyle{definition}\\newtheorem{definition}{定义}\\newtheorem{assumption}{假设}\\newtheorem{example}{例}\n"
+    "\\theoremstyle{remark}\\newtheorem{remark}{注}\\renewcommand{\\proofname}{证明}\n"
+    "\\protected\\def\\erpend#1{{\\color{orange!70!black}\\textsf{#1}}\\,}\\protected\\def\\ergray#1{{\\color{black!55}#1}}\n"
+    "\\newenvironment{easyreaden}{\\par\\begingroup\\small\\color{black!55}}{\\par\\endgroup\\smallskip}"
+    "\\def\\And{\\ifmmode\\mathbin{\\&}\\else\\quad\\fi}\\providecommand{\\AND}{\\\\}"
+)
+_OPT_PKGS = (("tabularx", "tabularx"), ("longtable", "longtable"), ("tikzpicture", "tikz"), ("subfigure", "subcaption"),
+             ("\\begin{algorithm}", "algorithm"), ("lstlisting", "listings"), ("\\mathbbm", "bbm"), ("\\bm{", "bm"), ("\\adjustbox", "adjustbox"))
+_IMG_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".eps")
 
 
-def _strip_comments(tex: str) -> str:
-    return re.sub(r"(?<!\\)%[^\n]*", "", tex)
+def _is_safe_rel(ref: str) -> bool:
+    s = ref.strip().strip('"').strip("'")
+    return bool(s) and not re.match(r"^[A-Za-z]:", s) and not s.startswith(("/", "\\")) and not Path(s).is_absolute() and ".." not in Path(s).parts
 
+def _is_within(path: Path, roots: list[Path]) -> bool:
+    try:
+        rp = path.resolve(); return any(rp == (rr := r.resolve()) or rr in rp.parents for r in roots)
+    except OSError:
+        return False
 
-def _block_hash(
-    raw_en: str,
-    *,
-    bib_map: dict[str, str] | None = None,
-    m0: dict[str, str] | None = None,
-    m1: dict[str, str] | None = None,
-) -> str:
-    """Hash canonical post-macro, post-bib rendered English so macro or .bib edits invalidate stale ZH cache entries."""
-    rendered = _render_inline_tex(raw_en, bib_map=bib_map, m0=m0, m1=m1)
-    norm = re.sub(r"\s+", " ", rendered.strip())
-    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+def _is_link(p: Path) -> bool:
+    return p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(p))
 
+def _check_safe_output(dest: Path, protected: set[Path], *, must_stay_in: Path | None = None) -> None:
+    if _is_link(dest) or (dest.parent.name == "_easyread" and _is_link(dest.parent)):
+        raise ValueError(f"Refusing to write through symlink/junction: {dest}")
+    if must_stay_in is not None and (_is_link(dest.parent) or not _is_within(dest, [must_stay_in])):
+        raise ValueError(f"Default output escapes paper root: {dest}")
+    if dest.resolve() in protected or (dest.exists() and any(p.exists() and os.path.samefile(dest, p) for p in protected)):
+        raise ValueError(f"Refusing to overwrite protected input file: {dest}")
 
-def _extract_macros(tex: str) -> tuple[dict[str, str], dict[str, str]]:
-    """Extract simple 0-arg and 1-arg `\\newcommand` definitions from preamble."""
-    pre = tex.split("\\begin{document}", 1)[0] if "\\begin{document}" in tex else tex[:4000]
-    m0 = {m.group(1): m.group(2) for m in _NEWCMD0_RE.finditer(pre)}
-    m1 = {m.group(1): m.group(2) for m in _NEWCMD1_RE.finditer(pre)}
-    return m0, m1
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True); fd, tmp = tempfile.mkstemp(prefix=".er_tmp_", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, dest)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True); raise
 
+def _brace_span(text: str, pos: int) -> tuple[int, int, int] | None:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    return (pos + 1, grp[1] - 1, grp[1]) if (grp := latex_text._group(text, pos, "{")) is not None else None
 
-def _expand_macros(text: str, m0: dict[str, str], m1: dict[str, str]) -> str:
-    if not m0 and not m1:
-        return text
-    out = text
-    for name, body in m1.items():
-        pat = re.compile(rf"\\{re.escape(name)}\{{((?:[^{{}}]|\{{[^{{}}]*\}})*)\}}")
-        out = pat.sub(lambda m, b=body: b.replace("#1", m.group(1)), out)
-    for name, body in m0.items():
-        pat = re.compile(rf"\\{re.escape(name)}(?![A-Za-z])(?:\{{\}})?")
-        out = pat.sub(lambda _m, b=body: b, out)
-    return out
+def _mask_verb(text: str, rx: re.Pattern[str], tag: str) -> tuple[str, list[str]]:
+    st: list[str] = []
+    return rx.sub(lambda m: (st.append(m.group(0)) or f"@@{tag}{len(st) - 1}@@"), text), st
 
+def _unmask_verb(text: str, st: list[str], tag: str) -> str:
+    return re.sub(rf"@@{tag}(\d+)@@", lambda m: st[int(m.group(1))], text) if st else text
 
-def _parse_bib_map(search_roots: list[Path], *, explicit_bib: Path | None = None) -> dict[str, str]:
-    """Build `{cite_key: 'Surname et al., Year'}` map from discovered `.bib` files."""
-    bibs: list[Path] = []
-    if explicit_bib and explicit_bib.is_file():
-        bibs.append(explicit_bib)
-    for root in search_roots:
-        if root.is_dir():
-            for p in sorted(root.glob("*.bib")):
-                if p not in bibs:
-                    bibs.append(p)
-    cmap: dict[str, str] = {}
-    for bp in bibs:
-        raw = bp.read_text(encoding="utf-8-sig", errors="replace")
-        for m in _BIB_ENTRY_RE.finditer(raw):
-            key = m.group(1).strip()
-            body = m.group(2)
-            am = re.search(r"\bauthor\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|\"([^\"]*)\")", body, re.I)
-            ym = re.search(r"\byear\s*=\s*[\{\"']?(\d{4})", body, re.I)
-            yr = ym.group(1) if ym else ""
-            auth_raw = (am.group(1) or am.group(2) or "") if am else ""
-            auth_clean = re.sub(r"[{}]", "", auth_raw).strip()
-            authors = [a.strip() for a in re.split(r"\s+and\s+", auth_clean, flags=re.I) if a.strip()]
-            surnames = []
-            for a in authors:
-                surnames.append(a.split(",", 1)[0].strip() if "," in a else a.split()[-1].strip())
-            if not surnames:
-                lbl = key
-            elif len(surnames) == 1:
-                lbl = f"{surnames[0]}, {yr}" if yr else surnames[0]
-            elif len(surnames) == 2:
-                lbl = f"{surnames[0]} & {surnames[1]}, {yr}" if yr else f"{surnames[0]} & {surnames[1]}"
-            else:
-                lbl = f"{surnames[0]} et al., {yr}" if yr else f"{surnames[0]} et al."
-            cmap[key] = lbl
-    return cmap
-
-
-def _expand_inputs(path: Path, seen: set[Path] | None = None, *, root_dir: Path | None = None) -> str:
-    visited = seen if seen is not None else set()
-    rp = path.resolve()
+def _load_tex(source: Path, seen: set[Path] | None = None, *, root_dir: Path | None = None, loaded: set[Path] | None = None) -> str:
+    base = (root_dir or (source if source.is_dir() else source.parent)).resolve()
+    if source.is_dir():
+        texs = sorted(source.glob("*.tex"))
+        if bad := next((p for p in texs if not _is_within(p, [base])), None):
+            raise ValueError(f"Symlink escapes paper root: {bad}")
+        return "\n\n".join(_load_tex(p, seen, root_dir=base, loaded=loaded) for p in texs if p.is_file())
+    if not _is_within(source, [base]):
+        raise ValueError(f"Input file escapes paper root: {source}")
+    visited, rp = (seen if seen is not None else set()), source.resolve()
     if rp in visited or not rp.is_file():
         return ""
     visited.add(rp)
-    base = (root_dir or rp.parent).resolve()
-    raw = _strip_comments(rp.read_text(encoding="utf-8-sig", errors="replace"))
+    try:
+        if loaded is not None:
+            loaded.add(rp)
+        masked, vstash = _mask_verb(rp.read_text(encoding="utf-8-sig", errors="replace"), _VERB_ANY_RE, "RDSVANY")
+        def _repl(m: re.Match[str]) -> str:
+            rel = (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
+            hit = None if not _is_safe_rel(rel) else next((c for c in (rp.parent / rel, rp.parent / f"{rel}.tex", base / rel, base / f"{rel}.tex") if _is_within(c, [base]) and c.is_file()), None)
+            return ("\n" + _load_tex(hit, visited, root_dir=base, loaded=loaded) + "\n") if hit else ""
+        return _unmask_verb(_INPUT_RE.sub(_repl, latex_text.strip_tex_comments(masked)), vstash, "RDSVANY")
+    finally:
+        visited.discard(rp)
 
-    def _repl(m: re.Match[str]) -> str:
-        rel = m.group(1).strip()
-        for cand in (rp.parent / rel, rp.parent / f"{rel}.tex", base / rel, base / f"{rel}.tex"):
-            if cand.is_file():
-                return "\n" + _expand_inputs(cand, visited, root_dir=base) + "\n"
-        return ""
-
-    return _INPUT_RE.sub(_repl, raw)
-
-
-def _load_edition_tex(source: Path) -> str:
-    if source.is_file():
-        return _expand_inputs(source, root_dir=source.parent)
-    if source.is_dir():
-        texs = sorted(p for p in source.glob("*.tex") if p.is_file())
-        return "\n\n".join(_expand_inputs(p, root_dir=source.parent) for p in texs)
-    return ""
-
-
-def discover_bilingual_sources(
-    target: Path, *, zh_path: Path | None = None, en_path: Path | None = None
-) -> tuple[Path, Path | None, Path]:
-    """Return `(paper_root, zh_source_or_None, en_source)`. Supports single-source EN-only repos cleanly."""
-    if target.is_file() and en_path is None:
-        en_path = target
-    root = target if target.is_dir() else target.parent
-    zh = zh_path
-    en = en_path
-    if zh is None:
-        for cand in (
-            root / "main_zh.tex", root / "paper_zh.tex", root / "latex" / "main_zh.tex",
-            root / "sections_zh", root / "latex" / "sections_zh",
-        ):
-            if cand.exists():
-                zh = cand
-                break
-    if en is None:
-        for cand in (
-            root / "main_en.tex", root / "main.tex", root / "paper_en.tex", root / "paper.tex",
-            root / "latex" / "main_en.tex", root / "latex" / "main.tex",
-            root / "sections_en", root / "latex" / "sections_en",
-        ):
-            if cand.exists():
-                en = cand
-                break
+def discover_bilingual_sources(target: Path, *, zh_path: Path | None = None, en_path: Path | None = None) -> tuple[Path, Path | None, Path]:
+    """Return `(paper_root, zh_source_or_None, en_source)`. English `.tex` is always authoritative."""
+    root = (target if target.is_dir() else target.parent).resolve()
+    en = en_path if en_path is not None else (target if target.is_file() else next((c for c in (root / "main_en.tex", root / "main.tex", root / "paper_en.tex", root / "paper.tex", root / "latex" / "main_en.tex", root / "latex" / "main.tex", root / "sections_en", root / "latex" / "sections_en") if c.exists() or c.is_symlink()), None))
     if en is None:
         raise FileNotFoundError(f"Could not locate English LaTeX source under {root}")
-    paper_root = en.parent.parent if en.name in ("sections_en", "sections_zh") else en.parent
-    return paper_root, zh, en
+    if target.is_dir() and en_path is None and not _is_within(en, [root]):
+        raise ValueError(f"Auto-discovered source escapes paper root via symlink: {en}")
+    pr = en.parent.parent if en.name in ("sections_en", "sections_zh") else en.parent
+    return (root if (target.is_dir() and _is_within(en, [root])) else pr), zh_path, en
 
-
-def _render_inline_tex(text: str, *, bib_map: dict[str, str] | None = None, m0: dict[str, str] | None = None, m1: dict[str, str] | None = None) -> str:
-    """Convert inline LaTeX markup to clean HTML while keeping `$...$` math intact and resolving `.bib` citations."""
-    work = _expand_macros(text, m0 or {}, m1 or {})
-    math_tokens: list[str] = []
-
-    def _stash_math(m: re.Match[str]) -> str:
-        idx = len(math_tokens)
-        math_tokens.append(m.group(0))
-        return f"@@MATH{idx}@@"
-
-    s = re.sub(r"(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<!\\)\$(?!\$)(?:\\.|[^$\\])+(?<!\\)\$", _stash_math, work)
-    s = re.sub(r"\\label\{[^}]*\}", "", s)
-    s = s.replace("~", " ").replace(r"\%", "%").replace(r"\_", "_").replace(r"\&", "&").replace(r"\#", "#")
-    s = s.replace("---", "\u2014").replace("--", "\u2013").replace("``", "\u201c").replace("''", "\u201d")
-    s = html.escape(s, quote=False)
-
-    bm = bib_map or {}
-
-    def _fmt_cite(m: re.Match[str]) -> str:
-        cmd = m.group(1).lower()
-        keys = [k.strip() for k in m.group(2).split(",") if k.strip()]
-        if not bm or not any(k in bm for k in keys):
-            return f'<span class="cite">[{", ".join(keys)}]</span>'
-        resolved = [bm.get(k, k) for k in keys]
-        if cmd in ("citet", "textcite") and len(resolved) == 1 and ", " in resolved[0]:
-            who, yr = resolved[0].rsplit(", ", 1)
-            return f'<span class="cite">{html.escape(who)} ({html.escape(yr)})</span>'
-        return f'<span class="cite">({html.escape("; ".join(resolved))})</span>'
-
-    for _ in range(3):
-        s = re.sub(r"\\textbf\{([^{}]*)\}", r"<strong>\1</strong>", s)
-        s = re.sub(r"\\(?:emph|textit)\{([^{}]*)\}", r"<em>\1</em>", s)
-        s = re.sub(r"\\texttt\{([^{}]*)\}", r"<code>\1</code>", s)
-        s = re.sub(r"\\(cite[a-zA-Z*]*|textcite)(?:\[[^\]]*\])*\{([^{}]*)\}", _fmt_cite, s)
-        s = re.sub(r"\\(?:ref|eqref|cref|Cref|autoref)\{([^{}]*)\}", r'<span class="xref">\1</span>', s)
-        s = re.sub(r"\\url\{([^{}]*)\}", r'<a href="\1" target="_blank" rel="noopener">\1</a>', s)
-    s = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?\{([^{}]*)\}", r"\1", s)
-    s = re.sub(r"\\(?:par|noindent|vspace\*?\{[^}]*\}|hspace\*?\{[^}]*\}|centering|small|footnotesize|normalsize)\b", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    for idx, tok in enumerate(math_tokens):
-        s = s.replace(f"@@MATH{idx}@@", html.escape(tok, quote=False))
-    return s
-
-
-def _resolve_image_src(img_ref: str, search_roots: list[Path], *, embed: bool) -> str:
-    clean = img_ref.strip().strip('"').strip("'")
-    candidates: list[Path] = []
-    for base in search_roots:
-        p = base / clean
-        if p.suffix:
-            candidates.extend([p, p.with_suffix(".png"), p.with_suffix(".svg"), p.with_suffix(".jpg"), p.with_suffix(".pdf")])
-        else:
-            candidates.extend([p.with_suffix(ext) for ext in (".png", ".svg", ".jpg", ".jpeg", ".pdf")])
-    chosen = next((c for c in candidates if c.is_file()), None)
-    if chosen is None:
-        return ""
-    if chosen.suffix.lower() == ".pdf":
-        png_sib = chosen.with_suffix(".png")
-        if png_sib.is_file():
-            chosen = png_sib
-        else:
-            try:
-                import fitz  # type: ignore
-
-                doc = fitz.open(str(chosen))
-                pix = doc[0].get_pixmap(dpi=220)
-                data = pix.tobytes("png")
-                doc.close()
-                return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
-            except Exception:
-                return chosen.as_uri()
-    if embed:
-        mime = mimetypes.guess_type(chosen.name)[0] or "image/png"
-        return f"data:{mime};base64," + base64.b64encode(chosen.read_bytes()).decode("ascii")
-    return chosen.as_uri()
-
-
-def _parse_booktabs_table(tab_body: str, *, bib_map: dict[str, str], m0: dict[str, str], m1: dict[str, str]) -> str:
-    m = _TABULAR_RE.search(tab_body)
-    if not m:
-        return ""
-    inner = re.sub(r"\\(?:toprule|midrule|bottomrule|hline|cline\{[^}]*\}|cmidrule(?:\([^)]*\))?\{[^}]*\})", "\n@@RULE@@\n", m.group(1))
-    raw_rows = [r.strip() for r in re.split(r"\\\\(?:\[[^\]]*\])?", inner) if r.strip()]
-    head_rows: list[str] = []
-    body_rows: list[str] = []
-    in_body = False
-    for r in raw_rows:
-        has_rule = "@@RULE@@" in r
-        clean_r = r.replace("@@RULE@@", "").strip()
-        if not clean_r:
-            if head_rows:
-                in_body = True
-            continue
-        cells = [c.strip() for c in clean_r.split("&")]
-        tag = "td" if in_body else "th"
-        rendered_cells = []
-        for c in cells:
-            mc = re.match(r"\\multicolumn\{(\d+)\}\{[^}]*\}\{([\s\S]*)\}$", c)
-            if mc:
-                rendered_cells.append(f'<{tag} colspan="{mc.group(1)}">{_render_inline_tex(mc.group(2), bib_map=bib_map, m0=m0, m1=m1)}</{tag}>')
+def _load_bibs(en_tex: str, search_roots: list[Path], allowed_roots: list[Path], explicit_bib: Path | None = None) -> tuple[list[Path], dict[str, str]]:
+    bibs: list[Path] = [explicit_bib.resolve()] if (explicit_bib and explicit_bib.is_file()) else []
+    refs = [x.strip() for m in _BIB_CMD_RE.finditer(_VERB_BLK_RE.sub("", en_tex)) for x in m.group(1).split(",") if _is_safe_rel(x)]
+    cands = [r / f for name in refs for r in search_roots for f in (name, f"{name}.bib")] or [p for r in search_roots if r.is_dir() for p in sorted(r.glob("*.bib"))]
+    for c in cands:
+        if _is_within(c, allowed_roots) and c.is_file() and (rc := c.resolve()) not in bibs:
+            bibs.append(rc)
+    str_defs, entries = {}, []
+    for bp in bibs:
+        raw = bp.read_text(encoding="utf-8-sig", errors="replace")
+        for m in re.finditer(r"@([A-Za-z]+)\s*([{(])", raw):
+            et, op, pos = m.group(1).lower(), m.group(2), m.end() - 1
+            if op == "{":
+                inner = g[0] if (g := latex_text._group(raw, pos, "{")) else None
             else:
-                rendered_cells.append(f"<{tag}>{_render_inline_tex(c, bib_map=bib_map, m0=m0, m1=m1)}</{tag}>")
-        row_html = "<tr>" + "".join(rendered_cells) + "</tr>"
-        (body_rows if in_body else head_rows).append(row_html)
-        if has_rule and head_rows and not in_body:
-            in_body = True
-    if not body_rows and len(head_rows) > 1:
-        body_rows = head_rows[1:]
-        head_rows = head_rows[:1]
-    thead = f"<thead>{''.join(head_rows)}</thead>" if head_rows else ""
-    tbody = f"<tbody>{''.join(body_rows)}</tbody>" if body_rows else ""
-    return f'<div class="tbl-wrap"><table class="booktabs">{thead}{tbody}</table></div>'
+                d, i = 1, pos + 1
+                while i < len(raw) and d > 0:
+                    d += 1 if raw[i] == "(" else (-1 if raw[i] == ")" else 0); i += 1
+                inner = raw[pos + 1 : i - 1] if d == 0 else None
+            if inner is None:
+                continue
+            if et == "string" and "=" in inner:
+                sk, sv = inner.split("=", 1); str_defs[sk.strip().lower()] = re.sub(r"\s+", " ", sv.strip())
+            elif et not in ("comment", "preamble") and "," in inner and (k := inner.split(",", 1)[0].strip()):
+                entries.append((et, k, re.sub(r"\s+", " ", inner.split(",", 1)[1].strip())))
+    sfp = "|".join(f"{k}={v}" for k, v in sorted(str_defs.items()))
+    return bibs, {k: hashlib.sha1((f"{et}|{b}" + (f"|STR:{sfp}" if sfp else "")).encode("utf-8")).hexdigest()[:12] for et, k, b in entries}
 
-
-def _extract_blocks(section_body: str, *, bib_map: dict[str, str], m0: dict[str, str], m1: dict[str, str]) -> list[dict[str, Any]]:
-    tokens: list[dict[str, Any]] = []
-    placeholder_map: dict[str, dict[str, Any]] = {}
-
-    def _stash(kind: str, payload: dict[str, Any]) -> str:
-        key = f"@@BLK_{len(placeholder_map)}@@"
-        placeholder_map[key] = {"kind": kind, **payload}
-        return f"\n\n{key}\n\n"
-
-    work = _FIG_RE.sub(lambda m: _stash("figure", {"wide": m.group(1).endswith("*"), "raw": m.group(2)}), section_body)
-    work = _TAB_RE.sub(lambda m: _stash("table", {"wide": m.group(1).endswith("*"), "raw": m.group(2)}), work)
-    work = _THM_RE.sub(lambda m: _stash("theorem", {"env": m.group(1).title(), "title": (m.group(2) or "").strip(), "raw": m.group(3)}), work)
-    work = _LIST_RE.sub(lambda m: _stash("list", {"ordered": m.group(1).lower() == "enumerate", "raw": m.group(2)}), work)
-    work = _DISP_MATH_RE.sub(lambda m: _stash("math", {"raw": _expand_macros(m.group(1), m0, m1)}), work)
-
-    for chunk in re.split(r"\n\s*\n+", work):
-        c = chunk.strip()
-        if not c:
+def _extract_preamble_macros(pre: str) -> tuple[dict[str, str], dict[str, str], list[str], list[str]]:
+    m0, m1, defs, tikz, guard = {}, {}, [], [], 0
+    for m in _MACRO_DECL_RE.finditer(pre):
+        if m.start() < guard:
             continue
-        if c in placeholder_map:
-            tokens.append(placeholder_map[c])
+        cmd, pos = m.group(1), m.end()
+        if cmd in ("newcommand", "renewcommand", "providecommand"):
+            if sp := _brace_span(pre, pos):
+                name, pos = pre[sp[0] : sp[1]].strip().lstrip("\\"), sp[2]
+            elif nm := re.match(r"\s*\\([A-Za-z@]+)", pre[pos:]):
+                name, pos = nm.group(1), pos + nm.end()
+            else:
+                continue
+            nargs, has_opt = 0, False
+            if (o1 := latex_text._group(pre, pos, "[")) and o1[0].strip().isdigit():
+                nargs, pos = int(o1[0].strip()), o1[1]
+                if o2 := latex_text._group(pre, pos, "["):
+                    has_opt, pos = True, o2[1]
+            if not (bsp := _brace_span(pre, pos)):
+                continue
+            guard, body = bsp[2], pre[bsp[0] : bsp[1]]
+            if not _DANGEROUS_TEX_RE.search(body):
+                if not has_opt and nargs in (0, 1):
+                    (m0 if nargs == 0 else m1)[name] = body
+                if name not in _UNSAFE_MACROS:
+                    defs.append(pre[m.start() : guard])
+        elif cmd == "DeclareMathOperator" and (s1 := _brace_span(pre, pos)) and (s2 := _brace_span(pre, s1[2])):
+            guard = s2[2]
+            if not _DANGEROUS_TEX_RE.search(pre[s2[0] : s2[1]]):
+                defs.append(pre[m.start() : guard])
+        elif cmd == "newtheorem" and (s1 := _brace_span(pre, pos)) and (s2 := _brace_span(pre, latex_text._skip_options(pre, s1[2]))):
+            guard = latex_text._skip_options(pre, s2[2])
+            if pre[s1[0] : s1[1]].strip() not in (_THM_ENVS - {"proof"}):
+                defs.append(pre[m.start() : guard])
+        elif cmd == "definecolor":
+            guard = latex_text._skip_args(pre, pos, 3); defs.append(pre[m.start() : guard])
+        elif cmd == "usetikzlibrary" and (s1 := _brace_span(pre, pos)):
+            guard = s1[2]; tikz.append(pre[m.start() : guard])
+    return m0, m1, defs, tikz
+
+def _expand_macros(text: str, m0: dict[str, str], m1: dict[str, str]) -> str:
+    budget, seen = max(65_536, len(text) * 8), {text}
+    specs = [(n, b, True, re.compile(rf"\\{re.escape(n)}\{{((?:[^{{}}]|\{{[^{{}}]*\}})*)\}}")) for n, b in m1.items()] + [
+             (n, b, False, re.compile(rf"\\{re.escape(n)}(?![A-Za-z])(?:\{{\}})?")) for n, b in m0.items()]
+    for _ in range(6):
+        prev = text
+        for n, b, has_arg, rx in specs:
+            if f"\\{n}" not in text:
+                continue
+            if len(text) + len(rx.findall(text)) * max(1, len(b)) > budget:
+                return text[:budget]
+            text = rx.sub((lambda m, body=b: body.replace("#1", m.group(1))) if has_arg else (lambda _m, body=b: body), text)
+        if text == prev or text in seen:
+            break
+        seen.add(text)
+    return text
+
+def _block_hash(raw_en: str, *, bib_map: dict[str, str] | None = None, m0: dict[str, str] | None = None, m1: dict[str, str] | None = None) -> str:
+    m0, m1 = m0 or {}, m1 or {}
+    exp = _expand_macros(raw_en, m0, m1)
+    norm = re.sub(r"\s+", " ", exp.strip())
+    if all_m := {**m0, **m1}:
+        used = {n for n in all_m if re.search(rf"\\{re.escape(n)}(?![A-Za-z])", raw_en)}
+        fr = list(used)
+        while fr:
+            cur = all_m[fr.pop()]
+            for n in all_m:
+                if n not in used and re.search(rf"\\{re.escape(n)}(?![A-Za-z])", cur):
+                    used.add(n); fr.append(n)
+        if used:
+            norm += "||MAC:" + hashlib.sha1("|".join(f"{n}={all_m[n]}" for n in sorted(used)).encode("utf-8")).hexdigest()[:12]
+    if bib_map and (cited := sorted({k for k in latex_text.cite_keys(exp) if k in bib_map})):
+        norm += "||BIB:" + ",".join(f"{k}={bib_map[k]}" for k in cited)
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+
+def _is_safe_math(span: str) -> bool:
+    if _DANGEROUS_TEX_RE.search(span) or re.search(r"(?<!\\)(?:\\\\)*%", span) or ("\\begin{" not in span and re.search(r"(?<!\\)(?:\\\\)*&", span)):
+        return False
+    d, i = 0, 0
+    while i < len(span):
+        if span[i] == "\\":
+            i += 2; continue
+        if (d := d + (1 if span[i] == "{" else (-1 if span[i] == "}" else 0))) < 0:
+            return False
+        i += 1
+    return d == 0
+
+def _sanitize_zh_tex(text: str, *, safe_macros: set[str] | frozenset[str] = frozenset(), allow_markup: bool = True, _stash: list[str] | None = None) -> str:
+    top, stash = (_stash is None), ([] if _stash is None else _stash)
+    _hold = lambda tok: (stash.append(tok) or f"\x01ST{len(stash) - 1}\x02")
+    work = _SAFE_REF_RE.sub(lambda m: _hold(m.group(0)), _SAFE_MATH_RE.sub(lambda m: _hold(m.group(0)) if _is_safe_math(m.group(0)) else m.group(0), text.replace("\x01", "").replace("\x02", "") if top else text))
+    if allow_markup:
+        out, pos = [], 0
+        while m := _SAFE_FMT_RE.search(work, pos):
+            if sp := _brace_span(work, m.end()):
+                out.extend([work[pos : m.start()], _hold(f"\\{m.group(1)}{{{_sanitize_zh_tex(work[sp[0] : sp[1]], safe_macros=safe_macros, allow_markup=True, _stash=stash)}}}")]); pos = sp[2]
+            else:
+                out.append(work[pos : m.end()]); pos = m.end()
+        work = "".join(out) + work[pos:]
+    if safe_macros:
+        work = re.sub(r"(?<!\\)\\(?:" + "|".join(re.escape(k) for k in sorted(safe_macros, key=len, reverse=True)) + r")(?![A-Za-z@])(?:\{\})?", lambda m: _hold(m.group(0)), work)
+    work = re.sub(r"[\\&%#$^~_{}]", lambda m: _TEX_ESC[m.group(0)], re.sub(r"(?<!\\)\\([%_&#$,{}])", lambda m: _hold(m.group(0)), work))
+    while top and "\x01ST" in work:
+        work = re.sub(r"\x01ST(\d+)\x02", lambda m: stash[int(m.group(1))], work)
+    return work
+
+def _peel_structural(text: str, s: int, e: int) -> tuple[int, int] | None:
+    while mt := re.search(r"\S(?:[\s\S]*\S)?", text[s:e]):
+        s, e = s + mt.start(), s + mt.end()
+        if m := _STRUCT_TOK_RE.match(text, s, e):
+            s = m.end()
+        elif tm := next((x for x in _STRUCT_TOK_RE.finditer(text, s, e) if x.end() == e), None):
+            e = tm.start()
         else:
-            for p in re.split(r"(@@BLK_\d+@@)", c):
-                ps = p.strip()
-                if not ps:
-                    continue
-                if ps in placeholder_map:
-                    tokens.append(placeholder_map[ps])
-                else:
-                    rendered = _render_inline_tex(ps, bib_map=bib_map, m0=m0, m1=m1)
-                    if rendered:
-                        tokens.append({"kind": "para", "html": rendered, "raw": ps, "hash": _block_hash(ps, bib_map=bib_map, m0=m0, m1=m1)})
-    return tokens
+            return (s, e) if re.search(r"[A-Za-z]{2,}|[\u4e00-\u9fff]", _STRUCT_TOK_RE.sub("", text[s:e])) else None
+    return None
+
+def _scan_region(text: str, start: int, end: int, state: dict[str, int], *, kind_hint: str = "para") -> list[dict[str, Any]]:
+    spans, pos, gap_s = [], start, start
+    trim = lambda a, b: (a + mt.start(), a + mt.end()) if (mt := re.search(r"\S(?:[\s\S]*\S)?", text[a:b])) else None
+    def _emit_gap(gs: int, ge: int) -> None:
+        cur = gs
+        for sep in [*re.finditer(r"\n[ \t]*\n+", text[gs:ge]), None]:
+            if p := _peel_structural(text, cur, (gs + sep.start()) if sep else ge):
+                spans.append({"start": p[0], "end": p[1], "kind": kind_hint, "raw": text[p[0] : p[1]], "fmt": "block"})
+            cur = (gs + sep.end()) if sep else ge
+    while pos < end and (m := _SCAN_RE.search(text, pos, end)):
+        if m.group("vblk"):
+            _emit_gap(gap_s, m.start()); pos = gap_s = m.end()
+        elif m.group("math"):
+            closer = r"\]" if m.group("math") == r"\[" else "$$"
+            if not (stop := re.search(r"(?<!\\)(?:\\\\)*" + re.escape(closer), text[m.end() : end])):
+                pos = m.end(); continue
+            _emit_gap(gap_s, m.start("math")); pos = gap_s = m.end() + stop.end()
+        elif m.group("sec"):
+            _emit_gap(gap_s, m.start())
+            if not (sp := _brace_span(text, latex_text._skip_options(text, m.end()))):
+                pos = gap_s = m.end(); continue
+            is_par = m.group("sec") == "paragraph"
+            if not is_par:
+                state["sec"] += 1
+            if tr := trim(sp[0], sp[1]):
+                spans.append({"start": tr[0], "end": tr[1], "kind": "paragraph" if is_par else f"section_{state['sec']}", "raw": text[tr[0] : tr[1]], "fmt": "paragraph" if is_par else "heading"})
+            pos = gap_s = sp[2]
+        else:
+            env, base, depth, ee = m.group("env"), m.group("env").rstrip("*").lower(), 1, None
+            for em in re.finditer(rf"\\(begin|end)\{{{re.escape(env)}\}}", text[m.end() : end]):
+                if (depth := depth + (1 if em.group(1) == "begin" else -1)) == 0:
+                    ee = (m.end() + em.start(), m.end() + em.end()); break
+            if not ee:
+                pos = m.end(); continue
+            gtxt = text[gap_s : m.start()]
+            if (len(re.findall(r"(?<!\\)(?:\\\\)*\$(?!\$)", gtxt)) % 2 == 1) or (len(re.findall(r"(?<!\\)(?:\\\\)*\\\(", gtxt)) > len(re.findall(r"(?<!\\)(?:\\\\)*\\\)", gtxt))):
+                pos = ee[1]; continue
+            _emit_gap(gap_s, m.start()); in_s, in_e, full_e = m.end(), ee[0], ee[1]
+            if base == "abstract":
+                spans.extend(_scan_region(text, in_s, in_e, state, kind_hint="abstract"))
+            elif base in ("figure", "table"):
+                state[base] += 1
+                for cm in re.finditer(r"\\caption(?![A-Za-z@])", text[in_s:in_e]):
+                    if (sp := _brace_span(text, latex_text._skip_options(text, in_s + cm.end()))) and sp[1] <= in_e and (tr := trim(sp[0], sp[1])):
+                        spans.append({"start": tr[0], "end": tr[1], "kind": f"{base}_caption", "raw": text[tr[0] : tr[1]], "fmt": "caption"})
+            elif base in _THM_ENVS:
+                spans.extend(_scan_region(text, latex_text._skip_options(text, in_s), in_e, state, kind_hint="proof" if base == "proof" else "theorem"))
+            elif base in ("itemize", "enumerate", "description"):
+                ld, starts = 0, []
+                for im in re.finditer(r"\\(begin|end)\{[^}]+\}|\\item(?![A-Za-z@])", text[in_s:in_e]):
+                    ld = (ld + 1) if im.group(1) == "begin" else (max(0, ld - 1) if im.group(1) == "end" else ld)
+                    if not im.group(1) and ld == 0:
+                        starts.append((in_s + im.start(), latex_text._skip_options(text, in_s + im.end())))
+                for idx, (_, bs) in enumerate(starts):
+                    spans.extend(_scan_region(text, bs, starts[idx + 1][0] if idx + 1 < len(starts) else in_e, state, kind_hint="list_item"))
+            elif base in ("quote", "quotation", "center"):
+                spans.extend(_scan_region(text, in_s, in_e, state, kind_hint=kind_hint))
+            pos = gap_s = full_e
+    _emit_gap(gap_s, end)
+    return spans
+
+def _parse_document(en_tex: str, *, bib_map: dict[str, str]) -> dict[str, Any]:
+    masked, verb_stash = _mask_verb(en_tex, _VERB_BLK_RE, "RDSVBLK")
+    mall, istash = _mask_verb(masked, _VERB_INL_RE, "RDSVINL")
+    md, me = re.search(r"\\begin\{document\}", mall), re.search(r"\\end\{document\}", mall)
+    preamble = _unmask_verb(mall[: md.start()] if md else "", istash, "RDSVINL")
+    body = _unmask_verb(mall[md.end() : (me.start() if me else len(mall))] if md else mall, istash, "RDSVINL")
+    m0, m1, safe_defs, tikz_libs = _extract_preamble_macros(preamble)
+    meta = {"title": "", "author": "", "date": ""}
+    for cmd in meta:
+        for in_body, src in ((False, preamble), (True, body)):
+            if (cm := re.search(rf"\\{cmd}\*?(?![A-Za-z@])", src)) and (sp := _brace_span(src, latex_text._skip_options(src, cm.end()))):
+                meta[cmd] = src[sp[0] : sp[1]].strip()
+                if in_body:
+                    body = body[: cm.start()] + body[sp[2] :]
+                break
+    state = {"sec": 0, "figure": 0, "table": 0}
+    return {"body": body, "verb_stash": verb_stash, "title_raw": meta["title"], "author_raw": meta["author"], "date_raw": meta["date"], "spans": _scan_region(body, 0, len(body), state), "counts": state, "bib_map": bib_map, "m0": m0, "m1": m1, "safe_defs": safe_defs, "tikz_libs": tikz_libs, "is_biblatex": bool(re.search(r"\\(?:addbibresource|printbibliography)\b", mall))}
+
+def collect_translatable_units(en_doc: dict[str, Any]) -> list[dict[str, str]]:
+    """Return ordered SHA-1-keyed translatable units from the authoritative English document."""
+    bm, m0, m1 = en_doc.get("bib_map"), en_doc.get("m0") or {}, en_doc.get("m1") or {}
+    items = ([("title", en_doc["title_raw"])] if en_doc.get("title_raw") else []) + [(s["kind"], s["raw"]) for s in en_doc.get("spans") or []]
+    return [{"hash": _block_hash(raw, bib_map=bm, m0=m0, m1=m1), "kind": k, "en": _expand_macros(raw, m0, m1)} for k, raw in items]
 
 
-def _parse_document(tex: str, *, bib_map: dict[str, str]) -> dict[str, Any]:
-    m0, m1 = _extract_macros(tex)
-    body = tex
-    m_doc = re.search(r"\\begin\{document\}([\s\S]*?)\\end\{document\}", tex)
-    if m_doc:
-        body = m_doc.group(1)
-    title_m = _TITLE_RE.search(tex)
-    author_m = _AUTHOR_RE.search(tex)
-    abs_m = _ABS_RE.search(body)
-    abstract = abs_m.group(1).strip() if abs_m else ""
-    if abs_m:
-        body = body[: abs_m.start()] + "\n" + body[abs_m.end() :]
-    body = re.sub(r"\\maketitle\b|\\bibliographystyle\{[^}]*\}|\\bibliography\{[^}]*\}", "", body)
-
-    parts = _SEC_SPLIT_RE.split(body)
-    sections: list[dict[str, Any]] = []
-    if parts[0].strip():
-        pre_blks = _extract_blocks(parts[0], bib_map=bib_map, m0=m0, m1=m1)
-        if pre_blks:
-            sections.append({"level": 1, "title": "", "title_raw": "", "blocks": pre_blks})
-    i = 1
-    while i + 1 < len(parts):
-        hdr, content = parts[i], parts[i + 1]
-        hm = re.match(r"\\(section|subsection)\*?(?:\[[^\]]*\])?\{([\s\S]*)\}$", hdr.strip())
-        lvl = 2 if (hm and hm.group(1) == "subsection") else 1
-        traw = hm.group(2).strip() if hm else ""
-        title = _render_inline_tex(traw, bib_map=bib_map, m0=m0, m1=m1) if traw else ""
-        sections.append({"level": lvl, "title": title, "title_raw": traw, "blocks": _extract_blocks(content, bib_map=bib_map, m0=m0, m1=m1)})
-        i += 2
-    title_raw = title_m.group(1).strip() if title_m else ""
-    return {
-        "title_raw": title_raw,
-        "title": _render_inline_tex(title_raw, bib_map=bib_map, m0=m0, m1=m1) if title_raw else "",
-        "author": _render_inline_tex(author_m.group(1), bib_map=bib_map, m0=m0, m1=m1) if author_m else "",
-        "abstract": abstract,
-        "sections": sections,
-        "bib_map": bib_map,
-        "m0": m0,
-        "m1": m1,
-    }
-
-
-def _load_zh_cache(cache_path: Path) -> dict[str, dict[str, str]]:
+def _load_zh_cache(cache_path: Path, *, strict: bool = False) -> dict[str, dict[str, str]]:
     if not cache_path.is_file():
         return {}
     try:
         obj = json.loads(cache_path.read_text(encoding="utf-8-sig"))
-        blocks = obj.get("blocks") if isinstance(obj, dict) else None
-        return dict(blocks) if isinstance(blocks, dict) else {}
-    except (OSError, ValueError):
+        if not isinstance(obj, dict) or not isinstance(obj.get("blocks"), dict):
+            raise ValueError("missing 'blocks' object")
+        return dict(obj["blocks"])
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"Malformed zh_cache.json ({cache_path}): {exc}") from exc
         return {}
 
+def _cache_zh_value(cache: dict[str, Any], h: str) -> str:
+    ent = cache.get(h)
+    return str(ent.get("zh") or "").strip() if isinstance(ent, dict) else (str(ent).strip() if isinstance(ent, str) else "")
 
-def _save_zh_cache(cache_path: Path, blocks: dict[str, dict[str, str]]) -> None:
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps({"schema": "rds_bilingual_cache_v1", "blocks": blocks}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+def _format_span(raw_en: str, zh_raw: str | None, fmt: str, *, bilingual: bool, safe_macros: set[str]) -> str:
+    if not zh_raw:
+        return (rf"\texorpdfstring{{{_PENDING_TAG}}}{{[待译] }}" + raw_en) if fmt == "heading" else (_PENDING_TAG + raw_en)
+    zh = _sanitize_zh_tex(zh_raw, safe_macros=safe_macros, allow_markup=True)
+    zh += "".join(lbl for lbl in _LABEL_RE.findall(raw_en) if lbl not in zh)
+    if not bilingual:
+        return zh
+    en = _LABEL_RE.sub("", raw_en).strip()
+    return (rf"{zh}\\[0.3em]{{\large\normalfont\ergray{{{en}}}}}" if fmt == "title" else
+            rf"{zh}\texorpdfstring{{\ {{\small\normalfont\ergray{{({en})}}}}}}{{}}" if fmt == "heading" else
+            rf"{zh}\ {{\small\normalfont\ergray{{({en})}}}}" if fmt == "paragraph" else
+            rf"{zh}\ {{\footnotesize\ergray{{({en})}}}}" if fmt == "caption" else f"{zh}\n\\begin{{easyreaden}}\n{en}\n\\end{{easyreaden}}")
 
+def _rewrite_floats_and_images(tex: str, *, search_roots: list[Path], allowed_roots: list[Path], stage_dir: Path | None, verb_stash: list[str], found_assets: set[Path] | None = None) -> tuple[str, int]:
+    work = re.sub(r"\\twocolumn(?![A-Za-z@])", "", re.sub(r"\\(begin|end)\{(figure|table)\*\}", r"\\\1{\2}", tex))
+    missing, idx = 0, 0
+    def _img_repl(m: re.Match[str]) -> str:
+        nonlocal missing, idx
+        opts, ref = (m.group(1) or "").strip(), m.group(2).strip().strip('"').strip("'")
+        chosen: Path | None = None
+        if _is_safe_rel(ref):
+            cands = [c for r in search_roots for p in (r / ref,) for c in (p, *(Path(f"{p}{e}") for e in _IMG_EXTS), *((p.with_suffix(e) for e in _IMG_EXTS) if p.suffix.lower() in _IMG_EXTS else ()))]
+            chosen = next((c for c in cands if _is_within(c, allowed_roots) and c.is_file()), None)
+        if chosen is None:
+            missing += 1; lbl = re.sub(r"[^A-Za-z0-9._/-]", "", Path(ref).name or "asset").replace("_", r"\_")
+            return rf"\fbox{{\parbox{{0.85\linewidth}}{{\centering\small\color{{gray}}[图件缺失或路径受限: \texttt{{{lbl}}}]}}}}"
+        if found_assets is not None:
+            found_assets.add(chosen.resolve())
+        if not re.search(r"\b(?:width|height|scale)\s*=", opts):
+            opts = (opts + "," if opts else "") + r"width=0.92\linewidth,height=0.68\textheight,keepaspectratio"
+        if stage_dir is not None:
+            (stage_dir / "assets").mkdir(exist_ok=True); dst = stage_dir / "assets" / f"fig_{idx}{chosen.suffix.lower()}"; idx += 1; shutil.copy2(chosen, dst)
+            return f"\\includegraphics[{opts}]{{assets/{dst.name}}}"
+        return f"\\includegraphics[{opts}]{{{ref}}}"
+    return _unmask_verb(_IMG_CMD_RE.sub(_img_repl, work), verb_stash, "RDSVBLK"), missing
 
-def collect_translatable_units(en_doc: dict[str, Any]) -> list[dict[str, str]]:
-    """Return ordered content-hashed translatable units from the authoritative English document."""
-    bm = en_doc.get("bib_map")
-    m0 = en_doc.get("m0") or {}
-    m1 = en_doc.get("m1") or {}
-    units: list[dict[str, str]] = []
-    if en_doc["title_raw"]:
-        units.append({"hash": _block_hash(en_doc["title_raw"], bib_map=bm, m0=m0, m1=m1), "kind": "title", "en": _expand_macros(en_doc["title_raw"], m0, m1)})
-    if en_doc["abstract"]:
-        units.append({"hash": _block_hash(en_doc["abstract"], bib_map=bm, m0=m0, m1=m1), "kind": "abstract", "en": _expand_macros(en_doc["abstract"], m0, m1)})
-    for s_idx, sec in enumerate(en_doc["sections"], 1):
-        if sec["title_raw"]:
-            units.append({"hash": _block_hash(sec["title_raw"], bib_map=bm, m0=m0, m1=m1), "kind": f"section_{s_idx}", "en": _expand_macros(sec["title_raw"], m0, m1)})
-        for blk in sec["blocks"]:
-            k = blk["kind"]
-            if k in ("para", "theorem", "list"):
-                units.append({"hash": _block_hash(blk["raw"], bib_map=bm, m0=m0, m1=m1), "kind": k, "en": _expand_macros(blk["raw"], m0, m1)})
-            elif k in ("figure", "table"):
-                cm = _CAPTION_RE.search(blk["raw"])
-                if cm:
-                    raw_c = cm.group(1).strip()
-                    units.append({"hash": _block_hash(raw_c, bib_map=bm, m0=m0, m1=m1), "kind": f"{k}_caption", "en": _expand_macros(raw_c, m0, m1)})
-    return units
+def _render_easyread_tex(en_doc: dict[str, Any], *, cache: dict[str, dict[str, str]], title_override: str = "", bilingual: bool = False, bib_files: list[Path] = ()) -> tuple[str, dict[str, int]]:
+    bm, m0, m1, sm, translated, pending = en_doc["bib_map"], en_doc["m0"], en_doc["m1"], set(en_doc["m0"]), 0, 0
+    def _lookup(raw_en: str) -> str | None:
+        nonlocal translated, pending
+        zh = _cache_zh_value(cache, _block_hash(raw_en, bib_map=bm, m0=m0, m1=m1))
+        translated, pending = (translated + 1, pending) if zh else (translated, pending + 1)
+        return zh or None
+    t_raw = en_doc["title_raw"]
+    t_tex = _sanitize_zh_tex(title_override, safe_macros=sm, allow_markup=False) if title_override else (_format_span(t_raw, _lookup(t_raw), "title", bilingual=bilingual, safe_macros=sm) if t_raw else "")
+    body, parts, cur = en_doc["body"], [], 0
+    for sp in en_doc["spans"]:
+        if sp["start"] >= cur:
+            parts.extend([body[cur : sp["start"]], _format_span(sp["raw"], _lookup(sp["raw"]), sp["fmt"], bilingual=bilingual, safe_macros=sm)]); cur = sp["end"]
+    out_body = ("\\maketitle\n" if (t_tex and not re.search(r"\\maketitle(?![A-Za-z@])", body)) else "") + "".join([*parts, body[cur:]])
+    if not en_doc["is_biblatex"]:
+        out_body = re.sub(r"\\bibliographystyle(?![A-Za-z@])\s*\{[^{}]*\}", "", out_body)
+        if re.search(r"\\bibliography(?![A-Za-z@])\s*\{[^{}]*\}", out_body):
+            out_body = re.sub(r"(\\bibliography(?![A-Za-z@])\s*\{[^{}]*\})", r"\\bibliographystyle{plainnat}\n\1", out_body, count=1)
+        elif bib_files and latex_text.cite_keys(out_body):
+            out_body += f"\n\\bibliographystyle{{plainnat}}\n\\bibliography{{{','.join(p.stem for p in bib_files)}}}\n"
+    pkg_haystack = out_body + "".join(en_doc["verb_stash"])
+    opt_pkgs = [f"\\usepackage{{{p}}}" for k, p in _OPT_PKGS if k in pkg_haystack] + (en_doc["tikz_libs"] if "tikzpicture" in pkg_haystack else [])
+    bib_pre = [r"\usepackage[backend=biber]{biblatex}", *(f"\\addbibresource{{{p.name}}}" for p in bib_files)] if en_doc["is_biblatex"] else [r"\usepackage[round]{natbib}"]
+    lines = [_PRE_HEAD, *opt_pkgs, *bib_pre, _PRE_TAIL, *en_doc["safe_defs"], *([f"\\title{{{t_tex}}}"] if t_tex else []),
+             f"\\author{{{en_doc['author_raw']}}}" if en_doc["author_raw"] else r"\author{}", f"\\date{{{en_doc['date_raw']}}}" if en_doc["date_raw"] else r"\date{}",
+             r"\begin{document}", out_body.strip(), r"\end{document}", ""]
+    return "\n".join(lines), {"sections": en_doc["counts"]["sec"], "figures": en_doc["counts"]["figure"], "tables": en_doc["counts"]["table"], "translated": translated, "pending": pending}
 
+def _compile_in_sandbox(tex_src: str, *, search_roots: list[Path], allowed_roots: list[Path], bib_files: list[Path], is_biblatex: bool, verb_stash: list[str], out_pdf: Path) -> tuple[bool, str]:
+    if shutil.which("xelatex") is None:
+        return False, "xelatex not found on PATH (pass --no-compile to emit Easy-Read .tex only)"
+    cands = [Path(tempfile.gettempdir()), (Path(os.environ["SystemRoot"]) / "Temp") if (os.name == "nt" and os.environ.get("SystemRoot")) else Path("/tmp")]
+    if (tmp_base := next((str(c) for c in cands if c.is_dir() and c.as_posix().isascii() and os.access(c, os.W_OK)), None)) is None:
+        return False, "No writable ASCII temp directory available for xelatex sandbox"
+    env = {**os.environ, "openin_any": "p", "openout_any": "p"}
+    with tempfile.TemporaryDirectory(prefix="rds_er_", dir=tmp_base) as td:
+        work = Path(td)
+        staged, _ = _rewrite_floats_and_images(tex_src, search_roots=search_roots, allowed_roots=allowed_roots, stage_dir=work, verb_stash=verb_stash)
+        sb = [f"bib_{i}" for i, bp in enumerate(bib_files) if shutil.copy2(bp, work / f"bib_{i}.bib")]
+        if sb:
+            staged = (re.sub(r"\\addbibresource(?![A-Za-z@])\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}", "", staged).replace(r"\begin{document}", "".join(f"\\addbibresource{{{s}.bib}}\n" for s in sb) + r"\begin{document}", 1)
+                      if is_biblatex else re.sub(r"\\bibliography(?![A-Za-z@])\s*\{[^{}]*\}", rf"\\bibliography{{{','.join(sb)}}}", staged))
+        (work / "paper.tex").write_text(staged, encoding="utf-8")
+        def _run(cmd: list[str]) -> tuple[int, str]:
+            try:
+                r = subprocess.run(cmd, cwd=td, env=env, capture_output=True, text=True, errors="replace", timeout=120)
+                return r.returncode, (r.stdout or r.stderr)[-1200:]
+            except subprocess.TimeoutExpired:
+                return 124, f"{cmd[0]} timed out after 120s"
+        xe = ["xelatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "paper.tex"]
+        if (r1 := _run(xe))[0] != 0:
+            return False, r1[1]
+        aux = (work / "paper.aux").read_text(encoding="utf-8", errors="replace") if (work / "paper.aux").is_file() else ""
+        bib_tool = "biber" if (is_biblatex and (work / "paper.bcf").is_file()) else ("bibtex" if ((not is_biblatex) and r"\bibdata" in aux and r"\citation" in aux) else None)
+        if bib_tool:
+            if not sb:
+                return False, f"Missing .bib file referenced by bibliography ({bib_tool} cannot resolve citations)"
+            if shutil.which(bib_tool) is None:
+                return False, f"{bib_tool} not found on PATH (required to resolve citations)"
+            if (br := _run([bib_tool, "paper"]))[0] != 0:
+                return False, f"{bib_tool} failed (rc={br[0]}): {br[1][-800:]}"
+        for _ in range(2 if bib_tool else 1):
+            if (rn := _run(xe))[0] != 0:
+                return False, rn[1]
+        if not (work / "paper.pdf").is_file() or (work / "paper.pdf").stat().st_size == 0:
+            return False, "xelatex exited 0 but paper.pdf was not created"
+        out_pdf.parent.mkdir(parents=True, exist_ok=True); fd, tmp = tempfile.mkstemp(prefix=".er_pdf_", dir=str(out_pdf.parent)); os.close(fd)
+        try:
+            shutil.copy2(work / "paper.pdf", tmp); os.replace(tmp, out_pdf)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True); raise
+        return True, ""
 
-def _en_fold_html(en_inner_html: str, label: str = "EN 原文") -> str:
-    if not en_inner_html.strip():
-        return ""
-    return f'<details class="en-fold"><summary>{html.escape(label)}</summary><div class="en-body">{en_inner_html}</div></details>'
-
-
-def _pair_section_blocks(zh_blocks: list[dict[str, Any]], en_blocks: list[dict[str, Any]]) -> tuple[list[tuple[dict[str, Any], dict[str, Any] | None]], int]:
-    en_by_kind: dict[str, list[dict[str, Any]]] = {}
-    for eb in en_blocks:
-        en_by_kind.setdefault(eb["kind"], []).append(eb)
-    cursors: dict[str, int] = {}
-    paired: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
-    for zb in zh_blocks:
-        k = zb["kind"]
-        idx = cursors.get(k, 0)
-        pool = en_by_kind.get(k, [])
-        eb = pool[idx] if idx < len(pool) else None
-        cursors[k] = idx + 1
-        paired.append((zb, eb))
-    zh_p = sum(1 for b in zh_blocks if b["kind"] == "para")
-    en_p = sum(1 for b in en_blocks if b["kind"] == "para")
-    return paired, abs(zh_p - en_p)
-
-
-_CSS = """
-:root { --ink:#111; --muted:#555; --line:#d8dce2; --bg:#f3f4f6; --paper:#fff; --accent:#235789; --fold-bg:#f8fafc; --warn:#b45309; }
-* { box-sizing:border-box; }
-body { margin:0; background:var(--bg); color:var(--ink); font-family:"Times New Roman","STIX Two Text","Songti SC","Noto Serif CJK SC","SimSun",serif; font-size:9.8pt; line-height:1.58; }
-.toolbar { position:sticky; top:0; z-index:20; display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:9px 18px; background:#fff; border-bottom:1px solid var(--line); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; font-size:13px; }
-.toolbar .brand { font-weight:700; color:var(--ink); margin-right:auto; }
-.toolbar .stats { color:var(--muted); font-size:12px; }
-.toolbar .warn-badge { color:var(--warn); background:#fef3c7; border:1px solid #f59e0b; border-radius:4px; padding:2px 7px; font-size:11.5px; }
-.toolbar button { border:1px solid #cbd5e1; background:#fff; color:#1e293b; border-radius:6px; padding:5px 11px; cursor:pointer; font-size:12.5px; }
-.toolbar button:hover { background:#f1f5f9; border-color:#94a3b8; }
-.toolbar button.active { background:var(--accent); color:#fff; border-color:var(--accent); }
-.sheet { max-width:210mm; margin:18px auto 40px; padding:18mm 16mm 20mm; background:var(--paper); box-shadow:0 2px 16px rgba(15,23,42,.08); }
-.paper-head { text-align:center; border-bottom:1px solid var(--line); padding-bottom:12px; margin-bottom:14px; }
-.paper-title { margin:0 0 6px; font-size:16.5pt; line-height:1.28; font-weight:700; }
-.paper-title-en { margin:0 0 6px; font-size:11.5pt; color:#334155; font-weight:400; }
-.paper-author { margin:4px 0 0; font-size:9.8pt; color:#334155; }
-.abstract-box { margin:0 auto 16px; max-width:92%; padding:10px 14px; background:#fafbfc; border-left:2.5px solid var(--accent); }
-.abstract-box h2 { margin:0 0 4px; font-size:10.5pt; text-align:center; letter-spacing:.03em; }
-.abstract-box p { margin:0; text-align:justify; font-size:9.2pt; }
-.paper-body.two-col { column-count:2; column-gap:6.5mm; column-fill:balance; }
-.paper-body.one-col { column-count:1; max-width:155mm; margin:0 auto; }
-.span-all { column-span:all; }
-h2.sec-h { font-size:11.5pt; margin:13px 0 5px; break-after:avoid; page-break-after:avoid; }
-h3.sub-h { font-size:10.2pt; margin:10px 0 4px; break-after:avoid; page-break-after:avoid; }
-.sec-en { font-weight:400; color:#475569; font-size:.88em; margin-left:6px; }
-.block-para p { margin:0 0 7px; text-align:justify; text-indent:1.5em; }
-.block-para:first-of-type p { text-indent:0; }
-.pending-tag { display:inline-block; margin-right:5px; padding:0 5px; font-family:sans-serif; font-size:7.5pt; color:#92400e; background:#fef3c7; border-radius:3px; vertical-align:middle; }
-details.en-fold { margin:2px 0 9px; border-left:2px solid #cbd5e1; padding:2px 0 2px 9px; background:var(--fold-bg); border-radius:0 4px 4px 0; break-inside:avoid; }
-details.en-fold > summary { cursor:pointer; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-size:7.8pt; color:var(--accent); user-select:none; list-style:none; }
-details.en-fold > summary::-webkit-details-marker { display:none; }
-details.en-fold > summary::before { content:"▸ "; }
-details.en-fold[open] > summary::before { content:"▾ "; }
-details.en-fold .en-body { margin-top:4px; color:#334155; font-size:8.9pt; line-height:1.48; }
-details.en-fold .en-body p { margin:0 0 4px; text-indent:0; text-align:justify; }
-.paper-fig, .paper-tab { margin:12px 0; break-inside:avoid; page-break-inside:avoid; }
-.paper-fig img { display:block; max-width:100%; height:auto; margin:0 auto 6px; }
-.paper-fig figcaption, .tab-cap { font-size:8.6pt; line-height:1.45; color:#1f2937; text-align:justify; }
-.tbl-wrap { overflow-x:auto; margin-top:5px; }
-table.booktabs { width:100%; border-collapse:collapse; font-size:8.3pt; line-height:1.35; border-top:1.3px solid #000; border-bottom:1.3px solid #000; }
-table.booktabs thead th { border-bottom:.7px solid #000; padding:4px 6px; text-align:left; font-weight:700; }
-table.booktabs tbody td { padding:3.5px 6px; text-align:left; }
-.math-block { margin:8px 0; text-align:center; overflow-x:auto; font-size:9.3pt; break-inside:avoid; }
-.thm-box { margin:9px 0; padding:7px 10px; border:1px solid #cbd5e1; border-left:2.5px solid #334155; background:#fbfcfd; break-inside:avoid; }
-.thm-box p { margin:0; text-indent:0; }
-.cite { color:#235789; font-size:.92em; }
-.xref { font-weight:600; }
-.img-miss { padding:16px; border:1px dashed #94a3b8; text-align:center; color:#64748b; font-size:8.5pt; }
-@media (max-width:960px) { .paper-body.two-col { column-count:1; } .sheet { padding:14px 16px; margin:0; } }
-@media print { .toolbar { display:none !important; } body { background:#fff; } .sheet { box-shadow:none; margin:0; padding:0; max-width:none; } }
-"""
-
-_JS = r"""
-<script>
-const toggleAllBtn = document.getElementById('btn-toggle-en');
-const layoutBtn = document.getElementById('btn-layout');
-const bodyEl = document.getElementById('paper-body');
-let enOpen = false;
-toggleAllBtn.addEventListener('click', () => {
-  enOpen = !enOpen;
-  document.querySelectorAll('details.en-fold').forEach(d => { d.open = enOpen; });
-  toggleAllBtn.textContent = enOpen ? '折叠全部英文' : '展开全部英文';
-  toggleAllBtn.classList.toggle('active', enOpen);
-});
-layoutBtn.addEventListener('click', () => {
-  const isTwo = bodyEl.classList.toggle('two-col');
-  bodyEl.classList.toggle('one-col', !isTwo);
-  layoutBtn.textContent = isTwo ? '切换单栏精读' : '切换 PDF 双栏';
-});
-document.getElementById('btn-print').addEventListener('click', () => window.print());
-function fallbackRenderMath() {
-  if (window.renderMathInElement) return;
-  const sym = [[/\\times\b/g,'×'],[/\\le\b/g,'≤'],[/\\ge\b/g,'≥'],[/\\pm\b/g,'±'],[/\\to\b|\\rightarrow\b/g,'→'],[/\\approx\b/g,'≈'],[/\\in\b/g,'∈'],[/\\alpha\b/g,'α'],[/\\beta\b/g,'β'],[/\\gamma\b/g,'γ'],[/\\theta\b/g,'θ'],[/\\lambda\b/g,'λ'],[/\\sigma\b/g,'σ'],[/\\Delta\b/g,'Δ'],[/\\sum\b/g,'∑'],[/\\mathbb\{R\}/g,'ℝ'],[/\\text\{([^{}]*)\}/g,'$1']];
-  const clean = s => sym.reduce((a,[r,v]) => a.replace(r,v), s).replace(/[{}]/g,'');
-  document.querySelectorAll('.math-block').forEach(el => { el.textContent = clean(el.textContent.replace(/^\\\[|\\\]$|^\$\$|\$\$$/g,'').trim()); });
-  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let n; while ((n = w.nextNode())) { if (n.nodeValue && n.nodeValue.includes('$')) n.nodeValue = n.nodeValue.replace(/\$([^$\n]+)\$/g, (_,m) => clean(m)); }
-}
-window.addEventListener('load', () => setTimeout(fallbackRenderMath, 450));
-</script>
-"""
-
-
-def build_bilingual_html(
-    zh_source: Path | None,
-    en_source: Path,
-    *,
-    out_html: Path,
-    paper_root: Path | None = None,
-    title_override: str = "",
-    embed_images: bool = True,
-    cache_path: Path | None = None,
-    bib_path: Path | None = None,
-) -> dict[str, Any]:
-    """Build PDF-layout-faithful bilingual ZH+EN HTML in single-source SHA-1 cache mode OR paired-TeX mode."""
-    roots = [
-        p for p in (paper_root, en_source.parent, zh_source.parent if zh_source else None, (paper_root / "figures") if paper_root else None)
-        if p and p.exists()
-    ]
-    bib_map = _parse_bib_map(roots, explicit_bib=bib_path)
-    en_tex = _load_edition_tex(en_source)
-    en_doc = _parse_document(en_tex, bib_map=bib_map)
-    m0, m1 = en_doc["m0"], en_doc["m1"]
-
-    single_source = zh_source is None
-    cache = _load_zh_cache(cache_path or ((paper_root or en_source.parent) / "zh_cache.json")) if single_source else {}
-    pending_count = 0
-    drift_count = 0
-
-    def _lookup_zh(raw_en: str) -> tuple[str | None, bool]:
-        nonlocal pending_count
-        h = _block_hash(raw_en, bib_map=bib_map, m0=m0, m1=m1)
-        ent = cache.get(h)
-        zh_txt = str(ent.get("zh") or "").strip() if isinstance(ent, dict) else (str(ent).strip() if isinstance(ent, str) else "")
-        if zh_txt:
-            return _render_inline_tex(zh_txt, bib_map=bib_map, m0=m0, m1=m1), False
-        pending_count += 1
-        return None, True
-
-    if single_source:
-        t_zh, _ = _lookup_zh(en_doc["title_raw"]) if en_doc["title_raw"] else (None, False)
-        title_zh = html.escape(title_override) if title_override else (t_zh or en_doc["title"] or out_html.stem)
-        title_en = en_doc["title"] if (en_doc["title"] and en_doc["title"] != title_zh) else ""
-        author = en_doc["author"]
-        abs_html = ""
-        if en_doc["abstract"]:
-            az, is_pend = _lookup_zh(en_doc["abstract"])
-            en_abs_h = _render_inline_tex(en_doc["abstract"], bib_map=bib_map, m0=m0, m1=m1)
-            main_abs = az if az else f'<span class="pending-tag">待补中文</span>{en_abs_h}'
-            fold = _en_fold_html(f"<p>{en_abs_h}</p>", "EN Abstract") if not is_pend else ""
-            abs_html = f'<section class="abstract-box"><h2>摘要</h2><p>{main_abs}</p>{fold}</section>'
-    else:
-        zh_doc = _parse_document(_load_edition_tex(zh_source), bib_map=bib_map)
-        title_zh = html.escape(title_override) if title_override else (zh_doc["title"] or en_doc["title"] or out_html.stem)
-        title_en = en_doc["title"] if (en_doc["title"] and en_doc["title"] != title_zh) else ""
-        author = zh_doc["author"] or en_doc["author"]
-        abs_html = ""
-        if zh_doc["abstract"] or en_doc["abstract"]:
-            zh_abs = _render_inline_tex(zh_doc["abstract"], bib_map=bib_map, m0=m0, m1=m1) if zh_doc["abstract"] else _render_inline_tex(en_doc["abstract"], bib_map=bib_map, m0=m0, m1=m1)
-            en_abs_fold = _en_fold_html(f"<p>{_render_inline_tex(en_doc['abstract'], bib_map=bib_map, m0=m0, m1=m1)}</p>", "EN Abstract") if en_doc["abstract"] else ""
-            abs_html = f'<section class="abstract-box"><h2>摘要</h2><p>{zh_abs}</p>{en_abs_fold}</section>'
-
-    body_parts: list[str] = []
-    sec_num, sub_num = 0, 0
-    fig_idx, tab_idx = [0], [0]
-    aligned_paras = 0
-
-    def _render_single_block(eb: dict[str, Any]) -> str:
-        nonlocal aligned_paras
-        k = eb["kind"]
-        if k == "para":
-            zh_h, is_pend = _lookup_zh(eb["raw"])
-            if not is_pend:
-                aligned_paras += 1
-                eb_h = eb["html"]
-                return f'<div class="block-para"><p>{zh_h}</p>{_en_fold_html(f"<p>{eb_h}</p>")}</div>'
-            return f'<div class="block-para"><p><span class="pending-tag">待补中文</span>{eb["html"]}</p></div>'
-        if k == "math":
-            return f'<div class="math-block">{html.escape(eb["raw"].strip(), quote=False)}</div>'
-        if k == "theorem":
-            en_h = _render_inline_tex(eb["raw"], bib_map=bib_map, m0=m0, m1=m1)
-            zh_h, is_pend = _lookup_zh(eb["raw"])
-            hdr = f'<strong>{html.escape(eb["env"])}' + (f' ({_render_inline_tex(eb["title"], bib_map=bib_map, m0=m0, m1=m1)})' if eb["title"] else "") + ".</strong> "
-            body_h = zh_h if zh_h else f'<span class="pending-tag">待补中文</span>{en_h}'
-            fold = _en_fold_html(f"<p>{en_h}</p>") if not is_pend else ""
-            return f'<div class="thm-box"><p>{hdr}{body_h}</p>{fold}</div>'
-        if k == "list":
-            tag = "ol" if eb["ordered"] else "ul"
-            eitems = [it.strip() for it in re.split(r"\\item\b", eb["raw"]) if it.strip()]
-            en_li = "".join(f"<li>{_render_inline_tex(it, bib_map=bib_map, m0=m0, m1=m1)}</li>" for it in eitems)
-            zh_h, is_pend = _lookup_zh(eb["raw"])
-            if zh_h:
-                zitems = [it.strip() for it in re.split(r"\\item\b|\n+", str(cache.get(_block_hash(eb["raw"], bib_map=bib_map, m0=m0, m1=m1), {}).get("zh", ""))) if it.strip()]
-                li_h = "".join(f"<li>{_render_inline_tex(it, bib_map=bib_map, m0=m0, m1=m1)}</li>" for it in zitems) if len(zitems) > 1 else f"<li>{zh_h}</li>"
-                return f'<div class="block-list"><{tag}>{li_h}</{tag}>{_en_fold_html(f"<{tag}>{en_li}</{tag}>")}</div>'
-            return f'<div class="block-list"><{tag}>{en_li}</{tag}></div>'
-        if k == "figure":
-            fig_idx[0] += 1
-            wide_cls = " span-all" if eb["wide"] else ""
-            img_m = _IMG_RE.search(eb["raw"])
-            src = _resolve_image_src(img_m.group(1), roots, embed=embed_images) if img_m else ""
-            img_tag = f'<img src="{src}" alt="Figure {fig_idx[0]}">' if src else '<div class="img-miss">[Figure image not found]</div>'
-            cm = _CAPTION_RE.search(eb["raw"])
-            cap_raw = cm.group(1).strip() if cm else ""
-            cap_en = _render_inline_tex(cap_raw, bib_map=bib_map, m0=m0, m1=m1) if cap_raw else ""
-            cap_zh, is_pend = _lookup_zh(cap_raw) if cap_raw else (None, True)
-            main_cap = cap_zh if cap_zh else f'<span class="pending-tag">待补中文</span>{cap_en}'
-            fold = _en_fold_html(f"<p><strong>Figure {fig_idx[0]}.</strong> {cap_en}</p>", "EN Caption") if (cap_en and not is_pend) else ""
-            return f'<figure class="paper-fig{wide_cls}">{img_tag}<figcaption><strong>图 {fig_idx[0]}.</strong> {main_cap}</figcaption>{fold}</figure>'
-        if k == "table":
-            tab_idx[0] += 1
-            wide_cls = " span-all" if eb["wide"] else ""
-            tbl_html = _parse_booktabs_table(eb["raw"], bib_map=bib_map, m0=m0, m1=m1)
-            cm = _CAPTION_RE.search(eb["raw"])
-            cap_raw = cm.group(1).strip() if cm else ""
-            cap_en = _render_inline_tex(cap_raw, bib_map=bib_map, m0=m0, m1=m1) if cap_raw else ""
-            cap_zh, is_pend = _lookup_zh(cap_raw) if cap_raw else (None, True)
-            main_cap = cap_zh if cap_zh else f'<span class="pending-tag">待补中文</span>{cap_en}'
-            fold = _en_fold_html(f"<p><strong>Table {tab_idx[0]}.</strong> {cap_en}</p>", "EN Table Caption") if (cap_en and not is_pend) else ""
-            return f'<div class="paper-tab{wide_cls}"><div class="tab-cap"><strong>表 {tab_idx[0]}.</strong> {main_cap}</div>{fold}{tbl_html}</div>'
-        return ""
-
-    if single_source:
-        secs_count = len(en_doc["sections"])
-        for esec in en_doc["sections"]:
-            if esec["title_raw"]:
-                t_zh, _ = _lookup_zh(esec["title_raw"])
-                disp = t_zh or esec["title"]
-                en_t = f'<span class="sec-en">{esec["title"]}</span>' if (t_zh and t_zh != esec["title"]) else ""
-                if esec["level"] == 1:
-                    sec_num += 1
-                    sub_num = 0
-                    body_parts.append(f'<h2 class="sec-h">{sec_num}. {disp}{en_t}</h2>')
-                else:
-                    sub_num += 1
-                    body_parts.append(f'<h3 class="sub-h">{sec_num}.{sub_num} {disp}{en_t}</h3>')
-            for eb in esec["blocks"]:
-                body_parts.append(_render_single_block(eb))
-    else:
-        zh_secs, en_secs = zh_doc["sections"], en_doc["sections"]
-        secs_count = len(zh_secs)
-        for s_idx, zsec in enumerate(zh_secs):
-            esec = en_secs[s_idx] if s_idx < len(en_secs) else None
-            if zsec["title"]:
-                en_t = f'<span class="sec-en">{esec["title"]}</span>' if (esec and esec["title"] and esec["title"] != zsec["title"]) else ""
-                if zsec["level"] == 1:
-                    sec_num += 1
-                    sub_num = 0
-                    body_parts.append(f'<h2 class="sec-h">{sec_num}. {zsec["title"]}{en_t}</h2>')
-                else:
-                    sub_num += 1
-                    body_parts.append(f'<h3 class="sub-h">{sec_num}.{sub_num} {zsec["title"]}{en_t}</h3>')
-            paired, d_cnt = _pair_section_blocks(zsec["blocks"], esec["blocks"] if esec else [])
-            drift_count += d_cnt
-            for zb, eb in paired:
-                k = zb["kind"]
-                if k == "para":
-                    if eb is not None:
-                        aligned_paras += 1
-                    eb_h = eb.get("html", "") if eb else ""
-                    body_parts.append(f'<div class="block-para"><p>{zb["html"]}</p>{_en_fold_html(f"<p>{eb_h}</p>") if eb_h else ""}</div>')
-                elif k == "math":
-                    body_parts.append(f'<div class="math-block">{html.escape(zb["raw"].strip(), quote=False)}</div>')
-                elif k == "theorem":
-                    hdr = f'<strong>{html.escape(zb["env"])}' + (f' ({_render_inline_tex(zb["title"], bib_map=bib_map, m0=m0, m1=m1)})' if zb["title"] else "") + ".</strong> "
-                    en_h = _en_fold_html(f"<p>{_render_inline_tex(eb['raw'], bib_map=bib_map, m0=m0, m1=m1)}</p>") if (eb and eb.get("raw")) else ""
-                    body_parts.append(f'<div class="thm-box"><p>{hdr}{_render_inline_tex(zb["raw"], bib_map=bib_map, m0=m0, m1=m1)}</p>{en_h}</div>')
-                elif k == "list":
-                    tag = "ol" if zb["ordered"] else "ul"
-                    li = "".join(f"<li>{_render_inline_tex(it.strip(), bib_map=bib_map, m0=m0, m1=m1)}</li>" for it in re.split(r"\\item\b", zb["raw"]) if it.strip())
-                    en_h = ""
-                    if eb and eb.get("raw"):
-                        eli = "".join(f"<li>{_render_inline_tex(it.strip(), bib_map=bib_map, m0=m0, m1=m1)}</li>" for it in re.split(r"\\item\b", eb["raw"]) if it.strip())
-                        en_h = _en_fold_html(f"<{tag}>{eli}</{tag}>")
-                    body_parts.append(f'<div class="block-list"><{tag}>{li}</{tag}>{en_h}</div>')
-                elif k == "figure":
-                    fig_idx[0] += 1
-                    wide_cls = " span-all" if zb["wide"] else ""
-                    img_m = _IMG_RE.search(zb["raw"]) or (eb and _IMG_RE.search(eb.get("raw", "")))
-                    src = _resolve_image_src(img_m.group(1), roots, embed=embed_images) if img_m else ""
-                    img_tag = f'<img src="{src}" alt="Figure {fig_idx[0]}">' if src else '<div class="img-miss">[Figure image not found]</div>'
-                    cap_m = _CAPTION_RE.search(zb["raw"])
-                    cap_zh = _render_inline_tex(cap_m.group(1), bib_map=bib_map, m0=m0, m1=m1) if cap_m else ""
-                    en_cap_m = _CAPTION_RE.search(eb["raw"]) if (eb and eb.get("raw")) else None
-                    en_fold = _en_fold_html(f"<p><strong>Figure {fig_idx[0]}.</strong> {_render_inline_tex(en_cap_m.group(1), bib_map=bib_map, m0=m0, m1=m1)}</p>", "EN Caption") if en_cap_m else ""
-                    body_parts.append(f'<figure class="paper-fig{wide_cls}">{img_tag}<figcaption><strong>图 {fig_idx[0]}.</strong> {cap_zh}</figcaption>{en_fold}</figure>')
-                elif k == "table":
-                    tab_idx[0] += 1
-                    wide_cls = " span-all" if zb["wide"] else ""
-                    tbl_html = _parse_booktabs_table(zb["raw"], bib_map=bib_map, m0=m0, m1=m1) or (eb and _parse_booktabs_table(eb.get("raw", ""), bib_map=bib_map, m0=m0, m1=m1)) or ""
-                    cap_m = _CAPTION_RE.search(zb["raw"])
-                    cap_zh = _render_inline_tex(cap_m.group(1), bib_map=bib_map, m0=m0, m1=m1) if cap_m else ""
-                    en_cap_m = _CAPTION_RE.search(eb["raw"]) if (eb and eb.get("raw")) else None
-                    en_fold = _en_fold_html(f"<p><strong>Table {tab_idx[0]}.</strong> {_render_inline_tex(en_cap_m.group(1), bib_map=bib_map, m0=m0, m1=m1)}</p>", "EN Table Caption") if en_cap_m else ""
-                    body_parts.append(f'<div class="paper-tab{wide_cls}"><div class="tab-cap"><strong>表 {tab_idx[0]}.</strong> {cap_zh}</div>{en_fold}{tbl_html}</div>')
-
-    warn_badge = ""
-    if single_source and pending_count > 0:
-        warn_badge = f'<span class="warn-badge">{pending_count} 块待增量翻译</span>'
-    elif drift_count > 0:
-        warn_badge = f'<span class="warn-badge">段落数差 {drift_count}（建议改用英文单源模式）</span>'
-
-    mode_tag = "英文单源哈希对齐" if single_source else "中英双稿配对"
-    doc_html = f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{re.sub(r"<[^>]+>", "", title_zh)} — 中英对照版</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
-<style>{_CSS}</style>
-</head>
-<body>
-<div class="toolbar">
-  <span class="brand">中英对照精排版（{mode_tag}）</span>
-  <span class="stats">{secs_count} 节 · {aligned_paras} 对齐段落 · {fig_idx[0]} 图 · {tab_idx[0]} 表</span>
-  {warn_badge}
-  <button id="btn-toggle-en" type="button">展开全部英文</button>
-  <button id="btn-layout" type="button">切换单栏精读</button>
-  <button id="btn-print" type="button">打印 / 导出 PDF</button>
-</div>
-<article class="sheet">
-  <header class="paper-head">
-    <h1 class="paper-title">{title_zh}</h1>
-    {f'<div class="paper-title-en">{title_en}</div>' if title_en else ''}
-    {f'<div class="paper-author">{author}</div>' if author else ''}
-  </header>
-  {abs_html}
-  <main id="paper-body" class="paper-body two-col">
-    {"".join(body_parts)}
-  </main>
-</article>
-{_JS}
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"
-  onload="if(window.renderMathInElement)renderMathInElement(document.body,{{delimiters:[{{left:'$$',right:'$$',display:true}},{{left:'\\\\[',right:'\\\\]',display:true}},{{left:'\\\\begin{{equation}}',right:'\\\\end{{equation}}',display:true}},{{left:'\\\\begin{{align}}',right:'\\\\end{{align}}',display:true}},{{left:'$',right:'$',display:false}}],throwOnError:false}});"></script>
-</body>
-</html>
-"""
-    out_html.parent.mkdir(parents=True, exist_ok=True)
-    out_html.write_text(doc_html, encoding="utf-8")
+def _load_project(en_source: Path, *, paper_root: Path | None = None, bib_path: Path | None = None) -> dict[str, Any]:
+    root = (paper_root or (en_source if en_source.is_dir() else en_source.parent)).resolve()
+    allowed = [root] if _is_within(en_source, [root]) else [root, en_source.parent.resolve()]
+    loaded: set[Path] = set()
+    en_tex = _load_tex(en_source, root_dir=root, loaded=loaded)
+    bib_files, bib_map = _load_bibs(en_tex, list(dict.fromkeys([en_source.parent.resolve(), root])), allowed, explicit_bib=bib_path)
     return {
-        "ok": True,
-        "mode": "single_source_cache" if single_source else "paired_tex",
-        "out_html": str(out_html),
-        "sections": secs_count,
-        "aligned_paragraphs": aligned_paras,
-        "pending_blocks": pending_count,
-        "drift_paragraphs": drift_count,
-        "figures": fig_idx[0],
-        "tables": tab_idx[0],
-        "bib_entries": len(bib_map),
-        "bytes": len(doc_html.encode("utf-8")),
+        "root": root, "allowed": allowed, "bib_files": bib_files, "bib_map": bib_map, "en_doc": _parse_document(en_tex, bib_map=bib_map),
+        "search": list(dict.fromkeys([p for p in (root, en_source.parent, root / "figures", root / "figs", root / "images") if p.exists()])),
+        "protected": loaded | ({en_source.resolve()} if en_source.is_file() else set()) | {bp.resolve() for bp in bib_files},
     }
 
+def build_easyread_pdf(en_source: Path, *, out_pdf: Path | None = None, out_dir: Path | None = None, paper_root: Path | None = None, title_override: str = "", cache_path: Path | None = None, bib_path: Path | None = None, bilingual: bool = False, compile_pdf: bool = True, emit_tex: Path | bool | None = None) -> dict[str, Any]:
+    """Build single-column Easy-Read `ctexart` Chinese PDF (and optional `.tex`) from single-source EN LaTeX."""
+    ctx = _load_project(en_source, paper_root=paper_root, bib_path=bib_path)
+    root, en_doc, bib_files, bib_map, cache_p = ctx["root"], ctx["en_doc"], ctx["bib_files"], ctx["bib_map"], (cache_path or (ctx["root"] / "zh_cache.json"))
+    raw_out = out_pdf or ((out_dir or (root / "_easyread")) / f"{en_source.stem if en_source.is_file() else (root.name or 'paper')}_ZH_EasyRead.pdf")
+    target_pdf, emit_tex = (raw_out.with_suffix(".pdf"), raw_out if emit_tex is None else emit_tex) if raw_out.suffix.lower() == ".tex" else (raw_out, emit_tex)
+    tex_dest = (target_pdf.with_suffix(".tex") if (emit_tex in (None, True) or str(emit_tex) == "AUTO") else emit_tex) if (not compile_pdf or (emit_tex is not None and emit_tex is not False)) else None
+    raw_tex, stats = _render_easyread_tex(en_doc, cache=_load_zh_cache(cache_p), title_override=title_override, bilingual=bilingual, bib_files=bib_files)
+    found_assets: set[Path] = set()
+    clean_tex, missing = _rewrite_floats_and_images(raw_tex, search_roots=ctx["search"], allowed_roots=ctx["allowed"], stage_dir=None, verb_stash=en_doc["verb_stash"], found_assets=found_assets)
+    protected, dscope = (ctx["protected"] | found_assets | ({cache_p.resolve()} if cache_p.exists() else set())), (root if (out_pdf is None and out_dir is None) else None)
+    for dest, scope in ((raw_out, dscope), (target_pdf, dscope), (tex_dest, dscope if emit_tex in (None, True) or str(emit_tex) == "AUTO" else None)):
+        if dest is not None:
+            _check_safe_output(dest, protected, must_stay_in=scope)
+    if tex_dest is not None:
+        _atomic_write_text(tex_dest, clean_tex)
+    compiled, err = _compile_in_sandbox(raw_tex, search_roots=ctx["search"], allowed_roots=ctx["allowed"], bib_files=bib_files, is_biblatex=en_doc["is_biblatex"], verb_stash=en_doc["verb_stash"], out_pdf=target_pdf) if compile_pdf else (False, "")
+    return {
+        "ok": compiled if compile_pdf else True, "mode": "easyread_pdf", "compiled": compiled, "out_pdf": str(target_pdf), "out_tex": str(tex_dest) if tex_dest else None,
+        "sections": stats["sections"], "translated_blocks": stats["translated"], "pending_blocks": stats["pending"], "figures": stats["figures"], "tables": stats["tables"],
+        "missing_assets": missing, "bib_entries": len(bib_map), "bytes": target_pdf.stat().st_size if (compiled and target_pdf.is_file()) else len(clean_tex.encode("utf-8")), **({"error": err} if err else {}),
+    }
+
+def build_bilingual_html(zh_source: Path | None, en_source: Path, *, out_html: Path | None = None, out_pdf: Path | None = None, embed_images: bool = True, **kwargs: Any) -> dict[str, Any]:
+    """Backward-compat thin alias routing legacy callers to `build_easyread_pdf`."""
+    _ = (zh_source, embed_images)
+    return build_easyread_pdf(en_source, out_pdf=out_pdf or (out_html.with_suffix(".pdf") if out_html else None), **kwargs)
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Build a PDF-layout-faithful bilingual (ZH + collapsible EN) HTML from single-source EN or paired LaTeX.")
-    ap.add_argument("target", nargs="?", type=Path, default=Path("."), help="Paper directory or main English .tex")
-    ap.add_argument("--zh", type=Path, default=None, help="Optional legacy Chinese .tex / sections_zh directory")
-    ap.add_argument("--en", type=Path, default=None, help="English .tex / sections_en directory")
-    ap.add_argument("--bib", type=Path, default=None, help="Optional .bib path for author-year citations")
-    ap.add_argument("--cache", type=Path, default=None, help="Hash-bound zh_cache.json path (default: <paper_root>/zh_cache.json)")
-    ap.add_argument("--export-pending", type=Path, nargs="?", const=Path("-"), default=None, help="Export untranslated/changed EN blocks (SHA-1 keyed) as JSON")
-    ap.add_argument("--apply-zh", type=Path, default=None, help="Merge translated `{hash: zh}` or `[{hash, zh}]` JSON into zh_cache.json before building")
-    ap.add_argument("--out", type=Path, default=None, help="Output HTML path (default: <paper_root>/paper_bilingual_zh_en.html)")
-    ap.add_argument("--title", default="", help="Optional title override")
-    ap.add_argument("--no-embed-images", action="store_true", help="Link figure images via URI instead of base64")
-    ap.add_argument("--json", action="store_true", help="Emit JSON report")
+    ap = argparse.ArgumentParser(description="Build single-column Easy-Read ctexart Chinese PDF from single-source EN LaTeX.")
+    ap.add_argument("target", nargs="?", type=Path, default=Path(".")); ap.add_argument("--title", default="")
+    for flg in ("--en", "--bib", "--cache", "--apply-zh", "--out", "--out-dir"):
+        ap.add_argument(flg, type=Path, default=None)
+    for flg, cst in (("--export-pending", Path("-")), ("--emit-tex", Path("AUTO"))):
+        ap.add_argument(flg, type=Path, nargs="?", const=cst, default=None)
+    for flg in ("--bilingual", "--no-compile", "--json"):
+        ap.add_argument(flg, action="store_true")
     args = ap.parse_args(argv)
     try:
-        paper_root, zh_src, en_src = discover_bilingual_sources(args.target, zh_path=args.zh, en_path=args.en)
-    except FileNotFoundError as exc:
-        print(f"bilingual_html: {exc}", file=sys.stderr)
-        return 2
-    cache_p = args.cache or (paper_root / "zh_cache.json")
-    if args.apply_zh is not None:
-        raw_in = json.loads(args.apply_zh.read_text(encoding="utf-8-sig"))
-        cache = _load_zh_cache(cache_p)
-        if isinstance(raw_in, list):
-            for it in raw_in:
-                if isinstance(it, dict) and it.get("hash") and it.get("zh"):
-                    cache[str(it["hash"])] = {"zh": str(it["zh"]), "en_preview": str(it.get("en", ""))[:80]}
-        elif isinstance(raw_in, dict):
-            src_map = raw_in.get("blocks") if isinstance(raw_in.get("blocks"), dict) else raw_in
-            for k, v in src_map.items():
-                zh_v = v.get("zh") if isinstance(v, dict) else v
-                if zh_v:
-                    cache[str(k)] = {"zh": str(zh_v)}
-        _save_zh_cache(cache_p, cache)
-    if args.export_pending is not None:
-        bib_map = _parse_bib_map([paper_root, en_src.parent], explicit_bib=args.bib)
-        en_doc = _parse_document(_load_edition_tex(en_src), bib_map=bib_map)
-        cache = _load_zh_cache(cache_p)
-        pending = [u for u in collect_translatable_units(en_doc) if u["hash"] not in cache]
-        payload = {"pending_count": len(pending), "cache_path": str(cache_p), "pending": pending}
-        txt = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        if str(args.export_pending) == "-":
-            print(txt, end="")
-        else:
-            args.export_pending.parent.mkdir(parents=True, exist_ok=True)
-            args.export_pending.write_text(txt, encoding="utf-8")
-        return 0
-    out_path = args.out or (paper_root / "paper_bilingual_zh_en.html")
-    res = build_bilingual_html(
-        zh_src if (args.zh is not None or (zh_src is not None and not cache_p.is_file() and args.apply_zh is None)) else None,
-        en_src, out_html=out_path, paper_root=paper_root, title_override=args.title,
-        embed_images=not args.no_embed_images, cache_path=cache_p, bib_path=args.bib,
-    )
+        paper_root, _, en_src = discover_bilingual_sources(args.target, en_path=args.en)
+        cache_p = args.cache or (paper_root / "zh_cache.json")
+        if args.apply_zh is not None or args.export_pending is not None:
+            ctx, found_assets = _load_project(en_src, paper_root=paper_root, bib_path=args.bib), set()
+            _rewrite_floats_and_images(ctx["en_doc"]["body"], search_roots=ctx["search"], allowed_roots=ctx["allowed"], stage_dir=None, verb_stash=ctx["en_doc"]["verb_stash"], found_assets=found_assets)
+            protected = ctx["protected"] | found_assets
+        if args.apply_zh is not None:
+            _check_safe_output(cache_p, protected, must_stay_in=paper_root if args.cache is None else None)
+            raw_in, cache = json.loads(args.apply_zh.read_text(encoding="utf-8-sig")), _load_zh_cache(cache_p, strict=True)
+            items = (raw_in if isinstance(raw_in, list) else raw_in["pending"] if (isinstance(raw_in, dict) and isinstance(raw_in.get("pending"), list))
+                     else [{"hash": k, "zh": v.get("zh") if isinstance(v, dict) else v} for k, v in (raw_in["blocks"] if isinstance(raw_in.get("blocks"), dict) else raw_in).items()] if isinstance(raw_in, dict) else [])
+            for it in items:
+                if isinstance(it, dict) and it.get("hash") and str(it.get("zh") or "").strip():
+                    cache[str(it["hash"])] = {"zh": str(it["zh"]), **({"en_preview": str(it["en"])[:80]} if it.get("en") else {})}
+            _atomic_write_text(cache_p, json.dumps({"schema": "rds_bilingual_cache_v1", "blocks": cache}, ensure_ascii=False, indent=2) + "\n")
+        if args.export_pending is not None:
+            cache, seen_h = _load_zh_cache(cache_p), set()
+            pending = [u for u in collect_translatable_units(ctx["en_doc"]) if not _cache_zh_value(cache, u["hash"]) and not (u["hash"] in seen_h or seen_h.add(u["hash"]))]
+            txt = json.dumps({"pending_count": len(pending), "cache_path": str(cache_p), "pending": pending}, ensure_ascii=False, indent=2) + "\n"
+            if str(args.export_pending) == "-":
+                print(txt, end="")
+            else:
+                _check_safe_output(args.export_pending, protected | ({cache_p.resolve()} if cache_p.exists() else set())); _atomic_write_text(args.export_pending, txt)
+            return 0
+        res = build_easyread_pdf(en_src, out_pdf=args.out, out_dir=args.out_dir, paper_root=paper_root, title_override=args.title, cache_path=cache_p, bib_path=args.bib, bilingual=args.bilingual, compile_pdf=not args.no_compile, emit_tex=args.emit_tex)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"bilingual_html: {exc}", file=sys.stderr); return 2
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        print(f"BILINGUAL_HTML OK [{res['mode']}]: {res['out_html']} (sections={res['sections']} paras={res['aligned_paragraphs']} pending={res['pending_blocks']} figs={res['figures']} tables={res['tables']})")
-    return 0
+        print(f"EASYREAD_PDF OK [compiled={res['compiled']}]: {res['out_pdf'] if res['compiled'] else (res['out_tex'] or res['out_pdf'])} (sections={res['sections']} translated={res['translated_blocks']} pending={res['pending_blocks']} figs={res['figures']} tables={res['tables']})" if res["ok"] else f"EASYREAD_PDF FAIL: {res.get('error', 'unknown error')}", file=sys.stdout if res["ok"] else sys.stderr)
+    return 0 if res["ok"] else 2
 
 
 if __name__ == "__main__":

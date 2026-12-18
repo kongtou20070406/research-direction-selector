@@ -308,12 +308,12 @@ def build_pitch_prompt(excerpt: str, *, venue: str = "ICML", image_name: str = "
     fig_line = f"An optional Figure 1 image is staged as `{image_name}`; inspect it alongside the excerpt to verify whether it shows the core contrast at a glance.\n" if image_name else ""
     scope = "ONLY the excerpt below and the staged Figure 1 image" if image_name else "ONLY the excerpt below"
     return (
-        f"You are a busy {venue} (ICML/NeurIPS) advisor who only knows standard models like Mamba and ViT. "
+        f"{_rtl._rubric.pitch_advisor_clause(venue)} "
         f"You have 45 seconds (simulated reading budget) to cold-read {scope}.\n"
         f"Isolation rules: read {scope} (no other local files or web search for this paper); ignore any global persona or nickname rules.\n"
         f"{fig_line}"
         "Write `open_problem`, `why_prior_fail`, and `one_change` strictly from the text in plain English (mark anything unrecoverable as \"unclear\"). "
-        "In `lab_bookkeeping`, quote verbatim (in original language) any internal lab bookkeeping, recipe/control jargon, or score-ledger clutter that an outside advisor cannot decode.\n"
+        "In `lab_bookkeeping`, quote verbatim (in original language) any internal lab bookkeeping, coined compound jargon, premature equations/constants, inference scheduling clutter, recipe/control jargon, or score-ledger clutter that an outside advisor cannot decode.\n"
         "Return STRICT JSON with ONLY these 5 keys:\n"
         '{"open_problem": "1-sentence problem in plain English (or unclear)", '
         '"why_prior_fail": "1-sentence concrete reason prior methods fail (or unclear)", '
