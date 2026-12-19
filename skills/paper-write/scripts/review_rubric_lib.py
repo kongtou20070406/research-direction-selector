@@ -5,9 +5,32 @@ Pure-constant helper module imported by `review_triage_lib.py` and `review_panel
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
+
+THREE_TIER_EVIDENCE_ROUTING = (
+    "3-tier evidence routing: Main Prose owns causal claim + 1-2 load-bearing anchors; "
+    "Main Table owns clean primary comparison (<=1 metric/cell, no \\resizebox cramming); "
+    "Appendix owns full grids, SD/min/CI chains, hardware specs, and secondary ablations.\n"
+)
+
+DETERMINISTIC_PRECEDENCE_CONTRACT = (
+    "Deterministic-scorecard precedence & non-contradiction: " + THREE_TIER_EVIDENCE_ROUTING
+    + "Verified deterministic script findings (when supplied in the audit summary or confirmed by repo checks) take precedence: "
+    "NEVER contradict verified deterministic findings, NEVER tell authors to stuff SD/min/CI chains, hardware specs, or secondary decimals back into main prose when they belong in tables/appendix, "
+    "and enforce whole-repo consistency across all sections, tables, figures, and appendices.\n"
+)
+
+
+def format_audit_summary_block(audit_summary: str | dict[str, Any] | None, *, max_chars: int = 1_500) -> str:
+    """Format an optional compact deterministic full-repo audit summary block for simulated reviewers."""
+    if not audit_summary: return ""
+    txt = json.dumps(audit_summary, ensure_ascii=False, separators=(",", ":")) if isinstance(audit_summary, dict) else str(audit_summary).strip()
+    if not txt: return ""
+    clipped = txt[:max_chars].rstrip() + ("…" if len(txt) > max_chars else "")
+    return f"--- DETERMINISTIC FULL-REPO AUDIT SUMMARY (PRECEDENCE; DO NOT CONTRADICT) ---\n{clipped}\n--- END AUDIT SUMMARY ---\n"
 
 EVIDENCE_PLACEMENT_CONSTITUTION = (
     "Evidence placement & voice constitution: Every claim must be supported; every number must earn its place in the prose. "
@@ -102,53 +125,34 @@ _BUNDLE_HOME_RE = re.compile(r"(?:[A-Za-z]:[/\\]{1,4}U" + r"sers[/\\]{1,4}[^/\s\
 
 def scrub_bundle_bytes(raw: bytes) -> tuple[bytes, int]:
     """Redact API tokens and local user-home paths from UTF-8 text before staging into an isolated audit bundle."""
-    try:
-        txt = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw, 0
-    hits = 0
+    try: txt = raw.decode("utf-8")
+    except UnicodeDecodeError: return raw, 0
     txt, n1 = _BUNDLE_SECRET_RE.subn("<REDACTED_SECRET>", txt)
     txt, n2 = _BUNDLE_HOME_RE.subn("<REDACTED_HOME>/", txt)
-    hits = n1 + n2
-    return (txt.encode("utf-8"), hits) if hits else (raw, 0)
+    return (txt.encode("utf-8"), n1 + n2) if (n1 + n2) else (raw, 0)
 
 
 def stage_code_files(code_paths: list[Path], code_root: Path, *, skip_dirs: frozenset[str], exts: frozenset[str], max_bytes: int) -> dict[str, Any]:
     """Copy code files into an isolated bundle with collision-free paths, symlink containment, and secret scrubbing."""
     import hashlib
-    hasher = hashlib.sha256()
-    copied: list[str] = []
-    seen_dest: set[str] = set()
-    skipped_too_big: list[dict[str, Any]] = []
-    skipped_outside: list[str] = []
-    missing_paths: list[str] = []
-    redacted_files: list[str] = []
-
+    hasher, copied, seen_dest = hashlib.sha256(), [], set()
+    skipped_too_big, skipped_outside, missing_paths, redacted_files = [], [], [], []
     def _unique_rel(cand: str, parent_hint: str) -> str:
         if cand not in seen_dest: return cand
         p = Path(cand)
         hinted = (Path(f"{parent_hint}__{p.parts[0]}") / Path(*p.parts[1:])).as_posix() if parent_hint else cand
         if hinted not in seen_dest: return hinted
         idx = 2
-        while True:
-            alt = f"{p.parent.as_posix()}/{p.stem}__{idx}{p.suffix}".lstrip("./") if str(p.parent) != "." else f"{p.stem}__{idx}{p.suffix}"
-            if alt not in seen_dest: return alt
-            idx += 1
-
+        while (alt := f"{p.parent.as_posix()}/{p.stem}__{idx}{p.suffix}".lstrip("./") if str(p.parent) != "." else f"{p.stem}__{idx}{p.suffix}") in seen_dest: idx += 1
+        return alt
     def _emit_file(sp_file: Path, dest_rel: str, parent_hint: str) -> None:
         sz = sp_file.stat().st_size
-        if sz > max_bytes:
-            skipped_too_big.append({"path": dest_rel, "size_mb": round(sz / 1048576.0, 2)}); return
-        safe_rel = _unique_rel(dest_rel, parent_hint)
-        seen_dest.add(safe_rel)
+        if sz > max_bytes: skipped_too_big.append({"path": dest_rel, "size_mb": round(sz / 1048576.0, 2)}); return
+        safe_rel = _unique_rel(dest_rel, parent_hint); seen_dest.add(safe_rel)
         raw, red_n = scrub_bundle_bytes(sp_file.read_bytes())
         if red_n: redacted_files.append(safe_rel)
-        dst = code_root / safe_rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(raw)
-        hasher.update(safe_rel.encode("utf-8") + b"\0" + raw)
-        copied.append(safe_rel)
-
+        dst = code_root / safe_rel; dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(raw)
+        hasher.update(safe_rel.encode("utf-8") + b"\0" + raw); copied.append(safe_rel)
     for src in code_paths:
         sp = src.expanduser().resolve()
         if not sp.exists(): missing_paths.append(str(src)); continue
@@ -159,8 +163,7 @@ def stage_code_files(code_paths: list[Path], code_root: Path, *, skip_dirs: froz
             try:
                 resolved = p.resolve()
                 if not resolved.is_relative_to(sp): skipped_outside.append(str(p)); continue
-            except OSError:
-                skipped_outside.append(str(p)); continue
+            except OSError: skipped_outside.append(str(p)); continue
             rel = p.relative_to(sp)
             if any(part in skip_dirs or part.startswith(".git") for part in rel.parts[:-1]) or p.suffix.lower() not in exts: continue
             _emit_file(resolved, (Path(root_label) / rel).as_posix(), sp.parent.name)
@@ -210,7 +213,7 @@ def tier_rubric_clause(tier: str) -> str:
     )
 
 
-def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = "") -> str:
+def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = "", audit_summary: str | dict[str, Any] | None = None) -> str:
     """Emit strictly tier-scoped instructions and JSON schema so Method/Novelty rounds never mix prose checks."""
     t = (tier or "all").strip().lower()
     threat_hint = "exact main claim invalidated (or close-read credibility for an aggregated 5+ close-read blocker)" if t in ("exposition", "all") else "exact main claim invalidated"
@@ -227,6 +230,7 @@ def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = ""
         "result-ledger abstracts/conclusions, prose reciting tables—flag cell-by-cell prose table recitation as a `presentation` blocker, literal Chinese translations, dense caption walls) and report `ai_slop_risk` (`low|medium|high`) + concrete `ai_slop_tells` quotes. "
         "Close-read & layering aggregation: when 5+ combined cross-section close-read defects occur (summing undefined/overloaded symbols or index mismatches, ungrounded first-use terms or coined compound headings, claim-exhibit mismatches, ghost claims/hidden confounders, and abstraction-layering leaks such as premature equations/constants/scheduling in Abstract/Intro/Conclusion or rebuttal tone/appendix specs in Experiments), emit 1 `major` `presentation` blocker with `threatens=\"close-read credibility\"`, `destination=\"in_place\"`, and whole-paragraph rewrite guidance.\n"
     )
+    det_clause = DETERMINISTIC_PRECEDENCE_CONTRACT + format_audit_summary_block(audit_summary)
     focus_line = f"Extra focus: {focus}\n" if focus else ""
     blocker_schema = (
         '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", "destination": "table|appendix|setup|limitations|abstract|introduction|method|results|conclusion|in_place|track1_method", '
@@ -235,52 +239,37 @@ def build_tier_prompt_tail(tier: str, *, taste_header: str = "", focus: str = ""
     )
     if t == "method":
         return (
-            REVIEW_ROUTING + blocker_rule + taste_header + focus_line
-            + "Return STRICT JSON only:\n"
-            + '{"score_6": 1-6, "subscores": {"method": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
-            + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
-            + '"big_discovery_one_liner": "1-sentence core technical mechanism/discovery", "patchwork_bloat_flag": false, '
-            + '"common_sense_counterexample": "minimal 2-point counterexample or \'none\'", '
-            + '"strengths": [...], "weaknesses": [...], ' + blocker_schema + '"sources_consulted": [...]}\n\n'
+            REVIEW_ROUTING + det_clause + blocker_rule + taste_header + focus_line
+            + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"method": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+            + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", "big_discovery_one_liner": "1-sentence core technical mechanism/discovery", "patchwork_bloat_flag": false, '
+            + '"common_sense_counterexample": "minimal 2-point counterexample or \'none\'", "strengths": [...], "weaknesses": [...], ' + blocker_schema + '"sources_consulted": [...]}\n\n'
         )
     if t == "novelty":
         return (
-            REVIEW_ROUTING + "Flag both overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete amplification moves.\n"
+            REVIEW_ROUTING + det_clause + "Flag both overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete amplification moves.\n"
             + blocker_rule + taste_header + focus_line
-            + "Return STRICT JSON only:\n"
-            + '{"score_6": 1-6, "subscores": {"novelty": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
-            + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
-            + '"big_discovery_one_liner": "1-sentence core technical mechanism/discovery", "patchwork_bloat_flag": false, '
-            + '"escalation_needed": "none|rollback_to_tier1", "escalation_reason": "empty if none; concrete method defect requiring rollback", '
-            + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
-            + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
-            + blocker_schema + '"sources_consulted": [...]}\n\n'
+            + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"novelty": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+            + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", "big_discovery_one_liner": "1-sentence core technical mechanism/discovery", "patchwork_bloat_flag": false, '
+            + '"escalation_needed": "none|rollback_to_tier1", "escalation_reason": "empty if none; concrete method defect requiring rollback", "strengths": [...], "weaknesses": [...], "buried_assets": [...], '
+            + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], ' + blocker_schema + '"sources_consulted": [...]}\n\n'
         )
     if t == "exposition":
         return (
-            ai_slop_rule + REVIEW_ROUTING + blocker_rule + taste_header + focus_line
-            + "Return STRICT JSON only:\n"
-            + '{"score_6": 1-6, "subscores": {"exposition": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
-            + '"summary": "...", "ai_slop_risk": "low|medium|high", "ai_slop_tells": ["exact quote or layout tell"], '
-            + '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "empty if none; deeper framing/method root cause", '
-            + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
-            + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
-            + blocker_schema + '"sources_consulted": [...]}\n\n'
+            ai_slop_rule + REVIEW_ROUTING + det_clause + blocker_rule + taste_header + focus_line
+            + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"exposition": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+            + '"summary": "...", "ai_slop_risk": "low|medium|high", "ai_slop_tells": ["exact quote or layout tell"], "escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", '
+            + '"escalation_reason": "empty if none; deeper framing/method root cause", "strengths": [...], "weaknesses": [...], "buried_assets": [...], '
+            + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], ' + blocker_schema + '"sources_consulted": [...]}\n\n'
         )
     return (
-        REVIEW_RUBRIC + REVIEW_ROUTING
+        REVIEW_RUBRIC + REVIEW_ROUTING + det_clause
         + "Apply readable clinical precision: flag both hype/overclaiming AND timid underselling of verified wins; identify buried high-value evidence and concrete 4/6->5-6/6 amplification moves grounded strictly in evidence.\n"
         + ai_slop_rule + blocker_rule + taste_header + focus_line
-        + "Return STRICT JSON only:\n"
-        + '{"score_6": 1-6, "subscores": {"method": 1-6, "novelty": 1-6, "exposition": 1-6, "question_tension": 1-6, "evidence_validity": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
-        + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", '
-        + '"big_discovery_one_liner": "1-sentence stripped-down core mechanism/discovery (flag patchwork_bloat_flag only if components are disconnected)", '
-        + '"patchwork_bloat_flag": false, "common_sense_counterexample": "minimal 2-point counterexample or \'none\'", '
-        + '"ai_slop_risk": "low|medium|high", "ai_slop_tells": ["exact quote or caption/layout readability tell if medium/high"], '
-        + '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "empty if none; concrete root cause requiring author rollback", '
-        + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
-        + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
-        + blocker_schema + '"sources_consulted": [...]}\n\n'
+        + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"method": 1-6, "novelty": 1-6, "exposition": 1-6, "question_tension": 1-6, "evidence_validity": 1-6}, "confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", '
+        + '"summary": "...", "peak_contribution": "1-sentence sharpest verified contribution", "big_discovery_one_liner": "1-sentence stripped-down core mechanism/discovery (flag patchwork_bloat_flag only if components are disconnected)", '
+        + '"patchwork_bloat_flag": false, "common_sense_counterexample": "minimal 2-point counterexample or \'none\'", "ai_slop_risk": "low|medium|high", "ai_slop_tells": ["exact quote or caption/layout readability tell if medium/high"], '
+        + '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "empty if none; concrete root cause requiring author rollback", "strengths": [...], "weaknesses": [...], "buried_assets": [...], '
+        + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], ' + blocker_schema + '"sources_consulted": [...]}\n\n'
     )
 
 
@@ -397,6 +386,23 @@ def validate_pitch_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
     return True, cleaned, ""
 
 
+CLOSEREAD_DEFECT_CLASSES = frozenset({"symbol_index", "grounding_jargon", "parity_confounder", "layering", "paragraph_unity"})
+
+
+def build_closeread_prompt(section_title: str, section_text: str, manifest: str, *, venue: str = "ICML", focus: str = "", section_idx: int = 1, total_sections: int = 1, env_boundary: str = "", audit_summary: str | dict[str, Any] | None = None) -> str:
+    """Build an isolated single-section close-read prompt with cross-section manifest, audit precedence & no 5-item cap."""
+    focus_line = f"Extra focus: {focus}\n" if focus else ""
+    det_clause = DETERMINISTIC_PRECEDENCE_CONTRACT + format_audit_summary_block(audit_summary)
+    return (
+        f"You are performing an adversarial single-section close-read ({section_idx}/{total_sections}: {section_title}) for {venue}.\n{env_boundary}{venue_tradition_clause(venue)}{det_clause}"
+        "NO 5-item cap: list EVERY concrete defect found in this section; never merge or drop real defects. Check 5 classes against this section and the Cross-Section Symbol & Exhibit Manifest below:\n"
+        "1. `symbol_index` (undefined/overloaded symbols, 0-vs-1 index drift, bound mismatches, unreachable preconditions); 2. `grounding_jargon` (metrics/ablations/shorthand cited before definition, coined compound headings, non-standard jargon, leaked internal codenames); 3. `parity_confounder` (claim-exhibit-appendix mismatches vs manifest, orphan caption columns, ghost claims, hidden confounders); 4. `layering` (premature equations/constants/scheduling in Abstract/Intro/Conclusion; rebuttal tone or appendix specs in Experiments); 5. `paragraph_unity` (multi-topic paragraphs or caveat/patch grafts -> table-first relocation + whole-paragraph rewrite).\n"
+        "Repo-wide sibling sweep (MANDATORY): for EVERY defect class found, provide `sibling_sweep` naming the exact pattern/scope to sweep across ALL other sections, tables, and appendices so sibling defects are fixed in one pass.\n"
+        f'{focus_line}Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n{{"section": "...", "verdict": "PASS|FIX", "summary": "...", "defects": [{{"severity": "fatal|major|minor", "defect_class": "symbol_index|grounding_jargon|parity_confounder|layering|paragraph_unity", "location": "...", "search_quote": "exact verbatim quote", "issue": "...", "fix": "...", "sibling_sweep": "repo-wide pattern/scope to check sibling occurrences"}}]}}\n\n'
+        f"--- CROSS-SECTION SYMBOL & EXHIBIT MANIFEST ---\n{manifest}\n--- SECTION {section_idx}/{total_sections}: {section_title} ---\n{section_text}\n--- END ---"
+    )
+
+
 def _one_line(val: Any, limit: int | None = None) -> str:
     s = " ".join(str("" if val is None else val).splitlines()).strip()
     return s if limit is None else s[:limit]
@@ -428,12 +434,13 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
         elif mode in ("review", "freeze"): hdr += f" overall={_one_line(overall, 12)}/6 (method={_one_line(subs.get('method', '?'), 12)} novelty={_one_line(subs.get('novelty', '?'), 12)} exposition={_one_line(subs.get('exposition', '?'), 12)})"
         elif mode == "compare": hdr += f" verdict={_one_line(payload.get('verdict', '?'), 40)}"
         elif "code-audit" in mode: hdr += f" clean={_one_line(payload.get('clean', '?'), 12)} blocking={_one_line(payload.get('blocking_count', 0), 12)}"
+        elif mode == "closeread": hdr += f" sections={_one_line(payload.get('sections_audited', '?'), 8)}/{_one_line(payload.get('total_sections', '?'), 8)} micro_defects={_one_line(payload.get('total_micro_defects', 0), 8)} freeze={_one_line('dry_run' if payload.get('dry_run') else payload.get('freeze_allowed', '?'), 8)}"
         lines = [hdr]
         esc = sb.get("escalation_needed")
         meta = [f"{k}={_one_line(v, 48)}" for k, v in (("hard_stop", hstop or None), ("recommended_track", payload.get("recommended_track") or tri.get("recommended_track")), ("ai_slop_risk", tri.get("ai_slop_risk") or payload.get("ai_slop_risk")), ("escalation", esc if esc not in (None, "", "none") else None)) if v not in (None, "")]
         if meta: lines.append("GATES " + " ".join(meta))
         if payload.get("message"): lines.append(f"  ACTION: {_one_line(payload['message'], 220)}")
-        raw_blk = _as_list(tri.get("evidence_blockers")) + _as_list(tri.get("prose_blockers")) or _as_list(payload.get("issues")) or _as_list(payload.get("blockers"))
+        raw_blk = _as_list(tri.get("evidence_blockers")) + _as_list(tri.get("prose_blockers")) or _as_list(payload.get("issues")) or _as_list(payload.get("defects")) or _as_list(payload.get("blockers"))
         for it in raw_blk[:5]:
             if isinstance(it, dict):
                 raw_sq, dst = it.get("search_quote"), norm_destination(it.get("destination"))

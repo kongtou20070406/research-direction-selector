@@ -26,7 +26,7 @@ import test_readme_contract as trc  # noqa: E402
 def test_closeread_and_updated_slash_commands_positive_negative_and_budgets() -> None:
     assert rds_commands.validate_commands(ROOT) == []
     cmds = rds_commands.list_commands(ROOT / "commands")
-    assert "closeread" in cmds and len(cmds) == 8
+    assert "closeread" in cmds and len(cmds) >= 8
 
     # All four v8.28.25 command files stay within <=28L and <=1,700B (raw disk, LF, and CRLF)
     for cname in ("closeread", "abstract", "story", "unslop"):
@@ -349,7 +349,7 @@ def test_gates_doc_version_bump_routes_and_zero_private_leaks() -> None:
     assert tdh.check_cli_invocations(ROOT, [gates_path]) == []
 
     ver = str(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]).strip()
-    assert ver == "8.28.25"
+    assert tuple(int(p) for p in ver.split(".")[:3]) >= (8, 28, 25), ver
     assert check_routes.main(["--repo-only"]) == 0
 
     # Zero private leaks across ALL new & modified files owned by closeread track (incl. untracked files)

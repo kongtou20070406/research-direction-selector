@@ -29,11 +29,11 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
   ask / peer / flow / swarm           Worker (`rds ask`), peer (`rds peer` / `peer-mcp`), flow (`rds flow`), or swarm (`rds swarm`)
   verify [target|--repo DIR] [flags]  One-shot deterministic audit (manuscript + --code + --repo whole-repo scan & --pack)
-  review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|code-audit|challenge`, `--compare`, `--blank`)
+  review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|closeread|code-audit|challenge`, `--compare`, `--blank`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
-  Paper    : pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | bilingual | plain
+  Paper    : paper-audit | pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | bilingual | plain
   Research : program | formal | efficiency | probe | timeline | eta | resources | taste | kb | recall | session | handoff
   Infra    : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | sync
 """
@@ -103,58 +103,58 @@ def _cmd_review(rest: list[str]) -> int:
         return _load_skill("paper-write", "review_panel").main(["--help"])
     target, flags = _pop_target(rest)
     pdir, ws = _resolve_paper_dir(target)
-    eff = target if (target and target.is_file()) else (Path(ws["pdf"]) if ws["pdf"] else (Path(ws["main_tex"]) if ws["main_tex"] else pdir))
+    pdir_res = pdir.resolve()
+    def _safe_p(raw: object, suf: str) -> Path | None:
+        if not isinstance(raw, (str, Path)) or not str(raw).strip(): return None
+        try: c = (pdir_res / str(raw).strip()).resolve()
+        except OSError: return None
+        return c if (c.is_file() and c.suffix.lower() == suf and c.is_relative_to(pdir_res)) else None
+    gcfg = rds_workspace._read_json_safe(Path(ws["gate_cfg"]) if ws.get("gate_cfg") else (pdir / "paper_gate.json")) or {}
+    main_tex = _safe_p(gcfg.get("main_tex") or gcfg.get("main"), ".tex") or _safe_p(ws.get("main_tex"), ".tex")
+    eff = target if (target and target.is_file()) else (main_tex or (pdir if any(pdir.glob("*.tex")) else (_safe_p(ws.get("pdf"), ".pdf") or pdir)))
     norm: list[str] = []
     want_blank = skip_pitch = False
     tmp_snap_tex: Path | None = None
     i = 0
     while i < len(flags):
         tok = flags[i]
-        if tok == "--blank":
-            want_blank = True
-            norm.append("--blank-bundle")
-        elif tok == "--skip-pitch":
-            skip_pitch = True
-            norm.append("--skip-pitch")
-        elif tok == "--cross":
-            norm.append("--cross-family")
+        if tok == "--blank": want_blank = True; norm.append("--blank-bundle")
+        elif tok == "--skip-pitch": skip_pitch = True; norm.append(tok)
+        elif tok == "--cross": norm.append("--cross-family")
         elif tok == "--compare":
-            if i + 1 < len(flags) and not flags[i + 1].startswith("-"):
-                norm.extend(["--compare", flags[i + 1]])
-                i += 1
+            if i + 1 < len(flags) and not flags[i + 1].startswith("-"): norm.extend(["--compare", flags[i + 1]]); i += 1
             else:
                 snap_p = Path(ws["polish_snapshot"]) if ws["polish_snapshot"] else None
                 if snap_p is None or not snap_p.is_file():
-                    print("rds review --compare: pass <prev_target> or run `rds polish-start` before polishing.", file=sys.stderr)
-                    return 2
+                    print("rds review --compare: pass <prev_target> or run `rds polish-start` before polishing.", file=sys.stderr); return 2
                 snap = json.loads(snap_p.read_text(encoding="utf-8-sig"))
                 tmp_snap_tex = Path(tempfile.mkdtemp(prefix="rds_cmp_base_")) / "baseline_snapshot.tex"
                 tmp_snap_tex.write_text(str(snap.get("raw_text") or ""), encoding="utf-8")
                 norm.extend(["--compare", str(tmp_snap_tex)])
-        else:
-            norm.append(tok)
+        else: norm.append(tok)
         i += 1
-
-    if norm.count("--mode") > 1:
-        print("rds review: duplicate --mode flag is not allowed.", file=sys.stderr)
-        return 2
-    eff_mode = norm[norm.index("--mode") + 1] if ("--mode" in norm and norm.index("--mode") + 1 < len(norm)) else "review"
-    is_full_gate2 = (eff_mode in ("review", "freeze")) and not (want_blank or "--compare" in norm or "--dry-run" in norm)
+    mode_toks = [t for t in norm if t == "--mode" or t.startswith("--mode=")]
+    if len(mode_toks) > 1:
+        print("rds review: duplicate --mode flag is not allowed.", file=sys.stderr); return 2
+    eff_mode = (mode_toks[0].split("=", 1)[1] if (mode_toks and "=" in mode_toks[0]) else (norm[norm.index("--mode") + 1] if ("--mode" in norm and norm.index("--mode") + 1 < len(norm)) else "review"))
+    is_full_gate2 = (eff_mode in ("review", "freeze")) and not (want_blank or "--compare" in norm or "--dry-run" in norm or "--prepare-only" in norm)
     if is_full_gate2 and not skip_pitch:
         pitch_p = Path(ws["latest_pitch"]) if ws.get("latest_pitch") else None
         p_raw = rds_workspace._read_json_safe(pitch_p) if pitch_p else None
         p_inner = p_raw.get("pitch") if isinstance(p_raw, dict) else None
         if not (isinstance(p_raw, dict) and p_raw.get("ok") is not False and isinstance(p_inner, dict) and p_inner.get("ready_to_draft") is True):
             print("NOTE (Stage 0 advisory): no ready_to_draft pitch receipt found; consider running `rds pitch` on a 1-page blueprint first.", file=sys.stderr)
-
     argv = [str(eff), *norm]
+    has_pdf_flag = any(t == "--pdf" or t.startswith("--pdf=") for t in norm)
+    cfg_pdf = _safe_p(gcfg.get("pdf"), ".pdf") if (main_tex and eff.resolve() == main_tex) else None
+    cand_pdf = (cfg_pdf or (eff.with_suffix(".pdf") if eff.with_suffix(".pdf").is_file() else None)) if eff.suffix.lower() == ".tex" else _safe_p(ws.get("pdf"), ".pdf")
+    if cand_pdf and cand_pdf.is_file() and eff.suffix.lower() != ".pdf" and not has_pdf_flag and (want_blank or eff_mode in ("review", "freeze", "closeread")):
+        argv.extend(["--pdf", str(cand_pdf)])
     if not want_blank and "--out-dir" not in norm:
-        argv.extend(["--out-dir", str(rds_workspace.make_run_dir(pdir, "compare" if "--compare" in norm else "review"))])
-    try:
-        return _load_skill("paper-write", "review_panel").main(argv)
+        argv.extend(["--out-dir", str(rds_workspace.make_run_dir(pdir, "compare" if "--compare" in norm else ("closeread" if eff_mode == "closeread" else "review")))])
+    try: return _load_skill("paper-write", "review_panel").main(argv)
     finally:
-        if tmp_snap_tex is not None:
-            shutil.rmtree(tmp_snap_tex.parent, ignore_errors=True)
+        if tmp_snap_tex is not None: shutil.rmtree(tmp_snap_tex.parent, ignore_errors=True)
 
 
 def _cmd_polish_start(rest: list[str]) -> int:
@@ -574,6 +574,7 @@ _ROUTES: dict[str, tuple] = {
     "review": ("fn", _cmd_review),
     "ops": ("fn", _cmd_ops),
     # Paper specialist verbs
+    "paper-audit": ("script", "paper_suite", "main", (), None),
     "pitch": ("fn", _cmd_pitch),
     "brief": ("skill", "paper-write", "section_brief", "main"),
     "polish-start": ("fn", _cmd_polish_start),

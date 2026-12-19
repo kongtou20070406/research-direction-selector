@@ -6,8 +6,7 @@ Complements render_tikz.py for Type I mechanism figures and Figure 1 composites:
    getScreenCTM() & CSS-transform printed font floor, character-level text overlap, text-on-mark
    (stroke crossing / shape straddling), data-nowrap wrapping, CSS rasterizers (box-shadow/filter/
    opacity<1), SVG <pattern> rasterization, and paint-order:stroke Type-3 font traps.
-3. Guards against multi-page spill, Type 3 bitmap fonts, accidental rasterization, and CJK
-   OS fallback font leaks on double-blind English submissions; supports optional local --katex.
+3. Single source of truth for figure PDF byte hygiene (multipage, Type 3, raster, metadata/path, CJK).
 4. Equal-length byte blanking scrubs PDF Info metadata without invalidating xref offsets.
 
 Usage:
@@ -17,6 +16,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import html as _html
+import json as _json
 import os
 import re
 import shutil
@@ -41,9 +42,10 @@ _INFO_KEY_RE = re.compile(rb"/" + _INFO_KEYS + rb"\s*")
 _PAGE_RE = re.compile(rb"/Type\s*/Page(?!s)\b")
 _IMAGE_RE = re.compile(rb"/Subtype\s*/Image\b|/DCTDecode\b")
 _TYPE3_RE = re.compile(rb"/Subtype\s*/Type3\b")
-_CJK_FONT_RE = re.compile(
-    rb"(?:STSong|Songti|PingFang|Heiti|Kaiti|SimSun|SimHei|MicrosoftYaHei|NotoSansCJK|SourceHan)"
-)
+_META_LEAK_RE = re.compile(rb"(?:HeadlessChrome|Skia/PDF|/Creator\s*\(\s*(?:Google Chrome|Chromium|Mozilla))")
+_AUTHOR_RE = re.compile(rb"/Author\s*\(([^)]{1,200})\)")
+_PATH_LEAK_RE = re.compile(rb"(?:/(?:Users|home|private/tmp|var/folders)/[^\s()<>\[\]/\\]{1,80}|[A-Za-z]:\\+Users\\+[^\s()<>\[\]/\\]{1,80})")
+_CJK_FONT_RE = re.compile(rb"(?:STSong|Songti|PingFang|Heiti|Kaiti|SimSun|SimHei|MicrosoftYaHei|NotoSansCJK|SourceHan)")
 
 _PROBE = r"""<script>
 (function () {
@@ -274,62 +276,43 @@ def resolve_width_cm(*, width_cm: float | None = None, venue: str = "", span: st
     if width_cm is not None:
         return float(width_cm)
     v = (venue or "").strip().lower()
-    if v in VENUE_WIDTHS_CM:
-        return VENUE_WIDTHS_CM[v].get(span, VENUE_WIDTHS_CM[v]["col"])
-    return 8.5
+    return VENUE_WIDTHS_CM[v].get(span, VENUE_WIDTHS_CM[v]["col"]) if v in VENUE_WIDTHS_CM else 8.5
 
 
 def _playwright_chromium_candidates() -> list[Path]:
-    roots: list[Path] = []
     if sys.platform == "win32":
-        if la := os.environ.get("LOCALAPPDATA"):
-            roots.append(Path(la) / "ms-playwright")
-        rel_globs = ("chromium-*/chrome-win64/chrome.exe", "chromium-*/chrome-win/chrome.exe")
+        roots = [Path(la) / "ms-playwright"] if (la := os.environ.get("LOCALAPPDATA")) else []
+        globs = ("chromium-*/chrome-win64/chrome.exe", "chromium-*/chrome-win/chrome.exe")
     elif sys.platform == "darwin":
-        roots.append(Path.home() / "Library" / "Caches" / "ms-playwright")
-        rel_globs = ("chromium-*/chrome-mac*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-                     "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium")
+        roots = [Path.home() / "Library" / "Caches" / "ms-playwright"]
+        globs = ("chromium-*/chrome-mac*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                 "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium")
     else:
-        roots.append(Path.home() / ".cache" / "ms-playwright")
-        rel_globs = ("chromium-*/chrome-linux/chrome", "chromium-*/chrome-linux64/chrome")
-    found: list[Path] = []
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for pat in rel_globs:
-            found.extend(sorted(root.glob(pat), reverse=True))
-    return found
+        roots = [Path.home() / ".cache" / "ms-playwright"]
+        globs = ("chromium-*/chrome-linux/chrome", "chromium-*/chrome-linux64/chrome")
+    return [p for r in roots if r.is_dir() for g in globs for p in sorted(r.glob(g), reverse=True)]
 
 
 def find_browser() -> str:
     """Locate headless Chrome, Chromium (incl. Playwright cache), or Edge across OSes."""
     for env_key in ("RDS_BROWSER_BIN", "CHROME_BIN"):
-        env_val = os.environ.get(env_key, "").strip()
-        if env_val and Path(env_val).is_file():
+        if (env_val := os.environ.get(env_key, "").strip()) and Path(env_val).is_file():
             return env_val
     for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
-        hit = shutil.which(name)
-        if hit:
+        if hit := shutil.which(name):
             return hit
     candidates: list[Path] = []
     if sys.platform == "win32":
         roots = [Path(v) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA") if (v := os.environ.get(k))]
-        for r in roots:
-            candidates.append(r / "Google" / "Chrome" / "Application" / "chrome.exe")
-            candidates.append(r / "Chromium" / "Application" / "chrome.exe")
+        candidates = [r / sub for r in roots for sub in ("Google/Chrome/Application/chrome.exe", "Chromium/Application/chrome.exe")]
         candidates.extend(_playwright_chromium_candidates())
-        for r in roots:
-            candidates.append(r / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+        candidates.extend(r / "Microsoft/Edge/Application/msedge.exe" for r in roots)
     elif sys.platform == "darwin":
-        app_root = Path("/") / "Applications"
-        candidates.extend([
-            app_root / "Google Chrome.app/Contents/MacOS/Google Chrome",
-            app_root / "Chromium.app/Contents/MacOS/Chromium",
-            *_playwright_chromium_candidates(),
-            app_root / "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        ])
+        app = Path("/Applications")
+        candidates = [app / "Google Chrome.app/Contents/MacOS/Google Chrome", app / "Chromium.app/Contents/MacOS/Chromium",
+                      *_playwright_chromium_candidates(), app / "Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
     else:
-        candidates.extend(_playwright_chromium_candidates())
+        candidates = _playwright_chromium_candidates()
     for cand in candidates:
         if cand.is_file():
             return str(cand)
@@ -349,13 +332,10 @@ def _inject_katex(html: str) -> str:
     kdir = _find_local_katex()
     if kdir is None:
         raise FileNotFoundError("Local KaTeX not found; set KATEX_DIR or install katex under node_modules/katex/dist.")
-    css_uri = (kdir / "katex.min.css").as_uri()
-    js_uri = (kdir / "katex.min.js").as_uri()
-    auto_uri = (kdir / "contrib" / "auto-render.min.js").as_uri()
     head_snip = (
-        f'<link rel="stylesheet" href="{css_uri}">'
-        f'<script src="{js_uri}"></script>'
-        f'<script src="{auto_uri}"></script>'
+        f'<link rel="stylesheet" href="{(kdir / "katex.min.css").as_uri()}">'
+        f'<script src="{(kdir / "katex.min.js").as_uri()}"></script>'
+        f'<script src="{(kdir / "contrib" / "auto-render.min.js").as_uri()}"></script>'
         "<script>window.addEventListener('DOMContentLoaded',function(){"
         "if(window.renderMathInElement)renderMathInElement(document.body,{delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}]});"
         "});</script>"
@@ -365,32 +345,26 @@ def _inject_katex(html: str) -> str:
 
 def _blank_pdf_info_bytes(raw: bytes) -> bytes:
     """Blank PDF Info key/value entries (balanced nested parens or hex strings) with exact byte length."""
-    buf = bytearray(raw)
-    n = len(raw)
+    buf, n = bytearray(raw), len(raw)
     for m in _INFO_KEY_RE.finditer(raw):
         j = m.end()
         if j >= n:
             continue
         if raw[j : j + 1] == b"(":
-            depth = 1
-            j += 1
+            depth, j = 1, j + 1
             while j < n and depth > 0:
                 b = raw[j]
                 if b == 92 and j + 1 < n:
                     j += 2
                     continue
-                if b == 40:
-                    depth += 1
-                elif b == 41:
-                    depth -= 1
+                depth += 1 if b == 40 else (-1 if b == 41 else 0)
                 j += 1
             if depth == 0:
                 buf[m.start() : j] = b" " * (j - m.start())
         elif raw[j : j + 1] == b"<" and raw[j + 1 : j + 2] != b"<":
             end_hex = raw.find(b">", j + 1)
             if end_hex != -1 and all(c in b"0123456789ABCDEFabcdef \t\r\n" for c in raw[j + 1 : end_hex]):
-                end_pos = end_hex + 1
-                buf[m.start() : end_pos] = b" " * (end_pos - m.start())
+                buf[m.start() : end_hex + 1] = b" " * (end_hex + 1 - m.start())
     return bytes(buf)
 
 
@@ -412,70 +386,40 @@ def inspect_vector_pdf_bytes(
     *,
     allow_cjk: bool = False,
     allow_raster: bool = False,
+    check_meta: bool = False,
+    allow_zero_pages: bool = False,
 ) -> list[str]:
-    """Return objective vector/font/page defects found in raw PDF bytes."""
+    """Return objective vector/font/page/metadata defects found in raw PDF bytes."""
     issues: list[str] = []
     n_pages = len(_PAGE_RE.findall(data))
-    if n_pages != 1:
-        issues.append(f"multipage_pdf: {name} has {n_pages} page(s) (expected 1); check @page height")
+    if (n_pages > 1) if allow_zero_pages else (n_pages != 1):
+        issues.append(f"multipage_pdf: {name} has {n_pages} page(s) (expected 1); check figure page height")
     if not allow_raster and _IMAGE_RE.search(data):
         issues.append(f"raster_in_vector: {name} embeds raster /Image streams; remove CSS box-shadow/filter/opacity<1 or SVG <pattern>")
     if _TYPE3_RE.search(data):
-        issues.append(f"type3_font: {name} embeds Type 3 bitmap fonts; avoid SVG paint-order:stroke on <text> (use vector <rect> halo)")
+        issues.append(f"type3_font: {name} embeds Type 3 bitmap fonts (set pdf.fonttype=42; avoid SVG paint-order:stroke)")
+    if check_meta:
+        if m := _META_LEAK_RE.search(data):
+            issues.append(f"pdf_metadata_leak: {name} leaks generator metadata ({m.group(0)[:36].decode('latin-1', errors='replace')!r}); scrub PDF Info")
+        if (m := _AUTHOR_RE.search(data)) and (a := m.group(1).decode("latin-1", errors="replace").strip()) and not re.match(r"(?i)^anonymous\b", a):
+            issues.append(f"pdf_metadata_leak: {name} leaks non-anonymous Author ({a!r}); clear PDF metadata")
+        if m := _PATH_LEAK_RE.search(data):
+            issues.append(f"pdf_metadata_leak: {name} leaks host path ({m.group(0)[:40].decode('latin-1', errors='replace')!r})")
     if not allow_cjk and (cjk := _CJK_FONT_RE.search(data)):
-        font_name = cjk.group(0).decode("latin-1", errors="ignore")
-        issues.append(f"locale_font_leak: {name} embeds OS CJK fallback font {font_name!r}; use inline SVG shapes")
+        font_name = cjk.group(0).decode("latin-1", errors="replace")
+        issues.append(f"locale_font_leak: {name} embeds OS CJK fallback font {font_name!r} (pass --allow-cjk for Chinese figures)")
     return issues
 
 
 def parse_mpl_cells(dom: str) -> dict[str, list[float]]:
     """Extract `[width_pt, height_pt]` for every `[data-mpl="..."]` cell measured by _PROBE."""
-    m = re.search(r'data-mpl-cells="([^"]*)"', dom)
-    if not m:
+    if not (m := re.search(r'data-mpl-cells="([^"]*)"', dom)):
         return {}
-    import html as _html
-    import json as _json
-
     try:
         raw = _json.loads(_html.unescape(m.group(1)))
     except ValueError:
         return {}
-    out: dict[str, list[float]] = {}
-    if isinstance(raw, dict):
-        for k, v in raw.items():
-            if isinstance(v, list) and len(v) == 2:
-                out[str(k)] = [float(v[0]), float(v[1])]
-    return out
-
-
-def measure_mpl_cells_html(
-    html: str,
-    *,
-    browser: str | None = None,
-    min_pt: float = DEFAULT_MIN_PT,
-) -> dict[str, list[float]]:
-    """Measure printed `[width_pt, height_pt]` of all `[data-mpl]` chart cells in `html`."""
-    with tempfile.TemporaryDirectory(prefix="rds_mplcells_", ignore_cleanup_errors=True) as td:
-        tdp = Path(td)
-        src = tdp / "cells.html"
-        script = _probe_script(min_pt)
-        injected = html.replace("</body>", script + "</body>") if "</body>" in html else (html + script)
-        src.write_text(injected, encoding="utf-8")
-        dom = _run_browser(["--dump-dom", src.as_uri()], tdp, browser=browser).stdout
-    return parse_mpl_cells(dom)
-
-
-def parse_probe_dom(dom: str, label: str = "html_figure") -> float:
-    """Parse injected _PROBE attributes from headless-browser DOM output and return height in cm."""
-    mc = re.search(r'data-overflow-count="([0-9]+)"', dom)
-    if mc and int(mc.group(1)) > 0:
-        md = re.search(r'data-overflow="([^"]*)"', dom)
-        detail = md.group(1) if md else "unknown overflow"
-        raise AssertionError(f"[{label}] HTML/SVG layout overflow ({mc.group(1)} issue(s)): {detail}")
-    m = re.search(r'data-hpx="([0-9.]+)"', dom)
-    if not m:
-        raise RuntimeError(f"[{label}] Could not measure HTML figure height (missing data-hpx)")
-    return float(m.group(1)) * 2.54 / 96.0
+    return {str(k): [float(v[0]), float(v[1])] for k, v in raw.items() if isinstance(v, list) and len(v) == 2} if isinstance(raw, dict) else {}
 
 
 def _probe_script(min_pt: float = DEFAULT_MIN_PT) -> str:
@@ -483,20 +427,10 @@ def _probe_script(min_pt: float = DEFAULT_MIN_PT) -> str:
 
 
 def _run_browser(args: list[str], tdp: Path, browser: str | None = None) -> subprocess.CompletedProcess[str]:
-    exe = browser or find_browser()
     cmd = [
-        exe,
-        "--headless",
-        "--disable-gpu",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--hide-scrollbars",
-        "--disable-extensions",
-        "--font-render-hinting=none",
-        "--allow-file-access-from-files",
-        "--virtual-time-budget=2000",
-        f"--user-data-dir={tdp / 'profile'}",
-        *args,
+        browser or find_browser(), "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+        "--hide-scrollbars", "--disable-extensions", "--font-render-hinting=none", "--allow-file-access-from-files",
+        "--virtual-time-budget=2000", f"--user-data-dir={tdp / 'profile'}", *args,
     ]
     outs = [Path(a.split("=", 1)[1]) for a in args if a.startswith("--print-to-pdf=")]
     last_proc: subprocess.CompletedProcess[str] | None = None
@@ -511,22 +445,33 @@ def _run_browser(args: list[str], tdp: Path, browser: str | None = None) -> subp
     raise subprocess.CalledProcessError(last_proc.returncode, cmd, last_proc.stdout, last_proc.stderr)
 
 
-def measure_and_verify_html(
-    html: str,
-    label: str = "html_figure",
-    *,
-    browser: str | None = None,
-    min_pt: float = DEFAULT_MIN_PT,
-) -> float:
-    """Lay out `html` in a headless browser, assert zero probe issues, and return height in cm."""
-    with tempfile.TemporaryDirectory(prefix="rds_htmlfig_", ignore_cleanup_errors=True) as td:
+def _dump_probe_dom(html: str, *, browser: str | None = None, min_pt: float = DEFAULT_MIN_PT, prefix: str = "rds_htmlfig_") -> str:
+    with tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True) as td:
         tdp = Path(td)
-        src = tdp / "measure.html"
+        src = tdp / "probe.html"
         script = _probe_script(min_pt)
-        injected = html.replace("</body>", script + "</body>") if "</body>" in html else (html + script)
-        src.write_text(injected, encoding="utf-8")
-        dom = _run_browser(["--dump-dom", src.as_uri()], tdp, browser=browser).stdout
-    return parse_probe_dom(dom, label=label)
+        src.write_text(html.replace("</body>", script + "</body>") if "</body>" in html else (html + script), encoding="utf-8")
+        return _run_browser(["--dump-dom", src.as_uri()], tdp, browser=browser).stdout
+
+
+def measure_mpl_cells_html(html: str, *, browser: str | None = None, min_pt: float = DEFAULT_MIN_PT) -> dict[str, list[float]]:
+    """Measure printed `[width_pt, height_pt]` of all `[data-mpl]` chart cells in `html`."""
+    return parse_mpl_cells(_dump_probe_dom(html, browser=browser, min_pt=min_pt, prefix="rds_mplcells_"))
+
+
+def parse_probe_dom(dom: str, label: str = "html_figure") -> float:
+    """Parse injected _PROBE attributes from headless-browser DOM output and return height in cm."""
+    if (mc := re.search(r'data-overflow-count="([0-9]+)"', dom)) and int(mc.group(1)) > 0:
+        md = re.search(r'data-overflow="([^"]*)"', dom)
+        raise AssertionError(f"[{label}] HTML/SVG layout overflow ({mc.group(1)} issue(s)): {md.group(1) if md else 'unknown overflow'}")
+    if not (m := re.search(r'data-hpx="([0-9.]+)"', dom)):
+        raise RuntimeError(f"[{label}] Could not measure HTML figure height (missing data-hpx)")
+    return float(m.group(1)) * 2.54 / 96.0
+
+
+def measure_and_verify_html(html: str, label: str = "html_figure", *, browser: str | None = None, min_pt: float = DEFAULT_MIN_PT) -> float:
+    """Lay out `html` in a headless browser, assert zero probe issues, and return height in cm."""
+    return parse_probe_dom(_dump_probe_dom(html, browser=browser, min_pt=min_pt), label=label)
 
 
 def render_html_pdf(
@@ -542,6 +487,12 @@ def render_html_pdf(
     use_katex: bool = False,
 ) -> dict[str, object]:
     """Measure HTML height, verify zero DOM/SVG/font/mark defects, export 1-page vector PDF, scrub metadata."""
+    fitz_mod = None
+    if png_dpi is not None:
+        try:
+            import fitz as fitz_mod  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError("PyMuPDF (fitz) is required when png_dpi/--png is set (`pip install pymupdf`).") from exc
     out_p = Path(out_pdf).resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
     _wrap = (lambda h: _inject_katex(build_html(h))) if use_katex else build_html
@@ -550,24 +501,20 @@ def render_html_pdf(
     measure_and_verify_html(html, label=out_p.name, browser=browser, min_pt=min_pt)
     with tempfile.TemporaryDirectory(prefix="rds_htmlfig_", ignore_cleanup_errors=True) as td:
         tdp = Path(td)
-        src = tdp / "figure.html"
+        src, tmp_pdf = tdp / "figure.html", tdp / "figure.pdf"
         src.write_text(html, encoding="utf-8")
-        tmp_pdf = tdp / "figure.pdf"
         _run_browser(["--no-pdf-header-footer", f"--print-to-pdf={tmp_pdf}", src.as_uri()], tdp, browser=browser)
         if not tmp_pdf.is_file():
             raise RuntimeError(f"[{out_p.name}] Headless browser did not produce a PDF")
         data = tmp_pdf.read_bytes()
-        issues = inspect_vector_pdf_bytes(data, out_p.name, allow_cjk=allow_cjk, allow_raster=allow_raster)
-        if issues:
+        if issues := inspect_vector_pdf_bytes(data, out_p.name, allow_cjk=allow_cjk, allow_raster=allow_raster):
             raise AssertionError("; ".join(issues))
-        out_p.write_bytes(data)
-    scrub_pdf_metadata(out_p)
+        scrub_pdf_metadata(tmp_pdf)
+        out_p.write_bytes(tmp_pdf.read_bytes())
     out_png: Path | None = None
-    if png_dpi is not None:
-        import fitz  # type: ignore[import-not-found]
-
+    if png_dpi is not None and fitz_mod is not None:
         out_png = out_p.with_suffix(".png")
-        with fitz.open(out_p) as doc:
+        with fitz_mod.open(out_p) as doc:
             doc[0].get_pixmap(dpi=png_dpi, alpha=False).save(out_png)
     return {"pdf": str(out_p), "png": str(out_png) if out_png else None, "height_cm": round(h_cm, 3)}
 
@@ -583,8 +530,7 @@ def base_css(width_cm: float, height_cm: float, *, card_name: str = "science_ste
     ours = card.get("ours") or card.get("trainable_edge", "#2E6B9E")
     ours_fill = card.get("ours_fill") or card.get("trainable_fill", "#E3EEF7")
     ours_alt = card.get("ours_alt") or card.get("frozen_edge", "#3D8577")
-    focal = card.get("focal", "#C85A3B")
-    focal_fill = card.get("focal_fill", "#F9E8E2")
+    focal, focal_fill = card.get("focal", "#C85A3B"), card.get("focal_fill", "#F9E8E2")
     baseline = card.get("baseline") or card.get("frozen_edge", "#4A525A")
     return f"""
 :root {{
@@ -633,16 +579,7 @@ def main(argv: list[str] | None = None) -> int:
         page_rule = f"<style>@page {{ size: {eff_w:.2f}cm {h_cm:.2f}cm; margin: 0; }}</style>"
         return src_text.replace("</head>", page_rule + "</head>") if "</head>" in src_text else (page_rule + src_text)
 
-    res = render_html_pdf(
-        _builder,
-        args.out,
-        pad_cm=args.pad_cm,
-        allow_cjk=args.allow_cjk,
-        allow_raster=args.allow_raster,
-        png_dpi=(args.dpi if args.png else None),
-        min_pt=args.min_pt,
-        use_katex=args.katex,
-    )
+    res = render_html_pdf(_builder, args.out, pad_cm=args.pad_cm, allow_cjk=args.allow_cjk, allow_raster=args.allow_raster, png_dpi=(args.dpi if args.png else None), min_pt=args.min_pt, use_katex=args.katex)
     print(f"[ok] {res['pdf']} ({eff_w:.2f}cm x {res['height_cm']:.2f}cm, pure vector, 0 probe issues)")
     if res["png"]:
         print(f"     preview -> {res['png']} ({args.dpi} dpi)")

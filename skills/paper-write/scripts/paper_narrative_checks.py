@@ -16,7 +16,7 @@ import json
 import posixpath
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -56,16 +56,35 @@ _COINAGE_RE = re.compile(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2}\s+(?:Mechanism|
 _ACRONYM_EXP_RE = re.compile(r"\b([A-Za-z][a-z]+(?:\s+[A-Za-z][a-z]+){1,4})\s*\(([A-Z]{2,4})\)")
 _DISPLAY_EQ_RE = re.compile(r"\\begin\{(?:equation|align|gather|multline)\*?\}|\\\[|\$\$")
 _TABLE_ENV_RE = re.compile(r"\\begin\{(?:tabular\*?|tabularx|tabulary|longtable)\}.*?\\end\{(?:tabular\*?|tabularx|tabulary|longtable)\}", re.S)
-_PANEL_PAREN_RE = re.compile(r"\(\s*(?:[a-h]|left|right|top|bottom|middle|center|inset)\s*\)", re.I)
+_PANEL_PAREN_RE = re.compile(r"\(\s*(?:[a-h]|left|right|top|bottom|middle|center|inset|[^()]{0,18}(?:\\(?:up|down)arrow|[↑↓])[^()]{0,6}|\$?\s*(?:\^\{?)?\\(?:ddagger|dagger)\}?\$?)\s*\)", re.I)
 _CAP_PAREN_RE = re.compile(r"\([^()]{2,}\)|（[^（）]{2,}）")
 _CAP_NUM_RE = re.compile(r"(?<![A-Za-z_])(?:\d+\.\d+|\d{2,})(?:\s*(?:%|\\\%|x|×|°))?(?![A-Za-z_])")
 _CAP_JARGON_RE = re.compile(r"(?:\b(?:L4|A100|H100|V100|RTX\s*\d+|ns|FP32|BF16)\b|\+\d+\s*/\s*-\d+|\d+\.\d+\s*(?:->|→|\\to)\s*\d+\.\d+)")
+_CAP_HARD_SHORTHAND_RE = re.compile(r"\b(?:A100|H100|V100|RTX\s*\d+)\b|\+\d+\s*/\s*-\d+|\d+\.\d+\s*(?:->|→|\\to)\s*\d+\.\d+")
+_TAB_SYM = r"(?:\|[A-Z]{2,5}\||[A-Z][A-Z0-9]{1,5}(?:[-/][A-Za-z0-9]+)?|[A-Z][a-z]{1,8}/[A-Z][a-z]{1,8}|\$[^$\n]{1,24}\$)"
+_TAB_DEF_ITEM = rf"(?:(?:{_TAB_SYM}|\bns\b)\s*(?::|=)\s*[^\s();,][^();,]{{0,54}}[^\s();,])"
+_TAB_TAG_ITEM = rf"(?:{_TAB_SYM}|(?i:(?:higher|lower)\s+is\s+better)|\\(?:up|down)arrow|[↑↓])"
+_TAB_DEF_PAREN_RE = re.compile(rf"\(\s*(?:{_TAB_DEF_ITEM}|{_TAB_TAG_ITEM})(?:\s*[;,]\s*(?:{_TAB_DEF_ITEM}|{_TAB_TAG_ITEM}))*\s*,?\s*\)")
+_TAB_DEF_GLOSS_RE = re.compile(rf"({_TAB_SYM})\s*\(([^()]{{2,48}})\)")
+_TAB_DEF_INLINE_RE = re.compile(rf"(?:(?<=^)|(?<=[.;,\s]))(?:{_TAB_SYM}|\bns\b)\s*(?::|=)\s*[^.;()\n]{{2,56}}(?=[.;,\n]|$)")
+_PROSE_RANGE_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d+(?:\.\d+)?)(?:\s*(?:%|\\\%|k|M|B))?\s*(?:--+|[\u2013\u2014])\s*(-?\d+(?:\.\d+)?)(?!(?:[A-Za-z0-9_]|\.\d))")
+CANONICAL_DOMAINS: dict[str, str] = {"TAB-RESIZEBOX-CRAM": "tex_table_resizebox"}
+SURFACE_OWNERS: dict[str, str] = {"TAB-RESIZEBOX-CRAM": "layout_geometry:SHRINK_RESIZEBOX"}
 # Empirically calibrated on 8 pre-2023 classics (73,794 words -> 0/8 FP across all 3 AI-slop detectors)
 _AI_SLOP_EN_VOCAB_RE = re.compile(r"\b(?:delve[sd]?|delving|tapestry|testament|beacon|unveil(?:s|ed|ing)?|meticulous(?:ly)?|underscor(?:e|es|ed|ing)|bolster(?:s|ed|ing)?|pivotal|paramount|multifaceted|groundbreaking|revolutioniz(?:e|es|ed|ing)|game-chang(?:er|ing)|unparalleled|seamlessly|effortlessly|spearhead(?:s|ed|ing)?|synerg(?:y|istic)|cutting-edge|paradigm\s+shift|pave\s+the\s+way|shed\s+light\s+on|a\s+myriad\s+of|plethora\s+of|burgeoning|ever-evolving|intricate\s+interplay)\b", re.I)
 _AI_SLOP_EN_CLICHE_RE = re.compile(r"(?:\bit\s+is\s+worth\s+noting\s+that\b|\bplays?\s+a\s+(?:crucial|pivotal|vital|paramount)\s+role\b|\bextensive\s+experiments?\s+(?:demonstrate|show|validate|verify|confirm)\b|\bnot\s+only\b[^.!?]{5,90}\bbut\s+also\b|\bserves?\s+as\s+a\s+(?:crucial|pivotal|powerful|robust|comprehensive)\b|\bin\s+the\s+realm\s+of\b)", re.I)
 _AI_SLOP_OPENER_RE = re.compile(r"(?:^|[.!?]\s+)(?:Furthermore|Moreover|Additionally|Notably|Importantly|Crucially|Consequently),")
 _AI_SLOP_ZH_HARD_RE = re.compile(r"(?:深度赋能|显著赋能|范式转变|里程碑式|无缝衔接|全方位|打破了.{0,10}瓶颈|开辟了.{0,10}新范式)")
 _AI_SLOP_ZH_SOFT_RE = re.compile(r"(?:不仅如此|尤为重要的是|值得注意的是|总而言之|综上所述|前所未有|精准捕捉)")
+_ING_TAIL_RE = re.compile(r",\s+(?:demonstrating|highlighting|underscoring|ensuring|confirming|fostering)\s+that\b", re.I)
+_BLOG_REG_RE = re.compile(r"\b(?:let(?:'s|\s+us)\s+pause|here(?:'s|\s+is)\s+the\s+catch|have\s+you\s+ever\s+wondered|in\s+a\s+nutshell)\b", re.I)
+_TWO_COL_RE = re.compile(r"\\documentclass\[[^\]]*\btwocolumn\b|\\twocolumn\b|\\usepackage(?:\[[^\]]*\])?\{(?:acl|emnlp|naacl|eacl|icml\d*|cvpr|iccv|eccv|aaai\d*|ieee\w*)\}", re.I)
+_TABLE_SPAN_RE = re.compile(r"\\begin\{(table\*?|sidewaystable\*?|longtable)\}.*?\\end\{\1\}", re.S)
+_STD_HDR_ALLOW = frozenset("nll ppl psnr ssim f1 em auc macs flops kv mmlu acc mse mae rmse iou bleu rouge gpu vram ram oom sd ci se id ood rl qa mb gb kb tb gib mib kib ms ns px db pp fp32 fp16 bf16 tf32 int8 int4 lm llm mlp cnn rnn sft pe kl ce bce l1 l2 erf nlp cv asr mt ir cpu tpu ddp cuda sram hbm avg std min max tot all top vs na tok seq len dim pos neg step run seed task model method metric score loss cost time size rate gain drop params mem speed ratio mass norm rank ii iii iv vi bs lr wd gt cg".split())
+_BENCH_TOK_RE = re.compile(r"\b(?:[A-Z][A-Za-z]*-\d+[A-Za-z0-9]*|[A-Z]{2,}\d+|[A-Z][a-z]+[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)?|[a-z]+[A-Z][A-Za-z0-9]*)\b")
+_BENCH_LEX_RE = re.compile(r"(?:Bench|Suite|Eval|QA|Corpus|Text|Bank|Glue|Swag|Grande|Code|Math)(?:-\d+|\d+[A-Za-z]?)?$|^[A-Z][A-Za-z]+-\d+$|^(?:GSM8K|MMLU|CIFAR|MNIST|SVHN|COCO|SQuAD|GLUE|RACE|DROP|PIQA|BOOLQ|PG19|RULER|MBPP|AIME|GPQA|BBH|ImageNet|PushT|BlueROV2?)$", re.I)
+_BENCH_CTX_RE = re.compile(r"\b(?:benchmarks?|datasets?|corpora|corpus|suites?|tasks?|splits?|evaluat(?:e|es|ed|ing|ion)\s+on|tested\s+on|results?\s+on)\b(?:(?!\b(?:using|with|via|under|for|where|which|against|over|than)\b)[^.,;\n]){0,45}|[A-Za-z][A-Za-z0-9-]+\s+(?:benchmark|dataset|corpus|suite|task|split|test\s+set|validation\s+set)s?\b", re.I)
+_NON_BENCH_ALLOW = frozenset("fp32 fp16 bf16 tf32 int8 int4 latex bibtex pytorch tensorflow numpy scipy triton cuda flexattention flashattention rope alibi softrms rmsnorm layernorm groupnorm batchnorm swiglu gelu relu silu adamw lora cot ieee gpu tpu cpu vram sram hbm sdpa ddp kv mhz ghz gib mib kib hz db pp ms px ns oom sft rlhf dpo ppo mlp cnn rnn lstm gru gnn vit dit vae gan llm llms vlm lm lms nlp cv rl qa ir asr mt nll ppl psnr ssim macs flops gmacs gflops iso-flop iso-tok top-1 top-5 stage-1 stage-2 bank-1 bank-2 clock-1 clock-2 clock-3 seed-42 q1 q2 q3 q4 lm-eval xla t4 l4 a100 h100 v100 rtx".split())
 _INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)([^$\n]{1,180})(?<!\\)\$|(?<!\\)\\\(([^\n]{1,180}?)(?<!\\)\\\)")
 _INLINE_EQ_OP_RE = re.compile(r"(?:=|\\sum|\\prod|\\int|\\frac|\\arg\\min|\\arg\\max|\\min_|\\max_)")
 _THEORY_ENV_RE = re.compile(r"\\begin\{(equation|align|gather|multline|theorem|lemma|proposition|corollary|proof|definition)\*?\}.*?\\end\{\1\*?\}", re.S)
@@ -97,6 +116,16 @@ _ABBR_DOT_RE = re.compile(r"\b(vs|Fig|Figs|Tab|Sec|Eq|App|Prop|Thm|Lem|Cor|Alg|D
 _APPENDIX_FILE_RE = re.compile(r"(?:^|/)(?:appendi(?:x|ces)|app[_-])", re.I)
 
 
+def _strip_table_caption_defs(text: str) -> str:
+    """Exempt concise table header abbreviation/symbol definitions (X: ..., X = ..., (X), arrows) from CAPTION-DENSE."""
+    def _safe(m: re.Match[str]) -> str:
+        return m.group(0) if _CAP_HARD_SHORTHAND_RE.search(m.group(0)) else " "
+    def _safe_gloss(m: re.Match[str]) -> str:
+        g = m.group(2)
+        return m.group(0) if (_CAP_HARD_SHORTHAND_RE.search(g) or len(_CAP_NUM_RE.findall(g)) >= 2) else m.group(1)
+    return _TAB_DEF_INLINE_RE.sub(_safe, _TAB_DEF_GLOSS_RE.sub(_safe_gloss, _TAB_DEF_PAREN_RE.sub(_safe, text)))
+
+
 def _allowed(code: str, allow: set[str], disabled: set[str]) -> bool:
     cl = code.lower()
     return any(x and cl.startswith(x) for x in allow | disabled)
@@ -111,22 +140,18 @@ def _strip_tables_and_math(tex: str) -> str:
 
 def _extract_captions(tex: str) -> list[tuple[int, str, bool, bool]]:
     """Return list of (start_pos, caption_body, is_unclosed, is_table)."""
+    tab_spans = [(tm.start(), tm.end()) for tm in _TABLE_SPAN_RE.finditer(tex)]
     out: list[tuple[int, str, bool, bool]] = []
     for m in _CAPTION_START_RE.finditer(tex):
         depth, pos = 1, m.end()
         while pos < len(tex) and depth > 0:
             if tex[pos] == "\\":
-                pos += 2
-                continue
-            if tex[pos] == "{":
-                depth += 1
-            elif tex[pos] == "}":
-                depth -= 1
-            pos += 1
-        before = tex[max(0, m.start() - 1200) : m.start()]
-        last_tab = before.rfind("\\begin{table")
-        last_fig = before.rfind("\\begin{figure")
-        is_table = last_tab > last_fig and last_tab >= 0
+                pos += 2; continue
+            depth += (1 if tex[pos] == "{" else (-1 if tex[pos] == "}" else 0)); pos += 1
+        is_table = any(a <= m.start() < b for a, b in tab_spans)
+        if not is_table and depth != 0:
+            pre = tex[: m.start()]
+            is_table = pre.rfind("\\begin{table") > max(pre.rfind("\\end{table"), pre.rfind("\\begin{figure"))
         out.append((m.start(), tex[m.end() : max(m.end(), pos - (1 if depth == 0 else 0))], depth != 0, is_table))
     return out
 
@@ -176,7 +201,8 @@ def _doc_body_no_macros(clean: str) -> str:
 
 def _norm_signed_nums(tex: str) -> str:
     s = _TEX_PM_SEP_RE.sub(" ", _TEX_REL_OP_RE.sub(" = ", tex))
-    s = _THOUSANDS_RE.sub(lambda m: m.group(1).replace(",", ""), _SCI_NOT_RE.sub(" 1 ", s))
+    s = re.sub(r"(?<![A-Za-z0-9_.])\d+\s*\^\s*\{?\s*\d+\s*\}?", " 1 ", _SCI_NOT_RE.sub(" 1 ", s))
+    s = _THOUSANDS_RE.sub(lambda m: m.group(1).replace(",", ""), s)
     return re.sub(r"\$\s*-\s*(?:\$\s*)?|−\s*|(?<=[($,;=<>:])\s*-\s+(?=\d)", "-", s)
 
 
@@ -235,7 +261,7 @@ def _check_prose_numeric_hygiene(rel: str, body_clean: str, table_decs: set[str]
             body = body[:pos] + " " + body[min(len(body), m_cap.end() + len(cap_b) + (0 if unclosed else 1)) :]
     body = _norm_signed_nums(body)
     plain = re.sub(r"[{}$~]", " ", re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", re.sub(r"\\(?:textbf|textit|emph|texttt|mathrm|text|textsc)\{([^{}]*)\}", r"\1", body)))
-    plain_n = _BENIGN_NUM_ID_RE.sub(" ", plain)
+    plain_n = _PROSE_RANGE_RE.sub(r"\1", _BENIGN_NUM_ID_RE.sub(" ", plain))
     prose_units = len(re.findall(r"[A-Za-z]{2,}", plain)) + len(re.findall(r"[\u4e00-\u9fff]", plain)) * 0.5
     if prose_units < 25: return
     num_d, par_d = len(_PROSE_STAT_RE.findall(plain_n)) * 100.0 / prose_units, len(re.findall(r"\([^()]{2,}\)|（[^（）]{2,}）", plain)) * 100.0 / prose_units
@@ -248,10 +274,10 @@ def _check_prose_numeric_hygiene(rel: str, body_clean: str, table_decs: set[str]
         if table_decs and len(hits := sorted({d for d in _PROSE_DEC_RE.findall(s) if d in table_decs})) >= 4: recited.append(hits)
     if recited:
         worst = max(recited, key=len)
-        emit("NARR-TABLE-RECITATION", f"{rel}: {len(recited)} prose sentence(s) repeat >=4 verbatim table decimals (up to {len(worst)}: {', '.join(worst[:6])}); keep cells in Tables/Appendix and state only the decisive comparison + 1-2 anchor numbers")
+        emit("NARR-TABLE-RECITATION", f"{rel}: {len(recited)} prose sentence(s) repeat >=4 verbatim table decimals (up to {len(worst)}: {', '.join(worst[:6])}); Main Prose owns causal claim + 1-2 anchors, Main Table owns primary comparison (<=1 metric/cell), Appendix owns full grids")
     reasons = ([f"single sentence packs {extreme} numbers"] if extreme >= 12 else ([f"{stuffed} number-stuffed sentences"] if stuffed >= 2 else []))
     if prose_units >= 150 and ((num_d >= 16.0 and par_d >= 3.5) or num_d >= 19.0): reasons.append(f"{num_d:.1f} nums & {par_d:.1f} parens / 100 words")
-    if reasons: emit("NARR-PROSE-NUM-STUFF", f"{rel}: prose numeric/parenthetical clutter ({'; '.join(reasons)}); route full SD/min/CI/VRAM grids to Tables/Appendix first and keep prose conclusion-driven")
+    if reasons: emit("NARR-PROSE-NUM-STUFF", f"{rel}: prose numeric/parenthetical clutter ({'; '.join(reasons)}); Main Prose owns causal claim + 1-2 anchors; route full SD/min/CI/hardware grids to Appendix and primary comparison to Main Table")
 
 
 def check_narrative_texts(
@@ -273,10 +299,15 @@ def check_narrative_texts(
         if not _allowed(code, allow, disabled):
             bucket.append(f"{code} {msg}")
 
-    combined_clean = "\n\n".join(latex_text.strip_tex_comments(t) for _, t in file_texts)
-    main_body, _ = _split_main_and_appendix(combined_clean)
+    clean_files = [(rel, latex_text.strip_tex_comments(t)) for rel, t in file_texts]
+    combined_clean = "\n\n".join(c for _, c in clean_files)
     table_decs = {d for m in _TABLE_ENV_RE.finditer(combined_clean) for d in _signed_decs(m.group(0))}
     body_map, app_rels, main_cuts = _collect_appendix_state(file_texts)
+    raw_by_norm = {_norm_rel_tex(r): c for r, c in clean_files}
+    main_chunks = [(_APPENDIX_RE.split(c, 1)[0] if _APPENDIX_RE.search(c) else c) for r, c in clean_files if _norm_rel_tex(r) not in app_rels]
+    main_body = "\n\n".join(main_chunks)
+    app_chunks = [c for r, c in clean_files if _norm_rel_tex(r) in app_rels] + [_APPENDIX_RE.split(c, 1)[1] for r, c in clean_files if _norm_rel_tex(r) not in app_rels and _APPENDIX_RE.search(c)]
+    ordered_clean = main_body + ("\n\n\\appendix\n\n" + "\n\n".join(app_chunks) if app_chunks else "")
 
     # 1. Runaway captions (objective error) + caption-vs-term drift
     deprecated_terms: list[tuple[str, str]] = []
@@ -289,45 +320,31 @@ def check_narrative_texts(
 
     for rel, raw in file_texts:
         clean = latex_text.strip_tex_comments(raw)
+        rk = _norm_rel_tex(rel)
+        app_m = _APPENDIX_RE.search(clean)
+        app_pos = 0 if rk in app_rels else (app_m.start() if app_m else len(clean))
         for pos, body, unclosed, is_table in _extract_captions(clean):
             ln = clean.count("\n", 0, pos) + 1
             if unclosed or len(body) > 1200 or re.search(r"\\section\b|\\end\{(?:figure|table)\*?\}", body):
                 _emit(errors, "LEAK-RUNAWAY-CAPTION", f"{rel}:{ln}: caption unclosed, >1200 chars, or swallows section/float end")
             else:
-                cap_plain = latex_text.latex_to_text(latex_text.strip_cites(body))
-                cap_no_panel = _PANEL_PAREN_RE.sub(" ", cap_plain)
-                en_words = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", cap_no_panel))
-                han_chars = len(re.findall(r"[\u4e00-\u9fff]", cap_no_panel))
-                paren_cnt = len(_CAP_PAREN_RE.findall(cap_no_panel))
-                num_cnt = len(_CAP_NUM_RE.findall(cap_no_panel))
-                jargon_hits = _CAP_JARGON_RE.findall(body)
-                # Empirically calibrated on 82 captions across 8 pre-2023 classics (0% FP on ResNet/ViT/MAE/ConvNeXt/NeRF/DDPM/Transformer/FlashAttention):
-                # blocks extreme length (>135w), parenthesis soup (>=6), figure number-dump (>=10), or compound dense soup (>85w + >=4 parens or >=6 nums).
+                cap_no_panel = _PANEL_PAREN_RE.sub(" ", latex_text.latex_to_text(latex_text.strip_cites(body)))
+                cap_eval = _strip_table_caption_defs(cap_no_panel) if is_table else cap_no_panel
+                en_words = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", cap_eval))
+                han_chars = len(re.findall(r"[\u4e00-\u9fff]", cap_eval))
+                paren_cnt, num_cnt = len(_CAP_PAREN_RE.findall(cap_eval)), len(_CAP_NUM_RE.findall(cap_eval))
+                body_eff = _strip_table_caption_defs(_PANEL_PAREN_RE.sub(" ", body)) if is_table else body
+                jargon_hits = [] if pos >= app_pos else _CAP_JARGON_RE.findall(body_eff)
                 is_soup = (
-                    en_words > 135
-                    or han_chars > 240
-                    or paren_cnt >= 6
+                    en_words > 135 or han_chars > 240 or paren_cnt >= 6
                     or (not is_table and num_cnt >= 10 and en_words > 35)
                     or (en_words > 85 and (paren_cnt >= 4 or (not is_table and num_cnt >= 6)))
                 )
                 if is_soup:
-                    _emit(
-                        errors,
-                        "CAPTION-UNREADABLE-SOUP",
-                        f"{rel}:{ln}: unreadable caption ({en_words}w/{han_chars}zh, {paren_cnt} parens, {num_cnt} nums); "
-                        "keep main captions <=120w clean prose (secondary <=60w, <=3 non-panel parens) and never recite plotted numbers or shorthand",
-                    )
+                    _emit(errors, "CAPTION-UNREADABLE-SOUP", f"{rel}:{ln}: unreadable caption ({en_words}w/{han_chars}zh, {paren_cnt} parens, {num_cnt} nums); keep main captions <=120w clean prose (secondary <=60w, <=3 non-panel parens) and never recite plotted numbers or shorthand")
                 elif en_words > 120 or han_chars > 220 or paren_cnt >= 4 or (not is_table and num_cnt >= 6) or jargon_hits:
-                    why = []
-                    if en_words > 120 or han_chars > 220:
-                        why.append(f"{en_words}w/{han_chars}zh")
-                    if paren_cnt >= 4:
-                        why.append(f"{paren_cnt} parens")
-                    if not is_table and num_cnt >= 6:
-                        why.append(f"{num_cnt} nums")
-                    if jargon_hits:
-                        why.append(f"shorthand={jargon_hits[:3]}")
-                    _emit(warnings, "CAPTION-DENSE", f"{rel}:{ln}: dense caption ({', '.join(why)}); tighten to crisp takeaway (<=60w secondary; <=120w self-contained hero)")
+                    why = [x for cond, x in ((en_words > 120 or han_chars > 220, f"{en_words}w/{han_chars}zh"), (paren_cnt >= 4, f"{paren_cnt} parens"), (not is_table and num_cnt >= 6, f"{num_cnt} nums"), (bool(jargon_hits), f"shorthand={jargon_hits[:3]}")) if cond]
+                    _emit(warnings, "CAPTION-DENSE", f"{rel}:{ln}: dense caption ({', '.join(why)}); tighten to crisp takeaway (<=60w secondary; <=120w hero; concise table header defs exempt; route hardware/SD specs to Appendix)")
             for bad, canon in deprecated_terms:
                 if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])", body):
                     _emit(errors, "CONCEPT-FIG-TEXT-DRIFT", f"{rel}:{ln}: caption uses stale term {bad!r} instead of canonical {canon!r}")
@@ -414,35 +431,30 @@ def check_narrative_texts(
             hits_zh = (ai_zh_hard + ai_zh_soft)[:6]
             _emit(warnings, "NARR-AI-SLOP-ZH", f"{rel}: Chinese AI-slop phrasing ({len(hits_zh)}): {', '.join(hits_zh)}; rewrite in plain clinical Chinese")
 
-        # Inline-math soup in non-theory DL prose (0/5 FP on MAE/ViT/ConvNeXt/ResNet/NeRF)
-        math_prose = _THEORY_ENV_RE.sub(" ", _TABLE_ENV_RE.sub(" ", clean))
-        math_prose = re.sub(r"(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]", " ", math_prose)
-        math_prose = re.sub(r"\\caption(?:\[[^\]]*\])?\{[^{}]*\}", " ", math_prose)
-        math_prose = re.sub(r"^\s*\\(?:(?:sub)*section\*?|paragraph\*?|label)\b[^\n]*$", "", math_prose, flags=re.M)
-        heavy6_sents = 0
-        long_eq_sents = 0
-        math_wall_paras = 0
-        for para in re.split(r"\n\s*\n", math_prose):
-            p = para.strip()
-            if len(p) < 160 or p.startswith("\\begin{"):
-                continue
-            sents = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", p) if len(s) >= 24]
-            if not sents:
-                continue
-            heavy3_in_para = 0
-            for s in sents:
-                ms = [m.group(1) if m.group(1) is not None else m.group(2) for m in _INLINE_MATH_RE.finditer(s)]
-                if len(ms) >= 6:
-                    heavy6_sents += 1
-                if any(len(m) >= 48 and _INLINE_EQ_OP_RE.search(m) for m in ms):
-                    long_eq_sents += 1
-                if len(ms) >= 3:
-                    heavy3_in_para += 1
-            if len(sents) >= 3 and heavy3_in_para >= 3 and (heavy3_in_para / len(sents)) >= 0.65:
-                math_wall_paras += 1
-        im_reasons = [r for cond, r in ((heavy6_sents >= 2, f"{heavy6_sents} sentences with >=6 inline $ spans"), (long_eq_sents >= 4, f"{long_eq_sents} long inline equations (>=48 chars)"), (math_wall_paras >= 1, f"{math_wall_paras} math-stuffed prose paragraph(s)")) if cond]
-        if im_reasons:
-            _emit(warnings, "NARR-INLINE-MATH-SOUP", f"{rel}: pseudo-math inline formula clutter ({', '.join(im_reasons)}); explain in natural language and lift only 1-3 key equations to display blocks")
+        # Inline-math soup in main-body non-theory DL prose (appendix theory excluded)
+        if _rk not in app_rels:
+            raw_im = body_map.get(_rk, clean)
+            if (mc := main_cuts.get(_rk)) is not None:
+                raw_im = raw_im[:mc]
+            raw_im = _APPENDIX_RE.split(re.sub(r"\\begin\{appendices\}.*?\\end\{appendices\}", " ", raw_im, flags=re.S), maxsplit=1)[0]
+            math_prose = re.sub(r"(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]|\\caption(?:\[[^\]]*\])?\{[^{}]*\}", " ", _THEORY_ENV_RE.sub(" ", _TABLE_ENV_RE.sub(" ", raw_im)))
+            math_prose = re.sub(r"^\s*\\(?:(?:sub)*section\*?|paragraph\*?|label)\b[^\n]*$", "", math_prose, flags=re.M)
+            heavy6_sents = long_eq_sents = math_wall_paras = 0
+            for para in re.split(r"\n\s*\n", math_prose):
+                p = para.strip()
+                if len(p) < 160 or p.startswith("\\begin{"):
+                    continue
+                sents = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", p) if len(s) >= 24]
+                heavy3 = 0
+                for s in sents:
+                    ms = [m.group(1) if m.group(1) is not None else m.group(2) for m in _INLINE_MATH_RE.finditer(s)]
+                    heavy6_sents += int(len(ms) >= 6)
+                    long_eq_sents += int(any(len(m) >= 48 and _INLINE_EQ_OP_RE.search(m) for m in ms))
+                    heavy3 += int(len(ms) >= 3)
+                math_wall_paras += int(len(sents) >= 3 and heavy3 >= 3 and (heavy3 / len(sents)) >= 0.65)
+            im_reasons = [r for cond, r in ((heavy6_sents >= 2, f"{heavy6_sents} sentences with >=6 inline $ spans"), (long_eq_sents >= 4, f"{long_eq_sents} long inline equations (>=48 chars)"), (math_wall_paras >= 1, f"{math_wall_paras} math-stuffed prose paragraph(s)")) if cond]
+            if im_reasons:
+                _emit(warnings, "NARR-INLINE-MATH-SOUP", f"{rel}: pseudo-math inline formula clutter ({', '.join(im_reasons)}); explain in natural language and lift only 1-3 key equations to display blocks")
 
         # Monospace code identifiers / package pins in running prose (0/8 FP on pre-2023 classics)
         prose_nocode = _CODE_ENV_RE.sub(" ", clean)
@@ -479,38 +491,48 @@ def check_narrative_texts(
                         if lead_words < 15:
                             _emit(warnings, "SPINE-MATH-FIRST", f"{rel}: section '{title}' opens with display math after only {lead_words} words")
 
-    # 4a. Document-wide Abstract hygiene (survives `\input{}` splits; 250w ceiling matches NeurIPS/ICLR/ICML/FlashAttention)
+    # 4a. Document-wide Abstract hygiene (survives `\input{}` splits)
     if abs_m := _ABS_RE.search(combined_clean):
-        abs_raw = latex_text.strip_cites(abs_m.group(1))
-        abs_clean = _UNIT_RANGE_RE.sub("[RANGE]", abs_raw)
-        if _ABS_CI_RE.search(abs_clean):
+        abs_inner = re.sub(r"\\(?:input|include)\s*\{([^}]+)\}", lambda m: raw_by_norm.get(_norm_rel_tex(m.group(1)), m.group(0)), abs_m.group(1))
+        abs_raw = latex_text.strip_cites(abs_inner)
+        if _ABS_CI_RE.search(_UNIT_RANGE_RE.sub("[RANGE]", abs_raw)):
             _emit(warnings, "NARR-ABS-CI", "abstract: raw CI interval in Abstract (keep headline anchor in Abstract, full CI in Results)")
         if _ABS_PVAL_RE.search(abs_raw):
             _emit(warnings, "NARR-ABS-PVAL", "abstract: raw p-value in Abstract (report effect size in Abstract, test stats in Results)")
         if _DEC4_RE.search(abs_raw):
             _emit(warnings, "NARR-ABS-4DEC", "abstract: 4-decimal numeral in Abstract (use concise rounded anchors)")
         abs_plain = latex_text.latex_to_text(abs_raw)
-        abs_en_w = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", abs_plain))
-        abs_zh_c = len(re.findall(r"[\u4e00-\u9fff]", abs_plain))
+        abs_en_w, abs_zh_c = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", abs_plain)), len(re.findall(r"[\u4e00-\u9fff]", abs_plain))
         if abs_en_w > 250 or abs_zh_c > 380:
             _emit(warnings, "NARR-ABSTRACT-OVERLONG", f"abstract: Abstract is {abs_en_w}w/{abs_zh_c}zh (>250w/380zh venue ceiling); compress toward 150-200 words")
+        elif _TWO_COL_RE.search(combined_clean) and abs_en_w > 200:
+            _emit(warnings, "NARR-ABS-2COL-LONG", f"abstract: 2-column Abstract is {abs_en_w}w (>200w target); trim bookkeeping/secondary numbers to <=200w while keeping 4-beat zero-math flow")
 
-    # 4b. Document-wide AI rhythm aggregation (invariant to `\input{}` multi-file splitting)
+    # 4b. Document-wide AI rhythm, prose tells, Limitations & Related Work advisories
     comb_prose_tex = _strip_tables_and_math(combined_clean)
     comb_prose_plain = latex_text.latex_to_text(re.sub(r"\\(?:ref|cref|Cref|autoref|eqref)\{[^}]+\}\s*\([a-zA-Z0-9]+\)", "REF", comb_prose_tex))
     en_words_all = max(1, len(re.findall(r"[A-Za-z]+", comb_prose_plain)))
-    cliche_all = _AI_SLOP_EN_CLICHE_RE.findall(comb_prose_plain)
-    opener_all = len(_AI_SLOP_OPENER_RE.findall(comb_prose_plain))
-    emdash_all = len(re.findall(r"(?<!-)-{3}(?!-)|—", comb_prose_tex))
-    rhythm_all: list[str] = []
-    if len(cliche_all) >= (2 if en_words_all < 1500 else 3):
-        rhythm_all.append(f"{len(cliche_all)} AI clichés")
-    if opener_all >= 4 and (opener_all * 1000.0 / en_words_all) >= 2.5:
-        rhythm_all.append(f"{opener_all} formulaic openers ({opener_all * 1000.0 / en_words_all:.1f}/1k words)")
-    if emdash_all >= 5 and (emdash_all * 1000.0 / en_words_all) >= 3.0:
-        rhythm_all.append(f"{emdash_all} em-dashes ({emdash_all * 1000.0 / en_words_all:.1f}/1k words)")
+    cliche_all, opener_all = _AI_SLOP_EN_CLICHE_RE.findall(comb_prose_plain), len(_AI_SLOP_OPENER_RE.findall(comb_prose_plain))
+    dash_safe = re.sub(r"(?<=\d)\s*(?:%|\\\%|k|M|B)?\s*(?:--+|[\u2013\u2014])\s*(?=\d)", " ", _VERBATIM_ENV_RE.sub(" ", _CITE_REF_ALL_RE.sub(" ", comb_prose_tex)))
+    emdash_all = len(re.findall(r"(?<!-)-{3}(?!-)|—", dash_safe))
+    rhythm_all = [x for cond, x in ((len(cliche_all) >= (2 if en_words_all < 1500 else 3), f"{len(cliche_all)} AI clichés"), (opener_all >= 4 and (opener_all * 1000.0 / en_words_all) >= 2.5, f"{opener_all} formulaic openers ({opener_all * 1000.0 / en_words_all:.1f}/1k words)"), (emdash_all >= 5 and (emdash_all * 1000.0 / en_words_all) >= 3.0, f"{emdash_all} em-dashes ({emdash_all * 1000.0 / en_words_all:.1f}/1k words)")) if cond]
     if rhythm_all:
-        _emit(warnings, "NARR-AI-SLOP-RHYTHM", f"manuscript: AI-like prose rhythm ({', '.join(rhythm_all)}); vary sentence openings and strip formulaic transitions")
+        _emit(warnings, "NARR-AI-SLOP-RHYTHM", f"manuscript: AI-like prose rhythm ({', '.join(rhythm_all)}); vary openings/trim excess em-dashes (keep -- ranges and compound hyphens)")
+    if len(ing_hits := _ING_TAIL_RE.findall(comb_prose_plain)) >= 2:
+        _emit(warnings, "NARR-ING-TAIL", f"manuscript: {len(ing_hits)} trailing participial clauses (', demonstrating/highlighting/... that'); state the consequence in a direct finite verb")
+    if blog_hits := list(dict.fromkeys(m.group(0) for m in _BLOG_REG_RE.finditer(comb_prose_plain))):
+        _emit(warnings, "NARR-BLOG-REGISTER", f"manuscript: blog/lecture phrasing ({', '.join(blog_hits[:4])}); rewrite in direct academic prose")
+    if lim_m := re.search(r"\\section\*?(?:\[[^\]]*\])?\{[^}]*limitations[^}]*\}", combined_clean, re.I):
+        lim_tail = re.split(r"\\section\*?\b|\\appendix\b|\\bibliography\b|\\end\{document\}", combined_clean[lim_m.end() :], maxsplit=1)[0]
+        lim_w = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", latex_text.latex_to_text(latex_text.strip_cites(lim_tail))))
+        lim_subs = len(re.findall(r"\\paragraph\*?(?:\[[^\]]*\])?\{|\\noindent\s*\\textbf\{", lim_tail))
+        if lim_w > 300 and lim_subs >= 3:
+            _emit(warnings, "NARR-LIMIT-KNIFE", f"Limitations: {lim_w}w with {lim_subs} bold subheadings (>300w, >=3 subheadings); consolidate into 1-2 crisp scope paragraphs")
+    if rw_m := re.search(r"\\section\*?(?:\[[^\]]*\])?\{[^}]*related\s+work[^}]*\}", combined_clean, re.I):
+        rw_tail = re.split(r"\\section\*?\b|\\appendix\b|\\bibliography\b|\\end\{document\}", combined_clean[rw_m.end() :], maxsplit=1)[0]
+        rw_sents = [s.replace("_DOT_", ".") for s in re.split(r"(?<=[.!?])\s+", _ABBR_DOT_RE.sub(r"\1_DOT_ ", rw_tail))]
+        if bad_rw := [len(set(latex_text.cite_keys(s))) for s in rw_sents if len(set(latex_text.cite_keys(s))) >= 6]:
+            _emit(warnings, "NARR-CITE-LAUNDRY", f"Related Work: {len(bad_rw)} sentence(s) pack >=6 distinct citations (max {max(bad_rw)}); group prior work by mechanism instead of laundry-listing")
 
     # 5. Conclusion introducing new decimal numbers absent from body/tables/captions
     concl_m = _CONCLUSION_SEC_RE.search(main_body)
@@ -546,7 +568,117 @@ def check_narrative_texts(
             _emit(warnings, "TAB-OURS-FRAGMENTATION", f"{len(ours_variants)} distinct 'Ours' method variants across main tables ({', '.join(sorted(ours_variants)[:5])}); unify the method instead of splitting ad-hoc variants")
         if len(main_tables) >= 3 and not _ABLATION_CUE_RE.search(main_body):
             _emit(warnings, "TAB-NO-DEDICATED-ABLATION", f"manuscript has {len(main_tables)} main-body tables but no table or subsection clearly labeled as Ablation/Control; separate Main Results from Ablations explicitly")
+    _check_tables_and_parity(ordered_clean, len(main_body), lambda c, m: _emit(warnings, c, m))
     return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts)}
+
+
+def _extract_tab_body(tab_raw: str) -> str:
+    if not (m := re.search(r"\\begin\{(tabular\*?|tabularx|tabulary|longtable)\}", tab_raw)): return ""
+    env = m.group(1)
+    pos = latex_text._skip_args(tab_raw, latex_text._skip_options(tab_raw, m.end()), 2 if env in ("tabular*", "tabularx", "tabulary") else 1)
+    end_m = re.search(r"\\end\{" + re.escape(env) + r"\}", tab_raw[pos:])
+    return tab_raw[pos : pos + end_m.start()] if end_m else tab_raw[pos:]
+
+
+def _split_tab_hdr_body(tb: str) -> tuple[str, str]:
+    if m := re.search(r"\\midrule\b", tb): return tb[: m.start()], tb[m.end() :]
+    if (amp := tb.find("&")) >= 0 and (m := re.search(r"\\hline\b", tb[amp:])): return tb[: amp + m.start()], tb[amp + m.end() :]
+    return tb, ""
+
+
+def _tok_initials(tok: str) -> str:
+    parts = re.split(r"[-_]", tok)
+    return "".join(c for c in parts[0] if c.isupper()) + (f"-{parts[1]}" if len(parts) > 1 and parts[1].isdigit() else "")
+
+
+def _tok_in_blob(tok: str, blob: str) -> bool:
+    if re.search(rf"(?<![a-z0-9]){re.escape(tok.lower())}(?![a-z0-9])", blob.lower()): return True
+    init = _tok_initials(tok)
+    if len(init) >= 2 and re.search(rf"(?<![A-Za-z0-9]){re.escape(init)}(?![A-Za-z0-9])", blob): return True
+    p0 = re.split(r"[-_]", tok)[0]
+    return len(p0) >= 6 and bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(p0[:5])}(?![A-Za-z0-9])", blob, re.I))
+
+
+def _check_tables_and_parity(combined_clean: str, main_end: int, emit: Any) -> None:
+    """Advisory table hygiene (resizebox, slash-cram, undefined headers, sparse voids, boilerplate) & exhibit parity."""
+    title_toks = {t.lower() for m in re.finditer(r"\\(?:title|icmltitle)\{([^}]*)\}", combined_clean) for t in re.findall(r"[A-Za-z0-9-]+", m.group(1))}
+    rb_hits, slash_hits, undef_hits, parsed = [], [], [], []
+    cap_sents: dict[str, set[str]] = defaultdict(set)
+    tab_meta: dict[str, tuple[str, str, set[str]]] = {}
+    first_col_toks: set[str] = set()
+    for idx, tm in enumerate(_TABLE_SPAN_RE.finditer(combined_clean), 1):
+        tab_raw, in_main = tm.group(0), tm.start() < main_end
+        lbl = lm.group(1).strip() if (lm := re.search(r"\\label\{([^}]+)\}", tab_raw)) else f"table#{idx}"
+        cap_raw = caps[0][1] if (caps := _extract_captions(tab_raw)) else ""
+        cap_plain = latex_text.latex_to_text(latex_text.strip_cites(cap_raw))
+        tab_body = _extract_tab_body(tab_raw)
+        body_plain = latex_text.latex_to_text(latex_text.strip_cites(tab_body)) if tab_body else ""
+        parsed.append((tm.start(), lbl, in_main, tab_raw, cap_raw, cap_plain, tab_body))
+        if tab_body:
+            _, tb_data = _split_tab_hdr_body(tab_body)
+            for row in re.split(r"\\\\", tb_data):
+                if "&" in row and not re.match(r"^\s*\\multicolumn\b", row.strip()):
+                    first_col_toks.update(t.lower() for t in _BENCH_TOK_RE.findall(latex_text.latex_to_text(row.split("&", 1)[0])))
+        tab_meta[lbl] = (cap_plain, body_plain, set())
+    ignore_bench = _NON_BENCH_ALLOW | title_toks | first_col_toks
+    def _bench_in(s: str) -> list[str]:
+        return list(dict.fromkeys(t for t in _BENCH_TOK_RE.findall(s) if t.lower() not in ignore_bench and (not re.fullmatch(r"[A-Za-z]+-\d+[a-z]*", t) or re.fullmatch(r"[A-Z][A-Za-z]+-\d+", t))))
+    global_bench: dict[str, set[str]] = defaultdict(set)
+    for lbl, (cp, bp, _) in list(tab_meta.items()):
+        bt = set(_bench_in(bp))
+        tab_meta[lbl] = (cp, bp, bt)
+        for t in bt: global_bench[t.lower()].add(lbl)
+    for start_pos, lbl, in_main, tab_raw, cap_raw, cap_plain, tab_body in parsed:
+        for s in re.split(r"(?<=[.!?])\s+", _ABBR_DOT_RE.sub(r"\1_DOT_ ", cap_plain)):
+            if len(ns := re.sub(r"\s+", " ", s.replace("_DOT_", ".")).strip()) >= 40: cap_sents[ns].add(lbl)
+        if not tab_body: continue
+        tb_hdr, tb_data = _split_tab_hdr_body(tab_body)
+        hdr_rows = [r for r in re.split(r"\\\\", tb_hdr) if "&" in r]
+        data_rows = [r for r in re.split(r"\\\\", tb_data) if "&" in r and not re.match(r"^\s*\\multicolumn\b", r.strip())]
+        ncols = max((r.count("&") + 1 for r in (data_rows or hdr_rows)[:6]), default=0)
+        if (rb := re.search(r"\\resizebox\s*\{([^}]+)\}", tab_raw)) and "\\columnwidth" in rb.group(1) and ncols >= 6:
+            rb_hits.append((lbl, ncols))
+        sh = sum(1 for r in hdr_rows for c in r.split("&") if re.search(r"[A-Za-z0-9}\]]\s*/\s*[A-Za-z0-9\\$\[]", re.sub(r"\\\|[^|]+\\\|\s*/\s*\\\|[^|]+\\\||\b(?:ms|s|tok|MB|GB|samples|iter|px)/(?:img|s|step|token)\b|(?<![A-Za-z])[A-Za-z]/[A-Za-z](?![A-Za-z])", "", c, flags=re.I)))
+        sc = sum(1 for r in data_rows for c in r.split("&") if re.search(r"(?:\d+\.\d+|---|\d+\s*(?:%|\\\%|MB|GB|ms|s))\s*/\s*(?:[$+\-−\s]*\d+\.\d+|---|[$+\-−\s]*\d+\s*(?:%|\\\%|MB|GB|ms|s))", c))
+        if sh >= 2 or sc >= 4: slash_hits.append(f"{lbl} ({sh} hdr/{sc} cells)")
+        if in_main and (voids := sum(1 for r in data_rows for c in r.split("&") if re.fullmatch(r"(?:--|---|—|–|N/?A|\$[-−]\$|-)", re.sub(r"\\(?:toprule|midrule|bottomrule|hline|cmidrule(?:\([^)]*\))?\{[^}]*\}|cline\{[^}]*\}|textbf|textit|emph)\{?|\}|\s+", "", c), re.I))) >= 4:
+            emit("TAB-SPARSE-VOID", f"{lbl}: main-body table has {voids} missing (--/N/A) cells; keep Main Table to clean primary comparison and route sparse/incompatible regimes to Appendix")
+        hdr_blob = " ".join(hdr_rows + [r for r in re.split(r"\\\\", tb_data) if "\\multicolumn" in r and "\\textit" in r])
+        hdr_clean = re.sub(r"\\(?:textbf|textit|emph|text|mathrm|mathit|textsc|multicolumn\{[^}]*\}\{[^}]*\})|[$~{}]|\\(?:up|down)arrow", " ", hdr_blob)
+        prec_prose = _TABLE_SPAN_RE.sub(" ", combined_clean[:start_pos]) + "\n" + cap_plain
+        cap_inits = {_tok_initials(w).upper() for w in re.findall(r"\b[A-Za-z][A-Za-z0-9-]{3,}\b", cap_plain)}
+        cand_u = list(dict.fromkeys(m.group(0).strip("|") for m in re.finditer(r"\|[A-Z]{2,5}\||\b[A-Z][a-z]{2,8}/[A-Z][a-z]{2,8}\b|\b[A-Z]{2,6}(?:-\d+)?\b", hdr_clean)))
+        if undef := [t for t in cand_u if t.lower() not in _STD_HDR_ALLOW and t.lower() not in title_toks and t.upper() not in cap_inits and not _tok_in_blob(t, prec_prose)]:
+            undef_hits.append(f"{lbl}: {', '.join(undef[:4])}")
+        cp, bp, bt = tab_meta[lbl]
+        if len(bt) >= 2:
+            cap_no_xref = re.sub(r"\([^()]*\\ref\{[^}]+\}[^()]*\)", " ", cap_raw)
+            cap_txt = latex_text.latex_to_text(latex_text.strip_cites(cap_no_xref))
+            cap_b = [t for t in _bench_in(cap_txt) if not _tok_in_blob(t, bp) and not re.search(rf"\b{re.escape(t)}\s+(?:NLL|PPL|loss|tokens?|shards?|data(?:set)?|corpus|pretraining)\b", cap_txt, re.I)]
+            if cap_b: emit("PARITY-CAPTION-COL", f"{lbl}: caption names benchmark/task token(s) absent from table columns/rows: {', '.join(cap_b[:5])}")
+    if rb_hits:
+        sev = [f"{l} ({n} cols)" for l, n in rb_hits[:4]]
+        emit("TAB-RESIZEBOX-CRAM", f"{len(rb_hits)} table(s) cram >=6 cols into \\columnwidth via \\resizebox [severe \\columnwidth >=6 cols: {', '.join(sev)}]; keep Main Table clean (<=1 metric/cell) and route secondary columns to Appendix")
+    if slash_hits: emit("TAB-SLASH-CRAM", f"{len(slash_hits)} table(s) cram '/' multi-metrics ({', '.join(slash_hits[:5])}); keep Main Table <=1 metric/cell (no \\resizebox cramming) and route secondary metrics/SD/CI grids to Appendix")
+    if undef_hits: emit("TAB-HEADER-UNDEFINED", f"undefined non-standard table header abbreviation(s) ({'; '.join(undef_hits[:5])}); define concisely in table caption (exempt from CAPTION-DENSE) or preceding prose")
+    for sent, lbls in sorted(cap_sents.items()):
+        if len(lbls) >= 2: emit("TAB-CAPTION-BOILERPLATE", f"identical caption sentence repeated across {len(lbls)} tables ({', '.join(sorted(lbls)[:4])}): {sent[:75]}")
+    ms_plain = latex_text.latex_to_text(latex_text.strip_cites(combined_clean))
+    ms_tok_counts, ctx_bench = Counter(t.lower() for t in _BENCH_TOK_RE.findall(ms_plain)), {t.lower() for m in _BENCH_CTX_RE.finditer(ms_plain) for t in _bench_in(m.group(0))}
+    for sent in re.split(r"(?<=[.!?])\s+", _ABBR_DOT_RE.sub(r"\1_DOT_ ", _TABLE_SPAN_RE.sub(" ", combined_clean))):
+        trefs = list(dict.fromkeys(m.group(1).strip() for m in re.finditer(r"\b(?:Table|Tab\.?)\s*~?\\ref\{([^}]+)\}", sent, re.I)))
+        if len(trefs) != 1 or trefs[0] not in tab_meta: continue
+        tlbl = trefs[0]
+        par_m = re.search(rf"\([^()]*\\ref\{{{re.escape(tlbl)}\}}[^()]*\)", sent)
+        scope = par_m.group(0) if (par_m and re.sub(r"\([^()]*\)", "", sent).find(f"\\ref{{{tlbl}}}") < 0) else sent
+        _, bp, _ = tab_meta[tlbl]
+        if not bp: continue
+        scope_plain = latex_text.latex_to_text(latex_text.strip_cites(scope.replace("_DOT_", ".")))
+        s_bench, scope_cnt = _bench_in(scope_plain), Counter(t.lower() for t in _BENCH_TOK_RE.findall(scope_plain))
+        has_in_tab = any(_tok_in_blob(t, bp) for t in s_bench)
+        if missing := [t for t in s_bench if not _tok_in_blob(t, bp) and (t.lower() in global_bench or has_in_tab or (ms_tok_counts[t.lower()] > scope_cnt[t.lower()] and (t.lower() in ctx_bench or bool(_BENCH_LEX_RE.search(t)))))]:
+            where = [f"{t} (in {next(iter(sorted(global_bench[t.lower()])))})" if t.lower() in global_bench else f"{t} (nowhere in tables)" for t in missing[:4]]
+            emit("PARITY-PROSE-TABLE", f"prose citing Table~\\ref{{{tlbl}}} mentions benchmark(s) absent from that table: {', '.join(where)}")
 
 
 _COMMENT_ENV_RE = re.compile(r"\\begin\{comment\}.*?\\end\{comment\}", re.S)
@@ -580,7 +712,7 @@ def _expand_local_inputs(path: Path, seen: set[Path] | None = None, *, root_dir:
             return "\n" + _expand_local_inputs(cr, visited, root_dir=base_root) + "\n"
         return m.group(0)
 
-    expanded = re.sub(r"\\(?:input|include)\{([^}]+)\}", _repl, masked)
+    expanded = re.sub(r"\\(?:input|include)\s*\{([^}]+)\}", _repl, masked)
     for idx, blk in enumerate(saved_verbs):
         expanded = expanded.replace(f"\x00VERB{idx}\x00", blk)
     return expanded
@@ -595,49 +727,31 @@ def _is_standalone_tikz(raw: str) -> bool:
 
 def check_paper_dir(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     texs = sorted(p for p in paper_dir.rglob("*.tex") if not (_EXCLUDED_SCAN_DIRS & set(p.relative_to(paper_dir).parts)))
-    cfg_main = str((cfg or {}).get("main_tex") or "").strip()
-    root_texs: list[Path] = []
-    if cfg_main and (paper_dir / cfg_main).is_file():
-        root_texs = [paper_dir / cfg_main]
+    cfg_main = str((cfg or {}).get("main_tex") or (cfg or {}).get("main") or "").strip()
+    root_texs = [paper_dir / cfg_main] if (cfg_main and (paper_dir / cfg_main).is_file()) else []
     def _top_roots(allow_zh: bool) -> list[Path]:
-        cands: list[tuple[int, int, str, Path]] = []
+        cands = []
         for p in sorted(paper_dir.glob("*.tex")):
-            if not allow_zh and p.name.endswith("_zh.tex"):
-                continue
+            if not allow_zh and p.name.endswith("_zh.tex"): continue
             txt = p.read_text(encoding="utf-8-sig", errors="replace")
-            if _is_standalone_tikz(txt):
-                continue
-            has_doc = "\\begin{document}" in txt
-            has_inp = bool(re.search(r"\\(?:input|include)\{", txt))
-            if not (has_doc or has_inp):
-                continue
-            pref = 0 if p.stem.lower() in {"main", "paper", "manuscript"} else 1
-            cands.append((0 if has_doc else 1, pref, p.name, p))
-        cands.sort()
-        return [item[3] for item in cands]
-
+            if _is_standalone_tikz(txt): continue
+            has_doc, has_inp = "\\begin{document}" in txt, bool(re.search(r"\\(?:input|include)\s*\{", txt))
+            if has_doc or has_inp:
+                cands.append((0 if has_doc else 1, 0 if p.stem.lower() in {"main", "paper", "manuscript"} else 1, p.name, p))
+        return [item[3] for item in sorted(cands)]
     if not root_texs:
         root_texs = _top_roots(allow_zh=False) or _top_roots(allow_zh=True)
     if root_texs:
-        explicit_main = bool(cfg_main and (paper_dir / cfg_main).is_file())
         seen: set[Path] = set()
-        expanded = _expand_local_inputs(root_texs[0], seen, root_dir=paper_dir)
-        pairs = [(root_texs[0].relative_to(paper_dir).as_posix(), expanded)]
-        if not explicit_main and len(seen) <= 1:
+        pairs = [(root_texs[0].relative_to(paper_dir).as_posix(), _expand_local_inputs(root_texs[0], seen, root_dir=paper_dir))]
+        if not (cfg_main and (paper_dir / cfg_main).is_file()) and len(seen) <= 1:
             for p in texs:
-                rel_parts = p.relative_to(paper_dir).parts
-                if p.resolve() in seen or p.name.endswith("_zh.tex") or "sections_zh" in rel_parts:
-                    continue
+                if p.resolve() in seen or p.name.endswith("_zh.tex") or "sections_zh" in p.relative_to(paper_dir).parts: continue
                 txt = p.read_text(encoding="utf-8-sig", errors="replace")
                 if "\\begin{document}" not in txt and not _is_standalone_tikz(txt):
                     pairs.append((p.relative_to(paper_dir).as_posix(), txt))
         return check_narrative_texts(pairs, cfg=cfg)
-    pairs = []
-    for p in texs:
-        txt = p.read_text(encoding="utf-8-sig", errors="replace")
-        if not _is_standalone_tikz(txt):
-            pairs.append((p.relative_to(paper_dir).as_posix(), txt))
-    return check_narrative_texts(pairs, cfg=cfg)
+    return check_narrative_texts([(p.relative_to(paper_dir).as_posix(), txt) for p in texs if not _is_standalone_tikz(txt := p.read_text(encoding="utf-8-sig", errors="replace"))], cfg=cfg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -646,16 +760,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     cfg_p = args.paper_dir / "paper_gate.json"
-    cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig")) if cfg_p.is_file() else {}
-    res = check_paper_dir(args.paper_dir, cfg=cfg)
+    res = check_paper_dir(args.paper_dir, cfg=json.loads(cfg_p.read_text(encoding="utf-8-sig")) if cfg_p.is_file() else {})
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         print(f"NARRATIVE_CHECKS {'PASS' if not res['errors'] else 'FAIL'}: files={res['checked_files']} errors={len(res['errors'])} warnings={len(res['warnings'])}")
-        for e in res["errors"]:
-            print(f"  - [ERROR] {e}")
-        for w in res["warnings"]:
-            print(f"  - [WARN]  {w}")
+        for e in res["errors"]: print(f"  - [ERROR] {e}")
+        for w in res["warnings"]: print(f"  - [WARN]  {w}")
     return 1 if res["errors"] else 0
 
 
