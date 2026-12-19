@@ -1,7 +1,7 @@
 # RDS Slash Commands
 
-Human-invoked prompt shortcuts (`disable-model-invocation: true`, zero always-on context cost).
-Dispatched on leading `/<name>` by `scripts/skill_router.py` across Antigravity, Claude Code, and Codex CLI, and mirrored to `~/.claude/commands/` and `~/.codex/prompts/` by `python scripts/sync_skills.py sync-commands`.
+Human-invoked prompt shortcuts (`disable-model-invocation: true`: zero always-on context cost on Claude Code and Codex CLI; standard 1-line skill-menu metadata in Antigravity `/` autocomplete).
+Dispatched on leading `/<name>` by `scripts/skill_router.py` across Antigravity, Claude Code, and Codex CLI, and mirrored to `~/.claude/commands/`, `~/.codex/prompts/`, and `~/.gemini/config/skills/<name>/SKILL.md` (Antigravity `/` menu) by `python scripts/sync_skills.py sync-commands`.
 
 | Command | Purpose |
 | :--- | :--- |

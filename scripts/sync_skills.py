@@ -390,7 +390,7 @@ def install_hook(repo: Path = REPO) -> int:
 
 
 def sync_commands_cli(repo: Path = REPO, *, home: Path | None = None) -> int:
-    """Mirror `commands/*.md` into active agent command dirs (`~/.claude/commands`, `~/.codex/prompts`)."""
+    """Mirror `commands/*.md` into active agent command/skill dirs (`~/.claude/commands`, `~/.codex/prompts`, `~/.gemini/config/skills`)."""
     scripts_dir = str(repo / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)

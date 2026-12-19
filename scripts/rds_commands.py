@@ -435,7 +435,7 @@ def validate_commands(repo_root: Path = REPO_ROOT) -> list[str]:
 
 
 _SYNC_REEXPORTS: frozenset[str] = frozenset({
-    "SYNC_CLIENT_TARGETS", "MANIFEST_FILENAME", "LOCK_FILENAME", "MANIFEST_SCHEMA_VERSION",
+    "SYNC_CLIENT_TARGETS", "SYNC_SKILL_DIR_TARGETS", "MANIFEST_FILENAME", "LOCK_FILENAME", "MANIFEST_SCHEMA_VERSION",
     "plan_command_sync", "sync_commands", "commands_status",
     "_exclusive_write_new", "_write_temp_atomic_replace", "_verify_live_target",
     "_atomic_replace_checked", "_checked_unlink", "_scan_target_index", "_read_manifest",

@@ -16,8 +16,10 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 if __package__:
+    from . import rds_command_skill_sync as _sk
     from . import rds_commands as _rc
 else:
+    import rds_command_skill_sync as _sk  # type: ignore[no-redef]
     import rds_commands as _rc  # type: ignore[no-redef]
 
 MANIFEST_FILENAME = ".rds-commands-manifest.json"
@@ -25,8 +27,10 @@ LOCK_FILENAME = ".rds-commands.lock"
 MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_MAX_BYTES = 65_536
 SYNC_CLIENT_TARGETS: tuple[tuple[str, str], ...] = ((".claude", "commands"), (".codex", "prompts"))
+SYNC_SKILL_DIR_TARGETS: tuple[tuple[str, str], ...] = ((".gemini/config", "skills"),)
 
 _MANIFEST_KEY_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\.md$")
+_SKILL_MANIFEST_KEY_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}/SKILL\.md$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -45,9 +49,9 @@ def _is_reparse_or_link(p: Path) -> bool:
 def _lstat_id_nlink(p: Path) -> tuple[tuple[int, int] | None, int]:
     try:
         st = os.lstat(p)
+        return ((int(st.st_dev), int(st.st_ino)) if st.st_ino else None), int(getattr(st, "st_nlink", 1) or 0)
     except OSError:
         return None, 0
-    return ((int(st.st_dev), int(st.st_ino)) if st.st_ino else None), int(getattr(st, "st_nlink", 1) or 0)
 
 
 def _file_identity(p: Path) -> tuple[int, int] | None:
@@ -71,7 +75,7 @@ def _write_all_fd(fd: int, data: bytes) -> bool:
 
 
 def _inspect_target_dir(base: Path, parent_rel: str, sub: str) -> tuple[str, Path]:
-    """Inspect `<base>/<parent_rel>/<sub>` without following symlinks or Windows junctions."""
+    """Inspect `<base>/<parent_rel>/<sub>` component-by-component without following symlinks or junctions."""
     def _dstate(p: Path) -> str:
         try:
             st = os.lstat(p)
@@ -81,10 +85,11 @@ def _inspect_target_dir(base: Path, parent_rel: str, sub: str) -> tuple[str, Pat
             return "conflict"
         return "conflict" if (_is_reparse_st(st) or not stat.S_ISDIR(st.st_mode)) else "ok"
 
-    parent, tdir = base / parent_rel, base / parent_rel / sub
-    ps = _dstate(parent)
-    if ps != "ok":
-        return ("absent" if ps == "missing" else "conflict"), tdir
+    cur, tdir = base, base / Path(parent_rel) / sub
+    for part in Path(parent_rel).parts:
+        cur = cur / part
+        if (ps := _dstate(cur)) != "ok":
+            return ("absent" if ps == "missing" else "conflict"), tdir
     ts = _dstate(tdir)
     return ("ready_missing" if ts == "missing" else ("ready" if ts == "ok" else "conflict")), tdir
 
@@ -99,46 +104,54 @@ def _strict_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
-def _read_manifest(tdir: Path) -> tuple[dict[str, str], str | None]:
+def _read_manifest_with_meta(
+    tdir: Path, *, layout: str = "flat",
+) -> tuple[dict[str, str], tuple[tuple[int, int] | None, str] | None, str | None]:
     mpath = tdir / MANIFEST_FILENAME
     try:
         mst = os.lstat(mpath)
     except FileNotFoundError:
-        return {}, None
+        return {}, None, None
     except OSError as exc:
-        return {}, f"unreadable manifest: {exc}"
+        return {}, None, f"unreadable manifest: {exc}"
     if _is_reparse_st(mst) or not stat.S_ISREG(mst.st_mode) or int(getattr(mst, "st_nlink", 1) or 0) > 1:
-        return {}, "manifest path is a symlink, junction, hardlink, or non-regular file"
+        return {}, None, "manifest path is a symlink, junction, hardlink, or non-regular file"
     if mst.st_size > MANIFEST_MAX_BYTES:
-        return {}, f"manifest exceeds {MANIFEST_MAX_BYTES} bytes"
+        return {}, None, f"manifest exceeds {MANIFEST_MAX_BYTES} bytes"
     try:
         raw_bytes = mpath.read_bytes()
         if len(raw_bytes) > MANIFEST_MAX_BYTES:
-            return {}, f"manifest exceeds {MANIFEST_MAX_BYTES} bytes"
-        data = json.loads(raw_bytes.decode("utf-8-sig"), object_pairs_hook=_strict_json_pairs)
+            return {}, None, f"manifest exceeds {MANIFEST_MAX_BYTES} bytes"
+        raw_text = raw_bytes.decode("utf-8-sig")
+        data = json.loads(raw_text, object_pairs_hook=_strict_json_pairs)
         resolved_tdir = tdir.resolve()
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        return {}, f"malformed manifest JSON: {exc}"
+        return {}, None, f"malformed manifest JSON: {exc}"
     if (
         not isinstance(data, dict) or set(data.keys()) != {"schema", "files"}
         or type(data["schema"]) is not int or data["schema"] != MANIFEST_SCHEMA_VERSION
         or not isinstance(data["files"], dict)
     ):
-        return {}, "invalid manifest schema"
+        return {}, None, "invalid manifest schema"
     files: dict[str, str] = {}
+    key_re = _SKILL_MANIFEST_KEY_RE if layout == "skill_dir" else _MANIFEST_KEY_RE
     for k, v in data["files"].items():
-        if not isinstance(k, str) or not _MANIFEST_KEY_RE.fullmatch(k) or k[:-3] in _rc._WINDOWS_RESERVED_STEMS:
-            return {}, f"invalid manifest entry: {k!r}"
+        stem = k.split("/", 1)[0] if layout == "skill_dir" else k[:-3]
+        if not isinstance(k, str) or not key_re.fullmatch(k) or stem in _rc._WINDOWS_RESERVED_STEMS:
+            return {}, None, f"invalid manifest entry: {k!r}"
         if not isinstance(v, str) or not _SHA256_HEX_RE.fullmatch(v):
-            return {}, f"invalid manifest sha256 for {k!r}"
-        cand = resolved_tdir / k
-        try:
-            if cand.parent != resolved_tdir or cand.relative_to(resolved_tdir) != Path(k):
-                return {}, f"manifest entry escapes target dir: {k!r}"
-        except ValueError:
-            return {}, f"manifest entry escapes target dir: {k!r}"
+            return {}, None, f"invalid manifest sha256 for {k!r}"
+        cand, expected_parent = resolved_tdir / k, (resolved_tdir / stem if layout == "skill_dir" else resolved_tdir)
+        if cand.parent != expected_parent or not cand.is_relative_to(resolved_tdir) or cand.relative_to(resolved_tdir) != Path(k):
+            return {}, None, f"manifest entry escapes target dir: {k!r}"
         files[k] = v
-    return files, None
+    ident = (int(mst.st_dev), int(mst.st_ino)) if mst.st_ino else None
+    return files, (ident, _rc._sha256_lf(raw_text)), None
+
+
+def _read_manifest(tdir: Path, *, layout: str = "flat") -> tuple[dict[str, str], str | None]:
+    files, _, err = _read_manifest_with_meta(tdir, layout=layout)
+    return files, err
 
 
 def _scan_target_index(tdir: Path) -> tuple[dict[str, Path], dict[tuple[int, int], list[Path]], set[tuple[int, int]]]:
@@ -173,11 +186,8 @@ def _resolve_target_entry(
         return probe, None, 0
     ident = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
     nlink = int(getattr(st, "st_nlink", 1) or 0)
-    if ident is not None and ident in by_id:
-        for cand in by_id[ident]:
-            if cand.name.lower() == fname.lower():
-                return cand, ident, nlink
-    return probe, ident, nlink
+    match = next((c for c in by_id.get(ident, ()) if c.name.lower() == fname.lower()), None) if ident is not None else None
+    return (match or probe), ident, nlink
 
 
 def _read_disk_sha(disk_p: Path, ident: tuple[int, int] | None, nlink: int, multi_ids: set[tuple[int, int]]) -> str | None:
@@ -191,42 +201,31 @@ def _read_disk_sha(disk_p: Path, ident: tuple[int, int] | None, nlink: int, mult
 
 def _plan_single_target(
     base: Path, parent_rel: str, sub: str, cmds: dict[str, dict[str, object]],
-    rendered: dict[str, str], expected_sha: dict[str, str],
+    rendered: dict[str, str], expected_sha: dict[str, str], *, layout: str = "flat",
 ) -> dict[str, object] | None:
     state, tdir = _inspect_target_dir(base, parent_rel, sub)
     if state == "absent":
         return None
     plan: dict[str, object] = {
-        "parent_rel": parent_rel, "sub": sub, "dir": tdir, "dir_state": state, "manifest": {}, "manifest_meta": None,
+        "parent_rel": parent_rel, "sub": sub, "layout": layout, "dir": tdir, "dir_state": state, "manifest": {}, "manifest_meta": None,
         "writes": [], "updates": [], "unchanged": [], "removes": [], "prune_manifest": [], "conflicts": [],
     }
     if state == "conflict":
         plan["conflicts"] = [f"unsafe target directory (symlink/junction/non-dir): {tdir}"]
         return plan
-    manifest, mf_err = _read_manifest(tdir) if state == "ready" else ({}, None)
+    manifest, mf_meta, mf_err = _read_manifest_with_meta(tdir, layout=layout) if state == "ready" else ({}, None, None)
     if mf_err:
         plan["conflicts"] = [f"{tdir / MANIFEST_FILENAME}: {mf_err}"]
         return plan
-    plan["manifest"] = dict(manifest)
-    if state == "ready":
-        mpath = tdir / MANIFEST_FILENAME
-        try:
-            os.lstat(mpath)
-        except FileNotFoundError:
-            plan["manifest_meta"] = None
-        except OSError as exc:
-            plan["conflicts"] = [f"{mpath}: {exc}"]
-            return plan
-        else:
-            try:
-                plan["manifest_meta"] = (_file_identity(mpath), _rc._sha256_lf(mpath.read_text(encoding="utf-8-sig")))
-            except (OSError, UnicodeError) as exc:
-                plan["conflicts"] = [f"{mpath}: {exc}"]
-                return plan
+    plan["manifest"], plan["manifest_meta"] = dict(manifest), mf_meta
     try:
         by_name, by_id, multi_ids = _scan_target_index(tdir) if state == "ready" else ({}, {}, set())
     except OSError as exc:
         plan["conflicts"] = [f"unreadable target directory {tdir}: {exc}"]
+        return plan
+
+    if layout == "skill_dir":
+        _sk.plan_skill_dir_entries(tdir, cmds, rendered, expected_sha, manifest, by_name, by_id, plan, sys.modules[__name__], base=base)
         return plan
 
     mf_by_name = {k: (k, v) for k, v in manifest.items()}
@@ -284,7 +283,8 @@ def plan_command_sync(repo_root: Path = _rc.REPO_ROOT, *, home: Path | None = No
     rendered = {n: _rc.render_canonical_command(c) for n, c in sorted(cmds.items())}
     expected_sha = {n: _rc._sha256_lf(t) for n, t in rendered.items()}
     base = home or Path.home()
-    targets = [tp for pr, sub in SYNC_CLIENT_TARGETS if (tp := _plan_single_target(base, pr, sub, cmds, rendered, expected_sha)) is not None]
+    specs = [(*t, "flat") for t in SYNC_CLIENT_TARGETS] + [(*t, "skill_dir") for t in SYNC_SKILL_DIR_TARGETS]
+    targets = [tp for pr, sub, lay in specs if (tp := _plan_single_target(base, pr, sub, cmds, rendered, expected_sha, layout=lay)) is not None]
     return {"source_state": "ok", "source_errors": [], "commands": cmds, "rendered": rendered, "expected_sha": expected_sha, "targets": targets}
 
 
@@ -376,15 +376,14 @@ def _verify_live_target(dest: Path, expected_ident: tuple[int, int] | None, expe
         st = os.lstat(dest)
     except OSError:
         return False
-    if _is_reparse_st(st) or not stat.S_ISREG(st.st_mode) or int(getattr(st, "st_nlink", 1) or 0) > 1:
-        return False
-    live_ident = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
-    if expected_ident is not None and live_ident != expected_ident:
-        return False
-    try:
-        return _rc._sha256_lf(dest.read_text(encoding="utf-8-sig")) == expected_sha
-    except (OSError, UnicodeError):
-        return False
+    if not _is_reparse_st(st) and stat.S_ISREG(st.st_mode) and int(getattr(st, "st_nlink", 1) or 0) <= 1:
+        live_ident = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
+        if expected_ident is None or live_ident == expected_ident:
+            try:
+                return _rc._sha256_lf(dest.read_text(encoding="utf-8-sig")) == expected_sha
+            except (OSError, UnicodeError):
+                return False
+    return False
 
 
 def _atomic_replace_checked(
@@ -392,6 +391,14 @@ def _atomic_replace_checked(
 ) -> bool:
     """Write temp file first, then re-verify live target immediately before `os.replace()`."""
     return _write_temp_atomic_replace(tdir, dest, content, pre_replace=lambda: _verify_live_target(dest, expected_ident, expected_rec_sha))
+
+
+def _snapshot_verified_bytes(path: Path, expected_sha: str) -> bytes | None:
+    try:
+        raw = path.read_bytes()
+        return raw if _rc._sha256_lf(raw.decode("utf-8-sig")) == expected_sha else None
+    except (OSError, UnicodeError):
+        return None
 
 
 def _checked_unlink(dest: Path, expected_ident: tuple[int, int] | None, expected_rec_sha: str) -> bool:
@@ -404,43 +411,53 @@ def _checked_unlink(dest: Path, expected_ident: tuple[int, int] | None, expected
     return False
 
 
-def _snapshot_verified_bytes(path: Path, expected_sha: str) -> bytes | None:
-    try:
-        raw = path.read_bytes()
-        return raw if _rc._sha256_lf(raw.decode("utf-8-sig")) == expected_sha else None
-    except (OSError, UnicodeError):
-        return None
-
-
-def _apply_locked_target(tdir: Path, tp: dict[str, object]) -> tuple[list[str], list[str], list[str], list[str]]:
+def _apply_locked_target(
+    tdir: Path, tp: dict[str, object], *, dir_ident: tuple[int, int] | None = None,
+) -> tuple[list[str], list[str], list[str], list[str]]:
     w_out, u_out, r_out, c_out = [], [], [], list(tp["conflicts"])
     new_mf: dict[str, str] = dict(tp["manifest"])
     created_new, updated_old, removed_old = [], [], []
+    is_skill, mod = str(tp.get("layout") or "flat") == "skill_dir", sys.modules[__name__]
+    key_for = (lambda n: f"{n}/SKILL.md") if is_skill else (lambda n: f"{n}.md")
+    tdir_ok = lambda: dir_ident is None or (not _is_reparse_or_link(tdir) and _file_identity(tdir) == dir_ident)
     for name, dest, content, sha in tp["writes"]:
-        if _exclusive_write_new(dest, content):
-            new_mf[f"{name}.md"] = sha
+        ok = _sk.write_skill_entry(tdir, dir_ident, dest, content, mod) if is_skill else (tdir_ok() and _exclusive_write_new(dest, content))
+        if ok:
+            new_mf[key_for(name)] = sha
             created_new.append((dest, _file_identity(dest), sha))
             w_out.append(str(dest))
         else:
             c_out.append(str(dest))
     for name, dest, mf_key, ident, rec_sha, content, sha in tp["updates"]:
-        orig = _snapshot_verified_bytes(dest, rec_sha)
-        if orig is not None and _atomic_replace_checked(tdir, dest, ident, rec_sha, content):
+        orig = _snapshot_verified_bytes(dest, rec_sha) if (tdir_ok() and ((not is_skill) or _sk.is_real_dir(dest.parent, _is_reparse_st))) else None
+        orig_mode = (stat.S_IMODE(os.lstat(dest).st_mode) if orig is not None else None)
+        ok = orig is not None and (_sk.replace_skill_entry(tdir, dir_ident, dest, ident, rec_sha, content, mod) if is_skill else _write_temp_atomic_replace(tdir, dest, content, pre_replace=lambda d=dest, i=ident, s=rec_sha: tdir_ok() and _verify_live_target(d, i, s)))
+        if ok:
             new_mf.pop(mf_key, None)
-            new_mf[f"{name}.md"] = sha
-            updated_old.append((dest, _file_identity(dest), sha, orig))
+            new_mf[key_for(name)] = sha
+            updated_old.append((dest, _file_identity(dest), sha, orig, orig_mode))
             w_out.append(str(dest))
         else:
             c_out.append(str(dest))
     for name, dest, mf_key, sha in tp["unchanged"]:
+        if new_mf.get(key_for(name)) != sha and (not tdir_ok() or not _verify_live_target(dest, None, sha)):
+            c_out.append(str(dest))
+            continue
         new_mf.pop(mf_key, None)
-        new_mf[f"{name}.md"] = sha
+        new_mf[key_for(name)] = sha
         u_out.append(str(dest))
     for mf_key, disk_p, ident, rec_sha in tp["removes"]:
-        orig = _snapshot_verified_bytes(disk_p, rec_sha)
-        if orig is not None and _checked_unlink(disk_p, ident, rec_sha):
+        orig = _snapshot_verified_bytes(disk_p, rec_sha) if (tdir_ok() and ((not is_skill) or _sk.is_real_dir(disk_p.parent, _is_reparse_st))) else None
+        if is_skill and orig is not None:
+            ok, drm, pid, dmode, fmode = _sk.remove_skill_entry(tdir, dir_ident, disk_p, ident, rec_sha, mod)
+        elif orig is not None and tdir_ok():
+            fmode = stat.S_IMODE(os.lstat(disk_p).st_mode)
+            ok, drm, pid, dmode = _checked_unlink(disk_p, ident, rec_sha), False, None, None
+        else:
+            ok, drm, pid, dmode, fmode = False, False, None, None, None
+        if ok:
             new_mf.pop(mf_key, None)
-            removed_old.append((disk_p, orig))
+            removed_old.append((disk_p, orig, drm, pid, dmode, fmode))
             r_out.append(str(disk_p))
         else:
             c_out.append(str(disk_p))
@@ -448,26 +465,21 @@ def _apply_locked_target(tdir: Path, tp: dict[str, object]) -> tuple[list[str], 
         new_mf.pop(mf_key, None)
     if new_mf != tp["manifest"]:
         mpath, mf_meta = tdir / MANIFEST_FILENAME, tp.get("manifest_meta")
-        if new_mf:
+        if not tdir_ok():
+            commit_ok = False
+        elif new_mf:
             mbody = json.dumps({"schema": MANIFEST_SCHEMA_VERSION, "files": dict(sorted(new_mf.items()))}, indent=2) + "\n"
-            if mf_meta is None:
-                commit_ok = _exclusive_write_new(mpath, mbody)
-            else:
-                commit_ok = _atomic_replace_checked(tdir, mpath, mf_meta[0], mf_meta[1], mbody)
+            commit_ok = (
+                len(mbody.encode("utf-8")) <= MANIFEST_MAX_BYTES
+                and (_exclusive_write_new(mpath, mbody) if mf_meta is None else _write_temp_atomic_replace(tdir, mpath, mbody, pre_replace=lambda: tdir_ok() and _verify_live_target(mpath, mf_meta[0], mf_meta[1])))
+            )
         elif mf_meta is not None:
             commit_ok = _checked_unlink(mpath, mf_meta[0], mf_meta[1])
         else:
             commit_ok = not mpath.exists() and not _is_reparse_or_link(mpath)
         if not commit_ok:
             c_out.append(str(mpath))
-            rb_w, rb_r = set(), set()
-            for d, ident, sha in created_new:
-                (rb_w.add(str(d)) if _checked_unlink(d, ident, sha) else c_out.append(f"rollback_failed: {d}"))
-            for d, pid, nsha, orig in updated_old:
-                (rb_w.add(str(d)) if _atomic_replace_checked(tdir, d, pid, nsha, orig) else c_out.append(f"rollback_failed: {d}"))
-            for p, orig in removed_old:
-                (rb_r.add(str(p)) if _exclusive_write_new(p, orig) else c_out.append(f"rollback_failed: {p}"))
-            w_out, r_out = [w for w in w_out if w not in rb_w], [r for r in r_out if r not in rb_r]
+            w_out, r_out = _sk.rollback_locked_target(tdir, dir_ident, is_skill, created_new, updated_old, removed_old, w_out, r_out, c_out, mod)
     return w_out, u_out, r_out, c_out
 
 
@@ -475,10 +487,7 @@ def sync_commands(repo_root: Path = _rc.REPO_ROOT, *, home: Path | None = None, 
     """Execute the validated sync plan under per-dir lock with exclusive creation and re-verified atomic replacement."""
     plan = plan_command_sync(repo_root, home=home)
     if plan["source_state"] != "ok":
-        return {
-            "source_state": plan["source_state"], "source_errors": list(plan["source_errors"]),
-            "targets": [], "commands": [], "written": [], "unchanged": [], "removed": [], "conflicts": [],
-        }
+        return {"source_state": plan["source_state"], "source_errors": list(plan["source_errors"]), "targets": [], "commands": [], "written": [], "unchanged": [], "removed": [], "conflicts": []}
     cmds, rendered, expected_sha, base = plan["commands"], plan["rendered"], plan["expected_sha"], home or Path.home()
     written, unchanged, removed, conflicts, target_dirs = [], [], [], [], []
     for tp0 in plan["targets"]:
@@ -497,23 +506,25 @@ def sync_commands(repo_root: Path = _rc.REPO_ROOT, *, home: Path | None = None, 
             continue
         try:
             if tp0["dir_state"] == "ready_missing":
-                if _inspect_target_dir(base, str(tp0["parent_rel"]), str(tp0["sub"]))[0] == "conflict":
+                cur_st = _inspect_target_dir(base, str(tp0["parent_rel"]), str(tp0["sub"]))[0]
+                if cur_st == "conflict":
                     conflicts.append(f"unsafe target directory (symlink/junction/non-dir): {tdir}")
                     continue
-                tdir.mkdir(parents=True, exist_ok=True)
+                if cur_st == "absent":
+                    continue
+                if cur_st == "ready_missing":
+                    tdir.mkdir(parents=False, exist_ok=True)
             with _target_dir_lock(tdir):
-                tp = _plan_single_target(base, str(tp0["parent_rel"]), str(tp0["sub"]), cmds, rendered, expected_sha)
+                dir_ident = _file_identity(tdir)
+                tp = _plan_single_target(base, str(tp0["parent_rel"]), str(tp0["sub"]), cmds, rendered, expected_sha, layout=str(tp0.get("layout") or "flat"))
                 if tp is None or tp["dir_state"] == "conflict":
                     conflicts.extend(tp["conflicts"] if tp else [f"target vanished: {tdir}"])
                     continue
-                w, u, r, c = _apply_locked_target(tdir, tp)
+                w, u, r, c = _apply_locked_target(tdir, tp, dir_ident=dir_ident)
                 written, unchanged, removed, conflicts = written + w, unchanged + u, removed + r, conflicts + c
         except OSError as exc:
             conflicts.append(f"{tdir}: {exc}")
-    return {
-        "source_state": "ok", "source_errors": [], "targets": target_dirs, "commands": sorted(cmds.keys()),
-        "written": written, "unchanged": unchanged, "removed": removed, "conflicts": conflicts,
-    }
+    return {"source_state": "ok", "source_errors": [], "targets": target_dirs, "commands": sorted(cmds.keys()), "written": written, "unchanged": unchanged, "removed": removed, "conflicts": conflicts}
 
 
 def commands_status(repo_root: Path = _rc.REPO_ROOT, *, home: Path | None = None) -> tuple[list[str], int]:
@@ -523,17 +534,17 @@ def commands_status(repo_root: Path = _rc.REPO_ROOT, *, home: Path | None = None
         return [f"BAD cmds  source {plan['source_state']}: {e}" for e in plan["source_errors"]], len(plan["source_errors"])
     cmds, lines, bad = plan["commands"], [], 0
     for tp in plan["targets"]:
-        tdir, mf = tp["dir"], tp["manifest"]
-        mf_drifted = [n for n, _, k, sha in tp["unchanged"] if k != f"{n}.md" or mf.get(k) != sha]
-        missing = [n for n, *_ in tp["writes"]]
-        drifted = sorted([n for n, *_ in tp["updates"]] + mf_drifted)
-        stale = [Path(k).stem for k, *_ in tp["removes"]] + [Path(k).stem for k in tp["prune_manifest"]]
-        n_conf = len(tp["conflicts"])
-        probs = len(missing) + len(drifted) + len(stale) + n_conf
+        tdir, mf, is_sk = tp["dir"], tp["manifest"], str(tp.get("layout") or "flat") == "skill_dir"
+        exp_key = (lambda n: f"{n}/SKILL.md") if is_sk else (lambda n: f"{n}.md")
+        key_stem = (lambda k: k.split("/", 1)[0]) if is_sk else (lambda k: Path(k).stem)
+        mf_drifted = [n for n, _, k, sha in tp["unchanged"] if k != exp_key(n) or mf.get(k) != sha]
+        missing, drifted = [n for n, *_ in tp["writes"]], sorted([n for n, *_ in tp["updates"]] + mf_drifted)
+        stale = [key_stem(k) for k, *_ in tp["removes"]] + [key_stem(k) for k in tp["prune_manifest"]]
+        probs = len(missing) + len(drifted) + len(stale) + len(tp["conflicts"])
         bad += probs
         if probs == 0:
             lines.append(f"OK  cmds  {len(cmds):2d} synced   {tdir}")
         else:
-            parts = [p for p in (f"missing={','.join(missing)}" if missing else "", f"drifted={','.join(drifted)}" if drifted else "", f"stale={','.join(stale)}" if stale else "", f"conflict={n_conf}" if n_conf else "") if p]
+            parts = [p for p in (f"missing={','.join(missing)}" if missing else "", f"drifted={','.join(drifted)}" if drifted else "", f"stale={','.join(stale)}" if stale else "", f"conflict={len(tp['conflicts'])}" if tp["conflicts"] else "") if p]
             lines.append(f"BAD cmds  {', '.join(parts)} (run `python scripts/sync_skills.py sync-commands`)  {tdir}")
     return lines, bad
