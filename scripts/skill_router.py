@@ -520,18 +520,43 @@ def _build_hook_parts(
     updates_files: list[Path] | None = None,
     commands_dir: Path | None = None,
     turn_id: str = "",
+    invocation_num: int | None = None,
     _from_cli: bool = False,
 ) -> tuple[str, str]:
     cfile, prev_cache = _load_router_cache(cwd, session_id)
-    new_cache = dict(prev_cache)
-
     prompt_norm = (prompt or "").strip()
     prompt_sig = hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:16] if prompt_norm else ""
+    prompt_eq = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
+    prev_tid = str(prev_cache.get("turn_id") or "")
+    explicit_turn_changed = bool(turn_id and prev_tid and turn_id != prev_tid)
+    has_inv = type(invocation_num) is int and invocation_num >= 0
+    prev_inv = prev_cache.get("last_inv_num")
+    inv_reset_new_turn = bool(
+        has_inv and invocation_num == 0 and isinstance(prev_inv, int) and prev_inv > 0
+        and not (turn_id and prev_tid and turn_id == prev_tid)
+    )
+    # Antigravity PreInvocation fires before every follow-up model call after tool results (`invocationNum >= 1`).
+    # Debounce only within an established session on unchanged/empty prompt; rearm watermark if post-compact tokens fell below threshold.
+    if has_inv and invocation_num > 0 and session_id and (prompt_eq or not prompt_norm) and not explicit_turn_changed:
+        new_deb = dict(prev_cache)
+        new_deb["last_inv_num"] = invocation_num
+        if "compact_warn_tokens" in new_deb:
+            prof_deb = _load_profile_fast(profile_path)
+            raw_lim = prof_deb.get("compact_warn_tokens")
+            lim = 384_000 if (raw_lim is None or raw_lim == "") else int(raw_lim)
+            if lim <= 0 or estimate_transcript_tokens(transcript_path) < lim:
+                new_deb.pop("compact_warn_tokens", None)
+        if cfile is not None and new_deb != prev_cache:
+            _save_router_cache(cfile, new_deb)
+        return "", ""
+    new_cache = dict(prev_cache)
+    if has_inv:
+        new_cache["last_inv_num"] = invocation_num
+
     cur_tsig = _transcript_sig(transcript_path)
     prev_tsig = str(prev_cache.get("transcript_sig") or "")
     transcript_changed = cur_tsig != prev_tsig
-    prompt_eq = bool(session_id and prompt_sig and prev_cache.get("prompt_sig") == prompt_sig)
-    same_prompt = bool(prompt_eq and not transcript_changed)
+    same_prompt = bool(prompt_eq and not transcript_changed and not explicit_turn_changed and not inv_reset_new_turn)
     is_fast_confirm = bool(prompt_norm and (_CONFIRM_RE.fullmatch(prompt_norm) or _COMPACT_RE.match(prompt_norm)))
     matched_cmd: tuple[dict[str, object], str] | None = None
     if prompt_norm.startswith("/") and not is_fast_confirm:
@@ -542,7 +567,7 @@ def _build_hook_parts(
     # Dedicated command-injection watermark prevents empty prompts or intermediate turns from corrupting slash-command dedup.
     last_cmd = prev_cache.get("last_cmd_inj") if isinstance(prev_cache.get("last_cmd_inj"), dict) else {}
     cmd_prompt_eq = bool(session_id and prompt_sig and last_cmd.get("prompt_sig") == prompt_sig)
-    if matched_cmd is None:
+    if matched_cmd is None or inv_reset_new_turn or explicit_turn_changed:
         cmd_same_turn = False
     elif turn_id:
         cmd_same_turn = bool(cmd_prompt_eq and str(last_cmd.get("turn_id") or "") == turn_id)
@@ -603,8 +628,9 @@ def _build_hook_parts(
             if session_id:
                 if not cmd_same_turn:
                     new_cache["turn_idx"] = int(prev_cache.get("turn_idx") or 0) + 1
-                if prompt_sig:
-                    new_cache["prompt_sig"] = prompt_sig
+                new_cache["prompt_sig"] = prompt_sig
+                if matched_cmd is None and prompt_norm:
+                    new_cache.pop("last_cmd_inj", None)
                 if turn_id:
                     new_cache["turn_id"] = turn_id
                 else:
@@ -700,8 +726,9 @@ def _build_hook_parts(
         matches = [] if (same_prompt and not pop_ms_changed) else match_skills(
             prompt, cwd=cwd, cooldown_state=(sr_last if session_id else None), turn_idx=turn_idx,
         )
-    if prompt_sig:
-        new_cache["prompt_sig"] = prompt_sig
+        if session_id and prompt_norm:
+            new_cache.pop("last_cmd_inj", None)
+    new_cache["prompt_sig"] = prompt_sig
     if matches:
         hdr = str(prof.get("skill_header") or "[Matched Skills]")
         lines = [hdr]
@@ -795,6 +822,7 @@ def build_hook_output(
     transcript_path: Path | None = None,
     commands_dir: Path | None = None,
     turn_id: str = "",
+    invocation_num: int | None = None,
 ) -> str:
     combined, user_md = _build_hook_parts(
         prompt,
@@ -804,6 +832,7 @@ def build_hook_output(
         transcript_path=transcript_path,
         commands_dir=commands_dir,
         turn_id=turn_id,
+        invocation_num=invocation_num,
     )
     return "\n\n".join(p for p in (combined, user_md) if p.strip())
 
@@ -835,6 +864,14 @@ def _read_hook_stdin() -> dict:
         return _decode_payload(sys.stdin.read().encode("utf-8", errors="replace"))
     except OSError:
         return {}
+
+
+def _extract_invocation_num(payload: dict) -> int | None:
+    for key in ("invocationNum", "invocation_num"):
+        val = payload.get(key)
+        if type(val) is int and val >= 0:
+            return val
+    return None
 
 
 def _extract_hook_fields(payload: dict, *, cwd_override: Path | None = None, prompt_override: str = "") -> tuple[str, Path, str, Path | None]:
@@ -890,9 +927,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         payload = _read_hook_stdin()
         prompt, cwd, session_id, tpath = _extract_hook_fields(payload, cwd_override=args.cwd, prompt_override=args.prompt)
-        turn_id = str(payload.get("turnId") or payload.get("turn_id") or payload.get("invocationId") or "")
+        turn_id = str(payload.get("turnId") or payload.get("turn_id") or "")
+        invocation_num = _extract_invocation_num(payload) if args.client == "agy" else None
         combined, user_md = _build_hook_parts(
-            prompt, cwd=cwd, profile_path=args.profile, session_id=session_id, transcript_path=tpath, turn_id=turn_id, _from_cli=True
+            prompt, cwd=cwd, profile_path=args.profile, session_id=session_id, transcript_path=tpath,
+            turn_id=turn_id, invocation_num=invocation_num, _from_cli=True,
         )
         res = format_client_response(args.client, combined, user_md)
     except Exception:
