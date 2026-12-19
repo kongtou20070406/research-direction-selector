@@ -26,6 +26,7 @@ _PRUNE_DIRS = frozenset({
     "research_outputs", "figures", "data", "datasets", "logs", "build", "dist",
 })
 _PRUNE_PREFIXES = (".", "_", "figures_", "figs_")
+_EXCLUDED_TEX_DIRS = frozenset({".gate_cache", ".gate_backup", "reviews", "review_out", "archive", ".git"})
 _FOCUS_TOK_RE = re.compile(r"[A-Za-z0-9]{3,}|[\u4e00-\u9fff]{2,}")
 
 
@@ -52,22 +53,55 @@ def find_project_root(start: Path | None = None) -> Path:
     return cur
 
 
+def _safe_child(paper_dir: Path, raw: Any, suffix: str) -> Path | None:
+    if not isinstance(raw, (str, Path)) or not (s := str(raw).strip()):
+        return None
+    pdir_res = paper_dir.resolve()
+    try:
+        cand = (pdir_res / s).resolve(strict=True)
+    except OSError:
+        return None
+    if not cand.is_file() or cand.suffix.lower() != suffix or not cand.is_relative_to(pdir_res):
+        return None
+    if suffix == ".tex" and (_EXCLUDED_TEX_DIRS & set(cand.relative_to(pdir_res).parts[:-1])):
+        return None
+    return cand
+
+
+def _is_doc_root(p: Path) -> bool:
+    try:
+        raw = p.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return False
+    clean = re.sub(r"(?<!\\)(?:\\\\)*%[^\n]*", "", raw)
+    return "\\begin{document}" in clean and not ("\\begin{tikzpicture}" in clean and "\\section" not in clean and "\\begin{abstract}" not in clean)
+
+
+def _rank_tex(p: Path) -> tuple[int, str]:
+    s = p.stem.lower()
+    return (0 if s in ("main", "paper", "manuscript") else (1 if s.startswith(("main", "paper", "manuscript")) else 2), p.name.lower())
+
+
+def _pick_main_tex(directory: Path, *, allow_any: bool = True) -> Path | None:
+    texs = [s for p in sorted(directory.glob("*.tex")) if (s := _safe_child(directory, p.name, ".tex")) is not None]
+    if not texs:
+        return None
+    docs = [p for p in texs if _is_doc_root(p)]
+    cands = docs or (texs if allow_any else [])
+    if not cands:
+        return None
+    pool = [p for p in cands if not p.stem.lower().endswith(("_zh", "-zh"))] or cands
+    return min(pool, key=_rank_tex)
+
+
 def _layout_from_gate(paper_dir: Path, gate_cfg: Path) -> dict[str, Path | None]:
     cfg = _read_json_safe(gate_cfg) or {}
-    main_tex: Path | None = None
+    main_tex = _safe_child(paper_dir, cfg.get("main_tex") or cfg.get("main"), ".tex") or _pick_main_tex(paper_dir)
     pdf_path: Path | None = None
-    if mt := cfg.get("main_tex"):
-        cand = paper_dir / str(mt)
-        if cand.is_file():
-            main_tex = cand
-    if main_tex is None:
-        texs = sorted(paper_dir.glob("*.tex"))
-        main_tex = next((p for p in texs if p.name in ("main.tex", "main_en.tex")), None)
-        if main_tex is None and texs:
-            main_tex = next((p for p in texs if not p.name.endswith("_zh.tex")), texs[0])
-    pdf_name = cfg.get("pdf") or (f"{main_tex.stem}.pdf" if main_tex else None)
-    if pdf_name and (paper_dir / str(pdf_name)).is_file():
-        pdf_path = paper_dir / str(pdf_name)
+    if str(cfg.get("pdf") or "").strip():
+        pdf_path = _safe_child(paper_dir, cfg.get("pdf"), ".pdf")
+    elif main_tex is not None:
+        pdf_path = _safe_child(paper_dir, main_tex.with_suffix(".pdf"), ".pdf") or _safe_child(paper_dir, f"{main_tex.stem}.pdf", ".pdf")
     return {
         "paper_dir": paper_dir,
         "gate_cfg": gate_cfg,
@@ -96,8 +130,13 @@ def _find_paper_layout(
                 tex_c = h.with_suffix(".tex")
                 return {"paper_dir": pdir, "gate_cfg": cfg_p if cfg_p.is_file() else None, "main_tex": tex_c if tex_c.is_file() else None, "pdf": h, "bib": _find_bib(pdir, tex_c if tex_c.is_file() else None)}
             if h.suffix.lower() == ".tex":
-                pdf_c = h.with_suffix(".pdf")
-                return {"paper_dir": pdir, "gate_cfg": cfg_p if cfg_p.is_file() else None, "main_tex": h, "pdf": pdf_c if pdf_c.is_file() else None, "bib": _find_bib(pdir, h)}
+                pdf_c: Path | None = h.with_suffix(".pdf") if h.with_suffix(".pdf").is_file() else None
+                if cfg_p.is_file():
+                    gcfg = _read_json_safe(cfg_p) or {}
+                    cfg_mt = _safe_child(pdir, gcfg.get("main_tex") or gcfg.get("main"), ".tex")
+                    if str(gcfg.get("pdf") or "").strip() and (cfg_mt is None or cfg_mt == h):
+                        pdf_c = _safe_child(pdir, gcfg.get("pdf"), ".pdf")
+                return {"paper_dir": pdir, "gate_cfg": cfg_p if cfg_p.is_file() else None, "main_tex": h, "pdf": pdf_c, "bib": _find_bib(pdir, h)}
             return {"paper_dir": pdir, "gate_cfg": cfg_p if cfg_p.is_file() else None, "main_tex": h, "pdf": None, "bib": _find_bib(pdir, None)}
         if h.is_dir():
             # Walk up from hint to project_root first (e.g., invoked inside `paper/sections_en/`)
@@ -116,8 +155,7 @@ def _find_paper_layout(
         if bp.is_dir():
             if (bp / "paper_gate.json").is_file():
                 return _layout_from_gate(bp, bp / "paper_gate.json")
-            texs = sorted(bp.glob("*.tex"))
-            chosen = next((p for p in texs if p.name in ("main.tex", "main_en.tex")), texs[0] if texs else None)
+            chosen = _pick_main_tex(bp)
             pdf_c = chosen.with_suffix(".pdf") if chosen and chosen.with_suffix(".pdf").is_file() else None
             return {"paper_dir": bp, "gate_cfg": None, "main_tex": chosen, "pdf": pdf_c, "bib": _find_bib(bp, chosen)}
 
@@ -141,10 +179,12 @@ def _find_paper_layout(
                 mt_ns = 0
             gate_hits.append((overlap, -depth, mt_ns, cur))
         elif depth <= 3:
-            texs = sorted(cur.glob("*.tex"))
-            chosen = next((p for p in texs if p.name in ("main.tex", "main_en.tex")), None)
-            if chosen is None and texs and (depth == 0 or cur.name.lower() in ("latex", "paper", "manuscript", "draft")):
-                chosen = next((p for p in texs if not p.name.endswith("_zh.tex")), texs[0])
+            texs = [p for p in sorted(cur.glob("*.tex")) if p.is_file()]
+            if depth == 0 or cur.name.lower() in ("latex", "paper", "manuscript", "draft"):
+                chosen = _pick_main_tex(cur)
+            else:
+                std = [p for p in texs if p.name.lower() in ("main.tex", "main_en.tex", "paper.tex", "manuscript.tex")]
+                chosen = min(std, key=_rank_tex) if std else None
             if chosen is not None:
                 try:
                     mt_ns = chosen.stat().st_mtime_ns
@@ -176,16 +216,22 @@ def _find_paper_layout(
 def _find_bib(paper_dir: Path | None, main_tex: Path | None) -> Path | None:
     if paper_dir is None or not paper_dir.is_dir():
         return None
-    if main_tex is not None and main_tex.is_file():
+    pdir_res = paper_dir.resolve()
+    if main_tex is not None and main_tex.is_file() and main_tex.resolve().is_relative_to(pdir_res):
         txt = main_tex.read_text(encoding="utf-8-sig", errors="replace")
         for m in _BIB_CMD_RE.finditer(txt):
             for raw in m.group(1).split(","):
                 name = raw.strip()
                 if not name:
                     continue
-                cand = paper_dir / (name if name.endswith(".bib") else f"{name}.bib")
-                if cand.is_file():
-                    return cand
+                bname = name if name.endswith(".bib") else f"{name}.bib"
+                for base in dict.fromkeys((main_tex.resolve().parent, pdir_res)):
+                    try:
+                        cand = (base / bname).resolve(strict=True)
+                    except OSError:
+                        continue
+                    if cand.is_file() and cand.suffix.lower() == ".bib" and cand.is_relative_to(pdir_res):
+                        return cand
     bibs = sorted(paper_dir.glob("*.bib"))
     return bibs[0] if bibs else None
 

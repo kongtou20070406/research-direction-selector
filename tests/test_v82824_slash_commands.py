@@ -24,7 +24,7 @@ import rds_commands  # noqa: E402
 import skill_router  # noqa: E402
 import sync_skills  # noqa: E402
 
-EXPECTED_COMMANDS = {"abstract", "bro", "closeread", "handoff", "sanity", "sharpen", "story", "unslop"}
+EXPECTED_COMMANDS = {"abstract", "aicheck", "bro", "closeread", "handoff", "sanity", "sharpen", "story", "unslop"}
 
 
 def _make_cmd_md(name: str, desc: str = "Demo command.", dmi: str = "true", body: str = "Do the thing.") -> str:
@@ -41,6 +41,8 @@ def test_live_commands_catalog_contract_and_zero_skill_bloat() -> None:
         raw = str(meta["raw"])
         assert len(raw.splitlines()) <= rds_commands.COMMAND_MAX_LINES
         assert len(raw.encode("utf-8")) <= rds_commands.COMMAND_MAX_BYTES
+    aicheck_body = str(cmds["aicheck"]["body"])
+    assert "strictly read-only" in aicheck_body.lower() and "NEVER edit any file" in aicheck_body
     assert rds_commands.load_command("readme") is None
     skill_dirs = sorted(p.name for p in (ROOT / "skills").iterdir() if (p / "SKILL.md").is_file())
     assert skill_dirs == ["latex-typeset", "paper-figure-craft", "paper-write", "research-gate", "research-lead"]

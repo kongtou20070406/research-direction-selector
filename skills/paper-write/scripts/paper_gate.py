@@ -34,8 +34,8 @@ import paper_narrative_checks  # noqa: E402
 import polish_diff  # noqa: E402
 import process_leak  # noqa: E402
 
-_LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
-_REF_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref)\{([^}]+)\}")
+_LABEL_RE = re.compile(r"\\label\s*\{([^}]+)\}")
+_REF_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref|subref)\*?\s*\{([^}]+)\}")
 _SORRY_RE = re.compile(r"%\s*gate-sorry\b(.*)$", re.M | re.I)
 _PRIVATE_BUNDLE_RE = re.compile(r"(?:^|/)(?:\.git|\.gate_cache|__pycache__|notes|scratch|private_refs)/|\.(?:pyc|bak|tmp|log|aux|out|toc)$", re.I)
 _LOCAL_PATH_RE = re.compile(
@@ -72,57 +72,29 @@ def _find_unescaped_percent(line: str) -> int:
 def check_tex_syntax_and_host_leaks(srcs: list[Src], rep: Report) -> None:
     """Hard-check unescaped `%` (digits/captions/tables) and host path leaks (including comments)."""
     for s in srcs:
-        lines = s.text.splitlines()
-        reported_pct: set[int] = set()
-        # 1. Host path leaks across raw text including comments (ignore http(s) URLs)
+        lines, reported_pct = s.text.splitlines(), set()
         for lineno, raw in enumerate(lines, 1):
-            m = _LOCAL_PATH_RE.search(_URL_LINE_RE.sub("", raw))
-            if m:
+            if m := _LOCAL_PATH_RE.search(_URL_LINE_RE.sub("", raw)):
                 rep.errors.append(f"host-path-leak {s.rel}:{lineno}: {m.group(0)!r} (arXiv source bundles keep comments)")
-
-        # 2. Unescaped `%` inside \caption{...} swallowing closing brace or following a digit
         for cm in _CAPTION_START_RE.finditer(s.text):
-            start_ln = _line_of(s.text, cm.start())
-            depth = 1
-            pos = cm.end()
+            start_ln, depth, pos = _line_of(s.text, cm.start()), 1, cm.end()
             while pos < len(s.text) and depth > 0:
-                if s.text[pos] == "\\":
-                    pos += 2
-                    continue
-                if s.text[pos] == "{":
-                    depth += 1
-                elif s.text[pos] == "}":
-                    depth -= 1
-                pos += 1
-            cap_text = s.text[cm.start() : pos]
-            for off, raw in enumerate(cap_text.splitlines()):
-                ln = start_ln + off
-                idx = _find_unescaped_percent(raw)
-                if idx < 0 or not raw[:idx].strip():
-                    continue
-                if (idx > 0 and raw[idx - 1].isdigit()) or "}" in raw[idx + 1 :]:
-                    reported_pct.add(ln)
-                    rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside \\caption: {raw.strip()[:90]}")
-
-        # 3. Unescaped `%` inside tabular rows swallowing `&` or `\\` or following a digit
+                if s.text[pos] == "\\": pos += 2; continue
+                depth += (1 if s.text[pos] == "{" else (-1 if s.text[pos] == "}" else 0)); pos += 1
+            for off, raw in enumerate(s.text[cm.start() : pos].splitlines()):
+                ln, idx = start_ln + off, _find_unescaped_percent(raw)
+                if idx >= 0 and raw[:idx].strip() and ((idx > 0 and raw[idx - 1].isdigit()) or "}" in raw[idx + 1 :]):
+                    reported_pct.add(ln); rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside \\caption: {raw.strip()[:90]}")
         for tm in _TABULAR_BLOCK_RE.finditer(s.text):
             start_ln = _line_of(s.text, tm.start())
             for off, raw in enumerate(tm.group(0).splitlines()):
                 ln = start_ln + off
-                if ln in reported_pct:
-                    continue
+                if ln in reported_pct: continue
                 idx = _find_unescaped_percent(raw)
-                if idx < 0 or not raw[:idx].strip():
-                    continue
-                tail = raw[idx + 1 :]
-                if (idx > 0 and raw[idx - 1].isdigit()) or "&" in tail or "\\\\" in tail:
-                    reported_pct.add(ln)
-                    rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside tabular: {raw.strip()[:90]}")
-
-        # 4. General body lines: digit immediately followed by unescaped `%` (e.g. `95%`)
+                if idx >= 0 and raw[:idx].strip() and ((idx > 0 and raw[idx - 1].isdigit()) or "&" in raw[idx + 1 :] or "\\\\" in raw[idx + 1 :]):
+                    reported_pct.add(ln); rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside tabular: {raw.strip()[:90]}")
         for lineno, raw in enumerate(lines, 1):
-            if lineno in reported_pct:
-                continue
+            if lineno in reported_pct: continue
             idx = _find_unescaped_percent(raw)
             if idx > 0 and raw[:idx].strip() and raw[idx - 1].isdigit():
                 rep.errors.append(f"unescaped-percent {s.rel}:{lineno}: write '\\%' instead of bare '%' ({raw[max(0, idx - 12):idx + 18].strip()})")
@@ -149,15 +121,19 @@ class Report:
 def load_config(paper: Path, config_path: Path | None = None) -> dict:
     p = config_path or (paper / "paper_gate.json")
     if p.is_file():
-        return json.loads(p.read_text(encoding="utf-8-sig"))
-    texs = sorted(x.name for x in paper.glob("*.tex"))
-    main_tex = next((x for x in texs if not x.endswith("_zh.tex")), texs[0] if texs else "main.tex")
-    return {"main": main_tex, "sources": ["*.tex", "sections*/*.tex"]}
+        cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        if isinstance(cfg, dict) and not _cfg_main(cfg): cfg["main"] = latex_text.default_main_tex(paper)
+        return cfg
+    return {"main": latex_text.default_main_tex(paper), "sources": ["*.tex", "sections*/*.tex"]}
+
+
+def _cfg_main(cfg: dict) -> str:
+    return str(cfg.get("main_tex") or cfg.get("main") or "").strip()
 
 
 def load_sources(paper: Path, cfg: dict) -> list[Src]:
     patterns = cfg.get("sources") or ["*.tex", "sections*/*.tex"]
-    picked = latex_text.select_active_tex_files(paper, patterns=patterns, main_tex=str(cfg.get("main") or ""))
+    picked = latex_text.select_active_tex_files(paper, patterns=patterns, main_tex=_cfg_main(cfg))
     return [Src(rel.as_posix(), p, txt, txt) for rel, p, txt in picked]
 
 
@@ -224,8 +200,8 @@ def fix_terms(srcs: list[Src], cfg: dict, rep: Report, apply_fix: bool) -> None:
 
 def check_refs_and_cites(paper: Path, srcs: list[Src], rep: Report) -> set[str]:
     labels: set[str] = set()
-    for s in srcs:
-        clean = latex_text.strip_tex_comments(s.text)
+    cleaned = [(s, latex_text._strip_macro_defs(latex_text.strip_tex_comments(s.text), parameterized_only=True)) for s in srcs]
+    for s, clean in cleaned:
         for m in _LABEL_RE.finditer(clean):
             lbl = m.group(1).strip()
             if lbl in labels:
@@ -242,11 +218,10 @@ def check_refs_and_cites(paper: Path, srcs: list[Src], rep: Report) -> set[str]:
         for m in re.finditer(r"@\w+\s*\{\s*([^,\s]+)\s*,", bib.read_text(encoding="utf-8-sig", errors="replace")):
             bib_keys.add(m.group(1).strip())
 
-    for s in srcs:
-        clean = latex_text.strip_tex_comments(s.text)
+    for s, clean in cleaned:
         for m in _REF_RE.finditer(clean):
             for key in (x.strip() for x in m.group(1).split(",")):
-                if key and labels and key not in labels:
+                if key and key not in labels:
                     rep.errors.append(f"missing-ref {s.rel}:{_line_of(clean, m.start())} \\ref{{{key}}}")
         if bib_keys:
             for key in sorted(set(latex_text.cite_keys(clean))):
@@ -285,7 +260,7 @@ def check_prose_and_leaks(
             msg = f"gate-sorry {s.rel}:{ln} {reason}"
             (rep.sorries if allow_sorry else rep.errors).append(msg)
 
-        clean = latex_text.strip_tex_comments(s.text)
+        clean = latex_text._strip_macro_defs(latex_text.strip_tex_comments(s.text))
         plain = latex_text.latex_to_text(clean)
         sents = [x.strip() for x in re.split(r"[.!?。！？]+\s*", plain) if len(x.strip()) >= 12]
         if sents:
@@ -294,6 +269,8 @@ def check_prose_and_leaks(
             if p90 > 260:
                 rep.warnings.append(f"clarity {s.rel}: p90 sentence length={p90} chars (consider splitting long clauses)")
 
+    for ch in process_leak.find_codename_leaks([(s.rel, s.text) for s in srcs]):
+        rep.warnings.append(f"codename-leak {ch['file']}:{ch['line']}: [{ch['kind']}] {ch['token']!r} (replace internal codename or define in Method)")
     narr = paper_narrative_checks.check_narrative_texts([(s.rel, s.text) for s in srcs], cfg=cfg)
     rep.errors.extend(f"narrative: {e}" for e in narr["errors"])
     rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
@@ -342,7 +319,7 @@ def check_submission_archive(archive: Path) -> dict:
 
 
 def compile_paper(paper: Path, cfg: dict, rep: Report) -> bool:
-    main_tex = cfg.get("main") or "main.tex"
+    main_tex = _cfg_main(cfg) or "main.tex"
     engine = cfg.get("engine") or ("xelatex" if main_tex.endswith("_zh.tex") else "pdflatex")
     if not shutil.which(engine):
         rep.errors.append(f"compile: LaTeX engine {engine!r} not found on PATH")
@@ -391,7 +368,7 @@ def run_readonly_checks(paper: Path, *, no_sorry: bool = False) -> tuple[list[st
     b_path, b_err = manuscript_formal.discover_bindings_path(paper, cfg=cfg)
     if b_err:
         errors.append(f"formal: {b_err}")
-    f_errs, f_stats = manuscript_formal.verify_manuscript(paper, b_path, allow_placeholders=not no_sorry, no_sorry=no_sorry)
+    f_errs, f_stats = manuscript_formal.verify_manuscript(paper, b_path, allow_placeholders=not no_sorry, no_sorry=no_sorry, sources=srcs)
     errors.extend(f"formal: {e}" for e in f_errs)
     warnings.extend(f"formal: {w}" for w in (f_stats.get("warnings") or []))
     f_stats = dict(f_stats)
@@ -423,9 +400,7 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
         b_path, b_err = manuscript_formal.discover_bindings_path(paper, cfg=cfg)
         if b_err:
             rep.errors.append(f"formal: {b_err}")
-        f_errs, f_stats = manuscript_formal.verify_manuscript(
-            paper, b_path, allow_placeholders=not args.milestone, no_sorry=bool(args.no_sorry),
-        )
+        f_errs, f_stats = manuscript_formal.verify_manuscript(paper, b_path, allow_placeholders=not args.milestone, no_sorry=bool(args.no_sorry), sources=srcs)
         rep.errors.extend(f"formal: {e}" for e in f_errs)
         rep.warnings.extend(f"formal: {w}" for w in (f_stats.get("warnings") or []))
 
@@ -433,62 +408,37 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
         compile_paper(paper, cfg, rep)
 
     if args.layout_check or args.render_pages or args.milestone:
-        main_pdf = paper / Path(cfg.get("main") or "main.tex").with_suffix(".pdf").name
-        if main_pdf.is_file():
+        main_pdf = paper / Path(_cfg_main(cfg) or "main.tex").with_suffix(".pdf").name
+        if not main_pdf.is_file():
+            rep.errors.append(f"layout check requested/milestone requires compiled PDF but not found: {main_pdf.name}")
+        else:
             try:
                 import layout_audit
-
-                lres = layout_audit.audit_pdf(
-                    main_pdf,
-                    venue=str(cfg.get("venue") or "arxiv"),
-                    page_limit=cfg.get("page_limit"),
-                    render_dir=(paper / ".gate_cache" / "layout_preview") if args.render_pages else None,
-                )
+                lres = layout_audit.audit_pdf(main_pdf, venue=str(cfg.get("venue") or "arxiv"), page_limit=cfg.get("page_limit"), render_dir=(paper / ".gate_cache" / "layout_preview") if args.render_pages else None)
                 if isinstance(lres, list):
-                    for idx, item in enumerate(lres):
-                        if not isinstance(item, dict):
-                            rep.errors.append(f"layout check returned malformed item #{idx}: {type(item).__name__}")
-                            continue
-                        sev = str(item.get("severity") or "warning").lower()
-                        kind = str(item.get("kind") or "LAYOUT").strip()
-                        msg = str(item.get("message") or "").strip()
-                        line = f"layout: {kind} {msg}".strip()
-                        (rep.errors if sev == "error" else rep.warnings).append(line)
+                    for idx, it in enumerate(lres):
+                        if not isinstance(it, dict): rep.errors.append(f"layout check returned malformed item #{idx}: {type(it).__name__}"); continue
+                        (rep.errors if str(it.get("severity") or "warning").lower() == "error" else rep.warnings).append(f"layout: {str(it.get('kind') or 'LAYOUT').strip()} {str(it.get('message') or '').strip()}".strip())
                 elif isinstance(lres, dict):
                     errs = list(lres.get("errors") or [])
-                    for err in errs:
-                        rep.errors.append(f"layout: {err}")
-                    for w in (lres.get("warnings") or []):
-                        rep.warnings.append(f"layout: {w}")
-                    if lres.get("ok") is False and not errs:
-                        rep.errors.append("layout check returned ok=false without details")
+                    rep.errors.extend(f"layout: {e}" for e in errs)
+                    rep.warnings.extend(f"layout: {w}" for w in (lres.get("warnings") or []))
+                    if lres.get("ok") is False and not errs: rep.errors.append("layout check returned ok=false without details")
                 else:
                     rep.errors.append(f"layout check returned unexpected type: {type(lres).__name__}")
             except Exception as exc:
                 rep.errors.append(f"layout check failed (incomplete): {exc}")
-        else:
-            rep.errors.append(f"layout check requested/milestone requires compiled PDF but not found: {main_pdf.name}")
-
-    if (args.verify_bib or (args.milestone and not args.no_verify_bib)):
-        bibs = [b for b in sorted(paper.rglob("*.bib")) if ".gate_cache" not in b.parts]
-        if bibs:
+    if args.verify_bib or (args.milestone and not args.no_verify_bib):
+        if bibs := [b for b in sorted(paper.rglob("*.bib")) if ".gate_cache" not in b.parts]:
             try:
                 import verify_bib
-
-                rc = verify_bib.main([str(bibs[0]), "--offline"])
-                if rc != 0:
+                if verify_bib.main([str(bibs[0]), "--offline"]) != 0:
                     rep.warnings.append(f"verify_bib reported issues in {bibs[0].name}")
             except Exception as exc:
                 rep.warnings.append(f"verify_bib skipped: {exc}")
-
-    lines = [
-        f"# paper_gate {paper.name} {_dt.datetime.now():%Y-%m-%d %H:%M}",
-        f"errors {len(rep.errors)} | sorry {len(rep.sorries)} | warnings {len(rep.warnings)} | fixes {len(rep.fixes)}",
-    ]
+    lines = [f"# paper_gate {paper.name} {_dt.datetime.now():%Y-%m-%d %H:%M}", f"errors {len(rep.errors)} | sorry {len(rep.sorries)} | warnings {len(rep.warnings)} | fixes {len(rep.fixes)}"]
     for title, items in (("ERROR", rep.errors), ("SORRY", rep.sorries), ("WARN", rep.warnings), ("FIX", rep.fixes), ("INFO", rep.infos)):
-        if items:
-            lines.append(f"\n## {title}")
-            lines.extend(f"- {x}" for x in items)
+        if items: lines.extend([f"\n## {title}", *(f"- {x}" for x in items)])
     out = "\n".join(lines) + "\n"
     (paper / "paper_gate_report.md").write_text(out, encoding="utf-8")
     print(out)
@@ -499,27 +449,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Unified deterministic manuscript gate (0 LLM tokens).")
     ap.add_argument("paper_dir", nargs="?", type=Path, default=None)
     ap.add_argument("--config", type=Path, default=None)
-    ap.add_argument("--fix", action="store_true")
-    ap.add_argument("--compile", action="store_true")
-    ap.add_argument("--milestone", action="store_true")
-    ap.add_argument("--no-compile", action="store_true")
-    ap.add_argument("--no-sorry", action="store_true")
-    ap.add_argument("--layout-check", action="store_true")
-    ap.add_argument("--render-pages", action="store_true")
-    ap.add_argument("--verify-bib", action="store_true")
-    ap.add_argument("--no-verify-bib", action="store_true")
+    for flg in ("--fix", "--compile", "--milestone", "--no-compile", "--no-sorry", "--layout-check", "--render-pages", "--verify-bib", "--no-verify-bib"):
+        ap.add_argument(flg, action="store_true")
     ap.add_argument("--check-bundle", type=Path, default=None)
     ap.add_argument("--polish-diff", default=None, metavar="GIT_REF")
     ap.add_argument("--rebuttal", type=Path, default=None, help="Run deterministic QA on a rebuttal Markdown/text file")
     args = ap.parse_args(argv)
-
     if args.rebuttal is not None:
         errs = check_rebuttal_text(args.rebuttal.read_text(encoding="utf-8-sig", errors="replace"))
         print(json.dumps({"ok": not errs, "file": str(args.rebuttal), "errors": errs}, ensure_ascii=False, indent=2))
         return 1 if errs else 0
     if args.polish_diff is not None:
-        if args.paper_dir is None:
-            ap.error("paper_dir required with --polish-diff")
+        if args.paper_dir is None: ap.error("paper_dir required with --polish-diff")
         res = polish_diff.compare_git_ref(args.paper_dir, args.polish_diff)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("passed") else 1
@@ -527,8 +468,7 @@ def main(argv: list[str] | None = None) -> int:
         res = check_submission_archive(args.check_bundle)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
-    if args.paper_dir is None:
-        ap.error("paper_dir is required")
+    if args.paper_dir is None: ap.error("paper_dir is required")
     return run_gate(args.paper_dir, args)
 
 

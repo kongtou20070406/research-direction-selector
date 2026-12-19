@@ -26,6 +26,7 @@ for _p in (str(HERE), str(RG_SCRIPTS)):
         sys.path.insert(0, _p)
 
 import latex_text  # noqa: E402
+import paper_narrative_checks as _pnc  # noqa: E402
 
 _NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?", re.I)
 _RATIO_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:x|×|times|倍)", re.I)
@@ -39,17 +40,12 @@ _NULL_RE = re.compile(r"\b(?:within\s+noise|no\s+significant|indistinguishable|t
 
 
 def _load_lean_scanner():
-    try:
-        import symbolic_checks
-
-        return symbolic_checks.scan_lean_file
-    except ImportError:
+    for mod, fn in (("symbolic_checks", "scan_lean_file"), ("formal_lib.lean_scan", "scan_lean_file")):
         try:
-            from formal_lib import lean_scan
-
-            return lean_scan.scan_lean_file
+            return getattr(__import__(mod, fromlist=[fn]), fn)
         except ImportError:
-            return None
+            pass
+    return None
 
 
 def _tex_escape(s: str) -> str:
@@ -206,28 +202,79 @@ def check_algebraic_claims(text: str, bindings: list[dict]) -> list[str]:
     return errors
 
 
-def _active_formal_tex_sources(paper_dir: Path) -> list[tuple[Path, Path, str]]:
+def _load_paper_cfg(paper_dir: Path) -> dict:
+    if (cfg_p := paper_dir / "paper_gate.json").is_file():
+        try: return loaded if isinstance(loaded := json.loads(cfg_p.read_text(encoding="utf-8-sig")), dict) else {}
+        except (OSError, ValueError): pass
+    return {}
+
+def _active_formal_tex_sources(paper_dir: Path, cfg: dict | None = None) -> list[tuple[Path, Path, str]]:
     """Load active single-language .tex sources using the shared selector (excluding backups/archives/inactive ZH)."""
-    cfg: dict = {}
-    cfg_p = paper_dir / "paper_gate.json"
-    if cfg_p.is_file():
-        try:
-            loaded = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                cfg = loaded
-        except (OSError, ValueError):
-            cfg = {}
-    pats = cfg.get("sources") or ["**/*.tex"]
-    return latex_text.select_active_tex_files(paper_dir, patterns=pats, main_tex=str(cfg.get("main") or ""))
+    conf = _load_paper_cfg(paper_dir) if cfg is None else cfg
+    return latex_text.select_active_tex_files(paper_dir, patterns=conf.get("sources") or ["**/*.tex"], main_tex=str(conf.get("main_tex") or conf.get("main") or ""))
+
+def _norm_sources(paper_dir: Path, sources=None, cfg: dict | None = None) -> list[tuple[Path, Path, str]]:
+    if sources is None: return _active_formal_tex_sources(paper_dir, cfg)
+    rr = paper_dir.resolve()
+    return [(Path(it[0]), Path(it[1]), str(it[2])) if isinstance(it, (tuple, list)) else ((it.resolve().relative_to(rr) if it.resolve().is_relative_to(rr) else Path(it.name), it, it.read_text(encoding="utf-8-sig", errors="replace")) if isinstance(it, Path) else (Path(it.rel), Path(it.path), str(it.text))) for it in sources]
+
+
+def _symbol_allowset(cfg: dict) -> set[str]:
+    return {t for x in (cfg.get("symbol_collision_allow") or []) if (s := str(x).strip()) for t in (s, s.lstrip("\\"))}
+
+
+_LEN_DEF_RE = re.compile(r"\b(?:length|context(?:\s+length)?|sequence\s+length|horizon|window(?:\s+size)?|depth|layers?|steps?|count|dimension|channels?|size)\s+\$([A-Z])\s*(?:\$|\{|\\in|=|[,;.)])", re.I)
+_LEN_SUB_QUAL_RE = re.compile(r"^(?:\\(?:text|mathrm|mathit)\{)?(?:train|test|eval|max|min|eff|in|out|ctx|seq|win|pad|buf|syn|ext|pre|loc)\}?", re.I)
+_APPENDIX_SPLIT_RE = re.compile(r"\\appendix\b|\\begin\{appendices\}")
+_TABLE_BLOCK_RE = re.compile(r"\\begin\{table\*?\}.*?\\end\{table\*?\}", re.S)
+
+
+def check_index_and_symbol_roles(active_srcs: list[tuple[Path, Path, str]], cfg: dict | None = None) -> list[str]:
+    """Advisory checks for 1-vs-0 index-origin drift and length/count symbol reuse as metric column headers."""
+    allow, warnings, main_chunks, ta_chunks, tab_blocks = _symbol_allowset(cfg or {}), [], [], [], []
+    body_map, app_rels, main_cuts = _pnc._collect_appendix_state([(r.as_posix(), raw) for r, _, raw in active_srcs])
+    has_in, seq_app = any(re.search(r"\\(?:input|include)\s*\{", latex_text.strip_tex_comments(raw)) for _, _, raw in active_srcs), False
+    for rel_p, _, raw in active_srcs:
+        txt, rk = latex_text.strip_tex_comments(raw), _pnc._norm_rel_tex(rel_p.as_posix())
+        tabs = _TABLE_BLOCK_RE.findall(txt); tab_blocks.extend(tabs)
+        if rk in app_rels or (not has_in and seq_app): ta_chunks.append(txt); continue
+        if m_app := _APPENDIX_SPLIT_RE.search(txt): main_part, app_part, seq_app = txt[: m_app.start()], txt[m_app.start() :], True
+        elif rk in main_cuts: bm = body_map.get(rk, txt); main_part, app_part, seq_app = bm[: main_cuts[rk]], bm[main_cuts[rk] :], True
+        else: main_part, app_part = txt, ""
+        main_chunks.append(_TABLE_BLOCK_RE.sub(" ", main_part)); ta_chunks.extend([*tabs, app_part])
+    main_prose, tabs_app = "\n".join(main_chunks), "\n".join(ta_chunks)
+    for var in ("t", "k", "n", r"\ell"):
+        if var in allow or var.lstrip("\\") in allow: continue
+        ev = re.escape(var)
+        if (re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*1\s*(?:,\s*(?:\\dots|\\ldots|\.\.\.|2)|\\dots|\\ldots|\.\.)", main_prose)
+                and not re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*0(?![.\d])", main_prose)
+                and re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*0(?![.\d])", tabs_app)):
+            warnings.append(f"INDEX-ORIGIN-DRIFT: index '{var}' uses 1-based ({var}=1..) in main prose but switches to {var}=0 in tables/appendix")
+    len_syms = {m.group(1) for m in _LEN_DEF_RE.finditer(main_prose)} - allow
+    if len_syms and tab_blocks:
+        hits: dict[str, set[str]] = defaultdict(set)
+        for tb in tab_blocks:
+            hdr = m.group(1) if (m := re.search(r"\\toprule(.*?)\\midrule", tb, re.S)) else tb.split(r"\\", 1)[0]
+            for cell in hdr.split("&"):
+                for sym in len_syms:
+                    for sm in re.finditer(rf"\${sym}_\{{\s*([^{{}}]+)\s*\}}\$", cell):
+                        sub = sm.group(1).strip()
+                        if not _LEN_SUB_QUAL_RE.match(sub) and (re.search(r"\\(?:up|down)arrow|[↑↓]", cell) or re.fullmatch(r"\d{2,}", sub)):
+                            hits[sym].add(f"${sym}_{{{sub}}}$")
+        for sym, cols in sorted(hits.items()):
+            warnings.append(f"SYMBOL-ROLE-COLLISION: length/count symbol '{sym}' reused as metric column header {', '.join(sorted(cols)[:4])} (exempt via symbol_collision_allow)")
+    return warnings
 
 
 def check_theory_and_symbols(
-    paper_dir: Path, *, lean_paths: list[Path] | None = None, code_refs: list[str] | None = None, no_sorry: bool = False
+    paper_dir: Path, *, lean_paths: list[Path] | None = None, code_refs: list[str] | None = None, no_sorry: bool = False, sources=None,
 ) -> list[str]:
     """Check cross-file macro collisions, unproved theorem stubs, Lean sorry/axioms, and AST code_ref bindings."""
     errors: list[str] = []
+    cfg = _load_paper_cfg(paper_dir)
+    allow_syms = _symbol_allowset(cfg)
     defs: dict[str, list[str]] = defaultdict(list)
-    for rel_p, _, raw in _active_formal_tex_sources(paper_dir):
+    for rel_p, _, raw in _norm_sources(paper_dir, sources, cfg):
         txt = latex_text.strip_tex_comments(raw)
         rel = rel_p.as_posix()
         for m in _SYM_DEF_RE.finditer(txt):
@@ -235,7 +282,7 @@ def check_theory_and_symbols(
         if no_sorry and re.search(r"\\text\{TODO\}|proof\s+omitted\s+tbd", txt, re.I):
             errors.append(f"Unfinished proof stub in {rel}")
     for sym, locs in sorted(defs.items()):
-        if len(set(locs)) > 1:
+        if len(set(locs)) > 1 and sym not in allow_syms and sym.lstrip("\\") not in allow_syms:
             errors.append(f"Cross-file macro collision for {sym}: {', '.join(sorted(set(locs)))}")
 
     scanner = _load_lean_scanner()
@@ -330,7 +377,7 @@ def _resolve_json_path(obj: object, dotted: str) -> tuple[bool, object]:
     return True, cur
 
 
-def check_number_provenance(paper_dir: Path) -> tuple[list[str], list[str], int]:
+def check_number_provenance(paper_dir: Path, *, sources=None) -> tuple[list[str], list[str], int]:
     """Verify `results/number_provenance.json` bindings against source result JSONs and manuscript .tex."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -346,7 +393,7 @@ def check_number_provenance(paper_dir: Path) -> tuple[list[str], list[str], int]
     if not isinstance(entries, list):
         return [f"PROV-BAD-JSON {prov_path.name}: expected list or {{entries: [...]}}"], warnings, 0
 
-    tex_corpus = "\n".join(latex_text.strip_tex_comments(raw) for _, _, raw in _active_formal_tex_sources(paper_dir))
+    tex_corpus = "\n".join(latex_text.strip_tex_comments(raw) for _, _, raw in _norm_sources(paper_dir, sources))
     cache: dict[Path, object] = {}
     bound_vals: set[str] = set()
     checked = 0
@@ -403,7 +450,7 @@ def check_number_provenance(paper_dir: Path) -> tuple[list[str], list[str], int]
     return errors, warnings, checked
 
 
-def check_results_provenance(paper_dir: Path) -> tuple[list[str], list[str], dict]:
+def check_results_provenance(paper_dir: Path, *, sources=None) -> tuple[list[str], list[str], dict]:
     """Audit results/*.json (and RESULTS.json) for CI interval consistency, provenance drift, and stale result files."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -425,7 +472,7 @@ def check_results_provenance(paper_dir: Path) -> tuple[list[str], list[str], dic
             continue
         ci_checked += _check_json_cis(data, rel, "", errors, warnings)
 
-    p_errs, p_warns, p_bound = check_number_provenance(paper_dir)
+    p_errs, p_warns, p_bound = check_number_provenance(paper_dir, sources=sources)
     errors.extend(p_errs)
     warnings.extend(p_warns)
 
@@ -449,17 +496,7 @@ def check_results_provenance(paper_dir: Path) -> tuple[list[str], list[str], dic
 
 def discover_bindings_path(draft_dir: Path, *, cfg: dict | None = None) -> tuple[Path | None, str | None]:
     """Resolve bindings JSON from explicit paper_gate.json config or standard manuscript filenames."""
-    conf = cfg
-    if conf is None:
-        cfg_p = draft_dir / "paper_gate.json"
-        if cfg_p.is_file():
-            try:
-                loaded = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
-                conf = loaded if isinstance(loaded, dict) else {}
-            except (OSError, ValueError):
-                conf = {}
-        else:
-            conf = {}
+    conf = _load_paper_cfg(draft_dir) if cfg is None else cfg
     raw_decl = conf.get("bindings_path") or conf.get("ledger_bindings")
     if isinstance(raw_decl, str) and raw_decl.strip():
         p = Path(raw_decl.strip())
@@ -589,15 +626,14 @@ def verify_manuscript(
     no_sorry: bool = False,
     lean_paths: list[Path] | None = None,
     code_refs: list[str] | None = None,
+    sources=None,
 ) -> tuple[list[str], dict]:
-    errors: list[str] = []
-    warnings: list[str] = []
-    errors.extend(check_theory_and_symbols(draft_dir, lean_paths=lean_paths, code_refs=code_refs, no_sorry=no_sorry))
-    prov_errs, prov_warns, prov_stats = check_results_provenance(draft_dir)
-    errors.extend(prov_errs)
-    warnings.extend(prov_warns)
-
-    active_srcs = _active_formal_tex_sources(draft_dir)
+    errors, warnings, cfg = [], [], _load_paper_cfg(draft_dir)
+    active_srcs = _norm_sources(draft_dir, sources, cfg)
+    errors.extend(check_theory_and_symbols(draft_dir, lean_paths=lean_paths, code_refs=code_refs, no_sorry=no_sorry, sources=active_srcs))
+    prov_errs, prov_warns, prov_stats = check_results_provenance(draft_dir, sources=active_srcs)
+    errors.extend(prov_errs); warnings.extend(prov_warns)
+    warnings.extend(check_index_and_symbol_roles(active_srcs, cfg))
     raw_texts = [raw for _, _, raw in active_srcs]
     clean_texts = [latex_text.strip_tex_comments(t) for t in raw_texts]
     sec_rels = [rel for rel, _, _ in active_srcs if any(part.lower().startswith("sections") for part in rel.parts[:-1])]
@@ -644,12 +680,8 @@ def verify_manuscript(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Unified formal manuscript & theory verifier (0 LLM tokens).")
     ap.add_argument("target", nargs="?", type=Path, default=None, help="Manuscript directory")
-    ap.add_argument("--draft-dir", type=Path, default=None)
-    ap.add_argument("--ledger-bindings", type=Path, default=None)
-    ap.add_argument("--results-to-tex", type=Path, default=None)
-    ap.add_argument("--out-tex", type=Path, default=None)
-    ap.add_argument("--bindings-out", type=Path, default=None)
-    ap.add_argument("--envelope-out", type=Path, default=None)
+    for flg in ("--draft-dir", "--ledger-bindings", "--results-to-tex", "--out-tex", "--bindings-out", "--envelope-out"):
+        ap.add_argument(flg, type=Path, default=None)
     ap.add_argument("--metrics", default="")
     ap.add_argument("--lower-better", default="")
     ap.add_argument("--digits", type=int, default=4)
@@ -658,32 +690,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lean", action="append", type=Path, default=[])
     ap.add_argument("--code-ref", action="append", default=[])
     args = ap.parse_args(argv)
-
     if args.results_to_tex is not None:
         out_tex = args.out_tex or args.results_to_tex.with_name(f"auto_table_{args.results_to_tex.stem.lower()}.tex")
-        metrics = [m.strip() for m in args.metrics.split(",") if m.strip()] or None
-        lower = {m.strip() for m in args.lower_better.split(",") if m.strip()}
-        res = render_results_latex(
-            args.results_to_tex, out_tex, metrics=metrics, lower_better=lower,
-            digits=args.digits, bindings_out=args.bindings_out, envelope_out=args.envelope_out,
-        )
+        res = render_results_latex(args.results_to_tex, out_tex, metrics=[m.strip() for m in args.metrics.split(",") if m.strip()] or None, lower_better={m.strip() for m in args.lower_better.split(",") if m.strip()}, digits=args.digits, bindings_out=args.bindings_out, envelope_out=args.envelope_out)
         print(f"RESULTS_TO_TEX {'OK' if res['ok'] else 'EMPTY'} rows={res['rows']} -> {out_tex}")
-        if res.get("claim_envelope"):
-            print(res["claim_envelope"].rstrip())
+        if res.get("claim_envelope"): print(res["claim_envelope"].rstrip())
         return 0 if res["ok"] else 1
-
     ddir = args.draft_dir or args.target
-    if ddir is None:
-        ap.error("provide target directory, --draft-dir, or --results-to-tex")
-    errors, stats = verify_manuscript(
-        ddir, args.ledger_bindings, allow_placeholders=args.allow_placeholders,
-        no_sorry=args.no_sorry, lean_paths=args.lean or None, code_refs=args.code_ref or None,
-    )
+    if ddir is None: ap.error("provide target directory, --draft-dir, or --results-to-tex")
+    errors, stats = verify_manuscript(ddir, args.ledger_bindings, allow_placeholders=args.allow_placeholders, no_sorry=args.no_sorry, lean_paths=args.lean or None, code_refs=args.code_ref or None)
     print(f"MANUSCRIPT_FORMAL {'PASS' if not errors else 'FAILED'}: sections={stats['sections']} eqs={stats['display_eqs']} tables={stats['tables']} bindings={stats['bindings']} ci_checked={stats.get('ci_intervals_checked', 0)} pending={stats['pending_markers']} errors={stats['errors']} warnings={len(stats.get('warnings') or [])}")
-    for e in errors:
-        print(f"  - {e}")
-    for w in (stats.get("warnings") or []):
-        print(f"  WARN: {w}")
+    for e in errors: print(f"  - {e}")
+    for w in (stats.get("warnings") or []): print(f"  WARN: {w}")
     return 0 if not errors else 1
 
 

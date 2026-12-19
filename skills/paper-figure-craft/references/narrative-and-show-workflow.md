@@ -11,13 +11,13 @@
 
 ## Stage 0–1: Storyboard, Figure-1 Payoff & Caption-First Spec
 
-- **5-Line Storyboard + 3-Layout Picker (Stage 0, 30s chat approval)**: Before coding any figure, get human chat approval on 5 lines—(1) takeaway, (2) geometric hero / medium, (3) eye-flow path, (4) `<=6` direct labels, (5) omissions—plus one color card ([palettes-and-typography.md](palettes-and-typography.md)) and bound data (`RESULTS.json` / `numbers/<fig>.json`). For HTML/SVG diagrams, render **3 parallel layout options in one page** and wait for human selection before polishing.
+- **5-Line Storyboard + 3-Layout Picker (Stage 0, 30s chat approval)**: Before coding any figure, get human chat approval on 5 lines—(1) takeaway, (2) geometric hero / medium, (3) `eye_flow` path ([contract](scientific-aesthetics-and-exemplars.md#pre-draw-eye-flow-contract)), (4) `<=6` direct labels, (5) omissions—plus one color card ([palettes-and-typography.md](palettes-and-typography.md)) and bound data (`RESULTS.json` / `numbers/<fig>.json`). For HTML/SVG diagrams, render **3 parallel layout options in one page** and wait for human selection before polishing.
 - **Figure 1 Default = Composite Payoff**: Across recent NeurIPS/ICLR/ICML/ACL award papers, `8/9` Figure 1s show a decisive empirical result (`5/9` pair a compact mechanism or real example panel with the result panel) and `0/9` are pure boxes-and-arrows pipelines. Put full architecture schematics in §3 unless Figure 1 pairs a compact mechanism contrast with the headline payoff (`templates/html_composite_payoff.html`).
 - **Archetype & Height (`fig_spec.md <= 24` lines)**:
   - **Type I (Mechanism / Training Topology)**: Object-first—show tensors, routing, trajectories, timeline strips, and stop-gradient cuts in action.
   - **Type II (Math / Field Geometry)**: Exact numerical densities, vector fields, and trajectories (forbid hand-drawn schematic approximations).
   - **Type III (Empirical / Multimodal)**: Real frames or benchmark results paired with diagnostic observables under a reproducible slice rule.
-  - Lock height upfront: **`Compact Strip` (`<= 2.6 in`)** for mid-paper figures vs. **`Full Anchor` (`3.2–4.2 in`, `<= 5` units)** for teasers. Draft the 2–3 sentence caption first so prose and figure symbols match 1-to-1.
+  - Lock height upfront: **`Compact Strip` (`<= 2.6 in`)** for mid-paper figures vs. **`Full Anchor` (`3.2–4.2 in`, `<= 5` units)** for teasers. Draft the 2–3 sentence caption first so prose, equations (`Eq. N`), and figure symbols match 1-to-1.
 
 ## Stage 2: Box-to-Object Conversion & Geometric Primitive Vocabulary
 
@@ -42,12 +42,9 @@ Before coding any Type I figure, write a **Topology Contract** matching `forward
   5. **Visual cleanliness**: `0` text/KPI stickers inside RGB frames, `<= 1` legend (prefer direct labels or a frameless bottom swatch bar), `0` decorative icons/emojis/shadows/card-in-card nesting, restrained palette.
 - **Type II / III -> Matplotlib (`templates/mpl_nature_style.py`)**: `pdf.fonttype=42`, `save_clean_pdf()` overlap assertion, never `DejaVu Sans`, pure `#000000` ink, one card from [palettes-and-typography.md](palettes-and-typography.md). For 3D physical manifolds or spatial surfaces, preserve the 3D Hero with `shade_surface_3d()` + `style_3d_manifold_axes()` (`rasterized=True, dpi=450` on the shaded surface only; vector axes, drop-lines, trajectories, and text) rather than flattening into 2D curves.
 
-## Stage 4: Closed Loop & 2-Reject Visual Circuit Breaker
+## Stage 4: Closed Loop, Cold-Read & Panel-Isolation Lock
 
-1. **`v1 -> v2` (Deterministic Gate)**: Pass `render_html_svg.py` (`0` probe issues: overflow, `getScreenCTM()` font floor, `text_on_mark`, `text_overlap`, raster/Type-3) and `audit_figure_taste.py <img.png> --source <src>` until `blocking_issues == []` ([criteria](taste-rubric-and-benchmarks.md)).
-2. **`v2 -> v3` (Subtractive Visual Sign-Off)**: Inspect the passing PNG (and `rds fig set` contact sheet across figures; use `Model="flash"` if context `>= 150k`); remove remaining clutter and stop once clean.
-3. **2-Reject Visual Circuit Breaker**: If a figure gets 2 human rejections, stop tweaking palettes, line widths, or margins—step back in chat and reset the composition or medium before writing another script.
-
-## Pre-Draw Eye-Flow Planning
-
-Declare one gaze path in your 5-line chat storyboard (`entry -> mechanism -> payoff`): `ltr` for a horizontal causal chain, `ttb` for column-major evidence, `z_pattern` for row-major comparisons, and `hero_left_stack_right` for a dominant left hero with stacked supporting panels. Primary arrows follow this path; feedback loops stay visually subordinate and never cut backward through the primary focal sequence.
+1. **`v1 -> v2` (Deterministic Physical + Parity Gate)**: Pass `render_html_svg.py` (`0` probe issues) and `audit_figure_taste.py <img.png>` (`blocking_issues == []`: auto-discovers builder script/manifest, enforces `eye_flow`/Hero mass `>=45%`, and checks caption/panel/`Eq. N` parity; see [criteria](taste-rubric-and-benchmarks.md)).
+2. **Mandatory Zero-Context 3s `flash` Cold-Read**: Before sending any Hero or Type-I figure for human review, send **PNG-only** (strip all prompt, caption, and script context) to a `Model="flash"` subagent asking: *(a) What is the 3-second takeaway? (b) Trace your exact gaze path across panels. (c) Which labels or equations are unclear?* Fix any gaze-path confusion or illegible label before presenting to the researcher.
+3. **Panel-Isolation No-Regress Lock**: When revising a multi-panel figure after review, edit ONLY the targeted panel/layer in place (via panel-scoped helper or SVG `<g>` group)—never regenerate or redraw accepted sibling panels from scratch.
+4. **2-Reject Visual Circuit Breaker**: If a figure gets 2 human rejections, stop tweaking palettes, line widths, or margins—step back in chat and reset composition or medium before writing another script; inspect `rds fig set` contact sheet before final sign-off.

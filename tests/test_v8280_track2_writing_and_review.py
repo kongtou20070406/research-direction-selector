@@ -156,7 +156,7 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
     assert pend_obj["pending_count"] >= 9
     # Populate Chinese prose with &, #, %, ^, ~, $, {, }, _ AND an injection attempt (\typeout, \input, $\write18$) + empty zh entry
     pend_obj["pending"][0]["zh"] = "流形上的稳定更新（\\textbf{模型 A & B 在 #1 任务}）"
-    pend_obj["pending"][1]["zh"] = "模型 A & B 在 #1 任务中提升 5%（a_b, x^2, ~100, $3, {k}）\\typeout{PWN_CACHE} $\\write18{calc}$"
+    pend_obj["pending"][1]["zh"] = "模型 A & B 在 #1 任务中提升 5%（a_b, x^2, ~100, \\$3, {k}）\\typeout{PWN_CACHE} $\\write18{calc}$"
     pend_obj["pending"][2]["zh"] = ""  # Empty string MUST stay pending!
     # Also translate the \paragraph heading to verify \paragraph{...} survives translated + --bilingual
     for u in pend_obj["pending"]:
@@ -168,7 +168,7 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
     er_tex_path = pdir / "_easyread" / "main_ZH_EasyRead.tex"
     assert er_tex_path.is_file()
     er_tex = er_tex_path.read_text(encoding="utf-8")
-    assert "\\documentclass[11pt,a4paper,UTF8]{ctexart}" in er_tex and "\\linespread{1.45}" in er_tex
+    assert "\\documentclass[zihao=5,a4paper,UTF8]{ctexart}" in er_tex and "\\linespread{1.45}" in er_tex and "left=1.8cm,right=1.8cm" in er_tex
     assert "{icml2025}" not in er_tex and "\\begin{figure*}" not in er_tex and "\\begin{table*}" not in er_tex
     assert "TOP_SECRET_LEAK_TOKEN" not in er_tex and ext_tex.as_posix() not in er_tex
     assert ext_png.as_posix() not in er_tex and "../../escape.png" not in er_tex and "C:secret.png" not in er_tex
@@ -296,7 +296,7 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
     assert not any("includegraphics" in u["en"] for u in np_obj["pending"])
     assert any("begin{pmatrix}" in u["en"] and "\\end{document}" in u["en"] for u in np_obj["pending"])
     for u in np_obj["pending"]:
-        u["zh"] = f"译：{u['kind']}"
+        u["zh"] = f"译：{u['kind']}" + ("~\\cite{k1}" if "\\cite{k1}" in u["en"] else "")
     npend.write_text(_json.dumps(np_obj, ensure_ascii=False), encoding="utf-8")
     assert bh.main([str(nest), "--apply-zh", str(npend), "--no-compile", "--json"]) == 0
     ntex = (nest / "_easyread" / "main_ZH_EasyRead.tex").read_text(encoding="utf-8")
@@ -365,7 +365,7 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
     er_single_tex = tmp_path / "single_src_easyread.tex"
     assert bh.main([str(sdir), "--apply-zh", str(tr_f), "--no-compile", "--emit-tex", str(er_single_tex), "--json"]) == 0
     t1 = er_single_tex.read_text(encoding="utf-8")
-    assert "中文译文(title)" in t1 and "\\cite{he2016resnet}" in t1 and "\\newcommand{\\ours}{Method-X}" in t1 and "[待译]" not in t1
+    assert "中文译文(title)" in t1 and "\\cite{he2016resnet}" in t1 and "\\providecommand{\\ours}{Method-X}" in t1 and "[待译]" not in t1
     import shutil as _shutil2
     if _shutil2.which("xelatex"):
         assert bh.main([str(sdir), "--json"]) == 0

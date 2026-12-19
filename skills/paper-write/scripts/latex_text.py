@@ -15,7 +15,7 @@ _CITE_CMD_RE = re.compile(
 )
 _MULTICITE_CMD_RE = re.compile(
     r"\\(?:(?:[Pp]aren|[Tt]ext|[Aa]uto|[Ff]oot|[Ss]mart|[Ss]uper|[Ff]ull)?[Cc]ites\*?)"
-    r"((?:\s*(?:\([^)]*\))?(?:\[[^\]]*\])*\s*\{[^{}]+\})+)"
+    r"((?:\s*(?:\([^)]*\))*(?:\[[^\]]*\])*\s*\{[^{}]+\})+)"
 )
 _INLINE_PAREN_MATH_RE = re.compile(r"(?<!\\)\\\((?:\\.|[^\\])*?\\\)")
 
@@ -27,8 +27,7 @@ def _mask_url_percents(text: str) -> tuple[str, list[tuple[int, int]]]:
     buf = list(text)
     for a, b in spans:
         for i in range(a, b):
-            if buf[i] == "%":
-                buf[i] = "\x00"
+            if buf[i] == "%": buf[i] = "\x00"
     return "".join(buf), spans
 
 
@@ -42,47 +41,35 @@ def strip_tex_comments(text: str) -> str:
 def mask_tex_comments(text: str, fill: str = " ") -> str:
     """Replace unescaped LaTeX `%` comments with `fill` characters, preserving offsets, `\\`, and URL `%`."""
     masked, spans = _mask_url_percents(text)
-    out = TEX_COMMENT_RE.sub(
-        lambda m: m.group(0)[: m.start("cmt") - m.start()] + fill * len(m.group("cmt")),
-        masked,
-    )
+    out = TEX_COMMENT_RE.sub(lambda m: m.group(0)[: m.start("cmt") - m.start()] + fill * len(m.group("cmt")), masked)
     return out.replace("\x00", "%") if spans else out
 
 
 def cite_keys(text: str) -> list[str]:
     """Extract all natbib & biblatex citation keys in document order (including multiline & multicite)."""
     clean = strip_tex_comments(text)
-    events: list[tuple[int, list[str]]] = []
-    covered: list[tuple[int, int]] = []
+    events, covered = [], []
     for mm in _MULTICITE_CMD_RE.finditer(clean):
         covered.append((mm.start(), mm.end()))
-        grp_keys = [k.strip() for grp in re.findall(r"\{([^{}]+)\}", mm.group(1)) for k in grp.split(",") if k.strip()]
-        events.append((mm.start(), grp_keys))
+        events.append((mm.start(), [k.strip() for grp in re.findall(r"\{([^{}]+)\}", mm.group(1)) for k in grp.split(",") if k.strip()]))
     for m in _CITE_CMD_RE.finditer(clean):
-        if any(a <= m.start() < b for a, b in covered):
-            continue
-        events.append((m.start(), [k.strip() for k in m.group(1).split(",") if k.strip()]))
+        if not any(a <= m.start() < b for a, b in covered):
+            events.append((m.start(), [k.strip() for k in m.group(1).split(",") if k.strip()]))
     events.sort(key=lambda it: it[0])
     return [k for _, ks in events for k in ks]
 
 
 def strip_cites(text: str, repl: str = "") -> str:
-    """Remove natbib & biblatex citation commands (including optional pre/post notes and multiline keys)."""
-    out = _MULTICITE_CMD_RE.sub(repl, text)
-    return _CITE_CMD_RE.sub(repl, out)
+    return _CITE_CMD_RE.sub(repl, _MULTICITE_CMD_RE.sub(repl, text))
 
 
 def has_cite(text: str) -> bool:
-    """Return True iff `text` contains at least one natbib/biblatex citation key."""
     return bool(cite_keys(text))
 
 
 def mask_inline_math(text: str, repl: str = " MATH ") -> str:
-    """Mask `$...$` and `\\(...\\)` inline math spans without mistaking `\\\\[2pt]` for display math."""
     out = _INLINE_PAREN_MATH_RE.sub(repl, text)
-    out = re.sub(r"(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$", repl, out)
-    out = re.sub(r"(?<!\\)\$[^$\n]+?(?<!\\)\$", repl, out)
-    return out
+    return re.sub(r"(?<!\\)\$[^$\n]+?(?<!\\)\$", repl, re.sub(r"(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$", repl, out))
 _SOURCE_TOKEN = re.compile(
     r"\\begin\{(?P<literal>verbatim\*?|Verbatim|lstlisting|minted)\}.*?\\end\{(?P=literal)\}"
     r"|(?P<comment>%[^\r\n]*)|\\(?P<command>[A-Za-z@]+\*?|[\s\S])",
@@ -356,7 +343,7 @@ _DECL_LINE_RE = re.compile(r"^\s*\\(?:let|documentclass|usepackage|definecolor|h
 _BODY_MARK_RE = re.compile(r"\\(?:begin\{abstract\}|(?:sub)*section\*?|chapter\*?|paragraph\*?)\b")
 
 
-def _strip_macro_defs(tex: str) -> str:
+def _strip_macro_defs(tex: str, *, parameterized_only: bool = False) -> str:
     """Remove balanced-brace macro/environment definitions so macro bodies never masquerade as prose."""
     out, pos, n = [], 0, len(tex)
     for m in _MACRO_CMD_RE.finditer(tex):
@@ -370,12 +357,12 @@ def _strip_macro_defs(tex: str) -> str:
             grp = _group(tex, p, "{")
             pos = grp[1] if grp else m.end()
         else:
-            if (g := _group(tex, p, "{")) is not None:
-                p = g[1]
-            elif cm := re.match(r"\s*\\(?:[A-Za-z@]+|.)", tex[p:]):
-                p += cm.end()
+            if (g := _group(tex, p, "{")) is not None: p = g[1]
+            elif cm := re.match(r"\s*\\(?:[A-Za-z@]+|.)", tex[p:]): p += cm.end()
             n_args = 3 if cmd.endswith("DocumentEnvironment") else (2 if (cmd.endswith("DocumentCommand") or cmd.endswith("environment")) else 1)
             pos = _skip_args(tex, _skip_options(tex, p), n_args)
+        span = tex[m.start() : pos]
+        out.append(span if (parameterized_only and not re.search(r"#\d", span)) else ("\n" * span.count("\n")))
     out.append(tex[pos:])
     return "".join(out)
 
@@ -386,53 +373,74 @@ def is_zh_tex(rel_path: Path) -> bool:
 
 def classify_tex_role(rel_path: Path, raw_text: str) -> str:
     """Classify a .tex file as 'zh', 'en', or 'neutral' (shared macros/preamble/wrapper)."""
-    if is_zh_tex(rel_path):
-        return "zh"
-    if rel_path.name.lower().endswith("_en.tex") or any(p.lower() == "sections_en" for p in rel_path.parts):
-        return "en"
+    if is_zh_tex(rel_path): return "zh"
+    if rel_path.name.lower().endswith("_en.tex") or any(p.lower() == "sections_en" for p in rel_path.parts): return "en"
     clean = _strip_macro_defs(strip_tex_comments(raw_text))
     has_zh_in, has_en_in = bool(_ZH_INPUT_RE.search(clean)), bool(_EN_INPUT_RE.search(clean))
     body = clean.split("\\begin{document}", 1)[1] if "\\begin{document}" in clean else clean
-    body = body.split("\\end{document}", 1)[0] if "\\end{document}" in body else body
-    body_clean = _DECL_LINE_RE.sub(" ", body)
+    body_clean = _DECL_LINE_RE.sub(" ", body.split("\\end{document}", 1)[0] if "\\end{document}" in body else body)
     plain = latex_to_text(body_clean)
     zh_n, en_n = len(re.findall(r"[\u4e00-\u9fff]", plain)), len(re.findall(r"\b[A-Za-z]{3,}\b", plain))
-    if (zh_n >= 6 and zh_n >= en_n) or (zh_n >= 2 and zh_n > en_n and _BODY_MARK_RE.search(body_clean)):
-        return "zh"
-    if en_n >= 3:
-        return "en"
-    if has_zh_in and not has_en_in:
-        return "zh"
-    if has_en_in and not has_zh_in:
-        return "en"
-    if _BODY_MARK_RE.search(body_clean) and zh_n == 0:
-        return "en"
-    if _CTEX_CLASS_RE.search(clean) or (_CJK_PKG_RE.search(clean) and zh_n > 0 and zh_n >= en_n):
-        return "zh"
+    if (zh_n >= 6 and zh_n >= en_n) or (zh_n >= 2 and zh_n > en_n and _BODY_MARK_RE.search(body_clean)): return "zh"
+    if en_n >= 3: return "en"
+    if has_zh_in and not has_en_in: return "zh"
+    if has_en_in and not has_zh_in: return "en"
+    if _BODY_MARK_RE.search(body_clean) and zh_n == 0: return "en"
+    if _CTEX_CLASS_RE.search(clean) or (_CJK_PKG_RE.search(clean) and zh_n > 0 and zh_n >= en_n): return "zh"
     return "neutral"
-
 
 def discover_tex_candidates(paper_dir: Path, patterns: Sequence[str]) -> list[tuple[Path, Path, str, str]]:
     """Glob `patterns` under `paper_dir`, excluding backup/cache/archive dirs, returning (rel, abs, raw, role)."""
-    seen: set[Path] = set()
-    out: list[tuple[Path, Path, str, str]] = []
+    seen, out = set(), []
     for pat in patterns:
         for p in sorted(paper_dir.glob(pat)):
             rp = p.resolve()
-            if not p.is_file() or rp in seen or (EXCLUDED_TEX_DIRS & set(p.relative_to(paper_dir).parts[:-1])):
-                continue
-            seen.add(rp)
-            rel, raw = p.relative_to(paper_dir), p.read_text(encoding="utf-8-sig", errors="replace")
+            if not p.is_file() or rp in seen or (EXCLUDED_TEX_DIRS & set(p.relative_to(paper_dir).parts[:-1])): continue
+            seen.add(rp); rel, raw = p.relative_to(paper_dir), p.read_text(encoding="utf-8-sig", errors="replace")
             out.append((rel, p, raw, classify_tex_role(rel, raw)))
     return out
 
+def _is_doc_root(raw: str) -> bool:
+    t = strip_tex_comments(raw)
+    return "\\begin{document}" in t and not ("\\begin{tikzpicture}" in t and "\\section" not in t and "\\begin{abstract}" not in t)
+
+def _root_rank(rel: Path | str) -> tuple[int, int, str]:
+    p, st = Path(rel), Path(rel).stem.lower()
+    return (len(p.parts) - 1, 0 if st in ("main", "paper", "manuscript") else (1 if st.startswith(("main", "paper", "manuscript")) else 2), p.as_posix().lower())
+
+def default_main_tex(paper_dir: Path) -> str:
+    """Select consistent default root .tex (exact main/paper/manuscript ahead of main_*)."""
+    texs = [(p.name, raw := p.read_text(encoding="utf-8-sig", errors="replace"), classify_tex_role(Path(p.name), raw)) for p in sorted(paper_dir.glob("*.tex")) if p.is_file()]
+    docs = [(n, role) for n, raw, role in texs if _is_doc_root(raw)]
+    pool = [n for n, role in docs if role != "zh" and not n.lower().endswith("-zh.tex")] or [n for n, _ in docs] or [n for n, _, role in texs if role != "zh" and not n.lower().endswith("-zh.tex")] or [n for n, _, _ in texs]
+    return min(pool, key=_root_rank) if pool else "main.tex"
 
 def select_active_tex_files(paper_dir: Path, *, patterns: Sequence[str] | None = None, main_tex: str = "") -> list[tuple[Path, Path, str]]:
-    """Select active single-language .tex files (keeping neutral macros/wrappers, excluding inactive ZH/backups)."""
+    """Select active single-language .tex files in document order (excluding inactive ZH & sibling roots)."""
     cands = discover_tex_candidates(paper_dir, patterns or ("*.tex", "sections*/*.tex"))
-    if (main_tex or "").lower().endswith("_zh.tex"):
-        picked = [(r, p, t) for r, p, t, role in cands if role in ("zh", "neutral")]
-        return picked or [(r, p, t) for r, p, t, _ in cands]
-    if any(role == "en" for _, _, _, role in cands):
-        return [(r, p, t) for r, p, t, role in cands if role in ("en", "neutral")]
-    return [(r, p, t) for r, p, t, _ in cands]
+    if (main_tex or "").lower().endswith("_zh.tex"): picked = [(r, p, t) for r, p, t, role in cands if role in ("zh", "neutral")] or [(r, p, t) for r, p, t, _ in cands]
+    elif any(role == "en" for _, _, _, role in cands): picked = [(r, p, t) for r, p, t, role in cands if role in ("en", "neutral")]
+    else: picked = [(r, p, t) for r, p, t, _ in cands]
+    root_res, m_raw = paper_dir.resolve(), (main_tex or "").strip()
+    m_norm = Path(m_raw).as_posix().lstrip("./").lower() if m_raw else ""
+    m_item = next((it for it in picked if it[0].as_posix().lower() == m_norm), None) if m_norm else None
+    if m_item is None and m_norm and (mp := paper_dir / m_raw).is_file() and mp.suffix.lower() == ".tex" and mp.resolve().is_relative_to(root_res):
+        if not (EXCLUDED_TEX_DIRS & set((rel_m := mp.resolve().relative_to(root_res)).parts[:-1])):
+            m_item = (rel_m, mp, mp.read_text(encoding="utf-8-sig", errors="replace")); picked = [m_item, *picked]
+    if m_item is None and m_norm and "/" not in m_norm: m_item = next((it for it in picked if it[0].name.lower() == m_norm), None)
+    if m_item is None and not m_norm and (doc_roots := [it for it in picked if _is_doc_root(it[2])]): m_item = min(doc_roots, key=lambda it: _root_rank(it[0]))
+    if m_item is None: return picked
+    has_doc, m_par = "\\begin{document}" in strip_tex_comments(m_item[2]), m_item[0].parent
+    if has_doc: picked = [it for it in picked if it[0] == m_item[0] or ("\\begin{document}" not in strip_tex_comments(it[2]) and (m_par == Path(".") or it[0].is_relative_to(m_par)))]
+    by_key, order, seen = {it[0].as_posix().removesuffix(".tex").lower(): it for it in picked}, [], set()
+    def _dfs(it: tuple[Path, Path, str]) -> None:
+        seen.add(it[0]); order.append(it); bases = list(dict.fromkeys((m_item[1].parent, it[1].parent, paper_dir)))
+        for ref in re.findall(r"\\(?:input|include)\s*\{([^}]+)\}", _strip_macro_defs(strip_tex_comments(it[2]))):
+            if not (rs := ref.strip()): continue
+            cand = next((c for b in bases for c in (b / rs, b / f"{rs}.tex") if c.is_file() and c.suffix.lower() == ".tex" and c.resolve().is_relative_to(root_res)), None)
+            if cand is None or (EXCLUDED_TEX_DIRS & set((rel_c := cand.resolve().relative_to(root_res)).parts[:-1])): continue
+            ck = rel_c.as_posix().removesuffix(".tex").lower()
+            nxt = by_key.get(ck) or (rel_c, cand, cand.read_text(encoding="utf-8-sig", errors="replace")); by_key[ck] = nxt
+            if nxt[0] not in seen: _dfs(nxt)
+    _dfs(m_item)
+    return (order if len(order) >= 2 else picked) if has_doc else (picked + [it for it in order if it[0] not in {x[0] for x in picked}])

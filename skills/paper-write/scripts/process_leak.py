@@ -72,18 +72,9 @@ FUTURE_WORK = {
 }
 DIRECT_CUES = {
     "en": {
-        "harness_split": re.compile(
-            r"\b(?:different (?:training )?harness|"
-            r"rows? \d+(?:--?|–)\d+ use.*row \d+ uses)\b", re.I
-        ),
-        "meta_outline": re.compile(
-            r"\b(?:Each subsection first identifies.*then explains|In this section we first.*then explain)\b",
-            re.I,
-        ),
-        "audit_scar": re.compile(
-            r"\b(?:locally\s+archived|archived\s+(?:endpoints?|runs?)|internal\s+audit|audit\s+verdict)\b",
-            re.I,
-        ),
+        "harness_split": re.compile(r"\b(?:different (?:training )?harness|rows? \d+(?:--?|–)\d+ use.*row \d+ uses)\b", re.I),
+        "meta_outline": re.compile(r"\b(?:Each subsection first identifies.*then explains|In this section we first.*then explain)\b", re.I),
+        "audit_scar": re.compile(r"\b(?:locally\s+archived|archived\s+(?:endpoints?|runs?)|internal\s+audit|audit\s+verdict)\b", re.I),
     },
     "zh": {
         "harness_split": re.compile(r"不同训练脚本|两套训练脚本|混用.*脚本"),
@@ -92,25 +83,12 @@ DIRECT_CUES = {
     },
 }
 FUTURE_PLAN = {
-    "en": re.compile(
-        r"\b(?:(?:will|plan\s+to|intend\s+to)\s+(?:evaluate|compare|report|run|train|test|"
-        r"repeat|complete|add|include|be\s+(?:evaluated|compared|reported|run|trained|tested|"
-        r"repeated|completed|added|included))|(?:is|are)\s+planned)\b", re.I
-    ),
-    "zh": re.compile(
-        r"(?:计划|拟|将)(?:会|统一)?(?:开展|进行|采用|使用|报告|训练|评测|评估|对比|补充|发布)|"
-        r"将在[^，,；;。！？]{1,30}(?:比较|对比|评估|训练|报告)"
-    ),
+    "en": re.compile(r"\b(?:(?:will|plan\s+to|intend\s+to)\s+(?:evaluate|compare|report|run|train|test|repeat|complete|add|include|be\s+(?:evaluated|compared|reported|run|trained|tested|repeated|completed|added|included))|(?:is|are)\s+planned)\b", re.I),
+    "zh": re.compile(r"(?:计划|拟|将)(?:会|统一)?(?:开展|进行|采用|使用|报告|训练|评测|评估|对比|补充|发布)|将在[^，,；;。！？]{1,30}(?:比较|对比|评估|训练|报告)"),
 }
 DISCUSSION = re.compile(r"\b(?:discussion|conclusions?)\b|讨论|结论|总结", re.I)
-ABBREVIATION = re.compile(
-    r"\b(?:et al|e\.g|i\.e|vs|figs?|tabs?|eqs?|secs?|app|refs?|pp|cf|approx)\.",
-    re.I,
-)
-BOUNDARY = re.compile(
-    r"(?<=[。！？])|(?<=[.!?])[\"'”’)\]]*(?=[ \t\r\n\x1e\u4e00-\u9fff]|$)|"
-    r"(?P<separator>\n[ \t\r]*\n|\x1e)"
-)
+ABBREVIATION = re.compile(r"\b(?:et al|e\.g|i\.e|vs|figs?|tabs?|eqs?|secs?|app|refs?|pp|cf|approx)\.", re.I)
+BOUNDARY = re.compile(r"(?<=[。！？])|(?<=[.!?])[\"'”’)\]]*(?=[ \t\r\n\x1e\u4e00-\u9fff]|$)|(?P<separator>\n[ \t\r]*\n|\x1e)")
 MARKDOWN_STRUCTURES = re.compile(
     r"\A---[ \t]*\r?\n[\s\S]*?^---[ \t]*(?:\r?\n|$)|"
     r"^[ \t]*(?P<fence>```|~~~|\$\$)[^\n]*\n[\s\S]*?^[ \t]*(?P=fence)[ \t]*$|"
@@ -261,6 +239,39 @@ def _latex_projection(source: str):
         if separator:
             visible[start] = "\x1e"
     return "".join(visible), raw, headings
+
+
+_CODENAME_ID_RE = re.compile(r"(?:^|[\s:/_{-]|\\_)(track(?:[a-z]|\d+)(?:\\?_[a-z0-9]+|(?=[./}-]|$))|phase\d+\\?_[a-z0-9]+|v\d+\\?_[a-z][a-z0-9]*)", re.I)
+_LABEL_GFX_RE = re.compile(r"\\(label|includegraphics(?:\[[^\]]*\])?)\s*\{([^}]+)\}")
+_TAB_ENV_RE = re.compile(r"\\begin\{tabular\*?\}.*?\\end\{tabular\*?\}", re.S)
+_CAMEL_EXP_RE = re.compile(r"\b([A-Z][a-z]{2,}[A-Z][a-z]+[A-Za-z0-9]*(?:[-+][A-Z][A-Za-z0-9]*)+)\b")
+_SIZE_SUFFIX_RE = re.compile(r"-(?:Tiny|Small|Base|Large|Huge|Mini|Nano|Pro|Plus|Flash|Lite|Full|Only|Short|Long|Fast|Slow)$")
+
+
+def find_codename_leaks(sources: list[tuple[str, str]] | str) -> list[dict]:
+    """Advisory scan for internal-experiment codenames in labels, graphics paths, and uncited table method labels."""
+    from latex_text import strip_tex_comments
+
+    cleaned = [(rel, strip_tex_comments(raw)) for rel, raw in ([("manuscript.tex", sources)] if isinstance(sources, str) else list(sources))]
+    prose_blob = "\n".join(_TAB_ENV_RE.sub(" ", t) for _, t in cleaned)
+    hits, seen = [], set()
+    for rel, txt in cleaned:
+        for m in _LABEL_GFX_RE.finditer(txt):
+            val = m.group(2).strip()
+            if (cm := _CODENAME_ID_RE.search(val)) and (key := (rel, cm.group(1).lower(), val)) not in seen:
+                seen.add(key); hits.append({"file": rel, "line": txt.count("\n", 0, m.start()) + 1, "kind": "codename_id", "token": val, "cue": cm.group(1)})
+        for tm in _TAB_ENV_RE.finditer(txt):
+            ln = txt.count("\n", 0, tm.start()) + 1
+            for row in re.split(r"\\\\", tm.group(0)):
+                if "&" not in row or "\\cite" in row: continue
+                first = re.sub(r"\\(?:toprule|midrule|bottomrule|hline|textbf|textit|emph|texttt|textsc|multirow\*?(?:\[[^\]]*\])?\{[^}]*\}\{[^}]*\})|\s+", " ", row.split("&", 1)[0])
+                for pat, kind in ((_CODENAME_ID_RE, "codename_table"), (_CAMEL_EXP_RE, "codename_camel")):
+                    for cm in pat.finditer(first):
+                        tok = cm.group(1)
+                        if kind == "codename_camel" and (_SIZE_SUFFIX_RE.search(tok) or re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", prose_blob)): continue
+                        if (key := (rel, kind, tok.lower())) not in seen:
+                            seen.add(key); hits.append({"file": rel, "line": ln, "kind": kind, "token": tok, "cue": tok})
+    return hits
 
 
 def find_latex_process_leaks(source: str, lang: str | None = None) -> list[dict]:
