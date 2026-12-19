@@ -359,10 +359,11 @@ def test_astra_r1_review_panel_hardening_dual_pos_neg(tmp_path: Path) -> None:
         fp = ROOT / rel_p
         src = fp.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(fp))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FormattedValue):
-                seg = ast.get_source_segment(src, node) or ""
-                assert "\\" not in seg, f"Py3.11 backslash in f-string {rel_p}:{node.lineno}: {seg}"
+        if sys.version_info >= (3, 12):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FormattedValue):
+                    seg = ast.get_source_segment(src, node.value) or ""
+                    assert "\\" not in seg, f"Py3.11 backslash in f-string {rel_p}:{node.lineno}: {seg}"
 
     # 2. String-aware extract_json_payload: preserves valid \\alpha + comma-before-brace inside strings; repairs mixed \sigma + outer trailing comma
     mixed_raw = '{"a": "\\\\alpha and \\sigma and \\u03b1 and \\underline{x}", "b": "keep, } and, ] inside", "c": "end\\\\",}'
