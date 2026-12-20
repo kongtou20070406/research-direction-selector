@@ -345,7 +345,7 @@ def test_mcp_jsonrpc_roundtrip_and_peer_delegation(tmp_path: Path) -> None:
     init_r = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init_r["result"]["serverInfo"]["name"] == "rds-swarm"
     tools_r = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert len(tools_r["result"]["tools"]) == 12
+    assert len(tools_r["result"]["tools"]) == 16
     assert all(t["inputSchema"].get("additionalProperties") is False for t in tools_r["result"]["tools"])
 
     # Content-Length framing and newline framing helpers
@@ -397,10 +397,12 @@ def test_privacy_and_line_budget() -> None:
     assert rds_cli_lines <= 650
     local_re = re.compile(r"[A-Za-z]:[/\\](?:Users|Myfile|ALL IN AI)")
     for rel in (
+        "scripts/rds_harness.py",
         "scripts/rds_swarm_store.py",
         "scripts/rds_swarm_workspace.py",
         "scripts/rds_swarm_runtime.py",
         "scripts/rds_swarm_runner.py",
+        "scripts/rds_swarm_tree.py",
         "scripts/rds_swarm.py",
         "scripts/rds_swarm_mcp.py",
         "extras/pi/extensions/swarm/index.ts",

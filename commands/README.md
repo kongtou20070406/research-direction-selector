@@ -13,5 +13,6 @@ Dispatched on leading `/<name>` by `scripts/skill_router.py` across Antigravity,
 | `/closeread` | Hostile whole-repo pre-freeze close-read (symbols, grounding, parity, layering) |
 | `/sanity` | Pre-run anti-self-deception check (real graph, 0-train shortcut, isolation, 5-min probe) |
 | `/sharpen` | Push a task, theory, or question deeper (not bigger) via 4 expert prompts |
+| `/swarm-it` | Parallel multi-harness coroutines (`--harness auto`) + host subagents with lossless `context_refs` & `verify_cmd` |
 | `/handoff` | Single self-contained session handoff code block + plain-language open decisions |
 | `/bro` | Plain-human restatement with zero jargon or fluff |

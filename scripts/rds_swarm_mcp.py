@@ -1,4 +1,4 @@
-"""Pure-stdlib local stdio MCP server (`rds-swarm`) exposing 12 explicit user-triggered swarm tools."""
+"""Pure-stdlib local stdio MCP server (`rds-swarm`) exposing 16 explicit RLM coroutine & multi-harness swarm tools."""
 
 from __future__ import annotations
 
@@ -13,15 +13,19 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+import rds_harness  # noqa: E402
 import rds_swarm  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "rds-swarm", "version": "8.28.6"}
+SERVER_INFO = {"name": "rds-swarm", "version": "9.0.0"}
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 
 _STR = {"type": "string"}
 _BOOL = {"type": "boolean"}
 _STRS = {"type": "array", "items": _STR}
+_REFS = {"type": "array", "items": {"oneOf": [_STR, {"type": "object"}]}}
 _MODE = {"type": "string", "enum": ["inherit", "share", "branch"]}
+_HARNESS = {"type": "string", "enum": list(rds_harness.VALID_HARNESS_OPTS)}
 
 
 def _schema(required: list[str], props: dict[str, Any], *, one_of: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -34,26 +38,30 @@ def _schema(required: list[str], props: dict[str, Any], *, one_of: list[dict[str
 TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "swarm_init",
-        "description": "Initialize an explicit user-triggered RDS Swarm backed by SQLite WAL and pi workers.",
+        "description": "Initialize an explicit user-triggered RDS Swarm backed by SQLite WAL and pluggable CLI harnesses.",
         "inputSchema": _schema(
             ["title"],
             {
-                "title": _STR, "project_root": _STR, "model": _STR, "workspace_mode": _MODE,
+                "title": _STR, "project_root": _STR, "model": _STR, "harness": _HARNESS, "workspace_mode": _MODE,
                 "base_ref": _STR, "max_parallel": {"type": "integer", "minimum": 1},
-                "max_workers": {"type": "integer", "minimum": 1}, "timeout_sec": {"type": "integer", "minimum": 1},
+                "max_workers": {"type": "integer", "minimum": 1}, "max_depth": {"type": "integer", "minimum": 1},
+                "token_budget": {"type": "integer", "minimum": 0}, "timeout_sec": {"type": "integer", "minimum": 1},
                 "verify_cmd": _STR, "request_id": _STR,
             },
         ),
     },
     {
         "name": "swarm_add",
-        "description": "Add one or more wave-1 (or --from) workers to a swarm.",
+        "description": "Add one or more wave-1 (or --from) coroutines to a swarm with optional multi-harness routing and lossless context_refs.",
         "inputSchema": _schema(
             ["swarm_id", "name"],
             {
                 "swarm_id": _STR, "name": _STR, "n": {"type": "integer", "minimum": 1},
                 "brief": _STR, "tasks": _STRS, "from": _STRS, "write": _BOOL,
-                "model": _STR, "workspace_mode": _MODE, "verify_cmd": _STR,
+                "harness": _HARNESS, "model": _STR, "workspace_mode": _MODE, "verify_cmd": _STR,
+                "context_refs": _REFS, "token_budget": {"type": "integer", "minimum": 0},
+                "max_depth": {"type": "integer", "minimum": 1}, "suspend": _BOOL,
+                "auto_rework": {"type": "integer", "minimum": 0, "maximum": 10},
                 "timeout_sec": {"type": "integer", "minimum": 1}, "request_id": _STR, "project_root": _STR,
             },
             one_of=[{"required": ["brief"]}, {"required": ["tasks"]}],
@@ -61,17 +69,64 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "swarm_expand",
-        "description": "Expand a next-wave branch from verified done parent worker(s), injecting parent gists, patches, and active tombstones.",
+        "description": "Expand a next-wave branch from verified done/suspended parent worker(s), injecting lossless context_refs, patches, and active tombstones.",
         "inputSchema": _schema(
             ["swarm_id", "name", "from"],
             {
                 "swarm_id": _STR, "name": _STR, "from": _STRS, "n": {"type": "integer", "minimum": 1},
                 "brief": _STR, "tasks": _STRS, "write": _BOOL, "allow_unverified": _BOOL,
-                "model": _STR, "workspace_mode": _MODE, "verify_cmd": _STR,
+                "harness": _HARNESS, "model": _STR, "workspace_mode": _MODE, "verify_cmd": _STR,
+                "context_refs": _REFS, "token_budget": {"type": "integer", "minimum": 0},
+                "max_depth": {"type": "integer", "minimum": 1}, "suspend": _BOOL,
+                "auto_rework": {"type": "integer", "minimum": 0, "maximum": 10},
                 "timeout_sec": {"type": "integer", "minimum": 1}, "request_id": _STR, "project_root": _STR,
             },
             one_of=[{"required": ["brief"]}, {"required": ["tasks"]}],
         ),
+    },
+    {
+        "name": "swarm_call",
+        "description": "RLM recursive child coroutine call (depth < max_depth) inheriting parent token budget, workspace isolation, and lossless context_refs.",
+        "inputSchema": _schema(
+            ["swarm_id", "parent_worker", "name", "brief"],
+            {
+                "swarm_id": _STR, "parent_worker": _STR, "name": _STR, "brief": _STR,
+                "harness": _HARNESS, "model": _STR, "workspace_mode": _MODE, "write": _BOOL,
+                "suspend": _BOOL, "context_refs": _REFS, "token_budget": {"type": "integer", "minimum": 0},
+                "max_depth": {"type": "integer", "minimum": 1}, "verify_cmd": _STR,
+                "auto_rework": {"type": "integer", "minimum": 0, "maximum": 10},
+                "timeout_sec": {"type": "integer", "minimum": 1}, "request_id": _STR, "project_root": _STR,
+            },
+        ),
+    },
+    {
+        "name": "swarm_resume",
+        "description": "Wake a suspended or done coroutine in-place via native harness session ID, injecting follow-up message and lossless context_refs.",
+        "inputSchema": _schema(
+            ["swarm_id", "worker", "message"],
+            {
+                "swarm_id": _STR, "worker": _STR, "message": _STR, "context_refs": _REFS,
+                "suspend": _BOOL, "write": _BOOL, "verify_cmd": _STR,
+                "auto_rework": {"type": "integer", "minimum": 0, "maximum": 10},
+                "timeout_sec": {"type": "integer", "minimum": 1}, "request_id": _STR, "project_root": _STR,
+            },
+        ),
+    },
+    {
+        "name": "swarm_a2a",
+        "description": "Point-to-point agent-to-agent message delivery with lossless context_refs (never broadcasts to global board).",
+        "inputSchema": _schema(
+            ["swarm_id", "to_worker", "message"],
+            {
+                "swarm_id": _STR, "from_worker": _STR, "to_worker": _STR, "message": _STR,
+                "context_refs": _REFS, "wake": _BOOL, "request_id": _STR, "project_root": _STR,
+            },
+        ),
+    },
+    {
+        "name": "swarm_harnesses",
+        "description": "Probe installed local harness CLIs (pi, codex, claude, gemini), versions, probe latencies, and role recommendations.",
+        "inputSchema": _schema([], {"include_version": _BOOL, "timeout": {"type": "integer", "minimum": 1}}),
     },
     {
         "name": "swarm_status",
@@ -85,7 +140,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "swarm_post",
-        "description": "Post a message to the swarm board; @mentioning a done worker wakes it once into waiting.",
+        "description": "Post a message to the swarm board; @mentioning a done or suspended worker wakes it once into waiting.",
         "inputSchema": _schema(["swarm_id", "body"], {"swarm_id": _STR, "author": _STR, "body": _STR, "artifacts": _STRS, "request_id": _STR, "project_root": _STR}),
     },
     {
@@ -100,7 +155,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "swarm_verify",
-        "description": "Run or re-run the trusted local verifier command on a worker without altering its done/failed state.",
+        "description": "Run or re-run the trusted local verifier command on a worker without altering its done/suspended/failed state.",
         "inputSchema": _schema(["swarm_id", "worker"], {"swarm_id": _STR, "worker": _STR, "cmd": _STR, "request_id": _STR, "project_root": _STR}),
     },
     {
@@ -146,8 +201,33 @@ def _validate_args(name: str, args: dict[str, Any]) -> None:
             raise _InvalidToolArgError(f"invalid boolean parameter: {k}")
         if t == "string" and not isinstance(v, str):
             raise _InvalidToolArgError(f"invalid string parameter: {k}")
-        if t == "array" and (not isinstance(v, list) or not all(isinstance(x, str) for x in v)):
-            raise _InvalidToolArgError(f"invalid string array parameter: {k}")
+        if t == "array":
+            if not isinstance(v, list):
+                raise _InvalidToolArgError(f"invalid array parameter: {k}")
+            items = ps.get("items") or {}
+            if items.get("type") == "string" and not all(isinstance(x, str) for x in v):
+                raise _InvalidToolArgError(f"invalid string array parameter: {k}")
+            if "oneOf" in items and not all(isinstance(x, (str, dict)) for x in v):
+                raise _InvalidToolArgError(f"invalid context_refs array parameter: {k}")
+        if "minimum" in ps and isinstance(v, (int, float)) and not isinstance(v, bool) and v < ps["minimum"]:
+            raise _InvalidToolArgError(f"parameter below minimum: {k}")
+        if "maximum" in ps and isinstance(v, (int, float)) and not isinstance(v, bool) and v > ps["maximum"]:
+            raise _InvalidToolArgError(f"parameter above maximum: {k}")
+        if "enum" in ps and v not in ps["enum"]:
+            raise _InvalidToolArgError(f"invalid enum parameter: {k}")
+    one_of = spec.get("oneOf")
+    if isinstance(one_of, list) and one_of:
+        matched = False
+        for branch in one_of:
+            reqs = branch.get("required") or ()
+            if reqs and all(
+                (r in args and args[r] is not None and (not isinstance(args[r], str) or bool(args[r].strip())) and (not isinstance(args[r], list) or bool(args[r])))
+                for r in reqs
+            ):
+                matched = True
+                break
+        if not matched:
+            raise _InvalidToolArgError("missing required oneOf parameter")
 
 
 def dispatch_tool(
@@ -165,13 +245,16 @@ def dispatch_tool(
     args = dict(arguments or {})
     _validate_args(name, args)
     cmd = name.removeprefix("swarm_")
+    if cmd == "harnesses":
+        return rds_swarm.swarm_harnesses(include_version=bool(args.get("include_version", True)), timeout=float(args.get("timeout", 4.0)))
     if cmd == "init":
         return rds_swarm.swarm_init(
             title=args["title"], project_root=args.get("project_root"), model=args.get("model", ""),
-            workspace_mode=args.get("workspace_mode", "branch"), base_ref=args.get("base_ref", ""),
-            max_parallel=args.get("max_parallel", 4), max_workers=args.get("max_workers", 32),
-            timeout_sec=args.get("timeout_sec", 300), verify_cmd=args.get("verify_cmd", ""),
-            request_id=args.get("request_id", ""), db_path=db_path,
+            harness=args.get("harness", "pi"), workspace_mode=args.get("workspace_mode", "branch"),
+            base_ref=args.get("base_ref", ""), max_parallel=args.get("max_parallel", 4),
+            max_workers=args.get("max_workers", 32), max_depth=args.get("max_depth", 3),
+            token_budget=args.get("token_budget", 0), timeout_sec=args.get("timeout_sec", 300),
+            verify_cmd=args.get("verify_cmd", ""), request_id=args.get("request_id", ""), db_path=db_path,
         )
     sid = args["swarm_id"]
     if cmd in ("add", "expand"):
@@ -179,14 +262,39 @@ def dispatch_tool(
         kw: dict[str, Any] = dict(
             name=args["name"], n=args.get("n"), brief=args.get("brief", ""), tasks=args.get("tasks"),
             from_workers=args.get("from"), write=bool(args.get("write", False)),
-            model=args.get("model", ""), workspace_mode=args.get("workspace_mode", ""),
-            verify_cmd=args.get("verify_cmd", ""), timeout_sec=args.get("timeout_sec"),
-            request_id=args.get("request_id", ""), project_root=args.get("project_root"),
-            db_path=db_path, sync=sync, runner=runner,
+            harness=args.get("harness", ""), model=args.get("model", ""), workspace_mode=args.get("workspace_mode", ""),
+            verify_cmd=args.get("verify_cmd", ""), context_refs=args.get("context_refs"),
+            token_budget=args.get("token_budget"), max_depth=args.get("max_depth"),
+            suspend=bool(args.get("suspend", False)), auto_rework=int(args.get("auto_rework", 0)),
+            timeout_sec=args.get("timeout_sec"), request_id=args.get("request_id", ""),
+            project_root=args.get("project_root"), db_path=db_path, sync=sync, runner=runner,
         )
         if cmd == "expand":
             kw["allow_unverified"] = bool(args.get("allow_unverified", False))
         return fn(sid, **kw)
+    if cmd == "call":
+        return rds_swarm.swarm_call(
+            sid, parent_worker=args["parent_worker"], name=args["name"], brief=args["brief"],
+            harness=args.get("harness", ""), model=args.get("model", ""), workspace_mode=args.get("workspace_mode", ""),
+            write=bool(args.get("write", False)), suspend=bool(args.get("suspend", True)),
+            context_refs=args.get("context_refs"), token_budget=args.get("token_budget"), max_depth=args.get("max_depth"),
+            verify_cmd=args.get("verify_cmd", ""), auto_rework=int(args.get("auto_rework", 0)),
+            timeout_sec=args.get("timeout_sec"), request_id=args.get("request_id", ""),
+            project_root=args.get("project_root"), db_path=db_path, sync=sync, runner=runner,
+        )
+    if cmd == "resume":
+        return rds_swarm.swarm_resume(
+            sid, worker=args["worker"], message=args["message"], context_refs=args.get("context_refs"),
+            suspend=args.get("suspend"), write=args.get("write"), verify_cmd=args.get("verify_cmd", ""),
+            auto_rework=args.get("auto_rework"), timeout_sec=args.get("timeout_sec"),
+            request_id=args.get("request_id", ""), project_root=args.get("project_root"), db_path=db_path, sync=sync, runner=runner,
+        )
+    if cmd == "a2a":
+        return rds_swarm.swarm_a2a(
+            sid, to_worker=args["to_worker"], message=args["message"], from_worker=args.get("from_worker", "coordinator"),
+            context_refs=args.get("context_refs"), wake=bool(args.get("wake", True)),
+            request_id=args.get("request_id", ""), project_root=args.get("project_root"), db_path=db_path, sync=sync, runner=runner,
+        )
     if cmd == "status":
         return rds_swarm.swarm_status(sid, wave=args.get("wave"), project_root=args.get("project_root"), db_path=db_path)
     if cmd == "board":
@@ -247,16 +355,20 @@ def handle_jsonrpc_message(msg: Any, *, db_path: Path | None = None, runner=None
 
 
 def _read_message(stream) -> tuple[dict[str, Any] | None, bool]:
-    line = stream.readline()
+    line = stream.readline(MAX_MESSAGE_BYTES + 1)
     if not line:
         return None, False
+    if len(line) > MAX_MESSAGE_BYTES:
+        raise ValueError("MCP message exceeds MAX_MESSAGE_BYTES")
     stripped = line.strip()
     if not stripped:
         return None, True
     if stripped.lower().startswith(b"content-length:"):
         length = int(stripped.split(b":", 1)[1].strip())
+        if length < 0 or length > MAX_MESSAGE_BYTES:
+            raise ValueError("invalid Content-Length")
         while True:
-            hdr = stream.readline()
+            hdr = stream.readline(8192)
             if not hdr or hdr in (b"\r\n", b"\n"):
                 break
         body = stream.read(length)

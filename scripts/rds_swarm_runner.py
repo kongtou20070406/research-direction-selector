@@ -1,4 +1,4 @@
-"""Detached worker supervisor entrypoint for RDS Swarm (`rds_swarm_runner.py`)."""
+"""Detached coroutine supervisor entrypoint for RDS Swarm (`rds_swarm_runner.py`, multi-harness + auto-rework)."""
 
 from __future__ import annotations
 
@@ -13,15 +13,62 @@ from typing import Any
 sys.dont_write_bytecode = True
 
 _HERE = Path(__file__).resolve().parent
-_REPO_ROOT = _HERE.parent
-_OPS_DIR = _REPO_ROOT / "extras" / "ops"
-for _p in (str(_HERE), str(_OPS_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 
-import pi_flow  # noqa: E402
+import rds_harness  # noqa: E402
 import rds_swarm_runtime as rt  # noqa: E402
 import rds_swarm_store as store  # noqa: E402
+
+
+def _write_turn_receipt(
+    ws_root: Path,
+    *,
+    worker_name: str,
+    turn_idx: int,
+    harness: str,
+    model: str,
+    res: dict[str, Any],
+    parsed: dict[str, Any],
+    verifier: dict[str, Any],
+    budget_exceeded: bool = False,
+    overage_tokens: int = 0,
+) -> str | None:
+    """Persist lossless raw turn output & metadata on disk so downstream coroutines can read primary truth."""
+    try:
+        rdir = ws_root / "receipts"
+        rdir.mkdir(parents=True, exist_ok=True)
+        rpath = rdir / f"{worker_name}_turn{turn_idx}.json"
+        payload = {
+            "worker_name": worker_name,
+            "turn": turn_idx,
+            "harness": harness,
+            "model": model,
+            "ok": bool(res.get("ok")),
+            "returncode": res.get("returncode"),
+            "session_id": res.get("session_id"),
+            "token_usage": res.get("token_usage") or {},
+            "tokens_used": int(res.get("tokens_used") or 0),
+            "budget_exceeded": bool(budget_exceeded),
+            "overage_tokens": max(0, int(overage_tokens)),
+            "attempts": res.get("attempts") or [],
+            "tool_calls": res.get("tool_calls") or [],
+            "raw_text": res.get("text") or "",
+            "parsed_json": res.get("json"),
+            "artifact_paths": parsed.get("artifact_paths") or [],
+            "context_refs": parsed.get("context_refs") or [],
+            "metrics": parsed.get("metrics") or {},
+            "verifier": verifier,
+            "error": res.get("error"),
+            "stderr": res.get("stderr") or "",
+            "saved_at": time.time(),
+        }
+        tmp = rpath.with_name(f".{rpath.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, rpath)
+        return str(rpath)
+    except OSError:
+        return None
 
 
 def run_worker_once(
@@ -34,7 +81,7 @@ def run_worker_once(
     runner=None,
     verifier_fn=None,
 ) -> int:
-    """Claim one waiting worker, run isolated pi worker + optional verifier, and commit structured result."""
+    """Claim one waiting coroutine, run spawn/resume on selected harness + verifier/auto-rework, and commit state."""
     conn = store.connect(db_path)
     try:
         now = time.time()
@@ -47,11 +94,29 @@ def run_worker_once(
         if worker["state"] != "waiting" or (launch_id and worker.get("launch_id") != launch_id):
             conn.execute("ROLLBACK")
             return 0
+
+        token_budget = int(worker.get("token_budget") or 0)
+        prev_tokens = int(worker.get("tokens_used") or 0)
+        if token_budget > 0 and prev_tokens >= token_budget:
+            conn.execute(
+                "UPDATE workers SET state = 'failed', pid = NULL, child_pid = NULL, error = ?, "
+                "finished_at = ?, updated_at = ? WHERE swarm_id = ? AND worker_name = ?",
+                (f"BUDGET_EXCEEDED ({prev_tokens}/{token_budget})", now, now, swarm_id, worker_name),
+            )
+            store.bump_revision(conn, swarm_id, now=now)
+            conn.execute("COMMIT")
+            return 1
+
         tombstones = store.list_tombstones(conn, swarm_id, active_only=True)
         tomb_ids = [int(t["id"]) for t in tombstones]
         parent_names = json.loads(worker.get("parent_workers") or "[]")
         parent_rows = [p for nm in parent_names if (p := store.get_worker(conn, swarm_id, nm)) is not None]
         pending_mentions = json.loads(worker.get("pending_mentions") or "[]")
+        claim_tok = launch_id or f"claim_{worker_name}_{int(now * 1000)}"
+        a2a_candidates = store.list_a2a_messages(conn, swarm_id, to_worker=worker_name, pending_only=True, unclaimed_only=True, limit=50)
+        claimed_ids = set(store.claim_a2a_messages(conn, swarm_id, [int(m["id"]) for m in a2a_candidates], claim_id=claim_tok, now=now))
+        a2a_pending = [m for m in a2a_candidates if int(m["id"]) in claimed_ids]
+
         conn.execute(
             "UPDATE workers SET state = 'working', pid = ?, started_at = ?, tombstone_ids = ?, "
             "pending_mentions = '[]', updated_at = ? WHERE swarm_id = ? AND worker_name = ?",
@@ -60,16 +125,10 @@ def run_worker_once(
         conn.execute("COMMIT")
 
         workdir = Path(worker["workdir"])
+        ws_root = Path(swarm["workspace_root"])
+        session_dir = ws_root / ".sessions"
         patch_dir = workdir / ".rds-swarm" / "parents"
         patch_paths = [str(p) for p in sorted(patch_dir.glob("*.patch"))] if patch_dir.is_dir() else []
-        prompt = rt.build_worker_prompt(
-            swarm=swarm,
-            worker=worker,
-            parent_rows=parent_rows,
-            tombstones=tombstones,
-            pending_mentions=pending_mentions,
-            patch_paths=patch_paths,
-        )
 
         def _on_spawn(child_pid: int) -> None:
             try:
@@ -89,53 +148,240 @@ def run_worker_once(
         eff_write = bool(write_enabled or int(worker.get("write_enabled") or 0))
         tools = rt.WRITE_TOOLS if eff_write else rt.READONLY_TOOLS
         timeout_sec = int(worker.get("timeout_sec") or swarm["timeout_sec"])
-        res = pi_flow.run_pi_worker(
-            prompt,
-            cwd=workdir,
-            role=worker_name,
-            model=worker["model"],
-            tools=tools,
-            timeout=timeout_sec,
-            runner=runner,
-            on_spawn=_on_spawn,
-        )
+        req_harness = str(worker.get("harness") or swarm.get("default_harness") or "pi").strip().lower()
+        fallback_chain: list[str] = []
+        eff_model = str(worker.get("model") or "")
+        if req_harness == "auto":
+            sel = rds_harness.select_harness("auto", role=worker_name, write_enabled=eff_write, model=eff_model)
+            eff_harness = sel["harness"]
+            eff_model = sel["model"] or eff_model
+            fallback_chain = list(sel["fallback_chain"])
+        else:
+            eff_harness = req_harness
 
+        existing_sid = rds_harness.validate_session_id(worker.get("harness_session_id"))
+        is_native_resume = bool(existing_sid and int(worker.get("resume_count") or 0) > 0)
+
+        if is_native_resume:
+            incoming_refs: list[Any] = []
+            for am in a2a_pending:
+                try:
+                    incoming_refs.extend(json.loads(am.get("context_refs_json") or "[]"))
+                except ValueError:
+                    pass
+            try:
+                incoming_refs.extend(json.loads(worker.get("context_refs_json") or "[]"))
+            except ValueError:
+                pass
+            prompt = rt.build_resume_prompt(
+                swarm=swarm,
+                worker=worker,
+                follow_ups=pending_mentions,
+                a2a_messages=a2a_pending,
+                new_context_refs=rt.normalize_context_refs(incoming_refs),
+                tombstones=tombstones,
+            )
+            res = rds_harness.resume(
+                eff_harness,
+                str(existing_sid),
+                prompt,
+                cwd=workdir,
+                model=eff_model,
+                tools=tools,
+                write_enabled=eff_write,
+                timeout=timeout_sec,
+                session_dir=session_dir,
+                role=worker_name,
+                on_spawn=_on_spawn,
+                runner=runner,
+            )
+        else:
+            prompt = rt.build_worker_prompt(
+                swarm=swarm,
+                worker=worker,
+                parent_rows=parent_rows,
+                tombstones=tombstones,
+                pending_mentions=pending_mentions,
+                patch_paths=patch_paths,
+                a2a_messages=a2a_pending,
+            )
+            res = rds_harness.spawn(
+                eff_harness,
+                prompt,
+                cwd=workdir,
+                model=eff_model,
+                tools=tools,
+                write_enabled=eff_write,
+                timeout=timeout_sec,
+                session_dir=session_dir,
+                role=worker_name,
+                on_spawn=_on_spawn,
+                runner=runner,
+                fallback_harnesses=fallback_chain,
+            )
+
+        actual_harness = str(res.get("harness") or eff_harness)
+        actual_model = str(res.get("model") or eff_model)
+        eff_sid = rds_harness.validate_session_id(res.get("session_id")) or existing_sid
+        total_tokens = prev_tokens + int(res.get("tokens_used") or 0)
+        total_turn_elapsed = float(res.get("elapsed_sec") or 0.0)
         parsed = rt.parse_worker_protocol(res.get("text") or "", res.get("json"))
+
         verify_cmd = (worker.get("verify_cmd") or swarm.get("verify_cmd") or "").strip()
-        ver: dict[str, Any] = {"status": "skipped", "returncode": None, "metrics": {}}
+        ver: dict[str, Any] = {"status": "skipped", "returncode": None, "metrics": {}, "stderr_tail": "", "stdout_tail": ""}
         if res.get("ok") and verify_cmd:
             vfn = verifier_fn or rt.run_verifier
             ver = vfn(verify_cmd, workdir, timeout_sec=min(timeout_sec, 180))
 
+        turn_idx = int(worker.get("resume_count") or 0) + 1
+        budget_exceeded = bool(token_budget > 0 and total_tokens > token_budget)
+        receipt_path = _write_turn_receipt(
+            ws_root, worker_name=worker_name, turn_idx=turn_idx, harness=actual_harness,
+            model=actual_model, res=res, parsed=parsed, verifier=ver,
+            budget_exceeded=budget_exceeded, overage_tokens=(total_tokens - token_budget) if budget_exceeded else 0,
+        )
+
+        # Deterministic verify_cmd auto-rework loop using native session resume + automatic tombstone on exhaustion
+        rework_max = min(10, max(0, int(worker.get("auto_rework_max") or 0)))
+        rework_count = int(worker.get("auto_rework_count") or 0)
+        extra_resumes = 0
+        auto_tombstone: tuple[str, str] | None = None
+        if res.get("ok") and verify_cmd and ver.get("status") == "failed" and rework_max > 0:
+            vfn = verifier_fn or rt.run_verifier
+            while ver.get("status") == "failed" and rework_count < rework_max:
+                if token_budget > 0 and total_tokens >= token_budget:
+                    auto_tombstone = (
+                        "TOKEN_BUDGET_EXHAUSTED",
+                        f"tokens_used={total_tokens} >= token_budget={token_budget}; rc={ver.get('returncode')} {str(ver.get('stderr_tail') or '')[:220]}",
+                    )
+                    break
+                if not eff_sid:
+                    break
+                rework_count += 1
+                extra_resumes += 1
+                rw_worker = dict(worker, resume_count=int(worker.get("resume_count") or 0) + extra_resumes)
+                rw_prompt = rt.build_resume_prompt(
+                    swarm=swarm,
+                    worker=rw_worker,
+                    follow_ups=[f"Auto-rework attempt {rework_count}/{rework_max}: fix the failing verification command and re-verify."],
+                    new_context_refs=([{"kind": "json_receipt", "path": receipt_path}] if receipt_path else []),
+                    tombstones=tombstones,
+                    verifier_feedback={
+                        "cmd": verify_cmd,
+                        "returncode": ver.get("returncode"),
+                        "stderr_tail": ver.get("stderr_tail") or "",
+                        "stdout_tail": ver.get("stdout_tail") or "",
+                    },
+                )
+                res2 = rds_harness.resume(
+                    actual_harness,
+                    eff_sid,
+                    rw_prompt,
+                    cwd=workdir,
+                    model=actual_model,
+                    tools=tools,
+                    write_enabled=eff_write,
+                    timeout=timeout_sec,
+                    session_dir=session_dir,
+                    role=worker_name,
+                    on_spawn=_on_spawn,
+                    runner=runner,
+                )
+                res = res2
+                eff_sid = rds_harness.validate_session_id(res2.get("session_id")) or eff_sid
+                total_tokens += int(res2.get("tokens_used") or 0)
+                total_turn_elapsed += float(res2.get("elapsed_sec") or 0.0)
+                parsed = rt.parse_worker_protocol(res.get("text") or "", res.get("json"))
+                budget_exceeded = bool(token_budget > 0 and total_tokens > token_budget)
+                if not res.get("ok"):
+                    break
+                ver = vfn(verify_cmd, workdir, timeout_sec=min(timeout_sec, 180))
+                turn_idx += 1
+                receipt_path = _write_turn_receipt(
+                    ws_root, worker_name=worker_name, turn_idx=turn_idx, harness=actual_harness,
+                    model=actual_model, res=res, parsed=parsed, verifier=ver,
+                    budget_exceeded=budget_exceeded, overage_tokens=(total_tokens - token_budget) if budget_exceeded else 0,
+                )
+            if res.get("ok") and ver.get("status") == "failed" and auto_tombstone is None:
+                auto_tombstone = (
+                    "VERIFY_REWORK_EXHAUSTED",
+                    f"rework {rework_count}/{rework_max} failed rc={ver.get('returncode')} {str(ver.get('stderr_tail') or '')[:240]}",
+                )
+
+        budget_exceeded = bool(token_budget > 0 and total_tokens > token_budget)
         end_ts = time.time()
         conn.execute("BEGIN IMMEDIATE")
         cur = store.get_worker(conn, swarm_id, worker_name)
         if not cur or cur["state"] in ("pruned", "killed"):
-            conn.execute("ROLLBACK")
+            store.release_a2a_claims(conn, swarm_id, claim_id=claim_tok)
+            conn.execute("COMMIT")
             return 0
         cancelled = bool(int(cur.get("cancel_requested") or 0))
-        final_state = "killed" if cancelled else ("done" if res.get("ok") else "failed")
+        want_suspend = bool(int(cur.get("suspend_on_finish") or 0))
+        if cancelled:
+            final_state = "killed"
+        elif not res.get("ok"):
+            final_state = "failed"
+        elif auto_tombstone is not None:
+            final_state = "pruned"
+        elif budget_exceeded:
+            final_state = "failed"
+        elif want_suspend:
+            final_state = "suspended"
+        else:
+            final_state = "done"
+
         err_msg = None
         if final_state == "killed":
             err_msg = "CANCELLED"
+        elif final_state == "pruned" and auto_tombstone is not None:
+            err_msg = f"PRUNED: {auto_tombstone[0]}"
+        elif budget_exceeded and final_state == "failed":
+            err_msg = f"BUDGET_EXCEEDED ({total_tokens}/{token_budget})"
         elif final_state == "failed":
             err_msg = str(res.get("error") or res.get("stderr") or f"rc={res.get('returncode')}")[:240]
-        total_elapsed = round(float(cur.get("elapsed_sec") or 0.0) + float(res.get("elapsed_sec") or max(0.0, end_ts - now)), 3)
+
+        total_elapsed = round(float(cur.get("elapsed_sec") or 0.0) + max(total_turn_elapsed, max(0.0, end_ts - now)), 3)
         merged_metrics = dict(parsed["metrics"])
         if isinstance(ver.get("metrics"), dict):
             merged_metrics.update(ver["metrics"])
+
+        existing_refs = json.loads(cur.get("context_refs_json") or "[]")
+        new_refs = list(parsed.get("context_refs") or [])
+        if receipt_path:
+            new_refs.append({"kind": "json_receipt", "path": receipt_path, "note": f"turn {turn_idx} raw receipt"})
+        overflow_p = ws_root / "receipts" / f"{worker_name}_refs_index.json"
+        merged_refs = rt.merge_context_refs(existing_refs, new_refs, overflow_index_path=overflow_p)
+        eff_resume_count = int(cur.get("resume_count") or 0) + extra_resumes
+
+        if final_state in ("done", "suspended") or (res.get("ok") and final_state == "pruned"):
+            store.confirm_a2a_delivered(conn, swarm_id, claim_id=claim_tok)
+        else:
+            store.release_a2a_claims(conn, swarm_id, claim_id=claim_tok)
+
         conn.execute(
-            "UPDATE workers SET state = ?, pid = NULL, child_pid = NULL, gist = ?, artifact_paths = ?, "
-            "verifier_status = ?, verifier_returncode = ?, verifier_metric_json = ?, elapsed_sec = ?, "
+            "UPDATE workers SET state = ?, harness = ?, model = ?, harness_session_id = ?, pid = NULL, child_pid = NULL, "
+            "gist = ?, artifact_paths = ?, context_refs_json = ?, last_output_path = ?, "
+            "verifier_status = ?, verifier_returncode = ?, verifier_metric_json = ?, last_verifier_stderr = ?, "
+            "tokens_used = ?, resume_count = ?, auto_rework_count = ?, elapsed_sec = ?, "
             "returncode = ?, error = ?, finished_at = ?, updated_at = ? "
             "WHERE swarm_id = ? AND worker_name = ?",
             (
                 final_state,
+                actual_harness,
+                actual_model,
+                eff_sid,
                 parsed["gist"],
                 json.dumps(parsed["artifact_paths"], ensure_ascii=False),
+                json.dumps(merged_refs, ensure_ascii=False),
+                receipt_path or cur.get("last_output_path"),
                 ver["status"],
                 ver.get("returncode"),
                 json.dumps(merged_metrics, ensure_ascii=False),
+                (ver.get("stderr_tail") or "")[:1600] or None,
+                total_tokens,
+                eff_resume_count,
+                rework_count,
                 total_elapsed,
                 res.get("returncode"),
                 err_msg,
@@ -145,12 +391,18 @@ def run_worker_once(
                 worker_name,
             ),
         )
+        if auto_tombstone is not None:
+            branch_key = str(cur.get("branch") or worker_name)
+            store.record_tombstone(
+                conn, swarm_id, branch=branch_key, reason=auto_tombstone[0], evidence=auto_tombstone[1],
+                do_not_retry=True, created_by="verifier", now=end_ts,
+            )
         store.record_board_post(
             conn,
             swarm_id,
             worker_name=worker_name,
             author=worker_name,
-            kind="gist" if final_state == "done" else "status",
+            kind="gist" if final_state in ("done", "suspended") else "status",
             body=parsed["gist"] or f"{worker_name} -> {final_state}: {err_msg or ''}".strip(),
             mentions=parsed["mentions"],
             artifact_paths=parsed["artifact_paths"],
@@ -164,18 +416,18 @@ def run_worker_once(
                 worker_name=worker_name,
                 author="verifier",
                 kind="verifier",
-                body=f"{worker_name} verifier={ver['status']} rc={ver.get('returncode')} metrics={m_txt}",
+                body=f"{worker_name} verifier={ver['status']} rc={ver.get('returncode')} rework={rework_count}/{rework_max} metrics={m_txt}",
                 now=end_ts,
             )
         store.bump_revision(conn, swarm_id, now=end_ts)
         conn.execute("COMMIT")
-        return 0 if final_state == "done" else 1
+        return 0 if final_state in ("done", "suspended") else 1
     finally:
         conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Detached supervisor runner for one RDS Swarm worker.")
+    ap = argparse.ArgumentParser(description="Detached coroutine supervisor runner for one RDS Swarm worker.")
     ap.add_argument("--db", type=Path, required=True)
     ap.add_argument("--swarm-id", required=True)
     ap.add_argument("--worker-name", required=True)

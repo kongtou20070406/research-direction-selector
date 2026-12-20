@@ -35,14 +35,14 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
 Direct Specialist & Ops Aliases (100% backward compatible):
   Paper    : paper-audit | pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | bilingual | revision-pdf | plain
   Research : program | formal | efficiency | probe | timeline | eta | resources | taste | kb | recall | session | handoff
-  Infra    : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | sync
+  Infra    : colab | quota | proxy | hub | migrate | share | setup | env | init | doctor | check | probe-harnesses | sync
 """
 
 OPS_SUBCOMMANDS = frozenset({
     "install-cli", "resources", "colab", "hub", "quota", "proxy", "sync",
     "doctor", "setup", "env", "init", "check", "migrate", "share",
     "eta", "kb", "recall", "session", "handoff", "timeline", "taste",
-    "flow", "program", "probe", "formal", "efficiency",
+    "flow", "program", "probe", "formal", "efficiency", "probe-harnesses",
 })
 
 
@@ -612,6 +612,7 @@ _ROUTES: dict[str, tuple] = {
     "init": ("fn", _cmd_init),
     "doctor": ("script", "doctor", "main", (), None),
     "check": ("script", "check_routes", "main", (), ["--repo-only"]),
+    "probe-harnesses": ("script", "rds_harness", "main", ("probe",), None),
     "sync": ("fn", _cmd_sync),
 }
 

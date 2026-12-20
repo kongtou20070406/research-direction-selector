@@ -27,7 +27,7 @@ def _load_plain_check():
     return mod
 
 
-def test_minor_auto_upgrade_vs_major_and_missing_guardrails(tmp_path: Path):
+def test_minor_auto_upgrade_vs_major_and_missing_guardrails(tmp_path: Path, monkeypatch):
     base_guarded = {
         "id": "custom",
         "rds_version": "8.7.0",
@@ -55,13 +55,14 @@ def test_minor_auto_upgrade_vs_major_and_missing_guardrails(tmp_path: Path):
     assert major_upg["auto_upgradeable"] is False
     assert major_upg["requires_human"] is True
 
-    # 4. Silent auto-upgrade bumps rds_version in place while preserving custom settings, and router emits ZERO upgrade nag
+    # 4. Silent auto-upgrade bumps rds_version in place on a minor bump while preserving custom settings, and router emits ZERO upgrade nag
+    monkeypatch.setattr(rds_profile, "current_rds_version", lambda *a, **k: "8.9.0")
     prof_p = tmp_path / "profile.json"
     prof_p.write_text(json.dumps(base_guarded), encoding="utf-8")
     hook_out = skill_router.build_hook_output("hello", cwd=tmp_path, profile_path=prof_p)
     assert "[RDS Upgrade]" not in hook_out
     updated = json.loads(prof_p.read_text(encoding="utf-8"))
-    assert updated["rds_version"] == rds_profile.current_rds_version()
+    assert updated["rds_version"] == "8.9.0"
     assert updated["models"] == {"lead": "m1"} and updated["vault"] == "/v"
 
     # 5. Major bump is NOT auto-bumped silently
