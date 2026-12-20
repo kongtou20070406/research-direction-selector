@@ -18,6 +18,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -43,13 +44,17 @@ _SCAR_LEVELS = ("low", "medium", "high")
 _REFRAME_KINDS = ("zero_gpu_surgery", "ambition_upgrade", "alternative_lens")
 _MAX_AUX_BYTES = 512 * 1024
 _MAX_PRIOR_BYTES = 2 * 1024 * 1024
+_MAX_MANUSCRIPT_BYTES = 8 * 1024 * 1024
+_MAX_PDF_BYTES = 50 * 1024 * 1024
+_MAX_PDF_PAGES = 60
 _SINGLETON_FLAGS = frozenset({
     "--mode", "--out-dir", "--prior-summary", "--audit-summary", "--model", "--cross-model",
     "--timeout", "--venue", "--effort", "--pdf", "--focus",
 })
 _SENSITIVE_KEY_RE = re.compile(r"(?:^|[_-])(api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key|auth)$", re.I)
 _EXTRA_SECRET_RE = re.compile(
-    r"\b(?:glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AWS_SECRET_ACCESS_KEY\s*=\s*[^\s\"']{12,})\b"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\b(?:glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AWS_SECRET_ACCESS_KEY\s*=\s*[^\s\"']{12,})\b"
     r"|(?i:\b(?:api[_-]?key|secret[_-]?key|private[_-]?key|password|passwd|auth[_-]?token|access[_-]?key)\b\s*[:=]\s*['\"]?[^\s\"',}\]]{4,}['\"]?)"
 )
 _MOD_CACHE: dict[str, Any] = {}
@@ -88,6 +93,40 @@ def _is_reparse_or_link(path: Path) -> bool:
     except OSError:
         return False
     return stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400))
+
+
+def _has_reparse_ancestor(path: Path) -> bool:
+    cur = path.expanduser()
+    if not cur.is_absolute():
+        cur = Path.cwd() / cur
+    seen: set[Path] = set()
+    while cur not in seen:
+        seen.add(cur)
+        if not (sys.platform == "darwin" and cur in (Path("/var"), Path("/tmp"), Path("/etc"))):
+            if _is_reparse_or_link(cur):
+                return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _atomic_write_json(dest: Path, obj: Any) -> None:
+    d = dest.expanduser()
+    if _has_reparse_ancestor(d):
+        raise ValueError(f"refusing symlink/junction output path: {dest}")
+    d.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".rds_adv_", suffix=".tmp", dir=str(d.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_name, d)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _one_line(val: Any, lim: int | None = None) -> str:
@@ -168,7 +207,7 @@ def _safe_read_bounded(
     """Size-bounded, symlink-contained, secret-scrubbed read -> (text, sha16, err)."""
     try:
         raw_p = path.expanduser()
-        if _is_reparse_or_link(raw_p):
+        if _has_reparse_ancestor(raw_p):
             return "", "", f"refusing symlink/junction path: {path}"
         rp = raw_p.resolve(strict=True)
     except OSError as exc:
@@ -187,6 +226,8 @@ def _safe_read_bounded(
         raw = rp.read_bytes()
     except OSError as exc:
         return "", "", f"cannot read file ({path}): {exc}"
+    if b"\x00" in raw:
+        return "", "", f"refusing binary file with NUL bytes: {path}"
     scrubbed, _ = scrub_sensitive_bytes(raw, is_json=is_json)
     sha16 = hashlib.sha256(scrubbed).hexdigest()[:16]
     txt = scrubbed.decode("utf-8-sig", errors="replace").strip()
@@ -319,7 +360,7 @@ def collect_advisor_context(
             raise ValueError(f"invalid --prior-summary: {err_h}")
         try:
             obj = json.loads(raw_h)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ValueError(f"invalid --prior-summary JSON ({prior_summary}): {exc}") from exc
         if not isinstance(obj, dict):
             raise ValueError(f"invalid --prior-summary ({prior_summary}): expected JSON object")
@@ -347,15 +388,16 @@ def collect_advisor_context(
                 hist_text = _summarize_prior_panel(disk_hist)
                 hist_meta = {"file": "review_history", "sha256": hashlib.sha256(hist_text.encode("utf-8")).hexdigest()[:16], "chars": len(hist_text)}
 
-    # 4. Audit summary: explicit Path must exist, be readable, and bounded (fail closed!)
+    # 4. Audit summary: explicit Path must be contained within allowed project/paper/history roots (fail closed!)
     aud_blk = ""
     if isinstance(audit_summary, Path):
-        raw_a, _, err_a = _safe_read_bounded(audit_summary, max_chars=64_000, max_bytes=_MAX_PRIOR_BYTES, allowed_roots=None, is_json=audit_summary.suffix.lower() == ".json")
+        raw_a, _, err_a = _safe_read_bounded(audit_summary, max_chars=64_000, max_bytes=_MAX_PRIOR_BYTES, allowed_roots=prior_roots, is_json=audit_summary.suffix.lower() == ".json")
         if err_a:
             raise ValueError(f"invalid --audit-summary: {err_a}")
         aud_blk = rp._format_audit_summary(raw_a)
     elif audit_summary:
-        aud_blk = rp._format_audit_summary(str(audit_summary))
+        raw_s, _ = scrub_sensitive_bytes(str(audit_summary).encode("utf-8"))
+        aud_blk = rp._format_audit_summary(raw_s.decode("utf-8", errors="replace"))
 
     return {
         "resolved_target": str(resolved),
@@ -459,11 +501,12 @@ def validate_advisor_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
     if not ok_sq:
         return False, {}, "malformed `human_reader_verdict.scarring_quotes`: expected list of strings"
 
-    raw_tax = parsed.get("taxonomy_audit", [])
-    if not isinstance(raw_tax, list):
-        return False, {}, "`taxonomy_audit` must be a JSON list"
+    if "taxonomy_audit" not in parsed or not isinstance(raw_tax := parsed.get("taxonomy_audit"), list):
+        return False, {}, "missing or non-list required `taxonomy_audit`"
+    if not (1 <= len(raw_tax) <= 12):
+        return False, {}, f"`taxonomy_audit` must contain 1..12 entries (got {len(raw_tax)})"
     tax_audit: list[dict[str, Any]] = []
-    for idx, it in enumerate(raw_tax[:12], 1):
+    for idx, it in enumerate(raw_tax, 1):
         if not isinstance(it, dict):
             return False, {}, f"malformed `taxonomy_audit[{idx}]`: expected object"
         ok_leg, leg = _strict_str(it.get("leg"), lim=300, required=True)
@@ -641,6 +684,39 @@ def format_advisor_compact(payload: dict[str, Any], *, out_dir: Path | None = No
     return "\n".join(phys[:20]) + "\n"
 
 
+def _preflight_manuscript_budget(resolved: Path, pdf_path: Path | None) -> None:
+    """Reject oversize manuscript trees or PDFs BEFORE expanding/rendering to prevent resource exhaustion."""
+    if _has_reparse_ancestor(resolved):
+        raise ValueError(f"refusing symlink/junction manuscript path: {resolved}")
+    if resolved.is_file():
+        sz = resolved.stat().st_size
+        lim = _MAX_PDF_BYTES if resolved.suffix.lower() == ".pdf" else _MAX_MANUSCRIPT_BYTES
+        if sz > lim:
+            raise ValueError(f"manuscript target exceeds {lim}-byte limit ({sz} bytes): {resolved}")
+        base_dir = resolved.parent
+    else:
+        base_dir = resolved
+        tot_tex = 0
+        for p in base_dir.rglob("*"):
+            if p.is_file() and p.suffix.lower() in (".tex", ".bib", ".md") and ".gate_cache" not in p.parts:
+                tot_tex += p.stat().st_size
+                if tot_tex > _MAX_MANUSCRIPT_BYTES:
+                    raise ValueError(f"manuscript directory text sources exceed {_MAX_MANUSCRIPT_BYTES}-byte limit: {base_dir}")
+    chk_pdf = pdf_path.expanduser().resolve() if (pdf_path is not None and pdf_path.expanduser().exists()) else (resolved if (resolved.is_file() and resolved.suffix.lower() == ".pdf") else (resolved.with_suffix(".pdf") if resolved.is_file() and resolved.with_suffix(".pdf").is_file() else None))
+    if chk_pdf is not None and chk_pdf.is_file():
+        if _has_reparse_ancestor(chk_pdf):
+            raise ValueError(f"refusing symlink/junction PDF: {chk_pdf}")
+        if chk_pdf.stat().st_size > _MAX_PDF_BYTES:
+            raise ValueError(f"PDF exceeds {_MAX_PDF_BYTES}-byte limit: {chk_pdf}")
+        try:
+            import fitz  # type: ignore[import-not-found]
+            with fitz.open(str(chk_pdf)) as doc:
+                if len(doc) > _MAX_PDF_PAGES:
+                    raise ValueError(f"PDF exceeds {_MAX_PDF_PAGES}-page render limit ({len(doc)} pages): {chk_pdf}")
+        except ImportError:
+            pass
+
+
 def run_advisor(
     target: Path,
     *,
@@ -663,6 +739,8 @@ def run_advisor(
 ) -> dict[str, Any]:
     """Execute isolated parallel dual-family bird's-eye strategic review (`--single-model` opt-out)."""
     rp = _load_pw("review_panel")
+    if _has_reparse_ancestor(out_dir):
+        raise ValueError(f"refusing symlink/junction --out-dir: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     use_dual = bool(cross_family and not single_model)
     primary = rds_profile.role_model(model, skill="paper-write") if model else rds_profile.role_model("cross-family-reviewer", skill="paper-write")
@@ -676,13 +754,24 @@ def run_advisor(
 
     ctx = collect_advisor_context(target, prior_summary=prior_summary, audit_summary=audit_summary, single_file=single_file, history_dir=history_dir)
     resolved = Path(ctx["resolved_target"])
+    _preflight_manuscript_budget(resolved, pdf_path)
     with rds_profile.isolated_temp_dir("rds_iso_advisor_") as iso_dir:
         base_dir = iso_dir / "_base"
         base_dir.mkdir(parents=True, exist_ok=True)
         mb = rp.prepare_blank_bundle(resolved, out_dir=base_dir, pdf_path=pdf_path, dpi=120, allow_blueprint=True, single_file=single_file)
-        text = Path(mb["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
+        m_path = Path(mb["manuscript_file"])
+        raw_m, _ = scrub_sensitive_bytes(m_path.read_bytes())
+        m_path.write_bytes(raw_m)
+        text = raw_m.decode("utf-8", errors="replace")
         if len(text) > 120_000:
             text = text[:120_000] + "\n\n[TRUNCATED]"
+        safe_manifest = {
+            "manuscript_file": m_path.name, "manuscript_sha256": str(mb["manuscript_sha256"]),
+            "figures_sha256": str(mb.get("figures_sha256") or ""), "bib_files": list(mb.get("bib_files") or []),
+            "source_files": list(mb.get("source_files") or []), "pages_dir": "pages",
+            "page_images": list(mb.get("page_images") or []), "rendered_pages": int(mb.get("rendered_pages") or 0),
+        }
+        (base_dir / "bundle_manifest.json").write_text(json.dumps(safe_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         page_imgs = list(mb.get("page_images") or [])
         prompt = build_advisor_prompt(text, venue=venue, focus=focus, page_images=page_imgs, ctx=ctx)
         base_meta: dict[str, Any] = {
@@ -697,7 +786,7 @@ def run_advisor(
         }
         if dry_run:
             res = {**base_meta, "dry_run": True, "ok": True, "models": [m for _, m in slots], "prompt_chars": len(prompt)}
-            (out_dir / "advisor_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            _atomic_write_json(out_dir / "advisor_summary.json", res)
             return res
 
         def _exec_slot(slot_name: str, mdl: str) -> dict[str, Any]:
@@ -732,7 +821,7 @@ def run_advisor(
     if not valid:
         err = "; ".join(f"{s['slot']}: {s.get('error', 'failed')}" for s in strategists)
         res = {**base_meta, "ok": False, "error": err, "consensus_verdict": "", "verdict_divergence": False, "advisor": {}, "strategists": strategists}
-        (out_dir / "advisor_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_json(out_dir / "advisor_summary.json", res)
         return res
 
     verdicts = [s["advisor"]["patch_verdict"] for s in valid]
@@ -747,10 +836,10 @@ def run_advisor(
         consensus, diverged, res_ok = "DIVERGED_NEEDS_HUMAN", True, False
         div_sum = f"partial_dual_family ({len(valid)}/{len(slots)} succeeded; failed: {'; '.join(failed_slots)})"
     elif disagreed:
-        consensus, diverged, res_ok = "DIVERGED_NEEDS_HUMAN", True, True
+        consensus, diverged, res_ok = "DIVERGED_NEEDS_HUMAN", True, False
         div_sum = ", ".join(f"{s['slot']}={s['advisor']['patch_verdict']}" for s in valid)
     elif has_unknown_tax:
-        consensus, diverged, res_ok = "DIVERGED_NEEDS_HUMAN", True, True
+        consensus, diverged, res_ok = "DIVERGED_NEEDS_HUMAN", True, False
         div_sum = "taxonomy_audit contains `unknown` leg(s); requires human confirmation before editing"
     else:
         consensus, diverged, res_ok, div_sum = verdicts[0], False, True, ""
@@ -766,7 +855,7 @@ def run_advisor(
         **({"advisor_pair": advisor_pair} if advisor_pair else {}),
         "strategists": strategists,
     }
-    (out_dir / "advisor_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(out_dir / "advisor_summary.json", res)
     return res
 
 

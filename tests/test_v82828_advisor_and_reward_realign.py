@@ -225,7 +225,7 @@ def test_advisor_schema_validation_fail_closed_and_cross_family(tmp_path: Path) 
         cross_model="stepthesis/step-5",
         runner=_fake_runner,
     )
-    assert res["ok"] is True
+    assert res["ok"] is False
     assert res["consensus_verdict"] == "DIVERGED_NEEDS_HUMAN"
     assert res["verdict_divergence"] is True
     assert set(res["advisor_pair"].keys()) == {"primary", "cross_family"}
@@ -637,7 +637,49 @@ def test_commit2_taxonomy_honesty_parallel_advisor_freeze_unblock_and_brief(tmp_
         return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
 
     res_unk = rpa.run_advisor(paper / "main.tex", out_dir=tmp_path / "adv_unk", single_model=True, model="codex/gpt-6.3-astra", runner=_unk_tax_runner)
-    assert res_unk["consensus_verdict"] == "DIVERGED_NEEDS_HUMAN" and res_unk["taxonomy_unknown"] is True
+    assert res_unk["ok"] is False and res_unk["consensus_verdict"] == "DIVERGED_NEEDS_HUMAN" and res_unk["taxonomy_unknown"] is True
+
+    # Astra R2 regression checks:
+    # (a) --audit-summary outside allowed roots fails closed (no arbitrary host file exfiltration)
+    outside_aud = tmp_path / "host_secret.txt"
+    outside_aud.write_text("-----BEGIN RSA PRIVATE KEY-----\nSECRET\n-----END RSA PRIVATE KEY-----\n", encoding="utf-8")
+    assert rpa.main([str(paper / "main.tex"), "--audit-summary", str(outside_aud), "--dry-run"]) == 2
+    # (b) missing/empty/>12 taxonomy_audit fails closed
+    no_tax = _valid_advisor_json("LOCAL_FIX_OK", 0)
+    del no_tax["taxonomy_audit"]
+    assert rpa.validate_advisor_payload(no_tax)[0] is False
+    empty_tax = _valid_advisor_json("LOCAL_FIX_OK", 0)
+    empty_tax["taxonomy_audit"] = []
+    assert rpa.validate_advisor_payload(empty_tax)[0] is False
+    over_tax = _valid_advisor_json("LOCAL_FIX_OK", 0)
+    over_tax["taxonomy_audit"] = [over_tax["taxonomy_audit"][0]] * 13
+    assert rpa.validate_advisor_payload(over_tax)[0] is False
+    # (c) manuscript secret scrubbed & bundle_manifest stripped of host paths before staging
+    (paper / "main.tex").write_text("\\documentclass{article}\\begin{document}Key sk-1234567890abcdefghijklmnop.\\end{document}\n", encoding="utf-8")
+    seen_prompt = {}
+    def _scrub_check_runner(cmd, **kw):
+        seen_prompt["txt"] = str(kw.get("input") or "")
+        seen_prompt["manifest"] = (Path(kw["cwd"]) / "bundle_manifest.json").read_text(encoding="utf-8")
+        out_f = next((Path(cmd[j + 1]) for j, t in enumerate(cmd) if t in ("-o", "--output-last-message") and j + 1 < len(cmd)), None)
+        raw = json.dumps(_valid_advisor_json("LOCAL_FIX_OK", 0))
+        if out_f is not None:
+            out_f.write_text(raw, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
+    res_sc = rpa.run_advisor(paper / "main.tex", out_dir=tmp_path / "adv_scrub", single_model=True, model="codex/gpt-6.3-astra", runner=_scrub_check_runner)
+    assert res_sc["ok"] is True and "sk-1234567890" not in seen_prompt["txt"] and "bundle_dir" not in seen_prompt["manifest"]
+    # (d) strict 0.5 half-unit rounding rejects 1.255 -> 1.2 & 62.54% -> 62, and story stage rejects unrelated-table Abstract drop
+    import paper_suite as ps
+    assert ps._explained_by_rounding("1.255", {"1.2"}) is False
+    assert ps._explained_by_rounding("62.54%", {"62"}) is False
+    assert ps._explained_by_rounding("0.6214", {"62%"}) is True
+    def _mk_s(abs_v, body_v, tab_v):
+        empty = {"status": "PASS", "errors": 0, "warnings": 0, "codes": [], "code_counts": {}, "error_counts": {}, "warning_counts": {}, "error_signatures": {}, "warning_signatures": {}, "code_fingerprints": []}
+        dims = {d: dict(empty) for d in ps.DIMENSIONS}
+        dims["simulated_review"] = {**empty, "status": "SKIPPED"}
+        return {"dimensions": dims, "factual_anchors": {"labels": ["tab:1"], "cites": ["a"], "refs": ["tab:1"], "cite_counts": {"a": 1}, "section_numeric_anchors": {"abstract": sum(abs_v.values()), "experiments": sum(body_v.values())}, "total_numeric_anchors": sum(abs_v.values()) + sum(body_v.values()) + sum(tab_v.values()), "table_and_appendix_numeric_anchors": sum(tab_v.values()), "numeric_values": {**abs_v, **body_v, **tab_v}, "table_numeric_values": tab_v, "abstract_numeric_values": abs_v, "table_and_appendix_numeric_values": tab_v, "section_numeric_values": {"abstract": abs_v, "experiments": body_v}}}
+    unrel_base = _mk_s({"84.2": 1, "17": 1}, {"17": 1}, {"84.2": 1, "17": 1})
+    unrel_cur = _mk_s({"17": 1}, {"17": 1}, {"84.2": 1, "17": 1})
+    assert ps.diff_against_baseline(unrel_cur, unrel_base, stage="story")["regression_free"] is False
 
     # 3. Hilbert/Hamming/Orwell prior lives ONLY in paper-write prompts, NOT in rds_taste.build_taste_block(compact=True)
     assert "George Orwell" not in rds_taste.build_taste_block(compact=True)

@@ -211,11 +211,11 @@ def _hash_figure_assets(target: Path, pages_dir: Path) -> tuple[str, list[str]]:
     return (h.hexdigest()[:16] if (page_files or fig_files) else ""), [f"{pages_dir.name}/{p.name}" for p in page_files]
 
 def _copy_bibs(target: Path, bundle_dir: Path) -> list[str]:
-    base, copied, seen = (target.parent if target.is_file() else target), [], set()
+    base, copied, seen = (target.parent if target.is_file() else target).resolve(), [], set()
     for d in (base, base / "latex", base / "bib"):
         for bf in (sorted(d.glob("*.bib")) if d.is_dir() else ()):
-            if (rb := bf.resolve()) not in seen and ".gate_cache" not in bf.parts:
-                seen.add(rb); shutil.copy2(rb, bundle_dir / bf.name); copied.append(bf.name)
+            if not bf.is_symlink() and (rb := bf.resolve()).is_relative_to(base) and rb not in seen and ".gate_cache" not in bf.parts:
+                seen.add(rb); raw, _ = _rrl.scrub_bundle_bytes(rb.read_bytes()); (bundle_dir / bf.name).write_bytes(raw); copied.append(bf.name)
     return copied
 
 

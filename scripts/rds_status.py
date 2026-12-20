@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -170,13 +172,18 @@ def _first_line(path: Path, limit: int = 160) -> str:
     return ""
 
 
-def _read_json(path: Path | None) -> dict | None:
-    if not path or not path.is_file():
+def _read_json(path: Path | None, *, max_bytes: int = 2 * 1024 * 1024) -> dict | None:
+    if not path:
         return None
     try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400)):
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
         obj = json.loads(path.read_text(encoding="utf-8-sig"))
         return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 

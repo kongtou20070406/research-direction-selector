@@ -584,7 +584,7 @@ def _explained_by_rounding(old_tok: str, pool: set[str]) -> bool:
         scales = [1.0]
         if abs(v_old) <= 1.0 and dec_old >= 2 and (pct_new or abs(v_new) > 1.0): scales.append(100.0)
         if pct_old and not pct_new and dec_new >= 2 and abs(v_new) <= 1.0: scales.append(0.01)
-        if any(abs(v_old * sc - v_new) <= 0.55 * (10.0 ** (-dec_new)) + 1e-9 for sc in scales): return True
+        if any(abs(v_old * sc - v_new) <= 0.5 * (10.0 ** (-dec_new)) + 1e-9 for sc in scales): return True
     return False
 
 def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, Any], *, allow_anchor_drop: bool = False, stage: str = "language") -> dict[str, Any]:
@@ -667,7 +667,8 @@ def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, An
         elif tab_app_gain < (bn - cn) * 0.5 and total_drop > (bn - cn) * 0.35: num_drops.append(f"{s} ({bn}->{cn})")
     if (bn_abs := int(base_secs.get("abstract") or 0)) >= 1:
         cn_abs = int(cur_secs.get("abstract") or 0)
-        abs_in_tab = sum(min(int(bv) - int(cur_av.get(v, 0)), int(cur_tav.get(v, 0)) + int(cur_tv.get(v, 0))) for v, bv in base_av.items() if int(cur_av.get(v, 0)) < int(bv)) if base_av else 0
+        body_non_abs = {v for s, m in cur_sv.items() if s != "abstract" for v, c in m.items() if int(c) > 0}
+        abs_in_tab = sum(min(int(bv) - int(cur_av.get(v, 0)), int(cur_tav.get(v, 0)) + int(cur_tv.get(v, 0))) for v, bv in base_av.items() if int(cur_av.get(v, 0)) < int(bv) and (tav_gain.get(v, 0) > 0 or v in body_non_abs)) if base_av else 0
         abs_reloc = abs_in_tab if eff_stage == "story" else (sum(min(int(bv) - int(cur_av.get(v, 0)), tav_gain.get(v, 0)) for v, bv in base_av.items() if int(cur_av.get(v, 0)) < int(bv)) if base_av else tab_app_gain)
         if (eff_stage != "story" and cn_abs == 0) or (cn_abs < bn_abs * 0.5 and abs_reloc < (bn_abs - cn_abs)): num_drops.insert(0, f"abstract ({bn_abs}->{cn_abs})")
     if not num_drops and base_tot >= 10 and cur_tot < base_tot * 0.70: num_drops.append(f"total ({base_tot}->{cur_tot})")
@@ -676,7 +677,8 @@ def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, An
 
     cur_pool = {k for k, n in cur_vals.items() if int(n) > 0}
     mut_reasons: list[str] = [f"table:{v} ({n}->{cur_tv.get(v, 0)})" for v, n in sorted(base_tv.items()) if int(cur_tv.get(v, 0)) < int(n)][:6]
-    abs_muts = [f"abstract:{v} ({n}->{cur_av.get(v, 0)})" for v, n in sorted(base_av.items()) if int(cur_av.get(v, 0)) < int(n) and not _explained_by_rounding(v, {k for k, c in cur_av.items() if int(c) > 0}) and not (eff_stage == "story" and (int(cur_tv.get(v, 0)) > 0 or int(cur_tav.get(v, 0)) > 0))]
+    body_non_abs_all = {v for s, m in cur_sv.items() if s != "abstract" for v, c in m.items() if int(c) > 0}
+    abs_muts = [f"abstract:{v} ({n}->{cur_av.get(v, 0)})" for v, n in sorted(base_av.items()) if int(cur_av.get(v, 0)) < int(n) and not _explained_by_rounding(v, {k for k, c in cur_av.items() if int(c) > 0}) and not (eff_stage == "story" and (int(cur_tv.get(v, 0)) > 0 or int(cur_tav.get(v, 0)) > 0) and (tav_gain.get(v, 0) > 0 or v in body_non_abs_all))]
     mut_reasons.extend(abs_muts[:4])
     if base_vals and (vanished := [v for v in sorted(base_vals) if int(cur_vals.get(v, 0)) == 0 and not _explained_by_rounding(v, cur_pool)]):
         mut_reasons.extend(f"vanished:{v}" for v in vanished[:6])

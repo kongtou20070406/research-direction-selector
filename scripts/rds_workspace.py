@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -236,11 +238,24 @@ def _find_bib(paper_dir: Path | None, main_tex: Path | None) -> Path | None:
     return bibs[0] if bibs else None
 
 
+def _is_safe_regular(p: Path, root: Path, *, max_bytes: int = 2 * 1024 * 1024) -> bool:
+    try:
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400)):
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return False
+        rp, rr = p.resolve(strict=True), root.resolve(strict=True)
+        return rp.is_relative_to(rr)
+    except OSError:
+        return False
+
+
 def _latest_file(roots: list[Path], pattern: str) -> Path | None:
     hits: list[Path] = []
     for r in roots:
         if r.is_dir():
-            hits.extend(p for p in r.rglob(pattern) if p.is_file())
+            hits.extend(p for p in r.rglob(pattern) if _is_safe_regular(p, r))
     if not hits:
         return None
     return max(hits, key=lambda p: (p.stat().st_mtime_ns, str(p)))

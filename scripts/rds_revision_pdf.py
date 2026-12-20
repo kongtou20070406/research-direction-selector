@@ -11,6 +11,7 @@ import argparse
 import difflib
 import html
 import json
+import math
 import os
 import re
 import stat
@@ -75,6 +76,22 @@ def _is_reparse_or_link(path: Path) -> bool:
     except OSError:
         return False
     return stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400))
+
+
+def _has_reparse_ancestor(path: Path) -> bool:
+    cur = path.expanduser()
+    if not cur.is_absolute():
+        cur = Path.cwd() / cur
+    seen: set[Path] = set()
+    while cur not in seen:
+        seen.add(cur)
+        if not (sys.platform == "darwin" and cur in (Path("/var"), Path("/tmp"), Path("/etc"))):
+            if _is_reparse_or_link(cur):
+                return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -220,8 +237,8 @@ def validate_revision_spec(spec: Any, *, page_count: int) -> tuple[bool, dict[st
             if not isinstance(rows, list) or not rows or not all(isinstance(r, list) and len(r) == len(hdrs) and all(isinstance(c, (str, int, float)) and not isinstance(c, bool) for c in r) for r in rows[:10]):
                 return False, {}, "`review_page.table.rows` must be list of rows matching `headers` length"
             hi_row = tb.get("highlight_row", -1)
-            if isinstance(hi_row, bool) or not isinstance(hi_row, int):
-                return False, {}, "`review_page.table.highlight_row` must be int"
+            if isinstance(hi_row, bool) or not isinstance(hi_row, int) or not (-1 <= hi_row < len(rows[:10])):
+                return False, {}, "`review_page.table.highlight_row` must be int in -1..len(rows)-1"
             tab_clean = {
                 "title": t_title, "meta": t_meta, "source_label": s_lbl, "source_page": s_pg,
                 "headers": [_clean_text(h, lim=40)[1] for h in hdrs],
@@ -245,9 +262,13 @@ def validate_revision_spec(spec: Any, *, page_count: int) -> tuple[bool, dict[st
                     return False, {}, f"`delta_bars.items[{j}]` must be an object"
                 ok_bl, bl = _clean_text(bi.get("label"), lim=48, required=True)
                 bv = bi.get("value")
-                if not ok_bl or isinstance(bv, bool) or not isinstance(bv, (int, float)):
-                    return False, {}, f"`delta_bars.items[{j}]` requires string `label` and numeric `value`"
-                b_items.append({"label": bl, "value": float(bv)})
+                try:
+                    fv = float(bv) if (isinstance(bv, (int, float)) and not isinstance(bv, bool) and not (isinstance(bv, int) and abs(bv) > 10**12)) else float("nan")
+                except OverflowError:
+                    fv = float("nan")
+                if not ok_bl or not math.isfinite(fv) or abs(fv) > 1e12:
+                    return False, {}, f"`delta_bars.items[{j}]` requires string `label` and finite numeric `value`"
+                b_items.append({"label": bl, "value": fv})
             bars_clean = {"title": d_title, "unit": d_unit, "items": b_items, "note": d_note}
         fb_clean: list[dict[str, Any]] = []
         raw_fb = rp.get("feedback_items", [])
@@ -326,30 +347,46 @@ def _auto_delta_summary(new_stats: dict[str, Any], old_stats: dict[str, Any] | N
 
 
 def _locate_quote_quads(page: Any, quote: str, occurrence: int = 1) -> list[Any]:
-    """Locate the occurrence-th quote on pristine PDF page (de-hyphenated word-span first, search_for fallback)."""
+    """Locate the occurrence-th quote preserving word boundaries (handles line-wrap hyphens & ligatures)."""
     fitz = _import_fitz()
-    q_norm = re.sub(r"[^a-z0-9\u4e00-\u9fff.%+]+", "", quote.translate(_LIGATURE_MAP).lower())
-    if q_norm:
-        words = page.get_text("words") or []  # (x0, y0, x1, y1, word, block, line, wno)
-        pieces: list[tuple[int, int, Any]] = []
-        buf: list[str] = []
-        pos = 0
-        for w in words:
-            tok = re.sub(r"[^a-z0-9\u4e00-\u9fff.%+]+", "", str(w[4]).translate(_LIGATURE_MAP).lower())
-            if not tok:
-                continue
-            pieces.append((pos, pos + len(tok), w))
-            buf.append(tok)
-            pos += len(tok)
-        joined = "".join(buf)
-        starts, idx = [], 0
-        while (fpos := joined.find(q_norm, idx)) != -1:
-            starts.append(fpos)
-            idx = fpos + 1
-        if starts:
-            span_s = starts[min(occurrence - 1, len(starts) - 1)]
-            span_e = span_s + len(q_norm)
-            picked = [w for s0, s1, w in pieces if s1 > span_s and s0 < span_e]
+    q_words = [t for t in (_norm_tok(w) for w in quote.split()) if t]
+    if q_words:
+        raw_words = page.get_text("words") or []  # (x0, y0, x1, y1, word, block, line, wno)
+        # Merge ONLY genuine line-end hyphenated wraps (`im-` + next-line `plicit` -> `implicit` / `fixed-` + `evidence` -> `fixed-evidence`)
+        logical: list[tuple[str, str, list[Any]]] = []  # (norm_with_hyphen, norm_no_hyphen, word_tuples)
+        i = 0
+        while i < len(raw_words):
+            w = raw_words[i]
+            ws = str(w[4]).translate(_LIGATURE_MAP)
+            if ws.endswith("-") and len(ws) > 1 and i + 1 < len(raw_words):
+                nxt = raw_words[i + 1]
+                if int(nxt[5]) == int(w[5]) and int(nxt[6]) > int(w[6]):
+                    ns = str(nxt[4]).translate(_LIGATURE_MAP)
+                    kept = _norm_tok(ws + ns)
+                    dehy = _norm_tok(ws[:-1] + ns)
+                    if kept or dehy:
+                        logical.append((kept, dehy, [w, nxt]))
+                    i += 2
+                    continue
+            nt = _norm_tok(ws)
+            if nt:
+                logical.append((nt, nt.replace("-", ""), [w]))
+            i += 1
+        q_dehy = [w.replace("-", "") for w in q_words]
+        n_q, matches = len(q_words), []
+        for idx in range(0, len(logical) - n_q + 1):
+            ok = True
+            for j in range(n_q):
+                lw_h, lw_d, _ = logical[idx + j]
+                if lw_h != q_words[j] and lw_d != q_dehy[j]:
+                    ok = False
+                    break
+            if ok:
+                matches.append([wt for k in range(n_q) for wt in logical[idx + k][2]])
+        if matches:
+            if occurrence > len(matches):
+                return []
+            picked = matches[occurrence - 1]
             by_line: dict[tuple[int, int], list[Any]] = {}
             for w in picked:
                 by_line.setdefault((int(w[5]), int(w[6])), []).append(w)
@@ -358,8 +395,8 @@ def _locate_quote_quads(page: Any, quote: str, occurrence: int = 1) -> list[Any]
                 for grp in by_line.values()
             ]
     hits = page.search_for(quote, quads=True)
-    if hits:
-        return [hits[min(occurrence - 1, len(hits) - 1)]]
+    if hits and occurrence <= len(hits):
+        return [hits[occurrence - 1]]
     return []
 
 
@@ -604,7 +641,7 @@ def build_starter_spec(new_pdf: Path, *, old_pdf: Path | None = None, paper_name
     for lbl, p in (("new_pdf", new_pdf), ("old_pdf", old_pdf)):
         if p is None:
             continue
-        if _is_reparse_or_link(p.expanduser()):
+        if _has_reparse_ancestor(p):
             raise ValueError(f"refusing symlink/junction {lbl}: {p}")
         rp = p.expanduser().resolve(strict=True)
         if not rp.is_file() or rp.stat().st_size > _MAX_PDF_BYTES:
@@ -657,7 +694,7 @@ def build_revision_pdf(
     """Build lossless annotated revision-comparison PDF with fail-closed quote & path checks."""
     fitz = _import_fitz()
     for lbl, p in (("new_pdf", new_pdf), ("old_pdf", old_pdf), ("out_pdf", out_pdf)):
-        if p is not None and _is_reparse_or_link(p.expanduser()):
+        if p is not None and _has_reparse_ancestor(p):
             raise ValueError(f"refusing symlink/junction {lbl}: {p}")
     new_res = new_pdf.expanduser().resolve(strict=True)
     if not new_res.is_file() or new_res.stat().st_size > _MAX_PDF_BYTES:
@@ -792,7 +829,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.init_spec is not None:
-        if _is_reparse_or_link(args.init_spec.expanduser()):
+        dst = args.init_spec.expanduser()
+        if _has_reparse_ancestor(dst):
             print(f"rds revision-pdf: refusing symlink/junction --init-spec: {args.init_spec}", file=sys.stderr)
             return 2
         try:
@@ -800,12 +838,21 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, OSError, RuntimeError) as exc:
             print(f"rds revision-pdf: {exc}", file=sys.stderr)
             return 2
-        dst = args.init_spec.expanduser()
         if _same_file(dst, args.new_pdf) or (args.old is not None and _same_file(dst, args.old)):
             print(f"rds revision-pdf: refusing to overwrite input PDF: {dst}", file=sys.stderr)
             return 2
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(json.dumps(starter, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        fd, tmp_s = tempfile.mkstemp(prefix=".rds_revspec_", suffix=".tmp", dir=str(dst.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(starter, ensure_ascii=False, indent=2) + "\n")
+            os.replace(tmp_s, dst)
+        except BaseException:
+            try:
+                os.unlink(tmp_s)
+            except OSError:
+                pass
+            raise
         print(json.dumps({"ok": True, "init_spec": str(dst), "changed_pages": starter["changed_pages_detected"]}, ensure_ascii=False))
         return 0
 
@@ -813,7 +860,7 @@ def main(argv: list[str] | None = None) -> int:
         print("rds revision-pdf: --spec <rev_spec.json> is required (or pass --init-spec <out.json> to scaffold one)", file=sys.stderr)
         return 2
     sp = args.spec.expanduser()
-    if _is_reparse_or_link(sp):
+    if _has_reparse_ancestor(sp):
         print(f"rds revision-pdf: refusing symlink/junction --spec: {args.spec}", file=sys.stderr)
         return 2
     try:
@@ -821,7 +868,7 @@ def main(argv: list[str] | None = None) -> int:
         if not sr.is_file() or sr.stat().st_size > _MAX_SPEC_BYTES:
             raise ValueError(f"unreadable or oversize --spec: {args.spec}")
         spec_obj = json.loads(sr.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         print(f"rds revision-pdf: invalid --spec ({args.spec}): {exc}", file=sys.stderr)
         return 2
 

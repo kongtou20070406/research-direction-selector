@@ -1,12 +1,4 @@
-"""Quota-aware burn-rate observer, advisory router, and 429 failover helper (0-token, stdlib-only).
-
-Reads live subscription/balance windows from a local Magpie gateway (or `magpie quota --json`),
-tracks cycle pace ratios (`actual_burn / sustainable_budget`), projected expiry waste, and
-short-term velocity (`%/hour` via rolling local snapshots or `magpie quota history`), classifies
-accounts into `CONSERVE | BALANCED | SURPLUS | EXHAUSTED`, and supplies automatic 429 failover
-chains for `rds_profile.run_agent_exec`. Defaults to advisory mode (`quota_routing: false`) so
-static quality-floor models are never silently downgraded unless opted into via `auto:<tier>`.
-"""
+"""Quota-aware burn-rate observer, advisory router, and 429 failover helper (0-token, stdlib-only)."""
 
 from __future__ import annotations
 
@@ -21,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -219,53 +212,62 @@ def load_cooldowns(now_ts: float | None = None) -> dict[str, dict[str, Any]]:
     return out
 
 
-def record_rate_limit(
-    model_or_provider: str, *, ttl_sec: float = DEFAULT_COOLDOWN_SEC, reason: str = "429", now_ts: float | None = None
-) -> dict[str, Any]:
-    """Record a temporary cooldown for a model and its provider after a 429/exhaustion error."""
-    now = time.time() if now_ts is None else now_ts
-    cur = load_cooldowns(now_ts=now)
-    entry = {"until": now + max(30.0, float(ttl_sec)), "reason": str(reason)[:160], "recorded_at": now}
-    for k in (model_or_provider.strip().lower(), provider_of_model(model_or_provider)):
-        if k:
-            cur[k] = entry
-    try:
-        p = _cooldown_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    except OSError:
-        pass
-    return cur
+_COOLDOWN_LOCK = threading.Lock()
 
+def record_rate_limit(model_or_provider: str, *, ttl_sec: float = DEFAULT_COOLDOWN_SEC, reason: str = "429", now_ts: float | None = None) -> dict[str, Any]:
+    """Record a temporary model+provider cooldown (thread+file lock + atomic replace)."""
+    now = time.time() if now_ts is None else now_ts
+    entry = {"until": now + max(30.0, float(ttl_sec)), "reason": str(reason)[:160], "recorded_at": now}
+    keys = [k for k in (model_or_provider.strip().lower(), provider_of_model(model_or_provider)) if k]
+    with _COOLDOWN_LOCK:
+        p, lfd = _cooldown_path(), None
+        lp = p.with_suffix(".lock")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            for _ in range(25):
+                try: lfd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY); break
+                except FileExistsError:
+                    try:
+                        if time.time() - lp.stat().st_mtime > 30.0: lp.unlink(missing_ok=True)
+                    except OSError: pass
+                    time.sleep(0.02)
+            cur = load_cooldowns(now_ts=now)
+            for k in keys: cur[k] = entry
+            fd, tmp = tempfile.mkstemp(prefix=".cd_", suffix=".tmp", dir=str(p.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh: fh.write(json.dumps(cur, ensure_ascii=False, indent=2) + "\n")
+                os.replace(tmp, p)
+            except BaseException:
+                try: os.unlink(tmp)
+                except OSError: pass
+                raise
+            return cur
+        except OSError:
+            cur = load_cooldowns(now_ts=now)
+            for k in keys: cur[k] = entry
+            return cur
+        finally:
+            if lfd is not None:
+                try: os.close(lfd)
+                except OSError: pass
+                try: lp.unlink(missing_ok=True)
+                except OSError: pass
 
 def clear_cooldowns() -> None:
-    try:
-        _cooldown_path().unlink(missing_ok=True)
-    except OSError:
-        pass
-
+    try: _cooldown_path().unlink(missing_ok=True)
+    except OSError: pass
 
 def load_quota_snapshots(*, now_ts: float | None = None, max_age_sec: float = SNAPSHOT_RETENTION_SEC) -> list[dict[str, Any]]:
-    """Load rolling local quota snapshots from `~/.cache/rds/quota_snapshots.jsonl`."""
-    now = time.time() if now_ts is None else now_ts
-    p = _snapshot_path()
-    if not p.is_file():
-        return []
-    out: list[dict[str, Any]] = []
+    now, p, out = (time.time() if now_ts is None else now_ts), _snapshot_path(), []
+    if not p.is_file(): return []
     cutoff = now - max(60.0, float(max_age_sec))
     try:
         for line in p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                rec = json.loads(s)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and float(rec.get("ts", 0.0)) >= cutoff and isinstance(rec.get("accounts"), dict):
-                out.append(rec)
-    except OSError:
-        return []
+            if not (s := line.strip()): continue
+            try: rec = json.loads(s)
+            except ValueError: continue
+            if isinstance(rec, dict) and float(rec.get("ts", 0.0)) >= cutoff and isinstance(rec.get("accounts"), dict): out.append(rec)
+    except OSError: return []
     return out[-SNAPSHOT_MAX_LINES:]
 
 

@@ -163,11 +163,22 @@ def test_revision_pdf_fail_closed_security_quote_checks_and_caps(tmp_path: Path)
     spec["overview_items"] = [{"title": "Only page 1", "page": 1, "summary": "Summary."}]
     spec["page_banners"] = []
 
-    # 1. Normalized fallback matches hyphenated line-wrap & ligature normalization ("fixed-evidence mechanism holds")
+    # 1. Normalized fallback matches hyphenated line-wrap ("fixed-evidence mechanism holds"), while rejecting cross-word false positive ("micro scope" != "microscope")
     assert rrp._norm_tok("\ufb01xed-evidence") == "fixed-evidence"
     spec["highlights"] = [{"page": 1, "quote": "fixed-evidence mechanism holds", "category": "added_evidence", "note": "Wrap match."}]
     res_lig = rrp.build_revision_pdf(pdf, spec, out_pdf=tmp_path / "lig.pdf", dry_run=True)
     assert res_lig["highlights_matched"] == 1 and not (tmp_path / "lig.pdf").exists()
+
+    cw_pdf = tmp_path / "crossword.pdf"
+    _make_sample_pdf(cw_pdf, ["We use micro scope tests here."])
+    cw_spec = dict(spec, highlights=[{"page": 1, "quote": "microscope", "category": "needs_check", "note": "Cross-word false positive must fail."}])
+    with pytest.raises(ValueError, match="not found"):
+        rrp.build_revision_pdf(cw_pdf, cw_spec, out_pdf=tmp_path / "cw_out.pdf", strict_quotes=True)
+
+    # Deeply nested JSON fails closed with exit 2 (no unhandled RecursionError traceback)
+    deep_spec = tmp_path / "deep.json"
+    deep_spec.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    assert rrp.main([str(pdf), "--spec", str(deep_spec), "--dry-run"]) == 2
 
     # 2. Strict quote verification fails closed on unmatched quote; --allow-unmatched-quotes degrades cleanly
     bad_q = dict(spec, highlights=[{"page": 1, "quote": "nonexistent phantom sentence", "category": "needs_check", "note": "Missing."}])
@@ -194,6 +205,24 @@ def test_revision_pdf_fail_closed_security_quote_checks_and_caps(tmp_path: Path)
 
     bad_bool = dict(spec, overview_items=[{"title": "Bool", "page": True, "summary": "S."}])
     assert rrp.validate_revision_spec(bad_bool, page_count=1)[0] is False
+
+    # Non-finite / huge delta bar values, out-of-range highlight_row, and out-of-range occurrence fail closed
+    bad_nan = _sample_spec(with_review_page=True)
+    bad_nan["overview_items"] = [{"title": "P1", "page": 1, "summary": "S."}]
+    bad_nan["page_banners"] = []
+    bad_nan["highlights"] = []
+    bad_nan["review_page"]["table"]["source_page"] = 1
+    bad_nan["review_page"]["feedback_items"] = []
+    bad_nan["review_page"]["delta_bars"]["items"][0]["value"] = float("nan")
+    assert rrp.validate_revision_spec(bad_nan, page_count=1)[0] is False
+    bad_nan["review_page"]["delta_bars"]["items"][0]["value"] = 10**10000
+    assert rrp.validate_revision_spec(bad_nan, page_count=1)[0] is False
+    bad_nan["review_page"]["delta_bars"]["items"][0]["value"] = 1.5
+    bad_nan["review_page"]["table"]["highlight_row"] = 99
+    assert rrp.validate_revision_spec(bad_nan, page_count=1)[0] is False
+    bad_occ = dict(spec, highlights=[{"page": 1, "quote": "fixed-evidence", "occurrence": 5, "category": "added_evidence", "note": "Too high occ."}])
+    with pytest.raises(ValueError, match="not found"):
+        rrp.build_revision_pdf(pdf, bad_occ, out_pdf=tmp_path / "occ.pdf", strict_quotes=True)
 
     # 4. Caps & command budgets stay strictly green
     assert rds_commands.validate_commands(ROOT) == []
