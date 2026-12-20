@@ -292,7 +292,9 @@ class ColabHubStateMachine(RuleBasedStateMachine):
         assert rc == code
         self.live_pids.discard(pid)
         self.stale_watchers.append((job["id"], pid))
-        self.unacked_detach[job["id"]] = code
+        note = str(job.get("last_note") or "")
+        if note != HUB["CANCEL_REQUESTED"] and not note.startswith("cancel_failed:"):
+            self.unacked_detach[job["id"]] = code
         self.remote_artifacts.setdefault(
             job["id"], {"session": job["session"], "deleted": False, "pg_killed": False}
         )
@@ -320,7 +322,9 @@ class ColabHubStateMachine(RuleBasedStateMachine):
             old_pid = int(target["runner_pid"])
             self.live_pids.discard(old_pid)
             self.stale_watchers.append((target["id"], old_pid))
-            self.unacked_detach.setdefault(target["id"], 143)
+            note = str(target.get("last_note") or "")
+            if note != HUB["CANCEL_REQUESTED"] and not note.startswith("cancel_failed:"):
+                self.unacked_detach.setdefault(target["id"], 143)
         self.session_probe[sess] = None
         HUB["dispatch_tick"](self.hub_dir, spawn_workers=True)
 

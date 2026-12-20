@@ -37,6 +37,6 @@ Express tension via incompatible expectations, constraints, and counterexamples�
 
 ## Calm Revision Discipline
 
-- **Table-first remediation & whole-paragraph rewrite**: Move SD/min/CIs/specs/rebuttal details to Tables/Appendix first; ban grafts/semicolon add-ons for logic/symbol/scope fixes—rewrite the full paragraph fresh (`<=1–2` anchors).
+- **Table-first remediation & whole-paragraph rewrite**: On `patch_accumulation` / `>=3` blockers, STOP `narrow`—run `/elevate` (`--mode advisor`, `--stage story`). Move grids/CIs to Tables/Appendix; rewrite fresh (`<=1–2` anchors).
 - **Pre-freeze close-read & fact-lock**: Run single-section close-read (symbols, grounding, parity, layering) before freeze; keep boundaries, check `contributions` vs `findings`, fact-lock via `rds polish-check` ([gates-and-freeze.md](gates-and-freeze.md)).
 - **Final sweep & 2-round stop**: `rds review --compact` (`<=2` rounds/root, then `--mode freeze` or `--rollback tier1|tier2`; `--compare`); audit captions, drop lone single-subsections & 1–3 word widow lines, strip macros from portal abstracts.

@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -170,13 +172,18 @@ def _first_line(path: Path, limit: int = 160) -> str:
     return ""
 
 
-def _read_json(path: Path | None) -> dict | None:
-    if not path or not path.is_file():
+def _read_json(path: Path | None, *, max_bytes: int = 2 * 1024 * 1024) -> dict | None:
+    if not path:
         return None
     try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400)):
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
         obj = json.loads(path.read_text(encoding="utf-8-sig"))
         return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -208,6 +215,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
     results = _read_json(root / "RESULTS.json")
     pitch = _read_json(Path(ws["latest_pitch"])) if ws.get("latest_pitch") else None
     panel = _read_json(Path(ws["latest_panel"])) if ws.get("latest_panel") else None
+    advisor = _read_json(Path(ws["latest_advisor"])) if ws.get("latest_advisor") else None
 
     prog_path = root / "program.json"
     prog_summary: dict | None = None
@@ -255,6 +263,15 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         gtxt = goal_path.read_text(encoding="utf-8-sig", errors="replace")
         if rds_migrate.find_goal_gate_lines(gtxt):
             advisories.append("GOAL.md mixes process gates with scientific north star; keep gates in RDS interlocks/calibrators")
+
+    if panel:
+        _tri = panel.get("triage") if isinstance(panel.get("triage"), dict) else {}
+        _pacc = _tri.get("patch_accumulation") if isinstance(_tri.get("patch_accumulation"), dict) else {}
+        if _pacc.get("triggered") or _tri.get("advisor_recommended"):
+            p_mt = Path(ws["latest_panel"]).stat().st_mtime_ns if ws.get("latest_panel") and Path(ws["latest_panel"]).is_file() else 0
+            a_mt = Path(ws["latest_advisor"]).stat().st_mtime_ns if ws.get("latest_advisor") and Path(ws["latest_advisor"]).is_file() else 0
+            if a_mt < p_mt:
+                advisories.append(f"ADVISOR_RECOMMENDED: patch accumulation detected; run `rds review {pdir or root} --mode advisor --compact`")
 
     if stall_info.get("flagged") and prog_path.is_file():
         leaves = (prog_summary or {}).get("ready_leaves") or []
@@ -333,6 +350,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "pitch_ready": bool((pitch or {}).get("pitch", {}).get("ready_to_draft")) if pitch else None,
             "review_score_6": (panel or {}).get("consensus_score_6"),
             "review_gate": ((panel or {}).get("triage") or {}).get("recommended_gate") if panel else None,
+            "advisor_verdict": (advisor or {}).get("consensus_verdict") if advisor else None,
         },
         "freshness": fresh,
         "frontier": fr_info,

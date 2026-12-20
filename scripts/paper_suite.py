@@ -61,17 +61,14 @@ def _same_path(a: Path, b: Path) -> bool:
     try: return a.expanduser().resolve() == b.expanduser().resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
     except OSError: return False
 
-
 def _has_begin_doc(path: Path) -> bool:
     try: txt = _mod("latex_text").strip_tex_comments(path.read_text(encoding="utf-8-sig", errors="replace"))
     except OSError: return False
     return "\\begin{document}" in txt and not ("\\begin{tikzpicture}" in txt and "\\section" not in txt and "\\begin{abstract}" not in txt)
 
-
 def _rank_tex(p: Path) -> tuple[int, str]:
     s = p.stem.lower()
     return (0 if s in ("main", "paper", "manuscript") else (1 if s.startswith(("main", "paper", "manuscript")) else 2), p.name.lower())
-
 
 def _pick_root_tex(directory: Path, cfg: dict[str, Any] | None = None) -> Path | None:
     lt, d_res = _mod("latex_text"), directory.resolve()
@@ -83,7 +80,6 @@ def _pick_root_tex(directory: Path, cfg: dict[str, Any] | None = None) -> Path |
     cands = [p for p in sorted(directory.glob("*.tex")) if _has_begin_doc(p)]
     pool = [p for p in cands if not p.stem.lower().endswith(("_zh", "-zh"))] or cands
     return min(pool, key=_rank_tex).resolve() if pool else None
-
 
 def resolve_paper_root(target: Path, *, single_file: bool = False) -> tuple[Path, Path | None]:
     """Auto-resolve a section file or subdir upward to the enclosing paper root (and main .tex)."""
@@ -99,11 +95,9 @@ def resolve_paper_root(target: Path, *, single_file: bool = False) -> tuple[Path
         if root_tex := _pick_root_tex(d): return d, root_tex
     if p.is_dir():
         for sub in ("paper", "latex", "manuscript"):
-            sd = p / sub
-            if sd.is_dir() and ((sd / "paper_gate.json").is_file() or _pick_root_tex(sd)):
+            if (sd := p / sub).is_dir() and ((sd / "paper_gate.json").is_file() or _pick_root_tex(sd)):
                 return sd.resolve(), _pick_root_tex(sd, pg.load_config(sd) if (sd / "paper_gate.json").is_file() else None)
     return (p.parent, p if p.suffix.lower() == ".tex" else None) if p.is_file() else (p, None)
-
 
 def _resolve_tex_input(ref: str, root_res: Path, cur_dir: Path, lt: Any, main_dir: Path | None = None) -> Path | None:
     if not (r := ref.strip()): return None
@@ -114,7 +108,6 @@ def _resolve_tex_input(ref: str, root_res: Path, cur_dir: Path, lt: Any, main_di
             if cr.is_file() and cr.suffix.lower() == ".tex" and cr.is_relative_to(root_res) and not (lt.EXCLUDED_TEX_DIRS & set(cr.relative_to(root_res).parts[:-1])):
                 return cr
     return None
-
 
 def _mask_macros(tex: str, lt: Any) -> tuple[str, list[str]]:
     out, st, pos, n = [], [], 0, len(tex)
@@ -554,13 +547,7 @@ def build_snapshot(report: dict[str, Any]) -> dict[str, Any]:
     """Serialize whole-repo 6-dimension counts, signatures, fingerprints & factual-anchor inventory."""
     snap_keys = ("status", "errors", "warnings", "codes", "code_counts", "error_counts", "warning_counts", "error_signatures", "warning_signatures", "code_fingerprints")
     dims_snap = {n: {k: report["dimensions"][n][k] for k in snap_keys} for n in DIMENSIONS}
-    return {
-        "schema_version": 2, "paper_root": report["paper_root"], "venue": report["venue"],
-        "overall_status": report["overall_status"], "active_tex_files": list(report["active_tex_files"]),
-        "dimensions": dims_snap, "code_fingerprints": {n: list(dims_snap[n]["code_fingerprints"]) for n in DIMENSIONS},
-        "factual_anchors": report["factual_anchors"],
-    }
-
+    return {"schema_version": 2, "paper_root": report["paper_root"], "venue": report["venue"], "overall_status": report["overall_status"], "active_tex_files": list(report["active_tex_files"]), "dimensions": dims_snap, "code_fingerprints": {n: list(dims_snap[n]["code_fingerprints"]) for n in DIMENSIONS}, "factual_anchors": report["factual_anchors"]}
 
 def validate_baseline_snapshot(baseline: Any) -> str | None:
     """Strictly validate baseline snapshot JSON schema and nested dict/list value types."""
@@ -571,35 +558,42 @@ def validate_baseline_snapshot(baseline: Any) -> str | None:
     if not isinstance(dims := baseline.get("dimensions"), dict) or not dims: return "baseline snapshot missing required `dimensions` object"
     for name in DIMENSIONS:
         if not isinstance(d := dims.get(name), dict): return f"baseline snapshot missing required dimension `{name}`"
-        for fk in ("errors", "warnings"):
-            if not _nni(d.get(fk)): return f"baseline snapshot dimension `{name}` has invalid `{fk}`"
+        if any(not _nni(d.get(fk)) for fk in ("errors", "warnings")): return f"baseline snapshot dimension `{name}` has invalid error/warning counts"
         if d.get("status") is not None and not isinstance(d.get("status"), str): return f"baseline snapshot dimension `{name}` has invalid `status`"
-        for sk in ("codes", "code_fingerprints"):
-            if d.get(sk) is not None and not _slist(d.get(sk)): return f"baseline snapshot dimension `{name}` has invalid `{sk}`"
-        for ck in ("code_counts", "error_counts", "warning_counts"):
-            if d.get(ck) is not None and not _cmap(d.get(ck)): return f"baseline snapshot dimension `{name}` has invalid `{ck}`"
+        if any(d.get(sk) is not None and not _slist(d.get(sk)) for sk in ("codes", "code_fingerprints")): return f"baseline snapshot dimension `{name}` has invalid code list"
+        if any(d.get(ck) is not None and not _cmap(d.get(ck)) for ck in ("code_counts", "error_counts", "warning_counts")): return f"baseline snapshot dimension `{name}` has invalid count map"
         for sk, pfx in (("error_signatures", "E:"), ("warning_signatures", "W:")):
             if (sm := d.get(sk)) is not None and not (_cmap(sm) and all(k.startswith(pfx) and "|" in k[2:] and bool(k[2:].split("|", 1)[0].strip()) for k in sm)):
                 return f"baseline snapshot dimension `{name}` has invalid `{sk}`"
     if not isinstance(anc := baseline.get("factual_anchors"), dict): return "baseline snapshot missing required `factual_anchors` object"
-    for k in ("labels", "cites", "refs"):
-        if not _slist(anc.get(k)): return f"baseline snapshot `factual_anchors` missing valid string list `{k}`"
-    if not _cmap(anc.get("section_numeric_anchors")) or not _nni(anc.get("total_numeric_anchors")):
-        return "baseline snapshot `factual_anchors` has invalid `section_numeric_anchors` or `total_numeric_anchors`"
-    if anc.get("table_and_appendix_numeric_anchors") is not None and not _nni(anc.get("table_and_appendix_numeric_anchors")):
-        return "baseline snapshot `factual_anchors` has invalid `table_and_appendix_numeric_anchors`"
-    for mk in ("cite_counts", "numeric_values", "table_numeric_values", "abstract_numeric_values", "table_and_appendix_numeric_values"):
-        if anc.get(mk) is not None and not _cmap(anc.get(mk)): return f"baseline snapshot `factual_anchors` has invalid `{mk}`"
+    if any(not _slist(anc.get(k)) for k in ("labels", "cites", "refs")): return "baseline snapshot `factual_anchors` missing valid string lists"
+    if not _cmap(anc.get("section_numeric_anchors")) or not _nni(anc.get("total_numeric_anchors")): return "baseline snapshot `factual_anchors` has invalid `section_numeric_anchors` or `total_numeric_anchors`"
+    if anc.get("table_and_appendix_numeric_anchors") is not None and not _nni(anc.get("table_and_appendix_numeric_anchors")): return "baseline snapshot `factual_anchors` has invalid `table_and_appendix_numeric_anchors`"
+    if any(anc.get(mk) is not None and not _cmap(anc.get(mk)) for mk in ("cite_counts", "numeric_values", "table_numeric_values", "abstract_numeric_values", "table_and_appendix_numeric_values")):
+        return "baseline snapshot `factual_anchors` has invalid value count map"
     if (sv := anc.get("section_numeric_values")) is not None and (not isinstance(sv, dict) or not all(isinstance(k, str) and _cmap(v) for k, v in sv.items())):
         return "baseline snapshot `factual_anchors` has invalid `section_numeric_values`"
     return None
 
+def _explained_by_rounding(old_tok: str, pool: set[str]) -> bool:
+    if not pool or (p_old := _mod("polish_diff")._parse_num_token(old_tok)) is None: return False
+    v_old, dec_old, pct_old = p_old
+    for cand in pool:
+        if (p_new := _mod("polish_diff")._parse_num_token(cand)) is None: continue
+        v_new, dec_new, pct_new = p_new
+        scales = [1.0]
+        if abs(v_old) <= 1.0 and dec_old >= 2 and (pct_new or abs(v_new) > 1.0): scales.append(100.0)
+        if pct_old and not pct_new and dec_new >= 2 and abs(v_new) <= 1.0: scales.append(0.01)
+        if any(abs(v_old * sc - v_new) <= 0.5 * (10.0 ** (-dec_new)) + 1e-9 for sc in scales): return True
+    return False
 
-def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, Any], *, allow_anchor_drop: bool = False) -> dict[str, Any]:
+def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, Any], *, allow_anchor_drop: bool = False, stage: str = "language") -> dict[str, Any]:
     """Compare current whole-repo scorecard + factual anchors against a strictly validated baseline snapshot."""
     if err := validate_baseline_snapshot(baseline): raise ValueError(err)
+    eff_stage = (stage or "language").strip().lower()
+    if eff_stage not in ("language", "story"): raise ValueError(f"unknown diff stage {stage!r}; expected 'language' or 'story'")
     regressions, advisories, fixed_codes, introduced_codes, dim_deltas = [], [], [], [], {}
-    base_dims = baseline["dimensions"]
+    base_dims, total_err_delta = baseline["dimensions"], 0
     for name in DIMENSIONS:
         cur, base = current_report["dimensions"][name], base_dims[name]
         if name == "simulated_review":
@@ -611,6 +605,7 @@ def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, An
                     dim_deltas[name] = {"delta_errors": int(cur["errors"]), "delta_warnings": int(cur["warnings"]), "new_error_codes": new_ec, "new_warning_codes": [], "increased_codes": [], "fixed_codes": []}
                 continue
         d_err, d_warn = int(cur["errors"]) - int(base["errors"]), int(cur["warnings"]) - int(base["warnings"])
+        total_err_delta += d_err
         cur_ec, base_ec = dict(cur.get("error_counts") or {}), dict(base.get("error_counts") or {})
         cur_wc, base_wc = dict(cur.get("warning_counts") or {}), dict(base.get("warning_counts") or {})
         if not cur_ec and not cur_wc and cur.get("code_counts"): cur_wc = dict(cur["code_counts"])
@@ -630,8 +625,12 @@ def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, An
         if d_err > 0 or new_e or inc_e or swap_e:
             regressions.append({"kind": "ERROR_REGRESSION", "dimension": name, "delta_errors": d_err, "new_codes": new_e or swap_ec, "new_signatures": swap_e[:6], "message": f"{name}: errors regressed {base['errors']} -> {cur['errors']} (new={new_e}, increased={inc_e}, swapped={len(swap_e)})"})
         if d_warn > 0 or new_w or inc_w or swap_w:
-            regressions.append({"kind": "WARNING_REGRESSION", "dimension": name, "delta_warnings": d_warn, "new_codes": new_w or swap_wc, "new_signatures": swap_w[:6], "message": f"{name}: warnings regressed {base['warnings']} -> {cur['warnings']} (new={new_w}, increased={inc_w}, swapped={len(swap_w)})"})
-    if fixed_codes and (introduced_codes or any(r["kind"] in ("ERROR_REGRESSION", "WARNING_REGRESSION") for r in regressions)):
+            w_rec = {"kind": "WARNING_REGRESSION", "dimension": name, "delta_warnings": d_warn, "new_codes": new_w or swap_wc, "new_signatures": swap_w[:6], "message": f"{name}: warnings regressed {base['warnings']} -> {cur['warnings']} (new={new_w}, increased={inc_w}, swapped={len(swap_w)})"}
+            (advisories if eff_stage == "story" else regressions).append(w_rec)
+    if eff_stage == "story" and (total_err_delta >= 0 or any(r["kind"] == "ERROR_REGRESSION" for r in regressions)):
+        w_ad = [a for a in advisories if a["kind"] == "WARNING_REGRESSION"]
+        if w_ad: regressions.extend(w_ad); advisories = [a for a in advisories if a["kind"] != "WARNING_REGRESSION"]
+    if fixed_codes and ((introduced_codes and eff_stage != "story") or any(r["kind"] in ("ERROR_REGRESSION", "WARNING_REGRESSION") for r in regressions)):
         regressions.append({"kind": "METRIC_TRADEOFF_REGRESSION", "fixed": fixed_codes, "introduced": introduced_codes, "message": f"METRIC_TRADEOFF_REGRESSION: fixed [{', '.join(fixed_codes[:6])}] but introduced [{', '.join(introduced_codes[:6])}]"})
 
     base_anc, cur_anc = baseline["factual_anchors"], current_report["factual_anchors"]
@@ -640,7 +639,10 @@ def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, An
         if dropped := sorted(set(base_anc.get(field) or []) - set(cur_anc.get(field) or [])):
             anc_dest.append({"kind": kind, "dropped": dropped, "message": f"{kind}: {len(dropped)} {field} disappeared: {', '.join(dropped[:8])}"})
     base_cc, cur_cc = dict(base_anc.get("cite_counts") or {}), dict(cur_anc.get("cite_counts") or {})
-    if base_cc:
+    if eff_stage == "story":
+        if dropped_cs := sorted(set(base_anc.get("cites") or base_cc.keys()) - set(cur_anc.get("cites") or cur_cc.keys())):
+            anc_dest.append({"kind": "ANCHOR_CITE_DROP", "dropped": dropped_cs, "message": f"ANCHOR_CITE_DROP: {len(dropped_cs)} cites disappeared: {', '.join(dropped_cs[:8])}"})
+    elif base_cc:
         if dropped_c := [f"{k} ({n}->{cur_cc.get(k, 0)})" for k, n in sorted(base_cc.items()) if int(cur_cc.get(k, 0)) < int(n)]:
             anc_dest.append({"kind": "ANCHOR_CITE_DROP", "dropped": dropped_c, "message": f"ANCHOR_CITE_DROP: {len(dropped_c)} citation occurrence(s) dropped: {', '.join(dropped_c[:8])}"})
     elif dropped_cs := sorted(set(base_anc.get("cites") or []) - set(cur_anc.get("cites") or [])):
@@ -665,15 +667,20 @@ def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, An
         elif tab_app_gain < (bn - cn) * 0.5 and total_drop > (bn - cn) * 0.35: num_drops.append(f"{s} ({bn}->{cn})")
     if (bn_abs := int(base_secs.get("abstract") or 0)) >= 1:
         cn_abs = int(cur_secs.get("abstract") or 0)
-        abs_reloc = sum(min(int(bv) - int(cur_av.get(v, 0)), tav_gain.get(v, 0)) for v, bv in base_av.items() if int(cur_av.get(v, 0)) < int(bv)) if base_av else tab_app_gain
-        if cn_abs == 0 or (cn_abs < bn_abs * 0.5 and abs_reloc < (bn_abs - cn_abs)): num_drops.insert(0, f"abstract ({bn_abs}->{cn_abs})")
+        body_non_abs = {v for s, m in cur_sv.items() if s != "abstract" for v, c in m.items() if int(c) > 0}
+        abs_in_tab = sum(min(int(bv) - int(cur_av.get(v, 0)), int(cur_tav.get(v, 0)) + int(cur_tv.get(v, 0))) for v, bv in base_av.items() if int(cur_av.get(v, 0)) < int(bv) and (tav_gain.get(v, 0) > 0 or v in body_non_abs)) if base_av else 0
+        abs_reloc = abs_in_tab if eff_stage == "story" else (sum(min(int(bv) - int(cur_av.get(v, 0)), tav_gain.get(v, 0)) for v, bv in base_av.items() if int(cur_av.get(v, 0)) < int(bv)) if base_av else tab_app_gain)
+        if (eff_stage != "story" and cn_abs == 0) or (cn_abs < bn_abs * 0.5 and abs_reloc < (bn_abs - cn_abs)): num_drops.insert(0, f"abstract ({bn_abs}->{cn_abs})")
     if not num_drops and base_tot >= 10 and cur_tot < base_tot * 0.70: num_drops.append(f"total ({base_tot}->{cur_tot})")
     if num_drops:
         anc_dest.append({"kind": "NUMERIC_ANCHOR_DROP", "sections": num_drops, "baseline_total": base_tot, "current_total": cur_tot, "message": f"NUMERIC_ANCHOR_DROP: sharp numeric anchor loss without table/appendix relocation: {', '.join(num_drops[:6])}"})
 
+    cur_pool = {k for k, n in cur_vals.items() if int(n) > 0}
     mut_reasons: list[str] = [f"table:{v} ({n}->{cur_tv.get(v, 0)})" for v, n in sorted(base_tv.items()) if int(cur_tv.get(v, 0)) < int(n)][:6]
-    mut_reasons.extend([f"abstract:{v} ({n}->{cur_av.get(v, 0)})" for v, n in sorted(base_av.items()) if int(cur_av.get(v, 0)) < int(n)][:4])
-    if base_vals and (vanished := [v for v in sorted(base_vals) if int(cur_vals.get(v, 0)) == 0]):
+    body_non_abs_all = {v for s, m in cur_sv.items() if s != "abstract" for v, c in m.items() if int(c) > 0}
+    abs_muts = [f"abstract:{v} ({n}->{cur_av.get(v, 0)})" for v, n in sorted(base_av.items()) if int(cur_av.get(v, 0)) < int(n) and not _explained_by_rounding(v, {k for k, c in cur_av.items() if int(c) > 0}) and not (eff_stage == "story" and (int(cur_tv.get(v, 0)) > 0 or int(cur_tav.get(v, 0)) > 0) and (tav_gain.get(v, 0) > 0 or v in body_non_abs_all))]
+    mut_reasons.extend(abs_muts[:4])
+    if base_vals and (vanished := [v for v in sorted(base_vals) if int(cur_vals.get(v, 0)) == 0 and not _explained_by_rounding(v, cur_pool)]):
         mut_reasons.extend(f"vanished:{v}" for v in vanished[:6])
     if base_sv:
         tav_credit = dict(tav_gain)
@@ -681,13 +688,15 @@ def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, An
             if s == "abstract": continue
             cs = cur_sv.get(s) or {}
             sec_added = {v: int(cn) - int(bs.get(v, 0)) for v, cn in cs.items() if int(cn) > int(bs.get(v, 0))}
+            sec_pool = {k for k, c in cs.items() if int(c) > 0}
             for v, bn_v in sorted(bs.items()):
                 if (cn_v := int(cs.get(v, 0))) >= int(bn_v): continue
+                if _explained_by_rounding(v, sec_pool): continue
                 drop = int(bn_v) - cn_v
                 if not (s == "appendix_lead" or s.startswith("app:")) and tav_credit.get(v, 0) >= drop:
                     tav_credit[v] -= drop; continue
                 in_tab = int(cur_tv.get(v, 0)) > 0 and int(cur_tv.get(v, 0)) >= int(base_tv.get(v, 0))
-                if sec_added or (not in_tab and int(cur_vals.get(v, 0)) < int(base_vals.get(v, 0))):
+                if (sec_added and not (eff_stage == "story" and in_tab)) or (not in_tab and int(cur_vals.get(v, 0)) < int(base_vals.get(v, 0))):
                     mut_reasons.append(f"section:{s}:{v} ({bn_v}->{cn_v})")
     elif base_vals and not mut_reasons:
         dec_v = [v for v, n in sorted(base_vals.items()) if int(cur_vals.get(v, 0)) < int(n)]
@@ -706,32 +715,22 @@ def diff_against_baseline(current_report: dict[str, Any], baseline: dict[str, An
 def format_compact_scorecard(report: dict[str, Any], diff_res: dict[str, Any] | None = None) -> str:
     """Render concise human/LLM-ready 6-dimension scorecard."""
     lines = [f"PAPER_SUITE [{report['overall_status']}] root={Path(report['paper_root']).name} venue={report['venue']} files={len(report['active_tex_files'])} deduped={len(report['conflicts_deduped'])}"]
-    for name in DIMENSIONS:
-        d = report["dimensions"][name]
-        lines.append(f"  - {name:21s}: {d['status']:8s} E={d['errors']:<3d} W={d['warnings']:<3d}{' [' + ', '.join(d['codes'][:6]) + ']' if d['codes'] else ''}")
-    if report["conflicts_deduped"]:
-        lines.append("  deduped: " + ", ".join(f"{c['code']}->{c['canonical_owner']}({c['count']})" for c in report["conflicts_deduped"][:4]))
+    lines.extend(f"  - {name:21s}: {report['dimensions'][name]['status']:8s} E={report['dimensions'][name]['errors']:<3d} W={report['dimensions'][name]['warnings']:<3d}{' [' + ', '.join(report['dimensions'][name]['codes'][:6]) + ']' if report['dimensions'][name]['codes'] else ''}" for name in DIMENSIONS)
+    if report["conflicts_deduped"]: lines.append("  deduped: " + ", ".join(f"{c['code']}->{c['canonical_owner']}({c['count']})" for c in report["conflicts_deduped"][:4]))
     anc = report["factual_anchors"]
     lines.append(f"  anchors: labels={len(anc['labels'])} cites={len(anc['cites'])} refs={len(anc['refs'])} nums={anc['total_numeric_anchors']}")
     if diff_res is not None:
-        lines.append(f"DIFF_BASELINE [{'REGRESSION_FREE' if diff_res['regression_free'] else 'REGRESSION_DETECTED'}] regressions={len(diff_res['regressions'])} fixed={len(diff_res['fixed_codes'])}")
-        lines.extend(f"  FAIL: {r['message']}" for r in diff_res["regressions"][:8])
-        lines.extend(f"  NOTE: {a['message']}" for a in diff_res["advisories"][:4])
+        lines.extend([f"DIFF_BASELINE [{'REGRESSION_FREE' if diff_res['regression_free'] else 'REGRESSION_DETECTED'}] regressions={len(diff_res['regressions'])} fixed={len(diff_res['fixed_codes'])}", *(f"  FAIL: {r['message']}" for r in diff_res["regressions"][:8]), *(f"  NOTE: {a['message']}" for a in diff_res["advisories"][:4])])
     return "\n".join(lines) + "\n"
-
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Unified whole-repo 6-dimension paper audit & rewrite anti-regression suite.")
     for a, kw in (
-        ("target", {"nargs": "?", "type": Path, "default": None, "help": "Paper root, section .tex, or subdir (auto-roots upward)"}),
-        ("--venue", {"default": "auto", "help": "Venue (ACL, ICML, NeurIPS, ICLR, CVPR, arXiv, or auto)"}),
-        ("--json", {"dest": "as_json", "action": "store_true", "help": "Emit full JSON scorecard"}),
-        ("--snapshot", {"type": Path, "default": None, "help": "Write baseline snapshot JSON for rewrite anti-regression"}),
-        ("--diff-baseline", {"type": Path, "default": None, "help": "Compare current repo against baseline snapshot JSON"}),
-        ("--allow-anchor-drop", {"action": "store_true", "help": "Downgrade dropped labels/cites/refs/numbers to advisories"}),
-        ("--with-review", {"action": "store_true", "help": "Run live whole-repo closeread review with deterministic summary"}),
-        ("--prepare-review", {"action": "store_true", "help": "Offline prepare closeread prompts with embedded scorecard"}),
-        ("--single-file", {"action": "store_true", "help": "Opt out of whole-repo auto-rooting (targeted tests only)"}),
+        ("target", {"nargs": "?", "type": Path, "default": None}), ("--venue", {"default": "auto"}),
+        ("--json", {"dest": "as_json", "action": "store_true"}), ("--snapshot", {"type": Path, "default": None}),
+        ("--diff-baseline", {"type": Path, "default": None}), ("--stage", {"choices": ("language", "story"), "default": "language"}),
+        ("--allow-anchor-drop", {"action": "store_true"}), ("--with-review", {"action": "store_true"}),
+        ("--prepare-review", {"action": "store_true"}), ("--single-file", {"action": "store_true"}),
     ):
         ap.add_argument(a, **kw)
     args = ap.parse_args(argv)
@@ -755,7 +754,7 @@ def main(argv: list[str] | None = None) -> int:
         protected: list[Path] = [p_root / "paper_gate.json", *(p_root / r for r in report["active_tex_files"]), *(Path(fp) for fp in (report["dimensions"]["figure_craft"].get("figure_paths") or [])), *(b for b in p_root.rglob("*.bib") if b.is_file() and ".gate_cache" not in b.parts), *([Path(report["main_tex"])] if report.get("main_tex") else []), *([Path(pdf_s)] if (pdf_s := report["dimensions"]["layout_geometry"].get("pdf")) else [])]
         if (snap_res.is_relative_to(p_root) and (snap_res.suffix.lower() in {".tex", ".bib", *_FIG_EXPLICIT_EXTS} or snap_res.name.lower() == "paper_gate.json")) or any(_same_path(snap_dst, p) for p in protected):
             print(f"paper_suite: refusing to overwrite protected manuscript/config/asset via --snapshot: {args.snapshot}", file=sys.stderr); return 2
-    diff_res = diff_against_baseline(report, baseline_obj, allow_anchor_drop=bool(args.allow_anchor_drop)) if baseline_obj is not None else None
+    diff_res = diff_against_baseline(report, baseline_obj, allow_anchor_drop=bool(args.allow_anchor_drop), stage=args.stage) if baseline_obj is not None else None
     if diff_res is not None: report["diff_baseline"] = diff_res
     if args.snapshot is not None:
         snap_dst = args.snapshot.expanduser(); snap_dst.parent.mkdir(parents=True, exist_ok=True)

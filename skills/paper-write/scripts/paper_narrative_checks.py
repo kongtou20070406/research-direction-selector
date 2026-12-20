@@ -73,7 +73,7 @@ SURFACE_OWNERS: dict[str, str] = {"TAB-RESIZEBOX-CRAM": "layout_geometry:SHRINK_
 # Empirically calibrated on 8 pre-2023 classics (73,794 words -> 0/8 FP across all 3 AI-slop detectors)
 _AI_SLOP_EN_VOCAB_RE = re.compile(r"\b(?:delve[sd]?|delving|tapestry|testament|beacon|unveil(?:s|ed|ing)?|meticulous(?:ly)?|underscor(?:e|es|ed|ing)|bolster(?:s|ed|ing)?|pivotal|paramount|multifaceted|groundbreaking|revolutioniz(?:e|es|ed|ing)|game-chang(?:er|ing)|unparalleled|seamlessly|effortlessly|spearhead(?:s|ed|ing)?|synerg(?:y|istic)|cutting-edge|paradigm\s+shift|pave\s+the\s+way|shed\s+light\s+on|a\s+myriad\s+of|plethora\s+of|burgeoning|ever-evolving|intricate\s+interplay)\b", re.I)
 _AI_SLOP_EN_CLICHE_RE = re.compile(r"(?:\bit\s+is\s+worth\s+noting\s+that\b|\bplays?\s+a\s+(?:crucial|pivotal|vital|paramount)\s+role\b|\bextensive\s+experiments?\s+(?:demonstrate|show|validate|verify|confirm)\b|\bnot\s+only\b[^.!?]{5,90}\bbut\s+also\b|\bserves?\s+as\s+a\s+(?:crucial|pivotal|powerful|robust|comprehensive)\b|\bin\s+the\s+realm\s+of\b)", re.I)
-_AI_SLOP_OPENER_RE = re.compile(r"(?:^|[.!?]\s+)(?:Furthermore|Moreover|Additionally|Notably|Importantly|Crucially|Consequently),")
+_AI_SLOP_OPENER_RE = re.compile(r"(?:^|[.!?]\s+)(?:Furthermore|Moreover|Additionally|Notably|Importantly),")
 _AI_SLOP_ZH_HARD_RE = re.compile(r"(?:深度赋能|显著赋能|范式转变|里程碑式|无缝衔接|全方位|打破了.{0,10}瓶颈|开辟了.{0,10}新范式)")
 _AI_SLOP_ZH_SOFT_RE = re.compile(r"(?:不仅如此|尤为重要的是|值得注意的是|总而言之|综上所述|前所未有|精准捕捉)")
 _ING_TAIL_RE = re.compile(r",\s+(?:demonstrating|highlighting|underscoring|ensuring|confirming|fostering)\s+that\b", re.I)
