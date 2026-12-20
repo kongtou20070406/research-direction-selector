@@ -17,7 +17,7 @@ import rds_harness  # noqa: E402
 import rds_swarm  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "rds-swarm", "version": "9.0.0"}
+SERVER_INFO = {"name": "rds-swarm", "version": "9.0.1"}
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 
 _STR = {"type": "string"}

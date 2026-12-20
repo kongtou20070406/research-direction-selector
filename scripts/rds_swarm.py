@@ -99,7 +99,9 @@ def swarm_init(
         now = time.time()
         ws_root = dbp.parent / sid
         ws_root.mkdir(parents=True, exist_ok=True)
-        eff_model = rt.resolve_swarm_model(model)
+        eff_model = (model or "").strip() if eff_harness == "auto" else rt.resolve_swarm_model(model)
+        if eff_harness == "auto" and not eff_model:
+            eff_model = "auto"
         eff_ref = ws.resolve_base_ref(root, base_ref)
         conn.execute(
             "INSERT INTO swarms (swarm_id, title, project_root, base_ref, workspace_root, default_model, default_harness, "
@@ -252,7 +254,17 @@ def swarm_add(
 
         eff_mode = workspace_mode or sw["default_workspace_mode"]
         eff_harness = req_harness or str(sw.get("default_harness") or "pi")
-        eff_model = (model or "").strip() or sw["default_model"]
+        explicit_m = (model or "").strip()
+        sw_def_m = "" if str(sw.get("default_model") or "").strip().lower() in ("", "auto") else str(sw["default_model"]).strip()
+        if eff_harness == "auto" and count > 1:
+            # Lock homogeneous multi-branch (n > 1) A/B batches onto ONE (harness, model) pair to avoid confounding.
+            sel = rds_harness.select_harness("auto", role=prefix, write_enabled=bool(write), model=explicit_m)
+            eff_harness = sel["harness"]
+            eff_model = sel["model"] or explicit_m or sw_def_m
+        elif eff_harness == "auto":
+            eff_model = explicit_m or ("" if str(sw.get("default_harness") or "") == "auto" else sw_def_m)
+        else:
+            eff_model = explicit_m or sw_def_m
         eff_vcmd = (verify_cmd or "").strip() or sw.get("verify_cmd")
         eff_to = int(timeout_sec) if timeout_sec is not None else int(sw["timeout_sec"])
         norm_refs = rt.normalize_context_refs(context_refs or [])

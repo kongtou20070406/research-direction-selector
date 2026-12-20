@@ -150,14 +150,20 @@ def run_worker_once(
         timeout_sec = int(worker.get("timeout_sec") or swarm["timeout_sec"])
         req_harness = str(worker.get("harness") or swarm.get("default_harness") or "pi").strip().lower()
         fallback_chain: list[str] = []
-        eff_model = str(worker.get("model") or "")
+        fallback_pairs: list[tuple[str, str]] = []
+        eff_model = str(worker.get("model") or "").strip()
+        if eff_model.lower() == "auto":
+            eff_model = ""
         if req_harness == "auto":
             sel = rds_harness.select_harness("auto", role=worker_name, write_enabled=eff_write, model=eff_model)
             eff_harness = sel["harness"]
             eff_model = sel["model"] or eff_model
             fallback_chain = list(sel["fallback_chain"])
+            fallback_pairs = list(sel.get("fallback_pairs") or [])
         else:
             eff_harness = req_harness
+            if not eff_model:
+                eff_model = rds_harness._default_model_for_harness(eff_harness, write_enabled=eff_write)
 
         existing_sid = rds_harness.validate_session_id(worker.get("harness_session_id"))
         is_native_resume = bool(existing_sid and int(worker.get("resume_count") or 0) > 0)
@@ -218,6 +224,7 @@ def run_worker_once(
                 on_spawn=_on_spawn,
                 runner=runner,
                 fallback_harnesses=fallback_chain,
+                fallback_pairs=fallback_pairs,
             )
 
         actual_harness = str(res.get("harness") or eff_harness)

@@ -398,6 +398,7 @@ def test_privacy_and_line_budget() -> None:
     local_re = re.compile(r"[A-Za-z]:[/\\](?:Users|Myfile|ALL IN AI)")
     for rel in (
         "scripts/rds_harness.py",
+        "scripts/rds_harness_route.py",
         "scripts/rds_swarm_store.py",
         "scripts/rds_swarm_workspace.py",
         "scripts/rds_swarm_runtime.py",

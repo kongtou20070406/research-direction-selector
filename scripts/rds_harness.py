@@ -1,8 +1,8 @@
 """Pluggable multi-harness CLI driver for RDS Swarm (`pi`, `codex`, `claude`, `gemini`; 0-token, stdlib-only).
 
 Unified 5 primitives:
-- `probe_harnesses()`  : detect installed CLIs, Windows `.cmd` unwrap, version & probe latency
-- `spawn(...)`         : launch isolated worker turn with native session persistence & fallback
+- `probe_harnesses()`  : detect installed & authenticated CLIs, versions, configured models & latency
+- `spawn(...)`         : launch isolated worker turn with native session persistence & pair-level fallback
 - `resume(...)`        : wake a suspended coroutine in-place via native harness session ID
 - `cancel(...)`        : terminate child process tree + supervisor cleanly
 - `parse_stream(...)`  : extract normalized text, JSON, session_id, token_usage, and tool_calls
@@ -14,7 +14,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -28,41 +27,39 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+import rds_harness_route as _route  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_swarm_runtime as rt  # noqa: E402
 
-SUPPORTED_HARNESSES: tuple[str, ...] = ("pi", "codex", "claude", "gemini")
-VALID_HARNESS_OPTS: tuple[str, ...] = ("auto", *SUPPORTED_HARNESSES)
+SUPPORTED_HARNESSES = _route.SUPPORTED_HARNESSES
+VALID_HARNESS_OPTS = _route.VALID_HARNESS_OPTS
+gemini_executable = _route.gemini_executable
+harness_executable = _route.harness_executable
+probe_harnesses = _route.probe_harnesses
+select_harness = _route.select_harness
+classify_role_bucket = _route.classify_role_bucket
+infer_harness_for_model = _route.infer_harness_for_model
+is_model_compatible_with_harness = _route.is_model_compatible_with_harness
+read_pi_configured_models = _route.read_pi_configured_models
+_default_model_for_harness = _route._default_model_for_harness
+_model_preferred_harness = _route._model_preferred_harness
+_quota_router_mod = _route._quota_router_mod
 
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _LARGE_PROMPT_BYTES = 8_000
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _WIN_RESERVED_STEMS = frozenset(["con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))])
-_CODE_ROLE_RE = re.compile(r"(?:^|[-_\s])(code|coder|impl|eng|ablat|test|fix|build|patch|kernel)", re.I)
-_REVIEW_ROLE_RE = re.compile(r"(?:^|[-_\s])(arch|review|audit|redteam|critic|refactor|proof|design|verify|advisor)", re.I)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
-
-_ROLE_AFFINITY: dict[str, list[str]] = {
-    "pi": ["research", "probe", "compare", "map", "general"],
-    "codex": ["coding", "implementation", "ablation", "tests", "fix"],
-    "claude": ["architecture", "review", "audit", "refactor", "proof"],
-    "gemini": ["research", "long-context", "probe", "compare"],
-}
-_HARNESS_PROVIDER_MAP: dict[str, tuple[str, ...]] = {
-    "codex": ("openai", "codex", "chatgpt", "magpie"),
-    "claude": ("anthropic", "claude"),
-    "gemini": ("google", "gemini"),
-    "pi": ("stepfun", "stepthesis", "pi"),
-}
+_AUTH_ERROR_RE = re.compile(
+    r"(?:\b401\b|\bunauthorized\b|\bunauthenticated\b|not\s+logged\s+in|\"loggedIn\"\s*:\s*false|"
+    r"auth(?:entication)?\s+(?:failed|required|error)|invalid\s+api\s+key|please\s+log\s+in)",
+    re.I,
+)
 
 
-def _quota_router_mod():
-    try:
-        import quota_router  # noqa: E402
-
-        return quota_router
-    except Exception:
-        return None
+def is_auth_error(text: str) -> bool:
+    """Return True when CLI stderr/stdout indicates missing login or authentication failure."""
+    return bool(_AUTH_ERROR_RE.search(text or ""))
 
 
 def validate_session_id(session_id: str | None) -> str | None:
@@ -104,248 +101,6 @@ def extract_json(text: str) -> dict[str, Any] | None:
         except ValueError:
             return None
     return None
-
-
-def gemini_executable(*, which_fn=None) -> list[str]:
-    """Resolve the `gemini` CLI executable (unwrapping Windows `.cmd` shims to `[node, entry]` when present)."""
-    explicit = os.environ.get("RDS_GEMINI_BIN", "").strip()
-    if explicit:
-        return [explicit]
-    wfn = which_fn or shutil.which
-    exe = wfn("gemini") or "gemini"
-    if os.name == "nt" and Path(exe).suffix.lower() in {"", ".cmd", ".bat"}:
-        base = Path(exe).parent
-        for rel in (
-            "node_modules/@google/gemini-cli/dist/index.js",
-            "node_modules/@google/gemini-cli/bundle/gemini.js",
-        ):
-            entry = base / rel
-            if entry.is_file():
-                node = wfn("node") or "node"
-                return [node, str(entry)]
-    return [exe]
-
-
-def harness_executable(harness: str, *, which_fn=None) -> list[str]:
-    """Resolve normalized argv prefix for a supported harness."""
-    h = (harness or "").strip().lower()
-    if h == "pi":
-        if which_fn is not None:
-            explicit = os.environ.get("RDS_PI_BIN", "").strip()
-            return [explicit] if explicit else [which_fn("pi") or "pi"]
-        return rds_profile.pi_executable()
-    if h == "codex":
-        explicit = os.environ.get("RDS_CODEX_BIN", "").strip()
-        if explicit:
-            return [explicit]
-        if which_fn is not None:
-            return [which_fn("codex") or "codex"]
-        return rds_profile.codex_executable()
-    if h == "claude":
-        explicit = os.environ.get("RDS_CLAUDE_BIN", "").strip()
-        if explicit:
-            return [explicit]
-        if which_fn is not None:
-            return [which_fn("claude") or "claude"]
-        return rds_profile.claude_executable()
-    if h == "gemini":
-        return gemini_executable(which_fn=which_fn)
-    raise ValueError(f"unsupported harness: {harness}")
-
-
-def _binary_present(harness: str, *, which_fn=None) -> str | None:
-    env_map = {"pi": "RDS_PI_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN", "gemini": "RDS_GEMINI_BIN"}
-    explicit = os.environ.get(env_map[harness], "").strip()
-    if explicit:
-        return explicit if Path(explicit).is_file() or (which_fn or shutil.which)(explicit) else None
-    return (which_fn or shutil.which)(harness)
-
-
-def probe_harnesses(
-    *,
-    include_version: bool = True,
-    timeout: float = 4.0,
-    which_fn=None,
-    runner=None,
-) -> dict[str, Any]:
-    """Probe local availability, resolved executable, version, and probe latency for all supported harnesses."""
-    t_all = time.perf_counter()
-    harnesses: dict[str, dict[str, Any]] = {}
-    win_kw = {"creationflags": _WIN_NO_WINDOW} if os.name == "nt" else {}
-    for h in SUPPORTED_HARNESSES:
-        t0 = time.perf_counter()
-        found = _binary_present(h, which_fn=which_fn)
-        exe = harness_executable(h, which_fn=which_fn) if found else []
-        version = ""
-        err: str | None = None
-        available = bool(found)
-        if available and include_version:
-            cmd = [*exe, "--version"]
-            try:
-                if runner is not None:
-                    proc = runner(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-                else:
-                    proc = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=timeout,
-                        stdin=subprocess.DEVNULL,
-                        shell=False,
-                        check=False,
-                        **win_kw,
-                    )
-                out_txt = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-                lines = [ln.strip() for ln in out_txt.splitlines() if ln.strip()]
-                version = lines[0][:120] if lines else ""
-                if proc.returncode != 0 and not version:
-                    err = f"version_rc={proc.returncode}"
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                err = f"{type(exc).__name__}"
-                if isinstance(exc, FileNotFoundError):
-                    available = False
-        harnesses[h] = {
-            "available": available,
-            "path": found,
-            "executable": exe,
-            "version": version,
-            "probe_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "supports_resume": True,
-            "supports_stream_json": True,
-            "role_affinity": list(_ROLE_AFFINITY[h]),
-            "error": err,
-        }
-    avail_list = [h for h in SUPPORTED_HARNESSES if harnesses[h]["available"]]
-    rec_by_role = {
-        "coding": select_harness("auto", role="coder", write_enabled=True, available=harnesses)["harness"],
-        "review": select_harness("auto", role="reviewer", write_enabled=False, available=harnesses)["harness"],
-        "research": select_harness("auto", role="researcher", write_enabled=False, available=harnesses)["harness"],
-    }
-    return {
-        "ok": True,
-        "harnesses": harnesses,
-        "available_harnesses": avail_list,
-        "recommended_by_role": rec_by_role,
-        "total_probe_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
-    }
-
-
-def _model_preferred_harness(model: str) -> str | None:
-    bare = (model or "").strip().lower()
-    if not bare:
-        return None
-    tail = bare.split("/")[-1].split(":")[0]
-    if tail.startswith("claude-"):
-        return "claude"
-    if tail.startswith(("gpt-", "o1", "o3", "o4", "codex")):
-        return "codex"
-    if tail.startswith("gemini-"):
-        return "gemini"
-    if bare.startswith("stepthesis/") or tail.startswith("step-"):
-        return "pi"
-    return None
-
-
-def _default_model_for_harness(harness: str, *, write_enabled: bool = False) -> str:
-    if harness == "pi":
-        return rt.resolve_swarm_model("")
-    if harness == "codex":
-        cand = rds_profile.role_model("engineering-worker" if write_enabled else "independent-reviewer")
-        if cand and not rds_profile.is_unmapped_role(cand) and _model_preferred_harness(cand) in (None, "codex"):
-            return cand
-        return ""
-    if harness == "claude":
-        cand = rds_profile.role_model("editorial-reviewer")
-        if cand and not rds_profile.is_unmapped_role(cand) and _model_preferred_harness(cand) == "claude":
-            return cand
-        return ""
-    return ""
-
-
-def _harness_quota_penalty(harness: str, *, cooldowns: dict[str, Any], providers: dict[str, Any]) -> int:
-    """Return 0 (healthy), 1 (conserve), or 2 (cooldown/exhausted) for quota-aware ordering."""
-    aliases = _HARNESS_PROVIDER_MAP.get(harness, (harness,))
-    for key in cooldowns:
-        lk = str(key).lower()
-        if any(a in lk for a in aliases):
-            return 2
-    for prov_name, pinfo in providers.items():
-        lp = str(prov_name).lower()
-        if any(a in lp for a in aliases) and isinstance(pinfo, dict):
-            st = str(pinfo.get("status") or "").lower()
-            if st in ("exhausted", "blocked", "rate_limited"):
-                return 2
-            if st in ("conserve", "warning", "low"):
-                return 1
-    return 0
-
-
-def select_harness(
-    requested: str = "auto",
-    *,
-    role: str = "",
-    write_enabled: bool = False,
-    model: str = "",
-    available: dict[str, dict[str, Any]] | None = None,
-    profile: dict[str, Any] | None = None,
-    allow_network: bool = False,
-    which_fn=None,
-) -> dict[str, Any]:
-    """Select harness + model + ordered fallback chain based on role affinity, CLI availability, and quota headroom."""
-    req = (requested or "auto").strip().lower()
-    if req not in VALID_HARNESS_OPTS:
-        raise ValueError(f"harness must be one of {', '.join(VALID_HARNESS_OPTS)}")
-    explicit_model = (model or "").strip()
-    if req != "auto":
-        eff_model = explicit_model or _default_model_for_harness(req, write_enabled=write_enabled)
-        return {"harness": req, "model": eff_model, "fallback_chain": [], "reason": f"explicit:{req}"}
-
-    role_s = (role or "").strip()
-    if write_enabled or _CODE_ROLE_RE.search(role_s):
-        base_order = ["codex", "claude", "pi", "gemini"]
-        bucket = "coding"
-    elif _REVIEW_ROLE_RE.search(role_s):
-        base_order = ["claude", "codex", "pi", "gemini"]
-        bucket = "review"
-    else:
-        base_order = ["pi", "gemini", "codex", "claude"]
-        bucket = "research"
-
-    model_hint = _model_preferred_harness(explicit_model)
-    if model_hint and model_hint in base_order:
-        base_order = [model_hint, *[h for h in base_order if h != model_hint]]
-
-    probe_map = available if isinstance(available, dict) else probe_harnesses(include_version=False, which_fn=which_fn)["harnesses"]
-    installed = [h for h in base_order if isinstance(probe_map.get(h), dict) and probe_map[h].get("available")]
-    candidates = installed if installed else list(base_order)
-
-    qr = _quota_router_mod()
-    cooldowns: dict[str, Any] = {}
-    providers: dict[str, Any] = {}
-    if qr is not None:
-        try:
-            cooldowns = qr.load_cooldowns() or {}
-        except Exception:
-            cooldowns = {}
-        try:
-            prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
-            if isinstance(prof.get("quota_pools"), dict) and prof["quota_pools"]:
-                quotas, _ = qr.fetch_gateway_state(allow_network=allow_network, fresh_only=True)
-                providers = qr.summarize_providers(quotas) or {}
-        except Exception:
-            providers = {}
-
-    ranked = sorted(
-        enumerate(candidates),
-        key=lambda pair: (_harness_quota_penalty(pair[1], cooldowns=cooldowns, providers=providers), pair[0]),
-    )
-    ordered = [h for _, h in ranked]
-    chosen = ordered[0]
-    eff_model = explicit_model if (explicit_model and _model_preferred_harness(explicit_model) in (None, chosen)) else _default_model_for_harness(chosen, write_enabled=write_enabled)
-    reason = f"auto:{bucket}" + (f"+model:{model_hint}" if model_hint else "") + ("" if installed else "+no_cli_probed")
-    return {"harness": chosen, "model": eff_model, "fallback_chain": ordered[1:], "reason": reason}
 
 
 def _int_or_zero(val: Any) -> int:
@@ -501,25 +256,23 @@ def _codex_provider_flags() -> list[str]:
     return ["-c", f'model_provider="{custom}"'] if custom else []
 
 
+def _clean_model(model: str) -> str:
+    m = (model or "").strip()
+    return "" if (not m or rds_profile.is_unmapped_role(m) or m.lower() == "auto") else m
+
+
+def _empty_usage() -> dict[str, int]:
+    return {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "total_tokens": 0}
+
+
 def build_spawn_cmd(
-    harness: str,
-    prompt: str,
-    *,
-    cwd: Path,
-    model: str = "",
-    tools: str = rt.READONLY_TOOLS,
-    write_enabled: bool = False,
-    session_dir: Path | None = None,
-    session_id: str = "",
-    system_prompt: str = "",
-    which_fn=None,
+    harness: str, prompt: str, *, cwd: Path, model: str = "", tools: str = rt.READONLY_TOOLS,
+    write_enabled: bool = False, session_dir: Path | None = None, session_id: str = "",
+    system_prompt: str = "", which_fn=None,
 ) -> tuple[list[str], bool, str | None]:
     """Build headless spawn argv for a harness. Returns `(argv, use_stdin, preallocated_session_id)`."""
     h = (harness or "pi").strip().lower()
-    exe = harness_executable(h, which_fn=which_fn)
-    eff_model = (model or "").strip()
-    if eff_model and rds_profile.is_unmapped_role(eff_model):
-        eff_model = ""
+    exe, eff_model = harness_executable(h, which_fn=which_fn), _clean_model(model)
 
     if h == "pi":
         cmd = [*exe, "-p", "--mode", "json", "--no-extensions"]
@@ -547,18 +300,13 @@ def build_spawn_cmd(
         cmd = [*exe, "exec", "--json", "--skip-git-repo-check", "-C", str(cwd), "-s", sandbox]
         if eff_model:
             cmd.extend(["-m", eff_model])
-        cmd.extend(_codex_provider_flags())
-        cmd.append("-")
-        return cmd, True, None
+        return [*cmd, *_codex_provider_flags(), "-"], True, None
 
     if h == "claude":
         cmd = [*exe, "-p", "--output-format", "stream-json", "--verbose"]
         if eff_model:
             cmd.extend(["--model", eff_model])
-        if write_enabled:
-            cmd.extend(["--permission-mode", "acceptEdits"])
-        else:
-            cmd.extend(["--tools", "Read,Grep,Glob"])
+        cmd.extend(["--permission-mode", "acceptEdits"] if write_enabled else ["--tools", "Read,Grep,Glob"])
         if system_prompt:
             cmd.extend(["--append-system-prompt", system_prompt])
         return cmd, True, None
@@ -575,27 +323,16 @@ def build_spawn_cmd(
 
 
 def build_resume_cmd(
-    harness: str,
-    session_id: str,
-    prompt: str,
-    *,
-    cwd: Path,
-    model: str = "",
-    tools: str = rt.READONLY_TOOLS,
-    write_enabled: bool = False,
-    session_dir: Path | None = None,
-    which_fn=None,
+    harness: str, session_id: str, prompt: str, *, cwd: Path, model: str = "",
+    tools: str = rt.READONLY_TOOLS, write_enabled: bool = False,
+    session_dir: Path | None = None, which_fn=None,
 ) -> tuple[list[str], bool]:
     """Build headless native-session resume argv for a harness. Returns `(argv, use_stdin)`."""
     del cwd
-    h = (harness or "pi").strip().lower()
-    sid = validate_session_id(session_id)
+    h, sid = (harness or "pi").strip().lower(), validate_session_id(session_id)
     if not sid:
         raise ValueError("valid non-empty session_id is required for resume")
-    exe = harness_executable(h, which_fn=which_fn)
-    eff_model = (model or "").strip()
-    if eff_model and rds_profile.is_unmapped_role(eff_model):
-        eff_model = ""
+    exe, eff_model = harness_executable(h, which_fn=which_fn), _clean_model(model)
 
     if h == "pi":
         cmd = [*exe, "-p", "--mode", "json", "--no-extensions"]
@@ -613,18 +350,13 @@ def build_resume_cmd(
         cmd = [*exe, "exec", "resume", "--json", "--skip-git-repo-check"]
         if eff_model:
             cmd.extend(["-m", eff_model])
-        cmd.extend(_codex_provider_flags())
-        cmd.extend([sid, "-"])
-        return cmd, True
+        return [*cmd, *_codex_provider_flags(), sid, "-"], True
 
     if h == "claude":
         cmd = [*exe, "-p", "--output-format", "stream-json", "--verbose", "--resume", sid]
         if eff_model:
             cmd.extend(["--model", eff_model])
-        if write_enabled:
-            cmd.extend(["--permission-mode", "acceptEdits"])
-        else:
-            cmd.extend(["--tools", "Read,Grep,Glob"])
+        cmd.extend(["--permission-mode", "acceptEdits"] if write_enabled else ["--tools", "Read,Grep,Glob"])
         return cmd, True
 
     if h == "gemini":
@@ -638,19 +370,19 @@ def build_resume_cmd(
     raise ValueError(f"unsupported harness: {harness}")
 
 
+def _fail_result(
+    harness: str, role: str, model: str, rc: int | None, elapsed: float, sid: str | None, error: str
+) -> dict[str, Any]:
+    return {
+        "ok": False, "harness": harness, "role": role, "model": model, "returncode": rc,
+        "elapsed_sec": round(elapsed, 2), "text": "", "json": None, "session_id": sid,
+        "token_usage": _empty_usage(), "tokens_used": 0, "tool_calls": [], "stderr": "", "error": error,
+    }
+
+
 def _exec_cmd(
-    cmd: list[str],
-    *,
-    harness: str,
-    prompt: str,
-    use_stdin: bool,
-    cwd: Path,
-    model: str,
-    role: str,
-    timeout: int,
-    fallback_sid: str | None = None,
-    on_spawn=None,
-    runner=None,
+    cmd: list[str], *, harness: str, prompt: str, use_stdin: bool, cwd: Path, model: str, role: str,
+    timeout: int, fallback_sid: str | None = None, on_spawn=None, runner=None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -662,16 +394,9 @@ def _exec_cmd(
             stdout, stderr, rc = proc.stdout or "", proc.stderr or "", proc.returncode
         else:
             popen_kw: dict[str, Any] = dict(
-                cwd=str(cwd),
-                stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                shell=False,
-                env=env,
-                **win_kw,
+                cwd=str(cwd), stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace", shell=False, env=env, **win_kw,
             )
             if os.name != "nt":
                 popen_kw["start_new_session"] = True
@@ -689,72 +414,49 @@ def _exec_cmd(
                     p.communicate(timeout=5)
                 except Exception:
                     pass
-                return {
-                    "ok": False, "harness": harness, "role": role, "model": model, "returncode": 124,
-                    "elapsed_sec": round(time.perf_counter() - t0, 2), "text": "", "json": None,
-                    "session_id": fallback_sid, "token_usage": {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "total_tokens": 0},
-                    "tokens_used": 0, "tool_calls": [], "stderr": "", "error": f"TimeoutExpired: exceeded {timeout}s",
-                }
+                return _fail_result(harness, role, model, 124, time.perf_counter() - t0, fallback_sid, f"TimeoutExpired: exceeded {timeout}s")
             rc = p.returncode
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return {
-            "ok": False, "harness": harness, "role": role, "model": model, "returncode": None,
-            "elapsed_sec": round(time.perf_counter() - t0, 2), "text": "", "json": None,
-            "session_id": fallback_sid, "token_usage": {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "total_tokens": 0},
-            "tokens_used": 0, "tool_calls": [], "stderr": "", "error": f"{type(exc).__name__}: {exc}",
-        }
+        return _fail_result(harness, role, model, None, time.perf_counter() - t0, fallback_sid, f"{type(exc).__name__}: {exc}")
 
     parsed = parse_stream(harness, stdout)
-    eff_sid = parsed["session_id"] or fallback_sid
     ok = rc == 0 and bool(parsed["text"])
-    err_msg = None if ok else ((stderr or "").strip()[:240] or f"rc={rc}")
     return {
-        "ok": ok,
-        "harness": harness,
-        "role": role,
-        "model": model,
-        "returncode": rc,
-        "elapsed_sec": round(time.perf_counter() - t0, 2),
-        "text": parsed["text"],
-        "json": parsed["json"],
-        "session_id": eff_sid,
-        "token_usage": parsed["token_usage"],
-        "tokens_used": int(parsed["token_usage"]["total_tokens"]),
-        "tool_calls": parsed["tool_calls"],
+        "ok": ok, "harness": harness, "role": role, "model": model, "returncode": rc,
+        "elapsed_sec": round(time.perf_counter() - t0, 2), "text": parsed["text"], "json": parsed["json"],
+        "session_id": parsed["session_id"] or fallback_sid, "token_usage": parsed["token_usage"],
+        "tokens_used": int(parsed["token_usage"]["total_tokens"]), "tool_calls": parsed["tool_calls"],
         "stderr": (stderr or "").strip()[:400],
-        "error": err_msg,
+        "error": None if ok else ((stderr or "").strip()[:240] or f"rc={rc}"),
     }
 
 
 def spawn(
-    harness: str,
-    prompt: str,
-    *,
-    cwd: Path,
-    model: str = "",
-    tools: str = rt.READONLY_TOOLS,
-    write_enabled: bool = False,
-    timeout: int = 300,
-    session_dir: Path | None = None,
-    session_id: str = "",
-    role: str = "worker",
-    system_prompt: str = "",
-    on_spawn=None,
-    runner=None,
+    harness: str, prompt: str, *, cwd: Path, model: str = "", tools: str = rt.READONLY_TOOLS,
+    write_enabled: bool = False, timeout: int = 300, session_dir: Path | None = None,
+    session_id: str = "", role: str = "worker", system_prompt: str = "", on_spawn=None, runner=None,
     fallback_harnesses: tuple[str, ...] | list[str] = (),
-    which_fn=None,
+    fallback_pairs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (), which_fn=None,
 ) -> dict[str, Any]:
-    """Spawn a worker turn on `harness`, falling back across `fallback_harnesses` on missing CLI or 429 rate-limit."""
-    chain = [harness, *[h for h in fallback_harnesses if h != harness and h in SUPPORTED_HARNESSES]]
+    """Spawn a worker turn on `(harness, model)`, falling back across pairs on missing CLI, 401/auth, or 429 rate-limit."""
+    pair_chain: list[tuple[str, str]] = [(harness, model)]
+    seen: set[tuple[str, str]] = {(harness, (model or "").strip().lower())}
+    for fh, fm in fallback_pairs:
+        if fh in SUPPORTED_HARNESSES:
+            sig = (fh, (fm or "").strip().lower())
+            if sig not in seen:
+                seen.add(sig)
+                pair_chain.append((fh, fm))
+    for fh in fallback_harnesses:
+        if fh in SUPPORTED_HARNESSES and not any(ph == fh for ph, _ in pair_chain):
+            pair_chain.append((fh, _default_model_for_harness(fh, write_enabled=write_enabled)))
+
     attempts: list[dict[str, Any]] = []
-    acc_usage = {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "total_tokens": 0}
-    qr = _quota_router_mod()
-    last: dict[str, Any] | None = None
-    for idx, h in enumerate(chain):
+    acc_usage, qr, last = _empty_usage(), _quota_router_mod(), None
+    for idx, (h, h_model) in enumerate(pair_chain):
         h_sdir = (Path(session_dir) / h) if session_dir is not None else None
         if h_sdir is not None and h == "pi":
             h_sdir.mkdir(parents=True, exist_ok=True)
-        h_model = model if idx == 0 else _default_model_for_harness(h, write_enabled=write_enabled)
         cmd, use_stdin, alloc_sid = build_spawn_cmd(
             h, prompt, cwd=cwd, model=h_model, tools=tools, write_enabled=write_enabled,
             session_dir=h_sdir, session_id=session_id if idx == 0 else "", system_prompt=system_prompt, which_fn=which_fn,
@@ -767,44 +469,31 @@ def spawn(
         for k in acc_usage:
             acc_usage[k] += _int_or_zero(u.get(k))
         attempts.append({
-            "harness": h, "ok": res["ok"], "returncode": res["returncode"],
+            "harness": h, "model": h_model, "ok": res["ok"], "returncode": res["returncode"],
             "tokens_used": int(res.get("tokens_used") or 0), "error": res.get("error"),
         })
         last = res
-        if res["ok"] or idx + 1 >= len(chain):
+        if res["ok"] or idx + 1 >= len(pair_chain):
             break
-        err_blob = f"{res.get('error') or ''}\n{res.get('stderr') or ''}"
+        err_blob = f"{res.get('error') or ''}\n{res.get('stderr') or ''}\n{res.get('text') or ''}"
         is_missing = "FileNotFoundError" in err_blob or "OSError" in err_blob
-        is_rl = bool(qr and qr.is_rate_limit_error(err_blob))
-        if is_rl and qr is not None:
+        is_auth, is_rl = is_auth_error(err_blob), bool(qr and qr.is_rate_limit_error(err_blob))
+        if (is_rl or is_auth) and qr is not None:
             try:
                 qr.record_rate_limit(h_model or h, reason=err_blob.strip()[:120])
             except Exception:
                 pass
-        if not (is_missing or is_rl):
+        if not (is_missing or is_auth or is_rl):
             break
     assert last is not None
-    last["token_usage"] = acc_usage
-    last["tokens_used"] = int(acc_usage["total_tokens"])
-    last["attempts"] = attempts
+    last["token_usage"], last["tokens_used"], last["attempts"] = acc_usage, int(acc_usage["total_tokens"]), attempts
     return last
 
 
 def resume(
-    harness: str,
-    session_id: str,
-    prompt: str,
-    *,
-    cwd: Path,
-    model: str = "",
-    tools: str = rt.READONLY_TOOLS,
-    write_enabled: bool = False,
-    timeout: int = 300,
-    session_dir: Path | None = None,
-    role: str = "worker",
-    on_spawn=None,
-    runner=None,
-    which_fn=None,
+    harness: str, session_id: str, prompt: str, *, cwd: Path, model: str = "",
+    tools: str = rt.READONLY_TOOLS, write_enabled: bool = False, timeout: int = 300,
+    session_dir: Path | None = None, role: str = "worker", on_spawn=None, runner=None, which_fn=None,
 ) -> dict[str, Any]:
     """Resume an existing coroutine in-place via native harness session ID."""
     h = (harness or "pi").strip().lower()
@@ -819,38 +508,41 @@ def resume(
     )
 
 
-def cancel(
-    pid: int | None,
-    child_pid: int | None = None,
-    *,
-    runner=None,
-    pid_alive_fn=None,
-) -> dict[str, Any]:
+def cancel(pid: int | None, child_pid: int | None = None, *, runner=None, pid_alive_fn=None) -> dict[str, Any]:
     """Terminate child process tree first, then supervisor PID."""
     attempted, still_alive = rt.kill_process_tree(child_pid, pid, runner=runner, pid_alive_fn=pid_alive_fn)
     return {"ok": not still_alive, "attempted_pids": attempted, "still_alive": still_alive}
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="rds ops probe-harnesses", description="Probe available local harness CLIs for RDS Swarm.")
+    ap = argparse.ArgumentParser(prog="rds ops probe-harnesses", description="Probe available & authenticated local harness CLIs for RDS Swarm.")
     sub = ap.add_subparsers(dest="cmd")
-    p_pr = sub.add_parser("probe", help="Probe installed harness CLIs (pi, codex, claude, gemini)")
+    p_pr = sub.add_parser("probe", help="Probe installed & authenticated harness CLIs (pi, codex, claude, gemini)")
     p_pr.add_argument("--no-version", action="store_true")
+    p_pr.add_argument("--no-auth", action="store_true")
     p_pr.add_argument("--timeout", type=float, default=4.0)
     p_pr.add_argument("--json", action="store_true")
     args = ap.parse_args(argv or ["probe"])
-    rep = probe_harnesses(include_version=not getattr(args, "no_version", False), timeout=getattr(args, "timeout", 4.0))
+    rep = probe_harnesses(
+        include_version=not getattr(args, "no_version", False),
+        include_auth=not getattr(args, "no_auth", False),
+        timeout=getattr(args, "timeout", 4.0),
+    )
     if getattr(args, "json", False):
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
         print(f"RDS HARNESSES (total_probe_ms={rep['total_probe_ms']}ms):")
         for h in SUPPORTED_HARNESSES:
             info = rep["harnesses"][h]
-            status = "READY" if info["available"] else "MISSING"
             ver = f" {info['version']}" if info["version"] else ""
-            print(f"  {h:7s} {status:7s} {info['probe_ms']:6.1f}ms{ver}  ({info['path'] or 'not installed'})")
-        rec = rep["recommended_by_role"]
-        print(f"Recommended: coding={rec['coding']} review={rec['review']} research={rec['research']}")
+            auth_note = f" [{info['auth_detail']}]" if info.get("auth_detail") else ""
+            print(f"  {h:7s} {info['status']:7s} {info['probe_ms']:6.1f}ms{ver}{auth_note}  ({info['path'] or 'not installed'})")
+        pairs = rep.get("recommended_pairs") or {}
+        print("Recommended (harness x model):")
+        for role_k in ("coding", "math", "review", "long-context", "fast", "research"):
+            if role_k in pairs:
+                p = pairs[role_k]
+                print(f"  {role_k:12s}: {p['harness']} x {p['model'] or '(cli-default)'}  ({p['reason']})")
     return 0
 
 
