@@ -532,8 +532,9 @@ def _render_review_page(p: Any, spec: dict[str, Any], *, front_pages: int) -> No
             p.insert_htmlbox(fitz.Rect(_MARGIN_L, y, _A4_W - _MARGIN_R, y + 15), f"<div style='font-size:7.8pt;color:#6B7280'>{html.escape(tb['meta'])}</div>", css=_BASE_CSS)
             y += 15.0
         th_html = "".join(f"<th>{html.escape(h)}</th>" for h in tb["headers"])
+        hi_cls = ' class="hi"'
         tr_html = "".join(
-            f"<tr{' class=\"hi\"' if idx == tb['highlight_row'] else ''}>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>"
+            f"<tr{hi_cls if idx == tb['highlight_row'] else ''}>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>"
             for idx, r in enumerate(tb["rows"])
         )
         tab_h = 26.0 + 19.5 * len(tb["rows"])
