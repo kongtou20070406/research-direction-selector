@@ -11,10 +11,11 @@ Dual-mode multi-agent orchestration built on top of [`@earendil-works/pi-coding-
    - Runs isolated `pi -p --mode json --no-session` workers from Python (`extras/ops/pi_flow.py`)
    - Deterministic barriers, JSON extraction, code-level test gates, randomized AB/BA slot de-mapping, and resumable run directories (`.gate_cache/pi_flows/<run_id>/`)
 
-3. **User-triggered Swarm orchestration (`rds swarm` / `rds swarm mcp` / `extensions/swarm/`)**:
-   - Explicitly user-triggered `wave1 -> prune tombstone -> wave2 expand -> verify & re-prune` workflow backed by SQLite WAL (`.gate_cache/pi_swarm/swarm.db`) and isolated `pi -p --mode json` workers (defaults to `swarm-worker` -> `pi-worker` -> `stepthesis/step-5`).
-   - Workspace modes: `inherit` (read-only), `share` (shared worktree), and `branch` (per-worker Git worktree + `.rds-swarm/parents/<name>.patch` for multi-parent waves + archive zip cleanup).
-   - Cross-agent MCP support via `rds swarm mcp` (`rds-swarm`, 12 `swarm_*` tools) or `rds peer-mcp --with-swarm` (shared backend).
+3. **User-triggered RLM Coroutine & Multi-Harness Swarm orchestration (`rds swarm` / `rds swarm mcp` / `extensions/swarm/`)**:
+   - Explicitly user-triggered RLM recursive tree (`call`), coroutine `spawn -> suspend -> resume` (persisting native `harness_session_id` at 0 idle tokens), point-to-point `a2a` with lossless `context_refs`, bounded `verify_cmd` auto-rework + automatic `tombstones` pruning, backed by SQLite WAL (`.gate_cache/pi_swarm/swarm.db`).
+   - Pluggable multi-harness driver (`scripts/rds_harness.py`): supports `--harness auto|pi|codex|claude|gemini` with role-affinity + quota-aware routing and `rds ops probe-harnesses` / `rds swarm harnesses`.
+   - Workspace modes: `inherit` (read-only), `share` (shared worktree), and `branch` (per-worker Git worktree + `.rds-swarm/parents/<name>.patch` + archive zip cleanup).
+   - Cross-agent MCP support via `rds swarm mcp` (`rds-swarm`, 16 `swarm_*` tools) or `rds peer-mcp --with-swarm` (shared backend).
 
 ## Install into `~/.pi/agent/`
 

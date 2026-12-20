@@ -1,4 +1,4 @@
-"""SQLite WAL state store for user-triggered pi-based RDS Swarm workflows (0-token, stdlib-only)."""
+"""SQLite WAL state store for RLM recursive coroutine & multi-harness RDS Swarm workflows (0-token, stdlib-only)."""
 
 from __future__ import annotations
 
@@ -19,32 +19,13 @@ if str(_HERE) not in sys.path:
 
 import rds_compute_leases  # noqa: E402
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS swarms (
-    swarm_id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    project_root TEXT NOT NULL,
-    base_ref TEXT NOT NULL,
-    workspace_root TEXT NOT NULL,
-    default_model TEXT NOT NULL,
-    default_workspace_mode TEXT NOT NULL CHECK (default_workspace_mode IN ('inherit', 'share', 'branch')),
-    max_parallel INTEGER NOT NULL CHECK (max_parallel > 0),
-    max_workers INTEGER NOT NULL CHECK (max_workers > 0),
-    timeout_sec INTEGER NOT NULL CHECK (timeout_sec > 0),
-    verify_cmd TEXT,
-    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'finalized')),
-    revision INTEGER NOT NULL DEFAULT 0,
-    request_id TEXT UNIQUE,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-
+WORKERS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS workers (
     swarm_id TEXT NOT NULL REFERENCES swarms(swarm_id) ON DELETE CASCADE,
     worker_name TEXT NOT NULL,
     wave INTEGER NOT NULL CHECK (wave >= 1),
     parent_workers TEXT NOT NULL DEFAULT '[]',
-    state TEXT NOT NULL CHECK (state IN ('working', 'waiting', 'done', 'pruned', 'failed', 'killed')),
+    state TEXT NOT NULL CHECK (state IN ('working', 'waiting', 'suspended', 'done', 'pruned', 'failed', 'killed')),
     workspace_mode TEXT NOT NULL CHECK (workspace_mode IN ('inherit', 'share', 'branch')),
     workdir TEXT NOT NULL,
     branch TEXT,
@@ -69,6 +50,19 @@ CREATE TABLE IF NOT EXISTS workers (
     timeout_sec INTEGER,
     tombstone_ids TEXT NOT NULL DEFAULT '[]',
     pending_mentions TEXT NOT NULL DEFAULT '[]',
+    harness TEXT NOT NULL DEFAULT 'pi',
+    harness_session_id TEXT,
+    parent_call_id TEXT,
+    depth INTEGER NOT NULL DEFAULT 1,
+    max_depth INTEGER NOT NULL DEFAULT 3,
+    token_budget INTEGER NOT NULL DEFAULT 0,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    context_refs_json TEXT NOT NULL DEFAULT '[]',
+    auto_rework_max INTEGER NOT NULL DEFAULT 0,
+    auto_rework_count INTEGER NOT NULL DEFAULT 0,
+    suspend_on_finish INTEGER NOT NULL DEFAULT 0 CHECK (suspend_on_finish IN (0, 1)),
+    last_verifier_stderr TEXT,
+    last_output_path TEXT,
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL,
@@ -76,7 +70,34 @@ CREATE TABLE IF NOT EXISTS workers (
     PRIMARY KEY (swarm_id, worker_name),
     UNIQUE (swarm_id, request_id)
 );
+"""
 
+SCHEMA_SQL = (
+    """
+CREATE TABLE IF NOT EXISTS swarms (
+    swarm_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    project_root TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    workspace_root TEXT NOT NULL,
+    default_model TEXT NOT NULL,
+    default_harness TEXT NOT NULL DEFAULT 'pi',
+    default_workspace_mode TEXT NOT NULL CHECK (default_workspace_mode IN ('inherit', 'share', 'branch')),
+    max_parallel INTEGER NOT NULL CHECK (max_parallel > 0),
+    max_workers INTEGER NOT NULL CHECK (max_workers > 0),
+    default_max_depth INTEGER NOT NULL DEFAULT 3,
+    default_token_budget INTEGER NOT NULL DEFAULT 0,
+    timeout_sec INTEGER NOT NULL CHECK (timeout_sec > 0),
+    verify_cmd TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'finalized')),
+    revision INTEGER NOT NULL DEFAULT 0,
+    request_id TEXT UNIQUE,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+    + WORKERS_TABLE_SQL
+    + """
 CREATE TABLE IF NOT EXISTS board_posts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     swarm_id TEXT NOT NULL REFERENCES swarms(swarm_id) ON DELETE CASCADE,
@@ -87,6 +108,27 @@ CREATE TABLE IF NOT EXISTS board_posts (
     mentions TEXT NOT NULL DEFAULT '[]',
     artifact_paths TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS a2a_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    swarm_id TEXT NOT NULL REFERENCES swarms(swarm_id) ON DELETE CASCADE,
+    from_worker TEXT NOT NULL,
+    to_worker TEXT NOT NULL,
+    message TEXT NOT NULL,
+    context_refs_json TEXT NOT NULL DEFAULT '[]',
+    delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+    claimed_by TEXT,
+    claimed_at REAL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rpc_requests (
+    scope TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (scope, request_id)
 );
 
 CREATE TABLE IF NOT EXISTS tombstones (
@@ -104,13 +146,43 @@ CREATE TABLE IF NOT EXISTS tombstones (
 CREATE INDEX IF NOT EXISTS idx_workers_active ON workers(swarm_id, state);
 CREATE INDEX IF NOT EXISTS idx_workers_wave ON workers(swarm_id, wave);
 CREATE INDEX IF NOT EXISTS idx_board_cursor ON board_posts(swarm_id, id);
+CREATE INDEX IF NOT EXISTS idx_a2a_target ON a2a_messages(swarm_id, to_worker, delivered, id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tombstone_active_branch ON tombstones(swarm_id, branch) WHERE active = 1;
 """
+)
+
+_SWARM_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("default_harness", "TEXT NOT NULL DEFAULT 'pi'"),
+    ("default_max_depth", "INTEGER NOT NULL DEFAULT 3"),
+    ("default_token_budget", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("harness", "TEXT NOT NULL DEFAULT 'pi'"),
+    ("harness_session_id", "TEXT"),
+    ("parent_call_id", "TEXT"),
+    ("depth", "INTEGER NOT NULL DEFAULT 1"),
+    ("max_depth", "INTEGER NOT NULL DEFAULT 3"),
+    ("token_budget", "INTEGER NOT NULL DEFAULT 0"),
+    ("tokens_used", "INTEGER NOT NULL DEFAULT 0"),
+    ("context_refs_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("auto_rework_max", "INTEGER NOT NULL DEFAULT 0"),
+    ("auto_rework_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("suspend_on_finish", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_verifier_stderr", "TEXT"),
+    ("last_output_path", "TEXT"),
+)
+
+_A2A_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("claimed_by", "TEXT"),
+    ("claimed_at", "REAL"),
+)
 
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9_-]{0,47})\b")
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
-ALL_STATES = ("working", "waiting", "done", "pruned", "failed", "killed")
+ALL_STATES = ("working", "waiting", "suspended", "done", "pruned", "failed", "killed")
 ACTIVE_STATES = ("working", "waiting")
+RESUMABLE_STATES = ("suspended", "done")
 TERMINAL_STATES = ("pruned", "failed", "killed")
 
 
@@ -139,15 +211,106 @@ def extract_mentions(body: str) -> list[str]:
     return seen
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _rebuild_workers_with_suspended_check(conn: sqlite3.Connection) -> None:
+    """Upgrade legacy `workers` table inside an active migration transaction while preserving all rows."""
+    existing_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(workers)").fetchall()]
+    new_ddl = WORKERS_TABLE_SQL.replace("CREATE TABLE IF NOT EXISTS workers", "CREATE TABLE workers__v82829", 1)
+    conn.execute("DROP TABLE IF EXISTS workers__v82829")
+    conn.execute(new_ddl)
+    new_cols = _table_columns(conn, "workers__v82829")
+    common = [c for c in existing_cols if c in new_cols]
+    col_csv = ", ".join(common)
+    conn.execute(f"INSERT INTO workers__v82829 ({col_csv}) SELECT {col_csv} FROM workers")
+    conn.execute("DROP TABLE workers")
+    conn.execute("ALTER TABLE workers__v82829 RENAME TO workers")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_workers_active ON workers(swarm_id, state)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_workers_wave ON workers(swarm_id, wave)")
+
+
+def _needs_migration(conn: sqlite3.Connection) -> bool:
+    sw_cols = _table_columns(conn, "swarms")
+    if any(c not in sw_cols for c, _ in _SWARM_MIGRATION_COLS):
+        return True
+    w_cols = _table_columns(conn, "workers")
+    if any(c not in w_cols for c, _ in _WORKER_MIGRATION_COLS):
+        return True
+    a_cols = _table_columns(conn, "a2a_messages")
+    if any(c not in a_cols for c, _ in _A2A_MIGRATION_COLS):
+        return True
+    ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='workers'").fetchone()
+    if ddl_row and "'suspended'" not in str(ddl_row["sql"] or ""):
+        return True
+    idx_row = conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_workers_parent_call'").fetchone()
+    return idx_row is None
+
+
+def migrate_schema(conn: sqlite3.Connection, *, in_tx: bool = False) -> None:
+    """Atomically & idempotently migrate pre-v8.28.29 swarm databases inside one write transaction."""
+    if not in_tx and not _needs_migration(conn):
+        return
+    if not in_tx:
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Re-read schema INSIDE the exclusive write transaction to eliminate concurrent TOCTOU
+        sw_cols = _table_columns(conn, "swarms")
+        for col, ddl in _SWARM_MIGRATION_COLS:
+            if col not in sw_cols:
+                conn.execute(f"ALTER TABLE swarms ADD COLUMN {col} {ddl}")
+
+        ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='workers'").fetchone()
+        worker_ddl = str(ddl_row["sql"] or "") if ddl_row else ""
+        if worker_ddl and "'suspended'" not in worker_ddl:
+            _rebuild_workers_with_suspended_check(conn)
+
+        w_cols = _table_columns(conn, "workers")
+        for col, ddl in _WORKER_MIGRATION_COLS:
+            if col not in w_cols:
+                conn.execute(f"ALTER TABLE workers ADD COLUMN {col} {ddl}")
+
+        a_cols = _table_columns(conn, "a2a_messages")
+        for col, ddl in _A2A_MIGRATION_COLS:
+            if col not in a_cols:
+                conn.execute(f"ALTER TABLE a2a_messages ADD COLUMN {col} {ddl}")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_workers_parent_call ON workers(swarm_id, parent_call_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_a2a_target ON a2a_messages(swarm_id, to_worker, delivered, id)")
+        fk_bad = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_bad:
+            raise sqlite3.IntegrityError(f"foreign_key_check failed after migration ({len(fk_bad)} violation(s))")
+        if not in_tx:
+            conn.execute("COMMIT")
+    except BaseException:
+        if not in_tx and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        if not in_tx:
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA busy_timeout = 5000;")
-    conn.executescript(SCHEMA_SQL)
+    conn.execute("PRAGMA busy_timeout = 10000;")
+    for attempt in range(5):
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.executescript(SCHEMA_SQL)
+            migrate_schema(conn, in_tx=False)
+            break
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == 4:
+                conn.close()
+                raise
+            time.sleep(0.05 * (attempt + 1))
     return conn
 
 
@@ -167,7 +330,12 @@ def worker_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "worker_name": d["worker_name"],
         "wave": int(d["wave"]),
         "parent_workers": _loads_json(d.get("parent_workers"), []),
+        "parent_call_id": d.get("parent_call_id"),
+        "depth": int(d.get("depth") or 1),
+        "max_depth": int(d.get("max_depth") or 3),
         "state": d["state"],
+        "harness": str(d.get("harness") or "pi"),
+        "harness_session_id": d.get("harness_session_id"),
         "workspace_mode": d["workspace_mode"],
         "workdir": d["workdir"],
         "branch": d.get("branch"),
@@ -177,9 +345,16 @@ def worker_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "brief": d["brief"],
         "gist": d.get("gist"),
         "artifact_paths": _loads_json(d.get("artifact_paths"), []),
+        "context_refs": _loads_json(d.get("context_refs_json"), []),
+        "last_output_path": d.get("last_output_path"),
         "verifier_status": d.get("verifier_status") or "pending",
         "verifier_returncode": d.get("verifier_returncode"),
         "verifier_metrics": _loads_json(d.get("verifier_metric_json"), {}),
+        "token_budget": int(d.get("token_budget") or 0),
+        "tokens_used": int(d.get("tokens_used") or 0),
+        "auto_rework_max": int(d.get("auto_rework_max") or 0),
+        "auto_rework_count": int(d.get("auto_rework_count") or 0),
+        "suspend_on_finish": bool(int(d.get("suspend_on_finish") or 0)),
         "elapsed_sec": round(float(d.get("elapsed_sec") or 0.0), 3),
         "error": d.get("error"),
         "resume_count": int(d.get("resume_count") or 0),
@@ -196,6 +371,19 @@ def board_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "body": d["body"],
         "mentions": _loads_json(d.get("mentions"), []),
         "artifact_paths": _loads_json(d.get("artifact_paths"), []),
+        "created_at": float(d["created_at"]),
+    }
+
+
+def a2a_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(row)
+    return {
+        "id": int(d["id"]),
+        "from_worker": d["from_worker"],
+        "to_worker": d["to_worker"],
+        "message": d["message"],
+        "context_refs": _loads_json(d.get("context_refs_json"), []),
+        "delivered": bool(int(d.get("delivered") or 0)),
         "created_at": float(d["created_at"]),
     }
 
@@ -250,6 +438,14 @@ def list_workers(conn: sqlite3.Connection, swarm_id: str, *, wave: int | None = 
     return [dict(r) for r in rows]
 
 
+def list_child_workers(conn: sqlite3.Connection, swarm_id: str, parent_call_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM workers WHERE swarm_id = ? AND parent_call_id = ? ORDER BY created_at ASC, worker_name ASC",
+        (swarm_id, parent_call_id),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def list_tombstones(conn: sqlite3.Connection, swarm_id: str, *, active_only: bool = True) -> list[dict[str, Any]]:
     sql = "SELECT * FROM tombstones WHERE swarm_id = ?" + (" AND active = 1" if active_only else "") + " ORDER BY id ASC"
     return [dict(r) for r in conn.execute(sql, (swarm_id,)).fetchall()]
@@ -263,6 +459,122 @@ def list_board_posts(
         (swarm_id, max(0, int(after)), max(1, min(100, int(limit)))),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def record_a2a_message(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    *,
+    from_worker: str,
+    to_worker: str,
+    message: str,
+    context_refs: list[dict[str, Any]] = (),
+    now: float | None = None,
+) -> int:
+    ts = time.time() if now is None else now
+    cur = conn.execute(
+        "INSERT INTO a2a_messages (swarm_id, from_worker, to_worker, message, context_refs_json, delivered, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 0, ?)",
+        (swarm_id, from_worker, to_worker, message, json.dumps(list(context_refs), ensure_ascii=False), ts),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def list_a2a_messages(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    *,
+    to_worker: str | None = None,
+    pending_only: bool = False,
+    unclaimed_only: bool = False,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    clauses = ["swarm_id = ?"]
+    params: list[Any] = [swarm_id]
+    if to_worker:
+        clauses.append("to_worker = ?")
+        params.append(to_worker)
+    if pending_only:
+        clauses.append("delivered = 0")
+    if unclaimed_only:
+        clauses.append("claimed_by IS NULL")
+    params.append(max(1, min(100, int(limit))))
+    rows = conn.execute(
+        f"SELECT * FROM a2a_messages WHERE {' AND '.join(clauses)} ORDER BY id ASC LIMIT ?",
+        params,
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def claim_a2a_messages(conn: sqlite3.Connection, swarm_id: str, msg_ids: list[int], *, claim_id: str, now: float | None = None) -> list[int]:
+    ids = [int(i) for i in msg_ids if int(i) > 0]
+    if not ids or not claim_id:
+        return []
+    ts = time.time() if now is None else now
+    claimed: list[int] = []
+    for mid in ids:
+        cur = conn.execute(
+            "UPDATE a2a_messages SET claimed_by = ?, claimed_at = ? "
+            "WHERE swarm_id = ? AND id = ? AND delivered = 0 AND claimed_by IS NULL",
+            (claim_id, ts, swarm_id, mid),
+        )
+        if cur.rowcount:
+            claimed.append(mid)
+    return claimed
+
+
+def confirm_a2a_delivered(conn: sqlite3.Connection, swarm_id: str, *, claim_id: str) -> None:
+    if not claim_id:
+        return
+    conn.execute("UPDATE a2a_messages SET delivered = 1 WHERE swarm_id = ? AND claimed_by = ?", (swarm_id, claim_id))
+
+
+def release_a2a_claims(conn: sqlite3.Connection, swarm_id: str, *, claim_id: str = "", to_worker: str = "") -> None:
+    if claim_id:
+        conn.execute(
+            "UPDATE a2a_messages SET claimed_by = NULL, claimed_at = NULL "
+            "WHERE swarm_id = ? AND claimed_by = ? AND delivered = 0",
+            (swarm_id, claim_id),
+        )
+    elif to_worker:
+        conn.execute(
+            "UPDATE a2a_messages SET claimed_by = NULL, claimed_at = NULL "
+            "WHERE swarm_id = ? AND to_worker = ? AND delivered = 0 AND claimed_by IS NOT NULL",
+            (swarm_id, to_worker),
+        )
+
+
+def mark_a2a_delivered(conn: sqlite3.Connection, swarm_id: str, msg_ids: list[int]) -> None:
+    ids = [int(i) for i in msg_ids if int(i) > 0]
+    if not ids:
+        return
+    qmarks = ",".join("?" for _ in ids)
+    conn.execute(f"UPDATE a2a_messages SET delivered = 1 WHERE swarm_id = ? AND id IN ({qmarks})", [swarm_id, *ids])
+
+
+def get_rpc_request(conn: sqlite3.Connection, scope: str, request_id: str) -> dict[str, Any] | None:
+    req = (request_id or "").strip()
+    if not req:
+        return None
+    row = conn.execute("SELECT result_json FROM rpc_requests WHERE scope = ? AND request_id = ?", (scope, req)).fetchone()
+    if not row:
+        return None
+    try:
+        val = json.loads(row["result_json"])
+        return val if isinstance(val, dict) else None
+    except ValueError:
+        return None
+
+
+def record_rpc_request(conn: sqlite3.Connection, scope: str, request_id: str, result: dict[str, Any], *, now: float | None = None) -> None:
+    req = (request_id or "").strip()
+    if not req:
+        return
+    ts = time.time() if now is None else now
+    conn.execute(
+        "INSERT OR REPLACE INTO rpc_requests (scope, request_id, result_json, created_at) VALUES (?, ?, ?, ?)",
+        (scope, req, json.dumps(result, ensure_ascii=False), ts),
+    )
 
 
 def bump_revision(conn: sqlite3.Connection, swarm_id: str, now: float | None = None) -> int:
@@ -298,6 +610,27 @@ def record_board_post(
             json.dumps(list(artifact_paths), ensure_ascii=False),
             ts,
         ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def record_tombstone(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    *,
+    branch: str,
+    reason: str,
+    evidence: str,
+    do_not_retry: bool = True,
+    created_by: str = "coordinator",
+    now: float | None = None,
+) -> int:
+    ts = time.time() if now is None else now
+    conn.execute("UPDATE tombstones SET active = 0 WHERE swarm_id = ? AND branch = ? AND active = 1", (swarm_id, branch))
+    cur = conn.execute(
+        "INSERT INTO tombstones (swarm_id, branch, reason, evidence, do_not_retry, active, created_by, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+        (swarm_id, branch, reason[:240], evidence[:500], int(bool(do_not_retry)), created_by, ts),
     )
     return int(cur.lastrowid or 0)
 
@@ -344,6 +677,7 @@ def reap_dead_workers(
                 "finished_at = ?, updated_at = ? WHERE swarm_id = ? AND worker_name = ?",
                 (new_state, err, round(elapsed, 3), now, now, swarm_id, d["worker_name"]),
             )
+            release_a2a_claims(conn, swarm_id, to_worker=d["worker_name"])
             record_board_post(
                 conn,
                 swarm_id,

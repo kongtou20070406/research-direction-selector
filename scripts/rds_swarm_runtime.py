@@ -1,4 +1,4 @@
-"""Swarm runtime helpers: model resolution, prompt assembly, process-tree killing, verifier, and supervisor spawn."""
+"""Swarm runtime helpers: model resolution, lossless context_refs prompts, process-tree killing, verifier, and supervisor spawn."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ _WIN_NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 DEFAULT_FALLBACK_MODEL = "stepthesis/step-5"
 READONLY_TOOLS = "read,grep,find,ls"
 WRITE_TOOLS = "read,edit,write,bash,grep,find,ls"
+VALID_CONTEXT_REF_KINDS = ("file", "json_receipt", "patch", "obelisk", "artifact")
 
 
 def resolve_swarm_model(explicit_model: str = "") -> str:
@@ -42,6 +43,7 @@ def resolve_swarm_model(explicit_model: str = "") -> str:
 
 
 def truncate_gist(text: str, *, max_lines: int = 12, max_chars: int = 1600) -> str:
+    """Truncate human dashboard preview text (NEVER used as sole inter-agent context)."""
     raw = (text or "").strip()
     if not raw:
         return ""
@@ -74,15 +76,133 @@ def sanitize_metrics(raw: Any) -> dict[str, Any]:
     return clean
 
 
+def normalize_context_refs_checked(raw_refs: Any, *, max_items: int = 40) -> dict[str, Any]:
+    """Normalize lossless context pointers and explicitly report any overflow instead of silent truncation."""
+    if not raw_refs:
+        return {"refs": [], "truncated": False, "dropped_count": 0, "overflow_refs": []}
+    items = raw_refs if isinstance(raw_refs, (list, tuple)) else [raw_refs]
+    all_clean: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for item in items:
+        rec: dict[str, str] = {}
+        if isinstance(item, str):
+            s = item.strip()
+            if not s:
+                continue
+            if s.lower().startswith("obelisk:"):
+                rec = {"kind": "obelisk", "query": s.split(":", 1)[1].strip()[:300]}
+            elif s.lower().endswith(".patch"):
+                rec = {"kind": "patch", "path": s[:400]}
+            elif s.lower().endswith(".json"):
+                rec = {"kind": "json_receipt", "path": s[:400]}
+            else:
+                rec = {"kind": "file", "path": s[:400]}
+        elif isinstance(item, dict):
+            kind = str(item.get("kind") or "").strip().lower()
+            path = str(item.get("path") or "").strip()[:400]
+            query = str(item.get("query") or "").strip()[:300]
+            lines = str(item.get("lines") or "").strip()[:40]
+            note = str(item.get("note") or "").strip()[:200]
+            if not kind:
+                kind = "obelisk" if query else ("patch" if path.lower().endswith(".patch") else ("json_receipt" if path.lower().endswith(".json") else "file"))
+            if kind not in VALID_CONTEXT_REF_KINDS:
+                kind = "artifact"
+            if kind == "obelisk" and not query and path:
+                query, path = path[:300], ""
+            if not path and not query:
+                continue
+            rec = {"kind": kind}
+            if path:
+                rec["path"] = path
+            if query:
+                rec["query"] = query
+            if lines:
+                rec["lines"] = lines
+            if note:
+                rec["note"] = note
+        else:
+            continue
+        sig = (rec.get("kind", ""), rec.get("path", ""), rec.get("query", ""), rec.get("lines", ""))
+        if sig not in seen:
+            seen.add(sig)
+            all_clean.append(rec)
+    cap = max(1, int(max_items))
+    kept = all_clean[:cap]
+    overflow = all_clean[cap:]
+    return {"refs": kept, "truncated": bool(overflow), "dropped_count": len(overflow), "overflow_refs": overflow}
+
+
+def normalize_context_refs(raw_refs: Any, *, max_items: int = 40) -> list[dict[str, str]]:
+    """Normalize raw context pointers (`file`, `json_receipt`, `patch`, `obelisk`, `artifact`)."""
+    return normalize_context_refs_checked(raw_refs, max_items=max_items)["refs"]
+
+
+def merge_context_refs(
+    existing: Any,
+    incoming: Any,
+    *,
+    max_items: int = 40,
+    overflow_index_path: Path | None = None,
+) -> list[dict[str, str]]:
+    """Merge refs losslessly; if total exceeds `max_items`, persist full list to `overflow_index_path` with pointer."""
+    raw = [*normalize_context_refs_checked(existing, max_items=10_000)["refs"], *normalize_context_refs_checked(incoming, max_items=10_000)["refs"]]
+    chk = normalize_context_refs_checked(raw, max_items=max_items)
+    if not chk["truncated"]:
+        return chk["refs"]
+    kept = list(chk["refs"])
+    if overflow_index_path is not None:
+        full_refs = [*kept, *chk["overflow_refs"]]
+        try:
+            overflow_index_path.parent.mkdir(parents=True, exist_ok=True)
+            overflow_index_path.write_text(json.dumps({"total": len(full_refs), "refs": full_refs}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            kept = kept[: max(1, max_items - 1)] + [{
+                "kind": "json_receipt",
+                "path": str(overflow_index_path),
+                "note": f"lossless overflow index ({chk['dropped_count'] + 1} additional context_refs)",
+            }]
+        except OSError:
+            pass
+    return kept
+
+
+def collect_parent_context_refs(
+    parent_rows: list[dict[str, Any]],
+    patches: list[str] = (),
+    extra_refs: Any = (),
+    *,
+    max_items: int = 40,
+    overflow_index_path: Path | None = None,
+) -> list[dict[str, str]]:
+    """Collect all parent context_refs, raw receipts, artifacts, patches, and explicit refs without silent loss."""
+    combined: list[Any] = []
+    for p in parent_rows:
+        pname = str(p.get("worker_name") or "parent")
+        try:
+            combined.extend(json.loads(p.get("context_refs_json") or "[]"))
+        except ValueError:
+            pass
+        if p.get("last_output_path"):
+            combined.append({"kind": "json_receipt", "path": str(p["last_output_path"]), "note": f"parent `{pname}` raw receipt"})
+        try:
+            for ap in json.loads(p.get("artifact_paths") or "[]"):
+                combined.append({"kind": "artifact", "path": str(ap), "note": f"parent `{pname}` artifact"})
+        except ValueError:
+            pass
+    for pp in patches:
+        combined.append({"kind": "patch", "path": str(pp), "note": "staged parent git diff patch"})
+    return merge_context_refs(combined, extra_refs or [], max_items=max_items, overflow_index_path=overflow_index_path)
+
+
 def parse_worker_protocol(text: str, parsed_json: dict[str, Any] | None) -> dict[str, Any]:
-    """Parse structured worker output (`gist`, `artifact_paths`, `mentions`, `metrics`) with safe fallback."""
+    """Parse structured worker output (`gist`, `artifact_paths`, `context_refs`, `mentions`, `metrics`)."""
     obj = parsed_json if isinstance(parsed_json, dict) else {}
     gist_raw = str(obj.get("gist") or text or "").strip()
     gist = truncate_gist(gist_raw)
     arts = [str(p).strip() for p in (obj.get("artifact_paths") or []) if isinstance(p, str) and str(p).strip()][:20]
+    refs = normalize_context_refs(obj.get("context_refs"))
     mentions = [str(m).strip().lstrip("@") for m in (obj.get("mentions") or []) if isinstance(m, str) and str(m).strip()][:12]
     metrics = sanitize_metrics(obj.get("metrics"))
-    return {"gist": gist, "artifact_paths": arts, "mentions": mentions, "metrics": metrics}
+    return {"gist": gist, "artifact_paths": arts, "context_refs": refs, "mentions": mentions, "metrics": metrics}
 
 
 def kill_process_tree(
@@ -133,7 +253,7 @@ def run_verifier(cmd: str, cwd: Path, *, timeout_sec: int = 120) -> dict[str, An
     """Execute trusted local verifier command; kill whole process tree on timeout and extract optional JSON metrics."""
     cmd_s = (cmd or "").strip()
     if not cmd_s:
-        return {"status": "skipped", "returncode": None, "metrics": {}}
+        return {"status": "skipped", "returncode": None, "metrics": {}, "stderr_tail": "", "stdout_tail": ""}
     if os.name == "nt":
         comspec = os.environ.get("ComSpec") or "cmd.exe"
         proc_cmd: list[str] | str = f'"{comspec}" /d /s /c "{cmd_s}"'
@@ -148,16 +268,16 @@ def run_verifier(cmd: str, cwd: Path, *, timeout_sec: int = 120) -> dict[str, An
             stdin=subprocess.DEVNULL, shell=False, **extra,
         )
     except OSError as exc:
-        return {"status": "failed", "returncode": 127, "metrics": {}, "error": type(exc).__name__}
+        return {"status": "failed", "returncode": 127, "metrics": {}, "error": type(exc).__name__, "stderr_tail": str(exc)[:400], "stdout_tail": ""}
     try:
-        stdout, _stderr = proc.communicate(timeout=max(1, int(timeout_sec)))
+        stdout, stderr = proc.communicate(timeout=max(1, int(timeout_sec)))
     except subprocess.TimeoutExpired:
         kill_process_tree(proc.pid, None)
         try:
             proc.communicate(timeout=3)
         except Exception:
             pass
-        return {"status": "failed", "returncode": 124, "metrics": {}, "error": "VERIFIER_TIMEOUT"}
+        return {"status": "failed", "returncode": 124, "metrics": {}, "error": "VERIFIER_TIMEOUT", "stderr_tail": "VERIFIER_TIMEOUT", "stdout_tail": ""}
 
     metrics: dict[str, Any] = {}
     for line in reversed((stdout or "").splitlines()):
@@ -176,7 +296,21 @@ def run_verifier(cmd: str, cwd: Path, *, timeout_sec: int = 120) -> dict[str, An
         "status": "passed" if proc.returncode == 0 else "failed",
         "returncode": int(proc.returncode),
         "metrics": metrics,
+        "stderr_tail": (stderr or "").strip()[-1600:],
+        "stdout_tail": (stdout or "").strip()[-1200:],
     }
+
+
+def _format_context_ref_line(ref: dict[str, str], project_root: str) -> str:
+    kind = ref.get("kind", "file")
+    note = f" — {ref['note']}" if ref.get("note") else ""
+    if kind == "obelisk":
+        q = ref.get("query", "")
+        return f'- [obelisk] query="{q}" -> run `rds recall "{q}" --project "{project_root}" --ai`{note}'
+    loc = ref.get("path", "")
+    if ref.get("lines"):
+        loc = f"{loc}:{ref['lines']}"
+    return f"- [{kind}] {loc}{note}"
 
 
 def build_worker_prompt(
@@ -187,18 +321,29 @@ def build_worker_prompt(
     tombstones: list[dict[str, Any]],
     pending_mentions: list[str],
     patch_paths: list[str] = (),
+    a2a_messages: list[dict[str, Any]] = (),
 ) -> str:
-    """Assemble isolated worker prompt carrying taste anchor, tombstones, parent lineage, and strict JSON output contract."""
+    """Assemble isolated coroutine prompt prioritizing lossless `context_refs` + Code-as-Query over truncated gists."""
     parts: list[str] = []
-    taste = rds_taste.build_taste_block(query=worker["brief"][:200], project_root=Path(swarm["project_root"]), compact=True, anchor_limit=2)
+    project_root = str(swarm["project_root"])
+    taste = rds_taste.build_taste_block(query=worker["brief"][:200], project_root=Path(project_root), compact=True, anchor_limit=2)
     if taste:
         parts.append(f"## Active Scientific Taste\n{taste}")
+
+    depth = int(worker.get("depth") or 1)
+    max_depth = int(worker.get("max_depth") or swarm.get("default_max_depth") or 3)
+    budget = int(worker.get("token_budget") or 0)
+    used = int(worker.get("tokens_used") or 0)
+    harness = str(worker.get("harness") or swarm.get("default_harness") or "pi")
+    parent_call = worker.get("parent_call_id") or "root"
     parts.append(
-        f"## Swarm Assignment\n"
+        f"## Swarm Coroutine Assignment\n"
         f"- Swarm: {swarm['title']} ({swarm['swarm_id']})\n"
-        f"- Worker: {worker['worker_name']} (wave {worker['wave']}, workspace={worker['workspace_mode']})\n"
+        f"- Worker: {worker['worker_name']} (harness={harness}, wave={worker['wave']}, depth={depth}/{max_depth}, parent_call={parent_call}, workspace={worker['workspace_mode']})\n"
+        f"- Budget: tokens_used={used}/{budget if budget > 0 else 'unlimited'}\n"
         f"- Workdir: {worker['workdir']}"
     )
+
     if tombstones:
         lines = ["## Pruned Branch Tombstones (MANDATORY CONSTRAINTS)"]
         for t in tombstones:
@@ -208,27 +353,124 @@ def build_worker_prompt(
                 f"reason={t['reason']} | evidence={t['evidence']}"
             )
         parts.append("\n".join(lines))
+
+    # Lossless primary references: worker context_refs + parent raw receipts/artifacts/patches + A2A refs
+    raw_refs: list[Any] = []
+    try:
+        raw_refs.extend(json.loads(worker.get("context_refs_json") or "[]"))
+    except ValueError:
+        pass
+    for p in parent_rows:
+        if p.get("last_output_path"):
+            raw_refs.append({"kind": "json_receipt", "path": str(p["last_output_path"]), "note": f"raw receipt from parent `{p['worker_name']}`"})
+        try:
+            for ap in json.loads(p.get("artifact_paths") or "[]"):
+                raw_refs.append({"kind": "artifact", "path": str(ap), "note": f"artifact from `{p['worker_name']}`"})
+        except ValueError:
+            pass
+        try:
+            raw_refs.extend(json.loads(p.get("context_refs_json") or "[]"))
+        except ValueError:
+            pass
+    for pp in patch_paths:
+        raw_refs.append({"kind": "patch", "path": str(pp), "note": "staged parent git diff patch"})
+    for am in a2a_messages:
+        try:
+            raw_refs.extend(json.loads(am.get("context_refs_json") or "[]"))
+        except ValueError:
+            pass
+
+    ref_chk = normalize_context_refs_checked(raw_refs)
+    norm_refs = ref_chk["refs"]
+    if norm_refs:
+        lines = [
+            "## Lossless Context References (Read Primary Sources Directly — Do NOT Rely on Truncated Summaries)"
+        ]
+        for ref in norm_refs:
+            lines.append(_format_context_ref_line(ref, project_root))
+        if ref_chk["truncated"]:
+            lines.append(f"- [overflow-notice] {ref_chk['dropped_count']} additional context_refs omitted from inline prompt; check receipt/index JSON files above.")
+        lines.append(f'- [code-as-query] Historical recall if needed: `rds recall "<query>" --project "{project_root}" --ai`')
+        parts.append("\n".join(lines))
+
     if parent_rows:
-        lines = ["## Parent Wave Results (Build Directly on These Verified Findings)"]
+        lines = ["## Parent Lineage (Inspect Raw Receipts / Patches / Artifacts Above First)"]
         for p in parent_rows:
             p_arts = p.get("artifact_paths") or "[]"
-            lines.append(f"- Parent `{p['worker_name']}` (wave {p['wave']}, verifier={p.get('verifier_status')}):\n  gist: {(p.get('gist') or '').strip()}\n  artifacts: {p_arts}")
+            p_rcpt = p.get("last_output_path") or "(none)"
+            lines.append(
+                f"- Parent `{p['worker_name']}` (wave {p['wave']}, depth={p.get('depth', 1)}, verifier={p.get('verifier_status')}):\n"
+                f"  raw_receipt: {p_rcpt}\n"
+                f"  artifacts: {p_arts}\n"
+                f"  preview_gist (dashboard only): {(p.get('gist') or '').strip()}"
+            )
         if patch_paths:
             lines.append("- Parent diff patches staged at: " + ", ".join(patch_paths))
         parts.append("\n".join(lines))
-    if pending_mentions:
-        lines = ["## New Board Mentions / Follow-Up Instructions"]
+
+    if a2a_messages or pending_mentions:
+        lines = ["## Direct A2A & Follow-Up Instructions"]
+        for am in a2a_messages:
+            lines.append(f"- [A2A from `{am['from_worker']}`] {am['message']}")
         for msg in pending_mentions:
             lines.append(f"- {msg}")
         parts.append("\n".join(lines))
+
     parts.append(f"## Brief\n{worker['brief']}")
     parts.append(
         "## Required Final Output Protocol (JSON only)\n"
         "Return a single JSON object as your final answer:\n"
-        '{"gist": "<=12 concise lines of factual findings/changes", '
+        '{"gist": "<=12 concise lines for human dashboard preview only", '
         '"artifact_paths": ["repo-relative/path"], '
+        '"context_refs": [{"kind": "file|json_receipt|patch|obelisk", "path": "path/to/primary_source", "lines": "L1-L40"}], '
         '"mentions": ["optional-peer-worker"], '
         '"metrics": {"optional_metric": 0.0}}'
+    )
+    return "\n\n".join(parts) + "\n"
+
+
+def build_resume_prompt(
+    *,
+    swarm: dict[str, Any],
+    worker: dict[str, Any],
+    follow_ups: list[str],
+    a2a_messages: list[dict[str, Any]] = (),
+    new_context_refs: list[dict[str, str]] = (),
+    tombstones: list[dict[str, Any]] = (),
+    verifier_feedback: dict[str, Any] | None = None,
+) -> str:
+    """Build compact delta prompt for native session `resume` (preserves full prior session state without replay bloat)."""
+    parts: list[str] = [
+        f"## Coroutine Resume (`{worker['worker_name']}` · swarm={swarm['swarm_id']} · resume#{int(worker.get('resume_count') or 0)})"
+    ]
+    if verifier_feedback:
+        parts.append(
+            "## Deterministic Verifier Failed — Fix Using Exact Error Below\n"
+            f"- Command: `{verifier_feedback.get('cmd', '')}`\n"
+            f"- Return code: {verifier_feedback.get('returncode')}\n"
+            f"- Stderr tail:\n```\n{(verifier_feedback.get('stderr_tail') or '(empty)')[:1600]}\n```\n"
+            f"- Stdout tail:\n```\n{(verifier_feedback.get('stdout_tail') or '(empty)')[:1000]}\n```"
+        )
+    if new_context_refs:
+        lines = ["## New Lossless Context References (Read Directly)"]
+        for ref in normalize_context_refs(new_context_refs):
+            lines.append(_format_context_ref_line(ref, str(swarm["project_root"])))
+        parts.append("\n".join(lines))
+    if tombstones:
+        lines = ["## Active Pruned Branch Tombstones"]
+        for t in tombstones:
+            lines.append(f"- [tombstone#{t['id']}] branch={t['branch']} | reason={t['reason']} | evidence={t['evidence']}")
+        parts.append("\n".join(lines))
+    if a2a_messages or follow_ups:
+        lines = ["## Follow-Up / A2A Instructions"]
+        for am in a2a_messages:
+            lines.append(f"- [A2A from `{am['from_worker']}`] {am['message']}")
+        for msg in follow_ups:
+            lines.append(f"- {msg}")
+        parts.append("\n".join(lines))
+    parts.append(
+        "Return a single JSON object as your final answer with keys "
+        '`gist`, `artifact_paths`, `context_refs`, `mentions`, and `metrics`.'
     )
     return "\n\n".join(parts) + "\n"
 
