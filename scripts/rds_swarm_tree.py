@@ -267,7 +267,9 @@ def swarm_call(
 
         eff_mode = workspace_mode or ("branch" if write else "inherit")
         eff_harness = req_harness or str(sw.get("default_harness") or prow.get("harness") or "pi")
-        eff_model = (model or "").strip() or sw["default_model"]
+        explicit_m = (model or "").strip()
+        sw_def_m = "" if str(sw.get("default_model") or "").strip().lower() in ("", "auto") else str(sw["default_model"]).strip()
+        eff_model = explicit_m or ("" if eff_harness == "auto" else sw_def_m)
         eff_vcmd = (verify_cmd or "").strip() or sw.get("verify_cmd")
         eff_to = int(timeout_sec) if timeout_sec is not None else int(sw["timeout_sec"])
         wave = int(prow["wave"]) + 1
