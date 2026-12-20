@@ -9,7 +9,7 @@
 
 # Research Direction Selector (RDS)
 
-[![license](https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square)](LICENSE)
 [![tests](https://github.com/kongtou20070406/research-direction-selector/actions/workflows/test.yml/badge.svg?branch=main&event=push)](https://github.com/kongtou20070406/research-direction-selector/actions/workflows/test.yml)
 [![stars](https://img.shields.io/github/stars/kongtou20070406/research-direction-selector?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/stargazers)
 [![v6-legacy](https://img.shields.io/badge/v6%20archive-legacy%2Fv6-lightgrey.svg?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6)
@@ -111,4 +111,4 @@ RDS 可按需搭配以下三个开源工具（均非必需）：
 
 ## 开源协议
 
-本项目基于 [Apache License 2.0](LICENSE) 开源。`skills/paper-write/references/ars/` 下的上游署名与变更记录遵循其上游 [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) 非商业协议；`skills/research-lead/` 下的大白话汇报规范与 27 条机器草稿习惯检查改编自 [mizorewww/ml-paper-audit](https://github.com/mizorewww/ml-paper-audit)（MIT 协议）。
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）发布。`skills/paper-write/references/ars/` 下的上游署名与变更记录遵循其上游 [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) 非商业协议；`skills/research-lead/` 下的大白话汇报规范与 27 条机器草稿习惯检查改编自 [mizorewww/ml-paper-audit](https://github.com/mizorewww/ml-paper-audit)（MIT 协议）。

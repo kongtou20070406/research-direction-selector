@@ -9,7 +9,7 @@ English · [简体中文](README.zh-CN.md)
 
 # Research Direction Selector (RDS)
 
-[![license](https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square)](LICENSE)
 [![tests](https://github.com/kongtou20070406/research-direction-selector/actions/workflows/test.yml/badge.svg?branch=main&event=push)](https://github.com/kongtou20070406/research-direction-selector/actions/workflows/test.yml)
 [![stars](https://img.shields.io/github/stars/kongtou20070406/research-direction-selector?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/stargazers)
 [![v6-legacy](https://img.shields.io/badge/v6%20archive-legacy%2Fv6-lightgrey.svg?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6)
@@ -113,4 +113,4 @@ Contributions, issue reports, and workflow improvements are welcome—see [CONTR
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE). Upstream attribution records under `skills/paper-write/references/ars/` remain subject to their upstream [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) non-commercial license; plain-language supervision rules and 27 machine-draft habit checks under `skills/research-lead/` are adapted from [mizorewww/ml-paper-audit](https://github.com/mizorewww/ml-paper-audit) under the MIT License.
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`). Upstream attribution records under `skills/paper-write/references/ars/` remain subject to their upstream [CC BY-NC 4.0](skills/paper-write/references/ars/VENDORED.md) non-commercial license; plain-language supervision rules and 27 machine-draft habit checks under `skills/research-lead/` are adapted from [mizorewww/ml-paper-audit](https://github.com/mizorewww/ml-paper-audit) under the MIT License.
