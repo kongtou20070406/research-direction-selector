@@ -24,7 +24,7 @@ import rds_commands  # noqa: E402
 import skill_router  # noqa: E402
 import sync_skills  # noqa: E402
 
-EXPECTED_COMMANDS = {"abstract", "aicheck", "bro", "closeread", "handoff", "sanity", "sharpen", "story", "unslop"}
+EXPECTED_COMMANDS = {"abstract", "aicheck", "bro", "closeread", "elevate", "handoff", "sanity", "sharpen", "story", "unslop"}
 
 
 def _make_cmd_md(name: str, desc: str = "Demo command.", dmi: str = "true", body: str = "Do the thing.") -> str:

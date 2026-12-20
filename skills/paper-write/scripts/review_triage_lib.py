@@ -22,7 +22,7 @@ _WORD_RE = re.compile(r"[a-zA-Z0-9_]{3,}|[\u4e00-\u9fff]{2,}")
 _STOP = frozenset({"the", "and", "for", "with", "that", "this", "from", "are", "was", "have", "not", "paper", "section"})
 SEV_RANK = {"fatal": 0, "critical": 0, "major": 1, "minor": 2}
 KIND_RANK = {"evidence": 0, "presentation": 1}
-CHEAPEST_FIX_ENUM = frozenset({"change-premise", "narrow", "delete", "reword-definition", "reaggregate", "experiment"})
+CHEAPEST_FIX_ENUM = _rubric.CHEAPEST_FIX_ENUM
 REVIEW_TIERS = ("all", "method", "novelty", "exposition")
 ESCALATION_ENUM = ("none", "rollback_to_tier2", "rollback_to_tier1")
 MAX_MAJOR_BLOCKERS = 5
@@ -74,9 +74,10 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
     blockers, demoted, kept_major_count = [], [], 0
     for b in (raw_blk or []):
         if not (isinstance(b, dict) and isinstance(b.get("issue"), str) and b["issue"].strip()): return None
-        raw_sev = str(b.get("severity") or "major").lower()
-        sev = raw_sev if raw_sev in SEV_RANK else "major"
-        kind = str(b.get("kind") or "evidence").lower()
+        if b.get("severity") is not None and (not isinstance(b.get("severity"), str) or b["severity"].strip().lower() not in SEV_RANK): return None
+        if b.get("kind") is not None and (not isinstance(b.get("kind"), str) or b["kind"].strip().lower() not in KIND_RANK): return None
+        sev = (b["severity"].strip().lower() if isinstance(b.get("severity"), str) else "major")
+        kind = (b["kind"].strip().lower() if isinstance(b.get("kind"), str) else "evidence")
         has_threatens_key, threatens = ("threatens" in b), str(b.get("threatens") or "").strip()
         demote_reason = ""
         if sev in ("fatal", "critical", "major"):
@@ -148,7 +149,7 @@ def detect_repeated_claim_stall(prev_summary: dict | None, cur_triage: dict) -> 
                 break
     return {
         "same_claim_stall": bool(matched), "matched_claims": matched,
-        "advice": ("STOP: consecutive rounds carry open blockers on the same claim; narrow or change the premise instead of running more defensive experiments." if matched else ""),
+        "advice": ("STOP: consecutive rounds carry open blockers on the same claim; stop local narrowing and run `rds review --mode advisor` to amputate dead scaffolding or rebuild the premise." if matched else ""),
     }
 
 
@@ -416,8 +417,10 @@ def _read_or_migrate_history(target_path: Path, history_dir: Path | None = None)
 
 
 def load_review_history(target_path: Path, *, prior_summary: Path | None = None, history_dir: Path | None = None) -> dict | None:
-    if prior_summary is not None and prior_summary.is_file():
+    if prior_summary is not None:
         try:
+            st = os.lstat(prior_summary)
+            if bool(os.path.islink(prior_summary)) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400)) or not prior_summary.is_file() or st.st_size > 2 * 1024 * 1024: return None
             obj = json.loads(prior_summary.read_text(encoding="utf-8-sig"))
             return obj if isinstance(obj, dict) else None
         except (OSError, ValueError):
@@ -631,7 +634,7 @@ def save_review_history(
             "planned_next_tier": planned_next, "pending_rollback": pending_rb, "tier_history": tier_hist,
             "active_reservations": active, "tier_scores": {k: sb[k] for k in ("method", "novelty", "exposition") if _is_valid_score(sb.get(k))},
             "rollback_history": list(prev["rollback_history"]) if isinstance(prev.get("rollback_history"), list) else [],
-            "triage": {"evidence_blockers": tri.get("evidence_blockers") or []},
+            "triage": {"evidence_blockers": tri.get("evidence_blockers") or [], "amplify_moves": (tri.get("amplify_moves") or [])[:3], "buried_assets": (tri.get("buried_assets") or [])[:3], "patch_accumulation": tri.get("patch_accumulation") or {}, "same_claim_stall": tri.get("same_claim_stall") or {}, "advisor_recommended": bool(tri.get("advisor_recommended")), "escalation_reasons": sb.get("escalation_reasons") or []},
         }
         _atomic_write_json(p, snap)
         if out_meta is not None:
@@ -719,8 +722,9 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
         for b in (r.get("blockers") or []): (ev if b.get("kind") == "evidence" else prose).append(b)
         amplifies.extend(r.get("amplify_moves") or []); buried.extend(r.get("buried_assets") or [])
     fatal_ev = [b for b in ev if b.get("severity") in ("fatal", "critical", "major")]
+    raw_major_ev = [b for b in ev if b.get("severity") in ("fatal", "critical", "major") or (b.get("demote_reason") == "over_5_cap" and b.get("severity_given") in ("fatal", "critical", "major"))]
     missing_sq = sum(1 for b in (ev + prose) if b.get("severity") in ("fatal", "critical", "major") and not b.get("search_quote"))
-    non_exp_fixes = [b for b in fatal_ev if b.get("cheapest_fix") in ("change-premise", "narrow", "delete", "reword-definition", "reaggregate")]
+    non_exp_fixes = [b for b in fatal_ev if b.get("cheapest_fix") in (CHEAPEST_FIX_ENUM - {"experiment"})]
     has_amp = bool(amplifies or buried or undersold)
     triage: dict[str, Any] = {
         "recommended_gate": "continue_revision", "decision_state": "CONTINUE_CURRENT_TIER", "decision_reasons": [],
@@ -738,8 +742,9 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
         },
     }
     has_disk_blk = isinstance(prev_summary, dict) and isinstance(prev_summary.get("triage"), dict) and isinstance(prev_summary["triage"].get("evidence_blockers"), list)
-    stall = detect_repeated_claim_stall(prev_summary, triage)
-    triage["same_claim_stall"] = stall if has_disk_blk else detect_repeated_claim_stall(stall_prior, triage)
+    disk_stall = detect_repeated_claim_stall(prev_summary, triage)
+    eff_stall = disk_stall if has_disk_blk else detect_repeated_claim_stall(stall_prior, triage)
+    triage["same_claim_stall"] = eff_stall
     ok_scores = [float(r["score_6"]) for r in valid_reviews if _is_finite_num(r.get("score_6"))]
     eff_score = cur_score if cur_score is not None else (round(sum(ok_scores) / len(ok_scores), 2) if ok_scores else None)
     eff_tier = (t if (t := (tier or "all").strip().lower()) in REVIEW_TIERS else "all")
@@ -792,7 +797,7 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
         lbl for cond, lbl in (
             (not valid_reviews, "no_valid_reviews"), (freeze and not panel_complete, "incomplete_freeze_panel"),
             (freeze and not freeze_dims_ok, "missing_freeze_subscores"), (esc_target != "none", f"escalation:{esc_target}"),
-            (stall["same_claim_stall"], "same_claim_stall"), (reg["regression"], "score_regression"),
+            (disk_stall["same_claim_stall"], "same_claim_stall"), (reg["regression"], "score_regression"),
             (reg["round_cap_exceeded"], "round_cap_exceeded"), (bool(fatal_ev), "fatal_or_major_evidence"),
             (m_sc is not None and m_sc < 4.5, "method_below_threshold"), (ev_sc is not None and ev_sc < 4.5, "evidence_validity_below_threshold"),
             (patchwork_bloat_votes > 0, "patchwork_bloat"), (n_sc is not None and n_sc < 4.5, "novelty_below_threshold"),
@@ -808,9 +813,9 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
     elif esc_target != "none":
         rb_dest = "method" if esc_target == "rollback_to_tier1" else "novelty"
         state, rec_gate, rec_track, loop_dec, next_tier = "PENDING_HUMAN_ROLLBACK", "pause_for_human_rollback", f"rollback_{rb_dest}", "pause_for_human_rollback", rb_dest
-    elif stall["same_claim_stall"] or reg["regression"] or reg["round_cap_exceeded"]:
+    elif disk_stall["same_claim_stall"] or reg["regression"] or reg["round_cap_exceeded"]:
         state = "REGRESSION_OR_ROUND_CAP"
-        rec_gate = "stop_rethink_claim" if stall["same_claim_stall"] else ("revert_or_compare_baseline" if reg["regression"] else "compare_against_best_before_editing")
+        rec_gate = "stop_rethink_claim" if disk_stall["same_claim_stall"] else ("revert_or_compare_baseline" if reg["regression"] else "compare_against_best_before_editing")
         rec_track, loop_dec, next_tier = "pause_for_regression_compare", "pause_for_regression_compare", eff_tier
     elif fatal_ev or (m_sc is not None and m_sc < 4.5) or (ev_sc is not None and ev_sc < 4.5):
         state, rec_track, loop_dec, next_tier = "EVIDENCE_BLOCKED", "track1_method_upgrade", "continue_current_tier", eff_tier
@@ -828,6 +833,17 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
     else:
         state, rec_gate, rec_track, loop_dec, next_tier = "CONTINUE_CURRENT_TIER", "continue_revision", f"continue_{eff_tier}", "continue_current_tier", eff_tier
 
+    seen_pacc, dedup_major_ev = set(), []
+    for b in raw_major_ev:
+        th, iss = str(b.get("threatens") or "").strip(), str(b.get("issue") or "").strip()
+        if not th or b.get("cheapest_fix") not in CHEAPEST_FIX_ENUM: continue
+        key = (" ".join(th.lower().split()), " ".join(iss.lower().split()), str(b.get("destination") or ""))
+        if key not in seen_pacc: seen_pacc.add(key); dedup_major_ev.append(b)
+    narrow_maj = sum(1 for b in dedup_major_ev if b.get("cheapest_fix") == "narrow")
+    amp_maj = sum(1 for b in dedup_major_ev if b.get("cheapest_fix") == "amputate-reframe")
+    p_reasons = [r for cond, r in ((len(dedup_major_ev) >= 3, f"raw_major_evidence={len(dedup_major_ev)}"), (narrow_maj >= 2, f"narrow_majors={narrow_maj}"), (amp_maj >= 1, f"amputate_reframe={amp_maj}"), (bool(eff_stall["same_claim_stall"]), "same_claim_stall"), (esc_target != "none", f"escalation:{esc_target}")) if cond]
+    triage["patch_accumulation"] = {"triggered": bool(p_reasons), "raw_major_evidence": len(dedup_major_ev), "narrow_majors": narrow_maj, "amputate_majors": amp_maj, "reasons": p_reasons, "recommended_command": "rds review --mode advisor", "advice": "STOP incremental caveat-patching; run `rds review --mode advisor` to amputate dead scaffolding or rebuild the main spine." if p_reasons else ""}
+    triage["advisor_recommended"] = bool(p_reasons)
     triage.update(decision_state=state, decision_reasons=reasons, recommended_gate=rec_gate, recommended_track=rec_track, scoreboard={
         "overall_score_6": eff_score, "composite_score_6": composite_score, "best_score_6": reg["best_score_6"], "delta_vs_best": reg["delta_vs_best"],
         "method": m_sc, "novelty": n_sc, "exposition": e_sc, "question_tension": qt_sc, "evidence_validity": ev_sc,

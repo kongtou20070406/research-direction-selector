@@ -22,7 +22,7 @@ Reference for deterministic checks, blind review, and freeze verification under 
 
 ## 3. Blind Review, Human Triage & Hard 2-Round Stop (`review_panel.py`)
 
-`python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--mode review|pitch|freeze] [--compare <prev_target> --n 3] [--cross-family] [--blank-bundle] [--compact] [--dry-run]`
+`python skills/paper-write/scripts/review_panel.py <paper.pdf|paper_dir> --out-dir <out> [--venue ICML] [--mode review|pitch|freeze|closeread|advisor] [--compare <prev_target> --n 3] [--cross-family] [--blank-bundle] [--compact] [--dry-run]`
 
 - **Stage 0 Cold-Advisor Pitch (`--mode pitch`)**: Accepts 0-`.tex` Stage 0 directories containing `*blueprint*.md` / `*.md` (as well as `.tex`/`.pdf`), calibrated against 2 recent (`<=3y`) target-venue anchor papers. Runs a single-call 45-second cold read by a venue-calibrated advisor/Area Chair (`pitch_advisor_clause(venue)`: ICML/NeurIPS Mamba/ViT; ACL/EMNLP Transformer/BERT/Llama; plus CVPR/MLSys/Nature/JMLR), returning exact 5 JSON keys: `open_problem`, `why_prior_fail`, `one_change`, `lab_bookkeeping` (flagging coined compound jargon, premature equations/constants, and scheduling clutter), and `ready_to_draft`.
 - **Single-Pass Blind Review (`--mode review`)**: Flattens `\input`/`\include`, strips `%` comments, renders page PNGs, and folds the `[missing_inference]` + single-canonical-method check directly into single-pass `REVIEW_RUBRIC` (0 extra LLM calls). `rds polish-start` blocks when open `[EVIDENCE]` blockers exist unless `--allow-with-evidence-blockers` is passed. Pass `--compact` to print a `<=20`-line chief-editor digest (`format_review_compact`) reading real `panel_summary.json` / `pitch_summary.json` fields.

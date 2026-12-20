@@ -134,7 +134,8 @@ def _format_audit_summary(audit_summary: str | Path | None) -> str:
     if not raw: return ""
     if raw.startswith(_AUDIT_SUM_HDR): return raw[:1500].rstrip()
     if isinstance(audit_summary, Path) or (len(raw) < 400 and "\n" not in raw and Path(raw).is_file()):
-        raw = Path(raw).read_text(encoding="utf-8-sig", errors="replace").strip()
+        try: raw = Path(raw).read_text(encoding="utf-8-sig", errors="replace").strip()
+        except OSError: return ""
         if raw.startswith(_AUDIT_SUM_HDR): return raw[:1500].rstrip()
     if raw.startswith("{"):
         try:
@@ -363,9 +364,9 @@ def build_compare_prompt(text_a: str, text_b: str, *, venue: str = "ICML", focus
         f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}{_rtl._rubric.venue_tradition_clause(venue)}{_rtl._rubric.COMPARE_EVIDENCE_PRESERVATION}"
         "Answer five explicit checks regardless of winner:\n"
         "- `simpler`: which draft conveys the same findings & evidence with less length, fewer caveats/terms, or fewer side-tables (`A|B|same`; pick `same` if the shorter draft dropped real evidence).\n"
-        "- `soundness_regression_in`: which draft lost correctness, dropped a needed control/scope bound, or claimed more than its evidence supports (`none|A|B`).\n"
-        "- `contribution_salience_winner`: which draft makes the verified central discovery/contribution sharper and more memorable WITHOUT inflating claims (`A|B|tie`).\n"
-        "- `contribution_dilution_in`: which draft diluted or buried its verified core contribution via defensive caveats or timid hedging (`none|A|B`).\n"
+        "- `soundness_regression_in`: which draft introduced a factual contradiction, unmatched-budget claim, or dropped a real failure regime/control/scope bound (`none|A|B`; amputating dead scaffolding or relocating caveats is NOT a regression).\n"
+        "- `contribution_salience_winner`: which draft makes closest-prior failure contrast and the verified 1-sentence core insight sharper and more memorable WITHOUT hype (`A|B|tie`).\n"
+        "- `contribution_dilution_in`: which draft dulled why prior work fails or buried its verified core insight via incremental caveat-patching or timid lawyer hedging (`none|A|B`).\n"
         "- `ai_slop_in`: which draft reads noticeably more AI-generated (buzzword soup, mechanical transitions, blog theatrics, caption walls) (`none|A|B`).\n"
         f"{_taste_header()}{f'Focus: {focus}' if focus else ''}\n"
         'Return STRICT JSON only:\n{"winner": "A|B|tie", "soundness_winner": "A|B|tie", "clarity_winner": "A|B|tie", "contribution_salience_winner": "A|B|tie", "contribution_dilution_in": "none|A|B", "soundness_regression_in": "none|A|B", "ai_slop_in": "none|A|B", "simpler": "A|B|same", "reasons": [...], "sources_consulted": [...]}\n\n'
@@ -578,7 +579,7 @@ def run_compare(
             if raw_reg not in ("A", "B", "NONE", "BOTH") or raw_dil not in ("A", "B", "NONE", "BOTH"):
                 trials.append({"round": idx, "swapped": swapped, "ok": False, "error": f"invalid regression/dilution label: {raw_reg!r}/{raw_dil!r}"}); return
             w, simp, sal = _unmap(raw_w, "tie"), (_unmap(parsed.get("simpler"), "same") if str(parsed.get("simpler", "same")).lower() != "same" else "same"), _unmap(parsed.get("contribution_salience_winner"), "tie")
-            reg, dil = ("candidate" if raw_reg == "BOTH" else (_unmap(raw_reg, "none") if raw_reg != "NONE" else "none")), ("candidate" if raw_dil == "BOTH" else (_unmap(raw_dil, "none") if raw_dil != "NONE" else "none"))
+            reg, dil = ("none" if raw_reg in ("NONE", "BOTH") else _unmap(raw_reg, "none")), ("none" if raw_dil in ("NONE", "BOTH") else _unmap(raw_dil, "none"))
             wins_cand += int(w == "candidate"); wins_base += int(w == "baseline"); ties += int(w == "tie")
             regressions += int(reg == "candidate"); dilutions += int(dil == "candidate"); simpler_cand += int(simp == "candidate"); salience_cand += int(sal == "candidate")
             trials.append({"round": idx, "ok": True, "swapped": swapped, "winner": w, "soundness_regression": reg, "contribution_dilution": dil, "simpler": simp, "contribution_salience_winner": sal, "reasons": _as_str_list(parsed.get("reasons"))})
@@ -870,10 +871,12 @@ def run_panel(
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if dup := _rrl.find_duplicate_singleton_flag(raw_argv): print(f"review_panel: {dup}", file=sys.stderr); return 2
     ap = argparse.ArgumentParser(description="Unified Gate 1-3 blind conference review & code-audit engine.")
     for a, kw in (
         ("target", {"nargs": "?", "type": Path, "default": None, "help": "Manuscript directory, .tex, or .pdf"}),
-        ("--mode", {"choices": ("review", "pitch", "freeze", "code-audit", "closeread"), "default": "review"}),
+        ("--mode", {"choices": ("review", "pitch", "freeze", "code-audit", "closeread", "advisor"), "default": "review"}),
         ("--out-dir", {"type": Path, "default": None}), ("--venue", {"default": "ICML"}), ("--model", {"default": ""}), ("--effort", {"default": "high"}),
         ("--cross-family", {"action": "store_true"}), ("--cross-model", {"default": ""}), ("--compare", {"type": Path, "default": None}),
         ("--n", {"type": int, "default": 3}), ("--max-rounds", {"type": int, "default": 5}), ("--no-adaptive", {"action": "store_true"}), ("--seed", {"type": int, "default": 42}),
@@ -887,7 +890,8 @@ def main(argv: list[str] | None = None) -> int:
         ("--single-file", {"action": "store_true"}), ("--prepare-only", {"action": "store_true", "help": "Split sections & build manifest without calling LLM"}), ("--dry-run", {"action": "store_true"}),
     ):
         ap.add_argument(a, **kw)
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw_argv)
+    if args.audit_summary is not None and (not args.audit_summary.is_file() or args.audit_summary.stat().st_size > 2 * 1024 * 1024): print(f"review_panel: unreadable or missing --audit-summary: {args.audit_summary}", file=sys.stderr); return 2
     eff_dry = bool(args.dry_run or args.prepare_only)
     def _emit_res(payload: dict[str, Any], odir: Path | None = None) -> None:
         print(format_review_compact(payload, out_dir=odir), end="") if args.compact else print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -915,6 +919,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "pitch":
         res = run_pitch(args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort, timeout=args.timeout, image=args.image, author_claim=args.author_claim, archetype=args.archetype, dry_run=eff_dry)
         _emit_res(res, out_dir); return 0 if (eff_dry or res.get("ok")) else 1
+    if args.mode == "advisor":
+        import rds_paper_advisor as _rpa; res = _rpa.run_advisor(args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=args.cross_family, cross_model=args.cross_model, effort=args.effort, focus=args.focus, prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary, timeout=args.timeout, dry_run=eff_dry, single_file=args.single_file)
+        print(_rpa.format_advisor_compact(res, out_dir=out_dir), end="") if args.compact else print(json.dumps(res, ensure_ascii=False, indent=2)); return 0 if (eff_dry or res.get("ok")) else 1
     if args.mode == "closeread":
         res = run_closeread(args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort, focus=args.focus, pdf_path=args.pdf, timeout=args.timeout, dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file)
         _emit_res(res, out_dir); return 0 if eff_dry else (0 if (res.get("ok") and (res.get("freeze_allowed") or not args.require_clean)) else 1)

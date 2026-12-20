@@ -65,7 +65,7 @@ _NON_STAT_DESIGNATORS_RE = re.compile(
 )
 _STAT_NUM_RE = re.compile(r"(?<![A-Za-z_\\])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*\\%|%)?|(?<![A-Za-z0-9_\\])\.\d+(?:\s*\\%|%)?")
 _HEDGE_EN_RE = re.compile(
-    r"\b(?:although|albeit|caveat|to\s+some\s+extent|to\s+a\s+limited\s+extent|"
+    r"\b(?:caveat|to\s+some\s+extent|to\s+a\s+limited\s+extent|"
     r"within\s+the\s+scope\s+of\s+(?:this|our)|in\s+our\s+(?:tested|experimental)\s+setting|"
     r"we\s+(?:acknowledge|caution|do\s+not\s+claim)\b|it\s+should\s+be\s+noted\s+that|"
     r"may\s+not\s+(?:generali[sz]e|hold|transfer)|this\s+does\s+not\s+(?:imply|establish))\b",

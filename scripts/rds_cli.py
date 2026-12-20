@@ -29,7 +29,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
   ask / peer / flow / swarm           Worker (`rds ask`), peer (`rds peer` / `peer-mcp`), flow (`rds flow`), or swarm (`rds swarm`)
   verify [target|--repo DIR] [flags]  One-shot deterministic audit (manuscript + --code + --repo whole-repo scan & --pack)
-  review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|closeread|code-audit|challenge`, `--compare`, `--blank`)
+  review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|closeread|advisor|code-audit|challenge`, `--compare`, `--blank`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
@@ -93,12 +93,11 @@ def _cmd_pitch(rest: list[str]) -> int:
 
 
 def _cmd_review(rest: list[str]) -> int:
-    # Support `rds review --mode challenge [...]` (Zero-context Cold-Read PI) without adding a top-level verb
-    if "--mode" in rest:
-        mi = rest.index("--mode")
-        if mi + 1 < len(rest) and rest[mi + 1] == "challenge":
-            tail = rest[:mi] + rest[mi + 2:]
-            return _load_script("rds_cold_read").main(tail)
+    _ext_modes = {"challenge": "rds_cold_read", "advisor": "rds_paper_advisor"}
+    if len([t for t in rest if t == "--mode" or t.startswith("--mode=")]) == 1:
+        for _i, _t in enumerate(rest):
+            _mv = _t.split("=", 1)[1] if _t.startswith("--mode=") else (rest[_i + 1] if _t == "--mode" and _i + 1 < len(rest) else "")
+            if _mv in _ext_modes: return _load_script(_ext_modes[_mv]).main(rest[:_i] + rest[_i + (1 if "=" in _t else 2):])
     if _is_help(rest):
         return _load_skill("paper-write", "review_panel").main(["--help"])
     target, flags = _pop_target(rest)

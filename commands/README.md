@@ -7,6 +7,7 @@ Dispatched on leading `/<name>` by `scripts/skill_router.py` across Antigravity,
 | :--- | :--- |
 | `/abstract` | 4-beat abstract funnel audit/rewrite with EN/ZH diff |
 | `/story` | Single-thread narrative spine & field-native terminology alignment |
+| `/elevate` | Bird's-eye strategic review (`--mode advisor`): amputate dead scaffolding & elevate core insight |
 | `/aicheck` | Strictly read-only AI-flavor & structural prose diagnosis (Pass 1 scripts + 6-axis audit; hands off to `/unslop`) |
 | `/unslop` | Cut AI tells, table-recitation number stuffing, defensive parentheses & lab chatter |
 | `/closeread` | Hostile whole-repo pre-freeze close-read (symbols, grounding, parity, layering) |
