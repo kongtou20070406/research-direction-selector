@@ -14,4 +14,4 @@ Cut these patterns (3-tier routing: Main Prose = causal claim + 1–2 anchors; M
 - **AI vocabulary and tics:** Cut puffery (`pivotal`, `delve`, `underscore`, `landscape`, `comprehensive`, `foster`, `tapestry`), `"not just X, but Y"`, rules of three, filler `-ing` tails (`highlighting...`, `ensuring...`), synonym cycling, and dash padding (keep legitimate connectives like `although`, `albeit`, `Consequently,`, `Crucially,`).
 
 **Whole-paragraph rewrite:** Ban `search_quote` grafts and semicolon add-ons. Relocate specs/grids first, then rewrite the whole paragraph fresh with plain concrete verbs (`is`, `has`, `cuts`, `fails`).
-**Anti-regression lock:** Bracket edits with `rds paper-audit <paper_dir> --snapshot <tmp.json>` before and `--diff-baseline <tmp.json>` after (add `--stage story` for structural trims).
+**Anti-regression & diff PDF:** Bracket edits with `rds paper-audit <paper_dir> --snapshot <tmp.json>` before and `--diff-baseline <tmp.json>` after (`--stage story` for structural trims); emit major revision diffs via `rds revision-pdf <new.pdf> --spec <rev.json>`.

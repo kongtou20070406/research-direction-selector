@@ -17,4 +17,4 @@ Rules:
 - Lead with verified insight and concrete verbs; ban coined compound jargon, lawyer-caveat padding, inference scheduling modes, and lab bookkeeping.
 - Keep claims bounded by verified results; never inflate scope, strawman baselines, or drop negative boundaries.
 - **Anti-regression lock:** Run `rds paper-audit <paper_dir> --snapshot <tmp.json>` before rewriting and `--diff-baseline <tmp.json> --stage story` (or default `language` for tight copyedits) after.
-- Show clean English and Chinese diffs (flagging any shifted claim) before overwriting files.
+- Show clean English/Chinese diffs (flagging any shifted claim) before overwriting, and emit full-draft revision walkthroughs via `rds revision-pdf <new.pdf> --spec <rev.json>`.
