@@ -1,17 +1,17 @@
 ---
 name: unslop
-description: "Cut AI tells, table recitation, and patch grafts via snapshot-bracketed whole-paragraph rewrites."
+description: "Cut AI tells, table recitation, and patch grafts via snapshot-bracketed whole-paragraph rewrites with causal drive."
 disable-model-invocation: true
 ---
 
 # Unslop
 
-Rewrite the target prose to cut AI tells and restore direct, big-picture human writing. Preserve every factual claim, citation, negative result, and honest boundary.
+Rewrite the target prose to cut AI tells and restore direct, vivid human writing. Preserve every factual claim, citation, negative result, and boundary—and sharpen why prior work fails and why our mechanism matters.
 
-Cut these patterns (3-tier routing: Main Prose = claim + 1–2 anchors; Main Table = primary comparison `<=1` metric/cell; Appendix = full grids/SD/CI/hardware):
-- **Table recitation:** Stop reading rows aloud in prose. Keep 1–2 load-bearing anchors per claim; route SD/min/CI chains and raw specs to Tables/Appendix.
-- **Defensive parentheses & lab chatter:** Lead each paragraph with conclusion and mechanism—not versions, hardware names, run diaries, or stacked parenthetical caveats.
-- **AI vocabulary and tics:** Cut puffery (`crucial`, `pivotal`, `delve`, `underscore`, `landscape`, `comprehensive`, `foster`, `tapestry`), `"not just X, but Y"`, rules of three, filler `-ing` tails (`highlighting...`, `ensuring...`), synonym cycling, and dash padding.
+Cut these patterns (3-tier routing: Main Prose = causal claim + 1–2 anchors; Main Table = primary comparison `<=1` metric/cell; Appendix = full grids/SD/CI/hardware):
+- **Table recitation & lawyer-scarring:** Stop reading rows aloud or stacking parenthetical caveats on Page 1. Keep 1–2 load-bearing anchors; move SD/min/CI chains and raw specs to Tables/Appendix.
+- **Defensive lab chatter:** Lead each paragraph with conclusion and mechanism—not versions, hardware, run diaries, or rebuttal disclaimers.
+- **AI vocabulary and tics:** Cut puffery (`pivotal`, `delve`, `underscore`, `landscape`, `comprehensive`, `foster`, `tapestry`), `"not just X, but Y"`, rules of three, filler `-ing` tails (`highlighting...`, `ensuring...`), synonym cycling, and dash padding (keep legitimate connectives like `although`, `albeit`, `Consequently,`, `Crucially,`).
 
-**Whole-paragraph rewrite contract:** Ban `search_quote` grafts, semicolon add-ons, and repeated table-note disclaimers. Move specs/grids out first, then rewrite the entire paragraph fresh with plain direct verbs (`is`, `has`, `cuts`, `fails`).
-**Anti-regression lock (mandatory):** Bracket edits with `rds paper-audit <paper_dir> --snapshot <tmp.json>` before rewriting and `rds paper-audit <paper_dir> --diff-baseline <tmp.json>` after, blocking dropped `\cite`/`\ref`/numbers or cross-metric regressions.
+**Whole-paragraph rewrite:** Ban `search_quote` grafts and semicolon add-ons. Relocate specs/grids first, then rewrite the whole paragraph fresh with plain concrete verbs (`is`, `has`, `cuts`, `fails`).
+**Anti-regression lock:** Bracket edits with `rds paper-audit <paper_dir> --snapshot <tmp.json>` before and `--diff-baseline <tmp.json>` after (add `--stage story` for structural trims).

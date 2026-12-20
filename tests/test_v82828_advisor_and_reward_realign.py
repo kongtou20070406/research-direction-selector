@@ -28,6 +28,7 @@ def _valid_advisor_json(verdict: str = "STOP_PATCHING_REBUILD_SPINE", n_reframes
             "label": f"Option {i}: {'0-GPU Structural Surgery' if i == 1 else 'Ambition Upgrade'}",
             "kind": "zero_gpu_surgery" if i == 1 else "ambition_upgrade",
             "proposed_title": f"Clean Field-Native Title {i}",
+            "opening_hook_2sent": f"Existing looped models collapse past training depth {i}. We anchor residual updates to bound token drift without losing multi-hop state.",
             "one_line_spine": f"Named Prior fails on regime X{i} -> Core insight Y{i} -> Mechanism Z{i} -> Verified gain (Scope)",
             "claims_kept": ["Entry RMSNorm suppresses hidden token-level drift"],
             "claims_cut": ["Unproven 3-clock universal taxonomy"],
@@ -41,6 +42,24 @@ def _valid_advisor_json(verdict: str = "STOP_PATCHING_REBUILD_SPINE", n_reframes
     return {
         "patch_verdict": verdict,
         "verdict_reason": "Three rounds of local narrowing scarred the abstract without fixing the half-dead 3-clock framing.",
+        "taxonomy_audit": [
+            {
+                "leg": "Clock 1 (explicit step indexing)",
+                "status": "established_prior_excluded",
+                "citation": "Csordas et al. (2021)",
+                "operator_channel": "step-index injection into shared loop block",
+                "evidence_ref": "Appendix Table 18 robustness probe",
+                "headline_attribution_ok": True,
+            },
+            {
+                "leg": "Clock 2 (unanchored residual drift)",
+                "status": "verified_active",
+                "citation": "",
+                "operator_channel": "unanchored residual scale accumulation",
+                "evidence_ref": "Table 2 (17x tail drift reduction)",
+                "headline_attribution_ok": True,
+            },
+        ],
         "human_reader_verdict": {
             "prior_failure_bite": 4.0,
             "core_insight_clarity": 3.0,
@@ -136,8 +155,9 @@ def test_advisor_context_scoping_scrubbing_and_cli_routing(tmp_path: Path) -> No
     prompt = rpa.build_advisor_prompt("Sample manuscript", venue="ACL", ctx=ctx)
     assert "AUTHOR INTENT ONLY — NOT VERIFIED EVIDENCE" in prompt
     assert "VERIFIED EVIDENCE LEDGER" in prompt
-    assert "PRIOR REVIEW TRAJECTORY" in prompt
-    assert "5-link causal chain" in prompt and "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB" in prompt
+    assert "PRIOR REVIEW HISTORY" in prompt
+    assert prompt.index("--- MANUSCRIPT ---") < prompt.index("--- VERIFIED EVIDENCE LEDGER") < prompt.index("--- PRIOR REVIEW HISTORY")
+    assert "5-link causal chain" in prompt and "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB" in prompt and "KEEP_SPINE_CALIBRATE_CLAIMS" in prompt
 
     # CLI routing via both `--mode advisor`, `--mode=advisor`, and direct `review_panel.py --mode advisor`
     out1, out2, out3 = tmp_path / "out1", tmp_path / "out2", tmp_path / "out3"
@@ -206,13 +226,14 @@ def test_advisor_schema_validation_fail_closed_and_cross_family(tmp_path: Path) 
         runner=_fake_runner,
     )
     assert res["ok"] is True
-    assert res["consensus_verdict"] == "STOP_PATCHING_REBUILD_SPINE"
+    assert res["consensus_verdict"] == "DIVERGED_NEEDS_HUMAN"
     assert res["verdict_divergence"] is True
+    assert set(res["advisor_pair"].keys()) == {"primary", "cross_family"}
     digest = rpa.format_advisor_compact(res, out_dir=tmp_path / "adv_out")
     dlines = digest.splitlines()
     assert len(dlines) <= 20
     assert any("DIVERGENCE:" in ln for ln in dlines)
-    assert any("STOP_PATCHING_REBUILD_SPINE" in ln for ln in dlines)
+    assert any("DIVERGED_NEEDS_HUMAN" in ln for ln in dlines)
     assert dlines[-1].startswith("FULL_REPORT:")
 
 
@@ -539,3 +560,134 @@ def test_commit1_deterministic_unblocking(tmp_path: Path) -> None:
     assert cmp_res["counts"]["candidate_soundness_regressions"] == 0
     assert cmp_res["counts"]["candidate_contribution_dilutions"] == 0
     assert cmp_res["verdict"] == "keep_candidate"
+
+
+def test_commit2_taxonomy_honesty_parallel_advisor_freeze_unblock_and_brief(tmp_path: Path) -> None:
+    import rds_status
+    import rds_taste
+    import rds_workspace
+    import section_brief as sb
+
+    # 1. Taxonomy Honesty validation: KEEP_SPINE_CALIBRATE_CLAIMS valid with 0 reframes; established_prior_excluded needs citation; unknown routes to DIVERGED_NEEDS_HUMAN
+    keep_cal = _valid_advisor_json("KEEP_SPINE_CALIBRATE_CLAIMS", 0)
+    ok_kc, cleaned_kc, err_kc = rpa.validate_advisor_payload(keep_cal)
+    assert ok_kc and not err_kc and len(cleaned_kc["taxonomy_audit"]) == 2
+
+    bad_cit = _valid_advisor_json("KEEP_SPINE_CALIBRATE_CLAIMS", 0)
+    bad_cit["taxonomy_audit"][0]["citation"] = ""
+    assert rpa.validate_advisor_payload(bad_cit)[0] is False
+
+    bad_hook = _valid_advisor_json("STOP_PATCHING_REBUILD_SPINE", 2)
+    bad_hook["reframe_options"][0]["opening_hook_2sent"] = " ".join(["word"] * 70)
+    assert rpa.validate_advisor_payload(bad_hook)[0] is False
+
+    # 2. Parallel dual-family default with distinct per-slot isolated cwds, deterministic slot order, partial-failure DIVERGED_NEEDS_HUMAN, and unknown taxonomy fail-closed
+    proj = tmp_path / "proj_c2"
+    paper = proj / "paper"
+    (paper / "results").mkdir(parents=True)
+    (proj / "GOAL.md").write_text("# Goal\nTest Commit 2.\n", encoding="utf-8")
+    (paper / "main.tex").write_text("\\documentclass{article}\\begin{document}\\section{Intro}Body.\\end{document}\n", encoding="utf-8")
+    (paper / "results" / "ev_gate.json").write_text(json.dumps({"delta_pp": 34.1}), encoding="utf-8")
+    (paper / "paper_gate.json").write_text(json.dumps({"main_tex": "main.tex", "semantic": {"evidence": {"files": ["results/ev_gate.json"]}}}), encoding="utf-8")
+
+    ctx_pg = rpa.collect_advisor_context(paper / "main.tex")
+    assert any("ev_gate.json" in ef["file"] for ef in ctx_pg["evidence_files"])
+
+    seen_cwds: list[Path] = []
+
+    def _dual_ok_runner(cmd, **kw):
+        seen_cwds.append(Path(kw["cwd"]).resolve())
+        out_f = next((Path(cmd[j + 1]) for j, t in enumerate(cmd) if t in ("-o", "--output-last-message") and j + 1 < len(cmd)), None)
+        p = _valid_advisor_json("KEEP_SPINE_CALIBRATE_CLAIMS", 0)
+        raw = json.dumps(p)
+        if out_f is not None:
+            out_f.write_text(raw, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
+
+    res_agree = rpa.run_advisor(paper / "main.tex", out_dir=paper / ".rds" / "adv_agree", model="codex/gpt-6.3-astra", cross_model="stepthesis/step-5", runner=_dual_ok_runner)
+    assert res_agree["ok"] is True and res_agree["dual_family"] is True
+    assert res_agree["consensus_verdict"] == "KEEP_SPINE_CALIBRATE_CLAIMS"
+    assert [s["slot"] for s in res_agree["strategists"]] == ["primary", "cross_family"]
+    assert len(seen_cwds) == 2 and seen_cwds[0] != seen_cwds[1]
+
+    # Partial failure (1 of 2 fails) must NOT silently downgrade to single-family consensus
+    call_n = {"n": 0}
+
+    def _partial_fail_runner(cmd, **kw):
+        out_f = next((Path(cmd[j + 1]) for j, t in enumerate(cmd) if t in ("-o", "--output-last-message") and j + 1 < len(cmd)), None)
+        if out_f is not None and "cross_family" in out_f.name:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="timeout")
+        call_n["n"] += 1
+        raw = json.dumps(_valid_advisor_json("LOCAL_FIX_OK", 0))
+        if out_f is not None:
+            out_f.write_text(raw, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
+
+    res_partial = rpa.run_advisor(paper / "main.tex", out_dir=tmp_path / "adv_partial", model="codex/gpt-6.3-astra", cross_model="stepthesis/step-5", runner=_partial_fail_runner)
+    assert res_partial["ok"] is False and res_partial["consensus_verdict"] == "DIVERGED_NEEDS_HUMAN" and res_partial["verdict_divergence"] is True
+
+    # Unknown taxonomy leg forces DIVERGED_NEEDS_HUMAN even if both slots say LOCAL_FIX_OK
+    def _unk_tax_runner(cmd, **kw):
+        out_f = next((Path(cmd[j + 1]) for j, t in enumerate(cmd) if t in ("-o", "--output-last-message") and j + 1 < len(cmd)), None)
+        p = _valid_advisor_json("LOCAL_FIX_OK", 0)
+        p["taxonomy_audit"][0]["status"] = "unknown"
+        raw = json.dumps(p)
+        if out_f is not None:
+            out_f.write_text(raw, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
+
+    res_unk = rpa.run_advisor(paper / "main.tex", out_dir=tmp_path / "adv_unk", single_model=True, model="codex/gpt-6.3-astra", runner=_unk_tax_runner)
+    assert res_unk["consensus_verdict"] == "DIVERGED_NEEDS_HUMAN" and res_unk["taxonomy_unknown"] is True
+
+    # 3. Hilbert/Hamming/Orwell prior lives ONLY in paper-write prompts, NOT in rds_taste.build_taste_block(compact=True)
+    assert "George Orwell" not in rds_taste.build_taste_block(compact=True)
+    assert "Hilbert" in rrl.REVIEW_RUBRIC and "Taxonomy honesty" in rrl.REVIEW_RUBRIC
+    assert "figure*[t]" in rrl.venue_tradition_clause("ACL")
+
+    # 4. Freeze deadlock unblocked: >=4.5 all dims + ai_slop=low + minor prose + amplify_moves -> READY_TO_FREEZE, while <4.5 still routes to PROSE_REVISION
+    good_rev = rtl.normalize_review({
+        "score_6": 4.8,
+        "subscores": {"method": 4.8, "novelty": 4.7, "exposition": 4.6, "question_tension": 4.7, "evidence_validity": 4.8},
+        "ai_slop_risk": "low",
+        "summary": "Strong clean paper with one minor wording tweak.",
+        "amplify_moves": [{"lever": "framing", "action": "Tighten Figure 1 caption"}],
+        "blockers": [{"severity": "minor", "kind": "presentation", "destination": "in_place", "threatens": "", "issue": "Minor phrasing polish"}],
+    }, "fair")
+    assert good_rev is not None
+    good_rev["ok"] = True
+    tri_ready = rtl.build_triage([good_rev], tier="all", freeze=True, panel_complete=True)
+    assert tri_ready["decision_state"] == "READY_TO_FREEZE"
+    assert tri_ready["recommended_gate"] == "ready_to_freeze"
+
+    sub_rev = rtl.normalize_review({
+        "score_6": 4.2,
+        "subscores": {"method": 4.5, "novelty": 4.5, "exposition": 4.5, "question_tension": 4.5, "evidence_validity": 4.5},
+        "ai_slop_risk": "low",
+        "summary": "Undersold results.",
+        "claim_alignment": "undersold",
+        "amplify_moves": [{"lever": "framing", "action": "Elevate Table 2 win"}],
+        "blockers": [],
+    }, "fair")
+    assert sub_rev is not None
+    sub_rev["ok"] = True
+    tri_sub = rtl.build_triage([sub_rev], tier="all", freeze=False, panel_complete=True)
+    assert tri_sub["decision_state"] == "PROSE_REVISION" and tri_sub["recommended_gate"] == "prose_polish"
+
+    # 5. section_brief --advisor, load_active_advisor, rds_workspace .rds scan, and rds_status advisory
+    adv_json = paper / ".rds" / "adv_agree" / "advisor_summary.json"
+    loaded_adv = rpa.load_active_advisor(paper)
+    assert loaded_adv is not None and loaded_adv["consensus_verdict"] == "KEEP_SPINE_CALIBRATE_CLAIMS"
+    brief_out = sb.build_brief("abstract", venue="acl", advisor_path=adv_json, option_idx=1)
+    assert brief_out["active_spine_contract"]["verdict"] == "KEEP_SPINE_CALIBRATE_CLAIMS"
+    assert "## Active Spine Contract (Advisory)" in sb.format_brief_markdown(brief_out)
+
+    # Fresh panel_summary with patch_accumulation newer than advisor triggers non-blocking ADVISOR_RECOMMENDED in rds_status
+    p_sum = paper / ".rds" / "review_v4" / "panel_summary.json"
+    p_sum.parent.mkdir(parents=True, exist_ok=True)
+    p_sum.write_text(json.dumps({"consensus_score_6": 3.5, "triage": {"recommended_gate": "prose_polish", "patch_accumulation": {"triggered": True}, "advisor_recommended": True}}), encoding="utf-8")
+    os.utime(p_sum, (p_sum.stat().st_atime + 20, p_sum.stat().st_mtime + 20))
+    ws_c2 = rds_workspace.discover_workspace(paper)
+    assert ws_c2["latest_advisor"] is not None and ws_c2["latest_panel"] is not None
+    st_c2 = rds_status.collect_status(paper)
+    assert st_c2["gates"]["advisor_verdict"] == "KEEP_SPINE_CALIBRATE_CLAIMS"
+    assert any("ADVISOR_RECOMMENDED" in a for a in st_c2["advisories"])

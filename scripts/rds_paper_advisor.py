@@ -8,12 +8,14 @@ prior review trajectory to break minimal-incremental-patch loops while preservin
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
 import math
 import os
 import re
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -29,8 +31,14 @@ import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 import rds_workspace  # noqa: E402
 
-ADVISOR_VERDICTS = ("LOCAL_FIX_OK", "STOP_PATCHING_REBUILD_SPINE", "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB")
-_VERDICT_PRIORITY = {"LOCAL_FIX_OK": 0, "STOP_PATCHING_REBUILD_SPINE": 1, "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB": 2}
+ADVISOR_VERDICTS = (
+    "LOCAL_FIX_OK",
+    "KEEP_SPINE_CALIBRATE_CLAIMS",
+    "STOP_PATCHING_REBUILD_SPINE",
+    "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB",
+)
+CONSENSUS_ONLY_VERDICTS = ("DIVERGED_NEEDS_HUMAN",)
+_TAXONOMY_STATUSES = ("established_prior_excluded", "verified_active", "unsupported_claim", "decorative_bloat", "unknown")
 _SCAR_LEVELS = ("low", "medium", "high")
 _REFRAME_KINDS = ("zero_gpu_surgery", "ambition_upgrade", "alternative_lens")
 _MAX_AUX_BYTES = 512 * 1024
@@ -248,16 +256,32 @@ def collect_advisor_context(
     hist_root = (history_dir or (Path.home() / ".rds" / "review_history")).expanduser().resolve()
     prior_roots = tuple(dict.fromkeys((*roots, hist_root)))
 
-    # 1. Verified evidence ledger (RESULTS.json / number_provenance.json)
-    ev_blocks, ev_meta, seen_p = [], [], set()
-    for cand in (
+    # 1. Verified evidence ledger (RESULTS.json, number_provenance.json, and paper_gate.json semantic.evidence.files)
+    ev_cands: list[Path] = [
         proj_root / "RESULTS.json", paper_root / "RESULTS.json",
         paper_root / "results" / "number_provenance.json", proj_root / "results" / "number_provenance.json",
         paper_root / "number_provenance.json",
-    ):
+    ]
+    pg_path = paper_root / "paper_gate.json"
+    if pg_path.exists():
+        pg_txt, _, pg_err = _safe_read_bounded(pg_path, max_chars=64_000, max_bytes=_MAX_AUX_BYTES, allowed_roots=roots, is_json=True)
+        if not pg_err and pg_txt:
+            try:
+                pg_obj = json.loads(pg_txt)
+                if isinstance(pg_obj, dict):
+                    sem_ev = ((pg_obj.get("semantic") or {}).get("evidence") or {}) if isinstance(pg_obj.get("semantic"), dict) else {}
+                    raw_ev_files = sem_ev.get("files") if isinstance(sem_ev, dict) and isinstance(sem_ev.get("files"), list) else []
+                    for rel_f in raw_ev_files:
+                        if isinstance(rel_f, str) and rel_f.strip():
+                            ev_cands.append(paper_root / rel_f.strip())
+            except ValueError:
+                pass
+    ev_blocks, ev_meta, seen_p = [], [], set()
+    for cand in ev_cands:
         if not cand.exists():
             continue
-        txt, sha, err = _safe_read_bounded(cand, max_chars=2_200, max_bytes=_MAX_AUX_BYTES, allowed_roots=roots, is_json=True)
+        is_j = cand.suffix.lower() == ".json"
+        txt, sha, err = _safe_read_bounded(cand, max_chars=2_200, max_bytes=_MAX_AUX_BYTES, allowed_roots=roots, is_json=is_j)
         if err or not txt:
             continue
         rc = cand.resolve()
@@ -267,7 +291,7 @@ def collect_advisor_context(
         rel = rc.relative_to(proj_root).as_posix() if rc.is_relative_to(proj_root) else rc.name
         ev_meta.append({"file": rel, "sha256": sha, "chars": len(txt)})
         ev_blocks.append(f"[{rel} sha256={sha}]\n{txt}")
-        if sum(len(b) for b in ev_blocks) >= 3_600:
+        if sum(len(b) for b in ev_blocks) >= 4_400:
             break
 
     # 2. Author blueprint (strictly labeled AUTHOR INTENT ONLY — NOT VERIFIED EVIDENCE)
@@ -354,43 +378,56 @@ def build_advisor_prompt(
     page_images: list[str] | None = None,
     ctx: dict[str, Any] | None = None,
 ) -> str:
-    """Build the Senior Co-Author / Bird's-Eye Strategist prompt (strictly anti-narrowing, anti-Goodhart)."""
+    """Build manuscript-first Senior Co-Author / Bird's-Eye Strategist prompt with Taxonomy Honesty."""
     rp, rrl = _load_pw("review_panel"), _load_pw("review_rubric_lib")
     ctx = ctx or {}
     vis = f"Rendered pages staged ({', '.join(page_images[:12])}); inspect figures/tables visually.\n" if page_images else ""
     taste = f"\nScientific Taste Constitution:\n{tb}\n" if (tb := rds_taste.build_taste_block(compact=True, anchor_limit=2)) else ""
     aux: list[str] = []
-    if ctx.get("history_text"):
-        aux.append(f"--- PRIOR REVIEW TRAJECTORY (stalls, escalations, buried assets) ---\n{ctx['history_text']}\n--- END TRAJECTORY ---")
     if ctx.get("evidence_text"):
         aux.append(f"--- VERIFIED EVIDENCE LEDGER (RESULTS.json / provenance; SHA-stamped) ---\n{ctx['evidence_text']}\n--- END EVIDENCE LEDGER ---")
     if ctx.get("blueprint_text"):
         aux.append(f"--- AUTHOR BLUEPRINT (AUTHOR INTENT ONLY — NOT VERIFIED EVIDENCE) ---\n{ctx['blueprint_text']}\n--- END BLUEPRINT ---")
+    if ctx.get("history_text"):
+        aux.append(
+            "--- PRIOR REVIEW HISTORY (RISK-AVERSE REFEREE SYMPTOM LOG — TREAT AS SYMPTOMS, NOT GROUND TRUTH) ---\n"
+            f"{ctx['history_text']}\n--- END REFEREE SYMPTOM LOG ---"
+        )
     if ctx.get("audit_summary"):
         aux.append(ctx["audit_summary"])
-    aux_blk = ("\n\n".join(aux) + "\n\n") if aux else ""
+    aux_blk = ("\n\n" + "\n\n".join(aux)) if aux else ""
     focus_line = f"Extra strategic focus: {focus}\n" if focus else ""
     return (
         f"You are a Senior Co-Author and {venue} Area-Chair Strategist (NOT a hostile freeze referee). "
-        "Step back to 30,000 feet and help the author turn this evidence into a sharp, memorable, truthful paper that human readers immediately care about.\n"
+        "Read the MANUSCRIPT FIRST with fresh eyes, then step back to 30,000 feet and help the author turn this evidence into a sharp, memorable, truthful paper that human readers immediately care about.\n"
         f"{rp._REVIEWER_ENV_BOUNDARY}{vis}{rrl.venue_tradition_clause(venue)}{rrl.DETERMINISTIC_PRECEDENCE_CONTRACT}{taste}"
-        "Core strategic mandate (ANTI-MINIMAL-PATCHING & HUMAN-FIRST):\n"
-        "1. NEVER recommend local wording-caveat patches (`narrow`) or formal-proof disclaimer stacking. When multiple blockers or a half-dead scaffold force defensive caveats, recommend CLEAN AMPUTATION + STRUCTURAL REBUILDING (`STOP_PATCHING_REBUILD_SPINE`) or 1 decisive high-ROI experiment — OR, if current evidence cannot support ANY honest publishable spine, emit `CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB` (never invent a fake spine).\n"
-        "2. Papers are written for busy humans, not formal-proof checkers. Diagnose whether a human reader clearly grasps: (a) WHY the named closest prior breaks (`prior_failure_bite`), (b) the ONE unforgettable insight (`core_insight_clarity`), and (c) WHY our mechanism cleanly solves that failure regime (`scoped_verified_advantage`), versus whether accumulated reviewer patches created lawyer-prose scarring (`defensive_scarring`).\n"
-        "3. Anti-Goodhart truthfulness bar: EVERY prior-failure or advantage claim MUST satisfy the 5-link causal chain: "
-        "`Named Closest Prior (first state where it DOES work) -> Exact Failure Regime/Assumption -> Verified Evidence/Control in this paper -> Our Mechanism -> Scope Boundary`. "
-        "Penalize hype adjectives (`naive`, `weak`, `compelling`, `transformative`), unmatched-budget claims, omitting opponent strengths, or uncited attributions.\n"
-        "4. Every `amputate_list` item and every `reframe_options` path MUST cite concrete `evidence_refs` (Table/Section/RESULTS key), explicit `claims_cut`, and honest `soundness_risk`. Provide 2 genuinely distinct `reframe_options` whenever `patch_verdict == \"STOP_PATCHING_REBUILD_SPINE\"` (e.g., Option A = 0-GPU clean surgery; Option B = high-leverage ambition bet or alternative conceptual lens).\n"
+        "Positive craft prior: anchor on a concrete unsolved problem (Hilbert), aim for first-order structural importance over incremental tinkering (Hamming), and favor plain concrete verbs free of stale jargon (Orwell).\n"
+        "Core strategic mandate (TAXONOMY HONESTY, ANTI-MINIMAL-PATCHING & HUMAN-FIRST):\n"
+        "1. TAXONOMY HONESTY RULE (4 predicates — read carefully before recommending any amputation): Before recommending cutting any conceptual taxonomy leg, classify every leg in `taxonomy_audit`:\n"
+        "   - `established_prior_excluded`: (a) cites established prior work, (b) lives inside the SAME formal operator/failure channel as the paper's unifying concept, (c) carries a documented design/robustness note, and (d) does NOT claim novel causal discovery for that leg. NEVER recommend dismantling a unifying conceptual umbrella into a disconnected trick list when an excluded leg satisfies these 4 predicates; if only a sentence over-credits that leg, emit `KEEP_SPINE_CALIBRATE_CLAIMS` instead of `STOP_PATCHING_REBUILD_SPINE`.\n"
+        "   - `verified_active`: directly isolated and supported by controls in this paper.\n"
+        "   - `unsupported_claim`: promoted as a novel causal discovery without decisive control (candidate for calibration or amputation).\n"
+        "   - `decorative_bloat`: detached framing or dead scaffolding outside the mechanism that forces lawyer-caveat patches (amputate).\n"
+        "   - `unknown`: insufficient information in manuscript/ledger to classify honestly (triggers human review).\n"
+        "2. Four-way `patch_verdict`:\n"
+        "   - `LOCAL_FIX_OK`: spine, taxonomy attribution, and exposition are already sound; only bounded local edits needed.\n"
+        "   - `KEEP_SPINE_CALIBRATE_CLAIMS`: the unifying conceptual spine is strong and worth preserving, and only specific claim attributions, framing sentences, or exhibit hierarchy need calibration (do NOT destroy a strong conceptual lens).\n"
+        "   - `STOP_PATCHING_REBUILD_SPINE`: dead scaffolding or accumulated lawyer-caveats broke the spine; provide >=2 genuinely distinct `reframe_options` (each with a crisp `opening_hook_2sent` <=50 words).\n"
+        "   - `CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB`: current evidence cannot support any honest publishable spine (never invent a fake spine).\n"
+        "3. Human-reader 1-6 anchors (`human_reader_verdict`): 1-2 absent/buried | 3 asserted without operational contrast | 4 clear named prior + evidence | 5 sharp memorable causal contrast | 6 vivid, effortless 30-second takeaway with honest scope. "
+        "Every prior-failure or advantage claim MUST satisfy the 5-link causal chain: `Named Closest Prior (where it DOES work) -> Exact Failure Regime/Assumption -> Verified Evidence/Control -> Our Mechanism -> Scope Boundary` (zero hype adjectives like `naive/weak/compelling/transformative`, zero strawmanning).\n"
+        "4. Every `amputate_list` item and `reframe_options` path MUST cite concrete `evidence_refs` (Table/Section/RESULTS key), explicit `claims_cut`, and honest `soundness_risk`.\n"
         f"{focus_line}Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n"
-        '{"patch_verdict": "STOP_PATCHING_REBUILD_SPINE|LOCAL_FIX_OK|CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB", '
+        '{"patch_verdict": "LOCAL_FIX_OK|KEEP_SPINE_CALIBRATE_CLAIMS|STOP_PATCHING_REBUILD_SPINE|CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB", '
         '"verdict_reason": "1-2 sentence direct structural verdict", '
+        '"taxonomy_audit": [{"leg": "...", "status": "established_prior_excluded|verified_active|unsupported_claim|decorative_bloat|unknown", "citation": "...", "operator_channel": "...", "evidence_ref": "...", "headline_attribution_ok": true}], '
         '"human_reader_verdict": {"prior_failure_bite": 1-6, "core_insight_clarity": 1-6, "scoped_verified_advantage": 1-6, "defensive_scarring": "low|medium|high", "scarring_quotes": ["exact verbatim lawyer-patch or zombie-scaffold quote"], "coffee_test_one_liner": "1-sentence insight a human recalls tomorrow"}, '
         '"amputate_list": [{"what_to_cut": "...", "where_it_lives": "...", "why_patching_hurts_spine": "...", "claims_cut": ["..."], "exhibits_changed": ["..."], "evidence_refs": ["..."], "soundness_risk": "..."}], '
-        '"reframe_options": [{"label": "...", "kind": "zero_gpu_surgery|ambition_upgrade|alternative_lens", "proposed_title": "...", "one_line_spine": "Closest Prior Failure -> Core Insight -> Mechanism -> Verified Payoff (Scope)", "claims_kept": ["..."], "claims_cut": ["..."], "exhibit_reorg": ["..."], "evidence_refs": ["..."], "soundness_risk": "...", "realistic_ceiling_6": 1-6}], '
+        '"reframe_options": [{"label": "...", "kind": "zero_gpu_surgery|ambition_upgrade|alternative_lens", "proposed_title": "...", "opening_hook_2sent": "2-sentence <=50w human hook for Abstract/Intro", "one_line_spine": "Closest Prior Failure -> Core Insight -> Mechanism -> Verified Payoff (Scope)", "claims_kept": ["..."], "claims_cut": ["..."], "exhibit_reorg": ["..."], "evidence_refs": ["..."], "soundness_risk": "...", "realistic_ceiling_6": 1-6}], '
         '"high_leverage_bets": [{"action": "...", "compute_cost": "...", "unlocks_claim": "...", "ceiling_jump": "...", "vs_amputate_tradeoff": "..."}], '
         '"amputation_manifest": {"safe_story_stage_cuts": ["..."], "preserved_failure_regimes": ["..."]}, '
         '"sources_consulted": []}\n\n'
-        f"{aux_blk}--- MANUSCRIPT ---\n{text}\n--- END ---"
+        f"--- MANUSCRIPT ---\n{text}\n--- END MANUSCRIPT ---{aux_blk}"
     )
 
 
@@ -421,6 +458,25 @@ def validate_advisor_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
     ok_sq, sq_list = _strict_str_list(hrv.get("scarring_quotes", []), max_items=6, item_lim=240)
     if not ok_sq:
         return False, {}, "malformed `human_reader_verdict.scarring_quotes`: expected list of strings"
+
+    raw_tax = parsed.get("taxonomy_audit", [])
+    if not isinstance(raw_tax, list):
+        return False, {}, "`taxonomy_audit` must be a JSON list"
+    tax_audit: list[dict[str, Any]] = []
+    for idx, it in enumerate(raw_tax[:12], 1):
+        if not isinstance(it, dict):
+            return False, {}, f"malformed `taxonomy_audit[{idx}]`: expected object"
+        ok_leg, leg = _strict_str(it.get("leg"), lim=300, required=True)
+        raw_st = it.get("status")
+        if not isinstance(raw_st, str) or (st_val := raw_st.strip().lower()) not in _TAXONOMY_STATUSES:
+            return False, {}, f"invalid `taxonomy_audit[{idx}].status`: {raw_st!r} (expected one of {_TAXONOMY_STATUSES})"
+        ok_cit, cit = _strict_str(it.get("citation"), lim=300, required=(st_val == "established_prior_excluded"))
+        ok_ch, chan = _strict_str(it.get("operator_channel"), lim=300, required=True)
+        ok_er, ev_ref = _strict_str(it.get("evidence_ref"), lim=300, required=(st_val in ("verified_active", "unsupported_claim")))
+        ha_ok = it.get("headline_attribution_ok")
+        if not (ok_leg and ok_cit and ok_ch and ok_er) or type(ha_ok) is not bool:
+            return False, {}, f"malformed `taxonomy_audit[{idx}]`: requires strict strings and boolean `headline_attribution_ok`"
+        tax_audit.append({"leg": leg, "status": st_val, "citation": cit, "operator_channel": chan, "evidence_ref": ev_ref, "headline_attribution_ok": ha_ok})
 
     raw_amp, raw_ref, raw_bets = parsed.get("amputate_list"), parsed.get("reframe_options"), parsed.get("high_leverage_bets")
     if not isinstance(raw_amp, list) or not isinstance(raw_ref, list) or not isinstance(raw_bets, list):
@@ -453,22 +509,25 @@ def validate_advisor_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
         if not isinstance(raw_k, str) or (kind := raw_k.strip().lower()) not in _REFRAME_KINDS:
             return False, {}, f"invalid `reframe_options[{idx}].kind`: {raw_k!r} (expected one of {_REFRAME_KINDS})"
         ok_t, title = _strict_str(it.get("proposed_title"), lim=400, required=True)
+        ok_hk, hook = _strict_str(it.get("opening_hook_2sent"), lim=500, required=True)
         ok_sp, spine = _strict_str(it.get("one_line_spine"), lim=1_200, required=True)
         ok_sr, srisk = _strict_str(it.get("soundness_risk"), lim=1_000, required=True)
         ok_er, ev_refs = _strict_str_list(it.get("evidence_refs"), required_nonempty=True)
         ok_ck, c_kept = _strict_str_list(it.get("claims_kept", []))
         ok_cc, c_cut = _strict_str_list(it.get("claims_cut", []))
         ok_ex, ex_re = _strict_str_list(it.get("exhibit_reorg", []))
-        if not (ok_l and ok_t and ok_sp and ok_sr and ok_er and ok_ck and ok_cc and ok_ex):
-            return False, {}, f"malformed `reframe_options[{idx}]`: strict string fields, `evidence_refs`, and `soundness_risk` are required"
+        if not (ok_l and ok_t and ok_hk and ok_sp and ok_sr and ok_er and ok_ck and ok_cc and ok_ex):
+            return False, {}, f"malformed `reframe_options[{idx}]`: strict string fields (`opening_hook_2sent`, `evidence_refs`, `soundness_risk`) are required"
+        if len(hook.split()) > 65:
+            return False, {}, f"`reframe_options[{idx}].opening_hook_2sent` exceeds 65 words ({len(hook.split())}w)"
         if not _is_score_6(it.get("realistic_ceiling_6")):
             return False, {}, f"invalid `reframe_options[{idx}].realistic_ceiling_6`: {it.get('realistic_ceiling_6')!r}"
         seen_titles.add(title.lower())
         seen_spines.add(spine.lower())
         reframes.append({
-            "label": label or f"Option {idx}", "kind": kind, "proposed_title": title, "one_line_spine": spine,
-            "claims_kept": c_kept, "claims_cut": c_cut, "exhibit_reorg": ex_re, "evidence_refs": ev_refs,
-            "soundness_risk": srisk, "realistic_ceiling_6": round(float(it["realistic_ceiling_6"]), 2),
+            "label": label or f"Option {idx}", "kind": kind, "proposed_title": title, "opening_hook_2sent": hook,
+            "one_line_spine": spine, "claims_kept": c_kept, "claims_cut": c_cut, "exhibit_reorg": ex_re,
+            "evidence_refs": ev_refs, "soundness_risk": srisk, "realistic_ceiling_6": round(float(it["realistic_ceiling_6"]), 2),
         })
     if pv == "STOP_PATCHING_REBUILD_SPINE":
         if len(reframes) < 2:
@@ -501,13 +560,35 @@ def validate_advisor_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
         return False, {}, "malformed `sources_consulted`: expected list of strings"
 
     cleaned = {
-        "patch_verdict": pv, "verdict_reason": reason,
+        "patch_verdict": pv, "verdict_reason": reason, "taxonomy_audit": tax_audit,
         "human_reader_verdict": {**scores, "defensive_scarring": scars, "scarring_quotes": sq_list, "coffee_test_one_liner": coffee},
         "amputate_list": amputates, "reframe_options": reframes, "high_leverage_bets": bets,
         "amputation_manifest": {"safe_story_stage_cuts": sc_cuts, "preserved_failure_regimes": pf_reg},
         "sources_consulted": srcs,
     }
     return True, cleaned, ""
+
+
+def load_active_advisor(paper_dir: Path) -> dict[str, Any] | None:
+    """Read-only, strictly non-blocking loader for the latest valid `advisor_summary.json` under `paper_dir`."""
+    pdir = paper_dir.expanduser().resolve()
+    if not pdir.is_dir():
+        return None
+    roots = tuple(d for d in (pdir / ".gate_cache" / "rds_runs", pdir / ".rds", pdir / "reviews") if d.is_dir())
+    cands = [p for r in roots for p in r.rglob("advisor_summary.json") if p.is_file()]
+    if not cands:
+        return None
+    newest = max(cands, key=lambda p: (p.stat().st_mtime_ns, str(p)))
+    txt, sha, err = _safe_read_bounded(newest, max_chars=_MAX_PRIOR_BYTES, max_bytes=_MAX_PRIOR_BYTES, allowed_roots=(pdir,), is_json=True)
+    if err or not txt:
+        return None
+    try:
+        obj = json.loads(txt)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or not obj.get("consensus_verdict"):
+        return None
+    return {"path": str(newest), "sha256": sha, "consensus_verdict": obj.get("consensus_verdict"), "verdict_divergence": bool(obj.get("verdict_divergence")), "advisor": obj.get("advisor") or {}, "strategists": obj.get("strategists") or []}
 
 
 def format_advisor_compact(payload: dict[str, Any], *, out_dir: Path | None = None) -> str:
@@ -524,13 +605,18 @@ def format_advisor_compact(payload: dict[str, Any], *, out_dir: Path | None = No
         f"scars={_one_line(hrv.get('defensive_scarring', '?'), 10)}"
     ]
     if payload.get("verdict_divergence"):
-        lines.append(f"DIVERGENCE: dual strategists disagreed ({_one_line(payload.get('divergence_summary'), 130)})")
+        lines.append(f"DIVERGENCE: {_one_line(payload.get('divergence_summary') or 'dual strategists disagreed', 155)}")
+        for st_s in (payload.get("strategists") or [])[:2]:
+            if isinstance(st_s, dict) and st_s.get("ok") and isinstance(st_s.get("advisor"), dict):
+                lines.append(f"  VIEW [{_one_line(st_s.get('slot'), 12)}={_one_line(st_s['advisor'].get('patch_verdict'), 30)}]: {_one_line(st_s['advisor'].get('verdict_reason'), 115)}")
     if payload.get("error"):
         lines.append(f"  ERROR: {_one_line(payload['error'], 180)}")
     if adv.get("verdict_reason"):
         lines.append(f"  REASON: {_one_line(adv['verdict_reason'], 180)}")
     if hrv.get("coffee_test_one_liner"):
         lines.append(f"  COFFEE: {_one_line(hrv['coffee_test_one_liner'], 180)}")
+    if tax := [t for t in (adv.get("taxonomy_audit") or []) if isinstance(t, dict)][:3]:
+        lines.append("  TAXONOMY: " + " | ".join(f"{_one_line(t.get('leg'), 28)}={_one_line(t.get('status'), 26)}" for t in tax))
     for item in (adv.get("amputate_list") or [])[:2]:
         if isinstance(item, dict):
             lines.append(f"  CUT [{_one_line(item.get('where_it_lives') or '-', 34)}]: {_one_line(item.get('what_to_cut'), 78)} — {_one_line(item.get('why_patching_hurts_spine'), 72)}")
@@ -540,8 +626,12 @@ def format_advisor_compact(payload: dict[str, Any], *, out_dir: Path | None = No
     for bet in (adv.get("high_leverage_bets") or [])[:2]:
         if isinstance(bet, dict):
             lines.append(f"  BET [{_one_line(bet.get('compute_cost') or '?', 22)} -> {_one_line(bet.get('ceiling_jump') or '?', 18)}]: {_one_line(bet.get('action'), 110)}")
-    if pv == "STOP_PATCHING_REBUILD_SPINE":
-        lines.append("  NEXT: Stop local caveat edits; pick a spine, rebuild §1-§4, then verify via `rds polish-check --stage story`.")
+    if pv == "DIVERGED_NEEDS_HUMAN":
+        lines.append("  NEXT: Compare both strategists side-by-side in FULL_REPORT and pick spine/calibration before editing.")
+    elif pv == "KEEP_SPINE_CALIBRATE_CLAIMS":
+        lines.append("  NEXT: Keep the conceptual spine; calibrate specific attributions/exhibits without dismantling the umbrella.")
+    elif pv == "STOP_PATCHING_REBUILD_SPINE":
+        lines.append("  NEXT: Stop local caveat edits; pick a spine via `rds brief --advisor`, rebuild §1-§4, then verify `--stage story`.")
     elif pv == "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB":
         lines.append("  NEXT: Pause manuscript edits and return to `research-gate` to fix the missing scientific core.")
     footer = f"FULL_REPORT: {_one_line(out_dir)}" if out_dir is not None else None
@@ -557,7 +647,8 @@ def run_advisor(
     out_dir: Path,
     venue: str = "ICML",
     model: str = "",
-    cross_family: bool = False,
+    cross_family: bool = True,
+    single_model: bool = False,
     cross_model: str = "",
     effort: str = "high",
     focus: str = "",
@@ -570,13 +661,14 @@ def run_advisor(
     single_file: bool = False,
     history_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute isolated bird's-eye strategic review (1 call default, optional --cross-family divergence)."""
+    """Execute isolated parallel dual-family bird's-eye strategic review (`--single-model` opt-out)."""
     rp = _load_pw("review_panel")
     out_dir.mkdir(parents=True, exist_ok=True)
+    use_dual = bool(cross_family and not single_model)
     primary = rds_profile.role_model(model, skill="paper-write") if model else rds_profile.role_model("cross-family-reviewer", skill="paper-write")
     slots: list[tuple[str, str]] = [("primary", primary)]
     lineage_info = None
-    if cross_family:
+    if use_dual:
         cm = cross_model or rds_profile.role_model("independent-reviewer", skill="paper-write")
         l1, l2, indep, warn = rp._check_cross_family_lineage(primary, cm)
         lineage_info = {"primary_model": primary, "cross_model": cm, "primary_lineage": l1, "cross_lineage": l2, "independent": indep, "warning": warn}
@@ -585,14 +677,16 @@ def run_advisor(
     ctx = collect_advisor_context(target, prior_summary=prior_summary, audit_summary=audit_summary, single_file=single_file, history_dir=history_dir)
     resolved = Path(ctx["resolved_target"])
     with rds_profile.isolated_temp_dir("rds_iso_advisor_") as iso_dir:
-        mb = rp.prepare_blank_bundle(resolved, out_dir=iso_dir, pdf_path=pdf_path, dpi=120, allow_blueprint=True, single_file=single_file)
+        base_dir = iso_dir / "_base"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        mb = rp.prepare_blank_bundle(resolved, out_dir=base_dir, pdf_path=pdf_path, dpi=120, allow_blueprint=True, single_file=single_file)
         text = Path(mb["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
         if len(text) > 120_000:
             text = text[:120_000] + "\n\n[TRUNCATED]"
         page_imgs = list(mb.get("page_images") or [])
         prompt = build_advisor_prompt(text, venue=venue, focus=focus, page_images=page_imgs, ctx=ctx)
         base_meta: dict[str, Any] = {
-            "mode": "advisor", "isolated_cwd": True, "resolved_target": str(resolved),
+            "mode": "advisor", "dual_family": use_dual, "isolated_cwd": True, "resolved_target": str(resolved),
             "manuscript_sha": str(mb["manuscript_sha256"]), "figures_sha256": str(mb.get("figures_sha256") or ""),
             "rendered_pages": len(page_imgs), "sources": list(mb["source_files"]),
             "context_meta": {
@@ -606,19 +700,33 @@ def run_advisor(
             (out_dir / "advisor_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return res
 
-        strategists: list[dict[str, Any]] = []
-        for slot_name, mdl in slots:
+        def _exec_slot(slot_name: str, mdl: str) -> dict[str, Any]:
+            slot_dir = iso_dir / f"slot_{slot_name}"
+            shutil.copytree(base_dir, slot_dir)
             ok, parsed, raw, actual_mdl, diag = rp._call_reviewer_json(
-                prompt, cwd=iso_dir, model=mdl, effort=effort, out_file=out_dir / f"advisor_{slot_name}.json", timeout=timeout, runner=runner,
+                prompt, cwd=slot_dir, model=mdl, effort=effort, out_file=out_dir / f"advisor_{slot_name}.json", timeout=timeout, runner=runner,
             )
             if ok and parsed is not None:
                 v_ok, cleaned, v_err = validate_advisor_payload(parsed)
                 if v_ok:
-                    strategists.append({"slot": slot_name, "ok": True, "requested_model": mdl, "model_used": actual_mdl, "advisor": cleaned, **({"diagnostic": diag} if diag else {})})
-                else:
-                    strategists.append({"slot": slot_name, "ok": False, "requested_model": mdl, "model_used": actual_mdl, "error": f"schema_validation_failed: {v_err}", "raw_excerpt": raw[:300]})
-            else:
-                strategists.append({"slot": slot_name, "ok": False, "requested_model": mdl, "model_used": actual_mdl, "error": diag or raw[:300]})
+                    return {"slot": slot_name, "ok": True, "requested_model": mdl, "model_used": actual_mdl, "advisor": cleaned, **({"diagnostic": diag} if diag else {})}
+                return {"slot": slot_name, "ok": False, "requested_model": mdl, "model_used": actual_mdl, "error": f"schema_validation_failed: {v_err}", "raw_excerpt": raw[:300]}
+            return {"slot": slot_name, "ok": False, "requested_model": mdl, "model_used": actual_mdl, "error": diag or raw[:300]}
+
+        by_slot: dict[str, dict[str, Any]] = {}
+        if len(slots) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(slots)) as ex:
+                futs = {ex.submit(_exec_slot, sn, mdl): sn for sn, mdl in slots}
+                for fut in concurrent.futures.as_completed(futs):
+                    sn = futs[fut]
+                    try:
+                        by_slot[sn] = fut.result()
+                    except Exception as exc:
+                        by_slot[sn] = {"slot": sn, "ok": False, "error": f"slot_exception: {exc}"}
+        else:
+            sn, mdl = slots[0]
+            by_slot[sn] = _exec_slot(sn, mdl)
+        strategists = [by_slot[sn] for sn, _ in slots]
 
     valid = [s for s in strategists if s.get("ok")]
     if not valid:
@@ -628,15 +736,35 @@ def run_advisor(
         return res
 
     verdicts = [s["advisor"]["patch_verdict"] for s in valid]
-    consensus = max(verdicts, key=lambda v: _VERDICT_PRIORITY.get(v, 0))
-    diverged = len(set(verdicts)) > 1
-    lead = next((s for s in valid if s["advisor"]["patch_verdict"] == consensus), valid[0])
-    div_sum = ", ".join(f"{s['slot']}={s['advisor']['patch_verdict']}" for s in valid) if diverged else ""
+    has_unknown_tax = any(
+        any(t.get("status") == "unknown" for t in (s["advisor"].get("taxonomy_audit") or []))
+        for s in valid
+    )
+    partial_fail = use_dual and len(valid) < len(slots)
+    disagreed = len(set(verdicts)) > 1
+    if partial_fail:
+        failed_slots = [f"{s['slot']}={s.get('error', 'failed')[:80]}" for s in strategists if not s.get("ok")]
+        consensus, diverged, res_ok = "DIVERGED_NEEDS_HUMAN", True, False
+        div_sum = f"partial_dual_family ({len(valid)}/{len(slots)} succeeded; failed: {'; '.join(failed_slots)})"
+    elif disagreed:
+        consensus, diverged, res_ok = "DIVERGED_NEEDS_HUMAN", True, True
+        div_sum = ", ".join(f"{s['slot']}={s['advisor']['patch_verdict']}" for s in valid)
+    elif has_unknown_tax:
+        consensus, diverged, res_ok = "DIVERGED_NEEDS_HUMAN", True, True
+        div_sum = "taxonomy_audit contains `unknown` leg(s); requires human confirmation before editing"
+    else:
+        consensus, diverged, res_ok, div_sum = verdicts[0], False, True, ""
+
+    lead = valid[0]
+    advisor_pair = {s["slot"]: s["advisor"] for s in valid} if len(valid) > 1 else {}
     res = {
-        **base_meta, "ok": len(valid) == len(slots) if cross_family else True,
+        **base_meta, "ok": res_ok,
         "valid_strategists": len(valid), "requested_strategists": len(slots),
         "consensus_verdict": consensus, "verdict_divergence": diverged, "divergence_summary": div_sum,
-        "advisor": lead["advisor"], "strategists": strategists,
+        "taxonomy_unknown": has_unknown_tax,
+        "advisor": lead["advisor"],
+        **({"advisor_pair": advisor_pair} if advisor_pair else {}),
+        "strategists": strategists,
     }
     (out_dir / "advisor_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return res
@@ -653,7 +781,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--venue", default="ICML")
     ap.add_argument("--model", default="")
-    ap.add_argument("--cross-family", "--cross", dest="cross_family", action="store_true")
+    ap.add_argument("--cross-family", "--cross", dest="cross_family", action="store_true", default=True)
+    ap.add_argument("--single-model", action="store_true", help="Opt out of default parallel dual-family advisor")
     ap.add_argument("--cross-model", default="")
     ap.add_argument("--effort", default="high")
     ap.add_argument("--focus", default="")
@@ -674,8 +803,10 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir or rds_workspace.make_run_dir(pdir, "advisor")
     try:
         res = run_advisor(
-            eff, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=args.cross_family, cross_model=args.cross_model,
-            effort=args.effort, focus=args.focus, prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary,
+            eff, out_dir=out_dir, venue=args.venue, model=args.model,
+            cross_family=bool(args.cross_family), single_model=bool(args.single_model),
+            cross_model=args.cross_model, effort=args.effort, focus=args.focus,
+            prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary,
             timeout=args.timeout, dry_run=args.dry_run, single_file=args.single_file,
         )
     except (ValueError, OSError) as exc:

@@ -920,7 +920,7 @@ def main(argv: list[str] | None = None) -> int:
         res = run_pitch(args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort, timeout=args.timeout, image=args.image, author_claim=args.author_claim, archetype=args.archetype, dry_run=eff_dry)
         _emit_res(res, out_dir); return 0 if (eff_dry or res.get("ok")) else 1
     if args.mode == "advisor":
-        import rds_paper_advisor as _rpa; res = _rpa.run_advisor(args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=args.cross_family, cross_model=args.cross_model, effort=args.effort, focus=args.focus, prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary, timeout=args.timeout, dry_run=eff_dry, single_file=args.single_file)
+        import rds_paper_advisor as _rpa; res = _rpa.run_advisor(args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=True, cross_model=args.cross_model, effort=args.effort, focus=args.focus, prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary, timeout=args.timeout, dry_run=eff_dry, single_file=args.single_file)
         print(_rpa.format_advisor_compact(res, out_dir=out_dir), end="") if args.compact else print(json.dumps(res, ensure_ascii=False, indent=2)); return 0 if (eff_dry or res.get("ok")) else 1
     if args.mode == "closeread":
         res = run_closeread(args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort, focus=args.focus, pdf_path=args.pdf, timeout=args.timeout, dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file)

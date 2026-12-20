@@ -6,9 +6,8 @@ BEFORE drafting or clean-room rewriting each section.
 
 from __future__ import annotations
 
-import argparse
-import json
-import sys
+import argparse, json, sys
+from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -34,11 +33,9 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "5. Layering: keep problem, causal motivation, mechanism, and 0-3 headline results in the Abstract; move secondary ablations, paired-interval/seed disclaimers, cross-task sub-splits, version pins, and GPU/kernel specs to Experiments, Setup, Tables, and Limitations.",
         ],
         "good_exemplar": (
-            "[He et al., CVPR 2016 (ResNet)] Deeper neural networks are more difficult to train. "
-            "We present a residual learning framework to ease the training of networks that are substantially deeper than those used previously. "
+            "[He et al., CVPR 2016 (ResNet) — Real Failure-Turn + Mechanism] Deeper neural networks are more difficult to train: degradation is not caused by overfitting, as adding more layers leads to higher training error. "
             "We explicitly reformulate the layers as learning residual functions with reference to the layer inputs, instead of learning unreferenced functions. "
-            "On the ImageNet dataset we evaluate residual nets with a depth of up to 152 layers---8x deeper than VGG nets but still having lower complexity. "
-            "An ensemble of these residual nets achieves 3.57% error on the ImageNet test set."
+            "On ImageNet we evaluate residual nets up to 152 layers---8x deeper than VGG yet lower complexity---reaching 3.57% test error."
         ),
         "bad_antipattern": (
             "[LLM Inverted / Mini-Rebuttal Abstract] We present a 3.4M-parameter network running in 18 ms on a single GPU under graph capture. "
@@ -56,9 +53,9 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "5. Contributions vs findings: read the exact lead-in before the list. Use contribution headlines only for contributions; findings/observations/takeaways may legitimately headline a ranking reversal, failure mode, or operating boundary.",
         ],
         "good_exemplar": (
-            "[Dao et al., NeurIPS 2022 (FlashAttention)] Transformers are slow and memory-hungry on long sequences, since the time and memory complexity "
-            "of self-attention are quadratic in sequence length. Approximate attention methods have attempted to address this problem by trading off model quality "
-            "to reduce the compute complexity, but often do not achieve wall-clock speedup. We argue that a missing principle is making attention algorithms IO-aware."
+            "[Dao et al., NeurIPS 2022 (FlashAttention) — 5-Link Contrast + Paragraph Handoff] Transformers are slow and memory-hungry on long sequences because self-attention is quadratic in sequence length. "
+            "Approximate attention methods trade off model quality to reduce FLOPs, yet often fail to achieve wall-clock speedup because they ignore memory reads/writes across GPU HBM and SRAM. "
+            "We show that making exact attention IO-aware removes that bottleneck while staying exact, speeding up BERT and GPT-2 on long contexts within matched hardware."
         ),
         "bad_antipattern": (
             "[LLM Template Intro] In recent years, foundation models have played an increasingly vital role across a wide range of tasks. "
@@ -152,48 +149,56 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
 }
 
 
-def build_brief(section: str, *, venue: str = "icml") -> dict[str, Any]:
-    sec = (section or "all").strip().lower()
-    alias = {"introduction": "intro", "results": "experiments", "exp": "experiments", "fig1": "figure1", "figure": "figure1", "limitations": "conclusion"}
-    sec = alias.get(sec, sec)
+def _load_advisor_spine(advisor_path: Path | None, option_idx: int = 1) -> dict[str, Any] | None:
+    if advisor_path is None: return None
+    raw = json.loads(advisor_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
+    adv = raw.get("advisor") if isinstance(raw.get("advisor"), dict) and raw.get("advisor") else raw
+    if not isinstance(adv, dict): raise ValueError(f"invalid advisor JSON: {advisor_path}")
+    opts = adv.get("reframe_options") if isinstance(adv.get("reframe_options"), list) else []
+    picked = opts[max(0, min(option_idx - 1, len(opts) - 1))] if opts else {}
+    man = adv.get("amputation_manifest") if isinstance(adv.get("amputation_manifest"), dict) else {}
+    return {
+        "verdict": str(raw.get("consensus_verdict") or adv.get("patch_verdict") or ""),
+        "coffee_test": str((adv.get("human_reader_verdict") or {}).get("coffee_test_one_liner") or ""),
+        "option_label": str(picked.get("label") or ""), "proposed_title": str(picked.get("proposed_title") or ""),
+        "opening_hook_2sent": str(picked.get("opening_hook_2sent") or ""), "one_line_spine": str(picked.get("one_line_spine") or ""),
+        "safe_cuts": list(man.get("safe_story_stage_cuts") or []), "preserved_failure_regimes": list(man.get("preserved_failure_regimes") or []),
+    }
+
+def build_brief(section: str, *, venue: str = "icml", advisor_path: Path | None = None, option_idx: int = 1) -> dict[str, Any]:
+    sec = {"introduction": "intro", "results": "experiments", "exp": "experiments", "fig1": "figure1", "figure": "figure1", "limitations": "conclusion"}.get((section or "all").strip().lower(), (section or "all").strip().lower())
     v_key = (venue or "icml").strip().lower()
     v_cue = next((msg for k, msg in _VENUE_CUES.items() if k in v_key), _VENUE_CUES["icml"])
-    if sec == "all":
-        cards = [dict(SECTION_CARDS[k], section=k) for k in ("abstract", "intro", "method", "experiments", "conclusion", "figure1")]
-    elif sec in SECTION_CARDS:
-        cards = [dict(SECTION_CARDS[sec], section=sec)]
-    else:
-        raise ValueError(f"Unknown section {section!r}; expected one of {', '.join(SECTION_CARDS)} or 'all'")
-    return {"venue": venue, "venue_cue": v_cue, "cards": cards}
-
+    if sec == "all": cards = [dict(SECTION_CARDS[k], section=k) for k in ("abstract", "intro", "method", "experiments", "conclusion", "figure1")]
+    elif sec in SECTION_CARDS: cards = [dict(SECTION_CARDS[sec], section=sec)]
+    else: raise ValueError(f"Unknown section {section!r}; expected one of {', '.join(SECTION_CARDS)} or 'all'")
+    out: dict[str, Any] = {"venue": venue, "venue_cue": v_cue, "cards": cards}
+    if spine := _load_advisor_spine(advisor_path, option_idx=option_idx): out["active_spine_contract"] = spine
+    return out
 
 def format_brief_markdown(payload: dict[str, Any]) -> str:
     lines = [f"# One-Shot Drafting Brief ({payload['venue'].upper()})", f"> {payload['venue_cue']}", ""]
-    for c in payload["cards"]:
-        lines.append(f"## {c['title']}")
-        for m in c["moves"]:
-            lines.append(f"- {m}")
-        lines.append(f"- **Pre-AI anchor (emulate)**: {c['good_exemplar']}")
-        lines.append(f"- **LLM anti-pattern (avoid)**: {c['bad_antipattern']}")
+    if sp := payload.get("active_spine_contract"):
+        lines.extend(["## Active Spine Contract (Advisory)", f"- **Verdict**: {sp['verdict']}" + (f" ({sp['option_label']})" if sp.get("option_label") else "")])
+        for k, lbl in (("proposed_title", "Title"), ("opening_hook_2sent", "Opening Hook"), ("one_line_spine", "Spine"), ("coffee_test", "Coffee Test")):
+            if sp.get(k): lines.append(f"- **{lbl}**: {sp[k]}")
+        if sp.get("preserved_failure_regimes"): lines.append(f"- **Preserve failure regimes**: {'; '.join(sp['preserved_failure_regimes'])}")
+        if sp.get("safe_cuts"): lines.append(f"- **Safe story-stage cuts**: {'; '.join(sp['safe_cuts'])}")
         lines.append("")
+    for c in payload["cards"]:
+        lines.extend([f"## {c['title']}", *(f"- {m}" for m in c["moves"]), f"- **Pre-AI anchor (emulate)**: {c['good_exemplar']}", f"- **LLM anti-pattern (avoid)**: {c['bad_antipattern']}", ""])
     return "\n".join(lines).rstrip() + "\n"
-
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Emit pre-write One-Shot Section Craft Cards grounded in pre-2023 classics.")
-    ap.add_argument("section", nargs="?", default="all", help="Section: abstract|intro|method|experiments|conclusion|figure1|all")
-    ap.add_argument("--venue", default="icml", help="Target venue tradition (icml|neurips|iclr|acl|cvpr|mlsys|nature)")
-    ap.add_argument("--json", action="store_true", help="Emit JSON payload")
+    ap.add_argument("section", nargs="?", default="all"); ap.add_argument("--venue", default="icml")
+    ap.add_argument("--advisor", type=Path, default=None, help="Optional advisor_summary.json to pin Active Spine Contract")
+    ap.add_argument("--option", type=int, default=1, help="1-based reframe option index from --advisor (default 1)")
+    ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
-    try:
-        payload = build_brief(args.section, venue=args.venue)
-    except ValueError as exc:
-        print(f"section_brief: {exc}", file=sys.stderr)
-        return 2
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-    else:
-        print(format_brief_markdown(payload), end="")
+    try: payload = build_brief(args.section, venue=args.venue, advisor_path=args.advisor, option_idx=args.option)
+    except (ValueError, OSError) as exc: print(f"section_brief: {exc}", file=sys.stderr); return 2
+    print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else format_brief_markdown(payload), end="" if not args.json else "\n")
     return 0
 
 

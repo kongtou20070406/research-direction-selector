@@ -793,6 +793,8 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
     freeze_dims_ok = bool(valid_reviews) and all(dim_votes[k] == len(valid_reviews) for k in req_freeze_dims)
     if freeze:
         all_three_pass = all(isinstance(v, (int, float)) and v >= 4.5 for v in (m_sc, n_sc, e_sc, qt_sc, ev_sc))
+    major_prose = [b for b in prose if str(b.get("severity") or "").lower() in ("fatal", "critical", "major")]
+    freeze_ready = eff_tier in ("exposition", "all") and eff_score is not None and eff_score >= 4.5 and all_three_pass and (all(str(r.get("ai_slop_risk") or "unknown").lower() == "low" for r in valid_reviews) if freeze else max_ai_risk in ("low", "unknown"))
     reasons = [
         lbl for cond, lbl in (
             (not valid_reviews, "no_valid_reviews"), (freeze and not panel_complete, "incomplete_freeze_panel"),
@@ -802,7 +804,7 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
             (m_sc is not None and m_sc < 4.5, "method_below_threshold"), (ev_sc is not None and ev_sc < 4.5, "evidence_validity_below_threshold"),
             (patchwork_bloat_votes > 0, "patchwork_bloat"), (n_sc is not None and n_sc < 4.5, "novelty_below_threshold"),
             (qt_sc is not None and qt_sc < 4.5, "question_tension_below_threshold"),
-            (bool(prose or has_amp or ai_slop_votes > 0 or (e_sc is not None and e_sc < 4.5)), "exposition_or_prose_work"),
+            (bool(major_prose or ai_slop_votes > 0 or (e_sc is not None and e_sc < 4.5) or ((prose or has_amp) and not freeze_ready)), "exposition_or_prose_work"),
             (eff_score is not None and eff_score < 4.5, "overall_below_threshold"),
         ) if cond
     ]
@@ -826,10 +828,12 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
         state, rec_gate, rec_track, loop_dec, next_tier = "ADVANCE_TIER", "advance_next_tier", "advance_to_novelty", "advance_next_tier", "novelty"
     elif eff_tier == "novelty" and n_sc is not None and n_sc >= 4.5 and (eff_score is None or eff_score >= 4.5):
         state, rec_gate, rec_track, loop_dec, next_tier = "ADVANCE_TIER", "advance_next_tier", "advance_to_exposition", "advance_next_tier", "exposition"
-    elif prose or has_amp or ai_slop_votes > 0 or (e_sc is not None and e_sc < 4.5):
+    elif major_prose or ai_slop_votes > 0 or (e_sc is not None and e_sc < 4.5):
         state, rec_gate, rec_track, loop_dec, next_tier = "PROSE_REVISION", "prose_polish", "track3_bounded_polish", "continue_current_tier", eff_tier
-    elif eff_tier in ("exposition", "all") and eff_score is not None and eff_score >= 4.5 and all_three_pass and (all(str(r.get("ai_slop_risk") or "unknown").lower() == "low" for r in valid_reviews) if freeze else max_ai_risk in ("low", "unknown")):
+    elif freeze_ready:
         state, rec_gate, rec_track, loop_dec, next_tier = "READY_TO_FREEZE", "ready_to_freeze", "ready_to_freeze", "ready_for_stage3_final", "stage3_final"
+    elif prose or has_amp:
+        state, rec_gate, rec_track, loop_dec, next_tier = "PROSE_REVISION", "prose_polish", "track3_bounded_polish", "continue_current_tier", eff_tier
     else:
         state, rec_gate, rec_track, loop_dec, next_tier = "CONTINUE_CURRENT_TIER", "continue_revision", f"continue_{eff_tier}", "continue_current_tier", eff_tier
 

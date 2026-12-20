@@ -333,6 +333,8 @@ def discover_workspace(start: Path | None = None, *, include_git: bool = True) -
     scan_roots = [r for r in (
         run_cache_dir(paper_dir) if paper_dir else None,
         run_cache_dir(project_root),
+        (paper_dir / ".rds") if paper_dir else None,
+        project_root / ".rds",
         (paper_dir / "reviews") if paper_dir else None,
         project_root / "reviews",
     ) if r is not None]
@@ -340,6 +342,7 @@ def discover_workspace(start: Path | None = None, *, include_git: bool = True) -
     latest_pitch = _latest_file(scan_roots, "pitch_summary.json")
     latest_panel = _latest_file(scan_roots, "panel_summary.json")
     latest_compare = _latest_file(scan_roots, "compare_summary.json")
+    latest_advisor = _latest_file(scan_roots, "advisor_summary.json")
     polish_snap = (paper_dir / ".gate_cache" / "polish_snapshot.json") if paper_dir else (project_root / ".gate_cache" / "polish_snapshot.json")
     prose_snap = (paper_dir / ".gate_cache" / "prose_snapshot.json") if paper_dir else (project_root / ".gate_cache" / "prose_snapshot.json")
 
@@ -361,6 +364,7 @@ def discover_workspace(start: Path | None = None, *, include_git: bool = True) -
         "latest_pitch": str(latest_pitch) if latest_pitch else None,
         "latest_panel": str(latest_panel) if latest_panel else None,
         "latest_compare": str(latest_compare) if latest_compare else None,
+        "latest_advisor": str(latest_advisor) if latest_advisor else None,
         "polish_snapshot": str(polish_snap) if polish_snap.is_file() else None,
         "prose_snapshot": str(prose_snap) if prose_snap.is_file() else None,
         "dirty_files": dirty,

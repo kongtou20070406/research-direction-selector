@@ -1,18 +1,17 @@
 ---
 name: story
-description: "Calibrate 2-paper venue anchors, 3-layer abstraction, narrative spine, and field-native terms."
+description: "Calibrate 2-paper venue anchors, 5-link causal contrast, taxonomy honesty, and 3-layer narrative spine."
 disable-model-invocation: true
 ---
 
 # Story
 
-Check whether accumulated edits or reviewer patches have bent the paper's narrative, leaked abstraction layers, or smuggled non-standard phrasing.
+Check whether accumulated edits or reviewer patches have dulled the core insight, leaked abstraction layers, or blurred why the closest prior fails.
 
 1. **2-paper target-venue caliper:** Read 2 recent (`<=3y`) venue papers to extract 3 skeleton anchors into `blueprint.md` (first-use grounding before numbers, 1-question paragraphs, 1:1 main-claim tables); never copy phrasing.
-2. **State the one-line spine:** `Problem -> Failure Mechanism -> Core Idea -> Key Inversion/Boundary -> Payoff`.
-3. **Enforce 3-layer Abstraction Layering:**
-   - **Abstract / Intro / Conclusion:** Plain verbs only; zero premature equations, tuning constants, or scheduling modes.
-   - **Method:** Plain field-native headings; place Inference / KV Caching in its own dedicated subsection.
-   - **Experiments / Related:** Experiments state conclusions & boundaries with zero rebuttal tone or appendix specs; group Related Work by mechanism.
-4. **Audit drift & terminology nativeness:** Flag off-spine paragraphs and coined compound jargon; replace with established venue terms.
-5. **Align before editing:** Return a compact diagnosis table (`Location | Issue | Fix`) plus the aligned narrative bridge; wait for confirmation unless asked to apply immediately.
+2. **State the positive 5-link causal spine:** `Closest Prior (where it works + exact failure regime) -> Verified Evidence/Control -> Core Insight & Mechanism -> Key Inversion/Boundary -> Verified Payoff`.
+3. **Audit Taxonomy Honesty & 3-layer Abstraction Layering:**
+   - **Taxonomy Honesty:** Keep an `established_prior_excluded` leg (prior citation + same operator channel + design note + no false discovery claim) cleanly scoped; cut only decorative bloat or unsupported claims.
+   - **Abstract / Intro / Conclusion:** Plain concrete verbs; zero premature equations, tuning constants, or scheduling modes.
+   - **Method / Experiments / Related:** Plain field-native headings with dedicated Inference/Caching subsection; Experiments state conclusions & boundaries with zero rebuttal tone; group Related Work by mechanism.
+4. **Verify without false blocks:** Bracket structural rewrites with `rds paper-audit <dir> --snapshot <tmp.json>` before and `--diff-baseline <tmp.json> --stage story` after; confirm a compact diagnosis table (`Location | Issue | Fix`) before applying major changes.
