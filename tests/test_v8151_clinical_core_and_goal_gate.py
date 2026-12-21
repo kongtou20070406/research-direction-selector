@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v8.15.1 positive & negative tests for 3-Anchor Clinical Core (`rds_taste`) and negated GOAL gate detection (`rds_migrate`)."""
+"""v8.15.1 positive & negative tests for 3-Anchor Clinical Core (`rds_taste`) and negated GOAL gate detection (`doctor`)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ for _p in (ROOT, ROOT / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import rds_migrate  # noqa: E402
+import doctor  # noqa: E402
 import rds_taste  # noqa: E402
 
 
@@ -44,7 +44,7 @@ def test_find_goal_gate_lines_ignores_negated_disclaimers_and_project_ids():
         "- Keep GOAL pure (no workflow gates).",
         "| 验收关键（均含 C0 旁路检验） |",
     ])
-    assert rds_migrate.find_goal_gate_lines(clean_goal) == []
+    assert doctor.find_goal_gate_lines(clean_goal) == []
 
     # Negative mutation: real workflow gate tokens or positive gate requirements MUST still flag
     dirty_goal = "\n".join([
@@ -53,5 +53,5 @@ def test_find_goal_gate_lines_ignores_negated_disclaimers_and_project_ids():
         "- 实验必须满足 80% 准确率硬门槛才能合并。",
         "- Even if noted as 不作为门禁, running pytest here is a process gate.",
     ])
-    hits = rds_migrate.find_goal_gate_lines(dirty_goal)
+    hits = doctor.find_goal_gate_lines(dirty_goal)
     assert [h["line"] for h in hits] == [2, 3, 4]

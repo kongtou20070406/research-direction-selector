@@ -16,7 +16,6 @@ for _sub in (ROOT / "scripts", ROOT / "skills" / "research-gate" / "scripts"):
 import data_shortcut_probe as dsp  # noqa: E402
 import doctor  # noqa: E402
 import program  # noqa: E402
-import rds_cold_read  # noqa: E402
 import rds_status  # noqa: E402
 import rds_taste  # noqa: E402
 
@@ -488,9 +487,9 @@ def test_boomerang_detector_positives_and_all_astra_counterexamples() -> None:
     ])["boomerang"] is False
 
 
-# ── 5. Wiring: rds_status, doctor, and rds_cold_read (No Text Regex!) ────────
+# ── 5. Wiring: rds_status and doctor Boomerang Wiring ────────────────────────
 
-def test_status_doctor_and_cold_read_boomerang_wiring(tmp_path: Path) -> None:
+def test_status_and_doctor_boomerang_wiring(tmp_path: Path) -> None:
     proj = tmp_path / "boom_proj"
     (proj / "ledger").mkdir(parents=True)
     (proj / "GOAL.md").write_text("# Goal\nBreak OOD plateau.\n", encoding="utf-8")
@@ -509,16 +508,13 @@ def test_status_doctor_and_cold_read_boomerang_wiring(tmp_path: Path) -> None:
     assert st["stall"] is None
     assert not any("stall" in d.lower() or "boomerang" in d.lower() for d in st["top_defects"])
     assert any("ASYMMETRIC_PATIENCE_CHECK" in a and "NewLoop" in a for a in st["advisories"])
-    assert st["cold_read"] is not None
-    assert st["cold_read"]["signals"] == ["ASYMMETRIC_PATIENCE_CHECK"]
-    q_txt = st["cold_read"]["pi_questions"][0]
-    assert "LegacyAR" in q_txt and "NewLoop" in q_txt and "有效证伪" in q_txt and "分别在什么条件下停止" in q_txt
+    assert st["cold_read"] is None
 
     retro = dict((k, (s, d)) for k, s, d in doctor.run_project_retro(proj))
     assert retro["stall"][0] == "OK"
     assert retro["boomerang"][0] == "INFO" and "ASYMMETRIC_PATIENCE_CHECK" in retro["boomerang"][1]
 
-    # 2. Dual stall + boomerang (F, F, C(OOM), F): cold_read prioritizes ASYMMETRIC_PATIENCE_CHECK over generic STACKING_OR_STALL
+    # 2. Dual stall + boomerang (F, F, C(OOM), F): stall flags WARN and boomerang reports INFO
     oom_rows = [
         {"id": "r1", "family": "LegacyAR", "metric": 0.800},
         {"id": "r2", "family": "LegacyAR", "metric": 0.802},
@@ -530,14 +526,6 @@ def test_status_doctor_and_cold_read_boomerang_wiring(tmp_path: Path) -> None:
     )
     st_oom = rds_status.collect_status(proj)
     assert st_oom["stall"] and st_oom["stall"]["flagged"] is True and st_oom["stall"]["boomerang"] is True
-    assert st_oom["cold_read"]["signals"] == ["ASYMMETRIC_PATIENCE_CHECK"]
+    assert st_oom["cold_read"] is None
     retro_oom = dict((k, (s, d)) for k, s, d in doctor.run_project_retro(proj))
     assert retro_oom["stall"][0] == "WARN" and retro_oom["boomerang"][0] == "INFO"
-
-    # 3. P2 cut verification: NO PREMATURE_RETREAT text regex in rds_cold_read!
-    for benign_txt in (
-        "先回旧架构做个对照复测，确认刚才的数据切分无误。",
-        "Returning to legacy baseline to restore production benchmark.",
-    ):
-        det = rds_cold_read.detect_tunnel_vision(proj, prompt=benign_txt)
-        assert det["triggered"] is False and det["signals"] == []

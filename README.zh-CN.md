@@ -26,7 +26,7 @@ RDS 挂在 Claude Code、Codex、Antigravity、Cursor 等命令行 agent 后面�
 
 1. **低摩擦、不添负担：** 日常直接跟 AI 聊天即可，人需要维护的项目文件压在 3 个（`GOAL.md`、`BELIEFS.md`、`RESULTS.json`），命令行收敛在 6 个核心动词（`status`、`frontier`、`ask`、`verify`、`review`、`ops`），后台钩子完全可选。
 2. **少盯工程杂活：** 派代理改代码前自动锁住测试文件；开训练前查本地和远程 SSH 显卡，用排队租约防止撞卡；自动控制本地系统盘 scratch 在 5 GB 以内。
-3. **少重复造轮子、少踩显而易见的坑：** 动笔加新模块前，可用 `rds frontier align` 拉一遍近一年真实论文和本地笔记（带 ID 校验，不胡编文献）；卡顿或分支发散时，系统也会顺带给出 1–2 条参考思考角度（`rds review --mode challenge`）。
+3. **少重复造轮子、少踩显而易见的坑：** 动笔加新模块前，可用 `rds frontier align` 拉一遍近一年真实论文和本地笔记（带 ID 校验，不胡编文献）；需要第二视角时，用隔离盲评（`rds review`）或独立提问（`rds ask`）在不带聊天包袱的前提下挑刺。
 4. **烧卡和投稿前先跑不花 token 的硬检查：** 用本地 Python 脚本直接查数值漂移、引文真伪、矢量图印刷字号和 LaTeX 溢边，把低级问题拦在花算力和审稿之前。
 
 ## 日常怎么用
@@ -38,7 +38,7 @@ RDS 挂在 Claude Code、Codex、Antigravity、Cursor 等命令行 agent 后面�
 | 看多条线进度 | `rds status --ai` 读取统一状态，提示台账过期或实验停滞 | 台账滞后检查 + 大白话与 A/B 选项核验（`rds plain`） |
 | 评估新想法或新损失 | `rds frontier align` 检索近期论文、拆出前人局限并核对本地笔记 | 论文 ID 白名单校验 + 防重复检查 |
 | 派代理写代码或跑卡 | `rds ask` 锁测试哈希隔离改码；`rds resources preflight` 协调本地/SSH 多卡 | `(host, gpu)` 防撞卡租约 + scratch 上限（`<= 5 GB`）+ 超时看门狗 |
-| 写稿、润色与封板 | 首屏 Pitch 检查、证据与文风分流、盲评对照，以及可选的冷眼参考提示（`rds review`） | `rds verify`（引文、数值溯源、锁事实润色比对、版面检查） |
+| 写稿、润色与封板 | 首屏 Pitch 检查、证据与文风分流，以及盲评对照（`rds review`） | `rds verify`（引文、数值溯源、锁事实润色比对、版面检查） |
 | 做投稿图表 | HTML/SVG 与 Matplotlib 混合出图（`rds fig compose`）及图文一致核查（`rds fig joint`） | 纯矢量真实印刷字号底线、双盲匿名与数据同步 |
 
 也可以随时在终端或 CI 里直接敲（`rds setup` 后任意目录可用）：
@@ -47,7 +47,7 @@ RDS 挂在 Claude Code、Codex、Antigravity、Cursor 等命令行 agent 后面�
 rds status --ai                                              # 10 秒看清项目状态
 rds frontier align "recurrent latent reasoning"              # 查近期相关论文与前人局限
 rds verify paper/ --stage language --code src/ --with-paper  # 一键跑完数值、叙事、版面与代码检查
-rds review --mode challenge                                  # 可选：跳过历史上下文，换个角度审视当前方案
+rds doctor --hygiene                                         # 0-token 借口注释、规则膨胀与孤儿脚本体检
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf
 rds quota --sync-models                                      # 预览模型族自动刷新升级（加 --apply 原子写回）
 rds ops install-cli                                          # 安装或刷新 ~/.local/bin/rds 全局命令
@@ -81,7 +81,7 @@ rds init path/to/your-project --mode probe   # 模式：probe | paper | program
 rds doctor --env --no-tasks
 ```
 
-环境前提、多后端路由（`codex` / `claude` / `openai-http` / `magpie`）、旧项目迁移（`rds migrate`）及可选钩子说明见 [DEPLOY.md](DEPLOY.md)。
+环境前提、多后端路由（`codex` / `claude` / `openai-http` / `magpie`）、版本升级及可选钩子说明见 [DEPLOY.md](DEPLOY.md)。
 
 ## 核心设计原则
 
@@ -93,8 +93,6 @@ rds doctor --env --no-tasks
 三层目录边界（`scripts/`、`skills/`、`extras/`）、CI 体积预算（单文件 `<= 1,000` 行、零历史例外）与完整命令表见 [CHARTER.md](CHARTER.md)。
 
 ## 推荐搭配的开源工具
-
-RDS 可按需搭配以下三个开源工具（均非必需）：
 
 - **[Proofline](https://github.com/kongtou20070406/proofline)** — 零 GPU PyTorch Roofline 分析工具，在 `reference/` 与 `engine/` 之间给出 Z3 + Lean 4 时延下界检查。
 - **[Obelisk](https://github.com/tommy0103/obelisk)** — 本地 SQLite 历史会话索引，跨会话或上下文压缩后快速查回原始记录。

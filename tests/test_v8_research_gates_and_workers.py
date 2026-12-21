@@ -1,4 +1,4 @@
-"""Positive & negative mutation tests for RDS v8 formal checks, program/shortcut/knowledge, dispatch, and pi_flow."""
+"""Positive & negative mutation tests for RDS v8 formal checks, program/shortcut/knowledge, and harness split."""
 
 from __future__ import annotations
 
@@ -20,9 +20,7 @@ import dispatch_gpt  # noqa: E402
 import doctor  # noqa: E402
 import formal_check  # noqa: E402
 import knowledge  # noqa: E402
-import pi_flow  # noqa: E402
 import program  # noqa: E402
-import rds_migrate  # noqa: E402
 import rds_resources  # noqa: E402
 import rds_status  # noqa: E402
 import sessions  # noqa: E402
@@ -130,7 +128,7 @@ def test_program_dag_handoff_tamper_shortcut_stall_and_knowledge(tmp_path):
     assert len(knowledge.search([kfile], "nonlinear rollout")) == 1
 
 
-def test_sessions_status_dispatch_and_pi_flow_inject_taste(tmp_path):
+def test_sessions_and_status_surface_pulse(tmp_path):
     # Parallel session scope conflict detection
     assert sessions.claim(tmp_path, "s1", scopes=["src/a.py"], gpu="gpu0")["ok"] is True
     conflict = sessions.claim(tmp_path, "s2", scopes=["src/a.py"], gpu="gpu0")
@@ -142,20 +140,6 @@ def test_sessions_status_dispatch_and_pi_flow_inject_taste(tmp_path):
     (tmp_path / "BELIEFS.md").write_text("- 当前主攻：检验零残差对消\n", encoding="utf-8")
     st = rds_status.collect_status(tmp_path)
     assert "零残差对消" in st["surface"]["beliefs"]
-
-    # Dispatch worker & pi_flow both inject primary-source Scientific Taste into prompts
-    captured_prompts: list[str] = []
-
-    def fake_pi_runner(cmd, **kw):
-        captured_prompts.append(kw.get("input") or " ".join(str(c) for c in cmd))
-        ev = json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Audit finding: checked."}]}})
-        return subprocess.CompletedProcess(cmd, 0, stdout=ev + "\n", stderr="")
-
-    target = tmp_path / "mod.py"
-    target.write_text("def f(x): return x\n", encoding="utf-8")
-    res = pi_flow.flow_map([target], prompt="Audit mod.py", out_dir=tmp_path / "map_out", runner=fake_pi_runner)
-    assert res["ok"] is True
-    assert any("David Hilbert" in p or "Feynman" in p for p in captured_prompts)
 
 
 def test_four_state_calibration_run_spec_and_live_goal_split(tmp_path):
@@ -202,7 +186,7 @@ def test_four_state_calibration_run_spec_and_live_goal_split(tmp_path):
     spec_f.write_text(spec_f.read_text(encoding="utf-8").replace("0.90", "0.50"), encoding="utf-8")
     assert program.verify_run_spec(run_dir)["ok"] is False
 
-    # 4. Live GOAL.md split via pi_flow.flow_split (mock runner returns structured leaves)
+    # 4. Live GOAL.md split via rds_harness.spawn (mock runner returns structured leaves)
     goal_md = tmp_path / "GOAL.md"
     goal_md.write_text("# North Star\nBuild a time-homogeneous recurrent reasoning kernel.\n", encoding="utf-8")
 
@@ -215,7 +199,7 @@ def test_four_state_calibration_run_spec_and_live_goal_split(tmp_path):
         return subprocess.CompletedProcess(cmd, 0, stdout=ev + "\n", stderr="")
 
     sp = program.split_goal_or_proposition(goal_md, out_dir=tmp_path / "split_out", execute_pi=True, runner=fake_split_runner)
-    assert sp["ok"] is True and sp["mode"] == "pi_flow"
+    assert sp["ok"] is True and sp["mode"] == "harness"
     assert sp["proposal"]["leaves"][0]["id"] == "L1"
     assert (tmp_path / "split_out" / "split_proposal.json").is_file()
 
@@ -299,25 +283,6 @@ def test_doctor_retro_status_stall_and_legacy_project_migration(tmp_path):
     assert retro_rows["goal"][0] == "WARN"
     assert retro_rows["records"][0] == "WARN"
     assert retro_rows["stall"][0] == "WARN"
-
-    # 3. rds migrate --report-json inspects read-only, then --apply upgrades safely without touching GOAL.md or cards/
-    goal_before = (tmp_path / "GOAL.md").read_text(encoding="utf-8")
-    plan = rds_migrate.inspect_project(tmp_path)
-    assert plan["ok"] is True and plan["needs_apply"] is True and len(plan["legacy_statuses"]) == 2
-    assert len(plan["goal_gate_lines"]) == 1
-
-    applied = rds_migrate.apply_migration(tmp_path)
-    assert applied["ok"] is True and applied["migrated_propositions"] == 2
-    assert applied["goal_touched"] is False and (tmp_path / "GOAL.md").read_text(encoding="utf-8") == goal_before
-    assert (tmp_path / "cards" / "001_old.md").is_file()
-    assert Path(applied["backup_dir"]).is_dir()
-
-    migrated_prog = json.loads((tmp_path / "program.json").read_text(encoding="utf-8"))
-    by_id = {p["id"]: p for p in migrated_prog["propositions"]}
-    assert by_id["P1"]["status"] == "confirmed"
-    assert by_id["P2"]["status"] == "unproven" and by_id["P2"]["unproven_reason"] == "legacy_partial"
-    brief = json.loads((tmp_path / ".agents" / "brief.json").read_text(encoding="utf-8"))
-    assert brief["rds_schema"] == "v8.1" and brief["experiment_record"] == "run_spec" and brief["efficiency_gate"]["max_floor_ratio"] == 3.0
 
 
 def test_windows_vram_guard_fraction_and_static_ast_check(tmp_path):

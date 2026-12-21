@@ -32,7 +32,6 @@ import paper_gate  # noqa: E402
 import paper_narrative_checks as pnc  # noqa: E402
 import program  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_cold_read  # noqa: E402
 import rds_compute_fleet as cf  # noqa: E402
 import rds_frontier  # noqa: E402
 import rds_frontier_align as fa  # noqa: E402
@@ -99,15 +98,6 @@ def test_batch1_verify_layout_bindings_offline_ask_and_doctor(tmp_path: Path, mo
     assert rc_c7 == 1
     out_c7 = json.loads(capsys.readouterr().out)
     assert any("Algebraic CI contradiction" in e for e in out_c7["errors"])
-
-    # D1 + D5: `rds_cold_read --offline` guarantees 0 LLM calls even with mock HTTP creds; negation/beta do not false-fire
-    llm_calls = {"n": 0}
-    monkeypatch.setattr(rds_profile, "openai_http_credentials", lambda: ("fake-key", "http://127.0.0.1:9", "m"))
-    monkeypatch.setattr(fw, "_call_llm_text", lambda *a, **k: (llm_calls.__setitem__("n", llm_calls["n"] + 1) or ("{}", "")))
-    res_off = rds_cold_read.run_cold_read_challenge(tmp_path, proposal="stack another gate", allow_network=False, offline=True)
-    assert llm_calls["n"] == 0 and res_off["used_fallback"] is True
-    assert rds_cold_read.detect_tunnel_vision(tmp_path, prompt="Please do not stack another gate.")["triggered"] is False
-    assert rds_cold_read.detect_tunnel_vision(tmp_path, prompt="Training plateau with beta=0.9999.")["triggered"] is False
 
     # C9 + C11: readability 10-year short caption vs 3pt 3-letter labels, layout `^` preservation, `\(x\)` math soup
     assert layout_audit._normalize_prose("$x^2$") != layout_audit._normalize_prose("$x 2$")

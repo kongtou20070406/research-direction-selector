@@ -5,7 +5,7 @@ description: Vet ML/AI research proposals, model architectures, loss functions, 
 
 # Pre-Code Research Gate
 
-Define hypothesis, error regime, and falsification threshold before compute. Keep `GOAL.md` gate-free. Run `rds status --ai`, `rds verify --json`, `rds review --mode code-audit`, `rds program`, `rds ask`/`flow`, and `rds sync` silently (prompt only on `upgrade_reinit.requires_human`).
+Define hypothesis, error regime, and falsification threshold before compute. Keep `GOAL.md` gate-free. Run `rds status --ai`, `rds verify --json`, `rds review --mode code-audit`, `rds program`, `rds ask`/`swarm`, and `rds sync` silently (prompt only on `upgrade_reinit.requires_human`).
 
 ## Epistemic Split & Calibration
 

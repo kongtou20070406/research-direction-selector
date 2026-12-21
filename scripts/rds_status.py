@@ -19,10 +19,9 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import rds_cold_read  # noqa: E402
+from doctor import find_goal_gate_lines, read_jsonl_tail  # noqa: E402
 import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
-import rds_migrate  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
 
@@ -289,21 +288,16 @@ def _scan_recent_run_states(root: Path, *, max_runs: int = 5, max_scan_entries: 
     return out
 
 
+_SHELL_UNSAFE_RE = re.compile(r'[\s&()^|<>;"\'`]')
+
+
+def _quote_cmd_path(path: Path | str) -> str:
+    s = str(path)
+    return '"' + s.replace('"', '\\"') + '"' if _SHELL_UNSAFE_RE.search(s) else s
+
+
 def _read_jsonl(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    rows: list[dict] = []
-    for ln in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            obj = json.loads(ln)
-            if isinstance(obj, dict):
-                rows.append(obj)
-        except ValueError:
-            continue
-    return rows
+    return read_jsonl_tail(path)[0]
 
 
 def collect_status(target: Path | None = None, *, vault: Path | None = None, include_all: bool = False) -> dict:
@@ -341,7 +335,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         if not chk["ok"]:
             defects.append(f"program.json invalid: {chk['errors'][0]}")
         if roll["legacy_statuses"]:
-            advisories.append(f"{len(roll['legacy_statuses'])} legacy status(es) in program.json; run `rds migrate {root} --report-json`")
+            advisories.append(f"{len(roll['legacy_statuses'])} legacy status(es) in program.json; run `rds program check {_quote_cmd_path(prog_path)}`")
         try:
             align = prog_mod.align_program(prog_path, runs_dir=root / "runs")
             for adv in (align.get("advisories") or []):
@@ -361,7 +355,10 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
     ledger_path = root / "ledger" / "experiments.jsonl"
     if ledger_path.is_file():
         dsp = _load_gate_mod("data_shortcut_probe")
-        stall_info = dsp.check_stall_history(_read_jsonl(ledger_path))
+        lrows, ledger_trunc = read_jsonl_tail(ledger_path)
+        if ledger_trunc:
+            advisories.append("LEDGER_SCAN_TRUNCATED: ledger/experiments.jsonl exceeded 2 MiB / 2,000-line bound; stall check scanned newest tail only")
+        stall_info = dsp.check_stall_history(lrows)
         if stall_info.get("flagged"):
             defects.append(f"Tuning stall detected on `{stall_info['family']}` (span={stall_info['span']}, runs={stall_info['run']})")
         if stall_info.get("boomerang"):
@@ -371,7 +368,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
 
     if goal_path.is_file():
         gtxt = goal_path.read_text(encoding="utf-8-sig", errors="replace")
-        if rds_migrate.find_goal_gate_lines(gtxt):
+        if find_goal_gate_lines(gtxt):
             advisories.append("GOAL.md mixes process gates with scientific north star; keep gates in RDS interlocks/calibrators")
 
     if panel:
@@ -381,14 +378,15 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             p_mt = Path(ws["latest_panel"]).stat().st_mtime_ns if ws.get("latest_panel") and Path(ws["latest_panel"]).is_file() else 0
             a_mt = Path(ws["latest_advisor"]).stat().st_mtime_ns if ws.get("latest_advisor") and Path(ws["latest_advisor"]).is_file() else 0
             if a_mt < p_mt:
-                advisories.append(f"ADVISOR_RECOMMENDED: patch accumulation detected; run `rds review {pdir or root} --mode advisor --compact`")
+                advisories.append(f"ADVISOR_RECOMMENDED: patch accumulation detected; run `rds review {_quote_cmd_path(pdir or root)} --mode advisor --compact`")
 
+    q_prog, q_pdir, q_root, q_target, q_goal = _quote_cmd_path(prog_path), (_quote_cmd_path(pdir) if pdir else ""), _quote_cmd_path(root), _quote_cmd_path(pdir or root), _quote_cmd_path(goal_path)
     if stall_info.get("flagged") and prog_path.is_file():
         leaves = (prog_summary or {}).get("ready_leaves") or []
         target_prop = leaves[0] if leaves else ""
-        next_cmd = f"rds program split {prog_path}" + (f" --id {target_prop}" if target_prop else "") + " --out-dir scratch/split"
+        next_cmd = f"rds program split {q_prog}" + (f" --id {target_prop}" if target_prop else "") + " --out-dir scratch/split"
     elif pdir and not pitch:
-        next_cmd = f"rds pitch {pdir}"
+        next_cmd = f"rds pitch {q_pdir}"
     elif panel:
         triage = panel.get("triage") if isinstance(panel.get("triage"), dict) else {}
         gate = triage.get("recommended_gate")
@@ -396,19 +394,19 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         if gate == "return_to_experiment_loop" and ev_cnt > 0:
             defects.append(f"Gate 2 open: {ev_cnt} fatal/major [EVIDENCE] blocker(s)")
             requires_human = True
-            next_cmd = f"rds flow falsify {pdir or root}"
+            next_cmd = f"rds program split {q_prog} --out-dir scratch/split" if prog_path.is_file() else f'rds ask --repo {q_root} "falsify evidence blocker"'
         elif ws.get("polish_snapshot"):
-            next_cmd = f"rds polish-check {pdir or root} --compare --json"
+            next_cmd = f"rds polish-check {q_target} --compare --json"
         else:
-            next_cmd = f"rds gate {pdir or root} --milestone --no-sorry"
+            next_cmd = f"rds gate {q_target} --milestone --no-sorry"
     elif pdir:
-        next_cmd = f"rds gate {pdir} --milestone --no-sorry"
+        next_cmd = f"rds gate {q_pdir} --milestone --no-sorry"
     elif prog_summary and prog_summary["unproven"]:
-        next_cmd = f"rds program rollup {prog_path}"
+        next_cmd = f"rds program rollup {q_prog}"
     elif prog_summary and prog_summary["ready_leaves"]:
-        next_cmd = f"rds program split {prog_path} --id {prog_summary['ready_leaves'][0]} --out-dir scratch/split"
+        next_cmd = f"rds program split {q_prog} --id {prog_summary['ready_leaves'][0]} --out-dir scratch/split"
     elif goal_path.is_file() and not prog_path.is_file():
-        next_cmd = f"rds program split {goal_path} --out-dir scratch/split"
+        next_cmd = f"rds program split {q_goal} --out-dir scratch/split"
     else:
         next_cmd = "rds formal --mode solve"
 
@@ -443,7 +441,6 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             f"RDS upgrade ({upg['reason']}): guide researcher through delta re-init (`{upg['apply_cmd']}`)",
         )
 
-    cold_read_summary = rds_cold_read.summarize_for_status(root, advisories=advisories, stall_info=stall_info)
     return {
         "project_root": str(root),
         "paper_dir": str(pdir) if pdir else None,
@@ -456,7 +453,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         "program": prog_summary,
         "recent_runs": run_scan["recent_runs"],
         "stall": stall_info if stall_info.get("flagged") else None,
-        "cold_read": cold_read_summary,
+        "cold_read": None,
         "gates": {
             "pitch_ready": bool((pitch or {}).get("pitch", {}).get("ready_to_draft")) if pitch else None,
             "review_score_6": (panel or {}).get("consensus_score_6"),
@@ -530,8 +527,6 @@ def main(argv: list[str] | None = None) -> int:
         print("Defects : " + "; ".join(st["top_defects"]))
     if st["advisories"]:
         print("Hints   : " + "; ".join(st["advisories"]))
-    if st.get("cold_read") and st["cold_read"].get("pi_questions"):
-        print("PI Ask  : " + " | ".join(st["cold_read"]["pi_questions"]))
     print(f"Next    : {st['next_cmd']}  (requires_human={st['requires_human']})")
     return 0
 

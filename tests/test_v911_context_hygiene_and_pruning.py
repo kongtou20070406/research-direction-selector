@@ -344,3 +344,41 @@ def test_live_rds_repo_hygiene_and_v911_contracts() -> None:
     for rel in ("AGENTS.md", "CHARTER.md", "skills/research-gate/references/workflow-evolution-rules.md"):
         txt = (ROOT / rel).read_text(encoding="utf-8-sig")
         assert "rds doctor --hygiene" in txt, f"Missing `rds doctor --hygiene` pointer in {rel}"
+
+
+def test_v920_minimal_substrate_subtraction() -> None:
+    deleted_19 = (
+        "scripts/rds_peer.py",
+        "scripts/rds_peer_store.py",
+        "scripts/rds_peer_mcp.py",
+        "scripts/rds_peer_worker.py",
+        "extras/ops/pi_flow.py",
+        "scripts/rds_repo_audit.py",
+        "scripts/rds_repo_pack.py",
+        "scripts/rds_repo_pyarg.py",
+        "scripts/rds_repo_pyast.py",
+        "scripts/rds_repo_pysec.py",
+        "scripts/rds_repo_pyunp.py",
+        "scripts/rds_repo_scrub.py",
+        "scripts/rds_cold_read.py",
+        "extras/ops/proxy_probe.py",
+        "scripts/rds_eta.py",
+        "extras/collab/share.py",
+        "scripts/rds_migrate.py",
+        "skills/research-gate/scripts/colab_hub.py",
+        "skills/research-gate/scripts/command_center.py",
+    )
+    for rel in deleted_19:
+        assert not (ROOT / rel).exists(), f"Deleted v9.2.0 module still present: {rel}"
+
+    assert len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8-sig").splitlines()) <= 560
+    assert len((ROOT / "scripts" / "rds_taste.py").read_text(encoding="utf-8-sig").splitlines()) <= 300
+
+    m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+    m_mcp = re.search(
+        r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"',
+        (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"),
+    )
+    assert m_py and m_mcp
+    assert m_py.group(1) == "9.2.0"
+    assert m_mcp.group(1) == "9.2.0"

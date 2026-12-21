@@ -27,7 +27,6 @@ import manuscript_formal as mf  # noqa: E402
 import paper_gate as pg  # noqa: E402
 import plain_check as pc  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_cold_read  # noqa: E402
 import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
 import rds_hook_signals  # noqa: E402
@@ -601,7 +600,7 @@ def test_fix6_skill_router_fast_path_zero_duplicate_scans_and_budgets(tmp_path: 
         "import skill_router\n"
         f"c1, u1 = skill_router._build_hook_parts('好，去做吧', cwd=skill_router.Path({str(proj)!r}))\n"
         f"c2, u2 = skill_router._build_hook_parts('好，去做吧', cwd=skill_router.Path({str(proj)!r}), transcript_path=skill_router.Path({str(tr_hi)!r}))\n"
-        "heavy = [m for m in ('experience_brief', 'rds_frontier', 'rds_cold_read', 'rds_frontier_worker', 'urllib.request') if m in sys.modules]\n"
+        "heavy = [m for m in ('experience_brief', 'rds_frontier', 'rds_frontier_worker', 'urllib.request') if m in sys.modules]\n"
         "print(json.dumps({'c1': c1, 'u1': u1, 'c2': c2, 'u2': u2, 'heavy': heavy}))\n"
     )
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -651,8 +650,6 @@ def test_fix6_skill_router_fast_path_zero_duplicate_scans_and_budgets(tmp_path: 
     assert experience_brief._CONFIRM_RE is rds_hook_signals.CONFIRM_RE
     assert skill_router._COMPACT_RE is rds_hook_signals.COMPACT_RE
     assert experience_brief._COMPACT_RE is rds_hook_signals.COMPACT_RE
-    assert rds_cold_read._PATCHWORK_RE is rds_hook_signals.PATCHWORK_RE
-    assert rds_cold_read._STACKING_RE is rds_hook_signals.STACKING_RE
 
 
 def test_fix6_router_non_swallow_transcript_dedup_watch_invalidation_and_compact_fallback(
@@ -685,7 +682,7 @@ def test_fix6_router_non_swallow_transcript_dedup_watch_invalidation_and_compact
     out_fr = skill_router.build_hook_output("继续", cwd=proj, profile_path=prof_p, session_id=sid)
     assert "Test zero-residual fixed point" in out_fr, out_fr
 
-    # 2. Turn-1 stateful confirm establishes consumed watch_sig baseline; duplicate dedups; grown transcript triggers cold-read + watermark!
+    # 2. Turn-1 stateful confirm establishes consumed watch_sig baseline; duplicate dedups; grown transcript triggers watermark!
     proj_tr = tmp_path / "tr_proj"
     proj_tr.mkdir()
     (proj_tr / "GOAL.md").write_text("# Goal\nTranscript dedup check.\n", encoding="utf-8")
@@ -699,13 +696,11 @@ def test_fix6_router_non_swallow_transcript_dedup_watch_invalidation_and_compact
     # Duplicate delivery with unchanged transcript -> deduped cleanly on fast-path
     c_dup, u_dup = skill_router._build_hook_parts("继续", cwd=proj_tr, profile_path=prof_p, session_id=sid_tr, transcript_path=tr_p)
     assert c_dup == "" and u_dup == ""
-    # Assistant appends a patchwork trap AND crosses watermark -> repeated `"继续"` MUST trigger BOTH!
+    # Assistant crosses watermark -> repeated `"继续"` MUST trigger watermark!
     _t.sleep(0.02)
     with tr_p.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"role": "assistant", "content": "我们总结了 4 项独立原创学术发现，并且再叠一个第二互补骨干来做 patchwork 融合。"}) + "\n")
         fh.write(json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 410_000}) + "\n")
-    c2, u2 = skill_router._build_hook_parts("继续", cwd=proj_tr, profile_path=prof_p, session_id=sid_tr, transcript_path=tr_p)
-    assert "RDS Auto Tunnel-Vision Alert" in c2, c2
+    _c2, u2 = skill_router._build_hook_parts("继续", cwd=proj_tr, profile_path=prof_p, session_id=sid_tr, transcript_path=tr_p)
     assert "~410k / 384k" in u2, u2
 
     # 3. _watch_files_sig invalidates on GOAL.md, profile.json, and in-place cards/ edits;

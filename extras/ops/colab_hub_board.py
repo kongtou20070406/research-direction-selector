@@ -492,16 +492,8 @@ def _attach_impl(args, hub_dir, vault, *, valid_gpus, spawn_fn, now_fn):
 
 
 def _colab_proxy_tag() -> str:
-    """Return concise Mihomo Colab route tag (read-only, graceful no-op if unavailable)."""
-    try:
-        ops_dir = Path(__file__).resolve().parent
-        if str(ops_dir) not in sys.path:
-            sys.path.insert(0, str(ops_dir))
-        import proxy_probe  # noqa: E402
-
-        return proxy_probe.colab_route_tag()
-    except Exception:
-        return ""
+    """Return empty proxy route tag (optional proxy probe retired in v9.2.0)."""
+    return ""
 
 
 def print_status(state: dict, *, as_json: bool) -> None:

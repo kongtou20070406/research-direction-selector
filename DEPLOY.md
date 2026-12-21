@@ -1,6 +1,6 @@
 # Deployment & Setup Guide
 
-RDS v8 works standalone out of the box with zero mandatory background hooks. Use this guide when setting up a new machine, upgrading across RDS minor/major versions, migrating legacy projects, or enabling optional advisory hooks.
+RDS works standalone out of the box with zero mandatory background hooks. Use this guide when setting up a new machine, upgrading across RDS versions, onboarding a project, or enabling optional advisory hooks.
 
 ---
 
@@ -71,18 +71,16 @@ Validate anytime with:
 
 ```bash
 python <path/to/rds>/scripts/experience_brief.py --cwd <path/to/project>
-python <path/to/rds>/scripts/rds_migrate.py <path/to/project> --report-json
+python <path/to/rds>/scripts/doctor.py --hygiene --project <path/to/project>
 python <path/to/rds>/scripts/doctor.py --project <path/to/project> --retro --no-tasks
 python -B -m pytest -p no:cacheprovider -q tests
 ```
 
 ---
 
-## 4. Upgrading RDS & Migrating Legacy Projects
+## 4. Upgrading RDS
 
-### Upgrading an existing RDS installation (`v8.x -> v8.y`)
-
-Safe same-major minor updates auto-apply silently via `post-merge` hooks, `rds sync`, and `rds status` (preserving all custom profile settings with zero human nagging). Only major version jumps (`8.x -> 9.0`) or legacy profiles missing hardware/storage guardrails prompt once via `upgrade_reinit.requires_human`. To refresh manually:
+Safe same-major minor updates auto-apply silently via `post-merge` hooks, `rds sync`, and `rds status` (preserving all custom profile settings with zero human nagging). Only major version jumps or legacy profiles missing hardware/storage guardrails prompt once via `upgrade_reinit.requires_human`. To refresh manually:
 
 ```bash
 git pull --ff-only
@@ -90,19 +88,7 @@ pip install --no-deps --no-build-isolation -e .
 rds sync
 ```
 
-### Migrating an older project autonomously (paste to your Coding Agent)
-
-For legacy projects with old `proved`/`partial` statuses, workflow gates mixed into `GOAL.md`, or manual `cards/` markdown templates:
-
-```text
-Upgrade my existing research project at <path/to/project> to the latest RDS workflow (v8.9) safely:
-1. Run `rds migrate <path/to/project> --report-json` (read-only) to inspect legacy `program.json` statuses, `.agents/brief.json`, legacy `cards/`, and any workflow-gate lines mixed into `GOAL.md`.
-2. Summarize the findings in 3 short bullets and ask me once to confirm:
-   - Normalize legacy `program.json` statuses into strict four-state (`confirmed / falsified / unproven / out_of_domain`, mapping `partial -> unproven`) and enable the Proofline 3x pre-run efficiency loop (`>=15 min` runs)?
-   - Retire manual markdown experiment cards for new runs in favor of automatic SHA-256 `run_spec.sealed.json` (`rds program seal-run`), keeping existing `cards/` untouched as read-only history?
-   - If `GOAL.md` mixes process gates with the scientific north star, review those specific lines with me before editing `GOAL.md` (never auto-edit `GOAL.md`).
-3. After I confirm, run `rds migrate <path/to/project> --apply` (creates timestamped backups under `.agents/migration_backup/`), then verify with `rds doctor --project <path/to/project> --retro --no-tasks` and `rds status <path/to/project> --ai`.
-```
+To audit an existing project's `program.json`, `GOAL.md`, and workspace hygiene after an upgrade, run `rds program check` and `rds doctor --project <path/to/project> --retro --no-tasks`.
 
 ---
 

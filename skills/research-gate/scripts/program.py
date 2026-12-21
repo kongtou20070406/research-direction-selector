@@ -266,7 +266,7 @@ def check_program(path: Path, *, root: Path | None = None) -> dict:
         else:
             norm_st = normalize_status(raw_st)
             if raw_st in LEGACY_STATUS_MAP:
-                warnings.append(f"{pid}: legacy status {raw_st!r} (migrate to {norm_st!r} via `rds migrate`)")
+                warnings.append(f"{pid}: legacy status {raw_st!r} (normalize to {norm_st!r} in program.json)")
             raw_ev_field = pr.get("evidence")
             ev_items: list[str] = []
             if isinstance(raw_ev_field, list):
@@ -364,19 +364,11 @@ def calibrate_result(
 ) -> dict:
     """Non-blocking diagnostic calibrator mapping raw observations and sealed spec metadata to four-state outcomes."""
     return _cal.calibrate_result_impl(
-        met_pass_line=met_pass_line,
-        hit_falsify_line=hit_falsify_line,
-        in_target_domain=in_target_domain,
-        ci_crosses_zero=ci_crosses_zero,
-        underpowered=underpowered,
-        causal_probe_ran=causal_probe_ran,
-        baseline_compared=baseline_compared,
-        run_spec=run_spec,
-        verify_fn=verify_run_spec,
-        degraded_fallback=degraded_fallback,
-        degraded_from=degraded_from,
-        unmatched_stabilizers=unmatched_stabilizers,
-        stage=stage,
+        met_pass_line=met_pass_line, hit_falsify_line=hit_falsify_line, in_target_domain=in_target_domain,
+        ci_crosses_zero=ci_crosses_zero, underpowered=underpowered, causal_probe_ran=causal_probe_ran,
+        baseline_compared=baseline_compared, run_spec=run_spec, verify_fn=verify_run_spec,
+        degraded_fallback=degraded_fallback, degraded_from=degraded_from,
+        unmatched_stabilizers=unmatched_stabilizers, stage=stage,
     )
 
 
@@ -691,27 +683,67 @@ def align_program(
     }
 
 
-def _load_pi_flow():
-    pi_path = Path(__file__).resolve().parents[3] / "extras" / "ops" / "pi_flow.py"
-    spec = importlib.util.spec_from_file_location("_rds_pi_flow", pi_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def _load_rds_script(name: str):
+    scripts_dir = str(Path(__file__).resolve().parents[3] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    return __import__(name)
+
+
+def _run_harness_split(target: Path, *, prop_id: str, out_dir: Path, model: str, runner) -> dict:
+    import concurrent.futures
+    rh = _load_rds_script("rds_harness")
+    cwd = target.parent if target.is_file() else target
+    snippet = target.read_text(encoding="utf-8-sig", errors="replace")[:14_000] if target.is_file() else ""
+    try:
+        blk = _load_rds_script("rds_taste").build_taste_block(query=prop_id or target.name, project_root=cwd, compact=True)
+        taste = f"Active Scientific Taste Constitution (apply rigorously):\n{blk}\n\n" if blk else ""
+    except Exception:
+        taste = ""
+    if runner is not None:
+        eff_h, eff_m = "pi", model
+    else:
+        sel = rh.select_harness("auto", role="research", write_enabled=False, model=model)
+        eff_h, eff_m = sel.get("harness") or "pi", model or sel.get("model") or ""
+    focus = f"Proposition ID: {prop_id}\n" if prop_id else "Cold-start GOAL decomposition into tractable leaves.\n"
+    base_ctx = f"Target: {target}\n{focus}\nContent:\n{snippet}\n"
+    specs = [
+        ("mechanism-splitter", f"{taste}Decompose the target into minimal load-bearing sub-propositions (<=1 equation / <=5-min test each). Keep GOAL pure of workflow gates.\n{base_ctx}"),
+        ("boundary-auditor", f"{taste}Classify sub-problems by error regime (intrinsic_randomness vs underdetermined_or_nonsmooth vs depth_limited) and identify confounding metrics/shortcuts.\n{base_ctx}"),
+        ("rival-decomposer", f"{taste}Propose competing hypotheses and simplest matched baselines so each leaf has a crisp falsifier and four-state calibration criterion.\n{base_ctx}"),
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [(r, ex.submit(rh.spawn, eff_h, p, cwd=cwd, model=eff_m, role=r, timeout=300, runner=runner)) for r, p in specs]
+        workers = []
+        for r, fut in futs:
+            try: workers.append(fut.result())
+            except Exception as exc: workers.append({"role": r, "ok": False, "text": "", "error": f"{type(exc).__name__}: {exc}"})
+    if any(w.get("ok") for w in workers):
+        synth_prompt = (
+            f"{taste}Synthesize these 3 decomposition views into JSON with keys "
+            '{"parent": "<id or null>", "leaves": [{"id": "...", "statement": "...", "depends_on": [], "status": "open", "error_regime": "depth_limited|identifiability|randomness", "minimal_falsifier": "..."}]}. '
+            "Keep leaves minimal, orthogonal, and free of process gates.\n\n"
+            + "\n\n".join(f"### {w['role']} (ok={w['ok']})\n{(w.get('text') or '')[:4000]}" for w in workers)
+        )
+        try: synth = rh.spawn(eff_h, synth_prompt, cwd=cwd, model=eff_m, role="synthesizer", tools="read", timeout=300, runner=runner)
+        except Exception as exc: synth = {"role": "synthesizer", "ok": False, "text": "", "error": f"{type(exc).__name__}: {exc}"}
+    else:
+        synth = {"role": "synthesizer", "ok": False, "text": "", "error": "all specialist split workers failed"}
+    proposal = synth.get("json") if isinstance(synth.get("json"), dict) else {"parent": prop_id or None, "leaves": [], "raw_summary": synth.get("text", "")}
+    prop_file, md_file = out_dir / "split_proposal.json", out_dir / "split_summary.md"
+    prop_file.write_text(json.dumps(proposal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md_file.write_text(synth.get("text") or "", encoding="utf-8")
+    res = {"flow": "split", "harness": eff_h, "ok": any(w.get("ok") for w in workers) and bool(synth.get("ok")), "workers": workers, "synthesis": synth, "proposal": proposal, "files": [str(prop_file), str(md_file)]}
+    (out_dir / "split_result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return res
 
 
 def split_goal_or_proposition(
-    target: Path,
-    *,
-    prop_id: str = "",
-    out_dir: Path,
-    execute_pi: bool = False,
-    model: str = "",
-    runner=None,
+    target: Path, *, prop_id: str = "", out_dir: Path, execute_pi: bool = False, model: str = "", runner=None,
 ) -> dict:
     """Split a GOAL.md (cold start) or stalled proposition in program.json into minimal falsifiable leaves.
 
-    When `execute_pi=True` (or a custom `runner` is supplied), invokes `pi_flow.flow_split` across
+    When `execute_pi=True` (or a custom `runner` is supplied), invokes `rds_harness.spawn` across
     3 read-only specialist angles (mechanism, boundary/confounder, rival hypothesis) and writes a
     machine-mergeable `split_proposal.json`.
     """
@@ -729,9 +761,7 @@ def split_goal_or_proposition(
             target_stmt = str(prop.get("statement") or prop.get("title") or prop.get("claim") or "")
             target_status = normalize_status(prop.get("status"))
         else:
-            target_label = "NORTH_STAR"
-            target_stmt = extract_north_star_text(data)
-            target_status = "open"
+            target_label, target_stmt, target_status = "NORTH_STAR", extract_north_star_text(data), "open"
     else:
         raw_goal = target.read_text(encoding="utf-8-sig", errors="replace")
         target_label = prop_id or "GOAL"
@@ -740,9 +770,8 @@ def split_goal_or_proposition(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     if execute_pi or runner is not None:
-        pf = _load_pi_flow()
-        res = pf.flow_split(target, prop_id=prop_id, out_dir=out_dir, model=model, runner=runner)
-        return {"ok": bool(res.get("ok")), "mode": "pi_flow", "id": target_label, "out_dir": str(out_dir), "proposal": res.get("proposal"), "files": res.get("files", [])}
+        res = _run_harness_split(target, prop_id=prop_id, out_dir=out_dir, model=model, runner=runner)
+        return {"ok": bool(res.get("ok")), "mode": "harness", "harness": res.get("harness"), "id": target_label, "out_dir": str(out_dir), "proposal": res.get("proposal"), "files": res.get("files", [])}
 
     angles = [
         ("01_mechanism.md", "Angle 1: Minimal Load-Bearing Mechanism", "Strip to 1 scalar / 1 equation; isolate the smallest sub-proposition testable in <=5 min."),
@@ -848,85 +877,55 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p_chk = sub.add_parser("check")
-    p_chk.add_argument("program", type=Path)
-    p_chk.add_argument("--root", type=Path, default=None)
-
-    p_rol = sub.add_parser("rollup")
-    p_rol.add_argument("program", type=Path)
+    p_chk = sub.add_parser("check"); p_chk.add_argument("program", type=Path); p_chk.add_argument("--root", type=Path, default=None)
+    p_rol = sub.add_parser("rollup"); p_rol.add_argument("program", type=Path)
 
     p_spl = sub.add_parser("split")
     p_spl.add_argument("target", type=Path, help="GOAL.md (cold start) or program.json")
     p_spl.add_argument("--id", default="", help="Optional proposition id inside program.json")
     p_spl.add_argument("--out-dir", type=Path, required=True)
-    p_spl.add_argument("--execute-pi", action="store_true", help="Run 3-angle parallel pi_flow split")
+    p_spl.add_argument("--execute-pi", action="store_true", help="Run 3-angle parallel harness split")
     p_spl.add_argument("--model", default="")
 
-    p_dec = sub.add_parser("decompose")
-    p_dec.add_argument("program", type=Path)
-    p_dec.add_argument("--id", required=True)
-    p_dec.add_argument("--out-dir", type=Path, required=True)
-    p_dec.add_argument("--execute-pi", action="store_true")
-    p_dec.add_argument("--model", default="")
+    p_dec = sub.add_parser("decompose"); p_dec.add_argument("program", type=Path); p_dec.add_argument("--id", required=True)
+    p_dec.add_argument("--out-dir", type=Path, required=True); p_dec.add_argument("--execute-pi", action="store_true"); p_dec.add_argument("--model", default="")
 
     p_seal = sub.add_parser("seal-run")
-    p_seal.add_argument("--out-dir", type=Path, required=True)
-    p_seal.add_argument("--run-id", required=True)
-    p_seal.add_argument("--proposition", required=True)
-    p_seal.add_argument("--pass-line", required=True)
-    p_seal.add_argument("--falsify-line", required=True)
-    p_seal.add_argument("--command", default="")
-    p_seal.add_argument("--repo-root", type=Path, default=None)
-    p_seal.add_argument("--proofline-ratio", type=float, default=None)
-    p_seal.add_argument("--eval-file", action="append", type=Path, default=[], help="Evaluation script(s) hashed into sealed eval_hash")
-    p_seal.add_argument("--goal-link", default="", help="GOAL.md criterion/clause this run directly advances")
-    p_seal.add_argument("--intent", choices=VALID_RUN_INTENTS, default="ceiling_lift", help="Run intent: ceiling_lift, diagnostic, or defensive_fix")
-    p_seal.add_argument("--expected-lift", default="", help="What advances GOAL.md if this run passes 100%")
-    p_seal.add_argument("--degraded-from", default="", help="Intended target/paradigm when run falls back to a legacy boundary")
-    p_seal.add_argument("--stage", choices=VALID_EVAL_STAGES, default="", help="Evaluation stage: mechanism_isolation or system_integration")
+    for flg, kw in (
+        ("--out-dir", {"type": Path, "required": True}), ("--run-id", {"required": True}), ("--proposition", {"required": True}),
+        ("--pass-line", {"required": True}), ("--falsify-line", {"required": True}), ("--command", {"default": ""}),
+        ("--repo-root", {"type": Path, "default": None}), ("--proofline-ratio", {"type": float, "default": None}),
+        ("--eval-file", {"action": "append", "type": Path, "default": [], "help": "Evaluation script(s) hashed into sealed eval_hash"}),
+        ("--goal-link", {"default": "", "help": "GOAL.md criterion/clause this run directly advances"}),
+        ("--intent", {"choices": VALID_RUN_INTENTS, "default": "ceiling_lift", "help": "Run intent: ceiling_lift, diagnostic, or defensive_fix"}),
+        ("--expected-lift", {"default": "", "help": "What advances GOAL.md if this run passes 100%"}),
+        ("--degraded-from", {"default": "", "help": "Intended target/paradigm when run falls back to a legacy boundary"}),
+        ("--stage", {"choices": VALID_EVAL_STAGES, "default": "", "help": "Evaluation stage: mechanism_isolation or system_integration"}),
+    ):
+        p_seal.add_argument(flg, **kw)
 
     p_align = sub.add_parser("align", help="Check north-star alignment, detect proxy drift, and surface formal Goal Revision Proposals.")
-    p_align.add_argument("program", type=Path)
-    p_align.add_argument("--goal", type=Path, default=None)
-    p_align.add_argument("--runs-dir", type=Path, default=None)
-    p_align.add_argument("--drift-window", type=int, default=2)
-
-    p_vrun = sub.add_parser("verify-run")
-    p_vrun.add_argument("target", type=Path)
+    p_align.add_argument("program", type=Path); p_align.add_argument("--goal", type=Path, default=None)
+    p_align.add_argument("--runs-dir", type=Path, default=None); p_align.add_argument("--drift-window", type=int, default=2)
+    p_vrun = sub.add_parser("verify-run"); p_vrun.add_argument("target", type=Path)
 
     p_cal = sub.add_parser("calibrate")
     p_cal.add_argument("--met-pass-line", choices=("true", "false", "unknown"), default="unknown")
-    p_cal.add_argument("--hit-falsify-line", action="store_true")
-    p_cal.add_argument("--out-of-domain", action="store_true")
-    p_cal.add_argument("--ci-crosses-zero", action="store_true")
-    p_cal.add_argument("--underpowered", action="store_true")
-    p_cal.add_argument("--no-causal-probe", action="store_true")
-    p_cal.add_argument("--no-baseline", action="store_true")
+    for flg in ("--hit-falsify-line", "--out-of-domain", "--ci-crosses-zero", "--underpowered", "--no-causal-probe", "--no-baseline", "--degraded-fallback", "--unmatched-stabilizers"):
+        p_cal.add_argument(flg, action="store_true")
     p_cal.add_argument("--run-spec", type=Path, default=None, help="Optional sealed run_spec.sealed.json (or run dir)")
-    p_cal.add_argument("--degraded-fallback", action="store_true", help="Mark execution as degraded fallback to legacy boundary")
     p_cal.add_argument("--degraded-from", default="", help="Intended target/paradigm when execution degraded")
-    p_cal.add_argument("--unmatched-stabilizers", action="store_true", help="Unrelated stabilizers differed across comparison")
     p_cal.add_argument("--stage", choices=VALID_EVAL_STAGES, default="", help="Evaluation stage: mechanism_isolation or system_integration")
 
-    p_frz = sub.add_parser("freeze")
-    p_frz.add_argument("plan", type=Path)
-    p_frz.add_argument("--out", type=Path, required=True)
-
-    p_ver = sub.add_parser("verify")
-    p_ver.add_argument("frozen", type=Path)
-
-    p_pa = sub.add_parser("prior-art")
-    p_pa.add_argument("card", type=Path)
+    p_frz = sub.add_parser("freeze"); p_frz.add_argument("plan", type=Path); p_frz.add_argument("--out", type=Path, required=True)
+    p_ver = sub.add_parser("verify"); p_ver.add_argument("frozen", type=Path)
+    p_pa = sub.add_parser("prior-art"); p_pa.add_argument("card", type=Path)
 
     args = ap.parse_args(raw)
-    if args.cmd == "check":
-        res = check_program(args.program, root=args.root)
-    elif args.cmd == "rollup":
-        res = {"ok": True, **rollup_propositions(load(args.program))}
-    elif args.cmd == "split":
-        res = split_goal_or_proposition(args.target, prop_id=args.id, out_dir=args.out_dir, execute_pi=args.execute_pi, model=args.model)
-    elif args.cmd == "decompose":
-        res = decompose_proposition(args.program, args.id, args.out_dir, execute_pi=args.execute_pi, model=args.model)
+    if args.cmd == "check": res = check_program(args.program, root=args.root)
+    elif args.cmd == "rollup": res = {"ok": True, **rollup_propositions(load(args.program))}
+    elif args.cmd == "split": res = split_goal_or_proposition(args.target, prop_id=args.id, out_dir=args.out_dir, execute_pi=args.execute_pi, model=args.model)
+    elif args.cmd == "decompose": res = decompose_proposition(args.program, args.id, args.out_dir, execute_pi=args.execute_pi, model=args.model)
     elif args.cmd == "seal-run":
         res = seal_run_spec(
             args.out_dir, run_id=args.run_id, proposition=args.proposition, pass_line=args.pass_line,
@@ -935,10 +934,8 @@ def main(argv: list[str] | None = None) -> int:
             goal_link=args.goal_link, intent=args.intent, expected_lift=args.expected_lift,
             degraded_from=args.degraded_from, stage=args.stage,
         )
-    elif args.cmd == "align":
-        res = align_program(args.program, goal_path=args.goal, runs_dir=args.runs_dir, drift_window=args.drift_window)
-    elif args.cmd == "verify-run":
-        res = verify_run_spec(args.target)
+    elif args.cmd == "align": res = align_program(args.program, goal_path=args.goal, runs_dir=args.runs_dir, drift_window=args.drift_window)
+    elif args.cmd == "verify-run": res = verify_run_spec(args.target)
     elif args.cmd == "calibrate":
         mp = None if args.met_pass_line == "unknown" else (args.met_pass_line == "true")
         try:
@@ -947,17 +944,13 @@ def main(argv: list[str] | None = None) -> int:
                 ci_crosses_zero=args.ci_crosses_zero, underpowered=args.underpowered,
                 causal_probe_ran=not args.no_causal_probe, baseline_compared=not args.no_baseline,
                 run_spec=args.run_spec, degraded_fallback=args.degraded_fallback,
-                degraded_from=args.degraded_from, unmatched_stabilizers=args.unmatched_stabilizers,
-                stage=args.stage,
+                degraded_from=args.degraded_from, unmatched_stabilizers=args.unmatched_stabilizers, stage=args.stage,
             )
         except ValueError as exc:
             res = {"ok": False, "errors": [str(exc)]}
-    elif args.cmd == "freeze":
-        res = freeze_handoff(args.plan, args.out)
-    elif args.cmd == "verify":
-        res = verify_handoff(args.frozen)
-    else:
-        res = check_prior_art(args.card)
+    elif args.cmd == "freeze": res = freeze_handoff(args.plan, args.out)
+    elif args.cmd == "verify": res = verify_handoff(args.frozen)
+    else: res = check_prior_art(args.card)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
 

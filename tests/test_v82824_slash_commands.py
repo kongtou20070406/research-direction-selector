@@ -165,10 +165,6 @@ def test_skill_router_dispatch_dedup_no_transcript_and_fast_path_suppression(tmp
     (proj / "GOAL.md").write_text("# Goal\n", encoding="utf-8")
     (proj / ".rds").mkdir()
     now_iso = _dt.datetime.now().isoformat(timespec="seconds")
-    (proj / ".rds" / "cold_read_latest.json").write_text(
-        json.dumps({"generated_at": now_iso, "challenge": {"verdict": "challenge", "summary": "pending"}}),
-        encoding="utf-8",
-    )
     (proj / ".rds" / "frontier_align_latest.json").write_text(
         json.dumps({"align_id": "fa-1", "generated_at": now_iso, "summary": "pending"}),
         encoding="utf-8",
@@ -177,7 +173,6 @@ def test_skill_router_dispatch_dedup_no_transcript_and_fast_path_suppression(tmp
     prof.write_text(
         json.dumps({
             "compact_warn_tokens": 384_000,
-            "cold_read_challenge": {"enabled": True, "ttl_hours": 12.0},
             "frontier_alignment": {"enabled": True, "ttl_hours": 12.0},
         }),
         encoding="utf-8",
@@ -190,29 +185,26 @@ def test_skill_router_dispatch_dedup_no_transcript_and_fast_path_suppression(tmp
     assert "[Slash Command: /bro]" in out_notr2
     assert "[Matched Skills]" not in out_notr1 and "[Matched Skills]" not in out_notr2
 
-    # 2. With reliable transcript: intra-turn repeat hits fast-path and suppresses cold_read + frontier without consuming cache;
+    # 2. With reliable transcript: intra-turn repeat hits fast-path and suppresses frontier without consuming cache;
     #    watermark still obeys standard _apply_watermark rules, and next turn (grown transcript) re-injects the SAME /bro!
     tr = tmp_path / "transcript.jsonl"
     tr.write_text(json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 390_000}) + "\n", encoding="utf-8")
 
-    cr_calls = {"n": 0}
     fa_calls = {"n": 0}
-    import rds_cold_read
     import rds_frontier_align
 
-    monkeypatch.setattr(rds_cold_read, "hook_cold_read_challenge", lambda *a, **k: (cr_calls.__setitem__("n", cr_calls["n"] + 1) or "", "", {}))
     monkeypatch.setattr(rds_frontier_align, "hook_frontier_brain", lambda *a, **k: (fa_calls.__setitem__("n", fa_calls["n"] + 1) or "", {}))
 
     c1, u1 = skill_router._build_hook_parts("/bro", cwd=proj, profile_path=prof, session_id="tr-sess", transcript_path=tr)
     assert "[Slash Command: /bro]" in c1 and "~390k / 384k" in u1
-    # Intra-turn repeat: identical prompt + identical non-empty transcript sig -> fast-path dedup, ZERO cold_read/frontier calls
+    # Intra-turn repeat: identical prompt + identical non-empty transcript sig -> fast-path dedup, ZERO frontier calls
     c_dup, u_dup = skill_router._build_hook_parts("/bro", cwd=proj, profile_path=prof, session_id="tr-sess", transcript_path=tr)
     assert c_dup == "" and u_dup == ""
-    assert cr_calls["n"] == 0 and fa_calls["n"] == 0
+    assert fa_calls["n"] == 0
     _, cache_after_dup = skill_router._load_router_cache(proj, "tr-sess")
-    assert "cold_read_injected_ts" not in cache_after_dup and "seen_align_id" not in cache_after_dup
+    assert "seen_align_id" not in cache_after_dup
 
-    # Next turn: transcript grows -> SAME /bro re-injects cleanly (and still suppresses cold_read & frontier)
+    # Next turn: transcript grows -> SAME /bro re-injects cleanly (and still suppresses frontier)
     tr.write_text(
         tr.read_text(encoding="utf-8")
         + json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 450_000}) + "\n",
@@ -220,7 +212,7 @@ def test_skill_router_dispatch_dedup_no_transcript_and_fast_path_suppression(tmp
     )
     c2, u2 = skill_router._build_hook_parts("/bro", cwd=proj, profile_path=prof, session_id="tr-sess", transcript_path=tr)
     assert "[Slash Command: /bro]" in c2 and "~450k / 384k" in u2
-    assert cr_calls["n"] == 0 and fa_calls["n"] == 0
+    assert fa_calls["n"] == 0
 
     # 2b. Explicit turn_id takes precedence over transcript_sig (a initial -> inject, b unchanged -> inject, b changed -> dedup)
     tr_tid = tmp_path / "tr_tid.jsonl"

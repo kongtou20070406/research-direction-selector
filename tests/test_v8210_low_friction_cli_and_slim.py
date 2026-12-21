@@ -82,9 +82,9 @@ def test_doctor_env_reports_global_rds_cli_status(monkeypatch: pytest.MonkeyPatc
 
 
 def test_v8210_core_slimming_and_layer_placement() -> None:
-    """Verify the 3 former near-1,000L monoliths and rds_cli are slimmed and proxy_probe lives in extras/ops."""
+    """Verify the 3 former near-1,000L monoliths and rds_cli are slimmed and removed proxy_probe stays absent."""
     assert not (REPO_ROOT / "scripts" / "proxy_probe.py").exists()
-    assert (REPO_ROOT / "extras" / "ops" / "proxy_probe.py").is_file()
+    assert not (REPO_ROOT / "extras" / "ops" / "proxy_probe.py").exists()
     budgets = {
         "scripts/rds_cli.py": 650,
         "scripts/rds_profile.py": 780,

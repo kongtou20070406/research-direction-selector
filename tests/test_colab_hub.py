@@ -1639,55 +1639,6 @@ def test_ansi_rich_error_matchers_and_null_pid_orphan_dead_session_reaping(tmp_p
     assert {u["session"] for u in tick_state["unmanaged_vms"]} == {"c080_iso_vm1_1206", "motip_vm1_1206"}
 
 
-def test_compatibility_shims_forward_cli_and_imports(tmp_path):
-    """Regression: skills/research-gate/scripts/{colab_hub,command_center}.py shims delegate cleanly to extras/ops/."""
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-
-    # 1. CLI execution via shim: colab_hub.py estimate
-    proc_hub = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SHIM_SCRIPTS / "colab_hub.py"),
-         "--hub-dir", str(tmp_path / "hub"), "estimate", "--gpu", "A100", "--hours", "2", "--json"],
-        capture_output=True, text=True, encoding="utf-8", env=env, check=False,
-    )
-    assert proc_hub.returncode == 0, proc_hub.stderr
-    est = json.loads(proc_hub.stdout)
-    assert est["gpu"] == "A100" and est["total_cu"] == 17.0
-
-    # 2. CLI execution via shim: command_center.py delegates to unified research_hub.py
-    vault = tmp_path / "vault"
-    out_html = tmp_path / "dash.html"
-    proc_cc = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SHIM_SCRIPTS / "command_center.py"),
-         "--vault", str(vault), "--out", str(out_html), "--today", "2026-12-06"],
-        capture_output=True, text=True, encoding="utf-8", env=env, check=False,
-    )
-    assert proc_cc.returncode == 0, proc_cc.stderr
-    assert "2026-12-06" in out_html.read_text(encoding="utf-8")
-
-    # 3. Python import & runpy forwarding resolve real implementation symbols in extras/ops/
-    hub_ns = runpy.run_path(str(SHIM_SCRIPTS / "colab_hub.py"))
-    assert Path(hub_ns["__file__"]).resolve() == (SCRIPTS / "colab_hub.py").resolve()
-    assert callable(hub_ns["rank_accounts"]) and callable(hub_ns["main"])
-
-    cc_spec = importlib.util.spec_from_file_location("shim_command_center_test", SHIM_SCRIPTS / "command_center.py")
-    cc_mod = importlib.util.module_from_spec(cc_spec)
-    cc_spec.loader.exec_module(cc_mod)
-    assert cc_mod.PAGE_HTML == "00-科研指挥台.html" and callable(cc_mod.write_dashboard)
-
-    # 4. Standalone shim copy resolves extras/ops/ through RDS_ROOT env fallback
-    standalone_shim = tmp_path / "copied" / "colab_hub.py"
-    standalone_shim.parent.mkdir(parents=True)
-    standalone_shim.write_bytes((SHIM_SCRIPTS / "colab_hub.py").read_bytes())
-    env_rds = dict(env, RDS_ROOT=str(REPO_ROOT))
-    proc_env = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(standalone_shim),
-         "--hub-dir", str(tmp_path / "hub2"), "estimate", "--gpu", "L4", "--hours", "1", "--json"],
-        capture_output=True, text=True, encoding="utf-8", env=env_rds, check=False,
-    )
-    assert proc_env.returncode == 0, proc_env.stderr
-    assert json.loads(proc_env.stdout)["gpu"] == "L4"
-
-
 def test_local_gpu_preset_is_configurable_without_hardcoded_personal_gpu(monkeypatch):
     planning_src = (SCRIPTS / "colab_hub_planning.py").read_text(encoding="utf-8")
     assert "rtx5090" not in planning_src.lower()

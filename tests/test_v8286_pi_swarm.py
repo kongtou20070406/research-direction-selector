@@ -21,8 +21,6 @@ for _p in (SCRIPTS, OPS):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import pi_flow  # noqa: E402
-import rds_peer_mcp  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_swarm  # noqa: E402
 import rds_swarm_mcp  # noqa: E402
@@ -337,7 +335,7 @@ def test_caps_and_timeout(tmp_path: Path) -> None:
     assert not cap_max["ok"] and cap_max["error_code"] == "CAPACITY"
 
 
-def test_mcp_jsonrpc_roundtrip_and_peer_delegation(tmp_path: Path) -> None:
+def test_mcp_jsonrpc_roundtrip(tmp_path: Path) -> None:
     db = tmp_path / "mcp_swarm.db"
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -367,9 +365,9 @@ def test_mcp_jsonrpc_roundtrip_and_peer_delegation(tmp_path: Path) -> None:
     bad = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "swarm_init", "arguments": {"title": "X", "extra": 1}}})
     assert bad["result"]["isError"] is True and bad["result"]["structuredContent"]["error_code"] == "INVALID_ARGUMENT"
 
-    # Peer MCP delegates swarm_* to exact same backend
+    # Direct swarm_init -> swarm_status dispatch roundtrip
     s_resp = rds_swarm_mcp.dispatch_tool("swarm_init", {"title": "Shared", "project_root": str(proj)}, db_path=db)
-    p_resp = rds_peer_mcp.dispatch_tool("swarm_status", {"swarm_id": s_resp["swarm_id"]}, db_path=db)
+    p_resp = rds_swarm_mcp.dispatch_tool("swarm_status", {"swarm_id": s_resp["swarm_id"]}, db_path=db)
     assert p_resp["ok"] and p_resp["swarm_id"] == s_resp["swarm_id"] and p_resp["title"] == "Shared"
 
 
@@ -380,16 +378,6 @@ def test_install_pi_copies_both_extensions(tmp_path: Path) -> None:
     assert (tmp_path / "extensions" / "swarm" / "index.ts").is_file()
     ts_src = (tmp_path / "extensions" / "swarm" / "index.ts").read_text(encoding="utf-8")
     assert 'from "typebox"' in ts_src and "@sinclair/typebox" not in ts_src
-
-
-def test_large_prompt_stdin_path(tmp_path: Path) -> None:
-    calls: list[dict] = []
-    pi_flow.run_pi_worker("small prompt", cwd=tmp_path, runner=_fake_pi_runner(calls))
-    assert calls[-1]["kwargs"].get("stdin") == subprocess.DEVNULL and "input" not in calls[-1]["kwargs"]
-
-    big = "x" * 9000
-    pi_flow.run_pi_worker(big, cwd=tmp_path, runner=_fake_pi_runner(calls))
-    assert calls[-1]["kwargs"].get("input") == big and "stdin" not in calls[-1]["kwargs"]
 
 
 def test_privacy_and_line_budget() -> None:
