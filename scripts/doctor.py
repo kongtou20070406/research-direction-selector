@@ -25,7 +25,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import check_routes  # noqa: E402
 import rds_frontier  # noqa: E402
-import rds_migrate  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
 import rds_storage  # noqa: E402
@@ -58,6 +57,35 @@ _JS_TOK_RE = re.compile(r'"(?:\\[\s\S]|[^"\\\n])*"|\'(?:\\[\s\S]|[^\'\\\n])*\'|`
 _SH_TOK_RE = re.compile(r"\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|\"(?:\\[\s\S]|[^\"\\])*\"|\\[\s\S]|(?<![^ \t\r\n;|&()])(?P<line>#[^\n]*)")
 _IS_JUNCTION = getattr(os.path, "isjunction", lambda _p: False)
 _is_reparse = lambda p, st: _IS_JUNCTION(p) or getattr(st, "st_reparse_tag", 0) != 0
+_HARD_GATE_TOKEN_RE = re.compile(r"\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest)\b", re.I)
+GOAL_GATE_LINE_RE = re.compile(r"(?:\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest|hard\s*gate)\b|硬门槛|硬性关口|门禁)", re.I)
+_NEGATED_GATE_RE = re.compile(r"(?:不作为|并非|不是|非阻断|无|免|跳过|严禁作为|not\s+a|no\s+workflow|never\s+a|exempt\s+from).{0,24}(?:硬门槛|硬性关口|门禁|hard\s*gate|workflow\s*gate|gate)", re.I)
+
+
+def find_goal_gate_lines(text: str) -> list[dict]:
+    """Return GOAL.md lines mixing workflow gates, ignoring explicit negated disclaimers."""
+    return [{"line": i, "text": r.strip()[:120]} for i, r in enumerate(text.splitlines(), 1) if GOAL_GATE_LINE_RE.search(r) and not (_NEGATED_GATE_RE.search(r) and not _HARD_GATE_TOKEN_RE.search(r))]
+
+
+def read_jsonl_tail(path: Path, *, max_bytes: int = 2 * 1024 * 1024, max_lines: int = 2000) -> tuple[list[dict], bool]:
+    """Bounded tail reader for JSONL ledgers (<=max_bytes and <=max_lines); returns `(rows, truncated)`."""
+    try:
+        st = os.lstat(path)
+        if path.is_symlink() or _is_reparse(str(path), st) or not path.is_file(): return [], False
+        truncated = st.st_size > max_bytes
+        with path.open("rb") as fh:
+            if truncated: fh.seek(st.st_size - max_bytes)
+            raw = fh.read(max_bytes).decode("utf-8-sig" if not truncated else "utf-8", errors="replace")
+    except OSError: return [], False
+    if truncated: raw = raw.split("\n", 1)[1] if "\n" in raw else ""
+    lines = raw.splitlines()
+    if len(lines) > max_lines: lines, truncated = lines[-max_lines:], True
+    rows: list[dict] = []
+    for ln in lines:
+        if ln.strip():
+            with contextlib.suppress(ValueError):
+                if isinstance(obj := json.loads(ln), dict): rows.append(obj)
+    return rows, truncated
 
 
 def _is_excuse_body(body: str) -> bool:
@@ -325,14 +353,11 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
         chk = pm.check_program(prog_p, root=root)
         roll = pm.rollup_propositions(pm.load(prog_p))
         c = roll["counts"]
-        detail = (
-            f"confirmed={c['confirmed']} unproven={c['unproven']} falsified={c['falsified']} "
-            f"ood={c['out_of_domain']} ready={len(roll['ready_leaves'])}"
-        )
+        detail = f"confirmed={c['confirmed']} unproven={c['unproven']} falsified={c['falsified']} ood={c['out_of_domain']} ready={len(roll['ready_leaves'])}"
         if not chk["ok"]:
             rows.append(("program", "FAIL", f"{detail}; errors={chk['errors'][:2]}"))
         elif roll["legacy_statuses"]:
-            rows.append(("program", "WARN", f"{detail}; {len(roll['legacy_statuses'])} legacy status(es) -> run `rds migrate {root} --apply`"))
+            rows.append(("program", "WARN", f"{detail}; {len(roll['legacy_statuses'])} legacy status(es) -> run `rds program check {prog_p}`"))
         else:
             rows.append(("program", "OK", detail))
     else:
@@ -363,7 +388,7 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
     goal_p = root / "GOAL.md"
     if goal_p.is_file():
         gtxt = goal_p.read_text(encoding="utf-8-sig", errors="replace")
-        if rds_migrate.find_goal_gate_lines(gtxt):
+        if find_goal_gate_lines(gtxt):
             rows.append(("goal", "WARN", "GOAL.md contains workflow gate tokens; keep GOAL pure and move gates to RDS interlocks/calibrators"))
         else:
             rows.append(("goal", "OK", "GOAL.md free of workflow gate clutter"))
@@ -371,13 +396,9 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
     cards_dir = root / "cards"
     if cards_dir.is_dir():
         n_cards = len([p for p in cards_dir.glob("*.md") if p.name.upper() != "TEMPLATE.MD"])
-        brief = {}
-        bp = root / ".agents" / "brief.json"
+        brief, bp = {}, root / ".agents" / "brief.json"
         if bp.is_file():
-            try:
-                brief = json.loads(bp.read_text(encoding="utf-8-sig"))
-            except ValueError:
-                brief = {}
+            with contextlib.suppress(OSError, ValueError): brief = json.loads(bp.read_text(encoding="utf-8-sig"))
         if n_cards > 0 and brief.get("experiment_record") != "run_spec":
             rows.append(("records", "WARN", f"{n_cards} legacy markdown card(s); new runs can use automatic `rds program run exec` (run_spec.sealed.json)"))
         else:
@@ -386,26 +407,13 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
     ledger_p = root / "ledger" / "experiments.jsonl"
     if ledger_p.is_file():
         dsp = _load_gate_mod("data_shortcut_probe")
-        lrows = []
-        for ln in ledger_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-            if ln.strip():
-                try:
-                    obj = json.loads(ln)
-                    if isinstance(obj, dict):
-                        lrows.append(obj)
-                except ValueError:
-                    pass
+        lrows, l_trunc = read_jsonl_tail(ledger_p)
+        t_note = " (tail truncated)" if l_trunc else ""
         st = dsp.check_stall_history(lrows)
-        if st.get("flagged"):
-            rows.append(("stall", "WARN", f"stall on `{st['family']}` (span={st['span']}); run `rds program split`"))
-        else:
-            rows.append(("stall", "OK", f"checked {len(lrows)} ledger row(s), no stall"))
+        if st.get("flagged"): rows.append(("stall", "WARN", f"stall on `{st['family']}` (span={st['span']}){t_note}; run `rds program split`"))
+        else: rows.append(("stall", "OK", f"checked {len(lrows)} ledger row(s){t_note}, no stall"))
         if st.get("boomerang"):
-            rows.append((
-                "boomerang",
-                "INFO",
-                f"advisory (ASYMMETRIC_PATIENCE_CHECK): `{st['family']}` flat on comparable evals after 1-shot `{st['challenger']}`; verify falsification vs engineering blocker",
-            ))
+            rows.append(("boomerang", "INFO", f"advisory (ASYMMETRIC_PATIENCE_CHECK): `{st['family']}` flat on comparable evals after 1-shot `{st['challenger']}`; verify falsification vs engineering blocker"))
 
     import rds_freshness
 

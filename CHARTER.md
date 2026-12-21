@@ -14,7 +14,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 ### Rule 1 — Strict Layer Boundaries (Core vs. Skill vs. Ops)
 - `scripts/`: cross-skill routing, dispatch, profile, setup, and repo checks only.
 - `skills/<name>/`: domain methodology, positive craft guides, and deterministic gates only.
-- `extras/ops/` & `extras/collab/`: personal dashboards, Colab-pool daemons, Obsidian/HTML renderers, and collaborator sharing. Never pack personal ops into `skills/`.
+- `extras/ops/` & `extras/pi/`: personal dashboards, Colab-pool daemons, Obsidian/HTML renderers, and `pi` harness packs. Never pack personal ops into `skills/`.
 
 ### Rule 2 — Hard Size, Context & Single-Source Budgets (Mechanically Enforced in CI)
 - **Context budgets:** `AGENTS.md <= 60` lines; every `skills/*/SKILL.md <= 60` lines (hard cap `80`); each skill's `triggers.json` `must_read <= 2` files and `<= 12 KB` (`12,288` UTF-8 bytes).
@@ -40,7 +40,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 
 ## 2. 后续开发纲领（中文速览）
 
-1. **三层边界**：`scripts/` 放跨技能底座；`skills/` 放领域方法与确定性门禁；个人运维/共享归 `extras/{ops,collab}/`。
+1. **三层边界**：`scripts/` 放跨技能底座；`skills/` 放领域方法与确定性门禁；个人运维与 harness 扩展归 `extras/{ops,pi}/`。
 2. **硬预算与单源**：`AGENTS.md`/`SKILL.md <= 60` 行、`must_read <= 2` 文件 `<= 12 KB`、Python 模块目标 `<= 600` / 硬顶 `1,000` 行（0 历史例外）、四核心技能总行 `<= 12,500` 行棘轮只降不升；解析器/正则严守单源。
 3. **形式化门禁与反借口注释**：Exit-1 仅拦客观可判定缺陷，文风建议型；严禁单项目硬编码与无外部真源锚点的借口注释（`rds doctor --hygiene` 审计，注释仅留可核验外链/文献/PR/ADR 锚点或改为断言/单测）。
 4. **声明式路由**：触发词与 `subroutes` 声明在 `skills/*/triggers.json`，禁在 `skill_router.py` 硬编码正则、禁注册无动作裸高频词，并发 `<= 2` 技能并补防撞夹具。
@@ -64,28 +64,22 @@ rds status --ai [--all]             # 10s Decision Card pulse synced with `.rds/
 rds frontier <list|add|scan|check|digest|pulse|align> # Frontier timeline, 14d staleness, anti-reinvention & aligner
 rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (read-only default)
 rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit
-rds review [--mode pitch|review|freeze|code-audit] [--compare [old]] [--with-paper] [--blank] # Blind review & 3->5 ratchet
-rds ops <install-cli|resources|colab|hub|quota|proxy|doctor|sync|…> # Grouped infra/ops entry (direct aliases preserved)
+rds review [--mode pitch|review|freeze|closeread|advisor|code-audit] [--compare [old]] [--with-paper] [--blank] # Blind review & 3->5 ratchet
+rds ops <install-cli|resources|colab|hub|quota|doctor|sync|probe-harnesses|…> # Grouped infra/ops entry (direct aliases preserved)
 rds doctor --hygiene [--project DIR] [--strict] [--json] # 0-token excuse-comment, rule-bloat & orphan-script audit
 rds timeline [show|add|digest]      # Rolling 72h dual-track timeline
-rds eta <set|done|status> [args...] # First-ETA milestone slip ledger
 rds hub [--vault DIR] [--open]      # Compile `.rds/hub_state.json` -> Obsidian MD + HTML cockpit
-rds taste [-q QUERY] [--compact]    # Primary-source Scientific Taste Constitution + empirical anchors
-rds flow <falsify|split|verify|panel|map> # Headless pi multi-agent workflows
+rds taste [-q QUERY] [--compact] [--json] # Primary-source Scientific Taste Constitution + empirical anchors
 rds swarm <init|add|call|resume|a2a|harnesses|expand|prune|verify|finalize> # RLM coroutine & multi-harness swarm OS
-rds ops probe-harnesses [--json]    # Probe local CLI harnesses (`pi`/`codex`/`claude`/`gemini`)
 rds program <check|rollup|split|seal-run|run|evolve|handoff-check|align|calibrate> # 4-state DAG, 3-state run FSM, belief edges & handoff check
 rds probe [--train/--eval|--check-stall-history] # Data shortcut, stall, OOF & TABLE_PLAN probe
 rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN # Proofline 3x pre-run efficiency loop
 rds resources [fleet|preflight|queue|leases|release] [--bench] [--json] # Hardware/TFLOP/s probe & FIFO GPU leases
 rds cadence [target] [--json]       # Optional HoloCadence-1D paragraph cadence advisory
 rds plain [file] [--mode chat|prose] [--json] # Plain-language chat (A/B options) & machine-draft habits check
-rds migrate [dir] [--report-json|--apply] # Inspect or migrate legacy project to RDS
-rds share [args...]                 # Export/verify lightweight collaborator share repo
 rds recall [query|memories|remember|forget|context|file-history|sync-plan] [--ai] # Upstream Obelisk CLI bridge
 rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS + 429 failover)
-rds proxy [list|switch|heal] [--ai] # Clash/Mihomo route tracer & switcher (`extras/ops/proxy_probe.py`)
 rds pitch [--author-claim "..."] [--image fig1.png] # Gate 1: Page-1 cold-read pitch check
 rds polish-start && rds polish-check --stage language --compare --json # Stage-locked fact check + 3->5 A/B
 rds gate [--fix] [--no-sorry]       # Deterministic manuscript, bib, unescaped %, path & PDF gate

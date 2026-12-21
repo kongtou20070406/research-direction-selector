@@ -852,14 +852,12 @@ def test_no_noop_argparse_flags_in_core_cli(tmp_path):
     # Live repo enforcement on key RDS CLI & gate scripts
     targets = [
         ROOT / "scripts" / "doctor.py",
-        ROOT / "scripts" / "rds_migrate.py",
         ROOT / "scripts" / "rds_resources.py",
         ROOT / "scripts" / "rds_status.py",
         ROOT / "skills" / "paper-write" / "scripts" / "cadence_audit.py",
         ROOT / "skills" / "research-gate" / "scripts" / "formal_check.py",
         ROOT / "skills" / "research-gate" / "scripts" / "program.py",
         ROOT / "skills" / "research-gate" / "scripts" / "data_shortcut_probe.py",
-        ROOT / "extras" / "ops" / "pi_flow.py",
     ]
     all_dead = [err for p in targets for err in find_noop_argparse_flags(p)]
     assert all_dead == [], f"Dead CLI flags found: {all_dead}"

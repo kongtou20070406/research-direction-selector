@@ -755,7 +755,7 @@ def write_hub(
 
 
 def write_dashboard(vault: Path, *, today: _dt.date | None = None, html_only: bool = False) -> Path:
-    """Drop-in compatibility entry point for legacy command_center / nightly_vault callers."""
+    """Write Research Hub state and HTML/Markdown projections (alias for `write_hub`)."""
     return write_hub(vault, today=today, write_md=not html_only)
 
 

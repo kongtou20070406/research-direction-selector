@@ -275,19 +275,21 @@ def test_error_result_and_ledger_always_include_truncations(tmp_path):
     assert record["context_truncations"] == result["context_truncations"]
 
 
-@pytest.mark.parametrize("flags", [["--strict-context"], ["--max-context-file-chars", "10"], ["--max-context-chars", "20"]])
-def test_thread_rejects_new_context_flags(monkeypatch, capsys, flags):
+@pytest.mark.parametrize("flags", [["--thread", "thread-id"], ["--async"], ["--purpose", "challenge"]])
+def test_retired_peer_flags_rejected_without_dispatch(monkeypatch, capsys, flags):
     monkeypatch.setattr(rds_cli, "_load_script", _forbidden)
-    assert rds_cli._cmd_ask(["--thread", "thread-id", *flags, "question"]) == 2
-    assert "cannot be combined with --thread" in capsys.readouterr().err
+    assert rds_cli._cmd_ask([*flags, "question"]) == 2
+    assert "was retired" in capsys.readouterr().err
 
 
 def test_ask_rejects_missing_or_flag_as_value(monkeypatch, capsys):
     monkeypatch.setattr(rds_cli, "_load_script", _forbidden)
-    assert rds_cli._cmd_ask(["--thread", "t", "--model", "--strict-context", "question"]) == 2
+    assert rds_cli._cmd_ask(["--model", "--strict-context", "question"]) == 2
     assert "requires a value" in capsys.readouterr().err
-    assert rds_cli._cmd_ask(["--thread", "t", "--max-context-chars"]) == 2
+    assert rds_cli._cmd_ask(["--max-context-chars"]) == 2
     assert "requires a value" in capsys.readouterr().err
+    assert rds_cli._cmd_ask(["--unknown-flag", "question"]) == 2
+    assert "unknown option" in capsys.readouterr().err
 
 
 def test_rds_ask_forwards_new_flags_and_resolves_context(tmp_path, monkeypatch):

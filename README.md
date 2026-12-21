@@ -26,7 +26,7 @@ RDS sits quietly behind Claude Code, Codex, Antigravity, Cursor, or any CLI agen
 
 1. **Low friction by default:** Talk to your agent normally—human-facing project state stays in 3 plain files (`GOAL.md`, `BELIEFS.md`, `RESULTS.json`), and the global `rds` CLI boils down to 6 core verbs (`status`, `frontier`, `ask`, `verify`, `review`, `ops`). Background hooks are optional.
 2. **Less operational babysitting:** Locks test files before delegating code edits, checks local/SSH GPUs with FIFO leases so runs do not collide, and keeps OS-drive scratch under 5 GB.
-3. **Less reinvention & fewer blind spots:** `rds frontier align` pulls recent papers with strict ID checks before you build a new module, and optional zero-context checks (`rds review --mode challenge`) surface 1–2 concise angles when a track stalls or fragments.
+3. **Less reinvention & fewer blind spots:** `rds frontier align` pulls recent papers with strict ID checks before you build a new module, and isolated blind reviews (`rds review`) or independent critiques (`rds ask`) challenge your framing without carrying chat history.
 4. **0-token verification before compute or submission:** Plain Python scripts catch numeric drift, broken citations, vector figure font defects, and LaTeX overflow before you spend GPU hours or review quota.
 
 ## What it looks like in practice
@@ -38,7 +38,7 @@ Most of the time you do not type commands—your agent calls `rds` behind the sc
 | Checking progress across tasks | `rds status --ai` reads one state file and flags stale notes or stalled runs | Ledger staleness + plain-language A/B checks (`rds plain`) |
 | Vetting a new idea or loss | `rds frontier align` fetches recent papers, lists prior limitations, and checks local notes | Strict paper-ID allowlist + duplicate-work check |
 | Delegating code or launching GPU runs | `rds ask` isolates workers behind test hashes; `rds resources preflight` coordinates local/SSH GPUs | Conflict-free `(host, gpu)` lease + scratch cap (`<= 5 GB`) + idle watchdog |
-| Drafting, revising, or freezing a paper | Page-1 pitch check, evidence-vs-prose triage, blind A/B compare, and optional cold-read prompts (`rds review`) | `rds verify` (citations, numeric provenance, prose-locked diff, layout) |
+| Drafting, revising, or freezing a paper | Page-1 pitch check, evidence-vs-prose triage, and blind A/B compare (`rds review`) | `rds verify` (citations, numeric provenance, prose-locked diff, layout) |
 | Making conference figures | Hybrid HTML/SVG + Matplotlib compositor (`rds fig compose`) and caption/prose check (`rds fig joint`) | Pure-vector printed font floor, anonymity, and manifest-prose sync |
 
 When you want to run commands directly from a terminal or CI (available globally after `rds setup`):
@@ -46,10 +46,8 @@ When you want to run commands directly from a terminal or CI (available globally
 ```bash
 rds status --ai                                              # 10-second project pulse
 rds frontier align "recurrent latent reasoning"              # Check recent papers & prior limitations
-rds verify paper/ --stage language                           # 0-token offline deterministic audit
-rds verify --repo . --pack audit-context.md                  # 0-token whole-repo health scan + scrubbed review pack
-rds verify --code src/ --with-paper                          # Isolated external-model experiment code audit
-rds review --mode challenge                                  # Optional zero-context second look on current plan
+rds verify paper/ --stage language --code src/ --with-paper  # Deterministic manuscript + isolated experiment code audit
+rds doctor --hygiene                                         # 0-token context-hygiene, rule-bloat & orphan-script audit
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf
 rds quota --sync-models                                      # Preview model-family freshness upgrades (--apply to save)
 rds ops install-cli                                          # Install or refresh ~/.local/bin/rds
@@ -83,7 +81,7 @@ rds init path/to/your-project --mode probe   # Modes: probe | paper | program
 rds doctor --env --no-tasks
 ```
 
-Prerequisites, multi-backend routing (`codex` / `claude` / `openai-http` / `magpie`), legacy migration (`rds migrate`), and optional hooks are in [DEPLOY.md](DEPLOY.md).
+Prerequisites, multi-backend routing (`codex` / `claude` / `openai-http` / `magpie`), upgrades, and optional hooks are in [DEPLOY.md](DEPLOY.md).
 
 ## Core design principles
 
@@ -95,8 +93,6 @@ Prerequisites, multi-backend routing (`codex` / `claude` / `openai-http` / `magp
 Layer boundaries (`scripts/` vs. `skills/` vs. `extras/`), CI module budgets (`<= 1,000` lines, 0 legacy exceptions), and the full CLI surface live in [CHARTER.md](CHARTER.md).
 
 ## Recommended companion tools
-
-RDS works alongside three optional open-source tools:
 
 - **[Proofline](https://github.com/kongtou20070406/proofline)** — Zero-GPU PyTorch Roofline profiler with Z3 + Lean 4 latency-bound certificates between `reference/` and `engine/`.
 - **[Obelisk](https://github.com/tommy0103/obelisk)** — Local SQLite index over past coding-agent sessions for cross-session and post-compaction evidence recall.

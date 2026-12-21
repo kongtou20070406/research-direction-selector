@@ -21,7 +21,6 @@ for sub in (
     ROOT / "skills" / "latex-typeset" / "scripts",
     ROOT / "skills" / "research-gate" / "scripts",
     ROOT / "extras" / "ops",
-    ROOT / "extras" / "collab",
 ):
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
@@ -46,7 +45,6 @@ import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
 import review_panel as rp  # noqa: E402
 import review_triage_lib as rtl  # noqa: E402
-import share  # noqa: E402
 import skill_router  # noqa: E402
 
 
@@ -494,15 +492,3 @@ def test_program_seal_permutation_frontier_hooks_and_share_privacy(tmp_path: Pat
     b3 = experience_brief.build_brief(proj_h, session_id="s_d7", delta_only=True)
     assert "Fact B updated" in b3
     assert skill_router._state_predicate_matches("unknown_predicate", proj_h) is False
-
-    # share.py: supports propositions AND blocks local-home / API-token leaks
-    sh_proj = tmp_path / "sh_proj"
-    sh_proj.mkdir()
-    (sh_proj / "ev.md").write_text("Clean result: 95.0% accuracy.\n", encoding="utf-8")
-    (sh_proj / "program.json").write_text(json.dumps({"program": "demo", "north_star": {"current": "NS"}, "propositions": [{"id": "P1", "status": "confirmed", "evidence": ["ev.md"]}]}), encoding="utf-8")
-    man = share.export(sh_proj / "program.json", sh_proj, tmp_path / "sh_out", "2026-12-12", extra_files=())
-    assert "evidence/ev.md" in man["files"] and share.check_shared(tmp_path / "sh_out") == []
-    leaked_home = "C:\\U" + "sers\\alice\\secret"
-    (sh_proj / "ev.md").write_text(f"Leaked path {leaked_home} and sk-1234567890abcdefghijklmno\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="privacy leak"):
-        share.export(sh_proj / "program.json", sh_proj, tmp_path / "sh_out2", "2026-12-12", extra_files=())

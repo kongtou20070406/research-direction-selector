@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
+import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -13,12 +17,9 @@ sys.dont_write_bytecode = True
 
 _HERE = Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parent
-_OPS_DIR = _REPO_ROOT / "extras" / "ops"
-for _p in (str(_HERE), str(_OPS_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 
-import pi_flow  # noqa: E402
 import rds_harness  # noqa: E402
 import rds_swarm_runtime as rt  # noqa: E402
 import rds_swarm_store as store  # noqa: E402
@@ -666,19 +667,78 @@ def swarm_finalize(
         conn.close()
 
 
+def _is_link_or_reparse(p: Path) -> bool:
+    if getattr(os.path, "isjunction", lambda _x: False)(str(p)):
+        return True
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0
+
+
 def install_pi(dest: str | Path | None = None) -> dict[str, Any]:
-    return pi_flow.install_pi_pack(Path(dest) if dest else None)
+    """Install bundled pi subagent/swarm extensions and role cards into ~/.pi/agent/ safely."""
+    src_pi, raw_target = _REPO_ROOT / "extras" / "pi", (Path(dest) if dest else (Path.home() / ".pi" / "agent"))
+    raw_abs = Path(os.path.abspath(str(raw_target)))
+    for anc in (raw_abs, *raw_abs.parents):
+        if os.name != "nt" and len(anc.parts) <= 2: continue
+        if _is_link_or_reparse(anc): raise RuntimeError(f"refusing symlink/junction target ancestor: {anc}")
+    raw_abs.mkdir(parents=True, exist_ok=True)
+    if _is_link_or_reparse(raw_abs) or not raw_abs.is_dir(): raise RuntimeError(f"refusing invalid target: {raw_abs}")
+    target, copied = raw_abs.resolve(), []
+    use_dir_fd = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and (os.replace in getattr(os, "supports_dir_fd", set()))
+    for sub in ("extensions/subagent", "extensions/swarm", "agents"):
+        sdir = src_pi / sub
+        if not sdir.is_dir(): continue
+        cur = target
+        for part in Path(sub).parts:
+            cur = cur / part
+            if _is_link_or_reparse(cur): raise RuntimeError(f"refusing symlink/junction directory: {cur}")
+            cur.mkdir(exist_ok=True)
+            if _is_link_or_reparse(cur) or not cur.resolve().is_relative_to(target): raise RuntimeError(f"install directory escaped target: {cur}")
+        expected_dir = cur.resolve()
+        dfd = os.open(str(cur), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) if use_dir_fd else None
+        try:
+            for f in sorted(sdir.iterdir()):
+                if not f.is_file() or _is_link_or_reparse(f): continue
+                dst, data = cur / f.name, f.read_bytes()
+                if dfd is not None:
+                    try:
+                        if stat.S_ISLNK(os.lstat(f.name, dir_fd=dfd).st_mode): raise RuntimeError(f"refusing symlink destination: {dst}")
+                    except FileNotFoundError: pass
+                elif _is_link_or_reparse(dst): raise RuntimeError(f"refusing symlink/junction destination: {dst}")
+                fd, tmp_s = tempfile.mkstemp(prefix=f".{f.name}.", suffix=".tmp", dir=str(cur))
+                tmp_p, fd_owned = Path(tmp_s), False
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fd_owned = True; fh.write(data); fh.flush(); orig_st = os.fstat(fh.fileno())
+                    if dfd is not None:
+                        tmp_st = os.lstat(tmp_p.name, dir_fd=dfd)
+                        if not stat.S_ISREG(tmp_st.st_mode) or (tmp_st.st_dev, tmp_st.st_ino) != (orig_st.st_dev, orig_st.st_ino):
+                            raise RuntimeError(f"temp file replaced before rename: {tmp_p}")
+                        os.replace(tmp_p.name, f.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    else:
+                        tmp_st = os.lstat(tmp_p)
+                        if _is_link_or_reparse(cur) or cur.resolve() != expected_dir or _is_link_or_reparse(dst) or _is_link_or_reparse(tmp_p) or tmp_p.resolve().parent != expected_dir or not stat.S_ISREG(tmp_st.st_mode) or (tmp_st.st_dev, tmp_st.st_ino) != (orig_st.st_dev, orig_st.st_ino):
+                            raise RuntimeError(f"install path changed or linked: {dst}")
+                        os.replace(tmp_p, dst)
+                except BaseException:
+                    if not fd_owned:
+                        with contextlib.suppress(OSError): os.close(fd)
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_p.name, dir_fd=dfd) if dfd is not None else tmp_p.unlink(missing_ok=True)
+                    raise
+                copied.append(str(dst))
+        finally:
+            if dfd is not None: os.close(dfd)
+    return {"ok": True, "dest": str(target), "files": copied}
 
 
 def _exit_code(res: dict[str, Any]) -> int:
-    if res.get("ok"):
-        return 0
+    if res.get("ok"): return 0
     ec = str(res.get("error_code") or "")
-    if ec == "INVALID_ARGUMENT":
-        return 2
-    if ec == "INTERNAL_ERROR":
-        return 3
-    return 1
+    return 2 if ec == "INVALID_ARGUMENT" else (3 if ec == "INTERNAL_ERROR" else 1)
 
 
 def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -771,93 +831,45 @@ def _build_parser() -> argparse.ArgumentParser:
     common_db = lambda p: (p.add_argument("--project-root", default=None), p.add_argument("--db", default=None), p.add_argument("--json", action="store_true"))
 
     p_i = sub.add_parser("init")
-    p_i.add_argument("--title", required=True)
-    p_i.add_argument("--model", default="")
-    p_i.add_argument("--harness", choices=rds_harness.VALID_HARNESS_OPTS, default="pi")
-    p_i.add_argument("--workspace-mode", choices=VALID_MODES, default="branch")
-    p_i.add_argument("--base-ref", default="")
-    p_i.add_argument("--max-parallel", type=int, default=4)
-    p_i.add_argument("--max-workers", type=int, default=32)
-    p_i.add_argument("--max-depth", type=int, default=3)
-    p_i.add_argument("--token-budget", type=int, default=0)
-    p_i.add_argument("--timeout", type=int, default=300)
-    p_i.add_argument("--verify-cmd", default="")
-    p_i.add_argument("--request-id", default="")
+    p_i.add_argument("--title", required=True); p_i.add_argument("--model", default=""); p_i.add_argument("--harness", choices=rds_harness.VALID_HARNESS_OPTS, default="pi")
+    p_i.add_argument("--workspace-mode", choices=VALID_MODES, default="branch"); p_i.add_argument("--base-ref", default=""); p_i.add_argument("--max-parallel", type=int, default=4)
+    p_i.add_argument("--max-workers", type=int, default=32); p_i.add_argument("--max-depth", type=int, default=3); p_i.add_argument("--token-budget", type=int, default=0)
+    p_i.add_argument("--timeout", type=int, default=300); p_i.add_argument("--verify-cmd", default=""); p_i.add_argument("--request-id", default="")
     common_db(p_i)
 
     for cname in ("add", "expand"):
         p = sub.add_parser(cname)
-        p.add_argument("swarm_id")
-        p.add_argument("--name", required=True)
-        p.add_argument("--n", type=int, default=None)
-        p.add_argument("--brief", default="")
-        p.add_argument("--tasks", default="")
-        p.add_argument("--task", action="append", default=[])
-        p.add_argument("--from", dest="from_workers", action="append", default=[])
+        p.add_argument("swarm_id"); p.add_argument("--name", required=True); p.add_argument("--n", type=int, default=None); p.add_argument("--brief", default="")
+        p.add_argument("--tasks", default=""); p.add_argument("--task", action="append", default=[]); p.add_argument("--from", dest="from_workers", action="append", default=[])
         p.add_argument("--write", action="store_true")
-        if cname == "expand":
-            p.add_argument("--allow-unverified", action="store_true")
-        p.add_argument("--harness", default="")
-        p.add_argument("--model", default="")
-        p.add_argument("--workspace-mode", default="")
-        p.add_argument("--verify-cmd", default="")
-        p.add_argument("--context-ref", dest="context_refs", action="append", default=[])
-        p.add_argument("--token-budget", type=int, default=None)
-        p.add_argument("--max-depth", type=int, default=None)
-        p.add_argument("--suspend", action="store_true")
-        p.add_argument("--auto-rework", type=int, default=0)
-        p.add_argument("--timeout", type=int, default=None)
-        p.add_argument("--request-id", default="")
+        if cname == "expand": p.add_argument("--allow-unverified", action="store_true")
+        p.add_argument("--harness", default=""); p.add_argument("--model", default=""); p.add_argument("--workspace-mode", default=""); p.add_argument("--verify-cmd", default="")
+        p.add_argument("--context-ref", dest="context_refs", action="append", default=[]); p.add_argument("--token-budget", type=int, default=None)
+        p.add_argument("--max-depth", type=int, default=None); p.add_argument("--suspend", action="store_true"); p.add_argument("--auto-rework", type=int, default=0)
+        p.add_argument("--timeout", type=int, default=None); p.add_argument("--request-id", default="")
         common_db(p)
 
     p_cl = sub.add_parser("call")
-    p_cl.add_argument("swarm_id")
-    p_cl.add_argument("--parent", required=True)
-    p_cl.add_argument("--name", required=True)
-    p_cl.add_argument("--brief", required=True)
-    p_cl.add_argument("--harness", default="")
-    p_cl.add_argument("--model", default="")
-    p_cl.add_argument("--workspace-mode", default="")
-    p_cl.add_argument("--write", action="store_true")
-    p_cl.add_argument("--no-suspend", action="store_true")
-    p_cl.add_argument("--context-ref", dest="context_refs", action="append", default=[])
-    p_cl.add_argument("--token-budget", type=int, default=None)
-    p_cl.add_argument("--max-depth", type=int, default=None)
-    p_cl.add_argument("--verify-cmd", default="")
-    p_cl.add_argument("--auto-rework", type=int, default=0)
-    p_cl.add_argument("--timeout", type=int, default=None)
-    p_cl.add_argument("--request-id", default="")
+    p_cl.add_argument("swarm_id"); p_cl.add_argument("--parent", required=True); p_cl.add_argument("--name", required=True); p_cl.add_argument("--brief", required=True)
+    p_cl.add_argument("--harness", default=""); p_cl.add_argument("--model", default=""); p_cl.add_argument("--workspace-mode", default=""); p_cl.add_argument("--write", action="store_true")
+    p_cl.add_argument("--no-suspend", action="store_true"); p_cl.add_argument("--context-ref", dest="context_refs", action="append", default=[]); p_cl.add_argument("--token-budget", type=int, default=None)
+    p_cl.add_argument("--max-depth", type=int, default=None); p_cl.add_argument("--verify-cmd", default=""); p_cl.add_argument("--auto-rework", type=int, default=0)
+    p_cl.add_argument("--timeout", type=int, default=None); p_cl.add_argument("--request-id", default="")
     common_db(p_cl)
 
     p_rs = sub.add_parser("resume")
-    p_rs.add_argument("swarm_id")
-    p_rs.add_argument("worker_pos", nargs="?")
-    p_rs.add_argument("--worker", default="")
-    p_rs.add_argument("--message", required=True)
-    p_rs.add_argument("--context-ref", dest="context_refs", action="append", default=[])
-    p_rs.add_argument("--suspend", dest="suspend_opt", action="store_true", default=None)
-    p_rs.add_argument("--no-suspend", dest="suspend_opt", action="store_false")
-    p_rs.add_argument("--write", dest="write_opt", action="store_true", default=None)
-    p_rs.add_argument("--verify-cmd", default="")
-    p_rs.add_argument("--auto-rework", type=int, default=None)
-    p_rs.add_argument("--timeout", type=int, default=None)
-    p_rs.add_argument("--request-id", default="")
+    p_rs.add_argument("swarm_id"); p_rs.add_argument("worker_pos", nargs="?"); p_rs.add_argument("--worker", default=""); p_rs.add_argument("--message", required=True)
+    p_rs.add_argument("--context-ref", dest="context_refs", action="append", default=[]); p_rs.add_argument("--suspend", dest="suspend_opt", action="store_true", default=None)
+    p_rs.add_argument("--no-suspend", dest="suspend_opt", action="store_false"); p_rs.add_argument("--write", dest="write_opt", action="store_true", default=None)
+    p_rs.add_argument("--verify-cmd", default=""); p_rs.add_argument("--auto-rework", type=int, default=None); p_rs.add_argument("--timeout", type=int, default=None); p_rs.add_argument("--request-id", default="")
     common_db(p_rs)
 
     p_a2 = sub.add_parser("a2a")
-    p_a2.add_argument("swarm_id")
-    p_a2.add_argument("--from", dest="from_worker", default="coordinator")
-    p_a2.add_argument("--to", dest="to_worker", required=True)
-    p_a2.add_argument("--message", required=True)
-    p_a2.add_argument("--context-ref", dest="context_refs", action="append", default=[])
-    p_a2.add_argument("--no-wake", action="store_true")
-    p_a2.add_argument("--request-id", default="")
+    p_a2.add_argument("swarm_id"); p_a2.add_argument("--from", dest="from_worker", default="coordinator"); p_a2.add_argument("--to", dest="to_worker", required=True)
+    p_a2.add_argument("--message", required=True); p_a2.add_argument("--context-ref", dest="context_refs", action="append", default=[]); p_a2.add_argument("--no-wake", action="store_true"); p_a2.add_argument("--request-id", default="")
     common_db(p_a2)
 
-    p_hn = sub.add_parser("harnesses")
-    p_hn.add_argument("--no-version", action="store_true")
-    p_hn.add_argument("--timeout", type=float, default=4.0)
-    p_hn.add_argument("--json", action="store_true")
+    p_hn = sub.add_parser("harnesses"); p_hn.add_argument("--no-version", action="store_true"); p_hn.add_argument("--timeout", type=float, default=4.0); p_hn.add_argument("--json", action="store_true")
 
     p_st = sub.add_parser("status"); p_st.add_argument("swarm_id"); p_st.add_argument("--wave", type=int, default=None); common_db(p_st)
     p_bd = sub.add_parser("board"); p_bd.add_argument("swarm_id"); p_bd.add_argument("--after", type=int, default=0); p_bd.add_argument("--limit", type=int, default=50); common_db(p_bd)
@@ -877,12 +889,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def _read_tasks_opt(tasks_file: str, inline_tasks: list[str]) -> list[str]:
     out = [t for t in inline_tasks if t.strip()]
     if tasks_file:
-        raw = sys.stdin.read() if tasks_file == "-" else Path(tasks_file).read_text(encoding="utf-8-sig")
-        raw_s = raw.strip()
-        if raw_s.startswith("["):
-            out.extend(str(x).strip() for x in json.loads(raw_s) if str(x).strip())
-        else:
-            out.extend(ln.strip() for ln in raw_s.splitlines() if ln.strip())
+        raw_s = (sys.stdin.read() if tasks_file == "-" else Path(tasks_file).read_text(encoding="utf-8-sig")).strip()
+        out.extend((str(x).strip() for x in json.loads(raw_s) if str(x).strip()) if raw_s.startswith("[") else (ln.strip() for ln in raw_s.splitlines() if ln.strip()))
     return out
 
 
