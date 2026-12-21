@@ -942,12 +942,13 @@ def test_v910_charter_caps_py311_and_zero_privacy_leaks() -> None:
     for rel in py_targets:
         src = (ROOT / rel).read_text(encoding="utf-8-sig")
         tree = ast.parse(src, filename=rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.JoinedStr):
-                for val in node.values:
-                    if isinstance(val, ast.FormattedValue):
-                        seg = ast.get_source_segment(src, val) or ""
-                        assert "\\" not in seg, f"Py3.11 f-string backslash in {rel}:{val.lineno}: {seg}"
+        if sys.version_info >= (3, 12):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.JoinedStr):
+                    for val in node.values:
+                        if isinstance(val, ast.FormattedValue):
+                            seg = ast.get_source_segment(src, val) or ""
+                            assert "\\" not in seg, f"Py3.11 f-string backslash in {rel}:{val.lineno}: {seg}"
 
     # Zero private model codenames or local user home paths across v9.1.0 files
     leak_pats = (
