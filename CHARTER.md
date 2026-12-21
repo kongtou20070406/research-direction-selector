@@ -72,6 +72,12 @@ This charter defines the binding architectural rules, CI-enforced budgets, epist
   3. **Lossless Context References + Code-as-Query:** `gist` is strictly a human dashboard preview—pass raw pointers (`context_refs`: file+line ranges, JSON receipts, git patches, `obelisk:<query>` / `rds recall`) so downstream nodes read primary truth directly.
   4. **LLM as ALU, RDS Control Plane as OS:** Models focus on reasoning and edits; SQLite WAL state, Git worktree isolation/rollback, deterministic `verify_cmd` (with bounded auto-rework), negative-memory `tombstones`, and `max_depth`/`token_budget` limits execute deterministically at 0 tokens.
   5. **`swarm it` Multi-Harness Auto-Routing:** Decouple scheduling from any single CLI; on `swarm it` / `/swarm-it`, run host-native subagents concurrently with `rds swarm --harness auto` across locally installed CLIs (`codex` for coding/tests, `claude` for architecture/review/refactor, `pi`/`gemini` for parallel probes/maps, quota-aware fallback via `rds ops probe-harnesses`).
+- **Minimal Sufficient Structure & OS-Primitive Principles (5 Runtime Rules):**
+  1. **Mechanism-Policy Separation:** Intelligence does not belong in hardcoded pipelines; the runtime owns locks, TTL leases, crash-safe receipts, and integrity checks (`rds program run exec`), while models own reasoning and scientific policy.
+  2. **Downstream Deterministic Verification Over Upstream Heuristics:** Verify objective evidence pointers, sealed SHA-256 hashes, and legal state transitions downstream rather than building brittle upstream heuristic detectors.
+  3. **Non-Destructive Evidence & Anti-Fossilization:** Preserve raw evidence alongside typed belief-evolution edges (`replaces`/`supplements`/`confirms`/`challenges`, with disputed replacement auto-downgrading to `challenges`) and enforce 4-column anti-fossilization handoffs (`rds program handoff-check`).
+  4. **Physical Permission & Tool Boundaries Over Prompt Admonition:** Enforce invariants through tool, filesystem, lock, and hash boundaries rather than repeating prompt reminders.
+  5. **Ride Existing Habits — Zero New Rituals:** Attach OS primitives to existing execution entries and prune prompt prose once tooling deterministically enforces the invariant.
 - **Companion Ecosystem:** Pairs with **[Proofline](https://github.com/kongtou20070406/proofline)** (0-GPU Roofline + Z3/Lean 4 kernel bounds) and **[Obelisk](https://github.com/tommy0103/obelisk)** (cross-session SQLite evidence recall).
 
 ---
@@ -93,7 +99,7 @@ rds taste [-q QUERY] [--compact]    # Show primary-source Scientific Taste Const
 rds flow <falsify|split|verify|panel|map> # Headless multi-agent workflows over pi CLI (isolated, bounded & resumable)
 rds swarm <init|add|call|resume|a2a|harnesses|expand|prune|verify|finalize> # RLM recursive coroutine & multi-harness (`--harness auto`) swarm OS
 rds ops probe-harnesses [--json]    # Probe local CLI harnesses (`pi`/`codex`/`claude`/`gemini`), versions & latencies
-rds program <check|rollup|split|seal-run|align|calibrate> # 4-state proposition DAG, GOAL split, north-star drift align & sealed run_spec (`--eval-file`)
+rds program <check|rollup|split|seal-run|run|evolve|handoff-check|align|calibrate> # 4-state DAG, 3-state crash-safe run FSM, belief edges, 4-column handoff check, north-star align & calibrate
 rds probe [--train/--eval|--check-stall-history] # Data shortcut, tuning-stall, OOF & TABLE_PLAN probe
 rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN # Proofline 3x pre-run efficiency loop
 rds resources [fleet|preflight|queue|leases|release] [--bench] [--json] # Local + remote SSH hardware/TFLOP/s probe & FIFO conflict-free GPU lease preflight
