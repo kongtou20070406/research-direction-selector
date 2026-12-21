@@ -23,7 +23,6 @@ FRONTIER_CONTINUATION_RE = re.compile(
     re.I,
 )
 
-# Canonical 0-token cold-read tunnel-vision patterns (SSOT for rds_cold_read & skill_router fast-path)
 PATCHWORK_RE = re.compile(
     r"(?:[3-9]\s*(?:项|条|个)(?:独立|并列)?(?:原创)?(?:学术)?发现|发现\s*[34]|4\s+independent\s+findings|patchwork)",
     re.I,

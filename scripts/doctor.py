@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import datetime as dt
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import sys
+import tokenize
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -31,6 +34,165 @@ import rds_workspace  # noqa: E402
 import sync_skills  # noqa: E402
 
 _PATCH_DATE_RE = re.compile(r"date=(\d{4}-\d{2}-\d{2})")
+_HYGIENE_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".hypothesis", "node_modules", "_deps", "vendor", "third_party", "runs", "archive", "scratch", "tests", ".venv", "venv", "dist", "build", ".gate_cache"})
+_HYGIENE_RULE_CAPS = {"agents.md": 60, "claude.md": 80, "skill.md": 60}
+_HYGIENE_ORPHAN_EXEMPT = frozenset({"__init__.py", "rds_cli.py", "doctor.py", "bootstrap.py", "check_routes.py", "sync_skills.py", "setup.py"})
+_HYGIENE_JS_EXTS = frozenset({".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"})
+_HYGIENE_SH_EXTS = frozenset({".sh", ".bash"})
+_HYGIENE_REF_EXTS = frozenset({".py", ".md", ".json", ".toml", ".yml", ".yaml", ".sh", ".bash", ".ps1"})
+_HYGIENE_SCAN_EXTS = _HYGIENE_JS_EXTS | _HYGIENE_SH_EXTS | _HYGIENE_REF_EXTS
+_HYGIENE_MAX_BYTES = 2_000_000
+_EXCUSE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:workaround|hack|compat(?:ibility)?|temporary|temp(?![A-Za-z0-9_])|todo|fixme|xxx|"
+    r"keep\s+for|for\s+now|quick\s+fix|band-?aid|kludge|do\s+not\s+remove|legacy\s+(?:compat|shim|hack|workaround))(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_ANCHOR_RE = re.compile(
+    r"https?://|(?<![A-Za-z0-9_])arxiv:|(?<![A-Za-z0-9_])(?:ADR|GH)-\d+(?![0-9A-Za-z_])|"
+    r"(?<![A-Za-z0-9_])(?:PR|issue)\s*#?\d+(?![0-9A-Za-z_])|(?<![A-Za-z0-9_])obelisk:|"
+    r"(?<![A-Za-z0-9_])Eq\.?\s*\(|(?<![A-Za-z0-9_])(?:RFC|PEP)\s*\d+(?![0-9A-Za-z_])",
+    re.IGNORECASE,
+)
+_PRAGMA_RE = re.compile(r"^\s*(?:(?:noqa|pragma|pylint|fmt|ruff):|type:\s*ignore)", re.IGNORECASE)
+_JS_TOK_RE = re.compile(r'"(?:\\[\s\S]|[^"\\\n])*"|\'(?:\\[\s\S]|[^\'\\\n])*\'|`(?:\\[\s\S]|[^`\\])*`|(?P<block>/\*[\s\S]*?(?:\*/|$))|(?P<line>//[^\n]*)')
+_SH_TOK_RE = re.compile(r"\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|\"(?:\\[\s\S]|[^\"\\])*\"|\\[\s\S]|(?<![^ \t\r\n;|&()])(?P<line>#[^\n]*)")
+_IS_JUNCTION = getattr(os.path, "isjunction", lambda _p: False)
+_is_reparse = lambda p, st: _IS_JUNCTION(p) or getattr(st, "st_reparse_tag", 0) != 0
+
+
+def _is_excuse_body(body: str) -> bool:
+    return bool(body and _EXCUSE_RE.search(body) and not _PRAGMA_RE.match(body) and not _ANCHOR_RE.search(body))
+
+
+def _scan_comment_excuses(text: str, ext: str) -> list[tuple[int, str]]:
+    hits: list[tuple[int, str]] = []
+    if ext == ".py":
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                if tok.type == tokenize.COMMENT and _is_excuse_body(tok.string.lstrip("#").strip()):
+                    hits.append((tok.start[0], tok.string.strip()[:120]))
+        except (tokenize.TokenError, IndentationError):
+            pass
+        return hits
+    pat = _JS_TOK_RE if ext in _HYGIENE_JS_EXTS else (_SH_TOK_RE if ext in _HYGIENE_SH_EXTS else None)
+    if pat is None:
+        return hits
+    line, pos = 1, 0
+    for m in pat.finditer(text):
+        gd = m.groupdict()
+        raw = gd.get("line") or gd.get("block")
+        if raw is None:
+            continue
+        line, pos = line + text.count("\n", pos, m.start()), m.start()
+        if gd.get("block"):
+            for off, bl in enumerate(raw.splitlines()):
+                if _is_excuse_body(bl.strip().removeprefix("/*").removesuffix("*/").lstrip("*").strip()):
+                    hits.append((line + off, bl.strip()[:120]))
+        elif _is_excuse_body(raw[2:].strip() if raw.startswith("//") else raw.lstrip("#").strip()):
+            hits.append((line, raw.strip()[:120]))
+    return hits
+
+
+def _hygiene_result(
+    *, ok: bool, complete: bool = False, files_scanned: int = 0, truncated: bool = False,
+    skipped: list[dict] = (), excuses: list[dict] = (), bloated: list[dict] = (),
+    orphans: list[str] = (), orphans_complete: bool = False, error: str | None = None,
+) -> dict:
+    return {
+        "ok": ok, "complete": complete, "files_scanned": files_scanned, "truncated": truncated,
+        "total_skipped_files": len(skipped), "skipped_files": list(skipped)[:25],
+        "total_excuse_comments": len(excuses), "excuse_comments": list(excuses)[:25],
+        "bloated_rules": list(bloated), "orphan_scripts": list(orphans),
+        "orphan_scripts_complete": orphans_complete, "error": error,
+    }
+
+
+def scan_context_hygiene(project_dir: Path, *, max_files: int = 400) -> dict:
+    """Zero-token static hygiene audit: unanchored excuse comments, oversized rule docs, zero-caller scripts."""
+    root = Path(project_dir).expanduser().resolve()
+    if not root.is_dir():
+        return _hygiene_result(ok=False, error=f"project directory not found: {root}")
+    limit, seen_dirs = max(0, int(max_files)), set()
+    with contextlib.suppress(OSError):
+        rst = os.lstat(root)
+        if rst.st_dev and rst.st_ino:
+            seen_dirs.add((rst.st_dev, rst.st_ino))
+    scripts_dir, remaining = root / "scripts", {}
+    with contextlib.suppress(OSError):
+        if scripts_dir.is_dir() and not scripts_dir.is_symlink() and not _is_reparse(str(scripts_dir), os.lstat(scripts_dir)):
+            for f in sorted(scripts_dir.glob("*.py")):
+                with contextlib.suppress(OSError):
+                    if f.is_file() and not f.is_symlink() and not _is_reparse(str(f), os.lstat(f)) and f.name.casefold() not in _HYGIENE_ORPHAN_EXEMPT:
+                        remaining[f.stem.casefold()] = f.relative_to(root).as_posix()
+    stem_re = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(s) for s in sorted(remaining, key=len, reverse=True)) + r")(?![A-Za-z0-9_])", re.IGNORECASE) if remaining else None
+
+    all_excuses, bloated_rules, all_skipped = [], [], []
+    files_scanned, truncated, queue = 0, False, collections.deque([root])
+    while queue and not truncated:
+        cur = queue.popleft()
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            all_skipped.append({"file": cur.relative_to(root).as_posix() if cur != root else ".", "reason": "unreadable_dir"})
+            continue
+        for entry in entries:
+            name_cf, p = entry.name.casefold(), Path(entry.path)
+            rel = p.relative_to(root).as_posix()
+            try:
+                if entry.is_symlink():
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if _is_reparse(entry.path, st):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if name_cf not in _HYGIENE_SKIP_DIRS:
+                        dkey = (st.st_dev, st.st_ino) if (st.st_dev and st.st_ino) else None
+                        if dkey is None or dkey not in seen_dirs:
+                            if dkey is not None:
+                                seen_dirs.add(dkey)
+                            queue.append(p)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                all_skipped.append({"file": rel, "reason": "unreadable"})
+                continue
+            ext = p.suffix.lower()
+            if ext not in _HYGIENE_SCAN_EXTS and name_cf not in _HYGIENE_RULE_CAPS:
+                continue
+            if files_scanned >= limit:
+                truncated = True
+                break
+            if st.st_size > _HYGIENE_MAX_BYTES:
+                all_skipped.append({"file": rel, "reason": "oversize"})
+                continue
+            try:
+                text = p.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                all_skipped.append({"file": rel, "reason": "unreadable"})
+                continue
+            files_scanned += 1
+            cap = _HYGIENE_RULE_CAPS.get(name_cf)
+            if cap is not None and (n_lines := len(text.splitlines())) > cap:
+                bloated_rules.append({"file": rel, "lines": n_lines, "cap": cap})
+            all_excuses.extend({"file": rel, "line": ln, "text": sn} for ln, sn in _scan_comment_excuses(text, ext))
+            if remaining and stem_re is not None and ext in _HYGIENE_REF_EXTS and not (
+                ext == ".py" and (name_cf.startswith("test_") or name_cf.endswith("_test.py"))
+            ):
+                rel_nc = os.path.normcase(rel)
+                for m in stem_re.finditer(text):
+                    if (s := m.group(0).casefold()) in remaining and os.path.normcase(remaining[s]) != rel_nc:
+                        del remaining[s]
+
+    all_excuses.sort(key=lambda item: (item["file"], item["line"]))
+    bloated_rules.sort(key=lambda item: item["file"])
+    all_skipped.sort(key=lambda item: item["file"])
+    return _hygiene_result(
+        ok=(not all_excuses and not bloated_rules), complete=(not truncated and not all_skipped),
+        files_scanned=files_scanned, truncated=truncated, skipped=all_skipped, excuses=all_excuses,
+        bloated=bloated_rules, orphans=[] if truncated else sorted(remaining.values()), orphans_complete=not truncated,
+    )
 
 
 def _load_gate_mod(name: str):
@@ -217,7 +379,7 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
             except ValueError:
                 brief = {}
         if n_cards > 0 and brief.get("experiment_record") != "run_spec":
-            rows.append(("records", "WARN", f"{n_cards} legacy markdown card(s); new runs can use automatic `rds program seal-run` (run_spec.sealed.json)"))
+            rows.append(("records", "WARN", f"{n_cards} legacy markdown card(s); new runs can use automatic `rds program run exec` (run_spec.sealed.json)"))
         else:
             rows.append(("records", "OK", f"experiment_record={brief.get('experiment_record', 'default')} (legacy cards={n_cards} read-only)"))
 
@@ -253,6 +415,20 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
     else:
         rows.append(("freshness", "OK", f"top-level ledgers up to date ({fr.get('ref_ledger') or 'no ledger'})"))
 
+    hyg = scan_context_hygiene(root)
+    orph_note = f", orphans={len(hyg['orphan_scripts'])}" if hyg["orphan_scripts"] else ""
+    if hyg["ok"] and hyg["complete"]:
+        rows.append(("hygiene", "OK", f"scanned {hyg['files_scanned']} file(s), 0 excuse comments, 0 bloated rules{orph_note}"))
+    else:
+        ptrs = [f"{e['file']}:{e['line']}" for e in hyg["excuse_comments"][:2]]
+        if len(ptrs) < 2:
+            ptrs.extend(f"{b['file']}:{b['lines']}L" for b in hyg["bloated_rules"][: 2 - len(ptrs)])
+        inc = (["truncated"] if hyg["truncated"] else []) + ([f"skipped={hyg['total_skipped_files']}"] if hyg["total_skipped_files"] else [])
+        err_s = f", error={hyg['error']}" if hyg.get("error") else ""
+        inc_s = f", incomplete({'/'.join(inc)})" if inc else ""
+        ptr_s = f" (e.g. {', '.join(ptrs)})" if ptrs else ""
+        rows.append(("hygiene", "WARN", f"excuse_comments={hyg['total_excuse_comments']}, bloated_rules={len(hyg['bloated_rules'])}{orph_note}{err_s}{inc_s}{ptr_s} -> run `rds doctor --hygiene`"))
+
     return rows
 
 
@@ -262,24 +438,42 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-tasks", action="store_true", help="Skip background scheduler/daemon inspection")
     ap.add_argument("--project", type=Path, default=None, help="Project directory to inspect for schema/patch/stall health")
     ap.add_argument("--retro", action="store_true", help="Run full project retro audit (auto-discovers project if --project omitted)")
+    ap.add_argument("--hygiene", action="store_true", help="Run 0-token context-hygiene audit only (excuse comments, rule caps, orphan scripts)")
+    ap.add_argument("--strict", action="store_true", help="With --hygiene, exit 1 when hygiene warnings or incomplete scans occur")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
+    if args.hygiene:
+        proj = args.project if args.project is not None else Path(rds_workspace.discover_workspace()["project_root"])
+        rep = scan_context_hygiene(proj)
+        if args.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            status, trunc = ("OK" if (rep["ok"] and rep["complete"]) else "WARN"), (" (truncated)" if rep["truncated"] else "")
+            skip_s = f" skipped={rep['total_skipped_files']}" if rep["total_skipped_files"] else ""
+            orph_s = str(len(rep["orphan_scripts"])) if rep["orphan_scripts_complete"] else "skipped(truncated)"
+            lines = [f"HYGIENE [{status}] files={rep['files_scanned']}{trunc}{skip_s} excuse_comments={rep['total_excuse_comments']} bloated_rules={len(rep['bloated_rules'])} orphan_scripts={orph_s}"]
+            if rep.get("error"):
+                lines.append(f"  ERROR : {rep['error']}")
+            lines.extend(f"  RULE  : {b['file']} ({b['lines']}L > {b['cap']}L)" for b in rep["bloated_rules"])
+            lines.extend(f"  EXCUSE: {e['file']}:{e['line']} {e['text']}" for e in rep["excuse_comments"][:10])
+            if rep["total_excuse_comments"] > 10:
+                lines.append(f"  ... and {rep['total_excuse_comments'] - 10} more excuse comment(s)")
+            lines.extend(f"  ORPHAN: {o}" for o in rep["orphan_scripts"][:10])
+            if len(rep["orphan_scripts"]) > 10:
+                lines.append(f"  ... and {len(rep['orphan_scripts']) - 10} more orphan script(s)")
+            lines.extend(f"  SKIP  : {s['file']} ({s['reason']})" for s in rep["skipped_files"][:5])
+            print("\n".join(lines))
+        return 1 if (rep.get("error") or (args.strict and (not rep["ok"] or not rep["complete"]))) else 0
+
     rows = [
-        ("skills", *_check_skills()),
-        ("routes", *_check_routes()),
-        ("taste", *_check_taste()),
-        ("env", *_check_env(detailed=bool(args.env))),
-        ("resources", *_check_resources()),
-        ("storage", *_check_storage()),
-        ("frontier", *_check_frontier()),
-        ("upgrade", *_check_upgrade()),
-        ("tasks", *_check_tasks(skip=bool(args.no_tasks))),
+        ("skills", *_check_skills()), ("routes", *_check_routes()), ("taste", *_check_taste()),
+        ("env", *_check_env(detailed=bool(args.env))), ("resources", *_check_resources()),
+        ("storage", *_check_storage()), ("frontier", *_check_frontier()),
+        ("upgrade", *_check_upgrade()), ("tasks", *_check_tasks(skip=bool(args.no_tasks))),
     ]
     if args.project is not None or args.retro:
-        proj = args.project
-        if proj is None:
-            proj = Path(rds_workspace.discover_workspace()["project_root"])
+        proj = args.project if args.project is not None else Path(rds_workspace.discover_workspace()["project_root"])
         rows.extend(run_project_retro(proj))
 
     if args.json:

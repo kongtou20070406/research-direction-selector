@@ -498,8 +498,6 @@ def select_harness(
     )
     ready_harnesses = [h for h in SUPPORTED_HARNESSES if isinstance(probe_map.get(h), dict) and probe_map[h].get("available")]
     ready_set = set(ready_harnesses)
-
-    # Build joint `(harness, model)` candidate list from explicit model -> profile pools -> role map -> generic order
     raw_pairs: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
 
@@ -535,8 +533,6 @@ def select_harness(
         pi_cfg = (probe_map.get("pi") or {}).get("configured_models") or []
         long_hits = [m for m in [*pool_models, *pi_cfg] if _LONG_CTX_MODEL_RE.search(str(m))]
         pool_models = [*long_hits, *[m for m in pool_models if m not in long_hits]]
-
-    # For coding/math, prioritize native codex-family models ahead of generic gateway coding models when codex is ready
     if bucket in ("coding", "math") and ("codex" in ready_set or not ready_set):
         native_first = [m for m in pool_models if _model_preferred_harness(m) == "codex"]
         pool_models = [*native_first, *[m for m in pool_models if m not in native_first]]
@@ -546,16 +542,12 @@ def select_harness(
     models_map = prof.get("models") if isinstance(prof.get("models"), dict) else {}
     role_cands = [str(models_map.get(rk) or "").strip() for rk in _BUCKET_PROFILE_ROLES.get(bucket, ())]
     _add_model_cands(role_cands)
-
-    # Generic fallback harnesses (preserves clean behavior when profile has no quota_pools)
     base_h_order = list(_BUCKET_HARNESS_ORDER.get(bucket, ("pi", "codex", "claude", "gemini")))
     for h in base_h_order:
         if ready_set and h not in ready_set:
             continue
         if not any(ph == h for ph, _ in raw_pairs):
             _add_pair(h, _default_model_for_harness(h, write_enabled=write_enabled, bucket=bucket, profile=prof))
-
-    # Filter to ready harnesses if any are ready; else keep full candidate list for offline/mocked fallback
     filtered = [p for p in raw_pairs if (not ready_set or p[0] in ready_set)]
     if not filtered:
         filtered = [(h, _default_model_for_harness(h, write_enabled=write_enabled, bucket=bucket, profile=prof)) for h in base_h_order]

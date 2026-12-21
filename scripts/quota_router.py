@@ -855,7 +855,6 @@ def brief_quota_lines(
     if not rep["gateway_online"]:
         return []
     segments: list[str] = []
-    # Use coarse, zero-churn bands in PreInvocation briefs so small decimal ticks never trigger [状态增量] spam.
     healthy_provs = {p for p, info in (rep.get("providers") or {}).items() if info.get("available") and info.get("pace_status") != "CONSERVE"}
     conserve = [a for a in rep["conserve_alerts"] if not (a["provider"] in healthy_provs and "free" in str(a.get("plan") or "").lower())]
     if conserve:

@@ -180,8 +180,6 @@ def check_causal_blindness(fn: Callable, state, actions, *, tol: float = 1e-6, n
             if a.grad is not None:
                 leak = float(a.grad[:, t + 1 :].abs().max().item())
                 max_leak = max(max_leak, leak)
-
-    # Forward perturbation check across ALL time-indexed outputs (paired +/- signs + float32 cast catches int/bool/threshold/detached leaks)
     base_snaps = [yt.detach().clone() for _, yt in all_time_outs]
     p_gen = torch.Generator()
     p_gen.manual_seed(4242)

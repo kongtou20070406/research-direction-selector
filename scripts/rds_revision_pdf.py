@@ -351,9 +351,8 @@ def _locate_quote_quads(page: Any, quote: str, occurrence: int = 1) -> list[Any]
     fitz = _import_fitz()
     q_words = [t for t in (_norm_tok(w) for w in quote.split()) if t]
     if q_words:
-        raw_words = page.get_text("words") or []  # (x0, y0, x1, y1, word, block, line, wno)
-        # Merge ONLY genuine line-end hyphenated wraps (`im-` + next-line `plicit` -> `implicit` / `fixed-` + `evidence` -> `fixed-evidence`)
-        logical: list[tuple[str, str, list[Any]]] = []  # (norm_with_hyphen, norm_no_hyphen, word_tuples)
+        raw_words = page.get_text("words") or []
+        logical: list[tuple[str, str, list[Any]]] = []
         i = 0
         while i < len(raw_words):
             w = raw_words[i]
@@ -493,8 +492,6 @@ def _render_overview_page(p: Any, spec: dict[str, Any], *, front_pages: int) -> 
         ly = min(762.0, box_y1 + 18.0)
     else:
         ly = min(762.0, y + 18.0)
-
-    # 3-color semantic highlight legend
     p.insert_htmlbox(fitz.Rect(_MARGIN_L, ly - 1, _MARGIN_L + 54, ly + 15), "<div style='font-size:8.2pt;font-weight:bold;color:#4B5563'>重点标注</div>", css=_BASE_CSS)
     lx = _MARGIN_L + 58
     for cat_key in ("added_evidence", "argument_shift", "needs_check"):
@@ -732,8 +729,6 @@ def build_revision_pdf(
             _render_overview_page(out_doc[0], clean, front_pages=front_pages)
             if clean["review_page"] is not None:
                 _render_review_page(out_doc[1], clean, front_pages=front_pages)
-
-            # Apply 3-color native Highlight annotations FIRST on pristine manuscript pages (before top nav strips!)
             hl_by_page: dict[int, list[dict[str, Any]]] = {}
             for hl in clean["highlights"]:
                 hl_by_page.setdefault(hl["page"], []).append(hl)
@@ -762,8 +757,6 @@ def build_revision_pdf(
                 pg = out_doc[front_pages + orig_p - 1]
                 banner = clean["page_banners"].get(orig_p) or next((it["title"] for it in clean["overview_items"] if it["page"] == orig_p), "")
                 _overlay_manuscript_strip(pg, paper_name=clean["paper_name"], orig_page=orig_p, banner=banner, has_review_page=(front_pages == 2))
-
-            # Merge TOC: Page A, optional Page B, 重点对照, and preserved original TOC
             toc: list[list[Any]] = [[1, "A  修订概览", 1]]
             if front_pages == 2:
                 toc.append([1, "B  证据复核与校读建议", 2])

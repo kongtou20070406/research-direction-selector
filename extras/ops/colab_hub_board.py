@@ -34,7 +34,7 @@ _WIN_KW = ops_common.WIN_NO_WINDOW
 
 BOARD = "00-Colab任务调度台.md"
 
-RETIRING_LEASE = -1.0  # idle_since sentinel while a failed session is awaiting stop
+RETIRING_LEASE = -1.0
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, project TEXT NOT NULL, repo_root TEXT NOT NULL,
@@ -701,7 +701,6 @@ def _install_daemon(args, hub_dir, vault, *, script_path=None):
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="mbcs", errors="replace", check=False, **_WIN_KW)
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout).strip() or f"schtasks exited {res.returncode}")
-    # Remove default 72h execution cap & battery stop and mark Hidden=true (best-effort).
     ps_tune = (
         "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
         "-ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden; "

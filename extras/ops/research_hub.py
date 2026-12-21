@@ -238,8 +238,6 @@ def _load_colab(vault: Path) -> dict:
         "done": 0,
         "failed": 0,
     }
-
-    # Augment counts and historical jobs from Colab Hub DB when available (read-only)
     hub_home = rds_profile.resolve_colab_hub_dir()
     db_path = hub_home / "hub.db"
     db_used = False
@@ -286,8 +284,6 @@ def _load_colab(vault: Path) -> dict:
                     }
         except sqlite3.Error:
             pass
-
-    # Enrich running/queued jobs with live progress & ETA parsed from tail logs (O(1) read)
     logs_dir = hub_home / "logs"
     for j in jobs_by_id.values():
         log_f = (logs_dir / f"{j['id']}.log") if (j["status"] == "running" and "PYTEST_CURRENT_TEST" not in os.environ) else None
@@ -299,8 +295,6 @@ def _load_colab(vault: Path) -> dict:
         counts["queued"] = sum(1 for j in jobs_by_id.values() if j["status"] == "queued")
         counts["done"] = sum(1 for j in jobs_by_id.values() if j["status"] == "done")
         counts["failed"] = sum(1 for j in jobs_by_id.values() if j["status"] == "failed")
-
-    # Real local GPU: prefer live daemon telemetry in colab_hub_state.json; avoid stale colab_* fallback
     lg_raw = state.get("local_gpu")
     local_gpu: dict | None = None
     if isinstance(lg_raw, dict) and lg_raw.get("name"):
@@ -452,8 +446,6 @@ def format_ai_quota(accounts_raw: list[dict], report: dict | None = None) -> dic
             "tone": tone,
             "detail_zh": detail,
         })
-
-    # Fallback when gateway accounts list is unavailable: summarize from report["providers"]
     if not rows and isinstance(rep.get("providers"), dict):
         for prov, info in rep["providers"].items():
             if not isinstance(info, dict):
@@ -503,8 +495,6 @@ def _load_projects(vault: Path, today: _dt.date) -> list[dict]:
     raw = _read_json(vault / "知识库" / "_数据" / "项目.json")
     if not isinstance(raw, dict):
         return []
-
-    # Detect shared roots (primary & sub-line sharing one directory) so secondary projects don't copy root focus
     root_owners: dict[str, str] = {}
     for name, cfg in raw.items():
         if not isinstance(cfg, dict):

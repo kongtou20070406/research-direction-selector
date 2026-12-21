@@ -85,7 +85,7 @@ def _linked(path):
 
 def _tree(root, ignore_git=False):
     """Walk without descending into symlinks or Windows junctions."""
-    for directory, subdirs, filenames in os.walk(root):  # Path.walk is 3.12+
+    for directory, subdirs, filenames in os.walk(root):
         directory = Path(directory)
         if ignore_git and directory == root and ".git" in subdirs:
             subdirs.remove(".git")
@@ -263,7 +263,6 @@ def check_shared(shared_dir) -> list[str]:
     for directory, filenames in _tree(destination, ignore_git=True):
         for filename in sorted(filenames):
             name = (directory / filename).relative_to(destination).as_posix()
-            # contrib/ holds collaborators' pull-request submissions; tools/contrib.py checks them.
             if name not in allowed and not name.startswith("contrib/"):
                 problems.append(f"{name}: unexpected file")
     return problems

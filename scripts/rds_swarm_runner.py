@@ -247,8 +247,6 @@ def run_worker_once(
             model=actual_model, res=res, parsed=parsed, verifier=ver,
             budget_exceeded=budget_exceeded, overage_tokens=(total_tokens - token_budget) if budget_exceeded else 0,
         )
-
-        # Deterministic verify_cmd auto-rework loop using native session resume + automatic tombstone on exhaustion
         rework_max = min(10, max(0, int(worker.get("auto_rework_max") or 0)))
         rework_count = int(worker.get("auto_rework_count") or 0)
         extra_resumes = 0

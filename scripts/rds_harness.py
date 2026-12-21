@@ -223,8 +223,6 @@ def parse_stream(harness: str, raw: str) -> dict[str, Any]:
                     texts.append(resp)
                 _merge_usage(usage, ev.get("usage") or ev.get("stats"))
             continue
-
-        # Default / pi JSONL events
         if etype in ("tool_execution_start", "tool_call"):
             tool_calls.append({"name": str(ev.get("toolName") or ev.get("name") or ""), "args": ev.get("args")})
         msg = ev.get("message") if isinstance(ev.get("message"), dict) else None

@@ -286,8 +286,6 @@ def swarm_call(
             base_ref=sw["base_ref"],
             parent_rows=[prow],
         )
-
-        # Inherit lossless context references from parent + staged patches + explicit caller refs
         overflow_p = ws_root / "receipts" / f"{child_name}_refs_index.json"
         merged_refs = rt.collect_parent_context_refs([prow], patches, context_refs or [], overflow_index_path=overflow_p)
 

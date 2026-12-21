@@ -171,8 +171,6 @@ def apply_migration(project_dir: Path | None = None, *, mode: str = "") -> dict:
             dest = backup_dir / path.name
             shutil.copy2(path, dest)
             backed_up.append(str(dest))
-
-    # 1. Upgrade .agents/brief.json
     brief_p = root / ".agents" / "brief.json"
     brief: dict = {}
     if brief_p.is_file():
@@ -196,8 +194,6 @@ def apply_migration(project_dir: Path | None = None, *, mode: str = "") -> dict:
         brief_p.parent.mkdir(parents=True, exist_ok=True)
         brief_p.write_text(json.dumps(new_brief, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         changed.append(str(brief_p))
-
-    # 2. Upgrade program.json statuses to strict four-state (non-destructive)
     prog_p = root / "program.json"
     migrated_props = 0
     if prog_p.is_file():

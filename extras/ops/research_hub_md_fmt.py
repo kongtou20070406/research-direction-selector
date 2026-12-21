@@ -153,7 +153,6 @@ def first_complete_clause(text: str, max_len: int = 210) -> str:
     s = re.sub(r"\s+", " ", str(text or "")).strip()
     if len(s) <= max_len:
         return s.rstrip(" ；;")
-    # Scan top-level (depth == 0) sentence boundaries so we never split inside `（...；...）`
     depth = 0
     best_semi = -1
     for i, ch in enumerate(s[: max_len + 1]):
@@ -393,7 +392,6 @@ def extract_goal_criteria_with_progress(goal_md_text: str, root: Path | None) ->
         if hit:
             c["pct"] = hit["pct"]
             c["fraction"] = hit["fraction"]
-    # Preserve any progress-only codes if GOAL.md didn't list them
     seen = {c["code"] for c in conds}
     for code, hit in sorted(by_code.items()):
         if code not in seen:

@@ -352,8 +352,6 @@ def build_brief(
         def _rem_chars() -> int:
             sep = 1
             return DELTA_MAX_CHARS - _delta_total() - sep
-
-        # Priority 1: Freshness alert
         next_fresh_sig = prev.get("fresh_sig") or ""
         if not fresh_sig:
             next_fresh_sig = ""
@@ -362,8 +360,6 @@ def build_brief(
             if line and _delta_total(line) <= DELTA_MAX_CHARS:
                 delta_parts.append(line)
                 next_fresh_sig = fresh_sig
-
-        # Priority 2: BELIEFS + NOTEBOOK tracked independently (never swallow second file change)
         next_nb_primary_sig = prev.get("nb_primary_sig") or ""
         next_nb_sec_sig = prev.get("nb_sec_sig") or ""
         if not next_nb_primary_sig and not next_nb_sec_sig and nb_sig and prev.get("nb_sig") == nb_sig:
@@ -394,8 +390,6 @@ def build_brief(
             if (next_nb_primary_sig == nb_primary_sig and next_nb_sec_sig == nb_sec_sig)
             else (prev.get("nb_sig") or "")
         )
-
-        # Priority 3: Frontier timeline update (1:1 sig <-> rendered first_tl)
         next_tl_sig = prev.get("tl_sig") or ""
         if not tl_sig:
             next_tl_sig = ""
@@ -404,8 +398,6 @@ def build_brief(
             if line and _delta_total(line) <= DELTA_MAX_CHARS:
                 delta_parts.append(line)
                 next_tl_sig = tl_sig
-
-        # Priority 4: At most 1 unseen anchor (dropped cleanly if it doesn't fit; never mid-sentence chopped)
         emitted_ids: list[str] = []
         for aid, anc in selected_pairs:
             aline = _render_anchor_line(anc)
@@ -430,7 +422,6 @@ def build_brief(
             return ""
         return delta_hdr + "\n" + "\n".join(delta_parts)
 
-    # Turn 1 (or stateless call): assemble within max_chars without mid-sentence chopping anchors
     reminder = str(prof.get("brief_reminder") or "")
     post_sections = [reminder] if reminder.strip() else []
     body_budget = max(120, max_chars - len(title) - 2)

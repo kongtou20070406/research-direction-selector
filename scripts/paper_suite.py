@@ -29,7 +29,6 @@ def _mod(name: str) -> Any:
 
 DIMENSIONS: tuple[str, ...] = ("formal_integrity", "prose_ai_flavor", "table_exhibit_parity", "layout_geometry", "figure_craft", "simulated_review")
 
-# Single-owner surface map preventing cross-script double counting across dimensions.
 CANONICAL_OWNER: dict[str, str] = {
     "SHRINK_RESIZEBOX": "layout_geometry", "SHRINK_SCALEBOX": "layout_geometry", "TAB-RESIZEBOX-CRAM": "layout_geometry",
     "CLARITY-LONG-SENTENCE": "prose_ai_flavor", "RHYTHM-LONG-RUN": "prose_ai_flavor", "UNDEFINED_REF": "formal_integrity",
@@ -398,8 +397,6 @@ def run_paper_suite(
     eff_venue = infer_venue(paper_root, main_tex, cfg, active_files, explicit=venue)
     expanded_text, line_owners = _expand_active_tex(paper_root, main_tex, active_files, single_file=single_file)
     deduped: list[dict[str, Any]] = []
-
-    # 1. Formal integrity (using the exact resolved active_files shared across the suite)
     pg_srcs, rep_pg = [pg.Src(rel, p, txt, txt) for rel, p, txt in active_files], pg.Report()
     if not pg_srcs: rep_pg.errors.append(f"no LaTeX source files matched under {paper_root}")
     consumed_sorries = set() if (single_file and t_res.is_file()) else pg.check_single_tex_source(paper_root, pg_srcs, cfg, rep_pg, allow_sorry=True)
@@ -424,8 +421,6 @@ def run_paper_suite(
             else: dst.append((_extract_code(item, "FORMAL-CHECK"), item))
     if bridged_narr:
         deduped.append({"code": "GATE-NARRATIVE-BRIDGE", "dropped_from": "formal_integrity", "canonical_owner": "prose_ai_flavor+table_exhibit_parity", "count": bridged_narr, "reason": "narrative checks routed directly to prose_ai_flavor/table_exhibit_parity"})
-
-    # 4. Layout geometry (evaluated before narrative bucketing so SHRINK_RESIZEBOX owns \resizebox)
     la_root, la_tex, la_log, la_pdf = la._discover_inputs(t_res if (single_file and t_res.is_file()) else paper_root, [main_tex] if (main_tex and not single_file) else None, None, None)
     la_scan_files = la_tex if (single_file and t_res.is_file()) else list(dict.fromkeys([*(p for _, p, _ in active_files), *la_tex]))
     la_raw: list[dict[str, Any]] = []
@@ -456,8 +451,6 @@ def run_paper_suite(
     n_layout_rb = sum(1 for c, _ in (*layout_errs, *layout_warns) if c == "SHRINK_RESIZEBOX")
     lt_m = _mod("latex_text")
     lbl_to_file = {lm.group(1).strip(): rel for rel, _, txt in active_files for lm in _LABEL_RE.finditer(lt_m.strip_tex_comments(txt))}
-
-    # 2 & 3. Prose/AI-flavor + Table/Exhibit parity over in-place expanded text (respecting \appendix & \section{}\input{})
     main_rel = active_files[0][0] if active_files else (main_tex.name if main_tex else "main.tex")
     narr = pnc.check_narrative_texts([(main_rel, expanded_text)], cfg=cfg) if active_files else {"errors": [], "warnings": []}
     prose_errs, prose_warns, table_errs, table_warns = [], [], [], []
@@ -516,8 +509,6 @@ def run_paper_suite(
         "overall_status": _compute_overall_status(dims), "dimensions": dims, "conflicts_deduped": deduped,
         "canonical_owner": CANONICAL_OWNER, "factual_anchors": extract_factual_anchors(active_files, expanded_text=expanded_text),
     }
-
-    # 6. Optional simulated close-read review with deterministic scorecard embedded
     if prepare_review or with_review:
         rp, dry_run = _mod("review_panel"), bool(prepare_review)
         with tempfile.TemporaryDirectory(prefix="rds_suite_rev_") as td:

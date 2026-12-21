@@ -342,8 +342,6 @@ def dispatch_worker(
             )
     preexisting_dirty = [] if pure_reasoning else awd.git_changed_files(repo)
     baseline_dirty_hashes = awd.snapshot_dirty_hashes(repo) if (allow_dirty and preexisting_dirty and not pure_reasoning) else None
-
-    # Read-only workers tolerate parallel-session dirty trees; write workers fail fast unless explicitly allowed.
     if sandbox != "read-only" and not allow_dirty and preexisting_dirty:
         msg = (
             f"workspace-write refused on dirty tree (parallel session edits: {preexisting_dirty[:5]}). "

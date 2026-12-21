@@ -141,7 +141,6 @@ def _find_paper_layout(
                 return {"paper_dir": pdir, "gate_cfg": cfg_p if cfg_p.is_file() else None, "main_tex": h, "pdf": pdf_c, "bib": _find_bib(pdir, h)}
             return {"paper_dir": pdir, "gate_cfg": cfg_p if cfg_p.is_file() else None, "main_tex": h, "pdf": None, "bib": _find_bib(pdir, None)}
         if h.is_dir():
-            # Walk up from hint to project_root first (e.g., invoked inside `paper/sections_en/`)
             probe = h
             for _ in range(4):
                 if (probe / "paper_gate.json").is_file():

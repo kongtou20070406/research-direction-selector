@@ -296,8 +296,6 @@ def collect_advisor_context(
     roots = tuple(dict.fromkeys((paper_root, proj_root)))
     hist_root = (history_dir or (Path.home() / ".rds" / "review_history")).expanduser().resolve()
     prior_roots = tuple(dict.fromkeys((*roots, hist_root)))
-
-    # 1. Verified evidence ledger (RESULTS.json, number_provenance.json, and paper_gate.json semantic.evidence.files)
     ev_cands: list[Path] = [
         proj_root / "RESULTS.json", paper_root / "RESULTS.json",
         paper_root / "results" / "number_provenance.json", proj_root / "results" / "number_provenance.json",
@@ -334,8 +332,6 @@ def collect_advisor_context(
         ev_blocks.append(f"[{rel} sha256={sha}]\n{txt}")
         if sum(len(b) for b in ev_blocks) >= 4_400:
             break
-
-    # 2. Author blueprint (strictly labeled AUTHOR INTENT ONLY — NOT VERIFIED EVIDENCE)
     bp_text, bp_meta = "", None
     bp_cands = [paper_root / "blueprint.md", proj_root / "blueprint.md"]
     for d in (paper_root, paper_root / "plans", proj_root, proj_root / "plans"):
@@ -351,8 +347,6 @@ def collect_advisor_context(
         rel = rc.relative_to(proj_root).as_posix() if rc.is_relative_to(proj_root) else rc.name
         bp_meta, bp_text = {"file": rel, "sha256": sha, "chars": len(txt)}, f"[{rel} sha256={sha}]\n{txt}"
         break
-
-    # 3. Prior review trajectory: explicit --prior-summary fails closed (strict containment, NO silent fallback!)
     hist_text, hist_meta = "", None
     if prior_summary is not None:
         raw_h, sha_h, err_h = _safe_read_bounded(prior_summary, max_chars=_MAX_PRIOR_BYTES, max_bytes=_MAX_PRIOR_BYTES, allowed_roots=prior_roots, is_json=True)
@@ -387,8 +381,6 @@ def collect_advisor_context(
             if isinstance(disk_hist, dict):
                 hist_text = _summarize_prior_panel(disk_hist)
                 hist_meta = {"file": "review_history", "sha256": hashlib.sha256(hist_text.encode("utf-8")).hexdigest()[:16], "chars": len(hist_text)}
-
-    # 4. Audit summary: explicit Path must be contained within allowed project/paper/history roots (fail closed!)
     aud_blk = ""
     if isinstance(audit_summary, Path):
         raw_a, _, err_a = _safe_read_bounded(audit_summary, max_chars=64_000, max_bytes=_MAX_PRIOR_BYTES, allowed_roots=prior_roots, is_json=audit_summary.suffix.lower() == ".json")

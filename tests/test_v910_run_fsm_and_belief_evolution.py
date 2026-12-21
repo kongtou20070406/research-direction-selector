@@ -970,6 +970,12 @@ def test_v910_charter_caps_py311_and_zero_privacy_leaks() -> None:
             m = pat.search(txt)
             assert m is None, f"Privacy/codename leak in {rel}: {m.group(0)!r}"
 
-    # Version 9.1.0 parity
-    assert 'version = "9.1.0"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert '"version": "9.1.0"' in (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8")
+    # Version parity (>= 9.1.0)
+    m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+    m_mcp = re.search(
+        r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"',
+        (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"),
+    )
+    assert m_py and m_mcp, "Missing version declaration in pyproject.toml or scripts/rds_swarm_mcp.py"
+    assert m_py.group(1) == m_mcp.group(1), f"Version mismatch: pyproject={m_py.group(1)} vs mcp={m_mcp.group(1)}"
+    assert tuple(int(p) for p in m_py.group(1).split(".")) >= (9, 1, 0), f"Version regression: {m_py.group(1)}"

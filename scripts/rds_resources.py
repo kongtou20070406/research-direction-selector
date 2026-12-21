@@ -618,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for r in summary["rows"]:
                 print(f"{r['name']:18s} bound={r['bound_s']:.2f}s meas={r['measured_s']} ratio={r['ratio']} flags={r['flags']}")
-        return 0  # strictly advisory, never a gate
+        return 0
 
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:

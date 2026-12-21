@@ -242,12 +242,8 @@ def compute_storage_guard(
     non_sys = [v for v in volumes if not v.get("is_system")]
     sys_vols = [v for v in volumes if v.get("is_system")]
     sys_vol = sys_vols[0] if sys_vols else (volumes[0] if volumes else None)
-
-    # Hot weights: prefer non-system SSD with largest free space, then any SSD, then largest non-system
     hot_cands = [v for v in non_sys if v.get("media") == "SSD"] or [v for v in volumes if v.get("media") == "SSD"] or non_sys or volumes
     hot_vol = max(hot_cands, key=lambda v: float(v.get("free_gb") or 0.0)) if hot_cands else None
-
-    # Cold archive: prefer HDD with largest free space, then largest non-system different from hot, then largest volume
     hdd_cands = [v for v in volumes if v.get("media") == "HDD"]
     alt_non_sys = [v for v in non_sys if not hot_vol or v.get("mount") != hot_vol.get("mount")]
     cold_cands = hdd_cands or alt_non_sys or non_sys or volumes

@@ -47,9 +47,6 @@ DEFAULT_ALIGNMENT_CFG: dict[str, Any] = {
     "auto_save_papers": False,
 }
 
-# Trigger regex covering the 4 core anti-silo moments:
-# (1) new mechanism/architecture/loss, (2) stuck/bottleneck/cross-field search,
-# (3) originality/prior-art/baseline venue-year audit, (4) unifying thesis / paper positioning.
 _TRIGGER_RE = re.compile(
     r"(?:"
     r"新架构|新机制|新方法|新损失|改模型|改架构|设计.{0,6}(?:模块|算子|损失|框架|方法)|"
@@ -339,8 +336,6 @@ def align_frontier(
 
     ctx = fw._read_project_context(root)
     expanded_queries, expand_err = _expand_queries(query, ctx, target, root=root, caller=caller)
-
-    # Step 2: Ground against real papers across expanded cross-subfield queries + local KB/frontier.
     max_cap = max(0, int(max_papers))
     per_q = max(1, min(8, max_cap)) if max_cap > 0 else 0
     by_id: dict[str, dict[str, Any]] = {}
@@ -427,8 +422,6 @@ def align_frontier(
                 "matched_query": query,
             }
     candidates = list(by_id.values())[:max_cap]
-
-    # Step 3: Grounded anti-silo synthesis via frontier-worker (strict ID allowlist).
     worker_error = expand_err
     alignment: dict[str, Any] | None = None
     if target.get("transport") != "deterministic" or caller is not None:
@@ -565,8 +558,6 @@ def align_frontier(
             }
     if alignment is None:
         alignment = _deterministic_alignment(query, candidates, anti_re)
-
-    # Anti-hallucination hard filter: ONLY papers whose IDs were actually retrieved may be shown or saved.
     saved_ids: list[str] = []
     rejected_hallucinated: list[str] = list(dict.fromkeys(alignment.pop("_rejected_pre", [])))
     if auto_save and not dry_run:
@@ -753,7 +744,6 @@ def hook_frontier_brain(
     latest_age = _age_seconds(str(latest.get("generated_at") or ""))
     if latest and latest_age is not None and latest_age <= cfg["ttl_hours"] * 3600.0:
         aid = str(latest.get("align_id") or "")
-        # Scope + relevance guard: inject cached frontier brief only on research-relevant or continuation prompts (never formatting/VCS/unrelated).
         q_toks = {t.lower() for t in rds_frontier._TOKEN_RE.findall(str(latest.get("query") or "")) if len(t) >= 3}
         p_toks = {t.lower() for t in rds_frontier._TOKEN_RE.findall(prompt or "") if len(t) >= 3}
         unrelated = bool(re.search(r"\b(git\s+(?:status|diff|log|commit|push|pull|add)|typo|spelling|format(?:ting)?|indent|lint|whitespace|rename)\b|(错别字|排版|格式|缩进)", prompt or "", re.I)) and not should_trigger_alignment(prompt)
