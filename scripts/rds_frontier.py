@@ -456,8 +456,6 @@ def scan_external_frontier(
         seen_now.add(k)
         if k not in known_keys:
             unseen.append(p)
-
-    # Stamp last_scan_at metadata when scan succeeded without hard error
     if not error:
         meta_p = default_write_target("frontier", project_root=project_root, profile=profile).with_name("frontier_meta.json")
         try:

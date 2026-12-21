@@ -51,7 +51,6 @@ _DOWNSTREAM_STUCK_RE = rds_hook_signals.DOWNSTREAM_STUCK_RE
 def cold_read_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
     prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
     raw = prof.get("cold_read_challenge") if isinstance(prof.get("cold_read_challenge"), dict) else {}
-    # 0-token deterministic trap alerts default ON; detached LLM calls are an independent opt-in toggle.
     enabled = bool(raw.get("enabled", True))
     auto_spawn_llm = bool(raw.get("auto_spawn_llm", False))
     return {
@@ -442,8 +441,6 @@ def hook_cold_read_challenge(
     root = rds_workspace.find_project_root(cwd)
     ctx_parts: list[str] = []
     user_lines: list[str] = []
-
-    # 1. Inject any finished fresh zero-context LLM Cold-Read PI challenge (once per generated_at)
     latest = _read_json(_latest_path(root))
     if latest and _age_seconds(str(latest.get("generated_at") or "")) <= cfg["ttl_hours"] * 3600.0:
         gen_ts = str(latest.get("generated_at") or "")
@@ -465,8 +462,6 @@ def hook_cold_read_challenge(
                     f"> **[RDS Cold-Read PI · 辅助思考建议]** {ch.get('sunk_cost_blind_spot', '')} — 可供参考的角度：{' / '.join(qs)}"
                 )
             updates["cold_read_injected_ts"] = gen_ts
-
-    # 2. 0-token deterministic trap detection across BOTH user prompt AND executing AI's latest report
     if not same_prompt:
         ai_tail = _extract_last_assistant_text(transcript_path)
         scan_text = "\n".join(p for p in (prompt.strip(), ai_tail) if p)

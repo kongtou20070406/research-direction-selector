@@ -87,8 +87,6 @@ _DETACH_NOTE_TOKENS = (
 # Capacity in GiB, BF16 FLOP/s, and memory bandwidth in bytes/s.
 GPU_LIMITS = {"H100": (80.0, 989e12, 3.35e12), "A100": (40.0, 312e12, 1.555e12),
               "G4": (48.0, 200e12, 800e9), "L4": (22.5, 121e12, 300e9), "T4": (15.0, 65e12, 300e9)}
-
-# Approximate Google Colab compute-unit burn rate per hour (for cost planning only).
 CU_RATES = {
     "H100": 15.0, "A100": 8.5, "G4": 5.5, "L4": 3.5, "T4": 1.5,
     "CPU_HIGHMEM": 0.5, "CPU": 0.1, "LOCAL": 0.0,

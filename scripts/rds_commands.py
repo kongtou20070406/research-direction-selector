@@ -18,7 +18,6 @@ COMMANDS_DIR = REPO_ROOT / "commands"
 COMMAND_MAX_LINES = 30
 COMMAND_MAX_BYTES = 1_800
 
-# Per-client built-in slash commands that RDS must never shadow.
 RESERVED_ANTIGRAVITY_COMMANDS: frozenset[str] = frozenset(
     "automation boost browser compact goal grill-me learn plan plugin schedule science-overview swarm teamwork".split()
 )

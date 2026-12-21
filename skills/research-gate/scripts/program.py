@@ -562,8 +562,6 @@ def align_program(
         north_star = " — ".join(lines[:2])
     else:
         north_star = extract_north_star_text(prog)
-
-    # 1. Inspect recent sealed runs for defensive/proxy drift (verifying seal integrity first)
     rdir = runs_dir if runs_dir is not None else (program_path.parent / "runs")
     recent_specs: list[dict] = []
     tampered_specs: list[str] = []
@@ -586,8 +584,6 @@ def align_program(
     )
     unproven_n = sum(int((roll.get("counts") or {}).get(k, 0)) for k in ("unproven", "open", "active"))
     proxy_drift = bool(len(tail) >= drift_window and defensive_streak >= drift_window and unproven_n > 0)
-
-    # 2. Detect evidence-grounded Goal Revision Triggers (>=2 falsified/out_of_domain leaves under same branch/root)
     by_parent: dict[str, list[dict]] = {}
     for p in (prog.get("propositions") or []):
         st = normalize_status(p.get("status"))
@@ -607,8 +603,6 @@ def align_program(
             })
 
     by_id = {str(p.get("id") or ""): p for p in (prog.get("propositions") or [])}
-
-    # 3. Anti-patchwork fragmentation detector (>=3 disconnected confirmed components lacking shared parent/dependency)
     confirmed_props = [p for p in (prog.get("propositions") or []) if normalize_status(p.get("status")) == "confirmed"]
     adj: dict[str, set[str]] = {}
     for p in (prog.get("propositions") or []):
@@ -653,8 +647,6 @@ def align_program(
             else ""
         ),
     }
-
-    # 4. Unexplained failure-boundary detector (out_of_domain/falsified without structural root cause or alternative-regime method)
     _MECH_KEYS = ("mechanism_reason", "root_cause", "alternative_regime", "failure_mechanism", "boundary_note")
     unexplained_boundaries: list[str] = []
     for p in (prog.get("propositions") or []):

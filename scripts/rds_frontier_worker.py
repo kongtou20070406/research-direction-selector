@@ -101,8 +101,6 @@ def resolve_worker_target(
                 chosen = cand
                 reason = f"quota_router.auto:{tier}"
                 break
-
-    # 1. Local OpenAI-compatible gateway (e.g. Magpie or local vLLM/Ollama proxy)
     gw = (
         os.environ.get("RDS_MAGPIE_URL", "").strip()
         or str(prof.get("magpie_gateway") or "").strip()
@@ -120,8 +118,6 @@ def resolve_worker_target(
             "api_key": os.environ.get("MAGPIE_API_KEY", "").strip() or "local-gateway",
             "reason": reason or "magpie_gateway",
         }
-
-    # 2. Direct OpenAI-compatible endpoint (OPENAI_BASE_URL + OPENAI_API_KEY / ~/.env)
     api_key, base_url, default_model = rds_profile.openai_http_credentials()
     if api_key:
         return {
@@ -131,8 +127,6 @@ def resolve_worker_target(
             "api_key": api_key,
             "reason": reason or "openai_http",
         }
-
-    # 3. Portable CLI fallback (codex / claude)
     backend = rds_profile.detect_provider_backend()
     if backend in ("codex", "claude", "magpie") and chosen:
         return {
@@ -359,7 +353,6 @@ def digest_frontier(
                     "finding": finding[:240],
                 })
         else:
-            # Offline / deterministic fallback: preserve concrete title/abstract snippet without crashing
             for p in unseen[:5]:
                 abst = str(p.get("abstract") or "").strip()
                 snippet = (abst[:160] + "…") if len(abst) > 160 else (abst or f"Matched scan query {query!r}")

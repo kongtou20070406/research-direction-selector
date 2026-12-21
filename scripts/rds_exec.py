@@ -50,7 +50,6 @@ def effective_idle_timeout(
         return idle_val
     if not is_unset and idle_val != float(DEFAULT_IDLE_TIMEOUT):
         return idle_val
-    # Caller left idle_timeout unset/default: honor unlimited `--timeout 0` and protect deep-reasoning models.
     if timeout is not None and float(timeout) <= 0:
         return None
     if is_deep_reasoning_model(model):

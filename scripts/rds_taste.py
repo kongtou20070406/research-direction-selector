@@ -21,7 +21,6 @@ DEFAULT_TASTE_PATH = REPO_ROOT / "skills" / "research-gate" / "references" / "sc
 _ANTI_DEFAULT_RE = re.compile(r"反默认认知|默认直觉|counter[- ]?intuition|anti[- ]?default", re.I)
 _QUOTE_RE = re.compile(r"^-\s+\*\*([^*]+)\*\*([^:：]*)[:：]\s*(.+)$")
 
-# --- Bilingual Tokenization & Concept Lexicon (universal ML/science only; zero private project names) ---
 _ASCII_TERM_RE = re.compile(r"[a-z0-9]+")
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]{2,}")
 _SCALE_ASCII_RE = re.compile(r"^(?:\d+(?:\.\d+)?[mbkt]|\d+[ld]|\d+x\d+)$")
@@ -105,7 +104,6 @@ _CONCEPT_ALIASES: dict[str, tuple[str, ...]] = {
     "快权重": ("快权重", "快偏置", "快增量", "快适应"),
 }
 
-# --- Structural Parsing & Safe Excerpting Patterns ---
 _HEADER_RE = re.compile(r"^\s*[\[【][^\]】\n]{0,100}[\]】]\s*")
 _DEFAULT_RE = re.compile(r"(?:——|—|--)?\s*默认直觉\s*[:：]")
 _LATEST_RE = re.compile(r"最新认知\s*[:：]")
@@ -718,14 +716,12 @@ def _format_anchor_excerpt(
     clauses = parsed.clauses
     clause_norms = [_nfkc_fold(ct) for _, ct in clauses]
     clause_ascs = [_ascii_tokens(cn) for cn in clause_norms]
-    # Prefer concepts NOT already covered verbatim by the shared title when ranking body clauses.
     title_norm = _nfkc_fold(parsed.title)
     title_asc = _ascii_tokens(title_norm)
-    clause_scores: list[tuple[int, int, int, set[str]]] = []  # (raw_score, body_specific_score, idx, hit_terms)
+    clause_scores: list[tuple[int, int, int, set[str]]] = []
     for idx, (cn, ca) in enumerate(zip(clause_norms, clause_ascs)):
         matched = sorted(((c.weight, c.term, c) for c in concepts if _concept_in_zone(c, cn, ca)), key=lambda x: (-x[0], x[1]))
         raw_sc = sum(w for w, _, _ in matched[:3])
-        # A concept matches the title directly only if its primary term (not an alias) appears in the title.
         spec_sc = sum(
             w for w, _, c in matched[:3]
             if not ((c.term in title_asc) if c.is_ascii else (c.term in title_norm))

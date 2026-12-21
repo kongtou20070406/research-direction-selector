@@ -656,7 +656,6 @@ def discover_cognitive_markdowns(
             _add(project_root / fn, "project_doc", [proj_slug, Path(fn).stem.lower()])
 
     if include_vault and vault_root and vault_root.is_dir():
-        # Priority 1: top-level overview/index notes + doctrine folders (01-*) + knowledge map notes
         for md in sorted(vault_root.glob("*.md")):
             _add(md, "vault_index", ["vault", md.stem])
         for sub in sorted(vault_root.iterdir()):

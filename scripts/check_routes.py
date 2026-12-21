@@ -8,7 +8,6 @@ from pathlib import Path
 
 SKILLS_ROOT = Path.home() / ".gemini" / "config" / "skills"
 SHARED_SKILLS_ROOT = Path.home() / ".agents" / "skills"
-# Project root that holds AGENTS.md: $RDS_ROOT, else the repo this script lives in.
 REPO_ROOT = Path(os.environ.get("RDS_ROOT") or Path(__file__).resolve().parents[1])
 
 REPO_SKILLS = (
@@ -72,8 +71,6 @@ NEIGHBOR_CLUSTERS: tuple[tuple[str, ...], ...] = (
 CACHE_NAMES = ("__pycache__", ".hypothesis", ".pytest_cache")
 
 NEG_TRIGGER_MARKERS = ("Do NOT use", "不用于", "无需")
-
-# Bilingual deterministic routing fixtures verified strictly against parsed SKILL.md frontmatter.
 ROUTING_FIXTURES: list[tuple[str, str]] = [
     ("Draft the ICML introduction and abstract in English for our paper.", "paper-write"),
     ("起草并润色顶会论文摘要和引言，准备审稿回复。", "paper-write"),
@@ -94,8 +91,6 @@ ROUTING_FIXTURES: list[tuple[str, str]] = [
     ("用主会话项目主管对话机制做大白话汇报并排查机器坏习惯。", "research-lead"),
     ("刚跑完第一组对照结果，你想先看走势还是换个学习率？", "NONE"),
 ]
-
-# Cross-skill trigger fixtures for repo skills/*/triggers.json: (prompt, required_skills, forbidden_skills).
 TRIGGER_NON_COLLISION_FIXTURES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     (
         "Revise the abstract discussing Figure 1 and baseline comparisons.",
@@ -248,7 +243,6 @@ def _parse_frontmatter(skill_md: Path) -> tuple[dict[str, str], str]:
     return meta, body
 
 
-# Function-word bigrams that carry no routing intent (they made casual chat tie with unrelated skills).
 _STOP_ZH = {"还是", "结果", "或者", "以及", "一下", "是否", "可以", "这个", "什么", "如何", "怎么"}
 
 
@@ -268,7 +262,7 @@ def _extract_cues(text: str) -> tuple[set[str], set[str]]:
 
 
 def _split_pos_neg(desc: str) -> tuple[str, str]:
-    low = desc.lower()  # "Do not use" and "Do NOT use" both open the negative clause
+    low = desc.lower()
     hits = [i for i in (low.find("do not use"), desc.find("不用于")) if i != -1]
     if hits:
         idx = min(hits)
@@ -285,14 +279,12 @@ def _route_prompt(prompt: str, skill_descs: dict[str, str]) -> str:
     for name, desc in skill_descs.items():
         pos_txt, neg_txt = _split_pos_neg(desc)
         pos_en, pos_zh = _extract_cues(pos_txt)
-        # Exclude `-> target-skill` hints inside the negative clause when scoring vetoes
         neg_clean = re.sub(r"\(->[^)]+\)", "", neg_txt)
         neg_en, neg_zh = _extract_cues(neg_clean)
         neg_en.discard("not")
 
         pos_hits = len(p_en & pos_en) * 2 + len(p_zh & pos_zh)
         neg_hits = len(p_en & neg_en) * 2 + len(p_zh & neg_zh)
-        # Apply veto penalty only if negative cues match strictly outside positive cues
         net_pos = pos_hits - (neg_hits * 2 if neg_hits > 0 and pos_hits <= neg_hits else 0)
         scores[name] = net_pos
         if net_pos > best_score:
@@ -316,8 +308,6 @@ def _resolve_skill_dir(name: str, skills_root: Path) -> Path:
 def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
     skill_descs: dict[str, str] = {}
-
-    # 1. Active L1 skills exist + frontmatter + negative trigger checks
     for name in ACTIVE_L1_SKILLS:
         sdir = _resolve_skill_dir(name, skills_root)
         sfile = sdir / "SKILL.md"
@@ -333,24 +323,18 @@ def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> 
         elif not any(tok in desc for tok in NEG_TRIGGER_MARKERS):
             errors.append(f"Missing negative trigger marker in {sfile} description")
         skill_descs[name] = desc
-
-    # 2. Retired top-level skills are absent
     for rdir in _retired_dirs(skills_root, repo_root):
         if rdir.exists():
             errors.append(f"Retired skill still exists: {rdir}")
-
-    # 3. Line budgets
     for path, limit in _line_budgets(skills_root, repo_root):
         if path.name == "AGENTS.md" and not path.is_file():
-            continue  # a skills-only repo has no AGENTS.md; a full project repo does
+            continue
         if not path.is_file():
             errors.append(f"Missing budgeted file: {path}")
             continue
         count = len(path.read_text(encoding="utf-8-sig").splitlines())
         if count > limit:
             errors.append(f"Line budget exceeded for {path}: {count} > {limit}")
-
-    # 4. Zero nested SKILL.md inside L2 references
     for name in REPO_SKILLS:
         ref_dir = skills_root / name / "references"
         if not ref_dir.is_dir():
@@ -359,8 +343,6 @@ def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> 
         nested = list(ref_dir.rglob("SKILL.md"))
         if nested:
             errors.append(f"Nested SKILL.md found under {ref_dir}: {nested}")
-
-    # 5. All relative links (references/... or scripts/...) resolve on disk
     link_re = re.compile(r"\]\(((?:references|scripts)/[^)#\s]+)\)")
     for name in REPO_SKILLS:
         sdir = skills_root / name
@@ -372,8 +354,6 @@ def run_checks(skills_root: Path = SKILLS_ROOT, repo_root: Path = REPO_ROOT) -> 
             target = sdir / rel
             if not target.is_file():
                 errors.append(f"Broken L2/script link in {sfile}: {rel} -> {target}")
-
-    # 6. Deterministic routing fixtures
     if len(skill_descs) == len(ACTIVE_L1_SKILLS):
         for prompt, expected in ROUTING_FIXTURES:
             got = _route_prompt(prompt, skill_descs)
@@ -516,7 +496,7 @@ def check_trigger_non_collisions(repo_skills: Path) -> list[str]:
     for name in REPO_SKILLS:
         trig = repo_skills / name / "triggers.json"
         if not trig.is_file():
-            return []  # synthetic single-skill fixture dirs skip full-repo trigger matrix
+            return []
         triggers[name] = json.loads(trig.read_text(encoding="utf-8-sig"))
 
     import skill_router as _sr
@@ -684,7 +664,7 @@ def check_markdown_links(root: Path) -> tuple[list[str], list[str]]:
     slug_cache: dict[Path, set[str]] = {}
     for md in sorted(root.rglob("*.md")):
         if any(part in CACHE_NAMES or part == "papers" for part in md.relative_to(root).parts):
-            continue  # papers/ holds extracted third-party text, not maintained docs
+            continue
         text = md.read_text(encoding="utf-8-sig", errors="replace")
         text = _INLINE_CODE.sub("", _FENCE.sub("", text))
         owner = next((d for d in md.parents if (d == root or root in d.parents) and (d / "VENDORED.md").is_file()), None)
@@ -696,7 +676,7 @@ def check_markdown_links(root: Path) -> tuple[list[str], list[str]]:
                 resolved = md
             else:
                 if not target or ("/" not in target and "." not in target):
-                    continue  # template placeholders such as [text](url)
+                    continue
                 resolved = md.parent / target
             if not resolved.exists():
                 if owner is not None:
@@ -755,7 +735,7 @@ def main(argv: list[str] | None = None) -> int:
         infos += l_info
         errors += check_repo_skill_contracts(Path(args.mirror), args.repo_root)
         if (this_repo / ".git").exists():
-            errors += check_path_privacy(this_repo)  # only where a skills repo is published
+            errors += check_path_privacy(this_repo)
     if args.repo_only:
         for line in infos:
             print(f"INFO {line}")

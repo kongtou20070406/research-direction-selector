@@ -804,7 +804,6 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
             tiers = job["gpus"].split(",")
             wants_local = "LOCAL" in tiers
             colab_tiers = [t for t in tiers if t != "LOCAL"]
-            # Local-first when LOCAL is explicitly first in --gpus (or local-only).
             if wants_local and tiers[0] == "LOCAL":
                 admits, lnote = _try_local_allocation(db, job, local_metrics, hub_dir=hub_dir)
                 if admits and _activate(db, hub_dir, vault, job, LOCAL_SESSION, LOCAL_ACCOUNT, "LOCAL",
@@ -843,7 +842,6 @@ def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=Fals
                     note = f"global session cap {cap} reached"
             else:
                 note = "waiting for local GPU"
-            # Fallback to local GPU if LOCAL was listed after Colab tiers (e.g. H100,A100,LOCAL).
             if wants_local and tiers[0] != "LOCAL":
                 admits, lnote = _try_local_allocation(db, job, local_metrics, hub_dir=hub_dir)
                 if admits and _activate(db, hub_dir, vault, job, LOCAL_SESSION, LOCAL_ACCOUNT, "LOCAL",

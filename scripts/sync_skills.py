@@ -303,7 +303,6 @@ export PYTHONDONTWRITEBYTECODE=1
 "$PY" -B scripts/check_routes.py --repo-only && "$PY" -B -m pytest -q -p no:cacheprovider tests
 """
 
-# Links already point at this clone; only the copies (Gemini) go stale after a commit or pull.
 SYNC_HOOK = """#!/bin/sh
 # Installed by scripts/sync_skills.py hook. Refreshes agent skill copies & safe minor profile upgrades in background; never blocks git.
 PY="${{RDS_PYTHON:-{python}}}"

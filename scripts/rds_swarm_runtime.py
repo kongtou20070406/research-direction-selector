@@ -353,8 +353,6 @@ def build_worker_prompt(
                 f"reason={t['reason']} | evidence={t['evidence']}"
             )
         parts.append("\n".join(lines))
-
-    # Lossless primary references: worker context_refs + parent raw receipts/artifacts/patches + A2A refs
     raw_refs: list[Any] = []
     try:
         raw_refs.extend(json.loads(worker.get("context_refs_json") or "[]"))

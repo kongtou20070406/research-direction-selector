@@ -189,22 +189,16 @@ def _collect_primary_artifacts(root: Path, shared_entries: list[dict[str, Any]])
             })
         except OSError:
             pass
-
-    # 1. Experiment cards
     cards_dir = root / "cards"
     if cards_dir.is_dir():
         for p in cards_dir.glob("*.md"):
             if not _is_noise_file(p):
                 _add(p, "card", "cards")
-
-    # 2. Top-level & experiment docs
     for d in [root / "docs", *(p for p in (root / "experiments").glob("*/docs") if p.is_dir())] if (root / "experiments").is_dir() else [root / "docs"]:
         if d.is_dir():
             for p in d.glob("*.md"):
                 if not _is_noise_file(p):
                     _add(p, "doc", f"doc:{d.parent.name}")
-
-    # 3. Research output reports (bounded walk, skipping prompt/manifest noise)
     ro_dir = root / "research_outputs"
     if ro_dir.is_dir():
         for p in ro_dir.rglob("*.md"):
@@ -213,8 +207,6 @@ def _collect_primary_artifacts(root: Path, shared_entries: list[dict[str, Any]])
                 continue
             top_sub = rel_parts[0] if len(rel_parts) > 1 else "root"
             _add(p, "report", f"report:{top_sub}")
-
-    # 4. Key result JSONs (root RESULTS.json, results/, experiments/*/results/, experiments/*/*/results/, scratch/)
     if (root / "RESULTS.json").is_file():
         _add(root / "RESULTS.json", "results", "results:root")
     res_dir = root / "results"
@@ -241,8 +233,6 @@ def _collect_primary_artifacts(root: Path, shared_entries: list[dict[str, Any]])
         for p in scratch_dir.glob("*.json"):
             if not _is_noise_file(p):
                 _add(p, "results", "scratch")
-
-    # 5. Project-local & shared-root sub-line KBs
     for rel in ("knowledge.jsonl", "ledger/knowledge.jsonl", ".rds/knowledge.jsonl"):
         kp = root / rel
         if kp.is_file():
@@ -264,7 +254,6 @@ def _select_diverse_newer(items: list[dict[str, Any]], cutoff_ts: float, max_ite
     picked: list[dict[str, Any]] = []
     seen_buckets: set[tuple[str, str]] = set()
     used_paths: set[str] = set()
-    # Pass 1: newest artifact from each distinct (kind, bucket)
     for it in newer:
         key = (it["kind"], it["bucket"])
         if key in seen_buckets:
@@ -274,7 +263,6 @@ def _select_diverse_newer(items: list[dict[str, Any]], cutoff_ts: float, max_ite
         picked.append(it)
         if len(picked) >= max_items:
             return picked
-    # Pass 2: fill any remaining slots by raw recency
     for it in newer:
         if it["abs_path"] in used_paths:
             continue
@@ -308,8 +296,6 @@ def scan_freshness(
                 ledgers[fn] = float(p.stat().st_mtime)
             except OSError:
                 pass
-
-    # Reference ledger: prefer STATUS.md (primary human/AI readout), else newest of BELIEFS/NOTEBOOK/program.json
     ref_name = "STATUS.md" if "STATUS.md" in ledgers else (max(ledgers, key=ledgers.get) if ledgers else "")
     ref_ts = ledgers.get(ref_name, 0.0)
     lag_sec = max(0.0, float(lag_hours)) * 3600.0
@@ -323,8 +309,6 @@ def scan_freshness(
     stale_ledgers.sort(key=lambda x: x["lag_hours"], reverse=True)
 
     newer_picked = _select_diverse_newer(artifacts, ref_ts + lag_sec, max_newer) if (ref_ts > 0.0 and newest_ts > ref_ts + lag_sec) else []
-
-    # Check shared-root sub-line KB ahead of root KB
     kb_lag: list[str] = []
     primary_kb = next((e["kb_path"] for e in shared if e["is_primary"] and e.get("kb_path")), None)
     if primary_kb is not None:
@@ -334,8 +318,6 @@ def scan_freshness(
             if not ent["is_primary"] and isinstance(skp, Path) and skp.is_file():
                 if skp.stat().st_mtime - pkb_ts >= lag_sec:
                     kb_lag.append(f"{skp.name}({_fmt_ts(skp.stat().st_mtime)}) > {primary_kb.name}({_fmt_ts(pkb_ts)})")
-
-    # Check Vault hub_state.json freshness
     vault, _ = _vault_data_dir(prof)
     hub_stale = False
     hub_mtime_str = ""

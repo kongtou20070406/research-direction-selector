@@ -564,7 +564,6 @@ def _build_hook_parts(
 
         cdir = commands_dir if commands_dir is not None else None
         matched_cmd = rds_commands.match_leading_command(prompt_norm, commands_dir=cdir)
-    # Dedicated command-injection watermark prevents empty prompts or intermediate turns from corrupting slash-command dedup.
     last_cmd = prev_cache.get("last_cmd_inj") if isinstance(prev_cache.get("last_cmd_inj"), dict) else {}
     cmd_prompt_eq = bool(session_id and prompt_sig and last_cmd.get("prompt_sig") == prompt_sig)
     if matched_cmd is None or inv_reset_new_turn or explicit_turn_changed:
@@ -575,8 +574,6 @@ def _build_hook_parts(
         cmd_same_turn = bool(cmd_prompt_eq and bool(cur_tsig) and str(last_cmd.get("transcript_sig") or "") == cur_tsig)
     fast_root = _find_project_root_fast(cwd)
     pre_watch = _watch_files_sig(fast_root, profile_path)
-
-    # Stdlib-only pre-import fast-path for stateless confirmations, warm-session confirmations, and unchanged same_prompt
     if updates_files is None and (is_fast_confirm or same_prompt or cmd_same_turn):
         has_watch_base = "watch_sig" in prev_cache
         watch_changed = has_watch_base and (prev_cache.get("watch_sig") != pre_watch)
@@ -663,8 +660,6 @@ def _build_hook_parts(
         default_prof is not None and profile_path.expanduser().resolve() == default_prof.resolve()
     )
     on_dev_branch = using_live_profile and (updates_files is None) and rds_profile._is_on_dev_branch()
-
-    # One-shot [Workflow Update] hot-reload into already-open sessions (silent on brand-new sessions)
     if session_id and not on_dev_branch:
         extra_u = updates_files if updates_files is not None else (rds_profile.workflow_updates_files() if using_live_profile else [])
         all_updates = _load_workflow_updates(
@@ -674,14 +669,12 @@ def _build_hook_parts(
         all_ids = [u["id"] for u in all_updates]
         if all_ids:
             if not prev_cache:
-                # Brand-new session: already reads fresh SKILL.md on disk; seed seen_updates silently.
                 new_cache["seen_updates"] = all_ids
             else:
                 prev_seen = prev_cache.get("seen_updates")
                 if isinstance(prev_seen, list):
                     unseen = [u for u in all_updates if u["id"] not in set(prev_seen)]
                 else:
-                    # Existing open session upgrading from pre-v8.9.2 cache: emit only the latest single delta once.
                     unseen = all_updates[-1:]
                 if unseen:
                     uhdr = str(prof.get("workflow_update_header") or "[Workflow Update]")

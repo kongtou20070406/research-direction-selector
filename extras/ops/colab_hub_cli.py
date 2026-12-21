@@ -280,8 +280,6 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
 def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
     job_id = job["id"]
     if is_unacked_detach_rc(rc):
-        # Local signal/server restart, poll loss, or unacknowledged archive download detached watcher;
-        # keep remote VM and artifacts alive for auto-reattach / recovery retry.
         if rc == RECOVERY_DETACH_CODE:
             detach_note = f"final download & salvage failed ({rc}); awaiting artifact recovery"
         elif rc == POLL_DETACH_CODE:
@@ -385,7 +383,7 @@ def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
     if final_status is None:
         return rc
     if stop_nonleased:
-        _stop_session(job["session"])  # Release non-leased VMs when the runner aborts and no sibling is running.
+        _stop_session(job["session"])
     elif release_ephemeral_now:
         with _db(hub_dir) as db:
             _retire_lease(db, job["session"])
@@ -754,7 +752,6 @@ def _submit(args, hub_dir, vault):
                     raise ValueError(f"--after dependency job not found: {dep_id}")
     keep_session = -1 if args.keep_gpu is None else int(args.keep_gpu)
     if eval_script and args.keep_gpu is None:
-        # Keep the training VM warm only until the chained eval finishes (ephemeral on non-retain GPUs).
         keep_session = 1
         workload["ephemeral_lease"] = True
     inputs_sha256 = _compute_inputs_sha256(repo, script, pack, extra_pack_serialized, args.data_files)
