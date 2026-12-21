@@ -1,6 +1,6 @@
 # Handoff and archive
 
-Two workflows live here: **(1) Session handoff & white-box walkthrough** (continuing in a fresh window while keeping the system transparent) and **(2) Verifiable archive bundles** (`handoff.py` SHA-256 ZIP packages across machines, collaborators, or milestones).
+Two workflows live here: **(1) Session handoff & white-box walkthrough** (continuing in a fresh window without epistemic fossilization) and **(2) Verifiable archive bundles** (`program.py freeze/verify` SHA-256 packages across machines, collaborators, or milestones).
 
 ## Session handoff and white-box walkthrough
 
@@ -10,7 +10,12 @@ Whenever you change model/training/inference structure, accumulate `>=2` iterati
    - **Model architecture**: input shapes, step-by-step forward ops, parameter count, and outputs.
    - **Training architecture**: window format, rollout depth, gradient vs. `detach` steps, and active loss terms/weights.
    - **Inference architecture**: visible observations, state init, iteration/stopping rule, readout, and train-vs-test differences.
-2. **Emit a self-contained Session Handoff Prompt** (do **not** run `handoff.py` ZIP packing for a chat handoff): Output one fenced `markdown` block covering (a) goal, split/denominator, primary metric (`↑`/`↓`), and best verified numbers vs. baselines; (b) current Model/Training/Inference formulation with `file:line` pointers; (c) ruled-out dead ends & hard constraints; (d) live jobs, logs, and checkpoints; and (e) the single next action.
+2. **Emit a 4-Column Anti-Fossilization Session Handoff** (do **not** pack an archive bundle for a chat handoff): Output one fenced `markdown` block split into 4 explicit sections so guesses never harden into facts across rollovers:
+   - **`Verified Facts`**: Directly observed numbers (`n`, baseline, `↑`/`↓`), current Model/Training/Inference formulation, live jobs, and ruled-out dead ends — **each item MUST carry a raw pointer** (`file:line`, `run_id`/receipt, `RESULTS.json`, `obelisk:`/`session:`, or URL/arXiv). Never label `LOCKED`/`LOCKED DESIGN` without a raw pointer.
+   - **`Agent Inferences`**: Working hypotheses, untested causal explanations, and provisional plans — **never promoted to `Verified Facts` by repetition** across handoffs without new evidence.
+   - **`Open Conflicts`**: Unresolved contradictions, competing explanations, or active `challenges` edges in `program.json`.
+   - **`Unverified Criteria` + `Exact Next Step`**: Unrun acceptance/falsification criteria, followed by the single concrete next action.
+3. **Downstream deterministic verification**: Check every handoff block with `rds program handoff-check <handoff.md> [--prev <prev_handoff.md>] [--root .] [--program program.json]` (Exit-1 on `UNGROUNDED_VERIFIED_FACT`, `DANGLING_EVIDENCE_POINTER`, `INFERENCE_FOSSILIZED`, or `UNGROUNDED_LOCKED_CLAIM`).
 
 ## Archive bundle rules (`program.py freeze/verify`)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import heapq
 import importlib.util
 import json
 import os
@@ -172,19 +173,120 @@ def _first_line(path: Path, limit: int = 160) -> str:
     return ""
 
 
+def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400))
+
+
 def _read_json(path: Path | None, *, max_bytes: int = 2 * 1024 * 1024) -> dict | None:
     if not path:
         return None
     try:
         st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400)):
-            return None
-        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             return None
         obj = json.loads(path.read_text(encoding="utf-8-sig"))
         return obj if isinstance(obj, dict) else None
     except (OSError, ValueError, RecursionError):
         return None
+
+
+def _is_regular_non_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+        return (not _is_reparse_or_symlink(st)) and stat.S_ISREG(st.st_mode)
+    except OSError:
+        return False
+
+
+def _scan_recent_run_states(root: Path, *, max_runs: int = 5, max_scan_entries: int = 200) -> dict:
+    """Read-only bounded heap scan of up to `max_runs` newest runs/*/run_state.json (<=256 KB, skips symlinks)."""
+    limit, entry_cap = max(0, int(max_runs)), max(1, int(max_scan_entries))
+    runs_dir = root / "runs"
+    out: dict[str, list] = {"recent_runs": [], "advisories": [], "defects": []}
+    if limit == 0:
+        return out
+    try:
+        rst = os.lstat(runs_dir)
+        if _is_reparse_or_symlink(rst):
+            out["advisories"].append("SYMLINK_RUN_STATE: runs directory is a symlink/reparse point; skipped")
+            return out
+        if not stat.S_ISDIR(rst.st_mode):
+            return out
+    except OSError:
+        return out
+
+    heap: list[tuple[int, str, str, str]] = []
+    symlink_notes: list[str] = []
+    scanned, truncated = 0, False
+    try:
+        with os.scandir(runs_dir) as it:
+            for ent in it:
+                if scanned >= entry_cap:
+                    truncated = True
+                    break
+                scanned += 1
+                try:
+                    dst = os.lstat(ent.path)
+                    if ent.is_symlink() or _is_reparse_or_symlink(dst):
+                        if len(symlink_notes) < limit:
+                            symlink_notes.append(f"SYMLINK_RUN_STATE: runs/{ent.name} is a symlink/reparse point; skipped")
+                        continue
+                    if not stat.S_ISDIR(dst.st_mode):
+                        continue
+                    spath = Path(ent.path) / "run_state.json"
+                    try:
+                        fst = os.lstat(spath)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        item = (dst.st_mtime_ns, ent.name, ent.path, "unreadable")
+                        if len(heap) < limit: heapq.heappush(heap, item)
+                        elif item[:2] > heap[0][:2]: heapq.heapreplace(heap, item)
+                        continue
+                    if _is_reparse_or_symlink(fst):
+                        if len(symlink_notes) < limit:
+                            symlink_notes.append(f"SYMLINK_RUN_STATE: runs/{ent.name}/run_state.json is a symlink/reparse point; skipped")
+                        continue
+                    kind = "non_regular" if not stat.S_ISREG(fst.st_mode) else ("oversized" if fst.st_size > 256 * 1024 else "ok")
+                    item = (fst.st_mtime_ns, ent.name, ent.path, kind)
+                    if len(heap) < limit: heapq.heappush(heap, item)
+                    elif item[:2] > heap[0][:2]: heapq.heapreplace(heap, item)
+                except OSError:
+                    continue
+    except OSError:
+        return out
+
+    if truncated:
+        out["advisories"].append(f"RUN_SCAN_TRUNCATED: runs/ exceeds {entry_cap} entries; scanned first {entry_cap} entries")
+    out["advisories"].extend(symlink_notes)
+
+    for _, name, rpath_s, kind in sorted(heap, key=lambda x: (x[0], x[1]), reverse=True):
+        rdir = Path(rpath_s)
+        if kind != "ok":
+            out["defects"].append(f"UNVERIFIABLE_RUN_STATE: {name} has {kind} run_state.json")
+            continue
+        data = _read_json(rdir / "run_state.json", max_bytes=256 * 1024)
+        if data is None:
+            out["defects"].append(f"UNVERIFIABLE_RUN_STATE: {name} has corrupt or unreadable run_state.json")
+            continue
+        run_id = str(data.get("run_id") or rdir.name).strip() or rdir.name
+        state = str(data.get("state") or "").strip().upper()
+        if state not in ("SEALED", "ACTIVE", "TERMINAL"):
+            out["defects"].append(f"UNVERIFIABLE_RUN_STATE: {run_id} has invalid state {state!r}")
+            continue
+        term = str(data.get("terminal_status") or "").strip().lower()
+        if state == "TERMINAL" and not term:
+            meta = _read_json(rdir / "run_meta.json", max_bytes=256 * 1024)
+            term = str((meta or {}).get("terminal_status") or "").strip().lower()
+        has_cal = _is_regular_non_symlink(rdir / "calibration.json")
+        out["recent_runs"].append({"run_id": run_id, "state": state, "terminal_status": term, "calibrated": has_cal})
+        if state == "TERMINAL" and term == "succeeded" and not has_cal:
+            out["advisories"].append(f"UNCALIBRATED_RUN: {run_id} reached TERMINAL without calibration.json; run rds program calibrate --run-spec runs/{rdir.name}")
+        elif state == "TERMINAL" and term == "abandoned":
+            out["advisories"].append(f"ABANDONED_RUN: {run_id} abandoned after lease/process loss; inspect or start a new run dir")
+        elif state == "TERMINAL" and term == "tampered":
+            out["defects"].append(f"TAMPERED_RUN: {run_id} failed post-run eval_files integrity verification")
+    return out
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -247,6 +349,14 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
                     advisories.append(adv)
         except Exception:
             pass
+
+    run_scan = _scan_recent_run_states(root, max_runs=5)
+    for d in run_scan["defects"]:
+        if d not in defects:
+            defects.append(d)
+    for adv in run_scan["advisories"]:
+        if adv not in advisories:
+            advisories.append(adv)
 
     ledger_path = root / "ledger" / "experiments.jsonl"
     if ledger_path.is_file():
@@ -344,6 +454,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "polish_active": bool(ws.get("polish_snapshot")),
         },
         "program": prog_summary,
+        "recent_runs": run_scan["recent_runs"],
         "stall": stall_info if stall_info.get("flagged") else None,
         "cold_read": cold_read_summary,
         "gates": {

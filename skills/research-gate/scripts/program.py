@@ -835,7 +835,26 @@ def check_prior_art(card_path: Path) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Unified program validator, four-state calibrator, run_spec sealer, and GOAL/proposition splitter.")
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw:
+        if _THIS_DIR not in sys.path:
+            sys.path.insert(0, _THIS_DIR)
+        if raw[0] == "run":
+            import run_fsm
+            return run_fsm.main(raw[1:])
+        if raw[0] in ("evolve", "handoff-check"):
+            import belief_evolution
+            return belief_evolution.main(raw)
+    ap = argparse.ArgumentParser(
+        description="Unified program validator, four-state calibrator, run_spec sealer, and GOAL/proposition splitter.",
+        epilog=(
+            "Additional subcommands:\n"
+            "  run            3-state crash-safe experiment runtime FSM (seal|exec|start|finish|status|reap)\n"
+            "  evolve         Non-destructive belief evolution edges (replaces|supplements|confirms|challenges)\n"
+            "  handoff-check  4-column anti-fossilization handoff verifier"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_chk = sub.add_parser("check")
     p_chk.add_argument("program", type=Path)
@@ -907,7 +926,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pa = sub.add_parser("prior-art")
     p_pa.add_argument("card", type=Path)
 
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw)
     if args.cmd == "check":
         res = check_program(args.program, root=args.root)
     elif args.cmd == "rollup":
