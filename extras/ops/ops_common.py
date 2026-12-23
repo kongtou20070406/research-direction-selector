@@ -16,6 +16,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -243,6 +245,123 @@ def load_proofline(
         if warn_prefix:
             print(f"{warn_prefix}: {first_exc}", file=sys.stderr)
         return None
+
+
+_PL_PYPROJECT_VER_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.M)
+
+
+def _read_proofline_version_from_root(root: Path | None) -> str:
+    if root is None:
+        return ""
+    pp = root / "pyproject.toml"
+    if pp.is_file():
+        m = _PL_PYPROJECT_VER_RE.search(pp.read_text(encoding="utf-8-sig", errors="replace"))
+        if m:
+            return m.group(1).strip()
+    init_p = root / "proofline" / "__init__.py"
+    if init_p.is_file():
+        m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_p.read_text(encoding="utf-8-sig", errors="replace"))
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def probe_proofline_capabilities(repo_root: Path | None = None) -> dict[str, object]:
+    """Inspect Proofline install, C++23 native backend health, v2.3+ capabilities, and self-hosted skill dir."""
+    roots, is_explicit = candidate_proofline_roots(repo_root)
+    cli_path = shutil.which("proofline") or ""
+    spec = importlib.util.find_spec("proofline") if not is_explicit else None
+    source_root: Path | None = None
+    if roots and (roots[0] / "proofline" / "__init__.py").is_file():
+        source_root = roots[0].resolve()
+    elif spec and spec.origin:
+        orig = Path(spec.origin).resolve()
+        if orig.parent.name == "proofline":
+            source_root = orig.parent.parent
+
+    installed = bool(source_root is not None or spec is not None or cli_path)
+    skill_dir = ""
+    if source_root is not None and (source_root / "proofline" / "skills" / "proofline" / "SKILL.md").is_file():
+        skill_dir = str((source_root / "proofline" / "skills" / "proofline").resolve())
+
+    mod = load_proofline(repo_root=repo_root)
+    usable = mod is not None
+    version = str(getattr(mod, "__version__", "") or "") if usable else _read_proofline_version_from_root(source_root)
+    native_engine = False
+    error = ""
+    caps = {
+        "diagnose": False,
+        "optimize_module": False,
+        "capture": False,
+        "compile_export": False,
+        "config_solve": False,
+        "skill_cli": bool(cli_path or skill_dir),
+        "concurrent_workloads": False,
+    }
+    if usable and mod is not None:
+        try:
+            importlib.import_module("proofline._native")
+            native_engine = True
+        except Exception:
+            native_engine = False
+        for key, attrs in (
+            ("diagnose", ("diagnose",)),
+            ("optimize_module", ("optimize_module",)),
+            ("capture", ("capture",)),
+            ("compile_export", ("compile", "export_source")),
+            ("config_solve", ("load_config", "solve")),
+            ("concurrent_workloads", ("analyze_concurrent_workloads", "ConcurrentWorkloadSpec")),
+        ):
+            try:
+                caps[key] = all(hasattr(mod, a) for a in attrs)
+            except Exception:
+                caps[key] = False
+        if not skill_dir:
+            mod_file = getattr(mod, "__file__", "")
+            if mod_file:
+                cand_sk = Path(mod_file).resolve().parent / "skills" / "proofline"
+                if (cand_sk / "SKILL.md").is_file():
+                    skill_dir = str(cand_sk)
+                    caps["skill_cli"] = True
+
+    has_native_project = bool(
+        source_root is not None
+        and ((source_root / "CMakeLists.txt").is_file() or (source_root / "proofline" / "_native").exists())
+    )
+    needs_native_rebuild = bool(installed and not usable and has_native_project)
+    rebuild_hint = ""
+    if needs_native_rebuild and source_root is not None:
+        rebuild_hint = f'python -m pip install -e "{source_root}"'
+        error = "proofline C++23 _native extension not built for active Python"
+    elif installed and not usable:
+        error = "proofline found but failed lazy/native usability probe"
+
+    return {
+        "installed": installed,
+        "usable": usable,
+        "version": version,
+        "source_root": str(source_root) if source_root is not None else "",
+        "cli_path": cli_path,
+        "native_engine": native_engine,
+        "needs_native_rebuild": needs_native_rebuild,
+        "rebuild_hint": rebuild_hint,
+        "skill_dir": skill_dir,
+        "capabilities": caps,
+        "error": error,
+    }
+
+
+def format_proofline_env_status(repo_root: Path | None = None) -> tuple[str, str]:
+    """Return `(level, label)` describing Proofline runtime/native-build health for `rds doctor`."""
+    pr = probe_proofline_capabilities(repo_root=repo_root)
+    if pr["usable"]:
+        ver_s = f"(v{pr['version']})" if pr.get("version") else ""
+        return ("OK", f"proofline=OK{ver_s}")
+    if pr["needs_native_rebuild"]:
+        return ("WARN", f"proofline=REBUILD_NEEDED(run `{pr['rebuild_hint']}`)")
+    if pr["installed"]:
+        return ("WARN", "proofline=UNUSABLE")
+    return ("OK", "proofline=missing")
 
 
 def pid_alive(pid) -> bool:

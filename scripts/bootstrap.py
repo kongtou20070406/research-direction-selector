@@ -41,11 +41,11 @@ PYTHON_EXTRAS: dict[str, tuple[tuple[str, str], ...]] = {
     "paper": (("pymupdf", "fitz"), ("matplotlib", "matplotlib"), ("pillow", "PIL")),
     "formal": (("z3-solver", "z3"), ("sympy", "sympy"), ("hypothesis", "hypothesis"), ("numpy", "numpy")),
 }
-COMPANION_SPECS: dict[str, dict[str, str]] = {
+_DEFAULT_COMPANION_SPECS: dict[str, dict[str, str]] = {
     "proofline": {
         "repo": "https://github.com/kongtou20070406/proofline",
         "install": "pip install \"git+https://github.com/kongtou20070406/proofline.git\"",
-        "summary": "zero-GPU PyTorch Roofline + Z3/Lean4 latency-bound profiler",
+        "summary": "C++23 / zero-GPU PyTorch Roofline profiler, editable source exporter, and optimization planner",
     },
     "obelisk": {
         "repo": "https://github.com/tommy0103/obelisk",
@@ -58,6 +58,26 @@ COMPANION_SPECS: dict[str, dict[str, str]] = {
         "summary": "pure-CPU lexicon-blind 1D wavelet paragraph cadence advisory detector (HoloCadence-1D)",
     },
 }
+
+
+def _load_companion_specs(repo: Path = REPO) -> dict[str, dict[str, str]]:
+    manifest = repo / "companions.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+            comps = data.get("companions") if isinstance(data, dict) else None
+            if isinstance(comps, dict) and comps:
+                return {
+                    k: {"repo": str(v.get("repo") or ""), "install": str(v.get("install") or ""), "summary": str(v.get("summary") or "")}
+                    for k, v in comps.items()
+                    if isinstance(v, dict)
+                }
+        except (OSError, ValueError):
+            pass
+    return dict(_DEFAULT_COMPANION_SPECS)
+
+
+COMPANION_SPECS: dict[str, dict[str, str]] = _load_companion_specs()
 
 
 def _sync():
@@ -167,7 +187,18 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
                     existing_profile = cand
             except OSError:
                 existing_profile = None
-    proofline_ok = bool(shutil.which("proofline") or importlib.util.find_spec("proofline"))
+    pl_probe: dict | None = None
+    ops_dir = repo / "extras" / "ops"
+    if ops_dir.is_dir():
+        try:
+            if str(ops_dir) not in sys.path:
+                sys.path.insert(0, str(ops_dir))
+            import ops_common  # noqa: PLC0415
+
+            pl_probe = ops_common.probe_proofline_capabilities(repo_root=repo)
+        except Exception:
+            pl_probe = None
+    proofline_ok = bool(pl_probe["usable"]) if isinstance(pl_probe, dict) else bool(shutil.which("proofline") or importlib.util.find_spec("proofline"))
     obelisk_ok = bool(shutil.which("obelisk"))
     cadence_ok = bool(shutil.which("paper-ai-detector") or importlib.util.find_spec("paper_ai_detector"))
     py_extras = _detect_python_extras()
@@ -204,6 +235,7 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
         "torch": bool(importlib.util.find_spec("torch")),
         "node": node_info,
         "proofline": proofline_ok,
+        "proofline_capabilities": pl_probe,
         "obelisk": obelisk_ok,
         "cadence": cadence_ok,
         "machine_resources": machine_resources,
@@ -249,6 +281,13 @@ def format_env_report(env: dict) -> str:
     for grp in ("core", "paper", "formal"):
         miss = (py_ex.get(grp) or {}).get("missing") or []
         ex_parts.append(f"{grp}:OK" if not miss else f"{grp}:missing({','.join(miss)})")
+    pl_cap = env.get("proofline_capabilities") if isinstance(env.get("proofline_capabilities"), dict) else {}
+    if env["proofline"]:
+        pl_lbl = f"OK (v{pl_cap['version']})" if pl_cap.get("version") else "OK"
+    elif pl_cap.get("needs_native_rebuild"):
+        pl_lbl = f"REBUILD_NEEDED (v{pl_cap.get('version') or '?'}; run `{pl_cap.get('rebuild_hint')}`)"
+    else:
+        pl_lbl = "not installed (--install-companions proofline)"
     lines = [
         "=== RDS Environment Check ===",
         f"  [CORE] Python >=3.11 : {'OK' if py['ok'] else 'WARN'} ({py['version']})",
@@ -256,7 +295,7 @@ def format_env_report(env: dict) -> str:
         f"  [CORE] Agent folders : {agents}" + (" (via magpie)" if env["magpie"] else ""),
         f"  [CORE] Model backend : {env.get('detected_provider', 'codex')}",
         f"  [DEPS] Python extras : {' | '.join(ex_parts)}",
-        f"  [COMP] Proofline     : {'OK' if env['proofline'] else 'not installed (--install-companions proofline)'}",
+        f"  [COMP] Proofline     : {pl_lbl}",
         f"  [COMP] Obelisk       : {'OK' if env.get('obelisk') else 'not installed (--install-companions obelisk)'}",
         f"  [COMP] Cadence       : {'OK' if env.get('cadence') else 'not installed (--install-companions cadence)'}",
         f"  [HW  ] Auto Guard    : {rds_resources.format_guard_summary(env.get('machine_resources') or {}, env.get('recommended_resource_guard') or {})}",

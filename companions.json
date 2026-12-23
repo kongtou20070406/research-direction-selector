@@ -1,0 +1,111 @@
+{
+  "schema": "rds-companions/v1",
+  "self": {
+    "name": "rds",
+    "repo": "https://github.com/kongtou20070406/research-direction-selector",
+    "branch": "main",
+    "post_update": [
+      "sync-copies",
+      "sync-commands",
+      "upgrade-profile",
+      "refresh-cli-shim"
+    ]
+  },
+  "companions": {
+    "proofline": {
+      "repo": "https://github.com/kongtou20070406/proofline",
+      "branch": "main",
+      "min_version": "2.0.0",
+      "recommended_version": "2.3.0",
+      "install": "pip install \"git+https://github.com/kongtou20070406/proofline.git\"",
+      "install_argv": [
+        "{python}",
+        "-m",
+        "pip",
+        "install",
+        "git+https://github.com/kongtou20070406/proofline.git"
+      ],
+      "upgrade_argv": [
+        "{python}",
+        "-m",
+        "pip",
+        "install",
+        "--upgrade",
+        "git+https://github.com/kongtou20070406/proofline.git"
+      ],
+      "editable_rebuild_argv": [
+        "{python}",
+        "-m",
+        "pip",
+        "install",
+        "-e",
+        "{local_root}"
+      ],
+      "local_dir_names": [
+        "proofline-v3",
+        "proofline"
+      ],
+      "profile_root_key": "proofline_root",
+      "env_root_keys": [
+        "RDS_PROOFLINE_ROOT",
+        "PROOFLINE_ROOT"
+      ],
+      "cli": "proofline",
+      "python_module": "proofline",
+      "native_build_markers": [
+        "CMakeLists.txt",
+        "pyproject.toml"
+      ],
+      "skill_name": "proofline",
+      "skill_rel_path": "proofline/skills/proofline",
+      "skill_cli": [
+        "proofline",
+        "skill"
+      ],
+      "summary": "C++23 / zero-GPU PyTorch Roofline profiler, editable source exporter, and optimization planner"
+    },
+    "obelisk": {
+      "repo": "https://github.com/tommy0103/obelisk",
+      "min_version": "0.1.0",
+      "install": "npm install -g @obelisk-apps/cli",
+      "install_argv": [
+        "npm",
+        "install",
+        "-g",
+        "@obelisk-apps/cli"
+      ],
+      "upgrade_argv": [
+        "npm",
+        "install",
+        "-g",
+        "@obelisk-apps/cli@latest"
+      ],
+      "cli": "obelisk",
+      "requires_node": "22.13",
+      "summary": "cross-session SQLite transcript & evidence recall CLI (Node >=22.13)"
+    },
+    "cadence": {
+      "repo": "https://github.com/chengqing198-lang/paper-ai-detector",
+      "min_version": "0.1.0",
+      "install": "pip install \"git+https://github.com/chengqing198-lang/paper-ai-detector.git\"",
+      "install_argv": [
+        "{python}",
+        "-m",
+        "pip",
+        "install",
+        "git+https://github.com/chengqing198-lang/paper-ai-detector.git"
+      ],
+      "upgrade_argv": [
+        "{python}",
+        "-m",
+        "pip",
+        "install",
+        "--upgrade",
+        "git+https://github.com/chengqing198-lang/paper-ai-detector.git"
+      ],
+      "cli": "paper-ai-detector",
+      "python_module": "paper_ai_detector",
+      "summary": "pure-CPU lexicon-blind 1D wavelet paragraph cadence advisory detector (HoloCadence-1D)"
+    }
+  }
+}
