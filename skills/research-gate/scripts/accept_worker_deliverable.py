@@ -122,18 +122,29 @@ def accept_deliverable(
         if residue:
             errors.append(f"cache/.pyc residue left behind: {residue[:5]}")
 
-    pytest_ok = True
+    pytest_ok: bool | None = None
+    pytest_status = "skipped"
     pytest_out = ""
     if pytest_targets and not errors:
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", *pytest_targets]
         proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=False)
         pytest_ok = proc.returncode == 0
+        pytest_status = "passed" if pytest_ok else "failed"
         pytest_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1000:]
         if not pytest_ok:
             errors.append(f"pytest failed (rc={proc.returncode})")
 
-    return {"ok": not errors, "changed": effective_changed, "all_changed": changed, "pytest_ok": pytest_ok, "pytest_tail": pytest_out, "errors": errors}
+    return {
+        "ok": not errors,
+        "changed": effective_changed,
+        "all_changed": changed,
+        "protected_files": sorted(protected_before.keys()) if protected_before else [],
+        "pytest_ok": pytest_ok,
+        "pytest_status": pytest_status,
+        "pytest_tail": pytest_out,
+        "errors": errors,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

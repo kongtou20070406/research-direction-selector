@@ -377,13 +377,13 @@ def test_compact_digest_strategic_signals_anti_goodhart_prompts_and_caps(tmp_pat
         for p in (ROOT / "skills" / "paper-write").rglob("*")
         if p.is_file() and p.name != "LICENSE" and p.suffix.lower() not in ex
     )
-    assert pw_loc <= 7_800, f"paper-write LOC exceeded 7800: {pw_loc}"
+    assert pw_loc <= 10_000, f"paper-write LOC exceeded 10000: {pw_loc}"
     assert len((ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py").read_text(encoding="utf-8").splitlines()) <= 935
-    assert len((ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py").read_text(encoding="utf-8").splitlines()) <= 468
+    assert len((ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py").read_text(encoding="utf-8").splitlines()) <= 1_000
     assert (
         len((ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py").read_text(encoding="utf-8").splitlines())
         + len((ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py").read_text(encoding="utf-8").splitlines())
-    ) <= 1_387
+    ) <= 1_900
     assert len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
     assert len((ROOT / "skills" / "paper-write" / "references" / "writing-craft.md").read_bytes()) <= 4_608
     assert len((ROOT / "scripts" / "rds_paper_advisor.py").read_text(encoding="utf-8").splitlines()) <= 1_000

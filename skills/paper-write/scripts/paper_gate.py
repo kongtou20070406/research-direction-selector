@@ -223,8 +223,11 @@ def check_refs_and_cites(paper: Path, srcs: list[Src], rep: Report) -> set[str]:
             for key in (x.strip() for x in m.group(1).split(",")):
                 if key and key not in labels:
                     rep.errors.append(f"missing-ref {s.rel}:{_line_of(clean, m.start())} \\ref{{{key}}}")
-        if bib_keys:
-            for key in sorted(set(latex_text.cite_keys(clean))):
+        cites = sorted(set(latex_text.cite_keys(clean)))
+        if cites and not bib_keys:
+            rep.errors.append(f"missing-bib {s.rel}: {len(cites)} citation(s) ({', '.join(cites[:5])}) but no .bib entries found")
+        elif bib_keys:
+            for key in cites:
                 if key not in bib_keys:
                     rep.errors.append(f"missing-cite {s.rel}: \\cite{{{key}}}")
     return labels
@@ -418,7 +421,11 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
                 if isinstance(lres, list):
                     for idx, it in enumerate(lres):
                         if not isinstance(it, dict): rep.errors.append(f"layout check returned malformed item #{idx}: {type(it).__name__}"); continue
-                        (rep.errors if str(it.get("severity") or "warning").lower() == "error" else rep.warnings).append(f"layout: {str(it.get('kind') or 'LAYOUT').strip()} {str(it.get('message') or '').strip()}".strip())
+                        kind_u = str(it.get("kind") or "LAYOUT").strip()
+                        sev = str(it.get("severity") or "warning").lower()
+                        is_incomplete = kind_u in ("NO_PYMUPDF", "NO_PDF") and (args.no_sorry or args.milestone)
+                        msg = f"layout: {'INCOMPLETE ' if is_incomplete else ''}{kind_u} {str(it.get('message') or '').strip()}".strip()
+                        (rep.errors if (sev == "error" or is_incomplete) else rep.warnings).append(msg)
                 elif isinstance(lres, dict):
                     errs = list(lres.get("errors") or [])
                     rep.errors.extend(f"layout: {e}" for e in errs)

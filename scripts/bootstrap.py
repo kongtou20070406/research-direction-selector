@@ -808,6 +808,18 @@ def init_project(
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dst)
 
+    if role == "research":
+        starters = {
+            "GOAL.md": f"# {name} — Research Goal\n\n- Mode: `{mode}`\n- Core problem & falsifiable criterion:\n  - (Define what counts as a real advance and what would falsify the current direction.)\n",
+            "BELIEFS.md": f"# {name} — Working Beliefs & Falsification Log\n\n| ID | Claim | Status | Evidence / Falsifier |\n|---|---|---|---|\n| B1 | (State first testable assumption) | open | (Link probe or run) |\n",
+            "RESULTS.json": json.dumps({"project": name, "mode": mode, "metrics": {}}, ensure_ascii=False, indent=2) + "\n",
+        }
+        for fname, content in starters.items():
+            fp = proj / fname
+            if not fp.exists():
+                fp.write_text(content, encoding="utf-8")
+
+    reg_issues: list[str] = []
     if vroot is not None:
         data_dir = vroot / "知识库" / "_数据"
         lib = f"{name}成果库" if role == "research" else ""
@@ -818,29 +830,46 @@ def init_project(
                 home.write_text(f"# {name} 成果库总览\n\n- 项目模式：`{mode}`\n", encoding="utf-8")
 
         reg_path = data_dir / "项目.json"
-        try:
-            reg = json.loads(reg_path.read_text(encoding="utf-8-sig")) if reg_path.is_file() else {}
-        except (OSError, ValueError):
-            reg = {}
-        if not isinstance(reg, dict):
-            reg = {}
-        entry = dict(reg.get(name, {})) if isinstance(reg.get(name), dict) else {}
-        entry.update({"role": role, "status": "active", "root": proj.as_posix(), "mode": mode})
-        if lib:
-            entry["library"] = lib
-        pdir = paper_dir.resolve() if paper_dir is not None else (proj if (proj / "paper_gate.json").is_file() else None)
-        if pdir is not None:
-            pdirs = list(entry.get("paper_dirs", [])) if isinstance(entry.get("paper_dirs"), list) else []
-            if pdir.as_posix() not in pdirs:
-                pdirs.append(pdir.as_posix())
-            entry["paper_dirs"] = pdirs
-        if shared_repo is not None:
-            entry["shared_repo"] = shared_repo.resolve().as_posix()
-        reg[name] = entry
-        reg_path.write_text(json.dumps(reg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        reg: dict | None = {}
+        if reg_path.is_file():
+            try:
+                loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(loaded, dict):
+                    reg = None
+                    reg_issues.append(f"registry {reg_path} root is {type(loaded).__name__} (expected JSON object); refused to overwrite")
+                else:
+                    reg = loaded
+            except (OSError, ValueError) as exc:
+                reg = None
+                reg_issues.append(f"registry {reg_path} is corrupt or unreadable ({exc}); refused to overwrite")
+        if reg is not None:
+            entry = dict(reg.get(name, {})) if isinstance(reg.get(name), dict) else {}
+            entry.update({"role": role, "status": "active", "root": proj.as_posix(), "mode": mode})
+            if lib:
+                entry["library"] = lib
+            pdir = paper_dir.resolve() if paper_dir is not None else (proj if (proj / "paper_gate.json").is_file() else None)
+            if pdir is not None:
+                pdirs = list(entry.get("paper_dirs", [])) if isinstance(entry.get("paper_dirs"), list) else []
+                if pdir.as_posix() not in pdirs:
+                    pdirs.append(pdir.as_posix())
+                entry["paper_dirs"] = pdirs
+            if shared_repo is not None:
+                entry["shared_repo"] = shared_repo.resolve().as_posix()
+            reg[name] = entry
+            tmp_reg = reg_path.with_name(f".{reg_path.name}.{os.getpid()}.tmp")
+            try:
+                with open(tmp_reg, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(reg, ensure_ascii=False, indent=2) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_reg, reg_path)
+            except BaseException:
+                tmp_reg.unlink(missing_ok=True)
+                raise
 
     ok, issues = _check_brief(proj)
-    return {"ok": ok, "issues": issues, "brief": brief_path, "registry": reg_path}
+    all_issues = [*issues, *reg_issues]
+    return {"ok": ok and not reg_issues, "issues": all_issues, "brief": brief_path, "registry": reg_path}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -182,26 +182,49 @@ def prepare_workspace(
 
 def _archive_workdir(workdir: Path, archive_zip: Path, *, git_ok: bool) -> None:
     archive_zip.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        if git_ok and is_git_repo(workdir):
-            diff = _run_git(["diff", "--binary", "HEAD"], workdir, text=False)
-            zf.writestr("changes.patch", diff.stdout or b"")
-            untracked = _run_git(["ls-files", "-z", "--others", "--exclude-standard"], workdir, text=False)
-            for raw_name in (untracked.stdout or b"").split(b"\x00"):
-                if not raw_name:
-                    continue
-                rel = raw_name.decode("utf-8", errors="surrogateescape")
-                fp = workdir / rel
-                if fp.is_file():
-                    zf.write(fp, arcname=f"untracked/{rel}")
-        else:
-            count = 0
-            for fp in sorted(workdir.rglob("*")):
-                if fp.is_file():
-                    zf.write(fp, arcname=fp.relative_to(workdir).as_posix())
-                    count += 1
-            if count == 0:
-                zf.writestr("EMPTY.txt", b"empty staging dir\n")
+    tmp_zip = archive_zip.with_name(f".{archive_zip.name}.{os.getpid()}.tmp")
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if git_ok and is_git_repo(workdir):
+                diff = _run_git(["diff", "--binary", "HEAD"], workdir, text=False)
+                if diff.returncode != 0:
+                    err = (diff.stderr or diff.stdout or b"").decode("utf-8", errors="replace").strip()[:200]
+                    raise RuntimeError(f"backup aborted: git diff failed (rc={diff.returncode}): {err}")
+                untracked = _run_git(["ls-files", "-z", "--others", "--exclude-standard"], workdir, text=False)
+                if untracked.returncode != 0:
+                    err = (untracked.stderr or untracked.stdout or b"").decode("utf-8", errors="replace").strip()[:200]
+                    raise RuntimeError(f"backup aborted: git ls-files failed (rc={untracked.returncode}): {err}")
+                zf.writestr("changes.patch", diff.stdout or b"")
+                for raw_name in (untracked.stdout or b"").split(b"\x00"):
+                    if not raw_name:
+                        continue
+                    rel = raw_name.decode("utf-8", errors="surrogateescape")
+                    fp = workdir / rel
+                    if fp.is_file():
+                        zf.write(fp, arcname=f"untracked/{rel}")
+            else:
+                count = 0
+                for fp in sorted(workdir.rglob("*")):
+                    if fp.is_file():
+                        zf.write(fp, arcname=fp.relative_to(workdir).as_posix())
+                        count += 1
+                if count == 0:
+                    zf.writestr("EMPTY.txt", b"empty staging dir\n")
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise RuntimeError(f"backup aborted: archive CRC verification failed on {bad}")
+            if not zf.namelist():
+                raise RuntimeError("backup aborted: archive contains zero entries")
+        if tmp_zip.stat().st_size <= 0:
+            raise RuntimeError("backup aborted: archive file is empty")
+        os.replace(tmp_zip, archive_zip)
+    except BaseException:
+        try:
+            tmp_zip.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def archive_and_cleanup_workspace(
@@ -232,6 +255,8 @@ def archive_and_cleanup_workspace(
     ts = int(time.time() * 1000)
     archive_zip = workspace_root / "archive" / f"{worker_name}-{ts}.zip"
     _archive_workdir(workdir, archive_zip, git_ok=git_ok)
+    if not archive_zip.is_file() or archive_zip.stat().st_size <= 0:
+        raise RuntimeError(f"backup aborted: verified archive missing at {archive_zip}")
 
     if git_ok and is_git_repo(workdir):
         proc = _run_git(["worktree", "remove", "--force", str(workdir)], project_root)

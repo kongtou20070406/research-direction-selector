@@ -39,18 +39,19 @@ RDS 挂在 Claude Code、Codex、Antigravity、Cursor 等命令行 agent 后面�
 | 评估新想法或新损失 | `rds frontier align` 检索近期论文、拆出前人局限并核对本地笔记 | 论文 ID 白名单校验 + 防重复检查 |
 | 派代理写代码或跑卡 | `rds ask` 锁测试哈希隔离改码；`rds resources preflight` 协调本地/SSH 多卡 | `(host, gpu)` 防撞卡租约 + scratch 上限（`<= 5 GB`）+ 超时看门狗 |
 | 写稿、润色与封板 | 首屏 Pitch 检查、证据与文风分流，以及盲评对照（`rds review`） | `rds verify`（引文、数值溯源、锁事实润色比对、版面检查） |
-| 做投稿图表 | HTML/SVG 与 Matplotlib 混合出图（`rds fig compose`）及图文一致核查（`rds fig joint`） | 纯矢量真实印刷字号底线、双盲匿名与数据同步 |
+| 做投稿图表 | HTML/SVG 与 Matplotlib 混合出图（`rds fig compose`）及矢量/视觉核查（`rds fig audit`、`rds fig readability`） | 纯矢量真实印刷字号底线、双盲匿名与图注可读性 |
 
-也可以随时在终端或 CI 里直接敲（`rds setup` 后任意目录可用）：
+也可以随时在终端或 CI 里直接敲（`rds setup` 后任意目录可用），按开销分级标明（`[0-token]` / `[联网]` / `[调模型]`）：
 
 ```bash
-rds status --ai                                              # 10 秒看清项目状态
-rds frontier align "recurrent latent reasoning"              # 查近期相关论文与前人局限
-rds verify paper/ --stage language --code src/ --with-paper  # 一键跑完数值、叙事、版面与代码检查
-rds doctor --hygiene                                         # 0-token 借口注释、规则膨胀与孤儿脚本体检
-rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf
-rds quota --sync-models                                      # 预览模型族自动刷新升级（加 --apply 原子写回）
-rds ops install-cli                                          # 安装或刷新 ~/.local/bin/rds 全局命令
+rds status --ai                                              # [0-token] 10 秒看清项目状态
+rds frontier align "recurrent latent reasoning"              # [联网+调模型] 查近期相关论文与前人局限
+rds verify paper/ --stage language --no-sorry                # [0-token] 纯本地确定性数值、引文、叙事与 PDF 检查
+rds verify paper/ --code src/ --with-paper                   # [调模型] 隔离上下文的实验代码对齐审计
+rds doctor --hygiene                                         # [0-token] 借口注释、规则膨胀与孤儿脚本体检
+rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf  # [0-token] 矢量复合图合成
+rds quota --sync-models                                      # [0-token] 预览模型族自动刷新升级（加 --apply 原子写回）
+rds ops install-cli                                          # [0-token] 安装或刷新 ~/.local/bin/rds 全局命令
 ```
 
 ## 快速上手

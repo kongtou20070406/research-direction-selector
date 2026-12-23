@@ -283,6 +283,7 @@ def test_index_origin_symbol_role_and_internal_codename_scanners(tmp_path: Path)
     # Verify paper_gate surfaces codename leaks as advisory warnings (NOT exit-1 errors)
     cdir = tmp_path / "codename_gate"
     cdir.mkdir()
+    (cdir / "refs.bib").write_text("@article{ref1, title={Ref}, author={Author}, year={2024}}\n", encoding="utf-8")
     (cdir / "main.tex").write_text("\\documentclass{article}\\begin{document}\n" + leak_tex + "\\end{document}\n", encoding="utf-8")
     g_errs, g_warns, _ = pg.run_readonly_checks(cdir)
     assert g_errs == [], g_errs

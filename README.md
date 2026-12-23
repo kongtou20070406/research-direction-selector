@@ -39,18 +39,19 @@ Most of the time you do not type commands—your agent calls `rds` behind the sc
 | Vetting a new idea or loss | `rds frontier align` fetches recent papers, lists prior limitations, and checks local notes | Strict paper-ID allowlist + duplicate-work check |
 | Delegating code or launching GPU runs | `rds ask` isolates workers behind test hashes; `rds resources preflight` coordinates local/SSH GPUs | Conflict-free `(host, gpu)` lease + scratch cap (`<= 5 GB`) + idle watchdog |
 | Drafting, revising, or freezing a paper | Page-1 pitch check, evidence-vs-prose triage, and blind A/B compare (`rds review`) | `rds verify` (citations, numeric provenance, prose-locked diff, layout) |
-| Making conference figures | Hybrid HTML/SVG + Matplotlib compositor (`rds fig compose`) and caption/prose check (`rds fig joint`) | Pure-vector printed font floor, anonymity, and manifest-prose sync |
+| Making conference figures | Hybrid HTML/SVG + Matplotlib compositor (`rds fig compose`) and vector/visual checks (`rds fig audit`, `rds fig readability`) | Pure-vector printed font floor, anonymity, and caption/ink readability |
 
-When you want to run commands directly from a terminal or CI (available globally after `rds setup`):
+When you want to run commands directly from a terminal or CI (available globally after `rds setup`). Commands are labeled by resource tier (`[0-token]`, `[network]`, `[model]`):
 
 ```bash
-rds status --ai                                              # 10-second project pulse
-rds frontier align "recurrent latent reasoning"              # Check recent papers & prior limitations
-rds verify paper/ --stage language --code src/ --with-paper  # Deterministic manuscript + isolated experiment code audit
-rds doctor --hygiene                                         # 0-token context-hygiene, rule-bloat & orphan-script audit
-rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf
-rds quota --sync-models                                      # Preview model-family freshness upgrades (--apply to save)
-rds ops install-cli                                          # Install or refresh ~/.local/bin/rds
+rds status --ai                                              # [0-token] 10-second project pulse
+rds frontier align "recurrent latent reasoning"              # [network+model] Check recent papers & prior limitations
+rds verify paper/ --stage language --no-sorry                # [0-token] Deterministic manuscript, provenance, bib & PDF checks
+rds verify paper/ --code src/ --with-paper                   # [model] Isolated model-assisted experiment code audit
+rds doctor --hygiene                                         # [0-token] Context-hygiene, rule-bloat & orphan-script audit
+rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf  # [0-token] Hybrid HTML/SVG + Matplotlib vector compositor
+rds quota --sync-models                                      # [0-token] Preview model-family freshness upgrades (--apply to save)
+rds ops install-cli                                          # [0-token] Install or refresh ~/.local/bin/rds
 ```
 
 ## Quickstart

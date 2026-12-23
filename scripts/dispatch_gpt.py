@@ -91,11 +91,14 @@ def _error_result(
         "gate": {
             "ok": False,
             "changed": changed or [],
-            "pytest_ok": True,
+            "protected_files": [],
+            "pytest_ok": None,
+            "pytest_status": "skipped",
             "pytest_tail": "",
             "errors": [msg],
         },
-        "verify_ok": True,
+        "verify_ok": None,
+        "verify_status": "skipped",
         "verify_tail": "",
         "timeout": timeout,
         "idle_timeout": None if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout,
@@ -354,7 +357,25 @@ def dispatch_worker(
             changed=preexisting_dirty, ledger=ledger,
         )
 
-    protected_before = {} if pure_reasoning else awd.hash_paths(repo, protect or [])
+    eff_protect = list(protect or [])
+    if sandbox != "read-only" and not pure_reasoning:
+        allow_norm = [a.replace("\\", "/").strip("/") for a in (allow or []) if str(a).strip()]
+        skip_dirs = {".git", "__pycache__", ".pytest_cache", ".hypothesis", ".venv", "venv", "node_modules", ".gate_cache"}
+        for p in sorted(repo.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(repo).as_posix()
+            parts = rel.split("/")
+            if any(part in skip_dirs for part in parts):
+                continue
+            fname = parts[-1].lower()
+            is_test_eval = any(part in ("tests", "test", "eval") for part in parts[:-1]) or fname.startswith("test_") or fname.endswith("_test.py") or fname == "conftest.py"
+            if not is_test_eval:
+                continue
+            explicitly_allowed = any(rel == a or (rel.startswith(a + "/") and any(seg in ("tests", "test", "eval") for seg in a.split("/"))) for a in allow_norm)
+            if not explicitly_allowed and rel not in eff_protect:
+                eff_protect.append(rel)
+    protected_before = {} if pure_reasoning else awd.hash_paths(repo, eff_protect)
     isolate_no_browse = (sandbox == "read-only") and (bool(pure_reasoning) or bool(context_files))
     taste = "" if pure_reasoning else rds_taste.build_taste_block(query=prompt[:200], project_root=repo, compact=True, anchor_limit=2)
     if isolate_no_browse:
@@ -374,8 +395,8 @@ def dispatch_worker(
         full_prompt += f"\n\n--- INLINED CONTEXT ---\n{packed_ctx}\n--- END CONTEXT ---"
     if allow:
         full_prompt += f"\n\nWrite scope (ONLY touch): {', '.join(allow)}"
-    if protect:
-        full_prompt += f"\nProtected (DO NOT MODIFY): {', '.join(protect)}"
+    if eff_protect:
+        full_prompt += f"\nProtected (DO NOT MODIFY): {', '.join(eff_protect)}"
 
     backend = rds_profile.detect_provider_backend()
     eff_runner = runner if runner is not None else (None if subprocess.run is _REAL_SUBPROCESS_RUN else subprocess.run)
@@ -418,7 +439,7 @@ def dispatch_worker(
             rc, reply, stderr = 1, "", f"{type(exc).__name__}: {exc}"
 
     gate = (
-        {"ok": True, "changed": [], "all_changed": [], "pytest_ok": True, "pytest_tail": "", "errors": []}
+        {"ok": True, "changed": [], "all_changed": [], "protected_files": [], "pytest_ok": None, "pytest_status": "skipped", "pytest_tail": "", "errors": []}
         if pure_reasoning
         else awd.accept_deliverable(
             repo,
@@ -429,11 +450,13 @@ def dispatch_worker(
             read_only=(sandbox == "read-only"),
         )
     )
-    verify_ok = True
+    verify_ok: bool | None = None
+    verify_status = "skipped"
     verify_out = ""
     if verify_cmd and rc == 0 and gate["ok"]:
         vproc = subprocess.run(verify_cmd, cwd=repo, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False)
         verify_ok = vproc.returncode == 0
+        verify_status = "passed" if verify_ok else "failed"
         verify_out = ((vproc.stdout or "") + "\n" + (vproc.stderr or "")).strip()[-800:]
         if verify_ok:
             post_gate = awd.accept_deliverable(
@@ -443,7 +466,7 @@ def dispatch_worker(
             if not post_gate["ok"]:
                 gate = post_gate
     idle_report = rds_profile.DEFAULT_IDLE_TIMEOUT if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout
-    ok = (rc == 0) and gate["ok"] and verify_ok
+    ok = (rc == 0) and gate["ok"] and (verify_ok is not False)
     full_reply = reply.strip()
     if out_path is not None and full_reply:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -462,6 +485,7 @@ def dispatch_worker(
         "stderr": stderr,
         "gate": gate,
         "verify_ok": verify_ok,
+        "verify_status": verify_status,
         "verify_tail": verify_out,
         "timeout": timeout,
         "idle_timeout": idle_report,
