@@ -82,6 +82,13 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
             f"blocking={_one_line(payload.get('blocking_count', 0), 8)} "
             f"stalls={_one_line(payload.get('stall_count', 0), 8)}{fam_s} (front={f_ok} body={b_ok})"
         ]
+        la = payload.get("ledger_audit") if isinstance(payload.get("ledger_audit"), dict) else {}
+        if int(payload.get("regressed_count") or 0) > 0:
+            lines.append(f"  REGRESSIONS={int(payload['regressed_count'])} {la.get('regressed_ids') or []}")
+        if int(payload.get("lock_breach_count") or 0) > 0:
+            lines.append(f"  LOCK_BREACH={int(payload['lock_breach_count'])} {la.get('violated_lock_ids') or []}")
+        if la.get("missing_ledger_ids") or la.get("missing_lock_ids"):
+            lines.append(f"  LEDGER_OMITTED: issues={la.get('missing_ledger_ids') or []} locks={la.get('missing_lock_ids') or []}")
         ge = payload.get("global_editor") if isinstance(payload.get("global_editor"), dict) else {}
         gv = ge.get("verdict") if isinstance(ge.get("verdict"), dict) else {}
         if gv.get("patch_scar_level") in ("medium", "high"):

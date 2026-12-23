@@ -18,7 +18,7 @@ Never alter objective, data protocol, or budget without approval.
 ## Daily Revision Loop & Pipeline
 
 - **Stage 0**: 1-page `blueprint.md` + `rds brief --init-basis <dir>` (2-paper caliper & provenance) + `rds pitch`; get sign-off first.
-- **Daily Loop (`SNAPSHOT -> AUDIT -> PLAN -> REWRITE -> CHECK -> DELIVER`)**: `rds review <dir> --mode reader --compact` (uncapped section-parallel + global family audit; 1 user cue sweeps the whole family—never 1-line `edit_file` patches) -> clean-room whole-section rewrite -> `rds verify --compact` + `rds polish-check` + `flash` page audit + 1 reader regression pass (max 1 internal self-repair) -> single EN+ZH PDF (`rds bilingual`) + `rds revision-pdf` handoff.
+- **Daily Loop (`SNAPSHOT -> AUDIT -> PLAN -> REWRITE -> CHECK -> DELIVER`)**: `rds issues` (cumulative ledger & author locks) + `rds review <dir> --mode reader --compact` (section+global audit; 1 cue sweeps the family) -> `rds brief --paper` clean-room rewrite -> `rds verify`/`polish-check`/`issues check` + `flash` page audit + 1 reader regression pass -> EN+ZH PDF (`rds bilingual`) + `rds revision-pdf`.
 - **Pre-Submission**: `rds review --compact` (2-round stop -> `--mode freeze` or `--rollback tier1|tier2`; `closeread` for technical/symbol accuracy only), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`. Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand

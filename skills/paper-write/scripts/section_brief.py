@@ -185,11 +185,21 @@ def _load_paper_basis(paper_dir: Path | None) -> dict[str, Any] | None:
     }
 
 
+def _load_issue_ledger(paper_dir: Path | None) -> dict[str, Any] | None:
+    if paper_dir is None:
+        return None
+    sdir = str(Path(__file__).resolve().parents[3] / "scripts")
+    if sdir not in sys.path:
+        sys.path.insert(0, sdir)
+    import rds_issue_ledger
+
+    return rds_issue_ledger.load_ledger_brief_payload(paper_dir)
+
+
 def init_paper_basis(paper_dir: Path, *, venue: str = "icml", force: bool = False) -> dict[str, Any]:
     """Scaffold `.rds/paper_basis.json` (2-paper Venue Caliper + auto-seeded Constant Provenance Ledger)."""
     pdir = paper_dir.expanduser().resolve()
-    if pdir.is_file():
-        pdir = pdir.parent
+    pdir = pdir.parent if pdir.is_file() else pdir
     dest = pdir / ".rds" / "paper_basis.json"
     if dest.exists() and not force:
         return {"ok": True, "created": False, "path": str(dest), "note": "existing paper_basis.json preserved"}
@@ -211,60 +221,15 @@ def init_paper_basis(paper_dir: Path, *, venue: str = "icml", force: bool = Fals
             val = str(r.get("value") if r.get("value") is not None else "").strip()
             if nm and nm not in seen_names:
                 seen_names.add(nm)
-                prov_seed.append(
-                    {
-                        "name": nm,
-                        "value": val,
-                        "role": "measured_result",
-                        "rationale_kind": "measured",
-                        "source": str(r.get("source") or cand.name),
-                        "status": "verified",
-                    }
-                )
+                prov_seed.append({"name": nm, "value": val, "role": "measured_result", "rationale_kind": "measured", "source": str(r.get("source") or cand.name), "status": "verified"})
     if not prov_seed:
-        prov_seed.append(
-            {
-                "name": "example_design_constant",
-                "value": "",
-                "role": "architecture_or_budget",
-                "rationale_kind": "unresolved",
-                "source": "",
-                "status": "unresolved",
-            }
-        )
+        prov_seed.append({"name": "example_design_constant", "value": "", "role": "architecture_or_budget", "rationale_kind": "unresolved", "source": "", "status": "unresolved"})
 
+    anchor_tmpl = {"title": "", "year": "", "source": "", "intro_share": "", "first_contrib_page": "", "method_exp_ratio": "", "fig_page_share": "", "setup_style": ""}
     payload: dict[str, Any] = {
         "schema": "rds-paper-basis/v1",
-        "venue_caliper": {
-            "venue": venue.upper(),
-            "reference_only_not_hard_quota": True,
-            "anchors": [
-                {
-                    "title": "",
-                    "year": "",
-                    "source": "",
-                    "intro_share": "",
-                    "first_contrib_page": "",
-                    "method_exp_ratio": "",
-                    "fig_page_share": "",
-                    "setup_style": "",
-                },
-                {
-                    "title": "",
-                    "year": "",
-                    "source": "",
-                    "intro_share": "",
-                    "first_contrib_page": "",
-                    "method_exp_ratio": "",
-                    "fig_page_share": "",
-                    "setup_style": "",
-                },
-            ],
-        },
-        "provenance_rule": (
-            "Config proves WHAT value was used, not WHY; without an ablation or prior citation, "
-            "label as fixed_implementation_setting and never fabricate optimality rationales."
-        ),
+        "venue_caliper": {"venue": venue.upper(), "reference_only_not_hard_quota": True, "anchors": [dict(anchor_tmpl), dict(anchor_tmpl)]},
+        "provenance_rule": "Config proves WHAT value was used, not WHY; without an ablation or prior citation, label as fixed_implementation_setting and never fabricate optimality rationales.",
         "provenance": prov_seed,
     }
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -289,6 +254,7 @@ def build_brief(
     out: dict[str, Any] = {"venue": venue, "venue_cue": v_cue, "cards": cards}
     if spine := _load_advisor_spine(advisor_path, option_idx=option_idx): out["active_spine_contract"] = spine
     if basis := _load_paper_basis(paper_dir): out["paper_basis"] = basis
+    if ledger := _load_issue_ledger(paper_dir): out["issue_ledger"] = ledger
     return out
 
 
@@ -320,6 +286,10 @@ def format_brief_markdown(payload: dict[str, Any]) -> str:
             for p in prov[:12]:
                 lines.append(f"- [{p.get('status', '?')}] `{p.get('name')}={p.get('value')}` ({p.get('rationale_kind', '?')}; source={p.get('source') or 'missing'})")
         lines.append("")
+    if il := payload.get("issue_ledger"):
+        if il.get("markdown"):
+            lines.append(str(il["markdown"]).rstrip())
+            lines.append("")
     for c in payload["cards"]:
         lines.extend([f"## {c['title']}", *(f"- {m}" for m in c["moves"]), f"- **Pre-AI anchor (emulate)**: {c['good_exemplar']}", f"- **LLM anti-pattern (avoid)**: {c['bad_antipattern']}", ""])
     return "\n".join(lines).rstrip() + "\n"
