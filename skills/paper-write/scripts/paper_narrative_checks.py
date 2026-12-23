@@ -349,12 +349,12 @@ def check_narrative_texts(
                 if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])", body):
                     _emit(errors, "CONCEPT-FIG-TEXT-DRIFT", f"{rel}:{ln}: caption uses stale term {bad!r} instead of canonical {canon!r}")
 
-    # 2. Structural spine: unreferenced main-body floats (error) & late refs (warning)
-    all_refs: dict[str, int] = {}
-    for m in _REF_KEYS_RE.finditer(combined_clean):
+    # 2. Structural spine: unreferenced main-body floats (error) & late refs (warning), strictly in main_body coordinates
+    main_refs: dict[str, int] = {}
+    for m in _REF_KEYS_RE.finditer(main_body):
         for k in (x.strip() for x in m.group(1).split(",")):
-            if k and k not in all_refs:
-                all_refs[k] = m.start()
+            if k and k not in main_refs:
+                main_refs[k] = m.start()
 
     sec_offsets = [m.start() for m in _SECTION_RE.finditer(main_body)]
 
@@ -363,10 +363,10 @@ def check_narrative_texts(
 
     for m in _FLOAT_LABEL_RE.finditer(main_body):
         lbl = m.group(1).strip()
-        if lbl not in all_refs:
-            _emit(errors, "SPINE-FLOAT-UNREFERENCED", f"main-body float \\label{{{lbl}}} is never referenced in text")
+        if lbl not in main_refs:
+            _emit(errors, "SPINE-FLOAT-UNREFERENCED", f"main-body float \\label{{{lbl}}} is never referenced in main text")
         else:
-            ref_pos = all_refs[lbl]
+            ref_pos = main_refs[lbl]
             if ref_pos > m.start() and (_sec_idx(ref_pos) - _sec_idx(m.start())) >= 2:
                 _emit(warnings, "SPINE-FLOAT-LATE-REF", f"float \\label{{{lbl}}} appears >=2 sections before its first \\ref")
 

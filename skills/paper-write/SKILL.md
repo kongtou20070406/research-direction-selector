@@ -9,18 +9,18 @@ Write clinical prose grounded in **evidence integrity**, **narrative economy**, 
 
 ## Entry Triage (Three-Track Routing)
 
-Classify existing drafts first ([method-story-guide.md](references/method-story-guide.md)):
-- **Track 1 (Method/Evidence)**: Unsupported inference, ad-hoc switches, or missing controls -> freeze LaTeX, fix mechanism or run a discriminating test, clear `--tier method`.
+Classify drafts ([method-story-guide.md](references/method-story-guide.md)):
+- **Track 1 (Method/Evidence)**: Unsupported inference, ad-hoc switches, or missing controls -> freeze LaTeX, fix mechanism/control, clear `--tier method`.
 - **Track 2 (Structure)**: Fragmented narrative/tables -> rebuild Stage 0 blueprint from `RESULTS.json`, rewrite sections, clear `--tier novelty`.
 - **Track 3 (Polish)**: Mechanism & structure `>=4.5/6.0` -> max 2 rounds `--tier exposition` + `--compare <baseline>`.
-Never alter objective, data protocol, or budget without authorization.
+Never alter objective, data protocol, or budget without approval.
 
 ## Four-Stage Pipeline
 
-- **Stage 0**: 1-page `blueprint.md` (Title, 150w Abstract, 5-line Fig 1 Storyboard; 0 `.tex`) + `rds pitch` (45s cold-advisor); get sign-off before LaTeX.
-- **Stage 1**: Follow [writing-craft.md](references/writing-craft.md) & [pre-llm-specimens.md](references/pre-llm-specimens.md); pull cards (`rds brief <sec>`). Draft EN as sole `.tex`; run `rds verify --compact`, `rds fig audit`, and `flash` page audit.
-- **Stage 2**: Single-pass `rds review --compact` (`[missing_inference]` + canonical-method check; code-audit once in Tier 1); rewrite clean-room (no numeric caps), fact-lock via `rds polish-check`. Hard 2-round stop (`exit 2`) -> `--mode freeze` or `--rollback tier1|tier2` ([gates-and-freeze.md](references/gates-and-freeze.md)).
-- **Stage 3**: Run `rds verify --no-sorry --compact` (`single_tex_source`), `rds bib --fix-dblp`, `latex-typeset`, and `rds bilingual <dir>`. Rebuttals: [rebuttal.md](references/rebuttal.md).
+- **Stage 0**: 1-page `blueprint.md` (Title, 150w Abstract, 5-line Fig 1; 0 `.tex`) + `rds pitch`; get sign-off first.
+- **Stage 1**: Follow [writing-craft.md](references/writing-craft.md) & [pre-llm-specimens.md](references/pre-llm-specimens.md); `rds brief <sec>`. Sole EN `.tex`; run `rds verify --compact`, `rds fig audit`, `flash` page audit, and silent `rds review <dir> --mode reader --compact` before handoff.
+- **Stage 2**: `rds review --compact` (`[missing_inference]`, canonical-method; Tier 1 code-audit); clean-room rewrite, `rds polish-check`, re-run `--mode reader --compact`. Hard 2-round stop (`exit 2`) -> `--mode freeze` or `--rollback tier1|tier2` ([gates-and-freeze.md](references/gates-and-freeze.md)).
+- **Stage 3**: `rds verify --no-sorry --compact` (`single_tex_source`), `rds bib --fix-dblp`, `latex-typeset`, ZH PDF (`rds bilingual <dir> --export-pending p.md` -> `--apply-zh p.md` -> `rds bilingual <dir>`). Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand
 

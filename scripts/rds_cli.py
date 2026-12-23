@@ -29,7 +29,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
   ask / swarm                         Worker (`rds ask`) or multi-harness swarm (`rds swarm`)
   verify [target] [flags]             One-shot deterministic audit (program, manuscript, PDF readability, --code)
-  review [target] [flags]             Isolated blind review (`--mode pitch|review|freeze|closeread|advisor|code-audit`, `--compare`, `--blank`)
+  review [target] [flags]             Isolated blind review (`--mode pitch|reader|review|freeze|closeread|advisor|code-audit`, `--compare`, `--blank`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
@@ -139,10 +139,11 @@ def _cmd_review(rest: list[str]) -> int:
         argv = [str(eff), *norm]
         cfg_pdf = _safe_p(gcfg.get("pdf"), ".pdf") if (main_tex and eff.resolve() == main_tex) else None
         cand_pdf = (cfg_pdf or (eff.with_suffix(".pdf") if eff.with_suffix(".pdf").is_file() else None)) if eff.suffix.lower() == ".tex" else _safe_p(ws.get("pdf"), ".pdf")
-        if cand_pdf and cand_pdf.is_file() and eff.suffix.lower() != ".pdf" and not any(t == "--pdf" or t.startswith("--pdf=") for t in norm) and (want_blank or eff_mode in ("review", "freeze", "closeread")):
+        if cand_pdf and cand_pdf.is_file() and eff.suffix.lower() != ".pdf" and not any(t == "--pdf" or t.startswith("--pdf=") for t in norm) and (want_blank or eff_mode in ("review", "freeze", "closeread", "reader")):
             argv.extend(["--pdf", str(cand_pdf)])
         if not want_blank and "--out-dir" not in norm:
-            argv.extend(["--out-dir", str(rds_workspace.make_run_dir(pdir, "compare" if "--compare" in norm else ("closeread" if eff_mode == "closeread" else "review")))])
+            lbl = "compare" if "--compare" in norm else (eff_mode if eff_mode in ("closeread", "reader") else "review")
+            argv.extend(["--out-dir", str(rds_workspace.make_run_dir(pdir, lbl))])
         return _load_skill("paper-write", "review_panel").main(argv)
     finally:
         for d in tmp_snap_dirs: shutil.rmtree(d, ignore_errors=True)

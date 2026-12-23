@@ -14,14 +14,7 @@ sys.dont_write_bytecode = True
 SURFACE_OWNERS: dict[str, str] = {"SHRINK_RESIZEBOX": "layout_geometry", "SHRINK_SCALEBOX": "layout_geometry"}
 CANONICAL_DOMAINS: dict[str, str] = {"SHRINK_RESIZEBOX": "tex_table_resizebox", "SHRINK_SCALEBOX": "tex_table_scalebox"}
 
-VENUE_LIMITS: dict[str, int | None] = {
-    "icml": 8,
-    "neurips": 9,
-    "iclr": 10,
-    "cvpr": 8,
-    "acl": 8,
-    "arxiv": None,
-}
+VENUE_LIMITS: dict[str, int | None] = {"icml": 8, "neurips": 9, "iclr": 10, "cvpr": 8, "iccv": 8, "eccv": 14, "acl": 8, "emnlp": 8, "tacl": 10, "icme": 6, "arxiv": None}
 
 _TEX_FILE_RE = re.compile(r"\(([^()\s\"']+\.tex)\b")
 _OVERFULL_HBOX_RE = re.compile(r"Overfull \\hbox \(([0-9.]+)pt too wide\)(?:.*?(?:at lines (\d+)--(\d+)|detected at line (\d+)))?")
@@ -200,7 +193,7 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path 
         for m_rb in _RESIZEBOX_TAB_RE.finditer(joined):
             lno = joined[: m_rb.start()].count("\n") + 1
             _add(findings, "warning", "SHRINK_RESIZEBOX", fname, f"L{lno}", "\\resizebox wrapping tabular distorts font scale; prefer \\small/\\footnotesize, \\tabcolsep, or routing secondary columns to Appendix")
-        if v_low != "acl":
+        if v_low not in ("acl", "emnlp", "tacl", "cvpr", "iccv", "eccv"):
             for m_tab in re.finditer(r"\\begin\{(table\*?)\}(.*?)\\end\{\1\}", joined, re.S):
                 body = m_tab.group(2)
                 cap_pos = body.find("\\caption")
