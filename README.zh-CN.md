@@ -51,6 +51,7 @@ rds verify paper/ --code src/ --with-paper                   # [调模型] 隔�
 rds doctor --hygiene                                         # [0-token] 借口注释、规则膨胀与孤儿脚本体检
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf  # [0-token] 矢量复合图合成
 rds quota --sync-models                                      # [0-token] 预览模型族自动刷新升级（加 --apply 原子写回）
+rds ops update --check                                       # [0-token] 分布式检查 RDS 本体与配套工具版本/原生构建状态（加 --apply 安全快进并同步）
 rds ops install-cli                                          # [0-token] 安装或刷新 ~/.local/bin/rds 全局命令
 ```
 
@@ -95,7 +96,7 @@ rds doctor --env --no-tasks
 
 ## 推荐搭配的开源工具
 
-- **[Proofline](https://github.com/kongtou20070406/proofline)** — 零 GPU PyTorch Roofline 分析工具，在 `reference/` 与 `engine/` 之间给出 Z3 + Lean 4 时延下界检查。
+- **[Proofline](https://github.com/kongtou20070406/proofline)** — C++23 零 GPU PyTorch Roofline 建模、可编辑源码导出与优化规划引擎（自带 `proofline skill`，通过 `companions.json` 与 `rds ops update` 分布式协同更新）。
 - **[Obelisk](https://github.com/tommy0103/obelisk)** — 本地 SQLite 历史会话索引，跨会话或上下文压缩后快速查回原始记录。
 - **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — 纯 CPU（约 0.12 秒/篇）、不看用词的一维小波段落节奏检查器，作为非阻断 `rds cadence` 使用。
 

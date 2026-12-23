@@ -34,8 +34,12 @@ python scripts/bootstrap.py setup
 # Non-interactive setup with Python extras + companion packages
 python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
 
-# Optional editable install to expose the `rds` CLI (`rds setup`, `rds env`, `rds init`, `rds doctor`, `rds check`)
+# Optional editable install to expose the `rds` CLI (`rds setup`, `rds env`, `rds init`, `rds doctor`, `rds ops update`)
 pip install -e ".[all]"
+
+# Distributed updates across RDS + companion tools declared in `companions.json`
+rds ops update --check --online          # Read-only status: versions, commits behind, native rebuild needs, skill links
+rds ops update --apply                   # Fast-forward clean checkouts, rebuild native extensions (e.g. Proofline C++23), and re-sync skills
 ```
 
 ### Multi-Backend Worker & Reviewer Routing

@@ -31,16 +31,17 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   ask / swarm                         Worker (`rds ask`) or multi-harness swarm (`rds swarm`)
   verify [target] [flags]             One-shot deterministic audit (program, manuscript, PDF readability, --code)
   review [target] [flags]             Isolated blind review (`--mode pitch|reader|review|freeze|closeread|advisor|code-audit`, `--compare`, `--blank`)
-  ops <subcmd> [args...]              Grouped infra/ops entry (`install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
+  ops <subcmd> [args...]              Grouped infra/ops entry (`update`, `install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
   Paper    : paper-audit | pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | bilingual | revision-pdf | plain
   Research : program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
-  Infra    : colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
+  Infra    : update | colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
 """
 
 OPS_SUBCOMMANDS = frozenset(
     {
+        "update",
         "install-cli",
         "resources",
         "colab",
@@ -387,6 +388,7 @@ _ROUTES: dict[str, tuple] = {
     "doctor": ("script", "doctor", "main", (), None),
     "check": ("script", "check_routes", "main", (), ["--repo-only"]),
     "probe-harnesses": ("script", "rds_harness", "main", ("probe",), None),
+    "update": ("script", "rds_update", "main", (), None),
     "sync": ("fn", _cmd_sync),
 }
 

@@ -20,10 +20,12 @@ sys.dont_write_bytecode = True
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+for _p in (SCRIPTS_DIR, REPO_ROOT / "extras" / "ops"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import check_routes  # noqa: E402
+import ops_common  # noqa: E402
 import rds_frontier  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
@@ -262,20 +264,19 @@ def _check_env(*, detailed: bool = False) -> tuple[str, str]:
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     backend = rds_profile.detect_provider_backend()
     tools = ("rds", "proofline", "obelisk", "cadence", "pi", "xelatex", "gh") if detailed else ("rds", "proofline", "obelisk", "cadence", "pi")
-    statuses = []
+    statuses, overall = [], "OK"
     for c in tools:
         if c == "rds":
-            ok = bool(shutil.which("rds"))
-            statuses.append("rds=OK" if ok else "rds=missing(run `rds ops install-cli`)")
-            continue
-        if c == "proofline":
-            ok = bool(shutil.which("proofline") or importlib.util.find_spec("proofline"))
+            statuses.append("rds=OK" if shutil.which("rds") else "rds=missing(run `rds ops install-cli`)")
+        elif c == "proofline":
+            pl_st, pl_lbl = ops_common.format_proofline_env_status(repo_root=REPO_ROOT)
+            overall = "WARN" if (detailed and pl_st == "WARN") else overall
+            statuses.append(pl_lbl)
         elif c == "cadence":
-            ok = bool(shutil.which("paper-ai-detector") or importlib.util.find_spec("paper_ai_detector"))
+            statuses.append(f"cadence={'OK' if (shutil.which('paper-ai-detector') or importlib.util.find_spec('paper_ai_detector')) else 'missing'}")
         else:
-            ok = bool(shutil.which(c))
-        statuses.append(f"{c}={'OK' if ok else 'missing'}")
-    return ("OK", f"python {py_ver}, backend={backend}, tools: {', '.join(statuses)}")
+            statuses.append(f"{c}={'OK' if shutil.which(c) else 'missing'}")
+    return (overall, f"python {py_ver}, backend={backend}, tools: {', '.join(statuses)}")
 
 
 def _check_resources() -> tuple[str, str]:

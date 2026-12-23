@@ -51,6 +51,7 @@ rds verify paper/ --code src/ --with-paper                   # [model] Isolated 
 rds doctor --hygiene                                         # [0-token] Context-hygiene, rule-bloat & orphan-script audit
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf  # [0-token] Hybrid HTML/SVG + Matplotlib vector compositor
 rds quota --sync-models                                      # [0-token] Preview model-family freshness upgrades (--apply to save)
+rds ops update --check                                       # [0-token] Distributed status check for RDS + companions (`--apply` to fast-forward & sync)
 rds ops install-cli                                          # [0-token] Install or refresh ~/.local/bin/rds
 ```
 
@@ -95,7 +96,7 @@ Layer boundaries (`scripts/` vs. `skills/` vs. `extras/`), CI module budgets (`<
 
 ## Recommended companion tools
 
-- **[Proofline](https://github.com/kongtou20070406/proofline)** — Zero-GPU PyTorch Roofline profiler with Z3 + Lean 4 latency-bound certificates between `reference/` and `engine/`.
+- **[Proofline](https://github.com/kongtou20070406/proofline)** — C++23 / zero-GPU PyTorch Roofline profiler, editable source exporter, and optimization planner (`proofline skill` ships its own skill; managed declaratively via `companions.json` and `rds ops update`).
 - **[Obelisk](https://github.com/tommy0103/obelisk)** — Local SQLite index over past coding-agent sessions for cross-session and post-compaction evidence recall.
 - **[HoloCadence-1D (`paper-ai-detector`)](https://github.com/chengqing198-lang/paper-ai-detector)** — Pure-CPU (~0.12 s/paper), lexicon-blind 1D wavelet paragraph cadence analyzer mounted non-blockingly as `rds cadence`.
 

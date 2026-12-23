@@ -31,20 +31,29 @@ import symbolic_checks  # noqa: E402
 import torch_guard  # noqa: E402
 
 
-def _import_proofline(root: Path | None = None):
-    """Discover Proofline via shared `ops_common.load_proofline` (sibling `proofline-v3`/env/profile), then std import."""
+def _load_ops_common():
     ops_dir = HERE.parents[2] / "extras" / "ops"
-    if ops_dir.is_dir():
-        ops_str = str(ops_dir)
-        if ops_str not in sys.path:
-            sys.path.insert(0, ops_str)
+    if not ops_dir.is_dir():
+        return None
+    ops_str = str(ops_dir)
+    if ops_str not in sys.path:
+        sys.path.insert(0, ops_str)
+    try:
+        import ops_common  # noqa: PLC0415
+
+        return ops_common
+    except Exception:
+        return None
+
+
+def _import_proofline(root: Path | None = None):
+    """Discover Proofline strictly via `ops_common.load_proofline` so broken lazy/native builds fail closed."""
+    oc = _load_ops_common()
+    if oc is not None:
         try:
-            import ops_common  # noqa: PLC0415
-            pl = ops_common.load_proofline(repo_root=root)
-            if pl is not None:
-                return pl
+            return oc.load_proofline(repo_root=root)
         except Exception:
-            pass
+            return None
     try:
         return importlib.import_module("proofline")
     except Exception:
@@ -248,10 +257,17 @@ def _run_proofline_hardware(
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     try:
         pl = _import_proofline(root=root)
+        oc = _load_ops_common()
+        pl_probe = oc.probe_proofline_capabilities(repo_root=root) if oc is not None else None
         out: dict = {
             "ok": True,
             "hardware": hardware,
-            "proofline_version": str(getattr(pl, "__version__", "")) if pl is not None else None,
+            "proofline_version": str(getattr(pl, "__version__", "")) if pl is not None else (
+                str(pl_probe.get("version") or "") if isinstance(pl_probe, dict) and pl_probe.get("version") else None
+            ),
+            "proofline_capabilities": pl_probe["capabilities"] if isinstance(pl_probe, dict) else None,
+            "needs_native_rebuild": bool(pl_probe.get("needs_native_rebuild")) if isinstance(pl_probe, dict) else False,
+            "rebuild_hint": str(pl_probe.get("rebuild_hint") or "") if isinstance(pl_probe, dict) else "",
             "floor_step_ms": None,
             "eager_step_ms": None,
             "host_sync_ops": 0,
@@ -326,7 +342,10 @@ def _run_proofline_hardware(
             cli_cmd = [shutil.which("proofline")] if shutil.which("proofline") else ([sys.executable, "-m", "proofline.cli"] if pl is not None else [])
             if not cli_cmd:
                 out["skipped"] = True
-                out["note"] = "proofline not installed; install companion for Layer 4 Roofline."
+                if out["needs_native_rebuild"]:
+                    out["note"] = f"proofline native backend needs rebuild; run `{out['rebuild_hint']}`."
+                else:
+                    out["note"] = "proofline not installed; install companion for Layer 4 Roofline."
             elif py_module and proofline_target:
                 cmd = [*cli_cmd, "check", f"{py_module}:{proofline_target}", "--gpu", hardware]
                 if input_shape:
