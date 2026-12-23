@@ -660,6 +660,7 @@ def _build_parser() -> argparse.ArgumentParser:
                 "help": "Reader mode: section-parallel + global editor (default) or legacy coarse",
             },
         ),
+        ("--no-ledger-sync", {"action": "store_true", "help": "Audit against .rds/issue_ledger.json without mutating it"}),
         ("--timeout", {"type": int, "default": rds_profile.DEFAULT_EXEC_TIMEOUT, "help": "Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)"}),
         ("--idle-timeout", {"type": int, "default": None, "help": "Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)"}),
         ("--blank-bundle", {"action": "store_true"}),
@@ -791,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
             args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,
             pdf_path=args.pdf, timeout=args.timeout, idle_timeout=eff_idle,
             dry_run=eff_dry, single_file=args.single_file, granularity=args.granularity,
+            sync_ledger=not args.no_ledger_sync,
         )
         _emit_res(res, out_dir)
         return 0 if eff_dry else (0 if (res.get("ok") and (not args.require_clean or res.get("blocking_count", 0) == 0)) else 1)

@@ -25,6 +25,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_issue_ledger  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
 
@@ -363,6 +364,7 @@ def build_global_editor_prompt(
     *,
     page_images: list[str] | None = None,
     basis_text: str = "",
+    ledger_text: str = "",
     focus: str = "",
 ) -> str:
     """Build Stage 2 whole-paper editorial consolidation prompt (unanchored audit first, then family merge)."""
@@ -373,6 +375,7 @@ def build_global_editor_prompt(
     )
     cue_blk = f"Author priority focus / family sweep cue: {focus}\n" if focus else ""
     basis_blk = f"{basis_text}\n\n" if basis_text else ""
+    ledger_blk = f"{ledger_text}\n\n" if ledger_text else ""
     local_json = _serialize_local_findings_lossless(local_sections)
     return (
         "You are a Senior Developmental Editor performing a WHOLE-PAPER editorial audit & consolidation pass.\n"
@@ -405,7 +408,7 @@ def build_global_editor_prompt(
         '"rewrite_plan": [{"section": "Method", "finding_count": 5, "families": ["design_provenance", "unit_circle_bridge"], '
         '"action": "rewrite_section", "target_scope": "§3.1-3.2", "guidance": "1-sentence clean-room rewrite directive"}], '
         '"unresolved_provenance": [{"item": "69-sample budget", "location": "§3.1", "needed": "verify prior paper citation or state fixed setting"}]}\n\n'
-        f"{basis_blk}--- FULL MAIN PAPER (APPENDIX EXCLUDED) ---\n{main_text[:65_000]}\n--- END MAIN PAPER ---\n\n"
+        f"{basis_blk}{ledger_blk}--- FULL MAIN PAPER (APPENDIX EXCLUDED) ---\n{main_text[:65_000]}\n--- END MAIN PAPER ---\n\n"
         f"--- STAGE 1 LOCAL SECTION FINDINGS (CONSOLIDATE IN STEP B) ---\n{local_json}\n--- END LOCAL FINDINGS ---"
     )
 
@@ -759,6 +762,7 @@ def run_reader_impl(
     single_file: bool = False,
     max_main_pages: int = 9,
     granularity: str = "section",
+    sync_ledger: bool = True,
 ) -> dict[str, Any]:
     """Run isolated outsider reader (`section` = section-parallel + global editor; `coarse` = legacy 2-stage)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -790,6 +794,7 @@ def run_reader_impl(
         )
 
     basis_obj, basis_text = load_paper_basis(target, rp_mod)
+    ledger_obj, ledger_text = rds_issue_ledger.load_ledger_prompt_context(target)
     with rp_mod.rds_profile.isolated_temp_dir("rds_iso_reader_sec_") as iso_dir:
         base_dir = iso_dir / "_base"
         mb = rp_mod.prepare_blank_bundle(
@@ -828,6 +833,7 @@ def run_reader_impl(
             "zero_lookahead_front": True,
             "zero_lookahead_sections": True,
             "paper_basis_loaded": basis_obj is not None,
+            "issue_ledger_loaded": ledger_obj is not None,
             "resolved_target": str(target),
             "manuscript_sha": man_sha,
             "model": eff_model,
@@ -908,7 +914,9 @@ def run_reader_impl(
         # Stage 2: Whole-Paper Global Editor (runs strictly after Stage 1)
         gdir = iso_dir / "_global_editor"
         g_pages = _stage_reader_sandbox(gdir, base_dir, paper_text=main_text, max_pages=max(1, max_main_pages), all_pages=all_pages)
-        g_prompt = build_global_editor_prompt(main_text, sec_results, page_images=g_pages, basis_text=basis_text, focus=focus)
+        g_prompt = build_global_editor_prompt(
+            main_text, sec_results, page_images=g_pages, basis_text=basis_text, ledger_text=ledger_text, focus=focus
+        )
         g_ok, g_parsed, g_raw, g_mdl, g_diag = rp_mod._call_reviewer_json(
             g_prompt,
             cwd=gdir,
@@ -937,10 +945,19 @@ def run_reader_impl(
             else {"ok": False, "model_used": g_mdl, "pages": len(g_pages), "error": g_err, "verdict": {}, "findings": []}
         )
 
+    ledger_audit = (
+        rds_issue_ledger.reconcile_reader_with_ledger(
+            target, manuscript_sha=man_sha, main_text=main_text, global_raw=g_parsed,
+            defect_families=g_clean.get("defect_families", []), unresolved_provenance=g_clean.get("unresolved_provenance", []),
+            sync_ledger=sync_ledger,
+        )
+        if (g_ok and gsok) else None
+    )
     front_r = sec_results[0]
     body_rs = sec_results[1:]
     all_stalls = [st for sr in sec_results for st in sr["stalls"]] + list(g_clean.get("global_stalls", []) if (g_ok and gsok) else [])
-    complete = bool(all(sr["ok"] for sr in sec_results) and global_res["ok"])
+    complete = bool(all(sr["ok"] for sr in sec_results) and global_res["ok"] and (True if ledger_audit is None else ledger_audit["complete"]))
+    overall_ok = bool(complete and (True if ledger_audit is None else ledger_audit["ok"]))
     body_summary = {
         "ok": bool(all(sr["ok"] for sr in body_rs) and global_res["ok"]) if body_rs else bool(global_res["ok"]),
         "chars": sum(sr["chars"] for sr in body_rs),
@@ -950,10 +967,13 @@ def run_reader_impl(
     }
     res = {
         **base,
-        "ok": complete,
+        "ok": overall_ok,
         "complete": complete,
         "stall_count": len(all_stalls),
         "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"),
+        "regressed_count": len(ledger_audit["regressed_ids"]) if ledger_audit else 0,
+        "lock_breach_count": len(ledger_audit["violated_lock_ids"]) if ledger_audit else 0,
+        "ledger_audit": ledger_audit,
         "front": front_r,
         "body": body_summary,
         "sections": sec_results,
