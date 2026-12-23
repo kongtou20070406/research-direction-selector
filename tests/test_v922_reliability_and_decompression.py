@@ -614,3 +614,26 @@ def test_decompressed_core_modules_have_no_semicolon_packing_or_overlong_lines()
                 if tok.type == tokenize.OP and tok.string == ";":
                     semis.append(tok.start[0])
         assert semis == [], f"{rel} has semicolon-packed statements at lines {semis[:5]}"
+
+
+def test_load_proofline_rejects_broken_lazy_native_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ops_common = _load("extras/ops/ops_common.py", "v922_ops_common")
+    fake_root = tmp_path / "broken_proofline"
+    (fake_root / "proofline").mkdir(parents=True)
+    (fake_root / "proofline" / "__init__.py").write_text(
+        "def __getattr__(name):\n"
+        "    raise ImportError(\"cannot import name 'hardware' from 'proofline._native'\")\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RDS_PROOFLINE_ROOT", str(fake_root))
+    saved_path = list(sys.path)
+    saved_mods = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "proofline" or k.startswith("proofline.")}
+    try:
+        mod = ops_common.load_proofline()
+        assert mod is None
+        assert "proofline" not in sys.modules
+    finally:
+        sys.path[:] = saved_path
+        for k in [k for k in sys.modules if k == "proofline" or k.startswith("proofline.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_mods)
