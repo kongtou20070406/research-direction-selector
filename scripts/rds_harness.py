@@ -380,41 +380,46 @@ def _fail_result(
 
 def _exec_cmd(
     cmd: list[str], *, harness: str, prompt: str, use_stdin: bool, cwd: Path, model: str, role: str,
-    timeout: int, fallback_sid: str | None = None, on_spawn=None, runner=None,
+    timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
+    effort: str = "", fallback_sid: str | None = None, on_spawn=None, runner=None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     win_kw = {"creationflags": _WIN_NO_WINDOW} if os.name == "nt" else {}
     try:
         if runner is not None:
-            kw = dict(cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env, **win_kw)
+            eff_to = None if (timeout is not None and float(timeout) <= 0) else timeout
+            kw = dict(cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_to, env=env, **win_kw)
             proc = runner(cmd, input=prompt, **kw) if use_stdin else runner(cmd, stdin=subprocess.DEVNULL, **kw)
             stdout, stderr, rc = proc.stdout or "", proc.stderr or "", proc.returncode
         else:
-            popen_kw: dict[str, Any] = dict(
-                cwd=str(cwd), stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                encoding="utf-8", errors="replace", shell=False, env=env, **win_kw,
+            eff_idle = rds_profile.rds_exec.effective_idle_timeout(
+                model, idle_timeout, timeout, explicit=(idle_timeout is not rds_profile.rds_exec.UNSET_IDLE_TIMEOUT), effort=effort
             )
-            if os.name != "nt":
-                popen_kw["start_new_session"] = True
-            p = subprocess.Popen(cmd, **popen_kw)
-            if on_spawn is not None and p.pid:
-                try:
-                    on_spawn(int(p.pid))
-                except Exception:
-                    pass
-            try:
-                stdout, stderr = p.communicate(input=prompt if use_stdin else None, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                rt.kill_process_tree(p.pid, None)
-                try:
-                    p.communicate(timeout=5)
-                except Exception:
-                    pass
-                return _fail_result(harness, role, model, 124, time.perf_counter() - t0, fallback_sid, f"TimeoutExpired: exceeded {timeout}s")
-            rc = p.returncode
-    except (OSError, subprocess.TimeoutExpired) as exc:
+            proc = rds_profile.run_subprocess_with_watchdog(
+                cmd,
+                input_text=(prompt if use_stdin else ""),
+                timeout=timeout,
+                idle_timeout=eff_idle,
+                use_stdin=use_stdin,
+                on_spawn=on_spawn,
+                cwd=str(cwd),
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                env=env,
+                **win_kw,
+            )
+            stdout, stderr, rc = proc.stdout or "", proc.stderr or "", proc.returncode
+    except rds_profile.IdleTimeoutExpired as exc:
+        return _fail_result(
+            harness, role, model, 124, time.perf_counter() - t0, fallback_sid,
+            f"IdleTimeoutExpired: stalled with no output for {exc.idle_timeout:g}s",
+        )
+    except subprocess.TimeoutExpired:
+        return _fail_result(harness, role, model, 124, time.perf_counter() - t0, fallback_sid, f"TimeoutExpired: exceeded {timeout}s")
+    except OSError as exc:
         return _fail_result(harness, role, model, None, time.perf_counter() - t0, fallback_sid, f"{type(exc).__name__}: {exc}")
 
     parsed = parse_stream(harness, stdout)
@@ -431,7 +436,9 @@ def _exec_cmd(
 
 def spawn(
     harness: str, prompt: str, *, cwd: Path, model: str = "", tools: str = rt.READONLY_TOOLS,
-    write_enabled: bool = False, timeout: int = 300, session_dir: Path | None = None,
+    write_enabled: bool = False, timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
+    session_dir: Path | None = None,
     session_id: str = "", role: str = "worker", system_prompt: str = "", on_spawn=None, runner=None,
     fallback_harnesses: tuple[str, ...] | list[str] = (),
     fallback_pairs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (), which_fn=None,
@@ -461,7 +468,7 @@ def spawn(
         )
         res = _exec_cmd(
             cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=h_model, role=role,
-            timeout=timeout, fallback_sid=alloc_sid, on_spawn=on_spawn, runner=runner,
+            timeout=timeout, idle_timeout=idle_timeout, fallback_sid=alloc_sid, on_spawn=on_spawn, runner=runner,
         )
         u = res.get("token_usage") or {}
         for k in acc_usage:
@@ -490,7 +497,9 @@ def spawn(
 
 def resume(
     harness: str, session_id: str, prompt: str, *, cwd: Path, model: str = "",
-    tools: str = rt.READONLY_TOOLS, write_enabled: bool = False, timeout: int = 300,
+    tools: str = rt.READONLY_TOOLS, write_enabled: bool = False,
+    timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
     session_dir: Path | None = None, role: str = "worker", on_spawn=None, runner=None, which_fn=None,
 ) -> dict[str, Any]:
     """Resume an existing coroutine in-place via native harness session ID."""
@@ -502,7 +511,8 @@ def resume(
     )
     return _exec_cmd(
         cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=model, role=role,
-        timeout=timeout, fallback_sid=validate_session_id(session_id), on_spawn=on_spawn, runner=runner,
+        timeout=timeout, idle_timeout=idle_timeout, fallback_sid=validate_session_id(session_id),
+        on_spawn=on_spawn, runner=runner,
     )
 
 

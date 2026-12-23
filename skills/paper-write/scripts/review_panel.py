@@ -222,7 +222,15 @@ def build_closeread_prompt(
 
 
 def _call_reviewer_ex(
-    prompt: str, *, cwd: Path, model: str, effort: str, out_file: Path, timeout: int, runner=None
+    prompt: str,
+    *,
+    cwd: Path,
+    model: str,
+    effort: str,
+    out_file: Path,
+    timeout: int,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
+    runner=None,
 ) -> tuple[bool, str, str]:
     eff_runner = subprocess.run if runner is None else runner
     backend = rds_profile.detect_provider_backend()
@@ -240,7 +248,7 @@ def _call_reviewer_ex(
     try:
         proc = rds_profile.run_agent_exec(
             cmd, prompt=prompt, cwd=cwd, model=model, effort=effort, sandbox="read-only",
-            out_file=out_file, timeout=timeout, runner=eff_runner, backend=backend,
+            out_file=out_file, timeout=timeout, idle_timeout=idle_timeout, runner=eff_runner, backend=backend,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), **win_kw,
         )
@@ -255,10 +263,19 @@ def _call_reviewer_ex(
 
 
 def _call_reviewer_json(
-    prompt: str, *, cwd: Path, model: str, effort: str, out_file: Path, timeout: int, runner=None
+    prompt: str,
+    *,
+    cwd: Path,
+    model: str,
+    effort: str,
+    out_file: Path,
+    timeout: int,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
+    runner=None,
 ) -> tuple[bool, dict | None, str, str, str]:
     ok, raw, actual_mdl = _call_reviewer_ex(
-        prompt, cwd=cwd, model=model, effort=effort, out_file=out_file, timeout=timeout, runner=runner
+        prompt, cwd=cwd, model=model, effort=effort, out_file=out_file,
+        timeout=timeout, idle_timeout=idle_timeout, runner=runner,
     )
     if not ok:
         return False, None, raw, actual_mdl, f"process_failed: {raw[:220]}"
@@ -271,7 +288,8 @@ def _call_reviewer_json(
         + raw[:4000]
     )
     ok2, raw2, actual_mdl2 = _call_reviewer_ex(
-        retry_p, cwd=cwd, model=model, effort=effort, out_file=out_file, timeout=timeout, runner=runner
+        retry_p, cwd=cwd, model=model, effort=effort, out_file=out_file,
+        timeout=timeout, idle_timeout=idle_timeout, runner=runner,
     )
     parsed2 = extract_json_payload(raw2) if ok2 else None
     if ok2 and parsed2 is not None:
@@ -281,10 +299,19 @@ def _call_reviewer_json(
 
 
 def _call_reviewer(
-    prompt: str, *, cwd: Path, model: str, effort: str, out_file: Path, timeout: int, runner=None
+    prompt: str,
+    *,
+    cwd: Path,
+    model: str,
+    effort: str,
+    out_file: Path,
+    timeout: int,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
+    runner=None,
 ) -> tuple[bool, str]:
     return _call_reviewer_ex(
-        prompt, cwd=cwd, model=model, effort=effort, out_file=out_file, timeout=timeout, runner=runner
+        prompt, cwd=cwd, model=model, effort=effort, out_file=out_file,
+        timeout=timeout, idle_timeout=idle_timeout, runner=runner,
     )[:2]
 
 
@@ -339,7 +366,9 @@ def run_panel(
     target: Path, *, out_dir: Path, venue: str = "ICML", model: str = "", cross_family: bool = False,
     cross_model: str = "", freeze: bool = False, effort: str = "high", focus: str = "",
     prior_summary: Path | None = None, archetype: str = "auto", tier: str = "all",
-    pdf_path: Path | None = None, timeout: int = 600, runner=None, dry_run: bool = False,
+    pdf_path: Path | None = None, timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
+    runner=None, dry_run: bool = False,
     history_dir: Path | None = None, audit_summary: str | Path | None = None, single_file: bool = False,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -405,7 +434,8 @@ def run_panel(
             )
 
     if not freeze and not dry_run:
-        ttl_s = max(timeout * max(1, len(personas)) + 300, 1800)
+        base_t = timeout if timeout > 0 else 1800
+        ttl_s = max(base_t * max(1, len(personas)) + 300, 3600)
         admitted, slot_token, eff_round, disk_obj, stop_code, expected_gen = _rtl.acquire_review_slot(
             target, max_rounds=2, ttl_s=ttl_s, history_dir=history_dir
         )
@@ -471,7 +501,8 @@ def run_panel(
                 )
                 ok, parsed, raw, actual_mdl, diag = _call_reviewer_json(
                     prompt, cwd=iso_dir, model=mdl, effort=effort,
-                    out_file=out_dir / f"review_{persona}.json", timeout=timeout, runner=runner,
+                    out_file=out_dir / f"review_{persona}.json",
+                    timeout=timeout, idle_timeout=idle_timeout, runner=runner,
                 )
                 actual_by_slot[slot] = actual_mdl
                 norm = _normalize_review(parsed, persona, require_blockers=freeze) if (ok and parsed) else None
@@ -621,7 +652,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--rollback", {"choices": ("tier1", "tier2", "method", "novelty"), "default": ""}),
         ("--rollback-reason", {"default": ""}),
         ("--focus", {"default": ""}),
-        ("--timeout", {"type": int, "default": 600}),
+        ("--timeout", {"type": int, "default": rds_profile.DEFAULT_EXEC_TIMEOUT, "help": "Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)"}),
+        ("--idle-timeout", {"type": int, "default": None, "help": "Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)"}),
         ("--blank-bundle", {"action": "store_true"}),
         ("--dpi", {"type": int, "default": 180}),
         ("--pdf", {"type": Path, "default": None}),
@@ -679,6 +711,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     out_dir = args.out_dir or rds_profile.make_isolated_dir("rds_review_")
+    eff_idle = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if args.idle_timeout is None else args.idle_timeout
     model = (
         rds_profile.role_model(args.model, skill="paper-write")
         if args.model
@@ -692,7 +725,7 @@ def main(argv: list[str] | None = None) -> int:
             code_dirs, out_dir=out_dir,
             paper_target=(args.target if (args.with_paper and args.target is not None) else None),
             recheck_from=args.recheck, venue=args.venue, model=model, effort=args.effort,
-            timeout=args.timeout, dry_run=eff_dry,
+            timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry,
         )
         _emit_res(res, out_dir)
         return 0 if eff_dry else (0 if (res.get("clean") if args.require_clean else res.get("ok")) else 1)
@@ -709,7 +742,8 @@ def main(argv: list[str] | None = None) -> int:
         res = run_compare(
             args.target, args.compare, out_dir=out_dir, venue=args.venue, model=model,
             effort=args.effort, rounds=args.n, max_rounds=args.max_rounds, adaptive=not args.no_adaptive,
-            seed=args.seed, focus=args.focus, timeout=args.timeout, dry_run=eff_dry, single_file=args.single_file,
+            seed=args.seed, focus=args.focus, timeout=args.timeout, idle_timeout=eff_idle,
+            dry_run=eff_dry, single_file=args.single_file,
         )
         _emit_res(res, out_dir)
         bad_verdict = res.get("verdict") in ("revert_soundness_regression", "revert_contribution_dilution", "incomplete")
@@ -717,7 +751,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "pitch":
         res = run_pitch(
             args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort,
-            timeout=args.timeout, image=args.image, author_claim=args.author_claim,
+            timeout=args.timeout, idle_timeout=eff_idle, image=args.image, author_claim=args.author_claim,
             archetype=args.archetype, dry_run=eff_dry,
         )
         _emit_res(res, out_dir)
@@ -729,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
             args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=True,
             cross_model=args.cross_model, effort=args.effort, focus=args.focus,
             prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary,
-            timeout=args.timeout, dry_run=eff_dry, single_file=args.single_file,
+            timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, single_file=args.single_file,
         )
         if args.compact:
             print(_rpa.format_advisor_compact(res, out_dir=out_dir), end="")
@@ -739,15 +773,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "closeread":
         res = run_closeread(
             args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort,
-            focus=args.focus, pdf_path=args.pdf, timeout=args.timeout, dry_run=eff_dry,
-            audit_summary=args.audit_summary, single_file=args.single_file,
+            focus=args.focus, pdf_path=args.pdf, timeout=args.timeout, idle_timeout=eff_idle,
+            dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file,
         )
         _emit_res(res, out_dir)
         return 0 if eff_dry else (0 if (res.get("ok") and (res.get("freeze_allowed") or not args.require_clean)) else 1)
     if args.mode == "reader":
         res = run_reader(
             args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,
-            pdf_path=args.pdf, timeout=min(args.timeout, 360), dry_run=eff_dry, single_file=args.single_file,
+            pdf_path=args.pdf, timeout=args.timeout, idle_timeout=eff_idle,
+            dry_run=eff_dry, single_file=args.single_file,
         )
         _emit_res(res, out_dir)
         return 0 if eff_dry else (0 if (res.get("ok") and (not args.require_clean or res.get("blocking_count", 0) == 0)) else 1)
@@ -756,7 +791,8 @@ def main(argv: list[str] | None = None) -> int:
         args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=args.cross_family,
         cross_model=args.cross_model, freeze=(args.mode == "freeze"), effort=args.effort, focus=args.focus,
         prior_summary=args.prior_summary, archetype=args.archetype, tier=args.tier, pdf_path=args.pdf,
-        timeout=args.timeout, dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file,
+        timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, audit_summary=args.audit_summary,
+        single_file=args.single_file,
     )
     if res.get("hard_stop"):
         print(res.get("message") or res["hard_stop"], file=sys.stderr)

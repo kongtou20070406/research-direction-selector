@@ -646,7 +646,7 @@ def run_agent_exec(
         http_to = (
             float(timeout)
             if (timeout is not None and float(timeout) > 0)
-            else rds_exec.effective_idle_timeout(req_model, idle_timeout, timeout, explicit=idle_explicit_http)
+            else rds_exec.effective_idle_timeout(req_model, idle_timeout, timeout, explicit=idle_explicit_http, effort=effort)
         )
         proc = _run_openai_http(prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=http_to)
         actual_http = str(getattr(proc, "actual_model", "") or req_model)
@@ -678,7 +678,9 @@ def run_agent_exec(
         executed_attempts += 1
         last_executed_model = cur_model
         if use_watchdog:
-            eff_idle = rds_exec.effective_idle_timeout(cur_model, idle_timeout, att_timeout, explicit=idle_explicit)
+            eff_idle = rds_exec.effective_idle_timeout(
+                cur_model, idle_timeout, att_timeout, explicit=idle_explicit, effort=effort
+            )
             proc = run_subprocess_with_watchdog(
                 cur_cmd,
                 input_text=prompt,

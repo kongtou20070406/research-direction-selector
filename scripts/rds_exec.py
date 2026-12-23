@@ -17,11 +17,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_EXEC_TIMEOUT = 1800
+DEFAULT_EXEC_TIMEOUT = 0
 DEFAULT_IDLE_TIMEOUT = 300
 REASONING_IDLE_TIMEOUT = 900
 UNSET_IDLE_TIMEOUT = object()
 _REASONING_MODEL_TOKENS = ("astra", "step-5", "reasoner", "thinking", "deep-think", "opus", "/o1", "/o3", "/o4", "-o1", "-o3", "-o4", "-r1", "/r1")
+_HIGH_EFFORT_LEVELS = frozenset({"high", "xhigh"})
 REAL_SUBPROCESS_RUN = subprocess.run
 
 
@@ -40,8 +41,9 @@ def effective_idle_timeout(
     timeout: float | int | None,
     *,
     explicit: bool = False,
+    effort: str = "",
 ) -> float | None:
-    """Resolve streaming silence cap without prematurely killing silent deep-reasoning models or `--timeout 0` runs."""
+    """Resolve streaming silence cap independently of wall-clock `timeout=0` (only explicit idle<=0 disables)."""
     is_unset = idle_timeout is UNSET_IDLE_TIMEOUT
     if not is_unset and (idle_timeout is None or float(idle_timeout) <= 0):
         return None
@@ -50,9 +52,8 @@ def effective_idle_timeout(
         return idle_val
     if not is_unset and idle_val != float(DEFAULT_IDLE_TIMEOUT):
         return idle_val
-    if timeout is not None and float(timeout) <= 0:
-        return None
-    if is_deep_reasoning_model(model):
+    high_effort = str(effort or "").strip().lower() in _HIGH_EFFORT_LEVELS
+    if is_deep_reasoning_model(model) or high_effort:
         wall_val = float(timeout) if (timeout is not None and float(timeout) > 0) else 0.0
         return max(float(REASONING_IDLE_TIMEOUT), wall_val) if wall_val > 0 else float(REASONING_IDLE_TIMEOUT)
     return idle_val
@@ -164,6 +165,8 @@ def run_subprocess_with_watchdog(
     idle_timeout: float | int | None = DEFAULT_IDLE_TIMEOUT,
     heartbeat_files: tuple[Path, ...] = (),
     poll_interval: float = 0.1,
+    use_stdin: bool = True,
+    on_spawn: Callable[[int], Any] | None = None,
     **run_kwargs: Any,
 ) -> subprocess.CompletedProcess[str]:
     """Run a CLI subprocess with streaming stdout/stderr drain and an idle/stall watchdog."""
@@ -174,7 +177,18 @@ def run_subprocess_with_watchdog(
 
     if os.name != "nt":
         run_kwargs.setdefault("start_new_session", True)
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **run_kwargs)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=(subprocess.PIPE if use_stdin else subprocess.DEVNULL),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **run_kwargs,
+    )
+    if on_spawn is not None and proc.pid:
+        try:
+            on_spawn(int(proc.pid))
+        except Exception:
+            pass
     start = time.monotonic()
     last_act = [start]
     lock = threading.Lock()
@@ -211,10 +225,11 @@ def run_subprocess_with_watchdog(
             except OSError:
                 pass
 
-    t_in = threading.Thread(target=_writer, daemon=True)
+    t_in = threading.Thread(target=_writer, daemon=True) if use_stdin else None
     t_out = threading.Thread(target=_reader, args=(proc.stdout, out_chunks), daemon=True)
     t_err = threading.Thread(target=_reader, args=(proc.stderr, err_chunks), daemon=True)
-    t_in.start()
+    if t_in is not None:
+        t_in.start()
     t_out.start()
     t_err.start()
 
@@ -259,7 +274,8 @@ def run_subprocess_with_watchdog(
     finally:
         if proc.poll() is None:
             kill_process_tree(proc)
-        t_in.join(timeout=1.0)
+        if t_in is not None:
+            t_in.join(timeout=1.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 
