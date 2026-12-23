@@ -493,6 +493,8 @@ def _call_reviewer_ex(prompt: str, *, cwd: Path, model: str, effort: str, out_fi
     eff_runner, backend = (subprocess.run if runner is None else runner), rds_profile.detect_provider_backend()
     try: out_file.unlink(missing_ok=True)
     except OSError as exc: return False, f"cannot clear stale output file {out_file.name}: {exc}", model
+    if backend == "openai-http" and (cwd / "pages").is_dir() and any((cwd / "pages").glob("page-*.png")):
+        print("WARNING: openai-http backend is text-only; staged page PNGs were NOT visually inspected.", file=sys.stderr)
     cmd = rds_profile.build_codex_exec_cmd(cwd=cwd, model=model, effort=effort, sandbox="read-only", out_file=out_file, ephemeral=True, backend=backend)
     win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
     try:
@@ -689,17 +691,13 @@ def run_code_audit(
     return _save_ca({"mode": "code-audit-recheck" if prior_open is not None else "code-audit", "recheck": prior_open is not None, "ok": True, "clean": bool(not blocking and not still_open and not missing_prior), "diff_warnings": diff_warnings, "error": "", "isolated_cwd": True, "model": actual_mdl, "requested_model": primary, "git_rev": git_rev, "code_sha256": manifest["code_sha256"], "paper_sha256": manifest["paper_sha256"], "with_paper": manifest["with_paper"], "file_count": manifest["file_count"], "skipped_too_big": manifest.get("skipped_too_big", []), "soundness_5": (parsed or {}).get("soundness_5"), "summary": str((parsed or {}).get("summary") or ""), "blocking_count": max(len(open_ids), len(blocking)), "resolved_ids": resolved_ids, "still_open_ids": still_open, "missing_prior_ids": missing_prior, "issues": issues, "later": later})
 
 
-def run_closeread(
-    target: Path, *, out_dir: Path, venue: str = "ICML", model: str = "", effort: str = "high",
-    focus: str = "", pdf_path: Path | None = None, max_chunk_chars: int = 40_000,
-    timeout: int = 600, runner=None, dry_run: bool = False,
-    audit_summary: str | Path | None = None, single_file: bool = False,
-) -> dict[str, Any]:
+def run_closeread(target: Path, *, out_dir: Path, venue: str = "ICML", model: str = "", effort: str = "high", focus: str = "", pdf_path: Path | None = None, max_chunk_chars: int = 40_000, timeout: int = 600, runner=None, dry_run: bool = False, audit_summary: str | Path | None = None, single_file: bool = False) -> dict[str, Any]:
     """Run automated section-by-section hostile close-read with 0 truncation, cross-section manifest & no 5-item cap."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if max_chunk_chars < 256: raise ValueError(f"max_chunk_chars must be >= 256 (got {max_chunk_chars})")
     target, aud_blk = resolve_paper_root_target(target, single_file=single_file), _format_audit_summary(audit_summary)
-    primary = rds_profile.role_model(model, skill="paper-write") if model else rds_profile.role_model("independent-reviewer", skill="paper-write")
+    _cf, _ir = rds_profile.role_model("cross-family-reviewer", skill="paper-write"), rds_profile.role_model("independent-reviewer", skill="paper-write")
+    primary = rds_profile.role_model(model, skill="paper-write") if model else (_cf or _ir)
     with rds_profile.isolated_temp_dir("rds_iso_closeread_") as iso_dir:
         mb = prepare_blank_bundle(target, out_dir=iso_dir, pdf_path=pdf_path, dpi=120, allow_blueprint=False, single_file=single_file)
         text = Path(mb["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
@@ -741,20 +739,18 @@ def run_closeread(
     res = {**base_meta, "ok": all_ok, "freeze_allowed": bool(all_ok and not has_blocking and c14_md < 5), "sections_audited": len(chunks) - failed, "failed_sections": failed, "total_micro_defects": total_md, "classes_1_4_defects": c14_md, "by_class": by_class, "sibling_sweeps": sweeps, "aggregated_blocker": agg_blk, "sections": sec_reports, "defects": all_defects}
     (out_dir / "closeread_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"); return res
 
+def run_reader(target: Path, **kw: Any) -> dict[str, Any]:
+    import rds_paper_advisor as _rpa
+    return _rpa.run_reader_impl(sys.modules[__name__], target, **kw)
 
-def run_panel(
-    target: Path, *, out_dir: Path, venue: str = "ICML", model: str = "", cross_family: bool = False,
-    cross_model: str = "", freeze: bool = False, effort: str = "high", focus: str = "",
-    prior_summary: Path | None = None, archetype: str = "auto", tier: str = "all",
-    pdf_path: Path | None = None, timeout: int = 600, runner=None, dry_run: bool = False, history_dir: Path | None = None,
-    audit_summary: str | Path | None = None, single_file: bool = False,
-) -> dict:
+def run_panel(target: Path, *, out_dir: Path, venue: str = "ICML", model: str = "", cross_family: bool = False, cross_model: str = "", freeze: bool = False, effort: str = "high", focus: str = "", prior_summary: Path | None = None, archetype: str = "auto", tier: str = "all", pdf_path: Path | None = None, timeout: int = 600, runner=None, dry_run: bool = False, history_dir: Path | None = None, audit_summary: str | Path | None = None, single_file: bool = False) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     target, aud_blk = resolve_paper_root_target(target, single_file=single_file), _format_audit_summary(audit_summary)
-    primary = rds_profile.role_model(model, skill="paper-write") if model else rds_profile.role_model("independent-reviewer", skill="paper-write")
+    _cf, _ir = rds_profile.role_model("cross-family-reviewer", skill="paper-write"), rds_profile.role_model("independent-reviewer", skill="paper-write")
+    primary = rds_profile.role_model(model, skill="paper-write") if model else (_cf or _ir)
     personas, lineage_info, cm = [("fair", primary, "primary")], None, ""
     if cross_family or freeze:
-        cm = cross_model or rds_profile.role_model("cross-family-reviewer", skill="paper-write")
+        cm = cross_model or (_ir if (_ir and _ir != primary) else _cf)
         l1, l2, indep, warn = _check_cross_family_lineage(primary, cm)
         lineage_info = {"primary_model": primary, "cross_model": cm, "primary_lineage": l1, "cross_lineage": l2, "independent": indep, "warning": warn}
         personas.append(("strict", cm, "cross_family"))
@@ -876,7 +872,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Unified Gate 1-3 blind conference review & code-audit engine.")
     for a, kw in (
         ("target", {"nargs": "?", "type": Path, "default": None, "help": "Manuscript directory, .tex, or .pdf"}),
-        ("--mode", {"choices": ("review", "pitch", "freeze", "code-audit", "closeread", "advisor"), "default": "review"}),
+        ("--mode", {"choices": ("review", "pitch", "freeze", "code-audit", "closeread", "advisor", "reader"), "default": "review"}),
         ("--out-dir", {"type": Path, "default": None}), ("--venue", {"default": "ICML"}), ("--model", {"default": ""}), ("--effort", {"default": "high"}),
         ("--cross-family", {"action": "store_true"}), ("--cross-model", {"default": ""}), ("--compare", {"type": Path, "default": None}),
         ("--n", {"type": int, "default": 3}), ("--max-rounds", {"type": int, "default": 5}), ("--no-adaptive", {"action": "store_true"}), ("--seed", {"type": int, "default": 42}),
@@ -923,9 +919,12 @@ def main(argv: list[str] | None = None) -> int:
         import rds_paper_advisor as _rpa; res = _rpa.run_advisor(args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=True, cross_model=args.cross_model, effort=args.effort, focus=args.focus, prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary, timeout=args.timeout, dry_run=eff_dry, single_file=args.single_file)
         print(_rpa.format_advisor_compact(res, out_dir=out_dir), end="") if args.compact else print(json.dumps(res, ensure_ascii=False, indent=2)); return 0 if (eff_dry or res.get("ok")) else 1
     if args.mode == "closeread":
-        res = run_closeread(args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort, focus=args.focus, pdf_path=args.pdf, timeout=args.timeout, dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file)
+        res = run_closeread(args.target, out_dir=out_dir, venue=args.venue, model=args.model, effort=args.effort, focus=args.focus, pdf_path=args.pdf, timeout=args.timeout, dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file)
         _emit_res(res, out_dir); return 0 if eff_dry else (0 if (res.get("ok") and (res.get("freeze_allowed") or not args.require_clean)) else 1)
-    res = run_panel(args.target, out_dir=out_dir, venue=args.venue, model=model, cross_family=args.cross_family, cross_model=args.cross_model, freeze=(args.mode == "freeze"), effort=args.effort, focus=args.focus, prior_summary=args.prior_summary, archetype=args.archetype, tier=args.tier, pdf_path=args.pdf, timeout=args.timeout, dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file)
+    if args.mode == "reader":
+        res = run_reader(args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus, pdf_path=args.pdf, timeout=min(args.timeout, 360), dry_run=eff_dry, single_file=args.single_file)
+        _emit_res(res, out_dir); return 0 if eff_dry else (0 if (res.get("ok") and (not args.require_clean or res.get("blocking_count", 0) == 0)) else 1)
+    res = run_panel(args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=args.cross_family, cross_model=args.cross_model, freeze=(args.mode == "freeze"), effort=args.effort, focus=args.focus, prior_summary=args.prior_summary, archetype=args.archetype, tier=args.tier, pdf_path=args.pdf, timeout=args.timeout, dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file)
     if res.get("hard_stop"): print(res.get("message") or res["hard_stop"], file=sys.stderr); _emit_res(res, out_dir); return int(res.get("exit_code") or 2)
     if args.skip_pitch: res["pitch_bypassed"] = True; (out_dir / "panel_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     _emit_res(res, out_dir); return 0 if (eff_dry or res.get("ok")) else 1

@@ -314,7 +314,8 @@ def run_openai_http(
         content = str(content)
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(content, encoding="utf-8")
-        proc = subprocess.CompletedProcess(["openai-http", chosen], 0, stdout=content, stderr="")
+        vis_warn = "WARNING: openai-http backend is text-only; staged page PNGs were NOT visually inspected.\n" if ("page-01.png" in prompt or "Rendered manuscript page" in prompt or "Rendered Page 1-2" in prompt) else ""
+        proc = subprocess.CompletedProcess(["openai-http", chosen], 0, stdout=content, stderr=vis_warn)
         setattr(proc, "actual_model", chosen)
         return proc
     except urllib.error.HTTPError as exc:

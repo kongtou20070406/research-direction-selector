@@ -167,3 +167,110 @@ def test_isolated_temp_dir_cleanup_and_windows_inherited_acl(tmp_path):
             finally:
                 shutil.rmtree(d_plain, ignore_errors=True)
         assert not d_iso.exists()
+
+
+def test_reader_slicing_validation_and_isolated_execution(tmp_path):
+    import rds_paper_advisor as rpa, review_rubric_lib as rrl
+    tex = (
+        "\\documentclass{article}\n\\begin{document}\n"
+        "\\title{Test Paper}\n\\begin{abstract}\n" + ("Plain abstract sentence. " * 25) + "\n\\end{abstract}\n"
+        "\\section{Introduction}\n" + ("Intro context sentence. " * 25) + "\n"
+        "\\section{Method}\n" + ("SECRET_METHOD_DETAIL_XYZ " * 80) + "\n"
+        "\\section{Experiments}\n" + ("Main experiment results. " * 80) + "\n"
+        "\\appendix\n\\section{Appendix Proofs}\nSECRET_APPENDIX_XYZ\n\\end{document}\n"
+    )
+    front = rpa.slice_front_door(tex)
+    body = rpa.slice_main_body(tex)
+    assert "SECRET_METHOD_DETAIL_XYZ" not in front and "Introduction" in front
+    assert "SECRET_METHOD_DETAIL_XYZ" in body and "SECRET_APPENDIX_XYZ" not in body
+    pf = rpa.build_reader_prompt(front, stage="front")
+    pb = rpa.build_reader_prompt(body, stage="body")
+    assert "STANDARD-BACKGROUND EXEMPTION" in pf and "NOT a conference reviewer" in pf
+    assert "direction_or_scope_confusion" in pb
+    ok_bad, _, err_bad = rpa.validate_reader_payload({"stalls": []}, stage="front")
+    assert not ok_bad and "front_door_verdict" in err_bad
+
+    pdir = tmp_path / "paper"
+    pdir.mkdir()
+    main_tex = pdir / "main.tex"
+    main_tex.write_text(tex, encoding="utf-8")
+    (pdir / "refs.bib").write_text("@article{a,title={A}}\n", encoding="utf-8")
+    out_dry = tmp_path / "out_dry"
+    dry = review_panel.run_reader(main_tex, out_dir=out_dry, dry_run=True)
+    assert dry["ok"] and dry["dry_run"] and dry["zero_lookahead_front"]
+    assert dry["front"]["chars"] < dry["body"]["chars"]
+    assert (out_dry / "reader_summary.json").is_file()
+
+    seen_cwds: list[dict] = []
+    def _mock_runner(cmd, **kw):
+        cwd = Path(kw["cwd"])
+        prompt_in = kw.get("input", "")
+        is_front = "PAGES 1-2 ONLY" in prompt_in
+        seen_cwds.append({
+            "front": is_front,
+            "agents": (cwd / "AGENTS.md").read_text(encoding="utf-8"),
+            "has_bib": any(cwd.glob("*.bib")),
+            "paper_txt": (cwd / "paper.tex").read_text(encoding="utf-8"),
+        })
+        payload = (
+            {"front_door_verdict": {"one_sentence_takeaway": "ok", "feels_like_lab_report": True, "top_human_friction": "gap"}, "stalls": [{"order": 1, "location": "Abstract", "check": "mental_movie_break", "severity": "blocking", "quote": "foo", "human_question": "what is foo?", "plain_fix": "explain foo"}]}
+            if is_front else
+            {"body_verdict": {"can_trace_full_method": False, "biggest_body_gap": "missing step"}, "stalls": [{"order": 1, "location": "Table 1", "check": "exhibit_self_containment", "severity": "confusing", "quote": "bar", "human_question": "what unit?", "plain_fix": "add unit"}]}
+        )
+        out_f = next((Path(cmd[i + 1]) for i, tok in enumerate(cmd) if tok in ("-o", "--output-last-message") and i + 1 < len(cmd)), None)
+        if out_f is not None:
+            out_f.write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    out_run = tmp_path / "out_run"
+    res = review_panel.run_reader(main_tex, out_dir=out_run, runner=_mock_runner)
+    assert res["ok"] and res["stall_count"] == 2 and res["blocking_count"] == 1
+    assert len(seen_cwds) == 2 and all((not c["has_bib"]) and ("NOT a conference reviewer" in c["agents"]) for c in seen_cwds)
+    front_c = next(c for c in seen_cwds if c["front"])
+    body_c = next(c for c in seen_cwds if not c["front"])
+    assert "SECRET_METHOD_DETAIL_XYZ" not in front_c["paper_txt"]
+    assert "SECRET_APPENDIX_XYZ" not in body_c["paper_txt"]
+    digest = rrl.format_review_compact(res, out_dir=out_run)
+    assert "READER_DIGEST [PASS]" in digest and "blocking=1" in digest and len(digest.splitlines()) <= 20
+
+
+def test_v921_paper_workflow_p0_p1_fixes(tmp_path):
+    sys.path.insert(0, str(ROOT / "skills" / "latex-typeset" / "scripts"))
+    import bilingual_html, layout_audit, paper_narrative_checks as pnc, polish_diff
+
+    # 1. bilingual_html honors \graphicspath within allowed root
+    bp = tmp_path / "bp"
+    (bp / "custom_figs").mkdir(parents=True)
+    main_b = bp / "main.tex"
+    main_b.write_text("\\documentclass{article}\\graphicspath{{custom_figs/}}\\begin{document}\\section{S}Hi.\\end{document}\n", encoding="utf-8")
+    ctx = bilingual_html._load_project(main_b)
+    assert (bp / "custom_figs").resolve() in ctx["search"]
+
+    # 2. polish_diff preserves \makecell{a \\ b} rows and tracks changed_files in snapshots
+    tab_tex = "\\begin{tabular}{ll}\\toprule\n\\makecell{A \\\\ B} & 1.23 \\\\\n\\bottomrule\\end{tabular}\n"
+    facts = polish_diff.extract_facts(tab_tex)
+    assert len(facts["table_rows"]) == 1 and any("\\makecell{A \\\\ B}" in r for r in facts["table_rows"])
+    sp_dir = tmp_path / "snap_paper"
+    sp_dir.mkdir()
+    (sp_dir / "main.tex").write_text("\\documentclass{article}\\begin{document}\\section{Intro}Alpha.\\end{document}\n", encoding="utf-8")
+    snap_p = polish_diff.save_polish_snapshot(sp_dir, tmp_path / "snap.json")
+    (sp_dir / "main.tex").write_text("\\documentclass{article}\\begin{document}\\section{Intro}Beta.\\end{document}\n", encoding="utf-8")
+    chk = polish_diff.check_polish_snapshot(sp_dir, snap_p, stage="language")
+    assert chk["metrics"]["changed_files"].get("tex") == ["main.tex"]
+
+    # 3. paper_narrative_checks does not let Appendix \ref hide unreferenced main-body float
+    app_tex = (
+        "\\documentclass{article}\\begin{document}\n"
+        "\\section{Intro}Text.\n"
+        "\\begin{figure}[t]\\caption{Hero}\\label{fig:orphan}\\end{figure}\n"
+        "\\appendix\n\\section{App}See Figure~\\ref{fig:orphan}.\n\\end{document}\n"
+    )
+    errs = pnc.check_narrative_texts([("main.tex", app_tex)])["errors"]
+    assert any("SPINE-FLOAT-UNREFERENCED" in e and "fig:orphan" in e for e in errs)
+
+    # 4. layout_audit supports icme/emnlp/tacl and aligns cvpr table caption rule
+    assert layout_audit.VENUE_LIMITS["icme"] == 6 and layout_audit.VENUE_LIMITS["emnlp"] == 8 and layout_audit.VENUE_LIMITS["tacl"] == 10
+    cvpr_tab = tmp_path / "cvpr.tex"
+    cvpr_tab.write_text("\\begin{table}[t]\\begin{tabular}{l}a\\end{tabular}\\caption{Below}\\end{table}\n", encoding="utf-8")
+    assert not any(f["kind"] == "TABLE_CAPTION_BELOW" for f in layout_audit.scan_tex_sources([cvpr_tab], venue="cvpr"))
+    assert any(f["kind"] == "TABLE_CAPTION_BELOW" for f in layout_audit.scan_tex_sources([cvpr_tab], venue="icml"))

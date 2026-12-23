@@ -509,9 +509,10 @@ def _load_project(en_source: Path, *, paper_root: Path | None = None, bib_path: 
     loaded, missing_inputs = set(), []
     en_tex = _load_tex(en_source, root_dir=root, loaded=loaded, missing_inputs=missing_inputs)
     bib_files, bib_map = _load_bibs(en_tex, list(dict.fromkeys([en_source.parent.resolve(), root])), allowed, explicit_bib=bib_path)
+    gp_dirs = [cand for gpm in re.finditer(r"\\graphicspath\s*\{((?:\{[^{}]*\}\s*)+)\}", en_tex) for dm in re.finditer(r"\{([^{}]+)\}", gpm.group(1)) for base in (en_source.parent.resolve(), root) if (cand := (base / dm.group(1).strip()).resolve()).is_dir() and _is_within(cand, allowed)]
     return {
         "root": root, "allowed": allowed, "bib_files": bib_files, "bib_map": bib_map, "en_doc": _parse_document(en_tex, bib_map=bib_map), "missing_inputs": missing_inputs,
-        "search": list(dict.fromkeys([p for p in (root, en_source.parent, root / "figures", root / "figs", root / "images") if p.exists()])),
+        "search": list(dict.fromkeys([p for p in (root, en_source.parent, *gp_dirs, root / "figures", root / "figs", root / "images") if p.exists()])),
         "protected": loaded | ({en_source.resolve()} if en_source.is_file() else set()) | {bp.resolve() for bp in bib_files},
     }
 

@@ -18,13 +18,8 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
+import argparse, datetime as dt, hashlib, json, re, subprocess, sys
 from collections import Counter
-import datetime as dt
-import json
-import re
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -187,149 +182,65 @@ def _count_text_units(text: str) -> int:
     return en_words + zh_chars
 
 
+def _split_top_level_rows(body: str) -> list[str]:
+    rows, depth, start, i, n = [], 0, 0, 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            if body[i + 1] == "\\" and depth == 0: rows.append(body[start:i]); i += 2; start = i; continue
+            i += 2; continue
+        depth += 1 if ch == "{" else (-1 if ch == "}" and depth > 0 else 0); i += 1
+    rows.append(body[start:]); return rows
+
 def extract_facts(raw_text: str) -> dict[str, Any]:
-    chunks = raw_text.split(_FILE_BOUNDARY) if _FILE_BOUNDARY in raw_text else [raw_text]
-    text = "\n\n".join(_extract_tex_body(c) for c in chunks)
-
+    text = "\n\n".join(_extract_tex_body(c) for c in (raw_text.split(_FILE_BOUNDARY) if _FILE_BOUNDARY in raw_text else [raw_text]))
     math_blocks: Counter[str] = Counter()
-    for m in _MATH_ENV_RE.finditer(text):
-        math_blocks[_norm_ws(m.group(2))] += 1
-    for m in _BRACKET_MATH_RE.finditer(text):
-        math_blocks[_norm_ws(m.group(1))] += 1
-
+    for m in _MATH_ENV_RE.finditer(text): math_blocks[_norm_ws(m.group(2))] += 1
+    for m in _BRACKET_MATH_RE.finditer(text): math_blocks[_norm_ws(m.group(1))] += 1
     table_rows: Counter[str] = Counter()
     for m in _TABLE_ENV_RE.finditer(text):
-        body = m.group(2)
-        # Drop leading column spec `{...}` (and optional width arg for tabularx/tabular*)
-        body = re.sub(r"^\s*(?:\[[^\]]*\])?(?:\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}){1,2}", "", body, count=1)
-        for row in body.split("\\\\"):
-            nr = _norm_ws(row)
-            if nr and not _RULE_ONLY_RE.fullmatch(nr):
-                table_rows[nr] += 1
-
-    cites: set[str] = set(latex_text.cite_keys(text))
-
-    # Prose with display math, tables, citations, refs, labels, layout settings, and model designators stripped
-    prose = _MATH_ENV_RE.sub(" ", text)
-    prose = _BRACKET_MATH_RE.sub(" ", prose)
-    prose = _TABLE_ENV_RE.sub(" ", prose)
-    prose = latex_text.strip_cites(prose, " ")
-    prose = _LAYOUT_CMD_RE.sub(" ", prose)
-    prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", prose)
-    prose_for_nums = _TEX_DIM_RE.sub(" ", prose)
-    prose_for_nums = _NON_STAT_DESIGNATORS_RE.sub(" ", prose_for_nums)
-    prose_for_nums = re.sub(r"[A-Za-z\\][_^]\{?[0-9]+\}?", " ", prose_for_nums)
-    prose_nums = [m.group(0) for m in _STAT_NUM_RE.finditer(prose_for_nums)]
-
-    # Include numbers from tables as valid rounding sources for prose summary anchors
+        body = re.sub(r"^\s*(?:\[[^\]]*\])?(?:\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}){1,2}", "", m.group(2), count=1)
+        for row in _split_top_level_rows(body):
+            if (nr := _norm_ws(row)) and not _RULE_ONLY_RE.fullmatch(nr): table_rows[nr] += 1
+    cites = set(latex_text.cite_keys(text))
+    prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", _LAYOUT_CMD_RE.sub(" ", latex_text.strip_cites(_TABLE_ENV_RE.sub(" ", _BRACKET_MATH_RE.sub(" ", _MATH_ENV_RE.sub(" ", text))), " ")))
+    prose_nums = [m.group(0) for m in _STAT_NUM_RE.finditer(re.sub(r"[A-Za-z\\][_^]\{?[0-9]+\}?", " ", _NON_STAT_DESIGNATORS_RE.sub(" ", _TEX_DIM_RE.sub(" ", prose))))]
     table_nums = [m.group(0) for row in table_rows for m in _STAT_NUM_RE.finditer(row)]
-    all_old_sources = set(prose_nums) | set(table_nums)
+    return {"table_rows": table_rows, "math_blocks": math_blocks, "cites": cites, "prose_nums": prose_nums, "all_nums": set(prose_nums) | set(table_nums), "hedges": len(_HEDGE_EN_RE.findall(prose)) + len(_HEDGE_ZH_RE.findall(prose)), "limitations_units": sum(_count_text_units(m.group(1)) for m in _LIMITATIONS_SEC_RE.finditer(text))}
 
-    hedges = len(_HEDGE_EN_RE.findall(prose)) + len(_HEDGE_ZH_RE.findall(prose))
-    lim_units = sum(_count_text_units(m.group(1)) for m in _LIMITATIONS_SEC_RE.finditer(text))
-
-    return {
-        "table_rows": table_rows,
-        "math_blocks": math_blocks,
-        "cites": cites,
-        "prose_nums": prose_nums,
-        "all_nums": all_old_sources,
-        "hedges": hedges,
-        "limitations_units": lim_units,
-    }
-
-
-def compare_texts(
-    old_text: str,
-    new_text: str,
-    *,
-    stage: str = "language",
-    scope_allowance: int = 0,
-    changed_files: list[str] | None = None,
-    allow_cite_changes: bool = False,
-    allow_math_changes: bool = False,
-    max_hedge_delta: int = 2,
-    max_limitations_delta: int = 80,
-) -> dict[str, Any]:
+def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scope_allowance: int = 0, changed_files: list[str] | None = None, allow_cite_changes: bool = False, allow_math_changes: bool = False, max_hedge_delta: int = 2, max_limitations_delta: int = 80) -> dict[str, Any]:
     """Compare old vs. new manuscript text under stage-separated edit discipline (science|story|language|visual)."""
     eff_stage = (stage or "language").strip().lower()
-    if eff_stage not in STAGES:
-        raise ValueError(f"unknown stage {stage!r}; expected one of {STAGES}")
-    old_f, new_f = extract_facts(old_text), extract_facts(new_text)
-    file_cls = classify_changed_files(changed_files)
-    evidence_files = file_cls["results"] + file_cls["code"]
-    errors: list[str] = []
-    warnings: list[str] = []
-
-    added_rows = list((new_f["table_rows"] - old_f["table_rows"]).elements())
-    removed_rows = list((old_f["table_rows"] - new_f["table_rows"]).elements())
+    if eff_stage not in STAGES: raise ValueError(f"unknown stage {stage!r}; expected one of {STAGES}")
+    old_f, new_f, file_cls = extract_facts(old_text), extract_facts(new_text), classify_changed_files(changed_files)
+    evidence_files, errors, warnings = file_cls["results"] + file_cls["code"], [], []
+    added_rows, removed_rows = list((new_f["table_rows"] - old_f["table_rows"]).elements()), list((old_f["table_rows"] - new_f["table_rows"]).elements())
     table_changed = bool(added_rows or removed_rows)
-    added_m = list((new_f["math_blocks"] - old_f["math_blocks"]).elements())
-    removed_m = list((old_f["math_blocks"] - new_f["math_blocks"]).elements())
-    added_c = sorted(new_f["cites"] - old_f["cites"])
-    removed_c = sorted(old_f["cites"] - new_f["cites"])
-    unexplained = sorted({
-        tok for tok in new_f["prose_nums"]
-        if not number_explained_by_old(tok, old_f["all_nums"])
-    })
-    hedge_delta = int(new_f["hedges"]) - int(old_f["hedges"])
-    lim_delta = int(new_f["limitations_units"]) - int(old_f["limitations_units"])
-
+    added_m, removed_m = list((new_f["math_blocks"] - old_f["math_blocks"]).elements()), list((old_f["math_blocks"] - new_f["math_blocks"]).elements())
+    added_c, removed_c = sorted(new_f["cites"] - old_f["cites"]), sorted(old_f["cites"] - new_f["cites"])
+    unexplained = sorted({tok for tok in new_f["prose_nums"] if not number_explained_by_old(tok, old_f["all_nums"])})
+    hedge_delta, lim_delta = int(new_f["hedges"]) - int(old_f["hedges"]), int(new_f["limitations_units"]) - int(old_f["limitations_units"])
     if eff_stage == "science":
-        evidence_changed = bool(evidence_files) or bool(added_m) or table_changed
-        if hedge_delta > scope_allowance and not evidence_changed:
-            errors.append(
-                f"SCOPE-SCI-DISCLAIMER: science edit added +{hedge_delta} hedge/caveat clause(s) without changing "
-                f"code, results, tables, or equations (allowed={scope_allowance}); fix evidence instead of adding disclaimers"
-            )
-        elif hedge_delta > max(1, scope_allowance):
-            warnings.append(
-                f"SCOPE-SCI-HEDGE: science edit added +{hedge_delta} hedge clauses alongside evidence changes; state scope once plainly"
-            )
+        if hedge_delta > scope_allowance and not (bool(evidence_files) or bool(added_m) or table_changed): errors.append(f"SCOPE-SCI-DISCLAIMER: science edit added +{hedge_delta} hedge/caveat clause(s) without changing code, results, tables, or equations (allowed={scope_allowance}); fix evidence instead of adding disclaimers")
+        elif hedge_delta > max(1, scope_allowance): warnings.append(f"SCOPE-SCI-HEDGE: science edit added +{hedge_delta} hedge clauses alongside evidence changes; state scope once plainly")
     elif eff_stage == "story":
-        if evidence_files:
-            errors.append(f"SCOPE-STORY-EVIDENCE: story edit touched code/results ({', '.join(evidence_files[:4])})")
-        if unexplained:
-            errors.append(
-                f"PROSE_NEW_UNEXPLAINED_NUM: story edit introduced number(s) not traceable to prior prose/tables: {', '.join(unexplained[:10])}"
-            )
-        if not allow_math_changes and added_m:
-            errors.append(f"MATH_CHANGED: story edit added +{len(added_m)} new display equation(s) (e.g. {added_m[0][:80]!r})")
-        if table_changed and unexplained:
-            errors.append("TABLE_ROW_CHANGED: story edit modified table contents with unexplained new values")
-        if hedge_delta > 0:
-            errors.append(f"SCOPE-STORY-HEDGE: story edit increased hedges by +{hedge_delta}; cut defensive clauses instead of adding them")
-        if not allow_cite_changes and (added_c or removed_c):
-            warnings.append(f"CITE_CHANGED: story edit altered citations (added={added_c[:6]}, removed={removed_c[:6]})")
+        if evidence_files: errors.append(f"SCOPE-STORY-EVIDENCE: story edit touched code/results ({', '.join(evidence_files[:4])})")
+        if unexplained: errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: story edit introduced number(s) not traceable to prior prose/tables: {', '.join(unexplained[:10])}")
+        if not allow_math_changes and added_m: errors.append(f"MATH_CHANGED: story edit added +{len(added_m)} new display equation(s) (e.g. {added_m[0][:80]!r})")
+        if table_changed and unexplained: errors.append("TABLE_ROW_CHANGED: story edit modified table contents with unexplained new values")
+        if hedge_delta > 0: errors.append(f"SCOPE-STORY-HEDGE: story edit increased hedges by +{hedge_delta}; cut defensive clauses instead of adding them")
+        if not allow_cite_changes and (added_c or removed_c): warnings.append(f"CITE_CHANGED: story edit altered citations (added={added_c[:6]}, removed={removed_c[:6]})")
     elif eff_stage == "visual":
-        if evidence_files:
-            errors.append(f"SCOPE-VIS-EVIDENCE: visual edit touched code/results ({', '.join(evidence_files[:4])})")
-        if table_changed:
-            errors.append(f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)} table row(s) changed during visual pass")
-        if not allow_math_changes and (added_m or removed_m):
-            errors.append(f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)} display equation(s) changed during visual pass")
-        if unexplained:
-            errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: visual pass introduced unexplained numbers: {', '.join(unexplained[:10])}")
-        if hedge_delta > 0:
-            errors.append(f"SCOPE-VIS-HEDGE: visual pass added +{hedge_delta} hedge clause(s)")
+        if evidence_files: errors.append(f"SCOPE-VIS-EVIDENCE: visual edit touched code/results ({', '.join(evidence_files[:4])})")
+        if table_changed: errors.append(f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)} table row(s) changed during visual pass")
+        if not allow_math_changes and (added_m or removed_m): errors.append(f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)} display equation(s) changed during visual pass")
+        if unexplained: errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: visual pass introduced unexplained numbers: {', '.join(unexplained[:10])}")
+        if hedge_delta > 0: errors.append(f"SCOPE-VIS-HEDGE: visual pass added +{hedge_delta} hedge clause(s)")
     else:
-        # Default strict `language` polish guard (backward compatible)
-        if evidence_files or file_cls["figures"]:
-            errors.append(f"SCOPE-LANG-FILES: language pass touched non-prose files ({', '.join((evidence_files + file_cls['figures'])[:4])})")
-        if table_changed:
-            sample = (added_rows or removed_rows)[0][:90]
-            errors.append(
-                f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)} table row(s) changed during polish (e.g. {sample!r})"
-            )
-        if not allow_math_changes and (added_m or removed_m):
-            sample = (added_m or removed_m)[0][:80]
-            errors.append(
-                f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)} display equation(s) changed during polish (e.g. {sample!r})"
-            )
-        if not allow_cite_changes and (added_c or removed_c):
-            errors.append(
-                f"CITE_CHANGED: citation keys drifted during polish (added={added_c[:6]}, removed={removed_c[:6]})"
-            )
+        if evidence_files or file_cls["figures"]: errors.append(f"SCOPE-LANG-FILES: language pass touched non-prose files ({', '.join((evidence_files + file_cls['figures'])[:4])})")
+        if table_changed: errors.append(f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)} table row(s) changed during polish (e.g. {(added_rows or removed_rows)[0][:90]!r})")
+        if not allow_math_changes and (added_m or removed_m): errors.append(f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)} display equation(s) changed during polish (e.g. {(added_m or removed_m)[0][:80]!r})")
+        if not allow_cite_changes and (added_c or removed_c): errors.append(f"CITE_CHANGED: citation keys drifted during polish (added={added_c[:6]}, removed={removed_c[:6]})")
         if unexplained:
             errors.append(
                 f"PROSE_NEW_UNEXPLAINED_NUM: polish introduced number(s) not traceable to prior prose/tables: {', '.join(unexplained[:10])}"
@@ -364,11 +275,15 @@ def compare_texts(
     }
 
 
-def _collect_dir_text(path: Path) -> str:
+def _collect_file_map(path: Path) -> dict[str, str]:
     if path.is_file():
-        return path.read_text(encoding="utf-8-sig", errors="replace")
+        return {path.name: path.read_text(encoding="utf-8-sig", errors="replace")}
     files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in {".tex", ".md"} and ".gate_" not in p.as_posix())
-    return _FILE_BOUNDARY.join(p.read_text(encoding="utf-8-sig", errors="replace") for p in files)
+    return {p.relative_to(path).as_posix(): p.read_text(encoding="utf-8-sig", errors="replace") for p in files}
+
+
+def _collect_dir_text(path: Path) -> str:
+    return _FILE_BOUNDARY.join(_collect_file_map(path).values())
 
 
 def _git_root(path: Path) -> Path:
@@ -439,127 +354,45 @@ def compare_git_ref(
 
 
 def save_polish_snapshot(target: Path, out_path: Path) -> Path:
-    """Persist pre-polish manuscript text to JSON so `--check-snapshot` needs no git commit."""
-    tgt = target.expanduser().resolve()
-    raw = _collect_dir_text(tgt)
-    facts = extract_facts(raw)
-    out = out_path.expanduser().resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "target": str(tgt),
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "raw_text": raw,
-        "summary": {
-            "table_rows": sum(facts["table_rows"].values()),
-            "math_blocks": sum(facts["math_blocks"].values()),
-            "cites": len(facts["cites"]),
-            "hedges": facts["hedges"],
-            "limitations_units": facts["limitations_units"],
-        },
-    }
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return out
+    tgt = target.expanduser().resolve(); fmap = _collect_file_map(tgt); raw = _FILE_BOUNDARY.join(fmap.values()); facts = extract_facts(raw)
+    out = out_path.expanduser().resolve(); out.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"target": str(tgt), "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "raw_text": raw, "files": {k: hashlib.sha256(v.encode("utf-8")).hexdigest()[:16] for k, v in fmap.items()}, "summary": {"table_rows": sum(facts["table_rows"].values()), "math_blocks": sum(facts["math_blocks"].values()), "cites": len(facts["cites"]), "hedges": facts["hedges"], "limitations_units": facts["limitations_units"]}}
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"); return out
 
-
-def check_polish_snapshot(
-    target: Path,
-    snap_path: Path,
-    *,
-    stage: str = "language",
-    scope_allowance: int = 0,
-    allow_cite_changes: bool = False,
-    allow_math_changes: bool = False,
-) -> dict[str, Any]:
-    """Compare current manuscript under `target` against a saved polish snapshot."""
+def check_polish_snapshot(target: Path, snap_path: Path, *, stage: str = "language", scope_allowance: int = 0, allow_cite_changes: bool = False, allow_math_changes: bool = False) -> dict[str, Any]:
     sp = snap_path.expanduser().resolve()
-    if not sp.is_file():
-        raise FileNotFoundError(f"polish snapshot not found: {sp}")
-    snap = json.loads(sp.read_text(encoding="utf-8-sig"))
-    old_text = str(snap.get("raw_text") or "")
-    new_text = _collect_dir_text(target.expanduser().resolve())
-    res = compare_texts(
-        old_text,
-        new_text,
-        stage=stage,
-        scope_allowance=scope_allowance,
-        allow_cite_changes=allow_cite_changes,
-        allow_math_changes=allow_math_changes,
-    )
-    res["snapshot"] = str(sp)
-    res["snapshot_created_at"] = snap.get("created_at")
-    return res
-
+    if not sp.is_file(): raise FileNotFoundError(f"polish snapshot not found: {sp}")
+    snap = json.loads(sp.read_text(encoding="utf-8-sig")); new_fmap = _collect_file_map(target.expanduser().resolve())
+    of = snap.get("files")
+    nh = {k: hashlib.sha256(v.encode("utf-8")).hexdigest()[:16] for k, v in new_fmap.items()} if isinstance(of, dict) else {}
+    changed_files = sorted(k for k in (set(of) | set(nh)) if of.get(k) != nh.get(k)) if isinstance(of, dict) else None
+    res = compare_texts(str(snap.get("raw_text") or ""), _FILE_BOUNDARY.join(new_fmap.values()), stage=stage, scope_allowance=scope_allowance, changed_files=changed_files, allow_cite_changes=allow_cite_changes, allow_math_changes=allow_math_changes)
+    res["snapshot"], res["snapshot_created_at"] = str(sp), snap.get("created_at"); return res
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", type=Path, nargs="?", default=None, help="Paper directory or .tex file")
-    ap.add_argument("--since", default=None, help="Git ref/commit to compare against (working tree or --head)")
-    ap.add_argument("--head", default=None, help="Optional target git ref (default: working tree)")
-    ap.add_argument("--stage", choices=STAGES, default="language", help="Edit stage contract (science|story|language|visual)")
-    ap.add_argument("--scope-allowance", type=int, default=0, help="Allowed scope/hedge additions for legitimate estimand narrowing in science stage")
-    ap.add_argument("--snapshot", type=Path, default=None, help="Save pre-polish snapshot JSON at this path and exit")
-    ap.add_argument("--check-snapshot", type=Path, default=None, help="Compare current target against saved snapshot JSON")
-    ap.add_argument("--old", type=Path, default=None, help="Snapshot file/directory before polish (non-git mode)")
-    ap.add_argument("--new", type=Path, default=None, help="Snapshot file/directory after polish (non-git mode)")
-    ap.add_argument("--allow-cite-changes", action="store_true")
-    ap.add_argument("--allow-math-changes", action="store_true")
-    ap.add_argument("--json", action="store_true")
+    ap.add_argument("target", type=Path, nargs="?", default=None); ap.add_argument("--since", default=None); ap.add_argument("--head", default=None)
+    ap.add_argument("--stage", choices=STAGES, default="language"); ap.add_argument("--scope-allowance", type=int, default=0)
+    for flg in ("--snapshot", "--check-snapshot", "--old", "--new"): ap.add_argument(flg, type=Path, default=None)
+    for flg in ("--allow-cite-changes", "--allow-math-changes", "--json"): ap.add_argument(flg, action="store_true")
     args = ap.parse_args(argv)
-
+    kw = {"stage": args.stage, "scope_allowance": args.scope_allowance, "allow_cite_changes": args.allow_cite_changes, "allow_math_changes": args.allow_math_changes}
     try:
         if args.snapshot is not None:
-            if args.target is None:
-                ap.error("target is required with --snapshot")
-            saved = save_polish_snapshot(args.target, args.snapshot)
-            print(f"POLISH SNAPSHOT SAVED -> {saved}")
-            return 0
+            if args.target is None: ap.error("target is required with --snapshot")
+            print(f"POLISH SNAPSHOT SAVED -> {save_polish_snapshot(args.target, args.snapshot)}"); return 0
         if args.check_snapshot is not None:
-            if args.target is None:
-                ap.error("target is required with --check-snapshot")
-            res = check_polish_snapshot(
-                args.target,
-                args.check_snapshot,
-                stage=args.stage,
-                scope_allowance=args.scope_allowance,
-                allow_cite_changes=args.allow_cite_changes,
-                allow_math_changes=args.allow_math_changes,
-            )
-        elif args.old and args.new:
-            res = compare_texts(
-                _collect_dir_text(args.old.expanduser().resolve()),
-                _collect_dir_text(args.new.expanduser().resolve()),
-                stage=args.stage,
-                scope_allowance=args.scope_allowance,
-                allow_cite_changes=args.allow_cite_changes,
-                allow_math_changes=args.allow_math_changes,
-            )
-        elif args.since and args.target:
-            res = compare_git_ref(
-                args.target,
-                args.since,
-                head_ref=args.head,
-                stage=args.stage,
-                scope_allowance=args.scope_allowance,
-                allow_cite_changes=args.allow_cite_changes,
-                allow_math_changes=args.allow_math_changes,
-            )
-        else:
-            ap.error("provide `--snapshot`, `--check-snapshot`, `<target> --since <git_ref>`, or `--old <p1> --new <p2>`")
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"polish_diff: {exc}", file=sys.stderr)
-        return 2
-
-    if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+            if args.target is None: ap.error("target is required with --check-snapshot")
+            res = check_polish_snapshot(args.target, args.check_snapshot, **kw)
+        elif args.old and args.new: res = compare_texts(_collect_dir_text(args.old.expanduser().resolve()), _collect_dir_text(args.new.expanduser().resolve()), **kw)
+        elif args.since and args.target: res = compare_git_ref(args.target, args.since, head_ref=args.head, **kw)
+        else: ap.error("provide `--snapshot`, `--check-snapshot`, `<target> --since <git_ref>`, or `--old <p1> --new <p2>`")
+    except (OSError, RuntimeError, ValueError) as exc: print(f"polish_diff: {exc}", file=sys.stderr); return 2
+    if args.json: print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        status = "PASS" if res["passed"] else "FAIL"
-        print(f"POLISH DIFF [{status}]  errors={len(res['errors'])} warnings={len(res['warnings'])}")
-        for e in res["errors"]:
-            print(f"  ERROR: {e}")
-        for w in res["warnings"]:
-            print(f"  WARN : {w}")
+        print(f"POLISH DIFF [{'PASS' if res['passed'] else 'FAIL'}]  errors={len(res['errors'])} warnings={len(res['warnings'])}")
+        for e in res["errors"]: print(f"  ERROR: {e}")
+        for w in res["warnings"]: print(f"  WARN : {w}")
     return 0 if res["passed"] else 1
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())

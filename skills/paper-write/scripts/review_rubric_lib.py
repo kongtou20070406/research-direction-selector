@@ -402,6 +402,18 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
         if payload.get("schema_error"): lines.append(f"  schema_error: {_one_line(payload['schema_error'], 160)}")
         lines.extend(f"  {k}: {_one_line(p[k], 140)}" for k in ("open_problem", "why_prior_fail", "one_change") if p.get(k))
         lines.extend(f"  [bookkeeping] {_one_line(x, 130)}" for x in _as_list(p.get("lab_bookkeeping"))[:5])
+    elif mode == "reader":
+        st_f, st_b = payload.get("front") or {}, payload.get("body") or {}
+        lines = [f"READER_DIGEST [{ok_lbl}] model={_one_line(payload.get('model') or '?', 28)} blocking={_one_line(payload.get('blocking_count', 0), 8)} stalls={_one_line(payload.get('stall_count', 0), 8)} (front={'ok' if st_f.get('ok') else 'err'} body={'ok' if st_b.get('ok') else 'err'})"]
+        if fv := (st_f.get("verdict") if isinstance(st_f.get("verdict"), dict) else {}):
+            if fv.get("feels_like_lab_report"): lines.append("  ALERT: feels_like_lab_report=True — rewrite Abstract/Intro around plain human tension before sharing")
+            if fv.get("top_human_friction"): lines.append(f"  FRONT_GAP: {_one_line(fv['top_human_friction'], 180)}")
+        if bv := (st_b.get("verdict") if isinstance(st_b.get("verdict"), dict) else {}):
+            if bv.get("biggest_body_gap"): lines.append(f"  BODY_GAP: {_one_line(bv['biggest_body_gap'], 180)}")
+        ordered = sorted([x for x in _as_list(payload.get("stalls")) if isinstance(x, dict)], key=lambda x: (0 if x.get("severity") == "blocking" else 1, 0 if x.get("stage") == "front" else 1, int(x.get("order") or 99)))
+        for st in ordered[:6]:
+            lines.append(f"  [{_one_line(st.get('severity') or 'confusing', 10)}/{_one_line(st.get('stage') or '?', 6)}/{_one_line(st.get('check') or '?', 22)}] {_one_line(st.get('location') or '-', 28)}: {_one_line(st.get('human_question') or '', 120)}")
+        if len(ordered) > 6: lines.append(f"  ... +{len(ordered) - 6} more stall(s) in full report")
     else:
         sb = payload.get("scoreboard") if isinstance(payload.get("scoreboard"), dict) else {}
         tri = payload.get("triage") if isinstance(payload.get("triage"), dict) else {}
