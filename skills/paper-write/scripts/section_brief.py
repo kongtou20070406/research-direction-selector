@@ -165,7 +165,121 @@ def _load_advisor_spine(advisor_path: Path | None, option_idx: int = 1) -> dict[
         "safe_cuts": list(man.get("safe_story_stage_cuts") or []), "preserved_failure_regimes": list(man.get("preserved_failure_regimes") or []),
     }
 
-def build_brief(section: str, *, venue: str = "icml", advisor_path: Path | None = None, option_idx: int = 1) -> dict[str, Any]:
+def _load_paper_basis(paper_dir: Path | None) -> dict[str, Any] | None:
+    if paper_dir is None:
+        return None
+    pdir = paper_dir.expanduser().resolve()
+    if pdir.is_file():
+        pdir = pdir.parent
+    cands = [pdir / ".rds" / "paper_basis.json", pdir.parent / ".rds" / "paper_basis.json"]
+    bp = next((c for c in cands if c.is_file()), None)
+    if bp is not None:
+        raw = json.loads(bp.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            return {"path": str(bp), "loaded": True, **raw}
+    return {
+        "path": str(pdir / ".rds" / "paper_basis.json"),
+        "loaded": False,
+        "has_blueprint": (pdir / "blueprint.md").is_file(),
+        "has_results": (pdir / "RESULTS.json").is_file() or (pdir.parent / "RESULTS.json").is_file(),
+    }
+
+
+def init_paper_basis(paper_dir: Path, *, venue: str = "icml", force: bool = False) -> dict[str, Any]:
+    """Scaffold `.rds/paper_basis.json` (2-paper Venue Caliper + auto-seeded Constant Provenance Ledger)."""
+    pdir = paper_dir.expanduser().resolve()
+    if pdir.is_file():
+        pdir = pdir.parent
+    dest = pdir / ".rds" / "paper_basis.json"
+    if dest.exists() and not force:
+        return {"ok": True, "created": False, "path": str(dest), "note": "existing paper_basis.json preserved"}
+
+    prov_seed: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    for cand in (pdir / "results" / "number_provenance.json", pdir / "number_provenance.json", pdir.parent / "RESULTS.json", pdir / "RESULTS.json"):
+        if not cand.is_file():
+            continue
+        try:
+            obj = json.loads(cand.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        rows = obj if isinstance(obj, list) else (obj.get("entries") if isinstance(obj, dict) and isinstance(obj.get("entries"), list) else [])
+        for r in rows[:20]:
+            if not isinstance(r, dict):
+                continue
+            nm = str(r.get("metric") or r.get("name") or r.get("id") or "").strip()
+            val = str(r.get("value") if r.get("value") is not None else "").strip()
+            if nm and nm not in seen_names:
+                seen_names.add(nm)
+                prov_seed.append(
+                    {
+                        "name": nm,
+                        "value": val,
+                        "role": "measured_result",
+                        "rationale_kind": "measured",
+                        "source": str(r.get("source") or cand.name),
+                        "status": "verified",
+                    }
+                )
+    if not prov_seed:
+        prov_seed.append(
+            {
+                "name": "example_design_constant",
+                "value": "",
+                "role": "architecture_or_budget",
+                "rationale_kind": "unresolved",
+                "source": "",
+                "status": "unresolved",
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "schema": "rds-paper-basis/v1",
+        "venue_caliper": {
+            "venue": venue.upper(),
+            "reference_only_not_hard_quota": True,
+            "anchors": [
+                {
+                    "title": "",
+                    "year": "",
+                    "source": "",
+                    "intro_share": "",
+                    "first_contrib_page": "",
+                    "method_exp_ratio": "",
+                    "fig_page_share": "",
+                    "setup_style": "",
+                },
+                {
+                    "title": "",
+                    "year": "",
+                    "source": "",
+                    "intro_share": "",
+                    "first_contrib_page": "",
+                    "method_exp_ratio": "",
+                    "fig_page_share": "",
+                    "setup_style": "",
+                },
+            ],
+        },
+        "provenance_rule": (
+            "Config proves WHAT value was used, not WHY; without an ablation or prior citation, "
+            "label as fixed_implementation_setting and never fabricate optimality rationales."
+        ),
+        "provenance": prov_seed,
+    }
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, "created": True, "path": str(dest), "seeded_provenance": len(prov_seed)}
+
+
+def build_brief(
+    section: str,
+    *,
+    venue: str = "icml",
+    advisor_path: Path | None = None,
+    paper_dir: Path | None = None,
+    option_idx: int = 1,
+) -> dict[str, Any]:
     sec = {"introduction": "intro", "results": "experiments", "exp": "experiments", "fig1": "figure1", "figure": "figure1", "limitations": "conclusion"}.get((section or "all").strip().lower(), (section or "all").strip().lower())
     v_key = (venue or "icml").strip().lower()
     v_cue = next((msg for k, msg in _VENUE_CUES.items() if k in v_key), _VENUE_CUES["icml"])
@@ -174,7 +288,9 @@ def build_brief(section: str, *, venue: str = "icml", advisor_path: Path | None 
     else: raise ValueError(f"Unknown section {section!r}; expected one of {', '.join(SECTION_CARDS)} or 'all'")
     out: dict[str, Any] = {"venue": venue, "venue_cue": v_cue, "cards": cards}
     if spine := _load_advisor_spine(advisor_path, option_idx=option_idx): out["active_spine_contract"] = spine
+    if basis := _load_paper_basis(paper_dir): out["paper_basis"] = basis
     return out
+
 
 def format_brief_markdown(payload: dict[str, Any]) -> str:
     lines = [f"# One-Shot Drafting Brief ({payload['venue'].upper()})", f"> {payload['venue_cue']}", ""]
@@ -185,19 +301,50 @@ def format_brief_markdown(payload: dict[str, Any]) -> str:
         if sp.get("preserved_failure_regimes"): lines.append(f"- **Preserve failure regimes**: {'; '.join(sp['preserved_failure_regimes'])}")
         if sp.get("safe_cuts"): lines.append(f"- **Safe story-stage cuts**: {'; '.join(sp['safe_cuts'])}")
         lines.append("")
+    if pb := payload.get("paper_basis"):
+        lines.append("## Paper Basis (2-Paper Venue Caliper & Constant Provenance)")
+        if not pb.get("loaded"):
+            lines.append(f"- Not initialized yet (`{pb['path']}`); run `rds brief --init-basis <paper_dir>` to record 2 anchor papers & provenance.")
+        else:
+            cal = pb.get("venue_caliper") if isinstance(pb.get("venue_caliper"), dict) else {}
+            for a in (cal.get("anchors") or [])[:2]:
+                if isinstance(a, dict) and a.get("title"):
+                    lines.append(
+                        f"- **Caliper** {a['title']} ({a.get('year', '?')}): intro={a.get('intro_share', '?')}, "
+                        f"1st_contrib={a.get('first_contrib_page', '?')}, figs={a.get('fig_page_share', '?')}, setup={a.get('setup_style', '?')}"
+                    )
+            prov = [p for p in (pb.get("provenance") or []) if isinstance(p, dict)]
+            unres = [p for p in prov if str(p.get("status") or "").lower() != "verified"]
+            if unres:
+                lines.append(f"- **UNRESOLVED provenance ({len(unres)} — verify or cut before writing)**: " + ", ".join(f"{p.get('name')}={p.get('value')}" for p in unres[:8]))
+            for p in prov[:12]:
+                lines.append(f"- [{p.get('status', '?')}] `{p.get('name')}={p.get('value')}` ({p.get('rationale_kind', '?')}; source={p.get('source') or 'missing'})")
+        lines.append("")
     for c in payload["cards"]:
         lines.extend([f"## {c['title']}", *(f"- {m}" for m in c["moves"]), f"- **Pre-AI anchor (emulate)**: {c['good_exemplar']}", f"- **LLM anti-pattern (avoid)**: {c['bad_antipattern']}", ""])
     return "\n".join(lines).rstrip() + "\n"
 
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Emit pre-write One-Shot Section Craft Cards grounded in pre-2023 classics.")
-    ap.add_argument("section", nargs="?", default="all"); ap.add_argument("--venue", default="icml")
+    ap = argparse.ArgumentParser(description="Emit pre-write One-Shot Section Craft Cards & paper basis (Venue Caliper + Provenance).")
+    ap.add_argument("section", nargs="?", default="all")
+    ap.add_argument("--venue", default="icml")
+    ap.add_argument("--paper", type=Path, default=None, help="Paper directory to load `.rds/paper_basis.json`")
+    ap.add_argument("--init-basis", type=Path, default=None, help="Scaffold `.rds/paper_basis.json` in target paper directory")
+    ap.add_argument("--force", action="store_true", help="Overwrite existing `.rds/paper_basis.json` with --init-basis")
     ap.add_argument("--advisor", type=Path, default=None, help="Optional advisor_summary.json to pin Active Spine Contract")
     ap.add_argument("--option", type=int, default=1, help="1-based reframe option index from --advisor (default 1)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
-    try: payload = build_brief(args.section, venue=args.venue, advisor_path=args.advisor, option_idx=args.option)
-    except (ValueError, OSError) as exc: print(f"section_brief: {exc}", file=sys.stderr); return 2
+    try:
+        if args.init_basis is not None:
+            res = init_paper_basis(args.init_basis, venue=args.venue, force=args.force)
+            print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"PAPER BASIS [{'CREATED' if res['created'] else 'KEPT'}]: {res['path']}")
+            return 0
+        payload = build_brief(args.section, venue=args.venue, advisor_path=args.advisor, paper_dir=args.paper, option_idx=args.option)
+    except (ValueError, OSError) as exc:
+        print(f"section_brief: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else format_brief_markdown(payload), end="" if not args.json else "\n")
     return 0
 

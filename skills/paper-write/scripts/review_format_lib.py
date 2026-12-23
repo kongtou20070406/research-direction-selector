@@ -71,11 +71,23 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
         st_b = payload.get("body") or {}
         f_ok = "ok" if st_f.get("ok") else "err"
         b_ok = "ok" if st_b.get("ok") else "err"
+        comp = payload.get("complete", payload.get("ok", True))
+        fams = _as_list(payload.get("defect_families"))
+        rplan = _as_list(payload.get("rewrite_plan"))
+        uprov = _as_list(payload.get("unresolved_provenance"))
+        fam_s = f" families={len(fams)}" if fams else ""
+        comp_s = "" if comp else " INCOMPLETE"
         lines = [
-            f"READER_DIGEST [{ok_lbl}] model={_one_line(payload.get('model') or '?', 28)} "
+            f"READER_DIGEST [{ok_lbl}{comp_s}] model={_one_line(payload.get('model') or '?', 28)} "
             f"blocking={_one_line(payload.get('blocking_count', 0), 8)} "
-            f"stalls={_one_line(payload.get('stall_count', 0), 8)} (front={f_ok} body={b_ok})"
+            f"stalls={_one_line(payload.get('stall_count', 0), 8)}{fam_s} (front={f_ok} body={b_ok})"
         ]
+        ge = payload.get("global_editor") if isinstance(payload.get("global_editor"), dict) else {}
+        gv = ge.get("verdict") if isinstance(ge.get("verdict"), dict) else {}
+        if gv.get("patch_scar_level") in ("medium", "high"):
+            lines.append(
+                f"  PATCH_SCARS={gv['patch_scar_level']} | {_one_line(gv.get('proportion_note') or gv.get('narrative_spine') or '', 140)}"
+            )
         fv = st_f.get("verdict") if isinstance(st_f.get("verdict"), dict) else {}
         if fv:
             if fv.get("feels_like_lab_report"):
@@ -87,23 +99,37 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
         bv = st_b.get("verdict") if isinstance(st_b.get("verdict"), dict) else {}
         if bv and bv.get("biggest_body_gap"):
             lines.append(f"  BODY_GAP: {_one_line(bv['biggest_body_gap'], 180)}")
-        ordered = sorted(
-            [x for x in _as_list(payload.get("stalls")) if isinstance(x, dict)],
-            key=lambda x: (
-                0 if x.get("severity") == "blocking" else 1,
-                0 if x.get("stage") == "front" else 1,
-                int(x.get("order") or 99),
-            ),
-        )
-        for st in ordered[:6]:
-            sev_s = _one_line(st.get("severity") or "confusing", 10)
-            stg_s = _one_line(st.get("stage") or "?", 6)
-            chk_s = _one_line(st.get("check") or "?", 22)
-            loc_s = _one_line(st.get("location") or "-", 28)
-            q_s = _one_line(st.get("human_question") or "", 120)
-            lines.append(f"  [{sev_s}/{stg_s}/{chk_s}] {loc_s}: {q_s}")
-        if len(ordered) > 6:
-            lines.append(f"  ... +{len(ordered) - 6} more stall(s) in full report")
+        if rplan:
+            for item in rplan[:6]:
+                if not isinstance(item, dict):
+                    continue
+                sec_s = _one_line(item.get("section") or "?", 26)
+                cnt_s = _one_line(item.get("finding_count", "?"), 4)
+                f_lbl = ", ".join(_one_line(x, 32) for x in _as_list(item.get("families"))[:3])
+                act_s = _one_line(item.get("action") or "rewrite_paragraph", 18)
+                tgt_s = _one_line(item.get("target_scope") or "", 30)
+                lines.append(f"  [{sec_s:22s}] {cnt_s} -> {f_lbl or 'findings'} -> {act_s}" + (f" ({tgt_s})" if tgt_s else ""))
+        else:
+            ordered = sorted(
+                [x for x in _as_list(payload.get("stalls")) if isinstance(x, dict)],
+                key=lambda x: (
+                    0 if x.get("severity") == "blocking" else 1,
+                    0 if x.get("stage") == "front" else 1,
+                    int(x.get("order") or 99),
+                ),
+            )
+            for st in ordered[:6]:
+                sev_s = _one_line(st.get("severity") or "confusing", 10)
+                stg_s = _one_line(st.get("stage") or "?", 6)
+                chk_s = _one_line(st.get("check") or "?", 22)
+                loc_s = _one_line(st.get("location") or "-", 28)
+                q_s = _one_line(st.get("human_question") or "", 120)
+                lines.append(f"  [{sev_s}/{stg_s}/{chk_s}] {loc_s}: {q_s}")
+            if len(ordered) > 6:
+                lines.append(f"  ... +{len(ordered) - 6} more stall(s) in full report")
+        if uprov:
+            items_s = ", ".join(_one_line(u.get("item") or "?", 42) for u in uprov[:4] if isinstance(u, dict))
+            lines.append(f"  UNRESOLVED_PROVENANCE ({len(uprov)}): {items_s}")
     else:
         sb = payload.get("scoreboard") if isinstance(payload.get("scoreboard"), dict) else {}
         tri = payload.get("triage") if isinstance(payload.get("triage"), dict) else {}

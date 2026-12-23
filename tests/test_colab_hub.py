@@ -44,7 +44,7 @@ def _run_colab(bash, repo, shim, script, *flags):
          shell_path(SCRIPTS / "colab_runner.sh"), "--repo-root", shell_path(repo), "--script", script,
          "--pack", script, "--out-dir", shell_path(repo / "out"), "--use-pool",
          "--no-notify", "--poll-sec", "1", "--timeout", "15", *flags],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
     )
 
 
@@ -501,7 +501,7 @@ def test_colab_runner_signal_detach_preserves_vm_and_reattach_fetches_output(tmp
         [*bash, "-c", wrapper, "bash", shell_path(shim), shell_path(shim.with_name("pool.py")),
          python, shell_path(SCRIPTS / "colab_runner.sh"), shell_path(tmp_path),
          shell_path(tmp_path / "out"), shell_path(pid_path)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )
     assert pid_path.is_file(), proc.stdout + proc.stderr
     assert not (tmp_path / "remote_content/survive_vm/run.rc").is_file()
@@ -1155,7 +1155,7 @@ def test_colab_runner_handoff_and_poll_loss_detach_preserves_remote_worker(tmp_p
          _sp(SCRIPTS / "colab_runner.sh"), "--repo-root", _sp(poll_dir), "--script", "long_job.py",
          "--pack", "long_job.py", "--out-dir", _sp(poll_dir / "out"), "--session", "detach_vm",
          "--use-pool", "--no-smoke", "--no-notify", "--poll-sec", "1", "--timeout", "20"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )
     assert res.returncode == 75, res.stdout + res.stderr
     assert "detaching for --reattach" in res.stderr

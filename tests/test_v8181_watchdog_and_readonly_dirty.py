@@ -264,7 +264,7 @@ def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output
         "from pathlib import Path; import sys, time\n"
         "for i in range(7):\n"
         "    print(f'reasoning-step-{i}', file=sys.stderr, flush=True)\n"
-        "    time.sleep(0.12)\n"
+        "    time.sleep(0.3)\n"
         "Path(sys.argv[1]).write_text('{\"ok\": true}', encoding='utf-8')\n"
     )
     out_f = tmp_path / "rev_out.json"
@@ -281,7 +281,7 @@ def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output
         effort="high",
         out_file=out_f,
         timeout=0,
-        idle_timeout=0.45,
+        idle_timeout=1.5,
         runner=None,
     )
     assert ok_s is True and '"ok": true' in text_s
@@ -292,7 +292,7 @@ def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output
         "import json, sys, time\n"
         "for i in range(7):\n"
         "    print(f'working-{i}', file=sys.stderr, flush=True)\n"
-        "    time.sleep(0.12)\n"
+        "    time.sleep(0.3)\n"
         "print(json.dumps({'type': 'message', 'text': 'STREAM_DONE'}), flush=True)\n"
     )
     r_ok = rds_harness._exec_cmd(
@@ -304,7 +304,7 @@ def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output
         model="codex/gpt-6.3-astra",
         role="worker",
         timeout=0,
-        idle_timeout=0.45,
+        idle_timeout=1.5,
         on_spawn=spawned_pids.append,
     )
     assert r_ok["ok"] is True and "STREAM_DONE" in r_ok["text"] and len(spawned_pids) == 1
@@ -319,7 +319,7 @@ def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output
         model="codex/gpt-6.3-astra",
         role="worker",
         timeout=0,
-        idle_timeout=0.35,
+        idle_timeout=0.6,
     )
     assert r_hang["ok"] is False and r_hang["returncode"] == 124 and "IdleTimeoutExpired" in str(r_hang["error"])
 

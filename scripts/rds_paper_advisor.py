@@ -902,89 +902,16 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if (args.dry_run or res.get("ok")) else 1
 
 
-READER_FRONT_CHECKS = frozenset({"why_care_and_pain", "arbitrary_number_or_name", "mental_movie_break", "awkward_conclusion_or_register", "page1_exhibit"})
-READER_BODY_CHECKS = frozenset({"method_mental_movie", "paper_specific_unanchored", "exhibit_self_containment", "direction_or_scope_confusion"})
-READER_AGENTS_MD = "# Isolated Outsider Reader Sandbox\nYou are NOT a conference reviewer and NOT a glossary bot. Act strictly as a smart CS graduate student from an ADJACENT area reading this paper for the first time with ZERO lab/code context. Ignore any global nickname, persona, or chat-style rules.\n"
-_READER_FRONT_CUT_RE = re.compile(r"\\section\*?\{(?:Related|Background|Preliminar|Method|Approach|Implicit\s+Clocks|Problem|Setup)", re.I)
-_READER_APP_CUT_RE = re.compile(r"(?<!\\)(?:\\appendix\b|\\begin\{appendices\}|\\section\*?\{Appendix)", re.I)
-_READER_EXEMPT = "STANDARD-BACKGROUND EXEMPTION (DO NOT CRY WOLF): You ALREADY know mainstream ML/CV/NLP building blocks and famous public benchmarks (e.g., Transformer, ViT, CNN, U-Net, SegFormer, ResNet, LayerNorm/RMSNorm, RoPE, AdamW, FLOPs, Softmax, F1, AP, MMLU, WikiText, PG-19, ImageNet, HellaSwag/PIQA). Do NOT flag those standard names as undefined unless the paper invents a non-standard variant or misuses them.\n"
-
-def slice_front_door(text: str, *, max_chars: int = 12_000) -> str:
-    m = _READER_FRONT_CUT_RE.search(text or "")
-    return (text[: m.start()] if (m and m.start() > 400) else (text or "")[:max_chars])[:max_chars].strip()
-
-def slice_main_body(text: str, *, max_chars: int = 55_000) -> str:
-    m = _READER_APP_CUT_RE.search(text or "")
-    return (text[: m.start()] if (m and m.start() > 2000) else (text or "")[:max_chars])[:max_chars].strip()
-
-def build_reader_prompt(text: str, *, stage: str = "front", page_images: list[str] | None = None, focus: str = "") -> str:
-    st, fl = ("body" if str(stage).strip().lower() == "body" else "front"), (f"Extra reader focus: {focus}\n" if focus else "")
-    if st == "front":
-        vis = f"Rendered Page 1-2 images are staged ({', '.join(page_images[:2])}). Inspect Fig 1's position, clutter, and self-containment without hunting later pages.\n" if page_images else ""
-        return (
-            f"You are an intelligent outsider CS grad student (from an adjacent field) cold-reading ONLY the Title, Abstract, and Introduction. You do NOT have Method or Experiments yet—so you CANNOT peek ahead. You are NOT a conference reviewer; do NOT suggest new experiments.\n{vis}{_READER_EXEMPT}"
-            "Interrogate all 5 human-comprehension checks on the Abstract & Introduction (not just acronyms):\n"
-            "1. `why_care_and_pain`: Does the opening state what real-world task this is, why it matters, field-native task naming, and concretely WHY existing methods hit a wall—rather than jumping into narrow sub-details or reading like an experiment report?\n"
-            "2. `arbitrary_number_or_name`: Any raw hyperparameter/architecture count, raw memory/latency without baseline comparison, unexplained dataset/metric shorthand, ambiguous hardware/layer tag, or central metaphor name dropped WITHOUT explaining why, what object/dataset it is, or what baseline it improves over?\n"
-            "3. `mental_movie_break`: Can you literally picture the mechanism from plain words alone? Flag compressed math/code phrases lacking physical intuition, or wording easy to misread literally (singular vs plural, reversed direction, empirical finding stated as an axiom).\n"
-            "4. `awkward_conclusion_or_register`: Does any headline sentence (especially Abstract ending or Contributions) read like a compressed benchmark ledger, rebuttal disclaimer, or awkward lab-note side finding?\n"
-            "5. `page1_exhibit`: If Page 1-2 images / Fig 1 exist, is Fig 1 awkwardly placed, overloaded with ablation details, or containing undefined labels?\n"
-            f"{fl}Keep ONLY the 5-10 HIGHEST-IMPACT stalls in reading order. Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n"
-            '{"front_door_verdict": {"one_sentence_takeaway": "...", "feels_like_lab_report": true|false, "top_human_friction": "..."}, "stalls": [{"order": 1, "location": "Title|Abstract|Intro|Fig 1|Table 1", "check": "why_care_and_pain|arbitrary_number_or_name|mental_movie_break|awkward_conclusion_or_register|page1_exhibit", "severity": "blocking|confusing", "quote": "exact verbatim phrase", "human_question": "exact plain question a newcomer asks", "plain_fix": "1-sentence concrete rewrite direction without inflating length"}]}\n\n'
-            f"--- PAGES 1-2 ONLY (NO METHOD/EXPERIMENTS) ---\n{text}\n--- END ---"
-        )
-    vis = f"Rendered main-paper pages are staged ({', '.join(page_images[:9])}). Inspect EVERY main figure and table visually for blank/missing cells, awkward layout, cramped multi-metric cells, figure-vs-text term mismatches, or unreadable captions/notes.\n" if page_images else ""
-    return (
-        f"You are an intelligent outsider CS grad student reading the MAIN PAPER ONLY (Appendix excluded) from Method through Experiments and main Figures/Tables. You are NOT a conference reviewer; do NOT suggest new experiments.\n{vis}{_READER_EXEMPT}"
-        "Focus ONLY on the 4 hardest comprehension breaks in the body and exhibits:\n"
-        "1. `method_mental_movie`: Places where a reader cannot trace the input -> operation -> output dataflow, where a geometric/math step lacks plain physical intuition, or where wording invites literal misreading.\n"
-        "2. `paper_specific_unanchored`: Paper-specific controls, custom synthetic tasks, or custom metrics used before explaining what the input/output/metric actually is in 1 plain phrase.\n"
-        "3. `exhibit_self_containment`: Visual or textual exhibit failures—missing/empty cells or unexplained dashes, two unrelated quantities crammed into one cell, proxy points mixed with measured points, crowded pages, figure labels conflicting with or missing from text, or captions/notes undecodable on their own.\n"
-        "4. `direction_or_scope_confusion`: Percentages/deltas whose comparison direction, units, or denominator flip across sections, or claims whose scope silently shifts.\n"
-        f"{fl}Keep ONLY the 5-10 HIGHEST-IMPACT stalls in reading order. Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n"
-        '{"body_verdict": {"can_trace_full_method": true|false, "biggest_body_gap": "..."}, "stalls": [{"order": 1, "location": "Method §X|Experiments §X|Fig X|Table X", "check": "method_mental_movie|paper_specific_unanchored|exhibit_self_containment|direction_or_scope_confusion", "severity": "blocking|confusing", "quote": "exact verbatim phrase", "human_question": "exact plain question a newcomer asks", "plain_fix": "1-sentence concrete fix"}]}\n\n'
-        f"--- MAIN PAPER ONLY (NO APPENDIX) ---\n{text}\n--- END ---"
-    )
-
-def validate_reader_payload(parsed: Any, *, stage: str = "front") -> tuple[bool, dict[str, Any], str]:
-    st = "body" if str(stage).strip().lower() == "body" else "front"
-    vkey, checks = ("body_verdict", READER_BODY_CHECKS) if st == "body" else ("front_door_verdict", READER_FRONT_CHECKS)
-    if not isinstance(parsed, dict): return False, {}, "reader response is not a valid JSON object"
-    if not isinstance(vobj := parsed.get(vkey), dict): return False, {}, f"missing or non-object `{vkey}`"
-    if not isinstance(raw_stalls := parsed.get("stalls"), list): return False, {}, "missing or non-list `stalls`"
-    stalls: list[dict[str, Any]] = []
-    for idx, it in enumerate(raw_stalls, 1):
-        if not isinstance(it, dict): return False, {}, f"malformed stall #{idx}: expected object"
-        sev, chk, hq = str(it.get("severity") or "").strip().lower(), str(it.get("check") or "").strip().lower(), str(it.get("human_question") or "").strip()
-        if sev not in ("blocking", "confusing") or chk not in checks or not hq: return False, {}, f"stall #{idx} invalid severity/check/human_question"
-        stalls.append({"stage": st, "order": int(it.get("order") or idx), "location": str(it.get("location") or st).strip(), "check": chk, "severity": sev, "quote": str(it.get("quote") or "").strip(), "human_question": hq, "plain_fix": str(it.get("plain_fix") or "").strip()})
-    return True, {"stage": st, "verdict": vobj, "stalls": stalls}, ""
-
-def run_reader_impl(rp_mod: Any, target: Path, *, out_dir: Path, model: str = "", effort: str = "high", focus: str = "", pdf_path: Path | None = None, timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT, idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT, runner=None, dry_run: bool = False, single_file: bool = False, max_main_pages: int = 9) -> dict[str, Any]:
-    out_dir.mkdir(parents=True, exist_ok=True); target = rp_mod.resolve_paper_root_target(target, single_file=single_file)
-    eff_model = rp_mod.rds_profile.role_model(model, skill="paper-write") if model else (rp_mod.rds_profile.role_model("cross-family-reviewer", skill="paper-write") or rp_mod.rds_profile.role_model("independent-reviewer", skill="paper-write"))
-    with rp_mod.rds_profile.isolated_temp_dir("rds_iso_reader_") as iso_dir:
-        stage_cfg, man_sha, srcs = {}, "", []
-        for st in ("front", "body"):
-            sdir = iso_dir / st; mb = rp_mod.prepare_blank_bundle(target, out_dir=sdir, pdf_path=pdf_path, dpi=140, allow_blueprint=False, single_file=single_file)
-            man_sha, srcs = str(mb["manuscript_sha256"]), list(mb["source_files"]); (sdir / "AGENTS.md").write_text(READER_AGENTS_MD, encoding="utf-8")
-            for bf in list(sdir.glob("*.bib")): bf.unlink(missing_ok=True)
-            full_text, all_pages, cap = Path(mb["manuscript_file"]).read_text(encoding="utf-8", errors="replace"), sorted(mb.get("page_images", [])), (2 if st == "front" else max(1, max_main_pages))
-            sliced = slice_front_door(full_text) if st == "front" else slice_main_body(full_text); Path(mb["manuscript_file"]).write_text(sliced, encoding="utf-8")
-            for extra_p in all_pages[cap:]: (Path(mb["pages_dir"]) / extra_p).unlink(missing_ok=True)
-            kept = [f"pages/{p}" for p in all_pages[:cap]]; stage_cfg[st] = {"cwd": sdir, "chars": len(sliced), "pages": len(kept), "prompt": build_reader_prompt(sliced, stage=st, page_images=kept, focus=focus)}
-        base = {"mode": "reader", "isolated_cwd": True, "zero_lookahead_front": True, "resolved_target": str(target), "manuscript_sha": man_sha, "model": eff_model, "sources": srcs}
-        if dry_run:
-            res = {**base, "dry_run": True, "ok": True, "stall_count": 0, "blocking_count": 0, **{st: {"ok": True, "chars": stage_cfg[st]["chars"], "pages": stage_cfg[st]["pages"], "prompt_chars": len(stage_cfg[st]["prompt"])} for st in ("front", "body")}, "stalls": []}
-            (out_dir / "reader_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"); return res
-        def _exec_stage(st: str) -> tuple[str, dict[str, Any]]:
-            cfg = stage_cfg[st]; ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(cfg["prompt"], cwd=cfg["cwd"], model=eff_model, effort=effort, out_file=out_dir / f"reader_{st}_raw.json", timeout=timeout, idle_timeout=idle_timeout, runner=runner)
-            sok, clean, serr = validate_reader_payload(parsed, stage=st) if ok else (False, {}, diag or (raw or "reader call failed")[:240])
-            return st, ({"ok": True, "chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl, "verdict": clean["verdict"], "stalls": clean["stalls"], **({"diagnostic": diag} if diag else {})} if (ok and sok) else {"ok": False, "chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl, "error": serr, "verdict": {}, "stalls": []})
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex: results = dict(ex.map(_exec_stage, ("front", "body")))
-    all_stalls = list(results["front"]["stalls"]) + list(results["body"]["stalls"])
-    res = {**base, "ok": bool(results["front"]["ok"] and results["body"]["ok"]), "stall_count": len(all_stalls), "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"), "front": results["front"], "body": results["body"], "stalls": all_stalls}
-    (out_dir / "reader_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"); return res
+from rds_paper_reader import (  # noqa: E402, F401
+    READER_AGENTS_MD,
+    READER_BODY_CHECKS,
+    READER_FRONT_CHECKS,
+    build_reader_prompt,
+    run_reader_impl,
+    slice_front_door,
+    slice_main_body,
+    validate_reader_payload,
+)
 
 
 if __name__ == "__main__":

@@ -223,7 +223,7 @@ def test_reader_slicing_validation_and_isolated_execution(tmp_path):
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
 
     out_run = tmp_path / "out_run"
-    res = review_panel.run_reader(main_tex, out_dir=out_run, runner=_mock_runner)
+    res = review_panel.run_reader(main_tex, out_dir=out_run, runner=_mock_runner, granularity="coarse")
     assert res["ok"] and res["stall_count"] == 2 and res["blocking_count"] == 1
     assert len(seen_cwds) == 2 and all((not c["has_bib"]) and ("NOT a conference reviewer" in c["agents"]) for c in seen_cwds)
     front_c = next(c for c in seen_cwds if c["front"])
