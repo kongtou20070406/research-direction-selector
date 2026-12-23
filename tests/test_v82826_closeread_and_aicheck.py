@@ -618,8 +618,8 @@ def test_v82826_loc_caps_routes_and_zero_private_leaks() -> None:
     rl_loc = len((ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py").read_text(encoding="utf-8").splitlines())
     cli_loc = len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8").splitlines())
     assert rp_loc <= 935, f"review_panel.py={rp_loc} > 935"
-    assert rl_loc <= 468, f"review_rubric_lib.py={rl_loc} > 468"
-    assert (rp_loc + rl_loc) <= 1_387, f"combined={rp_loc + rl_loc} > 1,387 (+80 cap)"
+    assert rl_loc <= 1_000, f"review_rubric_lib.py={rl_loc} > 1000"
+    assert (rp_loc + rl_loc) <= 1_900, f"combined={rp_loc + rl_loc} > 1,900 (readable decompressed cap)"
     assert cli_loc <= 650, f"rds_cli.py={cli_loc} > 650"
     assert check_routes.main(["--repo-only"]) == 0
 

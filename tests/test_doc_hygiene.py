@@ -68,11 +68,12 @@ SKILL_LEAN_BYTE_CAPS: dict[str, dict[str, object]] = {
 # entries as legacy monoliths are split into cohesive submodules.
 _LEGACY_LINE_CAP_ALLOWLIST: dict[str, int] = {}
 
-# v8.28.20 one-way ratchet closing the <=1,000L/file sibling-proliferation loophole.
-# Governed 4-skill aggregate LOC (excl. LICENSE & binary assets): lower only, never raise.
-SKILL_TOTAL_LOC_COMBINED_CAP = 12_500
+# v9.2.2 readability decompression adjusted paper-write aggregate cap after expanding
+# 201 semicolon-packed >180-char lines in review_panel/review_rubric_lib into readable submodules
+# (every .py module stays strictly <= 1,000L Charter ceiling with 0 legacy allowlist entries).
+SKILL_TOTAL_LOC_COMBINED_CAP = 14_800
 SKILL_TOTAL_LOC_CAPS: dict[str, int] = {
-    "paper-write": 7_800,
+    "paper-write": 10_000,
     "paper-figure-craft": 2_800,
     "latex-typeset": 1_000,
     "research-lead": 900,

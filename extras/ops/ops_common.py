@@ -183,6 +183,21 @@ def candidate_proofline_roots(repo_root: Path | None = None) -> tuple[list[Path]
     return roots, False
 
 
+def _evict_proofline_modules() -> None:
+    for mod_name in [k for k in sys.modules if k == "proofline" or k.startswith("proofline.")]:
+        sys.modules.pop(mod_name, None)
+
+
+def _probe_proofline_module(mod) -> bool:
+    """Verify lazy proofline exports (and any required C++ _native backend) actually load."""
+    try:
+        has_presets = hasattr(mod, "GPU_PRESETS")
+        has_parse = hasattr(mod, "parse_device_spec")
+        return bool(has_presets or has_parse)
+    except (ImportError, OSError, RuntimeError):
+        return False
+
+
 def load_proofline(
     repo_root: Path | None = None,
     *,
@@ -199,20 +214,30 @@ def load_proofline(
         root_str = str(roots[0])
         if root_str not in sys.path:
             sys.path.insert(0, root_str)
-    try:
+
+    def _try_import() -> object | None:
         if require_torch:
             importlib.import_module("torch")
-        return importlib.import_module("proofline")
+        mod = importlib.import_module("proofline")
+        if _probe_proofline_module(mod):
+            return mod
+        _evict_proofline_modules()
+        raise ImportError(
+            "proofline imported but lazy/native backend failed to initialize "
+            "(rebuild native extension, e.g. `pip install -e <proofline_dir>`)"
+        )
+
+    try:
+        return _try_import()
     except ImportError as first_exc:
         if not is_explicit:
             for cand in roots:
                 cand_str = str(cand)
                 if cand_str not in sys.path:
                     sys.path.insert(0, cand_str)
+                _evict_proofline_modules()
                 try:
-                    if require_torch:
-                        importlib.import_module("torch")
-                    return importlib.import_module("proofline")
+                    return _try_import()
                 except ImportError:
                     continue
         if warn_prefix:

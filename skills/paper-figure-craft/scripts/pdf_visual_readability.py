@@ -270,14 +270,18 @@ def check_pdf_readability(pdf_path: Path, *, max_pages: int = 12, check_ink: boo
     """Run 0-token mechanized visual readability checks on a compiled PDF."""
     pdf_path = Path(pdf_path)
     if not pdf_path.is_file():
-        return {"ok": False, "skipped": False, "errors": [f"PDF not found: {pdf_path}"], "warnings": [], "pages_checked": 0, "captions": []}
+        return {"ok": False, "skipped": False, "status": "FAIL", "errors": [f"PDF not found: {pdf_path}"], "warnings": [], "pages_checked": 0, "captions": []}
     try:
         import fitz  # type: ignore[import-not-found]
     except ImportError:
-        return {"ok": True, "skipped": True, "reason": "PyMuPDF (fitz) not installed", "errors": [], "warnings": [], "pages_checked": 0, "captions": []}
+        return {"ok": True, "skipped": True, "status": "INCOMPLETE", "reason": "PyMuPDF (fitz) not installed", "errors": [], "warnings": [], "pages_checked": 0, "captions": []}
 
     errors, warnings, captions_meta, page_ink = [], [], [], {}
-    with fitz.open(pdf_path) as doc:
+    try:
+        doc_cm = fitz.open(pdf_path)
+    except Exception as exc:
+        return {"ok": False, "skipped": False, "status": "FAIL", "errors": [f"PDF_CORRUPT: cannot open {pdf_path.name}: {exc}"], "warnings": [], "pages_checked": 0, "captions": []}
+    with doc_cm as doc:
         n_pages = min(max_pages, len(doc))
         for p_idx in range(n_pages):
             pno, page = p_idx + 1, doc[p_idx]

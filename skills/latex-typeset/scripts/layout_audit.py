@@ -462,7 +462,12 @@ def audit_pdf(
     findings: list[dict] = []
     limit = page_limit if page_limit is not None else VENUE_LIMITS.get(venue.lower())
 
-    with fitz.open(pdf_path) as doc:
+    try:
+        doc_cm = fitz.open(pdf_path)
+    except Exception as exc:
+        return [{"severity": "error", "kind": "PDF_CORRUPT", "file": pdf_label, "line": "", "message": f"Failed to open PDF {pdf_label}: {exc}"}]
+
+    with doc_cm as doc:
         page_data = [_extract_page_blocks(page, float(page.rect.width)) for page in doc]
         all_fs = [s for _, fs, _ in page_data for s in fs]
         doc_body_size = statistics.median(all_fs) if all_fs else 10.0

@@ -377,6 +377,39 @@ def _resolve_json_path(obj: object, dotted: str) -> tuple[bool, object]:
     return True, cur
 
 
+_FMT_WRAP_RE = re.compile(r"\\(?:textbf|mathbf|mathrm|mathit|underline|emph|text)\s*\{([^{}]*)\}")
+_FMT_PM_RE = re.compile(r"\s*(?:\\pm|±|\+/-)\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*(?:%|pp)?\s*$")
+_FMT_NUM_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|pp|×|x|\\times)?$")
+
+
+def _parse_formatted_number(tok: str) -> tuple[float, float, bool] | None:
+    """Parse a formatted manuscript numeric token -> (value, half_ulp, is_percent), or None if unparseable."""
+    s = (tok or "").strip()
+    if not s:
+        return None
+    s = s.replace("$", "").replace(r"\%", "%").replace("\u2212", "-").replace("\u2013", "-")
+    s = re.sub(r"\\(?:thinspace\b|[,;!])", "", s).replace("~", " ").strip()
+    prev = None
+    while prev != s:
+        prev = s
+        s = _FMT_WRAP_RE.sub(r"\1", s).strip()
+    s = _FMT_PM_RE.sub("", s).strip()
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    m = _FMT_NUM_RE.match(s)
+    if not m:
+        return None
+    num_s, unit = m.group(1), (m.group(2) or "")
+    try:
+        val = float(num_s)
+    except ValueError:
+        return None
+    mant, _, exp_part = num_s.lower().partition("e")
+    exp10 = int(exp_part) if exp_part else 0
+    dec_places = len(mant.split(".", 1)[1]) if "." in mant else 0
+    half_ulp = 0.5 * (10.0 ** (exp10 - dec_places))
+    return val, half_ulp, (unit == "%")
+
+
 def check_number_provenance(paper_dir: Path, *, sources=None) -> tuple[list[str], list[str], int]:
     """Verify `results/number_provenance.json` bindings against source result JSONs and manuscript .tex."""
     errors: list[str] = []
@@ -393,7 +426,9 @@ def check_number_provenance(paper_dir: Path, *, sources=None) -> tuple[list[str]
     if not isinstance(entries, list):
         return [f"PROV-BAD-JSON {prov_path.name}: expected list or {{entries: [...]}}"], warnings, 0
 
-    tex_corpus = "\n".join(latex_text.strip_tex_comments(raw) for _, _, raw in _norm_sources(paper_dir, sources))
+    norm_srcs = _norm_sources(paper_dir, sources)
+    cleaned_by_rel = {Path(rel).as_posix(): latex_text.strip_tex_comments(raw_txt) for rel, _, raw_txt in norm_srcs}
+    tex_corpus = "\n".join(cleaned_by_rel.values())
     cache: dict[Path, object] = {}
     bound_vals: set[str] = set()
     checked = 0
@@ -406,7 +441,11 @@ def check_number_provenance(paper_dir: Path, *, sources=None) -> tuple[list[str]
         src_rel = str(ent.get("source") or ent.get("file") or "").strip()
         jpath = str(ent.get("json_path") or ent.get("field") or "").strip()
         scale = float(ent.get("scale", 1.0))
+        has_explicit_tol = "tol" in ent and ent.get("tol") is not None
         tol = float(ent.get("tol", 1e-3))
+        expected: float | None = None
+        decl = ent.get("value", ent.get("tex_value"))
+        decl_num = float(decl) if (isinstance(decl, (int, float)) and not isinstance(decl, bool)) else None
         if src_rel:
             sp = Path(src_rel) if Path(src_rel).is_absolute() else (paper_dir / src_rel)
             if not sp.is_file():
@@ -427,16 +466,49 @@ def check_number_provenance(paper_dir: Path, *, sources=None) -> tuple[list[str]
                 bound_vals.add(f"{expected:.4f}")
                 bound_vals.add(f"{expected:.3f}")
                 bound_vals.add(f"{expected:.2f}")
-                decl = ent.get("value", ent.get("tex_value"))
-                if isinstance(decl, (int, float)) and not isinstance(decl, bool):
-                    if abs(float(decl) - expected) > tol:
-                        errors.append(f"PROV-DRIFT {key}: declared {decl} differs from {src_rel}::{jpath} ({expected:.6g}, tol={tol})")
+                if decl_num is not None and abs(decl_num - expected) > tol:
+                    errors.append(f"PROV-DRIFT {key}: declared {decl} differs from {src_rel}::{jpath} ({expected:.6g}, tol={tol})")
         tex_str = ent.get("formatted") or (str(ent["tex_value"]) if "tex_value" in ent and ent["tex_value"] is not None else "")
         if tex_str:
             tok = str(tex_str).strip()
-            bound_vals.add(tok)
-            if tex_corpus:
-                found = latex_text.match_numeric_token_in_text(tok, tex_corpus)
+            fmt_ok = True
+            ref_val = expected if expected is not None else decl_num
+            if ref_val is not None:
+                parsed = _parse_formatted_number(tok)
+                if parsed is None:
+                    fmt_ok = False
+                    errors.append(f"PROV-FORMAT-MISMATCH {key}: formatted {tex_str!r} is not a parseable numeric value for source {ref_val:.6g}")
+                else:
+                    fmt_val, half_ulp, is_pct = parsed
+                    eff_tol = max(half_ulp + 1e-9, tol) if has_explicit_tol else (half_ulp + 1e-9)
+                    cands = [ref_val]
+                    if is_pct and "scale" not in ent and abs(ref_val) <= 1.5:
+                        cands.append(ref_val * 100.0)
+                    if not any(abs(fmt_val - c) <= eff_tol for c in cands):
+                        fmt_ok = False
+                        errors.append(f"PROV-FORMAT-MISMATCH {key}: formatted {tex_str!r} (={fmt_val:g}) disagrees with source {ref_val:.6g} (tol={eff_tol:.6g})")
+            if fmt_ok:
+                bound_vals.add(tok)
+            target_corpus = tex_corpus
+            tex_file = str(ent.get("tex_file") or "").strip().replace("\\", "/")
+            if tex_file:
+                matched_text = cleaned_by_rel.get(tex_file)
+                if matched_text is None:
+                    matched_text = next((txt for rel, txt in cleaned_by_rel.items() if rel.endswith("/" + tex_file) or rel == tex_file), None)
+                if matched_text is None:
+                    errors.append(f"PROV-DRIFT {key}: target tex_file {tex_file!r} not found in manuscript sources")
+                    continue
+                target_corpus = matched_text
+            ctx = str(ent.get("context") or "").strip()
+            if ctx and target_corpus:
+                lines = target_corpus.splitlines()
+                hits = [i for i, ln in enumerate(lines) if ctx in ln]
+                if not hits:
+                    errors.append(f"PROV-DRIFT {key}: context anchor {ctx!r} not found in manuscript sources")
+                    continue
+                target_corpus = "\n".join("\n".join(lines[max(0, i - 2) : min(len(lines), i + 3)]) for i in hits)
+            if target_corpus:
+                found = latex_text.match_numeric_token_in_text(tok, target_corpus)
                 if not found:
                     errors.append(f"PROV-DRIFT {key}: bound manuscript value {tex_str!r} not found in .tex sources")
 
