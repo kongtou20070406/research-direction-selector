@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Check whether edits or reviewer patches dulled the core insight, leaked abstraction layers, or blurred why the closest prior fails.
 
-1. **2-paper target-venue caliper:** Read 2 recent (`<=3y`) venue papers to extract 3 skeleton anchors into `blueprint.md` (first-use grounding before numbers, 1-question paragraphs, 1:1 main-claim tables); never copy phrasing.
+1. **2-paper target-venue caliper:** Read 2 recent (`<=3y`) venue papers into `blueprint.md` & `rds brief --init-basis <dir>` (proportions, setup, provenance—config proves *what*, not *why*; never copy phrasing or invent numbers).
 2. **State the positive 5-link causal spine:** `Closest Prior (where it works + failure regime) -> Verified Evidence -> Core Insight & Mechanism -> Key Boundary -> Verified Payoff`.
 3. **Audit Taxonomy Honesty & 3-layer Abstraction Layering:**
    - **Taxonomy Honesty:** Keep an `established_prior_excluded` leg (prior citation + same operator channel + design note + no false discovery claim) cleanly scoped; cut only bloat or unsupported claims.

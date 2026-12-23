@@ -357,9 +357,9 @@ def run_closeread(target: Path, **kw: Any) -> dict[str, Any]:
 
 
 def run_reader(target: Path, **kw: Any) -> dict[str, Any]:
-    import rds_paper_advisor as _rpa
+    import rds_paper_reader as _rpr
 
-    return _rpa.run_reader_impl(sys.modules[__name__], target, **kw)
+    return _rpr.run_reader_impl(sys.modules[__name__], target, **kw)
 
 
 def run_panel(
@@ -652,6 +652,14 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--rollback", {"choices": ("tier1", "tier2", "method", "novelty"), "default": ""}),
         ("--rollback-reason", {"default": ""}),
         ("--focus", {"default": ""}),
+        (
+            "--granularity",
+            {
+                "choices": ("section", "coarse"),
+                "default": "section",
+                "help": "Reader mode: section-parallel + global editor (default) or legacy coarse",
+            },
+        ),
         ("--timeout", {"type": int, "default": rds_profile.DEFAULT_EXEC_TIMEOUT, "help": "Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)"}),
         ("--idle-timeout", {"type": int, "default": None, "help": "Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)"}),
         ("--blank-bundle", {"action": "store_true"}),
@@ -782,7 +790,7 @@ def main(argv: list[str] | None = None) -> int:
         res = run_reader(
             args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,
             pdf_path=args.pdf, timeout=args.timeout, idle_timeout=eff_idle,
-            dry_run=eff_dry, single_file=args.single_file,
+            dry_run=eff_dry, single_file=args.single_file, granularity=args.granularity,
         )
         _emit_res(res, out_dir)
         return 0 if eff_dry else (0 if (res.get("ok") and (not args.require_clean or res.get("blocking_count", 0) == 0)) else 1)

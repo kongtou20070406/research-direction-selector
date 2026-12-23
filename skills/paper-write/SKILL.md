@@ -15,12 +15,11 @@ Classify drafts ([method-story-guide.md](references/method-story-guide.md)):
 - **Track 3 (Polish)**: Mechanism & structure `>=4.5/6.0` -> max 2 rounds `--tier exposition` + `--compare <baseline>`.
 Never alter objective, data protocol, or budget without approval.
 
-## Four-Stage Pipeline
+## Daily Revision Loop & Pipeline
 
-- **Stage 0**: 1-page `blueprint.md` (Title, 150w Abstract, 5-line Fig 1; 0 `.tex`) + `rds pitch`; get sign-off first.
-- **Stage 1**: Follow [writing-craft.md](references/writing-craft.md) & [pre-llm-specimens.md](references/pre-llm-specimens.md); `rds brief <sec>`. Sole EN `.tex`; run `rds verify --compact`, `rds fig audit`, `flash` page audit, and silent `rds review <dir> --mode reader --compact` before handoff.
-- **Stage 2**: `rds review --compact` (`[missing_inference]`, canonical-method; Tier 1 code-audit); clean-room rewrite, `rds polish-check`, re-run `--mode reader --compact`. Hard 2-round stop (`exit 2`) -> `--mode freeze` or `--rollback tier1|tier2` ([gates-and-freeze.md](references/gates-and-freeze.md)).
-- **Stage 3**: `rds verify --no-sorry --compact` (`single_tex_source`), `rds bib --fix-dblp`, `latex-typeset`, ZH PDF (`rds bilingual <dir> --export-pending p.md` -> `--apply-zh p.md` -> `rds bilingual <dir>`). Rebuttals: [rebuttal.md](references/rebuttal.md).
+- **Stage 0**: 1-page `blueprint.md` + `rds brief --init-basis <dir>` (2-paper caliper & provenance) + `rds pitch`; get sign-off first.
+- **Daily Loop (`SNAPSHOT -> AUDIT -> PLAN -> REWRITE -> CHECK -> DELIVER`)**: `rds review <dir> --mode reader --compact` (uncapped section-parallel + global family audit; 1 user cue sweeps the whole family—never 1-line `edit_file` patches) -> clean-room whole-section rewrite -> `rds verify --compact` + `rds polish-check` + `flash` page audit + 1 reader regression pass (max 1 internal self-repair) -> single EN+ZH PDF (`rds bilingual`) + `rds revision-pdf` handoff.
+- **Pre-Submission**: `rds review --compact` (2-round stop -> `--mode freeze` or `--rollback tier1|tier2`; `closeread` for technical/symbol accuracy only), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`. Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand
 

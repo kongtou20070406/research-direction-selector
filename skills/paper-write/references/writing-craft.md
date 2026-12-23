@@ -37,6 +37,5 @@ Express tension via incompatible expectations, constraints, and counterexamples�
 
 ## Calm Revision Discipline
 
-- **Table-first remediation & whole-paragraph rewrite**: On `patch_accumulation` / `>=3` blockers, STOP `narrow`—run `/elevate` (`--mode advisor`, `--stage story`). Move grids/CIs to Tables/Appendix (`--stage story`); rewrite fresh (`<=1–2` anchors).
-- **Pre-handoff reader & pre-freeze close-read**: Run `rds review <dir> --mode reader --compact` silently before handoff (clear `blocking` stalls & fig-text drift); single-section close-read (symbols, grounding, parity, layering) & `rds polish-check` before freeze ([gates-and-freeze.md](gates-and-freeze.md)).
-- **Final sweep & 2-round stop**: `rds review --compact` (`<=2` rounds/root -> `--mode freeze` or `--rollback tier1|tier2`; `--compare`); audit captions, drop lone single-subsections & 1–3 word widow lines, strip portal macros.
+- **Table-first remediation & whole-paragraph rewrite (`SNAPSHOT->AUDIT->PLAN->REWRITE->CHECK->DELIVER`)**: Never answer 1 cue with a 1-line patch. Run `rds review <dir> --mode reader --compact` (uncapped section-parallel + global family audit), verify `unresolved_provenance` first (config proves *what*, not *why*; never invent numbers), move grids/CIs to Tables/Appendix, and rewrite affected sections fresh (`<=1–2` anchors).
+- **Single delivery & final sweep**: Verify via `rds verify`, `rds polish-check`, visual PNG audit, and 1 reader regression pass (max 1 self-repair). Run single-section close-read for technical/symbol checks before freeze; drop lone single-subsections & 1–3 word widow lines ([gates-and-freeze.md](gates-and-freeze.md)).
