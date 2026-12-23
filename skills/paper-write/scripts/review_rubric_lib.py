@@ -264,6 +264,7 @@ _REVIEW_SINGLETON_FLAGS = frozenset(
         "--model",
         "--cross-model",
         "--timeout",
+        "--idle-timeout",
         "--tier",
         "--venue",
         "--effort",

@@ -465,7 +465,10 @@ def dispatch_worker(
             )
             if not post_gate["ok"]:
                 gate = post_gate
-    idle_report = rds_profile.DEFAULT_IDLE_TIMEOUT if idle_timeout is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT else idle_timeout
+    raw_idle_rep = rds_profile.rds_exec.effective_idle_timeout(
+        eff_model, idle_timeout, timeout, explicit=(idle_timeout is not rds_profile.rds_exec.UNSET_IDLE_TIMEOUT), effort=effort
+    )
+    idle_report = int(raw_idle_rep) if isinstance(raw_idle_rep, float) and raw_idle_rep.is_integer() else raw_idle_rep
     ok = (rc == 0) and gate["ok"] and (verify_ok is not False)
     full_reply = reply.strip()
     if out_path is not None and full_reply:
@@ -522,8 +525,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pure", "--no-browse", dest="pure", action="store_true", help="Run read-only worker in empty isolated dir with zero repo file browsing (fast pure math/analysis)")
     ap.add_argument("--pytest-target", action="append", default=[])
     ap.add_argument("--verify-cmd", default="")
-    ap.add_argument("--timeout", type=int, default=rds_profile.DEFAULT_EXEC_TIMEOUT, help="Wall-clock cap in seconds (0 = unlimited while streaming)")
-    ap.add_argument("--idle-timeout", type=int, default=None, help="Streaming silence watchdog in seconds (0 = disabled)")
+    ap.add_argument("--timeout", type=int, default=rds_profile.DEFAULT_EXEC_TIMEOUT, help="Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)")
+    ap.add_argument("--idle-timeout", type=int, default=None, help="Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)")
     ap.add_argument("--allow-dirty", action="store_true", help="Allow workspace-write on a pre-existing dirty git tree")
     ap.add_argument("--out", type=Path, default=None, help="Optional file path to save the full untruncated worker reply")
     ap.add_argument("--ledger", type=Path, default=None)

@@ -148,6 +148,7 @@ def run_worker_once(
         eff_write = bool(write_enabled or int(worker.get("write_enabled") or 0))
         tools = rt.WRITE_TOOLS if eff_write else rt.READONLY_TOOLS
         timeout_sec = int(worker.get("timeout_sec") or swarm["timeout_sec"])
+        worker_idle = rds_harness.rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if timeout_sec == 300 else timeout_sec
         req_harness = str(worker.get("harness") or swarm.get("default_harness") or "pi").strip().lower()
         fallback_chain: list[str] = []
         fallback_pairs: list[tuple[str, str]] = []
@@ -195,7 +196,8 @@ def run_worker_once(
                 model=eff_model,
                 tools=tools,
                 write_enabled=eff_write,
-                timeout=timeout_sec,
+                timeout=0,
+                idle_timeout=worker_idle,
                 session_dir=session_dir,
                 role=worker_name,
                 on_spawn=_on_spawn,
@@ -218,7 +220,8 @@ def run_worker_once(
                 model=eff_model,
                 tools=tools,
                 write_enabled=eff_write,
-                timeout=timeout_sec,
+                timeout=0,
+                idle_timeout=worker_idle,
                 session_dir=session_dir,
                 role=worker_name,
                 on_spawn=_on_spawn,
@@ -286,7 +289,8 @@ def run_worker_once(
                     model=actual_model,
                     tools=tools,
                     write_enabled=eff_write,
-                    timeout=timeout_sec,
+                    timeout=0,
+                    idle_timeout=worker_idle,
                     session_dir=session_dir,
                     role=worker_name,
                     on_spawn=_on_spawn,

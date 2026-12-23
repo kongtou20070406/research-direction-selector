@@ -172,22 +172,28 @@ def test_dispatch_worker_readonly_tolerates_parallel_dirty_tree_while_write_refu
 
 
 def test_defaults_cli_forwarding_and_openai_http_zero_timeout(tmp_path, monkeypatch):
-    assert rds_profile.DEFAULT_EXEC_TIMEOUT == 1800
+    assert rds_profile.DEFAULT_EXEC_TIMEOUT == 0
     assert rds_profile.DEFAULT_IDLE_TIMEOUT == 300
 
-    # Deep-reasoning models (e.g. o3-pro, deepseek-reasoner, claude-opus-4) must not be sniped at 300s silent CoT,
-    # and explicit `--timeout 0` with default idle_timeout must disable silent kill cleanly.
+    # Deep-reasoning models (e.g. o3-pro, gpt-6.3-astra, deepseek-reasoner, claude-opus-4) and high/xhigh effort
+    # keep active silence watchdogs even when wall-clock `timeout=0` (unlimited while streaming).
+    # Only explicit `idle_timeout=0` (or None) disables the silence watchdog.
     import rds_exec
     assert rds_exec.is_deep_reasoning_model("openai/o3-pro") is True
+    assert rds_exec.is_deep_reasoning_model("codex/gpt-6.3-astra") is True
     assert rds_exec.is_deep_reasoning_model("deepseek/deepseek-reasoner") is True
     assert rds_exec.is_deep_reasoning_model("anthropic/claude-opus-4") is True
     assert rds_exec.is_deep_reasoning_model("openai/gpt-5-mini") is False
     assert rds_exec.effective_idle_timeout("openai/o3-pro", 300, 1800) == 1800.0
     assert rds_exec.effective_idle_timeout("openai/o3-pro", 300, 600) == 900.0
-    assert rds_exec.effective_idle_timeout("openai/o3-pro", 300, 0) is None
-    assert rds_exec.effective_idle_timeout("openai/gpt-5-mini", 300, 0) is None
+    assert rds_exec.effective_idle_timeout("openai/o3-pro", 300, 0) == 900.0
+    assert rds_exec.effective_idle_timeout("codex/gpt-6.3-astra", rds_exec.UNSET_IDLE_TIMEOUT, 0) == 900.0
+    assert rds_exec.effective_idle_timeout("openai/gpt-5-mini", rds_exec.UNSET_IDLE_TIMEOUT, 0, effort="high") == 900.0
+    assert rds_exec.effective_idle_timeout("openai/gpt-5-mini", 300, 0) == 300.0
     assert rds_exec.effective_idle_timeout("openai/gpt-5-mini", 300, 1800) == 300.0
     assert rds_exec.effective_idle_timeout("openai/o3-pro", 120, 0) == 120.0
+    assert rds_exec.effective_idle_timeout("openai/o3-pro", 0, 0) is None
+    assert rds_exec.effective_idle_timeout("openai/gpt-5-mini", 0, 0) is None
 
     # Verify openai-http converts timeout=0 to idle_timeout instead of passing 0s socket timeout.
     seen_timeouts: list[float | int | None] = []
@@ -225,3 +231,95 @@ def test_defaults_cli_forwarding_and_openai_http_zero_timeout(tmp_path, monkeypa
     assert "--timeout" in captured_argv and captured_argv[captured_argv.index("--timeout") + 1] == "0"
     assert "--idle-timeout" in captured_argv and captured_argv[captured_argv.index("--idle-timeout") + 1] == "120"
     assert "--allow-dirty" in captured_argv
+
+
+def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output(tmp_path, monkeypatch):
+    pw_dir = str(ROOT / "skills" / "paper-write" / "scripts")
+    if pw_dir not in sys.path:
+        sys.path.insert(0, pw_dir)
+    import rds_harness
+    import review_panel
+
+    # 1. review_panel CLI --mode reader no longer clamps timeout to 360s; defaults to 0 (streaming) and forwards --idle-timeout
+    seen_reader_kw: list[dict] = []
+
+    def _fake_run_reader(target, **kw):
+        seen_reader_kw.append(dict(kw))
+        return {"mode": "reader", "ok": True, "stall_count": 0, "blocking_count": 0, "front": {"ok": True}, "body": {"ok": True}, "stalls": []}
+
+    monkeypatch.setattr(review_panel, "run_reader", _fake_run_reader)
+    tex = tmp_path / "main.tex"
+    tex.write_text("\\documentclass{article}\\begin{document}Hi.\\end{document}\n", encoding="utf-8")
+
+    assert review_panel.main([str(tex), "--mode", "reader", "--out-dir", str(tmp_path / "o1")]) == 0
+    assert seen_reader_kw[-1]["timeout"] == 0
+    assert seen_reader_kw[-1]["idle_timeout"] is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT
+
+    assert review_panel.main([str(tex), "--mode", "reader", "--timeout", "1200", "--idle-timeout", "420", "--out-dir", str(tmp_path / "o2")]) == 0
+    assert seen_reader_kw[-1]["timeout"] == 1200
+    assert seen_reader_kw[-1]["idle_timeout"] == 420
+
+    # 2. End-to-end review_panel._call_reviewer_ex keeps actively streaming subprocess alive beyond idle window (timeout=0)
+    streamer = (
+        "from pathlib import Path; import sys, time\n"
+        "for i in range(7):\n"
+        "    print(f'reasoning-step-{i}', file=sys.stderr, flush=True)\n"
+        "    time.sleep(0.12)\n"
+        "Path(sys.argv[1]).write_text('{\"ok\": true}', encoding='utf-8')\n"
+    )
+    out_f = tmp_path / "rev_out.json"
+    monkeypatch.setattr(rds_profile, "detect_provider_backend", lambda *a, **k: "codex")
+    monkeypatch.setattr(
+        rds_profile,
+        "build_codex_exec_cmd",
+        lambda **kw: [*_py_cmd(streamer), str(kw["out_file"])],
+    )
+    ok_s, text_s, _ = review_panel._call_reviewer_ex(
+        "read paper",
+        cwd=tmp_path,
+        model="codex/gpt-6.3-astra",
+        effort="high",
+        out_file=out_f,
+        timeout=0,
+        idle_timeout=0.45,
+        runner=None,
+    )
+    assert ok_s is True and '"ok": true' in text_s
+
+    # 3. rds_harness._exec_cmd uses streaming watchdog (active output survives; silent hang raises IdleTimeoutExpired)
+    spawned_pids: list[int] = []
+    h_stream = (
+        "import json, sys, time\n"
+        "for i in range(7):\n"
+        "    print(f'working-{i}', file=sys.stderr, flush=True)\n"
+        "    time.sleep(0.12)\n"
+        "print(json.dumps({'type': 'message', 'text': 'STREAM_DONE'}), flush=True)\n"
+    )
+    r_ok = rds_harness._exec_cmd(
+        _py_cmd(h_stream),
+        harness="codex",
+        prompt="",
+        use_stdin=False,
+        cwd=tmp_path,
+        model="codex/gpt-6.3-astra",
+        role="worker",
+        timeout=0,
+        idle_timeout=0.45,
+        on_spawn=spawned_pids.append,
+    )
+    assert r_ok["ok"] is True and "STREAM_DONE" in r_ok["text"] and len(spawned_pids) == 1
+
+    h_hang = "import time\ntime.sleep(20)\n"
+    r_hang = rds_harness._exec_cmd(
+        _py_cmd(h_hang),
+        harness="codex",
+        prompt="",
+        use_stdin=False,
+        cwd=tmp_path,
+        model="codex/gpt-6.3-astra",
+        role="worker",
+        timeout=0,
+        idle_timeout=0.35,
+    )
+    assert r_hang["ok"] is False and r_hang["returncode"] == 124 and "IdleTimeoutExpired" in str(r_hang["error"])
+

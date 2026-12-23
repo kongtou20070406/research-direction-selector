@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+_UNSET_IDLE = object()
+
 
 def run_pitch_impl(
     panel: Any,
@@ -18,13 +20,15 @@ def run_pitch_impl(
     venue: str,
     model: str,
     effort: str,
-    timeout: int,
+    timeout: int = 0,
+    idle_timeout: Any = _UNSET_IDLE,
     image: Path | None = None,
     author_claim: str = "",
     archetype: str = "auto",
     runner=None,
     dry_run: bool = False,
 ) -> dict:
+    eff_idle = panel.rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if idle_timeout is _UNSET_IDLE else idle_timeout
     out_dir.mkdir(parents=True, exist_ok=True)
     with panel.rds_profile.isolated_temp_dir("rds_iso_pitch_") as iso_dir:
         manifest = panel.prepare_blank_bundle(target, out_dir=iso_dir, dpi=72, allow_blueprint=True)
@@ -50,7 +54,7 @@ def run_pitch_impl(
             )
         ok, raw = panel._call_reviewer(
             prompt, cwd=iso_dir, model=model, effort=effort,
-            out_file=out_dir / "pitch_raw.json", timeout=timeout, runner=runner,
+            out_file=out_dir / "pitch_raw.json", timeout=timeout, idle_timeout=eff_idle, runner=runner,
         )
     parsed = panel.extract_json_payload(raw) if ok else None
     if ok:
@@ -88,11 +92,13 @@ def run_compare_impl(
     adaptive: bool = True,
     seed: int = 42,
     focus: str = "",
-    timeout: int = 600,
+    timeout: int = 0,
+    idle_timeout: Any = _UNSET_IDLE,
     runner=None,
     dry_run: bool = False,
     single_file: bool = False,
 ) -> dict:
+    eff_idle = panel.rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if idle_timeout is _UNSET_IDLE else idle_timeout
     out_dir.mkdir(parents=True, exist_ok=True)
     cand_res = panel.resolve_paper_root_target(candidate.expanduser().resolve(strict=True), single_file=single_file)
     base_res = panel.resolve_paper_root_target(baseline.expanduser().resolve(strict=True), single_file=single_file)
@@ -150,7 +156,7 @@ def run_compare_impl(
                 return
             ok, raw = panel._call_reviewer(
                 prompt, cwd=rdir, model=model, effort=effort,
-                out_file=out_dir / f"cmp_{idx}.json", timeout=timeout, runner=runner,
+                out_file=out_dir / f"cmp_{idx}.json", timeout=timeout, idle_timeout=eff_idle, runner=runner,
             )
             parsed = panel.extract_json_payload(raw) if ok else None
             if not parsed:
@@ -244,11 +250,13 @@ def run_code_audit_impl(
     venue: str = "ICML",
     model: str = "",
     effort: str = "high",
-    timeout: int = 600,
+    timeout: int = 0,
+    idle_timeout: Any = _UNSET_IDLE,
     runner=None,
     dry_run: bool = False,
 ) -> dict:
     """Isolated blind audit (or incremental --recheck) of experiment code + results."""
+    eff_idle = panel.rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if idle_timeout is _UNSET_IDLE else idle_timeout
     out_dir.mkdir(parents=True, exist_ok=True)
     primary = (
         panel.rds_profile.role_model(model, skill="paper-write")
@@ -424,7 +432,7 @@ def run_code_audit_impl(
             )
         ok, raw, actual_mdl = panel._call_reviewer_ex(
             prompt, cwd=iso_dir, model=primary, effort=effort,
-            out_file=out_dir / "code_audit_raw.json", timeout=timeout, runner=runner,
+            out_file=out_dir / "code_audit_raw.json", timeout=timeout, idle_timeout=eff_idle, runner=runner,
         )
 
     parsed = panel.extract_json_payload(raw) if ok else None
@@ -466,13 +474,15 @@ def run_closeread_impl(
     focus: str = "",
     pdf_path: Path | None = None,
     max_chunk_chars: int = 40_000,
-    timeout: int = 600,
+    timeout: int = 0,
+    idle_timeout: Any = _UNSET_IDLE,
     runner=None,
     dry_run: bool = False,
     audit_summary: str | Path | None = None,
     single_file: bool = False,
 ) -> dict[str, Any]:
     """Run automated section-by-section hostile close-read with 0 truncation, cross-section manifest & no 5-item cap."""
+    eff_idle = panel.rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if idle_timeout is _UNSET_IDLE else idle_timeout
     out_dir.mkdir(parents=True, exist_ok=True)
     if max_chunk_chars < 256:
         raise ValueError(f"max_chunk_chars must be >= 256 (got {max_chunk_chars})")
@@ -541,7 +551,8 @@ def run_closeread_impl(
         for c, prompt in zip(chunks, prompts):
             ok, parsed, raw, actual_mdl, diag = panel._call_reviewer_json(
                 prompt, cwd=iso_dir, model=primary, effort=effort,
-                out_file=out_dir / f"closeread_s{c['index']:02d}.json", timeout=timeout, runner=runner,
+                out_file=out_dir / f"closeread_s{c['index']:02d}.json",
+                timeout=timeout, idle_timeout=eff_idle, runner=runner,
             )
             raw_defs = parsed.get("defects") if isinstance(parsed, dict) else None
             v_obj = parsed.get("verdict") if isinstance(parsed, dict) else None

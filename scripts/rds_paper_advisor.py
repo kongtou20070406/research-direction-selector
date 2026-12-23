@@ -49,7 +49,7 @@ _MAX_PDF_BYTES = 50 * 1024 * 1024
 _MAX_PDF_PAGES = 60
 _SINGLETON_FLAGS = frozenset({
     "--mode", "--out-dir", "--prior-summary", "--audit-summary", "--model", "--cross-model",
-    "--timeout", "--venue", "--effort", "--pdf", "--focus",
+    "--timeout", "--idle-timeout", "--venue", "--effort", "--pdf", "--focus",
 })
 _SENSITIVE_KEY_RE = re.compile(r"(?:^|[_-])(api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key|auth)$", re.I)
 _EXTRA_SECRET_RE = re.compile(
@@ -723,7 +723,8 @@ def run_advisor(
     prior_summary: Path | None = None,
     pdf_path: Path | None = None,
     audit_summary: str | Path | None = None,
-    timeout: int = 600,
+    timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
     runner=None,
     dry_run: bool = False,
     single_file: bool = False,
@@ -785,7 +786,8 @@ def run_advisor(
             slot_dir = iso_dir / f"slot_{slot_name}"
             shutil.copytree(base_dir, slot_dir)
             ok, parsed, raw, actual_mdl, diag = rp._call_reviewer_json(
-                prompt, cwd=slot_dir, model=mdl, effort=effort, out_file=out_dir / f"advisor_{slot_name}.json", timeout=timeout, runner=runner,
+                prompt, cwd=slot_dir, model=mdl, effort=effort, out_file=out_dir / f"advisor_{slot_name}.json",
+                timeout=timeout, idle_timeout=idle_timeout, runner=runner,
             )
             if ok and parsed is not None:
                 v_ok, cleaned, v_err = validate_advisor_payload(parsed)
@@ -870,7 +872,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prior-summary", type=Path, default=None)
     ap.add_argument("--pdf", type=Path, default=None)
     ap.add_argument("--audit-summary", type=Path, default=None)
-    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--timeout", type=int, default=rds_profile.DEFAULT_EXEC_TIMEOUT)
+    ap.add_argument("--idle-timeout", type=int, default=None)
     ap.add_argument("--single-file", action="store_true")
     ap.add_argument("--compact", action="store_true")
     ap.add_argument("--dry-run", "--prepare-only", dest="dry_run", action="store_true")
@@ -888,7 +891,9 @@ def main(argv: list[str] | None = None) -> int:
             cross_family=bool(args.cross_family), single_model=bool(args.single_model),
             cross_model=args.cross_model, effort=args.effort, focus=args.focus,
             prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary,
-            timeout=args.timeout, dry_run=args.dry_run, single_file=args.single_file,
+            timeout=args.timeout,
+            idle_timeout=(rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if args.idle_timeout is None else args.idle_timeout),
+            dry_run=args.dry_run, single_file=args.single_file,
         )
     except (ValueError, OSError) as exc:
         print(f"rds review --mode advisor: {exc}", file=sys.stderr)
@@ -955,7 +960,7 @@ def validate_reader_payload(parsed: Any, *, stage: str = "front") -> tuple[bool,
         stalls.append({"stage": st, "order": int(it.get("order") or idx), "location": str(it.get("location") or st).strip(), "check": chk, "severity": sev, "quote": str(it.get("quote") or "").strip(), "human_question": hq, "plain_fix": str(it.get("plain_fix") or "").strip()})
     return True, {"stage": st, "verdict": vobj, "stalls": stalls}, ""
 
-def run_reader_impl(rp_mod: Any, target: Path, *, out_dir: Path, model: str = "", effort: str = "high", focus: str = "", pdf_path: Path | None = None, timeout: int = 360, runner=None, dry_run: bool = False, single_file: bool = False, max_main_pages: int = 9) -> dict[str, Any]:
+def run_reader_impl(rp_mod: Any, target: Path, *, out_dir: Path, model: str = "", effort: str = "high", focus: str = "", pdf_path: Path | None = None, timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT, idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT, runner=None, dry_run: bool = False, single_file: bool = False, max_main_pages: int = 9) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True); target = rp_mod.resolve_paper_root_target(target, single_file=single_file)
     eff_model = rp_mod.rds_profile.role_model(model, skill="paper-write") if model else (rp_mod.rds_profile.role_model("cross-family-reviewer", skill="paper-write") or rp_mod.rds_profile.role_model("independent-reviewer", skill="paper-write"))
     with rp_mod.rds_profile.isolated_temp_dir("rds_iso_reader_") as iso_dir:
@@ -973,7 +978,7 @@ def run_reader_impl(rp_mod: Any, target: Path, *, out_dir: Path, model: str = ""
             res = {**base, "dry_run": True, "ok": True, "stall_count": 0, "blocking_count": 0, **{st: {"ok": True, "chars": stage_cfg[st]["chars"], "pages": stage_cfg[st]["pages"], "prompt_chars": len(stage_cfg[st]["prompt"])} for st in ("front", "body")}, "stalls": []}
             (out_dir / "reader_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"); return res
         def _exec_stage(st: str) -> tuple[str, dict[str, Any]]:
-            cfg = stage_cfg[st]; ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(cfg["prompt"], cwd=cfg["cwd"], model=eff_model, effort=effort, out_file=out_dir / f"reader_{st}_raw.json", timeout=timeout, runner=runner)
+            cfg = stage_cfg[st]; ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(cfg["prompt"], cwd=cfg["cwd"], model=eff_model, effort=effort, out_file=out_dir / f"reader_{st}_raw.json", timeout=timeout, idle_timeout=idle_timeout, runner=runner)
             sok, clean, serr = validate_reader_payload(parsed, stage=st) if ok else (False, {}, diag or (raw or "reader call failed")[:240])
             return st, ({"ok": True, "chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl, "verdict": clean["verdict"], "stalls": clean["stalls"], **({"diagnostic": diag} if diag else {})} if (ok and sok) else {"ok": False, "chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl, "error": serr, "verdict": {}, "stalls": []})
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex: results = dict(ex.map(_exec_stage, ("front", "body")))
