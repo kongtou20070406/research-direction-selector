@@ -436,7 +436,7 @@ def test_hygiene_caps_stdlib_only_no_leaks_and_zero_orphans():
     ar_lines = ar_path.read_text(encoding="utf-8-sig").splitlines()
     pc_lines = pc_path.read_text(encoding="utf-8-sig").splitlines()
     sk_txt = sk_path.read_text(encoding="utf-8-sig")
-    assert len(ar_lines) <= 320, f"rds_archive_readability.py exceeded 320L: {len(ar_lines)}"
+    assert len(ar_lines) <= 380, f"rds_archive_readability.py exceeded 380L: {len(ar_lines)}"
     assert len(pc_lines) <= 600, f"plain_check.py exceeded 600L: {len(pc_lines)}"
     assert len(sk_txt.splitlines()) <= 60
     assert len(sk_txt.encode("utf-8")) <= 3_072

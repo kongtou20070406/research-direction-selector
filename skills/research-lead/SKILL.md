@@ -20,10 +20,10 @@ description: Direct main-session project supervision, concise plain-language pro
 - **Borrow first**: Keep standard ML terms verbatim (`T1/T6`, `linear probe`, `affine head`, `Coda`, `FP32`); put the main finding in the main clause.
 - **Audit**: Run `rds plain --mode chat|prose|archive [--json] [file]` (`plain_check.py`) for chat, prose/ARR, and archive readability checks.
 
-## 3. Human-Readable Archive Contract
+## 3. Human-Readable Archive Contract (3-Audience Split)
 
-- **Machine vs. human split**: Keep machine state, raw logs, tracebacks, and JSON telemetry in `.rds/*.json` (CLI is for AI, not humans).
-- **Human `.md` standard**: Notes, memos, `STATUS.md`, `NOTEBOOK.md`, `DECISIONS.md`, handoffs, and Obsidian notes MUST open with a 3-line verdict, use plain human names + `<=5`-row tables, zero CLI/log sludge, and silently pass `rds plain --mode archive <file>`.
+- **AI-facing state**: Keep logs, tracebacks, `.rds/*.json`, `STATUS.md`, `NOTEBOOK.md`, and auto-dashboards compact for AI.
+- **Human & dual-read notes**: Memos & `DECISIONS.md` open with a 3-line verdict, `<=5`-row tables, zero CLI/log sludge (`rds plain --mode archive`); handoffs use 4-column `handoff-check`. Theory notes use Top Intuition / Middle Exact Premises / Bottom AI Anchors (top-only audit).
 
 ## Read on Demand
 

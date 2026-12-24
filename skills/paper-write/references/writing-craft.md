@@ -12,7 +12,7 @@ Insight-led papers for zero-background readers. **Every claim must be supported;
 ## 2. Academic Voice & L5->L1 Experience Contract
 
 - **L5->L1 Generative Rhythm**: `L5` 4-Beat Funnel -> `L4` Insight Loop -> `L3` Entity Bridge + Concrete Closure (cut bare `This/It`, `Moreover,` stacks, hollow endings) -> `L2` Crisp `<=16w` Anchor + Burstiness (break 20–34w runs & `, demonstrating` tails) -> `L1` Concrete Subject + Active Verb (cut nominalization/passive stacks & `facilitates/leverages`).
-- **Evidence-calibrated force**: Tension via constraints/counterexamples (no blog/lab logs, reveals, Q&A `<=1`, 20-num/100w readbacks). Discourse is Axis 1; `HoloCadence-1D` is Axis 2 (advisory, never blind score-chasing).
+- **Evidence-calibrated force**: Tension via constraints/counterexamples (no blog/lab logs, reveals, Q&A `<=1`, 20-num/100w readbacks). `HoloCadence-1D` is advisory (never chase scores).
 - Plain verbs & field terms; cut jargon, antitheses, uncited `"commonly assumed"` claims. When a verified fact has a non-obvious consequence, state it explicitly and give the inference that licenses it.
 - **Readable technical exposition**: Plain prose before equations; define symbols at first use; version pins/code tokens in setup.
 
@@ -33,9 +33,9 @@ Insight-led papers for zero-background readers. **Every claim must be supported;
 
 - **Figures**: One role (`motivation|mechanism|evidence|boundary|reference`); captions `<=120w` main / `<=60w` secondary (`<=3` parens), no `BEST`/`=Oracle`.
 - **Audit vs. Prose**: 3-seed grids, `↑`/`↓`, `n`, 95% CIs, worst seeds in Tables/Appendix (1 question/table); prose gives conclusions & boundaries.
-- **Easy-Read ZH PDF**: Sole EN `.tex` (`rds bilingual <dir> --export-pending p.md` -> `--apply-zh p.md` -> `rds bilingual <dir>`); keep ML terms EN (`oracle`, `token`, `logits`, `backbone`, `rollout`, `KV cache`, `RoPE`).
+- **Easy-Read ZH PDF**: Sole EN `.tex` (`rds bilingual <dir>`); keep ML terms EN (`oracle`, `token`, `logits`, `KV cache`, `RoPE`).
 
 ## Calm Revision Discipline
 
-- **Zero paperwork, human delete approval & native-language 1-sentence/para plan**: Humans never fill forms—just `<=30s` sign-off on AI-proposed native-language 1-sentence/para §1 beats, and **never silently delete sentences** (list Keep/Relocate/Delete for human approval). AI runs `rds issues ingest`, `rds behavior`, 2-pass challenger -> `review_stanford.md`.
-- **Table-first remediation, Page-1 firewall & whole-paragraph rewrite**: Evict complexity/norms/rebuttals to §2/§4/Tables/Appendix; squeeze: `Relocate -> Cut duplicates -> Merge setup -> Word-squeeze LAST`. Rewrite via `rds brief --paper`, verify (`rds verify`, `polish-check`, PNG, single-section close-read); drop lone single-subsections & 1–3 word widow lines ([gates-and-freeze.md](gates-and-freeze.md)).
+- **Zero paperwork, exemplars & delete gate**: `<=30s` sign-off on native-language 1-sentence/para §1 beats; read 2 section-matched exemplars, pin an **Identity + Killing-Evidence Lock**, and **never silently delete sentences** (Keep/Relocate/Delete first).
+- **Table-first remediation, Page-1 firewall & whole-paragraph rewrite**: Draft unconstrained, then A/B/C cuts (`Relocate -> Cut duplicates -> Merge setup -> Word-squeeze LAST`); evict defenses to §2/§4/Tables/Appendix; rewrite via `rds brief --paper`; single-section close-read; drop lone single-subsections & 1–3 word widow lines ([gates-and-freeze.md](gates-and-freeze.md)).

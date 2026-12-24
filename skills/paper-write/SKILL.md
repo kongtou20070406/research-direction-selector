@@ -12,7 +12,7 @@ Write insight-led papers for zero-background readers grounded in **evidence inte
 Classify drafts ([method-story-guide.md](references/method-story-guide.md)):
 - **Track 1 (Method/Evidence)**: Missing controls/inference -> freeze LaTeX, fix mechanism, clear `--tier method`.
 - **Track 2 (Structure)**: Fragmented narrative -> rebuild silent `blueprint.md` from `RESULTS.json`, rewrite, clear `--tier novelty`.
-- **Track 3 (Polish)**: Method & structure `>=4.5/6.0` -> max 2 rounds `--tier exposition` + `--compare <baseline>`.
+- **Track 3 (Polish)**: Method & structure clear (or `>=4.5/6.0` via `--scored`) -> max 2 rounds `--tier exposition` + `--compare <baseline>`.
 Never alter objective, data protocol, or budget without approval.
 
 ## Daily Loop (Zero Paperwork · CLI is for AI only)

@@ -305,6 +305,7 @@ def _cmd_sync(rest: list[str] | None = None) -> int:
         return 0
     sync_mod = _load_script("sync_skills")
     sync_mod.auto_upgrade_local_profile()
+    sync_mod.sync_commands_cli()
     if shutil.which("magpie"):
         subprocess.run(["magpie", "library", "sync"], check=False)
     else:

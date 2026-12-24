@@ -257,6 +257,8 @@ def match_skills(
         for sr in (cfg.get("subroutes") or []):
             if not isinstance(sr, dict) or (sr.get("require_skill") and not matched_kws):
                 continue
+            if sr.get("exclude") and match_trigger_patterns(sr.get("exclude"), text):
+                continue
             if sr.get("state_trigger") and not _state_predicate_matches(str(sr.get("state_trigger")), cwd):
                 continue
             if cooldown_state is not None:

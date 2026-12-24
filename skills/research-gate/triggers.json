@@ -11,7 +11,7 @@
     "消融.{0,4}(?:基线|baseline)", "训练脚本",
     "\\btf32\\b", "\\bfp32\\b", "\\bbf16\\b", "\\bfp16\\b", "\\bamp\\b", "混合精度",
     "续训", "resume\\.pth", "\\bddp\\b", "\\btorchrun\\b", "多卡",
-    "单测", "回归测试", "(?:重)?跑测试", "重新打包", "打包.{0,4}压缩包", "压缩包",
+    "单测", "回归测试", "(?:重)?跑测试", "重新打包", "打包.{0,4}压缩包", "(?:代码|实验|投稿)压缩包",
     "跳出复盘", "研究树", "research\\s+program", "program\\.json", "拆\\s*goal", "自动拆解",
     "(?:旧项目|迁移|升级).{0,8}(?:接入|新版本|rds)", "run_spec", "理论下界", "效率门",
     "(?:实验|阶段|窗口).{0,4}交接", "交接给新窗口", "新窗口交接", "换窗口", "\\bhandoff\\b",
@@ -59,7 +59,7 @@
         "完整.{0,10}展示.{0,16}(?:方法|架构|流程)"
       ],
       "ref": "references/handoff-archive.md#session-handoff-and-white-box-walkthrough",
-      "then": "Present full Model + Training + Inference Mermaid diagram (tensor shapes/grad cuts) + plain walkthrough instead of diffs alone, and emit a self-contained 5-part handoff prompt.",
+      "then": "Present full Model + Training + Inference Mermaid diagram (tensor shapes/grad cuts) + plain walkthrough, and emit a self-contained 4-column anti-fossilization handoff (`rds program handoff-check`).",
       "cooldown_turns": 3
     },
     {

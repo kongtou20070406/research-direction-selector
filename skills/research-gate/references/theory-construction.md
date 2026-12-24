@@ -26,3 +26,12 @@ On-demand strategy reference for inventing mathematical objects, unifying empiri
 
 1. **Periodic reality check:** In empirical ML/AI theory, avoid running many consecutive ungrounded theory rounds without returning to exact numerical checks, zero-training probes, or real-checkpoint measurements to prune branches before baroque drift sets in. For pure mathematics without computable instances, substitute independent adversarial proof audits or exact symbolic checks.
 2. **One-page compounding ledger:** Keep a single concise ledger in the theory directory with three lists: (a) surviving load-bearing theorems and exact hypotheses, (b) falsified conjectures with minimal counterexamples (preventing resurrection), and (c) the single next unresolved problem. Compound new results onto existing invariants rather than inventing parallel vocabularies each round.
+
+## 5. Dual-Read Theory Note (Human + AI Single Source)
+
+Obsidian and repository theory notes serve **both** the researcher and future AI sessions—structure them in three vertical layers so neither audience loses what it needs:
+
+1. **Top — Human Intuition (half-screen, fast decisions):** Status badge (`Proved` / `Strong Numerical Support` / `Open Conjecture` / `Falsified`), a one-sentence structural/physical picture in plain language (zero undefined symbols), plus one **minimal positive example**, one **minimal counterexample**, and **"What this does NOT prove"**.
+2. **Middle — Shared Exact Skeleton (human checks boundaries; AI inherits exact truth):** Explicit assumptions table (dimensions, fixed vs. input-dependent controls, norms, distributions) and 1–2 load-bearing equations or theorem statements with exact quantifiers (no intermediate algebra walls).
+3. **Bottom — AI Continuation Anchors (human may skip; AI reads before extending):** Lemma dependency chain, exact verification script / Z3 / Lean paths (and active `sorry` or counterexample witness), plus a 1-line-per-entry **Dead Ends / Falsified Paths** log preventing fresh sessions from repeating disproved routes.
+   *(Only the Top human-intuition block is audited by `rds plain --mode archive`; Middle/Bottom exact notation and script anchors are automatically exempt.)*
