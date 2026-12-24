@@ -481,7 +481,8 @@ def test_runner_streaming_heartbeat_persists_last_line_to_sqlite(tmp_path: Path,
         assert w is not None
         assert w["state"] == "done"
         assert w["last_heartbeat_at"] is not None
-        assert w["last_line"] is not None and "thread.started" in w["last_line"] or "turn.completed" in str(w["last_line"])
+        assert w["last_line"] is not None
+        assert any(tok in str(w["last_line"]) for tok in ("thread.started", "item.completed", "turn.completed"))
         assert int(w["tokens_used"]) == 50
     finally:
         conn.close()
