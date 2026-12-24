@@ -248,3 +248,45 @@ def test_formative_no_score_review_cli_default_and_charter_caps(tmp_path: Path, 
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= 1_000, f"{rel} exceeded 1000L: {len(lines)}"
         assert [i + 1 for i, ln in enumerate(lines) if len(ln) > 180] == [], f"{rel} has >180-char lines"
+
+
+def test_ai_single_shot_ingest_atomicity_dedupe_and_silent_reflex(tmp_path: Path, capsys) -> None:
+    main_tex = _make_paper(tmp_path, body="This expands the low-rank physical subspace during pretraining.")
+    pdir = main_tex.parent
+    batch_file = tmp_path / "turn_batch.json"
+    batch_payload = {
+        "locks": [{"target": "title", "rule": "Keep title verbatim", "exact": "Anisotropic Elliptical Attention for Retinal Scans"}],
+        "issues": [{"summary": "Ban isotropic circular strawman", "kind": "framing", "family_key": "iso_ban", "forbid": [r"\bisotropic\s+circular\b"]}],
+        "claims": [{"prop": "Expands low-rank physical subspace during pretraining", "scope": "Reacher", "condition": "during pretraining", "grounding": "G3"}],
+        "voice_anchors": [{"before": "A limitation is...", "after": "We pinpoint the exact boundary...", "note": "Positive boundary"}],
+    }
+    batch_file.write_text(json.dumps(batch_payload), encoding="utf-8")
+
+    # 1. Single-shot atomic ingest via CLI `--file`
+    assert rds_cli.main(["issues", "ingest", str(pdir), "--file", str(batch_file), "--json"]) == 0
+    r1 = json.loads(capsys.readouterr().out)
+    assert r1["ok"] is True and r1["added"] == {"locks": ["LOCK-001"], "issues": ["ISS-001"], "claims": ["CLM-001"], "voice_anchors": ["VA-001"]}
+
+    # 2. Repeat ingest is idempotent (no duplicate LOCK/CLM/VA)
+    assert rds_cli.main(["issues", "ingest", str(pdir), "--file", str(batch_file), "--json"]) == 0
+    r2 = json.loads(capsys.readouterr().out)
+    assert r2["skipped_duplicates"] >= 3 and r2["added"]["locks"] == [] and r2["added"]["claims"] == []
+
+    # 3. Atomic fail-closed: bad regex on item 2 leaves disk untouched (ZERO partial writes!)
+    before_bytes = (pdir / ".rds" / "issue_ledger.json").read_bytes()
+    bad_file = tmp_path / "bad_batch.json"
+    bad_file.write_text(
+        json.dumps({
+            "locks": [{"target": "figure", "rule": "Keep Fig 1"}],
+            "issues": [{"summary": "Bad regex", "forbid": ["[unclosed"]}],
+        }),
+        encoding="utf-8",
+    )
+    assert rds_cli.main(["issues", "ingest", str(pdir), "--file", str(bad_file)]) == 2
+    assert (pdir / ".rds" / "issue_ledger.json").read_bytes() == before_bytes
+
+    # 4. AI reflex rules present in SKILL.md & triggers.json
+    sk = (ROOT / "skills" / "paper-write" / "SKILL.md").read_text(encoding="utf-8")
+    tr = (ROOT / "skills" / "paper-write" / "triggers.json").read_text(encoding="utf-8")
+    assert "rds issues ingest" in sk and "CLI is for AI only" in sk
+    assert "rds issues ingest" in tr and "plain outline/claim table" in tr

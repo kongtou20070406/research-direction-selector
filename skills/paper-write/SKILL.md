@@ -18,7 +18,7 @@ Never alter objective, data protocol, or budget without approval.
 ## Daily Revision Loop & Pipeline
 
 - **Stage 0**: 1-page `blueprint.md` + `rds brief --init-basis <dir>` (2-paper caliper & provenance) + `rds pitch`; get sign-off first.
-- **Daily Loop (`SNAPSHOT -> AUDIT -> PLAN -> REWRITE -> CHECK -> DELIVER`)**: `rds issues` (ledger, locks, frozen claims, voice anchors) + `rds review <dir> --mode outline|reader --compact` (30s reverse outline + claim-evidence + section audit) -> `rds brief --paper` rewrite -> `rds verify` (auto-runs `issues check`) + `polish-check` + `flash` page audit + 1 regression pass -> `rds bilingual` + `rds revision-pdf`.
+- **Daily Loop (CLI is for AI only—never ask humans to run commands)**: On any human constraint ("keep title/Fig 1", banned phrasing, qualifier rule, approved phrasing), silently capture ALL items in 1 `rds issues ingest` call BEFORE editing `.tex` -> run `--mode outline|reader` silently and show a plain-language skeleton/claim table for 30s sign-off -> `rds brief --paper` rewrite -> `rds verify` + `polish-check` + `flash` page audit -> `rds bilingual` + `rds revision-pdf`.
 - **Pre-Submission**: `rds review --compact` (2-round stop -> `--mode freeze` or `--rollback tier1|tier2`; `closeread` for technical/symbol accuracy only), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`. Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand
