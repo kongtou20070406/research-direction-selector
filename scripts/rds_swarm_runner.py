@@ -107,6 +107,20 @@ def run_worker_once(
             conn.execute("COMMIT")
             return 1
 
+        gb = store.check_swarm_budget(conn, swarm_id)
+        if gb["exceeded"]:
+            conn.execute(
+                "UPDATE workers SET state = 'failed', pid = NULL, child_pid = NULL, error = ?, "
+                "finished_at = ?, updated_at = ? WHERE swarm_id = ? AND worker_name = ?",
+                (
+                    f"SWARM_BUDGET_EXCEEDED ({gb['tokens_used']}/{gb['global_token_budget']})",
+                    now, now, swarm_id, worker_name,
+                ),
+            )
+            store.bump_revision(conn, swarm_id, now=now)
+            conn.execute("COMMIT")
+            return 1
+
         tombstones = store.list_tombstones(conn, swarm_id, active_only=True)
         tomb_ids = [int(t["id"]) for t in tombstones]
         parent_names = json.loads(worker.get("parent_workers") or "[]")
@@ -118,9 +132,9 @@ def run_worker_once(
         a2a_pending = [m for m in a2a_candidates if int(m["id"]) in claimed_ids]
 
         conn.execute(
-            "UPDATE workers SET state = 'working', pid = ?, started_at = ?, tombstone_ids = ?, "
-            "pending_mentions = '[]', updated_at = ? WHERE swarm_id = ? AND worker_name = ?",
-            (os.getpid(), now, json.dumps(tomb_ids), now, swarm_id, worker_name),
+            "UPDATE workers SET state = 'working', pid = ?, started_at = ?, last_heartbeat_at = ?, "
+            "tombstone_ids = ?, pending_mentions = '[]', updated_at = ? WHERE swarm_id = ? AND worker_name = ?",
+            (os.getpid(), now, now, json.dumps(tomb_ids), now, swarm_id, worker_name),
         )
         conn.execute("COMMIT")
 
@@ -134,11 +148,37 @@ def run_worker_once(
             try:
                 c2 = store.connect(db_path)
                 try:
+                    ts = time.time()
                     c2.execute("BEGIN IMMEDIATE")
                     c2.execute(
-                        "UPDATE workers SET child_pid = ?, updated_at = ? WHERE swarm_id = ? AND worker_name = ? AND launch_id = ?",
-                        (int(child_pid), time.time(), swarm_id, worker_name, launch_id),
+                        "UPDATE workers SET child_pid = ?, last_heartbeat_at = ?, updated_at = ? "
+                        "WHERE swarm_id = ? AND worker_name = ? AND launch_id = ?",
+                        (int(child_pid), ts, ts, swarm_id, worker_name, launch_id),
                     )
+                    c2.execute("COMMIT")
+                finally:
+                    c2.close()
+            except Exception:
+                pass
+
+        def _on_activity(last_line: str) -> None:
+            try:
+                c2 = store.connect(db_path)
+                try:
+                    ts = time.time()
+                    c2.execute("BEGIN IMMEDIATE")
+                    if last_line:
+                        c2.execute(
+                            "UPDATE workers SET last_heartbeat_at = ?, last_line = ?, updated_at = ? "
+                            "WHERE swarm_id = ? AND worker_name = ? AND launch_id = ? AND state = 'working'",
+                            (ts, last_line[:160], ts, swarm_id, worker_name, launch_id),
+                        )
+                    else:
+                        c2.execute(
+                            "UPDATE workers SET last_heartbeat_at = ?, updated_at = ? "
+                            "WHERE swarm_id = ? AND worker_name = ? AND launch_id = ? AND state = 'working'",
+                            (ts, ts, swarm_id, worker_name, launch_id),
+                        )
                     c2.execute("COMMIT")
                 finally:
                     c2.close()
@@ -201,6 +241,7 @@ def run_worker_once(
                 session_dir=session_dir,
                 role=worker_name,
                 on_spawn=_on_spawn,
+                on_activity=_on_activity,
                 runner=runner,
             )
         else:
@@ -225,6 +266,7 @@ def run_worker_once(
                 session_dir=session_dir,
                 role=worker_name,
                 on_spawn=_on_spawn,
+                on_activity=_on_activity,
                 runner=runner,
                 fallback_harnesses=fallback_chain,
                 fallback_pairs=fallback_pairs,
@@ -263,6 +305,13 @@ def run_worker_once(
                         f"tokens_used={total_tokens} >= token_budget={token_budget}; rc={ver.get('returncode')} {str(ver.get('stderr_tail') or '')[:220]}",
                     )
                     break
+                gb_cap = int(swarm.get("global_token_budget") or 0)
+                if gb_cap > 0 and (store.swarm_tokens_used(conn, swarm_id) - prev_tokens + total_tokens) >= gb_cap:
+                    auto_tombstone = (
+                        "SWARM_BUDGET_EXCEEDED",
+                        f"swarm tokens reached global_token_budget={gb_cap}; rc={ver.get('returncode')}",
+                    )
+                    break
                 if not eff_sid:
                     break
                 rework_count += 1
@@ -294,6 +343,7 @@ def run_worker_once(
                     session_dir=session_dir,
                     role=worker_name,
                     on_spawn=_on_spawn,
+                    on_activity=_on_activity,
                     runner=runner,
                 )
                 res = res2
@@ -373,7 +423,7 @@ def run_worker_once(
             "gist = ?, artifact_paths = ?, context_refs_json = ?, last_output_path = ?, "
             "verifier_status = ?, verifier_returncode = ?, verifier_metric_json = ?, last_verifier_stderr = ?, "
             "tokens_used = ?, resume_count = ?, auto_rework_count = ?, elapsed_sec = ?, "
-            "returncode = ?, error = ?, finished_at = ?, updated_at = ? "
+            "returncode = ?, error = ?, last_heartbeat_at = ?, finished_at = ?, updated_at = ? "
             "WHERE swarm_id = ? AND worker_name = ?",
             (
                 final_state,
@@ -396,10 +446,27 @@ def run_worker_once(
                 err_msg,
                 end_ts,
                 end_ts,
+                end_ts,
                 swarm_id,
                 worker_name,
             ),
         )
+        post_budget = store.check_swarm_budget(conn, swarm_id)
+        if post_budget["exceeded"]:
+            cur_trip = conn.execute(
+                "UPDATE workers SET cancel_requested = 1, updated_at = ? "
+                "WHERE swarm_id = ? AND state IN ('working', 'waiting') AND cancel_requested = 0",
+                (end_ts, swarm_id),
+            )
+            if cur_trip.rowcount:
+                store.record_board_post(
+                    conn, swarm_id, author="system", kind="system",
+                    body=(
+                        f"SWARM_BUDGET_EXCEEDED ({post_budget['tokens_used']}/{post_budget['global_token_budget']}): "
+                        f"flagged {cur_trip.rowcount} active worker(s) for cancellation"
+                    ),
+                    now=end_ts,
+                )
         if auto_tombstone is not None:
             branch_key = str(cur.get("branch") or worker_name)
             store.record_tombstone(

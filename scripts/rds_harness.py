@@ -382,7 +382,7 @@ def _exec_cmd(
     cmd: list[str], *, harness: str, prompt: str, use_stdin: bool, cwd: Path, model: str, role: str,
     timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
     idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
-    effort: str = "", fallback_sid: str | None = None, on_spawn=None, runner=None,
+    effort: str = "", fallback_sid: str | None = None, on_spawn=None, on_activity=None, runner=None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -397,6 +397,7 @@ def _exec_cmd(
             eff_idle = rds_profile.rds_exec.effective_idle_timeout(
                 model, idle_timeout, timeout, explicit=(idle_timeout is not rds_profile.rds_exec.UNSET_IDLE_TIMEOUT), effort=effort
             )
+            act_kw = {"on_activity": on_activity} if on_activity is not None else {}
             proc = rds_profile.run_subprocess_with_watchdog(
                 cmd,
                 input_text=(prompt if use_stdin else ""),
@@ -409,6 +410,7 @@ def _exec_cmd(
                 errors="replace",
                 shell=False,
                 env=env,
+                **act_kw,
                 **win_kw,
             )
             stdout, stderr, rc = proc.stdout or "", proc.stderr or "", proc.returncode
@@ -439,7 +441,8 @@ def spawn(
     write_enabled: bool = False, timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
     idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
     session_dir: Path | None = None,
-    session_id: str = "", role: str = "worker", system_prompt: str = "", on_spawn=None, runner=None,
+    session_id: str = "", role: str = "worker", system_prompt: str = "",
+    on_spawn=None, on_activity=None, runner=None,
     fallback_harnesses: tuple[str, ...] | list[str] = (),
     fallback_pairs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (), which_fn=None,
 ) -> dict[str, Any]:
@@ -468,7 +471,8 @@ def spawn(
         )
         res = _exec_cmd(
             cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=h_model, role=role,
-            timeout=timeout, idle_timeout=idle_timeout, fallback_sid=alloc_sid, on_spawn=on_spawn, runner=runner,
+            timeout=timeout, idle_timeout=idle_timeout, fallback_sid=alloc_sid,
+            on_spawn=on_spawn, on_activity=on_activity, runner=runner,
         )
         u = res.get("token_usage") or {}
         for k in acc_usage:
@@ -500,7 +504,8 @@ def resume(
     tools: str = rt.READONLY_TOOLS, write_enabled: bool = False,
     timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
     idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
-    session_dir: Path | None = None, role: str = "worker", on_spawn=None, runner=None, which_fn=None,
+    session_dir: Path | None = None, role: str = "worker",
+    on_spawn=None, on_activity=None, runner=None, which_fn=None,
 ) -> dict[str, Any]:
     """Resume an existing coroutine in-place via native harness session ID."""
     h = (harness or "pi").strip().lower()
@@ -512,7 +517,7 @@ def resume(
     return _exec_cmd(
         cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=model, role=role,
         timeout=timeout, idle_timeout=idle_timeout, fallback_sid=validate_session_id(session_id),
-        on_spawn=on_spawn, runner=runner,
+        on_spawn=on_spawn, on_activity=on_activity, runner=runner,
     )
 
 

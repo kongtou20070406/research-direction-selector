@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS workers (
     suspend_on_finish INTEGER NOT NULL DEFAULT 0 CHECK (suspend_on_finish IN (0, 1)),
     last_verifier_stderr TEXT,
     last_output_path TEXT,
+    last_heartbeat_at REAL,
+    last_line TEXT,
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL,
@@ -87,6 +89,7 @@ CREATE TABLE IF NOT EXISTS swarms (
     max_workers INTEGER NOT NULL CHECK (max_workers > 0),
     default_max_depth INTEGER NOT NULL DEFAULT 3,
     default_token_budget INTEGER NOT NULL DEFAULT 0,
+    global_token_budget INTEGER NOT NULL DEFAULT 0,
     timeout_sec INTEGER NOT NULL CHECK (timeout_sec > 0),
     verify_cmd TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'finalized')),
@@ -155,6 +158,7 @@ _SWARM_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("default_harness", "TEXT NOT NULL DEFAULT 'pi'"),
     ("default_max_depth", "INTEGER NOT NULL DEFAULT 3"),
     ("default_token_budget", "INTEGER NOT NULL DEFAULT 0"),
+    ("global_token_budget", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -171,6 +175,8 @@ _WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("suspend_on_finish", "INTEGER NOT NULL DEFAULT 0"),
     ("last_verifier_stderr", "TEXT"),
     ("last_output_path", "TEXT"),
+    ("last_heartbeat_at", "REAL"),
+    ("last_line", "TEXT"),
 )
 
 _A2A_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -356,6 +362,8 @@ def worker_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "auto_rework_count": int(d.get("auto_rework_count") or 0),
         "suspend_on_finish": bool(int(d.get("suspend_on_finish") or 0)),
         "elapsed_sec": round(float(d.get("elapsed_sec") or 0.0), 3),
+        "last_heartbeat_at": float(d["last_heartbeat_at"]) if d.get("last_heartbeat_at") is not None else None,
+        "last_line": d.get("last_line"),
         "error": d.get("error"),
         "resume_count": int(d.get("resume_count") or 0),
     }
@@ -409,6 +417,29 @@ def counts_by_state(workers: list[dict[str, Any]]) -> dict[str, int]:
         if st in counts:
             counts[st] += 1
     return counts
+
+
+def swarm_tokens_used(conn: sqlite3.Connection, swarm_id: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(tokens_used), 0) AS total FROM workers WHERE swarm_id = ?",
+        (swarm_id,),
+    ).fetchone()
+    return int(row["total"]) if row else 0
+
+
+def check_swarm_budget(conn: sqlite3.Connection, swarm_id: str) -> dict[str, Any]:
+    sw = get_swarm(conn, swarm_id) or {}
+    cap = max(0, int(sw.get("global_token_budget") or 0))
+    used = swarm_tokens_used(conn, swarm_id)
+    ratio = (used / cap) if cap > 0 else 0.0
+    return {
+        "global_token_budget": cap,
+        "tokens_used": used,
+        "remaining": max(0, cap - used) if cap > 0 else None,
+        "ratio": round(ratio, 4),
+        "warning": bool(cap > 0 and ratio >= 0.8),
+        "exceeded": bool(cap > 0 and used >= cap),
+    }
 
 
 def get_swarm(conn: sqlite3.Connection, swarm_id: str) -> dict[str, Any] | None:

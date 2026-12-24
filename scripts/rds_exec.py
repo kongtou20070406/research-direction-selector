@@ -167,6 +167,8 @@ def run_subprocess_with_watchdog(
     poll_interval: float = 0.1,
     use_stdin: bool = True,
     on_spawn: Callable[[int], Any] | None = None,
+    on_activity: Callable[[str], Any] | None = None,
+    activity_interval: float = 2.0,
     **run_kwargs: Any,
 ) -> subprocess.CompletedProcess[str]:
     """Run a CLI subprocess with streaming stdout/stderr drain and an idle/stall watchdog."""
@@ -191,6 +193,8 @@ def run_subprocess_with_watchdog(
             pass
     start = time.monotonic()
     last_act = [start]
+    last_cb = [-1e9]
+    min_cb_gap = max(0.0, float(activity_interval))
     lock = threading.Lock()
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
@@ -198,6 +202,27 @@ def run_subprocess_with_watchdog(
     def _touch() -> None:
         with lock:
             last_act[0] = time.monotonic()
+
+    def _extract_last_line(chunk: bytes) -> str:
+        txt = chunk.decode(encoding, errors=errors)
+        for ln in reversed(txt.splitlines()):
+            s = " ".join(ln.split()).strip()
+            if s:
+                return s[:160]
+        return ""
+
+    def _notify_activity(line: str) -> None:
+        if on_activity is None:
+            return
+        now_m = time.monotonic()
+        with lock:
+            if (now_m - last_cb[0]) < min_cb_gap:
+                return
+            last_cb[0] = now_m
+        try:
+            on_activity(line)
+        except Exception:
+            pass
 
     def _writer() -> None:
         assert proc.stdin is not None
@@ -217,6 +242,8 @@ def run_subprocess_with_watchdog(
                     break
                 bucket.append(chunk)
                 _touch()
+                if on_activity is not None:
+                    _notify_activity(_extract_last_line(chunk))
         except OSError:
             pass
         finally:
@@ -248,6 +275,7 @@ def run_subprocess_with_watchdog(
                 if cur_hb != prev_hb:
                     prev_hb = cur_hb
                     _touch()
+                    _notify_activity("")
             with lock:
                 silent_for = now - last_act[0]
             if idle_cap is not None and silent_for >= idle_cap:
