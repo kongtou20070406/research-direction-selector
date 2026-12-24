@@ -55,6 +55,9 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
     mode = _one_line(payload.get("mode") or ("compare" if payload.get("verdict") else "review"), 32)
     ok_lbl = "PASS" if payload.get("ok", True) else "FAIL"
     lines: list[str]
+    if mode == "outline":
+        import rds_paper_claims as _rpc
+        return _rpc.format_outline_compact(payload, out_dir=out_dir)
     if mode == "pitch":
         p = payload.get("pitch") if isinstance(payload.get("pitch"), dict) else {}
         rtd_default = "dry_run" if payload.get("dry_run") else "?"
@@ -89,6 +92,9 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
             lines.append(f"  LOCK_BREACH={int(payload['lock_breach_count'])} {la.get('violated_lock_ids') or []}")
         if la.get("missing_ledger_ids") or la.get("missing_lock_ids"):
             lines.append(f"  LEDGER_OMITTED: issues={la.get('missing_ledger_ids') or []} locks={la.get('missing_lock_ids') or []}")
+        ca = payload.get("claim_audit") if isinstance(payload.get("claim_audit"), dict) else {}
+        if int(payload.get("drifted_claim_count") or 0) > 0:
+            lines.append(f"  CLAIM_DRIFT={int(payload['drifted_claim_count'])} {ca.get('drifted_claim_ids') or []}")
         ge = payload.get("global_editor") if isinstance(payload.get("global_editor"), dict) else {}
         gv = ge.get("verdict") if isinstance(ge.get("verdict"), dict) else {}
         if gv.get("patch_scar_level") in ("medium", "high"):
@@ -155,12 +161,15 @@ def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = Non
         if hstop:
             hdr += f" hard_stop={hstop}"
         elif mode in ("review", "freeze"):
-            hdr += (
-                f" overall={_one_line(overall, 12)}/6 "
-                f"(method={_one_line(subs.get('method', '?'), 12)} "
-                f"novelty={_one_line(subs.get('novelty', '?'), 12)} "
-                f"exposition={_one_line(subs.get('exposition', '?'), 12)})"
-            )
+            if payload.get("scoring_mode") == "formative":
+                hdr += f" (formative/no-score) prior_art={_one_line(payload.get('prior_art_count', 0), 6)}"
+            else:
+                hdr += (
+                    f" overall={_one_line(overall, 12)}/6 "
+                    f"(method={_one_line(subs.get('method', '?'), 12)} "
+                    f"novelty={_one_line(subs.get('novelty', '?'), 12)} "
+                    f"exposition={_one_line(subs.get('exposition', '?'), 12)})"
+                )
         elif mode == "compare":
             hdr += f" verdict={_one_line(payload.get('verdict', '?'), 40)}"
         elif "code-audit" in mode:

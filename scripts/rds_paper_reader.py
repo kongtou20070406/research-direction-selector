@@ -26,6 +26,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_issue_ledger  # noqa: E402
+import rds_paper_claims  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
 
@@ -365,17 +366,14 @@ def build_global_editor_prompt(
     page_images: list[str] | None = None,
     basis_text: str = "",
     ledger_text: str = "",
+    prior_art_text: str = "",
     focus: str = "",
 ) -> str:
     """Build Stage 2 whole-paper editorial consolidation prompt (unanchored audit first, then family merge)."""
-    vis = (
-        f"Rendered main-paper pages staged ({', '.join(page_images[:9])}): inspect visual balance, whitespace, figure/table clutter, and captions.\n"
-        if page_images
-        else ""
-    )
+    vis = f"Rendered main-paper pages staged ({', '.join(page_images[:9])}): inspect visual balance, whitespace, figure/table clutter, and captions.\n" if page_images else ""
     cue_blk = f"Author priority focus / family sweep cue: {focus}\n" if focus else ""
-    basis_blk = f"{basis_text}\n\n" if basis_text else ""
-    ledger_blk = f"{ledger_text}\n\n" if ledger_text else ""
+    ctx_blk = "\n\n".join(b for b in (basis_text, prior_art_text, ledger_text) if b)
+    ctx_blk = f"{ctx_blk}\n\n" if ctx_blk else ""
     local_json = _serialize_local_findings_lossless(local_sections)
     return (
         "You are a Senior Developmental Editor performing a WHOLE-PAPER editorial audit & consolidation pass.\n"
@@ -408,7 +406,7 @@ def build_global_editor_prompt(
         '"rewrite_plan": [{"section": "Method", "finding_count": 5, "families": ["design_provenance", "unit_circle_bridge"], '
         '"action": "rewrite_section", "target_scope": "§3.1-3.2", "guidance": "1-sentence clean-room rewrite directive"}], '
         '"unresolved_provenance": [{"item": "69-sample budget", "location": "§3.1", "needed": "verify prior paper citation or state fixed setting"}]}\n\n'
-        f"{basis_blk}{ledger_blk}--- FULL MAIN PAPER (APPENDIX EXCLUDED) ---\n{main_text[:65_000]}\n--- END MAIN PAPER ---\n\n"
+        f"{ctx_blk}--- FULL MAIN PAPER (APPENDIX EXCLUDED) ---\n{main_text[:65_000]}\n--- END MAIN PAPER ---\n\n"
         f"--- STAGE 1 LOCAL SECTION FINDINGS (CONSOLIDATE IN STEP B) ---\n{local_json}\n--- END LOCAL FINDINGS ---"
     )
 
@@ -914,8 +912,12 @@ def run_reader_impl(
         # Stage 2: Whole-Paper Global Editor (runs strictly after Stage 1)
         gdir = iso_dir / "_global_editor"
         g_pages = _stage_reader_sandbox(gdir, base_dir, paper_text=main_text, max_pages=max(1, max_main_pages), all_pages=all_pages)
+        pa_items, pa_text = rds_paper_claims.build_prior_art_dossier(target, main_text)
+        if pa_text:
+            (gdir / "prior_art_dossier.md").write_text(pa_text + "\n", encoding="utf-8")
         g_prompt = build_global_editor_prompt(
-            main_text, sec_results, page_images=g_pages, basis_text=basis_text, ledger_text=ledger_text, focus=focus
+            main_text, sec_results, page_images=g_pages, basis_text=basis_text,
+            ledger_text=ledger_text, prior_art_text=pa_text, focus=focus,
         )
         g_ok, g_parsed, g_raw, g_mdl, g_diag = rp_mod._call_reviewer_json(
             g_prompt,
@@ -953,28 +955,36 @@ def run_reader_impl(
         )
         if (g_ok and gsok) else None
     )
-    front_r = sec_results[0]
-    body_rs = sec_results[1:]
+    claim_audit = (
+        rds_paper_claims.reconcile_claims_with_ledger(
+            target, claim_rows=list(g_parsed.get("claim_evidence_matrix") or []) if isinstance(g_parsed, dict) else [],
+            main_text=main_text,
+        )
+        if (g_ok and gsok and ((ledger_obj and ledger_obj.get("claims")) or (isinstance(g_parsed, dict) and g_parsed.get("claim_evidence_matrix")))) else None
+    )
+    front_r, body_rs = sec_results[0], sec_results[1:]
     all_stalls = [st for sr in sec_results for st in sr["stalls"]] + list(g_clean.get("global_stalls", []) if (g_ok and gsok) else [])
-    complete = bool(all(sr["ok"] for sr in sec_results) and global_res["ok"] and (True if ledger_audit is None else ledger_audit["complete"]))
-    overall_ok = bool(complete and (True if ledger_audit is None else ledger_audit["ok"]))
+    complete = bool(
+        all(sr["ok"] for sr in sec_results) and global_res["ok"]
+        and (True if ledger_audit is None else ledger_audit["complete"])
+        and (True if claim_audit is None else claim_audit["complete"])
+    )
+    overall_ok = bool(
+        complete and (True if ledger_audit is None else ledger_audit["ok"])
+        and (True if claim_audit is None else claim_audit["ok"])
+    )
     body_summary = {
         "ok": bool(all(sr["ok"] for sr in body_rs) and global_res["ok"]) if body_rs else bool(global_res["ok"]),
-        "chars": sum(sr["chars"] for sr in body_rs),
-        "sections": len(body_rs),
-        "verdict": global_res.get("verdict") or {},
-        "stalls": [st for sr in body_rs for st in sr["stalls"]],
+        "chars": sum(sr["chars"] for sr in body_rs), "sections": len(body_rs),
+        "verdict": global_res.get("verdict") or {}, "stalls": [st for sr in body_rs for st in sr["stalls"]],
     }
     res = {
-        **base,
-        "ok": overall_ok,
-        "complete": complete,
-        "stall_count": len(all_stalls),
-        "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"),
+        **base, "ok": overall_ok, "complete": complete, "prior_art_count": len(pa_items),
+        "stall_count": len(all_stalls), "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"),
         "regressed_count": len(ledger_audit["regressed_ids"]) if ledger_audit else 0,
         "lock_breach_count": len(ledger_audit["violated_lock_ids"]) if ledger_audit else 0,
-        "ledger_audit": ledger_audit,
-        "front": front_r,
+        "drifted_claim_count": len(claim_audit["drifted_claim_ids"]) if claim_audit else 0,
+        "ledger_audit": ledger_audit, "claim_audit": claim_audit, "front": front_r,
         "body": body_summary,
         "sections": sec_results,
         "global_editor": global_res,

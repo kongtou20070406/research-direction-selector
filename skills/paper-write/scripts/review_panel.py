@@ -107,7 +107,7 @@ def _taste_header() -> str:
 def build_prompt(
     text: str, *, venue: str = "ICML", persona: str = "calibrated", focus: str = "",
     page_images: list[str] | None = None, archetype: str = "auto", tier: str = "all",
-    audit_summary: str | Path | None = None,
+    audit_summary: str | Path | None = None, formative: bool = False, prior_art: str = "", claims_text: str = "",
 ) -> str:
     arch = _resolve_archetype(text, archetype)
     t = (tier or "all").strip().lower()
@@ -122,15 +122,16 @@ def build_prompt(
             "No compiled PDF page images were available in this bundle; "
             "state explicitly if figure clarity could not be verified.\n"
         )
-    aud_s = _format_audit_summary(audit_summary)
-    aud_blk = (aud_s + "\n\n") if aud_s else ""
+    ctx_parts = [p for p in (_format_audit_summary(audit_summary), prior_art, claims_text) if p]
+    ctx_blk = ("\n\n".join(ctx_parts) + "\n\n") if ctx_parts else ""
+    form_blk = __import__("rds_paper_claims").FORMATIVE_REVIEW_CLAUSE if formative else ""
     tail = _rtl.build_tier_prompt_tail(eff_tier, taste_header=_taste_header(), focus=focus)
     return (
         f"You are an independent blind {venue} reviewer (persona={persona}, archetype={arch}, tier={eff_tier}). "
         "Evaluate ONLY the manuscript below.\n"
         f"{_REVIEWER_ENV_BOUNDARY}{vis_clause}{_rtl._rubric.venue_tradition_clause(venue)}"
         f"{_archetype_rubric_clause(arch, mode='review')}{_rtl.tier_rubric_clause(eff_tier)}"
-        f"{tail}{aud_blk}--- MANUSCRIPT ---\n{text}\n--- END ---"
+        f"{form_blk}{tail}{ctx_blk}--- MANUSCRIPT ---\n{text}\n--- END ---"
     )
 
 
@@ -358,8 +359,12 @@ def run_closeread(target: Path, **kw: Any) -> dict[str, Any]:
 
 def run_reader(target: Path, **kw: Any) -> dict[str, Any]:
     import rds_paper_reader as _rpr
-
     return _rpr.run_reader_impl(sys.modules[__name__], target, **kw)
+
+
+def run_outline(target: Path, **kw: Any) -> dict[str, Any]:
+    import rds_paper_claims as _rpc
+    return _rpc.run_outline_impl(sys.modules[__name__], target, **kw)
 
 
 def run_panel(
@@ -368,8 +373,9 @@ def run_panel(
     prior_summary: Path | None = None, archetype: str = "auto", tier: str = "all",
     pdf_path: Path | None = None, timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
     idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
-    runner=None, dry_run: bool = False,
-    history_dir: Path | None = None, audit_summary: str | Path | None = None, single_file: bool = False,
+    runner=None, dry_run: bool = False, history_dir: Path | None = None,
+    audit_summary: str | Path | None = None, single_file: bool = False,
+    formative: bool = False, with_prior_art: bool = True, live_prior_art: bool = False,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     target = resolve_paper_root_target(target, single_file=single_file)
@@ -480,11 +486,17 @@ def run_panel(
             sha, rw_sha = str(manifest["manuscript_sha256"]), str(manifest["rw_sha256"])
             fig_sha, srcs = str(manifest.get("figures_sha256") or ""), list(manifest["source_files"])
             page_imgs, eff_arch = list(manifest.get("page_images") or []), _resolve_archetype(text, archetype)
+            import rds_paper_claims as _rpc
+            eff_formative = bool(formative and not freeze)
+            pa_items, pa_text, l_obj, claims_txt = _rpc.prepare_review_context(
+                target, text, iso_dir=iso_dir, with_prior_art=with_prior_art, live_prior_art=live_prior_art
+            )
             if dry_run:
                 return _write_json(
                     out_dir / "panel_summary.json",
                     {
                         "mode": "review", "dry_run": True, "archetype": eff_arch, "tier": eff_tier,
+                        "scoring_mode": "formative" if eff_formative else "scored", "prior_art_count": len(pa_items),
                         "isolated_cwd": True, "resolved_target": str(target),
                         "audit_summary_embedded": bool(aud_blk), "audit_summary_chars": len(aud_blk),
                         "manuscript_sha": sha, "rw_sha256": rw_sha, "figures_sha256": fig_sha,
@@ -498,6 +510,7 @@ def run_panel(
                 prompt = build_prompt(
                     text, venue=venue, persona=persona, focus=focus, page_images=page_imgs,
                     archetype=eff_arch, tier=eff_tier, audit_summary=aud_blk,
+                    formative=eff_formative, prior_art=pa_text, claims_text=claims_txt,
                 )
                 ok, parsed, raw, actual_mdl, diag = _call_reviewer_json(
                     prompt, cwd=iso_dir, model=mdl, effort=effort,
@@ -505,7 +518,7 @@ def run_panel(
                     timeout=timeout, idle_timeout=idle_timeout, runner=runner,
                 )
                 actual_by_slot[slot] = actual_mdl
-                norm = _normalize_review(parsed, persona, require_blockers=freeze) if (ok and parsed) else None
+                norm = _normalize_review(parsed, persona, require_blockers=freeze, formative=eff_formative) if (ok and parsed) else None
                 if norm:
                     norm.update(
                         ok=True, requested_model=mdl, model_used=actual_mdl, family_slot=slot,
@@ -529,21 +542,24 @@ def run_panel(
                 "primary_model": actual_by_slot["primary"], "cross_model": actual_by_slot["cross_family"],
                 "primary_lineage": l1, "cross_lineage": l2, "independent": indep, "warning": warn,
             }
-        ok_scores = [r["score_6"] for r in reviews if r.get("ok")]
+        ok_reviews = [r for r in reviews if r.get("ok")]
+        ok_scores = [r["score_6"] for r in ok_reviews if isinstance(r.get("score_6"), (int, float))]
         req_dims = ("method", "novelty", "exposition", "question_tension", "evidence_validity")
         freeze_dims_ok = bool(ok_scores) and all(
-            all(k in (r.get("subscores") or {}) for k in req_dims) for r in reviews if r.get("ok")
+            all(k in (r.get("subscores") or {}) for k in req_dims) for r in ok_reviews
         )
-        panel_complete = (len(ok_scores) == len(personas)) and (
+        panel_complete = (len(ok_reviews) == len(personas)) and (
             not freeze or (freeze_dims_ok and (lineage_info is None or bool(lineage_info.get("independent", False))))
         )
-        consensus = round(sum(ok_scores) / len(ok_scores), 2) if ok_scores else None
+        consensus = round(sum(ok_scores) / len(ok_scores), 2) if (ok_scores and not eff_formative) else None
         triage = build_triage(
             reviews, prev_summary=prev_obj, stall_prior=prior_obj, cur_score=consensus,
             cur_sha=sha, tier=eff_tier, freeze=freeze, panel_complete=panel_complete,
         )
         rg = triage.get("regression_guard") or {}
-        panel_ok = bool(ok_scores) and (panel_complete if freeze else True)
+        cm_rows = [c for r in ok_reviews for c in (r.get("claim_evidence_matrix") or []) if isinstance(c, dict)]
+        claim_audit = _rpc.reconcile_claims_with_ledger(target, claim_rows=cm_rows, main_text=text) if (cm_rows or l_obj.get("claims")) else None
+        panel_ok = bool(ok_reviews) and (panel_complete if freeze else True) and (True if claim_audit is None else claim_audit["ok"])
         freeze_allowed = bool(freeze and panel_complete and triage.get("decision_state") == "READY_TO_FREEZE")
         prior_delta = None
         if disk_obj is None and isinstance(prior_obj, dict) and consensus is not None:
@@ -552,9 +568,10 @@ def run_panel(
                 prior_delta = round(float(consensus) - max(p_vals), 2)
 
         res: dict[str, Any] = {
-            "mode": "freeze" if freeze else "review", "archetype": eff_arch, "tier": eff_tier,
+            "mode": "freeze" if freeze else "review", "scoring_mode": "formative" if eff_formative else "scored",
+            "archetype": eff_arch, "tier": eff_tier, "prior_art_count": len(pa_items),
             "ok": panel_ok, "panel_complete": panel_complete, "freeze_allowed": freeze_allowed,
-            "valid_reviewers": len(ok_scores), "requested_reviewers": len(personas), "isolated_cwd": True,
+            "valid_reviewers": len(ok_reviews), "requested_reviewers": len(personas), "isolated_cwd": True,
             "resolved_target": str(target), "audit_summary_embedded": bool(aud_blk),
             "audit_summary_chars": len(aud_blk), "manuscript_sha": sha, "rw_sha256": rw_sha,
             "figures_sha256": fig_sha, "rendered_pages": len(page_imgs), "sources": srcs,
@@ -562,14 +579,15 @@ def run_panel(
             "subscores": triage.get("subscores", {}), "recommended_track": triage.get("recommended_track", ""),
             "best_score_6": rg.get("best_score_6"), "best_manuscript_sha": rg.get("best_manuscript_sha", ""),
             "review_round": rg.get("review_round", eff_round), "lineage": lineage_info,
+            "claim_audit": claim_audit, "drifted_claim_count": len(claim_audit["drifted_claim_ids"]) if claim_audit else 0,
             "triage": triage, "reviews": reviews,
         }
-        if not ok_scores:
+        if not ok_reviews:
             res["diagnostic"] = "; ".join(f"{r['persona']}: {r.get('diagnostic') or r.get('error', '')}" for r in reviews)
         if prior_delta is not None:
             res["delta_vs_prior_summary"] = prior_delta
 
-        if panel_ok and len(ok_scores) >= 1:
+        if panel_ok and len(ok_reviews) >= 1:
             sync_meta: dict[str, Any] = {}
             committed_rr = _rtl.save_review_history(
                 target, res, history_dir=history_dir, reservation_token=slot_token,
@@ -635,7 +653,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Unified Gate 1-3 blind conference review & code-audit engine.")
     specs: tuple[tuple[str, dict[str, Any]], ...] = (
         ("target", {"nargs": "?", "type": Path, "default": None, "help": "Manuscript directory, .tex, or .pdf"}),
-        ("--mode", {"choices": ("review", "pitch", "freeze", "code-audit", "closeread", "advisor", "reader"), "default": "review"}),
+        ("--mode", {"choices": ("review", "pitch", "outline", "freeze", "code-audit", "closeread", "advisor", "reader"), "default": "review"}),
         ("--out-dir", {"type": Path, "default": None}),
         ("--venue", {"default": "ICML"}),
         ("--model", {"default": ""}),
@@ -661,6 +679,10 @@ def _build_parser() -> argparse.ArgumentParser:
             },
         ),
         ("--no-ledger-sync", {"action": "store_true", "help": "Audit against .rds/issue_ledger.json without mutating it"}),
+        ("--formative", {"action": "store_true", "help": "AAAI-26 score-free formative diagnostics (anti-paper-laundering)"}),
+        ("--scored", {"action": "store_true", "help": "Enable 1-6 numeric scoring in --mode review"}),
+        ("--no-prior-art", {"action": "store_true", "help": "Disable local rds_frontier prior-art dossier injection"}),
+        ("--live-prior-art", {"action": "store_true", "help": "Supplement prior-art dossier with live arXiv lookup"}),
         ("--timeout", {"type": int, "default": rds_profile.DEFAULT_EXEC_TIMEOUT, "help": "Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)"}),
         ("--idle-timeout", {"type": int, "default": None, "help": "Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)"}),
         ("--blank-bundle", {"action": "store_true"}),
@@ -787,6 +809,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         _emit_res(res, out_dir)
         return 0 if eff_dry else (0 if (res.get("ok") and (res.get("freeze_allowed") or not args.require_clean)) else 1)
+    if args.mode == "outline":
+        res = run_outline(
+            args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,
+            pdf_path=args.pdf, timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry,
+            single_file=args.single_file, with_prior_art=not args.no_prior_art, live_prior_art=args.live_prior_art,
+        )
+        _emit_res(res, out_dir)
+        clean_ok = res.get("flagged_paragraphs", 0) == 0 and res.get("unsupported_claim_count", 0) == 0
+        return 0 if eff_dry else (0 if (res.get("ok") and (not args.require_clean or clean_ok)) else 1)
     if args.mode == "reader":
         res = run_reader(
             args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,
@@ -802,7 +833,8 @@ def main(argv: list[str] | None = None) -> int:
         cross_model=args.cross_model, freeze=(args.mode == "freeze"), effort=args.effort, focus=args.focus,
         prior_summary=args.prior_summary, archetype=args.archetype, tier=args.tier, pdf_path=args.pdf,
         timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, audit_summary=args.audit_summary,
-        single_file=args.single_file,
+        single_file=args.single_file, formative=bool(args.formative and not args.scored),
+        with_prior_art=not args.no_prior_art, live_prior_art=args.live_prior_art,
     )
     if res.get("hard_stop"):
         print(res.get("message") or res["hard_stop"], file=sys.stderr)

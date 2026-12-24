@@ -30,7 +30,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
   ask / swarm                         Worker (`rds ask`) or multi-harness swarm (`rds swarm`)
   verify [target] [flags]             One-shot deterministic audit (program, manuscript, PDF readability, --code)
-  review [target] [flags]             Isolated blind review (`--mode pitch|reader|review|freeze|closeread|advisor|code-audit`, `--compare`, `--blank`)
+  review [target] [flags]             Isolated blind review (`--mode pitch|outline|reader|review|freeze|closeread|advisor|code-audit`, `--compare`, `--blank`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`update`, `install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
