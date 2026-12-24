@@ -343,7 +343,7 @@ def test_mcp_jsonrpc_roundtrip(tmp_path: Path) -> None:
     init_r = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init_r["result"]["serverInfo"]["name"] == "rds-swarm"
     tools_r = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert len(tools_r["result"]["tools"]) == 16
+    assert len(tools_r["result"]["tools"]) == 17
     assert all(t["inputSchema"].get("additionalProperties") is False for t in tools_r["result"]["tools"])
 
     # Content-Length framing and newline framing helpers

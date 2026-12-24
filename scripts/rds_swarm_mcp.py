@@ -1,4 +1,4 @@
-"""Pure-stdlib local stdio MCP server (`rds-swarm`) exposing 16 explicit RLM coroutine & multi-harness swarm tools."""
+"""Pure-stdlib local stdio MCP server (`rds-swarm`) exposing 17 explicit RLM coroutine & multi-harness swarm tools."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import rds_harness  # noqa: E402
 import rds_swarm  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "rds-swarm", "version": "9.6.1"}
+SERVER_INFO = {"name": "rds-swarm", "version": "9.6.2"}
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 
 _STR = {"type": "string"}
@@ -45,7 +45,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "title": _STR, "project_root": _STR, "model": _STR, "harness": _HARNESS, "workspace_mode": _MODE,
                 "base_ref": _STR, "max_parallel": {"type": "integer", "minimum": 1},
                 "max_workers": {"type": "integer", "minimum": 1}, "max_depth": {"type": "integer", "minimum": 1},
-                "token_budget": {"type": "integer", "minimum": 0}, "timeout_sec": {"type": "integer", "minimum": 1},
+                "token_budget": {"type": "integer", "minimum": 0},
+                "global_token_budget": {"type": "integer", "minimum": 0},
+                "timeout_sec": {"type": "integer", "minimum": 1},
                 "verify_cmd": _STR, "request_id": _STR,
             },
         ),
@@ -132,6 +134,17 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "name": "swarm_status",
         "description": "Reap dead supervisors and return compact swarm status, counts, tombstones, and worker projections.",
         "inputSchema": _schema(["swarm_id"], {"swarm_id": _STR, "wave": {"type": "integer", "minimum": 1}, "request_id": _STR, "project_root": _STR}),
+    },
+    {
+        "name": "swarm_health",
+        "description": "Headless health & budget guard: reap dead PIDs, detect stalled workers, and enforce global_token_budget circuit breaker.",
+        "inputSchema": _schema(
+            ["swarm_id"],
+            {
+                "swarm_id": _STR, "stall_sec": {"type": "integer", "minimum": 1},
+                "auto_trip_budget": _BOOL, "request_id": _STR, "project_root": _STR,
+            },
+        ),
     },
     {
         "name": "swarm_board",
@@ -253,7 +266,9 @@ def dispatch_tool(
             harness=args.get("harness", "pi"), workspace_mode=args.get("workspace_mode", "branch"),
             base_ref=args.get("base_ref", ""), max_parallel=args.get("max_parallel", 4),
             max_workers=args.get("max_workers", 32), max_depth=args.get("max_depth", 3),
-            token_budget=args.get("token_budget", 0), timeout_sec=args.get("timeout_sec", 300),
+            token_budget=args.get("token_budget", 0),
+            global_token_budget=args.get("global_token_budget", 0),
+            timeout_sec=args.get("timeout_sec", 300),
             verify_cmd=args.get("verify_cmd", ""), request_id=args.get("request_id", ""), db_path=db_path,
         )
     sid = args["swarm_id"]
@@ -297,6 +312,11 @@ def dispatch_tool(
         )
     if cmd == "status":
         return rds_swarm.swarm_status(sid, wave=args.get("wave"), project_root=args.get("project_root"), db_path=db_path)
+    if cmd == "health":
+        return rds_swarm.swarm_health(
+            sid, stall_sec=args.get("stall_sec", 180), auto_trip_budget=bool(args.get("auto_trip_budget", True)),
+            project_root=args.get("project_root"), db_path=db_path,
+        )
     if cmd == "board":
         return rds_swarm.swarm_board(sid, after=args.get("after", 0), limit=args.get("limit", 50), project_root=args.get("project_root"), db_path=db_path)
     if cmd == "post":

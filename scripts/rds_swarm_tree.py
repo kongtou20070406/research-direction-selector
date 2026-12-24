@@ -69,6 +69,7 @@ def _snapshot(
         "default_model": fresh["default_model"],
         "default_harness": fresh.get("default_harness") or "pi",
         "revision": int(fresh["revision"]),
+        "budget": store.check_swarm_budget(conn, sid),
         "counts": store.counts_by_state([store.worker_projection(r) for r in all_rows]),
         "workers": [store.worker_projection(r) for r in wrows],
         "board": [store.board_projection(r) for r in store.list_board_posts(conn, sid, after=0, limit=board_limit)],
@@ -125,6 +126,24 @@ def launch_batch(
                 c.execute("COMMIT")
             finally:
                 c.close()
+
+
+def parse_context_ref_cli(items: list[str] | None) -> list[Any]:
+    out: list[Any] = []
+    for raw in items or ():
+        s = str(raw).strip()
+        if not s:
+            continue
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    out.append(obj)
+                    continue
+            except ValueError:
+                pass
+        out.append(s)
+    return out
 
 
 def swarm_harnesses(*, include_version: bool = True, timeout: float = 4.0, which_fn=None, runner=None) -> dict[str, Any]:
@@ -198,6 +217,15 @@ def swarm_call(
             return _err("CONFLICT", "swarm is finalized", swarm_id=swarm_id, revision=sw["revision"])
         store.reap_dead_workers(conn, swarm_id, pid_alive_fn=pid_alive_fn, in_tx=True)
         sw = store.get_swarm(conn, swarm_id) or sw
+        gb = store.check_swarm_budget(conn, swarm_id)
+        if gb["exceeded"]:
+            conn.execute("ROLLBACK")
+            return _err(
+                "SWARM_BUDGET_EXCEEDED",
+                f"swarm global_token_budget exhausted ({gb['tokens_used']}/{gb['global_token_budget']})",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
 
         req = (request_id or "").strip()
         if req:
@@ -372,6 +400,15 @@ def swarm_resume(
                 return {**cached, "idempotent": True}
         store.reap_dead_workers(conn, swarm_id, pid_alive_fn=pid_alive_fn, in_tx=True)
         sw = store.get_swarm(conn, swarm_id) or sw
+        gb = store.check_swarm_budget(conn, swarm_id)
+        if gb["exceeded"]:
+            conn.execute("ROLLBACK")
+            return _err(
+                "SWARM_BUDGET_EXCEEDED",
+                f"swarm global_token_budget exhausted ({gb['tokens_used']}/{gb['global_token_budget']})",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
 
         w = store.get_worker(conn, swarm_id, wname)
         if not w:
@@ -511,7 +548,8 @@ def swarm_a2a(
 
         t_budget = int(w.get("token_budget") or 0)
         t_used = int(w.get("tokens_used") or 0)
-        budget_ok = not (t_budget > 0 and t_used >= t_budget)
+        gb = store.check_swarm_budget(conn, swarm_id)
+        budget_ok = (not (t_budget > 0 and t_used >= t_budget)) and (not gb["exceeded"])
 
         if wake and w["state"] in store.RESUMABLE_STATES:
             active_cnt = sum(1 for r in store.list_workers(conn, swarm_id) if r["state"] in store.ACTIVE_STATES)
@@ -553,3 +591,170 @@ def swarm_a2a(
 
     launch_batch(dbp, swarm_id, launches, ws_root=ws_root, sync=sync, runner=runner, verifier_fn=verifier_fn, spawn_fn=spawn_fn)
     return res_out
+
+
+def swarm_health(
+    swarm_id: str,
+    *,
+    stall_sec: int = 180,
+    auto_trip_budget: bool = True,
+    project_root: str | Path | None = None,
+    db_path: str | Path | None = None,
+    pid_alive_fn=None,
+    kill_runner=None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Headless AI-coordinator health & budget guard (0-token, stdlib-only)."""
+    if int(stall_sec) < 1:
+        return _err("INVALID_ARGUMENT", "stall_sec must be >= 1", swarm_id=swarm_id)
+    dbp = _db_for(project_root, db_path)
+    conn = store.connect(dbp)
+    try:
+        sw = store.get_swarm(conn, swarm_id)
+        if not sw:
+            return _err("NOT_FOUND", "swarm not found", swarm_id=swarm_id)
+        reaped_cnt = store.reap_dead_workers(conn, swarm_id, pid_alive_fn=pid_alive_fn)
+        now = float(now_ts) if now_ts is not None else time.time()
+        budget = store.check_swarm_budget(conn, swarm_id)
+        workers = store.list_workers(conn, swarm_id)
+
+        tripped_workers: list[str] = []
+        if budget["exceeded"] and auto_trip_budget:
+            active_rows = [w for w in workers if w["state"] in store.ACTIVE_STATES]
+            for w in active_rows:
+                wname = str(w["worker_name"])
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE workers SET cancel_requested = 1, updated_at = ? "
+                    "WHERE swarm_id = ? AND worker_name = ? AND state IN ('working', 'waiting')",
+                    (now, swarm_id, wname),
+                )
+                conn.execute("COMMIT")
+                still_alive: list[int] = []
+                if w.get("child_pid") or w.get("pid"):
+                    _, still_alive = rt.kill_process_tree(
+                        w.get("child_pid"), w.get("pid"), runner=kill_runner, pid_alive_fn=pid_alive_fn,
+                    )
+                if not still_alive:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur_upd = conn.execute(
+                        "UPDATE workers SET state = 'killed', pid = NULL, child_pid = NULL, "
+                        "error = ?, finished_at = ?, updated_at = ? "
+                        "WHERE swarm_id = ? AND worker_name = ? AND state IN ('working', 'waiting')",
+                        (
+                            f"SWARM_BUDGET_EXCEEDED ({budget['tokens_used']}/{budget['global_token_budget']})",
+                            now, now, swarm_id, wname,
+                        ),
+                    )
+                    if cur_upd.rowcount:
+                        tripped_workers.append(wname)
+                    conn.execute("COMMIT")
+            if tripped_workers:
+                conn.execute("BEGIN IMMEDIATE")
+                store.record_board_post(
+                    conn, swarm_id, author="system", kind="system",
+                    body=(
+                        f"Circuit breaker tripped SWARM_BUDGET_EXCEEDED "
+                        f"({budget['tokens_used']}/{budget['global_token_budget']}): "
+                        f"killed {', '.join(tripped_workers)}"
+                    ),
+                    now=now,
+                )
+                store.bump_revision(conn, swarm_id, now=now)
+                conn.execute("COMMIT")
+            workers = store.list_workers(conn, swarm_id)
+            budget = store.check_swarm_budget(conn, swarm_id)
+
+        fresh = store.get_swarm(conn, swarm_id) or sw
+        proj_workers = [store.worker_projection(w) for w in workers]
+        counts = store.counts_by_state(proj_workers)
+
+        stalled_workers: list[dict[str, Any]] = []
+        failed_workers: list[dict[str, Any]] = []
+        for w in workers:
+            st = str(w["state"])
+            if st == "working":
+                hb = w.get("last_heartbeat_at")
+                ref_ts = float(hb) if hb is not None else float(w.get("started_at") or w.get("updated_at") or now)
+                silent = max(0.0, now - ref_ts)
+                if silent >= float(stall_sec):
+                    stalled_workers.append({
+                        "worker_name": str(w["worker_name"]),
+                        "harness": str(w.get("harness") or "pi"),
+                        "model": str(w.get("model") or ""),
+                        "silent_sec": round(silent, 1),
+                        "last_heartbeat_at": float(hb) if hb is not None else None,
+                        "last_line": w.get("last_line"),
+                    })
+            elif st == "failed":
+                failed_workers.append({"worker_name": str(w["worker_name"]), "error": w.get("error")})
+
+        alerts: list[str] = []
+        if tripped_workers:
+            alerts.append(
+                f"global token budget exceeded ({budget['tokens_used']}/{budget['global_token_budget']}), "
+                f"killed {', '.join(tripped_workers)}"
+            )
+        elif budget["exceeded"]:
+            alerts.append(f"global token budget exceeded ({budget['tokens_used']}/{budget['global_token_budget']})")
+        elif budget["warning"]:
+            pct = int(round(budget["ratio"] * 100))
+            alerts.append(f"global token budget at {pct}% ({budget['tokens_used']}/{budget['global_token_budget']})")
+        if stalled_workers:
+            names_s = ", ".join(f"{x['worker_name']} ({x['silent_sec']:.0f}s)" for x in stalled_workers)
+            alerts.append(f"stalled worker(s): {names_s}")
+        if failed_workers:
+            alerts.append(f"failed worker(s): {', '.join(x['worker_name'] for x in failed_workers)}")
+        if reaped_cnt:
+            alerts.append(f"reaped {reaped_cnt} dead supervisor(s)")
+
+        return {
+            "ok": True,
+            "command": "swarm.health",
+            "swarm_id": swarm_id,
+            "status": fresh["status"],
+            "revision": int(fresh["revision"]),
+            "counts": counts,
+            "budget": budget,
+            "circuit_breaker_tripped": bool(budget["exceeded"]),
+            "tripped_workers": tripped_workers,
+            "reaped_count": int(reaped_cnt),
+            "stalled_workers": stalled_workers,
+            "failed_workers": failed_workers,
+            "needs_user_alert": bool(alerts),
+            "alert_summary": "; ".join(alerts),
+        }
+    finally:
+        conn.close()
+
+
+def swarm_model(
+    swarm_id: str,
+    *,
+    model: str = "",
+    project_root: str | Path | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    dbp = _db_for(project_root, db_path)
+    conn = store.connect(dbp)
+    try:
+        sw = store.get_swarm(conn, swarm_id)
+        if not sw:
+            return _err("NOT_FOUND", "swarm not found", swarm_id=swarm_id)
+        m_s = (model or "").strip()
+        if m_s:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            conn.execute("UPDATE swarms SET default_model = ?, updated_at = ? WHERE swarm_id = ?", (m_s, now, swarm_id))
+            store.bump_revision(conn, swarm_id, now=now)
+            conn.execute("COMMIT")
+            sw = store.get_swarm(conn, swarm_id) or sw
+        return {
+            "ok": True,
+            "command": "swarm.model",
+            "swarm_id": swarm_id,
+            "revision": int(sw["revision"]),
+            "default_model": sw["default_model"],
+        }
+    finally:
+        conn.close()

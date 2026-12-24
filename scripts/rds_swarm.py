@@ -26,34 +26,13 @@ import rds_swarm_store as store  # noqa: E402
 import rds_swarm_tree as tree  # noqa: E402
 import rds_swarm_workspace as ws  # noqa: E402
 
-VALID_MODES = tree.VALID_MODES
-_err = tree._err
-_db_for = tree._db_for
-_snapshot = tree._snapshot
-_launch_batch = tree.launch_batch
-
-swarm_harnesses = tree.swarm_harnesses
-swarm_call = tree.swarm_call
-swarm_resume = tree.swarm_resume
-swarm_a2a = tree.swarm_a2a
-
-
-def _parse_context_ref_cli(items: list[str] | None) -> list[Any]:
-    out: list[Any] = []
-    for raw in items or ():
-        s = str(raw).strip()
-        if not s:
-            continue
-        if s.startswith("{"):
-            try:
-                obj = json.loads(s)
-                if isinstance(obj, dict):
-                    out.append(obj)
-                    continue
-            except ValueError:
-                pass
-        out.append(s)
-    return out
+VALID_MODES, _err, _db_for, _snapshot, _launch_batch = (
+    tree.VALID_MODES, tree._err, tree._db_for, tree._snapshot, tree.launch_batch
+)
+swarm_harnesses, swarm_call, swarm_resume, swarm_a2a, swarm_health, swarm_model = (
+    tree.swarm_harnesses, tree.swarm_call, tree.swarm_resume, tree.swarm_a2a, tree.swarm_health, tree.swarm_model
+)
+_parse_context_ref_cli = tree.parse_context_ref_cli
 
 
 def swarm_init(
@@ -68,6 +47,7 @@ def swarm_init(
     max_workers: int = 32,
     max_depth: int = 3,
     token_budget: int = 0,
+    global_token_budget: int = 0,
     timeout_sec: int = 300,
     verify_cmd: str = "",
     request_id: str = "",
@@ -81,8 +61,11 @@ def swarm_init(
     eff_harness = (harness or "pi").strip().lower()
     if eff_harness not in rds_harness.VALID_HARNESS_OPTS:
         return _err("INVALID_ARGUMENT", f"harness must be one of {', '.join(rds_harness.VALID_HARNESS_OPTS)}")
-    if max_parallel < 1 or max_workers < 1 or timeout_sec < 1 or max_depth < 1 or token_budget < 0:
-        return _err("INVALID_ARGUMENT", "max_parallel, max_workers, max_depth, timeout_sec must be >= 1 and token_budget >= 0")
+    if max_parallel < 1 or max_workers < 1 or timeout_sec < 1 or max_depth < 1 or token_budget < 0 or global_token_budget < 0:
+        return _err(
+            "INVALID_ARGUMENT",
+            "max_parallel, max_workers, max_depth, timeout_sec must be >= 1 and budgets >= 0",
+        )
     root = Path(project_root).resolve() if project_root else Path.cwd().resolve()
     if not root.is_dir():
         return _err("INVALID_ARGUMENT", "project_root does not exist")
@@ -106,13 +89,13 @@ def swarm_init(
         eff_ref = ws.resolve_base_ref(root, base_ref)
         conn.execute(
             "INSERT INTO swarms (swarm_id, title, project_root, base_ref, workspace_root, default_model, default_harness, "
-            "default_workspace_mode, max_parallel, max_workers, default_max_depth, default_token_budget, timeout_sec, verify_cmd, "
-            "status, revision, request_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)",
+            "default_workspace_mode, max_parallel, max_workers, default_max_depth, default_token_budget, global_token_budget, "
+            "timeout_sec, verify_cmd, status, revision, request_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)",
             (
                 sid, title_s, str(root), eff_ref, str(ws_root), eff_model, eff_harness, workspace_mode,
-                int(max_parallel), int(max_workers), int(max_depth), int(token_budget), int(timeout_sec),
-                (verify_cmd or "").strip() or None, req, now, now,
+                int(max_parallel), int(max_workers), int(max_depth), int(token_budget), int(global_token_budget),
+                int(timeout_sec), (verify_cmd or "").strip() or None, req, now, now,
             ),
         )
         store.record_board_post(
@@ -205,6 +188,15 @@ def swarm_add(
             return _err("CONFLICT", "swarm is finalized", swarm_id=swarm_id, revision=sw["revision"])
         store.reap_dead_workers(conn, swarm_id, pid_alive_fn=pid_alive_fn, in_tx=True)
         sw = store.get_swarm(conn, swarm_id) or sw
+        gb = store.check_swarm_budget(conn, swarm_id)
+        if gb["exceeded"]:
+            conn.execute("ROLLBACK")
+            return _err(
+                "SWARM_BUDGET_EXCEEDED",
+                f"swarm global_token_budget exhausted ({gb['tokens_used']}/{gb['global_token_budget']})",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
 
         req = (request_id or "").strip()
         if req:
@@ -404,7 +396,8 @@ def swarm_post(
             pend = json.loads(w.get("pending_mentions") or "[]")
             pend.append(f"[{author}] {body_s}")
             t_budget, t_used = int(w.get("token_budget") or 0), int(w.get("tokens_used") or 0)
-            budget_ok = not (t_budget > 0 and t_used >= t_budget)
+            gb_ok = not store.check_swarm_budget(conn, swarm_id)["exceeded"]
+            budget_ok = gb_ok and not (t_budget > 0 and t_used >= t_budget)
             if w["state"] in store.RESUMABLE_STATES:
                 if slots <= 0 or not budget_ok:
                     conn.execute(
@@ -608,26 +601,6 @@ def swarm_summary(swarm_id: str, *, project_root: str | Path | None = None, db_p
     return snap
 
 
-def swarm_model(swarm_id: str, *, model: str = "", project_root: str | Path | None = None, db_path: str | Path | None = None) -> dict[str, Any]:
-    dbp = _db_for(project_root, db_path)
-    conn = store.connect(dbp)
-    try:
-        sw = store.get_swarm(conn, swarm_id)
-        if not sw:
-            return _err("NOT_FOUND", "swarm not found", swarm_id=swarm_id)
-        m_s = (model or "").strip()
-        if m_s:
-            conn.execute("BEGIN IMMEDIATE")
-            now = time.time()
-            conn.execute("UPDATE swarms SET default_model = ?, updated_at = ? WHERE swarm_id = ?", (m_s, now, swarm_id))
-            store.bump_revision(conn, swarm_id, now=now)
-            conn.execute("COMMIT")
-            sw = store.get_swarm(conn, swarm_id) or sw
-        return {"ok": True, "command": "swarm.model", "swarm_id": swarm_id, "revision": int(sw["revision"]), "default_model": sw["default_model"]}
-    finally:
-        conn.close()
-
-
 def swarm_finalize(
     swarm_id: str, *, cleanup: bool = False, project_root: str | Path | None = None, db_path: str | Path | None = None, pid_alive_fn=None
 ) -> dict[str, Any]:
@@ -751,7 +724,9 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             harness=str(p.get("harness") or "pi"), workspace_mode=str(p.get("workspace_mode") or "branch"),
             base_ref=str(p.get("base_ref") or ""), max_parallel=int(p.get("max_parallel", 4)),
             max_workers=int(p.get("max_workers", 32)), max_depth=int(p.get("max_depth", 3)),
-            token_budget=int(p.get("token_budget", 0)), timeout_sec=int(p.get("timeout_sec", 300)),
+            token_budget=int(p.get("token_budget", 0)),
+            global_token_budget=int(p.get("global_token_budget", 0)),
+            timeout_sec=int(p.get("timeout_sec", 300)),
             verify_cmd=str(p.get("verify_cmd") or ""), request_id=str(p.get("request_id") or ""), db_path=p.get("db_path"),
         )
     sid = str(p.get("swarm_id") or "")
@@ -806,6 +781,11 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
         )
     if cmd == "status":
         return swarm_status(sid, wave=p.get("wave"), project_root=p.get("project_root"), db_path=p.get("db_path"))
+    if cmd == "health":
+        return swarm_health(
+            sid, stall_sec=int(p.get("stall_sec", 180)), auto_trip_budget=bool(p.get("auto_trip_budget", True)),
+            project_root=p.get("project_root"), db_path=p.get("db_path"),
+        )
     if cmd == "board":
         return swarm_board(sid, after=int(p.get("after", 0)), limit=int(p.get("limit", 50)), project_root=p.get("project_root"), db_path=p.get("db_path"))
     if cmd == "post":
@@ -834,6 +814,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_i.add_argument("--title", required=True); p_i.add_argument("--model", default=""); p_i.add_argument("--harness", choices=rds_harness.VALID_HARNESS_OPTS, default="pi")
     p_i.add_argument("--workspace-mode", choices=VALID_MODES, default="branch"); p_i.add_argument("--base-ref", default=""); p_i.add_argument("--max-parallel", type=int, default=4)
     p_i.add_argument("--max-workers", type=int, default=32); p_i.add_argument("--max-depth", type=int, default=3); p_i.add_argument("--token-budget", type=int, default=0)
+    p_i.add_argument("--global-token-budget", type=int, default=0)
     p_i.add_argument("--timeout", type=int, default=300); p_i.add_argument("--verify-cmd", default=""); p_i.add_argument("--request-id", default="")
     common_db(p_i)
 
@@ -872,6 +853,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hn = sub.add_parser("harnesses"); p_hn.add_argument("--no-version", action="store_true"); p_hn.add_argument("--timeout", type=float, default=4.0); p_hn.add_argument("--json", action="store_true")
 
     p_st = sub.add_parser("status"); p_st.add_argument("swarm_id"); p_st.add_argument("--wave", type=int, default=None); common_db(p_st)
+    p_hl = sub.add_parser("health")
+    p_hl.add_argument("swarm_id"); p_hl.add_argument("--stall-sec", type=int, default=180)
+    p_hl.add_argument("--no-trip", action="store_true"); common_db(p_hl)
     p_bd = sub.add_parser("board"); p_bd.add_argument("swarm_id"); p_bd.add_argument("--after", type=int, default=0); p_bd.add_argument("--limit", type=int, default=50); common_db(p_bd)
     p_po = sub.add_parser("post"); p_po.add_argument("swarm_id"); p_po.add_argument("--author", default="coordinator"); p_po.add_argument("--body", required=True); p_po.add_argument("--artifact", action="append", default=[]); common_db(p_po)
     p_pr = sub.add_parser("prune"); p_pr.add_argument("swarm_id"); p_pr.add_argument("worker_pos", nargs="?"); p_pr.add_argument("--worker", default=""); p_pr.add_argument("--reason", required=True); p_pr.add_argument("--evidence", required=True); p_pr.add_argument("--no-do-not-retry", action="store_true"); p_pr.add_argument("--cleanup", action="store_true"); common_db(p_pr)
@@ -920,6 +904,7 @@ def main(argv: list[str] | None = None) -> int:
                 title=args.title, project_root=args.project_root, model=args.model, harness=args.harness,
                 workspace_mode=args.workspace_mode, base_ref=args.base_ref, max_parallel=args.max_parallel,
                 max_workers=args.max_workers, max_depth=args.max_depth, token_budget=args.token_budget,
+                global_token_budget=args.global_token_budget,
                 timeout_sec=args.timeout, verify_cmd=args.verify_cmd, request_id=args.request_id, db_path=args.db,
             )
         elif args.cmd in ("add", "expand"):
@@ -961,6 +946,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "status":
             res = swarm_status(args.swarm_id, wave=args.wave, project_root=args.project_root, db_path=args.db)
+        elif args.cmd == "health":
+            res = swarm_health(
+                args.swarm_id, stall_sec=args.stall_sec, auto_trip_budget=not args.no_trip,
+                project_root=args.project_root, db_path=args.db,
+            )
         elif args.cmd == "board":
             res = swarm_board(args.swarm_id, after=args.after, limit=args.limit, project_root=args.project_root, db_path=args.db)
         elif args.cmd == "post":
