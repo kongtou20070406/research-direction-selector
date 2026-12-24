@@ -1,4 +1,4 @@
-"""v9.6.3 tests: Human-owned Chinese paragraph logic, Page-1 0-token guards, 0%-FP pre-AI calibration & zero-lookahead front-read."""
+"""v9.6.3 tests: Human-owned native-language 1-sentence/para plan, Page-1 0-token guards, 0%-FP pre-AI calibration & zero-lookahead front-read."""
 
 from __future__ import annotations
 
@@ -255,11 +255,11 @@ def test_human_owned_zh_logic_protocol_and_charter_caps() -> None:
     tr = (ROOT / "skills" / "paper-write" / "triggers.json").read_text(encoding="utf-8")
     br = section_brief.format_brief_markdown(section_brief.build_brief("intro", venue="cvpr"))
 
-    assert "中文逐段逻辑单" in sk and "Page-1 firewall" in sk
-    assert "中文逐段逻辑单" in wc and "Page-1 firewall" in wc
-    assert "Stage 0.5" in mg and "中文逐段逻辑单" in mg
-    assert "ZH para logic" in tr
-    assert "Page-1 firewall" in br and "LLM Zip-Archive Intro" in br
+    assert "native-language 1-sentence" in sk and "Page-1 firewall" in sk
+    assert "native-language 1-sentence" in wc and "Page-1 firewall" in wc
+    assert "Stage 0.5" in mg and "Native-Language Paragraph Plan" in mg
+    assert "native 1-sent/para" in tr
+    assert "Page-1 firewall" in br and "1-sentence native-language summary" in br and "LLM Zip-Archive Intro" in br
 
     for rel in (
         "scripts/rds_paper_front_read.py",

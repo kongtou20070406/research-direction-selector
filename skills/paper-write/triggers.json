@@ -35,7 +35,7 @@
         "method\\s+paper", "method[- ]first", "story\\s+blueprint", "narrative\\s+rope"
       ],
       "ref": "references/method-story-guide.md#stage-0-scope-blueprint",
-      "then": "Calibrate on 2 venue anchor papers, draft 1-page blueprint.md (3-layer framing) + human-locked ZH para logic before EN .tex, run rds pitch, get sign-off.",
+      "then": "Calibrate on 2 venue anchor papers, draft 1-page blueprint.md (3-layer framing) + human-locked native 1-sentence/para plan before EN .tex, run rds pitch, get sign-off.",
       "cooldown_turns": 3
     },
     {
@@ -64,7 +64,7 @@
         "\\b(?:polish|tighten|de-?scar|over-?defen\\w*|camera[- ]ready|final\\s+pass|read[- ]through)\\b"
       ],
       "ref": "references/writing-craft.md#calm-revision-discipline",
-      "then": "Silent rds issues ingest + outline|reader (ZH para logic + plain outline/claim table); Three-Track: Track 1 evidence, Track 2 whole-paragraph rewrite, Track 3 single-section close-read.",
+      "then": "Silent rds issues ingest + outline|reader (native 1-sent/para + plain outline/claim table); Three-Track: Track 1 evidence, Track 2 whole-paragraph rewrite, Track 3 single-section close-read.",
       "state_trigger": "populated_manuscript",
       "cooldown_turns": 3
     }
