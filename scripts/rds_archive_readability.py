@@ -12,7 +12,18 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-_SKIP_DIRS = frozenset({".git", ".gate_cache", ".rds", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".hypothesis", "papers", "dist", "build"})
+_SKIP_DIRS = frozenset({
+    ".git", ".gate_cache", ".rds", ".venv", "venv", "node_modules", "__pycache__",
+    ".pytest_cache", ".hypothesis", "papers", "dist", "build", "90-自动生成", "auto_generated", "auto-generated",
+})
+_AI_STATE_FILES = frozenset({"status.md", "notebook.md"})
+_THEORY_FM_RE = re.compile(r"^\s*(?:type|kind|audience)\s*:\s*(?:theory|dual|dual[-_ ]?theory|theorem|proof)\b", re.I | re.M)
+_THEORY_SPLIT_HEADING_RE = re.compile(
+    r"\b(?:exact\s+skeleton|shared\s+exact|explicit\s+assumptions?|assumptions?\s+table|theorem|proposition|lemma|"
+    r"proof\s+(?:chain|sketch|outline)|verification\s+anchors?|continuation\s+anchors?|dead\s+ends?|falsified\s+paths?)\b"
+    r"|精确前提|精确骨架|核心算式|定理陈述|证明链|检验脚本|接续锚点|已排除死胡同|负记忆",
+    re.I,
+)
 _RAW_FENCE_LANGS = frozenset({"", "txt", "text", "log", "stdout", "stderr", "output", "console", "json", "jsonl"})
 _TOP_ART_LANGS = _RAW_FENCE_LANGS | frozenset({"bash", "sh", "shell", "ps1", "powershell", "yaml", "yml", "toml", "ini"})
 _SETUP_HEADING_RE = re.compile(
@@ -265,20 +276,46 @@ def _check_cli_noise(outside: list[tuple[int, str]]) -> dict[str, Any] | None:
     return _mk_finding("ARCH-CLI-NOISE", hits[0]["line"], len(hits), hits) if len(hits) >= 4 else None
 
 
+def _slice_dual_theory_top(
+    raw_text: str, numbered: list[tuple[int, str]]
+) -> tuple[str, list[tuple[int, str]]]:
+    """Detect Dual-Read Theory Notes and return only the Top human-intuition block for prose auditing."""
+    fm_block = ""
+    raw_lines = (raw_text or "").splitlines()
+    if raw_lines and raw_lines[0].strip() == "---":
+        for j in range(1, min(len(raw_lines), 45)):
+            if raw_lines[j].strip() in ("---", "..."):
+                fm_block = "\n".join(raw_lines[1:j])
+                break
+    fm_theory = bool(_THEORY_FM_RE.search(fm_block))
+    split_idx = -1
+    for i, (_, ln) in enumerate(numbered):
+        if (mh := _HEADING_RE.match(ln)) and _THEORY_SPLIT_HEADING_RE.search(mh.group(1)):
+            split_idx = i
+            break
+    math_hits = len(_INLINE_MATH_RE.findall(raw_text or "")) + (raw_text or "").count("$$") // 2
+    if fm_theory or (split_idx >= 0 and math_hits >= 2):
+        top = numbered[:split_idx] if split_idx > 0 else (numbered[:12] if split_idx == 0 else numbered)
+        return ("dual_theory", top)
+    return ("human_note", numbered)
+
+
 def audit_archive_markdown(text: str, *, name: str = "note.md") -> dict[str, Any]:
     """Audit one Markdown archive string for 5 computable 'Not-For-Humans' defects (0 LLM tokens)."""
     numbered = _strip_frontmatter_and_comments(text)
-    outside, blocks = _split_fenced_blocks(numbered)
-    total_en = sum(len(_EN_WORD_RE.findall(ln)) for _, ln in numbered)
-    total_cjk = sum(len(_CJK_CHAR_RE.findall(ln)) for _, ln in numbered)
+    audience, scoped = _slice_dual_theory_top(text, numbered)
+    outside, blocks = _split_fenced_blocks(scoped)
+    total_en = sum(len(_EN_WORD_RE.findall(ln)) for _, ln in scoped)
+    total_cjk = sum(len(_CJK_CHAR_RE.findall(ln)) for _, ln in scoped)
     checks = (
-        _check_no_verdict_top(numbered, total_en, total_cjk), _check_log_diary_wall(outside, blocks),
+        _check_no_verdict_top(scoped, total_en, total_cjk), _check_log_diary_wall(outside, blocks),
         _check_codename_sludge(outside), _check_dense_brick(outside), _check_cli_noise(outside),
     )
     findings = [c for c in checks if c is not None]
     return {
-        "mode": "archive", "name": name, "ok": not findings, "status": "PASS" if not findings else "FAIL",
-        "words": total_en, "cjk_chars": total_cjk, "finding_count": len(findings), "findings": findings,
+        "mode": "archive", "audience": audience, "name": name, "ok": not findings,
+        "status": "PASS" if not findings else "FAIL", "words": total_en, "cjk_chars": total_cjk,
+        "finding_count": len(findings), "findings": findings,
         "rewrite_prescriptions": [_RULE_META[f["code"]][1] for f in findings if f["code"] in _RULE_META],
     }
 
@@ -290,16 +327,23 @@ def audit_archive_path(path: Path) -> dict[str, Any]:
         raise FileNotFoundError(f"archive target not found: {p}")
     if p.is_file():
         return {**audit_archive_markdown(p.read_text(encoding="utf-8-sig", errors="replace"), name=p.name), "path": str(p)}
-    md_files = sorted(f for f in p.rglob("*.md") if f.is_file() and not any(part in _SKIP_DIRS for part in f.relative_to(p).parts))
+    all_md = sorted(f for f in p.rglob("*.md") if f.is_file() and not any(part in _SKIP_DIRS for part in f.relative_to(p).parts))
+    md_files, skipped_ai = [], []
+    for f in all_md:
+        if f.name.lower() in _AI_STATE_FILES:
+            skipped_ai.append(f.relative_to(p).as_posix())
+        else:
+            md_files.append(f)
     all_findings, file_rows = [], []
     for f in md_files:
         rel = f.relative_to(p).as_posix()
         sub = audit_archive_markdown(f.read_text(encoding="utf-8-sig", errors="replace"), name=rel)
-        file_rows.append({"file": rel, "ok": sub["ok"], "finding_count": sub["finding_count"], "codes": [i["code"] for i in sub["findings"]]})
+        file_rows.append({"file": rel, "audience": sub["audience"], "ok": sub["ok"], "finding_count": sub["finding_count"], "codes": [i["code"] for i in sub["findings"]]})
         all_findings.extend({**item, "file": rel} for item in sub["findings"])
     seen_codes = list(dict.fromkeys(i["code"] for i in all_findings))
     return {
-        "mode": "archive", "name": p.name, "path": str(p), "files_checked": len(md_files), "ok": not all_findings,
+        "mode": "archive", "name": p.name, "path": str(p), "files_checked": len(md_files),
+        "skipped_ai_state": skipped_ai, "ok": not all_findings,
         "status": "PASS" if not all_findings else "FAIL", "finding_count": len(all_findings), "findings": all_findings,
         "files": file_rows, "rewrite_prescriptions": [_RULE_META[c][1] for c in seen_codes if c in _RULE_META],
     }

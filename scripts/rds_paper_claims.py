@@ -606,10 +606,11 @@ def run_outline_impl(
             "drifted_claim_count": 0,
             "unsupported_claim_count": 0,
             "front_read": front_res,
+        "prior_art": pa_items[:6],
             "front_blocking_count": int(front_res.get("blocking_count") or 0),
             "front_eviction_count": int(front_res.get("eviction_count") or 0),
         }
-        res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir))
+        res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir, raw_text=main_text))
         (out_dir / "outline_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return res
 
@@ -637,12 +638,13 @@ def run_outline_impl(
         "unsupported_claim_count": len(claim_audit["unsupported_claims"]),
         "lock_breach_count": len(det_chk["lock_breaches"]),
         "front_read": front_res,
+        "prior_art": pa_items[:6],
         "front_blocking_count": f_blk,
         "front_eviction_count": f_ev,
         "claim_audit": claim_audit,
         "deterministic_check": det_chk,
     }
-    res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir))
+    res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir, raw_text=main_text))
     (out_dir / "outline_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return res
 

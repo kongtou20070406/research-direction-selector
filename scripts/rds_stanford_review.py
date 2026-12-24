@@ -23,17 +23,65 @@ sys.dont_write_bytecode = True
 _DELETE_ACTION_RE = re.compile(
     r"\b(?:delete|remove|drop|cut)\b[^.\n]{0,45}\b(?:sentence|paragraph|claim|line|clause)s?\b", re.I
 )
+_EXPERIMENT_ACTION_RE = re.compile(
+    r"\b(?:train|retrain|fine-?tune|run\s+(?:an?\s+)?(?:additional|matched|new|full)?\s*"
+    r"(?:control|ablation|experiment|sweep|seed|probe)|"
+    r"add\s+(?:an?\s+)?(?:matched\s+)?(?:baseline|control|ablation|variant|measurement|probe)|"
+    r"recomput\w+|measure\s+(?:latency|memory|throughput|erf|runtime)|"
+    r"evaluate\s+(?:on|across)\s+(?:additional|held-out|new))\b",
+    re.I,
+)
+_TRAIN_RUN_RE = re.compile(
+    r"\b(?:train|retrain|fine-?tune|pretrain|2x2|2×2|factorial|multi-seed|full\s+(?:sweep|run))\b", re.I
+)
+_ZERO_TRAIN_PROBE_RE = re.compile(
+    r"\b(?:measurement|cached|latency|vram|memory|throughput|recomput\w+|erf|gradient|inference|"
+    r"probe|audit|check\s+(?:table|checkpoint)|existing\s+checkpoint|without\s+retrain)\b",
+    re.I,
+)
 
 
 def _is_delete_proposal(item: dict[str, Any]) -> bool:
     cf = str(item.get("cheapest_fix") or "").strip().lower()
-    if cf in ("delete", "amputate-reframe"):
+    if cf == "delete":
         return True
     return bool(_DELETE_ACTION_RE.search(f"{item.get('fix') or ''} {item.get('issue') or ''}"))
 
 
-def _clean(val: Any, limit: int = 240) -> str:
-    return " ".join(str("" if val is None else val).splitlines()).strip()[:limit]
+def _is_scope_reframe(item: dict[str, Any]) -> bool:
+    return str(item.get("cheapest_fix") or "").strip().lower() == "amputate-reframe" and not _is_delete_proposal(item)
+
+
+def _classify_compute_roi(text: str, *, cheapest_fix: str = "") -> tuple[int, str]:
+    cf = (cheapest_fix or "").strip().lower()
+    if cf in ("narrow", "reaggregate", "reword-definition", "check-table", "verify", "amputate-reframe"):
+        return (0, "Tier 0 · 0-compute / Table Check")
+    if _TRAIN_RUN_RE.search(text):
+        return (2, "Tier 2 · Training Run (check existing tables first)")
+    if _ZERO_TRAIN_PROBE_RE.search(text):
+        return (1, "Tier 1 · ~1-min Zero-Training Probe")
+    if cf == "experiment" or _EXPERIMENT_ACTION_RE.search(text):
+        return (2, "Tier 2 · Experiment / Control")
+    return (0, "Tier 0 · 0-compute / Scope")
+
+
+def _clean(val: Any, limit: int = 380) -> str:
+    s = " ".join(str("" if val is None else val).splitlines()).strip()
+    if len(s) <= limit:
+        return s
+    half = max(24, limit // 2)
+    win = s[: limit + 1]
+    best_sent = -1
+    for sep in (". ", "! ", "? "):
+        pos = win.rfind(sep, half)
+        if pos > best_sent:
+            best_sent = pos
+    if best_sent >= half:
+        return s[: best_sent + 1].rstrip()
+    cut = s.rfind(" ", 0, max(12, limit - 2))
+    if cut >= max(12, limit // 3):
+        return s[:cut].rstrip(" ,;:-") + "..."
+    return s[: max(1, limit - 3)].rstrip() + "..."
 
 
 def _as_list(val: Any) -> list[Any]:
@@ -60,35 +108,46 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
     triage = payload.get("triage") if isinstance(payload.get("triage"), dict) else {}
     prior_art = [p for p in _as_list(payload.get("prior_art")) if isinstance(p, dict)]
 
-    summaries = [_clean(r.get("summary"), 320) for r in reviews if _clean(r.get("summary"))]
-    core_bets = [_clean(r.get("peak_contribution") or r.get("big_discovery_one_liner"), 220) for r in reviews]
+    summaries = [_clean(r.get("summary"), 520) for r in reviews if _clean(r.get("summary"))]
+    core_bets = [_clean(r.get("peak_contribution") or r.get("big_discovery_one_liner"), 400) for r in reviews]
     core_bets = [c for c in core_bets if c]
     if not summaries:
         gv = (payload.get("global_editor") or {}).get("verdict") if isinstance(payload.get("global_editor"), dict) else {}
         ov = payload.get("verdict") if isinstance(payload.get("verdict"), dict) else {}
-        s0 = _clean(gv.get("narrative_spine") or ov.get("top_structural_defect") or payload.get("message"), 280)
+        s0 = _clean(gv.get("narrative_spine") or ov.get("top_structural_defect") or payload.get("message"), 420)
         if s0:
             summaries.append(s0)
 
     strengths: list[str] = []
     for r in reviews:
         for s in _as_list(r.get("strengths")):
-            cs = _clean(s, 220)
+            cs = _clean(s, 380)
             if cs and cs not in strengths:
                 strengths.append(cs)
 
-    ev_gaps, exp_frictions, auto_fixes, human_decisions = [], [], [], []
+    ev_gaps, exp_frictions, auto_fixes = [], [], []
+    human_decisions: list[tuple[int, str]] = []
     for b in _as_list(triage.get("evidence_blockers")):
         if isinstance(b, dict):
             ev_gaps.append(b)
-            if fix := _clean(b.get("fix") or b.get("issue"), 200):
-                human_decisions.append(f"[{_clean(b.get('location') or 'Evidence', 32)}] {fix}")
+            body = _clean(b.get("fix") or b.get("issue"), 360)
+            if body:
+                loc = _clean(b.get("location") or "Evidence", 64)
+                rank, tier_lbl = _classify_compute_roi(
+                    f"{b.get('fix') or ''} {b.get('cheapest_fix_why') or ''}",
+                    cheapest_fix=str(b.get("cheapest_fix") or ""),
+                )
+                human_decisions.append((rank, f"[{tier_lbl}] [{loc}] {body}"))
     for b in _as_list(triage.get("prose_blockers")):
         if isinstance(b, dict):
             exp_frictions.append(b)
-            dst, loc, body = _clean(b.get("destination") or "in_place", 24), _clean(b.get("location") or "Prose", 32), _clean(b.get("fix") or b.get("issue"), 180)
+            dst = _clean(b.get("destination") or "in_place", 28)
+            loc = _clean(b.get("location") or "Prose", 64)
+            body = _clean(b.get("fix") or b.get("issue"), 340)
             if _is_delete_proposal(b):
-                human_decisions.append(f"[Delete Decision: Keep / Relocate / Delete] [{loc}] {body}")
+                human_decisions.append((-1, f"[Delete Decision: Keep / Relocate / Delete] [{loc}] {body}"))
+            elif _is_scope_reframe(b):
+                human_decisions.append((0, f"[Scope Reframe Decision | Tier 0] [{loc}] {body}"))
             else:
                 auto_fixes.append(f"[Route -> {dst}] {loc}: {body}")
 
@@ -96,7 +155,7 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
     if not ev_gaps and not exp_frictions:
         for r in reviews:
             for w in _as_list(r.get("weaknesses")):
-                cw = _clean(w, 220)
+                cw = _clean(w, 360)
                 if cw:
                     exp_frictions.append({"location": r.get("persona") or "Review", "issue": cw, "destination": "in_place"})
 
@@ -127,7 +186,7 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
         }
         exp_frictions.append(item)
         if item["requires_human_commitment"]:
-            human_decisions.append(f"[{loc_u}] Clarify scientific scope of `{q_u[:50]}`")
+            human_decisions.append((0, f"[{loc_u}] Clarify scientific scope of `{q_u[:50]}`"))
         else:
             auto_fixes.append(f"[Intro Cold-Read] Introduce `{q_u[:50]}` before use in {loc_u}")
     for e in _as_list(fr.get("page1_evictions")):
@@ -152,34 +211,50 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
             sec = _clean(rp_item.get("section") or "Section", 32)
             gd = _clean(rp_item.get("guidance") or "", 160)
             if act == "verify_source":
-                human_decisions.append(f"[{sec}] Verify provenance/source: {gd}")
+                human_decisions.append((0, f"[{sec}] Verify provenance/source: {gd}"))
             else:
                 auto_fixes.append(f"[{act}] {sec}: {gd}")
 
-    # Claim audit & buried assets
+    # Claim audit & buried assets (skip empty placeholder rows from unpopulated ledgers)
     ca = payload.get("claim_audit") if isinstance(payload.get("claim_audit"), dict) else {}
     for uc in _as_list(ca.get("unsupported_claims"))[:4]:
-        if isinstance(uc, dict):
-            ev_gaps.append({
-                "location": _clean(uc.get("location") or "Claim", 32),
-                "issue": f"Claim `{uc.get('claim_id')}` ({uc.get('verdict')}/{uc.get('grounding')}): {_clean(uc.get('proposition'), 140)}",
-            })
-            human_decisions.append(f"[{uc.get('claim_id')}] Confirm scope or supply missing evidence for: {_clean(uc.get('proposition'), 120)}")
+        if not isinstance(uc, dict):
+            continue
+        cid = str(uc.get("claim_id") or "").strip()
+        prop = _clean(uc.get("proposition"), 220)
+        if not prop and cid in ("", "?"):
+            continue
+        ev_gaps.append({
+            "location": _clean(uc.get("location") or "Claim", 48),
+            "issue": f"Claim `{cid or '?'}` ({uc.get('verdict')}/{uc.get('grounding')}): {prop}",
+        })
+        human_decisions.append((0, f"[{cid or 'Claim'}] Confirm scope or supply missing evidence for: {prop}"))
 
     buried = []
     for r in reviews:
         for ba in _as_list(r.get("buried_assets")):
-            cb = _clean(ba, 180)
+            cb = _clean(ba, 340)
             if cb and cb not in buried:
                 buried.append(cb)
-    for am in _as_list(triage.get("amplify_moves"))[:3]:
-        if isinstance(am, dict) and _clean(am.get("action")):
-            auto_fixes.append(f"[Elevate/{_clean(am.get('lever') or 'framing', 16)}] {_clean(am.get('action'), 160)}")
+    for am in _as_list(triage.get("amplify_moves"))[:4]:
+        if not isinstance(am, dict):
+            continue
+        act_raw = str(am.get("action") or "").strip()
+        if not act_raw:
+            continue
+        lev = _clean(am.get("lever") or "framing", 20)
+        act_clean = _clean(act_raw, 340)
+        if lev.lower() in ("experiment", "control", "ablation") or _EXPERIMENT_ACTION_RE.search(act_raw):
+            rank, tier_lbl = _classify_compute_roi(act_raw, cheapest_fix="experiment")
+            human_decisions.append((rank, f"[Elevate/{lev} | {tier_lbl}] {act_clean}"))
+        else:
+            auto_fixes.append(f"[Elevate/{lev}] {act_clean}")
 
+    ordered_hd = [txt for _, txt in sorted(human_decisions, key=lambda x: x[0])]
     return {
         "summaries": summaries, "core_bets": core_bets, "prior_art": prior_art, "strengths": strengths,
         "ev_gaps": ev_gaps, "exp_frictions": exp_frictions, "auto_fixes": list(dict.fromkeys(auto_fixes)),
-        "human_decisions": list(dict.fromkeys(human_decisions)), "buried_assets": buried,
+        "human_decisions": list(dict.fromkeys(ordered_hd)), "buried_assets": buried,
         "front_read": fr, "four_beat_funnel": four_beat,
     }
 
@@ -193,6 +268,47 @@ def _format_four_beat_line(four_beat: dict[str, Any], payload: dict[str, Any]) -
         st = "readable cold" if front_v.get("can_follow_without_peeking") else "cold-read gap detected"
         return f"1. Importance -> 2. Prior Landscape -> 3. Pain Point -> 4. Resolution (reader front check: {st})"
     return "1. Importance -> 2. Prior Landscape -> 3. Pain Point -> 4. Resolution (run `--mode outline` for cold-read check)"
+
+
+def _format_baseline_delta_line(payload: dict[str, Any]) -> str:
+    sb = payload.get("scoreboard") if isinstance(payload.get("scoreboard"), dict) else {}
+    subs = payload.get("subscores") if isinstance(payload.get("subscores"), dict) else {}
+    parts: list[str] = []
+    for k, lbl in (
+        ("method", "Method"), ("novelty", "Novelty"), ("exposition", "Exposition"),
+        ("evidence_validity", "Evidence"), ("question_tension", "Question"),
+    ):
+        val = subs.get(k, sb.get(k))
+        if isinstance(val, (int, float)):
+            parts.append(f"{lbl}={val:g}")
+    for key, lbl in (("delta_vs_prior_summary", "vs_prior"), ("delta_vs_best", "vs_best")):
+        dv = payload.get(key, sb.get(key))
+        if isinstance(dv, (int, float)):
+            parts.append(f"{lbl}={dv:+.2f}")
+    return " | ".join(parts)
+
+
+def _auto_behavior(payload: dict[str, Any], *, raw_text: str = "") -> dict[str, Any] | None:
+    """Safely compute 0-token behavioral + L5->L1 experience scorecard for a review target."""
+    try:
+        import rds_paper_behavior as _rpb
+    except Exception:
+        return None
+    rt = str(payload.get("resolved_target") or "").strip()
+    if rt:
+        p = Path(rt)
+        if p.exists() and (p.is_dir() or p.suffix.lower() in (".tex", ".md", ".txt")):
+            try:
+                return _rpb.check_manuscript_behavior(p, record=False)
+            except Exception:
+                pass
+    if raw_text and len(raw_text) >= 120:
+        try:
+            exp = _rpb.audit_prose_experience(raw_text)
+            return {"errors": [], "warnings": list(exp.get("warnings") or []), "experience": exp}
+        except Exception:
+            pass
+    return None
 
 
 def _format_experience_scorecard(exp: dict[str, Any] | None) -> str:
@@ -313,10 +429,15 @@ def format_stanford_review(
         "",
         f"- **Overall Outlook**: {outlook}",
         f"- **Mode / Archetype / Score**: `{mode}` | `{arch}` | {score_s}{chal_note}",
+    ]
+    base_line = _format_baseline_delta_line(payload)
+    if base_line:
+        lines.append(f"- **Subscores & Baseline Delta**: {base_line}")
+    lines.extend([
         f"- **Cadence Signal (Advisory Only)**: {cadence_line}",
         "",
         "## 1. Paper Summary & Core Bet",
-    ]
+    ])
     if info["summaries"]:
         lines.append(info["summaries"][0])
     else:
@@ -332,7 +453,12 @@ def format_stanford_review(
     if info["prior_art"]:
         for pa in info["prior_art"][:4]:
             pid = f"[{pa['id']}] " if pa.get("id") else ""
-            lines.append(f"- {pid}**{_clean(pa.get('title'), 110)}**: {_clean(pa.get('finding'), 170)}")
+            lines.append(f"- {pid}**{_clean(pa.get('title'), 140)}**: {_clean(pa.get('finding'), 240)}")
+    elif int(payload.get("prior_art_count") or 0) > 0:
+        lines.append(
+            f"- {int(payload['prior_art_count'])} local prior-art dossier entries injected into review sandbox "
+            "(inspect `prior_art_dossier.md` in artifact directory)."
+        )
     else:
         lines.append("- No local prior-art dossier entries matched; verify closest baseline contrast manually.")
     for ba in info["buried_assets"][:3]:
@@ -348,15 +474,15 @@ def format_stanford_review(
     lines.extend(["", "## 4. Potential Reasons for Rejection (Weaknesses)"])
     lines.append("### 4a. Scientific & Evidence Gaps")
     if ev_gaps:
-        for g in ev_gaps[:5]:
-            lines.append(f"- **[{_clean(g.get('location') or 'Evidence', 32)}]** {_clean(g.get('issue'), 220)}")
+        for g in ev_gaps[:6]:
+            lines.append(f"- **[{_clean(g.get('location') or 'Evidence', 64)}]** {_clean(g.get('issue'), 380)}")
     else:
         lines.append("- None detected.")
     lines.append("### 4b. Paper-vs-Lab-Report & Readability Friction")
     if exp_frictions:
         for f in exp_frictions[:6]:
             dst = f" *(route -> {f['destination']})*" if f.get("destination") else ""
-            lines.append(f"- **[{_clean(f.get('location') or 'Exposition', 32)}]** {_clean(f.get('issue'), 220)}{dst}")
+            lines.append(f"- **[{_clean(f.get('location') or 'Exposition', 64)}]** {_clean(f.get('issue'), 380)}{dst}")
     else:
         lines.append("- None detected; Pages 1-2 and prose register read cleanly.")
     if ch.get("challenged"):
@@ -390,6 +516,11 @@ def format_stanford_review(
     sci_decs = [hd for hd in human_decisions if not hd.startswith("[Delete Decision")]
     shown_hd = sci_decs[:2] + del_decs[:5]
     if shown_hd:
+        if sci_decs:
+            lines.append(
+                "- *ROI Protocol*: Check existing tables first to refute redundant demands -> "
+                "run ~1-min zero-training probes before committing GPU training; hold Abstract/Intro until approved."
+            )
         for hd in shown_hd:
             lines.append(f"- {hd}")
         if len(sci_decs) > 2:
@@ -408,10 +539,12 @@ def write_stanford_report(
     *,
     behavior: dict[str, Any] | None = None,
     cadence: dict[str, Any] | None = None,
+    raw_text: str = "",
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
+    eff_beh = behavior if behavior is not None else _auto_behavior(payload, raw_text=raw_text)
     dest = out_dir / "review_stanford.md"
-    dest.write_text(format_stanford_review(payload, behavior=behavior, cadence=cadence, out_dir=out_dir), encoding="utf-8")
+    dest.write_text(format_stanford_review(payload, behavior=eff_beh, cadence=cadence, out_dir=out_dir), encoding="utf-8")
     return dest
 
 
@@ -421,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=None, help="Optional Markdown output path")
     args = ap.parse_args(argv)
     payload = json.loads(args.summary_json.expanduser().resolve().read_text(encoding="utf-8-sig"))
-    md = format_stanford_review(payload, out_dir=args.summary_json.parent)
+    md = format_stanford_review(payload, behavior=_auto_behavior(payload), out_dir=args.summary_json.parent)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(md, encoding="utf-8")

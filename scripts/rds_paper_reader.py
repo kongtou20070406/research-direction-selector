@@ -615,9 +615,11 @@ def _stage_reader_sandbox(
     return [f"pages/{p}" for p in all_pages[:max_pages]]
 
 
-def _finalize_reader_output(res: dict[str, Any], out_dir: Path, *, dry_run: bool = False) -> dict[str, Any]:
+def _finalize_reader_output(
+    res: dict[str, Any], out_dir: Path, *, dry_run: bool = False, raw_text: str = ""
+) -> dict[str, Any]:
     if not dry_run:
-        res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir))
+        res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir, raw_text=raw_text))
     (out_dir / "reader_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return res
 
@@ -743,7 +745,7 @@ def _run_coarse_reader(
         "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"),
         "front": results["front"], "body": results["body"], "stalls": all_stalls,
     }
-    return _finalize_reader_output(res, out_dir, dry_run=False)
+    return _finalize_reader_output(res, out_dir, dry_run=False, raw_text=full_text)
 
 
 def run_reader_impl(
@@ -957,7 +959,7 @@ def run_reader_impl(
         "verdict": global_res.get("verdict") or {}, "stalls": [st for sr in body_rs for st in sr["stalls"]],
     }
     res = {
-        **base, "ok": overall_ok, "complete": complete, "prior_art_count": len(pa_items),
+        **base, "ok": overall_ok, "complete": complete, "prior_art_count": len(pa_items), "prior_art": pa_items[:6],
         "stall_count": len(all_stalls), "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"),
         "regressed_count": len(ledger_audit["regressed_ids"]) if ledger_audit else 0,
         "lock_breach_count": len(ledger_audit["violated_lock_ids"]) if ledger_audit else 0,
@@ -971,4 +973,4 @@ def run_reader_impl(
         "unresolved_provenance": g_clean.get("unresolved_provenance", []) if (g_ok and gsok) else [],
         "stalls": all_stalls,
     }
-    return _finalize_reader_output(res, out_dir, dry_run=False)
+    return _finalize_reader_output(res, out_dir, dry_run=False, raw_text=full_text)

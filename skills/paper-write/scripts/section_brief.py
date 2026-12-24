@@ -87,7 +87,7 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
         "moves": [
             "1. Agree on a 5-line Conceptual Storyboard in chat FIRST (1-sentence takeaway, dominant geometric Hero >=45-55% area, eye-flow, <=6 text labels using the single canonical method name, explicit omissions).",
             "2. Encode contrast via physical geometry, directional LightSource 3D shading (`shade_surface_3d`), elevation drop-lines, and value-saturation hierarchy (muted cool gray baselines vs 1 focal hue)—delete floating prose callout boxes and BEST/=Oracle stickers.",
-            "3. Draft caption <= 60 words and <= 3 non-panel parentheses: 1 bold takeaway + minimal panel reading guide, zero bar recitation or hardware shorthand.",
+            "3. Draft caption <= 120 words main (<= 60w secondary) and <= 3 non-panel parentheses: 1 bold takeaway + minimal panel reading guide, zero bar recitation or hardware shorthand.",
             "4. If two visual review rounds still fail, stop patching v14->v18 and reset composition or medium.",
         ],
         "good_exemplar": "[AlphaFold 2 (Nature 2021) / NeRF (ECCV 2020)] Real 3D physical object occupies >= 50% of the canvas with continuous color/shading carrying the core scientific variable directly; minimal 2-4 word direct labels replace callout boxes; supporting quantitative proof sits cleanly beside it.",

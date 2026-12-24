@@ -154,6 +154,21 @@ _ABBREV_DOT_RE = re.compile(
     re.I,
 )
 _ACRONYM_ENTITY_RE = re.compile(r"\b(?:[A-Z]{2,}[A-Za-z0-9-]*|[A-Z][a-z]+[A-Z][A-Za-z0-9-]*)\b")
+_FUTURE_OUTLOOK_RE = re.compile(
+    r"\b(?:future\s+(?:work|research|directions?)|remain[s]?\s+(?:open|for\s+future))\b",
+    re.I,
+)
+_PURE_FLUFF_CLOSURE_RE = re.compile(
+    r"(?:\b(?:highlighting|demonstrating|underscoring|confirming|validating|showcasing|illustrating)\s+"
+    r"(?:its|their|the|our)?\s*(?:strong\s+|remarkable\s+|broad\s+|great\s+|significant\s+)?(?:potential|"
+    r"effectiveness|robustness|viability|efficacy|superiority|versatility|practicality|value|promise|strength)\b"
+    r"|\bpave(?:s|ing)?\s+the\s+way\s+for\b"
+    r"|\b(?:open(?:s|ing)?\s+(?:new\s+)?avenues?|exciting\s+(?:opportunities|prospects)|"
+    r"promising\s+(?:direction|avenue|foundation)\s+for\s+future)\b"
+    r"|\bthese\s+(?:findings|results)\s+(?:underscore|highlight|demonstrate|confirm)\s+the\s+"
+    r"(?:importance|effectiveness|potential|robustness|viability)\b)",
+    re.I,
+)
 _HOLLOW_CLOSURE_RE = re.compile(
     r"(?:\b(?:highlighting|demonstrating|underscoring|confirming|validating|showcasing|illustrating)\s+"
     r"(?:its|their|the|our)?\s*(?:strong\s+|remarkable\s+|broad\s+|great\s+|significant\s+)?(?:potential|"
@@ -470,7 +485,7 @@ def audit_prose_experience(raw_tex: str, *, rel: str = "main.tex") -> dict[str, 
     warnings: list[str] = []
     prescriptions: list[dict[str, Any]] = []
 
-    for pid, _sec, _idx, raw_p in raw_ps:
+    for pid, sec, _idx, raw_p in raw_ps:
         plain = _plain_prose(raw_p)
         sents = _split_sentences(plain)
         if not sents:
@@ -478,11 +493,18 @@ def audit_prose_experience(raw_tex: str, *, rel: str = "main.tex") -> dict[str, 
         w_lens = [len(_SENT_TOK_RE.findall(s)) for s in sents]
         all_lens.extend(w_lens)
 
-        # L3: EXP-HOLLOW-CLOSURE (>=3 sents, generic commentary final sentence, 0 concrete entity overlap)
+        # L3: EXP-HOLLOW-CLOSURE (>=3 sents, generic commentary final sentence, 0 concrete entity overlap;
+        # exempt genuine concrete Limitations/Future-Work sentences in Conclusion that name >=3 technical entities)
         if len(sents) >= 3 and _HOLLOW_CLOSURE_RE.search(sents[-1]):
             prior_ents = _concrete_entities(" ".join(sents[:-1]))
             last_ents = _concrete_entities(sents[-1])
-            if not (prior_ents & last_ents):
+            concrete_outlook = (
+                sec == "conclusion"
+                and bool(_FUTURE_OUTLOOK_RE.search(sents[-1]))
+                and not _PURE_FLUFF_CLOSURE_RE.search(sents[-1])
+                and len(last_ents) >= 3
+            )
+            if not concrete_outlook and not (prior_ents & last_ents):
                 hollow_cnt += 1
                 msg = (
                     f"EXP-HOLLOW-CLOSURE {pid}: closing sentence is generic commentary with 0 concrete entity "
@@ -739,9 +761,34 @@ def analyze_edit_pair(
     }
 
 
+_INPUT_TEX_RE = re.compile(r"(?<!\\)\\(?:input|include)\{([^}]+)\}")
+
+
+def _expand_tex_inputs(tex_file: Path, seen: set[Path] | None = None) -> str:
+    seen = set() if seen is None else seen
+    resolved = tex_file.expanduser().resolve()
+    if resolved in seen or not resolved.is_file():
+        return ""
+    seen.add(resolved)
+    raw = resolved.read_text(encoding="utf-8-sig", errors="replace")
+
+    def _repl(m: re.Match[str]) -> str:
+        rel = m.group(1).strip()
+        if not rel or "sections_zh" in rel.replace("\\", "/") or rel.endswith("_zh") or rel.endswith("_zh.tex"):
+            return ""
+        cand = resolved.parent / (rel if rel.endswith(".tex") else f"{rel}.tex")
+        if cand.is_file():
+            return "\n" + _expand_tex_inputs(cand, seen) + "\n"
+        return m.group(0)
+
+    return _INPUT_TEX_RE.sub(_repl, raw)
+
+
 def _collect_paper_text(target: Path) -> tuple[Path, str]:
     tgt = target.expanduser().resolve()
     if tgt.is_file():
+        if tgt.suffix.lower() == ".tex":
+            return tgt.parent, _expand_tex_inputs(tgt)
         return tgt.parent, tgt.read_text(encoding="utf-8-sig", errors="replace")
     files = sorted(p for p in tgt.rglob("*.tex") if p.is_file() and ".gate_cache" not in p.parts and "_easyread" not in p.parts)
     if not files:

@@ -570,7 +570,7 @@ def run_panel(
 
         res: dict[str, Any] = {
             "mode": "freeze" if freeze else "review", "scoring_mode": "formative" if eff_formative else "scored",
-            "archetype": eff_arch, "tier": eff_tier, "prior_art_count": len(pa_items),
+            "archetype": eff_arch, "tier": eff_tier, "prior_art_count": len(pa_items), "prior_art": pa_items[:6],
             "ok": panel_ok, "panel_complete": panel_complete, "freeze_allowed": freeze_allowed,
             "valid_reviewers": len(ok_reviews), "requested_reviewers": len(personas), "isolated_cwd": True,
             "resolved_target": str(target), "audit_summary_embedded": bool(aud_blk),
@@ -644,7 +644,7 @@ def run_panel(
                     triage["scoreboard"].update(
                         decision_state=err_code, loop_decision="history_commit_rejected", panel_complete=False
                     )
-        rds_stanford_review.write_stanford_report(res, out_dir)
+        rds_stanford_review.write_stanford_report(res, out_dir, raw_text=text)
         res["stanford_report"] = str(out_dir / "review_stanford.md")
         return _write_json(out_dir / "panel_summary.json", res)
     finally:
