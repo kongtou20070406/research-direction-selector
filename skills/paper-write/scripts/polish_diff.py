@@ -218,7 +218,7 @@ def extract_facts(raw_text: str) -> dict[str, Any]:
         "page1_math": p1_math, "page1_parens": p1_parens,
     }
 
-def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scope_allowance: int = 0, changed_files: list[str] | None = None, allow_cite_changes: bool = False, allow_math_changes: bool = False, max_hedge_delta: int = 2, max_limitations_delta: int = 80) -> dict[str, Any]:
+def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scope_allowance: int = 0, changed_files: list[str] | None = None, allow_cite_changes: bool = False, allow_math_changes: bool = False, require_delete_approval: bool = False, max_hedge_delta: int = 2, max_limitations_delta: int = 80) -> dict[str, Any]:
     """Compare old vs. new manuscript text under stage-separated edit discipline (science|story|language|visual)."""
     eff_stage = (stage or "language").strip().lower()
     if eff_stage not in STAGES: raise ValueError(f"unknown stage {stage!r}; expected one of {STAGES}")
@@ -271,10 +271,15 @@ def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scop
             f"PAGE1-CREEP: revision added +{p1_dm} inline math & +{p1_dp} explanatory paren(s) to Abstract/Intro; "
             "route complexity/norm/rebuttal details to §Method/§Ablation/Appendix instead of crowding Page 1"
         )
+    deleted_sents: list[dict[str, Any]] = []
     if eff_stage in ("story", "language", "visual"):
         beh = rds_paper_behavior.analyze_edit_pair(old_text, new_text)
         errors.extend(e for e in (beh.get("errors") or []) if "BEHAV-LOSSY-SQUEEZE" in str(e))
         warnings.extend(w for w in (beh.get("warnings") or []) if "BEHAV-REBUTTAL-BLEED" in str(w))
+        deleted_sents = list(beh.get("deleted_sentences") or [])
+        for w in beh.get("warnings") or []:
+            if "BEHAV-SENTENCE-DELETED" in str(w):
+                (errors if require_delete_approval else warnings).append(w)
 
     return {
         "passed": not errors,
@@ -293,6 +298,7 @@ def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scop
             "limitations_delta": lim_delta,
             "page1_math_delta": p1_dm,
             "page1_parens_delta": p1_dp,
+            "deleted_sentences": deleted_sents,
             "changed_files": {k: v for k, v in file_cls.items() if v},
         },
     }
@@ -326,6 +332,7 @@ def compare_git_ref(
     scope_allowance: int = 0,
     allow_cite_changes: bool = False,
     allow_math_changes: bool = False,
+    require_delete_approval: bool = False,
 ) -> dict[str, Any]:
     """Compare manuscript .tex/.md files under `target` against `since_ref` (vs. working tree or `head_ref`)."""
     tgt = target.expanduser().resolve()
@@ -370,6 +377,7 @@ def compare_git_ref(
         changed_files=changed,
         allow_cite_changes=allow_cite_changes,
         allow_math_changes=allow_math_changes,
+        require_delete_approval=require_delete_approval,
     )
     res["since"] = since_ref
     res["head"] = head_ref or "WORKTREE"
@@ -382,14 +390,14 @@ def save_polish_snapshot(target: Path, out_path: Path) -> Path:
     payload = {"target": str(tgt), "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "raw_text": raw, "files": {k: hashlib.sha256(v.encode("utf-8")).hexdigest()[:16] for k, v in fmap.items()}, "summary": {"table_rows": sum(facts["table_rows"].values()), "math_blocks": sum(facts["math_blocks"].values()), "cites": len(facts["cites"]), "hedges": facts["hedges"], "limitations_units": facts["limitations_units"]}}
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"); return out
 
-def check_polish_snapshot(target: Path, snap_path: Path, *, stage: str = "language", scope_allowance: int = 0, allow_cite_changes: bool = False, allow_math_changes: bool = False) -> dict[str, Any]:
+def check_polish_snapshot(target: Path, snap_path: Path, *, stage: str = "language", scope_allowance: int = 0, allow_cite_changes: bool = False, allow_math_changes: bool = False, require_delete_approval: bool = False) -> dict[str, Any]:
     sp = snap_path.expanduser().resolve()
     if not sp.is_file(): raise FileNotFoundError(f"polish snapshot not found: {sp}")
     snap = json.loads(sp.read_text(encoding="utf-8-sig")); new_fmap = _collect_file_map(target.expanduser().resolve())
     of = snap.get("files")
     nh = {k: hashlib.sha256(v.encode("utf-8")).hexdigest()[:16] for k, v in new_fmap.items()} if isinstance(of, dict) else {}
     changed_files = sorted(k for k in (set(of) | set(nh)) if of.get(k) != nh.get(k)) if isinstance(of, dict) else None
-    res = compare_texts(str(snap.get("raw_text") or ""), _FILE_BOUNDARY.join(new_fmap.values()), stage=stage, scope_allowance=scope_allowance, changed_files=changed_files, allow_cite_changes=allow_cite_changes, allow_math_changes=allow_math_changes)
+    res = compare_texts(str(snap.get("raw_text") or ""), _FILE_BOUNDARY.join(new_fmap.values()), stage=stage, scope_allowance=scope_allowance, changed_files=changed_files, allow_cite_changes=allow_cite_changes, allow_math_changes=allow_math_changes, require_delete_approval=require_delete_approval)
     res["snapshot"], res["snapshot_created_at"] = str(sp), snap.get("created_at"); return res
 
 def main(argv: list[str] | None = None) -> int:
@@ -397,9 +405,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("target", type=Path, nargs="?", default=None); ap.add_argument("--since", default=None); ap.add_argument("--head", default=None)
     ap.add_argument("--stage", choices=STAGES, default="language"); ap.add_argument("--scope-allowance", type=int, default=0)
     for flg in ("--snapshot", "--check-snapshot", "--old", "--new"): ap.add_argument(flg, type=Path, default=None)
-    for flg in ("--allow-cite-changes", "--allow-math-changes", "--json"): ap.add_argument(flg, action="store_true")
+    for flg in ("--allow-cite-changes", "--allow-math-changes", "--no-silent-delete", "--json"): ap.add_argument(flg, action="store_true")
     args = ap.parse_args(argv)
-    kw = {"stage": args.stage, "scope_allowance": args.scope_allowance, "allow_cite_changes": args.allow_cite_changes, "allow_math_changes": args.allow_math_changes}
+    kw = {"stage": args.stage, "scope_allowance": args.scope_allowance, "allow_cite_changes": args.allow_cite_changes, "allow_math_changes": args.allow_math_changes, "require_delete_approval": args.no_silent_delete}
     try:
         if args.snapshot is not None:
             if args.target is None: ap.error("target is required with --snapshot")
