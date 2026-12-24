@@ -1,8 +1,4 @@
-"""Pre-write one-shot Section Craft Cards (`rds brief <section>`) grounded in verified pre-2023 classics (0 LLM tokens).
-
-Injects 1 short pre-AI positive exemplar, 1 concrete LLM anti-pattern, and structural drafting moves
-BEFORE drafting or clean-room rewriting each section.
-"""
+"""Pre-write one-shot Section Craft Cards (`rds brief <section>`) with L5->L1 moves & verified classics (0 LLM tokens)."""
 
 from __future__ import annotations
 
@@ -12,9 +8,10 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 _REPO_SCRIPTS = str(Path(__file__).resolve().parents[3] / "scripts")
-if _REPO_SCRIPTS not in sys.path:
-    sys.path.insert(0, _REPO_SCRIPTS)
+if _REPO_SCRIPTS not in sys.path: sys.path.insert(0, _REPO_SCRIPTS)
 import rds_paper_front_read  # noqa: E402
+
+_EXPERIENCE_CONTRACT = "L5->L1 Generative Rhythm & Experience: L5 4-Beat Funnel -> L4 Insight Loop -> L3 Entity Bridge + Concrete Closure -> L2 Crisp <=16w Anchor + Burstiness -> L1 Concrete Subject + Active Verb (structural clarity, never blind AI-score chasing)."
 
 _VENUE_CUES: dict[str, str] = {
     "icml": "ICML/NeurIPS/ICLR: establish the unresolved learning discrepancy, cleanest competing baseline, and generalization boundary.",
@@ -30,120 +27,60 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
     "abstract": {
         "title": "Abstract One-Shot Card (4-Beat Contract)",
         "moves": [
-            "1. Beat 1 — Problem (~15%, 1 sent): state what the problem/task is and why it matters directly (zero 'In recent years'; never open Sentence 1 with your model's parameter count, latency, or score).",
-            "2. Beat 2 — Causal Motivation (~25-30%, 1-2 sents): explain WHY existing approaches fail or hit a structural trade-off at the mechanism level—not just a symptom label.",
-            "3. Beat 3 — What You Do (~30-35%, 2 sents): state the unified top-level mechanism and the core property it changes in plain English; keep hyperparameters, kernel flags, and ablation-control names out of the Abstract.",
-            "4. Beat 4 — Compact Results (<=25-30%, 1-2 sents): report only the headline takeaway with 0-3 decisive numbers and stop cleanly without ', demonstrating/highlighting...' commentary tails.",
-            "5. Layering: keep problem, causal motivation, mechanism, and 0-3 headline results in the Abstract; move secondary ablations, paired-interval/seed disclaimers, cross-task sub-splits, version pins, and GPU/kernel specs to Experiments, Setup, Tables, and Limitations.",
+            "1. Beat 1 — Importance (~15%, 1 sent): state what the domain/problem is and why it matters directly for a zero-background reader (zero 'In recent years'; never open Sentence 1 with parameter count, latency, or score).",
+            "2. Beat 2 — Prior Landscape & Causal Motivation (~25-30%, 1-2 sents): state what prior work does and WHY it hits a concrete wall or structural trade-off at the mechanism level.",
+            "3. Beat 3 — What We Solve (~30-35%, 2 sents): state the unified top-level mechanism and core property changed in plain English (L1 Concrete Subject + Active Verb); keep hyperparameters, kernel flags, and ablation-control names out of the Abstract.",
+            "4. Beat 4 — Compact Results (<=25-30%, 1-2 sents): report only the headline takeaway with 0-3 decisive numbers, anchored by a crisp <=16w sentence (L2), stopping cleanly without ', demonstrating/highlighting...' commentary tails (L3).",
+            "5. Layering: keep the L5 4 outsider beats (Importance -> Prior Landscape -> Pain Point -> What We Solve) and 0-3 headline results in the Abstract; move secondary ablations, paired-interval/seed disclaimers, cross-task sub-splits, version pins, and GPU/kernel specs to Experiments, Setup, Tables, and Limitations.",
         ],
-        "good_exemplar": (
-            "[He et al., CVPR 2016 (ResNet) — Real Failure-Turn + Mechanism] Deeper neural networks are more difficult to train: degradation is not caused by overfitting, as adding more layers leads to higher training error. "
-            "We explicitly reformulate the layers as learning residual functions with reference to the layer inputs, instead of learning unreferenced functions. "
-            "On ImageNet we evaluate residual nets up to 152 layers---8x deeper than VGG yet lower complexity---reaching 3.57% test error."
-        ),
-        "bad_antipattern": (
-            "[LLM Inverted / Mini-Rebuttal Abstract] We present a 3.4M-parameter network running in 18 ms on a single GPU under graph capture. "
-            "A shuffled-control ablation shows disrupting ordering retains most gains while remaining unresolved on a held-out split with wide paired intervals, "
-            "whereas under a matched recipe Method A leads Task 1 and Method B leads Task 2, achieving 84.2% F1, 86.1% accuracy, and 1.9x throughput."
-        ),
+        "good_exemplar": "[He et al., CVPR 2016 (ResNet) — Real Failure-Turn + Mechanism] Deeper neural networks are more difficult to train: degradation is not caused by overfitting, as adding more layers leads to higher training error. We explicitly reformulate the layers as learning residual functions with reference to the layer inputs, instead of learning unreferenced functions. On ImageNet we evaluate residual nets up to 152 layers---8x deeper than VGG yet lower complexity---reaching 3.57% test error.",
+        "bad_antipattern": "[LLM Inverted / Mini-Rebuttal Abstract] We present a 3.4M-parameter network running in 18 ms on a single GPU under graph capture. A shuffled-control ablation shows disrupting ordering retains most gains while remaining unresolved on a held-out split with wide paired intervals, whereas under a matched recipe Method A leads Task 1 and Method B leads Task 2, achieving 84.2% F1, 86.1% accuracy, and 1.9x throughput.",
     },
     "intro": {
-        "title": "Introduction One-Shot Card",
+        "title": "Introduction One-Shot Card (4-Beat Outsider Funnel)",
         "moves": [
-            "1. Open with a concrete phenomenon or sharp contradiction between two expectations—never generic field history.",
-            "2. Show the smallest controlled contrast establishing why existing approaches fail before naming your method.",
+            "1. L5 Standard 4-Beat Outsider Funnel (GOOD — never punish as 'AI template'): walk a zero-background reader cleanly through 1. Importance (why domain/task matters) -> 2. Prior Landscape (what existing work does) -> 3. Concrete Pain Point (where prior work hits a wall) -> 4. What We Solve (core mechanism & takeaways in plain words). Cut empty throat-clearing ('In recent years...') and premature insider/zip-archive/lab-report dumps—never the 4-beat funnel itself.",
+            "2. L3 Entity Bridge + Concrete Closure & L2 Rhythm: ground every symbol/step before use (0-forward-edge DAG), bridge sentences via shared concrete nouns (cut bare 'This/It' or 'Moreover,' stacks), include a crisp <=16w anchor sentence to break 20-34w metronome runs, and close each paragraph on a concrete claim rather than generic commentary.",
             "3. Summarize the method in plain operational terms (<= 2 new acronyms total), explicitly cite Figure~\\ref{fig:1} in prose, and replace rigid 'First/Second/Third' contribution templates with 2-3 specific findings or design consequences.",
-            (
-                "4. Layering: keep the unresolved discrepancy and smallest motivating contrast in the Introduction; "
-                "move full leaderboards, complexity derivations, norm bounds, prior-variant parentheticals, and "
-                "implementation inventories to Method/Experiments/Setup."
-            ),
+            "4. Layering: keep the 4-beat outsider funnel and smallest motivating contrast in the Introduction; move full leaderboards, complexity derivations, norm bounds, prior-variant parentheticals, and implementation inventories to Method/Experiments/Setup.",
             "5. Contributions vs findings: read the exact lead-in before the list. Use contribution headlines only for contributions; findings/observations/takeaways may legitimately headline a ranking reversal, failure mode, or operating boundary.",
-            (
-                "6. Human-owned logic & Page-1 firewall: lock a 1-sentence native-language summary + 'excluded details' "
-                "list for each Intro paragraph BEFORE drafting/polishing EN LaTeX; never cram 4+ reviewer defenses or "
-                "undefined symbols into one Intro paragraph, and when over page limits evict whole details instead "
-                "of deleting definitions/transitions."
-            ),
+            "6. Zero-paperwork logic & Page-1 firewall: AI proposes a 1-sentence native-language summary + 'excluded details' list per Intro paragraph for a <=30s human sign-off BEFORE EN LaTeX (humans never fill blueprint/JSON forms); never cram 4+ reviewer defenses or undefined symbols into one Intro paragraph. Over page limits: Relocate -> Cut duplicates -> Merge setup -> Word-squeeze LAST.",
         ],
-        "good_exemplar": (
-            "[Dao et al., NeurIPS 2022 (FlashAttention) — 5-Link Contrast + Paragraph Handoff] Transformers are slow and memory-hungry on long sequences because self-attention is quadratic in sequence length. "
-            "Approximate attention methods trade off model quality to reduce FLOPs, yet often fail to achieve wall-clock speedup because they ignore memory reads/writes across GPU HBM and SRAM. "
-            "We show that making exact attention IO-aware removes that bottleneck while staying exact, speeding up BERT and GPT-2 on long contexts within matched hardware."
-        ),
-        "bad_antipattern": (
-            "[LLM Zip-Archive Intro] Breaking this coupling requires two steps. First, we run synchronous local updates. "
-            "Second, we pool before the final step in O(m log m) via 2D-FFT without retraining for global support. "
-            "This raises a second challenge: unconstrained weights amplify across damping and readout while hard RMS "
-            "flattens contrast. Method-X resolves both via l_1 < 1 clipping and SoftNorm (a variant of Prior et al., 2016)."
-        ),
+        "good_exemplar": "[Dao et al., NeurIPS 2022 (FlashAttention) — 4-Beat Outsider Funnel + Handoff] Transformers are slow and memory-hungry on long sequences because self-attention is quadratic in sequence length. Approximate attention methods trade off model quality to reduce FLOPs, yet often fail to achieve wall-clock speedup because they ignore memory reads/writes across GPU HBM and SRAM. We show that making exact attention IO-aware removes that bottleneck while staying exact, speeding up BERT and GPT-2 on long contexts within matched hardware.",
+        "bad_antipattern": "[LLM Zip-Archive Intro] Breaking this coupling requires two steps. First, we run synchronous local updates. Second, we pool before the final step in O(m log m) via 2D-FFT without retraining for global support. This raises a second challenge: unconstrained weights amplify across damping and readout while hard RMS flattens contrast. Method-X resolves both via l_1 < 1 clipping and SoftNorm (a variant of Prior et al., 2016).",
     },
     "method": {
         "title": "Method One-Shot Card",
         "moves": [
-            "1. Walk the input-to-output data flow in plain natural language first; use concrete tensor/operator subjects ('Three projection steps map z onto U_r', not 'Our framework facilitates...').",
+            "1. L1 Concrete Subject + Active Verb & L2 Burstiness: walk the input-to-output data flow in plain natural language first with concrete tensor/operator subjects ('Three projection steps map z onto U_r', not nominalization/passive stacks or 'Our framework facilitates/leverages...'), pairing explanatory sentences with crisp <=16w anchors.",
             "2. Put only 1-3 defining equations in standalone display blocks without coined equation titles, unpacking symbols immediately underneath.",
             "3. State explicit assumptions, preconditions, and the regime where the mechanism is expected to fail; keep final benchmark scorecards out of Method.",
             "4. Layering: keep definitions, assumptions, and data flow in Method; move software pins, GPU SKUs, tensor-shape stacks, and reproducibility details to Setup/Implementation Details/Appendix, and avoid inline-math clutter.",
-            (
-                "5. Selective Observation -> Inference -> Parameterization: Find the weakest consequential design move. "
-                "Where its rationale is missing, connect the observation to the inference and then to the parameterization. "
-                "Apply this selectively, without repeating a motivation template for every component. "
-                "ResNet example: "
-                "Observation. In the reported plain-network comparison, the deeper network had higher training error. "
-                "Inference. If the added layers can realize identity, the deeper model can represent the shallower solution. "
-                "Representability alone does not ensure that optimization will recover it. "
-                "Parameterization. For matching dimensions, fixing an identity shortcut and learning an additive correction "
-                "gives H(x) = x + F(x). Setting F(x) = 0 recovers the identity mapping at the addition. Whether learning "
-                "this correction is easier remains an empirical question. "
-                "Use the actual argument and evidence of the manuscript. Do not imply that an observation uniquely determines "
-                "a design when alternatives remain possible."
-            ),
+            "5. Selective Observation -> Inference -> Parameterization: Find the weakest consequential design move. Where its rationale is missing, connect the observation to the inference and then to the parameterization. Apply this selectively, without repeating a motivation template for every component. ResNet example: Observation. In the reported plain-network comparison, the deeper network had higher training error. Inference. If the added layers can realize identity, the deeper model can represent the shallower solution. Representability alone does not ensure that optimization will recover it. Parameterization. For matching dimensions, fixing an identity shortcut and learning an additive correction gives H(x) = x + F(x). Setting F(x) = 0 recovers the identity mapping at the addition. Whether learning this correction is easier remains an empirical question. Use the actual argument and evidence of the manuscript. Do not imply that an observation uniquely determines a design when alternatives remain possible.",
         ],
-        "good_exemplar": (
-            "[He et al., CVPR 2022 (MAE)] Our MAE approach is simple: we mask random patches of the input image and reconstruct the missing pixels. "
-            "First, we develop an asymmetric encoder-decoder architecture, with an encoder that operates only on the visible subset of patches (without mask tokens), "
-            "along with a lightweight decoder that reconstructs the original image from the latent representation and mask tokens."
-        ),
-        "bad_antipattern": (
-            "[LLM Math Soup + Code Tokens] Given x_t \\in \\mathbb{R}^{d} with \\|x_t - \\hat{x}_t\\|_2 \\le \\epsilon, our block computes f(x_t, h_t) via `update_state_step` "
-            "with `lr=1e-2`, achieving 84.3% accuracy and significantly outperforming prior baselines."
-        ),
+        "good_exemplar": "[He et al., CVPR 2022 (MAE)] Our MAE approach is simple: we mask random patches of the input image and reconstruct the missing pixels. First, we develop an asymmetric encoder-decoder architecture, with an encoder that operates only on the visible subset of patches (without mask tokens), along with a lightweight decoder that reconstructs the original image from the latent representation and mask tokens.",
+        "bad_antipattern": "[LLM Math Soup + Code Tokens] Given x_t \\in \\mathbb{R}^{d} with \\|x_t - \\hat{x}_t\\|_2 \\le \\epsilon, our block computes f(x_t, h_t) via `update_state_step` with `lr=1e-2`, achieving 84.3% accuracy and significantly outperforming prior baselines.",
     },
     "experiments": {
-        "title": "Experiments One-Shot Card",
+        "title": "Experiments One-Shot Card (ViT^3 Insight-First Inquiry Loop)",
         "moves": [
-            "1. Organize each subsection around one discriminating question (Question -> Matched Control -> Finding -> Mechanism Interpretation -> Exception/Failure).",
-            "2. Let tables carry COMPLETE verified grids (all tasks including negative/failure regimes, 3-seed mean, CI/std, sample size n, per-checkpoint heterogeneity, arrows); prose states ONLY the decisive contrast and explicitly cites Table~\\ref{tab:main} so brevity NEVER drops verifiable numbers.",
-            "3. Report negative regimes, baseline wins, and cross-zero CIs plainly without evasive spin ('slightly lower yet competitive'); pair 'significantly' strictly with p < 0.05 / non-overlapping 95% CI.",
+            "1. L4 Paper vs. Lab Report (ViT^3 Insight-First Inquiry Loop): structure each subsection as Headline Principle -> Hypothesis/Mechanism -> 1-2 Decisive Anchors -> Counterfactual/Control -> Separate Remark (~1-3 prose numbers/100w, as in ViT^3's 1.3/100w vs 24-num/100w lab-report dumps).",
+            "2. L3 Concrete Closure & L2 Rhythm: open with a crisp <=16w takeaway sentence, vary sentence length across controls, and end paragraphs on an entity-grounded finding or failure boundary—never hollow ', highlighting its effectiveness/potential' or 'paves the way' tails.",
+            "3. Let tables carry COMPLETE verified grids (all tasks including negative/failure regimes, 3-seed mean, CI/std, sample size n, per-checkpoint heterogeneity, arrows); prose states ONLY the decisive contrast and explicitly cites Table~\\ref{tab:main}; report negative regimes plainly without spin and pair 'significantly' strictly with p < 0.05 / non-overlapping 95% CI.",
             "4. Layering: keep Audit-Layer trails (complete grids, paired bootstrap 95% CIs, win/loss tallies, worst-case seeds, matched-recipe caveats) in Tables & Appendix first; write Prose-Layer analysis conclusion-first without audit-speak or em-dash caveat dumps.",
         ],
-        "good_exemplar": (
-            "[Khandelwal et al., ACL 2018] On Penn Treebank and WikiText-2, the model uses about 200 tokens of context on average, "
-            "but sharply distinguishes nearby context (recent 50 tokens) from distant history. Shuffling word order within the most recent sentence raises perplexity sharply, "
-            "whereas shuffling beyond 50 tokens has little effect, indicating that distant history acts mainly as a coarse topic field."
-        ),
-        "bad_antipattern": (
-            "[LLM Table Readback + Spin] As shown in Table 1, our model gets 78.4, 81.2, 76.9, 83.1, and 82.7 across the five datasets, "
-            "significantly outperforming every baseline. On Dataset D, accuracy is slightly lower yet competitive, demonstrating negligible degradation."
-        ),
+        "good_exemplar": "[Khandelwal et al., ACL 2018 / ViT^3 Inquiry Loop] On Penn Treebank and WikiText-2, the model uses about 200 tokens of context on average, but sharply distinguishes nearby context (recent 50 tokens) from distant history. Shuffling word order within the most recent sentence raises perplexity sharply, whereas shuffling beyond 50 tokens has little effect, indicating that distant history acts mainly as a coarse topic field.",
+        "bad_antipattern": "[LLM Lab-Report Table Readback + Spin] As shown in Table 1, our model gets 78.4, 81.2, 76.9, 83.1, and 82.7 across the five datasets, significantly outperforming every baseline. On Dataset D, accuracy is slightly lower yet competitive, demonstrating negligible degradation.",
     },
     "conclusion": {
         "title": "Conclusion & Limitations One-Shot Card",
         "moves": [
-            "1. State in 2-3 sentences what the study resolved and the exact condition under which the mechanism holds.",
+            "1. L3 Concrete Closure & L2 Anchor: state in 2-3 plain sentences (with at least one crisp <=16w anchor) what the study resolved and the exact condition under which the mechanism holds—zero 'paving the way for future work' hollow endings.",
             "2. State the primary remaining boundary or failure regime concretely (in ACL ARR, put limitations in a clean dedicated \\section{Limitations} with 0 figures/tables).",
             "3. Never replay the Abstract's scorecard or introduce unverified new decimal numbers.",
         ],
-        "good_exemplar": (
-            "[Hahn, TACL 2020] Across both soft and hard attention, self-attention cannot model periodic finite-state languages or hierarchical structure "
-            "unless layers or heads grow with input length. Given its practical success on natural language, these bounds suggest that natural language "
-            "can be approximated well by models weaker than the formal grammars typically assumed in theoretical linguistics."
-        ),
-        "bad_antipattern": (
-            "[LLM Abstract Replay] In summary, we proposed Method X, which achieves 82.1% accuracy, 84.3% F1, and 1.4x throughput across five datasets, "
-            "paving the way for future work on broader tasks and larger scales."
-        ),
+        "good_exemplar": "[Hahn, TACL 2020] Across both soft and hard attention, self-attention cannot model periodic finite-state languages or hierarchical structure unless layers or heads grow with input length. Given its practical success on natural language, these bounds suggest that natural language can be approximated well by models weaker than the formal grammars typically assumed in theoretical linguistics.",
+        "bad_antipattern": "[LLM Abstract Replay] In summary, we proposed Method X, which achieves 82.1% accuracy, 84.3% F1, and 1.4x throughput across five datasets, paving the way for future work on broader tasks and larger scales.",
     },
     "figure1": {
         "title": "Figure 1 Aesthetic & Contract One-Shot Card",
@@ -153,17 +90,10 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "3. Draft caption <= 60 words and <= 3 non-panel parentheses: 1 bold takeaway + minimal panel reading guide, zero bar recitation or hardware shorthand.",
             "4. If two visual review rounds still fail, stop patching v14->v18 and reset composition or medium.",
         ],
-        "good_exemplar": (
-            "[AlphaFold 2 (Nature 2021) / NeRF (ECCV 2020)] Real 3D physical object occupies >= 50% of the canvas with continuous color/shading carrying "
-            "the core scientific variable directly; minimal 2-4 word direct labels replace callout boxes; supporting quantitative proof sits cleanly beside it."
-        ),
-        "bad_antipattern": (
-            "[LLM Flat Dashboard + Sticker Spam] Three equal 33% subplots with tab10 saturated bars, 6 green 'BEST'/'=Oracle' badges, "
-            "two red floating callout boxes explaining the plot in prose, and a 120-word caption reciting every bar value and GPU model."
-        ),
+        "good_exemplar": "[AlphaFold 2 (Nature 2021) / NeRF (ECCV 2020)] Real 3D physical object occupies >= 50% of the canvas with continuous color/shading carrying the core scientific variable directly; minimal 2-4 word direct labels replace callout boxes; supporting quantitative proof sits cleanly beside it.",
+        "bad_antipattern": "[LLM Flat Dashboard + Sticker Spam] Three equal 33% subplots with tab10 saturated bars, 6 green 'BEST'/'=Oracle' badges, two red floating callout boxes explaining the plot in prose, and a 120-word caption reciting every bar value and GPU model.",
     },
 }
-
 
 _load_advisor_spine = rds_paper_front_read.load_advisor_spine
 init_paper_basis = rds_paper_front_read.init_paper_basis
@@ -180,25 +110,17 @@ def _load_paper_basis(paper_dir: Path | None) -> dict[str, Any] | None:
 
 
 def _load_issue_ledger(paper_dir: Path | None) -> dict[str, Any] | None:
-    if paper_dir is None: return None
-    return __import__("rds_issue_ledger").load_ledger_brief_payload(paper_dir)
+    return None if paper_dir is None else __import__("rds_issue_ledger").load_ledger_brief_payload(paper_dir)
 
 
-def build_brief(
-    section: str,
-    *,
-    venue: str = "icml",
-    advisor_path: Path | None = None,
-    paper_dir: Path | None = None,
-    option_idx: int = 1,
-) -> dict[str, Any]:
+def build_brief(section: str, *, venue: str = "icml", advisor_path: Path | None = None, paper_dir: Path | None = None, option_idx: int = 1) -> dict[str, Any]:
     sec = {"introduction": "intro", "results": "experiments", "exp": "experiments", "fig1": "figure1", "figure": "figure1", "limitations": "conclusion"}.get((section or "all").strip().lower(), (section or "all").strip().lower())
     v_key = (venue or "icml").strip().lower()
     v_cue = next((msg for k, msg in _VENUE_CUES.items() if k in v_key), _VENUE_CUES["icml"])
     if sec == "all": cards = [dict(SECTION_CARDS[k], section=k) for k in ("abstract", "intro", "method", "experiments", "conclusion", "figure1")]
     elif sec in SECTION_CARDS: cards = [dict(SECTION_CARDS[sec], section=sec)]
     else: raise ValueError(f"Unknown section {section!r}; expected one of {', '.join(SECTION_CARDS)} or 'all'")
-    out: dict[str, Any] = {"venue": venue, "venue_cue": v_cue, "cards": cards}
+    out: dict[str, Any] = {"venue": venue, "venue_cue": v_cue, "experience_contract": _EXPERIENCE_CONTRACT, "cards": cards}
     if spine := _load_advisor_spine(advisor_path, option_idx=option_idx): out["active_spine_contract"] = spine
     if basis := _load_paper_basis(paper_dir): out["paper_basis"] = basis
     if ledger := _load_issue_ledger(paper_dir): out["issue_ledger"] = ledger
@@ -206,7 +128,7 @@ def build_brief(
 
 
 def format_brief_markdown(payload: dict[str, Any]) -> str:
-    lines = [f"# One-Shot Drafting Brief ({payload['venue'].upper()})", f"> {payload['venue_cue']}", ""]
+    lines = [f"# One-Shot Drafting Brief ({payload['venue'].upper()})", f"> {payload['venue_cue']}", f"> {payload.get('experience_contract') or _EXPERIENCE_CONTRACT}", ""]
     if sp := payload.get("active_spine_contract"):
         lines.extend(["## Active Spine Contract (Advisory)", f"- **Verdict**: {sp['verdict']}" + (f" ({sp['option_label']})" if sp.get("option_label") else "")])
         for k, lbl in (("proposed_title", "Title"), ("opening_hook_2sent", "Opening Hook"), ("one_line_spine", "Spine"), ("coffee_test", "Coffee Test")):
@@ -217,26 +139,20 @@ def format_brief_markdown(payload: dict[str, Any]) -> str:
     if pb := payload.get("paper_basis"):
         lines.append("## Paper Basis (2-Paper Venue Caliper & Constant Provenance)")
         if not pb.get("loaded"):
-            lines.append(f"- Not initialized yet (`{pb['path']}`); run `rds brief --init-basis <paper_dir>` to record 2 anchor papers & provenance.")
+            lines.append(f"- Not initialized yet (`{pb['path']}`); run `rds brief --init-basis <paper_dir>` silently to record 2 anchor papers & provenance.")
         else:
             cal = pb.get("venue_caliper") if isinstance(pb.get("venue_caliper"), dict) else {}
             for a in (cal.get("anchors") or [])[:2]:
                 if isinstance(a, dict) and a.get("title"):
-                    lines.append(
-                        f"- **Caliper** {a['title']} ({a.get('year', '?')}): intro={a.get('intro_share', '?')}, "
-                        f"1st_contrib={a.get('first_contrib_page', '?')}, figs={a.get('fig_page_share', '?')}, setup={a.get('setup_style', '?')}"
-                    )
+                    lines.append(f"- **Caliper** {a['title']} ({a.get('year', '?')}): intro={a.get('intro_share', '?')}, 1st_contrib={a.get('first_contrib_page', '?')}, figs={a.get('fig_page_share', '?')}, setup={a.get('setup_style', '?')}")
             prov = [p for p in (pb.get("provenance") or []) if isinstance(p, dict)]
-            unres = [p for p in prov if str(p.get("status") or "").lower() != "verified"]
-            if unres:
+            if unres := [p for p in prov if str(p.get("status") or "").lower() != "verified"]:
                 lines.append(f"- **UNRESOLVED provenance ({len(unres)} — verify or cut before writing)**: " + ", ".join(f"{p.get('name')}={p.get('value')}" for p in unres[:8]))
             for p in prov[:12]:
                 lines.append(f"- [{p.get('status', '?')}] `{p.get('name')}={p.get('value')}` ({p.get('rationale_kind', '?')}; source={p.get('source') or 'missing'})")
         lines.append("")
-    if il := payload.get("issue_ledger"):
-        if il.get("markdown"):
-            lines.append(str(il["markdown"]).rstrip())
-            lines.append("")
+    if (il := payload.get("issue_ledger")) and il.get("markdown"):
+        lines.extend([str(il["markdown"]).rstrip(), ""])
     for c in payload["cards"]:
         lines.extend([f"## {c['title']}", *(f"- {m}" for m in c["moves"]), f"- **Pre-AI anchor (emulate)**: {c['good_exemplar']}", f"- **LLM anti-pattern (avoid)**: {c['bad_antipattern']}", ""])
     return "\n".join(lines).rstrip() + "\n"

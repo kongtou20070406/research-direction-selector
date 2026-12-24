@@ -1,12 +1,16 @@
-"""Zero-token plain-language, prose honesty & ACL ARR compliance checker (adapted from mizorewww/ml-paper-audit, MIT License).
+"""Zero-token plain-language, prose honesty, archive readability & ACL ARR checker (adapted from mizorewww/ml-paper-audit, MIT License).
 
 Four-view zero-token parser (prose, stat, link, sections) + 2-tier prose diagnostics (`blocker` / `warn`, 0% FP on pre-AI classics):
-- `blocker` / `warn`: long-sentence cadence runs, unsupported `significantly` claims, evasive spin, boundary honesty, and ACL ARR compliance.
-- `chat`: plain-language supervisor check (`CHAT-FORMULA`, `CHAT-ACRONYM-LOAD`, `CHAT-REPORT-WALL`, `CHAT-NUMBER-BRICK`, `CHAT-BACKTICK-SPAM`, `CHAT-BOLD-OUTLINE`, `CHAT-HYPE`, `CHAT-ORPHAN-OPTION`).
+- `prose`: long-sentence cadence runs, unsupported `significantly` claims, evasive spin, boundary honesty, and ACL ARR compliance.
+- `chat`: plain-language supervisor check (`CHAT-FORMULA`, `CHAT-ACRONYM-LOAD`, `CHAT-REPORT-WALL`,
+  `CHAT-NUMBER-BRICK`, `CHAT-BACKTICK-SPAM`, `CHAT-BOLD-OUTLINE`, `CHAT-HYPE`, `CHAT-ORPHAN-OPTION`).
+- `archive`: daily Markdown archive readability (`ARCH-NO-VERDICT-TOP`, `ARCH-LOG-DIARY-WALL`,
+  `ARCH-CODENAME-SLUDGE`, `ARCH-DENSE-BRICK`, `ARCH-CLI-NOISE`) via `rds_archive_readability`.
 
 Usage:
     python skills/research-lead/scripts/plain_check.py --mode prose path/to/draft.tex [--venue auto|acl|icml|neurips] [--json]
     python skills/research-lead/scripts/plain_check.py --mode chat path/to/reply.md [--json]
+    python skills/research-lead/scripts/plain_check.py --mode archive path/to/note.md [--json]
 """
 
 from __future__ import annotations
@@ -27,7 +31,9 @@ _LATEX_HINT_RE = re.compile(
 )
 _URL_PROTECT_RE = re.compile(r"(?:\\(?:url|href)\{[^{}]*\}|https?://[^\s}]+)")
 _BLOCK_ENV_PROSE_RE = re.compile(
-    r"\\begin\{(verbatim|lstlisting|minted|algorithm|algorithmic|tabular\*?|tabularx|longtable|equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?|proof|theorem|lemma|proposition|corollary|definition|remark)\}.*?\\end\{\1\}",
+    r"\\begin\{(verbatim|lstlisting|minted|algorithm|algorithmic|tabular\*?|tabularx|longtable|"
+    r"equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?|proof|theorem|lemma|proposition|"
+    r"corollary|definition|remark)\}.*?\\end\{\1\}",
     re.S | re.I,
 )
 _BLOCK_ENV_STAT_RE = re.compile(
@@ -174,28 +180,21 @@ def _strip_tex_comments(text: str, *, is_latex: bool | None = None) -> str:
     return "\n".join(out_lines)
 
 
+_SECTION_KEY_RULES = (
+    ("abstract", ("abstract",)), ("introduction", ("intro",)),
+    ("related", ("related", "background", "prior work")), ("limitations", ("limitation",)),
+    ("acknowledgments", ("acknowledg",)), ("conclusion", ("conclusion", "summary")),
+    ("discussion", ("discussion",)), ("experiments", ("experiment", "evaluation", "result", "analysis")),
+    ("method", ("method", "approach", "model", "architecture", "setup", "framework")),
+    ("appendix", ("appendix", "ethic", "broader")),
+)
+
+
 def _canonical_section_key(raw_title: str) -> str:
     low = re.sub(r"[^a-z\s]", " ", raw_title.lower()).strip()
-    if "abstract" in low:
-        return "abstract"
-    if "intro" in low:
-        return "introduction"
-    if "related" in low or "background" in low or "prior work" in low:
-        return "related"
-    if "limitation" in low:
-        return "limitations"
-    if "acknowledg" in low:
-        return "acknowledgments"
-    if "conclusion" in low or "summary" in low:
-        return "conclusion"
-    if "discussion" in low:
-        return "discussion"
-    if "experiment" in low or "evaluation" in low or "result" in low or "analysis" in low:
-        return "experiments"
-    if "method" in low or "approach" in low or "model" in low or "architecture" in low or "setup" in low or "framework" in low:
-        return "method"
-    if "appendix" in low or "ethic" in low or "broader" in low:
-        return "appendix"
+    for key, cues in _SECTION_KEY_RULES:
+        if any(c in low for c in cues):
+            return key
     return low.split()[0] if low else "body"
 
 
@@ -230,36 +229,20 @@ def build_text_views(text: str, *, is_latex: bool | None = None) -> dict[str, An
     if markers:
         if markers[0][0] > 1:
             end0 = markers[0][0] - 1
-            sections.append({
-                "key": "preamble", "title": "preamble", "start_line": 1, "end_line": end0,
-                "raw": "\n".join(raw_lines[:end0]),
-                "prose": "\n".join(prose_lines[:end0]),
-                "stat": "\n".join(stat_lines[:end0]),
-            })
+            sections.append({"key": "preamble", "title": "preamble", "start_line": 1, "end_line": end0,
+                "raw": "\n".join(raw_lines[:end0]), "prose": "\n".join(prose_lines[:end0]), "stat": "\n".join(stat_lines[:end0])})
         for idx, (sline, skey, stitle) in enumerate(markers):
             eline = (markers[idx + 1][0] - 1) if idx + 1 < len(markers) else len(raw_lines)
-            sections.append({
-                "key": skey, "title": stitle, "start_line": sline, "end_line": eline,
-                "raw": "\n".join(raw_lines[sline - 1 : eline]),
-                "prose": "\n".join(prose_lines[sline - 1 : eline]),
-                "stat": "\n".join(stat_lines[sline - 1 : eline]),
-            })
+            sections.append({"key": skey, "title": stitle, "start_line": sline, "end_line": eline,
+                "raw": "\n".join(raw_lines[sline - 1 : eline]), "prose": "\n".join(prose_lines[sline - 1 : eline]),
+                "stat": "\n".join(stat_lines[sline - 1 : eline])})
     else:
-        sections.append({
-            "key": "body", "title": "body", "start_line": 1, "end_line": max(1, len(raw_lines)),
-            "raw": link_view, "prose": prose_view, "stat": stat_view,
-        })
+        sections.append({"key": "body", "title": "body", "start_line": 1, "end_line": max(1, len(raw_lines)),
+            "raw": link_view, "prose": prose_view, "stat": stat_view})
     sec_count = sum(1 for m in markers if m[1] not in ("preamble",))
     has_doc = bool(re.search(r"\\documentclass\b|\\begin\{document\}", link_view))
     doc_scope = "manuscript" if (has_doc or sec_count >= 3) else "snippet"
-    return {
-        "is_latex": latex_mode,
-        "doc_scope": doc_scope,
-        "link_view": link_view,
-        "stat_view": stat_view,
-        "prose_view": prose_view,
-        "sections": sections,
-    }
+    return {"is_latex": latex_mode, "doc_scope": doc_scope, "link_view": link_view, "stat_view": stat_view, "prose_view": prose_view, "sections": sections}
 
 
 def _split_sentences_with_lines(text: str, base_line: int = 1) -> list[tuple[int, str]]:
@@ -287,40 +270,29 @@ def _mk_finding(
     code: str, severity: str, axis: str, count: int, prefer: str, rewrite: str, samples: list[dict[str, Any]]
 ) -> dict[str, Any]:
     first_line = next((int(s["line"]) for s in samples if isinstance(s, dict) and s.get("line")), 1)
-    return {
-        "code": code,
-        "severity": severity,
-        "axis": axis,
-        "count": count,
-        "line": first_line,
-        "prefer": prefer,
-        "rewrite": rewrite,
-        "samples": samples[:5],
-    }
+    return {"code": code, "severity": severity, "axis": axis, "count": count, "line": first_line, "prefer": prefer, "rewrite": rewrite, "samples": samples[:5]}
 
 
 def _detect_venue(link_view: str, venue: str) -> str:
     v = (venue or "auto").strip().lower()
     if v != "auto":
         return v
-    if re.search(r"\\usepackage(?:\[[^\]]*\])?\{(?:acl|emnlp|naacl|eacl|arr)\b|acl_natbib", link_view, re.I):
-        return "acl"
-    if re.search(r"\\usepackage(?:\[[^\]]*\])?\{icml", link_view, re.I):
-        return "icml"
-    if re.search(r"\\usepackage(?:\[[^\]]*\])?\{neurips", link_view, re.I):
-        return "neurips"
+    venue_pats = (
+        ("acl", r"\\usepackage(?:\[[^\]]*\])?\{(?:acl|emnlp|naacl|eacl|arr)\b|acl_natbib"),
+        ("icml", r"\\usepackage(?:\[[^\]]*\])?\{icml"),
+        ("neurips", r"\\usepackage(?:\[[^\]]*\])?\{neurips"),
+    )
+    for name, pat in venue_pats:
+        if re.search(pat, link_view, re.I):
+            return name
     return "general"
 
 
 def check_prose(text: str, *, venue: str = "auto", include_nits: bool = False) -> dict[str, Any]:
     """Run 4-view rhythm, statistical honesty, evasive-spin & ACL ARR audit (`blocker` / `warn`)."""
-    del include_nits  # preserved for backwards caller compatibility
+    del include_nits
     views = build_text_views(text)
-    prose = views["prose_view"]
-    stat = views["stat_view"]
-    link = views["link_view"]
-    sections = views["sections"]
-    doc_scope = views["doc_scope"]
+    prose, stat, link, sections, doc_scope = views["prose_view"], views["stat_view"], views["link_view"], views["sections"], views["doc_scope"]
     eff_venue = _detect_venue(link, venue)
 
     findings: list[dict[str, Any]] = []
@@ -444,19 +416,10 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = False) -
     }
     audit_risk = "high" if counts["blocker"] > 0 else ("medium" if counts["warn"] >= 2 else "low")
     return {
-        "mode": "prose",
-        "doc_scope": doc_scope,
-        "venue": eff_venue,
-        "is_latex": views["is_latex"],
-        "words": len(words),
-        "audit_risk": audit_risk,
-        "audit_counts": counts,
-        "metrics": {
-            "sentences": len(valid_sent_lens),
-            "sections": [s["key"] for s in sections],
-        },
-        "finding_count": sum(f["count"] for f in findings),
-        "findings": findings,
+        "mode": "prose", "doc_scope": doc_scope, "venue": eff_venue, "is_latex": views["is_latex"],
+        "words": len(words), "audit_risk": audit_risk, "audit_counts": counts,
+        "metrics": {"sentences": len(valid_sent_lens), "sections": [s["key"] for s in sections]},
+        "finding_count": sum(f["count"] for f in findings), "findings": findings,
     }
 
 
@@ -507,33 +470,25 @@ def _max_table_data_rows(text: str) -> int:
 
 def _find_number_bricks(text: str) -> list[dict[str, Any]]:
     """Flag dense non-table prose paragraphs (>=140 chars with >=8 numeric tokens) that should be a compact table."""
-    bricks: list[dict[str, Any]] = []
-    for lineno, ln in enumerate(text.splitlines(), 1):
-        s = ln.strip()
-        if not s or s.startswith("|"):
-            continue
-        nums = _CHAT_NUM_TOKEN_RE.findall(s)
-        if len(s) >= 140 and len(nums) >= 8:
-            bricks.append({"line": lineno, "chars": len(s), "numbers": len(nums)})
-    return bricks
+    return [
+        {"line": i, "chars": len(s), "numbers": len(nums)}
+        for i, ln in enumerate(text.splitlines(), 1)
+        if (s := ln.strip()) and not s.startswith("|") and len(s) >= 140 and len(nums := _CHAT_NUM_TOKEN_RE.findall(s)) >= 8
+    ]
 
 
 def _find_backtick_spam(text: str) -> list[dict[str, Any]]:
     """Flag lines packing >=5 short inline backtick chips (creates noisy pill-speckled rendering in dark UIs)."""
-    hits: list[dict[str, Any]] = []
-    for lineno, ln in enumerate(text.splitlines(), 1):
-        s = ln.strip()
-        if not s or s.startswith("```"):
-            continue
-        ticks = _CHAT_INLINE_TICK_RE.findall(s)
-        if len(ticks) >= 5:
-            hits.append({"line": lineno, "count": len(ticks)})
-    return hits
+    return [
+        {"line": i, "count": len(ticks)}
+        for i, ln in enumerate(text.splitlines(), 1)
+        if (s := ln.strip()) and not s.startswith("```") and len(ticks := _CHAT_INLINE_TICK_RE.findall(s)) >= 5
+    ]
 
 
 def check_chat(text: str, *, max_chars: int | None = None) -> dict[str, Any]:
     """Check a supervisor chat summary against ml-paper-audit's plain-language constraints."""
-    del max_chars  # no mechanical chat length cap; kept for caller compatibility
+    del max_chars
     findings: list[dict[str, Any]] = []
     if _CHAT_FORMULA_RE.search(text):
         findings.append({"code": "CHAT-FORMULA", "count": len(_CHAT_FORMULA_RE.findall(text)), "prefer": "explain the relation in plain words without inline LaTeX formulas"})
@@ -543,13 +498,22 @@ def check_chat(text: str, *, max_chars: int | None = None) -> dict[str, Any]:
     headings = _CHAT_HEADING_RE.findall(text)
     max_tbl_rows = _max_table_data_rows(text)
     if _CHAT_NUMBERED_HEADING_RE.search(text) or len(headings) >= 3 or max_tbl_rows > 5:
-        findings.append({"code": "CHAT-REPORT-WALL", "count": 1, "prefer": "use at most one clean card header (`---` + `### HH:MM · topic`) and <=5-row tables; avoid numbered `### 1.` report walls"})
+        findings.append({
+            "code": "CHAT-REPORT-WALL", "count": 1,
+            "prefer": "use at most one clean card header (`---` + `### HH:MM · topic`) and <=5-row tables; avoid numbered `### 1.` report walls",
+        })
     bricks = _find_number_bricks(text)
     if bricks:
-        findings.append({"code": "CHAT-NUMBER-BRICK", "count": len(bricks), "prefer": "do not cram >=8 numbers into a dense prose paragraph; present multi-arm metrics in a compact <=5-row table"})
+        findings.append({
+            "code": "CHAT-NUMBER-BRICK", "count": len(bricks),
+            "prefer": "do not cram >=8 numbers into a dense prose paragraph; present multi-arm metrics in a compact <=5-row table",
+        })
     tick_spam = _find_backtick_spam(text)
     if tick_spam:
-        findings.append({"code": "CHAT-BACKTICK-SPAM", "count": len(tick_spam), "prefer": "reserve inline backticks for commands/paths; write plain metrics, arrows, and short variables without backtick pills"})
+        findings.append({
+            "code": "CHAT-BACKTICK-SPAM", "count": len(tick_spam),
+            "prefer": "reserve inline backticks for commands/paths; write plain metrics, arrows, and short variables without backtick pills",
+        })
     bold_colons = _CHAT_BOLD_COLON_RE.findall(text)
     if len(bold_colons) >= 3:
         findings.append({"code": "CHAT-BOLD-OUTLINE", "count": len(bold_colons), "prefer": "avoid multi-item '**Heading**:' outline lists in routine chat"})
@@ -561,25 +525,44 @@ def check_chat(text: str, *, max_chars: int | None = None) -> dict[str, Any]:
     if ref_opts and (not (ref_opts <= def_opts) or len(def_opts) < 2):
         missing_str = "/".join(sorted(ref_opts))
         findings.append({
-            "code": "CHAT-ORPHAN-OPTION",
-            "count": len(ref_opts),
+            "code": "CHAT-ORPHAN-OPTION", "count": len(ref_opts),
             "prefer": f"referenced option {missing_str} without listing explicit A/B options; write out each option (action + cost/tradeoff) before recommending one",
         })
-    return {
-        "mode": "chat",
-        "chars": len(text.strip()),
-        "finding_count": len(findings),
-        "findings": findings,
-    }
+    return {"mode": "chat", "chars": len(text.strip()), "finding_count": len(findings), "findings": findings}
+
+
+def _load_archive_mod():
+    sdir = Path(__file__).resolve().parents[3] / "scripts"
+    if sdir.is_dir() and str(sdir) not in sys.path:
+        sys.path.insert(0, str(sdir))
+    import rds_archive_readability
+    return rds_archive_readability
+
+
+def check_archive(text: str, *, name: str = "note.md") -> dict[str, Any]:
+    """Check a daily Markdown archive for human readability via `rds_archive_readability`."""
+    return _load_archive_mod().audit_archive_markdown(text, name=name)
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Four-view plain-language, prose honesty & ACL ARR compliance checker (0 LLM tokens).")
+    ap = argparse.ArgumentParser(description="Four-view plain-language, prose honesty, archive readability & ACL ARR checker (0 LLM tokens).")
     ap.add_argument("file", nargs="?", type=Path, default=None, help="File or directory to inspect (reads stdin if omitted).")
-    ap.add_argument("--mode", choices=("prose", "chat"), default="prose")
+    ap.add_argument("--mode", choices=("prose", "chat", "archive"), default="prose")
     ap.add_argument("--venue", choices=("auto", "acl", "icml", "neurips", "cvpr", "jmlr", "general"), default="auto")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.mode == "archive":
+        mod = _load_archive_mod()
+        if args.file is not None:
+            if not args.file.exists():
+                print(f"PLAIN_CHECK [archive] error: target not found: {args.file}", file=sys.stderr)
+                return 2
+            res = mod.audit_archive_path(args.file)
+        else:
+            res = mod.audit_archive_markdown(sys.stdin.read(), name="<stdin>")
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else mod.format_archive_report(res))
+        return 0 if res["ok"] else 1
 
     raw = load_text_with_inputs(args.file) if args.file else sys.stdin.read()
     res = check_chat(raw) if args.mode == "chat" else check_prose(raw, venue=args.venue)

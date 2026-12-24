@@ -27,6 +27,7 @@ import rds_frontier  # noqa: E402
 import rds_issue_ledger  # noqa: E402
 import rds_paper_front_read  # noqa: E402
 import rds_profile  # noqa: E402
+import rds_stanford_review  # noqa: E402
 import rds_workspace  # noqa: E402
 
 format_outline_compact = rds_paper_front_read.format_outline_compact
@@ -478,6 +479,7 @@ def run_outline_impl(
     with_prior_art: bool = True,
     live_prior_art: bool = False,
     with_front_read: bool = True,
+    with_challenge: bool = True,
 ) -> dict[str, Any]:
     """Run 30-second Reverse Outline + Freeze-the-Claim Matrix + parallel Zero-Lookahead Pages 1-2 Cold-Read."""
     import rds_paper_reader  # local import to avoid cycle
@@ -522,6 +524,7 @@ def run_outline_impl(
             "prior_art": pa_items,
             "claims_loaded": bool(claims_text),
             "front_read_enabled": bool(with_front_read),
+            "challenge_enabled": bool(with_front_read and with_challenge),
         }
         if dry_run:
             front_p = rds_paper_front_read.build_front_read_prompt(front_text, focus=focus) if with_front_read else ""
@@ -569,6 +572,8 @@ def run_outline_impl(
                     timeout=timeout,
                     idle_timeout=idle_timeout,
                     runner=runner,
+                    full_text=main_text,
+                    enable_challenge=with_challenge,
                 )
                 ok, parsed, raw, actual_mdl, diag = fut_o.result()
                 front_res = fut_f.result()
@@ -604,6 +609,7 @@ def run_outline_impl(
             "front_blocking_count": int(front_res.get("blocking_count") or 0),
             "front_eviction_count": int(front_res.get("eviction_count") or 0),
         }
+        res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir))
         (out_dir / "outline_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return res
 
@@ -636,6 +642,7 @@ def run_outline_impl(
         "claim_audit": claim_audit,
         "deterministic_check": det_chk,
     }
+    res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir))
     (out_dir / "outline_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return res
 

@@ -34,7 +34,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   ops <subcmd> [args...]              Grouped infra/ops entry (`update`, `install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
-  Paper    : paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | cadence | bilingual | revision-pdf | plain
+  Paper    : paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | behavior | cadence | bilingual | revision-pdf | plain
   Research : program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
   Infra    : update | colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
 """
@@ -156,6 +156,10 @@ def _cmd_polish_start(rest: list[str]) -> int:
             return 2
     eff = target if (target and target.is_file()) else pdir
     snap = str(pdir / ".gate_cache" / "polish_snapshot.json")
+    try:
+        _load_script("rds_paper_behavior").record_snapshot(pdir, intent="polish-start")
+    except (OSError, ValueError):
+        pass
     return _load_skill("paper-write", "polish_diff").main([str(eff), "--snapshot", snap, *clean_flags])
 
 
@@ -365,6 +369,7 @@ _ROUTES: dict[str, tuple] = {
     "typeset": ("fn", _cmd_typeset),
     "fig": ("fn", _cmd_fig),
     "bib": ("fn", _cmd_bib),
+    "behavior": ("script", "rds_paper_behavior", "main", (), None),
     "cadence": ("fn", _cmd_cadence),
     "bilingual": ("skill", "paper-write", "bilingual_html", "main"),
     "revision-pdf": ("script", "rds_revision_pdf", "main", (), None),

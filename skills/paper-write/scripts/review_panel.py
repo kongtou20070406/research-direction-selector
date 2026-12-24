@@ -22,6 +22,7 @@ for _p in (str(HERE), str(SCRIPTS_DIR)):
 
 import latex_text  # noqa: E402
 import rds_profile  # noqa: E402
+import rds_stanford_review  # noqa: E402
 import rds_taste  # noqa: E402
 import review_bundle_lib as _rbl  # noqa: E402
 import review_panel_modes as _rpm  # noqa: E402
@@ -643,6 +644,8 @@ def run_panel(
                     triage["scoreboard"].update(
                         decision_state=err_code, loop_decision="history_commit_rejected", panel_complete=False
                     )
+        rds_stanford_review.write_stanford_report(res, out_dir)
+        res["stanford_report"] = str(out_dir / "review_stanford.md")
         return _write_json(out_dir / "panel_summary.json", res)
     finally:
         if slot_token:
@@ -684,6 +687,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--no-prior-art", {"action": "store_true", "help": "Disable local rds_frontier prior-art dossier injection"}),
         ("--live-prior-art", {"action": "store_true", "help": "Supplement prior-art dossier with live arXiv lookup"}),
         ("--no-front-read", {"action": "store_true", "help": "Disable parallel zero-lookahead Pages 1-2 cold-read in --mode outline"}),
+        ("--no-challenge", {"action": "store_true", "help": "Disable Pass 2 adversarial challenger in --mode outline"}),
+        ("--stanford", {"action": "store_true", "help": "Print human-first Stanford-style Markdown review report"}),
         ("--timeout", {"type": int, "default": rds_profile.DEFAULT_EXEC_TIMEOUT, "help": "Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)"}),
         ("--idle-timeout", {"type": int, "default": None, "help": "Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)"}),
         ("--blank-bundle", {"action": "store_true"}),
@@ -723,7 +728,9 @@ def main(argv: list[str] | None = None) -> int:
     eff_dry = bool(args.dry_run or args.prepare_only)
 
     def _emit_res(payload: dict[str, Any], odir: Path | None = None) -> None:
-        if args.compact:
+        if args.stanford:
+            print(rds_stanford_review.format_stanford_review(payload, out_dir=odir), end="")
+        elif args.compact:
             print(format_review_compact(payload, out_dir=odir), end="")
         else:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -797,7 +804,9 @@ def main(argv: list[str] | None = None) -> int:
             prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary,
             timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, single_file=args.single_file,
         )
-        if args.compact:
+        if args.stanford:
+            print(rds_stanford_review.format_stanford_review(res, out_dir=out_dir), end="")
+        elif args.compact:
             print(_rpa.format_advisor_compact(res, out_dir=out_dir), end="")
         else:
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -815,7 +824,7 @@ def main(argv: list[str] | None = None) -> int:
             args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,
             pdf_path=args.pdf, timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry,
             single_file=args.single_file, with_prior_art=not args.no_prior_art, live_prior_art=args.live_prior_art,
-            with_front_read=not args.no_front_read,
+            with_front_read=not args.no_front_read, with_challenge=not args.no_challenge,
         )
         _emit_res(res, out_dir)
         clean_ok = (

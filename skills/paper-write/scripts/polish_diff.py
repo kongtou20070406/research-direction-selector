@@ -31,6 +31,7 @@ for _sp in (str(_THIS_DIR), str(_REPO_SCRIPTS)):
         sys.path.insert(0, _sp)
 import latex_text  # noqa: E402
 from latex_text import strip_tex_comments as _strip_comments  # noqa: E402
+import rds_paper_behavior  # noqa: E402
 import rds_paper_front_read  # noqa: E402
 
 _FILE_BOUNDARY = "\n% --- RDS_FILE_BOUNDARY ---\n"
@@ -270,6 +271,10 @@ def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scop
             f"PAGE1-CREEP: revision added +{p1_dm} inline math & +{p1_dp} explanatory paren(s) to Abstract/Intro; "
             "route complexity/norm/rebuttal details to §Method/§Ablation/Appendix instead of crowding Page 1"
         )
+    if eff_stage in ("story", "language", "visual"):
+        beh = rds_paper_behavior.analyze_edit_pair(old_text, new_text)
+        errors.extend(e for e in (beh.get("errors") or []) if "BEHAV-LOSSY-SQUEEZE" in str(e))
+        warnings.extend(w for w in (beh.get("warnings") or []) if "BEHAV-REBUTTAL-BLEED" in str(w))
 
     return {
         "passed": not errors,

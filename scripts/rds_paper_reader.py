@@ -28,6 +28,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import rds_issue_ledger  # noqa: E402
 import rds_paper_claims  # noqa: E402
 import rds_profile  # noqa: E402
+import rds_stanford_review  # noqa: E402
 import rds_workspace  # noqa: E402
 
 READER_FRONT_CHECKS = frozenset(
@@ -614,6 +615,13 @@ def _stage_reader_sandbox(
     return [f"pages/{p}" for p in all_pages[:max_pages]]
 
 
+def _finalize_reader_output(res: dict[str, Any], out_dir: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    if not dry_run:
+        res["stanford_report"] = str(rds_stanford_review.write_stanford_report(res, out_dir))
+    (out_dir / "reader_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return res
+
+
 def _run_coarse_reader(
     rp_mod: Any,
     target: Path,
@@ -731,44 +739,24 @@ def _run_coarse_reader(
     all_stalls = list(results["front"]["stalls"]) + list(results["body"]["stalls"])
     complete = bool(results["front"]["ok"] and results["body"]["ok"])
     res = {
-        **base,
-        "ok": complete,
-        "complete": complete,
-        "stall_count": len(all_stalls),
+        **base, "ok": complete, "complete": complete, "stall_count": len(all_stalls),
         "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"),
-        "front": results["front"],
-        "body": results["body"],
-        "stalls": all_stalls,
+        "front": results["front"], "body": results["body"], "stalls": all_stalls,
     }
-    (out_dir / "reader_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return res
+    return _finalize_reader_output(res, out_dir, dry_run=False)
 
 
 def run_reader_impl(
-    rp_mod: Any,
-    target: Path,
-    *,
-    out_dir: Path,
-    model: str = "",
-    effort: str = "high",
-    focus: str = "",
-    pdf_path: Path | None = None,
-    timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
-    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
-    runner=None,
-    dry_run: bool = False,
-    single_file: bool = False,
-    max_main_pages: int = 9,
-    granularity: str = "section",
-    sync_ledger: bool = True,
+    rp_mod: Any, target: Path, *, out_dir: Path, model: str = "", effort: str = "high", focus: str = "",
+    pdf_path: Path | None = None, timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
+    idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT, runner=None, dry_run: bool = False,
+    single_file: bool = False, max_main_pages: int = 9, granularity: str = "section", sync_ledger: bool = True,
 ) -> dict[str, Any]:
     """Run isolated outsider reader (`section` = section-parallel + global editor; `coarse` = legacy 2-stage)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     target = rp_mod.resolve_paper_root_target(target, single_file=single_file)
     eff_model = (
-        rp_mod.rds_profile.role_model(model, skill="paper-write")
-        if model
-        else (
+        rp_mod.rds_profile.role_model(model, skill="paper-write") if model else (
             rp_mod.rds_profile.role_model("cross-family-reviewer", skill="paper-write")
             or rp_mod.rds_profile.role_model("independent-reviewer", skill="paper-write")
         )
@@ -776,18 +764,8 @@ def run_reader_impl(
     eff_gran = "coarse" if str(granularity or "section").strip().lower() == "coarse" else "section"
     if eff_gran == "coarse":
         return _run_coarse_reader(
-            rp_mod,
-            target,
-            out_dir=out_dir,
-            eff_model=eff_model,
-            effort=effort,
-            focus=focus,
-            pdf_path=pdf_path,
-            timeout=timeout,
-            idle_timeout=idle_timeout,
-            runner=runner,
-            dry_run=dry_run,
-            single_file=single_file,
+            rp_mod, target, out_dir=out_dir, eff_model=eff_model, effort=effort, focus=focus, pdf_path=pdf_path,
+            timeout=timeout, idle_timeout=idle_timeout, runner=runner, dry_run=dry_run, single_file=single_file,
             max_main_pages=max_main_pages,
         )
 
@@ -993,5 +971,4 @@ def run_reader_impl(
         "unresolved_provenance": g_clean.get("unresolved_provenance", []) if (g_ok and gsok) else [],
         "stalls": all_stalls,
     }
-    (out_dir / "reader_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return res
+    return _finalize_reader_output(res, out_dir, dry_run=False)
