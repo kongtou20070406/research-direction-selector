@@ -37,5 +37,5 @@ Express tension via incompatible expectations, constraints, and counterexamples�
 
 ## Calm Revision Discipline
 
-- **Table-first remediation & whole-paragraph rewrite (`SNAPSHOT->AUDIT->PLAN->REWRITE->CHECK->DELIVER`)**: Never answer 1 cue with a 1-line patch. Run `rds review <dir> --mode outline|reader --compact` (reverse outline, frozen claims, `.rds/issue_ledger.json`), check `rds brief --paper` (locks/claims/voice anchors) + `unresolved_provenance`, move grids/CIs to Tables/Appendix, and rewrite affected sections fresh (`<=1–2` anchors).
+- **Table-first remediation & whole-paragraph rewrite (CLI is for AI only)**: Silently log every human lock/ban/claim/approved phrasing via 1 `rds issues ingest` call before editing `.tex`. Run `rds review --mode outline|reader` silently, show a plain-language skeleton/claim table first, check `rds brief --paper` + `unresolved_provenance`, move grids/CIs to Tables/Appendix, and rewrite sections fresh (`<=1–2` anchors).
 - **Single delivery & final sweep**: Verify via `rds verify` (auto-checks `issue_ledger`), `rds polish-check`, visual PNG audit, and 1 regression pass (fails closed on drift/regressions). Run single-section close-read for technical/symbol checks before freeze; drop lone single-subsections & 1–3 word widow lines ([gates-and-freeze.md](gates-and-freeze.md)).

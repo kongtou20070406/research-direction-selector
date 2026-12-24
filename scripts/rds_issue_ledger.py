@@ -937,7 +937,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             _emit(res, as_json=args.json, plain=msg)
             return 0 if res["ok"] else 1
-        if args.cmd in ("claim-add", "claim-amend", "voice-add"):
+        if args.cmd in ("claim-add", "claim-amend", "voice-add", "ingest"):
             return rds_paper_claims.dispatch_claim_subcmd(args, _emit)
     except (ValueError, OSError) as exc:
         print(f"rds issues: {exc}", file=sys.stderr)

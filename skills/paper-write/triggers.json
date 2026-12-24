@@ -64,7 +64,7 @@
         "\\b(?:polish|tighten|de-?scar|over-?defen\\w*|camera[- ]ready|final\\s+pass|read[- ]through)\\b"
       ],
       "ref": "references/writing-craft.md#calm-revision-discipline",
-      "then": "Three-Track triage (`rds review --compact`): Track 1 evidence, Track 2 whole-paragraph rewrite, Track 3 single-section close-read + polish (2-round stop -> freeze/rollback).",
+      "then": "Silent rds issues ingest + --mode outline|reader (plain outline/claim table first); Three-Track: Track 1 evidence, Track 2 whole-paragraph rewrite, Track 3 single-section close-read.",
       "state_trigger": "populated_manuscript",
       "cooldown_turns": 3
     }

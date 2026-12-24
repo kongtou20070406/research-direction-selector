@@ -9,6 +9,7 @@ Grounded in 2025-2026 empirical peer-review findings:
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import sys
@@ -738,45 +739,225 @@ def prepare_review_context(
     return pa_items, pa_text, ledger_obj, format_claims_for_prompt(ledger_obj)
 
 
+def _require_obj(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"Each {label} entry must be a JSON object")
+    return raw
+
+
+def ingest_batch(target: Path | None, payload: Any) -> dict[str, Any]:
+    """Atomically ingest a single-shot AI turn batch (locks/issues/claims/amendments/voice_anchors/marks)."""
+    if not isinstance(payload, dict):
+        raise ValueError("Ingest payload must be a JSON object")
+    sections = ("locks", "issues", "claims", "amendments", "voice_anchors", "marks")
+    unknown = sorted(set(payload.keys()) - set(sections))
+    if unknown:
+        raise ValueError(f"Unknown ingest key(s): {', '.join(unknown)}")
+    for k in sections:
+        if k in payload and not isinstance(payload[k], list):
+            raise ValueError(f"Ingest field `{k}` must be a list")
+    if not any(payload.get(k) for k in sections):
+        raise ValueError("Ingest payload contains no entries")
+
+    orig_ledger, lpath, _ = rds_issue_ledger.load_ledger(target)
+    ledger = copy.deepcopy(orig_ledger)
+    for k in ("locks", "issues", "claims", "voice_anchors"):
+        ledger.setdefault(k, [])
+    now, nw, vp = rds_issue_ledger._utc_now(), rds_issue_ledger._norm_ws, rds_issue_ledger._validate_patterns
+    added: dict[str, list[str]] = {"locks": [], "issues": [], "claims": [], "voice_anchors": []}
+    updated: dict[str, list[str]] = {"issues": [], "amendments": [], "marks": []}
+    skipped = 0
+
+    for raw in payload.get("locks") or []:
+        r = _require_obj(raw, "lock")
+        rule, exact = str(r.get("rule") or "").strip(), str(r.get("exact") or "").strip()
+        t_kind = str(r.get("target") or "other").strip().lower()
+        if not rule or t_kind not in rds_issue_ledger.LOCK_TARGETS:
+            raise ValueError(f"Lock entry requires non-empty `rule` and valid `target` (got {t_kind!r})")
+        forb = vp(r.get("forbidden_patterns") or r.get("forbid") or [])
+        req = vp(r.get("required_patterns") or r.get("require") or [])
+        is_dup = any(
+            lk.get("active", True) and lk.get("target") == t_kind
+            and nw(str(lk.get("rule") or "")) == nw(rule) and nw(str(lk.get("exact") or "")) == nw(exact)
+            for lk in ledger["locks"]
+        )
+        if is_dup:
+            skipped += 1
+            continue
+        lid = rds_issue_ledger._next_id(ledger["locks"], "LOCK")
+        ledger["locks"].append({
+            "id": lid, "target": t_kind, "rule": rule, "exact": exact, "forbidden_patterns": forb,
+            "required_patterns": req, "source": str(r.get("source") or "human").strip().lower(),
+            "active": True, "created_at": now, "updated_at": now,
+            "history": [{"at": now, "event": "locked", "note": rule[:180]}],
+        })
+        added["locks"].append(lid)
+
+    for raw in payload.get("issues") or []:
+        r = _require_obj(raw, "issue")
+        summary = str(r.get("summary") or "").strip()
+        if not summary:
+            raise ValueError("Issue entry requires non-empty `summary`")
+        kind = k if (k := str(r.get("kind") or "other").strip().lower()) in rds_issue_ledger.ISSUE_KINDS else "other"
+        src = s if (s := str(r.get("source") or "human").strip().lower()) in rds_issue_ledger.ISSUE_SOURCES else "human"
+        forb = vp(r.get("forbidden_patterns") or r.get("forbid") or [])
+        req = vp(r.get("required_patterns") or r.get("require") or [])
+        fkey = rds_issue_ledger._slug_key(str(r.get("family_key") or r.get("family") or ""))
+        rule = str(r.get("rule") or "").strip()
+        hit = next(
+            (e for e in ledger["issues"] if fkey and rds_issue_ledger._slug_key(str(e.get("family_key") or "")) == fkey and e.get("status") != "wontfix"),
+            None,
+        )
+        if hit is not None:
+            hit["updated_at"], hit["rule"] = now, hit.get("rule") or rule
+            hit["forbidden_patterns"] = vp(list(hit.get("forbidden_patterns") or []) + forb)
+            hit["required_patterns"] = vp(list(hit.get("required_patterns") or []) + req)
+            if hit.get("status") in rds_issue_ledger._CLOSED_STATUSES:
+                hit["status"], hit["recurrence_count"] = "regressed", int(hit.get("recurrence_count") or 0) + 1
+                hit.setdefault("history", []).append({"at": now, "status": "regressed", "source": src, "note": summary[:180]})
+            updated["issues"].append(str(hit["id"]))
+            continue
+        if any(nw(str(e.get("summary") or "")).lower() == nw(summary).lower() and e.get("status") != "wontfix" for e in ledger["issues"]):
+            skipped += 1
+            continue
+        iid = rds_issue_ledger._next_id(ledger["issues"], "ISS")
+        ledger["issues"].append({
+            "id": iid, "family_key": fkey, "source": src, "kind": kind, "scope": str(r.get("scope") or "global").strip() or "global",
+            "summary": summary, "rule": rule, "status": "open", "recurrence_count": 0, "forbidden_patterns": forb, "required_patterns": req,
+            "first_seen_sha": "", "last_seen_sha": "", "created_at": now, "updated_at": now,
+            "history": [{"at": now, "status": "open", "source": src, "note": summary[:180]}],
+        })
+        added["issues"].append(iid)
+
+    for raw in payload.get("claims") or []:
+        r = _require_obj(raw, "claim")
+        prop = str(r.get("proposition") or r.get("prop") or "").strip()
+        g_lvl = str(r.get("grounding") or "G2").strip().upper()
+        if not prop or g_lvl not in GROUNDING_RANK:
+            raise ValueError(f"Claim requires non-empty `proposition` and valid `grounding` (got {g_lvl!r})")
+        req = vp(r.get("required_patterns") or r.get("require") or [])
+        if any(c.get("status") != "retracted" and nw(str(c.get("proposition") or "")).lower() == nw(prop).lower() for c in ledger["claims"]):
+            skipped += 1
+            continue
+        q_in = r.get("qualifiers") if isinstance(r.get("qualifiers"), dict) else r
+        ek = e if (e := str(r.get("evidence_kind") or "experiment").strip().lower()) in EVIDENCE_KINDS else "other"
+        cid = rds_issue_ledger._next_id(ledger["claims"], "CLM")
+        ledger["claims"].append({
+            "id": cid, "proposition": prop,
+            "qualifiers": {
+                "scope": str(q_in.get("scope") or "").strip(), "quantity": str(q_in.get("quantity") or "").strip(),
+                "comparison_baseline": str(q_in.get("comparison_baseline") or q_in.get("baseline") or "").strip(),
+                "condition": str(q_in.get("condition") or "").strip(),
+            },
+            "evidence_ref": str(r.get("evidence_ref") or r.get("evidence") or "").strip(),
+            "evidence_kind": ek, "grounding": g_lvl, "required_patterns": req,
+            "status": "active", "created_at": now, "updated_at": now, "amendments": [],
+        })
+        added["claims"].append(cid)
+
+    for raw in payload.get("amendments") or []:
+        r = _require_obj(raw, "amendment")
+        cid, why = str(r.get("id") or "").strip().upper(), str(r.get("reason") or "").strip()
+        if not cid or not why:
+            raise ValueError("Amendment entry requires non-empty `id` and `reason`")
+        hit = next((c for c in ledger["claims"] if str(c.get("id") or "").upper() == cid), None)
+        if hit is None:
+            raise ValueError(f"Unknown claim ID {cid!r} in amendments")
+        diff: dict[str, dict[str, str]] = {}
+        new_prop = r.get("proposition") or r.get("prop")
+        if new_prop is not None and str(new_prop).strip() and str(new_prop).strip() != hit.get("proposition"):
+            diff["proposition"] = {"old": str(hit.get("proposition") or ""), "new": str(new_prop).strip()}
+            hit["proposition"] = str(new_prop).strip()
+        quals = _norm_qualifiers(hit.get("qualifiers"))
+        for k, alias in (("scope", "scope"), ("quantity", "quantity"), ("comparison_baseline", "baseline"), ("condition", "condition")):
+            val = r.get(k) if k in r else r.get(alias)
+            if val is not None and str(val).strip() != quals.get(k, ""):
+                diff[f"qualifiers.{k}"] = {"old": quals.get(k, ""), "new": str(val).strip()}
+                quals[k] = str(val).strip()
+        hit["qualifiers"] = quals
+        if r.get("grounding") is not None:
+            g_lvl = str(r["grounding"]).strip().upper()
+            if g_lvl not in GROUNDING_RANK:
+                raise ValueError(f"Invalid grounding level {g_lvl!r}")
+            if g_lvl != hit.get("grounding"):
+                diff["grounding"], hit["grounding"] = {"old": str(hit.get("grounding") or "G0"), "new": g_lvl}, g_lvl
+        if r.get("status") is not None:
+            st = str(r["status"]).strip().lower()
+            if st not in CLAIM_STATUSES:
+                raise ValueError(f"Invalid claim status {st!r}")
+            hit["status"] = st
+        elif diff and hit.get("status") == "active":
+            hit["status"] = "amended"
+        hit["updated_at"] = now
+        hit.setdefault("amendments", []).append({"at": now, "reason": why[:200], "diff": diff})
+        updated["amendments"].append(str(hit["id"]))
+
+    for raw in payload.get("voice_anchors") or []:
+        r = _require_obj(raw, "voice_anchor")
+        b_txt, a_txt = str(r.get("before") or "").strip(), str(r.get("after") or "").strip()
+        if not b_txt or not a_txt:
+            raise ValueError("Voice anchor requires non-empty `before` and `after`")
+        if any(nw(str(v.get("before") or "")) == nw(b_txt) and nw(str(v.get("after") or "")) == nw(a_txt) for v in ledger["voice_anchors"]):
+            skipped += 1
+            continue
+        vid = rds_issue_ledger._next_id(ledger["voice_anchors"], "VA")
+        ledger["voice_anchors"].append({
+            "id": vid, "scope": str(r.get("scope") or "global").strip() or "global",
+            "before": b_txt[:360], "after": a_txt[:360], "note": str(r.get("note") or "").strip()[:180], "created_at": now,
+        })
+        added["voice_anchors"].append(vid)
+    ledger["voice_anchors"] = ledger["voice_anchors"][-MAX_VOICE_ANCHORS:]
+
+    for raw in payload.get("marks") or []:
+        r = _require_obj(raw, "mark")
+        iid, st = str(r.get("id") or "").strip().upper(), str(r.get("status") or "").strip().lower()
+        if st not in rds_issue_ledger.ISSUE_STATUSES:
+            raise ValueError(f"Invalid mark status {st!r}")
+        hit = next((it for it in ledger["issues"] if str(it.get("id") or "").upper() == iid), None)
+        if hit is None:
+            raise ValueError(f"Unknown issue ID {iid!r} in marks")
+        prev = str(hit.get("status") or "open")
+        hit["status"], hit["updated_at"] = st, now
+        if st == "regressed" and prev != "regressed":
+            hit["recurrence_count"] = int(hit.get("recurrence_count") or 0) + 1
+        hit.setdefault("history", []).append({"at": now, "from": prev, "status": st, "source": "human", "note": str(r.get("note") or "").strip()[:180]})
+        updated["marks"].append(str(hit["id"]))
+
+    rds_issue_ledger.save_ledger_atomic(lpath, ledger)
+    return {"ok": True, "path": str(lpath), "added": added, "updated": updated, "skipped_duplicates": skipped}
+
+
 def register_claim_subparsers(sub: Any) -> None:
-    """Register `claim-add`, `claim-amend`, and `voice-add` subparsers on `rds issues`."""
-    p_cadd = sub.add_parser("claim-add", help="Freeze a core claim with explicit qualifiers & G0-G4 grounding floor.")
-    p_cadd.add_argument("target", nargs="?", type=Path, default=None)
-    p_cadd.add_argument("--prop", required=True)
-    p_cadd.add_argument("--scope", default="")
-    p_cadd.add_argument("--quantity", default="")
-    p_cadd.add_argument("--baseline", default="")
-    p_cadd.add_argument("--condition", default="")
-    p_cadd.add_argument("--evidence", default="")
-    p_cadd.add_argument("--grounding", default="G2", choices=list(GROUNDING_ORDER))
-    p_cadd.add_argument("--require", action="append", default=[])
-    p_cadd.add_argument("--json", action="store_true")
+    """Register `claim-add`, `claim-amend`, `voice-add`, and single-shot `ingest` subparsers on `rds issues`."""
+    def _add(name: str, help_txt: str, specs: tuple[tuple[str, dict[str, Any]], ...]) -> None:
+        p = sub.add_parser(name, help=help_txt)
+        p.add_argument("target", nargs="?", type=Path, default=None)
+        for flag, kw in specs:
+            p.add_argument(flag, **kw)
+        p.add_argument("--json", action="store_true")
 
-    p_camd = sub.add_parser("claim-amend", help="Explicitly amend a frozen claim with an auditable reason diff.")
-    p_camd.add_argument("target", nargs="?", type=Path, default=None)
-    p_camd.add_argument("--id", required=True, dest="claim_id")
-    p_camd.add_argument("--reason", required=True)
-    p_camd.add_argument("--prop", default=None)
-    p_camd.add_argument("--scope", default=None)
-    p_camd.add_argument("--quantity", default=None)
-    p_camd.add_argument("--baseline", default=None)
-    p_camd.add_argument("--condition", default=None)
-    p_camd.add_argument("--evidence", default=None)
-    p_camd.add_argument("--grounding", default=None, choices=list(GROUNDING_ORDER))
-    p_camd.add_argument("--status", default=None, choices=sorted(CLAIM_STATUSES))
-    p_camd.add_argument("--json", action="store_true")
-
-    p_va = sub.add_parser("voice-add", help="Store an author-approved Before -> After voice/framing anchor.")
-    p_va.add_argument("target", nargs="?", type=Path, default=None)
-    p_va.add_argument("--before", required=True)
-    p_va.add_argument("--after", required=True)
-    p_va.add_argument("--note", default="")
-    p_va.add_argument("--scope", default="global")
-    p_va.add_argument("--json", action="store_true")
+    _add("claim-add", "Freeze a core claim with explicit qualifiers & G0-G4 grounding floor.", (
+        ("--prop", {"required": True}), ("--scope", {"default": ""}), ("--quantity", {"default": ""}),
+        ("--baseline", {"default": ""}), ("--condition", {"default": ""}), ("--evidence", {"default": ""}),
+        ("--grounding", {"default": "G2", "choices": list(GROUNDING_ORDER)}), ("--require", {"action": "append", "default": []}),
+    ))
+    _add("claim-amend", "Explicitly amend a frozen claim with an auditable reason diff.", (
+        ("--id", {"required": True, "dest": "claim_id"}), ("--reason", {"required": True}), ("--prop", {"default": None}),
+        ("--scope", {"default": None}), ("--quantity", {"default": None}), ("--baseline", {"default": None}),
+        ("--condition", {"default": None}), ("--evidence", {"default": None}),
+        ("--grounding", {"default": None, "choices": list(GROUNDING_ORDER)}),
+        ("--status", {"default": None, "choices": sorted(CLAIM_STATUSES)}),
+    ))
+    _add("voice-add", "Store an author-approved Before -> After voice/framing anchor.", (
+        ("--before", {"required": True}), ("--after", {"required": True}), ("--note", {"default": ""}), ("--scope", {"default": "global"}),
+    ))
+    _add("ingest", "Single-shot atomic batch ingest for AI agents (stdin or --file JSON).", (
+        ("--file", {"type": Path, "default": None, "dest": "batch_file"}),
+    ))
 
 
 def dispatch_claim_subcmd(args: Any, emit_fn: Any) -> int:
-    """Execute `claim-add`, `claim-amend`, or `voice-add` CLI subcommand."""
+    """Execute `claim-add`, `claim-amend`, `voice-add`, or `ingest` CLI subcommand."""
     if args.cmd == "claim-add":
         res = add_claim(
             args.target, proposition=args.prop, scope=args.scope, quantity=args.quantity,
@@ -793,6 +974,19 @@ def dispatch_claim_subcmd(args: Any, emit_fn: Any) -> int:
         )
         c = res["claim"]
         emit_fn(res, as_json=args.json, plain=f"CLAIM [{c['id']}] amended ({c['status']}/{c['grounding']})")
+    elif args.cmd == "ingest":
+        raw_txt = args.batch_file.read_text(encoding="utf-8-sig") if args.batch_file else sys.stdin.read()
+        try:
+            obj = json.loads(raw_txt)
+        except ValueError as exc:
+            raise ValueError(f"Invalid ingest JSON: {exc}") from exc
+        res = ingest_batch(args.target, obj)
+        a = res["added"]
+        msg = (
+            f"INGEST [OK] locks=+{len(a['locks'])} issues=+{len(a['issues'])} claims=+{len(a['claims'])} "
+            f"voice=+{len(a['voice_anchors'])} skipped={res['skipped_duplicates']} -> {res['path']}"
+        )
+        emit_fn(res, as_json=args.json, plain=msg)
     else:
         res = add_voice_anchor(args.target, before=args.before, after=args.after, note=args.note, scope=args.scope)
         v = res["voice_anchor"]
