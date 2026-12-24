@@ -144,6 +144,8 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
                     file=sys.stderr,
                 )
 
+        if eff_mode == "review" and not any(f in norm for f in ("--scored", "--formative", "--compare", "--blank-bundle")):
+            norm.append("--formative")
         argv = [str(eff), *norm]
         cfg_pdf = (
             _safe_child_path(pdir_res, gcfg.get("pdf"), ".pdf")
@@ -155,11 +157,11 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
         else:
             cand_pdf = _safe_child_path(pdir_res, ws.get("pdf"), ".pdf")
         has_pdf_flag = any(t == "--pdf" or t.startswith("--pdf=") for t in norm)
-        want_pdf = want_blank or eff_mode in ("review", "freeze", "closeread", "reader")
+        want_pdf = want_blank or eff_mode in ("review", "freeze", "closeread", "reader", "outline")
         if cand_pdf and cand_pdf.is_file() and eff.suffix.lower() != ".pdf" and not has_pdf_flag and want_pdf:
             argv.extend(["--pdf", str(cand_pdf)])
         if not want_blank and "--out-dir" not in norm:
-            lbl = "compare" if "--compare" in norm else (eff_mode if eff_mode in ("closeread", "reader") else "review")
+            lbl = "compare" if "--compare" in norm else (eff_mode if eff_mode in ("closeread", "reader", "outline") else "review")
             argv.extend(["--out-dir", str(cli.rds_workspace.make_run_dir(pdir, lbl))])
         return cli._load_skill("paper-write", "review_panel").main(argv)
     finally:
@@ -231,11 +233,29 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
         return 2
 
     fact_ok = bool(diff_res.get("passed"))
+    p_errs = list(diff_res.get("errors") or [])
+    p_warns = list(diff_res.get("warnings") or [])
+    try:
+        il_mod = cli._load_script("rds_issue_ledger")
+        lpath = il_mod.resolve_ledger_path(eff)
+        if lpath.exists() or lpath.is_symlink():
+            lchk = il_mod.check_ledger_deterministic(eff)
+            if not lchk.get("clean_for_regression", True):
+                fact_ok = False
+                for b in lchk.get("lock_breaches") or []:
+                    p_errs.append(f"lock_breach[{b['id']}]: {b['rule']}")
+                for r in lchk.get("regressions") or []:
+                    p_errs.append(f"regression[{r['id']}]: {r['summary']}")
+                for c in lchk.get("claim_breaches") or []:
+                    p_errs.append(f"claim_breach[{c['id']}]: {c['proposition']}")
+    except (OSError, ValueError) as exc:
+        fact_ok = False
+        p_errs.append(f"issue_ledger: {exc}")
     out: dict[str, Any] = {
         "ok": fact_ok,
         "fact_lock_ok": fact_ok,
-        "errors": diff_res.get("errors") or [],
-        "warnings": diff_res.get("warnings") or [],
+        "errors": p_errs,
+        "warnings": p_warns,
         "compare": None,
         "requires_human": False,
         "human_prompt": None,
@@ -592,6 +612,27 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         check_statuses["manuscript_formal"] = "FAIL" if any(e.startswith("formal:") for e in pg_errs) else "PASS"
         errors.extend(pg_errs)
         warnings.extend(pg_warns)
+
+        il_mod = cli._load_script("rds_issue_ledger")
+        lpath = il_mod.resolve_ledger_path(paper_target)
+        if lpath.exists() or lpath.is_symlink():
+            checks_run.append("issue_ledger")
+            try:
+                lchk = il_mod.check_ledger_deterministic(paper_target)
+                il_errs: list[str] = []
+                for b in lchk.get("lock_breaches") or []:
+                    il_errs.append(f"issue_ledger: lock_breach[{b['id']}] {b['rule']}")
+                for r in lchk.get("regressions") or []:
+                    il_errs.append(f"issue_ledger: regression[{r['id']}] {r['summary']}")
+                for c in lchk.get("claim_breaches") or []:
+                    il_errs.append(f"issue_ledger: claim_breach[{c['id']}] {c['proposition']}")
+                for o in lchk.get("open_guard_hits") or []:
+                    warnings.append(f"issue_ledger: open_guard[{o['id']}] {o['summary']}")
+                check_statuses["issue_ledger"] = "FAIL" if il_errs else "PASS"
+                errors.extend(il_errs)
+            except (OSError, ValueError) as exc:
+                check_statuses["issue_ledger"] = "FAIL"
+                errors.append(f"issue_ledger: {exc}")
 
         eff_pdf = (
             target

@@ -62,10 +62,13 @@ def _norm_cheapest_fix(raw: Any) -> str:
     return val if val in CHEAPEST_FIX_ENUM else ""
 
 
-def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False, require_blockers: bool = False) -> dict | None:
-    if not isinstance(obj, dict) or not _is_finite_num(obj.get("score_6")): return None
-    s6 = float(obj["score_6"])
-    if not (1.0 <= s6 <= 6.0): return None
+def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False, require_blockers: bool = False, formative: bool = False) -> dict | None:
+    if not isinstance(obj, dict): return None
+    s6: float | None = None
+    if not formative:
+        if not _is_finite_num(obj.get("score_6")): return None
+        s6 = float(obj["score_6"])
+        if not (1.0 <= s6 <= 6.0): return None
     raw_conf = obj.get("confidence", 3)
     if not (_is_finite_num(raw_conf) and float(raw_conf).is_integer() and 1 <= raw_conf <= 5): return None
     conf = int(raw_conf)
@@ -99,7 +102,7 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
     summary, strengths, weaknesses = str(obj.get("summary") or "").strip(), as_str_list(obj.get("strengths")), as_str_list(obj.get("weaknesses"))
     if not (summary or strengths or weaknesses or blockers): return None
     cs_raw, ai_risk_raw = str(obj.get("common_sense_counterexample") or "").strip(), str(obj.get("ai_slop_risk") or "").strip().lower()
-    raw_sub = obj.get("subscores") if isinstance(obj.get("subscores"), dict) else {}
+    raw_sub = {} if formative else (obj.get("subscores") if isinstance(obj.get("subscores"), dict) else {})
     subscores = {k: round(float(raw_sub[k]), 2) for k in ("method", "novelty", "exposition", "question_tension", "evidence_validity") if _is_finite_num(raw_sub.get(k)) and 1.0 <= float(raw_sub[k]) <= 6.0}
     esc_raw = str(obj.get("escalation_needed") or "").strip().lower()
     raw_amp = obj.get("amplify_moves") if isinstance(obj.get("amplify_moves"), list) else []
@@ -108,8 +111,9 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
          "location": str(a.get("location") or "").strip(), "action": str(a.get("action") or "").strip(), "why_5_to_6": str(a.get("why_5_to_6") or "").strip()}
         for a in raw_amp if isinstance(a, dict) and str(a.get("action") or "").strip()
     ]
+    cm = [c for c in (obj.get("claim_evidence_matrix") or []) if isinstance(c, dict)] if isinstance(obj.get("claim_evidence_matrix"), list) else []
     return {
-        "persona": persona, "score_6": round(s6, 2), "confidence": conf,
+        "persona": persona, "score_6": None if formative else round(float(s6), 2), "confidence": conf,
         "claim_alignment": str(obj.get("claim_alignment") or "partial").lower(), "summary": summary,
         "peak_contribution": str(obj.get("peak_contribution") or "").strip(), "big_discovery_one_liner": str(obj.get("big_discovery_one_liner") or "").strip(),
         "patchwork_bloat_flag": bool(obj.get("patchwork_bloat_flag") is True),
@@ -118,7 +122,7 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
         "subscores": subscores, "escalation_needed": esc_raw if esc_raw in ESCALATION_ENUM else ("none" if not esc_raw else "invalid"),
         "escalation_reason": str(obj.get("escalation_reason") or "").strip(), "strengths": strengths, "weaknesses": weaknesses,
         "buried_assets": as_str_list(obj.get("buried_assets")), "amplify_moves": amplifies,
-        "blockers": blockers, "demoted_count": len(demoted), "manuscript_sha": str(obj.get("manuscript_sha") or ""),
+        "blockers": blockers, "demoted_count": len(demoted), "claim_evidence_matrix": cm, "manuscript_sha": str(obj.get("manuscript_sha") or ""),
     }
 
 

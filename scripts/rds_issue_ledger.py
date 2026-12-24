@@ -70,6 +70,8 @@ def _empty_ledger() -> dict[str, Any]:
         "updated_at": now,
         "locks": [],
         "issues": [],
+        "claims": [],
+        "voice_anchors": [],
     }
 
 
@@ -124,6 +126,8 @@ def load_ledger(target: Path | None = None) -> tuple[dict[str, Any], Path, bool]
     if not isinstance(obj, dict) or not isinstance(obj.get("issues"), list) or not isinstance(obj.get("locks"), list):
         raise ValueError(f"Malformed issue ledger schema at {lpath}: expected dict with `issues` and `locks` lists")
     obj.setdefault("schema", SCHEMA_VERSION)
+    obj.setdefault("claims", [])
+    obj.setdefault("voice_anchors", [])
     return obj, lpath, True
 
 
@@ -472,7 +476,10 @@ def check_ledger_deterministic(
     if mutated:
         save_ledger_atomic(lpath, ledger)
 
-    clean_reg = len(lock_breaches) == 0 and len(regressions) == 0
+    import rds_paper_claims
+
+    checked_claims, claim_breaches = rds_paper_claims.check_claims_deterministic(ledger, text, norm_text)
+    clean_reg = len(lock_breaches) == 0 and len(regressions) == 0 and len(claim_breaches) == 0
     return {
         "ok": clean_reg and len(open_guard_hits) == 0,
         "clean_for_regression": clean_reg,
@@ -480,17 +487,22 @@ def check_ledger_deterministic(
         "path": str(lpath),
         "checked_locks": checked_locks,
         "checked_issues": checked_issues,
+        "checked_claims": checked_claims,
         "lock_breaches": lock_breaches,
         "regressions": regressions,
+        "claim_breaches": claim_breaches,
         "open_guard_hits": open_guard_hits,
     }
 
 
 def format_ledger_for_brief(ledger: dict[str, Any]) -> str:
-    """Format cumulative locks, open/regressed issues, and closed invariants for `rds brief --paper`."""
+    """Format cumulative locks, open/regressed issues, closed invariants, frozen claims, and voice anchors."""
+    import rds_paper_claims
+
     active_locks = [lk for lk in (ledger.get("locks") or []) if isinstance(lk, dict) and lk.get("active", True)]
     issues = [it for it in (ledger.get("issues") or []) if isinstance(it, dict) and it.get("status") != "wontfix"]
-    if not active_locks and not issues:
+    extra_md = rds_paper_claims.format_claims_and_voice_for_brief(ledger).rstrip()
+    if not active_locks and not issues and not extra_md:
         return ""
 
     open_reg = sorted(
@@ -517,15 +529,20 @@ def format_ledger_for_brief(ledger: dict[str, Any]) -> str:
         for it in closed[:25]:
             rule_s = f" | Keep: {it['rule']}" if it.get("rule") else ""
             lines.append(f"- **{it['id']}** [CLOSED | {it.get('scope', 'global')}]: {it.get('summary', '')}{rule_s}")
+    if extra_md:
+        lines.append(extra_md)
     return "\n".join(lines) + "\n"
 
 
 def format_ledger_for_reader_prompt(ledger: dict[str, Any]) -> str:
     """Format compact mandatory-verdict block for Stage 2 Global Editor prompt (`rds review --mode reader`)."""
+    import rds_paper_claims
+
     active_locks = [lk for lk in (ledger.get("locks") or []) if isinstance(lk, dict) and lk.get("active", True)]
     audit_issues = [it for it in (ledger.get("issues") or []) if isinstance(it, dict) and it.get("status") in _ACTIVE_AUDIT_STATUSES]
+    claims_blk = rds_paper_claims.format_claims_for_prompt(ledger)
     if not active_locks and not audit_issues:
-        return ""
+        return claims_blk
 
     lines = [
         "--- CUMULATIVE ISSUE LEDGER & AUTHOR LOCKS (MANDATORY FULL-LEDGER AUDIT) ---",
@@ -552,7 +569,8 @@ def format_ledger_for_reader_prompt(ledger: dict[str, Any]) -> str:
                 f"kind={it.get('kind', 'other')}]: {str(it.get('summary') or '')[:140]}{rule_s}"
             )
     lines.append("--- END CUMULATIVE ISSUE LEDGER ---")
-    return "\n".join(lines)[:8_000]
+    base_txt = "\n".join(lines)[:8_000]
+    return f"{base_txt}\n\n{claims_blk}" if claims_blk else base_txt
 
 
 def load_ledger_prompt_context(target: Path) -> tuple[dict[str, Any] | None, str]:
@@ -850,11 +868,15 @@ def main(argv: list[str] | None = None) -> int:
     p_unlock.add_argument("--reason", default="")
     p_unlock.add_argument("--json", action="store_true")
 
-    p_chk = sub.add_parser("check", help="Run 0-token deterministic lock & regression guard check.")
+    p_chk = sub.add_parser("check", help="Run 0-token deterministic lock, regression, and claim guard check.")
     p_chk.add_argument("target", nargs="?", type=Path, default=None)
     p_chk.add_argument("--include-appendix", action="store_true")
     p_chk.add_argument("--update", action="store_true", help="Mark triggered closed issues as `regressed` in the ledger.")
     p_chk.add_argument("--json", action="store_true")
+
+    import rds_paper_claims
+
+    rds_paper_claims.register_claim_subparsers(sub)
 
     args = ap.parse_args(argv)
     if not args.cmd:
@@ -909,11 +931,14 @@ def main(argv: list[str] | None = None) -> int:
             tag = "PASS" if res["ok"] else "FAIL"
             msg = (
                 f"ISSUES_CHECK [{tag}] locks={res['checked_locks']} issues={res['checked_issues']} "
-                f"lock_breaches={len(res['lock_breaches'])} regressions={len(res['regressions'])} "
+                f"claims={res.get('checked_claims', 0)} lock_breaches={len(res['lock_breaches'])} "
+                f"regressions={len(res['regressions'])} claim_breaches={len(res.get('claim_breaches', []))} "
                 f"open_hits={len(res['open_guard_hits'])}"
             )
             _emit(res, as_json=args.json, plain=msg)
             return 0 if res["ok"] else 1
+        if args.cmd in ("claim-add", "claim-amend", "voice-add"):
+            return rds_paper_claims.dispatch_claim_subcmd(args, _emit)
     except (ValueError, OSError) as exc:
         print(f"rds issues: {exc}", file=sys.stderr)
         return 2

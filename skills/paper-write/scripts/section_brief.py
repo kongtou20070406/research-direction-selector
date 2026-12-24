@@ -165,35 +165,22 @@ def _load_advisor_spine(advisor_path: Path | None, option_idx: int = 1) -> dict[
         "safe_cuts": list(man.get("safe_story_stage_cuts") or []), "preserved_failure_regimes": list(man.get("preserved_failure_regimes") or []),
     }
 
+
 def _load_paper_basis(paper_dir: Path | None) -> dict[str, Any] | None:
-    if paper_dir is None:
-        return None
+    if paper_dir is None: return None
     pdir = paper_dir.expanduser().resolve()
-    if pdir.is_file():
-        pdir = pdir.parent
-    cands = [pdir / ".rds" / "paper_basis.json", pdir.parent / ".rds" / "paper_basis.json"]
-    bp = next((c for c in cands if c.is_file()), None)
-    if bp is not None:
-        raw = json.loads(bp.read_text(encoding="utf-8-sig"))
-        if isinstance(raw, dict):
-            return {"path": str(bp), "loaded": True, **raw}
-    return {
-        "path": str(pdir / ".rds" / "paper_basis.json"),
-        "loaded": False,
-        "has_blueprint": (pdir / "blueprint.md").is_file(),
-        "has_results": (pdir / "RESULTS.json").is_file() or (pdir.parent / "RESULTS.json").is_file(),
-    }
+    pdir = pdir.parent if pdir.is_file() else pdir
+    bp = next((c for c in (pdir / ".rds" / "paper_basis.json", pdir.parent / ".rds" / "paper_basis.json") if c.is_file()), None)
+    if bp is not None and isinstance((raw := json.loads(bp.read_text(encoding="utf-8-sig"))), dict):
+        return {"path": str(bp), "loaded": True, **raw}
+    return {"path": str(pdir / ".rds" / "paper_basis.json"), "loaded": False, "has_blueprint": (pdir / "blueprint.md").is_file(), "has_results": (pdir / "RESULTS.json").is_file() or (pdir.parent / "RESULTS.json").is_file()}
 
 
 def _load_issue_ledger(paper_dir: Path | None) -> dict[str, Any] | None:
-    if paper_dir is None:
-        return None
+    if paper_dir is None: return None
     sdir = str(Path(__file__).resolve().parents[3] / "scripts")
-    if sdir not in sys.path:
-        sys.path.insert(0, sdir)
-    import rds_issue_ledger
-
-    return rds_issue_ledger.load_ledger_brief_payload(paper_dir)
+    if sdir not in sys.path: sys.path.insert(0, sdir)
+    return __import__("rds_issue_ledger").load_ledger_brief_payload(paper_dir)
 
 
 def init_paper_basis(paper_dir: Path, *, venue: str = "icml", force: bool = False) -> dict[str, Any]:
