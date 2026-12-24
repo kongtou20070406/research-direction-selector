@@ -270,7 +270,10 @@ def check_prose_and_leaks(
             lengths = sorted(len(x) for x in sents)
             p90 = lengths[int(0.9 * (len(lengths) - 1))]
             if p90 > 260:
-                rep.warnings.append(f"clarity {s.rel}: p90 sentence length={p90} chars (consider splitting long clauses)")
+                rep.warnings.append(
+                    f"clarity {s.rel}: p90 sentence length={p90} chars "
+                    "(split clauses or move Method/rebuttal details to later sections; never squeeze by deleting definitions/subjects)"
+                )
 
     for ch in process_leak.find_codename_leaks([(s.rel, s.text) for s in srcs]):
         rep.warnings.append(f"codename-leak {ch['file']}:{ch['line']}: [{ch['kind']}] {ch['token']!r} (replace internal codename or define in Method)")

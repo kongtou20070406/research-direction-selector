@@ -131,6 +131,16 @@ def test_outline_mode_prior_art_dossier_and_anti_paper_laundering(tmp_path: Path
         def _runner(cmd, **kw):
             pin = kw.get("input", "")
             seen_prompts.append(pin)
+            if "ZERO-LOOKAHEAD FRONT-DOOR COLD READ" in pin:
+                return _mock_proc(
+                    cmd,
+                    {
+                        "front_verdict": {"readable_cold": True, "zip_archive_risk": "low", "top_front_friction": "none"},
+                        "undefined_forward_refs": [],
+                        "page1_evictions": [],
+                        "zip_paragraphs": [],
+                    },
+                )
             assert "GROUNDED PRIOR-ART DOSSIER" in pin and "arxiv:2504.12345" in pin
             assert "FROZEN CLAIM-EVIDENCE CONTRACTS" in pin and "CLM-001" in pin
             return _mock_proc(cmd, payload)

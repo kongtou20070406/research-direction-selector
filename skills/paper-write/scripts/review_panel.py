@@ -683,6 +683,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--scored", {"action": "store_true", "help": "Enable 1-6 numeric scoring in --mode review"}),
         ("--no-prior-art", {"action": "store_true", "help": "Disable local rds_frontier prior-art dossier injection"}),
         ("--live-prior-art", {"action": "store_true", "help": "Supplement prior-art dossier with live arXiv lookup"}),
+        ("--no-front-read", {"action": "store_true", "help": "Disable parallel zero-lookahead Pages 1-2 cold-read in --mode outline"}),
         ("--timeout", {"type": int, "default": rds_profile.DEFAULT_EXEC_TIMEOUT, "help": "Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)"}),
         ("--idle-timeout", {"type": int, "default": None, "help": "Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)"}),
         ("--blank-bundle", {"action": "store_true"}),
@@ -814,9 +815,14 @@ def main(argv: list[str] | None = None) -> int:
             args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,
             pdf_path=args.pdf, timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry,
             single_file=args.single_file, with_prior_art=not args.no_prior_art, live_prior_art=args.live_prior_art,
+            with_front_read=not args.no_front_read,
         )
         _emit_res(res, out_dir)
-        clean_ok = res.get("flagged_paragraphs", 0) == 0 and res.get("unsupported_claim_count", 0) == 0
+        clean_ok = (
+            res.get("flagged_paragraphs", 0) == 0
+            and res.get("unsupported_claim_count", 0) == 0
+            and res.get("front_blocking_count", 0) == 0
+        )
         return 0 if eff_dry else (0 if (res.get("ok") and (not args.require_clean or clean_ok)) else 1)
     if args.mode == "reader":
         res = run_reader(

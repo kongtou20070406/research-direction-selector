@@ -24,11 +24,14 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
-_THIS_DIR = str(Path(__file__).resolve().parent)
-if _THIS_DIR not in sys.path:
-    sys.path.insert(0, _THIS_DIR)
+_THIS_DIR = Path(__file__).resolve().parent
+_REPO_SCRIPTS = _THIS_DIR.parents[2] / "scripts"
+for _sp in (str(_THIS_DIR), str(_REPO_SCRIPTS)):
+    if _sp not in sys.path:
+        sys.path.insert(0, _sp)
 import latex_text  # noqa: E402
 from latex_text import strip_tex_comments as _strip_comments  # noqa: E402
+import rds_paper_front_read  # noqa: E402
 
 _FILE_BOUNDARY = "\n% --- RDS_FILE_BOUNDARY ---\n"
 
@@ -206,7 +209,13 @@ def extract_facts(raw_text: str) -> dict[str, Any]:
     prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", _LAYOUT_CMD_RE.sub(" ", latex_text.strip_cites(_TABLE_ENV_RE.sub(" ", _BRACKET_MATH_RE.sub(" ", _MATH_ENV_RE.sub(" ", text))), " ")))
     prose_nums = [m.group(0) for m in _STAT_NUM_RE.finditer(re.sub(r"[A-Za-z\\][_^]\{?[0-9]+\}?", " ", _NON_STAT_DESIGNATORS_RE.sub(" ", _TEX_DIM_RE.sub(" ", prose))))]
     table_nums = [m.group(0) for row in table_rows for m in _STAT_NUM_RE.finditer(row)]
-    return {"table_rows": table_rows, "math_blocks": math_blocks, "cites": cites, "prose_nums": prose_nums, "all_nums": set(prose_nums) | set(table_nums), "hedges": len(_HEDGE_EN_RE.findall(prose)) + len(_HEDGE_ZH_RE.findall(prose)), "limitations_units": sum(_count_text_units(m.group(1)) for m in _LIMITATIONS_SEC_RE.finditer(text))}
+    p1_math, p1_parens = rds_paper_front_read.page1_density(text, strip_cites_fn=latex_text.strip_cites)
+    return {
+        "table_rows": table_rows, "math_blocks": math_blocks, "cites": cites, "prose_nums": prose_nums,
+        "all_nums": set(prose_nums) | set(table_nums), "hedges": len(_HEDGE_EN_RE.findall(prose)) + len(_HEDGE_ZH_RE.findall(prose)),
+        "limitations_units": sum(_count_text_units(m.group(1)) for m in _LIMITATIONS_SEC_RE.finditer(text)),
+        "page1_math": p1_math, "page1_parens": p1_parens,
+    }
 
 def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scope_allowance: int = 0, changed_files: list[str] | None = None, allow_cite_changes: bool = False, allow_math_changes: bool = False, max_hedge_delta: int = 2, max_limitations_delta: int = 80) -> dict[str, Any]:
     """Compare old vs. new manuscript text under stage-separated edit discipline (science|story|language|visual)."""
@@ -254,6 +263,13 @@ def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scop
         warnings.append(
             f"LIMITATIONS_BLOAT: Limitations grew by +{lim_delta} words/chars ({old_f['limitations_units']} -> {new_f['limitations_units']})"
         )
+    p1_dm = int(new_f["page1_math"]) - int(old_f["page1_math"])
+    p1_dp = int(new_f["page1_parens"]) - int(old_f["page1_parens"])
+    if eff_stage in ("story", "language", "visual") and (p1_dm >= 2 or p1_dp >= 2 or (p1_dm > 0 and p1_dp > 0 and p1_dm + p1_dp >= 3)):
+        warnings.append(
+            f"PAGE1-CREEP: revision added +{p1_dm} inline math & +{p1_dp} explanatory paren(s) to Abstract/Intro; "
+            "route complexity/norm/rebuttal details to §Method/§Ablation/Appendix instead of crowding Page 1"
+        )
 
     return {
         "passed": not errors,
@@ -270,6 +286,8 @@ def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scop
             "unexplained_new_nums": unexplained,
             "hedge_delta": hedge_delta,
             "limitations_delta": lim_delta,
+            "page1_math_delta": p1_dm,
+            "page1_parens_delta": p1_dp,
             "changed_files": {k: v for k, v in file_cls.items() if v},
         },
     }
