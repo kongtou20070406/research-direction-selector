@@ -37,5 +37,5 @@ Express tension via incompatible expectations, constraints, and counterexamples�
 
 ## Calm Revision Discipline
 
-- **Human-owned ZH paragraph logic first (CLI is for AI only)**: Lock a plain-Chinese paragraph plan (`中文逐段逻辑单`: 1 job + "本段禁入") with the human BEFORE EN `.tex` so AI translates & polishes locked meaning. Silently run `rds issues ingest` + `--mode outline|reader` and show a plain outline/claim table.
+- **Human-owned native-language 1-sentence/para plan first (CLI is for AI only)**: Lock 1 plain native-language sentence + excluded details per paragraph with the human BEFORE EN `.tex` so AI translates & polishes locked meaning. Silently run `rds issues ingest` + `--mode outline|reader` and show a plain outline/claim table.
 - **Table-first remediation, Page-1 firewall & whole-paragraph rewrite**: Route complexity/norm/prior-variant/rebuttal details to §2/§4/Tables/Appendix (never Abstract/Intro); over page limit = evict details, never word-squeeze definitions. Check `rds brief --paper`, rewrite fresh (`<=1–2` anchors), verify via `rds verify` + `rds polish-check` + PNG audit + single-section close-read; drop lone single-subsections & 1–3 word widow lines ([gates-and-freeze.md](gates-and-freeze.md)).

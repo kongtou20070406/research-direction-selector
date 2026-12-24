@@ -60,8 +60,8 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             ),
             "5. Contributions vs findings: read the exact lead-in before the list. Use contribution headlines only for contributions; findings/observations/takeaways may legitimately headline a ranking reversal, failure mode, or operating boundary.",
             (
-                "6. Human-owned logic & Page-1 firewall: lock each Intro paragraph's single job + 'excluded details' "
-                "list in plain Chinese BEFORE translating/polishing EN LaTeX; never cram 4+ reviewer defenses or "
+                "6. Human-owned logic & Page-1 firewall: lock a 1-sentence native-language summary + 'excluded details' "
+                "list for each Intro paragraph BEFORE drafting/polishing EN LaTeX; never cram 4+ reviewer defenses or "
                 "undefined symbols into one Intro paragraph, and when over page limits evict whole details instead "
                 "of deleting definitions/transitions."
             ),
