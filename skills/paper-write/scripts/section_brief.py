@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
+_REPO_SCRIPTS = str(Path(__file__).resolve().parents[3] / "scripts")
+if _REPO_SCRIPTS not in sys.path:
+    sys.path.insert(0, _REPO_SCRIPTS)
+import rds_paper_front_read  # noqa: E402
 
 _VENUE_CUES: dict[str, str] = {
     "icml": "ICML/NeurIPS/ICLR: establish the unresolved learning discrepancy, cleanest competing baseline, and generalization boundary.",
@@ -49,8 +53,18 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "1. Open with a concrete phenomenon or sharp contradiction between two expectations—never generic field history.",
             "2. Show the smallest controlled contrast establishing why existing approaches fail before naming your method.",
             "3. Summarize the method in plain operational terms (<= 2 new acronyms total), explicitly cite Figure~\\ref{fig:1} in prose, and replace rigid 'First/Second/Third' contribution templates with 2-3 specific findings or design consequences.",
-            "4. Layering: keep the unresolved discrepancy and smallest motivating contrast in the Introduction; move full leaderboards and implementation inventories to Experiments/Setup.",
+            (
+                "4. Layering: keep the unresolved discrepancy and smallest motivating contrast in the Introduction; "
+                "move full leaderboards, complexity derivations, norm bounds, prior-variant parentheticals, and "
+                "implementation inventories to Method/Experiments/Setup."
+            ),
             "5. Contributions vs findings: read the exact lead-in before the list. Use contribution headlines only for contributions; findings/observations/takeaways may legitimately headline a ranking reversal, failure mode, or operating boundary.",
+            (
+                "6. Human-owned logic & Page-1 firewall: lock each Intro paragraph's single job + 'excluded details' "
+                "list in plain Chinese BEFORE translating/polishing EN LaTeX; never cram 4+ reviewer defenses or "
+                "undefined symbols into one Intro paragraph, and when over page limits evict whole details instead "
+                "of deleting definitions/transitions."
+            ),
         ],
         "good_exemplar": (
             "[Dao et al., NeurIPS 2022 (FlashAttention) — 5-Link Contrast + Paragraph Handoff] Transformers are slow and memory-hungry on long sequences because self-attention is quadratic in sequence length. "
@@ -58,8 +72,10 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
             "We show that making exact attention IO-aware removes that bottleneck while staying exact, speeding up BERT and GPT-2 on long contexts within matched hardware."
         ),
         "bad_antipattern": (
-            "[LLM Template Intro] In recent years, foundation models have played an increasingly vital role across a wide range of tasks. "
-            "Let's pause and ask ourselves why they fail. First, we propose ACR. Second, we introduce DMA. Third, extensive experiments confirm our superiority."
+            "[LLM Zip-Archive Intro] Breaking this coupling requires two steps. First, we run synchronous local updates. "
+            "Second, we pool before the final step in O(m log m) via 2D-FFT without retraining for global support. "
+            "This raises a second challenge: unconstrained weights amplify across damping and readout while hard RMS "
+            "flattens contrast. Method-X resolves both via l_1 < 1 clipping and SoftNorm (a variant of Prior et al., 2016)."
         ),
     },
     "method": {
@@ -149,21 +165,8 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
 }
 
 
-def _load_advisor_spine(advisor_path: Path | None, option_idx: int = 1) -> dict[str, Any] | None:
-    if advisor_path is None: return None
-    raw = json.loads(advisor_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
-    adv = raw.get("advisor") if isinstance(raw.get("advisor"), dict) and raw.get("advisor") else raw
-    if not isinstance(adv, dict): raise ValueError(f"invalid advisor JSON: {advisor_path}")
-    opts = adv.get("reframe_options") if isinstance(adv.get("reframe_options"), list) else []
-    picked = opts[max(0, min(option_idx - 1, len(opts) - 1))] if opts else {}
-    man = adv.get("amputation_manifest") if isinstance(adv.get("amputation_manifest"), dict) else {}
-    return {
-        "verdict": str(raw.get("consensus_verdict") or adv.get("patch_verdict") or ""),
-        "coffee_test": str((adv.get("human_reader_verdict") or {}).get("coffee_test_one_liner") or ""),
-        "option_label": str(picked.get("label") or ""), "proposed_title": str(picked.get("proposed_title") or ""),
-        "opening_hook_2sent": str(picked.get("opening_hook_2sent") or ""), "one_line_spine": str(picked.get("one_line_spine") or ""),
-        "safe_cuts": list(man.get("safe_story_stage_cuts") or []), "preserved_failure_regimes": list(man.get("preserved_failure_regimes") or []),
-    }
+_load_advisor_spine = rds_paper_front_read.load_advisor_spine
+init_paper_basis = rds_paper_front_read.init_paper_basis
 
 
 def _load_paper_basis(paper_dir: Path | None) -> dict[str, Any] | None:
@@ -178,50 +181,7 @@ def _load_paper_basis(paper_dir: Path | None) -> dict[str, Any] | None:
 
 def _load_issue_ledger(paper_dir: Path | None) -> dict[str, Any] | None:
     if paper_dir is None: return None
-    sdir = str(Path(__file__).resolve().parents[3] / "scripts")
-    if sdir not in sys.path: sys.path.insert(0, sdir)
     return __import__("rds_issue_ledger").load_ledger_brief_payload(paper_dir)
-
-
-def init_paper_basis(paper_dir: Path, *, venue: str = "icml", force: bool = False) -> dict[str, Any]:
-    """Scaffold `.rds/paper_basis.json` (2-paper Venue Caliper + auto-seeded Constant Provenance Ledger)."""
-    pdir = paper_dir.expanduser().resolve()
-    pdir = pdir.parent if pdir.is_file() else pdir
-    dest = pdir / ".rds" / "paper_basis.json"
-    if dest.exists() and not force:
-        return {"ok": True, "created": False, "path": str(dest), "note": "existing paper_basis.json preserved"}
-
-    prov_seed: list[dict[str, str]] = []
-    seen_names: set[str] = set()
-    for cand in (pdir / "results" / "number_provenance.json", pdir / "number_provenance.json", pdir.parent / "RESULTS.json", pdir / "RESULTS.json"):
-        if not cand.is_file():
-            continue
-        try:
-            obj = json.loads(cand.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        rows = obj if isinstance(obj, list) else (obj.get("entries") if isinstance(obj, dict) and isinstance(obj.get("entries"), list) else [])
-        for r in rows[:20]:
-            if not isinstance(r, dict):
-                continue
-            nm = str(r.get("metric") or r.get("name") or r.get("id") or "").strip()
-            val = str(r.get("value") if r.get("value") is not None else "").strip()
-            if nm and nm not in seen_names:
-                seen_names.add(nm)
-                prov_seed.append({"name": nm, "value": val, "role": "measured_result", "rationale_kind": "measured", "source": str(r.get("source") or cand.name), "status": "verified"})
-    if not prov_seed:
-        prov_seed.append({"name": "example_design_constant", "value": "", "role": "architecture_or_budget", "rationale_kind": "unresolved", "source": "", "status": "unresolved"})
-
-    anchor_tmpl = {"title": "", "year": "", "source": "", "intro_share": "", "first_contrib_page": "", "method_exp_ratio": "", "fig_page_share": "", "setup_style": ""}
-    payload: dict[str, Any] = {
-        "schema": "rds-paper-basis/v1",
-        "venue_caliper": {"venue": venue.upper(), "reference_only_not_hard_quota": True, "anchors": [dict(anchor_tmpl), dict(anchor_tmpl)]},
-        "provenance_rule": "Config proves WHAT value was used, not WHY; without an ablation or prior citation, label as fixed_implementation_setting and never fabricate optimality rationales.",
-        "provenance": prov_seed,
-    }
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return {"ok": True, "created": True, "path": str(dest), "seeded_provenance": len(prov_seed)}
 
 
 def build_brief(

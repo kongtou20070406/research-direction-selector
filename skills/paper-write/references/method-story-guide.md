@@ -45,6 +45,12 @@ Before writing any `.tex` file or generating figures, write a **free-form 1-page
 
 Run `rds pitch <dir>` on the 0-`.tex` blueprint directory for a **45-second Cold-Advisor Read** (an ICML/NeurIPS advisor who only knows Mamba/ViT) returning 5 JSON keys (`open_problem`, `why_prior_fail`, `one_change`, `lab_bookkeeping`, `ready_to_draft`), then obtain explicit human sign-off before drafting LaTeX.
 
+### Stage 0.5 · Human-Owned Chinese Paragraph Logic (`中文逐段逻辑单`)
+
+Never jump from a high-level Abstract straight into multi-page English LaTeX or patch English prose directly after reviewer comments. Before drafting or refactoring any section, align a concise **plain-Chinese paragraph plan** in chat with the human researcher (3 columns: `段落 | 本段只讲清的 1 件事（2-3 句大白话中文，零未定义符号）| 本段禁入 / 留给后文`):
+- **Human owns logic & concept order**: In plain Chinese, forward-referenced terms, dangling symbols, and 7-job compressed paragraphs stand out in seconds. The human edits or approves paragraph meaning first; AI then faithfully translates and polishes that locked logic into venue-native English LaTeX.
+- **Page-1 Firewall & Evict-Never-Squeeze**: Reviewer-requested defenses (complexity proofs, norm bounds, prior-variant parenthetical citations, internal sub-step names, ablation foreshadowing) are routed strictly to §2 Method / §4 Ablation / Appendix—never grafted into Abstract or §1 Intro. When over the page limit, update the paragraph plan to **evict whole secondary details** rather than squeezing words and deleting definitions/subjects inside an English sentence.
+
 Before populating the blueprint, execute three editorial steps on the verified result inventory:
 1. **Plain inventory**: List verified matched-budget main results, ablations, scaling/OOD curves, and observed failure regimes without internal script identifiers.
 2. **Pruning pass**: Strike every secondary experiment or optional variant that does not directly support the single central failure and unified mechanism.

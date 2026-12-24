@@ -9,6 +9,7 @@ Grounded in 2025-2026 empirical peer-review findings:
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import json
 import re
@@ -24,8 +25,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import rds_frontier  # noqa: E402
 import rds_issue_ledger  # noqa: E402
+import rds_paper_front_read  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
+
+format_outline_compact = rds_paper_front_read.format_outline_compact
+build_outline_prompt = rds_paper_front_read.build_outline_prompt
+validate_outline_payload = rds_paper_front_read.validate_outline_payload
 
 GROUNDING_ORDER = ("G0", "G1", "G2", "G3", "G4")
 GROUNDING_RANK = {g: i for i, g in enumerate(GROUNDING_ORDER)}
@@ -386,105 +392,6 @@ def build_prior_art_dossier(
     return picks, "\n".join(lines)[:3_500]
 
 
-def build_outline_prompt(
-    main_text: str,
-    *,
-    ledger_text: str = "",
-    claims_text: str = "",
-    prior_art_text: str = "",
-    focus: str = "",
-) -> str:
-    """Single-call 30-second Reverse Outline + Freeze-the-Claim Matrix audit prompt."""
-    cue = f"Author priority focus: {focus}\n" if focus else ""
-    extra = "\n\n".join(b for b in (prior_art_text, ledger_text, claims_text) if b)
-    extra_blk = f"{extra}\n\n" if extra else ""
-    return (
-        "You are a Developmental Editor building a 30-second structural X-ray BEFORE any prose is rewritten.\n"
-        "ANTI-PAPER-LAUNDERING & CALIBRATION RULES:\n"
-        "- Ignore cosmetic fluency; judge structural flow, missing causal bridges, claim-evidence grounding "
-        "(G0=ungrounded/contradicted, G1=narrative assertion only, G2=citation or qualitative argument, "
-        "G3=anchored to an explicit table, figure, ablation, or equation/derivation in the paper, "
-        "G4=multi-seed CI/provenance or formal proof), and qualifier preservation.\n"
-        "- BACKGROUND EXEMPTION (DO NOT CRY WOLF): Do NOT flag well-known textbook/field facts (e.g. quadratic full "
-        "attention memory, downsampling blurring 1-pixel structures) as unsupported G0 claims; audit ONLY the paper's "
-        "own contribution, comparison, and mechanism claims.\n"
-        "- QUALIFIER DRIFT DEFINITION: Mark `qualifier_drifted` ONLY when the manuscript contradicts, silently drops, "
-        "or over-generalizes a frozen `CLM-NNN` qualifier (scope, baseline, condition, quantity) or omits a required "
-        "causal bridge. When a frozen `CLM-NNN` retains its qualifiers AND is backed by an explicit equation/table/ablation "
-        "matching its recorded grounding floor, mark it `supported`.\n"
-        "Produce TWO concise tables in STRICT JSON:\n"
-        "  1. `reverse_outline`: ONE row per blank-line-separated LaTeX paragraph (<= 25 rows; NEVER split single "
-        "sentences inside the same paragraph into separate rows), stating what the paragraph ACTUALLY argues (<=20 words), "
-        "its logical bridge to the next paragraph (or `MISSING` if a genuine logic step is missing), and `flag` "
-        "(`ok|missing_bridge|redundant|misplaced|multi_job`).\n"
-        "  2. `claim_evidence_matrix`: Include EVERY frozen `CLM-NNN` ID listed below PLUS only the 3-8 distinct core "
-        "contribution/empirical claims (consolidate repeated mentions across Abstract/Intro/Conclusion into ONE row) "
-        "mapped to `qualifiers` (`scope`, `quantity`, `comparison_baseline`, `condition`), `evidence_ref`, "
-        "`grounding` (`G0`..`G4`), and `verdict` (`supported|qualifier_drifted|partial_evidence|unsupported`).\n"
-        f"{cue}Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n"
-        '{"outline_verdict": {"spine_coherent": true|false, "top_structural_defect": "1-sentence diagnosis", '
-        '"laundering_risk": "low|medium|high", "ready_to_rewrite_prose": true|false}, '
-        '"reverse_outline": [{"section": "Intro", "para": 1, "actual_argument": "...", '
-        '"bridge_to_next": "... or MISSING", "flag": "ok|missing_bridge|redundant|misplaced|multi_job"}], '
-        '"claim_evidence_matrix": [{"claim_id": "CLM-001 or NEW-01", "location": "Abstract|Intro|Method|Exp|Concl", '
-        '"proposition": "...", "qualifiers": {"scope": "...", "quantity": "...", '
-        '"comparison_baseline": "...", "condition": "..."}, "evidence_ref": "Table 1 / Eq. (1) / MISSING", '
-        '"grounding": "G0|G1|G2|G3|G4", "verdict": "supported|qualifier_drifted|partial_evidence|unsupported", '
-        '"note": "1-sentence verification or gap"}]}\n\n'
-        f"{extra_blk}--- FULL MAIN PAPER (APPENDIX EXCLUDED) ---\n{main_text[:65_000]}\n--- END MAIN PAPER ---"
-    )
-
-
-def validate_outline_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
-    if not isinstance(parsed, dict):
-        return False, {}, "outline response is not a JSON object"
-    ov = parsed.get("outline_verdict")
-    raw_ro = parsed.get("reverse_outline")
-    raw_cm = parsed.get("claim_evidence_matrix")
-    if not isinstance(ov, dict) or not isinstance(raw_ro, list) or not isinstance(raw_cm, list):
-        return False, {}, "missing outline_verdict, reverse_outline, or claim_evidence_matrix"
-
-    ro_rows: list[dict[str, Any]] = []
-    for idx, r in enumerate(raw_ro, 1):
-        if not isinstance(r, dict):
-            return False, {}, f"malformed reverse_outline row #{idx}"
-        arg = str(r.get("actual_argument") or "").strip()
-        if not arg:
-            return False, {}, f"reverse_outline row #{idx} missing actual_argument"
-        flg = str(r.get("flag") or "ok").strip().lower()
-        ro_rows.append(
-            {
-                "section": str(r.get("section") or "?").strip(),
-                "para": int(r.get("para") or idx),
-                "actual_argument": arg[:180],
-                "bridge_to_next": str(r.get("bridge_to_next") or "").strip()[:140],
-                "flag": flg if flg in OUTLINE_FLAGS else "ok",
-            }
-        )
-
-    cm_rows: list[dict[str, Any]] = []
-    for idx, c in enumerate(raw_cm, 1):
-        if not isinstance(c, dict):
-            return False, {}, f"malformed claim_evidence_matrix row #{idx}"
-        prop = str(c.get("proposition") or "").strip()
-        vd = str(c.get("verdict") or "").strip().lower()
-        if not prop or vd not in CLAIM_VERDICTS:
-            return False, {}, f"claim_evidence_matrix row #{idx} invalid proposition or verdict"
-        cm_rows.append(
-            {
-                "claim_id": str(c.get("claim_id") or f"NEW-{idx:02d}").strip(),
-                "location": str(c.get("location") or "?").strip(),
-                "proposition": prop[:220],
-                "qualifiers": _norm_qualifiers(c.get("qualifiers")),
-                "evidence_ref": str(c.get("evidence_ref") or "MISSING").strip()[:120],
-                "grounding": _norm_grounding(c.get("grounding"), "G0"),
-                "verdict": vd,
-                "note": str(c.get("note") or "").strip()[:200],
-            }
-        )
-    return True, {"verdict": ov, "reverse_outline": ro_rows, "claim_evidence_matrix": cm_rows}, ""
-
-
 def reconcile_claims_with_ledger(
     target: Path,
     *,
@@ -570,8 +477,9 @@ def run_outline_impl(
     single_file: bool = False,
     with_prior_art: bool = True,
     live_prior_art: bool = False,
+    with_front_read: bool = True,
 ) -> dict[str, Any]:
-    """Run single-call 30-second Reverse Outline + Freeze-the-Claim Matrix audit."""
+    """Run 30-second Reverse Outline + Freeze-the-Claim Matrix + parallel Zero-Lookahead Pages 1-2 Cold-Read."""
     import rds_paper_reader  # local import to avoid cycle
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -594,6 +502,7 @@ def run_outline_impl(
         man_sha, srcs = str(mb["manuscript_sha256"]), list(mb["source_files"])
         full_text = Path(mb["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
         main_text = rds_paper_reader.slice_main_body(full_text, max_chars=180_000)
+        front_text = rds_paper_front_read.slice_front_only(main_text)
         pa_items, pa_text = (
             build_prior_art_dossier(target, main_text, live_arxiv=live_prior_art) if with_prior_art else ([], "")
         )
@@ -612,33 +521,68 @@ def run_outline_impl(
             "prior_art_count": len(pa_items),
             "prior_art": pa_items,
             "claims_loaded": bool(claims_text),
+            "front_read_enabled": bool(with_front_read),
         }
         if dry_run:
+            front_p = rds_paper_front_read.build_front_read_prompt(front_text, focus=focus) if with_front_read else ""
             res = {
                 **base,
                 "dry_run": True,
                 "ok": True,
                 "complete": True,
                 "prompt_chars": len(prompt),
+                "front_prompt_chars": len(front_p),
                 "reverse_outline": [],
                 "claim_evidence_matrix": [],
                 "flagged_paragraphs": 0,
                 "drifted_claim_count": 0,
                 "unsupported_claim_count": 0,
+                "front_blocking_count": 0,
+                "front_eviction_count": 0,
             }
             (out_dir / "outline_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return res
 
-        ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
-            prompt,
-            cwd=iso_dir,
-            model=eff_model,
-            effort=effort,
-            out_file=out_dir / "outline_raw.json",
-            timeout=timeout,
-            idle_timeout=idle_timeout,
-            runner=runner,
-        )
+        front_res: dict[str, Any] = {}
+        if with_front_read:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut_o = pool.submit(
+                    rp_mod._call_reviewer_json,
+                    prompt,
+                    cwd=iso_dir,
+                    model=eff_model,
+                    effort=effort,
+                    out_file=out_dir / "outline_raw.json",
+                    timeout=timeout,
+                    idle_timeout=idle_timeout,
+                    runner=runner,
+                )
+                fut_f = pool.submit(
+                    rds_paper_front_read.run_front_read_call,
+                    rp_mod,
+                    front_text,
+                    iso_dir=iso_dir,
+                    out_dir=out_dir,
+                    model=eff_model,
+                    effort=effort,
+                    focus=focus,
+                    timeout=timeout,
+                    idle_timeout=idle_timeout,
+                    runner=runner,
+                )
+                ok, parsed, raw, actual_mdl, diag = fut_o.result()
+                front_res = fut_f.result()
+        else:
+            ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
+                prompt,
+                cwd=iso_dir,
+                model=eff_model,
+                effort=effort,
+                out_file=out_dir / "outline_raw.json",
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                runner=runner,
+            )
         vok, clean, verr = (
             validate_outline_payload(parsed) if ok else (False, {}, diag or (raw or "outline call failed")[:240])
         )
@@ -656,6 +600,9 @@ def run_outline_impl(
             "flagged_paragraphs": 0,
             "drifted_claim_count": 0,
             "unsupported_claim_count": 0,
+            "front_read": front_res,
+            "front_blocking_count": int(front_res.get("blocking_count") or 0),
+            "front_eviction_count": int(front_res.get("eviction_count") or 0),
         }
         (out_dir / "outline_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return res
@@ -664,8 +611,13 @@ def run_outline_impl(
     det_chk = rds_issue_ledger.check_ledger_deterministic(target, main_text=main_text)
     ro = clean["reverse_outline"]
     flagged = [r for r in ro if r.get("flag") != "ok"]
-    complete = bool(claim_audit["complete"])
-    overall_ok = bool(complete and claim_audit["ok"] and det_chk["clean_for_regression"])
+    f_blk = int(front_res.get("blocking_count") or 0)
+    f_ev = int(front_res.get("eviction_count") or 0)
+    f_zip_high = str((front_res.get("verdict") or {}).get("zip_archive_risk") or "low") == "high"
+    front_complete = (not with_front_read) or bool(front_res.get("ok"))
+    front_ok = front_complete and f_blk == 0 and not f_zip_high
+    complete = bool(claim_audit["complete"] and front_complete)
+    overall_ok = bool(complete and claim_audit["ok"] and det_chk["clean_for_regression"] and front_ok)
     res = {
         **base,
         "ok": overall_ok,
@@ -678,49 +630,14 @@ def run_outline_impl(
         "drifted_claim_count": len(claim_audit["drifted_claim_ids"]),
         "unsupported_claim_count": len(claim_audit["unsupported_claims"]),
         "lock_breach_count": len(det_chk["lock_breaches"]),
+        "front_read": front_res,
+        "front_blocking_count": f_blk,
+        "front_eviction_count": f_ev,
         "claim_audit": claim_audit,
         "deterministic_check": det_chk,
     }
     (out_dir / "outline_summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return res
-
-
-def format_outline_compact(payload: dict[str, Any], *, out_dir: Path | None = None) -> str:
-    """Render a <=20 physical-line 30-second structural X-ray digest for `--mode outline`."""
-    ok_lbl = "PASS" if payload.get("ok", True) else "FAIL"
-    comp_s = "" if payload.get("complete", payload.get("ok", True)) else " INCOMPLETE"
-    ro = payload.get("reverse_outline") or []
-    cm = payload.get("claim_evidence_matrix") or []
-    ca = payload.get("claim_audit") if isinstance(payload.get("claim_audit"), dict) else {}
-    lines = [
-        f"OUTLINE_DIGEST [{ok_lbl}{comp_s}] paras={len(ro)} flagged={payload.get('flagged_paragraphs', 0)} "
-        f"claims={len(cm)} drifted={payload.get('drifted_claim_count', 0)} "
-        f"unsupported={payload.get('unsupported_claim_count', 0)} prior_art={payload.get('prior_art_count', 0)}"
-    ]
-    if ca.get("drifted_claim_ids"):
-        lines.append(f"  CLAIM_DRIFT: {ca['drifted_claim_ids']}")
-    if ca.get("missing_claim_ids"):
-        lines.append(f"  CLAIMS_OMITTED: {ca['missing_claim_ids']}")
-    if int(payload.get("lock_breach_count") or 0) > 0:
-        lines.append(f"  LOCK_BREACH={int(payload['lock_breach_count'])}")
-    ov = payload.get("verdict") if isinstance(payload.get("verdict"), dict) else {}
-    if ov.get("top_structural_defect"):
-        lines.append(f"  TOP_DEFECT: {str(ov['top_structural_defect'])[:150]}")
-    if ov.get("laundering_risk") in ("medium", "high"):
-        lines.append(f"  LAUNDERING_RISK={ov['laundering_risk']} (polished text hides evidence/qualifier gap)")
-    for row in [r for r in ro if isinstance(r, dict) and r.get("flag") != "ok"][:5]:
-        lines.append(
-            f"  [OUTLINE/{row['flag']}] {row['section']}§P{row['para']}: {row['actual_argument'][:95]} -> {row['bridge_to_next'][:45]}"
-        )
-    for crow in (ca.get("unsupported_claims") or [])[:4]:
-        lines.append(
-            f"  [CLAIM/{crow['verdict']}/{crow['grounding']}] {crow['claim_id']} ({crow['location']}): {crow['proposition'][:95]}"
-        )
-    footer = f"FULL_REPORT: {out_dir}" if out_dir is not None else None
-    phys = [ln for row in lines for ln in (row.splitlines() or [""])][: (19 if footer else 20)]
-    if footer:
-        phys.append(footer)
-    return "\n".join(phys[:20]) + "\n"
 
 
 def prepare_review_context(
