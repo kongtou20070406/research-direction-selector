@@ -187,6 +187,7 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
     dry_run = "--dry-run" in flags
     allow_cite = "--allow-cite-changes" in flags
     allow_math = "--allow-math-changes" in flags
+    no_silent_delete = "--no-silent-delete" in flags
 
     since_ref: str | None = None
     stage = "language"
@@ -206,7 +207,7 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
         elif tok in ("--n", "--max-rounds", "--venue", "--seed", "--model", "--effort", "--focus") and i + 1 < len(flags):
             compare_flags.extend([tok, flags[i + 1]])
             i += 2
-        elif tok in ("--json", "--compare", "--dry-run", "--allow-cite-changes", "--allow-math-changes"):
+        elif tok in ("--json", "--compare", "--dry-run", "--allow-cite-changes", "--allow-math-changes", "--no-silent-delete"):
             i += 1
         else:
             compare_flags.append(tok)
@@ -214,10 +215,8 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
 
     pd = cli._load_skill("paper-write", "polish_diff")
     kw = dict(
-        stage=stage,
-        scope_allowance=scope_allowance,
-        allow_cite_changes=allow_cite,
-        allow_math_changes=allow_math,
+        stage=stage, scope_allowance=scope_allowance, allow_cite_changes=allow_cite,
+        allow_math_changes=allow_math, require_delete_approval=no_silent_delete,
     )
     try:
         if since_ref:
@@ -253,8 +252,11 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
     except (OSError, ValueError) as exc:
         fact_ok = False
         p_errs.append(f"issue_ledger: {exc}")
+    deleted_sents: list[dict[str, Any]] = list((diff_res.get("metrics") or {}).get("deleted_sentences") or [])
     try:
         beh = cli._load_script("rds_paper_behavior").check_manuscript_behavior(eff, record=True, intent=stage)
+        if not deleted_sents:
+            deleted_sents = list(beh.get("deleted_sentences") or [])
         for be in beh.get("errors") or []:
             if "BEHAV-LOSSY-SQUEEZE" in str(be):
                 fact_ok = False
@@ -265,18 +267,24 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
                 p_warns.append(bw)
     except (OSError, ValueError):
         pass
+    del_preview = "; ".join(f"[{d['pid']}] {d['sentence'][:70]}" for d in deleted_sents[:3])
     out: dict[str, Any] = {
-        "ok": fact_ok,
-        "fact_lock_ok": fact_ok,
-        "errors": p_errs,
-        "warnings": p_warns,
-        "compare": None,
-        "requires_human": False,
-        "human_prompt": None,
+        "ok": fact_ok, "fact_lock_ok": fact_ok, "errors": p_errs, "warnings": p_warns,
+        "deleted_sentences": deleted_sents, "compare": None,
+        "requires_human": bool(deleted_sents),
+        "human_prompt": (
+            f"Confirm Keep / Relocate / Delete for {len(deleted_sents)} deleted sentence(s): {del_preview}"
+            if deleted_sents
+            else None
+        ),
         "ai_action": (
-            "Fact lock passed; summarize polish improvements concisely for the researcher."
-            if fact_ok
-            else "Fix the unintended table/math/cite/number drift silently before showing the draft to the researcher."
+            "Sentence(s) were deleted; NEVER drop sentences silently—show the Keep/Relocate/Delete list to the researcher."
+            if deleted_sents
+            else (
+                "Fact lock passed; summarize polish improvements concisely for the researcher."
+                if fact_ok
+                else "Fix the unintended table/math/cite/number drift silently before showing the draft to the researcher."
+            )
         ),
     }
     rc = 0 if fact_ok else 1

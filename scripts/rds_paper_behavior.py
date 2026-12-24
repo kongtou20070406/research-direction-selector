@@ -577,6 +577,36 @@ def audit_prose_experience(raw_tex: str, *, rel: str = "main.tex") -> dict[str, 
     }
 
 
+def _sent_content_tokens(sent: str) -> set[str]:
+    return {w.lower() for w in _SENT_TOK_RE.findall(sent) if len(w) >= 4 or any(c.isdigit() for c in w)}
+
+
+def detect_deleted_sentences(old_text: str, new_text: str) -> list[dict[str, Any]]:
+    """Detect main-body sentences deleted (not relocated or split/paraphrased) between old and new drafts."""
+    if not old_text or old_text == new_text:
+        return []
+    new_clean = _strip_comments(new_text)
+    if "\\begin{document}" in new_clean:
+        new_clean = new_clean.split("\\begin{document}", 1)[1].split("\\end{document}", 1)[0]
+    new_plain = _plain_prose(new_clean)
+    new_sents = _split_sentences(new_plain)
+    new_sent_toks = [_sent_content_tokens(s) for s in new_sents]
+    new_all_toks = _sent_content_tokens(new_plain)
+    deleted: list[dict[str, Any]] = []
+    for pid, sec, _, raw_p in _extract_raw_paragraphs(old_text):
+        for s in _split_sentences(_plain_prose(raw_p)):
+            if len(_SENT_TOK_RE.findall(s)) < 6:
+                continue
+            stoks = _sent_content_tokens(s)
+            if len(stoks) < 3:
+                continue
+            max_sent_rec = max((len(stoks & nt) / len(stoks) for nt in new_sent_toks), default=0.0)
+            doc_rec = len(stoks & new_all_toks) / len(stoks)
+            if max_sent_rec < 0.40 and doc_rec < 0.55:
+                deleted.append({"pid": pid, "section": sec, "sentence": s[:180], "words": len(s.split())})
+    return deleted
+
+
 def analyze_edit_pair(
     old_text: str,
     new_text: str,
@@ -690,8 +720,21 @@ def analyze_edit_pair(
         warnings.append(lh["message"])
         events.append({"code": lh["code"], "severity": "warning", "signals": lh["signals"]})
 
+    deleted_sents = detect_deleted_sentences(old_text, new_text)
+    if deleted_sents:
+        sample = f"[{deleted_sents[0]['pid']}] \"{deleted_sents[0]['sentence'][:90]}\""
+        warnings.append(
+            f"BEHAV-SENTENCE-DELETED {rel}: {len(deleted_sents)} sentence(s) deleted without explicit human "
+            f"decision (e.g. {sample}); ask the human Keep / Relocate / Delete before finalizing."
+        )
+        events.append({
+            "code": "BEHAV-SENTENCE-DELETED", "severity": "warning",
+            "count": len(deleted_sents), "sentences": deleted_sents[:8],
+        })
+
     return {
         "ok": not errors, "errors": errors, "warnings": warnings, "events": events,
+        "deleted_sentences": deleted_sents,
         "paragraph_count": len(new_ps), "squeeze_priority": PAGE_SQUEEZE_PRIORITY,
     }
 

@@ -17,8 +17,8 @@ Never alter objective, data protocol, or budget without approval.
 
 ## Daily Loop (Zero Paperwork · CLI is for AI only)
 
-- **Framing (<=30s sign-off)**: Humans never fill `blueprint.md`/`paper_basis.json` (silent AI state: `--init-basis`, `rds pitch`). Propose A/B bet + **native-language 1-sentence/para §1 plan** via **4-beat outsider funnel** (`Importance -> Prior -> Pain Point -> What We Solve`) BEFORE EN `.tex`.
-- **Loop**: Silently run `rds issues ingest`, `rds behavior`, `--mode outline|reader` (2-pass causal challenger) -> `review_stanford.md` (AI auto-fixes vs `<=2` human decisions). Enforce **Page-1 firewall** (evict complexity/norms/rebuttals; relocate/cut before squeezing). Rewrite via `rds brief --paper`; check `rds verify` (+ advisory `--with-cadence`), `polish-check`, `rds bilingual`, `rds revision-pdf`.
+- **Framing (<=30s sign-off)**: Humans never fill `blueprint.md`/`paper_basis.json` (silent AI state). Propose A/B bet + **native-language 1-sentence/para §1 plan** via **4-beat outsider funnel** (`Importance -> Prior -> Pain Point -> What We Solve`) BEFORE EN `.tex`.
+- **Loop**: Silently run `rds issues ingest`, `rds behavior`, `--mode outline|reader` -> `review_stanford.md` (AI fixes vs human decisions; **never silently delete sentences—ask human Keep/Relocate/Delete first**). Enforce **Page-1 firewall**; rewrite via `rds brief --paper`; check `rds verify`, `polish-check`, `rds bilingual`, `rds revision-pdf`.
 - **Submit**: `rds review --compact` (2-round stop -> `--mode freeze`|`--rollback tier1|tier2`; `closeread`), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`. Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand

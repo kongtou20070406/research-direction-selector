@@ -13,22 +13,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
 
+_DELETE_ACTION_RE = re.compile(
+    r"\b(?:delete|remove|drop|cut)\b[^.\n]{0,45}\b(?:sentence|paragraph|claim|line|clause)s?\b", re.I
+)
+
+
+def _is_delete_proposal(item: dict[str, Any]) -> bool:
+    cf = str(item.get("cheapest_fix") or "").strip().lower()
+    if cf in ("delete", "amputate-reframe"):
+        return True
+    return bool(_DELETE_ACTION_RE.search(f"{item.get('fix') or ''} {item.get('issue') or ''}"))
+
 
 def _clean(val: Any, limit: int = 240) -> str:
-    s = " ".join(str("" if val is None else val).splitlines()).strip()
-    return s[:limit]
+    return " ".join(str("" if val is None else val).splitlines()).strip()[:limit]
 
 
 def _as_list(val: Any) -> list[Any]:
-    if isinstance(val, list):
-        return list(val)
-    return [] if val in (None, "") else [val]
+    return list(val) if isinstance(val, list) else ([] if val in (None, "") else [val])
 
 
 def _overall_outlook(payload: dict[str, Any], *, ev_gaps: list[dict[str, Any]], exp_frictions: list[dict[str, Any]]) -> str:
@@ -68,22 +77,20 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
             if cs and cs not in strengths:
                 strengths.append(cs)
 
-    ev_gaps: list[dict[str, Any]] = []
-    exp_frictions: list[dict[str, Any]] = []
-    auto_fixes: list[str] = []
-    human_decisions: list[str] = []
-
+    ev_gaps, exp_frictions, auto_fixes, human_decisions = [], [], [], []
     for b in _as_list(triage.get("evidence_blockers")):
         if isinstance(b, dict):
             ev_gaps.append(b)
-            fix = _clean(b.get("fix") or b.get("issue"), 200)
-            if fix:
+            if fix := _clean(b.get("fix") or b.get("issue"), 200):
                 human_decisions.append(f"[{_clean(b.get('location') or 'Evidence', 32)}] {fix}")
     for b in _as_list(triage.get("prose_blockers")):
         if isinstance(b, dict):
             exp_frictions.append(b)
-            dst = _clean(b.get("destination") or "in_place", 24)
-            auto_fixes.append(f"[Route -> {dst}] {_clean(b.get('location') or 'Prose', 32)}: {_clean(b.get('fix') or b.get('issue'), 180)}")
+            dst, loc, body = _clean(b.get("destination") or "in_place", 24), _clean(b.get("location") or "Prose", 32), _clean(b.get("fix") or b.get("issue"), 180)
+            if _is_delete_proposal(b):
+                human_decisions.append(f"[Delete Decision: Keep / Relocate / Delete] [{loc}] {body}")
+            else:
+                auto_fixes.append(f"[Route -> {dst}] {loc}: {body}")
 
     # Pull raw weaknesses if triage had no explicit blockers
     if not ev_gaps and not exp_frictions:
@@ -112,29 +119,31 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
     for u in _as_list(fr.get("undefined_forward_refs")):
         if not isinstance(u, dict):
             continue
+        loc_u, q_u = _clean(u.get("location") or "Intro", 32), _clean(u.get("quote"), 60)
         item = {
-            "location": _clean(u.get("location") or "Intro", 32),
-            "issue": f"Undefined forward reference `{_clean(u.get('quote'), 60)}`: {_clean(u.get('why_confusing'), 140)}",
-            "destination": "introduction",
+            "location": loc_u, "destination": "introduction",
+            "issue": f"Undefined forward reference `{q_u}`: {_clean(u.get('why_confusing'), 140)}",
             "requires_human_commitment": bool(u.get("requires_human_commitment")),
         }
         exp_frictions.append(item)
         if item["requires_human_commitment"]:
-            human_decisions.append(f"[{item['location']}] Clarify scientific scope of `{_clean(u.get('quote'), 50)}`")
+            human_decisions.append(f"[{loc_u}] Clarify scientific scope of `{q_u[:50]}`")
         else:
-            auto_fixes.append(f"[Intro Cold-Read] Introduce `{_clean(u.get('quote'), 50)}` before use in {item['location']}")
+            auto_fixes.append(f"[Intro Cold-Read] Introduce `{q_u[:50]}` before use in {loc_u}")
     for e in _as_list(fr.get("page1_evictions")):
         if isinstance(e, dict):
-            dst = _clean(e.get("evict_to") or "method", 24)
-            auto_fixes.append(f"[Page-1 Firewall -> {dst}] Move `{_clean(e.get('quote'), 60)}` out of {_clean(e.get('location') or 'Intro', 28)}")
+            auto_fixes.append(
+                f"[Page-1 Firewall -> {_clean(e.get('evict_to') or 'method', 24)}] Move "
+                f"`{_clean(e.get('quote'), 60)}` out of {_clean(e.get('location') or 'Intro', 28)}"
+            )
     for lt in _as_list(fr.get("lab_report_tells")):
         if isinstance(lt, dict):
+            q_lt = _clean(lt.get("quote"), 60)
             exp_frictions.append({
-                "location": _clean(lt.get("location") or "Prose", 32),
-                "issue": f"Lab-report register `{_clean(lt.get('quote'), 60)}`: {_clean(lt.get('why_lab_report'), 140)}",
-                "destination": "in_place",
+                "location": _clean(lt.get("location") or "Prose", 32), "destination": "in_place",
+                "issue": f"Lab-report register `{q_lt}`: {_clean(lt.get('why_lab_report'), 140)}",
             })
-            auto_fixes.append(f"[Paper Register] Reframe `{_clean(lt.get('quote'), 55)}` around scientific insight rather than run log")
+            auto_fixes.append(f"[Paper Register] Reframe `{q_lt[:55]}` around scientific insight rather than run log")
 
     # Reader-mode stalls / rewrite_plan
     for rp_item in _as_list(payload.get("rewrite_plan")):
@@ -168,30 +177,17 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
             auto_fixes.append(f"[Elevate/{_clean(am.get('lever') or 'framing', 16)}] {_clean(am.get('action'), 160)}")
 
     return {
-        "summaries": summaries,
-        "core_bets": core_bets,
-        "prior_art": prior_art,
-        "strengths": strengths,
-        "ev_gaps": ev_gaps,
-        "exp_frictions": exp_frictions,
-        "auto_fixes": list(dict.fromkeys(auto_fixes)),
-        "human_decisions": list(dict.fromkeys(human_decisions)),
-        "buried_assets": buried,
-        "front_read": fr,
-        "four_beat_funnel": four_beat,
+        "summaries": summaries, "core_bets": core_bets, "prior_art": prior_art, "strengths": strengths,
+        "ev_gaps": ev_gaps, "exp_frictions": exp_frictions, "auto_fixes": list(dict.fromkeys(auto_fixes)),
+        "human_decisions": list(dict.fromkeys(human_decisions)), "buried_assets": buried,
+        "front_read": fr, "four_beat_funnel": four_beat,
     }
 
 
 def _format_four_beat_line(four_beat: dict[str, Any], payload: dict[str, Any]) -> str:
-    beats = (
-        ("importance_clear", "1. Importance"),
-        ("prior_landscape_clear", "2. Prior Landscape"),
-        ("pain_point_clear", "3. Pain Point"),
-        ("solution_clear", "4. Resolution"),
-    )
+    beats = (("importance_clear", "1. Importance"), ("prior_landscape_clear", "2. Prior Landscape"), ("pain_point_clear", "3. Pain Point"), ("solution_clear", "4. Resolution"))
     if four_beat:
-        parts = [f"{lbl} [{'OK' if four_beat.get(k, True) else 'MISSING'}]" for k, lbl in beats]
-        return " -> ".join(parts)
+        return " -> ".join(f"{lbl} [{'OK' if four_beat.get(k, True) else 'MISSING'}]" for k, lbl in beats)
     front_v = (payload.get("front") or {}).get("verdict") if isinstance(payload.get("front"), dict) else {}
     if isinstance(front_v, dict) and "can_follow_without_peeking" in front_v:
         st = "readable cold" if front_v.get("can_follow_without_peeking") else "cold-read gap detected"
@@ -202,23 +198,16 @@ def _format_four_beat_line(four_beat: dict[str, Any], payload: dict[str, Any]) -
 def _format_experience_scorecard(exp: dict[str, Any] | None) -> str:
     if not isinstance(exp, dict):
         return ""
-    lv = exp.get("levels") if isinstance(exp.get("levels"), dict) else {}
-    tel = exp.get("telemetry") if isinstance(exp.get("telemetry"), dict) else {}
-    if not (lv or tel):
+    lv, tel = exp.get("levels") or {}, exp.get("telemetry") or {}
+    if not (isinstance(lv, dict) and isinstance(tel, dict) and (lv or tel)):
         return ""
     st = lambda k: _clean((lv.get(k) or {}).get("status") if isinstance(lv.get(k), dict) else "ok", 16) or "ok"
     nums = tel.get("nums_per_100w", (lv.get("L4_inquiry") or {}).get("nums_per_100w", "?"))
-    hol = int(tel.get("hollow_ending_count") or 0)
-    wb = int(tel.get("weak_bridge_count") or 0)
-    crisp = tel.get("crisp_anchor_ratio", "?")
-    std = tel.get("sent_len_std", "?")
-    run3 = int(tel.get("monotone_run3_count") or 0)
-    np_c = int(tel.get("nominal_passive_count") or 0)
     return (
         f"L5 Funnel={st('L5_funnel')} | L4 Inquiry={st('L4_inquiry')} ({nums} nums/100w) | "
-        f"L3 Para={st('L3_paragraph')} (hollow={hol}, weak_bridge={wb}) | "
-        f"L2 Sent={st('L2_sentence')} (crisp={crisp}, std={std}w, run3={run3}) | "
-        f"L1 Lex={st('L1_lexical')} (nom_pass={np_c})"
+        f"L3 Para={st('L3_paragraph')} (hollow={int(tel.get('hollow_ending_count') or 0)}, weak_bridge={int(tel.get('weak_bridge_count') or 0)}) | "
+        f"L2 Sent={st('L2_sentence')} (crisp={tel.get('crisp_anchor_ratio', '?')}, std={tel.get('sent_len_std', '?')}w, run3={int(tel.get('monotone_run3_count') or 0)}) | "
+        f"L1 Lex={st('L1_lexical')} (nom_pass={int(tel.get('nominal_passive_count') or 0)})"
     )
 
 
@@ -252,23 +241,29 @@ def format_stanford_review(
         for err in _as_list(behavior.get("errors")):
             exp_frictions.insert(0, {"location": "Edit Trajectory", "issue": _clean(err, 220), "destination": "in_place"})
             auto_fixes.insert(0, f"[Restore Definition] {_clean(err, 180)}")
+        for ds in _as_list(behavior.get("deleted_sentences"))[:5]:
+            if isinstance(ds, dict) and ds.get("sentence"):
+                human_decisions.append(
+                    f"[Delete Decision: Keep / Relocate / Delete] [{_clean(ds.get('pid') or 'Text', 24)}] "
+                    f"\"{_clean(ds.get('sentence'), 120)}\""
+                )
         has_exp_rx = isinstance(eff_exp, dict) and bool(eff_exp.get("prescriptions"))
         for wrn in _as_list(behavior.get("warnings")):
             cw = _clean(wrn, 220)
             exp_frictions.append({"location": "Register/Behavior", "issue": cw, "destination": "in_place"})
-            if not (has_exp_rx and cw.startswith("EXP-")):
+            if cw.startswith("BEHAV-SENTENCE-DELETED"):
+                if not behavior.get("deleted_sentences"):
+                    human_decisions.append(f"[Delete Decision: Keep / Relocate / Delete] {_clean(wrn, 180)}")
+            elif not (has_exp_rx and cw.startswith("EXP-")):
                 auto_fixes.append(f"[Register/Hygiene] {_clean(wrn, 180)}")
 
-    if isinstance(eff_exp, dict):
-        for rx in _as_list(eff_exp.get("prescriptions"))[:4]:
-            if isinstance(rx, dict):
-                lvl = _clean(rx.get("level") or "L3", 8)
-                code = _clean(rx.get("code") or "EXP", 24)
-                pid = _clean(rx.get("pid") or "Para", 24)
-                met = _clean(rx.get("metric"), 48)
-                fix = _clean(rx.get("fix"), 160)
-                m_s = f" ({met})" if met else ""
-                auto_fixes.append(f"[{lvl}/{code}] {pid}{m_s}: {fix} (claim-locked)")
+    for rx in _as_list(eff_exp.get("prescriptions"))[:4] if isinstance(eff_exp, dict) else ():
+        if isinstance(rx, dict):
+            m_s = f" ({_clean(rx.get('metric'), 48)})" if _clean(rx.get("metric"), 48) else ""
+            auto_fixes.append(
+                f"[{_clean(rx.get('level') or 'L3', 8)}/{_clean(rx.get('code') or 'EXP', 24)}] "
+                f"{_clean(rx.get('pid') or 'Para', 24)}{m_s}: {_clean(rx.get('fix'), 160)} (claim-locked)"
+            )
 
     cadence_line = "not run"
     if isinstance(eff_cad, dict):
@@ -298,6 +293,7 @@ def format_stanford_review(
         elif eff_cad.get("installed") is False:
             cadence_line = "companion not installed (advisory skipped)"
     auto_fixes = list(dict.fromkeys(auto_fixes))
+    human_decisions = list(dict.fromkeys(human_decisions))
 
     outlook = _overall_outlook(payload, ev_gaps=ev_gaps, exp_frictions=exp_frictions)
     mode = _clean(payload.get("mode") or "review", 24)
@@ -390,13 +386,16 @@ def format_stanford_review(
     else:
         lines.append("- No automated prose or relocation edits required.")
     lines.append("### Human Decisions Needed (<= 2 High-Leverage Questions Only)")
-    if human_decisions:
-        for hd in human_decisions[:2]:
+    del_decs = [hd for hd in human_decisions if hd.startswith("[Delete Decision")]
+    sci_decs = [hd for hd in human_decisions if not hd.startswith("[Delete Decision")]
+    shown_hd = sci_decs[:2] + del_decs[:5]
+    if shown_hd:
+        for hd in shown_hd:
             lines.append(f"- {hd}")
-        if len(human_decisions) > 2:
-            lines.append(f"- *(+{len(human_decisions) - 2} additional scientific item(s) logged in full JSON)*")
+        if len(sci_decs) > 2:
+            lines.append(f"- *(+{len(sci_decs) - 2} additional scientific item(s) logged in full JSON)*")
     else:
-        lines.append("- None — no scientific commitment change required; AI can apply all exposition fixes directly.")
+        lines.append("- None — no scientific commitment or sentence deletion requires human sign-off.")
 
     if out_dir is not None:
         lines.extend(["", f"*Full machine artifacts: `{out_dir}`*"])
