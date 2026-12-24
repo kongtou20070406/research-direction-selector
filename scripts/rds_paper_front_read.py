@@ -48,6 +48,39 @@ _INTRO_ZIP_PATTERNS: tuple[re.Pattern[str], ...] = (
 _PAGE1_INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)([^$\n]{1,120})(?<!\\)\$")
 _PAGE1_BENIGN_MATH_RE = re.compile(r"^\s*(?:\d+\s*\\times\s*\d+|\d+(?:\.\d+)?\s*(?:\\times|%|\\\%))\s*$")
 _PAGE1_PAREN_RE = re.compile(r"\(([^()]{20,})\)")
+_PAGE1_INTERNAL_PROP_RE = re.compile(
+    r"\b(effective\s+receptive\s+fields?|receptive\s+fields?|ERFs?|attention\s+(?:maps?|weights?|heads?)|"
+    r"hidden\s+states?|feature\s+maps?|activations?|Jacobians?|singular\s+values?|KV\s+caches?|token\s+mixing)"
+    r"(?:\s*\([A-Za-z0-9-]{2,12}\))?\s+on\s+(?:the\s+)?([A-Z][A-Za-z0-9_-]{2,})\b"
+)
+_PAGE1_PROP_OWNER_BEFORE_RE = re.compile(
+    r"(?:'s|\u2019s|\b(?:our|its|their|his|her|this|these|those|matched|trained|pretrained|"
+    r"the\s+(?:model|network|backbone|encoder|decoder|transformer|block|layer|method|system|architecture|mixer)|"
+    r"ResNet|ViT|BERT|GPT|Llama|CLIP|Mamba|Transformer|U-?Net|CNN|RNN|MLP|SSM|diffusion)\b)\s*"
+    r"(?:[A-Za-z0-9_-]+\s+){0,2}$",
+    re.I,
+)
+_PAGE1_NON_DATASET_ON = frozenset({
+    "Table", "Tables", "Figure", "Figures", "Section", "Sections", "Appendix", "Page", "Pages",
+    "CPU", "GPU", "GPUs", "TPU", "TPUs", "CUDA", "SRAM", "HBM", "DRAM", "VRAM", "Hardware",
+})
+_PAGE1_ORPHAN_CONTRAST_SPECS: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\bwhole-network\b", re.I),
+        re.compile(r"\b(?:single-layer|per-layer|layer-?wise|block-?wise|individual\s+layers?|local\s+layer)\b", re.I),
+        "whole-network (contrasts against single-layer/blockwise, never introduced on Page 1)",
+    ),
+    (
+        re.compile(r"\bsingle-route\b", re.I),
+        re.compile(r"\b(?:multi-?route|dual-?route|parallel\s+routes?|multiple\s+routes?)\b", re.I),
+        "single-route (contrasts against multi-route, never introduced on Page 1)",
+    ),
+    (
+        re.compile(r"\b(?:cross-recipe|same-recipe|matched-recipe)\b", re.I),
+        re.compile(r"\b(?:training\s+recipe|recipes?|precision\s+recipe)\b", re.I),
+        "cross/same/matched-recipe (internal training-protocol shorthand unexplained on Page 1)",
+    ),
+)
 
 OUTLINE_FLAGS = frozenset({"ok", "missing_bridge", "redundant", "misplaced", "multi_job"})
 CLAIM_VERDICTS = frozenset({"supported", "qualifier_drifted", "partial_evidence", "unsupported"})
@@ -106,11 +139,14 @@ def build_front_read_prompt(front_text: str, *, focus: str = "") -> str:
         "structure as 'AI template' or 'generic field history'; flag ONLY empty throat-clearing ('In recent "
         "years...') or premature insider/zip-archive/lab-report dumps.\n"
         "Audit strictly these human-readability dimensions (return empty lists if clean):\n"
-        "1. `undefined_forward_refs`: EVERY symbol, term, step reference, or comparative foil used in Abstract/Intro "
-        "that cannot be understood from strictly preceding sentences alone (e.g. 'before the final step' when no "
-        "multi-step loop was introduced, dangling variable 'm' in O(m log m), internal sub-step names like "
-        "'damping and readout', or unintroduced baseline strawmen). Mark `impact: block` when a cold reader "
-        "cannot picture the mechanism without reading Section 2.\n"
+        "1. `undefined_forward_refs`: Read sentence by sentence linearly and REFUSE to guess missing context. "
+        "Flag EVERY (a) unbound symbol, step reference, or internal sub-step name ('before the final step' without "
+        "an introduced loop, dangling 'm' in O(m log m), 'damping and readout'); (b) **literal grammatical subject / "
+        "owner ellipsis** compressed to save words (e.g. 'Whole-network ERFs on Dataset-X' — ERFs of WHAT network? "
+        "Omitting 'of matched networks trained' turns a dataset into the grammatical owner); and (c) **orphan "
+        "internal contrast modifiers** ('Whole-network', 'single-route', 'cross-recipe') used before their contrast "
+        "foil ('single-layer', 'multi-route') is introduced. Mark `impact: block` whenever a first-time linear "
+        "reader stalls on Page 1 or cannot parse the literal subject without peeking at Method/Experiments.\n"
         "2. `page1_evictions`: EVERY Method/Ablation/Rebuttal patch prematurely crammed into Abstract or Section 1 "
         "(complexity/FFT formulas, 'without retraining' defenses, norm inequalities like l_1 < 1, prior-variant "
         "parenthetical citations, ablation foreshadowing) with exact `evict_to` (`method|ablation|setup|limitations|appendix`).\n"
@@ -296,7 +332,11 @@ def build_front_challenge_prompt(full_text: str, pass1: dict[str, Any], *, focus
         "2. `standard_background`: Mainstream ML/CS concept or benchmark adjacent-field readers already know.\n"
         "3. `standard_4beat_convention`: Standard 4-beat outsider funnel (`1. Importance -> 2. Prior Landscape -> "
         "3. Concrete Pain Point -> 4. What We Solve`) — GOOD for outsiders, NEVER an AI template or zip defect.\n"
-        "4. `legitimate_deferred_preview`: Self-contained high-level preview cleanly deferred to Method/Experiments.\n"
+        "4. `legitimate_deferred_preview`: Self-contained high-level preview cleanly deferred to Method/Experiments. "
+        "CRITICAL NON-EXCUSE: NEVER use Ground 4 to refute a missing grammatical subject/owner (e.g. '<model property> "
+        "on <Dataset>' omitting 'of <model> trained') or an orphan internal contrast modifier ('Whole-network', "
+        "'single-route') on Pages 1-2 — later setup sections cannot repair a sentence that already stalls linear "
+        "reading on Page 1.\n"
         "5. `claim_distortion_risk`: Removing/evicting this phrase would drop a load-bearing qualifier or distort "
         "the paper's core scientific claim.\n"
         "For every CONFIRMED issue, set `requires_human_commitment`: `false` if AI can fix exposition/ordering "
@@ -663,8 +703,30 @@ def validate_outline_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
     return True, {"verdict": ov, "reverse_outline": ro_rows, "claim_evidence_matrix": cm_rows}, ""
 
 
+def _extract_captions(tex: str) -> list[str]:
+    """Extract balanced-brace \\caption{...} bodies from float blocks (e.g., Page-1 Figure 1 captions)."""
+    out: list[str] = []
+    for m in re.finditer(r"\\caption(?:\[[^\]]*\])?\{", tex or ""):
+        i, depth = m.end(), 1
+        while i < len(tex) and depth > 0:
+            ch = tex[i]
+            if ch == "\\" and i + 1 < len(tex):
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            body = tex[m.end() : i - 1].strip()
+            if body:
+                out.append(body)
+    return out
+
+
 def check_front_door_readability(main_body: str, emit: Any, *, latex_to_text_fn: Any) -> None:
-    """0-token Page-1 guard: flag dangling Big-O variables in Abstract/Intro & compressed multi-job Intro zip-archives."""
+    """0-token Page-1 guard: dangling symbols, compressed zip-archives, subject ellipsis, and orphan contrast words."""
     abs_m = _ABS_BLOCK_RE.search(main_body)
     abs_txt = abs_m.group(1) if abs_m else ""
     intro_m = _INTRO_SEC_RE.search(main_body)
@@ -677,6 +739,33 @@ def check_front_door_readability(main_body: str, emit: Any, *, latex_to_text_fn:
         return
 
     front_clean = _FLOAT_BLOCK_RE.sub(" ", _TAB_BLOCK_RE.sub(" ", f"{abs_txt}\n\n{intro_txt}"))
+    front_caps = _extract_captions(intro_txt)
+    front_plain_all = latex_to_text_fn(front_clean + ("\n\n" + "\n\n".join(front_caps) if front_caps else ""))
+    ellip_hits: list[str] = []
+    for em in _PAGE1_INTERNAL_PROP_RE.finditer(front_plain_all):
+        if em.group(2) in _PAGE1_NON_DATASET_ON:
+            continue
+        before = front_plain_all[max(0, em.start() - 48) : em.start()]
+        if _PAGE1_PROP_OWNER_BEFORE_RE.search(before):
+            continue
+        ellip_hits.append(em.group(0).strip())
+    if ellip_hits:
+        emit(
+            "PAGE1-SUBJECT-ELLIPSIS",
+            f"Abstract/Intro/Fig.1 compresses grammatical owner ({'; '.join(dict.fromkeys(ellip_hits[:3]))}); "
+            "name the model/network explicitly (e.g., '<property> of <model/networks> trained on <Dataset>')",
+        )
+    orphan_hits: list[str] = []
+    for mod_re, foil_re, desc in _PAGE1_ORPHAN_CONTRAST_SPECS:
+        om = mod_re.search(front_plain_all)
+        if om and not foil_re.search(front_plain_all[: om.start() + 140]):
+            orphan_hits.append(desc)
+    if orphan_hits:
+        emit(
+            "PAGE1-ORPHAN-CONTRAST",
+            f"Abstract/Intro/Fig.1 uses insider contrast modifier without its foil ({'; '.join(orphan_hits[:3])}); "
+            "use plain wording or introduce the contrast pair first",
+        )
     dangling: list[str] = []
     for bm in _BIGO_MATH_RE.finditer(front_clean):
         inner = _BIGO_CMD_RE.sub(" ", bm.group(1))

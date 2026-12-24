@@ -178,17 +178,17 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
     for u in _as_list(fr.get("undefined_forward_refs")):
         if not isinstance(u, dict):
             continue
-        loc_u, q_u = _clean(u.get("location") or "Intro", 32), _clean(u.get("quote"), 60)
+        loc_u, q_u = _clean(u.get("location") or "Intro", 48), _clean(u.get("quote"), 120)
         item = {
             "location": loc_u, "destination": "introduction",
-            "issue": f"Undefined forward reference `{q_u}`: {_clean(u.get('why_confusing'), 140)}",
+            "issue": f"Undefined forward reference `{q_u}`: {_clean(u.get('why_confusing'), 240)}",
             "requires_human_commitment": bool(u.get("requires_human_commitment")),
         }
         exp_frictions.append(item)
         if item["requires_human_commitment"]:
-            human_decisions.append((0, f"[{loc_u}] Clarify scientific scope of `{q_u[:50]}`"))
+            human_decisions.append((0, f"[{loc_u}] Clarify scientific scope of `{q_u}`"))
         else:
-            auto_fixes.append(f"[Intro Cold-Read] Introduce `{q_u[:50]}` before use in {loc_u}")
+            auto_fixes.append(f"[Intro Cold-Read] Introduce `{q_u}` before use in {loc_u}")
     for e in _as_list(fr.get("page1_evictions")):
         if isinstance(e, dict):
             auto_fixes.append(

@@ -868,6 +868,17 @@ def check_manuscript_behavior(
     for w in exp["warnings"]:
         if w not in res["warnings"]:
             res["warnings"].append(w)
+    try:
+        import rds_paper_front_read as _rpfr
+        _p1_warns: list[str] = []
+        _rpfr.check_front_door_readability(
+            new_text, lambda c, m: _p1_warns.append(f"{c} {pdir.name}: {m}"), latex_to_text_fn=_plain_prose
+        )
+        for pw in _p1_warns:
+            if pw.startswith(("PAGE1-SUBJECT-ELLIPSIS", "PAGE1-ORPHAN-CONTRAST")) and pw not in res["warnings"]:
+                res["warnings"].append(pw)
+    except Exception:
+        pass
     res["snapshot_count"] = record_snapshot(pdir, intent=intent, text=new_text)["snapshot_count"] if record else len(snaps)
     res["trajectory_path"] = str(_trajectory_path(pdir))
     return res

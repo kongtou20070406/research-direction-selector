@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import random
@@ -21,6 +22,7 @@ for _p in (str(HERE), str(SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 import latex_text  # noqa: E402
+import rds_paper_front_read  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_stanford_review  # noqa: E402
 import rds_taste  # noqa: E402
@@ -377,6 +379,7 @@ def run_panel(
     runner=None, dry_run: bool = False, history_dir: Path | None = None,
     audit_summary: str | Path | None = None, single_file: bool = False,
     formative: bool = False, with_prior_art: bool = True, live_prior_art: bool = False,
+    with_front_read: bool | None = None, with_challenge: bool = True,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     target = resolve_paper_root_target(target, single_file=single_file)
@@ -505,37 +508,57 @@ def run_panel(
                         "sources": srcs, "personas": [p[0] for p in personas], "lineage": lineage_info,
                     },
                 )
+            eff_front = (runner is None) if with_front_read is None else bool(with_front_read)
+            front_res: dict[str, Any] = {}
+            front_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if eff_front else None
+            fut_front = (
+                front_pool.submit(
+                    rds_paper_front_read.run_front_read_call,
+                    sys.modules[__name__], rds_paper_front_read.slice_front_only(text),
+                    iso_dir=iso_dir, out_dir=out_dir, model=primary, effort=effort, focus=focus,
+                    timeout=timeout, idle_timeout=idle_timeout, runner=runner,
+                    full_text=text, enable_challenge=with_challenge,
+                )
+                if front_pool is not None
+                else None
+            )
             reviews: list[dict[str, Any]] = []
             actual_by_slot: dict[str, str] = {}
-            for persona, mdl, slot in personas:
-                prompt = build_prompt(
-                    text, venue=venue, persona=persona, focus=focus, page_images=page_imgs,
-                    archetype=eff_arch, tier=eff_tier, audit_summary=aud_blk,
-                    formative=eff_formative, prior_art=pa_text, claims_text=claims_txt,
-                )
-                ok, parsed, raw, actual_mdl, diag = _call_reviewer_json(
-                    prompt, cwd=iso_dir, model=mdl, effort=effort,
-                    out_file=out_dir / f"review_{persona}.json",
-                    timeout=timeout, idle_timeout=idle_timeout, runner=runner,
-                )
-                actual_by_slot[slot] = actual_mdl
-                norm = _normalize_review(parsed, persona, require_blockers=freeze, formative=eff_formative) if (ok and parsed) else None
-                if norm:
-                    norm.update(
-                        ok=True, requested_model=mdl, model_used=actual_mdl, family_slot=slot,
-                        manuscript_sha=sha, rw_sha256=rw_sha, figures_sha256=fig_sha,
-                        **({"diagnostic": diag} if diag else {}),
+            try:
+                for persona, mdl, slot in personas:
+                    prompt = build_prompt(
+                        text, venue=venue, persona=persona, focus=focus, page_images=page_imgs,
+                        archetype=eff_arch, tier=eff_tier, audit_summary=aud_blk,
+                        formative=eff_formative, prior_art=pa_text, claims_text=claims_txt,
                     )
-                    reviews.append(norm)
-                else:
-                    keys_s = sorted(parsed.keys())[:10] if isinstance(parsed, dict) else "none"
-                    fail_diag = diag or f"schema_validation_failed: keys={keys_s}"
-                    reviews.append(
-                        {
-                            "persona": persona, "ok": False, "requested_model": mdl, "model_used": actual_mdl,
-                            "family_slot": slot, "diagnostic": fail_diag, "error": raw[:300],
-                        }
+                    ok, parsed, raw, actual_mdl, diag = _call_reviewer_json(
+                        prompt, cwd=iso_dir, model=mdl, effort=effort,
+                        out_file=out_dir / f"review_{persona}.json",
+                        timeout=timeout, idle_timeout=idle_timeout, runner=runner,
                     )
+                    actual_by_slot[slot] = actual_mdl
+                    norm = _normalize_review(parsed, persona, require_blockers=freeze, formative=eff_formative) if (ok and parsed) else None
+                    if norm:
+                        norm.update(
+                            ok=True, requested_model=mdl, model_used=actual_mdl, family_slot=slot,
+                            manuscript_sha=sha, rw_sha256=rw_sha, figures_sha256=fig_sha,
+                            **({"diagnostic": diag} if diag else {}),
+                        )
+                        reviews.append(norm)
+                    else:
+                        keys_s = sorted(parsed.keys())[:10] if isinstance(parsed, dict) else "none"
+                        fail_diag = diag or f"schema_validation_failed: keys={keys_s}"
+                        reviews.append(
+                            {
+                                "persona": persona, "ok": False, "requested_model": mdl, "model_used": actual_mdl,
+                                "family_slot": slot, "diagnostic": fail_diag, "error": raw[:300],
+                            }
+                        )
+                if fut_front is not None:
+                    front_res = fut_front.result()
+            finally:
+                if front_pool is not None:
+                    front_pool.shutdown(wait=True)
 
         if lineage_info is not None and "primary" in actual_by_slot and "cross_family" in actual_by_slot:
             l1, l2, indep, warn = _check_cross_family_lineage(actual_by_slot["primary"], actual_by_slot["cross_family"])
@@ -560,8 +583,14 @@ def run_panel(
         rg = triage.get("regression_guard") or {}
         cm_rows = [c for r in ok_reviews for c in (r.get("claim_evidence_matrix") or []) if isinstance(c, dict)]
         claim_audit = _rpc.reconcile_claims_with_ledger(target, claim_rows=cm_rows, main_text=text) if (cm_rows or l_obj.get("claims")) else None
+        f_blk = int(front_res.get("blocking_count") or 0) if front_res.get("ok") else 0
+        if f_blk > 0:
+            dr_f = list(triage.get("decision_reasons") or [])
+            if "front_cold_read_blocker" not in dr_f:
+                dr_f.append("front_cold_read_blocker")
+            triage["decision_reasons"] = dr_f
         panel_ok = bool(ok_reviews) and (panel_complete if freeze else True) and (True if claim_audit is None else claim_audit["ok"])
-        freeze_allowed = bool(freeze and panel_complete and triage.get("decision_state") == "READY_TO_FREEZE")
+        freeze_allowed = bool(freeze and panel_complete and triage.get("decision_state") == "READY_TO_FREEZE" and f_blk == 0)
         prior_delta = None
         if disk_obj is None and isinstance(prior_obj, dict) and consensus is not None:
             p_vals = [float(prior_obj[k]) for k in ("best_score_6", "consensus_score_6") if _rtl._is_valid_score(prior_obj.get(k))]
@@ -581,7 +610,7 @@ def run_panel(
             "best_score_6": rg.get("best_score_6"), "best_manuscript_sha": rg.get("best_manuscript_sha", ""),
             "review_round": rg.get("review_round", eff_round), "lineage": lineage_info,
             "claim_audit": claim_audit, "drifted_claim_count": len(claim_audit["drifted_claim_ids"]) if claim_audit else 0,
-            "triage": triage, "reviews": reviews,
+            "front_read": front_res, "front_blocking_count": f_blk, "triage": triage, "reviews": reviews,
         }
         if not ok_reviews:
             res["diagnostic"] = "; ".join(f"{r['persona']}: {r.get('diagnostic') or r.get('error', '')}" for r in reviews)
@@ -686,8 +715,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--scored", {"action": "store_true", "help": "Enable 1-6 numeric scoring in --mode review"}),
         ("--no-prior-art", {"action": "store_true", "help": "Disable local rds_frontier prior-art dossier injection"}),
         ("--live-prior-art", {"action": "store_true", "help": "Supplement prior-art dossier with live arXiv lookup"}),
-        ("--no-front-read", {"action": "store_true", "help": "Disable parallel zero-lookahead Pages 1-2 cold-read in --mode outline"}),
-        ("--no-challenge", {"action": "store_true", "help": "Disable Pass 2 adversarial challenger in --mode outline"}),
+        ("--no-front-read", {"action": "store_true", "help": "Disable parallel zero-lookahead Pages 1-2 cold-read in --mode outline|review|freeze"}),
+        ("--no-challenge", {"action": "store_true", "help": "Disable Pass 2 adversarial challenger on Pages 1-2 cold-read"}),
         ("--stanford", {"action": "store_true", "help": "Print human-first Stanford-style Markdown review report"}),
         ("--timeout", {"type": int, "default": rds_profile.DEFAULT_EXEC_TIMEOUT, "help": "Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)"}),
         ("--idle-timeout", {"type": int, "default": None, "help": "Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)"}),
@@ -850,6 +879,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, audit_summary=args.audit_summary,
         single_file=args.single_file, formative=bool(args.formative and not args.scored),
         with_prior_art=not args.no_prior_art, live_prior_art=args.live_prior_art,
+        with_front_read=not args.no_front_read, with_challenge=not args.no_challenge,
     )
     if res.get("hard_stop"):
         print(res.get("message") or res["hard_stop"], file=sys.stderr)
