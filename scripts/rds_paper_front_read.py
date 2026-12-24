@@ -63,6 +63,17 @@ _BODY_STOP_RE = re.compile(
 _FRONT_IMPACTS = frozenset({"block", "friction"})
 _EVICT_TARGETS = frozenset({"method", "ablation", "setup", "limitations", "appendix"})
 _ZIP_RISKS = frozenset({"low", "medium", "high"})
+_FOUR_BEATS = ("importance", "prior_landscape", "pain_point", "solution")
+_CAUSAL_KINDS = frozenset({"symbol", "process", "relation", "contrast"})
+_CAUSAL_STATUSES = frozenset({"resolved", "deferred", "blocking"})
+_RHETORICAL_MOVES = frozenset(
+    {"importance", "prior_landscape", "pain_point", "solution", "method_preview", "results_preview", "other"}
+)
+CHALLENGE_GROUNDS = frozenset({
+    "defined_earlier", "standard_background", "standard_4beat_convention",
+    "legitimate_deferred_preview", "claim_distortion_risk",
+})
+_CHALLENGE_VERDICTS = frozenset({"confirm", "refute"})
 
 
 def slice_front_only(full_text: str, *, max_chars: int = 12_000) -> str:
@@ -81,7 +92,7 @@ def slice_front_only(full_text: str, *, max_chars: int = 12_000) -> str:
 
 
 def build_front_read_prompt(front_text: str, *, focus: str = "") -> str:
-    """Build strict zero-lookahead Pages 1-2 cold-read prompt (catches undefined refs & Page-1 zip-archives)."""
+    """Build strict zero-lookahead Pages 1-2 cold-read prompt (4-beat outsider funnel + causal semantics)."""
     cue = f"Author priority focus: {focus}\n" if focus else ""
     return (
         "ZERO-LOOKAHEAD FRONT-DOOR COLD READ (PAGES 1-2 ONLY — NO METHOD/EXPERIMENTS ACCESS).\n"
@@ -89,25 +100,47 @@ def build_front_read_prompt(front_text: str, *, focus: str = "") -> str:
         "Section 1 for the very first time. You CANNOT peek ahead into Method or Experiments.\n"
         "STANDARD-BACKGROUND EXEMPTION: Do NOT flag mainstream textbook concepts (Transformer, ViT, CNN, "
         "ResNet, U-Net, LayerNorm/RMSNorm, RoPE, Softmax, AdamW, FLOPs, F1, ImageNet, MMLU) as undefined.\n"
-        "Audit strictly these 3 human-readability failure modes (return empty lists if clean):\n"
+        "4-BEAT OUTSIDER CONVENTION (GOOD — NEVER PUNISH): Standard academic introductions follow a clear "
+        "4-beat outsider funnel (`1. Importance -> 2. Prior Landscape -> 3. Concrete Pain Point -> 4. What We Solve`) "
+        "so readers with zero background understand the paper immediately. NEVER punish this standard 4-beat "
+        "structure as 'AI template' or 'generic field history'; flag ONLY empty throat-clearing ('In recent "
+        "years...') or premature insider/zip-archive/lab-report dumps.\n"
+        "Audit strictly these human-readability dimensions (return empty lists if clean):\n"
         "1. `undefined_forward_refs`: EVERY symbol, term, step reference, or comparative foil used in Abstract/Intro "
         "that cannot be understood from strictly preceding sentences alone (e.g. 'before the final step' when no "
         "multi-step loop was introduced, dangling variable 'm' in O(m log m), internal sub-step names like "
-        "'damping and readout', or unintroduced baseline strawmen like 'hard RMS'). Mark `impact: block` when a "
-        "cold reader cannot picture the mechanism without reading Section 2.\n"
+        "'damping and readout', or unintroduced baseline strawmen). Mark `impact: block` when a cold reader "
+        "cannot picture the mechanism without reading Section 2.\n"
         "2. `page1_evictions`: EVERY Method/Ablation/Rebuttal patch prematurely crammed into Abstract or Section 1 "
         "(complexity/FFT formulas, 'without retraining' defenses, norm inequalities like l_1 < 1, prior-variant "
         "parenthetical citations, ablation foreshadowing) with exact `evict_to` (`method|ablation|setup|limitations|appendix`).\n"
         "3. `zip_paragraphs`: Any Section 1 paragraph packing >2 distinct conceptual jobs or squeezed into a dense "
-        "LLM template ('First, ... Second, ... raises a second challenge ... resolves both by ...').\n"
+        "LLM template ('First, ... Second, ... raises a second challenge ... resolves both by ...'). Do NOT flag "
+        "clean 4-beat narrative paragraphs.\n"
+        "4. `four_beat_funnel`: Check whether a zero-background outsider gets all 4 beats cleanly (`importance_clear`, "
+        "`prior_landscape_clear`, `pain_point_clear`, `solution_clear`, `missing_beats`).\n"
+        "5. `causal_nodes`: Track key concept dependencies (`symbol|process|relation|contrast`) with `status` "
+        "(`resolved|deferred|blocking`) and `reader_question`.\n"
+        "6. `rhetorical_moves` & `open_question_peak`: Label each Intro paragraph's rhetorical move and state the "
+        "single concrete scientific question that peaks before the proposed solution.\n"
+        "7. `lab_report_tells`: Passages reading like a chronological benchmark/config log rather than a paper.\n"
         f"{cue}Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n"
         '{"front_verdict": {"readable_cold": true|false, "zip_archive_risk": "low|medium|high", '
         '"top_front_friction": "1-sentence diagnosis or none"}, '
+        '"four_beat_funnel": {"importance_clear": true|false, "prior_landscape_clear": true|false, '
+        '"pain_point_clear": true|false, "solution_clear": true|false, "missing_beats": []}, '
         '"undefined_forward_refs": [{"location": "Abstract|Intro P3", "quote": "exact phrase", '
         '"why_confusing": "<=22 words", "impact": "block|friction"}], '
         '"page1_evictions": [{"location": "Abstract|Intro P3", "quote": "exact phrase", '
         '"evict_to": "method|ablation|setup|limitations|appendix", "reason": "<=20 words"}], '
-        '"zip_paragraphs": [{"location": "Intro P3", "job_count": 5, "summary": "<=20 words"}]}\n\n'
+        '"zip_paragraphs": [{"location": "Intro P3", "job_count": 5, "summary": "<=20 words"}], '
+        '"causal_nodes": [{"location": "Intro P2", "kind": "symbol|process|relation|contrast", '
+        '"quote": "exact phrase", "status": "resolved|deferred|blocking", "reader_question": "<=20 words"}], '
+        '"rhetorical_moves": [{"location": "Intro P1", '
+        '"move": "importance|prior_landscape|pain_point|solution|method_preview|results_preview|other", '
+        '"summary": "<=16 words"}], "open_question_peak": "1-sentence peak scientific question", '
+        '"lab_report_tells": [{"location": "Abstract|Intro P2", "quote": "exact phrase", '
+        '"why_lab_report": "<=20 words"}]}\n\n'
         f"--- PAGES 1-2 ONLY (TITLE + ABSTRACT + SECTION 1) ---\n{front_text}\n--- END PAGES 1-2 ---"
     )
 
@@ -142,8 +175,7 @@ def validate_front_read_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]
             continue
         imp = str(item.get("impact") or "friction").strip().lower()
         undefs.append({
-            "location": str(item.get("location") or "Intro").strip()[:48],
-            "quote": quote[:120],
+            "location": str(item.get("location") or "Intro").strip()[:48], "quote": quote[:120],
             "why_confusing": str(item.get("why_confusing") or "").strip()[:160],
             "impact": imp if imp in _FRONT_IMPACTS else "friction",
         })
@@ -157,8 +189,7 @@ def validate_front_read_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]
             continue
         dest = str(item.get("evict_to") or "method").strip().lower()
         evicts.append({
-            "location": str(item.get("location") or "Intro").strip()[:48],
-            "quote": quote[:120],
+            "location": str(item.get("location") or "Intro").strip()[:48], "quote": quote[:120],
             "evict_to": dest if dest in _EVICT_TARGETS else "method",
             "reason": str(item.get("reason") or "").strip()[:160],
         })
@@ -173,75 +204,297 @@ def validate_front_read_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]
             jc = 3
         zips.append({
             "location": str(item.get("location") or "Intro").strip()[:48],
-            "job_count": jc,
-            "summary": str(item.get("summary") or "").strip()[:160],
+            "job_count": jc, "summary": str(item.get("summary") or "").strip()[:160],
         })
 
+    four_beat: dict[str, Any] = {}
+    raw_fb = parsed.get("four_beat_funnel")
+    if isinstance(raw_fb, dict):
+        raw_mb = raw_fb.get("missing_beats")
+        mb_list = [str(x).strip()[:40] for x in raw_mb if str(x).strip()] if isinstance(raw_mb, list) else []
+        mb_low = {x.lower() for x in mb_list}
+        four_beat = {f"{b}_clear": bool(raw_fb[f"{b}_clear"]) if f"{b}_clear" in raw_fb else (b not in mb_low) for b in _FOUR_BEATS}
+        for b in _FOUR_BEATS:
+            if not four_beat[f"{b}_clear"] and b not in mb_low:
+                mb_list.append(b)
+                mb_low.add(b)
+        four_beat["missing_beats"] = mb_list
+
+    causal_nodes: list[dict[str, Any]] = []
+    for item in (parsed.get("causal_nodes") if isinstance(parsed.get("causal_nodes"), list) else []):
+        if not isinstance(item, dict) or not str(item.get("quote") or "").strip():
+            continue
+        knd, st = str(item.get("kind") or "process").strip().lower(), str(item.get("status") or "deferred").strip().lower()
+        causal_nodes.append({
+            "location": str(item.get("location") or "Intro").strip()[:48],
+            "kind": knd if knd in _CAUSAL_KINDS else "process", "quote": str(item["quote"]).strip()[:120],
+            "status": st if st in _CAUSAL_STATUSES else "deferred",
+            "reader_question": str(item.get("reader_question") or "").strip()[:160],
+        })
+
+    rhet_moves: list[dict[str, Any]] = []
+    for item in (parsed.get("rhetorical_moves") if isinstance(parsed.get("rhetorical_moves"), list) else []):
+        if isinstance(item, dict):
+            mv = str(item.get("move") or "other").strip().lower()
+            rhet_moves.append({
+                "location": str(item.get("location") or "Intro").strip()[:48],
+                "move": mv if mv in _RHETORICAL_MOVES else "other", "summary": str(item.get("summary") or "").strip()[:140],
+            })
+        elif isinstance(item, str) and item.strip():
+            rhet_moves.append({"location": "Intro", "move": "other", "summary": item.strip()[:140]})
+
+    lab_tells = [
+        {
+            "location": str(it.get("location") or "Intro").strip()[:48], "quote": str(it["quote"]).strip()[:120],
+            "why_lab_report": str(it.get("why_lab_report") or "").strip()[:160],
+        }
+        for it in (parsed.get("lab_report_tells") if isinstance(parsed.get("lab_report_tells"), list) else [])
+        if isinstance(it, dict) and str(it.get("quote") or "").strip()
+    ]
+
     return True, {
-        "verdict": verdict,
-        "undefined_forward_refs": undefs,
-        "page1_evictions": evicts,
-        "zip_paragraphs": zips,
+        "verdict": verdict, "four_beat_funnel": four_beat, "undefined_forward_refs": undefs,
+        "page1_evictions": evicts, "zip_paragraphs": zips, "causal_nodes": causal_nodes,
+        "rhetorical_moves": rhet_moves, "open_question_peak": str(parsed.get("open_question_peak") or "").strip()[:220],
+        "lab_report_tells": lab_tells,
     }, ""
 
 
-def run_front_read_call(
-    rp_mod: Any,
-    front_text: str,
-    *,
-    iso_dir: Path,
-    out_dir: Path,
-    model: str,
-    effort: str,
-    focus: str,
-    timeout: int,
-    idle_timeout: Any,
-    runner=None,
+def _collect_challenge_candidates(pass1: dict[str, Any]) -> list[dict[str, Any]]:
+    cands: list[dict[str, Any]] = []
+    specs = (
+        ("undefined_forward_refs", "U", "undefined_forward_ref", "quote", lambda r: f"{r.get('impact', 'friction')}: {r.get('why_confusing', '')}"),
+        ("page1_evictions", "E", "page1_eviction", "quote", lambda r: f"evict->{r.get('evict_to', 'method')}: {r.get('reason', '')}"),
+        ("zip_paragraphs", "Z", "zip_paragraph", "summary", lambda r: f"job_count={r.get('job_count', 3)}"),
+        ("lab_report_tells", "L", "lab_report_tell", "quote", lambda r: str(r.get("why_lab_report") or "")),
+    )
+    for key, pfx, cat, qk, detail_fn in specs:
+        for idx, row in enumerate(pass1.get(key) or [], 1):
+            cands.append({
+                "id": f"{pfx}{idx}", "category": cat, "location": row.get("location", "Intro"),
+                "quote": row.get(qk, ""), "detail": detail_fn(row),
+            })
+    return cands
+
+
+def build_front_challenge_prompt(full_text: str, pass1: dict[str, Any], *, focus: str = "") -> str:
+    """Build Pass 2 Independent Adversarial Challenger prompt to refute false positives against the full body."""
+    cue = f"Author priority focus: {focus}\n" if focus else ""
+    cands = _collect_challenge_candidates(pass1)
+    verdict = pass1.get("verdict") if isinstance(pass1.get("verdict"), dict) else {}
+    cand_json = json.dumps(
+        {"zip_archive_risk": verdict.get("zip_archive_risk", "low"), "candidates": cands},
+        ensure_ascii=False,
+        indent=2,
+    )
+    return (
+        "ADVERSARIAL FRONT-READ CHALLENGER (PASS 2 — FULL-PAPER REFUTATION AUDIT).\n"
+        "You have the FULL MAIN BODY and Pass 1 cold-read candidate flags. Actively attempt to REFUTE every "
+        "false positive so authors are never harassed by cries of wolf, while confirming genuine cold-read blockers.\n"
+        "Valid refutation grounds (refute ONLY when textual evidence proves one of these 5 grounds):\n"
+        "1. `defined_earlier`: The symbol, loop, or term WAS clearly introduced in preceding Abstract/Intro text.\n"
+        "2. `standard_background`: Mainstream ML/CS concept or benchmark adjacent-field readers already know.\n"
+        "3. `standard_4beat_convention`: Standard 4-beat outsider funnel (`1. Importance -> 2. Prior Landscape -> "
+        "3. Concrete Pain Point -> 4. What We Solve`) — GOOD for outsiders, NEVER an AI template or zip defect.\n"
+        "4. `legitimate_deferred_preview`: Self-contained high-level preview cleanly deferred to Method/Experiments.\n"
+        "5. `claim_distortion_risk`: Removing/evicting this phrase would drop a load-bearing qualifier or distort "
+        "the paper's core scientific claim.\n"
+        "For every CONFIRMED issue, set `requires_human_commitment`: `false` if AI can fix exposition/ordering "
+        "without altering scientific claims, or `true` ONLY if fixing requires changing a scientific claim, scope, "
+        "baseline, or experimental commitment.\n"
+        f"{cue}Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n"
+        '{"challenge_verdict": {"false_positives_found": 0, '
+        '"zip_archive_risk_override": "keep|low|medium|high", "summary": "1-sentence audit summary"}, '
+        '"decisions": [{"id": "U1", "quote": "exact candidate quote", "verdict": "confirm|refute", '
+        '"ground": "defined_earlier|standard_background|standard_4beat_convention|'
+        'legitimate_deferred_preview|claim_distortion_risk|none", '
+        '"requires_human_commitment": false, "reason": "<=24 words"}]}\n\n'
+        f"--- PASS 1 CANDIDATE FLAGS ---\n{cand_json}\n--- END CANDIDATES ---\n\n"
+        f"--- FULL MAIN PAPER (FOR VERIFICATION ONLY) ---\n{(full_text or '')[:65_000]}\n--- END MAIN PAPER ---"
+    )
+
+
+def validate_challenge_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
+    if not isinstance(parsed, dict):
+        return False, {}, "challenge response is not a JSON object"
+    raw_dec = parsed.get("decisions")
+    if not isinstance(raw_dec, list):
+        return False, {}, "missing or non-list `decisions` in challenge response"
+    raw_cv = parsed.get("challenge_verdict")
+    if raw_cv is not None and not isinstance(raw_cv, dict):
+        return False, {}, "challenge_verdict must be an object"
+    cv = raw_cv if isinstance(raw_cv, dict) else {}
+    ovr = str(cv.get("zip_archive_risk_override") or "keep").strip().lower()
+    if ovr not in ("keep", "low", "medium", "high"):
+        ovr = "keep"
+
+    decisions: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_dec, 1):
+        if not isinstance(item, dict):
+            return False, {}, f"malformed challenge decision #{idx}"
+        vd = str(item.get("verdict") or "").strip().lower()
+        if vd not in _CHALLENGE_VERDICTS:
+            return False, {}, f"challenge decision #{idx} invalid verdict {vd!r}"
+        cid = str(item.get("id") or "").strip().upper()
+        quote = str(item.get("quote") or "").strip()[:120]
+        if not (cid or quote):
+            return False, {}, f"challenge decision #{idx} missing id and quote"
+        gnd = str(item.get("ground") or "none").strip().lower()
+        if vd == "refute" and gnd not in CHALLENGE_GROUNDS:
+            vd, gnd = "confirm", "none"
+        decisions.append({
+            "id": cid, "quote": quote, "verdict": vd, "ground": gnd if gnd in CHALLENGE_GROUNDS else "none",
+            "requires_human_commitment": bool(item.get("requires_human_commitment", False)),
+            "reason": str(item.get("reason") or "").strip()[:180],
+        })
+
+    return True, {
+        "verdict": {
+            "zip_archive_risk_override": ovr, "summary": str(cv.get("summary") or "").strip()[:200],
+            "false_positives_found": sum(1 for d in decisions if d["verdict"] == "refute"),
+        },
+        "decisions": decisions,
+    }, ""
+
+
+def _apply_challenge_decisions(pass1: dict[str, Any], ch_clean: dict[str, Any]) -> dict[str, Any]:
+    decs = ch_clean["decisions"]
+    by_id = {d["id"]: d for d in decs if d["id"]}
+    by_quote = {" ".join(d["quote"].lower().split()): d for d in decs if d["quote"]}
+    dropped: list[dict[str, Any]] = []
+    confirmed_cnt = 0
+
+    def _filter_bucket(rows: list[dict[str, Any]], pfx: str, cat: str, qk: str = "quote") -> list[dict[str, Any]]:
+        nonlocal confirmed_cnt
+        kept: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows, 1):
+            cid, q_val = f"{pfx}{idx}", str(row.get(qk) or "")
+            dec = by_id.get(cid) or by_quote.get(" ".join(q_val.lower().split()))
+            if dec and dec["verdict"] == "refute" and dec["ground"] in CHALLENGE_GROUNDS:
+                dropped.append({
+                    "id": cid, "category": cat, "location": str(row.get("location") or "Intro"),
+                    "quote": q_val[:120], "ground": dec["ground"], "reason": dec["reason"],
+                })
+                continue
+            item = dict(row)
+            if dec:
+                confirmed_cnt += 1
+                item["requires_human_commitment"] = bool(dec["requires_human_commitment"])
+                item["challenge_status"] = "confirmed"
+                if dec["reason"]:
+                    item["challenge_reason"] = dec["reason"]
+            else:
+                item.setdefault("requires_human_commitment", False)
+            kept.append(item)
+        return kept
+
+    orig_zips = list(pass1.get("zip_paragraphs") or [])
+    undefs = _filter_bucket(list(pass1.get("undefined_forward_refs") or []), "U", "undefined_forward_ref")
+    evicts = _filter_bucket(list(pass1.get("page1_evictions") or []), "E", "page1_eviction")
+    zips = _filter_bucket(orig_zips, "Z", "zip_paragraph", qk="summary")
+    labs = _filter_bucket(list(pass1.get("lab_report_tells") or []), "L", "lab_report_tell")
+
+    verdict = dict(pass1.get("verdict") or {})
+    ovr = ch_clean["verdict"]["zip_archive_risk_override"]
+    if ovr in _ZIP_RISKS:
+        verdict["zip_archive_risk"] = ovr
+    elif orig_zips and not zips and verdict.get("zip_archive_risk") in ("medium", "high"):
+        verdict["zip_archive_risk"] = "low"
+    blk = sum(1 for u in undefs if u.get("impact") == "block") + (1 if verdict.get("zip_archive_risk") == "high" else 0)
+    if blk == 0 and dropped:
+        verdict["readable_cold"] = True
+    return {
+        "verdict": verdict, "undefined_forward_refs": undefs, "page1_evictions": evicts, "zip_paragraphs": zips,
+        "lab_report_tells": labs, "dropped_false_positives": dropped, "dropped_count": len(dropped),
+        "confirmed_count": confirmed_cnt, "blocking_count": blk, "eviction_count": len(evicts),
+    }
+
+
+def run_front_challenge_call(
+    rp_mod: Any, full_text: str, pass1: dict[str, Any], *, iso_dir: Path, out_dir: Path, model: str,
+    effort: str, focus: str, timeout: int, idle_timeout: Any, runner=None,
 ) -> dict[str, Any]:
-    """Execute one isolated zero-lookahead Pages 1-2 cold-read call."""
+    """Execute Pass 2 Adversarial Challenger to refute Pass 1 false positives (graceful fallback on mismatch)."""
+    chal_cwd = iso_dir / "_front_challenge"
+    chal_cwd.mkdir(parents=True, exist_ok=True)
+    ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
+        build_front_challenge_prompt(full_text, pass1, focus=focus), cwd=chal_cwd, model=model, effort=effort,
+        out_file=out_dir / "front_challenge_raw.json", timeout=timeout, idle_timeout=idle_timeout, runner=runner,
+    )
+    vok, ch_clean, verr = (
+        validate_challenge_payload(parsed) if ok else (False, {}, diag or (raw or "front challenge failed")[:240])
+    )
+    if not (ok and vok):
+        return {
+            "challenged": False, "status": "skipped", "error": verr, "model_used": actual_mdl,
+            "dropped_count": 0, "confirmed_count": 0, "dropped_false_positives": [], "summary": "",
+        }
+    return {
+        "challenged": True, "status": "completed", "model_used": actual_mdl,
+        "summary": ch_clean["verdict"]["summary"], **_apply_challenge_decisions(pass1, ch_clean),
+    }
+
+
+def run_front_read_call(
+    rp_mod: Any, front_text: str, *, iso_dir: Path, out_dir: Path, model: str, effort: str, focus: str,
+    timeout: int, idle_timeout: Any, runner=None, full_text: str = "", enable_challenge: bool = True,
+) -> dict[str, Any]:
+    """Execute isolated Pass 1 zero-lookahead cold-read + conditional Pass 2 Adversarial Challenger."""
     front_cwd = iso_dir / "_front"
     front_cwd.mkdir(parents=True, exist_ok=True)
-    prompt = build_front_read_prompt(front_text, focus=focus)
     ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
-        prompt,
-        cwd=front_cwd,
-        model=model,
-        effort=effort,
-        out_file=out_dir / "front_read_raw.json",
-        timeout=timeout,
-        idle_timeout=idle_timeout,
-        runner=runner,
+        build_front_read_prompt(front_text, focus=focus), cwd=front_cwd, model=model, effort=effort,
+        out_file=out_dir / "front_read_raw.json", timeout=timeout, idle_timeout=idle_timeout, runner=runner,
     )
     vok, clean, verr = (
         validate_front_read_payload(parsed) if ok else (False, {}, diag or (raw or "front cold-read failed")[:240])
     )
     if not (ok and vok):
         return {
-            "ok": False,
-            "error": verr,
-            "model_used": actual_mdl,
-            "front_chars": len(front_text),
-            "verdict": {},
-            "undefined_forward_refs": [],
-            "page1_evictions": [],
-            "zip_paragraphs": [],
-            "blocking_count": 0,
-            "eviction_count": 0,
+            "ok": False, "error": verr, "model_used": actual_mdl, "front_chars": len(front_text), "verdict": {},
+            "four_beat_funnel": {}, "undefined_forward_refs": [], "page1_evictions": [], "zip_paragraphs": [],
+            "causal_nodes": [], "rhetorical_moves": [], "open_question_peak": "", "lab_report_tells": [],
+            "dropped_false_positives": [], "challenge": {"challenged": False, "status": "skipped", "dropped_count": 0},
+            "blocking_count": 0, "eviction_count": 0,
         }
-    undefs = clean["undefined_forward_refs"]
-    evicts = clean["page1_evictions"]
-    zips = clean["zip_paragraphs"]
-    blk = sum(1 for u in undefs if u["impact"] == "block") + (1 if clean["verdict"]["zip_archive_risk"] == "high" else 0)
+
+    verdict, undefs, evicts = clean["verdict"], clean["undefined_forward_refs"], clean["page1_evictions"]
+    zips, labs = clean["zip_paragraphs"], clean["lab_report_tells"]
+    blk = sum(1 for u in undefs if u["impact"] == "block") + (1 if verdict["zip_archive_risk"] == "high" else 0)
+    ev_cnt, dropped_fps = len(evicts), []
+    needs_challenge = blk > 0 or verdict["zip_archive_risk"] in ("medium", "high") or bool(labs)
+    if not enable_challenge:
+        chal_meta: dict[str, Any] = {"challenged": False, "status": "disabled", "dropped_count": 0}
+    elif not needs_challenge:
+        chal_meta = {"challenged": False, "status": "not_needed", "dropped_count": 0}
+    elif not (full_text or "").strip():
+        chal_meta = {"challenged": False, "status": "skipped", "dropped_count": 0}
+    else:
+        ch_res = run_front_challenge_call(
+            rp_mod, full_text, clean, iso_dir=iso_dir, out_dir=out_dir, model=model,
+            effort=effort, focus=focus, timeout=timeout, idle_timeout=idle_timeout, runner=runner,
+        )
+        if ch_res.get("challenged"):
+            verdict, undefs, evicts = ch_res["verdict"], ch_res["undefined_forward_refs"], ch_res["page1_evictions"]
+            zips, labs, dropped_fps = ch_res["zip_paragraphs"], ch_res["lab_report_tells"], ch_res["dropped_false_positives"]
+            blk, ev_cnt = int(ch_res["blocking_count"]), int(ch_res["eviction_count"])
+            chal_meta = {
+                "challenged": True, "status": "completed", "model_used": ch_res.get("model_used", ""),
+                "dropped_count": len(dropped_fps), "confirmed_count": int(ch_res.get("confirmed_count") or 0),
+                "summary": str(ch_res.get("summary") or ""),
+            }
+        else:
+            chal_meta = {
+                "challenged": False, "status": "skipped", "dropped_count": 0,
+                **({"error": ch_res["error"]} if ch_res.get("error") else {}),
+            }
+
     return {
-        "ok": True,
-        "model_used": actual_mdl,
-        "front_chars": len(front_text),
-        "verdict": clean["verdict"],
-        "undefined_forward_refs": undefs,
-        "page1_evictions": evicts,
-        "zip_paragraphs": zips,
-        "blocking_count": blk,
-        "eviction_count": len(evicts),
+        "ok": True, "model_used": actual_mdl, "front_chars": len(front_text), "verdict": verdict,
+        "four_beat_funnel": clean["four_beat_funnel"], "undefined_forward_refs": undefs, "page1_evictions": evicts,
+        "zip_paragraphs": zips, "causal_nodes": clean["causal_nodes"], "rhetorical_moves": clean["rhetorical_moves"],
+        "open_question_peak": clean["open_question_peak"], "lab_report_tells": labs,
+        "dropped_false_positives": dropped_fps, "challenge": chal_meta, "blocking_count": blk, "eviction_count": ev_cnt,
     }
 
 
@@ -255,7 +508,8 @@ def format_outline_compact(payload: dict[str, Any], *, out_dir: Path | None = No
     fr = payload.get("front_read") if isinstance(payload.get("front_read"), dict) else {}
     f_blk = int(payload.get("front_blocking_count") or 0)
     f_ev = int(payload.get("front_eviction_count") or 0)
-    f_hdr = f" front_block={f_blk} front_evict={f_ev}" if fr else ""
+    ch_drop = int((fr.get("challenge") or {}).get("dropped_count") or 0) if isinstance(fr.get("challenge"), dict) else 0
+    f_hdr = f" front_block={f_blk} front_evict={f_ev}" + (f" chal_drop={ch_drop}" if ch_drop else "") if fr else ""
     lines = [
         f"OUTLINE_DIGEST [{ok_lbl}{comp_s}] paras={len(ro)} flagged={payload.get('flagged_paragraphs', 0)} "
         f"claims={len(cm)} drifted={payload.get('drifted_claim_count', 0)} "

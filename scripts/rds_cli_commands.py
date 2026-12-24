@@ -79,6 +79,8 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
                 norm.append(tok)
             elif tok == "--cross":
                 norm.append("--cross-family")
+            elif tok in ("--stanford", "--no-challenge"):
+                norm.append(tok)
             elif tok == "--compare":
                 if i + 1 < len(flags) and not flags[i + 1].startswith("-"):
                     norm.extend(["--compare", flags[i + 1]])
@@ -251,6 +253,18 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
     except (OSError, ValueError) as exc:
         fact_ok = False
         p_errs.append(f"issue_ledger: {exc}")
+    try:
+        beh = cli._load_script("rds_paper_behavior").check_manuscript_behavior(eff, record=True, intent=stage)
+        for be in beh.get("errors") or []:
+            if "BEHAV-LOSSY-SQUEEZE" in str(be):
+                fact_ok = False
+                if be not in p_errs:
+                    p_errs.append(be)
+        for bw in beh.get("warnings") or []:
+            if bw not in p_warns:
+                p_warns.append(bw)
+    except (OSError, ValueError):
+        pass
     out: dict[str, Any] = {
         "ok": fact_ok,
         "fact_lock_ok": fact_ok,
@@ -536,6 +550,7 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
     ap.add_argument("--since", default=None)
     ap.add_argument("--code", action="append", type=Path, default=[])
     ap.add_argument("--with-paper", action="store_true")
+    ap.add_argument("--with-cadence", action="store_true")
     ap.add_argument("--no-sorry", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--compact", action="store_true")
@@ -603,6 +618,7 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         (target.parent if (target and target.is_file()) else target)
         or (Path(ws["paper_dir"]) if ws.get("paper_dir") else None)
     )
+    behavior_exp: dict[str, Any] | None = None
     if paper_target and paper_target.is_dir() and any(paper_target.rglob("*.tex")):
         checks_run.extend(["paper_gate", "manuscript_formal"])
         pg_errs, pg_warns, _ = cli._load_skill("paper-write", "paper_gate").run_readonly_checks(
@@ -612,6 +628,32 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         check_statuses["manuscript_formal"] = "FAIL" if any(e.startswith("formal:") for e in pg_errs) else "PASS"
         errors.extend(pg_errs)
         warnings.extend(pg_warns)
+
+        checks_run.append("behavior")
+        try:
+            bres = cli._load_script("rds_paper_behavior").check_manuscript_behavior(paper_target, record=False)
+            b_errs = list(bres.get("errors") or [])
+            check_statuses["behavior"] = "FAIL" if b_errs else "PASS"
+            errors.extend(f"behavior: {e}" for e in b_errs)
+            warnings.extend(f"behavior: {w}" for w in (bres.get("warnings") or []))
+            exp = bres.get("experience")
+            if isinstance(exp, dict):
+                tel = exp.get("telemetry") if isinstance(exp.get("telemetry"), dict) else {
+                    k: exp[k]
+                    for k in (
+                        "crisp_anchor_ratio", "sent_len_std", "monotone_run3_count",
+                        "hollow_ending_count", "weak_bridge_count", "nominal_passive_count", "nums_per_100w",
+                    )
+                    if k in exp
+                }
+                behavior_exp = {
+                    "levels": exp.get("levels") or {},
+                    "telemetry": tel,
+                    "prescriptions": list(exp.get("prescriptions") or [])[:3],
+                }
+        except (OSError, ValueError) as exc:
+            check_statuses["behavior"] = "FAIL"
+            errors.append(f"behavior: {exc}")
 
         il_mod = cli._load_script("rds_issue_ledger")
         lpath = il_mod.resolve_ledger_path(paper_target)
@@ -675,6 +717,46 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
                 else:
                     warnings.append(f"stage_diff skipped: {exc}")
 
+    cad_res: dict[str, Any] | None = None
+    if args.with_cadence:
+        eff_cad: Path | None = None
+        if target and target.is_file():
+            eff_cad = target
+        elif ws.get("pdf") and Path(ws["pdf"]).is_file():
+            eff_cad = Path(ws["pdf"])
+        elif ws.get("main_tex") and Path(ws["main_tex"]).is_file():
+            eff_cad = Path(ws["main_tex"])
+        elif paper_target and paper_target.is_dir():
+            eff_cad = next((p for p in sorted(paper_target.rglob("*.tex")) if ".gate_cache" not in p.parts), None)
+        checks_run.append("cadence")
+        if eff_cad is None or not eff_cad.is_file():
+            cad_res = {"ok": True, "advisory_only": True, "skipped": True, "warning": "no manuscript file found"}
+            check_statuses["cadence"] = "SKIPPED"
+            warnings.append("cadence: SKIPPED (no manuscript file found)")
+        else:
+            try:
+                cad_res = cli._load_skill("paper-write", "cadence_audit").run_cadence_audit(eff_cad)
+            except (OSError, RuntimeError, ValueError) as exc:
+                cad_res = {"ok": True, "advisory_only": True, "warning": str(exc)}
+            if not cad_res.get("installed", True) or cad_res.get("warning") or not cad_res.get("ok", True):
+                check_statuses["cadence"] = "SKIPPED"
+                why = cad_res.get("warning") or cad_res.get("error") or cad_res.get("advisory_note") or "unavailable"
+                warnings.append(f"cadence: SKIPPED ({why})")
+            else:
+                check_statuses["cadence"] = "ADVISORY"
+                doc_p = cad_res.get("document_ai_prob")
+                if isinstance(doc_p, (int, float)) and doc_p >= 0.70:
+                    tops = ", ".join(
+                        f"P{p['paragraph']}({p['score']})" for p in (cad_res.get("top_paragraphs") or [])[:3]
+                    )
+                    top_s = f"; top={tops}" if tops else ""
+                    warnings.append(
+                        f"cadence: ADVISORY doc_ai_prob={doc_p:.2f}{top_s} "
+                        "(pre-2023 human band is 0.05-0.15; cadence is secondary to scientific/discourse clarity)"
+                    )
+                for rx in (cad_res.get("rewrite_prescriptions") or [])[:3]:
+                    warnings.append(f"cadence: RX {rx}")
+
     code_audit_info = None
     if code_dirs:
         checks_run.append("code_audit")
@@ -714,6 +796,8 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         "check_statuses": check_statuses,
         "errors": errors,
         "warnings": warnings,
+        "behavior_experience": behavior_exp,
+        "cadence": cad_res,
         "code_audit": code_audit_info,
     }
     if args.compact:

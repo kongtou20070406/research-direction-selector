@@ -28,6 +28,7 @@ for _sp in (str(_HERE), str(_REPO_SCRIPTS)):
         sys.path.insert(0, _sp)
 
 import latex_text  # noqa: E402
+import rds_paper_behavior  # noqa: E402
 import rds_paper_front_read  # noqa: E402
 
 _AMBIGUOUS_ACRONYMS = frozenset({"LR", "CE", "CI", "EM", "HT", "ZS", "KL", "RL", "LM", "QA", "KD", "PE"})
@@ -513,6 +514,8 @@ def check_narrative_texts(
     rds_paper_front_read.check_front_door_readability(
         main_body, lambda c, m: _emit(warnings, c, m), latex_to_text_fn=latex_text.latex_to_text
     )
+    for lh in rds_paper_behavior.check_lab_report_register(main_body):
+        _emit(warnings, "LAB-REPORT-REGISTER", str(lh.get("message") or "").removeprefix("LAB-REPORT-REGISTER ").strip())
 
     # 4b. Document-wide AI rhythm, prose tells, Limitations & Related Work advisories
     comb_prose_tex = _strip_tables_and_math(combined_clean)

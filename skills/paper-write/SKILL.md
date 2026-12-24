@@ -5,21 +5,21 @@ description: Draft, revise, frame, review, or finalize top-venue ML/AI papers (I
 
 # Manuscript Writing (`Triage -> Blueprint -> Draft -> Review -> Final`)
 
-Write clinical prose grounded in **evidence integrity**, **narrative economy**, and **structural clarity** (`skills/research-gate/references/scientific-taste.md`). Run `rds status --ai`, `rds verify --json`, and `rds review` silently.
+Write insight-led papers for zero-background readers grounded in **evidence integrity**, **narrative economy**, and **structural clarity** (`skills/research-gate/references/scientific-taste.md`). Run `rds status --ai`, `rds verify --json`, `rds behavior`, `rds review` silently.
 
 ## Entry Triage (Three-Track Routing)
 
 Classify drafts ([method-story-guide.md](references/method-story-guide.md)):
-- **Track 1 (Method/Evidence)**: Unsupported inference or missing controls -> freeze LaTeX, fix mechanism/control, clear `--tier method`.
-- **Track 2 (Structure)**: Fragmented narrative/tables -> rebuild Stage 0 blueprint from `RESULTS.json`, rewrite sections, clear `--tier novelty`.
-- **Track 3 (Polish)**: Mechanism & structure `>=4.5/6.0` -> max 2 rounds `--tier exposition` + `--compare <baseline>`.
+- **Track 1 (Method/Evidence)**: Missing controls/inference -> freeze LaTeX, fix mechanism, clear `--tier method`.
+- **Track 2 (Structure)**: Fragmented narrative -> rebuild silent `blueprint.md` from `RESULTS.json`, rewrite, clear `--tier novelty`.
+- **Track 3 (Polish)**: Method & structure `>=4.5/6.0` -> max 2 rounds `--tier exposition` + `--compare <baseline>`.
 Never alter objective, data protocol, or budget without approval.
 
-## Daily Revision Loop & Pipeline
+## Daily Loop (Zero Paperwork · CLI is for AI only)
 
-- **Stage 0 & Logic**: 1-page `blueprint.md` + `rds brief --init-basis <dir>` + `rds pitch`; then lock a **native-language 1-sentence-per-paragraph plan** (1 plain sentence + "excluded" per para) with the human BEFORE EN `.tex` (AI translates & polishes).
-- **Daily Loop (CLI is for AI only)**: Silently log all constraints in 1 `rds issues ingest` call -> `--mode outline|reader` -> update the native-language 1-sentence para plan first (Page-1 firewall: route complexity/norms/rebuttals to §2/§4/Appendix; over page limit = evict details, never word-squeeze) -> 30s sign-off -> `rds brief --paper` rewrite -> `rds verify` + `polish-check` + `flash` audit -> `rds bilingual` + `rds revision-pdf`.
-- **Pre-Submission**: `rds review --compact` (2-round stop -> `--mode freeze` or `--rollback tier1|tier2`; `closeread` for symbols/proofs), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`. Rebuttals: [rebuttal.md](references/rebuttal.md).
+- **Framing (<=30s sign-off)**: Humans never fill `blueprint.md`/`paper_basis.json` (silent AI state: `--init-basis`, `rds pitch`). Propose A/B bet + **native-language 1-sentence/para §1 plan** via **4-beat outsider funnel** (`Importance -> Prior -> Pain Point -> What We Solve`) BEFORE EN `.tex`.
+- **Loop**: Silently run `rds issues ingest`, `rds behavior`, `--mode outline|reader` (2-pass causal challenger) -> `review_stanford.md` (AI auto-fixes vs `<=2` human decisions). Enforce **Page-1 firewall** (evict complexity/norms/rebuttals; relocate/cut before squeezing). Rewrite via `rds brief --paper`; check `rds verify` (+ advisory `--with-cadence`), `polish-check`, `rds bilingual`, `rds revision-pdf`.
+- **Submit**: `rds review --compact` (2-round stop -> `--mode freeze`|`--rollback tier1|tier2`; `closeread`), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`. Rebuttals: [rebuttal.md](references/rebuttal.md).
 
 ## Read on Demand
 

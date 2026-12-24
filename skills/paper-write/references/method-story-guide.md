@@ -38,38 +38,21 @@ When revising an existing manuscript rather than drafting from scratch, never ap
 
 ## Stage 0 Scope Blueprint
 
-Before writing any `.tex` file or generating figures, write a **free-form 1-page `blueprint.md`** (unlinted, 0 `.tex` required) containing:
-- **Working Title & 150-word Abstract** answering the 4 beats (**Open question -> Why prior work fails -> Single core change -> Established consequence**, 0–3 headline numbers).
-- **5-line Figure 1 Storyboard** (1-sentence takeaway, dominant geometric Hero, reading eye-flow, `<= 6` labels using the single canonical method name, explicit omissions).
-- **Conditions, Exclusions & Core Exhibits**: 2–3 validity preconditions/failure regimes, superseded baselines/legacy tracks cut from main text, and a 1-question-per-table exhibit list (Table 1 Main Results, Table 2 Ablations mirroring §3 components 1-to-1).
+Before drafting `.tex` or figures, AI silently prepares a **1-page `blueprint.md`** and `.rds/paper_basis.json` (zero manual human paperwork—humans NEVER fill out blueprints, JSONs, or 25-row spreadsheets) containing:
+- **Working Title & 150w Abstract** following the **Standard 4-Beat Outsider Funnel**: `1. Importance (why this domain/task matters) -> 2. Prior Landscape (what existing work does) -> 3. Concrete Pain Point (where prior work hits a wall) -> 4. What We Solve (core mechanism & takeaways in plain words, 0–3 headline numbers)`.
+- **5-line Figure 1 Storyboard** (1-sentence takeaway, dominant geometric Hero, eye-flow, `<= 6` labels with single canonical method name, explicit omissions) plus **Conditions, Exclusions & Core Exhibits** (2–3 validity preconditions/failure regimes, cut legacy tracks, and 1-question-per-table exhibits: Table 1 Main Results, Table 2 Ablations mirroring §3 1-to-1).
+- Run `rds pitch <dir>` silently (45s Cold-Advisor Read returning `open_problem`, `why_prior_fail`, `one_change`, `lab_bookkeeping`, `ready_to_draft`), pruning secondary/dead variants on verified results and checking at most one missing control.
 
-Run `rds pitch <dir>` on the 0-`.tex` blueprint directory for a **45-second Cold-Advisor Read** (an ICML/NeurIPS advisor who only knows Mamba/ViT) returning 5 JSON keys (`open_problem`, `why_prior_fail`, `one_change`, `lab_bookkeeping`, `ready_to_draft`), then obtain explicit human sign-off before drafting LaTeX.
+### Stage 0.5 · Zero-Cognitive-Load Human Framing & Native-Language Paragraph Plan
 
-### Stage 0.5 · Human-Owned Native-Language Paragraph Plan (1 Sentence / Paragraph)
+Never jump straight into multi-page EN LaTeX or dump internal tooling/tables on the human author. The sole human touchpoint is **ONE `<=30s` framing sign-off** in chat: present an **A/B bet** plus an AI-proposed **Native-Language Paragraph Plan** (1 plain sentence/para + excluded details for §1, zero undefined symbols).
+- **4-Beat Outsider Convention (GOOD, never punish as "AI template")**: Real papers open Abstract & Intro with `1. Importance -> 2. Prior Landscape -> 3. Concrete Pain Point -> 4. What We Solve` so a reader with zero background immediately knows what the paper does. Distinguish this predictable outsider funnel from BAD empty throat-clearing (*"In recent years..."*) or premature insider/zip-archive/lab-report dumps.
+- **Silent AI Stack & Stanford Human Review**: After the `<=30s` sign-off, AI faithfully drafts/polishes EN LaTeX and silently runs `rds behavior` (Behavioral Trajectory Monitor), 2-pass Causal Semantics + Adversarial Challenger (`--mode outline`), and advisory `HoloCadence-1D` (`--with-cadence`), emitting **`review_stanford.md`** separating AI auto-fixes from `<=2` human decisions (interrupting the human ONLY when a scientific commitment changes).
+- **Page-1 Firewall & 4-Step Page-Squeeze Priority**: Route reviewer defenses (complexity proofs, norm bounds, prior-variant citations, sub-step names, ablation foreshadowing) to §2/§4/Tables/Appendix—never Abstract/Intro. When over page limit, compress strictly in order: **`1. Relocate`** secondary moves to Method/Table/Appendix `->` **`2. Cut duplicates`** `->` **`3. Merge setup`** `->` **`4. Word-squeeze LAST`** (never delete definitions/antecedents while dependent expressions survive).
 
-Never jump from a high-level Abstract straight into multi-page English LaTeX or patch English prose directly after reviewer comments. Before drafting or refactoring any section, align a concise **1-sentence-per-paragraph summary in the author's native language** in chat (3 columns: `Paragraph | 1-Sentence Native-Language Summary (plain words, zero undefined symbols) | Excluded / Deferred to Later Sections`):
-- **Human owns logic & concept order**: Reading one plain native-language sentence per paragraph makes forward-referenced terms, dangling symbols, and overloaded paragraphs obvious in seconds. The human edits or approves every paragraph's one-sentence summary first; AI then faithfully drafts/translates and polishes that locked logic into venue-native English LaTeX.
-- **Page-1 Firewall & Evict-Never-Squeeze**: Reviewer-requested defenses (complexity proofs, norm bounds, prior-variant parenthetical citations, internal sub-step names, ablation foreshadowing) are routed strictly to §2 Method / §4 Ablation / Appendix—never grafted into Abstract or §1 Intro. When over the page limit, update the 1-sentence paragraph plan to **evict whole secondary details** rather than squeezing words and deleting definitions/subjects inside an English sentence.
+### Single Causal Thread & 1-to-1 Structural Invariant
 
-Before populating the blueprint, execute three editorial steps on the verified result inventory:
-1. **Plain inventory**: List verified matched-budget main results, ablations, scaling/OOD curves, and observed failure regimes without internal script identifiers.
-2. **Pruning pass**: Strike every secondary experiment or optional variant that does not directly support the single central failure and unified mechanism.
-3. **Minimal gap check**: Identify at most one missing control or ablation strictly required for a fair reviewer to verify the mechanism.
-
-### Single Causal Thread (Problem-to-Ablation Alignment)
-
-Landmark method papers trace one unbroken causal line from the opening paragraph to the final ablation row:
-
-```text
-1. Domain significance : Why the setting or model class matters in practice.
-2. Structural failure  : The concrete, verifiable mechanism that fails in prior approaches.
-3. Unified mechanism   : Introduce Method-X as the direct structural resolution of that failure.
-4. Coupled components  : Component (i) addresses the primary failure; Component (ii), if present,
-                         exists solely to resolve a concrete side-effect of (i).
-5. Matched verification: One dedicated Main Results table + one Ablation table mirroring (i) and (ii).
-```
-
-**1-to-1 Structural Invariant**: Failure labels introduced in §1 must align verbatim with §3 subsection titles and §4 ablation rows (`Failure (i)/(ii) <-> Component (i)/(ii) <-> §3.1/§3.2 <-> Ablation Row (i)/(ii)`).
+Landmark method papers extend the **4-Beat Outsider Funnel** into one unbroken causal line: `1. Importance -> 2. Prior Landscape & Concrete Pain Point -> 3. Unified Mechanism -> 4. Coupled Components (Part (ii) only resolves a side-effect of Part (i)) -> 5. Matched Verification (Main Table + Ablation Table)`. Failure labels in §1 must align verbatim with §3 subsection titles and §4 ablation rows (`Failure (i)/(ii) <-> Component (i)/(ii) <-> §3.1/§3.2 <-> Ablation Row (i)/(ii)`).
 
 ### Three Hard Constraints in Method Exposition
 
