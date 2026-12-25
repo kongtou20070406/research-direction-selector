@@ -24,6 +24,8 @@ _VENUE_CUES: dict[str, str] = {
     "acl": "ACL/EMNLP/TACL: foreground the linguistic/computational question, data provenance, error analysis, and a clean dedicated Limitations section.",
     "cvpr": "CVPR/ICCV/ECCV: pair observable visual failure modes with matched-budget controls and explicit qualitative failure cases.",
     "mlsys": "MLSys/Systems: quantify the real hardware bottleneck, matched wall-clock/memory baselines, and regimes where speedup vanishes.",
+    "systems": "Systems/Infra: quantify the hardware/OS bottleneck, correctness oracle, tail latency/memory trade-offs, and failure/threat model.",
+    "math": "Math/Theory: state the exact obstruction, sharp theorem/quantifier boundaries, minimal counterexample, and conditional_on dependencies.",
     "nature": "Nature/Science: lead with broad scientific consequence independent of model naming, converging independent tests, and explicit scope.",
 }
 

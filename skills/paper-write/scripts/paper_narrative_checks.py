@@ -28,6 +28,7 @@ for _sp in (str(_HERE), str(_REPO_SCRIPTS)):
         sys.path.insert(0, _sp)
 
 import latex_text  # noqa: E402
+import rds_domains  # noqa: E402
 import rds_paper_behavior  # noqa: E402
 import rds_paper_front_read  # noqa: E402
 
@@ -302,6 +303,10 @@ def check_narrative_texts(
         return {"errors": [], "warnings": [], "checked_files": len(file_texts)}
     raw_dis = conf.get("disable_narrative_checks")
     disabled = {str(x).strip().lower() for x in raw_dis if isinstance(x, str) and str(x).strip()} if isinstance(raw_dis, list) else set()
+    dom = rds_domains.normalize_domain(conf.get("domain"))
+    raw_en = conf.get("narrative_checks_enable")
+    force_on = {str(x).strip().lower() for x in raw_en if isinstance(x, str) and str(x).strip()} if isinstance(raw_en, list) else set()
+    disabled |= {c for c in rds_domains.paper_gate_exempt_checks(dom) if c not in force_on}
     allow = {str(x).strip().lower() for x in (conf.get("narrative_checks_allow") or []) if isinstance(x, str) and str(x).strip()}
     errors, warnings = [], []
     def _emit(bucket: list[str], code: str, msg: str) -> None:

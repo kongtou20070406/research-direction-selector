@@ -385,6 +385,7 @@ def _check_patterns_on_text(
     return hits
 
 
+sys.modules.setdefault("rds_issue_ledger", sys.modules[__name__])
 from rds_issue_reconcile import (  # noqa: E402, F401
     _upsert_family_issue,
     check_ledger_deterministic,

@@ -957,7 +957,7 @@ def test_v970_charter_caps_docs_version_and_zero_private_leaks() -> None:
 
     m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
     m_mcp = re.search(r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"', (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"))
-    assert m_py and m_mcp and m_py.group(1) == "9.7.4" and m_mcp.group(1) == "9.7.4"
+    assert m_py and m_mcp and m_py.group(1) == "9.8.0" and m_mcp.group(1) == "9.8.0"
 
     sk_txt, wc_txt = skill_md.read_text(encoding="utf-8-sig"), craft_md.read_text(encoding="utf-8-sig")
     mg_txt = (ROOT / "skills" / "paper-write" / "references" / "method-story-guide.md").read_text(encoding="utf-8-sig")

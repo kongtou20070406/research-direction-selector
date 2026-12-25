@@ -27,6 +27,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_domains  # noqa: E402
 import rds_frontier  # noqa: E402
 import rds_fs_util  # noqa: E402
 import rds_hook_signals  # noqa: E402
@@ -55,12 +56,15 @@ _TRIGGER_RE = re.compile(
     r"研究.{0,22}(?:影响|机制|效应|边界|原理|泛化|校准|关系)|探讨.{0,14}(?:机制|影响|边界)|"
     r"学界|前沿|最新进展|闭门造车|先例|撞车|有没有人做过|查文献|找研究|找缺口|邻近领域|流形学习|表征学习|站在.{0,4}肩膀|借鉴|参考.{0,4}论文|"
     r"原创|原创贡献|相关工作|强基线|顶会|大发现|碎片|融合|升维|"
-    r"\b(?:new\s+(?:architecture|mechanism|loss|method|framework)|"
+    r"新定理|猜想|反例|证明思路|下界|上界|系统瓶颈|调度算法|尾延迟|编译器优化|"
+    r"\b(?:new\s+(?:architecture|mechanism|loss|method|framework|theorem|conjecture|bound|scheduler|allocator)|"
     r"propose\s+(?:a|an|our)|study\s+how|investigate\s+(?:how|whether)|how\s+does\b.{1,40}\baffect|state\s+of\s+the\s+art|\bsota\b|prior\s+art|"
     r"recent\s+papers?|related\s+work|literature|novelty|originality|"
     r"build\s+on|combine\s+with|push\s+further|bottleneck|pivot|stuck|unifying|"
+    r"(?:lower|upper)\s+bound|counterexample|tail\s+latency|compiler\s+pass|"
     r"(?:strong|missing|compare|beat|must-cite)\s+baselines?|"
-    r"(?:iclr|icml|neurips|acl|emnlp|cvpr)\s+(?:202\d|papers?|baselines?|prior|work|submission|review))\b"
+    r"(?:iclr|icml|neurips|acl|emnlp|cvpr|osdi|sosp|asplos|mlsys|vldb|stoc|focs)\s+"
+    r"(?:202\d|papers?|baselines?|prior|work|submission|review))\b"
     r")",
     re.I,
 )
@@ -84,8 +88,11 @@ _SOFT_STYLE_META_SKIP_RE = re.compile(
 )
 _SCI_RESEARCH_OBJECT_RE = re.compile(
     r"(?:\b(?:transformer|llm|calibration|world\s+model|loss\s+function|gradient|manifold|generalization|"
-    r"ablation|benchmark|theorem|convergence|optimizer|encoder|decoder|latent|ood)\b|"
-    r"校准|损失函数|梯度|流形|泛化|消融|收敛|优化器|表征|世界模型|分布外)",
+    r"ablation|benchmark|theorem|lemma|proof|conjecture|counterexample|complexity|bounds?|convergence|"
+    r"optimizer|encoder|decoder|latent|ood|kernel|compiler|scheduler|allocator|latency|throughput|"
+    r"concurrency|distributed|cache|memory|syscall|consensus)\b|"
+    r"校准|损失函数|梯度|流形|泛化|消融|收敛|优化器|表征|世界模型|分布外|"
+    r"定理|引理|证明|猜想|反例|复杂度|上下界|内核|编译器|调度器|分配器|延迟|吞吐|并发|分布式|缓存|一致性)",
     re.I,
 )
 
@@ -233,15 +240,18 @@ def _expand_queries(
     target: dict[str, str],
     *,
     root: Path,
+    domain: str = "ml",
     caller: Callable[..., tuple[str, str]] | None = None,
 ) -> tuple[list[str], str]:
     """Step 1: Translate internal jargon into 2-3 cross-subfield academic search queries."""
     if target.get("transport") == "deterministic" and caller is None:
         return _fallback_queries(query, ctx), ""
+    dom_label = rds_domains.get_domain_pack(domain)["label"]
     prompt = (
         "Translate this research question/bottleneck into 3 concise English academic search queries "
         "(2-4 keywords each, optimized for arXiv/OpenAlex/Semantic Scholar boolean AND matching). "
         "Include adjacent subfields that may have studied the same structural problem under different names.\n"
+        f"Research Domain: {dom_label} ({domain})\n"
         f"Question/Mechanism: {query[:600]}\n"
         + (f"Project Context:\n{ctx[:900]}\n" if ctx else "")
         + 'Output ONLY JSON: {"queries": ["query 1", "query 2", "query 3"]}'
@@ -309,9 +319,15 @@ def align_frontier(
     fetcher: Callable[..., dict[str, Any]] | None = None,
     caller: Callable[..., tuple[str, str]] | None = None,
     allow_network: bool = True,
+    domain: str | None = None,
 ) -> dict[str, Any]:
     """Run 3-step grounded External Frontier Alignment and persist `.rds/frontier_align_latest.json`."""
     root = (project_root or Path.cwd()).resolve()
+    eff_domain = (
+        rds_domains.normalize_domain(domain)
+        if domain
+        else rds_domains.resolve_project_domain(root)
+    )
     prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
     fw = _fw()
     target = fw.resolve_worker_target(model=model, profile=prof, allow_network=allow_network)
@@ -321,7 +337,7 @@ def align_frontier(
         fw._write_json(st_path, {"kind": "align", "status": "running", "pid": os.getpid(), "started_at": now_iso, "query": query[:200], "model": target["model"]})
 
     ctx = fw._read_project_context(root)
-    expanded_queries, expand_err = _expand_queries(query, ctx, target, root=root, caller=caller)
+    expanded_queries, expand_err = _expand_queries(query, ctx, target, root=root, domain=eff_domain, caller=caller)
     max_cap = max(0, int(max_papers))
     per_q = max(1, min(8, max_cap)) if max_cap > 0 else 0
     by_id: dict[str, dict[str, Any]] = {}
@@ -384,11 +400,13 @@ def align_frontier(
                     _add_candidate(item, eq)
                     if len(by_id) >= max_cap:
                         break
-        if len(by_id) < min(3, max_cap) and expanded_queries:
+        if (len(by_id) < min(3, max_cap) or (eff_domain != "ml" and len(by_id) < max_cap)) and expanded_queries:
             try:
-                pack = rds_frontier.scan_external_frontier(expanded_queries[0], days=days, max_papers=per_q, project_root=root)
+                pack = rds_frontier.scan_external_frontier(
+                    expanded_queries[0], days=days, max_papers=per_q, project_root=root, domain=eff_domain,
+                )
                 for item in _pack_items(pack):
-                    _add_candidate(item, expanded_queries[0])
+                    _add_candidate(item, expanded_queries[0], default_src=str(item.get("source") or "openalex"))
             except Exception:
                 pass
 
@@ -462,13 +480,28 @@ def align_frontier(
             rejected_pre: list[str] = []
 
             def _sanitize_text_ids(txt: str) -> str:
-                def _rep(m: re.Match[str]) -> str:
+                raw_t = txt or ""
+                doi_spans = [m.span() for m in rds_frontier._DOI_RE.finditer(raw_t)]
+
+                def _rep_ax(m: re.Match[str]) -> str:
+                    if any(a <= m.start() < b for a, b in doi_spans) and "arxiv" not in m.group(0).lower():
+                        return m.group(0)
                     nid = f"arxiv:{m.group(1)}"
                     if nid not in by_id:
                         rejected_pre.append(nid)
                         return "[unverified-ref]"
                     return m.group(0)
-                return rds_frontier._ARXIV_ID_RE.sub(_rep, txt or "")
+
+                def _rep_ext(m: re.Match[str]) -> str:
+                    nid = rds_frontier.normalize_paper_id(m.group(0))
+                    if nid and nid not in by_id:
+                        rejected_pre.append(nid)
+                        return "[unverified-ref]"
+                    return m.group(0)
+
+                out_s = rds_frontier._ARXIV_ID_RE.sub(_rep_ax, raw_t)
+                out_s = rds_frontier._DOI_RE.sub(_rep_ext, out_s)
+                return rds_frontier._OPENALEX_ID_RE.sub(_rep_ext, out_s)
 
             verified_weaks: list[dict[str, str]] = []
             for w in weak_raw[:5]:
@@ -582,6 +615,7 @@ def align_frontier(
     align_id = hashlib.sha256(f"{now_iso}:{query}:{len(candidates)}".encode("utf-8")).hexdigest()[:12]
     record = {
         "align_id": align_id,
+        "domain": eff_domain,
         "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
         "query": query[:300],
         "query_sig": hashlib.sha256(query.strip().lower().encode("utf-8")).hexdigest()[:16],
