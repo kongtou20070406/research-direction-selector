@@ -47,7 +47,7 @@ def main_frontier(argv: list[str] | None = None) -> int:
     p_scan.add_argument("--query", required=True)
     p_scan.add_argument("--days", type=int, default=90)
     p_scan.add_argument("--max-papers", type=int, default=10)
-    p_scan.add_argument("--domain", default="", help="Optional domain override (ml|math|systems|science|general)")
+    p_scan.add_argument("--toolkit", default="", help="Optional toolkit lens(es), e.g. math, systems, or math,systems")
     p_scan.add_argument("--root", type=Path, default=None)
     p_scan.add_argument("--json", action="store_true")
 
@@ -90,7 +90,7 @@ def main_frontier(argv: list[str] | None = None) -> int:
     p_align.add_argument("--latest", action="store_true", help="Print the latest saved alignment brief for this project")
     p_align.add_argument("--status", action="store_true", help="Check background alignment worker status")
     p_align.add_argument("--no-save", action="store_true", help="Do not auto-save newly discovered verified papers into frontier.jsonl")
-    p_align.add_argument("--domain", default="", help="Optional domain override (ml|math|systems|science|general)")
+    p_align.add_argument("--toolkit", default="", help="Optional toolkit lens(es), e.g. math, systems, or math,systems")
     p_align.add_argument("--dry-run", action="store_true")
     p_align.add_argument("--root", type=Path, default=None)
     p_align.add_argument("--json", action="store_true")
@@ -117,7 +117,7 @@ def main_frontier(argv: list[str] | None = None) -> int:
     if args.cmd == "scan":
         res = fr.scan_external_frontier(
             args.query, days=args.days, max_papers=args.max_papers,
-            project_root=args.root, domain=(args.domain or None),
+            project_root=args.root, toolkits=(args.toolkit or None),
         )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -220,7 +220,7 @@ def main_frontier(argv: list[str] | None = None) -> int:
             return 0
         rec = fa.align_frontier(
             args.query, project_root=root, days=args.days, max_papers=args.max_papers,
-            model=args.model, auto_save=not args.no_save, dry_run=args.dry_run, domain=(args.domain or None),
+            model=args.model, auto_save=not args.no_save, dry_run=args.dry_run, toolkits=(args.toolkit or None),
         )
         if args.json:
             print(json.dumps(rec, ensure_ascii=False, indent=2))

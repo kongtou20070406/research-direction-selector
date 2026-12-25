@@ -16,12 +16,11 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 LAYOUT_SCRIPTS = REPO_ROOT / "skills" / "latex-typeset" / "scripts"
-REPO_SCRIPTS = REPO_ROOT / "scripts"
-for _p in (str(HERE), str(LAYOUT_SCRIPTS), str(REPO_SCRIPTS)):
+for _p in (str(HERE), str(LAYOUT_SCRIPTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import latex_text, manuscript_formal, paper_narrative_checks, polish_diff, process_leak, rds_domains  # noqa: E402, E401
+import latex_text, manuscript_formal, paper_narrative_checks, polish_diff, process_leak  # noqa: E402, E401
 
 _LABEL_RE = re.compile(r"\\label\s*\{([^}]+)\}")
 _REF_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref|subref)\*?\s*\{([^}]+)\}")
@@ -143,16 +142,9 @@ def load_config(paper: Path, config_path: Path | None = None) -> dict:
     p = config_path or (paper / "paper_gate.json")
     if p.is_file():
         cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-        if isinstance(cfg, dict):
-            if not _cfg_main(cfg):
-                cfg["main"] = latex_text.default_main_tex(paper)
-            cfg["domain"] = rds_domains.resolve_project_domain(paper, gate_cfg=cfg)
+        if isinstance(cfg, dict) and not _cfg_main(cfg): cfg["main"] = latex_text.default_main_tex(paper)
         return cfg
-    return {
-        "main": latex_text.default_main_tex(paper),
-        "sources": ["*.tex", "sections*/*.tex"],
-        "domain": rds_domains.resolve_project_domain(paper),
-    }
+    return {"main": latex_text.default_main_tex(paper), "sources": ["*.tex", "sections*/*.tex"]}
 
 
 def _cfg_main(cfg: dict) -> str:

@@ -22,4 +22,4 @@ Define hypothesis, error regime, and falsification threshold before compute. Kee
 
 ## Read on Demand
 
-- [Taste](references/scientific-taste.md) · [Theory](references/theory-construction.md) · [Domains](references/domain-packs.md) · [Parallel](references/multi-agent-parallel-playbook.md) · [Handoff](references/handoff-archive.md) · [Verification](references/formal-verification-pyramid.md) · [Workflow](references/workflow-evolution-rules.md)
+- [Taste](references/scientific-taste.md) · [Theory](references/theory-construction.md) · [Systems](references/systems-toolkit.md) · [Parallel](references/multi-agent-parallel-playbook.md) · [Handoff](references/handoff-archive.md) · [Verification](references/formal-verification-pyramid.md) · [Workflow](references/workflow-evolution-rules.md)
