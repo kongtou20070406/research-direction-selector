@@ -411,8 +411,11 @@ def dispatch_worker(
         )
     elif sandbox == "read-only":
         browse_rule = (
-            "Execution discipline: if all required equations/data are already in the prompt, reason directly without browsing files; "
-            "if repo inspection is necessary, batch reads in <=3 targeted commands rather than serial file-by-file traversal.\n\n"
+            "Execution discipline (read-only analysis): NEVER create or modify any repository file. "
+            "If raw JSON/CSV/log files are large, run read-only inline Python (`PYTHONDONTWRITEBYTECODE=1` with `-B`) "
+            "via shell/bash to compute exact statistics and multi-variable correlations rather than guessing. "
+            f'To recall prior sessions, decisions, or dead ends, you may run `obelisk --search "<query>" --limit 5 --project-path "{repo}"` '
+            "via shell/bash when `obelisk` is installed. Otherwise keep repo inspection batched and concise.\n\n"
         )
     else:
         browse_rule = ""
@@ -446,6 +449,7 @@ def dispatch_worker(
         )
         win_kw = {"creationflags": rds_fs_util.WIN_NO_WINDOW} if os.name == "nt" else {}
         actual_model = eff_model
+        actual_backend = backend
         try:
             proc = rds_profile.run_agent_exec(
                 cmd, prompt=full_prompt, cwd=run_cwd, model=eff_model, effort=effort, sandbox=sandbox,
@@ -455,6 +459,7 @@ def dispatch_worker(
             )
             rc = proc.returncode
             actual_model = str(getattr(proc, "actual_model", "") or eff_model)
+            actual_backend = str(getattr(proc, "backend", "") or backend)
             reply = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
             raw_err = (proc.stderr or "").strip()
             err_lines = [ln for ln in raw_err.splitlines() if "WARN " not in ln]
@@ -552,7 +557,7 @@ def dispatch_worker(
     rds_frontier_align.record_offload_event(
         "dispatch_read_only" if sandbox == "read-only" else "dispatch_write",
         actual_model,
-        transport=backend,
+        transport=actual_backend,
         meta={"ok": ok, "requested_model": eff_model},
     )
     return result
