@@ -4,12 +4,12 @@ description: "Auto-route host subagents + multi-harness RDS coroutines with loss
 disable-model-invocation: true
 ---
 
-Trigger: the user says `swarm it` or `/swarm-it`. NEVER serialize solo or dump every agent onto a noisy broadcast board.
+Trigger: user says `swarm it`/`/swarm-it`, or lead autonomously hits `>=2` disjoint tracks, raw logs (`>3` files/`>50 KB`), or a 2-turn stall. Host `/swarm` stays user-invoked; CLI `rds swarm` and read-only `rds ask` need no permission. Never serialize solo or spam one board.
 
-1. **RLM recursive tree**: root coordinator -> bounded specialists -> recursive `rds swarm call` on hard subproblems (capped by `--max-depth`, `--token-budget`, and `--global-token-budget`). Use point-to-point `rds swarm a2a` instead of star-topology chatter.
-2. **Mix host subagents + multi-harness coroutines concurrently**:
+1. **RLM tree**: root -> bounded specialists -> recursive `rds swarm call` on hard subproblems (`--max-depth`, `--token-budget`, `--global-token-budget`); use `rds swarm a2a` over star chatter.
+2. **Mix host subagents + multi-harness CLI**:
    - **Host subagents**: low-latency read-only lookups or tight main-context subtasks.
-   - **`rds swarm` (`--harness auto`)**: joint `(harness, model)` routing from `quota_pools` + `rds ops probe-harnesses` (skips `UNAUTH`/`MISSING`, fails over on 401/429, locks homogeneous `n>1` batches to one pair).
-3. **Coroutine lifecycle (`spawn -> suspend -> resume`)**: pass `--suspend` (or `rds swarm call`) to persist `harness_session_id` at 0 idle tokens; wake via `rds swarm resume` or `--auto-rework N` on `verify_cmd` failure.
-4. **Lossless primary refs**: pass `--context-ref` (file:lines, raw receipt, git patch, `obelisk:<query>`). `gist` is dashboard preview only.
-5. **Headless guard & plain-language acceptance**: silently check `rds swarm health` between waves (reaps dead PIDs, flags stalled heartbeats, trips runaway spend), verify mutating branches via `--verify-cmd`, and surface one short plain-language card in chat only when blocked, near/over budget, or done.
+   - **`rds swarm --harness auto`**: joint `(harness, model)` routing from `quota_pools` + `rds ops probe-harnesses` (skips `UNAUTH`/`MISSING`, fails over on 401/429, locks `n>1` batches).
+3. **Coroutines (`spawn -> suspend -> resume`)**: `--suspend` (or `rds swarm call`) persists `harness_session_id` at 0 idle tokens; wake via `rds swarm resume` or `--auto-rework N` on `verify_cmd` failure.
+4. **Lossless refs**: pass `--context-ref` (`file:lines`, receipt, patch, `obelisk:<query>`). `gist` is preview only.
+5. **Headless guard & report**: check `rds swarm health` silently between waves, verify edits via `--verify-cmd`, and surface one short plain card only when blocked, near/over budget, or done.
