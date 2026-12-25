@@ -27,11 +27,11 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import rds_domains  # noqa: E402
 import rds_frontier  # noqa: E402
 import rds_fs_util  # noqa: E402
 import rds_hook_signals  # noqa: E402
 import rds_profile  # noqa: E402
+import rds_toolkits  # noqa: E402
 import rds_workspace  # noqa: E402
 
 
@@ -240,18 +240,18 @@ def _expand_queries(
     target: dict[str, str],
     *,
     root: Path,
-    domain: str = "ml",
+    toolkits: tuple[str, ...] = (),
     caller: Callable[..., tuple[str, str]] | None = None,
 ) -> tuple[list[str], str]:
     """Step 1: Translate internal jargon into 2-3 cross-subfield academic search queries."""
     if target.get("transport") == "deterministic" and caller is None:
         return _fallback_queries(query, ctx), ""
-    dom_label = rds_domains.get_domain_pack(domain)["label"]
+    lens_hint = rds_toolkits.format_toolkit_hint(toolkits)
     prompt = (
         "Translate this research question/bottleneck into 3 concise English academic search queries "
         "(2-4 keywords each, optimized for arXiv/OpenAlex/Semantic Scholar boolean AND matching). "
         "Include adjacent subfields that may have studied the same structural problem under different names.\n"
-        f"Research Domain: {dom_label} ({domain})\n"
+        f"Research Lens: {lens_hint}\n"
         f"Question/Mechanism: {query[:600]}\n"
         + (f"Project Context:\n{ctx[:900]}\n" if ctx else "")
         + 'Output ONLY JSON: {"queries": ["query 1", "query 2", "query 3"]}'
@@ -319,15 +319,11 @@ def align_frontier(
     fetcher: Callable[..., dict[str, Any]] | None = None,
     caller: Callable[..., tuple[str, str]] | None = None,
     allow_network: bool = True,
-    domain: str | None = None,
+    toolkits: str | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Run 3-step grounded External Frontier Alignment and persist `.rds/frontier_align_latest.json`."""
     root = (project_root or Path.cwd()).resolve()
-    eff_domain = (
-        rds_domains.normalize_domain(domain)
-        if domain
-        else rds_domains.resolve_project_domain(root)
-    )
+    eff_toolkits = rds_toolkits.normalize_toolkits(toolkits)
     prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
     fw = _fw()
     target = fw.resolve_worker_target(model=model, profile=prof, allow_network=allow_network)
@@ -337,7 +333,7 @@ def align_frontier(
         fw._write_json(st_path, {"kind": "align", "status": "running", "pid": os.getpid(), "started_at": now_iso, "query": query[:200], "model": target["model"]})
 
     ctx = fw._read_project_context(root)
-    expanded_queries, expand_err = _expand_queries(query, ctx, target, root=root, domain=eff_domain, caller=caller)
+    expanded_queries, expand_err = _expand_queries(query, ctx, target, root=root, toolkits=eff_toolkits, caller=caller)
     max_cap = max(0, int(max_papers))
     per_q = max(1, min(8, max_cap)) if max_cap > 0 else 0
     by_id: dict[str, dict[str, Any]] = {}
@@ -400,10 +396,11 @@ def align_frontier(
                     _add_candidate(item, eq)
                     if len(by_id) >= max_cap:
                         break
-        if (len(by_id) < min(3, max_cap) or (eff_domain != "ml" and len(by_id) < max_cap)) and expanded_queries:
+        need_multi = len(by_id) < min(3, max_cap) or (bool(eff_toolkits) and len(by_id) < max_cap)
+        if need_multi and expanded_queries:
             try:
                 pack = rds_frontier.scan_external_frontier(
-                    expanded_queries[0], days=days, max_papers=per_q, project_root=root, domain=eff_domain,
+                    expanded_queries[0], days=days, max_papers=per_q, project_root=root, toolkits=eff_toolkits,
                 )
                 for item in _pack_items(pack):
                     _add_candidate(item, expanded_queries[0], default_src=str(item.get("source") or "openalex"))
@@ -615,7 +612,7 @@ def align_frontier(
     align_id = hashlib.sha256(f"{now_iso}:{query}:{len(candidates)}".encode("utf-8")).hexdigest()[:12]
     record = {
         "align_id": align_id,
-        "domain": eff_domain,
+        "toolkits": list(eff_toolkits),
         "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
         "query": query[:300],
         "query_sig": hashlib.sha256(query.strip().lower().encode("utf-8")).hexdigest()[:16],

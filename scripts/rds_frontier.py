@@ -30,12 +30,12 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_compute_leases as _cl  # noqa: E402
-import rds_domains  # noqa: E402
 import rds_freshness  # noqa: E402
 import rds_frontier_cli  # noqa: E402
 import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
+import rds_toolkits  # noqa: E402
 
 main_frontier = rds_frontier_cli.main_frontier
 main_timeline = rds_frontier_cli.main_timeline
@@ -428,7 +428,7 @@ def fetch_openalex_recent(
     *,
     days: int = 365,
     max_results: int = 10,
-    domain: str = "ml",
+    toolkits: str | list[str] | tuple[str, ...] | None = None,
     timeout: int = 20,
 ) -> list[dict[str, Any]]:
     """Zero-dependency stdlib OpenAlex REST API fallback for cross-disciplinary literature coverage."""
@@ -448,9 +448,10 @@ def fetch_openalex_recent(
         "select": "id,doi,title,publication_date,abstract_inverted_index,primary_location,ids",
     })
     url = f"https://api.openalex.org/works?{params}"
+    tk_tag = "+".join(rds_toolkits.normalize_toolkits(toolkits)) or "cross"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": f"rds-frontier/9.8 ({rds_domains.normalize_domain(domain)})"},
+        headers={"User-Agent": f"rds-frontier/9.8 ({tk_tag})"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -503,14 +504,10 @@ def scan_external_frontier(
     project_root: Path | None = None,
     profile: dict[str, Any] | None = None,
     fetcher: Any = None,
-    domain: str | None = None,
+    toolkits: str | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Scan external literature (paper_search or stdlib arXiv+OpenAlex) and dedup against frontier.jsonl."""
-    eff_domain = (
-        rds_domains.normalize_domain(domain)
-        if domain
-        else rds_domains.resolve_project_domain(project_root)
-    )
+    eff_toolkits = rds_toolkits.normalize_toolkits(toolkits)
     known = load_frontier(project_root, profile=profile)
     known_keys = {normalize_paper_id(str(r.get("id") or r.get("url") or r.get("title") or "")) for r in known}
     today = _dt.date.today()
@@ -548,7 +545,7 @@ def scan_external_frontier(
             import urllib.error
             import xml.etree.ElementTree as ET
 
-            src_order = rds_domains.get_domain_pack(eff_domain)["literature_sources"]
+            src_order = rds_toolkits.literature_source_order(eff_toolkits)
             used_srcs: list[str] = []
             errs: list[str] = []
             merged: list[dict[str, Any]] = []
@@ -557,7 +554,7 @@ def scan_external_frontier(
                     if src == "arxiv":
                         got = fetch_arxiv_recent(query, days=days, max_results=max_papers)
                     else:
-                        got = fetch_openalex_recent(query, days=days, max_results=max_papers, domain=eff_domain)
+                        got = fetch_openalex_recent(query, days=days, max_results=max_papers, toolkits=eff_toolkits)
                     if got:
                         used_srcs.append(src)
                         merged.extend(got)
@@ -592,7 +589,7 @@ def scan_external_frontier(
 
     return {
         "query": query,
-        "domain": eff_domain,
+        "toolkits": list(eff_toolkits),
         "days": days,
         "backend": backend,
         "error": error,

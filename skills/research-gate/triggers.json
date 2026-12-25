@@ -75,6 +75,19 @@
       "ref": "references/theory-construction.md#1-anchor-on-one-hard-nail-and-minimal-counterexamples",
       "then": "State the open problem, falsifiable claim, and non-claim scope. Hunt minimal counterexamples and hidden assumptions before long proofs; check prior art; use Lean or empirical probes when relevant.",
       "cooldown_turns": 4
+    },
+    {
+      "id": "systems",
+      "label": "systems & hardware infrastructure toolkit",
+      "require_skill": true,
+      "keywords": [
+        "\\b(?:roofline|proofline|tail\\s+latency|p99\\s+latency|kernel\\s+(?:fusion|launch|optimization)|cuda\\s+kernel|triton\\s+kernel|memory\\s+allocator|compiler\\s+pass)\\b",
+        "(?:系统|硬件|显存|带宽|内核|调度器|分配器|编译器).{0,6}(?:瓶颈|优化|剖析|基准|预言机|对拍)",
+        "(?:融合|自定义|手写)算子|尾延迟"
+      ],
+      "ref": "references/systems-toolkit.md#1-correctness-oracle-and-bottleneck-first",
+      "then": "Define a deterministic correctness oracle and check Roofline/Proofline (<=3x floor) before optimizing kernels/schedulers; report p50/p95/p99 tail latency, peak memory, and failure/threat regimes.",
+      "cooldown_turns": 4
     }
   ]
 }

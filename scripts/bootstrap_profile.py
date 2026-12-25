@@ -18,7 +18,6 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import rds_domains  # noqa: E402
 import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
@@ -253,7 +252,6 @@ def init_project(
     *,
     name: str,
     mode: str,
-    domain: str = "ml",
     vault: Path | None = None,
     role: str = "research",
     paper_dir: Path | None = None,
@@ -266,7 +264,6 @@ def init_project(
         raise ValueError(f"unsupported mode: {mode}")
     if role not in ("research", "tool"):
         raise ValueError(f"unsupported role: {role}")
-    dom = rds_domains.normalize_domain(domain, strict=True)
     proj = project_dir.resolve()
     proj.mkdir(parents=True, exist_ok=True)
 
@@ -284,9 +281,24 @@ def init_project(
         if local_kb.is_file():
             k_paths.append(local_kb.as_posix())
 
+    checklists = {
+        "probe": "- 灵感探针：用最简可复现实验、小反例或预言机基准快速验证关键假说，只报告实际跑过的结果。",
+        "paper": "- 专题成文：正文与视觉由主模型负责；日常 arXiv 出 PDF，用 % gate-sorry/TBD 记清待补数，定稿前清零。",
+        "program": "- 长期科学探索：开干前定好可证伪假说、干净基线和判错线；探索与修错免卡，正负发现沉淀入知识库。",
+    }
     nb_path = proj / "NOTEBOOK.md"
     if not nb_path.exists():
-        nb_path.write_text(rds_domains.render_notebook_md(dom), encoding="utf-8")
+        nb_path.write_text(
+            "# Project Notebook\n\n"
+            "<!-- Keep <=40 lines; update in place rather than appending logs. -->\n\n"
+            "## Verified Core Mechanisms & Lemmas\n"
+            "- (Record ablation-verified mechanisms, proved invariants, and what breaks when removed.)\n\n"
+            "## Reusable Code, Formal & Eval Entrypoints\n"
+            "- (List canonical reference/, engine/, eval/, or proof/benchmark paths; reuse before writing new scripts.)\n\n"
+            "## Recent Probe Findings & Ruled-Out Pitfalls\n"
+            "- (Jot down uncarded probe numbers, counterexamples, and dead ends immediately.)\n",
+            encoding="utf-8",
+        )
 
     brief_path = proj / ".agents" / "brief.json"
     if not brief_path.is_file() or not brief_path.read_text(encoding="utf-8").strip():
@@ -294,10 +306,9 @@ def init_project(
         cfg: dict[str, Any] = {
             "project": name,
             "mode": mode,
-            "domain": dom,
             "notebook": "NOTEBOOK.md",
             "knowledge": k_paths,
-            "checklist": rds_domains.checklist_for(mode, dom),
+            "checklist": checklists[mode],
         }
         if memory_dir is not None:
             cfg["memory_dir"] = memory_dir.resolve().as_posix()
@@ -316,18 +327,17 @@ def init_project(
 
     if role == "research":
         starters = {
-            "GOAL.md": rds_domains.render_goal_md(name, mode, dom),
+            "GOAL.md": (
+                f"# {name} — Research Goal\n\n- Mode: `{mode}`\n- Core problem & falsifiable criterion:\n"
+                "  - (Define what counts as a real advance and what would falsify the current direction.)\n"
+            ),
             "BELIEFS.md": (
                 f"# {name} — Working Beliefs & Falsification Log\n\n"
                 "| ID | Claim | Status | Evidence / Falsifier |\n"
                 "|---|---|---|---|\n"
                 "| B1 | (State first testable assumption) | open | (Link probe or run) |\n"
             ),
-            "RESULTS.json": json.dumps(
-                {"project": name, "mode": mode, "domain": dom, "metrics": {}},
-                ensure_ascii=False,
-                indent=2,
-            ) + "\n",
+            "RESULTS.json": json.dumps({"project": name, "mode": mode, "metrics": {}}, ensure_ascii=False, indent=2) + "\n",
         }
         for fname, content in starters.items():
             fp = proj / fname
@@ -361,7 +371,7 @@ def init_project(
                 reg_issues.append(f"registry {reg_path} is corrupt or unreadable ({exc}); refused to overwrite")
         if reg is not None:
             entry = dict(reg.get(name, {})) if isinstance(reg.get(name), dict) else {}
-            entry.update({"role": role, "status": "active", "root": proj.as_posix(), "mode": mode, "domain": dom})
+            entry.update({"role": role, "status": "active", "root": proj.as_posix(), "mode": mode})
             if lib:
                 entry["library"] = lib
             pdir = paper_dir.resolve() if paper_dir is not None else (proj if (proj / "paper_gate.json").is_file() else None)
@@ -377,4 +387,4 @@ def init_project(
 
     ok, issues = _check_brief(proj, repo=repo)
     all_issues = [*issues, *reg_issues]
-    return {"ok": ok and not reg_issues, "issues": all_issues, "brief": brief_path, "registry": reg_path, "domain": dom}
+    return {"ok": ok and not reg_issues, "issues": all_issues, "brief": brief_path, "registry": reg_path}
