@@ -431,6 +431,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
 
     return {
         "project_root": str(root),
+        "domain": str(ws.get("domain") or "ml"),
         "paper_dir": str(pdir) if pdir else None,
         "surface": {
             "goal": goal,
@@ -488,6 +489,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(st, ensure_ascii=False, separators=(",", ":")))
         return 0
     print(f"Project : {Path(st['project_root']).name}")
+    if st.get("domain") and st["domain"] != "ml":
+        print(f"Domain  : {st['domain']}")
     if st["surface"]["goal"]:
         print(f"Goal    : {st['surface']['goal']}")
     if st["surface"]["beliefs"]:

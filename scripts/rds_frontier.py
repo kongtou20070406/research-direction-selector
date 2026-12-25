@@ -30,6 +30,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_compute_leases as _cl  # noqa: E402
+import rds_domains  # noqa: E402
 import rds_freshness  # noqa: E402
 import rds_frontier_cli  # noqa: E402
 import rds_fs_util  # noqa: E402
@@ -42,7 +43,9 @@ main_timeline = rds_frontier_cli.main_timeline
 VALID_IMPACTS = ("anchor", "threat", "dead_end", "reuse", "gap")
 VALID_KINDS = ("pivot", "result", "paper", "dead_end", "milestone")
 DEFAULT_STALE_DAYS = 14
-_ARXIV_ID_RE = re.compile(r"(?:arxiv[:/\s]*)?(\d{4}\.\d{4,5})(?:v\d+)?", re.I)
+_ARXIV_ID_RE = re.compile(r"(?:arxiv[:/\s]+)?(?<!\d)(\d{4}\.\d{4,5})(?:v\d+)?(?!\d)", re.I)
+_DOI_RE = re.compile(r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)(10\.\d{4,9}/[^\s,;\"'<>]+)", re.I)
+_OPENALEX_ID_RE = re.compile(r"(?:https?://openalex\.org/|openalex:\s*)(W\d{5,})\b", re.I)
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}")
 
 
@@ -50,8 +53,14 @@ def normalize_paper_id(raw: str) -> str:
     s = str(raw or "").strip()
     if not s:
         return ""
-    m = _ARXIV_ID_RE.search(s)
-    if m:
+    if "arxiv" in s.lower():
+        if m_ax := _ARXIV_ID_RE.search(s):
+            return f"arxiv:{m_ax.group(1)}"
+    if m_doi := _DOI_RE.search(s):
+        return f"doi:{m_doi.group(1).rstrip(').,;').lower()}"
+    if m_oa := _OPENALEX_ID_RE.search(s):
+        return f"openalex:{m_oa.group(1).lower()}"
+    if m := _ARXIV_ID_RE.search(s):
         return f"arxiv:{m.group(1)}"
     return re.sub(r"\s+", " ", s.lower())
 
@@ -393,6 +402,99 @@ def fetch_arxiv_recent(query: str, *, days: int = 90, max_results: int = 10, tim
     return papers
 
 
+def _reconstruct_openalex_abstract(inv_idx: Any, *, max_tokens: int = 500) -> str:
+    """Reconstruct plain abstract text from OpenAlex's `abstract_inverted_index`."""
+    if not isinstance(inv_idx, dict):
+        return ""
+    pairs: list[tuple[int, str]] = []
+    for word, positions in inv_idx.items():
+        if not isinstance(word, str) or not isinstance(positions, list):
+            continue
+        for pos in positions:
+            if isinstance(pos, int) and pos >= 0:
+                pairs.append((pos, word))
+                if len(pairs) >= max_tokens:
+                    break
+        if len(pairs) >= max_tokens:
+            break
+    if not pairs:
+        return ""
+    pairs.sort(key=lambda item: item[0])
+    return re.sub(r"\s+", " ", " ".join(w for _, w in pairs)).strip()[:800]
+
+
+def fetch_openalex_recent(
+    query: str,
+    *,
+    days: int = 365,
+    max_results: int = 10,
+    domain: str = "ml",
+    timeout: int = 20,
+) -> list[dict[str, Any]]:
+    """Zero-dependency stdlib OpenAlex REST API fallback for cross-disciplinary literature coverage."""
+    import urllib.parse
+    import urllib.request
+
+    cutoff_d = _dt.date.today() - _dt.timedelta(days=max(1, days))
+    q_clean = re.sub(r"\s+", " ", (query or "").strip())
+    if not q_clean:
+        return []
+    per_page = max(1, min(int(max_results), 25))
+    params = urllib.parse.urlencode({
+        "search": q_clean,
+        "filter": f"from_publication_date:{cutoff_d.isoformat()}",
+        "per-page": str(per_page),
+        "sort": "publication_date:desc",
+        "select": "id,doi,title,publication_date,abstract_inverted_index,primary_location,ids",
+    })
+    url = f"https://api.openalex.org/works?{params}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"rds-frontier/9.8 ({rds_domains.normalize_domain(domain)})"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    rows = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    papers: list[dict[str, Any]] = []
+    for w in rows:
+        if not isinstance(w, dict):
+            continue
+        title = re.sub(r"\s+", " ", str(w.get("title") or "").strip())
+        if not title:
+            continue
+        pub = str(w.get("publication_date") or "")[:10]
+        pub_d = _parse_date(pub)
+        if pub_d and pub_d < cutoff_d:
+            continue
+        ids_obj = w.get("ids") if isinstance(w.get("ids"), dict) else {}
+        ploc = w.get("primary_location") if isinstance(w.get("primary_location"), dict) else {}
+        src_obj = ploc.get("source") if isinstance(ploc.get("source"), dict) else {}
+        venue = str(src_obj.get("display_name") or "").strip()
+        landing = str(ploc.get("landing_page_url") or w.get("doi") or w.get("id") or "").strip()
+        arxiv_hint = str(ids_obj.get("arxiv") or (landing if "arxiv" in landing.lower() else ""))
+        if arxiv_hint and (m_ax := _ARXIV_ID_RE.search(arxiv_hint)):
+            pid = f"arXiv:{m_ax.group(1)}"
+        elif w.get("doi"):
+            pid = normalize_paper_id(str(w["doi"]))
+        else:
+            pid = normalize_paper_id(str(w.get("id") or ""))
+        if not pid:
+            continue
+        abst = _reconstruct_openalex_abstract(w.get("abstract_inverted_index"))
+        papers.append({
+            "id": pid,
+            "date": pub,
+            "title": title,
+            "url": landing,
+            "abstract": abst,
+            "venue": venue,
+            "source": "openalex",
+        })
+    return papers
+
+
 def scan_external_frontier(
     query: str,
     *,
@@ -401,8 +503,14 @@ def scan_external_frontier(
     project_root: Path | None = None,
     profile: dict[str, Any] | None = None,
     fetcher: Any = None,
+    domain: str | None = None,
 ) -> dict[str, Any]:
-    """Scan external literature (paper_search or stdlib arXiv) and deduplicate against known frontier.jsonl."""
+    """Scan external literature (paper_search or stdlib arXiv+OpenAlex) and dedup against frontier.jsonl."""
+    eff_domain = (
+        rds_domains.normalize_domain(domain)
+        if domain
+        else rds_domains.resolve_project_domain(project_root)
+    )
     known = load_frontier(project_root, profile=profile)
     known_keys = {normalize_paper_id(str(r.get("id") or r.get("url") or r.get("title") or "")) for r in known}
     today = _dt.date.today()
@@ -440,12 +548,27 @@ def scan_external_frontier(
             import urllib.error
             import xml.etree.ElementTree as ET
 
-            try:
-                papers = fetch_arxiv_recent(query, days=days, max_results=max_papers)
-                backend = "arxiv_stdlib"
+            src_order = rds_domains.get_domain_pack(eff_domain)["literature_sources"]
+            used_srcs: list[str] = []
+            errs: list[str] = []
+            merged: list[dict[str, Any]] = []
+            for src in src_order:
+                try:
+                    if src == "arxiv":
+                        got = fetch_arxiv_recent(query, days=days, max_results=max_papers)
+                    else:
+                        got = fetch_openalex_recent(query, days=days, max_results=max_papers, domain=eff_domain)
+                    if got:
+                        used_srcs.append(src)
+                        merged.extend(got)
+                except (OSError, ValueError, urllib.error.URLError, ET.ParseError) as exc:
+                    errs.append(f"{src}: {exc}")
+            if merged:
+                papers = merged
+                backend = f"{'+'.join(used_srcs)}_stdlib"
                 error = ""
-            except (OSError, urllib.error.URLError, ET.ParseError) as exc:
-                error = error or str(exc)
+            elif errs:
+                error = error or "; ".join(errs[:2])
 
     unseen: list[dict[str, Any]] = []
     seen_now: set[str] = set()
@@ -469,6 +592,7 @@ def scan_external_frontier(
 
     return {
         "query": query,
+        "domain": eff_domain,
         "days": days,
         "backend": backend,
         "error": error,

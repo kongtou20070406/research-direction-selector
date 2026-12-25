@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+import rds_domains  # noqa: E402
 import rds_fs_util  # noqa: E402
 
 _PROJECT_MARKERS = (".agents/brief.json", "GOAL.md", "program.json", "NOTEBOOK.md", "STATUS.md", ".git")
@@ -377,6 +378,7 @@ def discover_workspace(start: Path | None = None, *, include_git: bool = True) -
         "project_root": str(project_root),
         "project_name": str(brief.get("project") or brief.get("name") or project_root.name),
         "mode": str(brief.get("mode") or ("program" if prog_counts else ("paper" if paper_dir else "probe"))),
+        "domain": rds_domains.normalize_domain(brief.get("domain")),
         "focus": status_info["focus"] or str((brief.get("focus") or {}).get("note") if isinstance(brief.get("focus"), dict) else (brief.get("focus") or "")),
         "status_in_progress": status_info["in_progress"],
         "status_unbooked": status_info["unbooked"],

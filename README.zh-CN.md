@@ -79,7 +79,7 @@ cd research-direction-selector
 
 python scripts/bootstrap.py setup        # 识别后端、链接技能并安装全局 `~/.local/bin/rds`
 pip install -e ".[all]"                  # 可选：安装论文与形式化检查依赖
-rds init path/to/your-project --mode probe   # 模式：probe | paper | program
+rds init path/to/your-project --mode probe   # 模式：probe | paper | program；可选 --domain ml|math|systems|science|general
 rds doctor --env --no-tasks
 ```
 

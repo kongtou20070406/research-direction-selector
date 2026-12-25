@@ -609,6 +609,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--init-project", type=Path, help="onboard a project directory with zero glue scripts")
     ap.add_argument("--name", help="project name in Obsidian 项目.json")
     ap.add_argument("--mode", choices=("probe", "paper", "program"), default="paper")
+    ap.add_argument(
+        "--domain",
+        default="ml",
+        help="research domain pack: ml | math | systems (alias: infra) | science | general (default: ml)",
+    )
     ap.add_argument("--role", choices=("research", "tool"), default="research")
     ap.add_argument("--vault", type=Path, default=None, help="optional Obsidian/notes vault root")
     ap.add_argument("--paper-dir", type=Path, default=None)
@@ -636,12 +641,18 @@ def main(argv: list[str] | None = None) -> int:
         if vault is None and (configured := rds_profile.profile_str("vault", "").strip()):
             vault = Path(configured).expanduser()
         name = args.name or args.init_project.resolve().name
+        try:
+            dom = bootstrap_profile.rds_domains.normalize_domain(args.domain, strict=True)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         res = init_project(
-            args.init_project, name=name, mode=args.mode, vault=vault, role=args.role,
+            args.init_project, name=name, mode=args.mode, domain=dom, vault=vault, role=args.role,
             paper_dir=args.paper_dir, shared_repo=args.shared_repo, memory_dir=args.memory_dir,
         )
         scope = f"vault={vault}" if vault else "standalone (no vault)"
-        print(f"INIT_PROJECT {'OK' if res['ok'] else 'FAIL'} {name} ({args.mode}, {scope}) -> {res['brief']}")
+        dom_tag = f"/{dom}" if dom != "ml" else ""
+        print(f"INIT_PROJECT {'OK' if res['ok'] else 'FAIL'} {name} ({args.mode}{dom_tag}, {scope}) -> {res['brief']}")
         for issue in res["issues"]:
             print(f"  - {issue}")
         return 0 if res["ok"] else 1

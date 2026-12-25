@@ -79,7 +79,7 @@ cd research-direction-selector
 
 python scripts/bootstrap.py setup        # Detects backend, links skills, and installs global `~/.local/bin/rds`
 pip install -e ".[all]"                  # Optional: installs paper/formal Python extras
-rds init path/to/your-project --mode probe   # Modes: probe | paper | program
+rds init path/to/your-project --mode probe   # Modes: probe | paper | program; add --domain ml|math|systems|science|general
 rds doctor --env --no-tasks
 ```
 
