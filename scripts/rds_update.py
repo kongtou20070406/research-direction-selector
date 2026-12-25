@@ -28,6 +28,7 @@ for _p in (str(SCRIPTS_DIR), str(OPS_DIR)):
         sys.path.insert(0, _p)
 
 import ops_common  # noqa: E402
+import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import sync_skills  # noqa: E402
 
@@ -48,10 +49,7 @@ def load_companions_manifest(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
 
 
 def _parse_semver(raw: str) -> tuple[int, int, int] | None:
-    m = _VER_NUM_RE.search(str(raw or ""))
-    if not m:
-        return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    return rds_fs_util.parse_semver(raw, strict=True)
 
 
 def _version_meets_min(actual: str, minimum: str) -> bool | None:
@@ -279,13 +277,18 @@ def sync_companion_skills(
 
 
 def _probe_self(
-    repo_root: Path, *, online: bool, manifest: dict[str, Any], runner=subprocess.run
+    repo_root: Path,
+    *,
+    online: bool,
+    manifest: dict[str, Any],
+    profile: dict[str, Any] | None = None,
+    runner=subprocess.run,
 ) -> dict[str, Any]:
     self_spec = manifest.get("self") or {}
     branch = str(self_spec.get("branch") or "main")
     git_st = _git_info(repo_root, online=online, branch=branch, runner=runner)
     ver = _read_pyproject_version(repo_root)
-    upg = rds_profile.check_upgrade_reinit()
+    upg = rds_profile.check_upgrade_reinit(profile=profile, current_version=(ver or None))
     status = "up_to_date"
     if git_st["dirty"]:
         status = "dirty_blocked"
@@ -405,7 +408,7 @@ def check_updates(
     wanted = {x.strip().lower() for x in (only or []) if x.strip()}
     components: list[dict[str, Any]] = []
     if not wanted or "rds" in wanted:
-        components.append(_probe_self(repo_root, online=online, manifest=manifest, runner=runner))
+        components.append(_probe_self(repo_root, online=online, manifest=manifest, profile=prof, runner=runner))
     for name, spec in (manifest.get("companions") or {}).items():
         if wanted and name.lower() not in wanted:
             continue
@@ -473,6 +476,18 @@ def apply_updates(
                 any_fail = True
                 continue
             branch = str((manifest.get("self") or {}).get("branch") or git_st.get("branch") or "main")
+            cur_branch = str(git_st.get("branch") or "").strip()
+            if cur_branch and cur_branch != branch:
+                actions.append(
+                    {
+                        "name": name,
+                        "ok": False,
+                        "action": "skipped_wrong_branch",
+                        "detail": f"checked out on {cur_branch!r}, expected {branch!r}; switch branch before updating",
+                    }
+                )
+                any_fail = True
+                continue
             if dry_run:
                 actions.append({"name": name, "ok": True, "action": "would_pull_and_sync", "branch": branch})
                 continue
@@ -483,7 +498,8 @@ def apply_updates(
                 any_fail = True
                 continue
             sync_skills.sync_copies(repo=repo_root, home=home)
-            sync_skills.auto_upgrade_local_profile()
+            sync_skills.sync_commands_cli(repo=repo_root, home=home)
+            sync_skills.auto_upgrade_local_profile(repo=repo_root)
             actions.append({"name": name, "ok": True, "action": "updated_and_synced", "branch": branch})
             continue
 

@@ -5,10 +5,8 @@ from __future__ import annotations
 import json
 import math
 import os
-import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +17,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import rds_compute_leases  # noqa: E402
+import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 
@@ -145,7 +144,10 @@ def merge_context_refs(
     overflow_index_path: Path | None = None,
 ) -> list[dict[str, str]]:
     """Merge refs losslessly; if total exceeds `max_items`, persist full list to `overflow_index_path` with pointer."""
-    raw = [*normalize_context_refs_checked(existing, max_items=10_000)["refs"], *normalize_context_refs_checked(incoming, max_items=10_000)["refs"]]
+    raw = [
+        *normalize_context_refs_checked(existing, max_items=10_000)["refs"],
+        *normalize_context_refs_checked(incoming, max_items=10_000)["refs"],
+    ]
     chk = normalize_context_refs_checked(raw, max_items=max_items)
     if not chk["truncated"]:
         return chk["refs"]
@@ -220,26 +222,7 @@ def kill_process_tree(
         if runner is not None:
             runner(pid)
             continue
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True, stdin=subprocess.DEVNULL, shell=False,
-                creationflags=_WIN_NO_WINDOW, timeout=10, check=False,
-            )
-            time.sleep(0.05)
-        else:
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.killpg(pid, sig)
-                except ProcessLookupError:
-                    break
-                except OSError:
-                    try:
-                        os.kill(pid, sig)
-                    except OSError:
-                        break
-                if sig == signal.SIGTERM:
-                    time.sleep(0.2)
+        rds_fs_util.kill_pid_tree(pid, sigkill_only=False, wait_sigterm=0.2, timeout=10.0)
     if pid_alive_fn is not None:
         still_alive = [pid for pid in attempted if pid_alive_fn(pid)]
     elif runner is not None:
@@ -339,7 +322,8 @@ def build_worker_prompt(
     parts.append(
         f"## Swarm Coroutine Assignment\n"
         f"- Swarm: {swarm['title']} ({swarm['swarm_id']})\n"
-        f"- Worker: {worker['worker_name']} (harness={harness}, wave={worker['wave']}, depth={depth}/{max_depth}, parent_call={parent_call}, workspace={worker['workspace_mode']})\n"
+        f"- Worker: {worker['worker_name']} (harness={harness}, wave={worker['wave']}, "
+        f"depth={depth}/{max_depth}, parent_call={parent_call}, workspace={worker['workspace_mode']})\n"
         f"- Budget: tokens_used={used}/{budget if budget > 0 else 'unlimited'}\n"
         f"- Workdir: {worker['workdir']}"
     )

@@ -5,10 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from _gate_io import is_truthy_flag as _is_truthy  # noqa: E402
 
 
 _RETURN_EXCLUDED_ROLES = frozenset({
@@ -26,16 +32,6 @@ _CHALLENGER_ROLES = frozenset({
 _ENG_FAIL_STATUSES = frozenset({
     "oom", "error", "timeout", "aborted", "crashed", "diverged", "failed_infra", "infra_error",
 })
-
-
-def _is_truthy(val: object) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return val != 0
-    if isinstance(val, str):
-        return val.strip().lower() not in ("", "0", "false", "no", "none", "null")
-    return bool(val)
 
 
 def _explicit_family(row: dict) -> str:
@@ -171,10 +167,11 @@ def detect_comfort_zone_boomerang(
     span = max(f_vals) - min(f_vals)
     if not math.isfinite(span) or span >= min_gain:
         return empty
-    if all(a < b for a, b in zip(f_vals, f_vals[1:])):
-        return empty
     direction = str(latest.get("direction") or latest.get("metric_direction") or "").strip().lower()
-    if direction in ("down", "lower", "min", "minimize", "↓") and all(a > b for a, b in zip(f_vals, f_vals[1:])):
+    if direction in ("down", "lower", "min", "minimize", "↓"):
+        if all(a > b for a, b in zip(f_vals, f_vals[1:])):
+            return empty
+    elif all(a < b for a, b in zip(f_vals, f_vals[1:])):
         return empty
 
     first_f_idx = next((i for i, r in enumerate(recent) if _explicit_family(r) == fam_f), len(recent))
@@ -221,7 +218,7 @@ def check_stall_history(
 ) -> dict:
     """Flag >=window consecutive runs in the same method family with sub-threshold metric gain, plus independent boomerang advisory."""
     events = [r for r in rows if isinstance(r, dict)]
-    valid = [r for r in events if r.get("metric") is not None]
+    valid = [(r, v) for r in events if (v := _finite_metric(r)) is not None]
     boom = detect_comfort_zone_boomerang(events, window=window, min_gain=min_gain, lookback=lookback)
 
     consecutive_stall = False
@@ -230,22 +227,14 @@ def check_stall_history(
     stall_run: list[str] = []
     if len(valid) >= window:
         tail = valid[-window:]
-        fams = {str(r.get("family") or r.get("method") or "default") for r in tail}
+        fams = {str(r.get("family") or r.get("method") or "default") for r, _ in tail}
         if len(fams) == 1:
-            vals: list[float] = []
-            ok_vals = True
-            for r in tail:
-                try:
-                    vals.append(float(r["metric"]))
-                except (TypeError, ValueError):
-                    ok_vals = False
-                    break
-            if ok_vals:
-                span = max(vals) - min(vals)
-                consecutive_stall = math.isfinite(span) and span < min_gain
-                stall_fam = next(iter(fams))
-                stall_span = round(span, 6)
-                stall_run = [str(r.get("id") or r.get("card") or i) for i, r in enumerate(tail)]
+            vals = [v for _, v in tail]
+            span = max(vals) - min(vals)
+            consecutive_stall = math.isfinite(span) and span < min_gain
+            stall_fam = next(iter(fams))
+            stall_span = round(span, 6)
+            stall_run = [str(r.get("id") or r.get("card") or i) for i, (r, _) in enumerate(tail)]
 
     is_boom = bool(boom.get("boomerang"))
     pattern = "comfort_zone_boomerang" if is_boom else ("consecutive_stall" if consecutive_stall else "")
@@ -283,6 +272,39 @@ def check_table_plan(plan_path: Path, *, required_dtype: str = "") -> dict:
     return {"ok": not errors, "seeds": seeds, "precision": dtype, "errors": errors}
 
 
+def _precision_matches(declared: str, required: str) -> bool:
+    """Match required precision token cleanly (rejects substring hits like 'fp32' inside 'not_fp32')."""
+    req = required.strip().lower()
+    if not req:
+        return True
+    toks = [t for t in re.split(r"[,/+;|&\s]+", declared.strip().lower()) if t]
+    for idx, tok in enumerate(toks):
+        if tok == req and (idx == 0 or toks[idx - 1] not in ("not", "no", "non")):
+            return True
+    return False
+
+
+def _extract_seed_count(spec: dict, tables: list[dict]) -> int:
+    def _pick(obj: dict):
+        if "seeds" in obj and obj["seeds"] is not None:
+            return obj["seeds"]
+        if "n_seeds" in obj and obj["n_seeds"] is not None:
+            return obj["n_seeds"]
+        return None
+
+    seeds = _pick(spec)
+    if seeds is None:
+        for t in tables:
+            if isinstance(t, dict) and (cand := _pick(t)) is not None:
+                seeds = cand
+                break
+    if isinstance(seeds, list):
+        return len(seeds)
+    if isinstance(seeds, int) and not isinstance(seeds, bool):
+        return int(seeds)
+    return 0
+
+
 def check_stage2_table_plan(
     plan_path: Path | None, *, stage: str = "stage2", mode: str | None = None, repo_root: Path | None = None,
     require_json: bool = False, dtype: str | None = None, min_seeds: int | None = None, rl_mode: bool = False,
@@ -293,14 +315,22 @@ def check_stage2_table_plan(
         return {"ok": True, "exempt": True, "missing": [], "action": "OK"}
     cand = Path(plan_path) if plan_path is not None else None
     if cand is None and repo_root is not None:
-        cands = ("TABLE_PLAN.json", "docs/table_plan.json") if require_json else ("TABLE_PLAN.json", "docs/table_plan.json", "TABLE_PLAN.md", "docs/table_plan.md")
+        cands = (
+            ("TABLE_PLAN.json", "docs/table_plan.json")
+            if require_json
+            else ("TABLE_PLAN.json", "docs/table_plan.json", "TABLE_PLAN.md", "docs/table_plan.md")
+        )
         for rel in cands:
             p = Path(repo_root) / rel
             if p.is_file():
                 cand = p
                 break
     if cand is None or not cand.is_file():
-        return {"ok": False, "missing": ["table_plan_file"], "action": "Create TABLE_PLAN.json (or TABLE_PLAN.md) locking baselines, metric direction, seeds, and precision."}
+        return {
+            "ok": False,
+            "missing": ["table_plan_file"],
+            "action": "Create TABLE_PLAN.json (or TABLE_PLAN.md) locking baselines, metric direction, seeds, and precision.",
+        }
     if require_json and cand.suffix.lower() != ".json":
         return {"ok": False, "missing": ["typed_json_plan_required"], "action": "Use typed TABLE_PLAN.json."}
     if cand.suffix.lower() == ".json":
@@ -314,9 +344,17 @@ def check_stage2_table_plan(
         else:
             tables = spec.get("tables") if isinstance(spec.get("tables"), list) else [spec]
             has_methods = any(t.get("methods") or t.get("baselines") for t in tables if isinstance(t, dict))
-            has_prec = any(t.get("precision") or t.get("dtype") for t in tables if isinstance(t, dict)) or bool(spec.get("precision") or spec.get("dtype"))
-            seeds = spec.get("seeds") or spec.get("n_seeds") or next((t.get("seeds") or t.get("n_seeds") for t in tables if isinstance(t, dict) and (t.get("seeds") or t.get("n_seeds"))), None)
-            n_seeds = len(seeds) if isinstance(seeds, list) else (int(seeds) if isinstance(seeds, int) else 0)
+            table_prec = next(
+                (
+                    str(t.get("precision") or t.get("dtype") or "").strip()
+                    for t in tables
+                    if isinstance(t, dict) and (t.get("precision") or t.get("dtype"))
+                ),
+                "",
+            )
+            declared = str(spec.get("precision") or spec.get("dtype") or table_prec).strip().lower()
+            has_prec = bool(declared)
+            n_seeds = _extract_seed_count(spec, tables)
             req_seeds = min_seeds if min_seeds is not None else 1
             if not has_methods:
                 missing.append("baselines")
@@ -324,11 +362,13 @@ def check_stage2_table_plan(
                 missing.append("precision")
             if n_seeds < req_seeds:
                 missing.append("seed_or_compute_protocol")
-            if dtype and has_prec:
-                declared = str(spec.get("precision") or spec.get("dtype") or next((t.get("precision") or t.get("dtype") for t in tables if isinstance(t, dict) and (t.get("precision") or t.get("dtype"))), "")).lower()
-                if declared and dtype.lower() not in declared:
-                    missing.append("precision_mismatch")
-        return {"ok": not missing, "missing": missing, "action": "OK" if not missing else f"Fix TABLE_PLAN.json: {', '.join(missing)}"}
+            if dtype and has_prec and not _precision_matches(declared, dtype):
+                missing.append("precision_mismatch")
+        return {
+            "ok": not missing,
+            "missing": missing,
+            "action": "OK" if not missing else f"Fix TABLE_PLAN.json: {', '.join(missing)}",
+        }
     txt = cand.read_text(encoding="utf-8-sig", errors="replace").lower()
     missing = []
     if not any(k in txt for k in ("baseline", "method", "基线", "方法")):
@@ -350,21 +390,42 @@ def probe_npz_shortcut(train_npz: Path, eval_npz: Path) -> dict:
         import numpy as np
     except ImportError:
         return {"ok": False, "errors": ["numpy required for --train/--eval .npz probe"]}
-    tr, ev = np.load(train_npz), np.load(eval_npz)
-    errors, warnings = [], []
-    key = "states" if "states" in tr and "states" in ev else (tr.files[0] if tr.files and tr.files[0] in ev else None)
-    if key is None:
-        return {"ok": False, "errors": ["no shared array key between train and eval .npz"]}
-    tr_a, ev_a = np.asarray(tr[key]), np.asarray(ev[key])
-    tr_hashes = {row.tobytes() for row in tr_a.reshape(len(tr_a), -1)}
-    ev_hashes = {row.tobytes() for row in ev_a.reshape(len(ev_a), -1)}
-    overlap = len(tr_hashes & ev_hashes)
-    if overlap > 0:
-        errors.append(f"Train/eval exact row leakage detected on `{key}`: {overlap} overlapping trajectory/sample(s)")
-    if "actions" in tr and "states" in tr and tr["actions"].ndim >= 2 and tr["states"].ndim >= 2:
-        a_std = float(np.std(tr["actions"]))
-        if a_std < 1e-6:
-            errors.append(f"Degenerate constant actions in train set (std={a_std:.3e})")
+    errors: list[str] = []
+    warnings: list[str] = []
+    with np.load(train_npz) as tr, np.load(eval_npz) as ev:
+        key = "states" if "states" in tr and "states" in ev else (tr.files[0] if tr.files and tr.files[0] in ev else None)
+        if key is None:
+            return {"ok": False, "errors": ["no shared array key between train and eval .npz"]}
+        tr_a, ev_a = np.asarray(tr[key]), np.asarray(ev[key])
+        if tr_a.ndim == 0 or ev_a.ndim == 0 or tr_a.shape[0] == 0 or ev_a.shape[0] == 0:
+            overlap = 0
+            warnings.append(f"Empty or scalar array on `{key}` (train={tuple(tr_a.shape)}, eval={tuple(ev_a.shape)})")
+        else:
+            tr_cmp, ev_cmp = tr_a, ev_a
+            if tr_a.dtype != ev_a.dtype:
+                if np.issubdtype(tr_a.dtype, np.floating) and np.issubdtype(ev_a.dtype, np.floating):
+                    narrow = np.float32 if np.float32 in (tr_a.dtype, ev_a.dtype) else np.float64
+                    tr_cmp = tr_a.astype(narrow, copy=False)
+                    ev_cmp = ev_a.astype(narrow, copy=False)
+                elif np.issubdtype(tr_a.dtype, np.number) and np.issubdtype(ev_a.dtype, np.number):
+                    common = np.result_type(tr_a.dtype, ev_a.dtype)
+                    tr_cmp = tr_a.astype(common, copy=False)
+                    ev_cmp = ev_a.astype(common, copy=False)
+            tr_flat = np.ascontiguousarray(tr_cmp).reshape(tr_cmp.shape[0], -1)
+            ev_flat = np.ascontiguousarray(ev_cmp).reshape(ev_cmp.shape[0], -1)
+            tr_hashes = {row.tobytes() for row in tr_flat}
+            ev_hashes = {row.tobytes() for row in ev_flat}
+            overlap = len(tr_hashes & ev_hashes)
+            if overlap > 0:
+                errors.append(
+                    f"Train/eval exact row leakage detected on `{key}`: {overlap} overlapping trajectory/sample(s)"
+                )
+        if "actions" in tr and "states" in tr:
+            act_a, st_a = np.asarray(tr["actions"]), np.asarray(tr["states"])
+            if act_a.ndim >= 2 and st_a.ndim >= 2 and act_a.size > 0:
+                a_std = float(np.std(act_a))
+                if a_std < 1e-6:
+                    errors.append(f"Degenerate constant actions in train set (std={a_std:.3e})")
     return {"ok": not errors, "key": key, "overlap": overlap, "errors": errors, "warnings": warnings}
 
 

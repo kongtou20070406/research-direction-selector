@@ -17,7 +17,7 @@ import rds_harness  # noqa: E402
 import rds_swarm  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "rds-swarm", "version": "9.7.3"}
+SERVER_INFO = {"name": "rds-swarm", "version": "9.7.4"}
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 
 _STR = {"type": "string"}
@@ -149,17 +149,35 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "swarm_board",
         "description": "Read cursor-paginated shared board posts for a swarm.",
-        "inputSchema": _schema(["swarm_id"], {"swarm_id": _STR, "after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "request_id": _STR, "project_root": _STR}),
+        "inputSchema": _schema(
+            ["swarm_id"],
+            {
+                "swarm_id": _STR,
+                "after": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "request_id": _STR,
+                "project_root": _STR,
+            },
+        ),
     },
     {
         "name": "swarm_post",
         "description": "Post a message to the swarm board; @mentioning a done or suspended worker wakes it once into waiting.",
-        "inputSchema": _schema(["swarm_id", "body"], {"swarm_id": _STR, "author": _STR, "body": _STR, "artifacts": _STRS, "request_id": _STR, "project_root": _STR}),
+        "inputSchema": _schema(
+            ["swarm_id", "body"],
+            {"swarm_id": _STR, "author": _STR, "body": _STR, "artifacts": _STRS, "request_id": _STR, "project_root": _STR},
+        ),
     },
     {
         "name": "swarm_prune",
         "description": "Terminate and prune a branch, recording an active tombstone (reason + evidence) injected into all future workers.",
-        "inputSchema": _schema(["swarm_id", "worker", "reason", "evidence"], {"swarm_id": _STR, "worker": _STR, "reason": _STR, "evidence": _STR, "do_not_retry": _BOOL, "cleanup": _BOOL, "request_id": _STR, "project_root": _STR}),
+        "inputSchema": _schema(
+            ["swarm_id", "worker", "reason", "evidence"],
+            {
+                "swarm_id": _STR, "worker": _STR, "reason": _STR, "evidence": _STR,
+                "do_not_retry": _BOOL, "cleanup": _BOOL, "request_id": _STR, "project_root": _STR,
+            },
+        ),
     },
     {
         "name": "swarm_kill",
@@ -320,9 +338,16 @@ def dispatch_tool(
     if cmd == "board":
         return rds_swarm.swarm_board(sid, after=args.get("after", 0), limit=args.get("limit", 50), project_root=args.get("project_root"), db_path=db_path)
     if cmd == "post":
-        return rds_swarm.swarm_post(sid, body=args["body"], author=args.get("author", "coordinator"), artifacts=args.get("artifacts"), project_root=args.get("project_root"), db_path=db_path, sync=sync, runner=runner)
+        return rds_swarm.swarm_post(
+            sid, body=args["body"], author=args.get("author", "coordinator"), artifacts=args.get("artifacts"),
+            project_root=args.get("project_root"), db_path=db_path, sync=sync, runner=runner,
+        )
     if cmd == "prune":
-        return rds_swarm.swarm_prune(sid, worker=args["worker"], reason=args["reason"], evidence=args["evidence"], do_not_retry=bool(args.get("do_not_retry", True)), cleanup=bool(args.get("cleanup", False)), project_root=args.get("project_root"), db_path=db_path)
+        return rds_swarm.swarm_prune(
+            sid, worker=args["worker"], reason=args["reason"], evidence=args["evidence"],
+            do_not_retry=bool(args.get("do_not_retry", True)), cleanup=bool(args.get("cleanup", False)),
+            project_root=args.get("project_root"), db_path=db_path,
+        )
     if cmd == "kill":
         return rds_swarm.swarm_kill(sid, worker=args["worker"], reason=args.get("reason", "killed"), project_root=args.get("project_root"), db_path=db_path)
     if cmd == "verify":
@@ -383,17 +408,35 @@ def _read_message(stream) -> tuple[dict[str, Any] | None, bool]:
     stripped = line.strip()
     if not stripped:
         return None, True
-    if stripped.lower().startswith(b"content-length:"):
-        length = int(stripped.split(b":", 1)[1].strip())
-        if length < 0 or length > MAX_MESSAGE_BYTES:
-            raise ValueError("invalid Content-Length")
-        while True:
-            hdr = stream.readline(8192)
-            if not hdr or hdr in (b"\r\n", b"\n"):
-                break
-        body = stream.read(length)
-        return (json.loads(body.decode("utf-8")) if body else None), True
-    return json.loads(stripped.decode("utf-8")), False
+    if stripped.startswith((b"{", b"[")) or b":" not in stripped:
+        return json.loads(stripped.decode("utf-8")), False
+
+    length: int | None = None
+    hdr_line = line
+    for _ in range(64):
+        s_hdr = hdr_line.strip()
+        if not s_hdr:
+            break
+        if b":" not in s_hdr:
+            raise ValueError("malformed MCP header line")
+        key, val = s_hdr.split(b":", 1)
+        if key.strip().lower() == b"content-length":
+            length = int(val.strip())
+        hdr_line = stream.readline(8192)
+        if not hdr_line or hdr_line in (b"\r\n", b"\n"):
+            break
+    if length is None or length < 0 or length > MAX_MESSAGE_BYTES:
+        raise ValueError("missing or invalid Content-Length")
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        part = stream.read(remaining)
+        if not part:
+            break
+        chunks.append(part)
+        remaining -= len(part)
+    body = b"".join(chunks)
+    return (json.loads(body.decode("utf-8")) if body else None), True
 
 
 def _write_message(stream, msg: dict[str, Any], *, framed: bool) -> None:

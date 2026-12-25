@@ -90,7 +90,6 @@ def decide_cancel_session_action(
         job_was_running,
         ops.not_(is_local),
         can_stop,
-        ops.or_(ops.not_(alive), is_windows),
     )
     return {
         "defer_signal": defer_signal,

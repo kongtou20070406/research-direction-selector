@@ -18,9 +18,11 @@ TEMPLATES_DIR = SCRIPTS_DIR.parent / "templates"
 _SVG_ROOT_RE = re.compile(r"<svg\b([^>]*)>(.*)</svg>", re.S | re.I)
 _VIEWBOX_RE = re.compile(r'viewBox="([^"]+)"', re.I)
 _ID_DECL_RE = re.compile(r'\bid="([^"]+)"')
+_ID_DECL_ANY_RE = re.compile(r"""\bid=(?:"([^"]+)"|'([^']+)')""")
 _TOKEN_PALETTE_RE = re.compile(r"\{\{PALETTE:([A-Za-z0-9_.-]+)\}\}")
 _TOKEN_PANEL_RE = re.compile(r"\{\{PANEL:([A-Za-z0-9_.-]+)\}\}")
-_DATA_MPL_DIV_RE = re.compile(r'(<div\b[^>]*\bdata-mpl="([A-Za-z0-9_.-]+)"[^>]*>)(.*?)(</div>)', re.S | re.I)
+_DATA_MPL_OPEN_RE = re.compile(r"""<div\b[^>]*\bdata-mpl=(?:"([A-Za-z0-9_.-]+)"|'([A-Za-z0-9_.-]+)')[^>]*>""", re.I)
+_DIV_TAG_RE = re.compile(r"<(/?)div(?:\s[^>]*|>)", re.I)
 
 
 _SIMPLE_NS_PREFIX_RE = re.compile(r"^(?:p|mpl)_[A-Za-z0-9]+$")
@@ -31,9 +33,16 @@ def _namespace_svg_ids(body: str, prefix: str) -> str:
     raw = prefix.strip() or "panel"
     enc = re.sub(r"[^A-Za-z0-9]", lambda m: "_u" if m.group(0) == "_" else f"_x{ord(m.group(0)):x}z", raw)
     simple_p = bool(_SIMPLE_NS_PREFIX_RE.fullmatch(raw))
-    for old_id in sorted(set(_ID_DECL_RE.findall(body)), key=len, reverse=True):
+    ids = {a or b for a, b in _ID_DECL_ANY_RE.findall(body) if (a or b)}
+    for old_id in sorted(ids, key=len, reverse=True):
         new_id = f"{raw}_{old_id}" if (simple_p and _SIMPLE_NS_ID_RE.fullmatch(old_id)) else f"{enc}__{old_id}"
-        body = body.replace(f'id="{old_id}"', f'id="{new_id}"').replace(f"url(#{old_id})", f"url(#{new_id})").replace(f'href="#{old_id}"', f'href="#{new_id}"').replace(f'xlink:href="#{old_id}"', f'xlink:href="#{new_id}"')
+        for old_tok, new_tok in (
+            (f'id="{old_id}"', f'id="{new_id}"'), (f"id='{old_id}'", f"id='{new_id}'"),
+            (f"url(#{old_id})", f"url(#{new_id})"), (f"url('#{old_id}')", f"url('#{new_id}')"), (f'url("#{old_id}")', f'url("#{new_id}")'),
+            (f'href="#{old_id}"', f'href="#{new_id}"'), (f"href='#{old_id}'", f"href='#{new_id}'"),
+            (f'xlink:href="#{old_id}"', f'xlink:href="#{new_id}"'), (f"xlink:href='#{old_id}'", f"xlink:href='#{new_id}'"),
+        ):
+            body = body.replace(old_tok, new_tok)
     return body
 
 
@@ -50,23 +59,46 @@ def figure_for_cell(cells_path: str | Path, cell_name: str, *, default_pt: tuple
 
 
 def _cells_converged(old: dict[str, list[float]], new: dict[str, list[float]], tol_pt: float = 1.0) -> bool:
-    return (not new) or (set(old.keys()) == set(new.keys()) and all(abs(float(old[k][0]) - float(new[k][0])) <= tol_pt and abs(float(old[k][1]) - float(new[k][1])) <= tol_pt for k in new))
+    if not new: return True
+    return set(old.keys()) == set(new.keys()) and all(
+        abs(float(old[k][0]) - float(new[k][0])) <= tol_pt and abs(float(old[k][1]) - float(new[k][1])) <= tol_pt for k in new
+    )
+
+
+def _find_matching_div_close(html: str, start_after_open: int) -> tuple[int, int] | None:
+    depth = 1
+    for tm in _DIV_TAG_RE.finditer(html, start_after_open):
+        tok = tm.group(0)
+        if tm.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                return tm.start(), tm.end()
+        elif not tok.rstrip().endswith("/>"):
+            depth += 1
+    return None
 
 
 def inline_data_mpl_divs(html: str, svg_dir: Path) -> tuple[str, int]:
-    """Inline `<svg>` from `svg_dir/<name>.svg` into matching `<div data-mpl="name">` slots."""
-    count = 0
-    def _sub(match: re.Match[str]) -> str:
-        nonlocal count
-        open_tag, name, _inner, close_tag = match.groups()
-        cand = svg_dir / f"{name}.svg"
-        if not cand.is_file() or not (m := _SVG_ROOT_RE.search(cand.read_text(encoding="utf-8-sig"))):
-            return match.group(0)
-        attrs, body = m.group(1), _namespace_svg_ids(m.group(2), f"mpl_{name}")
+    """Inline `<svg>` from `svg_dir/<name>.svg` into matching `<div data-mpl="name">` slots (balanced nested `<div>`)."""
+    out: list[str] = []
+    pos, count = 0, 0
+    while m := _DATA_MPL_OPEN_RE.search(html, pos):
+        span_close = _find_matching_div_close(html, m.end())
+        if span_close is None:
+            out.append(html[pos : m.end()]); pos = m.end(); continue
+        c_start, c_end = span_close
+        name = m.group(1) or m.group(2) or ""
+        cand = svg_dir / (name if name.lower().endswith(".svg") else f"{name}.svg")
+        if not cand.is_file() or not (sm := _SVG_ROOT_RE.search(cand.read_text(encoding="utf-8-sig"))):
+            out.append(html[pos:c_end]); pos = c_end; continue
+        attrs, body = sm.group(1), _namespace_svg_ids(sm.group(2), f"mpl_{name}")
         vb_attr = f' viewBox="{vb.group(1)}"' if (vb := _VIEWBOX_RE.search(attrs)) else ""
         count += 1
-        return f'{open_tag}<svg style="display:block;width:100%;height:100%"{vb_attr} preserveAspectRatio="xMidYMid meet">{body}</svg>{close_tag}'
-    return _DATA_MPL_DIV_RE.sub(_sub, html), count
+        out.append(html[pos : m.start()])
+        out.append(f'{m.group(0)}<svg style="display:block;width:100%;height:100%"{vb_attr} preserveAspectRatio="xMidYMid meet">{body}</svg>{html[c_start:c_end]}')
+        pos = c_end
+    out.append(html[pos:])
+    return "".join(out), count
 
 
 def load_manifest(path: str | Path) -> dict[str, Any]:
@@ -78,15 +110,6 @@ def load_manifest(path: str | Path) -> dict[str, Any]:
     for key, default in (("palette", {}), ("symbols", []), ("headline_numbers", []), ("panels", [])):
         data.setdefault(key, default)
     return data
-
-
-def apply_manifest_mpl_style(manifest: dict[str, Any] | None = None, *, base_fontsize: float = 7.2) -> dict[str, str]:
-    """Apply Nature/ICML Matplotlib rcParams with `svg.fonttype='none'` for pure-vector SVG embedding."""
-    if str(TEMPLATES_DIR) not in sys.path: sys.path.insert(0, str(TEMPLATES_DIR))
-    import mpl_nature_style as mns
-    mns.apply_nature_rcparams(base_fontsize=base_fontsize, for_svg_composite=True)
-    pal = (manifest or {}).get("palette")
-    return dict(pal) if isinstance(pal, dict) else {}
 
 
 def embed_svg_panel(svg_path: str | Path, *, x_pt: float, y_pt: float, width_pt: float, height_pt: float, prefix: str) -> str:

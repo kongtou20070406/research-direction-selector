@@ -275,26 +275,42 @@ def format_claims_and_voice_for_brief(ledger: dict[str, Any]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def format_claims_for_prompt(ledger: dict[str, Any]) -> str:
-    """Format mandatory Freeze-the-Claim verification block for outline/reader/review prompts."""
+def select_claims_for_prompt(
+    ledger: dict[str, Any], *, max_claims: int = 30, max_chars: int = 5_000
+) -> tuple[str, list[str]]:
+    """Build mandatory Freeze-the-Claim prompt block and exact included `CLM-NNN` IDs without mid-line slicing."""
     claims = [c for c in (ledger.get("claims") or []) if isinstance(c, dict) and c.get("status") != "retracted"]
     if not claims:
-        return ""
-    lines = [
+        return "", []
+    header = [
         "--- FROZEN CLAIM-EVIDENCE CONTRACTS (CHECK EVERY ID FOR VERIFICATION-TARGET DRIFT) ---",
         "Verify EVERY active `CLM-NNN` below in `claim_evidence_matrix`. Flag `qualifier_drifted` if any "
         "scope/quantity/baseline/condition qualifier was silently dropped or weakened, or if evidence grounding "
         "fell below the recorded floor (`G0 < G1 < G2 < G3 < G4`).",
     ]
-    for c in claims[:30]:
+    footer = "--- END FROZEN CLAIMS ---"
+    lines = list(header)
+    cur_len = sum(len(x) + 1 for x in lines) + len(footer)
+    included_ids: list[str] = []
+    for c in claims[:max_claims]:
         q = _norm_qualifiers(c.get("qualifiers"))
         q_s = ", ".join(f"{k}={v}" for k, v in q.items() if v) or "none"
-        lines.append(
+        line = (
             f"  - {c['id']} [floor={c.get('grounding', 'G2')} ev={c.get('evidence_ref') or 'unset'} | "
             f"qualifiers: {q_s}]: {str(c.get('proposition') or '')[:160]}"
         )
-    lines.append("--- END FROZEN CLAIMS ---")
-    return "\n".join(lines)[:5_000]
+        if cur_len + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        cur_len += len(line) + 1
+        included_ids.append(str(c["id"]))
+    lines.append(footer)
+    return "\n".join(lines), included_ids
+
+
+def format_claims_for_prompt(ledger: dict[str, Any]) -> str:
+    """Format mandatory Freeze-the-Claim verification block for outline/reader/review prompts."""
+    return select_claims_for_prompt(ledger)[0]
 
 
 def _extract_query_terms(manuscript_text: str, *, max_terms: int = 10) -> tuple[str, list[str]]:
@@ -343,7 +359,7 @@ def build_prior_art_dossier(
         sc = rds_frontier._score_tokens(query_str, blob)
         if sc > 0:
             scored.append((sc, row))
-    scored.sort(key=lambda x: (-x[0], str(x[1].get("date") or "")), reverse=False)
+    scored.sort(key=lambda x: (x[0], str(x[1].get("date") or ""), str(x[1].get("title") or "")), reverse=True)
     picks: list[dict[str, Any]] = [
         {
             "id": str(r.get("id") or ""),
@@ -398,6 +414,7 @@ def reconcile_claims_with_ledger(
     *,
     claim_rows: list[dict[str, Any]],
     main_text: str,
+    audited_claim_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed reconciliation of `claim_evidence_matrix` against frozen `CLM-NNN` contracts."""
     ledger, lpath, existed = rds_issue_ledger.load_ledger(target)
@@ -410,7 +427,14 @@ def reconcile_claims_with_ledger(
         if isinstance(row, dict) and row.get("claim_id"):
             row_by_id[str(row["claim_id"]).strip().upper()] = row
 
+    if audited_claim_ids is not None:
+        expected_ids = {str(cid).strip().upper() for cid in audited_claim_ids}
+    else:
+        _, prompt_ids = select_claims_for_prompt(ledger)
+        expected_ids = {cid.strip().upper() for cid in prompt_ids}
+
     missing_claim_ids: list[str] = []
+    omitted_claim_ids: list[str] = []
     drifted_claim_ids: list[str] = []
     grounding_downgrades: list[dict[str, str]] = []
 
@@ -418,7 +442,12 @@ def reconcile_claims_with_ledger(
         cid = str(clm["id"]).strip().upper()
         obs = row_by_id.get(cid)
         if obs is None:
-            missing_claim_ids.append(str(clm["id"]))
+            if cid in expected_ids:
+                missing_claim_ids.append(str(clm["id"]))
+            else:
+                omitted_claim_ids.append(str(clm["id"]))
+                if cid in det_breach_ids:
+                    drifted_claim_ids.append(str(clm["id"]))
             continue
         obs_v = str(obs.get("verdict") or "").strip().lower()
         floor_g = _norm_grounding(clm.get("grounding"), "G2")
@@ -452,7 +481,9 @@ def reconcile_claims_with_ledger(
         "complete": complete,
         "ledger_exists": existed,
         "ledger_path": str(lpath),
-        "audited_claims": len(active_claims),
+        "audited_claims": len(active_claims) - len(omitted_claim_ids),
+        "total_active_claims": len(active_claims),
+        "omitted_claim_ids": omitted_claim_ids,
         "det_checked_claims": det_checked,
         "det_claim_breaches": det_breaches,
         "missing_claim_ids": missing_claim_ids,
@@ -495,7 +526,8 @@ def run_outline_impl(
         )
     )
     ledger_obj, ledger_text = rds_issue_ledger.load_ledger_prompt_context(target)
-    claims_text = format_claims_for_prompt(ledger_obj) if ledger_obj else ""
+    has_claims_in_ledger = bool(ledger_text and "FROZEN CLAIM-EVIDENCE CONTRACTS" in ledger_text)
+    claims_text = "" if has_claims_in_ledger else (format_claims_for_prompt(ledger_obj) if ledger_obj else "")
 
     with rp_mod.rds_profile.isolated_temp_dir("rds_iso_outline_") as iso_dir:
         mb = rp_mod.prepare_blank_bundle(
@@ -522,7 +554,7 @@ def run_outline_impl(
             "sources": srcs,
             "prior_art_count": len(pa_items),
             "prior_art": pa_items,
-            "claims_loaded": bool(claims_text),
+            "claims_loaded": bool(claims_text or has_claims_in_ledger),
             "front_read_enabled": bool(with_front_read),
             "challenge_enabled": bool(with_front_read and with_challenge),
         }
@@ -801,6 +833,10 @@ def ingest_batch(target: Path | None, payload: Any) -> dict[str, Any]:
                 diff[f"qualifiers.{k}"] = {"old": quals.get(k, ""), "new": str(val).strip()}
                 quals[k] = str(val).strip()
         hit["qualifiers"] = quals
+        ev_new = r.get("evidence_ref") if "evidence_ref" in r else r.get("evidence")
+        if ev_new is not None and str(ev_new).strip() != str(hit.get("evidence_ref") or ""):
+            diff["evidence_ref"] = {"old": str(hit.get("evidence_ref") or ""), "new": str(ev_new).strip()}
+            hit["evidence_ref"] = str(ev_new).strip()
         if r.get("grounding") is not None:
             g_lvl = str(r["grounding"]).strip().upper()
             if g_lvl not in GROUNDING_RANK:
@@ -811,7 +847,9 @@ def ingest_batch(target: Path | None, payload: Any) -> dict[str, Any]:
             st = str(r["status"]).strip().lower()
             if st not in CLAIM_STATUSES:
                 raise ValueError(f"Invalid claim status {st!r}")
-            hit["status"] = st
+            if st != hit.get("status"):
+                diff["status"] = {"old": str(hit.get("status") or "active"), "new": st}
+                hit["status"] = st
         elif diff and hit.get("status") == "active":
             hit["status"] = "amended"
         hit["updated_at"] = now

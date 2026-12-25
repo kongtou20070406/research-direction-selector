@@ -21,6 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_cli_commands  # noqa: E402
+import rds_fs_util  # noqa: E402
 import rds_workspace  # noqa: E402
 
 USAGE = """Usage: rds <command> [args...]
@@ -81,7 +82,9 @@ def _load_path(mod_name: str, path: Path):
 
 
 def _load_script(stem: str):
-    return _load_path(f"rds_{stem}", SCRIPTS_DIR / f"{stem}.py")
+    if stem in sys.modules:
+        return sys.modules[stem]
+    return _load_path(stem, SCRIPTS_DIR / f"{stem}.py")
 
 
 def _load_skill(skill: str, script: str):
@@ -142,10 +145,8 @@ def _cmd_polish_start(rest: list[str]) -> int:
     clean_flags = [f for f in flags if f != "--allow-with-evidence-blockers"]
     pdir, ws = _resolve_paper_dir(target)
     if not allow_ev and ws.get("latest_panel"):
-        try:
-            tri = json.loads(Path(ws["latest_panel"]).read_text(encoding="utf-8-sig")).get("triage")
-        except (OSError, ValueError, AttributeError):
-            tri = None
+        panel_obj = rds_fs_util.read_json_safe(Path(ws["latest_panel"]))
+        tri = panel_obj.get("triage") if isinstance(panel_obj, dict) else None
         if isinstance(tri, dict) and tri.get("recommended_gate") == "return_to_experiment_loop":
             n_blk = len(tri.get("evidence_blockers") or [])
             print(
@@ -171,7 +172,6 @@ def _cmd_polish_done(rest: list[str]) -> int:
     snap = _resolve_paper_dir(target)[0] / ".gate_cache" / "polish_snapshot.json"
     if snap.is_file():
         snap.unlink()
-    if not snap.exists():
         print(f"POLISH SNAPSHOT CLEARED -> {snap}")
     else:
         print(f"No active polish snapshot under {snap.parents[1]}")
@@ -282,14 +282,14 @@ def _cmd_kb(rest: list[str]) -> int:
     brief_p = root / ".agents" / "brief.json"
     kb_files: list[str] = []
     if brief_p.is_file():
-        try:
-            brief_obj = json.loads(brief_p.read_text(encoding="utf-8-sig"))
-            for raw in brief_obj.get("knowledge") or []:
+        brief_obj = rds_fs_util.read_json_safe(brief_p)
+        if isinstance(brief_obj, dict) and isinstance(brief_obj.get("knowledge"), list):
+            for raw in brief_obj["knowledge"]:
+                if not isinstance(raw, (str, Path)) or not str(raw).strip():
+                    continue
                 cand = Path(raw) if Path(raw).is_absolute() else (root / raw)
                 if cand.is_file():
                     kb_files.append(str(cand))
-        except (OSError, ValueError):
-            pass
     if not kb_files:
         kb_files = [str(p) for p in _load_script("rds_taste").discover_kb_files(project_root=root)]
     if not kb_files:

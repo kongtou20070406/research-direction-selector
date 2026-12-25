@@ -27,6 +27,7 @@ for _p in (SCRIPTS_DIR, REPO_ROOT / "extras" / "ops"):
 import check_routes  # noqa: E402
 import ops_common  # noqa: E402
 import rds_frontier  # noqa: E402
+import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
 import rds_storage  # noqa: E402
@@ -35,7 +36,10 @@ import rds_workspace  # noqa: E402
 import sync_skills  # noqa: E402
 
 _PATCH_DATE_RE = re.compile(r"date=(\d{4}-\d{2}-\d{2})")
-_HYGIENE_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".hypothesis", "node_modules", "_deps", "vendor", "third_party", "runs", "archive", "scratch", "tests", ".venv", "venv", "dist", "build", ".gate_cache"})
+_HYGIENE_SKIP_DIRS = frozenset({
+    ".git", "__pycache__", ".pytest_cache", ".hypothesis", "node_modules", "_deps", "vendor",
+    "third_party", "runs", "archive", "scratch", "tests", ".venv", "venv", "dist", "build", ".gate_cache",
+})
 _HYGIENE_RULE_CAPS = {"agents.md": 60, "claude.md": 80, "skill.md": 60}
 _HYGIENE_ORPHAN_EXEMPT = frozenset({"__init__.py", "rds_cli.py", "doctor.py", "bootstrap.py", "check_routes.py", "sync_skills.py", "setup.py"})
 _HYGIENE_JS_EXTS = frozenset({".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"})
@@ -57,16 +61,23 @@ _ANCHOR_RE = re.compile(
 _PRAGMA_RE = re.compile(r"^\s*(?:(?:noqa|pragma|pylint|fmt|ruff):|type:\s*ignore)", re.IGNORECASE)
 _JS_TOK_RE = re.compile(r'"(?:\\[\s\S]|[^"\\\n])*"|\'(?:\\[\s\S]|[^\'\\\n])*\'|`(?:\\[\s\S]|[^`\\])*`|(?P<block>/\*[\s\S]*?(?:\*/|$))|(?P<line>//[^\n]*)')
 _SH_TOK_RE = re.compile(r"\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|\"(?:\\[\s\S]|[^\"\\])*\"|\\[\s\S]|(?<![^ \t\r\n;|&()])(?P<line>#[^\n]*)")
-_IS_JUNCTION = getattr(os.path, "isjunction", lambda _p: False)
-_is_reparse = lambda p, st: _IS_JUNCTION(p) or getattr(st, "st_reparse_tag", 0) != 0
+_is_reparse = lambda p, st: rds_fs_util.stat_is_reparse_or_link(st, p)
 _HARD_GATE_TOKEN_RE = re.compile(r"\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest)\b", re.I)
 GOAL_GATE_LINE_RE = re.compile(r"(?:\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest|hard\s*gate)\b|硬门槛|硬性关口|门禁)", re.I)
-_NEGATED_GATE_RE = re.compile(r"(?:不作为|并非|不是|非阻断|无|免|跳过|严禁作为|not\s+a|no\s+workflow|never\s+a|exempt\s+from).{0,24}(?:硬门槛|硬性关口|门禁|hard\s*gate|workflow\s*gate|gate)", re.I)
+_NEGATED_GATE_RE = re.compile(
+    r"(?:不作为|并非|不是|非阻断|无|免|跳过|严禁作为|not\s+a|no\s+workflow|never\s+a|exempt\s+from)"
+    r".{0,24}(?:硬门槛|硬性关口|门禁|hard\s*gate|workflow\s*gate|gate)",
+    re.I,
+)
 
 
 def find_goal_gate_lines(text: str) -> list[dict]:
     """Return GOAL.md lines mixing workflow gates, ignoring explicit negated disclaimers."""
-    return [{"line": i, "text": r.strip()[:120]} for i, r in enumerate(text.splitlines(), 1) if GOAL_GATE_LINE_RE.search(r) and not (_NEGATED_GATE_RE.search(r) and not _HARD_GATE_TOKEN_RE.search(r))]
+    return [
+        {"line": i, "text": r.strip()[:120]}
+        for i, r in enumerate(text.splitlines(), 1)
+        if GOAL_GATE_LINE_RE.search(r) and not (_NEGATED_GATE_RE.search(r) and not _HARD_GATE_TOKEN_RE.search(r))
+    ]
 
 
 def read_jsonl_tail(path: Path, *, max_bytes: int = 2 * 1024 * 1024, max_lines: int = 2000) -> tuple[list[dict], bool]:
@@ -154,7 +165,14 @@ def scan_context_hygiene(project_dir: Path, *, max_files: int = 400) -> dict:
                 with contextlib.suppress(OSError):
                     if f.is_file() and not f.is_symlink() and not _is_reparse(str(f), os.lstat(f)) and f.name.casefold() not in _HYGIENE_ORPHAN_EXEMPT:
                         remaining[f.stem.casefold()] = f.relative_to(root).as_posix()
-    stem_re = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(s) for s in sorted(remaining, key=len, reverse=True)) + r")(?![A-Za-z0-9_])", re.IGNORECASE) if remaining else None
+    stem_re = (
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(s) for s in sorted(remaining, key=len, reverse=True)) + r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        if remaining
+        else None
+    )
 
     all_excuses, bloated_rules, all_skipped = [], [], []
     files_scanned, truncated, queue = 0, False, collections.deque([root])
@@ -179,8 +197,7 @@ def scan_context_hygiene(project_dir: Path, *, max_files: int = 400) -> dict:
                     if name_cf not in _HYGIENE_SKIP_DIRS:
                         dkey = (st.st_dev, st.st_ino) if (st.st_dev and st.st_ino) else None
                         if dkey is None or dkey not in seen_dirs:
-                            if dkey is not None:
-                                seen_dirs.add(dkey)
+                            if dkey is not None: seen_dirs.add(dkey)
                             queue.append(p)
                     continue
                 if not entry.is_file(follow_symlinks=False):
@@ -226,12 +243,7 @@ def scan_context_hygiene(project_dir: Path, *, max_files: int = 400) -> dict:
 
 
 def _load_gate_mod(name: str):
-    p = REPO_ROOT / "skills" / "research-gate" / "scripts" / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"_rds_doc_{name}", p)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return rds_fs_util.load_gate_module(REPO_ROOT, name, prefix="_rds_doc_")
 
 
 def _check_skills() -> tuple[str, str]:
@@ -262,7 +274,6 @@ def _check_taste() -> tuple[str, str]:
 
 def _check_env(*, detailed: bool = False) -> tuple[str, str]:
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    backend = rds_profile.detect_provider_backend()
     tools = ("rds", "proofline", "obelisk", "cadence", "pi", "xelatex", "gh") if detailed else ("rds", "proofline", "obelisk", "cadence", "pi")
     statuses, overall = [], "OK"
     for c in tools:
@@ -276,7 +287,7 @@ def _check_env(*, detailed: bool = False) -> tuple[str, str]:
             statuses.append(f"cadence={'OK' if (shutil.which('paper-ai-detector') or importlib.util.find_spec('paper_ai_detector')) else 'missing'}")
         else:
             statuses.append(f"{c}={'OK' if shutil.which(c) else 'missing'}")
-    return (overall, f"python {py_ver}, backend={backend}, tools: {', '.join(statuses)}")
+    return (overall, f"python {py_ver}, backend={rds_profile.detect_provider_backend()}, tools: {', '.join(statuses)}")
 
 
 def _check_resources() -> tuple[str, str]:
@@ -286,57 +297,44 @@ def _check_resources() -> tuple[str, str]:
 
 def _check_storage() -> tuple[str, str]:
     st = rds_storage.resolve_storage_guard(rds_profile.load_profile())
-    summary = rds_storage.format_storage_summary(st)
-    alerts = st.get("alerts") or []
+    summary, alerts = rds_storage.format_storage_summary(st), st.get("alerts") or []
     return ("WARN", f"{summary}; ALERTS: {'; '.join(alerts)}") if alerts else ("OK", summary)
 
 
 def _check_frontier() -> tuple[str, str]:
     fr = rds_frontier.frontier_freshness()
-    if fr["total"] == 0:
-        return ("OK", "no frontier.jsonl yet (seed via `rds frontier scan` / `rds frontier add`)")
-    if fr["stale"]:
-        return ("WARN", f"{fr['total']} entries, latest {fr['latest_date']} ({fr['age_days']}d ago > {fr['stale_days']}d) — run `rds frontier scan`")
+    if fr["total"] == 0: return ("OK", "no frontier.jsonl yet (seed via `rds frontier scan` / `rds frontier add`)")
+    if fr["stale"]: return ("WARN", f"{fr['total']} entries, latest {fr['latest_date']} ({fr['age_days']}d ago > {fr['stale_days']}d) — run `rds frontier scan`")
     return ("OK", f"{fr['total']} entries, latest {fr['latest_date']} ({fr['age_days']}d ago)")
 
 
 def _check_upgrade() -> tuple[str, str]:
     upg = rds_profile.check_upgrade_reinit()
-    if upg.get("requires_human"):
-        return ("WARN", f"{upg['reason']} — guide user through delta re-init (`{upg['apply_cmd']}`)")
-    if upg.get("auto_upgradeable"):
-        return ("OK", f"v{upg['installed_version']} (minor auto-upgrade ready on main/rds sync; profile={upg['profile_version']})")
+    if upg.get("requires_human"): return ("WARN", f"{upg['reason']} — guide user through delta re-init (`{upg['apply_cmd']}`)")
+    if upg.get("auto_upgradeable"): return ("OK", f"v{upg['installed_version']} (minor auto-upgrade ready on main/rds sync; profile={upg['profile_version']})")
     return ("OK", f"v{upg['installed_version']} (profile={upg['profile_version'] or 'none'})")
 
 
 def _check_tasks(*, skip: bool = False, probe_gpuhub_fn=None) -> tuple[str, str]:
-    if skip:
-        return ("OK", "skipped (--no-tasks)")
+    if skip: return ("OK", "skipped (--no-tasks)")
     hub_dir = rds_profile.resolve_colab_hub_dir()
-    pid_file = hub_dir / "daemon.pid"
-    parts = [f"colab hub dir={hub_dir.name}, daemon_pid={'present' if pid_file.is_file() else 'none'}"]
-    status = "OK"
+    parts, status = [f"colab hub dir={hub_dir.name}, daemon_pid={'present' if (hub_dir / 'daemon.pid').is_file() else 'none'}"], "OK"
     try:
         import rds_gpuhub
 
-        gh_bin = rds_gpuhub.find_gpuctl()
-        gh_cfg = rds_gpuhub.resolve_gpuhub_config()
+        gh_bin, gh_cfg = rds_gpuhub.find_gpuctl(), rds_gpuhub.resolve_gpuhub_config()
         if probe_gpuhub_fn is not None or gh_bin or gh_cfg["url"]:
             st = (probe_gpuhub_fn or rds_gpuhub.probe_gpuhub)()
             if st.get("authenticated") and st.get("reachable"):
                 free_tot = sum(int(c.get("free") or 0) for c in (st.get("classes") or []) if c.get("window_open"))
-                spct = st.get("storage_used_pct")
-                sp = f", storage {spct}%" if isinstance(spct, (int, float)) else ""
+                sp = f", storage {st['storage_used_pct']}%" if isinstance(st.get("storage_used_pct"), (int, float)) else ""
                 parts.append(f"gpuhub=OK ({st.get('user') or 'signed-in'}, {free_tot} free GPUs{sp})")
             elif st.get("installed") and not st.get("authenticated"):
-                status = "WARN"
-                parts.append(f"gpuhub=LOGIN_REQUIRED (`gpuctl login --url {gh_cfg['url'] or '<URL>'}`)")
+                status, parts = "WARN", [*parts, f"gpuhub=LOGIN_REQUIRED (`gpuctl login --url {gh_cfg['url'] or '<URL>'}`)"]
             else:
-                status = "WARN"
-                parts.append(f"gpuhub=UNREACHABLE ({str(st.get('error') or 'probe failed')[:60]})")
+                status, parts = "WARN", [*parts, f"gpuhub=UNREACHABLE ({str(st.get('error') or 'probe failed')[:60]})"]
     except Exception as exc:
-        status = "WARN"
-        parts.append(f"gpuhub=ERROR ({str(exc)[:60]})")
+        status, parts = "WARN", [*parts, f"gpuhub=ERROR ({str(exc)[:60]})"]
     return (status, " | ".join(parts))
 
 
@@ -366,40 +364,31 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
 
     patches_dir = root / ".agents" / "patches"
     if patches_dir.is_dir():
-        stale: list[str] = []
-        total_p = 0
+        stale, total_p = [], 0
         for f in sorted(patches_dir.iterdir()):
             if not f.is_file():
                 continue
             total_p += 1
-            head = "\n".join(f.read_text(encoding="utf-8-sig", errors="replace").splitlines()[:15])
-            m = _PATCH_DATE_RE.search(head)
+            m = _PATCH_DATE_RE.search("\n".join(f.read_text(encoding="utf-8-sig", errors="replace").splitlines()[:15]))
             if m:
-                try:
-                    age = (now_d - dt.date.fromisoformat(m.group(1))).days
-                    if age > 30:
+                with contextlib.suppress(ValueError):
+                    if (age := (now_d - dt.date.fromisoformat(m.group(1))).days) > 30:
                         stale.append(f"{f.name}({age}d)")
-                except ValueError:
-                    pass
-        if stale:
-            rows.append(("patches", "WARN", f"{total_p} patch(es); >30d review/promote: {', '.join(stale)}"))
-        else:
-            rows.append(("patches", "OK", f"{total_p} patch(es), all <=30d"))
+        rows.append(("patches", "WARN", f"{total_p} patch(es); >30d review/promote: {', '.join(stale)}") if stale else ("patches", "OK", f"{total_p} patch(es), all <=30d"))
 
     goal_p = root / "GOAL.md"
     if goal_p.is_file():
         gtxt = goal_p.read_text(encoding="utf-8-sig", errors="replace")
-        if find_goal_gate_lines(gtxt):
-            rows.append(("goal", "WARN", "GOAL.md contains workflow gate tokens; keep GOAL pure and move gates to RDS interlocks/calibrators"))
-        else:
-            rows.append(("goal", "OK", "GOAL.md free of workflow gate clutter"))
+        rows.append(
+            ("goal", "WARN", "GOAL.md contains workflow gate tokens; keep GOAL pure and move gates to RDS interlocks/calibrators")
+            if find_goal_gate_lines(gtxt)
+            else ("goal", "OK", "GOAL.md free of workflow gate clutter")
+        )
 
     cards_dir = root / "cards"
     if cards_dir.is_dir():
         n_cards = len([p for p in cards_dir.glob("*.md") if p.name.upper() != "TEMPLATE.MD"])
-        brief, bp = {}, root / ".agents" / "brief.json"
-        if bp.is_file():
-            with contextlib.suppress(OSError, ValueError): brief = json.loads(bp.read_text(encoding="utf-8-sig"))
+        brief = rds_fs_util.read_json_safe(root / ".agents" / "brief.json") or {}
         if n_cards > 0 and brief.get("experiment_record") != "run_spec":
             rows.append(("records", "WARN", f"{n_cards} legacy markdown card(s); new runs can use automatic `rds program run exec` (run_spec.sealed.json)"))
         else:
@@ -407,22 +396,25 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
 
     ledger_p = root / "ledger" / "experiments.jsonl"
     if ledger_p.is_file():
-        dsp = _load_gate_mod("data_shortcut_probe")
         lrows, l_trunc = read_jsonl_tail(ledger_p)
         t_note = " (tail truncated)" if l_trunc else ""
-        st = dsp.check_stall_history(lrows)
-        if st.get("flagged"): rows.append(("stall", "WARN", f"stall on `{st['family']}` (span={st['span']}){t_note}; run `rds program split`"))
-        else: rows.append(("stall", "OK", f"checked {len(lrows)} ledger row(s){t_note}, no stall"))
+        st = _load_gate_mod("data_shortcut_probe").check_stall_history(lrows)
+        rows.append(
+            ("stall", "WARN", f"stall on `{st['family']}` (span={st['span']}){t_note}; run `rds program split`")
+            if st.get("flagged")
+            else ("stall", "OK", f"checked {len(lrows)} ledger row(s){t_note}, no stall")
+        )
         if st.get("boomerang"):
-            rows.append(("boomerang", "INFO", f"advisory (ASYMMETRIC_PATIENCE_CHECK): `{st['family']}` flat on comparable evals after 1-shot `{st['challenger']}`; verify falsification vs engineering blocker"))
+            rows.append((
+                "boomerang", "INFO",
+                f"advisory (ASYMMETRIC_PATIENCE_CHECK): `{st['family']}` flat on comparable evals "
+                f"after 1-shot `{st['challenger']}`; verify falsification vs engineering blocker",
+            ))
 
     import rds_freshness
 
     fr = rds_freshness.scan_freshness(root)
-    if fr.get("stale"):
-        rows.append(("freshness", "WARN", fr["summary_line"]))
-    else:
-        rows.append(("freshness", "OK", f"top-level ledgers up to date ({fr.get('ref_ledger') or 'no ledger'})"))
+    rows.append(("freshness", "WARN", fr["summary_line"]) if fr.get("stale") else ("freshness", "OK", f"top-level ledgers up to date ({fr.get('ref_ledger') or 'no ledger'})"))
 
     hyg = scan_context_hygiene(root)
     orph_note = f", orphans={len(hyg['orphan_scripts'])}" if hyg["orphan_scripts"] else ""
@@ -436,8 +428,10 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
         err_s = f", error={hyg['error']}" if hyg.get("error") else ""
         inc_s = f", incomplete({'/'.join(inc)})" if inc else ""
         ptr_s = f" (e.g. {', '.join(ptrs)})" if ptrs else ""
-        rows.append(("hygiene", "WARN", f"excuse_comments={hyg['total_excuse_comments']}, bloated_rules={len(hyg['bloated_rules'])}{orph_note}{err_s}{inc_s}{ptr_s} -> run `rds doctor --hygiene`"))
-
+        rows.append((
+            "hygiene", "WARN",
+            f"excuse_comments={hyg['total_excuse_comments']}, bloated_rules={len(hyg['bloated_rules'])}{orph_note}{err_s}{inc_s}{ptr_s} -> run `rds doctor --hygiene`",
+        ))
     return rows
 
 
@@ -461,7 +455,10 @@ def main(argv: list[str] | None = None) -> int:
             status, trunc = ("OK" if (rep["ok"] and rep["complete"]) else "WARN"), (" (truncated)" if rep["truncated"] else "")
             skip_s = f" skipped={rep['total_skipped_files']}" if rep["total_skipped_files"] else ""
             orph_s = str(len(rep["orphan_scripts"])) if rep["orphan_scripts_complete"] else "skipped(truncated)"
-            lines = [f"HYGIENE [{status}] files={rep['files_scanned']}{trunc}{skip_s} excuse_comments={rep['total_excuse_comments']} bloated_rules={len(rep['bloated_rules'])} orphan_scripts={orph_s}"]
+            lines = [
+                f"HYGIENE [{status}] files={rep['files_scanned']}{trunc}{skip_s} "
+                f"excuse_comments={rep['total_excuse_comments']} bloated_rules={len(rep['bloated_rules'])} orphan_scripts={orph_s}"
+            ]
             if rep.get("error"):
                 lines.append(f"  ERROR : {rep['error']}")
             lines.extend(f"  RULE  : {b['file']} ({b['lines']}L > {b['cap']}L)" for b in rep["bloated_rules"])

@@ -88,7 +88,11 @@ def _wsl_home_unc() -> Path | None:
         return None
     if _WSL_HOME_CACHE is not None:
         return Path(_WSL_HOME_CACHE) if _WSL_HOME_CACHE else None
-    distro = os.environ.get("COLAB_HUB_WSL_DISTRO", "Ubuntu").strip() or "Ubuntu"
+    distro = (
+        os.environ.get("COLAB_HUB_WSL_DISTRO")
+        or rds_profile.profile_str("colab_wsl_distro", "")
+        or "Ubuntu"
+    ).strip() or "Ubuntu"
     try:
         res = subprocess.run(
             ["wsl", "-d", distro, "--", "bash", "-lc", 'printf "%s" "$HOME"'],
@@ -499,7 +503,9 @@ def download_file(
         )
         if not isinstance(data, dict) or data.get("type") == "directory":
             return {"ok": False, "fallback": False, "reason": f"remote path is a directory or invalid: {remote_path}"}
-        content = data.get("content", "")
+        content = data.get("content")
+        if content is None:
+            return {"ok": False, "fallback": True, "reason": f"remote file returned null content: {remote_path}"}
         fmt = str(data.get("format") or "")
         if fmt == "base64":
             blob = base64.b64decode(content, validate=True)

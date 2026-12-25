@@ -20,19 +20,26 @@ import argparse
 import importlib.util
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO / "scripts"))
+import bootstrap_profile  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
 import rds_storage  # noqa: E402
+
+_auto_detect_frontier_worker = bootstrap_profile._auto_detect_frontier_worker
+write_local_profile = bootstrap_profile.write_local_profile
+upgrade_local_profile = bootstrap_profile.upgrade_local_profile
+install_global_cli_shim = bootstrap_profile.install_global_cli_shim
+init_project = bootstrap_profile.init_project
 
 AGENT_DIRS = (".claude/skills", ".codex/skills", ".gemini/config/skills", ".agents/skills")
 PRESETS = ("minimal", "standard", "full")
@@ -198,7 +205,10 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
             pl_probe = ops_common.probe_proofline_capabilities(repo_root=repo)
         except Exception:
             pl_probe = None
-    proofline_ok = bool(pl_probe["usable"]) if isinstance(pl_probe, dict) else bool(shutil.which("proofline") or importlib.util.find_spec("proofline"))
+    if isinstance(pl_probe, dict):
+        proofline_ok = bool(pl_probe["usable"])
+    else:
+        proofline_ok = bool(shutil.which("proofline") or importlib.util.find_spec("proofline"))
     obelisk_ok = bool(shutil.which("obelisk"))
     cadence_ok = bool(shutil.which("paper-ai-detector") or importlib.util.find_spec("paper_ai_detector"))
     py_extras = _detect_python_extras()
@@ -252,11 +262,23 @@ def detect_environment(home: Path | None = None, repo: Path = REPO) -> dict:
         "agent_onboarding_guide": {
             "step_1_inspect": "python scripts/bootstrap.py setup --report-json",
             "step_2_confirm_with_human": [
-                "Report the auto-probed CPU/RAM/GPU (`machine_resources`) and confirm the everyday-use CPU & GPU guardrails (`recommended_resource_guard`: CPU thread cap + below-normal priority + GPU VRAM cap leaving >=4-6 GB free against WDDM spillover).",
-                "Confirm the auto-probed SSD/HDD storage tiers (`recommended_storage_guard`: hot weights on non-system SSD, cold archives on HDD/bulk drive, OS-drive agent scratch capped <=5 GB with zero checkpoints/caches).",
+                (
+                    "Report the auto-probed CPU/RAM/GPU (`machine_resources`) and confirm the everyday-use CPU & GPU guardrails "
+                    "(`recommended_resource_guard`: CPU thread cap + below-normal priority + GPU VRAM cap leaving >=4-6 GB free against WDDM spillover)."
+                ),
+                (
+                    "Confirm the auto-probed SSD/HDD storage tiers (`recommended_storage_guard`: hot weights on non-system SSD, "
+                    "cold archives on HDD/bulk drive, OS-drive agent scratch capped <=5 GB with zero checkpoints/caches)."
+                ),
                 "Which missing Python extras to install (`paper` for PDF/figure gates, `formal` for Z3/SymPy/Hypothesis)?",
-                "Which optional companion tools to install (`proofline` zero-GPU Roofline+Z3 profiler, `obelisk` cross-session recall, `cadence` pure-CPU paragraph cadence advisory)?",
-                "If `upgrade_reinit.needed` is true (RDS major/minor upgrade), walk the researcher through confirming only the newly added guardrails/defaults and run `bootstrap.py setup --upgrade --yes` (preserves all existing custom settings).",
+                (
+                    "Which optional companion tools to install (`proofline` zero-GPU Roofline+Z3 profiler, "
+                    "`obelisk` cross-session recall, `cadence` pure-CPU paragraph cadence advisory)?"
+                ),
+                (
+                    "If `upgrade_reinit.needed` is true (RDS major/minor upgrade), walk the researcher through confirming only "
+                    "the newly added guardrails/defaults and run `bootstrap.py setup --upgrade --yes` (preserves all existing custom settings)."
+                ),
                 "Optional notes/Obsidian folder (`--vault`) and first project folder/mode (`probe`, `paper`, or `program`)?",
             ],
             "step_3_apply_non_interactive": (
@@ -418,221 +440,6 @@ def install_companions(
     return results
 
 
-def write_local_profile(
-    profile_path: Path,
-    *,
-    pointer_path: Path = rds_profile.POINTER_FILE,
-    vault: Path | None = None,
-    lead_model: str = "",
-    worker_model: str = "",
-    provider_backend: str = "",
-    dashboard_format: str = "html",
-    enable_frontier_brain: bool = False,
-    force: bool = False,
-) -> tuple[str, Path]:
-    """Create ~/.config/rds/profile.json and pointer file without clobbering an existing profile unless forced."""
-    if not force and pointer_path.is_file():
-        existing = Path(pointer_path.read_text(encoding="utf-8-sig").strip()).expanduser()
-        if existing.is_file():
-            return "kept", existing
-    payload: dict = {"id": "local", "rds_version": rds_profile.current_rds_version(), "dashboard_format": dashboard_format}
-    probed = rds_resources.probe_machine_resources()
-    guard = rds_resources.compute_resource_guard(probed)
-    st_guard = rds_storage.resolve_storage_guard(scan_scratch=False)
-    payload["local_resource_guard"] = {
-        "auto_probed": True,
-        "max_cpu_threads": guard["max_cpu_threads"],
-        "max_cpu_fraction": 0.50,
-        "min_free_cores": 4,
-        "process_priority": guard["process_priority"],
-        "max_vram_fraction": guard["vram_fraction"],
-        "min_free_vram_gb": guard["min_free_vram_gb"],
-        "min_free_ram_gb": guard["min_free_ram_gb"],
-    }
-    payload["storage_guard"] = {
-        "auto_probed": True,
-        "hot_weights_root": st_guard.get("hot_weights_root", ""),
-        "cold_archive_root": st_guard.get("cold_archive_root", ""),
-        "system_min_free_gb": st_guard.get("system_min_free_gb", 50.0),
-        "system_scratch_max_gb": st_guard.get("system_scratch_max_gb", 5.0),
-    }
-    if provider_backend.strip() and provider_backend.strip() != "auto":
-        payload["provider_backend"] = provider_backend.strip()
-    if vault is not None:
-        payload["vault"] = vault.resolve().as_posix()
-    models: dict[str, str] = {}
-    if lead_model.strip():
-        models["lead"] = lead_model.strip()
-    if worker_model.strip():
-        models["engineering-worker"] = worker_model.strip()
-        models.setdefault("frontier-worker", worker_model.strip())
-    if models:
-        payload["models"] = models
-    fw_m, res_pool = _auto_detect_frontier_worker(payload)
-    if fw_m:
-        payload.setdefault("models", {})["frontier-worker"] = fw_m
-        payload.setdefault("models", {}).setdefault("research-worker", fw_m)
-    if res_pool:
-        payload.setdefault("quota_pools", {})["research"] = res_pool
-    if enable_frontier_brain:
-        payload["frontier_alignment"] = {
-            "enabled": True,
-            "auto_spawn": True,
-            "days": 365,
-            "max_papers": 10,
-            "cooldown_sec": 300,
-            "ttl_hours": 12,
-            "auto_save_papers": True,
-        }
-    profile_path.parent.mkdir(parents=True, exist_ok=True)
-    profile_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    pointer_path.parent.mkdir(parents=True, exist_ok=True)
-    pointer_path.write_text(str(profile_path.resolve()) + "\n", encoding="utf-8", newline="\n")
-    return "written", profile_path.resolve()
-
-
-def _auto_detect_frontier_worker(data: dict[str, Any]) -> tuple[str, list[str]]:
-    """Auto-select a portable default `frontier-worker` model & `research` pool across any user/device."""
-    models_map = data.get("models") if isinstance(data.get("models"), dict) else {}
-    pools = data.get("quota_pools") if isinstance(data.get("quota_pools"), dict) else {}
-    existing_fw = str(models_map.get("frontier-worker") or "").strip()
-    existing_pool = [str(x).strip() for x in (pools.get("research") or []) if str(x).strip()]
-    if existing_fw and existing_pool:
-        return existing_fw, existing_pool
-    cands: list[str] = []
-    for role in ("frontier-worker", "research-worker", "pi-worker", "independent-reviewer", "engineering-worker"):
-        val = str(models_map.get(role) or "").strip()
-        if val and val not in cands:
-            cands.append(val)
-    for tier in ("research", "review", "fast", "coding"):
-        for m in (pools.get(tier) or []):
-            s = str(m).strip()
-            if s and s not in cands:
-                cands.append(s)
-    if not cands:
-        api_key, _, default_m = rds_profile.openai_http_credentials()
-        if api_key and default_m:
-            cands.append(default_m)
-    chosen = existing_fw or (cands[0] if cands else "")
-    pool = existing_pool or cands[:4]
-    return chosen, pool
-
-
-def upgrade_local_profile(
-    profile_path: Path,
-    *,
-    pointer_path: Path,
-    vault: Path | None = None,
-) -> tuple[str, Path, list[str]]:
-    """Non-destructively backfill newly introduced guardrails and bump `rds_version` in an existing profile."""
-    target = profile_path
-    if pointer_path.is_file():
-        cand = Path(pointer_path.read_text(encoding="utf-8-sig").strip()).expanduser()
-        if cand.is_file():
-            target = cand
-    if not target.is_file():
-        st, out = write_local_profile(target, pointer_path=pointer_path, vault=vault, force=False)
-        return st, out, ["created_fresh_profile"]
-    try:
-        data = json.loads(target.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, ValueError):
-        data = {}
-    added: list[str] = []
-    if "local_resource_guard" not in data:
-        guard = rds_resources.compute_resource_guard(rds_resources.probe_machine_resources())
-        data["local_resource_guard"] = {
-            "auto_probed": True,
-            "max_cpu_threads": guard["max_cpu_threads"],
-            "max_cpu_fraction": 0.50,
-            "min_free_cores": 4,
-            "process_priority": guard["process_priority"],
-            "max_vram_fraction": guard["vram_fraction"],
-            "min_free_vram_gb": guard["min_free_vram_gb"],
-            "min_free_ram_gb": guard["min_free_ram_gb"],
-        }
-        added.append("local_resource_guard")
-    if "storage_guard" not in data:
-        st_guard = rds_storage.resolve_storage_guard(scan_scratch=False)
-        data["storage_guard"] = {
-            "auto_probed": True,
-            "hot_weights_root": st_guard.get("hot_weights_root", ""),
-            "cold_archive_root": st_guard.get("cold_archive_root", ""),
-            "system_min_free_gb": st_guard.get("system_min_free_gb", 50.0),
-            "system_scratch_max_gb": st_guard.get("system_scratch_max_gb", 5.0),
-        }
-        added.append("storage_guard")
-    if vault is not None and not data.get("vault"):
-        data["vault"] = vault.resolve().as_posix()
-        added.append("vault")
-    fw_m, res_pool = _auto_detect_frontier_worker(data)
-    if fw_m and not (isinstance(data.get("models"), dict) and data["models"].get("frontier-worker")):
-        data.setdefault("models", {})["frontier-worker"] = fw_m
-        added.append(f"models.frontier-worker={fw_m}")
-    if res_pool and not (isinstance(data.get("quota_pools"), dict) and data["quota_pools"].get("research")):
-        data.setdefault("quota_pools", {})["research"] = res_pool
-        added.append("quota_pools.research")
-    new_ver = rds_profile.current_rds_version()
-    if data.get("rds_version") != new_ver:
-        data["rds_version"] = new_ver
-        added.append(f"rds_version={new_ver}")
-    target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    return "upgraded", target.resolve(), added
-
-
-def install_global_cli_shim(
-    repo: Path = REPO,
-    bin_dir: Path | None = None,
-    *,
-    home: Path | None = None,
-    platform_name: str | None = None,
-    python_exe: str | None = None,
-) -> dict:
-    """Install a portable global `rds` CLI shim into ~/.local/bin (Windows .cmd / POSIX sh)."""
-    h = Path(home) if home is not None else Path.home()
-    target_dir = Path(bin_dir) if bin_dir is not None else (h / ".local" / "bin")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    is_win = (platform_name if platform_name is not None else os.name) == "nt"
-    py = str(python_exe or sys.executable)
-    cli_path = str((Path(repo).resolve() / "scripts" / "rds_cli.py"))
-    if is_win:
-        shim = target_dir / "rds.cmd"
-        body = f'@echo off\r\nset PYTHONDONTWRITEBYTECODE=1\r\n"{py}" -E -s -X utf8 -B "{cli_path}" %*\r\n'
-        shim.write_bytes(body.encode("utf-8"))
-    else:
-        shim = target_dir / "rds"
-        body = (
-            "#!/bin/sh\n"
-            "export PYTHONDONTWRITEBYTECODE=1\n"
-            f"exec {shlex.quote(py)} -E -s -X utf8 -B {shlex.quote(cli_path)} \"$@\"\n"
-        )
-        shim.write_text(body, encoding="utf-8", newline="\n")
-        try:
-            shim.chmod(0o755)
-        except OSError:
-            pass
-    raw_path = os.environ.get("PATH", "")
-    norm_target = os.path.normcase(str(target_dir.resolve()))
-    on_path = any(
-        os.path.normcase(str(Path(p).expanduser().resolve())) == norm_target
-        for p in raw_path.split(os.pathsep)
-        if p.strip()
-    )
-    hint = (
-        f"add {target_dir} to your PATH to run `rds` from any directory"
-        if not on_path
-        else f"`rds` is ready on PATH ({shim})"
-    )
-    return {
-        "ok": True,
-        "shim_path": str(shim),
-        "bin_dir": str(target_dir),
-        "on_path": on_path,
-        "hint": hint,
-    }
-
-
 def _bootstrap_default_skill_dirs(home: Path, *, allow_host_cli_probe: bool) -> list[Path]:
     created: list[Path] = []
     targets = [home / d for d in AGENT_DIRS if (home / Path(d).parts[0]).is_dir()]
@@ -774,141 +581,6 @@ def run_setup(
         "companions": companion_results,
         "steps": len(steps),
     }
-
-
-def init_project(
-    project_dir: Path,
-    *,
-    name: str,
-    mode: str,
-    vault: Path | None = None,
-    role: str = "research",
-    paper_dir: Path | None = None,
-    shared_repo: Path | None = None,
-    memory_dir: Path | None = None,
-) -> dict:
-    """Onboard a project (probe / paper / program) with zero glue scripts; --vault is optional."""
-    if mode not in ("probe", "paper", "program"):
-        raise ValueError(f"unsupported mode: {mode}")
-    if role not in ("research", "tool"):
-        raise ValueError(f"unsupported role: {role}")
-    proj = project_dir.resolve()
-    proj.mkdir(parents=True, exist_ok=True)
-
-    k_paths: list[str] = []
-    vroot: Path | None = vault.resolve() if vault is not None else None
-    reg_path: Path | None = None
-    if vroot is not None:
-        data_dir = vroot / "知识库" / "_数据"
-        data_dir.mkdir(parents=True, exist_ok=True)
-        cross = data_dir / "跨项目.jsonl"
-        if not cross.exists():
-            cross.write_text("", encoding="utf-8")
-        k_paths.append(cross.as_posix())
-        local_kb = data_dir / f"{name}.jsonl"
-        if local_kb.is_file():
-            k_paths.append(local_kb.as_posix())
-
-    checklists = {
-        "probe": "- 灵感探针：用 reference/ 下的极简原生 PyTorch 快速验证关键假说，只报告实际跑过的结果。",
-        "paper": "- 专题成文：正文与视觉由主模型负责；日常 arXiv 出 PDF，用 % gate-sorry/TBD 记清待补数，定稿前清零。",
-        "program": "- 长期科学探索：开训前定好可证伪假说、干净基线和判错线；探索与修错免卡，发现沉淀入知识库。",
-    }
-    nb_path = proj / "NOTEBOOK.md"
-    if not nb_path.exists():
-        nb_path.write_text(
-            "# Project Notebook\n\n"
-            "<!-- Keep <=40 lines; update in place rather than appending logs. -->\n\n"
-            "## Verified Core Mechanisms\n"
-            "- (Record ablation-verified mechanisms and what breaks when removed.)\n\n"
-            "## Reusable Code & Eval Entrypoints\n"
-            "- (List canonical reference/, engine/, and eval/ paths; grep and reuse before writing new scripts.)\n\n"
-            "## Recent Probe Findings & Pitfalls\n"
-            "- (Jot down uncarded probe numbers and ruled-out pitfalls immediately.)\n",
-            encoding="utf-8",
-        )
-
-    brief_path = proj / ".agents" / "brief.json"
-    if not brief_path.is_file() or not brief_path.read_text(encoding="utf-8").strip():
-        brief_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg = {"project": name, "mode": mode, "notebook": "NOTEBOOK.md", "knowledge": k_paths, "checklist": checklists[mode]}
-        if memory_dir is not None:
-            cfg["memory_dir"] = memory_dir.resolve().as_posix()
-        brief_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    if shared_repo is not None:
-        sroot = shared_repo.resolve()
-        sroot.mkdir(parents=True, exist_ok=True)
-        template = REPO / "skills" / "research-gate" / "assets" / "shared-repo"
-        for src in template.rglob("*"):
-            if src.is_file():
-                dst = sroot / src.relative_to(template)
-                if not dst.exists():
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
-
-    if role == "research":
-        starters = {
-            "GOAL.md": f"# {name} — Research Goal\n\n- Mode: `{mode}`\n- Core problem & falsifiable criterion:\n  - (Define what counts as a real advance and what would falsify the current direction.)\n",
-            "BELIEFS.md": f"# {name} — Working Beliefs & Falsification Log\n\n| ID | Claim | Status | Evidence / Falsifier |\n|---|---|---|---|\n| B1 | (State first testable assumption) | open | (Link probe or run) |\n",
-            "RESULTS.json": json.dumps({"project": name, "mode": mode, "metrics": {}}, ensure_ascii=False, indent=2) + "\n",
-        }
-        for fname, content in starters.items():
-            fp = proj / fname
-            if not fp.exists():
-                fp.write_text(content, encoding="utf-8")
-
-    reg_issues: list[str] = []
-    if vroot is not None:
-        data_dir = vroot / "知识库" / "_数据"
-        lib = f"{name}成果库" if role == "research" else ""
-        if lib:
-            (vroot / lib / "论文草稿").mkdir(parents=True, exist_ok=True)
-            home = vroot / lib / "00-总览（先看这页）.md"
-            if not home.exists():
-                home.write_text(f"# {name} 成果库总览\n\n- 项目模式：`{mode}`\n", encoding="utf-8")
-
-        reg_path = data_dir / "项目.json"
-        reg: dict | None = {}
-        if reg_path.is_file():
-            try:
-                loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
-                if not isinstance(loaded, dict):
-                    reg = None
-                    reg_issues.append(f"registry {reg_path} root is {type(loaded).__name__} (expected JSON object); refused to overwrite")
-                else:
-                    reg = loaded
-            except (OSError, ValueError) as exc:
-                reg = None
-                reg_issues.append(f"registry {reg_path} is corrupt or unreadable ({exc}); refused to overwrite")
-        if reg is not None:
-            entry = dict(reg.get(name, {})) if isinstance(reg.get(name), dict) else {}
-            entry.update({"role": role, "status": "active", "root": proj.as_posix(), "mode": mode})
-            if lib:
-                entry["library"] = lib
-            pdir = paper_dir.resolve() if paper_dir is not None else (proj if (proj / "paper_gate.json").is_file() else None)
-            if pdir is not None:
-                pdirs = list(entry.get("paper_dirs", [])) if isinstance(entry.get("paper_dirs"), list) else []
-                if pdir.as_posix() not in pdirs:
-                    pdirs.append(pdir.as_posix())
-                entry["paper_dirs"] = pdirs
-            if shared_repo is not None:
-                entry["shared_repo"] = shared_repo.resolve().as_posix()
-            reg[name] = entry
-            tmp_reg = reg_path.with_name(f".{reg_path.name}.{os.getpid()}.tmp")
-            try:
-                with open(tmp_reg, "w", encoding="utf-8", newline="\n") as fh:
-                    fh.write(json.dumps(reg, ensure_ascii=False, indent=2) + "\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_reg, reg_path)
-            except BaseException:
-                tmp_reg.unlink(missing_ok=True)
-                raise
-
-    ok, issues = _check_brief(proj)
-    all_issues = [*issues, *reg_issues]
-    return {"ok": ok and not reg_issues, "issues": all_issues, "brief": brief_path, "registry": reg_path}
 
 
 def main(argv: list[str] | None = None) -> int:

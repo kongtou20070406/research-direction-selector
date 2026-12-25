@@ -2,15 +2,40 @@
 
 from __future__ import annotations
 
-import argparse, contextlib, ctypes, datetime as dt, difflib, hashlib, json, os, posixpath, re, secrets, socket, stat, sys, tempfile, time
+import argparse
+import datetime as dt
+import difflib
+import hashlib
+import json
+import os
+import posixpath
+import re
+import socket
+import stat
+import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from _gate_io import (  # noqa: E402
+    LEGACY_STATUS_MAP,
+    LockConflictError as _LockConflictError,
+    atomic_write_json as _gate_atomic_write_json,
+    is_reparse_or_symlink as _is_reparse_or_symlink,
+    is_truthy_flag as _truthy,
+    normalize_status as _norm_status,
+    pid_alive as _pid_alive,
+    program_lock as _gate_program_lock,
+    safe_read_json as _safe_read_json,
+    try_recover_stale_lock as _gate_recover_stale_lock,
+)
 
 VALID_RELATIONS = ("replaces", "supplements", "confirms", "challenges")
 EVIDENCE_REQUIRED_RELATIONS = ("replaces", "confirms", "challenges")
 HANDOFF_COLUMNS = ("verified_facts", "agent_inferences", "open_conflicts", "unverified_criteria")
-LEGACY_STATUS_MAP = {"proved": "confirmed", "done": "confirmed", "pass": "confirmed", "supported": "confirmed", "partial": "unproven", "fail": "falsified", "refuted": "falsified", "parked": "retired"}
 _HOST = socket.gethostname()
 _EXT_PAT = "json|jsonl|md|txt|csv|tsv|py|tex|pdf|log|yaml|yml|toml|ini|cfg|sh|ps1|pt|pth|ckpt|npz|npy|png|svg|html|xml|cpp|hpp|cu|rs|js|ts|mjs|lean|sha256"
 _PSEG = r"[^\s<>()\[\]'\x22`,;:!?|（），。；：！？”“‘’/\\]"
@@ -34,7 +59,11 @@ _FILE_PTR_RE = re.compile(
 )
 _LINE_SUFFIX_RE = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", re.I)
 _LOCKED_RE = re.compile(r"\bLOCKED(?:\s+DESIGN)?\b|已锁定|锁定设计|锁死设计", re.I)
-_NEG_OP_RE = re.compile(r"\b(?:not|no|never|cannot|can't|won't|wouldn't|shouldn't|couldn't|doesn't|don't|didn't|isn't|aren't|wasn't|weren't|without)\b|没有|不能|不会|并不|并非|并未|不|未|非|无", re.I)
+_NEG_OP_RE = re.compile(
+    r"\b(?:not|no|never|cannot|can't|won't|wouldn't|shouldn't|couldn't|doesn't|"
+    r"don't|didn't|isn't|aren't|wasn't|weren't|without)\b|没有|不能|不会|并不|并非|并未|不|未|非|无",
+    re.I,
+)
 _NEG_PRED_RE = re.compile(r"\b(?:fails?|failed|failing|false|refuted|falsified)\b|失败|证伪", re.I)
 _PLACEHOLDER_ITEM_RE = re.compile(r"^(?:none|n/a|null|tbd|\(none\)|无|暂无|—|-|\s)*$", re.I)
 _PLACEHOLDER_VALS = frozenset({"none", "null", "n/a", "tbd", "todo", "unknown", "missing", "pending"})
@@ -51,123 +80,20 @@ _JSON_KEY_ALIASES = {
 }
 
 
-class _LockConflictError(RuntimeError):
-    pass
-
-
-def _norm_status(raw: object) -> str:
-    st = str(raw or "open").strip().lower()
-    return LEGACY_STATUS_MAP.get(st, st)
-
-
-def _truthy(val: object) -> bool:
-    return bool(val) if isinstance(val, (bool, int, float)) else str(val or "").strip().lower() not in ("", "0", "false", "no", "none", "null")
-
-
 def _is_degraded(obj: dict) -> bool:
     return _truthy(obj.get("degraded_fallback")) or bool(str(obj.get("degraded_from") or "").strip())
 
 
-def _is_reparse_or_symlink(st: os.stat_result) -> bool:
-    return stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400))
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0: return False
-    if os.name == "nt":
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.OpenProcess.argtypes, k32.OpenProcess.restype = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p
-        k32.GetExitCodeProcess.argtypes, k32.GetExitCodeProcess.restype = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int
-        k32.CloseHandle.argtypes, k32.CloseHandle.restype = [ctypes.c_void_p], ctypes.c_int
-        h = k32.OpenProcess(0x1000, 0, int(pid))
-        if not h: return ctypes.get_last_error() == 5
-        try:
-            code = ctypes.c_uint32(0)
-            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259
-        finally: k32.CloseHandle(h)
-    try: os.kill(pid, 0); return True
-    except ProcessLookupError: return False
-    except PermissionError: return True
-
-
 def _try_recover_stale_lock(lock_path: Path, stale_sec: float) -> bool:
-    try:
-        st1 = os.lstat(lock_path)
-        if _is_reparse_or_symlink(st1) or not stat.S_ISREG(st1.st_mode) or st1.st_size > 4096: return False
-        raw = lock_path.read_bytes()
-    except OSError: return False
-    age = time.time() - st1.st_mtime
-    try: info = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError): info = None
-    if not isinstance(info, dict):
-        if age <= max(stale_sec, 30.0): return False
-    else:
-        h_pid, h_host = info.get("pid"), str(info.get("host") or "")
-        if h_host != _HOST or not isinstance(h_pid, int) or _pid_alive(h_pid) or age <= stale_sec: return False
-    try:
-        st2 = os.lstat(lock_path)
-        if (st2.st_dev, st2.st_ino) != (st1.st_dev, st1.st_ino) or lock_path.read_bytes() != raw: return False
-        os.unlink(lock_path)
-        return True
-    except OSError: return False
+    return _gate_recover_stale_lock(lock_path, stale_sec, host=_HOST)
 
 
-@contextlib.contextmanager
 def _program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 1.5):
-    lock_path = path.with_name(f".{path.name}.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    blob = (json.dumps({"pid": os.getpid(), "host": _HOST, "ts": time.time(), "token": secrets.token_hex(12)}) + "\n").encode("utf-8")
-    deadline = time.monotonic() + max(0.0, float(wait_sec))
-    my_id: tuple[int, int] | None = None
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-    while True:
-        try:
-            fd = os.open(str(lock_path), flags, 0o600)
-            try:
-                os.write(fd, blob); os.fsync(fd)
-                fst = os.fstat(fd)
-                my_id = (fst.st_dev, fst.st_ino)
-            finally: os.close(fd)
-            break
-        except FileExistsError:
-            if _try_recover_stale_lock(lock_path, stale_sec): continue
-            if time.monotonic() >= deadline:
-                raise _LockConflictError(f"concurrent writer lock conflict on {lock_path}")
-            time.sleep(0.015)
-    try: yield
-    finally:
-        if my_id is not None:
-            try:
-                cur_st = os.lstat(lock_path)
-                if (cur_st.st_dev, cur_st.st_ino) == my_id and lock_path.read_bytes() == blob:
-                    os.unlink(lock_path)
-            except OSError: pass
-
-
-def _safe_read_json(path: Path, *, max_bytes: int = 2 * 1024 * 1024) -> dict | None:
-    try:
-        st = os.lstat(path)
-        if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes: return None
-        obj = json.loads(path.read_text(encoding="utf-8-sig"))
-        return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError, RecursionError): return None
+    return _gate_program_lock(path, stale_sec=stale_sec, wait_sec=wait_sec, host=_HOST)
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    blob = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(blob); fh.flush(); os.fsync(fh.fileno())
-        for attempt in range(4):
-            try: os.replace(tmp_path, path); return
-            except PermissionError:
-                if attempt == 3: raise
-                time.sleep(0.02 * (attempt + 1))
-    except BaseException:
-        tmp_path.unlink(missing_ok=True); raise
+    _gate_atomic_write_json(path, data, sort_keys=False, retries=4)
 
 
 def _canonical_program_path(path: Path) -> tuple[Path | None, str]:
@@ -250,10 +176,18 @@ def _extract_evidence_pointers(text: str, *, _allow_md_links: bool = True) -> li
         for m in pat.finditer("".join(work)):
             scheme = "run_id" if m.group(1).lower() == "run" else m.group(1).lower()
             val = m.group(2).rstrip(".,;:!?)]}")
-            rec = {"raw": m.group(0).rstrip(".,;:!?)]}"), "kind": kind, "norm": f"{scheme}:{val.lower()}", "file_path": None} if (not check_ph or (val.lower() not in _PLACEHOLDER_VALS and len(val) >= 2)) else None
+            ok_val = not check_ph or (val.lower() not in _PLACEHOLDER_VALS and len(val) >= 2)
+            rec = (
+                {"raw": m.group(0).rstrip(".,;:!?)]}"), "kind": kind, "norm": f"{scheme}:{val.lower()}", "file_path": None}
+                if ok_val
+                else None
+            )
             _take(m.start(), m.end(), rec)
-    for m in _BARE_UUID_RE.finditer("".join(work)): _take(m.start(), m.end(), {"raw": m.group(0), "kind": "uuid", "norm": f"uuid:{m.group(1).lower()}", "file_path": None})
-    for m in _FILE_PTR_RE.finditer("".join(work)): _take(m.start(), m.end(), {"raw": m.group(0), "kind": "file", "norm": _norm_file_source(m.group(0)), "file_path": _LINE_SUFFIX_RE.sub("", m.group(0))})
+    for m in _BARE_UUID_RE.finditer("".join(work)):
+        _take(m.start(), m.end(), {"raw": m.group(0), "kind": "uuid", "norm": f"uuid:{m.group(1).lower()}", "file_path": None})
+    for m in _FILE_PTR_RE.finditer("".join(work)):
+        raw_fp = m.group(0)
+        _take(m.start(), m.end(), {"raw": raw_fp, "kind": "file", "norm": _norm_file_source(raw_fp), "file_path": _LINE_SUFFIX_RE.sub("", raw_fp)})
     return found
 
 
@@ -362,7 +296,14 @@ def evolve_proposition(
             edges.append(edge)
             if eff_rel == "replaces": to_prop["superseded_by"], to_prop["superseded_at"] = fid, now_iso
             _atomic_write_json(canon_chk, prog)
-            return {"ok": True, "program": str(canon_chk), "edge": edge, "downgraded": downgraded, "downgrade_reason": edge["downgrade_reason"], "superseded_target": eff_rel == "replaces"}
+            return {
+                "ok": True,
+                "program": str(canon_chk),
+                "edge": edge,
+                "downgraded": downgraded,
+                "downgrade_reason": edge["downgrade_reason"],
+                "superseded_target": eff_rel == "replaces",
+            }
     except _LockConflictError as exc:
         return {"ok": False, "code": "LOCK_CONFLICT", "errors": [str(exc)]}
 
@@ -394,10 +335,14 @@ def parse_handoff(target: Path | str | dict) -> dict:
             val = obj[key]
             for entry in (val if isinstance(val, list) else ([val] if isinstance(val, str) else [])):
                 if isinstance(entry, dict):
-                    parts = [str(entry[f]).strip() for f in ("text", "statement", "claim", "fact", "summary", "item", "conflict", "criterion") if isinstance(entry.get(f), str) and entry[f].strip()]
+                    text_keys = ("text", "statement", "claim", "fact", "summary", "item", "conflict", "criterion")
+                    parts = [str(entry[f]).strip() for f in text_keys if isinstance(entry.get(f), str) and entry[f].strip()]
                     for f in ("evidence", "pointers", "pointer", "source", "sources", "ref", "refs"):
                         ev = entry.get(f)
-                        parts.extend([ev.strip()] if isinstance(ev, str) and ev.strip() else [str(x).strip() for x in (ev if isinstance(ev, list) else []) if str(x or "").strip()])
+                        if isinstance(ev, str) and ev.strip():
+                            parts.append(ev.strip())
+                        elif isinstance(ev, list):
+                            parts.extend(str(x).strip() for x in ev if str(x or "").strip())
                     _add(col, " ".join(parts))
                 elif entry is not None: _add(col, str(entry))
         return {**sections, "present_sections": present, "format": "json", "source": source}
@@ -462,7 +407,11 @@ def _claims_match(fact: str, prev_inference: str) -> bool:
     if a == b: return True
     min_c = min(len(a), len(b))
     if (min_c >= 10 or min(len(re.findall(r"[\u4e00-\u9fff]", a)), len(re.findall(r"[\u4e00-\u9fff]", b))) >= 4) and (a in b or b in a): return True
-    toks = [c if len(c) >= 3 else all_t for all_t in (set(re.findall(r"[a-z0-9]+", n)) | set(re.findall(r"[\u4e00-\u9fff]", n)) for n in (a, b)) for c in ({t for t in all_t if t not in _STOPWORDS},)]
+    toks = []
+    for norm_s in (a, b):
+        all_t = set(re.findall(r"[a-z0-9]+", norm_s)) | set(re.findall(r"[\u4e00-\u9fff]", norm_s))
+        filt = {t for t in all_t if t not in _STOPWORDS}
+        toks.append(filt if len(filt) >= 3 else all_t)
     ta, tb = toks[0], toks[1]
     if ta and tb:
         inter = len(ta & tb)
@@ -476,7 +425,11 @@ def check_handoff_fossilization(
 ) -> dict:
     """Deterministically verify verified_facts grounding, file existence, and inference anti-fossilization."""
     def _fail(code: str, msg: str) -> dict:
-        return {"ok": False, "defects": [{"code": code, "item": "", "message": msg}], "defect_codes": [code], "errors": [f"{code}: {msg}"], "advisories": [], "counts": {}, "sections": {}}
+        return {
+            "ok": False, "defects": [{"code": code, "item": "", "message": msg}],
+            "defect_codes": [code], "errors": [f"{code}: {msg}"],
+            "advisories": [], "counts": {}, "sections": {},
+        }
     try: cur = parse_handoff(current)
     except (OSError, ValueError) as exc: return _fail("INVALID_HANDOFF", str(exc))
     eff_root = Path(root).expanduser().resolve() if root is not None else None
@@ -519,7 +472,12 @@ def check_handoff_fossilization(
         if prev is not None:
             for prev_inf in prev["agent_inferences"]:
                 if _claims_match(item, prev_inf):
-                    if not (valid_norms - prev_all_ptrs): _defect("INFERENCE_FOSSILIZED", item, f"previous agent_inference promoted without new evidence: {item[:120]}", previous_inference=prev_inf)
+                    if not (valid_norms - prev_all_ptrs):
+                        _defect(
+                            "INFERENCE_FOSSILIZED", item,
+                            f"previous agent_inference promoted without new evidence: {item[:120]}",
+                            previous_inference=prev_inf,
+                        )
                     break
 
     advisories = [f"OPEN_CONFLICT: {c}" for c in cur["open_conflicts"]]
@@ -547,14 +505,27 @@ def render_handoff_template(
     next_step: str = "", as_json: bool = False,
 ) -> str:
     """Render a 4-column anti-fossilization handoff template (Markdown or JSON)."""
-    payload = {"verified_facts": list(verified_facts or []), "agent_inferences": list(agent_inferences or []), "open_conflicts": list(open_conflicts or []), "unverified_criteria": list(unverified_criteria or [])}
+    payload = {
+        "verified_facts": list(verified_facts or []),
+        "agent_inferences": list(agent_inferences or []),
+        "open_conflicts": list(open_conflicts or []),
+        "unverified_criteria": list(unverified_criteria or []),
+    }
     if as_json:
-        if next_step.strip(): payload["next_step"] = next_step.strip()
+        if next_step.strip():
+            payload["next_step"] = next_step.strip()
         return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     out = ["# Session Handoff", ""]
-    for title, key in (("Verified Facts", "verified_facts"), ("Agent Inferences", "agent_inferences"), ("Open Conflicts", "open_conflicts"), ("Unverified Criteria", "unverified_criteria")):
+    col_specs = (
+        ("Verified Facts", "verified_facts"),
+        ("Agent Inferences", "agent_inferences"),
+        ("Open Conflicts", "open_conflicts"),
+        ("Unverified Criteria", "unverified_criteria"),
+    )
+    for title, key in col_specs:
         out.extend([f"## {title}", *([f"- {it}" for it in payload[key]] or ["- (none)"]), ""])
-    if next_step.strip(): out.extend(["## Exact Next Step", f"- {next_step.strip()}", ""])
+    if next_step.strip():
+        out.extend(["## Exact Next Step", f"- {next_step.strip()}", ""])
     return "\n".join(out)
 
 
@@ -563,15 +534,43 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_ev = sub.add_parser("evolve", help="Record a typed belief edge in program.json.")
     p_ev.add_argument("program_json", type=Path)
-    for flag, kw in (("--from-id", {"required": True}), ("--to-id", {"required": True}), ("--relation", {"required": True, "choices": VALID_RELATIONS}), ("--evidence", {"action": "append", "default": []}), ("--degraded", {"action": "store_true"}), ("--unmatched-stabilizers", {"action": "store_true"}), ("--falsification-receipt", {"type": Path, "default": None}), ("--verified-falsification", {"action": "store_true"}), ("--root", {"type": Path, "default": None}), ("--note", {"default": ""}), ("--json", {"action": "store_true"})):
+    ev_flags = (
+        ("--from-id", {"required": True}),
+        ("--to-id", {"required": True}),
+        ("--relation", {"required": True, "choices": VALID_RELATIONS}),
+        ("--evidence", {"action": "append", "default": []}),
+        ("--degraded", {"action": "store_true"}),
+        ("--unmatched-stabilizers", {"action": "store_true"}),
+        ("--falsification-receipt", {"type": Path, "default": None}),
+        ("--verified-falsification", {"action": "store_true"}),
+        ("--root", {"type": Path, "default": None}),
+        ("--note", {"default": ""}),
+        ("--json", {"action": "store_true"}),
+    )
+    for flag, kw in ev_flags:
         p_ev.add_argument(flag, **kw)
     p_hc = sub.add_parser("handoff-check", help="Verify 4-column handoff pointers and anti-fossilization.")
     p_hc.add_argument("target", type=Path)
-    for flag, kw in (("--prev", {"type": Path, "default": None}), ("--root", {"type": Path, "default": None}), ("--program", {"type": Path, "default": None}), ("--json", {"action": "store_true"})):
+    hc_flags = (
+        ("--prev", {"type": Path, "default": None}),
+        ("--root", {"type": Path, "default": None}),
+        ("--program", {"type": Path, "default": None}),
+        ("--json", {"action": "store_true"}),
+    )
+    for flag, kw in hc_flags:
         p_hc.add_argument(flag, **kw)
     args = ap.parse_args(argv)
-    res = evolve_proposition(args.program_json, args.from_id, args.to_id, args.relation, evidence=args.evidence, degraded=args.degraded, unmatched_stabilizers=args.unmatched_stabilizers, falsification_receipt=args.falsification_receipt, verified_falsification=args.verified_falsification, note=args.note, root=args.root) if args.cmd == "evolve" else check_handoff_fossilization(args.target, previous=args.prev, root=args.root, program_path=args.program)
-    if args.json: print(json.dumps(res, ensure_ascii=False, indent=2))
+    if args.cmd == "evolve":
+        res = evolve_proposition(
+            args.program_json, args.from_id, args.to_id, args.relation,
+            evidence=args.evidence, degraded=args.degraded, unmatched_stabilizers=args.unmatched_stabilizers,
+            falsification_receipt=args.falsification_receipt, verified_falsification=args.verified_falsification,
+            note=args.note, root=args.root,
+        )
+    else:
+        res = check_handoff_fossilization(args.target, previous=args.prev, root=args.root, program_path=args.program)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
     elif res.get("ok"):
         if args.cmd == "evolve":
             ed = res["edge"]
@@ -579,10 +578,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"OK {ed['id']}: {ed['from_id']} --{ed['relation']}--> {ed['to_id']} [sources={ed['evidence_sources']}]{suf}")
         else:
             c = res["counts"]
-            print(f"OK handoff: facts={c['verified_facts']} inferences={c['agent_inferences']} conflicts={c['open_conflicts']} criteria={c['unverified_criteria']}")
-            for adv in res.get("advisories") or []: print(f"ADVISORY {adv}")
+            print(
+                f"OK handoff: facts={c['verified_facts']} inferences={c['agent_inferences']} "
+                f"conflicts={c['open_conflicts']} criteria={c['unverified_criteria']}"
+            )
+            for adv in res.get("advisories") or []:
+                print(f"ADVISORY {adv}")
     else:
-        for err in res.get("errors") or [res.get("code") or "FAILED"]: print(f"ERROR {err}")
+        for err in res.get("errors") or [res.get("code") or "FAILED"]:
+            print(f"ERROR {err}")
     return 0 if res.get("ok") else 1
 
 

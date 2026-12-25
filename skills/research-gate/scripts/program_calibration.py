@@ -7,19 +7,13 @@ from pathlib import Path
 from typing import Callable
 
 sys.dont_write_bytecode = True
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from _gate_io import is_truthy_flag  # noqa: E402, F401
 
 VALID_EVAL_STAGES = ("", "mechanism_isolation", "system_integration")
-
-
-def is_truthy_flag(val: object) -> bool:
-    """Interpret booleans, numbers, and string flags safely without treating 'false'/'0' as True."""
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return val != 0
-    if isinstance(val, str):
-        return val.strip().lower() not in ("", "0", "false", "no", "none", "null")
-    return bool(val)
 
 
 def normalize_eval_stage(stage: str | None) -> str:

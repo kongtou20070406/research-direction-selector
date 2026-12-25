@@ -7,7 +7,6 @@ import json
 import os
 import secrets
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -16,6 +15,11 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import rds_fs_util  # noqa: E402
 
 DEFAULT_EXEC_TIMEOUT = 0
 DEFAULT_IDLE_TIMEOUT = 300
@@ -120,22 +124,7 @@ def isolated_temp_dir(prefix: str = "rds_iso_", *, base_dir: Path | None = None)
 def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is not None:
         return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                capture_output=True,
-                timeout=5,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-            )
-        except OSError:
-            pass
-    else:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (OSError, AttributeError):
-            pass
+    rds_fs_util.kill_pid_tree(int(proc.pid), sigkill_only=True, timeout=5.0)
     try:
         proc.kill()
     except OSError:
@@ -358,7 +347,16 @@ def run_openai_http(
         content = str(content)
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(content, encoding="utf-8")
-        vis_warn = "WARNING: openai-http backend is text-only; staged page PNGs were NOT visually inspected.\n" if ("page-01.png" in prompt or "Rendered manuscript page" in prompt or "Rendered Page 1-2" in prompt) else ""
+        has_visual_ref = (
+            "page-01.png" in prompt
+            or "Rendered manuscript page" in prompt
+            or "Rendered Page 1-2" in prompt
+        )
+        vis_warn = (
+            "WARNING: openai-http backend is text-only; staged page PNGs were NOT visually inspected.\n"
+            if has_visual_ref
+            else ""
+        )
         proc = subprocess.CompletedProcess(["openai-http", chosen], 0, stdout=content, stderr=vis_warn)
         setattr(proc, "actual_model", chosen)
         return proc

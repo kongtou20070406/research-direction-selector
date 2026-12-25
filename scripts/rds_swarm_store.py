@@ -383,19 +383,6 @@ def board_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def a2a_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
-    d = dict(row)
-    return {
-        "id": int(d["id"]),
-        "from_worker": d["from_worker"],
-        "to_worker": d["to_worker"],
-        "message": d["message"],
-        "context_refs": _loads_json(d.get("context_refs_json"), []),
-        "delivered": bool(int(d.get("delivered") or 0)),
-        "created_at": float(d["created_at"]),
-    }
-
-
 def tombstone_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     d = dict(row)
     return {
@@ -573,14 +560,6 @@ def release_a2a_claims(conn: sqlite3.Connection, swarm_id: str, *, claim_id: str
             "WHERE swarm_id = ? AND to_worker = ? AND delivered = 0 AND claimed_by IS NOT NULL",
             (swarm_id, to_worker),
         )
-
-
-def mark_a2a_delivered(conn: sqlite3.Connection, swarm_id: str, msg_ids: list[int]) -> None:
-    ids = [int(i) for i in msg_ids if int(i) > 0]
-    if not ids:
-        return
-    qmarks = ",".join("?" for _ in ids)
-    conn.execute(f"UPDATE a2a_messages SET delivered = 1 WHERE swarm_id = ? AND id IN ({qmarks})", [swarm_id, *ids])
 
 
 def get_rpc_request(conn: sqlite3.Connection, scope: str, request_id: str) -> dict[str, Any] | None:

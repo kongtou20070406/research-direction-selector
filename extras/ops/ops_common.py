@@ -59,13 +59,15 @@ def resolve_ops_or_gate(name: str) -> Path | None:
     return None
 
 
-def write_atomic(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text via a temporary sibling file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_suffix(f".{uuid4().hex}.tmp")
+def write_atomic(path: Path, content: str, *, newline: str | None = "\n") -> Path:
+    """Atomically write UTF-8 text via a unique sibling file."""
+    target = Path(path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.with_name(f"{target.name}.{uuid4().hex}.tmp")
     try:
-        staged.write_text(content, encoding="utf-8")
-        staged.replace(path)
+        staged.write_text(content, encoding="utf-8", newline=newline)
+        staged.replace(target)
+        return target
     finally:
         staged.unlink(missing_ok=True)
 
@@ -366,20 +368,40 @@ def format_proofline_env_status(repo_root: Path | None = None) -> tuple[str, str
 
 def pid_alive(pid) -> bool:
     """Return True if process ``pid`` is currently alive on Windows or POSIX."""
-    if not pid or pid <= 0:
+    if not pid or isinstance(pid, bool):
+        return False
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
         return False
     if os.name == "nt":
-        cmd = ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]
-        result = subprocess.run(cmd, capture_output=True, check=True, **WIN_NO_WINDOW)
-        return f'","{pid}","'.encode("ascii") in result.stdout
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        handle = k32.OpenProcess(0x1000, 0, pid_int)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            code = ctypes.c_uint32(0)
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            k32.CloseHandle(handle)
     try:
-        child, _ = os.waitpid(pid, os.WNOHANG)
+        child, _ = os.waitpid(pid_int, os.WNOHANG)
     except ChildProcessError:
         child = 0
     if child:
         return False
     try:
-        os.kill(pid, 0)
+        os.kill(pid_int, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -396,9 +418,12 @@ def file_lock(path: Path, *, wait: bool = False):
             try:
                 if os.name == "nt":
                     import msvcrt
+
+                    file.seek(0)
                     msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
+
                     fcntl.flock(file, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
             except OSError as exc:

@@ -18,6 +18,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_swarm_runtime as rt  # noqa: E402
 
@@ -71,59 +72,29 @@ _BUCKET_HARNESS_ORDER: dict[str, tuple[str, ...]] = {
 
 
 def _quota_router_mod():
-    try:
-        import quota_router  # noqa: E402
-
-        return quota_router
-    except Exception:
-        return None
+    return rds_fs_util.load_quota_router()
 
 
 def gemini_executable(*, which_fn=None) -> list[str]:
     """Resolve the `gemini` CLI executable (unwrapping Windows `.cmd` shims to `[node, entry]` when present)."""
-    explicit = os.environ.get("RDS_GEMINI_BIN", "").strip()
-    if explicit:
-        return [explicit]
-    wfn = which_fn or shutil.which
-    exe = wfn("gemini") or "gemini"
-    if os.name == "nt" and Path(exe).suffix.lower() in {"", ".cmd", ".bat"}:
-        base = Path(exe).parent
-        for rel in (
-            "node_modules/@google/gemini-cli/dist/index.js",
-            "node_modules/@google/gemini-cli/bundle/gemini.js",
-        ):
-            entry = base / rel
-            if entry.is_file():
-                node = wfn("node") or "node"
-                return [node, str(entry)]
-    return [exe]
+    rels = ("node_modules/@google/gemini-cli/dist/index.js", "node_modules/@google/gemini-cli/bundle/gemini.js")
+    return rds_fs_util.resolve_node_cli("gemini", rels, env_var="RDS_GEMINI_BIN", which_fn=which_fn, fallback_name=True) or ["gemini"]
 
 
 def harness_executable(harness: str, *, which_fn=None) -> list[str]:
     """Resolve normalized argv prefix for a supported harness."""
     h = (harness or "").strip().lower()
-    if h == "pi":
-        if which_fn is not None:
-            explicit = os.environ.get("RDS_PI_BIN", "").strip()
-            return [explicit] if explicit else [which_fn("pi") or "pi"]
-        return rds_profile.pi_executable()
-    if h == "codex":
-        explicit = os.environ.get("RDS_CODEX_BIN", "").strip()
-        if explicit:
-            return [explicit]
-        if which_fn is not None:
-            return [which_fn("codex") or "codex"]
-        return rds_profile.codex_executable()
-    if h == "claude":
-        explicit = os.environ.get("RDS_CLAUDE_BIN", "").strip()
-        if explicit:
-            return [explicit]
-        if which_fn is not None:
-            return [which_fn("claude") or "claude"]
-        return rds_profile.claude_executable()
     if h == "gemini":
         return gemini_executable(which_fn=which_fn)
-    raise ValueError(f"unsupported harness: {harness}")
+    env_map = {"pi": "RDS_PI_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN"}
+    if h not in env_map:
+        raise ValueError(f"unsupported harness: {harness}")
+    explicit = os.environ.get(env_map[h], "").strip()
+    if explicit and (h != "pi" or which_fn is not None):
+        return [explicit]
+    if which_fn is not None:
+        return [which_fn(h) or h]
+    return {"pi": rds_profile.pi_executable, "codex": rds_profile.codex_executable, "claude": rds_profile.claude_executable}[h]()
 
 
 def _binary_present(harness: str, *, which_fn=None) -> str | None:
@@ -134,18 +105,19 @@ def _binary_present(harness: str, *, which_fn=None) -> str | None:
     return (which_fn or shutil.which)(harness)
 
 
+def _pi_agent_dir(home: Path | None = None) -> Path:
+    env_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    if home is None and env_dir:
+        return Path(env_dir).expanduser()
+    return (home or Path.home()) / ".pi" / "agent"
+
+
 def read_pi_configured_models(*, home: Path | None = None) -> list[str]:
     """Read configured model IDs from `~/.pi/agent/models.json` (0-token, never exposes secrets)."""
     if home is None and ("PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules):
         return []
-    base = Path(os.environ.get("PI_CODING_AGENT_DIR", "").strip()).expanduser() if (home is None and os.environ.get("PI_CODING_AGENT_DIR", "").strip()) else ((home or Path.home()) / ".pi" / "agent")
-    mf = base / "models.json"
-    if not mf.is_file():
-        return []
-    try:
-        data = json.loads(mf.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return []
+    mf = _pi_agent_dir(home) / "models.json"
+    data = rds_fs_util.read_json_safe(mf)
     provs = data.get("providers") if isinstance(data, dict) else None
     if not isinstance(provs, dict):
         return []
@@ -217,7 +189,7 @@ def _probe_harness_auth(
         models = read_pi_configured_models(home=home)
         if models:
             return True, f"pi_models({len(models)})", models
-        base = Path(os.environ.get("PI_CODING_AGENT_DIR", "").strip()).expanduser() if (home is None and os.environ.get("PI_CODING_AGENT_DIR", "").strip()) else (h_home / ".pi" / "agent")
+        base = _pi_agent_dir(home) if home is None else (h_home / ".pi" / "agent")
         if (base / "settings.json").is_file():
             return True, "pi_settings", models
         for env_k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"):
@@ -335,13 +307,9 @@ def probe_harnesses(
         rec_pairs[bname] = {"harness": sel["harness"], "model": sel["model"], "reason": sel["reason"]}
     rec_by_role = {k: rec_pairs[k]["harness"] for k in ("coding", "review", "research")}
     return {
-        "ok": True,
-        "harnesses": harnesses,
-        "available_harnesses": avail_list,
-        "unauthenticated_harnesses": unauth_list,
-        "recommended_by_role": rec_by_role,
-        "recommended_pairs": rec_pairs,
-        "total_probe_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
+        "ok": True, "harnesses": harnesses, "available_harnesses": avail_list,
+        "unauthenticated_harnesses": unauth_list, "recommended_by_role": rec_by_role,
+        "recommended_pairs": rec_pairs, "total_probe_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
     }
 
 
@@ -436,26 +404,44 @@ def _default_model_for_harness(harness: str, *, write_enabled: bool = False, buc
     return ""
 
 
+def _alias_matches(alias: str, target: str) -> bool:
+    a = (alias or "").strip().lower()
+    t = (target or "").strip().lower()
+    if not a or not t:
+        return False
+    if a == t:
+        return True
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", t))
+
+
 def _pair_quota_penalty(harness: str, model: str, *, cooldowns: dict[str, Any], providers: dict[str, Any]) -> int:
     """Return 0 (healthy), 1 (conserve), or 2 (cooldown/exhausted) for a `(harness, model)` pair."""
     low_m = (model or "").strip().lower()
     m_tokens = [tok for tok in (low_m, low_m.split("/", 1)[0] if "/" in low_m else "", low_m.split("/")[-1]) if tok]
-    aliases = (*_HARNESS_PROVIDER_MAP.get(harness, (harness,)), *m_tokens)
+    h_aliases = _HARNESS_PROVIDER_MAP.get(harness, (harness,))
+    aliases = (*h_aliases, *m_tokens)
     for key in cooldowns:
         lk = str(key).lower()
-        if low_m and low_m in lk:
+        if low_m and _alias_matches(low_m, lk):
             return 2
-        if any(a and a in lk for a in _HARNESS_PROVIDER_MAP.get(harness, (harness,))):
+        if any(_alias_matches(a, lk) for a in h_aliases):
             return 2
-    for prov_name, pinfo in providers.items():
+    prov_map = providers.get("providers") if isinstance(providers.get("providers"), dict) else providers
+    penalty = 0
+    for prov_name, pinfo in prov_map.items():
+        if not isinstance(pinfo, dict):
+            continue
         lp = str(prov_name).lower()
-        if any(a and a in lp for a in aliases) and isinstance(pinfo, dict):
-            st = str(pinfo.get("status") or "").lower()
-            if st in ("exhausted", "blocked", "rate_limited"):
-                return 2
-            if st in ("conserve", "warning", "low"):
-                return 1
-    return 0
+        if not any(_alias_matches(a, lp) for a in aliases):
+            continue
+        if pinfo.get("cooled_down") is True or pinfo.get("available") is False:
+            return 2
+        st = str(pinfo.get("pace_status") or pinfo.get("status") or "").lower()
+        if st in ("exhausted", "blocked", "rate_limited"):
+            return 2
+        if st in ("conserve", "warning", "low"):
+            penalty = max(penalty, 1)
+    return penalty
 
 
 def select_harness(
@@ -481,7 +467,11 @@ def select_harness(
         explicit_model = ""
 
     if req != "auto":
-        eff_model = explicit_model if (explicit_model and is_model_compatible_with_harness(req, explicit_model)) else _default_model_for_harness(req, write_enabled=write_enabled, bucket=bucket, profile=prof)
+        eff_model = (
+            explicit_model
+            if (explicit_model and is_model_compatible_with_harness(req, explicit_model))
+            else _default_model_for_harness(req, write_enabled=write_enabled, bucket=bucket, profile=prof)
+        )
         return {
             "harness": req,
             "model": eff_model,
@@ -563,7 +553,9 @@ def select_harness(
         try:
             if pools:
                 quotas, _ = qr.fetch_gateway_state(allow_network=allow_network, fresh_only=True)
-                providers = qr.summarize_providers(quotas) or {}
+                prov_summary = qr.summarize_providers(quotas) or {}
+                raw_p = prov_summary.get("providers") if isinstance(prov_summary, dict) else None
+                providers = raw_p if isinstance(raw_p, dict) else (prov_summary if isinstance(prov_summary, dict) else {})
         except Exception:
             providers = {}
 

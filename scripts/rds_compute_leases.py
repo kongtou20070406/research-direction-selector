@@ -7,11 +7,17 @@ import datetime as _dt
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import rds_fs_util  # noqa: E402
 
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, threading.Lock] = {}
@@ -38,34 +44,7 @@ def _default_queue_path(lease_path: Path | None = None) -> Path:
 
 
 def _pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
-        return True
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            k32 = ctypes.windll.kernel32
-            h = k32.OpenProcess(0x1000, False, int(pid))
-            if not h:
-                return ctypes.GetLastError() == 5
-            try:
-                code = ctypes.c_ulong(0)
-                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return int(code.value) == 259
-                return True
-            finally:
-                k32.CloseHandle(h)
-        except Exception:
-            return True
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return rds_fs_util.pid_alive(pid, default_invalid=True)
 
 
 class CorruptLeaseStoreError(RuntimeError):
@@ -73,7 +52,7 @@ class CorruptLeaseStoreError(RuntimeError):
 
 
 @contextlib.contextmanager
-def _compute_lock(lease_path: Path, *, timeout_sec: float = 10.0, stale_sec: float = 30.0):
+def _compute_lock(lease_path: Path, *, timeout_sec: float = 10.0):
     """Cross-platform mutex: in-process thread lock + OS file lock (msvcrt/flock) with zero directory-delete ABA."""
     lock_file = lease_path.with_name(f"{lease_path.name}.lock")
     lock_file.parent.mkdir(parents=True, exist_ok=True)
@@ -148,10 +127,7 @@ def _load_raw_leases(path: Path, *, strict: bool = False) -> list[dict[str, Any]
 
 
 def _save_raw_leases(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    rds_fs_util.atomic_write_json(path, rows, indent=2)
 
 
 def load_leases(

@@ -57,6 +57,11 @@ def check_parity(
 ) -> dict:
     """Verify forward & backward numerical parity across all output tensors while rejecting detached/degenerate grads."""
     torch = _import_torch()
+    if check_backward:
+        for fn in (ref_fn, cand_fn):
+            if isinstance(fn, torch.nn.Module):
+                for p in fn.parameters():
+                    p.grad = None
     ref_in = tuple(x.detach().clone().requires_grad_(check_backward and x.is_floating_point()) if isinstance(x, torch.Tensor) else x for x in inputs)
     cand_in = tuple(x.detach().clone().requires_grad_(check_backward and x.is_floating_point()) if isinstance(x, torch.Tensor) else x for x in inputs)
 
@@ -133,6 +138,42 @@ def check_parity(
                     bwd_diff = max(bwd_diff, gdiff)
                     if not torch.allclose(xr.grad, xc.grad, atol=atol, rtol=rtol):
                         errors.append(f"Backward parity failed on input[{idx}]: max_abs_diff={gdiff:.3e}")
+            elif isinstance(ref_fn, torch.nn.Module) and isinstance(cand_fn, torch.nn.Module):
+                ref_params = [(n, p) for n, p in ref_fn.named_parameters() if p.requires_grad]
+                cand_params = [(n, p) for n, p in cand_fn.named_parameters() if p.requires_grad]
+                if len(ref_params) != len(cand_params):
+                    errors.append(
+                        f"Backward parameter count mismatch: ref={len(ref_params)} vs cand={len(cand_params)}"
+                    )
+                else:
+                    checked_p = 0
+                    max_psig = 0.0
+                    for (nr, pr), (_, pc) in zip(ref_params, cand_params):
+                        if tuple(pr.shape) != tuple(pc.shape):
+                            errors.append(f"Backward parameter shape mismatch on {nr}: {tuple(pr.shape)} vs {tuple(pc.shape)}")
+                            continue
+                        if pr.grad is None and pc.grad is None:
+                            continue
+                        if pr.grad is None or pc.grad is None:
+                            errors.append(
+                                f"Missing parameter gradient on {nr}: ref_grad={pr.grad is not None}, cand_grad={pc.grad is not None}"
+                            )
+                            continue
+                        checked_p += 1
+                        if not torch.isfinite(pr.grad).all() or not torch.isfinite(pc.grad).all():
+                            errors.append(f"Non-finite parameter gradient on {nr}")
+                            continue
+                        max_psig = max(max_psig, float(pr.grad.abs().max().item()))
+                        gdiff = float((pr.grad - pc.grad).abs().max().item())
+                        bwd_diff = max(bwd_diff, gdiff)
+                        if not torch.allclose(pr.grad, pc.grad, atol=atol, rtol=rtol):
+                            errors.append(f"Backward parity failed on parameter {nr}: max_abs_diff={gdiff:.3e}")
+                    if checked_p == 0:
+                        errors.append("No parameter gradients computed for integer-input backward parity check")
+                    elif max_psig < min_signal:
+                        errors.append(f"Degenerate near-zero parameter grad: max|grad|={max_psig:.3e} < {min_signal:.3e}")
+            else:
+                errors.append("No differentiable inputs or module parameters available for backward parity check")
 
     return {"ok": not errors, "fwd_max_diff": fwd_diff, "bwd_max_diff": bwd_diff, "fwd_signal": sig_fwd, "errors": errors}
 
@@ -140,6 +181,14 @@ def check_parity(
 def check_causal_blindness(fn: Callable, state, actions, *, tol: float = 1e-6, num_probes: int = 3) -> dict:
     """Verify strict future-action blindness: d(y_t)/d(a_{>t}) == 0 via multi-probe autograd + forward future perturbation."""
     torch = _import_torch()
+    if not isinstance(actions, torch.Tensor) or actions.ndim < 2 or int(actions.shape[1]) < 2:
+        shape_s = tuple(actions.shape) if isinstance(actions, torch.Tensor) else type(actions).__name__
+        return {
+            "ok": False,
+            "max_future_grad_leak": float("nan"),
+            "tol": tol,
+            "errors": [f"Causal blindness requires action sequence length T >= 2 (got shape={shape_s})"],
+        }
     a = actions.detach().clone().requires_grad_(True)
     y_raw = fn(state, a)
     outs = _collect_tensors(y_raw, torch)
@@ -455,7 +504,10 @@ def check_local_vram_guard(py_path: Path) -> dict:
     uses_cuda = ("torch" in src) and any(tok in src for tok in (".cuda(", 'device("cuda', "device('cuda", "torch.cuda.", '"cuda"', "'cuda'"))
     if not uses_cuda:
         return {"ok": True, "checked": True, "uses_cuda": False, "errors": []}
-    has_guard = ("set_per_process_memory_fraction" in src) or ("enforce_windows_vram_guard" in src)
+    has_guard = any(
+        tok in src
+        for tok in ("set_per_process_memory_fraction", "enforce_windows_vram_guard", "enforce_local_resource_guard")
+    )
     if has_guard:
         return {"ok": True, "checked": True, "uses_cuda": True, "errors": []}
     return {
@@ -464,7 +516,7 @@ def check_local_vram_guard(py_path: Path) -> dict:
         "uses_cuda": True,
         "errors": [
             f"{p.name}: local CUDA PyTorch script lacks `torch.cuda.set_per_process_memory_fraction(0.50)` "
-            "(or `enforce_windows_vram_guard()`) to reserve >=4-6 GB and avoid Windows WDDM shared-VRAM stall."
+            "(or `enforce_local_resource_guard()` / `enforce_windows_vram_guard()`) to reserve >=4-6 GB and avoid Windows WDDM shared-VRAM stall."
         ],
     }
 

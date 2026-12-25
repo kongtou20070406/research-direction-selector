@@ -29,6 +29,7 @@ import rds_taste  # noqa: E402
 _OPS_DIR = Path(__file__).resolve().parent
 if str(_OPS_DIR) not in sys.path:
     sys.path.insert(0, str(_OPS_DIR))
+import ops_common  # noqa: E402
 import research_hub_md  # noqa: E402
 from research_hub_md_fmt import parse_job_progress  # noqa: E402
 from research_hub_view import render_hub_html  # noqa: E402
@@ -244,12 +245,12 @@ def _load_colab(vault: Path) -> dict:
     if db_path.is_file() and "PYTEST_CURRENT_TEST" not in os.environ:
         try:
             with contextlib.closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
-                db_used = True
                 conn.row_factory = sqlite3.Row
                 for r in conn.execute("SELECT status, COUNT(*) AS c FROM jobs GROUP BY status").fetchall():
                     k = str(r["status"] or "").lower()
                     if k in counts:
                         counts[k] = max(counts[k], int(r["c"]))
+                db_used = True
                 rows = conn.execute(
                     "SELECT id, name, project, status, COALESCE(NULLIF(allocated_gpu, ''), gpus) AS gpu, account, "
                     "started_at, last_note, COALESCE(NULLIF(finished_at, ''), NULLIF(started_at, ''), created_at) AS ts "
@@ -290,9 +291,9 @@ def _load_colab(vault: Path) -> dict:
         prog = parse_job_progress(log_f, started_at=j.get("started_at", ""), status=j["status"], note=j.get("note", ""))
         j.update(prog)
 
-    if not counts["running"] and jobs_by_id:
-        counts["running"] = sum(1 for j in jobs_by_id.values() if j["status"] == "running")
-        counts["queued"] = sum(1 for j in jobs_by_id.values() if j["status"] == "queued")
+    if not db_used and jobs_by_id:
+        counts["running"] = max(counts["running"], sum(1 for j in jobs_by_id.values() if j["status"] == "running"))
+        counts["queued"] = max(counts["queued"], sum(1 for j in jobs_by_id.values() if j["status"] == "queued"))
         counts["done"] = sum(1 for j in jobs_by_id.values() if j["status"] == "done")
         counts["failed"] = sum(1 for j in jobs_by_id.values() if j["status"] == "failed")
     lg_raw = state.get("local_gpu")
@@ -303,10 +304,11 @@ def _load_colab(vault: Path) -> dict:
         util = _to_float(lg_raw.get("util_pct"))
         temp = _to_float(lg_raw.get("temp_c"))
         st_raw = str(lg_raw.get("status") or "").lower()
+        is_busy = st_raw in ("running", "busy")
         local_gpu = {
             "name": str(lg_raw.get("name")).replace("NVIDIA GeForce ", ""),
-            "status_zh": "运行中" if st_raw == "busy" else ("空闲" if st_raw == "idle" else "在线"),
-            "tone": "warn" if (util or 0) >= 75 else ("info" if st_raw == "busy" else "ok"),
+            "status_zh": "运行中" if is_busy else ("空闲" if st_raw == "idle" else "在线"),
+            "tone": "warn" if (util or 0) >= 75 else ("info" if is_busy else "ok"),
             "util_pct": round(util, 1) if util is not None else None,
             "mem_used_gb": round(mem_used / 1024.0, 1) if mem_used is not None else None,
             "mem_total_gb": round(mem_tot / 1024.0, 1) if mem_tot is not None else None,
@@ -408,7 +410,8 @@ def format_ai_quota(accounts_raw: list[dict], report: dict | None = None) -> dic
             pace_zh, tone = "过速告警", "err"
             eta = _to_float(al.get("eta_empty_days"))
             pace_r = _to_float(al.get("pace_ratio"))
-            detail = f"消耗速率 {pace_r:.1f}x" + (f" · 预计 {eta:.1f} 天耗尽" if eta else "")
+            rate_txt = f"消耗速率 {pace_r:.1f}x" if pace_r is not None else "消耗过速"
+            detail = rate_txt + (f" · 预计 {eta:.1f} 天耗尽" if eta else "")
             if reset_zh:
                 detail = f"{detail} · {reset_zh}"
         elif rem is not None and rem <= 5.0:
@@ -741,14 +744,12 @@ def write_hub(
     """Build and atomically write canonical `hub_state.json`, HTML cockpit, and Obsidian Markdown projections."""
     vault = vault.resolve()
     payload = collect_hub_payload(vault, today=today)
-    research_hub_md.write_hub_state(vault, payload)
     if write_md:
         research_hub_md.write_markdown_views(vault, payload)
+    else:
+        research_hub_md.write_hub_state(vault, payload)
     target = (out or (vault / PAGE_HTML)).resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".html.tmp")
-    tmp.write_text(render_hub_html(payload), encoding="utf-8", newline="\n")
-    os.replace(tmp, target)
+    ops_common.write_atomic(target, render_hub_html(payload), newline="\n")
     if open_browser:
         webbrowser.open(target.as_uri())
     return target

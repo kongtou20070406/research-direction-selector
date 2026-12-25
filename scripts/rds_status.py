@@ -22,6 +22,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from doctor import find_goal_gate_lines, read_jsonl_tail  # noqa: E402
 import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
+import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
 
@@ -154,12 +155,7 @@ def _load_hub_projection(root: Path, *, vault: Path | None = None, include_all: 
 
 
 def _load_gate_mod(name: str):
-    p = REPO_ROOT / "skills" / "research-gate" / "scripts" / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"_rds_st_{name}", p)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return rds_fs_util.load_gate_module(REPO_ROOT, name, prefix="_rds_st_")
 
 
 def _first_line(path: Path, limit: int = 160) -> str:
@@ -173,20 +169,11 @@ def _first_line(path: Path, limit: int = 160) -> str:
 
 
 def _is_reparse_or_symlink(st: os.stat_result) -> bool:
-    return stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400))
+    return rds_fs_util.stat_is_reparse_or_link(st)
 
 
 def _read_json(path: Path | None, *, max_bytes: int = 2 * 1024 * 1024) -> dict | None:
-    if not path:
-        return None
-    try:
-        st = os.lstat(path)
-        if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-            return None
-        obj = json.loads(path.read_text(encoding="utf-8-sig"))
-        return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError, RecursionError):
-        return None
+    return rds_fs_util.read_json_safe(path, max_bytes=max_bytes, reject_links=True)
 
 
 def _is_regular_non_symlink(path: Path) -> bool:
@@ -296,10 +283,6 @@ def _quote_cmd_path(path: Path | str) -> str:
     return '"' + s.replace('"', '\\"') + '"' if _SHELL_UNSAFE_RE.search(s) else s
 
 
-def _read_jsonl(path: Path) -> list[dict]:
-    return read_jsonl_tail(path)[0]
-
-
 def collect_status(target: Path | None = None, *, vault: Path | None = None, include_all: bool = False) -> dict:
     ws = rds_workspace.discover_workspace(target)
     root = Path(ws["project_root"])
@@ -363,7 +346,8 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             defects.append(f"Tuning stall detected on `{stall_info['family']}` (span={stall_info['span']}, runs={stall_info['run']})")
         if stall_info.get("boomerang"):
             advisories.append(
-                f"ASYMMETRIC_PATIENCE_CHECK: `{stall_info['family']}` shows limited change on comparable evals after a 1-shot `{stall_info['challenger']}` attempt; verify valid falsification vs engineering blocker."
+                f"ASYMMETRIC_PATIENCE_CHECK: `{stall_info['family']}` shows limited change on comparable evals "
+                f"after a 1-shot `{stall_info['challenger']}` attempt; verify valid falsification vs engineering blocker."
             )
 
     if goal_path.is_file():
@@ -380,7 +364,11 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             if a_mt < p_mt:
                 advisories.append(f"ADVISOR_RECOMMENDED: patch accumulation detected; run `rds review {_quote_cmd_path(pdir or root)} --mode advisor --compact`")
 
-    q_prog, q_pdir, q_root, q_target, q_goal = _quote_cmd_path(prog_path), (_quote_cmd_path(pdir) if pdir else ""), _quote_cmd_path(root), _quote_cmd_path(pdir or root), _quote_cmd_path(goal_path)
+    q_prog = _quote_cmd_path(prog_path)
+    q_pdir = _quote_cmd_path(pdir) if pdir else ""
+    q_root = _quote_cmd_path(root)
+    q_target = _quote_cmd_path(pdir or root)
+    q_goal = _quote_cmd_path(goal_path)
     if stall_info.get("flagged") and prog_path.is_file():
         leaves = (prog_summary or {}).get("ready_leaves") or []
         target_prop = leaves[0] if leaves else ""

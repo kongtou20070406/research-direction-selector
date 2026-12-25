@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import datetime as dt
 import json
 import os
 import signal
@@ -18,6 +17,12 @@ from typing import Any, Callable
 
 sys.dont_write_bytecode = True
 _THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from _gate_io import atomic_write_json as _gate_atomic_write_json  # noqa: E402
+from _gate_io import iso_utc as _iso  # noqa: E402
+from _gate_io import parse_iso_ts as _parse_ts  # noqa: E402
 
 STATES = ("SEALED", "ACTIVE", "TERMINAL")
 TERMINAL_STATUSES = ("succeeded", "failed", "timeout", "tampered", "abandoned")
@@ -51,30 +56,6 @@ class FsmError(RuntimeError):
             "errors": self.errors,
             **extra,
         }
-
-
-def _iso(ts: float) -> str:
-    return dt.datetime.fromtimestamp(float(ts), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_ts(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    if isinstance(val, dt.datetime):
-        aware = val if val.tzinfo is not None else val.replace(tzinfo=dt.timezone.utc)
-        return aware.timestamp()
-    s = str(val).strip()
-    if not s:
-        return None
-    with contextlib.suppress(ValueError):
-        return float(s)
-    with contextlib.suppress(ValueError):
-        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
-        aware = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.timezone.utc)
-        return aware.timestamp()
-    return None
 
 
 def _now_ts(now: Any = None) -> float:
@@ -178,25 +159,7 @@ def _kill_process_tree(pid: int | None) -> tuple[list[int], list[int]]:
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        for attempt in range(10):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if attempt == 9:
-                    raise
-                time.sleep(0.01 * (attempt + 1))
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        raise
+    _gate_atomic_write_json(path, data, sort_keys=True, retries=10)
 
 
 def _read_json_strict(path: Path, *, expected_type: type = dict) -> Any:

@@ -31,6 +31,10 @@ sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[1]
 TARGETS = Path(__file__).resolve().parent / "sync_targets.json"
 IGNORED_NAMES = {"__pycache__", ".pytest_cache", ".magpie-library", ".git"}
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import rds_fs_util  # noqa: E402
 
 
 DIRECT_AGENT_SKILL_DIRS = ("~/.claude/skills", "~/.codex/skills", "~/.gemini/config/skills", "~/.agents/skills")
@@ -77,14 +81,7 @@ def load_targets(
 
 
 def is_link(p: Path) -> bool:
-    if p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(p)):
-        return True
-    if os.name == "nt" and p.exists():
-        try:
-            return bool(p.lstat().st_file_attributes & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
-        except OSError:
-            return False
-    return False
+    return rds_fs_util.is_reparse_or_link(p)
 
 
 def make_link(link: Path, target: Path) -> None:
@@ -359,7 +356,7 @@ def auto_upgrade_local_profile(repo: Path = REPO) -> int:
 
         prof_p = rds_profile.resolve_profile_path()
         if prof_p is not None and prof_p.is_file():
-            _, out_p, added = bootstrap.upgrade_local_profile(prof_p, pointer_path=rds_profile.PROFILE_PTR_FILE)
+            _, out_p, added = bootstrap.upgrade_local_profile(prof_p, pointer_path=rds_profile.POINTER_FILE)
             print(f"AUTO-UPGRADED profile {out_p} ({', '.join(added)})")
     return 0
 

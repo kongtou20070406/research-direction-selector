@@ -9,8 +9,15 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import rds_latex_lib  # noqa: E402
 
 _INTRO_SEC_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{(?:Introduction|引言|导言)\}", re.I)
 _ANY_SEC_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}")
@@ -27,7 +34,7 @@ _BIGO_CMD_RE = re.compile(r"\\(?:text|mathrm|mathit|mathsf|mathbf)\{[^}]*\}|\\[A
 _BIGO_IMPLICIT_CTX_RE = re.compile(r"\b(?:sequence|input|context|token|pixel|image|spatial|patch|sample|layer|node|edge|length|size)s?\b", re.I)
 _INTRO_PREMATURE_MATH_RE = re.compile(
     r"(?:\\mathcal\{O\}|\bO)\s*\([^()\n]{1,36}\)"
-    r"|(?<!\\)\$[^$\n]*(?:\\ell_[0-9p]|\\|\s*[^$\n]*\\||\\le|\\ge|<|>|\\ln\b|\\log\b|\\frac|\\sum)[^$\n]*(?<!\\)\$"
+    r"|(?<!\\)\$[^$\n]*(?:\\ell_[0-9p]|\\\|[^$\n]*\\\||\\le|\\ge|<|>|\\ln\b|\\log\b|\\frac|\\sum)[^$\n]*(?<!\\)\$"
     r"|\b(?:2D-?FFT|FFT|Cholesky|Nadaraya|QR\s+projection)\b"
 )
 _INTRO_BENIGN_PAREN_RE = re.compile(
@@ -90,7 +97,7 @@ _SEC_HEAD_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{
 _INTRO_NAME_RE = re.compile(r"^(?:intro(?:duction)?|overview|引言|导言)\b", re.I)
 _BODY_STOP_RE = re.compile(
     r"\\section\*?(?:\[[^\]]*\])?\{(?:Related|Background|Preliminar|Method|Approach|Model|Architecture|"
-    r"Formulation|Problem|Setup|Experiments|Evaluation|Theory|Analysis|Implicit\s+Clocks|方法|相关工作|实验)",
+    r"Formulation|Problem|Setup|Experiments|Evaluation|Theory|Analysis|方法|相关工作|实验)",
     re.I,
 )
 _FRONT_IMPACTS = frozenset({"block", "friction"})
@@ -705,24 +712,7 @@ def validate_outline_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
 
 def _extract_captions(tex: str) -> list[str]:
     """Extract balanced-brace \\caption{...} bodies from float blocks (e.g., Page-1 Figure 1 captions)."""
-    out: list[str] = []
-    for m in re.finditer(r"\\caption(?:\[[^\]]*\])?\{", tex or ""):
-        i, depth = m.end(), 1
-        while i < len(tex) and depth > 0:
-            ch = tex[i]
-            if ch == "\\" and i + 1 < len(tex):
-                i += 2
-                continue
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            i += 1
-        if depth == 0:
-            body = tex[m.end() : i - 1].strip()
-            if body:
-                out.append(body)
-    return out
+    return [b.strip() for _, _, b, unclosed in rds_latex_lib.extract_captions(tex or "") if not unclosed and b.strip()]
 
 
 def check_front_door_readability(main_body: str, emit: Any, *, latex_to_text_fn: Any) -> None:

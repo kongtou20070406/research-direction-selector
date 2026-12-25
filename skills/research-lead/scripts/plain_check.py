@@ -63,7 +63,10 @@ _STAT_EVIDENCE_RE = re.compile(
     re.I,
 )
 _PVAL_PARSE_RE = re.compile(
-    r"\bp\s*(<=|>=|≤|≥|<|>|=)\s*([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?(?:\s*\\times\s*10\^\{?-?\d+\}?)?)",
+    r"\bp\s*(<=|>=|≤|≥|<|>|=)\s*("
+    r"10\^\s*\{?\s*-?\d+\s*\}?"
+    r"|[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?(?:\s*(?:\\times|×)\s*10\^\s*\{?\s*-?\d+\s*\}?)?"
+    r")",
     re.I,
 )
 
@@ -73,9 +76,15 @@ def _eval_pvalues(window: str) -> tuple[bool, bool]:
     has_sig, has_nonsig = False, False
     for op, raw_num in _PVAL_PARSE_RE.findall(window):
         s = raw_num.strip()
-        m_sci = re.match(r"([0-9]*\.?[0-9]+)\s*\\times\s*10\^\{?(-?\d+)\}?", s)
+        m_pow = re.fullmatch(r"10\^\s*\{?\s*(-?\d+)\s*\}?", s)
+        m_sci = re.match(r"([0-9]*\.?[0-9]+)\s*(?:\\times|×)\s*10\^\s*\{?\s*(-?\d+)\s*\}?", s)
         try:
-            val = float(m_sci.group(1)) * (10.0 ** int(m_sci.group(2))) if m_sci else float(s)
+            if m_pow:
+                val = 10.0 ** int(m_pow.group(1))
+            elif m_sci:
+                val = float(m_sci.group(1)) * (10.0 ** int(m_sci.group(2)))
+            else:
+                val = float(s)
         except ValueError:
             continue
         if op in ("<", "<=", "≤"):
@@ -116,7 +125,7 @@ _SELF_CITE_LEAK_RE = re.compile(
     r"\bin\s+our\s+(?:previous|earlier|prior)\s+(?:work|paper|study)\s*(?:\([^)]*\)|~?\\cite[a-z*]*\{)",
     re.I,
 )
-_ACK_SECTION_RE = re.compile(r"\\section\*?\{Acknowledg?ments?\}", re.I)
+_ACK_SECTION_RE = re.compile(r"\\section\*?\{Acknowledge?ments?\}", re.I)
 
 # ── Chat mode regexes (preserved from v8.9, Chinese A/B fixed) ───────────────
 
@@ -564,6 +573,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else mod.format_archive_report(res))
         return 0 if res["ok"] else 1
 
+    if args.file is not None and not args.file.exists():
+        print(f"PLAIN_CHECK [{args.mode}] error: target not found: {args.file}", file=sys.stderr)
+        return 2
     raw = load_text_with_inputs(args.file) if args.file else sys.stdin.read()
     res = check_chat(raw) if args.mode == "chat" else check_prose(raw, venue=args.venue)
     if args.json:

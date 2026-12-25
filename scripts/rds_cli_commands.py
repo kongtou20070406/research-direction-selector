@@ -193,25 +193,46 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
     stage = "language"
     scope_allowance = 0
     compare_flags: list[str] = []
+    local_val_flags = {"--since", "--stage", "--scope-allowance"}
+    cmp_val_flags = {"--n", "--max-rounds", "--venue", "--seed", "--model", "--effort", "--focus"}
+    bool_only = {"--json", "--compare", "--dry-run", "--allow-cite-changes", "--allow-math-changes", "--no-silent-delete"}
+
+    def _pc_err(msg: str) -> int:
+        if want_json:
+            print(json.dumps({"ok": False, "fact_lock_ok": False, "error": msg, "requires_human": False}, ensure_ascii=False, indent=2))
+        else:
+            print(f"polish-check: {msg}", file=sys.stderr)
+        return 2
+
     i = 0
     while i < len(flags):
         tok = flags[i]
-        if tok in ("--since", "--stage", "--scope-allowance") and i + 1 < len(flags):
-            if tok == "--since":
-                since_ref = flags[i + 1]
-            elif tok == "--stage":
-                stage = flags[i + 1]
-            else:
-                scope_allowance = int(flags[i + 1])
-            i += 2
-        elif tok in ("--n", "--max-rounds", "--venue", "--seed", "--model", "--effort", "--focus") and i + 1 < len(flags):
-            compare_flags.extend([tok, flags[i + 1]])
-            i += 2
-        elif tok in ("--json", "--compare", "--dry-run", "--allow-cite-changes", "--allow-math-changes", "--no-silent-delete"):
-            i += 1
+        eq_key, has_eq, eq_val = tok.partition("=")
+        if not has_eq and tok in (local_val_flags | cmp_val_flags):
+            if i + 1 >= len(flags):
+                return _pc_err(f"{tok} requires a value")
+            opt_k, opt_v, step = tok, flags[i + 1], 2
+        elif has_eq and eq_key in (local_val_flags | cmp_val_flags):
+            if not eq_val:
+                return _pc_err(f"{eq_key} requires a value")
+            opt_k, opt_v, step = eq_key, eq_val, 1
         else:
+            opt_k = opt_v = ""
+            step = 1
+        if opt_k == "--since":
+            since_ref = opt_v
+        elif opt_k == "--stage":
+            stage = opt_v
+        elif opt_k == "--scope-allowance":
+            try:
+                scope_allowance = int(opt_v)
+            except ValueError:
+                return _pc_err(f"invalid integer for --scope-allowance: {opt_v!r}")
+        elif opt_k in cmp_val_flags:
+            compare_flags.extend([opt_k, opt_v])
+        elif tok not in bool_only:
             compare_flags.append(tok)
-            i += 1
+        i += step
 
     pd = cli._load_skill("paper-write", "polish_diff")
     kw = dict(
@@ -290,14 +311,7 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
     rc = 0 if fact_ok else 1
     if fact_ok and want_compare:
         cmp_out = cli.rds_workspace.make_run_dir(pdir, "compare")
-        cmp_args = [
-            str(eff),
-            "--compare",
-            "--out-dir",
-            str(cmp_out),
-            *compare_flags,
-            *(["--dry-run"] if dry_run else []),
-        ]
+        cmp_args = [str(eff), "--compare", "--out-dir", str(cmp_out), *compare_flags, *(["--dry-run"] if dry_run else [])]
         with contextlib.redirect_stdout(io.StringIO()) if want_json else contextlib.nullcontext():
             rc = cli._cmd_review(cmp_args)
         out["ok"] = rc == 0
@@ -307,11 +321,8 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
             completed = bool(cs.get("completed", act not in ("incomplete", "need_more")))
             out["ok"] = (rc == 0) and completed
             out["compare"] = {
-                "counts": cs.get("counts") or cs.get("votes"),
-                "verdict": act,
-                "recommended_action": act,
-                "completed": completed,
-                "candidate_accepted": bool(cs.get("candidate_accepted", act == "keep_candidate")),
+                "counts": cs.get("counts") or cs.get("votes"), "verdict": act, "recommended_action": act,
+                "completed": completed, "candidate_accepted": bool(cs.get("candidate_accepted", act == "keep_candidate")),
             }
             out["requires_human"] = completed
             out["ai_action"] = (
@@ -322,8 +333,7 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
             )
             out["human_prompt"] = (
                 f"Pairwise blind review recommends `{act}`; confirm whether to keep or revert the polish pass."
-                if completed
-                else None
+                if completed else None
             )
         elif dry_run:
             out["compare"] = {"dry_run": True, "out_dir": str(cmp_out)}
@@ -362,16 +372,9 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
     prompt_parts: list[str] = []
     bflags: set[str] = set()
     val_flags = {
-        "-m": "model",
-        "--model": "model",
-        "--effort": "effort",
-        "--out": "out",
-        "--verify": "verify",
-        "--repo": "repo",
-        "--timeout": "timeout",
-        "--idle-timeout": "idle_timeout",
-        "--max-context-file-chars": "max_context_file_chars",
-        "--max-context-chars": "max_context_chars",
+        "-m": "model", "--model": "model", "--effort": "effort", "--out": "out", "--verify": "verify",
+        "--repo": "repo", "--timeout": "timeout", "--idle-timeout": "idle_timeout",
+        "--max-context-file-chars": "max_context_file_chars", "--max-context-chars": "max_context_chars",
     }
     bool_flags = {"--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context"}
     retired_flags = {"--thread", "--async", "--purpose", "--handoff", "--max-turns"}
@@ -444,14 +447,9 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
     try:
         (td / "prompt.md").write_text(prompt_text + "\n", encoding="utf-8")
         argv = [
-            "--repo",
-            str(repo_root),
-            "--task-id",
-            f"ask-{td.name[-6:]}",
-            "--prompt-file",
-            str(td / "prompt.md"),
-            "--sandbox",
-            "workspace-write" if writes else "read-only",
+            "--repo", str(repo_root), "--task-id", f"ask-{td.name[-6:]}",
+            "--prompt-file", str(td / "prompt.md"),
+            "--sandbox", "workspace-write" if writes else "read-only",
         ]
         for w in writes:
             argv.extend(["--allow", w])
@@ -460,23 +458,16 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
         for c in contexts:
             argv.extend(["--context", c])
         bool_map = (
-            (pure_mode, "--pure"),
-            ("--strict-context" in bflags, "--strict-context"),
-            ("--allow-dirty" in bflags, "--allow-dirty"),
-            ("--json" in bflags, "--json"),
+            (pure_mode, "--pure"), ("--strict-context" in bflags, "--strict-context"),
+            ("--allow-dirty" in bflags, "--allow-dirty"), ("--json" in bflags, "--json"),
         )
         for flag_on, flag_nm in bool_map:
             if flag_on:
                 argv.append(flag_nm)
         opt_map = (
-            ("model", "--model"),
-            ("effort", "--effort"),
-            ("out", "--out"),
-            ("verify", "--verify-cmd"),
-            ("timeout", "--timeout"),
-            ("idle_timeout", "--idle-timeout"),
-            ("max_context_file_chars", "--max-context-file-chars"),
-            ("max_context_chars", "--max-context-chars"),
+            ("model", "--model"), ("effort", "--effort"), ("out", "--out"), ("verify", "--verify-cmd"),
+            ("timeout", "--timeout"), ("idle_timeout", "--idle-timeout"),
+            ("max_context_file_chars", "--max-context-file-chars"), ("max_context_chars", "--max-context-chars"),
         )
         for key, flag in opt_map:
             if opts.get(key) not in (None, ""):
@@ -569,13 +560,7 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
 
     def _usage_err(msg: str) -> int:
         if raw_json:
-            body = {
-                "ok": False,
-                "usage_error": msg,
-                "confirmed": [],
-                "suspicions": [],
-                "unchecked": [],
-            }
+            body = {"ok": False, "usage_error": msg, "confirmed": [], "suspicions": [], "unchecked": []}
             print(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
         else:
             print(f"rds verify: {msg}", file=sys.stderr)
