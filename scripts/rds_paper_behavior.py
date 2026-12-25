@@ -31,6 +31,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_latex_lib  # noqa: E402
 import rds_workspace  # noqa: E402
 
 PAGE_SQUEEZE_PRIORITY = (
@@ -58,7 +59,6 @@ _DISP_MATH_RE = re.compile(
     r"|(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]|\$\$[\s\S]*?\$\$",
     re.S,
 )
-_COMMENT_RE = re.compile(r"(?<!\\)%[^\n]*")
 _INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)([^$\n]{1,120})(?<!\\)\$")
 _BENIGN_MATH_RE = re.compile(r"^\s*(?:\d+\s*\\times\s*\d+|\d+(?:\.\d+)?\s*(?:\\times|%|\\\%))\s*$")
 _PAREN_RE = re.compile(r"\(([^()]{18,})\)")
@@ -246,7 +246,7 @@ MAX_TRAJECTORY_SNAPSHOTS = 16
 
 
 def _strip_comments(tex: str) -> str:
-    return _COMMENT_RE.sub("", tex or "")
+    return rds_latex_lib.strip_tex_comments(tex or "")
 
 
 def _plain_prose(tex: str) -> str:
@@ -291,7 +291,7 @@ def _extract_def_dep_symbols(raw_para: str) -> tuple[list[str], list[str]]:
     return sorted(defs), sorted(deps)
 
 
-def _para_features(section: str, idx: int, raw_p: str) -> dict[str, Any]:
+def _para_features(section: str, idx: int, raw_p: str, *, pid: str = "") -> dict[str, Any]:
     plain = _plain_prose(raw_p)
     words_list = _WORD_RE.findall(plain)
     toks = sorted({w.lower() for w in words_list if len(w) >= 4})[:60]
@@ -301,7 +301,7 @@ def _para_features(section: str, idx: int, raw_p: str) -> dict[str, Any]:
     reb_hits = sorted({m.group(0).lower() for m in _REBUTTAL_BLEED_RE.finditer(raw_p)})
     defs, deps = _extract_def_dep_symbols(raw_p)
     return {
-        "pid": f"{section}:P{idx}", "section": section, "index": idx, "words": len(words_list),
+        "pid": pid or f"{section}:P{idx}", "section": section, "index": idx, "words": len(words_list),
         "math_spans": m_cnt, "parens": len(parens), "rebuttal_hits": reb_hits, "def_symbols": defs,
         "dep_symbols": deps, "has_multistep_def": bool(_MULTISTEP_DEF_RE.search(raw_p) or _MULTISTEP_DEF_RE.search(plain)),
         "has_final_step_dep": bool(_FINAL_STEP_DEP_RE.search(plain)), "tokens": toks,
@@ -334,8 +334,11 @@ def _extract_raw_paragraphs(raw_tex: str) -> list[tuple[str, str, int, str]]:
                 out.append((f"other:P{i}", "other", i, rp))
         return out
 
+    role_counts: dict[str, int] = {}
     for s_idx, sm in enumerate(secs):
         sec_role = _classify_section(sm.group(1))
+        role_counts[sec_role] = role_counts.get(sec_role, 0) + 1
+        sec_id = sec_role if role_counts[sec_role] == 1 else f"{sec_role}_{role_counts[sec_role]}"
         end = secs[s_idx + 1].start() if s_idx + 1 < len(secs) else len(main)
         chunk = _FLOAT_RE.sub("\n\n", _TAB_RE.sub("\n\n", main[sm.end() : end]))
         chunk = re.sub(r"\\(?:sub)*section\*?(?:\[[^\]]*\])?\{[^}]*\}", "\n\n", chunk)
@@ -345,13 +348,13 @@ def _extract_raw_paragraphs(raw_tex: str) -> list[tuple[str, str, int, str]]:
             if len(rp) < 35 or rp.startswith("\\begin{"):
                 continue
             p_idx += 1
-            out.append((f"{sec_role}:P{p_idx}", sec_role, p_idx, rp))
+            out.append((f"{sec_id}:P{p_idx}", sec_role, p_idx, rp))
     return out
 
 
 def extract_manuscript_paragraphs(raw_tex: str) -> list[dict[str, Any]]:
     """Extract ordered main-body paragraphs with section roles and causal symbol footprints."""
-    return [_para_features(sec, idx, rp) for _, sec, idx, rp in _extract_raw_paragraphs(raw_tex)]
+    return [_para_features(sec, idx, rp, pid=pid) for pid, sec, idx, rp in _extract_raw_paragraphs(raw_tex)]
 
 
 def _pair_score(a: list[str], b: list[str]) -> float:
@@ -761,27 +764,10 @@ def analyze_edit_pair(
     }
 
 
-_INPUT_TEX_RE = re.compile(r"(?<!\\)\\(?:input|include)\{([^}]+)\}")
-
-
 def _expand_tex_inputs(tex_file: Path, seen: set[Path] | None = None) -> str:
-    seen = set() if seen is None else seen
-    resolved = tex_file.expanduser().resolve()
-    if resolved in seen or not resolved.is_file():
-        return ""
-    seen.add(resolved)
-    raw = resolved.read_text(encoding="utf-8-sig", errors="replace")
-
-    def _repl(m: re.Match[str]) -> str:
-        rel = m.group(1).strip()
-        if not rel or "sections_zh" in rel.replace("\\", "/") or rel.endswith("_zh") or rel.endswith("_zh.tex"):
-            return ""
-        cand = resolved.parent / (rel if rel.endswith(".tex") else f"{rel}.tex")
-        if cand.is_file():
-            return "\n" + _expand_tex_inputs(cand, seen) + "\n"
-        return m.group(0)
-
-    return _INPUT_TEX_RE.sub(_repl, raw)
+    return rds_latex_lib.expand_tex_inputs(
+        tex_file, seen=seen, strip_comments=True, mask_macros=True, strip_comment_envs=True, exclude_zh=True,
+    )
 
 
 def _collect_paper_text(target: Path) -> tuple[Path, str]:
@@ -790,9 +776,15 @@ def _collect_paper_text(target: Path) -> tuple[Path, str]:
         if tgt.suffix.lower() == ".tex":
             return tgt.parent, _expand_tex_inputs(tgt)
         return tgt.parent, tgt.read_text(encoding="utf-8-sig", errors="replace")
-    files = sorted(p for p in tgt.rglob("*.tex") if p.is_file() and ".gate_cache" not in p.parts and "_easyread" not in p.parts)
+    if (root_tex := rds_latex_lib.resolve_main_tex(tgt, require_doc_root=True)) is not None:
+        return tgt, _expand_tex_inputs(root_tex)
+    excl = rds_latex_lib.EXCLUDED_TEX_DIRS
+    files = sorted(
+        p for p in tgt.rglob("*.tex")
+        if p.is_file() and not (excl & set(p.relative_to(tgt).parts[:-1])) and not rds_latex_lib.is_zh_tex(p.relative_to(tgt))
+    )
     if not files:
-        files = sorted(p for p in tgt.rglob("*.md") if p.is_file() and ".gate_cache" not in p.parts)
+        files = sorted(p for p in tgt.rglob("*.md") if p.is_file() and not (excl & set(p.relative_to(tgt).parts[:-1])))
     return tgt, "\n\n".join(p.read_text(encoding="utf-8-sig", errors="replace") for p in files)
 
 

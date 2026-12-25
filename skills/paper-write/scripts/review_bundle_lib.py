@@ -36,9 +36,9 @@ _RW_SECTION_RE = re.compile(
 _SEC_CMD_RE = re.compile(r"(?<!\\)\\section\*?(?:\[[^\]]*\])?")
 _SUBSEC_CMD_RE = re.compile(r"(?<!\\)\\subsection\*?(?:\[[^\]]*\])?")
 _APP_MARK_RE = re.compile(r"(?<!\\)(?:\\appendix\b|\\begin\{appendices\})")
-_AUDIT_SUM_HDR = (
-    "DETERMINISTIC FULL-REPO AUDIT SUMMARY (verified 0-token ground truth; "
-    "do NOT contradict verified deterministic findings or ask authors to move secondary decimals/SD/CI back into main prose):\n"
+_AUDIT_SUM_HDR = _rrl._AUDIT_SUM_COMPACT_HDR
+_SPLIT_MASK_ENV_RE = re.compile(
+    r"\\begin\{(verbatim|lstlisting|minted|comment)\*?\}[\s\S]*?\\end\{\1\*?\}"
 )
 _TEX_CTRL_ESC_RE = re.compile(
     r"(?:[bf][A-Za-z]+|r[A-Za-z]+|t(?:heta|au|imes|ilde|ext[a-z]*|op(?:rule)?|"
@@ -195,69 +195,20 @@ def _same_file(a: Path, b: Path) -> bool:
 
 
 def _rank_tex(p: Path) -> tuple[int, str]:
-    s = p.stem.lower()
-    if s in ("main", "paper", "manuscript"):
-        return (0, p.name.lower())
-    if s.startswith(("main", "paper", "manuscript")):
-        return (1, p.name.lower())
-    return (2, p.name.lower())
+    r = latex_text._root_rank(p.name)
+    return (r[0], r[1])
 
 
 def _cfg_main_tex(d: Path) -> Path | None:
-    try:
-        cfg_file = d / "paper_gate.json"
-        cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig")) if cfg_file.is_file() else {}
-    except (OSError, ValueError):
-        return None
-    mt = str(cfg.get("main_tex") or cfg.get("main") or "").strip() if isinstance(cfg, dict) else ""
-    d_res = d.resolve()
-    try:
-        cand = (d_res / mt).resolve() if mt else None
-    except OSError:
-        return None
-    if (
-        cand
-        and cand.is_file()
-        and cand.suffix.lower() == ".tex"
-        and cand.is_relative_to(d_res)
-        and not (latex_text.EXCLUDED_TEX_DIRS & set(cand.relative_to(d_res).parts[:-1]))
-    ):
-        return cand
-    return None
+    return latex_text.resolve_cfg_main_tex(d)
 
 
 def _cfg_pdf(d: Path) -> tuple[bool, Path | None]:
-    try:
-        cfg_file = d / "paper_gate.json"
-        cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig")) if cfg_file.is_file() else {}
-    except (OSError, ValueError):
-        return False, None
-    pf = str(cfg.get("pdf") or "").strip() if isinstance(cfg, dict) else ""
-    if not pf:
-        return False, None
-    d_res = d.resolve()
-    try:
-        cand = (d_res / pf).resolve()
-    except OSError:
-        return True, None
-    if cand.is_file() and cand.suffix.lower() == ".pdf" and cand.is_relative_to(d_res):
-        return True, cand
-    return True, None
+    return latex_text.resolve_cfg_pdf(d)
 
 
 def _pick_dir_main_tex(d: Path) -> Path | None:
-    cfg_m = _cfg_main_tex(d) or (_cfg_main_tex(d / "latex") if (d / "latex").is_dir() else None)
-    if cfg_m:
-        return cfg_m
-    cands = sorted(d.glob("*.tex")) or (sorted((d / "latex").glob("*.tex")) if (d / "latex").is_dir() else [])
-    docs = [
-        p
-        for p in cands
-        if "\\begin{document}" in strip_tex_comments(p.read_text(encoding="utf-8-sig", errors="replace"))
-    ]
-    base_pool = docs or cands
-    pool = [p for p in base_pool if not p.stem.lower().endswith(("_zh", "-zh"))] or base_pool
-    return min(pool, key=_rank_tex).resolve() if pool else None
+    return latex_text.resolve_main_tex(d)
 
 
 def resolve_paper_root_target(target: Path, *, single_file: bool = False) -> Path:
@@ -267,7 +218,7 @@ def resolve_paper_root_target(target: Path, *, single_file: bool = False) -> Pat
         return p
 
     def _has_doc(f: Path) -> bool:
-        return "\\begin{document}" in strip_tex_comments(f.read_text(encoding="utf-8-sig", errors="replace"))
+        return latex_text._is_doc_root(f.read_text(encoding="utf-8-sig", errors="replace"))
 
     if p.is_file():
         if p.suffix.lower() != ".tex" or _has_doc(p):
@@ -296,133 +247,29 @@ def resolve_paper_root_target(target: Path, *, single_file: bool = False) -> Pat
 
 def _format_audit_summary(audit_summary: str | Path | None) -> str:
     """Load/compact a deterministic full-repo audit summary into a <=1,500-char non-contradiction prompt block."""
-    raw = str(audit_summary or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith(_AUDIT_SUM_HDR):
-        return raw[:1500].rstrip()
-    if isinstance(audit_summary, Path) or (len(raw) < 400 and "\n" not in raw and Path(raw).is_file()):
-        try:
-            raw = Path(raw).read_text(encoding="utf-8-sig", errors="replace").strip()
-        except OSError:
-            return ""
-        if raw.startswith(_AUDIT_SUM_HDR):
-            return raw[:1500].rstrip()
-    if raw.startswith("{"):
-        try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict) and isinstance(obj.get("dimensions"), dict):
-                root_name = Path(str(obj.get("paper_root", ""))).name
-                lines = [
-                    f"status={obj.get('overall_status', '?')} venue={obj.get('venue', '?')} "
-                    f"root={root_name} deduped={len(obj.get('conflicts_deduped') or [])}"
-                ]
-                for dim, info in obj["dimensions"].items():
-                    if not isinstance(info, dict):
-                        continue
-                    codes = ",".join((info.get("codes") or [])[:6])
-                    codes_s = f" [{codes}]" if codes else ""
-                    lines.append(
-                        f"- {dim}: {info.get('status', '?')} "
-                        f"(E={info.get('errors', 0)}, W={info.get('warnings', 0)}){codes_s}"
-                    )
-                raw = "\n".join(lines)
-        except ValueError:
-            pass
-    body_cap = max(0, 1500 - len(_AUDIT_SUM_HDR))
-    return (_AUDIT_SUM_HDR + raw[:body_cap]).rstrip()
+    return _rrl.format_audit_summary_block(audit_summary, max_chars=1_500, compact_header=True)
 
 
 def _mask_macros(tex: str) -> tuple[str, list[str]]:
-    out: list[str] = []
     st: list[str] = []
-    pos = 0
-    n = len(tex)
-    for m in latex_text._MACRO_CMD_RE.finditer(tex):
-        if m.start() < pos or (m.start() - len(tex[: m.start()].rstrip("\\"))) % 2 == 1:
-            continue
-        out.append(tex[pos : m.start()])
-        cmd = m.group(0)[1:].rstrip("*")
-        p = m.end()
-        if cmd in ("def", "edef", "gdef", "xdef"):
-            while p < n and tex[p] != "{":
-                p += 2 if tex[p] == "\\" else 1
-            grp = latex_text._group(tex, p, "{")
-            pos = grp[1] if grp else m.end()
-        else:
-            grp = latex_text._group(tex, p, "{")
-            if grp is not None:
-                p = grp[1]
-            else:
-                cm = re.match(r"\s*\\(?:[A-Za-z@]+|.)", tex[p:])
-                if cm:
-                    p += cm.end()
-            if cmd.endswith("DocumentEnvironment"):
-                n_args = 3
-            elif cmd.endswith(("DocumentCommand", "environment")):
-                n_args = 2
-            else:
-                n_args = 1
-            pos = latex_text._skip_args(tex, latex_text._skip_options(tex, p), n_args)
-        st.append(tex[m.start() : pos])
-        out.append(f"\x00M{len(st) - 1}\x00")
-    return "".join([*out, tex[pos:]]), st
+    return latex_text.mask_macro_defs(tex, stash=st, tag="\x00M"), st
 
 
 def _expand_tex_inputs(
     text: str, *, base_dirs: list[Path], seen: set[Path], strip_comments: bool = True
 ) -> str:
-    roots = [d.resolve() for d in base_dirs]
-    st_v: list[str] = []
-
-    def _stash_verbatim(m: re.Match[str]) -> str:
-        st_v.append(m.group(0))
-        return f"\x00V{len(st_v) - 1}\x00"
-
-    work = re.sub(
-        r"\\begin\{(verbatim|lstlisting|minted)\*?\}.*?\\end\{\1\*?\}",
-        _stash_verbatim,
+    return latex_text.expand_tex_inputs(
         text,
-        flags=re.S,
+        base_dirs=base_dirs,
+        seen=seen,
+        strip_comments=strip_comments,
+        mask_macros=True,
+        strip_comment_envs=True,
+        preserve_verbatim=True,
+        exclude_dirs=frozenset(),
+        collapse_blank_lines=strip_comments,
+        preserve_newlines=False,
     )
-    cleaned = strip_tex_comments(work) if strip_comments else work
-    cleaned = re.sub(r"\\begin\{comment\}.*?\\end\{comment\}", "", cleaned, flags=re.S)
-    work, st_m = _mask_macros(cleaned)
-
-    def _repl(m: re.Match[str]) -> str:
-        raw = m.group(1).strip()
-        if not raw:
-            return m.group(0)
-        if len(seen) > 32:
-            return ""
-        for bdir in roots:
-            for cand in (bdir / raw, bdir / f"{raw}.tex"):
-                try:
-                    rc = cand.resolve(strict=True)
-                except OSError:
-                    continue
-                if not rc.is_file() or rc.suffix.lower() != ".tex" or not any(rc.is_relative_to(r) for r in roots):
-                    continue
-                if rc in seen:
-                    return ""
-                seen.add(rc)
-                try:
-                    return _expand_tex_inputs(
-                        rc.read_text(encoding="utf-8-sig", errors="replace"),
-                        base_dirs=roots,
-                        seen=seen,
-                        strip_comments=strip_comments,
-                    )
-                finally:
-                    seen.discard(rc)
-        return m.group(0)
-
-    out = _TEX_INPUT_RE.sub(_repl, work)
-    if st_m:
-        out = re.sub(r"\x00M(\d+)\x00", lambda mm: st_m[int(mm.group(1))], out)
-    if st_v:
-        out = re.sub(r"\x00V(\d+)\x00", lambda mv: st_v[int(mv.group(1))], out)
-    return re.sub(r"\n{3,}", "\n\n", out).strip() + "\n" if strip_comments else out
 
 
 def _extract_pdf_text(pdf_path: Path) -> str:
@@ -491,6 +338,122 @@ def _copy_bibs(target: Path, bundle_dir: Path) -> list[str]:
     return copied
 
 
+def _load_bundle_manuscript(
+    target: Path, bundle_dir: Path, *, allow_blueprint: bool
+) -> tuple[Path, str, list[str], Path | None]:
+    if target.is_file():
+        if target.suffix.lower() == ".pdf":
+            return bundle_dir / "paper.txt", _extract_pdf_text(target) + "\n", [target.name], None
+        if target.suffix.lower() == ".tex":
+            body = _expand_tex_inputs(
+                target.read_text(encoding="utf-8-sig", errors="replace"),
+                base_dirs=[target.parent],
+                seen={target},
+            )
+            return bundle_dir / "paper.tex", body, [target.name], None
+        dest = bundle_dir / f"paper{target.suffix.lower() or '.txt'}"
+        return dest, target.read_text(encoding="utf-8-sig", errors="replace"), [target.name], None
+
+    dir_main = _pick_dir_main_tex(target)
+    if dir_main:
+        bases = [dir_main.parent, *(d for d in (target / "latex", target) if d.is_dir())]
+        body = _expand_tex_inputs(
+            dir_main.read_text(encoding="utf-8-sig", errors="replace"),
+            base_dirs=bases,
+            seen={dir_main.resolve()},
+        )
+        rel_main = dir_main.relative_to(target).as_posix() if dir_main.is_relative_to(target) else dir_main.name
+        return bundle_dir / "paper.tex", body, [rel_main], dir_main
+
+    sec_dirs = (
+        target / "sections_en",
+        target / "sections",
+        target / "latex/sections_en",
+        target / "latex/sections",
+        target / "sections_zh",
+    )
+    sec_dir = next((d for d in sec_dirs if d.is_dir() and any(d.glob("*.tex"))), None)
+    if sec_dir and (stex := sorted(sec_dir.glob("*.tex"))):
+        body = (
+            "\n\n".join(strip_tex_comments(p.read_text(encoding="utf-8-sig", errors="replace")).strip() for p in stex)
+            + "\n"
+        )
+        return bundle_dir / "paper.tex", body, [p.relative_to(target).as_posix() for p in stex], None
+
+    md_pool = sorted(target.glob("*.md")) + (sorted((target / "plans").glob("*.md")) if (target / "plans").is_dir() else [])
+    md_cands = [p for p in md_pool if p.name.lower() not in _META_MD_NAMES] if allow_blueprint else []
+    md_bp = [p for p in md_cands if "blueprint" in p.name.lower() or p.name.lower().startswith("stage0")]
+    if allow_blueprint and len(md_bp) > 1:
+        names = ", ".join(p.relative_to(target).as_posix() for p in md_bp[:5])
+        raise ValueError(f"multiple named Stage 0 blueprints under {target} ({names}); pass an explicit file")
+    if allow_blueprint and len(md_bp) == 1:
+        return bundle_dir / "paper.md", md_bp[0].read_text(encoding="utf-8-sig", errors="replace"), [md_bp[0].relative_to(target).as_posix()], None
+    pdfs = sorted(target.glob("*.pdf"))
+    first_pdf = next((p for p in pdfs if not p.name.lower().endswith("_zh.pdf")), pdfs[0] if pdfs else None)
+    if first_pdf:
+        return bundle_dir / "paper.txt", _extract_pdf_text(first_pdf) + "\n", [first_pdf.relative_to(target).as_posix()], None
+    if allow_blueprint and len(md_cands) == 1:
+        return bundle_dir / "paper.md", md_cands[0].read_text(encoding="utf-8-sig", errors="replace"), [md_cands[0].relative_to(target).as_posix()], None
+    if allow_blueprint and len(md_cands) > 1:
+        names = ", ".join(p.name for p in md_cands[:5])
+        raise ValueError(f"multiple candidate .md files under {target} ({names}); pass an explicit file or name one *blueprint*.md")
+    kind = ".tex, .pdf, or Stage 0 blueprint .md" if allow_blueprint else ".tex or .pdf"
+    raise ValueError(f"no {kind} manuscript found under {target}")
+
+
+def _resolve_bundle_pdf(
+    target: Path, manuscript_path: Path, dir_main: Path | None, pdf_path: Path | None
+) -> Path | None:
+    if manuscript_path.suffix == ".md":
+        return None
+    if pdf_path:
+        return pdf_path.expanduser().resolve()
+    if target.is_file():
+        if target.suffix.lower() == ".pdf":
+            return target
+        cfg_hit: tuple[bool, Path | None] = (False, None)
+        for d in (target.parent, *target.parent.parents[:1]):
+            if not (d / "paper_gate.json").is_file():
+                continue
+            cm = _cfg_main_tex(d)
+            if (cm is not None and _same_file(cm, target)) or (d == target.parent and cm is None):
+                cfg_hit = _cfg_pdf(d)
+                break
+        if cfg_hit[0]:
+            return cfg_hit[1]
+        return target.with_suffix(".pdf") if target.with_suffix(".pdf").is_file() else None
+    cfg_set, cfg_p = _cfg_pdf(target)
+    if not cfg_set and dir_main is not None and dir_main.parent != target and (dir_main.parent / "paper_gate.json").is_file():
+        cfg_set, cfg_p = _cfg_pdf(dir_main.parent)
+    if cfg_set:
+        return cfg_p
+    if dir_main is not None:
+        return dir_main.with_suffix(".pdf") if dir_main.with_suffix(".pdf").is_file() else None
+    pc = sorted(target.glob("*.pdf")) + (sorted((target / "latex").glob("*.pdf")) if (target / "latex").is_dir() else [])
+    return next((p for p in pc if not p.name.lower().endswith("_zh.pdf")), pc[0] if pc else None)
+
+
+def _render_pdf_pages(eff_pdf: Path | None, pages_dir: Path, dpi: int) -> int:
+    if not (eff_pdf and eff_pdf.is_file()):
+        return 0
+    try:
+        import fitz  # type: ignore[import-not-found]
+
+        with fitz.open(eff_pdf) as doc:
+            for idx, page in enumerate(doc, 1):
+                page.get_pixmap(dpi=dpi, alpha=False).save(pages_dir / f"page-{idx:02d}.png")
+            return len(doc)
+    except ImportError:
+        if shutil.which("pdftoppm"):
+            subprocess.run(
+                ["pdftoppm", "-png", "-r", str(dpi), str(eff_pdf), str(pages_dir / "page")],
+                check=False,
+                capture_output=True,
+            )
+            return len(list(pages_dir.glob("page-*.png")))
+    return 0
+
+
 def prepare_blank_bundle(
     target: Path,
     *,
@@ -505,149 +468,15 @@ def prepare_blank_bundle(
     bundle_dir = out_dir.expanduser().resolve() if out_dir else rds_profile.make_isolated_dir("rds_blank_review_")
     pages_dir = bundle_dir / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
-    source_files: list[str] = []
-    manuscript_path = bundle_dir / "paper.tex"
-    dir_main: Path | None = None
-
-    if target.is_file() and target.suffix.lower() == ".pdf":
-        manuscript_path = bundle_dir / "paper.txt"
-        content = _extract_pdf_text(target) + "\n"
-        source_files = [target.name]
-    elif target.is_file() and target.suffix.lower() == ".tex":
-        content = _expand_tex_inputs(
-            target.read_text(encoding="utf-8-sig", errors="replace"),
-            base_dirs=[target.parent],
-            seen={target},
-        )
-        source_files = [target.name]
-    elif target.is_file():
-        manuscript_path = bundle_dir / f"paper{target.suffix.lower() or '.txt'}"
-        content = target.read_text(encoding="utf-8-sig", errors="replace")
-        source_files = [target.name]
-    else:
-        dir_main = _pick_dir_main_tex(target)
-        if dir_main:
-            bases = [dir_main.parent, *(d for d in (target / "latex", target) if d.is_dir())]
-            content = _expand_tex_inputs(
-                dir_main.read_text(encoding="utf-8-sig", errors="replace"),
-                base_dirs=bases,
-                seen={dir_main.resolve()},
-            )
-            rel_main = dir_main.relative_to(target).as_posix() if dir_main.is_relative_to(target) else dir_main.name
-            source_files = [rel_main]
-        else:
-            sec_dirs = (
-                target / "sections_en",
-                target / "sections",
-                target / "latex/sections_en",
-                target / "latex/sections",
-                target / "sections_zh",
-            )
-            sec_dir = next((d for d in sec_dirs if d.is_dir() and any(d.glob("*.tex"))), None)
-            md_pool = (
-                sorted(target.glob("*.md"))
-                + (sorted((target / "plans").glob("*.md")) if (target / "plans").is_dir() else [])
-            )
-            md_cands = [p for p in md_pool if p.name.lower() not in _META_MD_NAMES] if allow_blueprint else []
-            md_bp = [p for p in md_cands if "blueprint" in p.name.lower() or p.name.lower().startswith("stage0")]
-            pdfs = sorted(target.glob("*.pdf"))
-            first_pdf = next((p for p in pdfs if not p.name.lower().endswith("_zh.pdf")), pdfs[0] if pdfs else None)
-
-            if sec_dir and (stex := sorted(sec_dir.glob("*.tex"))):
-                content = (
-                    "\n\n".join(
-                        strip_tex_comments(p.read_text(encoding="utf-8-sig", errors="replace")).strip()
-                        for p in stex
-                    )
-                    + "\n"
-                )
-                source_files = [p.relative_to(target).as_posix() for p in stex]
-            elif allow_blueprint and len(md_bp) > 1:
-                names = ", ".join(p.relative_to(target).as_posix() for p in md_bp[:5])
-                raise ValueError(f"multiple named Stage 0 blueprints under {target} ({names}); pass an explicit file")
-            elif allow_blueprint and len(md_bp) == 1:
-                manuscript_path = bundle_dir / "paper.md"
-                content = md_bp[0].read_text(encoding="utf-8-sig", errors="replace")
-                source_files = [md_bp[0].relative_to(target).as_posix()]
-            elif first_pdf:
-                manuscript_path = bundle_dir / "paper.txt"
-                content = _extract_pdf_text(first_pdf) + "\n"
-                source_files = [first_pdf.relative_to(target).as_posix()]
-            elif allow_blueprint and len(md_cands) == 1:
-                manuscript_path = bundle_dir / "paper.md"
-                content = md_cands[0].read_text(encoding="utf-8-sig", errors="replace")
-                source_files = [md_cands[0].relative_to(target).as_posix()]
-            elif allow_blueprint and len(md_cands) > 1:
-                names = ", ".join(p.name for p in md_cands[:5])
-                raise ValueError(
-                    f"multiple candidate .md files under {target} ({names}); "
-                    "pass an explicit file or name one *blueprint*.md"
-                )
-            else:
-                kind = ".tex, .pdf, or Stage 0 blueprint .md" if allow_blueprint else ".tex or .pdf"
-                raise ValueError(f"no {kind} manuscript found under {target}")
-
+    manuscript_path, content, source_files, dir_main = _load_bundle_manuscript(
+        target, bundle_dir, allow_blueprint=allow_blueprint
+    )
     manuscript_path.write_text(content, encoding="utf-8")
     bib_files = _copy_bibs(target, bundle_dir)
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
     rw_digest = related_work_sha(content)
-
-    eff_pdf: Path | None = None
-    if manuscript_path.suffix != ".md":
-        if pdf_path:
-            eff_pdf = pdf_path.expanduser().resolve()
-        elif target.is_file() and target.suffix.lower() == ".pdf":
-            eff_pdf = target
-        elif target.is_file():
-            cfg_hit: tuple[bool, Path | None] = (False, None)
-            for d in (target.parent, *target.parent.parents[:1]):
-                if not (d / "paper_gate.json").is_file():
-                    continue
-                cm = _cfg_main_tex(d)
-                if (cm is not None and _same_file(cm, target)) or (d == target.parent and cm is None):
-                    cfg_hit = _cfg_pdf(d)
-                    break
-            if cfg_hit[0]:
-                eff_pdf = cfg_hit[1]
-            elif target.with_suffix(".pdf").is_file():
-                eff_pdf = target.with_suffix(".pdf")
-        elif target.is_dir():
-            cfg_set, cfg_p = _cfg_pdf(target)
-            if (
-                not cfg_set
-                and dir_main is not None
-                and dir_main.parent != target
-                and (dir_main.parent / "paper_gate.json").is_file()
-            ):
-                cfg_set, cfg_p = _cfg_pdf(dir_main.parent)
-            if cfg_set:
-                eff_pdf = cfg_p
-            elif dir_main is not None:
-                eff_pdf = dir_main.with_suffix(".pdf") if dir_main.with_suffix(".pdf").is_file() else None
-            else:
-                pc = sorted(target.glob("*.pdf")) + (
-                    sorted((target / "latex").glob("*.pdf")) if (target / "latex").is_dir() else []
-                )
-                eff_pdf = next((p for p in pc if not p.name.lower().endswith("_zh.pdf")), pc[0] if pc else None)
-
-    rendered_pages = 0
-    if eff_pdf and eff_pdf.is_file():
-        try:
-            import fitz  # type: ignore[import-not-found]
-
-            with fitz.open(eff_pdf) as doc:
-                for idx, page in enumerate(doc, 1):
-                    page.get_pixmap(dpi=dpi, alpha=False).save(pages_dir / f"page-{idx:02d}.png")
-                rendered_pages = len(doc)
-        except ImportError:
-            if shutil.which("pdftoppm"):
-                subprocess.run(
-                    ["pdftoppm", "-png", "-r", str(dpi), str(eff_pdf), str(pages_dir / "page")],
-                    check=False,
-                    capture_output=True,
-                )
-                rendered_pages = len(list(pages_dir.glob("page-*.png")))
-
+    eff_pdf = _resolve_bundle_pdf(target, manuscript_path, dir_main, pdf_path)
+    rendered_pages = _render_pdf_pages(eff_pdf, pages_dir, dpi)
     fig_sha, page_imgs = _hash_figure_assets(target, pages_dir)
     manifest = {
         "bundle_dir": str(bundle_dir),
@@ -754,16 +583,21 @@ def infer_archetype(text: str) -> str:
     return "hybrid"
 
 
+def _mask_non_structural_envs(text: str) -> str:
+    return _SPLIT_MASK_ENV_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
 def split_tex_sections(text: str, *, max_chunk_chars: int = 40_000) -> list[dict[str, Any]]:
     """Split expanded .tex into zero-truncation section/appendix chunks (sub-splitting oversized chunks cleanly)."""
     if max_chunk_chars < 256:
         raise ValueError(f"max_chunk_chars must be >= 256 (got {max_chunk_chars})")
-    scan_from = max(0, text.find("\\begin{document}"))
-    app_m = _APP_MARK_RE.search(text, scan_from)
+    scan_text = _mask_non_structural_envs(text)
+    scan_from = max(0, scan_text.find("\\begin{document}"))
+    app_m = _APP_MARK_RE.search(scan_text, scan_from)
     app_pos = app_m.start() if app_m else len(text)
     markers = [
         (m.start(), " ".join(g[0].split()))
-        for m in _SEC_CMD_RE.finditer(text, scan_from)
+        for m in _SEC_CMD_RE.finditer(scan_text, scan_from)
         if (g := latex_text._group(text, m.end(), "{"))
     ]
     if app_pos < len(text) and not any(0 <= p - app_pos <= 160 for p, _ in markers):
@@ -804,10 +638,11 @@ def split_tex_sections(text: str, *, max_chunk_chars: int = 40_000) -> list[dict
         sec_lim = max_chunk_chars - 2 * len(title) - 40
         if sec_lim < 64:
             raise ValueError(f"max_chunk_chars={max_chunk_chars} too small for section title ({len(title)} chars)")
+        seg_scan = _mask_non_structural_envs(seg) if len(seg) > sec_lim else ""
         subs = (
             [
                 (m.start(), " ".join(g[0].split()))
-                for m in _SUBSEC_CMD_RE.finditer(seg)
+                for m in _SUBSEC_CMD_RE.finditer(seg_scan)
                 if (g := latex_text._group(seg, m.end(), "{"))
             ]
             if len(seg) > sec_lim
@@ -887,7 +722,8 @@ def build_cross_section_manifest(text: str, *, max_chars: int = 4_000) -> str:
         tm = re.search(r"\\begin\{tabular[x*]?\}(?:\[[^\]]*\])?", block)
         if not tm:
             return ""
-        start = latex_text._skip_args(block, tm.end(), 2 if "tabularx" in tm.group(0) else 1)
+        n_args = 2 if ("tabularx" in tm.group(0) or "tabular*" in tm.group(0)) else 1
+        start = latex_text._skip_args(block, tm.end(), n_args)
         body = block[start:].split("\\end{tabular", 1)[0]
         body = body.split("\\midrule", 1)[0] if "\\midrule" in body else body.split("\\\\", 1)[0]
         row = re.sub(r"\\(?:textbf|textit|emph|textsc|texttt)\{([^{}]*)\}", r"\1", body)

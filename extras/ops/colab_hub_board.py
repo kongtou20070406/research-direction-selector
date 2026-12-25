@@ -276,6 +276,9 @@ def _daemon_watch_mtimes(hub_script: Path | None = None) -> dict[str, int]:
     files = (
         Path(hub_script).resolve() if hub_script is not None else (HERE / "colab_hub.py"),
         HERE / "colab_hub_cli.py",
+        HERE / "colab_hub_submit.py",
+        HERE / "colab_hub_guards.py",
+        HERE / "colab_hub_bundle.py",
         HERE / "ops_common.py", HERE / "colab_hub_planning.py", HERE / "colab_hub_board.py",
         HERE / "colab_runtime.py", HERE / "research_hub.py",
     )
@@ -435,8 +438,11 @@ def _exec_local_process(job, log: Path, *, parent_dep=None) -> tuple[int, str]:
         env["RDS_TRAIN_OUT_DIR"] = parent_dep["out_dir"]
     log.parent.mkdir(parents=True, exist_ok=True)
     popen_kw = dict(_WIN_KW)
-    if os.name == "nt" and guard_enabled:
-        popen_kw["creationflags"] = int(popen_kw.get("creationflags", 0)) | 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+    if os.name == "nt":
+        if guard_enabled:
+            popen_kw["creationflags"] = int(popen_kw.get("creationflags", 0)) | 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+    else:
+        popen_kw["start_new_session"] = True
     with log.open("ab") as stream:
         try:
             proc = subprocess.Popen(cmd, cwd=repo_root, env=env, stdin=subprocess.DEVNULL,
@@ -445,7 +451,29 @@ def _exec_local_process(job, log: Path, *, parent_dep=None) -> tuple[int, str]:
             try:
                 rc = proc.wait(timeout=job["timeout_sec"] or None)
             except subprocess.TimeoutExpired:
-                proc.terminate()
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True, stdin=subprocess.DEVNULL, timeout=10, check=False, **_WIN_KW,
+                    )
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                        proc.wait(timeout=3)
                 rc = 124
             finally:
                 if previous is not None:

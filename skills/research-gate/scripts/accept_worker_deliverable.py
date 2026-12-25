@@ -95,9 +95,18 @@ def accept_deliverable(
                 effective_changed.append(rel)
                 continue
             p = repo / rel
-            cur_h = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "__deleted__"
+            if p.is_file():
+                try:
+                    cur_h = hashlib.sha256(p.read_bytes()).hexdigest()
+                except OSError:
+                    cur_h = "__unreadable__"
+            else:
+                cur_h = "__deleted__"
             if cur_h != baseline_dirty_hashes[rel] or rel not in changed_set:
                 effective_changed.append(rel)
+
+    if read_only and effective_changed:
+        errors.append(f"read-only worker modified files: {effective_changed[:5]}")
 
     if allow and not read_only:
         allow_norm = [a.replace("\\", "/").rstrip("/") for a in allow]
@@ -110,8 +119,14 @@ def accept_deliverable(
             p = repo / rel
             if not p.is_file():
                 errors.append(f"protected file deleted: {rel}")
-            elif hashlib.sha256(p.read_bytes()).hexdigest() != sha_before:
-                errors.append(f"protected file modified: {rel}")
+            else:
+                try:
+                    cur_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                except OSError:
+                    errors.append(f"protected file unreadable: {rel}")
+                else:
+                    if cur_sha != sha_before:
+                        errors.append(f"protected file modified: {rel}")
 
     if not read_only:
         residue = [

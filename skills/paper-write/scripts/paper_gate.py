@@ -7,15 +7,7 @@ PDF layout audit, BibTeX verification, polish fact-lock, and formal theory check
 
 from __future__ import annotations
 
-import argparse
-import datetime as _dt
-import json
-import re
-import shutil
-import subprocess
-import sys
-import tarfile
-import zipfile
+import argparse, datetime as _dt, json, re, shutil, subprocess, sys, tarfile, zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -28,11 +20,7 @@ for _p in (str(HERE), str(LAYOUT_SCRIPTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import latex_text  # noqa: E402
-import manuscript_formal  # noqa: E402
-import paper_narrative_checks  # noqa: E402
-import polish_diff  # noqa: E402
-import process_leak  # noqa: E402
+import latex_text, manuscript_formal, paper_narrative_checks, polish_diff, process_leak  # noqa: E402, E401
 
 _LABEL_RE = re.compile(r"\\label\s*\{([^}]+)\}")
 _REF_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref|subref)\*?\s*\{([^}]+)\}")
@@ -44,26 +32,50 @@ _LOCAL_PATH_RE = re.compile(
 )
 _URL_LINE_RE = re.compile(r"https?://\S+")
 _CAPTION_START_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{")
-_TABULAR_BLOCK_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|longtable)\}.*?\\end\{\1\}", re.S)
+_TABULAR_BLOCK_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|tabulary|longtable)\}.*?\\end\{\1\}", re.S)
 _SORRY_TOK_RE = re.compile(r"^\s*[:：]?\s*([A-Za-z][A-Za-z0-9_-]*)")
+_ROW_END_BEFORE_PCT_RE = re.compile(r"\\\\(?:\*?\s*\[[^\]]*\])?\s*$")
+_NON_PROSE_CMD_RE = re.compile(
+    r"\\(?:includegraphics|label|(?:eq|auto|page|sub|name|v|[cC])?ref|[a-zA-Z]*cite[a-zA-Z]*|"
+    r"input|include|bibliography|bibliographystyle|addbibresource|url|path|graphicspath|"
+    r"documentclass|usepackage)\*?(?:\s*(?:\([^)]*\)|\[[^\]]*\]))*\s*\{(?:[^{}]|\{[^{}]*\})*\}"
+    r"|\\href\s*\{(?:[^{}]|\{[^{}]*\})*\}"
+    r"|\\[A-Za-z@]+\*?"
+)
+
+
+def _has_unmatched_close_brace(tail: str) -> bool:
+    depth, i, n = 0, 0, len(tail)
+    while i < n:
+        ch = tail[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        depth += (ch == "{") - (ch == "}")
+        if depth < 0:
+            return True
+        i += 1
+    return False
+
+
+def _mask_non_prose_for_fix(text: str) -> str:
+    """Mask comments, verbatim/comment envs, paths, labels, refs, cites, URLs & macro names preserving offsets."""
+    masked = latex_text._COMMENT_AND_VERB_RE.sub(lambda m: re.sub(r"[^\r\n]", " ", m.group(0)), latex_text.mask_tex_comments(text))
+    return _NON_PROSE_CMD_RE.sub(lambda m: re.sub(r"[^\r\n]", " ", m.group(0)), masked)
 
 
 def _sorry_check_token(tail: str) -> str:
-    m = _SORRY_TOK_RE.match(tail or "")
-    return m.group(1).lower() if m else ""
+    return m.group(1).lower() if (m := _SORRY_TOK_RE.match(tail or "")) else ""
 
 
 def _find_unescaped_percent(line: str) -> int:
     """Return index of first unescaped `%` in a TeX line (ignoring `%` inside \\url/\\href/\\path), or -1."""
-    sanitized = latex_text._URL_CMD_RE.sub(lambda m: " " * len(m.group(0)), line)
-    i = 0
-    n = len(sanitized)
-    while i < n:
-        ch = sanitized[i]
-        if ch == "\\":
+    sanitized, i = latex_text._URL_CMD_RE.sub(lambda m: " " * len(m.group(0)), line), 0
+    while i < len(sanitized):
+        if sanitized[i] == "\\":
             i += 2
             continue
-        if ch == "%":
+        if sanitized[i] == "%":
             return i
         i += 1
     return -1
@@ -72,32 +84,40 @@ def _find_unescaped_percent(line: str) -> int:
 def check_tex_syntax_and_host_leaks(srcs: list[Src], rep: Report) -> None:
     """Hard-check unescaped `%` (digits/captions/tables) and host path leaks (including comments)."""
     for s in srcs:
-        lines, reported_pct = s.text.splitlines(), set()
-        for lineno, raw in enumerate(lines, 1):
+        raw_lines, reported_pct = s.text.splitlines(), set()
+        for lineno, raw in enumerate(raw_lines, 1):
             if m := _LOCAL_PATH_RE.search(_URL_LINE_RE.sub("", raw)):
                 rep.errors.append(f"host-path-leak {s.rel}:{lineno}: {m.group(0)!r} (arXiv source bundles keep comments)")
-        for cm in _CAPTION_START_RE.finditer(s.text):
-            start_ln, depth, pos = _line_of(s.text, cm.start()), 1, cm.end()
-            while pos < len(s.text) and depth > 0:
-                if s.text[pos] == "\\": pos += 2; continue
-                depth += (1 if s.text[pos] == "{" else (-1 if s.text[pos] == "}" else 0)); pos += 1
-            for off, raw in enumerate(s.text[cm.start() : pos].splitlines()):
+        scan_text = latex_text.strip_comment_and_verbatim_envs(s.text, preserve_newlines=True)
+        scan_lines = scan_text.splitlines()
+        for start_pos, end_pos, _, _ in latex_text.extract_captions(scan_text):
+            start_ln = _line_of(scan_text, start_pos)
+            for off, raw in enumerate(scan_text[start_pos:end_pos].splitlines()):
                 ln, idx = start_ln + off, _find_unescaped_percent(raw)
-                if idx >= 0 and raw[:idx].strip() and ((idx > 0 and raw[idx - 1].isdigit()) or "}" in raw[idx + 1 :]):
-                    reported_pct.add(ln); rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside \\caption: {raw.strip()[:90]}")
-        for tm in _TABULAR_BLOCK_RE.finditer(s.text):
-            start_ln = _line_of(s.text, tm.start())
+                if idx >= 0 and raw[:idx].strip() and ((idx > 0 and raw[idx - 1].isdigit()) or _has_unmatched_close_brace(raw[idx + 1 :])):
+                    reported_pct.add(ln)
+                    rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside \\caption: {raw.strip()[:90]}")
+        for tm in _TABULAR_BLOCK_RE.finditer(scan_text):
+            start_ln = _line_of(scan_text, tm.start())
             for off, raw in enumerate(tm.group(0).splitlines()):
                 ln = start_ln + off
-                if ln in reported_pct: continue
+                if ln in reported_pct:
+                    continue
                 idx = _find_unescaped_percent(raw)
-                if idx >= 0 and raw[:idx].strip() and ((idx > 0 and raw[idx - 1].isdigit()) or "&" in raw[idx + 1 :] or "\\\\" in raw[idx + 1 :]):
-                    reported_pct.add(ln); rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside tabular: {raw.strip()[:90]}")
-        for lineno, raw in enumerate(lines, 1):
-            if lineno in reported_pct: continue
+                if idx < 0 or not raw[:idx].strip():
+                    continue
+                row_ended = bool(_ROW_END_BEFORE_PCT_RE.search(raw[:idx]))
+                tail_has_cell = (not row_ended) and ("&" in raw[idx + 1 :] or "\\\\" in raw[idx + 1 :])
+                if (idx > 0 and raw[idx - 1].isdigit()) or tail_has_cell:
+                    reported_pct.add(ln)
+                    rep.errors.append(f"unescaped-percent {s.rel}:{ln} inside tabular: {raw.strip()[:90]}")
+        for lineno, raw in enumerate(scan_lines, 1):
+            if lineno in reported_pct:
+                continue
             idx = _find_unescaped_percent(raw)
             if idx > 0 and raw[:idx].strip() and raw[idx - 1].isdigit():
-                rep.errors.append(f"unescaped-percent {s.rel}:{lineno}: write '\\%' instead of bare '%' ({raw[max(0, idx - 12):idx + 18].strip()})")
+                snippet = raw[max(0, idx - 12) : idx + 18].strip()
+                rep.errors.append(f"unescaped-percent {s.rel}:{lineno}: write '\\%' instead of bare '%' ({snippet})")
 
 
 @dataclass
@@ -180,7 +200,7 @@ def fix_terms(srcs: list[Src], cfg: dict, rep: Report, apply_fix: bool) -> None:
                 continue
             pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])")
             for s in srcs:
-                masked = latex_text.mask_tex_comments(s.text)
+                masked = _mask_non_prose_for_fix(s.text)
                 hits = list(pat.finditer(masked))
                 if not hits:
                     continue
@@ -213,7 +233,7 @@ def check_refs_and_cites(paper: Path, srcs: list[Src], rep: Report) -> set[str]:
 
     bib_keys: set[str] = set()
     for bib in paper.rglob("*.bib"):
-        if ".gate_cache" in bib.parts:
+        if latex_text.EXCLUDED_TEX_DIRS & set(bib.relative_to(paper).parts[:-1]):
             continue
         for m in re.finditer(r"@\w+\s*\{\s*([^,\s]+)\s*,", bib.read_text(encoding="utf-8-sig", errors="replace")):
             bib_keys.add(m.group(1).strip())
@@ -325,14 +345,17 @@ def check_submission_archive(archive: Path) -> dict:
 
 
 def compile_paper(paper: Path, cfg: dict, rep: Report) -> bool:
-    main_tex = _cfg_main(cfg) or "main.tex"
-    engine = cfg.get("engine") or ("xelatex" if main_tex.endswith("_zh.tex") else "pdflatex")
+    main_rel = _cfg_main(cfg) or "main.tex"
+    main_path = paper / main_rel
+    work_dir = main_path.parent if main_path.is_file() else paper
+    tex_arg = main_path.name if main_path.is_file() else main_rel
+    engine = cfg.get("engine") or ("xelatex" if tex_arg.endswith("_zh.tex") else "pdflatex")
     if not shutil.which(engine):
         rep.errors.append(f"compile: LaTeX engine {engine!r} not found on PATH")
         return False
-    cmd = [engine, "-interaction=nonstopmode", "-halt-on-error", main_tex]
+    cmd = [engine, "-interaction=nonstopmode", "-halt-on-error", tex_arg]
     for step in range(2):
-        proc = subprocess.run(cmd, cwd=paper, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        proc = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         if proc.returncode != 0:
             tail = "\n".join((proc.stdout or proc.stderr or "").splitlines()[-12:])
             rep.errors.append(f"compile ({engine} pass {step + 1}) failed: {tail[:300]}")
@@ -414,39 +437,46 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
         compile_paper(paper, cfg, rep)
 
     if args.layout_check or args.render_pages or args.milestone:
-        main_pdf = paper / Path(_cfg_main(cfg) or "main.tex").with_suffix(".pdf").name
+        cfg_pdf_set, cfg_pdf = latex_text.resolve_cfg_pdf(paper, cfg=cfg)
+        main_pdf = cfg_pdf if (cfg_pdf_set and cfg_pdf is not None) else (paper / (_cfg_main(cfg) or "main.tex")).with_suffix(".pdf")
         if not main_pdf.is_file():
             rep.errors.append(f"layout check requested/milestone requires compiled PDF but not found: {main_pdf.name}")
         else:
             try:
                 import layout_audit
-                lres = layout_audit.audit_pdf(main_pdf, venue=str(cfg.get("venue") or "arxiv"), page_limit=cfg.get("page_limit"), render_dir=(paper / ".gate_cache" / "layout_preview") if args.render_pages else None)
+                render_dir = (paper / ".gate_cache" / "layout_preview") if args.render_pages else None
+                lres = layout_audit.audit_pdf(main_pdf, venue=str(cfg.get("venue") or "arxiv"), page_limit=cfg.get("page_limit"), render_dir=render_dir)
                 if isinstance(lres, list):
                     for idx, it in enumerate(lres):
-                        if not isinstance(it, dict): rep.errors.append(f"layout check returned malformed item #{idx}: {type(it).__name__}"); continue
-                        kind_u = str(it.get("kind") or "LAYOUT").strip()
-                        sev = str(it.get("severity") or "warning").lower()
-                        is_incomplete = kind_u in ("NO_PYMUPDF", "NO_PDF") and (args.no_sorry or args.milestone)
-                        msg = f"layout: {'INCOMPLETE ' if is_incomplete else ''}{kind_u} {str(it.get('message') or '').strip()}".strip()
-                        (rep.errors if (sev == "error" or is_incomplete) else rep.warnings).append(msg)
+                        if not isinstance(it, dict):
+                            rep.errors.append(f"layout check returned malformed item #{idx}: {type(it).__name__}")
+                            continue
+                        kind_u, sev = str(it.get("kind") or "LAYOUT").strip(), str(it.get("severity") or "warning").lower()
+                        is_inc = kind_u in ("NO_PYMUPDF", "NO_PDF") and (args.no_sorry or args.milestone)
+                        msg = f"layout: {'INCOMPLETE ' if is_inc else ''}{kind_u} {str(it.get('message') or '').strip()}".strip()
+                        (rep.errors if (sev == "error" or is_inc) else rep.warnings).append(msg)
                 elif isinstance(lres, dict):
                     errs = list(lres.get("errors") or [])
                     rep.errors.extend(f"layout: {e}" for e in errs)
                     rep.warnings.extend(f"layout: {w}" for w in (lres.get("warnings") or []))
-                    if lres.get("ok") is False and not errs: rep.errors.append("layout check returned ok=false without details")
+                    if lres.get("ok") is False and not errs:
+                        rep.errors.append("layout check returned ok=false without details")
                 else:
                     rep.errors.append(f"layout check returned unexpected type: {type(lres).__name__}")
             except Exception as exc:
                 rep.errors.append(f"layout check failed (incomplete): {exc}")
     if args.verify_bib or (args.milestone and not args.no_verify_bib):
-        if bibs := [b for b in sorted(paper.rglob("*.bib")) if ".gate_cache" not in b.parts]:
+        bibs = [b for b in sorted(paper.rglob("*.bib")) if not (latex_text.EXCLUDED_TEX_DIRS & set(b.relative_to(paper).parts[:-1]))]
+        if bibs:
             try:
                 import verify_bib
-                if verify_bib.main([str(bibs[0]), "--offline"]) != 0:
-                    rep.warnings.append(f"verify_bib reported issues in {bibs[0].name}")
+                for bib_p in bibs:
+                    if verify_bib.main([str(bib_p), "--offline"]) != 0:
+                        rep.warnings.append(f"verify_bib reported issues in {bib_p.name}")
             except Exception as exc:
                 rep.warnings.append(f"verify_bib skipped: {exc}")
-    lines = [f"# paper_gate {paper.name} {_dt.datetime.now():%Y-%m-%d %H:%M}", f"errors {len(rep.errors)} | sorry {len(rep.sorries)} | warnings {len(rep.warnings)} | fixes {len(rep.fixes)}"]
+    hdr_stats = f"errors {len(rep.errors)} | sorry {len(rep.sorries)} | warnings {len(rep.warnings)} | fixes {len(rep.fixes)}"
+    lines = [f"# paper_gate {paper.name} {_dt.datetime.now():%Y-%m-%d %H:%M}", hdr_stats]
     for title, items in (("ERROR", rep.errors), ("SORRY", rep.sorries), ("WARN", rep.warnings), ("FIX", rep.fixes), ("INFO", rep.infos)):
         if items: lines.extend([f"\n## {title}", *(f"- {x}" for x in items)])
     out = "\n".join(lines) + "\n"

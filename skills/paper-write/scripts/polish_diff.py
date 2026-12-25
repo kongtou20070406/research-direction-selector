@@ -41,7 +41,7 @@ _MATH_ENV_RE = re.compile(
     re.S,
 )
 _BRACKET_MATH_RE = re.compile(r"(?<!\\)\\\[(.*?)(?<!\\)\\\]", re.S)
-_TABLE_ENV_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|longtable)\}(.*?)\\end\{\1\}", re.S)
+_TABLE_ENV_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|tabulary|longtable)\}(.*?)\\end\{\1\}", re.S)
 _RULE_ONLY_RE = re.compile(r"^(?:\\[a-z]*rule(?:\[[^\]]*\])?(?:\([^)]*\))?(?:\{[^}]*\})?|\\hline|\\cline\{[^}]*\}|\s)*$")
 _LAYOUT_CMD_RE = re.compile(
     r"\\(?:vspace|hspace|vskip|hskip|linespread|arraystretch|scalebox)\*?(?:\[[^\]]*\])?\{[^{}]*\}"
@@ -62,7 +62,11 @@ _NON_STAT_DESIGNATORS_RE = re.compile(
     r"Eq\.?\s*\(?\d+\)?|Sec(?:tion)?\.?\s*\d+(?:\.\d+)*|§\s*\d+(?:\.\d+)*)\b",
     re.I,
 )
-_STAT_NUM_RE = re.compile(r"(?<![A-Za-z_\\])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*\\%|%)?|(?<![A-Za-z0-9_\\])\.\d+(?:\s*\\%|%)?")
+_STAT_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_\\\-])[+\-\u2212]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*\\%|%)?"
+    r"|(?<![A-Za-z0-9_\\\-])[+\-\u2212]?\.\d+(?:\s*\\%|%)?"
+)
+_NUM_RANGE_SEP_RE = re.compile(r"(?<=\d)\s*(?:--+|[\u2013\u2014])\s*(?=\d)")
 _HEDGE_EN_RE = re.compile(
     r"\b(?:caveat|to\s+some\s+extent|to\s+a\s+limited\s+extent|"
     r"within\s+the\s+scope\s+of\s+(?:this|our)|in\s+our\s+(?:tested|experimental)\s+setting|"
@@ -88,29 +92,19 @@ def classify_changed_files(paths: list[str] | None) -> dict[str, list[str]]:
         parts = [x for x in low.split("/") if x]
         name = parts[-1] if parts else low
         if "results" in parts or low.endswith((".json", ".csv", ".tsv", ".npz", ".pkl", ".pt")):
-            if name in ("number_provenance.json", "polish_snapshot.json", "prose_snapshot.json"):
-                out["tex"].append(p)
-            else:
-                out["results"].append(p)
-        elif low.endswith((".tex", ".sty", ".cls", ".md")):
-            out["tex"].append(p)
-        elif low.endswith(".bib"):
-            out["bib"].append(p)
-        elif "figures" in parts or low.endswith((".pdf", ".png", ".svg", ".html", ".jpg")):
-            out["figures"].append(p)
-        elif low.endswith((".py", ".sh", ".ipynb", ".yaml", ".yml", ".toml")):
-            out["code"].append(p)
-        else:
-            out["other"].append(p)
+            (out["tex"] if name in ("number_provenance.json", "polish_snapshot.json", "prose_snapshot.json") else out["results"]).append(p)
+        elif low.endswith((".tex", ".sty", ".cls", ".md")): out["tex"].append(p)
+        elif low.endswith(".bib"): out["bib"].append(p)
+        elif "figures" in parts or low.endswith((".pdf", ".png", ".svg", ".html", ".jpg")): out["figures"].append(p)
+        elif low.endswith((".py", ".sh", ".ipynb", ".yaml", ".yml", ".toml")): out["code"].append(p)
+        else: out["other"].append(p)
     return out
 
 
 def _extract_tex_body(chunk: str) -> str:
     text = _strip_comments(chunk)
     if "\\begin{document}" in text:
-        text = text.split("\\begin{document}", 1)[1]
-        if "\\end{document}" in text:
-            text = text.split("\\end{document}", 1)[0]
+        text = text.split("\\begin{document}", 1)[1].split("\\end{document}", 1)[0]
     return text
 
 
@@ -119,71 +113,46 @@ def _norm_ws(text: str) -> str:
 
 
 def _parse_num_token(tok: str) -> tuple[float, int, bool] | None:
-    s = tok.strip().replace("\\", "").replace(" ", "").replace(",", "")
+    s = tok.strip().replace("\\", "").replace(" ", "").replace(",", "").replace("\u2212", "-")
     is_pct = s.endswith("%")
-    if is_pct:
-        s = s[:-1]
-    if not s:
-        return None
-    try:
-        val = float(s)
-    except ValueError:
-        return None
-    decimals = len(s.split(".", 1)[1]) if "." in s else 0
-    return val, decimals, is_pct
+    if is_pct: s = s[:-1]
+    if not s: return None
+    try: val = float(s)
+    except ValueError: return None
+    return val, (len(s.split(".", 1)[1]) if "." in s else 0), is_pct
 
 
 def number_explained_by_old(tok: str, old_tokens: set[str]) -> bool:
     """Return True if `tok` matches an old number verbatim or via legitimate rounding / ratio<->percent conversion."""
-    norm_new = tok.strip().replace("\\", "").replace(" ", "").replace(",", "")
-    if norm_new in {t.strip().replace("\\", "").replace(" ", "").replace(",", "") for t in old_tokens}:
-        return True
-    parsed = _parse_num_token(tok)
-    if parsed is None:
-        return True
+    _norm_n = lambda x: x.strip().replace("\\", "").replace(" ", "").replace(",", "").replace("\u2212", "-")
+    norm_new = _norm_n(tok)
+    if norm_new in {_norm_n(t) for t in old_tokens}: return True
+    if (parsed := _parse_num_token(tok)) is None: return True
     v_new, dec_new, is_pct_new = parsed
-    # Single-digit non-decimal integers without '%' (e.g. "3 steps", "2 baselines") are structural prose counts
-    if dec_new == 0 and not is_pct_new and abs(v_new) < 10:
-        return True
-    tol = 0.55 * (10.0 ** (-dec_new)) + 1e-9
-    old_vals: list[float] = []
+    if dec_new == 0 and not is_pct_new and not norm_new.startswith(("+", "-")) and 0 <= v_new < 10: return True
+    tol, old_vals = 0.55 * (10.0 ** (-dec_new)) + 1e-9, []
     for ot in old_tokens:
-        op = _parse_num_token(ot)
-        if op is None:
-            continue
+        if (op := _parse_num_token(ot)) is None: continue
         v_old, _, is_pct_old = op
         old_vals.append(v_old)
-        scales = [1.0]
-        if is_pct_new and not is_pct_old:
-            scales.append(100.0)
-        elif is_pct_old and not is_pct_new:
-            scales.append(0.01)
-        elif not is_pct_new and not is_pct_old:
-            scales.extend([100.0, 0.01])
-        for sc in scales:
-            cand = v_old * sc
-            if abs(cand - v_new) <= tol:
-                return True
-    # Allow derived summary anchors from pairs of existing numbers (diff, ratio "2x", relative % change)
+        scales = (
+            [1.0, 100.0] if (is_pct_new and not is_pct_old)
+            else ([1.0, 0.01] if (is_pct_old and not is_pct_new) else ([1.0, 100.0, 0.01] if (not is_pct_new and not is_pct_old) else [1.0]))
+        )
+        if any(abs(v_old * sc - v_new) <= tol for sc in scales): return True
     uniq = sorted(set(old_vals))[:_MAX_PAIR_POOL]
     for i, a in enumerate(uniq):
         for b in uniq[i + 1 :]:
             cands = [b - a]
-            if abs(a) > 1e-12:
-                cands.extend([b / a, (b - a) / abs(a) * 100.0])
-            if abs(b) > 1e-12:
-                cands.append((b - a) / abs(b) * 100.0)
-            for c in cands:
-                if abs(c - v_new) <= tol or abs(c * 100.0 - v_new) <= tol:
-                    return True
+            if abs(a) > 1e-12: cands.extend([b / a, (b - a) / abs(a) * 100.0])
+            if abs(b) > 1e-12: cands.append((b - a) / abs(b) * 100.0)
+            if any(abs(c - v_new) <= tol or abs(c * 100.0 - v_new) <= tol for c in cands): return True
     return False
 
 
 def _count_text_units(text: str) -> int:
     clean = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", text)
-    en_words = len(re.findall(r"[A-Za-z]{2,}", clean))
-    zh_chars = len(re.findall(r"[\u4e00-\u9fff]", clean))
-    return en_words + zh_chars
+    return len(re.findall(r"[A-Za-z]{2,}", clean)) + len(re.findall(r"[\u4e00-\u9fff]", clean))
 
 
 def _split_top_level_rows(body: str) -> list[str]:
@@ -196,20 +165,25 @@ def _split_top_level_rows(body: str) -> list[str]:
         depth += 1 if ch == "{" else (-1 if ch == "}" and depth > 0 else 0); i += 1
     rows.append(body[start:]); return rows
 
+
 def extract_facts(raw_text: str) -> dict[str, Any]:
-    text = "\n\n".join(_extract_tex_body(c) for c in (raw_text.split(_FILE_BOUNDARY) if _FILE_BOUNDARY in raw_text else [raw_text]))
-    math_blocks: Counter[str] = Counter()
-    for m in _MATH_ENV_RE.finditer(text): math_blocks[_norm_ws(m.group(2))] += 1
-    for m in _BRACKET_MATH_RE.finditer(text): math_blocks[_norm_ws(m.group(1))] += 1
+    chunks = raw_text.split(_FILE_BOUNDARY) if _FILE_BOUNDARY in raw_text else [raw_text]
+    text = "\n\n".join(_extract_tex_body(c) for c in chunks)
+    math_blocks: Counter[str] = Counter(_norm_ws(m.group(2)) for m in _MATH_ENV_RE.finditer(text))
+    math_blocks.update(_norm_ws(m.group(1)) for m in _BRACKET_MATH_RE.finditer(text))
     table_rows: Counter[str] = Counter()
     for m in _TABLE_ENV_RE.finditer(text):
-        body = re.sub(r"^\s*(?:\[[^\]]*\])?(?:\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}){1,2}", "", m.group(2), count=1)
-        for row in _split_top_level_rows(body):
+        env_name, raw_body = m.group(1), m.group(2)
+        n_tab_args = 2 if env_name in ("tabular*", "tabularx", "tabulary") else 1
+        start = latex_text._skip_options(raw_body, latex_text._skip_args(raw_body, latex_text._skip_options(raw_body, 0), n_tab_args))
+        for row in _split_top_level_rows(raw_body[start:]):
             if (nr := _norm_ws(row)) and not _RULE_ONLY_RE.fullmatch(nr): table_rows[nr] += 1
     cites = set(latex_text.cite_keys(text))
-    prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", _LAYOUT_CMD_RE.sub(" ", latex_text.strip_cites(_TABLE_ENV_RE.sub(" ", _BRACKET_MATH_RE.sub(" ", _MATH_ENV_RE.sub(" ", text))), " ")))
-    prose_nums = [m.group(0) for m in _STAT_NUM_RE.finditer(re.sub(r"[A-Za-z\\][_^]\{?[0-9]+\}?", " ", _NON_STAT_DESIGNATORS_RE.sub(" ", _TEX_DIM_RE.sub(" ", prose))))]
-    table_nums = [m.group(0) for row in table_rows for m in _STAT_NUM_RE.finditer(row)]
+    no_env = _TABLE_ENV_RE.sub(" ", _BRACKET_MATH_RE.sub(" ", _MATH_ENV_RE.sub(" ", text)))
+    prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", _LAYOUT_CMD_RE.sub(" ", latex_text.strip_cites(no_env, " ")))
+    prose_scan = _NUM_RANGE_SEP_RE.sub(" ", re.sub(r"[A-Za-z\\][_^]\{?[0-9]+\}?", " ", _NON_STAT_DESIGNATORS_RE.sub(" ", _TEX_DIM_RE.sub(" ", prose))))
+    prose_nums = [m.group(0) for m in _STAT_NUM_RE.finditer(prose_scan)]
+    table_nums = [m.group(0) for row in table_rows for m in _STAT_NUM_RE.finditer(_NUM_RANGE_SEP_RE.sub(" ", row))]
     p1_math, p1_parens = rds_paper_front_read.page1_density(text, strip_cites_fn=latex_text.strip_cites)
     return {
         "table_rows": table_rows, "math_blocks": math_blocks, "cites": cites, "prose_nums": prose_nums,
@@ -218,7 +192,12 @@ def extract_facts(raw_text: str) -> dict[str, Any]:
         "page1_math": p1_math, "page1_parens": p1_parens,
     }
 
-def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scope_allowance: int = 0, changed_files: list[str] | None = None, allow_cite_changes: bool = False, allow_math_changes: bool = False, require_delete_approval: bool = False, max_hedge_delta: int = 2, max_limitations_delta: int = 80) -> dict[str, Any]:
+
+def compare_texts(
+    old_text: str, new_text: str, *, stage: str = "language", scope_allowance: int = 0,
+    changed_files: list[str] | None = None, allow_cite_changes: bool = False, allow_math_changes: bool = False,
+    require_delete_approval: bool = False, max_hedge_delta: int = 2, max_limitations_delta: int = 80,
+) -> dict[str, Any]:
     """Compare old vs. new manuscript text under stage-separated edit discipline (science|story|language|visual)."""
     eff_stage = (stage or "language").strip().lower()
     if eff_stage not in STAGES: raise ValueError(f"unknown stage {stage!r}; expected one of {STAGES}")
@@ -231,8 +210,13 @@ def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scop
     unexplained = sorted({tok for tok in new_f["prose_nums"] if not number_explained_by_old(tok, old_f["all_nums"])})
     hedge_delta, lim_delta = int(new_f["hedges"]) - int(old_f["hedges"]), int(new_f["limitations_units"]) - int(old_f["limitations_units"])
     if eff_stage == "science":
-        if hedge_delta > scope_allowance and not (bool(evidence_files) or bool(added_m) or table_changed): errors.append(f"SCOPE-SCI-DISCLAIMER: science edit added +{hedge_delta} hedge/caveat clause(s) without changing code, results, tables, or equations (allowed={scope_allowance}); fix evidence instead of adding disclaimers")
-        elif hedge_delta > max(1, scope_allowance): warnings.append(f"SCOPE-SCI-HEDGE: science edit added +{hedge_delta} hedge clauses alongside evidence changes; state scope once plainly")
+        if hedge_delta > scope_allowance and not (bool(evidence_files) or bool(added_m) or table_changed):
+            errors.append(
+                f"SCOPE-SCI-DISCLAIMER: science edit added +{hedge_delta} hedge/caveat clause(s) without changing "
+                f"code, results, tables, or equations (allowed={scope_allowance}); fix evidence instead of adding disclaimers"
+            )
+        elif hedge_delta > max(1, scope_allowance):
+            warnings.append(f"SCOPE-SCI-HEDGE: science edit added +{hedge_delta} hedge clauses alongside evidence changes; state scope once plainly")
     elif eff_stage == "story":
         if evidence_files: errors.append(f"SCOPE-STORY-EVIDENCE: story edit touched code/results ({', '.join(evidence_files[:4])})")
         if unexplained: errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: story edit introduced number(s) not traceable to prior prose/tables: {', '.join(unexplained[:10])}")
@@ -247,25 +231,25 @@ def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scop
         if unexplained: errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: visual pass introduced unexplained numbers: {', '.join(unexplained[:10])}")
         if hedge_delta > 0: errors.append(f"SCOPE-VIS-HEDGE: visual pass added +{hedge_delta} hedge clause(s)")
     else:
-        if evidence_files or file_cls["figures"]: errors.append(f"SCOPE-LANG-FILES: language pass touched non-prose files ({', '.join((evidence_files + file_cls['figures'])[:4])})")
-        if table_changed: errors.append(f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)} table row(s) changed during polish (e.g. {(added_rows or removed_rows)[0][:90]!r})")
-        if not allow_math_changes and (added_m or removed_m): errors.append(f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)} display equation(s) changed during polish (e.g. {(added_m or removed_m)[0][:80]!r})")
-        if not allow_cite_changes and (added_c or removed_c): errors.append(f"CITE_CHANGED: citation keys drifted during polish (added={added_c[:6]}, removed={removed_c[:6]})")
+        if evidence_files or file_cls["figures"]:
+            errors.append(f"SCOPE-LANG-FILES: language pass touched non-prose files ({', '.join((evidence_files + file_cls['figures'])[:4])})")
+        if table_changed:
+            errors.append(f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)} table row(s) changed during polish (e.g. {(added_rows or removed_rows)[0][:90]!r})")
+        if not allow_math_changes and (added_m or removed_m):
+            errors.append(f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)} display equation(s) changed during polish (e.g. {(added_m or removed_m)[0][:80]!r})")
+        if not allow_cite_changes and (added_c or removed_c):
+            errors.append(f"CITE_CHANGED: citation keys drifted during polish (added={added_c[:6]}, removed={removed_c[:6]})")
         if unexplained:
-            errors.append(
-                f"PROSE_NEW_UNEXPLAINED_NUM: polish introduced number(s) not traceable to prior prose/tables: {', '.join(unexplained[:10])}"
-            )
+            errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: polish introduced number(s) not traceable to prior prose/tables: {', '.join(unexplained[:10])}")
         if hedge_delta > max_hedge_delta:
             warnings.append(
-                f"HEDGE_INCREASE: defensive hedge phrases increased by +{hedge_delta} ({old_f['hedges']} -> {new_f['hedges']}); avoid papering over evidence gaps with caveats"
+                f"HEDGE_INCREASE: defensive hedge phrases increased by +{hedge_delta} "
+                f"({old_f['hedges']} -> {new_f['hedges']}); avoid papering over evidence gaps with caveats"
             )
 
     if lim_delta > max_limitations_delta:
-        warnings.append(
-            f"LIMITATIONS_BLOAT: Limitations grew by +{lim_delta} words/chars ({old_f['limitations_units']} -> {new_f['limitations_units']})"
-        )
-    p1_dm = int(new_f["page1_math"]) - int(old_f["page1_math"])
-    p1_dp = int(new_f["page1_parens"]) - int(old_f["page1_parens"])
+        warnings.append(f"LIMITATIONS_BLOAT: Limitations grew by +{lim_delta} words/chars ({old_f['limitations_units']} -> {new_f['limitations_units']})")
+    p1_dm, p1_dp = int(new_f["page1_math"]) - int(old_f["page1_math"]), int(new_f["page1_parens"]) - int(old_f["page1_parens"])
     if eff_stage in ("story", "language", "visual") and (p1_dm >= 2 or p1_dp >= 2 or (p1_dm > 0 and p1_dp > 0 and p1_dm + p1_dp >= 3)):
         warnings.append(
             f"PAGE1-CREEP: revision added +{p1_dm} inline math & +{p1_dp} explanatory paren(s) to Abstract/Intro; "
@@ -278,136 +262,119 @@ def compare_texts(old_text: str, new_text: str, *, stage: str = "language", scop
         warnings.extend(w for w in (beh.get("warnings") or []) if "BEHAV-REBUTTAL-BLEED" in str(w))
         deleted_sents = list(beh.get("deleted_sentences") or [])
         for w in beh.get("warnings") or []:
-            if "BEHAV-SENTENCE-DELETED" in str(w):
-                (errors if require_delete_approval else warnings).append(w)
+            if "BEHAV-SENTENCE-DELETED" in str(w): (errors if require_delete_approval else warnings).append(w)
 
     return {
-        "passed": not errors,
-        "stage": eff_stage,
-        "errors": errors,
-        "warnings": warnings,
+        "passed": not errors, "stage": eff_stage, "errors": errors, "warnings": warnings,
         "metrics": {
-            "table_rows_old": sum(old_f["table_rows"].values()),
-            "table_rows_new": sum(new_f["table_rows"].values()),
-            "math_blocks_old": sum(old_f["math_blocks"].values()),
-            "math_blocks_new": sum(new_f["math_blocks"].values()),
-            "cites_old": len(old_f["cites"]),
-            "cites_new": len(new_f["cites"]),
-            "unexplained_new_nums": unexplained,
-            "hedge_delta": hedge_delta,
-            "limitations_delta": lim_delta,
-            "page1_math_delta": p1_dm,
-            "page1_parens_delta": p1_dp,
-            "deleted_sentences": deleted_sents,
-            "changed_files": {k: v for k, v in file_cls.items() if v},
+            "table_rows_old": sum(old_f["table_rows"].values()), "table_rows_new": sum(new_f["table_rows"].values()),
+            "math_blocks_old": sum(old_f["math_blocks"].values()), "math_blocks_new": sum(new_f["math_blocks"].values()),
+            "cites_old": len(old_f["cites"]), "cites_new": len(new_f["cites"]), "unexplained_new_nums": unexplained,
+            "hedge_delta": hedge_delta, "limitations_delta": lim_delta, "page1_math_delta": p1_dm, "page1_parens_delta": p1_dp,
+            "deleted_sentences": deleted_sents, "changed_files": {k: v for k, v in file_cls.items() if v},
         },
     }
 
 
 def _collect_file_map(path: Path) -> dict[str, str]:
-    if path.is_file():
-        return {path.name: path.read_text(encoding="utf-8-sig", errors="replace")}
+    if path.is_file(): return {path.name: path.read_text(encoding="utf-8-sig", errors="replace")}
     files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in {".tex", ".md"} and ".gate_" not in p.as_posix())
     return {p.relative_to(path).as_posix(): p.read_text(encoding="utf-8-sig", errors="replace") for p in files}
 
 
-def _collect_dir_text(path: Path) -> str:
-    return _FILE_BOUNDARY.join(_collect_file_map(path).values())
+def _collect_dir_text(path: Path) -> str: return _FILE_BOUNDARY.join(_collect_file_map(path).values())
+
+
+def _run_git_text(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-c", "core.quotepath=false", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
 
 
 def _git_root(path: Path) -> Path:
     cwd = path if path.is_dir() else path.parent
-    proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise RuntimeError(f"not inside a git repository: {cwd}")
+    proc = _run_git_text(["rev-parse", "--show-toplevel"], cwd)
+    if proc.returncode != 0 or not proc.stdout.strip(): raise RuntimeError(f"not inside a git repository: {cwd}")
     return Path(proc.stdout.strip()).resolve()
 
 
+def _read_git_tree_text(root: Path, ref: str, rel: str) -> str:
+    proc = _run_git_text(["ls-tree", "-r", "--name-only", ref] + ([] if rel in ("", ".") else ["--", rel]), root)
+    if proc.returncode != 0: raise RuntimeError(f"git ls-tree {ref} failed: {proc.stderr.strip()}")
+    chunks: list[str] = []
+    for f in sorted(ln for ln in proc.stdout.splitlines() if ln.lower().endswith((".tex", ".md"))):
+        p = subprocess.run(["git", "-c", "core.quotepath=false", "show", f"{ref}:{f}"], cwd=root, capture_output=True, check=False)
+        if p.returncode == 0: chunks.append(p.stdout.decode("utf-8-sig", errors="replace"))
+    return _FILE_BOUNDARY.join(chunks)
+
+
 def compare_git_ref(
-    target: Path,
-    since_ref: str,
-    *,
-    head_ref: str | None = None,
-    stage: str = "language",
-    scope_allowance: int = 0,
-    allow_cite_changes: bool = False,
-    allow_math_changes: bool = False,
-    require_delete_approval: bool = False,
+    target: Path, since_ref: str, *, head_ref: str | None = None, stage: str = "language", scope_allowance: int = 0,
+    allow_cite_changes: bool = False, allow_math_changes: bool = False, require_delete_approval: bool = False,
 ) -> dict[str, Any]:
     """Compare manuscript .tex/.md files under `target` against `since_ref` (vs. working tree or `head_ref`)."""
     tgt = target.expanduser().resolve()
     root = _git_root(tgt)
     rel = tgt.relative_to(root).as_posix()
-    ls_cmd = ["git", "ls-tree", "-r", "--name-only", since_ref] + ([] if rel in ("", ".") else ["--", rel])
-    proc_ls = subprocess.run(ls_cmd, cwd=root, capture_output=True, text=True, check=False)
-    if proc_ls.returncode != 0:
-        raise RuntimeError(f"git ls-tree {since_ref} failed: {proc_ls.stderr.strip()}")
-    old_files = sorted(f for f in proc_ls.stdout.splitlines() if f.lower().endswith((".tex", ".md")))
-    old_chunks: list[str] = []
-    for f in old_files:
-        p = subprocess.run(["git", "show", f"{since_ref}:{f}"], cwd=root, capture_output=True, check=False)
-        if p.returncode == 0:
-            old_chunks.append(p.stdout.decode("utf-8-sig", errors="replace"))
-    old_text = _FILE_BOUNDARY.join(old_chunks)
-
-    diff_args = ["git", "diff", "--name-only", f"{since_ref}..{head_ref}" if head_ref else since_ref]
-    p_diff = subprocess.run(diff_args, cwd=root, capture_output=True, text=True, check=False)
+    old_text = _read_git_tree_text(root, since_ref, rel)
+    p_diff = _run_git_text(["diff", "--name-only", f"{since_ref}..{head_ref}" if head_ref else since_ref], root)
     changed = [ln.strip() for ln in (p_diff.stdout or "").splitlines() if ln.strip()] if p_diff.returncode == 0 else []
-
-    if head_ref:
-        ls_new = ["git", "ls-tree", "-r", "--name-only", head_ref] + ([] if rel in ("", ".") else ["--", rel])
-        p_ln = subprocess.run(ls_new, cwd=root, capture_output=True, text=True, check=False)
-        if p_ln.returncode != 0:
-            raise RuntimeError(f"git ls-tree {head_ref} failed: {p_ln.stderr.strip()}")
-        new_files = sorted(f for f in p_ln.stdout.splitlines() if f.lower().endswith((".tex", ".md")))
-        new_chunks = []
-        for f in new_files:
-            p = subprocess.run(["git", "show", f"{head_ref}:{f}"], cwd=root, capture_output=True, check=False)
-            if p.returncode == 0:
-                new_chunks.append(p.stdout.decode("utf-8-sig", errors="replace"))
-        new_text = _FILE_BOUNDARY.join(new_chunks)
-    else:
-        new_text = _collect_dir_text(tgt)
-
+    new_text = _read_git_tree_text(root, head_ref, rel) if head_ref else _collect_dir_text(tgt)
     res = compare_texts(
-        old_text,
-        new_text,
-        stage=stage,
-        scope_allowance=scope_allowance,
-        changed_files=changed,
-        allow_cite_changes=allow_cite_changes,
-        allow_math_changes=allow_math_changes,
-        require_delete_approval=require_delete_approval,
+        old_text, new_text, stage=stage, scope_allowance=scope_allowance, changed_files=changed,
+        allow_cite_changes=allow_cite_changes, allow_math_changes=allow_math_changes, require_delete_approval=require_delete_approval,
     )
-    res["since"] = since_ref
-    res["head"] = head_ref or "WORKTREE"
+    res["since"], res["head"] = since_ref, head_ref or "WORKTREE"
     return res
 
 
 def save_polish_snapshot(target: Path, out_path: Path) -> Path:
-    tgt = target.expanduser().resolve(); fmap = _collect_file_map(tgt); raw = _FILE_BOUNDARY.join(fmap.values()); facts = extract_facts(raw)
-    out = out_path.expanduser().resolve(); out.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"target": str(tgt), "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "raw_text": raw, "files": {k: hashlib.sha256(v.encode("utf-8")).hexdigest()[:16] for k, v in fmap.items()}, "summary": {"table_rows": sum(facts["table_rows"].values()), "math_blocks": sum(facts["math_blocks"].values()), "cites": len(facts["cites"]), "hedges": facts["hedges"], "limitations_units": facts["limitations_units"]}}
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"); return out
+    tgt = target.expanduser().resolve()
+    fmap = _collect_file_map(tgt)
+    raw = _FILE_BOUNDARY.join(fmap.values())
+    facts, out = extract_facts(raw), out_path.expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "target": str(tgt), "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "raw_text": raw,
+        "files": {k: hashlib.sha256(v.encode("utf-8")).hexdigest()[:16] for k, v in fmap.items()},
+        "summary": {
+            "table_rows": sum(facts["table_rows"].values()), "math_blocks": sum(facts["math_blocks"].values()),
+            "cites": len(facts["cites"]), "hedges": facts["hedges"], "limitations_units": facts["limitations_units"],
+        },
+    }
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out
 
-def check_polish_snapshot(target: Path, snap_path: Path, *, stage: str = "language", scope_allowance: int = 0, allow_cite_changes: bool = False, allow_math_changes: bool = False, require_delete_approval: bool = False) -> dict[str, Any]:
+
+def check_polish_snapshot(
+    target: Path, snap_path: Path, *, stage: str = "language", scope_allowance: int = 0,
+    allow_cite_changes: bool = False, allow_math_changes: bool = False, require_delete_approval: bool = False,
+) -> dict[str, Any]:
     sp = snap_path.expanduser().resolve()
     if not sp.is_file(): raise FileNotFoundError(f"polish snapshot not found: {sp}")
-    snap = json.loads(sp.read_text(encoding="utf-8-sig")); new_fmap = _collect_file_map(target.expanduser().resolve())
+    snap, new_fmap = json.loads(sp.read_text(encoding="utf-8-sig")), _collect_file_map(target.expanduser().resolve())
     of = snap.get("files")
     nh = {k: hashlib.sha256(v.encode("utf-8")).hexdigest()[:16] for k, v in new_fmap.items()} if isinstance(of, dict) else {}
     changed_files = sorted(k for k in (set(of) | set(nh)) if of.get(k) != nh.get(k)) if isinstance(of, dict) else None
-    res = compare_texts(str(snap.get("raw_text") or ""), _FILE_BOUNDARY.join(new_fmap.values()), stage=stage, scope_allowance=scope_allowance, changed_files=changed_files, allow_cite_changes=allow_cite_changes, allow_math_changes=allow_math_changes, require_delete_approval=require_delete_approval)
-    res["snapshot"], res["snapshot_created_at"] = str(sp), snap.get("created_at"); return res
+    res = compare_texts(
+        str(snap.get("raw_text") or ""), _FILE_BOUNDARY.join(new_fmap.values()), stage=stage, scope_allowance=scope_allowance,
+        changed_files=changed_files, allow_cite_changes=allow_cite_changes, allow_math_changes=allow_math_changes,
+        require_delete_approval=require_delete_approval,
+    )
+    res["snapshot"], res["snapshot_created_at"] = str(sp), snap.get("created_at")
+    return res
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", type=Path, nargs="?", default=None); ap.add_argument("--since", default=None); ap.add_argument("--head", default=None)
-    ap.add_argument("--stage", choices=STAGES, default="language"); ap.add_argument("--scope-allowance", type=int, default=0)
+    ap.add_argument("target", type=Path, nargs="?", default=None); ap.add_argument("--since", default=None)
+    ap.add_argument("--head", default=None); ap.add_argument("--stage", choices=STAGES, default="language")
+    ap.add_argument("--scope-allowance", type=int, default=0)
     for flg in ("--snapshot", "--check-snapshot", "--old", "--new"): ap.add_argument(flg, type=Path, default=None)
     for flg in ("--allow-cite-changes", "--allow-math-changes", "--no-silent-delete", "--json"): ap.add_argument(flg, action="store_true")
     args = ap.parse_args(argv)
-    kw = {"stage": args.stage, "scope_allowance": args.scope_allowance, "allow_cite_changes": args.allow_cite_changes, "allow_math_changes": args.allow_math_changes, "require_delete_approval": args.no_silent_delete}
+    kw = {
+        "stage": args.stage, "scope_allowance": args.scope_allowance, "allow_cite_changes": args.allow_cite_changes,
+        "allow_math_changes": args.allow_math_changes, "require_delete_approval": args.no_silent_delete,
+    }
     try:
         if args.snapshot is not None:
             if args.target is None: ap.error("target is required with --snapshot")
@@ -415,7 +382,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_snapshot is not None:
             if args.target is None: ap.error("target is required with --check-snapshot")
             res = check_polish_snapshot(args.target, args.check_snapshot, **kw)
-        elif args.old and args.new: res = compare_texts(_collect_dir_text(args.old.expanduser().resolve()), _collect_dir_text(args.new.expanduser().resolve()), **kw)
+        elif args.old and args.new:
+            res = compare_texts(_collect_dir_text(args.old.expanduser().resolve()), _collect_dir_text(args.new.expanduser().resolve()), **kw)
         elif args.since and args.target: res = compare_git_ref(args.target, args.since, head_ref=args.head, **kw)
         else: ap.error("provide `--snapshot`, `--check-snapshot`, `<target> --since <git_ref>`, or `--old <p1> --new <p2>`")
     except (OSError, RuntimeError, ValueError) as exc: print(f"polish_diff: {exc}", file=sys.stderr); return 2
@@ -426,4 +394,6 @@ def main(argv: list[str] | None = None) -> int:
         for w in res["warnings"]: print(f"  WARN : {w}")
     return 0 if res["passed"] else 1
 
-if __name__ == "__main__": raise SystemExit(main())
+
+if __name__ == "__main__":
+    raise SystemExit(main())

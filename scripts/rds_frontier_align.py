@@ -28,6 +28,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_frontier  # noqa: E402
+import rds_fs_util  # noqa: E402
 import rds_hook_signals  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
@@ -82,7 +83,8 @@ _SOFT_STYLE_META_SKIP_RE = re.compile(
     re.I,
 )
 _SCI_RESEARCH_OBJECT_RE = re.compile(
-    r"(?:\b(?:transformer|llm|calibration|world\s+model|loss\s+function|gradient|manifold|generalization|ablation|benchmark|theorem|convergence|optimizer|encoder|decoder|latent|ood)\b|"
+    r"(?:\b(?:transformer|llm|calibration|world\s+model|loss\s+function|gradient|manifold|generalization|"
+    r"ablation|benchmark|theorem|convergence|optimizer|encoder|decoder|latent|ood)\b|"
     r"校准|损失函数|梯度|流形|泛化|消融|收敛|优化器|表征|世界模型|分布外)",
     re.I,
 )
@@ -205,36 +207,11 @@ def _align_status_path(root: Path) -> Path:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        obj = json.loads(path.read_text(encoding="utf-8-sig"))
-        return obj if isinstance(obj, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return rds_fs_util.read_json_safe(path) or {}
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
-            if not handle:
-                return False
-            code = ctypes.c_ulong(0)
-            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return bool(ok and code.value == 259)  # STILL_ACTIVE
-        except Exception:
-            return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    return rds_fs_util.pid_alive(pid, default_invalid=False)
 
 
 def _fallback_queries(query: str, ctx: str) -> list[str]:
@@ -289,7 +266,16 @@ def _deterministic_alignment(query: str, candidates: list[dict[str, Any]], anti_
     if top:
         horizon = "; ".join(f"{c['id']} ({c.get('date', '')[:4]}): {c['title'][:75]}" for c in top[:2])
         rel = "extendable" if len(top) >= 2 else "complementary"
-        baselines = [{"id": c["id"], "title": c["title"][:90], "venue_year": c.get("date", "")[:4] or "recent", "role": "shoulder", "why": "Top lexical match from live scan"} for c in top[:3]]
+        baselines = [
+            {
+                "id": c["id"],
+                "title": c["title"][:90],
+                "venue_year": c.get("date", "")[:4] or "recent",
+                "role": "shoulder",
+                "why": "Top lexical match from live scan",
+            }
+            for c in top[:3]
+        ]
         borrow = [f"Inspect reusable primitive/eval setup from {b['id']} ({b['venue_year']})." for b in baselines[:2]]
     else:
         horizon = "No live candidate papers fetched (offline/empty scan); inspect local frontier ledger."
@@ -448,9 +434,12 @@ def align_frontier(
             '"field_relation": "extendable|complementary|overlapping", '
             '"borrowable_primitives": ["<1-3 specific operators/proofs/benchmarks/tricks from retrieved papers we can directly stand on or combine>"], '
             '"known_traps_to_skip": ["<1-2 concrete failure modes or dead ends already exposed by recent work>"], '
-            '"prior_weaknesses_and_our_edge": [{"paper_id": "<exact candidate ID>", "weakness": "<concrete structural limitation or failure regime>", "how_we_beat_it": "<exact mechanism or experiment by which we can do measurably better>"}], '
+            '"prior_weaknesses_and_our_edge": [{"paper_id": "<exact candidate ID>", '
+            '"weakness": "<concrete structural limitation or failure regime>", '
+            '"how_we_beat_it": "<exact mechanism or experiment by which we can do measurably better>"}], '
             '"open_gap_to_win": "<1-2 sentences: where retrieved work stops and how our mechanism can combine with or push past it>", '
-            '"must_cite_baselines": [{"id": "<exact candidate ID>", "title": "<short>", "venue_year": "<e.g. ICLR 2025 or arXiv 2026>", "role": "shoulder|comparator|overlap", "why": "<1 sentence>"}], '
+            '"must_cite_baselines": [{"id": "<exact candidate ID>", "title": "<short>", '
+            '"venue_year": "<e.g. ICLR 2025 or arXiv 2026>", "role": "shoulder|comparator|overlap", "why": "<1 sentence>"}], '
             '"unifying_lens": "<1 sentence tying scattered project findings to the field open structural question>", '
             '"new_papers_to_save": [{"id": "<exact candidate ID>", "finding": "<1-sentence concrete takeaway>", "impact": "reuse|anchor|gap|dead_end|threat"}]}'
         )
@@ -633,13 +622,14 @@ def spawn_async_align(
     log_path = rds_dir / "frontier_align_async.log"
     cmd = [
         sys.executable, "-E", "-s", "-X", "utf8", "-B",
-        str(SCRIPTS_DIR / "rds_frontier.py"), "align", query[:320],
+        str(SCRIPTS_DIR / "rds_frontier.py"), "align",
         "--days", str(days), "--max-papers", str(max_papers), "--root", str(root),
     ]
     if model:
         cmd += ["--model", model]
     if not auto_save:
         cmd.append("--no-save")
+    cmd += ["--", query[:320]]
     kw: dict[str, Any] = {"cwd": str(root), "stdin": subprocess.DEVNULL, "env": dict(os.environ, PYTHONDONTWRITEBYTECODE="1")}
     if os.name == "nt":
         kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
@@ -746,7 +736,14 @@ def hook_frontier_brain(
         aid = str(latest.get("align_id") or "")
         q_toks = {t.lower() for t in rds_frontier._TOKEN_RE.findall(str(latest.get("query") or "")) if len(t) >= 3}
         p_toks = {t.lower() for t in rds_frontier._TOKEN_RE.findall(prompt or "") if len(t) >= 3}
-        unrelated = bool(re.search(r"\b(git\s+(?:status|diff|log|commit|push|pull|add)|typo|spelling|format(?:ting)?|indent|lint|whitespace|rename)\b|(错别字|排版|格式|缩进)", prompt or "", re.I)) and not should_trigger_alignment(prompt)
+        unrelated = bool(
+            re.search(
+                r"\b(git\s+(?:status|diff|log|commit|push|pull|add)|typo|spelling|"
+                r"format(?:ting)?|indent|lint|whitespace|rename)\b|(错别字|排版|格式|缩进)",
+                prompt or "",
+                re.I,
+            )
+        ) and not should_trigger_alignment(prompt)
         continuation = bool(rds_hook_signals.FRONTIER_CONTINUATION_RE.search(prompt or ""))
         relevant = (not unrelated) and (should_trigger_alignment(prompt) or continuation or (bool(q_toks and p_toks) and bool(q_toks & p_toks)))
         if aid and aid != cache.get("seen_align_id") and relevant:

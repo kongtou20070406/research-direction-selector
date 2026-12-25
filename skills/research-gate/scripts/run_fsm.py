@@ -81,7 +81,7 @@ _DETACH_WRAPPER = "\n".join(
 
 
 def _verify_spec_sha(
-    run_dir: Path, eff_root: Path, expected_sha: str | None = None
+    run_dir: Path, eff_root: Path | None, expected_sha: str | None = None
 ) -> tuple[bool, dict[str, Any], list[str]]:
     ver = program.verify_run_spec(run_dir, root=eff_root)
     ok, errs = bool(ver.get("ok")), list(ver.get("errors") or [])
@@ -203,8 +203,12 @@ def exec_run(
             cur_state = _read_json_strict(state_path) if state_path.is_file() else None
             if cur_state is None and meta_path.exists():
                 raise FsmError("UNVERIFIABLE_INTEGRITY", f"{META_FILE} exists without {STATE_FILE}")
-            inferred_root = _infer_project_root(rdir, repo_root=repo_root, hint=cur_state)
-            ok, ver, errs = _verify_spec_sha(rdir, inferred_root, (cur_state or {}).get("spec_sha256"))
+            verify_root: Path | None = None
+            if repo_root is not None:
+                verify_root = Path(repo_root).expanduser().resolve()
+            elif cur_state and str(cur_state.get("repo_root") or "").strip():
+                verify_root = Path(str(cur_state["repo_root"])).expanduser().resolve()
+            ok, ver, errs = _verify_spec_sha(rdir, verify_root, (cur_state or {}).get("spec_sha256"))
             if not ok:
                 raise FsmError("SEAL_INTEGRITY_FAILED", "pre-launch sealed spec/eval verification failed", errors=errs or ["run_spec verification failed"])
             payload, spec_sha = ver["payload"], ver["sha256"]
@@ -360,7 +364,8 @@ def exec_run(
                 raise FsmError("FENCING_TOKEN_MISMATCH", "run was reaped or superseded before completion")
             end_st, meta = _write_terminal_locked(
                 rdir, st_cur, rc=exit_rc, terminal_status=t_status, eval_intact=eval_intact,
-                lease_path=lease_path, now_ts=end_ts, reason=reason, errors=post_errors, pid_alive_fn=pid_alive_fn,
+                lease_path=lease_path, now_ts=end_ts, reason=reason, errors=post_errors,
+                require_lease=True, pid_alive_fn=pid_alive_fn,
             )
         code = "" if exit_rc == 0 else ("EVAL_TAMPERED" if not eval_intact else t_status.upper())
         return _term_res(rdir, end_st, meta, ok=(exit_rc == 0), rc=exit_rc, code=code, errors=post_errors)
@@ -541,8 +546,18 @@ def reap_runs(
                 if not should_reap:
                     active.append(str(st_cur.get("run_id") or rdir.name))
                     continue
-                if kill_expired and reason == "ttl_expired" and pid_alive_fn is None:
-                    _kill_process_tree(st_cur.get("pid"))
+                if reason != "ttl_expired" and _has_valid_exit_receipt(st_cur, run_dir_override=rdir):
+                    skipped.append(str(rdir))
+                    continue
+                if reason == "ttl_expired" and _local_pid_alive(st_cur, pid_alive_fn=pid_alive_fn):
+                    if not kill_expired:
+                        active.append(str(st_cur.get("run_id") or rdir.name))
+                        continue
+                    if pid_alive_fn is None:
+                        _, still_alive = _kill_process_tree(st_cur.get("pid"))
+                        if still_alive or _local_pid_alive(st_cur):
+                            active.append(str(st_cur.get("run_id") or rdir.name))
+                            continue
                 eff_root = _infer_project_root(rdir, hint=st_cur)
                 lpath = _lease_path_for(eff_root, lease_store)
                 eval_intact, _, errs = _verify_spec_sha(rdir, eff_root, st_cur.get("spec_sha256"))
@@ -553,8 +568,17 @@ def reap_runs(
                 reaped.append({"run_id": end_st["run_id"], "run_dir": str(rdir), "reason": reason, "run_meta": meta})
         pruned = 0
         if lease_store and Path(lease_store).expanduser().resolve().is_file():
+            def _keep_lease(rec: dict[str, Any]) -> bool:
+                if not _lease_ttl_expired(rec, cur_now) and (
+                    rec.get("resource_released") or _has_valid_exit_receipt(rec)
+                ):
+                    return True
+                if _local_pid_alive(rec, pid_alive_fn=pid_alive_fn):
+                    return True
+                return not _lease_dead(rec, now_ts=cur_now, pid_alive_fn=pid_alive_fn)[0]
+
             def _prune(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, bool]:
-                kept = [r for r in rows if not _lease_dead(r, now_ts=cur_now, pid_alive_fn=pid_alive_fn)[0]]
+                kept = [r for r in rows if _keep_lease(r)]
                 return kept, len(rows) - len(kept), len(kept) != len(rows)
 
             pruned = _mutate_leases(Path(lease_store).expanduser().resolve(), _prune, pid_alive_fn=pid_alive_fn)

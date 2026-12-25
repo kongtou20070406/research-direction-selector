@@ -7,7 +7,6 @@ latest gate/review artifacts, and git dirty state without requiring manual paths
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import re
 import stat
@@ -17,6 +16,11 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import rds_fs_util  # noqa: E402
 
 _PROJECT_MARKERS = (".agents/brief.json", "GOAL.md", "program.json", "NOTEBOOK.md", "STATUS.md", ".git")
 _GATE_SUMMARY_RE = re.compile(r"errors\s+(\d+)\s*\|\s*sorry\s+(\d+)\s*\|\s*warnings\s+(\d+)")
@@ -33,11 +37,7 @@ _FOCUS_TOK_RE = re.compile(r"[A-Za-z0-9]{3,}|[\u4e00-\u9fff]{2,}")
 
 
 def _read_json_safe(path: Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
+    return rds_fs_util.read_json_safe(path)
 
 
 def find_project_root(start: Path | None = None) -> Path:
@@ -130,7 +130,14 @@ def _find_paper_layout(
                 return {"paper_dir": pdir, "gate_cfg": cfg_p if cfg_p.is_file() else None, "main_tex": None, "pdf": None, "bib": h}
             if h.suffix.lower() == ".pdf":
                 tex_c = h.with_suffix(".tex")
-                return {"paper_dir": pdir, "gate_cfg": cfg_p if cfg_p.is_file() else None, "main_tex": tex_c if tex_c.is_file() else None, "pdf": h, "bib": _find_bib(pdir, tex_c if tex_c.is_file() else None)}
+                main_t = tex_c if tex_c.is_file() else None
+                return {
+                    "paper_dir": pdir,
+                    "gate_cfg": cfg_p if cfg_p.is_file() else None,
+                    "main_tex": main_t,
+                    "pdf": h,
+                    "bib": _find_bib(pdir, main_t),
+                }
             if h.suffix.lower() == ".tex":
                 pdf_c: Path | None = h.with_suffix(".pdf") if h.with_suffix(".pdf").is_file() else None
                 if cfg_p.is_file():
@@ -240,7 +247,7 @@ def _find_bib(paper_dir: Path | None, main_tex: Path | None) -> Path | None:
 def _is_safe_regular(p: Path, root: Path, *, max_bytes: int = 2 * 1024 * 1024) -> bool:
     try:
         st = os.lstat(p)
-        if stat.S_ISLNK(st.st_mode) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400)):
+        if rds_fs_util.stat_is_reparse_or_link(st, p):
             return False
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             return False
@@ -272,22 +279,27 @@ def _parse_status_md(path: Path) -> dict[str, Any]:
             ("- 已完成但未入账", "unbooked"),
         ):
             if ln.startswith(prefix):
-                out[key] = ln.split("：", 1)[-1].split(":", 1)[-1].strip() if ("：" in ln or ":" in ln) else ln[len(prefix):].strip()
+                out[key] = ln[len(prefix) :].lstrip("：: ").strip()
     return out
 
 
 def _git_dirty_files(project_root: Path) -> list[str]:
     if not any((p / ".git").exists() for p in (project_root, *project_root.parents[:3])):
         return []
-    proc = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=project_root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    win_kw = {"creationflags": rds_fs_util.WIN_NO_WINDOW} if os.name == "nt" else {}
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            **win_kw,
+        )
+    except OSError:
+        return []
     if proc.returncode != 0:
         return []
     return [ln[3:].strip() for ln in proc.stdout.splitlines() if len(ln) > 3]
@@ -363,7 +375,7 @@ def discover_workspace(start: Path | None = None, *, include_git: bool = True) -
     dirty = _git_dirty_files(project_root) if include_git else []
     return {
         "project_root": str(project_root),
-        "project_name": str(brief.get("name") or project_root.name),
+        "project_name": str(brief.get("project") or brief.get("name") or project_root.name),
         "mode": str(brief.get("mode") or ("program" if prog_counts else ("paper" if paper_dir else "probe"))),
         "focus": status_info["focus"] or str((brief.get("focus") or {}).get("note") if isinstance(brief.get("focus"), dict) else (brief.get("focus") or "")),
         "status_in_progress": status_info["in_progress"],

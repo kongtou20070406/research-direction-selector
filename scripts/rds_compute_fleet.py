@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
-import json
 import os
 import shutil
 import sqlite3
@@ -32,6 +31,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_compute_leases as _cl  # noqa: E402
+import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_resources  # noqa: E402
 import sessions  # noqa: E402
@@ -101,9 +101,17 @@ def _host_matches(h: dict[str, Any], want_host: str) -> bool:
 
 def _colab_hub_local_running(colab_hub_home: Path | None = None, *, profile: dict[str, Any] | None = None) -> list[str]:
     """Read-only check for active LOCAL jobs in Colab Hub SQLite DB using unified hub-dir resolution."""
-    base = rds_profile.resolve_colab_hub_dir(colab_hub_home, profile=profile) if colab_hub_home is not None else (
-        rds_profile.resolve_colab_hub_dir(profile=profile) if (os.environ.get("COLAB_HUB_DIR") or os.environ.get("COLAB_HUB_HOME") or (isinstance(profile, dict) and profile.get("colab_hub_dir"))) else (Path.home() / ".colab-hub")
+    has_cfg = bool(
+        os.environ.get("COLAB_HUB_DIR")
+        or os.environ.get("COLAB_HUB_HOME")
+        or (isinstance(profile, dict) and profile.get("colab_hub_dir"))
     )
+    if colab_hub_home is not None:
+        base = rds_profile.resolve_colab_hub_dir(colab_hub_home, profile=profile)
+    elif has_cfg:
+        base = rds_profile.resolve_colab_hub_dir(profile=profile)
+    else:
+        base = Path.home() / ".colab-hub"
     db_path = base / "hub.db"
     if not db_path.is_file():
         return []
@@ -165,7 +173,10 @@ def check_hardware_feasibility(
             if min_vram_gb > 0 and h.get("vram_known") is False:
                 reasons.append(f"{hname}: VRAM unknown for class")
                 continue
-            tot_cap = int(h.get("static_total_gpus") if h.get("static_total_gpus") is not None else min(int(h.get("total_slots") or 0), int(h.get("max_gpus_per_job") or 1)))
+            if h.get("static_total_gpus") is not None:
+                tot_cap = int(h["static_total_gpus"])
+            else:
+                tot_cap = min(int(h.get("total_slots") or 0), int(h.get("max_gpus_per_job") or 1))
             gvram = float(h.get("gpu_vram_gb") or (h["gpus"][0].get("total_vram_gb", 0.0) if h.get("gpus") else 0.0))
             if tot_cap == 0 and h.get("gpus"):
                 tot_cap = len(h["gpus"])
@@ -269,16 +280,17 @@ def probe_local_host(*, profile: dict[str, Any] | None = None, runner=subprocess
     res, guard = info["resources"], info["guard"]
     lines: list[str] = []
     if shutil.which("nvidia-smi"):
+        win_kw = {"creationflags": rds_fs_util.WIN_NO_WINDOW} if os.name == "nt" else {}
         try:
             p1 = runner(
                 ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=5, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False, **win_kw,
             )
             if p1.returncode == 0:
                 lines.extend(f"GPU={ln}" for ln in (p1.stdout or "").splitlines() if ln.strip())
             p2 = runner(
                 ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=5, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False, **win_kw,
             )
             if p2.returncode == 0:
                 lines.extend(f"APP={ln}" for ln in (p2.stdout or "").splitlines() if ln.strip())
@@ -451,7 +463,11 @@ def preflight_compute(
                 "ok": False, "reservation_status": "corrupt_lease_store",
                 "selected": [], "lease_ids": [], "conflicts": [str(exc)], "reason": str(exc),
             }
-        leased_map = {(r.get("host"), r.get("gpu_index")): r for r in active_leases}
+        leased_map = {
+            (r.get("host"), r.get("gpu_index")): r
+            for r in active_leases
+            if r.get("gpu_index") is not None
+        }
         sess_claims = _session_gpu_claims(repo_root)
         eff_owner = (owner or f"agent-{os.getpid()}").strip()
 
@@ -516,18 +532,35 @@ def preflight_compute(
                     if not c_free or int(c_free) <= 0:
                         conflicts.append(f"{hname}: no free CPU-only slots")
                         continue
-                    host_candidates.append((float(c_free) + 10.0, h, [{"host": hname, "gpu_index": None, "name": "CPU", "usable_vram_gb": 0.0, "fp16_tflops": 0.0, "avail_cpu_cores": c_free, "avail_ram_gb": eff_ram_avail}], None, None))
+                    cpu_slot = {
+                        "host": hname, "gpu_index": None, "name": "CPU", "usable_vram_gb": 0.0,
+                        "fp16_tflops": 0.0, "avail_cpu_cores": c_free, "avail_ram_gb": eff_ram_avail,
+                    }
+                    host_candidates.append((float(c_free) + 10.0, h, [cpu_slot], None, None))
                     continue
-                if min_cpu <= 0 and min_ram_gb <= 0:
-                    cpu_lease = leased_map.get((hname, None))
-                    if cpu_lease and cpu_lease.get("owner") != eff_owner and not (int(cpu_lease.get("cpu_cores") or 0) > 0 or float(cpu_lease.get("ram_gb") or 0.0) > 0.0):
-                        conflicts.append(f"{hname}:CPU reserved by {cpu_lease.get('owner')} ({cpu_lease.get('task')})")
-                        continue
+                excl_cpu = next(
+                    (
+                        r for r in active_leases
+                        if r.get("host") == hname
+                        and r.get("gpu_index") is None
+                        and r.get("owner") != eff_owner
+                        and not (int(r.get("cpu_cores") or 0) > 0 or float(r.get("ram_gb") or 0.0) > 0.0)
+                    ),
+                    None,
+                )
+                if excl_cpu is not None:
+                    conflicts.append(f"{hname}:CPU reserved by {excl_cpu.get('owner')} ({excl_cpu.get('task')})")
+                    continue
                 if cpu_tot > 0 and load >= cpu_tot * 0.85:
                     conflicts.append(f"{hname}: CPU saturated (load {load}/{cpu_tot})")
                     continue
                 score = float(eff_cpu_avail if eff_cpu_avail is not None else cpu_tot) + (10.0 if h.get("dedicated") else 0.0)
-                host_candidates.append((score, h, [{"host": hname, "gpu_index": None, "name": "CPU", "usable_vram_gb": 0.0, "fp16_tflops": 0.0, "avail_cpu_cores": eff_cpu_avail, "reserved_cpu_cores": res_cpu, "avail_ram_gb": eff_ram_avail, "reserved_ram_gb": res_ram}], cpu_budget, (ram_cap_for_lease, ram_avail_snap)))
+                cpu_slot = {
+                    "host": hname, "gpu_index": None, "name": "CPU", "usable_vram_gb": 0.0,
+                    "fp16_tflops": 0.0, "avail_cpu_cores": eff_cpu_avail, "reserved_cpu_cores": res_cpu,
+                    "avail_ram_gb": eff_ram_avail, "reserved_ram_gb": res_ram,
+                }
+                host_candidates.append((score, h, [cpu_slot], cpu_budget, (ram_cap_for_lease, ram_avail_snap)))
                 continue
 
             if h.get("transport") == "gpuhub" and min_vram_gb > 0 and h.get("vram_known") is False:
@@ -588,12 +621,8 @@ def preflight_compute(
         host_candidates.sort(key=lambda x: x[0], reverse=True)
         if not host_candidates:
             return {
-                "ok": False,
-                "reservation_status": "blocked",
-                "selected": [],
-                "lease_ids": [],
-                "conflicts": conflicts,
-                "reason": "no conflict-free compute slot meets requirements",
+                "ok": False, "reservation_status": "blocked", "selected": [], "lease_ids": [],
+                "conflicts": conflicts, "reason": "no conflict-free compute slot meets requirements",
             }
 
         _, best_host, selected, h_cpu_cap, h_ram_info = host_candidates[0]
@@ -603,56 +632,37 @@ def preflight_compute(
         if reserve and not is_gpuhub_win:
             for idx_s, slot in enumerate(selected):
                 rres = reserve_slot(
-                    slot["host"],
-                    slot["gpu_index"],
-                    task=task,
-                    owner=eff_owner,
+                    slot["host"], slot["gpu_index"], task=task, owner=eff_owner,
                     vram_gb=min_vram_gb or float(slot.get("usable_vram_gb") or 0.0),
-                    cpu_cores=(min_cpu if idx_s == 0 else 0),
-                    ram_gb=(min_ram_gb if idx_s == 0 else 0.0),
+                    cpu_cores=(min_cpu if idx_s == 0 else 0), ram_gb=(min_ram_gb if idx_s == 0 else 0.0),
                     host_cpu_cap=(h_cpu_cap if (idx_s == 0 and min_cpu > 0) else None),
                     host_ram_cap_gb=(h_ram_cap if (idx_s == 0 and min_ram_gb > 0) else None),
                     host_ram_avail_gb=(h_ram_snap if (idx_s == 0 and min_ram_gb > 0) else None),
-                    ttl_min=ttl_min,
-                    pid=None,
-                    lease_path=lpath,
-                    now_ts=now_ts,
-                    _locked=True,
+                    ttl_min=ttl_min, pid=None, lease_path=lpath, now_ts=now_ts, _locked=True,
                 )
                 if not rres["ok"]:
                     for lid in lease_ids:
                         release_slot(lid, lease_path=lpath, _locked=True)
-                    return {"ok": False, "reservation_status": "blocked", "selected": [], "lease_ids": [], "conflicts": conflicts + rres["conflicts"], "reason": "race conflict during reservation"}
+                    return {
+                        "ok": False, "reservation_status": "blocked", "selected": [], "lease_ids": [],
+                        "conflicts": conflicts + rres["conflicts"], "reason": "race conflict during reservation",
+                    }
                 lease_ids.append(rres["lease"]["lease_id"])
         res_status = "reserved" if lease_ids else ("advisory_central_scheduler" if is_gpuhub_win else "available")
         out_res = {
-            "ok": True,
-            "reservation_status": res_status,
-            "host": best_host.get("name"),
-            "transport": best_host.get("transport"),
-            "selected": selected,
-            "lease_ids": lease_ids,
-            "conflicts_avoided": conflicts,
-            "reason": f"selected {len(selected)} clean slot(s) on {best_host.get('name')}",
+            "ok": True, "reservation_status": res_status, "host": best_host.get("name"),
+            "transport": best_host.get("transport"), "selected": selected, "lease_ids": lease_ids,
+            "conflicts_avoided": conflicts, "reason": f"selected {len(selected)} clean slot(s) on {best_host.get('name')}",
         }
         if is_gpuhub_win:
             cls_k = str(best_host.get("gpuhub_class") or "")
             gbin = str(best_host.get("gpuctl_bin") or "gpuctl")
             hint = f'"{gbin}" run --gpus 0 --json -- <CMD>' if gpus_needed <= 0 else f'"{gbin}" run --gpus {gpus_needed} --class {cls_k} --json -- <CMD>'
             out_res["gpuhub"] = {
-                "class": cls_k,
-                "portal_url": best_host.get("portal_url", ""),
-                "gpuctl_bin": gbin,
-                "reserved_remotely": False,
-                "dispatch_hint": hint,
+                "class": cls_k, "portal_url": best_host.get("portal_url", ""),
+                "gpuctl_bin": gbin, "reserved_remotely": False, "dispatch_hint": hint,
             }
-        eff_prof = profile
-        if eff_prof is None:
-            try:
-                import rds_profile as _rp
-                eff_prof = _rp.load_profile()
-            except Exception:
-                eff_prof = {}
+        eff_prof = profile if isinstance(profile, dict) else rds_profile.load_profile()
         if gpus_needed <= 0 and isinstance(eff_prof, dict):
             lrg = eff_prof.get("local_resource_guard") if isinstance(eff_prof.get("local_resource_guard"), dict) else {}
             co = str(lrg.get("cpu_offload") or "local").strip().lower()

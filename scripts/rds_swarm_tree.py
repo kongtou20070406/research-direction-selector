@@ -629,11 +629,12 @@ def swarm_health(
                     "WHERE swarm_id = ? AND worker_name = ? AND state IN ('working', 'waiting')",
                     (now, swarm_id, wname),
                 )
+                fresh_w = store.get_worker(conn, swarm_id, wname) or w
                 conn.execute("COMMIT")
                 still_alive: list[int] = []
-                if w.get("child_pid") or w.get("pid"):
+                if fresh_w.get("child_pid") or fresh_w.get("pid"):
                     _, still_alive = rt.kill_process_tree(
-                        w.get("child_pid"), w.get("pid"), runner=kill_runner, pid_alive_fn=pid_alive_fn,
+                        fresh_w.get("child_pid"), fresh_w.get("pid"), runner=kill_runner, pid_alive_fn=pid_alive_fn,
                     )
                 if not still_alive:
                     conn.execute("BEGIN IMMEDIATE")

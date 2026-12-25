@@ -83,7 +83,11 @@ DIRECT_CUES = {
     },
 }
 FUTURE_PLAN = {
-    "en": re.compile(r"\b(?:(?:will|plan\s+to|intend\s+to)\s+(?:evaluate|compare|report|run|train|test|repeat|complete|add|include|be\s+(?:evaluated|compared|reported|run|trained|tested|repeated|completed|added|included))|(?:is|are)\s+planned)\b", re.I),
+    "en": re.compile(
+        r"\b(?:(?:will|plan\s+to|intend\s+to)\s+(?:evaluate|compare|report|run|train|test|repeat|complete|add|include|"
+        r"be\s+(?:evaluated|compared|reported|run|trained|tested|repeated|completed|added|included))|(?:is|are)\s+planned)\b",
+        re.I,
+    ),
     "zh": re.compile(r"(?:计划|拟|将)(?:会|统一)?(?:开展|进行|采用|使用|报告|训练|评测|评估|对比|补充|发布)|将在[^，,；;。！？]{1,30}(?:比较|对比|评估|训练|报告)"),
 }
 DISCUSSION = re.compile(r"\b(?:discussion|conclusions?)\b|讨论|结论|总结", re.I)
@@ -174,23 +178,26 @@ def _latex_projection(source: str):
     )
     from latex_text import (
         _DISPLAY, _ENV, _HEADINGS, _LITERALS, _REFERENCE, _SOURCE_TOKEN, _TABLE, _TOKEN,
-        _VERBATIM, _end_pattern, _group, _math, _skip_options,
+        _VERBATIM, _end_pattern, _group, _mask_url_percents, _math, _skip_options,
     )
 
     def spaces(value):
         return re.sub(r"[^\r\n]", " ", value)
 
+    masked_src, url_spans = _mask_url_percents(source)
     comment_lines = []
 
     def omit_comment(match):
         if match["comment"] is None:
             return match[0]
-        line_start = source.rfind("\n", 0, match.start()) + 1
-        if not source[line_start:match.start()].strip():
+        line_start = masked_src.rfind("\n", 0, match.start()) + 1
+        if not masked_src[line_start:match.start()].strip():
             comment_lines.append(match.start())
         return spaces(match[0])
 
-    raw = _SOURCE_TOKEN.sub(omit_comment, source)
+    raw = _SOURCE_TOKEN.sub(omit_comment, masked_src)
+    if url_spans:
+        raw = raw.replace("\x00", "%")
     visible = list(raw.replace("~", " "))
     for pos in comment_lines:
         # Keep TeX comment-only lines from splitting a wrapped prose paragraph.
@@ -264,13 +271,23 @@ def find_codename_leaks(sources: list[tuple[str, str]] | str) -> list[dict]:
             ln = txt.count("\n", 0, tm.start()) + 1
             for row in re.split(r"\\\\", tm.group(0)):
                 if "&" not in row or "\\cite" in row: continue
-                first = re.sub(r"\\(?:toprule|midrule|bottomrule|hline|textbf|textit|emph|texttt|textsc|multirow\*?(?:\[[^\]]*\])?\{[^}]*\}\{[^}]*\})|\s+", " ", row.split("&", 1)[0])
+                first = re.sub(
+                    r"\\(?:toprule|midrule|bottomrule|hline|textbf|textit|emph|texttt|textsc|"
+                    r"multirow\*?(?:\[[^\]]*\])?\{[^}]*\}\{[^}]*\})|\s+",
+                    " ",
+                    row.split("&", 1)[0],
+                )
                 for pat, kind in ((_CODENAME_ID_RE, "codename_table"), (_CAMEL_EXP_RE, "codename_camel")):
                     for cm in pat.finditer(first):
                         tok = cm.group(1)
-                        if kind == "codename_camel" and (_SIZE_SUFFIX_RE.search(tok) or re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", prose_blob)): continue
+                        if kind == "codename_camel" and (
+                            _SIZE_SUFFIX_RE.search(tok)
+                            or re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", prose_blob)
+                        ):
+                            continue
                         if (key := (rel, kind, tok.lower())) not in seen:
-                            seen.add(key); hits.append({"file": rel, "line": ln, "kind": kind, "token": tok, "cue": tok})
+                            seen.add(key)
+                            hits.append({"file": rel, "line": ln, "kind": kind, "token": tok, "cue": tok})
     return hits
 
 

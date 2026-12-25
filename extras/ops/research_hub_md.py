@@ -9,10 +9,15 @@ grouped four-state proposition trees, live jobs, structured anti-default cards, 
 from __future__ import annotations
 
 import json
-import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+_OPS_DIR = Path(__file__).resolve().parent
+if str(_OPS_DIR) not in sys.path:
+    sys.path.insert(0, str(_OPS_DIR))
+import ops_common  # noqa: E402
 
 from research_hub_md_fmt import (
     esc_cell,
@@ -90,12 +95,7 @@ def count_four_state(props: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def _atomic_write(path: Path, text: str) -> Path:
-    path = path.resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
-    return path
+    return ops_common.write_atomic(path, text, newline="\n")
 
 
 def extract_notebook_highlights(root: Path | None, limit: int = 8) -> list[str]:
@@ -286,6 +286,10 @@ def load_hub_state(vault: Path) -> dict[str, Any] | None:
         return None
 
 
+_YAML_RESERVED = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
+_YAML_SPECIAL_CHARS = frozenset(":#[]{},|>@*&!'\"%?\\`")
+
+
 def _yaml_scalar(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
@@ -293,8 +297,17 @@ def _yaml_scalar(val: Any) -> str:
         return str(val)
     if isinstance(val, list):
         return "[" + ", ".join(_yaml_scalar(x) for x in val) + "]"
-    s = str(val or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").strip()
-    return f'"{s}"' if (not s or any(ch in s for ch in (":", "#", "[", "]", "{", "}", ",", "|", ">"))) else s
+    raw = str(val or "").replace("\r", " ").replace("\n", " ").strip()
+    needs_quote = (
+        not raw
+        or raw.lower() in _YAML_RESERVED
+        or raw[0] in ("-", "?", ":", " ")
+        or any(ch in _YAML_SPECIAL_CHARS for ch in raw)
+    )
+    if needs_quote:
+        escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return raw
 
 
 def _render_frontmatter(fields: dict[str, Any]) -> str:
@@ -704,7 +717,11 @@ def render_project_md(proj: dict[str, Any], payload: dict[str, Any], vault: Path
                 lines.append("")
             for r in runs[:5]:
                 eh = f" · `eval_hash={r['eval_hash']}`" if r.get("eval_hash") else ""
-                lines.append(f"- **封存 `{r.get('run_id')}`**（命题 `{r.get('proposition')}` · {r.get('sealed_at', '')[:10]}{eh}）：通过线 `{r.get('pass_line')}` / 证伪线 `{r.get('falsify_line')}`")
+                sealed_d = r.get("sealed_at", "")[:10]
+                lines.append(
+                    f"- **封存 `{r.get('run_id')}`**（命题 `{r.get('proposition')}` · {sealed_d}{eh}）："
+                    f"通过线 `{r.get('pass_line')}` / 证伪线 `{r.get('falsify_line')}`"
+                )
 
     sections = proj.get("notebook_sections") or []
     if not sections and proj.get("notebook_highlights"):

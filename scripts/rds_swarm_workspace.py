@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -13,6 +11,11 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import rds_exec  # noqa: E402
 
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -56,20 +59,8 @@ def _branch_name(swarm_id: str, worker_name: str) -> str:
 
 
 def _rmtree_safe(target: Path) -> None:
-    if not target.exists():
-        return
-
-    def _onerr(func, path_str, _exc):
-        try:
-            os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
-            func(path_str)
-        except OSError:
-            pass
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(target, onexc=_onerr)
-    else:
-        shutil.rmtree(target, onerror=_onerr)
+    if target.exists():
+        rds_exec.rmtree_quiet(target)
 
 
 def _write_parent_patches(

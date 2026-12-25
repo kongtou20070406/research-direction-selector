@@ -14,36 +14,29 @@ from typing import Any, Sequence
 sys.dont_write_bytecode = True
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+if str(_REPO_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_REPO_SCRIPTS))
+import rds_latex_lib  # noqa: E402
+
 np: Any = None
 Image: Any = None
 fitz: Any = None
-_UNESCAPED_TEX_CMT_RE = re.compile(r"(?<!\\)(?:\\\\)*(?P<cmt>%[^\n]*)")
-
-
-def _strip_tex_comments(text: str) -> str:
-    return _UNESCAPED_TEX_CMT_RE.sub(lambda m: m.group(0)[: m.start("cmt") - m.start()], text)
+_strip_tex_comments = rds_latex_lib.strip_tex_comments
 
 
 def _ensure_img_deps() -> tuple[Any, Any]:
     global np, Image
     if np is None or Image is None:
-        try:
-            import numpy as _np
-            from PIL import Image as _Image
-            np, Image = _np, _Image
-        except ImportError:
-            pass
+        try: import numpy as _np; from PIL import Image as _Image; np, Image = _np, _Image
+        except ImportError: pass
     return np, Image
-
 
 def _ensure_fitz() -> Any:
     global fitz
     if fitz is None:
-        try:
-            import fitz as _fitz  # type: ignore[import-not-found]
-            fitz = _fitz
-        except ImportError:
-            pass
+        try: import fitz as _fitz; fitz = _fitz  # type: ignore[import-not-found]
+        except ImportError: pass
     return fitz
 
 
@@ -53,40 +46,56 @@ _TOPO_RES = (re.compile(r"^\s*[#%]\s*@topology\s*:\s*([^\r\n]+)", re.I | re.M), 
 _ASCII_PATS = (
     (r"\bz_hat\b|\bDelta\s+[A-Za-z]|\bmu\s*\(", "ascii_math_word"),
     (r"(?<!\$)\b[A-Za-z0-9]+\^(?:\{[^}]+\}|-?[A-Za-z0-9]+)", "caret_superscript"),
-    (r"(?<![A-Za-z$\\/])[A-Za-z]_(?:\{[^}]+\}|[A-Za-z0-9]+)(?![^<]*>)", "underscore_subscript"),
+    (r"(?<![A-Za-z$\\/])[A-Za-z]_(?:\{[^}]+\}|[A-Za-z0-9]+)", "underscore_subscript"),
     (r"->|<-|=>|<=|>=|!=", "ascii_arrow_or_ineq"),
 )
 _TIKZ_NODE_RE = re.compile(r"\bnode(?:\s*(?:\[[^\]]*\]|\bat\s*\([^()]*(?:\([^()]*\)[^()]*)*\)|\([^()]*\)))*\s*\{")
 _TIKZ_AT_RE = re.compile(r"\bat\s*\(\s*([-+]?\d*\.?\d+)\s*,\s*([-+]?\d*\.?\d+)\s*\)")
 _TIKZ_FS_RE = re.compile(r"\\fontsize\s*\{\s*([0-9]+(?:\.[0-9]+)?)\s*\}")
-_GRAY_NAMES = {"lightgray", "lightgrey", "silver", "gray", "grey", "gainsboro", "darkgray", "darkgrey", "whitesmoke", "tab:gray", "tab:grey", "slategray", "slategrey", "lightslategray", "lightslategrey", "#64748b", "#5c6573", "#94a3b8", "#cbd5e1"}
+_GRAY_NAMES = {
+    "lightgray", "lightgrey", "silver", "gray", "grey", "gainsboro", "darkgray", "darkgrey", "whitesmoke",
+    "tab:gray", "tab:grey", "slategray", "slategrey", "lightslategray", "lightslategrey", "#64748b", "#5c6573", "#94a3b8", "#cbd5e1",
+}
 _PY_TEXT_CALLS = {"text", "figtext", "title", "set_title", "suptitle", "annotate", "add_direct_label", "set_xlabel", "set_ylabel", "xlabel", "ylabel"}
 _PY_ARG0_LABELS = (_PY_TEXT_CALLS - {"text", "figtext"}) | {"set_xticklabels", "set_yticklabels", "legend"}
 _FONT_FAMILY_RC = {"font.family", "font.sans-serif", "font.serif", "font.monospace"}
 _INK_COLOR_RC = {"text.color", "axes.labelcolor", "xtick.color", "ytick.color", "axes.edgecolor"}
-_HEATMAP_HINTS = ("heat", "matrix", "mat", "corr", "conf", "spec", "spectro", "attn", "attention", "grid", "cov", "sim", "hist", "density", "kernel", "weight")
+_HEATMAP_HINTS = (
+    "heat", "matrix", "mat", "corr", "conf", "spec", "spectro", "attn", "attention", "grid", "cov", "sim", "hist", "density", "kernel", "weight",
+)
 _IMAGE_HINTS = ("img", "image", "crop", "frame", "photo", "rgb", "patch", "render", "visual", "gt", "pred", "recon")
 _GRAY_CMAPS = {"gray", "grey", "gist_gray", "binary", "gray_r", "gist_yarg"}
 _BUILDER_PREFIXES = ("make_", "build_", "plot_", "gen_", "draw_")
 _HTML_PAGE_W_RE = re.compile(r"(?:@page\s*\{[^}]*size\s*:|body\s*\{[^}]*width\s*:)\s*([0-9]+(?:\.[0-9]+)?)\s*(cm|mm|in|pt|px)", re.I)
 _HTML_SVG_BLOCK_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.I)
-_HTML_SHADOW_FILTER_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:box-shadow|text-shadow|filter)\s*:\s*(?!none(?:\s*!important)?\s*(?:[;\"'}]|$))[^\s;\"'}][^;\"'}]*", re.I)
+_HTML_SHADOW_FILTER_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:box-shadow|text-shadow|filter)\s*:\s*(?!none(?:\s*!important)?\s*(?:[;\"'}]|$))[^\s;\"'}][^;\"'}]*", re.I
+)
 _HTML_OPACITY_RE = re.compile(r"(?<![A-Za-z0-9_-])opacity\s*:\s*([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*(%?)", re.I)
 _HTML_PAINT_ORDER_RE = re.compile(r"paint-order\s*[:=]\s*[\"']?[^;\"'>]*stroke", re.I)
 _CSS_FS_RE = re.compile(r"font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(pt|px)", re.I)
+_SVG_OPEN_TAG_RE = re.compile(r"<svg\b([^>]*)>", re.I)
+_SVG_W_ATTR_RE = re.compile(r"""\bwidth\s*=\s*(?:"([^"]+)"|'([^']+)')""", re.I)
+_SVG_STYLE_W_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:max-)?width\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(%|cm|mm|in|pt|px)", re.I)
+_GRID_COLS_RE = re.compile(r"grid-template-columns\s*:\s*([^;\}]+)", re.I)
+_FLEX_ROW_RE = re.compile(r"display\s*:\s*flex\b(?![^}]*flex-direction\s*:\s*column)", re.I)
 
 
-def _is_font_size_rc_key(key: str) -> bool:
-    return (kl := key.strip().lower()) == "font.size" or kl.endswith(("fontsize", "labelsize", "titlesize"))
-
-
-def _is_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
+def _is_font_size_rc_key(key: str) -> bool: return (kl := key.strip().lower()) == "font.size" or kl.endswith(("fontsize", "labelsize", "titlesize"))
+def _is_num(v: Any) -> bool: return isinstance(v, (int, float)) and not isinstance(v, bool)
 def _has_dejavu(v: Any) -> bool:
     return (isinstance(v, str) and "dejavu sans" in v.lower()) or (isinstance(v, (list, tuple)) and any(isinstance(x, str) and "dejavu sans" in x.lower() for x in v))
-
+def _drop_stores(node: ast.AST, env: dict[str, Any]) -> None:
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store): env[n.id] = _UNK
+def _apply_assign(st: ast.stmt, env: dict[str, Any]) -> None:
+    if isinstance(st, ast.Assign):
+        val = _eval_py_val(st.value, env)
+        for tgt in st.targets:
+            if isinstance(tgt, ast.Name): env[tgt.id] = val if val is not None else _UNK
+            else: _drop_stores(tgt, env)
+    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+        env[st.target.id] = v if (st.value is not None and (v := _eval_py_val(st.value, env)) is not None) else _UNK
 
 def _eval_py_val(node: ast.AST | None, env: dict[str, Any]) -> Any:
     if isinstance(node, ast.Constant): return node.value
@@ -105,22 +114,6 @@ def _eval_py_val(node: ast.AST | None, env: dict[str, Any]) -> Any:
     return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "0.0" for v in node.values) if isinstance(node, ast.JoinedStr) else None
 
 
-def _drop_stores(node: ast.AST, env: dict[str, Any]) -> None:
-    for n in ast.walk(node):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-            env[n.id] = _UNK
-
-
-def _apply_assign(st: ast.stmt, env: dict[str, Any]) -> None:
-    if isinstance(st, ast.Assign):
-        val = _eval_py_val(st.value, env)
-        for tgt in st.targets:
-            if isinstance(tgt, ast.Name): env[tgt.id] = val if val is not None else _UNK
-            else: _drop_stores(tgt, env)
-    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
-        env[st.target.id] = v if (st.value is not None and (v := _eval_py_val(st.value, env)) is not None) else _UNK
-
-
 def _walk_stmts(stmts: list[ast.stmt], env: dict[str, Any]):
     """Yield (ast_node, lexical_env) without leaking function or branch locals across scopes."""
     for st in stmts:
@@ -137,7 +130,11 @@ def _walk_stmts(stmts: list[ast.stmt], env: dict[str, Any]):
             be = dict(env)
             for tgt in ([st.target] if hasattr(st, "target") else []) + [it.optional_vars for it in getattr(st, "items", []) if it.optional_vars]:
                 _drop_stores(tgt, be)
-            blocks = [(st.body, be)] + [(getattr(st, f), dict(env)) for f in ("orelse", "finalbody") if getattr(st, f, None)] + [(h.body, dict(env, **({h.name: _UNK} if h.name else {}))) for h in getattr(st, "handlers", [])]
+            blocks = (
+                [(st.body, be)]
+                + [(getattr(st, f), dict(env)) for f in ("orelse", "finalbody") if getattr(st, f, None)]
+                + [(h.body, dict(env, **({h.name: _UNK} if h.name else {}))) for h in getattr(st, "handlers", [])]
+            )
             for blk, sub_env in blocks:
                 yield from _walk_stmts(blk, sub_env)
                 if not isinstance(st, ast.ClassDef):
@@ -177,7 +174,8 @@ def _parse_svg_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if root is None: return [], {}
     pnum = lambda s, d=0.0: float(m.group(0)) if (m := re.search(r"[-+]?\d*\.?\d+", str(s or ""))) else d
     vb = [float(x) for x in re.findall(r"[-+]?\d*\.?\d+", root.attrib.get("viewBox", ""))]
-    stats = dict(canvas_x=vb[0] if len(vb) >= 4 else 0.0, canvas_y=vb[1] if len(vb) >= 4 else 0.0, canvas_w=vb[2] if len(vb) >= 4 else pnum(root.attrib.get("width")), canvas_h=vb[3] if len(vb) >= 4 else pnum(root.attrib.get("height")))
+    stats = dict(canvas_x=vb[0] if len(vb) >= 4 else 0.0, canvas_y=vb[1] if len(vb) >= 4 else 0.0,
+                 canvas_w=vb[2] if len(vb) >= 4 else pnum(root.attrib.get("width")), canvas_h=vb[3] if len(vb) >= 4 else pnum(root.attrib.get("height")))
     css = lambda el, p: el.attrib.get(p, "") or ((m := re.search(rf"{p}\s*:\s*([^;]+)", el.attrib.get("style", ""), re.I)) and m.group(1).strip() or "")
     nodes, stack = [], [(root, 0.0, 0.0, False)]
     while stack:
@@ -189,7 +187,9 @@ def _parse_svg_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if el.tag.split("}")[-1].lower() == "text":
             if (txt := "".join(el.itertext()).strip()):
                 fs = pnum(raw_fs, 10.0) if (raw_fs := css(el, "font-size")) else None
-                nodes.append({"text": txt, "font_size": fs if fs is not None else 10.0, "explicit_font_size": fs, "font_family": css(el, "font-family"), "x": pnum(el.attrib.get("x")) + tx, "y": pnum(el.attrib.get("y")) + ty, "anchor": el.attrib.get("text-anchor", "start").strip().lower(), "complex_tf": ctf})
+                nodes.append({"text": txt, "font_size": fs if fs is not None else 10.0, "explicit_font_size": fs, "font_family": css(el, "font-family"),
+                              "x": pnum(el.attrib.get("x")) + tx, "y": pnum(el.attrib.get("y")) + ty,
+                              "anchor": el.attrib.get("text-anchor", "start").strip().lower(), "complex_tf": ctf})
             continue
         stack.extend((ch, tx, ty, ctf) for ch in reversed(list(el)))
     return nodes, stats
@@ -197,12 +197,36 @@ def _parse_svg_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 def _has_raster_css(no_html_cmt: str) -> bool:
     cleaned = re.sub(r"/\*[\s\S]*?\*/", "", no_html_cmt)
-    if _HTML_SHADOW_FILTER_RE.search(cleaned): return True
-    return any(0.0 <= float(rv) / (100.0 if pct else 1.0) < 1.0 - 1e-9 for rv, pct in _HTML_OPACITY_RE.findall(cleaned))
+    return bool(_HTML_SHADOW_FILTER_RE.search(cleaned)) or any(0.0 <= float(rv) / (100.0 if pct else 1.0) < 1.0 - 1e-9 for rv, pct in _HTML_OPACITY_RE.findall(cleaned))
 
+def _len_to_pt(val: float, unit: str) -> float: return val * {"cm": 72.0 / 2.54, "mm": 72.0 / 25.4, "in": 72.0, "px": 0.75}.get(unit.lower(), 1.0)
 
-def _len_to_pt(val: float, unit: str) -> float:
-    return val * {"cm": 72.0 / 2.54, "mm": 72.0 / 25.4, "in": 72.0, "px": 0.75}.get(unit.lower(), 1.0)
+def _html_col_count(no_cmt: str, n_svgs: int) -> int:
+    if n_svgs < 2: return 1
+    best = 1
+    for gm in _GRID_COLS_RE.finditer(no_cmt):
+        spec = gm.group(1).strip()
+        best = max(best, int(rm.group(1)) if (rm := re.search(r"repeat\(\s*(\d+)\s*,", spec, re.I)) else len([t for t in re.split(r"\s+", re.sub(r"\([^)]*\)", "X", spec)) if t]))
+    return n_svgs if (best == 1 and _FLEX_ROW_RE.search(no_cmt)) else best
+
+def _svg_printed_width_pt(block: str, page_w_pt: float | None, cols: int) -> float | None:
+    open_attrs = om.group(1) if (om := _SVG_OPEN_TAG_RE.search(block)) else ""
+    pair = (
+        (float(sm.group(1)), sm.group(2).lower()) if (sm := _SVG_STYLE_W_RE.search(open_attrs))
+        else (
+            (float(pm.group(1)), (pm.group(2) or "px").lower())
+            if (wm := _SVG_W_ATTR_RE.search(open_attrs)) and (
+                pm := re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(%|cm|mm|in|pt|px)?", (wm.group(1) or wm.group(2) or "").strip(), re.I)
+            )
+            else None
+        )
+    )
+    if pair is not None:
+        val, unit = pair
+        if unit == "%": return (page_w_pt * (val / 100.0) / max(1, cols)) if page_w_pt else None
+        w_pt = _len_to_pt(val, unit)
+        return min(w_pt, page_w_pt) if page_w_pt else w_pt
+    return (page_w_pt / max(1, cols)) if page_w_pt else None
 
 
 def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -210,14 +234,17 @@ def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     no_cmt = re.sub(r"<!--[\s\S]*?-->", "", text)
     pm = _HTML_PAGE_W_RE.search(no_cmt)
     page_w_pt = _len_to_pt(float(pm.group(1)), pm.group(2)) if pm else None
+    svg_blocks = list(_HTML_SVG_BLOCK_RE.finditer(no_cmt))
+    cols = _html_col_count(no_cmt, len(svg_blocks))
     nodes, svg_scales, has_pattern, first_svg_stats = [], [], False, {}
-    for m in _HTML_SVG_BLOCK_RE.finditer(no_cmt):
+    for m in svg_blocks:
         block = m.group(0)
         has_pattern = has_pattern or bool(re.search(r"<pattern\b", block, re.I))
         snodes, sstats = _parse_svg_nodes(block)
         first_svg_stats = first_svg_stats or sstats
         cw = float(sstats.get("canvas_w") or 0.0)
-        scale = (page_w_pt / cw) if (page_w_pt and cw > 0.0) else 1.0
+        eff_w = _svg_printed_width_pt(block, page_w_pt, cols)
+        scale = (eff_w / cw) if (eff_w and cw > 0.0) else 1.0
         svg_scales.append(scale)
         for n in snodes:
             if _is_num(n.get("explicit_font_size")): n["printed_font_pt"] = round(float(n["explicit_font_size"]) * scale, 2)
@@ -226,7 +253,11 @@ def _parse_html_nodes(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     css_pts = [_len_to_pt(float(v), u) for v, u in _CSS_FS_RE.findall(_HTML_SVG_BLOCK_RE.sub(" ", no_script))]
     html_only = _HTML_SVG_BLOCK_RE.sub(" ", re.sub(r"<style\b[\s\S]*?</style>", " ", no_script, flags=re.I))
     nodes.extend({"text": clean, "font_size": 8.0} for ch in re.findall(r">([^<]+)<", html_only) if len(clean := " ".join(ch.split()).strip()) >= 2)
-    return nodes, {**first_svg_stats, "page_w_pt": page_w_pt, "svg_scales": svg_scales, "css_font_pts": css_pts, "has_pattern": has_pattern, "has_paint_order": bool(_HTML_PAINT_ORDER_RE.search(no_cmt)), "has_raster_css": _has_raster_css(no_cmt)}
+    meta = {
+        **first_svg_stats, "page_w_pt": page_w_pt, "svg_scales": svg_scales, "css_font_pts": css_pts,
+        "has_pattern": has_pattern, "has_paint_order": bool(_HTML_PAINT_ORDER_RE.search(no_cmt)), "has_raster_css": _has_raster_css(no_cmt),
+    }
+    return nodes, meta
 
 
 def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -240,16 +271,22 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
         while (m := _TIKZ_NODE_RE.search(no_cmt, i)):
             hdr, start, depth, j = m.group(0), m.end(), 1, m.end()
             while j < len(no_cmt) and depth > 0:
-                if no_cmt[j] in "{}" and (j == 0 or no_cmt[j - 1] != "\\"): depth += 1 if no_cmt[j] == "{" else -1
+                if no_cmt[j] in "{}":
+                    bs = 0
+                    while j - 1 - bs >= 0 and no_cmt[j - 1 - bs] == "\\": bs += 1
+                    if bs % 2 == 0: depth += 1 if no_cmt[j] == "{" else -1
                 j += 1
             raw_lbl, i = no_cmt[start:j - 1].strip(), j
             if not raw_lbl: continue
             has_tiny = bool(re.search(r"\\tiny\b", hdr + " " + raw_lbl))
             efs = float(fm.group(1)) if (fm := _TIKZ_FS_RE.search(hdr) or _TIKZ_FS_RE.search(raw_lbl)) else (5.5 if has_tiny else None)
             at_m, has_off = _TIKZ_AT_RE.search(hdr), bool(re.search(r"\b(?:above|below|left|right|anchor\s*=|xshift|yshift)\b", hdr))
-            plain = " ".join(re.sub(r"\\(?:textbf|textit|textrm|textsf|mathsf|mathrm|small|footnotesize|scriptsize|tiny)\b", " ", re.sub(r"\\(?:textbf|textit|textrm|textsf|mathsf|mathrm|small|footnotesize|scriptsize|tiny)\s*\{([^}]*)\}", r"\1", raw_lbl)).replace("\\\\", " ").split())
+            fmt_rx = r"\\(?:textbf|textit|textrm|textsf|mathsf|mathrm|small|footnotesize|scriptsize|tiny)"
+            plain = " ".join(re.sub(fmt_rx + r"\b", " ", re.sub(fmt_rx + r"\s*\{([^}]*)\}", r"\1", raw_lbl)).replace("\\\\", " ").split())
             if plain:
-                nodes.append({"text": plain, "raw": raw_lbl, "font_size": efs if efs is not None else 9.5, "tiny": has_tiny or (efs is not None and efs < 7.0), "xy": (float(at_m.group(1)), float(at_m.group(2))) if (at_m and not has_off) else None})
+                nodes.append({"text": plain, "raw": raw_lbl, "font_size": efs if efs is not None else 9.5,
+                              "tiny": has_tiny or (efs is not None and efs < 7.0),
+                              "xy": (float(at_m.group(1)), float(at_m.group(2))) if (at_m and not has_off) else None})
     elif suffix == ".py":
         seen, labels = set(), []
         try: tree = ast.parse(text)
@@ -260,7 +297,8 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
             kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
             if "label" in kws: labels.append(_eval_py_val(kws["label"], sc))
             if cn in _PY_ARG0_LABELS:
-                labels.append(_eval_py_val(node.args[0] if node.args else next((kws[k] for k in ("label", "labels", "xlabel", "ylabel", "text", "t", "s") if k in kws), None), sc))
+                arg0 = node.args[0] if node.args else next((kws[k] for k in ("label", "labels", "xlabel", "ylabel", "text", "t", "s") if k in kws), None)
+                labels.append(_eval_py_val(arg0, sc))
             elif cn in ("text", "figtext"):
                 labels.append(_eval_py_val(node.args[2] if len(node.args) >= 3 else (kws.get("s") or kws.get("text")), sc))
         for val in labels:
@@ -272,7 +310,10 @@ def _extract_source_text_nodes(src_path: Path | None) -> tuple[list[dict[str, An
 
 def _check_boxes(boxes: list[tuple[float, float, float, float, str]], bounds: tuple[float, float, float, float], pad: float, min_ratio: float, tag: str) -> list[str]:
     bx0, by0, bx1, by1 = bounds
-    issues = [f"clip: {tag}'{t[:28]}' bbox ({x0:.0f},{y0:.0f})-({x1:.0f},{y1:.0f}) exceeds bounds ({bx0:.0f},{by0:.0f})-({bx1:.0f},{by1:.0f})" for x0, y0, x1, y1, t in boxes if x0 < bx0 - pad or x1 > bx1 + pad or y0 < by0 - pad or y1 > by1 + pad]
+    issues = [
+        f"clip: {tag}'{t[:28]}' bbox ({x0:.0f},{y0:.0f})-({x1:.0f},{y1:.0f}) exceeds bounds ({bx0:.0f},{by0:.0f})-({bx1:.0f},{by1:.0f})"
+        for x0, y0, x1, y1, t in boxes if x0 < bx0 - pad or x1 > bx1 + pad or y0 < by0 - pad or y1 > by1 + pad
+    ]
     for i, (ax0, ay0, ax1, ay1, atxt) in enumerate(boxes):
         aa = max(1.0, (ax1 - ax0) * (ay1 - ay0))
         for cx0, cy0, cx1, cy1, ctxt in boxes[i + 1:]:
@@ -302,7 +343,11 @@ def _detect_pdf_geometry_issues(pdf_path: Path | None) -> list[str]:
         with _fitz.open(pdf_path) as doc:
             if not len(doc): return []
             pr = doc[0].rect
-            boxes = [(*[float(c) for c in ln["bbox"]], txt) for blk in doc[0].get_text("dict").get("blocks", []) if blk.get("type") == 0 for ln in blk.get("lines", []) if (txt := "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip())]
+            boxes = [
+                (*[float(c) for c in ln["bbox"]], txt)
+                for blk in doc[0].get_text("dict").get("blocks", []) if blk.get("type") == 0
+                for ln in blk.get("lines", []) if (txt := "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip())
+            ]
     except Exception:
         return []
     return _check_boxes(boxes, (pr.x0, pr.y0, pr.x1, pr.y1), pad=2.0, min_ratio=0.35, tag="PDF ")
@@ -319,7 +364,7 @@ def _inspect_pdf_bytes(pdf_path: Path | None, *, allow_cjk: bool = False) -> lis
 def _detect_ascii_math(nodes: list[dict[str, Any]]) -> list[dict[str, str]]:
     hits, seen, ignore = [], set(), {"_self", "__main__", "x_pos", "y_pos"}
     for node in nodes:
-        cleaned = re.sub(r"(?<!\\)\$[^$]+(?<!\\)\$|\\\(.*?\\\)|<[^>]+>", " ", str(node.get("raw", node.get("text", "")))).strip()
+        cleaned = re.sub(r"(?<!\\)\$[^$]+(?<!\\)\$|\\\(.*?\\\)|<[A-Za-z/!?][^>]*>", " ", str(node.get("raw", node.get("text", "")))).strip()
         for pat, kind in _ASCII_PATS if cleaned else ():
             for m in re.finditer(pat, cleaned):
                 if (tok := m.group(0)) not in ignore and (tok, cleaned[:60]) not in seen:
@@ -355,14 +400,21 @@ def _walk_live_nodes(stmts: list[ast.stmt]):
 def _has_unfixed_3d_surface(tree: ast.AST) -> bool:
     cname = lambda n: n.func.attr if isinstance(n.func, ast.Attribute) else (n.func.id if isinstance(n.func, ast.Name) else "")
     def _fixes(stmts: list[ast.stmt], helpers: set[str]) -> bool:
-        return any(
-            (isinstance(n, ast.Call) and (cname(n) == "style_3d_manifold_axes" or cname(n) in helpers or any(kw.arg == "computed_zorder" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in n.keywords)))
-            or (isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and n.value.value is False and any(isinstance(t, ast.Attribute) and t.attr == "computed_zorder" for t in n.targets))
-            for live in _walk_live_nodes(stmts) for n in ast.walk(live)
-        )
+        for live in _walk_live_nodes(stmts):
+            for n in ast.walk(live):
+                if isinstance(n, ast.Call) and (cname(n) == "style_3d_manifold_axes" or cname(n) in helpers
+                    or any(kw.arg == "computed_zorder" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in n.keywords)):
+                    return True
+                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and n.value.value is False and any(
+                    isinstance(t, ast.Attribute) and t.attr == "computed_zorder" for t in n.targets): return True
+        return False
     def _scan(stmts: list[ast.stmt]) -> tuple[bool, bool]:
         calls = [n for live in _walk_live_nodes(stmts) for n in ast.walk(live) if isinstance(n, ast.Call)]
-        return (any(cname(n) == "Axes3D" or any(kw.arg == "projection" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() == "3d" for kw in n.keywords) for n in calls), any(cname(n) == "plot_surface" for n in calls))
+        has_3d = any(
+            cname(n) == "Axes3D" or any(kw.arg == "projection" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() == "3d" for kw in n.keywords)
+            for n in calls
+        )
+        return has_3d, any(cname(n) == "plot_surface" for n in calls)
     fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     helpers: set[str] = set()
     for _ in range(3): helpers.update(fd.name for fd in fns if fd.name not in helpers and _fixes(fd.body, helpers))
@@ -372,7 +424,9 @@ def _has_unfixed_3d_surface(tree: ast.AST) -> bool:
     return (mod_surf and any_3d and not _fixes(getattr(tree, "body", []), helpers)) or any(fs and (f3 or any_3d) and not _fixes(fd.body, helpers) for fd, f3, fs in fn_scans)
 
 
-def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, Any]], topology_stages: list[str] | None = None, src_stats: dict[str, Any] | None = None) -> list[str]:
+def _detect_source_quality_issues(
+    src_path: Path | None, nodes: list[dict[str, Any]], topology_stages: list[str] | None = None, src_stats: dict[str, Any] | None = None
+) -> list[str]:
     issues, suffix = [], (src_path.suffix.lower() if (src_path and src_path.is_file()) else "")
     if suffix == ".py" and src_path is not None:
         code = src_path.read_text(encoding="utf-8", errors="ignore")
@@ -393,7 +447,8 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
                 kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
                 if cn == "imshow" and "aspect" not in seen and isinstance(av := _eval_py_val(kws.get("aspect"), sc), str) and av.strip().lower() == "auto":
                     a0, cmap = (ast.unparse(node.args[0]).lower() if node.args else ""), _eval_py_val(kws.get("cmap"), sc)
-                    if not (any(t in a0 for t in _HEATMAP_HINTS) or (isinstance(cmap, str) and cmap.strip().lower() not in _GRAY_CMAPS and not any(t in a0 for t in _IMAGE_HINTS))):
+                    is_hm = any(t in a0 for t in _HEATMAP_HINTS) or (isinstance(cmap, str) and cmap.strip().lower() not in _GRAY_CMAPS and not any(t in a0 for t in _IMAGE_HINTS))
+                    if not is_hm:
                         issues.append("aspect_mismatch: imshow(..., aspect='auto') stretches image panels; omit or use aspect='equal'"); seen.add("aspect")
                 if cn == "update" and node.args and isinstance(node.args[0], ast.Dict):
                     for dk, dv in zip(node.args[0].keys, node.args[0].values): _check_rc_pair(_eval_py_val(dk, sc), _eval_py_val(dv, sc), issues, seen)
@@ -404,12 +459,19 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
                     issues.append(f"tiny_font_pt: {hit[0]}={hit[1]} < 7pt print legibility floor"); seen.add("tiny")
                 if "dejavu" not in seen and any(fk in kws and _has_dejavu(_eval_py_val(kws[fk], sc)) for fk in ("fontfamily", "fontname", "family")):
                     issues.append("dejavu_font: explicit DejaVu Sans selected; use Arial/Helvetica or STIXGeneral"); seen.add("dejavu")
-                if cn in ("text", "figtext") and len(node.args) >= 3 and _is_num(xv := _eval_py_val(node.args[0], sc)) and _is_num(yv := _eval_py_val(node.args[1], sc)) and isinstance(tv := _eval_py_val(node.args[2], sc), str) and tv.strip():
-                    placed.append((ast.unparse(node.func.value) if isinstance(node.func, ast.Attribute) else "", float(xv), float(yv), str(_eval_py_val(kws.get("ha") or kws.get("horizontalalignment"), sc) or "left"), str(_eval_py_val(kws.get("va") or kws.get("verticalalignment"), sc) or "baseline"), ast.unparse(kws["transform"]) if "transform" in kws else "", tv.strip()))
+                if (cn in ("text", "figtext") and len(node.args) >= 3 and _is_num(xv := _eval_py_val(node.args[0], sc))
+                    and _is_num(yv := _eval_py_val(node.args[1], sc)) and isinstance(tv := _eval_py_val(node.args[2], sc), str) and tv.strip()):
+                    placed.append((ast.unparse(node.func.value) if isinstance(node.func, ast.Attribute) else "", float(xv), float(yv),
+                        str(_eval_py_val(kws.get("ha") or kws.get("horizontalalignment"), sc) or "left"),
+                        str(_eval_py_val(kws.get("va") or kws.get("verticalalignment"), sc) or "baseline"),
+                        ast.unparse(kws["transform"]) if "transform" in kws else "", tv.strip()))
             for i, (r1, x1, y1, ha1, va1, tf1, t1) in enumerate(placed):
-                issues.extend(f"overlap: coincident text '{t1[:24]}' <-> '{t2[:24]}' at ({x1:g}, {y1:g})" for r2, x2, y2, ha2, va2, tf2, t2 in placed[i + 1:] if (r1, ha1, va1, tf1) == (r2, ha2, va2, tf2) and abs(x1 - x2) < 1e-6 and abs(y1 - y2) < 1e-6)
+                issues.extend(f"overlap: coincident text '{t1[:24]}' <-> '{t2[:24]}' at ({x1:g}, {y1:g})"
+                    for r2, x2, y2, ha2, va2, tf2, t2 in placed[i + 1:]
+                    if (r1, ha1, va1, tf1) == (r2, ha2, va2, tf2) and abs(x1 - x2) < 1e-6 and abs(y1 - y2) < 1e-6)
             if _has_unfixed_3d_surface(tree):
-                issues.append("mplot3d_zorder_occlusion: 3D plot_surface without computed_zorder=False buries foreground curves/labels behind the surface; call style_3d_manifold_axes(ax) or set ax.computed_zorder = False")
+                issues.append("mplot3d_zorder_occlusion: 3D plot_surface without computed_zorder=False buries foreground curves/labels behind the surface; "
+                              "call style_3d_manifold_axes(ax) or set ax.computed_zorder = False")
     elif suffix == ".svg":
         if (sizes := [float(n["explicit_font_size"]) for n in nodes if _is_num(n.get("explicit_font_size"))]) and min(sizes) < 7.0:
             issues.append(f"tiny_font_pt: SVG font-size={min(sizes):g} < 7pt print legibility floor")
@@ -434,7 +496,10 @@ def _detect_source_quality_issues(src_path: Path | None, nodes: list[dict[str, A
             issues.append(f"tiny_font_pt: LaTeX \\fontsize{{{fs_hit}}} < 7pt print legibility floor")
         xy_nodes = [(n["xy"], n["text"]) for n in nodes if n.get("xy") is not None]
         for i, ((x1, y1), t1) in enumerate(xy_nodes):
-            issues.extend(f"overlap: TikZ nodes '{t1[:24]}' <-> '{t2[:24]}' coincident at ({x1:g},{y1:g})" for (x2, y2), t2 in xy_nodes[i + 1:] if abs(x1 - x2) < 0.15 and abs(y1 - y2) < 0.15)
+            issues.extend(
+                f"overlap: TikZ nodes '{t1[:24]}' <-> '{t2[:24]}' coincident at ({x1:g},{y1:g})"
+                for (x2, y2), t2 in xy_nodes[i + 1:] if abs(x1 - x2) < 0.15 and abs(y1 - y2) < 0.15
+            )
     if topology_stages:
         corpus = " ".join(str(n.get("text", "")) for n in nodes).lower()
         issues.extend(f"topology_missing: required model stage '{st}' absent from figure labels" for s in topology_stages if (st := s.strip()) and st.lower() not in corpus)
@@ -468,7 +533,10 @@ def _inspect_png_pixels(arr: Any) -> tuple[dict[str, Any], list[str], list[str]]
         ys, xs = _np.nonzero(~is_white)
         for side, frac in (("left", int(xs.min()) / w), ("right", int(w - 1 - xs.max()) / w), ("top", int(ys.min()) / h), ("bottom", int(h - 1 - ys.max()) / h)):
             if frac > 0.28: warnings.append(f"excess_margin: {frac:.0%} empty whitespace on {side}; crop canvas tightly")
-    return {"width": int(w), "height": int(h), "aspect": round(w / max(1, h), 3), "ink_ratio": round(float((~is_white).mean()), 4), "border_white_ratio": round(border_white, 4), "rim_ink_max": round(rim_ink, 4)}, blocking, warnings
+    return {
+        "width": int(w), "height": int(h), "aspect": round(w / max(1, h), 3), "ink_ratio": round(float((~is_white).mean()), 4),
+        "border_white_ratio": round(border_white, 4), "rim_ink_max": round(rim_ink, 4),
+    }, blocking, warnings
 
 
 def _detect_pdf_text_occlusion(sib_pdf: Path | None, arr: Any) -> list[str]:
@@ -511,14 +579,18 @@ def _detect_pdf_text_occlusion(sib_pdf: Path | None, arr: Any) -> list[str]:
             if not is_inv_dark:
                 w0, w1 = max(0, int(0.04 * pw)), min(pw, max(int(0.96 * pw), int(0.04 * pw) + 8))
                 body_sub = lum[:, w0:w1]
-                xc, uc, has_upper = (int(0.44 * ph), max(int(0.72 * ph), int(0.44 * ph) + 3)), (int(0.29 * ph), max(int(0.41 * ph), int(0.29 * ph) + 2)), bool(re.search(r"[A-Z0-9bdfhijklt%!?]", txt))
+                xc = (int(0.44 * ph), max(int(0.72 * ph), int(0.44 * ph) + 3))
+                uc = (int(0.29 * ph), max(int(0.41 * ph), int(0.29 * ph) + 2))
+                has_upper = bool(re.search(r"[A-Z0-9bdfhijklt%!?]", txt))
                 for axis, slab_min in ((1, 2), (0, max(6, int(0.12 * body_sub.shape[1])))):
                     n = body_sub.shape[0 if axis == 1 else 1]
                     if n < slab_min + 3 or obliterated: continue
                     ob_bg = _np.percentile(body_sub, 92, axis=axis)
                     for ki in (int(k) for k in _np.flatnonzero(_np.abs(ob_bg[1:] - ob_bg[:-1]) >= 0.14)):
-                        cands = ((ki, "after", ki + 1, min(n, ki + 1 + slab_min) if axis == 1 else n, ki + 2, min(n, ki + 2 + slab_min) if axis == 1 else n, 0, ki + 1),
-                                 (ki + 1, "before", max(0, ki + 1 - slab_min) if axis == 1 else 0, ki + 1, max(0, ki - slab_min) if axis == 1 else 0, ki, ki + 1, n))
+                        cands = (
+                            (ki, "after", ki + 1, min(n, ki + 1 + slab_min) if axis == 1 else n, ki + 2, min(n, ki + 2 + slab_min) if axis == 1 else n, 0, ki + 1),
+                            (ki + 1, "before", max(0, ki + 1 - slab_min) if axis == 1 else 0, ki + 1, max(0, ki - slab_min) if axis == 1 else 0, ki, ki + 1, n),
+                        )
                         for s_idx, sdir, sl0, sl1, al0, al1, ss0, ss1 in cands:
                             surv_touch = body_sub[s_idx : s_idx + 1, :] if axis == 1 else body_sub[:, max(0, s_idx - 1) : min(n, s_idx + 2)]
                             surv_all = body_sub[ss0:ss1, :] if axis == 1 else body_sub[:, ss0:ss1]
@@ -539,12 +611,16 @@ def _detect_pdf_text_occlusion(sib_pdf: Path | None, arr: Any) -> list[str]:
                                 if (b1 - b0) < slab_min: continue
                                 slab = body_sub[b0:b1, :] if axis == 1 else body_sub[:, b0:b1]
                                 slab_bg = float(_np.percentile(slab, 92))
-                                if slab_bg < 0.90 and float(_np.percentile(slab, 95) - _np.percentile(slab, 5)) < 0.08 and abs(surv_bg - slab_bg) >= 0.16 and abs(surv_med - slab_bg) >= 0.16:
+                                is_flat = slab_bg < 0.90 and float(_np.percentile(slab, 95) - _np.percentile(slab, 5)) < 0.08
+                                if is_flat and abs(surv_bg - slab_bg) >= 0.16 and abs(surv_med - slab_bg) >= 0.16:
                                     best_bg, obliterated = max(best_bg, abs(surv_bg - slab_bg)), True; break
                             if obliterated: break
                         if obliterated: break
             if best_bg >= 0.16 and (best_ink >= 0.14 or obliterated):
-                issues.append(f"text_occluded_by_mark: label {txt[:28]!r} is partially buried behind a surface/mark (ring={ring_nonwhite:.2f}, bg_delta={best_bg:.2f}, ink_delta={best_ink:.2f}); raise zorder or add white halo")
+                issues.append(
+                    f"text_occluded_by_mark: label {txt[:28]!r} is partially buried behind a surface/mark "
+                    f"(ring={ring_nonwhite:.2f}, bg_delta={best_bg:.2f}, ink_delta={best_ink:.2f}); raise zorder or add white halo"
+                )
     except Exception:
         return []
     return issues
@@ -610,7 +686,8 @@ def _validate_manifest_layout(manifest: dict[str, Any]) -> list[str]:
     if len(parsed) >= 2 and ef:
         tol = 1e-3
         if ef == "ltr":
-            issues.extend(f"eye_flow_violation: ltr panel {n2!r} (cx={x2:.3f}) precedes {n1!r} (cx={x1:.3f})" for (n1, x1, _, _, _), (n2, x2, _, _, _) in zip(parsed, parsed[1:]) if x2 < x1 - tol)
+            issues.extend(f"eye_flow_violation: ltr panel {n2!r} (cx={x2:.3f}) precedes {n1!r} (cx={x1:.3f})"
+                          for (n1, x1, _, _, _), (n2, x2, _, _, _) in zip(parsed, parsed[1:]) if x2 < x1 - tol)
         elif ef == "ttb":
             gap = max(0.12, 0.15 * (max(p[1] for p in parsed) - min(p[1] for p in parsed)))
             for (n1, x1, y1, _, _), (n2, x2, y2, _, _) in zip(parsed, parsed[1:]):
@@ -620,11 +697,14 @@ def _validate_manifest_layout(manifest: dict[str, Any]) -> list[str]:
             gap = max(0.12, 0.15 * (max(p[2] for p in parsed) - min(p[2] for p in parsed)))
             for (n1, x1, y1, _, _), (n2, x2, y2, _, _) in zip(parsed, parsed[1:]):
                 if y2 < y1 - gap: issues.append(f"eye_flow_violation: z_pattern panel {n2!r} jumps upward from {n1!r}")
-                elif abs(y2 - y1) <= gap and x2 < x1 - tol: issues.append(f"eye_flow_violation: z_pattern panel {n2!r} (cx={x2:.3f}) precedes {n1!r} (cx={x1:.3f}) on same row")
+                elif abs(y2 - y1) <= gap and x2 < x1 - tol:
+                    issues.append(f"eye_flow_violation: z_pattern panel {n2!r} (cx={x2:.3f}) precedes {n1!r} (cx={x1:.3f}) on same row")
         elif ef == "hero_left_stack_right":
             hero_p, rest = parsed[hero_idx], [p for i, p in enumerate(parsed) if i != hero_idx]
-            issues.extend(f"eye_flow_violation: hero_left_stack_right hero {hero_p[0]!r} (cx={hero_p[1]:.3f}) is not left of {rn!r} (cx={rx:.3f})" for rn, rx, _, _, _ in rest if hero_p[1] >= rx - tol)
-            issues.extend(f"eye_flow_violation: hero_left_stack_right supporting panel {n2!r} (cy={y2:.3f}) sits above {n1!r} (cy={y1:.3f})" for (n1, _, y1, _, _), (n2, _, y2, _, _) in zip(rest, rest[1:]) if y2 < y1 - tol)
+            issues.extend(f"eye_flow_violation: hero_left_stack_right hero {hero_p[0]!r} (cx={hero_p[1]:.3f}) is not left of {rn!r} (cx={rx:.3f})"
+                          for rn, rx, _, _, _ in rest if hero_p[1] >= rx - tol)
+            issues.extend(f"eye_flow_violation: hero_left_stack_right supporting panel {n2!r} (cy={y2:.3f}) sits above {n1!r} (cy={y1:.3f})"
+                          for (n1, _, y1, _, _), (n2, _, y2, _, _) in zip(rest, rest[1:]) if y2 < y1 - tol)
     has_hero_ar = "hero_area_ratio" in manifest
     if has_hero_ar and not _valid_area(manifest["hero_area_ratio"]):
         issues.append(f"invalid_manifest_area_ratio: manifest hero_area_ratio={manifest['hero_area_ratio']!r} must be numeric")
@@ -642,7 +722,6 @@ def _same_path(a: Path, b: Path) -> bool:
     try: return a.exists() and b.exists() and a.samefile(b)
     except OSError: return False
 
-
 def _protected_paths(images: Sequence[str | Path], explicit_source: str | Path | None = None, explicit_manifest: str | Path | None = None) -> list[Path]:
     out = [Path(p) for p in (explicit_source, explicit_manifest) if p]
     for im in images:
@@ -652,20 +731,17 @@ def _protected_paths(images: Sequence[str | Path], explicit_source: str | Path |
         if dm := _discover_manifest(ip): out.append(dm)
     return out
 
-
 def _check_safe_output(dst: Path, protected: Sequence[Path], label: str) -> None:
     if dst.is_symlink() or any(_same_path(dst, q) for q in protected):
         raise ValueError(f"{label} {dst} must not be a symlink or overwrite an input image, source, manifest, or sibling PDF")
 
-
 def _to_white_rgb(im: Any) -> Any:
-    """Convert RGBA/LA/palette-transparent PIL images to RGB composited onto solid white."""
     from PIL import Image as _PILImage
-    return _PILImage.alpha_composite(_PILImage.new("RGBA", im.size, (255, 255, 255, 255)), im.convert("RGBA")).convert("RGB") if (im.mode in ("RGBA", "LA") or "transparency" in im.info) else im.convert("RGB")
-
+    if im.mode in ("RGBA", "LA") or "transparency" in im.info:
+        return _PILImage.alpha_composite(_PILImage.new("RGBA", im.size, (255, 255, 255, 255)), im.convert("RGBA")).convert("RGB")
+    return im.convert("RGB")
 
 def _discover_contact_images(raw_inputs: Sequence[str], *, dedupe: bool = True) -> list[Path]:
-    """Expand explicit paths/dirs or auto-discover figure PNGs from figures/, figs/, or cwd."""
     def _scan_dir(d: Path) -> list[Path]:
         pngs = [c for c in sorted(d.glob("*.png")) if c.is_file()]
         ns = [c for c in pngs if c.name.lower() != "contact_sheet.png"]
@@ -674,16 +750,12 @@ def _discover_contact_images(raw_inputs: Sequence[str], *, dedupe: bool = True) 
     expanded = [h for p in cands for h in (_scan_dir(p) if p.is_dir() else [p])]
     return [p for i, p in enumerate(expanded) if not any(_same_path(p, q) for q in expanded[:i])] if dedupe else expanded
 
-
 def build_contact_sheet(images: Sequence[str | Path], out_png: str | Path, *, cols: int = 2, thumb_w: int = 900) -> Path:
-    """Assemble main-body figure PNGs onto one labeled white contact sheet for cross-figure set review."""
     from PIL import Image as _PILImage, ImageDraw
     if type(cols) is not int or cols < 1 or type(thumb_w) is not int or thumb_w < 1:
         raise ValueError(f"cols and thumb_w must be ints >= 1, got cols={cols!r}, thumb_w={thumb_w!r}")
-    if not (paths := [Path(p) for p in images]):
-        raise ValueError("build_contact_sheet requires at least one image")
-    out_p = Path(out_png)
-    _check_safe_output(out_p, _protected_paths(paths), "contact sheet output")
+    if not (paths := [Path(p) for p in images]): raise ValueError("build_contact_sheet requires at least one image")
+    out_p = Path(out_png); _check_safe_output(out_p, _protected_paths(paths), "contact sheet output")
     loaded: list[tuple[str, Any]] = []
     for idx, p in enumerate(paths, 1):
         with _PILImage.open(p) as im:
@@ -698,88 +770,82 @@ def build_contact_sheet(images: Sequence[str | Path], out_png: str | Path, *, co
         x = pad
         for c in range(eff_cols):
             if (idx := r * eff_cols + c) >= len(loaded): break
-            label, thumb = loaded[idx]
-            draw.text((x, y), label, fill=(0, 0, 0)); canvas.paste(thumb, (x, y + hdr))
-            draw.rectangle([x - 1, y + hdr - 1, x + thumb.width, y + hdr + thumb.height], outline=(200, 204, 210), width=1)
-            x += thumb_w + pad
+            label, thumb = loaded[idx]; draw.text((x, y), label, fill=(0, 0, 0)); canvas.paste(thumb, (x, y + hdr))
+            draw.rectangle([x - 1, y + hdr - 1, x + thumb.width, y + hdr + thumb.height], outline=(200, 204, 210), width=1); x += thumb_w + pad
         y += row_h[r] + hdr + pad
-    out_p.parent.mkdir(parents=True, exist_ok=True); canvas.save(out_p, format="PNG")
-    return out_p
+    out_p.parent.mkdir(parents=True, exist_ok=True); canvas.save(out_p, format="PNG"); return out_p
 
-
-def audit_figure(image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None, *, allow_cjk: bool = False, manifest_path: str | Path | None = None, tex_root: str | Path | None = None) -> dict[str, Any]:
+def audit_figure(
+    image_path: str | Path, source_path: str | Path | None = None, figure_kind: str = "auto", topology_stages: list[str] | None = None,
+    *, allow_cjk: bool = False, manifest_path: str | Path | None = None, tex_root: str | Path | None = None,
+) -> dict[str, Any]:
     """Run deterministic physical, layout-manifest & paper-parity checks on a figure PNG + source."""
-    img_p = Path(image_path)
-    src_p = Path(source_path) if source_path else _discover_source(img_p)
-    if src_p is not None and not src_p.is_file():
-        raise FileNotFoundError(f"--source file not found: {src_p}")
-    mf_p = Path(manifest_path) if manifest_path is not None else _discover_manifest(img_p)
-    manifest_data = None
+    img_p, src_p = Path(image_path), (Path(source_path) if source_path else _discover_source(Path(image_path)))
+    if src_p is not None and not src_p.is_file(): raise FileNotFoundError(f"--source file not found: {src_p}")
+    mf_p, manifest_data = (Path(manifest_path) if manifest_path is not None else _discover_manifest(img_p)), None
     if manifest_path is not None:
-        if not mf_p.is_file():
-            raise FileNotFoundError(f"--manifest file not found: {mf_p}")
-        try:
-            raw_m = json.loads(mf_p.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"invalid --manifest JSON in {mf_p}: {exc}") from exc
-        if not isinstance(raw_m, dict):
-            raise ValueError(f"--manifest JSON must be an object: {mf_p}")
+        if not mf_p.is_file(): raise FileNotFoundError(f"--manifest file not found: {mf_p}")
+        try: raw_m = json.loads(mf_p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc: raise ValueError(f"invalid --manifest JSON in {mf_p}: {exc}") from exc
+        if not isinstance(raw_m, dict): raise ValueError(f"--manifest JSON must be an object: {mf_p}")
         manifest_data = raw_m
     elif mf_p and mf_p.is_file():
         try:
-            raw_m = json.loads(mf_p.read_text(encoding="utf-8-sig"))
-            manifest_data = raw_m if isinstance(raw_m, dict) else None
+            if isinstance(raw_m := json.loads(mf_p.read_text(encoding="utf-8-sig")), dict): manifest_data = raw_m
         except (OSError, ValueError): pass
     if topology_stages is None and src_p:
         txt = src_p.read_text(encoding="utf-8", errors="replace")
         topology_stages = next((st for rx in _TOPO_RES if (m := rx.search(txt)) and (st := [s.strip() for s in m.group(1).split(",") if s.strip()])), None)
     _np, _Image = _ensure_img_deps()
-    if _Image is None or _np is None:
-        raise RuntimeError("audit_figure requires Pillow and NumPy (`pip install pillow numpy`).")
-    with _Image.open(img_p) as raw_im:
-        arr = _np.array(_to_white_rgb(raw_im))
+    if _Image is None or _np is None: raise RuntimeError("audit_figure requires Pillow and NumPy (`pip install pillow numpy`).")
+    with _Image.open(img_p) as raw_im: arr = _np.array(_to_white_rgb(raw_im))
     px_metrics, px_blocking, warnings = _inspect_png_pixels(arr)
     nodes, src_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes)
     sib_pdf = img_p.with_suffix(".pdf") if img_p.with_suffix(".pdf").is_file() else None
     pdf_byte_issues = _inspect_pdf_bytes(sib_pdf, allow_cjk=allow_cjk)
-    geom_issues = (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else []) + (_detect_pdf_geometry_issues(sib_pdf) if sib_pdf else []) + _detect_pdf_text_occlusion(sib_pdf, arr) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages, src_stats=src_stats)
-    layout_issues = _validate_manifest_layout(manifest_data) if manifest_data else []
-    parity_errors: list[str] = []
+    geom_issues = (
+        (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else [])
+        + (_detect_pdf_geometry_issues(sib_pdf) if sib_pdf else [])
+        + _detect_pdf_text_occlusion(sib_pdf, arr) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages, src_stats=src_stats)
+    )
+    layout_issues, parity_errors = (_validate_manifest_layout(manifest_data) if manifest_data else []), []
     if sib_pdf is not None:
         if str(_SCRIPTS_DIR) not in sys.path: sys.path.insert(0, str(_SCRIPTS_DIR))
         import pdf_visual_readability as pvr
         p_res = pvr.check_figure_parity(sib_pdf, tex_root=(Path(tex_root) if tex_root else None), fig_stem=img_p.stem, manifest=manifest_data)
         parity_errors.extend(p_res["errors"]); warnings.extend(p_res["warnings"])
-    resolved_kind = figure_kind if figure_kind != "auto" else ("diagram" if (src_p and src_p.suffix.lower() in (".tex", ".svg", ".html", ".htm")) else ("plot" if (src_p and src_p.suffix.lower() == ".py") else "figure"))
-    if src_p is None:
-        warnings.append("no_source: no --source or sibling .py/.tex/.svg/.html found; ran PNG pixel checks only")
-    elif src_p.suffix.lower() == ".py" and "savefig" in (py_txt := src_p.read_text(encoding="utf-8", errors="ignore")) and not re.search(r"font\.(?:sans-serif|serif|family)|apply_nature_rcparams|rcParams|style", py_txt):
-        warnings.append("implicit_default_font: standalone script calls savefig without configuring font; may fall back to DejaVu Sans")
+    is_diag = src_p and src_p.suffix.lower() in (".tex", ".svg", ".html", ".htm")
+    resolved_kind = figure_kind if figure_kind != "auto" else ("diagram" if is_diag else ("plot" if (src_p and src_p.suffix.lower() == ".py") else "figure"))
+    if src_p is None: warnings.append("no_source: no --source or sibling .py/.tex/.svg/.html found; ran PNG pixel checks only")
+    elif src_p.suffix.lower() == ".py":
+        py_txt = src_p.read_text(encoding="utf-8", errors="ignore")
+        if "savefig" in py_txt and not re.search(r"font\.(?:sans-serif|serif|family)|apply_nature_rcparams|rcParams|style", py_txt):
+            warnings.append("implicit_default_font: standalone script calls savefig without configuring font; may fall back to DejaVu Sans")
     elif src_p.suffix.lower() in (".html", ".htm"):
         all_pts = [float(n["printed_font_pt"]) for n in nodes if _is_num(n.get("printed_font_pt"))] + list(src_stats.get("css_font_pts") or [])
         if all_pts and (med_pt := statistics.median(all_pts)) < 6.8:
             warnings.append(f"html_font_median_low: median HTML/SVG font size {med_pt:.2f}pt < 6.8pt; enlarge typography")
     if resolved_kind == "diagram" and nodes and (wcnt := len(re.findall(r"[A-Za-z]{2,}", " ".join(str(n.get("text", "")) for n in nodes)))) > 90:
         warnings.append(f"diagram_word_budget: Type-I diagram contains {wcnt} words (>90); move explanatory prose to caption")
-    blocking = [*px_blocking, *pdf_byte_issues, *geom_issues, *layout_issues, *parity_errors, *(f"ascii_math: raw {h['kind']} {h['token']!r} outside math mode in '{h['context']}'" for h in ascii_hits)]
-    return {"image": str(img_p), "source": str(src_p) if src_p else None, "manifest": str(mf_p) if mf_p and mf_p.is_file() else None, "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT", "blocking_issues": blocking, "warnings": warnings, "metrics": {**px_metrics, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8], "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8], "pdf_byte_issues": len(pdf_byte_issues), "parity_issues": len(parity_errors)}}
-
+    blocking = [*px_blocking, *pdf_byte_issues, *geom_issues, *layout_issues, *parity_errors,
+                *(f"ascii_math: raw {h['kind']} {h['token']!r} outside math mode in '{h['context']}'" for h in ascii_hits)]
+    return {"image": str(img_p), "source": str(src_p) if src_p else None, "manifest": str(mf_p) if mf_p and mf_p.is_file() else None,
+            "kind": resolved_kind, "status": "PASS" if not blocking else "FAIL", "grade": "PASS" if not blocking else "REJECT",
+            "blocking_issues": blocking, "warnings": warnings,
+            "metrics": {**px_metrics, "ascii_math_violations": len(ascii_hits), "ascii_math_samples": ascii_hits[:8],
+                        "geometry_issues": len(geom_issues), "geometry_issue_samples": geom_issues[:8],
+                        "pdf_byte_issues": len(pdf_byte_issues), "parity_issues": len(parity_errors)}}
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Deterministic physical & contract defect gate for publication figures.")
     p.add_argument("images", nargs="*")
-    p.add_argument("--source", default=None)
-    p.add_argument("--manifest", default=None)
-    p.add_argument("--tex-root", default=None)
+    for flg in ("--source", "--manifest", "--tex-root", "--json-out"): p.add_argument(flg, default=None)
     p.add_argument("--kind", choices=("auto", "diagram", "plot", "reference"), default="auto")
-    p.add_argument("--topology-spec", default="")
-    p.add_argument("--allow-cjk", action="store_true")
+    p.add_argument("--topology-spec", default=""); p.add_argument("--allow-cjk", action="store_true")
     p.add_argument("--contact-sheet", "--out", dest="contact_sheet", type=Path, default=None)
-    p.add_argument("--cols", type=int, default=2)
-    p.add_argument("--thumb-w", type=int, default=900)
+    p.add_argument("--cols", type=int, default=2); p.add_argument("--thumb-w", type=int, default=900)
     p.add_argument("--json", action="store_true", dest="json_stdout")
-    p.add_argument("--json-out", default=None)
     args = p.parse_args(argv)
     json_out_p = Path(args.json_out) if args.json_out else None
     if args.contact_sheet is not None:
@@ -803,16 +869,16 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc: p.error(str(exc))
     stages = [s.strip() for s in args.topology_spec.split(",") if s.strip()] if args.topology_spec else None
     try:
-        results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages, allow_cjk=args.allow_cjk, manifest_path=args.manifest, tex_root=args.tex_root) for im in args.images]
-    except (FileNotFoundError, ValueError) as exc:
-        p.error(str(exc))
+        results = [audit_figure(im, source_path=args.source, figure_kind=args.kind, topology_stages=stages,
+                                allow_cjk=args.allow_cjk, manifest_path=args.manifest, tex_root=args.tex_root) for im in args.images]
+    except (FileNotFoundError, ValueError) as exc: p.error(str(exc))
     if json_out_p is not None: json_out_p.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    if args.json_stdout:
-        print(json.dumps(results if len(results) > 1 else results[0], indent=2, ensure_ascii=False))
+    if args.json_stdout: print(json.dumps(results if len(results) > 1 else results[0], indent=2, ensure_ascii=False))
     else:
         for r in results:
             m = r["metrics"]
-            print(f"[{r['status']:4s}] {Path(r['image']).name:32s} | kind={r['kind']:7s} {m['width']}x{m['height']}px | blocking={len(r['blocking_issues'])} warnings={len(r['warnings'])} ascii={m['ascii_math_violations']} geom={m['geometry_issues']}")
+            print(f"[{r['status']:4s}] {Path(r['image']).name:32s} | kind={r['kind']:7s} {m['width']}x{m['height']}px | "
+                  f"blocking={len(r['blocking_issues'])} warnings={len(r['warnings'])} ascii={m['ascii_math_violations']} geom={m['geometry_issues']}")
             for tag, items in (("BLOCK", r["blocking_issues"]), ("WARN ", r["warnings"])):
                 for msg in items: print(f"  - [{tag}] {msg}")
     return 1 if any(r["blocking_issues"] for r in results) else 0

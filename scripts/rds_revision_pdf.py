@@ -51,7 +51,10 @@ _SAFE_URL_RE = re.compile(r"^https?://[^\s<>\"']+$", re.I)
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _FIG_NUM_RE = re.compile(r"\b(?:Figure|Fig\.)\s+(\d+)\s*[:.]")
 _TAB_NUM_RE = re.compile(r"\bTable\s+(\d+)\s*[:.]")
-_LIGATURE_MAP = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\u00ad": "", "\u2010": "-", "\u2011": "-", "\u2013": "-", "\u2014": "-"})
+_LIGATURE_MAP = str.maketrans({
+    "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl",
+    "\u00ad": "", "\u2010": "-", "\u2011": "-", "\u2013": "-", "\u2014": "-",
+})
 _BASE_CSS = (
     "body { font-family: 'Microsoft YaHei', 'Noto Sans CJK SC', 'PingFang SC', sans-serif; "
     "color: #1F2937; margin: 0; padding: 0; line-height: 1.42; }"
@@ -234,7 +237,11 @@ def validate_revision_spec(spec: Any, *, page_count: int) -> tuple[bool, dict[st
             hdrs, rows = tb.get("headers"), tb.get("rows")
             if not (ok_tt and ok_tm and ok_sl) or not isinstance(hdrs, list) or not hdrs or not all(isinstance(h, str) for h in hdrs):
                 return False, {}, "`review_page.table` requires `title` and string list `headers`"
-            if not isinstance(rows, list) or not rows or not all(isinstance(r, list) and len(r) == len(hdrs) and all(isinstance(c, (str, int, float)) and not isinstance(c, bool) for c in r) for r in rows[:10]):
+            if not isinstance(rows, list) or not rows or not all(
+                isinstance(r, list) and len(r) == len(hdrs)
+                and all(isinstance(c, (str, int, float)) and not isinstance(c, bool) for c in r)
+                for r in rows[:10]
+            ):
                 return False, {}, "`review_page.table.rows` must be list of rows matching `headers` length"
             hi_row = tb.get("highlight_row", -1)
             if isinstance(hi_row, bool) or not isinstance(hi_row, int) or not (-1 <= hi_row < len(rows[:10])):
@@ -394,8 +401,43 @@ def _locate_quote_quads(page: Any, quote: str, occurrence: int = 1) -> list[Any]
                 for grp in by_line.values()
             ]
     hits = page.search_for(quote, quads=True)
-    if hits and occurrence <= len(hits):
-        return [hits[occurrence - 1]]
+    if not hits:
+        return []
+    q_norm = _norm_tok(quote)
+    groups: list[list[Any]] = []
+    if q_norm and hasattr(page, "get_textbox"):
+        cur_grp: list[Any] = []
+        acc = ""
+        for h in hits:
+            cur_grp.append(h)
+            try:
+                seg = _norm_tok(page.get_textbox(h.rect))
+            except Exception:
+                seg = ""
+            if not seg:
+                groups = []
+                break
+            acc += seg
+            if q_norm in acc or len(acc) >= len(q_norm):
+                groups.append(cur_grp)
+                cur_grp, acc = [], ""
+        else:
+            if cur_grp:
+                groups.append(cur_grp)
+    if not groups:
+        cur_grp = [hits[0]]
+        for h in hits[1:]:
+            prev = cur_grp[-1]
+            pr, hr = prev.rect, h.rect
+            lh = max(8.0, float(pr.y1 - pr.y0))
+            if 0.5 < float(hr.y0 - pr.y0) <= max(24.0, 2.5 * lh) and float(hr.x0) < float(pr.x1):
+                cur_grp.append(h)
+            else:
+                groups.append(cur_grp)
+                cur_grp = [h]
+        groups.append(cur_grp)
+    if occurrence <= len(groups):
+        return groups[occurrence - 1]
     return []
 
 
@@ -519,10 +561,15 @@ def _render_review_page(p: Any, spec: dict[str, Any], *, front_pages: int) -> No
     y += 52.0
 
     if tb := rp.get("table"):
-        p.insert_htmlbox(fitz.Rect(_MARGIN_L, y, 470, y + 18), f"<div style='font-size:10pt;font-weight:bold;color:#111827'>{html.escape(tb['title'])}</div>", css=_BASE_CSS)
+        p.insert_htmlbox(
+            fitz.Rect(_MARGIN_L, y, 470, y + 18),
+            f"<div style='font-size:10pt;font-weight:bold;color:#111827'>{html.escape(tb['title'])}</div>",
+            css=_BASE_CSS,
+        )
         if tb.get("source_label") and tb.get("source_page"):
             sr = fitz.Rect(475, y, _A4_W - _MARGIN_R, y + 16)
-            p.insert_htmlbox(sr, f"<div style='font-size:8.2pt;color:{_TEAL_HEX};text-align:right;text-decoration:underline'>{html.escape(tb['source_label'])}</div>", css=_BASE_CSS)
+            lbl_s = html.escape(tb["source_label"])
+            p.insert_htmlbox(sr, f"<div style='font-size:8.2pt;color:{_TEAL_HEX};text-align:right;text-decoration:underline'>{lbl_s}</div>", css=_BASE_CSS)
             p.insert_link({"kind": fitz.LINK_GOTO, "from": sr, "page": front_pages + tb["source_page"] - 1})
         y += 17.0
         if tb.get("meta"):
@@ -541,7 +588,8 @@ def _render_review_page(p: Any, spec: dict[str, Any], *, front_pages: int) -> No
     if db := rp.get("delta_bars"):
         p.insert_htmlbox(fitz.Rect(_MARGIN_L, y, 450, y + 16), f"<div style='font-size:9.8pt;font-weight:bold;color:#111827'>{html.escape(db['title'])}</div>", css=_BASE_CSS)
         if db.get("unit"):
-            p.insert_htmlbox(fitz.Rect(450, y, _A4_W - _MARGIN_R, y + 16), f"<div style='font-size:7.8pt;color:#6B7280;text-align:right'>单位：{html.escape(db['unit'])}</div>", css=_BASE_CSS)
+            u_s = html.escape(db["unit"])
+            p.insert_htmlbox(fitz.Rect(450, y, _A4_W - _MARGIN_R, y + 16), f"<div style='font-size:7.8pt;color:#6B7280;text-align:right'>单位：{u_s}</div>", css=_BASE_CSS)
         y += 20.0
         items = db["items"]
         max_abs = max(max(abs(it["value"]) for it in items), 1e-6)
@@ -559,7 +607,11 @@ def _render_review_page(p: Any, spec: dict[str, Any], *, front_pages: int) -> No
             col, hex_c = (_TEAL, _TEAL_HEX) if val >= 0 else (_BURNT, _BURNT_HEX)
             p.draw_rect(rect, color=None, fill=col)
             sign_s = f"+{val:g}" if val > 0 else f"{val:g}"
-            p.insert_htmlbox(fitz.Rect(bar_r + 4, y + 1, _A4_W - _MARGIN_R, y + 18), f"<div style='font-size:8.5pt;font-weight:bold;color:{hex_c};text-align:right'>{sign_s}</div>", css=_BASE_CSS)
+            p.insert_htmlbox(
+                fitz.Rect(bar_r + 4, y + 1, _A4_W - _MARGIN_R, y + 18),
+                f"<div style='font-size:8.5pt;font-weight:bold;color:{hex_c};text-align:right'>{sign_s}</div>",
+                css=_BASE_CSS,
+            )
             y += 20.0
         if db.get("note"):
             p.insert_htmlbox(fitz.Rect(_MARGIN_L, y + 2, _A4_W - _MARGIN_R, y + 26), f"<div style='font-size:8pt;color:#4B5563'>{html.escape(db['note'])}</div>", css=_BASE_CSS)
@@ -569,23 +621,39 @@ def _render_review_page(p: Any, spec: dict[str, Any], *, front_pages: int) -> No
     if fb_items := rp.get("feedback_items"):
         p.draw_line(fitz.Point(_MARGIN_L, y), fitz.Point(_A4_W - _MARGIN_R, y), color=_HAIRLINE, width=0.8)
         y += 8.0
-        p.insert_htmlbox(fitz.Rect(_MARGIN_L, y, _A4_W - _MARGIN_R, y + 18), f"<div style='font-size:10.2pt;font-weight:bold;color:#111827'>校读与修订建议（{len(fb_items)} 处）</div>", css=_BASE_CSS)
+        p.insert_htmlbox(
+            fitz.Rect(_MARGIN_L, y, _A4_W - _MARGIN_R, y + 18),
+            f"<div style='font-size:10.2pt;font-weight:bold;color:#111827'>校读与修订建议（{len(fb_items)} 处）</div>",
+            css=_BASE_CSS,
+        )
         y += 22.0
         avail_h = (724.0 if rp.get("footnote") else 784.0) - y
         max_step = max(52.0, min(100.0, avail_h / max(1, len(fb_items))))
         for idx, fb in enumerate(fb_items, 1):
             p.insert_htmlbox(fitz.Rect(_MARGIN_L, y, _MARGIN_L + 22, y + 18), f"<div style='font-size:9.8pt;font-weight:bold;color:{_BURNT_HEX}'>{idx:02d}</div>", css=_BASE_CSS)
             pg_w = 46.0 * len(fb["pages"])
-            p.insert_htmlbox(fitz.Rect(_MARGIN_L + 24, y, _A4_W - _MARGIN_R - pg_w - 6, y + 18), f"<div style='font-size:9.2pt;font-weight:bold;color:#111827'>{html.escape(fb['title'])}</div>", css=_BASE_CSS)
+            ft_s = html.escape(fb["title"])
+            p.insert_htmlbox(
+                fitz.Rect(_MARGIN_L + 24, y, _A4_W - _MARGIN_R - pg_w - 6, y + 18),
+                f"<div style='font-size:9.2pt;font-weight:bold;color:#111827'>{ft_s}</div>",
+                css=_BASE_CSS,
+            )
             px = _A4_W - _MARGIN_R - pg_w
             for pg_num in fb["pages"]:
                 pr = fitz.Rect(px, y, px + 44, y + 16)
                 p.insert_htmlbox(pr, f"<div style='font-size:8pt;color:{_TEAL_HEX};text-align:right;text-decoration:underline'>第 {pg_num} 页</div>", css=_BASE_CSS)
                 p.insert_link({"kind": fitz.LINK_GOTO, "from": pr, "page": front_pages + pg_num - 1})
                 px += 46
-            sug_html = f"<div style='font-size:7.9pt;color:#0F766E;margin-top:2pt'>建议表述：{html.escape(fb['suggested_text'])}</div>" if fb.get("suggested_text") else ""
+            sug_html = (
+                f"<div style='font-size:7.9pt;color:#0F766E;margin-top:2pt'>建议表述：{html.escape(fb['suggested_text'])}</div>"
+                if fb.get("suggested_text") else ""
+            )
             body_max_h = max(24.0, max_step - (34.0 if fb["links"] else 20.0))
-            spare_b, _ = p.insert_htmlbox(fitz.Rect(_MARGIN_L + 24, y + 17, _A4_W - _MARGIN_R, y + 17 + body_max_h), f"<div style='font-size:8pt;color:#374151;line-height:1.38'>{html.escape(fb['body'])}</div>{sug_html}", css=_BASE_CSS)
+            spare_b, _ = p.insert_htmlbox(
+                fitz.Rect(_MARGIN_L + 24, y + 17, _A4_W - _MARGIN_R, y + 17 + body_max_h),
+                f"<div style='font-size:8pt;color:#374151;line-height:1.38'>{html.escape(fb['body'])}</div>{sug_html}",
+                css=_BASE_CSS,
+            )
             used_b = min(body_max_h, max(16.0, body_max_h - max(0.0, float(spare_b))))
             next_y = y + 17.0 + used_b
             if fb["links"]:
@@ -600,11 +668,18 @@ def _render_review_page(p: Any, spec: dict[str, Any], *, front_pages: int) -> No
             y = next_y + 10.0
 
     if fn := rp.get("footnote"):
-        fy0 = min(742.0, max(y + 6.0, 680.0))
-        fy1 = min(786.0, fy0 + 42.0)
+        fy0, fy1 = (fy := min(742.0, max(y + 6.0, 680.0))), min(786.0, fy + 42.0)
         p.draw_rect(fitz.Rect(_MARGIN_L, fy0, _A4_W - _MARGIN_R, fy1), color=None, fill=_MINT_BG)
-        p.insert_htmlbox(fitz.Rect(_MARGIN_L + 10, fy0 + 9, _MARGIN_L + 58, fy1 - 6), f"<div style='font-size:8.4pt;font-weight:bold;color:{_TEAL_HEX}'>{html.escape(fn['label'])}</div>", css=_BASE_CSS)
-        p.insert_htmlbox(fitz.Rect(_MARGIN_L + 60, fy0 + 8, _A4_W - _MARGIN_R - 10, fy1 - 5), f"<div style='font-size:7.9pt;color:#374151;line-height:1.38'>{html.escape(fn['text'])}</div>", css=_BASE_CSS)
+        p.insert_htmlbox(
+            fitz.Rect(_MARGIN_L + 10, fy0 + 9, _MARGIN_L + 58, fy1 - 6),
+            f"<div style='font-size:8.4pt;font-weight:bold;color:{_TEAL_HEX}'>{html.escape(fn['label'])}</div>",
+            css=_BASE_CSS,
+        )
+        p.insert_htmlbox(
+            fitz.Rect(_MARGIN_L + 60, fy0 + 8, _A4_W - _MARGIN_R - 10, fy1 - 5),
+            f"<div style='font-size:7.9pt;color:#374151;line-height:1.38'>{html.escape(fn['text'])}</div>",
+            css=_BASE_CSS,
+        )
 
     _draw_footer(p, "对照阅读本  /  页码沿用新版原稿，点击页码直接跳转。", "A  返回修订概览", 0)
 

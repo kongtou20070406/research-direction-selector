@@ -397,13 +397,17 @@ def _run_proofline_hardware(
         if bench_candidate:
             if pl is not None and hasattr(pl, "benchmark_pair") and py_module is not None and proofline_target and shape is not None:
                 eff_backend = (bench_backend or "cpu").strip().lower()
-                if eff_backend == "cuda":
+                if eff_backend in ("cuda", "auto"):
                     if prev_cuda is None:
                         os.environ.pop("CUDA_VISIBLE_DEVICES", None)
                     else:
                         os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda
                 try:
-                    base_bench_model = _load_target_model(py_module, proofline_target) if eff_backend == "cuda" else model
+                    base_bench_model = (
+                        _load_target_model(py_module, proofline_target)
+                        if eff_backend in ("cuda", "auto")
+                        else model
+                    )
                     cand_model = _load_target_spec(bench_candidate, fallback_module=py_module)
                     with contextlib.redirect_stdout(io.StringIO()):
                         brep = pl.benchmark_pair(
@@ -417,9 +421,14 @@ def _run_proofline_hardware(
                         )
                 finally:
                     os.environ["CUDA_VISIBLE_DEVICES"] = ""
+                bench_keys = (
+                    "ok", "verdict", "performance_verdict", "parity_status", "parity_passed",
+                    "gate_passed", "speedup_valid", "evidence_tier", "baseline_us",
+                    "candidate_us", "paired_comparison",
+                )
                 out["bench"] = {
                     k: brep.get(k)
-                    for k in ("ok", "verdict", "performance_verdict", "parity_status", "parity_passed", "gate_passed", "speedup_valid", "evidence_tier", "baseline_us", "candidate_us", "paired_comparison")
+                    for k in bench_keys
                     if isinstance(brep, dict) and k in brep
                 }
                 parity_bad = isinstance(brep, dict) and brep.get("parity_passed") is False
@@ -437,10 +446,48 @@ def _run_proofline_hardware(
                     out["error"] = "proofline.benchmark_pair unavailable or missing baseline spec under --strict"
 
         if triton_lint is not None:
-            if pl is not None and hasattr(pl, "lint_triton_kernel"):
-                out["triton_lint"] = {"target": str(triton_lint), "checked": True}
+            lint_path = Path(triton_lint)
+            if not lint_path.is_file():
+                out["triton_lint"] = {
+                    "target": str(lint_path),
+                    "checked": False,
+                    "ok": False,
+                    "error": f"triton lint target not found: {lint_path}",
+                }
+                out["ok"] = False
+                out["error"] = f"triton lint target not found: {lint_path}"
+            elif pl is not None and hasattr(pl, "lint_triton_kernel"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    lrep = pl.lint_triton_kernel(str(lint_path))
+                if isinstance(lrep, dict):
+                    findings = list(lrep.get("findings") or lrep.get("errors") or [])
+                    has_err = any(
+                        not isinstance(f, dict)
+                        or str(f.get("severity") or "error").lower() in ("error", "fail", "critical", "")
+                        for f in findings
+                    )
+                    lint_ok = bool(lrep.get("ok")) if "ok" in lrep else (not has_err)
+                elif isinstance(lrep, (list, tuple)):
+                    findings = list(lrep)
+                    lint_ok = not any(
+                        not isinstance(f, dict)
+                        or str(f.get("severity") or "error").lower() in ("error", "fail", "critical", "")
+                        for f in findings
+                    )
+                else:
+                    findings = []
+                    lint_ok = bool(lrep)
+                out["triton_lint"] = {
+                    "target": str(lint_path),
+                    "checked": True,
+                    "ok": lint_ok,
+                    "findings": findings,
+                }
+                if not lint_ok:
+                    out["ok"] = False
+                    out["error"] = f"lint_triton_kernel failed on {lint_path.name} ({len(findings)} finding(s))"
             else:
-                out["triton_lint"] = {"target": str(triton_lint), "skipped": True}
+                out["triton_lint"] = {"target": str(lint_path), "skipped": True}
                 if strict:
                     out["ok"] = False
                     out["error"] = "proofline.lint_triton_kernel unavailable under --strict"
@@ -448,16 +495,20 @@ def _run_proofline_hardware(
         if verify_ptx:
             if pl is not None and hasattr(pl, "verify_ptx_kernel") and Path(verify_ptx).suffix.lower() == ".ptx":
                 vrep = pl.verify_ptx_kernel(verify_ptx)
-                st = str(vrep.get("status") or "ok")
+                st = str(vrep.get("status") or "ok").lower()
                 out["verify_ptx"] = {"target": verify_ptx, "status": st}
-                if strict and (st in ("fail", "parse_error", "inconclusive") or vrep.get("analysis_complete") is False):
+                hard_fail = st in ("fail", "parse_error")
+                strict_fail = strict and (st == "inconclusive" or vrep.get("analysis_complete") is False)
+                if hard_fail or strict_fail:
                     out["ok"] = False
                     out["error"] = f"verify_ptx failed: {st}"
             elif pl is not None and hasattr(pl, "verify_triton_kernel"):
                 vrep = pl.verify_triton_kernel(verify_ptx)
-                st = str(vrep.get("status") or "ok")
+                st = str(vrep.get("status") or "ok").lower()
                 out["verify_ptx"] = {"target": verify_ptx, "status": st}
-                if strict and (st in ("fail", "parse_error", "inconclusive") or vrep.get("analysis_complete") is False):
+                hard_fail = st in ("fail", "parse_error")
+                strict_fail = strict and (st == "inconclusive" or vrep.get("analysis_complete") is False)
+                if hard_fail or strict_fail:
                     out["ok"] = False
                     out["error"] = f"verify_triton_kernel failed: {st}"
             else:

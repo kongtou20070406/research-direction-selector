@@ -441,7 +441,9 @@ alloc_gpu_tier() {
     rm -f "$err_file"
   fi
   # Overflow to backup accounts on capacity (69), timeout (124), 412/429, or Google frontend 502/503/504 congestion.
-  if [[ "$rc" != 69 && "$rc" != 124 ]] && ! printf '%s' "$detail" | grep -Eiq '\b(502|503|504|412|429)\b|service unavailable|bad gateway|gateway timeout|timed out|deadline exceeded|overloaded|allocation refused|precondition failed|resource exhausted|too many requests|capacity'; then
+  local _ovf_re='\b(502|503|504|412|429)\b|service unavailable|bad gateway|gateway timeout'
+  _ovf_re="${_ovf_re}|timed out|deadline exceeded|overloaded|allocation refused|precondition failed|resource exhausted|too many requests|capacity"
+  if [[ "$rc" != 69 && "$rc" != 124 ]] && ! printf '%s' "$detail" | grep -Eiq "$_ovf_re"; then
     return "$rc"
   fi
   if command -v "$COLAB_ACCOUNT_CLI" >/dev/null 2>&1; then
@@ -633,7 +635,9 @@ PY
 
 build_start_script() {
   local bundle_path=$1
-  "$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" "$SCRIPT_ARGS" "$PIP_PACKAGES" "$SETUP_CMD" "$TRAIN_OUT_REMOTE" "$bundle_path" > "$TMP_WORK/start.py" <<'PY'
+  "$PYTHON_BIN" -E -s -X utf8 -B - "$TMP_WORK/worker.py" "$REMOTE" "$SCRIPT_REL" \
+    "$SCRIPT_ARGS" "$PIP_PACKAGES" "$SETUP_CMD" "$TRAIN_OUT_REMOTE" "$bundle_path" \
+    > "$TMP_WORK/start.py" <<'PY'
 import json
 from pathlib import Path
 import shlex
@@ -706,7 +710,11 @@ upload_bundle_resilient() {
 import base64, pathlib, sys
 src, dst = sys.argv[1], sys.argv[2]
 b64 = base64.b64encode(pathlib.Path(src).read_bytes()).decode("ascii")
-print(f"import base64, pathlib\np = pathlib.Path({dst!r})\np.parent.mkdir(parents=True, exist_ok=True)\np.write_bytes(base64.b64decode({b64!r}))\nprint('UPLOAD_OK', p.stat().st_size)")
+print(
+    f"import base64, pathlib\np = pathlib.Path({dst!r})\n"
+    f"p.parent.mkdir(parents=True, exist_ok=True)\n"
+    f"p.write_bytes(base64.b64decode({b64!r}))\nprint('UPLOAD_OK', p.stat().st_size)"
+)
 PY
     if run_session_with_timeout 60 exec --timeout 45 -f "$TMP_WORK/upload_b64.py"; then
       printf '%s' "$default_remote"

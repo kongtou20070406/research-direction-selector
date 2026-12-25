@@ -103,26 +103,33 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
     if not (summary or strengths or weaknesses or blockers): return None
     cs_raw, ai_risk_raw = str(obj.get("common_sense_counterexample") or "").strip(), str(obj.get("ai_slop_risk") or "").strip().lower()
     raw_sub = {} if formative else (obj.get("subscores") if isinstance(obj.get("subscores"), dict) else {})
-    subscores = {k: round(float(raw_sub[k]), 2) for k in ("method", "novelty", "exposition", "question_tension", "evidence_validity") if _is_finite_num(raw_sub.get(k)) and 1.0 <= float(raw_sub[k]) <= 6.0}
+    sub_keys = ("method", "novelty", "exposition", "question_tension", "evidence_validity")
+    subscores = {k: round(float(raw_sub[k]), 2) for k in sub_keys if _is_finite_num(raw_sub.get(k)) and 1.0 <= float(raw_sub[k]) <= 6.0}
     esc_raw = str(obj.get("escalation_needed") or "").strip().lower()
     raw_amp = obj.get("amplify_moves") if isinstance(obj.get("amplify_moves"), list) else []
     amplifies = [
-        {"lever": (lv if (lv := str(a.get("lever") or "framing").lower()) in {"framing", "exhibit", "contrast", "scope"} else "framing"),
-         "location": str(a.get("location") or "").strip(), "action": str(a.get("action") or "").strip(), "why_5_to_6": str(a.get("why_5_to_6") or "").strip()}
+        {
+            "lever": (lv if (lv := str(a.get("lever") or "framing").lower()) in {"framing", "exhibit", "contrast", "scope"} else "framing"),
+            "location": str(a.get("location") or "").strip(), "action": str(a.get("action") or "").strip(),
+            "why_5_to_6": str(a.get("why_5_to_6") or "").strip(),
+        }
         for a in raw_amp if isinstance(a, dict) and str(a.get("action") or "").strip()
     ]
     cm = [c for c in (obj.get("claim_evidence_matrix") or []) if isinstance(c, dict)] if isinstance(obj.get("claim_evidence_matrix"), list) else []
     return {
         "persona": persona, "score_6": None if formative else round(float(s6), 2), "confidence": conf,
         "claim_alignment": str(obj.get("claim_alignment") or "partial").lower(), "summary": summary,
-        "peak_contribution": str(obj.get("peak_contribution") or "").strip(), "big_discovery_one_liner": str(obj.get("big_discovery_one_liner") or "").strip(),
+        "peak_contribution": str(obj.get("peak_contribution") or "").strip(),
+        "big_discovery_one_liner": str(obj.get("big_discovery_one_liner") or "").strip(),
         "patchwork_bloat_flag": bool(obj.get("patchwork_bloat_flag") is True),
         "common_sense_counterexample": "" if cs_raw.lower() in ("", "none", "n/a", "null", "na") else cs_raw,
-        "ai_slop_risk": ai_risk_raw if ai_risk_raw in ("low", "medium", "high") else "unknown", "ai_slop_tells": as_str_list(obj.get("ai_slop_tells")),
+        "ai_slop_risk": ai_risk_raw if ai_risk_raw in ("low", "medium", "high") else "unknown",
+        "ai_slop_tells": as_str_list(obj.get("ai_slop_tells")),
         "subscores": subscores, "escalation_needed": esc_raw if esc_raw in ESCALATION_ENUM else ("none" if not esc_raw else "invalid"),
         "escalation_reason": str(obj.get("escalation_reason") or "").strip(), "strengths": strengths, "weaknesses": weaknesses,
         "buried_assets": as_str_list(obj.get("buried_assets")), "amplify_moves": amplifies,
-        "blockers": blockers, "demoted_count": len(demoted), "claim_evidence_matrix": cm, "manuscript_sha": str(obj.get("manuscript_sha") or ""),
+        "blockers": blockers, "demoted_count": len(demoted), "claim_evidence_matrix": cm,
+        "manuscript_sha": str(obj.get("manuscript_sha") or ""),
     }
 
 
@@ -153,7 +160,11 @@ def detect_repeated_claim_stall(prev_summary: dict | None, cur_triage: dict) -> 
                 break
     return {
         "same_claim_stall": bool(matched), "matched_claims": matched,
-        "advice": ("STOP: consecutive rounds carry open blockers on the same claim; stop local narrowing and run `rds review --mode advisor` to amputate dead scaffolding or rebuild the premise." if matched else ""),
+        "advice": (
+            "STOP: consecutive rounds carry open blockers on the same claim; stop local narrowing "
+            "and run `rds review --mode advisor` to amputate dead scaffolding or rebuild the premise."
+            if matched else ""
+        ),
     }
 
 
@@ -335,7 +346,11 @@ def _legacy_history_paths(target_path: Path, canon_root: Path, canon_file: Path,
         for d in dirs:
             raw_targets.append(d.resolve())
             try:
-                raw_targets.extend(rp for p in d.iterdir() if p.is_file() and p.suffix.lower() in (".tex", ".pdf", ".md") and _belongs_to_canon_root((rp := p.resolve()), canon_root))
+                raw_targets.extend(
+                    rp for p in d.iterdir()
+                    if p.is_file() and p.suffix.lower() in (".tex", ".pdf", ".md")
+                    and _belongs_to_canon_root((rp := p.resolve()), canon_root)
+                )
             except OSError:
                 pass
     seen, out = {canon_file}, []
@@ -424,7 +439,9 @@ def load_review_history(target_path: Path, *, prior_summary: Path | None = None,
     if prior_summary is not None:
         try:
             st = os.lstat(prior_summary)
-            if bool(os.path.islink(prior_summary)) or (os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400)) or not prior_summary.is_file() or st.st_size > 2 * 1024 * 1024: return None
+            is_reparse = os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400)
+            if os.path.islink(prior_summary) or is_reparse or not prior_summary.is_file() or st.st_size > 2 * 1024 * 1024:
+                return None
             obj = json.loads(prior_summary.read_text(encoding="utf-8-sig"))
             return obj if isinstance(obj, dict) else None
         except (OSError, ValueError):
@@ -439,7 +456,9 @@ def _pid_alive(pid: int) -> bool:
         try:
             import ctypes
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype, k32.CloseHandle.argtypes, k32.GetExitCodeProcess.argtypes = ctypes.c_void_p, [ctypes.c_void_p], [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
             h = k32.OpenProcess(0x1000, False, pid)
             if not h: return ctypes.get_last_error() == 5
             try:
@@ -461,7 +480,14 @@ def _prune_reservations(raw: Any, now: float) -> tuple[dict[str, dict[str, Any]]
     if not isinstance(raw, dict): return {}, bool(raw)
     live, changed = {}, False
     for tok, info in raw.items():
-        if not isinstance(info, dict) or not (_is_finite_num(info.get("ts")) and _is_finite_num(info.get("ttl")) and type(info.get("pid")) is int and 1 <= info["pid"] <= 2**31 - 1):
+        valid_res = (
+            isinstance(info, dict)
+            and _is_finite_num(info.get("ts"))
+            and _is_finite_num(info.get("ttl"))
+            and type(info.get("pid")) is int
+            and 1 <= info["pid"] <= 2**31 - 1
+        )
+        if not valid_res:
             changed = True; continue
         ts, ttl, pid = float(info["ts"]), max(60.0, float(info["ttl"])), int(info["pid"])
         if (now - ts) > ttl or not _pid_alive(pid): changed = True; continue
@@ -562,18 +588,19 @@ def save_review_history(
             return 0
         prev = prev_obj or {}
         disk_round, cur_gen = get_prev_review_round(prev), int(prev.get("rollback_gen") or 0)
-        if expected_gen is not None and cur_gen != expected_gen:
-            if out_meta is not None: out_meta.update(committed=False, commit_skipped="STALE_ROLLBACK_GEN", error="STALE_ROLLBACK_GEN", review_round=disk_round, best_score_6=prev.get("best_score_6"), best_manuscript_sha=str(prev.get("best_manuscript_sha") or ""))
+        def _skip(code: str) -> int:
+            if out_meta is not None:
+                out_meta.update(
+                    committed=False, commit_skipped=code, error=code, review_round=disk_round,
+                    best_score_6=prev.get("best_score_6"), best_manuscript_sha=str(prev.get("best_manuscript_sha") or ""),
+                )
             return disk_round
+        if expected_gen is not None and cur_gen != expected_gen: return _skip("STALE_ROLLBACK_GEN")
         active, _ = _prune_reservations(prev.get("active_reservations"), time.time())
         is_freeze = str(summary.get("mode") or "").lower() == "freeze"
-        if is_freeze and active:
-            if out_meta is not None: out_meta.update(committed=False, commit_skipped="ACTIVE_REVIEW_IN_PROGRESS", error="ACTIVE_REVIEW_IN_PROGRESS", review_round=disk_round, best_score_6=prev.get("best_score_6"), best_manuscript_sha=str(prev.get("best_manuscript_sha") or ""))
-            return disk_round
+        if is_freeze and active: return _skip("ACTIVE_REVIEW_IN_PROGRESS")
         if reservation_token:
-            if reservation_token not in active:
-                if out_meta is not None: out_meta.update(committed=False, commit_skipped="EXPIRED_RESERVATION_TOKEN", error="EXPIRED_RESERVATION_TOKEN", review_round=disk_round, best_score_6=prev.get("best_score_6"), best_manuscript_sha=str(prev.get("best_manuscript_sha") or ""))
-                return disk_round
+            if reservation_token not in active: return _skip("EXPIRED_RESERVATION_TOKEN")
             del active[reservation_token]
         tri = summary.get("triage") if isinstance(summary.get("triage"), dict) else {}
         sb = summary.get("scoreboard") or tri.get("scoreboard") or {}
@@ -589,7 +616,8 @@ def save_review_history(
         cur_t_score = sb.get(eval_tier) if eval_tier in ("method", "novelty", "exposition") else summary.get("consensus_score_6")
         cur_sha = str(summary.get("manuscript_sha") or "")
         prev_best_vals = [float(prev[k]) for k in ("best_score_6", "consensus_score_6") if _is_valid_score(prev.get(k))]
-        prev_best, prev_best_sha = (max(prev_best_vals) if prev_best_vals else None), str(prev.get("best_manuscript_sha") or prev.get("manuscript_sha") or "")
+        prev_best = max(prev_best_vals) if prev_best_vals else None
+        prev_best_sha = str(prev.get("best_manuscript_sha") or prev.get("manuscript_sha") or "")
         cand_raw = summary.get("consensus_score_6") if (reservation_token or is_freeze) else summary.get("best_score_6", rg.get("best_score_6", summary.get("consensus_score_6")))
         cand_best = float(cand_raw) if _is_valid_score(cand_raw) else None
         cand_sha = cur_sha if (reservation_token or is_freeze) else str(summary.get("best_manuscript_sha") or rg.get("best_manuscript_sha") or cur_sha)
@@ -605,9 +633,13 @@ def save_review_history(
         inc_pending = orig_next if (orig_loop == "pause_for_human_rollback" and orig_next in ("method", "novelty")) else ""
         merged_pending = "method" if "method" in (prev_pending, inc_pending) else ("novelty" if "novelty" in (prev_pending, inc_pending) else "")
         pending_tripped = bool(merged_pending and (orig_state not in ("INCOMPLETE_PANEL", "PENDING_HUMAN_ROLLBACK") or (inc_pending and merged_pending != inc_pending)))
-        reg_tripped = bool(not pending_tripped and (fresh_rg.get("regression") or fresh_rg.get("round_cap_exceeded")) and orig_state not in ("INCOMPLETE_PANEL", "PENDING_HUMAN_ROLLBACK"))
+        reg_tripped = bool(
+            not pending_tripped and (fresh_rg.get("regression") or fresh_rg.get("round_cap_exceeded"))
+            and orig_state not in ("INCOMPLETE_PANEL", "PENDING_HUMAN_ROLLBACK")
+        )
         if pending_tripped:
-            dec_state, rec_gate, rec_track, loop_dec, planned_next = "PENDING_HUMAN_ROLLBACK", "pause_for_human_rollback", f"rollback_{merged_pending}", "pause_for_human_rollback", merged_pending
+            dec_state, rec_gate, rec_track = "PENDING_HUMAN_ROLLBACK", "pause_for_human_rollback", f"rollback_{merged_pending}"
+            loop_dec, planned_next = "pause_for_human_rollback", merged_pending
         elif reg_tripped:
             dec_state, rec_track, loop_dec, planned_next = "REGRESSION_OR_ROUND_CAP", "pause_for_regression_compare", "pause_for_regression_compare", eval_tier
             rec_gate = "revert_or_compare_baseline" if fresh_rg.get("regression") else "compare_against_best_before_editing"
@@ -615,7 +647,8 @@ def save_review_history(
             dec_state, rec_gate = orig_state, str(tri.get("recommended_gate") or "")
             rec_track, loop_dec, planned_next = str(tri.get("recommended_track") or summary.get("recommended_track") or ""), orig_loop, orig_next
         if loop_dec == "pause_for_human_rollback":
-            pending_rb, active_tier = merged_pending or planned_next, str(prev.get("active_tier") or prev.get("current_tier") or eval_tier) if prev_pending else eval_tier
+            pending_rb = merged_pending or planned_next
+            active_tier = str(prev.get("active_tier") or prev.get("current_tier") or eval_tier) if prev_pending else eval_tier
         elif prev_pending:
             pending_rb, active_tier = prev_pending, str(prev.get("active_tier") or prev.get("current_tier") or eval_tier)
         else:
@@ -623,7 +656,10 @@ def save_review_history(
         prev_slot = tier_hist.get(eval_tier) or {}
         prev_t_best = prev_slot.get("best") if _is_valid_score(prev_slot.get("best")) else None
         prev_t_best_sha = str(prev_slot.get("best_sha") or prev_slot.get("sha") or "")
-        new_t_best, new_t_best_sha = (round(float(cur_t_score), 2), cur_sha or prev_t_best_sha) if (_is_valid_score(cur_t_score) and (prev_t_best is None or float(cur_t_score) >= float(prev_t_best))) else (prev_t_best, prev_t_best_sha)
+        if _is_valid_score(cur_t_score) and (prev_t_best is None or float(cur_t_score) >= float(prev_t_best)):
+            new_t_best, new_t_best_sha = round(float(cur_t_score), 2), cur_sha or prev_t_best_sha
+        else:
+            new_t_best, new_t_best_sha = prev_t_best, prev_t_best_sha
         tier_hist[eval_tier] = {
             "best": new_t_best, "best_sha": new_t_best_sha,
             "last": round(float(cur_t_score), 2) if _is_valid_score(cur_t_score) else prev_slot.get("last"),
@@ -633,16 +669,25 @@ def save_review_history(
         snap = {
             "target": str(canonical_paper_root(target_path)), "manuscript_sha": cur_sha,
             "consensus_score_6": summary.get("consensus_score_6"), "composite_score_6": sb.get("composite_score_6", summary.get("consensus_score_6")),
-            "best_score_6": best_sc, "best_manuscript_sha": best_sha,
-            "review_round": rr_val, "rollback_gen": cur_gen, "migrated_v": 1, "active_tier": active_tier, "current_tier": active_tier,
-            "planned_next_tier": planned_next, "pending_rollback": pending_rb, "tier_history": tier_hist,
-            "active_reservations": active, "tier_scores": {k: sb[k] for k in ("method", "novelty", "exposition") if _is_valid_score(sb.get(k))},
+            "best_score_6": best_sc, "best_manuscript_sha": best_sha, "review_round": rr_val, "rollback_gen": cur_gen, "migrated_v": 1,
+            "active_tier": active_tier, "current_tier": active_tier, "planned_next_tier": planned_next, "pending_rollback": pending_rb,
+            "tier_history": tier_hist, "active_reservations": active,
+            "tier_scores": {k: sb[k] for k in ("method", "novelty", "exposition") if _is_valid_score(sb.get(k))},
             "rollback_history": list(prev["rollback_history"]) if isinstance(prev.get("rollback_history"), list) else [],
-            "triage": {"evidence_blockers": tri.get("evidence_blockers") or [], "amplify_moves": (tri.get("amplify_moves") or [])[:3], "buried_assets": (tri.get("buried_assets") or [])[:3], "patch_accumulation": tri.get("patch_accumulation") or {}, "same_claim_stall": tri.get("same_claim_stall") or {}, "advisor_recommended": bool(tri.get("advisor_recommended")), "escalation_reasons": sb.get("escalation_reasons") or []},
+            "triage": {
+                "evidence_blockers": tri.get("evidence_blockers") or [], "amplify_moves": (tri.get("amplify_moves") or [])[:3],
+                "buried_assets": (tri.get("buried_assets") or [])[:3], "patch_accumulation": tri.get("patch_accumulation") or {},
+                "same_claim_stall": tri.get("same_claim_stall") or {}, "advisor_recommended": bool(tri.get("advisor_recommended")),
+                "escalation_reasons": sb.get("escalation_reasons") or [],
+            },
         }
         _atomic_write_json(p, snap)
         if out_meta is not None:
-            out_meta.update(committed=True, commit_skipped="", error="", review_round=rr_val, best_score_6=best_sc, best_manuscript_sha=best_sha, regression_guard=fresh_rg, reconciled=bool(pending_tripped or reg_tripped), pending_rollback=pending_rb, decision_state=dec_state, recommended_gate=rec_gate, recommended_track=rec_track, loop_decision=loop_dec, next_tier=planned_next)
+            out_meta.update(
+                committed=True, commit_skipped="", error="", review_round=rr_val, best_score_6=best_sc, best_manuscript_sha=best_sha,
+                regression_guard=fresh_rg, reconciled=bool(pending_tripped or reg_tripped), pending_rollback=pending_rb,
+                decision_state=dec_state, recommended_gate=rec_gate, recommended_track=rec_track, loop_decision=loop_dec, next_tier=planned_next,
+            )
         return rr_val
 
 
@@ -653,10 +698,15 @@ def record_manual_rollback(target_path: Path, to_tier: str, *, reason: str = "",
     with _with_history_lock(p):
         st, prev_obj, _ = read_history_state(target_path, history_dir=history_dir)
         if st == "corrupt":
-            return {"ok": False, "action": "manual_rollback", "hard_stop": "CORRUPT_REVIEW_HISTORY", "exit_code": 2, "message": f"HARD STOP (CORRUPT_REVIEW_HISTORY): canonical history {p} is corrupt or unreadable; inspect/repair or delete it manually before rolling back."}
+            return {
+                "ok": False, "action": "manual_rollback", "hard_stop": "CORRUPT_REVIEW_HISTORY", "exit_code": 2,
+                "message": f"HARD STOP (CORRUPT_REVIEW_HISTORY): canonical history {p} is corrupt or unreadable; inspect/repair or delete it manually before rolling back.",
+            }
         prev = prev_obj or {}
         from_tier = str(prev.get("active_tier") or prev.get("current_tier") or "exposition")
-        hist = (list(prev["rollback_history"]) if isinstance(prev.get("rollback_history"), list) else []) + [{"from_tier": from_tier, "to_tier": dest, "reason": reason.strip() or "author requested rollback"}]
+        hist = (list(prev["rollback_history"]) if isinstance(prev.get("rollback_history"), list) else []) + [
+            {"from_tier": from_tier, "to_tier": dest, "reason": reason.strip() or "author requested rollback"}
+        ]
         prev_th = prev.get("tier_history") if isinstance(prev.get("tier_history"), dict) else {}
         tier_hist = {k: dict(v) for k, v in prev_th.items() if isinstance(v, dict)}
         slot = dict(tier_hist.get(dest) or {}); slot["round"] = 0; tier_hist[dest] = slot
@@ -665,15 +715,22 @@ def record_manual_rollback(target_path: Path, to_tier: str, *, reason: str = "",
             "target": str(canonical_paper_root(target_path)), "manuscript_sha": prev.get("manuscript_sha", ""),
             "consensus_score_6": prev.get("consensus_score_6"), "composite_score_6": prev.get("composite_score_6"),
             "best_score_6": prev.get("best_score_6"), "best_manuscript_sha": prev.get("best_manuscript_sha", ""),
-            "review_round": 0, "rollback_gen": next_gen, "migrated_v": 1, "active_tier": dest, "current_tier": dest, "planned_next_tier": dest, "pending_rollback": "",
-            "tier_history": tier_hist, "active_reservations": {}, "tier_scores": dict(prev["tier_scores"]) if isinstance(prev.get("tier_scores"), dict) else {},
-            "rollback_history": hist[-20:], "triage": prev.get("triage") if isinstance(prev.get("triage"), dict) else {"evidence_blockers": []},
+            "review_round": 0, "rollback_gen": next_gen, "migrated_v": 1, "active_tier": dest, "current_tier": dest,
+            "planned_next_tier": dest, "pending_rollback": "", "tier_history": tier_hist, "active_reservations": {},
+            "tier_scores": dict(prev["tier_scores"]) if isinstance(prev.get("tier_scores"), dict) else {},
+            "rollback_history": hist[-20:],
+            "triage": prev.get("triage") if isinstance(prev.get("triage"), dict) else {"evidence_blockers": []},
         }
         _atomic_write_json(p, snap)
-    return {"ok": True, "action": "manual_rollback", "from_tier": from_tier, "current_tier": dest, "active_tier": dest, "rollback_gen": next_gen, "best_score_6": snap["best_score_6"], "reason": hist[-1]["reason"]}
+    return {
+        "ok": True, "action": "manual_rollback", "from_tier": from_tier, "current_tier": dest, "active_tier": dest,
+        "rollback_gen": next_gen, "best_score_6": snap["best_score_6"], "reason": hist[-1]["reason"],
+    }
 
 
-def detect_score_regression(prev_summary: dict | None, cur_score: float | None, *, cur_sha: str = "", cur_tier: str = "all", freeze: bool = False) -> dict[str, Any]:
+def detect_score_regression(
+    prev_summary: dict | None, cur_score: float | None, *, cur_sha: str = "", cur_tier: str = "all", freeze: bool = False
+) -> dict[str, Any]:
     """Brake on >=0.5 score drop from a >=4.0 peak or >=3 consecutive manuscript-level rounds."""
     prev_best, prev_best_sha, prev_round = None, "", get_prev_review_round(prev_summary)
     if isinstance(prev_summary, dict):
@@ -693,22 +750,50 @@ def detect_score_regression(prev_summary: dict | None, cur_score: float | None, 
         else:
             prev_best_sha = str(prev_summary.get("best_manuscript_sha") or prev_summary.get("manuscript_sha") or "")
     cur_round = prev_round + (1 if (cur_score is not None and not freeze) else 0)
-    hist_best_vals = [float(x) for x in ([prev_summary.get("best_score_6"), prev_summary.get("consensus_score_6")] if isinstance(prev_summary, dict) else []) if _is_finite_num(x)]
+    hist_best_vals = [
+        float(x)
+        for x in ([prev_summary.get("best_score_6"), prev_summary.get("consensus_score_6")] if isinstance(prev_summary, dict) else [])
+        if _is_finite_num(x)
+    ]
     overall_prev_best = max(hist_best_vals) if hist_best_vals else None
-    overall_prev_sha = str((prev_summary or {}).get("best_manuscript_sha") or (prev_summary or {}).get("manuscript_sha") or "") if isinstance(prev_summary, dict) else ""
-    new_best, new_best_sha = (round(float(cur_score), 2), cur_sha or overall_prev_sha) if (cur_score is not None and (overall_prev_best is None or cur_score >= overall_prev_best)) else (overall_prev_best, overall_prev_sha)
+    overall_prev_sha = (
+        str((prev_summary or {}).get("best_manuscript_sha") or (prev_summary or {}).get("manuscript_sha") or "")
+        if isinstance(prev_summary, dict)
+        else ""
+    )
+    if cur_score is not None and (overall_prev_best is None or cur_score >= overall_prev_best):
+        new_best, new_best_sha = round(float(cur_score), 2), cur_sha or overall_prev_sha
+    else:
+        new_best, new_best_sha = overall_prev_best, overall_prev_sha
     delta = round(float(cur_score) - prev_best, 2) if (cur_score is not None and prev_best is not None) else None
     regressed = bool(prev_best is not None and cur_score is not None and prev_best >= 4.0 and (prev_best - cur_score) >= 0.5)
     round_cap = bool(not freeze and cur_round >= 3 and prev_best is not None and cur_score is not None and (cur_score - prev_best) < 0.5)
     code = "SCORE_REGRESSION_REVERT" if regressed else ("REVIEW_ROUND_CAP" if round_cap else "")
-    advice = (
-        f"STOP (SCORE_REGRESSION_REVERT): score dropped from peak {prev_best:.1f} (sha={prev_best_sha or '?'}) to {cur_score:.1f} ({delta:+.1f}). Stop stacking single-review patches — run `rds review <draft> --compare <best_snapshot>` to audit contribution dilution and revert if the baseline wins."
-        if regressed else (f"STOP (REVIEW_ROUND_CAP): {cur_round} consecutive single-review rounds without gaining >=0.5 over peak {prev_best:.1f}. Use `--mode freeze` or explicitly reset via `--rollback tier1|tier2`." if round_cap else "")
-    )
-    return {"regression": regressed, "round_cap_exceeded": round_cap, "code": code, "prev_best_score_6": prev_best, "prev_best_sha": prev_best_sha, "best_score_6": new_best, "best_manuscript_sha": new_best_sha, "review_round": cur_round, "delta_vs_best": delta, "advice": advice}
+    if regressed:
+        advice = (
+            f"STOP (SCORE_REGRESSION_REVERT): score dropped from peak {prev_best:.1f} (sha={prev_best_sha or '?'}) "
+            f"to {cur_score:.1f} ({delta:+.1f}). Stop stacking single-review patches — run "
+            "`rds review <draft> --compare <best_snapshot>` to audit contribution dilution and revert if the baseline wins."
+        )
+    elif round_cap:
+        advice = (
+            f"STOP (REVIEW_ROUND_CAP): {cur_round} consecutive single-review rounds without gaining >=0.5 over peak "
+            f"{prev_best:.1f}. Use `--mode freeze` or explicitly reset via `--rollback tier1|tier2`."
+        )
+    else:
+        advice = ""
+    return {
+        "regression": regressed, "round_cap_exceeded": round_cap, "code": code,
+        "prev_best_score_6": prev_best, "prev_best_sha": prev_best_sha,
+        "best_score_6": new_best, "best_manuscript_sha": new_best_sha,
+        "review_round": cur_round, "delta_vs_best": delta, "advice": advice,
+    }
 
 
-def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall_prior: dict | None = None, cur_score: float | None = None, cur_sha: str = "", tier: str = "all", freeze: bool = False, panel_complete: bool = True) -> dict:
+def build_triage(
+    reviews: list[dict], *, prev_summary: dict | None = None, stall_prior: dict | None = None,
+    cur_score: float | None = None, cur_sha: str = "", tier: str = "all", freeze: bool = False, panel_complete: bool = True,
+) -> dict:
     """Split defects (`[EVIDENCE]` vs `[STORY/PROSE]`), surface amplification moves & single-authority tier routing."""
     ev, prose, amplifies, buried, big_discs, cs_counters, ai_tells = [], [], [], [], [], [], []
     undersold = patchwork_bloat_votes = ai_slop_votes = 0
@@ -726,7 +811,11 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
         for b in (r.get("blockers") or []): (ev if b.get("kind") == "evidence" else prose).append(b)
         amplifies.extend(r.get("amplify_moves") or []); buried.extend(r.get("buried_assets") or [])
     fatal_ev = [b for b in ev if b.get("severity") in ("fatal", "critical", "major")]
-    raw_major_ev = [b for b in ev if b.get("severity") in ("fatal", "critical", "major") or (b.get("demote_reason") == "over_5_cap" and b.get("severity_given") in ("fatal", "critical", "major"))]
+    raw_major_ev = [
+        b for b in ev
+        if b.get("severity") in ("fatal", "critical", "major")
+        or (b.get("demote_reason") == "over_5_cap" and b.get("severity_given") in ("fatal", "critical", "major"))
+    ]
     missing_sq = sum(1 for b in (ev + prose) if b.get("severity") in ("fatal", "critical", "major") and not b.get("search_quote"))
     non_exp_fixes = [b for b in fatal_ev if b.get("cheapest_fix") in (CHEAPEST_FIX_ENUM - {"experiment"})]
     has_amp = bool(amplifies or buried or undersold)
@@ -798,18 +887,23 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
     if freeze:
         all_three_pass = all(isinstance(v, (int, float)) and v >= 4.5 for v in (m_sc, n_sc, e_sc, qt_sc, ev_sc))
     major_prose = [b for b in prose if str(b.get("severity") or "").lower() in ("fatal", "critical", "major")]
-    freeze_ready = eff_tier in ("exposition", "all") and eff_score is not None and eff_score >= 4.5 and all_three_pass and (all(str(r.get("ai_slop_risk") or "unknown").lower() == "low" for r in valid_reviews) if freeze else max_ai_risk in ("low", "unknown"))
+    ai_ok_freeze = (
+        all(str(r.get("ai_slop_risk") or "unknown").lower() == "low" for r in valid_reviews)
+        if freeze else max_ai_risk in ("low", "unknown")
+    )
+    freeze_ready = eff_tier in ("exposition", "all") and eff_score is not None and eff_score >= 4.5 and all_three_pass and ai_ok_freeze
+    exp_work = bool(major_prose or ai_slop_votes > 0 or (e_sc is not None and e_sc < 4.5) or ((prose or has_amp) and not freeze_ready))
     reasons = [
         lbl for cond, lbl in (
             (not valid_reviews, "no_valid_reviews"), (freeze and not panel_complete, "incomplete_freeze_panel"),
             (freeze and not freeze_dims_ok, "missing_freeze_subscores"), (esc_target != "none", f"escalation:{esc_target}"),
             (disk_stall["same_claim_stall"], "same_claim_stall"), (reg["regression"], "score_regression"),
             (reg["round_cap_exceeded"], "round_cap_exceeded"), (bool(fatal_ev), "fatal_or_major_evidence"),
-            (m_sc is not None and m_sc < 4.5, "method_below_threshold"), (ev_sc is not None and ev_sc < 4.5, "evidence_validity_below_threshold"),
+            (m_sc is not None and m_sc < 4.5, "method_below_threshold"),
+            (ev_sc is not None and ev_sc < 4.5, "evidence_validity_below_threshold"),
             (patchwork_bloat_votes > 0, "patchwork_bloat"), (n_sc is not None and n_sc < 4.5, "novelty_below_threshold"),
             (qt_sc is not None and qt_sc < 4.5, "question_tension_below_threshold"),
-            (bool(major_prose or ai_slop_votes > 0 or (e_sc is not None and e_sc < 4.5) or ((prose or has_amp) and not freeze_ready)), "exposition_or_prose_work"),
-            (eff_score is not None and eff_score < 4.5, "overall_below_threshold"),
+            (exp_work, "exposition_or_prose_work"), (eff_score is not None and eff_score < 4.5, "overall_below_threshold"),
         ) if cond
     ]
 
@@ -818,10 +912,14 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
         state, rec_gate, rec_track, loop_dec, next_tier = "INCOMPLETE_PANEL", "incomplete_panel", "incomplete_panel", "incomplete_panel", eff_tier
     elif esc_target != "none":
         rb_dest = "method" if esc_target == "rollback_to_tier1" else "novelty"
-        state, rec_gate, rec_track, loop_dec, next_tier = "PENDING_HUMAN_ROLLBACK", "pause_for_human_rollback", f"rollback_{rb_dest}", "pause_for_human_rollback", rb_dest
+        state, rec_gate, rec_track = "PENDING_HUMAN_ROLLBACK", "pause_for_human_rollback", f"rollback_{rb_dest}"
+        loop_dec, next_tier = "pause_for_human_rollback", rb_dest
     elif disk_stall["same_claim_stall"] or reg["regression"] or reg["round_cap_exceeded"]:
         state = "REGRESSION_OR_ROUND_CAP"
-        rec_gate = "stop_rethink_claim" if disk_stall["same_claim_stall"] else ("revert_or_compare_baseline" if reg["regression"] else "compare_against_best_before_editing")
+        rec_gate = (
+            "stop_rethink_claim" if disk_stall["same_claim_stall"]
+            else ("revert_or_compare_baseline" if reg["regression"] else "compare_against_best_before_editing")
+        )
         rec_track, loop_dec, next_tier = "pause_for_regression_compare", "pause_for_regression_compare", eff_tier
     elif fatal_ev or (m_sc is not None and m_sc < 4.5) or (ev_sc is not None and ev_sc < 4.5):
         state, rec_track, loop_dec, next_tier = "EVIDENCE_BLOCKED", "track1_method_upgrade", "continue_current_tier", eff_tier
@@ -849,8 +947,20 @@ def build_triage(reviews: list[dict], *, prev_summary: dict | None = None, stall
         if key not in seen_pacc: seen_pacc.add(key); dedup_major_ev.append(b)
     narrow_maj = sum(1 for b in dedup_major_ev if b.get("cheapest_fix") == "narrow")
     amp_maj = sum(1 for b in dedup_major_ev if b.get("cheapest_fix") == "amputate-reframe")
-    p_reasons = [r for cond, r in ((len(dedup_major_ev) >= 3, f"raw_major_evidence={len(dedup_major_ev)}"), (narrow_maj >= 2, f"narrow_majors={narrow_maj}"), (amp_maj >= 1, f"amputate_reframe={amp_maj}"), (bool(eff_stall["same_claim_stall"]), "same_claim_stall"), (esc_target != "none", f"escalation:{esc_target}")) if cond]
-    triage["patch_accumulation"] = {"triggered": bool(p_reasons), "raw_major_evidence": len(dedup_major_ev), "narrow_majors": narrow_maj, "amputate_majors": amp_maj, "reasons": p_reasons, "recommended_command": "rds review --mode advisor", "advice": "STOP incremental caveat-patching; run `rds review --mode advisor` to amputate dead scaffolding or rebuild the main spine." if p_reasons else ""}
+    p_pairs = (
+        (len(dedup_major_ev) >= 3, f"raw_major_evidence={len(dedup_major_ev)}"),
+        (narrow_maj >= 2, f"narrow_majors={narrow_maj}"),
+        (amp_maj >= 1, f"amputate_reframe={amp_maj}"),
+        (bool(eff_stall["same_claim_stall"]), "same_claim_stall"),
+        (esc_target != "none", f"escalation:{esc_target}"),
+    )
+    p_reasons = [r for cond, r in p_pairs if cond]
+    triage["patch_accumulation"] = {
+        "triggered": bool(p_reasons), "raw_major_evidence": len(dedup_major_ev),
+        "narrow_majors": narrow_maj, "amputate_majors": amp_maj, "reasons": p_reasons,
+        "recommended_command": "rds review --mode advisor",
+        "advice": "STOP incremental caveat-patching; run `rds review --mode advisor` to amputate dead scaffolding or rebuild the main spine." if p_reasons else "",
+    }
     triage["advisor_recommended"] = bool(p_reasons)
     triage.update(decision_state=state, decision_reasons=reasons, recommended_gate=rec_gate, recommended_track=rec_track, scoreboard={
         "overall_score_6": eff_score, "composite_score_6": composite_score, "best_score_6": reg["best_score_6"], "delta_vs_best": reg["delta_vs_best"],

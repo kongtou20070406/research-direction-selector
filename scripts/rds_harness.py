@@ -160,6 +160,16 @@ def parse_stream(harness: str, raw: str) -> dict[str, Any]:
                 events.append(ev)
 
     has_result_ev = any(str(x.get("type") or "") == "result" for x in events)
+    gemini_delta_buf: list[str] = []
+
+    def _flush_gemini_delta() -> None:
+        if not gemini_delta_buf:
+            return
+        joined = "".join(gemini_delta_buf)
+        gemini_delta_buf.clear()
+        if joined.strip():
+            texts.append(joined)
+
     for ev in events:
         etype = str(ev.get("type") or "")
         for cand_sid in (ev.get("session_id"), ev.get("sessionId"), ev.get("thread_id")):
@@ -185,12 +195,19 @@ def parse_stream(harness: str, raw: str) -> dict[str, Any]:
 
         if h == "gemini":
             if etype == "tool_use":
+                _flush_gemini_delta()
                 tool_calls.append({"name": str(ev.get("tool_name") or ev.get("name") or ""), "args": ev.get("parameters") or ev.get("args")})
             elif etype == "message" and ev.get("role") in ("assistant", "model"):
                 c = ev.get("content")
-                if isinstance(c, str) and c.strip():
-                    texts.append(c)
+                if isinstance(c, str):
+                    if ev.get("delta") is True:
+                        gemini_delta_buf.append(c)
+                    else:
+                        _flush_gemini_delta()
+                        if c.strip():
+                            texts.append(c)
             elif etype == "result" or (not etype and isinstance(ev.get("response"), str)):
+                _flush_gemini_delta()
                 resp = ev.get("response") or ev.get("result") or ev.get("text")
                 if isinstance(resp, str) and resp.strip():
                     texts.append(resp)
@@ -236,6 +253,7 @@ def parse_stream(harness: str, raw: str) -> dict[str, Any]:
             elif isinstance(content, str) and content.strip():
                 texts.append(content)
 
+    _flush_gemini_delta()
     final_text = texts[-1].strip() if texts else raw_s
     return {
         "text": final_text,
@@ -383,6 +401,7 @@ def _exec_cmd(
     timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
     idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
     effort: str = "", fallback_sid: str | None = None, on_spawn=None, on_activity=None, runner=None,
+    _raw_diag: list[str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -426,13 +445,16 @@ def _exec_cmd(
 
     parsed = parse_stream(harness, stdout)
     ok = rc == 0 and bool(parsed["text"])
+    err_s = (stderr or "").strip()
+    if _raw_diag is not None:
+        _raw_diag.append(err_s)
     return {
         "ok": ok, "harness": harness, "role": role, "model": model, "returncode": rc,
         "elapsed_sec": round(time.perf_counter() - t0, 2), "text": parsed["text"], "json": parsed["json"],
         "session_id": parsed["session_id"] or fallback_sid, "token_usage": parsed["token_usage"],
         "tokens_used": int(parsed["token_usage"]["total_tokens"]), "tool_calls": parsed["tool_calls"],
-        "stderr": (stderr or "").strip()[:400],
-        "error": None if ok else ((stderr or "").strip()[:240] or f"rc={rc}"),
+        "stderr": err_s[-400:],
+        "error": None if ok else (err_s[-240:] or f"rc={rc}"),
     }
 
 
@@ -469,10 +491,11 @@ def spawn(
             h, prompt, cwd=cwd, model=h_model, tools=tools, write_enabled=write_enabled,
             session_dir=h_sdir, session_id=session_id if idx == 0 else "", system_prompt=system_prompt, which_fn=which_fn,
         )
+        raw_diag: list[str] = []
         res = _exec_cmd(
             cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=h_model, role=role,
             timeout=timeout, idle_timeout=idle_timeout, fallback_sid=alloc_sid,
-            on_spawn=on_spawn, on_activity=on_activity, runner=runner,
+            on_spawn=on_spawn, on_activity=on_activity, runner=runner, _raw_diag=raw_diag,
         )
         u = res.get("token_usage") or {}
         for k in acc_usage:
@@ -484,7 +507,8 @@ def spawn(
         last = res
         if res["ok"] or idx + 1 >= len(pair_chain):
             break
-        err_blob = f"{res.get('error') or ''}\n{res.get('stderr') or ''}\n{res.get('text') or ''}"
+        full_stderr = raw_diag[-1] if raw_diag else (res.get("stderr") or "")
+        err_blob = f"{res.get('error') or ''}\n{full_stderr}\n{res.get('text') or ''}"
         is_missing = "FileNotFoundError" in err_blob or "OSError" in err_blob
         is_auth, is_rl = is_auth_error(err_blob), bool(qr and qr.is_rate_limit_error(err_blob))
         if (is_rl or is_auth) and qr is not None:

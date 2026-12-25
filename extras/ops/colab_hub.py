@@ -196,24 +196,42 @@ def _release_local_pool_if_idle(db, alloc_gpu, hub_dir=None):
 
 def _finish(db, job, rc, count, note, *, owner_pid=None):
     status = "done" if rc == 0 else "salvaged" if count else "failed"
-    cur_row = db.execute("SELECT status, runner_pid, allocated_gpu FROM jobs WHERE id=?", (job["id"],)).fetchone()
-    alloc_gpu = (cur_row["allocated_gpu"] if cur_row else None) or (job.get("allocated_gpu") if isinstance(job, dict) else None)
+    cur_row = db.execute(
+        "SELECT status, runner_pid, allocated_gpu, last_note FROM jobs WHERE id=?",
+        (job["id"],),
+    ).fetchone()
+    alloc_gpu = (cur_row["allocated_gpu"] if cur_row else None) or (
+        job.get("allocated_gpu") if isinstance(job, dict) else None
+    )
+    eff_status = "cancelled" if (cur_row and cur_row["last_note"] == CANCEL_REQUESTED) else status
     if owner_pid is not None:
-        if not cur_row: return None
-        observed_pid = cur_row["runner_pid"]
-        if not guard_watcher_cas(status_is_running=(cur_row["status"] == "running"), current_pid_is_null=(observed_pid is None), current_pid_eq_actor=(observed_pid == owner_pid), is_initial_claim=False):
+        if not cur_row:
             return None
-        cur = db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
-                            runner_pid=NULL, reattach_pending=0, exit_code=?, salvaged_count=?, finished_at=?, last_note=?
-                            WHERE id=? AND status='running' AND runner_pid IS ?""",
-                         (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"], observed_pid))
-        if cur.rowcount: _release_local_pool_if_idle(db, alloc_gpu)
-        return status if cur.rowcount else None
-    db.execute("""UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
-                  runner_pid=NULL, reattach_pending=0, exit_code=?, salvaged_count=?, finished_at=?, last_note=?
-                  WHERE id=? AND status='running'""", (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"]))
+        observed_pid = cur_row["runner_pid"]
+        if not guard_watcher_cas(
+            status_is_running=(cur_row["status"] == "running"),
+            current_pid_is_null=(observed_pid is None),
+            current_pid_eq_actor=(observed_pid == owner_pid),
+            is_initial_claim=False,
+        ):
+            return None
+        cur = db.execute(
+            """UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
+               runner_pid=NULL, reattach_pending=0, exit_code=?, salvaged_count=?, finished_at=?, last_note=?
+               WHERE id=? AND status='running' AND runner_pid IS ?""",
+            (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"], observed_pid),
+        )
+        if cur.rowcount:
+            _release_local_pool_if_idle(db, alloc_gpu)
+        return eff_status if cur.rowcount else None
+    db.execute(
+        """UPDATE jobs SET status=CASE WHEN last_note=? THEN 'cancelled' ELSE ? END,
+           runner_pid=NULL, reattach_pending=0, exit_code=?, salvaged_count=?, finished_at=?, last_note=?
+           WHERE id=? AND status='running'""",
+        (CANCEL_REQUESTED, status, rc, count, _now(), note, job["id"]),
+    )
     _release_local_pool_if_idle(db, alloc_gpu)
-    return status
+    return eff_status
 
 
 def probe_session_alive(session, remote_dir=""):

@@ -417,7 +417,7 @@ def test_run_fsm_crash_reap_dead_pid_expired_ttl_and_pid_reuse(tmp_path: Path) -
     )
     assert st_ttl["ok"] is True
     try:
-        reap2 = run_fsm.reap_runs(proj / "runs", lease_store=leases, now=time.time() + 3600)
+        reap2 = run_fsm.reap_runs(proj / "runs", lease_store=leases, now=time.time() + 3600, kill_expired=True)
         assert reap2["ok"] is True and reap2["count"] == 1
         assert reap2["reaped"][0]["reason"] == "ttl_expired"
         assert json.loads((r_ttl / "run_meta.json").read_text(encoding="utf-8"))["terminal_status"] == "abandoned"

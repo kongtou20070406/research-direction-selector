@@ -60,7 +60,7 @@ def surname(author: str | None) -> str:
 
 
 def _arxiv_from(text: str | None) -> str:
-    m = re.search(r"(?:arxiv[:./ ]+(?:abs/)?)(\d{4}\.\d{4,5})", text or "", re.I)
+    m = re.search(r"arxiv(?:\.org)?[:./ ]+(?:(?:abs|pdf)/)?(\d{4}\.\d{4,5})", text or "", re.I)
     return m.group(1) if m else ""
 
 
@@ -70,9 +70,19 @@ def parse_bibtex(text: str) -> list[dict]:
         kind, key = match.group(1).lower(), match.group(2)
         if kind in ("comment", "string", "preamble"):
             continue
-        depth, i = 1, match.end()
-        while i < len(text) and depth:
-            depth += {"{": 1, "}": -1}.get(text[i], 0)
+        depth, i, in_quote, n_text = 1, match.end(), False, len(text)
+        while i < n_text and depth:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n_text:
+                i += 2
+                continue
+            if ch == '"' and depth == 1:
+                in_quote = not in_quote
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                if not in_quote or depth > 1:
+                    depth -= 1
             i += 1
         body = text[match.end() : i - 1]
         fields: dict[str, str] = {}
@@ -129,7 +139,7 @@ def parse_bibtex(text: str) -> list[dict]:
             "id": key,
             "entry_type": kind,
             "title": fields.get("title", ""),
-            "authors": [a.strip() for a in fields.get("author", "").split(" and ") if a.strip()],
+            "authors": [a.strip() for a in re.split(r"\s+and\s+", fields.get("author", ""), flags=re.I) if a.strip()],
             "doi": fields.get("doi", ""),
             "arxiv": arxiv_id,
             "fields": fields,
@@ -300,13 +310,24 @@ def format_dblp_bibtex(
                 pass
         clean_authors = (" and\n" + pad).join(_tex_escape_author(a) for a in authors)
         typ, vfields = _normalize_dblp_venue(str(entry.get("entry_type") or "misc"), fields, arxiv_id)
-        lines = [
-            f"  author       = {{{clean_authors}}}",
-            f"  title        = {{{_protect_title_casing(title)}}}",
-        ]
+        lines: list[str] = []
+        if clean_authors or not fields.get("editor"):
+            lines.append(f"  author       = {{{clean_authors}}}")
+        if fields.get("editor"):
+            editors = [e.strip() for e in re.split(r"\s+and\s+", fields["editor"], flags=re.I) if e.strip()]
+            clean_ed = (" and\n" + pad).join(_tex_escape_author(e) for e in editors)
+            lines.append(f"  editor       = {{{clean_ed}}}")
+        lines.append(f"  title        = {{{_protect_title_casing(title)}}}")
         for k in ("booktitle", "journal", "volume", "number", "pages"):
             if vfields.get(k):
                 lines.append(f"  {k:<12} = {{{vfields[k]}}}")
+        if typ in ("book", "inbook", "incollection", "phdthesis", "mastersthesis", "techreport", "proceedings", "manual"):
+            for k in ("series", "edition", "chapter", "publisher", "school", "institution", "address"):
+                if fields.get(k) and not vfields.get(k):
+                    lines.append(f"  {k:<12} = {{{fields[k]}}}")
+            for k in ("volume", "number", "pages"):
+                if fields.get(k) and not vfields.get(k):
+                    lines.append(f"  {k:<12} = {{{fields[k]}}}")
         if typ == "misc":
             for k in ("howpublished", "note", "url"):
                 if fields.get(k):
@@ -510,7 +531,7 @@ def _collect_cited_keys(path: Path) -> set[str]:
         return set(latex_text.cite_keys(path.read_text(encoding="utf-8-sig", errors="replace")))
     keys: set[str] = set()
     for tf in sorted(path.rglob("*.tex")):
-        if ".gate_cache" not in tf.parts:
+        if not (latex_text.EXCLUDED_TEX_DIRS & set(tf.relative_to(path).parts[:-1])):
             keys.update(latex_text.cite_keys(tf.read_text(encoding="utf-8-sig", errors="replace")))
     return keys
 

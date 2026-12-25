@@ -27,22 +27,54 @@ DETERMINISTIC_PRECEDENCE_CONTRACT = (
 )
 
 
-def format_audit_summary_block(audit_summary: str | dict[str, Any] | None, *, max_chars: int = 1_500) -> str:
+_AUDIT_SUM_COMPACT_HDR = (
+    "DETERMINISTIC FULL-REPO AUDIT SUMMARY (verified 0-token ground truth; "
+    "do NOT contradict verified deterministic findings or ask authors to move secondary decimals/SD/CI back into main prose):\n"
+)
+
+
+def _compact_audit_json(raw: str) -> str:
+    if not raw.startswith("{"):
+        return raw
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return raw
+    if not (isinstance(obj, dict) and isinstance(obj.get("dimensions"), dict)):
+        return raw
+    root_name = Path(str(obj.get("paper_root", ""))).name
+    hdr = f"status={obj.get('overall_status', '?')} venue={obj.get('venue', '?')} root={root_name} deduped={len(obj.get('conflicts_deduped') or [])}"
+    lines = [hdr]
+    for dim, info in obj["dimensions"].items():
+        if isinstance(info, dict):
+            codes = ",".join((info.get("codes") or [])[:6])
+            lines.append(f"- {dim}: {info.get('status', '?')} (E={info.get('errors', 0)}, W={info.get('warnings', 0)}){f' [{codes}]' if codes else ''}")
+    return "\n".join(lines)
+
+
+def format_audit_summary_block(
+    audit_summary: str | Path | dict[str, Any] | None, *, max_chars: int = 1_500, compact_header: bool = False
+) -> str:
     """Format an optional compact deterministic full-repo audit summary block for simulated reviewers."""
     if not audit_summary:
         return ""
-    if isinstance(audit_summary, dict):
-        txt = json.dumps(audit_summary, ensure_ascii=False, separators=(",", ":"))
-    else:
-        txt = str(audit_summary).strip()
+    txt = json.dumps(audit_summary, ensure_ascii=False, separators=(",", ":")) if isinstance(audit_summary, dict) else str(audit_summary).strip()
     if not txt:
         return ""
+    if compact_header:
+        if txt.startswith(_AUDIT_SUM_COMPACT_HDR):
+            return txt[:max_chars].rstrip()
+        if isinstance(audit_summary, Path) or (len(txt) < 400 and "\n" not in txt and Path(txt).is_file()):
+            try:
+                txt = Path(txt).read_text(encoding="utf-8-sig", errors="replace").strip()
+            except OSError:
+                return ""
+            if txt.startswith(_AUDIT_SUM_COMPACT_HDR):
+                return txt[:max_chars].rstrip()
+        txt = _compact_audit_json(txt)
+        return (_AUDIT_SUM_COMPACT_HDR + txt[: max(0, max_chars - len(_AUDIT_SUM_COMPACT_HDR))]).rstrip()
     clipped = txt[:max_chars].rstrip() + ("…" if len(txt) > max_chars else "")
-    return (
-        "--- DETERMINISTIC FULL-REPO AUDIT SUMMARY (PRECEDENCE; DO NOT CONTRADICT) ---\n"
-        f"{clipped}\n"
-        "--- END AUDIT SUMMARY ---\n"
-    )
+    return f"--- DETERMINISTIC FULL-REPO AUDIT SUMMARY (PRECEDENCE; DO NOT CONTRADICT) ---\n{clipped}\n--- END AUDIT SUMMARY ---\n"
 
 
 EVIDENCE_PLACEMENT_CONSTITUTION = (

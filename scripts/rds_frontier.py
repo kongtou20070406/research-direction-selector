@@ -13,16 +13,14 @@ Prevents models from reinventing recently published mechanisms or repeating inte
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import datetime as _dt
 import json
-import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 sys.dont_write_bytecode = True
 
@@ -31,9 +29,15 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import rds_compute_leases as _cl  # noqa: E402
 import rds_freshness  # noqa: E402
+import rds_frontier_cli  # noqa: E402
+import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
+
+main_frontier = rds_frontier_cli.main_frontier
+main_timeline = rds_frontier_cli.main_timeline
 
 VALID_IMPACTS = ("anchor", "threat", "dead_end", "reuse", "gap")
 VALID_KINDS = ("pivot", "result", "paper", "dead_end", "milestone")
@@ -150,6 +154,35 @@ def load_frontier(project_root: Path | None = None, *, profile: dict[str, Any] |
     return out
 
 
+def _update_jsonl_locked(
+    target: Path,
+    transform: Callable[[list[dict[str, Any]]], list[dict[str, Any]] | None],
+) -> None:
+    """Read, validate, transform, and atomically rewrite a JSONL ledger under an exclusive lock."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with _cl._compute_lock(target):
+        existing: list[dict[str, Any]] = []
+        if target.is_file():
+            for lineno, raw_ln in enumerate(target.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+                s = raw_ln.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError as exc:
+                    raise ValueError(f"corrupt JSONL in {target}:{lineno} ({exc}); refusing to overwrite") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(
+                        f"corrupt JSONL in {target}:{lineno} (expected object, got {type(obj).__name__}); refusing to overwrite"
+                    )
+                existing.append(obj)
+        updated = transform(existing)
+        if updated is None:
+            return
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in updated)
+        rds_fs_util.atomic_write_text(target, payload, encoding="utf-8", newline="\n")
+
+
 def add_frontier_entry(
     target: Path,
     *,
@@ -177,25 +210,9 @@ def add_frontier_entry(
         "url": url.strip(),
         "recorded_at": today,
     }
-    import uuid
-    import rds_compute_leases as _cl
+    norm_new = normalize_paper_id(norm_id)
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with _cl._compute_lock(target):
-        existing: list[dict[str, Any]] = []
-        if target.is_file():
-            for lineno, raw_ln in enumerate(target.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
-                s = raw_ln.strip()
-                if not s:
-                    continue
-                try:
-                    obj = json.loads(s)
-                except ValueError as exc:
-                    raise ValueError(f"corrupt JSONL in {target}:{lineno} ({exc}); refusing to overwrite") from exc
-                if not isinstance(obj, dict):
-                    raise ValueError(f"corrupt JSONL in {target}:{lineno} (expected object, got {type(obj).__name__}); refusing to overwrite")
-                existing.append(obj)
-        norm_new = normalize_paper_id(norm_id)
+    def _upsert(existing: list[dict[str, Any]]) -> list[dict[str, Any]]:
         updated: list[dict[str, Any]] = []
         replaced = False
         for row in existing:
@@ -206,9 +223,9 @@ def add_frontier_entry(
                 updated.append(row)
         if not replaced:
             updated.append(entry)
-        tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in updated), encoding="utf-8", newline="\n")
-        os.replace(tmp, target)
+        return updated
+
+    _update_jsonl_locked(target, _upsert)
     return entry
 
 
@@ -231,35 +248,18 @@ def add_timeline_entry(
         "summary": summary.strip(),
         "ref": ref.strip(),
     }
-    import uuid
-    import rds_compute_leases as _cl
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with _cl._compute_lock(target):
-        existing: list[dict[str, Any]] = []
-        if target.is_file():
-            for idx, ln in enumerate(target.read_text(encoding="utf-8-sig").splitlines(), 1):
-                s = ln.strip()
-                if not s:
-                    continue
-                try:
-                    obj = json.loads(s)
-                except ValueError as exc:
-                    raise ValueError(f"corrupt JSONL in {target} line {idx}: {exc}") from exc
-                if not isinstance(obj, dict):
-                    raise ValueError(f"corrupt JSONL in {target} line {idx}: expected JSON object")
-                existing.append(obj)
+    def _append_unique(existing: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
         if any(
             str(r.get("ts") or "") == now_s
             and str(r.get("track") or "") == entry["track"]
             and str(r.get("summary") or "") == entry["summary"]
             for r in existing
         ):
-            return entry
-        existing.append(entry)
-        tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in existing), encoding="utf-8", newline="\n")
-        os.replace(tmp, target)
+            return None
+        return [*existing, entry]
+
+    _update_jsonl_locked(target, _append_unique)
     return entry
 
 
@@ -459,8 +459,11 @@ def scan_external_frontier(
     if not error:
         meta_p = default_write_target("frontier", project_root=project_root, profile=profile).with_name("frontier_meta.json")
         try:
-            meta_p.parent.mkdir(parents=True, exist_ok=True)
-            meta_p.write_text(json.dumps({"last_scan_at": today.isoformat(), "last_query": query, "backend": backend}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            rds_fs_util.atomic_write_json(
+                meta_p,
+                {"last_scan_at": today.isoformat(), "last_query": query, "backend": backend},
+                indent=2,
+            )
         except OSError:
             pass
 
@@ -552,7 +555,11 @@ def build_timeline(
     for r in load_jsonl(discover_timeline_files(root, profile=profile)):
         ts_s = str(r.get("ts") or "")[:16]
         if ts_s and ts_s >= cutoff_int:
-            events.append({"ts": ts_s, "source": "timeline", "track": str(r.get("track") or "project"), "kind": str(r.get("kind") or "milestone"), "summary": str(r.get("summary") or ""), "ref": str(r.get("ref") or "")})
+            events.append({
+                "ts": ts_s, "source": "timeline", "track": str(r.get("track") or "project"),
+                "kind": str(r.get("kind") or "milestone"), "summary": str(r.get("summary") or ""),
+                "ref": str(r.get("ref") or ""),
+            })
 
     f_fresh = frontier_freshness(root, profile=profile)
     ext_entries = load_frontier(root, profile=profile)
@@ -562,7 +569,11 @@ def build_timeline(
         if max(fdate, rec) >= cutoff_ext:
             tag = str(f.get("impact") or "anchor")
             summary = f"[{tag}] {f.get('id')} {f.get('title')} — {f.get('finding')}"
-            events.append({"ts": f"{fdate or rec} 00:00", "source": "external_frontier", "track": str(f.get("track") or "global"), "kind": "paper", "summary": summary[:220], "ref": str(f.get("url") or f.get("id") or "")})
+            events.append({
+                "ts": f"{fdate or rec} 00:00", "source": "external_frontier",
+                "track": str(f.get("track") or "global"), "kind": "paper",
+                "summary": summary[:220], "ref": str(f.get("url") or f.get("id") or ""),
+            })
 
     if include_artifacts and root is not None and root.is_dir():
         fr = rds_freshness.scan_freshness(root, profile=profile, lag_hours=0.0, max_newer=6)
@@ -571,7 +582,10 @@ def build_timeline(
             if iso and iso >= cutoff_int:
                 hl = str(a.get("headline") or "").strip()
                 desc = f"{a['path']}" + (f" — {hl}" if hl else "")
-                events.append({"ts": iso, "source": "artifact", "track": root.name, "kind": str(a.get("kind") or "artifact"), "summary": desc[:200], "ref": str(a["path"])})
+                events.append({
+                    "ts": iso, "source": "artifact", "track": root.name,
+                    "kind": str(a.get("kind") or "artifact"), "summary": desc[:200], "ref": str(a["path"]),
+                })
 
     events.extend(_recent_colab_events(hours=min(hours, 48), hub_home=hub_home))
     ext_ev = sorted([e for e in events if e.get("source") == "external_frontier"], key=lambda e: str(e.get("ts") or ""), reverse=True)
@@ -660,273 +674,6 @@ def check_anti_reinvention(
         "existing_scripts": [x[1] for x in reusable_scripts[:8]],
         "advisories": advisories,
     }
-
-
-def main_frontier(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="rds frontier", description="External Frontier Timeline & anti-reinvention radar.")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-
-    p_ls = sub.add_parser("list", help="Show reverse-chronological external frontier timeline.")
-    p_ls.add_argument("--root", type=Path, default=None)
-    p_ls.add_argument("--track", default="")
-    p_ls.add_argument("--limit", type=int, default=12)
-    p_ls.add_argument("--json", action="store_true")
-
-    p_add = sub.add_parser("add", help="Record an external paper/preprint finding into frontier.jsonl.")
-    p_add.add_argument("--id", required=True, dest="paper_id")
-    p_add.add_argument("--title", required=True)
-    p_add.add_argument("--finding", required=True)
-    p_add.add_argument("--date", default="")
-    p_add.add_argument("--track", default="global")
-    p_add.add_argument("--mechanism", default="")
-    p_add.add_argument("--impact", choices=VALID_IMPACTS, default="anchor")
-    p_add.add_argument("--url", default="")
-    p_add.add_argument("--scope", choices=("auto", "vault", "project"), default="auto")
-    p_add.add_argument("--root", type=Path, default=None)
-
-    p_scan = sub.add_parser("scan", help="Query recent arXiv/OpenAlex/S2 papers and report unseen frontier items.")
-    p_scan.add_argument("--query", required=True)
-    p_scan.add_argument("--days", type=int, default=90)
-    p_scan.add_argument("--max-papers", type=int, default=10)
-    p_scan.add_argument("--root", type=Path, default=None)
-    p_scan.add_argument("--json", action="store_true")
-
-    p_chk = sub.add_parser("check", help="Pre-design anti-reinvention check across external frontier, internal KB & repo scripts.")
-    p_chk.add_argument("--query", required=True)
-    p_chk.add_argument("--root", type=Path, default=None)
-    p_chk.add_argument("--json", action="store_true")
-
-    p_dig = sub.add_parser("digest", help="Scan & digest unseen papers into frontier.jsonl via portable configured frontier-worker.")
-    p_dig.add_argument("--query", default="")
-    p_dig.add_argument("--days", type=int, default=90)
-    p_dig.add_argument("--max-papers", type=int, default=8)
-    p_dig.add_argument("--track", default="")
-    p_dig.add_argument("--model", default="")
-    p_dig.add_argument("--scope", choices=("auto", "vault", "project"), default="auto")
-    p_dig.add_argument("--async", dest="run_async", action="store_true")
-    p_dig.add_argument("--status", action="store_true")
-    p_dig.add_argument("--dry-run", action="store_true")
-    p_dig.add_argument("--root", type=Path, default=None)
-    p_dig.add_argument("--json", action="store_true")
-
-    p_pulse = sub.add_parser("pulse", help="Run scheduled morning/evening frontier + 72h timeline digest + Hub rebuild.")
-    p_pulse.add_argument("--vault", type=Path, default=None)
-    p_pulse.add_argument("--root", type=Path, default=None)
-    p_pulse.add_argument("--topic", action="append", default=[], help="Optional 'track:query' topic (repeatable; defaults to profile.frontier_topics)")
-    p_pulse.add_argument("--days", type=int, default=30)
-    p_pulse.add_argument("--max-papers", type=int, default=6)
-    p_pulse.add_argument("--hours", type=int, default=72)
-    p_pulse.add_argument("--model", default="")
-    p_pulse.add_argument("--no-hub", action="store_true")
-    p_pulse.add_argument("--dry-run", action="store_true")
-    p_pulse.add_argument("--json", action="store_true")
-
-    p_align = sub.add_parser("align", help="External Frontier Brain: cross-subfield query expansion + live scan + anti-silo academic alignment.")
-    p_align.add_argument("query", nargs="?", default="", help="Research proposal, bottleneck, or originality claim to align against SOTA")
-    p_align.add_argument("--days", type=int, default=365)
-    p_align.add_argument("--max-papers", type=int, default=10)
-    p_align.add_argument("--model", default="")
-    p_align.add_argument("--async", dest="run_async", action="store_true", help="Launch detached background alignment")
-    p_align.add_argument("--latest", action="store_true", help="Print the latest saved alignment brief for this project")
-    p_align.add_argument("--status", action="store_true", help="Check background alignment worker status")
-    p_align.add_argument("--no-save", action="store_true", help="Do not auto-save newly discovered verified papers into frontier.jsonl")
-    p_align.add_argument("--dry-run", action="store_true")
-    p_align.add_argument("--root", type=Path, default=None)
-    p_align.add_argument("--json", action="store_true")
-
-    args = ap.parse_args(argv)
-    if args.cmd == "list":
-        rows = load_frontier(args.root, track=args.track)[: args.limit]
-        fr = frontier_freshness(args.root)
-        if args.json:
-            print(json.dumps({"freshness": fr, "entries": rows}, ensure_ascii=False, indent=2))
-            return 0
-        print(f"FRONTIER TIMELINE ({len(rows)}/{fr['total']}, latest={fr['latest_date'] or 'none'}, stale={fr['stale']})")
-        for r in rows:
-            print(f"  - [{r.get('date')}] ({r.get('track')}/{r.get('impact')}) {r.get('id')} {r.get('title')} — {r.get('finding')}")
-        return 0
-    if args.cmd == "add":
-        tgt = default_write_target("frontier", project_root=args.root, scope=args.scope)
-        ent = add_frontier_entry(tgt, paper_id=args.paper_id, title=args.title, finding=args.finding, date=args.date, track=args.track, mechanism=args.mechanism, impact=args.impact, url=args.url)
-        print(f"FRONTIER SAVED -> {tgt} ({ent['id']})")
-        return 0
-    if args.cmd == "scan":
-        res = scan_external_frontier(args.query, days=args.days, max_papers=args.max_papers, project_root=args.root)
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-        print(f"FRONTIER SCAN [{res['backend']}] query={res['query']!r} days={res['days']} fetched={res['fetched_total']} new={res['new_count']}")
-        for p in res["new_papers"]:
-            print(f"  + [{p.get('date') or '?'}] {p.get('id')} {p.get('title')} ({p.get('url')})")
-        if res["error"]:
-            print(f"  WARN: {res['error']}", file=sys.stderr)
-        return 0
-    if args.cmd == "digest":
-        import rds_frontier_worker as fw
-        if args.status:
-            st = fw.read_digest_status(args.root, "frontier")
-            print(json.dumps(st, ensure_ascii=False, indent=2) if args.json else f"FRONTIER DIGEST status={st.get('status')} model={st.get('model','?')} saved={st.get('saved_count', (st.get('last') or {}).get('saved_count', 0))}")
-            return 0
-        if not args.query.strip():
-            print("error: --query is required unless --status is set", file=sys.stderr)
-            return 2
-        if args.run_async:
-            fwd = ["--query", args.query, "--days", str(args.days), "--max-papers", str(args.max_papers), "--scope", args.scope]
-            if args.track:
-                fwd += ["--track", args.track]
-            if args.model:
-                fwd += ["--model", args.model]
-            if args.dry_run:
-                fwd.append("--dry-run")
-            if args.root is not None:
-                fwd += ["--root", str(args.root)]
-            info = fw.spawn_async_digest("frontier", fwd, project_root=args.root, model=args.model)
-            print(json.dumps(info, ensure_ascii=False, indent=2) if args.json else f"FRONTIER DIGEST LAUNCHED (pid={info['pid']}, log={info['log_path']})")
-            return 0
-        res = fw.digest_frontier(args.query, days=args.days, max_papers=args.max_papers, track=args.track, scope=args.scope, model=args.model, project_root=args.root, dry_run=args.dry_run)
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-        print(f"FRONTIER DIGEST [{res['worker_model']}/{res['worker_transport']}] fetched={res['fetched_total']} unseen={res['unseen_count']} saved={res['saved_count']}")
-        for e in res["entries"]:
-            print(f"  + [{e['impact']}] {e['id']} {e['title']} — {e['finding']}")
-        return 0
-    if args.cmd == "pulse":
-        import rds_frontier_worker as fw
-        res = fw.run_frontier_pulse(
-            vault=args.vault,
-            project_root=args.root,
-            topics=args.topic,
-            days=args.days,
-            max_papers=args.max_papers,
-            hours=args.hours,
-            model=args.model,
-            rebuild_hub=not args.no_hub,
-            dry_run=args.dry_run,
-        )
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-        print(f"FRONTIER PULSE [{res['worker_model']}] topics={res['topics_run']} saved={res['papers_saved']} hub={'ok' if res['hub_html'] else 'skip'}")
-        if res["timeline_headline"]:
-            print(f"  HEADLINE: {res['timeline_headline']}")
-        return 0
-    if args.cmd == "align":
-        import rds_frontier_align as fa
-        root = (args.root or Path.cwd()).resolve()
-        if args.status:
-            st = fa._read_json(fa._align_status_path(root)) or {"status": "idle"}
-            print(json.dumps(st, ensure_ascii=False, indent=2) if args.json else f"FRONTIER ALIGN status={st.get('status','idle')} model={st.get('model','?')} pid={st.get('pid','-')}")
-            return 0
-        if args.latest:
-            rec = fa._read_json(fa._align_latest_path(root))
-            if not rec:
-                print("FRONTIER ALIGN: no saved alignment yet for this project.")
-                return 0
-            print(json.dumps(rec, ensure_ascii=False, indent=2) if args.json else fa.format_compact_brief(rec, max_chars=3600))
-            return 0
-        if not (args.query or "").strip():
-            print("rds frontier align: provide a query or pass --latest / --status", file=sys.stderr)
-            return 2
-        if args.run_async:
-            info = fa.spawn_async_align(args.query, project_root=root, days=args.days, max_papers=args.max_papers, model=args.model, auto_save=not args.no_save)
-            print(json.dumps(info, ensure_ascii=False, indent=2) if args.json else f"FRONTIER ALIGN LAUNCHED (pid={info['pid']}, log={info['log_path']})")
-            return 0
-        rec = fa.align_frontier(args.query, project_root=root, days=args.days, max_papers=args.max_papers, model=args.model, auto_save=not args.no_save, dry_run=args.dry_run)
-        if args.json:
-            print(json.dumps(rec, ensure_ascii=False, indent=2))
-            return 0
-        print(fa.format_compact_brief(rec, max_chars=3600))
-        if rec.get("saved_ids"):
-            print(f"  AUTO-SAVED -> frontier.jsonl: {', '.join(rec['saved_ids'])}")
-        return 0
-    res = check_anti_reinvention(args.query, project_root=args.root)
-    if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
-    print(f"ANTI-REINVENTION CHECK query={res['query']!r} ext={len(res['external_matches'])} kb={len(res['internal_kb_matches'])} scripts={len(res['existing_scripts'])}")
-    for a in res["advisories"]:
-        print(f"  WARN: {a}")
-    for m in res["external_matches"]:
-        print(f"  [EXT {m.get('date')} {m.get('impact')}] {m.get('id')} {m.get('title')} — {m.get('finding')}")
-    for k in res["internal_kb_matches"]:
-        print(f"  [KB  {k.get('id')} {k.get('kind')}] {k.get('statement')[:140]}")
-    for s in res["existing_scripts"]:
-        print(f"  [REUSE] {s}")
-    return 0
-
-
-def main_timeline(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="rds timeline", description="Rolling 72h dual-track frontier + internal timeline.")
-    sub = ap.add_subparsers(dest="cmd")
-
-    p_show = sub.add_parser("show", help="Show rolling chronological timeline (default).")
-    p_show.add_argument("--root", type=Path, default=None)
-    p_show.add_argument("--hours", type=int, default=72)
-    p_show.add_argument("--limit", type=int, default=12)
-    p_show.add_argument("--json", action="store_true")
-
-    p_add = sub.add_parser("add", help="Append a 1-line internal pivot/milestone/verdict.")
-    p_add.add_argument("summary")
-    p_add.add_argument("--track", default="global")
-    p_add.add_argument("--kind", choices=VALID_KINDS, default="milestone")
-    p_add.add_argument("--ref", default="")
-    p_add.add_argument("--ts", default="")
-    p_add.add_argument("--scope", choices=("auto", "vault", "project"), default="auto")
-    p_add.add_argument("--root", type=Path, default=None)
-
-    p_tdig = sub.add_parser("digest", help="Synthesize 72h dual-track timeline & anti-reinvention alerts via portable frontier-worker.")
-    p_tdig.add_argument("--hours", type=int, default=72)
-    p_tdig.add_argument("--limit", type=int, default=18)
-    p_tdig.add_argument("--model", default="")
-    p_tdig.add_argument("--async", dest="run_async", action="store_true")
-    p_tdig.add_argument("--status", action="store_true")
-    p_tdig.add_argument("--dry-run", action="store_true")
-    p_tdig.add_argument("--root", type=Path, default=None)
-    p_tdig.add_argument("--json", action="store_true")
-
-    raw = list(sys.argv[1:] if argv is None else argv)
-    if not raw or raw[0].startswith("-"):
-        raw = ["show", *raw]
-    args = ap.parse_args(raw)
-    if args.cmd == "digest":
-        import rds_frontier_worker as fw
-        if args.status:
-            st = fw.read_digest_status(args.root, "timeline")
-            print(json.dumps(st, ensure_ascii=False, indent=2) if args.json else f"TIMELINE DIGEST status={st.get('status')} model={st.get('model','?')}")
-            return 0
-        if args.run_async:
-            fwd = ["--hours", str(args.hours), "--limit", str(args.limit)]
-            if args.model:
-                fwd += ["--model", args.model]
-            if args.dry_run:
-                fwd.append("--dry-run")
-            if args.root is not None:
-                fwd += ["--root", str(args.root)]
-            info = fw.spawn_async_digest("timeline", fwd, project_root=args.root, model=args.model)
-            print(json.dumps(info, ensure_ascii=False, indent=2) if args.json else f"TIMELINE DIGEST LAUNCHED (pid={info['pid']}, log={info['log_path']})")
-            return 0
-        res = fw.digest_timeline(hours=args.hours, limit=args.limit, model=args.model, project_root=args.root, dry_run=args.dry_run)
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-        print(f"TIMELINE DIGEST [{res['worker_model']}/{res['worker_transport']}] events={res['event_count']}: {res['digest'].get('headline','')}")
-        for c in res["digest"].get("collisions") or []:
-            print(f"  ! {c}")
-        return 0
-    if args.cmd == "add":
-        tgt = default_write_target("timeline", project_root=args.root, scope=args.scope)
-        ent = add_timeline_entry(tgt, summary=args.summary, track=args.track, kind=args.kind, ref=args.ref, ts=args.ts)
-        print(f"TIMELINE SAVED -> {tgt} ({ent['ts']} {ent['track']})")
-        return 0
-    res = build_timeline(args.root or Path.cwd(), hours=args.hours, limit=args.limit)
-    if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
-    print(f"RDS TIMELINE (last {args.hours}h · {len(res['events'])} events)")
-    for ev in res["events"]:
-        print(f"  - [{ev['ts']}] ({ev['source']}/{ev['track']}) {ev['summary']}")
-    return 0
 
 
 if __name__ == "__main__":

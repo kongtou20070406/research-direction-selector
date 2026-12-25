@@ -12,7 +12,6 @@ with checkpoints, `.npz` feature caches, or large tarballs:
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import os
 import platform
@@ -24,23 +23,13 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import rds_fs_util  # noqa: E402
+
 _HEAVY_EXTS = frozenset({".pt", ".pth", ".ckpt", ".safetensors", ".npz", ".npy", ".tar", ".gz", ".bin", ".zip", ".h5"})
-
-
-def is_reparse_or_link(path: Path) -> bool:
-    """True for POSIX symlinks AND Windows NTFS directory junctions / reparse points."""
-    if os.name == "nt":
-        try:
-            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
-            if attrs != -1 and bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
-                return True
-        except Exception:
-            pass
-    try:
-        return path.is_symlink()
-    except OSError:
-        return False
+is_reparse_or_link = rds_fs_util.is_reparse_or_link
 
 
 def _probe_windows_volumes() -> list[dict[str, Any]]:
@@ -171,7 +160,14 @@ def _probe_posix_volumes() -> list[dict[str, Any]]:
             })
     if not vols:
         u = shutil.disk_usage("/")
-        vols.append({"mount": "/", "media": "Unknown", "bus": "Unknown", "total_gb": round(u.total / (1024.0 ** 3), 1), "free_gb": round(u.free / (1024.0 ** 3), 1), "is_system": True})
+        vols.append({
+            "mount": "/",
+            "media": "Unknown",
+            "bus": "Unknown",
+            "total_gb": round(u.total / (1024.0 ** 3), 1),
+            "free_gb": round(u.free / (1024.0 ** 3), 1),
+            "is_system": True,
+        })
     return vols
 
 

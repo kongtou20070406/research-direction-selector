@@ -10,11 +10,17 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_REPO_SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+if str(_REPO_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_REPO_SCRIPTS))
+import rds_latex_lib  # noqa: E402
 
 SURFACE_OWNERS: dict[str, str] = {"SHRINK_RESIZEBOX": "layout_geometry", "SHRINK_SCALEBOX": "layout_geometry"}
 CANONICAL_DOMAINS: dict[str, str] = {"SHRINK_RESIZEBOX": "tex_table_resizebox", "SHRINK_SCALEBOX": "tex_table_scalebox"}
 
-VENUE_LIMITS: dict[str, int | None] = {"icml": 8, "neurips": 9, "iclr": 10, "cvpr": 8, "iccv": 8, "eccv": 14, "acl": 8, "emnlp": 8, "tacl": 10, "icme": 6, "arxiv": None}
+VENUE_LIMITS: dict[str, int | None] = {
+    "icml": 8, "neurips": 9, "iclr": 10, "cvpr": 8, "iccv": 8, "eccv": 14, "acl": 8, "emnlp": 8, "tacl": 10, "icme": 6, "arxiv": None,
+}
 
 _TEX_FILE_RE = re.compile(r"\(([^()\s\"']+\.tex)\b")
 _OVERFULL_HBOX_RE = re.compile(r"Overfull \\hbox \(([0-9.]+)pt too wide\)(?:.*?(?:at lines (\d+)--(\d+)|detected at line (\d+)))?")
@@ -40,6 +46,10 @@ _PDF_AUTHOR_RE = re.compile(rb"/Author\s*\(([^)]{1,200})\)")
 _PDF_CJK_FONT_RE = re.compile(
     rb"(?:STSong|Songti|PingFang|Heiti|Kaiti|SimSun|SimHei|MicrosoftYaHei|NotoSansCJK|SourceHan)"
 )
+_PDF_CJK_FONT_STR_RE = re.compile(
+    r"(?:STSong|Songti|PingFang|Heiti|Kaiti|SimSun|SimHei|MicrosoftYaHei|NotoSansCJK|SourceHan)"
+)
+_PDF_META_GEN_STR_RE = re.compile(r"(?:HeadlessChrome|Skia/PDF|Google Chrome|Chromium|Mozilla)")
 _PDF_PATH_LEAK_RE = re.compile(
     rb"(?:/" + rb"(?:Users|home|private/tmp|var/folders)/[^\s()<>\[\]/\\]{1,80}|"
     rb"[A-Za-z]:\\+" + rb"Users\\+[^\s()<>\[\]/\\]{1,80}|"
@@ -95,14 +105,7 @@ def _rel_posix(path: Path, root: Path | None) -> str:
 
 
 def _strip_tex_comment(line: str) -> str:
-    out = []
-    escaped = False
-    for ch in line:
-        if ch == "%" and not escaped:
-            break
-        escaped = (ch == "\\") and not escaped
-        out.append(ch)
-    return "".join(out)
+    return rds_latex_lib.strip_tex_comments(line)
 
 
 def _line_tag(m: re.Match[str], start_group: int) -> str:
@@ -133,7 +136,8 @@ def parse_tex_log(log_text: str, *, overfull_pt: float = 6.0, error_overfull_pt:
         if m := _OVERFULL_HBOX_RE.search(line):
             pts = float(m.group(1))
             if pts >= overfull_pt:
-                _add(findings, "error" if pts >= error_overfull_pt else "warning", "OVERFULL_HBOX", current_file(), _line_tag(m, 1), f"Overfull \\hbox ({pts:.1f}pt too wide)")
+                sev = "error" if pts >= error_overfull_pt else "warning"
+                _add(findings, sev, "OVERFULL_HBOX", current_file(), _line_tag(m, 1), f"Overfull \\hbox ({pts:.1f}pt too wide)")
         elif m := _OVERFULL_VBOX_RE.search(line):
             _add(findings, "error", "OVERFULL_VBOX", current_file(), _line_tag(m, 1), f"Overfull \\vbox ({float(m.group(1)):.1f}pt too high)")
         elif m := _UNDERFULL_BOX_RE.search(line):
@@ -161,11 +165,13 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path 
     sev_hack = "error" if v_low != "arxiv" else "warning"
     for path in _expand_tex_inputs(tex_files, root=root):
         try:
-            raw_lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+            raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         fname = _rel_posix(path, root)
-        clean_lines = [_strip_tex_comment(ln) for ln in raw_lines]
+        no_env = rds_latex_lib.strip_comment_and_verbatim_envs(raw_text, preserve_newlines=True)
+        joined = rds_latex_lib.strip_tex_comments(no_env)
+        clean_lines = joined.splitlines()
         for lno, line in enumerate(clean_lines, 1):
             ln_tag = f"L{lno}"
             if (m := _VSPACE_HACK_RE.search(line)) and _to_pt(float(m.group(1)), m.group(2)) >= 4.0:
@@ -189,10 +195,12 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path 
             if m := _FLOAT_H_RE.search(line):
                 _add(findings, "warning", "FLOAT_H_SPAM", fname, ln_tag, f"Float specifier [{m.group(1)}] often causes mid-page white voids; prefer [t] or [tp]")
 
-        joined = "\n".join(clean_lines)
         for m_rb in _RESIZEBOX_TAB_RE.finditer(joined):
             lno = joined[: m_rb.start()].count("\n") + 1
-            _add(findings, "warning", "SHRINK_RESIZEBOX", fname, f"L{lno}", "\\resizebox wrapping tabular distorts font scale; prefer \\small/\\footnotesize, \\tabcolsep, or routing secondary columns to Appendix")
+            _add(
+                findings, "warning", "SHRINK_RESIZEBOX", fname, f"L{lno}",
+                "\\resizebox wrapping tabular distorts font scale; prefer \\small/\\footnotesize, \\tabcolsep, or routing secondary columns to Appendix",
+            )
         if v_low not in ("acl", "emnlp", "tacl", "cvpr", "iccv", "eccv"):
             for m_tab in re.finditer(r"\\begin\{(table\*?)\}(.*?)\\end\{\1\}", joined, re.S):
                 body = m_tab.group(2)
@@ -207,22 +215,8 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path 
 _ENV_HEADER_RE = re.compile(
     r"\\(begin|end)\{(aligned|split|multline|gather|align|alignat|alignedat|equation|table\*?|figure\*?|tabular[xy*]?|longtable|adjustbox)\*?\}"
 )
-_ENV_BRACE_ARGS = {"tabular": 1, "longtable": 1, "adjustbox": 1, "alignat": 1, "alignedat": 1,
-                   "tabularx": 2, "tabulary": 2, "tabular*": 2}
-
-
-def _skip_balanced_group(text: str, pos: int, opener: str, closer: str) -> int | None:
-    if pos >= len(text) or text[pos] != opener:
-        return None
-    depth, i = 1, pos + 1
-    while i < len(text) and depth > 0:
-        ch = text[i]
-        if ch == "\\" and i + 1 < len(text):
-            i += 2
-            continue
-        depth += 1 if ch == opener else (-1 if ch == closer else 0)
-        i += 1
-    return i if depth == 0 else None
+_ENV_BRACE_ARGS = {"tabular": 1, "longtable": 1, "adjustbox": 1, "alignat": 1, "alignedat": 1, "tabularx": 2, "tabulary": 2, "tabular*": 2}
+_skip_balanced_group = rds_latex_lib.skip_balanced_group
 
 
 def _strip_env_headers(text: str) -> str:
@@ -266,7 +260,7 @@ def _strip_env_headers(text: str) -> str:
 
 
 def _normalize_prose(text: str) -> list[str]:
-    cleaned = "\n".join(_strip_tex_comment(ln) for ln in text.splitlines())
+    cleaned = rds_latex_lib.strip_tex_comments(rds_latex_lib.strip_comment_and_verbatim_envs(text, preserve_newlines=True))
     cleaned = _TEXORPDF_RE.sub(r"\1", cleaned)
     cleaned = _STRIP_LAYOUT_CMDS.sub(" ", cleaned)
     cleaned = _strip_env_headers(cleaned)
@@ -277,39 +271,8 @@ def _normalize_prose(text: str) -> list[str]:
     return re.findall(r"[A-Za-z0-9_.\-%]+|[<>=≠≤≥±+\-*/^]+|[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0370-\u03ff]+", cleaned)
 
 
-_TEX_INPUT_RE = re.compile(r"\\(?:input|include)\s*\{([^}]+)\}")
-
-
 def _expand_tex_inputs(tex_files: list[Path], root: Path | None = None) -> list[Path]:
-    ordered: list[Path] = []
-    seen: set[Path] = set()
-    root_res = root.resolve() if root is not None else None
-    queue: list[tuple[Path, Path]] = []
-    for p in tex_files:
-        try: rp = p.resolve(strict=True)
-        except OSError: continue
-        queue.append((rp, root_res if root_res is not None else rp.parent))
-    while queue:
-        rp, bound = queue.pop(0)
-        if rp in seen or not rp.is_file() or rp.suffix.lower() != ".tex" or not rp.is_relative_to(bound):
-            continue
-        seen.add(rp)
-        ordered.append(rp)
-        text = rp.read_text(encoding="utf-8-sig", errors="replace")
-        for raw_line in text.splitlines():
-            code = _strip_tex_comment(raw_line)
-            for m in _TEX_INPUT_RE.finditer(code):
-                if not (rel := m.group(1).strip()):
-                    continue
-                found = False
-                for base in ([root_res] if root_res is not None else []) + [rp.parent]:
-                    for raw_c in (base / rel, base / f"{rel}.tex"):
-                        try: cr = raw_c.resolve(strict=True)
-                        except OSError: continue
-                        if cr.is_file() and cr.suffix.lower() == ".tex" and cr.is_relative_to(bound):
-                            queue.append((cr, bound)); found = True; break
-                    if found: break
-    return ordered
+    return rds_latex_lib.collect_tex_input_files(tex_files, root=root, exclude_dirs=frozenset())
 
 
 def extract_prose_fingerprint(tex_files: list[Path], root: Path | None = None) -> dict[str, list[str]]:
@@ -477,8 +440,14 @@ def audit_pdf(
                 continue
             w_pg, h_pg = float(page.rect.width), float(page.rect.height)
             t_blks = [b for b in page_data[idx][0] if b["type"] == 0]
-            is_2c = any(b["bbox"][2] < w_pg * 0.55 and (b["bbox"][2] - b["bbox"][0]) <= w_pg * 0.48 for b in t_blks) and any(b["bbox"][0] > w_pg * 0.45 and (b["bbox"][2] - b["bbox"][0]) <= w_pg * 0.48 for b in t_blks)
-            txt_blocks = sorted(t_blks, key=(lambda b: (0 if b["bbox"][0] <= w_pg * 0.45 else 1, round(b["bbox"][1], 1), b["bbox"][0])) if is_2c else (lambda b: (round(b["bbox"][1], 1), b["bbox"][0])))
+            has_left = any(b["bbox"][2] < w_pg * 0.55 and (b["bbox"][2] - b["bbox"][0]) <= w_pg * 0.48 for b in t_blks)
+            has_right = any(b["bbox"][0] > w_pg * 0.45 and (b["bbox"][2] - b["bbox"][0]) <= w_pg * 0.48 for b in t_blks)
+            is_2c = has_left and has_right
+            key_fn = (
+                (lambda b: (0 if b["bbox"][0] <= w_pg * 0.45 else 1, round(b["bbox"][1], 1), b["bbox"][0]))
+                if is_2c else (lambda b: (round(b["bbox"][1], 1), b["bbox"][0]))
+            )
+            txt_blocks = sorted(t_blks, key=key_fn)
             has_body_above = False
             for blk in txt_blocks:
                 y0, y1, lines_txt = blk["bbox"][1], blk["bbox"][3], blk["lines"]
@@ -525,7 +494,8 @@ def audit_pdf(
             # 1) Margin breaches (span-filtered content bboxes; skip running headers/footers inside horizontal margins).
             for blk in blocks:
                 x0, y0, x1, y1 = blk["bbox"]
-                is_running = blk["type"] == 0 and len(blk["text"]) <= 80 and x0 >= margin_pt and x1 <= w - margin_pt and ((y1 <= 60.0 and len(blk["lines"]) <= 1) or y0 >= h - 42.0)
+                in_run_y = (y1 <= 60.0 and len(blk["lines"]) <= 1) or y0 >= h - 42.0
+                is_running = blk["type"] == 0 and len(blk["text"]) <= 80 and x0 >= margin_pt and x1 <= w - margin_pt and in_run_y
                 if not is_running and (x0 < margin_pt or y0 < margin_pt or x1 > w - margin_pt or y1 > h - margin_pt):
                     _add(findings, "error", "MARGIN", pdf_label, ptag, f"{ptag}: block breaches {margin_pt:.0f}pt margin")
                     page_marks.append(("error", "MARGIN", blk["bbox"]))
@@ -534,7 +504,10 @@ def audit_pdf(
             for i, ba in enumerate(blocks):
                 for bb in blocks[i + 1 :]:
                     if _blocks_really_overlap(ba, bb, img_rects):
-                        union = (min(ba["bbox"][0], bb["bbox"][0]), min(ba["bbox"][1], bb["bbox"][1]), max(ba["bbox"][2], bb["bbox"][2]), max(ba["bbox"][3], bb["bbox"][3]))
+                        union = (
+                            min(ba["bbox"][0], bb["bbox"][0]), min(ba["bbox"][1], bb["bbox"][1]),
+                            max(ba["bbox"][2], bb["bbox"][2]), max(ba["bbox"][3], bb["bbox"][3]),
+                        )
                         _add(findings, "error", "OVERLAP", pdf_label, ptag, f"{ptag}: overlapping content boxes")
                         page_marks.append(("error", "OVERLAP", union))
 
@@ -567,9 +540,15 @@ def audit_pdf(
             # 6) Advisory HYPHEN-SPAM on 2-column main-body pages & float tracking for SPREAD-FIGURE-VOID.
             if p_idx < main_pages:
                 t_blks = [b for b in blocks if b["type"] == 0]
-                is_two_col = any(s[2] < w * 0.55 and (s[2] - s[0]) <= w * 0.48 for b in t_blks for s in b["spans"]) and any(s[0] > w * 0.45 and (s[2] - s[0]) <= w * 0.48 for b in t_blks for s in b["spans"])
+                is_two_col = (
+                    any(s[2] < w * 0.55 and (s[2] - s[0]) <= w * 0.48 for b in t_blks for s in b["spans"])
+                    and any(s[0] > w * 0.45 and (s[2] - s[0]) <= w * 0.48 for b in t_blks for s in b["spans"])
+                )
                 if is_two_col:
-                    hyphens = sum(1 for b in t_blks if not (b["bbox"][3] <= 60.0 and len(b["lines"]) <= 1) for ln in b["lines"] if re.search(r"[A-Za-z]-$", ln))
+                    hyphens = sum(
+                        1 for b in t_blks if not (b["bbox"][3] <= 60.0 and len(b["lines"]) <= 1)
+                        for ln in b["lines"] if re.search(r"[A-Za-z]-$", ln)
+                    )
                     if hyphens >= 15:
                         _add(findings, "warning", "HYPHEN-SPAM", pdf_label, ptag, f"{ptag}: {hyphens} line-end hyphens on 2-col body page (>=15); consider microtype/rewrapping")
                 main_has_float.append(bool(img_rects) or any(_FLOAT_CAP_RE.match(b["text"]) for b in t_blks))
@@ -584,7 +563,11 @@ def audit_pdf(
             elif run_start is not None:
                 run_end = idx
                 if run_end - run_start + 1 >= 3:
-                    _add(findings, "warning", "SPREAD-FIGURE-VOID", pdf_label, f"p{run_start}-p{run_end}", f"p{run_start}-p{run_end}: {run_end - run_start + 1} consecutive main-body pages without figures or tables")
+                    span_tag = f"p{run_start}-p{run_end}"
+                    _add(
+                        findings, "warning", "SPREAD-FIGURE-VOID", pdf_label, span_tag,
+                        f"{span_tag}: {run_end - run_start + 1} consecutive main-body pages without figures or tables",
+                    )
                 run_start = None
 
         if render_dir is not None:
@@ -620,25 +603,39 @@ def audit_pdf_hygiene(
     raw = pdf_path.read_bytes()
     findings: list[dict] = []
 
-    if expect_single_page and (n_pages := len(_PDF_PAGE_RE.findall(raw))) > 1:
-        _add(findings, "error", "PDF_MULTIPAGE", pdf_label, "", f"Figure PDF has {n_pages} pages (expected 1); content overflowed its page height")
-
     has_type3 = bool(_PDF_TYPE3_RE.search(raw))
-    meta_author, cjk_prose = "", False
+    meta_author, meta_gen, fitz_cjk_font, cjk_prose = "", "", "", False
+    fitz_pages: int | None = None
     try:
         import fitz  # type: ignore[import-not-found]
         with fitz.open(pdf_path) as doc:
-            meta_author = str((doc.metadata or {}).get("author") or "").strip()
-            if not has_type3:
-                has_type3 = any(f[2] == "Type3" for pg in doc for f in pg.get_fonts(full=True))
+            fitz_pages = len(doc)
+            md = doc.metadata or {}
+            meta_author = str(md.get("author") or "").strip()
+            gen_blob = f"{md.get('creator') or ''} {md.get('producer') or ''}".strip()
+            if mg := _PDF_META_GEN_STR_RE.search(gen_blob):
+                meta_gen = mg.group(0)
+            for pg in doc:
+                for f in pg.get_fonts(full=True):
+                    if f[2] == "Type3":
+                        has_type3 = True
+                    if not fitz_cjk_font and (mc := _PDF_CJK_FONT_STR_RE.search(str(f[3] or ""))):
+                        fitz_cjk_font = mc.group(0)
             if allow_cjk is None and anon:
                 sample = "".join(doc[i].get_text("text") for i in range(min(2, len(doc))))
                 cjk_prose = len(_CJK_TEXT_RE.findall(sample)) >= 10
     except Exception:
         pass
 
+    n_pages = fitz_pages if fitz_pages is not None else len(_PDF_PAGE_RE.findall(raw))
+    if expect_single_page and n_pages > 1:
+        _add(findings, "error", "PDF_MULTIPAGE", pdf_label, "", f"Figure PDF has {n_pages} pages (expected 1); content overflowed its page height")
+
     if has_type3:
-        _add(findings, "error" if (strict or expect_single_page) else "warning", "PDF_TYPE3_FONT", pdf_label, "", "PDF embeds Type 3 bitmap fonts (set pdf.fonttype=42 / embed TrueType or Type 1 fonts)")
+        _add(
+            findings, "error" if (strict or expect_single_page) else "warning", "PDF_TYPE3_FONT", pdf_label, "",
+            "PDF embeds Type 3 bitmap fonts (set pdf.fonttype=42 / embed TrueType or Type 1 fonts)",
+        )
     if m_path := _PDF_PATH_LEAK_RE.search(raw):
         snippet = m_path.group(0)[:48].decode("latin-1", errors="replace")
         _add(findings, "error", "PDF_PATH_LEAK", pdf_label, "", f"PDF binary leaks local filesystem path ({snippet!r}); suppress ptexinfo/metadata")
@@ -646,13 +643,19 @@ def audit_pdf_hygiene(
         if m_gen := _PDF_META_GEN_RE.search(raw):
             tag = m_gen.group(0)[:40].decode("latin-1", errors="replace")
             _add(findings, "error", "PDF_ANON_META", pdf_label, "", f"PDF leaks generator metadata ({tag!r}); scrub PDF Info dictionary")
+        elif meta_gen:
+            _add(findings, "error", "PDF_ANON_META", pdf_label, "", f"PDF leaks generator metadata ({meta_gen!r}); scrub PDF Info dictionary")
         raw_author = m_auth.group(1).decode("latin-1", errors="replace").strip() if (m_auth := _PDF_AUTHOR_RE.search(raw)) else ""
         if (author := meta_author or raw_author) and not re.match(r"(?i)^anonymous\b", author):
             _add(findings, "error", "PDF_ANON_META", pdf_label, "", f"PDF Author metadata is non-anonymous ({author!r}); clear for double-blind submission")
         eff_allow_cjk = bool(allow_cjk) if allow_cjk is not None else cjk_prose
-        if not eff_allow_cjk and (m_cjk := _PDF_CJK_FONT_RE.search(raw)):
-            font_name = m_cjk.group(0).decode("latin-1", errors="replace")
-            _add(findings, "error", "PDF_LOCALE_FONT", pdf_label, "", f"English double-blind PDF embeds OS CJK fallback font {font_name!r} (replace Unicode glyphs or pass --allow-cjk)")
+        if not eff_allow_cjk:
+            font_name = fitz_cjk_font or (m_cjk.group(0).decode("latin-1", errors="replace") if (m_cjk := _PDF_CJK_FONT_RE.search(raw)) else "")
+            if font_name:
+                _add(
+                    findings, "error", "PDF_LOCALE_FONT", pdf_label, "",
+                    f"English double-blind PDF embeds OS CJK fallback font {font_name!r} (replace Unicode glyphs or pass --allow-cjk)",
+                )
     return findings
 
 
@@ -665,33 +668,13 @@ def _is_skipped_rel(path: Path, root: Path) -> bool:
 
 
 def _rank_tex(p: Path) -> tuple[int, str]:
-    s = p.stem.lower()
-    return (0 if s in ("main", "paper", "manuscript") else (1 if s.startswith(("main", "paper", "manuscript")) else 2), p.name.lower())
+    r = rds_latex_lib._root_rank(p.name)
+    return (r[0], r[1])
 
 
 def _read_gate_cfg(root: Path) -> tuple[Path | None, bool, Path | None]:
-    root_res, main_tex, cfg_pdf, cfg_pdf_set = root.resolve(), None, None, False
-    if not (pg_file := root / "paper_gate.json").is_file():
-        return main_tex, cfg_pdf_set, cfg_pdf
-    try:
-        cfg = json.loads(pg_file.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return main_tex, cfg_pdf_set, cfg_pdf
-    if not isinstance(cfg, dict):
-        return main_tex, cfg_pdf_set, cfg_pdf
-    if mt := str(cfg.get("main_tex") or cfg.get("main") or "").strip():
-        try:
-            if (cr := (root / mt).resolve(strict=True)).is_file() and cr.suffix.lower() == ".tex" and cr.is_relative_to(root_res):
-                main_tex = root / mt
-        except OSError:
-            pass
-    if pf := str(cfg.get("pdf") or "").strip():
-        cfg_pdf_set = True
-        try:
-            if (pcr := (root / pf).resolve(strict=True)).is_file() and pcr.suffix.lower() == ".pdf" and pcr.is_relative_to(root_res):
-                cfg_pdf = pcr
-        except OSError:
-            pass
+    main_tex = rds_latex_lib.resolve_cfg_main_tex(root)
+    cfg_pdf_set, cfg_pdf = rds_latex_lib.resolve_cfg_pdf(root)
     return main_tex, cfg_pdf_set, cfg_pdf
 
 
@@ -710,14 +693,15 @@ def _discover_inputs(target: Path, tex_args: list[Path] | None, log_arg: Path | 
                         if d != root: root = d
                         break
             pdf_path = cfg_p if cfg_set else (target.with_suffix(".pdf") if target.with_suffix(".pdf").is_file() else None)
-        log_path = log_arg or (target.with_suffix(".log") if target.with_suffix(".log").is_file() else (pdf_path.with_suffix(".log") if (pdf_path and pdf_path.with_suffix(".log").is_file()) else None))
+        pdf_log = pdf_path.with_suffix(".log") if (pdf_path and pdf_path.with_suffix(".log").is_file()) else None
+        log_path = log_arg or (target.with_suffix(".log") if target.with_suffix(".log").is_file() else pdf_log)
         return root, tex_files, log_path, pdf_path
     root = target
     main_tex, cfg_pdf_set, cfg_pdf = _read_gate_cfg(root)
     if main_tex is None:
-        dc = [p for p in sorted(root.glob("*.tex")) if "\\documentclass" in p.read_text(encoding="utf-8-sig", errors="ignore")[:2000]]
-        pool = [p for p in dc if not p.stem.lower().endswith(("_zh", "-zh"))] or dc
-        main_tex = min(pool, key=_rank_tex) if pool else ((root / "main.tex") if (root / "main.tex").is_file() else None)
+        main_tex = rds_latex_lib.resolve_main_tex(root, include_latex_subdir=True)
+        if not cfg_pdf_set and main_tex is not None and main_tex.parent != root and (main_tex.parent / "paper_gate.json").is_file():
+            _, cfg_pdf_set, cfg_pdf = _read_gate_cfg(main_tex.parent)
     tex_files = tex_args or ([main_tex] if main_tex else [p for p in sorted(root.rglob("*.tex")) if not _is_skipped_rel(p, root)])
     if pdf_arg is not None:
         pdf_path = pdf_arg
@@ -777,7 +761,12 @@ def main(argv: list[str] | None = None) -> int:
     elif pdf_path and pdf_path.is_file():
         render_dir = (args.out_dir or (root / ".gate_cache" / "typeset_preview")) if args.render_annotated else None
         findings.extend(audit_pdf(pdf_path, venue=args.venue, page_limit=args.page_limit, render_dir=render_dir, root=root))
-        findings.extend(audit_pdf_hygiene(pdf_path, venue=args.venue, check_anonymity=(False if args.no_anonymity else None), allow_cjk=(True if args.allow_cjk else None), root=root))
+        findings.extend(
+            audit_pdf_hygiene(
+                pdf_path, venue=args.venue, check_anonymity=(False if args.no_anonymity else None),
+                allow_cjk=(True if args.allow_cjk else None), root=root,
+            )
+        )
     if args.verify_prose is not None:
         for diff in verify_prose(tex_files, args.verify_prose, root=root):
             _add(findings, "error", "PROSE_DRIFT", diff["file"], "", diff["reason"])

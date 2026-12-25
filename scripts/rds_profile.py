@@ -17,6 +17,7 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import rds_exec  # noqa: E402
+import rds_fs_util  # noqa: E402
 from rds_exec import (  # noqa: E402, F401
     DEFAULT_EXEC_TIMEOUT,
     DEFAULT_IDLE_TIMEOUT,
@@ -89,10 +90,8 @@ def _load_profile_file(path: Path | None) -> dict[str, Any]:
 
 
 def _parse_semver(raw: str) -> tuple[int, int, int]:
-    parts = [int(x) for x in str(raw or "").strip().lstrip("vV").split(".")[:3] if x.isdigit()]
-    while len(parts) < 3:
-        parts.append(0)
-    return parts[0], parts[1], parts[2]
+    res = rds_fs_util.parse_semver(raw, strict=False)
+    return res if res is not None else (0, 0, 0)
 
 
 @lru_cache(maxsize=4)
@@ -216,9 +215,7 @@ def auto_upgrade_profile_if_safe(
     raw["rds_version"] = upg["installed_version"]
     payload = json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
     try:
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        tmp.write_text(payload, encoding="utf-8", newline="\n")
-        os.replace(tmp, target)
+        rds_fs_util.atomic_write_text(target, payload, encoding="utf-8", newline="\n")
     except OSError:
         try:
             target.write_text(payload, encoding="utf-8", newline="\n")
@@ -278,15 +275,7 @@ def profile_str(key: str, default: str, *, allow_empty: bool = False) -> str:
 
 
 def _quota_router_mod():
-    here = str(Path(__file__).resolve().parent)
-    if here not in sys.path:
-        sys.path.insert(0, here)
-    try:
-        import quota_router  # noqa: E402
-
-        return quota_router
-    except Exception:
-        return None
+    return rds_fs_util.load_quota_router()
 
 
 def role_model(role_or_model: str, *, skill: str = "") -> str:
@@ -387,14 +376,11 @@ def model_lineage(role_or_model: str, *, skill: str = "") -> str:
 
 
 def codex_executable() -> list[str]:
-    exe = shutil.which("codex") or "codex"
-    if os.name == "nt" and Path(exe).suffix.lower() in {"", ".cmd", ".bat"}:
-        entry = Path(exe).parent / "node_modules/@openai/codex/bin/codex.js"
-        if entry.is_file():
-            local_node = entry.parents[4] / "node.exe"
-            node = str(local_node) if local_node.is_file() else shutil.which("node") or "node"
-            return [node, str(entry)]
-    return [exe]
+    return rds_fs_util.resolve_node_cli(
+        "codex",
+        ("node_modules/@openai/codex/bin/codex.js",),
+        fallback_name=True,
+    ) or ["codex"]
 
 
 def claude_executable() -> list[str]:
@@ -403,21 +389,15 @@ def claude_executable() -> list[str]:
 
 def pi_executable() -> list[str]:
     """Resolve the pi coding-agent CLI directly to [node, cli.js] on Windows to avoid .CMD shim issues."""
-    explicit = os.environ.get("RDS_PI_BIN", "").strip()
-    if explicit:
-        return [explicit]
-    exe = shutil.which("pi") or "pi"
-    if os.name == "nt" and Path(exe).suffix.lower() in {"", ".cmd", ".bat"}:
-        base = Path(exe).parent
-        for rel in (
+    return rds_fs_util.resolve_node_cli(
+        "pi",
+        (
             "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
             "node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
-        ):
-            entry = base / rel
-            if entry.is_file():
-                node = shutil.which("node") or "node"
-                return [node, str(entry)]
-    return [exe]
+        ),
+        env_var="RDS_PI_BIN",
+        fallback_name=True,
+    ) or ["pi"]
 
 
 def is_unmapped_role(model_or_role: str) -> bool:
@@ -643,14 +623,76 @@ def run_agent_exec(
     req_model = (model or "").strip()
     if active == "openai-http" and eff_runner is subprocess.run:
         idle_explicit_http = idle_timeout is not rds_exec.UNSET_IDLE_TIMEOUT
-        http_to = (
-            float(timeout)
-            if (timeout is not None and float(timeout) > 0)
-            else rds_exec.effective_idle_timeout(req_model, idle_timeout, timeout, explicit=idle_explicit_http, effort=effort)
+        cur_http_model = req_model
+        tried_http: set[str] = {cur_http_model.lower()} if cur_http_model else set()
+        qr_http = _quota_router_mod()
+        prof_http = load_profile()
+        has_wall_http = timeout is not None and float(timeout) > 0
+        deadline_http = (time.monotonic() + float(timeout)) if has_wall_http else None
+        http_attempts = 0
+        actual_http = req_model
+        proc_http: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(max(0, int(max_failovers)) + 1):
+            if deadline_http is not None:
+                rem = deadline_http - time.monotonic()
+                if rem <= 0 and http_attempts > 0:
+                    break
+                http_to: float | None = max(0.05, rem)
+            else:
+                http_to = rds_exec.effective_idle_timeout(
+                    cur_http_model, idle_timeout, timeout, explicit=idle_explicit_http, effort=effort
+                )
+            http_attempts += 1
+            proc_http = _run_openai_http(
+                prompt, model=cur_http_model, sandbox=sandbox, out_file=out_file, timeout=http_to
+            )
+            actual_http = str(getattr(proc_http, "actual_model", "") or cur_http_model)
+            if proc_http.returncode == 0 or qr_http is None or attempt >= max_failovers:
+                return _attach_exec_meta(
+                    proc_http, requested_model=req_model, actual_model=actual_http,
+                    attempts=http_attempts, backend=active,
+                )
+            err_http = f"{getattr(proc_http, 'stderr', '') or ''}\n{getattr(proc_http, 'stdout', '') or ''}"
+            if not qr_http.is_rate_limit_error(err_http):
+                return _attach_exec_meta(
+                    proc_http, requested_model=req_model, actual_model=actual_http,
+                    attempts=http_attempts, backend=active,
+                )
+            if actual_http or cur_http_model:
+                qr_http.record_rate_limit(actual_http or cur_http_model, reason=err_http.strip()[:120])
+            if actual_http:
+                tried_http.add(actual_http.lower())
+            if not isinstance(prof_http.get("quota_pools"), dict) or not prof_http["quota_pools"]:
+                return _attach_exec_meta(
+                    proc_http, requested_model=req_model, actual_model=actual_http,
+                    attempts=http_attempts, backend=active,
+                )
+            if deadline_http is not None and (deadline_http - time.monotonic()) <= 0.1:
+                return _attach_exec_meta(
+                    proc_http, requested_model=req_model, actual_model=actual_http,
+                    attempts=http_attempts, backend=active,
+                )
+            tier_http = _infer_failover_tier(actual_http or cur_http_model, sandbox, prof_http)
+            nxt_http = qr_http.select_model(
+                f"auto:{tier_http}", exclude=tried_http, profile=prof_http, allow_network=False
+            ).get("selected")
+            if not nxt_http or nxt_http.lower() in tried_http:
+                return _attach_exec_meta(
+                    proc_http, requested_model=req_model, actual_model=actual_http,
+                    attempts=http_attempts, backend=active,
+                )
+            print(f"[quota-failover] {actual_http or cur_http_model or 'default'} -> {nxt_http} (rate limit/429)", file=sys.stderr)
+            tried_http.add(nxt_http.lower())
+            cur_http_model = nxt_http
+            try:
+                out_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        assert proc_http is not None
+        return _attach_exec_meta(
+            proc_http, requested_model=req_model, actual_model=actual_http,
+            attempts=http_attempts, backend=active,
         )
-        proc = _run_openai_http(prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=http_to)
-        actual_http = str(getattr(proc, "actual_model", "") or req_model)
-        return _attach_exec_meta(proc, requested_model=req_model, actual_model=actual_http, attempts=1, backend=active)
     call_kwargs = dict(run_kwargs)
     if cwd and Path(cwd).is_dir():
         call_kwargs.setdefault("cwd", str(cwd))

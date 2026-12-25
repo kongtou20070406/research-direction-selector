@@ -13,10 +13,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 _BYPASS_RE = re.compile(r"\b(sorry|admit|axiom|native_decide|unsafe|implemented_by|extern|partial)\b")
+_LEAN_CHAR_LIT_RE = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^'\\\n])'")
 
 
 def strip_lean_comments_and_strings(text: str) -> str:
-    """Replace Lean line comments (--), nested block comments (/- ... -/), and string literals with spaces preserving line numbers."""
+    """Replace Lean comments (--, /- ... -/), string literals, and char literals with spaces preserving line numbers."""
     out: list[str] = []
     i, n, depth = 0, len(text), 0
     in_str = False
@@ -52,6 +53,17 @@ def strip_lean_comments_and_strings(text: str) -> str:
             depth = 1
             out.append("  ")
             i += 2
+        elif ch == "'":
+            prev = text[i - 1] if i > 0 else ""
+            if not (prev.isalnum() or prev in ("_", "'")):
+                m_char = _LEAN_CHAR_LIT_RE.match(text, i)
+                if m_char:
+                    span = m_char.end() - i
+                    out.append(" " * span)
+                    i = m_char.end()
+                    continue
+            out.append(ch)
+            i += 1
         elif ch == '"':
             in_str = True
             out.append(" ")
@@ -98,8 +110,73 @@ def verify_lean_file(path: Path, *, mode: str = "solve", run_compiler: bool = Fa
     return {"ok": not errors, "file": str(path), "hits": hits, "errors": errors, "warnings": warnings}
 
 
+def _scope_members(stmts: list[ast.stmt]) -> tuple[dict[str, ast.AST], set[str]]:
+    """Collect direct child definitions and assigned attribute/variable names inside one AST scope."""
+    defs: dict[str, ast.AST] = {}
+    attrs: set[str] = set()
+
+    def _visit(block: list[ast.stmt]) -> None:
+        for node in block:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                defs[node.name] = node
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        attrs.add(tgt.id)
+                    elif isinstance(tgt, ast.Attribute):
+                        attrs.add(tgt.attr)
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name):
+                    attrs.add(node.target.id)
+                elif isinstance(node.target, ast.Attribute):
+                    attrs.add(node.target.attr)
+            elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
+                _visit(getattr(node, "body", []) or [])
+                _visit(getattr(node, "orelse", []) or [])
+                _visit(getattr(node, "finalbody", []) or [])
+                for h in getattr(node, "handlers", []) or []:
+                    _visit(getattr(h, "body", []) or [])
+
+    _visit(stmts)
+    return defs, attrs
+
+
+def _resolve_ast_symbol(tree: ast.Module, sym: str) -> bool:
+    """Resolve dotted symbol paths (e.g. `Class.method`, `Outer.Inner.attr`) across nested AST scopes."""
+    parts = [p for p in sym.split(".") if p]
+    if not parts:
+        return False
+    cur_body: list[ast.stmt] = list(tree.body)
+    cur_node: ast.AST = tree
+    for idx, part in enumerate(parts):
+        defs, attrs = _scope_members(cur_body)
+        is_last = idx == len(parts) - 1
+        if part in defs:
+            cur_node = defs[part]
+            if is_last:
+                return True
+            cur_body = list(getattr(cur_node, "body", []) or [])
+            continue
+        if is_last and part in attrs:
+            return True
+        if is_last and isinstance(cur_node, ast.ClassDef):
+            init_fn = defs.get("__init__")
+            if isinstance(init_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for sub in ast.walk(init_fn):
+                    if (
+                        isinstance(sub, ast.Attribute)
+                        and isinstance(sub.ctx, ast.Store)
+                        and isinstance(sub.value, ast.Name)
+                        and sub.value.id == "self"
+                        and sub.attr == part
+                    ):
+                        return True
+        return False
+    return False
+
+
 def verify_code_refs(refs: list[str], *, root: Path | None = None) -> dict:
-    """Verify `path/to/file.py::Symbol` bindings exist via Python AST."""
+    """Verify `path/to/file.py::Symbol` (including nested `Class.method` paths) exist via Python AST."""
     errors: list[str] = []
     checked: list[str] = []
     for ref in refs:
@@ -118,9 +195,7 @@ def verify_code_refs(refs: list[str], *, root: Path | None = None) -> dict:
         except SyntaxError as exc:
             errors.append(f"SyntaxError in {ref}: {exc}")
             continue
-        names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-        leaf = sym.split(".")[-1]
-        if leaf not in names:
+        if not _resolve_ast_symbol(tree, sym.strip()):
             errors.append(f"Symbol `{sym}` not found in {rel}")
         else:
             checked.append(ref)
