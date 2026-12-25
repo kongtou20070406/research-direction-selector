@@ -380,5 +380,5 @@ def test_v920_minimal_substrate_subtraction() -> None:
         (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"),
     )
     assert m_py and m_mcp
-    assert m_py.group(1) == "9.8.1"
-    assert m_mcp.group(1) == "9.8.1"
+    assert m_py.group(1) == "9.8.2"
+    assert m_mcp.group(1) == "9.8.2"

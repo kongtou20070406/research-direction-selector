@@ -24,7 +24,7 @@ import rds_taste  # noqa: E402
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _WIN_NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 DEFAULT_FALLBACK_MODEL = "stepthesis/step-5"
-READONLY_TOOLS = "read,grep,find,ls"
+READONLY_TOOLS = "read,bash,grep,find,ls"
 WRITE_TOOLS = "read,edit,write,bash,grep,find,ls"
 VALID_CONTEXT_REF_KINDS = ("file", "json_receipt", "patch", "obelisk", "artifact")
 
@@ -326,6 +326,15 @@ def build_worker_prompt(
         f"depth={depth}/{max_depth}, parent_call={parent_call}, workspace={worker['workspace_mode']})\n"
         f"- Budget: tokens_used={used}/{budget if budget > 0 else 'unlimited'}\n"
         f"- Workdir: {worker['workdir']}"
+    )
+
+    parts.append(
+        "## Read-Only Analysis & Historical Recall Tools\n"
+        "- When `bash` is enabled in read-only mode, NEVER create or modify repository files.\n"
+        "- Compute exact statistics / multi-variable correlations on raw JSON/CSV/log files via read-only inline Python "
+        "(`PYTHONDONTWRITEBYTECODE=1` with `-B`) instead of eyeballing raw numbers.\n"
+        f'- Recall prior sessions, decisions, or dead ends via `obelisk --search "<query>" --limit 5 --project-path "{project_root}"` '
+        f'or `rds recall "<query>" --project "{project_root}" --ai`.'
     )
 
     if tombstones:

@@ -514,59 +514,47 @@ def detect_provider_backend(*, home: Path | None = None) -> str:
     return "codex"
 
 
+def is_codex_model(model: str) -> bool:
+    return rds_exec.is_codex_model(model, unmapped_fn=is_unmapped_role)
+
+
+_has_pi_cli, _is_pi_cmd = rds_exec.has_pi_cli, rds_exec.is_pi_cmd
+
+
 def build_codex_exec_cmd(
-    *,
-    cwd: Path,
-    model: str,
-    effort: str = "",
-    sandbox: str = "read-only",
-    out_file: Path,
-    ephemeral: bool = True,
-    backend: str | None = None,
-    pure_reasoning: bool = False,
+    *, cwd: Path, model: str, effort: str = "", sandbox: str = "read-only", out_file: Path,
+    ephemeral: bool = True, backend: str | None = None, pure_reasoning: bool = False, which_fn=None,
 ) -> list[str]:
-    """Build a portable CLI command list for codex/magpie/claude execution."""
+    """Build a portable CLI command list: `codex` for Codex models, `pi` for non-Codex models."""
     active = backend or detect_provider_backend()
     eff_model = (model or "").strip()
+    chosen = eff_model if (eff_model and not is_unmapped_role(eff_model)) else profile_str("default_model", "").strip()
     if active == "claude":
         cmd = [*claude_executable(), "-p", "--output-format", "text"]
-        chosen = eff_model if (eff_model and not is_unmapped_role(eff_model)) else profile_str("default_model", "").strip()
         if chosen:
             cmd += ["--model", chosen]
         if sandbox == "read-only":
-            cmd += ["--tools", ""] if pure_reasoning else ["--tools", "Read,Grep,Glob"]
-        else:
-            cmd += ["--permission-mode", "acceptEdits"]
-        return cmd
-
-    cmd = [*codex_executable(), "exec"]
-    if ephemeral:
-        cmd.append("--ephemeral")
-    cmd += ["--skip-git-repo-check", "-C", str(cwd)]
-    chosen = eff_model if (eff_model and not is_unmapped_role(eff_model)) else profile_str("default_model", "").strip()
+            return [*cmd, "--tools", "" if pure_reasoning else "Read,Grep,Glob"]
+        return [*cmd, "--permission-mode", "acceptEdits"]
+    if active != "openai-http" and chosen and not is_codex_model(chosen) and _has_pi_cli(which_fn=which_fn):
+        pi_exe = [str((which_fn or shutil.which)("pi") or "pi")] if which_fn is not None else pi_executable()
+        return rds_exec.build_pi_exec_cmd(pi_exe, model=chosen, sandbox=sandbox, pure_reasoning=pure_reasoning)
+    cmd = [*codex_executable(), "exec", *(["--ephemeral"] if ephemeral else []), "--skip-git-repo-check", "-C", str(cwd)]
     if chosen:
         cmd += ["-m", chosen]
     if active == "magpie":
         cmd += ["-c", 'model_provider="magpie"']
-    else:
-        custom_prov = profile_str("codex_model_provider", "").strip()
-        if custom_prov:
-            cmd += ["-c", f'model_provider="{custom_prov}"']
+    elif custom_prov := profile_str("codex_model_provider", "").strip():
+        cmd += ["-c", f'model_provider="{custom_prov}"']
     if effort:
         cmd += ["-c", f'model_reasoning_effort="{effort}"']
     if pure_reasoning and sandbox == "read-only":
         cmd += ["--disable", "shell_tool", "--disable", "apps"]
-    cmd += ["-s", sandbox, "-o", str(out_file), "-"]
-    return cmd
+    return [*cmd, "-s", sandbox, "-o", str(out_file), "-"]
 
 
 def _run_openai_http(
-    prompt: str,
-    *,
-    model: str,
-    sandbox: str,
-    out_file: Path,
-    timeout: float | int | None,
+    prompt: str, *, model: str, sandbox: str, out_file: Path, timeout: float | int | None
 ) -> subprocess.CompletedProcess[str]:
     return rds_exec.run_openai_http(
         prompt, model=model, sandbox=sandbox, out_file=out_file, timeout=timeout,
@@ -574,8 +562,7 @@ def _run_openai_http(
     )
 
 
-_swap_cmd_model = rds_exec.swap_cmd_model
-_infer_failover_tier = rds_exec.infer_failover_tier
+_swap_cmd_model, _infer_failover_tier = rds_exec.swap_cmd_model, rds_exec.infer_failover_tier
 
 
 def resolve_colab_hub_dir(override: Path | str | None = None, *, profile: dict[str, Any] | None = None) -> Path:
@@ -734,36 +721,45 @@ def run_agent_exec(
         else:
             eff_to = None if (att_timeout is not None and float(att_timeout) <= 0) else att_timeout
             proc = eff_runner(cur_cmd, input=prompt, timeout=eff_to, **call_kwargs)
-        if active == "claude" and proc.returncode == 0 and not out_file.is_file():
-            stdout_txt = getattr(proc, "stdout", None) or ""
-            if stdout_txt:
+        is_pi = _is_pi_cmd(cur_cmd)
+        if (active == "claude" or is_pi) and proc.returncode == 0 and not out_file.is_file():
+            if stdout_txt := (getattr(proc, "stdout", None) or ""):
                 out_file.parent.mkdir(parents=True, exist_ok=True)
                 out_file.write_text(stdout_txt, encoding="utf-8")
+        eff_backend = "pi" if is_pi else active
+        done = lambda p: _attach_exec_meta(p, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=eff_backend)
         if proc.returncode == 0 or qr is None or attempt >= max_failovers:
-            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
+            return done(proc)
         err_text = f"{getattr(proc, 'stderr', '') or ''}\n{getattr(proc, 'stdout', '') or ''}"
         if not qr.is_rate_limit_error(err_text):
-            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
+            return done(proc)
         if cur_model:
             qr.record_rate_limit(cur_model, reason=err_text.strip()[:120])
         if not isinstance(prof.get("quota_pools"), dict) or not prof["quota_pools"]:
-            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
+            return done(proc)
         if deadline is not None and (deadline - time.monotonic()) <= 0.1:
-            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
+            return done(proc)
         tier = _infer_failover_tier(cur_model, sandbox, prof)
         nxt = qr.select_model(f"auto:{tier}", exclude=tried, profile=prof, allow_network=False).get("selected")
         if not nxt or nxt.lower() in tried or (deadline is not None and (deadline - time.monotonic()) <= 0.1):
-            return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
+            return done(proc)
         print(f"[quota-failover] {cur_model or 'default'} -> {nxt} (rate limit/429)", file=sys.stderr)
         tried.add(nxt.lower())
+        prev_is_codex = is_codex_model(cur_model)
         cur_model = nxt
-        cur_cmd = _swap_cmd_model(cur_cmd, nxt)
+        if (use_watchdog or is_pi) and prev_is_codex != is_codex_model(nxt):
+            cur_cmd = build_codex_exec_cmd(
+                cwd=cwd, model=nxt, effort=effort, sandbox=sandbox, out_file=out_file,
+                ephemeral=True, backend=active, pure_reasoning=("--no-tools" in cur_cmd),
+            )
+        else:
+            cur_cmd = _swap_cmd_model(cur_cmd, nxt)
         try:
             out_file.unlink(missing_ok=True)
         except OSError:
             pass
     assert proc is not None
-    return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=active)
+    return _attach_exec_meta(proc, requested_model=req_model, actual_model=last_executed_model, attempts=executed_attempts, backend=("pi" if _is_pi_cmd(cur_cmd) else active))
 
 
 def __getattr__(name: str) -> Any:

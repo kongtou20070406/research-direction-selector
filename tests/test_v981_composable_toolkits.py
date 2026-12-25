@@ -313,4 +313,4 @@ def test_systems_subroute_isolation_and_v981_doc_budgets() -> None:
 
     m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
     m_mcp = re.search(r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"', (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"))
-    assert m_py and m_mcp and m_py.group(1) == "9.8.1" and m_mcp.group(1) == "9.8.1"
+    assert m_py and m_mcp and m_py.group(1) == "9.8.2" and m_mcp.group(1) == "9.8.2"

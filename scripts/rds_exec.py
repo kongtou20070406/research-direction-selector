@@ -371,6 +371,57 @@ def run_openai_http(
         return proc
 
 
+_NON_CODEX_BARE_PREFIXES = (
+    "step-", "grok-", "kimi-", "glm-", "deepseek-", "claude-", "gemini-",
+    "qwen", "minimax", "composer-", "mimo-", "hy4", "llama", "mistral",
+)
+
+
+def is_codex_model(model: str, *, unmapped_fn: Callable[[str], bool] | None = None) -> bool:
+    """Return True when `model` belongs to the OpenAI/Codex family (only these run on `codex`)."""
+    raw = (model or "").strip().lower()
+    if not raw or (unmapped_fn is not None and unmapped_fn(model)):
+        return True
+    if "/" in raw:
+        return raw.split("/", 1)[0] in ("codex", "openai", "chatgpt")
+    tail = raw.split(":", 1)[0]
+    if tail.startswith(("gpt-", "o1", "o3", "o4", "codex")):
+        return True
+    return not tail.startswith(_NON_CODEX_BARE_PREFIXES)
+
+
+def has_pi_cli(*, which_fn=None) -> bool:
+    """Detect local `pi` CLI while keeping pytest isolated unless `which_fn` or `RDS_PI_BIN` is set."""
+    explicit = os.environ.get("RDS_PI_BIN", "").strip()
+    if explicit:
+        return Path(explicit).is_file() or bool((which_fn or shutil.which)(explicit))
+    if which_fn is not None:
+        return bool(which_fn("pi"))
+    if "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules:
+        return False
+    return bool(shutil.which("pi"))
+
+
+def is_pi_cmd(cmd: list[str] | tuple[str, ...]) -> bool:
+    head = " ".join(str(x).lower() for x in cmd[:3])
+    if "pi-coding-agent" in head:
+        return True
+    if cmd and Path(str(cmd[0])).stem.lower() == "pi":
+        return True
+    return "--mode" in cmd and "text" in cmd and ("--tools" in cmd or "--no-tools" in cmd)
+
+
+def build_pi_exec_cmd(
+    pi_exe: list[str], *, model: str, sandbox: str = "read-only", pure_reasoning: bool = False
+) -> list[str]:
+    cmd = [*pi_exe, "-p", "--mode", "text", "--no-extensions", "--no-session", "--model", model]
+    if pure_reasoning and sandbox == "read-only":
+        return [*cmd, "--no-tools"]
+    if sandbox == "read-only":
+        return [*cmd, "--tools", "read,bash,grep,find,ls"]
+    return [*cmd, "--tools", "read,edit,write,bash,grep,find,ls"]
+
+
 def swap_cmd_model(cmd: list[str], new_model: str) -> list[str]:
     out = list(cmd)
     for flag in ("-m", "--model"):
