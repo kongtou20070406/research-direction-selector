@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import json
+import math
 import os
 import signal
 import socket
@@ -613,6 +614,52 @@ def _write_terminal_locked(
     _atomic_write_json(meta_path, meta)
     _atomic_write_json(run_dir / STATE_FILE, new_state)
     return new_state, meta
+
+
+DEFAULT_PROOFLINE_MIN_GATE_MIN = 15.0
+
+
+def _validate_proofline_inputs(
+    proofline_ratio: float | None,
+    est_total_min: float | None,
+) -> tuple[float | None, float | None]:
+    pr_val: float | None = None
+    if proofline_ratio is not None:
+        pr_val = float(proofline_ratio)
+        if not math.isfinite(pr_val) or pr_val <= 0.0:
+            raise FsmError("SEAL_INTEGRITY_FAILED", f"proofline_ratio must be finite and > 0, got {proofline_ratio!r}")
+    et_val: float | None = None
+    if est_total_min is not None:
+        et_val = float(est_total_min)
+        if not math.isfinite(et_val) or et_val < 0.0:
+            raise FsmError("SEAL_INTEGRITY_FAILED", f"est_total_min must be finite and >= 0, got {est_total_min!r}")
+    return pr_val, et_val
+
+
+def _build_seal_advisories(
+    *,
+    pr_val: float | None,
+    et_val: float | None,
+    shortcut_ok: bool | None,
+    strict: bool,
+    overridden: bool,
+) -> list[dict[str, Any]]:
+    advisories: list[dict[str, Any]] = []
+    if pr_val is not None and pr_val > 3.0:
+        advisories.append({"code": "PROOFLINE_RATIO_HIGH", "message": f"proofline_ratio={pr_val} > 3.0", "overridden": overridden})
+    elif pr_val is None and ((et_val is not None and et_val >= DEFAULT_PROOFLINE_MIN_GATE_MIN) or (strict and et_val is None)):
+        dur_lbl = f"{et_val:g}m" if et_val is not None else "unspecified"
+        advisories.append({
+            "code": "PROOFLINE_RATIO_MISSING",
+            "message": (
+                f"proofline_ratio is missing (est_total_min={dur_lbl}); "
+                "run 0-GPU `proofline` / `rds efficiency` first, pass --est-total-min <15 for short runs, or pass --override"
+            ),
+            "overridden": overridden,
+        })
+    if shortcut_ok is False:
+        advisories.append({"code": "SHORTCUT_PROBE_FAILED", "message": "shortcut_ok is False", "overridden": overridden})
+    return advisories
 
 
 def _term_res(

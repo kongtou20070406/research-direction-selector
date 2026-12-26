@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -403,6 +404,7 @@ def seal_run_spec(
     command: str = "",
     repo_root: Path | None = None,
     proofline_ratio: float | None = None,
+    est_total_min: float | None = None,
     eval_files: list[Path] | None = None,
     goal_link: str = "",
     intent: str = "ceiling_lift",
@@ -417,6 +419,16 @@ def seal_run_spec(
     eff_intent = (intent or "ceiling_lift").strip().lower()
     if eff_intent not in VALID_RUN_INTENTS:
         raise ValueError(f"invalid intent {intent!r}; expected one of {VALID_RUN_INTENTS}")
+    if proofline_ratio is not None:
+        pr_val = float(proofline_ratio)
+        if not math.isfinite(pr_val) or pr_val <= 0.0:
+            raise ValueError(f"proofline_ratio must be a finite positive number, got {proofline_ratio!r}")
+        proofline_ratio = pr_val
+    if est_total_min is not None:
+        et_val = float(est_total_min)
+        if not math.isfinite(et_val) or et_val < 0.0:
+            raise ValueError(f"est_total_min must be a finite non-negative number, got {est_total_min!r}")
+        est_total_min = et_val
     eff_stage = _cal.normalize_eval_stage(stage)
     eff_degraded_from = str(degraded_from or "").strip()
     spec_path = out_dir / "run_spec.sealed.json"
@@ -446,6 +458,8 @@ def seal_run_spec(
         payload["degraded_from"] = eff_degraded_from
     if eff_stage:
         payload["stage"] = eff_stage
+    if est_total_min is not None:
+        payload["est_total_min"] = est_total_min
     blob = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
     out_dir.mkdir(parents=True, exist_ok=True)

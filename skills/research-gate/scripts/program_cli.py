@@ -413,6 +413,7 @@ def run_cli(prog_mod: Any, argv: list[str] | None = None) -> int:
         ("--command", {"default": ""}),
         ("--repo-root", {"type": Path, "default": None}),
         ("--proofline-ratio", {"type": float, "default": None}),
+        ("--est-total-min", {"type": float, "default": None, "help": "Estimated run duration in minutes (triggers Proofline preflight at >=15m)"}),
         ("--eval-file", {"action": "append", "type": Path, "default": [], "help": "Evaluation script(s) hashed into sealed eval_hash"}),
         ("--goal-link", {"default": "", "help": "GOAL.md criterion/clause this run directly advances"}),
         ("--intent", {"choices": prog_mod.VALID_RUN_INTENTS, "default": "ceiling_lift", "help": "Run intent: ceiling_lift, diagnostic, or defensive_fix"}),
@@ -467,7 +468,7 @@ def run_cli(prog_mod: Any, argv: list[str] | None = None) -> int:
         res = prog_mod.seal_run_spec(
             args.out_dir, run_id=args.run_id, proposition=args.proposition, pass_line=args.pass_line,
             falsify_line=args.falsify_line, command=args.command, repo_root=args.repo_root,
-            proofline_ratio=args.proofline_ratio, eval_files=args.eval_file or None,
+            proofline_ratio=args.proofline_ratio, est_total_min=args.est_total_min, eval_files=args.eval_file or None,
             goal_link=args.goal_link, intent=args.intent, expected_lift=args.expected_lift,
             degraded_from=args.degraded_from, stage=args.stage,
         )
