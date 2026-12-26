@@ -24,6 +24,7 @@ def _seal_kw(a: argparse.Namespace) -> dict[str, Any]:
         "stage": a.stage,
         "degraded_from": a.degraded_from,
         "proofline_ratio": a.proofline_ratio,
+        "est_total_min": a.est_total_min,
         "shortcut_ok": None if a.shortcut_ok is None else (a.shortcut_ok == "true"),
         "overrides": a.override,
         "strict": a.strict,
@@ -60,6 +61,7 @@ def build_parser(*, valid_intents: tuple[str, ...], default_ttl_sec: int) -> arg
             p.add_argument("--stage", default="")
             p.add_argument("--degraded-from", default="")
             p.add_argument("--proofline-ratio", type=float, default=None)
+            p.add_argument("--est-total-min", type=float, default=None)
             p.add_argument("--shortcut-ok", choices=("true", "false"), default=None)
             p.add_argument("--override", action="append", default=[])
             p.add_argument("--strict", action="store_true")
@@ -136,4 +138,8 @@ def run_cli(fsm: Any, argv: list[str] | None = None) -> int:
         extra = f" ({res['terminal_status']})" if res.get("terminal_status") else ""
         err = f" — {res['error']}" if res.get("error") else ""
         print(f"RUN FSM [{tag}] {st_lbl}{extra}{err}")
+        for adv in res.get("advisories") or []:
+            if isinstance(adv, dict) and adv.get("message"):
+                ov = " (overridden)" if adv.get("overridden") else ""
+                print(f"  ADVISORY [{adv.get('code') or 'WARN'}]{ov}: {adv['message']}")
     return 0 if res.get("ok") else (int(res["rc"]) if res.get("rc") else 1)

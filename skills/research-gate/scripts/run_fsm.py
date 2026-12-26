@@ -20,6 +20,7 @@ import run_fsm_cli  # noqa: E402
 from run_fsm_leases import (  # noqa: E402
     DEFAULT_LOCK_STALE_SEC,
     DEFAULT_LOCK_TIMEOUT_SEC,
+    DEFAULT_PROOFLINE_MIN_GATE_MIN,
     DEFAULT_TTL_SEC,
     LOCK_FILE,
     META_FILE,
@@ -32,6 +33,7 @@ from run_fsm_leases import (  # noqa: E402
     _WIN_NO_WINDOW,
     _acquire_lease,
     _atomic_write_json,
+    _build_seal_advisories,
     _classify_terminal,
     _file_lock,
     _has_valid_exit_receipt,
@@ -43,6 +45,7 @@ from run_fsm_leases import (  # noqa: E402
     _lease_ttl_expired,
     _local_pid_alive,
     _make_state,
+    _validate_proofline_inputs,
     _mutate_leases,
     _now_ts,
     _parse_ts,
@@ -116,18 +119,15 @@ def seal_run(
     run_dir: Path | str, *, proposition: str, pass_line: str, falsify_line: str, command: str = "",
     eval_files: list[Path | str] | None = None, repo_root: Path | str | None = None, goal_link: str = "",
     intent: str = "ceiling_lift", stage: str = "", degraded_from: str = "",
-    proofline_ratio: float | None = None, shortcut_ok: bool | None = None,
+    proofline_ratio: float | None = None, est_total_min: float | None = None, shortcut_ok: bool | None = None,
     overrides: list[str] | str | None = None, force: bool = False, strict: bool = False,
     run_id: str = "", expected_lift: str = "",
 ) -> dict[str, Any]:
     rdir = Path(run_dir).expanduser().resolve()
     try:
+        pr_val, et_val = _validate_proofline_inputs(proofline_ratio, est_total_min)
         clean_ov = _clean_overrides(overrides)
-        advisories: list[dict[str, Any]] = []
-        if proofline_ratio is not None and float(proofline_ratio) > 3.0:
-            advisories.append({"code": "PROOFLINE_RATIO_HIGH", "message": f"proofline_ratio={proofline_ratio} > 3.0", "overridden": bool(clean_ov)})
-        if shortcut_ok is False:
-            advisories.append({"code": "SHORTCUT_PROBE_FAILED", "message": "shortcut_ok is False", "overridden": bool(clean_ov)})
+        advisories = _build_seal_advisories(pr_val=pr_val, et_val=et_val, shortcut_ok=shortcut_ok, strict=strict, overridden=bool(clean_ov))
         if strict and advisories and not clean_ov:
             msgs = [a["message"] for a in advisories]
             raise FsmError("STRICT_ADVISORY_BLOCK", "strict mode blocked soft advisories: " + "; ".join(msgs), errors=msgs)
@@ -143,7 +143,7 @@ def seal_run(
             try:
                 sealed = program.seal_run_spec(
                     rdir, run_id=rid, proposition=proposition, pass_line=pass_line, falsify_line=falsify_line,
-                    command=command, repo_root=eff_root, proofline_ratio=proofline_ratio,
+                    command=command, repo_root=eff_root, proofline_ratio=pr_val, est_total_min=et_val,
                     eval_files=[Path(p) for p in eval_files] if eval_files else None,
                     goal_link=goal_link, intent=intent, expected_lift=expected_lift,
                     degraded_from=degraded_from, stage=stage, force=force,
