@@ -412,13 +412,18 @@ def dispatch_worker(
     elif sandbox == "read-only":
         browse_rule = (
             "Execution discipline (read-only analysis): NEVER create or modify any repository file. "
+            "On Windows, bash/sh is POSIX (Git Bash): ALWAYS use `2>/dev/null` (NEVER write `2>nul` or `>nul`, "
+            "which creates a literal `nul` file in the repo and fails verification). "
             "If raw JSON/CSV/log files are large, run read-only inline Python (`PYTHONDONTWRITEBYTECODE=1` with `-B`) "
             "via shell/bash to compute exact statistics and multi-variable correlations rather than guessing. "
             f'To recall prior sessions, decisions, or dead ends, you may run `obelisk --search "<query>" --limit 5 --project-path "{repo}"` '
             "via shell/bash when `obelisk` is installed. Otherwise keep repo inspection batched and concise.\n\n"
         )
     else:
-        browse_rule = ""
+        browse_rule = (
+            "Execution discipline (workspace-write): On Windows, bash/sh is POSIX (Git Bash) — ALWAYS use `2>/dev/null` "
+            "(NEVER write `2>nul` or `>nul`, which creates a literal `nul` file in the repo and fails scope verification).\n\n"
+        )
     full_prompt = (f"{taste}\n\n" if taste else "") + browse_rule + prompt
     if packed_ctx:
         full_prompt += f"\n\n--- INLINED CONTEXT ---\n{packed_ctx}\n--- END CONTEXT ---"
@@ -449,7 +454,7 @@ def dispatch_worker(
         )
         win_kw = {"creationflags": rds_fs_util.WIN_NO_WINDOW} if os.name == "nt" else {}
         actual_model = eff_model
-        actual_backend = backend
+        actual_backend = "pi" if rds_profile._is_pi_cmd(cmd) else backend
         try:
             proc = rds_profile.run_agent_exec(
                 cmd, prompt=full_prompt, cwd=run_cwd, model=eff_model, effort=effort, sandbox=sandbox,

@@ -331,6 +331,8 @@ def build_worker_prompt(
     parts.append(
         "## Read-Only Analysis & Historical Recall Tools\n"
         "- When `bash` is enabled in read-only mode, NEVER create or modify repository files.\n"
+        "- On Windows, `bash`/`sh` is POSIX (Git Bash): ALWAYS use `2>/dev/null` (NEVER write `2>nul` or `>nul`, "
+        "which creates a literal `nul` file in the repo).\n"
         "- Compute exact statistics / multi-variable correlations on raw JSON/CSV/log files via read-only inline Python "
         "(`PYTHONDONTWRITEBYTECODE=1` with `-B`) instead of eyeballing raw numbers.\n"
         f'- Recall prior sessions, decisions, or dead ends via `obelisk --search "<query>" --limit 5 --project-path "{project_root}"` '
@@ -489,10 +491,17 @@ def spawn_supervisor(
         argv.append("--write")
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     kw: dict[str, Any] = {"stdin": subprocess.DEVNULL, "close_fds": True, "shell": False, "env": env}
+    win_breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
     if os.name == "nt":
-        kw["creationflags"] = _WIN_NO_WINDOW | _WIN_NEW_GROUP
+        kw["creationflags"] = _WIN_NO_WINDOW | _WIN_NEW_GROUP | win_breakaway
     else:
         kw["start_new_session"] = True
     with log_path.open("a", encoding="utf-8") as log_fh:
-        proc = subprocess.Popen(argv, stdout=log_fh, stderr=log_fh, **kw)
+        try:
+            proc = subprocess.Popen(argv, stdout=log_fh, stderr=log_fh, **kw)
+        except OSError:
+            if os.name != "nt" or not (int(kw.get("creationflags", 0)) & win_breakaway):
+                raise
+            kw["creationflags"] = _WIN_NO_WINDOW | _WIN_NEW_GROUP
+            proc = subprocess.Popen(argv, stdout=log_fh, stderr=log_fh, **kw)
     return int(proc.pid)
