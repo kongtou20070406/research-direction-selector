@@ -88,7 +88,7 @@ def _try_recover_stale_lock(lock_path: Path, stale_sec: float) -> bool:
     return _gate_recover_stale_lock(lock_path, stale_sec, host=_HOST)
 
 
-def _program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 1.5):
+def _program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 5.0):
     return _gate_program_lock(path, stale_sec=stale_sec, wait_sec=wait_sec, host=_HOST)
 
 

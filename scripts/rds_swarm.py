@@ -253,6 +253,8 @@ def swarm_add(
         eff_harness = req_harness or str(sw.get("default_harness") or "pi")
         explicit_m = (model or "").strip()
         sw_def_m = "" if str(sw.get("default_model") or "").strip().lower() in ("", "auto") else str(sw["default_model"]).strip()
+        if not req_harness and eff_harness == "pi" and explicit_m and rds_harness.infer_harness_for_model(explicit_m)[0] == "codex":
+            eff_harness = "codex"
         if eff_harness == "auto" and count > 1:
             # Lock homogeneous multi-branch (n > 1) A/B batches onto ONE (harness, model) pair to avoid confounding.
             sel = rds_harness.select_harness("auto", role=prefix, write_enabled=bool(write), model=explicit_m)

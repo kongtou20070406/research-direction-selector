@@ -310,14 +310,19 @@ def scan_freshness(
 
     newer_picked = _select_diverse_newer(artifacts, ref_ts + lag_sec, max_newer) if (ref_ts > 0.0 and newest_ts > ref_ts + lag_sec) else []
     kb_lag: list[str] = []
+    active_kb_lag: list[str] = []
     primary_kb = next((e["kb_path"] for e in shared if e["is_primary"] and e.get("kb_path")), None)
     if primary_kb is not None:
         pkb_ts = primary_kb.stat().st_mtime
         for ent in shared:
             skp = ent.get("kb_path")
             if not ent["is_primary"] and isinstance(skp, Path) and skp.is_file():
-                if skp.stat().st_mtime - pkb_ts >= lag_sec:
-                    kb_lag.append(f"{skp.name}({_fmt_ts(skp.stat().st_mtime)}) > {primary_kb.name}({_fmt_ts(pkb_ts)})")
+                skp_ts = skp.stat().st_mtime
+                if skp_ts - pkb_ts >= lag_sec:
+                    msg = f"{skp.name}({_fmt_ts(skp_ts)}) > {primary_kb.name}({_fmt_ts(pkb_ts)})"
+                    kb_lag.append(msg)
+                    if ref_ts <= 0.0 or skp_ts > ref_ts + lag_sec:
+                        active_kb_lag.append(msg)
     vault, _ = _vault_data_dir(prof)
     hub_stale = False
     hub_mtime_str = ""
@@ -329,17 +334,18 @@ def scan_freshness(
             if newest_ts > 0.0 and (newest_ts - hts) >= lag_sec:
                 hub_stale = True
 
-    is_stale = bool(newer_picked) or bool(kb_lag)
+    is_stale = bool(newer_picked) or bool(active_kb_lag)
     max_lag_h = max((x["lag_hours"] for x in stale_ledgers), default=0.0)
     ref_lag_h = round((newest_ts - ref_ts) / 3600.0, 1) if (ref_ts > 0.0 and newest_ts > ref_ts) else 0.0
 
     summary_line = ""
     if is_stale:
-        head = f"{ref_name}({_fmt_ts(ref_ts)}) 落后 {ref_lag_h:.1f}h" if ref_name else "顶层台账滞后"
         top_refs = ", ".join(f"{Path(it['path']).name}({it['mtime_str']})" for it in newer_picked[:4])
-        if not top_refs and kb_lag:
-            top_refs = "; ".join(kb_lag[:2])
-        summary_line = f"{head}；先核更新一手产物: {top_refs}"
+        if top_refs:
+            head = f"{ref_name}({_fmt_ts(ref_ts)}) 落后 {ref_lag_h:.1f}h" if ref_name else "顶层台账滞后"
+            summary_line = f"{head}；先核更新一手产物: {top_refs}"
+        elif active_kb_lag:
+            summary_line = f"子线知识库未并回主线: {'; '.join(active_kb_lag[:2])}"
 
     return {
         "stale": is_stale,

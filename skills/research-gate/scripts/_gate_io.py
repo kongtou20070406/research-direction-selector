@@ -186,7 +186,7 @@ def try_recover_stale_lock(lock_path: Path, stale_sec: float, *, host: str = _HO
 
 
 @contextlib.contextmanager
-def program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 1.5, host: str = _HOST):
+def program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 5.0, host: str = _HOST):
     """Acquire an exclusive atomic lockfile beside ``path`` with stale-lock recovery."""
     lock_path = path.with_name(f".{path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,7 +205,7 @@ def program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 1.5, 
             finally:
                 os.close(fd)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             if try_recover_stale_lock(lock_path, stale_sec, host=host):
                 continue
             if time.monotonic() >= deadline:
@@ -215,9 +215,15 @@ def program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 1.5, 
         yield
     finally:
         if my_id is not None:
-            try:
-                cur_st = os.lstat(lock_path)
-                if (cur_st.st_dev, cur_st.st_ino) == my_id and lock_path.read_bytes() == blob:
-                    os.unlink(lock_path)
-            except OSError:
-                pass
+            for attempt in range(8):
+                try:
+                    cur_st = os.lstat(lock_path)
+                    if (cur_st.st_dev, cur_st.st_ino) == my_id and lock_path.read_bytes() == blob:
+                        os.unlink(lock_path)
+                    break
+                except PermissionError:
+                    if attempt == 7:
+                        break
+                    time.sleep(0.01)
+                except OSError:
+                    break
