@@ -83,10 +83,13 @@ def test_dispatch_pi_timeout_logs_pi_transport_and_injects_posix_null_guard(tmp_
     subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
     cache_dir = tmp_path / "cache"
+    fake_pi = tmp_path / "pi"
+    fake_pi.write_text("#!/bin/sh\n", encoding="utf-8")
     monkeypatch.setenv("RDS_QUOTA_CACHE_DIR", str(cache_dir))
-    monkeypatch.setenv("RDS_PI_BIN", "pi")
+    monkeypatch.setenv("RDS_PI_BIN", str(fake_pi))
     monkeypatch.setattr(rds_profile, "detect_provider_backend", lambda: "magpie")
-    monkeypatch.setattr(rds_profile, "pi_executable", lambda: ["pi"])
+    monkeypatch.setattr(rds_profile, "_has_pi_cli", lambda **kw: True)
+    monkeypatch.setattr(rds_profile, "pi_executable", lambda: [str(fake_pi)])
 
     captured_prompts: list[str] = []
 
