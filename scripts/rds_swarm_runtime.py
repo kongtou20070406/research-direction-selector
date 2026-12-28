@@ -468,6 +468,10 @@ def build_resume_prompt(
     return "\n\n".join(parts) + "\n"
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def spawn_supervisor(
     *,
     db_path: Path,
@@ -492,7 +496,8 @@ def spawn_supervisor(
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     kw: dict[str, Any] = {"stdin": subprocess.DEVNULL, "close_fds": True, "shell": False, "env": env}
     win_breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-    if os.name == "nt":
+    is_win = _is_windows()
+    if is_win:
         kw["creationflags"] = _WIN_NO_WINDOW | _WIN_NEW_GROUP | win_breakaway
     else:
         kw["start_new_session"] = True
@@ -500,7 +505,7 @@ def spawn_supervisor(
         try:
             proc = subprocess.Popen(argv, stdout=log_fh, stderr=log_fh, **kw)
         except OSError:
-            if os.name != "nt" or not (int(kw.get("creationflags", 0)) & win_breakaway):
+            if not is_win or not (int(kw.get("creationflags", 0)) & win_breakaway):
                 raise
             kw["creationflags"] = _WIN_NO_WINDOW | _WIN_NEW_GROUP
             proc = subprocess.Popen(argv, stdout=log_fh, stderr=log_fh, **kw)

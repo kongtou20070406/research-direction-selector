@@ -203,19 +203,18 @@ def test_swarm_routes_codex_model_out_of_default_pi_harness(tmp_path: Path) -> N
 
 
 def test_spawn_supervisor_uses_windows_breakaway_with_fallback_and_prompt_guard(tmp_path: Path, monkeypatch) -> None:
-    calls: list[int] = []
+    calls: list[dict] = []
 
     class _DummyProc:
         pid = 4242
 
     def _fake_popen(argv, **kw):
-        flags = int(kw.get("creationflags", 0))
-        calls.append(flags)
-        if len(calls) == 1:
+        calls.append(dict(kw))
+        if len(calls) == 1 and "creationflags" in kw:
             raise PermissionError("job forbids breakaway")
         return _DummyProc()
 
-    monkeypatch.setattr(rt.os, "name", "nt", raising=False)
+    monkeypatch.setattr(rt, "_is_windows", lambda: True)
     with mock.patch.object(rt.subprocess, "Popen", side_effect=_fake_popen):
         pid = rt.spawn_supervisor(
             db_path=tmp_path / "swarm.db",
@@ -227,8 +226,22 @@ def test_spawn_supervisor_uses_windows_breakaway_with_fallback_and_prompt_guard(
     assert pid == 4242
     win_breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
     assert len(calls) == 2
-    assert bool(calls[0] & win_breakaway) is True
-    assert bool(calls[1] & win_breakaway) is False
+    assert bool(int(calls[0]["creationflags"]) & win_breakaway) is True
+    assert bool(int(calls[1]["creationflags"]) & win_breakaway) is False
+
+    # POSIX branch uses start_new_session=True without touching global os.name
+    calls.clear()
+    monkeypatch.setattr(rt, "_is_windows", lambda: False)
+    with mock.patch.object(rt.subprocess, "Popen", side_effect=_fake_popen):
+        pid_posix = rt.spawn_supervisor(
+            db_path=tmp_path / "swarm.db",
+            swarm_id="sw_1",
+            worker_name="w2",
+            launch_id="l2",
+            log_path=tmp_path / "logs" / "w2.log",
+        )
+    assert pid_posix == 4242 and len(calls) == 1
+    assert calls[0].get("start_new_session") is True and "creationflags" not in calls[0]
 
     prompt = rt.build_worker_prompt(
         swarm={"swarm_id": "s1", "title": "T", "project_root": str(tmp_path), "default_max_depth": 3, "default_harness": "pi"},
