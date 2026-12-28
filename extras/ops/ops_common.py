@@ -197,7 +197,12 @@ def _probe_proofline_module(mod) -> bool:
     try:
         has_presets = hasattr(mod, "GPU_PRESETS")
         has_parse = hasattr(mod, "parse_device_spec")
-        return bool(has_presets or has_parse)
+        if not (has_presets or has_parse):
+            return False
+        # Exercise lazy C++/_native export resolution so stale compiled extensions fail closed.
+        for attr in ("diagnose", "workload_from_module"):
+            getattr(mod, attr, None)
+        return True
     except (ImportError, OSError, RuntimeError):
         return False
 

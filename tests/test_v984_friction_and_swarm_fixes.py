@@ -252,3 +252,24 @@ def test_spawn_supervisor_uses_windows_breakaway_with_fallback_and_prompt_guard(
         a2a_messages=[],
     )
     assert "2>/dev/null" in prompt and "2>nul" in prompt
+
+
+def test_probe_proofline_module_fails_closed_when_lazy_native_export_broken() -> None:
+    ops_dir = ROOT / "extras" / "ops"
+    if str(ops_dir) not in sys.path:
+        sys.path.insert(0, str(ops_dir))
+    import ops_common  # noqa: E402
+
+    class _StaleNativeMod:
+        GPU_PRESETS = {"A100": {}}
+
+        def __getattr__(self, name: str):
+            if name in ("diagnose", "workload_from_module"):
+                raise ModuleNotFoundError("No module named 'proofline._native.constraints'")
+            raise AttributeError(name)
+
+    class _MinimalMockMod:
+        GPU_PRESETS = {"A100": {}}
+
+    assert ops_common._probe_proofline_module(_StaleNativeMod()) is False
+    assert ops_common._probe_proofline_module(_MinimalMockMod()) is True
