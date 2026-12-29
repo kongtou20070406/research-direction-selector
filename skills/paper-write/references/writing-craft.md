@@ -14,7 +14,7 @@ Insight-led papers for zero-background readers. **Every claim must be supported;
 - **L5->L1 Generative Rhythm**: `L5` 4-Beat Funnel -> `L4` Insight Loop -> `L3` Entity Bridge + Concrete Closure (cut bare `This/It`, `Moreover,` stacks, hollow endings) -> `L2` Crisp `<=16w` Anchor + Burstiness (break 20–34w runs & `, demonstrating` tails) -> `L1` Concrete Subject + Active Verb (cut nominalization/passive stacks & `facilitates/leverages`).
 - **Evidence-calibrated force**: Tension via constraints/counterexamples (no blog/lab logs, reveals, Q&A `<=1`, 20-num/100w readbacks). `HoloCadence-1D` is advisory (never chase scores).
 - Plain verbs & field terms; cut jargon, antitheses, uncited `"commonly assumed"` claims. When a verified fact has a non-obvious consequence, state it explicitly and give the inference that licenses it.
-- **Readable technical exposition**: Plain prose before equations; define symbols at first use; version pins/code tokens in setup.
+- **Readable technical exposition**: Follow zero-forward-ref order (*Phenomenon -> Minimal Object -> Intuition -> Single-Claim Theorem -> Counterexample/Proof Sketch -> Numerics*); split 3+ part checklist theorems, define symbols at first use, and ban internal code/run codenames from prose.
 
 ## 3. Venues, Caliper & 3-Layer Abstraction
 

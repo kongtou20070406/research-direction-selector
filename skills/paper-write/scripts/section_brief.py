@@ -9,7 +9,7 @@ from typing import Any
 sys.dont_write_bytecode = True
 _REPO_SCRIPTS = str(Path(__file__).resolve().parents[3] / "scripts")
 if _REPO_SCRIPTS not in sys.path: sys.path.insert(0, _REPO_SCRIPTS)
-import rds_paper_front_read  # noqa: E402
+import rds_paper_front_read, rds_paper_theory_ml  # noqa: E402
 
 _EXPERIENCE_CONTRACT = (
     "L5->L1 Generative Rhythm & Experience: L5 4-Beat Funnel -> L4 Insight Loop -> "
@@ -99,6 +99,7 @@ SECTION_CARDS: dict[str, dict[str, Any]] = {
         "good_exemplar": "[AlphaFold 2 (Nature 2021) / NeRF (ECCV 2020)] Real 3D physical object occupies >= 50% of the canvas with continuous color/shading carrying the core scientific variable directly; minimal 2-4 word direct labels replace callout boxes; supporting quantitative proof sits cleanly beside it.",
         "bad_antipattern": "[LLM Flat Dashboard + Sticker Spam] Three equal 33% subplots with tab10 saturated bars, 6 green 'BEST'/'=Oracle' badges, two red floating callout boxes explaining the plot in prose, and a 120-word caption reciting every bar value and GPU model.",
     },
+    "theory": rds_paper_theory_ml.THEORY_SECTION_CARD,
 }
 
 _load_advisor_spine = rds_paper_front_read.load_advisor_spine
@@ -131,12 +132,12 @@ def _load_issue_ledger(paper_dir: Path | None) -> dict[str, Any] | None:
 def build_brief(
     section: str, *, venue: str = "icml", advisor_path: Path | None = None, paper_dir: Path | None = None, option_idx: int = 1
 ) -> dict[str, Any]:
-    aliases = {"introduction": "intro", "results": "experiments", "exp": "experiments", "fig1": "figure1", "figure": "figure1", "limitations": "conclusion"}
+    aliases = {"introduction": "intro", "results": "experiments", "exp": "experiments", "fig1": "figure1", "figure": "figure1", "limitations": "conclusion", "theorem": "theory", "proof": "theory", "analysis": "theory"}
     sec = aliases.get((section or "all").strip().lower(), (section or "all").strip().lower())
     v_key = (venue or "icml").strip().lower()
     v_cue = next((msg for k, msg in _VENUE_CUES.items() if k in v_key), _VENUE_CUES["icml"])
     if sec == "all":
-        cards = [dict(SECTION_CARDS[k], section=k) for k in ("abstract", "intro", "method", "experiments", "conclusion", "figure1")]
+        cards = [dict(SECTION_CARDS[k], section=k) for k in ("abstract", "intro", "method", "theory", "experiments", "conclusion", "figure1")]
     elif sec in SECTION_CARDS:
         cards = [dict(SECTION_CARDS[sec], section=sec)]
     else:

@@ -30,6 +30,7 @@ for _sp in (str(_HERE), str(_REPO_SCRIPTS)):
 import latex_text  # noqa: E402
 import rds_paper_behavior  # noqa: E402
 import rds_paper_front_read  # noqa: E402
+import rds_paper_theory_ml  # noqa: E402
 import rds_toolkits  # noqa: E402
 
 _AMBIGUOUS_ACRONYMS = frozenset({"LR", "CE", "CI", "EM", "HT", "ZS", "KL", "RL", "LM", "QA", "KD", "PE"})
@@ -554,7 +555,9 @@ def check_narrative_texts(
             _emit(warnings, "TAB-NO-DEDICATED-ABLATION", f"manuscript has {len(main_tables)} main-body tables but no table or subsection clearly labeled as Ablation/Control; "
                   "separate Main Results from Ablations explicitly")
     _check_tables_and_parity(ordered_clean, len(main_body), lambda c, m: _emit(warnings, c, m))
-    return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits)}
+    main_clean_files = [(r, c) for r, c in clean_files if _norm_rel_tex(r) not in app_rels]
+    exp_ml = rds_paper_theory_ml.check_theory_exposition(main_clean_files, main_body, lambda c, m: _emit(warnings, c, m), cfg=conf)
+    return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits), "exposition_ml": exp_ml}
 
 
 def _extract_tab_body(tab_raw: str) -> str:
