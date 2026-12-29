@@ -75,6 +75,20 @@ def run_pitch_impl(
     }
     if not schema_ok and raw:
         res["raw_excerpt"] = raw[:500]
+    pdir = target.expanduser().resolve()
+    pdir = pdir.parent if pdir.is_file() else pdir
+    if res["ok"] and not dry_run and ((pdir / "blueprint.md").is_file() or (pdir / ".rds").is_dir()):
+        (pdir / ".rds").mkdir(parents=True, exist_ok=True)
+        bp_mt = (pdir / "blueprint.md").stat().st_mtime_ns if (pdir / "blueprint.md").is_file() else 0
+        panel._write_json(
+            pdir / ".rds" / "pitch_receipt.json",
+            {
+                "manuscript_sha": sha,
+                "blueprint_mtime_ns": bp_mt,
+                "ready_to_draft": bool(pitch.get("ready_to_draft")),
+                "venue": venue,
+            },
+        )
     return panel._write_json(out_dir / "pitch_summary.json", res)
 
 

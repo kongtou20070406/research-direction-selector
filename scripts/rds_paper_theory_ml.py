@@ -10,6 +10,7 @@ classifiers (Group-LOOCV calibrated on 8 classical ML/theory arXiv papers -> 0/8
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sys
@@ -275,6 +276,32 @@ _REGIME_SUB_RE = re.compile(r"(?:[<>]|\\(?:ge|geq|le|leq|infty|pm|mp)|[+\-]|\\(?
 _TAXON_WORD_RE = re.compile(
     r"\b(?:class(?:es)?|universality|regimes?|categor(?:y|ies)|taxonom(?:y|ies)|tiers?|partition(?:s|ed|ing)?)\b",
     re.I,
+)
+_TOP_THM_RE = re.compile(r"\\begin\{(?:theorem|thm|theo|customthm|proposition|prop)\*?\}", re.I)
+_HEAVY_INLINE_OP_RE = re.compile(
+    r"(?:=|\\le\b|\\leq\b|\\ge\b|\\geq\b|\\sum\b|\\int\b|\\prod\b|\\implies\b|\\iff\b|\\to\b|\\mapsto\b)"
+)
+_TRIVIAL_ABS_MATH_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:\\times\s*\d+|%|\\\%|\^\{\\circ\})?$")
+_LIST_SEP_RE = re.compile(r"(?:,|，|、|\band\b|及|与)", re.I)
+WAVE1_PILOT_BLOCKING_CODES: frozenset[str] = frozenset(
+    {
+        "NARR-ABS-MATH-SOUP",
+        "NARR-INLINE-MATH-SOUP",
+        "INTRO-SHOPPING-LIST",
+        "INTRO-ZIP-ARCHIVE",
+        "INTRO-DANGLING-SYMBOL",
+        "PAGE1-SUBJECT-ELLIPSIS",
+        "PAGE1-ORPHAN-CONTRAST",
+        "SPINE-MATH-FIRST",
+        "CONCEPT-COINED-JARGON",
+        "CONCEPT-AD-HOC-CLASS-CODE",
+        "CODE-RUN-CODENAME",
+        "THEOREM-CHECKLIST",
+        "THEOREM-NO-INTUITION",
+        "BLUEPRINT-SHOPPING-LIST",
+        "STAGE0-PITCH-STALE",
+        "STAGE0-PITCH-UNREADY",
+    }
 )
 
 
@@ -637,6 +664,104 @@ def scan_adhoc_class_codes(
     return out
 
 
+def scan_abstract_math_soup(abs_raw: str) -> str:
+    """Return diagnostic reason when an Abstract packs display math or heavy inline formula soup."""
+    if _DISP_EQ_RE.search(abs_raw):
+        return "display math inside Abstract"
+    spans = [(m.group(1) if m.group(1) is not None else m.group(2)).strip() for m in _INLINE_MATH_RE.finditer(abs_raw)]
+    non_triv = [s for s in spans if not _TRIVIAL_ABS_MATH_RE.fullmatch(s)]
+    long_eqs = [s for s in non_triv if len(s) >= 24 and _HEAVY_INLINE_OP_RE.search(s)]
+    if len(non_triv) >= 5 or len(long_eqs) >= 2:
+        return f"{len(non_triv)} inline math spans ({len(long_eqs)} inline equations >=24c)"
+    return ""
+
+
+def scan_shopping_list_sentences(text: str) -> list[str]:
+    """Detect Beat-4 / Intro inventory sentences cramming >=2 semicolons and >=6 list separators."""
+    hits: list[str] = []
+    for raw_s in re.split(r"(?<=[.!?。！？])\s+|\n\s*\n", text or ""):
+        s = " ".join(raw_s.strip().split())
+        if not s or (s.count(";") + s.count("；")) < 2:
+            continue
+        seps = len(_LIST_SEP_RE.findall(s))
+        en_w = len(re.findall(r"[A-Za-z0-9]+", s))
+        zh_c = len(re.findall(r"[\u4e00-\u9fff]", s))
+        if seps >= 6 and (en_w >= 52 or zh_c >= 70):
+            hits.append(s[:110])
+    return hits
+
+
+def scan_blueprint_hygiene(paper_dir: Path) -> dict[str, Any]:
+    """Audit `blueprint.md` for Beat-4 shopping lists, multi-claim figures, and `.rds/pitch_receipt.json` freshness."""
+    pdir = paper_dir.expanduser().resolve()
+    pdir = pdir.parent if pdir.is_file() else pdir
+    bp = pdir / "blueprint.md"
+    warns: list[tuple[str, str]] = []
+    if not bp.is_file():
+        return {"has_blueprint": False, "has_pitch_receipt": False, "warnings": warns}
+    txt = bp.read_text(encoding="utf-8-sig", errors="replace")
+    if shop := scan_shopping_list_sentences(txt):
+        warns.append((
+            "BLUEPRINT-SHOPPING-LIST",
+            f"blueprint.md packs >=6 sub-claims across semicolon clauses ({shop[0]!r}); "
+            "select 3-5 load-bearing main claims, move secondary closures to a Main|Appendix|Cut table, and keep Beat 4 <=2 plain sentences",
+        ))
+    for ln in txt.splitlines():
+        is_fig_take = bool(re.search(r"一眼结论|1-sentence\s+takeaway|takeaway\s*:", ln, re.I))
+        fig_long = len(re.findall(r"[A-Za-z0-9]+", ln)) >= 35 or len(re.findall(r"[\u4e00-\u9fff]", ln)) >= 45
+        if is_fig_take and len(_LIST_SEP_RE.findall(ln)) >= 3 and fig_long:
+            warns.append((
+                "BLUEPRINT-SHOPPING-LIST",
+                "blueprint.md Figure takeaway packs >=3 separate claims into one figure; "
+                "enforce 1 figure = 1 central visual takeaway",
+            ))
+            break
+    rec_p = pdir / ".rds" / "pitch_receipt.json"
+    has_rec = rec_p.is_file()
+    if has_rec:
+        try:
+            rec = json.loads(rec_p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            rec = {}
+        if isinstance(rec, dict):
+            if rec.get("ready_to_draft") is False:
+                warns.append(("STAGE0-PITCH-UNREADY", "`.rds/pitch_receipt.json` has `ready_to_draft=false`; fix Stage-0 pitch gaps before drafting .tex"))
+            rec_mt = int(rec.get("blueprint_mtime_ns") or 0)
+            if rec_mt and bp.stat().st_mtime_ns > rec_mt + 1_000_000_000:
+                warns.append(("STAGE0-PITCH-STALE", "`blueprint.md` was modified after `.rds/pitch_receipt.json`; re-run `rds review <dir> --mode pitch`"))
+    return {"has_blueprint": True, "has_pitch_receipt": has_rec, "warnings": warns}
+
+
+def evaluate_wave1_pilot(
+    paper_dir: Path,
+    warnings: list[str],
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> list[str]:
+    """Promote front-door, Page-1, math-soup, shopping-list & Stage-0 warnings to blocking Wave-1 Pilot errors."""
+    conf = cfg or {}
+    errs: list[str] = []
+    seen: set[str] = set()
+    for raw_w in warnings:
+        w = re.sub(r"^(?:(?:gate|narrative|behavior|formal):\s*)+", "", raw_w.strip())
+        code = w.split(" ", 1)[0].rstrip(":")
+        if code in WAVE1_PILOT_BLOCKING_CODES and w not in seen:
+            seen.add(w)
+            errs.append(f"wave1_pilot: {w}")
+    bp_info = scan_blueprint_hygiene(paper_dir)
+    for code, msg in bp_info["warnings"]:
+        full = f"{code} {msg}"
+        if full not in seen:
+            seen.add(full)
+            errs.append(f"wave1_pilot: {full}")
+    if bp_info["has_blueprint"] and not bp_info["has_pitch_receipt"] and not conf.get("skip_pitch_receipt"):
+        errs.append(
+            "wave1_pilot: STAGE0-PITCH-MISSING blueprint.md exists without `.rds/pitch_receipt.json`; "
+            "run `rds review <dir> --mode pitch` and get <=30s Stage-0 sign-off before Wave 2"
+        )
+    return errs
+
+
 def check_theory_exposition(
     main_files: list[tuple[str, str]],
     main_body: str,
@@ -723,6 +848,22 @@ def check_theory_exposition(
             f"ad-hoc calligraphic taxonomy classes ({cls_s}); name standard operator/regime properties directly in "
             "plain words (e.g., compact-support, summable-tail, unnormalized) instead of letter-coded classes",
         )
+    secs = list(_SEC_HEAD_RE.finditer(main_body))
+    front_cut = secs[1].start() if len(secs) >= 2 else min(len(main_body), 12_000)
+    front_prose = _safe_plain(_FLOAT_ENV_RE.sub(" ", _DISP_EQ_RE.sub(" ", main_body[:front_cut])))
+    if shop_hits := scan_shopping_list_sentences(front_prose):
+        emit_warn(
+            "INTRO-SHOPPING-LIST",
+            f"Abstract/Intro sentence packs >=6 sub-claims across semicolon clauses ({shop_hits[0]!r}); "
+            "keep 3-5 load-bearing main claims, move secondary results to Appendix, and write Beat 4 in <=2 plain sentences",
+        )
+    n_top_thm = len(_TOP_THM_RE.findall(main_body))
+    if meta["words"] <= 7_500 and n_top_thm >= 9 and (meta["words"] / max(1, n_top_thm)) < 550.0 and not conf.get("allow_dense_theorems"):
+        emit_warn(
+            "THEOREM-MAIN-OVERLOAD",
+            f"main body packs {n_top_thm} theorems/propositions into {meta['words']} prose words "
+            f"({meta['words'] // max(1, n_top_thm)}w/statement); select 3-5 headline theorems for main text and move secondary closures to Appendix",
+        )
     return {
         "probability": scored["probability"],
         "top_drivers": scored["top_drivers"],
@@ -730,6 +871,7 @@ def check_theory_exposition(
         "coined_jargon": coined_hits,
         "adhoc_class_codes": class_hits,
         "n_thm": meta["n_thm"],
+        "n_top_thm": n_top_thm,
         "mean_thm_words": meta["mean_w"],
         "max_thm_words": meta["max_w"],
     }
