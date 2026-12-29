@@ -386,6 +386,9 @@ def build_method_audit_prompt(bundle: str, *, focus: str = "") -> str:
         "ceiling, and specify ONE <=5-minute falsification probe with an explicit pass/falsify threshold.\n"
         "4. `scale_and_baseline`: Name the cleanest single-change minimal core to keep, and check whether memory/KV/FLOPs "
         "gains survive 5-10x scaling.\n"
+        "5. `terminology_rosetta`: Flag any homemade buzzword, coined metaphorical compound noun, or ad-hoc letter/calligraphic "
+        "class code whose underlying mechanism already has a canonical textbook name in ML, dynamical systems, control/system-ID, "
+        "optimization, or circuit/signal theory, and map each to its standard name + citation in `terminology_replacements` (`[]` if clean).\n"
         f"{fl}Return STRICT JSON only:\n"
         '{"verdict": "CLEAN_CORE|AMPUTATE_PATCHES|ELEVATE_MECHANISM|RUN_DECISIVE_PROBE|FUNDAMENTAL_CEILING", '
         '"summary": "1-2 sentence clinical verdict on the method itself", '
@@ -395,7 +398,8 @@ def build_method_audit_prompt(bundle: str, *, focus: str = "") -> str:
         '"five_min_probe": "...", "falsify_line": "..."}], '
         '"unification_move": "single concrete architectural/algorithmic simplification or empty if none", '
         '"keep_minimal_core": ["essential load-bearing piece"], '
-        '"scale_risk": "honest 5-10x hardware/memory/throughput risk"}\n\n'
+        '"scale_risk": "honest 5-10x hardware/memory/throughput risk", '
+        '"terminology_replacements": [{"coined": "...", "canonical": "...", "discipline_citation": "..."}]}\n\n'
         f"--- PROJECT EVIDENCE BUNDLE ---\n{bundle}\n--- END BUNDLE ---"
     )
 
@@ -417,6 +421,11 @@ def build_theory_audit_prompt(bundle: str, *, focus: str = "") -> str:
         "main line (never treat raw Lean theorem count as a proxy for mathematical depth).\n"
         "4. `empirical_return`: Specify the next concrete numerical/checkpoint verification to prevent baroque drift, "
         "and state clearly what the theory does NOT prove.\n"
+        "5. `canonical_terminology_rosetta`: Flag EVERY homemade buzzword, coined metaphorical noun (e.g., 'fold wall', "
+        "'gauge blindness', 'parasitic latch'), coined operator parenthetical, or ad-hoc calligraphic taxonomy class "
+        "(`\\mathcal{U}_0 / \\mathcal{U}_{>0} / \\mathcal{U}_\\infty`) that already has a canonical textbook name in ML, "
+        "dynamical systems, control/system identification, optimization, or circuit/signal theory, and map each to its "
+        "exact standard term + primary citation in `terminology_replacements` (`[]` if terminology is already canonical).\n"
         f"{fl}Return STRICT JSON only:\n"
         '{"verdict": "OBJECT_SOUND|REFINE_HYPOTHESES|ELEVATE_OBJECT_AND_PRUNE|REFUTED_BY_COUNTEREXAMPLE", '
         '"summary": "1-2 sentence mathematical verdict", '
@@ -425,10 +434,29 @@ def build_theory_audit_prompt(bundle: str, *, focus: str = "") -> str:
         '"counterexamples": [{"target_claim": "...", "kind": "proof_counterexample|claim_counterexample|scope_boundary", '
         '"minimal_witness": "...", "impact": "..."}], '
         '"cut_from_main": [{"item": "...", "why_cut": "..."}], '
+        '"terminology_replacements": [{"coined": "...", "canonical": "...", "discipline_citation": "..."}], '
         '"next_empirical_check": "cheapest numerical or checkpoint test to validate/refute the core prediction", '
         '"does_not_prove": ["explicit non-claim boundary"]}\n\n'
         f"--- THEORY EVIDENCE BUNDLE ---\n{bundle}\n--- END BUNDLE ---"
     )
+
+
+def _parse_term_replacements(raw: Any) -> tuple[bool, list[dict[str, str]], str]:
+    if raw is None:
+        return True, [], ""
+    if not isinstance(raw, list):
+        return False, [], "`terminology_replacements` must be a list when provided"
+    out: list[dict[str, str]] = []
+    for idx, it in enumerate(raw[:10], 1):
+        if not isinstance(it, dict):
+            return False, [], f"malformed `terminology_replacements[{idx}]`"
+        ok1, coined = _strict_str(it.get("coined"), lim=160)
+        ok2, canon = _strict_str(it.get("canonical"), lim=200)
+        ok3, cit = _strict_str(it.get("discipline_citation"), lim=200, required=False)
+        if not (ok1 and ok2 and ok3):
+            return False, [], f"incomplete `terminology_replacements[{idx}]`"
+        out.append({"coined": coined, "canonical": canon, "discipline_citation": cit})
+    return True, out, ""
 
 
 def validate_method_audit_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
@@ -470,10 +498,13 @@ def validate_method_audit_payload(parsed: Any) -> tuple[bool, dict[str, Any], st
             return False, {}, f"invalid `structural_gaps[{idx}]`"
         gaps.append({"gap": gap, "diagnosis": diag, "five_min_probe": prb, "falsify_line": fl})
     keep = [_one_line(x, 220) for x in raw_keep[:8] if isinstance(x, str) and x.strip()]
+    ok_tr, terms, tr_err = _parse_term_replacements(parsed.get("terminology_replacements"))
+    if not ok_tr:
+        return False, {}, tr_err
     return True, {
         "verdict": verdict, "summary": summary, "core_mechanism_1sent": core,
         "amputate_candidates": amps, "structural_gaps": gaps, "unification_move": unify,
-        "keep_minimal_core": keep, "scale_risk": srisk,
+        "keep_minimal_core": keep, "scale_risk": srisk, "terminology_replacements": terms,
     }, ""
 
 
@@ -514,10 +545,13 @@ def validate_theory_audit_payload(parsed: Any) -> tuple[bool, dict[str, Any], st
             return False, {}, f"incomplete `cut_from_main[{idx}]`"
         cuts.append({"item": item, "why_cut": why})
     dnp = [_one_line(x, 240) for x in raw_np[:6] if isinstance(x, str) and x.strip()]
+    ok_tr, terms, tr_err = _parse_term_replacements(parsed.get("terminology_replacements"))
+    if not ok_tr:
+        return False, {}, tr_err
     return True, {
         "verdict": verdict, "summary": summary, "canonical_object_diagnosis": diag,
         "higher_order_proposal": prop, "counterexamples": ces, "cut_from_main": cuts,
-        "next_empirical_check": emp, "does_not_prove": dnp,
+        "terminology_replacements": terms, "next_empirical_check": emp, "does_not_prove": dnp,
     }, ""
 
 
@@ -767,6 +801,9 @@ def format_audit_compact(payload: dict[str, Any], *, out_dir: Path | None = None
             lines.append(f"  PRUNE [{_one_line(cut.get('item'), 34)}]: {_one_line(cut.get('why_cut'), 120)}")
         if aud.get("next_empirical_check"):
             lines.append(f"  EMPIRICAL: {_one_line(aud['next_empirical_check'], 170)}")
+    for tr in (aud.get("terminology_replacements") or [])[:2]:
+        cit = f" ({_one_line(tr.get('discipline_citation'), 42)})" if tr.get("discipline_citation") else ""
+        lines.append(f"  TERM [{_one_line(tr.get('coined'), 40)} -> {_one_line(tr.get('canonical'), 55)}{cit}]")
     if out_dir is not None:
         lines.append(f"FULL_REPORT: {_one_line(out_dir, 160)}")
     return "\n".join(lines[:20]) + "\n"

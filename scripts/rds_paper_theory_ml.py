@@ -31,9 +31,11 @@ THEORY_SECTION_CARD: dict[str, Any] = {
         "-> (5) Immediate Minimal Counterexample or 4-Line Proof Sketch -> (6) Numerical Verification.",
         "2. One theorem = one clear claim (target <=100w, hard ceiling <=160w): never dump 3-4 part checklist "
         "theorems with dense inline math; split orthogonal claims into separate propositions with plain prose between them.",
-        "3. Zero lab/code codenames in running prose: translate internal run tags, counterexample codes, and "
-        "code classes (e.g., `Warm-Fixed`, `L8`, `CE 4.1`, `NS-5`, `SoftmaxCoreBlock`, `S2_G1`) into plain descriptive "
-        "English (e.g., 'warm-started fixed-horizon variant', '8-layer baseline', 'the two-token counterexample').",
+        "3. Zero homemade coinages, lab codenames, or letter-coded taxonomies: check ML, dynamical-systems, control/system-ID, "
+        "optimization, and signal/circuit textbooks first (`rds frontier align`) and adopt canonical names (e.g., Saddle-Node "
+        "Bifurcation, Spurious Attractors, Asymptotically Autonomous System, Off-Trajectory Unidentifiability, Kalman Observable "
+        "Quotient, Compact-Support / Summable-Tail / Unnormalized Operators) instead of coined metaphors, `\\mathcal{U}_0`-style "
+        "letter classes, or lab/code tags (`Warm-Fixed`, `L8`, `CE 4.1`, `NS-5`, `SoftmaxCoreBlock`, `S2_G1`).",
         "4. Breathing equation rhythm: lift load-bearing equations to standalone display blocks (target 1 display "
         "equation per 150-300 prose words in heavy-math sections) instead of packing formulas inside prose sentences.",
         "5. State exact quantifiers, assumptions, and failure boundary directly next to each theorem; put long "
@@ -191,6 +193,89 @@ _XREF_PAREN_RE = re.compile(
     re.I,
 )
 _ABBR_RE = re.compile(r"\b(et al|e\.g|i\.e|vs|Eq|Eqs|Fig|Figs|Tab|Sec|Thm|Prop|Lem|Def|App|cf)\.", re.I)
+_METAPHOR_HEADS = frozenset(
+    (
+        "wall walls blindness latch latches trap traps mirage cliff cliffs tax taxes "
+        "barrier barriers cascade cascades pivot pivots probe probes"
+    ).split()
+)
+_OBJECT_HEADS = frozenset(
+    (
+        "operator operators equilibrium equilibria bifurcation bifurcations attractor attractors "
+        "quotient quotients unidentifiability regime regimes manifold manifolds principle "
+        "paradigm law mechanism framework architecture"
+    ).split()
+)
+_COINAGE_HEADS = _METAPHOR_HEADS | _OBJECT_HEADS
+_COINAGE_STOP = frozenset(
+    (
+        "the a an this that these those our their its we they each every such both all some no any "
+        "first second third fourth finally moreover furthermore however therefore thus hence here "
+        "where when while although because since under across within beyond unlike for in on at by "
+        "with from without via into onto over between among after before during"
+    ).split()
+)
+_CANONICAL_EXACT_TERMS = frozenset(
+    (
+        "saddle-node bifurcation", "saddle-node bifurcations", "fold bifurcation", "fold bifurcations",
+        "hopf bifurcation", "pitchfork bifurcation", "transcritical bifurcation", "period-doubling bifurcation",
+        "homoclinic bifurcation", "heteroclinic bifurcation", "spurious attractor", "spurious attractors",
+        "strange attractor", "strange attractors", "chaotic attractor", "chaotic attractors",
+        "point attractor", "point attractors", "invariant manifold", "invariant manifolds",
+        "stable manifold", "unstable manifold", "center manifold", "riemannian manifold",
+        "stiefel manifold", "grassmann manifold", "data manifold", "kalman observable quotient",
+        "observable quotient", "off-trajectory unidentifiability", "structural identifiability",
+        "compact-support operator", "compact-support operators", "summable-tail operator",
+        "summable-tail operators", "positive-weight operator", "positive-weight operators",
+        "unnormalized operator", "unnormalized operators", "linear operator", "linear operators",
+        "nonlinear operator", "nonlinear operators", "differential operator", "differential operators",
+        "integral operator", "integral operators", "projection operator", "projection operators",
+        "contraction operator", "contraction operators", "evolution operator", "transfer operator",
+        "adjoint operator", "laplace operator", "fourier operator", "neural operator", "neural operators",
+        "fourier neural operator", "bellman operator", "koopman operator", "proximal operator",
+        "picard operator", "perron-frobenius operator", "sturm-liouville operator", "schrodinger operator",
+        "nash equilibrium", "correlated equilibrium", "statistical equilibrium", "thermal equilibrium",
+        "dynamic equilibrium", "chemical equilibrium", "competitive equilibrium", "deep equilibrium",
+        "causal deep equilibrium", "linear probe", "linear probes", "diagnostic probe", "diagnostic probes",
+        "readout probe", "classifier probe", "scaling law", "scaling laws", "power law", "power laws",
+        "conservation law", "conservation laws", "maximum entropy principle", "variational principle",
+        "uncertainty principle", "huygens principle", "attention mechanism", "self-attention mechanism",
+        "gating mechanism", "transformer architecture", "encoder-decoder architecture", "neural architecture",
+        "sr latch", "d latch", "jk latch", "error cascade", "information cascade", "potential barrier",
+        "energy barrier", "entropy barrier", "activation barrier", "free-energy barrier", "communication barrier",
+        "complexity barrier", "domain wall", "domain walls", "memory wall", "bandwidth wall", "power wall",
+        "low-noise regime", "high-noise regime", "overparameterized regime", "underparameterized regime",
+        "interpolation regime", "lazy regime", "rich regime", "feature-learning regime", "kernel regime",
+        "asymptotic regime",
+    )
+)
+_EPONYM_TOKENS = frozenset(
+    (
+        "picard banach kalman lyapunov bellman koopman laplace fourier fokker-planck hamiltonian "
+        "lagrangian markov langevin poisson dirichlet neumann sobolev hilbert cauchy riemann borel "
+        "lebesgue galerkin runge-kutta gauss-newton hopfield hopf turing shannon wiener kolmogorov "
+        "kramers bregman wasserstein sinkhorn toeplitz hankel sylvester riccati hurwitz nyquist "
+        "bode luenberger pontryagin takens perron-frobenius sturm-liouville schrodinger boltzmann "
+        "gibbs ising kuramoto nash bayes rademacher lipschitz"
+    ).split()
+)
+_TC_WORD = r"[A-Z][a-z]{1,22}(?:-[A-Z][a-z]{1,22})*"
+_CAND_COINAGE_RE = re.compile(rf"\b({_TC_WORD}(?:\s+{_TC_WORD}){{1,4}})\b")
+_EMPH_COINAGE_RE = re.compile(
+    r"(?:\\(?:textbf|textit|emph)\*?\s*\{([^{}\n]{5,70})\}|``([^`'\n]{5,70})''|“([^”\n]{5,70})”)"
+)
+_CITE_NEAR_RE = re.compile(
+    r"\\cite[a-zA-Z*]*\s*(?:\[[^\]]*\]\s*)*\{[^}]+\}|\([A-Z][A-Za-z]+\s+et\s+al\.,?\s*(?:19|20)\d{2}[a-z]?\)"
+)
+_CAL_SUB_RE = re.compile(
+    r"\\(?:mathcal|mathscr|mathfrak)\{([A-Z])\}\s*_\s*(?:\{([^{}]{1,24})\}|(\\[A-Za-z]+|[A-Za-z0-9+\-]))"
+)
+_PURE_IDX_SUB_RE = re.compile(r"^(?:[ijklmnopqrstuvwxyzt]|\\[a-zA-Z]+)$")
+_REGIME_SUB_RE = re.compile(r"(?:[<>]|\\(?:ge|geq|le|leq|infty|pm|mp)|[+\-]|\\(?:text|mathrm|mathsf)\{)")
+_TAXON_WORD_RE = re.compile(
+    r"\b(?:class(?:es)?|universality|regimes?|categor(?:y|ies)|taxonom(?:y|ies)|tiers?|partition(?:s|ed|ing)?)\b",
+    re.I,
+)
 
 
 def _sigmoid(z: float) -> float:
@@ -471,6 +556,87 @@ def score_exposition_risk(
     }
 
 
+def scan_coined_jargon(
+    raw_tex: str,
+    *,
+    allow_terms: set[str] | None = None,
+) -> list[str]:
+    """Detect uncited homemade compound metaphors & non-canonical operator coinages in main prose."""
+    main, title_txt = _strip_main_body(raw_tex)
+    prose_raw = _HEADING_CMD_RE.sub(" ", _NONPROSE_ENV_RE.sub(" ", _FLOAT_ENV_RE.sub(" ", main)))
+    prose_raw = re.sub(r"(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]|\$\$[\s\S]*?\$\$", " ", prose_raw)
+    prose_raw = latex_text.mask_inline_math(prose_raw, " ; ")
+    allow_l = {a.strip().lower() for a in (allow_terms or set()) if a and a.strip()}
+    title_l = title_txt.lower()
+    hits: dict[str, str] = {}
+
+    def _check_phrase(words: list[str], start: int, end: int, src: str, *, require_metaphor: bool = False) -> None:
+        while words and words[0].lower() in _COINAGE_STOP:
+            words = words[1:]
+        if len(words) < 2 or len(words) > 5:
+            return
+        head_l = words[-1].lower().split("-")[-1]
+        if head_l not in (_METAPHOR_HEADS if require_metaphor else _COINAGE_HEADS):
+            return
+        if require_metaphor and len(words) < 3 and not any("-" in w for w in words):
+            return
+        phrase = " ".join(words)
+        pl = phrase.lower()
+        if pl in _CANONICAL_EXACT_TERMS or pl in allow_l or pl in title_l:
+            return
+        if len(words) == 2 and words[0].lower() in _EPONYM_TOKENS:
+            return
+        win = src[max(0, start - 45) : min(len(src), end + 95)]
+        if _CITE_NEAR_RE.search(win):
+            return
+        if pl not in hits:
+            hits[pl] = phrase
+
+    for em in _EMPH_COINAGE_RE.finditer(prose_raw):
+        span_txt = next((g for g in em.groups() if g is not None), "").strip()
+        if re.fullmatch(r"[A-Za-z][a-z]{1,22}(?:-[A-Za-z][a-z]{1,22})*(?:\s+[A-Za-z][a-z]{1,22}(?:-[A-Za-z][a-z]{1,22})*){1,4}", span_txt):
+            _check_phrase(span_txt.split(), em.start(), em.end(), prose_raw, require_metaphor=True)
+
+    prose_keep_cite = re.sub(r"\\(?:textbf|textit|emph|textsc|underline)\*?\s*\{([^{}]*)\}", r"\1", prose_raw)
+    for m in _CAND_COINAGE_RE.finditer(prose_keep_cite):
+        _check_phrase(m.group(1).split(), m.start(), m.end(), prose_keep_cite, require_metaphor=False)
+    return list(hits.values())
+
+
+def scan_adhoc_class_codes(
+    raw_tex: str,
+    *,
+    allow_terms: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect ad-hoc calligraphic taxonomy classes (e.g. \\mathcal{U}_0, \\mathcal{U}_{>0}, \\mathcal{U}_\\infty)."""
+    main, _ = _strip_main_body(raw_tex)
+    allow_u = {a.strip().lstrip("\\") for a in (allow_terms or set()) if a and a.strip()}
+    by_letter: dict[str, list[str]] = {}
+    positions: dict[str, list[int]] = {}
+    for m in _CAL_SUB_RE.finditer(main):
+        letter = m.group(1)
+        if letter in {"L", "D", "O", "N"} or letter in allow_u or f"mathcal{{{letter}}}" in allow_u:
+            continue
+        sub = (m.group(2) if m.group(2) is not None else m.group(3)).strip()
+        if _PURE_IDX_SUB_RE.fullmatch(sub) and sub != r"\infty":
+            continue
+        subs = by_letter.setdefault(letter, [])
+        if sub not in subs:
+            subs.append(sub)
+        positions.setdefault(letter, []).append(m.start())
+    out: list[dict[str, Any]] = []
+    for letter, subs in by_letter.items():
+        if len(subs) < 3:
+            continue
+        has_regime = any(_REGIME_SUB_RE.search(s) for s in subs)
+        has_taxon_ctx = any(
+            _TAXON_WORD_RE.search(main[max(0, p - 200) : min(len(main), p + 200)]) for p in positions[letter]
+        )
+        if has_regime or has_taxon_ctx:
+            out.append({"symbol": f"\\mathcal{{{letter}}}", "subscripts": subs[:6]})
+    return out
+
+
 def check_theory_exposition(
     main_files: list[tuple[str, str]],
     main_body: str,
@@ -478,9 +644,14 @@ def check_theory_exposition(
     *,
     cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run zero-forward-ref theory exposition checks & calibrated ML risk/codename gates."""
+    """Run zero-forward-ref theory exposition checks & calibrated ML risk/codename/coinage gates."""
     conf = cfg or {}
-    allow_toks: set[str] = {str(x).strip() for x in (conf.get("codename_allow") or []) if isinstance(x, str) and x.strip()}
+    allow_toks: set[str] = {
+        str(x).strip()
+        for key in ("codename_allow", "terminology_allow")
+        for x in (conf.get(key) or [])
+        if isinstance(x, str) and x.strip()
+    }
     if isinstance(raw_terms := conf.get("terms") or {}, dict):
         allow_toks.update(str(k).strip() for k in raw_terms if str(k).strip())
     scored = score_exposition_risk(main_body, allow_tokens=allow_toks)
@@ -537,10 +708,27 @@ def check_theory_exposition(
             f"calibrated ML exposition risk p={scored['probability']:.2f} (>=0.65; top drivers: {drv_s}); "
             "re-order along Phenomenon -> Minimal Object -> Intuition -> Single-Claim Theorem -> Sketch -> Numerics",
         )
+    coined_hits = scan_coined_jargon(main_body, allow_terms=allow_toks)
+    if len(coined_hits) >= 2:
+        emit_warn(
+            "CONCEPT-COINED-JARGON",
+            f"{len(coined_hits)} uncited coined compound terms ({', '.join(repr(x) for x in coined_hits[:5])}); "
+            "check ML/dynamical-systems/control/signal textbooks (`rds frontier align`) and adopt canonical names",
+        )
+    class_hits = scan_adhoc_class_codes(main_body, allow_terms=allow_toks)
+    if class_hits:
+        cls_s = "; ".join(f"{c['symbol']}_{{{', '.join(c['subscripts'])}}}" for c in class_hits[:3])
+        emit_warn(
+            "CONCEPT-AD-HOC-CLASS-CODE",
+            f"ad-hoc calligraphic taxonomy classes ({cls_s}); name standard operator/regime properties directly in "
+            "plain words (e.g., compact-support, summable-tail, unnormalized) instead of letter-coded classes",
+        )
     return {
         "probability": scored["probability"],
         "top_drivers": scored["top_drivers"],
         "codename_count": len(file_cn_hits),
+        "coined_jargon": coined_hits,
+        "adhoc_class_codes": class_hits,
         "n_thm": meta["n_thm"],
         "mean_thm_words": meta["mean_w"],
         "max_thm_words": meta["max_w"],

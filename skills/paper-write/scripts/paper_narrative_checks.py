@@ -568,6 +568,10 @@ def check_narrative_texts(
             up_sugs.append({"kind": "simplify_method", "trigger": "TAB-OURS-FRAGMENTATION",
                             "suggestion": "Run `/unify` (`rds review --mode method-audit`) to unify ad-hoc method variants instead of explaining them away in prose.",
                             "why": "Fragmented method rows indicate patchwork switches that hurt both method and story."})
+        if term_trigs := (w_codes & {"CONCEPT-COINED-JARGON", "CONCEPT-AD-HOC-CLASS-CODE", "CONCEPT-TITLECASE-COINAGE"}):
+            up_sugs.append({"kind": "align_canonical_terms", "trigger": ",".join(sorted(term_trigs)),
+                            "suggestion": "Run `/story` or `/lakatos` + `rds frontier align` to replace coined metaphors and calligraphic class codes with canonical textbook terms.",
+                            "why": "Established ML/dynamical-systems/control/signal terminology reads with immediate authority and zero reviewer friction."})
     return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits), "exposition_ml": exp_ml, "upstream_suggestions": up_sugs}
 
 
