@@ -38,10 +38,8 @@ _PREFLIGHT_SKIP_DIRS = rds_latex_lib.EXCLUDED_TEX_DIRS | {
 }
 
 ADVISOR_VERDICTS = (
-    "LOCAL_FIX_OK",
-    "KEEP_SPINE_CALIBRATE_CLAIMS",
-    "STOP_PATCHING_REBUILD_SPINE",
-    "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB",
+    "LOCAL_FIX_OK", "KEEP_SPINE_CALIBRATE_CLAIMS", "STOP_PATCHING_REBUILD_SPINE",
+    "UPGRADE_METHOD_OR_THEORY_FIRST", "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB",
 )
 CONSENSUS_ONLY_VERDICTS = ("DIVERGED_NEEDS_HUMAN",)
 _TAXONOMY_STATUSES = ("established_prior_excluded", "verified_active", "unsupported_claim", "decorative_bloat", "unknown")
@@ -387,6 +385,7 @@ def build_advisor_prompt(
     focus: str = "",
     page_images: list[str] | None = None,
     ctx: dict[str, Any] | None = None,
+    deadline_freeze: bool = False,
 ) -> str:
     """Build manuscript-first Senior Co-Author / Bird's-Eye Strategist prompt with Taxonomy Honesty."""
     rp, rrl = _load_pw("review_panel"), _load_pw("review_rubric_lib")
@@ -407,6 +406,11 @@ def build_advisor_prompt(
         aux.append(ctx["audit_summary"])
     aux_blk = ("\n\n" + "\n\n".join(aux)) if aux else ""
     focus_line = f"Extra strategic focus: {focus}\n" if focus else ""
+    mode_clause = (
+        "Deadline-freeze mode: method/experiments are frozen; prefer honest framing/scope edits.\n" if deadline_freeze
+        else "Open-research mode (NOT deadline-frozen): papers are only an expression outlet—check if simplifying the method, "
+             "fixing a gap, or elevating the math object beats prose caveats; populate `high_leverage_bets` and use `UPGRADE_METHOD_OR_THEORY_FIRST` when upgrading dominates.\n"
+    )
     return (
         f"You are a Senior Co-Author and {venue} Area-Chair Strategist (NOT a hostile freeze referee). "
         "Read the MANUSCRIPT FIRST with fresh eyes, then step back to 30,000 feet and help the author turn this evidence "
@@ -426,13 +430,16 @@ def build_advisor_prompt(
         "   - `unsupported_claim`: promoted as a novel causal discovery without decisive control (candidate for calibration or amputation).\n"
         "   - `decorative_bloat`: detached framing or dead scaffolding outside the mechanism that forces lawyer-caveat patches (amputate).\n"
         "   - `unknown`: insufficient information in manuscript/ledger to classify honestly (triggers human review).\n"
-        "2. Four-way `patch_verdict`:\n"
+        "2. Five-way `patch_verdict`:\n"
         "   - `LOCAL_FIX_OK`: spine, taxonomy attribution, and exposition are already sound; only bounded local edits needed.\n"
         "   - `KEEP_SPINE_CALIBRATE_CLAIMS`: the unifying conceptual spine is strong and worth preserving, and only specific "
         "claim attributions, framing sentences, or exhibit hierarchy need calibration (do NOT destroy a strong conceptual lens).\n"
         "   - `STOP_PATCHING_REBUILD_SPINE`: dead scaffolding or accumulated lawyer-caveats broke the spine; provide >=2 "
         "genuinely distinct `reframe_options` (each with a crisp `opening_hook_2sent` <=50 words).\n"
+        "   - `UPGRADE_METHOD_OR_THEORY_FIRST`: publishable with caveats, yet a concrete method simplification, gap fix, or "
+        "higher-order mathematical unification clearly dominates prose patching (put concrete upgrades in `high_leverage_bets`).\n"
         "   - `CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB`: current evidence cannot support any honest publishable spine (never invent a fake spine).\n"
+        f"{mode_clause}"
         "3. Human-reader 1-6 anchors (`human_reader_verdict`): 1-2 absent/buried | 3 asserted without operational contrast | "
         "4 clear named prior + evidence | 5 sharp memorable causal contrast | 6 vivid, effortless 30-second takeaway with honest scope. "
         "Every prior-failure or advantage claim MUST satisfy the 5-link causal chain: `Named Closest Prior (where it DOES work) -> "
@@ -441,7 +448,7 @@ def build_advisor_prompt(
         "4. Every `amputate_list` item and `reframe_options` path MUST cite concrete `evidence_refs` (Table/Section/RESULTS key), "
         "explicit `claims_cut`, and honest `soundness_risk`.\n"
         f"{focus_line}Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n"
-        '{"patch_verdict": "LOCAL_FIX_OK|KEEP_SPINE_CALIBRATE_CLAIMS|STOP_PATCHING_REBUILD_SPINE|CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB", '
+        '{"patch_verdict": "LOCAL_FIX_OK|KEEP_SPINE_CALIBRATE_CLAIMS|STOP_PATCHING_REBUILD_SPINE|UPGRADE_METHOD_OR_THEORY_FIRST|CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB", '
         '"verdict_reason": "1-2 sentence direct structural verdict", '
         '"taxonomy_audit": [{"leg": "...", "status": "established_prior_excluded|verified_active|unsupported_claim|decorative_bloat|unknown", '
         '"citation": "...", "operator_channel": "...", "evidence_ref": "...", "headline_attribution_ok": true}], '
@@ -672,6 +679,8 @@ def format_advisor_compact(payload: dict[str, Any], *, out_dir: Path | None = No
         lines.append("  NEXT: Keep the conceptual spine; calibrate specific attributions/exhibits without dismantling the umbrella.")
     elif pv == "STOP_PATCHING_REBUILD_SPINE":
         lines.append("  NEXT: Stop local caveat edits; pick a spine via `rds brief --advisor`, rebuild §1-§4, then verify `--stage story`.")
+    elif pv == "UPGRADE_METHOD_OR_THEORY_FIRST":
+        lines.append("  NEXT: Upgrade the method/theory first (`/unify` or `/lakatos`) instead of stacking prose caveats; pass `--deadline` only to freeze.")
     elif pv == "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB":
         lines.append("  NEXT: Pause manuscript edits and return to `research-gate` to fix the missing scientific core.")
     footer = f"FULL_REPORT: {_one_line(out_dir)}" if out_dir is not None else None
@@ -748,6 +757,7 @@ def run_advisor(
     dry_run: bool = False,
     single_file: bool = False,
     history_dir: Path | None = None,
+    deadline_freeze: bool = False,
 ) -> dict[str, Any]:
     """Execute isolated parallel dual-family bird's-eye strategic review (`--single-model` opt-out)."""
     rp = _load_pw("review_panel")
@@ -785,9 +795,9 @@ def run_advisor(
         }
         (base_dir / "bundle_manifest.json").write_text(json.dumps(safe_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         page_imgs = list(mb.get("page_images") or [])
-        prompt = build_advisor_prompt(text, venue=venue, focus=focus, page_images=page_imgs, ctx=ctx)
+        prompt = build_advisor_prompt(text, venue=venue, focus=focus, page_images=page_imgs, ctx=ctx, deadline_freeze=deadline_freeze)
         base_meta: dict[str, Any] = {
-            "mode": "advisor", "dual_family": use_dual, "isolated_cwd": True, "resolved_target": str(resolved),
+            "mode": "advisor", "dual_family": use_dual, "isolated_cwd": True, "deadline_freeze": bool(deadline_freeze), "resolved_target": str(resolved),
             "manuscript_sha": str(mb["manuscript_sha256"]), "figures_sha256": str(mb.get("figures_sha256") or ""),
             "rendered_pages": len(page_imgs), "sources": list(mb["source_files"]),
             "context_meta": {
@@ -899,43 +909,35 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--audit-summary", type=Path, default=None)
     ap.add_argument("--timeout", type=int, default=rds_profile.DEFAULT_EXEC_TIMEOUT)
     ap.add_argument("--idle-timeout", type=int, default=None)
-    ap.add_argument("--single-file", action="store_true")
-    ap.add_argument("--compact", action="store_true")
+    ap.add_argument("--single-file", action="store_true"); ap.add_argument("--compact", action="store_true")
+    ap.add_argument("--deadline", action="store_true", help="Deadline-freeze mode: freeze method and restrict advice to paper edits")
     ap.add_argument("--dry-run", "--prepare-only", dest="dry_run", action="store_true")
     args = ap.parse_args(raw_argv)
     ws = rds_workspace.discover_workspace(args.target)
     pdir = Path(ws["paper_dir"]) if ws.get("paper_dir") else (args.target.resolve() if (args.target and args.target.is_dir()) else Path(ws["project_root"]))
     eff = args.target if args.target is not None else (Path(ws["main_tex"]) if ws.get("main_tex") else pdir)
     if not eff.exists():
-        print(f"rds review --mode advisor: target does not exist: {eff}", file=sys.stderr)
-        return 2
+        print(f"rds review --mode advisor: target does not exist: {eff}", file=sys.stderr); return 2
     out_dir = args.out_dir or rds_workspace.make_run_dir(pdir, "advisor")
+    import rds_research_audit as _rra
     try:
         res = run_advisor(
-            eff, out_dir=out_dir, venue=args.venue, model=args.model,
-            cross_family=bool(args.cross_family), single_model=bool(args.single_model),
-            cross_model=args.cross_model, effort=args.effort, focus=args.focus,
-            prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary,
-            timeout=args.timeout,
+            eff, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=bool(args.cross_family),
+            single_model=bool(args.single_model), cross_model=args.cross_model, effort=args.effort, focus=args.focus,
+            prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary, timeout=args.timeout,
             idle_timeout=(rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if args.idle_timeout is None else args.idle_timeout),
             dry_run=args.dry_run, single_file=args.single_file,
+            deadline_freeze=_rra.is_deadline_freeze(eff, cli_deadline=args.deadline),
         )
     except (ValueError, OSError) as exc:
-        print(f"rds review --mode advisor: {exc}", file=sys.stderr)
-        return 2
+        print(f"rds review --mode advisor: {exc}", file=sys.stderr); return 2
     print(format_advisor_compact(res, out_dir=out_dir), end="") if args.compact else print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if (args.dry_run or res.get("ok")) else 1
 
 
 from rds_paper_reader import (  # noqa: E402, F401
-    READER_AGENTS_MD,
-    READER_BODY_CHECKS,
-    READER_FRONT_CHECKS,
-    build_reader_prompt,
-    run_reader_impl,
-    slice_front_door,
-    slice_main_body,
-    validate_reader_payload,
+    READER_AGENTS_MD, READER_BODY_CHECKS, READER_FRONT_CHECKS, build_reader_prompt,
+    run_reader_impl, slice_front_door, slice_main_body, validate_reader_payload,
 )
 
 

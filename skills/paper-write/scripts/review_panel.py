@@ -86,6 +86,7 @@ def build_prompt(
     text: str, *, venue: str = "ICML", persona: str = "calibrated", focus: str = "",
     page_images: list[str] | None = None, archetype: str = "auto", tier: str = "all",
     audit_summary: str | Path | None = None, formative: bool = False, prior_art: str = "", claims_text: str = "",
+    deadline_freeze: bool = False,
 ) -> str:
     arch = _resolve_archetype(text, archetype)
     t = (tier or "all").strip().lower()
@@ -103,7 +104,7 @@ def build_prompt(
     ctx_parts = [p for p in (_format_audit_summary(audit_summary), prior_art, claims_text) if p]
     ctx_blk = ("\n\n".join(ctx_parts) + "\n\n") if ctx_parts else ""
     form_blk = __import__("rds_paper_claims").FORMATIVE_REVIEW_CLAUSE if formative else ""
-    tail = _rtl.build_tier_prompt_tail(eff_tier, taste_header=_taste_header(), focus=focus)
+    tail = _rtl.build_tier_prompt_tail(eff_tier, taste_header=_taste_header(), focus=focus, deadline_freeze=deadline_freeze)
     return (
         f"You are an independent blind {venue} reviewer (persona={persona}, archetype={arch}, tier={eff_tier}). "
         "Evaluate ONLY the manuscript below.\n"
@@ -456,7 +457,7 @@ def _prepare_panel_context(
 def _dispatch_reviewers(
     ctx: dict[str, Any], text: str, iso_dir: Path, m_info: dict[str, Any], *,
     venue: str, effort: str, focus: str, eff_formative: bool, pa_text: str, claims_txt: str,
-    idle_timeout: Any, runner: Any, with_front_read: bool | None, with_challenge: bool,
+    idle_timeout: Any, runner: Any, with_front_read: bool | None, with_challenge: bool, deadline_freeze: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
     out_dir, timeout, freeze = ctx["out_dir"], ctx["timeout"], ctx["freeze"]
     eff_front = (runner is None) if with_front_read is None else bool(with_front_read)
@@ -477,7 +478,7 @@ def _dispatch_reviewers(
             prompt = build_prompt(
                 text, venue=venue, persona=persona, focus=focus, page_images=m_info["page_imgs"],
                 archetype=m_info["eff_arch"], tier=ctx["eff_tier"], audit_summary=ctx["aud_blk"],
-                formative=eff_formative, prior_art=pa_text, claims_text=claims_txt,
+                formative=eff_formative, prior_art=pa_text, claims_text=claims_txt, deadline_freeze=deadline_freeze,
             )
             ok, parsed, raw, actual_mdl, diag = _call_reviewer_json(
                 prompt, cwd=iso_dir, model=mdl, effort=effort, out_file=out_dir / f"review_{persona}.json",
@@ -646,7 +647,7 @@ def run_panel(
     idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT, runner=None, dry_run: bool = False,
     history_dir: Path | None = None, audit_summary: str | Path | None = None, single_file: bool = False,
     formative: bool = False, with_prior_art: bool = True, live_prior_art: bool = False,
-    with_front_read: bool | None = None, with_challenge: bool = True,
+    with_front_read: bool | None = None, with_challenge: bool = True, deadline_freeze: bool = False,
 ) -> dict:
     hard_stop, ctx = _prepare_panel_context(
         target, out_dir=out_dir, model=model, cross_family=cross_family, cross_model=cross_model, freeze=freeze,
@@ -675,7 +676,7 @@ def run_panel(
             )
             if dry_run:
                 return _write_json(out_dir / "panel_summary.json", {
-                    "mode": "review", "dry_run": True, "archetype": m_info["eff_arch"], "tier": ctx["eff_tier"],
+                    "mode": "review", "dry_run": True, "deadline_freeze": bool(deadline_freeze), "archetype": m_info["eff_arch"], "tier": ctx["eff_tier"],
                     "scoring_mode": "formative" if eff_formative else "scored", "prior_art_count": len(pa_items),
                     "isolated_cwd": True, "resolved_target": str(ctx["target"]),
                     "audit_summary_embedded": bool(ctx["aud_blk"]), "audit_summary_chars": len(ctx["aud_blk"]),
@@ -686,11 +687,12 @@ def run_panel(
             reviews, front_res, lineage_info = _dispatch_reviewers(
                 ctx, text, iso_dir, m_info, venue=venue, effort=effort, focus=focus, eff_formative=eff_formative,
                 pa_text=pa_text, claims_txt=claims_txt, idle_timeout=idle_timeout, runner=runner,
-                with_front_read=with_front_read, with_challenge=with_challenge,
+                with_front_read=with_front_read, with_challenge=with_challenge, deadline_freeze=deadline_freeze,
             )
         res, slot_token = _finalize_panel_verdict(
             ctx, text, reviews, front_res, lineage_info, m_info, l_obj, pa_items, eff_formative=eff_formative
         )
+        res["deadline_freeze"] = bool(deadline_freeze)
         return res
     finally:
         if slot_token:
@@ -751,6 +753,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--compact", {"action": "store_true"}),
         ("--audit-summary", {"type": Path, "default": None}),
         ("--single-file", {"action": "store_true"}),
+        ("--deadline", {"action": "store_true", "help": "Deadline-freeze mode: keep method frozen and restrict review to paper fixes"}),
         ("--prepare-only", {"action": "store_true", "help": "Split sections & build manifest without calling LLM"}),
         ("--dry-run", {"action": "store_true"}),
     )
@@ -853,12 +856,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if (eff_dry or res.get("ok")) else 1
     if args.mode == "advisor":
         import rds_paper_advisor as _rpa
+        import rds_research_audit as _rra
 
+        eff_deadline = _rra.is_deadline_freeze(args.target, cli_deadline=args.deadline)
         res = _rpa.run_advisor(
             args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=True,
             cross_model=args.cross_model, effort=args.effort, focus=args.focus,
             prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary,
             timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, single_file=args.single_file,
+            deadline_freeze=eff_deadline,
         )
         if args.stanford:
             beh = rds_stanford_review._auto_behavior(res)
@@ -900,6 +906,9 @@ def main(argv: list[str] | None = None) -> int:
         _emit_res(res, out_dir)
         return 0 if eff_dry else (0 if (res.get("ok") and (not args.require_clean or res.get("blocking_count", 0) == 0)) else 1)
 
+    import rds_research_audit as _rra
+
+    eff_deadline = _rra.is_deadline_freeze(args.target, cli_deadline=args.deadline)
     res = run_panel(
         args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=args.cross_family,
         cross_model=args.cross_model, freeze=(args.mode == "freeze"), effort=args.effort, focus=args.focus,
@@ -907,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, audit_summary=args.audit_summary,
         single_file=args.single_file, formative=bool(args.formative and not args.scored),
         with_prior_art=not args.no_prior_art, live_prior_art=args.live_prior_art,
-        with_front_read=not args.no_front_read, with_challenge=not args.no_challenge,
+        with_front_read=not args.no_front_read, with_challenge=not args.no_challenge, deadline_freeze=eff_deadline,
     )
     if res.get("hard_stop"):
         print(res.get("message") or res["hard_stop"], file=sys.stderr)

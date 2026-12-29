@@ -235,3 +235,77 @@ def test_unify_and_lakatos_commands_and_charter_caps() -> None:
     assert len(rg_skill.read_bytes()) <= 3_584
     assert len(rg_skill.read_text(encoding="utf-8-sig").splitlines()) <= 60
     assert test_doc_hygiene.check_skill_total_loc_budget(ROOT) == []
+
+
+def test_open_research_method_upgrades_inside_paper_revision_and_deadline_freeze(tmp_path: Path) -> None:
+    import paper_narrative_checks as pnc
+    import rds_paper_advisor as rpa
+    import rds_stanford_review as rsr
+    import review_rubric_lib as rrl
+    import review_triage_lib as rtl
+
+    # 1. Default open-research prompts surface `method_upgrade_ideas`; `--deadline` freezes method
+    open_tail = rrl.build_tier_prompt_tail("exposition", deadline_freeze=False)
+    frozen_tail = rrl.build_tier_prompt_tail("exposition", deadline_freeze=True)
+    assert "Open-research mode" in open_tail and "method_upgrade_ideas" in open_tail
+    assert "Deadline-freeze mode" in frozen_tail
+
+    open_adv = rpa.build_advisor_prompt("draft", deadline_freeze=False)
+    assert "UPGRADE_METHOD_OR_THEORY_FIRST" in open_adv and "Open-research mode" in open_adv
+    assert "UPGRADE_METHOD_OR_THEORY_FIRST" in rpa.ADVISOR_VERDICTS
+
+    # 2. normalize_review preserves `method_upgrade_ideas` and Stanford report renders Section 5 upgrades BEFORE AI Auto-Fix
+    norm = rtl.normalize_review({
+        "score_6": 4.0, "confidence": 4, "summary": "Prose struggles because method has extra switches.",
+        "patchwork_bloat_flag": True,
+        "method_upgrade_ideas": [{
+            "pain_in_paper": "Section 3 needs 3 caveats to explain auxiliary gate",
+            "kind": "simplify_method",
+            "suggestion": "Merge auxiliary gate into the shared scalar damping factor",
+            "why_better_than_prose_patch": "Removes 3 caveats and improves parameter efficiency",
+            "cost": "10-min ablation",
+        }],
+        "blockers": [],
+    }, "calibrated")
+    assert norm is not None and len(norm["method_upgrade_ideas"]) == 1
+
+    payload = {"mode": "review", "ok": True, "reviews": [norm], "triage": {"evidence_blockers": [], "presentation_blockers": []}}
+    md_open = rsr.format_stanford_review(payload)
+    assert "### Method & Theory Upgrade Ideas" in md_open
+    assert "Merge auxiliary gate into the shared scalar damping factor" in md_open
+    assert md_open.index("### Method & Theory Upgrade Ideas") < md_open.index("### AI Auto-Fix Queue")
+
+    # Deadline freeze suppresses method upgrades cleanly
+    md_frozen = rsr.format_stanford_review({**payload, "deadline_freeze": True})
+    assert "### Method & Theory Upgrade Ideas" not in md_frozen
+
+    # paper_gate.json `deadline_freeze: true` respected by `is_deadline_freeze`
+    frozen_dir = tmp_path / "frozen_dir"
+    open_dir = tmp_path / "open_dir"
+    frozen_dir.mkdir()
+    open_dir.mkdir()
+    (frozen_dir / "paper_gate.json").write_text('{"deadline_freeze": true}\n', encoding="utf-8")
+    assert rra.is_deadline_freeze(frozen_dir) is True
+    assert rra.is_deadline_freeze(open_dir) is False
+
+    # 3. ZERO_FALSIFICATION_SMELL respects NOTEBOOK.md dead-ends even when program.json has 0 falsified
+    nb_proj = tmp_path / "nb_falsif"
+    nb_proj.mkdir()
+    (nb_proj / "program.json").write_text(
+        json.dumps({"propositions": [{"id": f"P{i}", "status": "unproven"} for i in range(6)]}),
+        encoding="utf-8",
+    )
+    (nb_proj / "NOTEBOOK.md").write_text("# Notes\n## Dead Ends\n- Auxiliary head falsified.\n", encoding="utf-8")
+    assert rra.scan_upstream_drift(nb_proj)["zero_falsification_smell"]["triggered"] is False
+
+    # 4. Narrative checks attach upstream theory-elevation suggestion when bloated checklist theorem fires
+    long_item = " ".join(["bound", "operator", "contraction", "horizon", "margin"] * 12)
+    bad_thm = (
+        "\\documentclass{article}\\begin{document}\\section{Theory}\n"
+        f"\\begin{{theorem}}\\begin{{enumerate}}\\item {long_item}.\\item {long_item}.\\item {long_item}.\\item {long_item}.\\end{{enumerate}}\\end{{theorem}}\n"
+        "\\end{document}\n"
+    )
+    narr = pnc.check_narrative_texts([("t.tex", bad_thm)])
+    assert any(u["kind"] == "elevate_theory" for u in narr["upstream_suggestions"])
+    narr_dl = pnc.check_narrative_texts([("t.tex", bad_thm)], cfg={"deadline_freeze": True})
+    assert narr_dl["upstream_suggestions"] == []
