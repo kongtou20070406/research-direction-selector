@@ -486,6 +486,8 @@ def check_narrative_texts(
             _emit(warnings, "NARR-ABS-PVAL", "abstract: raw p-value in Abstract (report effect size in Abstract, test stats in Results)")
         if _DEC4_RE.search(abs_raw):
             _emit(warnings, "NARR-ABS-4DEC", "abstract: 4-decimal numeral in Abstract (use concise rounded anchors)")
+        if abs_soup := rds_paper_theory_ml.scan_abstract_math_soup(abs_raw):
+            _emit(warnings, "NARR-ABS-MATH-SOUP", f"abstract: formula clutter in Abstract ({abs_soup}); state the 4 outsider beats in plain words without inline equation soup")
         abs_plain = latex_text.latex_to_text(abs_raw)
         abs_en_w, abs_zh_c = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", abs_plain)), len(re.findall(r"[\u4e00-\u9fff]", abs_plain))
         if abs_en_w > 250 or abs_zh_c > 380:
@@ -572,6 +574,10 @@ def check_narrative_texts(
             up_sugs.append({"kind": "align_canonical_terms", "trigger": ",".join(sorted(term_trigs)),
                             "suggestion": "Run `/story` or `/lakatos` + `rds frontier align` to replace coined metaphors and calligraphic class codes with canonical textbook terms.",
                             "why": "Established ML/dynamical-systems/control/signal terminology reads with immediate authority and zero reviewer friction."})
+        if spine_trigs := (w_codes & {"INTRO-SHOPPING-LIST", "THEOREM-MAIN-OVERLOAD"}):
+            up_sugs.append({"kind": "prune_main_spine", "trigger": ",".join(sorted(spine_trigs)),
+                            "suggestion": "Select 3-5 load-bearing headline theorems/claims for main text and route secondary closures to an explicit Main|Appendix|Cut table.",
+                            "why": "Cramming 9-12 results into main text forces Beat-4 shopping lists and starves every theorem of intuition and toy examples."})
     return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits), "exposition_ml": exp_ml, "upstream_suggestions": up_sugs}
 
 
@@ -740,10 +746,16 @@ def check_paper_dir(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> di
                 if p.resolve() in seen or p.name.endswith("_zh.tex") or "sections_zh" in p.relative_to(paper_dir).parts: continue
                 txt = p.read_text(encoding="utf-8-sig", errors="replace")
                 if "\\begin{document}" not in _clean_tex_no_envs(txt) and not _is_standalone_tikz(txt): pairs.append((p.relative_to(paper_dir).as_posix(), txt))
-        return check_narrative_texts(pairs, cfg=cfg)
-    return check_narrative_texts(
-        [(p.relative_to(paper_dir).as_posix(), txt) for p in texs if not _is_standalone_tikz(txt := p.read_text(encoding="utf-8-sig", errors="replace"))], cfg=cfg
-    )
+        out = check_narrative_texts(pairs, cfg=cfg)
+    else:
+        out = check_narrative_texts(
+            [(p.relative_to(paper_dir).as_posix(), txt) for p in texs if not _is_standalone_tikz(txt := p.read_text(encoding="utf-8-sig", errors="replace"))], cfg=cfg
+        )
+    dis = {str(x).strip().upper() for x in ((cfg or {}).get("disable_narrative_checks") or (cfg or {}).get("narrative_checks_allow") or [])}
+    for code, msg in rds_paper_theory_ml.scan_blueprint_hygiene(paper_dir)["warnings"]:
+        if code.upper() not in dis:
+            out["warnings"].append(f"{code} {msg}")
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -548,7 +548,7 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         exit_on_error=False,
     )
     ap.add_argument("target", nargs="?", type=Path, default=None)
-    ap.add_argument("--stage", choices=("science", "story", "language", "visual"), default=None)
+    ap.add_argument("--stage", choices=("wave1", "science", "story", "language", "visual"), default=None)
     ap.add_argument("--since", default=None)
     ap.add_argument("--code", action="append", type=Path, default=[])
     ap.add_argument("--with-paper", action="store_true")
@@ -693,7 +693,13 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
                 if not pr.get("ok", True) and not pr_errs:
                     errors.append(f"pdf_readability: failed without error details on {eff_pdf.name}")
 
-        if stage or since_ref or ws.get("polish_snapshot"):
+        if stage == "wave1":
+            checks_run.append("wave1_pilot")
+            gcfg = cli._load_script("rds_latex_lib").read_paper_gate_cfg(paper_target)
+            w1_errs = cli._load_script("rds_paper_theory_ml").evaluate_wave1_pilot(paper_target, warnings, cfg=gcfg)
+            check_statuses["wave1_pilot"] = "FAIL" if w1_errs else "PASS"
+            errors.extend(w1_errs)
+        elif stage or since_ref or ws.get("polish_snapshot"):
             checks_run.append(f"stage_diff({stage or 'language'})")
             pd = cli._load_skill("paper-write", "polish_diff")
             try:
