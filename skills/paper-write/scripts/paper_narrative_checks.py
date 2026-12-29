@@ -557,7 +557,18 @@ def check_narrative_texts(
     _check_tables_and_parity(ordered_clean, len(main_body), lambda c, m: _emit(warnings, c, m))
     main_clean_files = [(r, c) for r, c in clean_files if _norm_rel_tex(r) not in app_rels]
     exp_ml = rds_paper_theory_ml.check_theory_exposition(main_clean_files, main_body, lambda c, m: _emit(warnings, c, m), cfg=conf)
-    return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits), "exposition_ml": exp_ml}
+    w_codes = {w.split(" ", 1)[0] for w in warnings}
+    up_sugs: list[dict[str, str]] = []
+    if conf.get("deadline_freeze") is not True:
+        if w_codes & {"THEOREM-CHECKLIST", "THEOREM-BLOAT", "THEORY-EXPOSITION-RISK"}:
+            up_sugs.append({"kind": "elevate_theory", "trigger": ",".join(sorted(w_codes & {"THEOREM-CHECKLIST", "THEOREM-BLOAT", "THEORY-EXPOSITION-RISK"})),
+                            "suggestion": "Run `/lakatos` (`rds review --mode theory-audit`) to check if the mathematical object is one order too low before sentence-editing.",
+                            "why": "Bloated multi-part theorems usually signal a low-level object rather than a prose issue."})
+        if "TAB-OURS-FRAGMENTATION" in w_codes:
+            up_sugs.append({"kind": "simplify_method", "trigger": "TAB-OURS-FRAGMENTATION",
+                            "suggestion": "Run `/unify` (`rds review --mode method-audit`) to unify ad-hoc method variants instead of explaining them away in prose.",
+                            "why": "Fragmented method rows indicate patchwork switches that hurt both method and story."})
+    return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits), "exposition_ml": exp_ml, "upstream_suggestions": up_sugs}
 
 
 def _extract_tab_body(tab_raw: str) -> str:

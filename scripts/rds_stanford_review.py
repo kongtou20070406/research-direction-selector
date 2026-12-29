@@ -537,6 +537,10 @@ def format_stanford_review(
         lines.append(f"- **Cadence IG Channel Drivers** *(advisory)*: {', '.join(p for p in drv_parts if p)}")
 
     lines.extend(["", "## 5. Actionable Revision Roadmap (Zero-Cognitive-Load Split)"])
+    import rds_research_audit as _rra
+
+    if mu_lines := _rra.render_method_upgrade_section(payload):
+        lines.extend(mu_lines)
     lines.append("### AI Auto-Fix Queue (Zero Human Effort Needed)")
     lines.extend([f"- {af}" for af in auto_fixes[:9]] if auto_fixes else ["- No automated prose or relocation edits required."])
     lines.append("### Human Decisions Needed (<= 2 High-Leverage Questions Only)")

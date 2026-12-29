@@ -116,6 +116,13 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
         for a in raw_amp if isinstance(a, dict) and str(a.get("action") or "").strip()
     ]
     cm = [c for c in (obj.get("claim_evidence_matrix") or []) if isinstance(c, dict)] if isinstance(obj.get("claim_evidence_matrix"), list) else []
+    raw_mu = obj.get("method_upgrade_ideas") if isinstance(obj.get("method_upgrade_ideas"), list) else []
+    mu_ideas = [
+        {"pain_in_paper": str(m.get("pain_in_paper") or "").strip(), "kind": str(m.get("kind") or "fix_gap").strip(),
+         "suggestion": str(m.get("suggestion") or "").strip(), "why_better_than_prose_patch": str(m.get("why_better_than_prose_patch") or "").strip(),
+         "cost": str(m.get("cost") or "").strip()}
+        for m in raw_mu if isinstance(m, dict) and str(m.get("suggestion") or "").strip()
+    ]
     return {
         "persona": persona, "score_6": None if formative else round(float(s6), 2), "confidence": conf,
         "claim_alignment": str(obj.get("claim_alignment") or "partial").lower(), "summary": summary,
@@ -127,7 +134,7 @@ def normalize_review(obj: dict, persona: str, *, enforce_threatens: bool = False
         "ai_slop_tells": as_str_list(obj.get("ai_slop_tells")),
         "subscores": subscores, "escalation_needed": esc_raw if esc_raw in ESCALATION_ENUM else ("none" if not esc_raw else "invalid"),
         "escalation_reason": str(obj.get("escalation_reason") or "").strip(), "strengths": strengths, "weaknesses": weaknesses,
-        "buried_assets": as_str_list(obj.get("buried_assets")), "amplify_moves": amplifies,
+        "buried_assets": as_str_list(obj.get("buried_assets")), "amplify_moves": amplifies, "method_upgrade_ideas": mu_ideas,
         "blockers": blockers, "demoted_count": len(demoted), "claim_evidence_matrix": cm,
         "manuscript_sha": str(obj.get("manuscript_sha") or ""),
     }

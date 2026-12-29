@@ -199,7 +199,11 @@ def scan_upstream_drift(project_root: Path, *, now: float | None = None) -> dict
             if isinstance(props, list) and len(props) >= 5:
                 hyp_count = len(props)
                 falsif = sum(1 for pr in props if isinstance(pr, dict) and str(pr.get("status", "")).lower() == "falsified")
-                zero_falsif = falsif == 0
+                nb_has_falsif = any(
+                    (root / fn).is_file() and _FALSIFIED_CUE_RE.search((root / fn).read_text(encoding="utf-8-sig", errors="replace"))
+                    for fn in ("NOTEBOOK.md", "BELIEFS.md")
+                )
+                zero_falsif = (falsif == 0) and not nb_has_falsif
         except (OSError, ValueError):
             pass
     elif (nb_p := root / "NOTEBOOK.md").is_file():
@@ -598,6 +602,126 @@ def _run_blind_audit(
         }
     _rpa._atomic_write_json(out_dir / f"{mode.replace('-', '_')}_summary.json", res)
     return res
+
+
+def is_deadline_freeze(target: Path | None = None, *, cli_deadline: bool = False) -> bool:
+    """Return True ONLY when explicitly in deadline-freeze mode; default False (open-research method upgrades ON)."""
+    if cli_deadline:
+        return True
+    if target is None:
+        return False
+    p = Path(target).expanduser()
+    base = p if p.is_dir() else p.parent
+    for cand in (base / "paper_gate.json", base.parent / "paper_gate.json"):
+        if cand.is_file():
+            try:
+                cfg = json.loads(cand.read_text(encoding="utf-8-sig"))
+                if isinstance(cfg, dict) and cfg.get("deadline_freeze") is True:
+                    return True
+            except (OSError, ValueError):
+                pass
+    return False
+
+
+def extract_method_upgrade_suggestions(payload: dict[str, Any], *, deadline_freeze: bool = False) -> list[dict[str, str]]:
+    """Collect concrete method/theory upgrade ideas surfaced during paper revision (unless deadline-frozen)."""
+    if deadline_freeze or payload.get("deadline_freeze") is True:
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(kind: str, pain: str, suggestion: str, why: str = "", cost: str = "") -> None:
+        s_clean = _one_line(suggestion, 240)
+        if not s_clean or (key := s_clean.lower()[:80]) in seen:
+            return
+        seen.add(key)
+        out.append({
+            "kind": _one_line(kind or "method_upgrade", 28),
+            "pain": _one_line(pain or "revision friction", 120),
+            "suggestion": s_clean,
+            "why": _one_line(why, 180),
+            "cost": _one_line(cost, 48),
+        })
+
+    sources: list[dict[str, Any]] = [payload]
+    for rev in (payload.get("reviews") or []):
+        if isinstance(rev, dict):
+            sources.append(rev)
+    for src in sources:
+        for idea in (src.get("method_upgrade_ideas") or []):
+            if isinstance(idea, dict):
+                _add(
+                    str(idea.get("kind") or "method_upgrade"),
+                    str(idea.get("pain_in_paper") or idea.get("pain") or ""),
+                    str(idea.get("suggestion") or ""),
+                    str(idea.get("why_better_than_prose_patch") or idea.get("why") or ""),
+                    str(idea.get("cost") or ""),
+                )
+        if src.get("patchwork_bloat_flag") is True:
+            _add(
+                "simplify_method",
+                "patchwork_bloat_flag in review",
+                "Run `/unify` (`rds review --mode method-audit`) to amputate non-load-bearing switches/heads before rewriting prose.",
+                "Simplifying the method eliminates defensive caveats.",
+            )
+        if str(src.get("escalation_needed") or "").strip().lower() == "rollback_to_tier1":
+            _add(
+                "fix_gap",
+                "reviewer requested Tier-1 method rollback",
+                str(src.get("escalation_reason") or "Fix underlying method/control flaw before prose polish."),
+                "Prose polish cannot repair a method gap.",
+            )
+
+    adv = payload.get("advisor") if isinstance(payload.get("advisor"), dict) else {}
+    if str(payload.get("consensus_verdict") or adv.get("patch_verdict") or "").upper() == "UPGRADE_METHOD_OR_THEORY_FIRST":
+        _add(
+            "upgrade_first",
+            "Advisor verdict UPGRADE_METHOD_OR_THEORY_FIRST",
+            str(adv.get("verdict_reason") or "Upgrade the method or mathematical object before rewriting prose."),
+            "Higher ceiling than stacking prose caveats.",
+        )
+    for bet in (adv.get("high_leverage_bets") or []):
+        if isinstance(bet, dict) and bet.get("action"):
+            _add(
+                "high_leverage_bet",
+                str(bet.get("unlocks_claim") or "ceiling upgrade"),
+                str(bet["action"]),
+                str(bet.get("vs_amputate_tradeoff") or bet.get("ceiling_jump") or ""),
+                str(bet.get("compute_cost") or ""),
+            )
+
+    triage = payload.get("triage") if isinstance(payload.get("triage"), dict) else {}
+    for b in (triage.get("evidence_blockers") or []) + (payload.get("blockers") or []):
+        if not isinstance(b, dict):
+            continue
+        if str(b.get("destination") or "").lower() == "track1_method" or str(b.get("cheapest_fix") or "").lower() == "experiment":
+            _add(
+                "fix_gap",
+                str(b.get("issue") or b.get("threatens") or "evidence gap"),
+                str(b.get("fix") or b.get("issue") or ""),
+                "Resolves root cause instead of narrowing claim.",
+            )
+    for u in (payload.get("upstream_suggestions") or []):
+        if isinstance(u, dict) and u.get("suggestion"):
+            _add(str(u.get("kind") or "upstream"), str(u.get("trigger") or ""), str(u["suggestion"]), str(u.get("why") or ""))
+    return out[:6]
+
+
+def render_method_upgrade_section(payload: dict[str, Any], *, deadline_freeze: bool = False) -> list[str]:
+    """Render concise Method & Theory Upgrade block for Stanford review Section 5 (empty when frozen or clean)."""
+    ideas = extract_method_upgrade_suggestions(payload, deadline_freeze=deadline_freeze)
+    if not ideas:
+        return []
+    lines = ["### Method & Theory Upgrade Ideas (Open-Research Mode — Before Settling for Prose Patches)"]
+    for it in ideas[:4]:
+        cost_s = f" [{it['cost']}]" if it["cost"] else ""
+        why_s = f" — *Why better than prose patch*: {it['why']}" if it["why"] else ""
+        lines.append(f"- **[{it['kind']}]** *(pain: {it['pain']})*{cost_s} {it['suggestion']}{why_s}")
+    lines.append(
+        "- *Deep-dive*: run `/unify` (`--mode method-audit`) or `/lakatos` (`--mode theory-audit`) "
+        "if upgrading beats shrinking scope; pass `--deadline` only to freeze the method."
+    )
+    return lines
 
 
 def run_method_audit(target: Path, **kw: Any) -> dict[str, Any]:

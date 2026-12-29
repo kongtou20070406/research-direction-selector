@@ -466,15 +466,16 @@ def tier_rubric_clause(tier: str) -> str:
         )
     if t == "exposition":
         return (
-            "Review Tier=exposition (Human Readability, Tables & Presentation ONLY): evaluate plain scholarly prose, "
+            "Review Tier=exposition (Human Readability, Tables & Presentation + Method-Friction Diagnostic): evaluate plain scholarly prose, "
             "natural-language Method exposition (flag inline-math clutter, coined compound jargon, and stray monospace code tokens), "
             "3-layer abstraction discipline, separation of Main Results vs. Ablation tables, concise captions, visual clarity, "
             "AI-slop tells, and close-read precision (5+ combined cross-section close-read defects—symbols/indices, first-use "
             "grounding or coined headings, claim-exhibit mismatches, ghost claims/hidden confounders, or abstraction-layering "
             "leaks—aggregate into 1 major presentation blocker). Report overall `score_6` (1-6) and `subscores.exposition`. "
-            "Do NOT prescribe new experiments directly; if a passage cannot be stated cleanly because the underlying framing/table "
-            "structure or method itself is flawed, set `escalation_needed` to `rollback_to_tier2` or `rollback_to_tier1` with "
-            "`escalation_reason` so the author can approve rollback.\n"
+            "Do NOT prescribe new experiments as blocking prose rejections; instead, whenever a passage is hard to state cleanly "
+            "because the underlying method, baseline gap, or mathematical object is patchwork or one level too low, record "
+            "concrete fixes in `method_upgrade_ideas` and set `escalation_needed` to `rollback_to_tier2` or `rollback_to_tier1` "
+            "with `escalation_reason`.\n"
         )
     return (
         "Review Tier=all (Full Separated Evaluation): score Method & Soundness (`subscores.method`), "
@@ -491,9 +492,26 @@ def build_tier_prompt_tail(
     taste_header: str = "",
     focus: str = "",
     audit_summary: str | dict[str, Any] | None = None,
+    deadline_freeze: bool = False,
 ) -> str:
-    """Emit strictly tier-scoped instructions and JSON schema so Method/Novelty rounds never mix prose checks."""
+    """Emit tier-scoped instructions and JSON schema, surfacing method/theory upgrades unless deadline-frozen."""
     t = (tier or "all").strip().lower()
+    upgrade_rule = (
+        "Deadline-freeze mode (`deadline_freeze=true`): keep the method and experiments frozen; restrict fixes to honest scope "
+        "calibration, table/appendix routing, and prose clarity (leave `method_upgrade_ideas` empty).\n"
+        if deadline_freeze
+        else (
+            "Open-research mode (NOT deadline-frozen): papers are only an expression outlet—treat writing friction as a diagnostic "
+            "for the method and theory. Whenever a passage demands defensive caveats, exposes a lagging benchmark, packs ad-hoc "
+            "switches, or forces a 3+ part bloated theorem, actively populate `method_upgrade_ideas` with concrete method "
+            "simplifications, gap fixes, elevated mathematical objects, or <=5-min probes instead of defaulting to `narrow` prose.\n"
+        )
+    )
+    mu_schema = (
+        '"method_upgrade_ideas": [{"pain_in_paper": "...", '
+        '"kind": "simplify_method|fix_gap|elevate_theory|five_min_probe", '
+        '"suggestion": "...", "why_better_than_prose_patch": "...", "cost": "..."}], '
+    )
     threat_hint = (
         "exact main claim invalidated (or close-read credibility for an aggregated 5+ close-read blocker)"
         if t in ("exposition", "all")
@@ -536,6 +554,7 @@ def build_tier_prompt_tail(
         return (
             REVIEW_ROUTING
             + det_clause
+            + upgrade_rule
             + blocker_rule
             + taste_header
             + focus_line
@@ -546,6 +565,7 @@ def build_tier_prompt_tail(
             + '"patchwork_bloat_flag": false, '
             + '"common_sense_counterexample": "minimal 2-point counterexample or \'none\'", '
             + '"strengths": [...], "weaknesses": [...], '
+            + mu_schema
             + blocker_schema
             + '"sources_consulted": [...]}\n\n'
         )
@@ -553,6 +573,7 @@ def build_tier_prompt_tail(
         return (
             REVIEW_ROUTING
             + det_clause
+            + upgrade_rule
             + "Flag both overclaiming AND timid underselling of verified wins; identify buried high-value evidence "
             + "and concrete amplification moves.\n"
             + blocker_rule
@@ -567,6 +588,7 @@ def build_tier_prompt_tail(
             + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
             + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", '
             + '"action": "...", "why_5_to_6": "..."}], '
+            + mu_schema
             + blocker_schema
             + '"sources_consulted": [...]}\n\n'
         )
@@ -575,6 +597,7 @@ def build_tier_prompt_tail(
             ai_slop_rule
             + REVIEW_ROUTING
             + det_clause
+            + upgrade_rule
             + blocker_rule
             + taste_header
             + focus_line
@@ -586,6 +609,7 @@ def build_tier_prompt_tail(
             + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
             + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", '
             + '"action": "...", "why_5_to_6": "..."}], '
+            + mu_schema
             + blocker_schema
             + '"sources_consulted": [...]}\n\n'
         )
@@ -593,6 +617,7 @@ def build_tier_prompt_tail(
         REVIEW_RUBRIC
         + REVIEW_ROUTING
         + det_clause
+        + upgrade_rule
         + "Apply readable clinical precision: flag both hype/overclaiming AND timid underselling of verified wins; "
         + "identify buried high-value evidence and concrete 4/6->5-6/6 amplification moves grounded strictly in evidence.\n"
         + ai_slop_rule
@@ -613,6 +638,7 @@ def build_tier_prompt_tail(
         + '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
         + '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", '
         + '"action": "...", "why_5_to_6": "..."}], '
+        + mu_schema
         + blocker_schema
         + '"sources_consulted": [...]}\n\n'
     )
