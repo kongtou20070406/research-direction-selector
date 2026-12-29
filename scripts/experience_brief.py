@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -22,8 +23,11 @@ import rds_freshness  # noqa: E402
 import rds_frontier  # noqa: E402
 import rds_hook_signals  # noqa: E402
 import rds_profile  # noqa: E402
+import rds_research_audit  # noqa: E402
 import rds_taste  # noqa: E402
 import rds_workspace  # noqa: E402
+
+_now_ts = time.time
 
 MAX_CHARS = 1800
 DELTA_MAX_CHARS = 900
@@ -195,6 +199,9 @@ def _load_brief_cache(cfile: Path) -> tuple[dict, bool]:
         "nb_primary_sig": str(raw.get("nb_primary_sig") or ""),
         "nb_sec_sig": str(raw.get("nb_sec_sig") or ""),
         "tl_sig": str(raw.get("tl_sig") or ""),
+        "drift_sig": str(raw.get("drift_sig") or ""),
+        "turn_count": int(raw.get("turn_count") or 0),
+        "last_reflect_ts": float(raw.get("last_reflect_ts") or 0.0),
     }
     return norm, True
 
@@ -334,6 +341,17 @@ def build_brief(
     suppress = _should_suppress_anchors(
         prompt, root, same_prompt=same_prompt, last_prompt_sig=(last_p_sig if is_delta else ""),
     )
+    now_t = float(_now_ts())
+    has_research_markers = any((root / m).is_file() for m in ("GOAL.md", "NOTEBOOK.md", "BELIEFS.md", "program.json"))
+    drift_info = (
+        rds_research_audit.scan_upstream_drift(root, now=now_t)
+        if (has_research_markers and not _is_rds_tool_repo(root) and not suppress)
+        else {"signals": [], "drift_sig": ""}
+    )
+    drift_signals: list[str] = list(drift_info.get("signals") or [])
+    drift_sig = str(drift_info.get("drift_sig") or "")
+    if drift_signals and not is_delta:
+        pre_sections.append("上游方法/理论漂移信号\n" + "\n".join(f"- {s}" for s in drift_signals[:2]))
     raw_anchors = [] if suppress else _select_hook_anchors(prompt, root, prof)
     prev_seen = list(prev.get("seen_anchors") or [])
     seen_set = set(prev_seen)
@@ -406,6 +424,26 @@ def build_brief(
                 emitted_ids.append(aid)
                 break
 
+        next_drift_sig = prev.get("drift_sig") or ""
+        if not drift_sig:
+            next_drift_sig = ""
+        elif drift_sig != next_drift_sig and drift_signals:
+            dline = _clip_delta_line("- ", drift_signals[0], min(220, _rem_chars()))
+            if dline and _delta_total(dline) <= DELTA_MAX_CHARS:
+                delta_parts.append(dline)
+                next_drift_sig = drift_sig
+
+        next_turns = int(prev.get("turn_count") or 0) + 1
+        next_reflect_ts = float(prev.get("last_reflect_ts") or 0.0) or now_t
+        if has_research_markers and not _is_rds_tool_repo(root) and not suppress:
+            elapsed_m = max(0.0, (now_t - next_reflect_ts) / 60.0)
+            if nudge := rds_research_audit.build_reflection_nudge(next_turns, elapsed_m, drift_signals=drift_signals):
+                rline = _clip_delta_line("- ", nudge, min(240, _rem_chars()))
+                if rline and _delta_total(rline) <= DELTA_MAX_CHARS:
+                    delta_parts.append(rline)
+                    next_turns = 0
+                    next_reflect_ts = now_t
+
         cache_obj = {
             "cache_version": _CACHE_VERSION,
             "seen_anchors": _merge_seen(prev_seen, emitted_ids),
@@ -415,6 +453,9 @@ def build_brief(
             "nb_primary_sig": next_nb_primary_sig,
             "nb_sec_sig": next_nb_sec_sig,
             "tl_sig": next_tl_sig,
+            "drift_sig": next_drift_sig,
+            "turn_count": next_turns,
+            "last_reflect_ts": next_reflect_ts,
         }
         if cfile is not None:
             _save_brief_cache(cfile, cache_obj)
@@ -456,6 +497,9 @@ def build_brief(
             "nb_primary_sig": nb_primary_sig,
             "nb_sec_sig": nb_sec_sig,
             "tl_sig": tl_sig,
+            "drift_sig": drift_sig,
+            "turn_count": 1,
+            "last_reflect_ts": now_t,
         }
         _save_brief_cache(cfile, cache_obj)
 
