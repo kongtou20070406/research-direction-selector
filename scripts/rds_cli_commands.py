@@ -36,6 +36,9 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
         if mv == "advisor":
             step = 1 if "=" in tok else 2
             return cli._load_script("rds_paper_advisor").main(rest[:idx] + rest[idx + step :])
+        if mv in ("method-audit", "theory-audit"):
+            step = 1 if "=" in tok else 2
+            return cli._load_script("rds_research_audit").main(["--mode", mv, *(rest[:idx] + rest[idx + step :])])
         if mv == "challenge":
             print(
                 "rds review: `--mode challenge` was retired; use `rds ask` or `rds review --mode advisor`.",

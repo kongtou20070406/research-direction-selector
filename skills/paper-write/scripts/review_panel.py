@@ -701,7 +701,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Unified Gate 1-3 blind conference review & code-audit engine.")
     specs: tuple[tuple[str, dict[str, Any]], ...] = (
         ("target", {"nargs": "?", "type": Path, "default": None, "help": "Manuscript directory, .tex, or .pdf"}),
-        ("--mode", {"choices": ("review", "pitch", "outline", "freeze", "code-audit", "closeread", "advisor", "reader"), "default": "review"}),
+        ("--mode", {"choices": ("review", "pitch", "outline", "freeze", "code-audit", "closeread", "advisor", "reader", "method-audit", "theory-audit"), "default": "review"}),
         ("--out-dir", {"type": Path, "default": None}),
         ("--venue", {"default": "ICML"}),
         ("--model", {"default": ""}),
@@ -840,6 +840,16 @@ def main(argv: list[str] | None = None) -> int:
             archetype=args.archetype, dry_run=eff_dry,
         )
         _emit_res(res, out_dir)
+        return 0 if (eff_dry or res.get("ok")) else 1
+    if args.mode in ("method-audit", "theory-audit"):
+        import rds_research_audit as _rra
+
+        res = _rra._run_blind_audit(
+            args.mode, args.target, out_dir=out_dir, code_path=args.code, model=args.model,
+            cross_family=args.cross_family, cross_model=args.cross_model, effort=args.effort,
+            focus=args.focus, timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry,
+        )
+        print(_rra.format_audit_compact(res, out_dir=out_dir) if args.compact else json.dumps(res, ensure_ascii=False, indent=2), end="" if args.compact else "\n")
         return 0 if (eff_dry or res.get("ok")) else 1
     if args.mode == "advisor":
         import rds_paper_advisor as _rpa
