@@ -48,6 +48,7 @@ memory_sync_plan = obelisk_cli.memory_sync_plan
 recall_failures = obelisk_telemetry.recall_failures
 recall_messages = obelisk_telemetry.recall_messages
 recall_telemetry = obelisk_telemetry.recall_telemetry
+recall_longitudinal = obelisk_telemetry.recall_longitudinal
 evaluate_error_budget = obelisk_telemetry.evaluate_error_budget
 run_trace = obelisk_telemetry.run_trace
 run_compact = obelisk_telemetry.run_compact

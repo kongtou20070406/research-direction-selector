@@ -26,7 +26,7 @@ _SKIP_DIR_NAMES = frozenset({
 })
 _SUBCOMMANDS = frozenset({
     "memories", "remember", "forget", "context", "file-history", "sync-plan",
-    "failures", "messages", "telemetry", "trace", "compact", "health",
+    "failures", "messages", "telemetry", "longitudinal", "trace", "compact", "health",
 })
 
 
@@ -501,6 +501,21 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
             print(f"RDS RECALL COMPACT :: error: {res.get('error')}", file=sys.stderr)
             return 1
         print(f"RDS RECALL COMPACT [OK] :: {json.dumps(res.get('parsed'), ensure_ascii=False)}")
+        return 0
+
+    if sub == "longitudinal":
+        ap = _mk_parser("rds recall longitudinal", "Monthly longitudinal researcher rhythm, concurrency & compaction telemetry.")
+        ap.add_argument("--year", type=int, default=2026)
+        args = ap.parse_args(rest)
+        res = ob.recall_longitudinal(year=args.year, no_refresh=args.no_refresh, local_only=args.local_only, timeout=args.timeout)
+        if args.as_json:
+            return _emit_json(res)
+        if not res["ok"]:
+            print(f"RDS RECALL LONGITUDINAL :: error: {res.get('error')}", file=sys.stderr)
+            return 1
+        print(f"RDS RECALL LONGITUDINAL [{args.year}] :: months={len(res['months'])} ({res.get('elapsed_s')}s)")
+        for m in res["months"]:
+            print(f"  {m['month']}: sessions={m['sessions']} projects={m['distinct_projects']} compactions={m['compactions']} errs={m['harness_errors']}")
         return 0
 
     if sub == "health":

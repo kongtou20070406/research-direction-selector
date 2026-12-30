@@ -47,54 +47,30 @@ def _extract_brief_fields(st: dict) -> dict[str, str]:
     fresh = st.get("freshness") if isinstance(st.get("freshness"), dict) else {}
     defects = st.get("top_defects") if isinstance(st.get("top_defects"), list) else []
 
-    if "project" in st:
-        project = "" if st["project"] is None else str(st["project"])
+    if "project" in st: project = "" if st["project"] is None else str(st["project"])
     else:
         raw_root = str(st.get("project_root") or "").strip()
         project = Path(raw_root).name if raw_root else ""
 
-    if "stage" in st:
-        stage = "" if st["stage"] is None else str(st["stage"])
-    elif surface.get("polish_active"):
-        stage = "polish"
-    elif gates.get("review_gate") or gates.get("review_score_6") is not None:
-        stage = "review"
-    elif st.get("paper_dir") and gates.get("pitch_ready") is not None:
-        stage = "paper"
-    elif st.get("paper_dir"):
-        stage = "pitch"
-    elif st.get("program"):
-        stage = "program"
-    elif surface.get("goal"):
-        stage = "explore"
-    else:
-        stage = "init"
+    if "stage" in st: stage = "" if st["stage"] is None else str(st["stage"])
+    elif surface.get("polish_active"): stage = "polish"
+    elif gates.get("review_gate") or gates.get("review_score_6") is not None: stage = "review"
+    elif st.get("paper_dir") and gates.get("pitch_ready") is not None: stage = "paper"
+    elif st.get("paper_dir"): stage = "pitch"
+    elif st.get("program"): stage = "program"
+    elif surface.get("goal"): stage = "explore"
+    else: stage = "init"
 
-    if "state" in st:
-        state = "" if st["state"] is None else str(st["state"])
-    elif st.get("requires_human"):
-        state = "needs_human"
-    elif defects:
-        state = "blocked"
-    elif st.get("stall"):
-        state = "stalled"
-    elif fresh.get("stale"):
-        state = "stale"
-    elif st.get("advisories"):
-        state = "advisory"
-    else:
-        state = "ok"
+    if "state" in st: state = "" if st["state"] is None else str(st["state"])
+    elif st.get("requires_human"): state = "needs_human"
+    elif defects: state = "blocked"
+    elif st.get("stall"): state = "stalled"
+    elif fresh.get("stale"): state = "stale"
+    elif st.get("advisories"): state = "advisory"
+    else: state = "ok"
 
-    if "next" in st:
-        nxt = "" if st["next"] is None else str(st["next"])
-    else:
-        nxt = str(st.get("next_cmd") or "")
-
-    if "blocker" in st:
-        blocker = "" if st["blocker"] is None else str(st["blocker"])
-    else:
-        blocker = str(defects[0]) if defects else ""
-
+    nxt = ("" if st["next"] is None else str(st["next"])) if "next" in st else str(st.get("next_cmd") or "")
+    blocker = ("" if st["blocker"] is None else str(st["blocker"])) if "blocker" in st else (str(defects[0]) if defects else "")
     return {"project": project, "stage": stage, "state": state, "next": nxt, "blocker": blocker}
 
 
@@ -307,12 +283,20 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
     if prog_path.is_file():
         prog_mod = _load_gate_mod("program")
         chk = prog_mod.check_program(prog_path, root=root)
-        roll = prog_mod.rollup_propositions(prog_mod.load(prog_path))
+        loaded_prog = prog_mod.load(prog_path)
+        roll = prog_mod.rollup_propositions(loaded_prog)
+        prop_map = {str(p.get("id")): p for p in (loaded_prog.get("propositions") or []) if isinstance(p, dict)}
+        next_probes = [
+            f"{u['id']}: {prop_map[u['id']]['next_probe']}"
+            for u in roll["unproven_nodes"][:6]
+            if isinstance(prop_map.get(u["id"]), dict) and str(prop_map[u["id"]].get("next_probe") or "").strip()
+        ]
         prog_summary = {
             "ok": chk["ok"],
             "counts": roll["counts"],
             "ready_leaves": roll["ready_leaves"][:6],
             "unproven": [u["id"] for u in roll["unproven_nodes"][:6]],
+            "next_probes": next_probes,
             "legacy_count": len(roll["legacy_statuses"]),
         }
         if not chk["ok"]:
@@ -364,9 +348,19 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             if a_mt < p_mt:
                 advisories.append(f"ADVISOR_RECOMMENDED: patch accumulation detected; run `rds review {_quote_cmd_path(pdir or root)} --mode advisor --compact`")
 
-    paper_next_hint = ""
-    decisions_count = 0
-    abstract_status: dict | None = None
+    paper_next_hint, decisions_count, abstract_status = "", 0, None
+    root_open_qs, session_pins_info = [], {}
+    try:
+        import rds_session_pins as _rsp
+        root_open_qs, session_pins_info, brk_msg = _rsp.collect_pins_and_breaker_status(root)
+        if brk_msg:
+            defects.insert(0, brk_msg)
+    except Exception:
+        pass
+    if not root_open_qs and (root_qf := root / ".rds" / "user_questions.jsonl").is_file():
+        root_open_qs = [r for r in read_jsonl_tail(root_qf)[0] if isinstance(r, dict) and r.get("status") == "open"]
+    if root_open_qs:
+        defects.insert(0, f"OPEN_USER_QUESTION: answer `{root_open_qs[0].get('id', 'Q')}` first ({str(root_open_qs[0].get('question', ''))[:72]})")
     if pdir:
         try:
             import rds_paper_cockpit as _rpc_st
@@ -382,16 +376,18 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         except Exception:
             pass
         q_file = pdir / ".rds" / "user_questions.jsonl"
-        if q_file.is_file():
+        if q_file.is_file() and not root_open_qs:
             open_qs = [r for r in read_jsonl_tail(q_file)[0] if isinstance(r, dict) and r.get("status") == "open"]
             if open_qs:
+                root_open_qs = open_qs
                 defects.insert(0, f"OPEN_USER_QUESTION: answer `{open_qs[0].get('id', 'Q')}` first ({str(open_qs[0].get('question', ''))[:72]})")
         dec_file = pdir / ".rds" / "decisions.jsonl"
         if dec_file.is_file():
             decisions_count = len(read_jsonl_tail(dec_file)[0])
         next_md_p = pdir / ".rds" / "NEXT.md"
         if next_md_p.is_file():
-            paper_next_hint = _first_line(next_md_p, 160)
+            nxt_lines = [ln.strip() for ln in next_md_p.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
+            paper_next_hint = " | ".join(ln for ln in nxt_lines if ln.startswith(("#", "- BLOCKING", "- NEXT")))[:220] or _first_line(next_md_p, 160)
         grant_p = pdir / ".rds" / "human_grant.json"
         basis_p = pdir / ".rds" / "paper_basis.json"
         if basis_p.is_file():
@@ -410,10 +406,15 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
     q_target = _quote_cmd_path(pdir or root)
     q_goal = _quote_cmd_path(goal_path)
     q_prog = _quote_cmd_path(prog_path)
-    if stall_info.get("flagged") and prog_path.is_file():
+    if root_open_qs:
+        requires_human = False
+        next_cmd = f"rds pin resolve {root_open_qs[0].get('id', 'latest')} \"<answer>\" --target {q_root}"
+    elif stall_info.get("flagged") and prog_path.is_file():
         leaves = (prog_summary or {}).get("ready_leaves") or []
         target_prop = leaves[0] if leaves else ""
         next_cmd = f"rds program split {q_prog}" + (f" --id {target_prop}" if target_prop else "") + " --out-dir scratch/split"
+    elif pdir and requires_human:
+        next_cmd = f"rds paper curate {q_pdir}"
     elif pdir and not pitch:
         next_cmd = f"rds pitch {q_pdir}"
     elif panel:
@@ -430,10 +431,12 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             next_cmd = f"rds gate {q_target} --milestone --no-sorry"
     elif pdir:
         next_cmd = f"rds gate {q_pdir} --milestone --no-sorry"
-    elif prog_summary and prog_summary["unproven"]:
-        next_cmd = f"rds program rollup {q_prog}"
+    elif prog_summary and prog_summary.get("next_probes"):
+        next_cmd = f"probe: {prog_summary['next_probes'][0]}"
     elif prog_summary and prog_summary["ready_leaves"]:
         next_cmd = f"rds program split {q_prog} --id {prog_summary['ready_leaves'][0]} --out-dir scratch/split"
+    elif prog_summary and prog_summary["unproven"]:
+        next_cmd = f"rds program rollup {q_prog}"
     elif goal_path.is_file() and not prog_path.is_file():
         next_cmd = f"rds program split {q_goal} --out-dir scratch/split"
     else:
@@ -481,6 +484,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "paper_next": paper_next_hint,
             "decisions_logged": decisions_count,
             "abstract": abstract_status,
+            "session_pins": session_pins_info,
         },
         "program": prog_summary,
         "recent_runs": run_scan["recent_runs"],
@@ -509,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("target", nargs="?", type=Path, default=None)
     ap.add_argument("--vault", type=Path, default=None, help="Optional vault path to read canonical `.rds/hub_state.json`")
     ap.add_argument("--all", action="store_true", help="Include all active RDS projects from canonical `hub_state.json`")
+    ap.add_argument("--recover", action="store_true", help="Emit <=15-line post-compaction Locked Constraint Header")
     ap.add_argument("--ai", action="store_true", help="Emit compact JSON pulse synced with `hub_state.json`")
     ap.add_argument("--json", action="store_true", help="Alias for --ai")
     density = ap.add_mutually_exclusive_group()
@@ -517,6 +522,14 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.brief and not (args.ai or args.json):
         ap.error("--brief requires --ai (or --json)")
+    if args.recover:
+        import rds_session_pins as _rsp
+        hdr = _rsp.render_recovery_header(args.target)
+        if args.ai or args.json:
+            print(json.dumps({"ok": True, "recovery_header": hdr, "pins": _rsp.load_pins(args.target)}, ensure_ascii=False, separators=(",", ":")))
+        else:
+            sys.stdout.write(hdr)
+        return 0
 
     st = collect_status(args.target, vault=args.vault, include_all=args.all)
     if args.ai or args.json:

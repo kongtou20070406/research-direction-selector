@@ -189,9 +189,11 @@ def scan_upstream_drift(project_root: Path, *, now: float | None = None) -> dict
                 latest_emp_mtime = mt
                 latest_emp_path = rel
 
+    import rds_toolkits as _rtk
+    prof_info = _rtk.infer_project_profile(root)
     recent_theory.sort(reverse=True)
     newer_theory = [rel for mt, rel in recent_theory if mt > latest_emp_mtime]
-    baroque_triggered = len(newer_theory) >= 4
+    baroque_triggered = len(newer_theory) >= 4 and not prof_info.get("exempt_baroque_theory_drift")
     emp_age_h = round((now_ts - latest_emp_mtime) / 3600.0, 1) if latest_emp_mtime > 0 else None
 
     # 3. Zero-falsification confirmation-bias smell
@@ -310,7 +312,8 @@ def evaluate_decision(
     is_pareto = bool(pareto_reasons)
 
     quality_errors: list[str] = []
-    if ck in ("narrow_caveat", "patch_flag") and (elevation_available or (float(gpu_minutes) == 0.0 and float(cpu_probe_minutes) > 0.0)):
+    cheap_elevation = elevation_available or (float(gpu_minutes) == 0.0 and 0.0 < float(cpu_probe_minutes) <= 20.0)
+    if ck in ("narrow_caveat", "patch_flag") and cheap_elevation:
         quality_errors.append(
             "DOMINATED_BY_ELEVATION: do not pick `narrow` prose caveats or boolean patch flags when a <=20m 0-GPU proof/probe elevation exists"
         )

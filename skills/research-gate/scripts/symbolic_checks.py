@@ -13,15 +13,15 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 _BYPASS_RE = re.compile(
-    r"(?:Lean\.ofReduce(?:Bool|Nat)\b"
-    r"|\b(sorry|admit|axiom|opaque|native_decide|unsafe|implemented_by|extern|partial)\b)"
+    r"(?:Lean\.ofReduce(?:Bool|Nat)\b|Lean\.(?:Environment\.)?addDecl\b|debug\.skipKernelTC\b"
+    r"|\b(sorry|admit|axiom|opaque|native_decide|unsafe|implemented_by|extern|partial|run_cmd)\b)"
 )
 _METAPROGRAM_RE = re.compile(r"^\s*(?:local\s+|scoped\s+)?(?:elab|elab_rules|macro|macro_rules)\b")
 _DATA_DECL_HEAD_RE = re.compile(r"^\s*(?:noncomputable\s+|private\s+|protected\s+)*(?:def|abbrev|instance)\b")
 _THM_DECL_HEAD_RE = re.compile(r"^\s*(?:private\s+|protected\s+)*(?:theorem|lemma|def|abbrev|instance|example)\b")
-_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.']+)")
+_IMPORT_RE = re.compile(r"^\s*(?:(?:public|meta)\s+)*import\s+(?:all\s+)?([A-Za-z0-9_.']+(?:\s+[A-Za-z0-9_.']+)*)")
 _WITNESS_RE = re.compile(r"(?:^\s*example\b|\b_witness\b|\bNonempty\b|∃|\bExists\b)", re.M)
-_PRINT_AXIOMS_RE = re.compile(r"^\s*#print\s+axioms\b", re.M)
+_PRINT_AXIOMS_RE = re.compile(r"^\s*#print\s+axioms\s+([A-Za-z0-9_.']+)", re.M)
 _STRICT_POS_HYP_RE = re.compile(r"\(\s*[A-Za-z0-9_']+\s*:\s*([A-Za-z0-9_']+)\s*(?:>|≥|>=)\s*0\s*\)")
 _STRICT_NEG_HYP_RE = re.compile(r"\(\s*[A-Za-z0-9_']+\s*:\s*([A-Za-z0-9_']+)\s*<\s*0\s*\)")
 _LEAN_CHAR_LIT_RE = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^'\\\n])'")
@@ -132,28 +132,170 @@ def scan_lean_file(path: Path) -> list[dict]:
     return hits
 
 
-def resolve_lean_imports(path: Path, search_roots: list[Path] | None = None) -> list[Path]:
-    """Resolve local Lean 4 `import Foo.Bar` modules across `search_roots` without touching `.lake` packages."""
+def resolve_lean_imports_ex(path: Path, search_roots: list[Path] | None = None) -> tuple[list[Path], list[str]]:
+    """Resolve local Lean 4 `import Foo.Bar` modules across `search_roots`, returning `(found_paths, unresolved_mods)`."""
     raw = path.read_text(encoding="utf-8-sig", errors="replace")
     masked = strip_lean_comments_and_strings(raw)
     roots = [r.resolve() for r in (search_roots or [path.parent, path.parent.parent]) if r and r.is_dir()]
     found: list[Path] = []
+    unresolved: list[str] = []
     for ln in masked.splitlines():
         m = _IMPORT_RE.match(ln)
         if not m:
             continue
-        mod = m.group(1).strip()
-        if mod.startswith(("Std.", "Init.", "Lean.", "Mathlib.", "Aesop.", "Qq.", "Batteries.")):
-            continue
-        rel = Path(*mod.split(".")).with_suffix(".lean")
-        for r in roots:
-            for cand in (r / rel, r / rel.name):
-                if cand.is_file() and ".lake" not in cand.parts:
-                    res = cand.resolve()
-                    if res != path.resolve() and res not in found:
-                        found.append(res)
+        for mod in m.group(1).split():
+            mod = mod.strip()
+            if mod in ("Std", "Init", "Lean", "Mathlib", "Aesop", "Qq", "Batteries") or mod.startswith(
+                ("Std.", "Init.", "Lean.", "Mathlib.", "Aesop.", "Qq.", "Batteries.")
+            ):
+                continue
+            parts = mod.split(".")
+            rel = Path(*parts).with_suffix(".lean")
+            cands_per_root = lambda r, _rel=rel, _n=len(parts): [r / _rel] if _n > 1 else [r / _rel, r / _rel.name]
+            matched = False
+            for r in roots:
+                for cand in cands_per_root(r):
+                    if cand.is_file() and ".lake" not in cand.parts:
+                        res = cand.resolve()
+                        if res != path.resolve() and res not in found:
+                            found.append(res)
+                        matched = True
+                        break
+                if matched:
                     break
-    return found
+            if not matched and mod not in unresolved:
+                unresolved.append(mod)
+    return found, unresolved
+
+
+def resolve_lean_imports(path: Path, search_roots: list[Path] | None = None) -> list[Path]:
+    return resolve_lean_imports_ex(path, search_roots)[0]
+
+
+STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+_AXIOM_OUT_RE = re.compile(r"depends\s+on\s+axioms:\s*\[([^\]]*)\]")
+
+
+def _check_printed_axioms(stdout_text: str) -> list[str]:
+    bad: list[str] = []
+    for m in _AXIOM_OUT_RE.finditer(stdout_text or ""):
+        for tok in (x.strip() for x in m.group(1).split(",") if x.strip()):
+            if tok not in STANDARD_LEAN_AXIOMS:
+                bad.append(tok)
+    return bad
+
+
+def write_lean_kernel_receipt(
+    visited: list[Path],
+    receipt_path: Path,
+    *,
+    toolchain: str,
+    axioms_stdout: str,
+    axioms: list[str] | None = None,
+    sorry_ax_count: int = 0,
+) -> Path:
+    """Emit a compiler-provenance Lean kernel receipt bound to `#print axioms` stdout and cone SHA-256s."""
+    import hashlib
+    import json
+
+    eff_ax = list(axioms) if axioms is not None else [
+        tok.strip()
+        for m in _AXIOM_OUT_RE.finditer(axioms_stdout or "")
+        for tok in m.group(1).split(",")
+        if tok.strip()
+    ]
+    stored_stdout = (axioms_stdout or "")[:32000]
+    fmap: dict[str, str] = {}
+    name_counts: dict[str, int] = {}
+    for vf in visited:
+        name_counts[vf.name] = name_counts.get(vf.name, 0) + 1
+    for vf in visited:
+        dig = hashlib.sha256(vf.read_bytes()).hexdigest()
+        fmap[vf.resolve().as_posix()] = dig
+        if name_counts[vf.name] == 1:
+            fmap[vf.name] = dig
+    payload = {
+        "runner": "rds.lean_kernel_runner.v1",
+        "toolchain": str(toolchain or "").strip(),
+        "returncode": 0,
+        "axioms": eff_ax,
+        "sorry_ax_count": int(sorry_ax_count),
+        "axioms_stdout": stored_stdout,
+        "axioms_stdout_sha256": hashlib.sha256(stored_stdout.encode("utf-8")).hexdigest(),
+        "file_sha256": fmap,
+    }
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return receipt_path
+
+
+def verify_lean_kernel_receipt(
+    visited: list[Path],
+    receipt_path: Path | None,
+    *,
+    has_unresolved_imports: bool = False,
+    has_print_axioms: bool = True,
+) -> tuple[bool, list[str], list[str]]:
+    """Verify SHA-256 & compiler-provenance Lean kernel receipt (`runner`, `toolchain`, `#print axioms` stdout digest)."""
+    if receipt_path is None or not receipt_path.is_file() or not visited:
+        return False, [], []
+    try:
+        import hashlib, json
+        rec = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False, ["unreadable Lean kernel receipt"], []
+    if not isinstance(rec, dict):
+        return False, ["Lean kernel receipt root must be a JSON object"], []
+    rc = rec.get("returncode")
+    if type(rc) is not int or rc != 0:
+        return False, ["Lean kernel receipt has non-zero or non-integer returncode"], []
+    runner_tag = str(rec.get("runner") or "").strip()
+    tc = str(rec.get("toolchain") or "").strip()
+    ax_out = str(rec.get("axioms_stdout") or "")
+    ax_sha = str(rec.get("axioms_stdout_sha256") or "").strip()
+    has_axiom_line = bool(_AXIOM_OUT_RE.search(ax_out) or "does not depend on any axioms" in ax_out)
+    if (
+        runner_tag != "rds.lean_kernel_runner.v1"
+        or not tc.lower().startswith(("lean", "lake"))
+        or not has_axiom_line
+        or hashlib.sha256(ax_out.encode("utf-8")).hexdigest() != ax_sha
+    ):
+        return False, [], ["Lean kernel receipt lacks verified compiler provenance (`runner`/`toolchain`/`#print axioms` stdout SHA-256)"]
+    raw_ax = rec.get("axioms")
+    sorry_cnt = rec.get("sorry_ax_count")
+    if not isinstance(raw_ax, list) or type(sorry_cnt) is not int or sorry_cnt < 0:
+        return False, ["Lean kernel receipt requires explicit `axioms` list and non-negative integer `sorry_ax_count`"], []
+    axioms = list(dict.fromkeys([*(str(a).strip() for a in raw_ax if str(a).strip()), *_check_printed_axioms(ax_out)]))
+    bad_ax = [a for a in axioms if a not in STANDARD_LEAN_AXIOMS]
+    if bad_ax or sorry_cnt > 0 or "sorryAx" in ax_out:
+        return False, [f"Lean kernel receipt reports non-standard axiom(s): {', '.join(bad_ax or ['sorryAx'])}"], []
+    files_map = rec.get("file_sha256")
+    if not isinstance(files_map, dict):
+        return False, ["Lean kernel receipt missing `file_sha256` dictionary"], []
+    printed_decls: list[str] = []
+    name_counts_v: dict[str, int] = {}
+    for vf in visited:
+        name_counts_v[vf.name] = name_counts_v.get(vf.name, 0) + 1
+    for vf in visited:
+        digest = hashlib.sha256(vf.read_bytes()).hexdigest()
+        pos_k = vf.resolve().as_posix()
+        ok_hash = (files_map.get(pos_k) == digest) or (files_map.get(str(vf)) == digest) or (
+            name_counts_v[vf.name] == 1 and files_map.get(vf.name) == digest
+        )
+        if not ok_hash:
+            return False, [], [f"Lean kernel receipt SHA-256 mismatch or missing transitive dependency `{vf.name}`"]
+        masked_vf = strip_lean_comments_and_strings(vf.read_text(encoding="utf-8-sig", errors="replace"))
+        for pm in _PRINT_AXIOMS_RE.finditer(masked_vf):
+            printed_decls.append(pm.group(1).strip())
+    for decl in printed_decls:
+        short_d = decl.split(".")[-1]
+        if f"'{decl}'" not in ax_out and f"'{short_d}'" not in ax_out:
+            return False, [], [f"Lean kernel receipt stdout missing `#print axioms {decl}` output"]
+    if has_unresolved_imports:
+        return False, [], ["Lean kernel receipt cannot certify cone with unresolved local imports"]
+    if not has_print_axioms:
+        return False, [], ["Lean source lacks `#print axioms`; kernel axiom audit incomplete"]
+    return True, [], []
 
 
 def audit_lean_cone(
@@ -162,8 +304,9 @@ def audit_lean_cone(
     search_roots: list[Path] | None = None,
     mode: str = "solve",
     run_compiler: bool = False,
+    kernel_receipt: Path | None = None,
 ) -> dict:
-    """5-step anti-self-deception transitive Lean 4 cone audit (`T0..T3` epistemic tiering + `lake comparator` support)."""
+    """5-step anti-self-deception transitive Lean 4 cone audit (`T0..T3` epistemic tiering + kernel receipt gate)."""
     queue = [p.expanduser().resolve() for p in entry_paths if p.is_file()]
     visited: list[Path] = []
     import_edges: list[tuple[str, str]] = []
@@ -175,6 +318,9 @@ def audit_lean_cone(
         for anc in (p.parent, p.parent.parent):
             if anc not in roots and anc.is_dir():
                 roots.append(anc)
+            if (anc / "src").is_dir() and (anc / "src") not in roots:
+                roots.append(anc / "src")
+    unresolved_imports: list[str] = []
 
     while queue:
         cur = queue.pop(0)
@@ -188,7 +334,11 @@ def audit_lean_cone(
         if _PRINT_AXIOMS_RE.search(masked):
             has_print_axioms = True
         all_hits.extend(scan_lean_file(cur))
-        for dep in resolve_lean_imports(cur, roots):
+        deps, unres = resolve_lean_imports_ex(cur, roots)
+        for u in unres:
+            if u not in unresolved_imports:
+                unresolved_imports.append(u)
+        for dep in deps:
             import_edges.append((cur.name, dep.name))
             if dep not in visited and dep not in queue:
                 queue.append(dep)
@@ -206,6 +356,23 @@ def audit_lean_cone(
             errors.append(msg)
 
     compiler_status = "skipped"
+    cand_receipt = kernel_receipt
+    if cand_receipt is None and visited:
+        for r in [visited[0].parent, *roots]:
+            if (rp := r / ".rds" / "lean_kernel_receipt.json").is_file():
+                cand_receipt = rp
+                break
+    if unresolved_imports:
+        warnings.append(f"unresolved local Lean import(s): {', '.join(unresolved_imports[:6])}")
+    rec_ok, rec_errs, rec_warns = verify_lean_kernel_receipt(
+        visited, cand_receipt, has_unresolved_imports=bool(unresolved_imports), has_print_axioms=has_print_axioms
+    )
+    if rec_errs:
+        errors.extend(rec_errs)
+    warnings.extend(rec_warns)
+    if rec_ok and not rec_errs:
+        compiler_status = "receipt_verified"
+
     if run_compiler and visited and not errors:
         lake_exe = shutil.which("lake")
         lean_exe = shutil.which("lean")
@@ -221,34 +388,56 @@ def audit_lean_cone(
                 errors.append(f"Lean comparator kernel replay failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
         elif lake_exe or lean_exe:
             compiler_status = "passed"
+            stdout_parts: list[str] = []
             for vf in visited:
                 cmd = [lake_exe, "env", "lean", str(vf)] if lake_exe else [str(lean_exe), str(vf)]
                 proc = subprocess.run(
                     cmd, cwd=proj_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
                 )
-                if proc.returncode != 0:
+                stdout_parts.append(proc.stdout or "")
+                bad_ax = _check_printed_axioms(proc.stdout or "")
+                if proc.returncode != 0 or bad_ax:
                     compiler_status = "failed"
-                    errors.append(f"Lean compiler failed on {vf.name} ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
+                    why = f"non-standard axioms {bad_ax}" if bad_ax else (proc.stderr or proc.stdout).strip()[:300]
+                    errors.append(f"Lean compiler failed on {vf.name} ({proc.returncode}): {why}")
                     break
+            if compiler_status == "passed" and not unresolved_imports and has_print_axioms:
+                v_proc = subprocess.run(
+                    [str(lean_exe or lake_exe), "--version"],
+                    cwd=proj_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False,
+                )
+                tc_ver = (v_proc.stdout or "").splitlines()[0].strip() if (v_proc.stdout or "").strip() else "Lean 4"
+                out_rec = kernel_receipt or (proj_dir / ".rds" / "lean_kernel_receipt.json")
+                write_lean_kernel_receipt(visited, out_rec, toolchain=tc_ver, axioms_stdout="\n".join(stdout_parts))
         else:
             compiler_status = "unavailable"
             warnings.append("Lean toolchain not on PATH; ran 5-step static cone scan only.")
 
     hard_kinds = {"data_sorry", "axiom", "bypass", "vacuous"}
+    kernel_ok = compiler_status in ("passed", "receipt_verified") and not unresolved_imports and has_print_axioms
     if errors or any(h["kind"] in hard_kinds for h in all_hits):
         tier = "T0_SKETCH"
-    elif any(h["kind"] in {"sorry", "metaprogram"} for h in all_hits) or (compiler_status != "passed" and not has_print_axioms):
+    elif any(h["kind"] in {"sorry", "metaprogram"} for h in all_hits) or not has_print_axioms:
         tier = "T1_ELABORATED_DEBT"
+    elif not kernel_ok:
+        tier = "T1_STATIC_CLEAN"
     elif has_witness:
         tier = "T3_WITNESSED_VERIFIED"
     else:
         tier = "T2_KERNEL_VERIFIED"
 
+    tag = (
+        "[UNVERIFIED PROOF / TOOL-ONLY REFERENCE]"
+        if tier in ("T0_SKETCH", "T1_ELABORATED_DEBT")
+        else ("[STATIC-CLEAN / COMPILER-UNVERIFIED]" if tier == "T1_STATIC_CLEAN" else "VERIFIED")
+    )
     return {
         "ok": not errors,
         "tier": tier,
-        "epistemic_tag": "[UNVERIFIED PROOF / TOOL-ONLY REFERENCE]" if tier.startswith(("T0", "T1")) else "VERIFIED",
+        "kernel_verified": kernel_ok and not errors,
+        "epistemic_tag": tag,
         "compiler_status": compiler_status,
+        "unresolved_imports": unresolved_imports,
         "has_witness": has_witness,
         "has_print_axioms": has_print_axioms,
         "visited_files": [str(p) for p in visited],

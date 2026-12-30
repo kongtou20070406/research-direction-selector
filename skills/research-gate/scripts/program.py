@@ -341,6 +341,38 @@ def check_program(path: Path, *, root: Path | None = None) -> dict:
     return {"ok": not errors, "propositions": len(ids), "errors": errors, "warnings": warnings}
 
 
+def check_promotion_validity(
+    candidate_metrics: dict[str, float],
+    baseline_metrics: dict[str, float],
+    *,
+    internal_keys: list[str],
+    external_keys: list[str],
+    max_external_drop: float = 0.01,
+    lower_is_better: set[str] | None = None,
+) -> dict:
+    """Block auxiliary-loss / local-proxy hijacking (`Campbell & Stanley` internal + external validity gate)."""
+    low_set = lower_is_better or set()
+    errors: list[str] = []
+    internal_gains = 0
+    for k in internal_keys:
+        if k in candidate_metrics and k in baseline_metrics:
+            delta = (baseline_metrics[k] - candidate_metrics[k]) if k in low_set else (candidate_metrics[k] - baseline_metrics[k])
+            if delta > 0:
+                internal_gains += 1
+            elif delta < -max_external_drop:
+                errors.append(f"INTERNAL-MECHANISM-REGRESSION: `{k}` degraded ({baseline_metrics[k]} -> {candidate_metrics[k]})")
+    if internal_keys and internal_gains == 0 and not errors:
+        errors.append("NO-INTERNAL-GAIN: candidate failed to improve any target internal mechanism metric")
+    for k in external_keys:
+        if k in candidate_metrics and k in baseline_metrics:
+            delta = (baseline_metrics[k] - candidate_metrics[k]) if k in low_set else (candidate_metrics[k] - baseline_metrics[k])
+            if delta < -max_external_drop:
+                errors.append(
+                    f"AUX-LOSS-EXTERNAL-HIJACK: `{k}` regressed by {delta:.4f} ({baseline_metrics[k]} -> {candidate_metrics[k]}) despite local proxy gain"
+                )
+    return {"ok": not errors, "internal_gains": internal_gains, "errors": errors}
+
+
 def calibrate_result(
     *,
     met_pass_line: bool | None,

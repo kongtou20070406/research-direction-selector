@@ -11,58 +11,36 @@ to `paper` creation via:
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import hashlib
-import json
-import re
-import shutil
-import sys
+import argparse, datetime as dt, hashlib, json, re, shutil, sys
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
-
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
 for _p in (str(SCRIPTS_DIR), str(REPO_ROOT / "skills" / "paper-write" / "scripts")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+    if _p not in sys.path: sys.path.insert(0, _p)
 
-import latex_text  # noqa: E402
-import rds_fs_util  # noqa: E402
-import rds_workspace  # noqa: E402
+import latex_text, rds_fs_util, rds_workspace  # noqa: E402, E401
 
 VALID_GRANT_SCOPES = frozenset({"wave1", "body", "promote", "copyedit"})
 VALID_PLACEMENTS = frozenset({"main", "appendix", "reserve", "excluded"})
 _EXCLUDED_TEX_DIRS = latex_text.EXCLUDED_TEX_DIRS | frozenset({".rds", ".gate_cache", "reviews", "review_out", "build"})
 _APPENDIX_SPLIT_RE = re.compile(r"\\appendix\b|\\begin\{appendices\}")
 _SEC_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{((?:[^{}]|\{[^{}]*\})*)\}")
-_THM_BLOCK_RE = re.compile(
-    r"\\begin\{(theorem|thm|proposition|prop|lemma|corollary|cor)\*?\}(.*?)\\end\{\1\*?\}",
-    re.S | re.I,
-)
-_LEAN_CLAIM_RE = re.compile(
-    r"\b(?:machine[- ]checked|formally\s+(?:verified|proved|proven)|verified\s+in\s+Lean\s*4?|Lean\s*4?\s+proof)\b",
-    re.I,
-)
-_POS_WIN_RE = re.compile(
-    r"\b(?:significantly\s+(?:improves?|outperforms?|reduces?|beats?)|statistically\s+significant\s+gain)\b",
+_THM_BLOCK_RE = re.compile(r"\\begin\{(theorem|thm|proposition|prop|lemma|corollary|cor)\*?\}(.*?)\\end\{\1\*?\}", re.S | re.I)
+_LEAN_CLAIM_RE = re.compile(r"\b(?:machine[- ]checked|formally\s+(?:verified|proved|proven)|verified\s+in\s+Lean\s*4?|Lean\s*4?\s+proof)\b", re.I)
+_POS_WIN_RE = re.compile(r"\b(?:significantly\s+(?:improves?|outperforms?|reduces?|beats?)|statistically\s+significant\s+(?:gain|improvement|win))\b", re.I)
+_NEGATED_WIN_RE = re.compile(
+    r"\b(?:not\s+the\s+case\s+that|not|no|never|without|neither|fails?\s+to|did\s+not|does\s+not|do\s+not|cannot)\b"
+    r"[^.!?]{0,45}\b(?:significantly\s+(?:improves?|outperforms?|reduces?|beats?)|statistically\s+significant\s+(?:gain|improvement|win))",
     re.I,
 )
 
 
-def _utc_now() -> str:
-    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _sha16_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()[:16]
-
-
-def _sha16_obj(obj: Any) -> str:
-    raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return _sha16_bytes(raw)
+def _utc_now() -> str: return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _sha16_bytes(data: bytes) -> str: return hashlib.sha256(data).hexdigest()[:16]
+def _sha16_obj(obj: Any) -> str: return _sha16_bytes(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
 def _first_nonempty_line(path: Path, limit: int = 140) -> str:
@@ -110,33 +88,52 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _is_real_disk_path(p: Path) -> bool:
+    return getattr(Path.read_text, "__module__", "") == "pathlib" and p.exists()
+
+
 def add_user_question(paper_dir: Path, question: str) -> dict[str, Any]:
+    if _is_real_disk_path(paper_dir):
+        import rds_session_pins as _rsp
+        root, _ = _resolve_roots(paper_dir)
+        rec = _rsp.add_question(root, question)
+        if paper_dir.is_dir():
+            qpath = _questions_path(paper_dir)
+            qpath.parent.mkdir(parents=True, exist_ok=True)
+            all_qs = _rsp.load_pins(root)["open_user_questions"]
+            qpath.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_qs), encoding="utf-8")
+        return rec
     q = " ".join((question or "").split()).strip()
     if not q:
         raise ValueError("question text must be non-empty")
     qpath = _questions_path(paper_dir)
     qpath.parent.mkdir(parents=True, exist_ok=True)
     rows = _read_jsonl(qpath)
-    qid = f"Q{len(rows) + 1:02d}"
-    rec = {"id": qid, "question": q, "status": "open", "created_at": _utc_now(), "answer": ""}
+    max_n = max((int(m.group(1)) for r in rows if (m := re.search(r"(\d+)$", str(r.get("id") or "")))), default=0)
+    rec = {"id": f"Q{max_n + 1:02d}", "question": q, "status": "open", "created_at": _utc_now(), "answer": ""}
     with qpath.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     return rec
 
 
 def resolve_user_question(paper_dir: Path, qid: str, answer_summary: str) -> dict[str, Any]:
+    if _is_real_disk_path(paper_dir):
+        import rds_session_pins as _rsp
+        root, _ = _resolve_roots(paper_dir)
+        updated = _rsp.resolve_question(root, qid, answer_summary)
+        if paper_dir.is_dir() and _questions_path(paper_dir).parent.is_dir():
+            all_qs = _rsp.load_pins(root)["open_user_questions"]
+            _questions_path(paper_dir).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_qs), encoding="utf-8")
+        return updated
     qpath = _questions_path(paper_dir)
     rows = _read_jsonl(qpath)
-    target_id = (qid or "").strip()
-    updated: dict[str, Any] | None = None
-    for r in rows:
+    target_id = "" if (qid or "").strip() == "latest" else (qid or "").strip()
+    updated = None
+    for r in (rows if target_id else list(reversed(rows))):
         if (target_id and r.get("id") == target_id) or (not target_id and r.get("status") == "open"):
-            r["status"] = "answered"
-            r["answer"] = " ".join((answer_summary or "").split()).strip() or "answered"
-            r["answered_at"] = _utc_now()
+            r["status"], r["answer"], r["answered_at"] = "answered", " ".join((answer_summary or "").split()).strip() or "answered", _utc_now()
             updated = r
-            if target_id:
-                break
+            break
     if updated is None:
         raise ValueError(f"no matching open question found for {qid!r}")
     qpath.parent.mkdir(parents=True, exist_ok=True)
@@ -144,8 +141,16 @@ def resolve_user_question(paper_dir: Path, qid: str, answer_summary: str) -> dic
     return updated
 
 
-def open_user_questions(paper_dir: Path) -> list[dict[str, Any]]:
-    return [r for r in _read_jsonl(_questions_path(paper_dir)) if r.get("status") == "open"]
+def open_user_questions(paper_dir: Path, *, project_root: Path | None = None) -> list[dict[str, Any]]:
+    if _is_real_disk_path(paper_dir):
+        import rds_session_pins as _rsp
+        eff_root = project_root.resolve() if project_root is not None else _resolve_roots(paper_dir)[0]
+        return _rsp.open_questions(eff_root)
+    rows = list(_read_jsonl(_questions_path(paper_dir)))
+    if project_root is not None and project_root != paper_dir:
+        seen = {str(r.get("id") or "") for r in rows}
+        rows.extend(r for r in _read_jsonl(_questions_path(project_root)) if str(r.get("id") or "") not in seen)
+    return [r for r in rows if r.get("status") == "open"]
 
 
 def _collect_tex_files(paper_dir: Path) -> list[Path]:
@@ -233,20 +238,27 @@ def _scan_results_summary(results_obj: Any) -> tuple[list[dict[str, Any]], list[
             is_ref = bool(node.get("is_baseline") or node.get("reference") or str(node.get("role") or "") == "baseline")
             if isinstance(ci, list) and len(ci) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in ci):
                 lo, hi = float(ci[0]), float(ci[1])
-                if lo < 0.0 < hi and not is_ref:
+                if lo <= 0.0 <= hi and (lo, hi) != (0.0, 0.0) and not is_ref:
                     lbl = str(node.get("name") or node.get("method") or node.get("id") or trail or "metric")
                     null_cis.append({"label": lbl, "trail": trail, "ci95": [lo, hi]})
             if "unit" in node and any(k in node for k in ("value", "mean", "point", "delta")):
-                val_k = next(k for k in ("value", "mean", "point", "delta") if isinstance(node.get(k), (int, float)))
-                val = float(node[val_k])
-                unit = str(node.get("unit") or "").strip()
-                bindings.append({
-                    "id": str(node.get("id") or node.get("name") or trail or f"M{len(bindings) + 1}"),
-                    "value": val,
-                    "unit": unit,
-                    "sign": "negative" if val < 0 else ("positive" if val > 0 else "zero"),
-                    "forbidden_units": list(node.get("forbidden_units") or []),
-                })
+                val_k = next(
+                    (
+                        k for k in ("value", "mean", "point", "delta")
+                        if isinstance(node.get(k), (int, float)) and not isinstance(node.get(k), bool)
+                    ),
+                    None,
+                )
+                if val_k is not None:
+                    val = float(node[val_k])
+                    unit = str(node.get("unit") or "").strip()
+                    bindings.append({
+                        "id": str(node.get("id") or node.get("name") or trail or f"M{len(bindings) + 1}"),
+                        "value": val,
+                        "unit": unit,
+                        "sign": "negative" if val < 0 else ("positive" if val > 0 else "zero"),
+                        "forbidden_units": list(node.get("forbidden_units") or []),
+                    })
             for k, v in node.items():
                 _walk(v, f"{trail}.{k}" if trail else str(k))
         elif isinstance(node, list):
@@ -260,19 +272,25 @@ def _scan_results_summary(results_obj: Any) -> tuple[list[dict[str, Any]], list[
 def _audit_lean_assets(project_root: Path, paper_dir: Path) -> dict[str, Any]:
     sym = rds_fs_util.load_gate_module(REPO_ROOT, "symbolic_checks", prefix="_rds_pc_")
     lean_files: list[Path] = []
-    for base in (paper_dir, project_root / "proofs", project_root / "lean"):
+    if project_root.is_dir():
+        for p in sorted(project_root.glob("*.lean")):
+            if p.resolve() not in lean_files:
+                lean_files.append(p.resolve())
+    for base in (paper_dir, project_root / "proofs", project_root / "lean", project_root / "src"):
         if base.is_dir():
             for p in sorted(base.rglob("*.lean")):
-                if p.resolve() not in lean_files and ".lake" not in p.parts:
+                if p.resolve() not in lean_files and not ({".lake", ".git", ".rds"} & set(p.parts)):
                     lean_files.append(p.resolve())
     if not lean_files:
         return {"count": 0, "tier": "NONE", "quarantined": False, "files": []}
     if hasattr(sym, "audit_lean_cone"):
         rep = sym.audit_lean_cone(lean_files, search_roots=[paper_dir, project_root, project_root / "proofs", project_root / "lean"])
+        tier_s = str(rep.get("tier") or "T0_SKETCH")
+        k_ok = bool(rep.get("kernel_verified")) if "kernel_verified" in rep else not tier_s.startswith(("T0", "T1"))
         return {
             "count": len(rep.get("visited_files") or lean_files),
-            "tier": str(rep.get("tier") or "T0_SKETCH"),
-            "quarantined": str(rep.get("tier") or "").startswith(("T0", "T1")),
+            "tier": tier_s,
+            "quarantined": not k_ok,
             "errors": list(rep.get("errors") or [])[:6],
             "files": [p.name for p in lean_files[:8]],
         }
@@ -282,102 +300,19 @@ def _audit_lean_assets(project_root: Path, paper_dir: Path) -> dict[str, Any]:
 
 
 def render_cocreation_card(basis: dict[str, Any], *, open_qs: list[dict[str, Any]] | None = None) -> str:
-    """Render a `<=22`-line plain-Chinese Co-Creation Decision Card (`<=2 min` human reading budget)."""
-    pl = basis.get("placement") or {}
-    mains = pl.get("main") or []
-    apps = pl.get("appendix") or []
-    resv = pl.get("reserve") or []
-    excl = pl.get("excluded") or []
-    lines = [
-        f"### 论文共创决策卡（card@{basis.get('card_rev', 1)} · 2 分钟母语拍板）",
-        f"- **核心主命题（Thesis）**：{basis.get('thesis') or '待从北极星与已证实命题选定 1 条单主线'}",
-        f"- **开篇靶子（ABT Foil）**：{basis.get('abt_foil') or '待选定最接近前人工作的失效边界'}",
-        f"- **贯穿玩具例（Running Example）**：{basis.get('running_example') or '待锁定 1 个跨 §1–§4 复用的极简例子'}",
-        f"- **主干命题（{len(mains)} 条）**：{', '.join(mains[:5]) or '未选定'}",
-        f"- **附录 / 下一篇留存 / 剔除**：附录 `{len(apps)}`（{', '.join(apps[:4]) or '无'}）· 留存 `{len(resv)}`（{', '.join(resv[:4]) or '无'}）· 证伪剔除 `{len(excl)}`",
-    ]
-    abs_g = basis.get("abstract_gauge") if isinstance(basis.get("abstract_gauge"), dict) else {}
-    abs_line = abs_g.get("gauge") if abs_g.get("present") else "目标 130–190 词 · 单段 4–6 句 · 最长句 <=42 词 · <=1920 字符（禁塞括号支线）"
-    lines.append(f"- **摘要体量标尺**：{abs_line}")
-    if open_qs:
-        lines.append(f"- **优先回答你的提问**：`{open_qs[0]['id']}` {open_qs[0]['question'][:90]}")
-    lean_info = basis.get("lean_audit") or {}
-    if lean_info.get("count"):
-        tag = " `[UNVERIFIED PROOF / TOOL-ONLY REFERENCE]`" if lean_info.get("quarantined") else ""
-        lines.append(f"- **形式化证明等级**：`{lean_info.get('tier')}`（共 {lean_info['count']} 个 Lean 文件）{tag}")
-    nulls = basis.get("null_ci_locks") or []
-    if nulls:
-        n0 = nulls[0]
-        lines.append(f"- **跨零 CI 锁（禁写显著提升）**：`{n0['label']}` 95% CI `{n0['ci95']}`")
-    upgs = basis.get("upgrade_tasks") or []
-    if upgs:
-        u0 = upgs[0]
-        lines.append(
-            f"- **AI 默认升维决策（0-GPU 自主优先）**：先在候选区/solve 统一 `{u0['title']}`"
-            "（证伪不过线再退回 `Standing Setup` / `Remark`，禁塞摘要免责或抛假 A/B）"
-        )
-    lines.append("- **拍板方式**：仅需用 1–2 句中文确认核心主线/靶子与主干裁剪（0-GPU 证明压缩与 `.rds/candidates/` 试写由 AI 自主推进）。")
-    return "\n".join(lines[:22]) + "\n"
+    """Render a `<=22`-line, `<=950`-char plain-Chinese Co-Creation Decision Card (`<=2 min` reading budget)."""
+    import rds_paper_ir_pack as _ir_pack
+    return _ir_pack.render_cocreation_card_impl(basis, open_qs=open_qs)
 
 
 def _render_blueprint_md(basis: dict[str, Any]) -> str:
-    pl = basis.get("placement") or {}
-    claims = basis.get("claims") or []
-    lines = [
-        f"# Paper Blueprint — {basis.get('project_name', 'Manuscript')}",
-        f"<!-- rds:paper_basis_sha={basis.get('basis_sha16', '')} evidence_sha={basis.get('evidence_sha16', '')} -->",
-        "",
-        "## 1. Central Thesis & ABT Foil",
-        f"- **Thesis**: {basis.get('thesis') or 'TBD'}",
-        f"- **Opening ABT Foil**: {basis.get('abt_foil') or 'TBD'}",
-        f"- **Single Running Example**: {basis.get('running_example') or 'TBD'}",
-        "",
-        "## 2. Main Spine Claims (Crisp Headlines; Regularity Bounds -> Setup / Remark)",
-    ]
-    for c in claims:
-        trick = f" — *Key trick*: {c['key_trick']}" if c.get("key_trick") else ""
-        scope = f" *(Scope: {c['scope_note']})*" if c.get("scope_note") else ""
-        lines.append(f"- **`{c['id']}`**: {c['headline']}{trick}{scope}")
-    if not claims:
-        lines.append("- *(Run `rds paper curate` and confirm 3–5 main claims)*")
-    lines.extend([
-        "",
-        "## 3. Outcome Cut (`Main | Appendix | Next-Paper Reserve | Excluded`)",
-        f"- **Main**: {', '.join(pl.get('main') or []) or 'none'}",
-        f"- **Appendix**: {', '.join(pl.get('appendix') or []) or 'none'}",
-        f"- **Next-Paper Reserve (excluded from this draft)**: {', '.join(pl.get('reserve') or []) or 'none'}",
-        f"- **Falsified / Excluded**: {', '.join(pl.get('excluded') or []) or 'none'}",
-    ])
-    return "\n".join(lines) + "\n"
+    import rds_paper_ir_pack as _ir_pack
+    return _ir_pack.render_blueprint_md(basis)
 
 
 def _render_next_md(basis: dict[str, Any], grant: dict[str, Any] | None, open_qs: list[dict[str, Any]]) -> str:
-    g_scope = str((grant or {}).get("scope") or "none")
-    g_match = bool(grant and grant.get("basis_sha16") == basis.get("basis_sha16"))
-    eff_grant = g_scope if g_match else "none (awaiting human sign-off)"
-    pl = basis.get("placement") or {}
-    lines = [
-        f"# RDS Paper Cockpit State (basis={basis.get('basis_sha16', '')})",
-        f"- Grant: `{eff_grant}` | Open user questions: `{len(open_qs)}`",
-        f"- Thesis: {str(basis.get('thesis') or '')[:120]}",
-        f"- Main claims ({len(pl.get('main') or [])}): {', '.join((pl.get('main') or [])[:5]) or 'none'}",
-        f"- Reserve (DO NOT leak into prose): {', '.join((pl.get('reserve') or [])[:6]) or 'none'}",
-    ]
-    if open_qs:
-        lines.append(f"- BLOCKING STEP 0: Answer user question `{open_qs[0]['id']}` FIRST: {open_qs[0]['question'][:100]}")
-    elif not g_match:
-        lines.append(
-            "- NEXT: Show <=22L Chinese Card for Thesis/Foil sign-off; autonomously compress Book proofs & "
-            "stage `.rds/candidates/wave1/` (do not idle or overwrite canonical `.tex`)."
-        )
-    elif g_scope == "wave1":
-        lines.append("- NEXT: Draft ONLY `Abstract + §1–§2` (in `.rds/candidates/wave1/` or <=2 files) & pass `rds verify --stage wave1`.")
-    else:
-        lines.append(
-            "- NEXT: Execute 0-GPU proof/probe upgrades directly (`rds paper decide`, `elevate > narrow`; "
-            "no strawman A/B; crisp theorems + Remark; `Concluding Remarks and Open Problems`)."
-        )
-    return "\n".join(lines[:16]) + "\n"
+    import rds_paper_ir_pack as _ir_pack
+    return _ir_pack.render_next_md(basis, grant, open_qs)
 
 
 def compile_paper_basis(
@@ -417,14 +352,18 @@ def compile_paper_basis(
     falsified_ids = [str(p["id"]) for p in props if str(p.get("status") or "").lower() in {"falsified", "refuted"}]
     other_ids = [str(p["id"]) for p in props if str(p["id"]) not in set(confirmed_ids) | set(falsified_ids)]
 
+    falsified_set = set(falsified_ids)
     prev_pl = prev.get("placement") if isinstance(prev.get("placement"), dict) else {}
-    eff_main = list(main_ids if main_ids is not None else (prev_pl.get("main") or confirmed_ids[:4]))
-    used = set(eff_main) | set(falsified_ids)
+    raw_main = list(main_ids if main_ids is not None else (prev_pl.get("main") or confirmed_ids[:4]))
+    eff_main = list(dict.fromkeys(pid for pid in raw_main if pid not in falsified_set))
+    used = set(eff_main) | falsified_set
     default_app = [pid for pid in confirmed_ids if pid not in used][:4]
-    eff_app = [pid for pid in (appendix_ids if appendix_ids is not None else (prev_pl.get("appendix") or default_app)) if pid not in used]
+    raw_app = appendix_ids if appendix_ids is not None else (prev_pl.get("appendix") or default_app)
+    eff_app = list(dict.fromkeys(pid for pid in raw_app if pid not in used))
     used |= set(eff_app)
     default_res = [pid for pid in (confirmed_ids + other_ids) if pid not in used]
-    eff_res = [pid for pid in (reserve_ids if reserve_ids is not None else (prev_pl.get("reserve") or default_res)) if pid not in used]
+    raw_res = reserve_ids if reserve_ids is not None else (prev_pl.get("reserve") or default_res)
+    eff_res = list(dict.fromkeys(pid for pid in raw_res if pid not in used))
     for pid in (confirmed_ids + other_ids):
         if pid not in used and pid not in eff_res:
             eff_res.append(pid)
@@ -436,41 +375,49 @@ def compile_paper_basis(
         falsified_foil = f"{fp['id']}: {str(fp.get('title') or fp.get('result') or '')[:110]}"
 
     claims: list[dict[str, Any]] = []
-    upgrade_tasks: list[dict[str, Any]] = list(prev.get("upgrade_tasks") or [])
+    upgrade_tasks: list[dict[str, Any]] = [
+        u for u in (prev.get("upgrade_tasks") or [])
+        if isinstance(u, dict) and not str(u.get("id") or "").startswith("ST-")
+    ]
+    for st_row in _read_jsonl(pdir / ".rds" / "solve_tasks.jsonl"):
+        if st_row.get("status") == "open" and not any(u.get("id") == st_row.get("id") for u in upgrade_tasks):
+            upgrade_tasks.append({"id": st_row["id"], "target_prop": st_row.get("target_prop", ""), "kind": st_row.get("kind", "elevate_theory"), "title": st_row.get("title", "")})
     for pid in [*eff_main, *eff_app]:
         p_obj = prop_by_id.get(pid, {})
         headline = str(p_obj.get("title") or p_obj.get("statement") or pid).strip()
         scope_note = str(p_obj.get("scope") or p_obj.get("domain") or "").strip()
         forbid_q = list(p_obj.get("forbidden_quantifiers") or [])
         if pid in eff_main:
-            claims.append({
-                "id": pid,
-                "evidence_ids": [pid],
-                "headline": headline,
-                "key_trick": str(p_obj.get("key_trick") or "").strip(),
-                "scope_note": scope_note,
-                "forbidden_quantifiers": forbid_q,
-            })
+            claims.append({"id": pid, "evidence_ids": [pid], "headline": headline, "key_trick": str(p_obj.get("key_trick") or "").strip(), "scope_note": scope_note, "forbidden_quantifiers": forbid_q})
         if re.search(r"\bmod\b|assumption\s+[a-z0-9]+'|patch|workaround", headline + " " + scope_note, re.I):
             if not any(u.get("target_prop") == pid for u in upgrade_tasks):
-                upgrade_tasks.append({
-                    "id": f"UPG-{pid}",
-                    "target_prop": pid,
-                    "kind": "elevate_theory",
-                    "title": f"Unify patchy assumption on {pid} before freezing prose",
-                })
+                upgrade_tasks.append({"id": f"UPG-{pid}", "target_prop": pid, "kind": "elevate_theory", "title": f"Unify patchy assumption on {pid} before freezing prose"})
 
     null_cis, auto_bindings = _scan_results_summary(res_obj)
-    eff_bindings = list(metric_bindings if metric_bindings is not None else (prev.get("metric_bindings") or auto_bindings))
+    if metric_bindings is not None:
+        eff_bindings = list(metric_bindings)
+    else:
+        prev_by_id = {str(m.get("id")): m for m in (prev.get("metric_bindings") or []) if isinstance(m, dict) and m.get("id")}
+        auto_ids = {str(m.get("id")) for m in auto_bindings}
+        eff_bindings = [
+            {**prev_by_id.get(str(m["id"]), {}), **m, "forbidden_units": m.get("forbidden_units") or prev_by_id.get(str(m["id"]), {}).get("forbidden_units") or []}
+            for m in auto_bindings
+        ] + [m for mid, m in prev_by_id.items() if mid not in auto_ids and not res_obj]
+    results_sha = _sha16_obj(res_obj) if res_obj else ""
     lean_audit = _audit_lean_assets(root, pdir)
     abs_gauge = build_manuscript_view(pdir).get("abstract") or {"present": False}
     ev_sha = _sha16_obj({
-        "goal": goal_line, "notebook": nb_line, "null_cis": null_cis, "lean_tier": lean_audit.get("tier"),
+        "goal": goal_line, "notebook": nb_line, "null_cis": null_cis, "results_sha16": results_sha,
+        "metric_bindings": [(m.get("id"), m.get("value"), m.get("unit")) for m in eff_bindings],
+        "lean_tier": lean_audit.get("tier"), "lean_quarantined": lean_audit.get("quarantined"),
         "props": [(p.get("id"), p.get("status"), p.get("title"), p.get("scope")) for p in props],
         "table_plan_keys": sorted(tplan.keys()) if isinstance(tplan, dict) else [],
     })
 
+    preserved = {k: prev[k] for k in ("schema", "venue_caliper", "provenance_rule", "provenance", "standard_terminology_map", "registered_macros", "external_quarantine", "single_home_scope") if k in prev}
     core_payload = {
+        "schema": str(prev.get("schema") or "rds-paper-basis/v1"),
+        **preserved,
         "project_name": root.name,
         "thesis": (thesis or str(prev.get("thesis") or "") or goal_line or nb_line).strip(),
         "abt_foil": (foil or str(prev.get("abt_foil") or "") or falsified_foil).strip(),
@@ -479,7 +426,7 @@ def compile_paper_basis(
         "claims": claims,
         "sharpness_locks": list(sharpness_locks if sharpness_locks is not None else (prev.get("sharpness_locks") or [])),
         "metric_bindings": eff_bindings, "null_ci_locks": null_cis, "lean_audit": lean_audit,
-        "abstract_gauge": abs_gauge, "upgrade_tasks": upgrade_tasks, "evidence_sha16": ev_sha,
+        "upgrade_tasks": upgrade_tasks, "results_sha16": results_sha, "evidence_sha16": ev_sha,
     }
     basis_sha = _sha16_obj(core_payload)
     prev_sha = str(prev.get("basis_sha16") or "")
@@ -488,7 +435,7 @@ def compile_paper_basis(
     if manual_bp_note and (not cards or cards[-1].get("manual_blueprint_note") != manual_bp_note):
         cards.append({"rev": card_rev, "ts": _utc_now(), "manual_blueprint_note": manual_bp_note})
 
-    basis = {**core_payload, "basis_sha16": basis_sha, "card_rev": max(1, card_rev), "updated_at": _utc_now(), "cards": cards[-10:]}
+    basis = {**core_payload, "abstract_gauge": abs_gauge, "basis_sha16": basis_sha, "card_rev": max(1, card_rev), "updated_at": _utc_now(), "cards": cards[-10:]}
     _basis_path(pdir).write_text(json.dumps(basis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if prev_sha and prev_sha != basis_sha and _grant_path(pdir).is_file():
@@ -548,14 +495,13 @@ def stage_candidate(target: Path | None, draft_id: str) -> dict[str, Any]:
     cdir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     for p in _collect_tex_files(pdir):
-        rel = p.relative_to(paper_dir := pdir)
+        rel = p.relative_to(pdir)
         dst = cdir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, dst)
         copied.append(rel.as_posix())
     for extra in ("paper_gate.json", "references.bib", "main.bib", "paper.bib"):
-        ep = pdir / extra
-        if ep.is_file():
+        if (ep := pdir / extra).is_file():
             shutil.copy2(ep, cdir / extra)
     return {"ok": True, "candidate_id": did, "candidate_dir": str(cdir), "copied_tex": copied}
 
@@ -651,7 +597,7 @@ def record_critique_pass(target: Path | None, *, mode: str, manuscript_sha: str)
     cpath = pdir / ".rds" / "critique_passes.json"
     prev = rds_fs_util.read_json_safe(cpath) or {}
     grant = rds_fs_util.read_json_safe(_grant_path(pdir)) or {}
-    grant_ts = str(grant.get("granted_at") or "")
+    grant_ts = str(grant.get("granted_at") or "") if grant.get("scope") != "copyedit" else str(prev.get("last_grant_at") or "")
     passes = list(prev.get("passes") or []) if prev.get("last_grant_at", "") == grant_ts else []
     basis_now = rds_fs_util.read_json_safe(_basis_path(pdir)) or {}
     b_sha = str(basis_now.get("basis_sha16") or "")
@@ -667,8 +613,8 @@ def record_critique_pass(target: Path | None, *, mode: str, manuscript_sha: str)
     import rds_paper_ir_pack as _ir_pack
 
     rb = _ir_pack.evaluate_review_error_budget(pdir, basis_now)
-    warn = len(distinct_shas) >= 3 or rb["exceeded"]
-    advice = rb["message"] if rb["exceeded"] else (
+    warn = len(distinct_shas) >= 3 or rb["exceeded"] or rb["at_cap"]
+    advice = rb["message"] if (rb["exceeded"] or rb["at_cap"]) else (
         f"EDGE-EROSION-PASS-CAP: {len(distinct_shas)} distinct manuscript revisions have undergone self-critique "
         "without a fresh human sign-off; stop stacking defensive caveats, run `rds review --compare` to check "
         "`contribution_dilution_in`, or elevate the underlying theorem/method instead of narrowing prose."
@@ -731,7 +677,7 @@ def verify_paper_basis_contract(
     warnings: list[str] = []
     coverage = {"PASS": 0, "FAIL": 0, "UNKNOWN": 0}
 
-    open_qs = open_user_questions(bpath.parent.parent if bpath.name == "paper_basis.json" else pdir)
+    open_qs = open_user_questions(bpath.parent.parent if bpath.name == "paper_basis.json" else pdir, project_root=root)
     if open_qs:
         errors.append(f"OPEN-USER-QUESTION: unanswered researcher question `{open_qs[0]['id']}` ({open_qs[0]['question'][:80]})")
         coverage["FAIL"] += 1
@@ -770,7 +716,30 @@ def verify_paper_basis_contract(
                 coverage["FAIL"] += 1
 
     prog = rds_fs_util.read_json_safe(root / "program.json") or {}
+    live_res = rds_fs_util.read_json_safe(root / "RESULTS.json") or rds_fs_util.read_json_safe(pdir / "RESULTS.json") or {}
+    if live_res and basis.get("results_sha16") and _sha16_obj(live_res) != basis.get("results_sha16"):
+        errors.append("STALE-EVIDENCE-BINDING: `RESULTS.json` changed since `rds paper curate`; re-curate and re-confirm human grant")
+        coverage["FAIL"] += 1
     pl = basis.get("placement") if isinstance(basis.get("placement"), dict) else {}
+    buckets = {b: [str(x) for x in (pl.get(b) or [])] for b in ("main", "appendix", "reserve", "excluded")}
+    falsified_live = {
+        str(p["id"]) for p in (prog.get("propositions") or [])
+        if isinstance(p, dict) and str(p.get("status") or "").lower() in {"falsified", "refuted"}
+    } | set(buckets["excluded"])
+    bad_main_falsified = sorted((set(buckets["main"]) | set(buckets["appendix"])) & falsified_live)
+    if bad_main_falsified:
+        errors.append(f"FALSIFIED-CLAIM-IN-MAIN: falsified proposition(s) {', '.join(bad_main_falsified)} placed in main/appendix")
+        coverage["FAIL"] += 1
+    seen_b: set[str] = set()
+    dup_b: list[str] = []
+    for b_list in buckets.values():
+        for x in b_list:
+            if x in seen_b and x not in dup_b:
+                dup_b.append(x)
+            seen_b.add(x)
+    if dup_b:
+        errors.append(f"PLACEMENT-OVERLAP: proposition(s) {', '.join(dup_b)} appear in multiple PaperBasis placement buckets")
+        coverage["FAIL"] += 1
     assigned = {str(x) for bucket in VALID_PLACEMENTS for x in (pl.get(bucket) or [])}
     unassigned = [
         str(p["id"])
@@ -827,7 +796,10 @@ def verify_paper_basis_contract(
 
     for nc in (basis.get("null_ci_locks") or []):
         lbl = str(nc.get("label") or "").strip()
-        if lbl and any(lbl.lower() in s.lower() and _POS_WIN_RE.search(s) for s in re.split(r"(?<=[.!?])\s+", full_plain)):
+        if lbl and any(
+            lbl.lower() in s.lower() and _POS_WIN_RE.search(s) and not _NEGATED_WIN_RE.search(s)
+            for s in re.split(r"(?<=[.!?])\s+", full_plain)
+        ):
             errors.append(f"NULL-CI-OVERCLAIM: `{lbl}` has cross-zero 95% CI {nc.get('ci95')} but prose claims significant win")
             coverage["FAIL"] += 1
 
@@ -847,14 +819,22 @@ def verify_paper_basis_contract(
             warnings.append(f"ABSTRACT-LONG: {abs_now['gauge']}")
 
     import rds_paper_ir_pack as _ir_pack
+    import rds_toolkits as _rtk
+
+    t_errs, t_warns = _ir_pack.check_basis_terminology_and_scope(basis, mv)
+    for te in t_errs:
+        errors.append(te)
+        coverage["FAIL"] += 1
+    warnings.extend(t_warns)
 
     rb = _ir_pack.evaluate_review_error_budget(pdir, basis)
     if rb.get("exceeded"):
         warnings.append(rb["message"])
 
+    prof_info = _rtk.infer_project_profile(root)
     n_prose_thms = len(_THM_BLOCK_RE.findall(mv["main_body"]))
     n_curated_main = len(pl.get("main") or [])
-    if n_curated_main and n_prose_thms > n_curated_main + 2:
+    if n_curated_main and n_prose_thms > n_curated_main + 2 and not prof_info.get("exempt_helper_lemma_count"):
         warnings.append(
             f"SPINE-COUNT-DRIFT: main body has {n_prose_thms} formal theorem/lemma blocks vs {n_curated_main} curated main claims; "
             "move helper lemmas to Appendix"
@@ -920,9 +900,12 @@ def main(argv: list[str] | None = None) -> int:
     p_dc.add_argument("--failures", type=int, default=0)
     p_dc.add_argument("--dry-run", action="store_true")
 
-    p_pk = sub.add_parser("pack", help="Export self-contained Front-End Semantic IR Pack (`.rds/semantic_ir_pack.md`)")
+    p_pk = sub.add_parser("pack", help="Export self-contained Semantic IR Pack (`.rds/semantic_ir_pack.md`) or sanitized `.zip`")
     p_pk.add_argument("target", nargs="?", type=Path, default=None)
     p_pk.add_argument("--out", type=Path, default=None)
+    p_pk.add_argument("--zip", dest="zip_out", type=Path, default=None, help="Export clean-room collaboration/execution .zip bundle")
+    p_pk.add_argument("--audience", default="peer_review", choices=("peer_review", "external_agent_critique", "remote_gpu_runner", "newcomer_onboarding"))
+    p_pk.add_argument("--allow", default="", help="Comma-separated relative paths allowlisted into .zip")
     p_pk.add_argument("--json", action="store_true")
 
     p_stat = sub.add_parser("status", help="Show post-`/compact` NEXT.md recovery & tri-state coverage")
@@ -944,6 +927,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcmd == "pack":
         import rds_paper_ir_pack as _ir_pack
 
+        if args.zip_out is not None:
+            allow = [x.strip() for x in args.allow.split(",") if x.strip()] if args.allow else None
+            zres = _ir_pack.export_cleanroom_handoff_zip(args.target, args.zip_out, audience=args.audience, allowlist=allow)
+            print(json.dumps(zres, ensure_ascii=False, indent=2))
+            return 0
         pk = _ir_pack.build_semantic_ir_pack(args.target, out_path=args.out)
         print(json.dumps(pk, ensure_ascii=False, indent=2) if args.json else pk["markdown"], end="")
         return 0

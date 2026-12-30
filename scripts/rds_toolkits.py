@@ -77,7 +77,59 @@ TOOLKITS: dict[str, dict[str, Any]] = {
         "solo_paper_gate_exempt": (
             "narr-abs-pval",
             "page1-subject-ellipsis",
+            "caption-dense",
         ),
+    },
+}
+
+PROJECT_PROFILES: tuple[str, ...] = (
+    "empirical_ml",
+    "pure_math_lean",
+    "systems_compiler",
+    "exploratory_solve",
+    "knowledge_synthesis",
+)
+
+PROFILE_SPECS: dict[str, dict[str, Any]] = {
+    "empirical_ml": {
+        "toolkits": ("ml",),
+        "default_venue": "icml",
+        "requires_random_seeds": True,
+        "exempt_baroque_theory_drift": False,
+        "exempt_helper_lemma_count": False,
+        "exempt_hardware_caption_shorthand": False,
+    },
+    "pure_math_lean": {
+        "toolkits": ("math",),
+        "default_venue": "math",
+        "requires_random_seeds": False,
+        "exempt_baroque_theory_drift": True,
+        "exempt_helper_lemma_count": True,
+        "exempt_hardware_caption_shorthand": False,
+    },
+    "systems_compiler": {
+        "toolkits": ("systems",),
+        "default_venue": "mlsys",
+        "requires_random_seeds": False,
+        "exempt_baroque_theory_drift": True,
+        "exempt_helper_lemma_count": False,
+        "exempt_hardware_caption_shorthand": True,
+    },
+    "exploratory_solve": {
+        "toolkits": ("ml",),
+        "default_venue": "",
+        "requires_random_seeds": False,
+        "exempt_baroque_theory_drift": False,
+        "exempt_helper_lemma_count": True,
+        "exempt_hardware_caption_shorthand": True,
+    },
+    "knowledge_synthesis": {
+        "toolkits": ("math",),
+        "default_venue": "",
+        "requires_random_seeds": False,
+        "exempt_baroque_theory_drift": True,
+        "exempt_helper_lemma_count": True,
+        "exempt_hardware_caption_shorthand": True,
     },
 }
 
@@ -219,3 +271,63 @@ def format_toolkit_hint(toolkits: Sequence[str] | None) -> str:
         )
     labels = ", ".join(f"{TOOLKITS[tk]['label']} ({tk})" for tk in norm)
     return f"Active toolkits: {labels}; also bridge adjacent mathematical, ML, and systems subfields"
+
+
+def infer_project_profile(project_root: Path | None, *, explicit: str = "") -> dict[str, Any]:
+    """Zero-token project-level domain profile detector (`empirical_ml | pure_math_lean | systems_compiler | exploratory_solve`)."""
+    exp = (explicit or "").strip().lower()
+    if exp in PROFILE_SPECS:
+        return {"profile": exp, "source": "explicit", **PROFILE_SPECS[exp]}
+    if project_root is None or not Path(project_root).is_dir():
+        return {"profile": "empirical_ml", "source": "default", **PROFILE_SPECS["empirical_ml"]}
+    root = Path(project_root).resolve()
+    pins_p = root / ".rds" / "session_pins.json"
+    if pins_p.is_file():
+        try:
+            import json
+            p_obj = json.loads(pins_p.read_text(encoding="utf-8-sig"))
+            dp = str((p_obj or {}).get("domain_profile") or "").strip().lower()
+            if dp in PROFILE_SPECS:
+                return {"profile": dp, "source": "session_pins", **PROFILE_SPECS[dp]}
+        except (OSError, ValueError):
+            pass
+
+    has_paper = (root / "paper").is_dir() or (root / "papers").is_dir() or any(root.glob("*.tex"))
+    lean_cnt = len(list(root.glob("*.lean"))) + sum(
+        len(list((root / d).rglob("*.lean"))) for d in ("proofs", "lean") if (root / d).is_dir()
+    )
+    has_lean = (root / "lakefile.lean").is_file() or (root / "lakefile.toml").is_file() or lean_cnt > 0
+    sys_dirs = ("src", "csrc", "kernels", "include")
+    cpp_cnt = len(list(root.glob("*.cu"))) + len(list(root.glob("*.cpp"))) + sum(
+        len(list((root / d).glob("*.cpp"))) + len(list((root / d).glob("*.cu"))) + len(list((root / d).glob("*.rs")))
+        for d in sys_dirs
+        if (root / d).is_dir()
+    )
+    py_sys_cue = any(root.glob("*profiler*.py")) or any(root.glob("*roofline*.py")) or any(root.glob("*kernel*.py"))
+    if not py_sys_cue and (root / "pyproject.toml").is_file():
+        ptxt = (root / "pyproject.toml").read_text(encoding="utf-8-sig", errors="replace").lower()
+        py_sys_cue = any(k in ptxt for k in ("roofline", "compiler", "triton", "cuda-kernel", "proofline"))
+    has_sys = (root / "CMakeLists.txt").is_file() or (root / "Cargo.toml").is_file() or cpp_cnt > 0 or py_sys_cue
+    has_ml_train = (
+        any(root.glob("train*.py"))
+        or (root / "cards").is_dir()
+        or (root / "ledger" / "experiments.jsonl").is_file()
+        or any((root / d).is_dir() and any((root / d).glob("train*.py")) for d in ("scripts", "src", "experiments"))
+    )
+    has_kb = (root / ".obsidian").is_dir() or (root / "知识库").is_dir() or (
+        not has_ml_train and not has_lean and not has_sys and not has_paper
+        and len(list(root.glob("*.md"))) >= 2 and not any(root.glob("*.py"))
+        and not (root / "GOAL.md").is_file()
+    )
+
+    if has_kb and not has_ml_train and not has_lean and not has_sys:
+        prof = "knowledge_synthesis"
+    elif has_lean and not has_ml_train and (not has_sys or lean_cnt > cpp_cnt):
+        prof = "pure_math_lean"
+    elif has_sys and not has_ml_train:
+        prof = "systems_compiler"
+    elif not has_paper and not (root / "program.json").is_file() and not has_ml_train:
+        prof = "exploratory_solve"
+    else:
+        prof = "empirical_ml"
+    return {"profile": prof, "source": "inferred", **PROFILE_SPECS[prof]}

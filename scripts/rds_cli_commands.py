@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -36,6 +37,9 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
         if mv == "advisor":
             step = 1 if "=" in tok else 2
             return cli._load_script("rds_paper_advisor").main(rest[:idx] + rest[idx + step :])
+        if mv == "causal":
+            step = 1 if "=" in tok else 2
+            return cli._load_script("rds_causal_prefix").main(rest[:idx] + rest[idx + step :])
         if mv in ("method-audit", "theory-audit"):
             step = 1 if "=" in tok else 2
             return cli._load_script("rds_research_audit").main(["--mode", mv, *(rest[:idx] + rest[idx + step :])])
@@ -126,9 +130,14 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
         else:
             eff_mode = "review"
 
-        skip_advisory = want_blank or skip_pitch or any(
-            f in norm for f in ("--compare", "--dry-run", "--prepare-only")
-        )
+        force_extra_round = "--force-extra-round" in norm
+        if force_extra_round: norm = [t for t in norm if t != "--force-extra-round"]
+        skip_advisory = want_blank or skip_pitch or any(f in norm for f in ("--compare", "--dry-run", "--prepare-only"))
+        if blk_msg := cli._load_script("rds_paper_ir_pack").check_cli_review_budget(
+            pdir, eff_mode, norm, want_blank=want_blank, force_extra_round=force_extra_round
+        ):
+            print(blk_msg, file=sys.stderr)
+            return 2
         if eff_mode in ("review", "freeze") and not skip_advisory:
             p_raw = (
                 cli.rds_workspace._read_json_safe(Path(ws["latest_pitch"]))
@@ -212,29 +221,19 @@ def cmd_polish_check(cli: Any, rest: list[str]) -> int:
         tok = flags[i]
         eq_key, has_eq, eq_val = tok.partition("=")
         if not has_eq and tok in (local_val_flags | cmp_val_flags):
-            if i + 1 >= len(flags):
-                return _pc_err(f"{tok} requires a value")
+            if i + 1 >= len(flags): return _pc_err(f"{tok} requires a value")
             opt_k, opt_v, step = tok, flags[i + 1], 2
         elif has_eq and eq_key in (local_val_flags | cmp_val_flags):
-            if not eq_val:
-                return _pc_err(f"{eq_key} requires a value")
+            if not eq_val: return _pc_err(f"{eq_key} requires a value")
             opt_k, opt_v, step = eq_key, eq_val, 1
-        else:
-            opt_k = opt_v = ""
-            step = 1
-        if opt_k == "--since":
-            since_ref = opt_v
-        elif opt_k == "--stage":
-            stage = opt_v
+        else: opt_k, opt_v, step = "", "", 1
+        if opt_k == "--since": since_ref = opt_v
+        elif opt_k == "--stage": stage = opt_v
         elif opt_k == "--scope-allowance":
-            try:
-                scope_allowance = int(opt_v)
-            except ValueError:
-                return _pc_err(f"invalid integer for --scope-allowance: {opt_v!r}")
-        elif opt_k in cmp_val_flags:
-            compare_flags.extend([opt_k, opt_v])
-        elif tok not in bool_only:
-            compare_flags.append(tok)
+            try: scope_allowance = int(opt_v)
+            except ValueError: return _pc_err(f"invalid integer for --scope-allowance: {opt_v!r}")
+        elif opt_k in cmp_val_flags: compare_flags.extend([opt_k, opt_v])
+        elif tok not in bool_only: compare_flags.append(tok)
         i += step
 
     pd = cli._load_skill("paper-write", "polish_diff")
@@ -797,6 +796,7 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
     if not checks_run:
         errors.append("no applicable checks ran (missing program.json, .tex sources, or --code target)")
 
+    warnings = cli._load_script("rds_paper_ir_pack").dedupe_span_warnings(warnings)
     coverage_summary = cli._load_script("rds_paper_cockpit").finalize_coverage_summary(coverage_summary, check_statuses)
 
     payload = {

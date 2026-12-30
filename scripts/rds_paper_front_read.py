@@ -461,13 +461,12 @@ def run_front_challenge_call(
     rp_mod: Any, full_text: str, pass1: dict[str, Any], *, iso_dir: Path, out_dir: Path, model: str,
     effort: str, focus: str, timeout: int, idle_timeout: Any, runner=None,
 ) -> dict[str, Any]:
-    """Execute Pass 2 Adversarial Challenger to refute Pass 1 false positives (graceful fallback on mismatch)."""
-    chal_cwd = iso_dir / "_front_challenge"
-    chal_cwd.mkdir(parents=True, exist_ok=True)
-    ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
-        build_front_challenge_prompt(full_text, pass1, focus=focus), cwd=chal_cwd, model=model, effort=effort,
-        out_file=out_dir / "front_challenge_raw.json", timeout=timeout, idle_timeout=idle_timeout, runner=runner,
-    )
+    """Execute Pass 2 Adversarial Challenger in an isolated prefix-only temp dir (0 bytes of §2+ or ../manuscript.tex)."""
+    with rp_mod.rds_profile.isolated_temp_dir("rds_iso_front_chal_") as chal_cwd:
+        ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
+            build_front_challenge_prompt(full_text, pass1, focus=focus), cwd=chal_cwd, model=model, effort=effort,
+            out_file=out_dir / "front_challenge_raw.json", timeout=timeout, idle_timeout=idle_timeout, runner=runner,
+        )
     vok, ch_clean, verr = (
         validate_challenge_payload(parsed) if ok else (False, {}, diag or (raw or "front challenge failed")[:240])
     )
@@ -487,12 +486,11 @@ def run_front_read_call(
     timeout: int, idle_timeout: Any, runner=None, full_text: str = "", enable_challenge: bool = True,
 ) -> dict[str, Any]:
     """Execute isolated Pass 1 zero-lookahead cold-read + conditional Pass 2 Adversarial Challenger."""
-    front_cwd = iso_dir / "_front"
-    front_cwd.mkdir(parents=True, exist_ok=True)
-    ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
-        build_front_read_prompt(front_text, focus=focus), cwd=front_cwd, model=model, effort=effort,
-        out_file=out_dir / "front_read_raw.json", timeout=timeout, idle_timeout=idle_timeout, runner=runner,
-    )
+    with rp_mod.rds_profile.isolated_temp_dir("rds_iso_front_only_") as front_cwd:
+        ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
+            build_front_read_prompt(front_text, focus=focus), cwd=front_cwd, model=model, effort=effort,
+            out_file=out_dir / "front_read_raw.json", timeout=timeout, idle_timeout=idle_timeout, runner=runner,
+        )
     vok, clean, verr = (
         validate_front_read_payload(parsed) if ok else (False, {}, diag or (raw or "front cold-read failed")[:240])
     )

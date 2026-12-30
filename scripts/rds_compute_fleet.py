@@ -568,6 +568,11 @@ def preflight_compute(
                 continue
             guard = h.get("guard") or {}
             is_local = (hname == "local" and not h.get("dedicated"))
+            if is_local:
+                p_state = rds_resources.get_local_gpu_pause()
+                if p_state.get("paused"):
+                    conflicts.append(f"{hname}: paused for desktop/gaming priority ({p_state.get('reason') or 'desktop'})")
+                    continue
             min_free_res = float(guard.get("min_free_vram_gb", 6.0)) if is_local else 1.0
             vram_frac = float(guard.get("vram_fraction", 0.50)) if is_local else 0.95
 

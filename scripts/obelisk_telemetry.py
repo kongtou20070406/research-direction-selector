@@ -307,8 +307,10 @@ def evaluate_error_budget(
             continue
         sess_cnt = int(b.get("sessions") or 0)
         err_cnt = int(b.get("errors") or b.get("cnt") or 0)
-        entry = {"bucket": str(b.get("bucket") or "unknown"), "errors": err_cnt, "sessions": sess_cnt}
-        if sess_cnt >= min_sess:
+        b_name = str(b.get("bucket") or "unknown")
+        entry = {"bucket": b_name, "errors": err_cnt, "sessions": sess_cnt}
+        is_crit = b_name.lower() in ("critical", "data_corruption", "false_verified_proof", "unauthorized_mutation") and err_cnt > 0
+        if sess_cnt >= min_sess or is_crit:
             systemic.append(entry)
         elif err_cnt > 0:
             within_budget.append(entry)
@@ -519,3 +521,51 @@ def inspect_runtime_health(*, timeout: int = 20, runner=subprocess.run) -> dict[
         "serve": srv["parsed"] if srv.get("ok") else None,
         "error": None if rc_v == 0 else (ver_err or ver_out or "version check failed")[:200],
     }
+
+
+def recall_longitudinal(
+    *,
+    year: int = 2026,
+    no_refresh: bool = True,
+    local_only: bool = False,
+    timeout: int = 90,
+    runner=subprocess.run,
+) -> dict[str, Any]:
+    """Aggregate monthly researcher rhythm, multi-project concurrency, compactions, and tool survival."""
+    ob = _ob()
+    y_prefix = f"{int(year):04d}-"
+    js = (
+        f"const yp = {json.dumps(y_prefix)};\n"
+        "const sess = sql(`SELECT substr(started_at,1,7) AS ym, COUNT(*) AS sessions, "
+        "COUNT(DISTINCT COALESCE(project_path, project, 'none')) AS distinct_projects "
+        "FROM sessions WHERE started_at LIKE ? AND COALESCE(source,'') != 'agy-bridge' GROUP BY ym ORDER BY ym`, yp + '%');\n"
+        "const comp = sql(`SELECT substr(timestamp,1,7) AS ym, COUNT(*) AS compactions "
+        "FROM messages WHERE timestamp LIKE ? AND harness_kind = 'compaction' GROUP BY ym`, yp + '%');\n"
+        "const herr = sql(`SELECT substr(timestamp,1,7) AS ym, COUNT(*) AS harness_errors "
+        "FROM messages WHERE timestamp LIKE ? AND harness_kind = 'error' GROUP BY ym`, yp + '%');\n"
+        "return { year_prefix: yp, monthly_sessions: sess, compactions: comp, harness_errors: herr };\n"
+    )
+    run = ob._run_obelisk_script(
+        "--query", js, stem="recall_longitudinal", timeout=timeout,
+        runner=runner, retry_on_lock=True, no_refresh=no_refresh, local_only=local_only,
+    )
+    if not run["available"]:
+        return {"available": False, "ok": False, "year": year, "months": [], "error": run["error"]}
+    if not run["ok"] or not isinstance(run["parsed"], dict):
+        return {"available": True, "ok": False, "year": year, "months": [], "error": run["error"]}
+    p = run["parsed"]
+    comp_map = {str(r.get("ym")): int(r.get("compactions") or 0) for r in (p.get("compactions") or []) if isinstance(r, dict)}
+    herr_map = {str(r.get("ym")): int(r.get("harness_errors") or 0) for r in (p.get("harness_errors") or []) if isinstance(r, dict)}
+    months = []
+    for r in (p.get("monthly_sessions") or []):
+        if not isinstance(r, dict):
+            continue
+        ym = str(r.get("ym") or "")
+        months.append({
+            "month": ym,
+            "sessions": int(r.get("sessions") or 0),
+            "distinct_projects": int(r.get("distinct_projects") or 0),
+            "compactions": comp_map.get(ym, 0),
+            "harness_errors": herr_map.get(ym, 0),
+        })
+    return {"available": True, "ok": True, "year": year, "elapsed_s": run["elapsed_s"], "months": months, "error": None}

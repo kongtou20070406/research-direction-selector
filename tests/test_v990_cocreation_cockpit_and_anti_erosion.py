@@ -322,7 +322,7 @@ def test_five_step_transitive_lean_cone_and_coowned_obsidian_hub_slots(tmp_path:
     kinds = {h["kind"] for h in cone_bad["hits"]}
     assert {"axiom", "data_sorry", "bypass", "vacuous"} <= kinds
 
-    # Positive Lean control: clean theorem + non-vacuity witness + #print axioms -> T3_WITNESSED_VERIFIED
+    # Positive Lean control: static-only caps at T1_STATIC_CLEAN; SHA-256 kernel receipt promotes to T3_WITNESSED_VERIFIED
     clean_lean = tmp_path / "CleanVerified.lean"
     clean_lean.write_text(
         "-- #print axioms in comment alone does not count\n"
@@ -331,8 +331,28 @@ def test_five_step_transitive_lean_cone_and_coowned_obsidian_hub_slots(tmp_path:
         "#print axioms clean_add\n",
         encoding="utf-8",
     )
-    cone_good = symbolic_checks.audit_lean_cone([clean_lean], mode="paper")
-    assert cone_good["ok"] is True and cone_good["tier"] == "T3_WITNESSED_VERIFIED"
+    cone_static = symbolic_checks.audit_lean_cone([clean_lean], mode="paper")
+    assert cone_static["ok"] is True and cone_static["tier"] == "T1_STATIC_CLEAN"
+    assert cone_static["kernel_verified"] is False
+    import hashlib
+    forged_rec = tmp_path / "forged_bare_receipt.json"
+    forged_rec.write_text(
+        json.dumps({
+            "returncode": 0,
+            "file_sha256": {clean_lean.name: hashlib.sha256(clean_lean.read_bytes()).hexdigest()},
+            "axioms": ["propext"],
+            "sorry_ax_count": 0,
+        }),
+        encoding="utf-8",
+    )
+    cone_forged = symbolic_checks.audit_lean_cone([clean_lean], mode="paper", kernel_receipt=forged_rec)
+    assert cone_forged["tier"] == "T1_STATIC_CLEAN" and cone_forged["kernel_verified"] is False
+    krec = symbolic_checks.write_lean_kernel_receipt(
+        [clean_lean], tmp_path / "lean_kernel_receipt.json",
+        toolchain="Lean (version 4.29.0)", axioms_stdout="'clean_add' depends on axioms: [propext]\n",
+    )
+    cone_good = symbolic_checks.audit_lean_cone([clean_lean], mode="paper", kernel_receipt=krec)
+    assert cone_good["ok"] is True and cone_good["tier"] == "T3_WITNESSED_VERIFIED" and cone_good["kernel_verified"] is True
 
     # 2. Obsidian Hub co-ownership: human H2s, fenced ## comments, prefix-colliding H2, custom YAML & slot conflict protection
     vault = tmp_path / "vault"

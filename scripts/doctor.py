@@ -134,18 +134,8 @@ def _scan_comment_excuses(text: str, ext: str) -> list[tuple[int, str]]:
     return hits
 
 
-def _hygiene_result(
-    *, ok: bool, complete: bool = False, files_scanned: int = 0, truncated: bool = False,
-    skipped: list[dict] = (), excuses: list[dict] = (), bloated: list[dict] = (),
-    orphans: list[str] = (), orphans_complete: bool = False, error: str | None = None,
-) -> dict:
-    return {
-        "ok": ok, "complete": complete, "files_scanned": files_scanned, "truncated": truncated,
-        "total_skipped_files": len(skipped), "skipped_files": list(skipped)[:25],
-        "total_excuse_comments": len(excuses), "excuse_comments": list(excuses)[:25],
-        "bloated_rules": list(bloated), "orphan_scripts": list(orphans),
-        "orphan_scripts_complete": orphans_complete, "error": error,
-    }
+def _hygiene_result(*, ok: bool, complete: bool = False, files_scanned: int = 0, truncated: bool = False, skipped: list[dict] = (), excuses: list[dict] = (), bloated: list[dict] = (), orphans: list[str] = (), orphans_complete: bool = False, error: str | None = None) -> dict:
+    return {"ok": ok, "complete": complete, "files_scanned": files_scanned, "truncated": truncated, "total_skipped_files": len(skipped), "skipped_files": list(skipped)[:25], "total_excuse_comments": len(excuses), "excuse_comments": list(excuses)[:25], "bloated_rules": list(bloated), "orphan_scripts": list(orphans), "orphan_scripts_complete": orphans_complete, "error": error}
 
 
 def scan_context_hygiene(project_dir: Path, *, max_files: int = 400) -> dict:
@@ -390,11 +380,7 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
     goal_p = root / "GOAL.md"
     if goal_p.is_file():
         gtxt = goal_p.read_text(encoding="utf-8-sig", errors="replace")
-        rows.append(
-            ("goal", "WARN", "GOAL.md contains workflow gate tokens; keep GOAL pure and move gates to RDS interlocks/calibrators")
-            if find_goal_gate_lines(gtxt)
-            else ("goal", "OK", "GOAL.md free of workflow gate clutter")
-        )
+        rows.append(("goal", "WARN", "GOAL.md contains workflow gate tokens; keep GOAL pure and move gates to RDS interlocks/calibrators") if find_goal_gate_lines(gtxt) else ("goal", "OK", "GOAL.md free of workflow gate clutter"))
 
     cards_dir = root / "cards"
     if cards_dir.is_dir():
@@ -410,17 +396,9 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
         lrows, l_trunc = read_jsonl_tail(ledger_p)
         t_note = " (tail truncated)" if l_trunc else ""
         st = _load_gate_mod("data_shortcut_probe").check_stall_history(lrows)
-        rows.append(
-            ("stall", "WARN", f"stall on `{st['family']}` (span={st['span']}){t_note}; run `rds program split`")
-            if st.get("flagged")
-            else ("stall", "OK", f"checked {len(lrows)} ledger row(s){t_note}, no stall")
-        )
+        rows.append(("stall", "WARN", f"stall on `{st['family']}` (span={st['span']}){t_note}; run `rds program split`") if st.get("flagged") else ("stall", "OK", f"checked {len(lrows)} ledger row(s){t_note}, no stall"))
         if st.get("boomerang"):
-            rows.append((
-                "boomerang", "INFO",
-                f"advisory (ASYMMETRIC_PATIENCE_CHECK): `{st['family']}` flat on comparable evals "
-                f"after 1-shot `{st['challenger']}`; verify falsification vs engineering blocker",
-            ))
+            rows.append(("boomerang", "INFO", f"advisory (ASYMMETRIC_PATIENCE_CHECK): `{st['family']}` flat on comparable evals after 1-shot `{st['challenger']}`; verify falsification vs engineering blocker"))
 
     import rds_freshness
 
@@ -439,10 +417,7 @@ def run_project_retro(project_dir: Path, *, today: dt.date | None = None) -> lis
         err_s = f", error={hyg['error']}" if hyg.get("error") else ""
         inc_s = f", incomplete({'/'.join(inc)})" if inc else ""
         ptr_s = f" (e.g. {', '.join(ptrs)})" if ptrs else ""
-        rows.append((
-            "hygiene", "WARN",
-            f"excuse_comments={hyg['total_excuse_comments']}, bloated_rules={len(hyg['bloated_rules'])}{orph_note}{err_s}{inc_s}{ptr_s} -> run `rds doctor --hygiene`",
-        ))
+        rows.append(("hygiene", "WARN", f"excuse_comments={hyg['total_excuse_comments']}, bloated_rules={len(hyg['bloated_rules'])}{orph_note}{err_s}{inc_s}{ptr_s} -> run `rds doctor --hygiene`"))
     return rows
 
 
