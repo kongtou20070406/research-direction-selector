@@ -2,14 +2,7 @@
 
 from __future__ import annotations
 
-import argparse
-import concurrent.futures
-import json
-import os
-import random
-import shutil
-import subprocess
-import sys
+import argparse, concurrent.futures, json, os, random, shutil, subprocess, sys  # noqa: E401
 from pathlib import Path
 from typing import Any
 
@@ -21,37 +14,22 @@ for _p in (str(HERE), str(SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import latex_text  # noqa: E402
-import rds_paper_front_read  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_stanford_review  # noqa: E402
-import rds_taste  # noqa: E402
-import review_bundle_lib as _rbl  # noqa: E402
-import review_panel_modes as _rpm  # noqa: E402
-import review_rubric_lib as _rrl  # noqa: E402
-import review_triage_lib as _rtl  # noqa: E402
+import latex_text, rds_paper_front_read, rds_profile, rds_stanford_review, rds_taste  # noqa: E401, E402
+import review_bundle_lib as _rbl, review_panel_modes as _rpm, review_rubric_lib as _rrl, review_triage_lib as _rtl  # noqa: E401, E402
 
 # Re-export bundle and triage symbols referenced by peer modules and tests.
-_cfg_main_tex = _rbl._cfg_main_tex
-_format_audit_summary = _rbl._format_audit_summary
-_pick_dir_main_tex = _rbl._pick_dir_main_tex
-_same_file = _rbl._same_file
-build_cross_section_manifest = _rbl.build_cross_section_manifest
-can_reuse_related_work = _rbl.can_reuse_related_work
-extract_json_payload = _rbl.extract_json_payload
-extract_pitch_excerpt = _rbl.extract_pitch_excerpt
-infer_archetype = _rbl.infer_archetype
-prepare_blank_bundle = _rbl.prepare_blank_bundle
-prepare_code_bundle = _rbl.prepare_code_bundle
-resolve_paper_root_target = _rbl.resolve_paper_root_target
-split_tex_sections = _rbl.split_tex_sections
-
-_WORD_RE = _rtl._WORD_RE
-_STOP = _rtl._STOP
-_as_str_list = _rtl.as_str_list
-_normalize_review = _rtl.normalize_review
-build_triage = _rtl.build_triage
-pairwise_verdict = _rtl.pairwise_verdict
+(_cfg_main_tex, _format_audit_summary, _pick_dir_main_tex, _same_file) = (
+    _rbl._cfg_main_tex, _rbl._format_audit_summary, _rbl._pick_dir_main_tex, _rbl._same_file,
+)
+(build_cross_section_manifest, can_reuse_related_work, extract_json_payload, extract_pitch_excerpt, infer_archetype) = (
+    _rbl.build_cross_section_manifest, _rbl.can_reuse_related_work, _rbl.extract_json_payload, _rbl.extract_pitch_excerpt, _rbl.infer_archetype,
+)
+(prepare_blank_bundle, prepare_code_bundle, resolve_paper_root_target, split_tex_sections) = (
+    _rbl.prepare_blank_bundle, _rbl.prepare_code_bundle, _rbl.resolve_paper_root_target, _rbl.split_tex_sections,
+)
+(_WORD_RE, _STOP, _as_str_list, _normalize_review, build_triage, pairwise_verdict) = (
+    _rtl._WORD_RE, _rtl._STOP, _rtl.as_str_list, _rtl.normalize_review, _rtl.build_triage, _rtl.pairwise_verdict,
+)
 _CLOSEREAD_BLOCK_CLASSES = _rrl.CLOSEREAD_DEFECT_CLASSES - {"paragraph_unity"}
 format_review_compact = _rrl.format_review_compact
 
@@ -649,6 +627,7 @@ def run_panel(
     history_dir: Path | None = None, audit_summary: str | Path | None = None, single_file: bool = False,
     formative: bool = False, with_prior_art: bool = True, live_prior_art: bool = False,
     with_front_read: bool | None = None, with_challenge: bool = True, deadline_freeze: bool = False,
+    prefix_mode: str = "front2",
 ) -> dict:
     hard_stop, ctx = _prepare_panel_context(
         target, out_dir=out_dir, model=model, cross_family=cross_family, cross_model=cross_model, freeze=freeze,
@@ -669,15 +648,18 @@ def run_panel(
                 "fig_sha": str(manifest.get("figures_sha256") or ""), "srcs": list(manifest["source_files"]),
                 "page_imgs": list(manifest.get("page_images") or []), "eff_arch": _resolve_archetype(text, archetype),
             }
+            import rds_causal_prefix as _rcp
             import rds_paper_claims as _rpc
 
+            prefix_dag = _rcp.scan_causal_prefix_dag(text)
             eff_formative = bool(formative and not freeze)
             pa_items, pa_text, l_obj, claims_txt = _rpc.prepare_review_context(
                 ctx["target"], text, iso_dir=iso_dir, with_prior_art=with_prior_art, live_prior_art=live_prior_art
             )
             if dry_run:
                 return _write_json(out_dir / "panel_summary.json", {
-                    "mode": "review", "dry_run": True, "deadline_freeze": bool(deadline_freeze), "archetype": m_info["eff_arch"], "tier": ctx["eff_tier"],
+                    "mode": "review", "dry_run": True, "deadline_freeze": bool(deadline_freeze), "prefix_mode": prefix_mode,
+                    "causal_prefix_dag": prefix_dag, "archetype": m_info["eff_arch"], "tier": ctx["eff_tier"],
                     "scoring_mode": "formative" if eff_formative else "scored", "prior_art_count": len(pa_items),
                     "isolated_cwd": True, "resolved_target": str(ctx["target"]),
                     "audit_summary_embedded": bool(ctx["aud_blk"]), "audit_summary_chars": len(ctx["aud_blk"]),
@@ -690,10 +672,21 @@ def run_panel(
                 pa_text=pa_text, claims_txt=claims_txt, idle_timeout=idle_timeout, runner=runner,
                 with_front_read=with_front_read, with_challenge=with_challenge, deadline_freeze=deadline_freeze,
             )
+            cloze_res = (
+                _rcp.run_causal_prefix_cloze(
+                    sys.modules[__name__], text, mode="all_sections", out_dir=out_dir, model=ctx["primary"],
+                    effort=effort, timeout=timeout, idle_timeout=idle_timeout, runner=runner,
+                    total_main_pages=max(1, len(m_info["page_imgs"]) or 9),
+                )
+                if prefix_mode == "all_sections" else None
+            )
         res, slot_token = _finalize_panel_verdict(
             ctx, text, reviews, front_res, lineage_info, m_info, l_obj, pa_items, eff_formative=eff_formative
         )
         res["deadline_freeze"] = bool(deadline_freeze)
+        res["causal_prefix_dag"] = prefix_dag
+        if cloze_res is not None:
+            res["causal_prefix_cloze"] = cloze_res
         return res
     finally:
         if slot_token:
@@ -702,9 +695,10 @@ def run_panel(
 
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Unified Gate 1-3 blind conference review & code-audit engine.")
+    modes = ("review", "pitch", "outline", "freeze", "code-audit", "closeread", "advisor", "reader", "causal", "method-audit", "theory-audit")
     specs: tuple[tuple[str, dict[str, Any]], ...] = (
         ("target", {"nargs": "?", "type": Path, "default": None, "help": "Manuscript directory, .tex, or .pdf"}),
-        ("--mode", {"choices": ("review", "pitch", "outline", "freeze", "code-audit", "closeread", "advisor", "reader", "method-audit", "theory-audit"), "default": "review"}),
+        ("--mode", {"choices": modes, "default": "review"}),
         ("--out-dir", {"type": Path, "default": None}),
         ("--venue", {"default": "ICML"}),
         ("--model", {"default": ""}),
@@ -721,14 +715,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--rollback", {"choices": ("tier1", "tier2", "method", "novelty"), "default": ""}),
         ("--rollback-reason", {"default": ""}),
         ("--focus", {"default": ""}),
-        (
-            "--granularity",
-            {
-                "choices": ("section", "coarse"),
-                "default": "section",
-                "help": "Reader mode: section-parallel + global editor (default) or legacy coarse",
-            },
-        ),
+        ("--granularity", {"choices": ("section", "coarse"), "default": "section", "help": "Reader mode: section-parallel + global editor or coarse"}),
         ("--no-ledger-sync", {"action": "store_true", "help": "Audit against .rds/issue_ledger.json without mutating it"}),
         ("--formative", {"action": "store_true", "help": "AAAI-26 score-free formative diagnostics (anti-paper-laundering)"}),
         ("--scored", {"action": "store_true", "help": "Enable 1-6 numeric scoring in --mode review"}),
@@ -736,6 +723,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--live-prior-art", {"action": "store_true", "help": "Supplement prior-art dossier with live arXiv lookup"}),
         ("--no-front-read", {"action": "store_true", "help": "Disable parallel zero-lookahead Pages 1-2 cold-read in --mode outline|review|freeze"}),
         ("--no-challenge", {"action": "store_true", "help": "Disable Pass 2 adversarial challenger on Pages 1-2 cold-read"}),
+        ("--prefix-mode", {"choices": ("front2", "all_sections", "off"), "default": "front2", "help": "Causal prefix blind-reading mode (front2 default | all_sections | off)"}),
         ("--stanford", {"action": "store_true", "help": "Print human-first Stanford-style Markdown review report"}),
         ("--timeout", {"type": int, "default": rds_profile.DEFAULT_EXEC_TIMEOUT, "help": "Optional hard wall-clock cap in seconds (default 0 = unlimited while streaming)"}),
         ("--idle-timeout", {"type": int, "default": None, "help": "Streaming silence watchdog in seconds (default 900s for reasoning/high-effort, 300s otherwise; 0 = disabled)"}),
@@ -897,6 +885,10 @@ def main(argv: list[str] | None = None) -> int:
             and res.get("front_blocking_count", 0) == 0
         )
         return 0 if eff_dry else (0 if (res.get("ok") and (not args.require_clean or clean_ok)) else 1)
+    if args.mode == "causal":
+        import rds_causal_prefix as _rcp_cli
+        c_argv = [c for c in raw_argv if c != "causal" and not (c == "--mode" or c.startswith("--mode="))]
+        return _rcp_cli.main(c_argv)
     if args.mode == "reader":
         res = run_reader(
             args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,
@@ -917,7 +909,8 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, audit_summary=args.audit_summary,
         single_file=args.single_file, formative=bool(args.formative and not args.scored),
         with_prior_art=not args.no_prior_art, live_prior_art=args.live_prior_art,
-        with_front_read=not args.no_front_read, with_challenge=not args.no_challenge, deadline_freeze=eff_deadline,
+        with_front_read=(False if args.prefix_mode == "off" else not args.no_front_read),
+        with_challenge=not args.no_challenge, deadline_freeze=eff_deadline, prefix_mode=args.prefix_mode,
     )
     if res.get("hard_stop"):
         print(res.get("message") or res["hard_stop"], file=sys.stderr)

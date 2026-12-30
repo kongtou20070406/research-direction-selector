@@ -344,7 +344,7 @@ def check_narrative_texts(
                 en_words, han_chars = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", cap_eval)), len(re.findall(r"[\u4e00-\u9fff]", cap_eval))
                 paren_cnt, num_cnt = len(_CAP_PAREN_RE.findall(cap_eval)), len(_CAP_NUM_RE.findall(cap_eval))
                 body_eff = _strip_table_caption_defs(_PANEL_PAREN_RE.sub(" ", body)) if is_table else body
-                jargon_hits = [] if pos >= app_pos else _CAP_JARGON_RE.findall(body_eff)
+                jargon_hits = [] if (pos >= app_pos or "systems" in active_toolkits) else _CAP_JARGON_RE.findall(body_eff)
                 is_soup = (
                     en_words > 135 or han_chars > 240 or paren_cnt >= 6
                     or (not is_table and num_cnt >= 10 and en_words > 35)

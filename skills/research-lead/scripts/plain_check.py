@@ -441,37 +441,26 @@ def load_text_with_inputs(path: Path) -> str:
 
     def _read_rec(p: Path) -> str:
         rp = p.resolve()
-        if rp in visited or not rp.is_file():
-            return ""
+        if rp in visited or not rp.is_file(): return ""
         visited.add(rp)
-        raw = rp.read_text(encoding="utf-8-sig", errors="replace")
-
         def _repl(m: re.Match[str]) -> str:
             rel = m.group(1).strip()
             for cand in (rp.parent / rel, rp.parent / f"{rel}.tex"):
-                if cand.is_file():
-                    return "\n" + _read_rec(cand) + "\n"
+                if cand.is_file(): return "\n" + _read_rec(cand) + "\n"
             return m.group(0)
-
-        return _TEX_INPUT_RE.sub(_repl, raw)
+        return _TEX_INPUT_RE.sub(_repl, rp.read_text(encoding="utf-8-sig", errors="replace"))
 
     return _read_rec(path)
 
 
 def _max_table_data_rows(text: str) -> int:
     """Return the largest Markdown table data-row count in text (0 if no table)."""
-    lines = text.splitlines()
-    max_rows = 0
-    i = 0
+    lines, max_rows, i = text.splitlines(), 0, 0
     while i < len(lines) - 1:
         if lines[i].lstrip().startswith("|") and _CHAT_TABLE_SEP_RE.match(lines[i + 1]):
             j = i + 2
-            rows = 0
-            while j < len(lines) and lines[j].lstrip().startswith("|"):
-                rows += 1
-                j += 1
-            max_rows = max(max_rows, rows)
-            i = j
+            while j < len(lines) and lines[j].lstrip().startswith("|"): j += 1
+            max_rows, i = max(max_rows, j - (i + 2)), j
         else:
             i += 1
     return max_rows
@@ -558,8 +547,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("file", nargs="?", type=Path, default=None, help="File or directory to inspect (reads stdin if omitted).")
     ap.add_argument("--mode", choices=("prose", "chat", "archive"), default="prose")
     ap.add_argument("--venue", choices=("auto", "acl", "icml", "neurips", "cvpr", "jmlr", "general"), default="auto")
+    ap.add_argument("--allow-tex", action="store_true", help="Force running chat/prose plain_check directly on .tex sources")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.file is not None and not args.allow_tex and (
+        (args.file.is_file() and args.file.suffix.lower() == ".tex")
+        or (args.file.is_dir() and any(args.file.glob("*.tex")) and not any(args.file.glob("*.md")))
+    ):
+        skip_res = {
+            "mode": args.mode, "skipped_tex_use_paper_gate": True, "finding_count": 0,
+            "findings": [], "audit_risk": "low", "audit_counts": {"blocker": 0, "warn": 0, "info": 0},
+        }
+        msg = f"PLAIN_CHECK [{args.mode}] skipped .tex target (use `rds verify`, or `--allow-tex`)"
+        print(json.dumps(skip_res, ensure_ascii=False, indent=2) if args.json else msg)
+        return 0
 
     if args.mode == "archive":
         mod = _load_archive_mod()

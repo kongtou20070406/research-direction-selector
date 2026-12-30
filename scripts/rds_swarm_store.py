@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS workers (
     last_line TEXT,
     fast_mode INTEGER,
     effort TEXT NOT NULL DEFAULT '',
+    ir_contract TEXT NOT NULL DEFAULT '',
+    owned_paths_json TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL,
@@ -94,6 +96,7 @@ CREATE TABLE IF NOT EXISTS swarms (
     global_token_budget INTEGER NOT NULL DEFAULT 0,
     default_fast INTEGER,
     default_effort TEXT NOT NULL DEFAULT '',
+    ir_contract TEXT NOT NULL DEFAULT '',
     timeout_sec INTEGER NOT NULL CHECK (timeout_sec > 0),
     verify_cmd TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'finalized')),
@@ -165,6 +168,7 @@ _SWARM_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("global_token_budget", "INTEGER NOT NULL DEFAULT 0"),
     ("default_fast", "INTEGER"),
     ("default_effort", "TEXT NOT NULL DEFAULT ''"),
+    ("ir_contract", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -185,6 +189,8 @@ _WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("last_line", "TEXT"),
     ("fast_mode", "INTEGER"),
     ("effort", "TEXT NOT NULL DEFAULT ''"),
+    ("ir_contract", "TEXT NOT NULL DEFAULT ''"),
+    ("owned_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 _A2A_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -357,6 +363,8 @@ def worker_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "child_pid": d.get("child_pid"),
         "model": d["model"],
         "brief": d["brief"],
+        "ir_contract": str(d.get("ir_contract") or ""),
+        "owned_paths": _loads_json(d.get("owned_paths_json"), []),
         "gist": d.get("gist"),
         "artifact_paths": _loads_json(d.get("artifact_paths"), []),
         "context_refs": _loads_json(d.get("context_refs_json"), []),
@@ -403,6 +411,194 @@ def tombstone_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "created_by": d["created_by"],
         "created_at": float(d["created_at"]),
     }
+
+
+def normalize_write_scopes(raw_scopes: Any) -> list[str]:
+    if not raw_scopes:
+        return []
+    items = [raw_scopes] if isinstance(raw_scopes, str) else list(raw_scopes)
+    out: list[str] = []
+    for item in items:
+        for tok in str(item or "").split(","):
+            s = tok.strip().replace("\\", "/").strip("/")
+            if s and s not in out:
+                out.append(s)
+    return out
+
+
+def _seg_matches_char(pat_seg: str, pi: int, ch_pat: str) -> tuple[bool, int]:
+    """helper unused"""
+    return False, pi
+
+
+def _parse_glob_tokens(seg: str) -> list[tuple[str, str]]:
+    """Tokenize a single path segment glob into `('star', '*')`, `('any', '?')`, `('set', 'abc')`, `('lit', 'x')`."""
+    toks: list[tuple[str, str]] = []
+    i, n = 0, len(seg)
+    while i < n:
+        c = seg[i]
+        if c == "*":
+            if not toks or toks[-1][0] != "star":
+                toks.append(("star", "*"))
+            i += 1
+        elif c == "?":
+            toks.append(("any", "?"))
+            i += 1
+        elif c == "[" and "]" in seg[i + 1 :]:
+            end = seg.index("]", i + 1)
+            body = seg[i + 1 : end]
+            toks.append(("set", body))
+            i = end + 1
+        else:
+            toks.append(("lit", c))
+            i += 1
+    return toks
+
+
+def _expand_char_class(raw: str) -> set[str]:
+    out: set[str] = set()
+    k, m = 0, len(raw)
+    while k < m:
+        if k + 2 < m and raw[k + 1] == "-":
+            lo, hi = ord(raw[k]), ord(raw[k + 2])
+            if lo <= hi:
+                out.update(chr(c) for c in range(lo, hi + 1))
+            else:
+                out.update((raw[k], raw[k + 2]))
+            k += 3
+        else:
+            out.add(raw[k])
+            k += 1
+    return out
+
+
+def _tokens_can_share_char(ta: tuple[str, str], tb: tuple[str, str]) -> bool:
+    ka, va = ta
+    kb, vb = tb
+    if ka == "any" or kb == "any":
+        return True
+    if ka == "lit" and kb == "lit":
+        return va == vb
+    if ka == "lit" and kb == "set":
+        neg = vb.startswith(("!", "^"))
+        chars = _expand_char_class(vb[1:] if neg else vb)
+        return (va not in chars) if neg else (va in chars)
+    if ka == "set" and kb == "lit":
+        return _tokens_can_share_char(tb, ta)
+    neg_a, neg_b = va.startswith(("!", "^")), vb.startswith(("!", "^"))
+    set_a, set_b = _expand_char_class(va[1:] if neg_a else va), _expand_char_class(vb[1:] if neg_b else vb)
+    if not neg_a and not neg_b:
+        return bool(set_a & set_b)
+    if neg_a and not neg_b:
+        return bool(set_b - set_a)
+    if not neg_a and neg_b:
+        return bool(set_a - set_b)
+    return True
+
+
+def _seg_globs_intersect(sa: str, sb: str) -> bool:
+    """Exact NFA product intersection for two single-segment globs (`*`, `?`, `[abc]`)."""
+    ta, tb = _parse_glob_tokens(sa), _parse_glob_tokens(sb)
+    na, nb = len(ta), len(tb)
+    seen: set[tuple[int, int]] = set()
+    stack = [(0, 0)]
+    while stack:
+        i, j = stack.pop()
+        if (i, j) in seen:
+            continue
+        seen.add((i, j))
+        if i == na and j == nb:
+            return True
+        if i < na and ta[i][0] == "star":
+            stack.append((i + 1, j))
+            if j < nb:
+                stack.append((i, j + 1))
+        if j < nb and tb[j][0] == "star":
+            stack.append((i, j + 1))
+            if i < na:
+                stack.append((i + 1, j))
+        if i < na and j < nb and ta[i][0] != "star" and tb[j][0] != "star":
+            if _tokens_can_share_char(ta[i], tb[j]):
+                stack.append((i + 1, j + 1))
+    return False
+
+
+def _is_dir_like_segment(seg: str) -> bool:
+    return seg == "**" or not any(ch in seg for ch in "*?[")
+
+
+def _path_segments_overlap(pa: list[str], pb: list[str]) -> bool:
+    """Exact multi-segment path glob intersection supporting `**` multi-dir wildcards and directory prefixes."""
+    na, nb = len(pa), len(pb)
+    seen: set[tuple[int, int]] = set()
+    stack = [(0, 0)]
+    while stack:
+        i, j = stack.pop()
+        if (i, j) in seen:
+            continue
+        seen.add((i, j))
+        if i == na and j == nb:
+            return True
+        if i == na and j < nb:
+            if na > 0 and _is_dir_like_segment(pa[-1]):
+                return True
+        if j == nb and i < na:
+            if nb > 0 and _is_dir_like_segment(pb[-1]):
+                return True
+        if i < na and pa[i] == "**":
+            stack.append((i + 1, j))
+            if j < nb - 1 or (j < nb and (i == na - 1 or pb[j] == "**")):
+                stack.append((i, j + 1))
+        if j < nb and pb[j] == "**":
+            stack.append((i, j + 1))
+            if i < na - 1 or (i < na and (j == nb - 1 or pa[i] == "**")):
+                stack.append((i + 1, j))
+        if i < na and j < nb and pa[i] != "**" and pb[j] != "**":
+            if _seg_globs_intersect(pa[i], pb[j]):
+                stack.append((i + 1, j + 1))
+    return False
+
+
+def _scopes_overlap(a: str, b: str) -> bool:
+    ca = a.replace("\\", "/").strip("/")
+    cb = b.replace("\\", "/").strip("/")
+    while ca.startswith("./"):
+        ca = ca[2:]
+    while cb.startswith("./"):
+        cb = cb[2:]
+    if ca == cb:
+        return True
+    pa, pb = [p for p in ca.split("/") if p and p != "."], [p for p in cb.split("/") if p and p != "."]
+    if not pa or not pb:
+        return True
+    if len(pa) != len(pb):
+        shorter, longer = (pa, pb) if len(pa) < len(pb) else (pb, pa)
+        if "**" not in shorter and "**" not in longer and not any(ch in shorter[-1] for ch in "*?["):
+            if all(_seg_globs_intersect(shorter[k], longer[k]) for k in range(len(shorter))):
+                return True
+    return _path_segments_overlap(pa, pb)
+
+
+def check_write_scope_collisions(
+    existing_workers: list[dict[str, Any]],
+    requested_scopes: list[str],
+    *,
+    workspace_mode: str,
+    write_enabled: bool,
+) -> list[str]:
+    """Detect overlapping single-writer file leases among active `inherit`-mode write workers."""
+    if not write_enabled or workspace_mode != "inherit" or not requested_scopes:
+        return []
+    collisions: list[str] = []
+    for w in existing_workers:
+        if w.get("state") not in ACTIVE_STATES or w.get("workspace_mode") != "inherit" or not int(w.get("write_enabled") or 0):
+            continue
+        other_scopes = normalize_write_scopes(_loads_json(w.get("owned_paths_json"), []))
+        for req in requested_scopes:
+            for oth in other_scopes:
+                if _scopes_overlap(req, oth):
+                    collisions.append(f"{w['worker_name']}:{oth}<->{req}")
+    return collisions
 
 
 def counts_by_state(workers: list[dict[str, Any]]) -> dict[str, int]:

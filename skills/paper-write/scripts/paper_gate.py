@@ -304,10 +304,21 @@ def check_prose_and_leaks(
         narr = paper_narrative_checks.check_narrative_texts([(s.rel, s.text) for s in srcs], cfg=cfg)
     rep.errors.extend(f"narrative: {e}" for e in narr["errors"])
     rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
+    try:
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import rds_causal_prefix as _rcp
+        joined_tex = "\n\n".join(s.text for s in srcs)
+        cp_res = _rcp.scan_causal_prefix_dag(joined_tex)
+        for flt in cp_res["faults"]:
+            rep.warnings.append(f"causal-prefix [{flt['code']}]: {flt['detail']}")
+    except Exception:
+        pass
 
 
-def check_rebuttal_text(text: str) -> list[str]:
-    """Deterministic rebuttal QA: non-empty responses, no placeholders, no process leaks, no fabricated cites."""
+def check_rebuttal_text(text: str, *, reviewer_quotes: list[str] | None = None) -> list[str]:
+    """Deterministic rebuttal QA: non-empty responses, no placeholders, no process leaks, verbatim reviewer anchoring."""
     errs: list[str] = []
     if len(text.strip()) < 80:
         errs.append("rebuttal too short (<80 chars)")
@@ -317,6 +328,12 @@ def check_rebuttal_text(text: str) -> list[str]:
         errs.append(f"rebuttal process leak ({hit.get('kind')}): {str(hit.get('sentence') or '')[:100]}")
     if _LOCAL_PATH_RE.search(text):
         errs.append("rebuttal leaks local filesystem path")
+    if reviewer_quotes:
+        norm_reb = " ".join(text.split()).lower()
+        for idx, rq in enumerate(reviewer_quotes, 1):
+            clean_rq = " ".join((rq or "").split()).strip()
+            if clean_rq and clean_rq.lower() not in norm_reb:
+                errs.append(f"REBUTTAL-UNANCHORED-QUOTE[#{idx}]: missing verbatim reviewer span `{clean_rq[:70]}`")
     return errs
 
 

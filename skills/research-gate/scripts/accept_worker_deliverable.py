@@ -75,6 +75,7 @@ def accept_deliverable(
     protected_before: dict[str, str] | None = None,
     baseline_dirty_hashes: dict[str, str] | None = None,
     pytest_targets: list[str] | None = None,
+    canonical_ir_globs: list[str] | None = None,
     read_only: bool = False,
 ) -> dict:
     repo = repo.resolve()
@@ -136,6 +137,19 @@ def accept_deliverable(
         ]
         if residue:
             errors.append(f"cache/.pyc residue left behind: {residue[:5]}")
+
+    if canonical_ir_globs and not read_only and effective_changed:
+        scripts_dir = str(Path(__file__).resolve().parents[3] / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import rds_supervisor as _rsv
+        mod_map = {
+            rel: (repo / rel).read_text(encoding="utf-8-sig", errors="replace")
+            for rel in effective_changed
+            if rel.endswith(".py") and (repo / rel).is_file()
+        }
+        ir_chk = _rsv.check_worker_ir_boundary(mod_map, canonical_ir_globs=canonical_ir_globs, owned_write_globs=allow)
+        errors.extend(ir_chk["errors"])
 
     pytest_ok: bool | None = None
     pytest_status = "skipped"

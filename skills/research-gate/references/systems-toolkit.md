@@ -5,7 +5,7 @@ On-demand capability toolkit for systems, compilers, custom kernels, distributed
 ## 1. Correctness Oracle and Bottleneck First
 
 1. **Oracle before speed:** Define an exact semantic or numerical correctness oracle (e.g., clean `reference/` forward+backward parity, deterministic trace equivalence, or differential reference implementation) **before** optimizing kernels, schedulers, or allocators. Process `exit 0` or valid JSON without oracle verification is never evidence of correctness.
-2. **Roofline and real bottleneck accounting:** Run `rds efficiency` (`Proofline <= 3x` theoretical floor) or hardware counters to classify whether the target is compute-bound, HBM/memory-bandwidth-bound, kernel-launch-bound, or serial-synchronization-bound before writing custom kernels or runtime patches.
+2. **Proofline Roofline (`<= 3x` floor), Dual-IR simulation & VRAM-vs-time toggle:** Model performance and memory as *simulation under physical constraints* via Proofline Roofline (`<= 3x` fusion floor)—separate semantic front-end extraction from hardware lowering, validate on **natural input distributions** (`--data-fill natural`, never distorted zero/constant `FakeTensor` fills on value-sensitive ops), and declare `--objective time|vram|balanced` (`--peak-vram-gb`, `--vram-cap-gb`, and `--disable-vram-tradeoff` to toggle activation-rematerialization slack) via `rds efficiency` before writing custom kernels or launching `>=15m` GPU runs.
 3. **Matched baselines and isolation:** Measure speedups on identical hardware, precision, warm-up, batch/sequence shapes, and memory budgets; isolate GPU/CPU slots via `rds resources preflight` leases so co-located noise never contaminates timing.
 
 ## 2. Tail Metrics, Resource Accounting, and Failure / Threat Model

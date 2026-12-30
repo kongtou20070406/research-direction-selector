@@ -291,8 +291,24 @@ def _run_worker_turn(
     verify_cmd = (worker.get("verify_cmd") or swarm.get("verify_cmd") or "").strip()
     ver: dict[str, Any] = {"status": "skipped", "returncode": None, "metrics": {}, "stderr_tail": "", "stdout_tail": ""}
     if res.get("ok") and verify_cmd:
-        vfn = verifier_fn or rt.run_verifier
-        ver = vfn(verify_cmd, workdir, timeout_sec=min(timeout_sec, 180))
+        import rds_supervisor as _rsv
+        sh_hyg = _rsv.check_shell_command_hygiene(verify_cmd)
+        if not sh_hyg["ok"]:
+            ver = {"status": "failed", "returncode": 2, "metrics": {}, "stderr_tail": f"{sh_hyg['code']}: {sh_hyg['fix']}", "stdout_tail": ""}
+        else:
+            vfn = verifier_fn or rt.run_verifier
+            ver = vfn(verify_cmd, workdir, timeout_sec=min(timeout_sec, 180))
+    try:
+        import rds_supervisor as _rsv
+        eff_ev_rc = int(res.get("returncode") or 0) or (int(ver.get("returncode") or 1) if ver.get("status") == "failed" else 0)
+        _rsv.record_runtime_event(
+            ws_root, cmd_family="swarm_worker", exit_code=eff_ev_rc,
+            stdout_text=str(res.get("text") or "")[:1500], stderr_text=str(ver.get("stderr_tail") or ""),
+            provider=actual_harness, worker_id=worker_name, duration_ms=int(total_turn_elapsed * 1000),
+            agent_tokens=int(res.get("tokens_used") or 0),
+        )
+    except Exception:
+        pass
 
     turn_idx = int(worker.get("resume_count") or 0) + 1
     budget_exceeded = bool(token_budget > 0 and total_tokens > token_budget)

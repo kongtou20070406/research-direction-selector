@@ -289,7 +289,7 @@ def _format_context_ref_line(ref: dict[str, str], project_root: str) -> str:
     note = f" — {ref['note']}" if ref.get("note") else ""
     if kind == "obelisk":
         q = ref.get("query", "")
-        return f'- [obelisk] query="{q}" -> run `rds recall "{q}" --project "{project_root}" --ai`{note}'
+        return f'- [obelisk] query="{q}" -> run `rds recall "{q}" --project "{project_root}" --no-refresh --ai`{note}'
     loc = ref.get("path", "")
     if ref.get("lines"):
         loc = f"{loc}:{ref['lines']}"
@@ -328,15 +328,34 @@ def build_worker_prompt(
         f"- Workdir: {worker['workdir']}"
     )
 
+    eff_ir = str(worker.get("ir_contract") or swarm.get("ir_contract") or "").strip()
+    try:
+        owned_paths = [str(p) for p in json.loads(worker.get("owned_paths_json") or "[]") if str(p).strip()]
+    except ValueError:
+        owned_paths = []
+    if eff_ir or owned_paths:
+        ir_lines = ["## Value-Stream & Canonical IR Contract (Anti-Conway Ownership)"]
+        if eff_ir:
+            ir_lines.append(f"- Canonical IR / Schema Source of Truth: `{eff_ir}`")
+            ir_lines.append(
+                "- Anti-Shadow-IR Mandate: Read and conform strictly to the Canonical IR above. "
+                "NEVER invent a parallel local shadow IR, duplicate entrypoint, or unanchored compatibility shim; "
+                "if a semantic field is missing, surface an explicit IR extension request in `context_refs` / `mentions`."
+            )
+        if owned_paths:
+            ir_lines.append(f"- Single-Writer Owned Scope (ONLY edit matching paths): `{', '.join(owned_paths)}`")
+        parts.append("\n".join(ir_lines))
+
     parts.append(
-        "## Read-Only Analysis & Historical Recall Tools\n"
+        "## Read-Only Analysis & Historical Recall Tools (Obelisk 1.0)\n"
         "- When `bash` is enabled in read-only mode, NEVER create or modify repository files.\n"
         "- On Windows, `bash`/`sh` is POSIX (Git Bash): ALWAYS use `2>/dev/null` (NEVER write `2>nul` or `>nul`, "
         "which creates a literal `nul` file in the repo).\n"
         "- Compute exact statistics / multi-variable correlations on raw JSON/CSV/log files via read-only inline Python "
         "(`PYTHONDONTWRITEBYTECODE=1` with `-B`) instead of eyeballing raw numbers.\n"
-        f'- Recall prior sessions, decisions, or dead ends via `obelisk --search "<query>" --limit 5 --project-path "{project_root}"` '
-        f'or `rds recall "<query>" --project "{project_root}" --ai`.'
+        f'- Recall prior sessions or decisions lock-free via `obelisk --search "<query>" --no-refresh --limit 5 --project-path "{project_root}"` '
+        f'or `rds recall "<query>" --project "{project_root}" --no-refresh --ai` '
+        f'(and `rds recall failures --domain-only --project "{project_root}" --no-refresh --ai` for historical errors).'
     )
 
     if tombstones:
@@ -383,7 +402,7 @@ def build_worker_prompt(
             lines.append(_format_context_ref_line(ref, project_root))
         if ref_chk["truncated"]:
             lines.append(f"- [overflow-notice] {ref_chk['dropped_count']} additional context_refs omitted from inline prompt; check receipt/index JSON files above.")
-        lines.append(f'- [code-as-query] Historical recall if needed: `rds recall "<query>" --project "{project_root}" --ai`')
+        lines.append(f'- [code-as-query] Historical recall if needed: `rds recall "<query>" --project "{project_root}" --no-refresh --ai`')
         parts.append("\n".join(lines))
 
     if parent_rows:

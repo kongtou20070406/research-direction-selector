@@ -107,6 +107,8 @@ def _has_engineering_failure(row: dict) -> bool:
         or any(k in err for k in ("oom", "out of memory", "timeout", "aborted", "crash", "diverg", "error"))
     ):
         return True
+    if row.get("degraded_fallback") or row.get("degraded_from"):
+        return True
     return row.get("metric") is None
 
 
@@ -216,9 +218,13 @@ def detect_comfort_zone_boomerang(
 def check_stall_history(
     rows: list[dict], *, window: int = 3, min_gain: float = 0.005, lookback: int = 8
 ) -> dict:
-    """Flag >=window consecutive runs in the same method family with sub-threshold metric gain, plus independent boomerang advisory."""
+    """Flag >=window consecutive non-degraded runs on identical (family, split) with sub-threshold metric gain."""
     events = [r for r in rows if isinstance(r, dict)]
-    valid = [(r, v) for r in events if (v := _finite_metric(r)) is not None]
+    non_degraded = [
+        r for r in events
+        if not r.get("degraded_fallback") and not r.get("degraded_from")
+    ]
+    valid = [(r, v) for r in non_degraded if (v := _finite_metric(r)) is not None]
     boom = detect_comfort_zone_boomerang(events, window=window, min_gain=min_gain, lookback=lookback)
 
     consecutive_stall = False
@@ -228,7 +234,8 @@ def check_stall_history(
     if len(valid) >= window:
         tail = valid[-window:]
         fams = {str(r.get("family") or r.get("method") or "default") for r, _ in tail}
-        if len(fams) == 1:
+        splits = {str(r.get("split") or r.get("eval_split") or "default") for r, _ in tail}
+        if len(fams) == 1 and len(splits) == 1:
             vals = [v for _, v in tail]
             span = max(vals) - min(vals)
             consecutive_stall = math.isfinite(span) and span < min_gain
@@ -253,23 +260,30 @@ def check_stall_history(
     return res
 
 
-def check_table_plan(plan_path: Path, *, required_dtype: str = "") -> dict:
-    """Verify Stage-2 TABLE_PLAN.json declares seeds, precision, baselines, and metric directions."""
+def check_table_plan(plan_path: Path, *, required_dtype: str = "", domain_profile: str = "") -> dict:
+    """Verify Stage-2 TABLE_PLAN.json declares baselines + seeds/precision (or deterministic math/systems oracle)."""
     if not plan_path.is_file():
         return {"ok": False, "errors": [f"TABLE_PLAN not found: {plan_path}"]}
     data = json.loads(plan_path.read_text(encoding="utf-8-sig"))
     errors: list[str] = []
+    prof = str(domain_profile or data.get("domain_profile") or data.get("domain") or "").strip().lower()
+    det_oracle = bool(
+        prof in ("pure_math_lean", "math", "systems_compiler", "systems")
+        or data.get("verification_protocol")
+        or data.get("parity_oracle")
+        or data.get("deterministic") is True
+    )
     seeds = data.get("seeds") or []
-    if not isinstance(seeds, list) or len(seeds) < 3:
+    if not det_oracle and (not isinstance(seeds, list) or len(seeds) < 3):
         errors.append(f"paper-mode TABLE_PLAN requires >=3 seeds (got {seeds!r})")
-    dtype = str(data.get("precision") or data.get("dtype") or "").strip().lower()
-    if not dtype:
+    dtype = str(data.get("precision") or data.get("dtype") or ("exact" if prof in ("pure_math_lean", "math") else "")).strip().lower()
+    if not dtype and not det_oracle:
         errors.append("TABLE_PLAN must declare `precision` (e.g. fp32 or bf16)")
-    elif required_dtype and dtype != required_dtype.lower():
+    elif required_dtype and dtype and dtype != required_dtype.lower():
         errors.append(f"TABLE_PLAN precision mismatch: {dtype!r} != {required_dtype.lower()!r}")
-    if not (data.get("baselines") or data.get("methods")):
+    if not (data.get("baselines") or data.get("methods") or data.get("theorems") or data.get("verification_protocol")):
         errors.append("TABLE_PLAN must declare matched baselines/methods")
-    return {"ok": not errors, "seeds": seeds, "precision": dtype, "errors": errors}
+    return {"ok": not errors, "seeds": seeds, "precision": dtype, "deterministic_oracle": det_oracle, "errors": errors}
 
 
 def _precision_matches(declared: str, required: str) -> bool:
@@ -431,25 +445,42 @@ def probe_npz_shortcut(train_npz: Path, eval_npz: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Data shortcut, tuning-stall, OOF, and TABLE_PLAN gate.")
+    ap.add_argument("target", nargs="?", type=Path, default=None, help="Optional project dir, experiments.jsonl, or TABLE_PLAN.json")
     ap.add_argument("--train", type=Path, default=None)
     ap.add_argument("--eval", type=Path, default=None)
-    ap.add_argument("--check-stall-history", type=Path, default=None, help="JSONL experiments ledger")
-    ap.add_argument("--check-table-plan", type=Path, default=None)
+    ap.add_argument("--check-stall-history", "--ledger", dest="check_stall_history", type=Path, default=None, help="JSONL experiments ledger")
+    ap.add_argument("--check-table-plan", "--table-plan", dest="check_table_plan", type=Path, default=None)
     ap.add_argument("--dtype", default="")
     ap.add_argument("--check-oof-gap", nargs=2, type=float, default=None, metavar=("TRAIN", "EVAL"))
+    ap.add_argument("--json", "--ai", dest="as_json", action="store_true", help="Emit JSON output (default format)")
     args = ap.parse_args(argv)
+
+    stall_p = args.check_stall_history
+    tplan_p = args.check_table_plan
+    if args.target is not None:
+        tp = args.target
+        if tp.is_file():
+            if tp.suffix.lower() == ".jsonl" and stall_p is None:
+                stall_p = tp
+            elif tp.suffix.lower() in (".json", ".md") and tplan_p is None:
+                tplan_p = tp
+        elif tp.is_dir():
+            if stall_p is None and (tp / "ledger" / "experiments.jsonl").is_file():
+                stall_p = tp / "ledger" / "experiments.jsonl"
+            if tplan_p is None and (tp / "TABLE_PLAN.json").is_file():
+                tplan_p = tp / "TABLE_PLAN.json"
 
     out: dict = {"ok": True, "errors": []}
     if args.train and args.eval:
         r = probe_npz_shortcut(args.train, args.eval)
         out["shortcut"] = r
         out["errors"].extend(r.get("errors") or [])
-    if args.check_stall_history:
-        rows = [json.loads(l) for l in args.check_stall_history.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    if stall_p:
+        rows = [json.loads(l) for l in stall_p.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
         r = check_stall_history(rows)
         out["stall"] = r
-    if args.check_table_plan:
-        r = check_table_plan(args.check_table_plan, required_dtype=args.dtype)
+    if tplan_p:
+        r = check_table_plan(tplan_p, required_dtype=args.dtype)
         out["table_plan"] = r
         out["errors"].extend(r.get("errors") or [])
     if args.check_oof_gap:
@@ -457,7 +488,10 @@ def main(argv: list[str] | None = None) -> int:
         out["oof"] = r
         out["errors"].extend(r.get("errors") or [])
     out["ok"] = not out["errors"]
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    if args.as_json:
+        print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if out["ok"] else 1
 
 

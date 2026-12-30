@@ -37,8 +37,8 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
 Direct Specialist & Ops Aliases (100% backward compatible):
   Paper    : paper | paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset
              fig | bib | behavior | cadence | bilingual | revision-pdf | plain
-  Research : program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
-  Infra    : update | colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
+  Research : pin | decide | program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
+  Infra    : sim | update | colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
 """
 
 OPS_SUBCOMMANDS = frozenset(
@@ -58,6 +58,9 @@ OPS_SUBCOMMANDS = frozenset(
         "kb",
         "recall",
         "session",
+        "pin",
+        "decide",
+        "sim",
         "handoff",
         "timeline",
         "taste",
@@ -387,6 +390,9 @@ _ROUTES: dict[str, tuple] = {
     "kb": ("fn", _cmd_kb),
     "recall": ("script", "obelisk_bridge", "main", (), None),
     "session": ("script", "sessions", "main", (), None),
+    "pin": ("script", "rds_session_pins", "main", (), None),
+    "decide": ("script", "rds_supervisor", "main", (), None),
+    "sim": ("script", "rds_historical_sim", "main", (), None),
     "handoff": ("skill", "research-gate", "program", "main"),
     "colab": ("path", "rds_colab_hub", "extras/ops/colab_hub.py", ["status"]),
     "quota": ("script", "quota_router", "main", (), None),

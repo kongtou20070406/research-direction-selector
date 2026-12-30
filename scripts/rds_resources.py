@@ -595,8 +595,44 @@ def _main_fleet_subcommand(argv: list[str]) -> int:
     return 0
 
 
+def _desktop_pause_path() -> Path:
+    return Path.home() / ".rds" / "local_gpu_pause.json"
+
+
+def set_local_gpu_pause(paused: bool, *, reason: str = "") -> dict[str, Any]:
+    """Toggle desktop-safe local CUDA drain/pause (`rds resources pause|resume`) so daily use/gaming never stutters."""
+    p = _desktop_pause_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if not paused:
+        if p.is_file():
+            p.unlink(missing_ok=True)
+        return {"ok": True, "paused": False, "reason": "", "action": "local_cuda_resumed"}
+    rec = {"paused": True, "reason": (reason or "desktop_priority").strip(), "paused_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    p.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, **rec, "action": "graceful_drain_and_hold_local_cuda"}
+
+
+def get_local_gpu_pause() -> dict[str, Any]:
+    p = _desktop_pause_path()
+    if not p.is_file():
+        return {"paused": False, "reason": ""}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        return {"paused": bool(data.get("paused")), "reason": str(data.get("reason") or ""), "paused_at": str(data.get("paused_at") or "")}
+    except (OSError, ValueError):
+        return {"paused": False, "reason": ""}
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] in ("pause", "resume", "drain-status"):
+        ap = argparse.ArgumentParser(prog=f"rds resources {raw[0]}", description="Desktop-safe local GPU pause/drain toggle.")
+        ap.add_argument("--reason", default="desktop_or_gaming")
+        ap.add_argument("--json", action="store_true")
+        a = ap.parse_args(raw[1:])
+        st = get_local_gpu_pause() if raw[0] == "drain-status" else set_local_gpu_pause(raw[0] == "pause", reason=a.reason)
+        print(json.dumps(st, ensure_ascii=False) if a.json else f"LOCAL GPU PAUSE: paused={st['paused']} reason={st.get('reason') or 'none'}")
+        return 0
     if raw and raw[0] in ("fleet", "preflight", "release", "leases", "queue", "gpuhub"):
         return _main_fleet_subcommand(raw)
     ap = argparse.ArgumentParser(description="Auto-probe device hardware, multi-host SSH fleet preflight (`fleet|preflight|release|leases`), optional throughput bench, and stage timing summary.")

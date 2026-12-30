@@ -417,7 +417,9 @@ def dispatch_worker(
             "which creates a literal `nul` file in the repo and fails verification). "
             "If raw JSON/CSV/log files are large, run read-only inline Python (`PYTHONDONTWRITEBYTECODE=1` with `-B`) "
             "via shell/bash to compute exact statistics and multi-variable correlations rather than guessing. "
-            f'To recall prior sessions, decisions, or dead ends, you may run `obelisk --search "<query>" --limit 5 --project-path "{repo}"` '
+            f'To recall prior sessions, decisions, or dead ends without re-indexing, run `obelisk --search "<query>" --no-refresh --limit 5 --project-path "{repo}"` '
+            f'or `rds recall "<query>" --project "{repo}" --no-refresh --ai` '
+            f'(and `rds recall failures --domain-only --project "{repo}" --no-refresh --ai` for failure history) '
             "via shell/bash when `obelisk` is installed. Otherwise keep repo inspection batched and concise.\n\n"
         )
     else:

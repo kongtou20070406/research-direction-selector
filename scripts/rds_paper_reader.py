@@ -550,7 +550,7 @@ def run_reader_impl(
 
     basis_obj, basis_text = load_paper_basis(target, rp_mod)
     ledger_obj, ledger_text = rds_issue_ledger.load_ledger_prompt_context(target)
-    with rp_mod.rds_profile.isolated_temp_dir("rds_iso_reader_sec_") as iso_dir:
+    with rp_mod.rds_profile.isolated_temp_dir("rds_iso_reader_sec_") as iso_dir, rp_mod.rds_profile.isolated_temp_dir("rds_iso_reader_blind_") as sec_root:
         base_dir = iso_dir / "_base"
         mb = rp_mod.prepare_blank_bundle(
             target, out_dir=base_dir, pdf_path=pdf_path, dpi=140, allow_blueprint=False, single_file=single_file
@@ -562,14 +562,16 @@ def run_reader_impl(
         sections = partition_reader_sections(full_text, rp_mod)
 
         sec_cfgs: list[dict[str, Any]] = []
+        total_main_chars = max(1, len(main_text))
         for sec in sections:
-            sdir = iso_dir / sec["key"]
-            cap = 2 if sec["is_front"] else max(1, max_main_pages)
+            sdir = sec_root / sec["key"]
             visible_tex = (
                 sec["current_text"]
                 if sec["is_front"]
                 else ((sec["prior_text"] + "\n\n" + sec["current_text"]).strip())
             )
+            prop_cap = max(2, int(round(max_main_pages * (len(visible_tex) / total_main_chars) + 0.49)))
+            cap = 2 if sec["is_front"] else min(max(1, max_main_pages), prop_cap)
             kept = _stage_reader_sandbox(sdir, base_dir, paper_text=visible_tex, max_pages=cap, all_pages=all_pages)
             sec_cfgs.append(
                 {
@@ -620,16 +622,23 @@ def run_reader_impl(
             return res
 
         def _exec_sec(cfg: dict[str, Any]) -> dict[str, Any]:
-            ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
-                cfg["prompt"],
-                cwd=cfg["cwd"],
-                model=eff_model,
-                effort=effort,
-                out_file=out_dir / f"reader_{cfg['key']}_raw.json",
-                timeout=timeout,
-                idle_timeout=idle_timeout,
-                runner=runner,
-            )
+            with rp_mod.rds_profile.isolated_temp_dir(f"rds_iso_sec_{cfg['key']}_") as per_sec_cwd:
+                for item_p in Path(cfg["cwd"]).iterdir():
+                    dst_p = per_sec_cwd / item_p.name
+                    if item_p.is_dir():
+                        shutil.copytree(item_p, dst_p, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(item_p, dst_p)
+                ok, parsed, raw, actual_mdl, diag = rp_mod._call_reviewer_json(
+                    cfg["prompt"],
+                    cwd=per_sec_cwd,
+                    model=eff_model,
+                    effort=effort,
+                    out_file=out_dir / f"reader_{cfg['key']}_raw.json",
+                    timeout=timeout,
+                    idle_timeout=idle_timeout,
+                    runner=runner,
+                )
             sok, clean, serr = (
                 validate_section_payload(parsed, sec_key=cfg["key"], sec_title=cfg["title"], stage=cfg["stage"])
                 if ok

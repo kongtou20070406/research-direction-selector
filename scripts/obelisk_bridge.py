@@ -30,6 +30,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 import obelisk_cli  # noqa: E402
+import obelisk_telemetry  # noqa: E402
 import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
@@ -44,6 +45,14 @@ _SUBCOMMANDS = obelisk_cli._SUBCOMMANDS
 
 discover_cognitive_markdowns = obelisk_cli.discover_cognitive_markdowns
 memory_sync_plan = obelisk_cli.memory_sync_plan
+recall_failures = obelisk_telemetry.recall_failures
+recall_messages = obelisk_telemetry.recall_messages
+recall_telemetry = obelisk_telemetry.recall_telemetry
+recall_longitudinal = obelisk_telemetry.recall_longitudinal
+evaluate_error_budget = obelisk_telemetry.evaluate_error_budget
+run_trace = obelisk_telemetry.run_trace
+run_compact = obelisk_telemetry.run_compact
+inspect_runtime_health = obelisk_telemetry.inspect_runtime_health
 _emit_json = obelisk_cli._emit_json
 _main_subcommand = obelisk_cli._main_subcommand
 main = obelisk_cli.main
@@ -222,6 +231,8 @@ def _run_obelisk_script(
     runner=subprocess.run,
     retry_on_lock: bool = True,
     retry_backoff_s: float = DEFAULT_LOCK_RETRY_BACKOFF_S,
+    no_refresh: bool = False,
+    local_only: bool = False,
 ) -> dict[str, Any]:
     """Run a temporary `.mjs` script via `obelisk --query` or `obelisk --attune`, always cleaning up temp files."""
     if resolve_obelisk_cmd() is None:
@@ -233,9 +244,14 @@ def _run_obelisk_script(
     qdir = Path(tempfile.mkdtemp(prefix=f"{pfx}{uuid.uuid4().hex[:8]}_"))
     qfile = qdir / f"{stem}.mjs"
     qfile.write_text(js_src, encoding="utf-8")
+    cli_args: list[str] = [flag, str(qfile)]
+    if no_refresh:
+        cli_args.append("--no-refresh")
+    if local_only:
+        cli_args.append("--local")
     try:
         return _run_obelisk_cli(
-            [flag, str(qfile)],
+            cli_args,
             timeout=timeout,
             runner=runner,
             retry_on_lock=retry_on_lock,
@@ -302,7 +318,7 @@ def _normalize_memory_rows(rows: Any, limit: int) -> list[dict[str, Any]]:
                 exists = Path(p_str).is_file()
             except OSError:
                 exists = False
-        out.append({
+        entry: dict[str, Any] = {
             "id": str(row.get("id") or ""),
             "path": p_str,
             "exists": exists,
@@ -314,7 +330,12 @@ def _normalize_memory_rows(rows: Any, limit: int) -> list[dict[str, Any]]:
             "message_end": str(row.get("message_end") or ""),
             "created_at": str(row.get("created_at") or ""),
             "rank": row.get("rank"),
-        })
+        }
+        if "content" in row:
+            entry["content"] = row.get("content")
+        if "content_truncated" in row or "contentTruncated" in row:
+            entry["content_truncated"] = bool(row.get("content_truncated", row.get("contentTruncated", False)))
+        out.append(entry)
         if len(out) >= limit:
             break
     return out
@@ -328,43 +349,73 @@ def recall_search(
     snippet_tokens: int = 32,
     context_limit: int = 1,
     after: str | None = None,
+    before: str | None = None,
+    source: str | None = None,
     global_scope: bool = False,
+    no_refresh: bool = False,
+    local_only: bool = False,
     timeout: int = DEFAULT_TIMEOUT_SEC,
     runner=subprocess.run,
     retry_backoff_s: float = DEFAULT_LOCK_RETRY_BACKOFF_S,
 ) -> dict[str, Any]:
-    """Run a bounded project-scoped search via the public `obelisk --search` CLI."""
+    """Run a bounded project-scoped search via `obelisk --search`, with automatic CJK `SQL INSTR()` fallback."""
     nonce = f"obq-rds-{uuid.uuid4().hex[:10]}"
-    args = [
+    lim = max(1, int(limit))
+    args: list[str] = [
         "--search", query,
-        "--limit", str(max(1, int(limit))),
+        "--limit", str(lim),
         "--snippet-tokens", str(max(8, int(snippet_tokens))),
         "--context-limit", str(max(0, min(6, int(context_limit)))),
         "--nonce", nonce,
     ]
+    if no_refresh:
+        args.append("--no-refresh")
+    if local_only:
+        args.append("--local")
     if not global_scope and project_path:
         args.extend(["--project-path", str(Path(project_path).resolve())])
     if after:
         args.extend(["--after", after])
+    if before:
+        args.extend(["--before", before])
+    if source:
+        args.extend(["--source", source])
     run = _run_obelisk_cli(args, timeout=timeout, runner=runner, retry_on_lock=True, retry_backoff_s=retry_backoff_s)
     if not run["ok"]:
         return {
             "available": run["available"], "ok": False, "locked": run["locked"], "elapsed_s": run["elapsed_s"],
             "query": query, "project_path": project_path, "count": 0, "hits": [], "error": run["error"],
         }
-    hits = _normalize_search_hits(run["parsed"], max(1, int(limit)))
-    return {
+    hits = _normalize_search_hits(run["parsed"], lim)
+    fallback_mode: str | None = None
+    if not hits and _CJK_RE.search(query or ""):
+        fb = obelisk_telemetry.cjk_instr_fallback(
+            query, project_path=project_path, limit=lim, after=after, before=before, source=source,
+            global_scope=global_scope, no_refresh=True, local_only=local_only,
+            timeout=timeout, runner=runner, retry_backoff_s=retry_backoff_s,
+        )
+        if fb.get("ok"):
+            hits = _normalize_search_hits(fb.get("parsed"), lim)
+            if hits:
+                fallback_mode = "sql_instr"
+    out: dict[str, Any] = {
         "available": True, "ok": True, "locked": False, "elapsed_s": run["elapsed_s"],
         "query": query, "project_path": None if global_scope else project_path,
         "count": len(hits), "hits": hits, "error": None,
     }
+    if fallback_mode:
+        out["fallback"] = fallback_mode
+    return out
 
 
 def recall_recent(
     *,
     project_path: str | None = None,
     limit: int = 5,
+    source: str | None = None,
     global_scope: bool = False,
+    no_refresh: bool = False,
+    local_only: bool = False,
     timeout: int = DEFAULT_TIMEOUT_SEC,
     runner=subprocess.run,
     retry_backoff_s: float = DEFAULT_LOCK_RETRY_BACKOFF_S,
@@ -373,15 +424,17 @@ def recall_recent(
     variants = [] if global_scope else _path_variants(project_path)
     low_variants = [v.lower() for v in variants]
     lim = max(1, min(20, int(limit)))
+    src_tok = (source or "").strip() or None
     js_src = (
         f"const lowPaths = {json.dumps(low_variants, ensure_ascii=False)};\n"
+        f"const src = {json.dumps(src_tok, ensure_ascii=False)};\n"
         f"const lim = {lim};\n"
-        "const rows = lowPaths.length\n"
-        "  ? sql('SELECT id, title, project, project_path, ended_at, message_count FROM sessions "
-        "WHERE LOWER(project_path) IN (' + lowPaths.map(() => '?').join(',') + ') "
-        "ORDER BY ended_at DESC, id DESC LIMIT ?', ...lowPaths, lim)\n"
-        "  : sql('SELECT id, title, project, project_path, ended_at, message_count FROM sessions "
-        "ORDER BY ended_at DESC, id DESC LIMIT ?', lim);\n"
+        "const conds = []; const qArgs = [];\n"
+        "if (lowPaths.length) { conds.push('LOWER(project_path) IN (' + lowPaths.map(() => '?').join(',') + ')'); qArgs.push(...lowPaths); }\n"
+        "if (src) { conds.push('source = ?'); qArgs.push(src); }\n"
+        "const whereSql = conds.length ? (' WHERE ' + conds.join(' AND ')) : '';\n"
+        "const rows = sql('SELECT id, title, project, project_path, source, ended_at, message_count FROM sessions' + whereSql + "
+        "' ORDER BY ended_at DESC, id DESC LIMIT ?', ...qArgs, lim);\n"
         "let mems = [];\n"
         "if (typeof memories === 'function') {\n"
         "  if (!lowPaths.length) { mems = memories(5); }\n"
@@ -389,7 +442,10 @@ def recall_recent(
         "}\n"
         "return { sessions: rows, memories: Array.isArray(mems) ? mems.slice(0, 5) : [] };\n"
     )
-    run = _run_obelisk_script("--query", js_src, stem="recall_recent", timeout=timeout, runner=runner, retry_on_lock=True, retry_backoff_s=retry_backoff_s)
+    run = _run_obelisk_script(
+        "--query", js_src, stem="recall_recent", timeout=timeout, runner=runner,
+        retry_on_lock=True, retry_backoff_s=retry_backoff_s, no_refresh=no_refresh, local_only=local_only,
+    )
     parsed = run["parsed"]
     if not run["ok"] or not isinstance(parsed, dict):
         return {
@@ -415,7 +471,10 @@ def recall_memories(
     after: str | None = None,
     before: str | None = None,
     limit: int = 20,
+    include_content: bool = False,
     global_scope: bool = False,
+    no_refresh: bool = False,
+    local_only: bool = False,
     timeout: int = DEFAULT_TIMEOUT_SEC,
     runner=subprocess.run,
     retry_backoff_s: float = DEFAULT_LOCK_RETRY_BACKOFF_S,
@@ -437,6 +496,7 @@ def recall_memories(
         "sessionId": (session_id or "").strip() or None,
         "after": (after or "").strip() or None,
         "before": (before or "").strip() or None,
+        "includeContent": bool(include_content),
         "limit": lim,
         "lowPaths": low_variants,
         "scoped": bool(not global_scope and (project or project_path)),
@@ -459,10 +519,14 @@ def recall_memories(
         "if (spec.sessionId) opts.sessionId = spec.sessionId;\n"
         "if (spec.after) opts.after = spec.after;\n"
         "if (spec.before) opts.before = spec.before;\n"
+        "if (spec.includeContent) opts.includeContent = true;\n"
         "const rows = memories(opts);\n"
         "return { project: proj || null, memories: Array.isArray(rows) ? rows : [] };\n"
     )
-    run = _run_obelisk_script("--query", js_src, stem="recall_memories", timeout=timeout, runner=runner, retry_on_lock=True, retry_backoff_s=retry_backoff_s)
+    run = _run_obelisk_script(
+        "--query", js_src, stem="recall_memories", timeout=timeout, runner=runner,
+        retry_on_lock=True, retry_backoff_s=retry_backoff_s, no_refresh=no_refresh, local_only=local_only,
+    )
     parsed = run["parsed"]
     if not run["ok"] or not isinstance(parsed, dict):
         return {
@@ -553,7 +617,8 @@ def attune_forget(
 
 def recall_context(
     msg_uuid: str, *, include_inactive: bool = False, raw_offset: int | None = None,
-    raw_limit: int = 10000, timeout: int = DEFAULT_TIMEOUT_SEC, runner=subprocess.run,
+    raw_limit: int = 10000, no_refresh: bool = False, local_only: bool = False,
+    timeout: int = DEFAULT_TIMEOUT_SEC, runner=subprocess.run,
     retry_backoff_s: float = DEFAULT_LOCK_RETRY_BACKOFF_S,
 ) -> dict[str, Any]:
     """Fetch causal parent-chain context (and optional paginated raw JSONL) for one Obelisk message UUID."""
@@ -574,7 +639,10 @@ def recall_context(
         "? raw(spec.uuid, { offset: spec.rawOffset, limit: spec.rawLimit, includeInactive: spec.includeInactive }) : null;\n"
         "return { found: Boolean(ctx), context: ctx || null, raw: rawOut };\n"
     )
-    run = _run_obelisk_script("--query", js_src, stem="recall_context", timeout=timeout, runner=runner, retry_on_lock=True, retry_backoff_s=retry_backoff_s)
+    run = _run_obelisk_script(
+        "--query", js_src, stem="recall_context", timeout=timeout, runner=runner,
+        retry_on_lock=True, retry_backoff_s=retry_backoff_s, no_refresh=no_refresh, local_only=local_only,
+    )
     parsed = run["parsed"]
     if not run["ok"] or not isinstance(parsed, dict):
         return {
@@ -591,7 +659,8 @@ def recall_context(
 
 def recall_file_history(
     file_path: str | Path, *, after: str | None = None, before: str | None = None,
-    limit: int = 30, include_inactive: bool = False, timeout: int = DEFAULT_TIMEOUT_SEC,
+    limit: int = 30, include_inactive: bool = False, no_refresh: bool = False,
+    local_only: bool = False, timeout: int = DEFAULT_TIMEOUT_SEC,
     runner=subprocess.run, retry_backoff_s: float = DEFAULT_LOCK_RETRY_BACKOFF_S,
 ) -> dict[str, Any]:
     """Retrieve Obelisk tool-call history touching a file (`fileHistory()` via `--query`, trying OS/POSIX path variants)."""
@@ -621,7 +690,10 @@ def recall_file_history(
         "merged.sort((a, b) => String((a && a.timestamp) || '').localeCompare(String((b && b.timestamp) || '')));\n"
         "return { matched_path: matched, events: merged.slice(-spec.opts.limit) };\n"
     )
-    run = _run_obelisk_script("--query", js_src, stem="recall_file_history", timeout=timeout, runner=runner, retry_on_lock=True, retry_backoff_s=retry_backoff_s)
+    run = _run_obelisk_script(
+        "--query", js_src, stem="recall_file_history", timeout=timeout, runner=runner,
+        retry_on_lock=True, retry_backoff_s=retry_backoff_s, no_refresh=no_refresh, local_only=local_only,
+    )
     parsed = run["parsed"]
     if not run["ok"] or not isinstance(parsed, dict):
         return {

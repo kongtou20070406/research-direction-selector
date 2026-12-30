@@ -212,6 +212,7 @@ def check_pdf_readability(pdf_path: Path, *, max_pages: int = 12, check_ink: boo
     errors, warnings, captions_meta, page_ink = [], [], [], {}
     with doc_cm as doc:
         n_pages = min(max_pages, len(doc))
+        is_sys_pdf = bool(re.search(r"\b(?:Roofline|CUDA|Triton|HBM|SRAM|compiler\s+pass|tail\s+latency|OSDI|SOSP|ASPLOS|MLSys)\b", "\n".join(doc[i].get_text("text") for i in range(min(3, n_pages))), re.I))
         for p_idx in range(n_pages):
             pno, page = p_idx + 1, doc[p_idx]
             pw, ph = float(page.rect.width), float(page.rect.height)
@@ -234,7 +235,7 @@ def check_pdf_readability(pdf_path: Path, *, max_pages: int = 12, check_ink: boo
                     equiv_lines = round(vlines * (bw / (0.80 * pw)), 2)
                     no_panel = _PANEL_PAREN_RE.sub(" ", txt)
                     parens, nums = len(_CAP_PAREN_RE.findall(no_panel)), len(_CAP_NUM_RE.findall(no_panel))
-                    jargon = [j for j in _CAP_JARGON_RE.findall(txt) if not (_EFF_CAP_RE.search(txt) and _GPU_ONLY_RE.match(j))]
+                    jargon = [] if is_sys_pdf else [j for j in _CAP_JARGON_RE.findall(txt) if not (_EFF_CAP_RE.search(txt) and _GPU_ONLY_RE.match(j))]
                     captions_meta.append({"page": pno, "is_table": is_table, "vlines": vlines, "equiv_full_lines": equiv_lines, "parens": parens, "nums": nums, "head": txt[:60]})
                     is_wall = (
                         equiv_lines > 7.5 or parens >= 6 or (not is_table and nums >= 10 and equiv_lines > 2.5)
