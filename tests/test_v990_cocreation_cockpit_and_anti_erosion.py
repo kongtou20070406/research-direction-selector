@@ -389,3 +389,82 @@ def test_five_step_transitive_lean_cone_and_coowned_obsidian_hub_slots(tmp_path:
     assert "Human manual annotation inside slot" in merged2
     state_after = research_hub_md.load_hub_state(vault)
     assert "active_projects_auto" in (state_after.get("slot_conflicts") or [])
+
+
+def test_ai_decision_agency_and_four_gate_decision_quality(tmp_path: Path) -> None:
+    import rds_research_audit as rra
+
+    pdir = tmp_path / "paper_dec"
+    pdir.mkdir()
+
+    # 1. Negative: lazy `narrow_caveat` when 0-GPU proof elevation exists -> REJECT_POOR_DECISION
+    bad_narrow = rra.evaluate_decision(
+        "Add w_0 > 0 disclaimer to Abstract",
+        chosen_kind="narrow_caveat",
+        elevation_available=True,
+        falsification_line="compile green",
+    )
+    assert bad_narrow["verdict"] == "REJECT_POOR_DECISION" and not bad_narrow["quality_ok"]
+    assert any("DOMINATED_BY_ELEVATION" in e for e in bad_narrow["quality_errors"])
+
+    # 2. Negative: manufacturing a strawman A/B poll on a dominating 0-GPU proof upgrade -> REJECT_POOR_DECISION
+    bad_poll = rra.evaluate_decision(
+        "Ask human whether to prove 4-line Toeplitz variance identity (A) or keep w_0 > 0 caveat (B)",
+        chosen_kind="elevate_proof",
+        alternative_kind="narrow_caveat",
+        gpu_minutes=0.0,
+        ab_poll=True,
+        falsification_line="0 counterexamples + Lean cone clean",
+    )
+    assert bad_poll["verdict"] == "REJECT_POOR_DECISION"
+    assert any("STRAWMAN_AB_POLL" in e for e in bad_poll["quality_errors"])
+
+    # 3. Negative: autonomous commit with missing falsification/rollback line -> REJECT_POOR_DECISION
+    bad_nofals = rra.evaluate_decision("Rewrite proof without checking bounds", chosen_kind="elevate_proof", falsification_line="")
+    assert bad_nofals["verdict"] == "REJECT_POOR_DECISION"
+    assert any("MISSING_FALSIFICATION_LINE" in e for e in bad_nofals["quality_errors"])
+
+    # 4. Positive: unprobed <=15m CPU empirical/formal fork -> PROBE_FIRST_THEN_DECIDE
+    probe_first = rra.evaluate_decision(
+        "Check whether 3-tap zero-self-weight kernel satisfies variance telescoping on p=3,5",
+        chosen_kind="cpu_probe",
+        cpu_probe_minutes=4.0,
+        probed_yet=False,
+    )
+    assert probe_first["verdict"] == "PROBE_FIRST_THEN_DECIDE" and probe_first["quality_ok"]
+
+    # 5. Positive: grounded 0-GPU proof elevation via `rds paper decide` -> AUTONOMOUS_EXECUTE + audited in .rds/decisions.jsonl
+    rc = rds_cli.main([
+        "paper", "decide", "Prove 4-line Hilbert variance identity for general non-resonant Toeplitz kernels",
+        "--target", str(pdir), "--chosen", "elevate_proof",
+        "--falsify-line", "0 numerical counterexamples on p in {2,3,5} and Lean cone T3 clean",
+    ])
+    assert rc == 0
+    dec_rows = [json.loads(ln) for ln in (pdir / ".rds" / "decisions.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(dec_rows) == 1 and dec_rows[0]["verdict"] == "AUTONOMOUS_EXECUTE"
+
+    # 6. Positive: genuine Pareto boundaries escalate cleanly to human choice
+    pareto_gpu = rra.evaluate_decision("Launch 3-seed 45-min GPU ablation", chosen_kind="gpu_training", gpu_minutes=45.0)
+    pareto_del = rra.evaluate_decision("Delete paragraph 2 motivation", deletes_prose_or_verified_component=True)
+    assert pareto_gpu["verdict"] == "ESCALATE_PARETO_FORK"
+    assert pareto_del["verdict"] == "ESCALATE_PARETO_FORK"
+
+    # 7. Stanford review routes 0-GPU proof elevation to AI Auto-Fix Queue, while GPU training & delete stay in Human Decisions
+    md = stanford_rev.format_stanford_review({
+        "mode": "review",
+        "ok": True,
+        "triage": {"prose_blockers": [{"location": "Intro P2", "cheapest_fix": "delete", "fix": "Delete redundant sentence."}]},
+        "reviews": [{
+            "ok": True,
+            "summary": "Sharp result.",
+            "method_upgrade_ideas": [
+                {"kind": "elevate_theory", "cost": "10m CPU", "suggestion": "Prove 4-line Toeplitz variance telescoping."},
+                {"kind": "ablation", "cost": "2h GPU", "suggestion": "Train multi-seed 2x2 sweep across 4 datasets."},
+            ],
+        }],
+    })
+    auto_blk = md.split("### AI Auto-Fix Queue", 1)[1].split("### Human Decisions Needed", 1)[0]
+    human_blk = md.split("### Human Decisions Needed", 1)[1]
+    assert "Prove 4-line Toeplitz variance telescoping" in auto_blk
+    assert "Train multi-seed 2x2 sweep" in human_blk
+    assert "Delete redundant sentence" in human_blk

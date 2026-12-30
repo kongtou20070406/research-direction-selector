@@ -365,12 +365,16 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
                 advisories.append(f"ADVISOR_RECOMMENDED: patch accumulation detected; run `rds review {_quote_cmd_path(pdir or root)} --mode advisor --compact`")
 
     paper_next_hint = ""
+    decisions_count = 0
     if pdir:
         q_file = pdir / ".rds" / "user_questions.jsonl"
         if q_file.is_file():
             open_qs = [r for r in read_jsonl_tail(q_file)[0] if isinstance(r, dict) and r.get("status") == "open"]
             if open_qs:
                 defects.insert(0, f"OPEN_USER_QUESTION: answer `{open_qs[0].get('id', 'Q')}` first ({str(open_qs[0].get('question', ''))[:72]})")
+        dec_file = pdir / ".rds" / "decisions.jsonl"
+        if dec_file.is_file():
+            decisions_count = len(read_jsonl_tail(dec_file)[0])
         next_md_p = pdir / ".rds" / "NEXT.md"
         if next_md_p.is_file():
             paper_next_hint = _first_line(next_md_p, 160)
@@ -383,7 +387,10 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
                 g_obj.get("scope") != "copyedit" and g_obj.get("basis_sha16") != b_obj.get("basis_sha16")
             ):
                 requires_human = True
-                advisories.insert(0, "AWAITING_HUMAN_GRANT: show <=22L Chinese Co-Creation Card before writing canonical .tex")
+                advisories.insert(
+                    0,
+                    "AWAITING_HUMAN_GRANT: show <=22L Chinese Card for Thesis/Foil sign-off; autonomously compress proofs & stage .rds/candidates/wave1/ (do not idle)",
+                )
     q_pdir = _quote_cmd_path(pdir) if pdir else ""
     q_root = _quote_cmd_path(root)
     q_target = _quote_cmd_path(pdir or root)
@@ -458,6 +465,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "has_results_json": results is not None,
             "polish_active": bool(ws.get("polish_snapshot")),
             "paper_next": paper_next_hint,
+            "decisions_logged": decisions_count,
         },
         "program": prog_summary,
         "recent_runs": run_scan["recent_runs"],

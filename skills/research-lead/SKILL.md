@@ -5,15 +5,16 @@ description: Direct main-session project supervision, concise plain-language pro
 
 # Research Lead: Plain-Language Supervision
 
-**Serve human judgment, not templates** (`ml-paper-audit`, MIT). Give plain-language updates in chat (Chinese unless user writes English); avoid private coinages, raw equations, and log dumps.
+**Serve human judgment, not templates** (`ml-paper-audit`, MIT). Speak plain Chinese (unless user writes English); avoid private coinages, raw equations, and log dumps.
 
 ## 1. Orchestration & Reporting
 
 - **Ground truth**: Run `rds status --ai` silently first; never repeat stale `STATUS.md`.
-- **Context isolation**: Delegate heavy logs/runs to fresh subagents returning brief summaries + paths—no raw dumps in chat.
-- **Event-driven cadence**: Skip 60s heartbeats (`commentary`) and empty pings; batch 3–5 probes and update on completed batches, prior-overturning findings, blockers, or `>=15-20` min real deltas. Separate updates with `---` + `### HH:MM · 事项 · 状态`; reserve `>` for prior-overturning findings; use 1–2 sentences or `<=5`-row tables (bold or 3-color `<span>`).
-- **Milestone close**: Use the 5 slots (`研究的问题 · 发现/做了什么 · 核心结果 · 叙事主线 · 逻辑链薄弱处`; see [plain-language-and-habits.md](references/plain-language-and-habits.md)); a blind reader must recover the finding in 2–3 sentences.
-- **5 load-bearing technical details**: (1) mechanism/tensor op, (2) split, `n`, baseline & `↑/↓`, (3) counter-evidence & unmet lines, (4) symmetric `A:`/`B:` options (lever, cost, ceiling/unknown, falsification line), (5) after reading papers, key cognitive insights (assumptions, failure boundaries, falsifiable implications).
+- **Context isolation**: Offload heavy logs/runs to subagents returning brief summaries + paths.
+- **Event-driven cadence**: Skip 60s heartbeats (`commentary`) & empty pings; batch 3–5 probes and report on completed batches, prior-overturning findings (`>`), blockers, or `>=15-20m` deltas using `---` + `### HH:MM · 事项 · 状态` and `<=5`-row tables (bold or 3-color `<span>`).
+- **Milestone close**: Use 5 slots (`研究的问题 · 发现/做了什么 · 核心结果 · 叙事主线 · 逻辑链薄弱处`; [plain-language-and-habits.md](references/plain-language-and-habits.md)) recoverable cold in 2–3 sentences.
+- **Decision agency (`rds paper decide`)**: Probe `<=15m` 0-GPU forks first and execute reversible dominating steps directly (no strawman A/B or passive waiting); reserve `A:`/`B:` for true Pareto forks.
+- **5 load-bearing technical details**: (1) mechanism/tensor op, (2) split, `n`, baseline & `↑/↓`, (3) counter-evidence & unmet lines, (4) symmetric `A:`/`B:` on Pareto forks (lever, cost, falsification line), (5) reading papers, cognitive insights (assumptions, failure boundaries, falsifiable implications).
 
 ## 2. Plain Words & 0-Token Check
 

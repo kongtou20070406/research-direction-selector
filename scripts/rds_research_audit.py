@@ -52,6 +52,12 @@ THEORY_VERDICTS = (
     "ELEVATE_OBJECT_AND_PRUNE",
     "REFUTED_BY_COUNTEREXAMPLE",
 )
+DECISION_VERDICTS = (
+    "AUTONOMOUS_EXECUTE",
+    "PROBE_FIRST_THEN_DECIDE",
+    "REJECT_POOR_DECISION",
+    "ESCALATE_PARETO_FORK",
+)
 
 _SKIP_DIRS = frozenset({
     ".git", ".venv", "venv", "node_modules", "__pycache__", "build", "dist",
@@ -262,9 +268,94 @@ def build_reflection_nudge(
     extra = f" Active drift: {len(drift_signals)}." if drift_signals else ""
     return (
         f"[防局部凹部反思 · {turn_count}轮/{int(elapsed_min)}min]{extra} "
-        "停 30 秒自查：当前在解哪条最简统一规律？已得结论置信度多高？能否删掉多余补丁或换 1 个 5 分钟反例直验？"
-        "是否自我矮化或过度防御？确认后直接推进下一步或跑 `/unify` · `/lakatos`，不必停等授权。"
+        "停 30 秒自查：当前在解哪条最简统一规律？已得结论置信度多高？能否删掉多余补丁或用 1 个 <=5 分钟反例/恒等式直接拍板？"
+        "是否自我矮化或抛假 A/B 选择题？凡 <=15m 0-GPU 可逆升维/探针直接拍板执行并绑证伪回滚线，禁停等授权。"
     )
+
+
+def evaluate_decision(
+    summary: str,
+    *,
+    chosen_kind: str = "elevate_proof",
+    alternative_kind: str = "none",
+    elevation_available: bool = False,
+    gpu_minutes: float = 0.0,
+    cpu_probe_minutes: float = 0.0,
+    probed_yet: bool = True,
+    reversible: bool = True,
+    has_primary_evidence: bool = True,
+    falsification_line: str = "",
+    ab_poll: bool = False,
+    changes_goal_or_sampling: bool = False,
+    deletes_prose_or_verified_component: bool = False,
+    consecutive_failures: int = 0,
+) -> dict[str, Any]:
+    """Zero-token 4-gate decision quality & autonomy triage (`AUTONOMOUS_EXECUTE` vs `PROBE_FIRST` vs `PARETO`)."""
+    ck = (chosen_kind or "elevate_proof").strip().lower()
+    ak = (alternative_kind or "none").strip().lower()
+    fline = " ".join((falsification_line or "").split()).strip()
+    pareto_reasons: list[str] = []
+    if changes_goal_or_sampling:
+        pareto_reasons.append("changes_goal_or_sampling")
+    if deletes_prose_or_verified_component:
+        pareto_reasons.append("deletes_prose_or_verified_component")
+    if float(gpu_minutes) >= 15.0 or ck == "gpu_training":
+        pareto_reasons.append(f"gpu_budget_{float(gpu_minutes):g}m")
+    if int(consecutive_failures) >= 2:
+        pareto_reasons.append(f"consecutive_failures_{int(consecutive_failures)}")
+    if ak == "pareto_thesis" or ck == "pareto_choice":
+        pareto_reasons.append("non_dominated_thesis_fork")
+    if not reversible:
+        pareto_reasons.append("irreversible_action")
+    is_pareto = bool(pareto_reasons)
+
+    quality_errors: list[str] = []
+    if ck in ("narrow_caveat", "patch_flag") and (elevation_available or (float(gpu_minutes) == 0.0 and float(cpu_probe_minutes) > 0.0)):
+        quality_errors.append(
+            "DOMINATED_BY_ELEVATION: do not pick `narrow` prose caveats or boolean patch flags when a <=20m 0-GPU proof/probe elevation exists"
+        )
+    if ab_poll and not is_pareto and (
+        ak in ("narrow_caveat", "patch_flag", "idle_wait")
+        or ck in ("elevate_proof", "simplify_mechanism", "cpu_probe", "refactor", "candidate_stage")
+    ):
+        quality_errors.append(
+            "STRAWMAN_AB_POLL: 0-GPU reversible upgrade/probe strictly dominates a flawed/hedged/idle alternative; decide & execute directly instead of polling the human"
+        )
+    needs_probe_first = bool(not is_pareto and 0.0 < float(cpu_probe_minutes) <= 15.0 and not probed_yet)
+    if not is_pareto and not needs_probe_first:
+        if not has_primary_evidence:
+            quality_errors.append(
+                "UNGROUNDED_PRIMARY_TRUTH: inspect actual `forward()`, `RESULTS.json`, or run a <=5m counterexample probe before committing"
+            )
+        if not fline:
+            quality_errors.append(
+                "MISSING_FALSIFICATION_LINE: attach an explicit verification/rollback criterion to every autonomous decision"
+            )
+
+    if quality_errors:
+        verdict = "REJECT_POOR_DECISION"
+        action = "Upgrade decision quality: drop strawman A/B or lazy caveat, bind a falsification line, and execute/probe directly."
+    elif is_pareto:
+        verdict = "ESCALATE_PARETO_FORK"
+        action = "Present symmetric non-dominated Pareto A/B options (concrete tech lever, compute cost, falsification line) for human choice."
+    elif needs_probe_first:
+        verdict = "PROBE_FIRST_THEN_DECIDE"
+        action = f"Run the {float(cpu_probe_minutes):g}m 0-GPU probe/counterexample check FIRST, then commit from measured evidence without polling human."
+    else:
+        verdict = "AUTONOMOUS_EXECUTE"
+        action = f"Execute directly and verify against `{fline}` (auto-rollback on regression; do not pause for permission)."
+
+    return {
+        "summary": " ".join((summary or "").split()).strip(),
+        "verdict": verdict,
+        "quality_ok": not quality_errors,
+        "quality_errors": quality_errors,
+        "pareto_reasons": pareto_reasons,
+        "chosen_kind": ck,
+        "alternative_kind": ak,
+        "falsification_line": fline,
+        "recommended_action": action,
+    }
 
 
 def _read_scrubbed(path: Path, max_chars: int) -> str:
@@ -752,8 +843,8 @@ def render_method_upgrade_section(payload: dict[str, Any], *, deadline_freeze: b
         why_s = f" — *Why better than prose patch*: {it['why']}" if it["why"] else ""
         lines.append(f"- **[{it['kind']}]** *(pain: {it['pain']})*{cost_s} {it['suggestion']}{why_s}")
     lines.append(
-        "- *Deep-dive*: run `/unify` (`--mode method-audit`) or `/lakatos` (`--mode theory-audit`) "
-        "if upgrading beats shrinking scope; pass `--deadline` only to freeze the method."
+        "- *Autonomous execution policy*: execute 0-GPU / `<=15m` proof or probe elevations directly (`rds paper decide`, "
+        "0 counterexamples + rollback line) instead of polling human with strawman `Elevate vs. Narrow` A/B; pass `--deadline` only to freeze method."
     )
     return lines
 
