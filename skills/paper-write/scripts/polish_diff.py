@@ -186,11 +186,15 @@ def extract_facts(raw_text: str) -> dict[str, Any]:
     prose_nums = [m.group(0) for m in _STAT_NUM_RE.finditer(prose_scan)]
     table_nums = [m.group(0) for row in table_rows for m in _STAT_NUM_RE.finditer(_NUM_RANGE_SEP_RE.sub(" ", row))]
     p1_math, p1_parens = rds_paper_front_read.page1_density(text, strip_cites_fn=latex_text.strip_cites)
+    import rds_paper_theory_ml as _rptm_f
+    abs_g = _rptm_f.measure_abstract(raw_text)
     return {
         "table_rows": table_rows, "math_blocks": math_blocks, "cites": cites, "prose_nums": prose_nums,
         "all_nums": set(prose_nums) | set(table_nums), "hedges": len(_HEDGE_EN_RE.findall(prose)) + len(_HEDGE_ZH_RE.findall(prose)),
         "limitations_units": sum(_count_text_units(m.group(1)) for m in _LIMITATIONS_SEC_RE.finditer(text)),
         "page1_math": p1_math, "page1_parens": p1_parens,
+        "abstract_words": int(abs_g.get("words") or 0), "abstract_chars": int(abs_g.get("arxiv_chars") or 0),
+        "abstract_max_sent": int(abs_g.get("max_sent_words") or 0),
     }
 
 
@@ -250,6 +254,19 @@ def compare_texts(
 
     if lim_delta > max_limitations_delta:
         warnings.append(f"LIMITATIONS_BLOAT: Limitations grew by +{lim_delta} words/chars ({old_f['limitations_units']} -> {new_f['limitations_units']})")
+    old_aw, new_aw = int(old_f.get("abstract_words") or 0), int(new_f.get("abstract_words") or 0)
+    old_ac, new_ac = int(old_f.get("abstract_chars") or 0), int(new_f.get("abstract_chars") or 0)
+    old_ams, new_ams = int(old_f.get("abstract_max_sent") or 0), int(new_f.get("abstract_max_sent") or 0)
+    if (
+        (new_aw > 200 and new_aw > old_aw)
+        or (new_ac > 1_920 and new_ac > old_ac)
+        or (new_ams >= 50 and new_ams > old_ams)
+        or (old_aw >= 180 and new_aw - old_aw >= 15)
+    ):
+        warnings.append(
+            f"ABSTRACT_BLOAT: Abstract grew/bloated ({old_aw}w/{old_ac}c -> {new_aw}w/{new_ac}c, max_sent={new_ams}w; "
+            "target 130-190w, <=200w, <=1920 arXiv chars); relocate parenthetical/secondary extensions to §1/Body"
+        )
     p1_dm, p1_dp = int(new_f["page1_math"]) - int(old_f["page1_math"]), int(new_f["page1_parens"]) - int(old_f["page1_parens"])
     if eff_stage in ("story", "language", "visual") and (p1_dm >= 2 or p1_dp >= 2 or (p1_dm > 0 and p1_dp > 0 and p1_dm + p1_dp >= 3)):
         warnings.append(
@@ -277,6 +294,7 @@ def compare_texts(
             "math_blocks_old": sum(old_f["math_blocks"].values()), "math_blocks_new": sum(new_f["math_blocks"].values()),
             "cites_old": len(old_f["cites"]), "cites_new": len(new_f["cites"]), "unexplained_new_nums": unexplained,
             "hedge_delta": hedge_delta, "limitations_delta": lim_delta, "page1_math_delta": p1_dm, "page1_parens_delta": p1_dp,
+            "abstract_words_old": old_aw, "abstract_words_new": new_aw,
             "deleted_sentences": deleted_sents, "changed_files": {k: v for k, v in file_cls.items() if v},
         },
     }

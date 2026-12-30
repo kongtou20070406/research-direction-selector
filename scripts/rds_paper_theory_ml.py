@@ -306,23 +306,14 @@ _TRIVIAL_ABS_MATH_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:\\times\s*\d+|%|\\\%|\^\
 _LIST_SEP_RE = re.compile(r"(?:,|，|、|\band\b|及|与)", re.I)
 WAVE1_PILOT_BLOCKING_CODES: frozenset[str] = frozenset(
     {
-        "NARR-ABS-MATH-SOUP",
-        "NARR-INLINE-MATH-SOUP",
-        "EDGE-ABSTRACT-DISCLAIMER-CLAUSE",
-        "INTRO-SHOPPING-LIST",
-        "INTRO-ZIP-ARCHIVE",
-        "INTRO-DANGLING-SYMBOL",
-        "PAGE1-SUBJECT-ELLIPSIS",
-        "PAGE1-ORPHAN-CONTRAST",
-        "SPINE-MATH-FIRST",
-        "CONCEPT-COINED-JARGON",
-        "CONCEPT-AD-HOC-CLASS-CODE",
-        "CODE-RUN-CODENAME",
-        "THEOREM-CHECKLIST",
-        "THEOREM-NO-INTUITION",
-        "BLUEPRINT-SHOPPING-LIST",
-        "STAGE0-PITCH-STALE",
-        "STAGE0-PITCH-UNREADY",
+        "NARR-ABS-MATH-SOUP", "NARR-INLINE-MATH-SOUP", "EDGE-ABSTRACT-DISCLAIMER-CLAUSE",
+        "NARR-ABSTRACT-OVERLONG", "NARR-ABS-2COL-LONG", "NARR-ABS-1COL-LONG",
+        "NARR-ABS-ARXIV-CHAR-CAP", "NARR-ABS-MULTIPARA", "NARR-ABS-STUFFING",
+        "INTRO-SHOPPING-LIST", "INTRO-ZIP-ARCHIVE", "INTRO-DANGLING-SYMBOL",
+        "PAGE1-SUBJECT-ELLIPSIS", "PAGE1-ORPHAN-CONTRAST", "SPINE-MATH-FIRST",
+        "CONCEPT-COINED-JARGON", "CONCEPT-AD-HOC-CLASS-CODE", "CODE-RUN-CODENAME",
+        "THEOREM-CHECKLIST", "THEOREM-NO-INTUITION", "BLUEPRINT-SHOPPING-LIST",
+        "STAGE0-PITCH-STALE", "STAGE0-PITCH-UNREADY",
     }
 )
 
@@ -735,6 +726,81 @@ def scan_abstract_math_soup(abs_raw: str) -> str:
     return ""
 
 
+_ABS_TWO_COL_RE = re.compile(
+    r"\\documentclass\s*\[[^\]]*\btwocolumn\b[^\]]*\]"
+    r"|\\usepackage(?:\[[^\]]*\])?\{[^}]*\b(?:icml\d*|cvpr|iccv|aaai\d*|acl|emnlp|naacl|kdd|siggraph|ieee\w*)\b[^}]*\}",
+    re.I,
+)
+
+
+def measure_abstract(raw_tex: str) -> dict[str, Any]:
+    """Single-source Abstract gauge: hyphen-split words, sentence lengths, side-clause stuffing & arXiv 1,920-char budget."""
+    clean = latex_text.strip_tex_comments(raw_tex or "")
+    m_abs = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", clean, re.S | re.I)
+    if not m_abs:
+        return {"present": False, "words": 0, "band": "none", "gauge": "no \\begin{abstract} found"}
+    abs_inner = latex_text.strip_cites(m_abs.group(1)).strip()
+    paras = [p.strip() for p in re.split(r"(?:\r?\n\s*){2,}|\\par\b", abs_inner) if latex_text.latex_to_text(p).strip()]
+    n_paras = max(1, len(paras))
+    em_dashes = len(re.findall(r"(?<!-)-{3}(?!-)|—|\u2014", abs_inner))
+    abs_plain = " ".join(_safe_plain(abs_inner).split())
+    dash_split_plain = re.sub(r"--+|—|\u2014", " ", abs_plain)
+    long_parens = len(re.findall(r"\([^()]{20,}\)", abs_plain))
+    side_ins = long_parens + (em_dashes + 1) // 2
+    words = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", dash_split_plain))
+    lex_w = len(re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?", abs_plain))
+    zh_c, arxiv_c = len(re.findall(r"[\u4e00-\u9fff]", abs_plain)), len(abs_plain)
+    sent_safe = _ABBR_RE.sub(lambda m: m.group(1) + "_DOT_", dash_split_plain)
+    sents = [s.replace("_DOT_", ".").strip() for s in re.split(r"(?<=[.!?。！？])\s+", sent_safe) if s.strip()]
+    sent_ws = [len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", s)) for s in sents]
+    max_sw = max(sent_ws) if sent_ws else 0
+    two_col = bool(_ABS_TWO_COL_RE.search(clean))
+    overlong = bool(
+        words > 250 or zh_c > 380 or arxiv_c > 1_920 or n_paras > 1
+        or (lex_w > 268 and arxiv_c > 1_750) or (two_col and words > 235)
+    )
+    stuffed = bool(max_sw >= 52 or (words >= 185 and side_ins >= 4))
+    warn = bool(not overlong and (words > 200 or stuffed or arxiv_c > 1_700))
+    band = "overlong" if overlong else ("warn" if warn else "crisp")
+    tag = (
+        "OVERLONG — relocate sub-extensions to §1/Body" if band == "overlong"
+        else ("TRIM -> 130-190w target" if band == "warn" else "OK: 130-190w target")
+    )
+    p_note = f" | {n_paras} paras" if n_paras > 1 else ""
+    gauge = f"{words}w | {len(sents)} sents (max {max_sw}w){p_note} | {arxiv_c}/1920 arXiv chars [{tag}]"
+    return {
+        "present": True, "words": words, "lexical_words": lex_w, "zh_chars": zh_c, "arxiv_chars": arxiv_c,
+        "paragraphs": n_paras, "sentences": len(sents), "max_sent_words": max_sw, "side_insertions": side_ins,
+        "is_two_col": two_col, "band": band, "gauge": gauge,
+    }
+
+
+def scan_abstract_length(raw_tex: str) -> list[tuple[str, str]]:
+    """Emit calibrated Abstract length, paragraph, arXiv 1,920-char & clause-stuffing diagnostics."""
+    g = measure_abstract(raw_tex)
+    if not g.get("present"):
+        return []
+    out: list[tuple[str, str]] = []
+    w, lw, zh, ac, np_, msw, si = g["words"], g["lexical_words"], g["zh_chars"], g["arxiv_chars"], g["paragraphs"], g["max_sent_words"], g["side_insertions"]
+    if ac > 1_920:
+        out.append(("NARR-ABS-ARXIV-CHAR-CAP", f"abstract: Abstract is {ac} plain-text chars (>1,920 arXiv submission cap, {w}w); relocate side extensions to <=185w"))
+    if np_ > 1:
+        out.append(("NARR-ABS-MULTIPARA", f"abstract: Abstract spans {np_} paragraphs; top venues require a single 4-6 sentence paragraph"))
+    if w > 250 or zh > 380 or (lw > 268 and ac > 1_750):
+        out.append((
+            "NARR-ABSTRACT-OVERLONG",
+            f"abstract: Abstract is {w}w/{zh}zh ({ac} chars; >250w/380zh ceiling); compress toward 140-190 words by moving sub-extensions to §1/Body",
+        ))
+    elif g["is_two_col"] and w > 200:
+        out.append(("NARR-ABS-2COL-LONG", f"abstract: 2-column Abstract is {w}w (>200w target); trim bookkeeping/secondary numbers to <=200w while keeping 4-beat zero-math flow"))
+    if msw >= 52 or (w >= 185 and si >= 4):
+        out.append((
+            "NARR-ABS-STUFFING",
+            f"abstract: Abstract packs a {msw}w sentence / {si} parenthetical-or-dash side clauses; keep 4-6 crisp sentences (max <=42w) without `(including ...)` lists",
+        ))
+    return out
+
+
 def scan_shopping_list_sentences(text: str) -> list[str]:
     """Detect Beat-4 / Intro inventory sentences cramming >=2 semicolons and >=6 list separators."""
     hits: list[str] = []
@@ -822,48 +888,30 @@ def evaluate_wave1_pilot(
 
 
 def check_theory_exposition(
-    main_files: list[tuple[str, str]],
-    main_body: str,
-    emit_warn: Callable[[str, str], None],
-    *,
-    cfg: dict[str, Any] | None = None,
+    main_files: list[tuple[str, str]], main_body: str, emit_warn: Callable[[str, str], None], *, cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run zero-forward-ref theory exposition checks & calibrated ML risk/codename/coinage gates."""
     conf = cfg or {}
     allow_toks: set[str] = {
-        str(x).strip()
-        for key in ("codename_allow", "terminology_allow")
-        for x in (conf.get(key) or [])
-        if isinstance(x, str) and x.strip()
+        str(x).strip() for key in ("codename_allow", "terminology_allow")
+        for x in (conf.get(key) or []) if isinstance(x, str) and x.strip()
     }
     if isinstance(raw_terms := conf.get("terms") or {}, dict):
         allow_toks.update(str(k).strip() for k in raw_terms if str(k).strip())
     scored = score_exposition_risk(main_body, allow_tokens=allow_toks)
     meta = scored["meta"]
     if meta["chk"] >= 1:
-        emit_warn(
-            "THEOREM-CHECKLIST",
-            f"main body has {meta['chk']}/{meta['n_thm']} monolithic multi-part checklist theorem(s) "
-            f"({', '.join(meta['chk_details'][:4])}); split into single-claim propositions preceded by plain intuition",
-        )
+        emit_warn("THEOREM-CHECKLIST", f"main body has {meta['chk']}/{meta['n_thm']} monolithic multi-part checklist theorem(s) "
+                  f"({', '.join(meta['chk_details'][:4])}); split into single-claim propositions preceded by plain intuition")
     if meta["max_w"] > 200 or (meta["n_thm"] >= 2 and meta["mean_w"] > 150.0):
-        emit_warn(
-            "THEOREM-BLOAT",
-            f"main-body theorems are oversized (mean={meta['mean_w']}w, max={meta['max_w']}w across {meta['n_thm']} "
-            "statements; classic ceiling <=122w); compress to single-claim statements and move details to Appendix",
-        )
+        emit_warn("THEOREM-BLOAT", f"main-body theorems are oversized (mean={meta['mean_w']}w, max={meta['max_w']}w across {meta['n_thm']} "
+                  "statements; classic ceiling <=122w); compress to single-claim statements and move details to Appendix")
     if meta["early"] >= 2 or meta["wall"] >= 2 or (meta["early"] + meta["wall"] >= 3):
-        emit_warn(
-            "THEOREM-NO-INTUITION",
-            f"inverted theory order ({meta['early']} section-opening theorems with <30w lead-in, {meta['wall']} "
-            "adjacent theorem walls <25w apart); follow Phenomenon -> Minimal Object -> Intuition -> Theorem -> Sketch",
-        )
+        emit_warn("THEOREM-NO-INTUITION", f"inverted theory order ({meta['early']} section-opening theorems with <30w lead-in, {meta['wall']} "
+                  "adjacent theorem walls <25w apart); follow Phenomenon -> Minimal Object -> Intuition -> Theorem -> Sketch")
     if meta["words"] >= 400 and meta["inm_k"] > 85.0 and meta["w_per_eq"] > 320.0:
-        emit_warn(
-            "THEORY-EQ-RHYTHM",
-            f"dense inline math ({meta['inm_k']}/1k words) with sparse display equations ({meta['w_per_eq']} w/eq); "
-            "lift key formulas to display blocks and explain mechanics in plain prose first",
-        )
+        emit_warn("THEORY-EQ-RHYTHM", f"dense inline math ({meta['inm_k']}/1k words) with sparse display equations ({meta['w_per_eq']} w/eq); "
+                  "lift key formulas to display blocks and explain mechanics in plain prose first")
     title_all = " ".join(re.findall(r"\\(?:title|icmltitle)(?:\[[^\]]*\])?\{((?:[^{}]|\{[^{}]*\})*)\}", main_body))
     seen_cn: set[str] = set()
     file_cn_hits: list[dict[str, Any]] = []

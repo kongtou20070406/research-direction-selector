@@ -79,8 +79,11 @@ def format_audit_summary_block(
 
 EVIDENCE_PLACEMENT_CONSTITUTION = (
     "Evidence placement & voice constitution: Every claim must be supported; every number must earn its place in the prose. "
-    "Require a clean 4-beat Abstract (Problem -> Causal Motivation explaining why prior work fails -> Top-Level Mechanism -> "
-    "Compact Results <=25-30% of words, 0-3 numbers). "
+    "Require a clean single-paragraph 4-beat Abstract targeting 130-190 words (<=200w ceiling across both 1-column and 2-column venues, "
+    "4-6 sentences, max sentence <=42w, <=1,920 arXiv chars; Problem -> Causal Motivation explaining why prior work fails -> "
+    "Top-Level Mechanism -> Compact Results <=25-30% of words, 0-3 numbers). "
+    "NEVER ask authors to expand an Abstract past 190 words or stuff parenthetical sub-extensions (`(including ...)`, `(alongside ...)`), "
+    "regularity caveats, or secondary ablations into the Abstract; route those to §1/Setup/Method/Remark. "
     "Do NOT penalize an Abstract for having 0-2 empirical numbers when Tables/Results carry full measurements, "
     "and do NOT force Conclusion to replay Abstract numbers. "
     "Penalize result-ledger or mini-rebuttal abstracts (dumping ablation controls, paired-interval caveats, seed/recipe disclaimers, "

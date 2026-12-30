@@ -468,3 +468,62 @@ def test_ai_decision_agency_and_four_gate_decision_quality(tmp_path: Path) -> No
     assert "Prove 4-line Toeplitz variance telescoping" in auto_blk
     assert "Train multi-seed 2x2 sweep" in human_blk
     assert "Delete redundant sentence" in human_blk
+
+
+def test_abstract_length_gauge_anti_bloat_and_five_surface_visibility(tmp_path: Path) -> None:
+    import paper_narrative_checks as pnc
+    import rds_status
+
+    # 1. Zero false positives across all 12 real pre-AI landmark Abstracts in pre-llm-specimens.md (117w..206w)
+    spec_txt = (ROOT / "skills" / "paper-write" / "references" / "pre-llm-specimens.md").read_text(encoding="utf-8")
+    quotes = [m.group(1).strip() for m in __import__("re").finditer(r"^\s*>\s+(.+)$", spec_txt, __import__("re").M)]
+    assert len(quotes) >= 10
+    for idx, q in enumerate(quotes):
+        doc = f"\\documentclass{{article}}\\begin{{document}}\\begin{{abstract}}{q}\\end{{abstract}}\\end{{document}}"
+        assert theory_ml.scan_abstract_length(doc) == [], (idx, q[:60])
+
+    # 2. Negative: hyphen-packed >250w / >1,920-char / 60w-sentence / `(including ..., alongside ...)` stuffed Abstract
+    stuffed_sent = (
+        "Beyond leaving the contractive regime, solving non-abelian group word problems hinges on routing support and "
+        "local slope even under identical sharp stability and capacity budgets: exact sparse support computes directly "
+        "at the critical boundary, while non-resonant positive-tail mixers and fading-memory test-time-training layers "
+        "achieve full-rank computation by pairing local slope above one (including strongly convex test-time training "
+        "and smooth adaptive halting, alongside a sharp transition for residual-threshold self-halting) to overcome collapse."
+    )
+    bloated_abs = " ".join([stuffed_sent] * 4)
+    pdir = tmp_path / "bloated_abs_paper"
+    (pdir / ".rds").mkdir(parents=True)
+    (pdir / ".rds" / "pitch_receipt.json").write_text(json.dumps({"ready_to_draft": True}), encoding="utf-8")
+    (pdir / "main.tex").write_text(
+        f"\\documentclass{{article}}\\begin{{document}}\\begin{{abstract}}{bloated_abs}\\end{{abstract}}"
+        "\\section{Introduction}Short clean intro.\\end{document}\n",
+        encoding="utf-8",
+    )
+    g = theory_ml.measure_abstract((pdir / "main.tex").read_text(encoding="utf-8"))
+    assert g["band"] == "overlong" and g["arxiv_chars"] > 1_920 and g["max_sent_words"] >= 52
+    codes = {c for c, _ in theory_ml.scan_abstract_length((pdir / "main.tex").read_text(encoding="utf-8"))}
+    assert {"NARR-ABS-ARXIV-CHAR-CAP", "NARR-ABSTRACT-OVERLONG", "NARR-ABS-STUFFING"} <= codes
+    # Wave-1 hard blocks overlong / arXiv-overflowing Abstract (`exit 1`)
+    assert rds_cli.main(["verify", str(pdir), "--stage", "wave1"]) == 1
+
+    # Multi-paragraph Abstract also triggers NARR-ABS-MULTIPARA
+    mp_doc = "\\documentclass{article}\\begin{document}\\begin{abstract}First paragraph here.\n\nSecond paragraph here.\\end{abstract}\\end{document}"
+    assert any(c == "NARR-ABS-MULTIPARA" for c, _ in theory_ml.scan_abstract_length(mp_doc))
+    assert any(w.startswith("NARR-ABS-MULTIPARA") for w in pnc.check_narrative_texts([("mp.tex", mp_doc)])["warnings"])
+
+    # 3. `polish_diff` flags ABSTRACT_BLOAT when an edit inflates a 150w Abstract to 220w
+    old_doc = "\\documentclass{article}\\begin{document}\\begin{abstract}" + (" ".join(["crisp"] * 150)) + ".\\end{abstract}\\end{document}"
+    new_doc = "\\documentclass{article}\\begin{document}\\begin{abstract}" + (" ".join(["crisp"] * 220)) + ".\\end{abstract}\\end{document}"
+    d_rep = polish_diff.compare_texts(old_doc, new_doc, stage="story")
+    assert any("ABSTRACT_BLOAT" in w for w in d_rep["warnings"])
+
+    # 4. Visible across all 3 human+AI surfaces: `rds status`, `rds paper curate` card, and `review_stanford.md`
+    st = rds_status.collect_status(pdir)
+    assert st["surface"]["abstract"]["band"] == "overlong"
+    assert any("ABSTRACT_OVERLONG" in d for d in st["top_defects"])
+    basis = cockpit.compile_paper_basis(pdir, thesis="Crisp thesis")
+    assert "摘要体量标尺" in basis["decision_card_zh"] and "OVERLONG" in basis["decision_card_zh"]
+    md_st = stanford_rev.format_stanford_review({"mode": "review", "ok": True, "resolved_target": str(pdir), "reviews": [{"ok": True, "summary": "Good."}]})
+    assert "- **Abstract Gauge**:" in md_st
+    auto_q = md_st.split("### AI Auto-Fix Queue", 1)[1].split("### Human Decisions Needed", 1)[0]
+    assert "Trim Abstract" in auto_q

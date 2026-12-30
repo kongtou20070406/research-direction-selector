@@ -219,12 +219,12 @@ def build_manuscript_view(paper_dir: Path) -> dict[str, Any]:
         for ln in root_tex.with_suffix(".fls").read_text(encoding="utf-8", errors="replace").splitlines():
             if ln.startswith("INPUT ") and ln.strip().lower().endswith(".tex"):
                 fls_inputs.append(ln[6:].strip())
+    import rds_paper_theory_ml as _rptm
+
+    abs_info = _rptm.measure_abstract(expanded)
     return {
-        "expanded": expanded,
-        "main_body": main_body,
-        "appendix_body": appendix_body,
-        "words_main": words_main,
-        "sections_main": secs_main,
+        "expanded": expanded, "main_body": main_body, "appendix_body": appendix_body,
+        "words_main": words_main, "sections_main": secs_main, "abstract": abs_info,
         "files": [p.relative_to(paper_dir).as_posix() for p in sorted(seen) if p.is_relative_to(paper_dir)],
         "fls_tex_count": len(set(fls_inputs)),
     }
@@ -303,6 +303,9 @@ def render_cocreation_card(basis: dict[str, Any], *, open_qs: list[dict[str, Any
         f"- **主干命题（{len(mains)} 条）**：{', '.join(mains[:5]) or '未选定'}",
         f"- **附录 / 下一篇留存 / 剔除**：附录 `{len(apps)}`（{', '.join(apps[:4]) or '无'}）· 留存 `{len(resv)}`（{', '.join(resv[:4]) or '无'}）· 证伪剔除 `{len(excl)}`",
     ]
+    abs_g = basis.get("abstract_gauge") if isinstance(basis.get("abstract_gauge"), dict) else {}
+    abs_line = abs_g.get("gauge") if abs_g.get("present") else "目标 130–190 词 · 单段 4–6 句 · 最长句 <=42 词 · <=1920 字符（禁塞括号支线）"
+    lines.append(f"- **摘要体量标尺**：{abs_line}")
     if open_qs:
         lines.append(f"- **优先回答你的提问**：`{open_qs[0]['id']}` {open_qs[0]['question'][:90]}")
     lean_info = basis.get("lean_audit") or {}
@@ -467,12 +470,10 @@ def compile_paper_basis(
     null_cis, auto_bindings = _scan_results_summary(res_obj)
     eff_bindings = list(metric_bindings if metric_bindings is not None else (prev.get("metric_bindings") or auto_bindings))
     lean_audit = _audit_lean_assets(root, pdir)
+    abs_gauge = build_manuscript_view(pdir).get("abstract") or {"present": False}
     ev_sha = _sha16_obj({
-        "goal": goal_line,
-        "notebook": nb_line,
+        "goal": goal_line, "notebook": nb_line, "null_cis": null_cis, "lean_tier": lean_audit.get("tier"),
         "props": [(p.get("id"), p.get("status"), p.get("title"), p.get("scope")) for p in props],
-        "null_cis": null_cis,
-        "lean_tier": lean_audit.get("tier"),
         "table_plan_keys": sorted(tplan.keys()) if isinstance(tplan, dict) else [],
     })
 
@@ -484,11 +485,8 @@ def compile_paper_basis(
         "placement": {"main": eff_main, "appendix": eff_app, "reserve": eff_res, "excluded": falsified_ids},
         "claims": claims,
         "sharpness_locks": list(sharpness_locks if sharpness_locks is not None else (prev.get("sharpness_locks") or [])),
-        "metric_bindings": eff_bindings,
-        "null_ci_locks": null_cis,
-        "lean_audit": lean_audit,
-        "upgrade_tasks": upgrade_tasks,
-        "evidence_sha16": ev_sha,
+        "metric_bindings": eff_bindings, "null_ci_locks": null_cis, "lean_audit": lean_audit,
+        "abstract_gauge": abs_gauge, "upgrade_tasks": upgrade_tasks, "evidence_sha16": ev_sha,
     }
     basis_sha = _sha16_obj(core_payload)
     prev_sha = str(prev.get("basis_sha16") or "")
@@ -538,16 +536,10 @@ def record_human_grant(
             raise ValueError(f"candidate workspace not found: {cdir}")
         cand_sha = canonical_tex_digest(cdir)
     grant = {
-        "scope": sc,
-        "decision": dec,
-        "granted_by": "human_turn",
-        "granted_at": _utc_now(),
-        "basis_sha16": str((basis or {}).get("basis_sha16") or ""),
-        "evidence_sha16": str((basis or {}).get("evidence_sha16") or ""),
-        "canonical_preimage_sha16": canonical_tex_digest(pdir),
-        "candidate_id": candidate_id,
-        "candidate_tex_sha16": cand_sha,
-        "stale_after_recurate": False,
+        "scope": sc, "decision": dec, "granted_by": "human_turn", "granted_at": _utc_now(),
+        "basis_sha16": str((basis or {}).get("basis_sha16") or ""), "evidence_sha16": str((basis or {}).get("evidence_sha16") or ""),
+        "canonical_preimage_sha16": canonical_tex_digest(pdir), "candidate_id": candidate_id,
+        "candidate_tex_sha16": cand_sha, "stale_after_recurate": False,
     }
     (pdir / ".rds").mkdir(parents=True, exist_ok=True)
     _grant_path(pdir).write_text(json.dumps(grant, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -846,6 +838,14 @@ def verify_paper_basis_contract(
             f"LEAN-OVERCLAIM-UNVERIFIED: prose claims Lean 4 formal verification while Lean audit tier is `{lean_info.get('tier')}`"
         )
         coverage["FAIL"] += 1
+
+    abs_now = mv.get("abstract") or {}
+    if abs_now.get("present"):
+        if abs_now.get("band") == "overlong":
+            errors.append(f"ABSTRACT-OVERLONG: {abs_now['gauge']}")
+            coverage["FAIL"] += 1
+        elif abs_now.get("band") == "warn":
+            warnings.append(f"ABSTRACT-LONG: {abs_now['gauge']}")
 
     n_prose_thms = len(_THM_BLOCK_RE.findall(mv["main_body"]))
     n_curated_main = len(pl.get("main") or [])
