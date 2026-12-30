@@ -6,9 +6,10 @@
     "论文(?:正文|草稿|初稿|终稿|手稿|章节|投稿)",
     "(?:开写|开始写|动手写)(?:吧|了|论文|正文|初稿|草稿)?",
     "(?:可以|直接|正式)开?写(?:吧|了)?",
+    "(?:^|compact\\s+)写吧(?:[\\s，。！？]|$)",
     "latex.{0,6}草稿",
     "摘要", "引言", "改稿", "封板", "审稿", "审稿意见", "回复审稿", "\\brebuttal\\b",
-    "review_panel", "freeze_review", "paper_gate", "polish_diff", "rds\\s+(?:pitch|review|gate|polish-start|bib)", "补丁感", "去补丁", "审计腔",
+    "review_panel", "freeze_review", "paper_gate", "polish_diff", "rds\\s+(?:paper|pitch|review|gate|polish-start|bib)", "补丁感", "去补丁", "审计腔",
     "挂\\s*arxiv", "投\\s*arxiv", "--no-sorry",
     "相关工作", "讨论与局限", "局限性", "定理叙述", "camera[- ]ready",
     "\\babstract\\b", "\\bintroduction\\b", "\\bmanuscript\\b", "paper\\s+draft", "\\bthe\\s+paper\\b",
@@ -21,7 +22,7 @@
     "只画图", "only\\s+(?:draw|plot)",
     "只(?:调|修|改)?排版", "only\\s+(?:typeset|layout)",
     "layout[-_ ]?audit", "overfull\\s+hbox", "table\\s*overflow", "equation\\s*overflow", "float\\s*placement",
-    "(?:搜|检索|找|同步).{0,8}论文", "\\bobelisk\\b", "\\breadme\\b"
+    "(?:搜|检索|找|同步).{0,8}论文", "\\bobelisk\\b", "\\breadme\\b", "写(?:代码|脚本|单测|测试|算子)"
   ],
   "must_read": [
     "SKILL.md",

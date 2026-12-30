@@ -14,13 +14,13 @@
 [![stars](https://img.shields.io/github/stars/kongtou20070406/research-direction-selector?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/stargazers)
 [![v6-legacy](https://img.shields.io/badge/v6%20archive-legacy%2Fv6-lightgrey.svg?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6)
 
-**面向科研人员的低摩擦 AI 工作流：替你接走实验工程、文献核对和投稿检查里的重复琐事，把精力留给问题和实验本身。**
+**让 AI 更好地辅助和参与人创造、研究的工具体系：把选题立意、核心机理与主干取舍留在人与 AI 的自然共创中，把工程杂活、前沿对齐与零 Token 形式化核验交给确定性底座。**
 
 </div>
 
-RDS 挂在 Claude Code、Codex、Antigravity、Cursor 等命令行 agent 后面安静干活。做什么题、推翻哪个前提、往哪走由人决定；改代码锁测试、防撞卡、查近期论文、核对论文数字和图表这些繁琐活，交给确定性脚本自动处理。
+RDS 挂在 Claude Code、Codex、Antigravity、Cursor 等编程 Agent 背后安静协同。研究什么问题、推翻哪条教条、哪些成果进主干或留给下一篇，由你通过极简母语决策卡掌舵；隔离改码（`rds ask --fast` / `rds swarm`）、防撞卡租约、前沿查重、候选沙盒暂存与论文数字/证明/图表硬核验，由本地确定性脚本接管。
 
-> **边界说明（30 秒判断是否合适）：** RDS **不是**整夜无人值守自动调参、批量生成论文的 AutoResearch 框架。它适合想自己掌舵科研方向、但希望减少工程维护和反复排错负担的研究者。
+> **边界说明（30 秒判断是否合适）：** RDS **不是**整夜无人值守自动调参、越权替人拍板吐出 12 页论文的黑箱印钞机。它服务于希望放大自身科学创造力、同时卸掉繁琐工程与校验负担的研究者。
 
 ## 帮你省掉哪些事
 

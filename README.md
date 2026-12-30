@@ -14,13 +14,13 @@ English · [简体中文](README.zh-CN.md)
 [![stars](https://img.shields.io/github/stars/kongtou20070406/research-direction-selector?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/stargazers)
 [![v6-legacy](https://img.shields.io/badge/v6%20archive-legacy%2Fv6-lightgrey.svg?style=flat-square)](https://github.com/kongtou20070406/research-direction-selector/tree/legacy/v6)
 
-**A low-friction research workflow for coding agents: offload repetitive plumbing, literature checks, and submission verification so your time stays on actual science.**
+**A human-AI research co-creation tool system for coding agents: keep creative authorship, thesis selection, and scientific judgment with you while offloading repetitive plumbing, literature checks, and 0-token verification.**
 
 </div>
 
-RDS sits quietly behind Claude Code, Codex, Antigravity, Cursor, or any CLI agent. You keep deciding what problem to work on, which assumptions to challenge, and which direction to take; RDS handles worker isolation, GPU/storage safety, recent-paper checks, and 0-token verification before you burn compute or submit a paper.
+RDS sits quietly behind Claude Code, Codex, Antigravity, Cursor, or any CLI agent. You co-create the scientific question, core mechanism, and `Main | Appendix | Next-Paper` curation cut in plain language; RDS handles worker isolation (`rds ask --fast` / `rds swarm`), GPU/storage safety, recent-paper alignment, candidate staging, and 0-token verification before you burn compute or freeze a manuscript.
 
-> **Scope (30-second fit check):** RDS is **not** an unattended AutoResearch bot that sweeps hyperparameters overnight and writes papers for you. It is a lightweight support layer for researchers who want less operational overhead without handing away scientific judgment.
+> **Scope (30-second fit check):** RDS is **not** an unattended AutoResearch bot that sweeps hyperparameters overnight and dumps unreviewed 12-page papers. It is a co-creation tool system that amplifies researcher agency while eliminating engineering and verification toil.
 
 ## Why use RDS
 

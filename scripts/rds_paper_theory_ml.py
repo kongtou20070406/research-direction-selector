@@ -27,9 +27,10 @@ import latex_text  # noqa: E402
 THEORY_SECTION_CARD: dict[str, Any] = {
     "title": "Theory & Analysis One-Shot Card (Zero-Forward-Reference Ladder)",
     "moves": [
-        "1. Strict 6-step zero-forward-reference ladder: (1) Empirical Phenomenon -> (2) Minimal Toy Object "
-        "-> (3) Plain-Language Intuition (WHY the obstruction holds before symbols) -> (4) Single-Claim Theorem "
-        "-> (5) Immediate Minimal Counterexample or 4-Line Proof Sketch -> (6) Numerical Verification.",
+        "1. Strict 6-step zero-forward-reference ladder with ONE Running Toy Example: (1) Empirical Phenomenon -> (2) ONE Reusable "
+        "Minimal Toy Object (climb n=1 -> n=2 -> general n; reuse the SAME toy across sections) -> (3) Plain-Language Intuition "
+        "(WHY the obstruction holds before symbols) -> (4) Single-Claim Theorem -> (5) 1-Sentence Key Trick + 4-Line Proof Sketch "
+        "or Counterexample -> (6) Numerical Verification.",
         "2. One theorem = one clear claim (target <=100w, hard ceiling <=160w): never dump 3-4 part checklist "
         "theorems with dense inline math; split orthogonal claims into separate propositions with plain prose between them.",
         "3. Zero homemade coinages, lab codenames, or letter-coded taxonomies: check ML, dynamical-systems, control/system-ID, "
@@ -39,8 +40,9 @@ THEORY_SECTION_CARD: dict[str, Any] = {
         "letter classes, or lab/code tags (`Warm-Fixed`, `L8`, `CE 4.1`, `NS-5`, `SoftmaxCoreBlock`, `S2_G1`).",
         "4. Breathing equation rhythm: lift load-bearing equations to standalone display blocks (target 1 display "
         "equation per 150-300 prose words in heavy-math sections) instead of packing formulas inside prose sentences.",
-        "5. State exact quantifiers, assumptions, and failure boundary directly next to each theorem; put long "
-        "algebraic derivations and complete proof chains in the Appendix while keeping a 3-5 line proof idea in main text.",
+        "5. Proof Roadmap & Sharpness (Halmos/Tao): precede every proof or derivation with a 1-sentence Key Trick stating why "
+        "naive calculation stalls and which transform/duality unlocks it; state exact quantifiers and failure boundaries next to "
+        "each theorem, moving long algebra to the Appendix while keeping a 3-5 line Book Proof sketch in main text.",
     ],
     "good_exemplar": (
         "[Yu & Zhang, JMLR 2026 / Telgarsky, COLT 2016] We first exhibit a two-point example showing why shallow "
@@ -278,6 +280,25 @@ _TAXON_WORD_RE = re.compile(
     re.I,
 )
 _TOP_THM_RE = re.compile(r"\\begin\{(?:theorem|thm|theo|customthm|proposition|prop)\*?\}", re.I)
+_ALL_FORMAL_STMT_RE = re.compile(
+    r"\\begin\{(?:theorem|thm|theo|customthm|proposition|prop|lemma|lem|corollary|cor)\*?\}",
+    re.I,
+)
+_ABS_DISCLAIMER_CUE_RE = re.compile(
+    r"\b(?:for\s+all\s+uniformly\s+Lipschitz|or\s+more\s+generally|under\s+the\s+(?:standing\s+)?regularity\s+condition|"
+    r"for\s+fixed\s+positive|provided\s+that\s+[^.]{12,}\band\b|input-independent\s+token-local|"
+    r"subject\s+to\s+the\s+standing\s+regularity)\b",
+    re.I,
+)
+_BURIED_SUBITEM_RE = re.compile(
+    r"\(\d+\)\s*\([a-z]\)\s*\((?:i|ii|iii|iv|v)\)"
+    r"|\\begin\{enumerate\}.*?\\begin\{enumerate\}.*?\((?:i|ii|iii|iv|v)\)",
+    re.S | re.I,
+)
+_APOLOGY_CONCLUSION_RE = re.compile(
+    r"\\section\*?(?:\[[^\]]*\])?\{\s*([^}]*\b(?:scope\s+boundaries|caveats\s+and\s+boundaries|discussion\s+and\s+limitations)\b[^}]*)\}",
+    re.I,
+)
 _HEAVY_INLINE_OP_RE = re.compile(
     r"(?:=|\\le\b|\\leq\b|\\ge\b|\\geq\b|\\sum\b|\\int\b|\\prod\b|\\implies\b|\\iff\b|\\to\b|\\mapsto\b)"
 )
@@ -287,6 +308,7 @@ WAVE1_PILOT_BLOCKING_CODES: frozenset[str] = frozenset(
     {
         "NARR-ABS-MATH-SOUP",
         "NARR-INLINE-MATH-SOUP",
+        "EDGE-ABSTRACT-DISCLAIMER-CLAUSE",
         "INTRO-SHOPPING-LIST",
         "INTRO-ZIP-ARCHIVE",
         "INTRO-DANGLING-SYMBOL",
@@ -653,15 +675,52 @@ def scan_adhoc_class_codes(
         positions.setdefault(letter, []).append(m.start())
     out: list[dict[str, Any]] = []
     for letter, subs in by_letter.items():
-        if len(subs) < 3:
+        has_regime = any(_REGIME_SUB_RE.search(s) or s == "0" for s in subs) and any(
+            _REGIME_SUB_RE.search(s) for s in subs
+        )
+        if len(subs) < 2 or (len(subs) == 2 and not has_regime):
             continue
-        has_regime = any(_REGIME_SUB_RE.search(s) for s in subs)
         has_taxon_ctx = any(
             _TAXON_WORD_RE.search(main[max(0, p - 200) : min(len(main), p + 200)]) for p in positions[letter]
         )
         if has_regime or has_taxon_ctx:
             out.append({"symbol": f"\\mathcal{{{letter}}}", "subscripts": subs[:6]})
     return out
+
+
+def scan_edge_erosion(raw_tex: str) -> list[tuple[str, str]]:
+    """Detect review-induced edge erosion: 55w+ Abstract disclaimer contracts, buried `(3)(b)(iii)` items, apology conclusions."""
+    main, _ = _strip_main_body(raw_tex)
+    warns: list[tuple[str, str]] = []
+    m_abs = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", main, re.S | re.I)
+    if m_abs:
+        abs_plain = _safe_plain(m_abs.group(1))
+        for raw_s in re.split(r"(?<=[.!?])\s+", abs_plain):
+            words = re.findall(r"[A-Za-z0-9]+", raw_s)
+            cues = _ABS_DISCLAIMER_CUE_RE.findall(raw_s)
+            if (len(words) >= 38 and len(cues) >= 2) or (len(words) >= 55 and (len(cues) >= 1 or raw_s.count("(") >= 2)):
+                warns.append((
+                    "EDGE-ABSTRACT-DISCLAIMER-CLAUSE",
+                    f"Abstract sentence is {len(words)} words stuffed with technical regularity caveats ({raw_s[:95]!r}); "
+                    "state the sharp phenomenon & law in plain words and move regularity constants to Standing Setup / Remark",
+                ))
+                break
+    for m_thm in _THM_ENV_RE.finditer(main):
+        body = m_thm.group(2)
+        if _BURIED_SUBITEM_RE.search(body):
+            warns.append((
+                "EDGE-BURIED-SEPARATION-SUBITEM",
+                "Theorem buries claims in 3-level nested sub-items (e.g. `(3)(b)(iii)` / nested enumerate); "
+                "promote sharp separations to standalone single-claim theorems and move edge details to a trailing Remark",
+            ))
+            break
+    if m_apol := _APOLOGY_CONCLUSION_RE.search(main):
+        warns.append((
+            "EDGE-APOLOGY-CONCLUSION-HEADING",
+            f"Concluding section titled `{m_apol.group(1).strip()}` reads like a defensive disclaimer contract; "
+            "close with `Concluding Remarks and Open Problems` (synthesis + 2-3 concrete open problems)",
+        ))
+    return warns
 
 
 def scan_abstract_math_soup(abs_raw: str) -> str:
@@ -858,12 +917,16 @@ def check_theory_exposition(
             "keep 3-5 load-bearing main claims, move secondary results to Appendix, and write Beat 4 in <=2 plain sentences",
         )
     n_top_thm = len(_TOP_THM_RE.findall(main_body))
-    if meta["words"] <= 7_500 and n_top_thm >= 9 and (meta["words"] / max(1, n_top_thm)) < 550.0 and not conf.get("allow_dense_theorems"):
+    n_all_stmt = len(_ALL_FORMAL_STMT_RE.findall(main_body))
+    eff_stmt = max(n_top_thm, n_all_stmt if n_all_stmt >= 9 else 0)
+    if meta["words"] <= 7_500 and eff_stmt >= 9 and (meta["words"] / max(1, eff_stmt)) < 550.0 and not conf.get("allow_dense_theorems"):
         emit_warn(
             "THEOREM-MAIN-OVERLOAD",
-            f"main body packs {n_top_thm} theorems/propositions into {meta['words']} prose words "
-            f"({meta['words'] // max(1, n_top_thm)}w/statement); select 3-5 headline theorems for main text and move secondary closures to Appendix",
+            f"main body packs {eff_stmt} formal statements into {meta['words']} prose words "
+            f"({meta['words'] // max(1, eff_stmt)}w/statement); select 3-5 headline theorems for main text and move helper lemmas/closures to Appendix",
         )
+    for e_code, e_msg in scan_edge_erosion(main_body):
+        emit_warn(e_code, e_msg)
     return {
         "probability": scored["probability"],
         "top_drivers": scored["top_drivers"],

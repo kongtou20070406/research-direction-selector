@@ -12,8 +12,20 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-_BYPASS_RE = re.compile(r"\b(sorry|admit|axiom|native_decide|unsafe|implemented_by|extern|partial)\b")
+_BYPASS_RE = re.compile(
+    r"(?:Lean\.ofReduce(?:Bool|Nat)\b"
+    r"|\b(sorry|admit|axiom|opaque|native_decide|unsafe|implemented_by|extern|partial)\b)"
+)
+_METAPROGRAM_RE = re.compile(r"^\s*(?:local\s+|scoped\s+)?(?:elab|elab_rules|macro|macro_rules)\b")
+_DATA_DECL_HEAD_RE = re.compile(r"^\s*(?:noncomputable\s+|private\s+|protected\s+)*(?:def|abbrev|instance)\b")
+_THM_DECL_HEAD_RE = re.compile(r"^\s*(?:private\s+|protected\s+)*(?:theorem|lemma|def|abbrev|instance|example)\b")
+_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.']+)")
+_WITNESS_RE = re.compile(r"(?:^\s*example\b|\b_witness\b|\bNonempty\b|∃|\bExists\b)", re.M)
+_PRINT_AXIOMS_RE = re.compile(r"^\s*#print\s+axioms\b", re.M)
+_STRICT_POS_HYP_RE = re.compile(r"\(\s*[A-Za-z0-9_']+\s*:\s*([A-Za-z0-9_']+)\s*(?:>|≥|>=)\s*0\s*\)")
+_STRICT_NEG_HYP_RE = re.compile(r"\(\s*[A-Za-z0-9_']+\s*:\s*([A-Za-z0-9_']+)\s*<\s*0\s*\)")
 _LEAN_CHAR_LIT_RE = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^'\\\n])'")
+STANDARD_LEAN_AXIOMS = frozenset({"propext", "Quot.sound", "Classical.choice"})
 
 
 def strip_lean_comments_and_strings(text: str) -> str:
@@ -75,39 +87,192 @@ def strip_lean_comments_and_strings(text: str) -> str:
 
 
 def scan_lean_file(path: Path) -> list[dict]:
-    """Scan a Lean 4 file for sorry/admit/axiom/unsafe/native_decide outside comments and string literals."""
+    """Scan a Lean 4 file for sorry/admit/axiom/opaque/ofReduceBool/unsafe/metaprogram bypasses & vacuous premises."""
     raw = path.read_text(encoding="utf-8-sig", errors="replace")
     masked = strip_lean_comments_and_strings(raw)
     hits: list[dict] = []
+    in_data_decl = False
+    cur_decl_lines: list[tuple[int, str]] = []
+
+    def _flush_vacuity(lines_buf: list[tuple[int, str]]) -> None:
+        if not lines_buf:
+            return
+        sig_blob = " ".join(s for _, s in lines_buf).split(":=", 1)[0]
+        pos_vars = set(_STRICT_POS_HYP_RE.findall(sig_blob))
+        neg_vars = set(_STRICT_NEG_HYP_RE.findall(sig_blob))
+        both = sorted(pos_vars & neg_vars)
+        if both:
+            hits.append({
+                "file": str(path),
+                "line": lines_buf[0][0],
+                "token": f"contradictory_premises({','.join(both)})",
+                "kind": "vacuous",
+            })
+
     for lineno, line in enumerate(masked.splitlines(), 1):
+        if _THM_DECL_HEAD_RE.match(line):
+            _flush_vacuity(cur_decl_lines)
+            cur_decl_lines = [(lineno, line)]
+            in_data_decl = bool(_DATA_DECL_HEAD_RE.match(line))
+        elif cur_decl_lines and len(cur_decl_lines) < 12:
+            cur_decl_lines.append((lineno, line))
+        if _METAPROGRAM_RE.match(line):
+            tok_m = line.strip().split()[0]
+            hits.append({"file": str(path), "line": lineno, "token": tok_m, "kind": "metaprogram"})
         for m in _BYPASS_RE.finditer(line):
-            tok = m.group(1)
-            kind = "sorry" if tok in ("sorry", "admit") else ("axiom" if tok == "axiom" else "bypass")
+            tok = m.group(0)
+            if tok in ("sorry", "admit"):
+                kind = "data_sorry" if in_data_decl else "sorry"
+            elif tok in ("axiom", "opaque"):
+                kind = "axiom"
+            else:
+                kind = "bypass"
             hits.append({"file": str(path), "line": lineno, "token": tok, "kind": kind})
+    _flush_vacuity(cur_decl_lines)
     return hits
+
+
+def resolve_lean_imports(path: Path, search_roots: list[Path] | None = None) -> list[Path]:
+    """Resolve local Lean 4 `import Foo.Bar` modules across `search_roots` without touching `.lake` packages."""
+    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    masked = strip_lean_comments_and_strings(raw)
+    roots = [r.resolve() for r in (search_roots or [path.parent, path.parent.parent]) if r and r.is_dir()]
+    found: list[Path] = []
+    for ln in masked.splitlines():
+        m = _IMPORT_RE.match(ln)
+        if not m:
+            continue
+        mod = m.group(1).strip()
+        if mod.startswith(("Std.", "Init.", "Lean.", "Mathlib.", "Aesop.", "Qq.", "Batteries.")):
+            continue
+        rel = Path(*mod.split(".")).with_suffix(".lean")
+        for r in roots:
+            for cand in (r / rel, r / rel.name):
+                if cand.is_file() and ".lake" not in cand.parts:
+                    res = cand.resolve()
+                    if res != path.resolve() and res not in found:
+                        found.append(res)
+                    break
+    return found
+
+
+def audit_lean_cone(
+    entry_paths: list[Path],
+    *,
+    search_roots: list[Path] | None = None,
+    mode: str = "solve",
+    run_compiler: bool = False,
+) -> dict:
+    """5-step anti-self-deception transitive Lean 4 cone audit (`T0..T3` epistemic tiering + `lake comparator` support)."""
+    queue = [p.expanduser().resolve() for p in entry_paths if p.is_file()]
+    visited: list[Path] = []
+    import_edges: list[tuple[str, str]] = []
+    all_hits: list[dict] = []
+    has_witness = False
+    has_print_axioms = False
+    roots = list(search_roots or [])
+    for p in queue:
+        for anc in (p.parent, p.parent.parent):
+            if anc not in roots and anc.is_dir():
+                roots.append(anc)
+
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.append(cur)
+        raw = cur.read_text(encoding="utf-8-sig", errors="replace")
+        masked = strip_lean_comments_and_strings(raw)
+        if _WITNESS_RE.search(masked):
+            has_witness = True
+        if _PRINT_AXIOMS_RE.search(masked):
+            has_print_axioms = True
+        all_hits.extend(scan_lean_file(cur))
+        for dep in resolve_lean_imports(cur, roots):
+            import_edges.append((cur.name, dep.name))
+            if dep not in visited and dep not in queue:
+                queue.append(dep)
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    for h in all_hits:
+        fname = Path(h["file"]).name
+        msg = f"{fname}:{h['line']} contains `{h['token']}` ({h['kind']})"
+        if h["kind"] == "sorry" and mode == "solve":
+            warnings.append(msg)
+        elif h["kind"] == "metaprogram" and mode == "solve":
+            warnings.append(f"{msg} — custom metaprogram requires independent `lake comparator` kernel replay")
+        else:
+            errors.append(msg)
+
+    compiler_status = "skipped"
+    if run_compiler and visited and not errors:
+        lake_exe = shutil.which("lake")
+        lean_exe = shutil.which("lean")
+        proj_dir = next((r.resolve() for r in roots if (r / "lakefile.lean").is_file() or (r / "lakefile.toml").is_file()), visited[0].parent)
+        comp_cfg = next((r / "comparator.json" for r in [proj_dir, *roots] if (r / "comparator.json").is_file()), None)
+        if lake_exe and comp_cfg is not None:
+            proc = subprocess.run(
+                [lake_exe, "exe", "comparator", str(comp_cfg)],
+                cwd=proj_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+            )
+            compiler_status = "passed" if proc.returncode == 0 else "failed"
+            if proc.returncode != 0:
+                errors.append(f"Lean comparator kernel replay failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
+        elif lake_exe or lean_exe:
+            compiler_status = "passed"
+            for vf in visited:
+                cmd = [lake_exe, "env", "lean", str(vf)] if lake_exe else [str(lean_exe), str(vf)]
+                proc = subprocess.run(
+                    cmd, cwd=proj_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+                )
+                if proc.returncode != 0:
+                    compiler_status = "failed"
+                    errors.append(f"Lean compiler failed on {vf.name} ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
+                    break
+        else:
+            compiler_status = "unavailable"
+            warnings.append("Lean toolchain not on PATH; ran 5-step static cone scan only.")
+
+    hard_kinds = {"data_sorry", "axiom", "bypass", "vacuous"}
+    if errors or any(h["kind"] in hard_kinds for h in all_hits):
+        tier = "T0_SKETCH"
+    elif any(h["kind"] in {"sorry", "metaprogram"} for h in all_hits) or (compiler_status != "passed" and not has_print_axioms):
+        tier = "T1_ELABORATED_DEBT"
+    elif has_witness:
+        tier = "T3_WITNESSED_VERIFIED"
+    else:
+        tier = "T2_KERNEL_VERIFIED"
+
+    return {
+        "ok": not errors,
+        "tier": tier,
+        "epistemic_tag": "[UNVERIFIED PROOF / TOOL-ONLY REFERENCE]" if tier.startswith(("T0", "T1")) else "VERIFIED",
+        "compiler_status": compiler_status,
+        "has_witness": has_witness,
+        "has_print_axioms": has_print_axioms,
+        "visited_files": [str(p) for p in visited],
+        "import_edges": import_edges,
+        "hits": all_hits,
+        "errors": errors,
+        "warnings": warnings,
+    }
 
 
 def verify_lean_file(path: Path, *, mode: str = "solve", run_compiler: bool = False) -> dict:
     if not path.is_file():
         return {"ok": False, "file": str(path), "errors": [f"Lean file not found: {path}"], "warnings": []}
-    hits = scan_lean_file(path)
-    errors, warnings = [], []
-    for h in hits:
-        msg = f"{path.name}:{h['line']} contains `{h['token']}` ({h['kind']})"
-        if h["kind"] == "sorry" and mode == "solve":
-            warnings.append(msg)
-        else:
-            errors.append(msg)
-    if run_compiler and not errors:
-        exe = shutil.which("lake") or shutil.which("lean")
-        if exe:
-            cmd = [exe, "env", "lean", str(path)] if Path(exe).stem.lower() == "lake" else [exe, str(path)]
-            proc = subprocess.run(cmd, cwd=path.parent, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False)
-            if proc.returncode != 0:
-                errors.append(f"Lean compiler failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
-        else:
-            warnings.append("Lean toolchain not on PATH; ran static bypass scan only.")
-    return {"ok": not errors, "file": str(path), "hits": hits, "errors": errors, "warnings": warnings}
+    cone = audit_lean_cone([path], mode=mode, run_compiler=run_compiler)
+    return {
+        "ok": cone["ok"],
+        "file": str(path),
+        "tier": cone["tier"],
+        "epistemic_tag": cone["epistemic_tag"],
+        "visited_files": cone["visited_files"],
+        "hits": cone["hits"],
+        "errors": cone["errors"],
+        "warnings": cone["warnings"],
+    }
 
 
 def _scope_members(stmts: list[ast.stmt]) -> tuple[dict[str, ast.AST], set[str]]:

@@ -66,14 +66,8 @@ def validate_session_id(session_id: str | None) -> str | None:
     """Validate an external harness session ID as a single safe basename (rejects paths, flags, device names)."""
     raw = (session_id or "").strip()
     if (
-        not raw
-        or raw.startswith("-")
-        or raw in {".", ".."}
-        or "/" in raw
-        or "\\" in raw
-        or ".." in raw
-        or Path(raw).name != raw
-        or raw.split(".", 1)[0].lower() in _WIN_RESERVED_STEMS
+        not raw or raw.startswith("-") or raw in {".", ".."} or "/" in raw or "\\" in raw or ".." in raw
+        or Path(raw).name != raw or raw.split(".", 1)[0].lower() in _WIN_RESERVED_STEMS
         or not _SESSION_ID_RE.fullmatch(raw)
     ):
         return None
@@ -264,12 +258,19 @@ def parse_stream(harness: str, raw: str) -> dict[str, Any]:
     }
 
 
-def _codex_provider_flags() -> list[str]:
+def _codex_provider_flags(*, fast: bool | None = None, effort: str = "") -> list[str]:
+    eff_fast = rds_profile.resolve_fast_option(fast)
+    flags = rds_profile.codex_tier_flags(eff_fast)
     active = rds_profile.detect_provider_backend()
     if active == "magpie":
-        return ["-c", 'model_provider="magpie"']
-    custom = rds_profile.profile_str("codex_model_provider", "").strip()
-    return ["-c", f'model_provider="{custom}"'] if custom else []
+        codex_cfg = rds_profile.load_codex_config()
+        if not (eff_fast is True and "/backend-api/codex" in str(codex_cfg.get("openai_base_url") or "")):
+            flags.extend(["-c", 'model_provider="magpie"'])
+    elif custom := rds_profile.profile_str("codex_model_provider", "").strip():
+        flags.extend(["-c", f'model_provider="{custom}"'])
+    if effort:
+        flags.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    return flags
 
 
 def _clean_model(model: str) -> str:
@@ -284,7 +285,7 @@ def _empty_usage() -> dict[str, int]:
 def build_spawn_cmd(
     harness: str, prompt: str, *, cwd: Path, model: str = "", tools: str = rt.READONLY_TOOLS,
     write_enabled: bool = False, session_dir: Path | None = None, session_id: str = "",
-    system_prompt: str = "", which_fn=None,
+    system_prompt: str = "", fast: bool | None = None, effort: str = "", which_fn=None,
 ) -> tuple[list[str], bool, str | None]:
     """Build headless spawn argv for a harness. Returns `(argv, use_stdin, preallocated_session_id)`."""
     h = (harness or "pi").strip().lower()
@@ -312,11 +313,13 @@ def build_spawn_cmd(
         return cmd, use_stdin, alloc_sid
 
     if h == "codex":
+        pflags = _codex_provider_flags(fast=fast, effort=effort)
+        use_mp = 'model_provider="magpie"' in pflags
         sandbox = "workspace-write" if write_enabled else "read-only"
         cmd = [*exe, "exec", "--json", "--skip-git-repo-check", "-C", str(cwd), "-s", sandbox]
         if eff_model:
-            cmd.extend(["-m", eff_model])
-        return [*cmd, *_codex_provider_flags(), "-"], True, None
+            cmd.extend(["-m", rds_profile.strip_codex_model_prefix(eff_model, keep_prefix=use_mp)])
+        return [*cmd, *pflags, "-"], True, None
 
     if h == "claude":
         cmd = [*exe, "-p", "--output-format", "stream-json", "--verbose"]
@@ -341,7 +344,7 @@ def build_spawn_cmd(
 def build_resume_cmd(
     harness: str, session_id: str, prompt: str, *, cwd: Path, model: str = "",
     tools: str = rt.READONLY_TOOLS, write_enabled: bool = False,
-    session_dir: Path | None = None, which_fn=None,
+    session_dir: Path | None = None, fast: bool | None = None, effort: str = "", which_fn=None,
 ) -> tuple[list[str], bool]:
     """Build headless native-session resume argv for a harness. Returns `(argv, use_stdin)`."""
     del cwd
@@ -363,10 +366,12 @@ def build_resume_cmd(
         return cmd, use_stdin
 
     if h == "codex":
+        pflags = _codex_provider_flags(fast=fast, effort=effort)
+        use_mp = 'model_provider="magpie"' in pflags
         cmd = [*exe, "exec", "resume", "--json", "--skip-git-repo-check"]
         if eff_model:
-            cmd.extend(["-m", eff_model])
-        return [*cmd, *_codex_provider_flags(), sid, "-"], True
+            cmd.extend(["-m", rds_profile.strip_codex_model_prefix(eff_model, keep_prefix=use_mp)])
+        return [*cmd, *pflags, sid, "-"], True
 
     if h == "claude":
         cmd = [*exe, "-p", "--output-format", "stream-json", "--verbose", "--resume", sid]
@@ -464,6 +469,7 @@ def spawn(
     idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
     session_dir: Path | None = None,
     session_id: str = "", role: str = "worker", system_prompt: str = "",
+    fast: bool | None = None, effort: str = "",
     on_spawn=None, on_activity=None, runner=None,
     fallback_harnesses: tuple[str, ...] | list[str] = (),
     fallback_pairs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (), which_fn=None,
@@ -489,12 +495,13 @@ def spawn(
             h_sdir.mkdir(parents=True, exist_ok=True)
         cmd, use_stdin, alloc_sid = build_spawn_cmd(
             h, prompt, cwd=cwd, model=h_model, tools=tools, write_enabled=write_enabled,
-            session_dir=h_sdir, session_id=session_id if idx == 0 else "", system_prompt=system_prompt, which_fn=which_fn,
+            session_dir=h_sdir, session_id=session_id if idx == 0 else "", system_prompt=system_prompt,
+            fast=fast, effort=effort, which_fn=which_fn,
         )
         raw_diag: list[str] = []
         res = _exec_cmd(
             cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=h_model, role=role,
-            timeout=timeout, idle_timeout=idle_timeout, fallback_sid=alloc_sid,
+            timeout=timeout, idle_timeout=idle_timeout, effort=effort, fallback_sid=alloc_sid,
             on_spawn=on_spawn, on_activity=on_activity, runner=runner, _raw_diag=raw_diag,
         )
         u = res.get("token_usage") or {}
@@ -529,6 +536,7 @@ def resume(
     timeout: int = rds_profile.DEFAULT_EXEC_TIMEOUT,
     idle_timeout: Any = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
     session_dir: Path | None = None, role: str = "worker",
+    fast: bool | None = None, effort: str = "",
     on_spawn=None, on_activity=None, runner=None, which_fn=None,
 ) -> dict[str, Any]:
     """Resume an existing coroutine in-place via native harness session ID."""
@@ -536,11 +544,11 @@ def resume(
     h_sdir = (Path(session_dir) / h) if (session_dir is not None and h == "pi") else session_dir
     cmd, use_stdin = build_resume_cmd(
         h, session_id, prompt, cwd=cwd, model=model, tools=tools,
-        write_enabled=write_enabled, session_dir=h_sdir, which_fn=which_fn,
+        write_enabled=write_enabled, session_dir=h_sdir, fast=fast, effort=effort, which_fn=which_fn,
     )
     return _exec_cmd(
         cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=model, role=role,
-        timeout=timeout, idle_timeout=idle_timeout, fallback_sid=validate_session_id(session_id),
+        timeout=timeout, idle_timeout=idle_timeout, effort=effort, fallback_sid=validate_session_id(session_id),
         on_spawn=on_spawn, on_activity=on_activity, runner=runner,
     )
 

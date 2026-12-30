@@ -33,17 +33,9 @@ _CLI_PROFILE: str | None = None
 POINTER_FILE = Path.home() / ".config" / "rds" / "profile_path"
 LOCAL_OVERRIDES_FILE = POINTER_FILE.with_name("local_overrides.json")
 ROLE_ALIASES = frozenset({
-    "engineering-worker",
-    "independent-reviewer",
-    "editorial-reviewer",
-    "editorial-worker",
-    "typeset-worker",
-    "cross-family-reviewer",
-    "frontier-worker",
-    "research-worker",
-    "pi-worker",
-    "lead",
-    "monitor",
+    "engineering-worker", "independent-reviewer", "editorial-reviewer", "editorial-worker",
+    "typeset-worker", "cross-family-reviewer", "frontier-worker", "research-worker",
+    "pi-worker", "lead", "monitor",
 })
 VALID_BACKENDS = ("auto", "magpie", "codex", "claude", "openai-http")
 
@@ -500,7 +492,9 @@ def detect_provider_backend(*, home: Path | None = None) -> str:
             return candidate
     codex_cfg = load_codex_config(home)
     providers = codex_cfg.get("model_providers")
-    if codex_cfg.get("model_provider") == "magpie" or (isinstance(providers, dict) and "magpie" in providers):
+    if codex_cfg.get("model_provider") == "magpie" or (
+        not str(codex_cfg.get("openai_base_url") or "").strip() and isinstance(providers, dict) and "magpie" in providers
+    ):
         return "magpie"
     if home is None and ("PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules):
         return "codex"
@@ -521,28 +515,37 @@ def is_codex_model(model: str) -> bool:
 _has_pi_cli, _is_pi_cmd = rds_exec.has_pi_cli, rds_exec.is_pi_cmd
 
 
+def resolve_fast_option(fast: bool | None = None, *, profile: dict[str, Any] | None = None) -> bool | None:
+    if fast is not None:
+        return bool(fast)
+    prof = profile if isinstance(profile, dict) else load_profile()
+    return bool(prof["codex_fast_mode"]) if isinstance(prof, dict) and isinstance(prof.get("codex_fast_mode"), bool) else None
+
+
+codex_tier_flags, strip_codex_model_prefix = rds_exec.codex_tier_flags, rds_exec.strip_codex_model_prefix
+
+
 def build_codex_exec_cmd(
     *, cwd: Path, model: str, effort: str = "", sandbox: str = "read-only", out_file: Path,
-    ephemeral: bool = True, backend: str | None = None, pure_reasoning: bool = False, which_fn=None,
+    ephemeral: bool = True, backend: str | None = None, pure_reasoning: bool = False,
+    fast: bool | None = None, which_fn=None,
 ) -> list[str]:
     """Build a portable CLI command list: `codex` for Codex models, `pi` for non-Codex models."""
     active = backend or detect_provider_backend()
     eff_model = (model or "").strip()
     chosen = eff_model if (eff_model and not is_unmapped_role(eff_model)) else profile_str("default_model", "").strip()
     if active == "claude":
-        cmd = [*claude_executable(), "-p", "--output-format", "text"]
-        if chosen:
-            cmd += ["--model", chosen]
-        if sandbox == "read-only":
-            return [*cmd, "--tools", "" if pure_reasoning else "Read,Grep,Glob"]
-        return [*cmd, "--permission-mode", "acceptEdits"]
+        cmd = [*claude_executable(), "-p", "--output-format", "text", *(["--model", chosen] if chosen else [])]
+        return [*cmd, "--tools", "" if pure_reasoning else "Read,Grep,Glob"] if sandbox == "read-only" else [*cmd, "--permission-mode", "acceptEdits"]
     if active != "openai-http" and chosen and not is_codex_model(chosen) and _has_pi_cli(which_fn=which_fn):
         pi_exe = [str((which_fn or shutil.which)("pi") or "pi")] if which_fn is not None else pi_executable()
         return rds_exec.build_pi_exec_cmd(pi_exe, model=chosen, sandbox=sandbox, pure_reasoning=pure_reasoning)
-    cmd = [*codex_executable(), "exec", *(["--ephemeral"] if ephemeral else []), "--skip-git-repo-check", "-C", str(cwd)]
+    eff_fast = resolve_fast_option(fast)
+    use_magpie = active == "magpie" and not (eff_fast is True and "/backend-api/codex" in str(load_codex_config().get("openai_base_url") or ""))
+    cmd = [*codex_executable(), "exec", *(["--ephemeral"] if ephemeral else []), "--skip-git-repo-check", "-C", str(cwd), *codex_tier_flags(eff_fast)]
     if chosen:
-        cmd += ["-m", chosen]
-    if active == "magpie":
+        cmd += ["-m", strip_codex_model_prefix(chosen, keep_prefix=use_magpie)]
+    if use_magpie:
         cmd += ["-c", 'model_provider="magpie"']
     elif custom_prov := profile_str("codex_model_provider", "").strip():
         cmd += ["-c", f'model_provider="{custom_prov}"']

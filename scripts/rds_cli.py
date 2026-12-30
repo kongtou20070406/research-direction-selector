@@ -27,15 +27,16 @@ import rds_workspace  # noqa: E402
 USAGE = """Usage: rds <command> [args...]
 
 Core 6 Verbs (Obelisk-style low-friction entry; start here):
-  status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/program/stall/frontier & next step
+  status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/program/stall/paper NEXT & next step
   frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
-  ask / swarm                         Worker (`rds ask`) or multi-harness swarm (`rds swarm`)
-  verify [target] [flags]             One-shot deterministic audit (program, manuscript, PDF readability, --code)
+  ask / swarm [--fast]                Worker (`rds ask`) or multi-harness swarm (`rds swarm`)
+  verify [target] [flags]             One-shot deterministic audit (program, PaperBasis, manuscript, PDF, --code)
   review [target] [flags]             Blind review (`--mode pitch|outline|reader|review|freeze|closeread|advisor|code-audit|method-audit|theory-audit`, `--compare`)
   ops <subcmd> [args...]              Grouped infra/ops entry (`update`, `install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
-  Paper    : paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset | fig | bib | behavior | cadence | bilingual | revision-pdf | plain
+  Paper    : paper | paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset
+             fig | bib | behavior | cadence | bilingual | revision-pdf | plain
   Research : program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
   Infra    : update | colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
 """
@@ -353,6 +354,7 @@ def _cmd_ops(rest: list[str]) -> int:
 
 _ROUTES: dict[str, tuple] = {
     "status": ("script", "rds_status", "main", (), None),
+    "paper": ("script", "rds_paper_cockpit", "main", (), None),
     "frontier": ("script", "rds_frontier", "main_frontier", (), None),
     "ask": ("fn", _cmd_ask),
     "swarm": ("script", "rds_swarm", "main", (), None),

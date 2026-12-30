@@ -180,12 +180,15 @@ REVIEW_RUBRIC = (
 )
 
 REVIEW_ROUTING = (
-    "Issue routing & anti-patchwork rule: Route each issue to the cleanest structural fix "
+    "Issue routing & anti-edge-erosion rule: Route each issue to the cleanest structural fix "
     "(`method` | `novelty` | `exposition` | `code-audit` | `research`). "
-    "When multiple blockers or a half-dead scaffold threaten the main spine, prefer `amputate-reframe` "
-    "(cut dead scaffolding & rebuild around the strongest verified insight) or 1 high-ROI discriminating probe over "
-    "stacking local `narrow` caveats; if the method relies on ad-hoc switches or unresolved cross-environment reversals, "
-    "escalate (`rollback_to_tier1` / `rollback_to_tier2`) instead of patching prose.\n"
+    "NEVER instruct authors to stuff technical regularity constants (`for fixed positive (W,A,B)`), Lipschitz/measurability "
+    "boilerplate, or defensive caveats into the Abstract, Section 1, or main Theorem headline, and NEVER demand renaming the "
+    "conclusion into an apology `Scope Boundaries` list (route regularity bounds to `Standing Setup` or a trailing `Remark`/`Appendix`, "
+    "keep sharp separations as standalone single-claim propositions rather than `(3)(b)(iii)` sub-items, and close with "
+    "`Concluding Remarks and Open Problems`). When a mathematical or experimental boundary forces clunky qualifiers, prefer "
+    "elevating the proof/method (e.g. a 4-line identity in `method_upgrade_ideas`, `amputate-reframe`, or 1 discriminating probe) "
+    "over local `narrow` hedging; if the method relies on ad-hoc switches, escalate (`rollback_to_tier1` / `rollback_to_tier2`).\n"
 )
 
 _RAW_VENUE_PROFILES: tuple[tuple[tuple[str, ...], str, str, str], ...] = (

@@ -52,6 +52,8 @@ def swarm_init(
     max_depth: int = 3,
     token_budget: int = 0,
     global_token_budget: int = 0,
+    fast: bool | None = None,
+    effort: str = "",
     timeout_sec: int = 300,
     verify_cmd: str = "",
     request_id: str = "",
@@ -94,11 +96,12 @@ def swarm_init(
         conn.execute(
             "INSERT INTO swarms (swarm_id, title, project_root, base_ref, workspace_root, default_model, default_harness, "
             "default_workspace_mode, max_parallel, max_workers, default_max_depth, default_token_budget, global_token_budget, "
-            "timeout_sec, verify_cmd, status, revision, request_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)",
+            "default_fast, default_effort, timeout_sec, verify_cmd, status, revision, request_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)",
             (
                 sid, title_s, str(root), eff_ref, str(ws_root), eff_model, eff_harness, workspace_mode,
                 int(max_parallel), int(max_workers), int(max_depth), int(token_budget), int(global_token_budget),
+                (None if fast is None else int(bool(fast))), (effort or "").strip(),
                 int(timeout_sec), (verify_cmd or "").strip() or None, req, now, now,
             ),
         )
@@ -138,6 +141,8 @@ def swarm_add(
     max_depth: int | None = None,
     suspend: bool = False,
     auto_rework: int = 0,
+    fast: bool | None = None,
+    effort: str = "",
     timeout_sec: int | None = None,
     request_id: str = "",
     project_root: str | Path | None = None,
@@ -266,6 +271,8 @@ def swarm_add(
             eff_model = explicit_m or sw_def_m
         eff_vcmd = (verify_cmd or "").strip() or sw.get("verify_cmd")
         eff_to = int(timeout_sec) if timeout_sec is not None else int(sw["timeout_sec"])
+        eff_fast_db = sw.get("default_fast") if fast is None else int(bool(fast))
+        eff_effort = (effort or "").strip() or str(sw.get("default_effort") or "")
         norm_refs = rt.normalize_context_refs(context_refs or [])
         now = time.time()
         ws_root = Path(sw["workspace_root"])
@@ -283,14 +290,14 @@ def swarm_add(
             conn.execute(
                 "INSERT INTO workers (swarm_id, worker_name, wave, parent_workers, parent_call_id, depth, max_depth, "
                 "state, harness, workspace_mode, workdir, branch, model, brief, context_refs_json, "
-                "token_budget, auto_rework_max, suspend_on_finish, request_id, launch_id, write_enabled, verify_cmd, timeout_sec, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "token_budget, auto_rework_max, suspend_on_finish, fast_mode, effort, request_id, launch_id, write_enabled, verify_cmd, timeout_sec, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     swarm_id, wname, wave, json.dumps(parents_in, ensure_ascii=False),
                     parents_in[0] if len(parents_in) == 1 else None, depth, eff_max_depth,
                     eff_harness, eff_mode, str(workdir), branch, eff_model, wbrief,
                     json.dumps(w_refs, ensure_ascii=False), eff_budget, max(0, int(auto_rework)),
-                    int(bool(suspend)), w_req, lid, int(bool(write)), eff_vcmd, eff_to, now, now,
+                    int(bool(suspend)), eff_fast_db, eff_effort, w_req, lid, int(bool(write)), eff_vcmd, eff_to, now, now,
                 ),
             )
             store.record_board_post(

@@ -78,6 +78,7 @@ SKILL_TOTAL_LOC_CAPS: dict[str, int] = {
     "latex-typeset": 1_000,
     "research-lead": 900,
 }
+RESEARCH_GATE_LOC_CAP = 6_800
 _BINARY_ASSET_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".pyc", ".zip", ".gz"}
 
 _SPEC = importlib.util.spec_from_file_location("check_routes", ROOT / "scripts" / "check_routes.py")

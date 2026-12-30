@@ -1,6 +1,6 @@
 # Method-First Story, Scope Blueprint & Structural Alignment
 
-On-demand guide for manuscripts presenting a concrete method (architecture, operator, loss, or training signal). Establishes the Stage 0 Scope Blueprint and single-thread narrative discipline prior to LaTeX drafting.
+On-demand guide for manuscripts presenting a concrete method (architecture, operator, loss, or training signal). Establishes the Stage 0 Scope Blueprint and single-thread narrative discipline prior to LaTeX drafting (pair with [storytelling-playbook.md](storytelling-playbook.md) for `ABT` opening foils, single running examples, and 3-minute skim spines).
 
 ## 1. Archetype Precedence
 

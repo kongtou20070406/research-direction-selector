@@ -169,6 +169,8 @@ def swarm_call(
     max_depth: int | None = None,
     verify_cmd: str = "",
     auto_rework: int = 0,
+    fast: bool | None = None,
+    effort: str = "",
     timeout_sec: int | None = None,
     request_id: str = "",
     project_root: str | Path | None = None,
@@ -302,6 +304,8 @@ def swarm_call(
         eff_model = explicit_m or ("" if eff_harness == "auto" else sw_def_m)
         eff_vcmd = (verify_cmd or "").strip() or sw.get("verify_cmd")
         eff_to = int(timeout_sec) if timeout_sec is not None else int(sw["timeout_sec"])
+        eff_fast_db = (prow.get("fast_mode") if prow.get("fast_mode") is not None else sw.get("default_fast")) if fast is None else int(bool(fast))
+        eff_effort = (effort or "").strip() or str(prow.get("effort") or sw.get("default_effort") or "")
         wave = int(prow["wave"]) + 1
         now = time.time()
         ws_root = Path(sw["workspace_root"])
@@ -323,12 +327,12 @@ def swarm_call(
         conn.execute(
             "INSERT INTO workers (swarm_id, worker_name, wave, parent_workers, parent_call_id, depth, max_depth, "
             "state, harness, workspace_mode, workdir, branch, model, brief, context_refs_json, "
-            "token_budget, auto_rework_max, suspend_on_finish, request_id, launch_id, write_enabled, verify_cmd, timeout_sec, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "token_budget, auto_rework_max, suspend_on_finish, fast_mode, effort, request_id, launch_id, write_enabled, verify_cmd, timeout_sec, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 swarm_id, child_name, wave, json.dumps([parent_name], ensure_ascii=False), parent_name, child_depth, eff_max_depth,
                 eff_harness, eff_mode, str(workdir), branch, eff_model, brief_s, json.dumps(merged_refs, ensure_ascii=False),
-                eff_budget, max(0, int(auto_rework)), int(bool(suspend)), req or None, lid, int(bool(write)), eff_vcmd, eff_to, now, now,
+                eff_budget, max(0, int(auto_rework)), int(bool(suspend)), eff_fast_db, eff_effort, req or None, lid, int(bool(write)), eff_vcmd, eff_to, now, now,
             ),
         )
         store.bump_revision(conn, swarm_id, now=now)
@@ -361,6 +365,8 @@ def swarm_resume(
     write: bool | None = None,
     verify_cmd: str = "",
     auto_rework: int | None = None,
+    fast: bool | None = None,
+    effort: str = "",
     timeout_sec: int | None = None,
     request_id: str = "",
     project_root: str | Path | None = None,
@@ -441,17 +447,19 @@ def swarm_resume(
         eff_vcmd = (verify_cmd or "").strip() or w.get("verify_cmd")
         eff_rework = int(w.get("auto_rework_max") or 0) if auto_rework is None else max(0, int(auto_rework))
         eff_to = int(timeout_sec) if timeout_sec is not None else w.get("timeout_sec")
+        eff_fast_db = w.get("fast_mode") if fast is None else int(bool(fast))
+        eff_effort = (effort or "").strip() or str(w.get("effort") or "")
         lid = store.new_launch_id()
         now = time.time()
 
         conn.execute(
             "UPDATE workers SET state = 'waiting', cancel_requested = 0, launch_id = ?, resume_count = resume_count + 1, "
             "pending_mentions = ?, context_refs_json = ?, write_enabled = ?, suspend_on_finish = ?, "
-            "verify_cmd = ?, auto_rework_max = ?, timeout_sec = ?, updated_at = ? "
+            "fast_mode = ?, effort = ?, verify_cmd = ?, auto_rework_max = ?, timeout_sec = ?, updated_at = ? "
             "WHERE swarm_id = ? AND worker_name = ?",
             (
                 lid, json.dumps(pend, ensure_ascii=False), json.dumps(merged_refs, ensure_ascii=False),
-                int(eff_write), eff_suspend, eff_vcmd, eff_rework, eff_to, now, swarm_id, wname,
+                int(eff_write), eff_suspend, eff_fast_db, eff_effort, eff_vcmd, eff_rework, eff_to, now, swarm_id, wname,
             ),
         )
         store.bump_revision(conn, swarm_id, now=now)

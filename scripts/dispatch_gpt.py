@@ -271,6 +271,7 @@ def dispatch_worker(
     prompt: str,
     model: str = "",
     effort: str = "high",
+    fast: bool | None = None,
     sandbox: str = "read-only",
     allow: list[str] | None = None,
     protect: list[str] | None = None,
@@ -450,7 +451,7 @@ def dispatch_worker(
             )
         cmd = rds_profile.build_codex_exec_cmd(
             cwd=run_cwd, model=eff_model, effort=effort, sandbox=sandbox, out_file=out_file,
-            ephemeral=True, backend=backend, pure_reasoning=isolate_no_browse,
+            ephemeral=True, backend=backend, pure_reasoning=isolate_no_browse, fast=fast,
         )
         win_kw = {"creationflags": rds_fs_util.WIN_NO_WINDOW} if os.name == "nt" else {}
         actual_model = eff_model
@@ -576,6 +577,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prompt", default="")
     ap.add_argument("--model", default="")
     ap.add_argument("--effort", default="high")
+    fast_grp = ap.add_mutually_exclusive_group()
+    fast_grp.add_argument("--fast", dest="fast", action="store_true", default=None, help="Enable Codex priority Fast Mode")
+    fast_grp.add_argument("--no-fast", dest="fast", action="store_false", default=None, help="Disable Codex priority Fast Mode")
     ap.add_argument("--sandbox", choices=("read-only", "workspace-write"), default="workspace-write")
     ap.add_argument("--allow", action="append", default=[])
     ap.add_argument("--protect", action="append", default=[])
@@ -603,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     eff_idle = rds_profile.rds_exec.UNSET_IDLE_TIMEOUT if args.idle_timeout is None else args.idle_timeout
     res = dispatch_worker(
         repo=args.repo, task_id=args.task_id, prompt=prompt, model=args.model, effort=args.effort,
+        fast=args.fast,
         sandbox=args.sandbox, allow=args.allow or None, protect=args.protect or None,
         context_files=args.context or None, pure_reasoning=bool(args.pure),
         per_file_cap=args.max_context_file_chars, total_cap=args.max_context_chars,

@@ -361,7 +361,7 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
     """One-shot external worker dispatch via `dispatch_gpt` (read-only default)."""
     if not rest or rest[0] in ("-h", "--help"):
         print(
-            'Usage: rds ask [--model M] [--effort E] [--pure] [--context f1,f2] '
+            'Usage: rds ask [--fast|--no-fast] [--model M] [--effort E] [--pure] [--context f1,f2] '
             '[--max-context-file-chars N] [--max-context-chars N] [--strict-context] '
             '[--write p1,p2] [--protect p1,p2] [--verify "cmd"] [--repo DIR] '
             '[--timeout SEC] [--allow-dirty] [--json] "<prompt>"'
@@ -379,7 +379,7 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
         "--repo": "repo", "--timeout": "timeout", "--idle-timeout": "idle_timeout",
         "--max-context-file-chars": "max_context_file_chars", "--max-context-chars": "max_context_chars",
     }
-    bool_flags = {"--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context"}
+    bool_flags = {"--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context", "--fast", "--no-fast"}
     retired_flags = {"--thread", "--async", "--purpose", "--handoff", "--max-turns"}
     list_flags = {"--write", "--protect", "--context"}
     all_flags = set(val_flags) | bool_flags | retired_flags | list_flags | {"--"}
@@ -433,6 +433,9 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
             prompt_parts.append(tok)
             i += 1
 
+    if "--fast" in bflags and "--no-fast" in bflags:
+        print("rds ask: --fast and --no-fast are mutually exclusive", file=sys.stderr)
+        return 2
     pure_mode = bool(bflags & {"--pure", "--no-browse"})
     if pure_mode and writes:
         print("rds ask: --pure cannot be combined with --write", file=sys.stderr)
@@ -463,6 +466,7 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
         bool_map = (
             (pure_mode, "--pure"), ("--strict-context" in bflags, "--strict-context"),
             ("--allow-dirty" in bflags, "--allow-dirty"), ("--json" in bflags, "--json"),
+            ("--fast" in bflags, "--fast"), ("--no-fast" in bflags, "--no-fast"),
         )
         for flag_on, flag_nm in bool_map:
             if flag_on:
@@ -615,6 +619,9 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         or (Path(ws["paper_dir"]) if ws.get("paper_dir") else None)
     )
     behavior_exp: dict[str, Any] | None = None
+    coverage_summary = cli._load_script("rds_paper_cockpit").integrate_verify_checks(
+        paper_target, root, checks_run, check_statuses, errors, warnings
+    )
     if paper_target and paper_target.is_dir() and any(paper_target.rglob("*.tex")):
         checks_run.extend(["paper_gate", "manuscript_formal"])
         pg_errs, pg_warns, _ = cli._load_skill("paper-write", "paper_gate").run_readonly_checks(
@@ -790,12 +797,15 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
     if not checks_run:
         errors.append("no applicable checks ran (missing program.json, .tex sources, or --code target)")
 
+    coverage_summary = cli._load_script("rds_paper_cockpit").finalize_coverage_summary(coverage_summary, check_statuses)
+
     payload = {
         "ok": not errors,
         "project_root": str(root),
         "paper_dir": str(paper_target) if paper_target else None,
         "checks_run": checks_run,
         "check_statuses": check_statuses,
+        "coverage_summary": coverage_summary,
         "errors": errors,
         "warnings": warnings,
         "behavior_experience": behavior_exp,

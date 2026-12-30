@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "research-direction-selector"
 version = "9.8.2"
-description = "Lightweight research operating system and deterministic verification gates for AI-assisted scientific inquiry."
+description = "Human-AI research co-creation tool system and 0-token deterministic verification gates for scientific inquiry."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

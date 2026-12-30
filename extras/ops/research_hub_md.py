@@ -813,12 +813,38 @@ def render_project_md(proj: dict[str, Any], payload: dict[str, Any], vault: Path
 
 
 def write_markdown_views(vault: Path, payload: dict[str, Any]) -> dict[str, str]:
-    """Write `hub_state.json` + global Obsidian Markdown indexes + pure-overwrite per-project `00-总览（先看这页）.md`."""
+    """Write `hub_state.json`, standalone `90-自动生成/` snapshots, and non-destructive co-owned root Obsidian indexes."""
+    import research_hub_slots as _slots
+
     vault = vault.resolve()
+    prev_state = load_hub_state(vault) or {}
+    prev_digests = prev_state.get("slot_digests") if isinstance(prev_state.get("slot_digests"), dict) else {}
+
+    ov_gen = render_global_overview_md(payload)
+    kb_gen = render_kb_index_md(payload)
+    auto_dir = vault / "90-自动生成"
+    auto_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write(auto_dir / OVERVIEW_MD, ov_gen)
+    _atomic_write(auto_dir / KB_INDEX_MD, kb_gen)
+
+    ov_bytes, ov_dig, ov_conf = _slots.merge_coowned_hub_markdown(
+        vault / OVERVIEW_MD, ov_gen, managed_slots=_slots.OVERVIEW_MANAGED_SLOTS, prev_digests=prev_digests.get("overview")
+    )
+    kb_bytes, kb_dig, kb_conf = _slots.merge_coowned_hub_markdown(
+        vault / KB_INDEX_MD, kb_gen, managed_slots=_slots.KB_INDEX_MANAGED_SLOTS, prev_digests=prev_digests.get("kb_index")
+    )
+    payload_with_slots = {**payload, "slot_digests": {"overview": ov_dig, "kb_index": kb_dig}, "slot_conflicts": ov_conf + kb_conf}
+    ov_path = vault / OVERVIEW_MD
+    kb_path = vault / KB_INDEX_MD
+    ov_path.parent.mkdir(parents=True, exist_ok=True)
+    ov_path.write_bytes(ov_bytes)
+    kb_path.write_bytes(kb_bytes)
     written = {
-        "state_json": str(write_hub_state(vault, payload)),
-        "overview_md": str(_atomic_write(vault / OVERVIEW_MD, render_global_overview_md(payload))),
-        "kb_index_md": str(_atomic_write(vault / KB_INDEX_MD, render_kb_index_md(payload))),
+        "state_json": str(write_hub_state(vault, payload_with_slots)),
+        "overview_md": str(ov_path),
+        "kb_index_md": str(kb_path),
+        "auto_overview_md": str(auto_dir / OVERVIEW_MD),
+        "auto_kb_index_md": str(auto_dir / KB_INDEX_MD),
     }
     programs, colab = payload.get("programs") or [], payload.get("colab") or {}
     for pr in (payload.get("projects") or []):

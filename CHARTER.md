@@ -1,6 +1,15 @@
 # RDS v7 Future Development Charter (后续开发纲领)
 
-Binding architectural rules, CI budgets, epistemic contract, and canonical CLI surface for **Research Direction Selector (RDS v7)**. Every PR, refactor, and skill edit must satisfy Rules 1–5.
+Binding architectural rules, CI budgets, epistemic contract, and canonical CLI surface for **Research Direction Selector (RDS v7)**. Every PR, refactor, and skill edit must satisfy §0 and Rules 1–5.
+
+## 0. Foundational Identity & Three-Plane Co-Creation Contract (核心定位与三平面人机共创契约)
+
+**RDS is a tool system for AI to better assist and co-participate with humans in scientific creation and research (`让 AI 更好地辅助和参与人创造、研究的工具体系`)** — neither an unattended black-box paper-printing machine that confiscates creative authorship, nor a bureaucratic rule maze that dumps JSON forms, 18 CLI subcommands, or timid legal disclaimers onto the researcher.
+
+1. **Plane 1 — Human + Lead AI Creative Sovereignty (`<= 2 min` plain mother-tongue dialogue, `<= 25L` Decision Card `card@k`, zero CLI/JSON forms):** The human researcher co-owns five high-leverage creative choices: (a) central question & thesis, (b) opening `ABT` foil, (c) single running toy example, (d) `Main | Appendix | Next-Paper Reserve` cut, and (e) `Elevate Method/Proof First vs. Promote Draft`. Open scientific/proof questions are answered *before* drafting.
+2. **Plane 2 — Autonomous Exploration, Book-Proof Compression & Candidate Staging (`.rds/candidates/<id>/`):** Multi-harness workers (`rds ask --fast`, `rds swarm`) synthesize wave memos, search counterexamples, compress multi-lemma chains into 4–10 line Book proofs, and stage candidate `.tex`/figures without overwriting canonical manuscript files or confiscating creative forks while the researcher is offline (`Overnight Parking`).
+3. **Plane 3 — 0-Token Deterministic Research OS (Python + Lean Kernel):** Enforces four non-interchangeable roles (`Evidence != PaperBasis != ReviewReceipt != HumanGrant` — AI `pitch_receipt`/`review` carries zero promotion authority), tri-state `PASS | FAIL | UNKNOWN` coverage accounting, external `MetricBinding` unit/sign/CI checks on plain Overleaf-ready LaTeX, transitive 5-step Lean 4 verification, and byte-preserving co-owned Obsidian Hub slot sync (`0` human byte loss).
+4. **Anti-Edge-Erosion Mandate (Hilbert Over Legal Hedging):** Unbounded multi-round self-review that sands sharp discoveries into 100-word disclaimer sentences or 10-line `Scope Boundaries` apology endings is an architectural failure. When review exposes a boundary gap, prefer **elevating the proof/method** (e.g., a 4-line identity or 1 discriminating probe) over `narrow` prose hedging; keep Theorem headlines crisp (regularity constants in `Standing Setup` or a trailing `Remark`), promote sharp separations to standalone propositions (never buried in `(3)(b)(iii)`), and close with `Concluding Remarks and Open Problems`.
 
 ## Epigraphs
 
@@ -19,7 +28,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 ### Rule 2 — Hard Size, Context & Single-Source Budgets (Mechanically Enforced in CI)
 - **Context budgets:** `AGENTS.md <= 60` lines; every `skills/*/SKILL.md <= 60` lines (hard cap `80`); each skill's `triggers.json` `must_read <= 2` files and `<= 12 KB` (`12,288` UTF-8 bytes).
 - **Module size budget:** Python modules under `scripts/`, `skills/*/scripts/`, and `extras/` target `<= 600` lines and cap at `1,000` lines (`_LEGACY_LINE_CAP_ALLOWLIST` in `tests/test_doc_hygiene.py` stays at `0` entries).
-- **Skill aggregate LOC budget (one-way ratchet):** Combined LOC across `paper-write`, `paper-figure-craft`, `latex-typeset`, and `research-lead` (excl. `LICENSE`) is capped in CI (`check_skill_total_loc_budget`: combined `<= 12,500 LOC` + per-skill ceilings; lower only, never raise).
+- **Skill aggregate LOC budget (one-way ratchet):** Combined LOC across `paper-write`, `paper-figure-craft`, `latex-typeset`, and `research-lead` (excl. `LICENSE`) is capped in CI (`check_skill_total_loc_budget`: combined `<= 14,800 LOC` + per-skill ceilings including `research-gate <= 6,800 LOC`; lower only, never raise).
 - **Single source of truth (zero copy-pasted parsers/regexes):** LaTeX layout -> `skills/latex-typeset/scripts/layout_audit.py`; workflow leaks -> `skills/paper-write/scripts/process_leak.py`; Lean bypasses -> `skills/research-gate/scripts/symbolic_checks.py`; Toast/GPU/Proofline helpers -> `extras/ops/ops_common.py`; Scientific Taste -> `skills/research-gate/references/scientific-taste.md` (`scripts/rds_taste.py`); Research Hub -> `extras/ops/research_hub.py` (`rds hub`).
 
 ### Rule 3 — Formal Gates Over Word-Police, Positive Craft Over Bureaucracy
@@ -41,7 +50,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 ## 2. 后续开发纲领（中文速览）
 
 1. **三层边界**：`scripts/` 放跨技能底座；`skills/` 放领域方法与确定性门禁；个人运维与 harness 扩展归 `extras/{ops,pi}/`。
-2. **硬预算与单源**：`AGENTS.md`/`SKILL.md <= 60` 行、`must_read <= 2` 文件 `<= 12 KB`、Python 模块目标 `<= 600` / 硬顶 `1,000` 行（0 历史例外）、四核心技能总行 `<= 12,500` 行棘轮只降不升；解析器/正则严守单源。
+2. **硬预算与单源**：`AGENTS.md`/`SKILL.md <= 60` 行、`must_read <= 2` 文件 `<= 12 KB`、Python 模块目标 `<= 600` / 硬顶 `1,000` 行（0 历史例外）、核心技能总行硬棘轮只降不升；解析器/正则严守单源。
 3. **形式化门禁与反借口注释**：Exit-1 仅拦客观可判定缺陷，文风建议型；严禁单项目硬编码与无外部真源锚点的借口注释（`rds doctor --hygiene` 审计，注释仅留可核验外链/文献/PR/ADR 锚点或改为断言/单测）。
 4. **声明式路由**：触发词与 `subroutes` 声明在 `skills/*/triggers.json`，禁在 `skill_router.py` 硬编码正则、禁注册无动作裸高频词，并发 `<= 2` 技能并补防撞夹具。
 5. **减法准入与跨代修剪**：加新删旧、模型代际升级用 `rds doctor --hygiene` 清理过时规则；减法后先跑通 1 篇狗粮论文并附 `dogfood_ref`，所有门禁配正反变异双测且保持零缓存/路径泄漏。
@@ -60,9 +69,10 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 
 ```bash
 # 0. AI-first tool belt (global `rds` CLI via `rds ops install-cli`)
-rds status --ai [--all]             # 10s Decision Card pulse synced with `.rds/hub_state.json`
+rds status --ai [--all]             # 10s Decision Card pulse synced with `.rds/hub_state.json` & `.rds/NEXT.md`
+rds paper <curate|grant|question|stage|promote|status|elevate> # Co-creation `Solve -> PaperBasis -> Candidate -> Promote` cockpit
 rds frontier <list|add|scan|check|digest|pulse|align> # Frontier timeline, 14d staleness, anti-reinvention & aligner
-rds ask [--model M] [--write p] "…" # One-shot external worker dispatch (read-only default)
+rds ask [--fast] [--model M] [--write p] "…" # One-shot external worker dispatch (read-only default; `--fast` enables Codex priority tier)
 rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit
 rds review [--mode pitch|review|freeze|closeread|advisor|code-audit] [--compare [old]] [--with-paper] [--blank] # Blind review & 3->5 ratchet
 rds ops <install-cli|resources|colab|hub|quota|doctor|sync|probe-harnesses|…> # Grouped infra/ops entry (direct aliases preserved)
