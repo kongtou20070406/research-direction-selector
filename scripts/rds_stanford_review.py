@@ -54,15 +54,11 @@ def _is_scope_reframe(item: dict[str, Any]) -> bool:
 
 def _classify_compute_roi(text: str, *, cheapest_fix: str = "") -> tuple[int, str]:
     cf = (cheapest_fix or "").strip().lower()
-    if cf in ("narrow", "reaggregate", "reword-definition", "check-table", "verify", "amputate-reframe"):
-        return (0, "Tier 0 · 0-compute / Table Check")
-    if _TRAIN_RUN_RE.search(text):
-        return (2, "Tier 2 · Training Run (check existing tables first)")
-    if _ZERO_TRAIN_PROBE_RE.search(text):
-        return (1, "Tier 1 · ~1-min Zero-Training Probe")
-    if cf == "experiment" or _EXPERIMENT_ACTION_RE.search(text):
-        return (2, "Tier 2 · Experiment / Control")
-    return (0, "Tier 0 · 0-compute / Scope")
+    if cf in ("reaggregate", "reword-definition", "check-table", "verify", "amputate-reframe"): return (0, "Tier 0 · 0-compute / Table Check")
+    if cf == "narrow": return (1, "Tier 0b · Scope/Remark Calibration (keep out of Abstract; prefer 5-min proof/control elevation first)")
+    if _TRAIN_RUN_RE.search(text): return (2, "Tier 2 · Training Run (check existing tables first)")
+    if _ZERO_TRAIN_PROBE_RE.search(text): return (1, "Tier 1 · ~1-min Zero-Training Probe")
+    return (2, "Tier 2 · Experiment / Control") if (cf == "experiment" or _EXPERIMENT_ACTION_RE.search(text)) else (0, "Tier 0 · 0-compute / Scope")
 
 
 def _atomic_spans(s: str) -> list[tuple[int, int, str]]:
@@ -273,6 +269,12 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
                 ev_gaps.append({"location": _clean(uc.get("location") or "Claim", 48), "issue": f"Claim `{cid or '?'}` ({uc.get('verdict')}/{uc.get('grounding')}): {prop}"})
                 human_decisions.append((0, f"[{cid or 'Claim'}] Confirm scope or supply missing evidence for: {prop}"))
     buried = list(dict.fromkeys(cb for r in reviews for ba in _as_list(r.get("buried_assets")) if (cb := _clean(ba, 340))))
+    for r in reviews:
+        for mu in _as_list(r.get("method_upgrade_ideas"))[:3]:
+            if isinstance(mu, dict) and (sug := _clean(mu.get("suggestion"), 260)):
+                kind_u = _clean(mu.get("kind") or "elevate_theory", 24)
+                cost_u = _clean(mu.get("cost") or "~5-15m", 24)
+                human_decisions.append((-2, f"[Elevate Science/Proof First ({kind_u} | {cost_u}) — Beat Disclaimer Hedging] {sug}"))
     for am in _as_list(triage.get("amplify_moves"))[:4]:
         if isinstance(am, dict) and (act_raw := str(am.get("action") or "").strip()):
             lev, act_clean = _clean(am.get("lever") or "framing", 20), _clean(act_raw, 340)

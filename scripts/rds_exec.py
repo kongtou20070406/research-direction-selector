@@ -444,3 +444,18 @@ def infer_failover_tier(model: str, sandbox: str, profile: dict[str, Any]) -> st
             if isinstance(cands, list) and model in cands:
                 return str(tier_name)
     return "review" if sandbox == "read-only" else "coding"
+
+
+def codex_tier_flags(fast: bool | None) -> list[str]:
+    if fast is True:
+        return ["--enable", "fast_mode", "-c", 'service_tier="priority"']
+    if fast is False:
+        return ["--disable", "fast_mode", "-c", 'service_tier="default"']
+    return []
+
+
+def strip_codex_model_prefix(model: str, *, keep_prefix: bool = False) -> str:
+    s = (model or "").strip()
+    if keep_prefix:
+        return s
+    return s.split("/", 1)[1] if s.lower().startswith(("codex/", "openai/")) and "/" in s else s

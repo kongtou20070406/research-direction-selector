@@ -148,6 +148,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             max_workers=int(p.get("max_workers", 32)), max_depth=int(p.get("max_depth", 3)),
             token_budget=int(p.get("token_budget", 0)),
             global_token_budget=int(p.get("global_token_budget", 0)),
+            fast=p.get("fast"), effort=str(p.get("effort") or ""),
             timeout_sec=int(p.get("timeout_sec", 300)),
             verify_cmd=str(p.get("verify_cmd") or ""), request_id=str(p.get("request_id") or ""), db_path=p.get("db_path"),
         )
@@ -160,6 +161,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             workspace_mode=str(p.get("workspace_mode") or ""), verify_cmd=str(p.get("verify_cmd") or ""),
             context_refs=p.get("context_refs"), token_budget=p.get("token_budget"), max_depth=p.get("max_depth"),
             suspend=bool(p.get("suspend", False)), auto_rework=int(p.get("auto_rework", 0)),
+            fast=p.get("fast"), effort=str(p.get("effort") or ""),
             timeout_sec=p.get("timeout_sec"), request_id=str(p.get("request_id") or ""),
             project_root=p.get("project_root"), db_path=p.get("db_path"),
         )
@@ -172,6 +174,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             verify_cmd=str(p.get("verify_cmd") or ""), context_refs=p.get("context_refs"),
             token_budget=p.get("token_budget"), max_depth=p.get("max_depth"),
             suspend=bool(p.get("suspend", False)), auto_rework=int(p.get("auto_rework", 0)),
+            fast=p.get("fast"), effort=str(p.get("effort") or ""),
             timeout_sec=p.get("timeout_sec"), request_id=str(p.get("request_id") or ""),
             project_root=p.get("project_root"), db_path=p.get("db_path"),
         )
@@ -183,6 +186,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             suspend=bool(p.get("suspend", True)), context_refs=p.get("context_refs"),
             token_budget=p.get("token_budget"), max_depth=p.get("max_depth"),
             verify_cmd=str(p.get("verify_cmd") or ""), auto_rework=int(p.get("auto_rework", 0)),
+            fast=p.get("fast"), effort=str(p.get("effort") or ""),
             timeout_sec=p.get("timeout_sec"), request_id=str(p.get("request_id") or ""),
             project_root=p.get("project_root"), db_path=p.get("db_path"),
         )
@@ -191,6 +195,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             sid, worker=str(p.get("worker") or ""), message=str(p.get("message") or ""),
             context_refs=p.get("context_refs"), suspend=p.get("suspend"), write=p.get("write"),
             verify_cmd=str(p.get("verify_cmd") or ""), auto_rework=p.get("auto_rework"),
+            fast=p.get("fast"), effort=str(p.get("effort") or ""),
             timeout_sec=p.get("timeout_sec"), request_id=str(p.get("request_id") or ""),
             project_root=p.get("project_root"), db_path=p.get("db_path"),
         )
@@ -249,6 +254,13 @@ def _add_common_db(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true")
 
 
+def _add_fast_effort(p: argparse.ArgumentParser) -> None:
+    fg = p.add_mutually_exclusive_group()
+    fg.add_argument("--fast", dest="fast", action="store_true", default=None, help="Enable Codex priority Fast Mode")
+    fg.add_argument("--no-fast", dest="fast", action="store_false", default=None, help="Disable Codex priority Fast Mode")
+    p.add_argument("--effort", default="", help="Reasoning effort override (low|medium|high|xhigh|ultra)")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="rds swarm", description="User-triggered RLM coroutine & multi-harness RDS Swarm coordinator.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -267,6 +279,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_i.add_argument("--timeout", type=int, default=300)
     p_i.add_argument("--verify-cmd", default="")
     p_i.add_argument("--request-id", default="")
+    _add_fast_effort(p_i)
     _add_common_db(p_i)
 
     for cname in ("add", "expand"):
@@ -292,6 +305,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("--auto-rework", type=int, default=0)
         p.add_argument("--timeout", type=int, default=None)
         p.add_argument("--request-id", default="")
+        _add_fast_effort(p)
         _add_common_db(p)
 
     p_cl = sub.add_parser("call")
@@ -311,6 +325,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--auto-rework", type=int, default=0)
     p_cl.add_argument("--timeout", type=int, default=None)
     p_cl.add_argument("--request-id", default="")
+    _add_fast_effort(p_cl)
     _add_common_db(p_cl)
 
     p_rs = sub.add_parser("resume")
@@ -326,6 +341,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rs.add_argument("--auto-rework", type=int, default=None)
     p_rs.add_argument("--timeout", type=int, default=None)
     p_rs.add_argument("--request-id", default="")
+    _add_fast_effort(p_rs)
     _add_common_db(p_rs)
 
     p_a2 = sub.add_parser("a2a")
@@ -453,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
                 title=args.title, project_root=args.project_root, model=args.model, harness=args.harness,
                 workspace_mode=args.workspace_mode, base_ref=args.base_ref, max_parallel=args.max_parallel,
                 max_workers=args.max_workers, max_depth=args.max_depth, token_budget=args.token_budget,
-                global_token_budget=args.global_token_budget,
+                global_token_budget=args.global_token_budget, fast=args.fast, effort=args.effort,
                 timeout_sec=args.timeout, verify_cmd=args.verify_cmd, request_id=args.request_id, db_path=args.db,
             )
         elif args.cmd in ("add", "expand"):
@@ -464,7 +480,8 @@ def main(argv: list[str] | None = None) -> int:
                 write=args.write, harness=args.harness, model=args.model, workspace_mode=args.workspace_mode,
                 verify_cmd=args.verify_cmd, context_refs=_parse_context_ref_cli(args.context_refs),
                 token_budget=args.token_budget, max_depth=args.max_depth, suspend=args.suspend,
-                auto_rework=args.auto_rework, timeout_sec=args.timeout, request_id=args.request_id,
+                auto_rework=args.auto_rework, fast=args.fast, effort=args.effort,
+                timeout_sec=args.timeout, request_id=args.request_id,
                 project_root=args.project_root, db_path=args.db,
             )
             if args.cmd == "expand":
@@ -476,7 +493,8 @@ def main(argv: list[str] | None = None) -> int:
                 harness=args.harness, model=args.model, workspace_mode=args.workspace_mode, write=args.write,
                 suspend=not args.no_suspend, context_refs=_parse_context_ref_cli(args.context_refs),
                 token_budget=args.token_budget, max_depth=args.max_depth, verify_cmd=args.verify_cmd,
-                auto_rework=args.auto_rework, timeout_sec=args.timeout, request_id=args.request_id,
+                auto_rework=args.auto_rework, fast=args.fast, effort=args.effort,
+                timeout_sec=args.timeout, request_id=args.request_id,
                 project_root=args.project_root, db_path=args.db,
             )
         elif args.cmd == "resume":
@@ -484,7 +502,8 @@ def main(argv: list[str] | None = None) -> int:
             res = svc.swarm_resume(
                 args.swarm_id, worker=w, message=args.message, context_refs=_parse_context_ref_cli(args.context_refs),
                 suspend=args.suspend_opt, write=args.write_opt, verify_cmd=args.verify_cmd,
-                auto_rework=args.auto_rework, timeout_sec=args.timeout, request_id=args.request_id,
+                auto_rework=args.auto_rework, fast=args.fast, effort=args.effort,
+                timeout_sec=args.timeout, request_id=args.request_id,
                 project_root=args.project_root, db_path=args.db,
             )
         elif args.cmd == "a2a":

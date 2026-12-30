@@ -266,13 +266,28 @@ def check_theory_and_symbols(
         if len(set(locs)) > 1 and sym not in _STD_LAYOUT_MACROS and sym not in allow_syms and sym.lstrip("\\") not in allow_syms:
             errors.append(f"Cross-file macro collision for {sym}: {', '.join(sorted(set(locs)))}")
     scanner = _load_lean_scanner()
-    for lp in (lean_paths or sorted(paper_dir.rglob("*.lean"))):
-        if not lp.is_file(): continue
-        if scanner is not None:
-            for h in scanner(lp):
-                if no_sorry or h.get("kind") != "sorry": errors.append(f"Lean {h.get('kind')} in {lp.name}:{h.get('line')}: {h.get('token')}")
-        elif no_sorry and re.search(r"\bsorry\b", lp.read_text(encoding="utf-8-sig", errors="replace")):
-            errors.append(f"Lean sorry in {lp.name}")
+    lean_entries = [lp for lp in (lean_paths or sorted(paper_dir.rglob("*.lean"))) if lp.is_file()]
+    if lean_entries:
+        sym_mod = None
+        try:
+            import symbolic_checks as _sc_mod
+            sym_mod = _sc_mod
+        except Exception:
+            sym_mod = None
+        if sym_mod is not None and hasattr(sym_mod, "audit_lean_cone"):
+            roots = [paper_dir, paper_dir.parent, paper_dir.parent / "proofs", paper_dir.parent.parent / "proofs"]
+            cone = sym_mod.audit_lean_cone(lean_entries, search_roots=roots, mode=("paper" if no_sorry else "solve"))
+            for h in cone["hits"]:
+                if no_sorry or h.get("kind") != "sorry":
+                    errors.append(f"Lean {h.get('kind')} in {Path(h['file']).name}:{h.get('line')}: {h.get('token')}")
+        else:
+            for lp in lean_entries:
+                if scanner is not None:
+                    for h in scanner(lp):
+                        if no_sorry or h.get("kind") != "sorry":
+                            errors.append(f"Lean {h.get('kind')} in {lp.name}:{h.get('line')}: {h.get('token')}")
+                elif no_sorry and re.search(r"\bsorry\b", lp.read_text(encoding="utf-8-sig", errors="replace")):
+                    errors.append(f"Lean sorry in {lp.name}")
     for ref in (code_refs or []):
         if "::" not in ref: continue
         fpath, sym = ref.split("::", 1)

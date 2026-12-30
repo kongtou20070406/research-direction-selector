@@ -595,6 +595,7 @@ def _finalize_panel_verdict(
         res["review_round"] = committed_rr
         slot_token = ""
         _apply_history_sync(res, triage, sync_meta, committed_rr)
+        __import__("rds_paper_cockpit").attach_critique_pass(target, res)
     rds_stanford_review.write_stanford_report(res, out_dir, raw_text=text)
     res["stanford_report"] = str(out_dir / "review_stanford.md")
     return _write_json(out_dir / "panel_summary.json", res), slot_token

@@ -254,7 +254,8 @@ def check_refs_and_cites(paper: Path, srcs: list[Src], rep: Report) -> set[str]:
 
 
 def check_prose_and_leaks(
-    srcs: list[Src], cfg: dict, rep: Report, *, allow_sorry: bool, consumed_sorries: set[tuple[str, int]] | None = None
+    srcs: list[Src], cfg: dict, rep: Report, *, allow_sorry: bool, consumed_sorries: set[tuple[str, int]] | None = None,
+    paper_dir: Path | None = None,
 ) -> None:
     """Run process-leak SSOT, gate-sorry markers, and advisory bilingual narrative/clarity checks."""
     allow_pats = [re.compile(p) for p in (cfg.get("process_leak_allow") or []) if isinstance(p, str)]
@@ -297,7 +298,10 @@ def check_prose_and_leaks(
 
     for ch in process_leak.find_codename_leaks([(s.rel, s.text) for s in srcs]):
         rep.warnings.append(f"codename-leak {ch['file']}:{ch['line']}: [{ch['kind']}] {ch['token']!r} (replace internal codename or define in Method)")
-    narr = paper_narrative_checks.check_narrative_texts([(s.rel, s.text) for s in srcs], cfg=cfg)
+    if paper_dir is not None and paper_dir.is_dir() and all(s.text == s.orig for s in srcs):
+        narr = paper_narrative_checks.check_paper_dir(paper_dir, cfg=cfg)
+    else:
+        narr = paper_narrative_checks.check_narrative_texts([(s.rel, s.text) for s in srcs], cfg=cfg)
     rep.errors.extend(f"narrative: {e}" for e in narr["errors"])
     rep.warnings.extend(f"narrative: {w}" for w in narr["warnings"])
 
@@ -391,7 +395,7 @@ def run_readonly_checks(paper: Path, *, no_sorry: bool = False) -> tuple[list[st
     consumed_sorries = check_single_tex_source(paper, srcs, cfg, rep, allow_sorry=not no_sorry)
     check_refs_and_cites(paper, srcs, rep)
     check_tex_syntax_and_host_leaks(srcs, rep)
-    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not no_sorry, consumed_sorries=consumed_sorries)
+    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not no_sorry, consumed_sorries=consumed_sorries, paper_dir=paper)
     errors = [f"gate: {e}" for e in rep.errors]
     warnings = [f"gate: {w}" for w in rep.warnings]
     b_path, b_err = manuscript_formal.discover_bindings_path(paper, cfg=cfg)
@@ -423,7 +427,7 @@ def run_gate(paper: Path, args: argparse.Namespace) -> int:
     consumed_sorries = check_single_tex_source(paper, srcs, cfg, rep, allow_sorry=not args.no_sorry)
     check_refs_and_cites(paper, srcs, rep)
     check_tex_syntax_and_host_leaks(srcs, rep)
-    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not args.no_sorry, consumed_sorries=consumed_sorries)
+    check_prose_and_leaks(srcs, cfg, rep, allow_sorry=not args.no_sorry, consumed_sorries=consumed_sorries, paper_dir=paper)
 
     if args.no_sorry or args.milestone:
         b_path, b_err = manuscript_formal.discover_bindings_path(paper, cfg=cfg)

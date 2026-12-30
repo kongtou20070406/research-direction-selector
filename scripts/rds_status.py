@@ -364,11 +364,31 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             if a_mt < p_mt:
                 advisories.append(f"ADVISOR_RECOMMENDED: patch accumulation detected; run `rds review {_quote_cmd_path(pdir or root)} --mode advisor --compact`")
 
-    q_prog = _quote_cmd_path(prog_path)
+    paper_next_hint = ""
+    if pdir:
+        q_file = pdir / ".rds" / "user_questions.jsonl"
+        if q_file.is_file():
+            open_qs = [r for r in read_jsonl_tail(q_file)[0] if isinstance(r, dict) and r.get("status") == "open"]
+            if open_qs:
+                defects.insert(0, f"OPEN_USER_QUESTION: answer `{open_qs[0].get('id', 'Q')}` first ({str(open_qs[0].get('question', ''))[:72]})")
+        next_md_p = pdir / ".rds" / "NEXT.md"
+        if next_md_p.is_file():
+            paper_next_hint = _first_line(next_md_p, 160)
+        grant_p = pdir / ".rds" / "human_grant.json"
+        basis_p = pdir / ".rds" / "paper_basis.json"
+        if basis_p.is_file():
+            b_obj = _read_json(basis_p) or {}
+            g_obj = _read_json(grant_p) or {}
+            if g_obj.get("granted_by") != "human_turn" or g_obj.get("stale_after_recurate") or (
+                g_obj.get("scope") != "copyedit" and g_obj.get("basis_sha16") != b_obj.get("basis_sha16")
+            ):
+                requires_human = True
+                advisories.insert(0, "AWAITING_HUMAN_GRANT: show <=22L Chinese Co-Creation Card before writing canonical .tex")
     q_pdir = _quote_cmd_path(pdir) if pdir else ""
     q_root = _quote_cmd_path(root)
     q_target = _quote_cmd_path(pdir or root)
     q_goal = _quote_cmd_path(goal_path)
+    q_prog = _quote_cmd_path(prog_path)
     if stall_info.get("flagged") and prog_path.is_file():
         leaves = (prog_summary or {}).get("ready_leaves") or []
         target_prop = leaves[0] if leaves else ""
@@ -437,6 +457,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "beliefs": beliefs,
             "has_results_json": results is not None,
             "polish_active": bool(ws.get("polish_snapshot")),
+            "paper_next": paper_next_hint,
         },
         "program": prog_summary,
         "recent_runs": run_scan["recent_runs"],

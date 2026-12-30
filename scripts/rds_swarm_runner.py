@@ -205,6 +205,12 @@ def _run_worker_turn(
         if not eff_model:
             eff_model = rds_harness._default_model_for_harness(eff_harness, write_enabled=eff_write)
 
+    raw_fast = worker.get("fast_mode")
+    if raw_fast is None:
+        raw_fast = swarm.get("default_fast")
+    eff_fast = None if raw_fast is None else bool(int(raw_fast))
+    eff_effort = str(worker.get("effort") or swarm.get("default_effort") or "").strip()
+
     existing_sid = rds_harness.validate_session_id(worker.get("harness_session_id"))
     is_native_resume = bool(existing_sid and int(worker.get("resume_count") or 0) > 0)
 
@@ -239,6 +245,8 @@ def _run_worker_turn(
             idle_timeout=worker_idle,
             session_dir=session_dir,
             role=worker_name,
+            fast=eff_fast,
+            effort=eff_effort,
             on_spawn=_on_spawn,
             on_activity=_on_activity,
             runner=runner,
@@ -263,6 +271,8 @@ def _run_worker_turn(
             timeout=0,
             idle_timeout=worker_idle,
             session_dir=session_dir,
+            fast=eff_fast,
+            effort=eff_effort,
             role=worker_name,
             on_spawn=_on_spawn,
             on_activity=_on_activity,

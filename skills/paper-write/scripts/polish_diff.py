@@ -71,7 +71,8 @@ _HEDGE_EN_RE = re.compile(
     r"\b(?:caveat|to\s+some\s+extent|to\s+a\s+limited\s+extent|"
     r"within\s+the\s+scope\s+of\s+(?:this|our)|in\s+our\s+(?:tested|experimental)\s+setting|"
     r"we\s+(?:acknowledge|caution|do\s+not\s+claim)\b|it\s+should\s+be\s+noted\s+that|"
-    r"may\s+not\s+(?:generali[sz]e|hold|transfer)|this\s+does\s+not\s+(?:imply|establish))\b",
+    r"may\s+not\s+(?:generali[sz]e|hold|transfer)|this\s+does\s+not\s+(?:imply|establish)|"
+    r"for\s+all\s+uniformly\s+Lipschitz|or\s+more\s+generally|under\s+the\s+regularity\s+condition)\b",
     re.I,
 )
 _HEDGE_ZH_RE = re.compile(
@@ -255,6 +256,11 @@ def compare_texts(
             f"PAGE1-CREEP: revision added +{p1_dm} inline math & +{p1_dp} explanatory paren(s) to Abstract/Intro; "
             "route complexity/norm/rebuttal details to §Method/§Ablation/Appendix instead of crowding Page 1"
         )
+    import rds_paper_theory_ml as _rptm
+    old_ee = {c for c, _ in _rptm.scan_edge_erosion(old_text)}
+    for ec, em in _rptm.scan_edge_erosion(new_text):
+        if ec not in old_ee:
+            warnings.append(f"{ec}: {em}")
     deleted_sents: list[dict[str, Any]] = []
     if eff_stage in ("story", "language", "visual"):
         beh = rds_paper_behavior.analyze_edit_pair(old_text, new_text)

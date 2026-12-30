@@ -83,6 +83,8 @@ def run_pitch_impl(
         panel._write_json(
             pdir / ".rds" / "pitch_receipt.json",
             {
+                "kind": "advisory_review_receipt",
+                "grants_write_authority": False,
                 "manuscript_sha": sha,
                 "blueprint_mtime_ns": bp_mt,
                 "ready_to_draft": bool(pitch.get("ready_to_draft")),
@@ -641,12 +643,21 @@ def run_closeread_impl(
         else None
     )
     all_ok = failed == 0 and len(chunks) > 0
+    ee_info: dict[str, Any] = {}
+    if all_ok:
+        try:
+            import rds_paper_cockpit as _rpc_mod
+            ee_info = _rpc_mod.record_critique_pass(target, mode="closeread", manuscript_sha=str(mb["manuscript_sha256"]))
+        except Exception:
+            ee_info = {}
     return panel._write_json(
         out_dir / "closeread_summary.json",
         {
             **base_meta, "ok": all_ok, "freeze_allowed": bool(all_ok and not has_blocking and c14_md < 5),
             "sections_audited": len(chunks) - failed, "failed_sections": failed,
             "total_micro_defects": total_md, "classes_1_4_defects": c14_md, "by_class": by_class,
-            "sibling_sweeps": sweeps, "aggregated_blocker": agg_blk, "sections": sec_reports, "defects": all_defects,
+            "sibling_sweeps": sweeps, "aggregated_blocker": agg_blk,
+            "edge_erosion_guard": ee_info or None,
+            "sections": sec_reports, "defects": all_defects,
         },
     )

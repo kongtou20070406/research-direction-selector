@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS workers (
     last_output_path TEXT,
     last_heartbeat_at REAL,
     last_line TEXT,
+    fast_mode INTEGER,
+    effort TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL,
@@ -90,6 +92,8 @@ CREATE TABLE IF NOT EXISTS swarms (
     default_max_depth INTEGER NOT NULL DEFAULT 3,
     default_token_budget INTEGER NOT NULL DEFAULT 0,
     global_token_budget INTEGER NOT NULL DEFAULT 0,
+    default_fast INTEGER,
+    default_effort TEXT NOT NULL DEFAULT '',
     timeout_sec INTEGER NOT NULL CHECK (timeout_sec > 0),
     verify_cmd TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'finalized')),
@@ -159,6 +163,8 @@ _SWARM_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("default_max_depth", "INTEGER NOT NULL DEFAULT 3"),
     ("default_token_budget", "INTEGER NOT NULL DEFAULT 0"),
     ("global_token_budget", "INTEGER NOT NULL DEFAULT 0"),
+    ("default_fast", "INTEGER"),
+    ("default_effort", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -177,6 +183,8 @@ _WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("last_output_path", "TEXT"),
     ("last_heartbeat_at", "REAL"),
     ("last_line", "TEXT"),
+    ("fast_mode", "INTEGER"),
+    ("effort", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _A2A_MIGRATION_COLS: tuple[tuple[str, str], ...] = (

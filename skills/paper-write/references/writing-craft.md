@@ -12,9 +12,9 @@ Insight-led papers for zero-background readers. **Every claim must be supported;
 ## 2. Academic Voice & L5->L1 Experience Contract
 
 - **L5->L1 Generative Rhythm**: `L5` 4-Beat Funnel -> `L4` Insight Loop -> `L3` Entity Bridge + Concrete Closure (cut bare `This/It`, `Moreover,` stacks, hollow endings) -> `L2` Crisp `<=16w` Anchor + Burstiness (break 20–34w runs & `, demonstrating` tails) -> `L1` Concrete Subject + Active Verb (cut nominalization/passive stacks & `facilitates/leverages`).
-- **Evidence-calibrated force**: Tension via constraints/counterexamples (no blog/lab logs, reveals, Q&A `<=1`, 20-num/100w readbacks). `HoloCadence-1D` is advisory (never chase scores).
+- **Evidence-calibrated force**: Tension via counterexamples (no blog/lab logs, Q&A `<=1`, 20-num/100w readbacks). `HoloCadence-1D` is advisory.
 - Plain verbs & field terms; cut jargon, antitheses, uncited `"commonly assumed"` claims. When a verified fact has a non-obvious consequence, state it explicitly and give the inference that licenses it.
-- **Readable technical exposition**: Follow zero-forward-ref order (*Phenomenon -> Minimal Object -> Intuition -> Single-Claim Theorem -> Counterexample/Proof Sketch -> Numerics*); split 3+ part checklist theorems, define symbols at first use, adopt canonical cross-discipline terms (no coined metaphors or `\mathcal{U}_0` class codes), and ban code/run codenames.
+- **Readable technical exposition**: Zero-forward-ref order (*Phenomenon -> Minimal Object -> Intuition -> Single-Claim Theorem -> Sketch -> Numerics*); split 3+ part theorems, keep Theorem headlines crisp (bounds in `Setup`/`Remark`, never 60w Abstract caveats or `(3)(b)(iii)`), define symbols at first use, use canonical terms (no coined metaphors or `\mathcal{U}_0`), ban run codenames.
 
 ## 3. Venues, Caliper & 3-Layer Abstraction
 
@@ -26,7 +26,7 @@ Insight-led papers for zero-background readers. **Every claim must be supported;
 | **Intro / Related** | Plain-verb 4-beat funnel (no premature math, checklist Qs, `\textbf{Method.}` bullets). Group Related by mechanism. |
 | **Method** | Plain headings; variables, computation, assumptions; separate Inference/KV Caching subsection; no leaderboards. |
 | **Experiments** | Insight Loop (`Principle -> Mechanism -> 1–2 Anchors -> Counterfactual -> Remark`, ~1–3 nums/100w); zero rebuttal tone, recitation, SHA-256. |
-| **Limitations / Conclusion** | Failure regimes once (no floats in ACL Limitations). Plain resolution & boundary—**never replays Abstract**. |
+| **Limitations / Conclusion** | `Concluding Remarks and Open Problems` (synthesis + open problems—**never replays Abstract** or `Scope Boundaries` apologies; no floats in ACL Limitations). |
 | **Appendix** | Proofs, full tables, seeds/hardware/protocol, controls, sweeps. |
 
 ## 4. Figures, Tables & Easy-Read ZH PDF
