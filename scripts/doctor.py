@@ -283,6 +283,17 @@ def _check_env(*, detailed: bool = False) -> tuple[str, str]:
             pl_st, pl_lbl = ops_common.format_proofline_env_status(repo_root=REPO_ROOT)
             overall = "WARN" if (detailed and pl_st == "WARN") else overall
             statuses.append(pl_lbl)
+        elif c == "obelisk":
+            if not shutil.which("obelisk"):
+                statuses.append("obelisk=missing")
+            elif detailed:
+                import obelisk_bridge as _ob_mod
+
+                oh = _ob_mod.inspect_runtime_health(timeout=8)
+                ver_lbl = f"{oh.get('version') or '?'}/{oh.get('session_storage_mode') or '?'}" if oh.get("ok") else "installed"
+                statuses.append(f"obelisk=OK({ver_lbl})")
+            else:
+                statuses.append("obelisk=OK")
         elif c == "cadence":
             statuses.append(f"cadence={'OK' if (shutil.which('paper-ai-detector') or importlib.util.find_spec('paper_ai_detector')) else 'missing'}")
         else:

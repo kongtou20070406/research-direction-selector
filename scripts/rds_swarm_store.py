@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS workers (
     last_line TEXT,
     fast_mode INTEGER,
     effort TEXT NOT NULL DEFAULT '',
+    ir_contract TEXT NOT NULL DEFAULT '',
+    owned_paths_json TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL,
@@ -94,6 +96,7 @@ CREATE TABLE IF NOT EXISTS swarms (
     global_token_budget INTEGER NOT NULL DEFAULT 0,
     default_fast INTEGER,
     default_effort TEXT NOT NULL DEFAULT '',
+    ir_contract TEXT NOT NULL DEFAULT '',
     timeout_sec INTEGER NOT NULL CHECK (timeout_sec > 0),
     verify_cmd TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'finalized')),
@@ -165,6 +168,7 @@ _SWARM_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("global_token_budget", "INTEGER NOT NULL DEFAULT 0"),
     ("default_fast", "INTEGER"),
     ("default_effort", "TEXT NOT NULL DEFAULT ''"),
+    ("ir_contract", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -185,6 +189,8 @@ _WORKER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("last_line", "TEXT"),
     ("fast_mode", "INTEGER"),
     ("effort", "TEXT NOT NULL DEFAULT ''"),
+    ("ir_contract", "TEXT NOT NULL DEFAULT ''"),
+    ("owned_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 _A2A_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -357,6 +363,8 @@ def worker_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "child_pid": d.get("child_pid"),
         "model": d["model"],
         "brief": d["brief"],
+        "ir_contract": str(d.get("ir_contract") or ""),
+        "owned_paths": _loads_json(d.get("owned_paths_json"), []),
         "gist": d.get("gist"),
         "artifact_paths": _loads_json(d.get("artifact_paths"), []),
         "context_refs": _loads_json(d.get("context_refs_json"), []),
@@ -403,6 +411,53 @@ def tombstone_projection(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "created_by": d["created_by"],
         "created_at": float(d["created_at"]),
     }
+
+
+def normalize_write_scopes(raw_scopes: Any) -> list[str]:
+    if not raw_scopes:
+        return []
+    items = [raw_scopes] if isinstance(raw_scopes, str) else list(raw_scopes)
+    out: list[str] = []
+    for item in items:
+        for tok in str(item or "").split(","):
+            s = tok.strip().replace("\\", "/").strip("/")
+            if s and s not in out:
+                out.append(s)
+    return out
+
+
+def _scopes_overlap(a: str, b: str) -> bool:
+    import fnmatch
+
+    a_base = a.rstrip("*").rstrip("/")
+    b_base = b.rstrip("*").rstrip("/")
+    if a == b or fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a):
+        return True
+    if a_base and b_base and (a_base == b_base or a_base.startswith(b_base + "/") or b_base.startswith(a_base + "/")):
+        return True
+    return False
+
+
+def check_write_scope_collisions(
+    existing_workers: list[dict[str, Any]],
+    requested_scopes: list[str],
+    *,
+    workspace_mode: str,
+    write_enabled: bool,
+) -> list[str]:
+    """Detect overlapping single-writer file leases among active `inherit`-mode write workers."""
+    if not write_enabled or workspace_mode != "inherit" or not requested_scopes:
+        return []
+    collisions: list[str] = []
+    for w in existing_workers:
+        if w.get("state") not in ACTIVE_STATES or w.get("workspace_mode") != "inherit" or not int(w.get("write_enabled") or 0):
+            continue
+        other_scopes = normalize_write_scopes(_loads_json(w.get("owned_paths_json"), []))
+        for req in requested_scopes:
+            for oth in other_scopes:
+                if _scopes_overlap(req, oth):
+                    collisions.append(f"{w['worker_name']}:{oth}<->{req}")
+    return collisions
 
 
 def counts_by_state(workers: list[dict[str, Any]]) -> dict[str, int]:

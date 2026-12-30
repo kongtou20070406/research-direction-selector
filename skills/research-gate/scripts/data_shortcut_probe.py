@@ -431,25 +431,42 @@ def probe_npz_shortcut(train_npz: Path, eval_npz: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Data shortcut, tuning-stall, OOF, and TABLE_PLAN gate.")
+    ap.add_argument("target", nargs="?", type=Path, default=None, help="Optional project dir, experiments.jsonl, or TABLE_PLAN.json")
     ap.add_argument("--train", type=Path, default=None)
     ap.add_argument("--eval", type=Path, default=None)
-    ap.add_argument("--check-stall-history", type=Path, default=None, help="JSONL experiments ledger")
-    ap.add_argument("--check-table-plan", type=Path, default=None)
+    ap.add_argument("--check-stall-history", "--ledger", dest="check_stall_history", type=Path, default=None, help="JSONL experiments ledger")
+    ap.add_argument("--check-table-plan", "--table-plan", dest="check_table_plan", type=Path, default=None)
     ap.add_argument("--dtype", default="")
     ap.add_argument("--check-oof-gap", nargs=2, type=float, default=None, metavar=("TRAIN", "EVAL"))
+    ap.add_argument("--json", "--ai", dest="as_json", action="store_true", help="Emit JSON output (default format)")
     args = ap.parse_args(argv)
+
+    stall_p = args.check_stall_history
+    tplan_p = args.check_table_plan
+    if args.target is not None:
+        tp = args.target
+        if tp.is_file():
+            if tp.suffix.lower() == ".jsonl" and stall_p is None:
+                stall_p = tp
+            elif tp.suffix.lower() in (".json", ".md") and tplan_p is None:
+                tplan_p = tp
+        elif tp.is_dir():
+            if stall_p is None and (tp / "ledger" / "experiments.jsonl").is_file():
+                stall_p = tp / "ledger" / "experiments.jsonl"
+            if tplan_p is None and (tp / "TABLE_PLAN.json").is_file():
+                tplan_p = tp / "TABLE_PLAN.json"
 
     out: dict = {"ok": True, "errors": []}
     if args.train and args.eval:
         r = probe_npz_shortcut(args.train, args.eval)
         out["shortcut"] = r
         out["errors"].extend(r.get("errors") or [])
-    if args.check_stall_history:
-        rows = [json.loads(l) for l in args.check_stall_history.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    if stall_p:
+        rows = [json.loads(l) for l in stall_p.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
         r = check_stall_history(rows)
         out["stall"] = r
-    if args.check_table_plan:
-        r = check_table_plan(args.check_table_plan, required_dtype=args.dtype)
+    if tplan_p:
+        r = check_table_plan(tplan_p, required_dtype=args.dtype)
         out["table_plan"] = r
         out["errors"].extend(r.get("errors") or [])
     if args.check_oof_gap:
@@ -457,7 +474,10 @@ def main(argv: list[str] | None = None) -> int:
         out["oof"] = r
         out["errors"].extend(r.get("errors") or [])
     out["ok"] = not out["errors"]
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    if args.as_json:
+        print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if out["ok"] else 1
 
 

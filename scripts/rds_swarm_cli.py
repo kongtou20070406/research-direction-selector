@@ -149,6 +149,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             token_budget=int(p.get("token_budget", 0)),
             global_token_budget=int(p.get("global_token_budget", 0)),
             fast=p.get("fast"), effort=str(p.get("effort") or ""),
+            ir_contract=str(p.get("ir_contract") or ""),
             timeout_sec=int(p.get("timeout_sec", 300)),
             verify_cmd=str(p.get("verify_cmd") or ""), request_id=str(p.get("request_id") or ""), db_path=p.get("db_path"),
         )
@@ -162,6 +163,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             context_refs=p.get("context_refs"), token_budget=p.get("token_budget"), max_depth=p.get("max_depth"),
             suspend=bool(p.get("suspend", False)), auto_rework=int(p.get("auto_rework", 0)),
             fast=p.get("fast"), effort=str(p.get("effort") or ""),
+            ir_contract=str(p.get("ir_contract") or ""), write_scope=p.get("write_scope"),
             timeout_sec=p.get("timeout_sec"), request_id=str(p.get("request_id") or ""),
             project_root=p.get("project_root"), db_path=p.get("db_path"),
         )
@@ -175,6 +177,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             token_budget=p.get("token_budget"), max_depth=p.get("max_depth"),
             suspend=bool(p.get("suspend", False)), auto_rework=int(p.get("auto_rework", 0)),
             fast=p.get("fast"), effort=str(p.get("effort") or ""),
+            ir_contract=str(p.get("ir_contract") or ""), write_scope=p.get("write_scope"),
             timeout_sec=p.get("timeout_sec"), request_id=str(p.get("request_id") or ""),
             project_root=p.get("project_root"), db_path=p.get("db_path"),
         )
@@ -187,6 +190,7 @@ def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
             token_budget=p.get("token_budget"), max_depth=p.get("max_depth"),
             verify_cmd=str(p.get("verify_cmd") or ""), auto_rework=int(p.get("auto_rework", 0)),
             fast=p.get("fast"), effort=str(p.get("effort") or ""),
+            ir_contract=str(p.get("ir_contract") or ""), write_scope=p.get("write_scope"),
             timeout_sec=p.get("timeout_sec"), request_id=str(p.get("request_id") or ""),
             project_root=p.get("project_root"), db_path=p.get("db_path"),
         )
@@ -278,6 +282,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_i.add_argument("--global-token-budget", type=int, default=0)
     p_i.add_argument("--timeout", type=int, default=300)
     p_i.add_argument("--verify-cmd", default="")
+    p_i.add_argument("--ir-contract", default="", help="Canonical shared IR path/spec for DDD value-stream workers")
     p_i.add_argument("--request-id", default="")
     _add_fast_effort(p_i)
     _add_common_db(p_i)
@@ -298,6 +303,8 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("--model", default="")
         p.add_argument("--workspace-mode", default="")
         p.add_argument("--verify-cmd", default="")
+        p.add_argument("--ir-contract", default="", help="Canonical shared IR path/spec (anti-shadow-IR contract)")
+        p.add_argument("--write-scope", action="append", default=[], help="Owned write glob(s) for single-writer lease")
         p.add_argument("--context-ref", dest="context_refs", action="append", default=[])
         p.add_argument("--token-budget", type=int, default=None)
         p.add_argument("--max-depth", type=int, default=None)
@@ -322,6 +329,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--token-budget", type=int, default=None)
     p_cl.add_argument("--max-depth", type=int, default=None)
     p_cl.add_argument("--verify-cmd", default="")
+    p_cl.add_argument("--ir-contract", default="", help="Canonical shared IR path/spec (anti-shadow-IR contract)")
+    p_cl.add_argument("--write-scope", action="append", default=[], help="Owned write glob(s) for single-writer lease")
     p_cl.add_argument("--auto-rework", type=int, default=0)
     p_cl.add_argument("--timeout", type=int, default=None)
     p_cl.add_argument("--request-id", default="")
@@ -470,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
                 workspace_mode=args.workspace_mode, base_ref=args.base_ref, max_parallel=args.max_parallel,
                 max_workers=args.max_workers, max_depth=args.max_depth, token_budget=args.token_budget,
                 global_token_budget=args.global_token_budget, fast=args.fast, effort=args.effort,
+                ir_contract=args.ir_contract,
                 timeout_sec=args.timeout, verify_cmd=args.verify_cmd, request_id=args.request_id, db_path=args.db,
             )
         elif args.cmd in ("add", "expand"):
@@ -481,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_cmd=args.verify_cmd, context_refs=_parse_context_ref_cli(args.context_refs),
                 token_budget=args.token_budget, max_depth=args.max_depth, suspend=args.suspend,
                 auto_rework=args.auto_rework, fast=args.fast, effort=args.effort,
+                ir_contract=args.ir_contract, write_scope=args.write_scope,
                 timeout_sec=args.timeout, request_id=args.request_id,
                 project_root=args.project_root, db_path=args.db,
             )
@@ -494,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
                 suspend=not args.no_suspend, context_refs=_parse_context_ref_cli(args.context_refs),
                 token_budget=args.token_budget, max_depth=args.max_depth, verify_cmd=args.verify_cmd,
                 auto_rework=args.auto_rework, fast=args.fast, effort=args.effort,
+                ir_contract=args.ir_contract, write_scope=args.write_scope,
                 timeout_sec=args.timeout, request_id=args.request_id,
                 project_root=args.project_root, db_path=args.db,
             )

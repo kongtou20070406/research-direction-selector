@@ -13,6 +13,10 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 5. **Decision Agency & 4-Gate Decision Quality Mandate (`敢拍板 · 拍好板` · `rds paper decide`):** Encourage AI to make decisions—and make *good* decisions—instead of dumping strawman A/B polls or idling for permission:
    - **4-Gate Good-Decision Bar:** (a) *Primary-Truth Grounding* (inspect actual `forward()`, `RESULTS.json`, `NOTEBOOK.md`, and `rds frontier align`); (b) *Probe-Before-Commit* (settle `<=15m` 0-GPU empirical/formal forks via a CPU counterexample, shortcut probe, Lean cone check, or `rds ask` raw-data scan *before* choosing); (c) *Dominance & Unity (`Elevate > Patch/Narrow`)* (never choose prose caveats or `use_*` patch flags when a `<=20m` 0-GPU unification exists, and never ask a strawman A/B poll where A strictly dominates B at 0 GPU cost); (d) *Explicit Rollback Line* (bind every autonomous commit in `.rds/decisions.jsonl` to a concrete falsification/rollback criterion, consulting `rds ask --fast`/`rds swarm` on 2-turn stalls).
    - **Strict Pareto Escalation Boundary:** Interrupt with symmetric `A/B` options **only** on genuine non-dominated forks: changing `GOAL.md` or initial Thesis/Foil direction, altering data/action sampling, deleting verified positive components or prose sentences (`Keep/Relocate/Delete`), committing `>=15m` GPU runs, or `>=2` consecutive failed attempts.
+6. **DDD Bounded Contexts, Dual-IR, Telemetry & Error Budgets (`"Only God Needs No Interface"`):**
+   - **Bounded Contexts & Dual-IR Separation:** Keep clean computational interfaces between **(1) Discovery & Formal Spec (`program.json`, Lean cones, natural-distribution probes)**, **(2) Physical-Constraint Simulation & Execution (`Proofline` Roofline + `--objective time|vram|balanced` + `--disable-vram-tradeoff`, never synthetic `FakeTensor` zero-fill distortion)**, and **(3) Front-End Paper Semantic IR (`PaperBasis` / `rds paper pack`) vs. Back-End Reader Simulation & Layout**.
+   - **Value-Stream Swarms (Anti-Conway's Law):** Agent swarms reorganize at zero cost—organize workers along vertical value streams owning a shared Canonical IR (`rds swarm init/add/call --ir-contract <path> --write-scope <glob>`) so workers never invent local shadow IRs or collide on shared files.
+   - **Telemetry as Data Science, Integration Over Micro-Review & Error Budgets:** Replace guesswork and micro-batch human code-review bottlenecks with `rds recall telemetry` / `rds recall failures --domain-only --no-refresh`, automated parity/integration verification, and recurrence-gated **Error Budgets** (tolerate `<3`-session one-off noise to preserve iteration speed; enforce systemic fixes at `>=3` sessions and cap prose self-review at `<=2` rounds per unchanged `PaperBasis` hash).
 
 ## Epigraphs
 
@@ -73,7 +77,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 ```bash
 # 0. AI-first tool belt (global `rds` CLI via `rds ops install-cli`)
 rds status --ai [--all]             # 10s Decision Card pulse synced with `.rds/hub_state.json` & `.rds/NEXT.md`
-rds paper <curate|grant|question|stage|promote|elevate|decide|status> # Co-creation `Solve -> PaperBasis -> Candidate -> Promote` & 4-gate decision cockpit
+rds paper <curate|pack|grant|question|stage|promote|elevate|decide|status> # Co-creation `Solve -> PaperBasis -> Semantic Pack -> Promote` & 4-gate decision cockpit
 rds frontier <list|add|scan|check|digest|pulse|align> # Frontier timeline, 14d staleness, anti-reinvention & aligner
 rds ask [--fast] [--model M] [--write p] "…" # One-shot external worker dispatch (read-only default; `--fast` enables Codex priority tier)
 rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit
@@ -83,14 +87,14 @@ rds doctor --hygiene [--project DIR] [--strict] [--json] # 0-token excuse-commen
 rds timeline [show|add|digest]      # Rolling 72h dual-track timeline
 rds hub [--vault DIR] [--open]      # Compile `.rds/hub_state.json` -> Obsidian MD + HTML cockpit
 rds taste [-q QUERY] [--compact] [--json] # Primary-source Scientific Taste Constitution + empirical anchors
-rds swarm <init|add|call|resume|a2a|harnesses|expand|prune|verify|finalize> # RLM coroutine & multi-harness swarm OS
+rds swarm <init|add|call|resume|a2a|harnesses|expand|prune|verify|finalize> [--ir-contract IR] # Value-stream RLM coroutine & multi-harness swarm OS
 rds program <check|rollup|split|seal-run|run|evolve|handoff-check|align|calibrate> # 4-state DAG, 3-state run FSM, belief edges & handoff check
-rds probe [--train/--eval|--check-stall-history] # Data shortcut, stall, OOF & TABLE_PLAN probe
-rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN # Proofline 3x pre-run efficiency loop
+rds probe [target] [--train/--eval|--ledger|--table-plan] # Data shortcut, stall, OOF & TABLE_PLAN probe
+rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN [--objective time|vram|balanced] [--disable-vram-tradeoff] # Proofline physical-constraint gate
 rds resources [fleet|preflight|queue|leases|release] [--bench] [--json] # Hardware/TFLOP/s probe & FIFO GPU leases
 rds cadence [target] [--json]       # Optional HoloCadence-1D paragraph cadence advisory
 rds plain [file] [--mode chat|prose] [--json] # Plain-language chat (A/B options) & machine-draft habits check
-rds recall [query|memories|remember|forget|context|file-history|sync-plan] [--ai] # Upstream Obelisk CLI bridge
+rds recall [query|memories|remember|forget|context|file-history|sync-plan|failures|messages|telemetry|trace|compact|health] [--no-refresh] [--ai] # Obelisk 1.0 bridge
 rds colab [status|submit|warm]      # Multi-account Colab/local GPU auto-snipe hub
 rds quota --ai [--history]          # Burn-rate & pace observer (CONSERVE/SURPLUS + 429 failover)
 rds pitch [--author-claim "..."] [--image fig1.png] # Gate 1: Page-1 cold-read pitch check

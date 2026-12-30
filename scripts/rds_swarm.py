@@ -54,6 +54,7 @@ def swarm_init(
     global_token_budget: int = 0,
     fast: bool | None = None,
     effort: str = "",
+    ir_contract: str = "",
     timeout_sec: int = 300,
     verify_cmd: str = "",
     request_id: str = "",
@@ -96,12 +97,12 @@ def swarm_init(
         conn.execute(
             "INSERT INTO swarms (swarm_id, title, project_root, base_ref, workspace_root, default_model, default_harness, "
             "default_workspace_mode, max_parallel, max_workers, default_max_depth, default_token_budget, global_token_budget, "
-            "default_fast, default_effort, timeout_sec, verify_cmd, status, revision, request_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)",
+            "default_fast, default_effort, ir_contract, timeout_sec, verify_cmd, status, revision, request_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)",
             (
                 sid, title_s, str(root), eff_ref, str(ws_root), eff_model, eff_harness, workspace_mode,
                 int(max_parallel), int(max_workers), int(max_depth), int(token_budget), int(global_token_budget),
-                (None if fast is None else int(bool(fast))), (effort or "").strip(),
+                (None if fast is None else int(bool(fast))), (effort or "").strip(), (ir_contract or "").strip(),
                 int(timeout_sec), (verify_cmd or "").strip() or None, req, now, now,
             ),
         )
@@ -143,6 +144,8 @@ def swarm_add(
     auto_rework: int = 0,
     fast: bool | None = None,
     effort: str = "",
+    ir_contract: str = "",
+    write_scope: list[str] | str | None = None,
     timeout_sec: int | None = None,
     request_id: str = "",
     project_root: str | Path | None = None,
@@ -255,6 +258,27 @@ def swarm_add(
             return _err("CAPACITY", "max_parallel reached", swarm_id=swarm_id, revision=sw["revision"], retry_after_sec=12)
 
         eff_mode = workspace_mode or sw["default_workspace_mode"]
+        norm_scopes = store.normalize_write_scopes(write_scope)
+        scope_collisions = store.check_write_scope_collisions(
+            all_existing, norm_scopes, workspace_mode=eff_mode, write_enabled=bool(write),
+        )
+        if scope_collisions:
+            conn.execute("ROLLBACK")
+            return _err(
+                "WRITE_SCOPE_CONFLICT",
+                f"overlapping write_scope on active inherit-mode worker(s): {', '.join(scope_collisions[:4])}",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
+        if count > 1 and bool(write) and eff_mode == "inherit" and norm_scopes:
+            conn.execute("ROLLBACK")
+            return _err(
+                "WRITE_SCOPE_CONFLICT",
+                "n > 1 write batch in inherit mode shares write_scope; use workspace_mode='branch' or 'share'",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
+        eff_ir = (ir_contract or "").strip() or str(sw.get("ir_contract") or "").strip()
         eff_harness = req_harness or str(sw.get("default_harness") or "pi")
         explicit_m = (model or "").strip()
         sw_def_m = "" if str(sw.get("default_model") or "").strip().lower() in ("", "auto") else str(sw["default_model"]).strip()
@@ -290,14 +314,16 @@ def swarm_add(
             conn.execute(
                 "INSERT INTO workers (swarm_id, worker_name, wave, parent_workers, parent_call_id, depth, max_depth, "
                 "state, harness, workspace_mode, workdir, branch, model, brief, context_refs_json, "
-                "token_budget, auto_rework_max, suspend_on_finish, fast_mode, effort, request_id, launch_id, write_enabled, verify_cmd, timeout_sec, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "token_budget, auto_rework_max, suspend_on_finish, fast_mode, effort, ir_contract, owned_paths_json, "
+                "request_id, launch_id, write_enabled, verify_cmd, timeout_sec, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     swarm_id, wname, wave, json.dumps(parents_in, ensure_ascii=False),
                     parents_in[0] if len(parents_in) == 1 else None, depth, eff_max_depth,
                     eff_harness, eff_mode, str(workdir), branch, eff_model, wbrief,
                     json.dumps(w_refs, ensure_ascii=False), eff_budget, max(0, int(auto_rework)),
-                    int(bool(suspend)), eff_fast_db, eff_effort, w_req, lid, int(bool(write)), eff_vcmd, eff_to, now, now,
+                    int(bool(suspend)), eff_fast_db, eff_effort, eff_ir, json.dumps(norm_scopes, ensure_ascii=False),
+                    w_req, lid, int(bool(write)), eff_vcmd, eff_to, now, now,
                 ),
             )
             store.record_board_post(

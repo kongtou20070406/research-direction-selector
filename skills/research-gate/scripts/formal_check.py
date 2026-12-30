@@ -163,10 +163,57 @@ def evaluate_efficiency_gate(
     eager_step_ms: float | None = None,
     host_sync_ops: int = 0,
     external_bottleneck: str = "",
+    objective: str = "balanced",
+    peak_vram_gb: float | None = None,
+    vram_cap_gb: float | None = None,
+    disable_vram_tradeoff: bool = False,
+    data_fill: str = "natural",
 ) -> dict:
-    """Zero-GPU pre-run efficiency gate: block long runs (>min_gate_min) when step time > max_floor_ratio * floor."""
+    """Zero-GPU pre-run physical simulation gate (VRAM cap, time-vs-VRAM objective toggle, and natural-distribution check)."""
     if max_floor_ratio <= 0 or not math.isfinite(max_floor_ratio):
         raise ValueError(f"max_floor_ratio must be positive finite (got {max_floor_ratio})")
+    obj = (objective or "balanced").strip().lower()
+    if obj not in ("time", "vram", "balanced"):
+        raise ValueError(f"objective must be one of time, vram, balanced (got {objective!r})")
+    fill = (data_fill or "natural").strip().lower()
+    dist_warn = (
+        f"FAKETENSOR_NON_NATURAL_FILL ({fill}): synthetic zero/uniform FakeTensor fill distorts value-dependent branching, "
+        "sparsity, and numerical range; validate on natural input distributions before committing long runs."
+        if fill in ("fake_zero", "fake_uniform")
+        else ""
+    )
+    vram_util: float | None = None
+    vram_advisory = ""
+    if peak_vram_gb is not None and vram_cap_gb is not None and peak_vram_gb > 0 and vram_cap_gb > 0:
+        vram_util = round(float(peak_vram_gb) / float(vram_cap_gb), 3)
+        if peak_vram_gb > vram_cap_gb:
+            return {
+                "ok": False,
+                "action": "vram_oom_blocked",
+                "objective": obj,
+                "peak_vram_gb": round(float(peak_vram_gb), 3),
+                "vram_cap_gb": round(float(vram_cap_gb), 3),
+                "vram_utilization": vram_util,
+                "disable_vram_tradeoff": bool(disable_vram_tradeoff),
+                **({"distribution_warning": dist_warn} if dist_warn else {}),
+                "recommendations": [
+                    f"Predicted/smoke peak VRAM ({peak_vram_gb:.2f} GB) exceeds cap ({vram_cap_gb:.2f} GB).",
+                    "Enable activation checkpointing/rematerialization, fused backward, or micro-batching (`--objective vram` / `proofline fit`).",
+                ],
+            }
+        if vram_util < 0.20 and (est_total_min <= 0 or est_total_min >= min_gate_min):
+            vram_advisory = f"VRAM utilization is {round(vram_util * 100, 1)}% (<20%); check `proofline fit` for larger batch or multi-slot concurrency."
+
+    vram_tradeoff_active = (obj == "vram") and (not disable_vram_tradeoff)
+    eff_ratio_cap = round(max(max_floor_ratio, max_floor_ratio * 1.5), 3) if vram_tradeoff_active else max_floor_ratio
+    meta_extra = {
+        "objective": obj,
+        "disable_vram_tradeoff": bool(disable_vram_tradeoff),
+        **({"vram_utilization": vram_util, "peak_vram_gb": peak_vram_gb, "vram_cap_gb": vram_cap_gb} if vram_util is not None else {}),
+        **({"vram_advisory": vram_advisory} if vram_advisory else {}),
+        **({"distribution_warning": dist_warn} if dist_warn else {}),
+    }
+
     if est_total_min > 0 and est_total_min < min_gate_min:
         return {
             "ok": True,
@@ -174,6 +221,7 @@ def evaluate_efficiency_gate(
             "ratio": round(smoke_step_ms / floor_step_ms, 3) if (smoke_step_ms and floor_step_ms and floor_step_ms > 0) else None,
             "est_total_min": est_total_min,
             "min_gate_min": min_gate_min,
+            **meta_extra,
             "recommendations": [],
         }
     if external_bottleneck.strip():
@@ -182,6 +230,7 @@ def evaluate_efficiency_gate(
             "action": "pass_external_bottleneck",
             "ratio": round(smoke_step_ms / floor_step_ms, 3) if (smoke_step_ms and floor_step_ms and floor_step_ms > 0) else None,
             "external_bottleneck": external_bottleneck.strip(),
+            **meta_extra,
             "recommendations": [],
         }
     if smoke_step_ms is None or floor_step_ms is None or floor_step_ms <= 0 or smoke_step_ms <= 0:
@@ -190,18 +239,21 @@ def evaluate_efficiency_gate(
             "action": "skipped_missing_timing",
             "ratio": None,
             "note": "Provide both --smoke-step-ms and Proofline floor (--floor-step-ms or --proofline-target + --input-shape) to enforce 3x gate.",
+            **meta_extra,
             "recommendations": [],
         }
 
     ratio = round(float(smoke_step_ms) / float(floor_step_ms), 3)
-    if ratio <= max_floor_ratio:
+    if ratio <= eff_ratio_cap:
+        act = "pass_vram_tradeoff" if (vram_tradeoff_active and ratio > max_floor_ratio) else "pass_efficient"
         return {
             "ok": True,
-            "action": "pass_efficient",
+            "action": act,
             "smoke_step_ms": round(float(smoke_step_ms), 4),
             "floor_step_ms": round(float(floor_step_ms), 4),
             "ratio": ratio,
-            "max_floor_ratio": max_floor_ratio,
+            "max_floor_ratio": eff_ratio_cap,
+            **meta_extra,
             "recommendations": [],
         }
 
@@ -210,6 +262,8 @@ def evaluate_efficiency_gate(
         recs.append(f"Remove {host_sync_ops} host_sync op(s) (.item()/.cpu()/nonzero) inside the training step.")
     if eager_step_ms and smoke_step_ms > 1.5 * eager_step_ms:
         recs.append("Step exceeds eager floor (>1.5x T_eager): profile DataLoader, Python loops, or CPU-side simulator overhead first.")
+    if obj == "vram" and disable_vram_tradeoff:
+        recs.append("VRAM rematerialization slack was disabled via --disable-vram-tradeoff; omit flag if trading recompute for VRAM.")
     recs.extend([
         "Vectorize inner Python loops, increase batch size toward Proofline B_free, and enable torch.compile.",
         "If still >3x after compile, run `proofline` advise_torch_graph + plan_fusion_blueprint before writing engine/ fused kernels.",
@@ -221,7 +275,8 @@ def evaluate_efficiency_gate(
         "smoke_step_ms": round(float(smoke_step_ms), 4),
         "floor_step_ms": round(float(floor_step_ms), 4),
         "ratio": ratio,
-        "max_floor_ratio": max_floor_ratio,
+        "max_floor_ratio": eff_ratio_cap,
+        **meta_extra,
         "recommendations": recs,
     }
 
@@ -558,6 +613,11 @@ def run_formal_gate(
     max_floor_ratio: float = 3.0,
     min_gate_min: float = 15.0,
     external_bottleneck: str = "",
+    objective: str = "balanced",
+    peak_vram_gb: float | None = None,
+    vram_cap_gb: float | None = None,
+    disable_vram_tradeoff: bool = False,
+    data_fill: str = "natural",
     run_lean_compiler: bool = False,
     strict: bool = False,
     root: Path | None = None,
@@ -629,7 +689,8 @@ def run_formal_gate(
         if not l4["ok"]:
             report["errors"].append(f"Proofline Layer 4 failed: {l4.get('error') or l4.get('stderr') or l4.get('stdout')}")
 
-    if smoke_step_ms is not None or floor_step_ms is not None or external_bottleneck:
+    has_vram_or_fill = (peak_vram_gb is not None and vram_cap_gb is not None) or (data_fill or "natural").strip().lower() != "natural"
+    if smoke_step_ms is not None or floor_step_ms is not None or external_bottleneck or has_vram_or_fill:
         eff = evaluate_efficiency_gate(
             smoke_step_ms=smoke_step_ms,
             floor_step_ms=eff_floor,
@@ -639,13 +700,31 @@ def run_formal_gate(
             eager_step_ms=eff_eager,
             host_sync_ops=eff_sync,
             external_bottleneck=external_bottleneck,
+            objective=objective,
+            peak_vram_gb=peak_vram_gb,
+            vram_cap_gb=vram_cap_gb,
+            disable_vram_tradeoff=disable_vram_tradeoff,
+            data_fill=data_fill,
         )
         report["layers"]["efficiency"] = eff
+        if eff.get("distribution_warning"):
+            if strict:
+                report["errors"].append(eff["distribution_warning"])
+            else:
+                report["warnings"].append(eff["distribution_warning"])
+        if eff.get("vram_advisory"):
+            report["warnings"].append(eff["vram_advisory"])
         if not eff["ok"]:
-            report["errors"].append(
-                f"Efficiency gate blocked: step {eff['smoke_step_ms']} ms is {eff['ratio']}x Proofline floor "
-                f"{eff['floor_step_ms']} ms (> {eff['max_floor_ratio']}x). Optimize before full run."
-            )
+            if eff.get("action") == "vram_oom_blocked":
+                report["errors"].append(
+                    f"VRAM gate blocked: peak {eff['peak_vram_gb']} GB exceeds cap {eff['vram_cap_gb']} GB "
+                    f"(objective={eff['objective']})."
+                )
+            else:
+                report["errors"].append(
+                    f"Efficiency gate blocked: step {eff['smoke_step_ms']} ms is {eff['ratio']}x Proofline floor "
+                    f"{eff['floor_step_ms']} ms (> {eff['max_floor_ratio']}x, objective={eff['objective']}). Optimize before full run."
+                )
 
     report["ok"] = not report["errors"]
     return report
@@ -658,9 +737,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--z3-check", action="append", type=Path, default=[])
     ap.add_argument("--lean", action="append", type=Path, default=[])
     ap.add_argument("--code-ref", action="append", default=[])
-    ap.add_argument("--hardware", default="")
-    ap.add_argument("--proofline-target", default="", help="Factory/class name inside --py-module for zero-GPU Proofline floor")
-    ap.add_argument("--input-shape", default="", help="Comma-separated input tensor dims for Proofline (e.g. 16,64,256)")
+    ap.add_argument("--hardware", "--gpu", dest="hardware", default="")
+    ap.add_argument("--proofline-target", "--target", dest="proofline_target", default="", help="Factory/class name inside --py-module for zero-GPU Proofline floor")
+    ap.add_argument("--input-shape", "--shape", "--input", dest="input_shape", default="", help="Comma-separated input tensor dims for Proofline (e.g. 16,64,256)")
     ap.add_argument("--dtype", default="bf16")
     ap.add_argument("--blueprint", action="store_true", help="Emit Proofline fusion blueprint")
     ap.add_argument("--emit-tensorlean", action="store_true", help="Emit TensorLean Spec.KernelSpec skeleton with --blueprint")
@@ -685,6 +764,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-floor-ratio", type=float, default=3.0, help="Block long runs when smoke_step_ms / floor_step_ms exceeds this ratio")
     ap.add_argument("--min-gate-min", type=float, default=15.0, help="Minimum run duration in minutes before enforcing 3x efficiency gate")
     ap.add_argument("--external-bottleneck", default="", help="Documented external bottleneck exemption (e.g. CPU physics simulator >70%%)")
+    ap.add_argument("--objective", choices=("time", "vram", "balanced"), default="balanced", help="Physical optimization objective (time, vram, or balanced)")
+    ap.add_argument("--peak-vram-gb", type=float, default=None, help="Measured or predicted peak VRAM in GB")
+    ap.add_argument("--vram-cap-gb", type=float, default=None, help="Physical GPU VRAM budget cap in GB")
+    ap.add_argument("--disable-vram-tradeoff", action="store_true", help="Disable activation-rematerialization latency slack under --objective vram")
+    ap.add_argument("--data-fill", choices=("natural", "real", "synthetic_probed", "fake_zero", "fake_uniform"), default="natural", help="Input distribution provenance for simulation/benchmark")
     ap.add_argument("--strict", action="store_true", help="Invoke Lean compiler and fail strictly on Proofline blueprint/PTX issues")
     ap.add_argument("--root", type=Path, default=None)
     ap.add_argument("--json", action="store_true")
@@ -723,6 +807,11 @@ def main(argv: list[str] | None = None) -> int:
         max_floor_ratio=args.max_floor_ratio,
         min_gate_min=args.min_gate_min,
         external_bottleneck=args.external_bottleneck,
+        objective=args.objective,
+        peak_vram_gb=args.peak_vram_gb,
+        vram_cap_gb=args.vram_cap_gb,
+        disable_vram_tradeoff=bool(args.disable_vram_tradeoff),
+        data_fill=args.data_fill,
         run_lean_compiler=bool(args.strict or args.mode == "paper"),
         strict=bool(args.strict),
         root=args.root,

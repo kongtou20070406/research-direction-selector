@@ -24,7 +24,10 @@ _SKIP_DIR_NAMES = frozenset({
     ".git", ".obsidian", ".trash", ".rds", ".gate_backup", ".gate_cache",
     "_数据", "_data", "node_modules", "__pycache__",
 })
-_SUBCOMMANDS = frozenset({"memories", "remember", "forget", "context", "file-history", "sync-plan"})
+_SUBCOMMANDS = frozenset({
+    "memories", "remember", "forget", "context", "file-history", "sync-plan",
+    "failures", "messages", "telemetry", "trace", "compact", "health",
+})
 
 
 def _ob():
@@ -105,6 +108,8 @@ def memory_sync_plan(
     include_project: bool = True,
     include_vault: bool = True,
     max_candidates: int = 120,
+    no_refresh: bool = False,
+    local_only: bool = False,
     timeout: int = 90,
     runner=subprocess.run,
     retry_backoff_s: float = 0.6,
@@ -136,6 +141,7 @@ def memory_sync_plan(
     mem_run = ob._run_obelisk_script(
         "--query", sync_js, stem="sync_plan_memories", timeout=timeout,
         runner=runner, retry_on_lock=True, retry_backoff_s=retry_backoff_s,
+        no_refresh=no_refresh, local_only=local_only,
     )
     parsed_mem = mem_run["parsed"] if isinstance(mem_run["parsed"], dict) else {}
     ob_ok = bool(mem_run["ok"] and isinstance(mem_run["parsed"], dict))
@@ -207,10 +213,13 @@ def _emit_json(payload: dict[str, Any], *, ok_key: str = "ok") -> int:
 def _main_subcommand(sub: str, rest: list[str]) -> int:
     ob = _ob()
 
-    def _mk_parser(prog: str, desc: str) -> argparse.ArgumentParser:
+    def _mk_parser(prog: str, desc: str, *, with_read_flags: bool = True) -> argparse.ArgumentParser:
         p = argparse.ArgumentParser(prog=prog, description=desc)
         p.add_argument("--timeout", type=int, default=ob.DEFAULT_TIMEOUT_SEC)
         p.add_argument("--ai", "--json", dest="as_json", action="store_true")
+        if with_read_flags:
+            p.add_argument("--no-refresh", action="store_true", help="Skip index refresh for fast parallel swarm reads")
+            p.add_argument("--local", dest="local_only", action="store_true", help="Force local SQLite DB when remote is configured")
         return p
 
     if sub == "memories":
@@ -221,6 +230,7 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
         ap.add_argument("--session-id", default=None)
         ap.add_argument("--after", default=None)
         ap.add_argument("--before", default=None)
+        ap.add_argument("--include-content", action="store_true", help="Inline memory file content (Obelisk 1.0)")
         ap.add_argument("--global", dest="global_scope", action="store_true")
         ap.add_argument("--limit", type=int, default=20)
         args = ap.parse_args(rest)
@@ -230,7 +240,8 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
             proj_path = str(Path(args.project_dir).resolve()) if args.project_dir else ws["project_root"]
         res = ob.recall_memories(
             " ".join(args.query).strip(), project=args.project, project_path=proj_path, session_id=args.session_id,
-            after=args.after, before=args.before, limit=args.limit, global_scope=args.global_scope, timeout=args.timeout,
+            after=args.after, before=args.before, limit=args.limit, include_content=args.include_content,
+            global_scope=args.global_scope, no_refresh=args.no_refresh, local_only=args.local_only, timeout=args.timeout,
         )
         if args.as_json:
             return _emit_json(res)
@@ -247,7 +258,7 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
         return 0
 
     if sub == "remember":
-        ap = _mk_parser("rds recall remember", "Register a local Markdown file in Obelisk via --attune (dry-run by default).")
+        ap = _mk_parser("rds recall remember", "Register a local Markdown file in Obelisk via --attune (dry-run by default).", with_read_flags=False)
         ap.add_argument("path", type=Path)
         ap.add_argument("--summary", required=True)
         ap.add_argument("--anchor", action="append", default=[])
@@ -274,7 +285,7 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
         return 0
 
     if sub == "forget":
-        ap = _mk_parser("rds recall forget", "Soft-archive an Obelisk memory via --attune (dry-run by default).")
+        ap = _mk_parser("rds recall forget", "Soft-archive an Obelisk memory via --attune (dry-run by default).", with_read_flags=False)
         ap.add_argument("memory_id")
         ap.add_argument("--reason", required=True)
         ap.add_argument("--apply", action="store_true")
@@ -298,7 +309,8 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
         args = ap.parse_args(rest)
         res = ob.recall_context(
             args.uuid, include_inactive=args.include_inactive,
-            raw_offset=args.raw_offset, raw_limit=args.raw_limit, timeout=args.timeout,
+            raw_offset=args.raw_offset, raw_limit=args.raw_limit,
+            no_refresh=args.no_refresh, local_only=args.local_only, timeout=args.timeout,
         )
         if args.as_json:
             return _emit_json(res)
@@ -324,7 +336,8 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
         args = ap.parse_args(rest)
         res = ob.recall_file_history(
             args.file_path, after=args.after, before=args.before,
-            limit=args.limit, include_inactive=args.include_inactive, timeout=args.timeout,
+            limit=args.limit, include_inactive=args.include_inactive,
+            no_refresh=args.no_refresh, local_only=args.local_only, timeout=args.timeout,
         )
         if args.as_json:
             return _emit_json(res)
@@ -351,7 +364,8 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
         res = ob.memory_sync_plan(
             project_root=proj_root, vault_root=args.vault,
             include_project=not args.no_project, include_vault=not args.no_vault,
-            max_candidates=args.max_candidates, timeout=args.timeout,
+            max_candidates=args.max_candidates, no_refresh=args.no_refresh,
+            local_only=args.local_only, timeout=args.timeout,
         )
         if args.as_json:
             return _emit_json(res)
@@ -373,6 +387,138 @@ def _main_subcommand(sub: str, rest: list[str]) -> int:
         for s in res["stale_memories"][:10]:
             print(f"  - [stale/{s['id']}] {s['path']} :: {s['summary'][:90]}")
         return 0 if res["ok"] else 1
+
+    if sub == "failures":
+        ap = _mk_parser("rds recall failures", "Query Obelisk 1.0 failed tool calls & domain/harness errors.")
+        ap.add_argument("query", nargs="*")
+        ap.add_argument("--project", type=Path, default=None)
+        ap.add_argument("--global", dest="global_scope", action="store_true")
+        ap.add_argument("--source", default=None)
+        ap.add_argument("--tool", dest="tool_name", default=None)
+        ap.add_argument("--after", default=None)
+        ap.add_argument("--before", default=None)
+        ap.add_argument("--domain-only", action="store_true", help="Filter UI file-read/edit churn and include harness/OOM/Lean errors")
+        ap.add_argument("--include-inactive", action="store_true")
+        ap.add_argument("--limit", type=int, default=25)
+        args = ap.parse_args(rest)
+        ws = rds_workspace.discover_workspace(args.project)
+        proj_path = str(Path(args.project).resolve()) if args.project else ws["project_root"]
+        res = ob.recall_failures(
+            " ".join(args.query).strip(), project_path=proj_path, source=args.source, tool_name=args.tool_name,
+            after=args.after, before=args.before, domain_only=args.domain_only, include_inactive=args.include_inactive,
+            limit=args.limit, global_scope=args.global_scope, no_refresh=args.no_refresh, local_only=args.local_only, timeout=args.timeout,
+        )
+        if args.as_json:
+            return _emit_json(res)
+        if not res["ok"]:
+            print(f"RDS RECALL FAILURES :: error: {res.get('error')}", file=sys.stderr)
+            return 1
+        print(f"RDS RECALL FAILURES :: count={res['count']} domain_only={res['domain_only']} ({res['elapsed_s']}s)")
+        for f in res["failures"][:15]:
+            print(f"  - [{str(f.get('timestamp') or '')[:16]}] {f.get('source')}/{f.get('tool_name')}: {str(f.get('error_preview') or '')[:140]}")
+        for h in res.get("harness_errors", [])[:10]:
+            print(f"  * [{str(h.get('timestamp') or '')[:16]}] {h.get('source')}/harness({h.get('harness_kind')}): {str(h.get('error_preview') or '')[:140]}")
+        return 0
+
+    if sub == "messages":
+        ap = _mk_parser("rds recall messages", "Bounded Obelisk 1.0 messages() window (around UUID or session).")
+        ap.add_argument("--uuid", dest="msg_uuid", default=None)
+        ap.add_argument("--around", default=None)
+        ap.add_argument("--session-id", default=None)
+        ap.add_argument("--relation", choices=("timeline", "parents"), default="timeline")
+        ap.add_argument("--before-count", type=int, default=3)
+        ap.add_argument("--after-count", type=int, default=3)
+        ap.add_argument("--role", default=None)
+        ap.add_argument("--limit", type=int, default=20)
+        ap.add_argument("--include-inactive", action="store_true")
+        args = ap.parse_args(rest)
+        res = ob.recall_messages(
+            msg_uuid=args.msg_uuid, around=args.around, session_id=args.session_id, relation=args.relation,
+            before_count=args.before_count, after_count=args.after_count, role=args.role, limit=args.limit,
+            include_inactive=args.include_inactive, no_refresh=args.no_refresh, local_only=args.local_only, timeout=args.timeout,
+        )
+        if args.as_json:
+            return _emit_json(res)
+        if not res["ok"]:
+            print(f"RDS RECALL MESSAGES :: error: {res.get('error')}", file=sys.stderr)
+            return 1
+        print(f"RDS RECALL MESSAGES :: relation={res['relation']} count={res['count']} ({res['elapsed_s']}s)")
+        for m in res["messages"]:
+            print(f"  - [{m['timestamp'][:16]}] ({m['role']}) {m['uuid']}: {m['text'][:140]}")
+        return 0
+
+    if sub == "telemetry":
+        ap = _mk_parser("rds recall telemetry", "Data-science telemetry & Error-Budget summary over Obelisk 1.0.")
+        ap.add_argument("--project", type=Path, default=None)
+        ap.add_argument("--global", dest="global_scope", action="store_true")
+        ap.add_argument("--days", type=int, default=30)
+        ap.add_argument("--min-sessions", type=int, default=3, help="Recurrence threshold for systemic Error-Budget breaches")
+        ap.add_argument("--error-budget", action="store_true", help="Highlight Error-Budget status (included by default)")
+        ap.add_argument("--refresh", action="store_true", help="Force index refresh before telemetry query")
+        args = ap.parse_args(rest)
+        ws = rds_workspace.discover_workspace(args.project)
+        proj_path = str(Path(args.project).resolve()) if args.project else ws["project_root"]
+        eff_no_refresh = True if not args.refresh else bool(args.no_refresh)
+        res = ob.recall_telemetry(
+            days=args.days, project_path=proj_path, global_scope=args.global_scope,
+            recurrence_min_sessions=args.min_sessions, no_refresh=eff_no_refresh,
+            local_only=args.local_only, timeout=args.timeout,
+        )
+        if args.as_json:
+            return _emit_json(res)
+        if not res["ok"]:
+            print(f"RDS RECALL TELEMETRY :: error: {res.get('error')}", file=sys.stderr)
+            return 1
+        eb = res["error_budget"]
+        st = "HEALTHY" if eb["budget_healthy"] else "BREACH"
+        rc_info = res["retry_cascades"]
+        print(
+            f"RDS RECALL TELEMETRY [{st}] :: days={res['days']} total_errors={res['total_tool_errors']} "
+            f"cascades(>={5}e)={rc_info['sessions_ge5']} ({round(rc_info['share'] * 100, 1)}%)"
+        )
+        for alert in eb["slo_alerts"]:
+            print(f"  ! {alert}")
+        return 0
+
+    if sub == "trace":
+        res = ob.run_trace(rest)
+        if "--json" in rest or "--ai" in rest:
+            return _emit_json(res)
+        if res.get("stdout"):
+            print(res["stdout"])
+        elif not res["ok"]:
+            print(f"RDS RECALL TRACE :: error: {res.get('error')}", file=sys.stderr)
+        return 0 if res["ok"] else 1
+
+    if sub == "compact":
+        ap = _mk_parser("rds recall compact", "Compact Obelisk 1.0 SQLite index.", with_read_flags=False)
+        ap.add_argument("--incremental", action="store_true")
+        args = ap.parse_args(rest)
+        res = ob.run_compact(incremental=args.incremental, timeout=args.timeout)
+        if args.as_json:
+            return _emit_json(res)
+        if not res["ok"]:
+            print(f"RDS RECALL COMPACT :: error: {res.get('error')}", file=sys.stderr)
+            return 1
+        print(f"RDS RECALL COMPACT [OK] :: {json.dumps(res.get('parsed'), ensure_ascii=False)}")
+        return 0
+
+    if sub == "health":
+        ap = _mk_parser("rds recall health", "Inspect Obelisk 1.0 runtime version, storage mode, remote & serve status.", with_read_flags=False)
+        args = ap.parse_args(rest)
+        res = ob.inspect_runtime_health(timeout=args.timeout)
+        if args.as_json:
+            return _emit_json(res)
+        if not res["ok"]:
+            print(f"RDS RECALL HEALTH [UNAVAILABLE] :: {res.get('error')}", file=sys.stderr)
+            return 1
+        rem_cfg = bool((res.get("remote") or {}).get("configured"))
+        srv_run = bool((res.get("serve") or {}).get("running"))
+        print(
+            f"RDS RECALL HEALTH [OK] :: version={res['version']} storage_mode={res['session_storage_mode']} "
+            f"remote_configured={rem_cfg} serve_running={srv_run}"
+        )
+        return 0
     return 2
 
 
@@ -386,8 +532,9 @@ def main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(
         description=(
-            "Bridge to upstream Obelisk CLI: session search/recent plus subcommands: "
-            "memories | remember | forget | context | file-history | sync-plan."
+            "Bridge to upstream Obelisk 1.0 CLI: session search/recent plus subcommands: "
+            "memories | remember | forget | context | file-history | sync-plan | "
+            "failures | messages | telemetry | trace | compact | health."
         )
     )
     ap.add_argument("query", nargs="*", help="Search keywords (omit to list recent project sessions & memories)")
@@ -395,6 +542,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--global", dest="global_scope", action="store_true", help="Search across all indexed projects")
     ap.add_argument("--limit", type=int, default=5, help="Max hits or sessions to return (default: 5)")
     ap.add_argument("--after", default=None, help="Optional ISO timestamp lower bound")
+    ap.add_argument("--before", default=None, help="Optional ISO timestamp upper bound")
+    ap.add_argument("--source", default=None, help="Optional provider source filter (e.g. codex, antigravity, claude)")
+    ap.add_argument("--no-refresh", action="store_true", help="Skip index refresh for fast parallel swarm reads")
+    ap.add_argument("--local", dest="local_only", action="store_true", help="Force local SQLite DB when remote is configured")
     ap.add_argument("--timeout", type=int, default=ob.DEFAULT_TIMEOUT_SEC, help="CLI timeout in seconds")
     ap.add_argument("--ai", "--json", dest="as_json", action="store_true", help="Emit compact machine-readable JSON")
     args = ap.parse_args(raw_argv)
@@ -405,12 +556,15 @@ def main(argv: list[str] | None = None) -> int:
     if q_text:
         res = ob.recall_search(
             q_text, project_path=proj_path, limit=args.limit,
-            after=args.after, global_scope=args.global_scope, timeout=args.timeout,
+            after=args.after, before=args.before, source=args.source,
+            global_scope=args.global_scope, no_refresh=args.no_refresh,
+            local_only=args.local_only, timeout=args.timeout,
         )
     else:
         res = ob.recall_recent(
-            project_path=proj_path, limit=args.limit,
-            global_scope=args.global_scope, timeout=args.timeout,
+            project_path=proj_path, limit=args.limit, source=args.source,
+            global_scope=args.global_scope, no_refresh=args.no_refresh,
+            local_only=args.local_only, timeout=args.timeout,
         )
     if args.as_json:
         return _emit_json(res)

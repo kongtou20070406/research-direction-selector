@@ -68,6 +68,7 @@ def _snapshot(
         "status": fresh["status"],
         "default_model": fresh["default_model"],
         "default_harness": fresh.get("default_harness") or "pi",
+        "ir_contract": str(fresh.get("ir_contract") or ""),
         "revision": int(fresh["revision"]),
         "budget": store.check_swarm_budget(conn, sid),
         "counts": store.counts_by_state([store.worker_projection(r) for r in all_rows]),
@@ -171,6 +172,8 @@ def swarm_call(
     auto_rework: int = 0,
     fast: bool | None = None,
     effort: str = "",
+    ir_contract: str = "",
+    write_scope: list[str] | str | None = None,
     timeout_sec: int | None = None,
     request_id: str = "",
     project_root: str | Path | None = None,
@@ -296,6 +299,19 @@ def swarm_call(
             return _err("CAPACITY", "max_parallel reached", swarm_id=swarm_id, revision=sw["revision"], retry_after_sec=12)
 
         eff_mode = workspace_mode or ("branch" if write else "inherit")
+        norm_scopes = store.normalize_write_scopes(write_scope)
+        scope_collisions = store.check_write_scope_collisions(
+            all_existing, norm_scopes, workspace_mode=eff_mode, write_enabled=bool(write),
+        )
+        if scope_collisions:
+            conn.execute("ROLLBACK")
+            return _err(
+                "WRITE_SCOPE_CONFLICT",
+                f"overlapping write_scope on active inherit-mode worker(s): {', '.join(scope_collisions[:4])}",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
+        eff_ir = (ir_contract or "").strip() or str(prow.get("ir_contract") or sw.get("ir_contract") or "").strip()
         eff_harness = req_harness or str(sw.get("default_harness") or prow.get("harness") or "pi")
         explicit_m = (model or "").strip()
         sw_def_m = "" if str(sw.get("default_model") or "").strip().lower() in ("", "auto") else str(sw["default_model"]).strip()
@@ -327,12 +343,14 @@ def swarm_call(
         conn.execute(
             "INSERT INTO workers (swarm_id, worker_name, wave, parent_workers, parent_call_id, depth, max_depth, "
             "state, harness, workspace_mode, workdir, branch, model, brief, context_refs_json, "
-            "token_budget, auto_rework_max, suspend_on_finish, fast_mode, effort, request_id, launch_id, write_enabled, verify_cmd, timeout_sec, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "token_budget, auto_rework_max, suspend_on_finish, fast_mode, effort, ir_contract, owned_paths_json, "
+            "request_id, launch_id, write_enabled, verify_cmd, timeout_sec, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 swarm_id, child_name, wave, json.dumps([parent_name], ensure_ascii=False), parent_name, child_depth, eff_max_depth,
                 eff_harness, eff_mode, str(workdir), branch, eff_model, brief_s, json.dumps(merged_refs, ensure_ascii=False),
-                eff_budget, max(0, int(auto_rework)), int(bool(suspend)), eff_fast_db, eff_effort, req or None, lid, int(bool(write)), eff_vcmd, eff_to, now, now,
+                eff_budget, max(0, int(auto_rework)), int(bool(suspend)), eff_fast_db, eff_effort, eff_ir,
+                json.dumps(norm_scopes, ensure_ascii=False), req or None, lid, int(bool(write)), eff_vcmd, eff_to, now, now,
             ),
         )
         store.bump_revision(conn, swarm_id, now=now)
@@ -719,14 +737,20 @@ def swarm_health(
         if reaped_cnt:
             alerts.append(f"reaped {reaped_cnt} dead supervisor(s)")
 
+        b_cnt_row = conn.execute("SELECT COUNT(*) AS n FROM board_posts WHERE swarm_id = ? AND kind != 'system'", (swarm_id,)).fetchone()
+        board_posts_cnt = int(b_cnt_row["n"]) if b_cnt_row else 0
+        posts_per_worker = round(board_posts_cnt / max(1, len(workers)), 2)
+
         return {
             "ok": True,
             "command": "swarm.health",
             "swarm_id": swarm_id,
             "status": fresh["status"],
+            "ir_contract": str(fresh.get("ir_contract") or ""),
             "revision": int(fresh["revision"]),
             "counts": counts,
             "budget": budget,
+            "board_chatter": {"non_system_posts": board_posts_cnt, "workers": len(workers), "posts_per_worker": posts_per_worker},
             "circuit_breaker_tripped": bool(budget["exceeded"]),
             "tripped_workers": tripped_workers,
             "reaped_count": int(reaped_cnt),

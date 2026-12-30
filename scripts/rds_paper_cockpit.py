@@ -88,16 +88,9 @@ def _resolve_roots(target: Path | None = None) -> tuple[Path, Path]:
     return root, pdir
 
 
-def _questions_path(paper_dir: Path) -> Path:
-    return paper_dir / ".rds" / "user_questions.jsonl"
-
-
-def _basis_path(paper_dir: Path) -> Path:
-    return paper_dir / ".rds" / "paper_basis.json"
-
-
-def _grant_path(paper_dir: Path) -> Path:
-    return paper_dir / ".rds" / "human_grant.json"
+def _questions_path(paper_dir: Path) -> Path: return paper_dir / ".rds" / "user_questions.jsonl"
+def _basis_path(paper_dir: Path) -> Path: return paper_dir / ".rds" / "paper_basis.json"
+def _grant_path(paper_dir: Path) -> Path: return paper_dir / ".rds" / "human_grant.json"
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -660,24 +653,34 @@ def record_critique_pass(target: Path | None, *, mode: str, manuscript_sha: str)
     grant = rds_fs_util.read_json_safe(_grant_path(pdir)) or {}
     grant_ts = str(grant.get("granted_at") or "")
     passes = list(prev.get("passes") or []) if prev.get("last_grant_at", "") == grant_ts else []
+    basis_now = rds_fs_util.read_json_safe(_basis_path(pdir)) or {}
+    b_sha = str(basis_now.get("basis_sha16") or "")
     sha = (manuscript_sha or "").strip()
     if sha:
-        passes.append({"mode": mode, "sha": sha, "ts": _utc_now()})
+        passes.append({"mode": mode, "sha": sha, "basis_sha16": b_sha, "ts": _utc_now()})
     distinct_shas = list(dict.fromkeys(p["sha"] for p in passes if isinstance(p, dict) and p.get("sha")))
-    warn = len(distinct_shas) >= 3
-    advice = (
+    if (pdir / ".rds").is_dir():
+        cpath.write_text(
+            json.dumps({"last_grant_at": grant_ts, "distinct_shas": distinct_shas, "passes": passes[-20:]}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    import rds_paper_ir_pack as _ir_pack
+
+    rb = _ir_pack.evaluate_review_error_budget(pdir, basis_now)
+    warn = len(distinct_shas) >= 3 or rb["exceeded"]
+    advice = rb["message"] if rb["exceeded"] else (
         f"EDGE-EROSION-PASS-CAP: {len(distinct_shas)} distinct manuscript revisions have undergone self-critique "
         "without a fresh human sign-off; stop stacking defensive caveats, run `rds review --compare` to check "
         "`contribution_dilution_in`, or elevate the underlying theorem/method instead of narrowing prose."
         if warn
         else ""
     )
-    if (pdir / ".rds").is_dir():
-        cpath.write_text(
-            json.dumps({"last_grant_at": grant_ts, "distinct_shas": distinct_shas, "passes": passes[-20:]}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-    return {"distinct_revisions_reviewed": len(distinct_shas), "edge_erosion_warning": warn, "advice": advice}
+    return {
+        "distinct_revisions_reviewed": len(distinct_shas),
+        "review_budget": rb,
+        "edge_erosion_warning": warn,
+        "advice": advice,
+    }
 
 
 def attach_critique_pass(target: Path | None, res: dict[str, Any]) -> None:
@@ -707,12 +710,8 @@ def integrate_verify_checks(
 
 def finalize_coverage_summary(cov: dict[str, int], check_statuses: dict[str, str]) -> dict[str, int]:
     for st_val in check_statuses.values():
-        if st_val == "PASS":
-            cov["PASS"] += 1
-        elif st_val == "FAIL":
-            cov["FAIL"] += 1
-        elif st_val in ("INCOMPLETE", "SKIPPED", "UNKNOWN"):
-            cov["UNKNOWN"] += 1
+        if st_val in ("PASS", "FAIL"): cov[st_val] += 1
+        elif st_val in ("INCOMPLETE", "SKIPPED", "UNKNOWN"): cov["UNKNOWN"] += 1
     return cov
 
 
@@ -847,6 +846,12 @@ def verify_paper_basis_contract(
         elif abs_now.get("band") == "warn":
             warnings.append(f"ABSTRACT-LONG: {abs_now['gauge']}")
 
+    import rds_paper_ir_pack as _ir_pack
+
+    rb = _ir_pack.evaluate_review_error_budget(pdir, basis)
+    if rb.get("exceeded"):
+        warnings.append(rb["message"])
+
     n_prose_thms = len(_THM_BLOCK_RE.findall(mv["main_body"]))
     n_curated_main = len(pl.get("main") or [])
     if n_curated_main and n_prose_thms > n_curated_main + 2:
@@ -915,6 +920,11 @@ def main(argv: list[str] | None = None) -> int:
     p_dc.add_argument("--failures", type=int, default=0)
     p_dc.add_argument("--dry-run", action="store_true")
 
+    p_pk = sub.add_parser("pack", help="Export self-contained Front-End Semantic IR Pack (`.rds/semantic_ir_pack.md`)")
+    p_pk.add_argument("target", nargs="?", type=Path, default=None)
+    p_pk.add_argument("--out", type=Path, default=None)
+    p_pk.add_argument("--json", action="store_true")
+
     p_stat = sub.add_parser("status", help="Show post-`/compact` NEXT.md recovery & tri-state coverage")
     p_stat.add_argument("target", nargs="?", type=Path, default=None)
     p_stat.add_argument("--json", action="store_true")
@@ -926,15 +936,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcmd == "curate":
         _csv = lambda s: [x.strip() for x in s.split(",") if x.strip()] if s else None
         basis = compile_paper_basis(
-            args.target,
-            thesis=args.thesis,
-            foil=args.foil,
-            running_example=args.example,
-            main_ids=_csv(args.main),
-            appendix_ids=_csv(args.appendix),
-            reserve_ids=_csv(args.reserve),
+            args.target, thesis=args.thesis, foil=args.foil, running_example=args.example,
+            main_ids=_csv(args.main), appendix_ids=_csv(args.appendix), reserve_ids=_csv(args.reserve),
         )
         print(json.dumps(basis, ensure_ascii=False, indent=2) if args.json else basis["decision_card_zh"], end="")
+        return 0
+    if args.subcmd == "pack":
+        import rds_paper_ir_pack as _ir_pack
+
+        pk = _ir_pack.build_semantic_ir_pack(args.target, out_path=args.out)
+        print(json.dumps(pk, ensure_ascii=False, indent=2) if args.json else pk["markdown"], end="")
         return 0
     if args.subcmd == "grant":
         g = record_human_grant(args.target, scope=args.scope, decision=args.decision, candidate_id=args.candidate)
