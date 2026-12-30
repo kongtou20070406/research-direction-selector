@@ -186,7 +186,7 @@ def try_recover_stale_lock(lock_path: Path, stale_sec: float, *, host: str = _HO
 
 
 @contextlib.contextmanager
-def program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 5.0, host: str = _HOST):
+def program_lock(path: Path, *, stale_sec: float = 30.0, wait_sec: float = 15.0, host: str = _HOST):
     """Acquire an exclusive atomic lockfile beside ``path`` with stale-lock recovery."""
     lock_path = path.with_name(f".{path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)

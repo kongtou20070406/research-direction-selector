@@ -352,68 +352,86 @@ def audit_post_compact_output(
 
 
 def main(argv: list[str] | None = None) -> int:
-    common_top = argparse.ArgumentParser(add_help=False)
-    common_top.add_argument("--target", type=Path, default=None)
-    common_top.add_argument("--json", action="store_true", default=False)
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--target", type=Path, default=argparse.SUPPRESS)
-    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    ap = argparse.ArgumentParser(prog="rds pin", description="Project-root compaction-proof SessionPins manager.", parents=[common_top])
+    raw = list(sys.argv[1:] if argv is None else argv)
+    ext_target: Path | None = None
+    ext_json = False
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok == "--json":
+            ext_json = True
+            idx += 1
+        elif tok == "--target" and idx + 1 < len(raw):
+            ext_target = Path(raw[idx + 1])
+            idx += 2
+        elif tok.startswith("--target="):
+            ext_target = Path(tok.split("=", 1)[1])
+            idx += 1
+        else:
+            cleaned.append(tok)
+            idx += 1
+
+    ap = argparse.ArgumentParser(prog="rds pin", description="Project-root compaction-proof SessionPins manager.")
+    ap.add_argument("--target", type=Path, default=None, help="Optional project root target")
+    ap.add_argument("--json", action="store_true", help="Output JSON")
     sub = ap.add_subparsers(dest="subcmd")
 
-    p_add = sub.add_parser("add", help="Pin a locked invariant across /compact", parents=[common])
+    p_add = sub.add_parser("add", help="Pin a locked invariant across /compact")
     p_add.add_argument("text")
     p_add.add_argument("--scope", default="global")
     p_add.add_argument("--token", default="")
 
-    p_rm = sub.add_parser("rm", help="Revoke/retire a locked invariant by ID or substring", parents=[common])
+    p_rm = sub.add_parser("rm", help="Revoke/retire a locked invariant by ID or substring")
     p_rm.add_argument("key")
 
-    p_q = sub.add_parser("question", help="Record an open researcher question at project root", parents=[common])
+    p_q = sub.add_parser("question", help="Record an open researcher question at project root")
     p_q.add_argument("text")
 
-    p_res = sub.add_parser("resolve", help="Resolve an open question by ID or 'latest'", parents=[common])
+    p_res = sub.add_parser("resolve", help="Resolve an open question by ID or 'latest'")
     p_res.add_argument("qid")
     p_res.add_argument("answer")
 
-    p_tb = sub.add_parser("tombstone", help="Record a falsified branch tombstone with explicit un-prune trigger", parents=[common])
+    p_tb = sub.add_parser("tombstone", help="Record a falsified branch tombstone with explicit un-prune trigger")
     p_tb.add_argument("hypothesis")
     p_tb.add_argument("--by", default="empirical_probe")
     p_tb.add_argument("--metric", default="")
     p_tb.add_argument("--unprune", default="")
 
-    p_pr = sub.add_parser("profile", help="Pin explicit domain profile", parents=[common])
+    p_pr = sub.add_parser("profile", help="Pin explicit domain profile")
     p_pr.add_argument("profile", choices=rds_toolkits.PROJECT_PROFILES)
 
-    sub.add_parser("show", help="Show active SessionPins", parents=[common])
-    sub.add_parser("recover", help="Emit <=15-line post-compaction Locked Constraint Header", parents=[common])
+    sub.add_parser("show", help="Show active SessionPins")
+    sub.add_parser("recover", help="Emit <=15-line post-compaction Locked Constraint Header")
 
-    args = ap.parse_args(argv)
+    args = ap.parse_args(cleaned)
+    eff_target = ext_target if ext_target is not None else args.target
+    eff_json = bool(ext_json or args.json)
     sc = args.subcmd or "show"
     try:
         if sc == "add":
-            res: Any = add_invariant(args.target, args.text, scope=args.scope, required_token=args.token)
+            res: Any = add_invariant(eff_target, args.text, scope=args.scope, required_token=args.token)
         elif sc == "rm":
-            res = remove_invariant(args.target, args.key)
+            res = remove_invariant(eff_target, args.key)
         elif sc == "question":
-            res = add_question(args.target, args.text)
+            res = add_question(eff_target, args.text)
         elif sc == "resolve":
-            res = resolve_question(args.target, args.qid, args.answer)
+            res = resolve_question(eff_target, args.qid, args.answer)
         elif sc == "tombstone":
-            res = add_tombstone(args.target, args.hypothesis, falsified_by=args.by, metric_summary=args.metric, un_prune_trigger=args.unprune)
+            res = add_tombstone(eff_target, args.hypothesis, falsified_by=args.by, metric_summary=args.metric, un_prune_trigger=args.unprune)
         elif sc == "profile":
-            root, _ = resolve_project_root(args.target)
+            root, _ = resolve_project_root(eff_target)
             pins = load_pins(root)
             pins["domain_profile"] = args.profile
             res = save_pins(root, pins)
         elif sc == "recover":
-            hdr = render_recovery_header(args.target)
-            print(json.dumps({"ok": True, "header": hdr}, ensure_ascii=False) if args.json else hdr, end="" if not args.json else "\n")
+            hdr = render_recovery_header(eff_target)
+            print(json.dumps({"ok": True, "header": hdr}, ensure_ascii=False) if eff_json else hdr, end="" if not eff_json else "\n")
             return 0
         else:
-            res = load_pins(args.target)
+            res = load_pins(eff_target)
     except ValueError as exc:
-        if args.json:
+        if eff_json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         else:
             print(f"rds pin: {exc}", file=sys.stderr)
