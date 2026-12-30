@@ -66,32 +66,22 @@ def _atomic_spans(s: str) -> list[tuple[int, int, str]]:
     i, n = 0, len(s)
     while i < n:
         if s[i] == "\\" and i + 1 < n:
-            i += 2
-            continue
+            i += 2; continue
         if s[i] == "`":
             j = i
-            while j < n and s[j] == "`":
-                j += 1
+            while j < n and s[j] == "`": j += 1
             delim = s[i:j]
             k = s.find(delim, j)
             end = k + len(delim) if k != -1 else n
-            spans.append((i, end, delim))
-            i = end
-            continue
+            spans.append((i, end, delim)); i = end; continue
         if s[i] == "$":
             delim = "$$" if s[i : i + 2] == "$$" else "$"
             j = i + len(delim)
             while j < n:
-                if s[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if s.startswith(delim, j):
-                    j += len(delim)
-                    break
+                if s[j] == "\\" and j + 1 < n: j += 2; continue
+                if s.startswith(delim, j): j += len(delim); break
                 j += 1
-            spans.append((i, j, delim))
-            i = j
-            continue
+            spans.append((i, j, delim)); i = j; continue
         i += 1
     return spans
 
@@ -346,6 +336,19 @@ def _auto_behavior(payload: dict[str, Any], *, raw_text: str = "") -> dict[str, 
     return None
 
 
+def _auto_abstract_gauge(payload: dict[str, Any], *, raw_text: str = "") -> dict[str, Any]:
+    if isinstance(payload.get("abstract_gauge"), dict): return dict(payload["abstract_gauge"])
+    try:
+        import rds_paper_cockpit as _rpc, rds_paper_theory_ml as _rptm
+        rt = str(payload.get("resolved_target") or "").strip()
+        if rt and (p := Path(rt)).exists():
+            txt = _rpc.build_manuscript_view(p if p.is_dir() else p.parent)["expanded"] if p.is_dir() else p.read_text(encoding="utf-8-sig", errors="replace")
+            return _rptm.measure_abstract(txt)
+        if raw_text: return _rptm.measure_abstract(raw_text)
+    except Exception: pass
+    return {"present": False}
+
+
 def _format_experience_scorecard(exp: dict[str, Any] | None) -> str:
     if not isinstance(exp, dict):
         return ""
@@ -445,6 +448,13 @@ def format_stanford_review(
             cadence_line = "companion not installed (advisory skipped)"
     auto_fixes = list(dict.fromkeys(auto_fixes))
     human_decisions = list(dict.fromkeys(human_decisions))
+    abs_g = _auto_abstract_gauge(payload)
+    if abs_g.get("present") and abs_g.get("band") in ("warn", "overlong"):
+        auto_fixes.insert(
+            0,
+            f"[AI Autonomous Decision · Trim Abstract ({abs_g['words']}w/{abs_g['arxiv_chars']}c -> 140-190w)] "
+            "Relocate parenthetical sub-extensions & secondary clauses to §1/Body (keep 1 para, 4-6 crisp sents, max <=42w, <=1920 arXiv chars)",
+        )
 
     outlook = _overall_outlook(payload, ev_gaps=ev_gaps, exp_frictions=exp_frictions)
     mode = _clean(payload.get("mode") or "review", 24)
@@ -468,6 +478,8 @@ def format_stanford_review(
     base_line = _format_baseline_delta_line(payload)
     if base_line:
         lines.append(f"- **Subscores & Baseline Delta**: {base_line}")
+    if abs_g.get("present"):
+        lines.append(f"- **Abstract Gauge**: {abs_g['gauge']}")
     lines.extend([
         f"- **Cadence Signal (Advisory Only)**: {cadence_line}",
         "",
@@ -506,13 +518,8 @@ def format_stanford_review(
     else:
         lines.append("- Structural check run (no scored strengths list emitted in this mode).")
 
-    lines.extend(["", "## 4. Potential Reasons for Rejection (Weaknesses)"])
-    lines.append("### 4a. Scientific & Evidence Gaps")
-    if ev_gaps:
-        for g in ev_gaps[:6]:
-            lines.append(f"- **[{_clean(g.get('location') or 'Evidence', 64)}]** {_clean(g.get('issue'), 380)}")
-    else:
-        lines.append("- None detected.")
+    lines.extend(["", "## 4. Potential Reasons for Rejection (Weaknesses)", "### 4a. Scientific & Evidence Gaps"])
+    lines.extend([f"- **[{_clean(g.get('location') or 'Evidence', 64)}]** {_clean(g.get('issue'), 380)}" for g in ev_gaps[:6]] if ev_gaps else ["- None detected."])
     lines.append("### 4b. Paper-vs-Lab-Report & Readability Friction")
     if exp_frictions:
         for f in exp_frictions[:6]:
@@ -524,26 +531,19 @@ def format_stanford_review(
         d_cnt = int(ch.get("dropped_count") or len(dropped_fps))
         grounds = sorted({str(d.get("ground") or "") for d in dropped_fps if isinstance(d, dict) and d.get("ground")})
         g_s = f" ({', '.join(grounds[:4])})" if grounds else ""
-        lines.append(
-            f"- *2-Pass Challenger Audit*: filtered {d_cnt} false positive(s){g_s} so only verified blockers remain."
-        )
-    sc_line = _format_experience_scorecard(eff_exp)
-    if sc_line:
+        lines.append(f"- *2-Pass Challenger Audit*: filtered {d_cnt} false positive(s){g_s} so only verified blockers remain.")
+    if sc_line := _format_experience_scorecard(eff_exp):
         lines.append(f"- **Prose Style & Reader-Experience Scorecard (L5->L1)** *(advisory)*: {sc_line}")
     if isinstance(eff_cad, dict) and eff_cad.get("top_channel_drivers"):
         drv_parts = [
-            f"{_clean(d.get('channel') or d.get('name'), 28)}={d.get('attribution', d.get('score', ''))}"
-            if isinstance(d, dict)
-            else _clean(d, 40)
+            f"{_clean(d.get('channel') or d.get('name'), 28)}={d.get('attribution', d.get('score', ''))}" if isinstance(d, dict) else _clean(d, 40)
             for d in _as_list(eff_cad.get("top_channel_drivers"))[:3]
         ]
         lines.append(f"- **Cadence IG Channel Drivers** *(advisory)*: {', '.join(p for p in drv_parts if p)}")
 
     lines.extend(["", "## 5. Actionable Revision Roadmap (Zero-Cognitive-Load Split)"])
     import rds_research_audit as _rra
-
-    if mu_lines := _rra.render_method_upgrade_section(payload):
-        lines.extend(mu_lines)
+    if mu_lines := _rra.render_method_upgrade_section(payload): lines.extend(mu_lines)
     lines.append("### AI Auto-Fix Queue (Zero Human Effort Needed)")
     lines.extend([f"- {af}" for af in auto_fixes[:9]] if auto_fixes else ["- No automated prose or relocation edits required."])
     lines.append("### Human Decisions Needed (<= 2 High-Leverage Questions Only)")
@@ -552,17 +552,13 @@ def format_stanford_review(
     shown_hd = sci_decs[:2] + del_decs[:5]
     if shown_hd:
         if sci_decs:
-            lines.append(
-                "- *ROI Protocol*: Check existing tables first to refute redundant demands -> "
-                "run ~1-min zero-training probes before committing GPU training; hold Abstract/Intro until approved."
-            )
+            lines.append("- *ROI Protocol*: Check existing tables first to refute redundant demands -> "
+                         "run ~1-min zero-training probes before committing GPU training; hold Abstract/Intro until approved.")
         lines.extend(f"- {hd}" for hd in shown_hd)
-        if len(sci_decs) > 2:
-            lines.append(f"- *(+{len(sci_decs) - 2} additional scientific item(s) logged in full JSON)*")
+        if len(sci_decs) > 2: lines.append(f"- *(+{len(sci_decs) - 2} additional scientific item(s) logged in full JSON)*")
     else:
         lines.append("- None — no scientific commitment or sentence deletion requires human sign-off.")
-    if out_dir is not None:
-        lines.extend(["", f"*Full machine artifacts: `{out_dir}`*"])
+    if out_dir is not None: lines.extend(["", f"*Full machine artifacts: `{out_dir}`*"])
     return "\n".join(lines).rstrip() + "\n"
 
 

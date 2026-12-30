@@ -366,7 +366,21 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
 
     paper_next_hint = ""
     decisions_count = 0
+    abstract_status: dict | None = None
     if pdir:
+        try:
+            import rds_paper_cockpit as _rpc_st
+            abs_m = _rpc_st.build_manuscript_view(pdir).get("abstract") or {}
+            if abs_m.get("present"):
+                abstract_status = {
+                    k: abs_m[k] for k in ("words", "sentences", "max_sent_words", "arxiv_chars", "band", "gauge") if k in abs_m
+                }
+                if abs_m.get("band") == "overlong":
+                    defects.append(f"ABSTRACT_OVERLONG: {abs_m['gauge']}")
+                elif abs_m.get("band") == "warn":
+                    advisories.insert(0, f"ABSTRACT_LONG: {abs_m['gauge']}")
+        except Exception:
+            pass
         q_file = pdir / ".rds" / "user_questions.jsonl"
         if q_file.is_file():
             open_qs = [r for r in read_jsonl_tail(q_file)[0] if isinstance(r, dict) and r.get("status") == "open"]
@@ -466,6 +480,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             "polish_active": bool(ws.get("polish_snapshot")),
             "paper_next": paper_next_hint,
             "decisions_logged": decisions_count,
+            "abstract": abstract_status,
         },
         "program": prog_summary,
         "recent_runs": run_scan["recent_runs"],
@@ -521,6 +536,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Goal    : {st['surface']['goal']}")
     if st["surface"]["beliefs"]:
         print(f"Beliefs : {st['surface']['beliefs']}")
+    if st["surface"].get("abstract"):
+        print(f"Abstract: {st['surface']['abstract']['gauge']}")
     if st["program"]:
         c = st["program"]["counts"]
         print(

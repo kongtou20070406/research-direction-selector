@@ -488,13 +488,9 @@ def check_narrative_texts(
             _emit(warnings, "NARR-ABS-4DEC", "abstract: 4-decimal numeral in Abstract (use concise rounded anchors)")
         if abs_soup := rds_paper_theory_ml.scan_abstract_math_soup(abs_raw):
             _emit(warnings, "NARR-ABS-MATH-SOUP", f"abstract: formula clutter in Abstract ({abs_soup}); state the 4 outsider beats in plain words without inline equation soup")
-        abs_plain = latex_text.latex_to_text(abs_raw)
-        abs_en_w, abs_zh_c = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", abs_plain)), len(re.findall(r"[\u4e00-\u9fff]", abs_plain))
-        if abs_en_w > 250 or abs_zh_c > 380:
-            _emit(warnings, "NARR-ABSTRACT-OVERLONG", f"abstract: Abstract is {abs_en_w}w/{abs_zh_c}zh (>250w/380zh venue ceiling); compress toward 150-200 words")
-        elif _TWO_COL_RE.search(combined_clean) and abs_en_w > 200:
-            _emit(warnings, "NARR-ABS-2COL-LONG", f"abstract: 2-column Abstract is {abs_en_w}w (>200w target); "
-                  "trim bookkeeping/secondary numbers to <=200w while keeping 4-beat zero-math flow")
+        doc_with_abs = combined_clean[: abs_m.start()] + f"\\begin{{abstract}}{abs_raw}\\end{{abstract}}" + combined_clean[abs_m.end() :]
+        for abs_code, abs_msg in rds_paper_theory_ml.scan_abstract_length(doc_with_abs):
+            _emit(warnings, abs_code, abs_msg)
     rds_paper_front_read.check_front_door_readability(main_body, lambda c, m: _emit(warnings, c, m), latex_to_text_fn=latex_text.latex_to_text)
     for lh in rds_paper_behavior.check_lab_report_register(main_body):
         _emit(warnings, "LAB-REPORT-REGISTER", str(lh.get("message") or "").removeprefix("LAB-REPORT-REGISTER ").strip())

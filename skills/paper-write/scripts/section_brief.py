@@ -31,13 +31,13 @@ _VENUE_CUES: dict[str, str] = {
 
 SECTION_CARDS: dict[str, dict[str, Any]] = {
     "abstract": {
-        "title": "Abstract One-Shot Card (4-Beat Contract)",
+        "title": "Abstract One-Shot Card (4-Beat Contract · 130-190w / 4-6 Sentences / <=1,920 arXiv Chars)",
         "moves": [
             "1. Beat 1 — Importance (~15%, 1 sent): state what the domain/problem is and why it matters directly for a zero-background reader (zero 'In recent years'; never open Sentence 1 with parameter count, latency, or score).",
             "2. Beat 2 — Prior Landscape & Causal Motivation (~25-30%, 1-2 sents): state what prior work does and WHY it hits a concrete wall or structural trade-off at the mechanism level.",
             "3. Beat 3 — What We Solve (~30-35%, 2 sents): state the unified top-level mechanism and core property changed in plain English (L1 Concrete Subject + Active Verb); keep hyperparameters, kernel flags, and ablation-control names out of the Abstract.",
             "4. Beat 4 — Compact Results (<=25-30%, 1-2 sents): report only the headline takeaway with 0-3 decisive numbers, anchored by a crisp <=16w sentence (L2), stopping cleanly without ', demonstrating/highlighting...' commentary tails (L3).",
-            "5. Layering: keep the L5 4 outsider beats (Importance -> Prior Landscape -> Pain Point -> What We Solve) and 0-3 headline results in the Abstract; move secondary ablations, paired-interval/seed disclaimers, cross-task sub-splits, version pins, and GPU/kernel specs to Experiments, Setup, Tables, and Limitations.",
+            "5. Layering: keep a single-paragraph 130-190w Abstract (<=200w ceiling, 4-6 sentences, max sentence <=42w, <=1,920 arXiv chars) along the L5 4 outsider beats with 0-3 headline results; never splice `(including ...)` / `---...---` side-extension lists into 50w+ sentences, and relocate sub-extensions, ablations, paired-interval/seed disclaimers, and GPU specs to §1, Setup, Tables, and Limitations.",
         ],
         "good_exemplar": "[He et al., CVPR 2016 (ResNet) — Real Failure-Turn + Mechanism] Deeper neural networks are more difficult to train: degradation is not caused by overfitting, as adding more layers leads to higher training error. We explicitly reformulate the layers as learning residual functions with reference to the layer inputs, instead of learning unreferenced functions. On ImageNet we evaluate residual nets up to 152 layers---8x deeper than VGG yet lower complexity---reaching 3.57% test error.",
         "bad_antipattern": "[LLM Inverted / Mini-Rebuttal Abstract] We present a 3.4M-parameter network running in 18 ms on a single GPU under graph capture. A shuffled-control ablation shows disrupting ordering retains most gains while remaining unresolved on a held-out split with wide paired intervals, whereas under a matched recipe Method A leads Task 1 and Method B leads Task 2, achieving 84.2% F1, 86.1% accuracy, and 1.9x throughput.",
