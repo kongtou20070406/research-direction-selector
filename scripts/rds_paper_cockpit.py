@@ -316,9 +316,11 @@ def render_cocreation_card(basis: dict[str, Any], *, open_qs: list[dict[str, Any
     upgs = basis.get("upgrade_tasks") or []
     if upgs:
         u0 = upgs[0]
-        lines.append(f"- **方法/证明升维选项 A（推荐）**：回 `solve` 处理 `{u0['title']}`（优于正文叠免责限定）")
-        lines.append("- **收窄边界选项 B**：保持现有证明/实验不变，将技术条件放入 `Standing Setup` 或定理后 `Remark`")
-    lines.append("- **拍板方式**：直接用 1–2 句中文回复主线/裁剪或 A/B 选项（无需手填 `blueprint.md` 或敲命令）。")
+        lines.append(
+            f"- **AI 默认升维决策（0-GPU 自主优先）**：先在候选区/solve 统一 `{u0['title']}`"
+            "（证伪不过线再退回 `Standing Setup` / `Remark`，禁塞摘要免责或抛假 A/B）"
+        )
+    lines.append("- **拍板方式**：仅需用 1–2 句中文确认核心主线/靶子与主干裁剪（0-GPU 证明压缩与 `.rds/candidates/` 试写由 AI 自主推进）。")
     return "\n".join(lines[:22]) + "\n"
 
 
@@ -368,11 +370,17 @@ def _render_next_md(basis: dict[str, Any], grant: dict[str, Any] | None, open_qs
     if open_qs:
         lines.append(f"- BLOCKING STEP 0: Answer user question `{open_qs[0]['id']}` FIRST: {open_qs[0]['question'][:100]}")
     elif not g_match:
-        lines.append("- NEXT: Show <=22L Chinese Co-Creation Card; wait for human reply -> `rds paper grant --scope wave1`.")
+        lines.append(
+            "- NEXT: Show <=22L Chinese Card for Thesis/Foil sign-off; autonomously compress Book proofs & "
+            "stage `.rds/candidates/wave1/` (do not idle or overwrite canonical `.tex`)."
+        )
     elif g_scope == "wave1":
         lines.append("- NEXT: Draft ONLY `Abstract + §1–§2` (in `.rds/candidates/wave1/` or <=2 files) & pass `rds verify --stage wave1`.")
     else:
-        lines.append("- NEXT: Draft/revise cleanly (`elevate > narrow`; crisp theorems + Remark; `Concluding Remarks and Open Problems`).")
+        lines.append(
+            "- NEXT: Execute 0-GPU proof/probe upgrades directly (`rds paper decide`, `elevate > narrow`; "
+            "no strawman A/B; crisp theorems + Remark; `Concluding Remarks and Open Problems`)."
+        )
     return "\n".join(lines[:16]) + "\n"
 
 
@@ -628,6 +636,28 @@ def emit_solve_task(
     return rec
 
 
+def decide_and_record(
+    target: Path | None,
+    summary: str,
+    *,
+    record: bool = True,
+    **decision_kwargs: Any,
+) -> dict[str, Any]:
+    """Evaluate decision quality/autonomy via `rds_research_audit.evaluate_decision` and log to `.rds/decisions.jsonl`."""
+    import rds_research_audit as _rra
+
+    ev = _rra.evaluate_decision(summary, **decision_kwargs)
+    _, pdir = _resolve_roots(target)
+    if record and pdir.is_dir():
+        dpath = pdir / ".rds" / "decisions.jsonl"
+        dpath.parent.mkdir(parents=True, exist_ok=True)
+        rows = _read_jsonl(dpath)
+        ev = {"id": f"DEC-{len(rows) + 1:03d}", "created_at": _utc_now(), **ev}
+        with dpath.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    return ev
+
+
 def record_critique_pass(target: Path | None, *, mode: str, manuscript_sha: str) -> dict[str, Any]:
     """Track cross-mode review/reader/closeread/outline passes on distinct manuscript SHAs to stop 6-round edge erosion."""
     _, pdir = _resolve_roots(target)
@@ -869,6 +899,22 @@ def main(argv: list[str] | None = None) -> int:
     p_el.add_argument("--prop", default="")
     p_el.add_argument("--details", default="")
 
+    p_dc = sub.add_parser("decide", help="4-gate decision quality & autonomy triage (`AUTONOMOUS_EXECUTE` vs `PROBE_FIRST` vs `PARETO`)")
+    p_dc.add_argument("summary")
+    p_dc.add_argument("--target", type=Path, default=None)
+    p_dc.add_argument("--chosen", default="elevate_proof")
+    p_dc.add_argument("--alt", default="none")
+    p_dc.add_argument("--elevation-available", action="store_true")
+    p_dc.add_argument("--gpu-min", type=float, default=0.0)
+    p_dc.add_argument("--probe-min", type=float, default=0.0)
+    p_dc.add_argument("--unprobed", action="store_true")
+    p_dc.add_argument("--falsify-line", default="")
+    p_dc.add_argument("--ab-poll", action="store_true")
+    p_dc.add_argument("--changes-goal-or-sampling", action="store_true")
+    p_dc.add_argument("--deletes-prose-or-component", action="store_true")
+    p_dc.add_argument("--failures", type=int, default=0)
+    p_dc.add_argument("--dry-run", action="store_true")
+
     p_stat = sub.add_parser("status", help="Show post-`/compact` NEXT.md recovery & tri-state coverage")
     p_stat.add_argument("target", nargs="?", type=Path, default=None)
     p_stat.add_argument("--json", action="store_true")
@@ -913,6 +959,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcmd == "elevate":
         print(json.dumps(emit_solve_task(args.target, title=args.title, kind=args.kind, target_prop=args.prop, details=args.details), ensure_ascii=False))
         return 0
+    if args.subcmd == "decide":
+        dec_res = decide_and_record(
+            args.target, args.summary, record=not args.dry_run, chosen_kind=args.chosen, alternative_kind=args.alt,
+            elevation_available=args.elevation_available, gpu_minutes=args.gpu_min, cpu_probe_minutes=args.probe_min,
+            probed_yet=not args.unprobed, falsification_line=args.falsify_line, ab_poll=args.ab_poll,
+            changes_goal_or_sampling=args.changes_goal_or_sampling,
+            deletes_prose_or_verified_component=args.deletes_prose_or_component, consecutive_failures=args.failures,
+        )
+        print(json.dumps(dec_res, ensure_ascii=False))
+        return 0 if dec_res.get("quality_ok") else 1
     root, pdir = _resolve_roots(args.target)
     chk = verify_paper_basis_contract(pdir, project_root=root)
     nxt = (pdir / ".rds" / "NEXT.md").read_text(encoding="utf-8", errors="replace") if (pdir / ".rds" / "NEXT.md").is_file() else ""

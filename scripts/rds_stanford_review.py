@@ -213,8 +213,7 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
     if not ev_gaps and not exp_frictions:
         for r in reviews:
             for w in _as_list(r.get("weaknesses")):
-                cw = _clean(w, 360)
-                if cw:
+                if cw := _clean(w, 360):
                     exp_frictions.append({"location": r.get("persona") or "Review", "issue": cw, "destination": "in_place"})
 
     # Front-read 2-pass causal semantic findings (from --mode outline)
@@ -272,9 +271,11 @@ def _collect_items(payload: dict[str, Any]) -> dict[str, Any]:
     for r in reviews:
         for mu in _as_list(r.get("method_upgrade_ideas"))[:3]:
             if isinstance(mu, dict) and (sug := _clean(mu.get("suggestion"), 260)):
-                kind_u = _clean(mu.get("kind") or "elevate_theory", 24)
-                cost_u = _clean(mu.get("cost") or "~5-15m", 24)
-                human_decisions.append((-2, f"[Elevate Science/Proof First ({kind_u} | {cost_u}) — Beat Disclaimer Hedging] {sug}"))
+                kind_u, cost_u = _clean(mu.get("kind") or "elevate_theory", 24), _clean(mu.get("cost") or "~5-15m", 24)
+                if _TRAIN_RUN_RE.search(f"{sug} {cost_u}"):
+                    human_decisions.append((-2, f"[Elevate Science/Proof First ({kind_u} | {cost_u}) — GPU Budget Fork] {sug}"))
+                else:
+                    auto_fixes.insert(0, f"[AI Autonomous Decision · Elevate Science/Proof First ({kind_u} | {cost_u})] {sug}")
     for am in _as_list(triage.get("amplify_moves"))[:4]:
         if isinstance(am, dict) and (act_raw := str(am.get("action") or "").strip()):
             lev, act_clean = _clean(am.get("lever") or "framing", 20), _clean(act_raw, 340)

@@ -18,7 +18,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "Run `rds status --ai` silently first. Report deltas plainly in chat: lead with prior-overturning findings, use <=5-row clean tables, keep the 5 auditable technical details and symmetric A/B options, and delegate heavy work to subagents.",
+  "then": "Run `rds status --ai` silently first. Decide reversible/dominated forks directly (probe <=5m forks first; ban strawman A/B); report deltas plainly with <=5-row tables, 5 technical details, and symmetric A/B only on true Pareto forks.",
   "subroutes": [
     {
       "id": "plain-habits",

@@ -10,16 +10,16 @@ Ground papers in **evidence integrity**, **narrative economy**, and **structural
 ## Entry Triage (Three-Track Routing)
 
 Route drafts ([method-story-guide.md](references/method-story-guide.md)):
-- **Track 1 (Method/Evidence)**: Control/proof gap -> freeze LaTeX, elevate mechanism (`elevate > narrow`), clear `--tier method`.
+- **Track 1 (Method/Evidence)**: Control/proof gap -> freeze LaTeX, autonomously execute 0-GPU mechanism/proof elevation (`rds paper decide`, `elevate > narrow`, no strawman A/B), clear `--tier method`.
 - **Track 2 (Structure)**: Broken story -> `rds paper curate`, rewrite, clear `--tier novelty`.
 - **Track 3 (Polish)**: Method & structure clear (`>=4.5/6.0` via `--scored`) -> max 2 rounds `--tier exposition` + `--compare`.
 - **Open research**: Unless `--deadline`/`deadline_freeze: true`, surface `/unify` · `/lakatos` upgrades with edits.
 
 ## Co-Creation Cockpit (CLI is for AI only · No One-Shot `.tex`)
 
-- **Stage 0 (`rds paper curate`)**: Answer questions first. Present `<=22L` card (`ABT` Foil + 1 Toy Example + `Main(3-5)|Appendix|Reserve` + native-language 1-sentence 4-beat outsider funnel) & `--mode pitch`; log `rds paper grant --scope wave1` (**STOP before `.tex`**; stage in `.rds/candidates/`).
+- **Stage 0 (`rds paper curate`)**: Answer questions first. Show `<=22L` card (`ABT` Foil + Toy Example + `Main(3-5)|Appendix|Reserve` + native-language 1-sentence 4-beat outsider funnel) & `--mode pitch`; log `rds paper grant --scope wave1` (stage in `.rds/candidates/`, do not idle).
 - **Wave-1 Pilot**: Draft ONLY `Abstract+§1-§2` (`<=2` files/turn) via `rds brief --paper` (**Page-1 firewall**), clear `rds verify --stage wave1`, then §3+ in waves.
-- **Review & Submit**: Run `rds issues ingest`, `rds verify`, `--mode reader` -> `review_stanford.md` (**never silently delete sentences—ask Keep/Relocate/Delete**; `elevate > narrow`), `rds review --compact` (2-round cap -> `freeze`|`--rollback`), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`, `rds bilingual`, `rds revision-pdf`. Rebuttals: [rebuttal.md](references/rebuttal.md).
+- **Review & Submit**: Run `rds issues ingest`, `rds verify`, `--mode reader` -> `review_stanford.md` (**never silently delete sentences—ask Keep/Relocate/Delete**; `elevate > narrow`), `rds review --compact` (2-round cap -> `freeze`|`--rollback`), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`, `rds bilingual`, `rds revision-pdf`.
 
 ## Read on Demand
 

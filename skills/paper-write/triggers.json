@@ -67,7 +67,7 @@
         "\\b(?:polish|tighten|de-?scar|over-?defen\\w*|camera[- ]ready|final\\s+pass|read[- ]through)\\b"
       ],
       "ref": "references/writing-craft.md#calm-revision-discipline",
-      "then": "Silent rds issues ingest + outline|reader (native 1-sent/para + plain outline/claim table); Three-Track: Track 1 evidence, Track 2 whole-paragraph rewrite, Track 3 single-section close-read.",
+      "then": "rds issues ingest+outline|reader (native 1-sent/para + plain outline/claim table); Three-Track: Track 1 auto-elevate, Track 2 whole-paragraph rewrite, Track 3 single-section close-read.",
       "state_trigger": "populated_manuscript",
       "cooldown_turns": 3
     }
