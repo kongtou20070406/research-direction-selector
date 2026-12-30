@@ -89,7 +89,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _is_real_disk_path(p: Path) -> bool:
-    return getattr(Path.read_text, "__module__", "") == "pathlib" and p.exists()
+    return str(getattr(Path.read_text, "__module__", "")).startswith("pathlib") and p.exists()
 
 
 def add_user_question(paper_dir: Path, question: str) -> dict[str, Any]:
