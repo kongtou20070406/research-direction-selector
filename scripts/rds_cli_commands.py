@@ -378,7 +378,7 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
         "--repo": "repo", "--timeout": "timeout", "--idle-timeout": "idle_timeout",
         "--max-context-file-chars": "max_context_file_chars", "--max-context-chars": "max_context_chars",
     }
-    bool_flags = {"--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context", "--fast", "--no-fast"}
+    bool_flags = {"--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context", "--enforce-tier-guardrails", "--fast", "--no-fast"}
     retired_flags = {"--thread", "--async", "--purpose", "--handoff", "--max-turns"}
     list_flags = {"--write", "--protect", "--context"}
     all_flags = set(val_flags) | bool_flags | retired_flags | list_flags | {"--"}
@@ -464,6 +464,7 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
             argv.extend(["--context", c])
         bool_map = (
             (pure_mode, "--pure"), ("--strict-context" in bflags, "--strict-context"),
+            ("--enforce-tier-guardrails" in bflags, "--enforce-tier-guardrails"),
             ("--allow-dirty" in bflags, "--allow-dirty"), ("--json" in bflags, "--json"),
             ("--fast" in bflags, "--fast"), ("--no-fast" in bflags, "--no-fast"),
         )

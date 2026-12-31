@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_swarm_runtime  # noqa: E402
 import rds_taste  # noqa: E402
+import rds_tier_scaffold as _tier  # noqa: E402
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 DEFAULT_CONTEXT_FILE_CAP = 200_000
@@ -76,13 +78,18 @@ def _error_result(
     preexisting_dirty: list[str] | None = None,
     changed: list[str] | None = None,
     actual_model: str | None = None,
+    policy_override: dict[str, Any] | None = None,
     ledger: Path | None = None,
 ) -> dict:
     actual = actual_model or model
+    meter = _tier.compute_usage_meter(actual, None, elapsed_sec=0.0)
+    policy = policy_override or _tier.build_asymmetric_policy(actual, sandbox=sandbox)
     result = {
         "ok": False,
         "task_id": task_id,
         "model": actual,
+        "model_tier": policy["tier"],
+        "scaffolding_policy": policy,
         "requested_model": requested_model,
         "actual_model": actual,
         "sandbox": sandbox,
@@ -90,6 +97,8 @@ def _error_result(
         "reply": "",
         "out_path": "",
         "stderr": msg,
+        "usage_meter": meter,
+        "usage_meter_line": _tier.format_usage_meter_line(meter),
         "gate": {
             "ok": False,
             "changed": changed or [],
@@ -280,6 +289,7 @@ def dispatch_worker(
     per_file_cap: int = DEFAULT_CONTEXT_FILE_CAP,
     total_cap: int = DEFAULT_CONTEXT_TOTAL_CAP,
     strict_context: bool = False,
+    enforce_tier_guardrails: bool = False,
     pytest_targets: list[str] | None = None,
     verify_cmd: str = "",
     timeout: float | int = rds_profile.DEFAULT_EXEC_TIMEOUT,
@@ -290,6 +300,7 @@ def dispatch_worker(
     runner=None,
 ) -> dict:
     eff_model = rds_profile.role_model(model) if model else _resolve_default_worker_model(sandbox)
+    policy: dict[str, Any] | None = None
     truncations: list[dict] = []
     invalid_ctx: list[str] = []
     if per_file_cap < 0 or total_cap < 0:
@@ -297,14 +308,14 @@ def dispatch_worker(
         return _error_result(
             task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
             returncode=2, msg=msg, timeout=timeout, idle_timeout=idle_timeout,
-            context_truncations=truncations, ledger=ledger,
+            context_truncations=truncations, policy_override=policy, ledger=ledger,
         )
     if pure_reasoning and (sandbox != "read-only" or allow or verify_cmd):
         msg = "invalid mode combination: --pure requires read-only mode without --write/--allow/--verify-cmd"
         return _error_result(
             task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
             returncode=2, msg=msg, timeout=timeout, idle_timeout=idle_timeout,
-            context_truncations=truncations, ledger=ledger,
+            context_truncations=truncations, policy_override=policy, ledger=ledger,
         )
     try:
         repo = repo.resolve()
@@ -403,30 +414,51 @@ def dispatch_worker(
             if not explicitly_allowed and rel not in eff_protect:
                 eff_protect.append(rel)
     protected_before = {} if pure_reasoning else awd.hash_paths(repo, eff_protect)
+    policy = _tier.build_asymmetric_policy(
+        eff_model, sandbox=sandbox, write_enabled=(sandbox != "read-only"), verify_cmd=verify_cmd,
+        pytest_targets=pytest_targets, protect=eff_protect, allow=allow, context_files=context_files,
+        strict_context=strict_context,
+    )
+    if enforce_tier_guardrails and policy["advisories"]:
+        msg = "worker-tier guardrails required: " + "; ".join(policy["advisories"])
+        return _error_result(
+            task_id=task_id, model=eff_model, requested_model=eff_model, sandbox=sandbox,
+            returncode=2, msg=msg, timeout=timeout, idle_timeout=idle_timeout,
+            context_truncations=truncations, policy_override=policy, ledger=ledger,
+        )
     isolate_no_browse = (sandbox == "read-only") and (bool(pure_reasoning) or bool(context_files))
-    taste = "" if pure_reasoning else rds_taste.build_taste_block(query=prompt[:200], project_root=repo, compact=True, anchor_limit=2)
-    if isolate_no_browse:
-        browse_rule = (
-            "Execution discipline (pure-reasoning / inlined context): ALL required equations, data, and source excerpts are inlined below. "
-            "Do NOT invoke shell/file-browsing commands; reason directly from the provided material and deliver your complete analysis.\n\n"
-        )
-    elif sandbox == "read-only":
-        browse_rule = (
-            "Execution discipline (read-only analysis): NEVER create or modify any repository file. "
-            "On Windows, bash/sh is POSIX (Git Bash): ALWAYS use `2>/dev/null` (NEVER write `2>nul` or `>nul`, "
-            "which creates a literal `nul` file in the repo and fails verification). "
-            "If raw JSON/CSV/log files are large, run read-only inline Python (`PYTHONDONTWRITEBYTECODE=1` with `-B`) "
-            "via shell/bash to compute exact statistics and multi-variable correlations rather than guessing. "
-            f'To recall prior sessions, decisions, or dead ends without re-indexing, run `obelisk --search "<query>" --no-refresh --limit 5 --project-path "{repo}"` '
-            f'or `rds recall "<query>" --project "{repo}" --no-refresh --ai` '
-            f'(and `rds recall failures --domain-only --project "{repo}" --no-refresh --ai` for failure history) '
-            "via shell/bash when `obelisk` is installed. Otherwise keep repo inspection batched and concise.\n\n"
-        )
+    if policy["tier"] == "frontier":
+        taste = ""
+        if isolate_no_browse:
+            browse_rule = "Boundary (pure-reasoning): all inputs are inlined below. Do NOT invoke shell/file-browsing commands.\n\n"
+        elif sandbox == "read-only":
+            browse_rule = "Boundary (read-only): do not create or modify any repository file.\n\n"
+        else:
+            browse_rule = "Boundary (workspace-write): modify only allowed scope; protected files and verifier gates run on exit.\n\n"
     else:
-        browse_rule = (
-            "Execution discipline (workspace-write): On Windows, bash/sh is POSIX (Git Bash) — ALWAYS use `2>/dev/null` "
-            "(NEVER write `2>nul` or `>nul`, which creates a literal `nul` file in the repo and fails scope verification).\n\n"
-        )
+        taste = "" if pure_reasoning else rds_taste.build_taste_block(query=prompt[:200], project_root=repo, compact=True, anchor_limit=2)
+        if isolate_no_browse:
+            browse_rule = (
+                "Execution discipline (pure-reasoning / inlined context): ALL required equations, data, and source excerpts are inlined below. "
+                "Do NOT invoke shell/file-browsing commands; reason directly from the provided material and deliver your complete analysis.\n\n"
+            )
+        elif sandbox == "read-only":
+            browse_rule = (
+                "Execution discipline (read-only analysis): NEVER create or modify any repository file. "
+                "On Windows, bash/sh is POSIX (Git Bash): ALWAYS use `2>/dev/null` (NEVER write `2>nul` or `>nul`, "
+                "which creates a literal `nul` file in the repo and fails verification). "
+                "If raw JSON/CSV/log files are large, run read-only inline Python (`PYTHONDONTWRITEBYTECODE=1` with `-B`) "
+                "via shell/bash to compute exact statistics and multi-variable correlations rather than guessing. "
+                f'To recall prior sessions, decisions, or dead ends without re-indexing, run `obelisk --search "<query>" --no-refresh --limit 5 --project-path "{repo}"` '
+                f'or `rds recall "<query>" --project "{repo}" --no-refresh --ai` '
+                f'(and `rds recall failures --domain-only --project "{repo}" --no-refresh --ai` for failure history) '
+                "via shell/bash when `obelisk` is installed. Otherwise keep repo inspection batched and concise.\n\n"
+            )
+        else:
+            browse_rule = (
+                "Execution discipline (workspace-write): On Windows, bash/sh is POSIX (Git Bash) — ALWAYS use `2>/dev/null` "
+                "(NEVER write `2>nul` or `>nul`, which creates a literal `nul` file in the repo and fails scope verification).\n\n"
+            )
     full_prompt = (f"{taste}\n\n" if taste else "") + browse_rule + prompt
     if packed_ctx:
         full_prompt += f"\n\n--- INLINED CONTEXT ---\n{packed_ctx}\n--- END CONTEXT ---"
@@ -434,6 +466,8 @@ def dispatch_worker(
         full_prompt += f"\n\nWrite scope (ONLY touch): {', '.join(allow)}"
     if eff_protect:
         full_prompt += f"\nProtected (DO NOT MODIFY): {', '.join(eff_protect)}"
+    if verify_cmd and policy["tier"] == "frontier":
+        full_prompt += f"\nKernel verifier (must pass): {verify_cmd}"
 
     backend = rds_profile.detect_provider_backend()
     eff_runner = runner if runner is not None else (None if subprocess.run is _REAL_SUBPROCESS_RUN else subprocess.run)
@@ -458,6 +492,8 @@ def dispatch_worker(
         win_kw = {"creationflags": rds_fs_util.WIN_NO_WINDOW} if os.name == "nt" else {}
         actual_model = eff_model
         actual_backend = "pi" if rds_profile._is_pi_cmd(cmd) else backend
+        t_exec_0 = time.perf_counter()
+        reported_usage = None
         try:
             proc = rds_profile.run_agent_exec(
                 cmd, prompt=full_prompt, cwd=run_cwd, model=eff_model, effort=effort, sandbox=sandbox,
@@ -468,6 +504,7 @@ def dispatch_worker(
             rc = proc.returncode
             actual_model = str(getattr(proc, "actual_model", "") or eff_model)
             actual_backend = str(getattr(proc, "backend", "") or backend)
+            reported_usage = getattr(proc, "token_usage", None)
             reply = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
             raw_err = (proc.stderr or "").strip()
             err_lines = [ln for ln in raw_err.splitlines() if "WARN " not in ln]
@@ -483,6 +520,7 @@ def dispatch_worker(
             rc, reply, stderr, timed_out_reason = 1, "", f"{type(exc).__name__}: {exc}{hint}", "wall_timeout"
         except OSError as exc:
             rc, reply, stderr = 1, "", f"{type(exc).__name__}: {exc}"
+        exec_elapsed = time.perf_counter() - t_exec_0
 
     gate = (
         {"ok": True, "changed": [], "all_changed": [], "protected_files": [], "pytest_ok": None, "pytest_status": "skipped", "pytest_tail": "", "errors": []}
@@ -538,11 +576,30 @@ def dispatch_worker(
     if out_path is not None and full_reply:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(full_reply + "\n", encoding="utf-8")
+    actual_policy = (
+        policy
+        if actual_model == eff_model
+        else _tier.build_asymmetric_policy(
+            actual_model, sandbox=sandbox, write_enabled=(sandbox != "read-only"), verify_cmd=verify_cmd,
+            pytest_targets=pytest_targets, protect=eff_protect, allow=allow, context_files=context_files,
+            strict_context=strict_context,
+        )
+    )
+    if enforce_tier_guardrails and actual_policy["advisories"]:
+        gate = dict(gate, ok=False, errors=[*(gate.get("errors") or []), *actual_policy["advisories"]])
+        ok = False
+    meter = _tier.compute_usage_meter(
+        actual_model, reported_usage, elapsed_sec=exec_elapsed,
+        estimated_prompt_chars=len(full_prompt), estimated_reply_chars=len(full_reply),
+    )
+    meter_line = _tier.format_usage_meter_line(meter)
     reply_cap = 24000 if sandbox == "read-only" else 4000
     result = {
         "ok": ok,
         "task_id": task_id,
         "model": actual_model,
+        "model_tier": actual_policy["tier"],
+        "scaffolding_policy": actual_policy,
         "requested_model": eff_model,
         "actual_model": actual_model,
         "sandbox": sandbox,
@@ -550,6 +607,8 @@ def dispatch_worker(
         "reply": full_reply[:reply_cap],
         "out_path": str(out_path) if out_path is not None else "",
         "stderr": stderr,
+        "usage_meter": meter,
+        "usage_meter_line": meter_line,
         "gate": gate,
         "verify_ok": verify_ok,
         "verify_status": verify_status,
@@ -589,6 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-context-file-chars", type=int, default=DEFAULT_CONTEXT_FILE_CAP, help="Per-file content cap in chars (0 disables)")
     ap.add_argument("--max-context-chars", type=int, default=DEFAULT_CONTEXT_TOTAL_CAP, help="Total content cap in chars (0 disables)")
     ap.add_argument("--strict-context", action="store_true", help="Fail with rc=2 before dispatch if any context file is truncated or omitted")
+    ap.add_argument("--enforce-tier-guardrails", action="store_true", help="Fail closed with rc=2 if a worker-tier job omits verify/scope/strict-context guardrails")
     ap.add_argument(
         "--pure", "--no-browse", dest="pure", action="store_true",
         help="Run read-only worker in empty isolated dir with zero repo file browsing (fast pure math/analysis)",
@@ -614,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
         context_files=args.context or None, pure_reasoning=bool(args.pure),
         per_file_cap=args.max_context_file_chars, total_cap=args.max_context_chars,
         strict_context=bool(args.strict_context),
+        enforce_tier_guardrails=bool(args.enforce_tier_guardrails),
         pytest_targets=args.pytest_target or None, verify_cmd=args.verify_cmd,
         timeout=args.timeout, idle_timeout=eff_idle, allow_dirty=args.allow_dirty,
         out_path=args.out, ledger=args.ledger,
@@ -624,7 +685,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        print(f"DISPATCH [{res['task_id']}] {'PASS' if res['ok'] else 'FAIL'} model={res['model']} rc={res['returncode']}")
+        print(f"DISPATCH [{res['task_id']}] {'PASS' if res['ok'] else 'FAIL'} model={res['model']} tier={res.get('model_tier')} rc={res['returncode']}")
+        if res.get("usage_meter_line"):
+            print(f"  {res['usage_meter_line']}")
         if res["reply"]:
             print(res["reply"])
         if not res["ok"] and res.get("stderr"):
