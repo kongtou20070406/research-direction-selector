@@ -20,6 +20,7 @@ import rds_fs_util  # noqa: E402
 import rds_harness  # noqa: E402
 import rds_swarm_runtime as rt  # noqa: E402
 import rds_swarm_store as store  # noqa: E402
+import rds_tier_scaffold as _tier  # noqa: E402
 
 
 def _write_turn_receipt(
@@ -34,6 +35,9 @@ def _write_turn_receipt(
     verifier: dict[str, Any],
     budget_exceeded: bool = False,
     overage_tokens: int = 0,
+    usage_meter: dict[str, Any] | None = None,
+    usage_meter_line: str = "",
+    transcript_sync: dict[str, Any] | None = None,
 ) -> str | None:
     """Persist lossless raw turn output & metadata on disk so downstream coroutines can read primary truth."""
     try:
@@ -45,11 +49,15 @@ def _write_turn_receipt(
             "turn": turn_idx,
             "harness": harness,
             "model": model,
+            "model_tier": (usage_meter or {}).get("model_tier") or _tier.classify_model_tier(model),
             "ok": bool(res.get("ok")),
             "returncode": res.get("returncode"),
             "session_id": res.get("session_id"),
             "token_usage": res.get("token_usage") or {},
             "tokens_used": int(res.get("tokens_used") or 0),
+            "usage_meter": usage_meter or {},
+            "usage_meter_line": usage_meter_line,
+            "transcript_sync": transcript_sync or {},
             "budget_exceeded": bool(budget_exceeded),
             "overage_tokens": max(0, int(overage_tokens)),
             "attempts": res.get("attempts") or [],
@@ -143,6 +151,26 @@ def _run_worker_turn(
     patch_dir = workdir / ".rds-swarm" / "parents"
     patch_paths = [str(p) for p in sorted(patch_dir.glob("*.patch"))] if patch_dir.is_dir() else []
 
+    def _abort_claimed_turn(err_label: str) -> tuple[int, str | None]:
+        ts_err = time.time()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur_w = store.get_worker(conn, swarm_id, worker_name)
+            store.release_a2a_claims(conn, swarm_id, claim_id=claim_tok)
+            if cur_w and (not launch_id or cur_w.get("launch_id") == launch_id) and cur_w["state"] == "working":
+                restored_m = [*pending_mentions, *json.loads(cur_w.get("pending_mentions") or "[]")]
+                conn.execute(
+                    "UPDATE workers SET state = 'failed', pid = NULL, child_pid = NULL, error = ?, "
+                    "pending_mentions = ?, finished_at = ?, updated_at = ? WHERE swarm_id = ? AND worker_name = ?",
+                    (err_label[:240], json.dumps(restored_m, ensure_ascii=False), ts_err, ts_err, swarm_id, worker_name),
+                )
+                store.bump_revision(conn, swarm_id, now=ts_err)
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        return 1, None
+
     def _on_spawn(child_pid: int) -> None:
         try:
             c2 = store.connect(db_path)
@@ -212,7 +240,35 @@ def _run_worker_turn(
     eff_effort = str(worker.get("effort") or swarm.get("default_effort") or "").strip()
 
     existing_sid = rds_harness.validate_session_id(worker.get("harness_session_id"))
-    is_native_resume = bool(existing_sid and int(worker.get("resume_count") or 0) > 0)
+    verify_cmd = (worker.get("verify_cmd") or swarm.get("verify_cmd") or "").strip()
+    model_tier = _tier.classify_model_tier(eff_model)
+    try:
+        tstore = _tier.TranscriptStore(
+            session_dir, swarm_id=swarm_id, worker_name=worker_name, model_tier=model_tier,
+            workdir=workdir, project_root=Path(swarm["project_root"]),
+        )
+        t_init = tstore.init_or_load(
+            task_contract=f"worker={worker_name} | verify={verify_cmd or 'none'}\n{worker['brief'][:2000]}"
+        )
+    except Exception as exc:
+        return _abort_claimed_turn(f"TRANSCRIPT_INIT_ERROR: {type(exc).__name__}: {exc}")
+    prev_cost_raw = t_init["doc"].get("cumulative_cost_usd")
+    prev_cost_usd: float | None = float(prev_cost_raw) if isinstance(prev_cost_raw, (int, float)) else 0.0
+    prev_has_unk = bool(t_init["doc"].get("has_unknown_cost", False))
+    prior_rollback_err = tstore.read_last_error(consume=True)
+    reseed_claim = tstore.claim_reseed_pending(claim_tok)
+    reseed_after_prune = reseed_claim is not None
+    is_native_resume = bool(existing_sid and int(worker.get("resume_count") or 0) > 0 and not reseed_after_prune)
+    worker_with_model = dict(worker, model=eff_model)
+    pre_meter = _tier.compute_usage_meter(
+        eff_model, None, elapsed_sec=float(worker.get("elapsed_sec") or 0.0),
+        token_budget=token_budget, cumulative_tokens=prev_tokens, prev_tokens=prev_tokens,
+        prev_cost_usd=prev_cost_usd, prev_has_unknown_cost=prev_has_unk,
+        turn=int(worker.get("resume_count") or 0) + 1,
+    )
+    pre_meter_line = _tier.format_usage_meter_line(pre_meter)
+    t_notice = f"[transcript-rollback] invalid edit reverted to last_good: {prior_rollback_err}" if prior_rollback_err else ""
+    delta_summary = "; ".join([*[f"A2A({m['from_worker']}): {m['message']}" for m in a2a_pending], *pending_mentions])[:2000]
 
     if is_native_resume:
         incoming_refs: list[Any] = []
@@ -227,11 +283,14 @@ def _run_worker_turn(
             pass
         prompt = rt.build_resume_prompt(
             swarm=swarm,
-            worker=worker,
+            worker=worker_with_model,
             follow_ups=pending_mentions,
             a2a_messages=a2a_pending,
             new_context_refs=rt.normalize_context_refs(incoming_refs),
             tombstones=tombstones,
+            usage_meter_line=pre_meter_line,
+            transcript_path=t_init["path"],
+            transcript_notice=t_notice,
         )
         res = rds_harness.resume(
             eff_harness,
@@ -252,14 +311,18 @@ def _run_worker_turn(
             runner=runner,
         )
     else:
+        compacted_ctx = tstore.render_compacted_context() if reseed_after_prune else ""
         prompt = rt.build_worker_prompt(
             swarm=swarm,
-            worker=worker,
+            worker=worker_with_model,
             parent_rows=parent_rows,
             tombstones=tombstones,
             pending_mentions=pending_mentions,
             patch_paths=patch_paths,
             a2a_messages=a2a_pending,
+            usage_meter_line=pre_meter_line,
+            transcript_path=t_init["path"],
+            compacted_transcript=compacted_ctx,
         )
         res = rds_harness.spawn(
             eff_harness,
@@ -280,15 +343,16 @@ def _run_worker_turn(
             fallback_harnesses=fallback_chain,
             fallback_pairs=fallback_pairs,
         )
+        if reseed_claim is not None:
+            tstore.commit_reseed_claim(reseed_claim, ok=bool(res.get("ok")))
 
     actual_harness = str(res.get("harness") or eff_harness)
     actual_model = str(res.get("model") or eff_model)
-    eff_sid = rds_harness.validate_session_id(res.get("session_id")) or existing_sid
+    eff_sid = rds_harness.validate_session_id(res.get("session_id")) or (None if reseed_after_prune else existing_sid)
     total_tokens = prev_tokens + int(res.get("tokens_used") or 0)
     total_turn_elapsed = float(res.get("elapsed_sec") or 0.0)
     parsed = rt.parse_worker_protocol(res.get("text") or "", res.get("json"))
 
-    verify_cmd = (worker.get("verify_cmd") or swarm.get("verify_cmd") or "").strip()
     ver: dict[str, Any] = {"status": "skipped", "returncode": None, "metrics": {}, "stderr_tail": "", "stdout_tail": ""}
     if res.get("ok") and verify_cmd:
         import rds_supervisor as _rsv
@@ -312,10 +376,30 @@ def _run_worker_turn(
 
     turn_idx = int(worker.get("resume_count") or 0) + 1
     budget_exceeded = bool(token_budget > 0 and total_tokens > token_budget)
+    res_m = res.get("usage_meter") or {}
+    meter = _tier.compute_usage_meter(
+        actual_model, res.get("token_usage"), elapsed_sec=float(worker.get("elapsed_sec") or 0.0) + total_turn_elapsed,
+        token_budget=token_budget, cumulative_tokens=total_tokens, prev_tokens=prev_tokens,
+        prev_cost_usd=prev_cost_usd, prev_has_unknown_cost=prev_has_unk,
+        precomputed_turn_cost_usd=res_m.get("turn_cost_usd"),
+        precomputed_turn_cost_unknown=bool(res_m.get("turn_cost_unknown")),
+        turn=turn_idx, estimated_prompt_chars=len(prompt), estimated_reply_chars=len(res.get("text") or ""),
+    )
+    meter_line = _tier.format_usage_meter_line(meter)
+    prev_cost_usd = meter.get("cumulative_cost_usd")
+    prev_has_unk = bool(meter.get("has_unknown_cost"))
+    prev_meter_tokens = int(meter.get("cumulative_tokens") or total_tokens)
+    tsync = tstore.reconcile_after_turn(
+        pre_sha256=t_init["pre_sha256"], turn=turn_idx, prompt_sent=prompt,
+        assistant_summary=parsed["gist"], raw_response=res.get("text") or "",
+        meter=meter, meter_line=meter_line, verifier_status=ver["status"],
+        user_delta=delta_summary, verifier_error=(ver.get("stderr_tail") or "") if ver["status"] == "failed" else "",
+    )
     receipt_path = _write_turn_receipt(
         ws_root, worker_name=worker_name, turn_idx=turn_idx, harness=actual_harness,
         model=actual_model, res=res, parsed=parsed, verifier=ver,
         budget_exceeded=budget_exceeded, overage_tokens=(total_tokens - token_budget) if budget_exceeded else 0,
+        usage_meter=meter, usage_meter_line=meter_line, transcript_sync=tsync,
     )
     rework_max = min(10, max(0, int(worker.get("auto_rework_max") or 0)))
     rework_count = int(worker.get("auto_rework_count") or 0)
@@ -337,55 +421,94 @@ def _run_worker_turn(
                     f"swarm tokens reached global_token_budget={gb_cap}; rc={ver.get('returncode')}",
                 )
                 break
-            if not eff_sid:
+            rw_claim = tstore.claim_reseed_pending(f"{claim_tok}_rw{rework_count + 1}")
+            pruned_reseed = rw_claim is not None
+            if not eff_sid and not pruned_reseed:
                 break
             rework_count += 1
             extra_resumes += 1
-            rw_worker = dict(worker, resume_count=int(worker.get("resume_count") or 0) + extra_resumes)
-            rw_prompt = rt.build_resume_prompt(
-                swarm=swarm,
-                worker=rw_worker,
-                follow_ups=[f"Auto-rework attempt {rework_count}/{rework_max}: fix the failing verification command and re-verify."],
-                new_context_refs=([{"kind": "json_receipt", "path": receipt_path}] if receipt_path else []),
-                tombstones=tombstones,
-                verifier_feedback={
-                    "cmd": verify_cmd,
-                    "returncode": ver.get("returncode"),
-                    "stderr_tail": ver.get("stderr_tail") or "",
-                    "stdout_tail": ver.get("stdout_tail") or "",
-                },
+            rw_worker = dict(worker_with_model, model=actual_model, resume_count=int(worker.get("resume_count") or 0) + extra_resumes)
+            rw_notice = (
+                f"[transcript-rollback] invalid edit reverted to last_good: {tsync['rollback_error']}"
+                if tsync.get("rolled_back")
+                else (f"[transcript-pruned] adopted {tsync['pruned_items']} pruned item(s)" if tsync.get("adopted") else "")
             )
-            res2 = rds_harness.resume(
-                actual_harness,
-                eff_sid,
-                rw_prompt,
-                cwd=workdir,
-                model=actual_model,
-                tools=tools,
-                write_enabled=eff_write,
-                timeout=0,
-                idle_timeout=worker_idle,
-                session_dir=session_dir,
-                role=worker_name,
-                on_spawn=_on_spawn,
-                on_activity=_on_activity,
-                runner=runner,
-            )
+            pre_rw_sha = tstore.current_sha256()
+            v_fb = {
+                "cmd": verify_cmd, "returncode": ver.get("returncode"),
+                "stderr_tail": ver.get("stderr_tail") or "", "stdout_tail": ver.get("stdout_tail") or "",
+            }
+            rw_follow = f"Auto-rework attempt {rework_count}/{rework_max}: fix the failing verification command and re-verify."
+            if pruned_reseed:
+                rw_delta = rt.build_resume_prompt(
+                    swarm=swarm, worker=rw_worker,
+                    follow_ups=[rw_follow],
+                    new_context_refs=([{"kind": "json_receipt", "path": receipt_path}] if receipt_path else []),
+                    tombstones=tombstones, verifier_feedback=v_fb, usage_meter_line=meter_line,
+                    transcript_path=t_init["path"], transcript_notice=rw_notice,
+                )
+                rw_prompt = rt.build_worker_prompt(
+                    swarm=swarm, worker=rw_worker, parent_rows=parent_rows, tombstones=tombstones,
+                    pending_mentions=[rw_delta], patch_paths=patch_paths, usage_meter_line=meter_line,
+                    transcript_path=t_init["path"], compacted_transcript=tstore.render_compacted_context(),
+                )
+                res2 = rds_harness.spawn(
+                    actual_harness, rw_prompt, cwd=workdir, model=actual_model, tools=tools,
+                    write_enabled=eff_write, timeout=0, idle_timeout=worker_idle, session_dir=session_dir,
+                    fast=eff_fast, effort=eff_effort, role=worker_name, on_spawn=_on_spawn,
+                    on_activity=_on_activity, runner=runner,
+                )
+                tstore.commit_reseed_claim(rw_claim, ok=bool(res2.get("ok")))
+            else:
+                rw_prompt = rt.build_resume_prompt(
+                    swarm=swarm, worker=rw_worker,
+                    follow_ups=[rw_follow],
+                    new_context_refs=([{"kind": "json_receipt", "path": receipt_path}] if receipt_path else []),
+                    tombstones=tombstones, verifier_feedback=v_fb, usage_meter_line=meter_line,
+                    transcript_path=t_init["path"], transcript_notice=rw_notice,
+                )
+                res2 = rds_harness.resume(
+                    actual_harness, str(eff_sid), rw_prompt, cwd=workdir, model=actual_model, tools=tools,
+                    write_enabled=eff_write, timeout=0, idle_timeout=worker_idle, session_dir=session_dir,
+                    fast=eff_fast, effort=eff_effort, role=worker_name, on_spawn=_on_spawn,
+                    on_activity=_on_activity, runner=runner,
+                )
             res = res2
-            eff_sid = rds_harness.validate_session_id(res2.get("session_id")) or eff_sid
+            eff_sid = rds_harness.validate_session_id(res2.get("session_id")) or (None if pruned_reseed else eff_sid)
             total_tokens += int(res2.get("tokens_used") or 0)
             total_turn_elapsed += float(res2.get("elapsed_sec") or 0.0)
             parsed = rt.parse_worker_protocol(res.get("text") or "", res.get("json"))
             budget_exceeded = bool(token_budget > 0 and total_tokens > token_budget)
-            if not res.get("ok"):
-                break
-            ver = vfn(verify_cmd, workdir, timeout_sec=min(timeout_sec, 180))
+            if res.get("ok"):
+                ver = vfn(verify_cmd, workdir, timeout_sec=min(timeout_sec, 180))
             turn_idx += 1
+            res2_m = res.get("usage_meter") or {}
+            meter = _tier.compute_usage_meter(
+                actual_model, res.get("token_usage"), elapsed_sec=float(worker.get("elapsed_sec") or 0.0) + total_turn_elapsed,
+                token_budget=token_budget, cumulative_tokens=total_tokens, prev_tokens=prev_meter_tokens,
+                prev_cost_usd=prev_cost_usd, prev_has_unknown_cost=prev_has_unk,
+                precomputed_turn_cost_usd=res2_m.get("turn_cost_usd"),
+                precomputed_turn_cost_unknown=bool(res2_m.get("turn_cost_unknown")),
+                turn=turn_idx, estimated_prompt_chars=len(rw_prompt), estimated_reply_chars=len(res.get("text") or ""),
+            )
+            meter_line = _tier.format_usage_meter_line(meter)
+            prev_cost_usd = meter.get("cumulative_cost_usd")
+            prev_has_unk = bool(meter.get("has_unknown_cost"))
+            prev_meter_tokens = int(meter.get("cumulative_tokens") or total_tokens)
+            tsync = tstore.reconcile_after_turn(
+                pre_sha256=pre_rw_sha, turn=turn_idx, prompt_sent=rw_prompt,
+                assistant_summary=parsed["gist"], raw_response=res.get("text") or "",
+                meter=meter, meter_line=meter_line, verifier_status=ver["status"],
+                user_delta=rw_follow, verifier_error=(ver.get("stderr_tail") or "") if ver["status"] == "failed" else "",
+            )
             receipt_path = _write_turn_receipt(
                 ws_root, worker_name=worker_name, turn_idx=turn_idx, harness=actual_harness,
                 model=actual_model, res=res, parsed=parsed, verifier=ver,
                 budget_exceeded=budget_exceeded, overage_tokens=(total_tokens - token_budget) if budget_exceeded else 0,
+                usage_meter=meter, usage_meter_line=meter_line, transcript_sync=tsync,
             )
+            if not res.get("ok"):
+                break
         if res.get("ok") and ver.get("status") == "failed" and auto_tombstone is None:
             auto_tombstone = (
                 "VERIFY_REWORK_EXHAUSTED",
@@ -440,15 +563,17 @@ def _run_worker_turn(
 
     if final_state in ("done", "suspended") or (res.get("ok") and final_state == "pruned"):
         store.confirm_a2a_delivered(conn, swarm_id, claim_id=claim_tok)
+        final_pending_mentions = json.loads(cur.get("pending_mentions") or "[]")
     else:
         store.release_a2a_claims(conn, swarm_id, claim_id=claim_tok)
+        final_pending_mentions = [*pending_mentions, *json.loads(cur.get("pending_mentions") or "[]")]
 
     upd_cur = conn.execute(
         "UPDATE workers SET state = ?, harness = ?, model = ?, harness_session_id = ?, pid = NULL, child_pid = NULL, "
         "gist = ?, artifact_paths = ?, context_refs_json = ?, last_output_path = ?, "
         "verifier_status = ?, verifier_returncode = ?, verifier_metric_json = ?, last_verifier_stderr = ?, "
         "tokens_used = ?, resume_count = ?, auto_rework_count = ?, elapsed_sec = ?, "
-        "returncode = ?, error = ?, last_heartbeat_at = ?, finished_at = ?, updated_at = ? "
+        "returncode = ?, error = ?, pending_mentions = ?, last_heartbeat_at = ?, finished_at = ?, updated_at = ? "
         "WHERE swarm_id = ? AND worker_name = ? AND (? = '' OR launch_id = ?)",
         (
             final_state,
@@ -469,6 +594,7 @@ def _run_worker_turn(
             total_elapsed,
             res.get("returncode"),
             err_msg,
+            json.dumps(final_pending_mentions, ensure_ascii=False),
             end_ts,
             end_ts,
             end_ts,

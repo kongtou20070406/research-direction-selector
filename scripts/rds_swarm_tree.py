@@ -313,6 +313,14 @@ def swarm_call(
             )
         eff_ir = (ir_contract or "").strip() or str(prow.get("ir_contract") or sw.get("ir_contract") or "").strip()
         eff_harness = req_harness or str(sw.get("default_harness") or prow.get("harness") or "pi")
+        if eff_harness == "freehand" and not rds_harness._tier.freehand_unsandboxed_allowed(write_enabled=bool(write)):
+            conn.execute("ROLLBACK")
+            return _err(
+                "UNSANDBOXED_HARNESS_REFUSED",
+                "freehand has no read-only sandbox; pass write=True or select a sandboxed harness",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
         explicit_m = (model or "").strip()
         sw_def_m = "" if str(sw.get("default_model") or "").strip().lower() in ("", "auto") else str(sw["default_model"]).strip()
         if not req_harness and eff_harness == "pi" and explicit_m and rds_harness.infer_harness_for_model(explicit_m)[0] == "codex":
@@ -461,6 +469,15 @@ def swarm_resume(
         overflow_p = ws_root / "receipts" / f"{wname}_refs_index.json"
         merged_refs = rt.merge_context_refs(json.loads(w.get("context_refs_json") or "[]"), context_refs or [], overflow_index_path=overflow_p)
         eff_write = bool(int(w.get("write_enabled") or 0)) if write is None else bool(write)
+        w_harness = str(w.get("harness") or sw.get("default_harness") or "pi").strip().lower()
+        if w_harness == "freehand" and not rds_harness._tier.freehand_unsandboxed_allowed(write_enabled=eff_write):
+            conn.execute("ROLLBACK")
+            return _err(
+                "UNSANDBOXED_HARNESS_REFUSED",
+                "freehand has no read-only sandbox; pass write=True to resume freehand worker",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
         eff_suspend = int(w.get("suspend_on_finish") or 0) if suspend is None else int(bool(suspend))
         eff_vcmd = (verify_cmd or "").strip() or w.get("verify_cmd")
         eff_rework = int(w.get("auto_rework_max") or 0) if auto_rework is None else max(0, int(auto_rework))

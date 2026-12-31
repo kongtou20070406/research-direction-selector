@@ -21,9 +21,12 @@ if str(_HERE) not in sys.path:
 import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_swarm_runtime as rt  # noqa: E402
+import rds_tier_scaffold as _tier  # noqa: E402
 
 SUPPORTED_HARNESSES: tuple[str, ...] = ("pi", "codex", "claude", "gemini")
-VALID_HARNESS_OPTS: tuple[str, ...] = ("auto", *SUPPORTED_HARNESSES)
+OPTIONAL_HARNESSES: tuple[str, ...] = ("freehand",)
+ALL_HARNESSES: tuple[str, ...] = (*SUPPORTED_HARNESSES, *OPTIONAL_HARNESSES)
+VALID_HARNESS_OPTS: tuple[str, ...] = ("auto", *ALL_HARNESSES)
 
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _MATH_ROLE_RE = re.compile(r"(?:^|[-_\s])(math|proof|redteam|adversarial|formal|theorem|falsif|strict|hostile)", re.I)
@@ -38,12 +41,14 @@ _ROLE_AFFINITY: dict[str, list[str]] = {
     "codex": ["coding", "math", "redteam", "implementation", "tests", "fix"],
     "claude": ["architecture", "review", "editorial", "refactor"],
     "gemini": ["research", "long-context", "probe", "compare"],
+    "freehand": ["coding", "math", "long-context", "implementation"],
 }
 _HARNESS_PROVIDER_MAP: dict[str, tuple[str, ...]] = {
     "codex": ("openai", "codex", "chatgpt"),
     "claude": ("anthropic", "claude"),
     "gemini": ("google", "gemini"),
     "pi": ("stepfun", "stepthesis", "cursor", "workbuddy", "pi"),
+    "freehand": ("openai", "azure", "anthropic", "google", "freehand"),
 }
 _BUCKET_POOL_MAP: dict[str, tuple[str, ...]] = {
     "coding": ("coding",),
@@ -86,6 +91,8 @@ def harness_executable(harness: str, *, which_fn=None) -> list[str]:
     h = (harness or "").strip().lower()
     if h == "gemini":
         return gemini_executable(which_fn=which_fn)
+    if h == "freehand":
+        return _tier.freehand_executable(which_fn=which_fn)
     env_map = {"pi": "RDS_PI_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN"}
     if h not in env_map:
         raise ValueError(f"unsupported harness: {harness}")
@@ -98,7 +105,7 @@ def harness_executable(harness: str, *, which_fn=None) -> list[str]:
 
 
 def _binary_present(harness: str, *, which_fn=None) -> str | None:
-    env_map = {"pi": "RDS_PI_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN", "gemini": "RDS_GEMINI_BIN"}
+    env_map = {"pi": "RDS_PI_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN", "gemini": "RDS_GEMINI_BIN", "freehand": "RDS_FREEHAND_BIN"}
     explicit = os.environ.get(env_map[harness], "").strip()
     if explicit:
         return explicit if Path(explicit).is_file() or (which_fn or shutil.which)(explicit) else None
@@ -204,33 +211,27 @@ def _probe_harness_auth(
         if (h_home / ".gemini" / "oauth_creds.json").is_file() or (h_home / ".gemini" / "settings.json").is_file():
             return True, "gemini_oauth", []
         return False, "unconfigured", []
-
+    if harness == "freehand":
+        return _tier.probe_freehand_auth(home=home)
     return False, "unsupported", []
 
 
 def probe_harnesses(
-    *,
-    include_version: bool = True,
-    include_auth: bool = True,
-    timeout: float = 4.0,
-    which_fn=None,
-    runner=None,
-    auth_fn=None,
-    profile: dict[str, Any] | None = None,
+    *, include_version: bool = True, include_auth: bool = True, include_optional: bool = False,
+    timeout: float = 4.0, which_fn=None, runner=None, auth_fn=None, profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Probe local availability, auth/provider readiness, version, and latency for all supported harnesses."""
     t_all = time.perf_counter()
     harnesses: dict[str, dict[str, Any]] = {}
+    optional_harnesses: dict[str, dict[str, Any]] = {}
     win_kw = {"creationflags": _WIN_NO_WINDOW} if os.name == "nt" else {}
     mocked_env = which_fn is not None or runner is not None
 
-    for h in SUPPORTED_HARNESSES:
+    for h in ALL_HARNESSES:
         t0 = time.perf_counter()
         found = _binary_present(h, which_fn=which_fn)
         exe = harness_executable(h, which_fn=which_fn) if found else []
-        version = ""
-        err: str | None = None
-        installed = bool(found)
+        version, err, installed = "", None, bool(found)
         if installed and include_version:
             cmd = [*exe, "--version"]
             try:
@@ -251,9 +252,7 @@ def probe_harnesses(
                 if isinstance(exc, FileNotFoundError):
                     installed = False
 
-        auth_ok = False
-        auth_detail = "not_installed"
-        cfg_models: list[str] = []
+        auth_ok, auth_detail, cfg_models = False, "not_installed", []
         if installed:
             if auth_fn is not None:
                 res_auth = auth_fn(h, exe)
@@ -262,33 +261,29 @@ def probe_harnesses(
                     auth_detail = str(res_auth[1]) if len(res_auth) > 1 else ("ok" if auth_ok else "unauth")
                     cfg_models = list(res_auth[2]) if len(res_auth) > 2 else []
                 else:
-                    auth_ok = bool(res_auth)
-                    auth_detail = "ok" if auth_ok else "unauth"
+                    auth_ok, auth_detail = bool(res_auth), ("ok" if res_auth else "unauth")
             elif not include_auth or mocked_env:
-                auth_ok = True
-                auth_detail = "mocked_or_skipped"
+                auth_ok, auth_detail = True, "mocked_or_skipped"
             else:
                 auth_ok, auth_detail, cfg_models = _probe_harness_auth(h, exe, timeout=timeout, runner=runner)
 
         available = bool(installed and auth_ok)
-        status = "READY" if available else ("UNAUTH" if installed else "MISSING")
-        harnesses[h] = {
-            "available": available,
-            "installed": installed,
-            "auth_ok": auth_ok,
-            "status": status,
-            "auth_detail": auth_detail,
-            "path": found,
-            "executable": exe,
-            "version": version,
-            "configured_models_count": len(cfg_models),
-            "configured_models": cfg_models[:60],
+        entry = {
+            "available": available, "installed": installed, "auth_ok": auth_ok,
+            "status": "READY" if available else ("UNAUTH" if installed else "MISSING"),
+            "auth_detail": auth_detail, "path": found, "executable": exe, "version": version,
+            "configured_models_count": len(cfg_models), "configured_models": cfg_models[:60],
             "probe_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "supports_resume": True,
-            "supports_stream_json": True,
-            "role_affinity": list(_ROLE_AFFINITY[h]),
-            "error": err,
+            "supports_resume": True, "supports_stream_json": True,
+            "sandboxed_readonly": (h != "freehand"),
+            "role_affinity": list(_ROLE_AFFINITY[h]), "error": err,
         }
+        if h in SUPPORTED_HARNESSES:
+            harnesses[h] = entry
+        else:
+            optional_harnesses[h] = entry
+            if include_optional:
+                harnesses[h] = entry
 
     avail_list = [h for h in SUPPORTED_HARNESSES if harnesses[h]["available"]]
     unauth_list = [h for h in SUPPORTED_HARNESSES if harnesses[h]["installed"] and not harnesses[h]["auth_ok"]]
@@ -307,9 +302,10 @@ def probe_harnesses(
         rec_pairs[bname] = {"harness": sel["harness"], "model": sel["model"], "reason": sel["reason"]}
     rec_by_role = {k: rec_pairs[k]["harness"] for k in ("coding", "review", "research")}
     return {
-        "ok": True, "harnesses": harnesses, "available_harnesses": avail_list,
-        "unauthenticated_harnesses": unauth_list, "recommended_by_role": rec_by_role,
-        "recommended_pairs": rec_pairs, "total_probe_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
+        "ok": True, "harnesses": harnesses, "optional_harnesses": optional_harnesses,
+        "available_harnesses": avail_list, "unauthenticated_harnesses": unauth_list,
+        "recommended_by_role": rec_by_role, "recommended_pairs": rec_pairs,
+        "total_probe_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
     }
 
 
@@ -358,7 +354,7 @@ def infer_harness_for_model(model: str) -> tuple[str, list[str]]:
 
 def is_model_compatible_with_harness(harness: str, model: str) -> bool:
     h = (harness or "").strip().lower()
-    if not (model or "").strip():
+    if h == "freehand" or not (model or "").strip():
         return True
     _, compat = infer_harness_for_model(model)
     return h in compat
@@ -378,7 +374,7 @@ def _default_model_for_harness(harness: str, *, write_enabled: bool = False, buc
                     return c_s
                 if harness == "gemini" and _model_preferred_harness(c_s) == "gemini":
                     return c_s
-                if harness == "pi":
+                if harness in ("pi", "freehand"):
                     return c_s
 
     models_map = prof.get("models") if isinstance(prof.get("models"), dict) else {}
@@ -393,14 +389,13 @@ def _default_model_for_harness(harness: str, *, write_enabled: bool = False, buc
         return rt.resolve_swarm_model("")
     if harness == "codex":
         cand = rds_profile.role_model("engineering-worker" if write_enabled else "cross-family-reviewer")
-        if cand and not rds_profile.is_unmapped_role(cand) and _model_preferred_harness(cand) == "codex":
-            return cand
-        return ""
+        return cand if (cand and not rds_profile.is_unmapped_role(cand) and _model_preferred_harness(cand) == "codex") else ""
     if harness == "claude":
         cand = rds_profile.role_model("editorial-reviewer")
-        if cand and not rds_profile.is_unmapped_role(cand) and _model_preferred_harness(cand) == "claude":
-            return cand
-        return ""
+        return cand if (cand and not rds_profile.is_unmapped_role(cand) and _model_preferred_harness(cand) == "claude") else ""
+    if harness == "freehand":
+        cand = rds_profile.role_model("engineering-worker" if write_enabled else "cross-family-reviewer")
+        return "" if rds_profile.is_unmapped_role(cand) else cand
     return ""
 
 
@@ -449,6 +444,7 @@ def select_harness(
     *,
     role: str = "",
     write_enabled: bool = False,
+    allow_unsandboxed: bool = False,
     model: str = "",
     available: dict[str, dict[str, Any]] | None = None,
     profile: dict[str, Any] | None = None,
@@ -467,18 +463,17 @@ def select_harness(
         explicit_model = ""
 
     if req != "auto":
+        if req == "freehand":
+            _tier.guard_freehand_sandbox(write_enabled=write_enabled, allow_unsandboxed=allow_unsandboxed)
         eff_model = (
             explicit_model
             if (explicit_model and is_model_compatible_with_harness(req, explicit_model))
             else _default_model_for_harness(req, write_enabled=write_enabled, bucket=bucket, profile=prof)
         )
         return {
-            "harness": req,
-            "model": eff_model,
-            "bucket": bucket,
-            "fallback_pairs": [],
-            "fallback_chain": [],
-            "reason": f"explicit:{req}",
+            "harness": req, "model": eff_model, "bucket": bucket,
+            "model_tier": _tier.classify_model_tier(eff_model, profile=prof),
+            "fallback_pairs": [], "fallback_chain": [], "reason": f"explicit:{req}",
         }
 
     probe_map = (
@@ -574,10 +569,7 @@ def select_harness(
     model_hint = _model_preferred_harness(explicit_model) if explicit_model else None
     reason = f"auto:{bucket}" + (f"+model:{model_hint}" if model_hint else "") + ("" if ready_set else "+no_cli_probed")
     return {
-        "harness": chosen_h,
-        "model": chosen_m,
-        "bucket": bucket,
-        "fallback_pairs": fallback_pairs,
-        "fallback_chain": fallback_chain,
-        "reason": reason,
+        "harness": chosen_h, "model": chosen_m, "bucket": bucket,
+        "model_tier": _tier.classify_model_tier(chosen_m, profile=prof),
+        "fallback_pairs": fallback_pairs, "fallback_chain": fallback_chain, "reason": reason,
     }

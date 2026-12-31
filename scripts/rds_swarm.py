@@ -280,6 +280,14 @@ def swarm_add(
             )
         eff_ir = (ir_contract or "").strip() or str(sw.get("ir_contract") or "").strip()
         eff_harness = req_harness or str(sw.get("default_harness") or "pi")
+        if eff_harness == "freehand" and not rds_harness._tier.freehand_unsandboxed_allowed(write_enabled=bool(write)):
+            conn.execute("ROLLBACK")
+            return _err(
+                "UNSANDBOXED_HARNESS_REFUSED",
+                "freehand has no read-only sandbox; pass write=True or select a sandboxed harness",
+                swarm_id=swarm_id,
+                revision=sw["revision"],
+            )
         explicit_m = (model or "").strip()
         sw_def_m = "" if str(sw.get("default_model") or "").strip().lower() in ("", "auto") else str(sw["default_model"]).strip()
         if not req_harness and eff_harness == "pi" and explicit_m and rds_harness.infer_harness_for_model(explicit_m)[0] == "codex":

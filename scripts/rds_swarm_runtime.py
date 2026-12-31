@@ -20,6 +20,7 @@ import rds_compute_leases  # noqa: E402
 import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
+import rds_tier_scaffold as _tier  # noqa: E402
 
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _WIN_NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
@@ -200,9 +201,13 @@ def parse_worker_protocol(text: str, parsed_json: dict[str, Any] | None) -> dict
     obj = parsed_json if isinstance(parsed_json, dict) else {}
     gist_raw = str(obj.get("gist") or text or "").strip()
     gist = truncate_gist(gist_raw)
-    arts = [str(p).strip() for p in (obj.get("artifact_paths") or []) if isinstance(p, str) and str(p).strip()][:20]
+    raw_arts = obj.get("artifact_paths")
+    art_seq = [raw_arts] if isinstance(raw_arts, str) else (raw_arts if isinstance(raw_arts, (list, tuple)) else [])
+    arts = [str(p).strip() for p in art_seq if isinstance(p, str) and str(p).strip()][:20]
     refs = normalize_context_refs(obj.get("context_refs"))
-    mentions = [str(m).strip().lstrip("@") for m in (obj.get("mentions") or []) if isinstance(m, str) and str(m).strip()][:12]
+    raw_ments = obj.get("mentions")
+    ment_seq = [raw_ments] if isinstance(raw_ments, str) else (raw_ments if isinstance(raw_ments, (list, tuple)) else [])
+    mentions = [str(m).strip().lstrip("@") for m in ment_seq if isinstance(m, str) and str(m).strip()][:12]
     metrics = sanitize_metrics(obj.get("metrics"))
     return {"gist": gist, "artifact_paths": arts, "context_refs": refs, "mentions": mentions, "metrics": metrics}
 
@@ -296,77 +301,14 @@ def _format_context_ref_line(ref: dict[str, str], project_root: str) -> str:
     return f"- [{kind}] {loc}{note}"
 
 
-def build_worker_prompt(
-    *,
-    swarm: dict[str, Any],
-    worker: dict[str, Any],
-    parent_rows: list[dict[str, Any]],
-    tombstones: list[dict[str, Any]],
-    pending_mentions: list[str],
-    patch_paths: list[str] = (),
-    a2a_messages: list[dict[str, Any]] = (),
-) -> str:
-    """Assemble isolated coroutine prompt prioritizing lossless `context_refs` + Code-as-Query over truncated gists."""
-    parts: list[str] = []
-    project_root = str(swarm["project_root"])
-    taste = rds_taste.build_taste_block(query=worker["brief"][:200], project_root=Path(project_root), compact=True, anchor_limit=2)
-    if taste:
-        parts.append(f"## Active Scientific Taste\n{taste}")
+def _format_tombstone_line(t: dict[str, Any]) -> str:
+    rule = "DO NOT RETRY" if t.get("do_not_retry", True) else "ONLY RETRY WITH NEW DISCRIMINATING EVIDENCE"
+    return f"- [tombstone#{t['id']}] branch={t['branch']} | {rule} | reason={t['reason']} | evidence={t['evidence']}"
 
-    depth = int(worker.get("depth") or 1)
-    max_depth = int(worker.get("max_depth") or swarm.get("default_max_depth") or 3)
-    budget = int(worker.get("token_budget") or 0)
-    used = int(worker.get("tokens_used") or 0)
-    harness = str(worker.get("harness") or swarm.get("default_harness") or "pi")
-    parent_call = worker.get("parent_call_id") or "root"
-    parts.append(
-        f"## Swarm Coroutine Assignment\n"
-        f"- Swarm: {swarm['title']} ({swarm['swarm_id']})\n"
-        f"- Worker: {worker['worker_name']} (harness={harness}, wave={worker['wave']}, "
-        f"depth={depth}/{max_depth}, parent_call={parent_call}, workspace={worker['workspace_mode']})\n"
-        f"- Budget: tokens_used={used}/{budget if budget > 0 else 'unlimited'}\n"
-        f"- Workdir: {worker['workdir']}"
-    )
 
-    eff_ir = str(worker.get("ir_contract") or swarm.get("ir_contract") or "").strip()
-    try:
-        owned_paths = [str(p) for p in json.loads(worker.get("owned_paths_json") or "[]") if str(p).strip()]
-    except ValueError:
-        owned_paths = []
-    if eff_ir or owned_paths:
-        ir_lines = ["## Value-Stream & Canonical IR Contract (Anti-Conway Ownership)"]
-        if eff_ir:
-            ir_lines.append(f"- Canonical IR / Schema Source of Truth: `{eff_ir}`")
-            ir_lines.append(
-                "- Anti-Shadow-IR Mandate: Read and conform strictly to the Canonical IR above. "
-                "NEVER invent a parallel local shadow IR, duplicate entrypoint, or unanchored compatibility shim; "
-                "if a semantic field is missing, surface an explicit IR extension request in `context_refs` / `mentions`."
-            )
-        if owned_paths:
-            ir_lines.append(f"- Single-Writer Owned Scope (ONLY edit matching paths): `{', '.join(owned_paths)}`")
-        parts.append("\n".join(ir_lines))
-
-    parts.append(
-        "## Read-Only Analysis & Historical Recall Tools (Obelisk 1.0)\n"
-        "- When `bash` is enabled in read-only mode, NEVER create or modify repository files.\n"
-        "- On Windows, `bash`/`sh` is POSIX (Git Bash): ALWAYS use `2>/dev/null` (NEVER write `2>nul` or `>nul`, "
-        "which creates a literal `nul` file in the repo).\n"
-        "- Compute exact statistics / multi-variable correlations on raw JSON/CSV/log files via read-only inline Python "
-        "(`PYTHONDONTWRITEBYTECODE=1` with `-B`) instead of eyeballing raw numbers.\n"
-        f'- Recall prior sessions or decisions lock-free via `obelisk --search "<query>" --no-refresh --limit 5 --project-path "{project_root}"` '
-        f'or `rds recall "<query>" --project "{project_root}" --no-refresh --ai` '
-        f'(and `rds recall failures --domain-only --project "{project_root}" --no-refresh --ai` for historical errors).'
-    )
-
-    if tombstones:
-        lines = ["## Pruned Branch Tombstones (MANDATORY CONSTRAINTS)"]
-        for t in tombstones:
-            rule = "DO NOT RETRY" if t.get("do_not_retry") else "ONLY RETRY WITH NEW DISCRIMINATING EVIDENCE"
-            lines.append(
-                f"- [tombstone#{t['id']}] branch={t['branch']} | {rule} | "
-                f"reason={t['reason']} | evidence={t['evidence']}"
-            )
-        parts.append("\n".join(lines))
+def _collect_worker_refs(
+    worker: dict[str, Any], parent_rows: list[dict[str, Any]], patch_paths: list[str], a2a_messages: list[dict[str, Any]]
+) -> dict[str, Any]:
     raw_refs: list[Any] = []
     try:
         raw_refs.extend(json.loads(worker.get("context_refs_json") or "[]"))
@@ -391,9 +333,138 @@ def build_worker_prompt(
             raw_refs.extend(json.loads(am.get("context_refs_json") or "[]"))
         except ValueError:
             pass
+    return normalize_context_refs_checked(raw_refs)
 
-    ref_chk = normalize_context_refs_checked(raw_refs)
+
+def build_worker_prompt(
+    *,
+    swarm: dict[str, Any],
+    worker: dict[str, Any],
+    parent_rows: list[dict[str, Any]],
+    tombstones: list[dict[str, Any]],
+    pending_mentions: list[str],
+    patch_paths: list[str] = (),
+    a2a_messages: list[dict[str, Any]] = (),
+    usage_meter_line: str = "",
+    transcript_path: str = "",
+    compacted_transcript: str = "",
+) -> str:
+    """Assemble tier-asymmetric coroutine prompt (`freehand_minimal` for frontier models, `structured_guardrails` for workers)."""
+    parts: list[str] = []
+    project_root = str(swarm["project_root"])
+    eff_model = str(worker.get("model") or swarm.get("default_model") or "").strip()
+    tier = _tier.classify_model_tier(eff_model)
+    depth = int(worker.get("depth") or 1)
+    max_depth = int(worker.get("max_depth") or swarm.get("default_max_depth") or 3)
+    budget = int(worker.get("token_budget") or 0)
+    used = int(worker.get("tokens_used") or 0)
+    harness = str(worker.get("harness") or swarm.get("default_harness") or "pi")
+    parent_call = worker.get("parent_call_id") or "root"
+    verify_cmd = str(worker.get("verify_cmd") or swarm.get("verify_cmd") or "").strip()
+    eff_ir = str(worker.get("ir_contract") or swarm.get("ir_contract") or "").strip()
+    try:
+        owned_paths = [str(p) for p in json.loads(worker.get("owned_paths_json") or "[]") if str(p).strip()]
+    except ValueError:
+        owned_paths = []
+    meter_s = usage_meter_line or _tier.format_usage_meter_line(
+        _tier.compute_usage_meter(eff_model, None, elapsed_sec=float(worker.get("elapsed_sec") or 0.0), token_budget=budget, cumulative_tokens=used)
+    )
+    ref_chk = _collect_worker_refs(worker, parent_rows, list(patch_paths), list(a2a_messages))
     norm_refs = ref_chk["refs"]
+
+    if tier == "frontier":
+        hdr = [
+            "## Runtime Environment (tier=frontier · minimal-scaffold)",
+            f"- Worker: {worker['worker_name']} | swarm={swarm['swarm_id']} | harness={harness} | model={eff_model or 'auto'}",
+            f"- Workdir: {worker['workdir']} (mode={worker['workspace_mode']}, depth={depth}/{max_depth}, parent={parent_call})",
+            f"- {meter_s}",
+        ]
+        if verify_cmd:
+            hdr.append(f"- Kernel Verifier (must exit 0): `{verify_cmd}`")
+        if eff_ir:
+            hdr.append(f"- Canonical IR (`{eff_ir}`) — Anti-Shadow-IR Mandate: conform strictly; never invent parallel shadow IRs.")
+        if owned_paths:
+            hdr.append(f"- Owned Write Scope: `{', '.join(owned_paths)}`")
+        if transcript_path:
+            hdr.append(
+                f"- Self-Managed Transcript: `{transcript_path}` "
+                "(prune stale non-immutable `items` in-place to free context; invalid edits auto-revert to the supervisor's last-good snapshot)."
+            )
+        hdr.append(f'- Lock-Free Recall: `rds recall "<query>" --project "{project_root}" --no-refresh --ai`')
+        parts.append("\n".join(hdr))
+        if compacted_transcript:
+            parts.append(f"## Retained Pruned Transcript\n{compacted_transcript}")
+        if tombstones:
+            t_lines = ["## Tombstones (Mandatory Branch Constraints)"]
+            t_lines.extend(_format_tombstone_line(t) for t in tombstones)
+            parts.append("\n".join(t_lines))
+        if norm_refs:
+            r_lines = ["## Primary Context Pointers"]
+            for ref in norm_refs:
+                r_lines.append(_format_context_ref_line(ref, project_root))
+            if ref_chk["truncated"]:
+                r_lines.append(f"- [overflow] {ref_chk['dropped_count']} extra refs stored in receipt index JSON above.")
+            parts.append("\n".join(r_lines))
+        if a2a_messages or pending_mentions:
+            m_lines = ["## Messages"]
+            m_lines.extend(f"- [from `{am['from_worker']}`] {am['message']}" for am in a2a_messages)
+            m_lines.extend(f"- {msg}" for msg in pending_mentions)
+            parts.append("\n".join(m_lines))
+        parts.append(f"## Task\n{worker['brief']}")
+        parts.append(
+            "## Final Output (JSON object)\n"
+            '{"gist": "<=12 concise lines", "artifact_paths": ["rel/path"], '
+            '"context_refs": [{"kind": "file|json_receipt|patch|obelisk", "path": "path", "lines": "L1-L40"}], '
+            '"mentions": [], "metrics": {}}'
+        )
+        return "\n\n".join(parts) + "\n"
+
+    taste = rds_taste.build_taste_block(query=worker["brief"][:200], project_root=Path(project_root), compact=True, anchor_limit=2)
+    if taste:
+        parts.append(f"## Active Scientific Taste\n{taste}")
+
+    parts.append(
+        f"## Swarm Coroutine Assignment\n"
+        f"- Swarm: {swarm['title']} ({swarm['swarm_id']})\n"
+        f"- Worker: {worker['worker_name']} (harness={harness}, wave={worker['wave']}, "
+        f"depth={depth}/{max_depth}, parent_call={parent_call}, workspace={worker['workspace_mode']})\n"
+        f"- Budget: tokens_used={used}/{budget if budget > 0 else 'unlimited'}\n"
+        f"- {meter_s}\n"
+        f"- Workdir: {worker['workdir']}"
+    )
+
+    if eff_ir or owned_paths:
+        ir_lines = ["## Value-Stream & Canonical IR Contract (Anti-Conway Ownership)"]
+        if eff_ir:
+            ir_lines.append(f"- Canonical IR / Schema Source of Truth: `{eff_ir}`")
+            ir_lines.append(
+                "- Anti-Shadow-IR Mandate: Read and conform strictly to the Canonical IR above. "
+                "NEVER invent a parallel local shadow IR, duplicate entrypoint, or unanchored compatibility shim; "
+                "if a semantic field is missing, surface an explicit IR extension request in `context_refs` / `mentions`."
+            )
+        if owned_paths:
+            ir_lines.append(f"- Single-Writer Owned Scope (ONLY edit matching paths): `{', '.join(owned_paths)}`")
+        parts.append("\n".join(ir_lines))
+
+    parts.append(
+        "## Read-Only Analysis & Historical Recall Tools (Obelisk 1.0)\n"
+        "- When `bash` is enabled in read-only mode, NEVER create or modify repository files.\n"
+        "- On Windows, `bash`/`sh` is POSIX (Git Bash): ALWAYS use `2>/dev/null` (NEVER write `2>nul` or `>nul`, "
+        "which creates a literal `nul` file in the repo).\n"
+        "- Compute exact statistics / multi-variable correlations on raw JSON/CSV/log files via read-only inline Python "
+        "(`PYTHONDONTWRITEBYTECODE=1` with `-B`) instead of eyeballing raw numbers.\n"
+        f'- Recall prior sessions or decisions lock-free via `obelisk --search "<query>" --no-refresh --limit 5 --project-path "{project_root}"` '
+        f'or `rds recall "<query>" --project "{project_root}" --no-refresh --ai` '
+        f'(and `rds recall failures --domain-only --project "{project_root}" --no-refresh --ai` for historical errors).'
+    )
+    if compacted_transcript:
+        parts.append(f"## Retained Pruned Transcript\n{compacted_transcript}")
+
+    if tombstones:
+        lines = ["## Pruned Branch Tombstones (MANDATORY CONSTRAINTS)"]
+        lines.extend(_format_tombstone_line(t) for t in tombstones)
+        parts.append("\n".join(lines))
+
     if norm_refs:
         lines = [
             "## Lossless Context References (Read Primary Sources Directly — Do NOT Rely on Truncated Summaries)"
@@ -450,11 +521,20 @@ def build_resume_prompt(
     new_context_refs: list[dict[str, str]] = (),
     tombstones: list[dict[str, Any]] = (),
     verifier_feedback: dict[str, Any] | None = None,
+    usage_meter_line: str = "",
+    transcript_path: str = "",
+    transcript_notice: str = "",
 ) -> str:
-    """Build compact delta prompt for native session `resume` (preserves full prior session state without replay bloat)."""
+    """Build compact delta prompt for native session `resume` with Usage Meter and transcript feedback."""
     parts: list[str] = [
         f"## Coroutine Resume (`{worker['worker_name']}` · swarm={swarm['swarm_id']} · resume#{int(worker.get('resume_count') or 0)})"
     ]
+    if usage_meter_line:
+        parts.append(usage_meter_line)
+    if transcript_notice:
+        parts.append(f"- {transcript_notice}")
+    if transcript_path and _tier.classify_model_tier(str(worker.get("model") or swarm.get("default_model") or "")) == "frontier":
+        parts.append(f"- Self-Managed Transcript: `{transcript_path}` (edit non-immutable `items` to prune stale turns if context grows).")
     if verifier_feedback:
         parts.append(
             "## Deterministic Verifier Failed — Fix Using Exact Error Below\n"
@@ -470,8 +550,7 @@ def build_resume_prompt(
         parts.append("\n".join(lines))
     if tombstones:
         lines = ["## Active Pruned Branch Tombstones"]
-        for t in tombstones:
-            lines.append(f"- [tombstone#{t['id']}] branch={t['branch']} | reason={t['reason']} | evidence={t['evidence']}")
+        lines.extend(_format_tombstone_line(t) for t in tombstones)
         parts.append("\n".join(lines))
     if a2a_messages or follow_ups:
         lines = ["## Follow-Up / A2A Instructions"]
