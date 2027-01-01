@@ -1,4 +1,4 @@
-"""CLI entrypoint for `rds memory graph <init|add-node|add-edge|import-tracekb|stats|blast|context|export|audit|search|pin|verify>`."""
+"""CLI entrypoint for `rds memory graph <init|add-node|add-edge|import-tracekb|capture-link|ingest-run|scan-project|ingest-obelisk|stats|blast|context|export|audit|challenge|programme|search|pin|verify>`."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True
 from rds.kernel import workspace as _ws
 from rds.memory import ctx_adapters as _ca
 from rds.memory import ctx_graph as _cg
+from rds.memory import ctx_ingest as _ci
 from rds.memory import ctx_lenses as _cl
 from rds.memory import ctx_stats as _cs
 
@@ -55,9 +56,21 @@ def _parse_json_dict(raw: str | None, *, flag: str) -> dict[str, Any] | None:
     return obj
 
 
+def _json_safe(obj: Any) -> Any:
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return _json_safe(obj.to_dict())
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, Path):
+        return str(obj)
+    return obj
+
+
 def _emit(payload: dict[str, Any], *, err: bool = False) -> None:
     stream = sys.stderr if err else sys.stdout
-    print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False), file=stream)
+    print(json.dumps(_json_safe(payload), ensure_ascii=False, indent=2, sort_keys=False), file=stream)
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
@@ -168,6 +181,52 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_imp.add_argument("source", nargs="?", default=None, help="TraceKB root directory")
     sp_imp.add_argument("--source", dest="source_opt", default=None, help="TraceKB root directory (flag form)")
 
+    sp_link = sub.add_parser("capture-link", help="Losslessly capture an external hyperlink under zero-trust EXTERNAL_CLAIM.")
+    _add_common_flags(sp_link, with_snapshot=False)
+    sp_link.add_argument("--uri", required=True, help="External URI (URL/arXiv/DOI)")
+    sp_link.add_argument("--file", dest="raw_file", type=Path, default=None, help="Raw downloaded bytes file")
+    sp_link.add_argument("--text", default=None, help="Raw UTF-8 snapshot text")
+    sp_link.add_argument("--retrieved-at", default=None, help="Optional ISO retrieval timestamp")
+    sp_link.add_argument("--link-kind", default="external_web", help="Link kind (external_web|external_paper|...)")
+    sp_link.add_argument("--etag", default="", help="Optional HTTP ETag")
+    sp_link.add_argument("--commit-sha", default="", help="Optional upstream commit SHA")
+    sp_link.add_argument("--version", default="", help="Optional version label")
+    sp_link.add_argument("--span", nargs=2, type=int, metavar=("START", "END"), default=None, help="Byte span [start, end)")
+    sp_link.add_argument("--derived-from", action="append", default=[], help="Repeatable parent external node ID")
+    sp_link.add_argument("--title", default="", help="Optional document title")
+    sp_link.add_argument("--tag", action="append", default=[], help="Repeatable tag")
+
+    sp_run = sub.add_parser("ingest-run", help="Deterministically ingest a run_meta/RESULTS/Lean artifact.")
+    _add_common_flags(sp_run, with_snapshot=False)
+    sp_run.add_argument("--repo-root", type=Path, default=None, help="Project/repo root (default: active workspace)")
+    sp_run.add_argument("--run-meta", type=Path, default=None, help="Path to run_meta.json")
+    sp_run.add_argument("--results", type=Path, default=None, help="Path to RESULTS.json")
+    sp_run.add_argument("--mode", default="exploratory", help="Execution mode (exploratory|confirmatory)")
+    sp_run.add_argument("--data-ref", action="append", default=[], help="Repeatable data input node ID/logical_id")
+    sp_run.add_argument("--commit-sha", default="", help="Optional git commit SHA")
+    sp_run.add_argument("--lean-receipt", default=None, help="Path to Lean receipt JSON or inline JSON object")
+    sp_run.add_argument("--logical-prefix", default="", help="Optional logical_id prefix")
+
+    sp_scan = sub.add_parser("scan-project", help="Idempotently scan a project root for first-hand artifacts.")
+    _add_common_flags(sp_scan, with_snapshot=False)
+    sp_scan.add_argument("project_root", nargs="?", default=None, help="Project root directory")
+    sp_scan.add_argument("--project-root", dest="project_root_opt", default=None, help="Project root (flag form)")
+    sp_scan.add_argument("--max-commits", type=int, default=25, help="Max git commits to scan")
+
+    sp_ob = sub.add_parser("ingest-obelisk", help="Ingest structured Obelisk sessions JSON/JSONL with shared assumptions.")
+    _add_common_flags(sp_ob, with_snapshot=False)
+    sp_ob.add_argument("source", nargs="?", default=None, help="Path to sessions JSON or JSONL file")
+    sp_ob.add_argument("--file", dest="source_file", type=Path, default=None, help="Path to sessions JSON/JSONL file")
+    sp_ob.add_argument("--sessions-json", default=None, help="Inline JSON list/object of session records")
+
+    sp_ch = sub.add_parser("challenge", help="Run 5 deterministic topological skepticism triggers.")
+    _add_common_flags(sp_ch)
+
+    sp_pr = sub.add_parser("programme", help="Evaluate Lakatos research programme health.")
+    _add_common_flags(sp_pr)
+    sp_pr.add_argument("programme", nargs="?", default=None, help="Programme node ID or logical_id")
+    sp_pr.add_argument("--node", "--programme", dest="programme_opt", default=None, help="Programme node ID (flag form)")
+
     sp_stats = sub.add_parser("stats", help="Graph summary or fail-closed statistical lens on an assessment.")
     _add_common_flags(sp_stats)
     sp_stats.add_argument("--assessment", default=None, help="Assessment node ID or logical_id")
@@ -223,7 +282,8 @@ def main(argv: list[str] | None = None) -> int:
     gdir = Path(args.graph or lead_graph).expanduser().resolve() if (args.graph or lead_graph) else _default_graph_dir()
     snap = getattr(args, "snapshot", None)
     try:
-        graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in ("init", "add-node", "add-edge", "import-tracekb")))
+        write_cmds = ("init", "add-node", "add-edge", "import-tracekb", "capture-link", "ingest-run", "scan-project", "ingest-obelisk")
+        graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in write_cmds))
         if args.cmd == "init":
             info = graph.init()
             _emit({"ok": True, "root": str(gdir), "init": info, "stats": graph.stats()})
@@ -269,6 +329,98 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("import-tracekb requires <tracekb_root> or --source <tracekb_root>")
             res = _ca.import_tracekb_dir(graph, Path(src_raw).expanduser().resolve())
             _emit({"ok": True, "graph_root": str(gdir), **res})
+            return 0
+        if args.cmd == "capture-link":
+            if args.raw_file is not None:
+                raw_bytes = args.raw_file.read_bytes()
+            elif args.text is not None:
+                raw_bytes = args.text.encode("utf-8")
+            else:
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "capture-link requires --file or --text"}, err=True)
+                return 2
+            derived_ids: list[str] = []
+            missing_der: list[str] = []
+            for dref in args.derived_from:
+                rid = _resolve_existing_node_id(graph, dref)
+                if rid is None:
+                    missing_der.append(dref)
+                else:
+                    derived_ids.append(rid)
+            if missing_der:
+                _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": missing_der}, err=True)
+                return 2
+            res = _ci.capture_external_link(
+                graph, args.uri, raw_bytes, retrieved_at=args.retrieved_at, link_kind=args.link_kind,
+                etag=args.etag, commit_sha=args.commit_sha, version=args.version,
+                span=tuple(args.span) if args.span else None, derived_from_ids=tuple(derived_ids),
+                title=args.title, tags=tuple(args.tag),
+            )
+            _emit({"ok": True, "graph_root": str(gdir), **res})
+            return 0
+        if args.cmd == "ingest-run":
+            if args.run_meta is None and args.results is None and args.lean_receipt is None:
+                _emit({"ok": False, "error": "MISSING_ARTIFACT_INPUT", "detail": "ingest-run requires --run-meta, --results, or --lean-receipt"}, err=True)
+                return 2
+            repo_root = args.repo_root.expanduser().resolve() if args.repo_root else Path(_ws.discover_workspace()["project_root"]).resolve()
+            lean_rcpt: Any = None
+            if args.lean_receipt is not None:
+                cand_p = Path(args.lean_receipt).expanduser()
+                lean_rcpt = cand_p.resolve() if cand_p.is_file() else _parse_json_dict(args.lean_receipt, flag="--lean-receipt")
+            resolved_refs: list[str] = []
+            for dref in args.data_ref:
+                rid = _resolve_existing_node_id(graph, dref)
+                resolved_refs.append(rid if rid is not None else dref)
+            res = _ci.ingest_run_artifact(
+                graph, repo_root=repo_root, run_meta_path=args.run_meta, results_path=args.results,
+                mode=args.mode, data_refs=tuple(resolved_refs), commit_sha=args.commit_sha,
+                lean_receipt=lean_rcpt, logical_prefix=args.logical_prefix,
+            )
+            has_errors = bool(res.get("errors"))
+            _emit({"ok": (not has_errors), "graph_root": str(gdir), **res}, err=has_errors)
+            return 2 if has_errors else 0
+        if args.cmd == "scan-project":
+            proj_raw = args.project_root or args.project_root_opt
+            proj = Path(proj_raw).expanduser().resolve() if proj_raw else Path(_ws.discover_workspace()["project_root"]).resolve()
+            res = _ci.scan_project_artifacts(graph, proj, max_commits=args.max_commits)
+            _emit({"ok": True, "graph_root": str(gdir), **res})
+            return 0
+        if args.cmd == "ingest-obelisk":
+            sessions: list[dict[str, Any]] = []
+            if args.sessions_json is not None:
+                decoded = json.loads(args.sessions_json)
+                sessions = decoded if isinstance(decoded, list) else ([decoded] if isinstance(decoded, dict) else [])
+            else:
+                src_p = args.source_file or (Path(args.source) if args.source else None)
+                if src_p is None:
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "ingest-obelisk requires <source>, --file, or --sessions-json"}, err=True)
+                    return 2
+                raw_txt = src_p.expanduser().resolve().read_text(encoding="utf-8-sig").strip()
+                if raw_txt.startswith("[") or raw_txt.startswith("{"):
+                    try:
+                        decoded = json.loads(raw_txt)
+                        sessions = decoded if isinstance(decoded, list) else ([decoded] if isinstance(decoded, dict) else [])
+                    except json.JSONDecodeError:
+                        sessions = [json.loads(ln) for ln in raw_txt.split("\n") if ln.strip()]
+                else:
+                    sessions = [json.loads(ln) for ln in raw_txt.split("\n") if ln.strip()]
+            res = _ci.ingest_obelisk_sessions(graph, sessions)
+            _emit({"ok": True, "graph_root": str(gdir), **res})
+            return 0
+        if args.cmd == "challenge":
+            items = _cl.generate_challenge_prompts(graph, snapshot=snap)
+            _emit({"ok": True, "graph_root": str(gdir), "snapshot": snap, "count": len(items), "challenges": items})
+            return 0
+        if args.cmd == "programme":
+            prog_raw = args.programme if args.programme is not None else args.programme_opt
+            if prog_raw is None:
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "programme requires <programme_node_id> or --node <id>"}, err=True)
+                return 2
+            pid = _resolve_existing_node_id(graph, prog_raw, snapshot=snap)
+            if pid is None:
+                _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": [prog_raw]}, err=True)
+                return 2
+            res = _cl.evaluate_programme_health(graph, pid, snapshot=snap)
+            _emit({"ok": True, **res})
             return 0
         if args.cmd == "stats":
             if args.assessment is not None:

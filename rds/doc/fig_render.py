@@ -684,6 +684,10 @@ def compose_and_render(
     max_passes: int = 3, html_out: Path | None = None, venue: str = "icml", span: str = "full",
     png: bool = False, no_render: bool = False,
 ) -> dict[str, Any]:
+    if not template.is_file():
+        raise FileNotFoundError(f"compose template not found: {template}")
+    if charts is not None and not charts.is_file():
+        raise FileNotFoundError(f"charts script not found: {charts}")
     manifest = load_manifest(manifest_path) if manifest_path else None
     panels = dict(parse_panel_arg(r) for r in panel_args)
     tpl_text = template.read_text(encoding="utf-8-sig")
@@ -692,7 +696,9 @@ def compose_and_render(
     inlined_count, composed = 0, ""
     for _ in range(max(1, int(max_passes)) if charts else 1):
         if charts:
-            subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", str(charts.resolve())], cwd=str(eff_svg_dir), check=True)
+            proc = subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", str(charts.resolve())], cwd=str(eff_svg_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"charts script {charts.name} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-400:]}")
         composed, inlined_count = inline_data_mpl_divs(compose_hybrid_html(tpl_text, panels, manifest), eff_svg_dir)
         if not charts or no_render:
             break
@@ -722,14 +728,24 @@ def compose_and_render(
 def compile_tikz(tex_path: str | Path, svg_out: str | Path, png_out: str | Path | None = None, dpi: int = 360) -> dict[str, str | None]:
     """Compile standalone TikZ/PGFPlots .tex files into vector .svg and HiDPI .png via TeX Live."""
     tex_p, svg_p = Path(tex_path).resolve(), Path(svg_out).resolve()
+    if not tex_p.is_file():
+        raise FileNotFoundError(f"TikZ .tex file not found: {tex_p}")
+    pdflatex = shutil.which("pdflatex")
+    if not pdflatex:
+        raise RuntimeError("missing required binary `pdflatex` on PATH; install TeX Live or MiKTeX")
+    pdftocairo, dvisvgm = shutil.which("pdftocairo"), shutil.which("dvisvgm")
+    if not (pdftocairo or dvisvgm):
+        raise RuntimeError("missing `pdftocairo` and `dvisvgm` on PATH; install poppler or TeX Live")
+    pdftoppm = shutil.which("pdftoppm")
+    if png_out is not None and not pdftoppm:
+        raise RuntimeError("missing `pdftoppm` on PATH required for --png export; install poppler")
     svg_p.parent.mkdir(parents=True, exist_ok=True)
-    pdflatex = shutil.which("pdflatex") or "pdflatex"
-    pdftocairo = shutil.which("pdftocairo") or "pdftocairo"
-    pdftoppm = shutil.which("pdftoppm") or "pdftoppm"
-    dvisvgm = shutil.which("dvisvgm") or "dvisvgm"
 
     def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 45) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        try:
+            return subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{Path(cmd[0]).name} timed out after {timeout}s compiling {tex_p.name}") from exc
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -739,7 +755,7 @@ def compile_tikz(tex_path: str | Path, svg_out: str | Path, png_out: str | Path 
         if res.returncode != 0 or not pdf_built.exists():
             raise RuntimeError(f"pdflatex failed:\n{res.stdout[-700:]}\n{res.stderr[-400:]}")
         svg_tmp = tmp / "diagram.svg"
-        svg_cmd = [pdftocairo, "-svg", str(pdf_built), str(svg_tmp)] if Path(pdftocairo).exists() else [dvisvgm, "--pdf", "--no-fonts", "-o", str(svg_tmp), str(pdf_built)]
+        svg_cmd = [pdftocairo, "-svg", str(pdf_built), str(svg_tmp)] if pdftocairo else [str(dvisvgm), "--pdf", "--no-fonts", "-o", str(svg_tmp), str(pdf_built)]
         res_svg = _run(svg_cmd)
         if res_svg.returncode != 0 or not svg_tmp.exists():
             raise RuntimeError(f"{svg_cmd[0]} failed: {res_svg.stderr}")
@@ -748,7 +764,7 @@ def compile_tikz(tex_path: str | Path, svg_out: str | Path, png_out: str | Path 
         if png_out is not None:
             png_p = Path(png_out).resolve()
             png_p.parent.mkdir(parents=True, exist_ok=True)
-            res_png = _run([pdftoppm, "-png", "-r", str(dpi), "-singlefile", str(pdf_built), str(tmp / "page")])
+            res_png = _run([str(pdftoppm), "-png", "-r", str(dpi), "-singlefile", str(pdf_built), str(tmp / "page")])
             built_png = tmp / "page.png"
             if res_png.returncode != 0 or not built_png.exists():
                 raise RuntimeError(f"pdftoppm failed: {res_png.stderr}")

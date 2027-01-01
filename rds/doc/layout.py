@@ -466,7 +466,10 @@ def audit_pdf(
             for i, ba in enumerate(blocks):
                 for bb in blocks[i + 1 :]:
                     if _blocks_really_overlap(ba, bb, img_rects):
-                        _add(findings, "error", "OVERLAP", pdf_label, ptag, f"{ptag}: overlapping content boxes")
+                        ox0, oy0 = max(ba["bbox"][0], bb["bbox"][0]), max(ba["bbox"][1], bb["bbox"][1])
+                        sa = (ba["text"][:24] or "img").strip()
+                        sb = (bb["text"][:24] or "img").strip()
+                        _add(findings, "error", "OVERLAP", pdf_label, ptag, f"{ptag}: overlapping content boxes at ({ox0:.0f},{oy0:.0f}) ({sa!r} <-> {sb!r})")
                         marks.append(("error", "OVERLAP", (min(ba["bbox"][0], bb["bbox"][0]), min(ba["bbox"][1], bb["bbox"][1]), max(ba["bbox"][2], bb["bbox"][2]), max(ba["bbox"][3], bb["bbox"][3]))))
             for blk in blocks:
                 txt = blk["text"]
@@ -608,6 +611,56 @@ def _discover_inputs(target: Path, tex_args: list[Path] | None, log_arg: Path | 
     return root, tex_files, log_path, pdf_path
 
 
+def _summarize_counts(items: list[dict]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for it in items:
+        k = str(it.get("kind") or "UNKNOWN")
+        counts[k] = counts.get(k, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def format_layout_summary(res: dict[str, Any], *, max_errors: int = 8, max_warnings: int = 4) -> str:
+    """Render a compact, kind-grouped summary instead of dumping 100+ line overflow walls."""
+    errs = list(res.get("errors") or [])
+    warns = list(res.get("warnings") or [])
+    status = "PASS" if res.get("ok", not errs) else "FAIL"
+    err_c = res.get("error_counts") or _summarize_counts(errs)
+    warn_c = res.get("warning_counts") or _summarize_counts(warns)
+    tag = ", ".join(f"{k}={v}" for k, v in list(err_c.items())[:6])
+    hdr = f"LAYOUT [{status}] errors={len(errs)} warnings={len(warns)}" + (f" ({tag})" if tag else "")
+    lines = [hdr]
+
+    def _pick_diverse(items: list[dict], limit: int) -> list[dict]:
+        by_k: dict[str, list[dict]] = {}
+        for it in items:
+            by_k.setdefault(str(it.get("kind") or "UNKNOWN"), []).append(it)
+        picked: list[dict] = []
+        idx = 0
+        while len(picked) < limit:
+            added = False
+            for k in sorted(by_k, key=lambda kk: (-len(by_k[kk]), kk)):
+                if idx < len(by_k[k]) and len(picked) < limit:
+                    picked.append(by_k[k][idx])
+                    added = True
+            if not added:
+                break
+            idx += 1
+        return picked
+
+    for it in _pick_diverse(errs, max_errors):
+        loc = f"{it.get('file', '')}:{it['line']}" if it.get("line") else str(it.get("file") or "")
+        lines.append(f"  ERROR [{it.get('kind', '?')}] {loc} {it.get('message', '')}".rstrip())
+    if len(errs) > max_errors:
+        lines.append(f"  ... (+{len(errs) - max_errors} more errors; pass --json for full list)")
+    if not errs and warns:
+        wtag = ", ".join(f"{k}={v}" for k, v in list(warn_c.items())[:5])
+        lines.append(f"  WARN  summary: {wtag}")
+        for it in _pick_diverse(warns, max_warnings):
+            loc = f"{it.get('file', '')}:{it['line']}" if it.get("line") else str(it.get("file") or "")
+            lines.append(f"  WARN  [{it.get('kind', '?')}] {loc} {it.get('message', '')}".rstrip())
+    return "\n".join(lines)
+
+
 def run_layout_audit(
     target: Path, *, tex: list[Path] | None = None, log: Path | None = None, pdf: Path | None = None,
     venue: str = "arxiv", page_limit: int | None = None, overfull_pt: float = 6.0,
@@ -615,16 +668,27 @@ def run_layout_audit(
     verify_prose_path: Path | None = None, allow_cjk: bool = False, no_anonymity: bool = False,
 ) -> dict[str, Any]:
     """Programmatic entrypoint for `rds typeset`."""
+    target = Path(target)
+    if not target.exists():
+        err_f = [{"severity": "error", "kind": "MISSING_TARGET", "file": str(target), "line": "", "message": f"target path not found: {target}"}]
+        return {"ok": False, "errors": err_f, "warnings": [], "error_counts": {"MISSING_TARGET": 1}, "warning_counts": {}, "counts_by_kind": {"MISSING_TARGET": 1}, "findings_count": 1}
     root, tex_files, log_path, pdf_path = _discover_inputs(target, tex, log, pdf)
     if snapshot_prose_path is not None:
+        if not tex_files:
+            err_f = [{"severity": "error", "kind": "NO_TEX_SOURCES", "file": str(target), "line": "", "message": f"no .tex sources found under {target} to snapshot"}]
+            return {"ok": False, "errors": err_f, "warnings": [], "error_counts": {"NO_TEX_SOURCES": 1}, "warning_counts": {}, "counts_by_kind": {"NO_TEX_SOURCES": 1}, "findings_count": 1}
         fp = snapshot_prose(tex_files, snapshot_prose_path, root=root)
-        return {"ok": True, "snapshot_files": len(fp), "snapshot_path": str(snapshot_prose_path), "errors": [], "warnings": []}
+        return {"ok": True, "snapshot_files": len(fp), "snapshot_path": str(snapshot_prose_path), "errors": [], "warnings": [], "error_counts": {}, "warning_counts": {}, "counts_by_kind": {}, "findings_count": 0}
     findings: list[dict] = []
+    if tex:
+        for tp in tex:
+            if not Path(tp).is_file():
+                _add(findings, "error", "MISSING_TEX", str(tp), "", f"explicit --tex file not found: {tp}")
     if log is not None and not log.is_file():
         _add(findings, "error", "MISSING_LOG", str(log), "", f"explicit --log file not found: {log}")
     elif log_path and log_path.is_file():
         findings.extend(parse_tex_log(log_path.read_text(encoding="utf-8", errors="replace"), overfull_pt=overfull_pt))
-    findings.extend(scan_tex_sources(tex_files, venue=venue, root=root))
+    findings.extend(scan_tex_sources([p for p in tex_files if p.is_file()], venue=venue, root=root))
     if pdf is not None and not pdf.is_file():
         _add(findings, "error", "MISSING_PDF", str(pdf), "", f"explicit --pdf file not found: {pdf}")
     elif pdf_path and pdf_path.is_file():
@@ -632,11 +696,21 @@ def run_layout_audit(
         findings.extend(audit_pdf(pdf_path, venue=venue, page_limit=page_limit, render_dir=render_dir, root=root))
         findings.extend(audit_pdf_hygiene(pdf_path, venue=venue, check_anonymity=(False if no_anonymity else None), allow_cjk=(True if allow_cjk else None), root=root))
     if verify_prose_path is not None:
-        for diff in verify_prose(tex_files, verify_prose_path, root=root):
-            _add(findings, "error", "PROSE_DRIFT", diff["file"], "", diff["reason"])
+        if not verify_prose_path.is_file():
+            _add(findings, "error", "MISSING_PROSE_SNAPSHOT", str(verify_prose_path), "", f"prose snapshot not found: {verify_prose_path} (run --snapshot-prose first)")
+        else:
+            try:
+                for diff in verify_prose([p for p in tex_files if p.is_file()], verify_prose_path, root=root):
+                    _add(findings, "error", "PROSE_DRIFT", diff["file"], "", diff["reason"])
+            except (ValueError, OSError, TypeError) as exc:
+                _add(findings, "error", "INVALID_PROSE_SNAPSHOT", str(verify_prose_path), "", f"invalid prose snapshot JSON: {exc}")
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
-    return {"ok": not errors, "errors": errors, "warnings": warnings}
+    return {
+        "ok": not errors, "errors": errors, "warnings": warnings,
+        "error_counts": _summarize_counts(errors), "warning_counts": _summarize_counts(warnings),
+        "counts_by_kind": _summarize_counts(findings), "findings_count": len(findings),
+    }
 
 
 

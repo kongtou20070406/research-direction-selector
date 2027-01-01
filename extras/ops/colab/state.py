@@ -363,7 +363,13 @@ def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
         if not cache.is_file():
             raise RuntimeError(f"cannot read Colab pool state: {exc}") from exc
         print(f"Using cached Colab pool state: {exc}", file=sys.stderr)
-        return json.loads(cache.read_text(encoding="utf-8"))
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8-sig"))
+            if not isinstance(cached, dict) or not isinstance(cached.get("accounts") or [], list):
+                raise ValueError("invalid cached pool JSON")
+            return cached
+        except (OSError, ValueError) as cexc:
+            raise RuntimeError(f"cannot read Colab pool state ({exc}); pool_cache.json corrupt ({cexc})") from exc
     _write_atomic(cache, stdout_clean)
     return data
 
@@ -568,7 +574,7 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True, pool=None, n
 
 
 def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_alloc=None):
-    colab_tiers = [t for t in job["gpus"].split(",") if t != "LOCAL"]
+    colab_tiers = [t.strip() for t in str(job["gpus"] or "").split(",") if t.strip() and t.strip() != "LOCAL"]
     if not colab_tiers:
         return None, None, "waiting for local GPU"
     if not candidates:

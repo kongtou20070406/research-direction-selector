@@ -259,37 +259,105 @@ def check_pdf_readability(pdf_path: Path, *, max_pages: int = 12, check_ink: boo
     return {"ok": not errors, "skipped": False, "pdf": str(pdf_path), "pages_checked": n_pages, "errors": errors, "warnings": warnings, "captions": captions_meta, "page_ink": page_ink}
 
 
+def rasterize_pdf_for_audit(pdf_path: Path, out_png: Path, *, dpi: int = 150) -> Path | None:
+    """Render page 1 of a vector PDF figure to PNG for pixel checks; returns None if PyMuPDF is absent."""
+    _fitz = _ensure_fitz()
+    if _fitz is None or not pdf_path.is_file():
+        return None
+    try:
+        with _fitz.open(pdf_path) as doc:
+            if not len(doc):
+                return None
+            doc[0].get_pixmap(dpi=dpi, alpha=False).save(out_png)
+            return out_png if out_png.is_file() else None
+    except Exception:
+        return None
+
+
+def load_figure_pixels(img_p: Path, ensure_img_deps: Any, to_white_rgb: Any) -> tuple[Any, Path | None, list[str]]:
+    """Load RGB pixel array for PNG/JPG or PDF figure (sibling PNG / PyMuPDF rasterize / graceful fallback)."""
+    import tempfile
+
+    _np, _Image = ensure_img_deps()
+    is_pdf = img_p.suffix.lower() == ".pdf"
+    sib_pdf = img_p if is_pdf else (img_p.with_suffix(".pdf") if img_p.with_suffix(".pdf").is_file() else None)
+    warns: list[str] = []
+    if is_pdf:
+        arr: Any = None
+        if img_p.with_suffix(".png").is_file() and _Image is not None and _np is not None:
+            try:
+                with _Image.open(img_p.with_suffix(".png")) as raw_im:
+                    arr = _np.array(to_white_rgb(raw_im))
+            except OSError as exc:
+                warns.append(f"sibling_png_unreadable: {exc}")
+        if arr is None and _Image is not None and _np is not None:
+            with tempfile.TemporaryDirectory(prefix="rds_fig_pdf_") as td:
+                if rast := rasterize_pdf_for_audit(img_p, Path(td) / f"{img_p.stem}.png"):
+                    try:
+                        with _Image.open(rast) as raw_im:
+                            arr = _np.array(to_white_rgb(raw_im))
+                    except OSError as exc:
+                        warns.append(f"pdf_raster_unreadable: {exc}")
+        return arr, sib_pdf, warns
+    if _Image is None or _np is None:
+        raise RuntimeError("audit_figure requires Pillow and NumPy (`pip install pillow numpy`).")
+    try:
+        with _Image.open(img_p) as raw_im:
+            return _np.array(to_white_rgb(raw_im)), sib_pdf, warns
+    except OSError as exc:
+        raise ValueError(f"cannot decode figure image {img_p}: {exc}") from exc
+
+
 def main_fig_audit(argv: list[str] | None, audit_mod: Any) -> int:
     import argparse
     import json
+    import sys
 
     ap = argparse.ArgumentParser(prog="audit_figure_taste")
     ap.add_argument("images", nargs="*", type=Path)
     ap.add_argument("--source", type=Path, default=None)
     ap.add_argument("--manifest", type=Path, default=None)
+    ap.add_argument("--tex-root", type=Path, default=None)
     ap.add_argument("--contact-sheet", type=Path, default=None)
     ap.add_argument("--json-out", type=Path, default=None)
     ap.add_argument("--kind", default="auto")
-    ap.add_argument("--topology-spec", type=Path, default=None)
+    ap.add_argument("--topology-spec", default="")
     ap.add_argument("--allow-cjk", action="store_true")
     args = ap.parse_args(argv)
-    if args.contact_sheet is not None:
-        if args.source is not None or args.manifest is not None:
-            raise SystemExit(2)
-        if args.json_out is not None and audit_mod._same_path(args.json_out, args.contact_sheet):
-            raise SystemExit(2)
-        if args.json_out is not None and any(audit_mod._same_path(args.json_out, p) for p in args.images):
-            raise SystemExit(2)
-        try:
-            res: Any = audit_mod.build_contact_sheet(args.images, args.contact_sheet)
-        except (ValueError, OSError):
-            raise SystemExit(2)
-    else:
-        res = [audit_mod.audit_figure(p, source=args.source, manifest=args.manifest, figure_kind=args.kind, allow_cjk=args.allow_cjk) for p in args.images]
-        res = res[0] if len(res) == 1 else {"figures": res}
-    if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    else:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+    if not args.images:
+        print("audit_figure_taste: at least one figure image (.png/.jpg/.pdf) is required", file=sys.stderr)
+        raise SystemExit(2)
+    try:
+        prot = audit_mod._protected_paths(args.images, explicit_source=args.source, explicit_manifest=args.manifest)
+        if args.json_out is not None:
+            audit_mod._check_safe_output(args.json_out, prot, "--json-out")
+        if args.contact_sheet is not None:
+            if args.source is not None or args.manifest is not None:
+                raise ValueError("--contact-sheet cannot be combined with --source or --manifest")
+            if args.json_out is not None and audit_mod._same_path(args.json_out, args.contact_sheet):
+                raise ValueError("--json-out cannot overwrite --contact-sheet")
+            sheet_p = audit_mod.build_contact_sheet(args.images, args.contact_sheet)
+            res: Any = {"status": "CREATED", "contact_sheet": str(sheet_p), "figure_count": len(args.images), "ok": True}
+        else:
+            topo: list[str] | None = None
+            if raw_t := str(args.topology_spec or "").strip():
+                tp = Path(raw_t)
+                txt_t = tp.read_text(encoding="utf-8-sig") if tp.is_file() else raw_t
+                topo = [s.strip() for s in re.split(r"[,\n]+", txt_t) if s.strip()] or None
+            items = [
+                audit_mod.audit_figure(
+                    p, source_path=args.source, figure_kind=args.kind, topology_stages=topo,
+                    allow_cjk=args.allow_cjk, manifest_path=args.manifest, tex_root=args.tex_root,
+                )
+                for p in args.images
+            ]
+            res = items[0] if len(items) == 1 else {"figures": items, "status": "PASS" if all(r.get("status") == "PASS" for r in items) else "FAIL"}
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        else:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        print(f"audit_figure_taste: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
     return 0 if (args.contact_sheet is not None or (isinstance(res, dict) and res.get("status", "PASS") == "PASS")) else 1

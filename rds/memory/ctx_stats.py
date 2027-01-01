@@ -114,17 +114,124 @@ def alpha_spending(alpha: float, test_index: int) -> float:
     return float(alpha) / float(test_index * (test_index + 1))
 
 
+_NEG_OUTCOMES = frozenset({
+    "fail", "failed", "refute", "refuted", "reject", "rejected",
+    "contradict", "contradicted", "error", "false", "invalid", "negative",
+})
+_REPLICATION_KINDS = frozenset({"assessment", "local_replication", "replication", "run", "run_artifact", "observation"})
+
+
+def _is_external_claim(node: _cg.Node) -> bool:
+    if "external_link" in node.tags:
+        return True
+    if not isinstance(node.payload, dict):
+        return False
+    return (
+        node.payload.get("untrusted_data") is True
+        or str(node.payload.get("external_status") or "").strip().upper() == "EXTERNAL_CLAIM"
+    )
+
+
+def _has_local_replication(graph: _cg.ContextGraph, ext_id: str, *, snapshot: str | dict[str, Any] | None = None) -> bool:
+    for kind in ("derived_from", "used"):
+        for edge in graph.find_edges(dst=ext_id, kind=kind, role="local_replication", snapshot=snapshot):
+            rep = graph.get_node(edge.src, snapshot=snapshot)
+            if rep is None or _is_external_claim(rep):
+                continue
+            rp = rep.payload if isinstance(rep.payload, dict) else {}
+            if rp.get("untrusted_data") is True:
+                continue
+            raw_out = rp.get("outcome") if rp.get("outcome") is not None else rep.attrs.get("outcome")
+            raw_st = rp.get("status") if rp.get("status") is not None else rep.attrs.get("status")
+            outcome = str("" if raw_out is None else raw_out).strip().lower()
+            status = str("" if raw_st is None else raw_st).strip().lower()
+            if outcome in _NEG_OUTCOMES or status in _NEG_OUTCOMES:
+                continue
+            r_kind = str(rp.get("kind") or rep.attrs.get("kind") or "").strip().lower()
+            if r_kind not in _REPLICATION_KINDS:
+                continue
+            target_ref = str(rp.get("replicates_node_id") or rp.get("target_id") or rp.get("external_node_id") or "").strip()
+            if target_ref and target_ref != ext_id:
+                continue
+            if status in _VERIFIED_STATUSES:
+                return True
+    return False
+
+
+def _node_root_key(graph: _cg.ContextGraph, nid: str, *, snapshot: str | dict[str, Any] | None = None) -> str:
+    node = graph.get_node(nid, snapshot=snapshot)
+    if node is None:
+        return nid
+    if isinstance(node.payload, dict) and str(node.payload.get("uri") or "").strip():
+        return str(node.payload["uri"]).strip().casefold()
+    return node.logical_id or node.id
+
+
+def _external_root_keys(graph: _cg.ContextGraph, node_id: str, *, snapshot: str | dict[str, Any] | None = None) -> list[str]:
+    """Return true parentless `derived_from` roots (or min root key per terminal SCC on cycles)."""
+    adj: dict[str, list[str]] = {}
+    radj: dict[str, list[str]] = {}
+    stack = [node_id]
+    while stack:
+        cur = stack.pop()
+        if cur in adj:
+            continue
+        parents = list(dict.fromkeys(e.dst for e in graph.find_edges(src=cur, kind="derived_from", snapshot=snapshot)))
+        adj[cur] = parents
+        radj.setdefault(cur, [])
+        for p in parents:
+            radj.setdefault(p, []).append(cur)
+            if p not in adj:
+                stack.append(p)
+    # Iterative Kosaraju SCC condensation (recursion-safe on deep chains).
+    seen: set[str] = set()
+    order: list[str] = []
+    for start in adj:
+        if start in seen:
+            continue
+        work: list[tuple[str, bool]] = [(start, False)]
+        while work:
+            u, done = work.pop()
+            if done:
+                order.append(u)
+                continue
+            if u in seen:
+                continue
+            seen.add(u)
+            work.append((u, True))
+            work.extend((v, False) for v in adj[u] if v not in seen)
+    comp_seen: set[str] = set()
+    roots: set[str] = set()
+    for start in reversed(order):
+        if start in comp_seen:
+            continue
+        comp: list[str] = []
+        dfs = [start]
+        while dfs:
+            u = dfs.pop()
+            if u in comp_seen:
+                continue
+            comp_seen.add(u)
+            comp.append(u)
+            dfs.extend(v for v in radj.get(u, ()) if v not in comp_seen)
+        comp_set = set(comp)
+        if all(p in comp_set for u in comp for p in adj.get(u, ())):
+            roots.add(min(_node_root_key(graph, u, snapshot=snapshot) for u in comp))
+    return sorted(roots)
+
+
 def check_evidence_eligibility(
     graph: _cg.ContextGraph,
     assessment_node_id: str,
     *,
     snapshot: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed check verifying selection cleanliness, mode, causal basis, and assumption review."""
+    """Fail-closed check verifying selection cleanliness, external zero-trust, mode, causal basis, and assumption review."""
     node = graph.get_node(assessment_node_id, snapshot=snapshot)
     if node is None:
         return {
             "eligible": False, "confirmatory_eligible": False, "selection_clean": False,
+            "external_unreplicated": False, "unreplicated_external_ids": [], "independent_source_roots": [],
             "mode": "unknown", "causal_status": "UNKNOWN", "contaminated_inputs": [],
             "evidence_ids": [], "target_ids": [], "assumption_ids": [],
             "unverified_assumptions": [], "reasons": [f"ASSESSMENT_NOT_FOUND:{assessment_node_id}"],
@@ -138,6 +245,8 @@ def check_evidence_eligibility(
     assumption_ids = sorted({e.dst for e in used_edges if e.role == "assumption"})
     reasons: list[str] = []
     contaminated: list[dict[str, Any]] = []
+    unrep_ext: list[str] = []
+    source_roots: set[str] = set()
 
     if mode != "confirmatory":
         reasons.append(f"EXPLORATORY_MODE:{mode}")
@@ -150,8 +259,14 @@ def check_evidence_eligibility(
             missing_evidence.append(ev_id)
             reasons.append(f"EVIDENCE_NODE_MISSING:{ev_id}")
             continue
+        source_roots.update(_external_root_keys(graph, ev_id, snapshot=snapshot))
         lineage = graph.lineage_ancestors(ev_id, snapshot=snapshot, include_siblings=True)
         for data_id in lineage:
+            dnode = graph.get_node(data_id, snapshot=snapshot)
+            if dnode is not None and _is_external_claim(dnode) and not _has_local_replication(graph, data_id, snapshot=snapshot):
+                if data_id not in unrep_ext:
+                    unrep_ext.append(data_id)
+                    reasons.append(f"UNREPLICATED_EXTERNAL_CLAIM:{data_id}")
             sel_edges = graph.find_edges(dst=data_id, kind="used", role="selection", snapshot=snapshot)
             for se in sel_edges:
                 ov = scope_overlap(se.scope or asm_scope, asm_scope)
@@ -165,6 +280,7 @@ def check_evidence_eligibility(
                     })
                     reasons.append(f"DATA_SELECTION_CONTAMINATION:{data_id}:via={se.src}")
 
+    external_unreplicated = bool(unrep_ext)
     selection_clean = not contaminated
     asm_reviewed = payload.get("assumptions_reviewed")
     if not assumption_ids and asm_reviewed is not True:
@@ -193,7 +309,7 @@ def check_evidence_eligibility(
     else:
         causal_status = "CORRELATED_ONLY"
 
-    conf_ok = (mode == "confirmatory") and bool(evidence_ids) and not missing_evidence and selection_clean
+    conf_ok = (mode == "confirmatory") and bool(evidence_ids) and not missing_evidence and selection_clean and not external_unreplicated
     if causal_claim and causal_status != "IDENTIFIED_UNDER_ASSUMPTIONS":
         conf_ok = False
     eligible = conf_ok and not unverified_assumptions and (bool(assumption_ids) or asm_reviewed is True)
@@ -201,6 +317,9 @@ def check_evidence_eligibility(
         "eligible": eligible,
         "confirmatory_eligible": conf_ok,
         "selection_clean": selection_clean,
+        "external_unreplicated": external_unreplicated,
+        "unreplicated_external_ids": unrep_ext,
+        "independent_source_roots": sorted(source_roots),
         "mode": mode,
         "causal_status": causal_status,
         "missing_evidence": missing_evidence,
@@ -508,6 +627,9 @@ def evaluate_statistical_lens(
         "assessment_id": assessment_node_id,
         "premise_eligible": premise_ok,
         "selection_clean": elig["selection_clean"],
+        "external_unreplicated": elig["external_unreplicated"],
+        "unreplicated_external_ids": elig["unreplicated_external_ids"],
+        "independent_source_roots": elig["independent_source_roots"],
         "confirmatory_eligible": elig["confirmatory_eligible"],
         "mode": elig["mode"],
         "causal_status": elig["causal_status"],

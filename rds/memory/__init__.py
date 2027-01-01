@@ -11,6 +11,7 @@ __all__ = [
     "ctx_adapters",
     "ctx_cli",
     "ctx_graph",
+    "ctx_ingest",
     "ctx_lenses",
     "ctx_stats",
     "frontier",

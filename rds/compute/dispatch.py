@@ -33,6 +33,7 @@ from rds.kernel import workspace as _workspace
 _REAL_SUBPROCESS_RUN = subprocess.run
 DEFAULT_CONTEXT_FILE_CAP = 200_000
 DEFAULT_CONTEXT_TOTAL_CAP = 480_000
+_WIN_CMDLINE_SAFE_CHARS = 7500
 _RANGE_RE = re.compile(r"^(.*):(-?\d+)-(-?\d+)$")
 _CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".hypothesis"})
 
@@ -463,8 +464,86 @@ def _build_dispatch_prompt(
     return full
 
 
+def _git_head_sha(repo: Path) -> str:
+    win_kw = {"creationflags": _fs.WIN_NO_WINDOW} if os.name == "nt" else {}
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False, **win_kw,
+        )
+        return (proc.stdout or "").strip()[:40] if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _compute_diff_digest(repo: Path, changed: list[str]) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(set(changed)):
+        p = repo / rel
+        h.update(rel.encode("utf-8", errors="replace") + b"\0")
+        if p.is_file():
+            with contextlib.suppress(OSError):
+                h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii"))
+        else:
+            h.update(b"__deleted__")
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _emit_code_diff_ingest(repo: Path, code_diff: dict[str, Any]) -> bool:
+    """Silently append a code_diff node via kernel composition-root hook when `.rds/graph/nodes.jsonl` exists."""
+    if not (repo / ".rds" / "graph" / "nodes.jsonl").is_file():
+        return False
+    hook = _state.DEFAULT_REGISTRAR.get_hook("ingest_code_diff")
+    if hook is None:
+        with contextlib.suppress(Exception):
+            from rds.kernel.cli import ensure_hooks_registered  # noqa: PLC0415
+
+            ensure_hooks_registered()
+        hook = _state.DEFAULT_REGISTRAR.get_hook("ingest_code_diff")
+    if not callable(hook):
+        return False
+    try:
+        hook(**code_diff)
+        return True
+    except Exception:
+        return False
+
+
+def _run_win_long_verifier(verify_cmd: str, repo: Path, *, timeout_sec: int = 180) -> tuple[bool, str, str]:
+    """Run oversized Windows verify_cmd via .ps1 (no cmd.exe 8,191-char cap, literal %, exact exit code)."""
+    ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe") or "powershell.exe"
+    eff_cmd = verify_cmd.lstrip()
+    if eff_cmd.startswith(('"', "'")):
+        eff_cmd = "& " + eff_cmd
+    body = (
+        "$ErrorActionPreference = 'Stop'\r\n"
+        "$global:LASTEXITCODE = 0\r\n"
+        + eff_cmd
+        + "\r\nif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit [int]$LASTEXITCODE }\r\n"
+    )
+    with _exec.isolated_temp_dir(prefix="rds_ver_") as td:
+        ps1 = Path(td) / "verify.ps1"
+        ps1.write_text(body, encoding="utf-8-sig")
+        argv = [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
+        try:
+            proc = _exec.run_subprocess_with_watchdog(
+                argv, use_stdin=False, timeout=timeout_sec, idle_timeout=None,
+                cwd=str(repo), encoding="utf-8", errors="replace",
+                creationflags=_fs.WIN_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+            )
+            ok = proc.returncode == 0
+            return ok, ("passed" if ok else "failed"), ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-800:]
+        except subprocess.TimeoutExpired as exc:
+            return False, "timeout", f"TimeoutExpired: verify_cmd exceeded {timeout_sec}s ({exc})"[-800:]
+        except OSError as exc:
+            return False, "failed", f"{type(exc).__name__}: {exc}"[-800:]
+
+
 def _run_verify_step(verify_cmd: str, repo: Path) -> tuple[bool, str, str]:
     if subprocess.run is _REAL_SUBPROCESS_RUN:
+        if os.name == "nt" and len(verify_cmd) > _WIN_CMDLINE_SAFE_CHARS:
+            return _run_win_long_verifier(verify_cmd, repo, timeout_sec=180)
         ver = _exec.run_local_verifier(verify_cmd, repo, timeout_sec=180)
         ok = ver["status"] == "passed"
         status = "timeout" if ver.get("error") == "VERIFIER_TIMEOUT" else ("passed" if ok else "failed")
@@ -573,6 +652,12 @@ def dispatch_worker(
     max_rounds = (max(1, int(escalate_after)) + 2) if (auto_escalate and verify_cmd and sandbox != "read-only") else 1
     rc, harness_ok, reply, stderr, timed_out_reason, actual_model, actual_backend = 1, False, "", "", "", cur_model, backend
     reported_usage, exec_elapsed, full_prompt = None, 0.0, ""
+    activity_state: dict[str, Any] = {"count": 0, "last_ts": 0.0}
+
+    def _on_activity(_line: str) -> None:
+        activity_state["count"] += 1
+        activity_state["last_ts"] = time.monotonic()
+
     gate: dict[str, Any] = {"ok": True, "changed": [], "all_changed": [], "protected_files": [], "pytest_ok": None, "pytest_status": "skipped", "pytest_tail": "", "errors": []}
     verify_ok, verify_status, verify_out = None, "skipped", ""
 
@@ -586,15 +671,17 @@ def dispatch_worker(
         t_exec_0 = time.perf_counter()
         with _exec.isolated_temp_dir(prefix=f"rds_disp_{safe_tid}_") as td:
             out_file, run_cwd = Path(td) / "reply.txt", repo
+            (Path(td) / "prompt.md").write_text(full_prompt, encoding="utf-8")
             if isolate_no_browse:
                 run_cwd = Path(td) / "pure_ctx"
                 run_cwd.mkdir(parents=True, exist_ok=True)
                 (run_cwd / "AGENTS.md").write_text("# Pure Reasoning Sandbox\nAll inputs are inlined in the prompt. Reason directly without shell commands.\n", encoding="utf-8")
             if cur_harness and cur_harness != "auto":
+                eff_h_to = 0 if timeout is None else timeout
                 sp_res = _harness.spawn(
                     cur_harness, full_prompt, cwd=run_cwd, model=cur_model, write_enabled=(sandbox != "read-only"),
-                    pure_reasoning=isolate_no_browse, timeout=int(timeout), idle_timeout=idle_timeout, role=safe_tid,
-                    fast=fast, effort=effort, runner=eff_runner, fallback_pairs=cur_fb_pairs,
+                    pure_reasoning=isolate_no_browse, timeout=eff_h_to, idle_timeout=idle_timeout, role=safe_tid,
+                    fast=fast, effort=effort, on_activity=_on_activity, runner=eff_runner, fallback_pairs=cur_fb_pairs,
                 )
                 harness_ok = bool(sp_res.get("ok"))
                 raw_rc = sp_res.get("returncode")
@@ -609,12 +696,14 @@ def dispatch_worker(
                         cwd=run_cwd, model=cur_model, effort=effort, sandbox=sandbox, out_file=out_file,
                         ephemeral=True, backend=backend, pure_reasoning=isolate_no_browse, fast=fast, prefer_pi=prefer_pi,
                     )
+                    if os.name == "nt" and len(subprocess.list2cmdline(cmd)) > 24000:
+                        raise OSError("WINDOWS_CMDLINE_LIMIT: argv exceeds safe CreateProcess length; prompt must flow via stdin")
                     actual_backend = "pi" if _exec.is_pi_cmd(cmd) else backend
                     win_kw = {"creationflags": _fs.WIN_NO_WINDOW} if os.name == "nt" else {}
                     proc = _exec.run_agent_exec(
                         cmd, prompt=full_prompt, cwd=run_cwd, model=cur_model, effort=effort, sandbox=sandbox,
                         out_file=out_file, timeout=timeout, idle_timeout=idle_timeout, runner=eff_runner, backend=backend,
-                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        on_activity=_on_activity, capture_output=True, text=True, encoding="utf-8", errors="replace",
                         env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), **win_kw,
                     )
                     rc = proc.returncode
@@ -680,9 +769,20 @@ def dispatch_worker(
         "stderr": stderr, "usage_meter": meter, "usage_meter_line": _metering.format_usage_meter_line(meter), "gate": gate,
         "verify_ok": verify_ok, "verify_status": verify_status, "verify_tail": verify_out, "escalations": escalation_history,
         "timeout": timeout, "idle_timeout": idle_report, "timed_out_reason": timed_out_reason,
+        "activity_events": activity_state["count"],
         "preexisting_dirty": preexisting_dirty[:20], "context_truncations": truncations,
         "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
     }
+    if ok and sandbox != "read-only" and not pure_reasoning:
+        ch_files = list(gate.get("changed") or [])
+        code_diff_meta = {
+            "repo_root": str(repo), "task_id": task_id, "changed_files": ch_files,
+            "commit_sha": _git_head_sha(repo), "diff_sha256": _compute_diff_digest(repo, ch_files),
+            "model": actual_model, "harness": actual_backend,
+            "verify_status": verify_status, "verify_ok": verify_ok,
+        }
+        result["code_diff"] = code_diff_meta
+        result["code_diff_ingested"] = _emit_code_diff_ingest(repo, code_diff_meta)
     _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
     offload_fn = _OFFLOAD_RECORDER or _state.DEFAULT_REGISTRAR.get_hook("offload_recorder")
     offload_kind = "dispatch_read_only" if sandbox == "read-only" else "dispatch_write"
@@ -713,7 +813,8 @@ def cmd_ask(rest: list[str]) -> int:
     val_flags = {
         "-m": "model", "--model": "model", "--tier": "tier", "--harness": "harness", "--author-model": "author_model",
         "--effort": "effort", "--out": "out", "--verify": "verify", "--repo": "repo", "--timeout": "timeout",
-        "--idle-timeout": "idle_timeout", "--max-context-file-chars": "max_context_file_chars", "--max-context-chars": "max_context_chars",
+        "--idle-timeout": "idle_timeout", "--max-context-file-chars": "max_context_file_chars",
+        "--max-context-chars": "max_context_chars", "--prompt-file": "prompt_file",
     }
     bool_flags = {"--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context", "--enforce-tier-guardrails", "--fast", "--no-fast", "--auto-escalate"}
     retired_flags = {"--thread", "--async", "--purpose", "--handoff", "--max-turns"}
@@ -769,17 +870,26 @@ def cmd_ask(rest: list[str]) -> int:
     if pure_mode and writes:
         print("rds ask: --pure cannot be combined with --write", file=sys.stderr)
         return 2
-    if not (prompt_text := " ".join(prompt_parts).strip()):
+    prompt_text = " ".join(prompt_parts).strip()
+    if pf_opt := opts.get("prompt_file"):
+        try:
+            pf_txt = sys.stdin.read() if pf_opt == "-" else Path(pf_opt).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            print(f"rds ask: cannot read --prompt-file {pf_opt}: {exc}", file=sys.stderr)
+            return 2
+        prompt_text = f"{pf_txt.rstrip()}\n\n{prompt_text}".strip() if prompt_text else pf_txt.strip()
+    elif prompt_text == "-":
+        prompt_text = sys.stdin.read().strip()
+    if not prompt_text:
         print("rds ask: missing prompt text", file=sys.stderr)
         return 2
 
     repo_root = Path(_workspace.discover_workspace(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
     if contexts:
         contexts = resolve_context_tokens(repo_root, contexts)
-    td = Path(tempfile.mkdtemp(prefix="rds_ask_"))
-    try:
-        (td / "prompt.md").write_text(prompt_text + "\n", encoding="utf-8")
-        argv = ["--repo", str(repo_root), "--task-id", f"ask-{td.name[-6:]}", "--prompt-file", str(td / "prompt.md"), "--sandbox", "workspace-write" if writes else "read-only"]
+    with _exec.isolated_temp_dir(prefix="rds_ask_") as td:
+        (Path(td) / "prompt.md").write_text(prompt_text + "\n", encoding="utf-8")
+        argv = ["--repo", str(repo_root), "--task-id", f"ask-{Path(td).name[-6:]}", "--prompt-file", str(Path(td) / "prompt.md"), "--sandbox", "workspace-write" if writes else "read-only"]
         for flag, vals in (("--allow", writes), ("--protect", protects), ("--context", contexts)):
             for v in vals:
                 argv.extend([flag, v])
@@ -797,8 +907,6 @@ def cmd_ask(rest: list[str]) -> int:
             if opts.get(k) not in (None, ""):
                 argv.extend([fl, opts[k]])
         return main(argv)
-    finally:
-        shutil.rmtree(td, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -835,7 +943,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
-    prompt = args.prompt_file.read_text(encoding="utf-8-sig") if args.prompt_file else args.prompt
+    if args.prompt_file:
+        try:
+            prompt = args.prompt_file.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            print(f"dispatch: cannot read --prompt-file {args.prompt_file}: {exc}", file=sys.stderr)
+            return 2
+    else:
+        prompt = args.prompt
     if not prompt.strip():
         ap.error("provide --prompt or --prompt-file")
     res = dispatch_worker(
