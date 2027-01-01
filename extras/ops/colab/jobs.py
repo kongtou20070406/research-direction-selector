@@ -222,7 +222,7 @@ def _summary(db, pool, vault, *, running=None, total=0, render_dashboard=True):
 
 def _write_job_provenance(db, job_id: str) -> None:
     row = db.execute(
-        "SELECT id, stage, exclusive, copacked_siblings, session, account, allocated_gpu, out_dir FROM jobs WHERE id=?",
+        "SELECT id, repo_root, stage, exclusive, copacked_siblings, session, account, allocated_gpu, out_dir FROM jobs WHERE id=?",
         (job_id,),
     ).fetchone()
     if not row or not row["out_dir"]:
@@ -230,16 +230,16 @@ def _write_job_provenance(db, job_id: str) -> None:
     out_dir = Path(row["out_dir"])
     if not out_dir.is_dir():
         return
-    sibs = json.loads(row["copacked_siblings"] or "[]")
+    try:
+        sibs = json.loads(row["copacked_siblings"] or "[]")
+        if not isinstance(sibs, list):
+            sibs = []
+    except ValueError:
+        sibs = []
     prov = {
-        "job_id": row["id"],
-        "stage": row["stage"] or "explore",
-        "exclusive": bool(row["exclusive"]),
-        "co_packed": bool(sibs),
-        "copacked_siblings": sibs,
-        "session": row["session"] or "",
-        "account": row["account"] or "",
-        "allocated_gpu": row["allocated_gpu"] or "",
+        "job_id": row["id"], "stage": row["stage"] or "explore", "exclusive": bool(row["exclusive"]),
+        "co_packed": bool(sibs), "copacked_siblings": sibs, "session": row["session"] or "",
+        "account": row["account"] or "", "allocated_gpu": row["allocated_gpu"] or "",
     }
     try:
         _state._write_atomic(out_dir / "hub_provenance.json", json.dumps(prov, ensure_ascii=False, indent=2) + "\n")
@@ -259,6 +259,61 @@ def _write_job_provenance(db, job_id: str) -> None:
             _state._write_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
     except (OSError, ValueError):
         pass
+    _maybe_ingest_colab_run_artifact(Path(row["repo_root"]), out_dir, job_id=row["id"])
+
+
+def _maybe_ingest_colab_run_artifact(repo_root: Path, out_dir: Path, *, job_id: str) -> bool:
+    """Silently ingest finished Colab run_meta.json / RESULTS.json when `.rds/graph/nodes.jsonl` exists."""
+    graph_dir = repo_root / ".rds" / "graph"
+    meta_p, res_p = out_dir / "run_meta.json", out_dir / "RESULTS.json"
+    if not (graph_dir / "nodes.jsonl").is_file() or (not meta_p.is_file() and not res_p.is_file()):
+        return False
+    mode = "exploratory"
+    if meta_p.is_file():
+        try:
+            raw_m = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_m, dict) and str(raw_m.get("mode") or "").strip().lower() == "confirmatory":
+                mode = "confirmatory"
+        except (OSError, ValueError):
+            pass
+    try:
+        from rds.memory import ctx_graph, ctx_ingest  # noqa: PLC0415
+
+        ctx_ingest.ingest_run_artifact(
+            ctx_graph.ContextGraph(graph_dir), repo_root=repo_root,
+            run_meta_path=(meta_p if meta_p.is_file() else None),
+            results_path=(res_p if res_p.is_file() else None),
+            mode=mode, logical_prefix=f"colab:{job_id}",
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _split_script_args(raw: str) -> list[str]:
+    """Windows-safe script_args tokenizer preserving backslashes without stripping paths."""
+    if not raw or not raw.strip():
+        return []
+    if os.name != "nt" and "\\" not in raw:
+        return shlex.split(raw, posix=True)
+    toks, cur, quote, has_tok = [], [], "", False
+    for ch in raw:
+        if quote:
+            quote = "" if ch == quote else quote
+            if quote:
+                cur.append(ch)
+        elif ch in ("'", '"'):
+            quote, has_tok = ch, True
+        elif ch.isspace():
+            if has_tok:
+                toks.append("".join(cur))
+                cur, has_tok = [], False
+        else:
+            cur.append(ch)
+            has_tok = True
+    if quote:
+        raise ValueError("unclosed quote in script_args")
+    return [*toks, "".join(cur)] if has_tok else toks
 
 
 def _build_colab_runner_args(
@@ -315,20 +370,24 @@ def _build_colab_runner_args(
 
 
 def _exec_local_process(job, log: Path, *, parent_dep=None) -> tuple[int, str]:
-    repo_root = Path(job["repo_root"])
-    out_dir = Path(job["out_dir"])
+    repo_root, out_dir = Path(job["repo_root"]), Path(job["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
+    log.parent.mkdir(parents=True, exist_ok=True)
     script_abs = str(repo_root / job["script"])
-    guard_enabled = (
-        os.environ.get("RDS_DISABLE_LOCAL_RESOURCE_GUARD") != "1"
-        and os.environ.get("RDS_DISABLE_LOCAL_VRAM_GUARD") != "1"
-    )
-    if guard_enabled:
-        cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", _LOCAL_GUARD_BOOTSTRAP, script_abs]
-    else:
-        cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", script_abs]
-    script_args_val = job["script_args"] or ""
-    extra_args = shlex.split(script_args_val) if script_args_val else []
+    if not repo_root.is_dir() or not Path(script_abs).is_file():
+        note = f"local repo_root not found: {repo_root}" if not repo_root.is_dir() else f"local script not found: {script_abs} (repo_root={repo_root})"
+        with log.open("ab") as stream:
+            stream.write((note + "\n").encode("utf-8"))
+        return 2, note
+    guard_enabled = os.environ.get("RDS_DISABLE_LOCAL_RESOURCE_GUARD") != "1" and os.environ.get("RDS_DISABLE_LOCAL_VRAM_GUARD") != "1"
+    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", *(["-c", _LOCAL_GUARD_BOOTSTRAP] if guard_enabled else []), script_abs]
+    try:
+        extra_args = _split_script_args(job["script_args"] or "")
+    except ValueError as exc:
+        note = f"invalid script_args: {exc}"
+        with log.open("ab") as stream:
+            stream.write((note + "\n").encode("utf-8"))
+        return 2, note
     if parent_dep is not None and parent_dep["out_dir"]:
         extra_args = [a.replace("{train_out}", parent_dep["out_dir"]) for a in extra_args]
     if not any(a == "--out-dir" or a.startswith("--out-dir=") for a in extra_args):

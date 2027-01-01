@@ -33,26 +33,31 @@ rds_workspace = _ws
 
 USAGE = """Usage: rds <command> [args...]
 
-Core 6 Verbs (low-friction entry; start here):
+Core 6 Verbs (primary daily workhorses; start here):
   status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/program/stall/paper NEXT & next step
-  frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
   ask / swarm [--fast]                Worker (`rds ask`) or multi-harness swarm (`rds swarm`)
+  frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
   verify [target] [flags]             One-shot deterministic audit (program, PaperBasis, manuscript, PDF, --code)
   review [target] [flags]             Blind review (`--mode pitch|outline|reader|review|freeze|closeread|advisor|causal|method-audit|theory-audit`, `--compare`)
-  ops <subcmd> [args...]              Grouped infra/ops entry (`update`, `install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
+  ops <subcmd> [args...]              Grouped infra/ops entry (`colab`, `doctor`, `sync`, `resources`, `quota`, `hub`, `sim`, …)
 
-v8 Domain Entrypoints (kernel / memory / solve / hooks / state):
-  memory <wake|trace|consolidate|taste|frontier|recall|kb>   Unified memory, TraceKB (<50ms), & Improver consolidation
-  hook <pre-invocation|wake>                                 Declarative AGY/Claude/Codex hooks
-  solve <consolidate|program|formal|probe|handoff|decide>    Task consolidation, formal verification, & Handoff v2
-  entity <list|promote|probe|tombstone>                      Promotion-Only <=4 active slot registry & tombstones
-  track <show|intent|close>                                  .rds/state.json intent triage & round transitions
+Core Research, Context & Publishing Workhorses:
+  colab <subcmd>                      Pooled Colab GPU dispatch, watch, and fetch
+  doc <plan|write|rewrite|audit>      Route-B human-readable docs & manuscript publishing
+  memory <wake|trace|graph|consolidate|taste|frontier|recall|kb>  Unified memory, Structured Context Graph, & TraceKB
+  handoff <pack|verify|freeze|status> Handoff v2 artifact packing & verification
 
-Direct Specialist & Ops Aliases:
-  Paper    : doc | paper | paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset
-             fig | bib | behavior | cadence | bilingual | revision-pdf | plain
-  Research : pin | decide | zero-to-one | program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
-  Infra    : sim | update | colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
+v8 Domain Entrypoints (hooks / solve / state):
+  hook <pre-invocation|wake>          Declarative AGY/Claude/Codex hooks
+  solve <consolidate|program|formal|probe|handoff|decide>  Task consolidation, formal checks, & Handoff v2
+  entity <list|promote|probe|tombstone>  Promotion-Only <=4 active slot registry & tombstones
+  track <show|intent|close>           .rds/state.json intent triage & round transitions
+
+Legacy Compatibility Aliases (collapsed; retained for existing scripts/tests):
+  Paper    : paper | paper-audit | issues | pitch | brief | gate | typeset | fig | bib | behavior | bilingual | plain
+             polish-start | polish-check | polish-done | cadence | revision-pdf
+  Research : zero-to-one | program | formal | efficiency | probe | timeline | taste | kb | recall | pin | decide | session
+  Infra    : sim | resources | quota | hub | doctor | check | sync | init | setup | env | update | probe-harnesses
 """
 
 OPS_SUBCOMMANDS = frozenset({
@@ -81,6 +86,18 @@ def _default_tracekb_worker_runner(
     return rc, str(res.get("reply") or ""), str(res.get("error") or res.get("stderr") or "")[:240]
 
 
+def _default_ingest_code_diff(**code_diff: Any) -> Any:
+    gdir = Path(str(code_diff.get("repo_root") or "")).expanduser() / ".rds" / "graph"
+    if not (gdir / "nodes.jsonl").is_file():
+        return None
+    cg = _load_domain("rds.memory.ctx_graph")
+    tid, dsha = str(code_diff.get("task_id") or "worker"), str(code_diff.get("diff_sha256") or "")[:12]
+    payload = {"kind": "code_diff", **code_diff}
+    raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    lid = f"code_diff:{tid}:{dsha}" if dsha else f"code_diff:{tid}"
+    return cg.ContextGraph(gdir, auto_init=False).add_node(logical_id=lid, payload=payload, raw_bytes=raw, tags=("code_diff", "rds_ask"))
+
+
 def ensure_hooks_registered() -> None:
     """Idempotently register all cross-layer composition-root hooks on `DEFAULT_REGISTRAR`."""
     reg = _state.DEFAULT_REGISTRAR
@@ -100,6 +117,8 @@ def ensure_hooks_registered() -> None:
         reg.register_hook("probe_proofline_capabilities", lambda *a, **kw: _load_domain("rds.compute.proofline").probe_proofline_capabilities(*a, **kw))
     if reg.get_hook("scan_upstream_drift") is None:
         reg.register_hook("scan_upstream_drift", lambda *a, **kw: _load_domain("rds.solve.audit").scan_upstream_drift(*a, **kw))
+    if reg.get_hook("ingest_code_diff") is None:
+        reg.register_hook("ingest_code_diff", _default_ingest_code_diff)
     if reg.get_hook("deliverable_gate") is None:
         def _gate(*a, **kw):
             kw.setdefault("doc_auditor", reg.get_hook("audit_human_document"))
@@ -322,9 +341,9 @@ def _emit_verify_compact(payload: dict, *, base_dir: Path | None = None, want_js
 
 
 def _cmd_memory(rest: list[str]) -> int:
-    """Unified memory entrypoint (`wake | trace | consolidate | taste | frontier | recall | kb`)."""
+    """Unified memory entrypoint (`wake | trace | graph | consolidate | taste | frontier | recall | kb`)."""
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds memory <wake|trace|consolidate|taste|frontier|recall|kb> [args...]")
+        print("Usage: rds memory <wake|trace|graph|consolidate|taste|frontier|recall|kb> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
     if sub == "wake":
@@ -339,6 +358,8 @@ def _cmd_memory(rest: list[str]) -> int:
         tkb = _load_domain("rds.memory.tracekb")
         fn = getattr(tkb, "main_trace", tkb.main)
         return int(fn(tail) or 0)
+    if sub == "graph":
+        return int(_load_domain("rds.memory.ctx_cli").main(tail) or 0)
     if sub == "consolidate":
         return int(_load_domain("rds.memory.consolidate").main(tail) or 0)
     if sub == "taste":
@@ -349,7 +370,7 @@ def _cmd_memory(rest: list[str]) -> int:
         return int(_load_domain("rds.memory.telemetry").main(tail) or 0)
     if sub == "kb":
         return _cmd_kb(tail)
-    print(f"rds memory: unknown subcommand {sub!r} (expected wake, trace, consolidate, taste, frontier, recall, or kb)", file=sys.stderr)
+    print(f"rds memory: unknown subcommand {sub!r} (expected wake, trace, graph, consolidate, taste, frontier, recall, or kb)", file=sys.stderr)
     return 2
 
 

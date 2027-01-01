@@ -8,6 +8,12 @@ sys.dont_write_bytecode = True
 
 __all__ = [
     "consolidate",
+    "ctx_adapters",
+    "ctx_cli",
+    "ctx_graph",
+    "ctx_ingest",
+    "ctx_lenses",
+    "ctx_stats",
     "frontier",
     "frontier_align",
     "obelisk",

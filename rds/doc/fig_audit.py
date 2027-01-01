@@ -588,6 +588,8 @@ def _detect_source_quality_issues(
 
 def _inspect_png_pixels(arr: Any) -> tuple[dict[str, Any], list[str], list[str]]:
     _np, _ = _ensure_img_deps()
+    if getattr(arr, "ndim", 0) < 3 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return {"width": 0, "height": 0, "aspect": 0.0, "ink_ratio": 0.0, "border_white_ratio": 0.0, "rim_ink_max": 0.0}, ["blank_canvas: empty/degenerate image"], []
     rgb = arr[:, :, :3].astype(_np.float32) / 255.0
     h, w, _ = rgb.shape
     cmax = rgb.max(axis=2)
@@ -903,6 +905,8 @@ def audit_figure(
 ) -> dict[str, Any]:
     """Run deterministic physical, layout-manifest & paper-parity checks on a figure PNG + source."""
     img_p = Path(image_path)
+    if not img_p.is_file():
+        raise FileNotFoundError(f"figure image not found: {img_p}")
     src_p = Path(source_path) if source_path else _discover_source(img_p)
     if src_p is not None and not src_p.is_file():
         raise FileNotFoundError(f"--source file not found: {src_p}")
@@ -927,20 +931,19 @@ def audit_figure(
     if topology_stages is None and src_p:
         txt = src_p.read_text(encoding="utf-8", errors="replace")
         topology_stages = next((st for rx in _TOPO_RES if (m := rx.search(txt)) and (st := [s.strip() for s in m.group(1).split(",") if s.strip()])), None)
-    _np, _Image = _ensure_img_deps()
-    if _Image is None or _np is None:
-        raise RuntimeError("audit_figure requires Pillow and NumPy (`pip install pillow numpy`).")
-    with _Image.open(img_p) as raw_im:
-        arr = _np.array(_to_white_rgb(raw_im))
-    px_metrics, px_blocking, warnings = _inspect_png_pixels(arr)
+    arr, sib_pdf, load_warns = pdf_visual.load_figure_pixels(img_p, _ensure_img_deps, _to_white_rgb)
+    px_metrics, px_blocking, warnings = _inspect_png_pixels(arr) if arr is not None else (
+        {"width": 0, "height": 0, "aspect": 0.0, "ink_ratio": 0.0, "border_white_ratio": 0.0, "rim_ink_max": 0.0},
+        ["PIXEL_AUDIT_UNAVAILABLE: unable to load figure pixels (corrupt PDF/PNG or missing PyMuPDF/Pillow/NumPy)"], [],
+    )
+    warnings = [*load_warns, *warnings]
     nodes, src_stats = _extract_source_text_nodes(src_p)
     ascii_hits = _detect_ascii_math(nodes)
-    sib_pdf = img_p.with_suffix(".pdf") if img_p.with_suffix(".pdf").is_file() else None
     pdf_byte_issues = fig_render.inspect_vector_pdf_bytes(sib_pdf.read_bytes(), sib_pdf.name, allow_cjk=allow_cjk, allow_raster=True, check_meta=True, allow_zero_pages=True) if sib_pdf else []
     geom_issues = (
         (_detect_svg_geometry_issues(nodes, src_stats) if src_p and src_p.suffix.lower() == ".svg" else [])
         + (_detect_pdf_geometry_issues(sib_pdf) if sib_pdf else [])
-        + _detect_pdf_text_occlusion(sib_pdf, arr) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages, src_stats=src_stats)
+        + (_detect_pdf_text_occlusion(sib_pdf, arr) if arr is not None else []) + _detect_source_quality_issues(src_p, nodes, topology_stages=topology_stages, src_stats=src_stats)
     )
     layout_issues = _validate_manifest_layout(manifest_data) if manifest_data else []
     parity_errors: list[str] = []

@@ -18,6 +18,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 COMMANDS_DIR = REPO_ROOT / "commands"
 COMMAND_MAX_LINES = 30
 COMMAND_MAX_BYTES = 1_800
+ACTIVE_HUMAN_COMMANDS: frozenset[str] = frozenset({"handoff", "unslop", "swarm-it"})
+LEGACY_OPTIONAL_COMMANDS: frozenset[str] = frozenset(
+    "abstract aicheck bro closeread elevate lakatos sanity sharpen story unify".split()
+)
 
 RESERVED_ANTIGRAVITY_COMMANDS: frozenset[str] = frozenset(
     "automation boost browser compact goal grill-me learn plan plugin schedule science-overview swarm teamwork".split()

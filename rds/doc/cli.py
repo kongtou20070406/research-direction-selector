@@ -416,20 +416,30 @@ def main_typeset(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-anonymity", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    if args.overfull_pt < 0:
+        print(f"rds typeset: --overfull-pt must be >= 0 (got {args.overfull_pt})", file=sys.stderr)
+        return 2
+    if args.page_limit is not None and args.page_limit < 1:
+        print(f"rds typeset: --page-limit must be >= 1 (got {args.page_limit})", file=sys.stderr)
+        return 2
     ws = kws.discover_workspace(args.target)
     tgt = args.target or Path(ws["paper_dir"] or ws["project_root"])
     pdir = tgt.parent if tgt.is_file() else tgt
     default_snap = pdir / ".gate_cache" / "prose_snapshot.json"
     snap_p = (default_snap if args.snapshot_prose == "__AUTO__" else Path(args.snapshot_prose)) if args.snapshot_prose else None
     ver_p = (default_snap if args.verify_prose == "__AUTO__" else Path(args.verify_prose)) if args.verify_prose else None
-    res = doc_layout.run_layout_audit(
-        tgt, tex=args.tex, log=args.log, pdf=args.pdf, venue=args.venue,
-        page_limit=args.page_limit, overfull_pt=args.overfull_pt,
-        render_annotated=args.render_annotated, out_dir=args.out_dir,
-        snapshot_prose_path=snap_p, verify_prose_path=ver_p,
-        allow_cjk=args.allow_cjk, no_anonymity=args.no_anonymity,
-    )
-    print(json.dumps(res, ensure_ascii=False, indent=2, default=str) if args.json else f"LAYOUT [{'PASS' if res.get('ok', True) else 'FAIL'}] findings={len(res.get('findings') or [])}")
+    try:
+        res = doc_layout.run_layout_audit(
+            tgt, tex=args.tex, log=args.log, pdf=args.pdf, venue=args.venue,
+            page_limit=args.page_limit, overfull_pt=args.overfull_pt,
+            render_annotated=args.render_annotated, out_dir=args.out_dir,
+            snapshot_prose_path=snap_p, verify_prose_path=ver_p,
+            allow_cjk=args.allow_cjk, no_anonymity=args.no_anonymity,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        print(f"rds typeset: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(res, ensure_ascii=False, indent=2, default=str) if args.json else doc_layout.format_layout_summary(res))
     return 0 if res.get("ok", True) else 1
 
 
@@ -602,11 +612,15 @@ def main_fig(argv: list[str] | None = None) -> int:
         ap.add_argument("--no-render", action="store_true")
         ap.add_argument("--json", action="store_true")
         args = ap.parse_args(rest[1:])
-        res = fig_render.compose_and_render(
-            args.template, args.out, manifest_path=args.manifest, panel_args=args.panel,
-            charts=args.charts, svg_dir=args.svg_dir, cells_out=args.cells_out, max_passes=args.max_passes,
-            html_out=args.html_out, venue=args.venue, span=args.span, png=args.png, no_render=args.no_render,
-        )
+        try:
+            res = fig_render.compose_and_render(
+                args.template, args.out, manifest_path=args.manifest, panel_args=args.panel,
+                charts=args.charts, svg_dir=args.svg_dir, cells_out=args.cells_out, max_passes=args.max_passes,
+                html_out=args.html_out, venue=args.venue, span=args.span, png=args.png, no_render=args.no_render,
+            )
+        except (FileNotFoundError, ValueError, KeyError, RuntimeError, OSError) as exc:
+            print(f"rds fig compose: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
         return 0 if res.get("ok", True) else 1
@@ -616,7 +630,36 @@ def main_fig(argv: list[str] | None = None) -> int:
         ap.add_argument("--max-pages", type=int, default=12)
         ap.add_argument("--json", action="store_true")
         args = ap.parse_args(rest[1:])
-        res = pdf_visual.check_pdf_readability(args.pdf, max_pages=args.max_pages)
+        try:
+            res = pdf_visual.check_pdf_readability(args.pdf, max_pages=args.max_pages)
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            print(f"rds fig readability: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        return 0 if res.get("ok", True) else 1
+    if sub == "html":
+        ap = argparse.ArgumentParser(prog="rds fig html", description="Render standalone HTML/SVG figure to vector PDF.")
+        ap.add_argument("html_file", type=Path)
+        ap.add_argument("--out", type=Path, required=True)
+        ap.add_argument("--venue", default="icml")
+        ap.add_argument("--span", default="full")
+        ap.add_argument("--png", action="store_true")
+        ap.add_argument("--json", action="store_true")
+        args = ap.parse_args(rest[1:])
+        try:
+            if not args.html_file.is_file():
+                raise FileNotFoundError(f"HTML figure file not found: {args.html_file}")
+            raw_html = args.html_file.read_text(encoding="utf-8-sig")
+            eff_w = fig_render.resolve_width_cm(venue=args.venue, span=args.span)
+            def _html_builder(h_cm: float) -> str:
+                if "{HEIGHT_CM}" in raw_html:
+                    return raw_html.replace("{HEIGHT_CM}", f"{h_cm:.2f}")
+                pr = f"<style>@page {{ size: {eff_w:.2f}cm {h_cm:.2f}cm; margin: 0; }}</style>"
+                return raw_html.replace("</head>", pr + "</head>") if "</head>" in raw_html else (pr + raw_html)
+            res = fig_render.render_html_pdf(_html_builder, args.out, png_dpi=(300 if args.png else None))
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            print(f"rds fig html: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
         return 0 if res.get("ok", True) else 1
     if sub == "tikz":
@@ -626,7 +669,11 @@ def main_fig(argv: list[str] | None = None) -> int:
         ap.add_argument("--png", type=Path, default=None)
         ap.add_argument("--dpi", type=int, default=360)
         args = ap.parse_args(rest[1:])
-        res = fig_render.compile_tikz(args.tex, args.out, png_out=args.png, dpi=args.dpi)
+        try:
+            res = fig_render.compile_tikz(args.tex, args.out, png_out=args.png, dpi=args.dpi)
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            print(f"rds fig tikz: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
         return 0
 
@@ -666,8 +713,16 @@ def main_fig(argv: list[str] | None = None) -> int:
                 if p.name.lower() == "contact_sheet.png" and not any(_same_or_hardlink(p, q) for q in non_cs):
                     continue
                 raw_inputs.append(p)
+            if not want_set:
+                raster_stems = {p.stem.lower() for p in non_cs}
+                for pdf_f in sorted(p for p in t.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"):
+                    if pdf_f.stem.lower() not in raster_stems and pdf_f.name.lower() != "contact_sheet.pdf":
+                        raw_inputs.append(pdf_f)
         else:
             raw_inputs.append(t)
+    if not raw_inputs:
+        print(f"rds fig: no figure assets found in {', '.join(str(t) for t in raw_targets)}", file=sys.stderr)
+        return 2
     protected = _collect_protected_fig_paths(raw_inputs, explicit_src=args.source, explicit_manifest=args.manifest)
     _guard_fig_output(args.json_out, protected)
 
@@ -702,7 +757,7 @@ def main_fig(argv: list[str] | None = None) -> int:
                     allow_cjk=args.allow_cjk, manifest_path=args.manifest, tex_root=args.tex_root,
                 )
             )
-        except (FileNotFoundError, ValueError) as exc:
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             print(f"rds fig: {exc}", file=sys.stderr)
             raise SystemExit(2) from exc
     if args.json_out is not None:

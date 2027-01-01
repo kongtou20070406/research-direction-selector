@@ -158,6 +158,37 @@ def _update_jsonl_locked(target: Path, transform: Callable[[list[dict[str, Any]]
             _fs.atomic_write_text(target, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in updated))
 
 
+def _maybe_capture_frontier_link(target: Path, entry: dict[str, Any]) -> None:
+    """Silently mirror a saved frontier paper into `.rds/graph/` when that project opted in."""
+    try:
+        graph_dir: Path | None = None
+        p = Path(target).expanduser().resolve()
+        for anc in (p.parent, *p.parents[:4]):
+            cand = anc / ".rds" / "graph"
+            if (cand / "nodes.jsonl").is_file():
+                graph_dir = cand
+                break
+        if graph_dir is None:
+            proot = Path(_ws.discover_workspace()["project_root"]).resolve()
+            cand = proot / ".rds" / "graph"
+            if (cand / "nodes.jsonl").is_file():
+                graph_dir = cand
+        if graph_dir is None:
+            return
+        uri = str(entry.get("url") or "").strip() or f"frontier://{entry.get('id') or 'entry'}"
+        raw_bytes = (json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        from rds.memory import ctx_graph as _cg
+        from rds.memory import ctx_ingest as _ci
+        graph = _cg.ContextGraph(graph_dir, auto_init=False)
+        _ci.capture_external_link(
+            graph, uri, raw_bytes, link_kind="external_paper",
+            title=str(entry.get("title") or ""),
+            tags=("frontier", f"track:{entry.get('track') or 'global'}"),
+        )
+    except Exception:
+        pass
+
+
 def add_frontier_entry(
     target: Path, *, paper_id: str, title: str, finding: str, date: str = "",
     track: str = "global", mechanism: str = "", impact: str = "anchor", url: str = "",
@@ -179,6 +210,7 @@ def add_frontier_entry(
         return out if replaced else [*out, entry]
 
     _update_jsonl_locked(target, _upsert)
+    _maybe_capture_frontier_link(target, entry)
     return entry
 
 
