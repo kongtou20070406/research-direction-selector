@@ -492,6 +492,10 @@ def check_handoff_fossilization(
                 fid, tid = str(e.get("from_id") or ""), str(e.get("to_id") or "")
                 if e.get("relation") == "challenges" and (fid, tid) not in replaced and str((props.get(tid) or {}).get("superseded_by") or "") != fid:
                     advisories.append(f"ACTIVE_CHALLENGE: {fid} challenges {tid} ({str(e.get('downgrade_reason') or e.get('note') or 'unresolved').strip()})")
+    scripts_dir = str(Path(__file__).resolve().parents[3] / "scripts")
+    if scripts_dir not in sys.path: sys.path.insert(0, scripts_dir)
+    ok_hd, h_name, hd_msg = __import__("rds_human_doc").check_handoff_human_readability(current)
+    if not ok_hd: _defect("HANDOFF_HUMAN_READABILITY_FAILED", h_name, hd_msg)
     return {
         "ok": not defects, "defects": defects, "defect_codes": sorted({d["code"] for d in defects}),
         "errors": [f"{d['code']}: {d['message']}" for d in defects], "advisories": advisories,

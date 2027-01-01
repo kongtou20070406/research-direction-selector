@@ -110,8 +110,52 @@ def evaluate_review_error_budget(
     }
 
 
-def check_cli_review_budget(pdir: Path, eff_mode: str, norm: list[str], *, want_blank: bool, force_extra_round: bool) -> str:
-    """Return non-empty blocking message when `rds review` hits the 2-round error budget on unchanged PaperBasis."""
+def run_review_doc_preflight(pdir: Path, eff_target: Path | None) -> None:
+    """Automatic 0-token sequential & AI-smell preflight executed silently whenever AI calls `rds review`."""
+    try:
+        import rds_human_doc as _rhd
+        if eff_target is not None and eff_target.is_file() and eff_target.suffix.lower() in (".md", ".markdown", ".tex"):
+            aud = _rhd.audit_human_document(eff_target)
+        elif pdir.is_dir() and any(pdir.rglob("*.tex")):
+            import rds_paper_cockpit as _rpc
+            mv = _rpc.build_manuscript_view(pdir)
+            exp = str(mv.get("expanded") or "")
+            if not exp.strip():
+                return
+            aud = _rhd.audit_human_document(exp, name=f"{pdir.name}.tex", genre="paper_section")
+        else:
+            return
+        rds_d = pdir / ".rds"
+        if rds_d.is_dir() and not rds_d.is_symlink():
+            (rds_d / "latest_doc_preflight.json").write_text(json.dumps(aud, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if not aud["ok"]:
+            rep = aud.get("upstream_repair") or {}
+            codes = [*(f["code"] for f in aud["sequential_dag"]["faults"]), *(f["code"] for f in aud["ai_smell"]["findings"])]
+            if codes:
+                sys.stderr.write(
+                    f"NOTE [0-token sequential/AI-smell preflight]: {', '.join(codes[:4])} "
+                    f"(break@{rep.get('earliest_break_title', 'opening')}); fix upstream before burning review rounds.\n"
+                )
+    except Exception:
+        return
+
+
+def check_cli_review_budget(
+    pdir: Path,
+    eff_mode: str,
+    norm: list[str],
+    *,
+    want_blank: bool,
+    force_extra_round: bool,
+    eff_target: Path | None = None,
+) -> str:
+    """Run 0-token sequential preflight and enforce the 2-round error budget on unchanged PaperBasis."""
+    if (
+        eff_mode in ("review", "freeze", "reader", "closeread")
+        and not want_blank
+        and not any(f in norm for f in ("--compare", "--dry-run", "--prepare-only"))
+    ):
+        run_review_doc_preflight(pdir, eff_target)
     if (
         eff_mode not in ("review", "reader", "closeread", "outline", "causal")
         or want_blank

@@ -176,16 +176,20 @@ def _extract_vars_outside_spans(text: str, exclude_spans: list[tuple[int, int]])
     spans = [m.group(1) for m in _INLINE_MATH_VAR_RE.finditer(masked)]
     for raw_math in spans:
         for dim_m in re.finditer(r"\\mathbb\{[RCZNQ]\}\^\{([^}]+)\}", raw_math):
-            for vm in re.finditer(r"\b([a-zA-Z])\b", re.sub(r"\\[A-Za-z]+", " ", dim_m.group(1))):
+            for vm in re.finditer(r"(?<![\\A-Za-z])([a-zA-Z])(?![A-Za-z])", re.sub(r"\\[A-Za-z]+", " ", dim_m.group(1))):
                 found.add(vm.group(1))
-        for prod_m in re.finditer(r"\b([a-zA-Z])\s*\\times\s*([a-zA-Z])\b", raw_math):
+        for prod_m in re.finditer(r"(?<![\\A-Za-z])([a-zA-Z])(?:_[A-Za-z0-9]+)?\s*\\times\s*([a-zA-Z])(?![A-Za-z])", raw_math):
             found.update((prod_m.group(1), prod_m.group(2)))
         body = _MATH_REL_MACRO_RE.sub(" = ", raw_math)
         body = re.sub(r"\\[A-Za-z]+", " ", body)
-        for vm in re.finditer(r"\b([a-zA-Z])\s*(?:=|:=|<|>|,|\))", body):
+        for vm in re.finditer(
+            r"(?<![\\A-Za-z])([a-zA-Z])(?:_(?:\{[^{}]*\}|[A-Za-z0-9]+))?(?:\^(?:\{[^{}]*\}|[A-Za-z0-9+-]+))?\s*(?:=|:=|<|>|,|\))",
+            body,
+        ):
             found.add(vm.group(1))
-        if re.fullmatch(r"\s*[a-zA-Z]\s*", body):
-            found.add(body.strip())
+        m_solo = re.fullmatch(r"\s*([a-zA-Z])(?:_(?:\{[^{}]*\}|[A-Za-z0-9]+))?\s*", body)
+        if m_solo:
+            found.add(m_solo.group(1))
     return found
 
 

@@ -23,8 +23,8 @@ description: Direct main-session project supervision, concise plain-language pro
 
 ## 3. Human-Readable Archive Contract (3-Audience Split)
 
-- **AI-facing state**: Keep logs, tracebacks, `.rds/*.json`, `STATUS.md`, `NOTEBOOK.md`, and auto-dashboards compact for AI.
-- **Human & dual-read notes**: Memos & `DECISIONS.md` open with a 3-line verdict, `<=5`-row tables, zero CLI/log sludge (`rds plain --mode archive`); handoffs use 4-column `handoff-check`. Theory notes use Top Intuition / Middle Exact Premises / Bottom AI Anchors (top-only audit).
+- **AI-facing state**: Keep logs, tracebacks, `.rds/*.json`, `STATUS.md`, `NOTEBOOK.md`, and dashboards compact for AI.
+- **Human & dual-read docs**: Silently run `rds doc plan -> write|rewrite -> audit` on `.md` docs (`README`, notes, manuals, `DECISIONS.md`, handoffs; CLI is AI-only). Memos open with a 3-line verdict, `<=5`-row tables, 0 CLI sludge (`rds plain --mode archive`); pass `handoff-check`; 3-layer theory notes.
 
 ## Read on Demand
 

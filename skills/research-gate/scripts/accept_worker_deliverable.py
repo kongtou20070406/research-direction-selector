@@ -77,6 +77,7 @@ def accept_deliverable(
     pytest_targets: list[str] | None = None,
     canonical_ir_globs: list[str] | None = None,
     read_only: bool = False,
+    check_human_docs: bool = True,
 ) -> dict:
     repo = repo.resolve()
     errors: list[str] = []
@@ -164,11 +165,50 @@ def accept_deliverable(
         if not pytest_ok:
             errors.append(f"pytest failed (rc={proc.returncode})")
 
+    human_docs_checked: list[str] = []
+    if check_human_docs and not read_only and effective_changed:
+        live_changed_set = set(changed)
+        scripts_dir = str(Path(__file__).resolve().parents[3] / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import rds_human_doc as _rhd
+        for rel in effective_changed:
+            if rel not in live_changed_set or not _rhd.is_auditable_human_relpath(rel, include_tex=True):
+                continue
+            cand = repo / rel
+            if not os.path.lexists(str(cand)):
+                continue
+            try:
+                _rhd.assert_no_symlink_or_reparse(cand)
+            except ValueError as exc:
+                errors.append(f"human_doc_gate[{rel}]: {exc}")
+                continue
+            if not cand.resolve().is_relative_to(repo):
+                errors.append(f"human_doc_gate[{rel}]: resolved path escapes repository root")
+                continue
+            if not cand.is_file():
+                continue
+            human_docs_checked.append(rel)
+            aud = _rhd.audit_human_document(cand, name=rel)
+            if not aud["ok"]:
+                rep = aud.get("upstream_repair") or {}
+                brk = rep.get("earliest_break_title") or "unit #1"
+                codes = [
+                    *(f["code"] for f in aud["sequential_dag"]["faults"]),
+                    *(f["code"] for f in aud["ai_smell"]["findings"]),
+                    *(f["code"] for f in aud["archive_readability"]["findings"]),
+                ]
+                errors.append(
+                    f"human_doc_gate failed on {rel} ({', '.join(codes[:4])}; break@{brk}): "
+                    "regenerate sequentially via `rds doc rewrite` / upstream repair without parenthetical stuffing"
+                )
+
     return {
         "ok": not errors,
         "changed": effective_changed,
         "all_changed": changed,
         "protected_files": sorted(protected_before.keys()) if protected_before else [],
+        "human_docs_checked": human_docs_checked,
         "pytest_ok": pytest_ok,
         "pytest_status": pytest_status,
         "pytest_tail": pytest_out,
@@ -181,8 +221,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo-root", type=Path, default=Path("."))
     ap.add_argument("--allow", action="append", default=[])
     ap.add_argument("--pytest-target", action="append", default=[])
+    ap.add_argument("--skip-human-doc-gate", action="store_true", help="Bypass automatic sequential/AI-smell check on human docs")
     args = ap.parse_args(argv)
-    res = accept_deliverable(args.repo_root, allow=args.allow or None, pytest_targets=args.pytest_target or None)
+    res = accept_deliverable(
+        args.repo_root,
+        allow=args.allow or None,
+        pytest_targets=args.pytest_target or None,
+        check_human_docs=not args.skip_human_doc_gate,
+    )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["ok"] else 1
 

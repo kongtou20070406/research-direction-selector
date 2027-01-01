@@ -43,6 +43,11 @@ _SKIP_SCAN_DIRS = frozenset({
     "auto-generated", "scratch", "runs", "commands", "skills", "prompts",
 })
 _INTERNAL_STATE_DOCS = frozenset({"status.md", "notebook.md"})
+_INTERNAL_VERIFY_SKIP_NAMES = frozenset({
+    "status.md", "notebook.md", "beliefs.md", "goal.md", "table_plan.md", "blueprint.md",
+    "review_stanford.md", "next.md", "agents.md", "charter.md", "skill.md", "vendored.md",
+    "notice.md", "changelog.md",
+})
 
 GENRE_FUNNELS: dict[str, dict[str, Any]] = {
     "readme": {
@@ -911,30 +916,25 @@ def audit_human_doc_path(
     }
 
 
-def integrate_verify_human_doc(
-    target: Path | None,
-    checks_run: list[str],
-    check_statuses: dict[str, str],
-    errors: list[str],
-    warnings: list[str],
-) -> None:
-    """Hook for `rds verify <doc.md>` so standalone human Markdown documents are verified first-class."""
-    if target is None or not target.is_file() or target.suffix.lower() not in (".md", ".markdown"):
-        return
-    checks_run.append("human_doc")
-    res = audit_human_document(target)
-    check_statuses["human_doc"] = "PASS" if res["ok"] else "FAIL"
-    for f in res["sequential_dag"]["faults"]:
-        errors.append(f"human_doc[{f['code']}]: {f['detail']}")
-    for f in res["ai_smell"]["findings"]:
-        errors.append(f"human_doc[{f['code']}] L{f['line']}: {f['snippet']}")
-    for f in res["archive_readability"]["findings"]:
-        warnings.append(f"human_doc[{f['code']}] L{f['line']}: {f['prefer']}")
+def is_auditable_human_relpath(rel_path: str, *, include_tex: bool = True) -> bool:
+    """Return True iff `rel_path` is a persisted human-facing `.md`/`.tex` document (not AI state, skill prompts, or tests)."""
+    norm = str(rel_path or "").replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [pt for pt in norm.split("/") if pt]
+    leaf_low = parts[-1].lower()
+    allowed_exts = (".md", ".markdown", ".tex") if include_tex else (".md", ".markdown")
+    if not leaf_low.endswith(allowed_exts) or leaf_low in _INTERNAL_VERIFY_SKIP_NAMES:
+        return False
+    skip_dirs = _SKIP_SCAN_DIRS | {"tests", "fixtures"}
+    return not any(pt.startswith(".") or pt in skip_dirs for pt in parts[:-1])
 
 
 import rds_human_doc_writer as _writer  # noqa: E402
 
 compile_fact_sheet_from_source = _writer.compile_fact_sheet_from_source
+integrate_verify_human_doc = _writer.integrate_verify_human_doc
+check_handoff_human_readability = _writer.check_handoff_human_readability
 build_cleanroom_writer_prompt = _writer.build_cleanroom_writer_prompt
 run_cleanroom_write = _writer.run_cleanroom_write
 run_cleanroom_rewrite = _writer.run_cleanroom_rewrite

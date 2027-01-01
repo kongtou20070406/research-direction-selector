@@ -9,8 +9,9 @@ disable-model-invocation: true
 **Hard contract: strictly read-only — NEVER edit any file. Diagnose only; scope the entire paper repo (never single-file tunnel vision).**
 
 **Pass 1 (0-token whole-repo pre-scan):**
-- `rds paper-audit <paper_dir>` (unified repo-wide scan invoking `paper_narrative_checks.py` and `plain_check.py --mode prose` across the full manuscript)
-- Optional: `python skills/paper-write/scripts/cadence_audit.py <pdf_or_tex> --top-k 5 --lexical-addon` (ignore if unavailable).
+- `rds doc audit <target>` (sequential DAG + AI-smell + archive readability across `.md`/`.tex`)
+- `rds paper-audit <paper_dir>` (`paper_narrative_checks.py` + `plain_check.py --mode prose`)
+- Optional: `python skills/paper-write/scripts/cadence_audit.py <pdf_or_tex> --top-k 5 --lexical-addon`.
 
 **Pass 2 (6-axis whole-repo structural AI-flavor audit; no 5-item cap):**
 1. **Rebuttal tone & defensive caveat blocks:** Disclaimers/caveats outside Limitations/Appendix.

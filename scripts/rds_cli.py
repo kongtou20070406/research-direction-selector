@@ -37,7 +37,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
 Direct Specialist & Ops Aliases (100% backward compatible):
   Paper    : doc | paper | paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset
              fig | bib | behavior | cadence | bilingual | revision-pdf | plain
-  Research : pin | decide | program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
+  Research : pin | decide | zero-to-one | program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
   Infra    : sim | update | colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
 """
 
@@ -45,6 +45,7 @@ OPS_SUBCOMMANDS = frozenset(
     {
         "update",
         "doc",
+        "zero-to-one",
         "install-cli",
         "resources",
         "colab",
@@ -359,6 +360,7 @@ def _cmd_ops(rest: list[str]) -> int:
 _ROUTES: dict[str, tuple] = {
     "status": ("script", "rds_status", "main", (), None),
     "doc": ("script", "rds_human_doc", "main", (), None),
+    "zero-to-one": ("script", "rds_zero_to_one", "main", (), None),
     "paper": ("script", "rds_paper_cockpit", "main", (), None),
     "frontier": ("script", "rds_frontier", "main_frontier", (), None),
     "ask": ("fn", _cmd_ask),

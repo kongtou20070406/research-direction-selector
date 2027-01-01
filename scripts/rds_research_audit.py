@@ -38,6 +38,7 @@ import rds_paper_advisor as _rpa  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_taste  # noqa: E402
 import rds_workspace  # noqa: E402
+import rds_zero_to_one as _rz1  # noqa: E402
 
 METHOD_VERDICTS = (
     "CLEAN_CORE",
@@ -281,10 +282,9 @@ def build_reflection_nudge(
     extra = f" Active drift: {len(drift_signals)}." if drift_signals else ""
     return (
         f"[防局部凹部反思 · {turn_count}轮/{int(elapsed_min)}min]{extra} "
-        "停 30 秒自查：当前在解哪条最简统一规律？已得结论置信度多高？"
-        "是否在按人类工期或单代理串行工时替 AI 省代码/证明活而选了过渡补丁？"
-        "凡 >=2 个可解耦模块/引理/消融切片，默认按公共 IR + 单写者边界开 rds swarm 多代理并发（墙钟取关键路径 max(t_i) 而非 ∑t_i），"
-        "0-GPU 可逆升维一步到位执行并绑证伪回滚线，禁停等授权。"
+        "停 30 秒自查：当前在解哪条最简统一规律？前置充分性拷问与极值/微反例反杀做过没？"
+        "连卡两轮禁叠局部补丁或按人类工期缩手，改做角色解耦/升维换对象；"
+        "凡 >=2 个可解耦模块/引理/消融切片，默认开 rds swarm 多代理并发（关键路径 max(t_i)），0-GPU 可逆升维直接执行。"
     )
 
 
@@ -398,14 +398,11 @@ def evaluate_decision(
         "alternative_kind": ak,
         "falsification_line": fline,
         "parallel_plan": {
-            "subtasks": n_sub,
-            "effective_workers": eff_workers,
-            "suggested_workers": suggested_workers,
-            "serial_minutes": serial_min,
-            "critical_path_minutes": crit_min,
-            "projected_span_minutes": projected_span_min,
-            "recommend_swarm_fanout": recommend_fanout,
+            "subtasks": n_sub, "effective_workers": eff_workers, "suggested_workers": suggested_workers,
+            "serial_minutes": serial_min, "critical_path_minutes": crit_min,
+            "projected_span_minutes": projected_span_min, "recommend_swarm_fanout": recommend_fanout,
         },
+        "zero_to_one_pivot": _rz1.build_stall_pivot_pack(f"consecutive_failures_{int(consecutive_failures)}") if int(consecutive_failures) >= 2 else None,
         "recommended_action": action,
     }
 
@@ -523,8 +520,8 @@ def build_method_audit_prompt(bundle: str, *, focus: str = "") -> str:
         "Post-human schedule & concurrency rule: NEVER discount a clean unification or full refactor due to human calendar time "
         "('weeks of coding') or single-agent serial effort; assume K-way concurrent coding agents (wall-clock = critical-path max(t_i)) "
         "and judge strictly by mechanism simplicity, physical GPU/VRAM cost, and falsifiable validity.\n"
-        f"{taste_core}\n\n"
-        "Interrogate all 4 axes strictly from the evidence below:\n"
+        f"{taste_core}\n{_rz1.format_audit_rubric('method')}\n\n"
+        "Interrogate all 5 axes strictly from the evidence below:\n"
         "1. `patchwork_tax`: List every auxiliary head, gate, optional switch, or special-case stabilizer. Identify which "
         "components look decorative or optimization-only (likely <1% drop on paired 95% CI if cut) and propose concrete cuts.\n"
         "2. `object_level`: Are we patching symptoms at one abstraction level too low instead of unifying the core mechanism?\n"
@@ -559,7 +556,8 @@ def build_theory_audit_prompt(bundle: str, *, focus: str = "") -> str:
         "Post-human schedule & concurrency rule: NEVER discount an elevated canonical object or full proof rewrite due to human "
         "calendar effort ('weeks of proving/formalization'); assume K-way concurrent proving/Lean agents (critical-path max(t_i)) "
         "and judge strictly by mathematical truth, minimal counterexamples, and simplicity.\n"
-        "Enforce 4 ruthless standards (Hilbert / Lakatos / Grothendieck / von Neumann / Thurston):\n"
+        f"{_rz1.format_audit_rubric('theory')}\n"
+        "Enforce 5 ruthless standards (Hilbert / Lakatos / Grothendieck / von Neumann / Thurston):\n"
         "1. `counterexamples_first`: Before trusting any proof, try to break each headline claim on a tiny concrete object "
         "(4 points, 2x2 matrix, degenerate case, smooth bump, hidden-coordinate or non-normal counterexample). Distinguish "
         "a `proof_counterexample` (missing hypothesis) from a `claim_counterexample` (statement false).\n"

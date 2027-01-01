@@ -18,7 +18,7 @@ Route drafts ([method-story-guide.md](references/method-story-guide.md)):
 ## Co-Creation Cockpit (CLI is for AI only · No One-Shot `.tex`)
 
 - **Stage 0 (`rds paper curate`)**: Answer questions first. Show `<=22L` card (`ABT` Foil + Toy Example + `Main(3-5)|Appendix|Reserve` + native-language 1-sentence 4-beat outsider funnel) & `--mode pitch`; log `rds paper grant --scope wave1` (stage in `.rds/candidates/`, do not idle).
-- **Wave-1 Pilot**: Draft ONLY `Abstract+§1-§2` (`<=2` files/turn, `<=200w` Abstract) via `rds brief --paper` (**Page-1 firewall**), clear `rds verify --stage wave1` & `--mode causal --waves wave1`, then §3+ atomic `3-8L` theorems.
+- **Wave-1 Pilot**: Draft ONLY `Abstract+§1-§2` (`<=2` files/turn, `<=200w` Abstract) via `rds brief --paper` (Page-1 firewall), clear `rds doc audit`, `rds verify --stage wave1` & `--mode causal --waves wave1`, then §3+ `3-8L` theorems.
 - **Review & Submit**: Run `rds issues ingest`, `rds verify`, `--mode reader` -> `review_stanford.md` (**never silently delete sentences—ask Keep/Relocate/Delete**; `elevate > narrow`), `rds review --compact` (2-round cap -> `freeze`|`--rollback`), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`, `rds bilingual`, `rds revision-pdf`.
 
 ## Read on Demand

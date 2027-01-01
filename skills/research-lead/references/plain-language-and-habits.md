@@ -153,3 +153,11 @@ Plain language cuts **engineering noise** (terminal logs, retries, path hunting,
 
 - **Read exact lead-in before critiquing**: Before recommending a rewrite of any manuscript section, list headline, or experimental conclusion, inspect the exact lead-in sentence and surrounding paragraph on disk (e.g., verify whether an Introduction list is framed as `contributions` vs `findings` / `observations` / `takeaways`).
 - **Clinical updates only**: When a user corrects framing or points to missed context, report only the verified delta, the revised judgment, and any residual risk. Do not reverse an evidence-backed technical stance without new data, and do not pad corrections with flattering agreement.
+
+## 6. Clean-Room Sequential Document Pipeline
+
+All persisted human-facing Markdown and LaTeX documents (`README.md`, `README.zh-CN.md`, Obsidian and dual-read theory notes, `DECISIONS.md`, research manuals, handoffs, and PR summaries) are generated and verified **autonomously by AI** via `rds doc` (never ask the researcher to run CLI commands):
+
+1. **Sanitized topological planning (`rds doc plan [target] --toposort`)**: Strip host paths, credentials, and unglossed run slugs into a `TopologicalFactSheet` and verify `Prereq(unit_k) <= Known_{k-1}` before writing.
+2. **Context-isolated authoring or naturalization (`rds doc write` / `rds doc rewrite --in-place`)**: Run a zero-insider writer (defaulting to free `stepthesis/step-5` for routine `.md` docs and `frontier` for papers/theory notes) with reversible local-path vaults and token-exact fact, formula, link, negation, and uncertainty parity locks.
+3. **Zero-token sequential & AI-smell gate (`rds doc audit` / `rds verify`)**: Check sequential prefix DAGs, bilingual AI-smell patterns, and archive readability; regenerate upstream from the earliest break rather than stuffing parenthetical disclaimers.

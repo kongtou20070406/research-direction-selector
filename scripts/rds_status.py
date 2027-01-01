@@ -25,6 +25,7 @@ import rds_frontier  # noqa: E402
 import rds_fs_util  # noqa: E402
 import rds_profile  # noqa: E402
 import rds_workspace  # noqa: E402
+import rds_zero_to_one as _rz1  # noqa: E402
 
 BRIEF_LIMITS: dict[str, int] = {
     "project": 32,
@@ -450,6 +451,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
     ) or ((root / "CHARTER.md").is_file() and (root / "scripts" / "check_routes.py").is_file())
     if is_tool_repo and next_cmd == "rds formal --mode solve":
         next_cmd = "rds doctor --env --no-tasks"
+    z01_pivot = _rz1.inject_status_pivot_if_stalled(stall_info, session_pins_info, advisories, is_tool_repo=is_tool_repo)
 
     fresh_prof = {**(rds_profile.load_profile() or {}), "vault": str(vault)} if vault is not None else None
     fresh = rds_freshness.scan_freshness(root, profile=fresh_prof)
@@ -489,6 +491,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         "program": prog_summary,
         "recent_runs": run_scan["recent_runs"],
         "stall": stall_info if stall_info.get("flagged") else None,
+        "zero_to_one_pivot": z01_pivot,
         "cold_read": None,
         "gates": {
             "pitch_ready": bool((pitch or {}).get("pitch", {}).get("ready_to_draft")) if pitch else None,

@@ -134,7 +134,7 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
         if force_extra_round: norm = [t for t in norm if t != "--force-extra-round"]
         skip_advisory = want_blank or skip_pitch or any(f in norm for f in ("--compare", "--dry-run", "--prepare-only"))
         if blk_msg := cli._load_script("rds_paper_ir_pack").check_cli_review_budget(
-            pdir, eff_mode, norm, want_blank=want_blank, force_extra_round=force_extra_round
+            pdir, eff_mode, norm, want_blank=want_blank, force_extra_round=force_extra_round, eff_target=eff
         ):
             print(blk_msg, file=sys.stderr)
             return 2
@@ -619,7 +619,7 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         or (Path(ws["paper_dir"]) if ws.get("paper_dir") else None)
     )
     behavior_exp: dict[str, Any] | None = None
-    cli._load_script("rds_human_doc").integrate_verify_human_doc(target, checks_run, check_statuses, errors, warnings)
+    cli._load_script("rds_human_doc").integrate_verify_human_doc(target, checks_run, check_statuses, errors, warnings, root=root)
     coverage_summary = cli._load_script("rds_paper_cockpit").integrate_verify_checks(paper_target, root, checks_run, check_statuses, errors, warnings)
     if paper_target and paper_target.is_dir() and any(paper_target.rglob("*.tex")):
         checks_run.extend(["paper_gate", "manuscript_formal"])

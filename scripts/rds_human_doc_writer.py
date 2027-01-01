@@ -388,13 +388,13 @@ def run_cleanroom_rewrite(
         errors.append("POST_REWRITE_HUMAN_READABILITY_UNMET")
 
     accepted = len(errors) == 0
-    dest = p if in_place else (out_path.expanduser().resolve() if out_path is not None else None)
+    raw_dest = target if in_place else out_path
     final_txt = cand_restored.rstrip() + "\n"
-    if accepted and dest is not None:
-        _atomic_write_safe(dest, final_txt, expected_prev_sha256=(pre_sha if in_place else ""))
+    if accepted and raw_dest is not None:
+        _atomic_write_safe(raw_dest, final_txt, expected_prev_sha256=(pre_sha if in_place else ""))
     return {
         "ok": accepted, "accepted": accepted, "genre": eff_genre, "model": eff_model,
-        "out_path": str(dest) if (accepted and dest is not None) else None,
+        "out_path": str(raw_dest.expanduser().resolve()) if (accepted and raw_dest is not None) else None,
         "before_audit": before_aud, "after_audit": after_aud, "fact_parity": parity,
         "errors": errors, "text": final_txt,
     }
@@ -424,6 +424,106 @@ def format_audit_report(res: dict[str, Any]) -> str:
     if rep := res.get("upstream_repair"):
         lines.append(f"  UPSTREAM REPAIR: {rep['instruction']}")
     return "\n".join(lines)
+
+
+def _discover_dirty_human_docs(scan_dir: Path) -> list[Path]:
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(scan_dir), "status", "--porcelain", "-z", "-uall"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        git_top_proc = subprocess.run(
+            ["git", "-C", str(scan_dir), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if git_top_proc.returncode != 0 or not (git_top_proc.stdout or "").strip():
+        return []
+    git_top = Path((git_top_proc.stdout or "").strip()).resolve()
+    scan_res = scan_dir.resolve()
+    found: list[Path] = []
+    seen: set[Path] = set()
+    entries = (proc.stdout or "").split("\0")
+    i = 0
+    while i < len(entries):
+        ent = entries[i]
+        if len(ent) >= 4:
+            code, rel = ent[:2], ent[3:].replace("\\", "/")
+            if ("R" in code or "C" in code) and i + 1 < len(entries) and entries[i + 1]:
+                i += 1
+            cand = git_top / rel
+            try:
+                if os.path.lexists(str(cand)) and not cand.is_symlink():
+                    st = os.lstat(cand)
+                    if not _rhd.rds_fs_util.stat_is_reparse_or_link(st, str(cand)):
+                        c_res = cand.resolve()
+                        if c_res.is_file() and c_res.is_relative_to(scan_res):
+                            rel_to_scan = c_res.relative_to(scan_res).as_posix()
+                            if _rhd.is_auditable_human_relpath(rel_to_scan, include_tex=False) and c_res not in seen:
+                                seen.add(c_res)
+                                found.append(c_res)
+            except OSError:
+                pass
+        i += 1
+    return sorted(found)
+
+
+def integrate_verify_human_doc(
+    target: Path | None,
+    checks_run: list[str],
+    check_statuses: dict[str, str],
+    errors: list[str],
+    warnings: list[str],
+    *,
+    root: Path | None = None,
+) -> None:
+    """Automatic `rds verify` gate for explicit `.md`/`.tex` targets AND newly written/dirty human `.md` deliverables."""
+    cands: list[tuple[str, Path]] = []
+    if target is not None and target.is_file() and target.suffix.lower() in (".md", ".markdown", ".tex"):
+        cands = [(target.name, target)]
+    else:
+        scan_dir = target if (target is not None and target.is_dir()) else root
+        if scan_dir is not None and scan_dir.is_dir():
+            for p in _discover_dirty_human_docs(scan_dir):
+                cands.append((p.relative_to(scan_dir.resolve()).as_posix(), p))
+    if not cands:
+        return
+    checks_run.append("human_doc")
+    all_ok = True
+    for label, p in cands:
+        res = _rhd.audit_human_document(p, name=label)
+        if not res["ok"]:
+            all_ok = False
+        pfx = f"human_doc[{label}]" if len(cands) > 1 or (target is None or target.is_dir()) else "human_doc"
+        for f in res["sequential_dag"]["faults"]:
+            errors.append(f"{pfx}[{f['code']}]: {f['detail']}")
+        for f in res["ai_smell"]["findings"]:
+            errors.append(f"{pfx}[{f['code']}] L{f['line']}: {f['snippet']}")
+        for f in res["archive_readability"]["findings"]:
+            errors.append(f"{pfx}[{f['code']}] L{f['line']}: {f['prefer']}")
+    check_statuses["human_doc"] = "PASS" if all_ok else "FAIL"
+
+
+def check_handoff_human_readability(current: Any) -> tuple[bool, str, str]:
+    """Audit Markdown handoff payloads for sequential readability and zero AI smell."""
+    if not (isinstance(current, Path) or (isinstance(current, str) and not current.lstrip().startswith("{"))):
+        return True, "", ""
+    raw_md = current.read_text(encoding="utf-8-sig", errors="replace") if isinstance(current, Path) else current
+    h_name = current.name if isinstance(current, Path) else "handoff.md"
+    doc_aud = _rhd.audit_human_document(raw_md, name=h_name, genre="handoff")
+    if doc_aud["ok"]:
+        return True, h_name, ""
+    codes = [
+        *(f["code"] for f in doc_aud["sequential_dag"]["faults"]),
+        *(f["code"] for f in doc_aud["ai_smell"]["findings"]),
+        *(f["code"] for f in doc_aud["archive_readability"]["findings"]),
+    ]
+    return False, h_name, f"handoff failed sequential/zero-AI-smell audit ({', '.join(codes[:4])}); rewrite cleanly via `rds doc rewrite`"
 
 
 def main(argv: list[str] | None = None) -> int:
