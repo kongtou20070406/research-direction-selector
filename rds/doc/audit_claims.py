@@ -81,7 +81,8 @@ def render_results_latex(
         try: return float(v)
         except (TypeError, ValueError): return None
     best = {m: (min(vals) if m in lower else max(vals)) for m in metrics if (vals := [x for x in (_val(r, m) for r in rows) if x is not None and math.isfinite(x)])}
-    hdr = "Method & " + " & ".join(f"{_tex_escape(m)} ({'$\\downarrow$' if m in lower else '$\\uparrow$'})" for m in metrics) + r" \\"
+    _arrow_dn, _arrow_up = r"$\downarrow$", r"$\uparrow$"
+    hdr = "Method & " + " & ".join(f"{_tex_escape(m)} ({_arrow_dn if m in lower else _arrow_up})" for m in metrics) + r" \\"
     body, bindings, envelope_lines = [], [], ["# Claim Envelope (auto-computed from RESULTS.json)"]
     for r in rows:
         name = str(r.get("method") or r.get("name") or r.get("model") or "—")

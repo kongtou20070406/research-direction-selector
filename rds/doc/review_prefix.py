@@ -450,6 +450,7 @@ def _norm_grounding(raw: Any, default: str = "G2") -> str:
 def build_outline_prompt(main_text: str, *, ledger_text: str = "", claims_text: str = "", prior_art_text: str = "", focus: str = "") -> str:
     cue = f"Author priority focus: {focus}\n" if focus else ""
     extra = "\n\n".join(b for b in (prior_art_text, ledger_text, claims_text) if b)
+    extra_blk = f"{extra}\n\n" if extra else ""
     return (
         "You are a Developmental Editor building a 30-second structural X-ray BEFORE prose is rewritten.\n"
         "Judge structural flow, missing causal bridges, claim-evidence grounding (G0..G4), and qualifier preservation.\n"
@@ -461,7 +462,7 @@ def build_outline_prompt(main_text: str, *, ledger_text: str = "", claims_text: 
         '"claim_evidence_matrix": [{"claim_id": "CLM-001 or NEW-01", "location": "...", "proposition": "...", '
         '"qualifiers": {"scope": "...", "quantity": "...", "comparison_baseline": "...", "condition": "..."}, '
         '"evidence_ref": "...", "grounding": "G0|G1|G2|G3|G4", "verdict": "supported|qualifier_drifted|partial_evidence|unsupported", "note": "..."}]}\n\n'
-        f"{f'{extra}\n\n' if extra else ''}--- FULL MAIN PAPER ---\n{main_text[:65_000]}\n--- END MAIN PAPER ---"
+        f"{extra_blk}--- FULL MAIN PAPER ---\n{main_text[:65_000]}\n--- END MAIN PAPER ---"
     )
 
 

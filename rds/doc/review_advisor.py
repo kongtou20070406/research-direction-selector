@@ -334,6 +334,7 @@ def build_advisor_prompt(
         "Deadline-freeze mode: method/experiments are frozen; prefer honest framing/scope edits.\n" if deadline_freeze
         else "Open-research mode: check if simplifying the method, fixing a gap, or elevating the math object beats prose caveats.\n"
     )
+    focus_clause = f"Extra strategic focus: {focus}\n" if focus else ""
     return (
         f"You are a Senior Co-Author and {venue} Area-Chair Strategist (NOT a hostile freeze referee).\n"
         f"{_core.REVIEWER_ENV_BOUNDARY}{vis}{_core.venue_tradition_clause(venue)}{_core.DETERMINISTIC_PRECEDENCE_CONTRACT}{taste_blk}"
@@ -343,7 +344,7 @@ def build_advisor_prompt(
         "Every prior-failure or advantage claim MUST satisfy the 5-link causal chain: `Named Closest Prior (where it DOES work) -> "
         "Exact Mechanism Breaking Point -> Proposed Minimal Change -> Verified Empirical Delta -> Preserved Failure Boundary` "
         "(flag homemade metaphorical buzzwords instead of standard terms).\n"
-        f"{mode_clause}{f'Extra strategic focus: {focus}\n' if focus else ''}"
+        f"{mode_clause}{focus_clause}"
         'Return STRICT JSON only (escape LaTeX backslashes as \\\\):\n'
         '{"patch_verdict": "...", "verdict_reason": "...", '
         '"taxonomy_audit": [{"leg": "...", "status": "...", "citation": "...", "operator_channel": "...", "evidence_ref": "...", "headline_attribution_ok": true}], '

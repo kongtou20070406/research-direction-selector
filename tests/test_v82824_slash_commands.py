@@ -416,7 +416,7 @@ def test_wheel_packages_all_commands_and_loads_outside_source_tree(tmp_path: Pat
         "import json, sys\n"
         "from pathlib import Path\n"
         f"sys.path.insert(0, {str(site)!r})\n"
-        "from scripts import rds_commands\n"
+        "from rds.kernel import commands as rds_commands\n"
         "cmds = sorted(rds_commands.list_commands().keys())\n"
         "hit = rds_commands.match_leading_command('/bro explain')\n"
         # P2-5: patch COMMANDS_DIR to absent so _packaged_commands_root() (importlib.resources) fallback actually runs!

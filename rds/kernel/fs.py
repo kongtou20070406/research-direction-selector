@@ -123,7 +123,7 @@ def stat_is_reparse_or_link(st: os.stat_result, path: Path | str | None = None) 
         return True
     if getattr(st, "st_reparse_tag", 0) != 0:
         return True
-    if os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+    if bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
         return True
     if path is not None and _IS_JUNCTION is not None:
         with contextlib.suppress(OSError):

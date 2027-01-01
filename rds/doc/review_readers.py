@@ -148,6 +148,7 @@ def build_global_editor_prompt(
     vis = f"Rendered main-paper pages staged ({', '.join(page_images[:9])}).\n" if page_images else ""
     cue_blk = f"Author priority focus: {focus}\n" if focus else ""
     ctx_blk = "\n\n".join(b for b in (basis_text, prior_art_text, ledger_text) if b)
+    ctx_prefix = f"{ctx_blk}\n\n" if ctx_blk else ""
     local_json = serialize_local_findings_lossless(local_sections)
     return (
         "You are a Senior Developmental Editor performing a WHOLE-PAPER editorial audit & consolidation pass.\n"
@@ -160,7 +161,7 @@ def build_global_editor_prompt(
         '"defect_families": [{"family": "...", "kind": "...", "impact": "block|friction", "summary": "...", "finding_ids": ["S01"], "sections": ["Method"], "action": "..."}], '
         '"rewrite_plan": [{"section": "Method", "finding_count": 1, "families": ["..."], "action": "rewrite_section", "target_scope": "...", "guidance": "..."}], '
         '"unresolved_provenance": [{"item": "...", "location": "...", "needed": "..."}]}\n\n'
-        f"{f'{ctx_blk}\n\n' if ctx_blk else ''}--- FULL MAIN PAPER ---\n{main_text[:65_000]}\n--- END ---\n\n"
+        f"{ctx_prefix}--- FULL MAIN PAPER ---\n{main_text[:65_000]}\n--- END ---\n\n"
         f"--- STAGE 1 LOCAL SECTION FINDINGS (CONSOLIDATE IN STEP B) ---\n{local_json}\n--- END LOCAL FINDINGS ---"
     )
 
