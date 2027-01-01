@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 GATE_SCRIPTS = ROOT / "skills" / "research-gate" / "scripts"
 TESTS = ROOT / "tests"
@@ -16,11 +18,11 @@ for _p in (SCRIPTS, GATE_SCRIPTS, TESTS):
         sys.path.insert(0, str(_p))
 
 import accept_worker_deliverable as awd  # noqa: E402
-import belief_evolution as be  # noqa: E402
+from rds.solve import belief as be  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_research_audit as rra  # noqa: E402
-import rds_status  # noqa: E402
-import rds_zero_to_one as rz1  # noqa: E402
+from rds.solve import audit as rra  # noqa: E402  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
+from rds.solve import zero_to_one as rz1  # noqa: E402  # noqa: E402
 import skill_router  # noqa: E402
 import test_doc_hygiene  # noqa: E402
 
@@ -194,5 +196,5 @@ def test_zero_to_one_engine_status_pivot_audits_and_comparator_specs(tmp_path: P
     assert z_out["triggered"] is True
     assert rds_cli.main(["ops", "zero-to-one", "--check-specs", str(lean_dir)]) == 1
     capsys.readouterr()
-    assert test_doc_hygiene.find_noop_argparse_flags(SCRIPTS / "rds_zero_to_one.py") == []
+    assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "rds" / "solve" / "zero_to_one.py") == []
     assert test_doc_hygiene.find_noop_argparse_flags(GATE_SCRIPTS / "accept_worker_deliverable.py") == []

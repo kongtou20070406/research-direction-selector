@@ -9,7 +9,7 @@ Run page-limit layout and visual typesetting in **Stage 3 (after claims, tables,
 
 ## Batched Verification Protocol
 
-1. Snapshot prose tokens: `python skills/latex-typeset/scripts/layout_audit.py MAIN_TEX --snapshot-prose SNAP.json`.
+1. Snapshot prose tokens: `rds typeset MAIN_TEX --snapshot`.
 2. Collect all overflows, float collisions, and margin violations once (`layout_audit.py MAIN_TEX --log LOG --pdf PDF --json` or `paper_gate.py PAPER_ROOT --fix --layout-check`), fix in one batch, recompile, and verify prose invariance (`--verify-prose`).
 3. Visually inspect rendered PNGs (`.gate_cache/typeset_preview/` or `.gate_cache/layout_preview/page_*.png`) on template changes, tight page limits, and final delivery via a read-only `Model="flash"` visual subagent (`<=300`-word defect table: `Page | Region | Defect | Fix`); inspect 1–2 focal pages directly only on final sign-off or contested visuals.
 

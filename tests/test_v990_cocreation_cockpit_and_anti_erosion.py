@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _sub in (
     ROOT / "scripts",
     ROOT / "skills" / "paper-write" / "scripts",
@@ -17,17 +19,17 @@ for _sub in (
     if str(_sub) not in sys.path:
         sys.path.insert(0, str(_sub))
 
-import paper_gate  # noqa: E402
-import polish_diff  # noqa: E402
+from rds.doc import gate as paper_gate  # noqa: E402
+from rds.doc import audit_behavior as polish_diff  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_harness  # noqa: E402
-import rds_paper_cockpit as cockpit  # noqa: E402
-import rds_paper_theory_ml as theory_ml  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_stanford_review as stanford_rev  # noqa: E402
-import rds_swarm  # noqa: E402
-import research_hub_md  # noqa: E402
-import symbolic_checks  # noqa: E402
+from rds.compute import harness as rds_harness  # noqa: E402
+from rds.doc import paper_basis as cockpit  # noqa: E402
+from rds.doc import audit_theory as theory_ml  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.doc import review_panel as stanford_rev  # noqa: E402
+from rds.compute import swarm_engine as rds_swarm  # noqa: E402
+from extras.ops.hub import markdown as research_hub_md  # noqa: E402
+from rds.solve import symbolic as symbolic_checks  # noqa: E402
 
 
 def test_paper_basis_cocreation_cockpit_firewall_and_candidate_staging(tmp_path: Path) -> None:
@@ -264,7 +266,7 @@ def test_fast_mode_plumbing_and_native_codex_provider_preservation(tmp_path: Pat
     assert rds_profile.detect_provider_backend(home=home) == "codex"
 
     out_f = tmp_path / "out.txt"
-    cmd_fast = rds_profile.build_codex_exec_cmd(
+    cmd_fast = __import__('rds.compute.exec', fromlist=['build_codex_exec_cmd']).build_codex_exec_cmd(
         cwd=tmp_path, model="codex/gpt-6.3-astra", effort="xhigh", sandbox="read-only", out_file=out_f, fast=True
     )
     assert "--enable" in cmd_fast and "fast_mode" in cmd_fast
@@ -272,14 +274,14 @@ def test_fast_mode_plumbing_and_native_codex_provider_preservation(tmp_path: Pat
     assert 'model_provider="magpie"' not in cmd_fast
     assert cmd_fast[cmd_fast.index("-m") + 1] == "gpt-6.3-astra"
 
-    cmd_nofast = rds_profile.build_codex_exec_cmd(
+    cmd_nofast = __import__('rds.compute.exec', fromlist=['build_codex_exec_cmd']).build_codex_exec_cmd(
         cwd=tmp_path, model="openai/gpt-5.4", effort="medium", sandbox="read-only", out_file=out_f, fast=False
     )
     assert "--disable" in cmd_nofast and 'service_tier="default"' in cmd_nofast
     assert cmd_nofast[cmd_nofast.index("-m") + 1] == "gpt-5.4"
 
     # Non-OpenAI model still routes to pi
-    cmd_pi = rds_profile.build_codex_exec_cmd(
+    cmd_pi = __import__('rds.compute.exec', fromlist=['build_codex_exec_cmd']).build_codex_exec_cmd(
         cwd=tmp_path, model="stepthesis/step-5", effort="high", sandbox="read-only", out_file=out_f, fast=True,
         which_fn=lambda name: "/usr/bin/pi" if name == "pi" else None,
     )
@@ -412,7 +414,7 @@ def test_five_step_transitive_lean_cone_and_coowned_obsidian_hub_slots(tmp_path:
 
 
 def test_ai_decision_agency_and_four_gate_decision_quality(tmp_path: Path) -> None:
-    import rds_research_audit as rra
+    from rds.solve import audit as rra
 
     pdir = tmp_path / "paper_dec"
     pdir.mkdir()
@@ -491,8 +493,8 @@ def test_ai_decision_agency_and_four_gate_decision_quality(tmp_path: Path) -> No
 
 
 def test_abstract_length_gauge_anti_bloat_and_five_surface_visibility(tmp_path: Path) -> None:
-    import paper_narrative_checks as pnc
-    import rds_status
+    from rds.doc import audit_narrative as pnc
+    from rds.kernel import status as rds_status
 
     # 1. Zero false positives across all 12 real pre-AI landmark Abstracts in pre-llm-specimens.md (117w..206w)
     spec_txt = (ROOT / "skills" / "paper-write" / "references" / "pre-llm-specimens.md").read_text(encoding="utf-8")

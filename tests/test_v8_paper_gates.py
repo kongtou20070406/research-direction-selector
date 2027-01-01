@@ -9,13 +9,15 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (str(ROOT / "skills" / "paper-write" / "scripts"), str(ROOT / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import manuscript_formal  # noqa: E402
-import paper_gate  # noqa: E402
-import review_panel  # noqa: E402
+from rds.doc import audit_claims as manuscript_formal  # noqa: E402
+from rds.doc import gate as paper_gate  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
 
 
 def test_paper_gate_autofix_sorry_refs_bundle_and_rebuttal(tmp_path):

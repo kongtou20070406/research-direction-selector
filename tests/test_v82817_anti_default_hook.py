@@ -13,13 +13,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import experience_brief  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_taste  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
+from rds.memory import taste as rds_taste  # noqa: E402  # noqa: E402
 import skill_router  # noqa: E402
 
 TODAY = dt.date.today().isoformat()
@@ -487,7 +489,7 @@ def test_group_d_five_turn_replay_and_cumulative_dedup(tmp_path: Path, monkeypat
     monkeypatch.setattr(rds_taste, "select_empirical_anchors_detailed", _spy)
 
     t1 = experience_brief.build_brief(proj, prompt="世界模型 TTA 快权重", profile_path=prof_file, session_id=sid)
-    assert "G-03" in t1 and "知识库（相关经验摘录）" in t1
+    assert "G-03" in t1 and "相关经验锚点" in t1
 
     t2 = experience_brief.build_brief(proj, prompt="125M scaling 梯度残差", profile_path=prof_file, session_id=sid, delta_only=True)
     assert "L-01" in t2 and len(t2) <= experience_brief.DELTA_MAX_CHARS

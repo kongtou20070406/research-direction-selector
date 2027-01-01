@@ -9,13 +9,15 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import rds_command_skill_sync  # noqa: E402
-import rds_command_sync  # noqa: E402
-import rds_commands  # noqa: E402
+from rds.kernel import sync as rds_command_skill_sync  # noqa: E402  # noqa: E402
+from rds.kernel import command_sync as rds_command_sync  # noqa: E402  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402  # noqa: E402
 import skill_router  # noqa: E402
 import sync_skills  # noqa: E402
 

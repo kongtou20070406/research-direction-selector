@@ -11,13 +11,16 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (str(ROOT / "scripts"), str(ROOT / "skills" / "paper-write" / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import dispatch_gpt  # noqa: E402
-import rds_profile  # noqa: E402
-import review_panel  # noqa: E402
+from rds.compute import exec as rds_exec  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
 
 
 def test_run_agent_exec_accepts_none_runner_and_preserves_openai_http_fallback(tmp_path, monkeypatch):
@@ -27,10 +30,10 @@ def test_run_agent_exec_accepts_none_runner_and_preserves_openai_http_fallback(t
         seen_cli.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
 
-    monkeypatch.setattr(rds_profile.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(rds_exec.subprocess, "run", fake_subprocess_run)
 
     # Positive 1: explicit runner=None falls back to subprocess.run (no TypeError)
-    proc = rds_profile.run_agent_exec(
+    proc = rds_exec.run_agent_exec(
         ["codex", "exec", "-"],
         prompt="hello",
         cwd=tmp_path,
@@ -49,8 +52,8 @@ def test_run_agent_exec_accepts_none_runner_and_preserves_openai_http_fallback(t
         seen_http.append(prompt)
         return subprocess.CompletedProcess(["openai-http", model], 0, stdout="http-ok", stderr="")
 
-    monkeypatch.setattr(rds_profile, "_run_openai_http", fake_http)
-    proc_http = rds_profile.run_agent_exec(
+    monkeypatch.setattr(rds_exec, "run_openai_http", fake_http)
+    proc_http = rds_exec.run_agent_exec(
         ["codex", "exec", "-"],
         prompt="via-http",
         cwd=tmp_path,
@@ -69,7 +72,7 @@ def test_run_agent_exec_accepts_none_runner_and_preserves_openai_http_fallback(t
         custom_called.append(kw.get("input", ""))
         return subprocess.CompletedProcess(cmd, 0, stdout="custom-ok", stderr="")
 
-    proc_custom = rds_profile.run_agent_exec(
+    proc_custom = rds_exec.run_agent_exec(
         ["codex", "exec", "-"],
         prompt="via-custom",
         cwd=tmp_path,
@@ -103,8 +106,8 @@ def test_review_panel_and_dispatch_gpt_cli_work_with_default_none_runner(tmp_pat
         assert (cwd / "code" / "src" / "train.py").is_file()
         return subprocess.CompletedProcess(cmd, 0, stdout=audit_payload, stderr="")
 
-    monkeypatch.setattr(rds_profile.subprocess, "run", fake_subprocess_run)
-    monkeypatch.setattr(review_panel.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(rds_exec.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(review_panel.subprocess, "run", fake_subprocess_run) if hasattr(review_panel, "subprocess") else None
     monkeypatch.setattr(dispatch_gpt.subprocess, "run", fake_subprocess_run)
 
     # review_panel CLI entry (passes runner=None down to run_code_audit -> _call_reviewer -> run_agent_exec)
@@ -123,7 +126,7 @@ def test_review_panel_and_dispatch_gpt_cli_work_with_default_none_runner(tmp_pat
         lambda *a, **kw: {"ok": True, "errors": []},
     )
     monkeypatch.setattr(dispatch_gpt.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="DONE", stderr=""))
-    monkeypatch.setattr(rds_profile.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="DONE", stderr=""))
+    monkeypatch.setattr(rds_exec.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="DONE", stderr=""))
     res = dispatch_gpt.dispatch_worker(repo=repo, task_id="t1", prompt="check", model="m", sandbox="read-only")
     assert res["ok"] is True and res["returncode"] == 0
 
@@ -170,7 +173,7 @@ def test_isolated_temp_dir_cleanup_and_windows_inherited_acl(tmp_path):
 
 
 def test_reader_slicing_validation_and_isolated_execution(tmp_path):
-    import rds_paper_advisor as rpa, review_rubric_lib as rrl
+    from rds.doc import review_advisor as rpa, review_rubrics as rrl
     tex = (
         "\\documentclass{article}\n\\begin{document}\n"
         "\\title{Test Paper}\n\\begin{abstract}\n" + ("Plain abstract sentence. " * 25) + "\n\\end{abstract}\n"
@@ -236,7 +239,7 @@ def test_reader_slicing_validation_and_isolated_execution(tmp_path):
 
 def test_v921_paper_workflow_p0_p1_fixes(tmp_path):
     sys.path.insert(0, str(ROOT / "skills" / "latex-typeset" / "scripts"))
-    import bilingual_html, layout_audit, paper_narrative_checks as pnc, polish_diff
+    from rds.doc import bilingual as bilingual_html, layout as layout_audit, audit_narrative as pnc, audit_behavior as polish_diff
 
     # 1. bilingual_html honors \graphicspath within allowed root
     bp = tmp_path / "bp"

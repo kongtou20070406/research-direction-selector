@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (
     str(ROOT / "skills" / "paper-figure-craft" / "scripts"),
     str(ROOT / "skills" / "paper-write" / "scripts"),
@@ -18,14 +20,14 @@ for _p in (
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import audit_figure_taste  # noqa: E402
-import latex_text  # noqa: E402
-import manuscript_formal  # noqa: E402
-import paper_narrative_checks  # noqa: E402
-import polish_diff  # noqa: E402
-import render_html_svg  # noqa: E402
-import review_panel  # noqa: E402
-import verify_bib  # noqa: E402
+from rds.doc import fig_audit as audit_figure_taste  # noqa: E402
+from rds.doc import tex_parse as latex_text  # noqa: E402
+from rds.doc import audit_claims as manuscript_formal  # noqa: E402
+from rds.doc import audit_narrative as paper_narrative_checks  # noqa: E402
+from rds.doc import audit_behavior as polish_diff  # noqa: E402
+from rds.doc import fig_render as render_html_svg  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
+from rds.doc import bib as verify_bib  # noqa: E402
 
 
 # ---------------------------------------------------------------------------

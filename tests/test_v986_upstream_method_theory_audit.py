@@ -10,14 +10,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import experience_brief  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_commands  # noqa: E402
-import rds_research_audit as rra  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402
+from rds.solve import audit as rra  # noqa: E402
 import skill_router  # noqa: E402
 import test_doc_hygiene  # noqa: E402
 
@@ -216,20 +218,20 @@ def test_unify_and_lakatos_commands_and_charter_caps() -> None:
         assert f"[Slash Command: /{name}]" in hook_out
 
     for rel, max_l in (
-        ("scripts/rds_research_audit.py", 1_000),
-        ("scripts/rds_cli_commands.py", 830),
-        ("skills/paper-write/scripts/review_panel.py", 1_000),
-        ("scripts/experience_brief.py", 1_000),
+        ("rds/solve/audit.py", 1_000),
+        ("rds/kernel/cli_ops.py", 830),
+        ("rds/doc/review_panel.py", 1_000),
+        ("rds/memory/taste.py", 1_000),
     ):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= max_l, (rel, len(lines), max_l)
 
     over = [
         (i + 1, len(ln))
-        for i, ln in enumerate((ROOT / "scripts" / "rds_research_audit.py").read_text(encoding="utf-8-sig").splitlines())
+        for i, ln in enumerate((ROOT / "rds" / "solve" / "audit.py").read_text(encoding="utf-8-sig").splitlines())
         if len(ln) > 180
     ]
-    assert over == [], f"rds_research_audit.py lines >180c: {over}"
+    assert over == [], f"rds/solve/audit.py lines >180c: {over}"
 
     rg_skill = ROOT / "skills" / "research-gate" / "SKILL.md"
     assert len(rg_skill.read_bytes()) <= 3_584
@@ -238,11 +240,11 @@ def test_unify_and_lakatos_commands_and_charter_caps() -> None:
 
 
 def test_open_research_method_upgrades_inside_paper_revision_and_deadline_freeze(tmp_path: Path) -> None:
-    import paper_narrative_checks as pnc
-    import rds_paper_advisor as rpa
-    import rds_stanford_review as rsr
-    import review_rubric_lib as rrl
-    import review_triage_lib as rtl
+    from rds.doc import audit_narrative as pnc
+    from rds.doc import review_advisor as rpa
+    from rds.doc import review_panel as rsr
+    from rds.doc import review_rubrics as rrl
+    from rds.doc import review_triage as rtl
 
     # 1. Default open-research prompts surface `method_upgrade_ideas`; `--deadline` freezes method
     open_tail = rrl.build_tier_prompt_tail("exposition", deadline_freeze=False)

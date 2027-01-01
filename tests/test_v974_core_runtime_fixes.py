@@ -17,31 +17,31 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import bootstrap  # noqa: E402
-import bootstrap_profile  # noqa: E402
+from rds.kernel import setup as bootstrap_profile  # noqa: E402  # noqa: E402
 import dispatch_gpt  # noqa: E402
 import doctor  # noqa: E402
-import obelisk_bridge  # noqa: E402
-import obelisk_cli  # noqa: E402
-import quota_router  # noqa: E402
-import quota_store  # noqa: E402
+from rds.memory import obelisk as obelisk_bridge  # noqa: E402  # noqa: E402
+from rds.memory import obelisk as obelisk_cli  # noqa: E402  # noqa: E402
+from rds.compute import quota as quota_router  # noqa: E402  # noqa: E402
+from rds.compute import quota as quota_store  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_compute_fleet as cf  # noqa: E402
-import rds_compute_leases as cl  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_frontier_align as fa  # noqa: E402
-import rds_frontier_cli  # noqa: E402
-import rds_fs_util  # noqa: E402
-import rds_harness  # noqa: E402
-import rds_harness_route as hr  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_swarm  # noqa: E402
-import rds_swarm_cli  # noqa: E402
+from rds.compute import fleet as cf  # noqa: E402  # noqa: E402
+from rds.compute import fleet as cl  # noqa: E402  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
+from rds.memory import frontier_align as fa  # noqa: E402  # noqa: E402
+from rds.memory import frontier_align as rds_frontier_cli  # noqa: E402  # noqa: E402
+from rds.kernel import fs as rds_fs_util  # noqa: E402  # noqa: E402
+from rds.compute import harness as rds_harness  # noqa: E402  # noqa: E402
+from rds.compute import harness_route as hr  # noqa: E402  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
+from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
+from rds.compute import swarm_iface as rds_swarm_cli  # noqa: E402  # noqa: E402
 import rds_swarm_mcp  # noqa: E402
-import rds_swarm_runner  # noqa: E402
-import rds_swarm_store as sw_store  # noqa: E402
-import rds_swarm_tree  # noqa: E402
-import rds_update  # noqa: E402
-import rds_workspace  # noqa: E402
+from rds.compute import swarm_runner as rds_swarm_runner  # noqa: E402  # noqa: E402
+from rds.compute import swarm_store as sw_store  # noqa: E402  # noqa: E402
+from rds.compute import swarm_engine as rds_swarm_tree  # noqa: E402  # noqa: E402
+from rds.kernel import update as rds_update  # noqa: E402  # noqa: E402
+from rds.kernel import workspace as rds_workspace  # noqa: E402  # noqa: E402
 import sync_skills  # noqa: E402
 
 
@@ -102,7 +102,7 @@ def test_p1_harness_route_alias_boundary_and_quota_envelope(monkeypatch):
         def load_cooldowns(self):
             return {"magpie": {"until": 9e12}}
 
-        def fetch_gateway_state(self, allow_network=False, fresh_only=True):
+        def fetch_gateway_state(self, allow_network=False, fresh_only=True, **_kw):
             return {"ok": True}, False
 
         def summarize_providers(self, _q):
@@ -114,7 +114,7 @@ def test_p1_harness_route_alias_boundary_and_quota_envelope(monkeypatch):
                 }
             }
 
-    monkeypatch.setattr(hr, "_quota_router_mod", lambda: _FakeQR())
+    monkeypatch.setattr(hr, "_quota", _FakeQR())
     avail = {
         "codex": {"available": True},
         "claude": {"available": True},
@@ -409,8 +409,9 @@ def test_p1_swarm_runner_launch_id_guard_and_pending_mentions_drain(tmp_path: Pa
 # P1: dispatch_gpt verify_cmd timeout + sanitized task_id + git OSError
 
 def test_p1_dispatch_gpt_verify_timeout_task_id_and_git_oserror(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(rds_profile, "detect_provider_backend", lambda: "codex")
-    monkeypatch.setattr(rds_profile, "build_codex_exec_cmd", lambda *a, **kw: ["fake-cli"])
+    _rds_exec = __import__("rds.compute.exec", fromlist=["*"])
+    monkeypatch.setattr(_rds_exec, "detect_provider_backend", lambda: "codex")
+    monkeypatch.setattr(_rds_exec, "build_codex_exec_cmd", lambda *a, **kw: ["fake-cli"])
     monkeypatch.setattr(fa, "record_offload_event", lambda *a, **kw: None)
 
     def _fake_exec(_cmd, *, out_file, **_kw):
@@ -420,10 +421,10 @@ def test_p1_dispatch_gpt_verify_timeout_task_id_and_git_oserror(tmp_path: Path, 
         p.actual_model = "gpt-5.4"
         return p
 
-    monkeypatch.setattr(rds_profile, "run_agent_exec", _fake_exec)
+    monkeypatch.setattr(_rds_exec, "run_agent_exec", _fake_exec)
     monkeypatch.setattr(dispatch_gpt.awd, "git_changed_files", lambda _r: [])
     monkeypatch.setattr(dispatch_gpt.awd, "hash_paths", lambda _r, _p: {})
-    monkeypatch.setattr(dispatch_gpt.rds_taste, "build_taste_block", lambda **_kw: "")
+    dispatch_gpt.register_taste_provider(lambda **_kw: "")
     monkeypatch.setattr(
         dispatch_gpt.awd, "accept_deliverable",
         lambda *_a, **_kw: {"ok": True, "changed": [], "all_changed": [], "protected_files": [], "errors": []},
@@ -432,14 +433,14 @@ def test_p1_dispatch_gpt_verify_timeout_task_id_and_git_oserror(tmp_path: Path, 
     # Positive: sanitized task_id with "/" and ":" + passing verify_cmd
     out_p = tmp_path / "reply.txt"
     ledger_p = tmp_path / "ledger.jsonl"
-    monkeypatch.setattr(
-        dispatch_gpt.rds_swarm_runtime, "run_verifier",
-        lambda *_a, **_kw: {"status": "passed", "returncode": 0, "stdout_tail": "ok", "stderr_tail": ""},
-    )
-    res_ok = dispatch_gpt.dispatch_worker(
-        repo=tmp_path, task_id="exp/a:b*c", prompt="hello", sandbox="read-only",
-        pure_reasoning=False, verify_cmd="echo ok", out_path=out_p, ledger=ledger_p,
-    )
+    try:
+        res_ok = dispatch_gpt.dispatch_worker(
+            repo=tmp_path, task_id="exp/a:b*c", prompt="hello", sandbox="read-only",
+            pure_reasoning=False, verify_cmd="echo ok", out_path=out_p, ledger=ledger_p,
+            verifier_fn=lambda *_a, **_kw: (True, "passed", "ok"),
+        )
+    finally:
+        dispatch_gpt.register_taste_provider(None)
     assert res_ok["ok"] is True
     assert res_ok["verify_ok"] is True
     assert res_ok["verify_status"] == "passed"
@@ -498,22 +499,22 @@ def test_p1_frontier_leading_dash_query_align_and_digest(tmp_path: Path, monkeyp
         fa, "align_frontier",
         lambda q, **_kw: seen_q.append(q) or {"align_id": "x", "alignment": {}, "saved_ids": []},
     )
-    rc = rds_frontier.main_frontier(cmd[cmd.index("align") :])
+    rc = __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier(cmd[cmd.index("align") :])
     assert rc == 0
     assert seen_q == ["-new-arch attention"]
 
     # Negative: align without query/--latest/--status returns exit 2
-    assert rds_frontier.main_frontier(["align", "--root", str(tmp_path)]) == 2
+    assert __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier(["align", "--root", str(tmp_path)]) == 2
 
     # Positive: digest --async forwards --query=<val> (works with leading dash)
-    import rds_frontier_worker as fw
+    from rds.memory import frontier_align as fw
 
     fwd_seen: list[list[str]] = []
     monkeypatch.setattr(
-        fw, "spawn_async_digest",
+        fw, "spawn_async_job",
         lambda _kind, fwd, **_kw: fwd_seen.append(list(fwd)) or {"pid": 77, "log_path": "x.log"},
     )
-    rc_d = rds_frontier.main_frontier(["digest", "--async", "--query=-leading-dash"])
+    rc_d = __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier(["digest", "--async", "--query=-leading-dash"])
     assert rc_d == 0
     assert "--query=-leading-dash" in fwd_seen[0]
 
@@ -711,7 +712,7 @@ def test_p2_polish_done_polish_check_and_kb_non_dict_brief(tmp_path: Path, monke
             seen_kw.update(kw)
             return {"passed": True, "errors": [], "warnings": []}
 
-    monkeypatch.setattr(rds_cli, "_load_skill", lambda *_a: _FakePD())
+    monkeypatch.setattr(__import__("rds.doc.audit_behavior", fromlist=["compare_git_ref"]), "compare_git_ref", _FakePD().compare_git_ref)
     rc = rds_cli._cmd_polish_check([str(pdir), "--stage=story", "--since=HEAD~1", "--scope-allowance=2", "--json"])
     assert rc == 0
     capsys.readouterr()
@@ -745,19 +746,20 @@ def test_p2_quota_lock_openai_http_failover_obelisk_newest_and_fs_util(tmp_path:
     out_f = tmp_path / "http_out.txt"
     prof = {"quota_pools": {"review": ["model-a", "model-b"]}}
     monkeypatch.setattr(rds_profile, "load_profile", lambda *_a, **_kw: prof)
-    monkeypatch.setattr(quota_router, "load_cooldowns", lambda: {})
+    monkeypatch.setattr(quota_router, "load_cooldowns", lambda **_kw: {})
     monkeypatch.setattr(quota_router, "fetch_gateway_state", lambda **_kw: ({}, False))
     seen_models: list[str] = []
 
-    def _fake_http(prompt, *, model, sandbox, out_file, timeout):
+    def _fake_http(prompt, *, model, sandbox, out_file, timeout, **_kw):
         seen_models.append(model)
         if len(seen_models) == 1:
             return subprocess.CompletedProcess(["openai-http"], 1, stdout="", stderr="HTTP 429 rate limit")
         out_file.write_text("ok", encoding="utf-8")
         return subprocess.CompletedProcess(["openai-http"], 0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(rds_profile, "_run_openai_http", _fake_http)
-    p_ok = rds_profile.run_agent_exec(
+    _rds_exec2 = __import__("rds.compute.exec", fromlist=["*"])
+    monkeypatch.setattr(_rds_exec2, "run_openai_http", _fake_http)
+    p_ok = _rds_exec2.run_agent_exec(
         ["x"], prompt="hi", cwd=tmp_path, model="model-a", out_file=out_f, backend="openai-http",
     )
     assert p_ok.returncode == 0
@@ -766,10 +768,10 @@ def test_p2_quota_lock_openai_http_failover_obelisk_newest_and_fs_util(tmp_path:
 
     seen_models.clear()
     monkeypatch.setattr(
-        rds_profile, "_run_openai_http",
+        _rds_exec2, "run_openai_http",
         lambda *_a, **kw: seen_models.append(kw["model"]) or subprocess.CompletedProcess(["openai-http"], 1, stdout="", stderr="bad request 400"),
     )
-    p_err = rds_profile.run_agent_exec(
+    p_err = _rds_exec2.run_agent_exec(
         ["x"], prompt="hi", cwd=tmp_path, model="model-a", out_file=out_f, backend="openai-http",
     )
     assert p_err.returncode == 1
@@ -787,7 +789,7 @@ def test_p2_quota_lock_openai_http_failover_obelisk_newest_and_fs_util(tmp_path:
         ],
     }
     monkeypatch.setattr(
-        obelisk_bridge, "_run_obelisk_script",
+        obelisk_bridge, "run_obelisk_script",
         lambda *_a, **_kw: {"ok": True, "parsed": fake_rows, "stderr": ""},
     )
     plan = obelisk_bridge.memory_sync_plan(project_root=tmp_path, include_vault=False)
@@ -824,12 +826,12 @@ def test_cliff_split_facades_reexport_symbols():
     assert rds_swarm.main is rds_swarm_cli.main
     assert obelisk_bridge.memory_sync_plan is obelisk_cli.memory_sync_plan
     assert quota_router.record_rate_limit is quota_store.record_rate_limit
-    assert rds_frontier.main_frontier is rds_frontier_cli.main_frontier
-    # Cold-process rds_cli._load_script uses canonical module names (no circular double-load on splits)
+    assert __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier is rds_frontier_cli.main_frontier
+    # Cold-process rds_cli._load_domain uses canonical module names (no circular double-load on splits)
     code = (
-        f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import rds_cli; "
-        "m1 = rds_cli._load_script('rds_swarm'); m2 = rds_cli._load_script('rds_issue_ledger'); "
-        "assert m1.__name__ == 'rds_swarm' and m2.__name__ == 'rds_issue_ledger'"
+        f"import sys; sys.path.insert(0, {str(REPO)!r}); sys.path.insert(0, {str(SCRIPTS)!r}); import rds_cli; "
+        "m1 = rds_cli._load_domain('rds.compute.swarm_engine'); m2 = rds_cli._load_domain('rds.doc.ledger'); "
+        "assert m1.__name__ == 'rds.compute.swarm_engine' and m2.__name__ == 'rds.doc.ledger'"
     )
     proc = subprocess.run(
         [sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", code],

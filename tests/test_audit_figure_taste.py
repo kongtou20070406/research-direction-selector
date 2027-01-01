@@ -1,4 +1,4 @@
-"""Positive and negative mutation tests for skills/paper-figure-craft/scripts/audit_figure_taste.py."""
+"""Positive and negative mutation tests for rds/doc/fig_audit.py."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-AUDIT_SCRIPT = ROOT / "skills" / "paper-figure-craft" / "scripts" / "audit_figure_taste.py"
+AUDIT_SCRIPT = ROOT / "rds" / "doc" / "fig_audit.py"
 STYLE_TEMPLATE = ROOT / "skills" / "paper-figure-craft" / "templates" / "mpl_nature_style.py"
 
 
@@ -39,7 +39,7 @@ def _save_clean_png(path: Path, size: tuple[int, int] = (990, 660)) -> None:
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     return subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(AUDIT_SCRIPT), *args],
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py"), "fig", *args],
         capture_output=True,
         text=True,
         encoding="utf-8",

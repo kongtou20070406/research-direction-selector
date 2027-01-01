@@ -12,17 +12,19 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 for sub in (REPO_ROOT, REPO_ROOT / "scripts", REPO_ROOT / "extras" / "ops"):
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
 import bootstrap  # noqa: E402
-import experience_brief  # noqa: E402
-import quota_router  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402  # noqa: E402
+from rds.compute import quota as quota_router  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_frontier_worker as fw  # noqa: E402
-import rds_profile  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
+from rds.memory import frontier_align as fw  # noqa: E402  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
 import research_hub  # noqa: E402
 
 

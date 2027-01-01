@@ -8,18 +8,20 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_cli  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_status  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402
 import skill_router  # noqa: E402
 
 
 def _load_plain_check():
-    p = REPO_ROOT / "skills" / "research-lead" / "scripts" / "plain_check.py"
+    p = REPO_ROOT / "rds" / "doc" / "audit_plain.py"
     spec = importlib.util.spec_from_file_location("_test_v89_plain_check", p)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)

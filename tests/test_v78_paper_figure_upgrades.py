@@ -12,13 +12,13 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-RENDER_HTML_SVG = ROOT / "skills" / "paper-figure-craft" / "scripts" / "render_html_svg.py"
+RENDER_HTML_SVG = ROOT / "rds" / "doc" / "fig_render.py"
 MPL_STYLE = ROOT / "skills" / "paper-figure-craft" / "templates" / "mpl_nature_style.py"
-AUDIT_FIG = ROOT / "skills" / "paper-figure-craft" / "scripts" / "audit_figure_taste.py"
-LAYOUT_AUDIT = ROOT / "skills" / "latex-typeset" / "scripts" / "layout_audit.py"
-PAPER_GATE_CHECKS = ROOT / "skills" / "paper-write" / "scripts" / "paper_gate_checks.py"
-REVIEW_PANEL = ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py"
-VERIFY_BIB = ROOT / "skills" / "paper-write" / "scripts" / "verify_bib.py"
+AUDIT_FIG = ROOT / "rds" / "doc" / "fig_audit.py"
+LAYOUT_AUDIT = ROOT / "rds" / "doc" / "layout.py"
+PAPER_GATE_CHECKS = ROOT / "rds" / "doc" / "gate.py"
+REVIEW_PANEL = ROOT / "rds" / "doc" / "review_panel.py"
+VERIFY_BIB = ROOT / "rds" / "doc" / "bib.py"
 
 
 def _load(name: str, path: Path):
@@ -264,7 +264,7 @@ def test_review_panel_blank_bundle_strips_comments_and_renders_pages(tmp_path: P
     proc = subprocess.run(
         [
             sys.executable, "-E", "-s", "-X", "utf8", "-B",
-            str(REVIEW_PANEL), str(main_tex), "--blank-bundle", "--out-dir", str(bundle_out), "--dpi", "120",
+            str(ROOT / "scripts" / "rds_cli.py"), "review", str(main_tex), "--blank-bundle", "--out-dir", str(bundle_out), "--dpi", "120",
         ],
         capture_output=True, text=True, encoding="utf-8", env=env, check=False,
     )
@@ -281,7 +281,7 @@ def test_review_panel_blank_bundle_strips_comments_and_renders_pages(tmp_path: P
 
     # Negative: missing target returns exit code 1
     bad = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(REVIEW_PANEL), str(tmp_path / "missing.tex"), "--blank-bundle"],
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py"), "review", str(tmp_path / "missing.tex"), "--blank-bundle"],
         capture_output=True, text=True, encoding="utf-8", env=env, check=False,
     )
     assert bad.returncode != 0
@@ -349,7 +349,7 @@ def test_verify_bib_format_dblp_positive_and_negative(tmp_path: Path) -> None:
     proc = subprocess.run(
         [
             sys.executable, "-E", "-s", "-X", "utf8", "-B",
-            str(VERIFY_BIB), str(in_bib), "--format-dblp", "--no-verify", "--out", str(out_bib),
+            str(ROOT / "scripts" / "rds_cli.py"), "bib", str(in_bib), "--format-dblp", "--no-verify", "--out", str(out_bib),
         ],
         capture_output=True, text=True, encoding="utf-8", env=env, check=False,
     )

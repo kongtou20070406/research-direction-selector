@@ -1,6 +1,6 @@
 # Deterministic Physical & Contract Figure Gate
 
-`scripts/audit_figure_taste.py` returns `PASS` / `FAIL` JSON (`blocking_issues`, `warnings`, `metrics`) and exits `1` iff `blocking_issues` is non-empty (zero 0–100 pixel heuristics).
+`rds fig audit` (`rds/doc/fig_audit.py`) returns `PASS` / `FAIL` JSON (`blocking_issues`, `warnings`, `metrics`) and exits `1` iff `blocking_issues` is non-empty (zero 0–100 pixel heuristics).
 
 ## Blocking Checks (Exit 1 -> `FAIL`)
 

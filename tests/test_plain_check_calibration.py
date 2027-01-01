@@ -7,10 +7,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 def _load_plain_check():
-    p = ROOT / "skills" / "research-lead" / "scripts" / "plain_check.py"
+    p = ROOT / "rds" / "doc" / "audit_plain.py"
     spec = importlib.util.spec_from_file_location("_test_cal_plain_check", p)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -174,7 +176,7 @@ def test_zero_false_positives_on_12_pre_ai_classics_and_clean_acl_manuscript():
     pnc_dir = str(ROOT / "skills" / "paper-write" / "scripts")
     if pnc_dir not in sys.path:
         sys.path.insert(0, pnc_dir)
-    import paper_narrative_checks as pnc  # noqa: E402
+    from rds.doc import audit_narrative as pnc  # noqa: E402
 
     for name, txt in PRE_AI_ABSTRACTS.items():
         res = pc.check_prose(txt, venue="auto")

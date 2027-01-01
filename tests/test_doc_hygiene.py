@@ -230,7 +230,10 @@ def find_orphan_skill_references(repo_root: Path) -> list[str]:
 
 
 def extract_figure_accept_threshold(repo_root: Path) -> int | None:
-    src = (repo_root / "skills" / "paper-figure-craft" / "scripts" / "audit_figure_taste.py").read_text(encoding="utf-8")
+    cand = repo_root / "rds" / "doc" / "fig_audit.py"
+    if not cand.is_file():
+        cand = repo_root / "skills" / "paper-figure-craft" / "scripts" / "audit_figure_taste.py"
+    src = cand.read_text(encoding="utf-8")
     m = re.search(r'"ACCEPT"\s+if\s+total\s*>=\s*(\d+)', src)
     return int(m.group(1)) if m else None
 
@@ -387,10 +390,10 @@ def check_python_module_line_budget(
     allowlist: dict[str, int] | None = None,
     max_lines: int = CHARTER_PYTHON_MAX_LINES,
 ) -> list[str]:
-    """Enforce CHARTER.md Rule 2: Python modules under scripts/, skills/*/scripts/, extras/ <= 1,000 lines."""
+    """Enforce CHARTER.md Rule 2: Python modules under rds/, scripts/, skills/*/scripts/, extras/ <= 1,000 lines."""
     caps = _LEGACY_LINE_CAP_ALLOWLIST if allowlist is None else allowlist
     roots: list[Path] = []
-    for top in (repo_root / "scripts", repo_root / "extras"):
+    for top in (repo_root / "rds", repo_root / "scripts", repo_root / "extras"):
         if top.is_dir():
             roots.append(top)
     skills_dir = repo_root / "skills"
@@ -428,9 +431,11 @@ def check_skill_total_loc_budget(
     repo_root: Path,
     per_skill_caps: dict[str, int] | None = None,
     combined_cap: int = SKILL_TOTAL_LOC_COMBINED_CAP,
+    research_gate_cap: int | None = None,
 ) -> list[str]:
     """Enforce CHARTER.md Rule 2 one-way aggregate LOC ratchet across governed skills (excl. LICENSE)."""
     caps = SKILL_TOTAL_LOC_CAPS if per_skill_caps is None else per_skill_caps
+    eff_rg_cap = RESEARCH_GATE_LOC_CAP if (per_skill_caps is None and research_gate_cap is None) else research_gate_cap
     skills_dir = repo_root / "skills"
     if not skills_dir.is_dir():
         return []
@@ -452,6 +457,16 @@ def check_skill_total_loc_budget(
             errors.append(f"Charter skill aggregate LOC cap exceeded for {skill}: {loc} > {cap}")
     if combined_loc > combined_cap:
         errors.append(f"Charter combined governed-skill LOC cap exceeded: {combined_loc} > {combined_cap}")
+    if eff_rg_cap is not None and (skills_dir / "research-gate").is_dir():
+        rg_loc = 0
+        for p in sorted((skills_dir / "research-gate").rglob("*")):
+            if not p.is_file() or p.name.upper() in {"LICENSE", "LICENSE.TXT", "LICENSE.MD"}:
+                continue
+            if any(part in CACHE_NAMES for part in p.parts) or p.suffix.lower() in _BINARY_ASSET_SUFFIXES:
+                continue
+            rg_loc += len(p.read_text(encoding="utf-8-sig", errors="replace").splitlines())
+        if rg_loc > eff_rg_cap:
+            errors.append(f"Charter skill aggregate LOC cap exceeded for research-gate: {rg_loc} > {eff_rg_cap}")
     return errors
 
 
@@ -679,7 +694,9 @@ def test_charter_python_module_line_budget(tmp_path):
     allow = {"scripts/legacy.py": 1150}
     assert check_python_module_line_budget(fake, allowlist=allow) == []
 
-    # Negative mutations: unlisted >1,000 in skills/*/scripts and extras/ops, legacy growth > ceiling, stale entry
+    # Negative mutations: unlisted >1,000 in rds/, skills/*/scripts, and extras/ops; legacy growth > ceiling; stale entry
+    (fake / "rds" / "kernel").mkdir(parents=True)
+    (fake / "rds" / "kernel" / "bloat_core.py").write_text("x = 1\n" * 1001, encoding="utf-8")
     (fake / "skills" / "demo" / "scripts" / "bloat.py").write_text("x = 1\n" * 1001, encoding="utf-8")
     (fake / "extras" / "ops" / "bloat_ops.py").write_text("x = 1\n" * 1001, encoding="utf-8")
     (fake / "scripts" / "legacy.py").write_text("x = 1\n" * 1151, encoding="utf-8")
@@ -687,6 +704,7 @@ def test_charter_python_module_line_budget(tmp_path):
         fake,
         allowlist={**allow, "scripts/clean.py": 1100, "scripts/deleted.py": 1200},
     )
+    assert any("rds/kernel/bloat_core.py" in e for e in errs)
     assert any("skills/demo/scripts/bloat.py" in e for e in errs)
     assert any("extras/ops/bloat_ops.py" in e for e in errs)
     assert any("scripts/legacy.py" in e and "1151 > 1150" in e for e in errs)
@@ -719,7 +737,14 @@ def test_v82820_skill_aggregate_loc_budget(tmp_path):
     errs_one = check_skill_total_loc_budget(fake, per_skill_caps=caps, combined_cap=2_000)
     assert any("research-lead: 210 > 200" in e for e in errs_one), errs_one
 
-    # Live repo enforcement (combined <= 12,500 LOC)
+    # Negative 3: RESEARCH_GATE_LOC_CAP (<= 6,800L) is actively enforced
+    rg_scripts = fake / "skills" / "research-gate" / "scripts"
+    rg_scripts.mkdir(parents=True)
+    (rg_scripts / "big.py").write_text("x = 1\n" * 201, encoding="utf-8")
+    errs_rg = check_skill_total_loc_budget(fake, per_skill_caps=caps, combined_cap=2_000, research_gate_cap=200)
+    assert any("research-gate: 201 > 200" in e for e in errs_rg), errs_rg
+
+    # Live repo enforcement (combined <= 14,450 LOC and research-gate <= 6,800 LOC)
     assert check_skill_total_loc_budget(ROOT) == []
 
 
@@ -851,15 +876,15 @@ def test_no_noop_argparse_flags_in_core_cli(tmp_path):
     errs = find_noop_argparse_flags(bad)
     assert len(errs) == 1 and "--dead-flag" in errs[0]
 
-    # Live repo enforcement on key RDS CLI & gate scripts
+    # Live repo enforcement on key RDS v8 CLI & gate modules
     targets = [
-        ROOT / "scripts" / "doctor.py",
-        ROOT / "scripts" / "rds_resources.py",
-        ROOT / "scripts" / "rds_status.py",
-        ROOT / "skills" / "paper-write" / "scripts" / "cadence_audit.py",
-        ROOT / "skills" / "research-gate" / "scripts" / "formal_check.py",
-        ROOT / "skills" / "research-gate" / "scripts" / "program.py",
-        ROOT / "skills" / "research-gate" / "scripts" / "data_shortcut_probe.py",
+        ROOT / "rds" / "kernel" / "doctor.py",
+        ROOT / "rds" / "compute" / "hardware.py",
+        ROOT / "rds" / "kernel" / "status.py",
+        ROOT / "rds" / "doc" / "cli.py",
+        ROOT / "rds" / "solve" / "formal.py",
+        ROOT / "rds" / "solve" / "program.py",
+        ROOT / "rds" / "solve" / "symbolic.py",
     ]
     all_dead = [err for p in targets for err in find_noop_argparse_flags(p)]
     assert all_dead == [], f"Dead CLI flags found: {all_dead}"

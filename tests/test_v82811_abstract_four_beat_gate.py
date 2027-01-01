@@ -7,14 +7,16 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for sub in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT / "tests"):
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
-import paper_narrative_checks as pnc  # noqa: E402
-import review_panel as rp  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
-import section_brief as sb  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
+from rds.doc import review_readers as sb  # noqa: E402
 from test_plain_check_calibration import PRE_AI_ABSTRACTS  # noqa: E402
 
 
@@ -52,7 +54,7 @@ def test_abstract_brief_review_rubric_and_budgets() -> None:
     assert "Mamba and ViT" in pitch_p and '"why_prior_fail"' in pitch_p and '"lab_bookkeeping"' in pitch_p
 
     # Line & Charter byte budgets
-    rp_lines = len((ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py").read_text(encoding="utf-8").splitlines())
+    rp_lines = len((ROOT / "rds" / "doc" / "review_panel.py").read_text(encoding="utf-8").splitlines())
     assert rp_lines <= 1000, f"review_panel.py grew to {rp_lines}L (>1000)"
     must_read_bytes = sum(
         len((ROOT / "skills" / "paper-write" / rel).read_bytes())

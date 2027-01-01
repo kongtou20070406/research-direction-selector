@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 RG_SCRIPTS = ROOT / "skills" / "research-gate" / "scripts"
 PW_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
@@ -19,13 +21,13 @@ for _p in (str(SCRIPTS), str(RG_SCRIPTS), str(PW_SCRIPTS)):
 
 import data_shortcut_probe as dsp  # noqa: E402
 import formal_check as fc  # noqa: E402
-import obelisk_bridge as ob  # noqa: E402
+from rds.memory import obelisk as ob  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_paper_cockpit as rpc  # noqa: E402
-import rds_paper_ir_pack as rpip  # noqa: E402
-import rds_swarm as sw  # noqa: E402
-import rds_swarm_runtime as sw_rt  # noqa: E402
-import section_brief as sb  # noqa: E402
+from rds.doc import paper_basis as rpc  # noqa: E402
+from rds.doc import paper_pack as rpip  # noqa: E402
+from rds.compute import swarm_engine as sw  # noqa: E402
+from rds.compute import swarm_runner as sw_rt  # noqa: E402
+from rds.doc import review_readers as sb  # noqa: E402
 
 
 def test_obelisk10_no_refresh_cjk_fallback_failures_messages_and_health(
@@ -99,29 +101,31 @@ def test_obelisk10_no_refresh_cjk_fallback_failures_messages_and_health(
     assert mres["ok"] is True and mres["memories"][0]["content"] == "# Full Markdown\nBody"
 
     # 3. Domain-filtered failures with canonical tool_use_id join
-    fres = ob.recall_failures("timeout", project_path=str(tmp_path), domain_only=True, no_refresh=True, runner=mock_runner, retry_backoff_s=0.0)
+    from rds.memory import telemetry as _tel
+    fres = _tel.recall_failures("timeout", project_path=str(tmp_path), domain_only=True, no_refresh=True, runner=mock_runner, retry_backoff_s=0.0)
     assert fres["ok"] is True and fres["count"] == 2 and fres["failures"][0]["tool_name"] == "bash"
 
     # 4. Bounded 1.0 messages() window
-    msg_res = ob.recall_messages(around="u-1", relation="timeline", before_count=2, after_count=2, no_refresh=True, runner=mock_runner)
+    msg_res = _tel.recall_messages(around="u-1", relation="timeline", before_count=2, after_count=2, no_refresh=True, runner=mock_runner)
     assert msg_res["ok"] is True and msg_res["count"] == 1 and msg_res["messages"][0]["uuid"] == "u-1"
-    bad_rel = ob.recall_messages(around="u-1", relation="invalid_rel", runner=mock_runner)
+    bad_rel = _tel.recall_messages(around="u-1", relation="invalid_rel", runner=mock_runner)
     assert bad_rel["ok"] is False
 
     # 5. Runtime 1.0 health, compact & trace
-    hl = ob.inspect_runtime_health(runner=mock_runner)
+    hl = _tel.inspect_runtime_health(runner=mock_runner)
     assert hl["ok"] is True and hl["version"] == "1.0.0-rc.1" and hl["supports_1_0"] is True and hl["session_storage_mode"] == "external"
-    cp = ob.run_compact(incremental=True, runner=mock_runner)
+    cp = _tel.run_compact(incremental=True, runner=mock_runner)
     assert cp["ok"] is True and cp["parsed"]["freed_bytes"] == 4096
-    tr_ok = ob.run_trace(["export", "s-1", "--format", "usf"], runner=mock_runner)
+    tr_ok = _tel.run_trace(["export", "s-1", "--format", "usf"], runner=mock_runner)
     assert tr_ok["ok"] is True and tr_ok["parsed"]["exported"] is True
-    tr_bad = ob.run_trace(["unknown-verb"], runner=mock_runner)
+    tr_bad = _tel.run_trace(["unknown-verb"], runner=mock_runner)
     assert tr_bad["ok"] is False
 
 
 def test_telemetry_error_budget_separates_one_off_noise_from_systemic_recurrence() -> None:
     # Positive: 1-2 session one-offs stay within error budget (do not freeze velocity)
-    eb_ok = ob.evaluate_error_budget(
+    from rds.memory import telemetry as _tel
+    eb_ok = _tel.evaluate_error_budget(
         [{"bucket": "lock_or_permission", "errors": 2, "sessions": 1}, {"bucket": "git_or_pr_conflict", "errors": 2, "sessions": 2}],
         recurrence_min_sessions=3,
         cascade_sessions=0,
@@ -132,7 +136,7 @@ def test_telemetry_error_budget_separates_one_off_noise_from_systemic_recurrence
     assert len(eb_ok["systemic_breaches"]) == 0 and len(eb_ok["within_budget_noise"]) == 2
 
     # Negative: >=3 session recurrence, >=50% retry cascades, or >5.0 star-board ratio breaches budget
-    eb_bad = ob.evaluate_error_budget(
+    eb_bad = _tel.evaluate_error_budget(
         [{"bucket": "timeout_or_hang", "errors": 48, "sessions": 7}, {"bucket": "lock_or_permission", "errors": 1, "sessions": 1}],
         recurrence_min_sessions=3,
         cascade_sessions=4,
@@ -229,9 +233,22 @@ def test_semantic_ir_pack_and_per_basis_review_error_budget(tmp_path: Path, caps
     r3 = rpc.record_critique_pass(pdir, mode="review", manuscript_sha="sha_r3")
     assert r3["review_budget"]["exceeded"] is True and "REVIEW-ERROR-BUDGET-EXCEEDED" in r3["advice"]
 
-    # Elevating PaperBasis (new theorem changing basis_sha16) resets the 2-round review budget cleanly
+    # v8 I3: rephrasing thesis alone does NOT reset the evidence_sha256-keyed 2-round budget
+    from rds.doc import paper_basis as _pb
+    rephrased = rpc.compile_paper_basis(pdir, thesis="Rephrased prose only without new theorem evidence")
+    rb_same = _pb.evaluate_review_error_budget(pdir, rephrased)
+    assert rb_same["rounds_used"] == 2 and rb_same["exceeded"] is False
+
+    # Elevating underlying theorem evidence (program.json) changes evidence_sha256 and resets the budget cleanly
+    (tmp_path / "program.json").write_text(
+        json.dumps({"propositions": [
+            {"id": "P1", "status": "confirmed", "title": "Sharp cascade gain separation", "key_trick": "4-line Hilbert variance identity"},
+            {"id": "P2", "status": "confirmed", "title": "Non-resonant Toeplitz theorem", "key_trick": "spectral radius bound"},
+        ]}),
+        encoding="utf-8",
+    )
     new_basis = rpc.compile_paper_basis(pdir, thesis="Elevated general non-resonant Toeplitz theorem")
-    rb_after = rpip.evaluate_review_error_budget(pdir, new_basis)
+    rb_after = _pb.evaluate_review_error_budget(pdir, new_basis)
     assert rb_after["rounds_used"] == 0 and rb_after["exceeded"] is False
 
     # Dynamic COLT venue cue works in section_brief

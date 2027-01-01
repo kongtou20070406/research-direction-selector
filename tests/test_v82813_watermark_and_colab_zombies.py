@@ -12,15 +12,17 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "extras" / "ops"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import colab_hub_planning as plan  # noqa: E402
+from extras.ops.colab import plan as plan  # noqa: E402  # noqa: E402
 import skill_router  # noqa: E402
 
 COLAB_HUB_PY = ROOT / "extras" / "ops" / "colab_hub.py"
-COLAB_HUB_PLANNING_PY = ROOT / "extras" / "ops" / "colab_hub_planning.py"
+COLAB_HUB_PLANNING_PY = ROOT / "extras" / "ops" / "colab" / "plan.py"
 SKILL_ROUTER_PY = ROOT / "scripts" / "skill_router.py"
 
 
@@ -31,7 +33,8 @@ def _isolate_compute_leases(tmp_path: Path, monkeypatch) -> None:
 
 @pytest.fixture()
 def hub():
-    return runpy.run_path(str(COLAB_HUB_PY))["main"].__globals__
+    from _colab_test_helpers import make_colab_hub_view
+    return make_colab_hub_view()
 
 
 def _write_jsonl(path: Path, entries: list[dict | str], *, bom: bool = False) -> Path:
@@ -708,7 +711,7 @@ def test_charter_line_budgets_for_owned_modules() -> None:
     budgets = {
         SKILL_ROUTER_PY: 1000,
         COLAB_HUB_PY: 900,
-        ROOT / "extras" / "ops" / "colab_hub_cli.py": 1000,
+        ROOT / "extras" / "ops" / "colab" / "cli.py": 1000,
         COLAB_HUB_PLANNING_PY: 1000,
     }
     for path, cap in budgets.items():

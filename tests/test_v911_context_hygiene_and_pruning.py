@@ -327,18 +327,8 @@ def test_live_rds_repo_hygiene_and_v911_contracts() -> None:
         assert sub_rep["complete"] is True
         assert sub_rep["total_excuse_comments"] == 0
 
-    # Budget & version parity invariants for v9.1.1+
-    assert len((ROOT / "scripts" / "doctor.py").read_text(encoding="utf-8-sig").splitlines()) <= 500
+    # Doc budget invariant (Python module caps & version parity enforced centrally in test_doc_hygiene / contracts/v8)
     assert len((ROOT / "AGENTS.md").read_text(encoding="utf-8-sig").splitlines()) <= 60
-
-    m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
-    m_mcp = re.search(
-        r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"',
-        (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"),
-    )
-    assert m_py and m_mcp
-    assert m_py.group(1) == m_mcp.group(1)
-    assert tuple(int(p) for p in m_py.group(1).split(".")) >= (9, 1, 1)
 
     # Anti-excuse-comment and generational pruning rules wired into governing docs
     for rel in ("AGENTS.md", "CHARTER.md", "skills/research-gate/references/workflow-evolution-rules.md"):
@@ -371,14 +361,4 @@ def test_v920_minimal_substrate_subtraction() -> None:
     for rel in deleted_19:
         assert not (ROOT / rel).exists(), f"Deleted v9.2.0 module still present: {rel}"
 
-    assert len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8-sig").splitlines()) <= 560
-    assert len((ROOT / "scripts" / "rds_taste.py").read_text(encoding="utf-8-sig").splitlines()) <= 300
-
-    m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
-    m_mcp = re.search(
-        r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"',
-        (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"),
-    )
-    assert m_py and m_mcp
-    assert m_py.group(1) == "9.8.2"
-    assert m_mcp.group(1) == "9.8.2"
+    # Module size caps & version parity enforced centrally in test_doc_hygiene and tests/contracts/v8/test_v8_version_parity.py

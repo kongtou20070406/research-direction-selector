@@ -39,6 +39,45 @@ def _write(path: Path, source: str) -> Path:
     return path
 
 
+def make_colab_hub_view():
+    """Dict-like proxy forwarding reads/writes/monkeypatches to extras.ops.colab.{cli,jobs,plan,state,runtime}."""
+    from extras.ops.colab import cli, jobs, plan, runtime, state
+
+    mods = (state, plan, jobs, cli, runtime)
+
+    class _HubView:
+        def _owners(self, key: str):
+            return [m for m in mods if hasattr(m, key)]
+
+        def __getitem__(self, key: str):
+            owners = self._owners(key)
+            if not owners:
+                raise KeyError(key)
+            return getattr(owners[0], key)
+
+        def __setitem__(self, key: str, value) -> None:
+            owners = self._owners(key)
+            if not owners:
+                setattr(state, key, value)
+                return
+            setattr(owners[0], key, value)
+
+        def __delitem__(self, key: str) -> None:
+            owners = self._owners(key)
+            if not owners:
+                raise KeyError(key)
+            for m in owners:
+                delattr(m, key)
+
+        def __contains__(self, key: object) -> bool:
+            return isinstance(key, str) and bool(self._owners(key))
+
+        def get(self, key: str, default=None):
+            return self[key] if key in self else default
+
+    return _HubView()
+
+
 def _mock_pool(repo: Path) -> Path:
     shim = _write(repo / "shim" / "colab-pool.sh", """
         #!/usr/bin/env bash

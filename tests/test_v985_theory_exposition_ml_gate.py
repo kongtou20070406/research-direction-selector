@@ -6,16 +6,18 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "skills" / "paper-write" / "scripts", ROOT / "scripts", ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import paper_narrative_checks as pnc  # noqa: E402
-import rds_paper_reader_prompts as rprp  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
-import section_brief as sb  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import review_prefix as rprp  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
+from rds.doc import review_readers as sb  # noqa: E402
 import test_doc_hygiene  # noqa: E402
-import rds_paper_theory_ml as teg  # noqa: E402
+from rds.doc import audit_theory as teg  # noqa: E402
 
 
 def test_fit_logistic_l2_and_group_loocv_deterministic() -> None:
@@ -218,19 +220,19 @@ def test_section_brief_theory_card_and_prompt_wiring() -> None:
 
 def test_charter_caps_and_zero_private_leaks_v985() -> None:
     for rel, max_lines in (
-        ("scripts/rds_paper_theory_ml.py", 1_000),
-        ("skills/paper-write/scripts/section_brief.py", 243),
-        ("skills/paper-write/scripts/paper_narrative_checks.py", 1_000),
-        ("skills/paper-write/scripts/review_rubric_lib.py", 1_000),
-        ("scripts/rds_paper_reader_prompts.py", 1_000),
+        ("rds/doc/audit_theory.py", 1_000),
+        ("rds/doc/review_readers.py", 1_000),
+        ("rds/doc/audit_narrative.py", 1_000),
+        ("rds/doc/review_rubrics.py", 1_000),
+        ("rds/doc/review_prefix.py", 1_000),
     ):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= max_lines, (rel, len(lines), max_lines)
 
     for rel in (
-        "scripts/rds_paper_theory_ml.py",
-        "skills/paper-write/scripts/review_rubric_lib.py",
-        "scripts/rds_paper_reader_prompts.py",
+        "rds/doc/audit_theory.py",
+        "rds/doc/review_rubrics.py",
+        "rds/doc/review_prefix.py",
     ):
         over = [(i + 1, len(ln)) for i, ln in enumerate((ROOT / rel).read_text(encoding="utf-8-sig").splitlines()) if len(ln) > 180]
         assert over == [], f"{rel} has lines >180 chars: {over}"

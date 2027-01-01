@@ -34,7 +34,7 @@ Before coding any Type I figure, write a **Topology Contract** matching `forward
 
 ## Stage 3: Hard Tool Split & Pure-Vector HTML/SVG Safety
 
-- **Type I -> HTML/SVG (`scripts/render_html_svg.py`) or LaTeX Ti*k*Z (`scripts/render_tikz.py`)**: Never Matplotlib `FancyBboxPatch`. Start from `templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html` and enforce **5 mandatory vector constraints**:
+- **Type I -> HTML/SVG (`rds fig html` / `rds/doc/fig_render.py`) or LaTeX Ti*k*Z (`rds fig tikz`)**: Never Matplotlib `FancyBboxPatch`. Start from `templates/html_{macro_micro_mechanism,training_swimlane,composite_payoff}.html` and enforce **5 mandatory vector constraints**:
   1. **1:1 `pt` `viewBox`**: Keep printed text `>= 7.0 pt` primary (`>= 5.5 pt` subscripts/dense micro-labels); `render_html_svg.py` probes `getScreenCTM()` printed sizes.
   2. **Zero PDF rasterizers (keep native vector depth)**: Ban SVG `<pattern>` (use `<clipPath>` + parallel `<line>` elements), HTML CSS group `opacity < 1`, `box-shadow`, `text-shadow`, and `filter`—all force Chromium Skia to emit raster `/Image` streams. Native SVG `fill-opacity`/`stroke-opacity` and vector `<linearGradient>`/`<radialGradient>` remain pure vectors and are encouraged for subtle figure-ground depth (see [scientific-aesthetics-and-exemplars.md](scientific-aesthetics-and-exemplars.md)).
   3. **Zero Type-3 bitmap fonts**: Ban SVG `paint-order: stroke` on `<text>`; put a solid white `<rect>` behind labels crossing lines (tag `data-rds-halo="1"`).

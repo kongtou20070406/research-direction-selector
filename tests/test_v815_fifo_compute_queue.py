@@ -17,12 +17,14 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 for sub in (REPO_ROOT, REPO_ROOT / "scripts"):
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
 import rds_cli  # noqa: E402
-import rds_compute_fleet as cf  # noqa: E402
+from rds.compute import fleet as cf  # noqa: E402  # noqa: E402
 
 
 def _single_gpu_fleet(*, busy: bool = False, total_gb: float = 24.0, dedicated: bool = True) -> list[dict]:
@@ -165,6 +167,8 @@ def test_colab_hub_local_crosscheck_and_queue_cli_help(tmp_path: Path) -> None:
     assert pre["ok"] is False
     assert any("colab_hub LOCAL job" in c for c in pre["conflicts"])
 
-    with pytest.raises(SystemExit) as exc:
-        rds_cli.main(["resources", "queue", "--help"])
-    assert exc.value.code == 0
+    try:
+        rc = rds_cli.main(["resources", "queue", "--help"])
+    except SystemExit as exc:
+        rc = exc.code
+    assert rc == 0

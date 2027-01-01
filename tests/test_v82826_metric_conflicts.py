@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _sub in (
     ROOT / "scripts",
     ROOT / "skills" / "paper-write" / "scripts",
@@ -18,20 +20,17 @@ for _sub in (
         sys.path.insert(0, str(_sub))
 
 import check_routes  # noqa: E402
-import paper_narrative_checks as pnc  # noqa: E402
-import plain_check as pc  # noqa: E402
-import rds_commands  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import audit_plain as pc  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 import test_readme_contract as trc  # noqa: E402
 
 
 def _load_layout_audit():
-    spec = importlib.util.spec_from_file_location("layout_audit", ROOT / "skills" / "latex-typeset" / "scripts" / "layout_audit.py")
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    import importlib
+    return importlib.import_module("rds.doc.layout")
 
 
 def test_conflict1_caption_definition_trap_dual_pos_neg() -> None:
@@ -283,9 +282,9 @@ def test_conflict5_slash_commands_whole_repo_scope_snapshot_lock_and_budgets() -
     assert tdh.check_skill_total_loc_budget(ROOT) == []
     assert check_routes.main(["--repo-only"]) == 0
     owned = [
-        ROOT / "skills" / "paper-write" / "scripts" / "paper_narrative_checks.py",
-        ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py",
-        ROOT / "skills" / "latex-typeset" / "scripts" / "layout_audit.py",
+        ROOT / "rds" / "doc" / "audit_narrative.py",
+        ROOT / "rds" / "doc" / "review_rubrics.py",
+        ROOT / "rds" / "doc" / "layout.py",
         *cmd_paths,
         Path(__file__).resolve(),
     ]

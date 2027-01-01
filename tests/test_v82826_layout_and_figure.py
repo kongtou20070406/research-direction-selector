@@ -45,10 +45,10 @@ def _make_pdf(path: Path, lines: list[str], *, width: float = 420, height: float
 
 
 # ---------------------------------------------------------------------------
-# Part 1: skills/latex-typeset/scripts/layout_audit.py
+# Part 1: rds/doc/layout.py
 # ---------------------------------------------------------------------------
 def test_discover_inputs_honors_paper_gate_and_skips_auxiliary_dirs(tmp_path: Path) -> None:
-    la = _load("layout_audit", LATEX_SCRIPTS / "layout_audit.py")
+    la = _load("layout_audit", ROOT / "rds" / "doc" / "layout.py")
 
     # 1) paper_gate.json takes precedence over alphabetically earlier decoy files
     (tmp_path / "paper_gate.json").write_text(json.dumps({"main_tex": "main_conf.tex", "pdf": "main_conf.pdf"}), encoding="utf-8")
@@ -89,7 +89,7 @@ def test_discover_inputs_honors_paper_gate_and_skips_auxiliary_dirs(tmp_path: Pa
 
 
 def test_parse_tex_log_never_returns_group_placeholder() -> None:
-    la = _load("layout_audit", LATEX_SCRIPTS / "layout_audit.py")
+    la = _load("layout_audit", ROOT / "rds" / "doc" / "layout.py")
     log = "\n".join([
         "(./main.tex (./sections/experiments.tex (some nested group",
         "Underfull \\hbox (badness 10000) in paragraph at lines 10--15",
@@ -102,7 +102,7 @@ def test_parse_tex_log_never_returns_group_placeholder() -> None:
 
 
 def test_acl_icml_geometry_zero_fp_and_negative_mutations(tmp_path: Path) -> None:
-    la = _load("layout_audit", LATEX_SCRIPTS / "layout_audit.py")
+    la = _load("layout_audit", ROOT / "rds" / "doc" / "layout.py")
     assert la.VENUE_LIMITS["acl"] == 8
 
     # Positive: 8-page ACL [review] PDF + p9 running header (y<=60pt) + Limitations + References,
@@ -168,7 +168,7 @@ def test_acl_icml_geometry_zero_fp_and_negative_mutations(tmp_path: Path) -> Non
 
 
 def test_tex_scan_float_h_acl_caption_and_resizebox_tabular(tmp_path: Path) -> None:
-    la = _load("layout_audit", LATEX_SCRIPTS / "layout_audit.py")
+    la = _load("layout_audit", ROOT / "rds" / "doc" / "layout.py")
     good_acl = tmp_path / "good_acl.tex"
     good_acl.write_text(
         "\\begin{figure}[!htbp]\\resizebox{\\linewidth}{!}{\\includegraphics{a.pdf}}\\caption{Ok}\\end{figure}\n"
@@ -194,7 +194,7 @@ def test_tex_scan_float_h_acl_caption_and_resizebox_tabular(tmp_path: Path) -> N
 
 
 def test_advisory_hyphen_spam_and_spread_figure_void(tmp_path: Path) -> None:
-    la = _load("layout_audit", LATEX_SCRIPTS / "layout_audit.py")
+    la = _load("layout_audit", ROOT / "rds" / "doc" / "layout.py")
     pdf = tmp_path / "dense_void.pdf"
     doc = fitz.open()
     for p_idx in range(4):
@@ -216,7 +216,7 @@ def test_advisory_hyphen_spam_and_spread_figure_void(tmp_path: Path) -> None:
 # Part 2: skills/paper-figure-craft/
 # ---------------------------------------------------------------------------
 def test_smart_source_manifest_discovery_and_pdf_byte_dedup(tmp_path: Path) -> None:
-    aft = _load("audit_figure_taste", FIG_SCRIPTS / "audit_figure_taste.py")
+    aft = _load("audit_figure_taste", ROOT / "rds" / "doc" / "fig_audit.py")
 
     # 1) Direct prefixed builder `make_<stem>.py` + `<stem>.manifest.json`
     figs = tmp_path / "figures"
@@ -253,7 +253,7 @@ def test_smart_source_manifest_discovery_and_pdf_byte_dedup(tmp_path: Path) -> N
 
 
 def test_eye_flow_hero_mass_html_font_median_and_diagram_word_budget(tmp_path: Path) -> None:
-    aft = _load("audit_figure_taste", FIG_SCRIPTS / "audit_figure_taste.py")
+    aft = _load("audit_figure_taste", ROOT / "rds" / "doc" / "fig_audit.py")
 
     # Positive eye_flow cases
     ok_hero = {
@@ -307,8 +307,8 @@ def test_eye_flow_hero_mass_html_font_median_and_diagram_word_budget(tmp_path: P
 
 
 def test_figure_to_caption_equation_and_manifest_parity_gate(tmp_path: Path) -> None:
-    pvr = _load("pdf_visual_readability", FIG_SCRIPTS / "pdf_visual_readability.py")
-    aft = _load("audit_figure_taste", FIG_SCRIPTS / "audit_figure_taste.py")
+    pvr = _load("pdf_visual_readability", ROOT / "rds" / "doc" / "pdf_visual.py")
+    aft = _load("audit_figure_taste", ROOT / "rds" / "doc" / "fig_audit.py")
 
     (tmp_path / "sections").mkdir()
     (tmp_path / "figures").mkdir()
@@ -372,7 +372,7 @@ def test_skill_caps_cold_read_and_panel_isolation_contract() -> None:
 # Part 3: Astra R1 Fix Regression Tests (Dual Positive + Negative)
 # ---------------------------------------------------------------------------
 def test_r1_audit_figure_safety_boundary_hero_and_manifest_errors(tmp_path: Path) -> None:
-    aft = _load("audit_figure_taste", FIG_SCRIPTS / "audit_figure_taste.py")
+    aft = _load("audit_figure_taste", ROOT / "rds" / "doc" / "fig_audit.py")
 
     figs, scripts = tmp_path / "figures", tmp_path / "scripts"
     figs.mkdir(); scripts.mkdir()
@@ -409,13 +409,15 @@ def test_r1_audit_figure_safety_boundary_hero_and_manifest_errors(tmp_path: Path
         (custom_mf, ["--manifest", str(custom_mf)]),
     ):
         before = target_p.read_bytes()
-        with pytest.raises(SystemExit) as exc:
-            aft.main([str(img), *extra, "--json-out", str(target_p)])
-        assert exc.value.code == 2 and target_p.read_bytes() == before
+        try:
+            rc = __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(img), *extra, "--json-out", str(target_p)])
+        except SystemExit as exc:
+            rc = exc.code
+        assert rc == 2 and target_p.read_bytes() == before
 
     # Positive: safe --json-out succeeds and writes valid JSON
     safe_out = tmp_path / "audit_out.json"
-    assert aft.main([str(img), "--json-out", str(safe_out)]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(img), "--json-out", str(safe_out)]) == 0
     assert json.loads(safe_out.read_text(encoding="utf-8"))[0]["status"] == "PASS"
 
     # 3) Consistent hero selection in hero_left_stack_right (explicit hero=True at index != 0)
@@ -452,12 +454,12 @@ def test_r1_audit_figure_safety_boundary_hero_and_manifest_errors(tmp_path: Path
     with pytest.raises(FileNotFoundError, match="--manifest"):
         aft.audit_figure(img, manifest_path=tmp_path / "missing_manifest.json")
     with pytest.raises(SystemExit) as exc_mf:
-        aft.main([str(img), "--manifest", str(malformed_mf)])
+        __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(img), "--manifest", str(malformed_mf)])
     assert exc_mf.value.code == 2
 
 
 def test_r1_parity_eq_envs_nested_order_unknown_pdf_panels_and_sign(tmp_path: Path) -> None:
-    pvr = _load("pdf_visual_readability", FIG_SCRIPTS / "pdf_visual_readability.py")
+    pvr = _load("pdf_visual_readability", ROOT / "rds" / "doc" / "pdf_visual.py")
 
     (tmp_path / "sections").mkdir()
     (tmp_path / "figures").mkdir()
@@ -549,16 +551,19 @@ def test_r1_parity_eq_envs_nested_order_unknown_pdf_panels_and_sign(tmp_path: Pa
 
 
 def test_r1_compose_hybrid_collision_free_panel_prefixes(tmp_path: Path) -> None:
-    chf = _load("compose_hybrid_figure", FIG_SCRIPTS / "compose_hybrid_figure.py")
+    chf = _load("compose_hybrid_figure", ROOT / "rds" / "doc" / "fig_render.py")
     svg_body = '<defs><clipPath id="clip0"><rect width="10" height="10"/></clipPath></defs><g clip-path="url(#clip0)"/>'
     out_dash = chf._namespace_svg_ids(svg_body, "p_a-b")
     out_under = chf._namespace_svg_ids(svg_body, "p_a_b")
     out_escaped = chf._namespace_svg_ids(svg_body, "p_a_x2d_b")
 
     ids = [
-        next(iter(chf._ID_DECL_RE.findall(out_dash))),
-        next(iter(chf._ID_DECL_RE.findall(out_under))),
-        next(iter(chf._ID_DECL_RE.findall(out_escaped))),
+        (m[0] if isinstance(m, tuple) else m)
+        for m in (
+            next(iter(chf._ID_DECL_ANY_RE.findall(out_dash))),
+            next(iter(chf._ID_DECL_ANY_RE.findall(out_under))),
+            next(iter(chf._ID_DECL_ANY_RE.findall(out_escaped))),
+        )
     ]
     assert len(set(ids)) == 3, f"panel prefixes collided: {ids}"
     assert out_under.count(f'id="{ids[1]}"') == 1 and f'url(#{ids[1]})' in out_under
@@ -566,7 +571,7 @@ def test_r1_compose_hybrid_collision_free_panel_prefixes(tmp_path: Path) -> None
 
 
 def test_r1_render_html_svg_checks_fitz_before_writing_artifacts(tmp_path: Path, monkeypatch) -> None:
-    rhs = _load("render_html_svg", FIG_SCRIPTS / "render_html_svg.py")
+    rhs = _load("render_html_svg", ROOT / "rds" / "doc" / "fig_render.py")
     out_pdf = tmp_path / "nested" / "fig.pdf"
     browser_called = {"n": 0}
 
@@ -594,7 +599,7 @@ def test_r1_render_html_svg_checks_fitz_before_writing_artifacts(tmp_path: Path,
 
 
 def test_r1_layout_audit_whitespace_input_and_midpaper_limitations(tmp_path: Path) -> None:
-    la = _load("layout_audit", LATEX_SCRIPTS / "layout_audit.py")
+    la = _load("layout_audit", ROOT / "rds" / "doc" / "layout.py")
 
     # 1) Whitespace in \input {foo} / \include {bar} expansion
     (tmp_path / "sec").mkdir()
@@ -656,7 +661,7 @@ def test_r1_layout_audit_whitespace_input_and_midpaper_limitations(tmp_path: Pat
 # Part 4: Astra R2 Fix Regression Tests (Dual Positive + Negative)
 # ---------------------------------------------------------------------------
 def test_r2_pdf_visual_readability_expansion_macro_containment_and_cycles(tmp_path: Path) -> None:
-    pvr = _load("pdf_visual_readability", FIG_SCRIPTS / "pdf_visual_readability.py")
+    pvr = _load("pdf_visual_readability", ROOT / "rds" / "doc" / "pdf_visual.py")
 
     paper = tmp_path / "paper"
     (paper / "sections").mkdir(parents=True)
@@ -712,7 +717,7 @@ def test_r2_pdf_visual_readability_expansion_macro_containment_and_cycles(tmp_pa
 
 
 def test_r2_pdf_visual_readability_eq_boundary_alignat_and_sign(tmp_path: Path) -> None:
-    pvr = _load("pdf_visual_readability", FIG_SCRIPTS / "pdf_visual_readability.py")
+    pvr = _load("pdf_visual_readability", ROOT / "rds" / "doc" / "pdf_visual.py")
 
     (tmp_path / "figures").mkdir()
     (tmp_path / "main.tex").write_text(
@@ -768,7 +773,7 @@ def test_r2_pdf_visual_readability_eq_boundary_alignat_and_sign(tmp_path: Path) 
 
 
 def test_r2_audit_figure_taste_hyphen_boundary_and_area_ratio(tmp_path: Path) -> None:
-    aft = _load("audit_figure_taste", FIG_SCRIPTS / "audit_figure_taste.py")
+    aft = _load("audit_figure_taste", ROOT / "rds" / "doc" / "fig_audit.py")
 
     figs, scripts = tmp_path / "figures", tmp_path / "scripts"
     figs.mkdir(); scripts.mkdir()
@@ -808,7 +813,7 @@ def test_r2_audit_figure_taste_hyphen_boundary_and_area_ratio(tmp_path: Path) ->
 
 
 def test_r2_layout_audit_relpath_pdf_fallback_unnum_conclusion_and_containment(tmp_path: Path) -> None:
-    la = _load("layout_audit", LATEX_SCRIPTS / "layout_audit.py")
+    la = _load("layout_audit", ROOT / "rds" / "doc" / "layout.py")
 
     # 1) M-R2-04 + M-R2-15: paper-relative POSIX paths (distinguishing identical basenames) + root containment & .tex suffix
     paper = tmp_path / "paper"
@@ -909,11 +914,12 @@ def test_r2_layout_audit_relpath_pdf_fallback_unnum_conclusion_and_containment(t
 
 
 def test_r2_compose_hybrid_prefix_id_boundary_collision_free() -> None:
-    chf = _load("compose_hybrid_figure", FIG_SCRIPTS / "compose_hybrid_figure.py")
+    chf = _load("compose_hybrid_figure", ROOT / "rds" / "doc" / "fig_render.py")
     def _ns(prefix: str, old_id: str) -> tuple[str, str]:
         svg = f'<defs><clipPath id="{old_id}"><rect width="4" height="4"/></clipPath></defs><g clip-path="url(#{old_id})"/>'
         out = chf._namespace_svg_ids(svg, prefix)
-        new_id = next(iter(chf._ID_DECL_RE.findall(out)))
+        m = next(iter(chf._ID_DECL_ANY_RE.findall(out)))
+        new_id = m[0] or m[1] if isinstance(m, tuple) else m
         assert f'url(#{new_id})' in out
         return new_id, out
 
@@ -934,8 +940,8 @@ def test_r2_compose_hybrid_prefix_id_boundary_collision_free() -> None:
 
 def test_r3_exact_stem_ranking_direct_tex_pdf_and_nested_input_precedence(tmp_path: Path) -> None:
     """H-R3-06 + M-R2-06: layout_audit & pdf_visual_readability rank exact stems ahead of main_*, honor gate pdf on direct .tex, and prefer rp.parent."""
-    la = _load("layout_audit", LATEX_SCRIPTS / "layout_audit.py")
-    pvr = _load("pdf_visual_readability", FIG_SCRIPTS / "pdf_visual_readability.py")
+    la = _load("layout_audit", ROOT / "rds" / "doc" / "layout.py")
+    pvr = _load("pdf_visual_readability", ROOT / "rds" / "doc" / "pdf_visual.py")
 
     # 1) H-R3-06: paper.tex beats main_old.tex in BOTH layout_audit and pdf_visual_readability (no config and empty {})
     rk = tmp_path / "r3_rank"

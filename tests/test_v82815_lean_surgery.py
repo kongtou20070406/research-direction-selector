@@ -12,13 +12,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 SKILLS = ROOT / "skills"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import rds_cli  # noqa: E402
-import rds_status  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402
 import skill_router  # noqa: E402
 
 # Immutable pre-surgery `main` (9f406d6) UTF-8 byte baselines per skill.

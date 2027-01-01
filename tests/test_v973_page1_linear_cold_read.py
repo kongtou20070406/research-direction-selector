@@ -8,15 +8,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import paper_narrative_checks as pnc  # noqa: E402
-import rds_paper_behavior  # noqa: E402
-import rds_paper_front_read as rpfr  # noqa: E402
-import rds_paper_reader  # noqa: E402
-import review_panel  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import audit_behavior as rds_paper_behavior  # noqa: E402
+from rds.doc import review_prefix as rpfr  # noqa: E402
+from rds.doc import review_readers as rds_paper_reader  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
 
 
 def _mock_proc(cmd: list[str], obj: dict) -> subprocess.CompletedProcess[str]:

@@ -1,17 +1,18 @@
 # RDS `pi` Multi-Agent Pack (`extras/pi/`)
 
-Multi-agent orchestration built on top of [`@earendil-works/pi-coding-agent`](https://github.com/earendil-works/pi):
+Multi-agent dispatch and orchestration built on [`@earendil-works/pi-coding-agent`](https://github.com/earendil-works/pi):
 
 1. **Interactive `pi` native subagents (`extensions/subagent/` + `agents/*.md`)**:
-   - Bounded `subagent` tool (`single`, `parallel`, `chain` with `{previous}`)
-   - Hard per-subagent wall-clock timeout (`timeoutSec`, default 180s, max 600s)
-   - Strict per-role isolation (`tools`, `noMcp`, `noSkills`, `noContextFiles`) and compact gist return (`<= 24 KB`/task)
-   - Windows-safe subprocess spawning (`stdio: ["ignore", "pipe", "pipe"]`, `shell: false`)
-2. **User-triggered RLM Coroutine & Multi-Harness Swarm orchestration (`rds swarm` / `rds swarm mcp` / `extensions/swarm/`)**:
-   - Explicitly user-triggered RLM recursive tree (`call`), coroutine `spawn -> suspend -> resume` (persisting native `harness_session_id` at 0 idle tokens), point-to-point `a2a` with lossless `context_refs`, bounded `verify_cmd` auto-rework + automatic `tombstones` pruning, backed by SQLite WAL (`.gate_cache/pi_swarm/swarm.db`).
-   - Pluggable multi-harness driver (`scripts/rds_harness.py`): supports `--harness auto|pi|codex|claude|gemini` with role-affinity + quota-aware routing and `rds ops probe-harnesses` / `rds swarm harnesses`.
-   - Workspace modes: `inherit` (read-only), `share` (shared worktree), and `branch` (per-worker Git worktree + `.rds-swarm/parents/<name>.patch` + archive zip cleanup).
-   - Cross-agent MCP support via `rds swarm mcp` (`rds-swarm`, 16 `swarm_*` tools).
+   - Bounded `subagent` tool (`single`, `parallel`, `chain` with `{previous}`).
+   - Per-task wall-clock timeout (`timeoutSec`, default 180s, max 600s), `--offline --no-themes` startup, and `--no-mcp` isolation by default (`noMcp: false` opts in).
+   - Supports frontmatter fields `tools`, `model`, `thinking`, `timeoutSec`, `noMcp`, `noSkills`, `noContextFiles`, compact gist return (`<= 24 KB`/task), and Windows-safe spawning (`shell: false`, `windowsHide: true`).
+2. **Multi-harness orchestration (`rds swarm` / `rds ask` / `rds swarm mcp` / `extensions/swarm/`)**:
+   - Decouples capability tier (`bulk-free | workhorse | flagship | redteam`) from harness transport (`rds/compute/harness.py`, `rds/compute/harness_route.py`).
+   - Supports `--harness auto|pi|agy|codex|claude|gemini|<custom>` (plus declarative `~/.rds/harnesses.json` for ACP, CLI-JSONL, and OpenAI-compatible backends).
+   - `pi` is a first-class harness for both free/bulk models and configured OpenAI/Codex workhorse/flagship models with automatic 429/401 failover to `codex`. Gemini models stay strictly on official `agy` or `gemini` CLIs (never unofficial bridges on `pi`).
+   - Coroutine `spawn -> suspend -> resume` (persisting native `harness_session_id` at 0 idle tokens), recursive `call`, point-to-point `a2a` with lossless `context_refs`, bounded `verify_cmd` auto-rework, automatic tier escalation, and SQLite WAL tombstones.
+   - Workspace modes: `inherit` (read-only), `share` (shared worktree), and `branch` (per-worker Git worktree + `.rds-swarm/parents/<name>.patch`).
+   - MCP exposure via `rds swarm mcp` (default 4-tool slim mode or `--profile full` 17-tool mode).
 
 ## Install into `~/.pi/agent/`
 
@@ -19,11 +20,13 @@ Multi-agent orchestration built on top of [`@earendil-works/pi-coding-agent`](ht
 rds swarm install-pi
 ```
 
-## Swarm Workflow Example (Explore -> Prune Tombstone -> Wave-2 Expand)
+## Workflow Example
 
 ```bash
+rds ops probe-harnesses
+rds ask --tier bulk-free --write src/module.py --protect tests/ --verify "pytest -q" --auto-escalate "Implement change"
 rds swarm init --title "Hypothesis Hunt" --project-root . --workspace-mode branch --verify-cmd "pytest -q"
-rds swarm add <swarm_id> --name hunt --n 2 --task "Probe hypothesis A" --task "Probe hypothesis B" --write
+rds swarm add <swarm_id> --name hunt --n 2 --harness auto --task "Probe hypothesis A" --task "Probe hypothesis B" --write
 rds swarm status <swarm_id>
 rds swarm prune <swarm_id> --worker hunt-2 --reason "Shortcut fails OOD" --evidence "val_r2=0.11" --cleanup
 rds swarm expand <swarm_id> --from hunt --name wave2 --brief "Build on hunt without repeating pruned shortcuts" --write

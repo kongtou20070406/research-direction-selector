@@ -11,16 +11,18 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import dispatch_gpt  # noqa: E402
-import rds_freshness  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_swarm  # noqa: E402
-import rds_swarm_runtime as rt  # noqa: E402
-import rds_swarm_store as store  # noqa: E402
+from rds.kernel import status as rds_freshness  # noqa: E402  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
+from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
+from rds.compute import swarm_runner as rt  # noqa: E402  # noqa: E402
+from rds.compute import swarm_store as store  # noqa: E402  # noqa: E402
 
 
 def _make_vault_and_proj(tmp_path: Path, *, status_newer_than_subkb: bool) -> tuple[Path, dict]:
@@ -88,7 +90,7 @@ def test_dispatch_pi_timeout_logs_pi_transport_and_injects_posix_null_guard(tmp_
     monkeypatch.setenv("RDS_QUOTA_CACHE_DIR", str(cache_dir))
     monkeypatch.setenv("RDS_PI_BIN", str(fake_pi))
     monkeypatch.setattr(rds_profile, "detect_provider_backend", lambda: "magpie")
-    monkeypatch.setattr(rds_profile, "_has_pi_cli", lambda **kw: True)
+    monkeypatch.setattr(__import__("rds.compute.exec", fromlist=["*"]), "_has_pi_cli", lambda **kw: True)
     monkeypatch.setattr(rds_profile, "pi_executable", lambda: [str(fake_pi)])
 
     captured_prompts: list[str] = []
@@ -97,7 +99,7 @@ def test_dispatch_pi_timeout_logs_pi_transport_and_injects_posix_null_guard(tmp_
         captured_prompts.append(prompt)
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
 
-    monkeypatch.setattr(rds_profile, "run_agent_exec", _timeout_exec)
+    monkeypatch.setattr(__import__("rds.compute.exec", fromlist=["*"]), "run_agent_exec", _timeout_exec)
     res = dispatch_gpt.dispatch_worker(
         repo=repo,
         task_id="t-ro",
@@ -261,7 +263,7 @@ def test_probe_proofline_module_fails_closed_when_lazy_native_export_broken() ->
     ops_dir = ROOT / "extras" / "ops"
     if str(ops_dir) not in sys.path:
         sys.path.insert(0, str(ops_dir))
-    import ops_common  # noqa: E402
+    from rds.compute import hardware as ops_common  # noqa: E402  # noqa: E402
 
     class _StaleNativeMod:
         GPU_PRESETS = {"A100": {}}

@@ -190,14 +190,15 @@ async function runSingleAgent(
 		10,
 		Math.min(MAX_TIMEOUT_SEC, timeoutSecOverride ?? agent.timeoutSec ?? DEFAULT_TIMEOUT_SEC),
 	);
-	const args: string[] = ["--mode", "json", "-p", "--no-session"];
+	const args: string[] = ["--mode", "json", "-p", "--no-session", "--offline", "--no-themes"];
 	const inheritsDispatchConfig = !agent.model;
 	const model = agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
-	if (inheritsDispatchConfig && dispatchDefaults.thinkingLevel) {
-		args.push("--thinking", dispatchDefaults.thinkingLevel);
+	const thinking = agent.thinking ?? (inheritsDispatchConfig ? dispatchDefaults.thinkingLevel : undefined);
+	if (thinking) {
+		args.push("--thinking", thinking);
 	}
-	if (agent.noMcp) args.push("--no-mcp");
+	if (agent.noMcp !== false) args.push("--no-mcp");
 	if (agent.noSkills) args.push("--no-skills");
 	if (agent.noContextFiles) args.push("--no-context-files");
 	if (agent.tools && agent.tools.length > 0) {
@@ -248,6 +249,7 @@ async function runSingleAgent(
 			const proc = spawn(invocation.command, invocation.args, {
 				cwd: cwd ?? defaultCwd,
 				shell: false,
+				windowsHide: true,
 				stdio: [useStdin ? "pipe" : "ignore", "pipe", "pipe"],
 			});
 			if (useStdin && proc.stdin) {

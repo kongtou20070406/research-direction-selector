@@ -8,13 +8,15 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (str(ROOT / "extras" / "ops"), str(ROOT / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import rds_status  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
 import research_hub  # noqa: E402
-import research_hub_md  # noqa: E402
+from extras.ops.hub import markdown as research_hub_md  # noqa: E402  # noqa: E402
 
 
 def _make_sample_vault(tmp_path: Path) -> tuple[Path, Path, Path]:

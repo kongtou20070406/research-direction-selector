@@ -18,6 +18,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 for sub in (
     REPO_ROOT,
     REPO_ROOT / "scripts",
@@ -29,8 +31,8 @@ for sub in (
 
 import program  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_compute_fleet as cf  # noqa: E402
-import review_panel  # noqa: E402
+from rds.compute import fleet as cf  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
 
 
 def test_paper_contribution_amplification_triage_and_dilution_guard() -> None:

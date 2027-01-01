@@ -21,25 +21,13 @@ from hypothesis import configuration as _hc, given, settings, strategies as st  
 _hc.set_hypothesis_home_dir(Path(_TEST_HYP_TMP.name))
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 _PROP_SETTINGS = settings(max_examples=50, derandomize=True, database=None, deadline=None)
 
-
-def _load(rel: str, name: str):
-    path = ROOT / rel
-    parent = str(path.parent)
-    if parent not in sys.path:
-        sys.path.insert(0, parent)
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-qr = _load("scripts/quota_router.py", "v712_quota_router")
-rds_profile = _load("scripts/rds_profile.py", "v712_rds_profile")
-rds_cli = _load("scripts/rds_cli.py", "v712_rds_cli")
+from rds.compute import quota as qr  # noqa: E402
+from rds.kernel import cli as rds_cli  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
 
 _NOW = dt.datetime(2026, 12, 7, 13, 30, 0, tzinfo=dt.timezone.utc)
 
@@ -197,7 +185,7 @@ def test_run_agent_exec_automatic_429_failover_and_cooldown(tmp_path, monkeypatc
 
     out_file = tmp_path / "out.md"
     base_cmd = ["codex", "exec", "-m", "cursor/model-code", "-o", str(out_file), "-"]
-    proc = rds_profile.run_agent_exec(
+    proc = __import__("rds.compute.exec", fromlist=["run_agent_exec"]).run_agent_exec(
         base_cmd,
         prompt="hello",
         cwd=tmp_path,

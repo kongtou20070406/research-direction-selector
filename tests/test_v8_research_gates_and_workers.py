@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (str(ROOT / "skills" / "research-gate" / "scripts"), str(ROOT / "scripts"), str(ROOT / "extras" / "ops")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -22,9 +24,9 @@ import formal_check  # noqa: E402
 import knowledge  # noqa: E402
 import program  # noqa: E402
 import rds_resources  # noqa: E402
-import rds_status  # noqa: E402
-import sessions  # noqa: E402
-import symbolic_checks  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402
+from rds.kernel import state as sessions  # noqa: E402
+from rds.solve import symbolic as symbolic_checks  # noqa: E402
 import torch_guard  # noqa: E402
 
 
@@ -111,10 +113,10 @@ def test_program_dag_handoff_tamper_shortcut_stall_and_knowledge(tmp_path):
     plan = tmp_path / "PLAN.json"
     plan.write_text(json.dumps({"files": ["results.json"]}), encoding="utf-8")
     frozen = tmp_path / "PLAN.frozen.json"
-    assert program.freeze_handoff(plan, frozen)["ok"] is True
-    assert program.verify_handoff(frozen)["ok"] is True
+    assert __import__('rds.solve.program_ops', fromlist=['freeze_handoff']).freeze_handoff(plan, frozen)["ok"] is True
+    assert __import__('rds.solve.program_ops', fromlist=['verify_handoff']).verify_handoff(frozen)["ok"] is True
     art.write_text('{"mse": 0.01}\n', encoding="utf-8")  # tamper!
-    assert program.verify_handoff(frozen)["ok"] is False
+    assert __import__('rds.solve.program_ops', fromlist=['verify_handoff']).verify_handoff(frozen)["ok"] is False
 
     # Tuning stall detection
     rows = [{"id": f"r{i}", "family": "ours", "metric": 0.800 + i * 0.0005} for i in range(4)]
@@ -322,7 +324,7 @@ def test_windows_vram_guard_fraction_and_static_ast_check(tmp_path):
 
     # Optional HoloCadence-1D cadence_audit stays strictly advisory even at high score (anti-Goodhart)
     sys.path.insert(0, str(ROOT / "skills" / "paper-write" / "scripts"))
-    import cadence_audit  # noqa: E402
+    from rds.doc import audit_prose as cadence_audit  # noqa: E402
 
     summ = cadence_audit.summarize_cadence_payload({
         "routed_ai_prob": 0.96,

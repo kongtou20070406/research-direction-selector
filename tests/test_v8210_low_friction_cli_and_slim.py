@@ -87,7 +87,7 @@ def test_v8210_core_slimming_and_layer_placement() -> None:
     assert not (REPO_ROOT / "extras" / "ops" / "proxy_probe.py").exists()
     budgets = {
         "scripts/rds_cli.py": 650,
-        "scripts/rds_profile.py": 780,
+        "rds/kernel/profile.py": 780,
         "extras/ops/research_hub.py": 880,
         "extras/ops/colab_hub.py": 900,
     }

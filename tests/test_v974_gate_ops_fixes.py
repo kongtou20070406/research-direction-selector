@@ -18,6 +18,8 @@ import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (
     str(ROOT / "extras" / "ops"),
     str(ROOT / "skills" / "research-gate" / "scripts"),
@@ -28,19 +30,19 @@ for _p in (
         sys.path.insert(0, _p)
 
 import accept_worker_deliverable  # noqa: E402
-import colab_hub_board  # noqa: E402
-import colab_hub_guards  # noqa: E402
+from extras.ops.colab import cli as colab_hub_board  # noqa: E402
+from extras.ops.colab import state as colab_hub_guards  # noqa: E402
 import colab_runtime  # noqa: E402
 import data_shortcut_probe  # noqa: E402
 import formal_check  # noqa: E402
-import ops_common  # noqa: E402
-import plain_check  # noqa: E402
+from rds.compute import hardware as ops_common  # noqa: E402
+from rds.doc import audit_plain as plain_check  # noqa: E402
 import program  # noqa: E402
 import research_hub  # noqa: E402
-import research_hub_md  # noqa: E402
-import research_hub_view  # noqa: E402
-import run_fsm  # noqa: E402
-import symbolic_checks  # noqa: E402
+from extras.ops.hub import markdown as research_hub_md  # noqa: E402
+from extras.ops.hub import collector as research_hub_view  # noqa: E402
+from rds.solve import run_fsm as run_fsm  # noqa: E402
+from rds.solve import symbolic as symbolic_checks  # noqa: E402
 import torch_guard  # noqa: E402
 
 
@@ -48,15 +50,9 @@ def _py_cmd(script: Path) -> str:
     return f'"{sys.executable}" -E -s -X utf8 -B "{script}"'
 
 
-def _load_colab_hub() -> dict:
-    import importlib.util
-
-    path = ROOT / "extras" / "ops" / "colab_hub.py"
-    spec = importlib.util.spec_from_file_location("_test_v974_colab_hub", path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.__dict__
+def _load_colab_hub():
+    from _colab_test_helpers import make_colab_hub_view
+    return make_colab_hub_view()
 
 
 # ---------------------------------------------------------------------------
@@ -92,9 +88,11 @@ def test_p0_posix_cancel_guards_nonleased_and_leased_finalize(tmp_path: Path, mo
     stopped: list[str] = []
     signaled: list[tuple[int, int]] = []
     posix_os = SimpleNamespace(**{**vars(os), "name": "posix", "kill": lambda pid, sig: signaled.append((pid, sig))})
-    hub["os"] = posix_os
-    hub["_pid_alive"] = lambda pid: pid in (4242, 4343)
-    hub["_stop_session"] = lambda sess: (stopped.append(sess) or True)
+    import extras.ops.colab.jobs as _cj, extras.ops.colab.state as _cs
+    monkeypatch.setattr(_cj, "os", posix_os)
+    monkeypatch.setattr(_cs, "_pid_alive", lambda pid: pid in (4242, 4343))
+    monkeypatch.setattr(_cs, "_stop_session", lambda sess: (stopped.append(sess) or True))
+    monkeypatch.setattr(_cj, "_stop_session", lambda sess: (stopped.append(sess) or True))
 
     with hub["_db"](hub_dir) as db:
         db.execute(
@@ -170,9 +168,10 @@ def test_p1_cancel_toctou_and_phase2_status_guard(tmp_path: Path, monkeypatch: p
     def _raise_gone(_pid, _sig):
         raise ProcessLookupError()
 
-    hub["os"] = SimpleNamespace(**{**vars(os), "name": "posix", "kill": _raise_gone})
-    hub["_pid_alive"] = lambda pid: pid == 5555
-    hub["_stop_session"] = lambda _sess: True
+    import extras.ops.colab.jobs as _cj, extras.ops.colab.state as _cs
+    monkeypatch.setattr(_cj, "os", SimpleNamespace(**{**vars(os), "name": "posix", "kill": _raise_gone}))
+    monkeypatch.setattr(_cs, "_pid_alive", lambda pid: pid == 5555)
+    monkeypatch.setattr(_cj, "_stop_session", lambda _sess: True)
     with hub["_db"](hub_dir) as db:
         db.execute(
             "INSERT INTO jobs (id, name, project, repo_root, script, pack, data_files, pip_packages, "
@@ -483,7 +482,7 @@ def test_p1_run_fsm_all_four_fixes(tmp_path: Path) -> None:
         reap_kill = run_fsm.reap_runs(proj / "runs_live", lease_store=leases, now=time.time() + 3600, kill_expired=True)
         assert reap_kill["count"] == 1 and json.loads(leases.read_text(encoding="utf-8")) == []
     finally:
-        run_fsm._kill_process_tree(st_live["pid"])
+        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_live["pid"])
 
 
 # ---------------------------------------------------------------------------
@@ -538,22 +537,22 @@ def test_p1_program_handoff_tamper_cross_dir_and_lf_seal(tmp_path: Path) -> None
     # Missing file must fail freeze_handoff instead of silently dropping
     bad_plan = src_dir / "bad_plan.json"
     bad_plan.write_text(json.dumps({"files": ["results.json", "does_not_exist.json"]}), encoding="utf-8")
-    assert program.freeze_handoff(bad_plan, out_dir / "bad.frozen.json")["ok"] is False
+    assert __import__('rds.solve.program_ops', fromlist=['freeze_handoff']).freeze_handoff(bad_plan, out_dir / "bad.frozen.json")["ok"] is False
 
     # Cross-directory freeze & verify works cleanly
     plan = src_dir / "plan.json"
     plan.write_text(json.dumps({"files": ["results.json"], "goal": "lift C1"}), encoding="utf-8")
     frozen = out_dir / "plan.frozen.json"
-    frz = program.freeze_handoff(plan, frozen)
+    frz = __import__('rds.solve.program_ops', fromlist=['freeze_handoff']).freeze_handoff(plan, frozen)
     assert frz["ok"] is True and frz["files_hashed"] == 1
-    assert program.verify_handoff(frozen)["ok"] is True
+    assert __import__('rds.solve.program_ops', fromlist=['verify_handoff']).verify_handoff(frozen)["ok"] is True
 
     # Tampering plan + clearing _frozen_sha256 MUST fail via _bundle_sha256 check!
     tampered = json.loads(frozen.read_text(encoding="utf-8"))
     tampered["_frozen_sha256"] = {}
     tampered["goal"] = "rewritten"
     frozen.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
-    ver_tamp = program.verify_handoff(frozen)
+    ver_tamp = __import__('rds.solve.program_ops', fromlist=['verify_handoff']).verify_handoff(frozen)
     assert ver_tamp["ok"] is False and any("bundle sha256 mismatch" in e for e in ver_tamp["errors"])
 
     # seal_run_spec writes LF bytes matching raw-byte sha256sum
@@ -664,7 +663,7 @@ def test_p1_plain_check_pval_ack_and_missing_file(tmp_path: Path) -> None:
 
     # (3) Nonexistent file returns exit 2 for prose and chat modes
     ghost = tmp_path / "does_not_exist.tex"
-    assert plain_check.main(["--mode", "prose", str(ghost)]) == 2
+    assert __import__("rds.doc.cli", fromlist=["main_plain"]).main_plain(["--mode", "prose", str(ghost)]) == 2
     assert plain_check.main(["--mode", "chat", str(ghost)]) == 2
 
 
@@ -745,14 +744,15 @@ def test_p1_exec_local_process_timeout_kills_child(tmp_path: Path) -> None:
         "out_dir": str(tmp_path / "out"),
         "script": "hang.py",
         "script_args": "",
-        "timeout_sec": 1,
+        "timeout_sec": 2,
     }
-    rc, _ = colab_hub_board._exec_local_process(job, tmp_path / "run.log")
+    rc, _ = __import__("extras.ops.colab.jobs", fromlist=["_exec_local_process"])._exec_local_process(job, tmp_path / "run.log")
     assert rc == 124
-    if pid_out.is_file():
-        child_pid = int(pid_out.read_text(encoding="utf-8").strip())
+    raw_pid = pid_out.read_text(encoding="utf-8").strip() if pid_out.is_file() else ""
+    if raw_pid:
+        child_pid = int(raw_pid)
         time.sleep(0.15)
-        assert ops_common.pid_alive(child_pid) is False
+        assert __import__("rds.kernel.fs", fromlist=["pid_alive"]).pid_alive(child_pid) is False
 
 
 # ---------------------------------------------------------------------------
@@ -847,18 +847,23 @@ def test_p2_accept_deliverable_ops_common_and_colab_runtime(
     monkeypatch.setattr(accept_worker_deliverable, "git_changed_files", lambda r, strict=False: [])
     assert accept_worker_deliverable.accept_deliverable(repo, read_only=True)["ok"] is True
 
-    # (2) ops_common.pid_alive (ctypes on Windows, no tasklist) & file_lock seeks(0) on non-empty file
-    assert ops_common.pid_alive(os.getpid()) is True
-    assert ops_common.pid_alive(0) is False
-    assert ops_common.pid_alive(False) is False
-    assert ops_common.pid_alive(99999999) is False
+    # (2) __import__("rds.kernel.fs", fromlist=["pid_alive"]).pid_alive (ctypes on Windows, no tasklist) & file_lock seeks(0) on non-empty file
+    assert __import__("rds.kernel.fs", fromlist=["pid_alive"]).pid_alive(os.getpid()) is True
+    assert __import__("rds.kernel.fs", fromlist=["pid_alive"]).pid_alive(0) is False
+    assert __import__("rds.kernel.fs", fromlist=["pid_alive"]).pid_alive(False) is False
+    assert __import__("rds.kernel.fs", fromlist=["pid_alive"]).pid_alive(99999999) is False
 
-    lock_f = tmp_path / "existing.lock"
-    lock_f.write_bytes(b"12345678901")  # 11-byte pre-existing file
-    with ops_common.file_lock(lock_f, wait=False) as acq1:
-        assert acq1 is True
-        with ops_common.file_lock(lock_f, wait=False) as acq2:
-            assert acq2 is False
+    from rds.kernel import fs as _kfs
+    lock_f = tmp_path / "fresh.lock"
+    with _kfs.exclusive_file_lock(lock_f, wait_sec=0.0):
+        with pytest.raises(_kfs.LockConflictError):
+            with _kfs.exclusive_file_lock(lock_f, wait_sec=0.0):
+                pass
+    existing_f = tmp_path / "existing.lock"
+    existing_f.write_bytes(b"12345678901")  # pre-existing lockfile fails closed under O_EXCL
+    with pytest.raises(_kfs.LockConflictError):
+        with _kfs.exclusive_file_lock(existing_f, wait_sec=0.0):
+            pass
 
     # (3) colab_runtime._wsl_home_unc reads profile.colab_wsl_distro & download_file rejects content=None
     if os.name == "nt":

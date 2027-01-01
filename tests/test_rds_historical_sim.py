@@ -7,16 +7,18 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import rds_cli  # noqa: E402
-import rds_historical_sim as sim  # noqa: E402
+from rds.solve import sim as sim  # noqa: E402
 import rds_resources as rres  # noqa: E402
-import rds_session_pins as rsp  # noqa: E402
-import rds_supervisor as rsv  # noqa: E402
-import rds_toolkits as rtk  # noqa: E402
+from rds.kernel import state as rsp  # noqa: E402
+from rds.solve import supervisor as rsv  # noqa: E402
+from rds.kernel import workspace as rtk  # noqa: E402
 
 
 def test_full_longitudinal_historical_simulation_meets_all_user_need_slos() -> None:
@@ -74,7 +76,7 @@ def test_rds_ops_sim_pin_decide_and_gpu_pause_cli_entrypoints(tmp_path: Path, ca
     p_out = json.loads(capsys.readouterr().out)
     assert rc_p == 0 and p_out["paused"] is True and p_out["reason"] == "gaming"
     assert rres.get_local_gpu_pause()["paused"] is True
-    import rds_compute_fleet as rcf
+    from rds.compute import fleet as rcf
     fake_fleet = [{"name": "local", "reachable": True, "dedicated": False, "cpu_logical": 16, "ram_total_gb": 64.0, "ram_avail_gb": 48.0, "guard": {"min_free_vram_gb": 4.0, "vram_fraction": 0.75}, "gpus": [{"index": 0, "name": "RTX 5090", "total_vram_gb": 32.0, "free_vram_gb": 30.0, "used_vram_gb": 0.5, "util_pct": 2.0, "active_apps": []}]}]
     pf_paused = rcf.preflight_compute(min_vram_gb=8.0, gpus_needed=1, reserve=False, fleet_override=fake_fleet, lease_path=tmp_path / "leases.json")
     assert pf_paused["ok"] is False and any("paused for desktop/gaming" in c for c in pf_paused["conflicts"])
@@ -84,7 +86,7 @@ def test_rds_ops_sim_pin_decide_and_gpu_pause_cli_entrypoints(tmp_path: Path, ca
 
 
 def test_causal_prefix_reading_engine_front2_and_all_sections(tmp_path: Path) -> None:
-    import rds_causal_prefix as rcp
+    from rds.doc import audit_prefix as rcp
 
     jumbo_items = "\n".join(f"\\item Subclaim {i} holds." for i in range(5))
     tex = (
@@ -140,7 +142,8 @@ def test_causal_prefix_reading_engine_front2_and_all_sections(tmp_path: Path) ->
         assert "WAVE2_ONLY_SECRET" not in pkt_txt
         return {"ok": True, "reply": f"可读性裁决：8.5/10\nmodel={model} clean atomic flow."}
 
-    res = rcp.run_causal_masked_audit(
+    from rds.doc import review_prefix as _rprefix
+    res = _rprefix.run_causal_masked_audit(
         pdir, out_dir=tmp_path / "out_w1", waves="wave1", exemplar=exemplar_md,
         dual_family=True, dispatch_fn=_fake_dispatch,
     )

@@ -20,29 +20,29 @@ for _p in (SCRIPTS, PW_SCRIPTS, FC_SCRIPTS, LT_SCRIPTS):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import audit_figure_taste  # noqa: E402
-import compose_hybrid_figure  # noqa: E402
-import latex_text  # noqa: E402
-import layout_audit  # noqa: E402
-import manuscript_formal  # noqa: E402
-import paper_gate  # noqa: E402
-import paper_narrative_checks  # noqa: E402
-import pdf_visual_readability  # noqa: E402
-import polish_diff  # noqa: E402
-import process_leak  # noqa: E402
-import rds_issue_ledger  # noqa: E402
-import rds_issue_reconcile  # noqa: E402
-import rds_latex_lib  # noqa: E402
-import rds_paper_advisor  # noqa: E402
-import rds_paper_behavior  # noqa: E402
-import rds_paper_claims  # noqa: E402
-import rds_paper_front_read  # noqa: E402
-import rds_paper_reader  # noqa: E402
-import rds_revision_pdf  # noqa: E402
-import rds_stanford_review  # noqa: E402
-import review_bundle_lib  # noqa: E402
-import review_panel  # noqa: E402
-import verify_bib  # noqa: E402
+from rds.doc import fig_audit as audit_figure_taste  # noqa: E402
+from rds.doc import fig_render as compose_hybrid_figure  # noqa: E402
+from rds.doc import tex_parse as latex_text  # noqa: E402
+from rds.doc import layout as layout_audit  # noqa: E402
+from rds.doc import audit_claims as manuscript_formal  # noqa: E402
+from rds.doc import gate as paper_gate  # noqa: E402
+from rds.doc import audit_narrative as paper_narrative_checks  # noqa: E402
+from rds.doc import pdf_visual as pdf_visual_readability  # noqa: E402
+from rds.doc import audit_behavior as polish_diff  # noqa: E402
+from rds.doc import audit_prose as process_leak  # noqa: E402
+from rds.doc import ledger as rds_issue_ledger  # noqa: E402
+from rds.doc import ledger as rds_issue_reconcile  # noqa: E402
+from rds.doc import tex_parse as rds_latex_lib  # noqa: E402
+from rds.doc import review_advisor as rds_paper_advisor  # noqa: E402
+from rds.doc import audit_behavior as rds_paper_behavior  # noqa: E402
+from rds.doc import ledger as rds_paper_claims  # noqa: E402
+from rds.doc import audit_prefix as rds_paper_front_read  # noqa: E402
+from rds.doc import review_readers as rds_paper_reader  # noqa: E402
+from rds.doc import revision_pdf as rds_revision_pdf  # noqa: E402
+from rds.doc import review_panel as rds_stanford_review  # noqa: E402
+from rds.doc import review_core as review_bundle_lib  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
+from rds.doc import bib as verify_bib  # noqa: E402
 
 
 # 1. rds_paper_reader: pages/pages/ double-prefix + zero-lookahead + Implicit Clocks removal
@@ -705,7 +705,7 @@ def test_bundle_split_ignores_verbatim_section() -> None:
 
 # 19. rds_paper_advisor: canonical module import + preflight skip dirs
 def test_advisor_canonical_import_and_preflight_skip(tmp_path: Path) -> None:
-    import review_triage_lib
+    from rds.doc import review_triage as review_triage_lib
 
     assert rds_paper_advisor._load_pw("review_triage_lib") is review_triage_lib
 

@@ -7,14 +7,16 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import polish_diff  # noqa: E402
+from rds.doc import audit_behavior as polish_diff  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_paper_behavior  # noqa: E402
-import rds_stanford_review  # noqa: E402
+from rds.doc import audit_behavior as rds_paper_behavior  # noqa: E402
+from rds.doc import review_panel as rds_stanford_review  # noqa: E402
 
 
 def test_detect_deleted_sentences_positive_and_zero_fp_counterfactuals() -> None:

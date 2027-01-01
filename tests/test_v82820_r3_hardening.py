@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for sub in (
     ROOT / "scripts",
     ROOT / "skills" / "paper-write" / "scripts",
@@ -19,7 +21,7 @@ for sub in (
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
-import audit_figure_taste as aft  # noqa: E402
+from rds.doc import fig_audit as aft  # noqa: E402
 import rds_cli  # noqa: E402
 
 
@@ -39,7 +41,7 @@ def test_r3_figure_dir_scan_and_audit_json_out_collision_guards(tmp_path: Path, 
 
     # 1. Astra P1-5: `rds fig set figures --out figures/a.png` MUST reject with exit 2 and NOT clobber figures/a.png!
     with pytest.raises(SystemExit) as exc_dir:
-        aft.main([str(fdir), "--out", str(fa)])
+        __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fdir), "--out", str(fa)])
     assert exc_dir.value.code == 2 and fa.read_bytes() == orig_a_bytes
 
     # Hardlink sheet.png -> figures/a.png MUST also reject with exit 2!
@@ -50,7 +52,7 @@ def test_r3_figure_dir_scan_and_audit_json_out_collision_guards(tmp_path: Path, 
         hl_sheet = None
     if hl_sheet is not None:
         with pytest.raises(SystemExit) as exc_hl:
-            aft.main([str(fdir), "--out", str(hl_sheet)])
+            __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fdir), "--out", str(hl_sheet)])
         assert exc_hl.value.code == 2 and fa.read_bytes() == orig_a_bytes
 
     # Hardlinked figures/contact_sheet.png -> figures/a.png MUST reject with exit 2!
@@ -61,14 +63,14 @@ def test_r3_figure_dir_scan_and_audit_json_out_collision_guards(tmp_path: Path, 
         hl_cs = None
     if hl_cs is not None:
         with pytest.raises(SystemExit) as exc_cs:
-            aft.main([str(fdir), "--out", str(hl_cs)])
+            __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fdir), "--out", str(hl_cs)])
         assert exc_cs.value.code == 2 and fa.read_bytes() == orig_a_bytes
         hl_cs.unlink(missing_ok=True)
 
     # Standalone regenerable figures/contact_sheet.png STILL works cleanly!
     standalone_cs = fdir / "contact_sheet.png"
     Image.new("RGB", (100, 100), (255, 255, 255)).save(standalone_cs)
-    assert aft.main([str(fdir), "--out", str(standalone_cs), "--json"]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fdir), "--out", str(standalone_cs), "--json"]) == 0
     cs_out = json.loads(capsys.readouterr().out)
     assert cs_out["figure_count"] == 2 and cs_out["status"] == "CREATED" and cs_out["audit_performed"] is False
 
@@ -88,15 +90,15 @@ def test_r3_figure_dir_scan_and_audit_json_out_collision_guards(tmp_path: Path, 
     ):
         before = bad_json_out.read_bytes()
         with pytest.raises(SystemExit) as exc_jo:
-            aft.main([str(fa), *extra, "--json-out", str(bad_json_out)])
+            __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fa), *extra, "--json-out", str(bad_json_out)])
         assert exc_jo.value.code == 2 and bad_json_out.read_bytes() == before
 
     # 3. Option A: contact-sheet mode ALSO blocks `--out fig.pdf` and `--json-out fig.py` via shared _protected_paths, plus symlink destination rejection!
     with pytest.raises(SystemExit) as exc_cs_pdf:
-        aft.main([str(fa), "--out", str(sib_pdf)])
+        __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fa), "--out", str(sib_pdf)])
     assert exc_cs_pdf.value.code == 2 and sib_pdf.read_bytes() == b"%PDF-1.4\n"
     with pytest.raises(SystemExit) as exc_cs_py:
-        aft.main([str(fa), "--out", str(tmp_path / "safe_cs.png"), "--json-out", str(sib_py)])
+        __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fa), "--out", str(tmp_path / "safe_cs.png"), "--json-out", str(sib_py)])
     assert exc_cs_py.value.code == 2 and not (tmp_path / "safe_cs.png").exists()
 
     sym_dst = tmp_path / "sym_sheet.png"
@@ -108,7 +110,7 @@ def test_r3_figure_dir_scan_and_audit_json_out_collision_guards(tmp_path: Path, 
         with pytest.raises(ValueError):
             aft.build_contact_sheet([fa], sym_dst)
         with pytest.raises(SystemExit) as exc_sym:
-            aft.main([str(fa), "--out", str(sym_dst)])
+            __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fa), "--out", str(sym_dst)])
         assert exc_sym.value.code == 2
         sym_dst.unlink(missing_ok=True)
 
@@ -124,10 +126,10 @@ def test_r3_figure_dir_scan_and_audit_json_out_collision_guards(tmp_path: Path, 
         exp_png = None
     if exp_png is not None:
         with pytest.raises(SystemExit) as exc_dedup_pdf:
-            aft.main([str(fa), str(exp_png), "--out", str(exp_pdf)])
+            __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fa), str(exp_png), "--out", str(exp_pdf)])
         assert exc_dedup_pdf.value.code == 2 and exp_pdf.read_bytes() == b"%PDF-1.4\n"
         safe_dedup = tmp_path / "safe_dedup_sheet.png"
-        assert aft.main([str(fa), str(exp_png), "--out", str(safe_dedup), "--json"]) == 0
+        assert __import__('rds.doc.cli', fromlist=['main_fig']).main_fig([str(fa), str(exp_png), "--out", str(safe_dedup), "--json"]) == 0
         dedup_out = json.loads(capsys.readouterr().out)
         assert dedup_out["figure_count"] == 1 and safe_dedup.is_file()
     _ = capsys.readouterr()
@@ -135,9 +137,9 @@ def test_r3_figure_dir_scan_and_audit_json_out_collision_guards(tmp_path: Path, 
 
 def test_r3_history_schema_legacy_isolation_and_commit_invalidation(tmp_path: Path) -> None:
     import hashlib
-    import review_panel as rp
-    import review_rubric_lib as rrl
-    import review_triage_lib as rtl
+    from rds.doc import review_panel as rp
+    from rds.doc import review_rubrics as rrl
+    from rds.doc import review_triage as rtl
 
     def _ok_runner(cmd, **kw):
         reply = json.dumps({
@@ -313,8 +315,8 @@ def test_r3_history_schema_legacy_isolation_and_commit_invalidation(tmp_path: Pa
 
 
 def test_r3_latex_macro_input_neutral_and_recursive_single_tex_source(tmp_path: Path) -> None:
-    import latex_text as lt
-    import paper_gate as pg
+    from rds.doc import tex_parse as lt
+    from rds.doc import gate as pg
 
     # Astra P2-5: \newcommand{\t}[1]{\input{sections_zh/#1}} stays neutral (never misclassified as zh!)
     assert lt.classify_tex_role(Path("macros.tex"), "\\newcommand{\\t}[1]{\\input{sections_zh/#1}}\n") == "neutral"
@@ -329,11 +331,11 @@ def test_r3_latex_macro_input_neutral_and_recursive_single_tex_source(tmp_path: 
 
 
 def test_option_a_final_hardening_regressions(tmp_path: Path, capsys, monkeypatch) -> None:
-    import latex_text as lt
-    import paper_gate as pg
-    import review_panel as rp
-    import review_rubric_lib as rrl
-    import review_triage_lib as rtl
+    from rds.doc import tex_parse as lt
+    from rds.doc import gate as pg
+    from rds.doc import review_panel as rp
+    from rds.doc import review_rubrics as rrl
+    from rds.doc import review_triage as rtl
 
     def _ok_runner(cmd, **kw):
         reply = json.dumps({
@@ -477,10 +479,10 @@ def test_option_a_final_hardening_regressions(tmp_path: Path, capsys, monkeypatc
 
 
 def test_r5_micro_hardening_regressions(tmp_path: Path) -> None:
-    import latex_text as lt
-    import paper_gate as pg
-    import review_panel as rp
-    import review_triage_lib as rtl
+    from rds.doc import tex_parse as lt
+    from rds.doc import gate as pg
+    from rds.doc import review_panel as rp
+    from rds.doc import review_triage as rtl
 
     def _ok_runner(cmd, **kw):
         reply = json.dumps({
@@ -577,9 +579,9 @@ def test_r5_micro_hardening_regressions(tmp_path: Path) -> None:
 
 def test_r6_final_option1_micro_regressions(tmp_path: Path) -> None:
     import threading
-    import latex_text as lt
-    import review_panel as rp
-    import review_triage_lib as rtl
+    from rds.doc import tex_parse as lt
+    from rds.doc import review_panel as rp
+    from rds.doc import review_triage as rtl
 
     def _ok_runner(cmd, **kw):
         reply = json.dumps({

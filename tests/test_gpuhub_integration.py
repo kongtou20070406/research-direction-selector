@@ -8,12 +8,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = str(ROOT / "scripts")
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 
-import rds_compute_fleet as cf  # noqa: E402
-import rds_gpuhub  # noqa: E402
+from rds.compute import fleet as cf  # noqa: E402  # noqa: E402
+from rds.compute import fleet as rds_gpuhub  # noqa: E402  # noqa: E402
 
 
 def test_gpuhub_discovery_probe_and_fleet_preflight(tmp_path):

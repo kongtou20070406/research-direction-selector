@@ -36,7 +36,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 - **Context budgets:** `AGENTS.md <= 60` lines; every `skills/*/SKILL.md <= 60` lines (hard cap `80`); each skill's `triggers.json` `must_read <= 2` files and `<= 12 KB` (`12,288` UTF-8 bytes).
 - **Module size budget:** Python modules under `scripts/`, `skills/*/scripts/`, and `extras/` target `<= 600` lines and cap at `1,000` lines (`_LEGACY_LINE_CAP_ALLOWLIST` in `tests/test_doc_hygiene.py` stays at `0` entries).
 - **Skill aggregate LOC budget (one-way ratchet):** Combined LOC across `paper-write`, `paper-figure-craft`, `latex-typeset`, and `research-lead` (excl. `LICENSE`) is capped in CI (`check_skill_total_loc_budget`: combined `<= 14,450 LOC` + per-skill ceilings including `research-gate <= 6,800 LOC`; lower only, never raise).
-- **Single source of truth (zero copy-pasted parsers/regexes):** LaTeX layout -> `skills/latex-typeset/scripts/layout_audit.py`; workflow leaks -> `skills/paper-write/scripts/process_leak.py`; Lean bypasses -> `skills/research-gate/scripts/symbolic_checks.py`; Toast/GPU/Proofline helpers -> `extras/ops/ops_common.py`; Scientific Taste -> `skills/research-gate/references/scientific-taste.md` (`scripts/rds_taste.py`); Research Hub -> `extras/ops/research_hub.py` (`rds hub`).
+- **Single source of truth (zero copy-pasted parsers/regexes):** LaTeX layout -> `rds/doc/layout.py`; workflow leaks -> `rds/doc/audit_prose.py`; Lean bypasses -> `rds/solve/symbolic.py`; Toast/GPU/Proofline helpers -> `rds/compute/hardware.py` (`rds/compute/proofline.py`); Scientific Taste -> `skills/research-gate/references/scientific-taste.md` (`rds/memory/taste.py`); Research Hub -> `extras/ops/research_hub.py` (`rds hub`).
 
 ### Rule 3 — Formal Gates Over Word-Police, Positive Craft Over Bureaucracy
 - Teach positive craft with before/after examples; ban bureaucratic status-code theater and defensive patch stacks.
@@ -116,14 +116,14 @@ python scripts/check_routes.py --repo-only
 python scripts/sync_skills.py
 
 # 2. Proposition tree, formal checks, knowledge, data probes & unified local ops (`extras/ops/`)
-python skills/research-gate/scripts/program.py check path/to/program.json --root .
-python skills/research-gate/scripts/program.py split path/to/GOAL.md --out-dir scratch/split_goal
-python skills/research-gate/scripts/program.py seal-run --out-dir runs/exp1 --run-id exp1 --proposition P1 --pass-line "r2>=0.9" --falsify-line "r2<0.7"
-python skills/research-gate/scripts/program.py calibrate --met-pass-line true --no-causal-probe
-python skills/research-gate/scripts/program.py prior-art cards/001_example.md
+rds program check path/to/program.json --root .
+rds program split path/to/GOAL.md --out-dir scratch/split_goal
+rds program seal-run --out-dir runs/exp1 --run-id exp1 --proposition P1 --pass-line "r2>=0.9" --falsify-line "r2<0.7"
+rds program calibrate --met-pass-line true --no-causal-probe
+rds program prior-art cards/001_example.md
 python skills/research-gate/scripts/formal_check.py --mode solve --py-module src/reference/model.py --z3-check proofs/bounds.py --smoke-step-ms 12.0 --floor-step-ms 3.0 --est-total-min 30
 python scripts/rds_resources.py --json
-python skills/paper-write/scripts/cadence_audit.py path/to/paper.pdf --json
+rds cadence path/to/paper.pdf --json
 python scripts/doctor.py --project path/to/project --retro --no-tasks
 python extras/ops/research_hub.py --vault <notes_dir>
 python extras/ops/colab_hub.py submit --gpus LOCAL,H100,A100 --script train.py --out-dir runs/exp1
@@ -133,11 +133,10 @@ python skills/research-gate/scripts/knowledge.py search <notes_dir>/知识库/_�
 # 3. Worker dispatch, acceptance & SHA-256 handoff bundle
 python scripts/dispatch_gpt.py --repo . --task-id T1 --allow src/x.py --protect tests --prompt-file task.md --pytest-target tests --ledger ledger/worker_experience.jsonl
 python skills/research-gate/scripts/accept_worker_deliverable.py --repo-root . --allow src/reference
-python skills/research-gate/scripts/program.py freeze PLAN.json --out PLAN.frozen.json
+rds program freeze PLAN.json --out PLAN.frozen.json
 
 # 4. Manuscript tables, layout/PDF gate, formal/theory gate & review
-python skills/paper-write/scripts/manuscript_formal.py --results-to-tex RESULTS.json --out-tex tables/auto_t1.tex
-python skills/paper-write/scripts/paper_gate.py path/to/paper --fix --compile --layout-check --render-pages
-python skills/paper-write/scripts/manuscript_formal.py path/to/paper --no-sorry
-python skills/paper-write/scripts/review_panel.py path/to/paper --mode freeze --out-dir freeze/
+rds gate path/to/paper --fix --compile --layout-check --render-pages
+rds verify path/to/paper --no-sorry
+rds review path/to/paper --mode freeze --out-dir freeze/
 ```

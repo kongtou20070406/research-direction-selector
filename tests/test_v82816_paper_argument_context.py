@@ -6,12 +6,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 PW_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
 if str(PW_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(PW_SCRIPTS))
 
-import review_rubric_lib as rrl  # noqa: E402
-import section_brief as sb  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
+from rds.doc import review_readers as sb  # noqa: E402
 
 
 def test_writing_craft_and_method_story_guide_contracts() -> None:
@@ -56,10 +58,10 @@ def test_resnet_anchor_method_only_single_pass_rubric_and_line_budgets() -> None
 
     # 3. Modified Python modules strictly <= 1,000 lines
     for rel in (
-        "skills/paper-write/scripts/review_rubric_lib.py",
-        "skills/paper-write/scripts/section_brief.py",
-        "skills/paper-write/scripts/review_panel.py",
-        "skills/paper-write/scripts/review_triage_lib.py",
+        "rds/doc/review_rubrics.py",
+        "rds/doc/review_readers.py",
+        "rds/doc/review_panel.py",
+        "rds/doc/review_triage.py",
     ):
         n_lines = len((ROOT / rel).read_text(encoding="utf-8").splitlines())
         assert n_lines <= 1000, f"{rel} has {n_lines}L > 1000L"

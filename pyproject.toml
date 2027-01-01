@@ -54,7 +54,7 @@ dev = [
 ]
 
 [project.scripts]
-rds = "scripts.rds_cli:main"
+rds = "rds.kernel.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/kongtou20070406/research-direction-selector"
@@ -62,8 +62,13 @@ Repository = "https://github.com/kongtou20070406/research-direction-selector.git
 Issues = "https://github.com/kongtou20070406/research-direction-selector/issues"
 
 [tool.setuptools.packages.find]
+where = ["."]
 namespaces = true
-include = ["scripts*", "commands*"]
+include = ["scripts*", "commands*", "rds*"]
 
 [tool.setuptools.package-data]
 commands = ["*.md"]
+"rds" = ["*/data/*.json", "compute/assets/*"]
+"rds.doc" = ["data/*.json"]
+"rds.solve" = ["data/*.json"]
+"rds.compute" = ["assets/*"]

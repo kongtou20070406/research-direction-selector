@@ -9,14 +9,16 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import paper_narrative_checks as pnc  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_paper_theory_ml as rptm  # noqa: E402
-import review_panel as rp  # noqa: E402
+from rds.doc import audit_theory as rptm  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
 import skill_router  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 from test_plain_check_calibration import PRE_AI_ABSTRACTS  # noqa: E402
@@ -187,17 +189,17 @@ def test_colloquial_start_writing_triggers_and_charter_caps() -> None:
     assert tdh.check_skill_total_loc_budget(ROOT) == []
 
     for rel, cap in (
-        ("scripts/rds_paper_theory_ml.py", 1_000),
-        ("scripts/rds_cli_commands.py", 830),
-        ("skills/paper-write/scripts/paper_narrative_checks.py", 1_000),
-        ("skills/paper-write/scripts/review_panel_modes.py", 1_000),
+        ("rds/doc/audit_theory.py", 1_000),
+        ("rds/kernel/cli_ops.py", 830),
+        ("rds/doc/audit_narrative.py", 1_000),
+        ("rds/doc/review_modes.py", 1_000),
     ):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= cap, (rel, len(lines), cap)
 
     over = [
         (i + 1, len(ln))
-        for i, ln in enumerate((ROOT / "scripts" / "rds_paper_theory_ml.py").read_text(encoding="utf-8-sig").splitlines())
+        for i, ln in enumerate((ROOT / "rds" / "doc" / "audit_theory.py").read_text(encoding="utf-8-sig").splitlines())
         if len(ln) > 180
     ]
-    assert over == [], f"rds_paper_theory_ml.py lines >180c: {over}"
+    assert over == [], f"rds/doc/audit_theory.py lines >180c: {over}"

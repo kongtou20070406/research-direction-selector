@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 RG_SCRIPTS = ROOT / "skills" / "research-gate" / "scripts"
 PW_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
@@ -17,11 +19,11 @@ for _p in (str(SCRIPTS), str(RG_SCRIPTS), str(PW_SCRIPTS)):
         sys.path.insert(0, _p)
 
 import check_routes  # noqa: E402
-import experience_brief as eb  # noqa: E402
+from rds.memory import taste as eb  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_profile  # noqa: E402
-import review_panel as rp  # noqa: E402
-import sessions  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.kernel import state as sessions  # noqa: E402
 import skill_router as sr  # noqa: E402
 import torch_guard  # noqa: E402
 

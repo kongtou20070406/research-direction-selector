@@ -9,11 +9,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 RG_SCRIPTS = ROOT / "skills" / "research-gate" / "scripts"
 if str(RG_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(RG_SCRIPTS))
 
-import run_fsm  # noqa: E402
+from rds.solve import run_fsm as run_fsm  # noqa: E402  # noqa: E402
 
 
 def _make_project(tmp_path: Path) -> tuple[Path, Path]:
@@ -119,7 +121,7 @@ def test_cli_prints_missing_proofline_advisory_and_blocks_strict(tmp_path: Path)
     proj, ev = _make_project(tmp_path)
     base_args = [
         sys.executable, "-E", "-s", "-X", "utf8", "-B",
-        str(RG_SCRIPTS / "run_fsm.py"),
+        str(ROOT / "scripts" / "rds_cli.py"), "program", "run",
         "seal",
         str(proj / "runs" / "cli_warn"),
         "--repo-root", str(proj),
@@ -135,7 +137,7 @@ def test_cli_prints_missing_proofline_advisory_and_blocks_strict(tmp_path: Path)
     assert "ADVISORY [PROOFLINE_RATIO_MISSING]" in r_warn.stdout
 
     strict_args = [*base_args]
-    strict_args[8] = str(proj / "runs" / "cli_strict")
+    strict_args[10] = str(proj / "runs" / "cli_strict")
     strict_args.append("--strict")
     r_blk = subprocess.run(strict_args, capture_output=True, text=True)
     assert r_blk.returncode != 0

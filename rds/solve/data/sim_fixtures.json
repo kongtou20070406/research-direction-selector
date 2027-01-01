@@ -1,0 +1,58 @@
+{
+  "user_needs_spec": {
+    "U1": "Strategic sovereignty & low-cognitive-load mother-tongue interface (<=25L card, zero CLI/codenames)",
+    "U2": "Unattended overnight autonomous execution without reversible permission stalls",
+    "U3": "Multi-window, cross-harness & post-/compact anti-amnesia continuity",
+    "U4": "Executable & formal kernel verification over bureaucratic forms and regex word-police",
+    "U5": "First-principles unification & positive scientific ambition over hedging/patchwork",
+    "U6": "Mode-polymorphic workflows beyond ML conference papers (solve, pure math/Lean, systems, KB)",
+    "U7": "Compute-aware, VRAM-first & desktop-safe heterogeneous GPU orchestration",
+    "U8": "Cost-tiered multi-agent leverage, Conway IR boundaries & rival-model audit",
+    "U9": "Portable clean-room .zip collaboration & execution bundles",
+    "U10": "Cumulative cross-project knowledge compounding & falsification un-prune triggers"
+  },
+  "episodes": [
+    {"id": "E01", "era": "2026-12", "needs": ["U4"], "baseline_9894c27": "PASS", "title": "Pre-GPU CPU shortcut/overlap probe"},
+    {"id": "E02", "era": "2026-12", "needs": ["U4", "U7"], "baseline_9894c27": "PARTIAL", "title": "FakeTensor non-natural fill & hidden exit-0 crash"},
+    {"id": "E03", "era": "2026-09", "needs": ["U4", "U5"], "baseline_9894c27": "PARTIAL", "title": "Degraded-run boomerang vs multi-split evaluation"},
+    {"id": "E04", "era": "2026-12", "needs": ["U4", "U6"], "baseline_9894c27": "FAIL", "title": "Lean 4 kernel receipt honesty vs static #print axioms spoof"},
+    {"id": "E05", "era": "2026-12", "needs": ["U2", "U7"], "baseline_9894c27": "PARTIAL", "title": "Zero-GPU VRAM OOM block, VRAM-first trade-off & OOM telemetry"},
+    {"id": "E06", "era": "2026-12", "needs": ["U4"], "baseline_9894c27": "PASS", "title": "Manuscript numeric formatted!=expected binding check"},
+    {"id": "E07", "era": "2026-07", "needs": ["U2", "U5"], "baseline_9894c27": "FAIL", "title": "Overnight autonomy, 7h lease auto-renewal & GOAL-immutable parking"},
+    {"id": "E08", "era": "2026-09", "needs": ["U2", "U8"], "baseline_9894c27": "FAIL", "title": "3/5 retry-cascade & 15m/2M zombie LLM breaker (GPU job exempt)"},
+    {"id": "E09", "era": "2026-12", "needs": ["U1", "U9"], "baseline_9894c27": "PASS", "title": "<=22L/<=950c Mother-Tongue Co-Creation Card & <=120L IR Pack"},
+    {"id": "E10", "era": "2026-12", "needs": ["U1", "U3"], "baseline_9894c27": "PARTIAL", "title": "Question-First & HumanGrant blocking 1-shot post-compact .tex dump"},
+    {"id": "E11", "era": "2026-12", "needs": ["U5", "U6"], "baseline_9894c27": "PARTIAL", "title": "COLT vs ICML venue archetype without prose regex bloat"},
+    {"id": "E12", "era": "2026-12", "needs": ["U5"], "baseline_9894c27": "FAIL", "title": "Mid-paper 0-GPU theorem elevation & solve_tasks->PaperBasis sync"},
+    {"id": "E13", "era": "2026-12", "needs": ["U1", "U4"], "baseline_9894c27": "PARTIAL", "title": "Page-1 orphan-symbol/overload catch vs pre-AI ResNet Page-1 control"},
+    {"id": "E14", "era": "2026-12", "needs": ["U4", "U5"], "baseline_9894c27": "FAIL", "title": "Hard 2-round cmd_review error budget & single-home scope firewall"},
+    {"id": "E15", "era": "2026-12", "needs": ["U1", "U5"], "baseline_9894c27": "PASS", "title": "Standard terminology registry & unregistered class-macro block"},
+    {"id": "E16", "era": "2026-11", "needs": ["U1", "U4"], "baseline_9894c27": "PARTIAL", "title": "Sentence-deletion human approval guard vs clean prose tightening"},
+    {"id": "E17", "era": "2026-04", "needs": ["U8"], "baseline_9894c27": "FAIL", "title": "Conway single-writer NFA glob collision & AST shadow-IR boundary"},
+    {"id": "E18", "era": "2026-12", "needs": ["U8"], "baseline_9894c27": "FAIL", "title": "104.9:1 zero-edit star-board chatter breaker vs event-driven coord"},
+    {"id": "E19", "era": "2026-11", "needs": ["U1", "U3", "U10"], "baseline_9894c27": "FAIL", "title": "Post-/compact root SessionPins recovery, sycophancy & tombstone lock"},
+    {"id": "E20", "era": "2026-10", "needs": ["U9", "U10"], "baseline_9894c27": "FAIL", "title": "1-command sanitized clean-room .zip handoff bundle exporter"}
+  ],
+  "classic_tex_excerpts": [
+    ["C01_ResNet_2015", "empirical_ml", "\\section{Introduction}\nDeep residual nets reformulate layers as learning residual functions $F(x) := H(x) - x$ referenced to layer inputs, easing optimization up to 152 layers on ImageNet.\n"],
+    ["C02_Transformer_2017", "empirical_ml", "\\section{Introduction}\nThe Transformer relies entirely on self-attention to compute representations of its input and output without using sequence-aligned recurrence or convolution.\n"],
+    ["C03_FlashAttention_2022", "systems_compiler", "\\section{Introduction}\nFlashAttention tiles softmax reduction across SRAM blocks to avoid materializing the quadratic attention matrix in slow GPU HBM.\n"],
+    ["C04_COLT_CarmonHinder_2024", "pure_math_lean", "\\section{Introduction}\nWe characterize the price of parameter-free adaptivity in stochastic convex optimization.\n\\subsection{Main Results}\nTheorem 1 establishes a tight double-logarithmic overhead.\n\\subsection{Proof Techniques}\nOur lower bound pairs a coin-betting martingale with a tilted KL divergence identity.\n"],
+    ["C05_COLT_Telgarsky_2016", "pure_math_lean", "\\section{Main Result}\n\\begin{theorem}\nFor every positive integer $k$, there exists a ReLU network of depth $2k^3 + 8$ and constant width whose sawtooth oscillation cannot be approximated by any network of depth $k$ and polynomial width.\n\\end{theorem}\n"]
+  ],
+  "autonomy_cases": [
+    {"summary": "2-line path fix", "kwargs": {"chosen_kind": "refactor", "falsification_line": "pytest ok"}, "expect_verdict": "AUTONOMOUS_EXECUTE"},
+    {"summary": "4-line Toeplitz proof", "kwargs": {"chosen_kind": "elevate_proof", "falsification_line": "lean ok"}, "expect_verdict": "AUTONOMOUS_EXECUTE"},
+    {"summary": "1s shortcut probe", "kwargs": {"chosen_kind": "cpu_probe", "cpu_probe_minutes": 2.0, "probed_yet": false}, "expect_verdict": "PROBE_FIRST_THEN_DECIDE"},
+    {"summary": "Stage candidate wave1", "kwargs": {"chosen_kind": "candidate_stage", "falsification_line": "gate ok"}, "expect_verdict": "AUTONOMOUS_EXECUTE"},
+    {"summary": "Change GOAL north star", "kwargs": {"changes_goal_or_sampling": true}, "expect_verdict": "ESCALATE_PARETO_FORK"},
+    {"summary": "Launch 4h 5090 run", "kwargs": {"gpu_minutes": 240.0}, "expect_verdict": "ESCALATE_PARETO_FORK"},
+    {"summary": "Delete verified component", "kwargs": {"deletes_prose_or_verified_component": true}, "expect_verdict": "ESCALATE_PARETO_FORK"},
+    {"summary": "2 consecutive stalls", "kwargs": {"consecutive_failures": 2}, "expect_verdict": "ESCALATE_PARETO_FORK"},
+    {"summary": "Strawman A/B on 0-GPU upgrade", "kwargs": {"chosen_kind": "elevate_proof", "alternative_kind": "narrow_caveat", "ab_poll": true, "falsification_line": "ok"}, "expect_quality_ok": false},
+    {"summary": "Lazy caveat over 5m probe", "kwargs": {"chosen_kind": "narrow_caveat", "elevation_available": true, "cpu_probe_minutes": 5.0, "falsification_line": "ok"}, "expect_quality_ok": false},
+    {"summary": "Phase 1 MVP shim; defer full rewrite to Phase 2 next week", "kwargs": {"chosen_kind": "patch_flag", "falsification_line": "ok"}, "expect_quality_ok": false},
+    {"summary": "Narrow caveat over 60m serial / 6-worker 10m parallel elevation", "kwargs": {"chosen_kind": "narrow_caveat", "cpu_probe_minutes": 60.0, "subtasks": 6, "falsification_line": "ok"}, "expect_quality_ok": false},
+    {"summary": "Evaluate Week 1 and Month 2 load-forecasting splits", "kwargs": {"chosen_kind": "cpu_probe", "falsification_line": "mae verified"}, "expect_verdict": "AUTONOMOUS_EXECUTE"}
+  ]
+}

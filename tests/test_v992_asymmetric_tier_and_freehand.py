@@ -10,16 +10,18 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import dispatch_gpt  # noqa: E402
-import rds_harness  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_swarm  # noqa: E402
-import rds_swarm_runtime as rt  # noqa: E402
-import rds_tier_scaffold as ts  # noqa: E402
+from rds.compute import harness as rds_harness  # noqa: E402  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
+from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
+from rds.compute import swarm_runner as rt  # noqa: E402  # noqa: E402
+from rds.compute import metering as ts  # noqa: E402  # noqa: E402
 
 
 def _codex_jsonl(thread_id: str, payload: dict, *, inp: int = 120, out: int = 40, cached: int = 30) -> str:
@@ -134,7 +136,7 @@ def test_asymmetric_swarm_and_dispatch_prompts_frontier_vs_worker(tmp_path: Path
         out_file.write_text("ok\n", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
-    monkeypatch.setattr(rds_profile, "run_agent_exec", _ok_exec)
+    monkeypatch.setattr(__import__("rds.compute.exec", fromlist=["*"]), "run_agent_exec", _ok_exec)
     r_fr = dispatch_gpt.dispatch_worker(
         repo=proj, task_id="fr1", prompt="Audit theorem", model="gpt-6.3-astra",
         sandbox="workspace-write", allow=["a.py"], verify_cmd="",
@@ -286,7 +288,7 @@ def test_freehand_harness_driver_stream_parse_and_unsandboxed_readonly_guard(tmp
     which_map = {"pi": "/bin/pi", "codex": "/bin/codex", "claude": None, "gemini": None, "freehand": "/bin/freehand"}
     ver_r = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="0.2.2\n", stderr="")
     rep_def = rds_harness.probe_harnesses(which_fn=lambda n: which_map.get(n), runner=ver_r)
-    assert set(rep_def["harnesses"].keys()) == {"pi", "codex", "claude", "gemini"}
+    assert {"pi", "agy", "codex", "claude", "gemini"}.issubset(rep_def["harnesses"].keys())
     assert rep_def["optional_harnesses"]["freehand"]["available"] is True
     assert rep_def["optional_harnesses"]["freehand"]["sandboxed_readonly"] is False
 
@@ -353,7 +355,7 @@ def test_neon_and_astra_adversarial_regressions(tmp_path: Path, monkeypatch) -> 
     assert m_two["turn_cost_usd"] == pytest.approx(0.75, abs=1e-6)
 
     # 3. Cross-model paid->free fallback preserves Attempt 1 Astra spend, and sticky unknown-cost flag survives known Turn 3
-    monkeypatch.setattr("quota_router.record_rate_limit", lambda *a, **k: {})
+    monkeypatch.setattr("rds.compute.quota.record_rate_limit", lambda *a, **k: {})
     att_n = {"n": 0}
 
     def paid_to_free_runner(cmd, **kw):

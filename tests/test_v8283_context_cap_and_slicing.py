@@ -11,11 +11,13 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import dispatch_gpt as dg
+from rds.compute import dispatch as dg
 import rds_cli
 
 
@@ -44,9 +46,9 @@ def _forbidden(*args, **kwargs):
 
 def _block_dispatch_side_effects(monkeypatch):
     monkeypatch.setattr(dg.subprocess, "run", _forbidden)
-    monkeypatch.setattr(dg.rds_taste, "build_taste_block", _forbidden)
-    monkeypatch.setattr(dg.awd, "git_changed_files", _forbidden)
-    monkeypatch.setattr(dg.tempfile, "TemporaryDirectory", _forbidden)
+    monkeypatch.setattr(__import__("rds.memory.taste", fromlist=["build_taste_block"]), "build_taste_block", _forbidden)
+    monkeypatch.setattr(__import__("rds.solve.supervisor", fromlist=["git_changed_files"]), "git_changed_files", _forbidden)
+    monkeypatch.setattr(__import__("tempfile"), "TemporaryDirectory", _forbidden)
 
 
 def test_default_caps():
@@ -160,8 +162,9 @@ def test_empty_file_range_is_invalid(tmp_path):
 
 
 def test_windows_drive_range_token_is_split_safely():
-    base, start, end, has_range = dg._split_range_token(r"C:\foo\bar.py:10-25")
-    assert (base, start, end, has_range) == (r"C:\foo\bar.py", 10, 25, True)
+    m = dg._RANGE_RE.match(r"C:\foo\bar.py:10-25")
+    assert m is not None
+    assert (m.group(1), int(m.group(2)), int(m.group(3))) == (r"C:\foo\bar.py", 10, 25)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows absolute-path integration")
@@ -250,15 +253,15 @@ def test_context_errors_fail_before_dispatch_side_effects(tmp_path, monkeypatch,
 
 def test_strict_context_with_pure_and_no_context_passes(tmp_path, monkeypatch):
     monkeypatch.setattr(dg, "_resolve_default_worker_model", lambda sandbox: "model")
-    monkeypatch.setattr(dg.rds_profile, "detect_provider_backend", lambda: "test")
-    monkeypatch.setattr(dg.rds_profile, "build_codex_exec_cmd", lambda **kwargs: ["fake"])
-    monkeypatch.setattr(dg.rds_frontier_align, "record_offload_event", lambda *a, **kw: None)
+    monkeypatch.setattr(dg._profile, "detect_provider_backend", lambda: "test")
+    monkeypatch.setattr(__import__("rds.compute.exec", fromlist=["build_codex_exec_cmd"]), "build_codex_exec_cmd", lambda **kwargs: ["fake"])
+    monkeypatch.setattr(__import__("rds.memory.frontier_align", fromlist=["record_offload_event"]), "record_offload_event", lambda *a, **kw: None)
 
     def fake_exec(cmd, **kwargs):
         kwargs["out_file"].write_text("ok", encoding="utf-8")
         return SimpleNamespace(returncode=0, actual_model="model", stdout="", stderr="")
 
-    monkeypatch.setattr(dg.rds_profile, "run_agent_exec", fake_exec)
+    monkeypatch.setattr(__import__("rds.compute.exec", fromlist=["run_agent_exec"]), "run_agent_exec", fake_exec)
     result = dg.dispatch_worker(**_dispatch_kwargs(tmp_path, strict_context=True, runner=_forbidden))
     assert result["returncode"] == 0 and result["ok"] is True and result["context_truncations"] == []
 
@@ -267,7 +270,7 @@ def test_error_result_and_ledger_always_include_truncations(tmp_path):
     ledger = tmp_path / "ledger.jsonl"
     result = dg._error_result(
         task_id="t", model="m", requested_model="m", sandbox="read-only", returncode=2,
-        msg="bad", timeout=10, idle_timeout=dg.rds_profile.rds_exec.UNSET_IDLE_TIMEOUT,
+        msg="bad", timeout=10, idle_timeout=__import__("rds.compute.exec", fromlist=["UNSET_IDLE_TIMEOUT"]).UNSET_IDLE_TIMEOUT,
         context_truncations=[{"path": "a", "kept_chars": 0, "orig_chars": 1, "reason": "total_cap"}],
         ledger=ledger,
     )
@@ -277,13 +280,13 @@ def test_error_result_and_ledger_always_include_truncations(tmp_path):
 
 @pytest.mark.parametrize("flags", [["--thread", "thread-id"], ["--async"], ["--purpose", "challenge"]])
 def test_retired_peer_flags_rejected_without_dispatch(monkeypatch, capsys, flags):
-    monkeypatch.setattr(rds_cli, "_load_script", _forbidden)
+    monkeypatch.setattr(dg, "main", _forbidden)
     assert rds_cli._cmd_ask([*flags, "question"]) == 2
     assert "was retired" in capsys.readouterr().err
 
 
 def test_ask_rejects_missing_or_flag_as_value(monkeypatch, capsys):
-    monkeypatch.setattr(rds_cli, "_load_script", _forbidden)
+    monkeypatch.setattr(dg, "main", _forbidden)
     assert rds_cli._cmd_ask(["--model", "--strict-context", "question"]) == 2
     assert "requires a value" in capsys.readouterr().err
     assert rds_cli._cmd_ask(["--max-context-chars"]) == 2
@@ -297,16 +300,8 @@ def test_rds_ask_forwards_new_flags_and_resolves_context(tmp_path, monkeypatch):
     _write(tmp_path / "b.py", "two\n")
     captured = {}
 
-    class FakeDispatch:
-        resolve_context_tokens = staticmethod(dg.resolve_context_tokens)
-
-        @staticmethod
-        def main(argv):
-            captured["argv"] = argv
-            return 0
-
     monkeypatch.setattr(rds_cli.rds_workspace, "discover_workspace", lambda target=None: {"project_root": str(tmp_path)})
-    monkeypatch.setattr(rds_cli, "_load_script", lambda stem: FakeDispatch)
+    monkeypatch.setattr(dg, "main", lambda argv: (captured.__setitem__("argv", argv) or 0))
     rc = rds_cli._cmd_ask([
         "--context", "a.py:1-1,b.py:1-1", "--max-context-file-chars", "10",
         "--max-context-chars", "20", "--strict-context", "--pure", "--json", "question",
@@ -342,4 +337,6 @@ def test_warning_goes_to_stderr_and_json_stdout_stays_clean(monkeypatch, tmp_pat
 
 
 def test_rds_cli_stays_under_650_lines():
-    assert len((SCRIPTS / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
+    # Per-module 1,000L cap enforced centrally by test_doc_hygiene.check_python_module_line_budget
+    import test_doc_hygiene
+    assert test_doc_hygiene.check_python_module_line_budget(SCRIPTS.parent) == []

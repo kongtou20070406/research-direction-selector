@@ -1,0 +1,163 @@
+{
+  "schema": "rds.doc.figure_styles.v1",
+  "venue_widths_cm": {
+    "icml": {
+      "col": 8.25,
+      "full": 17.15
+    },
+    "neurips": {
+      "col": 6.8,
+      "full": 13.97
+    },
+    "iclr": {
+      "col": 6.8,
+      "full": 13.97
+    },
+    "acl": {
+      "col": 7.7,
+      "full": 16.0
+    }
+  },
+  "default_min_pt": 5.5,
+  "probe_js": "<script>\n(function () {\nfunction runProbe() {\n  const MIN_PX = __MIN_PX__;\n  const body = document.body;\n  const nonBox = ['style','script','link','template','meta','noscript','title','base'];\n  const root = Array.from(body.children).find((c) => !nonBox.includes(c.tagName.toLowerCase())) || body;\n  const r = root.getBoundingClientRect();\n  const bodyBox = body.getBoundingClientRect();\n  const rootMb = parseFloat(getComputedStyle(root).marginBottom) || 0;\n  body.setAttribute('data-hpx', String(Math.max(bodyBox.bottom, r.bottom + rootMb) - Math.min(0, bodyBox.top)));\n  const page = body.getBoundingClientRect();\n  const issues = [];\n  const lab = (el) => {\n    const c = (el.getAttribute && el.getAttribute('class')) || '';\n    return `${el.tagName.toLowerCase()}${c ? '.' + c.trim().split(/\\s+/).join('.') : ''}[${(el.textContent||'').trim().replace(/\\s+/g,' ').slice(0,28)}]`;\n  };\n  const hit = (a, b, tol) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > tol &&\n                             Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > tol;\n  const printScale = (el) => {\n    let m = new DOMMatrix();\n    for (let e = el; e && e !== document.documentElement; e = e.parentElement) {\n      if (e.tagName && e.tagName.toLowerCase() === 'foreignobject') {\n        const c = e.getScreenCTM && e.getScreenCTM();\n        if (c) m = new DOMMatrix([c.a, c.b, c.c, c.d, 0, 0]).multiply(m);\n        break;\n      }\n      const t = getComputedStyle(e).transform;\n      if (t && t !== 'none') { try { m = new DOMMatrix(t).multiply(m); } catch (err) {} }\n    }\n    return Math.sqrt(Math.abs(m.a * m.d - m.b * m.c));\n  };\n  const ownText = (el) => Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim());\n  const lineCount = (el) => {\n    const range = document.createRange(); range.selectNodeContents(el);\n    const lines = [];\n    Array.from(range.getClientRects()).filter((q) => q.width > 0.5 && q.height > 0.5).forEach((q) => {\n      const mid = (q.top + q.bottom) / 2;\n      if (!lines.some((l) => mid > l[0] && mid < l[1])) lines.push([q.top, q.bottom]);\n    });\n    return lines.length;\n  };\n  const skip = ['html','head','meta','title','style','script','link','body','br','template'];\n  document.querySelectorAll('*').forEach((el) => {\n    const tag = el.tagName.toLowerCase();\n    if (skip.includes(tag)) return;\n    const inSvg = (el instanceof SVGElement) && tag !== 'svg';\n    if (inSvg) return;\n    if (el.parentElement && el.parentElement.closest('.katex')) return;\n    const cs = getComputedStyle(el);\n    if (cs.boxShadow !== 'none' || cs.textShadow !== 'none' || cs.filter !== 'none' || parseFloat(cs.opacity) < 0.999) {\n      issues.push(`raster_css:${lab(el)}`);\n    }\n    if (ownText(el) && !el.closest('[data-overlap-ok]')) {\n      const printedPx = parseFloat(cs.fontSize) * printScale(el);\n      if (printedPx < MIN_PX - 0.01) {\n        issues.push(`text_too_small:${lab(el)}(${(printedPx*0.75).toFixed(2)}pt<${(MIN_PX*0.75).toFixed(2)}pt)`);\n      }\n    }\n    if (el.hasAttribute('data-nowrap') && lineCount(el) > 1) {\n      issues.push(`wrapped:${lab(el)}(${lineCount(el)} lines)`);\n    }\n    const er = el.getBoundingClientRect();\n    if (er.width === 0 && er.height === 0) return;\n    if (er.right > page.right + 0.75 || er.left < page.left - 0.75) {\n      issues.push(`viewport_overflow:${lab(el)}(L=${er.left.toFixed(1)},R=${er.right.toFixed(1)},VW=${page.width.toFixed(1)})`);\n    }\n    const p = el.parentElement;\n    if (p && p !== body && p !== document.documentElement && cs.position !== 'absolute' && cs.position !== 'fixed' && !el.classList.contains('katex')) {\n      const pr = p.getBoundingClientRect();\n      const ps = getComputedStyle(p);\n      const cR = pr.right - (parseFloat(ps.borderRightWidth)||0) - (parseFloat(ps.paddingRight)||0);\n      const cL = pr.left + (parseFloat(ps.borderLeftWidth)||0) + (parseFloat(ps.paddingLeft)||0);\n      const cB = pr.bottom - (parseFloat(ps.borderBottomWidth)||0) - (parseFloat(ps.paddingBottom)||0);\n      const cT = pr.top + (parseFloat(ps.borderTopWidth)||0) + (parseFloat(ps.paddingTop)||0);\n      if (er.right > cR + 0.75) issues.push(`right_overflow:${lab(el)}->${lab(p)}(+${(er.right-cR).toFixed(1)}px)`);\n      if (er.left < cL - 0.75) issues.push(`left_overflow:${lab(el)}->${lab(p)}(${(er.left-cL).toFixed(1)}px)`);\n      const block = cs.display !== 'inline';\n      if (block && er.bottom > cB + 0.75) issues.push(`bottom_overflow:${lab(el)}->${lab(p)}(+${(er.bottom-cB).toFixed(1)}px)`);\n      if (block && er.top < cT - 0.75) issues.push(`top_overflow:${lab(el)}->${lab(p)}(${(er.top-cT).toFixed(1)}px)`);\n    }\n    if (tag === 'svg') {\n      if (el.querySelector('pattern')) {\n        issues.push('svg_pattern_raster:use clipPath vector lines instead of <pattern>');\n      }\n      const texts = Array.from(el.querySelectorAll('text')).filter((t) => !t.closest('defs, marker, clipPath'));\n      texts.forEach((t) => {\n        const tr = t.getBoundingClientRect();\n        if (tr.right > er.right + 0.75 || tr.left < er.left - 0.75 || tr.top < er.top - 0.75 || tr.bottom > er.bottom + 0.75) {\n          issues.push(`svg_text_clip:[${(t.textContent||'').trim().slice(0,28)}]`);\n        }\n        const tcs = getComputedStyle(t);\n        if ((tcs.paintOrder || '').includes('stroke') && tcs.stroke && tcs.stroke !== 'none') {\n          issues.push(`svg_paint_order_type3:[${(t.textContent||'').trim().slice(0,24)}]`);\n        }\n        if (parseFloat(tcs.opacity) < 0.999) {\n          issues.push(`raster_css:svg text[${(t.textContent||'').trim().slice(0,24)}]`);\n        }\n        const m = t.getScreenCTM();\n        const scale = m ? Math.sqrt(Math.abs(m.a * m.d - m.b * m.c)) : 1;\n        const px = parseFloat(tcs.fontSize) * scale;\n        if (!t.closest('[data-overlap-ok]') && px < MIN_PX - 0.01) {\n          issues.push(`text_too_small:svg[${(t.textContent||'').trim().slice(0,20)}](${(px*0.75).toFixed(2)}pt<${(MIN_PX*0.75).toFixed(2)}pt)`);\n        }\n      });\n      const glyphBoxes = (t) => {\n        const n = t.getNumberOfChars ? t.getNumberOfChars() : 0, m = t.getScreenCTM(), out = [];\n        if (!n || !m) return [t.getBoundingClientRect()];\n        for (let c = 0; c < n; c++) {\n          let ext, st;\n          try { ext = t.getExtentOfChar(c); st = t.getStartPositionOfChar(c); } catch (e) { continue; }\n          if (ext.width <= 0) continue;\n          const fs = parseFloat(getComputedStyle(t).fontSize) || 0;\n          const pt = (x, y) => new DOMPoint(x, y).matrixTransform(m);\n          const a = pt(ext.x, st.y - 0.75 * fs), b = pt(ext.x + ext.width, st.y + 0.22 * fs);\n          out.push({ left: Math.min(a.x, b.x), right: Math.max(a.x, b.x), top: Math.min(a.y, b.y), bottom: Math.max(a.y, b.y) });\n        }\n        return out.length ? out : [t.getBoundingClientRect()];\n      };\n      const gb = texts.map(glyphBoxes);\n      for (let i = 0; i < texts.length; i++) for (let j = i + 1; j < texts.length; j++) {\n        if (texts[i].closest('[data-overlap-ok]') || texts[j].closest('[data-overlap-ok]')) continue;\n        if (texts[i].contains(texts[j]) || texts[j].contains(texts[i])) continue;\n        if (gb[i].some((a) => gb[j].some((b) => hit(a, b, 1.0)))) {\n          issues.push(`text_overlap:svg[${(texts[i].textContent||'').trim().slice(0,20)}]x[${(texts[j].textContent||'').trim().slice(0,20)}]`);\n        }\n      }\n    }\n  });\n  const textBoxes = [];\n  document.querySelectorAll('svg text').forEach((t) => {\n    if (t.closest('defs, marker, clipPath, [data-overlap-ok]') || !(t.textContent || '').trim()) return;\n    const b = t.getBoundingClientRect();\n    if (b.width > 0.5 && b.height > 0.5) {\n      textBoxes.push({ b, label: (t.textContent || '').trim().slice(0, 24), halo: t.hasAttribute('data-rds-halo') || !!t.closest('.rds-halo, .fk-halo, [data-fk-halo]'), svg: t.ownerSVGElement, el: t });\n    }\n  });\n  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);\n  for (let n = walker.nextNode(); n; n = walker.nextNode()) {\n    const pe = n.parentElement;\n    if (!n.textContent.trim() || !pe || pe.closest('svg, script, style, .katex, [data-overlap-ok]')) continue;\n    const range = document.createRange(); range.selectNodeContents(n);\n    Array.from(range.getClientRects()).filter((q) => q.width > 0.5 && q.height > 0.5).forEach((b) => {\n      textBoxes.push({ b, label: n.textContent.trim().slice(0, 24), halo: !!pe.closest('.rds-halo, [data-rds-halo], .fk-halo'), svg: null, el: pe });\n    });\n    const cs = getComputedStyle(pe);\n    if (cs.overflow !== 'visible' && (pe.scrollWidth - pe.clientWidth > 1 || pe.scrollHeight - pe.clientHeight > 1)) {\n      issues.push(`clipped_text:${lab(pe)}`);\n    }\n  }\n  for (let i = 0; i < textBoxes.length; i++) for (let j = i + 1; j < textBoxes.length; j++) {\n    const A = textBoxes[i], B = textBoxes[j];\n    if (A.svg && A.svg === B.svg) continue;\n    if (A.el === B.el || A.el.contains(B.el) || B.el.contains(A.el)) continue;\n    if (hit(A.b, B.b, 1.0)) issues.push(`text_overlap:[${A.label}]x[${B.label}]`);\n  }\n  const marks = [];\n  document.querySelectorAll('svg').forEach((s) => {\n    s.querySelectorAll('rect, circle, ellipse, line, path, polyline, polygon').forEach((m) => {\n      if (m.closest('defs, marker, clipPath, [data-overlap-ok], [data-rds-bg], .rds-bg, [data-fk-bg]')) return;\n      const cs = getComputedStyle(m);\n      if (cs.visibility === 'hidden' || cs.display === 'none') return;\n      const fillOn = cs.fill !== 'none' && !/rgba\\(.*,\\s*0\\)/.test(cs.fill) && parseFloat(cs.fillOpacity) * parseFloat(cs.opacity) >= 0.5;\n      const strokeOn = cs.stroke !== 'none' && parseFloat(cs.strokeWidth) > 0 && parseFloat(cs.strokeOpacity) > 0.3;\n      if (!fillOn && !strokeOn) return;\n      if (fillOn && /rgb\\(255,\\s*255,\\s*255\\)/.test(cs.fill) && !strokeOn) return;\n      const bb = m.getBoundingClientRect();\n      if (bb.width < 0.01 && bb.height < 0.01) return;\n      marks.push({ m, bb, fillOn, strokeOn });\n    });\n  });\n  const samplePts = (b) => { const pts = []; for (let u = 0; u <= 4; u++) for (let v = 0; v <= 2; v++) pts.push([b.left + 1 + (b.width - 2) * u / 4, b.top + 1 + (b.height - 2) * v / 2]); return pts; };\n  const seenMark = new Set();\n  textBoxes.forEach((t) => {\n    if (t.halo) return;\n    const b = t.b;\n    const inner = { left: b.left + 1, right: b.right - 1, top: b.top + 1.2, bottom: b.bottom - 1.2 };\n    marks.forEach((k) => {\n      const bb = k.bb;\n      if (bb.right < inner.left || bb.left > inner.right || bb.bottom < inner.top || bb.top > inner.bottom) return;\n      const m = k.m, ctm = m.getScreenCTM();\n      if (!ctm) return;\n      const inv = ctm.inverse();\n      const key = `${t.label}|${m.tagName}`;\n      let bad = '';\n      if (k.fillOn && typeof m.isPointInFill === 'function') {\n        let inside = 0; const pts = samplePts(b);\n        pts.forEach(([px, py]) => { if (m.isPointInFill(new DOMPoint(px, py).matrixTransform(inv))) inside += 1; });\n        if (inside > 0 && inside < pts.length) bad = 'straddles';\n      }\n      if (!bad && k.strokeOn && typeof m.getTotalLength === 'function') {\n        let L = 0; try { L = m.getTotalLength(); } catch (e) { L = 0; }\n        const n = Math.min(400, Math.max(8, Math.ceil(L / 1.5)));\n        for (let s = 0; s <= n && !bad; s++) {\n          const p = m.getPointAtLength((L * s) / n).matrixTransform(ctm);\n          if (p.x > inner.left && p.x < inner.right && p.y > inner.top && p.y < inner.bottom) bad = 'crossed_by_stroke';\n        }\n      }\n      if (bad && !seenMark.has(key)) { seenMark.add(key); issues.push(`text_on_mark:[${t.label}] ${bad}(${m.tagName.toLowerCase()})`); }\n    });\n  });\n  body.setAttribute('data-overflow-count', String(issues.length));\n  const mplCells = {};\n  document.querySelectorAll('[data-mpl]').forEach((el) => {\n    const k = (el.getAttribute('data-mpl') || '').trim();\n    const cr = el.getBoundingClientRect();\n    if (k && cr.width > 1 && cr.height > 1) {\n      mplCells[k] = [+(cr.width * 72 / 96).toFixed(2), +(cr.height * 72 / 96).toFixed(2)];\n    }\n  });\n  body.setAttribute('data-mpl-cells', JSON.stringify(mplCells));\n  body.setAttribute('data-overflow', issues.slice(0, 12).join(' | ').replace(/\"/g, \"'\"));\n}\nwindow.addEventListener('load', function () {\n  if (document.fonts && document.fonts.status !== 'loaded' && document.fonts.ready) {\n    document.fonts.ready.then(runProbe);\n  } else {\n    runProbe();\n  }\n});\n})();\n</script>",
+  "w1_in": 3.35,
+  "w2_in": 6.85,
+  "pdf_meta_clean": {
+    "CreationDate": null,
+    "ModDate": null,
+    "Producer": "",
+    "Creator": "",
+    "Title": "",
+    "Author": "",
+    "Subject": "",
+    "Keywords": ""
+  },
+  "palette": {
+    "ours_teal": "#3D8577",
+    "ours_teal_light": "#E2F0EC",
+    "ours_blue": "#2E6B9E",
+    "ours_blue_light": "#E3EEF7",
+    "npg_indigo": "#3C5488",
+    "npg_coral": "#E64B35",
+    "focal_coral": "#C85A3B",
+    "focal_coral_light": "#F9E8E2",
+    "baseline_slate": "#7A828A",
+    "muted_gray": "#A0A8B0",
+    "ink": "#000000",
+    "warm_sand_light": "#F5EFE6",
+    "warm_sand_edge": "#8C7A65"
+  },
+  "color_cards": {
+    "science_steel": {
+      "role": "Type III general empirical curves & ablations (GraphCast / SiT)",
+      "ours": "#2E6B9E",
+      "ours_fill": "#E3EEF7",
+      "ours_alt": "#3D8577",
+      "ours_alt_fill": "#E2F0EC",
+      "focal": "#C85A3B",
+      "focal_fill": "#F9E8E2",
+      "baseline": "#7A828A",
+      "muted": "#A0A8B0",
+      "ink": "#000000"
+    },
+    "nature_npg": {
+      "role": "Nature Publishing Group (nrc) editorial-calibrated discrete curves & comparisons",
+      "ours": "#3C5488",
+      "ours_fill": "#E6EAF2",
+      "ours_alt": "#2A8C7E",
+      "ours_alt_fill": "#E0F2EF",
+      "sky": "#4DBBD5",
+      "focal": "#E64B35",
+      "focal_fill": "#FCEAE6",
+      "peach": "#F39B7F",
+      "slate": "#8491B4",
+      "baseline": "#7E6148",
+      "muted": "#B09C85",
+      "ink": "#000000"
+    },
+    "icml_sage": {
+      "role": "Botanical sage & burgundy for ODEs, fixpoints & theory probes (Consistency / Fold2Reason)",
+      "ours": "#4A7C6F",
+      "ours_fill": "#E5F0EC",
+      "ours_alt": "#5B748C",
+      "ours_alt_fill": "#E7EDF2",
+      "focal": "#A64253",
+      "focal_fill": "#F5E4E7",
+      "baseline": "#76716C",
+      "muted": "#A39E98",
+      "ink": "#000000"
+    },
+    "siggraph_pareto": {
+      "role": "Multi-family Pareto frontiers, FLOPs bubbles & spatial grids (Instant-NGP / DiT)",
+      "ours": "#337CA0",
+      "ours_fill": "#DCEBF2",
+      "ours_alt": "#6E9E7A",
+      "ours_alt_fill": "#E7F2EA",
+      "focal": "#D96B52",
+      "focal_fill": "#FBE8E4",
+      "ochre": "#C98A2C",
+      "ochre_fill": "#FBF1DF",
+      "baseline": "#8A929A",
+      "muted": "#B2B8BF",
+      "ink": "#000000"
+    },
+    "neurips_mechanism": {
+      "role": "Type I LaTeX/TikZ object showcase (trainable vs. frozen vs. stop-grad pull; VAR / Huginn)",
+      "trainable_edge": "#2B5B84",
+      "trainable_fill": "#E3EEF7",
+      "frozen_edge": "#6E7885",
+      "frozen_fill": "#F0F2F5",
+      "focal": "#C44D2B",
+      "buffer_edge": "#8C7A65",
+      "buffer_fill": "#F5EFE6",
+      "frame_border": "#B0B0B0",
+      "ink": "#000000"
+    },
+    "iclr_glacier_field": {
+      "role": "Type II continuous probability density & vector fields on white canvas (Flow Matching)",
+      "cmap_stops": [
+        "#FFFFFF",
+        "#EDF4FA",
+        "#C2DCEE",
+        "#7EB2D4",
+        "#3B759E"
+      ],
+      "focal": "#A63A2B",
+      "sample_traj": "#1F2428",
+      "vector_field": "#52606D",
+      "ink": "#000000"
+    },
+    "nature_crameri": {
+      "role": "Nature Comms (Crameri 2020) perceptually uniform sequential & zero-centered diverging maps",
+      "cmap_stops": [
+        "#F9F7F2",
+        "#D5E2C8",
+        "#8AB8A8",
+        "#468396",
+        "#19486A"
+      ],
+      "diverging_stops": [
+        "#21588E",
+        "#9DC2DC",
+        "#F7F7F7",
+        "#DFB193",
+        "#8E3219"
+      ],
+      "focal": "#8E3219",
+      "ink": "#000000"
+    },
+    "depth_progression": {
+      "role": "Monochromatic ordered step/depth/scale sequence T=1..64 (1000-Layer SSL-RL)",
+      "steps": [
+        "#C7E0F0",
+        "#8EC1DE",
+        "#549BC7",
+        "#2A72A3",
+        "#15517E",
+        "#083057"
+      ],
+      "baseline": "#7A828A",
+      "ink": "#000000"
+    }
+  }
+}

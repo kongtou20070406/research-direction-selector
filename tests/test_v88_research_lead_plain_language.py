@@ -8,22 +8,20 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_routes  # noqa: E402
-import experience_brief  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402
 import skill_router  # noqa: E402
 
 
 def _load_plain_check():
-    p = REPO_ROOT / "skills" / "research-lead" / "scripts" / "plain_check.py"
-    spec = importlib.util.spec_from_file_location("_test_v88_plain_check", p)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    import importlib
+    return importlib.import_module("rds.doc.audit_plain")
 
 
 def test_research_lead_contract_and_sync_targets():
@@ -31,7 +29,7 @@ def test_research_lead_contract_and_sync_targets():
     sfile = sdir / "SKILL.md"
     ref_file = sdir / "references" / "plain-language-and-habits.md"
     trig_file = sdir / "triggers.json"
-    chk_file = sdir / "scripts" / "plain_check.py"
+    chk_file = REPO_ROOT / "rds" / "doc" / "audit_plain.py"
     assert sfile.is_file() and ref_file.is_file() and trig_file.is_file() and chk_file.is_file()
 
     skill_txt = sfile.read_text(encoding="utf-8-sig")

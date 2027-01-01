@@ -17,6 +17,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 PAPER_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
 FIG_SCRIPTS = ROOT / "skills" / "paper-figure-craft" / "scripts"
@@ -65,7 +67,7 @@ def _init_git_repo(repo: Path) -> None:
 
 
 def test_p0_1_number_provenance_rejects_formatted_mismatch_and_supports_rounding(tmp_path: Path) -> None:
-    import manuscript_formal
+    from rds.doc import audit_claims as manuscript_formal
     import rds_cli
 
     pdir = tmp_path / "paper"
@@ -177,7 +179,7 @@ def test_p0_1_number_provenance_rejects_formatted_mismatch_and_supports_rounding
 
 
 def test_p0_2_run_fsm_cross_resource_isolation_live_pid_protection_and_heartbeat(tmp_path: Path) -> None:
-    import run_fsm
+    from rds.solve import run_fsm as run_fsm
 
     proj = tmp_path / "proj"
     (proj / ".rds").mkdir(parents=True)
@@ -246,7 +248,7 @@ def test_p0_2_run_fsm_cross_resource_isolation_live_pid_protection_and_heartbeat
         )
         assert dup["ok"] is False and dup["code"] == "LEASE_CONFLICT", dup
     finally:
-        run_fsm._kill_process_tree(st_c["pid"])
+        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_c["pid"])
         run_fsm.reap_runs(r_c, lease_store=leases)
 
     # Heartbeat renewal keeps an active detached run valid past original TTL
@@ -261,7 +263,7 @@ def test_p0_2_run_fsm_cross_resource_isolation_live_pid_protection_and_heartbeat
         fin_hb = run_fsm.finish_run(r_hb, repo_root=proj, lease_store=leases, fencing_token=st_hb["fencing_token"], force_kill=True)
         assert fin_hb["terminal_status"] == "failed" and fin_hb["rc"] == 137 and fin_hb["lease_released"] is True
     finally:
-        run_fsm._kill_process_tree(st_hb["pid"])
+        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_hb["pid"])
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +272,7 @@ def test_p0_2_run_fsm_cross_resource_isolation_live_pid_protection_and_heartbeat
 
 
 def test_p0_3_swarm_workspace_preserves_workdir_when_git_backup_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import rds_swarm_workspace as ws
+    from rds.compute import swarm_store as ws
 
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -374,7 +376,7 @@ def test_p1_1_rds_bib_offline_makes_zero_network_requests(tmp_path: Path, monkey
 
 
 def test_p1_2_missing_bib_file_fails_citation_gate(tmp_path: Path) -> None:
-    import paper_gate
+    from rds.doc import gate as paper_gate
     import rds_cli
 
     pdir = tmp_path / "paper_nobib"
@@ -406,9 +408,9 @@ def test_p1_2_missing_bib_file_fails_citation_gate(tmp_path: Path) -> None:
 def test_p1_3_missing_pymupdf_and_corrupt_pdf_never_pass_silently(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import layout_audit
-    import paper_gate
-    import pdf_visual_readability
+    from rds.doc import layout as layout_audit
+    from rds.doc import gate as paper_gate
+    from rds.doc import pdf_visual as pdf_visual_readability
     import rds_cli
 
     pdir = tmp_path / "paper_pdf"
@@ -519,7 +521,7 @@ def test_p1_4_worker_auto_protects_tests_and_reports_skipped_checks(tmp_path: Pa
     # Verify `rds ask --protect` forwards `--protect` to dispatch_gpt.main
     captured: list[list[str]] = []
     monkeypatch.setattr(dispatch_gpt, "main", lambda argv: captured.append(list(argv)) or 0)
-    monkeypatch.setattr(rds_cli, "_load_script", lambda stem: dispatch_gpt if stem == "dispatch_gpt" else _load(f"scripts/{stem}.py", f"t_{stem}"))
+    monkeypatch.setattr(rds_cli, "_load_domain", lambda name: dispatch_gpt if name == "rds.compute.dispatch" else __import__(name, fromlist=["*"]))
     rc_ask = rds_cli.main(["ask", "--repo", str(repo), "--write", "src", "--protect", "src/app.py", "refactor"])
     assert rc_ask == 0 and captured
     assert "--protect" in captured[0] and "src/app.py" in captured[0]
@@ -591,16 +593,15 @@ def test_decompressed_core_modules_have_no_semicolon_packing_or_overlong_lines()
     import tokenize
 
     guarded = (
-        "skills/research-gate/scripts/run_fsm.py",
-        "skills/research-gate/scripts/run_fsm_leases.py",
-        "skills/research-gate/scripts/run_fsm_cli.py",
+        "rds/solve/run_fsm.py",
+        "rds/solve/leases.py",
+        "rds/solve/run_fsm.py",
         "scripts/rds_cli.py",
-        "scripts/rds_cli_commands.py",
-        "skills/paper-write/scripts/review_panel.py",
-        "skills/paper-write/scripts/review_panel_modes.py",
-        "skills/paper-write/scripts/review_bundle_lib.py",
-        "skills/paper-write/scripts/review_rubric_lib.py",
-        "skills/paper-write/scripts/review_format_lib.py",
+        "rds/kernel/cli_ops.py",
+        "rds/doc/review_panel.py",
+        "rds/doc/review_modes.py",
+        "rds/doc/review_core.py",
+        "rds/doc/review_rubrics.py",
     )
     for rel in guarded:
         p = ROOT / rel
@@ -617,7 +618,7 @@ def test_decompressed_core_modules_have_no_semicolon_packing_or_overlong_lines()
 
 
 def test_load_proofline_rejects_broken_lazy_native_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    ops_common = _load("extras/ops/ops_common.py", "v922_ops_common")
+    ops_common = _load("rds/compute/hardware.py", "v922_ops_common")
     fake_root = tmp_path / "broken_proofline"
     (fake_root / "proofline").mkdir(parents=True)
     (fake_root / "proofline" / "__init__.py").write_text(

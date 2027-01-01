@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 TESTS = ROOT / "tests"
 for _p in (SCRIPTS, TESTS):
@@ -14,9 +16,9 @@ for _p in (SCRIPTS, TESTS):
         sys.path.insert(0, str(_p))
 
 import rds_cli  # noqa: E402
-import rds_paper_cockpit as rpc  # noqa: E402
-import rds_research_audit as rra  # noqa: E402
-import rds_supervisor as rsv  # noqa: E402
+from rds.doc import paper_basis as rpc  # noqa: E402
+from rds.solve import audit as rra  # noqa: E402
+from rds.solve import supervisor as rsv  # noqa: E402
 import test_doc_hygiene  # noqa: E402
 
 
@@ -167,8 +169,8 @@ def test_decide_cli_flags_reflection_nudge_and_audit_prompts(tmp_path: Path, cap
     assert out_ok["parallel_plan"]["critical_path_minutes"] == 10.0
 
     # Zero dead/no-op argparse flags in supervisor & cockpit
-    assert test_doc_hygiene.find_noop_argparse_flags(SCRIPTS / "rds_supervisor.py") == []
-    assert test_doc_hygiene.find_noop_argparse_flags(SCRIPTS / "rds_paper_cockpit.py") == []
+    assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "rds" / "solve" / "supervisor.py") == []
+    assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "rds" / "doc" / "paper_basis.py") == []
 
     # Reflection nudge and blind audit prompts encode post-human schedule & critical-path max(t_i) rules
     nudge = rra.build_reflection_nudge(14, 35.0)

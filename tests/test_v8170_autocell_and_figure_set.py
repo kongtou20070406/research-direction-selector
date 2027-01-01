@@ -15,13 +15,15 @@ from pathlib import Path
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT, ROOT / "scripts", ROOT / "skills" / "paper-figure-craft" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import compose_hybrid_figure as chf  # noqa: E402
+from rds.doc import fig_render as chf  # noqa: E402
 import rds_cli  # noqa: E402
-import render_html_svg as rhs  # noqa: E402
+from rds.doc import fig_render as rhs  # noqa: E402
 
 
 def test_parse_mpl_cells_figure_for_cell_and_inline_data_mpl(tmp_path: Path):

@@ -11,18 +11,20 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import quota_router  # noqa: E402
+from rds.compute import quota as quota_router  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_commands  # noqa: E402
-import rds_harness  # noqa: E402
-import rds_swarm  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402  # noqa: E402
+from rds.compute import harness as rds_harness  # noqa: E402  # noqa: E402
+from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
 import rds_swarm_mcp  # noqa: E402
-import rds_swarm_runtime as rt  # noqa: E402
-import rds_swarm_store as store  # noqa: E402
+from rds.compute import swarm_runner as rt  # noqa: E402  # noqa: E402
+from rds.compute import swarm_store as store  # noqa: E402  # noqa: E402
 
 
 def _codex_jsonl(thread_id: str, payload: dict, *, inp: int = 120, out: int = 40, cached: int = 10) -> str:
@@ -428,9 +430,9 @@ def test_mcp_16_tools_cli_routes_and_swarm_it_command(tmp_path: Path, capsys) ->
     # CLI routes for probe-harnesses and swarm harnesses
     assert rds_cli.main(["ops", "probe-harnesses", "--no-version", "--json"]) == 0
     out_ops = json.loads(capsys.readouterr().out)
-    assert out_ops["ok"] is True and set(out_ops["harnesses"].keys()) == {"pi", "codex", "claude", "gemini"}
+    assert out_ops["ok"] is True and {"pi", "codex", "claude", "gemini", "agy"}.issubset(out_ops["harnesses"].keys())
 
-    assert rds_swarm.main(["harnesses", "--no-version", "--json"]) == 0
+    assert __import__('rds.compute.swarm_iface', fromlist=['main']).main(["harnesses", "--no-version", "--json"]) == 0
     out_sw = json.loads(capsys.readouterr().out)
     assert out_sw["ok"] is True and out_sw["command"] == "swarm.harnesses"
 

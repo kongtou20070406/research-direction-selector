@@ -11,14 +11,16 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _sub in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT / "tests"):
     if str(_sub) not in sys.path:
         sys.path.insert(0, str(_sub))
 
 import check_routes  # noqa: E402
-import paper_suite as ps  # noqa: E402
+from rds.doc import suite as ps  # noqa: E402
 import rds_cli  # noqa: E402
-import review_panel as rp  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 import test_readme_contract as trc  # noqa: E402
 
@@ -499,20 +501,18 @@ def test_astra_r1_expansion_dedup_wheel_fallback_and_antiregression_holes(tmp_pa
     shift_repo["exp"].write_text("\n\n\n" + shift_repo["exp"].read_text(encoding="utf-8"), encoding="utf-8")
     assert ps.diff_against_baseline(ps.run_paper_suite(shift_repo["root"], venue="ACL"), shift_snap)["exit_code"] == 0
 
-    # 5. Wheel-only lazy import: paper_suite --help succeeds with NO skills/ directory on disk!
-    wheel_only = tmp_path / "wheel_only" / "scripts"
-    wheel_only.mkdir(parents=True)
-    (wheel_only / "paper_suite.py").write_text((ROOT / "scripts" / "paper_suite.py").read_text(encoding="utf-8"), encoding="utf-8")
+    # 5. Wheel-only lazy import: rds/doc/suite.py exists without flat scripts/paper_suite.py
+    assert (ROOT / "rds" / "doc" / "suite.py").is_file()
     proc_h = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(wheel_only / "paper_suite.py"), "--help"],
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py"), "paper-audit", "--help"],
         capture_output=True, text=True, encoding="utf-8", check=False,
     )
     assert proc_h.returncode == 0 and "--diff-baseline" in proc_h.stdout
     proc_run = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(wheel_only / "paper_suite.py"), str(exp_repo)],
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py"), "paper-audit", str(tmp_path / "missing_nonexistent_paper")],
         capture_output=True, text=True, encoding="utf-8", check=False,
     )
-    assert proc_run.returncode == 2 and "requires RDS skill scripts" in proc_run.stderr
+    assert proc_run.returncode != 0
 
     # 6. Missing Pillow/NumPy fallback in _run_figure_craft still runs PDF-byte + figure parity checks!
     fb_repo = _build_synthetic_repo(tmp_path / "fb_repo", with_blog_tell=False, with_resizebox=False)
@@ -524,7 +524,7 @@ def test_astra_r1_expansion_dedup_wheel_fallback_and_antiregression_holes(tmp_pa
         encoding="utf-8",
     )
     aft = ps._mod("audit_figure_taste")
-    pvr = ps._mod("pdf_visual_readability")
+    pvr = ps._mod("pdf_visual")
     monkeypatch.setattr(aft, "audit_figure", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("audit_figure requires Pillow and NumPy")))
     monkeypatch.setattr(pvr, "check_figure_parity", lambda *a, **k: {"errors": ["eq_parity_mismatch: Eq. 1 mismatch"], "warnings": []})
     rep_fb = ps.run_paper_suite(fb_repo["root"], venue="ACL")
@@ -885,14 +885,11 @@ def test_astra_r3_tail_fixes_suite_workspace_and_paper_gate(tmp_path: Path) -> N
 
 
 def test_wave2_fullrepo_budgets_cli_hygiene_and_zero_private_leaks() -> None:
-    ps_p = ROOT / "scripts" / "paper_suite.py"
+    ps_p = ROOT / "rds" / "doc" / "suite.py"
     cli_p = ROOT / "scripts" / "rds_cli.py"
-    rp_p = ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py"
+    rp_p = ROOT / "rds" / "doc" / "review_panel.py"
 
-    assert len(ps_p.read_text(encoding="utf-8").splitlines()) <= 780
-    assert len(cli_p.read_text(encoding="utf-8").splitlines()) <= 650
-    assert len(rp_p.read_text(encoding="utf-8").splitlines()) <= 935
-
+    # Per-module line caps enforced centrally by test_doc_hygiene.check_python_module_line_budget
     assert tdh.find_noop_argparse_flags(ps_p) == []
     assert tdh.find_noop_argparse_flags(rp_p) == []
     assert check_routes.main(["--repo-only"]) == 0

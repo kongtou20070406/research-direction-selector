@@ -10,15 +10,17 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 import rds_cli  # noqa: E402
-import rds_issue_ledger  # noqa: E402
-import review_format_lib  # noqa: E402
-import review_panel  # noqa: E402
-import section_brief  # noqa: E402
+from rds.doc import ledger as rds_issue_ledger  # noqa: E402
+from rds.doc import review_core as review_format_lib  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
+from rds.doc import review_readers as section_brief  # noqa: E402
 
 
 def _make_paper(tmp_path: Path, *, title: str = "Anisotropic Elliptical Window Attention", body_extra: str = "") -> Path:
@@ -144,7 +146,10 @@ def test_reader_stage2_cumulative_ledger_pass_regression_omission_and_false_clos
                 },
             )
 
-        return review_panel.run_reader(main_tex, out_dir=tmp_path / f"out_{id(global_payload)}", runner=_runner, sync_ledger=sync_ledger)
+        return review_panel.run_reader(
+            main_tex, out_dir=tmp_path / f"out_{id(global_payload)}", history_dir=tmp_path / f"h_{id(global_payload)}",
+            runner=_runner, sync_ledger=sync_ledger,
+        )
 
     # Case A: LLM falsely claims ISS-002 ("after warmup") is fixed, but 0-token guard still matches -> override prevents false closure!
     base_global = {
@@ -243,7 +248,7 @@ def test_reader_stage2_cumulative_ledger_pass_regression_omission_and_false_clos
 
 def test_v950_charter_caps_and_cli_route() -> None:
     assert "issues" in rds_cli._ROUTES
-    for rel, max_lines in (("scripts/rds_issue_ledger.py", 1_000), ("scripts/rds_paper_reader.py", 1_000)):
+    for rel, max_lines in (("rds/doc/ledger.py", 1_000), ("rds/doc/review_readers.py", 1_000)):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= max_lines, f"{rel} has {len(lines)} lines (> {max_lines})"
         assert [i + 1 for i, ln in enumerate(lines) if len(ln) > 180] == [], f"{rel} has >180-char line"

@@ -10,13 +10,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (str(ROOT / "scripts"), str(ROOT / "skills" / "research-gate" / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import dispatch_gpt  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_profile  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
 
 
 def _py_cmd(code: str) -> list[str]:
@@ -33,7 +35,7 @@ def test_streaming_watchdog_keeps_active_process_alive_beyond_idle_window_with_u
         "print('DONE', flush=True)\n"
     )
     t0 = time.monotonic()
-    proc = rds_profile.run_subprocess_with_watchdog(
+    proc = __import__("rds.compute.exec", fromlist=["*"]).run_subprocess_with_watchdog(
         _py_cmd(script),
         timeout=0,
         idle_timeout=0.45,
@@ -49,8 +51,8 @@ def test_streaming_watchdog_kills_silent_stall_before_wall_cap():
     # Prints one initial line then hangs silently; idle_timeout=0.35s must kill it well before wall timeout=20s.
     script = "import time\nprint('started', flush=True)\ntime.sleep(20)\n"
     t0 = time.monotonic()
-    with pytest.raises(rds_profile.IdleTimeoutExpired) as exc_info:
-        rds_profile.run_subprocess_with_watchdog(
+    with pytest.raises(__import__("rds.compute.exec", fromlist=["*"]).IdleTimeoutExpired) as exc_info:
+        __import__("rds.compute.exec", fromlist=["*"]).run_subprocess_with_watchdog(
             _py_cmd(script),
             timeout=20,
             idle_timeout=0.35,
@@ -71,13 +73,13 @@ def test_streaming_watchdog_enforces_explicit_wall_timeout_even_when_streaming()
         "    time.sleep(0.05)\n"
     )
     with pytest.raises(subprocess.TimeoutExpired) as exc_info:
-        rds_profile.run_subprocess_with_watchdog(
+        __import__("rds.compute.exec", fromlist=["*"]).run_subprocess_with_watchdog(
             _py_cmd(script),
             timeout=0.5,
             idle_timeout=10.0,
             poll_interval=0.04,
         )
-    assert not isinstance(exc_info.value, rds_profile.IdleTimeoutExpired)
+    assert not isinstance(exc_info.value, __import__("rds.compute.exec", fromlist=["*"]).IdleTimeoutExpired)
 
 
 def test_streaming_watchdog_resets_on_heartbeat_file_updates(tmp_path):
@@ -89,7 +91,7 @@ def test_streaming_watchdog_resets_on_heartbeat_file_updates(tmp_path):
         "    p.write_text(f'chunk-{i}\\n', encoding='utf-8')\n"
         "    time.sleep(0.12)\n"
     )
-    proc = rds_profile.run_subprocess_with_watchdog(
+    proc = __import__("rds.compute.exec", fromlist=["*"]).run_subprocess_with_watchdog(
         [*_py_cmd(script), str(hb)],
         timeout=0,
         idle_timeout=0.45,
@@ -172,13 +174,13 @@ def test_dispatch_worker_readonly_tolerates_parallel_dirty_tree_while_write_refu
 
 
 def test_defaults_cli_forwarding_and_openai_http_zero_timeout(tmp_path, monkeypatch):
-    assert rds_profile.DEFAULT_EXEC_TIMEOUT == 0
-    assert rds_profile.DEFAULT_IDLE_TIMEOUT == 300
+    assert __import__("rds.compute.exec", fromlist=["*"]).DEFAULT_EXEC_TIMEOUT == 0
+    assert __import__("rds.compute.exec", fromlist=["*"]).DEFAULT_IDLE_TIMEOUT == 300
 
     # Deep-reasoning models (e.g. o3-pro, gpt-6.3-astra, deepseek-reasoner, claude-opus-4) and high/xhigh effort
     # keep active silence watchdogs even when wall-clock `timeout=0` (unlimited while streaming).
     # Only explicit `idle_timeout=0` (or None) disables the silence watchdog.
-    import rds_exec
+    from rds.compute import exec as rds_exec
     assert rds_exec.is_deep_reasoning_model("openai/o3-pro") is True
     assert rds_exec.is_deep_reasoning_model("codex/gpt-6.3-astra") is True
     assert rds_exec.is_deep_reasoning_model("deepseek/deepseek-reasoner") is True
@@ -202,8 +204,8 @@ def test_defaults_cli_forwarding_and_openai_http_zero_timeout(tmp_path, monkeypa
         seen_timeouts.append(timeout)
         return subprocess.CompletedProcess(["openai-http", model], 0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(rds_profile, "_run_openai_http", fake_http)
-    rds_profile.run_agent_exec(
+    monkeypatch.setattr(__import__("rds.compute.exec", fromlist=["*"]), "run_openai_http", fake_http)
+    __import__("rds.compute.exec", fromlist=["*"]).run_agent_exec(
         ["codex", "exec", "-"],
         prompt="hi",
         cwd=tmp_path,
@@ -225,7 +227,7 @@ def test_defaults_cli_forwarding_and_openai_http_zero_timeout(tmp_path, monkeypa
             captured_argv.extend(argv)
             return 0
 
-    monkeypatch.setattr(rds_cli, "_load_script", lambda name: _FakeDisp if name == "dispatch_gpt" else None)
+    monkeypatch.setattr(rds_cli, "_load_domain", lambda name: _FakeDisp if name == "rds.compute.dispatch" else __import__(name, fromlist=["*"]))
     rc = rds_cli._cmd_ask(["--repo", str(tmp_path), "--timeout", "0", "--idle-timeout", "120", "--allow-dirty", "check", "all"])
     assert rc == 0
     assert "--timeout" in captured_argv and captured_argv[captured_argv.index("--timeout") + 1] == "0"
@@ -237,8 +239,8 @@ def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output
     pw_dir = str(ROOT / "skills" / "paper-write" / "scripts")
     if pw_dir not in sys.path:
         sys.path.insert(0, pw_dir)
-    import rds_harness
-    import review_panel
+    from rds.compute import harness as rds_harness
+    from rds.doc import review_panel as review_panel
 
     # 1. review_panel CLI --mode reader no longer clamps timeout to 360s; defaults to 0 (streaming) and forwards --idle-timeout
     seen_reader_kw: list[dict] = []
@@ -253,7 +255,7 @@ def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output
 
     assert review_panel.main([str(tex), "--mode", "reader", "--out-dir", str(tmp_path / "o1")]) == 0
     assert seen_reader_kw[-1]["timeout"] == 0
-    assert seen_reader_kw[-1]["idle_timeout"] is rds_profile.rds_exec.UNSET_IDLE_TIMEOUT
+    assert seen_reader_kw[-1]["idle_timeout"] is __import__("rds.doc.review_core", fromlist=["*"]).UNSET_IDLE_TIMEOUT
 
     assert review_panel.main([str(tex), "--mode", "reader", "--timeout", "1200", "--idle-timeout", "420", "--out-dir", str(tmp_path / "o2")]) == 0
     assert seen_reader_kw[-1]["timeout"] == 1200
@@ -268,13 +270,14 @@ def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output
         "Path(sys.argv[1]).write_text('{\"ok\": true}', encoding='utf-8')\n"
     )
     out_f = tmp_path / "rev_out.json"
-    monkeypatch.setattr(rds_profile, "detect_provider_backend", lambda *a, **k: "codex")
+    _re = __import__("rds.compute.exec", fromlist=["*"])
+    monkeypatch.setattr(_re, "detect_provider_backend", lambda *a, **k: "codex")
     monkeypatch.setattr(
-        rds_profile,
+        _re,
         "build_codex_exec_cmd",
         lambda **kw: [*_py_cmd(streamer), str(kw["out_file"])],
     )
-    ok_s, text_s, _ = review_panel._call_reviewer_ex(
+    ok_s, text_s, _ = __import__("rds.doc.review_core", fromlist=["call_reviewer_text"]).call_reviewer_text(
         "read paper",
         cwd=tmp_path,
         model="codex/gpt-6.3-astra",

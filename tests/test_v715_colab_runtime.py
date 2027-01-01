@@ -19,14 +19,14 @@ from types import SimpleNamespace
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-OPS_DIR = REPO_ROOT / "extras" / "ops"
-if str(OPS_DIR) not in sys.path:
-    sys.path.insert(0, str(OPS_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import colab_runtime  # noqa: E402
-
-HUB_MOD = runpy.run_path(str(OPS_DIR / "colab_hub.py"))
-HUB = HUB_MOD["main"].__globals__
+from extras.ops.colab import cli as _colab_cli  # noqa: E402
+from extras.ops.colab import jobs as _colab_jobs  # noqa: E402
+from extras.ops.colab import plan as _colab_plan  # noqa: E402
+from extras.ops.colab import runtime as colab_runtime  # noqa: E402
+from extras.ops.colab import state as _colab_state  # noqa: E402
 
 
 def _make_mock_runtime_server():
@@ -193,15 +193,15 @@ def test_direct_runtime_ping_upload_dedup_retry_and_download(tmp_path):
 
 def test_lease_tier_no_downgrade_and_fail_closed_dead_probe(tmp_path, monkeypatch):
     # Positive + negative tier checks
-    assert HUB["lease_tier_admits"]("A100", ["L4", "T4"], pack_high_gpu=True) is True
-    assert HUB["lease_tier_admits"]("H100", ["A100"], pack_high_gpu=True) is True
-    assert HUB["lease_tier_admits"]("G4", ["H100", "A100"], pack_high_gpu=True) is False
-    assert HUB["lease_tier_admits"]("G4", ["H100", "G4", "A100"], pack_high_gpu=True) is True
+    assert _colab_plan.lease_tier_admits("A100", ["L4", "T4"], pack_high_gpu=True) is True
+    assert _colab_plan.lease_tier_admits("H100", ["A100"], pack_high_gpu=True) is True
+    assert _colab_plan.lease_tier_admits("G4", ["H100", "A100"], pack_high_gpu=True) is False
+    assert _colab_plan.lease_tier_admits("G4", ["H100", "G4", "A100"], pack_high_gpu=True) is True
 
     # Fail-closed when live GPU probe returns None + auto-retire dead idle lease
     hub_dir = tmp_path / "hub"
     recent_idle = time.time() - 10.0
-    with HUB["_db"](hub_dir) as db:
+    with _colab_state._db(hub_dir) as db:
         db.execute(
             "INSERT INTO leases (session, account, gpu, idle_lease_sec, created_at, idle_since, last_heartbeat, ephemeral) "
             "VALUES ('dead_a100', 'acct_a', 'A100', 7200, '2026-12-08 01:00:00', ?, ?, 0)",
@@ -212,14 +212,14 @@ def test_lease_tier_no_downgrade_and_fail_closed_dead_probe(tmp_path, monkeypatc
             "VALUES ('warm_g4', 'acct_a', 'G4', 7200, '2026-12-08 01:00:00', ?, ?, 0)",
             (recent_idle, recent_idle),
         )
-        monkeypatch.setitem(HUB, "probe_remote_gpu", lambda s: None if s == "dead_a100" else {"gpu_util": 0.0, "mem_util": 0.0, "free_mib": 40000.0})
-        monkeypatch.setitem(HUB, "probe_session_alive", lambda s, *_: False if s == "dead_a100" else True)
+        monkeypatch.setattr(_colab_state, "probe_remote_gpu", lambda s: None if s == "dead_a100" else {"gpu_util": 0.0, "mem_util": 0.0, "free_mib": 40000.0})
+        monkeypatch.setattr(_colab_state, "probe_session_alive", lambda s, *_: False if s == "dead_a100" else True)
         fake_job = {"gpus": "H100,A100", "keep_session": -1, "exclusive": 0, "workload_json": json.dumps({"vram_gb": 8.0, "pack_high_gpu": True})}
-        lease, _ = HUB["_find_lease"](db, fake_job, {"acct_a": {"primary": True}})
+        lease, _ = _colab_state._find_lease(db, fake_job, {"acct_a": {"primary": True}})
         # Must reject dead_a100 (probe=None fail-closed) AND must reject warm_g4 (no downgrade from H100,A100 -> G4)!
         assert lease is None
         row = db.execute("SELECT idle_since FROM leases WHERE session='dead_a100'").fetchone()
-        assert row["idle_since"] == HUB["RETIRING_LEASE"]
+        assert row["idle_since"] == _colab_state.RETIRING_LEASE
 
 
 def test_probe_remote_gpu_prints_check_output(monkeypatch):
@@ -229,15 +229,15 @@ def test_probe_remote_gpu_prints_check_output(monkeypatch):
         seen.append(cmd)
         return subprocess.CompletedProcess(["bash"], 0, "12, 8, 38500\n", "")
 
-    monkeypatch.setitem(HUB, "_pool_command", fake_pool)
-    metrics = HUB["probe_remote_gpu"]("sess_x")
+    monkeypatch.setattr(_colab_state, "_pool_command", fake_pool)
+    metrics = _colab_state.probe_remote_gpu("sess_x")
     assert metrics == {"gpu_util": 12.0, "mem_util": 8.0, "free_mib": 38500.0}
     assert seen and "check_output" in seen[0] and "print(" in seen[0]
 
 
 def test_high_vram_local_gpu_admits_desktop_overhead_and_blocks_busy():
     # 32 GiB GPU with 4.7 GiB OS/browser desktop VRAM and 27.9 GiB free must be admitted
-    ok, note = HUB["evaluate_local_admission"](
+    ok, note = _colab_plan.evaluate_local_admission(
         [],
         {"vram_gb": 8.0},
         {"gpu_util": 5.0, "mem_util": 15.0, "mem_used_mib": 4812.0, "free_mib": 27795.0, "mem_total_mib": 32607.0, "temp_c": 46.0},
@@ -245,13 +245,13 @@ def test_high_vram_local_gpu_admits_desktop_overhead_and_blocks_busy():
     assert ok is True, note
 
     # External training process (high VRAM > 25% cap OR high util) must still be blocked
-    busy_mem, _ = HUB["evaluate_local_admission"](
+    busy_mem, _ = _colab_plan.evaluate_local_admission(
         [],
         {"vram_gb": 8.0},
         {"gpu_util": 5.0, "mem_util": 35.0, "mem_used_mib": 11500.0, "free_mib": 21000.0, "mem_total_mib": 32607.0, "temp_c": 52.0},
     )
     assert busy_mem is False
-    busy_util, _ = HUB["evaluate_local_admission"](
+    busy_util, _ = _colab_plan.evaluate_local_admission(
         [],
         {"vram_gb": 8.0},
         {"gpu_util": 45.0, "mem_util": 15.0, "mem_used_mib": 4812.0, "free_mib": 27795.0, "mem_total_mib": 32607.0, "temp_c": 52.0},
@@ -265,21 +265,21 @@ def test_prelaunch_rc74_requeues_without_cascade_kill_and_after_any(tmp_path, mo
     repo.mkdir()
     (repo / "train.py").write_text("print('ok')\n", encoding="utf-8")
 
-    assert HUB["main"]([
+    assert _colab_cli.main([
         "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
         "--script", "train.py", "--out-dir", str(tmp_path / "out1"),
         "--name", "parent_job", "--gpus", "A100", "--no-smoke", "--no-dispatch", "--no-daemon",
     ]) == 0
-    with HUB["_db"](hub_dir) as db:
+    with _colab_state._db(hub_dir) as db:
         parent_id = db.execute("SELECT id FROM jobs WHERE name='parent_job'").fetchone()["id"]
 
-    assert HUB["main"]([
+    assert _colab_cli.main([
         "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
         "--script", "train.py", "--out-dir", str(tmp_path / "out2"),
         "--name", "strict_child", "--gpus", "A100", "--after", parent_id,
         "--no-smoke", "--no-dispatch", "--no-daemon",
     ]) == 0
-    assert HUB["main"]([
+    assert _colab_cli.main([
         "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
         "--script", "train.py", "--out-dir", str(tmp_path / "out3"),
         "--name", "loose_child", "--gpus", "A100", "--after-any", parent_id,
@@ -288,8 +288,9 @@ def test_prelaunch_rc74_requeues_without_cascade_kill_and_after_any(tmp_path, mo
 
     # Simulate parent_job running with runner_pid=4242 and failing pre-launch upload with rc=74
     stopped: list[str] = []
-    monkeypatch.setitem(HUB, "_stop_session", lambda s: stopped.append(s) or True)
-    with HUB["_db"](hub_dir) as db:
+    monkeypatch.setattr(_colab_state, "_stop_session", lambda s: stopped.append(s) or True)
+    monkeypatch.setattr(_colab_jobs, "_stop_session", lambda s: stopped.append(s) or True)
+    with _colab_state._db(hub_dir) as db:
         db.execute(
             "UPDATE jobs SET status='running', session='sess_bad', account='acct_a', allocated_gpu='A100', "
             "attempts=1, runner_pid=4242 WHERE id=?",
@@ -301,43 +302,43 @@ def test_prelaunch_rc74_requeues_without_cascade_kill_and_after_any(tmp_path, mo
         )
         job_row = db.execute("SELECT * FROM jobs WHERE id=?", (parent_id,)).fetchone()
 
-    rc = HUB["_finalize_remote_watcher"](hub_dir, None, job_row, 4242, 74, "upload timeout", leased=True)
+    rc = _colab_jobs._finalize_remote_watcher(hub_dir, None, job_row, 4242, 74, "upload timeout", leased=True)
     assert rc == 74
-    with HUB["_db"](hub_dir) as db:
+    with _colab_state._db(hub_dir) as db:
         p = db.execute("SELECT status, session, runner_pid, last_note FROM jobs WHERE id=?", (parent_id,)).fetchone()
         assert p["status"] == "queued" and p["session"] is None and p["runner_pid"] is None
         assert "auto-requeued" in p["last_note"]
         lease = db.execute("SELECT idle_since FROM leases WHERE session='sess_bad'").fetchone()
-        assert lease["idle_since"] == HUB["RETIRING_LEASE"]
+        assert lease["idle_since"] == _colab_state.RETIRING_LEASE
         # Strict child MUST remain queued (waiting), NOT cascade-killed!
         strict = db.execute("SELECT * FROM jobs WHERE name='strict_child'").fetchone()
-        assert HUB["_dependency_state"](db, strict)[0] == "wait"
+        assert _colab_jobs._dependency_state(db, strict)[0] == "wait"
 
         # If parent permanently fails, strict_child blocks while --after-any loose_child becomes ready!
         db.execute("UPDATE jobs SET status='failed' WHERE id=?", (parent_id,))
         loose = db.execute("SELECT * FROM jobs WHERE name='loose_child'").fetchone()
-        assert HUB["_dependency_state"](db, strict)[0] == "blocked"
-        assert HUB["_dependency_state"](db, loose)[0] == "ready"
+        assert _colab_jobs._dependency_state(db, strict)[0] == "blocked"
+        assert _colab_jobs._dependency_state(db, loose)[0] == "ready"
 
 
 def test_proxy_preflight_and_transport_timeout_separation(tmp_path, monkeypatch):
     hub_dir = tmp_path / "hub"
     calls: list[str] = []
-    monkeypatch.setitem(HUB, "_pool_command", lambda cmd: calls.append(cmd) or (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 60)))
+    monkeypatch.setattr(_colab_state, "_pool_command", lambda cmd: calls.append(cmd) or (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 60)))
 
     # 1. Unhealthy proxy skips alloc completely and writes ZERO gpu_cooldowns
-    monkeypatch.setattr(HUB["colab_runtime"], "check_colab_proxy_health", lambda **_: {"ok": False, "error": "URLError: proxy down"})
-    with HUB["_db"](hub_dir) as db:
-        acct, gpu, note = HUB["_allocate"]({"gpus": "H100,A100", "high_mem": 0}, ["acct_a", "acct_b"], "s1", db=db)
+    monkeypatch.setattr(_colab_state.colab_runtime, "check_colab_proxy_health", lambda **_: {"ok": False, "error": "URLError: proxy down"})
+    with _colab_state._db(hub_dir) as db:
+        acct, gpu, note = _colab_state._allocate({"gpus": "H100,A100", "high_mem": 0}, ["acct_a", "acct_b"], "s1", db=db)
         assert acct is None and "proxy unhealthy" in note
         assert calls == []
         assert db.execute("SELECT count(*) FROM gpu_cooldowns").fetchone()[0] == 0
 
     # 2. Healthy proxy + 2 consecutive TimeoutExpired aborts early with short transport cooldown (<=300s, not 1800s)
-    monkeypatch.setattr(HUB["colab_runtime"], "check_colab_proxy_health", lambda **_: {"ok": True, "latency_ms": 120.0})
+    monkeypatch.setattr(_colab_state.colab_runtime, "check_colab_proxy_health", lambda **_: {"ok": True, "latency_ms": 120.0})
     now = 10000.0
-    with HUB["_db"](hub_dir) as db:
-        acct, gpu, note = HUB["_allocate"]({"gpus": "H100,A100", "high_mem": 0}, ["acct_a", "acct_b"], "s1", db=db, now_ts=now)
+    with _colab_state._db(hub_dir) as db:
+        acct, gpu, note = _colab_state._allocate({"gpus": "H100,A100", "high_mem": 0}, ["acct_a", "acct_b"], "s1", db=db, now_ts=now)
         assert acct is None and "transport/proxy stalled" in note
         assert len(calls) == 2  # Stopped after 2 timeouts instead of burning all 4 tier x account combinations
         rows = db.execute("SELECT cooldown_until, last_error FROM gpu_cooldowns").fetchall()
@@ -358,6 +359,6 @@ def test_extract_error_from_log_strips_colab_update_and_pool_banners(tmp_path):
         "[colab] To silence this check, set \"enable_update_check\": false in ~/.config/colab-cli/settings.json\n",
         encoding="utf-8",
     )
-    note = HUB["_extract_error_from_log"](log, 124)
+    note = _colab_plan._extract_error_from_log(log, 124)
     assert "real upload socket reset" in note
     assert "enable_update_check" not in note

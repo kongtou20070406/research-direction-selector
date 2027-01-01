@@ -44,7 +44,7 @@ rds ops update --apply                   # Fast-forward clean checkouts, rebuild
 
 ### Multi-Backend Worker & Reviewer Routing
 
-`scripts/rds_profile.py` resolves external worker (`scripts/dispatch_gpt.py`) and blind-reviewer (`skills/paper-write/scripts/review_panel.py`) backends automatically without hardcoding a single router:
+`rds/kernel/profile.py` resolves external worker (`scripts/dispatch_gpt.py`) and blind-reviewer (`rds review`) backends automatically without hardcoding a single router:
 1. Explicit override via `RDS_PROVIDER_BACKEND` or `"provider_backend"` in `~/.config/rds/profile.json` (`magpie`, `codex`, `claude`, or `openai-http`).
 2. `magpie` when `[model_providers.magpie]` is present in `~/.codex/config.toml`.
 3. Native `codex` CLI (`codex exec`) using your configured Codex login and default model whenever role aliases (`engineering-worker`, `independent-reviewer`, etc.) are unmapped.

@@ -8,12 +8,14 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import check_routes  # noqa: E402
-import rds_taste  # noqa: E402
+from rds.memory import taste as rds_taste  # noqa: E402  # noqa: E402
 import skill_router  # noqa: E402
 
 

@@ -11,12 +11,14 @@ import fitz  # type: ignore[import-not-found]
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 import rds_cli  # noqa: E402
-import rds_commands  # noqa: E402
-import rds_revision_pdf as rrp  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402
+from rds.doc import revision_pdf as rrp  # noqa: E402
 
 
 def _make_sample_pdf(path: Path, pages: list[str], *, toc: list[list] | None = None) -> None:
@@ -151,7 +153,7 @@ def test_revision_pdf_full_two_front_pages_links_annots_toc_and_cli(tmp_path: Pa
 
     # Zero-LLM starter spec scaffolder detects changed pages
     init_p = tmp_path / "starter.json"
-    assert rrp.main([str(new_pdf), "--old", str(old_pdf), "--init-spec", str(init_p), "--paper-name", "DEMO"]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_revision_pdf']).main_revision_pdf([str(new_pdf), "--old", str(old_pdf), "--init-spec", str(init_p), "--paper-name", "DEMO"]) == 0
     starter = json.loads(init_p.read_text(encoding="utf-8"))
     assert starter["paper_name"] == "DEMO" and starter["changed_pages_detected"] == [1, 2]
 
@@ -178,7 +180,7 @@ def test_revision_pdf_fail_closed_security_quote_checks_and_caps(tmp_path: Path)
     # Deeply nested JSON fails closed with exit 2 (no unhandled RecursionError traceback)
     deep_spec = tmp_path / "deep.json"
     deep_spec.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
-    assert rrp.main([str(pdf), "--spec", str(deep_spec), "--dry-run"]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_revision_pdf']).main_revision_pdf([str(pdf), "--spec", str(deep_spec), "--dry-run"]) == 2
 
     # 2. Strict quote verification fails closed on unmatched quote; --allow-unmatched-quotes degrades cleanly
     bad_q = dict(spec, highlights=[{"page": 1, "quote": "nonexistent phantom sentence", "category": "needs_check", "note": "Missing."}])
@@ -224,7 +226,5 @@ def test_revision_pdf_fail_closed_security_quote_checks_and_caps(tmp_path: Path)
     with pytest.raises(ValueError, match="not found"):
         rrp.build_revision_pdf(pdf, bad_occ, out_pdf=tmp_path / "occ.pdf", strict_quotes=True)
 
-    # 4. Caps & command budgets stay strictly green
+    # 4. Command budgets stay strictly green (per-module line caps enforced centrally by test_doc_hygiene)
     assert rds_commands.validate_commands(ROOT) == []
-    assert len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
-    assert len((ROOT / "scripts" / "rds_revision_pdf.py").read_text(encoding="utf-8").splitlines()) <= 1_000

@@ -1,12 +1,13 @@
-import importlib.util
+import sys
 from pathlib import Path
 
 import fitz
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("layout_audit", ROOT / "skills" / "latex-typeset" / "scripts" / "layout_audit.py")
-la = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(la)
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from rds.doc import layout as la  # noqa: E402
 
 
 def test_parse_tex_log_tracks_nested_files_and_issues():
