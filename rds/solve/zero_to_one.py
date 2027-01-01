@@ -506,8 +506,63 @@ def evaluate_task_consolidation(
     return {**dec, "accepted": bool(dec["ok"]), "validity": validity, "behavior": behavior}
 
 
-def build_stall_pivot_pack(reason: str = "", *, drift_signals: list[str] | None = None) -> dict[str, Any]:
-    return {"triggered": True, "reason": reason or "stall_or_upstream_drift", "epistemic_boundary": EPISTEMIC_BOUNDARY, "mandatory_preflight": KILL_SWITCHES[0]["check"], "kill_switches": [f"{k['id']}: {k['title']}" for k in KILL_SWITCHES], "anti_patching_lifts": [f"{s['id']}: {s['move']}" for s in STRUCTURAL_LIFTS], "drift_signals": list(drift_signals or [])[:3]}
+def _cross_domain_analogies_for_stall(
+    query: str, *, project_root: Path | None = None, exclude_project: str = "", limit: int = 3,
+) -> list[dict[str, Any]]:
+    q = str(query or "").strip()
+    if not q:
+        return []
+    try:
+        from rds.kernel import profile as _profile
+        from rds.kernel import workspace as _ws
+        from rds.memory import ctx_analogy as _can
+        from rds.memory import ctx_graph as _cg
+        prof = _profile.load_profile()
+        store_root = str(prof.get("tracekb_root") or "").strip() if isinstance(prof, dict) else ""
+        root = Path(project_root).expanduser().resolve() if project_root else Path(_ws.discover_workspace()["project_root"]).resolve()
+        gdirs = _can.resolve_graph_dirs(project_root=root, profile_store_root=(store_root or None), include_local=True)
+        if not gdirs:
+            return []
+        excl = exclude_project or root.name
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for gd in gdirs:
+            try:
+                res = _can.find_cross_domain_analogies(_cg.ContextGraph(gd, auto_init=False), q, exclude_project=excl, limit=limit)
+            except Exception:
+                continue
+            for item in res.get("analogies") or []:
+                key = (str(item.get("source_project") or "").casefold(), str(item.get("logical_id") or item.get("node_id") or ""))
+                if key not in seen:
+                    seen.add(key)
+                    out.append({
+                        "source_project": item.get("source_project", ""),
+                        "title": item.get("title", ""),
+                        "shared_obstructions": list(item.get("shared_obstructions") or []),
+                        "transferable_operator": item.get("transferable_operator", ""),
+                        "unverified_in_current": list(item.get("unverified_in_current") or []),
+                        "falsification_probe_hint": item.get("falsification_probe_hint", ""),
+                        "untrusted_data": bool(item.get("untrusted_data", False)),
+                    })
+        return out[: max(0, int(limit))]
+    except Exception:
+        return []
+
+
+def build_stall_pivot_pack(
+    reason: str = "", *, drift_signals: list[str] | None = None,
+    project_root: Path | None = None, query: str = "", exclude_project: str = "", limit: int = 3,
+) -> dict[str, Any]:
+    q_eff = query.strip() or " ".join(x for x in (reason, *(drift_signals or ())) if str(x).strip())
+    analogies = _cross_domain_analogies_for_stall(q_eff, project_root=project_root, exclude_project=exclude_project, limit=limit)
+    return {
+        "triggered": True, "reason": reason or "stall_or_upstream_drift", "epistemic_boundary": EPISTEMIC_BOUNDARY,
+        "mandatory_preflight": KILL_SWITCHES[0]["check"],
+        "kill_switches": [f"{k['id']}: {k['title']}" for k in KILL_SWITCHES],
+        "anti_patching_lifts": [f"{s['id']}: {s['move']}" for s in STRUCTURAL_LIFTS],
+        "drift_signals": list(drift_signals or [])[:3],
+        "cross_domain_analogies": analogies,
+    }
 
 
 def auto_trigger_on_stall(stall_rounds: int, *, reason: str = "") -> dict[str, Any] | None:
@@ -625,14 +680,36 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rds zero-to-one", description="Zero-to-One structural lifts, Comparator audit & C_task.")
     ap.add_argument("--mode", choices=("all", "theory", "method", "stall"), default="all")
     ap.add_argument("--check-specs", type=Path, default=None)
+    ap.add_argument("--query", default="", help="Optional problem/obstruction query for cross-domain analogies")
+    ap.add_argument("--project-root", type=Path, default=None, help="Optional project root for graph discovery")
+    ap.add_argument("--exclude-project", default="", help="Project name to exclude from cross-domain analogies")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(raw)
     if args.check_specs is not None:
         res = audit_comparator_spec_separation(args.check_specs)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
-    payload = build_stall_pivot_pack("manual_query") if args.mode == "stall" else {"epistemic_boundary": EPISTEMIC_BOUNDARY, "kill_switches": list(KILL_SWITCHES), "structural_lifts": list(STRUCTURAL_LIFTS)}
-    print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else format_audit_rubric("method" if args.mode == "method" else "theory"))
+    if args.mode == "stall":
+        payload = build_stall_pivot_pack("manual_query", project_root=args.project_root, query=args.query, exclude_project=args.exclude_project)
+        analogies = list(payload.get("cross_domain_analogies") or [])
+    else:
+        analogies = _cross_domain_analogies_for_stall(args.query, project_root=args.project_root, exclude_project=args.exclude_project) if args.query.strip() else []
+        payload = {"epistemic_boundary": EPISTEMIC_BOUNDARY, "kill_switches": list(KILL_SWITCHES), "structural_lifts": list(STRUCTURAL_LIFTS), **({"cross_domain_analogies": analogies} if analogies else {})}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        txt = format_audit_rubric("method" if args.mode == "method" else "theory")
+        if analogies:
+            a_lines = ["\n- Cross-Domain Analogies:"]
+            for idx, item in enumerate(analogies, 1):
+                unv = "; ".join(str(x) for x in (item.get("unverified_in_current") or [])[:3]) or "none"
+                a_lines.append(
+                    f"  ({idx}) [{item.get('source_project', 'unknown')}] {item.get('title', '')} | "
+                    f"op={str(item.get('transferable_operator') or '')[:100]} | "
+                    f"unverified={unv[:100]} | probe={str(item.get('falsification_probe_hint') or '')[:100]}"
+                )
+            txt = txt + "\n".join(a_lines)
+        print(txt)
     return 0
 
 

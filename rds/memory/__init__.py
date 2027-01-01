@@ -9,6 +9,7 @@ sys.dont_write_bytecode = True
 __all__ = [
     "consolidate",
     "ctx_adapters",
+    "ctx_analogy",
     "ctx_cli",
     "ctx_graph",
     "ctx_ingest",

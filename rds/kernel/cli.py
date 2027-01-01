@@ -86,39 +86,67 @@ def _default_tracekb_worker_runner(
     return rc, str(res.get("reply") or ""), str(res.get("error") or res.get("stderr") or "")[:240]
 
 
+def _default_build_graph_wake(project_root: Path, *, max_tokens: int = 450, max_chars: int = 1_800) -> str:
+    def _toks(s: str) -> int:
+        cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+        return cjk + (len(s) - cjk + 3) // 4
+    root, cg, cl = Path(project_root).expanduser(), _load_domain("rds.memory.ctx_graph"), _load_domain("rds.memory.ctx_lenses")
+    for gdir in (root / ".rds" / "context_graph", root / ".rds" / "graph"):
+        try:
+            np = gdir / "nodes.jsonl"
+            if not np.is_file(): continue
+            raw_lines = [ln for ln in np.read_text(encoding="utf-8").split("\n") if ln.strip()]
+            parsed = [json.loads(ln) for ln in raw_lines]
+            if not parsed or not all(isinstance(o, dict) and isinstance(o.get("id"), str) and o["id"].strip() and isinstance(o.get("logical_id"), str) and o["logical_id"].strip() for o in parsed): continue
+            g = cg.ContextGraph(gdir, auto_init=False)
+            st = g.stats()
+            if int(st.get("node_count") or 0) <= 0 or g.get_node(parsed[0]["id"]) is None: continue
+            budget = min(450, max(1, int(max_tokens)))
+            hdr, ftr = f"[RDS Graph Wake · {root.name}]", "Graph CLI: rds memory graph <context|challenge|analogy|audit|search>"
+            pack = cl.build_active_context(g, max_tokens=max(1, budget - _toks(hdr) - _toks(ftr) - 24))
+            stat_ln = f"Graph: nodes={st.get('node_count', 0)} edges={st.get('edge_count', 0)} coverage={pack.get('coverage', 'unknown')} decision_allowed={pack.get('decision_allowed', False)}"
+            body = [hdr, stat_ln] if (_toks(f"{hdr}\n{stat_ln}\n{ftr}") <= budget and len(hdr) + len(stat_ln) + len(ftr) + 2 <= max_chars) else [hdr]
+            chals = list(pack.get("challenges") or [])[:2]
+            extras = (["Challenges: " + " | ".join(f"{c.get('kind', '')}: {str(c.get('prompt', ''))[:80]}" for c in chals)] if chals else []) + [ln for ln in str(pack.get("rendered") or "").splitlines() if ln.strip()]
+            for cand in extras:
+                trial = "\n".join([*body, cand, ftr])
+                if _toks(trial) <= budget and len(trial) <= max_chars: body.append(cand)
+            res = "\n".join([*body, ftr])
+            return res if (_toks(res) <= budget and len(res) <= max_chars) else (ftr[:max_chars] if _toks(ftr) <= budget else "")
+        except Exception:
+            continue
+    return ""
+
+
 def _default_ingest_code_diff(**code_diff: Any) -> Any:
     gdir = Path(str(code_diff.get("repo_root") or "")).expanduser() / ".rds" / "graph"
-    if not (gdir / "nodes.jsonl").is_file():
-        return None
-    cg = _load_domain("rds.memory.ctx_graph")
+    if not (gdir / "nodes.jsonl").is_file(): return None
     tid, dsha = str(code_diff.get("task_id") or "worker"), str(code_diff.get("diff_sha256") or "")[:12]
     payload = {"kind": "code_diff", **code_diff}
     raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-    lid = f"code_diff:{tid}:{dsha}" if dsha else f"code_diff:{tid}"
-    return cg.ContextGraph(gdir, auto_init=False).add_node(logical_id=lid, payload=payload, raw_bytes=raw, tags=("code_diff", "rds_ask"))
+    return _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False).add_node(
+        logical_id=(f"code_diff:{tid}:{dsha}" if dsha else f"code_diff:{tid}"), payload=payload, raw_bytes=raw, tags=("code_diff", "rds_ask"),
+    )
 
 
 def ensure_hooks_registered() -> None:
     """Idempotently register all cross-layer composition-root hooks on `DEFAULT_REGISTRAR`."""
     reg = _state.DEFAULT_REGISTRAR
-    if reg.get_hook("audit_human_document") is None:
-        reg.register_hook("audit_human_document", lambda *a, **kw: _load_domain("rds.doc.audit_prose").audit_human_document(*a, **kw))
-    if reg.get_hook("is_auditable_human_relpath") is None:
-        reg.register_hook("is_auditable_human_relpath", lambda *a, **kw: _load_domain("rds.doc.audit_prose").is_auditable_human_relpath(*a, **kw))
-    if reg.get_hook("tracekb_worker_runner") is None:
-        reg.register_hook("tracekb_worker_runner", _default_tracekb_worker_runner)
-    if reg.get_hook("dispatch_worker") is None:
-        reg.register_hook("dispatch_worker", lambda *a, **kw: _load_domain("rds.compute.dispatch").dispatch_worker(*a, **kw))
-    if reg.get_hook("issue_artifact_receipt") is None:
-        reg.register_hook("issue_artifact_receipt", lambda *a, **kw: _load_domain("rds.doc.paper_basis").issue_artifact_receipt(*a, **kw))
-    if reg.get_hook("call_reviewer_json") is None:
-        reg.register_hook("call_reviewer_json", lambda *a, **kw: _load_domain("rds.doc.review_core").call_reviewer_json(*a, **kw))
-    if reg.get_hook("probe_proofline_capabilities") is None:
-        reg.register_hook("probe_proofline_capabilities", lambda *a, **kw: _load_domain("rds.compute.proofline").probe_proofline_capabilities(*a, **kw))
-    if reg.get_hook("scan_upstream_drift") is None:
-        reg.register_hook("scan_upstream_drift", lambda *a, **kw: _load_domain("rds.solve.audit").scan_upstream_drift(*a, **kw))
-    if reg.get_hook("ingest_code_diff") is None:
-        reg.register_hook("ingest_code_diff", _default_ingest_code_diff)
+    hooks = (
+        ("audit_human_document", lambda *a, **kw: _load_domain("rds.doc.audit_prose").audit_human_document(*a, **kw)),
+        ("is_auditable_human_relpath", lambda *a, **kw: _load_domain("rds.doc.audit_prose").is_auditable_human_relpath(*a, **kw)),
+        ("tracekb_worker_runner", _default_tracekb_worker_runner),
+        ("dispatch_worker", lambda *a, **kw: _load_domain("rds.compute.dispatch").dispatch_worker(*a, **kw)),
+        ("issue_artifact_receipt", lambda *a, **kw: _load_domain("rds.doc.paper_basis").issue_artifact_receipt(*a, **kw)),
+        ("call_reviewer_json", lambda *a, **kw: _load_domain("rds.doc.review_core").call_reviewer_json(*a, **kw)),
+        ("probe_proofline_capabilities", lambda *a, **kw: _load_domain("rds.compute.proofline").probe_proofline_capabilities(*a, **kw)),
+        ("scan_upstream_drift", lambda *a, **kw: _load_domain("rds.solve.audit").scan_upstream_drift(*a, **kw)),
+        ("ingest_code_diff", _default_ingest_code_diff),
+        ("build_graph_wake", _default_build_graph_wake),
+    )
+    for name, fn in hooks:
+        if reg.get_hook(name) is None:
+            reg.register_hook(name, fn)
     if reg.get_hook("deliverable_gate") is None:
         def _gate(*a, **kw):
             kw.setdefault("doc_auditor", reg.get_hook("audit_human_document"))
