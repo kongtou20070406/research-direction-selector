@@ -343,6 +343,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--elevation-available", action="store_true")
     ap.add_argument("--gpu-min", type=float, default=0.0)
     ap.add_argument("--probe-min", type=float, default=0.0)
+    ap.add_argument("--subtasks", type=int, default=1)
+    ap.add_argument("--parallel-workers", type=int, default=1)
+    ap.add_argument("--rationale", default="")
+    ap.add_argument("--deadline", action="store_true")
     ap.add_argument("--unprobed", action="store_true")
     ap.add_argument("--falsify-line", default="")
     ap.add_argument("--ab-poll", action="store_true")
@@ -356,7 +360,10 @@ def main(argv: list[str] | None = None) -> int:
     res = decide_top_level(
         args.target, args.summary, overnight=args.overnight, record=not args.dry_run,
         chosen_kind=args.chosen, alternative_kind=args.alt, elevation_available=args.elevation_available,
-        gpu_minutes=args.gpu_min, cpu_probe_minutes=args.probe_min, probed_yet=not args.unprobed,
+        gpu_minutes=args.gpu_min, cpu_probe_minutes=args.probe_min,
+        subtasks=args.subtasks, parallel_workers=args.parallel_workers,
+        rationale=args.rationale, deadline_freeze=args.deadline,
+        probed_yet=not args.unprobed,
         falsification_line=args.falsify_line, ab_poll=args.ab_poll,
         changes_goal_or_sampling=args.changes_goal_or_sampling,
         deletes_prose_or_verified_component=args.deletes_prose_or_component,

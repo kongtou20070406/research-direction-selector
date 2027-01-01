@@ -892,6 +892,10 @@ def main(argv: list[str] | None = None) -> int:
     p_dc.add_argument("--elevation-available", action="store_true")
     p_dc.add_argument("--gpu-min", type=float, default=0.0)
     p_dc.add_argument("--probe-min", type=float, default=0.0)
+    p_dc.add_argument("--subtasks", type=int, default=1)
+    p_dc.add_argument("--parallel-workers", type=int, default=1)
+    p_dc.add_argument("--rationale", default="")
+    p_dc.add_argument("--deadline", action="store_true")
     p_dc.add_argument("--unprobed", action="store_true")
     p_dc.add_argument("--falsify-line", default="")
     p_dc.add_argument("--ab-poll", action="store_true")
@@ -962,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
         dec_res = decide_and_record(
             args.target, args.summary, record=not args.dry_run, chosen_kind=args.chosen, alternative_kind=args.alt,
             elevation_available=args.elevation_available, gpu_minutes=args.gpu_min, cpu_probe_minutes=args.probe_min,
+            subtasks=args.subtasks, parallel_workers=args.parallel_workers, rationale=args.rationale, deadline_freeze=args.deadline,
             probed_yet=not args.unprobed, falsification_line=args.falsify_line, ab_poll=args.ab_poll,
             changes_goal_or_sampling=args.changes_goal_or_sampling,
             deletes_prose_or_verified_component=args.deletes_prose_or_component, consecutive_failures=args.failures,
