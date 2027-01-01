@@ -283,12 +283,13 @@ def render_semantic_ir_markdown(pack: dict[str, Any]) -> str:
     pl = b.get("placement") or {}
     lean = b.get("lean_audit") or {}
     rb = pack["review_budget"]
+    thesis_lead = b.get("thesis") or "Core research objective and verified outcomes summarized in sequential reading order below."
     lines = [
-        f"# Semantic IR Pack — {b.get('project_name', 'Project')} (`basis={b.get('basis_sha16', '')}`)",
-        f"> Generated: {pack['generated_at']} | Evidence SHA: `{b.get('evidence_sha16', '')}` | "
-        f"Review Budget: `{rb['rounds_used']}/{rb['max_rounds']}` rounds on current basis",
+        f"# Research Summary & Semantic IR — {b.get('project_name', 'Project')}",
+        f"<!-- rds:basis={b.get('basis_sha16', '')} evidence={b.get('evidence_sha16', '')} generated={pack['generated_at']} -->",
+        f"> **Core Takeaway**: {thesis_lead} (Review budget used on current basis: `{rb['rounds_used']}/{rb['max_rounds']}`).",
         "",
-        "## 1. Core Framing (`Front-End Semantic IR`)",
+        "## 1. Problem, Foil & Concrete Example",
         f"- **Central Thesis**: {b.get('thesis') or '(unset)'}",
         f"- **Opening ABT Foil**: {b.get('abt_foil') or '(unset)'}",
         f"- **Single Running Example**: {b.get('running_example') or '(unset)'}",
@@ -456,13 +457,14 @@ def export_cleanroom_handoff_zip(
         return _KV_SECRET_RE.sub(r"\1<REDACTED_SECRET>\2", res)
 
     readme_lines = [
-        f"# Clean-Room Handoff Bundle — {root.name} (`audience={aud}`)",
+        f"# Research Handoff Guide — {root.name}",
         "",
-        "## 1. Cold-Start Guide (中文导读与核验入口)",
-        f"- **领域配置 (Domain Profile)**: `{pins['domain_profile']}`",
-        f"- **核心主命题 (Thesis)**: {pack['basis'].get('thesis') or '(see GOAL.md)'}",
-        "- **包含内容**: `semantic_ir_pack.md`（前端语义 IR）、`manifest.json`（全量计数与 SHA-256）、精简源码与证伪墓碑（含 `un_prune_trigger`）。",
-        "- **安全过滤**: 已自动剥离宿主绝对路径、符号链接/目录联接、`.git`/密钥与 `>10 MB` 权重/数据集文件。",
+        f"> **Core Takeaway**: {pack['basis'].get('thesis') or 'Self-contained research handoff bundle (see GOAL.md for problem definition).'}",
+        "",
+        "## 1. Cold-Start Reading Order",
+        f"- **Domain Profile**: `{pins['domain_profile']}` (intended audience: `{aud}`).",
+        "- **Included Contents**: `semantic_ir_pack.md` (sequential research summary & claim locks), `manifest.json` (counts & digests), source code, and falsified dead ends (with `un_prune_trigger`).",
+        "- **Sanitization**: Host paths, symlinks/junctions, `.git` metadata, secrets, and `>10 MB` weight artifacts have been stripped.",
     ]
     if pins["closed_tombstones"]:
         readme_lines.extend(["", "## 2. Falsified Dead-Ends & Un-Prune Triggers (防重踩死胡同)"])

@@ -619,9 +619,8 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         or (Path(ws["paper_dir"]) if ws.get("paper_dir") else None)
     )
     behavior_exp: dict[str, Any] | None = None
-    coverage_summary = cli._load_script("rds_paper_cockpit").integrate_verify_checks(
-        paper_target, root, checks_run, check_statuses, errors, warnings
-    )
+    cli._load_script("rds_human_doc").integrate_verify_human_doc(target, checks_run, check_statuses, errors, warnings)
+    coverage_summary = cli._load_script("rds_paper_cockpit").integrate_verify_checks(paper_target, root, checks_run, check_statuses, errors, warnings)
     if paper_target and paper_target.is_dir() and any(paper_target.rglob("*.tex")):
         checks_run.extend(["paper_gate", "manuscript_formal"])
         pg_errs, pg_warns, _ = cli._load_skill("paper-write", "paper_gate").run_readonly_checks(

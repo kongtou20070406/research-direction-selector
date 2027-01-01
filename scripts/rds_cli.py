@@ -35,7 +35,7 @@ Core 6 Verbs (Obelisk-style low-friction entry; start here):
   ops <subcmd> [args...]              Grouped infra/ops entry (`update`, `install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 Direct Specialist & Ops Aliases (100% backward compatible):
-  Paper    : paper | paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset
+  Paper    : doc | paper | paper-audit | issues | pitch | brief | polish-start | polish-check | polish-done | gate | typeset
              fig | bib | behavior | cadence | bilingual | revision-pdf | plain
   Research : pin | decide | program | formal | efficiency | probe | timeline | resources | taste | kb | recall | session | handoff
   Infra    : sim | update | colab | quota | hub | setup | env | init | doctor | check | probe-harnesses | sync
@@ -44,6 +44,7 @@ Direct Specialist & Ops Aliases (100% backward compatible):
 OPS_SUBCOMMANDS = frozenset(
     {
         "update",
+        "doc",
         "install-cli",
         "resources",
         "colab",
@@ -357,6 +358,7 @@ def _cmd_ops(rest: list[str]) -> int:
 
 _ROUTES: dict[str, tuple] = {
     "status": ("script", "rds_status", "main", (), None),
+    "doc": ("script", "rds_human_doc", "main", (), None),
     "paper": ("script", "rds_paper_cockpit", "main", (), None),
     "frontier": ("script", "rds_frontier", "main_frontier", (), None),
     "ask": ("fn", _cmd_ask),
