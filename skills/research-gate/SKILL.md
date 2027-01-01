@@ -5,22 +5,20 @@ description: Vet ML/AI research proposals, model architectures, loss functions, 
 
 # Pre-Code Research Gate
 
-Define hypothesis, error regime, and falsification threshold before compute. Keep `GOAL.md` gate-free. Run `rds status --ai`, `rds verify --json`, `rds review --mode code-audit`, `rds program`, `rds ask`/`swarm`, and `rds sync` silently (prompt only on `upgrade_reinit.requires_human`).
+State the hypothesis, failure regime, and falsification line before GPU compute. Keep `GOAL.md` free of gate clutter. Run `rds status --ai`, `rds verify --json`, `rds review --mode code-audit`, `rds program`, `rds ask`/`swarm`, and `rds sync` silently (prompt only on `upgrade_reinit.requires_human`).
 
-## Epistemic Split & Calibration
+## Exploration vs. Paper Evidence
 
-- **`solve` vs `paper`**: In `solve`, falsify early (`<=10`L counterexample, 1-seed probe, `Hypothesis`, Z3 `unsat`, 0-GPU Proofline via `rds formal --mode solve`; `sorry` ok) and run a 1-second CPU trivial-shortcut ceiling check (`data_shortcut_probe.py`). In `paper`, require open benchmarks, matched baselines, val-only selection, `TABLE_PLAN.json`, paired 95% CIs, zero `sorry`.
-- **Decision agency (`rds paper decide`)**: Probe `<=15m` 0-GPU forks first and execute reversible dominating steps with a rollback line (ban strawman A/B; escalate only goal/sampling, `>=15m` GPU, or `>=2` stalls).
-- **Method/theory audits**: `--mode method-audit` (`/unify`) cuts patchwork switches; `--mode theory-audit` (`/lakatos`) elevates objects.
-- **Anti-reinvention**: `rds frontier check`/`scan` (`>14d` stale) before new designs/losses; note delta vs 2–3 papers; log via `rds frontier add`.
-- **4-state calibration (`rds program calibrate`)**: `confirmed`, `falsified`, `unproven` (never `falsified`), `out_of_domain`. Exit-1 locks: contamination, parity, seal/eval integrity, leases, `--no-sorry`/compile.
-- **Fidelity**: Degraded runs (`--degraded-from`/`--degraded-fallback`) cannot confirm/falsify; `--unmatched-stabilizers` confounds attribution; split `mechanism_isolation` vs `system_integration`.
+- **`solve` vs. `paper`**: In `solve`, falsify cheaply (`<= 10L` CPU counterexample, 1-seed probe, `Hypothesis`/Z3 via `rds formal --mode solve`, `sorry` ok) and run a 1s shortcut check (`data_shortcut_probe.py`). In `paper`, require open benchmarks, matched baselines, val-only selection, `TABLE_PLAN.json`, paired 95% CIs, and 0 `sorry` (`--no-sorry`).
+- **Cheap forks first**: Test `<= 15m` 0-GPU forks directly (`rds paper decide`) and run dominating reversible steps with a rollback check. Ask only on goal/sampling changes, `>= 15m` GPU runs, real tradeoffs, or `>= 2` stalls.
+- **Prior art and stalls**: Run `rds frontier check`/`scan` (>14d stale) before new losses/architectures; log findings via `rds frontier add`. After two stalls, stop patching—run `rds zero-to-one`, `--mode method-audit` (`/unify`), or `--mode theory-audit` (`/lakatos`).
+- **Result labels (`rds program calibrate`)**: `confirmed`, `falsified`, `unproven` (never coerce to `falsified`), `out_of_domain`. Degraded runs (`--degraded-from`/`--degraded-fallback`) never confirm/falsify; flag `--unmatched-stabilizers` and split `mechanism_isolation` vs `system_integration`.
 
-## Runtime, North Star & Ownership
+## Execution, State, and Ownership
 
-1. **Runtime**: `rds program run exec` (3-state `SEALED->ACTIVE->TERMINAL`, TTL lease, eval SHA-256; `<5m` CPU probes bypass); log `rds program evolve` & `handoff-check`.
-2. **North star & compute**: `rds program split` on stalls/`falsified`; `rds program align` (`PROXY_DRIFT`; `>=2` falsified -> human `REVISE_GOAL_PROPOSAL`, never shrink `GOAL.md`); check `<=3x` Proofline (`rds efficiency`, `>=15m`), `torch_guard.py`, `scratch <=5 GB`.
-3. **Ownership**: Judge cuts by paired 95% CI, check `NOTEBOOK.md` (`<=40L`) & `obelisk`, draw Mermaid data-flow on redesigns. Lead owns `reference/`, `engine/` kernels ([Verification](references/formal-verification-pyramid.md)), `eval/`, prose/figures/LaTeX; delegate `>20`L scripts via `dispatch_gpt.py`; `swarm` per [Parallel](references/multi-agent-parallel-playbook.md) §5; zero polling.
+1. **Runs & handoffs**: `rds program run exec` (`SEALED->ACTIVE->TERMINAL`, TTL leases, eval SHA-256; `< 5m` CPU probes bypass). Log `rds program evolve` and pack/verify handoffs (`rds handoff pack`/`verify`, `handoff-check`).
+2. **Goals & compute**: `rds program split` on stalls/`falsified`, `rds program align` (`PROXY_DRIFT`; after `>= 2` falsified checks propose a goal revision instead of shrinking `GOAL.md`), `rds efficiency` (`<= 3x` roofline, `>= 15m`), `torch_guard.py`, `scratch <= 5 GB`.
+3. **Ownership**: Keep `NOTEBOOK.md` (`<= 40L`) & `.rds/state.json` current, draw Mermaid data-flow on redesigns, check `obelisk --no-refresh`. Own `reference/`, `engine/` kernels ([Verification](references/formal-verification-pyramid.md)), `eval/`, prose, figures, LaTeX; delegate `> 20L` scripts via `dispatch_gpt.py` or `rds swarm` ([Parallel](references/multi-agent-parallel-playbook.md) §5).
 
 ## Read on Demand
 

@@ -19,10 +19,14 @@ def _isolate_compute_leases(tmp_path, monkeypatch):
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 SCRIPTS = REPO_ROOT / "extras/ops"
 SHIM_SCRIPTS = REPO_ROOT / "skills/research-gate/scripts"
-hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))["main"].__globals__
-center = runpy.run_path(str(SCRIPTS / "research_hub.py"))
+from _colab_test_helpers import make_colab_hub_view  # noqa: E402
+from extras.ops.hub import collector as _hub_collector  # noqa: E402
+hub = make_colab_hub_view()
+center = vars(_hub_collector)
 
 
 def _run_colab(bash, repo, shim, script, *flags):
@@ -518,7 +522,7 @@ def test_colab_runner_signal_detach_preserves_vm_and_reattach_fetches_output(tmp
 
 
 def test_unmanaged_vms_and_absolute_in_repo_script_path(tmp_path, monkeypatch, capsys):
-    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    hub = make_colab_hub_view()
     repo = tmp_path / "repo"
     (repo / "sub").mkdir(parents=True)
     script_abs = repo / "sub" / "train.py"
@@ -539,7 +543,7 @@ def test_unmanaged_vms_and_absolute_in_repo_script_path(tmp_path, monkeypatch, c
              "created_at": "2026-12-03T00:00:00+00:00", "endpoint": "gpu-a100-1"},
         ],
     }
-    monkeypatch.setitem(hub["main"].__globals__, "fetch_pool_state", lambda *_a, **_k: pool)
+    monkeypatch.setitem(hub, "fetch_pool_state", lambda *_a, **_k: pool)
 
     rc_ok = hub["main"]([
         "submit", "--hub-dir", str(hub_dir), "--repo-root", str(repo),
@@ -567,7 +571,7 @@ def test_unmanaged_vms_and_absolute_in_repo_script_path(tmp_path, monkeypatch, c
 
 
 def test_g4_high_mem_entitlement_cooldown_rate_guard_warm_and_orphans(tmp_path, monkeypatch, capsys):
-    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    hub = make_colab_hub_view()
     hub_dir = tmp_path / "hub"
     pool = {
         "limits": {"max_per_account": 5, "max_sessions": 16},
@@ -579,7 +583,7 @@ def test_g4_high_mem_entitlement_cooldown_rate_guard_warm_and_orphans(tmp_path, 
         "sessions": [],
         "orphans": [{"account": "acct_primary", "endpoint": "gpu-a100-orphan-1", "hardware": "a100"}],
     }
-    monkeypatch.setitem(hub["main"].__globals__, "fetch_pool_state", lambda *_a, **_k: pool)
+    monkeypatch.setitem(hub, "fetch_pool_state", lambda *_a, **_k: pool)
 
     calls = []
 
@@ -589,7 +593,7 @@ def test_g4_high_mem_entitlement_cooldown_rate_guard_warm_and_orphans(tmp_path, 
             return subprocess.CompletedProcess(command, 1, "", "HTTP 400 Backend rejected accelerator H100 (entitlement)")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setitem(hub["main"].__globals__, "_pool_command", fake_pool_cmd)
+    monkeypatch.setitem(hub, "_pool_command", fake_pool_cmd)
 
     # warm falls past 400-entitlement H100 onto G4 with --high-mem and registers an idle lease.
     rc = hub["main"]([
@@ -621,8 +625,8 @@ def test_g4_high_mem_entitlement_cooldown_rate_guard_warm_and_orphans(tmp_path, 
 
 
 def test_daemon_reloads_when_script_mtime_changes(tmp_path, monkeypatch):
-    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
-    g = hub["_daemon"].__globals__
+    hub = make_colab_hub_view()
+    g = hub
     mtimes = [{"a": 1}, {"a": 2}]
     monkeypatch.setitem(g, "_daemon_watch_mtimes", lambda: mtimes.pop(0) if len(mtimes) > 1 else mtimes[0])
     monkeypatch.setitem(g, "dispatch_tick", lambda *_a, **_k: {"queued": 1, "running": 0, "leases": []})
@@ -636,7 +640,7 @@ def test_daemon_reloads_when_script_mtime_changes(tmp_path, monkeypatch):
 
 
 def test_job_dependency_chain_cu_estimate_and_install_daemon_dry_run(tmp_path, monkeypatch, capsys):
-    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    hub = make_colab_hub_view()
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "step1.py").write_text("print('s1')\n", encoding="utf-8")
@@ -726,7 +730,7 @@ def test_colab_runner_g4_extra_pack_and_setup_cmd(tmp_path):
 
 
 def test_submit_then_eval_chains_warm_eval_job(tmp_path, capsys):
-    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    hub = make_colab_hub_view()
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "train.py").write_text("print('train')\n", encoding="utf-8")
@@ -752,7 +756,7 @@ def test_submit_then_eval_chains_warm_eval_job(tmp_path, capsys):
 
 
 def test_submit_stage2_requires_table_plan_while_explore_is_exempt(tmp_path, capsys):
-    hub = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    hub = make_colab_hub_view()
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "train.py").write_text("print('train')\n", encoding="utf-8")
@@ -791,8 +795,8 @@ def test_submit_stage2_requires_table_plan_while_explore_is_exempt(tmp_path, cap
 
 
 def test_log_only_crash_is_failed_and_blocks_downstream_chains(tmp_path, monkeypatch, capsys):
-    hub_mod = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
-    g = hub_mod["main"].__globals__
+    hub_mod = make_colab_hub_view()
+    g = hub_mod
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "train.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
@@ -834,8 +838,8 @@ def test_log_only_crash_is_failed_and_blocks_downstream_chains(tmp_path, monkeyp
 
 
 def test_traceback_extracted_into_last_note_and_repeat_crash_breaker(tmp_path, monkeypatch, capsys):
-    hub_mod = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
-    g = hub_mod["main"].__globals__
+    hub_mod = make_colab_hub_view()
+    g = hub_mod
     repo = tmp_path / "repo"
     repo.mkdir()
     script_file = repo / "train.py"
@@ -920,7 +924,7 @@ def test_traceback_extracted_into_last_note_and_repeat_crash_breaker(tmp_path, m
 
 
 def test_preflight_missing_script_table_plan_auto_trigger_extra_pack_smoke_and_bundle_cap(tmp_path, capsys):
-    hub_mod = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
+    hub_mod = make_colab_hub_view()
     repo = tmp_path / "repo"
     repo.mkdir()
     hub_dir = tmp_path / "hub"
@@ -994,8 +998,8 @@ def test_preflight_missing_script_table_plan_auto_trigger_extra_pack_smoke_and_b
 
 
 def test_then_eval_ephemeral_l4_lease_release_and_idle_gpu_probe(tmp_path, monkeypatch, capsys):
-    hub_mod = runpy.run_path(str(SCRIPTS / "colab_hub.py"))
-    g = hub_mod["main"].__globals__
+    hub_mod = make_colab_hub_view()
+    g = hub_mod
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "train.py").write_text("print('train')\n", encoding="utf-8")
@@ -1310,7 +1314,7 @@ def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp
     assert j_drift["status"] == "failed" and "input drift detected" in j_drift["last_note"]
 
     # 4. P1 #6 + live dashboard fixes: truncated totals, missing telemetry -> unknown/None, stale local summary cleared.
-    board_mod = runpy.run_path(str(SCRIPTS / "colab_hub_board.py"))
+    board_mod = make_colab_hub_view()
     many_jobs = [
         {"id": f"j{i}", "project": "p", "name": f"q{i}", "status": "queued", "gpus": "LOCAL",
          "allocated_gpu": None, "account": "", "last_note": ""}
@@ -1640,7 +1644,7 @@ def test_ansi_rich_error_matchers_and_null_pid_orphan_dead_session_reaping(tmp_p
 
 
 def test_local_gpu_preset_is_configurable_without_hardcoded_personal_gpu(monkeypatch):
-    planning_src = (SCRIPTS / "colab_hub_planning.py").read_text(encoding="utf-8")
+    planning_src = (REPO_ROOT / "extras" / "ops" / "colab" / "plan.py").read_text(encoding="utf-8")
     assert "rtx5090" not in planning_src.lower()
 
     fake_pl = SimpleNamespace(GPU_PRESETS={"a100": "A100_PRESET", "l4": "L4_PRESET", "custom_gpu": "CUSTOM_PRESET"})
@@ -1664,7 +1668,7 @@ def test_windows_job_object_escape_and_daemon_wake(tmp_path, monkeypatch):
     import time as _time
     if str(SCRIPTS) not in _sys.path:
         _sys.path.insert(0, str(SCRIPTS))
-    import colab_hub_board as board
+    from extras.ops.colab import cli as board
 
     # 1. wake_daemon wakes sleep_or_wake immediately instead of blocking for tick_sec
     board.wake_daemon(tmp_path)
@@ -1703,7 +1707,7 @@ def test_wmi_hidden_spawn_survives_strict_kill_on_job_close_live(tmp_path):
     import time as _time
     if str(SCRIPTS) not in _sys.path:
         _sys.path.insert(0, str(SCRIPTS))
-    import colab_hub_board as board
+    from extras.ops.colab import cli as board
 
     marker = tmp_path / "survived.json"
     grandchild = (
@@ -1714,7 +1718,7 @@ def test_wmi_hidden_spawn_survives_strict_kill_on_job_close_live(tmp_path):
         f"pathlib.Path({str(marker)!r}).write_text(json.dumps({{'pid': os.getpid(), 'in_job': j.value}}))\n"
     )
     helper = (
-        f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import colab_hub_board as b\n"
+        f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); from extras.ops.colab import cli as b\n"
         f"pid = b._spawn_via_wmi_hidden([b._hidden_python(), '-E', '-s', '-X', 'utf8', '-B', '-c', {grandchild!r}])\n"
         "assert pid and pid > 0, f'wmi failed: {pid}'\n"
     )

@@ -29,7 +29,8 @@
     "\\brun\\s+(?:an?\\s+)?experiment\\b", "\\bstart\\s+training\\b", "\\btrain\\s+(?:a|the|this)?\\s*model\\b",
     "造数据", "生成数据", "新训练集", "采样策略", "动作采样",
     "(?:数据|评测|训练).{0,6}(?:捷径|混杂|泄漏|shortcut)",
-    "(?:改|优化|瘦身|审视|演进).{0,4}工作流", "科研工作流", "项目.{0,4}补丁", "@rds-patch", "改\\s*skill", "triggers\\.json"
+    "(?:改|优化|瘦身|审视|演进).{0,4}工作流", "科研工作流", "项目.{0,4}补丁", "@rds-patch", "改\\s*skill", "triggers\\.json",
+    "从\\s*0\\s*到\\s*1", "0\\s*(?:->|→|到)\\s*1", "连卡.{0,4}(?:两|2|多)轮", "(?:别|不要|禁止)(?:再)?打补丁", "极值反杀", "前置充分性"
   ],
   "paths": [
     "cards/\\d{3}_", "cards/TEMPLATE", "program\\.json", "ledger/experiments",
@@ -88,6 +89,18 @@
       "ref": "references/systems-toolkit.md#1-correctness-oracle-and-bottleneck-first",
       "then": "Define a deterministic correctness oracle and check Roofline/Proofline (<=3x floor) before optimizing kernels/schedulers; report p50/p95/p99 tail latency, peak memory, and failure/threat regimes.",
       "cooldown_turns": 4
+    },
+    {
+      "id": "zero-to-one",
+      "label": "0-to-1 structural lifts, 7 kill switches & Comparator thin specs",
+      "keywords": [
+        "从\\s*0\\s*到\\s*1", "0\\s*(?:->|→|到)\\s*1", "连卡.{0,4}(?:两|2|多)轮",
+        "(?:别|不要|禁止)(?:再)?打补丁", "升维(?:换对象|机制|构造)", "角色解耦",
+        "极值反杀", "过度证明", "前置充分性", "作弊者红队", "\\bcomparator\\b", "thin[- ]spec"
+      ],
+      "ref": "references/zero-to-one-lifts.md#zero-to-one-structural-lifts-and-seven-kill-switches",
+      "then": "Run pre-flight sufficiency gate + 7 kill switches (`rds zero-to-one`); on >=2 stalls stop local patching, apply 7 structural lifts, and split thin Comparator Specs from Proofs.",
+      "cooldown_turns": 3
     }
   ]
 }

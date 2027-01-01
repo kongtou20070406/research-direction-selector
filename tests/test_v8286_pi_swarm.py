@@ -15,19 +15,21 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 OPS = ROOT / "extras" / "ops"
 for _p in (SCRIPTS, OPS):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import rds_profile  # noqa: E402
-import rds_swarm  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
+from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
 import rds_swarm_mcp  # noqa: E402
-import rds_swarm_runner  # noqa: E402
-import rds_swarm_runtime as rt  # noqa: E402
-import rds_swarm_store as store  # noqa: E402
-import rds_swarm_workspace as ws  # noqa: E402
+from rds.compute import swarm_runner as rds_swarm_runner  # noqa: E402  # noqa: E402
+from rds.compute import swarm_runner as rt  # noqa: E402  # noqa: E402
+from rds.compute import swarm_store as store  # noqa: E402  # noqa: E402
+from rds.compute import swarm_store as ws  # noqa: E402  # noqa: E402
 
 
 def _jsonl_reply(payload: dict) -> str:
@@ -372,7 +374,7 @@ def test_mcp_jsonrpc_roundtrip(tmp_path: Path) -> None:
 
 
 def test_install_pi_copies_both_extensions(tmp_path: Path) -> None:
-    res = rds_swarm.install_pi(tmp_path)
+    res = __import__("rds.compute.swarm_iface", fromlist=["install_pi"]).install_pi(tmp_path)
     assert res["ok"]
     assert (tmp_path / "extensions" / "subagent" / "index.ts").is_file()
     assert (tmp_path / "extensions" / "swarm" / "index.ts").is_file()
@@ -385,14 +387,14 @@ def test_privacy_and_line_budget() -> None:
     assert rds_cli_lines <= 650
     local_re = re.compile(r"[A-Za-z]:[/\\](?:Users|Myfile|ALL IN AI)")
     for rel in (
-        "scripts/rds_harness.py",
-        "scripts/rds_harness_route.py",
-        "scripts/rds_swarm_store.py",
-        "scripts/rds_swarm_workspace.py",
-        "scripts/rds_swarm_runtime.py",
-        "scripts/rds_swarm_runner.py",
-        "scripts/rds_swarm_tree.py",
-        "scripts/rds_swarm.py",
+        "rds/compute/harness.py",
+        "rds/compute/harness_route.py",
+        "rds/compute/swarm_store.py",
+        "rds/compute/swarm_store.py",
+        "rds/compute/swarm_runner.py",
+        "rds/compute/swarm_runner.py",
+        "rds/compute/swarm_engine.py",
+        "rds/compute/swarm_engine.py",
         "scripts/rds_swarm_mcp.py",
         "extras/pi/extensions/swarm/index.ts",
         "extras/pi/README.md",

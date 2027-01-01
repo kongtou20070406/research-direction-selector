@@ -8,12 +8,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (str(ROOT / "scripts"), str(ROOT / "extras" / "ops")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import rds_storage  # noqa: E402
-import research_hub_md  # noqa: E402
+from rds.kernel import fs as rds_storage  # noqa: E402  # noqa: E402
+from extras.ops.hub import markdown as research_hub_md  # noqa: E402  # noqa: E402
 
 
 def test_storage_tier_selection_prefers_non_system_ssd_and_hdd():
@@ -111,7 +113,7 @@ def test_hub_overview_md_and_ai_summary_surface_storage_guard():
 
 def test_major_minor_upgrade_reinit_detection_and_nondestructive_upgrade(tmp_path):
     import bootstrap  # noqa: E402
-    import rds_profile  # noqa: E402
+    from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
     import skill_router  # noqa: E402
 
     # 1. Major or minor upgrade triggers reinit; patch upgrade does NOT nag

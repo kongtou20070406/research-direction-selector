@@ -10,15 +10,17 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _sub in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT / "tests"):
     if str(_sub) not in sys.path:
         sys.path.insert(0, str(_sub))
 
 import check_routes  # noqa: E402
-import rds_commands  # noqa: E402
-import review_panel as rp  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
-import review_triage_lib as rtl  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
+from rds.doc import review_triage as rtl  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 import test_readme_contract as trc  # noqa: E402
 
@@ -363,8 +365,8 @@ def test_gates_doc_version_bump_routes_and_zero_private_leaks() -> None:
         ROOT / "skills" / "paper-write" / "references" / "writing-craft.md",
         ROOT / "skills" / "paper-write" / "references" / "gates-and-freeze.md",
         ROOT / "skills" / "paper-write" / "triggers.json",
-        ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py",
-        ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py",
+        ROOT / "rds" / "doc" / "review_rubrics.py",
+        ROOT / "rds" / "doc" / "review_panel.py",
         ROOT / "tests" / "test_paper_write_method_craft.py",
         ROOT / "tests" / "test_v82823_table_first_and_prose_density.py",
         ROOT / "tests" / "test_v82824_slash_commands.py",

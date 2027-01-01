@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 OPS_DIR = REPO_ROOT / "extras" / "ops"
 for _d in (SCRIPTS_DIR, OPS_DIR):
@@ -20,12 +22,12 @@ for _d in (SCRIPTS_DIR, OPS_DIR):
         sys.path.insert(0, str(_d))
 
 import doctor  # noqa: E402
-import experience_brief  # noqa: E402
-import rds_freshness  # noqa: E402
-import rds_status  # noqa: E402
-import rds_taste  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402  # noqa: E402
+from rds.kernel import status as rds_freshness  # noqa: E402  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
+from rds.memory import taste as rds_taste  # noqa: E402  # noqa: E402
 import research_hub  # noqa: E402
-import research_hub_md  # noqa: E402
+from extras.ops.hub import markdown as research_hub_md  # noqa: E402  # noqa: E402
 
 
 def _load_knowledge():

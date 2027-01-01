@@ -8,18 +8,20 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rds_cli  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_status  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402
 import skill_router  # noqa: E402
 
 
 def _load_plain_check():
-    p = REPO_ROOT / "skills" / "research-lead" / "scripts" / "plain_check.py"
+    p = REPO_ROOT / "rds" / "doc" / "audit_plain.py"
     spec = importlib.util.spec_from_file_location("_test_v89_plain_check", p)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -187,9 +189,9 @@ def test_sync_copies_refreshes_non_magpie_copy_and_preserves_ignored_metadata(tm
 def test_research_lead_keeps_load_bearing_technical_details_and_paper_insights():
     skill_txt = (REPO_ROOT / "skills" / "research-lead" / "SKILL.md").read_text(encoding="utf-8")
     assert len(skill_txt.splitlines()) <= 60
-    assert "5 load-bearing technical details" in skill_txt
-    assert "reading papers" in skill_txt and "cognitive insights" in skill_txt
-    assert "<=5`-row" in skill_txt
+    assert "Concrete facts" in skill_txt
+    assert "for papers" in skill_txt and "failure boundaries" in skill_txt
+    assert "<= 5`-row" in skill_txt
 
 
 def test_v891_compact_table_number_brick_and_standard_ml_terms():
@@ -280,8 +282,8 @@ def test_v892_workflow_update_hot_reload_into_open_sessions_only(tmp_path: Path)
 
 def test_v893_minimal_triggers_do_not_steal_normal_slots_and_gate_has_1s_shortcut():
     # Core communication rules are always-on in AGENTS.md; normal questions must NOT hijack skill slots
-    assert "### HH:MM" in (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert "1-second CPU trivial-shortcut ceiling" in (REPO_ROOT / "skills" / "research-gate" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Avoid rigid chat templates" in (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "1s shortcut check" in (REPO_ROOT / "skills" / "research-gate" / "SKILL.md").read_text(encoding="utf-8")
     for normal in (
         "汇报一下进展，现在什么进度？",
         "刚跑完第一组对照结果，你想先看走势还是换个学习率？",

@@ -10,16 +10,18 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 import rds_cli  # noqa: E402
-import rds_issue_ledger  # noqa: E402
-import rds_paper_claims  # noqa: E402
-import review_format_lib  # noqa: E402
-import review_panel  # noqa: E402
-import section_brief  # noqa: E402
+from rds.doc import ledger as rds_issue_ledger  # noqa: E402
+from rds.doc import ledger as rds_paper_claims  # noqa: E402
+from rds.doc import review_core as review_format_lib  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
+from rds.doc import review_readers as section_brief  # noqa: E402
 
 
 def _make_paper(tmp_path: Path, *, title: str = "Anisotropic Elliptical Attention for Retinal Scans", body: str = "") -> Path:
@@ -145,7 +147,9 @@ def test_outline_mode_prior_art_dossier_and_anti_paper_laundering(tmp_path: Path
             assert "FROZEN CLAIM-EVIDENCE CONTRACTS" in pin and "CLM-001" in pin
             return _mock_proc(cmd, payload)
 
-        return review_panel.run_outline(main_tex, out_dir=tmp_path / f"out_{id(payload)}", runner=_runner)
+        return review_panel.run_outline(
+            main_tex, out_dir=tmp_path / f"out_{id(payload)}", history_dir=tmp_path / f"h_{id(payload)}", runner=_runner
+        )
 
     # Case A: Clean outline + CLM-001 supported at G3 -> PASS
     clean_p = {
@@ -254,7 +258,7 @@ def test_formative_no_score_review_cli_default_and_charter_caps(tmp_path: Path, 
     assert "(formative/no-score)" in dig and "overall=" not in dig
 
     # 3. Charter caps across ALL touched modules
-    for rel in ("scripts/rds_paper_claims.py", "scripts/rds_issue_ledger.py", "scripts/rds_paper_reader.py", "skills/paper-write/scripts/review_panel.py"):
+    for rel in ("rds/doc/ledger.py", "rds/doc/ledger.py", "rds/doc/review_readers.py", "rds/doc/review_panel.py"):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= 1_000, f"{rel} exceeded 1000L: {len(lines)}"
         assert [i + 1 for i, ln in enumerate(lines) if len(ln) > 180] == [], f"{rel} has >180-char lines"
@@ -298,5 +302,5 @@ def test_ai_single_shot_ingest_atomicity_dedupe_and_silent_reflex(tmp_path: Path
     # 4. AI reflex rules present in SKILL.md & triggers.json
     sk = (ROOT / "skills" / "paper-write" / "SKILL.md").read_text(encoding="utf-8")
     tr = (ROOT / "skills" / "paper-write" / "triggers.json").read_text(encoding="utf-8")
-    assert "rds issues ingest" in sk and "CLI is for AI only" in sk
+    assert "rds issues ingest" in sk and "AI-Only CLI" in sk
     assert "rds issues ingest" in tr and "plain outline/claim table" in tr

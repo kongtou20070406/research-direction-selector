@@ -11,7 +11,10 @@
     "\\bresearch[- ]lead\\b",
     "\\bexplain\\s+it\\s+plainly\\b",
     "\\bplain[- ]language\\s+(?:update|summary|check[- ]?in|brief)\\b",
-    "\\bcross[- ]track\\s+(?:sync|priorit|status|overview)\\b"
+    "\\bcross[- ]track\\s+(?:sync|priorit|status|overview)\\b",
+    "(?:写|起草|改写|重写|润色|整理成|生成|输出).{0,10}(?:readme|操作手册|研究手册|技术笔记|理论笔记|理论导读|决策备忘录|留档文档|总结文档)",
+    "(?:把|将)?\\s*readme(?:\\.md|\\.zh-cn\\.md)?\\s*(?:写|改写|重写|润色|整理|更新|顺一下)",
+    "DECISIONS\\.md"
   ],
   "paths": [],
   "exclude": [],
@@ -33,6 +36,21 @@
       ],
       "ref": "references/plain-language-and-habits.md#1-plain-language-chat-protocol",
       "then": "Apply the 5-slot plain-language protocol and word tables in references/plain-language-and-habits.md; run `rds plain` if auditing a draft.",
+      "cooldown_turns": 3
+    },
+    {
+      "id": "cleanroom-doc",
+      "label": "Route-B clean-room human document pipeline",
+      "keywords": [
+        "(?:写|起草|改写|重写|润色|整理成|生成|输出).{0,10}(?:readme|操作手册|研究手册|技术笔记|理论笔记|理论导读|决策备忘录|留档文档|总结文档)",
+        "(?:把|将)?\\s*readme(?:\\.md|\\.zh-cn\\.md)?\\s*(?:写|改写|重写|润色|整理|更新|顺一下)",
+        "DECISIONS\\.md",
+        "(?:去除?|消掉|去掉)\\s*ai\\s*味",
+        "顺序阅读(?:性)?"
+      ],
+      "exclude": ["论文", "摘要", "引言", "main\\.tex", "sections/"],
+      "ref": "references/plain-language-and-habits.md#6-clean-room-sequential-document-pipeline",
+      "then": "Silently run `rds doc plan/write/rewrite` + `rds doc audit` on persisted human `.md` docs (`Prereq<=Known_t`, 0 AI smell).",
       "cooldown_turns": 3
     }
   ]

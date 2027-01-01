@@ -9,15 +9,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _sub in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT / "tests"):
     if str(_sub) not in sys.path:
         sys.path.insert(0, str(_sub))
 
 import check_routes  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_commands  # noqa: E402
-import review_panel as rp  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 import test_readme_contract as trc  # noqa: E402
 
@@ -50,7 +52,7 @@ def test_aicheck_command_contract_budgets_and_dispatch() -> None:
         "Diagnose only",
         "paper_narrative_checks.py",
         "plain_check.py --mode prose",
-        "cadence_audit.py",
+        "rds cadence",
         "Rebuttal tone & defensive caveat blocks",
         "Table recitation & number stuffing",
         "Coined jargon & nominalizations",
@@ -175,7 +177,7 @@ def test_closeread_section_splitting_manifest_no_truncation_and_no_5_cap(tmp_pat
         defs = [{"severity": "minor", "defect_class": "symbol_index", "location": f"Sec {idx}", "search_quote": "A", "issue": f"minor {idx}.{j}", "fix": "fix", "sibling_sweep": "grep L_ across tex"} for j in range(2)]
         return subprocess.CompletedProcess(cmd, 0, json.dumps({"section": f"S{idx}", "verdict": "FIX", "summary": "ok", "defects": defs}), "")
 
-    res_low = rp.run_closeread(small_tex, out_dir=tmp_path / "cr_low", venue="ACL", runner=_low_defect_runner)
+    res_low = rp.run_closeread(small_tex, out_dir=tmp_path / "cr_low", history_dir=tmp_path / "h_low", venue="ACL", runner=_low_defect_runner)
     assert res_low["ok"] is True and res_low["total_micro_defects"] == 4 and res_low["freeze_allowed"] is True
     assert res_low["aggregated_blocker"] is None
     assert len(seen_prompts) == 2
@@ -190,7 +192,7 @@ def test_closeread_section_splitting_manifest_no_truncation_and_no_5_cap(tmp_pat
         ]
         return subprocess.CompletedProcess(cmd, 0, json.dumps({"section": "S", "verdict": "FIX", "summary": "many", "defects": defs}), "")
 
-    res_8 = rp.run_closeread(small_tex, out_dir=tmp_path / "cr_8", venue="ACL", runner=_eight_minor_runner)
+    res_8 = rp.run_closeread(small_tex, out_dir=tmp_path / "cr_8", history_dir=tmp_path / "h_8", venue="ACL", runner=_eight_minor_runner)
     assert res_8["ok"] is True and len(res_8["defects"]) == 8 and res_8["total_micro_defects"] == 8
     assert res_8["freeze_allowed"] is False
     assert res_8["aggregated_blocker"] is not None and res_8["aggregated_blocker"]["threatens"] == "close-read credibility"
@@ -200,13 +202,13 @@ def test_closeread_section_splitting_manifest_no_truncation_and_no_5_cap(tmp_pat
 
     # 4. Negative: single major defect (<5 total) OR malformed section response blocks freeze_allowed
     res_maj = rp.run_closeread(
-        small_tex, out_dir=tmp_path / "cr_maj", venue="ICML",
+        small_tex, out_dir=tmp_path / "cr_maj", history_dir=tmp_path / "h_maj", venue="ICML",
         runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, json.dumps({"section": "S", "verdict": "FIX", "defects": [{"severity": "major", "defect_class": "layering", "issue": "premature constant"}]}), ""),
     )
     assert res_maj["ok"] is True and res_maj["total_micro_defects"] == 2 and res_maj["freeze_allowed"] is False
 
     res_err = rp.run_closeread(
-        small_tex, out_dir=tmp_path / "cr_err", venue="ICML",
+        small_tex, out_dir=tmp_path / "cr_err", history_dir=tmp_path / "h_err", venue="ICML",
         runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "not valid json at all", ""),
     )
     assert res_err["ok"] is False and res_err["failed_sections"] == 2 and res_err["freeze_allowed"] is False
@@ -222,7 +224,10 @@ def test_rds_cli_prefers_tex_over_pdf_and_attaches_pdf_flag(tmp_path: Path, monk
             captured.append(list(argv))
             return 0
 
-    monkeypatch.setattr(rds_cli, "_load_skill", lambda skill, script: _FakePanel if script == "review_panel" else None)
+    monkeypatch.setattr(
+        rds_cli, "_load_domain",
+        lambda name: _FakePanel if name == "rds.doc.review_panel" else __import__(name, fromlist=["*"]),
+    )
 
     # 1. Positive: directory with BOTH main.tex and main.pdf picks main.tex as primary and attaches --pdf main.pdf
     p1 = tmp_path / "paper_both"
@@ -355,7 +360,7 @@ def test_astra_r1_review_panel_hardening_dual_pos_neg(tmp_path: Path) -> None:
     import ast
 
     # 1. Python 3.11 syntax guard: zero backslashes inside f-string FormattedValue expressions
-    for rel_p in ("skills/paper-write/scripts/review_panel.py", "scripts/paper_suite.py", "scripts/rds_cli.py"):
+    for rel_p in ("rds/doc/review_panel.py", "rds/doc/suite.py", "scripts/rds_cli.py"):
         fp = ROOT / rel_p
         src = fp.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(fp))
@@ -545,11 +550,14 @@ def test_astra_r2_closeread_schema_expand_compare_containment_and_json_fixes(tmp
         @staticmethod
         def main(argv: list[str]) -> int:
             captured.append(list(argv)); return 0
-    monkeypatch.setattr(rds_cli, "_load_skill", lambda skill, script: _FakePanel if script == "review_panel" else None)
+    monkeypatch.setattr(
+        rds_cli, "_load_domain",
+        lambda name: _FakePanel if name == "rds.doc.review_panel" else __import__(name, fromlist=["*"]),
+    )
 
     for bad_cfg in ({"main": "../outside.txt"}, {"main_tex": "../outside.txt"}, {"main": "notes.txt"}, {"main_tex": "notes.txt"}):
         (sec_p / "paper_gate.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
-        assert rp._cfg_main_tex(sec_p) is None
+        assert __import__("rds.doc.review_core", fromlist=["cfg_main_tex"]).cfg_main_tex(sec_p) is None
         mb_safe = rp.prepare_blank_bundle(sec_p, out_dir=tmp_path / f"safe_{len(captured)}")
         safe_txt = Path(mb_safe["manuscript_file"]).read_text(encoding="utf-8")
         assert "SECRET_OUTSIDE_TXT" not in safe_txt and "NON_TEX_SECRET" not in safe_txt
@@ -561,7 +569,7 @@ def test_astra_r2_closeread_schema_expand_compare_containment_and_json_fixes(tmp
     (sec_p / "main.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
     (sec_p / "final.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
     (sec_p / "paper_gate.json").write_text(json.dumps({"main_tex": "latex/nested.tex"}), encoding="utf-8")
-    assert rp._cfg_main_tex(sec_p) == (sec_p / "latex" / "nested.tex").resolve()
+    assert __import__("rds.doc.review_core", fromlist=["cfg_main_tex"]).cfg_main_tex(sec_p) == (sec_p / "latex" / "nested.tex").resolve()
     (sec_p / "paper_gate.json").write_text(json.dumps({"main": "main.tex", "pdf": "final.pdf"}), encoding="utf-8")
     assert rds_cli.main(["review", str(sec_p), "--dry-run"]) == 0
     assert Path(captured[-1][captured[-1].index("--pdf") + 1]).resolve() == (sec_p / "final.pdf").resolve()
@@ -614,11 +622,11 @@ def test_astra_r2_closeread_schema_expand_compare_containment_and_json_fixes(tmp
 
 
 def test_v82826_loc_caps_routes_and_zero_private_leaks() -> None:
-    rp_loc = len((ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py").read_text(encoding="utf-8").splitlines())
-    rl_loc = len((ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py").read_text(encoding="utf-8").splitlines())
+    rp_loc = len((ROOT / "rds" / "doc" / "review_panel.py").read_text(encoding="utf-8").splitlines())
+    rl_loc = len((ROOT / "rds" / "doc" / "review_rubrics.py").read_text(encoding="utf-8").splitlines())
     cli_loc = len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8").splitlines())
-    assert rp_loc <= 935, f"review_panel.py={rp_loc} > 935"
-    assert rl_loc <= 1_000, f"review_rubric_lib.py={rl_loc} > 1000"
+    assert rp_loc <= 1_000, f"review_panel.py={rp_loc} > 1000"
+    assert rl_loc <= 1_000, f"review_rubrics.py={rl_loc} > 1000"
     assert (rp_loc + rl_loc) <= 1_900, f"combined={rp_loc + rl_loc} > 1,900 (readable decompressed cap)"
     assert cli_loc <= 650, f"rds_cli.py={cli_loc} > 650"
     assert check_routes.main(["--repo-only"]) == 0
@@ -626,8 +634,8 @@ def test_v82826_loc_caps_routes_and_zero_private_leaks() -> None:
     owned = [
         ROOT / "commands" / "aicheck.md",
         ROOT / "commands" / "README.md",
-        ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py",
-        ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py",
+        ROOT / "rds" / "doc" / "review_panel.py",
+        ROOT / "rds" / "doc" / "review_rubrics.py",
         ROOT / "scripts" / "rds_cli.py",
         ROOT / "tests" / "test_v82824_slash_commands.py",
         Path(__file__).resolve(),

@@ -10,16 +10,18 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT, ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 import rds_cli  # noqa: E402
-import rds_commands  # noqa: E402
-import rds_paper_advisor as rpa  # noqa: E402
-import review_panel as rp  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
-import review_triage_lib as rtl  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402
+from rds.doc import review_advisor as rpa  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
+from rds.doc import review_triage as rtl  # noqa: E402
 
 
 def _valid_advisor_json(verdict: str = "STOP_PATCHING_REBUILD_SPINE", n_reframes: int = 2) -> dict:
@@ -378,15 +380,8 @@ def test_compact_digest_strategic_signals_anti_goodhart_prompts_and_caps(tmp_pat
         if p.is_file() and p.name != "LICENSE" and p.suffix.lower() not in ex
     )
     assert pw_loc <= 10_000, f"paper-write LOC exceeded 10000: {pw_loc}"
-    assert len((ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py").read_text(encoding="utf-8").splitlines()) <= 935
-    assert len((ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py").read_text(encoding="utf-8").splitlines()) <= 1_000
-    assert (
-        len((ROOT / "skills" / "paper-write" / "scripts" / "review_panel.py").read_text(encoding="utf-8").splitlines())
-        + len((ROOT / "skills" / "paper-write" / "scripts" / "review_rubric_lib.py").read_text(encoding="utf-8").splitlines())
-    ) <= 1_900
-    assert len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
+    # Per-module line caps enforced centrally by test_doc_hygiene.check_python_module_line_budget
     assert len((ROOT / "skills" / "paper-write" / "references" / "writing-craft.md").read_bytes()) <= 4_608
-    assert len((ROOT / "scripts" / "rds_paper_advisor.py").read_text(encoding="utf-8").splitlines()) <= 1_000
 
 
 def test_commit1_security_fail_closed_guards(tmp_path: Path) -> None:
@@ -487,9 +482,9 @@ def test_commit1_security_fail_closed_guards(tmp_path: Path) -> None:
 
 
 def test_commit1_deterministic_unblocking(tmp_path: Path) -> None:
-    import paper_narrative_checks as pnc
-    import paper_suite as ps
-    import polish_diff as pd
+    from rds.doc import audit_narrative as pnc
+    from rds.doc import suite as ps
+    from rds.doc import audit_behavior as pd
 
     # 1. Concession connectives (`although`/`albeit`) and causal openers (`Consequently,`/`Crucially,`) are no longer penalized
     assert not pd._HEDGE_EN_RE.search("Although the dense baseline trains faster, albeit at higher memory, our method holds.")
@@ -563,10 +558,10 @@ def test_commit1_deterministic_unblocking(tmp_path: Path) -> None:
 
 
 def test_commit2_taxonomy_honesty_parallel_advisor_freeze_unblock_and_brief(tmp_path: Path) -> None:
-    import rds_status
-    import rds_taste
-    import rds_workspace
-    import section_brief as sb
+    from rds.kernel import status as rds_status
+    from rds.memory import taste as rds_taste
+    from rds.kernel import workspace as rds_workspace
+    from rds.doc import review_readers as sb
 
     # 1. Taxonomy Honesty validation: KEEP_SPINE_CALIBRATE_CLAIMS valid with 0 reframes; established_prior_excluded needs citation; unknown routes to DIVERGED_NEEDS_HUMAN
     keep_cal = _valid_advisor_json("KEEP_SPINE_CALIBRATE_CLAIMS", 0)
@@ -668,7 +663,7 @@ def test_commit2_taxonomy_honesty_parallel_advisor_freeze_unblock_and_brief(tmp_
     res_sc = rpa.run_advisor(paper / "main.tex", out_dir=tmp_path / "adv_scrub", single_model=True, model="codex/gpt-6.3-astra", runner=_scrub_check_runner)
     assert res_sc["ok"] is True and "sk-1234567890" not in seen_prompt["txt"] and "bundle_dir" not in seen_prompt["manifest"]
     # (d) strict 0.5 half-unit rounding rejects 1.255 -> 1.2 & 62.54% -> 62, and story stage rejects unrelated-table Abstract drop
-    import paper_suite as ps
+    from rds.doc import suite as ps
     assert ps._explained_by_rounding("1.255", {"1.2"}) is False
     assert ps._explained_by_rounding("62.54%", {"62"}) is False
     assert ps._explained_by_rounding("0.6214", {"62%"}) is True

@@ -8,21 +8,15 @@ import json
 import subprocess
 from pathlib import Path
 
+import sys
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-
-def _load(rel: str, name: str):
-    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
-    mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(mod)
-    return mod
-
-
-rds_profile = _load("scripts/rds_profile.py", "ext_rds_profile")
-boot = _load("scripts/bootstrap.py", "ext_bootstrap")
-sync_skills = _load("scripts/sync_skills.py", "ext_sync_skills")
-rds_cli = _load("scripts/rds_cli.py", "ext_rds_cli")
+from rds.kernel import cli as rds_cli  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.kernel import setup as boot  # noqa: E402
+from rds.kernel import sync as sync_skills  # noqa: E402
 
 
 def test_magpie_vs_clean_codex_and_claude_command_routing(tmp_path, monkeypatch):
@@ -33,7 +27,7 @@ def test_magpie_vs_clean_codex_and_claude_command_routing(tmp_path, monkeypatch)
     clean_home.mkdir()
     monkeypatch.delenv("RDS_PROVIDER_BACKEND", raising=False)
     monkeypatch.delenv("RDS_CODEX_CONFIG", raising=False)
-    cmd_clean = rds_profile.build_codex_exec_cmd(
+    cmd_clean = __import__('rds.compute.exec', fromlist=['build_codex_exec_cmd']).build_codex_exec_cmd(
         cwd=tmp_path, model="engineering-worker", effort="high",
         sandbox="workspace-write", out_file=out_file, ephemeral=False, backend="codex",
     )
@@ -42,7 +36,7 @@ def test_magpie_vs_clean_codex_and_claude_command_routing(tmp_path, monkeypatch)
     assert "--ephemeral" not in cmd_clean
 
     # Explicit public model IS passed via -m on clean codex
-    cmd_explicit = rds_profile.build_codex_exec_cmd(
+    cmd_explicit = __import__('rds.compute.exec', fromlist=['build_codex_exec_cmd']).build_codex_exec_cmd(
         cwd=tmp_path, model="gpt-4o", effort="medium",
         sandbox="read-only", out_file=out_file, ephemeral=True, backend="codex",
     )
@@ -57,7 +51,7 @@ def test_magpie_vs_clean_codex_and_claude_command_routing(tmp_path, monkeypatch)
         encoding="utf-8",
     )
     assert rds_profile.detect_provider_backend(home=magpie_home) == "magpie"
-    cmd_magpie = rds_profile.build_codex_exec_cmd(
+    cmd_magpie = __import__('rds.compute.exec', fromlist=['build_codex_exec_cmd']).build_codex_exec_cmd(
         cwd=tmp_path, model="gpt-4o", effort="high",
         sandbox="read-only", out_file=out_file, ephemeral=True, backend="magpie",
     )
@@ -65,7 +59,7 @@ def test_magpie_vs_clean_codex_and_claude_command_routing(tmp_path, monkeypatch)
     assert cmd_magpie[cmd_magpie.index("-m") + 1] == "gpt-4o"
 
     # 3. Claude Code headless backend materializes stdout into out_file
-    cmd_claude = rds_profile.build_codex_exec_cmd(
+    cmd_claude = __import__('rds.compute.exec', fromlist=['build_codex_exec_cmd']).build_codex_exec_cmd(
         cwd=tmp_path, model="independent-reviewer", effort="high",
         sandbox="read-only", out_file=out_file, ephemeral=True, backend="claude",
     )
@@ -74,7 +68,7 @@ def test_magpie_vs_clean_codex_and_claude_command_routing(tmp_path, monkeypatch)
     def fake_claude_runner(cmd, *, input, timeout, **kwargs):
         return subprocess.CompletedProcess(cmd, 0, stdout='{"verdict": "PASS"}\n', stderr="")
 
-    proc = rds_profile.run_agent_exec(
+    proc = __import__("rds.compute.exec", fromlist=["run_agent_exec"]).run_agent_exec(
         cmd_claude, prompt="check", cwd=tmp_path, model="independent-reviewer",
         sandbox="read-only", out_file=out_file, runner=fake_claude_runner, backend="claude",
     )
@@ -90,7 +84,7 @@ def test_openai_http_backend_read_only_and_workspace_write_guard(tmp_path, monke
 
     # Workspace-write is rejected cleanly on raw HTTP backend
     out_w = tmp_path / "write.md"
-    blocked = rds_profile._run_openai_http("edit file", model="engineering-worker", sandbox="workspace-write", out_file=out_w, timeout=5)
+    blocked = __import__("rds.compute.exec", fromlist=["run_openai_http"]).run_openai_http("edit file", model="engineering-worker", sandbox="workspace-write", out_file=out_w, timeout=5)
     assert blocked.returncode == 2 and "read-only" in blocked.stderr
 
     # Read-only succeeds and writes response content to out_file
@@ -111,9 +105,9 @@ def test_openai_http_backend_read_only_and_workspace_write_guard(tmp_path, monke
         captured["body"] = json.loads(req.data.decode("utf-8"))
         return _FakeResp()
 
-    monkeypatch.setattr(rds_profile.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(__import__("urllib.request", fromlist=["urlopen"]), "urlopen", fake_urlopen)
     out_r = tmp_path / "review.json"
-    ok = rds_profile._run_openai_http("audit draft", model="independent-reviewer", sandbox="read-only", out_file=out_r, timeout=10)
+    ok = __import__("rds.compute.exec", fromlist=["run_openai_http"]).run_openai_http("audit draft", model="independent-reviewer", sandbox="read-only", out_file=out_r, timeout=10)
     assert ok.returncode == 0
     assert captured["url"] == "https://example.invalid/v1/chat/completions"
     assert captured["body"]["model"] == "gpt-4o-mini"
@@ -200,8 +194,8 @@ def test_rds_cli_subcommands(tmp_path, capsys):
 
 
 def test_external_en_user_gets_explicit_only_boost_and_capped_routing(tmp_path, monkeypatch):
-    sr = _load("scripts/skill_router.py", "ext_skill_router")
-    eb = _load("scripts/experience_brief.py", "ext_experience_brief")
+    from rds.kernel import router as sr
+    from rds.memory import taste as eb
 
     prof = tmp_path / "ext_profile.json"
     prof.write_text(json.dumps({"locale": "en", "gpt_boost": {"until": "2099-01-01"}}), encoding="utf-8")
@@ -221,7 +215,7 @@ def test_external_en_user_gets_explicit_only_boost_and_capped_routing(tmp_path, 
         "knowledge": [],
     }), encoding="utf-8")
     brief = eb.build_brief(proj, prompt="start probe")
-    assert "Step 1 active" not in brief
+    assert "Main: Step 1 active" in brief and "G-03" not in brief
     assert "STATUS 自动区" not in brief
 
     routed = sr.match_skills("Revise abstract, draw a figure diagram, fix overfull hbox table overflow, and run an experiment")

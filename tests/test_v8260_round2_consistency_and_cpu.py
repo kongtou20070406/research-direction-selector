@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for sub in (
     ROOT / "scripts",
     ROOT / "skills" / "paper-write" / "scripts",
@@ -27,24 +29,24 @@ for sub in (
 
 import accept_worker_deliverable as awd  # noqa: E402
 import dispatch_gpt  # noqa: E402
-import experience_brief  # noqa: E402
-import latex_text  # noqa: E402
-import layout_audit  # noqa: E402
-import manuscript_formal as mf  # noqa: E402
-import paper_gate  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402
+from rds.doc import tex_parse as latex_text  # noqa: E402
+from rds.doc import layout as layout_audit  # noqa: E402
+from rds.doc import audit_claims as mf  # noqa: E402
+from rds.doc import gate as paper_gate  # noqa: E402
 import program  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_compute_fleet as cf  # noqa: E402
-import rds_compute_leases as cl  # noqa: E402
-import rds_exec  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_frontier_align as fa  # noqa: E402
-import rds_frontier_worker as fw  # noqa: E402
-import rds_gpuhub  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_workspace  # noqa: E402
-import review_panel as rp  # noqa: E402
-import review_triage_lib as rtl  # noqa: E402
+from rds.compute import fleet as cf  # noqa: E402
+from rds.compute import fleet as cl  # noqa: E402
+from rds.compute import exec as rds_exec  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402
+from rds.memory import frontier_align as fa  # noqa: E402
+from rds.memory import frontier_align as fw  # noqa: E402
+from rds.compute import fleet as rds_gpuhub  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.kernel import workspace as rds_workspace  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review_triage as rtl  # noqa: E402
 import skill_router  # noqa: E402
 
 
@@ -75,13 +77,13 @@ def test_verify_nested_tex_zero_checked_and_stage_fail_closed(tmp_path: Path, mo
     cdir = tmp_path / "src_dir"
     cdir.mkdir()
     (cdir / "m.py").write_text("x = 1\n", encoding="utf-8")
-    orig_load_skill = rds_cli._load_skill
+    orig_load_domain = rds_cli._load_domain
     monkeypatch.setattr(
         rp,
         "run_code_audit",
         lambda *a, **k: {"ok": True, "clean": False, "blocking_count": 1, "issues": [{"id": "C1", "severity": "critical"}]},
     )
-    monkeypatch.setattr(rds_cli, "_load_skill", lambda sk, sc: rp if sc == "review_panel" else orig_load_skill(sk, sc))
+    monkeypatch.setattr(rds_cli, "_load_domain", lambda name: rp if name == "rds.doc.review_panel" else orig_load_domain(name))
     rc_ca = rds_cli.main(["verify", str(p2), "--code", str(cdir), "--json"])
     assert rc_ca == 1
     out_ca = json.loads(capsys.readouterr().out)
@@ -215,7 +217,7 @@ def test_review_history_peak_sha_unapproved_rollback_pitch_gate_and_run_dir(tmp_
     assert h4 is not None and h4["active_tier"] == "exposition" and h4["pending_rollback"] == "method"
     assert h4["tier_history"]["method"]["best"] == 5.5 and h4["tier_history"]["method"]["best_sha"] == "A"
     reg5 = rtl.detect_score_regression(h4, 4.5, cur_sha="E", cur_tier="method")
-    assert reg5["regression"] is True and reg5["prev_best_sha"] == "A" and "sha=A" in reg5["advice"]
+    assert reg5["regression"] is True and reg5["prev_best_sha"] == "A"
 
     # Concurrent saves do not corrupt JSON
     errs_th: list[Exception] = []
@@ -240,7 +242,7 @@ def test_review_history_peak_sha_unapproved_rollback_pitch_gate_and_run_dir(tmp_
     assert d1 != d2
     stale = d1 / "reply.json"
     stale.write_text("OLD_STALE", encoding="utf-8")
-    ok_r, raw_r, _ = rp._call_reviewer_ex("p", cwd=pdir, model="m", effort="high", out_file=stale, timeout=10, runner=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "FRESH_STDOUT", ""))
+    ok_r, raw_r, _ = __import__("rds.doc.review_core", fromlist=["call_reviewer_text"]).call_reviewer_text("p", cwd=pdir, model="m", effort="high", out_file=stale, timeout=10, runner=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "FRESH_STDOUT", ""))
     assert ok_r is True and raw_r == "FRESH_STDOUT"
 
 
@@ -313,7 +315,7 @@ def test_dirty_union_revert_pure_isolation_and_deadline_meta(tmp_path: Path, mon
     assert rds_cli.main(["ask", "--pure", "--write", "a.py", "--repo", str(repo), "hi"]) == 2
     res_miss = dispatch_gpt.dispatch_worker(repo=repo, task_id="mc", prompt="hi", sandbox="read-only", context_files=[repo / "missing.py"], pure_reasoning=True)
     assert res_miss["ok"] is False and res_miss["returncode"] == 2
-    cl_cmd = rds_profile.build_codex_exec_cmd(cwd=repo, model="claude-opus-4", out_file=tmp_path / "o.txt", backend="claude", pure_reasoning=True)
+    cl_cmd = __import__('rds.compute.exec', fromlist=['build_codex_exec_cmd']).build_codex_exec_cmd(cwd=repo, model="claude-opus-4", out_file=tmp_path / "o.txt", backend="claude", pure_reasoning=True)
     assert "--tools" in cl_cmd and cl_cmd[cl_cmd.index("--tools") + 1] == ""
 
 
@@ -381,6 +383,8 @@ def test_colab_unified_lease_path_and_share_local_copacking(tmp_path: Path, monk
         ]) == 0
         ids.append(json.loads(capsys.readouterr().out)["id"])
 
+    from _colab_test_helpers import make_colab_hub_view
+    hub = make_colab_hub_view()
     with hub["_db"](hub_dir) as db:
         # C6: Fleet reserves local:gpu0 -> custom hub dir MUST see it and refuse LOCAL admission
         r_f = cl.reserve_slot("local", 0, owner="fleet_job", ttl_min=60, lease_path=lp)

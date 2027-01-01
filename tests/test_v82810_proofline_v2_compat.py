@@ -10,12 +10,14 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for sub in (ROOT / "skills" / "research-gate" / "scripts", ROOT / "extras" / "ops"):
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
 import formal_check as fc  # noqa: E402
-import ops_common  # noqa: E402
+from rds.compute import proofline as ops_common  # noqa: E402
 
 
 def _write_demo_mod(tmp_path: Path) -> Path:

@@ -6,13 +6,15 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (str(ROOT / "scripts"), str(ROOT / "skills" / "paper-write" / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import experience_brief  # noqa: E402
-import paper_narrative_checks as pnc  # noqa: E402
-import review_panel  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
 import skill_router  # noqa: E402
 
 
@@ -173,7 +175,7 @@ def test_pdf_visual_readability_gate_positive_and_negative(tmp_path):
     pfc = str(ROOT / "skills" / "paper-figure-craft" / "scripts")
     if pfc not in sys.path:
         sys.path.insert(0, pfc)
-    import pdf_visual_readability as pvr
+    from rds.doc import pdf_visual as pvr
 
     # 1. Clean human-style page (short 3-line caption, clean margins, normal labels) -> PASS (0 errors, 0 warnings)
     clean_pdf = tmp_path / "clean.pdf"
@@ -216,7 +218,7 @@ def test_pdf_visual_readability_gate_positive_and_negative(tmp_path):
 
 
 def test_ai_slop_audit_deterministic_and_triage():
-    import paper_narrative_checks
+    from rds.doc import audit_narrative as paper_narrative_checks
 
     # 1. Clean pre-2023 human prose passes with zero AI-slop warnings
     clean_tex = (
@@ -244,7 +246,7 @@ def test_ai_slop_audit_deterministic_and_triage():
     assert any("NARR-AI-SLOP-ZH" in w for w in res_zh["warnings"])
 
     # 3. Review triage blocks `ready_to_freeze` -> `prose_polish` when reviewer flags medium/high AI-slop risk
-    import review_triage_lib as rtl
+    from rds.doc import review_triage as rtl
     norm = rtl.normalize_review(
         {
             "score_6": 4.5,
@@ -285,8 +287,8 @@ def test_ai_slop_audit_deterministic_and_triage():
 
 def test_review_regression_brake_and_blind_sandbox_isolation(tmp_path):
     import json
-    import review_panel
-    import review_triage_lib as rtl
+    from rds.doc import review_panel as review_panel
+    from rds.doc import review_triage as rtl
 
     # 1. Blind bundle creates sandbox AGENTS.md and prompt enforces neutral language / no personal handles
     pdir = tmp_path / "paper"
@@ -334,8 +336,8 @@ def test_review_regression_brake_and_blind_sandbox_isolation(tmp_path):
 
 
 def test_tiered_blind_review_prompts_and_three_track_routing():
-    import review_panel
-    import review_triage_lib as rtl
+    from rds.doc import review_panel as review_panel
+    from rds.doc import review_triage as rtl
 
     # 1. Staged review tiers isolate method, novelty, exposition, and combined evaluations
     pm = review_panel.build_prompt("Method text.", venue="ICML", tier="method")
@@ -371,7 +373,7 @@ def test_tiered_blind_review_prompts_and_three_track_routing():
 
 
 def test_automated_tier_progression_scoreboard_and_tier3_rollback(tmp_path):
-    import review_triage_lib as rtl
+    from rds.doc import review_triage as rtl
 
     # 1. Automated progression Tier 1 -> Tier 2 -> Tier 3 -> Stage 3 with unified 1-6 scoreboard
     t1_rev = rtl.normalize_review({"score_6": 5.0, "subscores": {"method": 5.0}, "summary": "Sound.", "blockers": []}, "fair")

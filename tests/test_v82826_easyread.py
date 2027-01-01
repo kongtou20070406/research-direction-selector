@@ -10,11 +10,13 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import bilingual_html as bh  # noqa: E402
+from rds.doc import bilingual as bh  # noqa: E402
 
 
 def test_compile_compat_opt_pkgs_icml_frontmatter_and_log_error(tmp_path: Path):

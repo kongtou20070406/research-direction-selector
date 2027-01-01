@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 PAPER_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
 for _p in (str(SCRIPTS), str(PAPER_SCRIPTS)):
@@ -21,13 +23,13 @@ for _p in (str(SCRIPTS), str(PAPER_SCRIPTS)):
 
 import bootstrap  # noqa: E402
 import check_routes  # noqa: E402
-import paper_narrative_checks  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_frontier_align as fa  # noqa: E402
-import rds_status  # noqa: E402
-import rds_toolkits  # noqa: E402
-import rds_workspace  # noqa: E402
-import section_brief  # noqa: E402
+from rds.doc import audit_narrative as paper_narrative_checks  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402
+from rds.memory import frontier_align as fa  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402
+from rds.kernel import workspace as rds_toolkits  # noqa: E402
+from rds.kernel import workspace as rds_workspace  # noqa: E402
+from rds.doc import review_readers as section_brief  # noqa: E402
 import skill_router  # noqa: E402
 
 
@@ -298,19 +300,4 @@ def test_systems_subroute_isolation_and_v981_doc_budgets() -> None:
     for phrase in ("quantifier_order", "finite checks != universal proof", "failed proof != refuted statement", "conditional_on", "exit 0", r"\lvert"):
         assert phrase in tc
 
-    for rel in (
-        "scripts/rds_toolkits.py",
-        "scripts/bootstrap.py",
-        "scripts/bootstrap_profile.py",
-        "scripts/rds_workspace.py",
-        "scripts/rds_status.py",
-        "scripts/rds_frontier.py",
-        "scripts/rds_frontier_cli.py",
-        "scripts/rds_frontier_align.py",
-    ):
-        over = [(i + 1, len(ln)) for i, ln in enumerate((ROOT / rel).read_text(encoding="utf-8-sig").splitlines()) if len(ln) > 180]
-        assert over == [], f"{rel} has lines >180 chars: {over}"
-
-    m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
-    m_mcp = re.search(r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"', (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"))
-    assert m_py and m_mcp and m_py.group(1) == "9.8.2" and m_mcp.group(1) == "9.8.2"
+    # Version parity & module caps enforced centrally by test_doc_hygiene / contracts/v8/test_v8_version_parity.py

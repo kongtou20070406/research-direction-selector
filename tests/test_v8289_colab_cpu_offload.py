@@ -10,15 +10,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-for sub in (ROOT / "scripts", ROOT / "extras" / "ops"):
-    if str(sub) not in sys.path:
-        sys.path.insert(0, str(sub))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import colab_hub  # noqa: E402
-import colab_hub_board  # noqa: E402
-import colab_hub_planning as plan  # noqa: E402
-import rds_compute_fleet as fleet  # noqa: E402
-import rds_resources as res_mod  # noqa: E402
+from extras.ops.colab import cli as _colab_cli  # noqa: E402
+from extras.ops.colab import jobs as _colab_jobs  # noqa: E402
+from extras.ops.colab import plan as plan  # noqa: E402
+from extras.ops.colab import state as _colab_state  # noqa: E402
+from rds.compute import fleet  # noqa: E402
+from rds.compute import hardware as res_mod  # noqa: E402
 
 
 def test_build_colab_alloc_args_and_tier_isolation() -> None:
@@ -62,16 +62,16 @@ def test_colab_hub_cpu_submit_reuse_single_lease_and_estimate(tmp_path: Path, mo
     # --cpu + explicit GPU tiers rejected (including default GPU strings on both submit and warm)
     for bad_gpus in ("L4", "L4,T4"):
         with pytest.raises(ValueError, match="cannot combine --cpu"):
-            colab_hub._submit(
-                colab_hub_board._parser().parse_args([
+            _colab_cli._submit(
+                _colab_cli._parser().parse_args([
                     "submit", "--repo-root", str(repo), "--script", "cpu_job.py",
                     "--out-dir", str(tmp_path / "o_bad"), "--cpu", "--gpus", bad_gpus, "--no-smoke", "--no-dispatch", "--no-daemon",
                 ]),
                 hub_dir, None,
             )
     with pytest.raises(ValueError, match="cannot combine --cpu"):
-        colab_hub._warm(
-            colab_hub_board._parser().parse_args(["warm", "--cpu", "--gpus", "H100,A100,G4", "--no-daemon"]),
+        _colab_cli._warm(
+            _colab_cli._parser().parse_args(["warm", "--cpu", "--gpus", "H100,A100,G4", "--no-daemon"]),
             hub_dir, None,
         )
 
@@ -95,17 +95,17 @@ def test_colab_hub_cpu_submit_reuse_single_lease_and_estimate(tmp_path: Path, mo
         "sessions": {},
         "_complete": True,
     }
-    monkeypatch.setattr(colab_hub, "_pool_command", fake_pool_cmd)
-    monkeypatch.setattr(colab_hub, "fetch_pool_state", lambda *_a, **_kw: fake_pool)
-    monkeypatch.setattr(colab_hub, "probe_remote_gpu", fake_gpu_probe)
-    monkeypatch.setattr(colab_hub, "probe_session_alive", lambda _s: True)
-    monkeypatch.setattr(colab_hub.colab_runtime, "check_colab_proxy_health", lambda: {"ok": True})
+    monkeypatch.setattr(_colab_state, "_pool_command", fake_pool_cmd)
+    monkeypatch.setattr(_colab_state, "fetch_pool_state", lambda *_a, **_kw: fake_pool)
+    monkeypatch.setattr(_colab_state, "probe_remote_gpu", fake_gpu_probe)
+    monkeypatch.setattr(_colab_state, "probe_session_alive", lambda _s: True)
+    monkeypatch.setattr(_colab_state.colab_runtime, "check_colab_proxy_health", lambda: {"ok": True})
     monkeypatch.setenv("COLAB_HUB_MAX_CPU_LEASES", "1")
     monkeypatch.setenv("RDS_COMPUTE_LEASE_FILE", str(tmp_path / "_leases.json"))
 
     # Submit 3 CPU jobs via --cpu shorthand
     for i in range(1, 4):
-        rc = colab_hub.main([
+        rc = _colab_cli.main([
             "--hub-dir", str(hub_dir), "submit", "--repo-root", str(repo), "--script", "cpu_job.py",
             "--out-dir", str(tmp_path / f"out_{i}"), "--name", f"cpu_{i}",
             "--cpu", "--no-smoke", "--no-dispatch", "--no-daemon",
@@ -114,7 +114,7 @@ def test_colab_hub_cpu_submit_reuse_single_lease_and_estimate(tmp_path: Path, mo
         _ = capsys.readouterr()
 
     # Single dispatch tick: Job 1 allocates 1 CPU_HIGHMEM VM (no --gpu), Job 2 reuses it (2/2 cap), Job 3 waits instead of spawning VM #2!
-    state = colab_hub.dispatch_tick(hub_dir, vault=None, spawn_workers=False)
+    state = _colab_state.dispatch_tick(hub_dir, vault=None, spawn_workers=False)
     assert len(alloc_cmds) == 1, alloc_cmds
     assert "--gpu" not in alloc_cmds[0] and "--high-mem" in alloc_cmds[0], alloc_cmds[0]
     assert gpu_probe_called is False  # CPU lease MUST NOT run nvidia-smi GPU probe!
@@ -126,30 +126,30 @@ def test_colab_hub_cpu_submit_reuse_single_lease_and_estimate(tmp_path: Path, mo
     assert "reusable CPU lease" in (by_name["cpu_3"]["last_note"] or "")
 
     # P1-2 regression: named session CPU job also respects COLAB_HUB_MAX_CPU_LEASES=1 (cannot spawn a 2nd CPU VM)
-    with colab_hub._db(hub_dir) as db:
+    with _colab_state._db(hub_dir) as db:
         db.execute("UPDATE jobs SET session='custom_cpu_sess' WHERE name='cpu_3'")
         db.commit()
-    state2 = colab_hub.dispatch_tick(hub_dir, vault=None, spawn_workers=False)
+    state2 = _colab_state.dispatch_tick(hub_dir, vault=None, spawn_workers=False)
     assert len(alloc_cmds) == 1
     by_name2 = {j["name"]: j for j in state2["jobs"]}
     assert by_name2["cpu_3"]["status"] == "queued"
 
     # P1-1 regression: warm --cpu with no --gpus allocates CPU_HIGHMEM (never --gpu H100)
     warm_hub = tmp_path / "warm_hub"
-    rc_w = colab_hub.main(["--hub-dir", str(warm_hub), "warm", "--cpu", "--no-daemon", "--json"])
+    rc_w = _colab_cli.main(["--hub-dir", str(warm_hub), "warm", "--cpu", "--no-daemon", "--json"])
     warm_out = json.loads(capsys.readouterr().out)
     assert rc_w == 0 and warm_out["gpu"] == "CPU_HIGHMEM"
     assert "--gpu" not in alloc_cmds[-1] and "--high-mem" in alloc_cmds[-1]
 
     # Runner args for CPU_HIGHMEM include --high-mem and colab_runner.sh supports CPU tiers cleanly
-    rargs = colab_hub_board._build_colab_runner_args(
+    rargs = _colab_jobs._build_colab_runner_args(
         by_name["cpu_1"], reattach=False, leased=True, remote_dir="/content/r", handoff_dir="",
         train_out_remote="", cleanup_handoff="", parent_dep=None, same_session_dep=False,
     )
     assert "--high-mem" in rargs and "CPU_HIGHMEM" in rargs
 
     # Cost estimate for CPU_HIGHMEM & CPU
-    rc_est = colab_hub.main(["--hub-dir", str(hub_dir), "estimate", "--gpu", "CPU_HIGHMEM", "--hours", "2", "--json"])
+    rc_est = _colab_cli.main(["--hub-dir", str(hub_dir), "estimate", "--gpu", "CPU_HIGHMEM", "--hours", "2", "--json"])
     est = json.loads(capsys.readouterr().out)
     assert rc_est == 0 and est["cu_per_hour"] == 0.5 and est["total_cu"] == 1.0
 

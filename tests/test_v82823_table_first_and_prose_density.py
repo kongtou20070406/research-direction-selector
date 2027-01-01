@@ -6,15 +6,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 PW_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
 TESTS_DIR = ROOT / "tests"
 for _p in (str(PW_SCRIPTS), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import paper_narrative_checks as pnc  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
-import review_triage_lib as rtl  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
+from rds.doc import review_triage as rtl  # noqa: E402
 import test_doc_hygiene  # noqa: E402
 
 

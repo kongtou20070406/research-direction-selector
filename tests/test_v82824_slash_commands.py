@@ -14,13 +14,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import check_routes  # noqa: E402
-import rds_command_sync  # noqa: E402
-import rds_commands  # noqa: E402
+from rds.kernel import command_sync as rds_command_sync  # noqa: E402  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402  # noqa: E402
 import skill_router  # noqa: E402
 import sync_skills  # noqa: E402
 
@@ -191,7 +193,7 @@ def test_skill_router_dispatch_dedup_no_transcript_and_fast_path_suppression(tmp
     tr.write_text(json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 390_000}) + "\n", encoding="utf-8")
 
     fa_calls = {"n": 0}
-    import rds_frontier_align
+    from rds.memory import frontier_align as rds_frontier_align
 
     monkeypatch.setattr(rds_frontier_align, "hook_frontier_brain", lambda *a, **k: (fa_calls.__setitem__("n", fa_calls["n"] + 1) or "", {}))
 
@@ -380,6 +382,8 @@ def test_wheel_packages_all_commands_and_loads_outside_source_tree(tmp_path: Pat
         shutil.copy2(ROOT / fname, stage / fname)
     shutil.copytree(ROOT / "scripts", stage / "scripts", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copytree(ROOT / "commands", stage / "commands")
+    if (ROOT / "rds").is_dir():
+        shutil.copytree(ROOT / "rds", stage / "rds", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
     dist = tmp_path / "dist"
     dist.mkdir()
@@ -392,7 +396,19 @@ def test_wheel_packages_all_commands_and_loads_outside_source_tree(tmp_path: Pat
 
     site = tmp_path / "site"
     with zipfile.ZipFile(dist / whl_name) as zf:
+        whl_names = set(zf.namelist())
         zf.extractall(site)
+
+    # Verify rds declarative JSON & asset package data ship inside wheel when present in source
+    if (ROOT / "rds" / "doc" / "data").is_dir():
+        for jf in sorted((ROOT / "rds" / "doc" / "data").glob("*.json")):
+            rel_jf = jf.relative_to(ROOT).as_posix()
+            assert rel_jf in whl_names, f"Wheel missing package data: {rel_jf}"
+    if (ROOT / "rds" / "compute" / "assets").is_dir():
+        for af in sorted((ROOT / "rds" / "compute" / "assets").iterdir()):
+            if af.is_file():
+                rel_af = af.relative_to(ROOT).as_posix()
+                assert rel_af in whl_names, f"Wheel missing compute asset: {rel_af}"
 
     work = tmp_path / "outside_work"
     work.mkdir()
@@ -400,7 +416,7 @@ def test_wheel_packages_all_commands_and_loads_outside_source_tree(tmp_path: Pat
         "import json, sys\n"
         "from pathlib import Path\n"
         f"sys.path.insert(0, {str(site)!r})\n"
-        "from scripts import rds_commands\n"
+        "from rds.kernel import commands as rds_commands\n"
         "cmds = sorted(rds_commands.list_commands().keys())\n"
         "hit = rds_commands.match_leading_command('/bro explain')\n"
         # P2-5: patch COMMANDS_DIR to absent so _packaged_commands_root() (importlib.resources) fallback actually runs!
@@ -1060,9 +1076,7 @@ def test_r4_p2_5_scan_skill_names_oserror_and_module_split_contract(tmp_path: Pa
     assert rds_commands.list_commands(repo / "commands") == {}
     assert rds_commands.load_command("bro", commands_dir=repo / "commands") is None
 
-    # Module split & backward-compatible re-export checks
-    for fname in ("rds_commands.py", "rds_command_sync.py"):
-        assert len((SCRIPTS / fname).read_text(encoding="utf-8").splitlines()) <= 550, fname
+    # Backward-compatible re-export checks (module size enforced centrally by test_doc_hygiene)
     for attr in (
         "plan_command_sync", "sync_commands", "commands_status", "MANIFEST_FILENAME", "LOCK_FILENAME",
         "_exclusive_write_new", "_atomic_replace_checked", "_checked_unlink", "_file_identity", "_sha256_lf",

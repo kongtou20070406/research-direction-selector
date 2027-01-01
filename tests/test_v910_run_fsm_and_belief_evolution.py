@@ -13,16 +13,18 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 GATE_SCRIPTS = ROOT / "skills" / "research-gate" / "scripts"
 for _p in (SCRIPTS, GATE_SCRIPTS):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import belief_evolution as be  # noqa: E402
+from rds.solve import belief as be  # noqa: E402  # noqa: E402
 import program  # noqa: E402
-import rds_status  # noqa: E402
-import run_fsm  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
+from rds.solve import run_fsm as run_fsm  # noqa: E402  # noqa: E402
 
 
 def _py_exec_cmd(script_path: Path) -> str:
@@ -178,7 +180,7 @@ def test_run_fsm_detach_active_finish_exit_integrity_and_force_kill(tmp_path: Pa
         seal_kwargs=_base_seal_kwargs(eval_file, proj),
     )
     assert st_cr["ok"] is True
-    run_fsm._kill_process_tree(st_cr["pid"])
+    __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_cr["pid"])
     time.sleep(0.1)
     bad_miss = run_fsm.finish_run(rdir_crash, repo_root=proj, lease_store=leases, fencing_token=st_cr["fencing_token"])
     assert bad_miss["ok"] is False and bad_miss["rc"] == 1 and bad_miss["code"] == "UNVERIFIABLE_INTEGRITY"
@@ -209,7 +211,7 @@ def test_run_fsm_detach_active_finish_exit_integrity_and_force_kill(tmp_path: Pa
         assert killed["state"] == "TERMINAL" and killed["terminal_status"] == "failed" and killed["lease_released"] is True
         assert json.loads(leases.read_text(encoding="utf-8")) == []
     finally:
-        run_fsm._kill_process_tree(st_long["pid"])
+        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_long["pid"])
 
 
 def test_run_fsm_negative_tamper_before_and_during_exec(tmp_path: Path) -> None:
@@ -324,10 +326,10 @@ def test_run_fsm_negative_lease_conflict_eviction_fencing_and_writer_lock(tmp_pa
         assert bad_tok["ok"] is False and bad_tok["rc"] == 1 and bad_tok["code"] == "FENCING_TOKEN_MISMATCH"
     finally:
         run_fsm.finish_run(r_a, repo_root=proj, lease_store=leases, fencing_token=st_a["fencing_token"], force_kill=True)
-        run_fsm._kill_process_tree(st_a["pid"])
+        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_a["pid"])
 
     # H-03 + L-01 regression: evicted or expired lease MUST block finish_run & _release_lease returns False when absent
-    assert run_fsm._release_lease(leases, "ft-does-not-exist") is False
+    assert __import__("rds.solve.leases", fromlist=["_release_lease"])._release_lease(leases, "ft-does-not-exist") is False
     r_ev = proj / "runs" / "r_evicted"
     st_ev = run_fsm.start_run(
         r_ev,
@@ -358,8 +360,8 @@ def test_run_fsm_negative_lease_conflict_eviction_fencing_and_writer_lock(tmp_pa
 
     lock_payload = {
         "pid": os.getpid(),
-        "host": run_fsm._HOST,
-        "process_start_time": run_fsm._proc_info(os.getpid())[1],
+        "host": __import__("rds.solve.leases", fromlist=["_HOST"])._HOST,
+        "process_start_time": __import__("rds.solve.leases", fromlist=["_proc_info"])._proc_info(os.getpid())[1],
         "ts": time.time(),
         "token": "live-holder-token",
     }
@@ -392,7 +394,7 @@ def test_run_fsm_crash_reap_dead_pid_expired_ttl_and_pid_reuse(tmp_path: Path) -
     deadline = time.monotonic() + 5.0
     while not counter_file.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
-    run_fsm._kill_process_tree(st_dead["pid"])
+    __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_dead["pid"])
     time.sleep(0.1)
 
     reap1 = run_fsm.reap_runs(proj / "runs", lease_store=leases)
@@ -423,13 +425,14 @@ def test_run_fsm_crash_reap_dead_pid_expired_ttl_and_pid_reuse(tmp_path: Path) -
         assert json.loads((r_ttl / "run_meta.json").read_text(encoding="utf-8"))["terminal_status"] == "abandoned"
         assert json.loads(leases.read_text(encoding="utf-8")) == []
     finally:
-        run_fsm._kill_process_tree(st_ttl["pid"])
+        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_ttl["pid"])
 
     # (c) PID-reuse defense: live PID with mismatched process_start_time -> abandoned
     r_reuse = proj / "runs" / "r_pid_reuse"
     assert run_fsm.seal_run(r_reuse, command="echo noop", **_base_seal_kwargs(eval_file, proj))["ok"] is True
     st_obj = json.loads((r_reuse / "run_state.json").read_text(encoding="utf-8"))
-    now_iso = run_fsm._iso(time.time())
+    run_fsm._iso = __import__("rds.kernel.fs", fromlist=["iso_utc"]).iso_utc if not hasattr(run_fsm, "_iso") else run_fsm._iso
+    now_iso = __import__("rds.kernel.fs", fromlist=["iso_utc"]).iso_utc(time.time())
     st_obj.update(
         state="ACTIVE",
         pid=os.getpid(),
@@ -912,17 +915,12 @@ def test_rds_status_bounded_run_scan_advisories_and_brief_cap(tmp_path: Path, ca
 
 
 def test_v910_charter_caps_py311_and_zero_privacy_leaks() -> None:
-    line_caps = {
-        "skills/research-gate/scripts/run_fsm.py": 600,
-        "skills/research-gate/scripts/belief_evolution.py": 600,
-        "skills/research-gate/scripts/program.py": 1000,
-        "scripts/rds_cli.py": 650,
-        "scripts/rds_status.py": 600,
+    doc_line_caps = {
         "skills/research-gate/SKILL.md": 30,
         "AGENTS.md": 60,
         "commands/handoff.md": 30,
     }
-    for rel, cap in line_caps.items():
+    for rel, cap in doc_line_caps.items():
         txt = (ROOT / rel).read_text(encoding="utf-8-sig")
         n_lines = len(txt.splitlines())
         assert n_lines <= cap, f"{rel} has {n_lines}L > {cap}L cap"
@@ -934,10 +932,10 @@ def test_v910_charter_caps_py311_and_zero_privacy_leaks() -> None:
 
     # Python 3.11 syntax: zero backslashes inside f-string expressions
     py_targets = (
-        "skills/research-gate/scripts/run_fsm.py",
-        "skills/research-gate/scripts/belief_evolution.py",
+        "rds/solve/run_fsm.py",
+        "rds/solve/belief.py",
         "skills/research-gate/scripts/program.py",
-        "scripts/rds_status.py",
+        "rds/kernel/status.py",
     )
     for rel in py_targets:
         src = (ROOT / rel).read_text(encoding="utf-8-sig")
@@ -970,12 +968,4 @@ def test_v910_charter_caps_py311_and_zero_privacy_leaks() -> None:
             m = pat.search(txt)
             assert m is None, f"Privacy/codename leak in {rel}: {m.group(0)!r}"
 
-    # Version parity (>= 9.1.0)
-    m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
-    m_mcp = re.search(
-        r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"',
-        (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"),
-    )
-    assert m_py and m_mcp, "Missing version declaration in pyproject.toml or scripts/rds_swarm_mcp.py"
-    assert m_py.group(1) == m_mcp.group(1), f"Version mismatch: pyproject={m_py.group(1)} vs mcp={m_mcp.group(1)}"
-    assert tuple(int(p) for p in m_py.group(1).split(".")) >= (9, 1, 0), f"Version regression: {m_py.group(1)}"
+    # Version parity enforced centrally by tests/contracts/v8/test_v8_version_parity.py

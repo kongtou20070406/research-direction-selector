@@ -9,17 +9,19 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import paper_narrative_checks as pnc  # noqa: E402
-import polish_diff  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import audit_behavior as polish_diff  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_paper_front_read  # noqa: E402
-import review_format_lib  # noqa: E402
-import review_panel  # noqa: E402
-import section_brief  # noqa: E402
+from rds.doc import audit_prefix as rds_paper_front_read  # noqa: E402
+from rds.doc import review_core as review_format_lib  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
+from rds.doc import review_readers as section_brief  # noqa: E402
 
 GridMix_BAD_ZIP_INTRO = (
     "Breaking this coupling requires two steps. First, we run synchronous $3\\times 3$ updates across the 2D grid. "
@@ -255,23 +257,23 @@ def test_human_owned_zh_logic_protocol_and_charter_caps() -> None:
     tr = (ROOT / "skills" / "paper-write" / "triggers.json").read_text(encoding="utf-8")
     br = section_brief.format_brief_markdown(section_brief.build_brief("intro", venue="cvpr"))
 
-    assert "native-language 1-sentence" in sk and "Page-1 firewall" in sk
+    assert "1-sentence summary" in sk and "--mode pitch" in sk
     assert "native-language 1-sentence" in wc and "Page-1 firewall" in wc
     assert "Stage 0.5" in mg and "Native-Language Paragraph Plan" in mg
     assert "native 1-sent/para" in tr
     assert "Page-1 firewall" in br and "1-sentence native-language summary" in br and "LLM Zip-Archive Intro" in br
 
     for rel in (
-        "scripts/rds_paper_front_read.py",
-        "scripts/rds_paper_claims.py",
-        "skills/paper-write/scripts/paper_narrative_checks.py",
-        "skills/paper-write/scripts/polish_diff.py",
-        "skills/paper-write/scripts/paper_gate.py",
-        "skills/paper-write/scripts/review_panel.py",
-        "skills/paper-write/scripts/section_brief.py",
+        "rds/doc/audit_prefix.py",
+        "rds/doc/ledger.py",
+        "rds/doc/audit_narrative.py",
+        "rds/doc/audit_behavior.py",
+        "rds/doc/gate.py",
+        "rds/doc/review_panel.py",
+        "rds/doc/review_readers.py",
     ):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= 1_000, f"{rel} exceeded 1,000L Charter cap ({len(lines)}L)"
-    for rel in ("scripts/rds_paper_front_read.py", "scripts/rds_paper_claims.py"):
+    for rel in ("rds/doc/audit_prefix.py", "rds/doc/ledger.py"):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert [i + 1 for i, ln in enumerate(lines) if len(ln) > 180] == [], f"{rel} has >180-char lines"

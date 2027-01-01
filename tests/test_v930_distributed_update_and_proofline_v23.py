@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "extras" / "ops", ROOT / "skills" / "research-gate" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
@@ -18,9 +20,9 @@ for _p in (ROOT / "scripts", ROOT / "extras" / "ops", ROOT / "skills" / "researc
 import bootstrap  # noqa: E402
 import doctor  # noqa: E402
 import formal_check  # noqa: E402
-import ops_common  # noqa: E402
+from rds.compute import hardware as ops_common  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_update  # noqa: E402
+from rds.kernel import update as rds_update  # noqa: E402  # noqa: E402
 import sync_skills  # noqa: E402
 
 
@@ -126,10 +128,10 @@ def test_companions_manifest_and_bootstrap_dynamic_specs() -> None:
     assert pl["skill_rel_path"] == "proofline/skills/proofline"
     assert set(comps.keys()) <= set(bootstrap.COMPANION_SPECS.keys())
 
-    # No dead argparse flags in scripts/rds_update.py
+    # No dead argparse flags in rds/kernel/update.py
     import test_doc_hygiene
 
-    assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "scripts" / "rds_update.py") == []
+    assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "rds" / "kernel" / "update.py") == []
 
 
 def test_proofline_v23_capability_probe_unbuilt_and_healthy(
@@ -138,7 +140,7 @@ def test_proofline_v23_capability_probe_unbuilt_and_healthy(
     unbuilt = _make_unbuilt_proofline_v23(tmp_path / "pl_unbuilt")
     monkeypatch.setenv("RDS_PROOFLINE_ROOT", str(unbuilt))
     monkeypatch.setattr(ops_common.shutil, "which", lambda _cmd: None)
-    ops_common._evict_proofline_modules()
+    __import__('rds.compute.proofline', fromlist=['_evict_proofline_modules'])._evict_proofline_modules()
 
     pr = ops_common.probe_proofline_capabilities(repo_root=tmp_path)
     assert pr["installed"] is True
@@ -164,7 +166,7 @@ def test_proofline_v23_capability_probe_unbuilt_and_healthy(
     # Healthy v2.3.0 package exposes all v2.3.0 capabilities
     healthy = _make_healthy_proofline_v23(tmp_path / "pl_healthy")
     monkeypatch.setenv("RDS_PROOFLINE_ROOT", str(healthy))
-    ops_common._evict_proofline_modules()
+    __import__('rds.compute.proofline', fromlist=['_evict_proofline_modules'])._evict_proofline_modules()
 
     pr_ok = ops_common.probe_proofline_capabilities(repo_root=tmp_path)
     assert pr_ok["installed"] is True
@@ -173,7 +175,7 @@ def test_proofline_v23_capability_probe_unbuilt_and_healthy(
     assert pr_ok["native_engine"] is True
     assert pr_ok["needs_native_rebuild"] is False
     assert all(pr_ok["capabilities"].values())
-    ops_common._evict_proofline_modules()
+    __import__('rds.compute.proofline', fromlist=['_evict_proofline_modules'])._evict_proofline_modules()
 
 
 def test_formal_check_refuses_broken_proofline_and_surfaces_rebuild_hint(
@@ -181,7 +183,7 @@ def test_formal_check_refuses_broken_proofline_and_surfaces_rebuild_hint(
 ) -> None:
     unbuilt = _make_unbuilt_proofline_v23(tmp_path / "pl_broken_fc")
     monkeypatch.setenv("RDS_PROOFLINE_ROOT", str(unbuilt))
-    ops_common._evict_proofline_modules()
+    __import__('rds.compute.proofline', fromlist=['_evict_proofline_modules'])._evict_proofline_modules()
 
     monkeypatch.setattr(formal_check.shutil, "which", lambda _cmd: None)
     assert formal_check._import_proofline(root=tmp_path) is None
@@ -191,7 +193,7 @@ def test_formal_check_refuses_broken_proofline_and_surfaces_rebuild_hint(
     assert res["needs_native_rebuild"] is True
     assert "pip install -e" in res["rebuild_hint"]
     assert "needs rebuild" in res["note"]
-    ops_common._evict_proofline_modules()
+    __import__('rds.compute.proofline', fromlist=['_evict_proofline_modules'])._evict_proofline_modules()
 
 
 def test_distributed_update_ff_only_rebuild_dirty_diverged_and_pinned(
@@ -237,7 +239,7 @@ def test_distributed_update_ff_only_rebuild_dirty_diverged_and_pinned(
         },
     )
     monkeypatch.setenv("RDS_PROOFLINE_ROOT", str(pl_clone))
-    ops_common._evict_proofline_modules()
+    __import__('rds.compute.proofline', fromlist=['_evict_proofline_modules'])._evict_proofline_modules()
 
     # Push a native C++ update to upstream proofline bare repo
     pusher = tmp_path / "pl_pusher"
@@ -313,7 +315,7 @@ def test_distributed_update_ff_only_rebuild_dirty_diverged_and_pinned(
     )
     assert res_pin["ok"] is True
     assert res_pin["actions"][0]["action"] == "pinned"
-    ops_common._evict_proofline_modules()
+    __import__('rds.compute.proofline', fromlist=['_evict_proofline_modules'])._evict_proofline_modules()
 
 
 def test_companion_skill_sync_non_destructive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -357,7 +359,7 @@ def test_rds_cli_update_routing_and_v930_readability_guard(capsys: pytest.Captur
     assert exc.value.code == 2
 
     # Readability guard on v9.3.0 core modules
-    for rel in ("scripts/rds_update.py", "extras/ops/ops_common.py"):
+    for rel in ("rds/kernel/update.py", "rds/compute/hardware.py"):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= 1_000, f"{rel} exceeded 1,000L cap"
         over_180 = [i + 1 for i, ln in enumerate(lines) if len(ln) > 180]

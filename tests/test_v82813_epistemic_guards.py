@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _sub in (ROOT / "scripts", ROOT / "skills" / "research-gate" / "scripts"):
     if str(_sub) not in sys.path:
         sys.path.insert(0, str(_sub))
@@ -16,8 +18,8 @@ for _sub in (ROOT / "scripts", ROOT / "skills" / "research-gate" / "scripts"):
 import data_shortcut_probe as dsp  # noqa: E402
 import doctor  # noqa: E402
 import program  # noqa: E402
-import rds_status  # noqa: E402
-import rds_taste  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
+from rds.memory import taste as rds_taste  # noqa: E402  # noqa: E402
 
 
 # ── 1. Clinical Core, Skill Priors & Budgets ──────────────────────────────────

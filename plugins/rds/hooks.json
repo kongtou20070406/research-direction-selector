@@ -1,0 +1,20 @@
+{
+  "rds-memory-wake": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "rds memory wake --client agy --format hook",
+        "timeout": 5
+      }
+    ]
+  },
+  "rds-delta-router": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "rds hook pre-invocation --client agy",
+        "timeout": 5
+      }
+    ]
+  }
+}

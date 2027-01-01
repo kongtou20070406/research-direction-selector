@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (
     str(ROOT / "skills" / "paper-write" / "scripts"),
     str(ROOT / "skills" / "paper-figure-craft" / "scripts"),
@@ -17,14 +19,14 @@ for _p in (
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import audit_figure_taste  # noqa: E402
-import manuscript_formal  # noqa: E402
-import paper_gate  # noqa: E402
-import polish_diff  # noqa: E402
+from rds.doc import fig_audit as audit_figure_taste  # noqa: E402
+from rds.doc import audit_claims as manuscript_formal  # noqa: E402
+from rds.doc import gate as paper_gate  # noqa: E402
+from rds.doc import audit_behavior as polish_diff  # noqa: E402
 import program  # noqa: E402
 import rds_cli  # noqa: E402
 import rds_resources  # noqa: E402
-import review_panel  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
 
 
 def test_review_panel_true_isolation_bib_copy_and_rw_reuse(tmp_path):

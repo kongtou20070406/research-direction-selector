@@ -36,8 +36,10 @@ import z3  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "extras" / "ops"
 COLAB_HUB_PY = SCRIPTS / "colab_hub.py"
-HUB_MOD = runpy.run_path(str(COLAB_HUB_PY))
-HUB = HUB_MOD["main"].__globals__
+from _colab_test_helpers import make_colab_hub_view  # noqa: E402
+from extras.ops.colab import cli as _colab_cli  # noqa: E402
+HUB_MOD = vars(_colab_cli)
+HUB = make_colab_hub_view()
 
 
 def _demo_pool(active_primary: int = 0) -> dict:
@@ -787,7 +789,10 @@ def verify_colab_hub_ast_obligations(source: str) -> list[str]:
 
 
 def test_ast_callsite_and_sql_cas_obligations_on_colab_hub():
-    src = COLAB_HUB_PY.read_text(encoding="utf-8") + "\n" + COLAB_HUB_PY.with_name("colab_hub_cli.py").read_text(encoding="utf-8")
+    src = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((COLAB_HUB_PY.parent / "colab").glob("*.py"))
+    )
     assert verify_colab_hub_ast_obligations(src) == []
 
     # Negative AST test 1: unguarded _stop_session call injected into _finalize_remote_watcher is caught!

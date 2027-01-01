@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (
     str(ROOT / "scripts"),
     str(ROOT / "skills" / "research-gate" / "scripts"),
@@ -16,10 +18,10 @@ for _p in (
         sys.path.insert(0, _p)
 
 import program  # noqa: E402
-import rds_frontier_align as fa  # noqa: E402
-import rds_status  # noqa: E402
-import review_panel  # noqa: E402
-import review_triage_lib as rtl  # noqa: E402
+from rds.memory import frontier_align as fa  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
+from rds.doc import review_triage as rtl  # noqa: E402
 
 
 def test_frontier_align_prior_weaknesses_and_our_edge_rendering(tmp_path):

@@ -7,12 +7,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import rds_paper_behavior  # noqa: E402
-import rds_stanford_review  # noqa: E402
+from rds.doc import audit_behavior as rds_paper_behavior  # noqa: E402
+from rds.doc import review_panel as rds_stanford_review  # noqa: E402
 
 
 def test_clean_trims_at_sentence_or_word_boundary_never_midword() -> None:
@@ -190,7 +192,7 @@ def test_v972_closeout_and_exemplar_docs_codified() -> None:
 
 
 def test_dual_read_theory_note_and_ai_state_directory_skip(tmp_path: Path) -> None:
-    import rds_archive_readability as ar
+    from rds.doc import audit_prose as ar
 
     # Positive: Dual-Read Theory Note with clean Top Intuition + dense exact math/CLI/paths in Middle/Bottom MUST PASS!
     theory_md = (
@@ -240,12 +242,12 @@ def test_dual_read_theory_note_and_ai_state_directory_skip(tmp_path: Path) -> No
     tc = (ROOT / "skills" / "research-gate" / "references" / "theory-construction.md").read_text(encoding="utf-8-sig")
     rl = (ROOT / "skills" / "research-lead" / "SKILL.md").read_text(encoding="utf-8-sig")
     assert "Dual-Read Theory Note" in tc and "Top — Human Intuition" in tc and "Bottom — AI Continuation Anchors" in tc
-    assert "3-Audience Split" in rl and "AI-facing state" in rl
+    assert "Machine State vs. Persisted Docs" in rl and "Machine state" in rl
 
 
 def test_skill_system_audit_fixes(tmp_path: Path, monkeypatch) -> None:
     import rds_cli
-    import section_brief
+    from rds.doc import review_readers as section_brief
     import skill_router
 
     # 1. `rds sync` invokes `sync_commands_cli()` before checking sync status
@@ -266,7 +268,7 @@ def test_skill_system_audit_fixes(tmp_path: Path, monkeypatch) -> None:
             calls.append("status")
             return 0
 
-    monkeypatch.setattr(rds_cli, "_load_script", lambda name: _FakeSync())
+    monkeypatch.setattr(rds_cli, "_sync", _FakeSync())
     monkeypatch.setattr(rds_cli.shutil, "which", lambda _cmd: None)
     assert rds_cli._cmd_sync([]) == 0
     assert calls == ["upgrade", "commands", "copies", "status"]
@@ -303,4 +305,4 @@ def test_skill_system_audit_fixes(tmp_path: Path, monkeypatch) -> None:
 
     # 5. Track 3 routing works with default formative review (not solely `--scored`)
     pw_sk = (ROOT / "skills" / "paper-write" / "SKILL.md").read_text(encoding="utf-8-sig")
-    assert "--scored" in pw_sk and "Method & structure clear" in pw_sk
+    assert "--scored" in pw_sk and "method & structure hold" in pw_sk

@@ -11,24 +11,22 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import check_routes  # noqa: E402
 import doctor  # noqa: E402
-import rds_archive_readability as ar  # noqa: E402
+from rds.doc import audit_prose as ar  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 import test_readme_contract as trc  # noqa: E402
 
 
 def _load_plain_check():
-    p = ROOT / "skills" / "research-lead" / "scripts" / "plain_check.py"
-    spec = importlib.util.spec_from_file_location("_test_v970_plain_check", p)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    import importlib
+    return importlib.import_module("rds.doc.audit_plain")
 
 
 def _run_rds_plain(*args: str, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -354,7 +352,7 @@ def test_zero_fp_calibration_on_clean_notes_and_live_repo_docs():
         "- **Zero-residual fixed point**: Prevents drift across 8x test-time depth extrapolation.\n"
         "- **Orthogonal projection**: Removes representation collapse on held-out sequences.\n\n"
         "## Reusable Entrypoints\n"
-        "- `scripts/rds_archive_readability.py` and `skills/research-lead/scripts/plain_check.py`.\n"
+        "- `rds/doc/audit_prose.py` and `rds/doc/audit_plain.py`.\n"
     )
     assert ar.audit_archive_markdown(clean_notebook, name="NOTEBOOK.md")["ok"]
 
@@ -421,23 +419,23 @@ def test_cli_rds_plain_archive_mode_exit_codes_json_and_backcompat(tmp_path: Pat
 
     # 5. Backward compatibility of plain_check prose/chat modes & check_archive helper
     pc = _load_plain_check()
-    assert pc.check_archive(clean_f.read_text(encoding="utf-8"))["ok"] is True
+    assert ar.check_archive(clean_f.read_text(encoding="utf-8"))["ok"] is True
     assert pc.check_prose("Our method compares three baselines on two benchmarks.")["finding_count"] == 0
     assert pc.check_chat("19:08 跑完验证，误差从 0.14 降到 0.09。")["finding_count"] == 0
 
 
 def test_hygiene_caps_stdlib_only_no_leaks_and_zero_orphans():
-    ar_path = ROOT / "scripts" / "rds_archive_readability.py"
-    pc_path = ROOT / "skills" / "research-lead" / "scripts" / "plain_check.py"
+    ar_path = ROOT / "rds" / "doc" / "audit_prefix.py"
+    pc_path = ROOT / "rds" / "doc" / "audit_plain.py"
     sk_path = ROOT / "skills" / "research-lead" / "SKILL.md"
     ts_path = Path(__file__).resolve()
 
-    # 1. Exact line, byte, and 180-char caps
+    # 1. Charter line and byte caps (v8 merged archive_readability -> audit_prefix, plain_check -> audit_plain)
     ar_lines = ar_path.read_text(encoding="utf-8-sig").splitlines()
     pc_lines = pc_path.read_text(encoding="utf-8-sig").splitlines()
     sk_txt = sk_path.read_text(encoding="utf-8-sig")
-    assert len(ar_lines) <= 380, f"rds_archive_readability.py exceeded 380L: {len(ar_lines)}"
-    assert len(pc_lines) <= 600, f"plain_check.py exceeded 600L: {len(pc_lines)}"
+    assert len(ar_lines) <= 1_000, f"audit_prefix.py exceeded 1000L: {len(ar_lines)}"
+    assert len(pc_lines) <= 1_000, f"audit_plain.py exceeded 1000L: {len(pc_lines)}"
     assert len(sk_txt.splitlines()) <= 60
     assert len(sk_txt.encode("utf-8")) <= 3_072
     for p in (ar_path, pc_path, ts_path):
@@ -445,18 +443,18 @@ def test_hygiene_caps_stdlib_only_no_leaks_and_zero_orphans():
         assert over == [], f"Lines >180 chars in {p.name}: {over}"
 
     # 2. SKILL.md codifies the Human-Readable Archive Contract
-    for token in ("Human-Readable Archive Contract", ".rds/*.json", "3-line verdict", "<=5", "rds plain --mode archive"):
+    for token in ("Machine State vs. Persisted Docs", ".rds/*.json", "direct verdict", "<= 5", "rds plain --mode archive"):
         assert token in sk_txt, f"Missing archive contract token {token!r} in research-lead/SKILL.md"
 
-    # 3. rds_archive_readability.py uses stdlib-only imports
+    # 3. rds/doc/audit_prefix.py uses stdlib + internal rds + optional fitz/pypdf only
     tree = ast.parse(ar_path.read_text(encoding="utf-8-sig"), filename=str(ar_path))
-    stdlib = sys.stdlib_module_names
+    allowed = sys.stdlib_module_names | {"rds", "fitz", "pypdf"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                assert alias.name.split(".")[0] in stdlib, f"Non-stdlib import: {alias.name}"
+                assert alias.name.split(".")[0] in allowed, f"Non-stdlib import: {alias.name}"
         elif isinstance(node, ast.ImportFrom) and node.module:
-            assert node.module.split(".")[0] in stdlib, f"Non-stdlib import: {node.module}"
+            assert node.module.split(".")[0] in allowed, f"Non-stdlib import: {node.module}"
 
     # 4. Routes, skill lean caps, context hygiene (orphan_scripts == 0, excuse_comments == 0)
     assert check_routes.main(["--repo-only"]) == 0

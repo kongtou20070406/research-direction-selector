@@ -8,15 +8,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _sub in (ROOT / "skills" / "paper-write" / "scripts", ROOT / "tests"):
     if str(_sub) not in sys.path:
         sys.path.insert(0, str(_sub))
 
-import latex_text  # noqa: E402
-import manuscript_formal as mf  # noqa: E402
-import paper_gate as pg  # noqa: E402
-import paper_narrative_checks as pnc  # noqa: E402
-import process_leak as pl  # noqa: E402
+from rds.doc import tex_parse as latex_text  # noqa: E402
+from rds.doc import audit_claims as mf  # noqa: E402
+from rds.doc import gate as pg  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import audit_prose as pl  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 import test_readme_contract as trc  # noqa: E402
 
@@ -547,16 +549,14 @@ def test_r2_nested_main_default_root_parity_zero_label_ref_single_bench_and_math
 
 def test_v82826_budgets_doc_hygiene_and_zero_private_leaks() -> None:
     owned = [
-        ROOT / "skills" / "paper-write" / "scripts" / "paper_narrative_checks.py",
-        ROOT / "skills" / "paper-write" / "scripts" / "manuscript_formal.py",
-        ROOT / "skills" / "paper-write" / "scripts" / "process_leak.py",
-        ROOT / "skills" / "paper-write" / "scripts" / "paper_gate.py",
-        ROOT / "skills" / "paper-write" / "scripts" / "latex_text.py",
+        ROOT / "rds" / "doc" / "audit_narrative.py",
+        ROOT / "rds" / "doc" / "audit_claims.py",
+        ROOT / "rds" / "doc" / "audit_prose.py",
+        ROOT / "rds" / "doc" / "gate.py",
+        ROOT / "rds" / "doc" / "tex_parse.py",
         ROOT / "skills" / "paper-write" / "references" / "gates-and-freeze.md",
     ]
-    for p in owned:
-        if p.suffix == ".py":
-            assert len(p.read_text(encoding="utf-8-sig").splitlines()) <= 950, p.name
+    # Per-module line caps enforced centrally by test_doc_hygiene.check_python_module_line_budget
     assert tdh.check_skill_total_loc_budget(ROOT) == []
     assert tdh.check_cli_invocations(ROOT, [ROOT / "skills" / "paper-write" / "references" / "gates-and-freeze.md"]) == []
 

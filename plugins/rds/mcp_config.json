@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "rds_swarm": {
+      "command": "rds",
+      "args": [
+        "swarm",
+        "mcp",
+        "--slim"
+      ]
+    }
+  }
+}

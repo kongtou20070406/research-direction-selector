@@ -10,11 +10,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT, ROOT / "scripts", ROOT / "skills" / "paper-figure-craft" / "scripts", ROOT / "skills" / "paper-figure-craft" / "templates"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import compose_hybrid_figure as chf  # noqa: E402
+from rds.doc import fig_render as chf  # noqa: E402
 import rds_cli  # noqa: E402
 
 

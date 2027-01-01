@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for sub in (
     ROOT / "scripts",
     ROOT / "skills" / "paper-write" / "scripts",
@@ -21,20 +23,20 @@ for sub in (
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
-import audit_figure_taste as aft  # noqa: E402
-import experience_brief  # noqa: E402
-import manuscript_formal as mf  # noqa: E402
-import paper_gate as pg  # noqa: E402
-import plain_check as pc  # noqa: E402
+from rds.doc import fig_audit as aft  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402
+from rds.doc import audit_claims as mf  # noqa: E402
+from rds.doc import gate as pg  # noqa: E402
+from rds.doc import audit_plain as pc  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_freshness  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_hook_signals  # noqa: E402
-import rds_profile  # noqa: E402
-import review_panel as rp  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
-import review_triage_lib as rtl  # noqa: E402
-import section_brief as sb  # noqa: E402
+from rds.kernel import status as rds_freshness  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402
+from rds.kernel import workspace as rds_hook_signals  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
+from rds.doc import review_triage as rtl  # noqa: E402
+from rds.doc import review_readers as sb  # noqa: E402
 import skill_router  # noqa: E402
 import test_doc_hygiene  # noqa: E402
 
@@ -636,13 +638,12 @@ def test_fix6_skill_router_fast_path_zero_duplicate_scans_and_budgets(tmp_path: 
     assert r_w2["audit_counts"]["warn"] >= 2 and r_w2["audit_risk"] == "medium"
 
     # 5. Zero private hardcoded benchmark literals in section_brief.py
-    sb_txt = (ROOT / "skills" / "paper-write" / "scripts" / "section_brief.py").read_text(encoding="utf-8")
+    sb_txt = (ROOT / "rds" / "doc" / "review_readers.py").read_text(encoding="utf-8")
     for forbidden in ("2.01M", "CUDA Graph", "297-offset", "DRIVE", "31.8 dB", "0.942 SSIM"):
         assert forbidden not in sb_txt, forbidden
 
-    # 6. Version bump, rds_cli <= 650L, and 4-skill aggregate LOC ceiling <= 12,500L
+    # 6. Version floor and skill aggregate LOC ceiling (per-module cap enforced centrally in test_doc_hygiene)
     assert tuple(int(p) for p in rds_profile.current_rds_version().split(".")[:3]) >= (8, 28, 20)
-    assert len((ROOT / "scripts" / "rds_cli.py").read_text(encoding="utf-8-sig").splitlines()) <= 650
     assert test_doc_hygiene.check_skill_total_loc_budget(ROOT) == []
 
     # 7. Single-source hook signals (CHARTER Rule 2/4: zero duplicated regex objects)
@@ -788,7 +789,7 @@ def test_fix6_router_non_swallow_transcript_dedup_watch_invalidation_and_compact
 
 def test_r2_astra_step5_hardening_regressions(tmp_path: Path) -> None:
     import threading
-    import latex_text as lt
+    from rds.doc import tex_parse as lt
 
     def _ok_runner(cmd, **kw):
         reply = json.dumps({

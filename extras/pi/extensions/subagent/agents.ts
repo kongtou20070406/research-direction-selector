@@ -1,6 +1,6 @@
 /**
  * Agent discovery and configuration for RDS pi subagent extension.
- * Supports YAML frontmatter fields: name, description, tools, model, timeoutSec, noMcp, noSkills, noContextFiles.
+ * Supports YAML frontmatter fields: name, description, tools, model, thinking, timeoutSec, noMcp, noSkills, noContextFiles.
  */
 
 import * as fs from "node:fs";
@@ -14,6 +14,7 @@ export interface AgentConfig {
 	description: string;
 	tools?: string[];
 	model?: string;
+	thinking?: string;
 	timeoutSec?: number;
 	noMcp?: boolean;
 	noSkills?: boolean;
@@ -33,6 +34,7 @@ type AgentFrontmatter = {
 	description?: unknown;
 	tools?: unknown;
 	model?: unknown;
+	thinking?: unknown;
 	timeoutSec?: unknown;
 	noMcp?: unknown;
 	noSkills?: unknown;
@@ -100,6 +102,7 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 			description: frontmatter.description.trim(),
 			tools: parseToolList(frontmatter.tools),
 			model: typeof frontmatter.model === "string" && frontmatter.model.trim() ? frontmatter.model.trim() : undefined,
+			thinking: typeof frontmatter.thinking === "string" && frontmatter.thinking.trim() ? frontmatter.thinking.trim() : undefined,
 			timeoutSec: parsePositiveInt(frontmatter.timeoutSec),
 			noMcp: parseBool(frontmatter.noMcp),
 			noSkills: parseBool(frontmatter.noSkills),

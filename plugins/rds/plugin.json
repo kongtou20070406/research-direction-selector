@@ -1,0 +1,20 @@
+{
+  "name": "rds",
+  "displayName": "RDS Research Cockpit",
+  "version": "9.8.2",
+  "description": "Deterministic research state tracking, session-start memory wake, live-verified handoffs, clean-room document checks, and multi-harness orchestration.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check the active main track, promoted slots, and open risks",
+    "Pack a live-verified handoff snapshot for a fresh session",
+    "Audit this manuscript draft for sequential readability and fact accuracy"
+  ],
+  "author": {
+    "name": "RDS Contributors"
+  },
+  "homepage": "https://github.com/kongtou20070406/research-direction-selector",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kongtou20070406/research-direction-selector.git"
+  }
+}

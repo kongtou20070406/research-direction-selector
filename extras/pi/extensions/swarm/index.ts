@@ -18,7 +18,10 @@ const optInt = (min: number, max?: number) =>
 const optStrs = Type.Optional(Type.Array(Type.String()));
 const optMode = Type.Optional(Type.Union([Type.Literal("inherit"), Type.Literal("share"), Type.Literal("branch")]));
 const optHarness = Type.Optional(
-	Type.Union([Type.Literal("auto"), Type.Literal("pi"), Type.Literal("codex"), Type.Literal("claude"), Type.Literal("gemini")]),
+	Type.String({ description: "Harness id: auto|pi|agy|codex|claude|gemini|<custom>" }),
+);
+const optTier = Type.Optional(
+	Type.Union([Type.Literal("bulk-free"), Type.Literal("workhorse"), Type.Literal("flagship"), Type.Literal("redteam")]),
 );
 const optRefs = Type.Optional(Type.Array(Type.Union([Type.String(), Type.Record(Type.String(), Type.Unknown())])));
 
@@ -40,6 +43,10 @@ const TOOL_DEFS: ToolDef[] = [
 				project_root: optStr,
 				model: optStr,
 				harness: optHarness,
+				tier: optTier,
+				effort: optStr,
+				fast: optBool,
+				ir_contract: optStr,
 				workspace_mode: optMode,
 				base_ref: optStr,
 				max_parallel: optInt(1, 32),
@@ -68,6 +75,13 @@ const TOOL_DEFS: ToolDef[] = [
 				write: optBool,
 				harness: optHarness,
 				model: optStr,
+				tier: optTier,
+				auto_escalate: optBool,
+				effort: optStr,
+				fast: optBool,
+				write_scope: optStrs,
+				protect: optStrs,
+				ir_contract: optStr,
 				workspace_mode: optMode,
 				verify_cmd: optStr,
 				context_refs: optRefs,
@@ -98,6 +112,13 @@ const TOOL_DEFS: ToolDef[] = [
 				allow_unverified: optBool,
 				harness: optHarness,
 				model: optStr,
+				tier: optTier,
+				auto_escalate: optBool,
+				effort: optStr,
+				fast: optBool,
+				write_scope: optStrs,
+				protect: optStrs,
+				ir_contract: optStr,
 				workspace_mode: optMode,
 				verify_cmd: optStr,
 				context_refs: optRefs,
@@ -199,6 +220,13 @@ const TOOL_DEFS: ToolDef[] = [
 				brief: str,
 				harness: optHarness,
 				model: optStr,
+				tier: optTier,
+				auto_escalate: optBool,
+				effort: optStr,
+				fast: optBool,
+				write_scope: optStrs,
+				protect: optStrs,
+				ir_contract: optStr,
 				workspace_mode: optMode,
 				write: optBool,
 				suspend: optBool,
@@ -256,7 +284,7 @@ const TOOL_DEFS: ToolDef[] = [
 	{
 		name: "swarm_harnesses",
 		cmd: "harnesses",
-		description: "Probe local harness CLIs (pi, codex, claude, gemini), versions, and latencies.",
+		description: "Probe local harness CLIs (pi, agy, codex, claude, gemini, custom), versions, auth, and latencies.",
 		parameters: Type.Object({ include_version: optBool, timeout: optInt(1, 30) }, { additionalProperties: false }),
 	},
 	{

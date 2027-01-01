@@ -11,15 +11,17 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import rds_exec  # noqa: E402
-import rds_swarm  # noqa: E402
+from rds.compute import exec as rds_exec  # noqa: E402  # noqa: E402
+from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
 import rds_swarm_mcp  # noqa: E402
-import rds_swarm_runner as runner_mod  # noqa: E402
-import rds_swarm_store as store  # noqa: E402
+from rds.compute import swarm_runner as runner_mod  # noqa: E402  # noqa: E402
+from rds.compute import swarm_store as store  # noqa: E402  # noqa: E402
 
 
 def _make_codex_runner(tokens: int, text: str = "done ok", sid: str = "th_guard_1"):
@@ -397,7 +399,7 @@ def test_runner_preclaim_and_postturn_global_budget_fuse(tmp_path: Path) -> None
 
 def test_cli_mcp_swarm_health_roundtrip_and_charter_caps(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     dbp = tmp_path / "swarm.db"
-    rc_init = rds_swarm.main([
+    rc_init = __import__('rds.compute.swarm_iface', fromlist=['main']).main([
         "init", "--title", "cli-guard", "--project-root", str(tmp_path), "--db", str(dbp),
         "--harness", "codex", "--workspace-mode", "inherit", "--global-token-budget", "2000", "--json",
     ])
@@ -406,7 +408,7 @@ def test_cli_mcp_swarm_health_roundtrip_and_charter_caps(tmp_path: Path, capsys:
     sid = init_out["swarm_id"]
     assert init_out["budget"]["global_token_budget"] == 2000
 
-    rc_hl = rds_swarm.main(["health", sid, "--stall-sec", "90", "--no-trip", "--db", str(dbp), "--json"])
+    rc_hl = __import__('rds.compute.swarm_iface', fromlist=['main']).main(["health", sid, "--stall-sec", "90", "--no-trip", "--db", str(dbp), "--json"])
     assert rc_hl == 0
     hl_out = json.loads(capsys.readouterr().out)
     assert hl_out["ok"] is True and hl_out["command"] == "swarm.health"
@@ -423,12 +425,12 @@ def test_cli_mcp_swarm_health_roundtrip_and_charter_caps(tmp_path: Path, capsys:
     assert mcp_res["ok"] is True and mcp_res["command"] == "swarm.health"
 
     for rel in (
-        "scripts/rds_exec.py",
-        "scripts/rds_harness.py",
-        "scripts/rds_swarm_store.py",
-        "scripts/rds_swarm_runner.py",
-        "scripts/rds_swarm_tree.py",
-        "scripts/rds_swarm.py",
+        "rds/compute/exec.py",
+        "rds/compute/harness.py",
+        "rds/compute/swarm_store.py",
+        "rds/compute/swarm_runner.py",
+        "rds/compute/swarm_engine.py",
+        "rds/compute/swarm_engine.py",
         "scripts/rds_swarm_mcp.py",
     ):
         lines = (ROOT / rel).read_text(encoding="utf-8").splitlines()

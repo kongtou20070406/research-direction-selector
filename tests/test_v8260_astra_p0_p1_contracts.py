@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for sub in (
     ROOT / "scripts",
     ROOT / "skills" / "paper-write" / "scripts",
@@ -26,20 +28,20 @@ for sub in (
 import accept_worker_deliverable as awd  # noqa: E402
 import dispatch_gpt  # noqa: E402
 import doctor  # noqa: E402
-import experience_brief  # noqa: E402
-import layout_audit  # noqa: E402
-import paper_gate  # noqa: E402
-import paper_narrative_checks as pnc  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402
+from rds.doc import layout as layout_audit  # noqa: E402
+from rds.doc import gate as paper_gate  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
 import program  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_compute_fleet as cf  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_frontier_align as fa  # noqa: E402
-import rds_frontier_worker as fw  # noqa: E402
-import rds_gpuhub  # noqa: E402
-import rds_profile  # noqa: E402
-import review_panel as rp  # noqa: E402
-import review_triage_lib as rtl  # noqa: E402
+from rds.compute import fleet as cf  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402
+from rds.memory import frontier_align as fa  # noqa: E402
+from rds.memory import frontier_align as fw  # noqa: E402
+from rds.compute import fleet as rds_gpuhub  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review_triage as rtl  # noqa: E402
 
 
 # ── Batch 1: Deterministic Gate Integrity & CLI P1s ───────────────────────────
@@ -60,7 +62,7 @@ def test_batch1_verify_layout_bindings_offline_ask_and_doctor(tmp_path: Path, mo
     # A2: `rds ask --write a.py,b.py` expands repeated `--allow` flags
     seen_argv: list[list[str]] = []
     fake_mod = type("M", (), {"main": staticmethod(lambda a: (seen_argv.append(list(a)) or 0))})()
-    monkeypatch.setattr(rds_cli, "_load_script", lambda stem: fake_mod if stem == "dispatch_gpt" else rds_cli._load_path(f"rds_{stem}", rds_cli.SCRIPTS_DIR / f"{stem}.py"))
+    monkeypatch.setattr(__import__("rds.compute.dispatch", fromlist=["main"]), "main", fake_mod.main)
     assert rds_cli.main(["ask", "--write", "one.py,two.py", "--repo", str(tmp_path), "edit both"]) == 0
     assert seen_argv and seen_argv[0].count("--allow") == 2
     a1_i = seen_argv[0].index("--allow")
@@ -110,7 +112,7 @@ def test_batch1_verify_layout_bindings_offline_ask_and_doctor(tmp_path: Path, mo
     assert any("NARR-INLINE-MATH-SOUP" in w for w in pnc.check_narrative_texts([("p.tex", paren_soup)])["warnings"])
 
     fitz = pytest.importorskip("fitz")
-    import pdf_visual_readability as pvr
+    from rds.doc import pdf_visual as pvr
 
     yr_pdf = tmp_path / "years.pdf"
     doc = fitz.open()
@@ -309,6 +311,7 @@ def test_batch4_seal_frontier_figure_sync_and_hooks(tmp_path: Path, monkeypatch)
 
     # D2 + D3: frontier fallback reads `new_papers`, respects max_papers, blocks hallucinated IDs everywhere
     monkeypatch.setattr(rds_frontier, "fetch_arxiv_recent", lambda *a, **k: [])
+    monkeypatch.setattr(rds_frontier, "fetch_openalex_recent", lambda *a, **k: [])
     monkeypatch.setattr(rds_frontier, "scan_external_frontier", lambda *a, **k: {
         "new_papers": [{"id": "arXiv:2601.12345", "title": "Real Paper", "date": "2026-01-10", "abstract": "real", "url": "https://arxiv.org/abs/2601.12345"}],
         "known_total": 0,

@@ -23,13 +23,13 @@ if str(REPO_ROOT / "extras" / "ops") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "extras" / "ops"))
 
 import doctor  # noqa: E402
-import experience_brief  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_freshness  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_status  # noqa: E402
-import research_hub_md  # noqa: E402
+from rds.kernel import status as rds_freshness  # noqa: E402  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
+from extras.ops.hub import markdown as research_hub_md  # noqa: E402  # noqa: E402
 
 
 def _make_project(tmp_path: Path) -> Path:

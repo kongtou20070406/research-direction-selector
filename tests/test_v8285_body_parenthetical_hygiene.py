@@ -7,12 +7,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 PW_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
 if str(PW_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(PW_SCRIPTS))
 
-import paper_narrative_checks as nc  # noqa: E402
-import section_brief  # noqa: E402
+from rds.doc import audit_narrative as nc  # noqa: E402
+from rds.doc import review_readers as section_brief  # noqa: E402
 
 
 def test_nested_parenthetical_warning_survives() -> None:

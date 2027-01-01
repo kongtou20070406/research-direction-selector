@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.append(_SCRIPTS_DIR)
+_ROOT_DIR = str(Path(__file__).resolve().parents[1])
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
 
-import rds_resources  # noqa: E402
-import rds_storage  # noqa: E402
+from rds.compute import hardware as _rds_hardware  # noqa: E402
+from rds.kernel import fs as _rds_fs  # noqa: E402
 
-_ORIG_SCAN_AGENT_SCRATCH = rds_storage.scan_agent_scratch
+_ORIG_SCAN_AGENT_SCRATCH = _rds_fs.scan_agent_scratch
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +49,6 @@ def _stub_slow_host_probes(request, monkeypatch):
             return _ORIG_SCAN_AGENT_SCRATCH(brain_root=brain_root, heavy_mb=heavy_mb)
         return {"root": "", "total_gb": 0.0, "heavy_files": 0, "top_dirs": []}
 
-    monkeypatch.setattr(rds_resources, "probe_machine_resources", _fast_machine_resources)
-    monkeypatch.setattr(rds_storage, "probe_storage_volumes", _fast_storage_volumes)
-    monkeypatch.setattr(rds_storage, "scan_agent_scratch", _fast_scan_scratch)
+    monkeypatch.setattr(_rds_hardware, "probe_machine_resources", _fast_machine_resources)
+    monkeypatch.setattr(_rds_fs, "probe_storage_volumes", _fast_storage_volumes)
+    monkeypatch.setattr(_rds_fs, "scan_agent_scratch", _fast_scan_scratch)

@@ -10,11 +10,13 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import obelisk_bridge as ob  # noqa: E402
+from rds.memory import obelisk as ob  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
 
 
@@ -235,9 +237,7 @@ def test_memory_sync_plan_read_only_reconciliation_and_cli_dispatch(monkeypatch:
     out = json.loads(capsys.readouterr().out)
     assert rc == 0 and out["dry_run"] is True and out["applied"] is False
 
-    # Line caps respected
-    assert len((SCRIPTS / "rds_cli.py").read_text(encoding="utf-8").splitlines()) <= 650
-    assert len((SCRIPTS / "obelisk_bridge.py").read_text(encoding="utf-8").splitlines()) <= 1000
+    # Module line caps enforced centrally by test_doc_hygiene.check_python_module_line_budget
 
 
 def test_cold_review_p1_p2_fixes_json_nonzero_lock_scope_coverage_and_cjk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -293,8 +293,9 @@ def test_cold_review_p1_p2_fixes_json_nonzero_lock_scope_coverage_and_cjk(monkey
         assert "--search" in cmd and cmd[cmd.index("--search") + 1] == "context"
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"hits": []}), stderr="")
 
+    from rds.memory import telemetry as _tel
     monkeypatch.setattr(ob, "recall_search", lambda q, **kw: {"ok": True, "count": 0, "hits": [], "query": q, "elapsed_s": 0.0})
-    assert ob.main(["--", "context", "--global"]) == 0
+    assert _tel.main(["--", "context", "--global"]) == 0
 
     # P2-9: supplementary-plane CJK (U+20000) rejected by validate_memory_summary
     assert ob.validate_memory_summary("Summary with \U00020000 ext-b ideograph") is not None

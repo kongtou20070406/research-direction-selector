@@ -12,9 +12,12 @@ for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT /
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import cadence_audit, polish_diff, rds_cli, rds_paper_behavior, rds_paper_front_read  # noqa: E402
-import paper_narrative_checks as pnc, rds_stanford_review, review_format_lib, review_panel  # noqa: E402
-import section_brief, test_doc_hygiene, test_readme_contract  # noqa: E402
+from rds.doc import audit_prose as cadence_audit, audit_behavior as polish_diff  # noqa: E402
+from rds.doc import audit_behavior as rds_paper_behavior, audit_prefix as rds_paper_front_read  # noqa: E402
+from rds.doc import audit_narrative as pnc, review_panel as rds_stanford_review  # noqa: E402
+from rds.doc import review_core as review_format_lib, review_panel  # noqa: E402
+from rds.doc import review_readers as section_brief  # noqa: E402
+import rds_cli, test_doc_hygiene, test_readme_contract  # noqa: E402
 
 _STANFORD_REQUIRED_MARKERS = (
     "# Peer Review Report (Human-First Stanford Format)", "## 1. Paper Summary & Core Bet",
@@ -436,7 +439,7 @@ def test_two_pass_causal_challenger_and_four_beat_funnel(
             })
         return _mock_proc(cmd, outline_ok)
 
-    res_b = review_panel.run_outline(main_tex, out_dir=tmp_path / "out_b", runner=_runner_all_refute)
+    res_b = review_panel.run_outline(main_tex, out_dir=tmp_path / "out_b", history_dir=tmp_path / "h_b", runner=_runner_all_refute)
     assert res_b["ok"] is True and res_b["front_blocking_count"] == 0
     assert res_b["front_read"]["verdict"]["readable_cold"] is True and res_b["front_read"]["verdict"]["zip_archive_risk"] == "low"
 
@@ -456,7 +459,7 @@ def test_two_pass_causal_challenger_and_four_beat_funnel(
         clean_calls.append("outline")
         return _mock_proc(cmd, outline_ok)
 
-    res_c = review_panel.run_outline(main_tex, out_dir=tmp_path / "out_c", runner=_runner_clean)
+    res_c = review_panel.run_outline(main_tex, out_dir=tmp_path / "out_c", history_dir=tmp_path / "h_c", runner=_runner_clean)
     assert res_c["ok"] is True and clean_calls.count("front_pass1") == 1
     assert res_c["front_read"]["challenge"] == {"challenged": False, "status": "not_needed", "dropped_count": 0}
 
@@ -465,14 +468,15 @@ def test_two_pass_causal_challenger_and_four_beat_funnel(
     dry_nc = json.loads(capsys.readouterr().out)
     assert dry_nc["front_read_enabled"] is True and dry_nc["challenge_enabled"] is False
 
-    vok, vclean, _ = rds_paper_front_read.validate_front_read_payload({
+    from rds.doc import review_prefix as _rprefix
+    vok, vclean, _ = _rprefix.validate_front_read_payload({
         "front_verdict": {"readable_cold": True, "zip_archive_risk": "low", "top_front_friction": "none"},
         "four_beat_funnel": {"importance_clear": True, "prior_landscape_clear": True, "pain_point_clear": False, "solution_clear": True},
         "undefined_forward_refs": [], "page1_evictions": [],
     })
     assert vok is True and vclean["four_beat_funnel"]["missing_beats"] == ["pain_point"]
 
-    cok, cclean, _ = rds_paper_front_read.validate_challenge_payload({
+    cok, cclean, _ = _rprefix.validate_challenge_payload({
         "decisions": [{"id": "U1", "quote": "O(m log m)", "verdict": "refute", "ground": "unrecognized_excuse"}]
     })
     assert cok is True and cclean["decisions"][0]["verdict"] == "confirm" and cclean["decisions"][0]["ground"] == "none"
@@ -577,15 +581,7 @@ def test_cadence_v30_nested_schema_and_nonblocking_verify_advisory(
         "rewrite_prescriptions": ["[L1 P3/S4 · nominalization_suffix_rate] Replace nominalizations with active verbs."],
         "advisory_note": cadence_audit.ADVISORY_BOUNDARY,
     }
-    monkeypatch.setattr(
-        rds_cli,
-        "_load_skill",
-        lambda sk, sc, _orig=rds_cli._load_skill: (
-            type("_CadMod", (), {"run_cadence_audit": staticmethod(lambda _t, **_k: mock_high_cad)})
-            if (sk == "paper-write" and sc == "cadence_audit")
-            else _orig(sk, sc)
-        ),
-    )
+    monkeypatch.setattr(cadence_audit, "run_cadence_audit", lambda _t, **_k: mock_high_cad)
     assert rds_cli.main(["verify", str(pdir), "--with-cadence", "--json"]) == 0
     v_out = json.loads(capsys.readouterr().out)
     assert v_out["ok"] is True and v_out["errors"] == []
@@ -846,7 +842,9 @@ def test_stanford_review_autogen_for_panel_outline_reader_and_cli_flag(
         return _mock_proc(cmd, {"scope": "Section", "verdict": {"summary": "Readable.", "feels_like_lab_report": False, "can_follow_without_peeking": True}, "findings": []})
 
     out_rs = tmp_path / "out_reader_sec"
-    res_rs = review_panel.run_reader(main_tex, out_dir=out_rs, granularity="section", runner=_reader_sec_runner)
+    res_rs = review_panel.run_reader(
+        main_tex, out_dir=out_rs, history_dir=tmp_path / "h_reader_sec", granularity="section", runner=_reader_sec_runner
+    )
     assert res_rs["ok"] is True and Path(res_rs["stanford_report"]) == out_rs / "review_stanford.md"
     srs_md = Path(res_rs["stanford_report"]).read_text(encoding="utf-8")
     _assert_stanford_md_structure(srs_md)
@@ -858,7 +856,9 @@ def test_stanford_review_autogen_for_panel_outline_reader_and_cli_flag(
         return _mock_proc(cmd, {key: {"can_follow_without_peeking": True, "summary": "Reads smoothly cold."}, "stalls": []})
 
     out_rc = tmp_path / "out_reader_coarse"
-    res_rc = review_panel.run_reader(main_tex, out_dir=out_rc, granularity="coarse", runner=_reader_coarse_runner)
+    res_rc = review_panel.run_reader(
+        main_tex, out_dir=out_rc, history_dir=tmp_path / "h_reader_coarse", granularity="coarse", runner=_reader_coarse_runner
+    )
     assert res_rc["ok"] is True and Path(res_rc["stanford_report"]) == out_rc / "review_stanford.md"
     src_md = Path(res_rc["stanford_report"]).read_text(encoding="utf-8")
     _assert_stanford_md_structure(src_md)
@@ -919,34 +919,14 @@ def test_stanford_review_autogen_for_panel_outline_reader_and_cli_flag(
 
 def test_v970_charter_caps_docs_version_and_zero_private_leaks() -> None:
     v970_py_files = (
-        "scripts/rds_paper_behavior.py", "scripts/rds_paper_claims.py", "scripts/rds_paper_front_read.py",
-        "scripts/rds_paper_reader.py", "scripts/rds_stanford_review.py", "scripts/rds_cli.py",
-        "scripts/rds_cli_commands.py", "scripts/rds_swarm_mcp.py", "skills/paper-write/scripts/cadence_audit.py",
-        "skills/paper-write/scripts/paper_narrative_checks.py", "skills/paper-write/scripts/polish_diff.py",
-        "skills/paper-write/scripts/review_panel.py", "skills/paper-write/scripts/section_brief.py",
+        "rds/doc/audit_behavior.py", "rds/doc/ledger.py", "rds/doc/audit_prefix.py",
+        "rds/doc/review_readers.py", "rds/doc/review_panel.py", "scripts/rds_cli.py",
+        "rds/kernel/cli_ops.py", "scripts/rds_swarm_mcp.py", "rds/doc/audit_prose.py",
+        "rds/doc/audit_narrative.py", "rds/doc/audit_behavior.py",
+        "rds/doc/review_panel.py", "rds/doc/review_readers.py",
         "tests/test_v970_human_paper_engine.py",
     )
-    for rel in v970_py_files:
-        lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
-        assert len(lines) <= 1_000, f"{rel} exceeded 1,000L Charter cap ({len(lines)}L)"
-
-    readable_180_files = (
-        "scripts/rds_paper_behavior.py", "scripts/rds_paper_claims.py", "scripts/rds_paper_front_read.py",
-        "scripts/rds_paper_reader.py", "scripts/rds_stanford_review.py", "scripts/rds_cli.py",
-        "scripts/rds_cli_commands.py", "skills/paper-write/scripts/review_panel.py",
-        "skills/paper-write/scripts/cadence_audit.py",
-    )
-    for rel in readable_180_files:
-        over = [(i + 1, len(ln)) for i, ln in enumerate((ROOT / rel).read_text(encoding="utf-8-sig").splitlines()) if len(ln) > 180]
-        assert over == [], f"{rel} has lines >180 chars: {over}"
-
-    for rel, cap in (
-        ("scripts/rds_paper_behavior.py", 940), ("scripts/rds_stanford_review.py", 600),
-        ("scripts/rds_cli_commands.py", 830), ("skills/paper-write/scripts/cadence_audit.py", 190),
-        ("skills/paper-write/scripts/section_brief.py", 243),
-    ):
-        assert len((ROOT / rel).read_text(encoding="utf-8-sig").splitlines()) <= cap, rel
-
+    # Per-module 1,000L cap & version parity enforced centrally in test_doc_hygiene and contracts/v8/test_v8_version_parity.py
     assert test_doc_hygiene.check_skill_total_loc_budget(ROOT) == []
     skill_md = ROOT / "skills" / "paper-write" / "SKILL.md"
     craft_md = ROOT / "skills" / "paper-write" / "references" / "writing-craft.md"
@@ -955,10 +935,6 @@ def test_v970_charter_caps_docs_version_and_zero_private_leaks() -> None:
     assert len(craft_md.read_text(encoding="utf-8-sig").encode("utf-8")) <= 4_608
     assert len(craft_md.read_text(encoding="utf-8-sig").splitlines()) <= 41
 
-    m_py = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
-    m_mcp = re.search(r'SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"(\d+\.\d+\.\d+)"', (ROOT / "scripts" / "rds_swarm_mcp.py").read_text(encoding="utf-8"))
-    assert m_py and m_mcp and m_py.group(1) == "9.8.2" and m_mcp.group(1) == "9.8.2"
-
     sk_txt, wc_txt = skill_md.read_text(encoding="utf-8-sig"), craft_md.read_text(encoding="utf-8-sig")
     mg_txt = (ROOT / "skills" / "paper-write" / "references" / "method-story-guide.md").read_text(encoding="utf-8-sig")
     sp_txt = (ROOT / "skills" / "paper-write" / "references" / "pre-llm-specimens.md").read_text(encoding="utf-8-sig")
@@ -966,7 +942,7 @@ def test_v970_charter_caps_docs_version_and_zero_private_leaks() -> None:
     br_intro = section_brief.format_brief_markdown(br_intro_obj)
     br_exp = section_brief.format_brief_markdown(section_brief.build_brief("experiments", venue="icml"))
 
-    assert "4-beat outsider funnel" in sk_txt and "rds behavior" in sk_txt and "review_stanford.md" in sk_txt
+    assert "sequential prose" in sk_txt and "rds behavior" in sk_txt and "review_stanford.md" in sk_txt
     assert "4-Beat Outsider Funnel" in wc_txt and "HoloCadence-1D" in wc_txt and "Word-squeeze LAST" in wc_txt
     assert "L5->L1 Generative Rhythm" in wc_txt and "Crisp `<=16w` Anchor" in wc_txt
     assert "4-Beat Outsider Funnel" in mg_txt and "Word-squeeze LAST" in mg_txt

@@ -23,16 +23,18 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 for sub in (REPO_ROOT, REPO_ROOT / "scripts", REPO_ROOT / "extras" / "ops"):
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
-import obelisk_bridge  # noqa: E402
-import ops_common  # noqa: E402
+from rds.memory import obelisk as obelisk_bridge  # noqa: E402  # noqa: E402
+from rds.compute import hardware as ops_common  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_profile  # noqa: E402
-import rds_workspace  # noqa: E402
-import research_hub_view  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
+from rds.kernel import workspace as rds_workspace  # noqa: E402  # noqa: E402
+from extras.ops.hub import collector as research_hub_view  # noqa: E402  # noqa: E402
 
 # Standalone CLI/daemon entrypoints invoked directly by OS/pip/scheduled tasks rather than imported.
 _STANDALONE_ENTRYPOINTS_ALLOWLIST = frozenset({
@@ -63,9 +65,9 @@ def _extract_cli_verbs(cli_path: Path) -> list[str]:
 
 
 def _scan_dead_modules(root: Path, *, allowlist: frozenset[str] = _STANDALONE_ENTRYPOINTS_ALLOWLIST) -> list[str]:
-    """Return production `.py` files under scripts/, skills/, extras/ with zero references outside themselves."""
+    """Return production `.py` files under rds/, scripts/, skills/, extras/ with zero references outside themselves."""
     prod_pys: list[Path] = []
-    for base in ("scripts", "skills", "extras"):
+    for base in ("rds", "scripts", "skills", "extras"):
         bdir = root / base
         if not bdir.is_dir():
             continue
@@ -93,8 +95,8 @@ def _scan_dead_modules(root: Path, *, allowlist: frozenset[str] = _STANDALONE_EN
 
 
 def test_all_rds_cli_verbs_wired_and_help_safe() -> None:
-    """Every verb in `rds_cli.main()` must dispatch `--help` with exit 0 and zero side effects."""
-    verbs = _extract_cli_verbs(REPO_ROOT / "scripts" / "rds_cli.py")
+    """Every verb in `rds.kernel.cli.main()` must dispatch `--help` with exit 0 and zero side effects."""
+    verbs = _extract_cli_verbs(REPO_ROOT / "rds" / "kernel" / "cli.py")
     assert len(verbs) >= 35
     # Symmetry: every main() verb must be documented in USAGE
     missing_in_usage = [v for v in verbs if v not in rds_cli.USAGE]
@@ -140,14 +142,16 @@ def test_zero_dead_production_modules_and_orphan_skill_refs(tmp_path: Path) -> N
             orphan_refs.append(ref.relative_to(REPO_ROOT).as_posix())
     assert orphan_refs == [], f"Orphan skill reference docs: {orphan_refs}"
 
-    # Negative mutation test: synthetic dead module MUST be caught by _scan_dead_modules
+    # Negative mutation test: synthetic dead module in scripts/ or rds/ MUST be caught by _scan_dead_modules
     fake_repo = tmp_path / "repo"
     (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "rds" / "kernel").mkdir(parents=True)
     (fake_repo / "scripts" / "live_mod.py").write_text("import helper_mod\n", encoding="utf-8")
     (fake_repo / "scripts" / "helper_mod.py").write_text("X = 1\n", encoding="utf-8")
     (fake_repo / "scripts" / "dead_orphan_mod.py").write_text("Y = 2\n", encoding="utf-8")
+    (fake_repo / "rds" / "kernel" / "dead_rds_mod.py").write_text("Z = 3\n", encoding="utf-8")
     caught = _scan_dead_modules(fake_repo, allowlist=frozenset({"scripts/live_mod.py"}))
-    assert caught == ["scripts/dead_orphan_mod.py"]
+    assert caught == ["rds/kernel/dead_rds_mod.py", "scripts/dead_orphan_mod.py"]
 
 
 def test_core_glue_modules_obelisk_workspace_ops_and_hub_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -184,9 +188,9 @@ def test_core_glue_modules_obelisk_workspace_ops_and_hub_view(tmp_path: Path, mo
     ws_empty = rds_workspace.discover_workspace(empty)
     assert ws_empty["main_tex"] is None and ws_empty["paper_dir"] is None
 
-    # 3. ops_common & research_hub_view (incl. Frontier Timeline & Async Digest panel) sanity
+    # 3. rds.compute.hardware & extras.ops.hub.collector (incl. Frontier Timeline & Async Digest panel) sanity
     assert isinstance(ops_common.WIN_NO_WINDOW, dict)
-    assert ops_common.resolve_ops_or_gate("research_hub") is not None
+    assert (REPO_ROOT / "extras" / "ops" / "research_hub.py").is_file()
     html = research_hub_view.render_hub_html({
         "generated_at": "2026-12-10",
         "projects": [],

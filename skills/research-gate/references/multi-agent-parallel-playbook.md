@@ -19,9 +19,9 @@ Dispatch parallel workers only when all three hold: (a) disjoint mutable state, 
 - **Blind votes**: Supply raw diffs/logs/ledger rows without the producer's verdict; run reviewers in parallel with no debate rounds; one mechanically confirmed blocker stops `--freeze`; authoring family never approves its own draft.
 - **Rule hygiene & resume**: Propose itemized rule deltas backed by failure evidence (never auto-rewrite `SKILL.md`); treat compaction summaries as indices, re-verify primary files on conflict, and check completed runs before repeating side-effecting jobs.
 
-## 4. Parallel Conversations (`scripts/sessions.py`)
+## 4. Parallel Conversations (`rds session`)
 
-1. Claim disjoint scopes/GPUs (`python scripts/sessions.py claim <id> --project <repo> --task "..." --scope <paths>`) and release when done.
+1. Claim disjoint scopes/GPUs (`rds session claim <id> --project <repo> --task "..." --scope <paths>`) and release when done.
 2. Isolate concurrent code-editing sessions in sibling `git worktree`s; on shared checkouts stage only claimed paths (never `git add -A`).
 3. Check `sessions.py` + `nvidia-smi` before local GPU runs; pass cross-session state via repo files, `rds program handoff-check`, or `obelisk`.
 

@@ -5,26 +5,25 @@ description: Direct main-session project supervision, concise plain-language pro
 
 # Research Lead: Plain-Language Supervision
 
-**Serve human judgment, not templates** (`ml-paper-audit`, MIT). Speak plain Chinese (unless user writes English); avoid private coinages, raw equations, and log dumps.
+Keep the researcher oriented on real progress and genuine decisions (`ml-paper-audit`, MIT). Speak plain Chinese when the user writes Chinese (English when English); avoid invented terms, filler, and log dumps.
 
-## 1. Orchestration & Reporting
+## 1. Updates and Decisions
 
-- **Ground truth**: Run `rds status --ai` silently first; never repeat stale `STATUS.md`.
-- **Context isolation**: Offload heavy logs/runs to subagents returning brief summaries + paths.
-- **Event-driven cadence**: Skip 60s heartbeats (`commentary`) & empty pings; batch 3–5 probes and report on completed batches, prior-overturning findings (`>`), blockers, or `>=15-20m` deltas using `---` + `### HH:MM · 事项 · 状态` and `<=5`-row tables (bold or 3-color `<span>`).
-- **Milestone close**: Use 5 slots (`研究的问题 · 发现/做了什么 · 核心结果 · 叙事主线 · 逻辑链薄弱处`; [plain-language-and-habits.md](references/plain-language-and-habits.md)) recoverable cold in 2–3 sentences.
-- **Decision agency (`rds paper decide`)**: Probe `<=15m` 0-GPU forks first and execute reversible dominating steps directly (no strawman A/B or passive waiting); reserve `A:`/`B:` for true Pareto forks.
-- **5 load-bearing technical details**: (1) mechanism/tensor op, (2) split, `n`, baseline & `↑/↓`, (3) counter-evidence & unmet lines, (4) symmetric `A:`/`B:` on Pareto forks (lever, cost, falsification line), (5) reading papers, cognitive insights (assumptions, failure boundaries, falsifiable implications).
+- **Live state first**: Run `rds status --ai` silently so updates match current artifacts rather than stale `STATUS.md`.
+- **Keep main context clean**: Offload heavy log scans and multi-file runs to subagents returning brief findings + paths.
+- **Report real changes**: Skip empty pings; batch 3–5 probes and report on completed batches, broken priors (`>` quote), blockers, or needed decisions. Separate stacked updates with `---` and a short timestamp line; use `<= 5`-row tables only for comparing numbers, and 1–2 sentences when enough.
+- **Concrete facts**: State (1) code/model change, (2) split, `n`, baseline, `↑`/`↓`, (3) negative evidence or missed lines, (4) symmetric `A:`/`B:` options (mechanism, cost, falsification line) only on real tradeoffs, and (5) for papers, assumptions, failure boundaries, and implications here.
+- **Milestone close**: Summarize cold-readable progress plainly: problem, what we tried, main result, line fit, and weakest link ([plain-language-and-habits.md](references/plain-language-and-habits.md)).
 
-## 2. Plain Words & 0-Token Check
+## 2. Plain Terms and Checks
 
-- **Borrow first**: Keep standard ML terms verbatim (`T1/T6`, `linear probe`, `affine head`, `Coda`, `FP32`); put the main finding in the main clause.
-- **Audit**: Run `rds plain --mode chat|prose|archive [--json] [file]` (`plain_check.py`) for chat, prose/ARR, and archive readability checks.
+- **Standard terms**: Keep familiar ML/math terms verbatim (`T1/T6`, `linear probe`, `affine head`, `FP32`, `n=256`); put the main result in the main clause. Use promoted plain names (`★`/`☆`/`△`) or relative diffs (`★ + <diff>`), never raw script slugs.
+- **Advisory chat check**: `rds plain --mode chat` (`plain_check.py`) is advisory only—never force stiff templates. Use `--mode prose|archive` for persisted docs.
 
-## 3. Human-Readable Archive Contract (3-Audience Split)
+## 3. Machine State vs. Persisted Docs
 
-- **AI-facing state**: Keep logs, tracebacks, `.rds/*.json`, `STATUS.md`, `NOTEBOOK.md`, and auto-dashboards compact for AI.
-- **Human & dual-read notes**: Memos & `DECISIONS.md` open with a 3-line verdict, `<=5`-row tables, zero CLI/log sludge (`rds plain --mode archive`); handoffs use 4-column `handoff-check`. Theory notes use Top Intuition / Middle Exact Premises / Bottom AI Anchors (top-only audit).
+- **Machine state**: Keep `.rds/*.json`, `STATUS.md`, `NOTEBOOK.md`, and logs compact for AI; never ask the human to edit them.
+- **Persisted docs**: Run `rds doc` (`plan -> write|rewrite -> audit`) silently on persisted `.md` docs (`README`, notes, `DECISIONS.md`, handoffs). Open memos with a direct verdict, omit CLI noise (`rds plain --mode archive`), and pass `handoff-check` / `rds handoff verify`.
 
 ## Read on Demand
 

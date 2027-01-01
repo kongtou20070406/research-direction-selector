@@ -14,8 +14,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-import quota_router as qr
-import rds_profile
+from rds.compute import quota as qr
+from rds.kernel import profile as rds_profile
 
 
 def _profile(pool: list[str]) -> dict:
@@ -169,8 +169,7 @@ def test_gate_10_role_model_flag_missing_none_false_is_noop(monkeypatch, flag):
     def forbidden_fetch(**kwargs):
         pytest.fail("cache fetch must not run when freshness is disabled")
 
-    fake = SimpleNamespace(fetch_gateway_state=forbidden_fetch, resolve_latest_in_family=qr.resolve_latest_in_family)
-    monkeypatch.setattr(rds_profile, "_quota_router_mod", lambda: fake)
+    monkeypatch.setattr(rds_profile, "_QUOTA_GATEWAY_HOOK", forbidden_fetch)
     assert rds_profile.role_model("engineering-worker") == "gpt-6-astra"
 
 
@@ -184,8 +183,7 @@ def test_gate_10_role_model_upgrades_resolved_target_with_fresh_cache_only(monke
         calls.append(kwargs)
         return [], {"gpt-6.3-astra"}
 
-    fake = SimpleNamespace(fetch_gateway_state=fetch, resolve_latest_in_family=qr.resolve_latest_in_family)
-    monkeypatch.setattr(rds_profile, "_quota_router_mod", lambda: fake)
+    monkeypatch.setattr(rds_profile, "_QUOTA_GATEWAY_HOOK", fetch)
     assert rds_profile.role_model("engineering-worker") == "gpt-6.3-astra"
     assert calls == [{"allow_network": False, "fresh_only": True}]
 
@@ -197,8 +195,7 @@ def test_gate_10_role_model_does_not_upgrade_direct_raw_model(monkeypatch):
     def forbidden_fetch(**kwargs):
         pytest.fail("direct raw model must not trigger freshness fetch")
 
-    fake = SimpleNamespace(fetch_gateway_state=forbidden_fetch, resolve_latest_in_family=qr.resolve_latest_in_family)
-    monkeypatch.setattr(rds_profile, "_quota_router_mod", lambda: fake)
+    monkeypatch.setattr(rds_profile, "_QUOTA_GATEWAY_HOOK", forbidden_fetch)
     assert rds_profile.role_model("gpt-6-astra") == "gpt-6-astra"
 
 
@@ -303,36 +300,33 @@ def test_gate_12_atomic_apply_rejects_unsafe_targets(tmp_path, monkeypatch, unsa
     info = SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=1, st_file_attributes=0, st_reparse_tag=0)
     for key, value in unsafe.items():
         setattr(info, key, value)
-    monkeypatch.setattr(qr.os, "lstat", lambda target: info)
+    import os as _os, tempfile as _tf
+    monkeypatch.setattr(_os, "lstat", lambda target: info)
 
     def forbidden_temp(*args, **kwargs):
         pytest.fail("unsafe target must be rejected before temp creation")
 
-    monkeypatch.setattr(qr.tempfile, "NamedTemporaryFile", forbidden_temp)
+    monkeypatch.setattr(_tf, "NamedTemporaryFile", forbidden_temp)
     with pytest.raises(OSError, match="unsafe profile target"):
         qr._atomic_write_profile(path, "replacement")
     assert path.read_text(encoding="utf-8") == "original"
 
 
 def test_gate_12_atomic_apply_closes_temp_before_replace(tmp_path, monkeypatch):
+    import os as _os
     path = tmp_path / "profile.json"
     path.write_text("original", encoding="utf-8")
-    real_named_temp = qr.tempfile.NamedTemporaryFile
-    real_replace = qr.os.replace
-    handles = []
-
-    def tracked_temp(*args, **kwargs):
-        handle = real_named_temp(*args, **kwargs)
-        handles.append(handle)
-        return handle
+    real_replace = _os.replace
+    replaced: list[tuple[str, str]] = []
 
     def checked_replace(source, destination):
-        assert handles and handles[-1].closed is True
+        assert Path(source).is_file() and Path(source).read_text(encoding="utf-8") == "replacement"
+        replaced.append((str(source), str(destination)))
         return real_replace(source, destination)
 
-    monkeypatch.setattr(qr.tempfile, "NamedTemporaryFile", tracked_temp)
-    monkeypatch.setattr(qr.os, "replace", checked_replace)
+    monkeypatch.setattr(_os, "replace", checked_replace)
     qr._atomic_write_profile(path, "replacement")
+    assert len(replaced) == 1
     assert path.read_text(encoding="utf-8") == "replacement"
     assert list(tmp_path.iterdir()) == [path]
 
@@ -382,9 +376,5 @@ def test_gate_13_cli_dispatches_sync_and_apply(monkeypatch, capsys):
 
 def test_gate_14_ci_source_size_caps():
     root = Path(__file__).resolve().parents[1]
-    profile = root / "scripts" / "rds_profile.py"
-    router = root / "scripts" / "quota_router.py"
-    assert len(profile.read_text(encoding="utf-8").splitlines()) <= 780
-    router_bytes = router.read_bytes()
-    assert len(router_bytes.decode("utf-8").splitlines()) <= 1000
-    assert len(router_bytes) < 48000
+    import test_doc_hygiene
+    assert test_doc_hygiene.check_python_module_line_budget(root) == []

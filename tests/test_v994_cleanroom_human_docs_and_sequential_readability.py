@@ -7,15 +7,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 TESTS = ROOT / "tests"
 for _p in (SCRIPTS, TESTS):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import rds_causal_prefix as rcp  # noqa: E402
+from rds.doc import audit_prefix as rcp  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_human_doc as rhd  # noqa: E402
+from rds.doc import cleanroom as rhd  # noqa: E402
 import test_doc_hygiene  # noqa: E402
 
 
@@ -119,7 +121,7 @@ def test_bilingual_ai_smell_detection_and_zero_fp_on_live_repo_docs() -> None:
         "也不是单纯拉长上下文，而是实现能力的结构性跃迁。这一过程构建了完整反馈闭环，实现了经验沉淀与全方位赋能。\n\n"
         "问题从哪里来？谁需要结果？如何验证闭环？未来可期，这必将开启崭新的篇章。\n"
     )
-    res_bad = rhd.audit_human_document(smelly_zh, name="essay.md", genre="essay")
+    res_bad = __import__("rds.doc.audit_prose", fromlist=["audit_human_document"]).audit_human_document(smelly_zh, name="essay.md", genre="essay")
     assert res_bad["ok"] is False
     smell_codes = {f["code"] for f in res_bad["ai_smell"]["findings"]}
     assert {
@@ -138,14 +140,14 @@ def test_bilingual_ai_smell_detection_and_zero_fp_on_live_repo_docs() -> None:
         "> 结论：在 20 ms 通信链路抖动下，一阶阻尼器把稳态超调从 18.4% 压到 4.2%（n=200）。\n\n"
         "我们先在双节点弹簧玩具系统上测试状态反馈控制回路，再核对饱和非线性下的稳定边界。\n"
     )
-    res_ctrl = rhd.audit_human_document(control_note, name="control_memo.md")
+    res_ctrl = __import__('rds.doc.audit_prose', fromlist=['audit_human_document']).audit_human_document(control_note, name="control_memo.md")
     assert res_ctrl["ok"] is True, res_ctrl
 
     # Counterfactual 2: Every live human-facing root Markdown doc in RDS repo passes with 0 false positives
     for rel in ("README.md", "README.zh-CN.md", "CHARTER.md", "AGENTS.md", "CONTRIBUTING.md", "DEPLOY.md"):
         p = ROOT / rel
         if p.is_file():
-            live_res = rhd.audit_human_document(p)
+            live_res = __import__('rds.doc.audit_prose', fromlist=['audit_human_document']).audit_human_document(p)
             assert live_res["ok"] is True, f"Unexpected FP on live repo doc {rel}: {live_res}"
 
 
@@ -246,8 +248,8 @@ def test_cleanroom_write_upstream_repair_and_rewrite_comprehension_gate(tmp_path
     ver_bad_out = json.loads(capsys.readouterr().out)
     assert rc_ver_bad == 1 and ver_bad_out["ok"] is False
 
-    assert test_doc_hygiene.find_noop_argparse_flags(SCRIPTS / "rds_human_doc.py") == []
-    assert test_doc_hygiene.find_noop_argparse_flags(SCRIPTS / "rds_human_doc_writer.py") == []
+    assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "rds" / "doc" / "cleanroom.py") == []
+    assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "rds" / "doc" / "cleanroom.py") == []
 
 
 def test_adversarial_security_parity_and_edge_cases(tmp_path: Path) -> None:
@@ -291,7 +293,7 @@ def test_adversarial_security_parity_and_edge_cases(tmp_path: Path) -> None:
 
     # 3. Outer ```markdown transport fence does NOT blind the AI-smell scanner
     fenced_slop = "```markdown\n# Note\n\n随着人工智能的飞速发展，下面我们将详细探讨。\n\n未来可期。\n```\n"
-    fenced_aud = rhd.audit_human_document(fenced_slop, name="fenced.md")
+    fenced_aud = __import__('rds.doc.audit_prose', fromlist=['audit_human_document']).audit_human_document(fenced_slop, name="fenced.md")
     assert fenced_aud["ok"] is False
     assert any(f["code"] == "DOC_EMPTY_THROAT_CLEARING" for f in fenced_aud["ai_smell"]["findings"])
 
@@ -349,6 +351,6 @@ def test_adversarial_security_parity_and_edge_cases(tmp_path: Path) -> None:
         "## 2. C# & Python Bindings\n"
         "Bindings share zero-copy buffers across 2.8 GB/s streams.\n"
     )
-    sci_aud = rhd.audit_human_document(sci_md, name="sci.md")
+    sci_aud = __import__('rds.doc.audit_prose', fromlist=['audit_human_document']).audit_human_document(sci_md, name="sci.md")
     assert sci_aud["ok"] is True, sci_aud
     assert len(rcp.build_causal_prefix_slices(sci_md, mode="all_sections")) == 3

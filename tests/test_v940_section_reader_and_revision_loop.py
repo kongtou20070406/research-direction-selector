@@ -8,14 +8,16 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import rds_paper_reader  # noqa: E402
-import review_format_lib  # noqa: E402
-import review_panel  # noqa: E402
-import section_brief  # noqa: E402
+from rds.doc import review_readers as rds_paper_reader  # noqa: E402
+from rds.doc import review_core as review_format_lib  # noqa: E402
+from rds.doc import review_panel as review_panel  # noqa: E402
+from rds.doc import review_readers as section_brief  # noqa: E402
 
 
 def _sample_paper_tex() -> str:
@@ -250,8 +252,8 @@ def test_v940_cli_routing_and_charter_caps(tmp_path: Path, capsys) -> None:
     data = json.loads(out)
     assert data["granularity"] == "section" and data["complete"] is True and len(data["sections"]) >= 3
 
-    reader_lines = (ROOT / "scripts" / "rds_paper_reader.py").read_text(encoding="utf-8-sig").splitlines()
-    advisor_lines = (ROOT / "scripts" / "rds_paper_advisor.py").read_text(encoding="utf-8-sig").splitlines()
+    reader_lines = (ROOT / "rds" / "doc" / "review_readers.py").read_text(encoding="utf-8-sig").splitlines()
+    advisor_lines = (ROOT / "rds" / "doc" / "review_advisor.py").read_text(encoding="utf-8-sig").splitlines()
     assert len(reader_lines) <= 1_000
     assert [i + 1 for i, ln in enumerate(reader_lines) if len(ln) > 180] == []
     assert len(advisor_lines) <= 950

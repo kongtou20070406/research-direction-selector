@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for sub in (
     ROOT / "scripts",
     ROOT / "skills" / "paper-write" / "scripts",
@@ -15,9 +17,9 @@ for sub in (
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
-import paper_narrative_checks as pnc  # noqa: E402
-import review_panel as rp  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
 
 
 def test_multifile_rhythm_invariance_and_review_rubric():
@@ -77,8 +79,8 @@ def test_astra_track2_adversarial_counterexamples(tmp_path: Path):
 
 
 def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
-    import audit_figure_taste as aft
-    import bilingual_html as bh
+    from rds.doc import fig_audit as aft
+    from rds.doc import bilingual as bh
 
     # 1. Native SVG fill-opacity / stroke-opacity, CSS comments, CSS vars & `box-shadow: none` allowed; HTML CSS `opacity: .5`, `50%`, `5e-1`, `box-shadow` blocked
     ok_svg_html = (
@@ -101,7 +103,7 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
     # 2. Single-column Easy-Read ctexart Chinese PDF builder (real external traversal targets, TeX injection defense, multi-dot stems, verbatim/abstract/pmatrix/paragraph preservation, _easyread exclusion)
     import json as _json, shutil as _shutil, subprocess as _sp
     from unittest import mock as _mock
-    import paper_gate as _pg
+    from rds.doc import gate as _pg
 
     # Real external files on disk outside pdir so traversal guards are genuinely tested
     png_bytes = (
@@ -144,14 +146,14 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
     )
     # Self-overwrite refusal (--out main.tex, --emit-tex main.tex, --emit-tex refs.bib)
     orig_main = main_tex.read_text(encoding="utf-8")
-    assert bh.main([str(main_tex), "--no-compile", "--out", str(main_tex)]) == 2
-    assert bh.main([str(pdir), "--no-compile", "--emit-tex", str(main_tex)]) == 2
-    assert bh.main([str(pdir), "--no-compile", "--emit-tex", str(pdir / "refs.bib")]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(main_tex), "--no-compile", "--out", str(main_tex)]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--no-compile", "--emit-tex", str(main_tex)]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--no-compile", "--emit-tex", str(pdir / "refs.bib")]) == 2
     assert main_tex.read_text(encoding="utf-8") == orig_main
 
     # --export-pending -> edit JSON in-place (direct round-trip into --apply-zh!) + empty zh stays pending + special chars & TeX injection defense
     pend_p = tmp_path / "er_pending.json"
-    assert bh.main([str(pdir), "--export-pending", str(pend_p)]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--export-pending", str(pend_p)]) == 0
     pend_obj = _json.loads(pend_p.read_text(encoding="utf-8"))
     assert pend_obj["pending_count"] >= 9
     # Populate Chinese prose with &, #, %, ^, ~, $, {, }, _ AND an injection attempt (\typeout, \input, $\write18$) + empty zh entry
@@ -163,7 +165,7 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
         if u["kind"] == "paragraph":
             u["zh"] = "实验设置。"
     pend_p.write_text(_json.dumps(pend_obj, ensure_ascii=False), encoding="utf-8")
-    assert bh.main([str(pdir), "--apply-zh", str(pend_p), "--bilingual", "--no-compile", "--title", "自定义标题 & #1 \\typeout{PWN_TITLE}", "--json"]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--apply-zh", str(pend_p), "--bilingual", "--no-compile", "--title", "自定义标题 & #1 \\typeout{PWN_TITLE}", "--json"]) == 0
     # Default --no-compile MUST write real file to <paper_root>/_easyread/main_ZH_EasyRead.tex!
     er_tex_path = pdir / "_easyread" / "main_ZH_EasyRead.tex"
     assert er_tex_path.is_file()
@@ -218,29 +220,29 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
     sym_dir.mkdir()
     try:
         (sym_dir / "main.tex").symlink_to(ext_tex)
-        assert bh.main([str(sym_dir), "--no-compile"]) == 2
+        assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(sym_dir), "--no-compile"]) == 2
     except OSError:
         with _mock.patch.object(bh, "_is_within", return_value=False):
             (sym_dir / "main.tex").write_text("\\begin{document}Hi\\end{document}", encoding="utf-8")
-            assert bh.main([str(sym_dir), "--no-compile"]) == 2
+            assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(sym_dir), "--no-compile"]) == 2
 
     # R2 HIGHs: --export-pending/--cache/image/hard-link overwrite guards, math injection/currency/allowlist, macro DoS, malformed cache, missing .bib, nested latex/ & parser edge cases
     import os as _os, time as _time
-    assert bh.main([str(pdir), "--export-pending", str(main_tex)]) == 2
-    assert bh.main([str(pdir), "--export-pending", str(pdir / "refs.bib")]) == 2
-    assert bh.main([str(pdir), "--apply-zh", str(pend_p), "--cache", str(pdir / "refs.bib"), "--no-compile"]) == 2
-    assert bh.main([str(pdir), "--apply-zh", str(pend_p), "--cache", str(pdir / "fig1.v2.png"), "--no-compile"]) == 2
-    assert bh.main([str(pdir), "--no-compile", "--emit-tex", str(pdir / "fig1.v2.png")]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--export-pending", str(main_tex)]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--export-pending", str(pdir / "refs.bib")]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--apply-zh", str(pend_p), "--cache", str(pdir / "refs.bib"), "--no-compile"]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--apply-zh", str(pend_p), "--cache", str(pdir / "fig1.v2.png"), "--no-compile"]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--no-compile", "--emit-tex", str(pdir / "fig1.v2.png")]) == 2
     assert main_tex.read_text(encoding="utf-8") == orig_main
     hard_alias = tmp_path / "hard_alias_main.tex"
     try:
         _os.link(main_tex, hard_alias)
-        assert bh.main([str(pdir), "--no-compile", "--emit-tex", str(hard_alias)]) == 2
+        assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--no-compile", "--emit-tex", str(hard_alias)]) == 2
         assert main_tex.read_text(encoding="utf-8") == orig_main
     except OSError:
         pass
     with _mock.patch.object(bh, "_is_link", return_value=True):
-        assert bh.main([str(pdir), "--no-compile"]) == 2
+        assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--no-compile"]) == 2
     # Individual TeX math injection, ^^ hex escape, unescaped %, currency $3 & $5, and wildcard *cite* rejection
     for payload, forbidden in (
         ("$\\write18{id}$", "\\write18"), ("$\\openin0=secret.tex$", "\\openin0"),
@@ -267,7 +269,7 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
     bad_cache_dir.mkdir()
     (bad_cache_dir / "main.tex").write_text("\\begin{document}Hello world.\\end{document}\n", encoding="utf-8")
     (bad_cache_dir / "zh_cache.json").write_text("{broken json", encoding="utf-8")
-    assert bh.main([str(bad_cache_dir), "--apply-zh", str(pend_p), "--no-compile"]) == 2
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(bad_cache_dir), "--apply-zh", str(pend_p), "--no-compile"]) == 2
     assert (bad_cache_dir / "zh_cache.json").read_text(encoding="utf-8") == "{broken json"
     # Missing .bib when .aux has \citation + \bibdata MUST fail (never silently skip bibtex)
     miss_bib_dir = tmp_path / "miss_bib_paper"
@@ -291,20 +293,20 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
         "\\bibliography{refs}\\end{document}\n", encoding="utf-8",
     )
     npend = tmp_path / "nest_pend.json"
-    assert bh.main([str(nest), "--export-pending", str(npend)]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(nest), "--export-pending", str(npend)]) == 0
     np_obj = _json.loads(npend.read_text(encoding="utf-8"))
     assert not any("includegraphics" in u["en"] for u in np_obj["pending"])
     assert any("begin{pmatrix}" in u["en"] and "\\end{document}" in u["en"] for u in np_obj["pending"])
     for u in np_obj["pending"]:
         u["zh"] = f"译：{u['kind']}" + ("~\\cite{k1}" if "\\cite{k1}" in u["en"] else "")
     npend.write_text(_json.dumps(np_obj, ensure_ascii=False), encoding="utf-8")
-    assert bh.main([str(nest), "--apply-zh", str(npend), "--no-compile", "--json"]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(nest), "--apply-zh", str(npend), "--no-compile", "--json"]) == 0
     ntex = (nest / "_easyread" / "main_ZH_EasyRead.tex").read_text(encoding="utf-8")
     assert "\\usepackage{listings}" in ntex and ntex.count("译：para") >= 3 and "\\includegraphics[" in ntex and "[待译]" not in ntex
 
     # Live xelatex compilation (when installed): Chinese &/# prose + multi-dot fig1.v2 + verbatim + abstract eq + inline pmatrix + malformed .bib failure
     if _shutil.which("xelatex"):
-        assert bh.main([str(pdir), "--bilingual", "--json"]) == 0
+        assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(pdir), "--bilingual", "--json"]) == 0
         out_pdf = pdir / "_easyread" / "main_ZH_EasyRead.pdf"
         assert out_pdf.is_file() and out_pdf.stat().st_size > 4000 and out_pdf.read_bytes().startswith(b"%PDF-")
         # Real malformed .bib MUST fail live compilation (never silently pass!)
@@ -312,13 +314,13 @@ def test_scientific_figure_craft_and_bilingual_collapsible_html(tmp_path: Path):
         bad_bib_dir.mkdir()
         (bad_bib_dir / "refs.bib").write_text("@article{badkey, author={A} year={2020}\n", encoding="utf-8")
         (bad_bib_dir / "main.tex").write_text("\\documentclass{article}\\begin{document}See~\\cite{badkey}.\\bibliography{refs}\\end{document}\n", encoding="utf-8")
-        assert bh.main([str(bad_bib_dir), "--json"]) == 2
+        assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(bad_bib_dir), "--json"]) == 2
 
 
 def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual(tmp_path: Path):
     import json
-    import bilingual_html as bh
-    import section_brief as sb
+    from rds.doc import bilingual as bh
+    from rds.doc import review_readers as sb
 
     # 1. Pre-write One-Shot Section Craft Cards (`rds brief`)
     for sec in ("abstract", "intro", "method", "experiments", "conclusion", "figure1", "all"):
@@ -326,11 +328,11 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
         assert b["cards"]
         md = sb.format_brief_markdown(b)
         assert "Pre-AI anchor" in md and "LLM anti-pattern" in md
-    assert sb.main(["abstract", "--venue", "acl", "--json"]) == 0
+    assert __import__('rds.doc.review_readers', fromlist=['main_brief']).main_brief(["abstract", "--venue", "acl", "--json"]) == 0
 
     # 2. paper_gate runs narrative checks cleanly (plain_check runs separately without double-firing AI-slop)
-    import paper_gate as pg
-    import plain_check as pc
+    from rds.doc import gate as pg
+    from rds.doc import audit_plain as pc
     gate_rep = pg.Report()
     gate_txt = "\\section{Intro}\nWe delve into manifold drift, and it is slightly lower yet competitive.\n"
     gate_src = pg.Src(rel="m.tex", path=tmp_path / "m.tex", text=gate_txt, orig=gate_txt)
@@ -356,19 +358,19 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
         encoding="utf-8",
     )
     pend_f = sdir / "pending.json"
-    assert bh.main([str(sdir), "--export-pending", str(pend_f)]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(sdir), "--export-pending", str(pend_f)]) == 0
     pend = json.loads(pend_f.read_text(encoding="utf-8"))
     assert pend["pending_count"] >= 4
     trans = {u["hash"]: f"中文译文({u['kind']}): {u['en']}" for u in pend["pending"]}
     tr_f = sdir / "zh_batch.json"
     tr_f.write_text(json.dumps(trans, ensure_ascii=False), encoding="utf-8")
     er_single_tex = tmp_path / "single_src_easyread.tex"
-    assert bh.main([str(sdir), "--apply-zh", str(tr_f), "--no-compile", "--emit-tex", str(er_single_tex), "--json"]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(sdir), "--apply-zh", str(tr_f), "--no-compile", "--emit-tex", str(er_single_tex), "--json"]) == 0
     t1 = er_single_tex.read_text(encoding="utf-8")
     assert "中文译文(title)" in t1 and "\\cite{he2016resnet}" in t1 and "\\providecommand{\\ours}{Method-X}" in t1 and "[待译]" not in t1
     import shutil as _shutil2
     if _shutil2.which("xelatex"):
-        assert bh.main([str(sdir), "--json"]) == 0
+        assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(sdir), "--json"]) == 0
         spdf = sdir / "_easyread" / "main_ZH_EasyRead.pdf"
         assert spdf.is_file() and spdf.read_bytes().startswith(b"%PDF-")
     cfg_s = pg.load_config(sdir)
@@ -379,7 +381,7 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
     # Edit ONLY paragraph 2 -> paragraph 1 stays translated (0 drift), ONLY paragraph 2 becomes pending!
     en_tex.write_text(en_tex.read_text(encoding="utf-8").replace("Second paragraph will be edited.", "Second paragraph was revised cleanly."), encoding="utf-8")
     pend2_f = sdir / "pending2.json"
-    assert bh.main([str(sdir), "--export-pending", str(pend2_f)]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(sdir), "--export-pending", str(pend2_f)]) == 0
     pend2 = json.loads(pend2_f.read_text(encoding="utf-8"))
     assert pend2["pending_count"] == 1 and "revised cleanly" in pend2["pending"][0]["en"]
 
@@ -389,7 +391,7 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
         encoding="utf-8",
     )
     pend_bib_f = sdir / "pending_bib.json"
-    assert bh.main([str(sdir), "--export-pending", str(pend_bib_f)]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(sdir), "--export-pending", str(pend_bib_f)]) == 0
     pend_bib = json.loads(pend_bib_f.read_text(encoding="utf-8"))
     assert any(u["kind"] == "abstract" for u in pend_bib["pending"]), pend_bib
     assert not any("First paragraph stays unchanged" in u["en"] for u in pend_bib["pending"])
@@ -399,12 +401,12 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
         encoding="utf-8",
     )
     pend_mac_f = sdir / "pending_mac.json"
-    assert bh.main([str(sdir), "--export-pending", str(pend_mac_f)]) == 0
+    assert __import__('rds.doc.cli', fromlist=['main_bilingual']).main_bilingual([str(sdir), "--export-pending", str(pend_mac_f)]) == 0
     pend_mac = json.loads(pend_mac_f.read_text(encoding="utf-8"))
     assert any(u["kind"] == "title" and "Method-Y" in u["en"] for u in pend_mac["pending"]), pend_mac
 
     # 5. 3D occlusion guards (AST gate blocks comment/string/unused-import/uncalled-def bypasses; pixel gate catches opaque top/bot + 0% FP on vertical gradient)
-    import audit_figure_taste as aft
+    from rds.doc import fig_audit as aft
     for idx, bypass_code in enumerate([
         "from mpl_nature_style import style_3d_manifold_axes\nax = fig.add_subplot(111, projection='3d')\nax.plot_surface(U, V, Z)\n",
         "ax = fig.add_subplot(111, projection='3d')\nax.plot_surface(U, V, Z)  # computed_zorder=False\n",
@@ -547,7 +549,7 @@ def test_oneshot_brief_cross_checker_dedup_hero_lock_and_single_source_bilingual
     assert aft._detect_pdf_text_occlusion(t30_pdf, t30_arr), "tiro 16pt top 30% @ 300 DPI must be caught"
 
     # 6. Meta-chat skip guard blocks workflow/tooling meta-chat while preserving scientific research prompts mentioning writing style
-    import rds_frontier_align as rfa
+    from rds.memory import frontier_align as rfa
     assert rfa.should_trigger_alignment("帮我优化一下写作风格和科研图美学，减少工作流摩擦") is False
     assert rfa.should_trigger_alignment("improve our paper writing style and figure aesthetics") is False
     assert rfa.should_trigger_alignment("propose a new method to study how writing style affects transformer calibration") is True

@@ -8,13 +8,15 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (str(ROOT / "scripts"), str(ROOT / "extras" / "ops")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import experience_brief  # noqa: E402
+from rds.memory import taste as experience_brief  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_taste  # noqa: E402
+from rds.memory import taste as rds_taste  # noqa: E402  # noqa: E402
 import research_hub  # noqa: E402
 import skill_router  # noqa: E402
 
@@ -173,7 +175,7 @@ def test_external_loop_compat_shims(tmp_path):
     sys.path.insert(0, str(ROOT / "skills" / "research-gate" / "scripts"))
     import knowledge  # noqa: E402
     import program  # noqa: E402
-    import research_hub_md  # noqa: E402
+    from extras.ops.hub import markdown as research_hub_md  # noqa: E402  # noqa: E402
 
     kb = tmp_path / "local.jsonl"
     st1, eid1 = knowledge.add(kb, "primitive", "Zero-residual cancellation fixed point", "wm", ["card/001"], "demo")

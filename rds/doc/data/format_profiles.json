@@ -1,0 +1,118 @@
+{
+  "schema": "rds.doc.format_profiles.v1",
+  "profiles": {
+    "research": {
+      "default_genre": "theory_note",
+      "require_human_grant_for_tex": false,
+      "enable_slot_projection": true
+    },
+    "paper": {
+      "default_genre": "paper_section",
+      "require_human_grant_for_tex": true,
+      "enable_slot_projection": true
+    },
+    "dev": {
+      "default_genre": "readme",
+      "require_human_grant_for_tex": false,
+      "enable_slot_projection": true
+    },
+    "hybrid": {
+      "default_genre": "decision_memo",
+      "require_human_grant_for_tex": true,
+      "enable_slot_projection": true
+    }
+  },
+  "genres": {
+    "readme": {
+      "require_usage_first": true,
+      "allow_tier_glyphs": true,
+      "for_tex": false
+    },
+    "decision_memo": {
+      "require_usage_first": false,
+      "allow_tier_glyphs": true,
+      "for_tex": false
+    },
+    "theory_note": {
+      "require_usage_first": false,
+      "allow_tier_glyphs": true,
+      "for_tex": false
+    },
+    "essay": {
+      "require_usage_first": false,
+      "allow_tier_glyphs": false,
+      "for_tex": false
+    },
+    "handoff": {
+      "require_usage_first": false,
+      "allow_tier_glyphs": true,
+      "for_tex": false
+    },
+    "paper_section": {
+      "require_usage_first": false,
+      "allow_tier_glyphs": false,
+      "for_tex": true
+    },
+    "general": {
+      "require_usage_first": false,
+      "allow_tier_glyphs": true,
+      "for_tex": false
+    }
+  },
+  "layout_venues": {},
+  "payload_schemas": {
+    "pitch": {
+      "required_keys": [
+        "one_sentence_takeaway",
+        "fatal_flaws",
+        "unclear_terms",
+        "ready_to_draft",
+        "verdict_reason"
+      ],
+      "bool_keys": [
+        "ready_to_draft"
+      ],
+      "list_str_keys": [
+        "fatal_flaws",
+        "unclear_terms"
+      ],
+      "str_keys": [
+        "one_sentence_takeaway",
+        "verdict_reason"
+      ]
+    },
+    "advisor": {
+      "verdicts": [
+        "LOCAL_FIX_OK",
+        "KEEP_SPINE_CALIBRATE_CLAIMS",
+        "STOP_PATCHING_REBUILD_SPINE",
+        "UPGRADE_METHOD_OR_THEORY_FIRST",
+        "CORE_CLAIM_UNSALVAGEABLE_RETURN_TO_LAB"
+      ],
+      "required_keys": [
+        "strategic_verdict",
+        "real_core_insight",
+        "dead_scaffolding_to_amputate",
+        "spine_options",
+        "why_current_framing_hurts",
+        "method_or_theory_elevation",
+        "next_action_before_writing"
+      ]
+    },
+    "revision_pdf": {
+      "required_keys": [
+        "paper_title",
+        "review_summary",
+        "changes"
+      ],
+      "max_changes": 200,
+      "valid_severities": [
+        "critical",
+        "major",
+        "minor",
+        "polish",
+        "structural"
+      ]
+    }
+  }
+}

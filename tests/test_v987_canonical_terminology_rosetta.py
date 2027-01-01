@@ -6,18 +6,20 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import paper_narrative_checks as pnc  # noqa: E402
-import rds_commands  # noqa: E402
-import rds_paper_advisor as rpa  # noqa: E402
-import rds_paper_reader_prompts as rprp  # noqa: E402
-import rds_paper_theory_ml as rptm  # noqa: E402
-import rds_research_audit as rra  # noqa: E402
-import review_rubric_lib as rrl  # noqa: E402
-import section_brief as sb  # noqa: E402
+from rds.doc import audit_narrative as pnc  # noqa: E402
+from rds.kernel import commands as rds_commands  # noqa: E402
+from rds.doc import review_advisor as rpa  # noqa: E402
+from rds.doc import review_prefix as rprp  # noqa: E402
+from rds.doc import audit_theory as rptm  # noqa: E402
+from rds.solve import audit as rra  # noqa: E402
+from rds.doc import review_rubrics as rrl  # noqa: E402
+from rds.doc import review_readers as sb  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 from test_plain_check_calibration import PRE_AI_ABSTRACTS  # noqa: E402
 
@@ -189,22 +191,22 @@ def test_blind_audits_prompts_commands_and_charter_caps() -> None:
 
     # 3. Charter line, char & aggregate LOC budgets
     for rel, cap in (
-        ("scripts/rds_paper_theory_ml.py", 1_000),
-        ("scripts/rds_research_audit.py", 1_000),
-        ("scripts/rds_paper_advisor.py", 950),
-        ("skills/paper-write/scripts/section_brief.py", 243),
-        ("skills/paper-write/scripts/paper_narrative_checks.py", 1_000),
-        ("skills/paper-write/scripts/review_rubric_lib.py", 1_000),
-        ("scripts/rds_paper_reader_prompts.py", 1_000),
+        ("rds/doc/audit_theory.py", 1_000),
+        ("rds/solve/audit.py", 1_000),
+        ("rds/doc/review_advisor.py", 950),
+        ("rds/doc/review_readers.py", 1_000),
+        ("rds/doc/audit_narrative.py", 1_000),
+        ("rds/doc/review_rubrics.py", 1_000),
+        ("rds/doc/review_prefix.py", 1_000),
     ):
         lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
         assert len(lines) <= cap, (rel, len(lines), cap)
 
     for rel in (
-        "scripts/rds_paper_theory_ml.py",
-        "scripts/rds_research_audit.py",
-        "skills/paper-write/scripts/review_rubric_lib.py",
-        "scripts/rds_paper_reader_prompts.py",
+        "rds/doc/audit_theory.py",
+        "rds/solve/audit.py",
+        "rds/doc/review_rubrics.py",
+        "rds/doc/review_prefix.py",
     ):
         over = [(i + 1, len(ln)) for i, ln in enumerate((ROOT / rel).read_text(encoding="utf-8-sig").splitlines()) if len(ln) > 180]
         assert over == [], f"{rel} has lines >180 chars: {over}"

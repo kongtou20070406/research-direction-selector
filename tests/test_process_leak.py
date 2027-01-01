@@ -8,9 +8,10 @@ import sys
 import pytest
 
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills/paper-write" / "scripts"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills/paper-write" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from process_leak import find_process_leaks
+from rds.doc.audit_prose import find_process_leaks
 
 
 ZH = (
@@ -81,8 +82,16 @@ def test_overfitted_single_paper_harness_phrases_no_longer_trigger():
 
 
 def run_script(name, *args):
+    if name == "paper_gate.py":
+        code = f"import sys; sys.path.insert(0, {str(ROOT)!r}); from rds.doc import gate; raise SystemExit(gate.main(sys.argv[1:]))"
+        return subprocess.run(
+            [sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", code, *map(str, args)],
+            capture_output=True, encoding="utf-8", check=False,
+        )
+    cli = ROOT / "scripts" / "rds_cli.py"
+    sub = name.removesuffix(".py").replace("_", "-")
     return subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(SCRIPTS / name), *map(str, args)],
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(cli), sub, *map(str, args)],
         capture_output=True, encoding="utf-8", check=False,
     )
 

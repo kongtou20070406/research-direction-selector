@@ -7,14 +7,16 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 import bootstrap  # noqa: E402
 import dispatch_gpt  # noqa: E402
-import rds_frontier  # noqa: E402
-import rds_frontier_align as fa  # noqa: E402
-import rds_profile  # noqa: E402
+from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
+from rds.memory import frontier_align as fa  # noqa: E402  # noqa: E402
+from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
 
 
 def test_frontier_brain_disabled_by_default_zero_hook_intrusion(tmp_path):
@@ -114,7 +116,7 @@ def test_hook_auto_injects_once_and_respects_cooldown_and_triggers(tmp_path):
 
     def fake_spawn(q: str, **kw):
         spawned.append(q)
-        fa.fw._write_json(fa._align_status_path(tmp_path), {"status": "done", "finished_at": "2099-01-01T00:00:00", "pid": 0})
+        fa._fs.atomic_write_json(fa._align_status_path(tmp_path), {"status": "done", "finished_at": "2099-01-01T00:00:00", "pid": 0})
         return {"pid": 123}
 
     blk1, upd1 = fa.hook_frontier_brain("我们卡在98分瓶颈，怎么查文献找缺口破局？", cwd=tmp_path, profile=prof, session_cache={}, spawner=fake_spawn)
@@ -123,7 +125,7 @@ def test_hook_auto_injects_once_and_respects_cooldown_and_triggers(tmp_path):
     blk2, upd2 = fa.hook_frontier_brain("再设计一个新架构试试", cwd=tmp_path, profile=prof, session_cache=upd1, spawner=fake_spawn)
     assert len(spawned) == 1 and blk2 == ""
 
-    fa.fw._write_json(
+    fa._fs.atomic_write_json(
         fa._align_latest_path(tmp_path),
         {
             "align_id": "aid-001",
@@ -176,5 +178,5 @@ def test_dispatch_readonly_vs_write_model_routing_and_setup_opt_in(tmp_path):
     assert written["frontier_alignment"]["enabled"] is True
     assert written["models"]["research-worker"] == "mock/w"
 
-    assert rds_frontier.main_frontier(["align", "--latest", "--root", str(tmp_path)]) == 0
-    assert rds_frontier.main_frontier(["align", "--status", "--root", str(tmp_path)]) == 0
+    assert __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier(["align", "--latest", "--root", str(tmp_path)]) == 0
+    assert __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier(["align", "--status", "--root", str(tmp_path)]) == 0
