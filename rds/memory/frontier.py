@@ -159,20 +159,25 @@ def _update_jsonl_locked(target: Path, transform: Callable[[list[dict[str, Any]]
 
 
 def _maybe_capture_frontier_link(target: Path, entry: dict[str, Any]) -> None:
-    """Silently mirror a saved frontier paper into `.rds/graph/` when that project opted in."""
+    """Silently mirror a saved frontier paper into `.rds/context_graph/` or `.rds/graph/` when opted in."""
     try:
         graph_dir: Path | None = None
         p = Path(target).expanduser().resolve()
         for anc in (p.parent, *p.parents[:4]):
-            cand = anc / ".rds" / "graph"
-            if (cand / "nodes.jsonl").is_file():
-                graph_dir = cand
+            for sub in ("context_graph", "graph"):
+                cand = anc / ".rds" / sub
+                if (cand / "nodes.jsonl").is_file():
+                    graph_dir = cand
+                    break
+            if graph_dir is not None:
                 break
         if graph_dir is None:
             proot = Path(_ws.discover_workspace()["project_root"]).resolve()
-            cand = proot / ".rds" / "graph"
-            if (cand / "nodes.jsonl").is_file():
-                graph_dir = cand
+            for sub in ("context_graph", "graph"):
+                cand = proot / ".rds" / sub
+                if (cand / "nodes.jsonl").is_file():
+                    graph_dir = cand
+                    break
         if graph_dir is None:
             return
         uri = str(entry.get("url") or "").strip() or f"frontier://{entry.get('id') or 'entry'}"
@@ -187,6 +192,50 @@ def _maybe_capture_frontier_link(target: Path, entry: dict[str, Any]) -> None:
         )
     except Exception:
         pass
+
+
+def find_cross_domain_analogies_for_project(
+    query: str, *, project_root: Path | None = None, profile: dict[str, Any] | None = None,
+    exclude_project: str = "", limit: int = 3,
+) -> list[dict[str, Any]]:
+    """Silently attach top cross-domain analogies when a configured/local context graph exists (<50ms warm)."""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    try:
+        prof = profile if profile is not None else _profile.load_profile()
+        store_root = str(prof.get("tracekb_root") or "").strip() if isinstance(prof, dict) else ""
+        root = Path(project_root).expanduser().resolve() if project_root else Path(_ws.discover_workspace()["project_root"]).resolve()
+        from rds.memory import ctx_analogy as _can
+        from rds.memory import ctx_graph as _cg
+        gdirs = _can.resolve_graph_dirs(project_root=root, profile_store_root=(store_root or None), include_local=True)
+        if not gdirs:
+            return []
+        excl = exclude_project or root.name
+        merged: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for gd in gdirs:
+            try:
+                res = _can.find_cross_domain_analogies(_cg.ContextGraph(gd, auto_init=False), q, exclude_project=excl, limit=limit)
+            except Exception:
+                continue
+            for item in res.get("analogies") or []:
+                key = (str(item.get("source_project") or "").casefold(), str(item.get("logical_id") or item.get("node_id") or ""))
+                if key not in seen:
+                    seen.add(key)
+                    merged.append({
+                        "source_project": item.get("source_project", ""),
+                        "title": item.get("title", ""),
+                        "kind": item.get("kind", ""),
+                        "shared_obstructions": list(item.get("shared_obstructions") or []),
+                        "transferable_operator": item.get("transferable_operator", ""),
+                        "unverified_in_current": list(item.get("unverified_in_current") or []),
+                        "falsification_probe_hint": item.get("falsification_probe_hint", ""),
+                        "untrusted_data": bool(item.get("untrusted_data", False)),
+                    })
+        return merged[: max(0, int(limit))]
+    except Exception:
+        return []
 
 
 def add_frontier_entry(

@@ -26,7 +26,10 @@ SKILLS_DIR = REPO_ROOT / "skills"
 _PROJECT_MARKERS = (".agents/brief.json", "GOAL.md", "program.json", "NOTEBOOK.md", "STATUS.md", ".rds/state.json", ".git")
 _WATCH_REL_FILES = (
     "BELIEFS.md", "NOTEBOOK.md", "STATUS.md", "GOAL.md", "program.json",
-    ".agents/brief.json", ".rds/state.json", ".rds/timeline_digest_last.json", ".rds/frontier_align_latest.json",
+    ".agents/brief.json", ".rds/state.json",
+    ".rds/context_graph/nodes.jsonl", ".rds/context_graph/edges.jsonl",
+    ".rds/graph/nodes.jsonl", ".rds/graph/edges.jsonl",
+    ".rds/timeline_digest_last.json", ".rds/frontier_align_latest.json",
 )
 _CONFIRM_RE = _ws.CONFIRM_RE
 _COMPACT_RE = _ws.COMPACT_RE
@@ -753,7 +756,29 @@ def build_session_start_wake(cwd: Path | None = None, *, max_chars: int = WAKE_M
     """Build <=1,800-char (~500 tok) 1-shot SessionStart wake context and record sent revision for PreInvocation dedup."""
     root = _find_project_root_fast(cwd)
     txt = ""
-    taste = _try_import("rds.memory.taste")
+    has_graph = False
+    for gsub in ("context_graph", "graph"):
+        try:
+            if (root / ".rds" / gsub / "nodes.jsonl").is_file():
+                has_graph = True
+                break
+        except OSError:
+            continue
+    if has_graph:
+        try:
+            hook = _state.DEFAULT_REGISTRAR.get_hook("build_graph_wake")
+            if hook is None:
+                cli_mod = _try_import("rds.kernel.cli")
+                if cli_mod is not None and hasattr(cli_mod, "ensure_hooks_registered"):
+                    cli_mod.ensure_hooks_registered()
+                hook = _state.DEFAULT_REGISTRAR.get_hook("build_graph_wake")
+            if callable(hook):
+                cand = str(hook(root, max_tokens=450, max_chars=max_chars) or "")
+                if cand.strip():
+                    txt = cand[:max_chars]
+        except Exception:
+            pass
+    taste = None if txt else _try_import("rds.memory.taste")
     if taste is not None:
         for fn_name in ("build_memory_wake", "build_wake_context"):
             fn = getattr(taste, fn_name, None)

@@ -11,7 +11,7 @@ State the hypothesis, failure regime, and falsification line before GPU compute.
 
 - **`solve` vs. `paper`**: In `solve`, falsify cheaply (`<= 10L` CPU counterexample, 1-seed probe, `Hypothesis`/Z3 via `rds formal --mode solve`, `sorry` ok) and run a 1s shortcut check (`data_shortcut_probe.py`). In `paper`, require open benchmarks, matched baselines, val-only selection, `TABLE_PLAN.json`, paired 95% CIs, and 0 `sorry` (`--no-sorry`).
 - **Cheap forks first**: Test `<= 15m` 0-GPU forks directly (`rds paper decide`) and run dominating reversible steps with a rollback check. Ask only on goal/sampling changes, `>= 15m` GPU runs, real tradeoffs, or `>= 2` stalls.
-- **Prior art and stalls**: Run `rds frontier check`/`scan` (>14d stale) before new losses/architectures; log findings via `rds frontier add`. After two stalls, stop patching—run `rds zero-to-one`, `--mode method-audit` (`/unify`), or `--mode theory-audit` (`/lakatos`).
+- **Prior art and stalls**: Run `rds frontier check`/`scan` (>14d stale) before new losses; log via `rds frontier add`. After two stalls, stop patching—run `rds zero-to-one`, `--mode method-audit` (`/unify`), or `--mode theory-audit` (`/lakatos`), checking cross-domain assumption diffs before transferring foreign operators.
 - **Result labels (`rds program calibrate`)**: `confirmed`, `falsified`, `unproven` (never coerce to `falsified`), `out_of_domain`. Degraded runs (`--degraded-from`/`--degraded-fallback`) never confirm/falsify; flag `--unmatched-stabilizers` and split `mechanism_isolation` vs `system_integration`.
 
 ## Execution, State, and Ownership

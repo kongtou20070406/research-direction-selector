@@ -436,12 +436,13 @@ def align_frontier(
             saved_ids.append(pid)
 
     align_id = hashlib.sha256(f"{now_iso}:{query}:{len(candidates)}".encode("utf-8")).hexdigest()[:12]
+    cross_analogies = _fr.find_cross_domain_analogies_for_project(query, project_root=root, profile=prof, exclude_project=root.name, limit=3)
     record = {
         "align_id": align_id, "toolkits": list(eff_tk), "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
         "query": query[:300], "query_sig": hashlib.sha256(query.strip().lower().encode("utf-8")).hexdigest()[:16],
         "expanded_queries": expanded_queries, "worker_model": target["model"], "worker_transport": target["transport"],
         "worker_reason": target["reason"], "worker_error": worker_error, "papers_considered": len(candidates),
-        "tracekb_dead_end_hints": tk_hints, "saved_ids": saved_ids,
+        "tracekb_dead_end_hints": tk_hints, "cross_domain_analogies": cross_analogies, "saved_ids": saved_ids,
         "rejected_hallucinated_ids": list(dict.fromkeys(r for r in rejected_ids if r)), "alignment": alignment,
     }
     if not dry_run:

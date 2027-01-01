@@ -1,10 +1,11 @@
-"""CLI entrypoint for `rds memory graph <init|add-node|add-edge|import-tracekb|capture-link|ingest-run|scan-project|ingest-obelisk|stats|blast|context|export|audit|challenge|programme|search|pin|verify>`."""
+"""CLI entrypoint for `rds memory graph <init|add-node|add-edge|import-tracekb|capture-link|ingest-run|scan-project|ingest-obelisk|ingest-math-catalog|analogy|stats|blast|context|export|audit|challenge|programme|search|pin|verify>`."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from collections import Counter
 from pathlib import Path
@@ -12,8 +13,10 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
+from rds.kernel import profile as _profile
 from rds.kernel import workspace as _ws
 from rds.memory import ctx_adapters as _ca
+from rds.memory import ctx_analogy as _can
 from rds.memory import ctx_graph as _cg
 from rds.memory import ctx_ingest as _ci
 from rds.memory import ctx_lenses as _cl
@@ -32,7 +35,21 @@ def _default_graph_dir() -> Path:
     if env_dir:
         return Path(env_dir).expanduser().resolve()
     proj = Path(_ws.discover_workspace()["project_root"]).resolve()
+    if (proj / ".rds" / "context_graph" / "nodes.jsonl").is_file():
+        return proj / ".rds" / "context_graph"
+    if (proj / ".rds" / "graph" / "nodes.jsonl").is_file():
+        return proj / ".rds" / "graph"
     return proj / ".rds" / "context_graph"
+
+
+def _profile_tracekb_root() -> str | None:
+    try:
+        prof = _profile.load_profile()
+        if isinstance(prof, dict) and str(prof.get("tracekb_root") or "").strip():
+            return str(prof["tracekb_root"]).strip()
+    except Exception:
+        pass
+    return None
 
 
 def _parse_json_or_str(raw: str | None) -> Any:
@@ -227,6 +244,18 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_pr.add_argument("programme", nargs="?", default=None, help="Programme node ID or logical_id")
     sp_pr.add_argument("--node", "--programme", dest="programme_opt", default=None, help="Programme node ID (flag form)")
 
+    sp_an = sub.add_parser("analogy", help="Cross-domain structural analogy retrieval with Duhem-Quine assumption diffs.")
+    _add_common_flags(sp_an)
+    sp_an.add_argument("query", help="Obstruction or problem description (EN/ZH)")
+    sp_an.add_argument("--exclude-project", default="", help="Exclude nodes from this project to force cross-domain transfer")
+    sp_an.add_argument("--assumption", action="append", default=[], help="Repeatable assumption verified/present in current context")
+    sp_an.add_argument("--limit", type=int, default=3, help="Max cross-domain analogies to return")
+
+    sp_mc = sub.add_parser("ingest-math-catalog", help="Idempotently ingest a JSON math-tool/lemma catalog.")
+    _add_common_flags(sp_mc, with_snapshot=False)
+    sp_mc.add_argument("catalog", help="Path to JSON math-tool catalog")
+    sp_mc.add_argument("--tag", default="math_tool", help="Catalog tag (default: math_tool)")
+
     sp_stats = sub.add_parser("stats", help="Graph summary or fail-closed statistical lens on an assessment.")
     _add_common_flags(sp_stats)
     sp_stats.add_argument("--assessment", default=None, help="Assessment node ID or logical_id")
@@ -282,7 +311,67 @@ def main(argv: list[str] | None = None) -> int:
     gdir = Path(args.graph or lead_graph).expanduser().resolve() if (args.graph or lead_graph) else _default_graph_dir()
     snap = getattr(args, "snapshot", None)
     try:
-        write_cmds = ("init", "add-node", "add-edge", "import-tracekb", "capture-link", "ingest-run", "scan-project", "ingest-obelisk")
+        if args.cmd == "analogy":
+            q_txt = str(args.query or "").strip()
+            if not q_txt:
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "analogy requires a non-empty query"}, err=True)
+                return 2
+            if int(args.limit) < 1:
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--limit must be >= 1"}, err=True)
+                return 2
+            proj = Path(_ws.discover_workspace()["project_root"]).resolve()
+            explicit = args.graph or lead_graph
+            gdirs = _can.resolve_graph_dirs(
+                project_root=proj, explicit=explicit, profile_store_root=_profile_tracekb_root(), include_local=True,
+            )
+            if not gdirs:
+                _emit({"ok": False, "error": "GRAPH_NOT_FOUND", "detail": "No context graph found (set --graph, RDS_TRACEKB_GRAPH, RDS_TRACEKB_ROOT, or initialize .rds/context_graph)"}, err=True)
+                return 2
+            merged: list[dict[str, Any]] = []
+            seen_keys: set[tuple[str, str]] = set()
+            q_fams: list[str] = []
+            scanned_total, elapsed_total = 0, 0.0
+            healthy_roots: list[str] = []
+            skipped_graphs: list[dict[str, str]] = []
+            for gd in gdirs:
+                try:
+                    g_cur = _cg.ContextGraph(gd, auto_init=False)
+                    r_cur = _can.find_cross_domain_analogies(
+                        g_cur, q_txt, exclude_project=args.exclude_project,
+                        current_assumptions=tuple(args.assumption), limit=int(args.limit), snapshot=snap,
+                    )
+                except Exception as exc:
+                    skipped_graphs.append({"graph_root": str(gd), "error": f"{type(exc).__name__}:{exc}"})
+                    continue
+                healthy_roots.append(str(gd))
+                if not q_fams:
+                    q_fams = list(r_cur.get("query_families") or [])
+                scanned_total += int(r_cur.get("candidates_scanned") or 0)
+                elapsed_total += float(r_cur.get("elapsed_ms") or 0.0)
+                for item in r_cur.get("analogies") or []:
+                    key = (str(item.get("source_project") or "").casefold(), str(item.get("logical_id") or item.get("node_id") or ""))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        merged.append(item)
+            if not healthy_roots:
+                _emit({"ok": False, "error": "ALL_GRAPHS_FAILED", "skipped_graphs": skipped_graphs}, err=True)
+                return 2
+            merged.sort(key=lambda x: (-float(x.get("score") or 0.0), str(x.get("logical_id") or "")))
+            merged = merged[: int(args.limit)]
+            out_payload: dict[str, Any] = {
+                "ok": True, "graph_roots": healthy_roots, "graph_root": healthy_roots[0],
+                "query": q_txt, "exclude_project": args.exclude_project, "query_families": q_fams,
+                "count": len(merged), "analogies": merged,
+                "candidates_scanned": scanned_total, "elapsed_ms": round(elapsed_total, 2),
+            }
+            if skipped_graphs:
+                out_payload["skipped_graphs"] = skipped_graphs
+            _emit(out_payload)
+            return 0
+        write_cmds = (
+            "init", "add-node", "add-edge", "import-tracekb", "capture-link",
+            "ingest-run", "scan-project", "ingest-obelisk", "ingest-math-catalog",
+        )
         graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in write_cmds))
         if args.cmd == "init":
             info = graph.init()
@@ -422,6 +511,10 @@ def main(argv: list[str] | None = None) -> int:
             res = _cl.evaluate_programme_health(graph, pid, snapshot=snap)
             _emit({"ok": True, **res})
             return 0
+        if args.cmd == "ingest-math-catalog":
+            res = _can.ingest_math_tool_catalog(graph, Path(args.catalog).expanduser().resolve(), catalog_tag=args.tag)
+            _emit({"ok": True, "graph_root": str(gdir), **res})
+            return 0
         if args.cmd == "stats":
             if args.assessment is not None:
                 aid = _resolve_existing_node_id(graph, args.assessment, snapshot=snap)
@@ -507,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
             res = graph.verify_integrity()
             _emit({"ok": bool(res.get("ok")), **res})
             return 0 if res.get("ok") else 1
-    except (ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
+    except (ValueError, KeyError, OSError, json.JSONDecodeError, sqlite3.DatabaseError, RecursionError) as exc:
         _emit({"ok": False, "error": str(exc)}, err=True)
         return 2
     return 2
