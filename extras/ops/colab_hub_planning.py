@@ -238,14 +238,21 @@ def build_workload_profile(args):
         )
         roofs = solo["unit_roofs_us"]
         t_comp_us = max(float(roofs["tensor_core"]), float(roofs["fp32_alu"]), float(roofs["sfu"]))
-        t_bw_us = max(float(roofs["hbm_bandwidth"]), float(roofs["pcie_and_vram_spill"]))
-        t_floor_us = max(float(spec.T_crit_solo_s) * 1e6, float(solo["T_concurrent_floor_us"]), 1e-6)
+        spill_us = float(roofs["pcie_and_vram_spill"]) if solo.get("vram_spill_cliff_triggered") else 0.0
+        t_bw_us = max(float(roofs["hbm_bandwidth"]), spill_us)
+        t_floor_us = max(float(spec.T_crit_solo_s) * 1e6, t_comp_us, t_bw_us, 1e-6)
         t_step_us = max(float(spec.T_eager_solo_s) * 1e6, t_floor_us, t_comp_us, t_bw_us, 1e-6)
         t_ser_us = max(0.0, t_step_us - max(t_comp_us, t_bw_us), float(rep.get("T_serial_us", 0.0)))
-        bottleneck = max(
-            (("compute", t_comp_us), ("memory", t_bw_us), ("serial", t_ser_us)),
-            key=lambda kv: kv[1],
-        )[0]
+        rep_bind = str(rep.get("binding") or "").strip().lower()
+        if solo.get("vram_spill_cliff_triggered"):
+            bottleneck = "memory"
+        elif rep_bind in {"compute", "memory", "serial"}:
+            bottleneck = rep_bind
+        else:
+            bottleneck = max(
+                (("compute", t_comp_us), ("memory", t_bw_us), ("serial", t_ser_us)),
+                key=lambda kv: kv[1],
+            )[0]
         proofline_vram_gb = round(max(1e-3, float(spec.peak_vram_bytes) / (1024.0 ** 3)), 4)
         effective_vram_gb = round(max(float(args.vram_gb), proofline_vram_gb), 4)
         workload.update(asdict(spec))

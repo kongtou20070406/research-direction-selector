@@ -31,6 +31,7 @@ for _p in (
 import accept_worker_deliverable as awd, data_shortcut_probe as dsp, formal_check as fc, knowledge as kb_mod  # noqa: E401, E402
 import manuscript_formal as mf, obelisk_telemetry as obt, paper_gate as pg, paper_narrative_checks as pnc  # noqa: E401, E402
 import plain_check as plc, polish_diff as pdiff, program as prog_mod, rds_causal_prefix as rcp, rds_cli  # noqa: E401, E402
+import rds_human_doc as rhd  # noqa: E402
 import rds_paper_cockpit as rpc, rds_paper_front_read as rpfr, rds_paper_ir_pack as rpip  # noqa: E401, E402
 import rds_research_audit as rra, rds_session_pins as rsp, rds_status as rst, rds_supervisor as rsv  # noqa: E401, E402
 import rds_swarm_store as rsw, rds_toolkits as rtk, section_brief as sb, symbolic_checks as sym  # noqa: E401, E402
@@ -611,8 +612,9 @@ def run_classic_and_crossdomain_controls(base_tmp: Path) -> list[dict[str, Any]]
     ]
     for cid, dom, tex in tex_excerpts:
         res = pnc.check_narrative_texts([("main.tex", tex)], cfg={"domain": dom})
-        ok = len(res["errors"]) == 0
-        controls.append({"id": cid, "domain": dom, "ok": ok, "false_positives": res["errors"]})
+        hdoc = rhd.audit_human_document(tex, name="main.tex")
+        ok = len(res["errors"]) == 0 and hdoc["ok"]
+        controls.append({"id": cid, "domain": dom, "ok": ok, "false_positives": res["errors"] + hdoc["ai_smell"]["findings"]})
 
     # C06: Pure Lean 4 Math repo (12 .lean files, 1 main theorem + 6 helper lemmas, deterministic TABLE_PLAN)
     c6 = base_tmp / "c06_pure_math"
