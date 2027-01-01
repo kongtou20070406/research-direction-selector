@@ -42,7 +42,7 @@ Core 6 Verbs (low-friction entry; start here):
   ops <subcmd> [args...]              Grouped infra/ops entry (`update`, `install-cli`, `resources`, `colab`, `hub`, `quota`, `doctor`, `sync`, …)
 
 v8 Domain Entrypoints (kernel / memory / solve / hooks / state):
-  memory <wake|trace|consolidate|taste|frontier|recall|kb>   Unified memory, TraceKB (<50ms), & Improver consolidation
+  memory <wake|trace|graph|consolidate|taste|frontier|recall|kb>  Unified memory, Structured Context Graph, & TraceKB
   hook <pre-invocation|wake>                                 Declarative AGY/Claude/Codex hooks
   solve <consolidate|program|formal|probe|handoff|decide>    Task consolidation, formal verification, & Handoff v2
   entity <list|promote|probe|tombstone>                      Promotion-Only <=4 active slot registry & tombstones
@@ -322,9 +322,9 @@ def _emit_verify_compact(payload: dict, *, base_dir: Path | None = None, want_js
 
 
 def _cmd_memory(rest: list[str]) -> int:
-    """Unified memory entrypoint (`wake | trace | consolidate | taste | frontier | recall | kb`)."""
+    """Unified memory entrypoint (`wake | trace | graph | consolidate | taste | frontier | recall | kb`)."""
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds memory <wake|trace|consolidate|taste|frontier|recall|kb> [args...]")
+        print("Usage: rds memory <wake|trace|graph|consolidate|taste|frontier|recall|kb> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
     if sub == "wake":
@@ -339,6 +339,8 @@ def _cmd_memory(rest: list[str]) -> int:
         tkb = _load_domain("rds.memory.tracekb")
         fn = getattr(tkb, "main_trace", tkb.main)
         return int(fn(tail) or 0)
+    if sub == "graph":
+        return int(_load_domain("rds.memory.ctx_cli").main(tail) or 0)
     if sub == "consolidate":
         return int(_load_domain("rds.memory.consolidate").main(tail) or 0)
     if sub == "taste":
@@ -349,7 +351,7 @@ def _cmd_memory(rest: list[str]) -> int:
         return int(_load_domain("rds.memory.telemetry").main(tail) or 0)
     if sub == "kb":
         return _cmd_kb(tail)
-    print(f"rds memory: unknown subcommand {sub!r} (expected wake, trace, consolidate, taste, frontier, recall, or kb)", file=sys.stderr)
+    print(f"rds memory: unknown subcommand {sub!r} (expected wake, trace, graph, consolidate, taste, frontier, recall, or kb)", file=sys.stderr)
     return 2
 
 

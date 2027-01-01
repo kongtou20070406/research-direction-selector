@@ -1,0 +1,365 @@
+"""CLI entrypoint for `rds memory graph <init|add-node|add-edge|import-tracekb|stats|blast|context|export|audit|search|pin|verify>`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+from rds.kernel import workspace as _ws
+from rds.memory import ctx_adapters as _ca
+from rds.memory import ctx_graph as _cg
+from rds.memory import ctx_lenses as _cl
+from rds.memory import ctx_stats as _cs
+
+_EXPORT_FORMATS = {
+    "prov-json": _ca.export_prov_json,
+    "ro-crate": _ca.export_ro_crate,
+    "lean": _ca.export_lean_obligations,
+    "causal-stub": _ca.export_causal_stub,
+}
+
+
+def _default_graph_dir() -> Path:
+    env_dir = os.environ.get("RDS_CONTEXT_GRAPH", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    proj = Path(_ws.discover_workspace()["project_root"]).resolve()
+    return proj / ".rds" / "context_graph"
+
+
+def _parse_json_or_str(raw: str | None) -> Any:
+    if raw is None:
+        return None
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    try:
+        return json.loads(txt)
+    except ValueError:
+        return txt
+
+
+def _parse_json_dict(raw: str | None, *, flag: str) -> dict[str, Any] | None:
+    if raw is None or not str(raw).strip():
+        return None
+    obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError(f"{flag} must decode to a JSON object")
+    return obj
+
+
+def _emit(payload: dict[str, Any], *, err: bool = False) -> None:
+    stream = sys.stderr if err else sys.stdout
+    print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False), file=stream)
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that emits structured JSON errors to stderr on CLI usage failures."""
+
+    def error(self, message: str) -> None:
+        _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": message}, err=True)
+        raise SystemExit(2)
+
+
+def _resolve_existing_node_id(graph: _cg.ContextGraph, ref: str, snapshot: str | None = None) -> str | None:
+    """Resolve an exact node SHA-256 ID or logical_id to an existing node ID, or None if blank/missing."""
+    cleaned = str(ref or "").strip()
+    if not cleaned:
+        return None
+    if graph.get_node(cleaned, snapshot=snapshot) is not None:
+        return cleaned
+    by_lid = graph.get_nodes_by_logical_id(cleaned, snapshot=snapshot)
+    if by_lid:
+        return by_lid[-1].id
+    return None
+
+
+def _resolve_node_ref(graph: _cg.ContextGraph, ref: str, snapshot: str | None = None) -> str:
+    """Resolve either an exact node SHA-256 ID or a unique logical_id to a node ID."""
+    found = _resolve_existing_node_id(graph, ref, snapshot=snapshot)
+    return found if found is not None else ref
+
+
+def _discover_assessments(graph: _cg.ContextGraph, snapshot: str | None = None) -> list[str]:
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for nd in graph.list_nodes(snapshot=snapshot):
+        p = nd.payload if isinstance(nd.payload, dict) else {}
+        if "assessment" in nd.tags or str(p.get("kind") or "").lower() == "assessment":
+            if nd.id not in seen_set:
+                seen_set.add(nd.id)
+                seen.append(nd.id)
+    for edge in graph.find_edges(kind="used", role="target", snapshot=snapshot):
+        if edge.src not in seen_set:
+            seen_set.add(edge.src)
+            seen.append(edge.src)
+    return seen
+
+
+def _extract_leading_graph(argv: list[str]) -> tuple[str | None, list[str]]:
+    """Allow `--graph DIR` / `-g DIR` before the subcommand as well as after it."""
+    graph_opt: str | None = None
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if not out and tok in ("--graph", "-g") and i + 1 < len(argv):
+            graph_opt = argv[i + 1]
+            i += 2
+            continue
+        if not out and tok.startswith("--graph="):
+            graph_opt = tok.split("=", 1)[1]
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return graph_opt, out
+
+
+def _add_common_flags(sp: argparse.ArgumentParser, *, with_snapshot: bool = True) -> None:
+    sp.add_argument("--graph", "-g", default=None, help="Context graph directory (default: <project>/.rds/context_graph)")
+    if with_snapshot:
+        sp.add_argument("--snapshot", default=None, help="Pinned snapshot ID")
+    sp.add_argument("--json", action="store_true", help="Emit JSON output (default)")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    ap = _JsonArgumentParser(
+        prog="rds memory graph",
+        description="Structured Scientific Context flat graph & stateless derived lenses.",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True, parser_class=_JsonArgumentParser)
+
+    sp_init = sub.add_parser("init", help="Initialize a flat immutable context graph directory.")
+    _add_common_flags(sp_init, with_snapshot=False)
+
+    sp_node = sub.add_parser("add-node", help="Append an immutable content-addressed node.")
+    _add_common_flags(sp_node, with_snapshot=False)
+    sp_node.add_argument("--logical-id", default="", help="Optional logical identifier")
+    sp_node.add_argument("--valid-time", default="", help="Optional valid-time ISO string")
+    sp_node.add_argument("--media-type", default="application/json", help="Payload/blob media type")
+    sp_node.add_argument("--payload", default=None, help="JSON or plain string payload")
+    sp_node.add_argument("--payload-file", type=Path, default=None, help="Read JSON payload from file")
+    sp_node.add_argument("--text", default=None, help="Store raw UTF-8 text bytes losslessly")
+    sp_node.add_argument("--file", dest="raw_file", type=Path, default=None, help="Store raw file bytes losslessly")
+    sp_node.add_argument("--tag", action="append", default=[], help="Repeatable node tag")
+    sp_node.add_argument("--span", nargs=2, type=int, metavar=("START", "END"), default=None, help="Byte span [start, end)")
+    sp_node.add_argument("--attrs", default=None, help="Optional JSON object for attrs")
+
+    sp_edge = sub.add_parser("add-edge", help="Append an immutable directed edge.")
+    _add_common_flags(sp_edge, with_snapshot=False)
+    sp_edge.add_argument("--src", required=True, help="Source node ID or logical_id")
+    sp_edge.add_argument("--dst", required=True, help="Destination node ID or logical_id")
+    sp_edge.add_argument("--kind", required=True, choices=sorted(_cg.VALID_EDGE_KINDS))
+    sp_edge.add_argument("--role", default="", help="Optional inferential/provenance role")
+    sp_edge.add_argument("--scope", default=None, help="Optional JSON object or string scope")
+    sp_edge.add_argument("--revision", default="1", help="Revision label or integer")
+    sp_edge.add_argument("--qualifiers", default=None, help="Optional JSON object of qualifiers")
+
+    sp_imp = sub.add_parser("import-tracekb", help="Losslessly import a TraceKB directory into the graph.")
+    _add_common_flags(sp_imp, with_snapshot=False)
+    sp_imp.add_argument("source", nargs="?", default=None, help="TraceKB root directory")
+    sp_imp.add_argument("--source", dest="source_opt", default=None, help="TraceKB root directory (flag form)")
+
+    sp_stats = sub.add_parser("stats", help="Graph summary or fail-closed statistical lens on an assessment.")
+    _add_common_flags(sp_stats)
+    sp_stats.add_argument("--assessment", default=None, help="Assessment node ID or logical_id")
+    sp_stats.add_argument("--alpha", type=float, default=None, help="Optional significance level override")
+    sp_stats.add_argument("--test-index", type=int, default=None, help="Optional persistent alpha-spending index")
+
+    sp_blast = sub.add_parser("blast", help="Compute 5-state Blast Radius from a tainted/revised node.")
+    _add_common_flags(sp_blast)
+    sp_blast.add_argument("node", nargs="?", default=None, help="Tainted/revised node ID or logical_id")
+    sp_blast.add_argument("--node", dest="node_opt", default=None, help="Tainted/revised node ID (flag form)")
+    sp_blast.add_argument("--scope", default=None, help="Optional JSON or string scope")
+    sp_blast.add_argument("--revision", default=None, help="Optional JSON object revision payload")
+
+    sp_ctx = sub.add_parser("context", help="Build <1k-token active context pack & priority queue.")
+    _add_common_flags(sp_ctx)
+    sp_ctx.add_argument("--goal", default="", help="Optional goal logical_id or node ID")
+    sp_ctx.add_argument("--max-tokens", type=int, default=1000, help="Hard token budget (fail-closed on overflow)")
+
+    sp_exp = sub.add_parser("export", help="Run a fail-closed export adapter with semantic-loss manifest.")
+    _add_common_flags(sp_exp)
+    sp_exp.add_argument("--format", "-f", required=True, choices=sorted(_EXPORT_FORMATS))
+    sp_exp.add_argument("--out", "-o", type=Path, default=None, help="Write JSON output to file")
+    sp_exp.add_argument("--strict", action="store_true", help="Exit 2 when manifest overall == BLOCKED")
+
+    sp_aud = sub.add_parser("audit", help="Run Duhem-Quine attribution & minimal conflict hitting sets.")
+    _add_common_flags(sp_aud)
+    sp_aud.add_argument("--assessment", action="append", default=[], help="Assessment node ID(s) (default: all)")
+    sp_aud.add_argument("--max-set-size", type=int, default=4, help="Max hitting-set cardinality")
+
+    sp_q = sub.add_parser("search", help="Full-text FTS5 search over the graph projection.")
+    _add_common_flags(sp_q)
+    sp_q.add_argument("query", help="Search query")
+    sp_q.add_argument("--limit", type=int, default=20, help="Max hits")
+
+    sp_pin = sub.add_parser("pin", help="Pin an immutable graph snapshot.")
+    _add_common_flags(sp_pin, with_snapshot=False)
+    sp_pin.add_argument("--label", default="", help="Optional snapshot label")
+
+    sp_ver = sub.add_parser("verify", help="Verify content-addressed node/edge/blob SHA-256 integrity.")
+    _add_common_flags(sp_ver, with_snapshot=False)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    lead_graph, norm_argv = _extract_leading_graph(raw_argv)
+    ap = _build_parser()
+    try:
+        args = ap.parse_args(norm_argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+
+    gdir = Path(args.graph or lead_graph).expanduser().resolve() if (args.graph or lead_graph) else _default_graph_dir()
+    snap = getattr(args, "snapshot", None)
+    try:
+        graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in ("init", "add-node", "add-edge", "import-tracekb")))
+        if args.cmd == "init":
+            info = graph.init()
+            _emit({"ok": True, "root": str(gdir), "init": info, "stats": graph.stats()})
+            return 0
+        if args.cmd == "add-node":
+            payload: Any = None
+            if args.payload_file is not None:
+                payload = json.loads(args.payload_file.read_text(encoding="utf-8-sig"))
+            elif args.payload is not None:
+                payload = _parse_json_or_str(args.payload)
+            raw_bytes: bytes | None = None
+            if args.raw_file is not None:
+                raw_bytes = args.raw_file.read_bytes()
+            elif args.text is not None:
+                raw_bytes = args.text.encode("utf-8")
+            attrs = _parse_json_dict(args.attrs, flag="--attrs")
+            nd = graph.add_node(
+                logical_id=args.logical_id, valid_time=args.valid_time, media_type=args.media_type,
+                payload=payload, raw_bytes=raw_bytes, tags=tuple(args.tag),
+                span=tuple(args.span) if args.span else None, attrs=attrs,
+            )
+            _emit({"ok": True, "node": nd.to_dict()})
+            return 0
+        if args.cmd == "add-edge":
+            src_id = _resolve_existing_node_id(graph, args.src)
+            dst_id = _resolve_existing_node_id(graph, args.dst)
+            missing = [ref for ref, rid in ((args.src, src_id), (args.dst, dst_id)) if rid is None]
+            if missing:
+                _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": missing}, err=True)
+                return 2
+            assert src_id is not None and dst_id is not None
+            rev: int | str = int(args.revision) if str(args.revision).isdigit() else str(args.revision)
+            edge = graph.add_edge(
+                src_id, dst_id, args.kind, role=args.role,
+                scope=_parse_json_or_str(args.scope), revision=rev,
+                qualifiers=_parse_json_dict(args.qualifiers, flag="--qualifiers"),
+            )
+            _emit({"ok": True, "edge": edge.to_dict()})
+            return 0
+        if args.cmd == "import-tracekb":
+            src_raw = args.source or args.source_opt
+            if not src_raw:
+                raise ValueError("import-tracekb requires <tracekb_root> or --source <tracekb_root>")
+            res = _ca.import_tracekb_dir(graph, Path(src_raw).expanduser().resolve())
+            _emit({"ok": True, "graph_root": str(gdir), **res})
+            return 0
+        if args.cmd == "stats":
+            if args.assessment is not None:
+                aid = _resolve_existing_node_id(graph, args.assessment, snapshot=snap)
+                if aid is None:
+                    _emit({"ok": False, "error": "ASSESSMENT_NOT_FOUND", "assessment": args.assessment}, err=True)
+                    return 2
+                res = _cs.evaluate_statistical_lens(graph, aid, snapshot=snap, alpha=args.alpha, test_index=args.test_index)
+                _emit({"ok": True, **res})
+                return 0
+            _emit({"ok": True, "graph_root": str(gdir), "stats": graph.stats(snapshot=snap), "integrity": graph.verify_integrity()})
+            return 0
+        if args.cmd == "blast":
+            target_raw = args.node if args.node is not None else args.node_opt
+            if target_raw is None:
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "blast requires <tainted_node_id> or --node <tainted_node_id>"}, err=True)
+                return 2
+            tid = _resolve_existing_node_id(graph, target_raw, snapshot=snap)
+            if tid is None:
+                _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": [target_raw]}, err=True)
+                return 2
+            res = _cl.compute_blast_radius(
+                graph, tid, scope=_parse_json_or_str(args.scope),
+                revision_payload=_parse_json_dict(args.revision, flag="--revision"), snapshot=snap,
+            )
+            _emit({"ok": True, **res})
+            return 0
+        if args.cmd == "context":
+            gid = _resolve_node_ref(graph, args.goal, snapshot=snap) if args.goal else ""
+            res = _cl.build_active_context(graph, snapshot=snap, goal_id=gid, max_tokens=args.max_tokens)
+            _emit({"ok": True, **res})
+            return 0
+        if args.cmd == "export":
+            res = _EXPORT_FORMATS[args.format](graph, snapshot=snap)
+            overall = str((res.get("manifest") or {}).get("overall") or "")
+            if args.out is not None:
+                out_p = args.out.expanduser().resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+                _emit({"ok": True, "format": args.format, "out": str(out_p), "manifest": res.get("manifest")})
+            else:
+                _emit({"ok": True, "format": args.format, **res})
+            return 2 if (args.strict and overall == "BLOCKED") else 0
+        if args.cmd == "audit":
+            if args.assessment:
+                resolved_aids: list[str] = []
+                missing_aids: list[str] = []
+                for a in args.assessment:
+                    rid = _resolve_existing_node_id(graph, a, snapshot=snap)
+                    if rid is None:
+                        missing_aids.append(a)
+                    else:
+                        resolved_aids.append(rid)
+                if missing_aids:
+                    _emit({"ok": False, "error": "ASSESSMENT_NOT_FOUND", "missing": missing_aids}, err=True)
+                    return 2
+                aids = resolved_aids
+            else:
+                aids = _discover_assessments(graph, snapshot=snap)
+            evals = [_cl.evaluate_duhem_quine(graph, aid, snapshot=snap) for aid in aids]
+            counts = Counter(e["status"] for e in evals)
+            failed_ids = [
+                e["assessment_id"] for e in evals
+                if e["status"] in ("REFUTED_MODULO", "REFUTED_UNDER_VERIFIED", "CONFLICTED") or e.get("outcome") == "REJECT"
+            ]
+            hitting = _cl.minimal_conflict_hitting_sets(graph, failed_ids, snapshot=snap, max_set_size=args.max_set_size) if failed_ids else {
+                "conflicts": [], "hitting_sets": [], "ranked_suspects": [], "truncated": False,
+            }
+            _emit({
+                "ok": True, "graph_root": str(gdir), "snapshot": snap,
+                "assessment_count": len(evals), "status_counts": dict(sorted(counts.items())),
+                "failed_assessment_ids": failed_ids, "hitting_sets": hitting, "assessments": evals,
+            })
+            return 0
+        if args.cmd == "search":
+            hits = graph.search_fts(args.query, limit=args.limit, snapshot=snap)
+            ser = [h.to_dict() if hasattr(h, "to_dict") else h for h in hits]
+            _emit({"ok": True, "query": args.query, "count": len(ser), "hits": ser})
+            return 0
+        if args.cmd == "pin":
+            _emit({"ok": True, "snapshot": graph.pin_snapshot(label=args.label)})
+            return 0
+        if args.cmd == "verify":
+            res = graph.verify_integrity()
+            _emit({"ok": bool(res.get("ok")), **res})
+            return 0 if res.get("ok") else 1
+    except (ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
+        _emit({"ok": False, "error": str(exc)}, err=True)
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
