@@ -75,6 +75,17 @@ _FALSIFIED_CUE_RE = re.compile(
     r"证伪|死胡同|诚实边界|失败|否定|止损",
     re.I,
 )
+_HUMAN_SCHEDULE_EXCUSE_RE = re.compile(
+    r"\b(?:phase\s*[12]\s*(?:mvp|shim|only|patch)|(?:for|in|to|next)\s+sprint\s*\d*\b|sprint\s*\d+\s*(?:mvp|backlog|plan|scope)|"
+    r"(?:roadmap|schedule|rollout|milestone)\s*[:,-]?\s*(?:week|month)\s*\d+|(?:week|month)\s*\d+\s*[:,-]\s*(?:mvp|shim|patch|ship|defer)|"
+    r"defer(?:red|ring)?\s+(?:[\w-]+\s+){0,5}to\s+(?:v2|future\s+work|next\s+(?:week|sprint|month|phase)|phase\s*[23]|(?:week|month)\s*\d+)|"
+    r"too\s+(?:much|high|heavy)\s+(?:[\w-]+\s+)?(?:engineering|coding|implementation|refactoring|formalization|rewrite)\s+(?:effort|work|workload|time|cost)|"
+    r"human\s+(?:timeline|schedule|calendar|workdays?|man-?(?:days?|weeks?|months?|hours?)))\b|"
+    r"(?:(?:第[一二12]周|本期|一期)\s*先(?:做|打|上|交)|(?:下周|下个月|二期|下一?阶段)\s*再(?:补|做|改|推|重构)|分[两三23]期(?:推进|实施|落地)|"
+    r"先(?:做|打)(?:过渡版|过渡补丁|临时补丁|简化版)|留(?:作|到|给)(?:后续工作|未来工作|二期|下阶段|下一版)|"
+    r"(?:改码|重构|代码|实现|形式化|重写)(?:的)?(?:工程量|工作量|工期)(?:太大|过高|太重)|按?(?:人类|人工)(?:工期|排期|日历|人天|人周))",
+    re.I,
+)
 _MAX_SCAN_FILES = 60
 _MAX_BUNDLE_CHARS = 95_000
 
@@ -270,8 +281,10 @@ def build_reflection_nudge(
     extra = f" Active drift: {len(drift_signals)}." if drift_signals else ""
     return (
         f"[防局部凹部反思 · {turn_count}轮/{int(elapsed_min)}min]{extra} "
-        "停 30 秒自查：当前在解哪条最简统一规律？已得结论置信度多高？能否删掉多余补丁或用 1 个 <=5 分钟反例/恒等式直接拍板？"
-        "是否自我矮化或抛假 A/B 选择题？凡 <=15m 0-GPU 可逆升维/探针直接拍板执行并绑证伪回滚线，禁停等授权。"
+        "停 30 秒自查：当前在解哪条最简统一规律？已得结论置信度多高？"
+        "是否在按人类工期或单代理串行工时替 AI 省代码/证明活而选了过渡补丁？"
+        "凡 >=2 个可解耦模块/引理/消融切片，默认按公共 IR + 单写者边界开 rds swarm 多代理并发（墙钟取关键路径 max(t_i) 而非 ∑t_i），"
+        "0-GPU 可逆升维一步到位执行并绑证伪回滚线，禁停等授权。"
     )
 
 
@@ -283,6 +296,12 @@ def evaluate_decision(
     elevation_available: bool = False,
     gpu_minutes: float = 0.0,
     cpu_probe_minutes: float = 0.0,
+    subtasks: int = 1,
+    parallel_workers: int = 1,
+    max_subtask_minutes: float = 0.0,
+    rationale: str = "",
+    human_schedule_deferral: bool = False,
+    deadline_freeze: bool = False,
     probed_yet: bool = True,
     reversible: bool = True,
     has_primary_evidence: bool = True,
@@ -292,17 +311,26 @@ def evaluate_decision(
     deletes_prose_or_verified_component: bool = False,
     consecutive_failures: int = 0,
 ) -> dict[str, Any]:
-    """Zero-token 4-gate decision quality & autonomy triage (`AUTONOMOUS_EXECUTE` vs `PROBE_FIRST` vs `PARETO`)."""
-    ck = (chosen_kind or "elevate_proof").strip().lower()
-    ak = (alternative_kind or "none").strip().lower()
+    """Zero-token 4-gate decision quality & post-human parallel critical-path triage."""
+    ck, ak = (chosen_kind or "elevate_proof").strip().lower(), (alternative_kind or "none").strip().lower()
     fline = " ".join((falsification_line or "").split()).strip()
+    n_sub, req_workers = max(1, int(subtasks)), max(1, int(parallel_workers))
+    eff_workers = min(8, n_sub, req_workers) if (n_sub >= 2 and req_workers >= 2) else min(8, max(n_sub, req_workers))
+    gpu_min = float(gpu_minutes) if (0.0 < float(gpu_minutes) < 1e9) else 0.0
+    serial_min = float(cpu_probe_minutes) if (0.0 < float(cpu_probe_minutes) < 1e9) else 0.0
+    span_floor = float(max_subtask_minutes) if (0.0 < float(max_subtask_minutes) < 1e9) else 0.0
+    crit_min = round(max(span_floor, serial_min / eff_workers), 2) if (serial_min > 0.0 or span_floor > 0.0) else 0.0
+    recommend_fanout = bool(n_sub >= 2 or (gpu_min == 0.0 and serial_min > 15.0 and req_workers <= 1))
+    suggested_workers = eff_workers if eff_workers >= 2 else (min(6, max(2, int(round(serial_min / 12.0)))) if recommend_fanout else 1)
+    projected_span_min = round(max(span_floor, serial_min / suggested_workers), 2) if (serial_min > 0.0 or span_floor > 0.0) else 0.0
+
     pareto_reasons: list[str] = []
     if changes_goal_or_sampling:
         pareto_reasons.append("changes_goal_or_sampling")
     if deletes_prose_or_verified_component:
         pareto_reasons.append("deletes_prose_or_verified_component")
-    if float(gpu_minutes) >= 15.0 or ck == "gpu_training":
-        pareto_reasons.append(f"gpu_budget_{float(gpu_minutes):g}m")
+    if gpu_min >= 15.0 or ck == "gpu_training":
+        pareto_reasons.append(f"gpu_budget_{gpu_min:g}m")
     if int(consecutive_failures) >= 2:
         pareto_reasons.append(f"consecutive_failures_{int(consecutive_failures)}")
     if ak == "pareto_thesis" or ck == "pareto_choice":
@@ -312,10 +340,16 @@ def evaluate_decision(
     is_pareto = bool(pareto_reasons)
 
     quality_errors: list[str] = []
-    cheap_elevation = elevation_available or (float(gpu_minutes) == 0.0 and 0.0 < float(cpu_probe_minutes) <= 20.0)
+    has_sched_excuse = bool(human_schedule_deferral or _HUMAN_SCHEDULE_EXCUSE_RE.search(f"{summary or ''} {rationale or ''}"))
+    if not deadline_freeze and gpu_min < 15.0 and ck != "gpu_training" and has_sched_excuse:
+        quality_errors.append(
+            "HUMAN_SCHEDULE_DEFERRAL: never price 0-GPU code/proof work by human calendar (days/weeks/Phase-2 backlog) "
+            "or single-agent serial sum; fan out concurrent swarm workers (critical-path max(t_i)) and build the complete solution now"
+        )
+    cheap_elevation = (not deadline_freeze) and (elevation_available or (gpu_min == 0.0 and 0.0 < crit_min <= 20.0))
     if ck in ("narrow_caveat", "patch_flag") and cheap_elevation:
         quality_errors.append(
-            "DOMINATED_BY_ELEVATION: do not pick `narrow` prose caveats or boolean patch flags when a <=20m 0-GPU proof/probe elevation exists"
+            "DOMINATED_BY_ELEVATION: do not pick `narrow` prose caveats or boolean patch flags when a <=20m critical-path 0-GPU proof/probe elevation exists"
         )
     if ab_poll and not is_pareto and (
         ak in ("narrow_caveat", "patch_flag", "idle_wait")
@@ -324,7 +358,7 @@ def evaluate_decision(
         quality_errors.append(
             "STRAWMAN_AB_POLL: 0-GPU reversible upgrade/probe strictly dominates a flawed/hedged/idle alternative; decide & execute directly instead of polling the human"
         )
-    needs_probe_first = bool(not is_pareto and 0.0 < float(cpu_probe_minutes) <= 15.0 and not probed_yet)
+    needs_probe_first = bool(not is_pareto and 0.0 < crit_min <= 15.0 and not probed_yet)
     if not is_pareto and not needs_probe_first:
         if not has_primary_evidence:
             quality_errors.append(
@@ -335,18 +369,24 @@ def evaluate_decision(
                 "MISSING_FALSIFICATION_LINE: attach an explicit verification/rollback criterion to every autonomous decision"
             )
 
+    fanout_suffix = (
+        f" Fan out {suggested_workers} concurrent workers via `rds swarm --harness auto` "
+        f"(Canonical IR + disjoint write_scope; critical-path ~{projected_span_min:g}m vs {serial_min:g}m serial)."
+        if recommend_fanout and suggested_workers >= 2
+        else ""
+    )
     if quality_errors:
         verdict = "REJECT_POOR_DECISION"
-        action = "Upgrade decision quality: drop strawman A/B or lazy caveat, bind a falsification line, and execute/probe directly."
+        action = "Upgrade decision quality: drop human-schedule deferral, strawman A/B, or lazy caveat, bind a falsification line, and execute directly." + fanout_suffix
     elif is_pareto:
         verdict = "ESCALATE_PARETO_FORK"
-        action = "Present symmetric non-dominated Pareto A/B options (concrete tech lever, compute cost, falsification line) for human choice."
+        action = "Present symmetric non-dominated Pareto A/B options (tech lever, parallel critical-path + GPU cost, falsification line) for human choice."
     elif needs_probe_first:
         verdict = "PROBE_FIRST_THEN_DECIDE"
-        action = f"Run the {float(cpu_probe_minutes):g}m 0-GPU probe/counterexample check FIRST, then commit from measured evidence without polling human."
+        action = f"Run the ~{crit_min:g}m critical-path 0-GPU probe/counterexample check FIRST, then commit from measured evidence without polling human." + fanout_suffix
     else:
         verdict = "AUTONOMOUS_EXECUTE"
-        action = f"Execute directly and verify against `{fline}` (auto-rollback on regression; do not pause for permission)."
+        action = f"Execute directly and verify against `{fline}` (auto-rollback on regression; do not pause for permission)." + fanout_suffix
 
     return {
         "summary": " ".join((summary or "").split()).strip(),
@@ -357,6 +397,15 @@ def evaluate_decision(
         "chosen_kind": ck,
         "alternative_kind": ak,
         "falsification_line": fline,
+        "parallel_plan": {
+            "subtasks": n_sub,
+            "effective_workers": eff_workers,
+            "suggested_workers": suggested_workers,
+            "serial_minutes": serial_min,
+            "critical_path_minutes": crit_min,
+            "projected_span_minutes": projected_span_min,
+            "recommend_swarm_fanout": recommend_fanout,
+        },
         "recommended_action": action,
     }
 
@@ -471,6 +520,9 @@ def build_method_audit_prompt(bundle: str, *, focus: str = "") -> str:
         "You are an adversarial Principal ML Research Scientist performing a blind METHOD UNITY & SUBTRACTION AUDIT.\n"
         "Papers are only an expression outlet—ignore prose polish and audit ONLY the method, architecture, training recipe, "
         "and empirical bottlenecks themselves. Be brutally honest (Popper/Feynman/Einstein).\n"
+        "Post-human schedule & concurrency rule: NEVER discount a clean unification or full refactor due to human calendar time "
+        "('weeks of coding') or single-agent serial effort; assume K-way concurrent coding agents (wall-clock = critical-path max(t_i)) "
+        "and judge strictly by mechanism simplicity, physical GPU/VRAM cost, and falsifiable validity.\n"
         f"{taste_core}\n\n"
         "Interrogate all 4 axes strictly from the evidence below:\n"
         "1. `patchwork_tax`: List every auxiliary head, gate, optional switch, or special-case stabilizer. Identify which "
@@ -504,6 +556,9 @@ def build_theory_audit_prompt(bundle: str, *, focus: str = "") -> str:
     return (
         "You are a sharp adversarial Mathematician performing a blind LAKATOS & OBJECT-ELEVATION THEORY AUDIT.\n"
         "Ignore LaTeX formatting and audit ONLY the mathematical object, hypotheses, counterexamples, and scope.\n"
+        "Post-human schedule & concurrency rule: NEVER discount an elevated canonical object or full proof rewrite due to human "
+        "calendar effort ('weeks of proving/formalization'); assume K-way concurrent proving/Lean agents (critical-path max(t_i)) "
+        "and judge strictly by mathematical truth, minimal counterexamples, and simplicity.\n"
         "Enforce 4 ruthless standards (Hilbert / Lakatos / Grothendieck / von Neumann / Thurston):\n"
         "1. `counterexamples_first`: Before trusting any proof, try to break each headline claim on a tiny concrete object "
         "(4 points, 2x2 matrix, degenerate case, smooth bump, hidden-coordinate or non-normal counterexample). Distinguish "

@@ -890,6 +890,9 @@ def run_historical_simulation(*, episode_filter: set[str] | None = None, include
         rra.evaluate_decision("2 consecutive stalls", consecutive_failures=2)["verdict"] == "ESCALATE_PARETO_FORK",
         not rra.evaluate_decision("Strawman A/B on 0-GPU upgrade", chosen_kind="elevate_proof", alternative_kind="narrow_caveat", ab_poll=True, falsification_line="ok")["quality_ok"],
         not rra.evaluate_decision("Lazy caveat over 5m probe", chosen_kind="narrow_caveat", elevation_available=True, cpu_probe_minutes=5.0, falsification_line="ok")["quality_ok"],
+        not rra.evaluate_decision("Phase 1 MVP shim; defer full rewrite to Phase 2 next week", chosen_kind="patch_flag", falsification_line="ok")["quality_ok"],
+        not rra.evaluate_decision("Narrow caveat over 60m serial / 6-worker 10m parallel elevation", chosen_kind="narrow_caveat", cpu_probe_minutes=60.0, subtasks=6, falsification_line="ok")["quality_ok"],
+        rra.evaluate_decision("Evaluate Week 1 and Month 2 load-forecasting splits", chosen_kind="cpu_probe", falsification_line="mae verified")["verdict"] == "AUTONOMOUS_EXECUTE",
     ]
     autonomy_acc = round(sum(1 for x in auto_cases if x) / len(auto_cases), 4)
     need_rollup: dict[str, dict[str, Any]] = {}
