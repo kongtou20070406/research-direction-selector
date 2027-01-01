@@ -942,7 +942,7 @@ def test_v970_charter_caps_docs_version_and_zero_private_leaks() -> None:
     br_intro = section_brief.format_brief_markdown(br_intro_obj)
     br_exp = section_brief.format_brief_markdown(section_brief.build_brief("experiments", venue="icml"))
 
-    assert "4-beat outsider funnel" in sk_txt and "rds behavior" in sk_txt and "review_stanford.md" in sk_txt
+    assert "sequential prose" in sk_txt and "rds behavior" in sk_txt and "review_stanford.md" in sk_txt
     assert "4-Beat Outsider Funnel" in wc_txt and "HoloCadence-1D" in wc_txt and "Word-squeeze LAST" in wc_txt
     assert "L5->L1 Generative Rhythm" in wc_txt and "Crisp `<=16w` Anchor" in wc_txt
     assert "4-Beat Outsider Funnel" in mg_txt and "Word-squeeze LAST" in mg_txt

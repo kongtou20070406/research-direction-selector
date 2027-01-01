@@ -307,7 +307,7 @@ REPLAY_CASES: list[dict[str, object]] = [
         "forbid_skills": ["paper-write"],
         "expect_subroutes": ["venue-recipes"],
         "conditional_refs": {"latex-typeset": {"references/venue-recipes.md"}},
-        "expect_bundle_tokens": ("latex-typeset", ("venue-recipes.md", "layout_audit.py")),
+        "expect_bundle_tokens": ("latex-typeset", ("venue-recipes.md", "rds typeset")),
     },
 ]
 

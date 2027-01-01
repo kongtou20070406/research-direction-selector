@@ -5,22 +5,22 @@ description: Design, render, and audit publication-grade scientific and ML confe
 
 # Publication Figures
 
-Lead designs, codes, binds (`RESULTS.json` / `numbers/<fig>.json`), and visually verifies all figures, running `rds fig <audit|compose|set|readability|html|tikz>` silently.
+Design figures directly, plot from verified data (`RESULTS.json` / `numbers/<fig>.json`), and visually verify outputs. Run `rds fig <audit|compose|set|readability|html|tikz>` silently.
 
-## Pre-Plot & Revision Locks
+## Alignment and Revision Rules
 
-- **5-Line Storyboard + 3-Layout HTML Picker**: Get 30s chat approval before plotting on 5 lines—(1) takeaway, (2) hero/medium (keep 3D/spatial), (3) eye-flow, (4) `<=6` labels, (5) omissions; for diagrams, show 3 layouts in one HTML page and await selection before polishing.
-- **Panel-Isolation No-Regress Lock**: Revise only the flagged panel/layer in place; never redraw accepted sibling panels from scratch.
-- **2-Reject Visual Circuit Breaker**: After 2 human rejections on one figure, stop tweaking margins/palettes and reset composition or medium in chat.
+- **Quick brief before plotting**: Confirm 5 items in chat—(1) takeaway, (2) main visual and medium (keep 3D/spatial where helpful), (3) reading order, (4) `<= 6` labels, (5) omissions. For diagrams, show 3 rough layouts in one HTML page first.
+- **Edit only what failed**: Fix only the flagged panel in place; never redraw approved sibling panels.
+- **Reset after two rejections**: After 2 human rejections on one figure, stop nudging margins/colors and rethink the layout or medium.
 
-## Visual Order ([aesthetics & exemplars](references/scientific-aesthetics-and-exemplars.md))
+## Visual Checks ([aesthetics & exemplars](references/scientific-aesthetics-and-exemplars.md))
 
-1. **Print legibility**: Readable at final width (`3.3–3.5 in` 1-col; `6.7–7.2 in` 2-col)?
-2. **Hierarchy**: One Fig-1 Hero `>=45–55%`, quiet secondary ink?
-3. **Reading order**: Consistent eye-flow, colors, strokes ([palettes](references/palettes-and-typography.md))?
-4. **Truthfulness**: Exact data/equation parity and `forward()` topology (`<=25%` boxed prose)?
+1. **Print size**: Legible at final width (`3.3–3.5 in` 1-col; `6.7–7.2 in` 2-col).
+2. **Focus**: One dominant element in Figure 1 (`>= 45–55%` weight), quiet secondary ink.
+3. **Consistency**: Steady reading order, shared colors, clear strokes ([palettes](references/palettes-and-typography.md)).
+4. **Accuracy**: Exact parity with `RESULTS.json`, equations, and `forward()` (`<= 25%` boxed text).
 
-## Rendering, Parity & Cold-Read Gate ([workflow](references/narrative-and-show-workflow.md) · [criteria](references/taste-rubric-and-benchmarks.md))
+## Rendering and Cold-Read Checks ([workflow](references/narrative-and-show-workflow.md) · [criteria](references/taste-rubric-and-benchmarks.md))
 
-- **Pure-vector split**: Type I via HTML/SVG (`render_html_svg.py`, `1:1 pt` `viewBox`) or TikZ (`render_tikz.py`, no `<pattern>` / Type-3); Type II/III via Matplotlib `mpl_nature_style.py` + `rds fig compose`.
-- **Gate + 3s `flash` Cold-Read & Prose Parity**: Run `rds fig audit <img.png> --tex-root <paper_dir> --json` (exits `0` iff `blocking_issues == []`), `rds fig readability`, and `rds fig set`. Before human review of Hero/Type-I figures, send **PNG-only** to `Model="flash"` (*"3s takeaway? gaze path? unclear labels?"*), then check arrow/hop/state parity against citing prose.
+- **Vector split**: Diagrams in HTML/SVG (`render_html_svg.py`, `1:1 pt` `viewBox`) or TikZ (`render_tikz.py`, no `<pattern>`/Type-3); data plots in Matplotlib (`mpl_nature_style.py` + `rds fig compose`).
+- **Audit + cold read**: Clear `rds fig audit <img.png> --tex-root <paper_dir> --json` (`blocking_issues == []`), `rds fig readability`, and `rds fig set`. Before showing a main figure, send **PNG-only** to `Model="flash"` (*"3s takeaway? eye path? unclear labels?"*) and check symbol/arrow parity against citing prose.

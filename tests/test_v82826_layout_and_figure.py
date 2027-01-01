@@ -351,11 +351,11 @@ def test_skill_caps_cold_read_and_panel_isolation_contract() -> None:
 
     assert len(raw_skill.encode("utf-8")) <= 2560
     assert len(skill_md.read_bytes()) <= 2560
-    for phrase in ("3-Layout HTML Picker", "chat approval before plotting", "await selection before polishing"):
+    for phrase in ("3 rough layouts in one HTML page", "Quick brief before plotting", "Fix only the flagged panel in place"):
         assert phrase in raw_skill, f"missing human-lock phrase {phrase!r} in SKILL.md"
     for txt in (raw_skill, raw_wf):
         assert "PNG-only" in txt and "flash" in txt and ("3s" in txt.lower() or "3-second" in txt.lower())
-        assert "Panel-Isolation" in txt
+    assert "Panel-Isolation" in raw_wf and "never redraw approved sibling panels" in raw_skill
 
     def _skill_loc(name: str) -> int:
         return sum(

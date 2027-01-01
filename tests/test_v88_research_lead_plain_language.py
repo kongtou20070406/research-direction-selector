@@ -37,7 +37,7 @@ def test_research_lead_contract_and_sync_targets():
     assert len(skill_txt.splitlines()) <= 60
     assert len(skill_txt.encode("utf-8")) <= 3072
     assert "<=180" not in skill_txt and "<= 180" not in ref_txt
-    assert "60s" in skill_txt and "15-20" in skill_txt
+    assert "Skip empty pings" in skill_txt and "batch 3–5 probes" in skill_txt
     assert "linear probe" in skill_txt and "affine head" in skill_txt
     assert "commentary" in ref_txt and "non-HTML" in ref_txt
     meta, _ = check_routes._parse_frontmatter(sfile)

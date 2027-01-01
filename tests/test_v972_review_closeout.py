@@ -242,7 +242,7 @@ def test_dual_read_theory_note_and_ai_state_directory_skip(tmp_path: Path) -> No
     tc = (ROOT / "skills" / "research-gate" / "references" / "theory-construction.md").read_text(encoding="utf-8-sig")
     rl = (ROOT / "skills" / "research-lead" / "SKILL.md").read_text(encoding="utf-8-sig")
     assert "Dual-Read Theory Note" in tc and "Top — Human Intuition" in tc and "Bottom — AI Continuation Anchors" in tc
-    assert "3-Audience Split" in rl and "AI-facing state" in rl
+    assert "Machine State vs. Persisted Docs" in rl and "Machine state" in rl
 
 
 def test_skill_system_audit_fixes(tmp_path: Path, monkeypatch) -> None:
@@ -305,4 +305,4 @@ def test_skill_system_audit_fixes(tmp_path: Path, monkeypatch) -> None:
 
     # 5. Track 3 routing works with default formative review (not solely `--scored`)
     pw_sk = (ROOT / "skills" / "paper-write" / "SKILL.md").read_text(encoding="utf-8-sig")
-    assert "--scored" in pw_sk and "Method & structure clear" in pw_sk
+    assert "--scored" in pw_sk and "method & structure hold" in pw_sk

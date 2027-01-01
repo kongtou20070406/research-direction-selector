@@ -257,7 +257,7 @@ def test_human_owned_zh_logic_protocol_and_charter_caps() -> None:
     tr = (ROOT / "skills" / "paper-write" / "triggers.json").read_text(encoding="utf-8")
     br = section_brief.format_brief_markdown(section_brief.build_brief("intro", venue="cvpr"))
 
-    assert "native-language 1-sentence" in sk and "Page-1 firewall" in sk
+    assert "1-sentence summary" in sk and "--mode pitch" in sk
     assert "native-language 1-sentence" in wc and "Page-1 firewall" in wc
     assert "Stage 0.5" in mg and "Native-Language Paragraph Plan" in mg
     assert "native 1-sent/para" in tr

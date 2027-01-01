@@ -22,9 +22,9 @@ def test_figure_and_writing_craft_upgrades_preserve_human_locks_and_budgets() ->
     fig_skill = (ROOT / "skills" / "paper-figure-craft" / "SKILL.md").read_bytes()
     assert len(fig_skill) <= 2_560, f"paper-figure-craft/SKILL.md exceeded 2,560B: {len(fig_skill)}B"
     fig_txt = fig_skill.decode("utf-8")
-    assert "3-Layout HTML Picker" in fig_txt
-    assert "chat approval before plotting" in fig_txt
-    assert "await selection before polishing" in fig_txt
+    assert "3 rough layouts in one HTML page" in fig_txt
+    assert "Quick brief before plotting" in fig_txt
+    assert "Fix only the flagged panel in place" in fig_txt
 
     wf_txt = (ROOT / "skills" / "paper-figure-craft" / "references" / "narrative-and-show-workflow.md").read_text(encoding="utf-8")
     assert "30s chat approval" in wf_txt

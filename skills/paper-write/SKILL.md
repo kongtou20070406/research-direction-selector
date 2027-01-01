@@ -3,23 +3,23 @@ name: paper-write
 description: Draft, revise, frame, review, or finalize top-venue ML/AI papers (ICML, NeurIPS, ICLR) in standalone English and Chinese sections, abstracts, introductions, theory, or rebuttals. 起草、改写、润色、审稿或定稿顶会中英文论文、摘要、引言与审稿回复。Do NOT use for casual partner chat (follow AGENTS.md), literature search (-> paper_search), figure drawing (-> paper-figure-craft), LaTeX layout, overflow, or typesetting (-> latex-typeset), or pre-coding architecture/idea vetting (-> research-gate).
 ---
 
-# Manuscript Writing (`Triage -> Stage 0 -> Wave 1 -> Body -> Review -> Final`)
+# Manuscript Writing (`Triage -> Blueprint -> Pilot -> Body -> Review -> Freeze`)
 
-Ground papers in **evidence integrity**, **narrative economy**, and **structural clarity** (`skills/research-gate/references/scientific-taste.md`). Run `rds status --ai`, `rds verify --json`, `rds behavior`, `rds review` silently.
+Anchor manuscripts to verified numbers, clear structure, and sequential prose (`skills/research-gate/references/scientific-taste.md`). Run `rds status --ai`, `rds verify --json`, `rds behavior`, and `rds review` silently.
 
-## Entry Triage (Three-Track Routing)
+## Entry Triage
 
-Route drafts ([method-story-guide.md](references/method-story-guide.md)):
-- **Track 1 (Method/Evidence)**: Control/proof gap -> freeze LaTeX, autonomously execute 0-GPU mechanism/proof elevation (`rds paper decide`, `elevate > narrow`, no strawman A/B), clear `--tier method`.
-- **Track 2 (Structure)**: Broken story -> `rds paper curate`, rewrite, clear `--tier novelty`.
-- **Track 3 (Polish)**: Method & structure clear (`>=4.5/6.0` via `--scored`) -> max 2 rounds `--tier exposition` + `--compare`.
-- **Open research**: Unless `--deadline`/`deadline_freeze: true`, surface `/unify` · `/lakatos` upgrades with edits.
+Route each draft ([method-story-guide.md](references/method-story-guide.md)):
+- **Method/evidence gap**: Freeze LaTeX, test 0-GPU mechanism/proof improvements (`rds paper decide`, strengthen over narrowing), clear `--tier method`.
+- **Structure gap**: Clarify the argument (`rds paper curate`), reorganize, clear `--tier novelty`.
+- **Polish**: Once method & structure hold (`>= 4.5/6.0` via `--scored`), run `<= 2` rounds of `--tier exposition` + `--compare`.
+- **Open research**: Unless `--deadline`/`deadline_freeze: true`, surface `/unify` and `/lakatos` simplifications with edits.
 
-## Co-Creation Cockpit (CLI is for AI only · No One-Shot `.tex`)
+## Staged Drafting (AI-Only CLI; No One-Shot `.tex`)
 
-- **Stage 0 (`rds paper curate`)**: Answer questions first. Show `<=22L` card (`ABT` Foil + Toy Example + `Main(3-5)|Appendix|Reserve` + native-language 1-sentence 4-beat outsider funnel) & `--mode pitch`; log `rds paper grant --scope wave1` (stage in `.rds/candidates/`, do not idle).
-- **Wave-1 Pilot**: Draft ONLY `Abstract+§1-§2` (`<=2` files/turn, `<=200w` Abstract) via `rds brief --paper` (Page-1 firewall), clear `rds doc audit`, `rds verify --stage wave1` & `--mode causal --waves wave1`, then §3+ `3-8L` theorems.
-- **Review & Submit**: Run `rds issues ingest`, `rds verify`, `--mode reader` -> `review_stanford.md` (**never silently delete sentences—ask Keep/Relocate/Delete**; `elevate > narrow`), `rds review --compact` (2-round cap -> `freeze`|`--rollback`), `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`, `rds bilingual`, `rds revision-pdf`.
+- **Blueprint (`rds paper curate`)**: Answer open method/proof questions first. Show a short card (contrast, minimal example, Main `3–5`/Appendix split, 1-sentence summary) + `--mode pitch`; record `rds paper grant --scope wave1` before canonical `.tex` edits (stage in `.rds/candidates/`).
+- **Pilot (`Abstract` + `§1–§2`)**: Draft `Abstract` (`<= 200w`) & `§1–§2` first (`<= 2` files/turn) via `rds brief --paper`; clear `rds doc audit`, `rds verify --stage wave1`, and `--mode causal --waves wave1` before later sections (`3–8L` theorems).
+- **Review & freeze**: Run `rds issues ingest`, `rds verify`, `--mode reader` -> `review_stanford.md` (**never silently delete sentences—ask Keep/Move/Delete**). Cap self-review at 2 rounds per evidence state (`rds review --compact` -> `freeze`/`--rollback`), then clear `rds verify --no-sorry --compact`, `rds bib --fix-dblp`, `latex-typeset`, `rds bilingual`, `rds revision-pdf`.
 
 ## Read on Demand
 

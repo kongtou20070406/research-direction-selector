@@ -302,5 +302,5 @@ def test_ai_single_shot_ingest_atomicity_dedupe_and_silent_reflex(tmp_path: Path
     # 4. AI reflex rules present in SKILL.md & triggers.json
     sk = (ROOT / "skills" / "paper-write" / "SKILL.md").read_text(encoding="utf-8")
     tr = (ROOT / "skills" / "paper-write" / "triggers.json").read_text(encoding="utf-8")
-    assert "rds issues ingest" in sk and "CLI is for AI only" in sk
+    assert "rds issues ingest" in sk and "AI-Only CLI" in sk
     assert "rds issues ingest" in tr and "plain outline/claim table" in tr

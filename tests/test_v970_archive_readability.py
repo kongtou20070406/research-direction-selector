@@ -443,7 +443,7 @@ def test_hygiene_caps_stdlib_only_no_leaks_and_zero_orphans():
         assert over == [], f"Lines >180 chars in {p.name}: {over}"
 
     # 2. SKILL.md codifies the Human-Readable Archive Contract
-    for token in ("Human-Readable Archive Contract", ".rds/*.json", "3-line verdict", "<=5", "rds plain --mode archive"):
+    for token in ("Machine State vs. Persisted Docs", ".rds/*.json", "direct verdict", "<= 5", "rds plain --mode archive"):
         assert token in sk_txt, f"Missing archive contract token {token!r} in research-lead/SKILL.md"
 
     # 3. rds/doc/audit_prefix.py uses stdlib + internal rds + optional fitz/pypdf only
