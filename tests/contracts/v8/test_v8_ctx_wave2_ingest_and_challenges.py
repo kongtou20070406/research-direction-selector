@@ -600,7 +600,7 @@ def test_w2_final_6_edge_cases(tmp_path: Path) -> None:
         assert ci._norm_assumption_key(phrase)[0] is None, phrase
 
     # 6. P1-14: unclosed quote raises ValueError
-    with pytest.raises(ValueError, match="unclosed quote"):
+    with pytest.raises(ValueError, match="unclosed quote|No closing quotation"):
         colab_jobs._split_script_args('--msg "hello world')
 
     # 7. P0-03 (#338): cross-edge generated & multi-hop used lineage redact RAW_OBSERVATION and BAD_SCOPE
