@@ -20,6 +20,7 @@ from rds.memory import ctx_adapters as _ca
 from rds.memory import ctx_analogy as _can
 from rds.memory import ctx_graph as _cg
 from rds.memory import ctx_ingest as _ci
+from rds.memory import ctx_labels as _clb
 from rds.memory import ctx_lenses as _cl
 from rds.memory import ctx_stats as _cs
 
@@ -32,18 +33,51 @@ _EXPORT_FORMATS = {
 _RECORD_KINDS = ("claim", "dead_end", "decision", "assumption", "pivot", "open_gap", "heuristic", "hard_core")
 _RECORD_STATUSES = ("verified", "refuted", "open", "unverified")
 _DEFAULT_RECORD_STATUS = {"dead_end": "refuted", "assumption": "unverified", "open_gap": "unverified"}
+_READONLY_CMDS = frozenset({"stats", "blast", "context", "audit", "challenge", "programme", "search", "verify", "export", "analogy"})
 
 
-def _default_graph_dir() -> Path:
+def _safe_resolve(raw: Path | str) -> Path | None:
+    try:
+        return Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+
+
+def _has_graph_files(p: Path | None) -> bool:
+    if p is None:
+        return False
+    try:
+        return p.is_dir() and any((p / f).is_file() for f in ("nodes.jsonl", "graph.sqlite"))
+    except OSError:
+        return False
+
+
+def _default_graph_dir(*, readonly: bool = False) -> Path | None:
     env_dir = os.environ.get("RDS_CONTEXT_GRAPH", "").strip()
     if env_dir:
-        return Path(env_dir).expanduser().resolve()
-    proj = Path(_ws.discover_workspace()["project_root"]).resolve()
-    if (proj / ".rds" / "context_graph" / "nodes.jsonl").is_file():
-        return proj / ".rds" / "context_graph"
-    if (proj / ".rds" / "graph" / "nodes.jsonl").is_file():
-        return proj / ".rds" / "graph"
-    return proj / ".rds" / "context_graph"
+        cand = _safe_resolve(env_dir)
+        return cand if (cand is not None and (not readonly or _has_graph_files(cand))) else None
+    try:
+        proj = _safe_resolve(_ws.discover_workspace()["project_root"])
+    except OSError:
+        proj = None
+    if proj is not None:
+        for local_cand in (proj / ".rds" / "context_graph", proj / ".rds" / "graph"):
+            if _has_graph_files(local_cand):
+                return local_cand
+    if not readonly:
+        return (proj / ".rds" / "context_graph") if proj is not None else None
+    global_cands: list[Path] = []
+    if (tg := os.environ.get("RDS_TRACEKB_GRAPH", "").strip()) and (rp := _safe_resolve(tg)) is not None:
+        global_cands.append(rp)
+    if (tr := os.environ.get("RDS_TRACEKB_ROOT", "").strip()) and (rp := _safe_resolve(tr)) is not None:
+        global_cands.append(rp / "graph")
+    if (pr := _profile_tracekb_root()) and (rp := _safe_resolve(pr)) is not None:
+        global_cands.append(rp / "graph")
+    for gc in global_cands:
+        if _has_graph_files(gc):
+            return gc
+    return None
 
 
 def _profile_tracekb_root() -> str | None:
@@ -89,8 +123,11 @@ def _json_safe(obj: Any) -> Any:
     return obj
 
 
-def _emit(payload: dict[str, Any], *, err: bool = False) -> None:
+def _emit(payload: dict[str, Any], *, err: bool = False, text_cmd: str = "") -> None:
     stream = sys.stderr if err else sys.stdout
+    if text_cmd and not err:
+        print(_clb.format_lens_text(text_cmd, _json_safe(payload)), file=stream)
+        return
     print(json.dumps(_json_safe(payload), ensure_ascii=False, indent=2, sort_keys=False), file=stream)
 
 
@@ -157,11 +194,13 @@ def _extract_leading_graph(argv: list[str]) -> tuple[str | None, list[str]]:
     return graph_opt, out
 
 
-def _add_common_flags(sp: argparse.ArgumentParser, *, with_snapshot: bool = True) -> None:
-    sp.add_argument("--graph", "-g", default=None, help="Context graph directory (default: <project>/.rds/context_graph)")
+def _add_common_flags(sp: argparse.ArgumentParser, *, with_snapshot: bool = True, with_text: bool | None = None) -> None:
+    sp.add_argument("--graph", "-g", default=None, help="Context graph directory (default: local .rds/context_graph, or global TraceKB for read-only lenses)")
     if with_snapshot:
         sp.add_argument("--snapshot", default=None, help="Pinned snapshot ID")
     sp.add_argument("--json", action="store_true", help="Emit JSON output (default)")
+    if with_snapshot if with_text is None else with_text:
+        sp.add_argument("--text", action="store_true", help="Emit human-readable text summary")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -182,6 +221,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_rec.add_argument("--assumption", action="append", default=[], help="Repeatable background assumption")
     sp_rec.add_argument("--project", default="", help="Project name (defaults to workspace root name)")
     sp_rec.add_argument("--evidence", action="append", default=[], help="Repeatable evidence node ID or local file path")
+    sp_rec.add_argument("--refutes", action="append", default=[], help="Repeatable target node ID/logical_id refuted by this record (wires linked REJECT assessment)")
+    sp_rec.add_argument("--depends-on", dest="depends_on", action="append", default=[], help="Repeatable target/assumption node ID/logical_id this record depends on")
     sp_rec.add_argument("--programme", default=None, help="Programme node ID/logical_id (wires hard_core for --kind hard_core)")
     sp_rec.add_argument("--source-url", default=None, help="External URL (enforces zero-trust EXTERNAL_CLAIM & forbids verified)")
     sp_rec.add_argument("--mirror-global", action="store_true", help="Also mirror into configured cross-project TraceKB graph")
@@ -300,6 +341,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_flags(sp_aud)
     sp_aud.add_argument("--assessment", action="append", default=[], help="Assessment node ID(s) (default: all)")
     sp_aud.add_argument("--max-set-size", type=int, default=4, help="Max hitting-set cardinality")
+    sp_aud.add_argument("--include-unlinked", action="store_true", help="Include UNLINKED_STUB assessments without target/assumption edges")
 
     sp_q = sub.add_parser("search", help="Full-text FTS5 search over the graph projection.")
     _add_common_flags(sp_q)
@@ -311,7 +353,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_pin.add_argument("--label", default="", help="Optional snapshot label")
 
     sp_ver = sub.add_parser("verify", help="Verify content-addressed node/edge/blob SHA-256 integrity.")
-    _add_common_flags(sp_ver, with_snapshot=False)
+    _add_common_flags(sp_ver, with_snapshot=False, with_text=True)
     return ap
 
 
@@ -324,7 +366,10 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
 
-    gdir = Path(args.graph or lead_graph).expanduser().resolve() if (args.graph or lead_graph) else _default_graph_dir()
+    is_readonly = args.cmd in _READONLY_CMDS
+    explicit_g = args.graph or lead_graph
+    gdir = _safe_resolve(explicit_g) if explicit_g else _default_graph_dir(readonly=is_readonly)
+    text_cmd = args.cmd if getattr(args, "text", False) else ""
     snap = getattr(args, "snapshot", None)
     try:
         if args.cmd == "analogy":
@@ -335,10 +380,12 @@ def main(argv: list[str] | None = None) -> int:
             if int(args.limit) < 1:
                 _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--limit must be >= 1"}, err=True)
                 return 2
-            proj = Path(_ws.discover_workspace()["project_root"]).resolve()
-            explicit = args.graph or lead_graph
+            try:
+                proj = _safe_resolve(_ws.discover_workspace()["project_root"])
+            except OSError:
+                proj = None
             gdirs = _can.resolve_graph_dirs(
-                project_root=proj, explicit=explicit, profile_store_root=_profile_tracekb_root(), include_local=True,
+                project_root=proj, explicit=explicit_g, profile_store_root=_profile_tracekb_root(), include_local=True,
             )
             if not gdirs:
                 _emit({"ok": False, "error": "GRAPH_NOT_FOUND", "detail": "No context graph found (set --graph, RDS_TRACEKB_GRAPH, RDS_TRACEKB_ROOT, or initialize .rds/context_graph)"}, err=True)
@@ -351,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
             skipped_graphs: list[dict[str, str]] = []
             for gd in gdirs:
                 try:
-                    g_cur = _cg.ContextGraph(gd, auto_init=False)
+                    g_cur = _cg.ContextGraph(gd, auto_init=False, read_only=True)
                     r_cur = _can.find_cross_domain_analogies(
                         g_cur, q_txt, exclude_project=args.exclude_project,
                         current_assumptions=tuple(args.assumption), limit=int(args.limit), snapshot=snap,
@@ -382,13 +429,23 @@ def main(argv: list[str] | None = None) -> int:
             }
             if skipped_graphs:
                 out_payload["skipped_graphs"] = skipped_graphs
-            _emit(out_payload)
+            _emit(out_payload, text_cmd=text_cmd)
             return 0
+        if is_readonly and (gdir is None or not _has_graph_files(gdir)):
+            _emit({
+                "ok": False, "error": "GRAPH_NOT_FOUND",
+                "detail": "No initialized context graph found (set --graph, RDS_CONTEXT_GRAPH, RDS_TRACEKB_GRAPH, RDS_TRACEKB_ROOT, or run `rds memory graph init`).",
+                "graph_root": str(gdir) if gdir is not None else str(explicit_g or ""),
+            }, err=True)
+            return 2
+        if gdir is None:
+            _emit({"ok": False, "error": "GRAPH_NOT_FOUND", "detail": "Unable to resolve context graph path"}, err=True)
+            return 2
         write_cmds = (
             "init", "record", "add-node", "add-edge", "import-tracekb", "capture-link",
             "ingest-run", "scan-project", "ingest-obelisk", "ingest-math-catalog",
         )
-        graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in write_cmds))
+        graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in write_cmds), read_only=is_readonly)
         if args.cmd == "init":
             info = graph.init()
             _emit({"ok": True, "root": str(gdir), "init": info, "stats": graph.stats()})
@@ -410,6 +467,9 @@ def main(argv: list[str] | None = None) -> int:
                 if args.kind == "hard_core":
                     _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "external --source-url claim cannot be recorded as hard_core"}, err=True)
                     return 2
+                if args.refutes:
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "external --source-url claim cannot use --refutes without local replication"}, err=True)
+                    return 2
             eff_status = args.status or ("unverified" if src_url else _DEFAULT_RECORD_STATUS.get(args.kind, "open"))
             assumptions: list[str] = []
             for raw_a in args.assumption:
@@ -418,6 +478,24 @@ def main(argv: list[str] | None = None) -> int:
                     _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--assumption cannot be blank"}, err=True)
                     return 2
                 assumptions.append(ca)
+            refutes_items: list[tuple[str, str]] = []
+            depends_items: list[tuple[str, str]] = []
+            missing_refs: list[str] = []
+            for flag_name, raw_list, out_list in (("--refutes", args.refutes, refutes_items), ("--depends-on", args.depends_on, depends_items)):
+                for raw_r in raw_list:
+                    cr = str(raw_r or "").strip()
+                    if not cr:
+                        _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": f"{flag_name} cannot be blank"}, err=True)
+                        return 2
+                    rid = _resolve_existing_node_id(graph, cr)
+                    if rid is None:
+                        missing_refs.append(cr)
+                    else:
+                        rnd = graph.get_node(rid)
+                        out_list.append((rid, rnd.logical_id if rnd is not None else ""))
+            if missing_refs:
+                _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": missing_refs}, err=True)
+                return 2
             ev_items: list[tuple[str, str, Any]] = []
             missing_ev: list[str] = []
             for raw_e in args.evidence:
@@ -459,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
                 graph, kind=args.kind, text=txt_clean, status=eff_status, project=proj_name,
                 assumptions=assumptions, evidence_items=ev_items, source_url=src_url,
                 programme_ref=prog_ref, exact_id_only=False,
+                refutes_items=refutes_items, depends_on_items=depends_items,
             )
             out_rec: dict[str, Any] = {"ok": True, "graph_root": str(gdir), **rec}
             want_mirror = bool(args.mirror_global) or (os.environ.get("RDS_GRAPH_MIRROR_GLOBAL", "").strip().lower() in ("1", "true", "yes"))
@@ -474,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
                             _cg.ContextGraph(g_cands[0], auto_init=False), kind=args.kind, text=txt_clean,
                             status=eff_status, project=proj_name, assumptions=assumptions, evidence_items=ev_items,
                             source_url=src_url, programme_ref=prog_ref, exact_id_only=True,
+                            refutes_items=refutes_items, depends_on_items=depends_items,
                         )
                         out_rec["mirror"] = {
                             "ok": True, "graph_root": str(g_cands[0]), "node_id": m_res["node_id"],
@@ -604,7 +684,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "challenge":
             items = _cl.generate_challenge_prompts(graph, snapshot=snap)
-            _emit({"ok": True, "graph_root": str(gdir), "snapshot": snap, "count": len(items), "challenges": items})
+            _emit({"ok": True, "graph_root": str(gdir), "snapshot": snap, "count": len(items), "challenges": items}, text_cmd=text_cmd)
             return 0
         if args.cmd == "programme":
             prog_raw = args.programme if args.programme is not None else args.programme_opt
@@ -616,7 +696,7 @@ def main(argv: list[str] | None = None) -> int:
                 _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": [prog_raw]}, err=True)
                 return 2
             res = _cl.evaluate_programme_health(graph, pid, snapshot=snap)
-            _emit({"ok": True, **res})
+            _emit({"ok": True, **res}, text_cmd=text_cmd)
             return 0
         if args.cmd == "ingest-math-catalog":
             res = _can.ingest_math_tool_catalog(graph, Path(args.catalog).expanduser().resolve(), catalog_tag=args.tag)
@@ -629,9 +709,9 @@ def main(argv: list[str] | None = None) -> int:
                     _emit({"ok": False, "error": "ASSESSMENT_NOT_FOUND", "assessment": args.assessment}, err=True)
                     return 2
                 res = _cs.evaluate_statistical_lens(graph, aid, snapshot=snap, alpha=args.alpha, test_index=args.test_index)
-                _emit({"ok": True, **res})
+                _emit({"ok": True, **res}, text_cmd=text_cmd)
                 return 0
-            _emit({"ok": True, "graph_root": str(gdir), "stats": graph.stats(snapshot=snap), "integrity": graph.verify_integrity()})
+            _emit({"ok": True, "graph_root": str(gdir), "stats": graph.stats(snapshot=snap), "integrity": graph.verify_integrity()}, text_cmd=text_cmd)
             return 0
         if args.cmd == "blast":
             target_raw = args.node if args.node is not None else args.node_opt
@@ -646,12 +726,12 @@ def main(argv: list[str] | None = None) -> int:
                 graph, tid, scope=_parse_json_or_str(args.scope),
                 revision_payload=_parse_json_dict(args.revision, flag="--revision"), snapshot=snap,
             )
-            _emit({"ok": True, **res})
+            _emit({"ok": True, **res}, text_cmd=text_cmd)
             return 0
         if args.cmd == "context":
             gid = _resolve_node_ref(graph, args.goal, snapshot=snap) if args.goal else ""
             res = _cl.build_active_context(graph, snapshot=snap, goal_id=gid, max_tokens=args.max_tokens)
-            _emit({"ok": True, **res})
+            _emit({"ok": True, **res}, text_cmd=text_cmd)
             return 0
         if args.cmd == "export":
             res = _EXPORT_FORMATS[args.format](graph, snapshot=snap)
@@ -665,7 +745,8 @@ def main(argv: list[str] | None = None) -> int:
                 _emit({"ok": True, "format": args.format, **res})
             return 2 if (args.strict and overall == "BLOCKED") else 0
         if args.cmd == "audit":
-            if args.assessment:
+            explicit_a = bool(args.assessment)
+            if explicit_a:
                 resolved_aids: list[str] = []
                 missing_aids: list[str] = []
                 for a in args.assessment:
@@ -680,34 +761,56 @@ def main(argv: list[str] | None = None) -> int:
                 aids = resolved_aids
             else:
                 aids = _discover_assessments(graph, snapshot=snap)
-            evals = [_cl.evaluate_duhem_quine(graph, aid, snapshot=snap) for aid in aids]
-            counts = Counter(e["status"] for e in evals)
+            dq_ctx = _clb.node_meta_index(graph, snapshot=snap)
+            all_evals = [_cl.evaluate_duhem_quine(graph, aid, snapshot=snap, _ctx=dq_ctx) for aid in aids]
+            unlinked = [e for e in all_evals if e["status"] == "UNLINKED_STUB"]
+            linked = [e for e in all_evals if e["status"] != "UNLINKED_STUB"]
+            shown = all_evals if (explicit_a or args.include_unlinked) else linked
+            counts = Counter(e["status"] for e in shown)
             failed_ids = [
-                e["assessment_id"] for e in evals
+                e["assessment_id"] for e in linked
                 if e["status"] in ("REFUTED_MODULO", "REFUTED_UNDER_VERIFIED", "CONFLICTED") or e.get("outcome") == "REJECT"
             ]
-            hitting = _cl.minimal_conflict_hitting_sets(graph, failed_ids, snapshot=snap, max_set_size=args.max_set_size) if failed_ids else {
+            hitting = _cl.minimal_conflict_hitting_sets(graph, failed_ids, snapshot=snap, max_set_size=args.max_set_size, _ctx=dq_ctx) if failed_ids else {
                 "conflicts": [], "hitting_sets": [], "ranked_suspects": [], "truncated": False,
             }
             _emit({
                 "ok": True, "graph_root": str(gdir), "snapshot": snap,
-                "assessment_count": len(evals), "status_counts": dict(sorted(counts.items())),
-                "failed_assessment_ids": failed_ids, "hitting_sets": hitting, "assessments": evals,
-            })
+                "assessment_count": len(shown), "linked_assessment_count": len(linked),
+                "unlinked_stub_count": len(unlinked), "status_counts": dict(sorted(counts.items())),
+                "failed_assessment_ids": failed_ids, "hitting_sets": hitting, "assessments": shown,
+            }, text_cmd=text_cmd)
             return 0
         if args.cmd == "search":
             hits = graph.search_fts(args.query, limit=args.limit, snapshot=snap)
-            ser = [h.to_dict() if hasattr(h, "to_dict") else h for h in hits]
-            _emit({"ok": True, "query": args.query, "count": len(ser), "hits": ser})
+            s_nm, s_up, s_rc = _clb.node_meta_index(graph, snapshot=snap)
+            ser: list[dict[str, Any]] = []
+            for h in hits:
+                hd = dict(h.to_dict() if hasattr(h, "to_dict") else h)
+                hid = str(hd.get("id") or "")
+                desc = _clb.describe_node(graph, hid, node_map=s_nm, upstream=s_up, snapshot=snap, rep_cache=s_rc)
+                hd["label"] = desc["label"]
+                hd["untrusted"] = desc["untrusted"]
+                ser.append(hd)
+            _emit({"ok": True, "query": args.query, "count": len(ser), "hits": ser}, text_cmd=text_cmd)
             return 0
         if args.cmd == "pin":
             _emit({"ok": True, "snapshot": graph.pin_snapshot(label=args.label)})
             return 0
         if args.cmd == "verify":
             res = graph.verify_integrity()
-            _emit({"ok": bool(res.get("ok")), **res})
+            _emit({"ok": bool(res.get("ok")), **res}, text_cmd=text_cmd)
             return 0 if res.get("ok") else 1
-    except (ValueError, KeyError, OSError, json.JSONDecodeError, sqlite3.DatabaseError, RecursionError) as exc:
+    except (PermissionError, FileNotFoundError, OSError, sqlite3.OperationalError) as exc:
+        if is_readonly and (
+            isinstance(exc, (PermissionError, FileNotFoundError))
+            or any(tok in str(exc).lower() for tok in ("unable to open database file", "readonly", "permission denied"))
+        ):
+            _emit({"ok": False, "error": "GRAPH_NOT_FOUND", "detail": str(exc), "graph_root": str(gdir or explicit_g or "")}, err=True)
+        else:
+            _emit({"ok": False, "error": str(exc)}, err=True)
+        return 2
+    except (ValueError, KeyError, json.JSONDecodeError, sqlite3.DatabaseError, RecursionError) as exc:
         _emit({"ok": False, "error": str(exc)}, err=True)
         return 2
     return 2

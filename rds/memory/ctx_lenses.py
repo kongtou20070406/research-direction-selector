@@ -1,29 +1,15 @@
-"""Stateless derived lenses over `rds.memory.ctx_graph`: Duhem-Quine, Blast Radius, Active Context.
-
-All views are rebuildable over a pinned snapshot with zero mutations to immutable substrate nodes:
-- `evaluate_duhem_quine` & `minimal_conflict_hitting_sets`: attribute failure across
-  `(target, assumptions, evidence)`, keep statistical rejections distinct from deterministic
-  refutations, and surface empty conflict sets explicitly.
-- `compute_blast_radius`: 5-state role-aware fixpoint taint propagation (`INVALIDATED`, `RECOMPUTE`,
-  `DEGRADED`, `UNAFFECTED`, `REOPEN_CANDIDATE`) across `derived_from`, `generated`, and multi-hop
-  decision chains, with disjunctive survival, verdict-aware interval recomputation, and `coverage`.
-- `build_active_context`: `<1k`-token priority queue across `CONFLICTED`, `HIGH_BLAST_FRAGILE`,
-  `UNKNOWN_PIVOT`, and `SCOPE_GAP`; fails closed (`coverage="incomplete"`, `decision_allowed=False`)
-  whenever `max_tokens<=0`, header overflows, or any candidate item is omitted.
-"""
+"""Stateless derived lenses over `rds.memory.ctx_graph`: Duhem-Quine, Blast Radius, Challenges, Programme & Active Context."""
 
 from __future__ import annotations
 
-import json
-import math
-import re
-import sys
+import json, math, re, sys
 from collections import deque
 from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
 
 from rds.memory import ctx_graph as _cg  # noqa: E402
+from rds.memory import ctx_labels as _clb  # noqa: E402
 from rds.memory import ctx_stats as _cs  # noqa: E402
 
 _VERIFIED_STATUSES = frozenset({"verified", "verified_in_scope", "supported", "supported_in_scope", "accepted", "proved"})
@@ -39,36 +25,21 @@ _CONSTRAINT_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(<=|>=|<|>|==)\s*([
 _STATE_SEVERITY = {"INVALIDATED": 4, "RECOMPUTE": 3, "REOPEN_CANDIDATE": 2, "DEGRADED": 1, "UNAFFECTED": 0}
 
 
-def _all_nodes(graph: _cg.ContextGraph, snapshot: str | dict[str, Any] | None) -> list[_cg.Node]:
-    return graph.list_nodes(limit=None, snapshot=snapshot)
-
-
-def _all_edges(graph: _cg.ContextGraph, snapshot: str | dict[str, Any] | None) -> list[_cg.Edge]:
-    return graph.find_edges(limit=None, snapshot=snapshot)
-
-
-def _node_payload(node: _cg.Node | None) -> dict[str, Any]:
-    return node.payload if (node is not None and isinstance(node.payload, dict)) else {}
-
-
+def _all_nodes(graph: _cg.ContextGraph, snapshot: str | dict[str, Any] | None) -> list[_cg.Node]: return graph.list_nodes(limit=None, snapshot=snapshot)
+def _all_edges(graph: _cg.ContextGraph, snapshot: str | dict[str, Any] | None) -> list[_cg.Edge]: return graph.find_edges(limit=None, snapshot=snapshot)
+def _node_payload(node: _cg.Node | None) -> dict[str, Any]: return node.payload if (node is not None and isinstance(node.payload, dict)) else {}
 def _prop_status(node: _cg.Node | None) -> str:
     p = _node_payload(node)
-    raw = p.get("status") or (node.attrs.get("status") if node is not None else "") or ""
-    return str(raw).strip().lower()
-
-
+    return str(p.get("status") or (node.attrs.get("status") if node is not None else "") or "").strip().lower()
 def _is_formal_verified(node: _cg.Node | None) -> bool:
-    p = _node_payload(node)
-    formal = p.get("formal")
-    if not isinstance(formal, dict) or str(formal.get("status") or "").lower() not in ("verified", "proved"):
-        return False
+    formal = _node_payload(node).get("formal")
+    if not isinstance(formal, dict) or str(formal.get("status") or "").lower() not in ("verified", "proved"): return False
     sc = formal.get("sorry_count")
     return isinstance(sc, int) and not isinstance(sc, bool) and sc == 0
 
 
 def _eval_interval_constraint(expr: str, lo: float, hi: float) -> str | None:
-    if not (m := _CONSTRAINT_RE.fullmatch(str(expr or ""))):
-        return None
+    if not (m := _CONSTRAINT_RE.fullmatch(str(expr or ""))): return None
     op, c = m.group(2), float(m.group(3))
     if op == "<=": return "SUPPORTED" if hi <= c else ("REJECTED" if lo > c else "INCONCLUSIVE")
     if op == "<": return "SUPPORTED" if hi < c else ("REJECTED" if lo >= c else "INCONCLUSIVE")
@@ -76,14 +47,11 @@ def _eval_interval_constraint(expr: str, lo: float, hi: float) -> str | None:
     if op == ">": return "SUPPORTED" if lo > c else ("REJECTED" if hi <= c else "INCONCLUSIVE")
     return "SUPPORTED" if (lo == c and hi == c) else ("REJECTED" if (hi < c or lo > c) else "INCONCLUSIVE")
 
-
 def _recompute_linear_bound(reading: float, err_bound: float, g_lo: float, g_hi: float) -> tuple[float, float] | None:
-    if not (g_lo > 0.0 and g_hi >= g_lo and err_bound >= 0.0):
-        return None
+    if not (g_lo > 0.0 and g_hi >= g_lo and err_bound >= 0.0): return None
     lo_num, hi_num = reading - err_bound, reading + err_bound
     cands = (lo_num / g_lo, lo_num / g_hi, hi_num / g_lo, hi_num / g_hi)
     return (round(min(cands), 6), round(max(cands), 6))
-
 
 def _resolve_outcome(payload: dict[str, Any]) -> str:
     raw = str(payload.get("outcome") or payload.get("verdict") or "").strip().lower()
@@ -98,14 +66,18 @@ def evaluate_duhem_quine(
     assessment_node_id: str,
     *,
     snapshot: str | dict[str, Any] | None = None,
+    _ctx: tuple[dict[str, _cg.Node], dict[str, list[str]], dict[str, bool]] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate Duhem-Quine attribution with strict bool `assumptions_reviewed` & stat separation."""
-    node = graph.get_node(assessment_node_id, snapshot=snapshot)
+    """Evaluate Duhem-Quine attribution with strict bool `assumptions_reviewed`, `UNLINKED_STUB` & stat separation."""
+    node_map, upstream, rep_cache = _ctx if _ctx is not None else _clb.node_meta_index(graph, snapshot=snapshot)
+    node = node_map.get(assessment_node_id) or graph.get_node(assessment_node_id, snapshot=snapshot)
     if node is None:
         return {
-            "assessment_id": assessment_node_id, "status": "UNKNOWN", "label": "UNKNOWN(MISSING_ASSESSMENT)",
+            "assessment_id": assessment_node_id, "assessment_label": assessment_node_id[:12],
+            "logical_id": "", "project": "", "status": "UNKNOWN", "label": "UNKNOWN(MISSING_ASSESSMENT)",
             "outcome": "UNKNOWN", "basis": "UNKNOWN", "assumption_status": "UNRESOLVED", "assumptions_reviewed": False,
-            "target_ids": [], "assumption_ids": [], "evidence_ids": [], "verified_assumptions": [],
+            "target_ids": [], "target_labels": {}, "assumption_ids": [], "assumption_labels": {},
+            "evidence_ids": [], "verified_assumptions": [],
             "unverified_assumptions": [], "contradicted_assumptions": [], "suspect_set": [],
             "reasons": [f"ASSESSMENT_NOT_FOUND:{assessment_node_id}"],
         }
@@ -129,7 +101,7 @@ def evaluate_duhem_quine(
         assumptions_reviewed = bool(assumption_ids)
     verified, unverified, contradicted = [], [], []
     for aid in assumption_ids:
-        a_nd = graph.get_node(aid, snapshot=snapshot)
+        a_nd = node_map.get(aid) or graph.get_node(aid, snapshot=snapshot)
         st = _prop_status(a_nd)
         if st in _CONTRADICTED_STATUSES:
             contradicted.append(aid)
@@ -140,8 +112,19 @@ def evaluate_duhem_quine(
     if not assumptions_reviewed:
         reasons.append("ASSUMPTIONS_NOT_REVIEWED")
     asm_status = "CONTRADICTED" if contradicted else ("UNRESOLVED" if (unverified or not assumptions_reviewed) else "VERIFIED_IN_SCOPE")
+    desc = _clb.describe_node(graph, node.id, node_map=node_map, upstream=upstream, snapshot=snapshot, rep_cache=rep_cache)
+    raw_conflict = p.get("conflict_set")
+    resolved_conflict: list[str] = []
+    if not desc["untrusted"] and isinstance(raw_conflict, list):
+        for raw_c in raw_conflict:
+            cid = str(raw_c or "").strip()
+            if cid and ((cid in node_map) or (graph.get_node(cid, snapshot=snapshot) is not None)):
+                resolved_conflict.append(cid)
 
-    if outcome == "CONFLICT":
+    if not target_ids and not assumption_ids and outcome != "INCONCLUSIVE":
+        status, label = "UNLINKED_STUB", "UNLINKED_STUB"
+        reasons.append("NO_TARGET_OR_ASSUMPTION_EDGES")
+    elif outcome == "CONFLICT":
         status, label = "CONFLICTED", "CONFLICTED"
     elif outcome == "INCONCLUSIVE":
         status, label = "INCONCLUSIVE", "INCONCLUSIVE"
@@ -176,19 +159,23 @@ def evaluate_duhem_quine(
     else:
         status, label = "UNKNOWN", "UNKNOWN"
 
-    raw_conflict = p.get("conflict_set")
-    if isinstance(raw_conflict, list) and raw_conflict:
-        suspect_set = sorted({str(x) for x in raw_conflict if str(x).strip()})
+    if status == "UNLINKED_STUB":
+        suspect_set = []
+    elif resolved_conflict:
+        suspect_set = sorted(set(resolved_conflict))
     elif outcome == "REJECT":
         suspect_set = sorted(set(target_ids) | set(assumption_ids))
     else:
         suspect_set = []
+    tgt_lbls = {tid: _clb.describe_node(graph, tid, node_map=node_map, upstream=upstream, snapshot=snapshot, rep_cache=rep_cache)["label"] for tid in target_ids}
+    asm_lbls = {aid: _clb.describe_node(graph, aid, node_map=node_map, upstream=upstream, snapshot=snapshot, rep_cache=rep_cache)["label"] for aid in assumption_ids}
     return {
-        "assessment_id": node.id, "status": status, "label": label, "outcome": outcome, "basis": basis,
+        "assessment_id": node.id, "assessment_label": desc["label"], "logical_id": desc["logical_id"], "project": desc["project"],
+        "status": status, "label": label, "outcome": outcome, "basis": basis,
         "assumption_status": asm_status, "assumptions_reviewed": assumptions_reviewed,
-        "target_ids": target_ids, "assumption_ids": assumption_ids, "evidence_ids": evidence_ids,
-        "verified_assumptions": verified, "unverified_assumptions": unverified, "contradicted_assumptions": contradicted,
-        "suspect_set": suspect_set, "reasons": reasons,
+        "target_ids": target_ids, "target_labels": tgt_lbls, "assumption_ids": assumption_ids, "assumption_labels": asm_lbls,
+        "evidence_ids": evidence_ids, "verified_assumptions": verified, "unverified_assumptions": unverified,
+        "contradicted_assumptions": contradicted, "suspect_set": suspect_set, "reasons": reasons,
     }
 
 
@@ -207,13 +194,18 @@ def minimal_conflict_hitting_sets(
     snapshot: str | dict[str, Any] | None = None,
     max_set_size: int = 4,
     max_results: int = 32,
+    _ctx: tuple[dict[str, _cg.Node], dict[str, list[str]], dict[str, bool]] | None = None,
 ) -> dict[str, Any]:
     """Compute minimal hitting sets across failed assessments, surfacing empty conflicts explicitly."""
+    ctx = _ctx if _ctx is not None else _clb.node_meta_index(graph, snapshot=snapshot)
+    node_map, upstream, rep_cache = ctx
     conflicts: list[frozenset[str]] = []
     empty_conflict_ids: list[str] = []
     per_assessment: list[dict[str, Any]] = []
     for aid in failed_assessment_ids:
-        dq = evaluate_duhem_quine(graph, aid, snapshot=snapshot)
+        dq = evaluate_duhem_quine(graph, aid, snapshot=snapshot, _ctx=ctx)
+        if dq["status"] == "UNLINKED_STUB":
+            continue
         cset = frozenset(dq["suspect_set"])
         if cset:
             conflicts.append(cset)
@@ -253,12 +245,15 @@ def minimal_conflict_hitting_sets(
     for cset in ordered:
         for elem in cset:
             hit_counts[elem] = hit_counts.get(elem, 0) + 1
-    ranked = [
-        {"node_id": elem, "conflict_count": cnt, "status": _prop_status(graph.get_node(elem, snapshot=snapshot)) or "unknown",
-         "role_hint": "assumption" if graph.find_edges(dst=elem, kind="used", role="assumption", limit=None, snapshot=snapshot) else "target_or_node",
-         "single_point_explains_all": (cnt == len(ordered))}
-        for elem, cnt in sorted(hit_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    ]
+    ranked = []
+    for elem, cnt in sorted(hit_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        d_el = _clb.describe_node(graph, elem, node_map=node_map, upstream=upstream, snapshot=snapshot, rep_cache=rep_cache)
+        ranked.append({
+            "node_id": elem, "label": d_el["label"], "logical_id": d_el["logical_id"], "project": d_el["project"],
+            "conflict_count": cnt, "status": _prop_status(node_map.get(elem) or graph.get_node(elem, snapshot=snapshot)) or "unknown",
+            "role_hint": "assumption" if graph.find_edges(dst=elem, kind="used", role="assumption", limit=None, snapshot=snapshot) else "target_or_node",
+            "single_point_explains_all": (cnt == len(ordered)),
+        })
     return {
         "conflicts": per_assessment, "hitting_sets": mins, "ranked_suspects": ranked,
         "empty_conflict_ids": empty_conflict_ids, "has_empty_conflict": bool(empty_conflict_ids), "truncated": truncated,
@@ -397,8 +392,13 @@ def compute_blast_radius(
             ov = _cs.scope_overlap(taint_scope, e.scope or _node_payload(a_node).get("scope") or {})
             if ov == "no":
                 continue
-            affected_assessments.add(a_id)
             eff_ov = "unknown" if (cur_ov == "unknown" or ov == "unknown") else "yes"
+            if e.role == "depends_on":
+                dep_st = "DEGRADED" if eff_ov == "unknown" else "INVALIDATED"
+                _set_state(states, a_id, dep_st, paths, cur_path + [a_id])
+                _enqueue(a_id, eff_ov, cur_path + [a_id])
+                continue
+            affected_assessments.add(a_id)
             rec = _try_recompute_assessment(graph, a_node, cur, revision_payload, snapshot=snapshot) if a_node else None
             if rec is not None:
                 recomputed[a_id] = rec
@@ -476,9 +476,21 @@ def compute_blast_radius(
     by_state: dict[str, int] = {k: 0 for k in _STATE_SEVERITY}
     for st in states.values():
         by_state[st] = by_state.get(st, 0) + 1
+    up_map = _clb.upstream_provenance_map(all_edges)
+    rep_cache: dict[str, bool] = {}
+    root_desc = _clb.describe_node(graph, tainted_node_id, node_map=all_nodes, upstream=up_map, snapshot=snapshot, rep_cache=rep_cache)
+    node_labels: dict[str, str] = {tainted_node_id: root_desc["label"]}
+    affected_nodes: list[dict[str, Any]] = []
+    for nid, st in sorted(states.items(), key=lambda kv: (-_STATE_SEVERITY.get(kv[1], 0), kv[0])):
+        if st == "UNAFFECTED":
+            continue
+        nd_d = _clb.describe_node(graph, nid, node_map=all_nodes, upstream=up_map, snapshot=snapshot, rep_cache=rep_cache)
+        node_labels[nid] = nd_d["label"]
+        affected_nodes.append({"node_id": nid, "state": st, "label": nd_d["label"], "logical_id": nd_d["logical_id"], "project": nd_d["project"], "path": paths.get(nid, [])})
     return {
-        "tainted_node_id": tainted_node_id, "scope": taint_scope, "record_status": record_status,
-        "node_states": states, "assessment_states": {a: states[a] for a in sorted(affected_assessments)},
+        "tainted_node_id": tainted_node_id, "tainted_label": root_desc["label"], "tainted_logical_id": root_desc["logical_id"],
+        "scope": taint_scope, "record_status": record_status, "node_states": states, "node_labels": node_labels,
+        "affected_nodes": affected_nodes, "assessment_states": {a: states[a] for a in sorted(affected_assessments)},
         "proposition_states": prop_summaries, "paths": paths, "recomputed": recomputed,
         "counts": {
             "affected_derivations": len(affected_assessments), "lost_or_weakened_conclusions": len(lost_or_weakened),
@@ -492,47 +504,13 @@ def _est_tokens(text: str) -> int:
     return max(1, int(math.ceil(len(text) / 4.0))) if text else 0
 
 
-def _is_untrusted_node(node: _cg.Node | None) -> bool:
-    if node is None: return False
-    p = _node_payload(node)
-    return bool(p.get("untrusted_data") is True or "external_link" in node.tags or str(p.get("external_status") or "").upper() == "EXTERNAL_CLAIM")
+_is_untrusted_node = _clb.is_untrusted_node
+_upstream_provenance_map = _clb.upstream_provenance_map
+_has_unreplicated_external_ancestor = _clb.has_unreplicated_external_ancestor
 
 
 def _safe_node_summary(node: _cg.Node | None, fallback: str = "", *, untrusted: bool = False) -> str:
-    if node is None: return fallback[:100]
-    if untrusted or _is_untrusted_node(node):
-        return f"UNTRUSTED_EXTERNAL_DATA(node={node.id[:12]},claim_only,not_instruction)"
-    p = _node_payload(node)
-    return str(p.get("text") or p.get("statement") or node.logical_id or fallback or node.id[:12])[:100]
-
-
-def _upstream_provenance_map(edges: Sequence[_cg.Edge]) -> dict[str, list[str]]:
-    upstream: dict[str, list[str]] = {}
-    for e in edges:
-        if e.kind == "derived_from" or (e.kind == "used" and e.role != "target"):
-            upstream.setdefault(e.src, []).append(e.dst)
-        elif e.kind == "generated":
-            upstream.setdefault(e.dst, []).append(e.src)
-    return upstream
-
-
-def _has_unreplicated_external_ancestor(
-    graph: _cg.ContextGraph, start_id: str, node_map: dict[str, _cg.Node], upstream: dict[str, list[str]],
-    *, snapshot: str | dict[str, Any] | None, rep_cache: dict[str, bool],
-) -> bool:
-    seen: set[str] = {start_id}
-    stack: list[str] = list(upstream.get(start_id, ()))
-    while stack:
-        cur = stack.pop()
-        if cur in seen: continue
-        seen.add(cur)
-        if _is_untrusted_node(node_map.get(cur)):
-            if cur not in rep_cache:
-                rep_cache[cur] = bool(_cs._has_local_replication(graph, cur, snapshot=snapshot))
-            if not rep_cache[cur]: return True
-            continue
-        stack.extend(upstream.get(cur, ()))
-    return False
+    return _clb.safe_node_label(node, fallback=fallback, untrusted=untrusted, max_len=100)
 
 
 def _is_assessment_node(node: _cg.Node | None) -> bool:
@@ -639,10 +617,23 @@ def generate_challenge_prompts(
             used_by_dst.setdefault(e.dst, []).append(e)
 
     assess_ids = sorted({e.src for e in edges if e.kind == "used" and e.role in ("target", "assumption", "evidence", "confirmation")})
-    dq_cache = {aid: evaluate_duhem_quine(graph, aid, snapshot=snapshot) for aid in assess_ids}
-    failed_aids = [aid for aid, dq in dq_cache.items() if dq["outcome"] == "REJECT"]
     rep_cache: dict[str, bool] = {}
+    dq_ctx = (node_map, upstream_map, rep_cache)
+    dq_cache = {aid: evaluate_duhem_quine(graph, aid, snapshot=snapshot, _ctx=dq_ctx) for aid in assess_ids}
+    failed_aids = [aid for aid, dq in dq_cache.items() if dq["outcome"] == "REJECT" and dq["status"] != "UNLINKED_STUB"]
     triggers: list[dict[str, Any]] = []
+
+    def _desc(nid: str) -> dict[str, Any]:
+        return _clb.describe_node(graph, nid, node_map=node_map, upstream=upstream_map, snapshot=snapshot, rep_cache=rep_cache)
+
+    def _attach_meta(trig: dict[str, Any]) -> dict[str, Any]:
+        nids = trig.get("node_ids") or []
+        d0 = _desc(nids[0]) if nids else {"label": "", "logical_id": "", "project": ""}
+        trig["label"] = d0["label"]
+        trig["logical_id"] = d0["logical_id"]
+        trig["project"] = d0["project"]
+        trig["node_labels"] = {nid: _desc(nid)["label"] for nid in nids[:6]}
+        return trig
 
     # 1. BELT_CHURN: >=3 chained derived_from patch/auxiliary nodes without new confirmatory gain
     roots = sorted(nid for nid in children_derived if nid not in derived_by_src)
@@ -656,13 +647,14 @@ def generate_challenge_prompts(
             rel_assess = sorted({e.src for nid in set(chain) for e in used_by_dst.get(nid, ()) if e.src in dq_cache})
             if not _has_confirmatory_gain(graph, rel_assess, snapshot):
                 rel_failed = [aid for aid in rel_assess if aid in failed_aids]
-                hs = minimal_conflict_hitting_sets(graph, rel_failed, snapshot=snapshot)["hitting_sets"][:3] if rel_failed else []
-                triggers.append({
+                hs = minimal_conflict_hitting_sets(graph, rel_failed, snapshot=snapshot, _ctx=dq_ctx)["hitting_sets"][:3] if rel_failed else []
+                rlbl = _desc(root_id)["label"]
+                triggers.append(_attach_meta({
                     "kind": "BELT_CHURN", "severity": "high", "node_ids": chain,
                     "blast_count": max(len(chain) - 1, len(rel_assess)),
-                    "prompt": f"Stop stacking patches ({depth} chained revisions from {root_id[:12]}); test the shared premise instead.",
+                    "prompt": f"Stop stacking patches ({depth} chained revisions from {rlbl} [{root_id[:12]}]); test the shared premise instead.",
                     "evidence": {"chain_depth": depth, "hitting_sets": hs, "related_assessments": rel_assess},
-                })
+                }))
 
     # 2. HIGH_BLAST_UNVERIFIED: unverified proposition used as assumption by >=2 genuine assessments
     asm_to_assess: dict[str, set[str]] = {}
@@ -672,12 +664,13 @@ def generate_challenge_prompts(
     for aid, users in sorted(asm_to_assess.items()):
         nd = node_map.get(aid)
         if len(users) >= 2 and _prop_status(nd) not in _VERIFIED_STATUSES and not _is_formal_verified(nd):
-            triggers.append({
+            albl = _desc(aid)["label"]
+            triggers.append(_attach_meta({
                 "kind": "HIGH_BLAST_UNVERIFIED", "severity": "high", "node_ids": [aid] + sorted(users),
                 "blast_count": len(users),
-                "prompt": f"Unverified assumption {aid[:12]} supports {len(users)} assessments; run a direct falsification probe.",
+                "prompt": f"Unverified assumption {albl} ({aid[:12]}) supports {len(users)} assessments; run a direct falsification probe.",
                 "evidence": {"status": _prop_status(nd) or "unknown", "assessment_ids": sorted(users)},
-            })
+            }))
 
     # 3. SELECTION_OR_FRAGILE: failed selection_clean, LOO fragility, or unreplicated external claim
     for aid in assess_ids:
@@ -688,11 +681,12 @@ def generate_challenge_prompts(
         if not st_res.get("selection_clean") or st_res.get("fragile") is True or st_res.get("external_unreplicated"):
             tgts = sorted({e.dst for e in used_by_src.get(aid, ()) if e.role == "target"})
             ev_d = {"selection_clean": st_res.get("selection_clean"), "fragile": st_res.get("fragile"), "reasons": list(st_res.get("reasons") or [])}
-            triggers.append({
+            albl = _desc(aid)["label"]
+            triggers.append(_attach_meta({
                 "kind": "SELECTION_OR_FRAGILE", "severity": "high", "node_ids": [aid] + tgts, "blast_count": max(1, len(tgts)),
-                "prompt": f"Assessment {aid[:12]} failed eligibility/robustness ({','.join(st_res.get('reasons', [])[:3])}); do not promote as premise.",
+                "prompt": f"Assessment {albl} ({aid[:12]}) failed eligibility/robustness ({','.join(st_res.get('reasons', [])[:3])}); do not promote as premise.",
                 "evidence": ev_d,
-            })
+            }))
 
     # 4. CONFLICTED_REGIME: explicit CONFLICT or opposing SUPPORT vs REJECT assessments on same proposition
     prop_pos: dict[str, list[str]] = {}
@@ -701,12 +695,13 @@ def generate_challenge_prompts(
     for aid, dq in dq_cache.items():
         if dq["status"] == "CONFLICTED":
             emitted_conflict.add(aid)
-            triggers.append({
+            albl = _desc(aid)["label"]
+            triggers.append(_attach_meta({
                 "kind": "CONFLICTED_REGIME", "severity": "high", "node_ids": [aid] + dq["target_ids"],
                 "blast_count": max(1, len(dq["target_ids"])),
-                "prompt": f"Assessment {aid[:12]} is internally conflicted; isolate the differing scope/context keys.",
+                "prompt": f"Assessment {albl} ({aid[:12]}) is internally conflicted; isolate the differing scope/context keys.",
                 "evidence": {"diff_keys": [], "label": dq["label"]},
-            })
+            }))
         elif dq["outcome"] == "SUPPORT":
             for tid in dq["target_ids"]:
                 prop_pos.setdefault(tid, []).append(aid)
@@ -733,12 +728,13 @@ def generate_challenge_prompts(
         diff_keys = _scope_diff_keys(trusted_scopes)
         if has_untrusted:
             diff_keys = diff_keys + ["<untrusted_scope_omitted>"]
-        triggers.append({
+        plbl = _desc(pid)["label"]
+        triggers.append(_attach_meta({
             "kind": "CONFLICTED_REGIME", "severity": "high", "node_ids": [pid] + involved,
             "blast_count": len(involved),
-            "prompt": f"Proposition {pid[:12]} has opposing evidence; partition regime by {diff_keys or ['unrecorded_scope']}.",
+            "prompt": f"Proposition {plbl} ({pid[:12]}) has opposing evidence; partition regime by {diff_keys or ['unrecorded_scope']}.",
             "evidence": {"support_ids": prop_pos[pid], "reject_ids": prop_neg[pid], "diff_keys": diff_keys},
-        })
+        }))
 
     # 5. REOPEN_OR_EXTERNAL_DRIFT: REOPEN_CANDIDATE or external_drift nodes
     for nd in nodes:
@@ -748,12 +744,13 @@ def generate_challenge_prompts(
         if is_reopen or is_drift:
             down = sorted({e.src for e in used_by_dst.get(nd.id, ())} | set(children_derived.get(nd.id, ())))
             reason_lbl = "external_drift" if is_drift else "reopen_candidate"
-            triggers.append({
+            nlbl = _desc(nd.id)["label"]
+            triggers.append(_attach_meta({
                 "kind": "REOPEN_OR_EXTERNAL_DRIFT", "severity": "medium", "node_ids": [nd.id] + down,
                 "blast_count": len(down),
-                "prompt": f"Node {nd.id[:12]} flagged {reason_lbl}; re-evaluate {len(down)} downstream consumer(s).",
+                "prompt": f"Node {nlbl} ({nd.id[:12]}) flagged {reason_lbl}; re-evaluate {len(down)} downstream consumer(s).",
                 "evidence": {"reason": reason_lbl, "downstream_ids": down, "untrusted_data": _is_untrusted_node(nd)},
-            })
+            }))
 
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     triggers.sort(key=lambda t: (sev_rank.get(t["severity"], 9), -int(t["blast_count"]), t["kind"], t["node_ids"]))
