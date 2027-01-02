@@ -660,6 +660,7 @@ def _load_brief_cache(cfile: Path) -> tuple[dict[str, Any], bool]:
         "drift_sig": str(raw.get("drift_sig") or ""),
         "turn_count": int(raw.get("turn_count") or 0),
         "last_reflect_ts": float(raw.get("last_reflect_ts") or 0.0),
+        "last_graph_seq": int(raw.get("last_graph_seq") or 0),
     }, True
 
 
@@ -697,6 +698,16 @@ def _resolve_drift_hook() -> Callable[..., Any] | None:
     except Exception:
         fn = None
     return fn if callable(fn) else None
+
+
+def _find_local_graph_dir(root: Path) -> Path | None:
+    for s in ("context_graph", "graph"):
+        try:
+            if (root / ".rds" / s / "nodes.jsonl").is_file():
+                return root / ".rds" / s
+        except OSError:
+            continue
+    return None
 
 
 def _local_reflection_nudge(turn_count: int, elapsed_min: float, *, drift_signals: list[str] | None = None) -> str:
@@ -750,40 +761,28 @@ def build_brief(
 
     fresh = _status.scan_freshness(root, profile=prof, max_newer=4)
     if fresh.get("stale"):
-        art_lines = [
-            f"- `{a['path']}` ({a['mtime']}, {a['kind']})" + (f" — {a['headline']}" if a.get("headline") else "")
-            for a in (fresh.get("newer_artifacts") or [])[:4]
-        ]
-        hdr = (
-            f"[台账过期告警] {fresh['ref_ledger']} 落后 {fresh['ref_lag_hours']}h（先核更新一手产物，勿盲信旧摘要）"
-            if fresh.get("ref_ledger")
-            else "[台账过期告警] 存在更新的一手产物"
-        )
+        art_lines = [f"- `{a['path']}` ({a['mtime']}, {a['kind']})" + (f" — {a['headline']}" if a.get("headline") else "") for a in (fresh.get("newer_artifacts") or [])[:4]]
+        hdr = f"[台账过期告警] {fresh['ref_ledger']} 落后 {fresh['ref_lag_hours']}h（先核更新一手产物，勿盲信旧摘要）" if fresh.get("ref_ledger") else "[台账过期告警] 存在更新的一手产物"
         pre_sections.append(hdr + ("\n" + "\n".join(art_lines) if art_lines else ""))
 
-    tl_pack = _fr.build_timeline(root, profile=prof, hours=72, limit=4, include_artifacts=False)
-    tl_events = [e for e in (tl_pack.get("events") or []) if e.get("source") in ("external_frontier", "timeline")][:4]
-    fr_meta = tl_pack.get("frontier_freshness") or {}
-    dig_line = ""
-    dig_obj = _fs.read_json_safe(root / ".rds" / "timeline_digest_last.json")
-    if isinstance(dig_obj, dict) and (hl := str(((dig_obj.get("digest") or {}).get("headline") or "")).strip()):
-        dig_line = f"- [异步摘要 · {dig_obj.get('generated_at', '')}] {hl[:140]}"
-    tl_lines: list[str] = []
-    if tl_events or fr_meta.get("stale") or dig_line:
-        tl_lines = ([dig_line] if dig_line else []) + [
-            f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events
-        ]
-        if fr_meta.get("stale"):
-            tl_lines.append(
-                f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan \"<topic>\" --days 90`"
-            )
-        pre_sections.append("前沿时间线\n" + "\n".join(tl_lines))
-
-    has_beliefs, has_notebook = (root / "BELIEFS.md").is_file(), (root / "NOTEBOOK.md").is_file()
-    nb = _first_lines((root / "BELIEFS.md") if has_beliefs else (root / "NOTEBOOK.md"), max_lines=6, max_chars=360)
-    nb_secondary = _first_lines(root / "NOTEBOOK.md", max_lines=4, max_chars=240) if (has_beliefs and has_notebook) else ""
-    if nb:
-        pre_sections.append(f"{str(prof.get('notebook_label') or 'BELIEFS / NOTEBOOK')}\n{nb}")
+    local_gdir = _find_local_graph_dir(root)
+    tl_lines, nb, nb_secondary = [], "", ""
+    if local_gdir is None:
+        tl_pack = _fr.build_timeline(root, profile=prof, hours=72, limit=4, include_artifacts=False)
+        tl_events = [e for e in (tl_pack.get("events") or []) if e.get("source") in ("external_frontier", "timeline")][:4]
+        fr_meta = tl_pack.get("frontier_freshness") or {}
+        dig_obj = _fs.read_json_safe(root / ".rds" / "timeline_digest_last.json")
+        dig_line = f"- [异步摘要 · {dig_obj.get('generated_at', '')}] {hl[:140]}" if (isinstance(dig_obj, dict) and (hl := str(((dig_obj.get("digest") or {}).get("headline") or "")).strip())) else ""
+        if tl_events or fr_meta.get("stale") or dig_line:
+            tl_lines = ([dig_line] if dig_line else []) + [f"- [{e['ts'][:10]} · {e['track']}] {e['summary'][:140]}" for e in tl_events]
+            if fr_meta.get("stale"):
+                tl_lines.append(f"- [STALE_FRONTIER] 外界前沿时间线已 {fr_meta['age_days']} 天未扫描，大改或立项前先跑 `rds frontier scan \"<topic>\" --days 90`")
+            pre_sections.append("前沿时间线\n" + "\n".join(tl_lines))
+        has_beliefs, has_notebook = (root / "BELIEFS.md").is_file(), (root / "NOTEBOOK.md").is_file()
+        nb = _first_lines((root / "BELIEFS.md") if has_beliefs else (root / "NOTEBOOK.md"), max_lines=6, max_chars=360)
+        nb_secondary = _first_lines(root / "NOTEBOOK.md", max_lines=4, max_chars=240) if (has_beliefs and has_notebook) else ""
+        if nb:
+            pre_sections.append(f"{str(prof.get('notebook_label') or 'BELIEFS / NOTEBOOK')}\n{nb}")
 
     fresh_sig = str(fresh.get("summary_line") or "")
     nb_primary_sig = hashlib.sha256(nb.encode("utf-8")).hexdigest()[:12] if nb else ""
@@ -877,13 +876,22 @@ def build_brief(
                 if rline and _delta_total(rline) <= DELTA_MAX_CHARS:
                     delta_parts.append(rline)
                     next_turns, next_reflect_ts = 0, now_t
+        next_graph_seq = int(prev.get("last_graph_seq") or 0)
+        if local_gdir is not None:
+            from rds.memory import ctx_labels as _clb
+            cur_gseq, g_lines = _clb.build_graph_delta_lines(local_gdir, next_graph_seq, limit=3)
+            for gl in g_lines:
+                clipped = _clip_delta_line("", gl, min(200, _rem()))
+                if clipped and _delta_total(clipped) <= DELTA_MAX_CHARS:
+                    delta_parts.append(clipped)
+            next_graph_seq = max(next_graph_seq, cur_gseq)
         if cfile is not None:
             _fs.atomic_write_json(cfile, {
                 "cache_version": _CACHE_VERSION, "seen_anchors": _merge_seen(prev_seen, emitted_ids),
                 "last_prompt_sig": p_sig, "fresh_sig": next_fresh_sig, "nb_sig": next_nb_sig,
                 "nb_primary_sig": next_nb_primary_sig, "nb_sec_sig": next_nb_sec_sig,
                 "tl_sig": next_tl_sig, "drift_sig": next_drift_sig,
-                "turn_count": next_turns, "last_reflect_ts": next_reflect_ts,
+                "turn_count": next_turns, "last_reflect_ts": next_reflect_ts, "last_graph_seq": next_graph_seq,
             })
         return "" if not delta_parts else (delta_hdr + "\n" + "\n".join(delta_parts))
 
@@ -908,14 +916,19 @@ def build_brief(
     body = "\n\n".join(s for s in final_sections if s.strip())
     if len(body) > body_budget:
         body = body[: body_budget - 1].rstrip() + "…"
+    init_gseq = 0
+    if local_gdir is not None:
+        from rds.memory import ctx_labels as _clb
+        init_gseq, _ = _clb.build_graph_delta_lines(local_gdir, 10**12, limit=1)
     if cfile is not None:
         _fs.atomic_write_json(cfile, {
             "cache_version": _CACHE_VERSION, "seen_anchors": _merge_seen(prev_seen, emitted_ids),
             "last_prompt_sig": p_sig, "fresh_sig": fresh_sig, "nb_sig": nb_sig,
             "nb_primary_sig": nb_primary_sig, "nb_sec_sig": nb_sec_sig,
             "tl_sig": tl_sig, "drift_sig": drift_sig, "turn_count": 1, "last_reflect_ts": now_t,
+            "last_graph_seq": init_gseq,
         })
-    return f"{title}\n\n{body}"
+    return "" if (local_gdir is not None and not body.strip()) else f"{title}\n\n{body}"
 
 
 def build(cwd: Path, prompt: str = "", **kw: Any) -> str:

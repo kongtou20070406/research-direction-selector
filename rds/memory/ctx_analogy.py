@@ -2,11 +2,12 @@
 
 Pure Python stdlib derived lens (`rds.memory -> {rds.memory, rds.kernel}` DAG only):
 - `resolve_graph_dirs(...)`: canonical cross-project & local graph root discovery (`#369`/`#370`).
-- `extract_structural_signature(text, payload=None)`: per-field, clause-scoped EN/ZH obstruction families.
-- `find_cross_domain_analogies(graph, query, ...)`: O(1)-cached (file-only, snapshot-validated) retrieval with
-  BFS `exclude_project` set propagation, strict Duhem-Quine assumption diffs, and transitive untrusted redaction.
-- `ingest_math_tool_catalog(graph, catalog_json_path)`: idempotent batched 0-LLM importer rejecting non-finite
-  JSON / excessive nesting and preserving entry trust metadata with lossless UTF-8 blob round-trips.
+- `extract_structural_signature(text, payload=None)`: re-exported from leaf `rds.memory.ctx_sig`.
+- `find_cross_domain_analogies(graph, query, ...)`: zero-cache SQL-indexed fast path over
+  `node_families` + `node_meta` + composite edge indexes (auto-falling back cleanly on pre-index
+  read-only DBs), preserving BFS `exclude_project`, strict Duhem-Quine diffs, and transitive redaction.
+- `ingest_math_tool_catalog(graph, catalog_json_path)`: idempotent batched 0-LLM importer rejecting
+  non-finite JSON / excessive nesting and preserving entry trust metadata with lossless blob parity.
 """
 
 from __future__ import annotations
@@ -19,131 +20,37 @@ sys.dont_write_bytecode = True
 
 from rds.memory import ctx_graph as _cg  # noqa: E402
 from rds.memory import ctx_lenses as _cl  # noqa: E402
+from rds.memory import ctx_sig as _sig  # noqa: E402
 
-_CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[,;.\n，；。]|\b(?:but|however|yet|although|though|whereas|instead)\b|但是|然而|而是|不过|但|却)",
-    re.IGNORECASE,
-)
-_EN_WORD_RE = re.compile(r"[a-z0-9_'-]+")
-_NEG_WORDS_EN = frozenset({"not", "non", "no", "never", "without"})
-_NEG_ZH_RE = re.compile(r"(?:并非|不是|没有|非|无|不)[^\n]{0,4}$")
-_TOKEN_RE = re.compile(r"[a-z][a-z0-9_]{2,}|[\u4e00-\u9fff]{2,4}")
+extract_structural_signature = _sig.extract_structural_signature
+
 _ASM_WS_RE = re.compile(r"\s+")
-_STOP = frozenset({
-    "the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "has", "have", "had", "into", "when",
-    "where", "which", "while", "what", "how", "why", "use", "used", "using", "via", "not", "non", "but", "can", "may",
-    "will", "would", "all", "any", "one", "two", "new", "more", "than", "then", "also", "only", "over", "under",
-    "across", "between", "within", "without", "after", "before", "about", "such", "some", "each", "both", "same",
-    "does", "did", "been", "being", "its", "their", "our", "your", "node", "edge", "data", "true", "false", "none",
-    "null", "kind", "text",
-})
-_SKIP_KINDS, _SKIP_TAGS = frozenset({"session", "quarantine", "raw", "blob", "programme", "activity"}), frozenset({"legacy_md_archived", "quarantine", "raw"})
 _OP_PRIO = {
     "math_tool": 1.6, "pivot": 1.4, "primitive": 1.4, "operator": 1.4, "lemma": 1.4, "theorem": 1.4,
     "lean_obligation": 1.3, "proposition": 1.2, "claim": 1.0, "trace": 0.9, "assessment": 0.8,
     "assumption": 0.7, "dead_end": 0.4, "run_artifact": 0.3, "note": 0.3,
 }
 _SAFE_KINDS = frozenset(_OP_PRIO) | frozenset({"external_claim"})
-_PAYLOAD_TEXT_KEYS = (
-    "title", "name", "text", "statement", "obstruction", "operation", "input", "input_condition", "operator",
-    "guarantees", "output", "limits", "boundary", "why_stop_patching", "exact_cause", "pivot_type",
-    "reentry_boundary", "example",
-)
-_PAYLOAD_LIST_KEYS = ("aliases", "steps", "assumptions")
-_FAMILY_TERMS: dict[str, tuple[str, ...]] = {
-    "state_decay_or_collapse": (
-        "vanishing", "state decay", "decay", "collapse", "damping", "damped", "saturation", "saturate", "signal loss",
-        "forgetting", "attenuation", "gate collapse", "retention collapse", "shrink to zero", "vanish", "fade", "λ_t",
-        "衰减", "坍缩", "塌缩", "阻尼", "饱和", "信号丢失", "遗忘", "归零", "关门坍缩", "梯度消失", "门控趋零", "趋零",
-    ),
-    "observation_blind_spot": (
-        "nullspace", "null space", "unobservable", "confounding", "confounder", "confounded", "aliasing", "aliased",
-        "partial observability", "partially observable", "hidden state", "blind spot", "unidentifiable", "kernel of",
-        "latent ambiguity", "indistinguishable", "零空间", "核空间", "不可观", "混杂", "混淆", "混叠", "局部可观",
-        "部分可观", "盲区", "不可辨识", "隐状态", "无法区分",
-    ),
-    "irreversible_compression": (
-        "quantization", "quantize", "quantized", "precision loss", "truncation", "truncate", "truncated",
-        "dynamic range", "clipping", "underflow", "overflow", "rounding error", "lossy", "rank collapse",
-        "information bottleneck", "bitwidth", "low-rank", "low rank", "量化", "精度损失", "截断", "动态范围", "裁剪",
-        "下溢", "上溢", "舍入误差", "有损压缩", "秩坍缩", "信息瓶颈", "低秩",
-    ),
-    "boundary_or_cache_bypass": (
-        "cache residency", "warm cache", "l2 cache", "cache", "residency", "fast path", "shortcut", "leakage",
-        "data leak", "leak", "lower bound", "cold memory", "bypass", "unmodeled", "overlap", "sram", "缓存", "驻留",
-        "捷径", "泄漏", "泄露", "下界", "冷内存", "绕过", "未建模", "快路径", "偷看", "重叠", "越界",
-    ),
-    "non_atomic_state_drift": (
-        "non-atomic", "non_atomic", "race condition", "data race", "crash recovery", "crash", "double-apply",
-        "double apply", "overwrite", "idempotency", "idempotent", "calibration drift", "drift", "stale state",
-        "stale", "replay mismatch", "partial write", "corruption", "out of sync", "非原子", "原子性", "竞态",
-        "崩溃恢复", "崩溃", "重复写入", "覆写", "幂等", "校准漂移", "漂移", "陈旧状态", "过期状态", "回放不一致",
-        "部分写入", "损坏", "失步",
-    ),
-    "patch_churn_fixed_core": (
-        "patch churn", "repeated patch", "local patch", "stacking patch", "overfitting", "overfit", "narrowing scope",
-        "auxiliary hypothesis", "ad hoc", "ad-hoc", "degenerating", "no new gain", "regression loop", "补丁堆积",
-        "重复补丁", "局部补丁", "叠补丁", "过拟合", "缩小口径", "辅助假设", "退化", "打补丁", "修补", "无新增益",
-    ),
-    "correlated_pseudoreplication": (
-        "non-iid", "non_iid", "pseudoreplication", "pseudoreplicate", "shared batch", "batch effect",
-        "technical repeat", "biological repeat", "correlated", "correlation", "autocorrelation",
-        "effective sample size", "leave-one-out", "single-point fragility", "fragile", "伪重复", "非独立", "同批",
-        "批次效应", "技术重复", "生物重复", "相关性", "自相关", "有效样本量", "单点脆弱", "留一", "脆弱", "聚类",
-    ),
-    "spectral_or_operator_coupling": (
-        "orthogonal projection", "orthogonal", "projection", "contraction", "fixed point", "fixed-point", "lipschitz",
-        "duality", "quotient", "spectral", "eigenvalue", "singular value", "jacobian", "resolvent", "semigroup",
-        "subspace", "isometry", "lattice", "dual", "residual", "正交投影", "正交", "投影", "压缩映射", "不动点",
-        "李普希茨", "对偶", "商空间", "特征值", "奇异值", "雅可比", "子空间", "范数", "等距", "格点", "残差", "谱",
-    ),
-}
-_FAMILY_PATS = {
-    f: re.compile("|".join((r"\b" + re.escape(t) + r"\b") if re.fullmatch(r"[a-z0-9 _-]+", t) else re.escape(t)
-                           for t in sorted(ts, key=len, reverse=True)), re.IGNORECASE)
-    for f, ts in _FAMILY_TERMS.items()
-}
-_FAST_KWS = {f: tuple(t.lower() for t in ts) for f, ts in _FAMILY_TERMS.items()}
 _TRUST_TAGS = ("external_link", "external_drift")
-_GRAPH_CACHE: dict[tuple[Any, ...], tuple[dict[str, _cg.Node], dict[str, list[str]], dict[str, list[str]], list[tuple[Any, ...]]]] = {}
-
-
-def _as_str_list(val: Any) -> list[str]:
-    if isinstance(val, str): return [s] if (s := val.strip()) else []
-    if isinstance(val, (list, tuple, set)): return [str(x).strip() for x in val if str(x).strip()]
-    return []
 
 
 def _payload(node: _cg.Node | None) -> dict[str, Any]:
     return node.payload if (node is not None and isinstance(node.payload, dict)) else {}
 
 
-def _is_negated_in_clause(low_clause: str, start: int) -> bool:
-    prefix = low_clause[:start]
-    if _NEG_ZH_RE.search(prefix): return True
-    return any(w in _NEG_WORDS_EN for w in _EN_WORD_RE.findall(prefix))
+def _norm_project(name: Any) -> str:
+    return str(name or "").strip().casefold()
 
 
-def _compact_tokens(text: str) -> list[str]:
-    out: set[str] = set()
-    for tok in _TOKEN_RE.findall(text.lower()):
-        if tok in _STOP or len(tok) < 2: continue
-        if len(tok) >= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", tok):
-            out.update(tok[i:i + 2] for i in range(len(tok) - 1))
-        else: out.add(tok)
-    return sorted(out)
+def _norm_asm(text: str) -> str:
+    # Preserve comparison operators (<, >, <=, >=, !=, ==), signs, and negation cues verbatim.
+    s = _ASM_WS_RE.sub(" ", str(text or "").casefold()).strip()
+    return _ASM_WS_RE.sub(" ", s.strip(" .;:，；。")).strip()
 
 
-def _payload_fields(p: dict[str, Any] | None) -> list[str]:
-    if not isinstance(p, dict): return []
-    fields = [v.strip() for k in _PAYLOAD_TEXT_KEYS if isinstance(v := p.get(k), str) and v.strip()]
-    for lk in _PAYLOAD_LIST_KEYS:
-        if isinstance(p.get(lk), (list, tuple)): fields.extend(_as_str_list(p[lk]))
-    return fields
-
-
-def _payload_text(p: dict[str, Any] | None) -> str:
-    return " ".join(_payload_fields(p))
+def _asm_covered(src_asm: str, cur_norms: set[str]) -> bool:
+    sn = _norm_asm(src_asm)
+    return bool(sn) and (sn in cur_norms)
 
 
 def resolve_graph_dirs(
@@ -172,36 +79,6 @@ def resolve_graph_dirs(
     return out
 
 
-def _scan_field_families(field: str, family_hits: dict[str, list[str]], seen_by_fam: dict[str, set[str]], only_fams: set[str] | None = None) -> None:
-    low_field = field.lower()
-    active = [(f, p) for f, p in _FAMILY_PATS.items() if (only_fams is None or f in only_fams) and any(kw in low_field for kw in _FAST_KWS[f])]
-    if not active: return
-    for clause in _CLAUSE_SPLIT_RE.split(low_field):
-        c_low = clause.strip()
-        if not c_low: continue
-        for fam, pat in active:
-            seen_s = seen_by_fam.setdefault(fam, set())
-            for m in pat.finditer(c_low):
-                if _is_negated_in_clause(c_low, m.start()): continue
-                if (term := m.group(0).strip()) and term not in seen_s:
-                    seen_s.add(term)
-                    family_hits.setdefault(fam, []).append(term)
-
-
-def extract_structural_signature(text: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Extract canonical domain-agnostic obstruction/operator families per field & clause."""
-    fields = ([t] if (t := str(text or "").strip()) else []) + _payload_fields(payload)
-    family_hits: dict[str, list[str]] = {}
-    seen_by_fam: dict[str, set[str]] = {f: set() for f in _FAMILY_PATS}
-    for fld in fields:
-        _scan_field_families(fld, family_hits, seen_by_fam)
-    return {"families": sorted(family_hits), "family_hits": family_hits, "tokens": _compact_tokens(" ".join(fields))[:64]}
-
-
-def _norm_project(name: Any) -> str:
-    return str(name or "").strip().casefold()
-
-
 def _infer_node_projects(node: _cg.Node) -> set[str]:
     p, out = _payload(node), set()
     for k in ("project", "repo"):
@@ -217,50 +94,28 @@ def _infer_node_projects(node: _cg.Node) -> set[str]:
     return out
 
 
-def _build_project_map(nodes: Sequence[_cg.Node], edges: Sequence[_cg.Edge]) -> dict[str, set[str]]:
-    proj_sets = {n.id: _infer_node_projects(n) for n in nodes}
-    gen_kids: dict[str, list[str]] = {}
-    for e in edges:
-        if e.kind == "generated": gen_kids.setdefault(e.src, []).append(e.dst)
-    queue: collections.deque[str] = collections.deque(nid for nid, ps in proj_sets.items() if ps)
-    while queue:
-        src = queue.popleft()
-        for dst in gen_kids.get(src, ()):
-            d_ps = proj_sets.setdefault(dst, set())
-            d_norm = {_norm_project(x) for x in d_ps}
-            added = [sp for sp in proj_sets[src] if (sp_n := _norm_project(sp)) and sp_n not in d_norm]
-            if added:
-                d_ps.update(added)
-                queue.append(dst)
-    return proj_sets
-
-
-def _norm_asm(text: str) -> str:
-    # Preserve comparison operators (<, >, <=, >=, !=, ==), signs, and negation cues verbatim.
-    s = _ASM_WS_RE.sub(" ", str(text or "").casefold()).strip()
-    return _ASM_WS_RE.sub(" ", s.strip(" .;:，；。")).strip()
-
-
-def _asm_covered(src_asm: str, cur_norms: set[str]) -> bool:
-    sn = _norm_asm(src_asm)
-    return bool(sn) and (sn in cur_norms)
+def _meta_prio(kind: str, status: str, tags: Sequence[str] | set[str]) -> tuple[str, float]:
+    tag_set = tags if isinstance(tags, set) else set(tags)
+    k = kind.lower()
+    for t in ("math_tool", "pivot", "primitive", "operator", "lemma", "theorem"):
+        if t in tag_set or k == t: return t, _OP_PRIO[t]
+    st = status.lower()
+    if k == "proposition" and st in _cl._VERIFIED_STATUSES: return k, 1.4
+    if k == "assessment" and st in _cl._VERIFIED_STATUSES: return k, 1.1
+    return k or "node", _OP_PRIO.get(k, 0.5)
 
 
 def _node_prio(node: _cg.Node) -> tuple[str, float]:
-    p, tags = _payload(node), set(node.tags)
+    p = _payload(node)
     kind = str(p.get("kind") or node.attrs.get("kind") or "").lower()
-    for t in ("math_tool", "pivot", "primitive", "operator", "lemma", "theorem"):
-        if t in tags or kind == t: return t, _OP_PRIO[t]
-    st = str(p.get("status") or node.attrs.get("status") or "").lower()
-    if kind == "proposition" and st in _cl._VERIFIED_STATUSES: return kind, 1.4
-    if kind == "assessment" and st in _cl._VERIFIED_STATUSES: return kind, 1.1
-    return kind or "node", _OP_PRIO.get(kind, 0.5)
+    status = str(p.get("status") or node.attrs.get("status") or "").lower()
+    return _meta_prio(kind, status, node.tags)
 
 
 def _op_text(node: _cg.Node, *, untrusted: bool) -> str:
     if untrusted: return _cl._safe_node_summary(node, untrusted=True)
     p = _payload(node)
-    if steps := _as_str_list(p.get("steps")): return " | ".join(steps)[:240]
+    if steps := _sig.as_str_list(p.get("steps")): return " | ".join(steps)[:240]
     for k in ("operator", "statement", "text", "guarantees", "output", "operation", "exact_cause"):
         if isinstance(v := p.get(k), str) and v.strip(): return v.strip()[:240]
     return (node.logical_id or node.id[:12])[:120]
@@ -274,75 +129,254 @@ def _probe_hint(unverified: Sequence[str], limits: str, shared: Sequence[str], *
     return "Run a minimal counterfactual probe comparing baseline vs transferred operator."
 
 
-def _is_untrusted_effective(
-    graph: _cg.ContextGraph, nid: str, node_map: dict[str, _cg.Node], upstream_map: dict[str, list[str]],
-    *, snapshot: str | dict[str, Any] | None, rep_cache: dict[str, bool],
-) -> bool:
-    return _cl._is_untrusted_node(node_map.get(nid)) or _cl._has_unreplicated_external_ancestor(
-        graph, nid, node_map, upstream_map, snapshot=snapshot, rep_cache=rep_cache
-    )
-
-
-def _source_assumptions(
-    graph: _cg.ContextGraph, node: _cg.Node, asm_edges: Sequence[str], node_map: dict[str, _cg.Node],
-    upstream_map: dict[str, list[str]], *, snapshot: str | dict[str, Any] | None,
-    rep_cache: dict[str, bool], untrusted: bool,
-) -> tuple[list[str], str, bool]:
-    if untrusted: return [_cl._safe_node_summary(node, untrusted=True)], "", True
-    p, raw, has_untrusted_asm = _payload(node), [], False
-    for aid in asm_edges:
-        a_nd = node_map.get(aid)
-        if a_nd is None:
-            raw.append(aid[:24])
-        elif _is_untrusted_effective(graph, aid, node_map, upstream_map, snapshot=snapshot, rep_cache=rep_cache):
-            has_untrusted_asm = True
-            raw.append(_cl._safe_node_summary(a_nd, untrusted=True))
-        elif (lbl := str(_payload(a_nd).get("text") or _payload(a_nd).get("statement") or a_nd.logical_id or a_nd.id[:16]).strip()):
-            raw.append(lbl[:160])
-    raw.extend(x[:160] for x in _as_str_list(p.get("assumptions")))
-    for k in ("input_condition", "input"):
-        if isinstance(v := p.get(k), str) and v.strip(): raw.append(v.strip()[:160])
-    return list(dict.fromkeys(x for x in raw if x)), str(p.get("limits") or p.get("boundary") or "").strip()[:180], has_untrusted_asm
-
-
-def _is_excluded(node: _cg.Node, proj_set: set[str], excl_norm: str) -> bool:
+def _is_excluded(lid: str, tags: Sequence[str] | set[str], proj_set: set[str], excl_norm: str) -> bool:
     if not excl_norm: return False
     for proj in proj_set:
         pn = _norm_project(proj)
         if pn and (pn == excl_norm or pn.startswith(excl_norm + "/") or excl_norm in pn.split("/")): return True
-    lid = (node.logical_id or "").casefold()
-    if lid.startswith(f"{excl_norm}:") or f":{excl_norm}:" in lid: return True
-    return any(t.casefold() in (excl_norm, f"proj:{excl_norm}", f"project:{excl_norm}") for t in node.tags)
+    lid_l = (lid or "").casefold()
+    if lid_l.startswith(f"{excl_norm}:") or f":{excl_norm}:" in lid_l: return True
+    return any(t.casefold() in (excl_norm, f"proj:{excl_norm}", f"project:{excl_norm}") for t in tags)
 
 
-def _validated_cache_key(graph: _cg.ContextGraph, snapshot: str | dict[str, Any] | None) -> tuple[Any, ...] | None:
-    cut = graph._snapshot_cut(snapshot) if hasattr(graph, "_snapshot_cut") else (None, None)
-    if getattr(graph, "_batch_depth", 0) > 0 or getattr(graph, "_batch_conn", None) is not None: return None
-    sq = getattr(graph, "sqlite_path", None)
-    if sq is None or not hasattr(graph, "_conn_ctx") or not Path(sq).is_file(): return None
-    try:
-        with graph._conn_ctx() as conn:
-            if not any(r[1] == "main" and str(r[2] or "").strip() for r in conn.execute("PRAGMA database_list").fetchall()): return None
-            dv = conn.execute("PRAGMA data_version").fetchone()[0]
-            n_stat = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM nodes").fetchone()
-            e_stat = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM edges").fetchone()
-    except Exception: return None
-    root = Path(graph.root).resolve()
-    f_sig = []
-    for name in ("graph.sqlite", "graph.sqlite-wal", "nodes.jsonl", "edges.jsonl"):
-        try:
-            st = (root / name).stat()
-            f_sig.append((st.st_mtime_ns, st.st_size))
-        except OSError: f_sig.append((0, 0))
-    snap_k = ("none", None, cut) if snapshot is None else (("dict", str(snapshot.get("snapshot_id") or ""), cut) if isinstance(snapshot, dict) else ("id", str(snapshot), cut))
-    return (str(Path(sq).resolve()).casefold(), snap_k, int(dv), tuple(n_stat), tuple(e_stat), tuple(f_sig))
+def _format_analogy_item(
+    nid: str, lid: str, k_lbl: str, sc: float, tok_hits: int, shared_fams: list[str], proj_set: set[str],
+    nd: _cg.Node, untrusted: bool, src_asms: list[str], limits: str, bad_asm: bool, cur_norms: set[str],
+) -> dict[str, Any]:
+    if untrusted:
+        safe_lbl = _cl._safe_node_summary(nd, untrusted=True)
+        return {
+            "node_id": nid, "logical_id": f"untrusted:{nid[:16]}",
+            "kind": k_lbl if k_lbl in _SAFE_KINDS else "external_claim", "title": safe_lbl,
+            "source_project": "untrusted_external", "score": sc, "token_hits": tok_hits,
+            "shared_obstructions": shared_fams, "transferable_operator": safe_lbl,
+            "source_assumptions": [safe_lbl], "unverified_in_current": [safe_lbl], "limits": [],
+            "falsification_probe_hint": _probe_hint((), "", shared_fams, untrusted=True),
+            "untrusted_data": True, "external_claim": True,
+        }
+    p = _payload(nd)
+    proj_str = ", ".join(sorted(proj_set)) if proj_set else "unknown"
+    title = str(p.get("title") or p.get("name") or p.get("text") or p.get("statement") or lid)[:120]
+    unverified = [a for a in src_asms if not _asm_covered(a, cur_norms)]
+    safe_unv = [a for a in unverified if not a.startswith("UNTRUSTED_EXTERNAL_DATA(")]
+    return {
+        "node_id": nid, "logical_id": lid, "kind": k_lbl, "title": title, "source_project": proj_str,
+        "score": sc, "token_hits": tok_hits, "shared_obstructions": shared_fams,
+        "transferable_operator": _op_text(nd, untrusted=False), "source_assumptions": src_asms,
+        "unverified_in_current": unverified, "limits": limits,
+        "falsification_probe_hint": _probe_hint(safe_unv, limits, shared_fams, untrusted=(bad_asm and not safe_unv)),
+        "untrusted_data": False,
+    }
 
 
-def _load_index(
-    graph: _cg.ContextGraph, snapshot: str | dict[str, Any] | None,
-) -> tuple[dict[str, _cg.Node], dict[str, list[str]], dict[str, list[str]], list[tuple[Any, ...]]]:
-    ck = _validated_cache_key(graph, snapshot)
-    if ck is not None and (hit := _GRAPH_CACHE.get(ck)) is not None: return hit
+def _sql_project_sets(
+    conn: Any, graph: _cg.ContextGraph, start_id: str, node_cache: dict[str, _cg.Node],
+    n_cut: int | None, e_cut: int | None,
+) -> set[str]:
+    e_sql = "SELECT src FROM edges WHERE dst = ? AND kind = 'generated'" + (" AND seq <= ?" if e_cut is not None else "")
+    seen, stack, out = {start_id}, [start_id], set()
+    missing_batch: list[str] = []
+    while stack or missing_batch:
+        if missing_batch:
+            fetched = graph.get_nodes_by_ids(missing_batch)
+            node_cache.update(fetched)
+            missing_batch.clear()
+        if not stack: break
+        cur = stack.pop()
+        if (nd := node_cache.get(cur)) is not None:
+            out.update(_infer_node_projects(nd))
+        params = (cur, e_cut) if e_cut is not None else (cur,)
+        for (src_id,) in conn.execute(e_sql, params):
+            if src_id not in seen:
+                seen.add(src_id)
+                stack.append(src_id)
+                if src_id not in node_cache: missing_batch.append(src_id)
+    return out
+
+
+def _sql_untrusted_effective(
+    conn: Any, graph: _cg.ContextGraph, start_id: str, node_cache: dict[str, _cg.Node],
+    n_cut: int | None, e_cut: int | None, snapshot: str | dict[str, Any] | None, rep_cache: dict[str, bool],
+) -> bool:
+    if (st_nd := node_cache.get(start_id)) is None:
+        node_cache.update(graph.get_nodes_by_ids([start_id]))
+        st_nd = node_cache.get(start_id)
+    if _cl._is_untrusted_node(st_nd): return True
+    src_sql = "SELECT dst FROM edges WHERE src = ? AND (kind = 'derived_from' OR (kind = 'used' AND role != 'target'))" + (" AND seq <= ?" if e_cut is not None else "")
+    gen_sql = "SELECT src FROM edges WHERE dst = ? AND kind = 'generated'" + (" AND seq <= ?" if e_cut is not None else "")
+    seen, stack = {start_id}, [start_id]
+    while stack:
+        cur = stack.pop()
+        p_cur = (cur, e_cut) if e_cut is not None else (cur,)
+        nbrs = [r[0] for r in conn.execute(src_sql, p_cur)] + [r[0] for r in conn.execute(gen_sql, p_cur)]
+        to_fetch = [nb for nb in nbrs if nb not in seen and nb not in node_cache]
+        if to_fetch: node_cache.update(graph.get_nodes_by_ids(to_fetch))
+        for nb in nbrs:
+            if nb in seen: continue
+            seen.add(nb)
+            nd = node_cache.get(nb)
+            if _cl._is_untrusted_node(nd):
+                if nb not in rep_cache:
+                    rep_cache[nb] = bool(_cs_has_rep(graph, nb, snapshot))
+                if not rep_cache[nb]: return True
+                continue
+            stack.append(nb)
+    return False
+
+
+def _cs_has_rep(graph: _cg.ContextGraph, ext_id: str, snapshot: str | dict[str, Any] | None) -> bool:
+    from rds.memory import ctx_stats as _cs
+    return bool(_cs._has_local_replication(graph, ext_id, snapshot=snapshot))
+
+
+def _sql_extract_assumptions(
+    conn: Any, graph: _cg.ContextGraph, nd: _cg.Node, node_cache: dict[str, _cg.Node],
+    n_cut: int | None, e_cut: int | None, snapshot: str | dict[str, Any] | None, rep_cache: dict[str, bool],
+) -> tuple[list[str], str, bool]:
+    e_sql = "SELECT dst FROM edges WHERE src = ? AND kind = 'used' AND role = 'assumption'" + (" AND seq <= ?" if e_cut is not None else "")
+    asm_ids = [r[0] for r in conn.execute(e_sql, (nd.id, e_cut) if e_cut is not None else (nd.id,))]
+    missing = [aid for aid in asm_ids if aid not in node_cache]
+    if missing: node_cache.update(graph.get_nodes_by_ids(missing))
+    p, raw, bad_asm = _payload(nd), [], False
+    for aid in asm_ids:
+        a_nd = node_cache.get(aid)
+        if a_nd is None: raw.append(aid[:24])
+        elif _sql_untrusted_effective(conn, graph, aid, node_cache, n_cut, e_cut, snapshot, rep_cache):
+            bad_asm = True
+            raw.append(_cl._safe_node_summary(a_nd, untrusted=True))
+        elif (lbl := str(_payload(a_nd).get("text") or _payload(a_nd).get("statement") or a_nd.logical_id or a_nd.id[:16]).strip()):
+            raw.append(lbl[:160])
+    raw.extend(x[:160] for x in _sig.as_str_list(p.get("assumptions")))
+    for k in ("input_condition", "input"):
+        if isinstance(v := p.get(k), str) and v.strip(): raw.append(v.strip()[:160])
+    return list(dict.fromkeys(x for x in raw if x)), str(p.get("limits") or p.get("boundary") or "").strip()[:180], bad_asm
+
+
+def _find_indexed(
+    graph: _cg.ContextGraph, query: str, q_fams: set[str], q_tok_list: tuple[str, ...],
+    excl_norm: str, cur_norms: set[str], eff_limit: int, snapshot: str | dict[str, Any] | None,
+    n_cut: int | None, e_cut: int | None, t0: float,
+) -> dict[str, Any]:
+    with graph._conn_ctx() as conn:
+        cand_fams: dict[str, set[str]] = {}
+        if q_fams:
+            ph = ",".join("?" * len(q_fams))
+            sql = f"SELECT nf.node_id, nf.family FROM node_families nf WHERE nf.family IN ({ph})" + (" AND nf.seq <= ?" if n_cut is not None else "")
+            params = (*sorted(q_fams), n_cut) if n_cut is not None else tuple(sorted(q_fams))
+            for nid, fam in conn.execute(sql, params):
+                cand_fams.setdefault(str(nid), set()).add(str(fam))
+        # Pull FTS5 token candidates when no family matched or when query tokens may supply non-family matches.
+        if q_tok_list and (not cand_fams or len(cand_fams) < eff_limit * 5) and getattr(graph, "_has_fts5", False):
+            fts_q = " OR ".join(f'"{t}"' for t in q_tok_list[:8] if t.isalnum() or "_" in t)
+            if fts_q:
+                try:
+                    n_filt = " AND n.seq <= ?" if n_cut is not None else ""
+                    fsql = f"SELECT n.id FROM nodes_fts f JOIN nodes n ON n.seq = f.rowid WHERE nodes_fts MATCH ?{n_filt} LIMIT 250"
+                    for (nid,) in conn.execute(fsql, (fts_q, n_cut) if n_cut is not None else (fts_q,)):
+                        cand_fams.setdefault(str(nid), set())
+                except Exception: pass
+        if not cand_fams or eff_limit == 0:
+            return {"query": query, "exclude_project": excl_norm, "query_families": sorted(q_fams),
+                    "analogies": [], "candidates_scanned": 0, "indexed": True, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+        # Fetch compact node_meta rows in chunks (zero raw_json deserialization!).
+        cand_ids = list(cand_fams)
+        meta_rows: list[tuple[Any, ...]] = []
+        for i in range(0, len(cand_ids), 450):
+            chunk = cand_ids[i:i + 450]
+            ph = ",".join("?" * len(chunk))
+            msql = f"SELECT id, seq, logical_id, kind, status, project, untrusted, title, tags_csv FROM node_meta WHERE id IN ({ph})"
+            meta_rows.extend(conn.execute(msql, chunk).fetchall())
+        # Pre-filter superseded math_tool versions & direct excluded-project matches using indexed columns.
+        latest_tool_seq: dict[str, int] = {}
+        pre_cands: list[tuple[float, float, str, str, list[str], int, str]] = []
+        tool_lids = sorted({str(r[2]) for r in meta_rows if str(r[3]).lower() == "math_tool" and str(r[2])})
+        for i in range(0, len(tool_lids), 450):
+            chunk = tool_lids[i:i + 450]
+            ph = ",".join("?" * len(chunk))
+            lsql = f"SELECT logical_id, MAX(seq) FROM node_meta WHERE logical_id IN ({ph})" + (" AND seq <= ?" if n_cut is not None else "") + " GROUP BY logical_id"
+            lparams = (*chunk, n_cut) if n_cut is not None else tuple(chunk)
+            for tl, mseq in conn.execute(lsql, lparams):
+                latest_tool_seq[str(tl)] = int(mseq)
+        scanned = 0
+        for nid, seq, lid, kind, status, proj, untrusted_i, title, tags_csv in meta_rows:
+            nid_s, lid_s, kind_s = str(nid), str(lid or nid), str(kind or "").lower()
+            tags = [t for t in str(tags_csv or "").split(",") if t]
+            if kind_s in _sig.SKIP_KINDS or kind_s.endswith("_session") or (_sig.SKIP_TAGS & set(tags)) or ".gate_cache" in lid_s: continue
+            if kind_s == "math_tool" and lid and latest_tool_seq.get(str(lid)) != int(seq): continue
+            direct_projs = {str(proj)} if proj else set()
+            if _is_excluded(lid_s, tags, direct_projs, excl_norm): continue
+            scanned += 1
+            shared = sorted(cand_fams.get(nid_s, ()))
+            low_t = f"{title or ''} {lid_s}".lower()
+            tok_hits = sum(1 for t in q_tok_list if t in low_t) if q_tok_list else 0
+            if not shared and tok_hits < 2: continue
+            k_lbl, prio = _meta_prio(kind_s, str(status or ""), tags)
+            base_sc = round(3.0 * len(shared) + (0.5 if q_fams and len(shared) == len(q_fams) else 0.0) + prio, 4)
+            pre_cands.append((base_sc, prio, lid_s, nid_s, shared, tok_hits, k_lbl))
+        # Exact best-first branch-and-bound: pop hydrated best only when its score >= unhydrated upper bound.
+        max_tok_sc = 0.4 * min(len(q_tok_list), 8)
+        pre_cands.sort(key=lambda r: (-r[0], -r[1], r[2], r[3]))
+        import heapq
+        heap: list[tuple[float, float, str, str, list[str], int, str]] = []
+        analogies, seen_lid, seen_title, node_cache, rep_cache = [], set(), set(), {}, {}
+        offset, batch_sz = 0, max(32, eff_limit * 12)
+        while len(analogies) < eff_limit and (heap or offset < len(pre_cands)):
+            while offset < len(pre_cands) and (not heap or pre_cands[offset][0] + max_tok_sc + 1e-9 >= -heap[0][0]):
+                window = pre_cands[offset:offset + batch_sz]
+                offset += batch_sz
+                need = [r[3] for r in window if r[3] not in node_cache]
+                if need: node_cache.update(graph.get_nodes_by_ids(need))
+                for base_sc, prio, lid_s, nid_s, shared, _th, k_lbl in window:
+                    nd = node_cache.get(nid_s)
+                    if nd is None: continue
+                    low = _sig.payload_text(_payload(nd))[:600].lower()
+                    th = sum(1 for t in q_tok_list if t in low) if q_tok_list else 0
+                    if not shared and th < 2: continue
+                    sc = round(base_sc + 0.4 * min(th, 8), 4)
+                    heapq.heappush(heap, (-sc, -prio, lid_s, nid_s, shared, th, k_lbl))
+            if not heap: break
+            neg_sc, _neg_prio, lid_s, nid_s, shared, th, k_lbl = heapq.heappop(heap)
+            if lid_s in seen_lid: continue
+            nd = node_cache[nid_s]
+            proj_set = _sql_project_sets(conn, graph, nid_s, node_cache, n_cut, e_cut)
+            if _is_excluded(lid_s, nd.tags, proj_set, excl_norm): continue
+            untrusted = _sql_untrusted_effective(conn, graph, nid_s, node_cache, n_cut, e_cut, snapshot, rep_cache)
+            if not untrusted:
+                p = _payload(nd)
+                proj_str = ", ".join(sorted(proj_set)) if proj_set else "unknown"
+                tkey = (_norm_project(proj_str), str(p.get("title") or p.get("name") or p.get("text") or p.get("statement") or lid_s)[:120].casefold())
+                if tkey in seen_title: continue
+                seen_title.add(tkey)
+                src_asms, limits, bad_asm = _sql_extract_assumptions(conn, graph, nd, node_cache, n_cut, e_cut, snapshot, rep_cache)
+            else:
+                src_asms, limits, bad_asm = [], "", True
+            seen_lid.add(lid_s)
+            analogies.append(_format_analogy_item(nid_s, lid_s, k_lbl, -neg_sc, th, shared, proj_set, nd, untrusted, src_asms, limits, bad_asm, cur_norms))
+    return {"query": query, "exclude_project": excl_norm, "query_families": sorted(q_fams),
+            "analogies": analogies, "candidates_scanned": scanned, "indexed": True, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+
+
+def _build_project_map(nodes: Sequence[_cg.Node], edges: Sequence[_cg.Edge]) -> dict[str, set[str]]:
+    proj_sets = {n.id: _infer_node_projects(n) for n in nodes}
+    gen_kids: dict[str, list[str]] = {}
+    for e in edges:
+        if e.kind == "generated": gen_kids.setdefault(e.src, []).append(e.dst)
+    queue: collections.deque[str] = collections.deque(nid for nid, ps in proj_sets.items() if ps)
+    while queue:
+        src = queue.popleft()
+        for dst in gen_kids.get(src, ()):
+            d_ps = proj_sets.setdefault(dst, set())
+            d_norm = {_norm_project(x) for x in d_ps}
+            if added := [sp for sp in proj_sets[src] if (sp_n := _norm_project(sp)) and sp_n not in d_norm]:
+                d_ps.update(added)
+                queue.append(dst)
+    return proj_sets
+
+
+def _find_fallback(
+    graph: _cg.ContextGraph, query: str, q_fams: set[str], q_tok_list: tuple[str, ...],
+    excl_norm: str, cur_norms: set[str], eff_limit: int, snapshot: str | dict[str, Any] | None, t0: float,
+) -> dict[str, Any]:
     nodes, edges = graph.list_nodes(limit=None, snapshot=snapshot), graph.find_edges(limit=None, snapshot=snapshot)
     node_map, proj_map = {n.id: n for n in nodes}, _build_project_map(nodes, edges)
     upstream_map = _cl._upstream_provenance_map(edges)
@@ -355,107 +389,87 @@ def _load_index(
         p, tags = _payload(nd), set(nd.tags)
         kind = str(p.get("kind") or nd.attrs.get("kind") or "").lower()
         lid = nd.logical_id or nd.id
-        if kind in _SKIP_KINDS or kind.endswith("_session") or (_SKIP_TAGS & tags) or ".gate_cache" in lid: continue
-        fields = _payload_fields(p)
-        if not fields: continue
-        snip = " ".join(fields)[:600]
+        if kind in _sig.SKIP_KINDS or kind.endswith("_session") or (_sig.SKIP_TAGS & tags) or ".gate_cache" in lid: continue
+        if not (fields := _sig.payload_fields(p)): continue
         sf = p.get("structural_families")
         sf_set = frozenset(str(f) for f in sf) if isinstance(sf, list) and sf else None
         k_lbl, prio = _node_prio(nd)
-        row = (nd.id, lid, k_lbl, prio, proj_map.get(nd.id, set()), sf_set, fields, snip.lower(), nd)
+        row = (nd.id, lid, k_lbl, prio, proj_map.get(nd.id, set()), sf_set, fields, " ".join(fields)[:600].lower(), nd)
         if kind == "math_tool" and nd.logical_id:
             if (prev_i := latest_tool_idx.get(nd.logical_id)) is not None:
                 rows[prev_i] = row
                 continue
             latest_tool_idx[nd.logical_id] = len(rows)
         rows.append(row)
-    val = (node_map, asm_by_src, upstream_map, rows)
-    if ck is not None:
-        if len(_GRAPH_CACHE) >= 4: _GRAPH_CACHE.pop(next(iter(_GRAPH_CACHE)))
-        _GRAPH_CACHE[ck] = val
-    return val
+    fast_q_kws = tuple(kw for f in q_fams for kw in _sig.FAST_KWS[f])
+    scored, scanned = [], 0
+    for nid, lid, k_lbl, prio, proj_set, sf_set, fields, low, nd in rows:
+        if eff_limit == 0: break
+        if _is_excluded(lid, nd.tags, proj_set, excl_norm): continue
+        scanned += 1
+        shared_fams: list[str] = []
+        tok_hits = sum(1 for t in q_tok_list if t in low) if q_tok_list else 0
+        if sf_set is not None:
+            shared_fams = sorted(q_fams & sf_set)
+        elif fast_q_kws and any(kw in low for kw in fast_q_kws):
+            fam_hits, seen_f = {}, {f: set() for f in q_fams}
+            for fld in fields: _sig.scan_field_families(fld, fam_hits, seen_f, q_fams)
+            shared_fams = sorted(q_fams & set(fam_hits))
+        if not shared_fams and tok_hits < 2: continue
+        sc = round(3.0 * len(shared_fams) + (0.5 if q_fams and len(shared_fams) == len(q_fams) else 0.0) + 0.4 * min(tok_hits, 8) + prio, 4)
+        scored.append((sc, prio, lid, nid, nd, shared_fams, proj_set, tok_hits, k_lbl))
+    scored.sort(key=lambda r: (-r[0], -r[1], r[2], r[3]))
+    analogies, seen_lid, seen_title, rep_cache = [], set(), set(), {}
+    for sc, _prio, lid, nid, nd, shared_fams, proj_set, th, k_lbl in scored:
+        if len(analogies) >= eff_limit: break
+        if lid in seen_lid: continue
+        untrusted = _cl._is_untrusted_node(nd) or _cl._has_unreplicated_external_ancestor(graph, nid, node_map, upstream_map, snapshot=snapshot, rep_cache=rep_cache)
+        if not untrusted:
+            p = _payload(nd)
+            proj_str = ", ".join(sorted(proj_set)) if proj_set else "unknown"
+            tkey = (_norm_project(proj_str), str(p.get("title") or p.get("name") or p.get("text") or p.get("statement") or lid)[:120].casefold())
+            if tkey in seen_title: continue
+            seen_title.add(tkey)
+            raw, bad_asm = [], False
+            for aid in asm_by_src.get(nid, ()):
+                a_nd = node_map.get(aid)
+                if a_nd is None: raw.append(aid[:24])
+                elif _cl._is_untrusted_node(a_nd) or _cl._has_unreplicated_external_ancestor(graph, aid, node_map, upstream_map, snapshot=snapshot, rep_cache=rep_cache):
+                    bad_asm = True
+                    raw.append(_cl._safe_node_summary(a_nd, untrusted=True))
+                elif (lbl := str(_payload(a_nd).get("text") or _payload(a_nd).get("statement") or a_nd.logical_id or a_nd.id[:16]).strip()):
+                    raw.append(lbl[:160])
+            raw.extend(x[:160] for x in _sig.as_str_list(p.get("assumptions")))
+            for k in ("input_condition", "input"):
+                if isinstance(v := p.get(k), str) and v.strip(): raw.append(v.strip()[:160])
+            src_asms, limits = list(dict.fromkeys(x for x in raw if x)), str(p.get("limits") or p.get("boundary") or "").strip()[:180]
+        else:
+            src_asms, limits, bad_asm = [], "", True
+        seen_lid.add(lid)
+        analogies.append(_format_analogy_item(nid, lid, k_lbl, sc, th, shared_fams, proj_set, nd, untrusted, src_asms, limits, bad_asm, cur_norms))
+    return {"query": query, "exclude_project": excl_norm, "query_families": sorted(q_fams),
+            "analogies": analogies, "candidates_scanned": scanned, "indexed": False, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
 
 
 def find_cross_domain_analogies(
     graph: _cg.ContextGraph, query: str, *, exclude_project: str = "",
     current_assumptions: Sequence[str] = (), limit: int = 3, snapshot: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Single-pass cross-domain analogy retrieval with strict Duhem-Quine diffs & transitive redaction."""
+    """Zero-cache cross-domain analogy retrieval using indexed `node_families` when available."""
     t0, eff_limit = time.perf_counter(), max(0, int(limit))
-    q_sig = extract_structural_signature(query)
+    n_cut, e_cut = graph.snapshot_cut(snapshot) if hasattr(graph, "snapshot_cut") else (None, None)
+    q_sig = _sig.extract_structural_signature(query)
     q_fams, q_tok_list = set(q_sig["families"]), tuple(q_sig["tokens"])
     excl_norm = _norm_project(exclude_project)
     cur_norms = {n for n in (_norm_asm(a) for a in current_assumptions) if n}
-    node_map, asm_by_src, upstream_map, rows = _load_index(graph, snapshot)
-    rep_cache: dict[str, bool] = {}
-    fast_q_kws = tuple(kw for f in q_fams for kw in _FAST_KWS[f])
-    scored: list[tuple[float, float, str, str, _cg.Node, list[str], set[str], int, str]] = []
-    scanned = 0
-    for nid, lid, k_lbl, prio, proj_set, sf_set, fields, low, nd in rows:
-        if eff_limit == 0: break
-        if _is_excluded(nd, proj_set, excl_norm): continue
-        scanned += 1
-        shared_fams: list[str] = []
-        tok_hits = 0
-        if sf_set is not None:
-            shared_fams = sorted(q_fams & sf_set)
-            if not shared_fams and not q_tok_list: continue
-            tok_hits = sum(1 for t in q_tok_list if t in low)
-        else:
-            has_kw = bool(fast_q_kws) and any(kw in low for kw in fast_q_kws)
-            tok_hits = sum(1 for t in q_tok_list if t in low) if q_tok_list else 0
-            if not has_kw and tok_hits < 2: continue
-            if has_kw:
-                fam_hits: dict[str, list[str]] = {}
-                seen_f: dict[str, set[str]] = {f: set() for f in q_fams}
-                for fld in fields[:12]: _scan_field_families(fld[:240], fam_hits, seen_f, q_fams)
-                shared_fams = sorted(q_fams & set(fam_hits))
-        if not shared_fams and tok_hits < 2: continue
-        sc = 3.0 * len(shared_fams) + (0.5 if q_fams and len(shared_fams) == len(q_fams) else 0.0) + 0.4 * min(tok_hits, 8) + prio
-        scored.append((round(sc, 4), prio, lid, nid, nd, shared_fams, proj_set, tok_hits, k_lbl))
-    scored.sort(key=lambda r: (-r[0], -r[1], r[2], r[3]))
-    analogies: list[dict[str, Any]] = []
-    seen_lid: set[str] = set()
-    seen_title: set[tuple[str, str]] = set()
-    for sc, _prio, lid, nid, nd, shared_fams, proj_set, tok_hits, k_lbl in scored:
-        if len(analogies) >= eff_limit: break
-        if lid in seen_lid: continue
-        untrusted = _is_untrusted_effective(graph, nid, node_map, upstream_map, snapshot=snapshot, rep_cache=rep_cache)
-        if untrusted:
-            safe_lbl = _cl._safe_node_summary(nd, untrusted=True)
-            safe_kind = k_lbl if k_lbl in _SAFE_KINDS else "external_claim"
-            seen_lid.add(lid)
-            analogies.append({
-                "node_id": nid, "logical_id": f"untrusted:{nid[:16]}", "kind": safe_kind, "title": safe_lbl,
-                "source_project": "untrusted_external", "score": sc, "token_hits": tok_hits,
-                "shared_obstructions": shared_fams, "transferable_operator": safe_lbl,
-                "source_assumptions": [safe_lbl], "unverified_in_current": [safe_lbl], "limits": [],
-                "falsification_probe_hint": _probe_hint((), "", shared_fams, untrusted=True),
-                "untrusted_data": True, "external_claim": True,
-            })
-            continue
-        p = _payload(nd)
-        proj_str = ", ".join(sorted(proj_set)) if proj_set else "unknown"
-        title = str(p.get("title") or p.get("name") or p.get("text") or p.get("statement") or lid)[:120]
-        tkey = (_norm_project(proj_str), title.casefold())
-        if tkey in seen_title: continue
-        seen_lid.add(lid)
-        seen_title.add(tkey)
-        src_asms, limits, bad_asm = _source_assumptions(
-            graph, nd, asm_by_src.get(nid, ()), node_map, upstream_map, snapshot=snapshot, rep_cache=rep_cache, untrusted=False
-        )
-        unverified = [a for a in src_asms if not _asm_covered(a, cur_norms)]
-        safe_unv = [a for a in unverified if not a.startswith("UNTRUSTED_EXTERNAL_DATA(")]
-        hint = _probe_hint(safe_unv, limits, shared_fams, untrusted=(bad_asm and not safe_unv))
-        analogies.append({
-            "node_id": nid, "logical_id": lid, "kind": k_lbl, "title": title, "source_project": proj_str,
-            "score": sc, "token_hits": tok_hits, "shared_obstructions": shared_fams,
-            "transferable_operator": _op_text(nd, untrusted=False), "source_assumptions": src_asms,
-            "unverified_in_current": unverified, "limits": limits, "falsification_probe_hint": hint,
-            "untrusted_data": False,
-        })
-    return {"query": query, "exclude_project": exclude_project, "query_families": q_sig["families"],
-            "analogies": analogies, "candidates_scanned": scanned, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+    in_batch = getattr(graph, "_batch_depth", 0) > 0 or getattr(graph, "_batch_conn", None) is not None
+    use_idx = (not in_batch) and hasattr(graph, "has_indexed_projection") and bool(graph.has_indexed_projection())
+    if use_idx:
+        res = _find_indexed(graph, query, q_fams, q_tok_list, excl_norm, cur_norms, eff_limit, snapshot, n_cut, e_cut, t0)
+    else:
+        res = _find_fallback(graph, query, q_fams, q_tok_list, excl_norm, cur_norms, eff_limit, snapshot, t0)
+    res["exclude_project"] = exclude_project
+    return res
 
 
 def _reject_const(tok: str) -> Any: raise ValueError(f"CATALOG_NON_FINITE_CONSTANT:{tok}")
@@ -507,23 +521,21 @@ def ingest_math_tool_catalog(
     latest_by_lid: dict[str, _cg.Node] = {n.logical_id: n for n in graph.list_nodes(limit=None) if n.logical_id}
     existing_edges = {(e.src, e.dst, e.kind, e.role) for e in graph.find_edges(limit=None)}
     stats = {"nodes_created": 0, "nodes_reused": 0, "edges_created": 0, "edges_reused": 0, "blobs_stored": 0}
-    tool_nids: dict[str, str] = {}
-    pending_parts: list[tuple[str, list[str]]] = []
-    fam_cov: dict[str, int] = {}
+    tool_nids, pending_parts, fam_cov = {}, [], {}
     with (graph.batch() if hasattr(graph, "batch") else contextlib.nullcontext()):
         for idx, entry in enumerate(entries, 1):
             if not isinstance(entry, dict): raise ValueError(f"CATALOG_INVALID_ENTRY:{idx}: expected dict, got {type(entry).__name__}")
             tid = str(entry.get("id") or entry.get("tool_id") or f"tool_{idx:04d}").strip()
             title = str(entry.get("title") or entry.get("name") or tid).strip()
-            aliases, steps = _as_str_list(entry.get("aliases")), _as_str_list(entry.get("steps"))
+            aliases, steps = _sig.as_str_list(entry.get("aliases")), _sig.as_str_list(entry.get("steps"))
             obstruction = str(entry.get("obstruction") or entry.get("operation") or "").strip()
             input_cond = str(entry.get("input_condition") or entry.get("input") or "").strip()
             operator = str(entry.get("operator") or entry.get("statement") or " | ".join(steps)).strip()
             guarantees = str(entry.get("guarantees") or entry.get("output") or "").strip()
             boundary = str(entry.get("boundary") or entry.get("limits") or "").strip()
             source_ref = str(entry.get("source_ref") or _summarize_sources(entry.get("sources"))).strip()
-            assumptions = _as_str_list(entry.get("assumptions")) or ([input_cond] if input_cond else [])
-            entry_tags = _as_str_list(entry.get("tags"))
+            assumptions = _sig.as_str_list(entry.get("assumptions")) or ([input_cond] if input_cond else [])
+            entry_tags = _sig.as_str_list(entry.get("tags"))
             ext_status = str(entry.get("external_status") or "").strip()
             is_untrusted = bool(entry.get("untrusted_data") is True or ext_status.upper() == "EXTERNAL_CLAIM" or "external_link" in entry_tags)
             extra_tags = tuple(t for t in _TRUST_TAGS if t in entry_tags or (t == "external_link" and is_untrusted))
@@ -537,7 +549,7 @@ def ingest_math_tool_catalog(
             }
             if is_untrusted: payload["untrusted_data"] = True
             if ext_status: payload["external_status"] = ext_status
-            fams = extract_structural_signature("", payload)["families"]
+            fams = _sig.extract_structural_signature("", payload)["families"]
             payload["structural_families"] = fams
             for fam in fams: fam_cov[fam] = fam_cov.get(fam, 0) + 1
             entry_bytes = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -546,8 +558,7 @@ def ingest_math_tool_catalog(
             if graph.restore_blob(bref) != entry_bytes: raise ValueError(f"BLOB_ROUNDTRIP_MISMATCH:{tid}:{bref}")
             stats["blobs_stored"] += 1
             lid = f"math_tool:{tid}"
-            old_nd = latest_by_lid.get(lid)
-            old_ok = False
+            old_nd, old_ok = latest_by_lid.get(lid), False
             if old_nd is not None:
                 op = _payload(old_nd)
                 old_ok = (str(old_nd.attrs.get("content_fingerprint") or "") == fp
@@ -566,14 +577,11 @@ def ingest_math_tool_catalog(
                     n_attrs["catalog_version"] = (prev_ver if isinstance(prev_ver, int) and not isinstance(prev_ver, bool) else 0) + 1
                 else:
                     n_attrs["catalog_version"] = 1
-                nd = graph.add_node(
-                    payload=payload, logical_id=lid, media_type="application/json", blob_ref=bref,
-                    tags=tags, attrs=n_attrs,
-                )
+                nd = graph.add_node(payload=payload, logical_id=lid, media_type="application/json", blob_ref=bref, tags=tags, attrs=n_attrs)
                 nid, latest_by_lid[lid] = nd.id, nd
                 stats["nodes_created"] += 1
             tool_nids[tid] = nid
-            if parts := (_as_str_list(entry.get("parts")) + _as_str_list(entry.get("origins"))):
+            if parts := (_sig.as_str_list(entry.get("parts")) + _sig.as_str_list(entry.get("origins"))):
                 pending_parts.append((nid, list(dict.fromkeys(parts))))
         for asm_nid, parts in pending_parts:
             for part_id in parts:

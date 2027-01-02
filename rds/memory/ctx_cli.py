@@ -354,6 +354,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp_ver = sub.add_parser("verify", help="Verify content-addressed node/edge/blob SHA-256 integrity.")
     _add_common_flags(sp_ver, with_snapshot=False, with_text=True)
+
+    sp_reb = sub.add_parser("rebuild-index", help="Atomically rebuild derived SQLite indexes (`node_meta`, `node_families`, edge indexes) from JSONL.")
+    _add_common_flags(sp_reb, with_snapshot=False)
     return ap
 
 
@@ -440,6 +443,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if gdir is None:
             _emit({"ok": False, "error": "GRAPH_NOT_FOUND", "detail": "Unable to resolve context graph path"}, err=True)
+            return 2
+        if args.cmd == "rebuild-index" and not (gdir / "nodes.jsonl").is_file():
+            _emit({
+                "ok": False, "error": "GRAPH_NOT_FOUND",
+                "detail": "Cannot rebuild index: nodes.jsonl not found in graph directory.",
+                "graph_root": str(gdir),
+            }, err=True)
             return 2
         write_cmds = (
             "init", "record", "add-node", "add-edge", "import-tracekb", "capture-link",
@@ -758,22 +768,14 @@ def main(argv: list[str] | None = None) -> int:
                 if missing_aids:
                     _emit({"ok": False, "error": "ASSESSMENT_NOT_FOUND", "missing": missing_aids}, err=True)
                     return 2
-                aids = resolved_aids
+                aids: list[str] | None = resolved_aids
             else:
-                aids = _discover_assessments(graph, snapshot=snap)
-            dq_ctx = _clb.node_meta_index(graph, snapshot=snap)
-            all_evals = [_cl.evaluate_duhem_quine(graph, aid, snapshot=snap, _ctx=dq_ctx) for aid in aids]
+                aids = None
+            all_evals, hitting, failed_ids = _cl.audit_assessments(graph, aids, snapshot=snap, max_set_size=args.max_set_size)
             unlinked = [e for e in all_evals if e["status"] == "UNLINKED_STUB"]
             linked = [e for e in all_evals if e["status"] != "UNLINKED_STUB"]
             shown = all_evals if (explicit_a or args.include_unlinked) else linked
             counts = Counter(e["status"] for e in shown)
-            failed_ids = [
-                e["assessment_id"] for e in linked
-                if e["status"] in ("REFUTED_MODULO", "REFUTED_UNDER_VERIFIED", "CONFLICTED") or e.get("outcome") == "REJECT"
-            ]
-            hitting = _cl.minimal_conflict_hitting_sets(graph, failed_ids, snapshot=snap, max_set_size=args.max_set_size, _ctx=dq_ctx) if failed_ids else {
-                "conflicts": [], "hitting_sets": [], "ranked_suspects": [], "truncated": False,
-            }
             _emit({
                 "ok": True, "graph_root": str(gdir), "snapshot": snap,
                 "assessment_count": len(shown), "linked_assessment_count": len(linked),
@@ -783,12 +785,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "search":
             hits = graph.search_fts(args.query, limit=args.limit, snapshot=snap)
-            s_nm, s_up, s_rc = _clb.node_meta_index(graph, snapshot=snap)
+            lbl = _clb.FastLabeler(graph, snapshot=snap)
+            hit_dicts = [dict(h.to_dict() if hasattr(h, "to_dict") else h) for h in hits]
+            lbl.prefetch([str(hd.get("id") or "") for hd in hit_dicts])
             ser: list[dict[str, Any]] = []
-            for h in hits:
-                hd = dict(h.to_dict() if hasattr(h, "to_dict") else h)
-                hid = str(hd.get("id") or "")
-                desc = _clb.describe_node(graph, hid, node_map=s_nm, upstream=s_up, snapshot=snap, rep_cache=s_rc)
+            for hd in hit_dicts:
+                desc = lbl.describe(str(hd.get("id") or ""))
                 hd["label"] = desc["label"]
                 hd["untrusted"] = desc["untrusted"]
                 ser.append(hd)
@@ -801,6 +803,10 @@ def main(argv: list[str] | None = None) -> int:
             res = graph.verify_integrity()
             _emit({"ok": bool(res.get("ok")), **res}, text_cmd=text_cmd)
             return 0 if res.get("ok") else 1
+        if args.cmd == "rebuild-index":
+            res = graph.rebuild_index()
+            _emit({"ok": True, "graph_root": str(gdir), "rebuilt": res})
+            return 0
     except (PermissionError, FileNotFoundError, OSError, sqlite3.OperationalError) as exc:
         if is_readonly and (
             isinstance(exc, (PermissionError, FileNotFoundError))

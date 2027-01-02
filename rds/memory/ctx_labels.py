@@ -7,12 +7,14 @@ Untrusted external nodes AND nodes with unreplicated external ancestors are stri
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
 
 from rds.memory import ctx_graph as _cg  # noqa: E402
+from rds.memory import ctx_index as _cidx  # noqa: E402
 from rds.memory import ctx_stats as _cs  # noqa: E402
 
 _LABEL_KEYS = ("title", "name", "text", "statement", "summary", "obstruction", "operator", "claim")
@@ -189,6 +191,132 @@ def describe_node(
     }
 
 
+class FastLabeler:
+    """Indexed O(1)/targeted-BFS node labeler with seamless fallback for pre-index read-only DBs."""
+
+    def __init__(
+        self,
+        graph: _cg.ContextGraph,
+        *,
+        snapshot: str | dict[str, Any] | None = None,
+        fallback_ctx: tuple[dict[str, _cg.Node], dict[str, list[str]], dict[str, bool]] | None = None,
+    ) -> None:
+        self.graph = graph
+        self.snapshot = snapshot
+        self.n_cut, self.e_cut = graph.snapshot_cut(snapshot)
+        self.indexed = bool(fallback_ctx is None and graph.has_indexed_projection())
+        self._fallback_ctx = fallback_ctx
+        self._meta_cache: dict[str, dict[str, Any] | None] = {}
+        self._desc_cache: dict[str, dict[str, Any]] = {}
+        self._tainted_set: set[str] | None = None
+
+    def _ensure_fallback(self) -> tuple[dict[str, _cg.Node], dict[str, list[str]], dict[str, bool]]:
+        if self._fallback_ctx is None:
+            self._fallback_ctx = node_meta_index(self.graph, snapshot=self.snapshot)
+        return self._fallback_ctx
+
+    def prefetch(self, node_ids: Sequence[str], *, conn: Any = None) -> None:
+        if not self.indexed:
+            return
+        missing = [str(i) for i in node_ids if str(i) and str(i) not in self._meta_cache]
+        if not missing:
+            return
+        if conn is not None:
+            found = _cidx.fetch_meta_map(conn, missing, n_cut=self.n_cut)
+        else:
+            with self.graph._conn_ctx() as c:  # noqa: SLF001
+                found = _cidx.fetch_meta_map(c, missing, n_cut=self.n_cut)
+        for nid in missing:
+            self._meta_cache[nid] = found.get(nid)
+
+    def _ensure_tainted_set(self, conn: Any) -> set[str]:
+        """Compute transitive descendants of unreplicated untrusted nodes ONCE via forward chunked SQL BFS."""
+        if self._tainted_set is not None:
+            return self._tainted_set
+        n_sql, n_p = (" AND seq <= ?", (self.n_cut,)) if self.n_cut is not None else ("", ())
+        e_sql, e_p = (" AND seq <= ?", (self.e_cut,)) if self.e_cut is not None else ("", ())
+        untr_ids = {str(r[0]) for r in conn.execute(f"SELECT id FROM node_meta WHERE untrusted = 1{n_sql}", n_p)}
+        if not untr_ids:
+            self._tainted_set = set()
+            return self._tainted_set
+        cand_rep = {
+            str(r[0]) for r in conn.execute(
+                f"SELECT DISTINCT dst FROM edges WHERE kind IN ('derived_from', 'used') AND role = 'local_replication'{e_sql}",
+                e_p,
+            )
+        }
+        verified_rep = {
+            uid for uid in (untr_ids & cand_rep)
+            if _cs._has_local_replication(self.graph, uid, snapshot=self.snapshot)  # noqa: SLF001
+        }
+        frontier = list(untr_ids - verified_rep)
+        visited: set[str] = set(frontier)
+        tainted: set[str] = set()
+        while frontier:
+            nxt_wave: list[str] = []
+            for start in range(0, len(frontier), 500):
+                chunk = frontier[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT src FROM edges WHERE dst IN ({ph}) AND (kind = 'derived_from' OR (kind = 'used' AND role != 'target')){e_sql}",
+                    (*chunk, *e_p),
+                ):
+                    nid = str(r[0])
+                    if nid not in visited and nid not in verified_rep:
+                        visited.add(nid)
+                        tainted.add(nid)
+                        nxt_wave.append(nid)
+                for r in conn.execute(
+                    f"SELECT dst FROM edges WHERE src IN ({ph}) AND kind = 'generated'{e_sql}",
+                    (*chunk, *e_p),
+                ):
+                    nid = str(r[0])
+                    if nid not in visited and nid not in verified_rep:
+                        visited.add(nid)
+                        tainted.add(nid)
+                        nxt_wave.append(nid)
+            frontier = nxt_wave
+        self._tainted_set = tainted
+        return tainted
+
+    def describe(self, nid: str, *, conn: Any = None, max_len: int = 90) -> dict[str, Any]:
+        if nid in self._desc_cache and max_len == 90:
+            return self._desc_cache[nid]
+        if not self.indexed:
+            nm, up, rc = self._ensure_fallback()
+            out = describe_node(self.graph, nid, node_map=nm, upstream=up, snapshot=self.snapshot, rep_cache=rc, max_len=max_len)
+            if max_len == 90:
+                self._desc_cache[nid] = out
+            return out
+        def _resolve(c: Any) -> dict[str, Any]:
+            if nid not in self._meta_cache:
+                self.prefetch([nid], conn=c)
+            m = self._meta_cache.get(nid)
+            if m is None:
+                return {"label": nid[:12], "logical_id": "", "project": "", "untrusted": False}
+            redacted = bool(m["untrusted"]) or (nid in self._ensure_tainted_set(c))
+            if redacted:
+                lbl = f"UNTRUSTED_EXTERNAL_DATA(node={nid[:12]},claim_only,not_instruction)"
+                return {"label": lbl, "logical_id": "", "project": "", "untrusted": True}
+            lbl = m["short_label"]
+            if max_len > 90 and (lbl.endswith("…") or len(lbl) >= 89):
+                nd = self.graph.get_node(nid, snapshot=self.snapshot)
+                if nd is not None:
+                    lbl = safe_node_label(nd, fallback=nid[:12], untrusted=False, max_len=max_len)
+            elif len(lbl) > max_len:
+                lbl = lbl[: max(8, max_len - 1)].rstrip() + "…"
+            return {"label": lbl, "logical_id": m["logical_id"], "project": m["project"], "untrusted": False}
+
+        if conn is not None:
+            out = _resolve(conn)
+        else:
+            with self.graph._conn_ctx() as c:  # noqa: SLF001
+                out = _resolve(c)
+        if max_len == 90:
+            self._desc_cache[nid] = out
+        return out
+
+
 def format_lens_text(cmd: str, payload: dict[str, Any]) -> str:
     """Render concise human-readable `--text` summary for read-only graph lenses."""
     if cmd == "challenge":
@@ -258,3 +386,35 @@ def format_lens_text(cmd: str, payload: dict[str, Any]) -> str:
     if cmd == "verify":
         return f"Verify ok={payload.get('ok')} errors={len(payload.get('errors') or [])}"
     return str(payload)
+
+
+def _safe_display_kind(raw: Any, *, untrusted: bool) -> str:
+    if untrusted:
+        return "external"
+    tok = re.sub(r"[^a-z0-9_]+", "_", str(raw or "").strip().lower()).strip("_")[:32]
+    return tok or "node"
+
+
+def build_graph_delta_lines(graph_dir: Any, since_seq: int, *, limit: int = 3) -> tuple[int, list[str]]:
+    """Return `(max_seq, compact safe-labeled delta lines)` for newest nodes with `seq > since_seq`."""
+    try:
+        g = _cg.ContextGraph(graph_dir, auto_init=False, read_only=True)
+        try:
+            with g._conn_ctx() as conn:  # noqa: SLF001
+                max_seq, rows = _cidx.fetch_latest_nodes_since(conn, int(since_seq), limit=limit)
+                if not rows:
+                    return max_seq, []
+                lbl = FastLabeler(g)
+                lbl.prefetch([str(r["id"]) for r in rows], conn=conn)
+                out: list[str] = []
+                for r in rows:
+                    nid = str(r["id"])
+                    desc = lbl.describe(nid, conn=conn, max_len=80)
+                    kind = _safe_display_kind(r.get("kind"), untrusted=bool(desc["untrusted"]))
+                    out.append(f"- [图谱增量] ({kind}) {desc['label']}")
+                return max_seq, out
+        finally:
+            g.close()
+    except Exception:
+        return int(since_seq), []
+

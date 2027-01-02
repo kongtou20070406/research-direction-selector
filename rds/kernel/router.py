@@ -97,12 +97,29 @@ def _stat_tag(label: str, path: Path | None) -> str:
         return ""
 
 
+def _local_graph_dir(root: Path) -> Path | None:
+    for sub in ("context_graph", "graph"):
+        cand = root / ".rds" / sub
+        try:
+            if (cand / "nodes.jsonl").is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def _nb_files_sig(root: Path) -> str:
+    if (gdir := _local_graph_dir(root)) is not None:
+        return "|".join(
+            t for lbl, p in (("g_nodes", gdir / "nodes.jsonl"), ("g_edges", gdir / "edges.jsonl"), (".rds/state.json", root / ".rds" / "state.json"))
+            if (t := _stat_tag(lbl, p))
+        )
     return "|".join(t for rel in ("NOTEBOOK.md", "BELIEFS.md", ".rds/state.json") if (t := _stat_tag(rel, root / rel)))
 
 
 def _project_files_sig(root: Path) -> str:
-    stamps = [t for rel in _WATCH_REL_FILES if (t := _stat_tag(rel, root / rel))]
+    skip_prose = {"BELIEFS.md", "NOTEBOOK.md", ".rds/timeline_digest_last.json"} if _local_graph_dir(root) is not None else set()
+    stamps = [t for rel in _WATCH_REL_FILES if rel not in skip_prose and (t := _stat_tag(rel, root / rel))]
     cards_dir = root / "cards"
     try:
         if cards_dir.is_dir():
