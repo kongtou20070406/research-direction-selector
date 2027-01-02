@@ -174,6 +174,7 @@ def _render_kickoff_prompt(ho: dict[str, Any]) -> str:
         *([f"- Unverified: {x}" for x in crits[:2]] or ["- Unverified: (none)"]),
         f"- Next step: {ep['exact_next_step']}",
         f"- Memory anchors (`--no-refresh`): `obelisk:{ma.get('obelisk_session_id') or 'none'}` ({len(ma.get('anchor_uuids') or [])} UUIDs)",
+        *([ln for ln in str(ho.get("graph_pack") or "").splitlines() if ln.strip()][:6]),
         "```",
     ]
     return "\n".join(lines[:25])
@@ -211,6 +212,27 @@ def pack_handoff_v2(
     git_snap = _capture_git_snapshot(root)
     pr_snap = _probe_remote_pr(root, enabled=with_pr)
     jobs = _capture_active_jobs(root, active_jobs)
+    graph_pack_txt = ""
+    eff_conflicts = [str(x) for x in open_conflicts]
+    for gsub in ("context_graph", "graph"):
+        gdir = root / ".rds" / gsub
+        if (gdir / "nodes.jsonl").is_file():
+            try:
+                from rds.memory import ctx_graph as _cg, ctx_lenses as _cl
+                g = _cg.ContextGraph(gdir, auto_init=False, read_only=True)
+                try:
+                    pk = _cl.compile_working_context_pack(g, task=next_step[:120], budget=220)
+                    graph_pack_txt = str(pk.get("rendered") or "").strip()
+                    for nid, (est, root_id) in g.effective_state_map(pk.get("node_ids") or []).items():
+                        if est in ("TAINTED", "MISMATCH", "REOPENED", "DISPUTED"):
+                            tag = f"[{est}] @{nid[:8]}" + (f" (root=@{root_id[:8]})" if root_id else "")
+                            if tag not in eff_conflicts:
+                                eff_conflicts.append(tag)
+                finally:
+                    g.close()
+            except Exception:
+                pass
+            break
     now_iso = _utc_now()
     ho_id = f"ho_{_dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
     ho: dict[str, Any] = {
@@ -231,10 +253,11 @@ def pack_handoff_v2(
         "epistemic": {
             "verified_facts": facts,
             "agent_inferences": [str(x) for x in agent_inferences],
-            "open_conflicts": [str(x) for x in open_conflicts],
+            "open_conflicts": eff_conflicts,
             "unverified_criteria": [str(x) for x in unverified_criteria],
             "exact_next_step": next_step,
         },
+        "graph_pack": graph_pack_txt,
         "memory_anchors": {
             "source_conversation_id": source_conversation_id,
             "obelisk_session_id": obelisk_session_id,

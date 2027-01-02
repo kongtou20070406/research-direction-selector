@@ -474,6 +474,34 @@ def build_wake_context(
     trk_title = str(trk.get("title") or trk.get("objective") or _extract_focus(root) or "(unset)")[:110]
     goal_ref = str(trk.get("goal_ref") or trk.get("acceptance_ref") or "GOAL.md")
 
+    if (lgdir := _find_local_graph_dir(root)) is not None:
+        try:
+            from rds.memory import ctx_graph as _cg, ctx_lenses as _cl
+            g = _cg.ContextGraph(lgdir, auto_init=False, read_only=True)
+            try:
+                if int(g.stats().get("node_count") or 0) > 0:
+                    hdr = f"[RDS Wake · domain={dom} · mode={mode} · rev={rev}] Main: {trk_title} (goal: {goal_ref})"
+                    ftr = "Graph CLI: rds memory graph <pack|apply|run|challenge|analogy|audit|search>"
+                    eff_t, max_c = min(499, max(16, int(max_tokens))), max(120, min(1800, int(max_tokens * WAKE_CHAR_PER_TOKEN)))
+                    p_bud = max(1, eff_t - _estimate_tokens(hdr + "\n" + ftr) - 4)
+                    pk = _cl.compile_working_context_pack(g, task=(trk_title if trk_title != "(unset)" else ""), budget=p_bud)
+                    body = [hdr] if (_estimate_tokens(f"{hdr}\n{ftr}") <= eff_t and len(hdr) + len(ftr) + 1 <= max_c) else []
+                    for ln in (ln for ln in str(pk.get("rendered") or "").splitlines() if ln.strip()):
+                        trial = "\n".join([*body, ln, ftr])
+                        if _estimate_tokens(trial) <= eff_t and len(trial) <= max_c:
+                            body.append(ln)
+                    gtxt = "\n".join([*body, ftr])
+                    return {
+                        "schema": "rds.wake.v1", "domain_slug": dom, "mode": mode, "state_rev": rev,
+                        "local_only": bool(local_only), "no_refresh": bool(no_refresh),
+                        "estimated_tokens": _estimate_tokens(gtxt), "char_count": len(gtxt),
+                        "tracekb_hints": [], "graph_pack_nodes": int(pk.get("node_count") or 0), "text": gtxt,
+                    }
+            finally:
+                g.close()
+        except Exception:
+            pass
+
     lines = [f"[RDS Wake · domain={dom} · mode={mode} · rev={rev}] Main: {trk_title} (goal: {goal_ref})"]
     slots = st.get("slots") if isinstance(st.get("slots"), dict) else (st.get("promoted_slots") if isinstance(st.get("promoted_slots"), dict) else {})
     for key, sym in (("champion", "★"), ("baseline", "☆")):
@@ -682,7 +710,10 @@ def main_wake(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     wake = build_wake_context(args.root or Path.cwd(), max_tokens=min(499, max(64, args.max_tokens)), local_only=args.local_only, no_refresh=args.no_refresh)
     if args.fmt == "hook":
-        print(json.dumps(format_wake_hook_payload(wake, client=args.client), ensure_ascii=False))
+        if args.client in ("codex", "pi"):
+            print(wake["text"])
+        else:
+            print(json.dumps(format_wake_hook_payload(wake, client=args.client), ensure_ascii=False))
     elif args.fmt == "json":
         print(json.dumps(wake, ensure_ascii=False, indent=2))
     else:

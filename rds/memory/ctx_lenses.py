@@ -7,7 +7,7 @@ Unified indexed-SQL / fallback implementation: uses `ctx_index` + `FastLabeler` 
 
 from __future__ import annotations
 
-import contextlib, json, math, re, sys
+import contextlib, importlib, json, math, re, sys, time
 from collections import deque
 from typing import Any, Sequence
 
@@ -895,3 +895,93 @@ def build_active_context(
     if incomplete: lines.append(f"coverage=incomplete omitted={omitted} blocking_conflicts={blocking_conflicts} decision_allowed=false")
     rendered = "\n".join(lines) + "\n"
     return {"snapshot_id": snap_id, "goal_id": goal_id, "max_tokens": max_tokens, "estimated_tokens": _est_tokens(rendered), "coverage": "incomplete" if incomplete else "complete", "decision_allowed": (not incomplete and blocking_conflicts == 0), "blocking_conflicts": blocking_conflicts, "omitted_count": omitted, "items": selected, "challenges": selected_challenges, "rendered": rendered}
+
+
+def compile_working_context_pack(
+    graph: _cg.ContextGraph, *, task: str = "", budget: int = 450, snapshot: str | dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """0-LLM `<30ms` 2-hop indexed task-scoped subgraph compiler emitting 4 compact `rds.ctx_line.v1` sections."""
+    _cline = importlib.import_module("rds.memory.ctx_line")
+    t0, eff_budget, task_clean = time.perf_counter(), max(1, int(budget)), " ".join(str(task or "").split())[:160]
+    n_cut, e_cut = graph.snapshot_cut(snapshot)
+    lbl = _clb.FastLabeler(graph, snapshot=snapshot)
+    seeds: list[str] = []
+    if task_clean:
+        seeds.extend(nd.id for nd in graph.search_fts(task_clean, limit=12, snapshot=snapshot))
+    with graph._conn_ctx() as conn:  # noqa: SLF001
+        indexed = _cidx.has_current_index(conn)
+        has_tms = indexed and _cidx._meta_has_tms_cols(conn)  # noqa: SLF001
+        n_sql, n_p = (" AND seq <= ?", (n_cut,)) if n_cut is not None else ("", ())
+        e_sql, e_p = (" AND seq <= ?", (e_cut,)) if e_cut is not None else ("", ())
+        if has_tms and n_cut is None:
+            seeds.extend(str(r[0]) for r in conn.execute("SELECT id FROM node_meta WHERE effective_state IN ('MISMATCH','REOPENED','TAINTED','REFUTED','DISPUTED') ORDER BY seq DESC LIMIT 12"))
+        if indexed and len(seeds) < 16:
+            seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM node_meta WHERE (semantic_core = 1 OR kind IN ('gap','open_gap','asm','assumption','dead','dead_end','claim','run','spec')) {n_sql} ORDER BY seq DESC LIMIT 16", n_p))
+        if not seeds:
+            seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM nodes {'WHERE seq <= ?' if n_cut is not None else ''} ORDER BY seq DESC LIMIT 16", n_p))
+        seen = list(dict.fromkeys(seeds))[:24]
+        frontier, cand_set = list(seen), set(seen)
+        for _hop in range(2):
+            if not frontier or len(cand_set) >= 80:
+                break
+            nxt_wave: list[str] = []
+            ph = ",".join("?" for _ in frontier)
+            for sql in (f"SELECT dst FROM edges WHERE src IN ({ph}){e_sql} ORDER BY seq DESC LIMIT 60", f"SELECT src FROM edges WHERE dst IN ({ph}){e_sql} ORDER BY seq DESC LIMIT 60"):
+                for r in conn.execute(sql, (*frontier, *e_p)):
+                    nid = str(r[0])
+                    if nid not in cand_set and len(cand_set) < 80:
+                        cand_set.add(nid); seen.append(nid); nxt_wave.append(nid)
+            frontier = nxt_wave
+        meta_map = _cidx.fetch_meta_map(conn, seen, n_cut=n_cut) if indexed else {}
+        eff_states = _cidx.fetch_effective_states(conn, seen, n_cut=n_cut, e_cut=e_cut)
+        extra_roots = [tr for nid in seen if (tr := (eff_states.get(nid) or ("", ""))[1]) and tr not in cand_set]
+        if extra_roots:
+            seen.extend(dict.fromkeys(extra_roots))
+            if indexed:
+                meta_map.update(_cidx.fetch_meta_map(conn, extra_roots, n_cut=n_cut))
+            eff_states.update(_cidx.fetch_effective_states(conn, extra_roots, n_cut=n_cut, e_cut=e_cut))
+        lbl.prefetch(seen, conn=conn)
+    if not indexed:
+        nmap = graph.get_nodes_by_ids(seen, snapshot=snapshot)
+        for idx_i, nid in enumerate(seen, 1):
+            if (nd := nmap.get(nid)) is not None:
+                m = _cidx.extract_node_meta(idx_i, nd.to_dict())
+                meta_map[nid] = {"seq": idx_i, "id": nid, "kind": m[3], "status": m[5], "untrusted": bool(m[7]), "formal_verified": bool(m[15])}
+    alert_prio = {"MISMATCH": 0, "REOPENED": 1, "TAINTED": 2, "DISPUTED": 3, "REFUTED": 4}
+    ver_st = {"pass", "passed", "verified", "confirmed", "proved", "已验证"}
+    open_st = {"", "open", "unknown", "unverified", "open_obligation", "unresolved", "附条件"}
+    buckets: dict[str, list[tuple[int, int, str]]] = {"TAINTED/ALERTS": [], "OPEN_FRONTIER": [], "DO_NOT_REPEAT": [], "VERIFIED_EVIDENCE": []}
+    sec_of: dict[str, str] = {}
+    for nid in seen:
+        mm = meta_map.get(nid) or {}
+        kind, st, seq = str(mm.get("kind") or ""), str(mm.get("status") or "").strip().lower(), int(mm.get("seq") or 0)
+        eff = (eff_states.get(nid) or ("VALID", ""))[0]
+        is_dead = kind in ("dead", "dead_end") or st in ("dead", "pruned")
+        is_untr = bool(mm.get("untrusted") or lbl.describe(nid, max_len=24).get("untrusted"))
+        if eff in ("MISMATCH", "REOPENED", "TAINTED", "DISPUTED") or (eff == "REFUTED" and not is_dead):
+            sec, key = "TAINTED/ALERTS", (alert_prio.get(eff, 5), -seq, nid)
+        elif is_dead or st in ("refuted", "已证伪"):
+            sec, key = "DO_NOT_REPEAT", (0, -seq, nid)
+        elif not is_untr and eff == "VALID" and (st in ver_st or mm.get("formal_verified") or (kind in ("spec", "dec", "decision", "hard_core", "heuristic") and st not in open_st)):
+            sec, key = "VERIFIED_EVIDENCE", (0 if (mm.get("formal_verified") or st in ver_st) else 1, -seq, nid)
+        else:
+            prio = 0 if kind in ("gap", "open_gap") else (1 if kind in ("asm", "assumption") else 2)
+            sec, key = "OPEN_FRONTIER", (prio, -seq, nid)
+        buckets[sec].append(key); sec_of[nid] = sec
+    hdr = f'// rds.ctx_line.v1 pack task="{task_clean.replace(chr(34), chr(39))}" budget={eff_budget}'
+    hdr_tok = _est_tokens(hdr + "\n")
+    rem_tok = max(1, eff_budget - hdr_tok) if hdr_tok < eff_budget else eff_budget
+    sec_spec = [(s, [nid for _, _, nid in sorted(buckets[s])[:12]]) for s in ("TAINTED/ALERTS", "OPEN_FRONTIER", "DO_NOT_REPEAT", "VERIFIED_EVIDENCE") if buckets[s]]
+    body, emitted = _cline.render_ctx_sections(graph, sec_spec, max_tokens=rem_tok, labeler=lbl, effective_states=eff_states, snapshot=snapshot)
+    rendered = ((hdr + "\n" + body) if (hdr_tok < eff_budget and body) else (body or (hdr if hdr_tok <= eff_budget else ""))).rstrip()
+    if rendered:
+        rendered += "\n"
+    sec_counts: dict[str, int] = {}
+    for nid in emitted:
+        s = sec_of.get(nid, "OPEN_FRONTIER")
+        sec_counts[s] = sec_counts.get(s, 0) + 1
+    return {
+        "schema": _cline.CTX_SCHEMA, "task": task_clean, "budget": eff_budget,
+        "estimated_tokens": _est_tokens(rendered), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "node_count": len(emitted), "sections": sec_counts, "node_ids": emitted, "rendered": rendered,
+    }

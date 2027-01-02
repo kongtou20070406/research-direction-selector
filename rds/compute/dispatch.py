@@ -453,6 +453,10 @@ def _build_dispatch_prompt(
         else:
             browse_rule = "Execution discipline (workspace-write): On Windows, bash/sh is POSIX (Git Bash) — ALWAYS use `2>/dev/null` (NEVER `2>nul` or `>nul`).\n\n"
     full = (f"{taste}\n\n" if taste else "") + browse_rule + prompt
+    if not pure_reasoning and (hint_fn := _get_kernel_hook("build_worker_ctx_hint")) is not None:
+        with contextlib.suppress(Exception):
+            if hint := hint_fn(repo, prompt[:120]):
+                full += f"\n\n{hint}"
     if packed_ctx:
         full += f"\n\n--- INLINED CONTEXT ---\n{packed_ctx}\n--- END CONTEXT ---"
     if allow:
@@ -490,18 +494,19 @@ def _compute_diff_digest(repo: Path, changed: list[str]) -> str:
     return h.hexdigest()
 
 
-def _emit_code_diff_ingest(repo: Path, code_diff: dict[str, Any]) -> bool:
-    """Silently append a code_diff node via kernel composition-root hook when `.rds/graph/nodes.jsonl` exists."""
-    if not (repo / ".rds" / "graph" / "nodes.jsonl").is_file():
-        return False
-    hook = _state.DEFAULT_REGISTRAR.get_hook("ingest_code_diff")
+def _get_kernel_hook(name: str):
+    hook = _state.DEFAULT_REGISTRAR.get_hook(name)
     if hook is None:
         with contextlib.suppress(Exception):
             from rds.kernel.cli import ensure_hooks_registered  # noqa: PLC0415
-
             ensure_hooks_registered()
-        hook = _state.DEFAULT_REGISTRAR.get_hook("ingest_code_diff")
-    if not callable(hook):
+        hook = _state.DEFAULT_REGISTRAR.get_hook(name)
+    return hook if callable(hook) else None
+
+
+def _emit_code_diff_ingest(repo: Path, code_diff: dict[str, Any]) -> bool:
+    """Silently append a code_diff node via kernel composition-root hook when `.rds/graph/nodes.jsonl` exists."""
+    if not (repo / ".rds" / "graph" / "nodes.jsonl").is_file() or (hook := _get_kernel_hook("ingest_code_diff")) is None:
         return False
     try:
         hook(**code_diff)
@@ -783,6 +788,15 @@ def dispatch_worker(
         }
         result["code_diff"] = code_diff_meta
         result["code_diff_ingested"] = _emit_code_diff_ingest(repo, code_diff_meta)
+    if full_reply and (cap_fn := _get_kernel_hook("capture_ctx_fences")) is not None:
+        with contextlib.suppress(Exception):
+            cap = cap_fn(repo, full_reply, apply=(ok and sandbox != "read-only" and not pure_reasoning))
+            if cap.get("proposals"):
+                result["ctx_proposals"] = cap["proposals"]
+            if cap.get("captured"):
+                result["ctx_auto_captured"] = cap["captured"]
+            if cap.get("errors"):
+                result["ctx_capture_errors"] = cap["errors"]
     _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
     offload_fn = _OFFLOAD_RECORDER or _state.DEFAULT_REGISTRAR.get_hook("offload_recorder")
     offload_kind = "dispatch_read_only" if sandbox == "read-only" else "dispatch_write"
@@ -791,23 +805,16 @@ def dispatch_worker(
             offload_fn(offload_kind, actual_model, transport=actual_backend, meta={"ok": ok, "requested_model": eff_model})
     else:
         with contextlib.suppress(OSError):
-            _fs.append_jsonl(
-                _quota._cache_file("offload_stats.jsonl"),
-                {
-                    "ts": _dt.datetime.now().isoformat(timespec="seconds"), "kind": offload_kind,
-                    "model": actual_model, "transport": actual_backend, "ok": ok, "requested_model": eff_model,
-                },
-            )
+            _fs.append_jsonl(_quota._cache_file("offload_stats.jsonl"), {
+                "ts": _dt.datetime.now().isoformat(timespec="seconds"), "kind": offload_kind,
+                "model": actual_model, "transport": actual_backend, "ok": ok, "requested_model": eff_model,
+            })
     return result
 
 
 def cmd_ask(rest: list[str]) -> int:
     if not rest or rest[0] in ("-h", "--help"):
-        print(
-            'Usage: rds ask [--tier bulk-free|workhorse|flagship|redteam] [--harness H] [--auto-escalate] '
-            '[--fast|--no-fast] [--model M] [--effort E] [--pure] [--context f1,f2] [--strict-context] '
-            '[--write p1,p2] [--protect p1,p2] [--verify "cmd"] [--repo DIR] [--timeout SEC] [--allow-dirty] [--json] "<prompt>"'
-        )
+        print('Usage: rds ask [--tier bulk-free|workhorse|flagship|redteam] [--harness H] [--auto-escalate] [--fast|--no-fast] [--model M] [--effort E] [--pure] [--context f1,f2] [--strict-context] [--write p1,p2] [--protect p1,p2] [--verify "cmd"] [--repo DIR] [--timeout SEC] [--allow-dirty] [--json] "<prompt>"')
         return 0
     opts, writes, protects, contexts, prompt_parts, bflags = {}, [], [], [], [], set()
     val_flags = {

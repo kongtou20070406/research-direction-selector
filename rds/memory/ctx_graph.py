@@ -341,6 +341,7 @@ class ContextGraph:
                                 fh.write("".join(_dump(o) + "\n" for o in buf))
                                 fh.flush()
                                 os.fsync(fh.fileno())
+                    _cidx.sync_tms_on_commit(conn, self._batch_node_buf, self._batch_edge_buf)
                     conn.commit()
                 elif sp_name and conn is not None:
                     conn.execute(f"RELEASE {sp_name}")
@@ -375,7 +376,7 @@ class ContextGraph:
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         conn.executescript(_SCHEMA_SQL)
-        conn.executescript(_cidx.INDEX_SCHEMA_SQL)
+        _cidx.ensure_index_schema(conn)
         try:
             conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(id UNINDEXED, text, tokenize='unicode61')")
             self._has_fts5 = True
@@ -383,27 +384,20 @@ class ContextGraph:
             self._has_fts5 = False
 
     def _insert_node(self, conn: sqlite3.Connection, node: Node, *, ignore: bool = False) -> None:
-        verb = "INSERT OR IGNORE" if ignore else "INSERT"
-        nd_dict = node.to_dict()
-        vals = (
-            node.id, node.logical_id, node.valid_time, node.recorded_at, node.media_type, node.blob_ref,
-            json.dumps(list(node.tags), ensure_ascii=False),
-            json.dumps(list(node.span) if node.span is not None else None), _dump(nd_dict),
-        )
+        verb, nd_dict = ("INSERT OR IGNORE" if ignore else "INSERT"), node.to_dict()
+        vals = (node.id, node.logical_id, node.valid_time, node.recorded_at, node.media_type, node.blob_ref,
+                json.dumps(list(node.tags), ensure_ascii=False), json.dumps(list(node.span) if node.span is not None else None), _dump(nd_dict))
         cur = conn.execute(f"{verb} INTO nodes(id,logical_id,valid_time,recorded_at,media_type,blob_ref,tags_json,span_json,raw_json) VALUES (?,?,?,?,?,?,?,?,?)", vals)
         if ignore and cur.rowcount == 0:
             return
-        seq = int(cur.lastrowid)
         if self._has_fts5:
             conn.execute("INSERT INTO nodes_fts(id, text) VALUES (?, ?)", (node.id, _search_text(node)))
-        _cidx.insert_derived_node(conn, seq, nd_dict)
+        _cidx.insert_derived_node(conn, int(cur.lastrowid), nd_dict)
 
     def _insert_edge(self, conn: sqlite3.Connection, edge: Edge, *, ignore: bool = False) -> None:
         verb = "INSERT OR IGNORE" if ignore else "INSERT"
-        conn.execute(
-            f"{verb} INTO edges(id, src, dst, kind, role, recorded_at, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (edge.id, edge.src, edge.dst, edge.kind, edge.role, edge.recorded_at, _dump(edge.to_dict())),
-        )
+        conn.execute(f"{verb} INTO edges(id, src, dst, kind, role, recorded_at, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (edge.id, edge.src, edge.dst, edge.kind, edge.role, edge.recorded_at, _dump(edge.to_dict())))
 
     def init(self) -> dict[str, Any]:
         with self._lock:
@@ -467,8 +461,10 @@ class ContextGraph:
                 return
             with self._conn_ctx() as conn:
                 if conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (item.id,)).fetchone() is None:
-                    _append_jsonl(path, item.to_dict())
+                    d = item.to_dict()
+                    _append_jsonl(path, d)
                     insert_fn(conn, item)
+                    _cidx.sync_tms_on_commit(conn, (d,) if table == "nodes" else (), (d,) if table == "edges" else ())
                     conn.commit()
 
     def add_node(
@@ -641,6 +637,7 @@ class ContextGraph:
                     for sn in snaps:
                         vals = (sn["snapshot_id"], str(sn.get("label") or ""), int(sn["node_seq"]), int(sn["edge_seq"]), str(sn.get("recorded_at") or ""), _dump(sn))
                         conn.execute("INSERT OR IGNORE INTO snapshots(snapshot_id,label,node_seq,edge_seq,recorded_at,raw_json) VALUES (?,?,?,?,?,?)", vals)
+                    _cidx.recompute_all_tms(conn)
                     if self._has_fts5:
                         conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
                     conn.execute("PRAGMA optimize")
@@ -666,6 +663,11 @@ class ContextGraph:
     def has_indexed_projection(self) -> bool:
         with self._conn_ctx() as conn:
             return _cidx.has_current_index(conn)
+
+    def effective_state_map(self, node_ids: Sequence[str] | None = None, *, snapshot: str | dict[str, Any] | None = None) -> dict[str, tuple[str, str]]:
+        n_cut, e_cut = self._snapshot_cut(snapshot)
+        with self._conn_ctx() as conn:
+            return _cidx.fetch_effective_states(conn, node_ids, n_cut=n_cut, e_cut=e_cut)
 
     def get_nodes_by_ids(self, node_ids: Sequence[str], *, snapshot: str | dict[str, Any] | None = None) -> dict[str, Node]:
         """Batch-fetch & hash-verify specific nodes by ID in chunked SQL `IN (...)` queries."""
@@ -712,6 +714,7 @@ class ContextGraph:
             for sn in _read_jsonl(self.snapshots_path):
                 vals = (sn["snapshot_id"], str(sn.get("label") or ""), int(sn["node_seq"]), int(sn["edge_seq"]), str(sn.get("recorded_at") or ""), _dump(sn))
                 mem.execute("INSERT OR IGNORE INTO snapshots(snapshot_id,label,node_seq,edge_seq,recorded_at,raw_json) VALUES (?,?,?,?,?,?)", vals)
+            _cidx.recompute_all_tms(mem)
             mem.commit()
             self._ro_mem_conn = mem
         return self._ro_mem_conn, False
@@ -789,15 +792,17 @@ class ContextGraph:
             if self._has_fts5:
                 if not tokens:
                     return []
-                fts_q = " AND ".join(f'"{t}"' for t in tokens[:12])
                 cut_sql = " AND n.seq <= ?" if n_cut is not None else ""
-                params: list[Any] = [fts_q, *([n_cut] if n_cut is not None else []), lim]
+                sql_fts = f"SELECT n.raw_json FROM nodes_fts f JOIN nodes n ON n.id = f.id WHERE nodes_fts MATCH ?{cut_sql} ORDER BY bm25(nodes_fts) LIMIT ?"
+                q_variants = [" AND ".join(f'"{t}"' for t in tokens[:12])]
+                if len(tokens) > 1:
+                    q_variants.append(" OR ".join(f'"{t}"' for t in tokens[:12]))
                 try:
-                    rows = conn.execute(
-                        f"SELECT n.raw_json FROM nodes_fts f JOIN nodes n ON n.id = f.id "
-                        f"WHERE nodes_fts MATCH ?{cut_sql} ORDER BY bm25(nodes_fts) LIMIT ?", params
-                    ).fetchall()
-                    return [Node.from_dict(json.loads(r[0])) for r in rows]
+                    for fts_q in q_variants:
+                        rows = conn.execute(sql_fts, [fts_q, *([n_cut] if n_cut is not None else []), lim]).fetchall()
+                        if rows:
+                            return [Node.from_dict(json.loads(r[0])) for r in rows]
+                    return []
                 except sqlite3.DatabaseError:
                     pass
             q_low = q_raw.lower()
@@ -967,25 +972,20 @@ class ContextGraph:
                         conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
                 except sqlite3.DatabaseError as exc:
                     errors.append(f"SQLITE_FTS_INTEGRITY_ERROR:{exc}")
-            _cidx.verify_derived_index(conn, nodes, errors)
+            _cidx.verify_derived_index(conn, nodes, errors, edges=edges)
 
     def stats(self, *, snapshot: str | dict[str, Any] | None = None) -> dict[str, Any]:
         n_cut, e_cut = self._snapshot_cut(snapshot)
         with self._conn_ctx() as conn:
             if _cidx.has_current_index(conn):
-                return _cidx.indexed_stats(
-                    conn, root=str(self.root), schema=SCHEMA_VERSION,
-                    has_fts5=self._has_fts5, n_cut=n_cut, e_cut=e_cut,
-                )
+                return _cidx.indexed_stats(conn, root=str(self.root), schema=SCHEMA_VERSION, has_fts5=self._has_fts5, n_cut=n_cut, e_cut=e_cut)
         nodes, edges = self.list_nodes(snapshot=snapshot), self.find_edges(snapshot=snapshot)
-        by_kind: dict[str, int] = {}
-        by_role: dict[str, int] = {}
+        by_kind, by_role = {}, {}
         for e in edges:
             by_kind[e.kind] = by_kind.get(e.kind, 0) + 1
             by_role[e.role or "(none)"] = by_role.get(e.role or "(none)", 0) + 1
         return {
-            "schema": SCHEMA_VERSION, "root": str(self.root), "node_count": len(nodes),
-            "edge_count": len(edges), "unique_blobs": len({n.blob_ref for n in nodes if n.blob_ref}),
-            "fts5_enabled": self._has_fts5, "edges_by_kind": by_kind, "edges_by_role": by_role,
-            "edges_missing_role": by_role.get("(none)", 0),
+            "schema": SCHEMA_VERSION, "root": str(self.root), "node_count": len(nodes), "edge_count": len(edges),
+            "unique_blobs": len({n.blob_ref for n in nodes if n.blob_ref}), "fts5_enabled": self._has_fts5,
+            "edges_by_kind": by_kind, "edges_by_role": by_role, "edges_missing_role": by_role.get("(none)", 0),
         }

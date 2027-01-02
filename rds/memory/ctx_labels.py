@@ -396,22 +396,34 @@ def _safe_display_kind(raw: Any, *, untrusted: bool) -> str:
 
 
 def build_graph_delta_lines(graph_dir: Any, since_seq: int, *, limit: int = 3) -> tuple[int, list[str]]:
-    """Return `(max_seq, compact safe-labeled delta lines)` for newest nodes with `seq > since_seq`."""
+    """Return `(max_seq, compact safe-labeled ctx/TMS delta lines)` for newest nodes & alert states."""
     try:
         g = _cg.ContextGraph(graph_dir, auto_init=False, read_only=True)
         try:
             with g._conn_ctx() as conn:  # noqa: SLF001
                 max_seq, rows = _cidx.fetch_latest_nodes_since(conn, int(since_seq), limit=limit)
-                if not rows:
+                alerts: list[dict[str, Any]] = []
+                if int(since_seq) < 10**11 and _cidx.has_current_index(conn) and _cidx._meta_has_tms_cols(conn):  # noqa: SLF001
+                    col_sql = _cidx._meta_col_sql(conn)  # noqa: SLF001
+                    alerts = [_cidx._meta_row_dict(r) for r in conn.execute(  # noqa: SLF001
+                        f"SELECT {col_sql} FROM node_meta WHERE effective_state IN ('MISMATCH','REOPENED','TAINTED','DISPUTED') ORDER BY seq DESC LIMIT 2"
+                    )]
+                all_rows, seen_ids = [], set()
+                for r in (*alerts, *rows):
+                    if (rid := str(r["id"])) not in seen_ids:
+                        seen_ids.add(rid); all_rows.append(r)
+                if not all_rows:
                     return max_seq, []
                 lbl = FastLabeler(g)
-                lbl.prefetch([str(r["id"]) for r in rows], conn=conn)
+                lbl.prefetch([str(r["id"]) for r in all_rows], conn=conn)
                 out: list[str] = []
-                for r in rows:
+                for r in all_rows[: max(limit, len(alerts) + 1)]:
                     nid = str(r["id"])
                     desc = lbl.describe(nid, conn=conn, max_len=80)
                     kind = _safe_display_kind(r.get("kind"), untrusted=bool(desc["untrusted"]))
-                    out.append(f"- [图谱增量] ({kind}) {desc['label']}")
+                    eff = str(r.get("effective_state") or "VALID")
+                    tag = f" [{eff.lower()}]" if (not desc["untrusted"] and eff in ("MISMATCH", "REOPENED", "TAINTED", "REFUTED", "DISPUTED")) else ""
+                    out.append(f"- [图谱增量] @{nid[:8]} ({kind}){tag} {desc['label']}")
                 return max_seq, out
         finally:
             g.close()
